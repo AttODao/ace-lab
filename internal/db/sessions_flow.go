@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // SessionRecord describes a new row to insert into sessions.
@@ -608,4 +609,25 @@ func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retenti
 		return nil, fmt.Errorf("db: commit AutoArchiveExpiredSessions tx: %w", err)
 	}
 	return archived, nil
+}
+
+// CountExecutedFlowNodes returns the number of flow_nodes in runID whose status indicates
+// execution occurred ('done', 'failed', or 'infra_error') from the read-only pool.
+// Queued, running, skipped, and canceled nodes are excluded.
+func (s *Store) CountExecutedFlowNodes(ctx context.Context, runID string) (int, error) {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return 0, fmt.Errorf("%w: empty run_id", ErrFlowRunNotFound)
+	}
+	var count int
+	if err := s.reader.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM flow_nodes
+		WHERE run_id = ?
+		  AND status IN ('done', 'failed', 'infra_error');`,
+		id,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("db: count executed flow nodes for run %s: %w", id, err)
+	}
+	return count, nil
 }

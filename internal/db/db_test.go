@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -2806,7 +2807,8 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 	wantUpdated.FlowNodeRetentionHours = 0
 	assertDBUserSettingsEqual(t, gotUpdated, wantUpdated)
 
-	// 4. Partial JSON in DB preserves HideFlowSessions:true default and fills omitted fields from defaults.
+	// 4. Partial and legacy pre-v7 JSON rows preserve HideFlowSessions:true and learning defaults
+	// (auto_adjudicate=true, auto_macro_synthesis=true, prune_idle_epochs=0) while keeping explicit legacy values.
 	if _, err := store.Writer().ExecContext(ctx,
 		`UPDATE app_settings SET value_json = ? WHERE key = ?;`,
 		`{"theme":"gruvbox-dark","code_wrap":true}`,
@@ -2828,6 +2830,55 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 	if !gotPartial.AutoAdjudicate || !gotPartial.AutoMacroSynthesis || gotPartial.PruneIdleEpochs != 0 {
 		t.Fatalf("partial JSON LoadUserSettings learning defaults = (auto_adjudicate=%v, auto_macro_synthesis=%v, prune_idle_epochs=%d), want (true, true, 0)",
 			gotPartial.AutoAdjudicate, gotPartial.AutoMacroSynthesis, gotPartial.PruneIdleEpochs)
+	}
+
+	// Realistic legacy pre-v7 JSON containing explicit pre-v7 settings (including false booleans)
+	// while omitting auto_adjudicate, auto_macro_synthesis, and prune_idle_epochs.
+	legacyV6JSON := `{"theme":"tokyo-night","ui_language":"ja","agent_language":"en","default_mode":"ask_plan","default_unattended":true,"send_key":"ctrl_enter","thinking_display":"always_expanded","font_scale":"comfortable","code_wrap":true,"hide_flow_sessions":false,"notify_browser":true,"notify_sound":false,"flow_session_retention_hours":48,"flow_node_retention_hours":120,"flow_node_auto_dismiss_hours":12,"session_auto_archive_hours":168,"feature_models":{}}`
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE app_settings SET value_json = ? WHERE key = ?;`,
+		legacyV6JSON,
+		UserSettingsKey,
+	); err != nil {
+		t.Fatalf("seed legacy v6 JSON: %v", err)
+	}
+	gotLegacy, found, err := store.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings(legacy v6) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	if !gotLegacy.AutoAdjudicate || !gotLegacy.AutoMacroSynthesis || gotLegacy.PruneIdleEpochs != 0 {
+		t.Fatalf("legacy v6 JSON learning defaults = (auto_adjudicate=%v, auto_macro_synthesis=%v, prune_idle_epochs=%d), want (true, true, 0)",
+			gotLegacy.AutoAdjudicate, gotLegacy.AutoMacroSynthesis, gotLegacy.PruneIdleEpochs)
+	}
+	if gotLegacy.HideFlowSessions || gotLegacy.FlowSessionRetentionHours != 48 || gotLegacy.Theme != "tokyo-night" {
+		t.Fatalf("legacy v6 JSON explicit fields disturbed: %+v", gotLegacy)
+	}
+
+	// Explicit SaveUserSettings -> LoadUserSettings round-trip of v7 learning fields + PruneIdleEpochs bounds.
+	learningCustom := config.DefaultUserSettings()
+	learningCustom.AutoAdjudicate = false
+	learningCustom.AutoMacroSynthesis = false
+	learningCustom.PruneIdleEpochs = 60
+	if err := store.SaveUserSettings(ctx, learningCustom, clk.Now().Unix()+50); err != nil {
+		t.Fatalf("SaveUserSettings(learningCustom): %v", err)
+	}
+	gotLearning, found, err := store.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings(learningCustom) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	assertDBUserSettingsEqual(t, gotLearning, learningCustom)
+
+	for _, badEpochs := range []int{-1, 5, 9, 1001} {
+		outOfRange := learningCustom
+		outOfRange.PruneIdleEpochs = badEpochs
+		if err := store.SaveUserSettings(ctx, outOfRange, clk.Now().Unix()+51); err != nil {
+			t.Fatalf("SaveUserSettings(prune_idle_epochs=%d): %v", badEpochs, err)
+		}
+		gotNorm, fNorm, lerr := store.LoadUserSettings(ctx)
+		if lerr != nil || !fNorm || gotNorm.PruneIdleEpochs != 0 {
+			t.Fatalf("LoadUserSettings(prune_idle_epochs=%d) = (found=%v, epochs=%d, err=%v), want (true, 0, nil)",
+				badEpochs, fNorm, gotNorm.PruneIdleEpochs, lerr)
+		}
 	}
 
 	// Malformed JSON in DB fails cleanly with a decode error.
@@ -4721,11 +4772,23 @@ func TestMigrationV7LearningLoopSchemaUpgradeAndIdempotency(t *testing.T) {
 			schemaV6ProjectsDefaultLinksSQL,
 			`INSERT INTO schema_migrations(version, applied_at) VALUES (1,1700000000),(2,1700000001),(3,1700000002),(4,1700000003),(5,1700000004),(6,1700000005);`,
 			`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at) VALUES ('p-v6', 'PV6', 'app', 'V6 Proj', '/tmp/v6', 'blue', 1700000000);`,
-			`INSERT INTO knowledge_proposals(id, project_id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at) VALUES ('kp-v6-1', 'p-v6', 'gate_recovery', 'dedup:v6:1', 'INV', 'rule', '.ace/rules/v6.md', 'V6 Rule', 'V6 lesson', 'V6 content', 1700000010);`,
+			`INSERT INTO knowledge_proposals(id, project_id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, critic_verdict, created_at) VALUES ('kp-v6-1', 'p-v6', 'gate_recovery', 'dedup:v6:1', 'INV', 'rule', '.ace/rules/v6.md', 'V6 Rule', 'V6 lesson', 'V6 content', 'pending', 1700000010);`,
+			`INSERT INTO knowledge_proposals(id, project_id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, critic_verdict, critic_notes, created_at) VALUES ('kp-v6-2', 'p-v6', 'manual_reflect', 'dedup:v6:2', 'DOM', 'fact', '.ace/facts.md', 'V6 Skipped Fact', 'V6 skipped lesson', 'V6 skipped content', 'skipped', 'legacy skipped critic', 1700000020);`,
 		} {
 			if _, execErr := rawDB.ExecContext(ctx, ddl); execErr != nil {
 				cerr := rawDB.Close()
 				t.Fatalf("seed v6 DDL failed: %v", errors.Join(execErr, cerr))
+			}
+		}
+		for _, col := range []string{"adjudicated_by", "adjudicated_at", "adjudication_json"} {
+			_, foundPre, colErr := queryTableColumnInfo(ctx, rawDB, "knowledge_proposals", col)
+			if colErr != nil {
+				cerr := rawDB.Close()
+				t.Fatalf("pre-v7 queryTableColumnInfo(%s): %v", col, errors.Join(colErr, cerr))
+			}
+			if foundPre {
+				cerr := rawDB.Close()
+				t.Fatalf("expected v6 fixture to lack knowledge_proposals.%s before upgrade (close err=%v)", col, cerr)
 			}
 		}
 		if err := rawDB.Close(); err != nil {
@@ -4742,15 +4805,83 @@ func TestMigrationV7LearningLoopSchemaUpgradeAndIdempotency(t *testing.T) {
 			t.Fatalf("db.Open (v6 -> v7): %v", err)
 		}
 
-		got, err := store.GetKnowledgeProposal(ctx, "kp-v6-1")
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			cerr := store.Close()
+			t.Fatalf("writer foreign_keys after v7: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			cerr := store.Close()
+			t.Fatalf("reader foreign_keys after v7: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			cerr := store.Close()
+			t.Fatalf("reader query_only after v7: %v", errors.Join(err, cerr))
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			cerr := store.Close()
+			t.Fatalf("pragmas after v7 upgrade: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1 (close err=%v)", writerFK, readerFK, readerQO, cerr)
+		}
+
+		for _, col := range []struct {
+			name    string
+			colType string
+			notNull int
+		}{
+			{"adjudicated_by", "TEXT", 1},
+			{"adjudicated_at", "INTEGER", 0},
+			{"adjudication_json", "TEXT", 1},
+		} {
+			info, foundPost, colErr := queryTableColumnInfo(ctx, store.Reader(), "knowledge_proposals", col.name)
+			if colErr != nil {
+				cerr := store.Close()
+				t.Fatalf("post-v7 queryTableColumnInfo(%s): %v", col.name, errors.Join(colErr, cerr))
+			}
+			if !foundPost || info.colType != col.colType || info.notNull != col.notNull {
+				cerr := store.Close()
+				t.Fatalf("upgraded knowledge_proposals.%s = (found=%v, %+v), want type=%s notNull=%d (close err=%v)",
+					col.name, foundPost, info, col.colType, col.notNull, cerr)
+			}
+		}
+
+		gotPending, err := store.GetKnowledgeProposal(ctx, "kp-v6-1")
 		if err != nil {
 			cerr := store.Close()
 			t.Fatalf("GetKnowledgeProposal kp-v6-1: %v", errors.Join(err, cerr))
 		}
-		if got.AdjudicatedBy != "" || got.AdjudicatedAt != nil || got.AdjudicationJSON != "{}" {
+		if gotPending.CriticVerdict != "pending" || gotPending.Status != "pending" ||
+			gotPending.AdjudicatedBy != "" || gotPending.AdjudicatedAt != nil || gotPending.AdjudicationJSON != "{}" {
 			cerr := store.Close()
-			t.Fatalf("migrated v6 proposal defaults = (by=%q, at=%v, json=%q), want ('', nil, '{}') (close err=%v)",
-				got.AdjudicatedBy, got.AdjudicatedAt, got.AdjudicationJSON, cerr)
+			t.Fatalf("migrated v6 pending proposal mismatch = %+v (close err=%v)", gotPending, cerr)
+		}
+
+		gotSkipped, err := store.GetKnowledgeProposal(ctx, "kp-v6-2")
+		if err != nil {
+			cerr := store.Close()
+			t.Fatalf("GetKnowledgeProposal kp-v6-2: %v", errors.Join(err, cerr))
+		}
+		if gotSkipped.CriticVerdict != "skipped" || gotSkipped.CriticNotes != "legacy skipped critic" ||
+			gotSkipped.Status != "pending" || gotSkipped.AdjudicatedBy != "" ||
+			gotSkipped.AdjudicatedAt != nil || gotSkipped.AdjudicationJSON != "{}" {
+			cerr := store.Close()
+			t.Fatalf("migrated v6 skipped proposal mismatch = %+v (close err=%v)", gotSkipped, cerr)
+		}
+
+		// critic_verdict CHECK constraint must remain enforced on upgraded v6->v7 DB with 0 mutations on rejection.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, critic_verdict, created_at)
+			VALUES ('kp-v6-bad-cv','gate_recovery','dedup:v6:badcv','INV','rule','a','t','l','c','deferred',1);`); err == nil {
+			cerr := store.Close()
+			t.Fatalf("expected upgraded v6->v7 CHECK constraint to reject critic_verdict='deferred' (close err=%v)", cerr)
+		}
+		var propCountAfterReject int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals;`).Scan(&propCountAfterReject); err != nil {
+			cerr := store.Close()
+			t.Fatalf("count knowledge_proposals after CHECK reject: %v", errors.Join(err, cerr))
+		}
+		if propCountAfterReject != 2 {
+			cerr := store.Close()
+			t.Fatalf("knowledge_proposals count after CHECK reject = %d, want 2 (close err=%v)", propCountAfterReject, cerr)
 		}
 
 		// Record adjudication and activity epoch, then remove v7 marker and reopen to prove idempotency.
@@ -4790,6 +4921,14 @@ func TestMigrationV7LearningLoopSchemaUpgradeAndIdempotency(t *testing.T) {
 			*gotAfter.AdjudicatedAt != 1700007010 || gotAfter.AdjudicationJSON != `{"score":95}` {
 			t.Fatalf("proposal adjudication lost across idempotent v7 reopen: %+v", gotAfter)
 		}
+		gotSkippedAfter, err := reopened.GetKnowledgeProposal(ctx, "kp-v6-2")
+		if err != nil {
+			t.Fatalf("GetKnowledgeProposal(kp-v6-2) after v7 idempotent reopen: %v", err)
+		}
+		if gotSkippedAfter.CriticVerdict != "skipped" || gotSkippedAfter.CriticNotes != "legacy skipped critic" ||
+			gotSkippedAfter.AdjudicatedAt != nil {
+			t.Fatalf("skipped proposal lost across idempotent v7 reopen: %+v", gotSkippedAfter)
+		}
 		ep, err := reopened.GetActivityEpoch(ctx, "project:p-v6")
 		if err != nil || ep != 5 {
 			t.Fatalf("GetActivityEpoch after idempotent reopen = (%d, %v), want (5, nil)", ep, err)
@@ -4802,7 +4941,8 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 	ctx := context.Background()
 	now := clk.Now().Unix()
 
-	// 1. Activity epochs: missing -> 0, advance creates & increments, invalid rejected, reader query_only enforced.
+	// 1. Activity epochs: missing -> 0, monotonic isolation across global and project:<id> scopes,
+	// invalid inputs rejected with 0 mutations, reader query_only enforced, and concurrent -race increments.
 	ep0, err := store.GetActivityEpoch(ctx, "global")
 	if err != nil || ep0 != 0 {
 		t.Fatalf("GetActivityEpoch(missing) = (%d, %v), want (0, nil)", ep0, err)
@@ -4833,6 +4973,96 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 		t.Fatalf("GetActivityEpoch after rejections = (%d, %v), want (8, nil)", gotEp, err)
 	}
 
+	// Independent project:<id> scopes start at 0 and advance monotonically without interfering with global.
+	if epP1Init, gerr := store.GetActivityEpoch(ctx, "project:p-ep-1"); gerr != nil || epP1Init != 0 {
+		t.Fatalf("GetActivityEpoch(project:p-ep-1) = (%d, %v), want (0, nil)", epP1Init, gerr)
+	}
+	if epP1A, aerr := store.AdvanceActivityEpoch(ctx, "project:p-ep-1", 1, now+21); aerr != nil || epP1A != 1 {
+		t.Fatalf("AdvanceActivityEpoch(project:p-ep-1, +1) = (%d, %v), want (1, nil)", epP1A, aerr)
+	}
+	if epP1B, aerr := store.AdvanceActivityEpoch(ctx, "project:p-ep-1", 4, now+22); aerr != nil || epP1B != 5 {
+		t.Fatalf("AdvanceActivityEpoch(project:p-ep-1, +4) = (%d, %v), want (5, nil)", epP1B, aerr)
+	}
+	if epGCheck, gerr := store.GetActivityEpoch(ctx, "global"); gerr != nil || epGCheck != 8 {
+		t.Fatalf("global epoch mutated by project scope = (%d, %v), want (8, nil)", epGCheck, gerr)
+	}
+	if epP2Init, gerr := store.GetActivityEpoch(ctx, "project:p-ep-2"); gerr != nil || epP2Init != 0 {
+		t.Fatalf("GetActivityEpoch(project:p-ep-2) = (%d, %v), want (0, nil)", epP2Init, gerr)
+	}
+
+	// Concurrent -race increments across global, project:p-ep-1, and project:p-ep-2 alongside concurrent readers.
+	type scopeSpec struct {
+		scope string
+		base  int64
+		delta int64
+	}
+	raceScopes := []scopeSpec{
+		{scope: "global", base: 8, delta: 1},
+		{scope: "project:p-ep-1", base: 5, delta: 2},
+		{scope: "project:p-ep-2", base: 0, delta: 3},
+	}
+	const perScopeWorkers = 10
+	const epochReaders = 10
+	epResults := make([][]int64, len(raceScopes))
+	for i := range raceScopes {
+		epResults[i] = make([]int64, perScopeWorkers)
+	}
+	epStartCh := make(chan struct{})
+	epErrCh := make(chan error, len(raceScopes)*perScopeWorkers+epochReaders)
+	var epWG sync.WaitGroup
+	for sIdx, spec := range raceScopes {
+		for w := range perScopeWorkers {
+			epWG.Add(1)
+			go func(si, wi int, sc scopeSpec) {
+				defer epWG.Done()
+				<-epStartCh
+				val, aerr := store.AdvanceActivityEpoch(ctx, sc.scope, sc.delta, now+30+int64(wi))
+				if aerr != nil {
+					epErrCh <- fmt.Errorf("advance %s[%d]: %w", sc.scope, wi, aerr)
+					return
+				}
+				epResults[si][wi] = val
+			}(sIdx, w, spec)
+		}
+	}
+	for r := range epochReaders {
+		epWG.Add(1)
+		go func(ri int) {
+			defer epWG.Done()
+			<-epStartCh
+			sc := raceScopes[ri%len(raceScopes)]
+			val, gerr := store.GetActivityEpoch(ctx, sc.scope)
+			if gerr != nil {
+				epErrCh <- fmt.Errorf("reader %s[%d]: %w", sc.scope, ri, gerr)
+				return
+			}
+			if val < sc.base {
+				epErrCh <- fmt.Errorf("reader %s[%d]: epoch %d regressed below base %d", sc.scope, ri, val, sc.base)
+			}
+		}(r)
+	}
+	close(epStartCh)
+	epWG.Wait()
+	close(epErrCh)
+	for rerr := range epErrCh {
+		t.Fatalf("concurrent AdvanceActivityEpoch error (must have 0 SQLITE_BUSY): %v", rerr)
+	}
+	for sIdx, spec := range raceScopes {
+		gotVals := slices.Clone(epResults[sIdx])
+		slices.Sort(gotVals)
+		for wi := range perScopeWorkers {
+			want := spec.base + int64(wi+1)*spec.delta
+			if gotVals[wi] != want {
+				t.Fatalf("concurrent %s sorted epochs[%d] = %d (all=%v), want %d", spec.scope, wi, gotVals[wi], gotVals, want)
+			}
+		}
+		wantFinal := spec.base + int64(perScopeWorkers)*spec.delta
+		gotFinal, gerr := store.GetActivityEpoch(ctx, spec.scope)
+		if gerr != nil || gotFinal != wantFinal {
+			t.Fatalf("final GetActivityEpoch(%s) = (%d, %v), want (%d, nil)", spec.scope, gotFinal, gerr, wantFinal)
+		}
+	}
+
 	// 2. Proposal adjudication validation, deferral retry window, and 20-goroutine CAS race.
 	seedProject(t, store, "p-adj-1", "PA1")
 	seedProject(t, store, "p-adj-2", "PA2")
@@ -4854,8 +5084,10 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 	idDeferFuture := mkProp("dedup:adj:defer-future", strPtr("p-adj-1"), now+3)
 	idDeferFail := mkProp("dedup:adj:defer-fail", strPtr("p-adj-1"), now+4)
 	idDeferHuman := mkProp("dedup:adj:defer-human", strPtr("p-adj-1"), now+5)
-	idFreshP2 := mkProp("dedup:adj:fresh2", strPtr("p-adj-2"), now+6)
-	idFreshGlobal := mkProp("dedup:adj:global", nil, now+7)
+	idDeferBadRetry := mkProp("dedup:adj:defer-bad-retry", strPtr("p-adj-1"), now+6)
+	idAlreadyApproved := mkProp("dedup:adj:already-approved", strPtr("p-adj-1"), now+7)
+	idFreshP2 := mkProp("dedup:adj:fresh2", strPtr("p-adj-2"), now+8)
+	idFreshGlobal := mkProp("dedup:adj:global", nil, now+9)
 
 	// Validation rejections cause 0 mutations.
 	if err := store.RecordProposalAdjudication(ctx, idFreshP1, "bogus", "pass", "auto", `{}`, now); !errors.Is(err, ErrInvalidProposal) {
@@ -4871,7 +5103,7 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 		t.Fatalf("missing prop err = %v, want ErrProposalNotFound", err)
 	}
 
-	// Record deferrals while keeping status = 'pending'.
+	// Record deferrals while keeping status = 'pending', plus one resolved row that must never reappear.
 	if err := store.RecordProposalAdjudication(ctx, idDeferDue, "pending", "pass", "auto", fmt.Sprintf(`{"outcome":"defer_dirty_worktree","retry_after_unix":%d}`, now+100), now+10); err != nil {
 		t.Fatalf("defer due: %v", err)
 	}
@@ -4884,6 +5116,12 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 	if err := store.RecordProposalAdjudication(ctx, idDeferHuman, "pending", "pass", "auto", fmt.Sprintf(`{"outcome":"defer_human","retry_after_unix":%d}`, now+50), now+10); err != nil {
 		t.Fatalf("defer human: %v", err)
 	}
+	if err := store.RecordProposalAdjudication(ctx, idDeferBadRetry, "pending", "pass", "auto", `{"outcome":"defer_dirty_worktree","retry_after_unix":"soon"}`, now+10); err != nil {
+		t.Fatalf("defer bad retry: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idAlreadyApproved, "approved", "pass", "auto", `{"outcome":"auto_approve"}`, now+10); err != nil {
+		t.Fatalf("already approved: %v", err)
+	}
 
 	// Verify deferred pending row keeps resolved_at == nil.
 	gotDeferDue, err := store.GetKnowledgeProposal(ctx, idDeferDue)
@@ -4894,16 +5132,34 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 		t.Fatalf("deferred pending row mismatch: %+v", gotDeferDue)
 	}
 
-	// ListUnadjudicatedProposals for p-adj-1 at now+100 must return [idFreshP1, idDeferDue] only.
+	// Before retry_after_unix (now+99 < now+100): ONLY unadjudicated [idFreshP1] is returned (defer_dirty_worktree skipped).
+	p1Before, err := store.ListUnadjudicatedProposals(ctx, "p-adj-1", 50, now+99)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals(p-adj-1, now+99): %v", err)
+	}
+	if len(p1Before) != 1 || p1Before[0].ID != idFreshP1 {
+		t.Fatalf("p1Before = %+v, want [%s]", p1Before, idFreshP1)
+	}
+
+	// At exact boundary now+100: [idFreshP1, idDeferDue] returned (idDeferFuture at now+101 still skipped).
 	p1Due, err := store.ListUnadjudicatedProposals(ctx, "p-adj-1", 50, now+100)
 	if err != nil {
-		t.Fatalf("ListUnadjudicatedProposals(p-adj-1): %v", err)
+		t.Fatalf("ListUnadjudicatedProposals(p-adj-1, now+100): %v", err)
 	}
 	if len(p1Due) != 2 || p1Due[0].ID != idFreshP1 || p1Due[1].ID != idDeferDue {
 		t.Fatalf("p1Due = %+v, want [%s, %s]", p1Due, idFreshP1, idDeferDue)
 	}
 
-	// Unfiltered projectID returns p-adj-1 due + p-adj-2 + global (4 total).
+	// At now+101: [idFreshP1, idDeferDue, idDeferFuture] returned (fail/human/bad-retry/approved remain excluded).
+	p1After, err := store.ListUnadjudicatedProposals(ctx, "p-adj-1", 50, now+101)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals(p-adj-1, now+101): %v", err)
+	}
+	if len(p1After) != 3 || p1After[0].ID != idFreshP1 || p1After[1].ID != idDeferDue || p1After[2].ID != idDeferFuture {
+		t.Fatalf("p1After = %+v, want [%s, %s, %s]", p1After, idFreshP1, idDeferDue, idDeferFuture)
+	}
+
+	// Unfiltered projectID at now+100 returns p-adj-1 due + p-adj-2 + global (4 total).
 	allDue, err := store.ListUnadjudicatedProposals(ctx, "", 50, now+100)
 	if err != nil {
 		t.Fatalf("ListUnadjudicatedProposals(all): %v", err)
@@ -5057,10 +5313,10 @@ func TestV7KnowledgeItemsLifecycleUsageStaleAndPurge(t *testing.T) {
 		t.Fatalf("restored mismatch: %+v", restored)
 	}
 
-	// 4. Stale detection exact boundaries across origins, pinning, path-gated vs always-on, and harmful.
-	seedItem := func(it KnowledgeItem) {
+	// 4. Stale detection exact boundaries across origins, pinning, path-gated vs always-on, and harmful circuit-breaker.
+	seedItemInScope := func(scope string, it KnowledgeItem) {
 		t.Helper()
-		it.Scope = "scope:stale"
+		it.Scope = scope
 		it.ContentSHA256 = strings.Repeat("b", 64)
 		it.Content = "body"
 		it.CreatedAt = now
@@ -5069,13 +5325,37 @@ func TestV7KnowledgeItemsLifecycleUsageStaleAndPurge(t *testing.T) {
 			t.Fatalf("UpsertKnowledgeItem(%s): %v", it.ID, err)
 		}
 	}
-	seedItem(KnowledgeItem{ID: "st-manual", ItemKind: "always_on_fact", Origin: "manual", CreatedEpoch: 1})
-	seedItem(KnowledgeItem{ID: "st-pinned", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Pinned: true, CreatedEpoch: 1})
+	seedItem := func(it KnowledgeItem) {
+		t.Helper()
+		seedItemInScope("scope:stale", it)
+	}
+
+	// (c) Protected origins ('manual','config','human_approved') and pinned=1 MUST NEVER be returned as stale,
+	// even when both idle far past idleEpochs AND net-harmful (harmful_count >= 3 && harmful_count > helpful_count).
+	seedItem(KnowledgeItem{ID: "st-manual", ItemKind: "always_on_fact", Origin: "manual", CreatedEpoch: 1, HarmfulCount: 5, HelpfulCount: 0})
+	seedItem(KnowledgeItem{ID: "st-config", ItemKind: "always_on_rule", Origin: "config", CreatedEpoch: 1, HarmfulCount: 5, HelpfulCount: 0})
+	seedItem(KnowledgeItem{ID: "st-human", ItemKind: "path_gated_rule", Origin: "human_approved", OpportunityCount: 50, LastHitOpportunity: 0, HarmfulCount: 5, HelpfulCount: 0})
+	seedItem(KnowledgeItem{ID: "st-pinned", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Pinned: true, CreatedEpoch: 1, HarmfulCount: 5, HelpfulCount: 0})
 	seedItem(KnowledgeItem{ID: "st-arch", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 1})
-	seedItem(KnowledgeItem{ID: "st-pg-ok", ItemKind: "path_gated_rule", Origin: "auto_adjudicated", OpportunityCount: 19, LastHitOpportunity: 10})
-	seedItem(KnowledgeItem{ID: "st-pg-stale", ItemKind: "path_gated_fact", Origin: "auto_adjudicated", OpportunityCount: 20, LastHitOpportunity: 10})
-	seedItem(KnowledgeItem{ID: "st-ao-ok", ItemKind: "always_on_fact", Origin: "auto_adjudicated", CreatedEpoch: 1, LastHitEpoch: 91})
-	seedItem(KnowledgeItem{ID: "st-ao-stale", ItemKind: "tool_macro", Origin: "auto_macro", CreatedEpoch: 1, LastHitEpoch: 90})
+
+	// (a) path_gated_rule / path_gated_fact decay against (opportunity_count - last_hit_opportunity) >= idleEpochs, NOT raw curEpoch:
+	// - Old CreatedEpoch/LastHitEpoch=1 at curEpoch=100 (raw delta=99 >= 10), but opp delta=9 < 10 => NOT stale.
+	seedItem(KnowledgeItem{ID: "st-pgr-ok", ItemKind: "path_gated_rule", Origin: "auto_adjudicated", CreatedEpoch: 1, LastHitEpoch: 1, OpportunityCount: 19, LastHitOpportunity: 10})
+	seedItem(KnowledgeItem{ID: "st-pgf-ok", ItemKind: "path_gated_fact", Origin: "auto_adjudicated", CreatedEpoch: 1, LastHitEpoch: 1, OpportunityCount: 9, LastHitOpportunity: 0})
+	// - Fresh CreatedEpoch/LastHitEpoch=99 at curEpoch=100 (raw delta=1 < 10), but opp delta=10 >= 10 => STALE.
+	seedItem(KnowledgeItem{ID: "st-pgr-stale", ItemKind: "path_gated_rule", Origin: "auto_adjudicated", CreatedEpoch: 99, LastHitEpoch: 99, OpportunityCount: 25, LastHitOpportunity: 15})
+	seedItem(KnowledgeItem{ID: "st-pgf-stale", ItemKind: "path_gated_fact", Origin: "auto_adjudicated", CreatedEpoch: 99, LastHitEpoch: 99, OpportunityCount: 20, LastHitOpportunity: 10})
+
+	// (b) always_on_fact / tool_macro decay against (curEpoch - max(created_epoch, last_hit_epoch)) >= idleEpochs:
+	// - Both last_hit_epoch > created_epoch AND created_epoch > last_hit_epoch (never hit yet) branches.
+	seedItem(KnowledgeItem{ID: "st-aof-ok-hit", ItemKind: "always_on_fact", Origin: "auto_adjudicated", CreatedEpoch: 1, LastHitEpoch: 91})
+	seedItem(KnowledgeItem{ID: "st-aof-ok-created", ItemKind: "always_on_fact", Origin: "auto_adjudicated", CreatedEpoch: 91, LastHitEpoch: 0})
+	seedItem(KnowledgeItem{ID: "st-aof-stale-created", ItemKind: "always_on_fact", Origin: "auto_adjudicated", CreatedEpoch: 90, LastHitEpoch: 0})
+	seedItem(KnowledgeItem{ID: "st-tm-ok", ItemKind: "tool_macro", Origin: "auto_macro", CreatedEpoch: 1, LastHitEpoch: 91})
+	seedItem(KnowledgeItem{ID: "st-tm-stale", ItemKind: "tool_macro", Origin: "auto_macro", CreatedEpoch: 1, LastHitEpoch: 90})
+
+	// (d) Harmful circuit-breaker exact boundaries: harmful_count >= 3 && harmful_count > helpful_count.
+	seedItem(KnowledgeItem{ID: "st-harm-below", ItemKind: "always_on_rule", Origin: "auto_adjudicated", CreatedEpoch: 99, HarmfulCount: 2, HelpfulCount: 0})
 	seedItem(KnowledgeItem{ID: "st-harm-tie", ItemKind: "skill", Origin: "auto_adjudicated", CreatedEpoch: 99, HarmfulCount: 3, HelpfulCount: 3})
 	seedItem(KnowledgeItem{ID: "st-harm-bad", ItemKind: "always_on_rule", Origin: "auto_adjudicated", CreatedEpoch: 99, HarmfulCount: 3, HelpfulCount: 2})
 
@@ -5088,12 +5368,14 @@ func TestV7KnowledgeItemsLifecycleUsageStaleAndPurge(t *testing.T) {
 		gotIDs[it.ID] = true
 	}
 	assertBoolSetEqual(t, "stale items (idle=10)", gotIDs, map[string]bool{
-		"st-pg-stale": true,
-		"st-ao-stale": true,
-		"st-harm-bad": true,
+		"st-pgr-stale":         true,
+		"st-pgf-stale":         true,
+		"st-aof-stale-created": true,
+		"st-tm-stale":          true,
+		"st-harm-bad":          true,
 	})
 
-	// idleEpochs == 0 disables idle pruning but still catches net-harmful auto items.
+	// idleEpochs == 0 disables idle pruning but still catches net-harmful auto items; archiving clears circuit-breaker.
 	harmOnly, err := store.ListStaleKnowledgeItems(ctx, "scope:stale", 100, 0)
 	if err != nil {
 		t.Fatalf("ListStaleKnowledgeItems(idle=0): %v", err)
@@ -5101,28 +5383,53 @@ func TestV7KnowledgeItemsLifecycleUsageStaleAndPurge(t *testing.T) {
 	if len(harmOnly) != 1 || harmOnly[0].ID != "st-harm-bad" {
 		t.Fatalf("harmOnly = %+v, want [st-harm-bad]", harmOnly)
 	}
+	if err := store.ArchiveKnowledgeItem(ctx, harmOnly[0].ID, "harmful_circuit_breaker", now+10); err != nil {
+		t.Fatalf("ArchiveKnowledgeItem(st-harm-bad): %v", err)
+	}
+	harmArchived, err := store.GetKnowledgeItem(ctx, "st-harm-bad")
+	if err != nil || harmArchived.Status != "archived" || harmArchived.ArchiveReason != "harmful_circuit_breaker" {
+		t.Fatalf("archived harmful item = (%+v, %v), want archived/harmful_circuit_breaker", harmArchived, err)
+	}
+	harmAfterArchive, err := store.ListStaleKnowledgeItems(ctx, "scope:stale", 100, 0)
+	if err != nil || len(harmAfterArchive) != 0 {
+		t.Fatalf("ListStaleKnowledgeItems after harmful archival = (%+v, %v), want empty", harmAfterArchive, err)
+	}
 
-	// 5. PurgeExpiredArchivedKnowledgeItems deletes only unpinned archived items >= hardGCEpochs.
+	// Negative curEpoch must fail cleanly.
+	if _, err := store.ListStaleKnowledgeItems(ctx, "scope:stale", -1, 10); !errors.Is(err, ErrInvalidKnowledgeItem) {
+		t.Fatalf("ListStaleKnowledgeItems(curEpoch=-1) err = %v, want ErrInvalidKnowledgeItem", err)
+	}
+
+	// 5. PurgeExpiredArchivedKnowledgeItems deletes ONLY unpinned archived items past hardGCEpochs within target scope.
 	seedItem(KnowledgeItem{ID: "gc-pin", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", Pinned: true, CreatedEpoch: 1})
 	seedItem(KnowledgeItem{ID: "gc-fresh", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 50, LastInjectedEpoch: 81})
 	seedItem(KnowledgeItem{ID: "gc-due", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 50, LastHitEpoch: 80})
+	seedItem(KnowledgeItem{ID: "gc-active-old", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "active", CreatedEpoch: 1})
+	seedItemInScope("scope:other", KnowledgeItem{ID: "gc-other-scope", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 1})
 
 	purged0, err := store.PurgeExpiredArchivedKnowledgeItems(ctx, "scope:stale", 100, 0)
 	if err != nil || purged0 != 0 {
 		t.Fatalf("PurgeExpiredArchivedKnowledgeItems(disabled) = (%d, %v), want (0, nil)", purged0, err)
 	}
+	if _, err := store.PurgeExpiredArchivedKnowledgeItems(ctx, "scope:stale", -1, 20); !errors.Is(err, ErrInvalidKnowledgeItem) {
+		t.Fatalf("PurgeExpiredArchivedKnowledgeItems(curEpoch=-1) err = %v, want ErrInvalidKnowledgeItem", err)
+	}
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM knowledge_items WHERE id = 'gc-due';`); err == nil {
+		t.Fatal("expected reader pool to reject DELETE on knowledge_items")
+	}
 	purged, err := store.PurgeExpiredArchivedKnowledgeItems(ctx, "scope:stale", 100, 20)
 	if err != nil || purged != 2 { // st-arch (created=1) + gc-due (last_hit=80)
 		t.Fatalf("PurgeExpiredArchivedKnowledgeItems = (%d, %v), want (2, nil)", purged, err)
 	}
-	if _, err := store.GetKnowledgeItem(ctx, "gc-pin"); err != nil {
-		t.Fatalf("pinned archived item should survive purge: %v", err)
+	for _, survivor := range []string{"gc-pin", "gc-fresh", "gc-active-old", "st-harm-bad", "gc-other-scope"} {
+		if _, err := store.GetKnowledgeItem(ctx, survivor); err != nil {
+			t.Fatalf("item %s should survive PurgeExpiredArchivedKnowledgeItems: %v", survivor, err)
+		}
 	}
-	if _, err := store.GetKnowledgeItem(ctx, "gc-fresh"); err != nil {
-		t.Fatalf("fresh archived item should survive purge: %v", err)
-	}
-	if _, err := store.GetKnowledgeItem(ctx, "gc-due"); !errors.Is(err, ErrKnowledgeItemNotFound) {
-		t.Fatalf("gc-due should be purged, got err=%v", err)
+	for _, gone := range []string{"st-arch", "gc-due"} {
+		if _, err := store.GetKnowledgeItem(ctx, gone); !errors.Is(err, ErrKnowledgeItemNotFound) {
+			t.Fatalf("%s should be purged, got err=%v", gone, err)
+		}
 	}
 
 	// 6. FK semantics: deleting proposal sets source_proposal_id = NULL; deleting project cascades knowledge_items.
@@ -5244,16 +5551,54 @@ func TestV7ToolMacrosAndCommandLogMiningPrune(t *testing.T) {
 		t.Fatal("expected reader pool to reject DELETE on tool_macros")
 	}
 
-	// 2. ToolCommandLog: append, survives DeleteSession (no FK to sessions!), list unmined, mark mined & prune.
-	for i := range 5 {
+	// 2. ToolCommandLog: append across interactive + flow sessions, survives BOTH DeleteSession AND
+	// PurgeExpiredFlowSessions (no FK to sessions!), list unmined, mark mined & prune by age and row cap.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, title, status, created_at, finished_at)
+		VALUES ('run-tm-done', 'p-tm', 'macro flow run', 'done', ?, ?);`,
+		now-FlowSessionRetentionSec-100, now-FlowSessionRetentionSec-50,
+	); err != nil {
+		t.Fatalf("seed flow_run for flow session cleanup: %v", err)
+	}
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID:                "s-tm-flow",
+		PrimaryProjectID:  strPtr("p-tm"),
+		ActiveFlowRunID:   strPtr("run-tm-done"),
+		FlowNodeID:        strPtr("node-tm-done"),
+		Title:             "expired flow worker",
+		Source:            "flow",
+		WorktreePath:      filepath.Join(t.TempDir(), "wt-flow"),
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         now - FlowSessionRetentionSec - 10,
+	}); err != nil {
+		t.Fatalf("InsertSession(s-tm-flow): %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, title, worker_session_id, status, updated_at)
+		VALUES ('node-tm-done', 'run-tm-done', 'n1', 's-tm-flow', 'done', ?);`,
+		now-FlowSessionRetentionSec-50,
+	); err != nil {
+		t.Fatalf("seed flow_node for flow session cleanup: %v", err)
+	}
+
+	for i := range 6 {
+		sessID := "s-tm"
+		runner := "shell"
+		if i >= 3 {
+			sessID = "s-tm-flow"
+			runner = "exec"
+		}
 		entry := ToolCommandLogEntry{
-			SessionID:    "s-tm",
+			SessionID:    sessID,
 			ProjectID:    strPtr("p-tm"),
 			TurnSeq:      i + 1,
-			Runner:       "shell",
+			Runner:       runner,
 			CommandText:  fmt.Sprintf("go test ./pkg/%d", i),
 			StructuralFP: "fp-go-test",
-			IsError:      i == 4,
+			IsError:      i == 5,
 			CreatedAt:    now + int64(i*100),
 		}
 		if err := store.AppendToolCommandLog(ctx, entry); err != nil {
@@ -5264,13 +5609,29 @@ func TestV7ToolMacrosAndCommandLogMiningPrune(t *testing.T) {
 		t.Fatalf("empty session_id err = %v, want ErrInvalidToolCommandLog", err)
 	}
 
-	// Delete the session and prove tool_command_log rows survive!
+	// Delete interactive session via DeleteSession AND purge expired flow session via PurgeExpiredFlowSessions.
 	if err := store.DeleteSession(ctx, "s-tm"); err != nil {
 		t.Fatalf("DeleteSession(s-tm): %v", err)
 	}
-	unmined, err := store.ListUnminedToolCommands(ctx, "p-tm", 10)
-	if err != nil || len(unmined) != 5 {
-		t.Fatalf("ListUnminedToolCommands after DeleteSession = (len=%d, err=%v), want 5", len(unmined), err)
+	purgedFlowSess, err := store.PurgeExpiredFlowSessions(ctx, now, FlowSessionRetentionSec)
+	if err != nil || len(purgedFlowSess) != 1 || purgedFlowSess[0].ID != "s-tm-flow" {
+		t.Fatalf("PurgeExpiredFlowSessions = (%+v, %v), want [s-tm-flow]", purgedFlowSess, err)
+	}
+	var remainingSessions int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id IN ('s-tm', 's-tm-flow');`).Scan(&remainingSessions); err != nil {
+		t.Fatalf("count deleted sessions: %v", err)
+	}
+	if remainingSessions != 0 {
+		t.Fatalf("remaining deleted sessions = %d, want 0", remainingSessions)
+	}
+
+	// All 6 tool_command_log entries from both deleted sessions must survive intact for ListUnminedToolCommands.
+	unmined, err := store.ListUnminedToolCommands(ctx, "p-tm", 20)
+	if err != nil || len(unmined) != 6 {
+		t.Fatalf("ListUnminedToolCommands after session cleanup = (len=%d, err=%v), want 6", len(unmined), err)
+	}
+	if unmined[0].SessionID != "s-tm" || unmined[3].SessionID != "s-tm-flow" || unmined[5].SessionID != "s-tm-flow" {
+		t.Fatalf("tool_command_log session_ids disturbed after session cleanup: %+v", unmined)
 	}
 	rawLogJSON, err := json.Marshal(unmined[0])
 	if err != nil {
@@ -5284,20 +5645,57 @@ func TestV7ToolMacrosAndCommandLogMiningPrune(t *testing.T) {
 		t.Fatalf("ToolCommandLogEntry JSON field count = %d, want 10: %v", len(logMap), logMap)
 	}
 
-	// Mark first two mined, prune age <= (now+500 - 450 = now+50 => deletes row 0 at now+0), and cap maxRows=3 (keeps rows 2,3,4).
-	if err := store.MarkToolCommandsMinedAndPrune(ctx, []int64{unmined[0].ID, unmined[1].ID}, now+500, 450, 3); err != nil {
-		t.Fatalf("MarkToolCommandsMinedAndPrune: %v", err)
+	// Step A: Mark rows 0 and 1 mined WITHOUT age/row pruning -> 0 rows deleted, only rows 2..5 remain unmined.
+	if err := store.MarkToolCommandsMinedAndPrune(ctx, []int64{unmined[0].ID, unmined[1].ID}, now+600, 0, 0); err != nil {
+		t.Fatalf("MarkToolCommandsMinedAndPrune(mark only): %v", err)
 	}
 	var totalLogs int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&totalLogs); err != nil {
-		t.Fatalf("count tool_command_log: %v", err)
+		t.Fatalf("count tool_command_log after mark: %v", err)
+	}
+	if totalLogs != 6 {
+		t.Fatalf("total tool_command_log after mark-only = %d, want 6", totalLogs)
+	}
+	unminedAfterMark, err := store.ListUnminedToolCommands(ctx, "p-tm", 20)
+	if err != nil || len(unminedAfterMark) != 4 || unminedAfterMark[0].ID != unmined[2].ID || unminedAfterMark[3].ID != unmined[5].ID {
+		t.Fatalf("unminedAfterMark = (%+v, %v), want 4 entries [id=%d..%d]", unminedAfterMark, err, unmined[2].ID, unmined[5].ID)
+	}
+
+	// Step B: Age prune only (cutoff = now+600 - 500 = now+100 => deletes created_at <= now+100: rows 0 & 1; keeps row 2 at now+200..row 5 at now+500).
+	if err := store.MarkToolCommandsMinedAndPrune(ctx, nil, now+600, 500, 0); err != nil {
+		t.Fatalf("MarkToolCommandsMinedAndPrune(age prune): %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&totalLogs); err != nil {
+		t.Fatalf("count tool_command_log after age prune: %v", err)
+	}
+	if totalLogs != 4 {
+		t.Fatalf("total tool_command_log after age prune = %d, want 4", totalLogs)
+	}
+
+	// Step C: Mark row 2 mined and apply row cap maxRows=3 -> keeps newest 3 rows (3, 4, 5).
+	if err := store.MarkToolCommandsMinedAndPrune(ctx, []int64{unmined[2].ID}, now+650, 0, 3); err != nil {
+		t.Fatalf("MarkToolCommandsMinedAndPrune(row cap): %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&totalLogs); err != nil {
+		t.Fatalf("count tool_command_log after row cap: %v", err)
 	}
 	if totalLogs != 3 {
-		t.Fatalf("total tool_command_log after prune = %d, want 3", totalLogs)
+		t.Fatalf("total tool_command_log after row cap = %d, want 3", totalLogs)
 	}
-	remainingUnmined, err := store.ListUnminedToolCommands(ctx, "p-tm", 10)
-	if err != nil || len(remainingUnmined) != 3 || remainingUnmined[0].ID != unmined[2].ID || remainingUnmined[2].ID != unmined[4].ID {
-		t.Fatalf("remainingUnmined = (%+v, %v), want [id=%d..%d]", remainingUnmined, err, unmined[2].ID, unmined[4].ID)
+	remainingUnmined, err := store.ListUnminedToolCommands(ctx, "p-tm", 20)
+	if err != nil || len(remainingUnmined) != 3 || remainingUnmined[0].ID != unmined[3].ID || remainingUnmined[2].ID != unmined[5].ID {
+		t.Fatalf("remainingUnmined = (%+v, %v), want [id=%d..%d]", remainingUnmined, err, unmined[3].ID, unmined[5].ID)
+	}
+
+	// Reader pool must reject mutations on tool_command_log with 0 rows affected.
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM tool_command_log;`); err == nil {
+		t.Fatal("expected reader pool to reject DELETE on tool_command_log")
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&totalLogs); err != nil {
+		t.Fatalf("recount tool_command_log after reader rejection: %v", err)
+	}
+	if totalLogs != 3 {
+		t.Fatalf("tool_command_log mutated after reader rejection: got %d, want 3", totalLogs)
 	}
 
 	// Deleting project cascades tool_macros and tool_command_log.
@@ -5313,5 +5711,90 @@ func TestV7ToolMacrosAndCommandLogMiningPrune(t *testing.T) {
 	}
 	if remMacros != 0 || remCmds != 0 {
 		t.Fatalf("after project delete: tool_macros=%d tool_command_log=%d, want 0, 0", remMacros, remCmds)
+	}
+}
+
+func TestCountExecutedFlowNodesTriModal(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "p-cnt", "PCNT")
+	for _, runID := range []string{"run-mix", "run-other", "run-zero", "run-empty"} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, primary_project_id, title, status, created_at)
+			VALUES (?, 'p-cnt', ?, 'done', ?);`, runID, runID, now); err != nil {
+			t.Fatalf("seed flow_run %s: %v", runID, err)
+		}
+	}
+
+	seedNode := func(id, runID, status string) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, title, status, updated_at)
+			VALUES (?, ?, ?, ?, ?);`, id, runID, id, status, now); err != nil {
+			t.Fatalf("seed flow_node %s: %v", id, err)
+		}
+	}
+
+	// Normal mode: run-mix has all 7 node statuses; ONLY done/failed/infra_error count (2 + 1 + 1 = 4).
+	seedNode("n-done-1", "run-mix", "done")
+	seedNode("n-done-2", "run-mix", "done")
+	seedNode("n-fail-1", "run-mix", "failed")
+	seedNode("n-infra-1", "run-mix", "infra_error")
+	seedNode("n-queued-1", "run-mix", "queued")
+	seedNode("n-running-1", "run-mix", "running")
+	seedNode("n-skipped-1", "run-mix", "skipped")
+	seedNode("n-canceled-1", "run-mix", "canceled")
+
+	// Separate run with executed nodes must not bleed into run-mix.
+	seedNode("o-done-1", "run-other", "done")
+	seedNode("o-done-2", "run-other", "done")
+	seedNode("o-fail-1", "run-other", "failed")
+
+	// Zero-executed run with only non-executed statuses.
+	seedNode("z-queued", "run-zero", "queued")
+	seedNode("z-running", "run-zero", "running")
+	seedNode("z-skipped", "run-zero", "skipped")
+	seedNode("z-canceled", "run-zero", "canceled")
+
+	gotMix, err := store.CountExecutedFlowNodes(ctx, "run-mix")
+	if err != nil || gotMix != 4 {
+		t.Fatalf("CountExecutedFlowNodes(run-mix) = (%d, %v), want (4, nil)", gotMix, err)
+	}
+	gotTrimmed, err := store.CountExecutedFlowNodes(ctx, "  run-mix \t")
+	if err != nil || gotTrimmed != 4 {
+		t.Fatalf("CountExecutedFlowNodes(trimmed run-mix) = (%d, %v), want (4, nil)", gotTrimmed, err)
+	}
+	gotOther, err := store.CountExecutedFlowNodes(ctx, "run-other")
+	if err != nil || gotOther != 3 {
+		t.Fatalf("CountExecutedFlowNodes(run-other) = (%d, %v), want (3, nil)", gotOther, err)
+	}
+	gotZero, err := store.CountExecutedFlowNodes(ctx, "run-zero")
+	if err != nil || gotZero != 0 {
+		t.Fatalf("CountExecutedFlowNodes(run-zero) = (%d, %v), want (0, nil)", gotZero, err)
+	}
+	gotEmpty, err := store.CountExecutedFlowNodes(ctx, "run-empty")
+	if err != nil || gotEmpty != 0 {
+		t.Fatalf("CountExecutedFlowNodes(run-empty) = (%d, %v), want (0, nil)", gotEmpty, err)
+	}
+
+	// Boundary mode: non-existent runID returns (0, nil).
+	gotMissing, err := store.CountExecutedFlowNodes(ctx, "run-does-not-exist")
+	if err != nil || gotMissing != 0 {
+		t.Fatalf("CountExecutedFlowNodes(missing) = (%d, %v), want (0, nil)", gotMissing, err)
+	}
+
+	// Error modes: empty/whitespace runID returns ErrFlowRunNotFound; canceled context fails cleanly.
+	for _, badID := range []string{"", "   ", "\t\n"} {
+		c, cerr := store.CountExecutedFlowNodes(ctx, badID)
+		if !errors.Is(cerr, ErrFlowRunNotFound) || c != 0 {
+			t.Fatalf("CountExecutedFlowNodes(%q) = (%d, %v), want (0, ErrFlowRunNotFound)", badID, c, cerr)
+		}
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if c, cerr := store.CountExecutedFlowNodes(canceledCtx, "run-mix"); !errors.Is(cerr, context.Canceled) || c != 0 {
+		t.Fatalf("CountExecutedFlowNodes(canceled ctx) = (%d, %v), want (0, context.Canceled)", c, cerr)
 	}
 }
