@@ -37,6 +37,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
 	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/AttODao/ace-lab/internal/swarm"
 	"github.com/AttODao/ace-lab/internal/web"
 )
 
@@ -4576,46 +4577,13 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 	ctx := context.Background()
 	errHostOfflineNoWake := errors.New("offload: HOST_OFFLINE_NO_WAKE")
 
-	// (a) Offload backend returning a HOST_OFFLINE_NO_WAKE error falls back to local only when req.NoWake is true.
-	offloadErr := &routerStubExecBackend{err: errHostOfflineNoWake}
-	localForErr := &routerStubExecBackend{
-		outcome: gate.ExecOutcome{JobID: "local-from-err", Status: gate.ExecStatusPassed, Output: "local-ok-err"},
-	}
-	routerErr := newBackendRouter(map[string]gate.ExecutionBackend{
-		"offload": offloadErr,
-		"local":   localForErr,
-	})
-
-	out, err := routerErr.SubmitOrRun(ctx, gate.ExecRequest{
-		Backend: "offload",
-		Cmd:     "go test ./...",
-		NoWake:  true,
-	})
-	if err != nil || out.Status != gate.ExecStatusPassed || out.Output != "local-ok-err" {
-		t.Fatalf("NoWake=true offload error fallback = (%+v, %v), want passed local-ok-err", out, err)
-	}
-	if offloadErr.callCount() != 1 || localForErr.callCount() != 1 {
-		t.Fatalf("call counts after NoWake=true fallback = (offload=%d, local=%d), want (1, 1)", offloadErr.callCount(), localForErr.callCount())
-	}
-
-	out, err = routerErr.SubmitOrRun(ctx, gate.ExecRequest{
-		Backend: "offload",
-		Cmd:     "go test ./...",
-		NoWake:  false,
-	})
-	if !errors.Is(err, errHostOfflineNoWake) || out.Output != "" {
-		t.Fatalf("NoWake=false offload error = (%+v, %v), want unwrapped errHostOfflineNoWake", out, err)
-	}
-	if offloadErr.callCount() != 2 || localForErr.callCount() != 1 {
-		t.Fatalf("call counts after NoWake=false = (offload=%d, local=%d), want (2, 1)", offloadErr.callCount(), localForErr.callCount())
-	}
-
-	// (b) Offload backend returning HOST_OFFLINE_NO_WAKE infra_error falls back to local only when req.NoWake is true.
+	// (a) Offload backend returning exact ExecStatusInfraError + InfraReasonHostOfflineNoWake with err == nil
+	// falls back to local ONLY when req.NoWake is true.
 	offloadInfra := &routerStubExecBackend{
 		outcome: gate.ExecOutcome{
 			JobID:       "offload-infra-1",
 			Status:      gate.ExecStatusInfraError,
-			InfraReason: "HOST_OFFLINE_NO_WAKE",
+			InfraReason: gate.InfraReasonHostOfflineNoWake,
 		},
 	}
 	localForInfra := &routerStubExecBackend{
@@ -4626,7 +4594,7 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 		"local":   localForInfra,
 	})
 
-	out, err = routerInfra.SubmitOrRun(ctx, gate.ExecRequest{
+	out, err := routerInfra.SubmitOrRun(ctx, gate.ExecRequest{
 		Backend: "offload",
 		Cmd:     "go vet ./...",
 		NoWake:  true,
@@ -4643,33 +4611,15 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 		Cmd:     "go vet ./...",
 		NoWake:  false,
 	})
-	if err != nil || out.Status != gate.ExecStatusInfraError || out.InfraReason != "HOST_OFFLINE_NO_WAKE" {
-		t.Fatalf("NoWake=false infra_error = (%+v, %v), want infra_error HOST_OFFLINE_NO_WAKE", out, err)
+	if err != nil || out.Status != gate.ExecStatusInfraError || out.InfraReason != gate.InfraReasonHostOfflineNoWake {
+		t.Fatalf("NoWake=false infra_error = (%+v, %v), want infra_error %q", out, err, gate.InfraReasonHostOfflineNoWake)
 	}
 	if offloadInfra.callCount() != 2 || localForInfra.callCount() != 1 {
 		t.Fatalf("infra call counts after NoWake=false = (offload=%d, local=%d), want (2, 1)", offloadInfra.callCount(), localForInfra.callCount())
 	}
 
-	// (c) Case-insensitive HOST_OFFLINE_NO_WAKE in infra_error Output also triggers NoWake fallback.
-	offloadOutput := &routerStubExecBackend{
-		outcome: gate.ExecOutcome{
-			Status: gate.ExecStatusInfraError,
-			Output: "broker rejected lease: host_offline_no_wake",
-		},
-	}
-	localForOutput := &routerStubExecBackend{
-		outcome: gate.ExecOutcome{Status: gate.ExecStatusPassed, Output: "local-ok-output"},
-	}
-	routerOutput := newBackendRouter(map[string]gate.ExecutionBackend{
-		"offload": offloadOutput,
-		"local":   localForOutput,
-	})
-	out, err = routerOutput.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true})
-	if err != nil || out.Status != gate.ExecStatusPassed || out.Output != "local-ok-output" || localForOutput.callCount() != 1 {
-		t.Fatalf("NoWake=true output-based fallback = (%+v, %v, localCalls=%d), want passed local-ok-output", out, err, localForOutput.callCount())
-	}
-
-	// (d) Negative controls: non-offline infra errors, non-infra failures, and context cancellation never fall back (local calls == 0).
+	// (b) Negative controls: human pause/drain/reboot infra reasons, non-nil errors,
+	// output-only/substring markers, non-infra failures, and context cancellation never fall back (local calls == 0).
 	noFallbackCases := []struct {
 		name    string
 		outcome gate.ExecOutcome
@@ -4677,11 +4627,40 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 	}{
 		{
 			name:    "paused_by_human_infra_error",
-			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: "PAUSED_BY_HUMAN"},
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonPausedByHuman},
+		},
+		{
+			name:    "draining_human_infra_error",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonDrainingHuman},
+		},
+		{
+			name:    "draining_reboot_infra_error",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonDrainingReboot},
+		},
+		{
+			name:    "draining_auto_infra_error",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonDrainingAuto},
+		},
+		{
+			name: "non_nil_error_with_marker",
+			err:  errHostOfflineNoWake,
+		},
+		{
+			name:    "non_nil_error_even_with_matching_infra_reason",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonHostOfflineNoWake},
+			err:     errHostOfflineNoWake,
+		},
+		{
+			name:    "output_only_marker_without_infra_reason",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, Output: "broker rejected lease: host_offline_no_wake"},
+		},
+		{
+			name:    "non_exact_infra_reason_substring",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: "wrapped: " + gate.InfraReasonHostOfflineNoWake},
 		},
 		{
 			name:    "failed_exit_mentioning_marker",
-			outcome: gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1, Output: "HOST_OFFLINE_NO_WAKE"},
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1, Output: gate.InfraReasonHostOfflineNoWake},
 		},
 		{
 			name: "canceled_context_with_marker",
@@ -4700,16 +4679,20 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 		if locStub.callCount() != 0 {
 			t.Fatalf("case %s unexpectedly fell back to local (%d calls)", tc.name, locStub.callCount())
 		}
-		if offStub.callCount() != 1 || gotOut.Status != tc.outcome.Status || !errors.Is(gotErr, tc.err) {
-			t.Fatalf("case %s result = (%+v, %v, offCalls=%d), want status=%q err=%v", tc.name, gotOut, gotErr, offStub.callCount(), tc.outcome.Status, tc.err)
+		if offStub.callCount() != 1 || gotOut.Status != tc.outcome.Status || gotOut.InfraReason != tc.outcome.InfraReason || !errors.Is(gotErr, tc.err) {
+			t.Fatalf("case %s result = (%+v, %v, offCalls=%d), want status=%q reason=%q err=%v",
+				tc.name, gotOut, gotErr, offStub.callCount(), tc.outcome.Status, tc.outcome.InfraReason, tc.err)
 		}
 	}
 
-	// (e) Without a registered local backend, NoWake=true preserves the offload error cleanly.
-	offOnly := &routerStubExecBackend{err: errHostOfflineNoWake}
+	// (c) Without a registered local backend, NoWake=true preserves the offload outcome cleanly.
+	offOnly := &routerStubExecBackend{
+		outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonHostOfflineNoWake},
+	}
 	routerNoLocal := newBackendRouter(map[string]gate.ExecutionBackend{"offload": offOnly})
-	if _, err := routerNoLocal.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true}); !errors.Is(err, errHostOfflineNoWake) {
-		t.Fatalf("NoWake=true without local backend err = %v, want errHostOfflineNoWake", err)
+	gotOut, gotErr := routerNoLocal.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true})
+	if gotErr != nil || gotOut.Status != gate.ExecStatusInfraError || gotOut.InfraReason != gate.InfraReasonHostOfflineNoWake {
+		t.Fatalf("NoWake=true without local backend = (%+v, %v), want infra_error %q", gotOut, gotErr, gate.InfraReasonHostOfflineNoWake)
 	}
 }
 
@@ -5172,5 +5155,328 @@ func TestIdleConsolidationSkipsWhenSwarmActiveAndCtlGCPrunesGoCache(t *testing.T
 	}
 	if _, err := os.Stat(offAged); err != nil {
 		t.Fatalf("expected %s untouched when GOCACHE=off, stat err=%v", offAged, err)
+	}
+}
+
+type daemonSwarmPolicyTestDriver struct {
+	sessionID string
+	postFn    func(ctx context.Context, sessionID string) error
+}
+
+func (d *daemonSwarmPolicyTestDriver) PID() int            { return 0 }
+func (d *daemonSwarmPolicyTestDriver) LastUsed() time.Time { return time.Now() }
+func (d *daemonSwarmPolicyTestDriver) Touch()              {}
+func (d *daemonSwarmPolicyTestDriver) Close()              {}
+func (d *daemonSwarmPolicyTestDriver) NewSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "acp-swarm-" + d.sessionID, nil
+}
+func (d *daemonSwarmPolicyTestDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	if p.ProviderSessionID != "" {
+		return p.ProviderSessionID, nil
+	}
+	return "acp-swarm-" + d.sessionID, nil
+}
+func (d *daemonSwarmPolicyTestDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "acp-swarm-fork-" + d.sessionID, nil
+}
+func (d *daemonSwarmPolicyTestDriver) Prompt(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	if d.postFn != nil {
+		if err := d.postFn(ctx, d.sessionID); err != nil {
+			return acp.SessionPromptResult{}, err
+		}
+	}
+	return acp.SessionPromptResult{StopReason: "end_turn", Text: "swarm member complete"}, nil
+}
+func (d *daemonSwarmPolicyTestDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *daemonSwarmPolicyTestDriver) CancelSession(string) error { return nil }
+
+func TestDaemonSwarmWorktreeValidatorRejectsArbitraryHostPaths(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := makeShortRunDir(t)
+	dataDir := filepath.Join(dataHome, "ace-lab")
+	bundleProjDir := filepath.Join(tmp, "proj-bundle")
+	dbProjDir := filepath.Join(tmp, "proj-db")
+	deletedProjDir := filepath.Join(tmp, "proj-deleted")
+	wtRoot := filepath.Join(dataDir, "worktrees")
+	wtDir := filepath.Join(wtRoot, "proj-bundle", "wt-1")
+	scratchRoot := filepath.Join(dataDir, "scratch")
+	scratchDir := filepath.Join(scratchRoot, "sess-1")
+	for _, d := range []string{
+		homeDir, cfgHome, dataDir, bundleProjDir, dbProjDir, deletedProjDir, wtDir, scratchDir,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"), filepath.Join(dataDir, "knowledge"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	// Populate both an allowed file and a policy-denied file in bundleProjDir to verify Policy wiring.
+	if err := os.WriteFile(filepath.Join(bundleProjDir, "allowed.txt"), []byte("line-one-allowed\n"), 0o600); err != nil {
+		t.Fatalf("write allowed.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleProjDir, "secret.denied-test"), []byte("line-one-secret\n"), 0o600); err != nil {
+		t.Fatalf("write secret.denied-test: %v", err)
+	}
+
+	// Symlink escape fixtures.
+	evilWTLink := filepath.Join(wtRoot, "evil-etc")
+	if err := os.Symlink("/etc", evilWTLink); err != nil {
+		t.Fatalf("symlink evilWTLink: %v", err)
+	}
+	evilScratchLink := filepath.Join(scratchRoot, "evil-etc")
+	if err := os.Symlink("/etc", evilScratchLink); err != nil {
+		t.Fatalf("symlink evilScratchLink: %v", err)
+	}
+	selfScratchLink := filepath.Join(scratchRoot, "self-root")
+	if err := os.Symlink(scratchRoot, selfScratchLink); err != nil {
+		t.Fatalf("symlink selfScratchLink: %v", err)
+	}
+	danglingLink := filepath.Join(scratchRoot, "dangling")
+	if err := os.Symlink("/etc/ace-lab-nonexistent-target", danglingLink); err != nil {
+		t.Fatalf("symlink danglingLink: %v", err)
+	}
+	outsideToWTLink := filepath.Join(tmp, "outside-wt-link")
+	if err := os.Symlink(wtDir, outsideToWTLink); err != nil {
+		t.Fatalf("symlink outsideToWTLink: %v", err)
+	}
+
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	// Register a DB-only project and mark a bundle project deleted to verify live DB reconciliation.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, created_at)
+		VALUES ('proj-db', 'DB', 'app', 'DB Project', ?, '[]', 'aqua', 1, ?);`, dbProjDir, time.Now().Unix()); err != nil {
+		t.Fatalf("insert db project: %v", err)
+	}
+	if err := store.SaveDeletedProjectIDs(ctx, map[string]bool{"proj-deleted": true}, time.Now().Unix()); err != nil {
+		t.Fatalf("SaveDeletedProjectIDs: %v", err)
+	}
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      dataDir,
+			RuntimeDir:   runDir,
+			KnowledgeDir: filepath.Join(dataDir, "knowledge"),
+			Approvals: config.ApprovalsConfig{
+				DenyGlobs: []string{"**/*.denied-test"},
+			},
+			Projects: []config.ProjectConfig{
+				{ID: "proj-bundle", Monogram: "PB", CategoryGlyph: "app", DisplayName: "Bundle Project", RootPath: bundleProjDir, AccentToken: "aqua"},
+				{ID: "proj-deleted", Monogram: "PD", CategoryGlyph: "app", DisplayName: "Deleted Project", RootPath: deletedProjDir, AccentToken: "aqua"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"stub": {Kind: "swarm_stub", UnlimitedQuota: true},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleFast:     {Engine: "stub", Model: "stub-fast", BehaviorProfile: "ro"},
+				config.RoleReviewer: {Engine: "stub", Model: "stub-rev", BehaviorProfile: "ro"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"ro": {ProfileID: "ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+		},
+	}
+
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithHomeDir(homeDir))
+	mcpSrv := mcp.NewServer(store, blobStore, broker)
+
+	var swarmEng *swarm.SwarmEngine
+	var postFindingsForPolicyCheck atomic.Bool
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+		acp.WithToolLister(mcpSrv.ListTools),
+		acp.WithDriverFactory("swarm_stub", func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+			return &daemonSwarmPolicyTestDriver{
+				sessionID: cfg.SessionID,
+				postFn: func(pctx context.Context, sid string) error {
+					if !postFindingsForPolicyCheck.Load() {
+						return nil
+					}
+					if _, perr := swarmEng.PostEntry(pctx, sid, mcp.SwarmEntryInput{
+						EntryKind:       swarm.EntryFinding,
+						Severity:        "P1",
+						Category:        "security",
+						FilePath:        "secret.denied-test",
+						LineStart:       1,
+						LineEnd:         1,
+						Title:           "Denied file finding",
+						Detail:          "Must stay unverified when Policy broker is wired",
+						EvidenceSnippet: "line-one-secret",
+					}); perr != nil {
+						return perr
+					}
+					if _, perr := swarmEng.PostEntry(pctx, sid, mcp.SwarmEntryInput{
+						EntryKind:       swarm.EntryFinding,
+						Severity:        "P2",
+						Category:        "quality",
+						FilePath:        "allowed.txt",
+						LineStart:       1,
+						LineEnd:         1,
+						Title:           "Allowed file finding",
+						Detail:          "Should be verified against disk",
+						EvidenceSnippet: "line-one-allowed",
+					}); perr != nil {
+						return perr
+					}
+					return nil
+				},
+			}, nil
+		}),
+	)
+	t.Cleanup(func() { acpMgr.Shutdown(context.Background()) })
+
+	stack := &executionStack{
+		broker: broker,
+		mcpSrv: mcpSrv,
+		acpMgr: acpMgr,
+	}
+	swarmEng = newDaemonSwarmEngine(bundle, store, stack, stack.broker, nil, "", filepath.Join(runDir, "ipc.sock"), "ace-lab")
+	t.Cleanup(func() {
+		if serr := swarmEng.Shutdown(context.Background()); serr != nil {
+			t.Errorf("swarmEng.Shutdown: %v", serr)
+		}
+	})
+	// (a) Reject arbitrary host paths, relative paths, traversal, symlink escapes, bare roots, and deleted project roots.
+	rejectedPaths := []struct {
+		name string
+		path string
+	}{
+		{"root_slash", "/"},
+		{"etc_dir", "/etc"},
+		{"relative_dir", "relative/path"},
+		{"dot_relative", "."},
+		{"parent_traversal", wtRoot + "/proj-bundle/../../../etc"},
+		{"symlink_worktree_escape", evilWTLink},
+		{"symlink_scratch_escape", evilScratchLink},
+		{"symlink_scratch_escape_nonexistent_child", filepath.Join(evilScratchLink, "nonexistent-child")},
+		{"symlink_scratch_self", selfScratchLink},
+		{"symlink_dangling", danglingLink},
+		{"outside_symlink_into_worktrees", outsideToWTLink},
+		{"bare_worktrees_root", wtRoot},
+		{"bare_scratch_root", scratchRoot},
+		{"deleted_project_root", deletedProjDir},
+		{"unconfigured_tmp_dir", tmp},
+	}
+	oneWorker := 1
+	for _, tc := range rejectedPaths {
+		_, err := swarmEng.StartRun(ctx, mcp.SwarmStartRequest{
+			Kind:         "explore",
+			Goal:         "reject " + tc.name,
+			WorktreePath: tc.path,
+			WorkerCount:  &oneWorker,
+		})
+		if !errors.Is(err, swarm.ErrSwarmInvalidSpec) || !strings.Contains(err.Error(), "worktree_path") {
+			t.Fatalf("StartRun(%s=%q) err = %v, want ErrSwarmInvalidSpec mentioning worktree_path", tc.name, tc.path, err)
+		}
+	}
+	var rejectedRunCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_runs;`).Scan(&rejectedRunCount); err != nil {
+		t.Fatalf("count swarm_runs after rejections: %v", err)
+	}
+	if rejectedRunCount != 0 {
+		t.Fatalf("swarm_runs count after rejected worktree paths = %d, want 0", rejectedRunCount)
+	}
+
+	// (b) Accept configured project roots (bundle + DB), managed worktrees, and managed scratch dirs;
+	// verify Policy: stack.broker prevents reading denied files during digest synthesis on bundleProjDir.
+	acceptedPaths := []struct {
+		name        string
+		path        string
+		checkPolicy bool
+	}{
+		{"bundle_project_root", bundleProjDir, true},
+		{"db_project_root", dbProjDir, false},
+		{"managed_worktree", wtDir, false},
+		{"managed_scratch", scratchDir, false},
+	}
+	for _, tc := range acceptedPaths {
+		postFindingsForPolicyCheck.Store(tc.checkPolicy)
+		info, err := swarmEng.StartRun(ctx, mcp.SwarmStartRequest{
+			Kind:           "explore",
+			Goal:           "accept " + tc.name,
+			WorktreePath:   tc.path,
+			WorkerCount:    &oneWorker,
+			Wait:           true,
+			WaitTimeoutSec: 15,
+		})
+		if err != nil {
+			t.Fatalf("StartRun(%s=%q) unexpected error: %v", tc.name, tc.path, err)
+		}
+		if info.Status != swarm.StatusDone {
+			t.Fatalf("StartRun(%s=%q) status = %q, want %q", tc.name, tc.path, info.Status, swarm.StatusDone)
+		}
+		if tc.checkPolicy {
+			fullInfo, gerr := swarmEng.GetRun(ctx, info.ID, true, 0, 50)
+			if gerr != nil {
+				t.Fatalf("GetRun(%s): %v", info.ID, gerr)
+			}
+			var deniedStatus, allowedStatus string
+			for _, e := range fullInfo.Entries {
+				switch e.FilePath {
+				case "secret.denied-test":
+					deniedStatus = e.VerificationStatus
+				case "allowed.txt":
+					allowedStatus = e.VerificationStatus
+				}
+			}
+			if deniedStatus != swarm.VerifyUnverified {
+				t.Fatalf("denied file verification_status = %q, want %q (Policy broker must block synthesis reads)", deniedStatus, swarm.VerifyUnverified)
+			}
+			if allowedStatus != swarm.VerifyVerified {
+				t.Fatalf("allowed file verification_status = %q, want %q", allowedStatus, swarm.VerifyVerified)
+			}
+		}
+	}
+
+	// (c) Verify daemonFlowController.ShutdownContext honors its bounded timeout when a flow worker blocks
+	// and prevents new background launches after shutdown.
+	flowCtrl := newDaemonFlowController(nil, bundle, store, nil)
+	blockCh := make(chan struct{})
+	if !flowCtrl.tryAddBG() {
+		t.Fatalf("expected tryAddBG to succeed before shutdown")
+	}
+	go func() {
+		defer flowCtrl.wg.Done()
+		<-blockCh
+	}()
+	expiredCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := flowCtrl.ShutdownContext(expiredCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ShutdownContext(canceled) = %v, want context.Canceled", err)
+	}
+	if flowCtrl.tryAddBG() {
+		t.Fatalf("expected tryAddBG to fail after shutdown")
+	}
+	close(blockCh)
+	if err := flowCtrl.ShutdownContext(ctx); err != nil {
+		t.Fatalf("ShutdownContext after unblock = %v, want nil", err)
 	}
 }

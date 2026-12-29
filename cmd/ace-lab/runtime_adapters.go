@@ -582,20 +582,6 @@ func (r *backendRouter) orderedBackendNames() []string {
 	return names
 }
 
-func isHostOfflineNoWakeOutcome(out gate.ExecOutcome, err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	if err != nil && strings.Contains(strings.ToUpper(err.Error()), "HOST_OFFLINE_NO_WAKE") {
-		return true
-	}
-	if out.Status != gate.ExecStatusInfraError {
-		return false
-	}
-	return strings.Contains(strings.ToUpper(out.InfraReason), "HOST_OFFLINE_NO_WAKE") ||
-		strings.Contains(strings.ToUpper(out.Output), "HOST_OFFLINE_NO_WAKE")
-}
-
 func (r *backendRouter) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
 	if r == nil {
 		return gate.ExecOutcome{}, errors.New("backendRouter: nil router")
@@ -603,7 +589,7 @@ func (r *backendRouter) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (
 	target := strings.TrimSpace(req.Backend)
 	if b, ok := r.backends[target]; ok && b != nil {
 		out, err := b.SubmitOrRun(ctx, req)
-		if req.NoWake && target != "local" && isHostOfflineNoWakeOutcome(out, err) {
+		if req.NoWake && target != "local" && err == nil && out.Status == gate.ExecStatusInfraError && out.InfraReason == gate.InfraReasonHostOfflineNoWake {
 			if local, lok := r.backends["local"]; lok && local != nil {
 				return local.SubmitOrRun(ctx, req)
 			}
@@ -1810,6 +1796,8 @@ type daemonFlowController struct {
 	bus      *notify.EventBus
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
+	mu       sync.Mutex
+	closed   bool
 	wg       sync.WaitGroup
 }
 
@@ -1829,8 +1817,57 @@ func (c *daemonFlowController) Shutdown() {
 	if c == nil {
 		return
 	}
+	c.mu.Lock()
+	c.closed = true
 	c.bgCancel()
+	c.mu.Unlock()
 	c.wg.Wait()
+}
+
+func (c *daemonFlowController) ShutdownContext(ctx context.Context) error {
+	if c == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.bgCancel()
+	c.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.wg.Wait()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *daemonFlowController) tryAddBG() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.bgCtx.Err() != nil {
+		return false
+	}
+	c.wg.Add(1)
+	return true
+}
+
+func (c *daemonFlowController) isClosed() bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed || c.bgCtx.Err() != nil
 }
 
 func normalizeRepoPath(p string) (string, bool) {
@@ -1917,8 +1954,8 @@ func (c *daemonFlowController) projectByID(id string) (config.ProjectConfig, boo
 	return config.ProjectConfig{}, false
 }
 
-func (c *daemonFlowController) liveProjectRoots(ctx context.Context) (map[string]string, error) {
-	rows, err := c.store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`)
+func loadLiveProjectRoots(ctx context.Context, store *db.Store) (map[string]string, error) {
+	rows, err := store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`)
 	if err != nil {
 		return nil, err
 	}
@@ -1939,19 +1976,37 @@ func (c *daemonFlowController) liveProjectRoots(ctx context.Context) (map[string
 	return roots, nil
 }
 
-func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
-	if c == nil {
+func isWithinManagedRoot(rawCand, resolvedCand, rawRoot string) bool {
+	if strings.TrimSpace(rawRoot) == "" {
 		return false
 	}
-	abs, ok := normalizeRepoPath(repoPath)
+	cleanCand := filepath.Clean(strings.TrimSpace(rawCand))
+	cleanRoot := filepath.Clean(strings.TrimSpace(rawRoot))
+	if cleanRoot == string(filepath.Separator) {
+		return false
+	}
+	evalRoot, ok := normalizeRepoPath(rawRoot)
+	if !ok || evalRoot == string(filepath.Separator) {
+		return false
+	}
+	if !strings.HasPrefix(resolvedCand, evalRoot+string(filepath.Separator)) {
+		return false
+	}
+	return strings.HasPrefix(cleanCand, cleanRoot+string(filepath.Separator)) ||
+		strings.HasPrefix(cleanCand, evalRoot+string(filepath.Separator))
+}
+
+func isAllowedManagedWorktreePath(bundle config.Bundle, store *db.Store, worktreePath string, allowScratch bool) bool {
+	abs, ok := normalizeRepoPath(worktreePath)
 	if !ok {
 		return false
 	}
 	var seenInDB map[string]bool
 	var deleted map[string]bool
-	if c.store != nil {
-		ctx := context.Background()
-		roots, err := c.liveProjectRoots(ctx)
+	if store != nil {
+		qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		roots, err := loadLiveProjectRoots(qCtx, store)
 		if err != nil {
 			return false
 		}
@@ -1962,12 +2017,12 @@ func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
 				return true
 			}
 		}
-		deleted, err = c.store.LoadDeletedProjectIDs(ctx)
+		deleted, err = store.LoadDeletedProjectIDs(qCtx)
 		if err != nil {
 			return false
 		}
 	}
-	for _, p := range c.bundle.Daemon.Projects {
+	for _, p := range bundle.Daemon.Projects {
 		pid := strings.TrimSpace(p.ID)
 		if seenInDB[pid] || deleted[pid] {
 			continue
@@ -1976,14 +2031,22 @@ func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
 			return true
 		}
 	}
-	if dataDir := strings.TrimSpace(c.bundle.Daemon.DataDir); dataDir != "" {
-		if wtRoot, wok := normalizeRepoPath(filepath.Join(dataDir, "worktrees")); wok {
-			if strings.HasPrefix(abs, wtRoot+string(filepath.Separator)) {
-				return true
-			}
+	if dataDir := strings.TrimSpace(bundle.Daemon.DataDir); dataDir != "" {
+		if isWithinManagedRoot(worktreePath, abs, filepath.Join(dataDir, "worktrees")) {
+			return true
+		}
+		if allowScratch && isWithinManagedRoot(worktreePath, abs, filepath.Join(dataDir, "scratch")) {
+			return true
 		}
 	}
 	return false
+}
+
+func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
+	if c == nil {
+		return false
+	}
+	return isAllowedManagedWorktreePath(c.bundle, c.store, repoPath, false)
 }
 
 func validateFlowNodeModelSpec(bundle config.Bundle, nodeID, kind, label, engineID, modelID, effort string) error {
@@ -2084,7 +2147,7 @@ func (c *daemonFlowController) prepareNodeSpecs(rawNodes []mcp.FlowNodeSpec, def
 }
 
 func (c *daemonFlowController) launchResumeAsync(runID string) {
-	if c == nil || c.engine == nil || c.bgCtx.Err() != nil {
+	if c == nil || c.engine == nil || c.isClosed() {
 		return
 	}
 	rv, err := c.engine.GetRun(c.bgCtx, runID)
@@ -2105,7 +2168,9 @@ func (c *daemonFlowController) launchResumeAsync(runID string) {
 	if rv.OriginSessionID != nil {
 		originSessionID = strings.TrimSpace(*rv.OriginSessionID)
 	}
-	c.wg.Add(1)
+	if !c.tryAddBG() {
+		return
+	}
 	go func() {
 		defer c.wg.Done()
 		if rerr := c.engine.ResumeRun(c.bgCtx, runID); rerr != nil && !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, flow.ErrFlowRunAlreadyRunning) {
@@ -2125,6 +2190,9 @@ func (c *daemonFlowController) launchResumeAsync(runID string) {
 func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowCreateRequest) (mcp.FlowRunInfo, error) {
 	if c.engine == nil {
 		return mcp.FlowRunInfo{}, errors.New("flow engine not configured")
+	}
+	if c.isClosed() {
+		return mcp.FlowRunInfo{}, errors.New("flow controller is shutting down")
 	}
 	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
 		if _, ok := c.projectByID(strings.TrimSpace(*req.PrimaryProjectID)); !ok {
@@ -2165,9 +2233,8 @@ func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowC
 	if err != nil {
 		return mcp.FlowRunInfo{}, err
 	}
-	if req.Start {
+	if req.Start && c.tryAddBG() {
 		runID := rv.ID
-		c.wg.Add(1)
 		go func() {
 			defer c.wg.Done()
 			if _, eerr := c.engine.ExecuteRun(c.bgCtx, runID); eerr != nil && !errors.Is(eerr, context.Canceled) {
@@ -2519,6 +2586,7 @@ func newDaemonSwarmEngine(
 	bundle config.Bundle,
 	store *db.Store,
 	stack *executionStack,
+	broker *policy.Broker,
 	bus *notify.EventBus,
 	configDir, ipcSock, aceBin string,
 ) *swarm.SwarmEngine {
@@ -2531,6 +2599,9 @@ func newDaemonSwarmEngine(
 		acpMgr = stack.acpMgr
 		mcpSrv = stack.mcpSrv
 		quotaGuard = stack.quotaGuard
+		if broker == nil {
+			broker = stack.broker
+		}
 	}
 	if strings.TrimSpace(aceBin) == "" {
 		aceBin = "ace-lab"
@@ -2580,6 +2651,13 @@ func newDaemonSwarmEngine(
 		return ""
 	}
 
+	validateWorktreePath := func(worktreePath string) error {
+		if isAllowedManagedWorktreePath(bundle, store, worktreePath, true) {
+			return nil
+		}
+		return errors.New("worktree_path must match a configured project root, managed worktree, or managed scratch directory")
+	}
+
 	staticPrefixBuilder := func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string {
 		loaded, err := knowledge.LoadSessionKnowledgeForProject(
 			bundle.Daemon.KnowledgeDir,
@@ -2595,22 +2673,24 @@ func newDaemonSwarmEngine(
 	}
 
 	return swarm.NewSwarmEngine(swarm.Options{
-		DB:                  store,
-		ACP:                 acpMgr,
-		MCP:                 mcpSrv,
-		Quota:               quotaGuard,
-		Bus:                 bus,
-		SwarmCfg:            bundle.Daemon.Swarm,
-		Engines:             bundle.Engines,
-		Routing:             bundle.Routing,
-		Profiles:            bundle.Profiles,
-		ResolveProjectPath:  resolveProjectPath,
-		StaticPrefixBuilder: staticPrefixBuilder,
-		RuntimeDir:          bundle.Daemon.RuntimeDir,
-		ACECommand:          aceBin,
-		IPCSock:             ipcSock,
-		KnowledgeDir:        bundle.Daemon.KnowledgeDir,
-		VendorSkillsDir:     bundle.Daemon.VendorSkillsDir,
-		Clock:               config.RealClock{},
+		DB:                   store,
+		ACP:                  acpMgr,
+		MCP:                  mcpSrv,
+		Policy:               broker,
+		ValidateWorktreePath: validateWorktreePath,
+		Quota:                quotaGuard,
+		Bus:                  bus,
+		SwarmCfg:             bundle.Daemon.Swarm,
+		Engines:              bundle.Engines,
+		Routing:              bundle.Routing,
+		Profiles:             bundle.Profiles,
+		ResolveProjectPath:   resolveProjectPath,
+		StaticPrefixBuilder:  staticPrefixBuilder,
+		RuntimeDir:           bundle.Daemon.RuntimeDir,
+		ACECommand:           aceBin,
+		IPCSock:              ipcSock,
+		KnowledgeDir:         bundle.Daemon.KnowledgeDir,
+		VendorSkillsDir:      bundle.Daemon.VendorSkillsDir,
+		Clock:                config.RealClock{},
 	})
 }

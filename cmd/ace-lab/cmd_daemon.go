@@ -173,7 +173,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := stack.mcpSrv.SetFlowController(flowCtrl); err != nil {
 		return fmt.Errorf("daemon: register flow MCP tools: %w", err)
 	}
-	swarmEngine := newDaemonSwarmEngine(bundle, store, stack, bus, stack.configDir, sockPath, aceBin)
+	swarmEngine := newDaemonSwarmEngine(bundle, store, stack, stack.broker, bus, stack.configDir, sockPath, aceBin)
 	if err := stack.mcpSrv.SetSwarmController(swarmEngine); err != nil {
 		return fmt.Errorf("daemon: register swarm MCP tools: %w", err)
 	}
@@ -396,38 +396,53 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	phase1Cancel()
 
-	// Phase 2: stop active turns, shut down active swarms before warm ACP workers, capture shadow
-	// git checkpoints for active git-backed sessions, and shut down warm ACP workers + local/offload
-	// executors in parallel while preserving prompt_queue.
-	phase2Ctx, phase2Cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Phase 2: shut down active swarms, flow controller, and server turns BEFORE warm ACP workers,
+	// capture shadow git checkpoints for active git-backed sessions, and shut down warm ACP workers
+	// + local/offload executors in parallel while preserving prompt_queue. Each stage uses its own
+	// bounded timeout context so a slow upstream drain cannot starve downstream stages.
 	if swarmEngine != nil {
-		if swErr := swarmEngine.Shutdown(phase2Ctx); swErr != nil {
+		swarmShutCtx, swarmShutCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		if swErr := swarmEngine.Shutdown(swarmShutCtx); swErr != nil {
 			serveErr = errors.Join(serveErr, swErr)
 		}
+		swarmShutCancel()
 	}
-	if serr := srv.Shutdown(phase2Ctx); serr != nil {
+	if flowCtrl != nil {
+		flowShutCtx, flowShutCancel := context.WithTimeout(context.Background(), 4*time.Second)
+		if fErr := flowCtrl.ShutdownContext(flowShutCtx); fErr != nil {
+			serveErr = errors.Join(serveErr, fmt.Errorf("flow controller shutdown: %w", fErr))
+		}
+		flowShutCancel()
+	}
+	srvShutCtx, srvShutCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	if serr := srv.Shutdown(srvShutCtx); serr != nil {
 		serveErr = errors.Join(serveErr, serr)
 	}
-	captureActiveSessionCheckpoints(phase2Ctx, store, cpMgr, stderr)
+	srvShutCancel()
+
+	cpCtx, cpCancel := context.WithTimeout(context.Background(), 4*time.Second)
+	captureActiveSessionCheckpoints(cpCtx, store, cpMgr, stderr)
+	cpCancel()
+
+	workerShutCtx, workerShutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	var shutWG sync.WaitGroup
 	var execShutErr error
 	shutWG.Add(2)
 	go func() {
 		defer shutWG.Done()
-		stack.acpMgr.Shutdown(phase2Ctx)
+		stack.acpMgr.Shutdown(workerShutCtx)
 	}()
 	go func() {
 		defer shutWG.Done()
-		execShutErr = stack.execRouter.Shutdown(phase2Ctx)
+		execShutErr = stack.execRouter.Shutdown(workerShutCtx)
 	}()
 	shutWG.Wait()
+	workerShutCancel()
 	if execShutErr != nil {
 		serveErr = errors.Join(serveErr, execShutErr)
 	}
-	flowCtrl.Shutdown()
 	bgCancel()
 	bgWG.Wait()
-	phase2Cancel()
 
 	// Phase 3: close IPC and compat listeners cleanly with a fresh bounded context.
 	phase3Ctx, phase3Cancel := context.WithTimeout(context.Background(), 2*time.Second)
