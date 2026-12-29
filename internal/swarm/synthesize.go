@@ -26,17 +26,26 @@ const (
 )
 
 var (
-	seqRefRe      = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9_])(?:seq\s*:\s*|#)(\d+)\b`)
+	seqRefRe = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9_])(?:seq\s*:\s*|#)(\d+)\b`)
+	// Leading structured verdict in title, optionally preceded by a seq/finding reference and delimiter.
+	titleLeadingVerdictRe = regexp.MustCompile(
+		`(?i)^\s*(?:[\[\(]\s*)?(?:(?:(?:finding|entry)\s+)?(?:seq\s*:\s*|#)\d+\s*[-–—:|,)\]\(\[]*\s*)?(confirmed|confirm|refuted|refute|false[\s_-]+positive|dismissed)\b`,
+	)
+	// Explicit "verdict: <label>" marker anywhere in title or detail.
+	explicitVerdictRe = regexp.MustCompile(
+		`(?i)\bverdict\s*:\s*(confirmed|confirm|refuted|refute|false[\s_-]+positive|dismissed)\b`,
+	)
+	// Negated refutation phrases stripped before unanchored fallback keyword matching.
+	negatedRefutePhraseRe = regexp.MustCompile(
+		`(?i)\bnot\s+(?:a\s+)?(?:false[\s_-]+positive|refuted|refute|invalid|rejected|dismissed)\b`,
+	)
 	refuteSignals = []string{
 		"refuted",
 		"false positive",
 		"false_positive",
-		"invalid",
+		"false-positive",
 		"dismissed",
 		"not a bug",
-		"rejected",
-		"verdict: refute",
-		"verdict:refute",
 	}
 )
 
@@ -46,10 +55,11 @@ type parsedGoFile struct {
 }
 
 type cachedDiskFile struct {
-	content string
-	lines   []string
-	goAST   *parsedGoFile
-	parsed  bool
+	content   string
+	lines     []string
+	truncated bool
+	goAST     *parsedGoFile
+	parsed    bool
 }
 
 type verifiedFinding struct {
@@ -73,6 +83,20 @@ func SynthesizeDigest(
 	members []MemberRow,
 	entries []mcp.SwarmBoardEntry,
 	preSctx SharedContext,
+) (Digest, map[int64]string) {
+	return SynthesizeDigestWithPolicy(ctx, run, members, entries, preSctx, nil)
+}
+
+// SynthesizeDigestWithPolicy behaves like SynthesizeDigest while consulting allowRead
+// before opening any workspace file on disk. Denied files remain VerifyUnverified
+// without being opened or leaking content-match verification results.
+func SynthesizeDigestWithPolicy(
+	ctx context.Context,
+	run RunRow,
+	members []MemberRow,
+	entries []mcp.SwarmBoardEntry,
+	preSctx SharedContext,
+	allowRead func(absPath string) bool,
 ) (Digest, map[int64]string) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -134,7 +158,7 @@ func SynthesizeDigest(
 	for _, e := range entries {
 		switch e.EntryKind {
 		case EntryFinding:
-			vf := verifyFindingEntry(worktreePath, e, fileCache)
+			vf := verifyFindingEntry(worktreePath, e, fileCache, allowRead)
 			findings = append(findings, vf)
 			findingBySeq[e.Seq] = vf
 			verStatuses[e.Seq] = vf.verifyStatus
@@ -143,7 +167,7 @@ func SynthesizeDigest(
 		}
 	}
 
-	sawAnchorAdj := applyAdjudications(worktreePath, adjudications, anchorMembers, findings, findingBySeq, fileCache)
+	sawAnchorAdj := applyAdjudications(worktreePath, adjudications, anchorMembers, findings, findingBySeq, fileCache, allowRead)
 	for _, vf := range findings {
 		verStatuses[vf.entry.Seq] = vf.verifyStatus
 	}
@@ -191,7 +215,20 @@ func SynthesizeDigest(
 	return digest, verStatuses
 }
 
-func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache map[string]*cachedDiskFile) *verifiedFinding {
+func isReadAllowed(allowRead func(absPath string) bool, absPath, logicalPath string) bool {
+	if allowRead == nil {
+		return true
+	}
+	if !allowRead(absPath) {
+		return false
+	}
+	if logicalPath != "" && logicalPath != absPath && !allowRead(logicalPath) {
+		return false
+	}
+	return true
+}
+
+func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache map[string]*cachedDiskFile, allowRead func(absPath string) bool) *verifiedFinding {
 	rawPath := strings.TrimSpace(entry.FilePath)
 	vf := &verifiedFinding{
 		entry:        entry,
@@ -203,8 +240,15 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache ma
 		vf.symbolBucket = resolveSymbolBucket("", nil, entry.LineStart, entry.Symbol)
 		return vf
 	}
+	if strings.TrimSpace(worktreePath) == "" {
+		vf.normPath = normalizeFallbackPath(rawPath)
+		vf.verifyStatus = VerifyUnverified
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		return vf
+	}
 
-	absPath, normRel, ok := resolveWorktreeFile(worktreePath, rawPath)
+	absPath, logicalPath, normRel, ok := resolveWorktreeFile(worktreePath, rawPath)
 	if !ok {
 		vf.normPath = normalizeFallbackPath(rawPath)
 		vf.verifyStatus = VerifyFileMissing
@@ -214,6 +258,13 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache ma
 	}
 	vf.normPath = normRel
 
+	if !isReadAllowed(allowRead, absPath, logicalPath) {
+		vf.verifyStatus = VerifyUnverified
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		return vf
+	}
+
 	cf, err := loadCachedDiskFile(absPath, cache)
 	if err != nil {
 		vf.verifyStatus = VerifyFileMissing
@@ -222,7 +273,11 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache ma
 		return vf
 	}
 
-	vf.verifyStatus = verifySnippetAndLines(cf, entry.LineStart, entry.LineEnd, entry.EvidenceSnippet)
+	if cf.truncated && max(entry.LineStart, entry.LineEnd) > len(cf.lines) {
+		vf.verifyStatus = VerifyUnverified
+	} else {
+		vf.verifyStatus = verifySnippetAndLines(cf, entry.LineStart, entry.LineEnd, entry.EvidenceSnippet)
+	}
 	goSym := extractGoEnclosingSymbol(cf, vf.normPath, entry.LineStart)
 	if goSym != "" {
 		vf.displaySym = goSym
@@ -235,6 +290,10 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache ma
 }
 
 func verifySnippetAndLines(cf *cachedDiskFile, lineStart, lineEnd int, snippet string) string {
+	maxLine := max(lineStart, lineEnd)
+	if cf.truncated && maxLine > len(cf.lines) {
+		return VerifyUnverified
+	}
 	if lineStart > len(cf.lines) {
 		return VerifySnippetMismatch
 	}
@@ -271,6 +330,9 @@ func verifySnippetAndLines(cf *cachedDiskFile, lineStart, lineEnd int, snippet s
 	if strings.Contains(normalizeWS(window), needle) {
 		return VerifyVerified
 	}
+	if cf.truncated && (lineStart <= 0 || maxLine >= len(cf.lines)) {
+		return VerifyUnverified
+	}
 	return VerifySnippetMismatch
 }
 
@@ -294,87 +356,102 @@ func strictRelPath(root, target string) (string, bool) {
 	return rel, true
 }
 
-func resolveWorktreeFile(worktreePath, rawPath string) (absPath, normRel string, ok bool) {
+func resolveWorktreeFile(worktreePath, rawPath string) (absPath, logicalPath, normRel string, ok bool) {
 	wt := strings.TrimSpace(worktreePath)
 	raw := strings.TrimSpace(rawPath)
 	if wt == "" || raw == "" || strings.ContainsRune(wt, 0) || strings.ContainsRune(raw, 0) {
-		return "", "", false
+		return "", "", "", false
 	}
 	if hasParentTraversalSegment(raw) {
-		return "", "", false
+		return "", "", "", false
 	}
 	absWT, err := filepath.Abs(wt)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	canonWT, err := filepath.EvalSymlinks(absWT)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	var candidate string
 	if filepath.IsAbs(raw) {
 		cleaned := filepath.Clean(raw)
-		if _, inAbs := strictRelPath(absWT, cleaned); !inAbs {
-			if _, inCanon := strictRelPath(canonWT, cleaned); !inCanon {
-				return "", "", false
-			}
+		if rel, inCanon := strictRelPath(canonWT, cleaned); inCanon {
+			candidate = filepath.Join(canonWT, rel)
+		} else if rel, inAbs := strictRelPath(absWT, cleaned); inAbs {
+			candidate = filepath.Join(canonWT, rel)
+		} else {
+			return "", "", "", false
 		}
-		candidate = cleaned
 	} else {
 		cleanedRel := filepath.Clean(raw)
 		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
-			return "", "", false
+			return "", "", "", false
 		}
 		candidate = filepath.Join(canonWT, cleanedRel)
 	}
 
 	canonTarget, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	rel, inside := strictRelPath(canonWT, canonTarget)
 	if !inside {
-		return "", "", false
+		return "", "", "", false
 	}
 	info, err := os.Stat(canonTarget)
-	if err != nil || info.IsDir() {
-		return "", "", false
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", "", false
 	}
-	return canonTarget, filepath.ToSlash(rel), true
+	return canonTarget, candidate, filepath.ToSlash(rel), true
 }
 
 func loadCachedDiskFile(absPath string, cache map[string]*cachedDiskFile) (*cachedDiskFile, error) {
 	if cf, ok := cache[absPath]; ok {
 		return cf, nil
 	}
-	data, err := readBoundedFile(absPath)
+	data, truncated, err := readBoundedFile(absPath)
 	if err != nil {
 		return nil, err
 	}
 	content := string(data)
 	cf := &cachedDiskFile{
-		content: content,
-		lines:   splitFileLines(content),
+		content:   content,
+		lines:     splitFileLines(content),
+		truncated: truncated,
 	}
 	cache[absPath] = cf
 	return cf, nil
 }
 
-func readBoundedFile(absPath string) (data []byte, retErr error) {
+func readBoundedFile(absPath string) (data []byte, truncated bool, retErr error) {
 	f, err := os.Open(absPath)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	raw, rerr := io.ReadAll(io.LimitReader(f, maxVerifyFileBytes))
+	fi, serr := f.Stat()
+	if serr != nil {
+		cerr := f.Close()
+		return nil, false, errors.Join(serr, cerr)
+	}
+	if !fi.Mode().IsRegular() {
+		cerr := f.Close()
+		return nil, false, errors.Join(errors.New("swarm: non-regular file"), cerr)
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxVerifyFileBytes+1))
 	cerr := f.Close()
 	if rerr != nil {
-		return nil, errors.Join(rerr, cerr)
+		return nil, false, errors.Join(rerr, cerr)
 	}
 	if cerr != nil {
-		return nil, cerr
+		return nil, false, cerr
 	}
-	return raw, nil
+	if len(raw) > maxVerifyFileBytes {
+		truncated = true
+		raw = raw[:maxVerifyFileBytes]
+	}
+	return raw, truncated, nil
 }
 
 func splitFileLines(content string) []string {
@@ -525,6 +602,7 @@ func applyAdjudications(
 	findings []*verifiedFinding,
 	findingBySeq map[int64]*verifiedFinding,
 	fileCache map[string]*cachedDiskFile,
+	allowRead func(absPath string) bool,
 ) bool {
 	if len(adjudications) == 0 {
 		return false
@@ -569,10 +647,12 @@ func applyAdjudications(
 		if len(matched) == 0 && strings.TrimSpace(adj.FilePath) != "" {
 			adjNormPath := normalizeFallbackPath(adj.FilePath)
 			var cf *cachedDiskFile
-			if absPath, normRel, ok := resolveWorktreeFile(worktreePath, adj.FilePath); ok {
+			if absPath, logicalPath, normRel, ok := resolveWorktreeFile(worktreePath, adj.FilePath); ok {
 				adjNormPath = normRel
-				if loaded, lerr := loadCachedDiskFile(absPath, fileCache); lerr == nil {
-					cf = loaded
+				if isReadAllowed(allowRead, absPath, logicalPath) {
+					if loaded, lerr := loadCachedDiskFile(absPath, fileCache); lerr == nil {
+						cf = loaded
+					}
 				}
 			}
 			adjSym := resolveSymbolBucket(adjNormPath, cf, adj.LineStart, adj.Symbol)
@@ -636,10 +716,29 @@ func extractExplicitSeqRefs(text string) []int64 {
 	return out
 }
 
+func classifyVerdictToken(tok string) string {
+	switch strings.ToLower(normalizeWS(tok)) {
+	case "confirmed", "confirm":
+		return "confirmed"
+	default:
+		return "refuted"
+	}
+}
+
 func classifyAdjudicationVerdict(title, detail string) string {
+	if m := titleLeadingVerdictRe.FindStringSubmatch(title); len(m) >= 2 {
+		return classifyVerdictToken(m[1])
+	}
+	if m := explicitVerdictRe.FindStringSubmatch(title); len(m) >= 2 {
+		return classifyVerdictToken(m[1])
+	}
+	if m := explicitVerdictRe.FindStringSubmatch(detail); len(m) >= 2 {
+		return classifyVerdictToken(m[1])
+	}
 	combined := strings.ToLower(normalizeWS(title + " " + detail))
+	sanitized := normalizeWS(negatedRefutePhraseRe.ReplaceAllString(combined, " "))
 	for _, sig := range refuteSignals {
-		if strings.Contains(combined, sig) {
+		if strings.Contains(sanitized, sig) {
 			return "refuted"
 		}
 	}
@@ -975,7 +1074,7 @@ func collectNotesAndQuestions(entries []mcp.SwarmBoardEntry, worktreePath string
 	}
 
 	normEntryPath := func(raw string) string {
-		if _, rel, ok := resolveWorktreeFile(worktreePath, raw); ok {
+		if _, _, rel, ok := resolveWorktreeFile(worktreePath, raw); ok {
 			return rel
 		}
 		return normalizeFallbackPath(raw)

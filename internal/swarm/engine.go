@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,58 +50,62 @@ const (
 
 // Options configures a SwarmEngine instance.
 type Options struct {
-	DB                  *db.Store
-	Store               *Store
-	ACP                 *acp.WorkerManager
-	MCP                 *mcp.Server
-	Quota               quota.Guard
-	Bus                 *notify.EventBus
-	SwarmCfg            config.SwarmConfig
-	Engines             config.EnginesConfig
-	Routing             config.RoutingConfig
-	Profiles            map[string]config.ModelBehaviorProfile
-	ResolveProjectPath  func(projectID string) string
-	BaseStaticPrefix    string
-	StaticPrefixBuilder func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
-	RuntimeDir          string
-	SteerDir            string
-	ACECommand          string
-	IPCSock             string
-	IPCToken            string
-	SkillsAddDir        string
-	KnowledgeDir        string
-	VendorSkillsDir     string
-	Clock               config.Clock
+	DB                   *db.Store
+	Store                *Store
+	ACP                  *acp.WorkerManager
+	MCP                  *mcp.Server
+	Policy               *policy.Broker
+	ValidateWorktreePath func(path string) error
+	Quota                quota.Guard
+	Bus                  *notify.EventBus
+	SwarmCfg             config.SwarmConfig
+	Engines              config.EnginesConfig
+	Routing              config.RoutingConfig
+	Profiles             map[string]config.ModelBehaviorProfile
+	ResolveProjectPath   func(projectID string) string
+	BaseStaticPrefix     string
+	StaticPrefixBuilder  func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
+	RuntimeDir           string
+	SteerDir             string
+	ACECommand           string
+	IPCSock              string
+	IPCToken             string
+	SkillsAddDir         string
+	KnowledgeDir         string
+	VendorSkillsDir      string
+	Clock                config.Clock
 }
 
 // SwarmEngine orchestrates read-only multi-agent swarms over ACP and MCP with
 // SQLite persistence, zero-token pre-hydration, collapsed quota fallback,
 // warm anchor phase-2 adjudication, and deterministic digest synthesis.
 type SwarmEngine struct {
-	store               *Store
-	acp                 *acp.WorkerManager
-	mcp                 *mcp.Server
-	quota               quota.Guard
-	bus                 *notify.EventBus
-	swarmCfg            config.SwarmConfig
-	engines             config.EnginesConfig
-	routing             config.RoutingConfig
-	profiles            map[string]config.ModelBehaviorProfile
-	resolveProjectPath  func(projectID string) string
-	baseStaticPrefix    string
-	staticPrefixBuilder func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
-	runtimeDir          string
-	steerDir            string
-	aceCommand          string
-	ipcSock             string
-	ipcToken            string
-	skillsAddDir        string
-	knowledgeDir        string
-	vendorSkillsDir     string
-	clock               config.Clock
+	store                *Store
+	acp                  *acp.WorkerManager
+	mcp                  *mcp.Server
+	policy               *policy.Broker
+	validateWorktreePath func(path string) error
+	quota                quota.Guard
+	bus                  *notify.EventBus
+	swarmCfg             config.SwarmConfig
+	engines              config.EnginesConfig
+	routing              config.RoutingConfig
+	profiles             map[string]config.ModelBehaviorProfile
+	resolveProjectPath   func(projectID string) string
+	baseStaticPrefix     string
+	staticPrefixBuilder  func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
+	runtimeDir           string
+	steerDir             string
+	aceCommand           string
+	ipcSock              string
+	ipcToken             string
+	skillsAddDir         string
+	knowledgeDir         string
+	vendorSkillsDir      string
+	clock                config.Clock
 
 	mu             sync.Mutex
-	shuttingDown   bool
+	shuttingDown   atomic.Bool
 	active         map[string]*activeRun
 	memberSessions map[string]*activeMemberRef
 }
@@ -131,26 +136,28 @@ type activeMemberRef struct {
 }
 
 type activeMember struct {
-	mu                sync.Mutex
-	plan              resolvedMemberPlan
-	sessionID         string
-	cancel            context.CancelFunc
-	canceled          bool
-	status            string
-	phase             string
-	toolCalls         int
-	seenToolIDs       map[string]struct{}
-	textPreview       string
-	reasoningPreview  string
-	inputTokens       int64
-	cachedInputTokens int64
-	outputTokens      int64
-	estCostUSD        float64
-	summaryText       string
-	errorSummary      string
-	startedAt         *int64
-	finishedAt        *int64
-	lastDeltaSentAt   time.Time
+	mu                      sync.Mutex
+	plan                    resolvedMemberPlan
+	sessionID               string
+	cancel                  context.CancelFunc
+	canceled                bool
+	status                  string
+	phase                   string
+	toolCalls               int
+	seenToolIDs             map[string]struct{}
+	textPreview             string
+	reasoningPreview        string
+	inputTokens             int64
+	cachedInputTokens       int64
+	outputTokens            int64
+	estCostUSD              float64
+	turnStreamedInputTokens int64
+	turnStreamedCostUSD     float64
+	summaryText             string
+	errorSummary            string
+	startedAt               *int64
+	finishedAt              *int64
+	lastDeltaSentAt         time.Time
 }
 
 type activeRun struct {
@@ -169,9 +176,9 @@ type activeRun struct {
 	maxCostUSD          float64
 	defaultMaxToolSteps int
 	effectiveMaxCap     int
+	fallbackMaxWorkers  int
 	memberTimeout       time.Duration
 	anchorTimeout       time.Duration
-	sharedStaticPrefix  string
 	preSctx             SharedContext
 	runCtx              context.Context
 	runCancel           context.CancelFunc
@@ -179,21 +186,22 @@ type activeRun struct {
 	memberFinishedCh    chan struct{}
 	memberWG            sync.WaitGroup
 
-	mu              sync.Mutex
-	phase           runPhase
-	canceled        bool
-	costExceeded    bool
-	members         map[string]*activeMember
-	memberOrder     []string
-	lensCount       int
-	nextAutoLensSeq int
-	pendingPhase1   int
-	anchorID        string
-	anchorSessionID string
-	anchorSucceeded bool
-	anchorUnpin     func()
-	anchorCleanup   func()
-	totalCostUSD    float64
+	mu                    sync.Mutex
+	phase                 runPhase
+	canceled              bool
+	costExceeded          bool
+	sharedStaticPrefixes  map[string]string
+	members               map[string]*activeMember
+	memberOrder           []string
+	reroutedFallbackCount int
+	nextAutoLensSeq       int
+	pendingPhase1         int
+	anchorID              string
+	anchorSessionID       string
+	anchorSucceeded       bool
+	anchorUnpin           func()
+	anchorCleanup         func()
+	totalCostUSD          float64
 }
 
 // NewSwarmEngine constructs a SwarmEngine from opts.
@@ -245,30 +253,36 @@ func NewSwarmEngine(opts Options) *SwarmEngine {
 	}
 
 	return &SwarmEngine{
-		store:               st,
-		acp:                 opts.ACP,
-		mcp:                 opts.MCP,
-		quota:               opts.Quota,
-		bus:                 opts.Bus,
-		swarmCfg:            scfg,
-		engines:             opts.Engines,
-		routing:             opts.Routing,
-		profiles:            profiles,
-		resolveProjectPath:  opts.ResolveProjectPath,
-		baseStaticPrefix:    opts.BaseStaticPrefix,
-		staticPrefixBuilder: opts.StaticPrefixBuilder,
-		runtimeDir:          strings.TrimSpace(opts.RuntimeDir),
-		steerDir:            strings.TrimSpace(opts.SteerDir),
-		aceCommand:          strings.TrimSpace(opts.ACECommand),
-		ipcSock:             strings.TrimSpace(opts.IPCSock),
-		ipcToken:            strings.TrimSpace(opts.IPCToken),
-		skillsAddDir:        strings.TrimSpace(opts.SkillsAddDir),
-		knowledgeDir:        strings.TrimSpace(opts.KnowledgeDir),
-		vendorSkillsDir:     strings.TrimSpace(opts.VendorSkillsDir),
-		clock:               clk,
-		active:              make(map[string]*activeRun),
-		memberSessions:      make(map[string]*activeMemberRef),
+		store:                st,
+		acp:                  opts.ACP,
+		mcp:                  opts.MCP,
+		policy:               opts.Policy,
+		validateWorktreePath: opts.ValidateWorktreePath,
+		quota:                opts.Quota,
+		bus:                  opts.Bus,
+		swarmCfg:             scfg,
+		engines:              opts.Engines,
+		routing:              opts.Routing,
+		profiles:             profiles,
+		resolveProjectPath:   opts.ResolveProjectPath,
+		baseStaticPrefix:     opts.BaseStaticPrefix,
+		staticPrefixBuilder:  opts.StaticPrefixBuilder,
+		runtimeDir:           strings.TrimSpace(opts.RuntimeDir),
+		steerDir:             strings.TrimSpace(opts.SteerDir),
+		aceCommand:           strings.TrimSpace(opts.ACECommand),
+		ipcSock:              strings.TrimSpace(opts.IPCSock),
+		ipcToken:             strings.TrimSpace(opts.IPCToken),
+		skillsAddDir:         strings.TrimSpace(opts.SkillsAddDir),
+		knowledgeDir:         strings.TrimSpace(opts.KnowledgeDir),
+		vendorSkillsDir:      strings.TrimSpace(opts.VendorSkillsDir),
+		clock:                clk,
+		active:               make(map[string]*activeRun),
+		memberSessions:       make(map[string]*activeMemberRef),
 	}
+}
+
+func (e *SwarmEngine) isShuttingDown() bool {
+	return e != nil && e.shuttingDown.Load()
 }
 
 func (ar *activeRun) currentPhase() runPhase {
@@ -308,10 +322,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e.mu.Lock()
-	down := e.shuttingDown
-	e.mu.Unlock()
-	if down {
+	if e.isShuttingDown() {
 		return mcp.SwarmRunInfo{}, errors.New("swarm: engine is shutting down")
 	}
 
@@ -414,16 +425,24 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		}
 	}
 
+	anchorCount := 0
+	if includeAnchor {
+		anchorCount = 1
+	}
+	if anchorCount > effectiveMaxCap {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: anchor requires 1 slot but cap is %d", ErrSwarmCapExceeded, effectiveMaxCap)
+	}
+
 	if req.WorkerCount != nil {
 		if *req.WorkerCount < 1 {
 			return mcp.SwarmRunInfo{}, fmt.Errorf("%w: worker_count must be >= 1", ErrSwarmInvalidSpec)
 		}
-		if *req.WorkerCount > effectiveMaxCap {
-			return mcp.SwarmRunInfo{}, fmt.Errorf("%w: worker_count %d exceeds cap %d", ErrSwarmCapExceeded, *req.WorkerCount, effectiveMaxCap)
+		if *req.WorkerCount+anchorCount > effectiveMaxCap {
+			return mcp.SwarmRunInfo{}, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, *req.WorkerCount+anchorCount, *req.WorkerCount, anchorCount, effectiveMaxCap)
 		}
 	}
-	if len(req.Lenses) > effectiveMaxCap {
-		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: lenses count %d exceeds cap %d", ErrSwarmCapExceeded, len(req.Lenses), effectiveMaxCap)
+	if len(req.Lenses)+anchorCount > effectiveMaxCap {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(req.Lenses)+anchorCount, len(req.Lenses), anchorCount, effectiveMaxCap)
 	}
 
 	memberTimeout := defaultMemberTimeout
@@ -465,6 +484,11 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	if worktreePath == "" && primaryProjectID != nil && e.resolveProjectPath != nil {
 		worktreePath = strings.TrimSpace(e.resolveProjectPath(*primaryProjectID))
 	}
+	if worktreePath != "" && e.validateWorktreePath != nil {
+		if verr := e.validateWorktreePath(worktreePath); verr != nil {
+			return mcp.SwarmRunInfo{}, fmt.Errorf("%w: invalid worktree_path: %w", ErrSwarmInvalidSpec, verr)
+		}
+	}
 
 	lensPlans, anchorPlan, err := e.resolveMemberPlans(
 		ctx, kind, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps,
@@ -477,7 +501,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	if hasPreset && presetCfg.FallbackMaxWorkers > 0 {
 		fallbackMax = presetCfg.FallbackMaxWorkers
 	}
-	lensPlans, anchorPlan, err = e.applyCollapsedQuotaFallback(ctx, lensPlans, anchorPlan, fallbackMax)
+	lensPlans, anchorPlan, reroutedCount, err := e.applyCollapsedQuotaFallback(ctx, lensPlans, anchorPlan, fallbackMax)
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
 	}
@@ -506,15 +530,14 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	}
 
 	sctx := BuildSharedContext(ctx, worktreePath, diffRef)
-	basePrefix := e.baseStaticPrefix
-	if e.staticPrefixBuilder != nil {
-		pidStr := ""
-		if primaryProjectID != nil {
-			pidStr = *primaryProjectID
+	sharedStaticPrefixes := make(map[string]string, len(allPlans))
+	for _, p := range allPlans {
+		key := strings.TrimSpace(p.profileID)
+		if _, ok := sharedStaticPrefixes[key]; ok {
+			continue
 		}
-		basePrefix = e.staticPrefixBuilder(pidStr, worktreePath, allPlans[0].profile)
+		sharedStaticPrefixes[key] = e.buildStaticPrefixForProfile(primaryProjectID, worktreePath, goal, sctx, p.profile)
 	}
-	sharedStaticPrefix := BuildSharedStaticPrefix(basePrefix, goal, sctx)
 
 	runID := ulid.Make().String()
 	nowUnix := e.clock.Now().Unix()
@@ -571,35 +594,36 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	ar := &activeRun{
-		id:                  runID,
-		originSessionID:     originSID,
-		primaryProjectID:    cloneStrPtr(primaryProjectID),
-		kind:                kind,
-		preset:              presetName,
-		isolationMode:       isolationMode,
-		title:               title,
-		goal:                goal,
-		worktreePath:        worktreePath,
-		diffRef:             diffRef,
-		anchorAdjudicates:   anchorAdjudicates,
-		quorum:              quorum,
-		maxCostUSD:          maxCostUSD,
-		defaultMaxToolSteps: defaultMaxSteps,
-		effectiveMaxCap:     effectiveMaxCap,
-		memberTimeout:       memberTimeout,
-		anchorTimeout:       anchorTimeout,
-		sharedStaticPrefix:  sharedStaticPrefix,
-		preSctx:             sctx,
-		runCtx:              runCtx,
-		runCancel:           runCancel,
-		doneCh:              make(chan struct{}),
-		memberFinishedCh:    make(chan struct{}, 1),
-		phase:               phaseRunningMembers,
-		members:             make(map[string]*activeMember, len(allPlans)),
-		memberOrder:         make([]string, 0, len(allPlans)),
-		lensCount:           len(lensPlans),
-		nextAutoLensSeq:     len(lensPlans),
-		pendingPhase1:       len(allPlans),
+		id:                    runID,
+		originSessionID:       originSID,
+		primaryProjectID:      cloneStrPtr(primaryProjectID),
+		kind:                  kind,
+		preset:                presetName,
+		isolationMode:         isolationMode,
+		title:                 title,
+		goal:                  goal,
+		worktreePath:          worktreePath,
+		diffRef:               diffRef,
+		anchorAdjudicates:     anchorAdjudicates,
+		quorum:                quorum,
+		maxCostUSD:            maxCostUSD,
+		defaultMaxToolSteps:   defaultMaxSteps,
+		effectiveMaxCap:       effectiveMaxCap,
+		fallbackMaxWorkers:    fallbackMax,
+		memberTimeout:         memberTimeout,
+		anchorTimeout:         anchorTimeout,
+		preSctx:               sctx,
+		runCtx:                runCtx,
+		runCancel:             runCancel,
+		doneCh:                make(chan struct{}),
+		memberFinishedCh:      make(chan struct{}, 1),
+		phase:                 phaseRunningMembers,
+		sharedStaticPrefixes:  sharedStaticPrefixes,
+		members:               make(map[string]*activeMember, len(allPlans)),
+		memberOrder:           make([]string, 0, len(allPlans)),
+		reroutedFallbackCount: reroutedCount,
+		nextAutoLensSeq:       len(lensPlans),
+		pendingPhase1:         len(allPlans),
 	}
 
 	for _, p := range allPlans {
@@ -618,7 +642,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	}
 
 	e.mu.Lock()
-	if e.shuttingDown {
+	if e.shuttingDown.Load() {
 		e.mu.Unlock()
 		runCancel()
 		return mcp.SwarmRunInfo{}, errors.New("swarm: engine is shutting down")
@@ -669,6 +693,59 @@ func defaultLensRole(kind string) string {
 	return string(config.RoleFast)
 }
 
+func (e *SwarmEngine) buildStaticPrefixForProfile(primaryProjectID *string, worktreePath, goal string, sctx SharedContext, prof config.ModelBehaviorProfile) string {
+	basePrefix := e.baseStaticPrefix
+	if e.staticPrefixBuilder != nil {
+		pidStr := ""
+		if primaryProjectID != nil {
+			pidStr = *primaryProjectID
+		}
+		basePrefix = e.staticPrefixBuilder(pidStr, worktreePath, prof)
+	}
+	return BuildSharedStaticPrefix(basePrefix, goal, sctx)
+}
+
+func (e *SwarmEngine) staticPrefixForMember(ar *activeRun, profileID string, prof config.ModelBehaviorProfile) string {
+	key := strings.TrimSpace(profileID)
+	ar.mu.Lock()
+	if pfx, ok := ar.sharedStaticPrefixes[key]; ok {
+		ar.mu.Unlock()
+		return pfx
+	}
+	ar.mu.Unlock()
+
+	built := e.buildStaticPrefixForProfile(ar.primaryProjectID, ar.worktreePath, ar.goal, ar.preSctx, prof)
+
+	ar.mu.Lock()
+	if ar.sharedStaticPrefixes == nil {
+		ar.sharedStaticPrefixes = make(map[string]string)
+	}
+	if existing, ok := ar.sharedStaticPrefixes[key]; ok {
+		ar.mu.Unlock()
+		return existing
+	}
+	ar.sharedStaticPrefixes[key] = built
+	ar.mu.Unlock()
+	return built
+}
+
+func (e *SwarmEngine) synthesisAllowRead(ar *activeRun) func(absPath string) bool {
+	if e == nil || e.policy == nil || ar == nil {
+		return nil
+	}
+	polCtx := policy.SessionContext{
+		SessionID:              "swarm-" + ar.id + "-synthesizer",
+		PrimaryProjectID:       cloneStrPtr(ar.primaryProjectID),
+		WorktreePath:           ar.worktreePath,
+		Mode:                   "ask_plan",
+		EditStrategyMode:       "read_only",
+		BlockShellFileMutation: true,
+	}
+	return func(absPath string) bool {
+		return e.policy.CheckPathAccess(polCtx, absPath, policy.AccessRead) == nil
+	}
+}
+
 func (e *SwarmEngine) resolveMemberPlans(
 	_ context.Context,
 	kind string,
@@ -681,10 +758,25 @@ func (e *SwarmEngine) resolveMemberPlans(
 	effectiveMaxCap int,
 	defaultMaxSteps int,
 ) ([]resolvedMemberPlan, *resolvedMemberPlan, error) {
+	anchorCount := 0
+	if includeAnchor {
+		anchorCount = 1
+	}
+	if anchorCount > effectiveMaxCap {
+		return nil, nil, fmt.Errorf("%w: anchor requires 1 slot but cap is %d", ErrSwarmCapExceeded, effectiveMaxCap)
+	}
+	maxLenses := effectiveMaxCap - anchorCount
+
 	rawLenses := make([]mcp.SwarmLensSpec, 0)
 	if len(reqLenses) > 0 {
+		if len(reqLenses) > maxLenses {
+			return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(reqLenses)+anchorCount, len(reqLenses), anchorCount, effectiveMaxCap)
+		}
 		rawLenses = append(rawLenses, reqLenses...)
 		if workerCount != nil {
+			if *workerCount > maxLenses {
+				return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, *workerCount+anchorCount, *workerCount, anchorCount, effectiveMaxCap)
+			}
 			if *workerCount < len(rawLenses) {
 				rawLenses = rawLenses[:*workerCount]
 			} else if *workerCount > len(rawLenses) {
@@ -710,8 +802,11 @@ func (e *SwarmEngine) resolveMemberPlans(
 		default:
 			targetCount = 2
 		}
-		if workerCount == nil && targetCount > effectiveMaxCap {
-			targetCount = effectiveMaxCap
+		if workerCount != nil && targetCount > maxLenses {
+			return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, targetCount+anchorCount, targetCount, anchorCount, effectiveMaxCap)
+		}
+		if workerCount == nil && targetCount > maxLenses {
+			targetCount = maxLenses
 		}
 		if targetCount <= 0 && !includeAnchor {
 			targetCount = 1
@@ -792,6 +887,14 @@ func (e *SwarmEngine) resolveMemberPlans(
 			return nil, nil, err
 		}
 		anchorPlan = &plan
+	}
+
+	totalMembers := len(lensPlans)
+	if anchorPlan != nil {
+		totalMembers++
+	}
+	if totalMembers > effectiveMaxCap {
+		return nil, nil, fmt.Errorf("%w: total workers %d exceeds cap %d", ErrSwarmCapExceeded, totalMembers, effectiveMaxCap)
 	}
 
 	return lensPlans, anchorPlan, nil
@@ -955,20 +1058,41 @@ func (e *SwarmEngine) resolveReadOnlyProfile(profileID, modelID string) (config.
 		}
 		prof = cloneProfile(p)
 	} else {
-		for id, p := range e.profiles {
-			matched := false
+		ids := make([]string, 0, len(e.profiles))
+		for id := range e.profiles {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		var wildcardID string
+		for _, id := range ids {
+			p := e.profiles[id]
+			specificMatch := false
+			wildcardMatch := false
 			for _, pat := range p.MatchPatterns {
 				ok, err := glob.MatchGlobstar(pat, modelID)
-				if err == nil && ok {
-					matched = true
+				if err != nil || !ok {
+					continue
+				}
+				trimmedPat := strings.TrimSpace(pat)
+				if trimmedPat == "*" || trimmedPat == "**" {
+					wildcardMatch = true
+				} else {
+					specificMatch = true
 					break
 				}
 			}
-			if matched {
+			if specificMatch {
 				prof = cloneProfile(p)
 				resolvedID = id
 				break
 			}
+			if wildcardMatch && wildcardID == "" {
+				wildcardID = id
+			}
+		}
+		if resolvedID == "" && wildcardID != "" {
+			prof = cloneProfile(e.profiles[wildcardID])
+			resolvedID = wildcardID
 		}
 		if resolvedID == "" {
 			prof = config.ModelBehaviorProfile{
@@ -987,14 +1111,40 @@ func (e *SwarmEngine) resolveReadOnlyProfile(profileID, modelID string) (config.
 	return prof, resolvedID, nil
 }
 
+func (e *SwarmEngine) resolveFallbackReadOnlyProfile(fbEngine, fbModel string) (config.ModelBehaviorProfile, string, string, error) {
+	var catProfileID string
+	var catEffort string
+	for _, cat := range e.routing.Models {
+		if cat.Model == fbModel && strings.TrimSpace(cat.Engine) == fbEngine {
+			catProfileID = strings.TrimSpace(cat.BehaviorProfile)
+			catEffort = strings.TrimSpace(cat.DefaultEffort)
+			break
+		}
+	}
+	if catProfileID == "" && catEffort == "" {
+		for _, cat := range e.routing.Models {
+			if cat.Model == fbModel && strings.TrimSpace(cat.Engine) == "" {
+				catProfileID = strings.TrimSpace(cat.BehaviorProfile)
+				catEffort = strings.TrimSpace(cat.DefaultEffort)
+				break
+			}
+		}
+	}
+	prof, profID, err := e.resolveReadOnlyProfile(catProfileID, fbModel)
+	if err != nil {
+		return config.ModelBehaviorProfile{}, "", "", err
+	}
+	return prof, profID, catEffort, nil
+}
+
 func (e *SwarmEngine) applyCollapsedQuotaFallback(
 	ctx context.Context,
 	lenses []resolvedMemberPlan,
 	anchor *resolvedMemberPlan,
 	fallbackMax int,
-) ([]resolvedMemberPlan, *resolvedMemberPlan, error) {
+) ([]resolvedMemberPlan, *resolvedMemberPlan, int, error) {
 	if e.quota == nil {
-		return lenses, anchor, nil
+		return lenses, anchor, 0, nil
 	}
 	if fallbackMax <= 0 {
 		fallbackMax = defaultFallbackMaxLens
@@ -1009,6 +1159,8 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 		fbEngine      string
 		fbModel       string
 		fbEffort      string
+		fbProfileID   string
+		fbProfile     config.ModelBehaviorProfile
 	}
 	cache := make(map[bucketKey]probeResult)
 	insp, hasInsp := e.quota.(quota.BucketPolicyInspector)
@@ -1032,11 +1184,24 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 					if derr := checkDisallowedModel(fbMod, e.routing.DisallowModels); derr != nil {
 						return probeResult{}, derr
 					}
+					fbProf, fbProfID, catEffort, perr := e.resolveFallbackReadOnlyProfile(fbEng, fbMod)
+					if perr != nil {
+						return probeResult{}, perr
+					}
+					fbEff := strings.TrimSpace(pol.FallbackEffort)
+					if fbEff == "" {
+						fbEff = catEffort
+					}
+					if fbEff != "" && !config.IsValidEffortLevel(fbEff) {
+						return probeResult{}, fmt.Errorf("%w: quota fallback invalid effort %q", ErrSwarmInvalidSpec, fbEff)
+					}
 					pr = probeResult{
 						needsFallback: true,
 						fbEngine:      fbEng,
 						fbModel:       fbMod,
-						fbEffort:      strings.TrimSpace(pol.FallbackEffort),
+						fbEffort:      fbEff,
+						fbProfileID:   fbProfID,
+						fbProfile:     fbProf,
 					}
 				}
 			}
@@ -1050,7 +1215,7 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 	for _, p := range lenses {
 		pr, err := probe(p.engineID, p.modelID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
 		if pr.needsFallback {
 			if reroutedCount >= fallbackMax {
@@ -1063,6 +1228,8 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			if pr.fbEffort != "" {
 				p.effort = pr.fbEffort
 			}
+			p.profileID = pr.fbProfileID
+			p.profile = cloneProfile(pr.fbProfile)
 			p.rerouted = true
 		}
 		outLenses = append(outLenses, p)
@@ -1071,9 +1238,10 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 	if anchor != nil {
 		pr, err := probe(anchor.engineID, anchor.modelID)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
 		if pr.needsFallback {
+			reroutedCount++
 			cp := *anchor
 			cp.engineID = pr.fbEngine
 			cp.engineSpec = e.engines.Engines[pr.fbEngine]
@@ -1081,12 +1249,14 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			if pr.fbEffort != "" {
 				cp.effort = pr.fbEffort
 			}
+			cp.profileID = pr.fbProfileID
+			cp.profile = cloneProfile(pr.fbProfile)
 			cp.rerouted = true
 			anchor = &cp
 		}
 	}
 
-	return outLenses, anchor, nil
+	return outLenses, anchor, reroutedCount, nil
 }
 
 func (e *SwarmEngine) runCoordinator(ar *activeRun) {
@@ -1115,11 +1285,7 @@ func (e *SwarmEngine) runCoordinator(ar *activeRun) {
 				c()
 			}
 			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			for _, sid := range sids {
-				if serr := e.acp.StopSession(stopCtx, sid); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
-					log.Printf("swarm: stop member session %s on cancel: %v", sid, serr)
-				}
-			}
+			e.stopMemberSessionsConcurrently(stopCtx, sids)
 			stopCancel()
 			goto waitPhase1Done
 		}
@@ -1136,12 +1302,14 @@ waitPhase1Done:
 	}
 	e.publishRunUpdated(ar, StatusAdjudicating, false, ar.currentTotalCost())
 
+	allowRead := e.synthesisAllowRead(ar)
+
 	phase1Entries, err := e.listAllEntries(dbCtx, ar.id)
 	if err != nil {
 		log.Printf("swarm: list phase1 entries for %s: %v", ar.id, err)
 	}
 	runSnap, memberRows := ar.snapshotRows(StatusAdjudicating, false)
-	_, p1VerMap := SynthesizeDigest(dbCtx, runSnap, memberRows, phase1Entries, ar.preSctx)
+	_, p1VerMap := SynthesizeDigestWithPolicy(dbCtx, runSnap, memberRows, phase1Entries, ar.preSctx, allowRead)
 	e.persistEntryVerifications(dbCtx, phase1Entries, p1VerMap)
 
 	phase1Findings := make([]mcp.SwarmBoardEntry, 0)
@@ -1200,7 +1368,7 @@ waitPhase1Done:
 	}
 
 	finalRunSnap.Status = finalStatus
-	digest, finalVerMap := SynthesizeDigest(dbCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx)
+	digest, finalVerMap := SynthesizeDigestWithPolicy(dbCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx, allowRead)
 	digest.Status = finalStatus
 	digest.AnchorAdjudicated = anchorAdjudicated
 	digest.Summary = buildDigestSummary(digest)
@@ -1241,6 +1409,8 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 	am.mu.Lock()
 	am.status = MemberAdjudicating
 	am.phase = "adjudicating"
+	am.turnStreamedInputTokens = 0
+	am.turnStreamedCostUSD = 0
 	preToolCalls := am.toolCalls
 	rowStart := am.toRowLocked(ar.id)
 	am.mu.Unlock()
@@ -1282,14 +1452,19 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 	if preToolCalls+res.ToolCalls > am.toolCalls {
 		am.toolCalls = preToolCalls + res.ToolCalls
 	}
-	var turnCost float64
+	var remCost float64
 	if res.Trace != nil && res.Trace.Usage != nil {
 		u := res.Trace.Usage
-		am.inputTokens += u.InputTokens
+		if remIn := u.InputTokens - am.turnStreamedInputTokens; remIn > 0 {
+			am.inputTokens += remIn
+		}
 		am.cachedInputTokens += u.CachedReadTokens
 		am.outputTokens += u.OutputTokens
-		turnCost = e.estimateUsageCost(am.plan.engineID, am.plan.modelID, u)
-		am.estCostUSD += turnCost
+		turnCost := e.estimateUsageCost(am.plan.engineID, am.plan.modelID, u)
+		if rem := turnCost - am.turnStreamedCostUSD; rem > 0 {
+			remCost = rem
+			am.estCostUSD += remCost
+		}
 	}
 	am.status = MemberDone
 	if err == nil {
@@ -1304,8 +1479,10 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 	rowEnd := am.toRowLocked(ar.id)
 	am.mu.Unlock()
 
-	if turnCost > 0 {
-		ar.addCost(turnCost)
+	if remCost > 0 {
+		if _, exceeded := ar.addCost(remCost); exceeded {
+			ar.runCancel()
+		}
 	}
 	if uerr := e.store.UpdateMemberProgress(dbCtx, ar.id, am.plan.memberID, rowEnd); uerr != nil {
 		log.Printf("swarm: update anchor post-phase2 %s/%s: %v", ar.id, am.plan.memberID, uerr)
@@ -1343,22 +1520,22 @@ func BuildAdjudicationPrompt(findings []mcp.SwarmBoardEntry) string {
 	for _, f := range findings {
 		fmt.Fprintf(&b, "- seq:%d member=%s severity=%s category=%s verification=%s file=%s:%d-%d symbol=%s\n",
 			f.Seq,
-			neutralizeClosingTag(strings.TrimSpace(f.MemberID), "</candidate-findings>"),
-			neutralizeClosingTag(strings.TrimSpace(f.Severity), "</candidate-findings>"),
-			neutralizeClosingTag(strings.TrimSpace(f.Category), "</candidate-findings>"),
-			neutralizeClosingTag(strings.TrimSpace(f.VerificationStatus), "</candidate-findings>"),
-			neutralizeClosingTag(strings.TrimSpace(f.FilePath), "</candidate-findings>"),
+			SanitizeSingleLineField(f.MemberID),
+			SanitizeSingleLineField(f.Severity),
+			SanitizeSingleLineField(f.Category),
+			SanitizeSingleLineField(f.VerificationStatus),
+			SanitizeSingleLineField(f.FilePath),
 			f.LineStart, f.LineEnd,
-			neutralizeClosingTag(strings.TrimSpace(f.Symbol), "</candidate-findings>"),
+			SanitizeSingleLineField(f.Symbol),
 		)
-		if t := strings.TrimSpace(f.Title); t != "" {
-			fmt.Fprintf(&b, "  title: %s\n", neutralizeClosingTag(t, "</candidate-findings>"))
+		if t := SanitizeSingleLineField(f.Title); t != "" {
+			fmt.Fprintf(&b, "  title: %s\n", t)
 		}
-		if d := strings.TrimSpace(f.Detail); d != "" {
-			fmt.Fprintf(&b, "  detail: %s\n", neutralizeClosingTag(procutil.TruncateUTF8Bytes(d, 512), "</candidate-findings>"))
+		if d := SanitizeSingleLineField(procutil.TruncateUTF8Bytes(strings.TrimSpace(f.Detail), 512)); d != "" {
+			fmt.Fprintf(&b, "  detail: %s\n", d)
 		}
-		if s := strings.TrimSpace(f.EvidenceSnippet); s != "" {
-			fmt.Fprintf(&b, "  snippet: %s\n", neutralizeClosingTag(procutil.TruncateUTF8Bytes(s, 256), "</candidate-findings>"))
+		if s := SanitizeSingleLineField(procutil.TruncateUTF8Bytes(strings.TrimSpace(f.EvidenceSnippet), 256)); s != "" {
+			fmt.Fprintf(&b, "  snippet: %s\n", s)
 		}
 	}
 	b.WriteString("</candidate-findings>")
@@ -1570,6 +1747,8 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	am.mu.Lock()
 	am.status = MemberRunning
 	am.phase = "phase1"
+	am.turnStreamedInputTokens = 0
+	am.turnStreamedCostUSD = 0
 	am.startedAt = &nowUnix
 	am.cancel = memberCancel
 	alreadyCanceled := am.canceled
@@ -1615,16 +1794,22 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		})
 	}
 	handedOffToPhase2 := false
+	var anchorUnpin func()
 	defer func() {
 		if !handedOffToPhase2 {
+			if anchorUnpin != nil {
+				anchorUnpin()
+			}
 			cleanupSession()
 		}
 	}()
 
+	anchorWarmPhase2 := am.plan.roleKind == RoleAnchor && ar.anchorAdjudicates
 	prof := cloneProfile(am.plan.profile)
 	prof.EditStrategy.Mode = "read_only"
 	prof.EditStrategy.MaxSingleEditLines = 0
 	prof.EditStrategy.BlockShellFileMutation = true
+	memberStaticPrefix := e.staticPrefixForMember(ar, am.plan.profileID, prof)
 
 	polCtx := policy.SessionContext{
 		SessionID:              memberSID,
@@ -1650,6 +1835,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 				Profile:               prof,
 				IsSwarmWorker:         true,
 				SwarmIsolationMode:    ar.isolationMode,
+				SwarmBoardReadable:    anchorWarmPhase2,
 				EphemeralNoSessionRow: true,
 				OnBlobSpilled: func(sha string) error {
 					bctx, bcancel := context.WithTimeout(context.Background(), teardownDBTimeout)
@@ -1674,7 +1860,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 			RoleID:          am.plan.roleID,
 			Profile:         prof,
 			WorktreePath:    ar.worktreePath,
-			StaticPrefix:    ar.sharedStaticPrefix,
+			StaticPrefix:    memberStaticPrefix,
 			ACECommand:      e.aceCommand,
 			IPCSock:         e.ipcSock,
 			IPCToken:        token,
@@ -1687,6 +1873,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 			Effort:          am.plan.effort,
 			UnattendedMode:  false,
 			Ephemeral:       true,
+			PinOnTurnEnd:    anchorWarmPhase2,
 			SubprocessDepth: 1,
 			MaxToolSteps:    am.plan.maxSteps,
 			MaxCostUSD:      ar.maxCostUSD,
@@ -1695,6 +1882,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 				Profile:               prof,
 				IsSwarmWorker:         true,
 				SwarmIsolationMode:    ar.isolationMode,
+				SwarmBoardReadable:    anchorWarmPhase2,
 				EphemeralNoSessionRow: true,
 			},
 			Callbacks: acp.WorkerCallbacks{
@@ -1723,8 +1911,14 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		})
 	}
 
+	if turnErr == nil && anchorWarmPhase2 {
+		if unpin, ok := e.acp.PinSessionDriver(memberSID); ok && unpin != nil {
+			anchorUnpin = unpin
+		}
+	}
+
 	finUnix := e.clock.Now().Unix()
-	var turnCost float64
+	var remCost float64
 	am.mu.Lock()
 	am.cancel = nil
 	if res.ToolCalls > am.toolCalls {
@@ -1732,15 +1926,20 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	}
 	if res.Trace != nil && res.Trace.Usage != nil {
 		u := res.Trace.Usage
-		am.inputTokens += u.InputTokens
+		if remIn := u.InputTokens - am.turnStreamedInputTokens; remIn > 0 {
+			am.inputTokens += remIn
+		}
 		am.cachedInputTokens += u.CachedReadTokens
 		am.outputTokens += u.OutputTokens
-		turnCost = e.estimateUsageCost(am.plan.engineID, am.plan.modelID, u)
-		am.estCostUSD += turnCost
+		turnCost := e.estimateUsageCost(am.plan.engineID, am.plan.modelID, u)
+		if rem := turnCost - am.turnStreamedCostUSD; rem > 0 {
+			remCost = rem
+			am.estCostUSD += remCost
+		}
 	}
 	if turnErr == nil {
 		am.status = MemberDone
-		if am.plan.roleKind == RoleAnchor && ar.anchorAdjudicates {
+		if anchorWarmPhase2 {
 			am.phase = "phase1_done"
 		} else {
 			am.phase = "done"
@@ -1762,26 +1961,22 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	endRow := am.toRowLocked(ar.id)
 	am.mu.Unlock()
 
-	if turnCost > 0 {
-		if _, exceeded := ar.addCost(turnCost); exceeded {
+	if remCost > 0 {
+		if _, exceeded := ar.addCost(remCost); exceeded {
 			ar.runCancel()
 		}
 	}
 
-	if turnErr == nil && am.plan.roleKind == RoleAnchor && ar.anchorAdjudicates && ar.runCtx.Err() == nil && !ar.isCanceled() && !ar.isCostExceeded() {
-		unpin, _ := e.acp.PinSessionDriver(memberSID)
+	if turnErr == nil && anchorWarmPhase2 && ar.runCtx.Err() == nil && !ar.isCanceled() && !ar.isCostExceeded() {
 		ar.mu.Lock()
 		if ar.phase == phaseRunningMembers && !ar.canceled && !ar.costExceeded {
 			ar.anchorSucceeded = true
 			ar.anchorSessionID = memberSID
-			ar.anchorUnpin = unpin
+			ar.anchorUnpin = anchorUnpin
 			ar.anchorCleanup = cleanupSession
 			handedOffToPhase2 = true
 		}
 		ar.mu.Unlock()
-		if !handedOffToPhase2 && unpin != nil {
-			unpin()
-		}
 	}
 
 	dbEndCtx, dbEndCancel := context.WithTimeout(context.Background(), teardownDBTimeout)
@@ -1818,10 +2013,12 @@ func (e *SwarmEngine) handleMemberUpdate(ar *activeRun, am *activeMember, ev acp
 			am.reasoningPreview = procutil.TruncateUTF8Bytes(am.reasoningPreview+ev.Reasoning, maxMemberPreviewBytes)
 		}
 	case "usage_update":
-		if ev.UsageUsed > am.inputTokens {
-			deltaIn := ev.UsageUsed - am.inputTokens
-			am.inputTokens = ev.UsageUsed
+		if ev.UsageUsed > am.turnStreamedInputTokens {
+			deltaIn := ev.UsageUsed - am.turnStreamedInputTokens
+			am.turnStreamedInputTokens = ev.UsageUsed
+			am.inputTokens += deltaIn
 			deltaCost = e.estimateUsageCost(am.plan.engineID, am.plan.modelID, &acp.SessionPromptUsage{InputTokens: deltaIn})
+			am.turnStreamedCostUSD += deltaCost
 			am.estCostUSD += deltaCost
 		}
 	}
@@ -2046,13 +2243,13 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	spec.Title = strings.TrimSpace(spec.Title)
 
 	ar.mu.Lock()
-	if ar.phase != phaseRunningMembers {
+	if e.isShuttingDown() || ar.canceled || ar.costExceeded || ar.runCtx.Err() != nil || ar.pendingPhase1 <= 0 || ar.phase != phaseRunningMembers {
 		ar.mu.Unlock()
-		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: cannot add member after phase 1", ErrSwarmPhaseClosed)
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: cannot add member to closing or non-phase1 run", ErrSwarmPhaseClosed)
 	}
-	if ar.lensCount >= ar.effectiveMaxCap {
+	if len(ar.members) >= ar.effectiveMaxCap {
 		ar.mu.Unlock()
-		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: lens count %d at cap %d", ErrSwarmCapExceeded, ar.lensCount, ar.effectiveMaxCap)
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: member count %d at cap %d", ErrSwarmCapExceeded, len(ar.members), ar.effectiveMaxCap)
 	}
 	if spec.ID != "" && ar.members[spec.ID] != nil {
 		ar.mu.Unlock()
@@ -2069,7 +2266,7 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 		return mcp.SwarmRunInfo{}, err
 	}
 	if e.quota != nil {
-		fbLenses, _, fbErr := e.applyCollapsedQuotaFallback(ctx, []resolvedMemberPlan{plan}, nil, 1)
+		fbLenses, _, _, fbErr := e.applyCollapsedQuotaFallback(ctx, []resolvedMemberPlan{plan}, nil, 1)
 		if fbErr != nil {
 			return mcp.SwarmRunInfo{}, fbErr
 		}
@@ -2079,13 +2276,17 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	}
 
 	ar.mu.Lock()
-	if ar.phase != phaseRunningMembers {
+	if e.isShuttingDown() || ar.canceled || ar.costExceeded || ar.runCtx.Err() != nil || ar.pendingPhase1 <= 0 || ar.phase != phaseRunningMembers {
 		ar.mu.Unlock()
-		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: cannot add member after phase 1", ErrSwarmPhaseClosed)
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: cannot add member to closing or non-phase1 run", ErrSwarmPhaseClosed)
 	}
-	if ar.lensCount >= ar.effectiveMaxCap {
+	if len(ar.members) >= ar.effectiveMaxCap {
 		ar.mu.Unlock()
-		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: lens count %d at cap %d", ErrSwarmCapExceeded, ar.lensCount, ar.effectiveMaxCap)
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: member count %d at cap %d", ErrSwarmCapExceeded, len(ar.members), ar.effectiveMaxCap)
+	}
+	if plan.rerouted && ar.fallbackMaxWorkers > 0 && ar.reroutedFallbackCount >= ar.fallbackMaxWorkers {
+		ar.mu.Unlock()
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: fallback worker count %d at cap %d", ErrSwarmCapExceeded, ar.reroutedFallbackCount, ar.fallbackMaxWorkers)
 	}
 	memberID := spec.ID
 	if memberID == "" {
@@ -2117,7 +2318,9 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	}
 	ar.members[memberID] = am
 	ar.memberOrder = append(ar.memberOrder, memberID)
-	ar.lensCount++
+	if plan.rerouted {
+		ar.reroutedFallbackCount++
+	}
 	ar.pendingPhase1++
 	ar.memberWG.Add(1)
 	ar.mu.Unlock()
@@ -2144,8 +2347,8 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 				break
 			}
 		}
-		if ar.lensCount > 0 {
-			ar.lensCount--
+		if plan.rerouted && ar.reroutedFallbackCount > 0 {
+			ar.reroutedFallbackCount--
 		}
 		if ar.pendingPhase1 > 0 {
 			ar.pendingPhase1--
@@ -2163,6 +2366,24 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	return e.GetRun(ctx, ar.id, false, 0, 0)
 }
 
+func (e *SwarmEngine) stopMemberSessionsConcurrently(ctx context.Context, sids []string) {
+	if e.acp == nil || len(sids) == 0 {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, sid := range sids {
+		sid := sid
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if serr := e.acp.StopSession(ctx, sid); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+				log.Printf("swarm: stop member session %s on cancel: %v", sid, serr)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func (e *SwarmEngine) cancelActiveRun(ctx context.Context, ar *activeRun) {
 	if ar == nil {
 		return
@@ -2176,18 +2397,14 @@ func (e *SwarmEngine) cancelActiveRun(ctx context.Context, ar *activeRun) {
 	for _, c := range cancels {
 		c()
 	}
-	if e.acp != nil {
+	if e.acp != nil && len(sids) > 0 {
 		stopCtx := ctx
 		if stopCtx == nil || stopCtx.Err() != nil {
 			var stopCancel context.CancelFunc
 			stopCtx, stopCancel = context.WithTimeout(context.Background(), 5*time.Second)
 			defer stopCancel()
 		}
-		for _, sid := range sids {
-			if serr := e.acp.StopSession(stopCtx, sid); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
-				log.Printf("swarm: cancelActiveRun stop session %s: %v", sid, serr)
-			}
-		}
+		e.stopMemberSessionsConcurrently(stopCtx, sids)
 	}
 }
 
@@ -2325,25 +2542,20 @@ func (e *SwarmEngine) RecoverInterrupted(ctx context.Context) (int, error) {
 	return e.store.RecoverInterrupted(ctx, e.clock.Now().Unix())
 }
 
-// Shutdown prevents new runs, cancels all active runs, and waits for them to finish cleanly.
-func (e *SwarmEngine) Shutdown(ctx context.Context) error {
-	if e == nil {
+func (e *SwarmEngine) cancelAndWaitRuns(ctx context.Context, runs []*activeRun) error {
+	if len(runs) == 0 {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	e.mu.Lock()
-	e.shuttingDown = true
-	runs := make([]*activeRun, 0, len(e.active))
-	for _, ar := range e.active {
-		runs = append(runs, ar)
-	}
-	e.mu.Unlock()
-
+	var wg sync.WaitGroup
 	for _, ar := range runs {
-		e.cancelActiveRun(ctx, ar)
+		ar := ar
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.cancelActiveRun(ctx, ar)
+		}()
 	}
+	wg.Wait()
 	for _, ar := range runs {
 		select {
 		case <-ar.doneCh:
@@ -2354,7 +2566,27 @@ func (e *SwarmEngine) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// CancelAll cancels every currently active swarm run and returns the number signaled.
+// Shutdown prevents new runs, cancels all active runs, and waits for them to finish cleanly.
+func (e *SwarmEngine) Shutdown(ctx context.Context) error {
+	if e == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.Lock()
+	e.shuttingDown.Store(true)
+	runs := make([]*activeRun, 0, len(e.active))
+	for _, ar := range e.active {
+		runs = append(runs, ar)
+	}
+	e.mu.Unlock()
+
+	return e.cancelAndWaitRuns(ctx, runs)
+}
+
+// CancelAll cancels every currently active swarm run, waits for them to settle
+// (bounded by ctx), and returns the number canceled.
 func (e *SwarmEngine) CancelAll(ctx context.Context) int {
 	if e == nil {
 		return 0
@@ -2369,13 +2601,14 @@ func (e *SwarmEngine) CancelAll(ctx context.Context) int {
 	}
 	e.mu.Unlock()
 
-	for _, ar := range runs {
-		e.cancelActiveRun(ctx, ar)
+	if err := e.cancelAndWaitRuns(ctx, runs); err != nil {
+		log.Printf("swarm: CancelAll drain interrupted: %v", err)
 	}
 	return len(runs)
 }
 
-// CancelByOriginSession cancels all active swarm runs belonging to originSID and returns the count.
+// CancelByOriginSession cancels all active swarm runs belonging to originSID, waits
+// for them to settle (bounded by ctx), and returns the count.
 func (e *SwarmEngine) CancelByOriginSession(ctx context.Context, originSID string) int {
 	if e == nil {
 		return 0
@@ -2396,8 +2629,8 @@ func (e *SwarmEngine) CancelByOriginSession(ctx context.Context, originSID strin
 	}
 	e.mu.Unlock()
 
-	for _, ar := range matched {
-		e.cancelActiveRun(ctx, ar)
+	if err := e.cancelAndWaitRuns(ctx, matched); err != nil {
+		log.Printf("swarm: CancelByOriginSession(%s) drain interrupted: %v", target, err)
 	}
 	return len(matched)
 }
