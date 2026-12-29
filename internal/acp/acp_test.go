@@ -12433,3 +12433,714 @@ func TestACPSubprocessSemaphoreReleaseOnQuotaWaitPinOnTurnEndAndEphemeralWait(t 
 		}
 	})
 }
+
+func TestACPIdlePinnedSubprocessPreemptionAndAdoptedPermitCleanup(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	semState := func(mgr *WorkerManager) (inUse, waiters int) {
+		mgr.subprocSem.mu.Lock()
+		inUse = mgr.subprocSem.inUse
+		waiters = len(mgr.subprocSem.waiters)
+		mgr.subprocSem.mu.Unlock()
+		return inUse, waiters
+	}
+	pinState := func(mgr *WorkerManager, drv EngineDriver) (drvPins, totalPins int) {
+		mgr.mu.Lock()
+		drvPins = mgr.driverPins[drv]
+		totalPins = len(mgr.driverPins)
+		mgr.mu.Unlock()
+		return drvPins, totalPins
+	}
+	waitSignal := func(t *testing.T, ch <-chan struct{}, label string) {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		select {
+		case <-ch:
+		case <-wctx.Done():
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+	waitTurn := func(t *testing.T, ch <-chan turnOut, label string) turnOut {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		select {
+		case out := <-ch:
+			return out
+		case <-wctx.Done():
+			t.Fatalf("timed out waiting for %s", label)
+			return turnOut{}
+		}
+	}
+
+	t.Run("sibling_deadlock_prevention_under_max_concurrent_2", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC))
+		parentEntered := make(chan struct{})
+		parentRelease := make(chan struct{})
+		var pidSeq atomic.Int32
+		pidSeq.Store(4100)
+		var drvMu sync.Mutex
+		drivers := make(map[string]*stubControlledSubprocDriver)
+
+		const (
+			parentSID = "s-preempt-parent"
+			anchorSID = "s-preempt-anchor"
+			lensSID   = "s-preempt-lens"
+		)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithMaxConcurrentSubprocesses(2),
+			WithManagerLimits(4, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory(DefaultDriverKind, func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				d := &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(pctx context.Context, _ string) (SessionPromptResult, error) {
+						if sid == parentSID {
+							select {
+							case <-parentEntered:
+							default:
+								close(parentEntered)
+							}
+							select {
+							case <-parentRelease:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						}
+						return SessionPromptResult{Text: "done-" + sid, StopReason: "end_turn"}, nil
+					},
+				}
+				drvMu.Lock()
+				drivers[sid] = d
+				drvMu.Unlock()
+				return d, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		for _, item := range []struct {
+			id    string
+			depth int
+			pin   bool
+		}{
+			{parentSID, 0, false},
+			{anchorSID, 1, true},
+			{lensSID, 1, false},
+		} {
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       item.id,
+				EngineID:        "eng-acp-preempt",
+				EngineSpec:      config.EngineSpec{Kind: DefaultDriverKind},
+				ModelID:         "m-acp-preempt",
+				Profile:         defaultProfile(),
+				WorktreePath:    worktree,
+				SubprocessDepth: item.depth,
+				PinOnTurnEnd:    item.pin,
+				RuntimeDir:      runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", item.id, err)
+			}
+		}
+
+		parentDone := make(chan turnOut, 1)
+		go func() {
+			r, err := mgr.RunTurn(ctx, TurnRequest{SessionID: parentSID, TurnSeq: 1, UserPrompt: "parent hold slot 1"})
+			parentDone <- turnOut{res: r, err: err}
+		}()
+		waitSignal(t, parentEntered, "depth-0 parent prompt entry")
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after depth-0 start = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		turnCtx, cancelTurn := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelTurn()
+
+		anchorRes, anchorErr := mgr.RunTurn(turnCtx, TurnRequest{SessionID: anchorSID, TurnSeq: 1, UserPrompt: "anchor phase 1"})
+		if anchorErr != nil || anchorRes.AssistantText != "done-"+anchorSID {
+			t.Fatalf("anchor Turn 1 = (%+v, %v), want done-%s", anchorRes, anchorErr, anchorSID)
+		}
+		drvMu.Lock()
+		anchorDrv := drivers[anchorSID]
+		drvMu.Unlock()
+		if anchorDrv == nil || !anchorDrv.Alive() {
+			t.Fatalf("anchor driver after Turn 1 = %v (alive=%v), want alive", anchorDrv, anchorDrv != nil && anchorDrv.Alive())
+		}
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem after anchor Turn 1 PinOnTurnEnd = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+
+		unpin, ok := mgr.PinSessionDriver(anchorSID)
+		if !ok || unpin == nil {
+			t.Fatalf("PinSessionDriver(%s) = (%v, %v), want (non-nil, true)", anchorSID, unpin != nil, ok)
+		}
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem after PinSessionDriver = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, anchorDrv); dp != 1 || tp != 1 {
+			t.Fatalf("driverPins after adoption = (drv=%d total=%d), want (1, 1)", dp, tp)
+		}
+
+		fc.Advance(5 * time.Second)
+		lensRes, lensErr := mgr.RunTurn(turnCtx, TurnRequest{SessionID: lensSID, TurnSeq: 1, UserPrompt: "lens phase 1"})
+		if lensErr != nil || lensRes.AssistantText != "done-"+lensSID {
+			t.Fatalf("sibling lens Turn 1 under contention = (%+v, %v), want done-%s", lensRes, lensErr, lensSID)
+		}
+		if anchorDrv.Alive() {
+			t.Fatal("idle pinned anchor driver remained alive; expected preemption under max_concurrent_subprocesses=2")
+		}
+		if dp, tp := pinState(mgr, anchorDrv); dp != 0 || tp != 0 {
+			t.Fatalf("driverPins after preemption = (drv=%d total=%d), want (0, 0)", dp, tp)
+		}
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after lens completion = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		// Calling unpin() after preemption must be a safe idempotent no-op without stealing the parent's slot.
+		unpin()
+		unpin()
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after post-preemption unpin() = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, anchorDrv); dp != 0 || tp != 0 {
+			t.Fatalf("driverPins after post-preemption unpin() = (drv=%d total=%d), want (0, 0)", dp, tp)
+		}
+
+		close(parentRelease)
+		pOut := waitTurn(t, parentDone, "depth-0 parent completion")
+		if pOut.err != nil || pOut.res.AssistantText != "done-"+parentSID {
+			t.Fatalf("parent Turn 1 = (%+v, %v), want done-%s", pOut.res, pOut.err, parentSID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("final sem after parent release = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+	})
+
+	t.Run("uncontended_anchor_stays_warm_across_phase1_to_phase2", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 10, 0, 0, time.UTC))
+		parentEntered := make(chan struct{})
+		parentRelease := make(chan struct{})
+		var pidSeq atomic.Int32
+		pidSeq.Store(4200)
+		var drvMu sync.Mutex
+		drivers := make(map[string]*stubControlledSubprocDriver)
+		spawnCounts := make(map[string]int)
+
+		const (
+			parentSID = "s-warm-parent"
+			anchorSID = "s-warm-anchor"
+			lensSID   = "s-warm-lens"
+		)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithMaxConcurrentSubprocesses(4),
+			WithManagerLimits(4, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory(DefaultDriverKind, func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				d := &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(pctx context.Context, _ string) (SessionPromptResult, error) {
+						if sid == parentSID {
+							select {
+							case <-parentEntered:
+							default:
+								close(parentEntered)
+							}
+							select {
+							case <-parentRelease:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						}
+						return SessionPromptResult{Text: "done-" + sid, StopReason: "end_turn"}, nil
+					},
+				}
+				drvMu.Lock()
+				drivers[sid] = d
+				spawnCounts[sid]++
+				drvMu.Unlock()
+				return d, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		for _, item := range []struct {
+			id    string
+			depth int
+			pin   bool
+		}{
+			{parentSID, 0, false},
+			{anchorSID, 1, true},
+			{lensSID, 1, false},
+		} {
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       item.id,
+				EngineID:        "eng-acp-warm",
+				EngineSpec:      config.EngineSpec{Kind: DefaultDriverKind},
+				ModelID:         "m-acp-warm",
+				Profile:         defaultProfile(),
+				WorktreePath:    worktree,
+				SubprocessDepth: item.depth,
+				PinOnTurnEnd:    item.pin,
+				RuntimeDir:      runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", item.id, err)
+			}
+		}
+
+		parentDone := make(chan turnOut, 1)
+		go func() {
+			r, err := mgr.RunTurn(ctx, TurnRequest{SessionID: parentSID, TurnSeq: 1, UserPrompt: "parent hold slot 1"})
+			parentDone <- turnOut{res: r, err: err}
+		}()
+		waitSignal(t, parentEntered, "uncontended depth-0 parent prompt entry")
+
+		turnCtx, cancelTurn := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelTurn()
+
+		// Phase 1: Anchor completes Turn 1 and pins its warm driver.
+		a1Res, a1Err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: anchorSID, TurnSeq: 1, UserPrompt: "anchor phase 1"})
+		if a1Err != nil || a1Res.AssistantText != "done-"+anchorSID {
+			t.Fatalf("anchor Phase 1 = (%+v, %v), want done-%s", a1Res, a1Err, anchorSID)
+		}
+		unpin, ok := mgr.PinSessionDriver(anchorSID)
+		if !ok || unpin == nil {
+			t.Fatalf("PinSessionDriver(%s) = (%v, %v), want (non-nil, true)", anchorSID, unpin != nil, ok)
+		}
+		drvMu.Lock()
+		anchorDrv := drivers[anchorSID]
+		anchorSpawns1 := spawnCounts[anchorSID]
+		drvMu.Unlock()
+		if anchorDrv == nil || !anchorDrv.Alive() || anchorSpawns1 != 1 {
+			t.Fatalf("anchor state after Phase 1 = (drv=%v alive=%v spawns=%d), want alive with 1 spawn",
+				anchorDrv != nil, anchorDrv != nil && anchorDrv.Alive(), anchorSpawns1)
+		}
+		anchorPID := anchorDrv.PID()
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem after uncontended anchor pin = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+
+		// Sibling Lens runs in slot 3 without preempting the pinned Anchor under cap=4.
+		fc.Advance(5 * time.Second)
+		lRes, lErr := mgr.RunTurn(turnCtx, TurnRequest{SessionID: lensSID, TurnSeq: 1, UserPrompt: "lens phase 1"})
+		if lErr != nil || lRes.AssistantText != "done-"+lensSID {
+			t.Fatalf("uncontended sibling lens Turn 1 = (%+v, %v), want done-%s", lRes, lErr, lensSID)
+		}
+		if !anchorDrv.Alive() || mgr.WorkerPID(anchorSID) != anchorPID {
+			t.Fatalf("anchor was unexpectedly preempted when uncontended (alive=%v pid=%d want=%d)",
+				anchorDrv.Alive(), mgr.WorkerPID(anchorSID), anchorPID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem after uncontended lens = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+
+		// Phase 2: Anchor reuses the exact same warm driver and borrowed adoptedPinPermit.
+		fc.Advance(10 * time.Second)
+		a2Res, a2Err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: anchorSID, TurnSeq: 2, UserPrompt: "anchor phase 2"})
+		if a2Err != nil || a2Res.AssistantText != "done-"+anchorSID {
+			t.Fatalf("anchor Phase 2 = (%+v, %v), want done-%s", a2Res, a2Err, anchorSID)
+		}
+		drvMu.Lock()
+		anchorDrvAfter := drivers[anchorSID]
+		anchorSpawns2 := spawnCounts[anchorSID]
+		drvMu.Unlock()
+		if anchorDrvAfter != anchorDrv || !anchorDrv.Alive() || mgr.WorkerPID(anchorSID) != anchorPID || anchorSpawns2 != 1 {
+			t.Fatalf("anchor Phase 2 driver reuse failed (same=%v alive=%v pid=%d wantPID=%d spawns=%d)",
+				anchorDrvAfter == anchorDrv, anchorDrv.Alive(), mgr.WorkerPID(anchorSID), anchorPID, anchorSpawns2)
+		}
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem after anchor Phase 2 = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, anchorDrv); dp != 1 || tp != 1 {
+			t.Fatalf("driverPins after anchor Phase 2 = (drv=%d total=%d), want (1, 1)", dp, tp)
+		}
+
+		unpin()
+		unpin()
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after unpin = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, anchorDrv); dp != 0 || tp != 0 {
+			t.Fatalf("driverPins after unpin = (drv=%d total=%d), want (0, 0)", dp, tp)
+		}
+
+		close(parentRelease)
+		pOut := waitTurn(t, parentDone, "uncontended parent completion")
+		if pOut.err != nil || pOut.res.AssistantText != "done-"+parentSID {
+			t.Fatalf("parent Turn 1 = (%+v, %v), want done-%s", pOut.res, pOut.err, parentSID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("final sem after uncontended parent release = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+	})
+
+	t.Run("adopted_pin_permit_released_on_idle_driver_crash", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 20, 0, 0, time.UTC))
+		d0Entered := make(chan struct{})
+		d0Release := make(chan struct{})
+		d1Entered := make(chan struct{})
+		d1Release := make(chan struct{})
+		var pidSeq atomic.Int32
+		pidSeq.Store(4300)
+		var drvMu sync.Mutex
+		drivers := make(map[string]*stubControlledSubprocDriver)
+		onExits := make(map[string]func())
+
+		const (
+			onExitSID = "s-crash-onexit"
+			silentSID = "s-crash-silent"
+			d0SID     = "s-crash-d0"
+			d1SID     = "s-crash-d1"
+		)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithMaxConcurrentSubprocesses(2),
+			WithManagerLimits(4, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory(DefaultDriverKind, func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				d := &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(pctx context.Context, _ string) (SessionPromptResult, error) {
+						switch sid {
+						case d0SID:
+							select {
+							case <-d0Entered:
+							default:
+								close(d0Entered)
+							}
+							select {
+							case <-d0Release:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						case d1SID:
+							select {
+							case <-d1Entered:
+							default:
+								close(d1Entered)
+							}
+							select {
+							case <-d1Release:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						}
+						return SessionPromptResult{Text: "done-" + sid, StopReason: "end_turn"}, nil
+					},
+				}
+				drvMu.Lock()
+				drivers[sid] = d
+				onExits[sid] = cfg.Callbacks.OnExit
+				drvMu.Unlock()
+				return d, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		for _, item := range []struct {
+			id    string
+			depth int
+			pin   bool
+		}{
+			{onExitSID, 1, true},
+			{silentSID, 1, true},
+			{d0SID, 0, false},
+			{d1SID, 1, false},
+		} {
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       item.id,
+				EngineID:        "eng-acp-crash",
+				EngineSpec:      config.EngineSpec{Kind: DefaultDriverKind},
+				ModelID:         "m-acp-crash",
+				Profile:         defaultProfile(),
+				WorktreePath:    worktree,
+				SubprocessDepth: item.depth,
+				PinOnTurnEnd:    item.pin,
+				RuntimeDir:      runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", item.id, err)
+			}
+		}
+
+		// Case A: idle driver crash that fires OnExit (handleDriverExit -> syncDriverRefsLocked -> clearAdoptedPinLocked).
+		if res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: onExitSID, TurnSeq: 1, UserPrompt: "pin before onExit crash"}); err != nil || res.AssistantText != "done-"+onExitSID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", onExitSID, res, err, onExitSID)
+		}
+		unpinOnExit, ok := mgr.PinSessionDriver(onExitSID)
+		if !ok || unpinOnExit == nil {
+			t.Fatalf("PinSessionDriver(%s) = (%v, %v), want (non-nil, true)", onExitSID, unpinOnExit != nil, ok)
+		}
+		drvMu.Lock()
+		drvOnExit := drivers[onExitSID]
+		exitFn := onExits[onExitSID]
+		drvMu.Unlock()
+		if drvOnExit == nil || !drvOnExit.Alive() || exitFn == nil {
+			t.Fatalf("onExit driver setup invalid (drv=%v alive=%v exitFn=%v)", drvOnExit != nil, drvOnExit != nil && drvOnExit.Alive(), exitFn != nil)
+		}
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem before onExit crash = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		drvOnExit.Close()
+		exitFn()
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("sem after idle driver OnExit crash = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, drvOnExit); dp != 0 || tp != 0 || mgr.ActiveWarmWorkers() != 0 {
+			t.Fatalf("state after idle driver OnExit crash = (drvPins=%d totalPins=%d warm=%d), want (0, 0, 0)", dp, tp, mgr.ActiveWarmWorkers())
+		}
+		unpinOnExit()
+		unpinOnExit()
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("sem after post-crash unpin() = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+
+		// Case B: silent idle driver death (!Alive() without OnExit) reaped by collectDetachedPermitsLocked on next acquire.
+		if res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: silentSID, TurnSeq: 1, UserPrompt: "pin before silent crash"}); err != nil || res.AssistantText != "done-"+silentSID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", silentSID, res, err, silentSID)
+		}
+		unpinSilent, ok := mgr.PinSessionDriver(silentSID)
+		if !ok || unpinSilent == nil {
+			t.Fatalf("PinSessionDriver(%s) = (%v, %v), want (non-nil, true)", silentSID, unpinSilent != nil, ok)
+		}
+		drvMu.Lock()
+		drvSilent := drivers[silentSID]
+		drvMu.Unlock()
+		if drvSilent == nil || !drvSilent.Alive() {
+			t.Fatalf("silent driver setup invalid (drv=%v alive=%v)", drvSilent != nil, drvSilent != nil && drvSilent.Alive())
+		}
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem before silent crash = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		drvSilent.Close()
+
+		// Subsequent concurrent depth-0 + depth-1 turns under max_concurrent_subprocesses=2 must acquire both slots cleanly.
+		d0Done := make(chan turnOut, 1)
+		go func() {
+			r, err := mgr.RunTurn(ctx, TurnRequest{SessionID: d0SID, TurnSeq: 1, UserPrompt: "depth-0 after silent crash"})
+			d0Done <- turnOut{res: r, err: err}
+		}()
+		waitSignal(t, d0Entered, "depth-0 prompt entry after silent crash")
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem with depth-0 running after silent crash = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, drvSilent); dp != 0 || tp != 0 {
+			t.Fatalf("driverPins after silent crash reap = (drv=%d total=%d), want (0, 0)", dp, tp)
+		}
+		// Late unpin() on the crashed driver must NOT release depth-0's active permit.
+		unpinSilent()
+		unpinSilent()
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after late unpinSilent() while depth-0 active = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		d1Done := make(chan turnOut, 1)
+		go func() {
+			r, err := mgr.RunTurn(ctx, TurnRequest{SessionID: d1SID, TurnSeq: 1, UserPrompt: "depth-1 after silent crash"})
+			d1Done <- turnOut{res: r, err: err}
+		}()
+		waitSignal(t, d1Entered, "depth-1 prompt entry concurrent with depth-0 after crash")
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem with depth-0+depth-1 running after crash = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+
+		close(d1Release)
+		out1 := waitTurn(t, d1Done, "depth-1 completion after crash")
+		if out1.err != nil || out1.res.AssistantText != "done-"+d1SID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", d1SID, out1.res, out1.err, d1SID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after depth-1 completion = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		close(d0Release)
+		out0 := waitTurn(t, d0Done, "depth-0 completion after crash")
+		if out0.err != nil || out0.res.AssistantText != "done-"+d0SID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", d0SID, out0.res, out0.err, d0SID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("final sem after crash recovery = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+	})
+
+	t.Run("adopted_pin_permit_released_on_stop_all", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 30, 0, 0, time.UTC))
+		d0Entered := make(chan struct{})
+		d0Release := make(chan struct{})
+		d1Entered := make(chan struct{})
+		d1Release := make(chan struct{})
+		var pidSeq atomic.Int32
+		pidSeq.Store(4400)
+		var drvMu sync.Mutex
+		drivers := make(map[string]*stubControlledSubprocDriver)
+
+		const (
+			pinnedSID = "s-stopall-pinned"
+			d0SID     = "s-stopall-d0"
+			d1SID     = "s-stopall-d1"
+		)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithMaxConcurrentSubprocesses(2),
+			WithManagerLimits(4, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory(DefaultDriverKind, func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				d := &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(pctx context.Context, _ string) (SessionPromptResult, error) {
+						switch sid {
+						case d0SID:
+							select {
+							case <-d0Entered:
+							default:
+								close(d0Entered)
+							}
+							select {
+							case <-d0Release:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						case d1SID:
+							select {
+							case <-d1Entered:
+							default:
+								close(d1Entered)
+							}
+							select {
+							case <-d1Release:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						}
+						return SessionPromptResult{Text: "done-" + sid, StopReason: "end_turn"}, nil
+					},
+				}
+				drvMu.Lock()
+				drivers[sid] = d
+				drvMu.Unlock()
+				return d, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		for _, item := range []struct {
+			id    string
+			depth int
+			pin   bool
+		}{
+			{pinnedSID, 1, true},
+			{d0SID, 0, false},
+			{d1SID, 1, false},
+		} {
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       item.id,
+				EngineID:        "eng-acp-stopall",
+				EngineSpec:      config.EngineSpec{Kind: DefaultDriverKind},
+				ModelID:         "m-acp-stopall",
+				Profile:         defaultProfile(),
+				WorktreePath:    worktree,
+				SubprocessDepth: item.depth,
+				PinOnTurnEnd:    item.pin,
+				RuntimeDir:      runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", item.id, err)
+			}
+		}
+
+		if res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: pinnedSID, TurnSeq: 1, UserPrompt: "pin before StopAll"}); err != nil || res.AssistantText != "done-"+pinnedSID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", pinnedSID, res, err, pinnedSID)
+		}
+		unpin, ok := mgr.PinSessionDriver(pinnedSID)
+		if !ok || unpin == nil {
+			t.Fatalf("PinSessionDriver(%s) = (%v, %v), want (non-nil, true)", pinnedSID, unpin != nil, ok)
+		}
+		drvMu.Lock()
+		pinnedDrv := drivers[pinnedSID]
+		drvMu.Unlock()
+		if pinnedDrv == nil || !pinnedDrv.Alive() {
+			t.Fatalf("pinned driver before StopAll = %v (alive=%v), want alive", pinnedDrv != nil, pinnedDrv != nil && pinnedDrv.Alive())
+		}
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem before StopAll = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, pinnedDrv); dp != 1 || tp != 1 {
+			t.Fatalf("driverPins before StopAll = (drv=%d total=%d), want (1, 1)", dp, tp)
+		}
+
+		mgr.StopAll(ctx)
+		if pinnedDrv.Alive() || mgr.ActiveWarmWorkers() != 0 {
+			t.Fatalf("after StopAll = (alive=%v warm=%d), want (false, 0)", pinnedDrv.Alive(), mgr.ActiveWarmWorkers())
+		}
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("sem after StopAll = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+		if dp, tp := pinState(mgr, pinnedDrv); dp != 0 || tp != 0 {
+			t.Fatalf("driverPins after StopAll = (drv=%d total=%d), want (0, 0)", dp, tp)
+		}
+
+		// Calling unpin() after StopAll must be a safe idempotent no-op.
+		unpin()
+		unpin()
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("sem after post-StopAll unpin() = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+
+		// Subsequent depth-0 + depth-1 turns under max_concurrent_subprocesses=2 acquire both slots cleanly.
+		d0Done := make(chan turnOut, 1)
+		go func() {
+			r, err := mgr.RunTurn(ctx, TurnRequest{SessionID: d0SID, TurnSeq: 1, UserPrompt: "depth-0 after StopAll"})
+			d0Done <- turnOut{res: r, err: err}
+		}()
+		waitSignal(t, d0Entered, "depth-0 prompt entry after StopAll")
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem with depth-0 running after StopAll = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		d1Done := make(chan turnOut, 1)
+		go func() {
+			r, err := mgr.RunTurn(ctx, TurnRequest{SessionID: d1SID, TurnSeq: 1, UserPrompt: "depth-1 after StopAll"})
+			d1Done <- turnOut{res: r, err: err}
+		}()
+		waitSignal(t, d1Entered, "depth-1 prompt entry after StopAll")
+		if inUse, waiters := semState(mgr); inUse != 2 || waiters != 0 {
+			t.Fatalf("sem with depth-0+depth-1 running after StopAll = (inUse=%d waiters=%d), want (2, 0)", inUse, waiters)
+		}
+
+		close(d1Release)
+		out1 := waitTurn(t, d1Done, "depth-1 completion after StopAll")
+		if out1.err != nil || out1.res.AssistantText != "done-"+d1SID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", d1SID, out1.res, out1.err, d1SID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 1 || waiters != 0 {
+			t.Fatalf("sem after depth-1 completion = (inUse=%d waiters=%d), want (1, 0)", inUse, waiters)
+		}
+
+		close(d0Release)
+		out0 := waitTurn(t, d0Done, "depth-0 completion after StopAll")
+		if out0.err != nil || out0.res.AssistantText != "done-"+d0SID {
+			t.Fatalf("%s Turn 1 = (%+v, %v), want done-%s", d0SID, out0.res, out0.err, d0SID)
+		}
+		if inUse, waiters := semState(mgr); inUse != 0 || waiters != 0 {
+			t.Fatalf("final sem after StopAll recovery = (inUse=%d waiters=%d), want (0, 0)", inUse, waiters)
+		}
+	})
+}
