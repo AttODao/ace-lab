@@ -16365,3 +16365,342 @@ const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.reso
 		t.Fatalf("Node SPA swarm view routing & delta test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestWebSPASwarmR1RegressionFixes(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+const cloneObj = (v) => JSON.parse(JSON.stringify(v));
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 600, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener() {}, removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const viewSwarm = getEl('view-swarm');
+const railChatBtn = makeEl('rail-chat-btn', 'button'); railChatBtn.dataset.view = 'chat'; railChatBtn.classList.add('rail-btn', 'active');
+const railSwarmBtn = makeEl('rail-swarm-btn', 'button'); railSwarmBtn.dataset.view = 'swarm'; railSwarmBtn.classList.add('rail-btn');
+const bnavMoreBtn = getEl('bnav-more-btn'); bnavMoreBtn.classList.add('bnav-btn');
+
+const wsInstances = [];
+const fetchCalls = [];
+const hashHistory = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '' };
+
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+
+const sessS1 = {
+  id: 's1', title: 'Primary Session', monogram: 'GN', accent_token: 'neutral',
+  attention_state: 'idle', updated_at: 1700000100
+};
+const backend = { swarms: [], details: {}, latestSeq: 10 };
+let holdR1Detail = false;
+let releaseR1Detail = null;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS,
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method ? String(opts.method) : 'GET').toUpperCase();
+    fetchCalls.push({ method, url });
+    if (method === 'GET' && url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0, active_swarms: 0 },
+        quota: [], quota_buckets: [], swarms: cloneObj(backend.swarms),
+        offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessS1] },
+        active_flows: [], events_delta: [], latest_seq: backend.latestSeq
+      });
+    }
+    if (method === 'GET' && url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(backend.swarms) });
+    if (method === 'GET' && url.startsWith('/api/v1/swarms/')) {
+      const id = decodeURIComponent(url.slice('/api/v1/swarms/'.length).split('?')[0]);
+      if (id === 'run-r1' && holdR1Detail) {
+        return new Promise((resolve) => {
+          releaseR1Detail = () => resolve(makeResp(200, cloneObj(backend.details[id])));
+        });
+      }
+      if (backend.details[id]) return makeResp(200, cloneObj(backend.details[id]));
+      return makeResp(404, { error: 'swarm not found: ' + id });
+    }
+    if (method === 'DELETE' && url.startsWith('/api/v1/swarms/')) {
+      const id = decodeURIComponent(url.slice('/api/v1/swarms/'.length).split('?')[0]);
+      backend.swarms = backend.swarms.filter(r => r && r.id !== id);
+      delete backend.details[id];
+      return makeResp(200, { deleted: true, id });
+    }
+    if (method === 'GET' && url.startsWith('/api/v1/sessions/s1/evidence')) return makeResp(200, { captures: [] });
+    if (method === 'GET' && url.startsWith('/api/v1/sessions/s1')) return makeResp(200, { session: sessS1, events: [], checkpoints: [], prompt_queue: [] });
+    if (method === 'GET' && url === '/api/v1/ops') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], scheduled_jobs: [], knowledge_proposals: [],
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} }
+      });
+    }
+    return makeResp(404, { error: 'unhandled route: ' + method + ' ' + url });
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: (sel) => {
+      if (sel === '.view') return [viewChat, viewSwarm];
+      if (sel === '.rail-btn, .bnav-btn') return [railChatBtn, railSwarmBtn, bnavMoreBtn];
+      return [];
+    },
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { hashHistory.push(String(nextHash)); winLocation.hash = String(nextHash); } },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const drainTimers = async () => {
+  const ready = pendingTimers.slice();
+  pendingTimers = [];
+  ready.forEach(t => t.fn());
+  await flush(32);
+};
+
+(async () => {
+  await flush(64);
+  assert.strictEqual(AceLab.state.currentSessionId, 's1', 'initial boot selects session s1');
+  // 1a. Swarm P1-11: Reconnect loadBootstrap overwrites stale swarmsByID + currentSwarm and updates #inline-swarm-card immediately.
+  const staleRunR1 = {
+    id: 'run-r1', origin_session_id: 's1', kind: 'review', title: 'R1 Reconnect Audit',
+    status: 'running', member_count: 2, done_count: 0, est_cost_usd: 0.01, created_at: 1700000100,
+    members: [
+      { member_id: 'm1', role_kind: 'lens', status: 'running', engine_id: 'eng-a', model_id: 'model-a' },
+      { member_id: 'm2', role_kind: 'lens', status: 'queued', engine_id: 'eng-a', model_id: 'model-a' }
+    ],
+    entries: []
+  };
+  AceLab.state.swarms = [cloneObj(staleRunR1)];
+  AceLab.state.swarmsByID['run-r1'] = cloneObj(staleRunR1);
+  AceLab.state.currentSwarmId = 'run-r1';
+  AceLab.state.currentSwarm = cloneObj(staleRunR1);
+  AceLab.renderInlineSwarmCard();
+  assert(getEl('inline-swarm-card').innerHTML.includes('>running<') && getEl('inline-swarm-card').innerHTML.includes('0/2 members'), 'baseline inline swarm card renders running 0/2 before reconnect');
+
+  backend.swarms = [{
+    id: 'run-r1', origin_session_id: 's1', kind: 'review', title: 'R1 Reconnect Audit',
+    status: 'done', member_count: 2, done_count: 2, est_cost_usd: 0.05, created_at: 1700000100, finished_at: 1700000500
+  }];
+  backend.details['run-r1'] = Object.assign(cloneObj(backend.swarms[0]), {
+    members: [
+      { member_id: 'm1', role_kind: 'lens', status: 'done', engine_id: 'eng-a', model_id: 'model-a' },
+      { member_id: 'm2', role_kind: 'lens', status: 'done', engine_id: 'eng-a', model_id: 'model-a' }
+    ],
+    entries: []
+  });
+  holdR1Detail = true;
+  await AceLab.loadBootstrap(true);
+  assert.strictEqual(AceLab.state.swarmsByID['run-r1'].status, 'done', 'loadBootstrap reconciles stale swarmsByID[run-r1].status to done before detail reload');
+  assert.strictEqual(AceLab.state.swarmsByID['run-r1'].done_count, 2, 'loadBootstrap reconciles stale swarmsByID[run-r1].done_count to 2');
+  assert.strictEqual(AceLab.state.swarmsByID['run-r1'].member_count, 2, 'loadBootstrap reconciles stale swarmsByID[run-r1].member_count to 2');
+  assert.strictEqual(AceLab.state.currentSwarm.status, 'done', 'loadBootstrap reconciles distinct currentSwarm.status to done');
+  const cardAfterReconnect = getEl('inline-swarm-card').innerHTML;
+  assert.strictEqual(getEl('inline-swarm-card').hidden, false, '#inline-swarm-card remains visible after reconnect');
+  assert(cardAfterReconnect.includes('>done<') && !cardAfterReconnect.includes('>running<') && cardAfterReconnect.includes('2/2 members'), '#inline-swarm-card renders done 2/2 members instead of stale running; got: ' + cardAfterReconnect);
+  assert.strictEqual(typeof releaseR1Detail, 'function', 'status change in loadBootstrap triggers background detail fetch for run-r1');
+  holdR1Detail = false;
+  releaseR1Detail();
+  releaseR1Detail = null;
+  await flush(32);
+  assert(AceLab.state.swarmsByID['run-r1'].members.every(m => m.status === 'done'), 'deferred detail reload hydrates completed members');
+
+  // 1b. Swarm P1-11: ingestEvent accepts seq: 0 swarm_updated & swarm_entry even when wsSnapshotFloorSeq = 50.
+  AceLab.state.swarmsByID['run-r1'].status = 'running';
+  AceLab.state.swarms[0].status = 'running';
+  AceLab.renderInlineSwarmCard();
+  assert(getEl('inline-swarm-card').innerHTML.includes('>running<'), 'reset run-r1 to running before seq=0 ingestEvent check');
+  AceLab.state.wsSnapshotFloorSeq = 50;
+  AceLab.state.lastSeq = 50;
+  AceLab.state.seenSeqs.clear();
+
+  let swarmUpdatedCount = 0;
+  let swarmEntryCount = 0;
+  const origHandleSwarmUpdated = AceLab.handleSwarmUpdated;
+  const origHandleSwarmEntry = AceLab.handleSwarmEntry;
+  AceLab.handleSwarmUpdated = (frame) => { swarmUpdatedCount++; return origHandleSwarmUpdated(frame); };
+  AceLab.handleSwarmEntry = (frame) => { swarmEntryCount++; return origHandleSwarmEntry(frame); };
+
+  const okUpdated = AceLab.ingestEvent({
+    type: 'event', seq: 0, kind: 'swarm_updated',
+    payload: JSON.stringify({ run_id: 'run-r1', status: 'done' })
+  }, true);
+  assert.strictEqual(okUpdated, true, 'ingestEvent returns true for seq=0 swarm_updated when wsSnapshotFloorSeq=50');
+  assert.strictEqual(swarmUpdatedCount, 1, 'ingestEvent invokes handleSwarmUpdated once for seq=0 swarm_updated');
+  assert.strictEqual(AceLab.state.swarmsByID['run-r1'].status, 'done', 'handleSwarmUpdated updates swarmsByID[run-r1].status to done');
+  assert.strictEqual(AceLab.state.swarms.find(r => r.id === 'run-r1').status, 'done', 'handleSwarmUpdated updates state.swarms[run-r1].status to done');
+  assert(getEl('inline-swarm-card').innerHTML.includes('>done<'), 'handleSwarmUpdated re-renders #inline-swarm-card as done');
+  assert.strictEqual(AceLab.state.seenSeqs.has(0), false, 'seq=0 swarm_updated does not pollute seenSeqs');
+  assert.strictEqual(AceLab.state.lastSeq, 50, 'seq=0 swarm_updated preserves lastSeq=50');
+  assert.strictEqual(AceLab.state.wsSnapshotFloorSeq, 50, 'seq=0 swarm_updated preserves wsSnapshotFloorSeq=50');
+
+  const okEntry = AceLab.ingestEvent({
+    type: 'event', seq: 0, kind: 'swarm_entry',
+    payload: JSON.stringify({ run_id: 'run-r1', seq: 1, member_id: 'm1', entry_kind: 'finding', title: 'Lock order bug' })
+  }, true);
+  assert.strictEqual(okEntry, true, 'ingestEvent returns true for seq=0 swarm_entry when wsSnapshotFloorSeq=50');
+  assert.strictEqual(swarmEntryCount, 1, 'ingestEvent invokes handleSwarmEntry once for seq=0 swarm_entry');
+  assert(AceLab.state.swarmsByID['run-r1'].entries.some(e => e && e.title === 'Lock order bug'), 'handleSwarmEntry appends entry to swarmsByID[run-r1]');
+
+  const droppedFloor = AceLab.ingestEvent({ type: 'event', seq: 42, kind: 'state_delta', session_id: 's1', summary: 'old' }, true);
+  assert.strictEqual(droppedFloor, false, 'non-swarm event with seq=42 <= wsSnapshotFloorSeq=50 is still dropped');
+
+  const bootstrapCallsBeforeWS = fetchCalls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length;
+  const ws = wsInstances[wsInstances.length - 1];
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'swarm_updated',
+      payload: JSON.stringify({ run_id: 'run-r1', status: 'done' })
+    })
+  });
+  assert.strictEqual(swarmUpdatedCount, 2, 'WS message with seq=0 swarm_updated dispatches through ingestEvent to handleSwarmUpdated');
+  assert.strictEqual(fetchCalls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bootstrapCallsBeforeWS, 'WS seq=0 swarm_updated does not trigger redundant loadBootstrap');
+
+  AceLab.handleSwarmUpdated = origHandleSwarmUpdated;
+  AceLab.handleSwarmEntry = origHandleSwarmEntry;
+  await drainTimers();
+
+  // 2. Swarm P1-12: #swarm/<id> hash routing syncs on swarm-select-run and active run deletion.
+  const runR2Summary = {
+    id: 'run-r2', origin_session_id: 's1', kind: 'review', title: 'R2 Follow-up Swarm',
+    status: 'done', member_count: 1, done_count: 1, est_cost_usd: 0.02, created_at: 1700000200, finished_at: 1700000600
+  };
+  backend.swarms = [cloneObj(backend.swarms[0]), cloneObj(runR2Summary)];
+  backend.details['run-r2'] = Object.assign(cloneObj(runR2Summary), {
+    members: [{ member_id: 'm3', role_kind: 'lens', status: 'done', engine_id: 'eng-a', model_id: 'model-a' }],
+    entries: []
+  });
+
+  AceLab.switchView('swarm', { swarmId: 'run-r1' });
+  await flush(64);
+  assert.strictEqual(AceLab.state.view, 'swarm', 'switched to swarm view');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-r1', 'initial active swarm is run-r1');
+  assert.strictEqual(winLocation.hash, '#swarm/run-r1', 'initial swarm view hash is #swarm/run-r1');
+
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-r2' } });
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-r2', 'swarm-select-run updates state.currentSwarmId to run-r2');
+  assert.strictEqual(winLocation.hash, '#swarm/run-r2', 'swarm-select-run updates window.location.hash to #swarm/run-r2');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#swarm/run-r2', 'swarm-select-run calls history.replaceState with #swarm/run-r2');
+  await flush(64);
+  assert(getEl('swarm-host').innerHTML.includes('R2 Follow-up Swarm'), 'swarm view renders selected run-r2');
+
+  AceLab.handleActionClick({ dataset: { action: 'swarm-delete-run', runId: 'run-r2' } });
+  await flush(64);
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/swarms/run-r2').length, 1, 'swarm-delete-run sends DELETE /api/v1/swarms/run-r2');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-r1', 'deleting active run-r2 falls back to remaining run-r1');
+  assert.strictEqual(winLocation.hash, '#swarm/run-r1', 'deleting active run-r2 updates hash away from #swarm/run-r2 to #swarm/run-r1');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#swarm/run-r1', 'replaceState updated hash to #swarm/run-r1 after deletion');
+
+  AceLab.handleActionClick({ dataset: { action: 'swarm-delete-run', runId: 'run-r1' } });
+  await flush(64);
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/swarms/run-r1').length, 1, 'swarm-delete-run sends DELETE /api/v1/swarms/run-r1');
+  assert.strictEqual(AceLab.state.currentSwarmId, null, 'deleting last remaining run clears currentSwarmId');
+  assert.strictEqual(winLocation.hash, '#swarm', 'deleting last active run updates hash away from #swarm/run-r1 to #swarm');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#swarm', 'replaceState updated hash to #swarm when no runs remain');
+
+  AceLab.switchView('chat');
+  await flush(32);
+  assert.strictEqual(winLocation.hash, '#chat', 'switchView(chat) sets hash to #chat');
+  backend.swarms = [{ id: 'run-r3', origin_session_id: 's1', title: 'R3 Background Swarm', status: 'running', member_count: 1, done_count: 0, created_at: 1700000300 }];
+  backend.details['run-r3'] = Object.assign(cloneObj(backend.swarms[0]), { members: [], entries: [] });
+  AceLab.ingestEvent({ type: 'event', seq: 0, kind: 'swarm_updated', payload: JSON.stringify({ run_id: 'run-r3', status: 'running', origin_session_id: 's1', title: 'R3 Background Swarm' }) }, true);
+  await drainTimers();
+  assert.strictEqual(winLocation.hash, '#chat', 'swarm_updated while in chat view does not clobber #chat hash');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "swarm_r1_regression_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write swarm_r1_regression_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA swarm R1 regression test failed: %v\n%s", cerr, string(out))
+	}
+}
