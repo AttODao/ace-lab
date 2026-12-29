@@ -4339,6 +4339,44 @@ ol.md-list ol.md-list ol.md-list {
   gap: 10px;
   flex-wrap: wrap;
 }
+.settings-info-banner {
+  background: var(--ef-tint-aqua);
+  border-left: 3px solid var(--ef-aqua);
+  color: var(--ef-aqua);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settings-warn-banner {
+  background: var(--ef-tint-yellow);
+  border-left: 3px solid var(--ef-yellow);
+  color: var(--ef-yellow);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.settings-group-kicker {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ef-fg-dim);
+  letter-spacing: 0.3px;
+  padding: 4px 2px 0;
+}
 .settings-section {
   display: flex;
   flex-direction: column;
@@ -4744,6 +4782,133 @@ ol.md-list ol.md-list ol.md-list {
   white-space: nowrap;
 }
 
+/* ===== Settings Workbench Strip ===== */
+.settings-workbench-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.settings-stat-pill {
+  background: var(--ef-bg-sub);
+  border-radius: 9px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.settings-stat-pill-label {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--ef-fg-mute);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.settings-stat-pill-value {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ef-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ===== Settings Provider Credentials Workbench ===== */
+.settings-cred-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.settings-cred-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.settings-cred-input-wrap {
+  flex: 1 1 auto;
+  min-width: 220px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+}
+.settings-cred-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-ctrl);
+  border-radius: 8px;
+  background: var(--ef-bg2);
+  color: var(--ef-fg);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.35;
+  box-shadow: none;
+  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+}
+.settings-cred-input:hover:not(:disabled) {
+  background: var(--ef-bg3);
+}
+.settings-cred-input:focus {
+  border-color: var(--ef-aqua);
+  box-shadow: 0 0 0 1.5px var(--ef-aqua);
+  outline: none;
+}
+.settings-cred-input:focus-visible {
+  border-color: var(--ef-aqua);
+  outline: 1.5px solid var(--ef-aqua);
+  outline-offset: 1px;
+}
+.settings-cred-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.settings-cred-feedback {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ef-fg-dim);
+  line-height: 1.4;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.settings-cred-feedback.is-ok { color: var(--ef-green); }
+.settings-cred-feedback.is-err { color: var(--ef-red); }
+
+/* ===== Settings Plugin Pack Cards ===== */
+.settings-plugin-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-plugin-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.settings-cap-chip {
+  background: var(--ef-bg-dim);
+  color: var(--ef-fg-dim);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
 /* ===== Quota Buckets Telemetry (#settings/system) ===== */
 .quota-bucket-row {
   gap: 8px;
@@ -4753,6 +4918,22 @@ ol.md-list ol.md-list ol.md-list {
   gap: 8px;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
 }
+.settings-quota-bar {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--ef-bg2);
+  overflow: hidden;
+  margin-top: 4px;
+}
+.settings-quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ef-green);
+  transition: width 0.2s ease;
+}
+.settings-quota-bar-fill.is-warn { background: var(--ef-yellow); }
+.settings-quota-bar-fill.is-err { background: var(--ef-red); }
 
 /* ===== Multi-Agent Swarm View (#view-swarm) ===== */
 .swarm-run-pills {
@@ -5102,6 +5283,13 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .settings-sys-grid {
     grid-template-columns: 1fr;
   }
+  .settings-workbench-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .settings-cred-input-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 /* ===== Swarm & Quota Mobile Responsive Rules (<= 760px) ===== */
@@ -5157,6 +5345,10 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
     width: 88px;
     min-width: 84px;
     max-width: 100%;
+  }
+  .settings-cred-input-wrap {
+    min-width: 0;
+    width: 100%;
   }
 }
 
