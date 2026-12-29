@@ -314,6 +314,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	})
 	flowAgentRunner.SetProfileProvider(srv.EffectiveProfile)
 	flowSelector.SetProfileProvider(srv.EffectiveProfile)
+	flowSelector.SetSettingsProvider(liveSettings)
 	daemonReviewer.SetProfileProvider(srv.EffectiveProfile)
 	daemonReviewer.SetSettingsProvider(liveSettings)
 	if err := srv.SyncProjects(ctx); err != nil {
@@ -628,6 +629,12 @@ type consolidationRunner interface {
 	RunConsolidation(ctx context.Context, req gate.ConsolidationRequest) (gate.ConsolidationReport, error)
 }
 
+// daemonSettingsGetter is an optional capability of the consolidation runner so the
+// idle sweep can resolve FeatureSlotReview bindings from live user settings.
+type daemonSettingsGetter interface {
+	CurrentSettings() (config.UserSettings, int64)
+}
+
 type cpRefCleaner interface {
 	DeleteSessionRefs(ctx context.Context, worktreePath, sessionID string) ([]string, error)
 }
@@ -690,6 +697,14 @@ type sleepTimeConsolidationState struct {
 }
 
 func resolveAdjudicatorQuotaTarget(bundle *config.Bundle) (engineID, modelID string) {
+	return resolveAdjudicatorQuotaTargetWithSettings(bundle, config.DefaultUserSettings())
+}
+
+// resolveAdjudicatorQuotaTargetWithSettings resolves the engine/model whose quota gates
+// sleep-time consolidation. Explicit [learning] adjudicator overrides win; otherwise the
+// live FeatureSlotReview binding (user settings aware) is preferred over the static
+// RoleReviewer routing binding.
+func resolveAdjudicatorQuotaTargetWithSettings(bundle *config.Bundle, settings config.UserSettings) (engineID, modelID string) {
 	if bundle == nil {
 		return "", ""
 	}
@@ -703,9 +718,19 @@ func resolveAdjudicatorQuotaTarget(bundle *config.Bundle) (engineID, modelID str
 		revEngine = strings.TrimSpace(revBinding.Engine)
 		revModel = strings.TrimSpace(revBinding.Model)
 	}
+	fallbackEngine := revEngine
+	fallbackModel := revModel
+	if eff, _, _, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview); ok {
+		if e := strings.TrimSpace(eff.Engine); e != "" {
+			fallbackEngine = e
+		}
+		if m := strings.TrimSpace(eff.Model); m != "" {
+			fallbackModel = m
+		}
+	}
 
 	if adjEngine == "" && adjModel == "" {
-		return revEngine, revModel
+		return fallbackEngine, fallbackModel
 	}
 
 	engineID = adjEngine
@@ -735,15 +760,19 @@ func resolveAdjudicatorQuotaTarget(bundle *config.Bundle) (engineID, modelID str
 		}
 	}
 	if engineID == "" {
-		engineID = revEngine
+		engineID = fallbackEngine
 	}
 	if modelID == "" {
-		modelID = revModel
+		modelID = fallbackModel
 	}
 	return engineID, modelID
 }
 
 func isAdjudicatorQuotaHealthy(ctx context.Context, bundle *config.Bundle, qg quota.Guard) bool {
+	return isAdjudicatorQuotaHealthyWithSettings(ctx, bundle, qg, config.DefaultUserSettings())
+}
+
+func isAdjudicatorQuotaHealthyWithSettings(ctx context.Context, bundle *config.Bundle, qg quota.Guard, settings config.UserSettings) bool {
 	if qg == nil {
 		return true
 	}
@@ -751,7 +780,7 @@ func isAdjudicatorQuotaHealthy(ctx context.Context, bundle *config.Bundle, qg qu
 		if bundle.Daemon.Quota.Mode == "unlimited" {
 			return true
 		}
-		if engineID, modelID := resolveAdjudicatorQuotaTarget(bundle); engineID != "" {
+		if engineID, modelID := resolveAdjudicatorQuotaTargetWithSettings(bundle, settings); engineID != "" {
 			if engSpec, engOK := bundle.Engines.Engines[engineID]; engOK && engSpec.UnlimitedQuota {
 				return true
 			}
@@ -810,7 +839,11 @@ func maybeRunIdleConsolidation(
 			return
 		}
 	}
-	if !isAdjudicatorQuotaHealthy(ctx, d.bundle, d.quotaGuard) {
+	curSettings := settings
+	if sp, ok := d.srv.(daemonSettingsGetter); ok {
+		curSettings, _ = sp.CurrentSettings()
+	}
+	if !isAdjudicatorQuotaHealthyWithSettings(ctx, d.bundle, d.quotaGuard, curSettings) {
 		return
 	}
 
