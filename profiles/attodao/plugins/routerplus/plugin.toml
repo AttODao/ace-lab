@@ -1,0 +1,242 @@
+id = "routerplus"
+version = "1.0.0"
+category = "provider"
+enabled = true
+description = "RouterPlus OpenAI-compatible HTTP provider, DeepSeek V4.1 Flash catalog, budget quota bucket, and Swarm presets"
+
+[engines.routerplus]
+kind = "openai_http"
+endpoint = "https://api.routerplus.com/v1"
+api_key_file = "/run/ace-secrets/routerplus-api-key"
+quota_bucket = "routerplus:pass"
+unlimited_quota = false
+request_permission = false
+native_shell_deny_fatal = false
+supports_mid_turn_steer = true
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = true
+supports_pre_tool_use_hook = true
+supports_native_tool_disable = true
+activity_timeout_s = 300
+max_concurrent_requests = 8
+max_rpm = 110
+default_max_tokens = 32768
+read_only_max_tokens = 16384
+session_id_header = "x-session-id"
+supports_reasoning_effort = true
+
+[optional_profiles.deepseek_v4]
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+default_effort = "high"
+behavior_profile = "deepseek-v4"
+
+[[models]]
+model = "deepseek/deepseek-v4.1-flash-1214"
+display_name = "DeepSeek V4.1 Flash"
+engine = "routerplus"
+behavior_profile = "deepseek-v4"
+efforts = ["low", "medium", "high", "max"]
+default_effort = "high"
+
+[quota_buckets."routerplus:pass"]
+mode = "budget_rate"
+daily_cost_usd_limit = 20.0
+rolling_24h_cost_usd_limit = 48.0
+monthly_cost_usd_limit = 250.0
+soft_daily_limit = true
+on_soft_daily_limit = "fallback"
+wait_on_exhaustion = false
+warn_remaining_ratio = 0.25
+billing_cycle_day = 29
+billing_timezone = "Asia/Tokyo"
+fallback_engine = "agy-acp"
+fallback_model = "gemini-4-neon"
+fallback_effort = "high"
+pricing_input_per_m = 0.30
+pricing_cached_input_per_m = 0.006
+pricing_output_per_m = 1.20
+
+[swarm_presets.explore]
+kind = "explore"
+isolation_mode = "shared_board"
+anchor_adjudicates = false
+default_worker_count = 4
+max_workers = 6
+quorum = 2
+fallback_max_workers = 2
+timeout_s = 180
+max_cost_usd = 2.00
+
+[swarm_presets.explore.anchor]
+id = "anchor-neon"
+title = "Exploration Anchor (Neon)"
+role = "architect"
+engine = "agy-acp"
+model = "gemini-4-neon"
+effort = "xhigh"
+behavior_profile = "gemini-neon"
+prompt_focus = "Synthesize verified architectural findings across lenses, resolve open questions directly against workspace files, and highlight key invariants and risks."
+
+[[swarm_presets.explore.lenses]]
+id = "arch-map"
+title = "Architecture & Module Map"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "low"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Map package boundaries, layer dependencies, entry points, configuration wiring, and ownership across the target area."
+
+[[swarm_presets.explore.lenses]]
+id = "call-graph"
+title = "Control & Data Flow"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "medium"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Trace key call paths, state transitions, persistence and IPC boundaries, and event propagation end to end."
+
+[[swarm_presets.explore.lenses]]
+id = "edge-invariants"
+title = "Edge Cases & Invariants"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Identify error handling, concurrency locks, resource lifecycles, security boundaries, and subtle implicit invariants."
+
+[[swarm_presets.explore.lenses]]
+id = "tests-deps"
+title = "Tests & External Dependencies"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "low"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Inventory existing test harnesses, mocks, fixtures, verification gates, and external dependency or schema constraints."
+
+[swarm_presets.review]
+kind = "review"
+isolation_mode = "blind"
+anchor_adjudicates = true
+default_worker_count = 4
+max_workers = 5
+quorum = 2
+fallback_max_workers = 2
+timeout_s = 180
+max_cost_usd = 2.50
+
+[swarm_presets.review.anchor]
+id = "anchor-neon"
+title = "Review Anchor (Neon)"
+role = "reviewer"
+engine = "agy-acp"
+model = "gemini-4-neon"
+effort = "xhigh"
+behavior_profile = "gemini-neon"
+prompt_focus = "Independently verify candidate review findings against workspace files, eliminate false positives, deduplicate overlapping issues, and adjudicate final P0/P1/P2 severity."
+
+[[swarm_presets.review.lenses]]
+id = "correctness"
+title = "Logic & Correctness"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit business logic, edge cases, state-machine transitions, nil and zero-value handling, off-by-one bugs, and API or schema contract violations."
+
+[[swarm_presets.review.lenses]]
+id = "concurrency-errors"
+title = "Concurrency & Error Handling"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit data races, lock ordering, context cancellation, resource leaks, swallowed errors, and partial-failure rollback paths."
+
+[[swarm_presets.review.lenses]]
+id = "security-boundaries"
+title = "Security & Trust Boundaries"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit path traversal, command/SQL/prompt injection, authentication and authorization checks, secret exposure, and Part I/Part II isolation."
+
+[[swarm_presets.review.lenses]]
+id = "tests-spec"
+title = "Tests & Spec Alignment"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "medium"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit test assertion strength, missing negative and boundary coverage, anti-slop hygiene, and alignment with docs/spec.md and docs/design.md."
+
+[swarm_presets.final_review]
+kind = "review"
+isolation_mode = "blind"
+anchor_adjudicates = true
+default_worker_count = 4
+max_workers = 5
+quorum = 2
+fallback_max_workers = 2
+timeout_s = 240
+max_cost_usd = 3.00
+
+[swarm_presets.final_review.anchor]
+id = "anchor-carbon"
+title = "Final Review Anchor (Carbon)"
+role = "reviewer"
+engine = "agy-acp"
+model = "gemini-4-carbon"
+effort = "high"
+behavior_profile = "gemini-carbon"
+prompt_focus = "Perform strict adversarial cross-model adjudication: verify every P0/P1 candidate directly in workspace files, reject false positives, and confirm ship readiness (0 P0, 0 P1)."
+
+[[swarm_presets.final_review.lenses]]
+id = "adversarial-bugs"
+title = "Adversarial Defect Hunt"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "max"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Try to break the implementation with hostile inputs, boundary values, silent data corruption, subtle logic regressions, and unhandled states."
+
+[[swarm_presets.final_review.lenses]]
+id = "race-lifecycle"
+title = "Races & Resource Lifecycle"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "max"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit concurrent access, shutdown and cancellation ordering, retry/timeout loops, lock contention, and resource cleanup across failure modes."
+
+[[swarm_presets.final_review.lenses]]
+id = "security-contracts"
+title = "Security & API Contracts"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit privilege and policy boundaries, input validation, backward compatibility, wire and DB schema contracts, and fail-closed guarantees."
+
+[[swarm_presets.final_review.lenses]]
+id = "coverage-regression"
+title = "Coverage & Regression Audit"
+role = "reviewer"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit test fidelity, untested failure and rollback branches, flake risks, behavioral regressions, and documentation/spec synchronization."

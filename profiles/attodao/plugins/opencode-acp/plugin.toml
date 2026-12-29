@@ -1,0 +1,30 @@
+id = "opencode-acp"
+version = "1.0.0"
+category = "acp_adapter"
+enabled = true
+description = "OpenCode ACP adapter and Claude Sonnet 4.6 profile"
+
+[engines.opencode-acp]
+command = "opencode"
+args = ["acp"]
+unlimited_quota = true
+request_permission = true
+native_shell_deny_fatal = false
+supports_mid_turn_steer = false
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = false
+supports_pre_tool_use_hook = false
+supports_native_tool_disable = true
+
+[optional_profiles.claude_sonnet]
+engine = "opencode-acp"
+model = "anthropic/claude-sonnet-4-6"
+behavior_profile = "claude-sonnet-4-6"
+
+[[models]]
+model = "anthropic/claude-sonnet-4-6"
+display_name = "Claude Sonnet 4.6 (OpenCode)"
+engine = "opencode-acp"
+behavior_profile = "claude-sonnet-4-6"
+efforts = []

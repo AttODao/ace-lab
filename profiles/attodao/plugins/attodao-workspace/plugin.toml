@@ -1,0 +1,161 @@
+id = "attodao-workspace"
+version = "1.0.0"
+category = "environment"
+enabled = true
+description = "AttoDao workspace project catalog, owner profile, stale-term hygiene, and maintenance job"
+
+owner_profile_file = "${PLUGIN_DIR}/OWNER_PROFILE.md"
+stale_terms = ["kanban", "hermes-flow", "/var/lib/hermes", "hermes-agent", "hermes@hermes", "mcp(hermes", "hermes-ops", "guest hermes"]
+grandfathered_skills = []
+
+[[projects]]
+id = "pale-flint"
+monogram = "PF"
+category_glyph = "app"
+display_name = "pale-flint"
+root_path = "/var/lib/ace-lab/workspace/pale-flint"
+capability_tags = ["qml", "wayland", "ui"]
+accent_token = "aqua"
+pinned_rank = 1
+
+[[projects]]
+id = "hypermonitor"
+monogram = "HM"
+category_glyph = "app"
+display_name = "HyperMonitor"
+root_path = "/var/lib/ace-lab/workspace/HyperMonitor"
+capability_tags = ["android", "web", "ui"]
+accent_token = "yellow"
+pinned_rank = 2
+
+[[projects]]
+id = "dotfiles"
+monogram = "DF"
+category_glyph = "os"
+display_name = "dotfiles"
+root_path = "/var/lib/ace-lab/workspace/dotfiles"
+capability_tags = ["nix", "nixos"]
+accent_token = "blue"
+pinned_rank = 3
+
+[[projects]]
+id = "attopad"
+monogram = "AP"
+category_glyph = "hw"
+display_name = "attopad"
+root_path = "/var/lib/ace-lab/workspace/attopad"
+capability_tags = ["nix", "aarch64", "hw"]
+accent_token = "orange"
+pinned_rank = 4
+
+[[projects]]
+id = "mob-life"
+monogram = "ML"
+category_glyph = "game"
+display_name = "mob_life"
+root_path = "/var/lib/ace-lab/workspace/mob_life"
+capability_tags = ["java", "gradle", "3d"]
+accent_token = "green"
+pinned_rank = 5
+
+[[projects]]
+id = "attos-hoyo-dashboard"
+monogram = "AD"
+category_glyph = "app"
+display_name = "AttOsHoYoDashboard"
+root_path = "/var/lib/ace-lab/workspace/AttOsHoYoDashboard"
+capability_tags = ["web", "ui"]
+accent_token = "purple"
+pinned_rank = 6
+
+[[projects]]
+id = "attotube"
+monogram = "AT"
+category_glyph = "app"
+display_name = "AttOTube"
+root_path = "/var/lib/ace-lab/workspace/AttOTube"
+capability_tags = ["app", "media"]
+accent_token = "red"
+pinned_rank = 7
+
+[[projects]]
+id = "ace-lab"
+monogram = "AL"
+category_glyph = "app"
+display_name = "ace-lab"
+root_path = "/var/lib/ace-lab/workspace/ace-lab"
+capability_tags = ["go", "orchestrator", "ui"]
+accent_token = "aqua"
+pinned_rank = 8
+
+[[projects]]
+id = "math-sheet"
+monogram = "MA"
+category_glyph = "personal"
+display_name = "math-sheet"
+root_path = "/var/lib/ace-lab/workspace/math-sheet"
+capability_tags = ["pdf", "math"]
+accent_token = "neutral"
+
+[[projects]]
+id = "electone"
+monogram = "EL"
+category_glyph = "personal"
+display_name = "electone"
+root_path = "/var/lib/ace-lab/workspace/electone"
+capability_tags = ["pdf", "music"]
+accent_token = "neutral"
+
+[[projects]]
+id = "attos-deck"
+monogram = "DK"
+category_glyph = "hw"
+display_name = "attos-deck"
+root_path = "/var/lib/ace-lab/workspace/attos-deck"
+capability_tags = ["hw", "ui"]
+accent_token = "neutral"
+
+[[projects]]
+id = "scaelett-driver"
+monogram = "SD"
+category_glyph = "hw"
+display_name = "scaelett-driver"
+root_path = "/var/lib/ace-lab/workspace/scaelett-driver"
+capability_tags = ["rust", "hw", "audio"]
+accent_token = "neutral"
+
+[[projects]]
+id = "futaba"
+monogram = "FT"
+category_glyph = "app"
+display_name = "futaba"
+root_path = "/var/lib/ace-lab/workspace/futaba"
+capability_tags = ["wayland", "osk"]
+accent_token = "neutral"
+
+[[projects]]
+id = "attos-mouse"
+monogram = "MO"
+category_glyph = "hw"
+display_name = "attos-mouse"
+root_path = "/var/lib/ace-lab/workspace/attos-mouse"
+capability_tags = ["rust", "hw"]
+accent_token = "neutral"
+
+[[projects]]
+id = "attopad-micloop"
+monogram = "AM"
+category_glyph = "hw"
+display_name = "attopad-micloop"
+root_path = "/var/lib/ace-lab/workspace/attopad-micloop"
+capability_tags = ["rust", "hw", "audio"]
+accent_token = "neutral"
+
+[[scheduled_jobs]]
+id = "sessions-maint"
+kind = "script"
+schedule = "40 4 * * *"
+trigger = "timer"
+command = ["ace-ctl", "gc", "--config-dir", "/etc/ace-lab", "--addr", "http://10.88.0.14:8790"]
+description = "Checkpoint GC, CAS blob 14d GC, FTS5 optimize, and stale-term lint"
+enabled = true

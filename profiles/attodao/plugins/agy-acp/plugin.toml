@@ -1,0 +1,134 @@
+id = "agy-acp"
+version = "1.0.0"
+category = "acp_adapter"
+enabled = true
+description = "Antigravity CLI (agy) ACP adapter, Gemini/Claude roles and catalog, quota probe, and quota governor"
+
+[engines.agy-acp]
+command = "agy"
+args = ["acp"]
+unlimited_quota = false
+request_permission = true
+native_shell_deny_fatal = true
+supports_mid_turn_steer = true
+supports_session_load = true
+supports_session_fork = true
+supports_system_prompt_append = true
+supports_pre_tool_use_hook = true
+supports_native_tool_disable = false
+activity_timeout_s = 900
+
+[engines.agy-acp.acp_dialect]
+system_prompt_meta_namespace = "antigravity.google"
+add_dir_flag = "--add-dir"
+hooks_rel_path = ".agents/hooks.json"
+skills_rel_dir = ".agents/skills"
+
+[roles.architect]
+engine = "agy-acp"
+model = "gemini-4-carbon"
+default_effort = "high"
+behavior_profile = "gemini-carbon"
+
+[roles.implementer]
+engine = "agy-acp"
+model = "gemini-4-neon"
+default_effort = "high"
+behavior_profile = "gemini-neon"
+
+[roles.reviewer]
+engine = "agy-acp"
+model = "gemini-4-carbon"
+default_effort = "high"
+behavior_profile = "gemini-carbon"
+vision = true
+
+[roles.fast]
+engine = "agy-acp"
+model = "gemini-helium"
+default_effort = "low"
+behavior_profile = "gemini-helium"
+
+[[models]]
+model = "gemini-4-neon"
+display_name = "Gemini Neon"
+engine = "agy-acp"
+behavior_profile = "gemini-neon"
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-4-carbon"
+display_name = "Gemini Carbon"
+engine = "agy-acp"
+behavior_profile = "gemini-carbon"
+efforts = ["low", "medium", "high"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-4-hydrogen"
+display_name = "Gemini Hydrogen"
+engine = "agy-acp"
+behavior_profile = "gemini-hydrogen"
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-helium"
+display_name = "Gemini Helium"
+engine = "agy-acp"
+behavior_profile = "gemini-helium"
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "low"
+vision = true
+
+[[models]]
+model = "claude-sonnet-5-5"
+display_name = "Claude Sonnet 5.5"
+engine = "agy-acp"
+behavior_profile = "claude-sonnet-5-5"
+efforts = ["low", "medium", "high"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-pro-orchestrator-neon"
+display_name = "Orchestrator (Neon)"
+engine = "agy-acp"
+behavior_profile = "orch-neon"
+efforts = []
+
+[[models]]
+model = "gemini-pro-orchestrator"
+display_name = "Orchestrator (Carbon)"
+engine = "agy-acp"
+behavior_profile = "orch-carbon"
+efforts = []
+
+[quota_override]
+mode = "command"
+min_remaining_ratio = 0.0
+warn_remaining_ratio = 0.30
+probe_command = ["agy", "usage", "--json"]
+probe_timeout_s = 10
+probe_cache_ttl_s = 30
+
+[quota_group_map]
+"Gemini Models" = "agy:gemini"
+"Claude and GPT models" = "agy:claude"
+
+[quota_bucket_model_globs]
+"agy:gemini" = ["*gemini*"]
+"agy:claude" = ["*claude*", "*gpt*"]
+
+[[scheduled_jobs]]
+id = "quota-governor"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "pre-run"
+command = ["ace-ops-quota-governor"]
+description = "AgyQuotaGuard pre-run and periodic quota probe (exhaust to 0%, wait for recovery)"
+enabled = true
