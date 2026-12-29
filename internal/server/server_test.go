@@ -304,6 +304,7 @@ type envConfig struct {
 	supportsPreToolUse    bool
 	withFlowBackend       gate.ExecutionBackend
 	swarmRuntime          SwarmRuntime
+	swarmConfig           *config.SwarmConfig
 	reviewer              gate.Reviewer
 	withFakeACP           bool
 	bindIPC               bool
@@ -460,6 +461,9 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	}
 	if ec.learning != nil {
 		bundle.Daemon.Learning = *ec.learning
+	}
+	if ec.swarmConfig != nil {
+		bundle.Daemon.Swarm = *ec.swarmConfig
 	}
 	if len(ec.roles) > 0 {
 		bundle.Routing.Roles = make(map[config.RoleID]config.RoleBinding, len(ec.roles))
@@ -16028,6 +16032,248 @@ func TestServerSwarmsRESTEndpointsAndValidation(t *testing.T) {
 		t.Fatalf("DELETE /api/v1/swarms/{id} second time status = %d, want 404; body=%s", st, string(raw))
 	}
 	assertAPIErrorEnvelope(t, raw, "not_found")
+}
+
+func TestServerSwarmsPathValidationPresetReviewCapAndCompatStatus(t *testing.T) {
+	stub := newStubSwarmRuntime(1750000000)
+	swarmCfg := config.DefaultSwarmConfig()
+	swarmCfg.Presets = map[string]config.SwarmPresetConfig{
+		"custom_blind": {
+			Kind:          "custom",
+			IsolationMode: swarm.IsolationBlind,
+		},
+		"custom_blind_anchor": {
+			Kind:          "custom",
+			IsolationMode: swarm.IsolationBlind,
+			Anchor:        &config.SwarmMemberTemplate{ID: "anc-1"},
+		},
+		"custom_review": {
+			Kind: "review",
+		},
+		"custom_adjudicate": {
+			Kind:              "explore",
+			IsolationMode:     swarm.IsolationSharedBoard,
+			AnchorAdjudicates: true,
+		},
+	}
+	env := newTestEnv(t, envConfig{
+		swarmRuntime: stub,
+		swarmConfig:  &swarmCfg,
+	})
+
+	wtDir := filepath.Join(env.server.worktreesRoot(), "pf", "wt-swarm")
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatalf("mkdir managed worktree: %v", err)
+	}
+	scratchRoot := filepath.Join(env.dataDir, "scratch")
+	scratchDir := filepath.Join(scratchRoot, "sess-swarm")
+	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+		t.Fatalf("mkdir managed scratch dir: %v", err)
+	}
+	evilLink := filepath.Join(scratchRoot, "evil-link")
+	if err := os.Symlink("/etc", evilLink); err != nil {
+		t.Fatalf("symlink evilLink: %v", err)
+	}
+	selfLink := filepath.Join(scratchRoot, "self-link")
+	if err := os.Symlink(scratchRoot, selfLink); err != nil {
+		t.Fatalf("symlink selfLink: %v", err)
+	}
+	danglingLink := filepath.Join(scratchRoot, "dangling-link")
+	if err := os.Symlink("/etc/ace-lab-nonexistent-target", danglingLink); err != nil {
+		t.Fatalf("symlink danglingLink: %v", err)
+	}
+
+	readCompat := func() (CompatStatusResponse, map[string]any) {
+		t.Helper()
+		resp, err := env.compatTS.Client().Get(env.compatTS.URL + "/api/status")
+		if err != nil {
+			t.Fatalf("GET compat /api/status: %v", err)
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close compat status: %v %v", rerr, cerr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET compat /api/status status = %d, want 200; body=%s", resp.StatusCode, string(body))
+		}
+		var typed CompatStatusResponse
+		if err := json.Unmarshal(body, &typed); err != nil {
+			t.Fatalf("decode CompatStatusResponse: %v; body=%s", err, string(body))
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(body, &rawMap); err != nil {
+			t.Fatalf("decode raw compat status map: %v; body=%s", err, string(body))
+		}
+		return typed, rawMap
+	}
+
+	// Idle baseline: no active swarms -> gateway_busy=false, can_update_hermes=true, active_swarms=0.
+	csIdle, rawIdle := readCompat()
+	if csIdle.GatewayBusy || !csIdle.CanUpdateLegacy || csIdle.ActiveSwarms != 0 {
+		t.Fatalf("idle compat status = %+v, want gateway_busy=false can_update_legacy=true active_swarms=0", csIdle)
+	}
+	if rawIdle["gateway_busy"] != false || rawIdle["can_update_hermes"] != true || rawIdle["active_swarms"] != float64(0) {
+		t.Fatalf("idle raw compat status = %+v, want gateway_busy=false can_update_hermes=true active_swarms=0", rawIdle)
+	}
+
+	// 1. P0-1 & P1-1 rejections must fail closed with 0 StartRun calls.
+	rejectedCases := []struct {
+		name       string
+		wantStatus int
+		wantCode   string
+		body       map[string]any
+	}{
+		{name: "worktree_root_slash", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": "/"}},
+		{name: "worktree_etc", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": "/etc"}},
+		{name: "worktree_relative", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": "relative/repo"}},
+		{name: "worktree_scratch_root", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": scratchRoot}},
+		{name: "worktree_scratch_symlink_escape", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": evilLink}},
+		{name: "worktree_scratch_self_symlink", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": selfLink}},
+		{name: "worktree_scratch_dangling_symlink", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": danglingLink}},
+		{name: "worktree_data_db_dir", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"goal": "audit", "worktree_path": filepath.Join(env.dataDir, "db")}},
+		{name: "unknown_primary_project_id", wantStatus: http.StatusUnprocessableEntity, wantCode: "unknown_project", body: map[string]any{"goal": "audit", "primary_project_id": "missing-proj"}},
+		{name: "review_5_plus_anchor_flag", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"kind": "review", "goal": "audit", "worker_count": 5, "include_anchor": true}},
+		{name: "review_5_plus_anchor_spec", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"kind": "review", "goal": "audit", "worker_count": 5, "anchor": map[string]any{"id": "anc"}}},
+		{name: "review_5_plus_anchor_adjudicates", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"kind": "review", "goal": "audit", "worker_count": 5, "anchor_adjudicates": true}},
+		{name: "review_5_lenses_plus_anchor", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{
+			"kind":           "review",
+			"goal":           "audit",
+			"include_anchor": true,
+			"lenses":         []map[string]any{{"id": "l1"}, {"id": "l2"}, {"id": "l3"}, {"id": "l4"}, {"id": "l5"}},
+		}},
+		{name: "custom_blind_preset_worker_count_6", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"preset": "custom_blind", "goal": "audit", "worker_count": 6}},
+		{name: "custom_blind_preset_5_plus_anchor", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"preset": "custom_blind", "goal": "audit", "worker_count": 5, "include_anchor": true}},
+		{name: "custom_blind_anchor_preset_5", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"preset": "custom_blind_anchor", "goal": "audit", "worker_count": 5}},
+		{name: "custom_review_preset_worker_count_6", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"preset": "custom_review", "goal": "audit", "worker_count": 6}},
+		{name: "custom_adjudicate_preset_worker_count_6", wantStatus: http.StatusBadRequest, wantCode: "bad_request", body: map[string]any{"preset": "custom_adjudicate", "goal": "audit", "worker_count": 6}},
+	}
+	for _, tc := range rejectedCases {
+		st, body := env.doJSON(http.MethodPost, "/api/v1/swarms", tc.body)
+		if st != tc.wantStatus {
+			t.Fatalf("POST /api/v1/swarms (%s) status = %d, want %d; body=%s", tc.name, st, tc.wantStatus, string(body))
+		}
+		assertAPIErrorEnvelope(t, body, tc.wantCode)
+	}
+	stub.mu.Lock()
+	rejectedStarts := len(stub.startReqs)
+	stub.mu.Unlock()
+	if rejectedStarts != 0 {
+		t.Fatalf("StartRun calls after rejected POSTs = %d, want 0", rejectedStarts)
+	}
+
+	// 2. Valid boundary and path cases succeed with 201 Created.
+	acceptedCases := []struct {
+		name         string
+		body         map[string]any
+		wantWorktree string
+		wantProject  string
+	}{
+		{
+			name: "review_4_plus_anchor_project_root",
+			body: map[string]any{
+				"kind":               "review",
+				"goal":               "audit pf",
+				"worker_count":       4,
+				"include_anchor":     true,
+				"primary_project_id": "pf",
+				"worktree_path":      env.repoPF,
+			},
+			wantWorktree: env.repoPF,
+			wantProject:  "pf",
+		},
+		{
+			name: "review_5_no_anchor_managed_worktree",
+			body: map[string]any{
+				"kind":           "review",
+				"goal":           "audit wt",
+				"worker_count":   5,
+				"include_anchor": false,
+				"worktree_path":  wtDir,
+			},
+			wantWorktree: wtDir,
+		},
+		{
+			name: "custom_blind_anchor_4_managed_scratch",
+			body: map[string]any{
+				"preset":        "custom_blind_anchor",
+				"goal":          "audit scratch",
+				"worker_count":  4,
+				"worktree_path": scratchDir,
+			},
+			wantWorktree: scratchDir,
+		},
+		{
+			name: "custom_blind_anchor_5_anchor_disabled",
+			body: map[string]any{
+				"preset":         "custom_blind_anchor",
+				"goal":           "audit no anchor",
+				"worker_count":   5,
+				"include_anchor": false,
+			},
+		},
+		{
+			name: "review_4_lenses_plus_anchor",
+			body: map[string]any{
+				"kind":           "review",
+				"goal":           "audit lenses",
+				"include_anchor": true,
+				"lenses":         []map[string]any{{"id": "l1"}, {"id": "l2"}, {"id": "l3"}, {"id": "l4"}},
+			},
+		},
+	}
+	createdIDs := make([]string, 0, len(acceptedCases))
+	for i, tc := range acceptedCases {
+		st, body := env.doJSON(http.MethodPost, "/api/v1/swarms", tc.body)
+		if st != http.StatusCreated {
+			t.Fatalf("POST /api/v1/swarms (%s) status = %d, want 201; body=%s", tc.name, st, string(body))
+		}
+		var info mcp.SwarmRunInfo
+		if err := json.Unmarshal(body, &info); err != nil {
+			t.Fatalf("decode accepted swarm (%s): %v", tc.name, err)
+		}
+		createdIDs = append(createdIDs, info.ID)
+		stub.mu.Lock()
+		gotReq := stub.startReqs[i]
+		stub.mu.Unlock()
+		if gotReq.WorktreePath != tc.wantWorktree {
+			t.Fatalf("accepted (%s) StartRun WorktreePath = %q, want %q", tc.name, gotReq.WorktreePath, tc.wantWorktree)
+		}
+		gotProj := ""
+		if gotReq.PrimaryProjectID != nil {
+			gotProj = *gotReq.PrimaryProjectID
+		}
+		if gotProj != tc.wantProject {
+			t.Fatalf("accepted (%s) StartRun PrimaryProjectID = %q, want %q", tc.name, gotProj, tc.wantProject)
+		}
+	}
+
+	// 3. P2-1: :9119 compat /api/status reports gateway_busy=true and can_update_hermes=false while swarms are active.
+	csBusy, rawBusy := readCompat()
+	if !csBusy.GatewayBusy || csBusy.CanUpdateLegacy || csBusy.ActiveSwarms != len(createdIDs) {
+		t.Fatalf("busy compat status = %+v, want gateway_busy=true can_update_legacy=false active_swarms=%d", csBusy, len(createdIDs))
+	}
+	if rawBusy["gateway_busy"] != true || rawBusy["can_update_hermes"] != false || rawBusy["active_swarms"] != float64(len(createdIDs)) {
+		t.Fatalf("busy raw compat status = %+v, want gateway_busy=true can_update_hermes=false active_swarms=%d", rawBusy, len(createdIDs))
+	}
+
+	// Cancel all active swarms and verify compat /api/status flips back to idle/updatable.
+	for _, runID := range createdIDs {
+		st, body := env.doJSON(http.MethodPost, "/api/v1/swarms/"+runID+"/control", map[string]any{"action": "cancel"})
+		if st != http.StatusOK {
+			t.Fatalf("cancel swarm %s status = %d, want 200; body=%s", runID, st, string(body))
+		}
+	}
+	if active := stub.ActiveRunCount(); active != 0 {
+		t.Fatalf("stub.ActiveRunCount() after canceling all = %d, want 0", active)
+	}
+	csAfter, rawAfter := readCompat()
+	if csAfter.GatewayBusy || !csAfter.CanUpdateLegacy || csAfter.ActiveSwarms != 0 {
+		t.Fatalf("post-cancel compat status = %+v, want gateway_busy=false can_update_legacy=true active_swarms=0", csAfter)
+	}
+	if rawAfter["gateway_busy"] != false || rawAfter["can_update_hermes"] != true || rawAfter["active_swarms"] != float64(0) {
+		t.Fatalf("post-cancel raw compat status = %+v, want gateway_busy=false can_update_hermes=true active_swarms=0", rawAfter)
+	}
 }
 
 func TestServerWSSwarmMemberDeltaFrameAndStopHooks(t *testing.T) {

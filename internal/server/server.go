@@ -1102,6 +1102,7 @@ type CompatStatusResponse struct {
 	GatewayBusy      bool                      `json:"gateway_busy"`
 	ActiveAgents     int                       `json:"active_agents"`
 	ActiveSessions   int                       `json:"active_sessions"`
+	ActiveSwarms     int                       `json:"active_swarms"`
 	GatewayPlatforms map[string]CompatPlatform `json:"gateway_platforms"`
 	Memory           CompatMemoryStatus        `json:"memory"`
 	CanUpdateLegacy  bool                      `json:"can_update_hermes"`
@@ -1143,6 +1144,10 @@ func (s *Server) handleCompatStatus(w http.ResponseWriter, r *http.Request) {
 	if s.acp != nil {
 		activeAgents = s.acp.ActiveWarmWorkers()
 	}
+	activeSwarms := 0
+	if s.swarm != nil {
+		activeSwarms = s.swarm.ActiveRunCount()
+	}
 	var activeSessions int
 	if err := s.store.Reader().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sessions WHERE attention_state IN ('running', 'waiting_exec');`,
@@ -1174,9 +1179,10 @@ func (s *Server) handleCompatStatus(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, CompatStatusResponse{
 		Overall:        overall,
 		GatewayState:   gwState,
-		GatewayBusy:    activeAgents > 0 || activeSessions > 0,
+		GatewayBusy:    activeAgents > 0 || activeSessions > 0 || activeSwarms > 0,
 		ActiveAgents:   activeAgents,
 		ActiveSessions: activeSessions,
+		ActiveSwarms:   activeSwarms,
 		GatewayPlatforms: map[string]CompatPlatform{
 			"web": {State: "connected"},
 		},
@@ -1184,7 +1190,7 @@ func (s *Server) handleCompatStatus(w http.ResponseWriter, r *http.Request) {
 			GatewayRSSMB: rssMB,
 			Pressure:     pressure,
 		},
-		CanUpdateLegacy: !draining && activeAgents == 0 && activeSessions == 0,
+		CanUpdateLegacy: !draining && activeAgents == 0 && activeSessions == 0 && activeSwarms == 0,
 	})
 }
 

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -20,6 +22,63 @@ func (s *Server) registerSwarmRoutes() {
 	s.mux.HandleFunc("GET /api/v1/swarms/{id}", s.handleGetSwarm)
 	s.mux.HandleFunc("POST /api/v1/swarms/{id}/control", s.handleControlSwarm)
 	s.mux.HandleFunc("DELETE /api/v1/swarms/{id}", s.handleDeleteSwarm)
+}
+
+func isPathStrictlyUnderManagedRoot(cand, managedRoot string) bool {
+	root := filepath.Clean(managedRoot)
+	if !filepath.IsAbs(cand) || !filepath.IsAbs(root) {
+		return false
+	}
+	evalRoot := root
+	if er, err := filepath.EvalSymlinks(root); err == nil {
+		evalRoot = filepath.Clean(er)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if !isStrictWithinPath(cand, root) && !isStrictWithinPath(cand, evalRoot) {
+		return false
+	}
+	check := cand
+	for {
+		if evalCheck, err := filepath.EvalSymlinks(check); err == nil {
+			evalCheck = filepath.Clean(evalCheck)
+			if check == cand {
+				return isStrictWithinPath(evalCheck, evalRoot)
+			}
+			return isStrictWithinPath(evalCheck, evalRoot) || evalCheck == evalRoot
+		}
+		if _, lerr := os.Lstat(check); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(check)
+		if parent == check {
+			break
+		}
+		check = parent
+	}
+	return false
+}
+
+func (s *Server) isAllowedSwarmWorktreePath(worktreePath string, projMap map[string]projectView) bool {
+	trimmed := strings.TrimSpace(worktreePath)
+	if trimmed == "" {
+		return false
+	}
+	cand := filepath.Clean(trimmed)
+	if !filepath.IsAbs(cand) {
+		return false
+	}
+	if s.isAllowedRepoPathWithProjects(cand, projMap) {
+		return true
+	}
+	if strings.TrimSpace(s.cfg.DataDir) == "" {
+		return false
+	}
+	if isPathStrictlyUnderManagedRoot(cand, s.worktreesRoot()) {
+		return true
+	}
+	scratchRoot := filepath.Clean(filepath.Join(s.cfg.DataDir, "scratch"))
+	return isPathStrictlyUnderManagedRoot(cand, scratchRoot)
 }
 
 func parseOptionalBoolQuery(raw string, defaultVal bool) (bool, error) {
@@ -227,14 +286,62 @@ func (s *Server) handleStartSwarm(w http.ResponseWriter, r *http.Request) {
 		}
 		anchor = &norm
 	}
-	anchorAdj := req.AnchorAdjudicates != nil && *req.AnchorAdjudicates
-	if swarm.IsReviewSwarm(preset, kind, diffRef, isolationMode, anchorAdj) {
-		if req.WorkerCount != nil && *req.WorkerCount > swarm.MaxReviewWorkersHardCap {
-			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm worker_count %d exceeds maximum %d", *req.WorkerCount, swarm.MaxReviewWorkersHardCap))
+	var presetCfg config.SwarmPresetConfig
+	hasPreset := false
+	if preset != "" && len(s.bundle.Daemon.Swarm.Presets) > 0 {
+		if p, ok := s.bundle.Daemon.Swarm.Presets[preset]; ok {
+			presetCfg = p
+			hasPreset = true
+		}
+	}
+	effectiveKind := kind
+	if effectiveKind == "" && hasPreset {
+		effectiveKind = strings.TrimSpace(presetCfg.Kind)
+	}
+	effectiveIsolationMode := isolationMode
+	if effectiveIsolationMode == "" && hasPreset {
+		effectiveIsolationMode = strings.TrimSpace(presetCfg.IsolationMode)
+	}
+	effectiveAnchorAdj := false
+	if req.AnchorAdjudicates != nil {
+		effectiveAnchorAdj = *req.AnchorAdjudicates
+	} else if hasPreset {
+		effectiveAnchorAdj = presetCfg.AnchorAdjudicates
+	}
+	effectiveIncludeAnchor := false
+	switch {
+	case req.IncludeAnchor != nil:
+		effectiveIncludeAnchor = *req.IncludeAnchor
+	case anchor != nil:
+		effectiveIncludeAnchor = true
+	case hasPreset && presetCfg.Anchor != nil:
+		effectiveIncludeAnchor = true
+	case req.AnchorAdjudicates != nil && *req.AnchorAdjudicates:
+		effectiveIncludeAnchor = true
+	}
+	anchorCount := 0
+	if effectiveIncludeAnchor {
+		anchorCount = 1
+	}
+	if swarm.IsReviewSwarm(preset, effectiveKind, diffRef, effectiveIsolationMode, effectiveAnchorAdj) {
+		reviewCap := swarm.MaxReviewWorkersHardCap
+		if cfgCap := s.bundle.Daemon.Swarm.MaxReviewWorkers; cfgCap > 0 && cfgCap < reviewCap {
+			reviewCap = cfgCap
+		}
+		if req.WorkerCount != nil && *req.WorkerCount+anchorCount > reviewCap {
+			if anchorCount > 0 {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm worker_count %d plus anchor (%d total) exceeds maximum %d", *req.WorkerCount, *req.WorkerCount+anchorCount, reviewCap))
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm worker_count %d exceeds maximum %d", *req.WorkerCount, reviewCap))
+			}
 			return
 		}
-		if len(lenses) > swarm.MaxReviewWorkersHardCap {
-			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm lenses count %d exceeds maximum %d", len(lenses), swarm.MaxReviewWorkersHardCap))
+		if len(lenses)+anchorCount > reviewCap {
+			if anchorCount > 0 {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm lenses count %d plus anchor (%d total) exceeds maximum %d", len(lenses), len(lenses)+anchorCount, reviewCap))
+			} else {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm lenses count %d exceeds maximum %d", len(lenses), reviewCap))
+			}
 			return
 		}
 	}
@@ -242,6 +349,27 @@ func (s *Server) handleStartSwarm(w http.ResponseWriter, r *http.Request) {
 	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
 		pid := strings.TrimSpace(*req.PrimaryProjectID)
 		primaryPtr = &pid
+	}
+	worktreePath := strings.TrimSpace(req.WorktreePath)
+	if primaryPtr != nil || worktreePath != "" {
+		projMap, _, err := s.loadProjectMap(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		if primaryPtr != nil {
+			if _, ok := s.lookupProjectRootPath(*primaryPtr, projMap); !ok {
+				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown primary_project_id %q", *primaryPtr))
+				return
+			}
+		}
+		if worktreePath != "" {
+			if !s.isAllowedSwarmWorktreePath(worktreePath, projMap) {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", "worktree_path must match a configured project, managed worktree, or managed scratch directory")
+				return
+			}
+			worktreePath = filepath.Clean(worktreePath)
+		}
 	}
 	var workerCount *int
 	if req.WorkerCount != nil {
@@ -266,7 +394,7 @@ func (s *Server) handleStartSwarm(w http.ResponseWriter, r *http.Request) {
 	info, err := s.swarm.StartRun(r.Context(), mcp.SwarmStartRequest{
 		OriginSessionID:   strings.TrimSpace(req.OriginSessionID),
 		PrimaryProjectID:  primaryPtr,
-		WorktreePath:      strings.TrimSpace(req.WorktreePath),
+		WorktreePath:      worktreePath,
 		Preset:            preset,
 		Kind:              kind,
 		Title:             title,
