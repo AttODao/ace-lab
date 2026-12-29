@@ -397,6 +397,9 @@ type WorkerManager struct {
 	planRecorder              PlanRecorder
 	maxConcurrentSubprocesses int
 	openAIHTTPClient          *http.Client
+	openAIHTTPMu              sync.Mutex
+	openAIHTTPClients         map[string]*http.Client
+	openAIHTTPLimiters        map[string]*openAIHTTPEngineLimiter
 	subprocSem                *subprocessSemaphore
 	driverFactories           map[string]DriverFactory
 	maxWarm                   int
@@ -424,19 +427,22 @@ type WorkerManager struct {
 // NewWorkerManager constructs a WorkerManager.
 func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 	m := &WorkerManager{
-		clock:           config.RealClock{},
-		toolLister:      mcp.ListTools,
-		driverFactories: map[string]DriverFactory{DefaultDriverKind: newACPStdioDriver},
-		maxWarm:         3,
-		idleTTL:         600 * time.Second,
-		activityTimeout: DefaultActivityTimeout,
-		cancelGrace:     DefaultCancelGrace,
-		sigtermGrace:    DefaultSIGTERMGrace,
-		sessions:        make(map[string]*managedSession),
-		driverPins:      make(map[EngineDriver]int),
-		driverRefs:      make(map[EngineDriver]int),
-		subprocSem:      &subprocessSemaphore{},
+		clock:              config.RealClock{},
+		toolLister:         mcp.ListTools,
+		driverFactories:    map[string]DriverFactory{DefaultDriverKind: newACPStdioDriver},
+		openAIHTTPClients:  make(map[string]*http.Client),
+		openAIHTTPLimiters: make(map[string]*openAIHTTPEngineLimiter),
+		maxWarm:            3,
+		idleTTL:            600 * time.Second,
+		activityTimeout:    DefaultActivityTimeout,
+		cancelGrace:        DefaultCancelGrace,
+		sigtermGrace:       DefaultSIGTERMGrace,
+		sessions:           make(map[string]*managedSession),
+		driverPins:         make(map[EngineDriver]int),
+		driverRefs:         make(map[EngineDriver]int),
+		subprocSem:         &subprocessSemaphore{},
 	}
+	m.driverFactories[OpenAIHTTPDriverKind] = m.newOpenAIHTTPDriver
 	for _, opt := range opts {
 		if opt != nil {
 			opt(m)
