@@ -2823,3 +2823,747 @@ func TestMCPToolReadTier1SkillHitCallback(t *testing.T) {
 		}
 	}
 }
+
+func toolDefNames(defs []mcp.ToolDefinition) []string {
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Name
+	}
+	return names
+}
+
+func listToolsViaRPC(t *testing.T, srv *mcp.Server, sessionID string) []string {
+	t.Helper()
+	resp := srv.HandleRPC(context.Background(), sessionID, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/list",
+	})
+	if resp.Error != nil {
+		t.Fatalf("tools/list RPC error for %s: %+v", sessionID, resp.Error)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tools/list result type %T", resp.Result)
+	}
+	defs, ok := resMap["tools"].([]mcp.ToolDefinition)
+	if !ok {
+		t.Fatalf("unexpected tools/list tools payload type %T", resMap["tools"])
+	}
+	return toolDefNames(defs)
+}
+
+func TestMCPSwarmVisibilityAndToolBlocking(t *testing.T) {
+	var stdProf, minROProf, stdROProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	stdProf.EditStrategy.BlockShellFileMutation = true
+	minROProf.ToolPreset.Preset = "minimal"
+	minROProf.EditStrategy.Mode = edit.ModeReadOnly
+	minROProf.EditStrategy.BlockShellFileMutation = true
+	stdROProf.ToolPreset.Preset = "standard"
+	stdROProf.EditStrategy.Mode = edit.ModeReadOnly
+	stdROProf.EditStrategy.BlockShellFileMutation = true
+
+	execStub := &stubExec{}
+	srv, store, _, stdSID, _, wt := setupMCPFixture(t, stdProf, false, execStub)
+	pid := "proj-1"
+	samplePath := filepath.Join(wt, "sample.txt")
+	if err := os.WriteFile(samplePath, []byte("original\n"), 0o600); err != nil {
+		t.Fatalf("write sample.txt: %v", err)
+	}
+	registerSess := func(targetSrv *mcp.Server, id string, st *mcp.SessionState) {
+		t.Helper()
+		tok, err := mcp.GenerateIPCToken()
+		if err != nil {
+			t.Fatalf("GenerateIPCToken(%s): %v", id, err)
+		}
+		if err := targetSrv.RegisterSession(id, tok, st); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", id, err)
+		}
+	}
+
+	const (
+		blindSID  = "sess-swarm-blind"
+		sharedSID = "sess-swarm-shared"
+		roSID     = "sess-non-swarm-ro"
+	)
+	registerSess(srv, blindSID, &mcp.SessionState{
+		Policy:                policy.SessionContext{SessionID: blindSID, PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeReadOnly, BlockShellFileMutation: true},
+		Profile:               minROProf,
+		TurnSeq:               1,
+		IsSwarmWorker:         true,
+		SwarmIsolationMode:    "blind",
+		EphemeralNoSessionRow: true,
+	})
+	registerSess(srv, sharedSID, &mcp.SessionState{
+		Policy:                policy.SessionContext{SessionID: sharedSID, PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage, BlockShellFileMutation: true},
+		Profile:               stdProf,
+		TurnSeq:               1,
+		IsSwarmWorker:         true,
+		SwarmIsolationMode:    "shared_board",
+		EphemeralNoSessionRow: true,
+	})
+	registerSess(srv, roSID, &mcp.SessionState{
+		Policy:  policy.SessionContext{SessionID: roSID, PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeReadOnly, BlockShellFileMutation: true},
+		Profile: stdROProf,
+		TurnSeq: 1,
+	})
+
+	if got := srv.ListToolsForSession("unknown-session"); got != nil {
+		t.Fatalf("ListToolsForSession(unknown) = %v, want nil", got)
+	}
+
+	// 1. Built-in tool visibility via both ListToolsForSession and RPC tools/list.
+	wantSwarmBuiltin := []string{"ace_macro", "ace_read", "ace_shell"}
+	wantStdBuiltin := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}
+	wantROBuiltin := []string{"ace_exec", "ace_macro", "ace_read", "ace_shell"}
+	for _, tc := range []struct {
+		name string
+		sid  string
+		want []string
+	}{
+		{"swarm_blind_builtin", blindSID, wantSwarmBuiltin},
+		{"swarm_shared_board_builtin", sharedSID, wantSwarmBuiltin},
+		{"non_swarm_standard", stdSID, wantStdBuiltin},
+		{"non_swarm_read_only", roSID, wantROBuiltin},
+	} {
+		if got := toolDefNames(srv.ListToolsForSession(tc.sid)); !slices.Equal(got, tc.want) {
+			t.Fatalf("%s ListToolsForSession = %v, want %v", tc.name, got, tc.want)
+		}
+		if got := listToolsViaRPC(t, srv, tc.sid); !slices.Equal(got, tc.want) {
+			t.Fatalf("%s RPC tools/list = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Swarm-specific tools: blind excludes ace_swarm_board; shared_board includes it; non-swarm sees ace_swarm_start only.
+	var postCalls, boardCalls, startCalls atomic.Int64
+	stubTool := func(name string, counter *atomic.Int64) mcp.ToolSpec {
+		return mcp.ToolSpec{
+			Name: name,
+			BuildDefinition: func(_ config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+				return mcp.ToolDefinition{Name: name, Description: "stub " + name, InputSchema: map[string]any{"type": "object"}}, true
+			},
+			Handler: func(_ context.Context, _ *mcp.Server, _ *mcp.SessionState, _ json.RawMessage) (string, bool) {
+				counter.Add(1)
+				return "ok:" + name, false
+			},
+		}
+	}
+	swarmSrv, _, _, nonSwarmSID, _, swarmWT := setupMCPFixture(t, stdProf, false, &stubExec{},
+		mcp.WithExtraTools(
+			stubTool("ace_swarm_post", &postCalls),
+			stubTool("ace_swarm_board", &boardCalls),
+			stubTool("ace_swarm_start", &startCalls),
+		),
+	)
+	if errs := swarmSrv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("ExtraToolErrors: %v", errs)
+	}
+	registerSess(swarmSrv, "sw-blind", &mcp.SessionState{Policy: policy.SessionContext{SessionID: "sw-blind", PrimaryProjectID: &pid, WorktreePath: swarmWT, Mode: "act", EditStrategyMode: edit.ModeReadOnly}, Profile: minROProf, IsSwarmWorker: true, SwarmIsolationMode: "blind"})
+	registerSess(swarmSrv, "sw-shared", &mcp.SessionState{Policy: policy.SessionContext{SessionID: "sw-shared", PrimaryProjectID: &pid, WorktreePath: swarmWT, Mode: "act", EditStrategyMode: edit.ModeReadOnly}, Profile: minROProf, IsSwarmWorker: true, SwarmIsolationMode: "shared_board"})
+	registerSess(swarmSrv, "flow-worker", &mcp.SessionState{Policy: policy.SessionContext{SessionID: "flow-worker", PrimaryProjectID: &pid, WorktreePath: swarmWT, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage}, Profile: stdProf, IsFlowWorker: true})
+
+	for _, tc := range []struct {
+		name string
+		sid  string
+		want []string
+	}{
+		{"blind_with_swarm_tools", "sw-blind", []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_post"}},
+		{"shared_board_with_swarm_tools", "sw-shared", []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_board", "ace_swarm_post"}},
+		{"non_swarm_with_swarm_tools", nonSwarmSID, []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell", "ace_swarm_start"}},
+		{"flow_worker_with_swarm_tools", "flow-worker", []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}},
+	} {
+		if got := toolDefNames(swarmSrv.ListToolsForSession(tc.sid)); !slices.Equal(got, tc.want) {
+			t.Fatalf("%s ListToolsForSession = %v, want %v", tc.name, got, tc.want)
+		}
+		if got := listToolsViaRPC(t, swarmSrv, tc.sid); !slices.Equal(got, tc.want) {
+			t.Fatalf("%s RPC tools/list = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if r := callMCPTool(t, swarmSrv, "sw-blind", "ace_swarm_board", map[string]any{}); !r.IsError || boardCalls.Load() != 0 {
+		t.Fatalf("blind worker ace_swarm_board: isErr=%v calls=%d", r.IsError, boardCalls.Load())
+	}
+	if r := callMCPTool(t, swarmSrv, nonSwarmSID, "ace_swarm_post", map[string]any{}); !r.IsError || postCalls.Load() != 0 {
+		t.Fatalf("non-swarm ace_swarm_post: isErr=%v calls=%d", r.IsError, postCalls.Load())
+	}
+	if r := callMCPTool(t, swarmSrv, nonSwarmSID, "ace_swarm_board", map[string]any{}); !r.IsError || boardCalls.Load() != 0 {
+		t.Fatalf("non-swarm ace_swarm_board: isErr=%v calls=%d", r.IsError, boardCalls.Load())
+	}
+	if r := callMCPTool(t, swarmSrv, "flow-worker", "ace_swarm_start", map[string]any{}); !r.IsError || startCalls.Load() != 0 {
+		t.Fatalf("flow-worker ace_swarm_start: isErr=%v calls=%d", r.IsError, startCalls.Load())
+	}
+
+	// 3. Direct calls to forbidden tools from swarm workers return IsError==true with zero side effects.
+	handoffArgs := map[string]any{
+		"title":  "blocked handoff",
+		"reason": "swarm worker must not emit handoff",
+		"quick_replies": []mcp.QuickReply{
+			{ID: "ok", Label: "Continue", ReplyText: "ok", Intent: "confirm", ActionMode: "send"},
+			{ID: "no", Label: "Defer", ReplyText: "no", Intent: "defer", ActionMode: "send"},
+		},
+	}
+	for _, swSID := range []string{blindSID, sharedSID} {
+		if r := callMCPTool(t, srv, swSID, "ace_edit", map[string]string{"path": "sample.txt", "old_text": "original", "new_text": "mutated"}); !r.IsError {
+			t.Fatalf("%s ace_edit unexpectedly succeeded: %s", swSID, r.Content[0].Text)
+		}
+		if r := callMCPTool(t, srv, swSID, "ace_exec", map[string]string{"cmd": "echo forbidden"}); !r.IsError {
+			t.Fatalf("%s ace_exec unexpectedly succeeded: %s", swSID, r.Content[0].Text)
+		}
+		if r := callMCPTool(t, srv, swSID, "ace_fact_append", map[string]string{"entry": "swarm worker fact"}); !r.IsError {
+			t.Fatalf("%s ace_fact_append unexpectedly succeeded: %s", swSID, r.Content[0].Text)
+		}
+		if r := callMCPTool(t, srv, swSID, "ace_request_handoff", handoffArgs); !r.IsError {
+			t.Fatalf("%s ace_request_handoff unexpectedly succeeded: %s", swSID, r.Content[0].Text)
+		}
+	}
+	if got, err := os.ReadFile(samplePath); err != nil || string(got) != "original\n" {
+		t.Fatalf("sample.txt mutated by blocked swarm worker: (%q, %v)", got, err)
+	}
+	if execStub.calls.Load() != 0 {
+		t.Fatalf("execStub.calls = %d after blocked swarm worker calls, want 0", execStub.calls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(wt, ".ace", "facts.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf(".ace/facts.md unexpectedly created (err=%v)", err)
+	}
+	var cardCount int
+	if err := store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM handoff_cards;`).Scan(&cardCount); err != nil {
+		t.Fatalf("count handoff_cards: %v", err)
+	}
+	if cardCount != 0 {
+		t.Fatalf("handoff_cards count = %d after blocked swarm worker calls, want 0", cardCount)
+	}
+}
+
+func TestMCPCallToolInProcessAuthAndParity(t *testing.T) {
+	ctx := context.Background()
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.EditStrategy.Mode = edit.ModeHashline
+
+	execStub := &stubExec{}
+	srv, _, _, sidA, tokA, wt := setupMCPFixture(t, prof, false, execStub)
+	tokB, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken B: %v", err)
+	}
+	if err := srv.RegisterSession("sess-inproc-B", tokB, &mcp.SessionState{
+		Policy:  policy.SessionContext{SessionID: "sess-inproc-B", WorktreePath: wt, Mode: "act", EditStrategyMode: prof.EditStrategy.Mode},
+		Profile: prof,
+		TurnSeq: 1,
+	}); err != nil {
+		t.Fatalf("RegisterSession B: %v", err)
+	}
+
+	const sampleContent = "alpha\nbeta\n"
+	if err := os.WriteFile(filepath.Join(wt, "readme.txt"), []byte(sampleContent), 0o600); err != nil {
+		t.Fatalf("write readme.txt: %v", err)
+	}
+
+	// 1. Nil server and auth rejections must return errors with zero side effects.
+	var nilSrv *mcp.Server
+	if _, err := nilSrv.CallToolInProcess(ctx, sidA, tokA, "ace_exec", json.RawMessage(`{"cmd":"echo hi"}`)); err == nil {
+		t.Fatal("expected nil Server.CallToolInProcess to fail")
+	}
+	execRawArgs := json.RawMessage(`{"cmd":"echo should-not-run"}`)
+	authRejectCases := []struct {
+		name        string
+		sessionID   string
+		token       string
+		wantErrPart string
+	}{
+		{"missing_token", sidA, "", "unauthorized"},
+		{"whitespace_token", sidA, "   ", "unauthorized"},
+		{"wrong_token", sidA, "deadbeef", "forbidden"},
+		{"cross_session_token", sidA, tokB, "forbidden"},
+		{"unknown_session", "unknown-session", tokA, "forbidden"},
+	}
+	for _, tc := range authRejectCases {
+		if _, err := srv.CallToolInProcess(ctx, tc.sessionID, tc.token, "ace_exec", execRawArgs); err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
+			t.Fatalf("CallToolInProcess(%s) err = %v, want substring %q", tc.name, err, tc.wantErrPart)
+		}
+	}
+	if execStub.calls.Load() != 0 {
+		t.Fatalf("execStub.calls = %d after rejected CallToolInProcess calls, want 0", execStub.calls.Load())
+	}
+
+	// 2. Valid token invokes ace_read identically to POST /internal/ipc/mcp transport.
+	handler := srv.NewIPCHandler()
+	for _, mode := range []string{"raw", "hashline"} {
+		rawArgs, err := json.Marshal(map[string]string{"path": "readme.txt", "mode": mode})
+		if err != nil {
+			t.Fatalf("marshal ace_read args(%s): %v", mode, err)
+		}
+		inProcRes, err := srv.CallToolInProcess(ctx, sidA, tokA, "ace_read", rawArgs)
+		if err != nil {
+			t.Fatalf("CallToolInProcess ace_read(%s) error: %v", mode, err)
+		}
+		if inProcRes.IsError {
+			t.Fatalf("CallToolInProcess ace_read(%s) returned IsError=true: %+v", mode, inProcRes)
+		}
+
+		rpcBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "ace_read",
+				"arguments": json.RawMessage(rawArgs),
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal IPC body(%s): %v", mode, err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewReader(rpcBody))
+		req.Header.Set("X-Ace-Session-ID", sidA)
+		req.Header.Set("Authorization", "Bearer "+tokA)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("IPC ace_read(%s) status=%d body=%s", mode, rec.Code, rec.Body.String())
+		}
+		var ipcResp struct {
+			Result mcp.CallToolResult `json:"result"`
+			Error  *mcp.RPCError      `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &ipcResp); err != nil {
+			t.Fatalf("decode IPC response(%s): %v", mode, err)
+		}
+		if ipcResp.Error != nil {
+			t.Fatalf("IPC ace_read(%s) RPC error: %+v", mode, ipcResp.Error)
+		}
+		if !reflect.DeepEqual(inProcRes, ipcResp.Result) {
+			t.Fatalf("ace_read(%s) parity mismatch:\nin-process: %+v\nipc:        %+v", mode, inProcRes, ipcResp.Result)
+		}
+		wantText := sampleContent
+		if mode == "hashline" {
+			wantText = edit.FormatHashlines(sampleContent)
+		}
+		if len(inProcRes.Content) != 1 || inProcRes.Content[0].Text != wantText {
+			t.Fatalf("ace_read(%s) text = %+v, want %q", mode, inProcRes.Content, wantText)
+		}
+	}
+}
+
+func TestMCPEphemeralNoSessionRowSpillAndZeroEventLog(t *testing.T) {
+	ctx := context.Background()
+	var roProf, actProf config.ModelBehaviorProfile
+	roProf.ToolPreset.Preset = "standard"
+	roProf.ToolPreset.ToolOutputMaxLines = 20
+	roProf.EditStrategy.Mode = edit.ModeReadOnly
+	roProf.EditStrategy.BlockShellFileMutation = true
+
+	actProf.ToolPreset.Preset = "standard"
+	actProf.ToolPreset.ToolOutputMaxLines = 20
+	actProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	actProf.EditStrategy.BlockShellFileMutation = true
+
+	pub := &recordingPub{}
+	execStub := &stubExec{}
+	fakeClock := config.NewFakeClock(time.Unix(1700030000, 0).UTC())
+	srv, store, blobStore, _, _, wt := setupMCPFixture(t, actProf, false, execStub, mcp.WithEventPublisher(pub), mcp.WithClock(fakeClock))
+	pid := "proj-1"
+
+	buildLarge := func(prefix string, lineCount int) string {
+		lines := make([]string, lineCount)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("%s-%04d %s", prefix, i+1, strings.Repeat("Q", 80))
+		}
+		return strings.Join(lines, "\n") + "\n"
+	}
+	bigReadData := buildLarge("READ", 300)
+	bigShellData := buildLarge("SHELL", 320)
+	if len(bigReadData) <= blobs.ZstdThresholdBytes || len(bigShellData) <= blobs.ZstdThresholdBytes {
+		t.Fatalf("large test payloads must exceed %d bytes", blobs.ZstdThresholdBytes)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "big_read.txt"), []byte(bigReadData), 0o600); err != nil {
+		t.Fatalf("write big_read.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "big_shell.txt"), []byte(bigShellData), 0o600); err != nil {
+		t.Fatalf("write big_shell.txt: %v", err)
+	}
+	wantReadSum := sha256.Sum256([]byte(bigReadData))
+	wantReadSHA := hex.EncodeToString(wantReadSum[:])
+	wantShellSum := sha256.Sum256([]byte(bigShellData))
+	wantShellSHA := hex.EncodeToString(wantShellSum[:])
+
+	var spillMu sync.Mutex
+	var spilledSHAs []string
+	// Register ephemeral swarm session with a SessionID intentionally absent from SQLite sessions table.
+	const ephSwarmSID = "01JEPHEMERALSWARM000000001"
+	tokSwarm, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken(ephSwarm): %v", err)
+	}
+	if err := srv.RegisterSession(ephSwarmSID, tokSwarm, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:              ephSwarmSID,
+			PrimaryProjectID:       &pid,
+			WorktreePath:           wt,
+			Mode:                   "act",
+			EditStrategyMode:       edit.ModeReadOnly,
+			BlockShellFileMutation: true,
+		},
+		Profile:               roProf,
+		TurnSeq:               1,
+		IsSwarmWorker:         true,
+		SwarmIsolationMode:    "blind",
+		EphemeralNoSessionRow: true,
+		OnBlobSpilled: func(sha string) error {
+			spillMu.Lock()
+			spilledSHAs = append(spilledSHAs, sha)
+			spillMu.Unlock()
+			return nil
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession(ephSwarm): %v", err)
+	}
+
+	assertZeroEventsAndCmdLog := func(label string) {
+		t.Helper()
+		var evCount, cmdCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&evCount); err != nil {
+			t.Fatalf("%s count events: %v", label, err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&cmdCount); err != nil {
+			t.Fatalf("%s count tool_command_log: %v", label, err)
+		}
+		if evCount != 0 || cmdCount != 0 {
+			t.Fatalf("%s: events=%d tool_command_log=%d, want 0 and 0", label, evCount, cmdCount)
+		}
+		if gotPub := pub.snapshot(); len(gotPub) != 0 {
+			t.Fatalf("%s: published events = %d (%+v), want 0", label, len(gotPub), gotPub)
+		}
+	}
+	verifyAttachment := func(label, wantSHA, wantContent string) {
+		t.Helper()
+		if !blobs.IsBareSHA256Hex(wantSHA) {
+			t.Fatalf("%s: invalid sha256 %q", label, wantSHA)
+		}
+		var relPath, comp string
+		var byteSize int
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT storage_rel_path, compression, byte_size FROM attachments WHERE sha256 = ?;`, wantSHA).
+			Scan(&relPath, &comp, &byteSize); err != nil {
+			t.Fatalf("%s: query attachment %s: %v", label, wantSHA, err)
+		}
+		if comp != blobs.CompressionZstd || byteSize != len(wantContent) {
+			t.Fatalf("%s: attachment comp=%q size=%d, want zstd/%d", label, comp, byteSize, len(wantContent))
+		}
+		raw, err := blobStore.Get(relPath, comp)
+		if err != nil {
+			t.Fatalf("%s: blobStore.Get: %v", label, err)
+		}
+		if string(raw) != wantContent {
+			t.Fatalf("%s: blob mismatch (got %d bytes, want %d bytes)", label, len(raw), len(wantContent))
+		}
+	}
+
+	// 1. Ephemeral ace_read > 16 KiB spills to CAS + invokes OnBlobSpilled, with 0 events and 0 tool_command_log rows.
+	readRes := callMCPTool(t, srv, ephSwarmSID, "ace_read", map[string]string{"path": "big_read.txt", "mode": "raw"})
+	if readRes.IsError {
+		t.Fatalf("ephemeral ace_read failed: %s", readRes.Content[0].Text)
+	}
+	if len(readRes.Content[0].Text) > blobs.ZstdThresholdBytes || !strings.Contains(readRes.Content[0].Text, "cas:sha256:"+wantReadSHA) {
+		t.Fatalf("ephemeral ace_read output missing expected cas ref %s (len=%d)", wantReadSHA, len(readRes.Content[0].Text))
+	}
+	verifyAttachment("ephemeral_ace_read", wantReadSHA, bigReadData)
+	assertZeroEventsAndCmdLog("after_ephemeral_ace_read")
+
+	// 2. Ephemeral ace_shell > 16 KiB spills to CAS + invokes OnBlobSpilled, with 0 events and 0 tool_command_log rows.
+	shellRes := callMCPTool(t, srv, ephSwarmSID, "ace_shell", map[string]string{"cmd": "cat big_shell.txt"})
+	if shellRes.IsError {
+		t.Fatalf("ephemeral ace_shell failed: %s", shellRes.Content[0].Text)
+	}
+	if len(shellRes.Content[0].Text) > blobs.ZstdThresholdBytes || !strings.Contains(shellRes.Content[0].Text, "cas:sha256:"+wantShellSHA) {
+		t.Fatalf("ephemeral ace_shell output missing expected cas ref %s (len=%d)", wantShellSHA, len(shellRes.Content[0].Text))
+	}
+	verifyAttachment("ephemeral_ace_shell", wantShellSHA, bigShellData)
+	assertZeroEventsAndCmdLog("after_ephemeral_ace_shell")
+
+	spillMu.Lock()
+	gotSpills := append([]string(nil), spilledSHAs...)
+	spillMu.Unlock()
+	if !slices.Equal(gotSpills, []string{wantReadSHA, wantShellSHA}) {
+		t.Fatalf("OnBlobSpilled digests = %v, want [%s %s]", gotSpills, wantReadSHA, wantShellSHA)
+	}
+
+	// 3. Tool failures & subsequent recovery in ephemeral session insert 0 rows into events and tool_command_log.
+	if r := callMCPTool(t, srv, ephSwarmSID, "ace_read", map[string]string{"path": "missing_file.txt"}); !r.IsError {
+		t.Fatal("expected ephemeral ace_read missing file to fail")
+	}
+	if r := callMCPTool(t, srv, ephSwarmSID, "ace_shell", map[string]string{"cmd": "exit 7"}); !r.IsError {
+		t.Fatal("expected ephemeral ace_shell exit 7 to fail")
+	}
+	if r := callMCPTool(t, srv, ephSwarmSID, "ace_shell", map[string]string{"cmd": "echo recovered"}); r.IsError {
+		t.Fatalf("ephemeral ace_shell recovery failed: %s", r.Content[0].Text)
+	}
+	if r := callMCPTool(t, srv, ephSwarmSID, "ace_edit", map[string]string{"path": "big_read.txt", "old_text": "READ", "new_text": "X"}); !r.IsError {
+		t.Fatal("expected ephemeral swarm ace_edit to fail")
+	}
+	assertZeroEventsAndCmdLog("after_ephemeral_failures_and_recovery")
+
+	// 4. Non-swarm ephemeral session ace_exec also writes 0 rows into tool_command_log and events.
+	const ephExecSID = "01JEPHEMERALEXEC0000000002"
+	tokExec, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken(ephExec): %v", err)
+	}
+	if err := srv.RegisterSession(ephExecSID, tokExec, &mcp.SessionState{
+		Policy:                policy.SessionContext{SessionID: ephExecSID, PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage},
+		Profile:               actProf,
+		TurnSeq:               1,
+		EphemeralNoSessionRow: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession(ephExec): %v", err)
+	}
+	if r := callMCPTool(t, srv, ephExecSID, "ace_exec", map[string]string{"cmd": "echo ephemeral-exec"}); r.IsError {
+		t.Fatalf("ephemeral ace_exec failed: %s", r.Content[0].Text)
+	}
+	if execStub.calls.Load() != 1 {
+		t.Fatalf("execStub.calls = %d, want 1", execStub.calls.Load())
+	}
+	assertZeroEventsAndCmdLog("after_ephemeral_ace_exec")
+
+	// 5. OnBlobSpilled callback failure surfaces IsError=true while keeping 0 events.
+	const ephErrSID = "01JEPHEMERALERR00000000003"
+	tokErr, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken(ephErr): %v", err)
+	}
+	if err := srv.RegisterSession(ephErrSID, tokErr, &mcp.SessionState{
+		Policy:                policy.SessionContext{SessionID: ephErrSID, PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeReadOnly},
+		Profile:               roProf,
+		TurnSeq:               1,
+		IsSwarmWorker:         true,
+		SwarmIsolationMode:    "blind",
+		EphemeralNoSessionRow: true,
+		OnBlobSpilled: func(string) error {
+			return errors.New("injected spill hook failure")
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession(ephErr): %v", err)
+	}
+	errRes := callMCPTool(t, srv, ephErrSID, "ace_read", map[string]string{"path": "big_read.txt", "mode": "raw"})
+	if !errRes.IsError || !strings.Contains(errRes.Content[0].Text, "output persistence failed") {
+		t.Fatalf("expected OnBlobSpilled error to fail tool call, got %+v", errRes)
+	}
+	assertZeroEventsAndCmdLog("after_ephemeral_spill_hook_error")
+}
+
+func TestMCPMacroStrictReadOnlyAndSwarmFiltering(t *testing.T) {
+	ctx := context.Background()
+	var stdProf, minROProf, stdROProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	minROProf.ToolPreset.Preset = "minimal"
+	minROProf.EditStrategy.Mode = edit.ModeReadOnly
+	stdROProf.ToolPreset.Preset = "standard"
+	stdROProf.EditStrategy.Mode = edit.ModeReadOnly
+
+	execStub := &recordingExecStub{}
+	fakeClock := config.NewFakeClock(time.Unix(1700040000, 0).UTC())
+	srv, store, _, actSID, _, wt := setupMCPFixture(t, stdProf, false, execStub, mcp.WithClock(fakeClock))
+	pid := "proj-1"
+
+	aceDir := filepath.Join(wt, ".ace")
+	if err := os.MkdirAll(aceDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ace: %v", err)
+	}
+	projectTOML := "[[gates]]\nname = \"lint\"\ncmd = \"echo gate-lint-ok\"\nbackend = \"local\"\nlock_class = \"light\"\n\n" +
+		"[[gates]]\nname = \"build\"\ncmd = \"go build ./...\"\nbackend = \"offload\"\nlock_class = \"heavy\"\n"
+	if err := os.WriteFile(filepath.Join(aceDir, "project.toml"), []byte(projectTOML), 0o600); err != nil {
+		t.Fatalf("write project.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "sample.txt"), []byte("hello-strict-macro\n"), 0o600); err != nil {
+		t.Fatalf("write sample.txt: %v", err)
+	}
+
+	now := fakeClock.Now().Unix()
+	for _, m := range []db.ToolMacro{
+		{
+			ID: "m-strict-ro-proj", Scope: "project:" + pid, ProjectID: &pid, Name: "ro_inspect",
+			Description: "Read-only cat", Runner: "shell", ReadOnly: true,
+			ParamsSchemaJSON: `[{"name":"file","kind":"rel_path","required":true}]`, StepsJSON: `["cat {{file}}"]`,
+			FingerprintSHA256: strings.Repeat("1", 64), Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "m-strict-ro-global", Scope: "global", Name: "ro_echo",
+			Description: "Global read-only echo", Runner: "shell", ReadOnly: true,
+			ParamsSchemaJSON: `[{"name":"tag","kind":"ident","required":true}]`, StepsJSON: `["echo {{tag}}"]`,
+			FingerprintSHA256: strings.Repeat("2", 64), Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "m-strict-mut-shell", Scope: "project:" + pid, ProjectID: &pid, Name: "mut_shell",
+			Description: "Mutating shell macro", Runner: "shell", ReadOnly: false,
+			ParamsSchemaJSON: `[]`, StepsJSON: `["echo mut-shell-executed"]`,
+			FingerprintSHA256: strings.Repeat("3", 64), Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "m-strict-mut-exec", Scope: "project:" + pid, ProjectID: &pid, Name: "mut_exec",
+			Description: "Mutating exec macro", Runner: "exec", ReadOnly: false,
+			ParamsSchemaJSON: `[]`, StepsJSON: `["go test ./..."]`,
+			FingerprintSHA256: strings.Repeat("4", 64), Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "m-strict-ro-py", Scope: "project:" + pid, ProjectID: &pid, Name: "ro_mislabeled_py",
+			Description: "Mislabeled read-only python macro", Runner: "shell", ReadOnly: true,
+			ParamsSchemaJSON: `[]`, StepsJSON: `["python3 -c 'print(1)'"]`,
+			FingerprintSHA256: strings.Repeat("5", 64), Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := store.UpsertToolMacro(ctx, m); err != nil {
+			t.Fatalf("UpsertToolMacro(%s): %v", m.ID, err)
+		}
+	}
+
+	type strictCase struct {
+		id    string
+		state *mcp.SessionState
+	}
+	strictCases := []strictCase{
+		{
+			id: "sess-strict-swarm-blind",
+			state: &mcp.SessionState{
+				Policy:                policy.SessionContext{SessionID: "sess-strict-swarm-blind", PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeReadOnly, BlockShellFileMutation: true},
+				Profile:               minROProf,
+				TurnSeq:               1,
+				IsSwarmWorker:         true,
+				SwarmIsolationMode:    "blind",
+				EphemeralNoSessionRow: true,
+			},
+		},
+		{
+			id: "sess-strict-swarm-fuzzy-policy",
+			state: &mcp.SessionState{
+				Policy:                policy.SessionContext{SessionID: "sess-strict-swarm-fuzzy-policy", PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage},
+				Profile:               stdProf,
+				TurnSeq:               1,
+				IsSwarmWorker:         true,
+				SwarmIsolationMode:    "shared_board",
+				EphemeralNoSessionRow: true,
+			},
+		},
+		{
+			id: "sess-strict-ro-edit",
+			state: &mcp.SessionState{
+				Policy:  policy.SessionContext{SessionID: "sess-strict-ro-edit", PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeReadOnly},
+				Profile: stdROProf,
+				TurnSeq: 1,
+			},
+		},
+		{
+			id: "sess-strict-ask-plan",
+			state: &mcp.SessionState{
+				Policy:  policy.SessionContext{SessionID: "sess-strict-ask-plan", PrimaryProjectID: &pid, WorktreePath: wt, Mode: "ask_plan", EditStrategyMode: edit.ModeFuzzy4Stage},
+				Profile: stdProf,
+				TurnSeq: 1,
+			},
+		},
+		{
+			id: "sess-strict-hard-locked",
+			state: &mcp.SessionState{
+				Policy:  policy.SessionContext{SessionID: "sess-strict-hard-locked", PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage, ConsecutiveGateFailures: 3},
+				Profile: stdProf,
+				TurnSeq: 1,
+			},
+		},
+		{
+			id: "sess-strict-replan",
+			state: &mcp.SessionState{
+				Policy:  policy.SessionContext{SessionID: "sess-strict-replan", PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage, ReplanRequired: true},
+				Profile: stdProf,
+				TurnSeq: 1,
+			},
+		},
+	}
+
+	parseMacroList := func(t *testing.T, res mcp.CallToolResult) ([]string, bool) {
+		t.Helper()
+		if res.IsError {
+			t.Fatalf("ace_macro list failed: %s", res.Content[0].Text)
+		}
+		var out struct {
+			Macros []struct {
+				Name     string `json:"name"`
+				ReadOnly bool   `json:"read_only"`
+			} `json:"macros"`
+		}
+		if err := json.Unmarshal([]byte(res.Content[0].Text), &out); err != nil {
+			t.Fatalf("decode ace_macro list: %v", err)
+		}
+		names := make([]string, len(out.Macros))
+		allRO := true
+		for i, m := range out.Macros {
+			names[i] = m.Name
+			if !m.ReadOnly {
+				allRO = false
+			}
+		}
+		return names, allRO
+	}
+
+	wantStrictList := []string{"ro_echo", "ro_inspect", "ro_mislabeled_py"}
+	for _, sc := range strictCases {
+		tok, err := mcp.GenerateIPCToken()
+		if err != nil {
+			t.Fatalf("GenerateIPCToken(%s): %v", sc.id, err)
+		}
+		if err := srv.RegisterSession(sc.id, tok, sc.state); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sc.id, err)
+		}
+		execStub.resetCalls()
+
+		listNames, allRO := parseMacroList(t, callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{"action": "list"}))
+		if !slices.Equal(listNames, wantStrictList) || !allRO {
+			t.Fatalf("%s ace_macro list = %v (allRO=%v), want %v (allRO=true)", sc.id, listNames, allRO, wantStrictList)
+		}
+
+		okRes := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{
+			"action": "run",
+			"name":   "ro_inspect",
+			"args":   map[string]string{"file": "sample.txt"},
+		})
+		if okRes.IsError || okRes.Content[0].Text != "hello-strict-macro\n" {
+			t.Fatalf("%s ro_inspect got isErr=%v text=%q", sc.id, okRes.IsError, okRes.Content[0].Text)
+		}
+
+		for _, forbidden := range []string{"mut_shell", "mut_exec", "gate:lint", "gate:build"} {
+			rej := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{"action": "run", "name": forbidden})
+			wantMsg := fmt.Sprintf("ace_macro: mutating macro %q is forbidden in read-only/swarm mode", forbidden)
+			if !rej.IsError || rej.Content[0].Text != wantMsg {
+				t.Fatalf("%s run %s got isErr=%v text=%q, want isErr=true text=%q", sc.id, forbidden, rej.IsError, rej.Content[0].Text, wantMsg)
+			}
+		}
+		if rejPy := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{"action": "run", "name": "ro_mislabeled_py"}); !rejPy.IsError {
+			t.Fatalf("%s unexpectedly allowed mislabeled read-only python macro: %s", sc.id, rejPy.Content[0].Text)
+		}
+		if execStub.calls.Load() != 0 {
+			t.Fatalf("%s execStub.calls = %d after strict rejections, want 0", sc.id, execStub.calls.Load())
+		}
+	}
+
+	for _, id := range []string{"m-strict-mut-shell", "m-strict-mut-exec"} {
+		m, err := store.GetToolMacroByID(ctx, id)
+		if err != nil {
+			t.Fatalf("GetToolMacroByID(%s): %v", id, err)
+		}
+		if m.RunCount != 0 || m.SuccessCount != 0 || m.FailCount != 0 {
+			t.Fatalf("strict rejections mutated stats for %s: %+v", id, m)
+		}
+	}
+
+	// Control check: unrestricted act session lists all macros including gates and mutating macros, and executes them.
+	execStub.resetCalls()
+	actListNames, _ := parseMacroList(t, callMCPTool(t, srv, actSID, "ace_macro", map[string]any{"action": "list"}))
+	wantActList := []string{"gate:build", "gate:lint", "mut_exec", "mut_shell", "ro_echo", "ro_inspect", "ro_mislabeled_py"}
+	if !slices.Equal(actListNames, wantActList) {
+		t.Fatalf("act session ace_macro list = %v, want %v", actListNames, wantActList)
+	}
+	if r := callMCPTool(t, srv, actSID, "ace_macro", map[string]any{"action": "run", "name": "mut_shell"}); r.IsError || r.Content[0].Text != "mut-shell-executed\n" {
+		t.Fatalf("act mut_shell got isErr=%v text=%q", r.IsError, r.Content[0].Text)
+	}
+	if r := callMCPTool(t, srv, actSID, "ace_macro", map[string]any{"action": "run", "name": "mut_exec"}); r.IsError || execStub.calls.Load() != 1 {
+		t.Fatalf("act mut_exec got isErr=%v calls=%d text=%q", r.IsError, execStub.calls.Load(), r.Content[0].Text)
+	}
+}

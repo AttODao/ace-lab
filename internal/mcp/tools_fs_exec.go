@@ -433,6 +433,10 @@ func (s *Server) recordToolCommandLog(ctx context.Context, state *SessionState, 
 	}
 
 	state.mu.Lock()
+	if state.EphemeralNoSessionRow {
+		state.mu.Unlock()
+		return
+	}
 	sessionID := strings.TrimSpace(state.Policy.SessionID)
 	turnSeq := state.TurnSeq
 	var projectID *string
@@ -956,7 +960,16 @@ func (s *Server) toolMacro(ctx context.Context, state *SessionState, rawArgs jso
 
 	state.mu.Lock()
 	pctx := state.Policy
+	isSwarm := state.IsSwarmWorker
+	profileEditMode := state.Profile.EditStrategy.Mode
 	state.mu.Unlock()
+
+	strictReadOnly := isSwarm ||
+		pctx.Mode == "ask_plan" ||
+		pctx.EditStrategyMode == edit.ModeReadOnly ||
+		profileEditMode == edit.ModeReadOnly ||
+		pctx.ConsecutiveGateFailures >= 3 ||
+		pctx.ReplanRequired
 
 	macros, err := s.resolveActiveMacros(ctx, pctx)
 	if err != nil {
@@ -966,6 +979,9 @@ func (s *Server) toolMacro(ctx context.Context, state *SessionState, rawArgs jso
 	if action == "list" {
 		items := make([]macroListItem, 0, len(macros))
 		for _, m := range macros {
+			if strictReadOnly && !m.ReadOnly {
+				continue
+			}
 			params := m.Params
 			if params == nil {
 				params = []policy.MacroParamSpec{}
@@ -1040,6 +1056,9 @@ func (s *Server) toolMacro(ctx context.Context, state *SessionState, rawArgs jso
 	}
 
 	// action == "run"
+	if strictReadOnly && !target.ReadOnly {
+		return fmt.Sprintf("ace_macro: mutating macro %q is forbidden in read-only/swarm mode", target.Name), true
+	}
 	if len(target.Steps) == 0 {
 		return fmt.Sprintf("ace_macro: macro %q has no steps", target.Name), true
 	}
@@ -1054,9 +1073,13 @@ func (s *Server) toolMacro(ctx context.Context, state *SessionState, rawArgs jso
 	}
 
 	// Validate and render every step BEFORE executing any step (0 executions on any rejection).
+	renderCtx := pctx
+	if isSwarm || profileEditMode == edit.ModeReadOnly {
+		renderCtx.EditStrategyMode = edit.ModeReadOnly
+	}
 	renderedSteps := make([]string, len(target.Steps))
 	for i, step := range target.Steps {
-		rendered, verr := policy.RenderAndValidateMacroStep(s.policy, pctx, step, target.Params, args.Args, target.ReadOnly)
+		rendered, verr := policy.RenderAndValidateMacroStep(s.policy, renderCtx, step, target.Params, args.Args, target.ReadOnly)
 		if verr != nil {
 			return fmt.Sprintf("ace_macro: step %d rejected: %v", i, verr), true
 		}
