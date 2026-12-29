@@ -209,7 +209,26 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	flowEngine.SetOnRunTerminal(newDaemonFlowRunTerminalHook(store, stderr))
+	liveSettings := func() config.UserSettings {
+		if s := rewindCtrl.srv.Load(); s != nil {
+			st, _ := s.CurrentSettings()
+			return st
+		}
+		return config.DefaultUserSettings()
+	}
+	liveProfiles := func() map[string]config.ModelBehaviorProfile {
+		s := rewindCtrl.srv.Load()
+		if s == nil {
+			return bundle.Profiles
+		}
+		out := make(map[string]config.ModelBehaviorProfile, len(bundle.Profiles))
+		for id := range bundle.Profiles {
+			out[id] = s.EffectiveProfile(id, "", "")
+		}
+		return out
+	}
 	daemonReviewer := newDaemonReviewer(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
+	swarmEngine := newDaemonSwarmEngineWithProviders(bundle, store, stack, stack.broker, bus, stack.configDir, sockPath, aceBin, liveSettings, liveProfiles)
 	gateOpts := []gate.GateOption{
 		gate.WithGateStore(store),
 		gate.WithGateBlobs(blobStore),
@@ -223,12 +242,19 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if daemonReviewer != nil {
 		gateOpts = append(gateOpts, gate.WithGateReviewer(daemonReviewer))
 	}
+	if swarmEngine != nil {
+		gateOpts = append(gateOpts, gate.WithSwarmReviewer(&daemonSwarmReviewAdapter{
+			engine:           swarmEngine,
+			bundle:           bundle,
+			settingsProvider: liveSettings,
+		}))
+	}
+	gateOpts = append(gateOpts, gate.WithSettingsProvider(liveSettings))
 	gateRunner := gate.NewGateRunner(stack.execRouter, gateOpts...)
 	flowCtrl := newDaemonFlowController(flowEngine, bundle, store, bus)
 	if err := stack.mcpSrv.SetFlowController(flowCtrl); err != nil {
 		return fmt.Errorf("daemon: register flow MCP tools: %w", err)
 	}
-	swarmEngine := newDaemonSwarmEngine(bundle, store, stack, stack.broker, bus, stack.configDir, sockPath, aceBin)
 	if err := stack.mcpSrv.SetSwarmController(swarmEngine); err != nil {
 		return fmt.Errorf("daemon: register swarm MCP tools: %w", err)
 	}
@@ -287,6 +313,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	flowAgentRunner.SetProfileProvider(srv.EffectiveProfile)
 	flowSelector.SetProfileProvider(srv.EffectiveProfile)
 	daemonReviewer.SetProfileProvider(srv.EffectiveProfile)
+	daemonReviewer.SetSettingsProvider(liveSettings)
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
