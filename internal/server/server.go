@@ -116,6 +116,16 @@ type Options struct {
 	// WebhookProviders registers or overrides named webhook providers mounted
 	// at POST /api/v1/webhooks/{provider} (with "forgejo" pre-registered).
 	WebhookProviders map[string]WebhookProvider
+
+	// BaseModelsDirs and ExtraPluginDirs mirror the daemon's plugin discovery
+	// roots so settings dry-run validation resolves the same plugin graph.
+	BaseModelsDirs  []string
+	ExtraPluginDirs []string
+	// PluginBootFallbackError records a non-fatal plugin boot failure surfaced
+	// to the settings UI so operators can see degraded plugin state.
+	PluginBootFallbackError string
+	// CredentialProbeClient performs outbound engine credential probes.
+	CredentialProbeClient *http.Client
 }
 
 // Server serves /api/v1/*, WebSocket /api/v1/stream, optional static SPA assets,
@@ -156,6 +166,11 @@ type Server struct {
 
 	extraRouteGroups []func(*http.ServeMux)
 	webhookProviders map[string]WebhookProvider
+
+	baseModelsDirs          []string
+	extraPluginDirs         []string
+	pluginBootFallbackError string
+	credentialProbeClient   *http.Client
 
 	draining atomic.Bool
 
@@ -316,6 +331,10 @@ func New(opts Options) (*Server, error) {
 		compatMux:             http.NewServeMux(),
 		ipcMux:                http.NewServeMux(),
 	}
+	s.baseModelsDirs = slices.Clone(opts.BaseModelsDirs)
+	s.extraPluginDirs = slices.Clone(opts.ExtraPluginDirs)
+	s.pluginBootFallbackError = opts.PluginBootFallbackError
+	s.credentialProbeClient = opts.CredentialProbeClient
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
 	} else {
@@ -845,6 +864,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PATCH /api/v1/settings", s.handlePatchSettings)
 	s.mux.HandleFunc("DELETE /api/v1/settings", s.handleDeleteSettings)
+	s.mux.HandleFunc("PUT /api/v1/settings/credentials/{engineID}", s.handlePutEngineCredential)
+	s.mux.HandleFunc("DELETE /api/v1/settings/credentials/{engineID}", s.handleDeleteEngineCredential)
+	s.mux.HandleFunc("POST /api/v1/settings/credentials/{engineID}/test", s.handleTestEngineCredential)
 
 	s.registerSessionRoutes()
 	s.registerProjectRoutes()
@@ -1365,13 +1387,69 @@ type settingsSystemInfoView struct {
 }
 
 type settingsResponse struct {
-	Revision         int64                  `json:"revision"`
-	Settings         config.UserSettings    `json:"settings"`
-	Defaults         config.UserSettings    `json:"defaults"`
-	DefaultChatModel chatModelView          `json:"default_chat_model"`
-	FeatureSlots     []featureSlotView      `json:"feature_slots"`
-	AvailableModels  []modelCatalogItemView `json:"available_models"`
-	SystemInfo       settingsSystemInfoView `json:"system_info"`
+	Revision                int64                  `json:"revision"`
+	Settings                config.UserSettings    `json:"settings"`
+	Defaults                config.UserSettings    `json:"defaults"`
+	DefaultChatModel        chatModelView          `json:"default_chat_model"`
+	FeatureSlots            []featureSlotView      `json:"feature_slots"`
+	AvailableModels         []modelCatalogItemView `json:"available_models"`
+	ReviewAvailableModels   []modelCatalogItemView `json:"review_available_models"`
+	EngineCredentials       []engineCredentialView `json:"engine_credentials"`
+	Plugins                 []pluginView           `json:"plugins"`
+	PluginBootFallbackError string                 `json:"plugin_boot_fallback_error,omitempty"`
+	SystemInfo              settingsSystemInfoView `json:"system_info"`
+}
+
+// pluginView is the settings wire representation of a discovered drop-in plugin.
+type pluginView struct {
+	ID                   string   `json:"id"`
+	Version              string   `json:"version"`
+	Category             string   `json:"category"`
+	Description          string   `json:"description,omitempty"`
+	Enabled              bool     `json:"enabled"`
+	ManifestEnabled      bool     `json:"manifest_enabled"`
+	SavedEnabled         bool     `json:"saved_enabled"`
+	PendingRestart       bool     `json:"pending_restart"`
+	ProvidedEngines      []string `json:"provided_engines"`
+	ProvidedModelsCount  int      `json:"provided_models_count"`
+	ProvidedBucketsCount int      `json:"provided_buckets_count"`
+	ProvidedPresetsCount int      `json:"provided_presets_count"`
+	ProvidedJobsCount    int      `json:"provided_jobs_count"`
+	HasCredentials       bool     `json:"has_credentials"`
+}
+
+// buildPluginViews renders every discovered plugin with its effective runtime
+// enablement, the persisted override (when any), and whether a restart is
+// required for the saved override to take effect.
+func (s *Server) buildPluginViews(cur config.UserSettings) []pluginView {
+	out := make([]pluginView, 0, len(s.bundle.Plugins))
+	for _, p := range s.bundle.Plugins {
+		engines := p.ProvidedEngines
+		if engines == nil {
+			engines = []string{}
+		}
+		saved := p.ManifestEnabled
+		if v, ok := cur.PluginEnabled[p.ID]; ok {
+			saved = v
+		}
+		out = append(out, pluginView{
+			ID:                   p.ID,
+			Version:              p.Version,
+			Category:             p.Category,
+			Description:          p.Description,
+			Enabled:              p.Enabled,
+			ManifestEnabled:      p.ManifestEnabled,
+			SavedEnabled:         saved,
+			PendingRestart:       saved != p.Enabled,
+			ProvidedEngines:      engines,
+			ProvidedModelsCount:  p.ProvidedModelsCount,
+			ProvidedBucketsCount: p.ProvidedBucketsCount,
+			ProvidedPresetsCount: p.ProvidedPresetsCount,
+			ProvidedJobsCount:    p.ProvidedJobsCount,
+			HasCredentials:       p.HasCredentials,
+		})
+	}
+	return out
 }
 
 func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
@@ -1457,6 +1535,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		})
 	}
 	writableModels := s.writableAvailableModelViews()
+	allModels := s.availableModelViews(&effBundle)
 	quotaMode := strings.TrimSpace(s.cfg.Quota.Mode)
 	if quotaMode == "" {
 		quotaMode = "budget_rate"
@@ -1471,12 +1550,16 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	defWarm, defLight, defHeavy := s.defaultConcurrency()
 	effWarm, effLight, effHeavy := s.effectiveConcurrencyFor(cleanCur)
 	return settingsResponse{
-		Revision:         rev,
-		Settings:         cleanCur,
-		Defaults:         config.DefaultUserSettings(),
-		DefaultChatModel: s.defaultChatModelView(cleanCur),
-		FeatureSlots:     slots,
-		AvailableModels:  writableModels,
+		Revision:                rev,
+		Settings:                cleanCur,
+		Defaults:                config.DefaultUserSettings(),
+		DefaultChatModel:        s.defaultChatModelView(cleanCur),
+		FeatureSlots:            slots,
+		AvailableModels:         writableModels,
+		ReviewAvailableModels:   allModels,
+		EngineCredentials:       s.buildEngineCredentialViews(),
+		Plugins:                 s.buildPluginViews(cleanCur),
+		PluginBootFallbackError: s.pluginBootFallbackError,
 		SystemInfo: settingsSystemInfoView{
 			EnginesCount:                       len(s.bundle.Engines.Engines),
 			ProjectsCount:                      projectsCount,
@@ -1581,6 +1664,8 @@ type patchSettingsRequest struct {
 	AutoAdjudicate            *bool                                   `json:"auto_adjudicate"`
 	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis"`
 	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs"`
+	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled"`
+	PluginEnabled             map[string]*bool                        `json:"plugin_enabled"`
 	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
 
@@ -1705,6 +1790,42 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 		}
 		next.PruneIdleEpochs = *req.PruneIdleEpochs
 	}
+	if req.ReviewSwarmEnabled != nil {
+		next.ReviewSwarmEnabled = *req.ReviewSwarmEnabled
+	}
+
+	if len(req.PluginEnabled) > 0 {
+		known := make(map[string]struct{}, len(s.bundle.Plugins))
+		for _, p := range s.bundle.Plugins {
+			known[p.ID] = struct{}{}
+		}
+		if next.PluginEnabled == nil {
+			next.PluginEnabled = make(map[string]bool)
+		}
+		ids := make([]string, 0, len(req.PluginEnabled))
+		for id := range req.PluginEnabled {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			if _, ok := known[id]; !ok {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_plugin", fmt.Errorf("unknown plugin %q", id)
+			}
+			val := req.PluginEnabled[id]
+			if val == nil {
+				delete(next.PluginEnabled, id)
+				continue
+			}
+			next.PluginEnabled[id] = *val
+		}
+		// Dry-run the plugin graph before persisting so a dependency or
+		// capability violation rejects the whole patch with zero side effects.
+		if s.configDir != "" {
+			if _, derr := config.LoadConfigBundleWithPluginOverrides(s.configDir, s.baseModelsDirs, s.extraPluginDirs, next.PluginEnabled); derr != nil {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "plugin_dependency_violation", derr
+			}
+		}
+	}
 
 	if len(req.FeatureModels) > 0 {
 		effBundle := s.effectiveBundle()
@@ -1749,7 +1870,7 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			if !exists {
 				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_profile", fmt.Errorf("unknown behavior_profile %q for slot %q", prof, slot)
 			}
-			if profSpec.EditStrategy.Mode == "read_only" {
+			if profSpec.EditStrategy.Mode == "read_only" && !config.FeatureSlotAllowsReadOnly(slot) {
 				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_profile", fmt.Errorf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot)
 			}
 			eff := strings.TrimSpace(ovPtr.Effort)
@@ -1807,6 +1928,9 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
+// resetUserSettings restores DefaultUserSettings. It deliberately resets only
+// persisted UserSettings rows: managed engine credentials stored under
+// <dataDir>/credentials/*.key are never deleted by DELETE /api/v1/settings.
 func (s *Server) resetUserSettings(ctx context.Context) (settingsResponse, error) {
 	s.settingsWriteMu.Lock()
 	defer s.settingsWriteMu.Unlock()

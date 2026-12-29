@@ -97,6 +97,7 @@ type modelCatalogItemView struct {
 	DefaultEffort        string   `json:"default_effort"`
 	SupportsMidTurnSteer bool     `json:"supports_mid_turn_steer"`
 	Vision               bool     `json:"vision"`
+	ReadOnly             bool     `json:"read_only,omitempty"`
 }
 
 type effectiveOverrideView struct {
@@ -124,6 +125,16 @@ func (s *Server) availableModelViews(bundle *config.Bundle) []modelCatalogItemVi
 		}
 		vision := entry.Vision != nil && *entry.Vision
 		supportsSteer := bundle.Engines.Engines[entry.Engine].SupportsMidTurnSteer
+		readOnly := false
+		if entry.BehaviorProfile != "" {
+			if prof, ok := bundle.Profiles[entry.BehaviorProfile]; ok {
+				readOnly = prof.EditStrategy.Mode == "read_only"
+			} else if effProf := s.EffectiveProfile(entry.BehaviorProfile, entry.Engine, entry.Model); effProf.EditStrategy.Mode == "read_only" {
+				readOnly = true
+			}
+		} else if effProf := s.EffectiveProfile("", entry.Engine, entry.Model); effProf.EditStrategy.Mode == "read_only" {
+			readOnly = true
+		}
 		out = append(out, modelCatalogItemView{
 			ModelID:              entry.Model,
 			DisplayName:          displayName,
@@ -133,6 +144,7 @@ func (s *Server) availableModelViews(bundle *config.Bundle) []modelCatalogItemVi
 			DefaultEffort:        entry.DefaultEffort,
 			SupportsMidTurnSteer: supportsSteer,
 			Vision:               vision,
+			ReadOnly:             readOnly,
 		})
 	}
 	return out
