@@ -373,7 +373,8 @@ func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecor
 }
 
 // GCUnreferencedBlobs deletes attachments older than graceSec that are absent from all
-// live reference sources (including events.payload_json attachment_hashes and flow_nodes.visual_manifest_sha256)
+// live reference sources (including events.payload_json attachment_hashes, flow_nodes.visual_manifest_sha256,
+// swarm_entries.payload_blob_sha256, and swarm_members.spilled_blob_hashes_json)
 // and removes their files.
 func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64) (deleted int, retErr error) {
 	cutoff := nowUnix - graceSec
@@ -406,7 +407,9 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 		AND NOT EXISTS (SELECT 1 FROM checkpoints c WHERE c.visual_manifest_sha256 = a.sha256)
 		AND NOT EXISTS (SELECT 1 FROM checkpoints c, json_each(c.evidence_blob_hashes_json) j WHERE j.value = a.sha256)
 		AND NOT EXISTS (SELECT 1 FROM flow_nodes fn WHERE fn.visual_manifest_sha256 = a.sha256)
-		AND NOT EXISTS (SELECT 1 FROM prompt_queue pq, json_each(pq.attachment_hashes) j WHERE j.value = a.sha256)`
+		AND NOT EXISTS (SELECT 1 FROM prompt_queue pq, json_each(pq.attachment_hashes) j WHERE j.value = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM swarm_entries se WHERE se.payload_blob_sha256 = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM swarm_members sm, json_each(sm.spilled_blob_hashes_json) j WHERE j.value = a.sha256)`
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT a.sha256, a.storage_rel_path FROM attachments a WHERE `+unrefCond+`;`,

@@ -295,6 +295,11 @@ var dbMigrations = []dbMigration{
 		name:    "0007_learning_loop",
 		apply:   applyMigrationV7LearningLoop,
 	},
+	{
+		version: 8,
+		name:    "0008_swarm_and_quota",
+		apply:   applyMigrationV8SwarmAndQuota,
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -468,6 +473,53 @@ func applyMigrationV7LearningLoop(ctx context.Context, tx *sql.Tx) error {
 	}
 	if _, err := tx.ExecContext(ctx, schemaV7LearningLoopSQL); err != nil {
 		return fmt.Errorf("db: apply migration v7 learning loop: %w", err)
+	}
+	return nil
+}
+
+func applyMigrationV8SwarmAndQuota(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV8SwarmAndQuotaSQL); err != nil {
+		return fmt.Errorf("db: apply migration v8 swarm and quota: %w", err)
+	}
+	alterCols := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "engine_id",
+			ddl:  `ALTER TABLE flow_nodes ADD COLUMN engine_id TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "model_id",
+			ddl:  `ALTER TABLE flow_nodes ADD COLUMN model_id TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "effort",
+			ddl:  `ALTER TABLE flow_nodes ADD COLUMN effort TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "fallback_engine_id",
+			ddl:  `ALTER TABLE flow_nodes ADD COLUMN fallback_engine_id TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "fallback_model_id",
+			ddl:  `ALTER TABLE flow_nodes ADD COLUMN fallback_model_id TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "fallback_effort",
+			ddl:  `ALTER TABLE flow_nodes ADD COLUMN fallback_effort TEXT NOT NULL DEFAULT '';`,
+		},
+	}
+	for _, col := range alterCols {
+		hasCol, err := hasTableColumnTx(ctx, tx, "flow_nodes", col.name)
+		if err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("db: add flow_nodes.%s column: %w", col.name, err)
+			}
+		}
 	}
 	return nil
 }
@@ -2797,4 +2849,93 @@ func (s *Store) MarkToolCommandsMinedAndPrune(ctx context.Context, ids []int64, 
 		return fmt.Errorf("db: commit MarkToolCommandsMinedAndPrune tx: %w", err)
 	}
 	return nil
+}
+
+// QuotaUsageTotals aggregates hourly token, request, and estimated USD usage for a quota bucket.
+type QuotaUsageTotals struct {
+	Requests            int64   `json:"requests"`
+	UncachedInputTokens int64   `json:"uncached_input_tokens"`
+	CachedInputTokens   int64   `json:"cached_input_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	ReasoningTokens     int64   `json:"reasoning_tokens"`
+	EstimatedUSD        float64 `json:"estimated_usd"`
+}
+
+// AddQuotaUsageHourly atomically inserts or accumulates hourly usage totals for bucket and hourUnix.
+func (s *Store) AddQuotaUsageHourly(ctx context.Context, bucket string, hourUnix int64, delta QuotaUsageTotals, nowUnix int64) error {
+	b := strings.TrimSpace(bucket)
+	if b == "" {
+		return errors.New("db: empty quota bucket")
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+	if _, err := s.writer.ExecContext(ctx, `
+		INSERT INTO quota_usage_hourly (
+			bucket, hour_unix, requests, uncached_input_tokens, cached_input_tokens,
+			output_tokens, reasoning_tokens, estimated_usd, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(bucket, hour_unix) DO UPDATE SET
+			requests = quota_usage_hourly.requests + excluded.requests,
+			uncached_input_tokens = quota_usage_hourly.uncached_input_tokens + excluded.uncached_input_tokens,
+			cached_input_tokens = quota_usage_hourly.cached_input_tokens + excluded.cached_input_tokens,
+			output_tokens = quota_usage_hourly.output_tokens + excluded.output_tokens,
+			reasoning_tokens = quota_usage_hourly.reasoning_tokens + excluded.reasoning_tokens,
+			estimated_usd = quota_usage_hourly.estimated_usd + excluded.estimated_usd,
+			updated_at = excluded.updated_at;`,
+		b, hourUnix, delta.Requests, delta.UncachedInputTokens, delta.CachedInputTokens,
+		delta.OutputTokens, delta.ReasoningTokens, delta.EstimatedUSD, nowUnix,
+	); err != nil {
+		return fmt.Errorf("db: add quota_usage_hourly %q: %w", b, err)
+	}
+	return nil
+}
+
+// QueryQuotaUsageWindow returns summed hourly usage totals for bucket over [sinceHourUnix, untilHourUnix)
+// from the read-only pool.
+func (s *Store) QueryQuotaUsageWindow(ctx context.Context, bucket string, sinceHourUnix, untilHourUnix int64) (QuotaUsageTotals, error) {
+	b := strings.TrimSpace(bucket)
+	if b == "" {
+		return QuotaUsageTotals{}, errors.New("db: empty quota bucket")
+	}
+	var totals QuotaUsageTotals
+	if err := s.reader.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(requests), 0),
+			COALESCE(SUM(uncached_input_tokens), 0),
+			COALESCE(SUM(cached_input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(reasoning_tokens), 0),
+			COALESCE(SUM(estimated_usd), 0.0)
+		FROM quota_usage_hourly
+		WHERE bucket = ? AND hour_unix >= ? AND hour_unix < ?;`,
+		b, sinceHourUnix, untilHourUnix,
+	).Scan(
+		&totals.Requests,
+		&totals.UncachedInputTokens,
+		&totals.CachedInputTokens,
+		&totals.OutputTokens,
+		&totals.ReasoningTokens,
+		&totals.EstimatedUSD,
+	); err != nil {
+		return QuotaUsageTotals{}, fmt.Errorf("db: query quota_usage_hourly window %q: %w", b, err)
+	}
+	return totals, nil
+}
+
+// PruneQuotaUsageHourly deletes quota_usage_hourly rows strictly older than cutoffHourUnix
+// and returns the number of deleted rows.
+func (s *Store) PruneQuotaUsageHourly(ctx context.Context, cutoffHourUnix int64) (int64, error) {
+	res, err := s.writer.ExecContext(ctx,
+		`DELETE FROM quota_usage_hourly WHERE hour_unix < ?;`,
+		cutoffHourUnix,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("db: prune quota_usage_hourly: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("db: prune quota_usage_hourly rows affected: %w", err)
+	}
+	return n, nil
 }

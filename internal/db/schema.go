@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 7
+const CurrentSchemaVersion = 8
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -353,4 +353,95 @@ CREATE TABLE IF NOT EXISTS tool_command_log (
     created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tool_command_log_proj_mined ON tool_command_log(project_id, mined_at, id);
+`
+
+// schemaV8SwarmAndQuotaSQL creates the v8 hourly quota usage and swarm tables and indexes.
+const schemaV8SwarmAndQuotaSQL = `
+CREATE TABLE IF NOT EXISTS quota_usage_hourly (
+    bucket                TEXT NOT NULL,
+    hour_unix             INTEGER NOT NULL,
+    requests              INTEGER NOT NULL DEFAULT 0,
+    uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+    estimated_usd         REAL NOT NULL DEFAULT 0.0,
+    updated_at            INTEGER NOT NULL,
+    PRIMARY KEY (bucket, hour_unix)
+);
+CREATE INDEX IF NOT EXISTS idx_quota_usage_hourly_hour ON quota_usage_hourly(hour_unix);
+
+CREATE TABLE IF NOT EXISTS swarm_runs (
+    id                 TEXT PRIMARY KEY,
+    origin_session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    primary_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    kind               TEXT NOT NULL CHECK (kind IN ('explore','plan','review','custom')),
+    preset             TEXT NOT NULL DEFAULT '',
+    isolation_mode     TEXT NOT NULL DEFAULT 'blind' CHECK (isolation_mode IN ('blind','shared_board')),
+    title              TEXT NOT NULL,
+    goal               TEXT NOT NULL,
+    worktree_path      TEXT NOT NULL DEFAULT '',
+    base_head_sha      TEXT NOT NULL DEFAULT '',
+    diff_ref           TEXT NOT NULL DEFAULT '',
+    status             TEXT NOT NULL CHECK (status IN ('queued','running','adjudicating','synthesizing','done','partial_done','failed','canceled')),
+    quorum             INTEGER NOT NULL DEFAULT 1,
+    max_cost_usd       REAL NOT NULL DEFAULT 0.0,
+    est_cost_usd       REAL NOT NULL DEFAULT 0.0,
+    anchor_adjudicated INTEGER NOT NULL DEFAULT 0 CHECK (anchor_adjudicated IN (0, 1)),
+    digest_json        TEXT NOT NULL DEFAULT '{}',
+    error_summary      TEXT NOT NULL DEFAULT '',
+    created_at         INTEGER NOT NULL,
+    started_at         INTEGER,
+    finished_at        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_runs_origin_status ON swarm_runs(origin_session_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_swarm_runs_status_created ON swarm_runs(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS swarm_members (
+    run_id                   TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+    member_id                TEXT NOT NULL,
+    title                    TEXT NOT NULL,
+    role_kind                TEXT NOT NULL CHECK (role_kind IN ('lens','anchor')),
+    engine_id                TEXT NOT NULL,
+    model_id                 TEXT NOT NULL,
+    effort                   TEXT NOT NULL DEFAULT '',
+    behavior_profile_id      TEXT NOT NULL DEFAULT '',
+    prompt_focus             TEXT NOT NULL DEFAULT '',
+    status                   TEXT NOT NULL CHECK (status IN ('queued','running','adjudicating','done','failed','canceled','timed_out')),
+    phase                    TEXT NOT NULL DEFAULT 'phase1',
+    tool_calls               INTEGER NOT NULL DEFAULT 0,
+    input_tokens             INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens      INTEGER NOT NULL DEFAULT 0,
+    output_tokens            INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd             REAL NOT NULL DEFAULT 0.0,
+    summary_text             TEXT NOT NULL DEFAULT '',
+    error_summary            TEXT NOT NULL DEFAULT '',
+    spilled_blob_hashes_json TEXT NOT NULL DEFAULT '[]',
+    started_at               INTEGER,
+    finished_at              INTEGER,
+    PRIMARY KEY (run_id, member_id)
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_members_run_status ON swarm_members(run_id, status);
+
+CREATE TABLE IF NOT EXISTS swarm_entries (
+    seq                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id              TEXT NOT NULL REFERENCES swarm_runs(id) ON DELETE CASCADE,
+    member_id           TEXT NOT NULL,
+    entry_kind          TEXT NOT NULL CHECK (entry_kind IN ('finding','note','question','answer','claim','adjudication')),
+    severity            TEXT NOT NULL DEFAULT '' CHECK (severity IN ('','P0','P1','P2','info')),
+    category            TEXT NOT NULL DEFAULT '',
+    file_path           TEXT NOT NULL DEFAULT '',
+    line_start          INTEGER NOT NULL DEFAULT 0,
+    line_end            INTEGER NOT NULL DEFAULT 0,
+    symbol              TEXT NOT NULL DEFAULT '',
+    title               TEXT NOT NULL DEFAULT '',
+    detail              TEXT NOT NULL DEFAULT '',
+    evidence_snippet    TEXT NOT NULL DEFAULT '',
+    suggested_fix       TEXT NOT NULL DEFAULT '',
+    confidence          TEXT NOT NULL DEFAULT 'medium' CHECK (confidence IN ('high','medium','low')),
+    verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK (verification_status IN ('unverified','verified','snippet_mismatch','file_missing','refuted','confirmed')),
+    payload_blob_sha256 TEXT REFERENCES attachments(sha256),
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_entries_run_seq ON swarm_entries(run_id, seq);
 `
