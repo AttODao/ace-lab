@@ -1332,6 +1332,17 @@
       : (pos && pos.chainState === 'dim' ? ' chain-dim' : '');
     const compactCls = compact ? ' compact' : '';
     const sub = formatFlowNodeTelemetrySub(n, isBlocked);
+    const rawModel = String(n.model || n.model_id || '').trim();
+    const rawEngine = String(n.engine || n.engine_id || '').trim();
+    const rawEffort = String(n.effort || '').trim();
+    const primaryModel = rawModel || rawEngine;
+    const modelBadgeText = primaryModel ? (rawEffort ? `${primaryModel} · ${rawEffort}` : primaryModel) : '';
+    const modelTooltip = rawEngine && rawModel
+      ? `${rawEngine} / ${modelBadgeText}`
+      : modelBadgeText;
+    const modelBadgeHTML = modelBadgeText
+      ? `<span class="node-model-badge mono" title="${esc(modelTooltip)}">${esc(modelBadgeText)}</span>`
+      : '';
     const orderBadge = n.status === 'done' && n.completed_order
       ? `<span class="node-order-badge">#${esc(n.completed_order)}</span>`
       : '';
@@ -1341,7 +1352,7 @@
     return `<button type="button" class="dag-node ${flowNodeClass(n, isBlocked)}${compactCls}${focusedCls}${chainCls}${sel}"${posStyle} data-action="inspect-node" data-run-id="${esc(runId || '')}" data-node-id="${esc(n.id)}" data-ctx="flow-node">
       <div class="node-top"><span class="node-top-left">${monogramHTML(mono, tone)}<span class="node-kind-tag kind-${esc(kind)}">${esc(kind)}</span></span><span class="node-top-right">${orderBadge}<span class="${st.cls}">${esc(st.text)}</span></span></div>
       <div class="node-title">${esc(n.title || n.id)}</div>
-      <div class="node-sub">${esc(sub)}</div>
+      <div class="node-sub">${modelBadgeHTML}${modelBadgeHTML && sub ? ' · ' : ''}${esc(sub)}</div>
     </button>`;
   }
 
@@ -1607,6 +1618,14 @@
     const resBadge = (n.resolution_state && (isFlowNodeFailed(n) || n.status === 'skipped'))
       ? `<span class="ops-badge ops-badge-${n.resolution_state === 'unresolved' ? 'red' : 'green'}">${esc(n.resolution_state)}</span>`
       : '';
+    const inspRawModel = String(n.model || n.model_id || '').trim();
+    const inspRawEngine = String(n.engine || n.engine_id || '').trim();
+    const inspRawEffort = String(n.effort || '').trim();
+    const inspPrimaryModel = inspRawModel || inspRawEngine;
+    const inspModelText = inspPrimaryModel ? (inspRawEffort ? `${inspPrimaryModel} · ${inspRawEffort}` : inspPrimaryModel) : '';
+    const inspModelBadge = inspModelText
+      ? `<span class="ops-badge ops-badge-blue mono" title="${esc(inspRawEngine && inspRawModel ? `${inspRawEngine} / ${inspModelText}` : inspModelText)}">${esc(inspModelText)}</span>`
+      : '';
 
     const startedVal = Number(n.started_at || 0) > 0 ? formatTime(n.started_at) : '—';
     const durVal = formatNodeDuration(n) || '—';
@@ -1749,6 +1768,7 @@
         <span class="node-kind-tag kind-${esc(kind)}">${esc(kind)}</span>
         <span class="ops-badge ops-badge-neutral">wave ${esc(n.wave_index || 1)}</span>
         <span class="ops-badge ops-badge-neutral">${esc(lockParts.join(' · '))}</span>
+        ${inspModelBadge}
         ${resBadge}
       </div>
       <div class="insp-grid">${kvCards.join('')}</div>
@@ -4899,6 +4919,9 @@
       incomingRev < state.settingsRevision;
     if (!isStale && data && typeof data === 'object') {
       state.settingsPayload = data;
+      if (Array.isArray(data.quota_buckets)) {
+        state.quotaBuckets = data.quota_buckets;
+      }
       if (Array.isArray(data.available_models) && data.available_models.length > 0) {
         state.availableModels = data.available_models;
       }
@@ -5222,6 +5245,120 @@
             ${resetPruneBtnHTML}
           </div>
         </div>
+      </div>`;
+  }
+
+  function formatQuotaBucketUSD(val) {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n) || n <= 0) return '$0.00';
+    return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
+  }
+
+  function renderSettingsQuotaBucketsGroup() {
+    const buckets = (Array.isArray(state.quotaBuckets) && state.quotaBuckets.length > 0)
+      ? state.quotaBuckets
+      : ((state.settingsPayload && Array.isArray(state.settingsPayload.quota_buckets)) ? state.settingsPayload.quota_buckets : []);
+    const groupTitle = tr('settings.quota_buckets.group_title', 'Quota Buckets', 'クォータバケット');
+    if (buckets.length === 0) {
+      return `<div class="setting-desc">${esc(groupTitle)}</div>
+        <div class="settings-group" id="settings-quota-buckets-group" data-settings-group="quota-buckets">
+          <div class="setting-row">
+            <div class="setting-meta">
+              <div class="setting-desc">${esc(tr('settings.quota_buckets.empty', 'No quota bucket telemetry available.', 'クォータバケットの計測データはまだありません。'))}</div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    const rowsHTML = buckets.map((b) => {
+      if (!b || typeof b !== 'object') return '';
+      const bucketName = String(b.bucket || 'default');
+      const mode = String(b.mode || 'budget_rate');
+      const allowed = b.allowed !== false;
+      const warn = Boolean(b.quota_warning);
+      const statusCls = !allowed ? 'ops-badge-red' : (warn ? 'ops-badge-yellow' : 'ops-badge-green');
+      const statusLabel = !allowed
+        ? tr('settings.quota_buckets.blocked', 'Exhausted', '上限到達')
+        : (warn ? tr('settings.quota_buckets.warning', 'Warning', '警告') : tr('settings.quota_buckets.ok', 'Healthy', '正常'));
+      const softTag = b.soft_daily_limit
+        ? `<span class="ops-badge ops-badge-blue">${esc(tr('settings.quota_buckets.soft_fallback', 'soft-fallback', 'ソフトフォールバック'))}</span>`
+        : '';
+
+      const dailyUsed = Number(b.daily_used_usd || 0);
+      const dailyLimit = Number(b.daily_limit_usd || 0);
+      const dailyText = dailyLimit > 0
+        ? `${formatQuotaBucketUSD(dailyUsed)} / ${formatQuotaBucketUSD(dailyLimit)}`
+        : `${formatQuotaBucketUSD(dailyUsed)} / ∞`;
+
+      const rollUsed = Number(b.rolling_24h_used_usd || 0);
+      const rollLimit = Number(b.rolling_24h_limit_usd || 0);
+      const rollText = rollLimit > 0
+        ? `${formatQuotaBucketUSD(rollUsed)} / ${formatQuotaBucketUSD(rollLimit)}`
+        : `${formatQuotaBucketUSD(rollUsed)} / ∞`;
+
+      const monthUsed = Number(b.monthly_used_usd || 0);
+      const monthLimit = Number(b.monthly_limit_usd || 0);
+      const monthText = monthLimit > 0
+        ? `${formatQuotaBucketUSD(monthUsed)} / ${formatQuotaBucketUSD(monthLimit)}`
+        : `${formatQuotaBucketUSD(monthUsed)} / ∞`;
+
+      const rawCache = Number(b.cache_hit_ratio_24h || 0);
+      const cachePct = (Number.isFinite(rawCache) && rawCache > 0)
+        ? `${Math.round(Math.max(0, Math.min(1, rawCache)) * 100)}%`
+        : '0%';
+
+      const fbEngine = String(b.fallback_engine || '').trim();
+      const fbModel = String(b.fallback_model || '').trim();
+      const fbEffort = String(b.fallback_effort || '').trim();
+      let fbLabel = '';
+      if (fbEngine && fbModel) {
+        fbLabel = `${fbEngine}/${fbModel}${fbEffort ? ' · ' + fbEffort : ''}`;
+      } else if (fbModel || fbEngine) {
+        fbLabel = `${fbModel || fbEngine}${fbEffort ? ' · ' + fbEffort : ''}`;
+      }
+      const fbHTML = fbLabel
+        ? `<div class="setting-provenance mono">${esc(tr('settings.quota_buckets.fallback', 'Fallback', 'フォールバック'))}: ${esc(fbLabel)}</div>`
+        : '';
+      const reasonHTML = b.reason
+        ? `<div class="setting-desc">${esc(String(b.reason))}</div>`
+        : '';
+
+      return `<div class="setting-row is-stacked quota-bucket-row" data-quota-bucket="${esc(bucketName)}">
+        <div class="surface-row-top">
+          <div class="setting-title">
+            <span class="mono">${esc(bucketName)}</span>
+            <span class="ops-badge ops-badge-neutral">${esc(mode)}</span>
+            <span class="ops-badge ${statusCls}">${esc(statusLabel)}</span>
+            ${softTag}
+          </div>
+          <span class="ops-badge ops-badge-aqua tabular">${esc(tr('settings.quota_buckets.cache_24h', '24h Cache', '24hキャッシュ'))}: ${esc(cachePct)}</span>
+        </div>
+        <div class="settings-sys-grid quota-bucket-metrics">
+          <div class="settings-sys-item">
+            <span class="settings-sys-label">${esc(tr('settings.quota_buckets.daily', 'Daily spend', '日次コスト'))}${b.soft_daily_limit ? ' · soft-fallback' : ''}</span>
+            <span class="settings-sys-val tabular">${esc(dailyText)}</span>
+          </div>
+          <div class="settings-sys-item">
+            <span class="settings-sys-label">${esc(tr('settings.quota_buckets.rolling_24h', 'Rolling 24h', '24時間移動枠'))}</span>
+            <span class="settings-sys-val tabular">${esc(rollText)}</span>
+          </div>
+          <div class="settings-sys-item">
+            <span class="settings-sys-label">${esc(tr('settings.quota_buckets.monthly', 'Monthly cycle', '月次サイクル'))}</span>
+            <span class="settings-sys-val tabular">${esc(monthText)}</span>
+          </div>
+          <div class="settings-sys-item">
+            <span class="settings-sys-label">${esc(tr('settings.quota_buckets.cache_hit', '24h cache hit', '24hキャッシュ率'))}</span>
+            <span class="settings-sys-val tabular">${esc(cachePct)}</span>
+          </div>
+        </div>
+        ${fbHTML}
+        ${reasonHTML}
+      </div>`;
+    }).filter(Boolean).join('');
+
+    return `<div class="setting-desc">${esc(groupTitle)}</div>
+      <div class="settings-group" id="settings-quota-buckets-group" data-settings-group="quota-buckets">
+        ${rowsHTML}
       </div>`;
   }
 
@@ -5698,6 +5835,7 @@
             <div class="setting-desc">${esc(tr('settings.retention.group_title', 'Retention & Auto-Cleanup', '保持期間と自動クリーンアップ'))}</div>
             <div class="settings-group">${retentionRowsHTML}</div>
             ${renderSettingsLearningGroup(s)}
+            ${renderSettingsQuotaBucketsGroup()}
             <div class="settings-group">
               <div class="settings-sys-grid">${sysGridHTML}</div>
               <div class="setting-row">

@@ -492,6 +492,9 @@
         (liveObj.turnSeq > 0 && (state.events || []).some((e) => e.kind === 'user_steer' && Number(e.turn_seq) === Number(liveObj.turnSeq)));
       if (hasPost && typeof AceLab.renderTimeline === 'function') {
         AceLab.renderTimeline();
+        if (typeof AceLab.renderInlineSwarmCard === 'function') {
+          AceLab.renderInlineSwarmCard();
+        }
       }
     };
 
@@ -1196,6 +1199,9 @@
           state.events.sort((a, b) => a.seq - b.seq);
         }
         AceLab.renderTimeline();
+        if (typeof AceLab.renderInlineSwarmCard === 'function') {
+          AceLab.renderInlineSwarmCard();
+        }
         if (typeof AceLab.patchLiveTurnNode === 'function') {
           AceLab.patchLiveTurnNode();
         }
@@ -1251,6 +1257,8 @@
       state.settingsPayload.system_info.effective_max_warm_workers = state.workersSummary.max_warm;
     }
     state.quota = Array.isArray(data.quota) ? data.quota : [];
+    state.quotaBuckets = Array.isArray(data.quota_buckets) ? data.quota_buckets : (state.quotaBuckets || []);
+    state.swarms = Array.isArray(data.swarms) ? data.swarms : (state.swarms || []);
     state.offloadLeases = Array.isArray(data.offload_leases) ? data.offload_leases : [];
     state.sessionsBuckets = data.sessions || { needs_attention: [], active_now: [], recent: [] };
     state.activeFlows = Array.isArray(data.active_flows) ? data.active_flows : [];
@@ -1369,8 +1377,12 @@
       }
     }
 
+    if (typeof AceLab.installInlineSwarmHooks === 'function') {
+      AceLab.installInlineSwarmHooks();
+    }
     AceLab.renderSidebar();
     AceLab.renderTopStatus();
+    updateNavIndicators();
 
     const visible = visibleSessionsFlat();
     const existingSelected = state.currentSessionId
@@ -1388,6 +1400,18 @@
       AceLab.renderChatView();
       if (needSessionSync && typeof AceLab.syncCurrentSessionState === 'function') {
         AceLab.syncCurrentSessionState(state.currentSessionId, needSessionSyncKind).catch(() => {});
+      }
+    }
+
+    if (typeof AceLab.renderInlineSwarmCard === 'function') {
+      AceLab.renderInlineSwarmCard();
+    }
+    if (state.view === 'swarm') {
+      if (typeof AceLab.renderSwarmView === 'function') {
+        AceLab.renderSwarmView();
+      }
+      if (typeof AceLab.loadSwarms === 'function') {
+        AceLab.loadSwarms().catch(() => {});
       }
     }
 
@@ -1469,6 +1493,19 @@
       if (p && p.status === 'pending') pendingCount++;
     }
 
+    let activeSwarms = 0;
+    if (typeof AceLab.activeSwarmCount === 'function') {
+      activeSwarms = Number(AceLab.activeSwarmCount()) || 0;
+    } else if (Array.isArray(state.swarms)) {
+      for (let i = 0; i < state.swarms.length; i++) {
+        const sw = state.swarms[i];
+        const st = sw && String(sw.status || '').trim().toLowerCase();
+        if (st === 'queued' || st === 'running' || st === 'adjudicating' || st === 'synthesizing') {
+          activeSwarms++;
+        }
+      }
+    }
+
     const tasksDot = el('rail-tasks-dot');
     if (tasksDot) tasksDot.hidden = incCount === 0;
     const tasksBadge = el('bnav-tasks-badge');
@@ -1477,12 +1514,16 @@
       tasksBadge.textContent = incCount > 9 ? '9+' : String(incCount);
     }
 
+    const swarmDot = el('rail-swarm-dot');
+    if (swarmDot) swarmDot.hidden = activeSwarms === 0;
+
     const knowledgeDot = el('rail-knowledge-dot');
     if (knowledgeDot) knowledgeDot.hidden = pendingCount === 0;
+    const moreCount = pendingCount + activeSwarms;
     const moreBadge = el('bnav-more-badge');
     if (moreBadge) {
-      moreBadge.hidden = pendingCount === 0;
-      moreBadge.textContent = pendingCount > 9 ? '9+' : String(pendingCount);
+      moreBadge.hidden = moreCount === 0;
+      moreBadge.textContent = moreCount > 9 ? '9+' : String(moreCount);
     }
   }
 
@@ -1806,6 +1847,12 @@
         ingestStreamDelta(frame);
         return;
       }
+      if (frame.type === 'swarm_member_delta') {
+        if (typeof AceLab.ingestSwarmMemberDelta === 'function') {
+          AceLab.ingestSwarmMemberDelta(frame);
+        }
+        return;
+      }
       if (frame.type === 'queue_updated' || frame.type === 'session_updated') {
         if (frame.type === 'session_updated') {
           clampStoppedTurnSeqForRewind(frame.session_id || '', frame.payload !== undefined ? frame.payload : frame.payload_json);
@@ -1821,6 +1868,18 @@
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
+        if (frame.seq === 0 && frame.kind === 'swarm_updated') {
+          if (typeof AceLab.handleSwarmUpdated === 'function') {
+            AceLab.handleSwarmUpdated(frame);
+          }
+          return;
+        }
+        if (frame.seq === 0 && frame.kind === 'swarm_entry') {
+          if (typeof AceLab.handleSwarmEntry === 'function') {
+            AceLab.handleSwarmEntry(frame);
+          }
+          return;
+        }
         if (frame.seq === 0 && frame.kind === 'workers_updated') {
           const rawPayload = frame.payload !== undefined ? frame.payload : frame.payload_json;
           const parsed = parseJSONPayload(rawPayload);
