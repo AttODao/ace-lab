@@ -170,7 +170,7 @@ func lintKnowledgeDirs(dcfg *config.DaemonConfig, configDir string, checkConfigD
 			return fmt.Errorf("check-config: stat knowledge_dir %s: %w", dcfg.KnowledgeDir, serr)
 		}
 	}
-	if checkConfigDir && configDir != "" && hasKnowledgeEntries(configDir) {
+	if checkConfigDir && configDir != "" && (hasKnowledgeEntries(configDir) || lintOpts.OwnerProfileFile != "") {
 		optsForDir := lintOpts
 		if dcfg.KnowledgeDir == "" || canonicalDirKey(configDir) != canonicalDirKey(dcfg.KnowledgeDir) {
 			optsForDir.VendorSkillsDir = ""

@@ -113,6 +113,7 @@ type LinterOptions struct {
 	StaleTerms           []string
 	GrandfatheredSkills  map[string]int // skillID -> baseline line count (0 net growth allowed)
 	VendorSkillsDir      string         // defaults to <knowledgeDir>/vendor-skills when empty
+	OwnerProfileFile     string         // optional plugin-provided fallback OWNER_PROFILE.md path linted when <dir>/OWNER_PROFILE.md does not exist
 	Clock                config.Clock   // optional clock for deterministic AppendFact commit timestamps
 	RequireCleanWorktree bool           // require clean git repo preflight before unattended fact commits
 }
@@ -135,6 +136,7 @@ func LinterOptionsFromConfig(cfg *config.DaemonConfig, baselines map[string]int)
 		StaleTerms:          append([]string(nil), cfg.StaleTerms...),
 		GrandfatheredSkills: gf,
 		VendorSkillsDir:     cfg.VendorSkillsDir,
+		OwnerProfileFile:    strings.TrimSpace(cfg.OwnerProfileFile),
 	}
 }
 
@@ -214,12 +216,43 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 
 func lintOwnerProfile(absDir string, opts LinterOptions, report *LintReport) (int, error) {
 	ownerPath := filepath.Join(absDir, "OWNER_PROFILE.md")
+	scanRoot := absDir
 	data, rerr := os.ReadFile(ownerPath)
 	if rerr != nil {
-		if errors.Is(rerr, os.ErrNotExist) {
+		if !errors.Is(rerr, os.ErrNotExist) {
+			return 0, fmt.Errorf("knowledge: read %s: %w", ownerPath, rerr)
+		}
+		// No <dir>/OWNER_PROFILE.md: fall back to the optional plugin-provided profile,
+		// linting it relative to its own directory so relative link/temp-path checks apply.
+		fallback := strings.TrimSpace(opts.OwnerProfileFile)
+		if fallback == "" {
 			return 0, nil
 		}
-		return 0, fmt.Errorf("knowledge: read %s: %w", ownerPath, rerr)
+		ownerPath = fallback
+		scanRoot = filepath.Dir(ownerPath)
+		linfo, lerr := os.Lstat(ownerPath)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("knowledge: lstat %s: %w", ownerPath, lerr)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			report.Errors = append(report.Errors, LintError{
+				Path:     ownerPath,
+				Rule:     "owner_profile_symlink",
+				Message:  "owner_profile_file must be a regular file, not a symlink",
+				Sentinel: ErrSymlinkRejected,
+			})
+			return 0, nil
+		}
+		data, rerr = os.ReadFile(ownerPath)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return 0, nil
+			}
+			return 0, fmt.Errorf("knowledge: read %s: %w", ownerPath, rerr)
+		}
 	}
 	content := string(data)
 	tokens := EstimateTokens(content)
@@ -231,7 +264,7 @@ func lintOwnerProfile(absDir string, opts LinterOptions, report *LintReport) (in
 			Sentinel: ErrKnowledgeBudgetExceeded,
 		})
 	}
-	scanLayerAContent(ownerPath, absDir, content, opts, report)
+	scanLayerAContent(ownerPath, scanRoot, content, opts, report)
 	return tokens, nil
 }
 
