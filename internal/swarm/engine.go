@@ -28,7 +28,7 @@ import (
 const (
 	defaultMemberTimeout   = 180 * time.Second
 	defaultAnchorTimeout   = 300 * time.Second
-	phase2MaxTimeout       = 60 * time.Second
+	defaultPhase2Timeout   = 120 * time.Second
 	memberDeltaThrottle    = 120 * time.Millisecond
 	defaultFallbackMaxLens = 2
 	maxMemberPreviewBytes  = 512
@@ -62,18 +62,24 @@ type Options struct {
 	Engines              config.EnginesConfig
 	Routing              config.RoutingConfig
 	Profiles             map[string]config.ModelBehaviorProfile
-	ResolveProjectPath   func(projectID string) string
-	BaseStaticPrefix     string
-	StaticPrefixBuilder  func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
-	RuntimeDir           string
-	SteerDir             string
-	ACECommand           string
-	IPCSock              string
-	IPCToken             string
-	SkillsAddDir         string
-	KnowledgeDir         string
-	VendorSkillsDir      string
-	Clock                config.Clock
+	// SettingsProvider returns the live user settings used to resolve feature-slot
+	// model overrides (review / swarm_lens). Nil disables feature-slot resolution.
+	SettingsProvider func() config.UserSettings
+	// ProfileProvider returns the live behavior profile map. When non-nil it takes
+	// precedence over Profiles for every read-only profile resolution.
+	ProfileProvider     func() map[string]config.ModelBehaviorProfile
+	ResolveProjectPath  func(projectID string) string
+	BaseStaticPrefix    string
+	StaticPrefixBuilder func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
+	RuntimeDir          string
+	SteerDir            string
+	ACECommand          string
+	IPCSock             string
+	IPCToken            string
+	SkillsAddDir        string
+	KnowledgeDir        string
+	VendorSkillsDir     string
+	Clock               config.Clock
 }
 
 // SwarmEngine orchestrates read-only multi-agent swarms over ACP and MCP with
@@ -91,6 +97,8 @@ type SwarmEngine struct {
 	engines              config.EnginesConfig
 	routing              config.RoutingConfig
 	profiles             map[string]config.ModelBehaviorProfile
+	settingsProvider     func() config.UserSettings
+	profileProvider      func() map[string]config.ModelBehaviorProfile
 	resolveProjectPath   func(projectID string) string
 	baseStaticPrefix     string
 	staticPrefixBuilder  func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string
@@ -234,6 +242,9 @@ func NewSwarmEngine(opts Options) *SwarmEngine {
 	if scfg.DefaultMaxToolSteps <= 0 {
 		scfg.DefaultMaxToolSteps = defCfg.DefaultMaxToolSteps
 	}
+	if scfg.Phase2TimeoutSec <= 0 {
+		scfg.Phase2TimeoutSec = defCfg.Phase2TimeoutSec
+	}
 	if scfg.DefaultMaxCostUSD <= 0 {
 		scfg.DefaultMaxCostUSD = defCfg.DefaultMaxCostUSD
 	}
@@ -264,6 +275,8 @@ func NewSwarmEngine(opts Options) *SwarmEngine {
 		engines:              opts.Engines,
 		routing:              opts.Routing,
 		profiles:             profiles,
+		settingsProvider:     opts.SettingsProvider,
+		profileProvider:      opts.ProfileProvider,
 		resolveProjectPath:   opts.ResolveProjectPath,
 		baseStaticPrefix:     opts.BaseStaticPrefix,
 		staticPrefixBuilder:  opts.StaticPrefixBuilder,
@@ -838,7 +851,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 	}
 
 	lensPlans := make([]resolvedMemberPlan, 0, len(rawLenses))
-	for _, spec := range rawLenses {
+	for i, spec := range rawLenses {
 		id := strings.TrimSpace(spec.ID)
 		if id != "" {
 			if seenIDs[id] {
@@ -852,7 +865,14 @@ func (e *SwarmEngine) resolveMemberPlans(
 		if strings.TrimSpace(spec.Title) == "" {
 			spec.Title = id
 		}
-		plan, err := e.resolveSingleMember(spec, RoleLens, kind, defaultMaxSteps)
+		// Only specs supplied by the caller count as explicit; preset-derived
+		// template specs remain eligible for feature-slot overrides.
+		var explicit specExplicit
+		if i < len(reqLenses) {
+			explicit.engine = strings.TrimSpace(reqLenses[i].Engine) != ""
+			explicit.model = strings.TrimSpace(reqLenses[i].Model) != ""
+		}
+		plan, err := e.resolveSingleMember(spec, RoleLens, kind, defaultMaxSteps, explicit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -865,8 +885,11 @@ func (e *SwarmEngine) resolveMemberPlans(
 		if hasPreset && presetCfg.Anchor != nil {
 			aSpec = templateToLensSpec(*presetCfg.Anchor)
 		}
+		var anchorExplicit specExplicit
 		if reqAnchor != nil {
 			aSpec = overlayLensSpec(aSpec, *reqAnchor)
+			anchorExplicit.engine = strings.TrimSpace(reqAnchor.Engine) != ""
+			anchorExplicit.model = strings.TrimSpace(reqAnchor.Model) != ""
 		}
 		id := strings.TrimSpace(aSpec.ID)
 		if id == "" {
@@ -882,7 +905,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 		if strings.TrimSpace(aSpec.Title) == "" {
 			aSpec.Title = "Anchor"
 		}
-		plan, err := e.resolveSingleMember(aSpec, RoleAnchor, kind, defaultMaxSteps)
+		plan, err := e.resolveSingleMember(aSpec, RoleAnchor, kind, defaultMaxSteps, anchorExplicit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -964,7 +987,19 @@ func (e *SwarmEngine) lookupRoleBinding(roleName, roleKind, kind string) (config
 	return config.RoleReviewer, config.RoleBinding{}, false
 }
 
-func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind string, defaultMaxSteps int) (resolvedMemberPlan, error) {
+// specExplicit records whether the caller supplied Engine/Model directly in the
+// request (StartRunRequest/AddMember) instead of inheriting preset template defaults.
+// Feature-slot overrides only apply when neither field was explicitly requested.
+type specExplicit struct {
+	engine bool
+	model  bool
+}
+
+func (s specExplicit) any() bool {
+	return s.engine || s.model
+}
+
+func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind string, defaultMaxSteps int, explicit specExplicit) (resolvedMemberPlan, error) {
 	roleID, rb, hasBinding := e.lookupRoleBinding(spec.Role, roleKind, kind)
 	if strings.TrimSpace(spec.Role) != "" && !hasBinding && strings.TrimSpace(spec.Engine) == "" && strings.TrimSpace(spec.Model) == "" {
 		return resolvedMemberPlan{}, fmt.Errorf("%w: unknown role %q", ErrSwarmInvalidSpec, spec.Role)
@@ -974,6 +1009,19 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 	modelID := firstNonEmptyStr(spec.Model, rb.Model)
 	profileID := firstNonEmptyStr(spec.BehaviorProfile, rb.BehaviorProfile)
 	effort := firstNonEmptyStr(spec.Effort, rb.DefaultEffort)
+
+	if !explicit.any() && e.settingsProvider != nil {
+		if slot := featureSlotForMember(roleKind, kind); slot != "" {
+			settings := e.settingsProvider()
+			bundle := e.featureBundle()
+			if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, slot); ok && overridden {
+				engineID = eff.Engine
+				modelID = eff.Model
+				profileID = eff.BehaviorProfile
+				effort = resolveSlotEffort(bundle, slot, effort, eff, settings)
+			}
+		}
+	}
 
 	if (engineID == "" || profileID == "") && modelID != "" {
 		for _, cat := range e.routing.Models {
@@ -1051,21 +1099,22 @@ func checkDisallowedModel(model string, disallowPatterns []string) error {
 func (e *SwarmEngine) resolveReadOnlyProfile(profileID, modelID string) (config.ModelBehaviorProfile, string, error) {
 	var prof config.ModelBehaviorProfile
 	resolvedID := strings.TrimSpace(profileID)
+	profiles := e.currentProfiles()
 	if resolvedID != "" {
-		p, ok := e.profiles[resolvedID]
+		p, ok := profiles[resolvedID]
 		if !ok {
 			return config.ModelBehaviorProfile{}, "", fmt.Errorf("%w: unknown behavior_profile %q", ErrSwarmInvalidSpec, resolvedID)
 		}
 		prof = cloneProfile(p)
 	} else {
-		ids := make([]string, 0, len(e.profiles))
-		for id := range e.profiles {
+		ids := make([]string, 0, len(profiles))
+		for id := range profiles {
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
 		var wildcardID string
 		for _, id := range ids {
-			p := e.profiles[id]
+			p := profiles[id]
 			specificMatch := false
 			wildcardMatch := false
 			for _, pat := range p.MatchPatterns {
@@ -1091,7 +1140,7 @@ func (e *SwarmEngine) resolveReadOnlyProfile(profileID, modelID string) (config.
 			}
 		}
 		if resolvedID == "" && wildcardID != "" {
-			prof = cloneProfile(e.profiles[wildcardID])
+			prof = cloneProfile(profiles[wildcardID])
 			resolvedID = wildcardID
 		}
 		if resolvedID == "" {
@@ -1109,6 +1158,76 @@ func (e *SwarmEngine) resolveReadOnlyProfile(profileID, modelID string) (config.
 	prof.EditStrategy.MaxSingleEditLines = 0
 	prof.EditStrategy.BlockShellFileMutation = true
 	return prof, resolvedID, nil
+}
+
+// currentProfiles returns the live behavior profile map, preferring ProfileProvider.
+func (e *SwarmEngine) currentProfiles() map[string]config.ModelBehaviorProfile {
+	if e.profileProvider != nil {
+		if live := e.profileProvider(); live != nil {
+			return live
+		}
+	}
+	return e.profiles
+}
+
+// featureBundle exposes the engine's live configuration as a config.Bundle so that
+// feature-slot resolution shares the daemon's single source of truth.
+func (e *SwarmEngine) featureBundle() *config.Bundle {
+	return &config.Bundle{
+		Daemon:   config.DaemonConfig{Swarm: e.swarmCfg},
+		Engines:  e.engines,
+		Routing:  e.routing,
+		Profiles: e.currentProfiles(),
+	}
+}
+
+// featureSlotForMember maps a swarm member to the feature slot that may override it.
+// Only review anchors and swarm lenses are user-configurable.
+func featureSlotForMember(roleKind, kind string) string {
+	switch roleKind {
+	case RoleAnchor:
+		if kind == "review" {
+			return config.FeatureSlotReview
+		}
+	case RoleLens:
+		return config.FeatureSlotSwarmLens
+	}
+	return ""
+}
+
+// resolveSlotEffort picks the effort for a feature-slot override: the explicit
+// override effort wins, then the preset effort when the target model supports it,
+// then the target model's catalog default effort.
+func resolveSlotEffort(bundle *config.Bundle, slot, presetEffort string, eff config.RoleBinding, settings config.UserSettings) string {
+	if ov, has := settings.FeatureModels[slot]; has {
+		if e := strings.TrimSpace(ov.Effort); e != "" && config.IsValidEffortLevel(e) {
+			return e
+		}
+	}
+	cat, hasCat := bundle.FindModelCatalogEntry(eff.Engine, eff.Model)
+	if preset := strings.TrimSpace(presetEffort); preset != "" && config.IsValidEffortLevel(preset) {
+		if !hasCat || len(cat.Efforts) == 0 || containsStringValue(cat.Efforts, preset) {
+			return preset
+		}
+	}
+	if hasCat {
+		if d := strings.TrimSpace(cat.DefaultEffort); d != "" && config.IsValidEffortLevel(d) {
+			return d
+		}
+	}
+	if effEffort := strings.TrimSpace(eff.DefaultEffort); effEffort != "" && config.IsValidEffortLevel(effEffort) {
+		return effEffort
+	}
+	return ""
+}
+
+func containsStringValue(vals []string, target string) bool {
+	for _, v := range vals {
+		if strings.TrimSpace(v) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *SwarmEngine) resolveFallbackReadOnlyProfile(fbEngine, fbModel string) (config.ModelBehaviorProfile, string, string, error) {
@@ -1423,9 +1542,15 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 		if !e.mcp.AdvanceTurn(anchorSID, 2) {
 			log.Printf("swarm: advance anchor mcp turn 2 failed: session %s not registered", anchorSID)
 		}
+		if !e.mcp.SetSessionToolStepLimit(anchorSID, 2) {
+			log.Printf("swarm: set anchor mcp tool step limit failed: session %s not registered", anchorSID)
+		}
 	}
 
-	p2Timeout := phase2MaxTimeout
+	p2Timeout := time.Duration(e.swarmCfg.Phase2TimeoutSec) * time.Second
+	if p2Timeout <= 0 {
+		p2Timeout = defaultPhase2Timeout
+	}
 	if dl, ok := ar.runCtx.Deadline(); ok {
 		if rem := dl.Sub(e.clock.Now()); rem > 0 && rem < p2Timeout {
 			p2Timeout = rem
@@ -1809,6 +1934,8 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	prof.EditStrategy.Mode = "read_only"
 	prof.EditStrategy.MaxSingleEditLines = 0
 	prof.EditStrategy.BlockShellFileMutation = true
+	// Swarm workers must route every tool call through MCP, never native engine tools.
+	prof.EnginePassthrough.DisableNativeTools = true
 	memberStaticPrefix := e.staticPrefixForMember(ar, am.plan.profileID, prof)
 
 	polCtx := policy.SessionContext{
@@ -1837,6 +1964,8 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 				SwarmIsolationMode:    ar.isolationMode,
 				SwarmBoardReadable:    anchorWarmPhase2,
 				EphemeralNoSessionRow: true,
+				EnforceMaxToolSteps:   am.plan.engineSpec.Kind != acp.OpenAIHTTPDriverKind,
+				MaxToolSteps:          am.plan.maxSteps,
 				OnBlobSpilled: func(sha string) error {
 					bctx, bcancel := context.WithTimeout(context.Background(), teardownDBTimeout)
 					defer bcancel()
@@ -2261,7 +2390,10 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	if tempSpec.ID == "" {
 		tempSpec.ID = "lens-pending"
 	}
-	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, ar.defaultMaxToolSteps)
+	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, ar.defaultMaxToolSteps, specExplicit{
+		engine: strings.TrimSpace(spec.Engine) != "",
+		model:  strings.TrimSpace(spec.Model) != "",
+	})
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
 	}
