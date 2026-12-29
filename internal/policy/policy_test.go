@@ -2140,3 +2140,258 @@ func TestTwoTierStrictReadOnlyShellHardening(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictReadOnlyAndMutationShellBypassHardening(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	wt := t.TempDir()
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:   dataDir,
+			Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir(cfgDir),
+		policy.WithHomeDir(homeDir),
+	)
+	projID := "demo"
+	actMutCtx := policy.SessionContext{
+		SessionID:              "s-act-mut",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		Mode:                   "act",
+		EditStrategyMode:       "fuzzy_4stage",
+		BlockShellFileMutation: true,
+	}
+	actFreeCtx := actMutCtx
+	actFreeCtx.BlockShellFileMutation = false
+
+	bothTierRejected := []string{
+		// Inline shell flag-bundle and positional-argument smuggling.
+		"bash -ce 'rm main.go'",
+		"bash -cx 'rm main.go'",
+		"sh -ec 'rm main.go'",
+		"dash -xc 'rm main.go'",
+		"zsh -ce 'rm main.go'",
+		"bash -co errexit 'rm main.go'",
+		"bash -c -e 'rm main.go'",
+		"bash -c -- 'rm main.go'",
+		"sh -c - 'rm main.go'",
+		"bash -ce",
+		"sh -c",
+		"sh -c 'curl $1 $2 http://example.com' _ -o main.go",
+		"bash -ce 'curl $1 $2 http://example.com' _ -o main.go",
+		"sh -c 'git status' _ extra",
+		"fish --command 'rm main.go'",
+		"fish --command='rm main.go'",
+		"fish -crm main.go",
+		// Git global and subcommand exec/config flags.
+		"git -c core.pager='rm main.go' log",
+		"git -ccore.pager='rm main.go' log",
+		"git -c core.fsmonitor='rm main.go' status",
+		"git -C . -c core.sshCommand='rm main.go' status",
+		"git --config-env core.pager=EVIL log",
+		"git --config-env=core.pager=EVIL status",
+		"git --exec-path /tmp/evil status",
+		"git --exec-path=/tmp/evil status",
+		"git --exec-path=/tmp/evil",
+		"git --upload-pack='sh -c id' status",
+		"git --upload-pack 'sh -c id' status",
+		"git fetch --upload-pack='rm main.go' origin",
+		"git diff --ext-diff",
+		"git show --ext-diff HEAD",
+		"git log --ext-diff",
+		"git diff --textconv",
+		"git show --textconv HEAD",
+		"git log --textconv",
+		"git grep --open-files-in-pager='sh -c id' foo",
+		"git grep --open-files-in-pager 'sh -c id' foo",
+		"git grep -O 'sh -c id' foo",
+		"git grep -nO'sh -c id' foo",
+		// rg / ripgrep / grep preprocessor execution flags.
+		"rg --pre sh foo internal/",
+		"rg --pre=sh foo internal/",
+		"rg foo --pre=sh internal/",
+		"ripgrep --pre sh foo internal/",
+		"ripgrep --pre=sh foo internal/",
+		"grep --pre sh foo internal/",
+		"grep --pre=sh foo internal/",
+		// time wrapper file-writing output flags.
+		"time -o main.go true",
+		"/usr/bin/time -o main.go true",
+		"time -omain.go true",
+		"time --output=main.go true",
+		"time --output main.go true",
+		"time -po main.go true",
+		"time -a -o main.go true",
+		"env time -o main.go true",
+		"xargs time -o main.go true",
+		// sed in-place remains rejected in both tiers.
+		"sed -i 's/a/b/' main.go",
+		"sed --in-place 's/a/b/' main.go",
+	}
+
+	readOnlyAllowed := []string{
+		"git status",
+		"git diff HEAD~1",
+		"git diff --no-ext-diff HEAD~1",
+		"git diff -c",
+		"git log -c -n 5",
+		"git grep -c foo",
+		"git grep -eFOO",
+		"rg foo internal/",
+		"rg -- --pre internal/",
+		"grep foo internal/policy/shell.go",
+		"sed -n '1,20p' main.go",
+		"sed 's/write/execute/g' main.go",
+		"sed -n '/warn/,/error/p' main.go",
+		"sed -E 's/[[:space:]]+/ /g' main.go",
+		"sed -n '1,20p;21q' main.go",
+		"sed 'y/ewW/abc/' main.go",
+		"sed -e '1,10p' -e '20,30p' -n main.go",
+		"time go version",
+		"/usr/bin/time -p go version",
+		`time -f "%e %o" go version`,
+		"time -f%o go version",
+		"bash -c 'git status'",
+		"bash -ce 'git status'",
+		"sh -ec 'git diff HEAD~1'",
+		"bash -e -c 'git status'",
+		"awk --version",
+		"gawk -V",
+	}
+
+	t.Run("block_mutation_tier", func(t *testing.T) {
+		for _, cmd := range bothTierRejected {
+			if err := broker.CheckShellCommand(actMutCtx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("blockMutation rejected cmd %q got err=%v, want ErrPolicyDenied", cmd, err)
+			}
+		}
+		for _, cmd := range readOnlyAllowed {
+			if err := broker.CheckShellCommand(actMutCtx, cmd); err != nil {
+				t.Fatalf("blockMutation allowed cmd %q unexpectedly denied: %v", cmd, err)
+			}
+		}
+		// Unrestricted act mode still peels time -o to inspect wrapped privileged commands.
+		if err := broker.CheckShellCommand(actFreeCtx, "time -o timing.log sudo id"); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("unrestricted time -o sudo got err=%v, want ErrPolicyDenied", err)
+		}
+		if err := broker.CheckShellCommand(actFreeCtx, "time -o timing.log go version"); err != nil {
+			t.Fatalf("unrestricted time -o go version unexpectedly denied: %v", err)
+		}
+	})
+
+	strictOnlyRejected := []string{
+		"bash -ce 'git commit -m x'",
+		"sh -xc 'curl -o main.go https://example.com'",
+		// awk family blocked as script interpreters in strictReadOnly.
+		`awk 'BEGIN{print "x" > "main.go"}'`,
+		`awk 'BEGIN{system("rm main.go")}'`,
+		"awk '{print}' main.go",
+		"gawk '{print}' main.go",
+		"mawk '{print}' main.go",
+		"nawk '{print}' main.go",
+		// sed write/execute script commands and external script files.
+		"sed '1e rm main.go' main.go",
+		"sed 'e id' main.go",
+		"sed 'w out.txt' main.go",
+		"sed '1,5W out.txt' main.go",
+		"sed 's/foo/bar/e' main.go",
+		"sed 's/foo/bar/ge' main.go",
+		"sed 's/foo/bar/w out.txt' main.go",
+		"sed 's|foo|bar|gw out.txt' main.go",
+		"sed -n -e '1p' -e '2w out.txt' main.go",
+		"sed -ne'1e rm main.go' main.go",
+		"sed --expression='1,3{p;w out.txt}' main.go",
+		"sed --expression '1e id' main.go",
+		"sed '/foo/!w out.txt' main.go",
+		"sed -f script.sed main.go",
+		"sed --file=script.sed main.go",
+		"sed --file script.sed main.go",
+		"sed -nf script.sed main.go",
+		"sed -- '1e rm main.go' main.go",
+		// parallel, watch, and archive mutators.
+		"parallel echo ::: a b",
+		"watch ls",
+		"tar -xf archive.tar",
+		"tar -cf out.tar .",
+		"zip out.zip main.go",
+		"unzip archive.zip",
+		"gzip main.go",
+		"gunzip main.go.gz",
+		"bzip2 main.go",
+		"xz main.go",
+		"zstd main.go",
+		"7z x archive.7z",
+		"cpio -idv",
+		"xargs --replace tar -xf archive.tar",
+	}
+
+	strictModes := []struct {
+		name    string
+		sctx    policy.SessionContext
+		wantErr error
+	}{
+		{
+			name: "ask_plan",
+			sctx: policy.SessionContext{
+				SessionID:        "s-ask",
+				PrimaryProjectID: &projID,
+				WorktreePath:     wt,
+				Mode:             "ask_plan",
+				EditStrategyMode: "fuzzy_4stage",
+			},
+			wantErr: policy.ErrReadOnlyMode,
+		},
+		{
+			name: "read_only_strategy",
+			sctx: policy.SessionContext{
+				SessionID:        "s-ro",
+				PrimaryProjectID: &projID,
+				WorktreePath:     wt,
+				Mode:             "act",
+				EditStrategyMode: "read_only",
+			},
+			wantErr: policy.ErrReadOnlyMode,
+		},
+		{
+			name: "three_strike_lock",
+			sctx: policy.SessionContext{
+				SessionID:               "s-3strike",
+				PrimaryProjectID:        &projID,
+				WorktreePath:            wt,
+				Mode:                    "act",
+				EditStrategyMode:        "fuzzy_4stage",
+				ConsecutiveGateFailures: 3,
+			},
+			wantErr: policy.ErrEditHardLocked,
+		},
+		{
+			name: "replan_required",
+			sctx: policy.SessionContext{
+				SessionID:        "s-replan",
+				PrimaryProjectID: &projID,
+				WorktreePath:     wt,
+				Mode:             "act",
+				EditStrategyMode: "fuzzy_4stage",
+				ReplanRequired:   true,
+			},
+			wantErr: policy.ErrReplanRequired,
+		},
+	}
+
+	allStrictRejected := append(append([]string(nil), bothTierRejected...), strictOnlyRejected...)
+	for _, sm := range strictModes {
+		t.Run("strict_"+sm.name, func(t *testing.T) {
+			for _, cmd := range allStrictRejected {
+				err := broker.CheckShellCommand(sm.sctx, cmd)
+				if !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, sm.wantErr) {
+					t.Fatalf("mode=%s rejected cmd %q got err=%v, want ErrPolicyDenied + %v", sm.name, cmd, err, sm.wantErr)
+				}
+			}
+			for _, cmd := range readOnlyAllowed {
+				if err := broker.CheckShellCommand(sm.sctx, cmd); err != nil {
+					t.Fatalf("mode=%s allowed cmd %q unexpectedly denied: %v", sm.name, cmd, err)
+				}
+			}
+		})
+	}
+}

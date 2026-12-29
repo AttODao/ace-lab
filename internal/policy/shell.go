@@ -177,10 +177,14 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 		return nil
 	}
 
+	var mutReason string
 	var err error
-	idx, err = peelShellWrappers(seg, idx)
+	idx, mutReason, err = peelShellWrappers(seg, idx, blockMutation)
 	if err != nil {
 		return err
+	}
+	if mutReason != "" {
+		return b.wrapMutationErr(sessionCtx, mutReason)
 	}
 	if idx >= len(seg) {
 		return nil
@@ -202,9 +206,9 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 		return fmt.Errorf("%w: command %q forbidden", ErrPolicyDenied, bin)
 	}
 
-	// Recursively inspect inline shells (sh -c "..." and attached sh -c"...").
+	// Recursively inspect inline shells (sh -c "...", bash -ce "...", etc.).
 	if shellInterpreters[bin] {
-		if handled, rerr := b.checkInlineShellRecursion(sessionCtx, bin, sargs, depth); handled {
+		if handled, rerr := b.checkInlineShellRecursion(sessionCtx, bin, sargs, blockMutation, strictReadOnly, depth); handled {
 			return rerr
 		}
 		if strictReadOnly {
@@ -233,38 +237,98 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 	return nil
 }
 
-func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string, sargs []shellArg, depth int) (bool, error) {
+func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string, sargs []shellArg, blockMutation, strictReadOnly bool, depth int) (bool, error) {
+	sawC := false
+	scriptIdx := -1
 	for i := 0; i < len(sargs); i++ {
 		a := sargs[i].value
 		if a == "--" || a == "-" {
+			if sawC {
+				scriptIdx = i + 1
+				break
+			}
 			return false, nil
 		}
-		if a == "-o" || a == "+o" {
+		if a == "-o" || a == "+o" || a == "-O" || a == "+O" {
 			i++
 			continue
 		}
 		if a == "--rcfile" || strings.HasPrefix(a, "--rcfile=") || a == "--init-file" || strings.HasPrefix(a, "--init-file=") {
-			return false, nil
+			if strictReadOnly {
+				return false, nil
+			}
+			if sawC {
+				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("inline %s -c with %q forbidden", bin, a))
+			}
+			if a == "--rcfile" || a == "--init-file" {
+				i++
+			}
+			continue
+		}
+		if bin == "fish" && (a == "--command" || strings.HasPrefix(a, "--command=")) {
+			if sargs[i].hasExp {
+				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell expansion in inline %s --command forbidden", bin))
+			}
+			if rest, ok := strings.CutPrefix(a, "--command="); ok {
+				if blockMutation && i+1 < len(sargs) {
+					return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("trailing positional arguments after %s --command script forbidden", bin))
+				}
+				return true, b.checkShellCommandDepth(sessionCtx, rest, depth+1)
+			}
+			if i+1 >= len(sargs) {
+				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("missing command script after %s --command", bin))
+			}
+			if sargs[i+1].hasExp {
+				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell expansion in inline %s --command forbidden", bin))
+			}
+			if blockMutation && i+2 < len(sargs) {
+				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("trailing positional arguments after %s --command script forbidden", bin))
+			}
+			return true, b.checkShellCommandDepth(sessionCtx, sargs[i+1].value, depth+1)
 		}
 		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+") {
+			if sawC {
+				scriptIdx = i
+				break
+			}
 			return false, nil
 		}
-		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
-			if cPos := strings.IndexByte(a, 'c'); strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && cPos >= 1 && cPos+1 < len(a) {
-				if sargs[i].hasExp {
-					return true, fmt.Errorf("%w: shell expansion in inline %s -c command forbidden", ErrPolicyDenied, bin)
-				}
-				return true, b.checkShellCommandDepth(sessionCtx, a[cPos+1:], depth+1)
+		if sargs[i].hasExp {
+			return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell expansion in %s option %q forbidden", bin, a))
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c') {
+			if bin == "fish" && len(a) > 2 {
+				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("bundled inline %s -c flag %q forbidden", bin, a))
 			}
-			if i+1 < len(sargs) {
-				if sargs[i+1].hasExp {
-					return true, fmt.Errorf("%w: shell expansion in inline %s -c command forbidden", ErrPolicyDenied, bin)
+			// POSIX short-flag bundles containing -c (e.g. -c, -ce, -xc) only contain ASCII letter flags;
+			// the script is always the next operand, never an inline attached suffix.
+			for k := 1; k < len(a); k++ {
+				ch := a[k]
+				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+					return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("malformed inline %s -c flag %q forbidden", bin, a))
 				}
-				return true, b.checkShellCommandDepth(sessionCtx, sargs[i+1].value, depth+1)
 			}
+			sawC = true
+			i += strings.Count(a[1:], "o") + strings.Count(a[1:], "O")
+			continue
+		}
+		if (strings.HasPrefix(a, "-") || strings.HasPrefix(a, "+")) && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			i += strings.Count(a[1:], "o") + strings.Count(a[1:], "O")
 		}
 	}
-	return false, nil
+	if !sawC {
+		return false, nil
+	}
+	if scriptIdx < 0 || scriptIdx >= len(sargs) {
+		return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("missing command script after %s -c", bin))
+	}
+	if sargs[scriptIdx].hasExp {
+		return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell expansion in inline %s -c command forbidden", bin))
+	}
+	if blockMutation && scriptIdx+1 < len(sargs) {
+		return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("trailing positional arguments after %s -c script forbidden", bin))
+	}
+	return true, b.checkShellCommandDepth(sessionCtx, sargs[scriptIdx].value, depth+1)
 }
 
 func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, args []string) error {
@@ -290,6 +354,15 @@ func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, a
 				return b.wrapMutationErr(sessionCtx, "awk -i inplace forbidden")
 			}
 		}
+	case "rg", "ripgrep", "grep":
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			if a == "--pre" || strings.HasPrefix(a, "--pre=") {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("%s flag %q forbidden", bin, a))
+			}
+		}
 	case "find":
 		for _, a := range args {
 			flag, _, _ := strings.Cut(a, "=")
@@ -309,12 +382,27 @@ func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, a
 	return nil
 }
 
+var strictReadOnlyBlockedBins = map[string]bool{
+	"parallel": true,
+	"watch":    true,
+	"tar":      true,
+	"zip":      true,
+	"unzip":    true,
+	"gzip":     true,
+	"gunzip":   true,
+	"bzip2":    true,
+	"xz":       true,
+	"zstd":     true,
+	"7z":       true,
+	"cpio":     true,
+}
+
 func isStrictReadOnlyBlockedInterpreter(bin string) bool {
 	if strings.HasPrefix(bin, "python") {
 		return true
 	}
 	switch bin {
-	case "node", "nodejs", "deno", "bun", "ruby", "php", "lua", "perl":
+	case "node", "nodejs", "deno", "bun", "ruby", "php", "lua", "perl", "awk", "gawk", "mawk", "nawk":
 		return true
 	}
 	return false
@@ -327,13 +415,168 @@ func (b *Broker) checkStrictReadOnlyTool(sessionCtx SessionContext, bin string, 
 		}
 		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("script interpreter %q forbidden in read-only mode", bin))
 	}
+	if strictReadOnlyBlockedBins[bin] {
+		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("command %q forbidden in read-only mode", bin))
+	}
 	switch bin {
+	case "sed":
+		return b.checkStrictReadOnlySed(sessionCtx, args)
 	case "curl":
 		return b.checkStrictReadOnlyCurl(sessionCtx, args)
 	case "wget":
 		return b.checkStrictReadOnlyWget(sessionCtx, args)
 	}
 	return nil
+}
+
+func (b *Broker) checkStrictReadOnlySed(sessionCtx SessionContext, args []string) error {
+	var scripts []string
+	var firstPositional string
+	hasPositional := false
+	afterDoubleDash := false
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				switch {
+				case a == "--file" || strings.HasPrefix(a, "--file="):
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("sed flag %q forbidden in read-only mode", a))
+				case a == "--expression":
+					if i+1 >= len(args) {
+						return b.wrapMutationErr(sessionCtx, "sed missing script after --expression in read-only mode")
+					}
+					scripts = append(scripts, args[i+1])
+					i++
+				case strings.HasPrefix(a, "--expression="):
+					scripts = append(scripts, strings.TrimPrefix(a, "--expression="))
+				case a == "--line-length":
+					if i+1 < len(args) {
+						i++
+					}
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'f':
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("sed flag %q forbidden in read-only mode", a))
+				case 'e':
+					if k+1 < len(a) {
+						scripts = append(scripts, a[k+1:])
+					} else {
+						if i+1 >= len(args) {
+							return b.wrapMutationErr(sessionCtx, fmt.Sprintf("sed missing script after %s in read-only mode", a))
+						}
+						scripts = append(scripts, args[i+1])
+						i++
+					}
+					k = len(a)
+				case 'l':
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					k = len(a)
+				}
+			}
+			continue
+		}
+		if !hasPositional {
+			firstPositional = a
+			hasPositional = true
+		}
+	}
+	if len(scripts) == 0 && hasPositional {
+		scripts = append(scripts, firstPositional)
+	}
+	for _, script := range scripts {
+		if sedScriptHasForbiddenCommand(script) {
+			return b.wrapMutationErr(sessionCtx, "sed write/execute script command forbidden in read-only mode")
+		}
+	}
+	return nil
+}
+
+func sedScriptHasForbiddenCommand(s string) bool {
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ';' || s[i] == '}') {
+			i++
+		}
+		if i >= len(s) {
+			return false
+		}
+		if s[i] == '#' {
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		next, ok := skipSedAddresses(s, i)
+		if !ok {
+			return true
+		}
+		i = next
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '!') {
+			i++
+		}
+		if i >= len(s) {
+			return false
+		}
+		switch s[i] {
+		case '{', '}', ';', '\n':
+			i++
+		case 'e', 'w', 'W':
+			return true
+		case 's':
+			next, ok := skipSedSubstitute(s, i)
+			if !ok {
+				return true
+			}
+			i = next
+		case 'y':
+			next, ok := skipSedTransliterate(s, i)
+			if !ok {
+				return true
+			}
+			i = next
+		case 'p', 'P', 'd', 'D', 'n', 'N', 'h', 'H', 'g', 'G', 'x', '=', 'z', 'F':
+			i++
+		case 'q', 'Q', 'l':
+			i++
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		case ':', 'b', 't', 'T', 'v':
+			i++
+			for i < len(s) && s[i] != ';' && s[i] != '\n' && s[i] != '}' {
+				i++
+			}
+		case 'a', 'i', 'c':
+			i++
+			for i < len(s) {
+				if s[i] == '\\' && i+1 < len(s) {
+					i += 2
+					continue
+				}
+				if s[i] == '\n' {
+					i++
+					break
+				}
+				i++
+			}
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broker) checkStrictReadOnlyCurl(sessionCtx SessionContext, args []string) error {
@@ -506,6 +749,173 @@ func (b *Broker) checkStrictReadOnlyWget(sessionCtx SessionContext, args []strin
 	return nil
 }
 
+func skipSedAddresses(s string, i int) (int, bool) {
+	for addr := 0; addr < 2; addr++ {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return i, true
+		}
+		matched := false
+		switch {
+		case s[i] >= '0' && s[i] <= '9':
+			matched = true
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			if i < len(s) && s[i] == '~' {
+				i++
+				for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+					i++
+				}
+			}
+		case s[i] == '$':
+			matched = true
+			i++
+		case addr == 1 && (s[i] == '+' || s[i] == '~'):
+			matched = true
+			i++
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		case s[i] == '/':
+			matched = true
+			next, ok := skipSedDelimited(s, i+1, '/', true)
+			if !ok {
+				return i, false
+			}
+			i = next
+			for i < len(s) && (s[i] == 'I' || s[i] == 'M') {
+				i++
+			}
+		case s[i] == '\\':
+			if i+1 >= len(s) || s[i+1] == '\n' {
+				return i, false
+			}
+			matched = true
+			delim := s[i+1]
+			next, ok := skipSedDelimited(s, i+2, delim, true)
+			if !ok {
+				return i, false
+			}
+			i = next
+			for i < len(s) && (s[i] == 'I' || s[i] == 'M') {
+				i++
+			}
+		}
+		if !matched {
+			break
+		}
+		if addr == 0 {
+			for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+				i++
+			}
+			if i < len(s) && s[i] == ',' {
+				i++
+				continue
+			}
+			break
+		}
+	}
+	return i, true
+}
+
+func skipSedDelimited(s string, i int, delim byte, regexMode bool) (int, bool) {
+	inClass := false
+	classStart := 0
+	for i < len(s) {
+		c := s[i]
+		if inClass {
+			if c == '[' && i+1 < len(s) && (s[i+1] == ':' || s[i+1] == '.' || s[i+1] == '=') {
+				tag := s[i+1]
+				i += 2
+				for i+1 < len(s) && !(s[i] == tag && s[i+1] == ']') {
+					i++
+				}
+				if i+1 < len(s) {
+					i += 2
+					continue
+				}
+				return i, false
+			}
+			if c == ']' && (i > classStart && !(i == classStart+1 && s[classStart] == '^')) {
+				inClass = false
+			}
+			i++
+			continue
+		}
+		if c == '\\' {
+			if i+1 >= len(s) {
+				return i, false
+			}
+			i += 2
+			continue
+		}
+		if c == delim {
+			return i + 1, true
+		}
+		if c == '\n' {
+			return i, false
+		}
+		if regexMode && c == '[' {
+			inClass = true
+			classStart = i + 1
+		}
+		i++
+	}
+	return i, false
+}
+
+func skipSedSubstitute(s string, i int) (int, bool) {
+	if i+1 >= len(s) {
+		return i, false
+	}
+	delim := s[i+1]
+	if delim == '\n' || delim == '\\' {
+		return i, false
+	}
+	next, ok := skipSedDelimited(s, i+2, delim, true)
+	if !ok {
+		return i, false
+	}
+	next, ok = skipSedDelimited(s, next, delim, false)
+	if !ok {
+		return i, false
+	}
+	i = next
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case c == ';' || c == '\n' || c == '}' || c == '#':
+			return i, true
+		case c == 'e' || c == 'w' || c == 'W':
+			return i, false
+		case c == 'g' || c == 'p' || c == 'i' || c == 'I' || c == 'm' || c == 'M' ||
+			c == ' ' || c == '\t' || (c >= '0' && c <= '9'):
+			i++
+		default:
+			return i, false
+		}
+	}
+	return i, true
+}
+
+func skipSedTransliterate(s string, i int) (int, bool) {
+	if i+1 >= len(s) {
+		return i, false
+	}
+	delim := s[i+1]
+	if delim == '\n' || delim == '\\' {
+		return i, false
+	}
+	next, ok := skipSedDelimited(s, i+2, delim, false)
+	if !ok {
+		return i, false
+	}
+	return skipSedDelimited(s, next, delim, false)
+}
+
 func extractGitSubcommand(args []string) (string, int) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -606,14 +1016,43 @@ var (
 	}
 )
 
+func isGitDeniedExecFlag(a string) bool {
+	return a == "--config-env" || strings.HasPrefix(a, "--config-env=") ||
+		a == "--exec-path" || strings.HasPrefix(a, "--exec-path=") ||
+		a == "--upload-pack" || strings.HasPrefix(a, "--upload-pack=") ||
+		a == "--ext-diff" ||
+		a == "--textconv" ||
+		a == "--open-files-in-pager" || strings.HasPrefix(a, "--open-files-in-pager=")
+}
+
+func isGitDeniedGlobalFlag(a string) bool {
+	if a == "-c" || strings.HasPrefix(a, "-c") {
+		return true
+	}
+	return isGitDeniedExecFlag(a)
+}
+
+func isGitDeniedSubcmdFlag(sub, a string) bool {
+	if isGitDeniedExecFlag(a) {
+		return true
+	}
+	if sub == "grep" && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+		for k := 1; k < len(a); k++ {
+			switch a[k] {
+			case 'O':
+				return true
+			case 'e', 'f', 'm', 'A', 'B', 'C':
+				return false
+			}
+		}
+	}
+	return false
+}
+
 func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, blockMutation, strictReadOnly bool) error {
 	sub, subIdx := extractGitSubcommand(args)
-	if sub == "" {
-		return nil
-	}
-	rest := args[subIdx+1:]
 	if sub == "push" {
-		for _, a := range rest {
+		for _, a := range args[subIdx+1:] {
 			if isGitForcePushFlag(a) {
 				return fmt.Errorf("%w: git push --force/-f forbidden", ErrPolicyDenied)
 			}
@@ -621,6 +1060,31 @@ func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, block
 	}
 	if !blockMutation {
 		return nil
+	}
+	globalEnd := subIdx
+	if globalEnd < 0 {
+		globalEnd = len(args)
+	}
+	for i := 0; i < globalEnd; i++ {
+		a := args[i]
+		if isGitDeniedGlobalFlag(a) {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git global flag %q forbidden when mutation blocked", a))
+		}
+		if a == "-C" || a == "--git-dir" || a == "--work-tree" || a == "--namespace" || a == "--super-prefix" {
+			i++
+		}
+	}
+	if sub == "" {
+		return nil
+	}
+	rest := args[subIdx+1:]
+	for _, a := range rest {
+		if a == "--" {
+			break
+		}
+		if isGitDeniedSubcmdFlag(sub, a) {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s flag %q forbidden when mutation blocked", sub, a))
+		}
 	}
 	switch sub {
 	case "apply", "rm", "mv", "clean", "am", "cherry-pick",
@@ -1387,10 +1851,14 @@ func checkReadOnlyMacroSegment(seg []ShellToken) error {
 	if idx >= len(seg) {
 		return nil
 	}
+	var mutReason string
 	var err error
-	idx, err = peelShellWrappers(seg, idx)
+	idx, mutReason, err = peelShellWrappers(seg, idx, true)
 	if err != nil {
 		return err
+	}
+	if mutReason != "" {
+		return fmt.Errorf("%w: %w: %s", ErrPolicyDenied, ErrMacroMutatingInReadOnlyMode, mutReason)
 	}
 	if idx >= len(seg) {
 		return nil

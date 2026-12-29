@@ -68,13 +68,14 @@ var wrapperOptionSpecs = map[string]wrapperSpec{
 	},
 }
 
-// peelShellWrappers advances idx past leading command wrappers (env, xargs, timeout, nice, etc.)
-// and rejects any shell expansion in command/wrapper position.
-func peelShellWrappers(seg []ShellToken, idx int) (int, error) {
+// peelShellWrappers advances idx past leading command wrappers (env, xargs, timeout, nice, etc.),
+// rejects any shell expansion in command/wrapper position, and reports mutating wrapper flags
+// (such as time -o/--output) when blockMutation is true.
+func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool) (int, string, error) {
 	for idx < len(seg) {
 		end, hasExp := nextJoinedSpan(seg, idx)
 		if hasExp {
-			return idx, fmt.Errorf("%w: shell expansion in command position forbidden", ErrPolicyDenied)
+			return idx, "", fmt.Errorf("%w: shell expansion in command position forbidden", ErrPolicyDenied)
 		}
 		bin := filepath.Base(seg[idx].Value)
 		if !shellWrappers[bin] {
@@ -86,7 +87,7 @@ func peelShellWrappers(seg []ShellToken, idx int) (int, error) {
 		for idx < len(seg) {
 			aend, ahasExp := nextJoinedSpan(seg, idx)
 			if ahasExp {
-				return idx, fmt.Errorf("%w: shell expansion in wrapper command position forbidden", ErrPolicyDenied)
+				return idx, "", fmt.Errorf("%w: shell expansion in wrapper command position forbidden", ErrPolicyDenied)
 			}
 			cur := seg[idx].Value
 			if isEnvAssignment(cur) {
@@ -98,7 +99,10 @@ func peelShellWrappers(seg []ShellToken, idx int) (int, error) {
 				break
 			}
 			if bin == "env" && hasEnvSplitStringFlag(cur) {
-				return idx, fmt.Errorf("%w: env split-string flag %q forbidden", ErrPolicyDenied, cur)
+				return idx, "", fmt.Errorf("%w: env split-string flag %q forbidden", ErrPolicyDenied, cur)
+			}
+			if blockMutation && bin == "time" && hasTimeOutputFlag(cur) {
+				return idx, fmt.Sprintf("time output flag %q forbidden", cur), nil
 			}
 			if strings.HasPrefix(cur, "-") {
 				idx = aend
@@ -135,7 +139,24 @@ func peelShellWrappers(seg []ShellToken, idx int) (int, error) {
 			break
 		}
 	}
-	return idx, nil
+	return idx, "", nil
+}
+
+func hasTimeOutputFlag(cur string) bool {
+	if cur == "--output" || strings.HasPrefix(cur, "--output=") {
+		return true
+	}
+	if strings.HasPrefix(cur, "-") && !strings.HasPrefix(cur, "--") && len(cur) > 1 {
+		for i := 1; i < len(cur); i++ {
+			switch cur[i] {
+			case 'o':
+				return true
+			case 'f':
+				return false
+			}
+		}
+	}
+	return false
 }
 
 func hasEnvSplitStringFlag(cur string) bool {
@@ -180,7 +201,7 @@ func parseLongWrapperFlag(cur string, longValFlags []string) (matched, consumesN
 }
 
 func isShellInspectedCmd(bin string) bool {
-	if alwaysBannedPrivBins[bin] || shellMutationBins[bin] || shellWrappers[bin] || shellInterpreters[bin] {
+	if alwaysBannedPrivBins[bin] || shellMutationBins[bin] || shellWrappers[bin] || shellInterpreters[bin] || strictReadOnlyBlockedBins[bin] {
 		return true
 	}
 	if strings.HasPrefix(bin, "mkfs") || strings.HasPrefix(bin, "python") {
@@ -188,7 +209,8 @@ func isShellInspectedCmd(bin string) bool {
 	}
 	switch bin {
 	case "git", "sed", "perl", "awk", "gawk", "mawk", "nawk", "find",
-		"node", "deno", "bun", "ruby", "php", "lua":
+		"node", "nodejs", "deno", "bun", "ruby", "php", "lua",
+		"rg", "ripgrep", "grep", "curl", "wget":
 		return true
 	}
 	return false
