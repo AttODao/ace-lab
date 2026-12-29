@@ -16356,7 +16356,7 @@ func TestServerBootstrapOpsGCAndFlowModelRouting(t *testing.T) {
 	if err := json.Unmarshal(raw, &bootResp); err != nil {
 		t.Fatalf("decode /api/v1/bootstrap: %v", err)
 	}
-	if bootResp.QuotaBuckets == nil || len(bootResp.QuotaBuckets) < 2 {
+	if len(bootResp.QuotaBuckets) < 2 {
 		t.Fatalf("bootstrap quota_buckets = %+v, want non-nil slice with >= 2 buckets", bootResp.QuotaBuckets)
 	}
 	foundPrimary := false
@@ -16387,7 +16387,7 @@ func TestServerBootstrapOpsGCAndFlowModelRouting(t *testing.T) {
 	if err := json.Unmarshal(raw, &opsResp); err != nil {
 		t.Fatalf("decode /api/v1/ops: %v", err)
 	}
-	if opsResp.QuotaBuckets == nil || len(opsResp.QuotaBuckets) < 2 {
+	if len(opsResp.QuotaBuckets) < 2 {
 		t.Fatalf("ops quota_buckets = %+v, want non-nil slice with >= 2 buckets", opsResp.QuotaBuckets)
 	}
 	opsFoundPrimary := false
