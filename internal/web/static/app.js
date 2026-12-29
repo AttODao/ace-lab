@@ -685,7 +685,10 @@
     });
     window.addEventListener('beforeunload', () => {
       if (typeof AceLab.syncActiveComposerToState === 'function') {
-        AceLab.syncActiveComposerToState();
+        AceLab.syncActiveComposerToState({ immediate: true });
+      }
+      if (typeof AceLab.flushPendingDraftSync === 'function') {
+        AceLab.flushPendingDraftSync(true);
       }
     });
   }
@@ -847,6 +850,12 @@
     } catch (err) {
       if (err && err.status === 401) {
         state.authRequired = true;
+        try {
+          const authSt = await apiFetch('/api/v1/auth/status');
+          state.passkeyAvailable = Boolean(authSt && authSt.passkey_available);
+        } catch (_aerr) {
+          state.passkeyAvailable = false;
+        }
         AceLab.openModal('auth').catch((merr) => showToast(merr.message, true));
         return;
       }

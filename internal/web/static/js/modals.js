@@ -1697,14 +1697,30 @@
   });
 
   AceLab.registerModal('auth', {
-    render: () => `<div class="modal-title" id="modal-title-heading"><span>Sign In Required</span></div>
-      <div class="row-sub">Enter the ace-lab access token to start an authenticated browser session.</div>
-      <input type="password" class="modal-input" id="auth-token-in" placeholder="Access token…" aria-label="Access token" autocomplete="current-password" />
+    render: () => {
+      const webAuthnOK = typeof AceLab.isWebAuthnSupported === 'function' && AceLab.isWebAuthnSupported();
+      const showPasskey = Boolean(state.passkeyAvailable && webAuthnOK);
+      const passkeyBlock = showPasskey
+        ? `<div class="auth-passkey-block">
+            <button type="button" class="btn primary auth-passkey-btn" id="auth-passkey-btn" data-action="signin-passkey">
+              ${ico('key', 15)}<span>${esc(tr('auth.passkey_signin', 'Sign in with Passkey'))}</span>
+            </button>
+            <div class="auth-divider"><span>${esc(tr('auth.or_token', 'or use access token'))}</span></div>
+          </div>`
+        : '';
+      return `<div class="modal-title" id="modal-title-heading"><span class="auth-brand-row"><span class="brand-logo">${ico('ace-logo', 20)}</span><span>${esc(tr('auth.title', 'Sign In Required'))}</span></span></div>
+      <div class="row-sub">${esc(tr('auth.desc', 'Sign in to Ace Lab with a registered passkey or access token.'))}</div>
+      ${passkeyBlock}
+      <input type="password" class="modal-input" id="auth-token-in" placeholder="${esc(tr('auth.token_placeholder', 'Access token…'))}" aria-label="Access token" autocomplete="current-password" />
       <div class="row-sub modal-error" id="auth-error" role="alert"></div>
-      <div class="btn-row modal-foot"><button type="button" class="btn primary" id="auth-submit-btn" data-action="submit-auth-token">Sign in</button></div>`,
+      <div class="btn-row modal-foot"><button type="button" class="btn ${showPasskey ? 'ghost' : 'primary'}" id="auth-submit-btn" data-action="submit-auth-token">${esc(tr('auth.signin', 'Sign in'))}</button></div>`;
+    },
     onOpen: (box) => {
+      const pkBtn = typeof box.querySelector === 'function' ? box.querySelector('#auth-passkey-btn') : null;
       const inp = typeof box.querySelector === 'function' ? box.querySelector('#auth-token-in') : null;
-      if (inp && typeof inp.focus === 'function') {
+      if (pkBtn && typeof pkBtn.focus === 'function') {
+        pkBtn.focus();
+      } else if (inp && typeof inp.focus === 'function') {
         inp.focus();
       }
     }
@@ -2031,6 +2047,73 @@
   AceLab.registerActions({
     'close-modal': () => {
       closeModal();
+    },
+    'signin-passkey': async () => {
+      const errNode = el('auth-error');
+      const btn = el('auth-passkey-btn');
+      if (typeof AceLab.isWebAuthnSupported !== 'function' || !AceLab.isWebAuthnSupported()) {
+        const msg = tr('settings.passkeys.unavailable', 'Passkeys require HTTPS or localhost in a WebAuthn-capable browser.');
+        if (errNode) errNode.textContent = msg;
+        return;
+      }
+      if (errNode) errNode.textContent = '';
+      if (btn) btn.disabled = true;
+      try {
+        const optsResp = await apiFetch('/api/v1/auth/passkeys/login/options', { method: 'POST', json: {} });
+        const pk = optsResp && optsResp.publicKey ? optsResp.publicKey : null;
+        if (!pk || !pk.challenge) {
+          throw new Error('Invalid passkey login options');
+        }
+        const allowCredentials = Array.isArray(pk.allowCredentials)
+          ? pk.allowCredentials.map((c) => Object.assign({}, c, { id: AceLab.base64URLToBytes(c.id) }))
+          : undefined;
+        const cred = await navigator.credentials.get({
+          publicKey: {
+            challenge: AceLab.base64URLToBytes(pk.challenge),
+            rpId: pk.rpId,
+            timeout: pk.timeout || 60000,
+            userVerification: pk.userVerification || 'preferred',
+            allowCredentials
+          }
+        });
+        if (!cred || !cred.response) {
+          throw new Error('Passkey sign-in cancelled');
+        }
+        const resp = cred.response;
+        await apiFetch('/api/v1/auth/passkeys/login/finish', {
+          method: 'POST',
+          json: {
+            challenge_id: optsResp.challenge_id,
+            id: cred.id,
+            rawId: AceLab.bytesToBase64URL(cred.rawId),
+            type: cred.type || 'public-key',
+            response: {
+              clientDataJSON: AceLab.bytesToBase64URL(resp.clientDataJSON),
+              authenticatorData: AceLab.bytesToBase64URL(resp.authenticatorData),
+              signature: AceLab.bytesToBase64URL(resp.signature),
+              userHandle: resp.userHandle ? AceLab.bytesToBase64URL(resp.userHandle) : ''
+            }
+          }
+        });
+        state.authRequired = false;
+        closeModal();
+        await AceLab.loadBootstrap(false);
+        AceLab.loadOps().catch(() => {});
+        if (state.view === 'tasks' && typeof AceLab.loadTasks === 'function') {
+          AceLab.loadTasks().catch(() => {});
+        } else if (state.view === 'knowledge' && typeof AceLab.loadKnowledge === 'function') {
+          AceLab.loadKnowledge().catch(() => {});
+        } else if (state.view === 'profiles' && typeof AceLab.loadProfiles === 'function') {
+          AceLab.loadProfiles().catch(() => {});
+        }
+        AceLab.connectWS();
+      } catch (err) {
+        const msg = (err && err.message) || 'Passkey sign-in failed';
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     },
     'submit-auth-token': () => {
       const inp = el('auth-token-in');

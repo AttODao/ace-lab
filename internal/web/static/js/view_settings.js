@@ -10,7 +10,8 @@
   const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect', 'review', 'swarm_lens']);
   const READONLY_ALLOWED_SLOTS = new Set(['review', 'swarm_lens']);
   const SETTINGS_ENUM_FIELDS = new Set([
-    'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display'
+    'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display',
+    'notify_level', 'notify_detail'
   ]);
   const SETTINGS_BOOL_FIELDS = new Set([
     'code_wrap', 'default_unattended', 'hide_flow_sessions', 'notify_sound', 'review_swarm_enabled'
@@ -336,7 +337,20 @@
     } else {
       renderSettingsView();
     }
+    loadPasskeys().catch(() => {});
     return data;
+  }
+
+  async function loadPasskeys() {
+    const resp = await apiFetch('/api/v1/auth/passkeys');
+    if (resp && Array.isArray(resp.passkeys)) {
+      state.passkeys = resp.passkeys;
+      state.passkeyAvailable = resp.passkeys.length > 0;
+      if (state.view === 'settings' && !hasActiveSettingsEditor()) {
+        renderSettingsView();
+      }
+    }
+    return state.passkeys || [];
   }
 
   function computeSettingsSectionTarget(sec) {
@@ -931,6 +945,18 @@
       { value: 'always_collapsed', label: tr('settings.thinking_display.always_collapsed', 'Always collapsed', '常に折りたたむ') }
     ], tr('settings.thinking_display.label', 'Reasoning trace display', '思考トレースの表示'));
 
+    const notifLevelCtrl = renderSegmentedGroup('notify_level', s.notify_level || 'all', [
+      { value: 'all', label: tr('settings.notify_level.all', 'All events', 'すべて') },
+      { value: 'attention', label: tr('settings.notify_level.attention', 'Action & errors', '要対応・エラー') },
+      { value: 'critical', label: tr('settings.notify_level.critical', 'Critical only', '重要のみ') }
+    ], tr('settings.notify_level.label', 'Notification events', '通知するイベント範囲'));
+
+    const notifDetailCtrl = renderSegmentedGroup('notify_detail', s.notify_detail || 'full', [
+      { value: 'full', label: tr('settings.notify_detail.full', 'Full preview', '詳細') },
+      { value: 'summary', label: tr('settings.notify_detail.summary', 'Title only', '件名のみ') },
+      { value: 'minimal', label: tr('settings.notify_detail.minimal', 'Minimal', '最小限') }
+    ], tr('settings.notify_detail.label', 'Notification content', '通知に表示する内容'));
+
     const notifPerm = browserNotificationPermission();
     const notifPermTone = notifPerm === 'granted'
       ? 'green'
@@ -1004,8 +1030,76 @@
             <button type="button" class="switch-btn${s.notify_sound ? ' is-on' : ''}" role="switch" aria-checked="${s.notify_sound ? 'true' : 'false'}" aria-label="${esc(tr('settings.notify_sound.label', 'Notification sound', '通知チャイム'))}" data-action="settings-toggle-field" data-field="notify_sound"><span class="switch-thumb"></span></button>
           </div>
         </div>
+        <div class="setting-row" data-notify-level-row="1">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.notify_level.label', 'Notification events', '通知するイベント範囲'))}</div>
+            <div class="setting-desc">${esc(tr('settings.notify_level.desc', 'Choose which events trigger browser notifications and chimes.', 'ブラウザ通知やチャイムを鳴らすイベントを段階別に絞ります。'))}</div>
+          </div>
+          <div class="setting-ctrl">${notifLevelCtrl}</div>
+        </div>
+        <div class="setting-row" data-notify-detail-row="1">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.notify_detail.label', 'Notification content', '通知に表示する内容'))}</div>
+            <div class="setting-desc">${esc(tr('settings.notify_detail.desc', 'Control how much detail is shown inside each notification.', '通知本文に含める情報量を段階別に調整します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${notifDetailCtrl}</div>
+        </div>
       </div>
     </section>`;
+  }
+
+  function formatPasskeyAlg(alg) {
+    if (alg === -7) return 'ES256';
+    if (alg === -8) return 'Ed25519';
+    if (alg === -257) return 'RS256';
+    return `ALG ${alg}`;
+  }
+
+  function renderSettingsPasskeysGroup() {
+    const passkeys = Array.isArray(state.passkeys) ? state.passkeys : [];
+    const webAuthnOK = typeof AceLab.isWebAuthnSupported === 'function' && AceLab.isWebAuthnSupported();
+    const busy = Boolean(state.passkeysBusy);
+
+    const listHTML = passkeys.length === 0
+      ? `<div class="setting-desc">${esc(tr('settings.passkeys.empty', 'No passkeys registered yet.', '登録済みのパスキーはまだありません。'))}</div>`
+      : `<div class="settings-passkey-list">${passkeys.map((pk) => {
+        if (!pk || !pk.id) return '';
+        const lastUsed = pk.last_used_at
+          ? tr('settings.passkeys.last_used', 'Last used {time}', '最終利用: {time}', { time: AceLab.formatTime(pk.last_used_at) })
+          : tr('settings.passkeys.never_used', 'Never used', '未使用');
+        const created = pk.created_at ? AceLab.formatTime(pk.created_at) : '';
+        return `<div class="settings-passkey-item" data-passkey-id="${esc(pk.id)}">
+          <div class="settings-passkey-meta">
+            <div class="settings-passkey-name">
+              ${ico('key', 14)}
+              <span>${esc(pk.name || 'Passkey')}</span>
+              <span class="ops-badge ops-badge-neutral mono">${esc(formatPasskeyAlg(pk.alg))}</span>
+            </div>
+            <div class="settings-passkey-sub tabular">${esc(created ? `${created} · ${lastUsed}` : lastUsed)}</div>
+          </div>
+          <button type="button" class="btn ghost sm" data-action="settings-passkey-delete" data-passkey-id="${esc(pk.id)}"${busy ? ' disabled' : ''}>${ico('trash', 13)}<span>${esc(tr('settings.passkeys.remove', 'Remove', '削除'))}</span></button>
+        </div>`;
+      }).join('')}</div>`;
+
+    const unavailableHTML = !webAuthnOK
+      ? `<div class="setting-provenance">${esc(tr('settings.passkeys.unavailable', 'Passkeys require HTTPS or localhost in a WebAuthn-capable browser.', 'パスキーは HTTPS または localhost 上の WebAuthn 対応ブラウザで利用できます。'))}</div>`
+      : '';
+
+    return `<div class="setting-desc">${esc(tr('settings.passkeys.title', 'Passkeys', 'パスキー'))}</div>
+      <div class="settings-group" data-settings-group="passkeys">
+        <div class="setting-row is-stacked">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.passkeys.title', 'Passkeys', 'パスキー'))}</div>
+            <div class="setting-desc">${esc(tr('settings.passkeys.desc', 'Sign in to Ace Lab without pasting an access token using a device passkey or security key.', 'アクセストークンを入力せずに端末のパスキーやセキュリティキーで Ace Lab にログインできます。'))}</div>
+            ${unavailableHTML}
+          </div>
+          <div class="settings-passkey-add">
+            <input type="text" id="settings-passkey-name-in" class="settings-passkey-input" maxlength="80" autocomplete="off" placeholder="${esc(tr('settings.passkeys.name_placeholder', 'Passkey name (e.g. Laptop Touch ID)…', 'パスキー名（例: MacBook Touch ID）…'))}" aria-label="${esc(tr('settings.passkeys.title', 'Passkeys', 'パスキー'))}"${(!webAuthnOK || busy) ? ' disabled' : ''} />
+            <button type="button" class="btn soft-aqua sm" id="settings-passkey-add-btn" data-action="settings-passkey-register"${(!webAuthnOK || busy) ? ' disabled' : ''}>${ico('key', 13)}<span>${esc(busy ? tr('settings.passkeys.adding', 'Registering…', '登録中…') : tr('settings.passkeys.add', 'Add Passkey', 'パスキーを登録'))}</span></button>
+          </div>
+          ${listHTML}
+        </div>
+      </div>`;
   }
 
   function renderSettingsWorkbenchStrip(s) {
@@ -1588,6 +1682,7 @@
             <div class="setting-desc">${esc(tr('settings.retention.group_title', 'Retention & Auto-Cleanup', '保持期間と自動クリーンアップ'))}</div>
             <div class="settings-group">${retentionRowsHTML}</div>
             ${renderSettingsLearningGroup(s)}
+            ${renderSettingsPasskeysGroup()}
             <div class="settings-group">
               <div class="settings-sys-grid">${sysGridHTML}</div>
               <div class="setting-row">
@@ -1975,12 +2070,104 @@
         showToast(tr('settings.toast.notify_need_permission', 'Grant browser notification permission first.'), true);
         return;
       }
-      const title = tr('settings.toast.notify_test_title', tr('settings.notify_test.title', 'ace-lab notification test'));
-      const body = tr('settings.toast.notify_test_body', tr('settings.notify_test.body', 'Browser notifications are working.'));
+      const detail = String((state.settings && state.settings.notify_detail) || 'full').trim();
+      let title = tr('settings.toast.notify_test_title', tr('settings.notify_test.title', 'Ace Lab notification test'));
+      let body = tr('settings.toast.notify_test_body', tr('settings.notify_test.body', 'Browser notifications are working.'));
+      if (detail === 'summary') {
+        body = '';
+      } else if (detail === 'minimal') {
+        title = 'Ace Lab';
+        body = '';
+      }
       if (typeof AceLab.triggerBrowserNotification === 'function') {
         AceLab.triggerBrowserNotification(title, body, { forceBrowser: true });
       }
       showToast(tr('settings.toast.notify_test_sent', 'Test notification sent'));
+    },
+    'settings-passkey-register': async () => {
+      if (state.passkeysBusy) return;
+      if (typeof AceLab.isWebAuthnSupported !== 'function' || !AceLab.isWebAuthnSupported()) {
+        showToast(tr('settings.passkeys.unavailable', 'Passkeys require HTTPS or localhost in a WebAuthn-capable browser.', 'パスキーは HTTPS または localhost 上の WebAuthn 対応ブラウザで利用できます。'), true);
+        return;
+      }
+      const nameIn = el('settings-passkey-name-in');
+      const name = nameIn ? String(nameIn.value || '').trim() : '';
+      state.passkeysBusy = true;
+      renderSettingsView();
+      try {
+        const optsResp = await apiFetch('/api/v1/auth/passkeys/register/options', {
+          method: 'POST',
+          json: { name }
+        });
+        const pk = optsResp && optsResp.publicKey ? optsResp.publicKey : null;
+        if (!pk || !pk.challenge || !pk.user || !pk.user.id) {
+          throw new Error('Invalid passkey registration options');
+        }
+        const excludeCredentials = Array.isArray(pk.excludeCredentials)
+          ? pk.excludeCredentials.map((c) => Object.assign({}, c, { id: AceLab.base64URLToBytes(c.id) }))
+          : [];
+        const cred = await navigator.credentials.create({
+          publicKey: {
+            challenge: AceLab.base64URLToBytes(pk.challenge),
+            rp: pk.rp,
+            user: {
+              id: AceLab.base64URLToBytes(pk.user.id),
+              name: pk.user.name,
+              displayName: pk.user.displayName
+            },
+            pubKeyCredParams: pk.pubKeyCredParams,
+            timeout: pk.timeout || 60000,
+            attestation: pk.attestation || 'none',
+            excludeCredentials,
+            authenticatorSelection: pk.authenticatorSelection
+          }
+        });
+        if (!cred || !cred.response) {
+          throw new Error('Passkey registration cancelled');
+        }
+        const resp = cred.response;
+        const transports = typeof resp.getTransports === 'function' ? resp.getTransports() : [];
+        const finished = await apiFetch('/api/v1/auth/passkeys/register/finish', {
+          method: 'POST',
+          json: {
+            challenge_id: optsResp.challenge_id,
+            name: name || 'Passkey',
+            id: cred.id,
+            rawId: AceLab.bytesToBase64URL(cred.rawId),
+            type: cred.type || 'public-key',
+            response: {
+              clientDataJSON: AceLab.bytesToBase64URL(resp.clientDataJSON),
+              attestationObject: AceLab.bytesToBase64URL(resp.attestationObject),
+              transports
+            }
+          }
+        });
+        if (nameIn) nameIn.value = '';
+        await loadPasskeys();
+        const savedName = (finished && finished.passkey && finished.passkey.name) || name || 'Passkey';
+        showToast(tr('settings.passkeys.added_toast', 'Passkey "{name}" registered.', 'パスキー「{name}」を登録しました。', { name: savedName }));
+      } catch (err) {
+        showToast((err && err.message) || 'Failed to register passkey', true);
+      } finally {
+        state.passkeysBusy = false;
+        renderSettingsView();
+      }
+    },
+    'settings-passkey-delete': async (target) => {
+      const id = String((target && target.dataset && target.dataset.passkeyId) || '').trim();
+      if (!id || state.passkeysBusy) return;
+      state.passkeysBusy = true;
+      renderSettingsView();
+      try {
+        await apiFetch(`/api/v1/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        await loadPasskeys();
+        showToast(tr('settings.passkeys.removed_toast', 'Passkey removed.', 'パスキーを削除しました。'));
+      } catch (err) {
+        showToast((err && err.message) || 'Failed to remove passkey', true);
+      } finally {
+        state.passkeysBusy = false;
+        renderSettingsView();
+      }
     },
     'settings-test-sound': () => {
       const played = typeof AceLab.playNotificationChime === 'function' && AceLab.playNotificationChime();

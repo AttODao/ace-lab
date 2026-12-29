@@ -1540,11 +1540,11 @@
       (sess && state.stoppingSessions && state.stoppingSessions.has(sess.id)) ||
       (state.draft && state.draft.id && state.cancelledDraftIds && state.cancelledDraftIds.has(state.draft.id))
     );
-    const stopLabel = stopping ? `Stopping ${proj.monogram}…` : `Stop ${proj.monogram}`;
+    const stopLabel = stopping ? 'Stopping…' : 'Stop';
     const stopDis = stopping ? ' disabled' : '';
     const stopIcoDesk = stopping ? ico('spinner', 12, 'ico-spin') : ico('stop', 12);
     const stopIcoPhone = stopping ? ico('spinner', 14, 'ico-spin') : ico('stop', 14);
-    const stopAria = stopping ? `Stopping ${proj.monogram}` : `Stop ${proj.monogram}`;
+    const stopAria = stopping ? 'Stopping' : 'Stop';
     if (!hasText) {
       setHTMLIfChanged(deskBtns, `<button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
       setHTMLIfChanged(phoneBtns, `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);

@@ -36,6 +36,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/swarm"
+	"github.com/AttODao/ace-lab/internal/web"
 	"github.com/coder/websocket"
 )
 
@@ -177,6 +178,9 @@ type Server struct {
 	stopTokenMu sync.Mutex
 	stopTokens  map[string]time.Time
 
+	passkeyChallengeMu sync.Mutex
+	passkeyChallenges  map[string]passkeyChallenge
+
 	ipcTokenMu       sync.Mutex
 	ipcTokens        map[string]string
 	mcpStates        map[string]*mcp.SessionState
@@ -311,6 +315,7 @@ func New(opts Options) (*Server, error) {
 		extraRouteGroups:      slices.Clone(opts.ExtraRouteGroups),
 		webhookProviders:      providers,
 		stopTokens:            make(map[string]time.Time),
+		passkeyChallenges:     make(map[string]passkeyChallenge),
 		ipcTokens:             make(map[string]string),
 		mcpStates:             make(map[string]*mcp.SessionState),
 		stagedSkillsDirs:      make(map[string]string),
@@ -859,7 +864,20 @@ func (s *Server) SyncProjects(ctx context.Context) error {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
 	s.mux.HandleFunc("POST /api/v1/auth/session", s.handleAuthSession)
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.handleAuthLogout)
+	s.mux.HandleFunc("GET /api/v1/auth/passkeys", s.handleListPasskeys)
+	s.mux.HandleFunc("POST /api/v1/auth/passkeys/register/options", s.handlePasskeyRegisterOptions)
+	s.mux.HandleFunc("POST /api/v1/auth/passkeys/register/finish", s.handlePasskeyRegisterFinish)
+	s.mux.HandleFunc("PATCH /api/v1/auth/passkeys/{id}", s.handleRenamePasskey)
+	s.mux.HandleFunc("DELETE /api/v1/auth/passkeys/{id}", s.handleDeletePasskey)
+	s.mux.HandleFunc("POST /api/v1/auth/passkeys/login/options", s.handlePasskeyLoginOptions)
+	s.mux.HandleFunc("POST /api/v1/auth/passkeys/login/finish", s.handlePasskeyLoginFinish)
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.handleBootstrap)
+	s.mux.HandleFunc("GET /api/v1/drafts", s.handleGetDrafts)
+	s.mux.HandleFunc("PUT /api/v1/drafts/prompts/{id}", s.handlePutPromptDraft)
+	s.mux.HandleFunc("DELETE /api/v1/drafts/prompts/{id}", s.handleDeletePromptDraft)
+	s.mux.HandleFunc("PUT /api/v1/drafts/sessions/{id}", s.handlePutSessionDraftInput)
+	s.mux.HandleFunc("DELETE /api/v1/drafts/sessions/{id}", s.handleDeleteSessionDraftInput)
 	s.mux.HandleFunc("GET /api/v1/stream", s.handleStreamWS)
 	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PATCH /api/v1/settings", s.handlePatchSettings)
@@ -1046,6 +1064,27 @@ func (s *Server) loadStaticAsset(assetPath string) (cachedStaticAsset, error) {
 	return asset, nil
 }
 
+func (s *Server) serveSyntheticStaticAsset(w http.ResponseWriter, r *http.Request, body []byte, contentType string) {
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Content-Type", contentType)
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(body); err != nil {
+		s.reportErr(err)
+	}
+}
+
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -1053,8 +1092,26 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqClean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if reqClean == "favicon.svg" || reqClean == "manifest.webmanifest" {
+		if s.staticFS != nil {
+			if info, err := fs.Stat(s.staticFS, reqClean); err == nil && !info.IsDir() {
+				if asset, lerr := s.loadStaticAsset(reqClean); lerr == nil {
+					s.serveSyntheticStaticAsset(w, r, asset.data, asset.contentType)
+					return
+				}
+			}
+		}
+		if reqClean == "favicon.svg" {
+			s.serveSyntheticStaticAsset(w, r, []byte(web.FaviconSVG), "image/svg+xml; charset=utf-8")
+			return
+		}
+		s.serveSyntheticStaticAsset(w, r, []byte(web.WebManifestJSON), "application/manifest+json; charset=utf-8")
+		return
+	}
+
 	if s.staticFS == nil {
-		const fallbackHTML = "<!doctype html><html><head><title>ace-lab</title></head><body><h1>ace-lab server running</h1></body></html>\n"
+		const fallbackHTML = "<!doctype html><html><head><title>Ace Lab</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\" /></head><body><h1>Ace Lab server running</h1></body></html>\n"
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if r.Method == http.MethodHead {
@@ -1792,6 +1849,8 @@ type patchSettingsRequest struct {
 	HideFlowSessions          *bool                                   `json:"hide_flow_sessions"`
 	NotifyBrowser             *bool                                   `json:"notify_browser"`
 	NotifySound               *bool                                   `json:"notify_sound"`
+	NotifyLevel               *string                                 `json:"notify_level"`
+	NotifyDetail              *string                                 `json:"notify_detail"`
 	MaxWarmWorkers            *int                                    `json:"max_warm_workers"`
 	LightConcurrency          *int                                    `json:"light_concurrency"`
 	HeavyConcurrency          *int                                    `json:"heavy_concurrency"`
@@ -1873,6 +1932,18 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	}
 	if req.NotifySound != nil {
 		next.NotifySound = *req.NotifySound
+	}
+	if req.NotifyLevel != nil {
+		if !config.IsValidNotifyLevel(*req.NotifyLevel) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid notify_level %q", *req.NotifyLevel)
+		}
+		next.NotifyLevel = *req.NotifyLevel
+	}
+	if req.NotifyDetail != nil {
+		if !config.IsValidNotifyDetail(*req.NotifyDetail) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid notify_detail %q", *req.NotifyDetail)
+		}
+		next.NotifyDetail = *req.NotifyDetail
 	}
 	if req.MaxWarmWorkers != nil {
 		if !config.IsValidMaxWarmWorkers(*req.MaxWarmWorkers) {

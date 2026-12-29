@@ -305,6 +305,16 @@ var dbMigrations = []dbMigration{
 		name:    "0009_flow_nodes_composite_pk",
 		apply:   applyMigrationV9FlowNodesCompositePK,
 	},
+	{
+		version: 10,
+		name:    "0010_passkeys_and_shared_drafts",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV10PasskeysAndDraftsSQL); err != nil {
+				return fmt.Errorf("db: apply migration v10: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -3112,4 +3122,343 @@ func (s *Store) PruneQuotaUsageHourly(ctx context.Context, cutoffHourUnix int64)
 		return 0, fmt.Errorf("db: prune quota_usage_hourly rows affected: %w", err)
 	}
 	return n, nil
+}
+
+// PasskeyRecord represents a stored WebAuthn passkey credential.
+type PasskeyRecord struct {
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	PublicKeyCOSE []byte   `json:"-"`
+	Alg           int      `json:"alg"`
+	AAGUID        string   `json:"aaguid,omitempty"`
+	Transports    []string `json:"transports"`
+	SignCount     uint32   `json:"sign_count"`
+	CreatedAt     int64    `json:"created_at"`
+	LastUsedAt    *int64   `json:"last_used_at,omitempty"`
+}
+
+// CountPasskeys returns the total number of registered WebAuthn passkeys.
+func (s *Store) CountPasskeys(ctx context.Context) (int, error) {
+	var count int
+	if err := s.reader.QueryRowContext(ctx, `SELECT COUNT(*) FROM webauthn_credentials;`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("db: count passkeys: %w", err)
+	}
+	return count, nil
+}
+
+// ListPasskeys returns all registered WebAuthn passkeys ordered by creation time descending.
+func (s *Store) ListPasskeys(ctx context.Context) ([]PasskeyRecord, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, name, public_key_cose, alg, aaguid, transports_json, sign_count, created_at, last_used_at
+		FROM webauthn_credentials
+		ORDER BY created_at DESC, id ASC;`)
+	if err != nil {
+		return nil, fmt.Errorf("db: list passkeys: %w", err)
+	}
+	out := make([]PasskeyRecord, 0)
+	for rows.Next() {
+		var (
+			rec        PasskeyRecord
+			transJSON  string
+			signCount  int64
+			lastUsedAt sql.NullInt64
+		)
+		if serr := rows.Scan(&rec.ID, &rec.Name, &rec.PublicKeyCOSE, &rec.Alg, &rec.AAGUID, &transJSON, &signCount, &rec.CreatedAt, &lastUsedAt); serr != nil {
+			return nil, errors.Join(fmt.Errorf("db: scan passkey: %w", serr), rows.Close())
+		}
+		if signCount >= 0 {
+			rec.SignCount = uint32(signCount)
+		}
+		if lastUsedAt.Valid {
+			v := lastUsedAt.Int64
+			rec.LastUsedAt = &v
+		}
+		if transJSON != "" {
+			if jerr := json.Unmarshal([]byte(transJSON), &rec.Transports); jerr != nil {
+				rec.Transports = []string{}
+			}
+		}
+		if rec.Transports == nil {
+			rec.Transports = []string{}
+		}
+		out = append(out, rec)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, errors.Join(fmt.Errorf("db: iterate passkeys: %w", rerr), rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close passkeys rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// GetPasskey loads a single WebAuthn passkey by credential ID.
+func (s *Store) GetPasskey(ctx context.Context, id string) (PasskeyRecord, bool, error) {
+	k := strings.TrimSpace(id)
+	if k == "" {
+		return PasskeyRecord{}, false, nil
+	}
+	var (
+		rec        PasskeyRecord
+		transJSON  string
+		signCount  int64
+		lastUsedAt sql.NullInt64
+	)
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT id, name, public_key_cose, alg, aaguid, transports_json, sign_count, created_at, last_used_at
+		FROM webauthn_credentials
+		WHERE id = ?;`, k,
+	).Scan(&rec.ID, &rec.Name, &rec.PublicKeyCOSE, &rec.Alg, &rec.AAGUID, &transJSON, &signCount, &rec.CreatedAt, &lastUsedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PasskeyRecord{}, false, nil
+	}
+	if err != nil {
+		return PasskeyRecord{}, false, fmt.Errorf("db: get passkey %q: %w", k, err)
+	}
+	if signCount >= 0 {
+		rec.SignCount = uint32(signCount)
+	}
+	if lastUsedAt.Valid {
+		v := lastUsedAt.Int64
+		rec.LastUsedAt = &v
+	}
+	if transJSON != "" {
+		if jerr := json.Unmarshal([]byte(transJSON), &rec.Transports); jerr != nil {
+			rec.Transports = []string{}
+		}
+	}
+	if rec.Transports == nil {
+		rec.Transports = []string{}
+	}
+	return rec, true, nil
+}
+
+// CreatePasskey persists a newly registered WebAuthn passkey credential.
+func (s *Store) CreatePasskey(ctx context.Context, rec PasskeyRecord) error {
+	if strings.TrimSpace(rec.ID) == "" {
+		return errors.New("db: empty passkey id")
+	}
+	if len(rec.PublicKeyCOSE) == 0 {
+		return errors.New("db: empty passkey public key")
+	}
+	trans := rec.Transports
+	if trans == nil {
+		trans = []string{}
+	}
+	transJSON, err := json.Marshal(trans)
+	if err != nil {
+		return fmt.Errorf("db: marshal passkey transports: %w", err)
+	}
+	_, err = s.writer.ExecContext(ctx, `
+		INSERT INTO webauthn_credentials(id, name, public_key_cose, alg, aaguid, transports_json, sign_count, created_at, last_used_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL);`,
+		rec.ID, rec.Name, rec.PublicKeyCOSE, rec.Alg, rec.AAGUID, string(transJSON), int64(rec.SignCount), rec.CreatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("db: insert passkey %q: %w", rec.ID, err)
+	}
+	return nil
+}
+
+// RenamePasskey updates the display name of an existing passkey and reports whether a row matched.
+func (s *Store) RenamePasskey(ctx context.Context, id, name string) (bool, error) {
+	res, err := s.writer.ExecContext(ctx, `UPDATE webauthn_credentials SET name = ? WHERE id = ?;`, name, id)
+	if err != nil {
+		return false, fmt.Errorf("db: rename passkey %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: rename passkey rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// UpdatePasskeyUsage records the updated sign_count and last_used_at timestamp after a successful login.
+func (s *Store) UpdatePasskeyUsage(ctx context.Context, id string, signCount uint32, usedAt int64) error {
+	if _, err := s.writer.ExecContext(ctx,
+		`UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?;`,
+		int64(signCount), usedAt, id,
+	); err != nil {
+		return fmt.Errorf("db: update passkey usage %q: %w", id, err)
+	}
+	return nil
+}
+
+// DeletePasskey removes a passkey by ID and reports whether a row was deleted.
+func (s *Store) DeletePasskey(ctx context.Context, id string) (bool, error) {
+	res, err := s.writer.ExecContext(ctx, `DELETE FROM webauthn_credentials WHERE id = ?;`, id)
+	if err != nil {
+		return false, fmt.Errorf("db: delete passkey %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: delete passkey rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// PromptDraftRecord represents a shared new-session prompt draft stored in SQLite.
+type PromptDraftRecord struct {
+	ID               string  `json:"id"`
+	PrimaryProjectID *string `json:"primary_project_id,omitempty"`
+	PayloadJSON      string  `json:"payload_json"`
+	CreatedAt        int64   `json:"created_at"`
+	UpdatedAt        int64   `json:"updated_at"`
+}
+
+// SessionDraftInputRecord represents a shared unsent reply buffer for an existing session.
+type SessionDraftInputRecord struct {
+	SessionID       string `json:"session_id"`
+	Text            string `json:"text"`
+	AttachmentsJSON string `json:"attachments_json"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
+// ListPromptDrafts returns shared prompt drafts ordered deterministically by created_at DESC, id ASC.
+func (s *Store) ListPromptDrafts(ctx context.Context, limit int) ([]PromptDraftRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT id, primary_project_id, payload_json, created_at, updated_at
+		FROM prompt_drafts
+		ORDER BY created_at DESC, id ASC
+		LIMIT ?;`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("db: list prompt drafts: %w", err)
+	}
+	out := make([]PromptDraftRecord, 0)
+	for rows.Next() {
+		var (
+			rec  PromptDraftRecord
+			proj sql.NullString
+		)
+		if serr := rows.Scan(&rec.ID, &proj, &rec.PayloadJSON, &rec.CreatedAt, &rec.UpdatedAt); serr != nil {
+			return nil, errors.Join(fmt.Errorf("db: scan prompt draft: %w", serr), rows.Close())
+		}
+		if proj.Valid && proj.String != "" {
+			v := proj.String
+			rec.PrimaryProjectID = &v
+		}
+		out = append(out, rec)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, errors.Join(fmt.Errorf("db: iterate prompt drafts: %w", rerr), rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close prompt drafts rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// UpsertPromptDraft inserts or updates a shared prompt draft while preserving original created_at.
+func (s *Store) UpsertPromptDraft(ctx context.Context, rec PromptDraftRecord) error {
+	if strings.TrimSpace(rec.ID) == "" {
+		return errors.New("db: empty prompt draft id")
+	}
+	if !json.Valid([]byte(rec.PayloadJSON)) {
+		return errors.New("db: prompt draft payload_json must be valid JSON")
+	}
+	var proj sql.NullString
+	if rec.PrimaryProjectID != nil && strings.TrimSpace(*rec.PrimaryProjectID) != "" {
+		proj = sql.NullString{String: strings.TrimSpace(*rec.PrimaryProjectID), Valid: true}
+	}
+	_, err := s.writer.ExecContext(ctx, `
+		INSERT INTO prompt_drafts(id, primary_project_id, payload_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			primary_project_id = excluded.primary_project_id,
+			payload_json = excluded.payload_json,
+			updated_at = excluded.updated_at
+		WHERE excluded.updated_at >= prompt_drafts.updated_at;`,
+		rec.ID, proj, rec.PayloadJSON, rec.CreatedAt, rec.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, err)
+	}
+	return nil
+}
+
+// DeletePromptDraft removes a shared prompt draft by ID.
+func (s *Store) DeletePromptDraft(ctx context.Context, id string) (bool, error) {
+	res, err := s.writer.ExecContext(ctx, `DELETE FROM prompt_drafts WHERE id = ?;`, id)
+	if err != nil {
+		return false, fmt.Errorf("db: delete prompt draft %q: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: delete prompt draft rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// ListSessionDraftInputs returns shared unsent session reply inputs ordered by updated_at DESC.
+func (s *Store) ListSessionDraftInputs(ctx context.Context, limit int) ([]SessionDraftInputRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT session_id, text, attachments_json, updated_at
+		FROM session_draft_inputs
+		ORDER BY updated_at DESC, session_id ASC
+		LIMIT ?;`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("db: list session draft inputs: %w", err)
+	}
+	out := make([]SessionDraftInputRecord, 0)
+	for rows.Next() {
+		var rec SessionDraftInputRecord
+		if serr := rows.Scan(&rec.SessionID, &rec.Text, &rec.AttachmentsJSON, &rec.UpdatedAt); serr != nil {
+			return nil, errors.Join(fmt.Errorf("db: scan session draft input: %w", serr), rows.Close())
+		}
+		out = append(out, rec)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, errors.Join(fmt.Errorf("db: iterate session draft inputs: %w", rerr), rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close session draft inputs rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// UpsertSessionDraftInput inserts or updates an unsent session reply buffer when updated_at is not older.
+func (s *Store) UpsertSessionDraftInput(ctx context.Context, rec SessionDraftInputRecord) error {
+	if strings.TrimSpace(rec.SessionID) == "" {
+		return errors.New("db: empty session_id for draft input")
+	}
+	attJSON := rec.AttachmentsJSON
+	if strings.TrimSpace(attJSON) == "" {
+		attJSON = "[]"
+	}
+	if !json.Valid([]byte(attJSON)) {
+		return errors.New("db: session draft attachments_json must be valid JSON")
+	}
+	_, err := s.writer.ExecContext(ctx, `
+		INSERT INTO session_draft_inputs(session_id, text, attachments_json, updated_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			text = excluded.text,
+			attachments_json = excluded.attachments_json,
+			updated_at = excluded.updated_at
+		WHERE excluded.updated_at >= session_draft_inputs.updated_at;`,
+		rec.SessionID, rec.Text, attJSON, rec.UpdatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("db: upsert session draft input %q: %w", rec.SessionID, err)
+	}
+	return nil
+}
+
+// DeleteSessionDraftInput removes the unsent reply buffer for sessionID.
+func (s *Store) DeleteSessionDraftInput(ctx context.Context, sessionID string) (bool, error) {
+	res, err := s.writer.ExecContext(ctx, `DELETE FROM session_draft_inputs WHERE session_id = ?;`, sessionID)
+	if err != nil {
+		return false, fmt.Errorf("db: delete session draft input %q: %w", sessionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: delete session draft input rows affected: %w", err)
+	}
+	return n > 0, nil
 }

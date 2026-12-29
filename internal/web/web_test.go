@@ -14126,7 +14126,7 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeFailStop, 'S9 stopSession 500: triggers 0 bootstrap calls');
   assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('stop backend failed'), 'S9 stopSession 500: error toast shown');
   const stopSpecAfter500 = popoverHost.querySelector('[data-action="stop-specific"][data-sid="s-fail-stop"]');
-  assert(stopSpecAfter500 && stopSpecAfter500.disabled === false && stopSpecAfter500.textContent.includes('Stop ALP'), 'S9 stopSession 500: popover stop button re-enabled cleanly');
+  assert(stopSpecAfter500 && stopSpecAfter500.disabled === false && stopSpecAfter500.textContent.trim() === 'Stop', 'S9 stopSession 500: popover stop button re-enabled cleanly');
 
   // 7e-ii: POST /workers/stop-all (arm:true) -> HTTP 500
   stopAllHandler = async (parsed, makeResp) => makeResp(500, { error: { code: 'internal_error', message: 'stop-all arm failed' } });
@@ -14172,7 +14172,7 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert(AceLab.state.popover && AceLab.state.popover.kind === 'workers', 'S9 stop-all confirm 403: workers popover stays open for retry');
   assert.strictEqual(popoverHost.querySelector('#stop-all-btn').textContent, 'Stop All (1)', 'S9 stop-all confirm 403: #stop-all-btn disarmed back to Stop All (1)');
   const stopSpecAfter403 = popoverHost.querySelector('[data-action="stop-specific"][data-sid="s-fail-stop"]');
-  assert(stopSpecAfter403 && stopSpecAfter403.disabled === false && stopSpecAfter403.textContent.includes('Stop ALP'), 'S9 stop-all confirm 403: per-session stop button re-enabled');
+  assert(stopSpecAfter403 && stopSpecAfter403.disabled === false && stopSpecAfter403.textContent.trim() === 'Stop', 'S9 stop-all confirm 403: per-session stop button re-enabled');
   assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('confirm_token invalid, expired, or already used'), 'S9 stop-all confirm 403: 403 error toast shown');
   delete AceLab.state.liveTurns['s-fail-stop'];
   AceLab.closePopover(false);
@@ -17661,5 +17661,221 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA warning frame toast test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestAceLabBrandingLogoMonochromeStopNotifyPasskeyAndDraftSync(t *testing.T) {
+	sfs := StaticFS()
+	indexBytes, err := fs.ReadFile(sfs, "index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	indexHTML := string(indexBytes)
+	for _, want := range []string{
+		`<title>Ace Lab</title>`,
+		`href="/favicon.svg"`,
+		`href="/manifest.webmanifest"`,
+		`data-ico="ace-logo"`,
+		`<strong class="brand-wordmark">Ace Lab</strong>`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+	if !strings.Contains(FaviconSVG, "<svg") || !strings.Contains(WebManifestJSON, `"Ace Lab"`) {
+		t.Fatal("FaviconSVG or WebManifestJSON missing expected Ace Lab branding")
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node required for SPA test: %v", err)
+	}
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, rel := range ScriptLoadOrder {
+		raw, rerr := fs.ReadFile(sfs, rel)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", rel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(rel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir %s: %v", dst, merr)
+		}
+		if werr := os.WriteFile(dst, raw, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", dst, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+const scriptPaths = process.argv.slice(2);
+
+const storageMap = new Map();
+const localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => { storageMap.set(k, String(v)); },
+  removeItem: (k) => { storageMap.delete(k); }
+};
+function makeEl(id, tag = 'div') {
+  const classes = new Set();
+  const attrs = {};
+  const node = {
+    id, tagName: tag.toUpperCase(), dataset: {}, style: {}, hidden: false, disabled: false,
+    value: '', innerHTML: '', textContent: '', children: [], scrollTop: 0, scrollHeight: 0,
+    classList: {
+      add: (...c) => c.forEach(x => classes.add(x)),
+      remove: (...c) => c.forEach(x => classes.delete(x)),
+      toggle: (c, f) => { if (f === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); } else if (f) classes.add(c); else classes.delete(c); },
+      contains: (c) => classes.has(c)
+    },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => attrs[k] || null,
+    addEventListener: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    focus: () => {}
+  };
+  return node;
+}
+const els = {};
+const getEl = (id) => { if (!els[id]) els[id] = makeEl(id); return els[id]; };
+const notified = [];
+function FakeNotification(title, opts) {
+  notified.push({ title, body: (opts && opts.body) || '' });
+}
+FakeNotification.permission = 'granted';
+const fetchCalls = [];
+
+const ctx = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval, URL, URLSearchParams,
+  localStorage, Notification: FakeNotification,
+  atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  navigator: { language: 'en-US', languages: ['en-US'], credentials: { create: async () => null, get: async () => null } },
+  document: {
+    readyState: 'complete', hidden: true, documentElement: makeEl('html', 'html'),
+    getElementById: (id) => getEl(id),
+    querySelector: () => null, querySelectorAll: () => [],
+    addEventListener: () => {},
+    createElement: (tag) => makeEl('', tag)
+  },
+  window: {
+    innerWidth: 1280, location: { hash: '', protocol: 'https:', host: 'example.test' },
+    addEventListener: () => {}, Notification: FakeNotification,
+    PublicKeyCredential: function PublicKeyCredential() {},
+    history: { replaceState: () => {} }
+  },
+  fetch: async (url, opts) => {
+    fetchCalls.push({ url: String(url), method: (opts && opts.method) || 'GET', body: opts && opts.body });
+    return {
+      ok: true, status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({
+        projects: [{ id: 'p1', monogram: 'AL', display_name: 'ace-lab', accent_token: 'aqua' }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral' },
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        available_models: [], settings: {}, prompt_drafts: [], session_inputs: {}, latest_seq: 1
+      }),
+      text: async () => '{}'
+    };
+  },
+  WebSocket: function FakeWS() { this.addEventListener = () => {}; this.close = () => {}; }
+};
+ctx.window.document = ctx.document;
+ctx.window.localStorage = localStorage;
+ctx.window.fetch = ctx.fetch;
+ctx.window.navigator = ctx.navigator;
+vm.createContext(ctx);
+for (const sp of scriptPaths) {
+  vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+}
+const AceLab = ctx.window.AceLab;
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+
+  // 1. Monochrome project monograms: all tones emit data-tone="neutral".
+  assert.strictEqual(AceLab.monogramHTML('AL', 'aqua'), '<span class="monogram" data-tone="neutral">AL</span>', 'monogramHTML must always emit neutral tone');
+  assert.strictEqual(AceLab.monogramHTML('GN', 'red'), '<span class="monogram" data-tone="neutral">GN</span>', 'monogramHTML ignores red tone');
+  assert(AceLab.icon('ace-logo', 18).includes('<svg'), 'ace-logo SVG icon exists');
+
+  // 2. Stop button shows only "Stop" / "Stopping…" without project monogram.
+  AceLab.state.projects = [{ id: 'p1', monogram: 'AL', display_name: 'ace-lab', accent_token: 'aqua' }];
+  AceLab.state.currentSessionId = 's1';
+  AceLab.state.draft = null;
+  AceLab.state.currentSession = { id: 's1', primary_project_id: 'p1', monogram: 'AL', display_name: 'ace-lab', attention_state: 'running' };
+  AceLab.renderComposerActions();
+  assert(getEl('state-action-btns').innerHTML.includes('>Stop<'), 'chat stop button must read Stop');
+  assert(!getEl('state-action-btns').innerHTML.includes('Stop AL'), 'chat stop button must not include monogram AL');
+
+  // 3. Staged notification level & detail filters.
+  AceLab.state.settings.notify_browser = true;
+  AceLab.state.settings.notify_level = 'critical';
+  AceLab.state.settings.notify_detail = 'full';
+  AceLab.ingestEvent({ seq: 10, kind: 'assistant_message', session_id: 's1', summary: 'reply text' }, true);
+  AceLab.ingestEvent({ seq: 11, kind: 'error', session_id: 's1', summary: 'boom' }, true);
+  assert.strictEqual(notified.length, 0, 'critical level suppresses reply & error');
+  AceLab.ingestEvent({ seq: 12, kind: 'handoff_card', session_id: 's1', summary: 'Approve deploy' }, true);
+  assert.strictEqual(notified.length, 1, 'critical level allows handoff');
+  assert.strictEqual(notified[0].title, 'Ace Lab · Handoff required');
+  assert.strictEqual(notified[0].body, 'Approve deploy');
+
+  AceLab.state.settings.notify_level = 'attention';
+  AceLab.state.settings.notify_detail = 'summary';
+  AceLab.ingestEvent({ seq: 13, kind: 'assistant_message', session_id: 's1', summary: 'hidden reply' }, true);
+  assert.strictEqual(notified.length, 1, 'attention level suppresses routine replies');
+  AceLab.ingestEvent({ seq: 14, kind: 'error', session_id: 's1', summary: 'secret error detail' }, true);
+  assert.strictEqual(notified.length, 2, 'attention level allows errors');
+  assert.strictEqual(notified[1].title, 'Ace Lab · Error');
+  assert.strictEqual(notified[1].body, '', 'summary detail omits body');
+
+  AceLab.state.settings.notify_level = 'all';
+  AceLab.state.settings.notify_detail = 'minimal';
+  AceLab.ingestEvent({ seq: 15, kind: 'assistant_message', session_id: 's1', summary: 'private answer' }, true);
+  assert.strictEqual(notified.length, 3, 'all level allows replies');
+  assert.strictEqual(notified[2].title, 'Ace Lab', 'minimal detail hides session title');
+  assert.strictEqual(notified[2].body, '', 'minimal detail hides message body');
+
+  // 4. Opening drafts never reorders the draft list.
+  AceLab.state.hydrated = true;
+  AceLab.state.newDrafts = [
+    { id: 'd-new', primary_project_id: null, title: 'Newer', text: 'second', attachments: [], created_at: 2000, updated_at: 2000, explicitly_saved: true },
+    { id: 'd-old', primary_project_id: null, title: 'Older', text: 'first', attachments: [], created_at: 1000, updated_at: 1000, explicitly_saved: true }
+  ];
+  AceLab.resumeNewDraft('d-old');
+  AceLab.resumeNewDraft('d-new');
+  assert.deepStrictEqual(AceLab.state.newDrafts.map(d => d.id), ['d-new', 'd-old'], 'opening drafts must preserve exact order');
+
+  // 5. Cross-browser draft sync via mergeServerDrafts & applyRemoteDraftEvent.
+  AceLab.applyRemoteDraftEvent({
+    scope: 'prompt', op: 'upsert', source_client_id: 'other-browser',
+    draft: { id: 'd-remote', primary_project_id: null, title: 'From Phone', text: 'shared draft', attachments: [], created_at: 3000, updated_at: 3000, explicitly_saved: true }
+  });
+  assert.strictEqual(AceLab.state.newDrafts[0].id, 'd-remote', 'remote prompt draft merged');
+  AceLab.state.currentSessionId = 's1';
+  AceLab.state.draft = null;
+  AceLab.applyRemoteDraftEvent({
+    scope: 'session_input', op: 'upsert', session_id: 's1', source_client_id: 'other-browser',
+    input: { text: 'unsent reply from other browser', attachments: [], updated_at: 4000 }
+  });
+  assert.strictEqual(getEl('chat-in').value, 'unsent reply from other browser', 'remote unsent reply synced into active composer');
+
+  // 6. Auth modal renders Passkey sign-in button when passkeyAvailable=true.
+  AceLab.state.passkeyAvailable = true;
+  const authHTML = AceLab.modals.auth.render();
+  assert(authHTML.includes('auth-passkey-btn') && authHTML.includes('Ace Lab'), 'auth modal renders Passkey button and Ace Lab branding');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "ace_lab_ux_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write ace_lab_ux_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA UX/Passkey/DraftSync test failed: %v\n%s", cerr, string(out))
 	}
 }

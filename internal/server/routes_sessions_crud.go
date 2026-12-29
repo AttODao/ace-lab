@@ -23,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
@@ -318,6 +319,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	effWarm, _, _ := s.EffectiveConcurrency()
 	curSettings, settingsRev := s.CurrentSettings()
+	promptDrafts, sessionInputs := s.loadSharedDraftsPayload(ctx)
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"projects":       projList,
@@ -342,6 +344,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"settings":           curSettings,
 		"settings_revision":  settingsRev,
 		"default_chat_model": s.defaultChatModelView(curSettings),
+		"prompt_drafts":      promptDrafts,
+		"session_inputs":     sessionInputs,
 		"events_delta":       eventsDelta,
 		"has_more":           hasMore,
 		"latest_seq":         latestSeq,
@@ -1074,6 +1078,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if _, derr := s.store.DeleteSessionDraftInput(ctx, id); derr != nil {
+		s.reportErr(derr)
+	}
+
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":    true,
 		"session_id": id,
@@ -1140,4 +1148,325 @@ func (s *Server) removeSessionScratchDir(sessionID string) error {
 		return fmt.Errorf("server: refusing to remove scratch path outside root: %s", target)
 	}
 	return os.RemoveAll(target)
+}
+
+// ===== Shared Cross-Browser Drafts & Unsent Session Replies =====
+
+type sharedDraftAttachment struct {
+	SHA256   string `json:"sha256"`
+	MimeType string `json:"mime_type,omitempty"`
+	ByteSize int64  `json:"byte_size,omitempty"`
+	Name     string `json:"name,omitempty"`
+}
+
+type sharedPromptDraftView struct {
+	ID                     string                  `json:"id"`
+	PrimaryProjectID       *string                 `json:"primary_project_id"`
+	LinkedProjectIDs       []string                `json:"linked_project_ids"`
+	Title                  string                  `json:"title"`
+	Text                   string                  `json:"text"`
+	Attachments            []sharedDraftAttachment `json:"attachments"`
+	Mode                   string                  `json:"mode"`
+	UnattendedMode         bool                    `json:"unattended_mode"`
+	UserOverriddenControls bool                    `json:"user_overridden_controls"`
+	RoleID                 string                  `json:"role_id"`
+	ModelID                *string                 `json:"model_id"`
+	EngineID               *string                 `json:"engine_id"`
+	BehaviorProfileID      *string                 `json:"behavior_profile_id"`
+	Effort                 string                  `json:"effort"`
+	ExplicitlySaved        bool                    `json:"explicitly_saved"`
+	CreatedAt              int64                   `json:"created_at"`
+	UpdatedAt              int64                   `json:"updated_at"`
+}
+
+type sharedSessionInputView struct {
+	Text        string                  `json:"text"`
+	Attachments []sharedDraftAttachment `json:"attachments"`
+	UpdatedAt   int64                   `json:"updated_at"`
+}
+
+func (s *Server) loadSharedDraftsPayload(ctx context.Context) ([]sharedPromptDraftView, map[string]sharedSessionInputView) {
+	prompts := []sharedPromptDraftView{}
+	inputs := map[string]sharedSessionInputView{}
+	if s.store == nil {
+		return prompts, inputs
+	}
+	if rows, err := s.store.ListPromptDrafts(ctx, 50); err != nil {
+		s.reportErr(err)
+	} else {
+		for _, rec := range rows {
+			var view sharedPromptDraftView
+			if jerr := json.Unmarshal([]byte(rec.PayloadJSON), &view); jerr != nil {
+				continue
+			}
+			view.ID = rec.ID
+			view.PrimaryProjectID = rec.PrimaryProjectID
+			view.CreatedAt = rec.CreatedAt
+			view.UpdatedAt = rec.UpdatedAt
+			if view.LinkedProjectIDs == nil {
+				view.LinkedProjectIDs = []string{}
+			}
+			if view.Attachments == nil {
+				view.Attachments = []sharedDraftAttachment{}
+			}
+			prompts = append(prompts, view)
+		}
+	}
+	if rows, err := s.store.ListSessionDraftInputs(ctx, 100); err != nil {
+		s.reportErr(err)
+	} else {
+		for _, rec := range rows {
+			var atts []sharedDraftAttachment
+			if rec.AttachmentsJSON != "" {
+				if jerr := json.Unmarshal([]byte(rec.AttachmentsJSON), &atts); jerr != nil {
+					atts = []sharedDraftAttachment{}
+				}
+			}
+			if atts == nil {
+				atts = []sharedDraftAttachment{}
+			}
+			if strings.TrimSpace(rec.Text) == "" && len(atts) == 0 {
+				continue
+			}
+			inputs[rec.SessionID] = sharedSessionInputView{
+				Text:        rec.Text,
+				Attachments: atts,
+				UpdatedAt:   rec.UpdatedAt,
+			}
+		}
+	}
+	return prompts, inputs
+}
+
+func (s *Server) publishDraftsUpdated(payload map[string]any) {
+	if s.bus == nil {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		s.reportErr(fmt.Errorf("server: marshal drafts_updated payload: %w", err))
+		return
+	}
+	s.bus.Publish(notify.Event{
+		Seq:       0,
+		Kind:      "drafts_updated",
+		Summary:   "Drafts updated.",
+		Payload:   string(raw),
+		CreatedAt: s.clock.Now().Unix(),
+	})
+}
+
+func (s *Server) handleGetDrafts(w http.ResponseWriter, r *http.Request) {
+	prompts, inputs := s.loadSharedDraftsPayload(r.Context())
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"prompt_drafts":  prompts,
+		"session_inputs": inputs,
+	})
+}
+
+func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
+	draftID := strings.TrimSpace(r.PathValue("id"))
+	if draftID == "" || len(draftID) > 128 || strings.ContainsAny(draftID, `/\`) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid draft id")
+		return
+	}
+	var req struct {
+		PrimaryProjectID       *string                 `json:"primary_project_id"`
+		LinkedProjectIDs       []string                `json:"linked_project_ids"`
+		Title                  string                  `json:"title"`
+		Text                   string                  `json:"text"`
+		Attachments            []sharedDraftAttachment `json:"attachments"`
+		Mode                   string                  `json:"mode"`
+		UnattendedMode         bool                    `json:"unattended_mode"`
+		UserOverriddenControls bool                    `json:"user_overridden_controls"`
+		RoleID                 string                  `json:"role_id"`
+		ModelID                *string                 `json:"model_id"`
+		EngineID               *string                 `json:"engine_id"`
+		BehaviorProfileID      *string                 `json:"behavior_profile_id"`
+		Effort                 string                  `json:"effort"`
+		ExplicitlySaved        bool                    `json:"explicitly_saved"`
+		CreatedAt              int64                   `json:"created_at"`
+		UpdatedAt              int64                   `json:"updated_at"`
+		SourceClientID         string                  `json:"source_client_id"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	nowMs := s.clock.Now().UnixMilli()
+	createdAt := req.CreatedAt
+	if createdAt <= 0 {
+		createdAt = nowMs
+	}
+	updatedAt := req.UpdatedAt
+	if updatedAt <= 0 {
+		updatedAt = nowMs
+	}
+	mode := "act"
+	if req.Mode == "ask_plan" {
+		mode = "ask_plan"
+	}
+	roleID := strings.TrimSpace(req.RoleID)
+	if roleID == "" {
+		roleID = "implementer"
+	}
+	linked := req.LinkedProjectIDs
+	if linked == nil {
+		linked = []string{}
+	}
+	atts := req.Attachments
+	if atts == nil {
+		atts = []sharedDraftAttachment{}
+	}
+	view := sharedPromptDraftView{
+		ID:                     draftID,
+		PrimaryProjectID:       req.PrimaryProjectID,
+		LinkedProjectIDs:       linked,
+		Title:                  req.Title,
+		Text:                   req.Text,
+		Attachments:            atts,
+		Mode:                   mode,
+		UnattendedMode:         req.UnattendedMode,
+		UserOverriddenControls: req.UserOverriddenControls,
+		RoleID:                 roleID,
+		ModelID:                req.ModelID,
+		EngineID:               req.EngineID,
+		BehaviorProfileID:      req.BehaviorProfileID,
+		Effort:                 strings.ToLower(strings.TrimSpace(req.Effort)),
+		ExplicitlySaved:        req.ExplicitlySaved,
+		CreatedAt:              createdAt,
+		UpdatedAt:              updatedAt,
+	}
+	payloadBytes, err := json.Marshal(view)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "encode_error", err.Error())
+		return
+	}
+	if err := s.store.UpsertPromptDraft(r.Context(), db.PromptDraftRecord{
+		ID:               draftID,
+		PrimaryProjectID: req.PrimaryProjectID,
+		PayloadJSON:      string(payloadBytes),
+		CreatedAt:        createdAt,
+		UpdatedAt:        updatedAt,
+	}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.publishDraftsUpdated(map[string]any{
+		"scope":            "prompt",
+		"op":               "upsert",
+		"draft":            view,
+		"source_client_id": req.SourceClientID,
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{"draft": view})
+}
+
+func (s *Server) handleDeletePromptDraft(w http.ResponseWriter, r *http.Request) {
+	draftID := strings.TrimSpace(r.PathValue("id"))
+	if draftID == "" || len(draftID) > 128 || strings.ContainsAny(draftID, `/\`) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid draft id")
+		return
+	}
+	deleted, err := s.store.DeletePromptDraft(r.Context(), draftID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	sourceClientID := strings.TrimSpace(r.URL.Query().Get("source_client_id"))
+	s.publishDraftsUpdated(map[string]any{
+		"scope":            "prompt",
+		"op":               "delete",
+		"id":               draftID,
+		"source_client_id": sourceClientID,
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "id": draftID})
+}
+
+func (s *Server) handlePutSessionDraftInput(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("id"))
+	if sid == "" || len(sid) > 128 || strings.ContainsAny(sid, `/\`) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid session id")
+		return
+	}
+	var req struct {
+		Text           string                  `json:"text"`
+		Attachments    []sharedDraftAttachment `json:"attachments"`
+		UpdatedAt      int64                   `json:"updated_at"`
+		SourceClientID string                  `json:"source_client_id"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	atts := req.Attachments
+	if atts == nil {
+		atts = []sharedDraftAttachment{}
+	}
+	nowMs := s.clock.Now().UnixMilli()
+	updatedAt := req.UpdatedAt
+	if updatedAt <= 0 {
+		updatedAt = nowMs
+	}
+	if strings.TrimSpace(req.Text) == "" && len(atts) == 0 {
+		if _, err := s.store.DeleteSessionDraftInput(r.Context(), sid); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		s.publishDraftsUpdated(map[string]any{
+			"scope":            "session_input",
+			"op":               "delete",
+			"session_id":       sid,
+			"updated_at":       updatedAt,
+			"source_client_id": req.SourceClientID,
+		})
+		s.writeJSON(w, http.StatusOK, map[string]any{"session_id": sid, "deleted": true})
+		return
+	}
+	attBytes, err := json.Marshal(atts)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "encode_error", err.Error())
+		return
+	}
+	if err := s.store.UpsertSessionDraftInput(r.Context(), db.SessionDraftInputRecord{
+		SessionID:       sid,
+		Text:            req.Text,
+		AttachmentsJSON: string(attBytes),
+		UpdatedAt:       updatedAt,
+	}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	view := sharedSessionInputView{
+		Text:        req.Text,
+		Attachments: atts,
+		UpdatedAt:   updatedAt,
+	}
+	s.publishDraftsUpdated(map[string]any{
+		"scope":            "session_input",
+		"op":               "upsert",
+		"session_id":       sid,
+		"input":            view,
+		"source_client_id": req.SourceClientID,
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{"session_id": sid, "input": view})
+}
+
+func (s *Server) handleDeleteSessionDraftInput(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimSpace(r.PathValue("id"))
+	if sid == "" || len(sid) > 128 || strings.ContainsAny(sid, `/\`) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid session id")
+		return
+	}
+	deleted, err := s.store.DeleteSessionDraftInput(r.Context(), sid)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	sourceClientID := strings.TrimSpace(r.URL.Query().Get("source_client_id"))
+	s.publishDraftsUpdated(map[string]any{
+		"scope":            "session_input",
+		"op":               "delete",
+		"session_id":       sid,
+		"updated_at":       s.clock.Now().UnixMilli(),
+		"source_client_id": sourceClientID,
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "session_id": sid})
 }

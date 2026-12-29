@@ -28,6 +28,8 @@
   const VALID_SEND_KEYS = new Set(['enter', 'ctrl_enter']);
   const VALID_THINKING_DISPLAYS = new Set(['collapse_on_reply', 'always_expanded', 'always_collapsed']);
   const VALID_FONT_SCALES = new Set(['compact', 'default', 'comfortable']);
+  const VALID_NOTIFY_LEVELS = new Set(['all', 'attention', 'critical']);
+  const VALID_NOTIFY_DETAILS = new Set(['full', 'summary', 'minimal']);
   const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect', 'review', 'swarm_lens']);
   const MAX_USER_WARM_WORKERS = 16;
   const MAX_USER_LIGHT_CONCURRENCY = 16;
@@ -65,6 +67,8 @@
     hide_flow_sessions: true,
     notify_browser: false,
     notify_sound: false,
+    notify_level: 'all',
+    notify_detail: 'full',
     max_warm_workers: 0,
     light_concurrency: 0,
     heavy_concurrency: 0,
@@ -95,6 +99,8 @@
       hide_flow_sessions: typeof src.hide_flow_sessions === 'boolean' ? src.hide_flow_sessions : DEFAULT_USER_SETTINGS.hide_flow_sessions,
       notify_browser: typeof src.notify_browser === 'boolean' ? src.notify_browser : DEFAULT_USER_SETTINGS.notify_browser,
       notify_sound: typeof src.notify_sound === 'boolean' ? src.notify_sound : DEFAULT_USER_SETTINGS.notify_sound,
+      notify_level: src.notify_level !== undefined ? src.notify_level : DEFAULT_USER_SETTINGS.notify_level,
+      notify_detail: src.notify_detail !== undefined ? src.notify_detail : DEFAULT_USER_SETTINGS.notify_detail,
       max_warm_workers: typeof src.max_warm_workers === 'number' && Number.isInteger(src.max_warm_workers)
         ? src.max_warm_workers
         : DEFAULT_USER_SETTINGS.max_warm_workers,
@@ -158,6 +164,8 @@
     const sendKey = String(src.send_key || '').trim();
     const thinkDisp = String(src.thinking_display || '').trim();
     const fontScale = String(src.font_scale || '').trim();
+    const notifyLevel = String(src.notify_level || '').trim();
+    const notifyDetail = String(src.notify_detail || '').trim();
 
     const out = {
       theme: VALID_THEMES.has(theme) ? theme : DEFAULT_USER_SETTINGS.theme,
@@ -172,6 +180,8 @@
       hide_flow_sessions: typeof src.hide_flow_sessions === 'boolean' ? src.hide_flow_sessions : DEFAULT_USER_SETTINGS.hide_flow_sessions,
       notify_browser: typeof src.notify_browser === 'boolean' ? src.notify_browser : DEFAULT_USER_SETTINGS.notify_browser,
       notify_sound: typeof src.notify_sound === 'boolean' ? src.notify_sound : DEFAULT_USER_SETTINGS.notify_sound,
+      notify_level: VALID_NOTIFY_LEVELS.has(notifyLevel) ? notifyLevel : DEFAULT_USER_SETTINGS.notify_level,
+      notify_detail: VALID_NOTIFY_DETAILS.has(notifyDetail) ? notifyDetail : DEFAULT_USER_SETTINGS.notify_detail,
       max_warm_workers: normalizeConcurrencyInt(src.max_warm_workers, MAX_USER_WARM_WORKERS),
       light_concurrency: normalizeConcurrencyInt(src.light_concurrency, MAX_USER_LIGHT_CONCURRENCY),
       heavy_concurrency: normalizeConcurrencyInt(src.heavy_concurrency, MAX_USER_HEAVY_CONCURRENCY),
@@ -453,12 +463,41 @@
       'settings.notify_browser.desc': 'Show desktop notifications for handoff cards and completed turns.',
       'settings.notify_sound.label': 'Notification chime',
       'settings.notify_sound.desc': 'Play a subtle chime when attention is needed.',
+      'settings.notify_level.label': 'Notification events',
+      'settings.notify_level.desc': 'Choose which events trigger browser notifications and chimes.',
+      'settings.notify_level.all': 'All events',
+      'settings.notify_level.attention': 'Action & errors',
+      'settings.notify_level.critical': 'Critical only',
+      'settings.notify_detail.label': 'Notification content',
+      'settings.notify_detail.desc': 'Control how much detail is shown inside each notification.',
+      'settings.notify_detail.full': 'Full preview',
+      'settings.notify_detail.summary': 'Title only',
+      'settings.notify_detail.minimal': 'Minimal',
       'settings.notify_permission.label': 'Notification permission',
       'settings.notify_permission.request': 'Request permission',
       'settings.notify_permission.test': 'Test notification',
       'settings.notify_sound.test': 'Test chime',
-      'settings.notify_test.title': 'ace-lab notification test',
+      'settings.notify_test.title': 'Ace Lab notification test',
       'settings.notify_test.body': 'Browser notifications are working.',
+      'settings.passkeys.title': 'Passkeys',
+      'settings.passkeys.desc': 'Sign in to Ace Lab without pasting an access token using a device passkey or security key.',
+      'settings.passkeys.name_placeholder': 'Passkey name (e.g. Laptop Touch ID)…',
+      'settings.passkeys.add': 'Add Passkey',
+      'settings.passkeys.adding': 'Registering…',
+      'settings.passkeys.empty': 'No passkeys registered yet.',
+      'settings.passkeys.remove': 'Remove',
+      'settings.passkeys.unavailable': 'Passkeys require HTTPS or localhost in a WebAuthn-capable browser.',
+      'settings.passkeys.added_toast': 'Passkey "{name}" registered.',
+      'settings.passkeys.removed_toast': 'Passkey removed.',
+      'settings.passkeys.last_used': 'Last used {time}',
+      'settings.passkeys.never_used': 'Never used',
+      'auth.title': 'Sign In Required',
+      'auth.desc': 'Sign in to Ace Lab with a registered passkey or access token.',
+      'auth.passkey_signin': 'Sign in with Passkey',
+      'auth.passkey_signing_in': 'Waiting for passkey…',
+      'auth.or_token': 'or use access token',
+      'auth.token_placeholder': 'Access token…',
+      'auth.signin': 'Sign in',
       'settings.perm.granted': 'Granted',
       'settings.perm.default': 'Not requested',
       'settings.perm.denied': 'Blocked',
@@ -529,7 +568,7 @@
       'settings.toast.notify_denied': 'Browser notifications are blocked. Allow them in browser site settings.',
       'settings.toast.notify_not_granted': 'Notification permission was not granted.',
       'settings.toast.notify_enabled': 'Browser notifications enabled.',
-      'settings.toast.notify_test_title': 'ace-lab test notification',
+      'settings.toast.notify_test_title': 'Ace Lab test notification',
       'settings.toast.notify_test_body': 'Browser notifications are working.',
       'settings.toast.notify_test_sent': 'Test notification sent.',
       'settings.toast.notify_need_permission': 'Grant browser notification permission first.',
@@ -914,7 +953,7 @@
       'profiles.field.force_tool_auto.title': 'Force automatic tool choice',
       'profiles.field.force_tool_auto.desc': 'Always send tool_choice=auto to avoid engine-specific forced tool loops.',
       'profiles.field.disable_native_tools.title': 'Disable engine built-in tools',
-      'profiles.field.disable_native_tools.desc': 'Route all file and command work exclusively through ace-lab MCP tools.',
+      'profiles.field.disable_native_tools.desc': 'Route all file and command work exclusively through Ace Lab MCP tools.',
       'profiles.field.static_prefix.title': 'Static prefix addendum',
       'profiles.field.static_prefix.desc': 'Appended to the cacheable system prefix at session start.',
       'profiles.field.dynamic_tail.title': 'Dynamic tail re-anchor',
@@ -1268,12 +1307,41 @@
       'settings.notify_browser.desc': 'ハンドオフやターン完了時にデスクトップ通知を表示します。',
       'settings.notify_sound.label': '通知チャイム',
       'settings.notify_sound.desc': '要対応イベント時に控えめなチャイム音を鳴らします。',
+      'settings.notify_level.label': '通知するイベント範囲',
+      'settings.notify_level.desc': 'ブラウザ通知やチャイムを鳴らすイベントを段階別に絞ります。',
+      'settings.notify_level.all': 'すべて',
+      'settings.notify_level.attention': '要対応・エラー',
+      'settings.notify_level.critical': '重要のみ',
+      'settings.notify_detail.label': '通知に表示する内容',
+      'settings.notify_detail.desc': '通知本文に含める情報量を段階別に調整します。',
+      'settings.notify_detail.full': '詳細',
+      'settings.notify_detail.summary': '件名のみ',
+      'settings.notify_detail.minimal': '最小限',
       'settings.notify_permission.label': '通知の許可状態',
       'settings.notify_permission.request': '許可をリクエスト',
       'settings.notify_permission.test': '通知をテスト',
       'settings.notify_sound.test': 'チャイムをテスト',
-      'settings.notify_test.title': 'ace-lab 通知テスト',
+      'settings.notify_test.title': 'Ace Lab 通知テスト',
       'settings.notify_test.body': 'ブラウザ通知は正常に動作しています。',
+      'settings.passkeys.title': 'パスキー',
+      'settings.passkeys.desc': 'アクセストークンを入力せずに端末のパスキーやセキュリティキーで Ace Lab にログインできます。',
+      'settings.passkeys.name_placeholder': 'パスキー名（例: MacBook Touch ID）…',
+      'settings.passkeys.add': 'パスキーを登録',
+      'settings.passkeys.adding': '登録中…',
+      'settings.passkeys.empty': '登録済みのパスキーはまだありません。',
+      'settings.passkeys.remove': '削除',
+      'settings.passkeys.unavailable': 'パスキーは HTTPS または localhost 上の WebAuthn 対応ブラウザで利用できます。',
+      'settings.passkeys.added_toast': 'パスキー「{name}」を登録しました。',
+      'settings.passkeys.removed_toast': 'パスキーを削除しました。',
+      'settings.passkeys.last_used': '最終利用: {time}',
+      'settings.passkeys.never_used': '未使用',
+      'auth.title': 'サインインが必要です',
+      'auth.desc': '登録済みのパスキーまたはアクセストークンで Ace Lab にサインインしてください。',
+      'auth.passkey_signin': 'パスキーでサインイン',
+      'auth.passkey_signing_in': 'パスキーを待機中…',
+      'auth.or_token': 'またはアクセストークンを使用',
+      'auth.token_placeholder': 'アクセストークン…',
+      'auth.signin': 'サインイン',
       'settings.perm.granted': '許可済み',
       'settings.perm.default': '未要求',
       'settings.perm.denied': 'ブロック中',
@@ -1344,7 +1412,7 @@
       'settings.toast.notify_denied': 'ブラウザ通知がブロックされています。ブラウザのサイト設定から許可してください。',
       'settings.toast.notify_not_granted': '通知の許可が得られませんでした。',
       'settings.toast.notify_enabled': 'ブラウザ通知を有効にしました。',
-      'settings.toast.notify_test_title': 'ace-lab テスト通知',
+      'settings.toast.notify_test_title': 'Ace Lab テスト通知',
       'settings.toast.notify_test_body': 'ブラウザ通知は正常に動作しています。',
       'settings.toast.notify_test_sent': 'テスト通知を送信しました。',
       'settings.toast.notify_need_permission': '先にブラウザ通知を許可してください。',
@@ -1729,7 +1797,7 @@
       'profiles.field.force_tool_auto.title': 'ツール選択を自動に固定',
       'profiles.field.force_tool_auto.desc': 'エンジン固有のツール呼び出しループを防ぐため、常に tool_choice=auto を指定します。',
       'profiles.field.disable_native_tools.title': 'エンジン内蔵ツールを無効化',
-      'profiles.field.disable_native_tools.desc': 'すべてのファイル操作やコマンド実行を ace-lab MCP ツール経由のみに統一します。',
+      'profiles.field.disable_native_tools.desc': 'すべてのファイル操作やコマンド実行を Ace Lab MCP ツール経由のみに統一します。',
       'profiles.field.static_prefix.title': '静的プレフィックス追記',
       'profiles.field.static_prefix.desc': 'セッション開始時のキャッシュ可能なシステムプロンプト末尾に追記されます。',
       'profiles.field.dynamic_tail.title': '動的テール再固定テキスト',
@@ -1997,6 +2065,10 @@
     modalPrevFocus: null,
     modalLoadSeq: 0,
     authRequired: false,
+    passkeyAvailable: false,
+    passkeys: [],
+    passkeysBusy: false,
+    clientTabId: `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
     nowObserver: null,
     flowNowAnchor: null,
     flowCompactMode: null,
@@ -2117,8 +2189,8 @@
     return hex ? `${hex.slice(0, 6)}…${hex.slice(-4)}` : '';
   }
 
-  function monogramHTML(mono, tone) {
-    return `<span class="monogram" data-tone="${safeTone(tone)}">${esc(mono || 'GN')}</span>`;
+  function monogramHTML(mono) {
+    return `<span class="monogram" data-tone="neutral">${esc(mono || 'GN')}</span>`;
   }
 
   function nextClientID() {
@@ -2778,30 +2850,48 @@
     };
   }
 
-  function setSessionComposerInput(sid, payload) {
+  function setSessionComposerInput(sid, payload, opts) {
     if (!sid) return;
     if (!state.sessionInputs || typeof state.sessionInputs !== 'object') {
       state.sessionInputs = {};
     }
+    const o = opts && typeof opts === 'object' ? opts : {};
     const text = String((payload && payload.text) || '');
     const attachments = cloneAttachments(payload && payload.attachments);
+    const prev = state.sessionInputs[sid] || null;
     if (!text.trim() && attachments.length === 0) {
+      if (!prev) return;
       delete state.sessionInputs[sid];
-    } else {
-      state.sessionInputs[sid] = {
-        text,
-        attachments,
-        updated_at: Date.now()
-      };
+      persistSessionInputsToStorage();
+      if (!o.skipRemote) {
+        scheduleSessionInputSync(sid, null, Boolean(o.immediate));
+      }
+      return;
     }
+    if (prev && sessionInputEquals(prev, { text, attachments })) {
+      return;
+    }
+    const updatedAt = Number(payload && payload.updated_at) > 0 ? Number(payload.updated_at) : Date.now();
+    state.sessionInputs[sid] = {
+      text,
+      attachments,
+      updated_at: updatedAt
+    };
     persistSessionInputsToStorage();
+    if (!o.skipRemote) {
+      scheduleSessionInputSync(sid, state.sessionInputs[sid], Boolean(o.immediate));
+    }
   }
 
-  function clearSessionComposerInput(sid) {
+  function clearSessionComposerInput(sid, opts) {
     if (!sid || !state.sessionInputs) return;
+    const o = opts && typeof opts === 'object' ? opts : {};
     if (Object.prototype.hasOwnProperty.call(state.sessionInputs, sid)) {
       delete state.sessionInputs[sid];
       persistSessionInputsToStorage();
+      if (!o.skipRemote) {
+        scheduleSessionInputSync(sid, null, true);
+      }
     }
   }
 
@@ -2854,6 +2944,64 @@
     return rec;
   }
 
+  function attachmentsEqual(a, b) {
+    const la = Array.isArray(a) ? a : [];
+    const lb = Array.isArray(b) ? b : [];
+    if (la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i++) {
+      if (!la[i] || !lb[i]) return false;
+      if (
+        String(la[i].sha256 || '') !== String(lb[i].sha256 || '') ||
+        String(la[i].name || '') !== String(lb[i].name || '') ||
+        String(la[i].mime_type || '') !== String(lb[i].mime_type || '')
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function sessionInputEquals(a, b) {
+    if (!a || !b) return false;
+    return String(a.text || '') === String(b.text || '') && attachmentsEqual(a.attachments, b.attachments);
+  }
+
+  function stringArraysEqual(a, b) {
+    const la = Array.isArray(a) ? a : [];
+    const lb = Array.isArray(b) ? b : [];
+    if (la.length !== lb.length) return false;
+    for (let i = 0; i < la.length; i++) {
+      if (String(la[i] || '') !== String(lb[i] || '')) return false;
+    }
+    return true;
+  }
+
+  function draftContentEquals(a, b) {
+    if (!a || !b) return false;
+    return (
+      String(a.primary_project_id || '') === String(b.primary_project_id || '') &&
+      stringArraysEqual(a.linked_project_ids, b.linked_project_ids) &&
+      String(a.text || '') === String(b.text || '') &&
+      attachmentsEqual(a.attachments, b.attachments) &&
+      (a.mode === 'ask_plan' ? 'ask_plan' : 'act') === (b.mode === 'ask_plan' ? 'ask_plan' : 'act') &&
+      Boolean(a.unattended_mode) === Boolean(b.unattended_mode) &&
+      String(a.role_id || 'implementer') === String(b.role_id || 'implementer') &&
+      String(a.model_id || '') === String(b.model_id || '') &&
+      String(a.engine_id || '') === String(b.engine_id || '') &&
+      String(a.behavior_profile_id || '') === String(b.behavior_profile_id || '') &&
+      String(a.effort || '').trim().toLowerCase() === String(b.effort || '').trim().toLowerCase() &&
+      Boolean(a.explicitly_saved) === Boolean(b.explicitly_saved)
+    );
+  }
+
+  function sortNewDraftsList(list) {
+    return list.sort((a, b) => {
+      const diff = Number((b && b.created_at) || 0) - Number((a && a.created_at) || 0);
+      if (diff !== 0) return diff;
+      return String((a && a.id) || '').localeCompare(String((b && b.id) || ''));
+    });
+  }
+
   function loadNewDraftsFromStorage() {
     try {
       const raw = localStorage.getItem(NEW_DRAFTS_KEY);
@@ -2874,7 +3022,7 @@
         seen.add(norm.id);
         list.push(norm);
       }
-      list.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+      sortNewDraftsList(list);
       state.newDrafts = list.slice(0, MAX_NEW_DRAFTS);
     } catch (err) {
       state.newDrafts = [];
@@ -2884,7 +3032,7 @@
 
   function persistNewDraftsToStorage() {
     const list = Array.isArray(state.newDrafts) ? state.newDrafts.slice() : [];
-    list.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    sortNewDraftsList(list);
     state.newDrafts = list.slice(0, MAX_NEW_DRAFTS);
     try {
       localStorage.setItem(NEW_DRAFTS_KEY, JSON.stringify(state.newDrafts));
@@ -2898,47 +3046,62 @@
     return state.newDrafts.find((d) => d && d.id === draftId) || null;
   }
 
-  function upsertNewDraft(draft) {
+  function upsertNewDraft(draft, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
     const norm = normalizeDraftRecord(draft);
     if (!norm) return null;
     norm.title = deriveDraftTitle(norm);
-    norm.updated_at = Date.now();
     if (!Array.isArray(state.newDrafts)) state.newDrafts = [];
     const idx = state.newDrafts.findIndex((d) => d && d.id === norm.id);
     if (idx >= 0) {
-      norm.created_at = state.newDrafts[idx].created_at || norm.created_at;
+      const existing = state.newDrafts[idx];
+      norm.created_at = existing.created_at || norm.created_at;
+      if (!o.preserveUpdatedAt) {
+        norm.updated_at = Date.now();
+      }
       state.newDrafts[idx] = norm;
     } else {
+      if (!o.preserveUpdatedAt) {
+        norm.updated_at = Date.now();
+      }
       state.newDrafts.unshift(norm);
     }
     persistNewDraftsToStorage();
+    if (!o.skipRemote) {
+      schedulePromptDraftSync(norm.id, norm, Boolean(o.immediate));
+    }
     return norm;
   }
 
-  function deleteNewDraft(draftId) {
+  function deleteNewDraft(draftId, opts) {
     if (!draftId || !Array.isArray(state.newDrafts)) return false;
+    const o = opts && typeof opts === 'object' ? opts : {};
     const before = state.newDrafts.length;
     state.newDrafts = state.newDrafts.filter((d) => d && d.id !== draftId);
     if (state.newDrafts.length !== before) {
       persistNewDraftsToStorage();
+      if (!o.skipRemote) {
+        schedulePromptDraftSync(draftId, null, true);
+      }
       return true;
     }
     return false;
   }
 
-  function syncActiveComposerToState() {
+  function syncActiveComposerToState(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
     const inp = el('chat-in');
     const text = inp ? String(inp.value || '') : '';
     const atts = cloneAttachments(state.attachments);
 
     if (state.currentSessionId && !state.draft) {
-      setSessionComposerInput(state.currentSessionId, { text, attachments: atts });
+      setSessionComposerInput(state.currentSessionId, { text, attachments: atts }, { immediate: Boolean(o.immediate) });
       return;
     }
 
     if (!state.currentSessionId && state.draft) {
-      const wasSaved = Boolean(findNewDraft(state.draft.id));
-      const wasTopSaved = Boolean(wasSaved && state.newDrafts[0] && state.newDrafts[0].id === state.draft.id);
+      const existingSaved = findNewDraft(state.draft.id);
+      const wasSaved = Boolean(existingSaved);
       const prevTitle = String(state.draft.title || '');
       const prevPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
       const prevAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
@@ -2948,19 +3111,23 @@
       state.draft.attachments = atts;
       state.draft.mode = state.draftMode || state.draft.mode || 'act';
       state.draft.unattended_mode = Boolean(state.draftUnattended);
-      state.draft.updated_at = Date.now();
+
       if (hasDraftContent(state.draft) || state.draft.explicitly_saved) {
         state.draft.title = deriveDraftTitle(state.draft);
-        upsertNewDraft(state.draft);
+        if (!existingSaved || !draftContentEquals(existingSaved, state.draft)) {
+          state.draft.updated_at = Date.now();
+          upsertNewDraft(state.draft, { immediate: Boolean(o.immediate) });
+        }
       } else {
         state.draft.title = state.draft.primary_project_id
           ? (projectByID(state.draft.primary_project_id)?.display_name || 'New session')
           : 'General';
-        deleteNewDraft(state.draft.id);
+        if (wasSaved) {
+          deleteNewDraft(state.draft.id);
+        }
       }
 
       const nowSaved = Boolean(findNewDraft(state.draft.id));
-      const nowTopSaved = Boolean(nowSaved && state.newDrafts[0] && state.newDrafts[0].id === state.draft.id);
       const nextTitle = String(state.draft.title || '');
       const nextPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
       const nextAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
@@ -2969,7 +3136,7 @@
 
       if (
         typeof AceLab.renderSessionLists === 'function' &&
-        (hasActiveSearch || wasSaved !== nowSaved || wasTopSaved !== nowTopSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen)
+        (hasActiveSearch || wasSaved !== nowSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen)
       ) {
         AceLab.renderSessionLists();
       }
@@ -3005,6 +3172,327 @@
     }
     if (typeof AceLab.renderComposerActions === 'function') {
       AceLab.renderComposerActions();
+    }
+  }
+
+  const DRAFT_SYNC_DEBOUNCE_MS = 350;
+  const pendingPromptSync = new Map();
+  const pendingSessionSync = new Map();
+
+  function sendDraftRequest(url, method, bodyObj, useKeepalive) {
+    if (typeof fetch !== 'function') return Promise.resolve();
+    const opts = {
+      method,
+      credentials: 'same-origin',
+      headers: {}
+    };
+    if (useKeepalive) opts.keepalive = true;
+    if (bodyObj !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(bodyObj);
+    }
+    try {
+      return Promise.resolve(fetch(url, opts)).catch(() => {});
+    } catch (err) {
+      return Promise.resolve();
+    }
+  }
+
+  function pushPromptDraftToServer(draftId, draftObj, useKeepalive) {
+    if (!draftId || !state.hydrated || state.authRequired) return;
+    if (!draftObj) {
+      const url = `/api/v1/drafts/prompts/${encodeURIComponent(draftId)}?source_client_id=${encodeURIComponent(state.clientTabId || '')}`;
+      sendDraftRequest(url, 'DELETE', undefined, useKeepalive);
+      return;
+    }
+    const payload = {
+      primary_project_id: draftObj.primary_project_id || null,
+      linked_project_ids: Array.isArray(draftObj.linked_project_ids) ? draftObj.linked_project_ids.slice() : [],
+      title: String(draftObj.title || ''),
+      text: String(draftObj.text || ''),
+      attachments: cloneAttachments(draftObj.attachments),
+      mode: draftObj.mode === 'ask_plan' ? 'ask_plan' : 'act',
+      unattended_mode: Boolean(draftObj.unattended_mode),
+      user_overridden_controls: Boolean(draftObj.user_overridden_controls),
+      role_id: String(draftObj.role_id || 'implementer'),
+      model_id: draftObj.model_id || null,
+      engine_id: draftObj.engine_id || null,
+      behavior_profile_id: draftObj.behavior_profile_id || null,
+      effort: String(draftObj.effort || '').trim().toLowerCase(),
+      explicitly_saved: Boolean(draftObj.explicitly_saved),
+      created_at: Number(draftObj.created_at || Date.now()),
+      updated_at: Number(draftObj.updated_at || Date.now()),
+      source_client_id: String(state.clientTabId || '')
+    };
+    sendDraftRequest(`/api/v1/drafts/prompts/${encodeURIComponent(draftId)}`, 'PUT', payload, useKeepalive);
+  }
+
+  function pushSessionInputToServer(sid, inputObj, useKeepalive) {
+    if (!sid || !state.hydrated || state.authRequired) return;
+    if (!inputObj || (!String(inputObj.text || '').trim() && (!Array.isArray(inputObj.attachments) || inputObj.attachments.length === 0))) {
+      const url = `/api/v1/drafts/sessions/${encodeURIComponent(sid)}?source_client_id=${encodeURIComponent(state.clientTabId || '')}`;
+      sendDraftRequest(url, 'DELETE', undefined, useKeepalive);
+      return;
+    }
+    const payload = {
+      text: String(inputObj.text || ''),
+      attachments: cloneAttachments(inputObj.attachments),
+      updated_at: Number(inputObj.updated_at || Date.now()),
+      source_client_id: String(state.clientTabId || '')
+    };
+    sendDraftRequest(`/api/v1/drafts/sessions/${encodeURIComponent(sid)}`, 'PUT', payload, useKeepalive);
+  }
+
+  function schedulePromptDraftSync(draftId, draftObj, immediate) {
+    if (!draftId || !state.hydrated || state.authRequired) return;
+    const prev = pendingPromptSync.get(draftId);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    if (immediate) {
+      pendingPromptSync.delete(draftId);
+      pushPromptDraftToServer(draftId, draftObj, false);
+      return;
+    }
+    const entry = {
+      draft: draftObj ? normalizeDraftRecord(draftObj) : null,
+      timer: setTimeout(() => {
+        pendingPromptSync.delete(draftId);
+        pushPromptDraftToServer(draftId, entry.draft, false);
+      }, DRAFT_SYNC_DEBOUNCE_MS)
+    };
+    pendingPromptSync.set(draftId, entry);
+  }
+
+  function scheduleSessionInputSync(sid, inputObj, immediate) {
+    if (!sid || !state.hydrated || state.authRequired) return;
+    const prev = pendingSessionSync.get(sid);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    if (immediate) {
+      pendingSessionSync.delete(sid);
+      pushSessionInputToServer(sid, inputObj, false);
+      return;
+    }
+    const entry = {
+      input: inputObj ? { text: String(inputObj.text || ''), attachments: cloneAttachments(inputObj.attachments), updated_at: Number(inputObj.updated_at || Date.now()) } : null,
+      timer: setTimeout(() => {
+        pendingSessionSync.delete(sid);
+        pushSessionInputToServer(sid, entry.input, false);
+      }, DRAFT_SYNC_DEBOUNCE_MS)
+    };
+    pendingSessionSync.set(sid, entry);
+  }
+
+  function flushPendingDraftSync(useKeepalive) {
+    for (const [draftId, entry] of pendingPromptSync.entries()) {
+      if (entry && entry.timer) clearTimeout(entry.timer);
+      pendingPromptSync.delete(draftId);
+      pushPromptDraftToServer(draftId, entry ? entry.draft : null, Boolean(useKeepalive));
+    }
+    for (const [sid, entry] of pendingSessionSync.entries()) {
+      if (entry && entry.timer) clearTimeout(entry.timer);
+      pendingSessionSync.delete(sid);
+      pushSessionInputToServer(sid, entry ? entry.input : null, Boolean(useKeepalive));
+    }
+  }
+
+  function mergeServerDrafts(serverPrompts, serverInputs) {
+    let sidebarChanged = false;
+    if (Array.isArray(serverPrompts)) {
+      const mergedMap = new Map();
+      const serverIds = new Set();
+      for (const raw of serverPrompts) {
+        const norm = normalizeDraftRecord(raw);
+        if (!norm) continue;
+        serverIds.add(norm.id);
+        mergedMap.set(norm.id, norm);
+      }
+      const localList = Array.isArray(state.newDrafts) ? state.newDrafts : [];
+      for (const local of localList) {
+        if (!local || !local.id) continue;
+        const srv = mergedMap.get(local.id);
+        if (!srv) {
+          if (hasDraftContent(local) || local.explicitly_saved) {
+            mergedMap.set(local.id, local);
+            pushPromptDraftToServer(local.id, local, false);
+          }
+        } else if (Number(local.updated_at || 0) > Number(srv.updated_at || 0)) {
+          mergedMap.set(local.id, local);
+          pushPromptDraftToServer(local.id, local, false);
+        }
+      }
+      const nextList = Array.from(mergedMap.values());
+      sortNewDraftsList(nextList);
+      state.newDrafts = nextList.slice(0, MAX_NEW_DRAFTS);
+      persistNewDraftsToStorage();
+      sidebarChanged = true;
+      if (!state.currentSessionId && state.draft && serverIds.has(state.draft.id)) {
+        const synced = mergedMap.get(state.draft.id);
+        if (synced && Number(synced.updated_at || 0) > Number(state.draft.updated_at || 0)) {
+          state.draft = Object.assign({}, synced, {
+            linked_project_ids: synced.linked_project_ids.slice(),
+            attachments: cloneAttachments(synced.attachments)
+          });
+          restoreComposerFromActiveTarget();
+        }
+      }
+    }
+
+    if (serverInputs && typeof serverInputs === 'object' && !Array.isArray(serverInputs)) {
+      const nextInputs = Object.assign({}, state.sessionInputs || {});
+      for (const sid of Object.keys(serverInputs)) {
+        const srv = serverInputs[sid];
+        if (!srv || typeof srv !== 'object') continue;
+        const text = String(srv.text || '');
+        const attachments = cloneAttachments(srv.attachments);
+        const updatedAt = Number(srv.updated_at || 0);
+        if (!text.trim() && attachments.length === 0) continue;
+        const local = nextInputs[sid];
+        if (!local || updatedAt >= Number(local.updated_at || 0)) {
+          nextInputs[sid] = { text, attachments, updated_at: updatedAt };
+          if (state.currentSessionId === sid && !state.draft && (!local || updatedAt > Number(local.updated_at || 0))) {
+            const inp = el('chat-in');
+            if (inp && inp.value !== text) {
+              inp.value = text;
+            }
+            state.attachments = cloneAttachments(attachments);
+            if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+            if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+            if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+          }
+        }
+      }
+      for (const sid of Object.keys(nextInputs)) {
+        const local = nextInputs[sid];
+        const srv = serverInputs[sid];
+        if (!srv || Number(local.updated_at || 0) > Number((srv && srv.updated_at) || 0)) {
+          pushSessionInputToServer(sid, local, false);
+        }
+      }
+      state.sessionInputs = pruneSessionInputsMap(nextInputs);
+      persistSessionInputsToStorage();
+    }
+
+    if (sidebarChanged && typeof AceLab.renderSidebar === 'function') {
+      AceLab.renderSidebar();
+    }
+  }
+
+  function applyRemoteDraftEvent(rawPayload) {
+    let payload = rawPayload;
+    if (typeof rawPayload === 'string') {
+      try {
+        payload = JSON.parse(rawPayload);
+      } catch (err) {
+        return false;
+      }
+    }
+    if (!payload || typeof payload !== 'object') return false;
+    if (payload.source_client_id && payload.source_client_id === state.clientTabId) {
+      return false;
+    }
+    if (payload.scope === 'prompt') {
+      if (payload.op === 'delete' && payload.id) {
+        const removed = deleteNewDraft(String(payload.id), { skipRemote: true });
+        if (removed && typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
+        return removed;
+      }
+      if (payload.op === 'upsert' && payload.draft && payload.draft.id) {
+        const incoming = normalizeDraftRecord(payload.draft);
+        if (!incoming) return false;
+        const existing = findNewDraft(incoming.id);
+        if (existing && Number(existing.updated_at || 0) > Number(incoming.updated_at || 0)) {
+          return false;
+        }
+        upsertNewDraft(incoming, { skipRemote: true, preserveUpdatedAt: true });
+        if (!state.currentSessionId && state.draft && state.draft.id === incoming.id) {
+          state.draft = Object.assign({}, incoming, {
+            linked_project_ids: incoming.linked_project_ids.slice(),
+            attachments: cloneAttachments(incoming.attachments)
+          });
+          restoreComposerFromActiveTarget();
+          if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+          if (typeof AceLab.updateDraftStatusUI === 'function') AceLab.updateDraftStatusUI();
+        }
+        if (typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
+        return true;
+      }
+    } else if (payload.scope === 'session_input' && payload.session_id) {
+      const sid = String(payload.session_id);
+      if (payload.op === 'delete') {
+        const existing = state.sessionInputs && state.sessionInputs[sid];
+        if (existing && payload.updated_at && Number(existing.updated_at || 0) > Number(payload.updated_at)) {
+          return false;
+        }
+        clearSessionComposerInput(sid, { skipRemote: true });
+        if (state.currentSessionId === sid && !state.draft) {
+          const inp = el('chat-in');
+          if (inp) inp.value = '';
+          state.attachments = [];
+          if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+          if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
+        return true;
+      }
+      if (payload.op === 'upsert' && payload.input && typeof payload.input === 'object') {
+        const existing = state.sessionInputs && state.sessionInputs[sid];
+        const incomingTs = Number(payload.input.updated_at || 0);
+        if (existing && incomingTs > 0 && Number(existing.updated_at || 0) > incomingTs) {
+          return false;
+        }
+        setSessionComposerInput(sid, payload.input, { skipRemote: true });
+        if (state.currentSessionId === sid && !state.draft) {
+          const inp = el('chat-in');
+          const nextText = String(payload.input.text || '');
+          if (inp && inp.value !== nextText) inp.value = nextText;
+          state.attachments = cloneAttachments(payload.input.attachments);
+          if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+          if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function base64URLToBytes(b64url) {
+    const raw = String(b64url || '').replace(/-/g, '+').replace(/_/g, '/');
+    const pad = raw.length % 4 === 0 ? '' : '='.repeat(4 - (raw.length % 4));
+    const bin = atob(raw + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function bytesToBase64URL(buf) {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf || 0);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  }
+
+  function isWebAuthnSupported() {
+    try {
+      return Boolean(
+        typeof window !== 'undefined' &&
+        window &&
+        typeof window.PublicKeyCredential === 'function' &&
+        typeof navigator !== 'undefined' &&
+        navigator &&
+        navigator.credentials &&
+        typeof navigator.credentials.create === 'function' &&
+        typeof navigator.credentials.get === 'function'
+      );
+    } catch (err) {
+      return false;
     }
   }
 
@@ -3699,7 +4187,7 @@
         if (typeof NotifCtor === 'function' && NotifCtor.permission === 'granted') {
           const nOpts = { body: String(body || '') };
           if (o.tag) nOpts.tag = String(o.tag);
-          const notif = new NotifCtor(String(title || 'ace-lab'), nOpts);
+          const notif = new NotifCtor(String(title || 'Ace Lab'), nOpts);
           if (typeof o.onClick === 'function') {
             notif.onclick = o.onClick;
           }
@@ -3814,6 +4302,12 @@
     deleteNewDraft,
     syncActiveComposerToState,
     restoreComposerFromActiveTarget,
+    flushPendingDraftSync,
+    mergeServerDrafts,
+    applyRemoteDraftEvent,
+    base64URLToBytes,
+    bytesToBase64URL,
+    isWebAuthnSupported,
     lowestQuota,
     isPhoneViewport,
     formatElapsed,

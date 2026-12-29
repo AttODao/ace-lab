@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 9
+const CurrentSchemaVersion = 10
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -552,5 +552,37 @@ CREATE TABLE flow_node_meta_v9_new (
     git_branch     TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (run_id, node_id),
     FOREIGN KEY (run_id, node_id) REFERENCES flow_nodes_v9_new(run_id, id) ON DELETE CASCADE
+);
+`
+
+// schemaV10PasskeysAndDraftsSQL creates the v10 WebAuthn passkey credentials and
+// cross-browser shared prompt draft / unsent reply tables.
+const schemaV10PasskeysAndDraftsSQL = `
+CREATE TABLE IF NOT EXISTS webauthn_credentials (
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL,
+    public_key_cose BLOB NOT NULL,
+    alg             INTEGER NOT NULL,
+    aaguid          TEXT NOT NULL DEFAULT '',
+    transports_json TEXT NOT NULL DEFAULT '[]',
+    sign_count      INTEGER NOT NULL DEFAULT 0,
+    created_at      INTEGER NOT NULL,
+    last_used_at    INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS prompt_drafts (
+    id                 TEXT PRIMARY KEY,
+    primary_project_id TEXT,
+    payload_json       TEXT NOT NULL,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prompt_drafts_created ON prompt_drafts(created_at DESC, id ASC);
+
+CREATE TABLE IF NOT EXISTS session_draft_inputs (
+    session_id       TEXT PRIMARY KEY,
+    text             TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    updated_at       INTEGER NOT NULL
 );
 `

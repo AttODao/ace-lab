@@ -872,29 +872,51 @@
     const sumLower = sumText.toLowerCase();
     let title = '';
     let body = sumText;
+    let severity = 'all';
 
     if (kind === 'handoff_card') {
-      title = 'ace-lab · Handoff required';
+      severity = 'critical';
+      title = 'Ace Lab · Handoff required';
       body = sumText || 'A session raised a handoff card and needs your decision.';
     } else if (kind === 'error') {
-      title = 'ace-lab · Error';
+      severity = 'attention';
+      title = 'Ace Lab · Error';
       body = sumText || 'A session encountered an error.';
     } else if (kind === 'state_delta') {
       if (sumLower.includes('cleared') || sumLower.includes('unlocked')) return;
       if (!sumLower.includes('3-strike') && !sumLower.includes('locked')) return;
-      title = 'ace-lab · Session locked';
+      severity = 'critical';
+      title = 'Ace Lab · Session locked';
       body = sumText || 'Editing is locked after consecutive gate failures.';
     } else if (kind === 'flow_node_done') {
       if (!isFlowFailureEvent(summary, payload)) return;
-      title = 'ace-lab · Flow node failed';
+      severity = 'attention';
+      title = 'Ace Lab · Flow node failed';
       body = sumText || 'A flow node failed.';
     } else if (kind === 'assistant_message') {
       if (typeof document === 'undefined' || !document || document.hidden !== true) return;
+      severity = 'all';
       const sess = typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(sessionID) : null;
-      title = sess && sess.title ? `ace-lab · ${sess.title}` : 'ace-lab · Reply ready';
+      title = sess && sess.title ? `Ace Lab · ${sess.title}` : 'Ace Lab · Reply ready';
       body = sumText ? sumText.slice(0, 140) : 'Assistant finished responding.';
     } else {
       return;
+    }
+
+    const notifyLevel = String((state.settings && state.settings.notify_level) || 'all').trim();
+    if (notifyLevel === 'critical' && severity !== 'critical') {
+      return;
+    }
+    if (notifyLevel === 'attention' && severity === 'all') {
+      return;
+    }
+
+    const notifyDetail = String((state.settings && state.settings.notify_detail) || 'full').trim();
+    if (notifyDetail === 'summary') {
+      body = '';
+    } else if (notifyDetail === 'minimal') {
+      title = 'Ace Lab';
+      body = '';
     }
 
     AceLab.triggerBrowserNotification(title, body, {
@@ -1092,6 +1114,12 @@
     if (raw.seq === 0 && kind === 'projects_updated') {
       if (triggerSideEffects !== false) {
         handleProjectsUpdated(payload);
+      }
+      return false;
+    }
+    if (raw.seq === 0 && kind === 'drafts_updated') {
+      if (triggerSideEffects !== false && typeof AceLab.applyRemoteDraftEvent === 'function') {
+        AceLab.applyRemoteDraftEvent(payload);
       }
       return false;
     }
@@ -1360,6 +1388,13 @@
           }
         }
       }
+    }
+
+    if (
+      typeof AceLab.mergeServerDrafts === 'function' &&
+      (Array.isArray(data.prompt_drafts) || (data.session_inputs && typeof data.session_inputs === 'object'))
+    ) {
+      AceLab.mergeServerDrafts(data.prompt_drafts, data.session_inputs);
     }
 
     const all = allSessionsFlat();

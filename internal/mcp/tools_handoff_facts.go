@@ -526,6 +526,8 @@ type SettingsPatchRequest struct {
 	HideFlowSessions          *bool                                   `json:"hide_flow_sessions,omitempty"`
 	NotifyBrowser             *bool                                   `json:"notify_browser,omitempty"`
 	NotifySound               *bool                                   `json:"notify_sound,omitempty"`
+	NotifyLevel               *string                                 `json:"notify_level,omitempty"`
+	NotifyDetail              *string                                 `json:"notify_detail,omitempty"`
 	MaxWarmWorkers            *int                                    `json:"max_warm_workers,omitempty"`
 	LightConcurrency          *int                                    `json:"light_concurrency,omitempty"`
 	HeavyConcurrency          *int                                    `json:"heavy_concurrency,omitempty"`
@@ -836,7 +838,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -852,6 +854,8 @@ func workspaceAdminToolSpecs() []ToolSpec {
 							"hide_flow_sessions": map[string]any{"type": "boolean"},
 							"notify_browser":     map[string]any{"type": "boolean"},
 							"notify_sound":       map[string]any{"type": "boolean"},
+							"notify_level":       map[string]any{"type": "string", "enum": []string{"all", "attention", "critical"}},
+							"notify_detail":      map[string]any{"type": "string", "enum": []string{"full", "summary", "minimal"}},
 							"max_warm_workers":   map[string]any{"type": "integer", "minimum": 0},
 							"light_concurrency":  map[string]any{"type": "integer", "minimum": 0},
 							"heavy_concurrency":  map[string]any{"type": "integer", "minimum": 0},

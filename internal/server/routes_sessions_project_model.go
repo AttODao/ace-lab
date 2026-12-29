@@ -3133,6 +3133,8 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		HideFlowSessions:          req.HideFlowSessions,
 		NotifyBrowser:             req.NotifyBrowser,
 		NotifySound:               req.NotifySound,
+		NotifyLevel:               req.NotifyLevel,
+		NotifyDetail:              req.NotifyDetail,
 		MaxWarmWorkers:            req.MaxWarmWorkers,
 		LightConcurrency:          req.LightConcurrency,
 		HeavyConcurrency:          req.HeavyConcurrency,

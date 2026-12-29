@@ -5796,7 +5796,7 @@
         <div class="profile-field-row">
           <div class="setting-meta">
             <div class="setting-title">${esc(tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'))}</div>
-            <div class="setting-desc">${esc(tr('profiles.field.disable_native_tools.desc', 'Route all file and command work exclusively through ace-lab MCP tools.', 'すべてのファイル操作やコマンド実行を ace-lab MCP ツール経由のみに統一します。'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.disable_native_tools.desc', 'Route all file and command work exclusively through Ace Lab MCP tools.', 'すべてのファイル操作やコマンド実行を Ace Lab MCP ツール経由のみに統一します。'))}</div>
           </div>
           <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.disable_native_tools', Boolean(ep.disable_native_tools), tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'), isSaving)}</div>
         </div>

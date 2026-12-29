@@ -423,12 +423,23 @@ body.is-resizing-row {
   color: var(--ef-fg-dim);
   flex-shrink: 0;
 }
+.brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding-right: 4px;
+}
+.brand-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ef-green);
+}
 .brand-wordmark {
   color: var(--ef-green);
-  letter-spacing: 0.8px;
-  font-size: 12px;
+  letter-spacing: 0.4px;
+  font-size: 13px;
   font-weight: 700;
-  padding-right: 4px;
 }
 .top-group {
   display: flex;
@@ -512,7 +523,7 @@ body.is-resizing-row {
   font-weight: 600;
 }
 
-/* ===== Opaque High-Contrast Monograms (exact spec.md §5.4) ===== */
+/* ===== Monochrome High-Contrast Monograms ===== */
 .monogram {
   display: inline-flex;
   align-items: center;
@@ -526,15 +537,18 @@ body.is-resizing-row {
   font-weight: 700;
   letter-spacing: 0.3px;
   flex-shrink: 0;
+  background: var(--ef-tint-neutral);
+  color: var(--ef-fg);
+  box-shadow: inset 0 0 0 1px rgba(240,230,206,.35);
 }
-.monogram[data-tone="aqua"]    { background: var(--ef-tint-aqua);    color: var(--ef-aqua);   box-shadow: inset 0 0 0 1px rgba(146,214,164,.45); }
-.monogram[data-tone="yellow"]  { background: var(--ef-tint-yellow);  color: var(--ef-yellow); box-shadow: inset 0 0 0 1px rgba(240,213,146,.50); }
-.monogram[data-tone="blue"]    { background: var(--ef-tint-blue);    color: var(--ef-blue);   box-shadow: inset 0 0 0 1px rgba(139,209,201,.45); }
-.monogram[data-tone="orange"]  { background: var(--ef-tint-orange);  color: var(--ef-orange); box-shadow: inset 0 0 0 1px rgba(245,170,132,.45); }
-.monogram[data-tone="green"]   { background: var(--ef-tint-green);   color: var(--ef-green);  box-shadow: inset 0 0 0 1px rgba(184,214,141,.45); }
-.monogram[data-tone="purple"]  { background: var(--ef-tint-purple);  color: var(--ef-purple); box-shadow: inset 0 0 0 1px rgba(232,172,201,.45); }
-.monogram[data-tone="red"]     { background: var(--ef-tint-red);     color: var(--ef-red);    box-shadow: inset 0 0 0 1px rgba(250,155,157,.45); }
-.monogram[data-tone="neutral"] { background: var(--ef-tint-neutral); color: var(--ef-fg);     box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="aqua"]    { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="yellow"]  { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="blue"]    { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="orange"]  { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="green"]   { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="purple"]  { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="red"]     { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
+.monogram[data-tone="neutral"] { background: var(--ef-tint-neutral); color: var(--ef-fg); box-shadow: inset 0 0 0 1px rgba(240,230,206,.35); }
 
 .sdot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 .sdot.green  { background: var(--ef-green); }
@@ -5235,13 +5249,14 @@ html[data-theme="everforest-light"] .dag-node.selected {
 html[data-theme="everforest-light"] #toast {
   box-shadow: 0 10px 26px rgba(35, 42, 46, 0.18), 0 0 0 1px var(--hairline);
 }
-html[data-theme="everforest-light"] .monogram[data-tone="aqua"]    { box-shadow: inset 0 0 0 1px rgba(24, 107, 75, 0.34); }
-html[data-theme="everforest-light"] .monogram[data-tone="yellow"]  { box-shadow: inset 0 0 0 1px rgba(122, 84, 0, 0.36); }
-html[data-theme="everforest-light"] .monogram[data-tone="blue"]    { box-shadow: inset 0 0 0 1px rgba(27, 94, 115, 0.34); }
-html[data-theme="everforest-light"] .monogram[data-tone="orange"]  { box-shadow: inset 0 0 0 1px rgba(150, 60, 20, 0.34); }
-html[data-theme="everforest-light"] .monogram[data-tone="green"]   { box-shadow: inset 0 0 0 1px rgba(59, 105, 24, 0.34); }
-html[data-theme="everforest-light"] .monogram[data-tone="purple"]  { box-shadow: inset 0 0 0 1px rgba(125, 52, 100, 0.34); }
-html[data-theme="everforest-light"] .monogram[data-tone="red"]     { box-shadow: inset 0 0 0 1px rgba(161, 38, 44, 0.34); }
+html[data-theme="everforest-light"] .monogram,
+html[data-theme="everforest-light"] .monogram[data-tone="aqua"],
+html[data-theme="everforest-light"] .monogram[data-tone="yellow"],
+html[data-theme="everforest-light"] .monogram[data-tone="blue"],
+html[data-theme="everforest-light"] .monogram[data-tone="orange"],
+html[data-theme="everforest-light"] .monogram[data-tone="green"],
+html[data-theme="everforest-light"] .monogram[data-tone="purple"],
+html[data-theme="everforest-light"] .monogram[data-tone="red"],
 html[data-theme="everforest-light"] .monogram[data-tone="neutral"] { box-shadow: inset 0 0 0 1px rgba(35, 42, 46, 0.24); }
 html[data-theme="everforest-light"] .btn.primary:not(:disabled):hover,
 html[data-theme="everforest-light"] .btn.soft-ok:not(:disabled):hover,
@@ -5291,13 +5306,14 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   html[data-theme="system"] #toast {
     box-shadow: 0 10px 26px rgba(35, 42, 46, 0.18), 0 0 0 1px var(--hairline);
   }
-  html[data-theme="system"] .monogram[data-tone="aqua"]    { box-shadow: inset 0 0 0 1px rgba(24, 107, 75, 0.34); }
-  html[data-theme="system"] .monogram[data-tone="yellow"]  { box-shadow: inset 0 0 0 1px rgba(122, 84, 0, 0.36); }
-  html[data-theme="system"] .monogram[data-tone="blue"]    { box-shadow: inset 0 0 0 1px rgba(27, 94, 115, 0.34); }
-  html[data-theme="system"] .monogram[data-tone="orange"]  { box-shadow: inset 0 0 0 1px rgba(150, 60, 20, 0.34); }
-  html[data-theme="system"] .monogram[data-tone="green"]   { box-shadow: inset 0 0 0 1px rgba(59, 105, 24, 0.34); }
-  html[data-theme="system"] .monogram[data-tone="purple"]  { box-shadow: inset 0 0 0 1px rgba(125, 52, 100, 0.34); }
-  html[data-theme="system"] .monogram[data-tone="red"]     { box-shadow: inset 0 0 0 1px rgba(161, 38, 44, 0.34); }
+  html[data-theme="system"] .monogram,
+  html[data-theme="system"] .monogram[data-tone="aqua"],
+  html[data-theme="system"] .monogram[data-tone="yellow"],
+  html[data-theme="system"] .monogram[data-tone="blue"],
+  html[data-theme="system"] .monogram[data-tone="orange"],
+  html[data-theme="system"] .monogram[data-tone="green"],
+  html[data-theme="system"] .monogram[data-tone="purple"],
+  html[data-theme="system"] .monogram[data-tone="red"],
   html[data-theme="system"] .monogram[data-tone="neutral"] { box-shadow: inset 0 0 0 1px rgba(35, 42, 46, 0.24); }
   html[data-theme="system"] .btn.primary:not(:disabled):hover,
   html[data-theme="system"] .btn.soft-ok:not(:disabled):hover,
@@ -5741,6 +5757,96 @@ html[data-code-wrap="true"] .fv-code-line,
 html[data-code-wrap="true"] .fv-code-line .fv-ltxt {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* ===== Passkey Auth & Settings Controls ===== */
+.auth-brand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.auth-brand-row .brand-logo {
+  color: var(--ef-green);
+}
+.auth-passkey-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.auth-passkey-btn {
+  width: 100%;
+  min-height: 38px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--ef-fg-mute);
+  margin: 2px 0;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--hairline);
+}
+.settings-passkey-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.settings-passkey-input {
+  flex: 1 1 200px;
+  min-width: 160px;
+  background: var(--ef-bg0);
+  color: var(--ef-fg);
+  border: 1px solid var(--hairline);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-family: var(--font-ui);
+}
+.settings-passkey-input:focus {
+  border-color: var(--ef-aqua);
+  outline: none;
+}
+.settings-passkey-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+.settings-passkey-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ef-bg0);
+}
+.settings-passkey-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.settings-passkey-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ef-fg);
+}
+.settings-passkey-sub {
+  font-size: 11.5px;
+  color: var(--ef-fg-mute);
 }
 
 /* ===== Reduced Motion Accessibility ===== */

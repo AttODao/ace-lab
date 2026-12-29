@@ -493,7 +493,7 @@
       ? running.map((s) => {
         const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
         const btnIco = isStopping ? ico('spinner', 11, 'ico-spin') : ico('stop', 11);
-        const btnLabel = isStopping ? `Stopping ${s.monogram}…` : `Stop ${s.monogram}`;
+        const btnLabel = isStopping ? 'Stopping…' : 'Stop';
         return `<div class="list-row popover-worker-row">
         <div class="row-main">
           <div class="row-title">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></div>

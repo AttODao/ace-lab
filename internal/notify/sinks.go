@@ -327,7 +327,7 @@ func (s *DesktopSink) Deliver(ctx context.Context, n Notification) error {
 	if !s.enabled {
 		return nil
 	}
-	title := fmt.Sprintf("ace-lab [tier %d]", n.Tier)
+	title := fmt.Sprintf("Ace Lab [tier %d]", n.Tier)
 	body := n.ExternalUpsertKey
 	if n.SessionID != "" {
 		body = fmt.Sprintf("%s (%s)", n.ExternalUpsertKey, n.SessionID)

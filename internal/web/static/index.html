@@ -3,7 +3,13 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<title>ace-lab</title>
+<meta name="theme-color" content="#232a2e" />
+<meta name="application-name" content="Ace Lab" />
+<meta name="apple-mobile-web-app-title" content="Ace Lab" />
+<title>Ace Lab</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="apple-touch-icon" href="/favicon.svg" />
+<link rel="manifest" href="/manifest.webmanifest" />
 <link rel="stylesheet" href="/app.css" />
 </head>
 <body>
@@ -12,7 +18,10 @@
   <!-- Calm Single Top Bar (state-gated telemetry: only ● W/M ▾ when healthy) -->
   <header class="app-top" aria-label="Workspace Status">
     <div class="top-group">
-      <strong class="brand-wordmark">ACE LAB</strong>
+      <span class="brand-lockup">
+        <span class="brand-logo" data-ico="ace-logo" data-size="18"></span>
+        <strong class="brand-wordmark">Ace Lab</strong>
+      </span>
       <button type="button" class="status-pill-btn tabular" id="top-workers-btn" aria-label="Active Workers and System Status" aria-haspopup="dialog" aria-expanded="false">
         <i class="sdot aqua" id="top-workers-dot"></i>
         <span id="top-workers-label">0/0</span>

@@ -90,8 +90,14 @@ func isAuthBootstrapRequest(r *http.Request) bool {
 	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/auth/status" {
 		return true
 	}
-	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/session" {
-		return true
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/api/v1/auth/session",
+			"/api/v1/auth/logout",
+			"/api/v1/auth/passkeys/login/options",
+			"/api/v1/auth/passkeys/login/finish":
+			return true
+		}
 	}
 	return false
 }
@@ -123,13 +129,40 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) setAuthSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if s.authToken == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.authCookieName,
+		Value:    s.authToken,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+	})
+}
+
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	required := s.authToken != ""
 	authenticated := !required || s.verifyRequestAuth(r)
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"auth_required": required,
-		"authenticated": authenticated,
-	})
+	passkeyCount := 0
+	if s.store != nil {
+		if cnt, err := s.store.CountPasskeys(r.Context()); err == nil {
+			passkeyCount = cnt
+		} else {
+			s.reportErr(err)
+		}
+	}
+	resp := map[string]any{
+		"auth_required":     required,
+		"authenticated":     authenticated,
+		"passkey_available": passkeyCount > 0,
+	}
+	if authenticated {
+		resp["passkey_count"] = passkeyCount
+	}
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
@@ -143,18 +176,24 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid authentication token")
 		return
 	}
-	if s.authToken != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     s.authCookieName,
-			Value:    s.authToken,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
-		})
-	}
+	s.setAuthSessionCookie(w, r)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
+	})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     s.authCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": s.authToken == "",
 	})
 }
 

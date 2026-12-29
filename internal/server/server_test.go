@@ -4,9 +4,15 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -5837,6 +5843,8 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.HideFlowSessions != want.HideFlowSessions ||
 		got.NotifyBrowser != want.NotifyBrowser ||
 		got.NotifySound != want.NotifySound ||
+		got.NotifyLevel != want.NotifyLevel ||
+		got.NotifyDetail != want.NotifyDetail ||
 		got.MaxWarmWorkers != want.MaxWarmWorkers ||
 		got.LightConcurrency != want.LightConcurrency ||
 		got.HeavyConcurrency != want.HeavyConcurrency ||
@@ -6194,6 +6202,7 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		DefaultMode: "ask_plan", DefaultUnattended: true, SendKey: "ctrl_enter",
 		ThinkingDisplay: "always_expanded", FontScale: "comfortable",
 		CodeWrap: true, HideFlowSessions: false, NotifyBrowser: true, NotifySound: true,
+		NotifyLevel: "all", NotifyDetail: "full",
 		FeatureModels: map[string]config.FeatureModelOverride{
 			config.FeatureSlotChat:      {Engine: "eng-b", Model: "model-b", BehaviorProfile: "default-prof", Effort: "high"},
 			config.FeatureSlotFlowAgent: {Engine: "eng-a", Model: "model-c", BehaviorProfile: "default-prof", Effort: "medium"},
@@ -17725,5 +17734,457 @@ func TestEngineCredentialsCRUDProbeAndFactoryResetPreservation(t *testing.T) {
 	assertAPIErrorEnvelope(t, raw, "engine_not_http")
 	if filesAfter := countCredFiles(); filesAfter != filesBefore {
 		t.Fatalf("rejected stdio PUT created credential files: %d -> %d", filesBefore, filesAfter)
+	}
+}
+
+func testEncodeCBORBytes(b []byte) []byte {
+	n := len(b)
+	var out []byte
+	switch {
+	case n < 24:
+		out = append(out, byte(0x40|n))
+	case n < 256:
+		out = append(out, 0x58, byte(n))
+	default:
+		out = append(out, 0x59, byte(n>>8), byte(n))
+	}
+	return append(out, b...)
+}
+
+func testEncodeCBORText(s string) []byte {
+	b := []byte(s)
+	n := len(b)
+	var out []byte
+	if n < 24 {
+		out = append(out, byte(0x60|n))
+	} else {
+		out = append(out, 0x78, byte(n))
+	}
+	return append(out, b...)
+}
+
+func testEncodeCBORInt(v int64) []byte {
+	if v >= 0 {
+		if v < 24 {
+			return []byte{byte(v)}
+		}
+		return []byte{0x18, byte(v)}
+	}
+	u := uint64(-1 - v)
+	if u < 24 {
+		return []byte{byte(0x20 | u)}
+	}
+	return []byte{0x38, byte(u)}
+}
+
+func testBuildES256COSEKey(t *testing.T, pub *ecdsa.PublicKey) []byte {
+	t.Helper()
+	uncompressed, err := pub.Bytes()
+	if err != nil || len(uncompressed) != 65 || uncompressed[0] != 0x04 {
+		t.Fatalf("pub.Bytes: len=%d err=%v", len(uncompressed), err)
+	}
+	x := uncompressed[1:33]
+	y := uncompressed[33:65]
+	var m []byte
+	m = append(m, 0xa5)
+	m = append(m, testEncodeCBORInt(1)...)
+	m = append(m, testEncodeCBORInt(2)...)
+	m = append(m, testEncodeCBORInt(3)...)
+	m = append(m, testEncodeCBORInt(-7)...)
+	m = append(m, testEncodeCBORInt(-1)...)
+	m = append(m, testEncodeCBORInt(1)...)
+	m = append(m, testEncodeCBORInt(-2)...)
+	m = append(m, testEncodeCBORBytes(x)...)
+	m = append(m, testEncodeCBORInt(-3)...)
+	m = append(m, testEncodeCBORBytes(y)...)
+	return m
+}
+
+func testBuildEd25519COSEKey(pub ed25519.PublicKey) []byte {
+	var m []byte
+	m = append(m, 0xa4)
+	m = append(m, testEncodeCBORInt(1)...)
+	m = append(m, testEncodeCBORInt(1)...)
+	m = append(m, testEncodeCBORInt(3)...)
+	m = append(m, testEncodeCBORInt(-8)...)
+	m = append(m, testEncodeCBORInt(-1)...)
+	m = append(m, testEncodeCBORInt(6)...)
+	m = append(m, testEncodeCBORInt(-2)...)
+	m = append(m, testEncodeCBORBytes(pub)...)
+	return m
+}
+
+func testBuildAttestationObject(rpID string, credID, coseKey []byte, signCount uint32) []byte {
+	rpHash := sha256.Sum256([]byte(rpID))
+	var authData []byte
+	authData = append(authData, rpHash[:]...)
+	authData = append(authData, 0x41)
+	var sc [4]byte
+	binary.BigEndian.PutUint32(sc[:], signCount)
+	authData = append(authData, sc[:]...)
+	authData = append(authData, make([]byte, 16)...)
+	var cidLen [2]byte
+	binary.BigEndian.PutUint16(cidLen[:], uint16(len(credID)))
+	authData = append(authData, cidLen[:]...)
+	authData = append(authData, credID...)
+	authData = append(authData, coseKey...)
+
+	var att []byte
+	att = append(att, 0xa2)
+	att = append(att, testEncodeCBORText("fmt")...)
+	att = append(att, testEncodeCBORText("none")...)
+	att = append(att, testEncodeCBORText("authData")...)
+	att = append(att, testEncodeCBORBytes(authData)...)
+	return att
+}
+
+func TestSharedDraftsNotificationLevelsAndFaviconManifest(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.server.bus.Subscribe(64)
+	defer sub.Close()
+
+	doJSON := func(method, path string, body any) (*http.Response, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			r = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, env.ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, path, err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close: %v %v", rerr, cerr)
+		}
+		return resp, raw
+	}
+
+	// 1. Favicon & Web Manifest endpoints serve Ace Lab branding with ETag support.
+	resp, raw := doJSON(http.MethodGet, "/favicon.svg", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "image/svg+xml") || !strings.Contains(string(raw), "<svg") {
+		t.Fatalf("GET /favicon.svg = %d ct=%q body=%q", resp.StatusCode, resp.Header.Get("Content-Type"), string(raw))
+	}
+	resp, raw = doJSON(http.MethodGet, "/manifest.webmanifest", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"Ace Lab"`) {
+		t.Fatalf("GET /manifest.webmanifest = %d body=%q", resp.StatusCode, string(raw))
+	}
+
+	// 2. Notification level & detail settings PATCH + invalid value rejection.
+	resp, raw = doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"notify_level":  "critical",
+		"notify_detail": "minimal",
+	})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"notify_level":"critical"`) || !strings.Contains(string(raw), `"notify_detail":"minimal"`) {
+		t.Fatalf("PATCH valid notify settings = %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"notify_level": "bogus"})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH invalid notify_level = %d %s, want 422", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"notify_detail": "bogus"})
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH invalid notify_detail = %d %s, want 422", resp.StatusCode, string(raw))
+	}
+
+	// 3. Cross-browser shared prompt drafts & unsent session replies.
+	resp, raw = doJSON(http.MethodPut, "/api/v1/drafts/prompts/draft-shared-1", map[string]any{
+		"title":            "Shared prompt",
+		"text":             "hello across browsers",
+		"mode":             "act",
+		"explicitly_saved": true,
+		"created_at":       1000,
+		"updated_at":       1000,
+		"source_client_id": "browser-a",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT prompt draft = %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSON(http.MethodPut, "/api/v1/drafts/sessions/sess-shared-1", map[string]any{
+		"text":             "unsent reply text",
+		"updated_at":       2000,
+		"source_client_id": "browser-a",
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT session draft input = %d %s", resp.StatusCode, string(raw))
+	}
+	resp, raw = doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "hello across browsers") || !strings.Contains(string(raw), "unsent reply text") {
+		t.Fatalf("GET /api/v1/bootstrap missing shared drafts: %d %s", resp.StatusCode, string(raw))
+	}
+	sawDraftEvent := false
+	for i := 0; i < 8; i++ {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind == "drafts_updated" {
+				sawDraftEvent = true
+			}
+		default:
+		}
+	}
+	if !sawDraftEvent {
+		t.Fatal("expected drafts_updated EventBus notification")
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/drafts/prompts/draft-shared-1?source_client_id=browser-a", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE prompt draft = %d, want 200", resp.StatusCode)
+	}
+	resp, _ = doJSON(http.MethodDelete, "/api/v1/drafts/sessions/sess-shared-1?source_client_id=browser-a", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE session draft input = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestPasskeyWebAuthnRegistrationLoginAndSecurity(t *testing.T) {
+	const tok = "passkey-test-secret-token"
+	env := newTestEnv(t, envConfig{authToken: tok})
+	origin := env.ts.URL
+	rpID := "127.0.0.1"
+
+	mustMarshalJSON := func(v any) []byte {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		return b
+	}
+
+	doJSON := func(method, path string, body any, bearer string, cookie *http.Cookie) (*http.Response, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			r = bytes.NewReader(mustMarshalJSON(body))
+		}
+		req, err := http.NewRequest(method, env.ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("new request %s %s: %v", method, path, err)
+		}
+		req.Header.Set("Origin", origin)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, path, err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close %s %s: read=%v close=%v", method, path, rerr, cerr)
+		}
+		return resp, raw
+	}
+
+	resp, raw := doJSON(http.MethodGet, "/api/v1/auth/status", nil, "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"passkey_available":false`) {
+		t.Fatalf("initial /auth/status = %d %s", resp.StatusCode, string(raw))
+	}
+
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-256 key: %v", err)
+	}
+	credID := []byte("cred-es256-0123456789")
+	credIDB64 := base64.RawURLEncoding.EncodeToString(credID)
+
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/register/options", map[string]any{"name": "Dev Key"}, tok, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register/options = %d %s", resp.StatusCode, string(raw))
+	}
+	var regOpts struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+			RP        struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"rp"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(raw, &regOpts); err != nil {
+		t.Fatalf("decode regOpts: %v", err)
+	}
+	if regOpts.PublicKey.RP.Name != "Ace Lab" || regOpts.PublicKey.RP.ID != rpID {
+		t.Fatalf("unexpected RP = %+v", regOpts.PublicKey.RP)
+	}
+	clientDataCreate := mustMarshalJSON(map[string]any{"type": "webauthn.create", "challenge": regOpts.PublicKey.Challenge, "origin": origin})
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/register/finish", map[string]any{
+		"challenge_id": regOpts.ChallengeID, "name": "Dev Key", "id": credIDB64, "rawId": credIDB64, "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataCreate),
+			"attestationObject": base64.RawURLEncoding.EncodeToString(testBuildAttestationObject(rpID, credID, testBuildES256COSEKey(t, &ecPriv.PublicKey), 1)),
+			"transports":        []string{"internal"},
+		},
+	}, tok, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register/finish ES256 = %d %s", resp.StatusCode, string(raw))
+	}
+
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate Ed25519 key: %v", err)
+	}
+	edCredID := []byte("cred-ed25519-01234567")
+	edCredIDB64 := base64.RawURLEncoding.EncodeToString(edCredID)
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/register/options", map[string]any{"name": "Ed Key"}, tok, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register/options ed = %d %s", resp.StatusCode, string(raw))
+	}
+	if err := json.Unmarshal(raw, &regOpts); err != nil {
+		t.Fatalf("decode regOpts ed: %v", err)
+	}
+	clientDataEd := mustMarshalJSON(map[string]any{"type": "webauthn.create", "challenge": regOpts.PublicKey.Challenge, "origin": origin})
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/register/finish", map[string]any{
+		"challenge_id": regOpts.ChallengeID, "id": edCredIDB64, "rawId": edCredIDB64, "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataEd),
+			"attestationObject": base64.RawURLEncoding.EncodeToString(testBuildAttestationObject(rpID, edCredID, testBuildEd25519COSEKey(edPub), 0)),
+		},
+	}, tok, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register/finish Ed25519 = %d %s", resp.StatusCode, string(raw))
+	}
+
+	resp, raw = doJSON(http.MethodGet, "/api/v1/auth/status", nil, "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), `"passkey_available":true`) {
+		t.Fatalf("post-register /auth/status = %d %s", resp.StatusCode, string(raw))
+	}
+
+	// Unauthenticated ES256 login unlocks /api/v1/bootstrap via HttpOnly cookie.
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/options", map[string]any{}, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login/options ES256 = %d %s", resp.StatusCode, string(raw))
+	}
+	var loginOpts struct {
+		ChallengeID string `json:"challenge_id"`
+		PublicKey   struct {
+			Challenge string `json:"challenge"`
+		} `json:"publicKey"`
+	}
+	if err := json.Unmarshal(raw, &loginOpts); err != nil {
+		t.Fatalf("decode loginOpts: %v", err)
+	}
+	clientDataGet := mustMarshalJSON(map[string]any{"type": "webauthn.get", "challenge": loginOpts.PublicKey.Challenge, "origin": origin})
+	rpHash := sha256.Sum256([]byte(rpID))
+	authData := make([]byte, 37)
+	copy(authData[:32], rpHash[:])
+	authData[32] = 0x01
+	binary.BigEndian.PutUint32(authData[33:37], 2)
+	cdHash := sha256.Sum256(clientDataGet)
+	digest := sha256.Sum256(append(append([]byte(nil), authData...), cdHash[:]...))
+	sigASN1, err := ecdsa.SignASN1(rand.Reader, ecPriv, digest[:])
+	if err != nil {
+		t.Fatalf("ecdsa.SignASN1: %v", err)
+	}
+	loginBody := map[string]any{
+		"challenge_id": loginOpts.ChallengeID, "id": credIDB64, "rawId": credIDB64, "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataGet),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(sigASN1),
+		},
+	}
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/finish", loginBody, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login/finish ES256 = %d %s", resp.StatusCode, string(raw))
+	}
+	var authCookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == DefaultAuthCookieName {
+			authCookie = c
+		}
+	}
+	if authCookie == nil || !authCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly auth cookie, got %+v", resp.Cookies())
+	}
+	resp, _ = doJSON(http.MethodGet, "/api/v1/bootstrap", nil, "", authCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap with passkey cookie = %d, want 200", resp.StatusCode)
+	}
+	// Replay of consumed challenge is rejected (401).
+	resp, _ = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/finish", loginBody, "", nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replayed challenge status = %d, want 401", resp.StatusCode)
+	}
+	// Ed25519 login with sign_count=0 succeeds.
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/options", map[string]any{}, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login/options ed = %d %s", resp.StatusCode, string(raw))
+	}
+	if err := json.Unmarshal(raw, &loginOpts); err != nil {
+		t.Fatalf("decode loginOpts ed: %v", err)
+	}
+	clientDataEdGet := mustMarshalJSON(map[string]any{"type": "webauthn.get", "challenge": loginOpts.PublicKey.Challenge, "origin": origin})
+	edAuthData := make([]byte, 37)
+	copy(edAuthData[:32], rpHash[:])
+	edAuthData[32] = 0x01
+	edCDHash := sha256.Sum256(clientDataEdGet)
+	edSig := ed25519.Sign(edPriv, append(append([]byte(nil), edAuthData...), edCDHash[:]...))
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/finish", map[string]any{
+		"challenge_id": loginOpts.ChallengeID, "id": edCredIDB64, "rawId": edCredIDB64, "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataEdGet),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(edAuthData),
+			"signature":         base64.RawURLEncoding.EncodeToString(edSig),
+		},
+	}, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login/finish Ed25519 = %d %s", resp.StatusCode, string(raw))
+	}
+	// Sign-count rollback (2 <= 2) is rejected (401).
+	resp, raw = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/options", map[string]any{}, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("login/options rollback = %d %s", resp.StatusCode, string(raw))
+	}
+	if err := json.Unmarshal(raw, &loginOpts); err != nil {
+		t.Fatalf("decode loginOpts rollback: %v", err)
+	}
+	clientDataRB := mustMarshalJSON(map[string]any{"type": "webauthn.get", "challenge": loginOpts.PublicKey.Challenge, "origin": origin})
+	rbHash := sha256.Sum256(clientDataRB)
+	rbDig := sha256.Sum256(append(append([]byte(nil), authData...), rbHash[:]...))
+	rbSig, err := ecdsa.SignASN1(rand.Reader, ecPriv, rbDig[:])
+	if err != nil {
+		t.Fatalf("ecdsa.SignASN1 rollback: %v", err)
+	}
+	resp, _ = doJSON(http.MethodPost, "/api/v1/auth/passkeys/login/finish", map[string]any{
+		"challenge_id": loginOpts.ChallengeID, "id": credIDB64, "rawId": credIDB64, "type": "public-key",
+		"response": map[string]any{
+			"clientDataJSON":    base64.RawURLEncoding.EncodeToString(clientDataRB),
+			"authenticatorData": base64.RawURLEncoding.EncodeToString(authData),
+			"signature":         base64.RawURLEncoding.EncodeToString(rbSig),
+		},
+	}, "", nil)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("sign_count rollback status = %d, want 401", resp.StatusCode)
+	}
+	// Logout and delete passkeys.
+	resp, _ = doJSON(http.MethodPost, "/api/v1/auth/logout", map[string]any{}, "", authCookie)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("logout status = %d, want 200", resp.StatusCode)
+	}
+	for _, cid := range []string{credIDB64, edCredIDB64} {
+		resp, raw = doJSON(http.MethodDelete, "/api/v1/auth/passkeys/"+cid, nil, tok, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("delete passkey %s = %d %s", cid, resp.StatusCode, string(raw))
+		}
 	}
 }

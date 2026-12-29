@@ -1472,6 +1472,8 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.HideFlowSessions != want.HideFlowSessions ||
 		got.NotifyBrowser != want.NotifyBrowser ||
 		got.NotifySound != want.NotifySound ||
+		got.NotifyLevel != want.NotifyLevel ||
+		got.NotifyDetail != want.NotifyDetail ||
 		got.MaxWarmWorkers != want.MaxWarmWorkers ||
 		got.LightConcurrency != want.LightConcurrency ||
 		got.HeavyConcurrency != want.HeavyConcurrency ||
@@ -1527,6 +1529,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			HideFlowSessions:   true,
 			NotifyBrowser:      false,
 			NotifySound:        false,
+			NotifyLevel:        "all",
+			NotifyDetail:       "full",
 			AutoAdjudicate:     true,
 			AutoMacroSynthesis: true,
 			PruneIdleEpochs:    0,
@@ -1646,6 +1650,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			SendKey:         "ctrl_enter",
 			ThinkingDisplay: "always_expanded",
 			FontScale:       "comfortable",
+			NotifyLevel:     "attention",
+			NotifyDetail:    "summary",
 			FeatureModels:   rawOverrides,
 		}
 		gotValid := NormalizeUserSettings(inValid)
@@ -1657,6 +1663,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			SendKey:         "ctrl_enter",
 			ThinkingDisplay: "always_expanded",
 			FontScale:       "comfortable",
+			NotifyLevel:     "attention",
+			NotifyDetail:    "summary",
 			FeatureModels: map[string]FeatureModelOverride{
 				FeatureSlotChat: {Engine: "eng-main", Model: "model-a", BehaviorProfile: "prof-a", Effort: "high"},
 			},
@@ -3889,6 +3897,8 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 			HideFlowSessions:          false,
 			NotifyBrowser:             true,
 			NotifySound:               false,
+			NotifyLevel:               "all",
+			NotifyDetail:              "full",
 			MaxWarmWorkers:            4,
 			LightConcurrency:          6,
 			HeavyConcurrency:          2,

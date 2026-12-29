@@ -1179,6 +1179,8 @@ type UserSettings struct {
 	HideFlowSessions          bool                            `json:"hide_flow_sessions"`
 	NotifyBrowser             bool                            `json:"notify_browser"`
 	NotifySound               bool                            `json:"notify_sound"`
+	NotifyLevel               string                          `json:"notify_level"`
+	NotifyDetail              string                          `json:"notify_detail"`
 	MaxWarmWorkers            int                             `json:"max_warm_workers"`
 	LightConcurrency          int                             `json:"light_concurrency"`
 	HeavyConcurrency          int                             `json:"heavy_concurrency"`
@@ -1209,6 +1211,8 @@ func DefaultUserSettings() UserSettings {
 		HideFlowSessions:          true,
 		NotifyBrowser:             false,
 		NotifySound:               false,
+		NotifyLevel:               "all",
+		NotifyDetail:              "full",
 		MaxWarmWorkers:            0,
 		LightConcurrency:          0,
 		HeavyConcurrency:          0,
@@ -1289,6 +1293,26 @@ func IsValidThinkingDisplay(s string) bool {
 func IsValidFontScale(s string) bool {
 	switch s {
 	case "compact", "default", "comfortable":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidNotifyLevel reports whether s is a supported notification event filter level.
+func IsValidNotifyLevel(s string) bool {
+	switch s {
+	case "all", "attention", "critical":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidNotifyDetail reports whether s is a supported notification content detail level.
+func IsValidNotifyDetail(s string) bool {
+	switch s {
+	case "full", "summary", "minimal":
 		return true
 	default:
 		return false
@@ -1423,6 +1447,12 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidFontScale(out.FontScale) {
 		out.FontScale = def.FontScale
+	}
+	if !IsValidNotifyLevel(out.NotifyLevel) {
+		out.NotifyLevel = def.NotifyLevel
+	}
+	if !IsValidNotifyDetail(out.NotifyDetail) {
+		out.NotifyDetail = def.NotifyDetail
 	}
 	if !IsValidMaxWarmWorkers(out.MaxWarmWorkers) {
 		out.MaxWarmWorkers = 0

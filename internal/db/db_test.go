@@ -5821,8 +5821,8 @@ func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
 		store, _, clk := openTestStore(t)
 		ctx := context.Background()
 
-		if CurrentSchemaVersion != 9 {
-			t.Fatalf("CurrentSchemaVersion = %d, want 9", CurrentSchemaVersion)
+		if CurrentSchemaVersion < 9 {
+			t.Fatalf("CurrentSchemaVersion = %d, want >= 9", CurrentSchemaVersion)
 		}
 
 		var writerFK, readerFK, readerQO int
@@ -5843,8 +5843,8 @@ func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
 		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 			t.Fatalf("query schema_migrations: %v", err)
 		}
-		if maxVer != 9 || migCount != 9 {
-			t.Fatalf("schema_migrations = (max=%d, count=%d), want (9, 9)", maxVer, migCount)
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 		}
 		var v8AppliedAt int64
 		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 8;`).Scan(&v8AppliedAt); err != nil {
@@ -6546,8 +6546,8 @@ func TestMigrationV9FlowNodesCompositePK(t *testing.T) {
 		store, _, clk := openTestStore(t)
 		ctx := context.Background()
 
-		if CurrentSchemaVersion != 9 {
-			t.Fatalf("CurrentSchemaVersion = %d, want 9", CurrentSchemaVersion)
+		if CurrentSchemaVersion < 9 {
+			t.Fatalf("CurrentSchemaVersion = %d, want >= 9", CurrentSchemaVersion)
 		}
 
 		var writerFK, readerFK, readerQO int
@@ -6568,8 +6568,8 @@ func TestMigrationV9FlowNodesCompositePK(t *testing.T) {
 		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 			t.Fatalf("query schema_migrations: %v", err)
 		}
-		if maxVer != 9 || migCount != 9 {
-			t.Fatalf("schema_migrations = (max=%d, count=%d), want (9, 9)", maxVer, migCount)
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 		}
 		var v9AppliedAt int64
 		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 9;`).Scan(&v9AppliedAt); err != nil {
@@ -6841,8 +6841,8 @@ func TestMigrationV9FlowNodesCompositePK(t *testing.T) {
 		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 			t.Fatalf("query schema_migrations after v9: %v", err)
 		}
-		if maxVer != 9 || migCount != 9 {
-			t.Fatalf("post-upgrade schema_migrations = (max=%d, count=%d), want (9, 9)", maxVer, migCount)
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+			t.Fatalf("post-upgrade schema_migrations = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 		}
 		var v9AppliedAt int64
 		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 9;`).Scan(&v9AppliedAt); err != nil {
@@ -7046,8 +7046,8 @@ func TestMigrationV9FlowNodesCompositePK(t *testing.T) {
 		if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 9;`).Scan(&reopenV9Count); err != nil {
 			t.Fatalf("count v9 marker after reopen: %v", err)
 		}
-		if reopenMaxVer != 9 || reopenMigCount != 9 || reopenV9Count != 1 {
-			t.Fatalf("reopen schema_migrations = (max=%d, count=%d, v9=%d), want (9, 9, 1)", reopenMaxVer, reopenMigCount, reopenV9Count)
+		if reopenMaxVer != CurrentSchemaVersion || reopenMigCount != CurrentSchemaVersion || reopenV9Count != 1 {
+			t.Fatalf("reopen schema_migrations = (max=%d, count=%d, v9=%d), want (%d, %d, 1)", reopenMaxVer, reopenMigCount, reopenV9Count, CurrentSchemaVersion, CurrentSchemaVersion)
 		}
 		var reopenedV9AppliedAt int64
 		if err := reopened.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 9;`).Scan(&reopenedV9AppliedAt); err != nil {
@@ -7446,5 +7446,127 @@ func TestMigrationV9SanitizesLegacyFlowNodeOrphans(t *testing.T) {
 	if orphTitle != "Orphan Node" || orphPrompt != "spec-orphan" || orphStatus != "done" || orphUpdatedAt != 1700000020 {
 		t.Fatalf("node-orphan non-FK columns mismatch: title=%q prompt=%q status=%q updatedAt=%d",
 			orphTitle, orphPrompt, orphStatus, orphUpdatedAt)
+	}
+}
+
+func TestMigrationV10PasskeysAndSharedDrafts(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	if CurrentSchemaVersion != 10 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 10", CurrentSchemaVersion)
+	}
+
+	// 1. Passkey CRUD lifecycle.
+	if cnt, err := store.CountPasskeys(ctx); err != nil || cnt != 0 {
+		t.Fatalf("initial CountPasskeys = (%d, %v), want (0, nil)", cnt, err)
+	}
+	pk := PasskeyRecord{
+		ID:            "cred-id-1",
+		Name:          "Laptop Touch ID",
+		PublicKeyCOSE: []byte{0xa1, 0x01, 0x02},
+		Alg:           -7,
+		AAGUID:        "00000000-0000-0000-0000-000000000000",
+		Transports:    []string{"internal", "hybrid"},
+		SignCount:     1,
+		CreatedAt:     1700000100,
+	}
+	if err := store.CreatePasskey(ctx, pk); err != nil {
+		t.Fatalf("CreatePasskey: %v", err)
+	}
+	if cnt, err := store.CountPasskeys(ctx); err != nil || cnt != 1 {
+		t.Fatalf("CountPasskeys after create = (%d, %v), want (1, nil)", cnt, err)
+	}
+	gotPK, found, err := store.GetPasskey(ctx, "cred-id-1")
+	if err != nil || !found || gotPK.Name != "Laptop Touch ID" || gotPK.SignCount != 1 || len(gotPK.Transports) != 2 {
+		t.Fatalf("GetPasskey = (%+v, found=%v, err=%v)", gotPK, found, err)
+	}
+	if renamed, err := store.RenamePasskey(ctx, "cred-id-1", "Work Key"); err != nil || !renamed {
+		t.Fatalf("RenamePasskey = (%v, %v), want (true, nil)", renamed, err)
+	}
+	if err := store.UpdatePasskeyUsage(ctx, "cred-id-1", 5, 1700000200); err != nil {
+		t.Fatalf("UpdatePasskeyUsage: %v", err)
+	}
+	listPK, err := store.ListPasskeys(ctx)
+	if err != nil || len(listPK) != 1 || listPK[0].Name != "Work Key" || listPK[0].SignCount != 5 || listPK[0].LastUsedAt == nil || *listPK[0].LastUsedAt != 1700000200 {
+		t.Fatalf("ListPasskeys after update = (%+v, err=%v)", listPK, err)
+	}
+	if deleted, err := store.DeletePasskey(ctx, "cred-id-1"); err != nil || !deleted {
+		t.Fatalf("DeletePasskey = (%v, %v), want (true, nil)", deleted, err)
+	}
+	if cnt, err := store.CountPasskeys(ctx); err != nil || cnt != 0 {
+		t.Fatalf("CountPasskeys after delete = (%d, %v), want (0, nil)", cnt, err)
+	}
+
+	// 2. Prompt draft CRUD: preserves original created_at & orders deterministically by created_at DESC, id ASC.
+	if err := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-older",
+		PayloadJSON: `{"id":"draft-older","text":"first"}`,
+		CreatedAt:   1000,
+		UpdatedAt:   1000,
+	}); err != nil {
+		t.Fatalf("UpsertPromptDraft older: %v", err)
+	}
+	if err := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-newer",
+		PayloadJSON: `{"id":"draft-newer","text":"second"}`,
+		CreatedAt:   2000,
+		UpdatedAt:   2000,
+	}); err != nil {
+		t.Fatalf("UpsertPromptDraft newer: %v", err)
+	}
+	// Editing draft-older bumps updated_at but must preserve created_at=1000 and keep draft-newer first!
+	if err := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-older",
+		PayloadJSON: `{"id":"draft-older","text":"first edited"}`,
+		CreatedAt:   9999,
+		UpdatedAt:   5000,
+	}); err != nil {
+		t.Fatalf("UpsertPromptDraft older update: %v", err)
+	}
+	// Stale updated_at must NOT overwrite newer content.
+	if err := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-older",
+		PayloadJSON: `{"id":"draft-older","text":"stale"}`,
+		CreatedAt:   1000,
+		UpdatedAt:   3000,
+	}); err != nil {
+		t.Fatalf("UpsertPromptDraft stale: %v", err)
+	}
+	drafts, err := store.ListPromptDrafts(ctx, 50)
+	if err != nil || len(drafts) != 2 {
+		t.Fatalf("ListPromptDrafts = (%+v, %v), want len 2", drafts, err)
+	}
+	if drafts[0].ID != "draft-newer" || drafts[1].ID != "draft-older" || drafts[1].CreatedAt != 1000 || !strings.Contains(drafts[1].PayloadJSON, "first edited") {
+		t.Fatalf("prompt drafts order/content mismatch: %+v", drafts)
+	}
+	if deleted, err := store.DeletePromptDraft(ctx, "draft-older"); err != nil || !deleted {
+		t.Fatalf("DeletePromptDraft = (%v, %v), want (true, nil)", deleted, err)
+	}
+
+	// 3. Session unsent reply inputs CRUD.
+	if err := store.UpsertSessionDraftInput(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-1",
+		Text:            "unsent reply v1",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       2000,
+	}); err != nil {
+		t.Fatalf("UpsertSessionDraftInput v1: %v", err)
+	}
+	// Stale write ignored.
+	if err := store.UpsertSessionDraftInput(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-1",
+		Text:            "stale reply",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       1500,
+	}); err != nil {
+		t.Fatalf("UpsertSessionDraftInput stale: %v", err)
+	}
+	inputs, err := store.ListSessionDraftInputs(ctx, 100)
+	if err != nil || len(inputs) != 1 || inputs[0].SessionID != "sess-1" || inputs[0].Text != "unsent reply v1" {
+		t.Fatalf("ListSessionDraftInputs = (%+v, %v)", inputs, err)
+	}
+	if deleted, err := store.DeleteSessionDraftInput(ctx, "sess-1"); err != nil || !deleted {
+		t.Fatalf("DeleteSessionDraftInput = (%v, %v), want (true, nil)", deleted, err)
 	}
 }
