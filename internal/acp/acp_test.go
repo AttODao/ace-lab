@@ -3533,6 +3533,79 @@ func TestSessionLoadUnexpectedRPCErrorRecoversWithWarning(t *testing.T) {
 	}
 }
 
+func TestSessionLoadNonSessionRPCErrorStillWarnsOnFallback(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 40, 0, 0, time.UTC))
+	cases := []struct {
+		name    string
+		loadErr error
+	}{
+		{name: "code -32603 model not found", loadErr: &RPCError{Code: -32603, Message: "model not found"}},
+		{name: "code -32603 token expired", loadErr: &RPCError{Code: -32603, Message: "token expired"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if isSessionLoadNotFoundErr(tc.loadErr) {
+				t.Fatalf("isSessionLoadNotFoundErr(%v) = true, want false (non-session RPC error must not be swallowed)", tc.loadErr)
+			}
+			base, runtimeDir, worktree := newIsolatedEnv(t)
+			store, bs := openACPStore(t, base, fc)
+			bus := notify.NewEventBus(32)
+			sub := bus.Subscribe(32)
+			defer sub.Close()
+
+			sid := "s-load-nonsession-rpc"
+			seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+			drv := &sessionLoadErrDriver{loadErr: tc.loadErr}
+			mgr := NewWorkerManager(
+				WithStore(store),
+				WithBlobStore(bs),
+				WithEventBus(bus),
+				WithClock(fc),
+				WithDriverFactory("stub_load_nonsession", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+					return drv, nil
+				}),
+			)
+			defer mgr.Shutdown(ctx)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:     sid,
+				EngineID:      "eng",
+				EngineSpec:    config.EngineSpec{Kind: "stub_load_nonsession", SupportsSessionLoad: true},
+				ModelID:       "m1",
+				RoleID:        config.RoleImplementer,
+				Profile:       defaultProfile(),
+				WorktreePath:  worktree,
+				ACPSessionRef: "stale-provider-sid",
+				RuntimeDir:    runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession: %v", err)
+			}
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "after non-session rpc error"})
+			if err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+			newCalls, loadCalls := drv.snapshot()
+			if newCalls != 1 || len(loadCalls) != 1 || loadCalls[0] != "stale-provider-sid" {
+				t.Fatalf("expected LoadSession(stale-provider-sid) then 1 NewSession; got new=%d loads=%v", newCalls, loadCalls)
+			}
+			if res.ACPSessionID != "fresh-load-sid" {
+				t.Fatalf("ACPSessionID = %q, want fresh-load-sid", res.ACPSessionID)
+			}
+			warnings := drainEventBusWarnings(sub)
+			if len(warnings) != 1 {
+				t.Fatalf("expected exactly 1 warning event for non-session RPC error, got %d: %+v", len(warnings), warnings)
+			}
+			w := warnings[0]
+			if w.SessionID != sid ||
+				!strings.Contains(w.Summary, "session/load failed for stale-provider-sid") ||
+				!strings.Contains(w.Summary, tc.loadErr.Error()) ||
+				!strings.Contains(w.Summary, "falling back to session/new") {
+				t.Fatalf("unexpected warning event: %+v", w)
+			}
+		})
+	}
+}
+
 func TestSessionLoadAndNewSessionFailureEmitsNoWarning(t *testing.T) {
 	ctx := context.Background()
 	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 45, 0, 0, time.UTC))
@@ -3651,6 +3724,74 @@ func TestRegisterSessionEngineChangeClearsStaleACPSessionID(t *testing.T) {
 		newCalls, loadCalls := drv.snapshot()
 		if len(loadCalls) != 0 {
 			t.Fatalf("expected 0 LoadSession calls after engine change; got %v", loadCalls)
+		}
+		if newCalls != 1 || res.ACPSessionID != "fresh-load-sid" {
+			t.Fatalf("expected 1 NewSession to fresh-load-sid; got new=%d sid=%q", newCalls, res.ACPSessionID)
+		}
+	})
+
+	t.Run("different engine clears stale acpSessionID even when stale ref is re-supplied", func(t *testing.T) {
+		sid := "s-engine-switch-stale-ref"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+		drv := &sessionLoadErrDriver{}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub_new_engine", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:     sid,
+			EngineID:      "eng-openai-http",
+			EngineSpec:    config.EngineSpec{Kind: "stub_old_engine", SupportsSessionLoad: true},
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       defaultProfile(),
+			WorktreePath:  worktree,
+			ACPSessionRef: "01MB1033193VPFKF4W478X79B7",
+			RuntimeDir:    runtimeDir,
+		}); err != nil {
+			t.Fatalf("first RegisterSession: %v", err)
+		}
+		// The second registration still carries the previous engine's ref: the
+		// engine switch must clear acpSessionID and must NOT re-hydrate it from
+		// that stale ref right after clearing it.
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:     sid,
+			EngineID:      "eng-agy-acp",
+			EngineSpec:    config.EngineSpec{Kind: "stub_new_engine", SupportsSessionLoad: true},
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       defaultProfile(),
+			WorktreePath:  worktree,
+			ACPSessionRef: "01MB1033193VPFKF4W478X79B7",
+			RuntimeDir:    runtimeDir,
+		}); err != nil {
+			t.Fatalf("second RegisterSession: %v", err)
+		}
+		mgr.mu.Lock()
+		ms := mgr.sessions[sid]
+		mgr.mu.Unlock()
+		if ms == nil {
+			t.Fatalf("session %s not registered", sid)
+		}
+		ms.mu.Lock()
+		clearedSID := ms.acpSessionID
+		clearedHash := ms.frozenPrefixSHA256
+		ms.mu.Unlock()
+		if clearedSID != "" || clearedHash != "" {
+			t.Fatalf("expected cleared acpSessionID/frozenPrefixSHA256 after engine change with stale ref; got (%q, %q)", clearedSID, clearedHash)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello new engine with stale ref"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		newCalls, loadCalls := drv.snapshot()
+		if len(loadCalls) != 0 {
+			t.Fatalf("expected 0 LoadSession calls after engine change with stale ref; got %v", loadCalls)
 		}
 		if newCalls != 1 || res.ACPSessionID != "fresh-load-sid" {
 			t.Fatalf("expected 1 NewSession to fresh-load-sid; got new=%d sid=%q", newCalls, res.ACPSessionID)

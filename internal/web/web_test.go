@@ -18072,6 +18072,25 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   ws.emit('message', { data: JSON.stringify({ type: 'warning', session_id: 's1', summary: 'active session warning' }) });
   assert(toastEl.innerHTML.includes('active session warning'), 'warning for the active session toasts, got: ' + toastEl.innerHTML);
 
+  // 4b. Session-scoped warnings stay suppressed when no session is open or in draft view.
+  AceLab.state.currentSessionId = null;
+  AceLab.state.draft = null;
+  toastEl.innerHTML = '';
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', session_id: 'bg-session', summary: 'no-session scoped warning' }) });
+  assert(!toastEl.innerHTML.includes('no-session scoped warning'), 'scoped warning must not toast when no session is open, got: ' + toastEl.innerHTML);
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', session_id: '', summary: 'no-session global warning' }) });
+  assert(toastEl.innerHTML.includes('no-session global warning'), 'global warning still toasts when no session is open, got: ' + toastEl.innerHTML);
+
+  AceLab.state.currentSessionId = 's1';
+  AceLab.state.draft = { id: 'd1' };
+  toastEl.innerHTML = '';
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', session_id: 'bg-session', summary: 'draft-view scoped warning' }) });
+  assert(!toastEl.innerHTML.includes('draft-view scoped warning'), 'scoped warning must not toast in draft view, got: ' + toastEl.innerHTML);
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', session_id: '', summary: 'draft-view global warning' }) });
+  assert(toastEl.innerHTML.includes('draft-view global warning'), 'global warning still toasts in draft view, got: ' + toastEl.innerHTML);
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 's1';
+
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
