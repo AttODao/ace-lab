@@ -6,8 +6,10 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/AttODao/ace-lab/internal/glob"
@@ -137,6 +139,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.MaxWarmWorkers < 1 {
 		return fmt.Errorf("%w: max_warm_workers must be >= 1, got %d", ErrInvalidConfig, cfg.MaxWarmWorkers)
 	}
+	if cfg.MaxConcurrentSubprocesses < 0 {
+		return fmt.Errorf("%w: max_concurrent_subprocesses must be >= 0, got %d", ErrInvalidConfig, cfg.MaxConcurrentSubprocesses)
+	}
 	if cfg.IdleTTLSec < 10 {
 		return fmt.Errorf("%w: idle_ttl_sec must be >= 10, got %d", ErrInvalidConfig, cfg.IdleTTLSec)
 	}
@@ -187,6 +192,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		if err := validateLearningConfig(cfg.Learning); err != nil {
 			return err
 		}
+	}
+	if err := validateSwarmConfig(cfg.Swarm); err != nil {
+		return err
 	}
 
 	mwSeen := make(map[string]bool, len(cfg.Middleware))
@@ -384,7 +392,78 @@ func validateQuotaConfig(q QuotaConfig) error {
 			}
 		}
 	}
+	if len(q.Buckets) > 0 {
+		bucketKeys := make([]string, 0, len(q.Buckets))
+		for k := range q.Buckets {
+			bucketKeys = append(bucketKeys, k)
+		}
+		sort.Strings(bucketKeys)
+		for _, k := range bucketKeys {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("%w: quota.buckets contains blank bucket key", ErrInvalidConfig)
+			}
+			b := q.Buckets[k]
+			switch b.Mode {
+			case "", "budget_rate", "command", "unlimited":
+			default:
+				return fmt.Errorf("%w: quota.buckets.%s.mode %q invalid", ErrInvalidConfig, k, b.Mode)
+			}
+			if b.DailyTokenLimit < 0 || b.MonthlyTokenLimit < 0 {
+				return fmt.Errorf("%w: quota.buckets.%s token limits must be >= 0", ErrInvalidConfig, k)
+			}
+			if !isFiniteNonNeg(b.DailyCostUSDLimit) {
+				return fmt.Errorf("%w: quota.buckets.%s.daily_cost_usd_limit must be finite and >= 0, got %v", ErrInvalidConfig, k, b.DailyCostUSDLimit)
+			}
+			if !isFiniteNonNeg(b.Rolling24hCostUSDLimit) {
+				return fmt.Errorf("%w: quota.buckets.%s.rolling_24h_cost_usd_limit must be finite and >= 0, got %v", ErrInvalidConfig, k, b.Rolling24hCostUSDLimit)
+			}
+			if !isFiniteNonNeg(b.MonthlyCostUSDLimit) {
+				return fmt.Errorf("%w: quota.buckets.%s.monthly_cost_usd_limit must be finite and >= 0, got %v", ErrInvalidConfig, k, b.MonthlyCostUSDLimit)
+			}
+			if !isFiniteNonNeg(b.PricingInputPerM) {
+				return fmt.Errorf("%w: quota.buckets.%s.pricing_input_per_m must be finite and >= 0, got %v", ErrInvalidConfig, k, b.PricingInputPerM)
+			}
+			if !isFiniteNonNeg(b.PricingCachedInputPerM) {
+				return fmt.Errorf("%w: quota.buckets.%s.pricing_cached_input_per_m must be finite and >= 0, got %v", ErrInvalidConfig, k, b.PricingCachedInputPerM)
+			}
+			if !isFiniteNonNeg(b.PricingOutputPerM) {
+				return fmt.Errorf("%w: quota.buckets.%s.pricing_output_per_m must be finite and >= 0, got %v", ErrInvalidConfig, k, b.PricingOutputPerM)
+			}
+			if !isFiniteNonNeg(b.WarnRemainingRatio) || b.WarnRemainingRatio > 1.0 {
+				return fmt.Errorf("%w: quota.buckets.%s.warn_remaining_ratio must be in [0.0, 1.0], got %v", ErrInvalidConfig, k, b.WarnRemainingRatio)
+			}
+			switch b.OnSoftDailyLimit {
+			case "", "warn", "fallback":
+			default:
+				return fmt.Errorf("%w: quota.buckets.%s.on_soft_daily_limit %q invalid (must be warn or fallback)", ErrInvalidConfig, k, b.OnSoftDailyLimit)
+			}
+			if b.BillingCycleDay < 0 || b.BillingCycleDay > 31 {
+				return fmt.Errorf("%w: quota.buckets.%s.billing_cycle_day must be in 0..31, got %d", ErrInvalidConfig, k, b.BillingCycleDay)
+			}
+			if b.BillingTimezone != "" {
+				if strings.TrimSpace(b.BillingTimezone) == "" {
+					return fmt.Errorf("%w: quota.buckets.%s.billing_timezone must not be whitespace-only", ErrInvalidConfig, k)
+				}
+				if _, err := time.LoadLocation(b.BillingTimezone); err != nil {
+					return fmt.Errorf("%w: quota.buckets.%s.billing_timezone %q invalid: %v", ErrInvalidConfig, k, b.BillingTimezone, err)
+				}
+			}
+			if b.FallbackEffort != "" && !IsValidEffortLevel(b.FallbackEffort) {
+				return fmt.Errorf("%w: quota.buckets.%s.fallback_effort %q invalid (must be low|medium|high|xhigh|max)", ErrInvalidConfig, k, b.FallbackEffort)
+			}
+			if err := validateLearningIdentifier("quota.buckets."+k+".fallback_engine", b.FallbackEngine); err != nil {
+				return err
+			}
+			if err := validateLearningIdentifier("quota.buckets."+k+".fallback_model", b.FallbackModel); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func isFiniteNonNeg(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0
 }
 
 func validateShipConfig(s ShipConfig) error {
@@ -470,6 +549,156 @@ func validateLearningConfig(l LearningConfig) error {
 		default:
 			return fmt.Errorf("%w: learning.adjudicator_effort %q must be one of low, medium, high, xhigh", ErrInvalidConfig, l.AdjudicatorEffort)
 		}
+	}
+	return nil
+}
+
+func validateSwarmConfig(s SwarmConfig) error {
+	if s.MaxWorkersPerSwarm < 0 {
+		return fmt.Errorf("%w: swarm.max_workers_per_swarm must be >= 0, got %d", ErrInvalidConfig, s.MaxWorkersPerSwarm)
+	}
+	if s.MaxWorkersPerSwarm > 16 {
+		return fmt.Errorf("%w: swarm.max_workers_per_swarm must be <= 16, got %d", ErrInvalidConfig, s.MaxWorkersPerSwarm)
+	}
+	if s.MaxReviewWorkers < 0 {
+		return fmt.Errorf("%w: swarm.max_review_workers must be >= 0, got %d", ErrInvalidConfig, s.MaxReviewWorkers)
+	}
+	if s.MaxReviewWorkers > 5 {
+		return fmt.Errorf("%w: swarm.max_review_workers must be <= 5, got %d", ErrInvalidConfig, s.MaxReviewWorkers)
+	}
+	if s.DefaultTimeoutS < 0 {
+		return fmt.Errorf("%w: swarm.default_timeout_s must be >= 0, got %d", ErrInvalidConfig, s.DefaultTimeoutS)
+	}
+	if s.AnchorTimeoutS < 0 {
+		return fmt.Errorf("%w: swarm.anchor_timeout_s must be >= 0, got %d", ErrInvalidConfig, s.AnchorTimeoutS)
+	}
+	if s.DefaultMaxToolSteps < 0 {
+		return fmt.Errorf("%w: swarm.default_max_tool_steps must be >= 0, got %d", ErrInvalidConfig, s.DefaultMaxToolSteps)
+	}
+	if s.RetentionHours < 0 {
+		return fmt.Errorf("%w: swarm.retention_hours must be >= 0, got %d", ErrInvalidConfig, s.RetentionHours)
+	}
+	if !isFiniteNonNeg(s.DefaultMaxCostUSD) {
+		return fmt.Errorf("%w: swarm.default_max_cost_usd must be finite and >= 0, got %v", ErrInvalidConfig, s.DefaultMaxCostUSD)
+	}
+	effectiveMaxReviewCap := s.MaxReviewWorkers
+	if effectiveMaxReviewCap == 0 {
+		effectiveMaxReviewCap = 5
+	}
+	effectiveMaxSwarmCap := s.MaxWorkersPerSwarm
+	if effectiveMaxSwarmCap == 0 {
+		effectiveMaxSwarmCap = 6
+	}
+	if len(s.Presets) == 0 {
+		return nil
+	}
+	presetNames := make([]string, 0, len(s.Presets))
+	for name := range s.Presets {
+		presetNames = append(presetNames, name)
+	}
+	sort.Strings(presetNames)
+	for _, name := range presetNames {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("%w: swarm.presets contains blank preset name", ErrInvalidConfig)
+		}
+		if err := validateLearningIdentifier("swarm.presets key", name); err != nil {
+			return err
+		}
+		p := s.Presets[name]
+		prefix := "swarm.presets." + name
+		switch p.Kind {
+		case "explore", "plan", "review", "custom":
+		default:
+			return fmt.Errorf("%w: %s.kind %q invalid (must be explore, plan, review, or custom)", ErrInvalidConfig, prefix, p.Kind)
+		}
+		switch p.IsolationMode {
+		case "", "blind", "shared_board":
+		default:
+			return fmt.Errorf("%w: %s.isolation_mode %q invalid (must be blind or shared_board)", ErrInvalidConfig, prefix, p.IsolationMode)
+		}
+		if p.DefaultWorkerCount < 0 {
+			return fmt.Errorf("%w: %s.default_worker_count must be >= 0, got %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount)
+		}
+		if p.MaxWorkers < 0 {
+			return fmt.Errorf("%w: %s.max_workers must be >= 0, got %d", ErrInvalidConfig, prefix, p.MaxWorkers)
+		}
+		if p.Quorum < 0 {
+			return fmt.Errorf("%w: %s.quorum must be >= 0, got %d", ErrInvalidConfig, prefix, p.Quorum)
+		}
+		if p.FallbackMaxWorkers < 0 {
+			return fmt.Errorf("%w: %s.fallback_max_workers must be >= 0, got %d", ErrInvalidConfig, prefix, p.FallbackMaxWorkers)
+		}
+		if p.TimeoutS < 0 {
+			return fmt.Errorf("%w: %s.timeout_s must be >= 0, got %d", ErrInvalidConfig, prefix, p.TimeoutS)
+		}
+		if !isFiniteNonNeg(p.MaxCostUSD) {
+			return fmt.Errorf("%w: %s.max_cost_usd must be finite and >= 0, got %v", ErrInvalidConfig, prefix, p.MaxCostUSD)
+		}
+		if p.Kind == "review" {
+			if p.MaxWorkers > effectiveMaxReviewCap {
+				return fmt.Errorf("%w: %s.max_workers %d exceeds review cap %d", ErrInvalidConfig, prefix, p.MaxWorkers, effectiveMaxReviewCap)
+			}
+			if p.DefaultWorkerCount > effectiveMaxReviewCap {
+				return fmt.Errorf("%w: %s.default_worker_count %d exceeds review cap %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount, effectiveMaxReviewCap)
+			}
+		}
+		if p.MaxWorkers > effectiveMaxSwarmCap {
+			return fmt.Errorf("%w: %s.max_workers %d exceeds swarm cap %d", ErrInvalidConfig, prefix, p.MaxWorkers, effectiveMaxSwarmCap)
+		}
+		if p.DefaultWorkerCount > effectiveMaxSwarmCap {
+			return fmt.Errorf("%w: %s.default_worker_count %d exceeds swarm cap %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount, effectiveMaxSwarmCap)
+		}
+		if p.MaxWorkers > 0 && p.DefaultWorkerCount > p.MaxWorkers {
+			return fmt.Errorf("%w: %s.default_worker_count %d exceeds max_workers %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount, p.MaxWorkers)
+		}
+		seenIDs := make(map[string]bool, len(p.Lenses)+1)
+		if p.Anchor != nil {
+			if err := validateSwarmMemberTemplate(prefix+".anchor", *p.Anchor, seenIDs); err != nil {
+				return err
+			}
+		}
+		for i, lens := range p.Lenses {
+			scope := fmt.Sprintf("%s.lenses[%d]", prefix, i)
+			if err := validateSwarmMemberTemplate(scope, lens, seenIDs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateSwarmMemberTemplate(scope string, m SwarmMemberTemplate, seenIDs map[string]bool) error {
+	if strings.TrimSpace(m.ID) == "" {
+		return fmt.Errorf("%w: %s.id is empty", ErrInvalidConfig, scope)
+	}
+	if err := validateLearningIdentifier(scope+".id", m.ID); err != nil {
+		return err
+	}
+	if seenIDs[m.ID] {
+		return fmt.Errorf("%w: %s duplicate member id %q", ErrInvalidConfig, scope, m.ID)
+	}
+	seenIDs[m.ID] = true
+	if m.Effort != "" && !IsValidEffortLevel(m.Effort) {
+		return fmt.Errorf("%w: %s.effort %q invalid (must be low|medium|high|xhigh|max)", ErrInvalidConfig, scope, m.Effort)
+	}
+	if m.Role != "" {
+		switch m.Role {
+		case RoleArchitect, RoleImplementer, RoleReviewer, RoleFast:
+		default:
+			return fmt.Errorf("%w: %s.role %q invalid", ErrInvalidConfig, scope, m.Role)
+		}
+	}
+	if m.MaxToolSteps < 0 {
+		return fmt.Errorf("%w: %s.max_tool_steps must be >= 0, got %d", ErrInvalidConfig, scope, m.MaxToolSteps)
+	}
+	if err := validateLearningIdentifier(scope+".engine", m.Engine); err != nil {
+		return err
+	}
+	if err := validateLearningIdentifier(scope+".model", m.Model); err != nil {
+		return err
+	}
+	if err := validateLearningIdentifier(scope+".behavior_profile", m.BehaviorProfile); err != nil {
+		return err
 	}
 	return nil
 }

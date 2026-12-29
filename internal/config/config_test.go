@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -3832,6 +3833,585 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 		cloned.PruneIdleEpochs = 100
 		if orig.AutoAdjudicate || orig.AutoMacroSynthesis || orig.PruneIdleEpochs != 40 {
 			t.Fatalf("mutating clone affected original learning fields: %+v", orig)
+		}
+	})
+}
+
+func TestOpenAIHTTPEngineSpecDefaultsAndValidation(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	t.Run("valid openai_http defaults and explicit headers", func(t *testing.T) {
+		p := writeTempFile(t, dir, "engines-openai-valid.toml", `
+[engines.provider-http]
+kind = "openai_http"
+endpoint = "https://api.example.invalid/v1"
+max_rpm = 120
+session_id_header = "X-Session-ID"
+supports_reasoning_effort = true
+
+[engines.provider-http.extra_headers]
+X-Tenant = "team-alpha"
+Content-Type = "application/json"
+`)
+		cfg, err := LoadEnginesConfig(p)
+		if err != nil {
+			t.Fatalf("LoadEnginesConfig valid openai_http: %v", err)
+		}
+		spec, ok := cfg.Engines["provider-http"]
+		if !ok {
+			t.Fatal("missing provider-http engine")
+		}
+		if spec.Kind != "openai_http" {
+			t.Fatalf("Kind = %q, want openai_http", spec.Kind)
+		}
+		if spec.MaxConcurrentRequests != 8 || spec.DefaultMaxTokens != 32768 || spec.ReadOnlyMaxTokens != 16384 || spec.ActivityTimeoutS != 300 {
+			t.Fatalf("openai_http defaults mismatch: conc=%d defTok=%d roTok=%d actTimeout=%d",
+				spec.MaxConcurrentRequests, spec.DefaultMaxTokens, spec.ReadOnlyMaxTokens, spec.ActivityTimeoutS)
+		}
+		if spec.MaxRPM != 120 || spec.SessionIDHeader != "X-Session-ID" || !spec.SupportsReasoningEffort {
+			t.Fatalf("explicit fields mismatch: %+v", spec)
+		}
+		if spec.ExtraHeaders["X-Tenant"] != "team-alpha" || spec.ExtraHeaders["Content-Type"] != "application/json" {
+			t.Fatalf("extra_headers mismatch: %+v", spec.ExtraHeaders)
+		}
+	})
+
+	t.Run("unknown kind rejected", func(t *testing.T) {
+		for _, kind := range []string{"anthropic_http", "grpc", "http_json", "   "} {
+			ec := EnginesConfig{
+				Engines: map[string]EngineSpec{
+					"provider-http": {Kind: kind, Endpoint: "https://api.example.invalid/v1", Command: "mock-acp"},
+				},
+			}
+			if err := ValidateEnginesConfig(&ec); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("kind %q err = %v, want ErrInvalidConfig", kind, err)
+			}
+		}
+	})
+
+	t.Run("negative numeric limits rejected", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*EngineSpec)
+		}{
+			{"max_concurrent_requests", func(s *EngineSpec) { s.MaxConcurrentRequests = -1 }},
+			{"max_rpm", func(s *EngineSpec) { s.MaxRPM = -1 }},
+			{"default_max_tokens", func(s *EngineSpec) { s.DefaultMaxTokens = -1 }},
+			{"read_only_max_tokens", func(s *EngineSpec) { s.ReadOnlyMaxTokens = -1 }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				spec := EngineSpec{Kind: "openai_http", Endpoint: "https://api.example.invalid/v1"}
+				tc.mutate(&spec)
+				ec := EnginesConfig{Engines: map[string]EngineSpec{"provider-http": spec}}
+				if err := ValidateEnginesConfig(&ec); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("%s err = %v, want ErrInvalidConfig", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("bad session_id_header rejected", func(t *testing.T) {
+		badHeaders := []string{
+			"   ",
+			"X Session",
+			"X-Session\tID",
+			"X-Session\r\n",
+			"X-Session\nInjected",
+			"X-Session\x00ID",
+			"Authorization",
+			"authorization",
+			"X-API-Key",
+			"x-api-key",
+			"Host",
+			"Content-Length",
+			"Content-Type",
+			"Transfer-Encoding",
+		}
+		for _, hdr := range badHeaders {
+			ec := EnginesConfig{
+				Engines: map[string]EngineSpec{
+					"provider-http": {
+						Kind:            "openai_http",
+						Endpoint:        "https://api.example.invalid/v1",
+						SessionIDHeader: hdr,
+					},
+				},
+			}
+			if err := ValidateEnginesConfig(&ec); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("session_id_header %q err = %v, want ErrInvalidConfig", hdr, err)
+			}
+		}
+	})
+
+	t.Run("bad extra_headers rejected", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			k, v string
+		}{
+			{"empty key", "", "val"},
+			{"blank key", "   ", "val"},
+			{"space in key", "X Bad", "val"},
+			{"cr in key", "X-Bad\r", "val"},
+			{"lf in key", "X-Bad\n", "val"},
+			{"control in key", "X-Bad\x07", "val"},
+			{"cr in value", "X-Ok", "bad\rval"},
+			{"lf in value", "X-Ok", "bad\nval"},
+			{"nul in value", "X-Ok", "bad\x00val"},
+			{"reserved Authorization", "Authorization", "Bearer tok"},
+			{"reserved X-API-Key", "X-Api-Key", "tok"},
+			{"reserved Host", "Host", "evil.invalid"},
+			{"reserved Content-Length", "Content-Length", "99"},
+			{"reserved Transfer-Encoding", "Transfer-Encoding", "chunked"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ec := EnginesConfig{
+					Engines: map[string]EngineSpec{
+						"provider-http": {
+							Kind:         "openai_http",
+							Endpoint:     "https://api.example.invalid/v1",
+							ExtraHeaders: map[string]string{tc.k: tc.v},
+						},
+					},
+				}
+				if err := ValidateEnginesConfig(&ec); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("extra_headers[%q]=%q err = %v, want ErrInvalidConfig", tc.k, tc.v, err)
+				}
+			})
+		}
+	})
+}
+
+func TestSwarmConfigAndMaxConcurrentSubprocessesValidation(t *testing.T) {
+	t.Run("max_concurrent_subprocesses bounds", func(t *testing.T) {
+		d, _, _ := minimalValidBundle(t)
+		d.MaxConcurrentSubprocesses = 0
+		if err := ValidateDaemonConfig(&d); err != nil {
+			t.Fatalf("max_concurrent_subprocesses=0 unexpected err: %v", err)
+		}
+		d.MaxConcurrentSubprocesses = 4
+		if err := ValidateDaemonConfig(&d); err != nil {
+			t.Fatalf("max_concurrent_subprocesses=4 unexpected err: %v", err)
+		}
+		d.MaxConcurrentSubprocesses = -1
+		if err := ValidateDaemonConfig(&d); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("max_concurrent_subprocesses=-1 err = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	t.Run("swarm top-level bounds and valid review preset", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		d.Swarm = DefaultSwarmConfig()
+		d.Swarm.Presets = map[string]SwarmPresetConfig{
+			"code-review": {
+				Kind:               "review",
+				IsolationMode:      "blind",
+				DefaultWorkerCount: 3,
+				MaxWorkers:         5,
+				Quorum:             2,
+				FallbackMaxWorkers: 2,
+				TimeoutS:           120,
+				MaxCostUSD:         1.5,
+				Anchor: &SwarmMemberTemplate{
+					ID:              "anchor-main",
+					Role:            RoleReviewer,
+					Engine:          "eng",
+					Model:           "model-a",
+					Effort:          "high",
+					BehaviorProfile: "base",
+					MaxToolSteps:    10,
+				},
+				Lenses: []SwarmMemberTemplate{
+					{ID: "lens-sec", Role: RoleReviewer, Engine: "eng", Model: "model-b", Effort: "xhigh", BehaviorProfile: "base", MaxToolSteps: 15},
+					{ID: "lens-perf", Role: RoleFast, Effort: "low"},
+				},
+			},
+		}
+		if err := ValidateDaemonConfig(&d); err != nil {
+			t.Fatalf("ValidateDaemonConfig valid swarm: %v", err)
+		}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); err != nil {
+			t.Fatalf("ResolveAndValidateAll valid swarm: %v", err)
+		}
+
+		badScalars := []struct {
+			name   string
+			mutate func(*SwarmConfig)
+		}{
+			{"negative max_workers_per_swarm", func(s *SwarmConfig) { s.MaxWorkersPerSwarm = -1 }},
+			{"max_workers_per_swarm > 16", func(s *SwarmConfig) { s.MaxWorkersPerSwarm = 17 }},
+			{"negative max_review_workers", func(s *SwarmConfig) { s.MaxReviewWorkers = -1 }},
+			{"max_review_workers > 5", func(s *SwarmConfig) { s.MaxReviewWorkers = 6 }},
+			{"negative default_timeout_s", func(s *SwarmConfig) { s.DefaultTimeoutS = -1 }},
+			{"negative anchor_timeout_s", func(s *SwarmConfig) { s.AnchorTimeoutS = -1 }},
+			{"negative default_max_tool_steps", func(s *SwarmConfig) { s.DefaultMaxToolSteps = -1 }},
+			{"negative retention_hours", func(s *SwarmConfig) { s.RetentionHours = -1 }},
+			{"negative default_max_cost_usd", func(s *SwarmConfig) { s.DefaultMaxCostUSD = -0.01 }},
+			{"NaN default_max_cost_usd", func(s *SwarmConfig) { s.DefaultMaxCostUSD = math.NaN() }},
+			{"Inf default_max_cost_usd", func(s *SwarmConfig) { s.DefaultMaxCostUSD = math.Inf(1) }},
+		}
+		for _, tc := range badScalars {
+			t.Run(tc.name, func(t *testing.T) {
+				dc, _, _ := minimalValidBundle(t)
+				dc.Swarm = DefaultSwarmConfig()
+				tc.mutate(&dc.Swarm)
+				if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("%s err = %v, want ErrInvalidConfig", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("preset bounds, review cap, duplicate lens IDs, and invalid fields", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*SwarmConfig)
+		}{
+			{
+				name:   "blank preset name",
+				mutate: func(s *SwarmConfig) { s.Presets = map[string]SwarmPresetConfig{"   ": {Kind: "explore"}} },
+			},
+			{
+				name:   "invalid kind",
+				mutate: func(s *SwarmConfig) { s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "debate"}} },
+			},
+			{
+				name:   "empty kind",
+				mutate: func(s *SwarmConfig) { s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: ""}} },
+			},
+			{
+				name: "invalid isolation_mode",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "explore", IsolationMode: "isolated"}}
+				},
+			},
+			{
+				name: "review preset max_workers > 5",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{"rev": {Kind: "review", MaxWorkers: 6}}
+				},
+			},
+			{
+				name: "review preset default_worker_count > custom review cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxReviewWorkers = 3
+					s.Presets = map[string]SwarmPresetConfig{"rev": {Kind: "review", DefaultWorkerCount: 4}}
+				},
+			},
+			{
+				name: "default_worker_count > max_workers",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", MaxWorkers: 3, DefaultWorkerCount: 4}}
+				},
+			},
+			{
+				name: "explore max_workers exceeds effective swarm cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 0 // effective default 6
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", MaxWorkers: 7}}
+				},
+			},
+			{
+				name: "negative preset max_cost_usd",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", MaxCostUSD: -1.0}}
+				},
+			},
+			{
+				name: "NaN preset max_cost_usd",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", MaxCostUSD: math.NaN()}}
+				},
+			},
+			{
+				name: "negative preset default_worker_count",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", DefaultWorkerCount: -1}}
+				},
+			},
+			{
+				name: "negative preset max_workers",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", MaxWorkers: -1}}
+				},
+			},
+			{
+				name: "negative preset quorum",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", Quorum: -1}}
+				},
+			},
+			{
+				name: "negative preset fallback_max_workers",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", FallbackMaxWorkers: -1}}
+				},
+			},
+			{
+				name: "negative preset timeout_s",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"exp": {Kind: "explore", TimeoutS: -1}}
+				},
+			},
+			{
+				name: "blank anchor ID",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "review", Anchor: &SwarmMemberTemplate{ID: ""}}}
+				},
+			},
+			{
+				name: "control char in anchor engine",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "review", Anchor: &SwarmMemberTemplate{ID: "a1", Engine: "eng\r\n"}}}
+				},
+			},
+			{
+				name: "duplicate lens ID",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{
+						"p1": {Kind: "explore", Lenses: []SwarmMemberTemplate{{ID: "lens-a"}, {ID: "lens-a"}}},
+					}
+				},
+			},
+			{
+				name: "lens ID duplicates anchor ID",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{
+						"p1": {Kind: "review", Anchor: &SwarmMemberTemplate{ID: "same-id"}, Lenses: []SwarmMemberTemplate{{ID: "same-id"}}},
+					}
+				},
+			},
+			{
+				name: "blank lens ID",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "plan", Lenses: []SwarmMemberTemplate{{ID: "  "}}}}
+				},
+			},
+			{
+				name: "invalid member effort",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "custom", Lenses: []SwarmMemberTemplate{{ID: "l1", Effort: "ultra"}}}}
+				},
+			},
+			{
+				name: "invalid member role",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "custom", Lenses: []SwarmMemberTemplate{{ID: "l1", Role: RoleID("critic")}}}}
+				},
+			},
+			{
+				name: "negative member max_tool_steps",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "custom", Lenses: []SwarmMemberTemplate{{ID: "l1", MaxToolSteps: -1}}}}
+				},
+			},
+			{
+				name: "control char in member model",
+				mutate: func(s *SwarmConfig) {
+					s.Presets = map[string]SwarmPresetConfig{"p1": {Kind: "custom", Lenses: []SwarmMemberTemplate{{ID: "l1", Model: "model-a\ninjected"}}}}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dc, _, _ := minimalValidBundle(t)
+				dc.Swarm = DefaultSwarmConfig()
+				tc.mutate(&dc.Swarm)
+				if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("%s err = %v, want ErrInvalidConfig", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("cross-file swarm refs checked in ResolveAndValidateAll only", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		r.DisallowModels = []string{"blocked-*"}
+		d.Swarm = DefaultSwarmConfig()
+		d.Swarm.Presets = map[string]SwarmPresetConfig{
+			"rev": {
+				Kind:   "review",
+				Anchor: &SwarmMemberTemplate{ID: "anchor-1", Engine: "missing-engine", Model: "blocked-v1", BehaviorProfile: "missing-prof"},
+				Lenses: []SwarmMemberTemplate{{ID: "lens-1", Engine: "eng", Model: "model-a", BehaviorProfile: "base"}},
+			},
+		}
+		// Standalone ValidateDaemonConfig MUST pass without engines/profiles/routing.
+		if err := ValidateDaemonConfig(&d); err != nil {
+			t.Fatalf("ValidateDaemonConfig alone should not enforce cross-file refs, got %v", err)
+		}
+		// Undefined engine on anchor rejected.
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("undefined anchor engine err = %v, want ErrInvalidConfig", err)
+		}
+		// Undefined behavior_profile on anchor rejected.
+		d.Swarm.Presets["rev"].Anchor.Engine = "eng"
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("undefined anchor behavior_profile err = %v, want ErrInvalidConfig", err)
+		}
+		// Disallowed model on anchor rejected with ErrDisallowedModel.
+		d.Swarm.Presets["rev"].Anchor.BehaviorProfile = "base"
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrDisallowedModel) {
+			t.Fatalf("disallowed anchor model err = %v, want ErrDisallowedModel", err)
+		}
+		// Disallowed model on lens rejected with ErrDisallowedModel.
+		d.Swarm.Presets["rev"].Anchor.Model = "model-a"
+		d.Swarm.Presets["rev"].Lenses[0].Model = "blocked-lens"
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrDisallowedModel) {
+			t.Fatalf("disallowed lens model err = %v, want ErrDisallowedModel", err)
+		}
+		// Undefined engine on lens rejected.
+		d.Swarm.Presets["rev"].Lenses[0].Model = "model-b"
+		d.Swarm.Presets["rev"].Lenses[0].Engine = "unknown-eng"
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("undefined lens engine err = %v, want ErrInvalidConfig", err)
+		}
+		// Undefined behavior_profile on lens rejected.
+		d.Swarm.Presets["rev"].Lenses[0].Engine = "eng"
+		d.Swarm.Presets["rev"].Lenses[0].BehaviorProfile = "missing-lens-prof"
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("undefined lens behavior_profile err = %v, want ErrInvalidConfig", err)
+		}
+	})
+}
+
+func TestQuotaBucketConfigDefaultsAndValidation(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	t.Run("TOML round-trip preserves wait_on_exhaustion=false and defaults", func(t *testing.T) {
+		p := writeTempFile(t, dir, "quota-buckets-valid.toml", `
+[quota.buckets.api-primary]
+daily_token_limit = 500000
+daily_cost_usd_limit = 10.0
+rolling_24h_cost_usd_limit = 15.0
+monthly_cost_usd_limit = 200.0
+soft_daily_limit = true
+wait_on_exhaustion = false
+billing_cycle_day = 15
+billing_timezone = "UTC"
+fallback_engine = "mock-engine"
+fallback_model = "model-b"
+fallback_effort = "medium"
+pricing_input_per_m = 1.25
+pricing_cached_input_per_m = 0.25
+pricing_output_per_m = 5.0
+
+[quota.buckets.api-defaults]
+monthly_token_limit = 1000000
+`)
+		cfg, err := LoadDaemonConfig(p)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig valid quota buckets: %v", err)
+		}
+		primary, ok := cfg.Quota.Buckets["api-primary"]
+		if !ok {
+			t.Fatal("missing api-primary bucket")
+		}
+		if primary.WaitOnExhaustion == nil || *primary.WaitOnExhaustion {
+			t.Fatalf("api-primary.WaitOnExhaustion = %v, want non-nil false", primary.WaitOnExhaustion)
+		}
+		if primary.Mode != "budget_rate" || primary.OnSoftDailyLimit != "fallback" || primary.BillingCycleDay != 15 || primary.BillingTimezone != "UTC" {
+			t.Fatalf("api-primary fields mismatch: %+v", primary)
+		}
+		if primary.WarnRemainingRatio != 0.30 || primary.PricingInputPerM != 1.25 || primary.PricingCachedInputPerM != 0.25 || primary.PricingOutputPerM != 5.0 {
+			t.Fatalf("api-primary numeric fields mismatch: %+v", primary)
+		}
+		defB, ok := cfg.Quota.Buckets["api-defaults"]
+		if !ok {
+			t.Fatal("missing api-defaults bucket")
+		}
+		if defB.WaitOnExhaustion != nil {
+			t.Fatalf("api-defaults.WaitOnExhaustion = %v, want nil", *defB.WaitOnExhaustion)
+		}
+		if defB.Mode != "budget_rate" || defB.OnSoftDailyLimit != "warn" || defB.BillingCycleDay != 1 || defB.BillingTimezone != "UTC" {
+			t.Fatalf("api-defaults defaults mismatch: %+v", defB)
+		}
+	})
+
+	t.Run("standalone bucket validation bounds and invalid fields", func(t *testing.T) {
+		validDays := []int{0, 1, 31}
+		for _, day := range validDays {
+			d, _, _ := minimalValidBundle(t)
+			d.Quota.Buckets = map[string]QuotaBucketConfig{
+				"b1": {BillingCycleDay: day, BillingTimezone: "UTC", WarnRemainingRatio: 0.5},
+			}
+			if err := ValidateDaemonConfig(&d); err != nil {
+				t.Fatalf("billing_cycle_day=%d unexpected err: %v", day, err)
+			}
+		}
+
+		cases := []struct {
+			name    string
+			buckets map[string]QuotaBucketConfig
+		}{
+			{"blank bucket key", map[string]QuotaBucketConfig{"   ": {}}},
+			{"invalid mode", map[string]QuotaBucketConfig{"b1": {Mode: "fixed"}}},
+			{"negative daily_token_limit", map[string]QuotaBucketConfig{"b1": {DailyTokenLimit: -1}}},
+			{"negative monthly_token_limit", map[string]QuotaBucketConfig{"b1": {MonthlyTokenLimit: -1}}},
+			{"negative daily_cost_usd_limit", map[string]QuotaBucketConfig{"b1": {DailyCostUSDLimit: -0.1}}},
+			{"NaN rolling_24h_cost_usd_limit", map[string]QuotaBucketConfig{"b1": {Rolling24hCostUSDLimit: math.NaN()}}},
+			{"Inf monthly_cost_usd_limit", map[string]QuotaBucketConfig{"b1": {MonthlyCostUSDLimit: math.Inf(1)}}},
+			{"negative pricing_input_per_m", map[string]QuotaBucketConfig{"b1": {PricingInputPerM: -1}}},
+			{"negative pricing_cached_input_per_m", map[string]QuotaBucketConfig{"b1": {PricingCachedInputPerM: -1}}},
+			{"Inf pricing_output_per_m", map[string]QuotaBucketConfig{"b1": {PricingOutputPerM: math.Inf(-1)}}},
+			{"warn_remaining_ratio < 0", map[string]QuotaBucketConfig{"b1": {WarnRemainingRatio: -0.01}}},
+			{"warn_remaining_ratio > 1", map[string]QuotaBucketConfig{"b1": {WarnRemainingRatio: 1.01}}},
+			{"warn_remaining_ratio NaN", map[string]QuotaBucketConfig{"b1": {WarnRemainingRatio: math.NaN()}}},
+			{"invalid on_soft_daily_limit", map[string]QuotaBucketConfig{"b1": {OnSoftDailyLimit: "block"}}},
+			{"billing_cycle_day -1", map[string]QuotaBucketConfig{"b1": {BillingCycleDay: -1}}},
+			{"billing_cycle_day 32", map[string]QuotaBucketConfig{"b1": {BillingCycleDay: 32}}},
+			{"invalid billing_timezone", map[string]QuotaBucketConfig{"b1": {BillingTimezone: "Mars/Olympus"}}},
+			{"whitespace billing_timezone", map[string]QuotaBucketConfig{"b1": {BillingTimezone: "   "}}},
+			{"invalid fallback_effort", map[string]QuotaBucketConfig{"b1": {FallbackEffort: "turbo"}}},
+			{"newline in fallback_engine", map[string]QuotaBucketConfig{"b1": {FallbackEngine: "eng\nbad"}}},
+			{"control char in fallback_model", map[string]QuotaBucketConfig{"b1": {FallbackModel: "model-a\x00"}}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, _, _ := minimalValidBundle(t)
+				d.Quota.Buckets = tc.buckets
+				if err := ValidateDaemonConfig(&d); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("%s err = %v, want ErrInvalidConfig", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("cross-file fallback_engine and disallowed fallback_model in ResolveAndValidateAll", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		r.DisallowModels = []string{"blocked-*"}
+		d.Quota.Buckets = map[string]QuotaBucketConfig{
+			"api-primary": {
+				Mode:               "budget_rate",
+				WarnRemainingRatio: 0.3,
+				BillingCycleDay:    1,
+				BillingTimezone:    "UTC",
+				FallbackEngine:     "missing-fallback-eng",
+				FallbackModel:      "blocked-fallback",
+				FallbackEffort:     "high",
+			},
+		}
+		// Standalone ValidateDaemonConfig MUST pass without engines/routing.
+		if err := ValidateDaemonConfig(&d); err != nil {
+			t.Fatalf("ValidateDaemonConfig alone should not enforce cross-file bucket refs, got %v", err)
+		}
+		// Undefined fallback_engine rejected.
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("undefined fallback_engine err = %v, want ErrInvalidConfig", err)
+		}
+		// Disallowed fallback_model rejected with ErrDisallowedModel.
+		b := d.Quota.Buckets["api-primary"]
+		b.FallbackEngine = "eng"
+		d.Quota.Buckets["api-primary"] = b
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrDisallowedModel) {
+			t.Fatalf("disallowed fallback_model err = %v, want ErrDisallowedModel", err)
+		}
+		// Valid fallback_engine and allowed fallback_model accepted.
+		b.FallbackModel = "model-b"
+		d.Quota.Buckets["api-primary"] = b
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); err != nil {
+			t.Fatalf("valid fallback refs unexpected err: %v", err)
 		}
 	})
 }

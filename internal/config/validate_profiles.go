@@ -4,9 +4,43 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/AttODao/ace-lab/internal/glob"
 )
+
+var (
+	reservedSessionIDHeaders = map[string]bool{
+		"authorization":     true,
+		"x-api-key":         true,
+		"host":              true,
+		"content-length":    true,
+		"content-type":      true,
+		"transfer-encoding": true,
+	}
+	reservedExtraHeaders = map[string]bool{
+		"authorization":     true,
+		"x-api-key":         true,
+		"host":              true,
+		"content-length":    true,
+		"transfer-encoding": true,
+	}
+)
+
+func validateHeaderName(field, name string, reserved map[string]bool) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: %s is empty", ErrInvalidConfig, field)
+	}
+	for _, r := range name {
+		if r == 0 || r == '\r' || r == '\n' || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return fmt.Errorf("%w: %s %q must not contain whitespace or control characters", ErrInvalidConfig, field, name)
+		}
+	}
+	if reserved[strings.ToLower(name)] {
+		return fmt.Errorf("%w: %s %q uses reserved header", ErrInvalidConfig, field, name)
+	}
+	return nil
+}
 
 var allowedPromptVars = map[string]bool{
 	"project_monograms": true,
@@ -21,22 +55,39 @@ func ValidateEnginesConfig(cfg *EnginesConfig) error {
 	if len(cfg.Engines) == 0 {
 		return fmt.Errorf("%w: engines map must be non-empty", ErrInvalidConfig)
 	}
-	for id, spec := range cfg.Engines {
+	engineIDs := make([]string, 0, len(cfg.Engines))
+	for id := range cfg.Engines {
+		engineIDs = append(engineIDs, id)
+	}
+	sort.Strings(engineIDs)
+	for _, id := range engineIDs {
+		spec := cfg.Engines[id]
 		if strings.TrimSpace(id) == "" {
 			return fmt.Errorf("%w: empty engine id", ErrInvalidConfig)
 		}
+		for _, r := range spec.Kind {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: engines.%s.kind %q invalid (must be acp_stdio or openai_http)", ErrInvalidConfig, id, spec.Kind)
+			}
+		}
 		kind := strings.TrimSpace(spec.Kind)
+		if spec.Kind != "" && kind == "" {
+			return fmt.Errorf("%w: engines.%s.kind %q invalid (must be acp_stdio or openai_http)", ErrInvalidConfig, id, spec.Kind)
+		}
 		if kind == "" {
 			kind = "acp_stdio"
 		}
-		if kind == "acp_stdio" {
+		switch kind {
+		case "acp_stdio":
 			if strings.TrimSpace(spec.Command) == "" {
 				return fmt.Errorf("%w: engines.%s.command is empty", ErrInvalidConfig, id)
 			}
-		} else {
+		case "openai_http":
 			if err := validateHTTPURL(spec.Endpoint); err != nil {
 				return fmt.Errorf("%w: engines.%s.endpoint: %v", ErrInvalidConfig, id, err)
 			}
+		default:
+			return fmt.Errorf("%w: engines.%s.kind %q invalid (must be acp_stdio or openai_http)", ErrInvalidConfig, id, spec.Kind)
 		}
 		if spec.APIKeyFile != "" {
 			if strings.TrimSpace(spec.APIKeyFile) == "" || strings.ContainsRune(spec.APIKeyFile, 0) {
@@ -57,6 +108,41 @@ func ValidateEnginesConfig(cfg *EnginesConfig) error {
 		}
 		if spec.ActivityTimeoutS < 0 {
 			return fmt.Errorf("%w: engines.%s.activity_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.ActivityTimeoutS)
+		}
+		if spec.MaxConcurrentRequests < 0 {
+			return fmt.Errorf("%w: engines.%s.max_concurrent_requests must be >= 0, got %d", ErrInvalidConfig, id, spec.MaxConcurrentRequests)
+		}
+		if spec.MaxRPM < 0 {
+			return fmt.Errorf("%w: engines.%s.max_rpm must be >= 0, got %d", ErrInvalidConfig, id, spec.MaxRPM)
+		}
+		if spec.DefaultMaxTokens < 0 {
+			return fmt.Errorf("%w: engines.%s.default_max_tokens must be >= 0, got %d", ErrInvalidConfig, id, spec.DefaultMaxTokens)
+		}
+		if spec.ReadOnlyMaxTokens < 0 {
+			return fmt.Errorf("%w: engines.%s.read_only_max_tokens must be >= 0, got %d", ErrInvalidConfig, id, spec.ReadOnlyMaxTokens)
+		}
+		if spec.SessionIDHeader != "" {
+			if err := validateHeaderName(fmt.Sprintf("engines.%s.session_id_header", id), spec.SessionIDHeader, reservedSessionIDHeaders); err != nil {
+				return err
+			}
+		}
+		if len(spec.ExtraHeaders) > 0 {
+			headerKeys := make([]string, 0, len(spec.ExtraHeaders))
+			for hk := range spec.ExtraHeaders {
+				headerKeys = append(headerKeys, hk)
+			}
+			sort.Strings(headerKeys)
+			for _, hk := range headerKeys {
+				if err := validateHeaderName(fmt.Sprintf("engines.%s.extra_headers", id), hk, reservedExtraHeaders); err != nil {
+					return err
+				}
+				hv := spec.ExtraHeaders[hk]
+				for _, r := range hv {
+					if r == 0 || r == '\r' || r == '\n' {
+						return fmt.Errorf("%w: engines.%s.extra_headers[%q] value must not contain CR, LF, or NUL", ErrInvalidConfig, id, hk)
+					}
+				}
+			}
 		}
 	}
 	return nil
@@ -314,7 +400,96 @@ func ResolveAndValidateAll(
 	if err := validateLearningBundleRefs(daemon.Learning, *engines, *routing); err != nil {
 		return nil, err
 	}
+	if err := validateQuotaBucketBundleRefs(daemon.Quota, *engines, *routing); err != nil {
+		return nil, err
+	}
+	if err := validateSwarmBundleRefs(daemon.Swarm, *engines, *routing, resolved); err != nil {
+		return nil, err
+	}
 	return resolved, nil
+}
+
+func checkDisallowedModel(scope, model string, disallowPatterns []string) error {
+	for _, pat := range disallowPatterns {
+		matched, err := glob.MatchGlobstar(pat, model)
+		if err != nil {
+			return fmt.Errorf("%w: disallow_models %q: %v", ErrInvalidConfig, pat, err)
+		}
+		if matched {
+			return fmt.Errorf("%w: %s model %q matches disallow pattern %q", ErrDisallowedModel, scope, model, pat)
+		}
+	}
+	return nil
+}
+
+func validateQuotaBucketBundleRefs(q QuotaConfig, engines EnginesConfig, routing RoutingConfig) error {
+	if len(q.Buckets) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(q.Buckets))
+	for k := range q.Buckets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		b := q.Buckets[k]
+		if b.FallbackEngine != "" {
+			if _, ok := engines.Engines[b.FallbackEngine]; !ok {
+				return fmt.Errorf("%w: quota.buckets.%s.fallback_engine references undefined engine %q", ErrInvalidConfig, k, b.FallbackEngine)
+			}
+		}
+		if b.FallbackModel != "" {
+			if err := checkDisallowedModel("quota.buckets."+k+".fallback_model", b.FallbackModel, routing.DisallowModels); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateSwarmMemberBundleRefs(scope string, m SwarmMemberTemplate, engines EnginesConfig, routing RoutingConfig, resolved map[string]ModelBehaviorProfile) error {
+	if m.Engine != "" {
+		if _, ok := engines.Engines[m.Engine]; !ok {
+			return fmt.Errorf("%w: %s.engine references undefined engine %q", ErrInvalidConfig, scope, m.Engine)
+		}
+	}
+	if m.BehaviorProfile != "" {
+		if _, ok := resolved[m.BehaviorProfile]; !ok {
+			return fmt.Errorf("%w: %s.behavior_profile references undefined behavior_profile %q", ErrInvalidConfig, scope, m.BehaviorProfile)
+		}
+	}
+	if m.Model != "" {
+		if err := checkDisallowedModel(scope, m.Model, routing.DisallowModels); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateSwarmBundleRefs(s SwarmConfig, engines EnginesConfig, routing RoutingConfig, resolved map[string]ModelBehaviorProfile) error {
+	if len(s.Presets) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(s.Presets))
+	for name := range s.Presets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := s.Presets[name]
+		if p.Anchor != nil {
+			if err := validateSwarmMemberBundleRefs("swarm.presets."+name+".anchor", *p.Anchor, engines, routing, resolved); err != nil {
+				return err
+			}
+		}
+		for i, lens := range p.Lenses {
+			scope := fmt.Sprintf("swarm.presets.%s.lenses[%d]", name, i)
+			if err := validateSwarmMemberBundleRefs(scope, lens, engines, routing, resolved); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // buildInheritanceChain returns [rootAncestor, ..., leaf] enforcing cycle detection,
