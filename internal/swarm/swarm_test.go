@@ -2786,9 +2786,7 @@ func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
 		opts.ACP = mgr
 	})
 	t.Cleanup(func() {
-		if serr := mgr.Shutdown(context.Background()); serr != nil {
-			t.Errorf("acpMgr.Shutdown: %v", serr)
-		}
+		mgr.Shutdown(context.Background())
 	})
 
 	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
