@@ -3419,6 +3419,11 @@ type applyProposalOpts struct {
 	ReviveItemID     string
 	ExtraAnchors     []string
 	RuleNameOverride string
+	// AllowUnscopedAutoRule permits actor="auto_critic" to apply an auto rule that has no
+	// project: frontmatter and/or no paths: globs. It is only set by the full-auto
+	// adjudicator path; conservative adjudication and human applies keep requiring a
+	// project-scoped, path-gated auto rule.
+	AllowUnscopedAutoRule bool
 	// AllowAutoSkill permits actor="auto_critic" to apply a skill proposal. It is only set by
 	// the full-auto adjudicator path; human-approved applies and conservative adjudication keep
 	// rejecting auto-applied skills with ErrProposalApplyNotAllowed.
@@ -3623,11 +3628,17 @@ func buildProposalApplyPlan(
 			if err := knowledge.LintAutoKnowledgeContent(ruleContent); err != nil {
 				return proposalApplyPlan{}, err
 			}
-			if doc.ProjectID == "" {
-				return proposalApplyPlan{}, errors.New("gate: auto rule requires project frontmatter")
-			}
-			if err := knowledge.ValidateAutoRulePathGlobs(doc.Paths); err != nil {
-				return proposalApplyPlan{}, err
+			if !opts.AllowUnscopedAutoRule {
+				if doc.ProjectID == "" {
+					return proposalApplyPlan{}, errors.New("gate: auto rule requires project frontmatter")
+				}
+				if err := knowledge.ValidateAutoRulePathGlobs(doc.Paths); err != nil {
+					return proposalApplyPlan{}, err
+				}
+			} else if len(doc.Paths) > 0 {
+				if err := knowledge.ValidateAutoRulePathGlobs(doc.Paths); err != nil {
+					return proposalApplyPlan{}, err
+				}
 			}
 		}
 		plan.itemScope = "global"

@@ -8439,3 +8439,161 @@ func TestGateConcurrentReviewSwarmAndFeatureSlot(t *testing.T) {
 		}
 	})
 }
+
+// newFullAutoRuleAdjudicator wires a full-auto ProposalAdjudicator whose critic replies with
+// the given raw decisions payload. Shared by the global-unscoped-rule regression tests.
+func newFullAutoRuleAdjudicator(t *testing.T, base string, store *db.Store, knowledgeDir, rawReply, tag string) *ProposalAdjudicator {
+	t.Helper()
+	clock := config.NewFakeClock(time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC))
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+	adjBin := writeMockEffortACP(t, base, "mock-"+tag+"-adj.sh", rawReply, filepath.Join(base, tag+"-capture.jsonl"))
+	learningCfg := config.DefaultLearningConfig()
+	learningCfg.FullAutoConsolidate = true
+	return &ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID: "mock-" + tag + "-adj", EngineSpec: config.EngineSpec{Command: adjBin}, ModelID: "synth-critic", Effort: "medium",
+			WorktreePath: base, RuntimeDir: filepath.Join(base, "rt-"+tag), SteerDir: filepath.Join(base, "steer-"+tag),
+		},
+		Store: store, KnowledgeDir: knowledgeDir, LearningConfig: learningCfg, Clock: clock,
+	}
+}
+
+func TestProposalAdjudicatorFullAutoAppliesGlobalUnscopedRule(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	knowledgeDir := filepath.Join(base, "knowledge-fullauto-global-rule")
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+
+	// Global rule proposal: no project scope, no cue and no path globs.
+	ins, propID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "review_finding",
+		SourceDedupKey:  "adj:fullauto-global-unscoped-rule",
+		Dimension:       "INV",
+		TargetKind:      "rule",
+		TargetPath:      "rules/auto-global-unscoped-rule.md",
+		Title:           "Check rows.Err after cursor loops",
+		Lesson:          "Always check rows.Err after iterating a SQLite cursor.",
+		Confidence:      "high",
+		ProposedContent: "Always check rows.Err after iterating a SQLite cursor.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       now,
+	})
+	if err != nil || !ins {
+		t.Fatalf("InsertKnowledgeProposal: ins=%v err=%v", ins, err)
+	}
+
+	rawReply := fmt.Sprintf(
+		"```json\n{\"decisions\":[{\"proposal_id\":%q,\"verdict\":\"approve\",\"confidence_score\":92,\"target_scope\":\"global\",\"anchor_tokens\":[\"rows.Err\"],\"rationale\":\"durable global rule\"}]}\n```",
+		propID,
+	)
+	adj := newFullAutoRuleAdjudicator(t, base, store, knowledgeDir, rawReply, "fullauto-global-rule")
+
+	rep, err := adj.Adjudicate(ctx, "")
+	if err != nil {
+		t.Fatalf("Adjudicate(full_auto_consolidate global rule): %v", err)
+	}
+	if rep.Applied != 1 || rep.DeferredHuman != 0 || rep.Rejected != 0 {
+		t.Fatalf("unexpected AdjudicationReport: %+v", rep)
+	}
+
+	entries, rerr := os.ReadDir(filepath.Join(knowledgeDir, "rules"))
+	if rerr != nil {
+		t.Fatalf("read rules dir: %v", rerr)
+	}
+	var autoName string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "auto-") && strings.HasSuffix(e.Name(), ".md") {
+			autoName = e.Name()
+		}
+	}
+	if autoName == "" {
+		t.Fatalf("no rules/auto-*.md written for global unscoped rule: entries=%v", entries)
+	}
+	raw, rerr := os.ReadFile(filepath.Join(knowledgeDir, "rules", autoName))
+	if rerr != nil {
+		t.Fatalf("read written auto rule %s: %v", autoName, rerr)
+	}
+	if !strings.Contains(string(raw), "origin: auto") || !strings.Contains(string(raw), "proposal_id: "+propID) {
+		t.Fatalf("written auto rule %s missing auto frontmatter:\n%s", autoName, string(raw))
+	}
+	if strings.Contains(string(raw), "project:") || strings.Contains(string(raw), "paths:") {
+		t.Fatalf("global unscoped rule %s must omit project:/paths: frontmatter:\n%s", autoName, string(raw))
+	}
+
+	got, gerr := store.GetKnowledgeProposal(ctx, propID)
+	if gerr != nil || got.Status != "applied" || got.AdjudicatedBy != "auto_critic" {
+		t.Fatalf("global rule proposal unexpected: %+v err=%v", got, gerr)
+	}
+}
+
+func TestProposalAdjudicatorFullAutoRejectsRuleApplyFailure(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	// KnowledgeDir points at a regular file so knowledge.WriteRule fails on apply.
+	badKnowledgeDir := filepath.Join(base, "knowledge-not-a-dir")
+	if err := os.WriteFile(badKnowledgeDir, []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatalf("write bad knowledgeDir: %v", err)
+	}
+
+	projID := "proj-rejfail"
+	seedGateProject(t, store, projID, "PR", filepath.Join(base, "repo-rejfail"), now)
+	ins, propID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		ProjectID:       &projID,
+		SourceKind:      "review_finding",
+		SourceDedupKey:  "adj:fullauto-rule-apply-failure",
+		Dimension:       "INV",
+		TargetKind:      "rule",
+		TargetPath:      "rules/auto-rejfail-rule.md",
+		Title:           "Reject when rule write fails",
+		Cue:             "internal/gate/**",
+		Lesson:          "Keep gate rule applies fail-closed when the knowledge dir is unwritable.",
+		Confidence:      "high",
+		ProposedContent: "Keep gate rule applies fail-closed when the knowledge dir is unwritable.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       now,
+	})
+	if err != nil || !ins {
+		t.Fatalf("InsertKnowledgeProposal: ins=%v err=%v", ins, err)
+	}
+
+	rawReply := fmt.Sprintf(
+		"```json\n{\"decisions\":[{\"proposal_id\":%q,\"verdict\":\"approve\",\"confidence_score\":92,\"target_scope\":\"project:%s\",\"path_globs\":[\"internal/gate/**\"],\"anchor_tokens\":[\"WriteRule\"],\"rationale\":\"durable gate rule\"}]}\n```",
+		propID, projID,
+	)
+	adj := newFullAutoRuleAdjudicator(t, base, store, badKnowledgeDir, rawReply, "fullauto-rule-applyfail")
+
+	rep, err := adj.Adjudicate(ctx, "")
+	if err != nil {
+		t.Fatalf("Adjudicate(full_auto_consolidate rule apply failure): %v", err)
+	}
+	if rep.Rejected != 1 || rep.DeferredHuman != 0 || rep.Applied != 0 {
+		t.Fatalf("unexpected AdjudicationReport: %+v", rep)
+	}
+
+	got, gerr := store.GetKnowledgeProposal(ctx, propID)
+	if gerr != nil || got.Status != "rejected" {
+		t.Fatalf("failed rule proposal unexpected: %+v err=%v", got, gerr)
+	}
+	if !strings.Contains(got.AdjudicationJSON, "apply_rule_failed:") {
+		t.Fatalf("adjudication_json = %s, want apply_rule_failed guard_reason", got.AdjudicationJSON)
+	}
+	if strings.Contains(got.AdjudicationJSON, "defer_human") {
+		t.Fatalf("adjudication_json = %s, must not defer to human in full-auto", got.AdjudicationJSON)
+	}
+}

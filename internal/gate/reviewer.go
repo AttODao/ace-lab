@@ -2695,7 +2695,7 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 		}
 	}
 
-	ruleDoc, err := formatAutoRuleDocument(projID, pathGlobs, p.ID, p.Title, curated)
+	ruleDoc, err := formatAutoRuleDocument(projID, pathGlobs, p.ID, p.Title, curated, fullAuto)
 	if err != nil {
 		return a.recordReject(ctx, p.ID, d, "format_auto_rule: "+err.Error(), nowUnix, report)
 	}
@@ -2710,9 +2710,13 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 	}
 
 	targetPath := "rules/" + ruleName + ".md"
+	ruleCue := ""
+	if len(pathGlobs) > 0 {
+		ruleCue = pathGlobs[0]
+	}
 	if uerr := updatePendingAutoRuleProposal(
 		ctx, a.Store, p.ID,
-		p.Title, pathGlobs[0], normalizeSingleLine(curated),
+		p.Title, ruleCue, normalizeSingleLine(curated),
 		p.Confidence, ruleDoc, "passed", p.LintReport, targetPath,
 	); uerr != nil {
 		return uerr
@@ -2737,11 +2741,15 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 	}
 
 	_, applyErr := applyApprovedProposalWithOpts(ctx, a.applyDeps(clk), p.ID, "auto_critic", true, applyProposalOpts{
-		ReviveItemID:     reviveID,
-		ExtraAnchors:     anchors,
-		RuleNameOverride: ruleName,
+		ReviveItemID:          reviveID,
+		ExtraAnchors:          anchors,
+		RuleNameOverride:      ruleName,
+		AllowUnscopedAutoRule: fullAuto,
 	})
 	if applyErr != nil {
+		if fullAuto {
+			return a.recordReject(ctx, p.ID, d, "apply_rule_failed: "+applyErr.Error(), nowUnix, report)
+		}
 		return a.recordDeferHuman(ctx, p.ID, d, "apply_rule_failed: "+applyErr.Error(), anchors, pathGlobs, nowUnix, report)
 	}
 
@@ -3190,26 +3198,48 @@ func sanitizeYAMLScalarLine(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func formatAutoRuleDocument(projectID string, pathGlobs []string, proposalID, title, body string) (string, error) {
+func formatAutoRuleDocument(projectID string, pathGlobs []string, proposalID, title, body string, allowUnscoped bool) (string, error) {
 	proj := sanitizeYAMLScalarLine(projectID)
 	prop := sanitizeYAMLScalarLine(proposalID)
-	if proj == "" || prop == "" {
+	if prop == "" {
+		return "", errors.New("proposal_id is required for auto-rule")
+	}
+	if !allowUnscoped && proj == "" {
 		return "", errors.New("project_id and proposal_id are required for auto-rule")
 	}
-	if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
+	if allowUnscoped {
+		if strings.TrimSpace(body) == "" {
+			return "", errors.New("auto-rule body is required")
+		}
+	} else if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
 		return "", err
+	}
+	if allowUnscoped && len(pathGlobs) > 0 {
+		if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
+			return "", err
+		}
 	}
 
 	var b strings.Builder
 	b.WriteString("---\n")
-	fmt.Fprintf(&b, "project: %s\n", proj)
-	b.WriteString("paths:\n")
-	for _, pat := range pathGlobs {
-		cleanPat := sanitizeYAMLScalarLine(pat)
-		if cleanPat == "" {
-			continue
+	if proj != "" {
+		fmt.Fprintf(&b, "project: %s\n", proj)
+	}
+	emittedPaths := 0
+	if len(pathGlobs) > 0 {
+		var paths strings.Builder
+		for _, pat := range pathGlobs {
+			cleanPat := sanitizeYAMLScalarLine(pat)
+			if cleanPat == "" {
+				continue
+			}
+			fmt.Fprintf(&paths, "  - %q\n", cleanPat)
+			emittedPaths++
 		}
-		fmt.Fprintf(&b, "  - %q\n", cleanPat)
+		if emittedPaths > 0 {
+			b.WriteString("paths:\n")
+			b.WriteString(paths.String())
+		}
 	}
 	b.WriteString("origin: auto\n")
 	fmt.Fprintf(&b, "proposal_id: %s\n", prop)
