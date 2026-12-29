@@ -16908,3 +16908,625 @@ func TestServerBootstrapOpsGCAndFlowModelRouting(t *testing.T) {
 		t.Fatalf("rejected flow routing mutations leaked rows: runs %d->%d nodes %d->%d", runsBefore, runsAfter, nodesBefore, nodesAfter)
 	}
 }
+
+func TestSettingsReviewSlotsAndReviewSwarmToggle(t *testing.T) {
+	readOnlyProf := config.ModelBehaviorProfile{ProfileID: "read-only-prof"}
+	readOnlyProf.EditStrategy.Mode = "read_only"
+	readOnlyProf.EditStrategy.MaxSingleEditLines = 50
+	readOnlyProf.EditStrategy.BlockShellFileMutation = true
+	readOnlyProf.ToolPreset.Preset = "minimal"
+	readOnlyProf.ToolPreset.ToolOutputMaxLines = 80
+	readOnlyProf.ContextPolicy.PruneAfterTurns = 2
+	readOnlyProf.ContextPolicy.HandoffThresholdPct = 75
+	readOnlyProf.ContextPolicy.MaxActiveSkills = 2
+	readOnlyProf.WorkflowPolicy.RequirePlanAboveFiles = 3
+	readOnlyProf.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	readOnlyProf.WorkflowPolicy.ReviewStrictness = "standard"
+
+	env := newTestEnv(t, envConfig{
+		extraProfiles: map[string]config.ModelBehaviorProfile{"read-only-prof": readOnlyProf},
+		roles: map[config.RoleID]config.RoleBinding{
+			config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+			config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+			config.RoleReviewer:    {Engine: "eng-b", Model: "model-ro", DefaultEffort: "high", BehaviorProfile: "read-only-prof"},
+			config.RoleFast:        {Engine: "eng-a", Model: "model-fast", BehaviorProfile: "default-prof"},
+		},
+	})
+
+	decode := func(raw []byte) settingsResponse {
+		t.Helper()
+		var resp settingsResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode settings response: %v; body=%s", err, string(raw))
+		}
+		return resp
+	}
+	getSettings := func() settingsResponse {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+		}
+		return decode(raw)
+	}
+
+	// 1. GET /api/v1/settings: five feature slots, read_only model only in review_available_models.
+	initial := getSettings()
+	if len(initial.FeatureSlots) != 5 {
+		t.Fatalf("feature_slots len = %d, want 5: %+v", len(initial.FeatureSlots), initial.FeatureSlots)
+	}
+	if initial.Revision < 0 {
+		t.Fatalf("settings revision = %d, want >= 0", initial.Revision)
+	}
+	for _, m := range initial.AvailableModels {
+		if m.ModelID == "model-ro" {
+			t.Fatalf("available_models must exclude read_only model-ro: %+v", initial.AvailableModels)
+		}
+	}
+	foundReviewRO := false
+	for _, m := range initial.ReviewAvailableModels {
+		if m.ModelID != "model-ro" {
+			continue
+		}
+		foundReviewRO = true
+		if !m.ReadOnly {
+			t.Fatalf("review_available_models[model-ro].read_only = false, want true: %+v", m)
+		}
+	}
+	if !foundReviewRO {
+		t.Fatalf("review_available_models missing read_only model-ro: %+v", initial.ReviewAvailableModels)
+	}
+	if !initial.Settings.ReviewSwarmEnabled {
+		t.Fatalf("initial settings.review_swarm_enabled = false, want true")
+	}
+
+	// 2. PATCH review slot with the read_only model is accepted and persisted.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{"review": map[string]any{"model": "model-ro"}},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH feature_models.review read_only status = %d, want 200; body=%s", st, string(raw))
+	}
+	reviewSlot := findFeatureSlot(t, decode(raw).FeatureSlots, config.FeatureSlotReview)
+	if !reviewSlot.Overridden || reviewSlot.StaleReason != "" {
+		t.Fatalf("review slot after PATCH: overridden=%v stale_reason=%q, want true/\"\"", reviewSlot.Overridden, reviewSlot.StaleReason)
+	}
+	if reviewSlot.Effective.ModelID != "model-ro" {
+		t.Fatalf("review slot effective model = %q, want %q", reviewSlot.Effective.ModelID, "model-ro")
+	}
+	persisted := getSettings()
+	if got := persisted.Settings.FeatureModels[config.FeatureSlotReview].Model; got != "model-ro" {
+		t.Fatalf("persisted feature_models.review.model = %q, want %q", got, "model-ro")
+	}
+	revAfterReview := persisted.Revision
+
+	// 3. PATCH chat slot with the same read_only model is rejected with zero side effects.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{"chat": map[string]any{"model": "model-ro"}},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH feature_models.chat read_only status = %d, want 422; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	afterReject := getSettings()
+	if afterReject.Revision != revAfterReview {
+		t.Fatalf("rejected chat slot PATCH advanced settings revision %d -> %d", revAfterReview, afterReject.Revision)
+	}
+	if chatSlot := findFeatureSlot(t, afterReject.FeatureSlots, config.FeatureSlotChat); chatSlot.Overridden {
+		t.Fatalf("rejected chat slot PATCH leaked an override: %+v", chatSlot)
+	}
+	if got := afterReject.Settings.FeatureModels[config.FeatureSlotReview].Model; got != "model-ro" {
+		t.Fatalf("rejected chat slot PATCH clobbered feature_models.review.model = %q, want %q", got, "model-ro")
+	}
+
+	// 4. review_swarm_enabled toggles off, then DELETE /api/v1/settings resets it back to true.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"review_swarm_enabled": false})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH review_swarm_enabled=false status = %d, want 200; body=%s", st, string(raw))
+	}
+	if decode(raw).Settings.ReviewSwarmEnabled {
+		t.Fatalf("PATCH review_swarm_enabled=false response still reports review_swarm_enabled=true")
+	}
+	if getSettings().Settings.ReviewSwarmEnabled {
+		t.Fatalf("persisted settings.review_swarm_enabled = true, want false")
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+	}
+	if !decode(raw).Settings.ReviewSwarmEnabled {
+		t.Fatalf("DELETE /api/v1/settings response: review_swarm_enabled = false, want true")
+	}
+	if !getSettings().Settings.ReviewSwarmEnabled {
+		t.Fatalf("after DELETE /api/v1/settings review_swarm_enabled = false, want true")
+	}
+}
+
+func TestSettingsPluginToggleDryRunValidation(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	cfgDir := filepath.Join(env.tmp, "plugin-cfg")
+	dataDir := filepath.Join(env.tmp, "plugin-data")
+	writeStrict := func(rel, content string) {
+		t.Helper()
+		path := filepath.Join(cfgDir, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	writeStrict("config.toml", fmt.Sprintf(`listen_addr = "127.0.0.1:0"
+data_dir = %q
+knowledge_dir = %q
+runtime_dir = %q
+max_warm_workers = 2
+idle_ttl_sec = 60
+grace_seconds = 10
+
+[execution]
+light_concurrency = 2
+heavy_concurrency = 1
+
+[quota]
+mode = "unlimited"
+
+[ship]
+policy = "local_commit"
+`, dataDir, filepath.Join(dataDir, "knowledge"), filepath.Join(env.tmp, "plugin-run")))
+	writeStrict("engines.toml", `[engines.core-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+	writeStrict("routing.toml", `disallow_models = ["claude-opus-*"]
+
+[roles.architect]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.implementer]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.reviewer]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.fast]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+`)
+	writeStrict("models/base.toml", `profile_id = "base-prof"
+inherits = ""
+match_patterns = ["*req*"]
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 100
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 100
+
+[context_policy]
+prune_after_turns = 5
+handoff_threshold_pct = 70
+max_active_skills = 2
+
+[engine_passthrough]
+reasoning_trace_mode = "none"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = []
+`)
+	// req-plugin provides the engine that routing.toml roles depend on.
+	writeStrict("plugins/req-plugin/plugin.toml", `id = "req-plugin"
+version = "1.0.0"
+description = "Provides the engine referenced by core routing"
+
+[engines.req-acp]
+command = "true"
+unlimited_quota = true
+`)
+	// opt-plugin provides an independent engine that nothing references.
+	writeStrict("plugins/opt-plugin/plugin.toml", `id = "opt-plugin"
+version = "1.0.0"
+description = "Provides an independent extra engine"
+
+[engines.opt-acp]
+command = "true"
+unlimited_quota = true
+`)
+
+	bundle, err := config.LoadConfigBundleWithPlugins(cfgDir, nil, nil)
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPlugins: %v", err)
+	}
+	if len(bundle.Plugins) != 2 {
+		t.Fatalf("loaded plugins = %d, want 2: %+v", len(bundle.Plugins), bundle.Plugins)
+	}
+	srv, err := New(Options{
+		Bundle:      bundle,
+		ConfigDir:   cfgDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New with plugin config dir: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("shutdown plugin server: %v", serr)
+		}
+	})
+
+	doReq := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var reader io.Reader = http.NoBody
+		if body != nil {
+			rawBody, merr := json.Marshal(body)
+			if merr != nil {
+				t.Fatalf("marshal %s %s: %v", method, path, merr)
+			}
+			reader = bytes.NewReader(rawBody)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+	getSettings := func() settingsResponse {
+		t.Helper()
+		st, raw := doReq(http.MethodGet, "/api/v1/settings", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+		}
+		var resp settingsResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode GET /api/v1/settings: %v; body=%s", err, string(raw))
+		}
+		return resp
+	}
+
+	// 1. GET /api/v1/settings lists both drop-in plugins as enabled with no pending restart.
+	initial := getSettings()
+	if len(initial.Plugins) != 2 {
+		t.Fatalf("settings.plugins len = %d, want 2: %+v", len(initial.Plugins), initial.Plugins)
+	}
+	pluginByID := make(map[string]pluginView, len(initial.Plugins))
+	for _, p := range initial.Plugins {
+		pluginByID[p.ID] = p
+	}
+	for _, id := range []string{"req-plugin", "opt-plugin"} {
+		p, ok := pluginByID[id]
+		if !ok {
+			t.Fatalf("settings.plugins missing %q: %+v", id, initial.Plugins)
+		}
+		if !p.Enabled || !p.SavedEnabled || p.PendingRestart {
+			t.Fatalf("plugin %q initial state = enabled:%v saved_enabled:%v pending_restart:%v, want true/true/false",
+				id, p.Enabled, p.SavedEnabled, p.PendingRestart)
+		}
+	}
+	if got := pluginByID["req-plugin"].ProvidedEngines; len(got) != 1 || got[0] != "req-acp" {
+		t.Fatalf("req-plugin provided_engines = %v, want [req-acp]", got)
+	}
+	if got := pluginByID["opt-plugin"].ProvidedEngines; len(got) != 1 || got[0] != "opt-acp" {
+		t.Fatalf("opt-plugin provided_engines = %v, want [opt-acp]", got)
+	}
+
+	// 2. Disabling the plugin whose engine core routing depends on is rejected by the dry-run.
+	revBefore := initial.Revision
+	st, raw := doReq(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"plugin_enabled": map[string]any{"req-plugin": false},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH plugin_enabled req-plugin=false status = %d, want 422; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "plugin_dependency_violation")
+	afterReject := getSettings()
+	if afterReject.Revision != revBefore {
+		t.Fatalf("rejected plugin PATCH advanced settings revision %d -> %d", revBefore, afterReject.Revision)
+	}
+	if _, leaked := afterReject.Settings.PluginEnabled["req-plugin"]; leaked {
+		t.Fatalf("rejected plugin PATCH persisted plugin_enabled[req-plugin]: %+v", afterReject.Settings.PluginEnabled)
+	}
+	for _, p := range afterReject.Plugins {
+		if p.ID == "req-plugin" && (!p.SavedEnabled || p.PendingRestart) {
+			t.Fatalf("rejected plugin PATCH leaked state for req-plugin: %+v", p)
+		}
+	}
+
+	// 3. Disabling the independent plugin succeeds and marks it pending_restart.
+	st, raw = doReq(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"plugin_enabled": map[string]any{"opt-plugin": false},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH plugin_enabled opt-plugin=false status = %d, want 200; body=%s", st, string(raw))
+	}
+	afterDisable := getSettings()
+	var optView *pluginView
+	for i := range afterDisable.Plugins {
+		if afterDisable.Plugins[i].ID == "opt-plugin" {
+			optView = &afterDisable.Plugins[i]
+		}
+	}
+	if optView == nil {
+		t.Fatalf("settings.plugins missing opt-plugin after PATCH: %+v", afterDisable.Plugins)
+	}
+	if !optView.PendingRestart {
+		t.Fatalf("opt-plugin pending_restart = false, want true after disabling: %+v", *optView)
+	}
+	if !optView.Enabled || optView.SavedEnabled {
+		t.Fatalf("opt-plugin enabled=%v saved_enabled=%v, want true/false", optView.Enabled, optView.SavedEnabled)
+	}
+	savedEnabled, present := afterDisable.Settings.PluginEnabled["opt-plugin"]
+	if !present || savedEnabled {
+		t.Fatalf("persisted plugin_enabled[opt-plugin] = %v (present=%v), want false/true", savedEnabled, present)
+	}
+	for _, p := range afterDisable.Plugins {
+		if p.ID == "req-plugin" && (!p.Enabled || !p.SavedEnabled) {
+			t.Fatalf("req-plugin must stay enabled after the opt-plugin PATCH: %+v", p)
+		}
+	}
+}
+
+func TestEngineCredentialsCRUDProbeAndFactoryResetPreservation(t *testing.T) {
+	const goodKey = "sk-test-secret-9876"
+	const badKey = "sk-wrong-1234"
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			if r.Header.Get("Authorization") != "Bearer "+goodKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if _, werr := w.Write([]byte(`{"data":[]}`)); werr != nil {
+				t.Errorf("write mock /models body: %v", werr)
+			}
+		case "/redir/models":
+			w.Header().Set("Location", "/models")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(mockSrv.Close)
+
+	env := newTestEnv(t, envConfig{})
+	bundle := env.server.bundle
+	engines := make(map[string]config.EngineSpec, len(bundle.Engines.Engines)+2)
+	for id, spec := range bundle.Engines.Engines {
+		engines[id] = spec
+	}
+	engines["http-eng"] = config.EngineSpec{Kind: "openai_http", Endpoint: mockSrv.URL + "/chat/completions", UnlimitedQuota: true}
+	engines["redir-eng"] = config.EngineSpec{Kind: "openai_http", Endpoint: mockSrv.URL + "/redir", UnlimitedQuota: true}
+	bundle.Engines = config.EnginesConfig{Engines: engines}
+
+	srv, err := New(Options{
+		Bundle:      bundle,
+		ConfigDir:   env.configDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New with credential engines: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("shutdown credential server: %v", serr)
+		}
+	})
+
+	doReq := func(method, path string, body any) (int, []byte) {
+		t.Helper()
+		var reader io.Reader = http.NoBody
+		if body != nil {
+			rawBody, merr := json.Marshal(body)
+			if merr != nil {
+				t.Fatalf("marshal %s %s: %v", method, path, merr)
+			}
+			reader = bytes.NewReader(rawBody)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+	getSettings := func() settingsResponse {
+		t.Helper()
+		st, raw := doReq(http.MethodGet, "/api/v1/settings", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+		}
+		var resp settingsResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode GET /api/v1/settings: %v; body=%s", err, string(raw))
+		}
+		return resp
+	}
+	credViewFor := func(resp settingsResponse, engineID string) *engineCredentialView {
+		t.Helper()
+		for i := range resp.EngineCredentials {
+			if resp.EngineCredentials[i].EngineID == engineID {
+				return &resp.EngineCredentials[i]
+			}
+		}
+		t.Fatalf("settings.engine_credentials missing %q: %+v", engineID, resp.EngineCredentials)
+		return nil
+	}
+
+	const httpEng = "http-eng"
+	const redirEng = "redir-eng"
+	const stdioEng = "eng-a"
+	credDir := filepath.Join(env.dataDir, "credentials")
+	keyPath := filepath.Join(credDir, httpEng+".key")
+	countCredFiles := func() int {
+		t.Helper()
+		entries, derr := os.ReadDir(credDir)
+		if derr != nil {
+			if os.IsNotExist(derr) {
+				return 0
+			}
+			t.Fatalf("read credentials dir %s: %v", credDir, derr)
+		}
+		return len(entries)
+	}
+
+	// 1. PUT stores a managed 0600 credential file and never echoes the raw key.
+	st, raw := doReq(http.MethodPut, "/api/v1/settings/credentials/"+httpEng, map[string]any{"api_key": goodKey})
+	if st != http.StatusOK {
+		t.Fatalf("PUT credential status = %d, want 200; body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), goodKey) {
+		t.Fatalf("PUT credential response leaked the raw api_key: %s", string(raw))
+	}
+	var putView engineCredentialView
+	if err := json.Unmarshal(raw, &putView); err != nil {
+		t.Fatalf("decode PUT credential response: %v; body=%s", err, string(raw))
+	}
+	if !putView.Configured || putView.Source != "settings_ui" || putView.MaskedHint != "••••9876" {
+		t.Fatalf("PUT credential view = configured:%v source:%q masked_hint:%q, want true/settings_ui/••••9876",
+			putView.Configured, putView.Source, putView.MaskedHint)
+	}
+	info, serr := os.Stat(keyPath)
+	if serr != nil {
+		t.Fatalf("stat managed credential file %s: %v", keyPath, serr)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("managed credential file mode = %#o, want 0600", info.Mode().Perm())
+	}
+	fileContent, rerr := os.ReadFile(keyPath)
+	if rerr != nil {
+		t.Fatalf("read managed credential file %s: %v", keyPath, rerr)
+	}
+	if string(fileContent) != goodKey {
+		t.Fatalf("managed credential file content = %q, want the stored api_key", string(fileContent))
+	}
+	if got := countCredFiles(); got != 1 {
+		t.Fatalf("managed credentials dir entries = %d, want 1", got)
+	}
+
+	// 2. Probe with the stored credential succeeds against the /models mock.
+	st, raw = doReq(http.MethodPost, "/api/v1/settings/credentials/"+httpEng+"/test", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST credential test (stored key) status = %d, want 200; body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), goodKey) {
+		t.Fatalf("credential test response leaked the stored api_key: %s", string(raw))
+	}
+	var okProbe credentialTestResponse
+	if err := json.Unmarshal(raw, &okProbe); err != nil {
+		t.Fatalf("decode stored credential probe: %v; body=%s", err, string(raw))
+	}
+	if !okProbe.OK || okProbe.StatusCode != http.StatusOK {
+		t.Fatalf("stored credential probe = ok:%v status_code:%d, want true/200", okProbe.OK, okProbe.StatusCode)
+	}
+
+	// 3. Probe with an unsaved override reports 401 and never echoes the candidate key.
+	st, raw = doReq(http.MethodPost, "/api/v1/settings/credentials/"+httpEng+"/test", map[string]any{"api_key": badKey})
+	if st != http.StatusOK {
+		t.Fatalf("POST credential test (override key) status = %d, want 200; body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), badKey) {
+		t.Fatalf("credential test response leaked the override api_key: %s", string(raw))
+	}
+	var badProbe credentialTestResponse
+	if err := json.Unmarshal(raw, &badProbe); err != nil {
+		t.Fatalf("decode override credential probe: %v; body=%s", err, string(raw))
+	}
+	if badProbe.OK || badProbe.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("override credential probe = ok:%v status_code:%d, want false/401", badProbe.OK, badProbe.StatusCode)
+	}
+	if afterProbe, rerr := os.ReadFile(keyPath); rerr != nil {
+		t.Fatalf("read managed credential file after override probe: %v", rerr)
+	} else if string(afterProbe) != goodKey {
+		t.Fatalf("override probe rewrote the managed credential file to %q", string(afterProbe))
+	}
+
+	// 4. Probe on the redirecting engine must not follow the 302 (zero-redirect policy).
+	st, raw = doReq(http.MethodPost, "/api/v1/settings/credentials/"+redirEng+"/test", map[string]any{"api_key": goodKey})
+	if st != http.StatusOK {
+		t.Fatalf("POST redirect credential test status = %d, want 200; body=%s", st, string(raw))
+	}
+	var redirProbe credentialTestResponse
+	if err := json.Unmarshal(raw, &redirProbe); err != nil {
+		t.Fatalf("decode redirect credential probe: %v; body=%s", err, string(raw))
+	}
+	if redirProbe.OK {
+		t.Fatalf("redirect probe ok = true, want false (zero-redirect policy): %+v", redirProbe)
+	}
+	if redirProbe.StatusCode != http.StatusFound {
+		t.Fatalf("redirect probe status_code = %d, want 302", redirProbe.StatusCode)
+	}
+
+	// 5. Factory Reset preserves the managed credential file and its settings_ui source.
+	st, raw = doReq(http.MethodDelete, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+	}
+	if _, serr := os.Stat(keyPath); serr != nil {
+		t.Fatalf("factory reset removed the managed credential file %s: %v", keyPath, serr)
+	}
+	httpCred := credViewFor(getSettings(), httpEng)
+	if !httpCred.Configured || httpCred.Source != "settings_ui" || httpCred.MaskedHint != "••••9876" {
+		t.Fatalf("after factory reset credential = configured:%v source:%q masked_hint:%q, want true/settings_ui/••••9876",
+			httpCred.Configured, httpCred.Source, httpCred.MaskedHint)
+	}
+
+	// 6. DELETE removes the managed credential file and reports source "none".
+	st, raw = doReq(http.MethodDelete, "/api/v1/settings/credentials/"+httpEng, nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE credential status = %d, want 200; body=%s", st, string(raw))
+	}
+	var delView engineCredentialView
+	if err := json.Unmarshal(raw, &delView); err != nil {
+		t.Fatalf("decode DELETE credential response: %v; body=%s", err, string(raw))
+	}
+	if delView.Configured || delView.Source != "none" {
+		t.Fatalf("DELETE credential view = configured:%v source:%q, want false/none", delView.Configured, delView.Source)
+	}
+	if _, serr := os.Stat(keyPath); !os.IsNotExist(serr) {
+		t.Fatalf("managed credential file %s still present after DELETE: err=%v", keyPath, serr)
+	}
+
+	// 7. PUT on a non-openai_http engine is rejected with zero credential files created.
+	filesBefore := countCredFiles()
+	if filesBefore != 0 {
+		t.Fatalf("managed credentials dir entries before stdio PUT = %d, want 0", filesBefore)
+	}
+	st, raw = doReq(http.MethodPut, "/api/v1/settings/credentials/"+stdioEng, map[string]any{"api_key": goodKey})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT credential on acp_stdio engine status = %d, want 422; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "engine_not_http")
+	if filesAfter := countCredFiles(); filesAfter != filesBefore {
+		t.Fatalf("rejected stdio PUT created credential files: %d -> %d", filesBefore, filesAfter)
+	}
+}
