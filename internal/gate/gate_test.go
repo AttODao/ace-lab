@@ -2206,6 +2206,185 @@ func readSelectorSlotWire(t *testing.T, capturePath string) selectorSlotWire {
 	return out
 }
 
+// TestACPAnonymousSelectorFeatureSlotReview pins the FeatureSlotReview binding of the anonymous
+// selector end to end on the wire: an override must move the whole selection session (engine,
+// model, effort, behavior profile, StaticPrefix) onto the slot engine, while an untouched slot
+// keeps the baseline RoleReviewer binding. Both subtests assert zero traffic on the engine that
+// must not be spawned.
+func TestACPAnonymousSelectorFeatureSlotReview(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 12, 9, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	fakeACPBin := buildFakeACP(t, base)
+
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(4, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	const taskKey = "slot-review-task"
+	const selectorReply = `{"chosen":"B","why":"slot reviewer picked the cleanest diff"}`
+	cands := []SelectionCandidate{
+		{ID: "worker-alpha-secret-id", DiffSummary: "10 lines changed", GateSummary: "all pass"},
+		{ID: "worker-beta-secret-id", DiffSummary: "12 lines changed", GateSummary: "all pass"},
+		{ID: "worker-gamma-secret-id", DiffSummary: "8 lines changed", GateSummary: "all pass"},
+	}
+	_, _, labelMap, aerr := anonymizeCandidates(taskKey, cands)
+	if aerr != nil {
+		t.Fatalf("anonymizeCandidates: %v", aerr)
+	}
+
+	prefixBuilder := func(profile config.ModelBehaviorProfile, engineID, modelID string) string {
+		return fmt.Sprintf("slot-prefix|%s|%s|%s", profile.ProfileID, engineID, modelID)
+	}
+	baselinePrefix := prefixBuilder(config.ModelBehaviorProfile{ProfileID: "prof-rev"}, "eng-rev", "model-rev")
+	bundleFor := func(revBin, slotBin string) *config.Bundle {
+		return &config.Bundle{
+			Engines: config.EnginesConfig{Engines: map[string]config.EngineSpec{
+				"eng-rev":  {Kind: acp.DefaultDriverKind, Command: revBin},
+				"eng-slot": {Kind: acp.DefaultDriverKind, Command: slotBin},
+			}},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleReviewer: {Engine: "eng-rev", Model: "model-rev", DefaultEffort: "high", BehaviorProfile: "prof-rev"},
+				},
+				Models: []config.ModelCatalogEntry{
+					{Engine: "eng-rev", Model: "model-rev", BehaviorProfile: "prof-rev", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+					{Engine: "eng-slot", Model: "model-slot", BehaviorProfile: "prof-slot", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"prof-rev":  {ProfileID: "prof-rev", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+				"prof-slot": {ProfileID: "prof-slot", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+			},
+		}
+	}
+	baseCfgFor := func(revBin string) acp.SessionConfig {
+		return acp.SessionConfig{
+			EngineID:       "eng-rev",
+			EngineSpec:     config.EngineSpec{Kind: acp.DefaultDriverKind, Command: revBin},
+			ModelID:        "model-rev",
+			Effort:         "high",
+			RoleID:         config.RoleReviewer,
+			StaticPrefix:   baselinePrefix,
+			Profile:        config.ModelBehaviorProfile{ProfileID: "prof-rev"},
+			WorktreePath:   base,
+			RuntimeDir:     filepath.Join(base, "rt-slot"),
+			SteerDir:       filepath.Join(base, "steer-slot"),
+			ACECommand:     fakeACPBin,
+			HookBinary:     fakeACPBin,
+			HookArgsPrefix: []string{"--run-hook"},
+		}
+	}
+	// assertNeverSpawned fails when the engine that must not serve this selection left any trace.
+	assertNeverSpawned := func(t *testing.T, capturePath, engineID string) {
+		t.Helper()
+		if _, serr := os.Stat(capturePath); serr == nil {
+			w := readSelectorSlotWire(t, capturePath)
+			t.Fatalf("%s must not be spawned for this selection: prompts=%d setModels=%v efforts=%v staticPrefixes=%v",
+				engineID, w.prompts, w.setModels, w.efforts, w.staticPrefixes)
+		} else if !os.IsNotExist(serr) {
+			t.Fatalf("stat %s capture %s: %v", engineID, capturePath, serr)
+		}
+	}
+
+	t.Run("override_applies_engine_model_effort_and_static_prefix", func(t *testing.T) {
+		captureRev := filepath.Join(base, "slot-override-rev-capture.jsonl")
+		captureSlot := filepath.Join(base, "slot-override-slot-capture.jsonl")
+		revBin := writeMockSelectorSlotACP(t, base, "mock-slot-override-rev.sh", selectorReply, captureRev)
+		slotBin := writeMockSelectorSlotACP(t, base, "mock-slot-override-slot.sh", selectorReply, captureSlot)
+
+		sel := &ACPAnonymousSelector{
+			Manager:        mgr,
+			BaseCfg:        baseCfgFor(revBin),
+			BundleProvider: func() *config.Bundle { return bundleFor(revBin, slotBin) },
+			SettingsProvider: func() config.UserSettings {
+				s := config.DefaultUserSettings()
+				s.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+					Engine: "eng-slot", Model: "model-slot", BehaviorProfile: "prof-slot", Effort: "xhigh",
+				}
+				return s
+			},
+			StaticPrefixBuilder: prefixBuilder,
+		}
+
+		res, err := sel.Select(ctx, SelectionRequest{
+			TaskKey:    taskKey,
+			Prompt:     "Select the cleanest fix for the gate runner",
+			Candidates: cands,
+		})
+		if err != nil {
+			t.Fatalf("Select with FeatureSlotReview override: %v", err)
+		}
+		if res.ZeroToken || res.ChosenLabel != "B" || res.ChosenID != labelMap["B"] || res.Why != "slot reviewer picked the cleanest diff" {
+			t.Fatalf("selection result = %+v, want winner label B -> %q", res, labelMap["B"])
+		}
+
+		slotWire := readSelectorSlotWire(t, captureSlot)
+		if slotWire.prompts != 1 {
+			t.Fatalf("eng-slot prompt calls = %d, want 1", slotWire.prompts)
+		}
+		if len(slotWire.setModels) == 0 || slotWire.setModels[len(slotWire.setModels)-1] != "model-slot" {
+			t.Fatalf("eng-slot session/set_model calls = %v, want model-slot", slotWire.setModels)
+		}
+		if len(slotWire.efforts) == 0 || slotWire.efforts[len(slotWire.efforts)-1] != "xhigh" {
+			t.Fatalf("eng-slot thought_level calls = %v, want xhigh", slotWire.efforts)
+		}
+		wantSlotPrefix := prefixBuilder(config.ModelBehaviorProfile{ProfileID: "prof-slot"}, "eng-slot", "model-slot")
+		if wantSlotPrefix == baselinePrefix {
+			t.Fatalf("test fixture broken: rebuilt StaticPrefix %q equals baseline", wantSlotPrefix)
+		}
+		if len(slotWire.staticPrefixes) == 0 || slotWire.staticPrefixes[len(slotWire.staticPrefixes)-1] != wantSlotPrefix {
+			t.Fatalf("eng-slot StaticPrefix = %v, want %q", slotWire.staticPrefixes, wantSlotPrefix)
+		}
+		assertNeverSpawned(t, captureRev, "eng-rev")
+	})
+
+	t.Run("untouched_slot_keeps_baseline_reviewer", func(t *testing.T) {
+		captureRev := filepath.Join(base, "slot-baseline-rev-capture.jsonl")
+		captureSlot := filepath.Join(base, "slot-baseline-slot-capture.jsonl")
+		revBin := writeMockSelectorSlotACP(t, base, "mock-slot-baseline-rev.sh", selectorReply, captureRev)
+		slotBin := writeMockSelectorSlotACP(t, base, "mock-slot-baseline-slot.sh", selectorReply, captureSlot)
+
+		sel := &ACPAnonymousSelector{
+			Manager:             mgr,
+			BaseCfg:             baseCfgFor(revBin),
+			BundleProvider:      func() *config.Bundle { return bundleFor(revBin, slotBin) },
+			SettingsProvider:    func() config.UserSettings { return config.DefaultUserSettings() },
+			StaticPrefixBuilder: prefixBuilder,
+		}
+
+		res, err := sel.Select(ctx, SelectionRequest{
+			TaskKey:    taskKey,
+			Prompt:     "Select the cleanest fix for the gate runner",
+			Candidates: cands,
+		})
+		if err != nil {
+			t.Fatalf("Select with untouched FeatureSlotReview: %v", err)
+		}
+		if res.ZeroToken || res.ChosenLabel != "B" || res.ChosenID != labelMap["B"] || res.Why != "slot reviewer picked the cleanest diff" {
+			t.Fatalf("selection result = %+v, want winner label B -> %q", res, labelMap["B"])
+		}
+
+		revWire := readSelectorSlotWire(t, captureRev)
+		if revWire.prompts != 1 {
+			t.Fatalf("eng-rev prompt calls = %d, want 1", revWire.prompts)
+		}
+		if len(revWire.setModels) == 0 || revWire.setModels[len(revWire.setModels)-1] != "model-rev" {
+			t.Fatalf("eng-rev session/set_model calls = %v, want model-rev", revWire.setModels)
+		}
+		if len(revWire.efforts) != 1 || revWire.efforts[0] != "high" {
+			t.Fatalf("eng-rev thought_level calls = %v, want exactly the baseline effort [high]", revWire.efforts)
+		}
+		if len(revWire.staticPrefixes) == 0 || revWire.staticPrefixes[len(revWire.staticPrefixes)-1] != baselinePrefix {
+			t.Fatalf("eng-rev StaticPrefix = %v, want baseline %q", revWire.staticPrefixes, baselinePrefix)
+		}
+		assertNeverSpawned(t, captureSlot, "eng-slot")
+	})
+}
+
 func TestPrepareCleanSessionMCPAndReviewerMCPAuth(t *testing.T) {
 	clock := config.NewFakeClock(time.Date(2026, 6, 5, 10, 0, 0, 0, time.UTC))
 	base, store, bs, _, _ := setupGateEnv(t, clock)
