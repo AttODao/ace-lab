@@ -909,6 +909,19 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 			t.Fatalf("ace_settings_update description missing %q: %q", tc.field, settingsUpdateDef.Description)
 		}
 	}
+	facSchema, ok := settingsUpdateProps["full_auto_consolidate"].(map[string]any)
+	if !ok {
+		t.Fatalf("ace_settings_update schema missing full_auto_consolidate property: %+v", settingsUpdateProps)
+	}
+	if facSchema["type"] != "boolean" {
+		t.Fatalf("ace_settings_update schema[full_auto_consolidate] = %+v, want type=boolean", facSchema)
+	}
+	if desc, _ := facSchema["description"].(string); strings.TrimSpace(desc) == "" {
+		t.Fatalf("ace_settings_update schema[full_auto_consolidate] missing non-empty description: %+v", facSchema)
+	}
+	if !strings.Contains(settingsUpdateDef.Description, "full_auto_consolidate") {
+		t.Fatalf("ace_settings_update description missing full_auto_consolidate: %q", settingsUpdateDef.Description)
+	}
 	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
 		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
 	}
@@ -1135,6 +1148,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		"flow_node_retention_hours":    336,
 		"flow_node_auto_dismiss_hours": 12,
 		"session_auto_archive_hours":   720,
+		"full_auto_consolidate":        true,
 		"feature_models": map[string]any{
 			"chat": map[string]any{
 				"engine":           "engine-a",
@@ -1169,6 +1183,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		gotPatch.FlowNodeRetentionHours == nil || *gotPatch.FlowNodeRetentionHours != 336 ||
 		gotPatch.FlowNodeAutoDismissHours == nil || *gotPatch.FlowNodeAutoDismissHours != 12 ||
 		gotPatch.SessionAutoArchiveHours == nil || *gotPatch.SessionAutoArchiveHours != 720 ||
+		gotPatch.FullAutoConsolidate == nil || !*gotPatch.FullAutoConsolidate ||
 		gotPatch.Reset {
 		t.Fatalf("unexpected SettingsPatchRequest: %+v", gotPatch)
 	}
@@ -1191,6 +1206,13 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		stub.lastSettingsPatch.SessionAutoArchiveHours == nil || *stub.lastSettingsPatch.SessionAutoArchiveHours != 0 ||
 		stub.lastSettingsPatch.FlowNodeRetentionHours != nil || stub.lastSettingsPatch.FlowNodeAutoDismissHours != nil {
 		t.Fatalf("unexpected partial retention zero patch: %+v", stub.lastSettingsPatch)
+	}
+	if r := call("s-act", "ace_settings_update", map[string]any{"full_auto_consolidate": true}); r.IsError {
+		t.Fatalf("ace_settings_update full_auto_consolidate failed: %+v", r)
+	}
+	if stub.lastSettingsPatch.FullAutoConsolidate == nil || !*stub.lastSettingsPatch.FullAutoConsolidate ||
+		stub.lastSettingsPatch.AutoAdjudicate != nil || stub.lastSettingsPatch.AutoMacroSynthesis != nil {
+		t.Fatalf("unexpected full_auto_consolidate-only patch: %+v", stub.lastSettingsPatch)
 	}
 	if r := call("s-act", "ace_settings_update", map[string]any{"reset": true}); r.IsError || !stub.lastSettingsPatch.Reset ||
 		stub.lastSettingsPatch.FlowSessionRetentionHours != nil || stub.lastSettingsPatch.FlowNodeRetentionHours != nil ||

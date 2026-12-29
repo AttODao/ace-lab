@@ -839,8 +839,9 @@ func maybeRunIdleConsolidation(
 		if d.bundle != nil && d.bundle.Daemon.Learning != (config.LearningConfig{}) {
 			autoAdjEnabled = autoAdjEnabled && d.bundle.Daemon.Learning.AutoAdjudicate
 		}
+		fullAutoEnabled := autoAdjEnabled && (settings.FullAutoConsolidate || (d.bundle != nil && d.bundle.Daemon.Learning.FullAutoConsolidate))
 		if autoAdjEnabled {
-			pending, perr := store.ListUnadjudicatedProposals(ctx, "", 1, nowUnix)
+			pending, perr := store.ListUnadjudicatedProposalsWithOptions(ctx, "", 1, nowUnix, fullAutoEnabled)
 			if perr != nil {
 				if !errors.Is(perr, context.Canceled) {
 					reportDaemonSweepError(stderr, "sleep-time consolidation proposal check: %v", perr)

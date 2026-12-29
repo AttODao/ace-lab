@@ -548,6 +548,7 @@ type SettingsPatchRequest struct {
 	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours,omitempty"`
 	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours,omitempty"`
 	AutoAdjudicate            *bool                                   `json:"auto_adjudicate,omitempty"`
+	FullAutoConsolidate       *bool                                   `json:"full_auto_consolidate,omitempty"`
 	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis,omitempty"`
 	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs,omitempty"`
 	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled,omitempty"`
@@ -850,7 +851,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -898,6 +899,10 @@ func workspaceAdminToolSpecs() []ToolSpec {
 							"auto_adjudicate": map[string]any{
 								"type":        "boolean",
 								"description": "Enable automatic critic adjudication of pending knowledge proposals.",
+							},
+							"full_auto_consolidate": map[string]any{
+								"type":        "boolean",
+								"description": "Let the agent autonomously adjudicate and apply or reject all knowledge proposals without deferring to manual human confirmation, while keeping hard safety lints enforced.",
 							},
 							"auto_macro_synthesis": map[string]any{
 								"type":        "boolean",
