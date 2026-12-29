@@ -206,6 +206,8 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 			frameType := "event"
 			if ev.Seq == 0 && ev.Kind == "stream_delta" {
 				frameType = "stream_delta"
+			} else if ev.Seq == 0 && ev.Kind == "swarm_member_delta" {
+				frameType = "swarm_member_delta"
 			} else if ev.Seq == 0 && ev.Kind == "warning" {
 				frameType = "warning"
 			}

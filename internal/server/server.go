@@ -35,6 +35,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/AttODao/ace-lab/internal/swarm"
 	"github.com/coder/websocket"
 )
 
@@ -63,6 +64,17 @@ const (
 	scheduledJobRunsSettingKey      = "scheduled_job_runs_v1"
 )
 
+// SwarmRuntime defines the swarm orchestration contract consumed by Server.
+type SwarmRuntime interface {
+	mcp.SwarmController
+	DeleteRun(ctx context.Context, runID string) error
+	CancelAll(ctx context.Context) int
+	CancelByOriginSession(ctx context.Context, originSessionID string) int
+	ActiveRunCount() int
+}
+
+var _ SwarmRuntime = (*swarm.SwarmEngine)(nil)
+
 // Options wires dependencies into Server.
 type Options struct {
 	Bundle      config.Bundle
@@ -79,6 +91,7 @@ type Options struct {
 	GateRunner  *gate.GateRunner
 	Checkpoints *ship.CheckpointManager
 	Flow        *flow.FlowEngine
+	Swarm       SwarmRuntime
 	Adjudicator *gate.ProposalAdjudicator
 	StaticFS    fs.FS
 	Clock       config.Clock
@@ -123,6 +136,7 @@ type Server struct {
 	gateRunner  *gate.GateRunner
 	checkpoints *ship.CheckpointManager
 	flow        *flow.FlowEngine
+	swarm       SwarmRuntime
 	staticFS    fs.FS
 	clock       config.Clock
 	fixtureMode bool
@@ -262,6 +276,7 @@ func New(opts Options) (*Server, error) {
 		gateRunner:            opts.GateRunner,
 		checkpoints:           opts.Checkpoints,
 		flow:                  opts.Flow,
+		swarm:                 opts.Swarm,
 		adjudicator:           opts.Adjudicator,
 		staticFS:              opts.StaticFS,
 		clock:                 opts.Clock,
@@ -424,6 +439,21 @@ func (s *Server) EffectiveRetention() (flowSessionSec, flowNodeSec, flowNodeAuto
 		config.EffectiveFlowNodeRetentionSec(cur),
 		config.EffectiveFlowNodeAutoDismissSec(cur),
 		config.EffectiveSessionAutoArchiveSec(cur)
+}
+
+func (s *Server) quotaBucketsTelemetry(ctx context.Context) []quota.BucketTelemetry {
+	if s == nil || s.quota == nil {
+		return []quota.BucketTelemetry{}
+	}
+	if ts, ok := s.quota.(quota.TelemetrySnapshotter); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if snaps := ts.BucketTelemetrySnapshot(ctx); len(snaps) > 0 {
+			return snaps
+		}
+	}
+	return []quota.BucketTelemetry{}
 }
 
 func applyBackendConcurrency(b gate.ExecutionBackend, light, heavy int) {
@@ -820,6 +850,7 @@ func (s *Server) registerRoutes() {
 	s.registerProjectRoutes()
 	s.registerBlobRoutes()
 	s.registerFlowRoutes()
+	s.registerSwarmRoutes()
 	s.registerOpsRoutes()
 	s.registerWebhookRoutes()
 

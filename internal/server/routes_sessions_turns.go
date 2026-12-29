@@ -112,6 +112,9 @@ func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
 			s.reportErr(err)
 		}
 	}
+	if s.swarm != nil {
+		s.swarm.CancelByOriginSession(ctx, sessionID)
+	}
 	if active != nil {
 		if ctx == nil {
 			<-active.done
@@ -1579,7 +1582,7 @@ func shouldApplyAgentLanguage(row sessionRow) bool {
 
 func isEphemeralSessionID(sessionID string) bool {
 	sid := strings.TrimSpace(sessionID)
-	for _, pref := range []string{"rev-", "sel-", "adj-", "arch-", "flow:"} {
+	for _, pref := range []string{"rev-", "sel-", "adj-", "arch-", "flow:", "swarm-"} {
 		if strings.HasPrefix(sid, pref) {
 			return true
 		}
@@ -2720,10 +2723,15 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
 			return
 		}
+		activeSwarms := 0
+		if s.swarm != nil {
+			activeSwarms = s.swarm.ActiveRunCount()
+		}
 		s.writeJSON(w, http.StatusAccepted, map[string]any{
 			"confirm_token":  tok,
 			"expires_in_sec": int(DefaultStopAllTokenTTL.Seconds()),
-			"active_workers": max(warmWorkers, activeSessions),
+			"active_workers": max(warmWorkers, activeSessions) + activeSwarms,
+			"active_swarms":  activeSwarms,
 		})
 		return
 	}
@@ -2793,6 +2801,10 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 
 	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
+	swarmsCanceled := 0
+	if s.swarm != nil {
+		swarmsCanceled = s.swarm.CancelAll(stopCtx)
+	}
 	var stopWG sync.WaitGroup
 	for _, tgt := range activeSessions {
 		stopWG.Add(1)
@@ -2937,12 +2949,13 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if stoppedEventsEmitted == 0 && (warmWorkers > 0 || len(activeSessions) > 0 || len(remainingSessions) > 0) {
+	if stoppedEventsEmitted == 0 && (warmWorkers > 0 || len(activeSessions) > 0 || len(remainingSessions) > 0 || swarmsCanceled > 0) {
 		s.publishSessionUpdated("", "stop_all", nowUnix)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"stopped":         true,
 		"stopped_workers": max(warmWorkers, len(activeSessions)+len(remainingSessions)),
+		"swarms_canceled": swarmsCanceled,
 	})
 }
 
