@@ -776,7 +776,7 @@
       };
     }
 
-    const choice = findSettingsModelChoice(eff.model_id, eff.engine_id);
+    const choice = findSettingsModelChoice(eff.model_id, eff.engine_id, slotName);
     const effDisplay = eff.display_name || (choice && choice.display_name) || eff.model_id || tr('settings.slot.use_config_default', 'Config default', '設定ファイルの既定値');
     const efforts = (choice && Array.isArray(choice.efforts)) ? choice.efforts : [];
     const effEffort = efforts.length > 0
@@ -798,6 +798,9 @@
     const stalePillHTML = staleReason
       ? `<span class="settings-stale-pill" title="${esc(staleReason)}">${esc(tr('settings.slot.stale_badge', 'Stale override', '無効な上書き'))}: ${esc(staleReason)}</span>`
       : '';
+    const readOnlyBadgeHTML = ((choice && choice.read_only) || eff.read_only)
+      ? `<span class="ops-badge ops-badge-blue">${esc(tr('settings.slot.readonly_badge', 'Read-only', '読み取り専用'))}</span>`
+      : '';
 
     const effortBtnHTML = efforts.length > 0
       ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-effort" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(effEffortLabel)}</span>${ico('chevron-down', 12)}</button>`
@@ -808,7 +811,7 @@
 
     return `<div class="setting-row" data-slot-row="${esc(slotName)}">
       <div class="setting-meta">
-        <div class="setting-title"><span>${esc(tr(titleKey, slotName, slotName))}</span>${stalePillHTML}</div>
+        <div class="setting-title"><span>${esc(tr(titleKey, slotName, slotName))}</span>${stalePillHTML}${readOnlyBadgeHTML}</div>
         <div class="setting-desc">${esc(tr(descKey, '', ''))}</div>
         <div class="setting-provenance">${esc(provenanceText)}</div>
       </div>
@@ -917,6 +920,262 @@
     </section>`;
   }
 
+  function renderSettingsWorkbenchStrip(s) {
+    const payload = state.settingsPayload || null;
+    const creds = (payload && Array.isArray(payload.engine_credentials)) ? payload.engine_credentials : [];
+    const configuredCreds = creds.filter((c) => c && c.configured).length;
+    const plugins = (payload && Array.isArray(payload.plugins)) ? payload.plugins : [];
+    const enabledPlugins = plugins.filter((p) => p && (typeof p.saved_enabled === 'boolean' ? p.saved_enabled : Boolean(p.enabled))).length;
+    const payloadSlots = (payload && Array.isArray(payload.feature_slots)) ? payload.feature_slots : [];
+    let overriddenSlots = 0;
+    if (payloadSlots.length > 0) {
+      overriddenSlots = payloadSlots.filter((slot) => slot && slot.overridden).length;
+    } else if (s && s.feature_models && typeof s.feature_models === 'object') {
+      overriddenSlots = Object.keys(s.feature_models).filter((k) => s.feature_models[k] && s.feature_models[k].model).length;
+    }
+    const rev = (payload && typeof payload.revision === 'number' && Number.isFinite(payload.revision))
+      ? payload.revision
+      : Number(state.settingsRevision || 0);
+
+    const providersText = tr('settings.workbench.providers', '{count} providers', 'プロバイダー {count} 件', {
+      count: `${configuredCreds}/${creds.length}`
+    });
+    const pluginsText = tr('settings.workbench.plugins', '{count} plugins', 'プラグイン {count} 件', {
+      count: `${enabledPlugins}/${plugins.length}`
+    });
+    const overridesText = tr('settings.workbench.overrides', '{count} overrides', '上書き {count} 件', {
+      count: overriddenSlots
+    });
+    const revisionText = tr('settings.workbench.revision', 'Revision {revision}', 'リビジョン {revision}', {
+      revision: rev
+    });
+
+    return `<div class="settings-workbench-strip" data-settings-workbench="1">
+      <span class="settings-stat-pill" data-workbench-stat="providers">
+        <span class="settings-stat-pill-label">${esc(tr('settings.section.providers', 'Providers', 'プロバイダー'))}</span>
+        <span class="settings-stat-pill-value tabular">${esc(providersText)}</span>
+      </span>
+      <span class="settings-stat-pill" data-workbench-stat="plugins">
+        <span class="settings-stat-pill-label">${esc(tr('settings.section.plugins', 'Plugins', 'プラグイン'))}</span>
+        <span class="settings-stat-pill-value tabular">${esc(pluginsText)}</span>
+      </span>
+      <span class="settings-stat-pill" data-workbench-stat="overrides">
+        <span class="settings-stat-pill-label">${esc(tr('settings.section.models', 'Models', 'モデル'))}</span>
+        <span class="settings-stat-pill-value tabular">${esc(overridesText)}</span>
+      </span>
+      <span class="settings-stat-pill" data-workbench-stat="revision">
+        <span class="settings-stat-pill-label">${esc(tr('settings.system.revision', 'Settings revision', '設定リビジョン'))}</span>
+        <span class="settings-stat-pill-value tabular">${esc(revisionText)}</span>
+      </span>
+    </div>`;
+  }
+
+  function renderSettingsProvidersSection() {
+    const creds = (state.settingsPayload && Array.isArray(state.settingsPayload.engine_credentials))
+      ? state.settingsPayload.engine_credentials
+      : [];
+
+    const cardsHTML = creds.length === 0
+      ? `<div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-desc">${esc(tr('settings.providers.empty', 'No providers are registered yet.', '登録されているプロバイダーはまだありません。'))}</div>
+          </div>
+        </div>`
+      : creds.map((c) => {
+        if (!c || typeof c !== 'object') return '';
+        const eid = String(c.engine_id || '').trim();
+        if (!eid) return '';
+        const name = String(c.display_name || eid);
+        const host = String(c.endpoint_host || '').trim();
+        const source = String(c.source || 'none').trim();
+        const maskedHint = String(c.masked_hint || '').trim();
+        const pluginId = String(c.plugin_id || '').trim();
+        const externalConfigured = Boolean(c.external_configured);
+
+        let sourceCls = 'ops-badge-neutral';
+        let sourceLabel = tr('settings.providers.source.none', 'Not configured', '未設定');
+        if (source === 'settings_ui') {
+          sourceCls = 'ops-badge-green';
+          sourceLabel = tr('settings.providers.source.managed', 'Managed here', 'ここで管理');
+        } else if (source === 'external_file') {
+          sourceCls = 'ops-badge-blue';
+          sourceLabel = tr('settings.providers.source.external', 'External environment', '外部環境');
+        }
+
+        const draft = (state.credentialDrafts && typeof state.credentialDrafts[eid] === 'string') ? state.credentialDrafts[eid] : '';
+        const revealed = Boolean(state.credentialRevealed && state.credentialRevealed[eid]);
+        const busy = state.credentialBusy && state.credentialBusy[eid];
+        const isBusy = Boolean(busy);
+        const testState = (state.credentialTestState && state.credentialTestState[eid]) || null;
+
+        const metaBits = [];
+        if (eid !== name) metaBits.push(eid);
+        if (host) metaBits.push(host);
+        const metaLineHTML = metaBits.length > 0
+          ? `<div class="setting-desc mono">${esc(metaBits.join(' · '))}</div>`
+          : '';
+        const showExternalFallback = source === 'external_file' || (source === 'settings_ui' && externalConfigured);
+        const fallbackHTML = showExternalFallback
+          ? `<div class="setting-provenance">${esc(tr('settings.providers.external_fallback', 'This provider is configured from the external environment; saving a key here overrides it.', 'このプロバイダーは外部環境から設定されています。ここでキーを保存すると上書きされます。'))}</div>`
+          : '';
+
+        const clearBtnHTML = source === 'settings_ui'
+          ? `<button type="button" class="btn ghost sm" data-action="settings-cred-clear" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('trash', 13)}<span>${esc(tr('settings.providers.clear', 'Clear key', 'キーを削除'))}</span></button>`
+          : '';
+
+        let feedbackHTML = '';
+        if (testState && typeof testState === 'object') {
+          const ok = Boolean(testState.ok);
+          const parts = [];
+          if (testState.message) parts.push(String(testState.message));
+          if (typeof testState.latency_ms === 'number' && Number.isFinite(testState.latency_ms) && testState.latency_ms >= 0 && testState.status_code) {
+            parts.push(`${testState.latency_ms}ms`);
+          }
+          const msg = parts.join(' · ') || (ok
+            ? tr('settings.providers.test_ok', 'Credential check passed for {provider}.', '{provider} の認証情報チェックに成功しました。', { provider: name })
+            : tr('settings.providers.test_fail', 'Credential check failed for {provider}: {reason}', '{provider} の認証情報チェックに失敗しました: {reason}', { provider: name, reason: 'error' }));
+          feedbackHTML = `<div class="settings-cred-feedback ${ok ? 'is-ok' : 'is-err'}" role="status">${ico(ok ? 'check' : 'alert', 13)} <span>${esc(msg)}</span></div>`;
+        }
+
+        return `<div class="setting-row is-stacked settings-cred-card" data-cred-engine="${esc(eid)}">
+          <div class="setting-meta">
+            <div class="setting-title">
+              <span>${esc(name)}</span>
+              <span class="ops-badge ${sourceCls}">${esc(sourceLabel)}</span>
+              ${maskedHint ? `<span class="ops-badge ops-badge-neutral mono">${esc(maskedHint)}</span>` : ''}
+              ${pluginId ? `<span class="ops-badge ops-badge-neutral mono">${esc(pluginId)}</span>` : ''}
+            </div>
+            ${metaLineHTML}
+            ${fallbackHTML}
+          </div>
+          <div class="settings-cred-input-row">
+            <div class="settings-cred-input-wrap">
+              <input type="${revealed ? 'text' : 'password'}" id="settings-cred-input-${esc(eid)}" class="settings-cred-input mono" autocomplete="off" spellcheck="false" data-settings-cred-input="${esc(eid)}" placeholder="${esc(tr('settings.providers.key_placeholder', 'Paste API key…', 'API キーを貼り付け…'))}" aria-label="${esc(tr('settings.providers.key_aria', 'API key for {provider}', '{provider} の API キー', { provider: name }))}" value="${esc(draft)}"${isBusy ? ' disabled' : ''} />
+              <button type="button" class="btn ghost sm" data-action="settings-cred-toggle-reveal" data-engine-id="${esc(eid)}" aria-pressed="${revealed ? 'true' : 'false'}">${esc(revealed ? tr('settings.providers.hide_key', 'Hide key', 'キーを隠す') : tr('settings.providers.show_key', 'Show key', 'キーを表示'))}</button>
+            </div>
+            <button type="button" class="btn soft-aqua sm" data-action="settings-cred-save" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('save', 13)}<span>${esc(busy === 'save' ? tr('settings.providers.saving', 'Saving…', '保存中…') : tr('settings.providers.save', 'Save key', 'キーを保存'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="settings-cred-test" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('zap', 13)}<span>${esc(busy === 'test' ? tr('settings.providers.testing', 'Testing…', 'テスト中…') : tr('settings.providers.test', 'Test key', 'キーをテスト'))}</span></button>
+            ${clearBtnHTML}
+          </div>
+          ${feedbackHTML}
+        </div>`;
+      }).filter(Boolean).join('');
+
+    return `<section class="settings-section" id="settings-sec-providers" aria-labelledby="settings-sec-providers-heading">
+      <div class="settings-section-head">
+        <span class="settings-section-head-left">${ico('shield', 14)}<span id="settings-sec-providers-heading">${esc(tr('settings.section.providers_title', 'Providers & Credentials', 'プロバイダーと認証情報'))}</span></span>
+      </div>
+      <div class="setting-desc">${esc(tr('settings.section.providers_desc', 'Manage provider API keys stored on the server and review quota status for each provider.', 'サーバーに保存されたプロバイダーの API キーを管理し、各プロバイダーのクォータ状況を確認します。'))}</div>
+      <div class="settings-group-kicker">${esc(tr('settings.providers.credentials_kicker', 'Credentials', '認証情報'))}</div>
+      <div class="settings-group" data-settings-group="providers">${cardsHTML}</div>
+      <div class="settings-group-kicker">${esc(tr('settings.providers.quota_kicker', 'Quota', 'クォータ'))}</div>
+      ${renderSettingsQuotaBucketsGroup()}
+    </section>`;
+  }
+
+  function renderSettingsPluginsSection() {
+    const payload = state.settingsPayload || null;
+    const plugins = (payload && Array.isArray(payload.plugins)) ? payload.plugins : [];
+    const fallbackErr = (payload && payload.plugin_boot_fallback_error) ? String(payload.plugin_boot_fallback_error) : '';
+    const hasPendingRestart = plugins.some((p) => p && p.pending_restart);
+
+    const fallbackBannerHTML = fallbackErr
+      ? `<div class="settings-warn-banner" role="alert" data-plugin-fallback-banner="1">${ico('alert', 14)}<span>${esc(tr('settings.plugins.fallback_banner', 'Plugin state could not be loaded from the server; showing the built-in catalog.', 'サーバーからプラグイン状態を取得できませんでした。組み込みのカタログを表示しています。'))} (${esc(fallbackErr)})</span></div>`
+      : '';
+    const pendingBannerHTML = hasPendingRestart
+      ? `<div class="settings-info-banner" role="status" data-plugin-pending-banner="1">${ico('clock', 14)}<span>${esc(tr('settings.plugins.pending_banner', 'Some plugin changes take effect after the next daemon restart.', '一部のプラグイン変更は次回のデーモン再起動後に反映されます。'))}</span></div>`
+      : '';
+
+    const catOrder = ['provider', 'acp_adapter', 'workspace', 'integration', 'other'];
+    const catSet = new Set(catOrder);
+    let bodyHTML = '';
+    if (plugins.length === 0) {
+      bodyHTML = `<div class="settings-group" data-settings-group="plugins">
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-desc">${esc(tr('settings.plugins.empty', 'No plugins are installed.', 'インストールされているプラグインはありません。'))}</div>
+          </div>
+        </div>
+      </div>`;
+    } else {
+      const grouped = Object.create(null);
+      for (const cat of catOrder) grouped[cat] = [];
+      for (const p of plugins) {
+        if (!p || typeof p !== 'object') continue;
+        const rawCat = String(p.category || '').trim().toLowerCase();
+        const cat = catSet.has(rawCat) ? rawCat : 'other';
+        grouped[cat].push(p);
+      }
+
+      bodyHTML = catOrder.map((cat) => {
+        const items = grouped[cat];
+        if (!items || items.length === 0) return '';
+        const rowsHTML = items.map((p) => {
+          const pid = String(p.id || '').trim();
+          if (!pid) return '';
+          const ver = String(p.version || '').trim();
+          const desc = String(p.description || '').trim();
+          const isSavedOn = typeof p.saved_enabled === 'boolean' ? p.saved_enabled : Boolean(p.enabled);
+          const isBusy = Boolean(state.pluginToggleBusy && state.pluginToggleBusy[pid]);
+          const pendingBadgeHTML = p.pending_restart
+            ? `<span class="ops-badge ops-badge-yellow">${esc(tr('settings.plugins.pending_restart', 'Restart required', '再起動が必要'))}</span>`
+            : '';
+
+          const caps = [];
+          if (Array.isArray(p.provided_engines) && p.provided_engines.length > 0) {
+            caps.push(`${tr('settings.plugins.cap.engines', 'Engines', 'エンジン')}: ${p.provided_engines.join(', ')}`);
+          }
+          if (Number(p.provided_models_count || 0) > 0) {
+            caps.push(`${tr('settings.plugins.cap.models', 'Models', 'モデル')}: ${Number(p.provided_models_count)}`);
+          }
+          if (Number(p.provided_buckets_count || 0) > 0) {
+            caps.push(`${tr('settings.providers.quota_kicker', 'Quota', 'クォータ')}: ${Number(p.provided_buckets_count)}`);
+          }
+          if (Number(p.provided_presets_count || 0) > 0) {
+            caps.push(`${tr('settings.plugins.cap.presets', 'Presets', 'プリセット')}: ${Number(p.provided_presets_count)}`);
+          }
+          if (Number(p.provided_jobs_count || 0) > 0) {
+            caps.push(`${tr('settings.plugins.cap.jobs', 'Jobs', 'ジョブ')}: ${Number(p.provided_jobs_count)}`);
+          }
+          if (p.has_credentials) {
+            caps.push(tr('settings.providers.credentials_kicker', 'Credentials', '認証情報'));
+          }
+          const capsHTML = caps.length > 0
+            ? `<div class="settings-plugin-caps">${caps.map((cap) => `<span class="settings-cap-chip">${esc(cap)}</span>`).join('')}</div>`
+            : '';
+
+          return `<div class="setting-row settings-plugin-card" data-plugin-row="${esc(pid)}">
+            <div class="setting-meta">
+              <div class="setting-title">
+                <span class="mono">${esc(pid)}</span>
+                ${ver ? `<span class="ops-badge ops-badge-neutral mono">${esc(ver)}</span>` : ''}
+                ${pendingBadgeHTML}
+              </div>
+              ${desc ? `<div class="setting-desc">${esc(desc)}</div>` : ''}
+              ${capsHTML}
+            </div>
+            <div class="setting-ctrl">
+              <button type="button" class="switch-btn${isSavedOn ? ' is-on' : ''}" role="switch" aria-checked="${isSavedOn ? 'true' : 'false'}" aria-label="${esc(tr('settings.plugins.toggle_aria', 'Enable {plugin}', '{plugin} を有効化', { plugin: pid }))}" data-action="settings-plugin-toggle" data-plugin-id="${esc(pid)}" data-saved-enabled="${isSavedOn ? '1' : '0'}"${isBusy ? ' disabled' : ''}><span class="switch-thumb"></span></button>
+            </div>
+          </div>`;
+        }).filter(Boolean).join('');
+
+        return `<div class="settings-group-kicker">${esc(tr(`settings.plugins.cat.${cat}`, cat, cat))}</div>
+          <div class="settings-group" data-settings-group="plugins-${esc(cat)}">${rowsHTML}</div>`;
+      }).filter(Boolean).join('');
+    }
+
+    return `<section class="settings-section" id="settings-sec-plugins" aria-labelledby="settings-sec-plugins-heading">
+      <div class="settings-section-head">
+        <span class="settings-section-head-left">${ico('layers', 14)}<span id="settings-sec-plugins-heading">${esc(tr('settings.section.plugins_title', 'Plugins & Capabilities', 'プラグインと機能'))}</span></span>
+      </div>
+      <div class="setting-desc">${esc(tr('settings.section.plugins_desc', 'Enable or disable installed plugins and review the engines, models, roles, presets, tools, and knowledge each one contributes.', 'インストール済みプラグインの有効・無効を切り替え、各プラグインが提供するエンジン・モデル・ロール・プリセット・ツール・ナレッジを確認します。'))}</div>
+      ${fallbackBannerHTML}
+      ${pendingBannerHTML}
+      ${bodyHTML}
+    </section>`;
+  }
+
   function renderSettingsView() {
     const host = el('settings-host');
     if (!host) return;
@@ -930,7 +1189,7 @@
     const focusSpec = captureSettingsFocus(host);
 
     const s = state.settings || AceLab.DEFAULT_USER_SETTINGS || {};
-    const activeSec = state.settingsSection || 'models';
+    const activeSec = normalizeSettingsSection(state.settingsSection) || 'models';
 
     let saveCls = '';
     let saveText = '';
@@ -967,9 +1226,13 @@
     for (const item of payloadSlots) {
       if (item && item.slot) slotMap[item.slot] = item;
     }
-    const modelRowsHTML = FEATURE_SLOT_ORDER.map((slotName) =>
+    const execModelRowsHTML = ['chat', 'flow_agent', 'architect'].map((slotName) =>
       renderSettingsModelRow(slotName, slotMap[slotName] || null)
     ).join('');
+    const reviewModelRowsHTML = ['review', 'swarm_lens'].map((slotName) =>
+      renderSettingsModelRow(slotName, slotMap[slotName] || null)
+    ).join('');
+    const reviewSwarmOn = s.review_swarm_enabled !== false;
 
     const themeSwatchesHTML = THEME_SWATCHES.map((theme) => {
       const checked = s.theme === theme.id;
@@ -1143,14 +1406,35 @@
             <span class="settings-save-status ${saveCls}" role="status" aria-live="polite">${esc(saveText)}</span>
           </div>
           ${errorBannerHTML}
+          ${renderSettingsWorkbenchStrip(s)}
 
           <section class="settings-section" id="settings-sec-models" aria-labelledby="settings-sec-models-heading">
             <div class="settings-section-head">
               <span class="settings-section-head-left">${ico('cpu', 14)}<span id="settings-sec-models-heading">${esc(tr('settings.section.models_title', 'Models & Features', 'モデルと機能'))}</span></span>
             </div>
             <div class="setting-desc">${esc(tr('settings.models_scope', 'Applies to new sessions, unsent drafts, and upcoming runs. Active sessions keep their current model.', '新しいセッション、未送信の下書き、次回以降の実行に適用されます。進行中のセッションは現在のモデルを維持します。'))}</div>
-            <div class="settings-group">${modelRowsHTML}</div>
+            <div class="settings-group-kicker">${esc(tr('settings.models.group_execution', 'Execution slots', '実行スロット'))}</div>
+            <div class="settings-group">${execModelRowsHTML}</div>
+            <div class="settings-group-kicker">${esc(tr('settings.models.group_review', 'Review & analysis slots', 'レビュー・分析スロット'))}</div>
+            <div class="settings-group">
+              ${reviewModelRowsHTML}
+              <div class="setting-row" data-review-swarm-row="1">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.review_swarm_enabled.label', 'Enable review swarm', 'レビュースウォームを有効化'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.review_swarm_enabled.desc', 'Allow multi-lens review swarms to run for review gates.', 'レビューゲートでマルチレンズのレビュースウォームを実行できるようにします。'))}</div>
+                </div>
+                <div class="setting-ctrl">
+                  <button type="button" class="switch-btn${reviewSwarmOn ? ' is-on' : ''}" role="switch" aria-checked="${reviewSwarmOn ? 'true' : 'false'}" aria-label="${esc(tr('settings.review_swarm_enabled.label', 'Enable review swarm', 'レビュースウォームを有効化'))}" data-action="settings-toggle-field" data-field="review_swarm_enabled"><span class="switch-thumb"></span></button>
+                </div>
+              </div>
+            </div>
           </section>
+
+          ${renderSettingsProvidersSection()}
+
+          ${renderSettingsPluginsSection()}
+
+          ${renderSettingsBehaviorSection(s)}
 
           <section class="settings-section" id="settings-sec-appearance" aria-labelledby="settings-sec-appearance-heading">
             <div class="settings-section-head">
@@ -1197,24 +1481,21 @@
             </div>
           </section>
 
-          ${renderSettingsBehaviorSection(s)}
-
-          <section class="settings-section" id="settings-sec-system" aria-labelledby="settings-sec-system-heading">
+          <section class="settings-section" id="settings-sec-runtime" aria-labelledby="settings-sec-runtime-heading">
             <div class="settings-section-head">
-              <span class="settings-section-head-left">${ico('settings', 14)}<span id="settings-sec-system-heading">${esc(tr('settings.section.system_title', 'System & Reset', 'システムとリセット'))}</span></span>
+              <span class="settings-section-head-left">${ico('settings', 14)}<span id="settings-sec-runtime-heading">${esc(tr('settings.section.runtime_title', 'Runtime & System', 'ランタイムとシステム'))}</span></span>
             </div>
             <div class="setting-desc">${esc(tr('settings.concurrency.group_title', 'Worker & Execution Concurrency', 'ワーカーと実行の同時実行数'))}</div>
             <div class="settings-group">${concurrencyRowsHTML}</div>
             <div class="setting-desc">${esc(tr('settings.retention.group_title', 'Retention & Auto-Cleanup', '保持期間と自動クリーンアップ'))}</div>
             <div class="settings-group">${retentionRowsHTML}</div>
             ${renderSettingsLearningGroup(s)}
-            ${renderSettingsQuotaBucketsGroup()}
             <div class="settings-group">
               <div class="settings-sys-grid">${sysGridHTML}</div>
               <div class="setting-row">
                 <div class="setting-meta">
                   <div class="setting-title">${esc(tr('settings.system.ops_title', 'Operations & Inspector', '運用・インスペクタ'))}</div>
-                  <div class="setting-desc">${esc(tr('settings.section.system_desc', 'Inspect workspace runtime details and reset all saved preferences.', 'ランタイム情報を確認し、保存済み設定を初期化します。'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.section.runtime_desc', 'Inspect daemon runtime details and catalog size, and reset all saved preferences.', 'デーモンのランタイム情報やカタログ件数を確認し、保存済み設定を初期化します。'))}</div>
                 </div>
                 <div class="setting-ctrl">
                   <button type="button" class="btn ghost sm" data-action="settings-open-profiles">${esc(tr('settings.system.open_profiles', 'Open Model Profiles', 'モデルプロファイルを開く'))}</button>
@@ -1225,6 +1506,7 @@
                 <div class="setting-meta">
                   <div class="setting-title">${esc(tr('settings.reset.title', 'Reset settings', '設定のリセット'))}</div>
                   <div class="setting-desc">${esc(tr('settings.reset.desc', 'Restore all UI preferences and model overrides to factory defaults.', 'すべてのUI設定とモデル上書きを初期値に戻します。'))}</div>
+                  <div class="setting-provenance">${esc(tr('settings.reset.creds_preserved', 'Provider API keys stored on the server are kept.', 'サーバーに保存されたプロバイダーの API キーは保持されます。'))}</div>
                 </div>
                 <div class="setting-ctrl">
                   <button type="button" class="btn ${resetArmed ? 'soft-red' : 'ghost'} sm" id="settings-reset-all-btn" data-action="settings-reset-all" data-armed="${resetArmed ? '1' : '0'}">${esc(resetArmed ? tr('settings.reset.confirm', 'Confirm reset', 'リセットを確定') : tr('settings.reset.arm', 'Reset all settings', 'すべての設定をリセット'))}</button>
@@ -1341,10 +1623,7 @@
     const cur = currentSlotBinding(slotName);
     const base = (slotView && slotView.baseline) || {};
     const baseLabel = base.display_name || base.model_id || '';
-    const rawChoices = typeof AceLab.settingsAvailableModels === 'function'
-      ? AceLab.settingsAvailableModels()
-      : (typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : []);
-    const choices = rawChoices.filter((m) => !(typeof AceLab.isReadOnlyModelChoice === 'function' && AceLab.isReadOnlyModelChoice(m)));
+    const choices = settingsAvailableModelsForSlot(slotName);
 
     const defaultRow = `<button type="button" class="menu-item" data-action="settings-reset-slot" data-slot="${esc(slotName)}">
       <span class="menu-item-col">
@@ -1364,6 +1643,7 @@
         const capParts = [];
         if (m.vision) capParts.push(`<span class="menu-item-meta">${esc('Vision')}</span>`);
         if (m.steer) capParts.push(`<span class="menu-item-meta">${esc('Steer')}</span>`);
+        if (m.read_only) capParts.push(`<span class="ops-badge ops-badge-blue">${esc(tr('settings.slot.readonly_badge', 'Read-only', '読み取り専用'))}</span>`);
         const subChunks = [];
         if (metaParts.length) subChunks.push(`<span>${esc(metaParts.join(' · '))}</span>`);
         if (capParts.length) subChunks.push(capParts.join(' · '));
@@ -1386,7 +1666,7 @@
     if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
     const cur = currentSlotBinding(slotName);
     const choice = typeof AceLab.findSettingsModelChoice === 'function'
-      ? AceLab.findSettingsModelChoice(cur.model_id, cur.engine_id)
+      ? AceLab.findSettingsModelChoice(cur.model_id, cur.engine_id, slotName)
       : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(cur.model_id, cur.engine_id) : null);
     if (!choice || !Array.isArray(choice.efforts) || choice.efforts.length === 0) return;
     const curEffort = typeof AceLab.resolveEffortForModel === 'function'
@@ -1406,6 +1686,45 @@
 
 
 
+  function findCredentialEntry(eid) {
+    const list = state.settingsPayload && Array.isArray(state.settingsPayload.engine_credentials)
+      ? state.settingsPayload.engine_credentials
+      : [];
+    return list.find((c) => c && c.engine_id === eid) || null;
+  }
+
+  function providerDisplayName(eid) {
+    const entry = findCredentialEntry(eid);
+    return (entry && entry.display_name) ? String(entry.display_name) : String(eid || '');
+  }
+
+  function upsertCredentialEntry(eid, updated) {
+    if (!updated || typeof updated !== 'object') return;
+    const targetId = String(updated.engine_id || eid || '').trim();
+    if (!targetId) return;
+    if (!state.settingsPayload || typeof state.settingsPayload !== 'object') return;
+    if (!Array.isArray(state.settingsPayload.engine_credentials)) {
+      state.settingsPayload.engine_credentials = [updated];
+      return;
+    }
+    const idx = state.settingsPayload.engine_credentials.findIndex((c) => c && c.engine_id === targetId);
+    if (idx >= 0) {
+      state.settingsPayload.engine_credentials[idx] = updated;
+    } else {
+      state.settingsPayload.engine_credentials.push(updated);
+    }
+  }
+
+  function readCredentialDraft(eid) {
+    const fromState = (state.credentialDrafts && typeof state.credentialDrafts[eid] === 'string')
+      ? state.credentialDrafts[eid]
+      : '';
+    if (fromState !== '') return fromState;
+    const node = el(`settings-cred-input-${eid}`);
+    if (node && typeof node.value === 'string') return node.value;
+    return '';
+  }
+
   AceLab.registerView('settings', {
     render: renderSettingsView,
     onActivate: () => {
@@ -1416,7 +1735,7 @@
 
   AceLab.registerActions({
     'settings-nav': (target) => {
-      const sec = String((target && target.dataset && target.dataset.section) || '').trim();
+      const sec = normalizeSettingsSection((target && target.dataset && target.dataset.section) || '');
       if (!VALID_SETTINGS_SECTIONS.has(sec)) return;
       state.settingsSection = sec;
       if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
@@ -1437,7 +1756,10 @@
     'settings-toggle-field': (target) => {
       const field = String((target && target.dataset && target.dataset.field) || '').trim();
       if (!SETTINGS_BOOL_FIELDS.has(field)) return;
-      const next = !(state.settings && state.settings[field]);
+      const cur = field === 'review_swarm_enabled'
+        ? !(state.settings && state.settings.review_swarm_enabled === false)
+        : Boolean(state.settings && state.settings[field]);
+      const next = !cur;
       if (field === 'hide_flow_sessions') {
         AceLab.setHideFlowSessions(next);
         const cb = el('palette-hide-flow-cb');
@@ -1579,7 +1901,7 @@
       if (!VALID_FEATURE_SLOTS.has(slot) || !modelId) return;
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
       const choice = typeof AceLab.findSettingsModelChoice === 'function'
-        ? AceLab.findSettingsModelChoice(modelId, engineId)
+        ? AceLab.findSettingsModelChoice(modelId, engineId, slot)
         : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(modelId, engineId) : null);
       const cur = currentSlotBinding(slot);
       const sameModel = Boolean(cur && cur.model_id === modelId && (!engineId || cur.engine_id === engineId));
@@ -1698,6 +2020,145 @@
     },
     'settings-reset-prune-epochs': () => {
       Promise.resolve(dispatchSettingsPatch({ prune_idle_epochs: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
+    },
+    'settings-cred-toggle-reveal': (target) => {
+      const eid = String((target && target.dataset && target.dataset.engineId) || '').trim();
+      if (!eid) return;
+      if (!state.credentialRevealed || typeof state.credentialRevealed !== 'object') {
+        state.credentialRevealed = {};
+      }
+      state.credentialRevealed[eid] = !state.credentialRevealed[eid];
+      renderSettingsView();
+    },
+    'settings-cred-save': async (target) => {
+      const eid = String((target && target.dataset && target.dataset.engineId) || '').trim();
+      if (!eid) return;
+      if (state.credentialBusy && state.credentialBusy[eid]) return;
+      const draft = readCredentialDraft(eid).trim();
+      if (!draft) {
+        showToast(tr('settings.providers.key_required', 'Enter an API key before saving.', '保存する前に API キーを入力してください。'), true);
+        return;
+      }
+      if (!state.credentialBusy || typeof state.credentialBusy !== 'object') state.credentialBusy = {};
+      state.credentialBusy[eid] = 'save';
+      renderSettingsView();
+      try {
+        const resp = await apiFetch(`/api/v1/settings/engines/${encodeURIComponent(eid)}/api-key`, {
+          method: 'PUT',
+          json: { api_key: draft }
+        });
+        if (state.credentialDrafts) delete state.credentialDrafts[eid];
+        if (state.credentialRevealed) delete state.credentialRevealed[eid];
+        if (state.credentialTestState) delete state.credentialTestState[eid];
+        upsertCredentialEntry(eid, resp);
+        showToast(tr('settings.providers.saved_toast', 'Saved key for {provider}.', '{provider} のキーを保存しました。', {
+          provider: providerDisplayName(eid)
+        }));
+        loadSettings().catch(() => {});
+      } catch (err) {
+        showToast((err && err.message) || String(err), true);
+      } finally {
+        if (state.credentialBusy) delete state.credentialBusy[eid];
+        renderSettingsView();
+      }
+    },
+    'settings-cred-test': async (target) => {
+      const eid = String((target && target.dataset && target.dataset.engineId) || '').trim();
+      if (!eid) return;
+      if (state.credentialBusy && state.credentialBusy[eid]) return;
+      const draft = readCredentialDraft(eid).trim();
+      if (!state.credentialBusy || typeof state.credentialBusy !== 'object') state.credentialBusy = {};
+      if (!state.credentialTestState || typeof state.credentialTestState !== 'object') state.credentialTestState = {};
+      state.credentialBusy[eid] = 'test';
+      renderSettingsView();
+      const name = providerDisplayName(eid);
+      try {
+        const resp = await apiFetch(`/api/v1/settings/engines/${encodeURIComponent(eid)}/api-key/test`, {
+          method: 'POST',
+          json: draft ? { api_key: draft } : {}
+        });
+        const ok = Boolean(resp && resp.ok);
+        const message = (resp && resp.message) ? String(resp.message) : '';
+        state.credentialTestState[eid] = {
+          ok,
+          status_code: (resp && typeof resp.status_code === 'number') ? resp.status_code : 0,
+          latency_ms: (resp && typeof resp.latency_ms === 'number') ? resp.latency_ms : 0,
+          message
+        };
+        if (ok) {
+          showToast(tr('settings.providers.test_ok', 'Credential check passed for {provider}.', '{provider} の認証情報チェックに成功しました。', { provider: name }));
+        } else {
+          showToast(tr('settings.providers.test_fail', 'Credential check failed for {provider}: {reason}', '{provider} の認証情報チェックに失敗しました: {reason}', {
+            provider: name,
+            reason: message || 'failed'
+          }), true);
+        }
+      } catch (err) {
+        const reason = (err && err.message) || String(err);
+        state.credentialTestState[eid] = {
+          ok: false,
+          status_code: (err && typeof err.status === 'number') ? err.status : 0,
+          latency_ms: 0,
+          message: reason
+        };
+        showToast(tr('settings.providers.test_fail', 'Credential check failed for {provider}: {reason}', '{provider} の認証情報チェックに失敗しました: {reason}', {
+          provider: name,
+          reason
+        }), true);
+      } finally {
+        if (state.credentialBusy) delete state.credentialBusy[eid];
+        renderSettingsView();
+      }
+    },
+    'settings-cred-clear': async (target) => {
+      const eid = String((target && target.dataset && target.dataset.engineId) || '').trim();
+      if (!eid) return;
+      if (state.credentialBusy && state.credentialBusy[eid]) return;
+      if (!state.credentialBusy || typeof state.credentialBusy !== 'object') state.credentialBusy = {};
+      state.credentialBusy[eid] = 'clear';
+      renderSettingsView();
+      try {
+        const resp = await apiFetch(`/api/v1/settings/engines/${encodeURIComponent(eid)}/api-key`, {
+          method: 'DELETE'
+        });
+        if (state.credentialDrafts) delete state.credentialDrafts[eid];
+        if (state.credentialRevealed) delete state.credentialRevealed[eid];
+        if (state.credentialTestState) delete state.credentialTestState[eid];
+        upsertCredentialEntry(eid, resp);
+        showToast(tr('settings.providers.cleared_toast', 'Cleared stored key for {provider}.', '{provider} の保存済みキーを削除しました。', {
+          provider: providerDisplayName(eid)
+        }));
+        loadSettings().catch(() => {});
+      } catch (err) {
+        showToast((err && err.message) || String(err), true);
+      } finally {
+        if (state.credentialBusy) delete state.credentialBusy[eid];
+        renderSettingsView();
+      }
+    },
+    'settings-plugin-toggle': async (target) => {
+      const ds = (target && target.dataset) || {};
+      const pid = String(ds.pluginId || '').trim();
+      if (!pid) return;
+      if (state.pluginToggleBusy && state.pluginToggleBusy[pid]) return;
+      let curVal = ds.savedEnabled === '1';
+      if (ds.savedEnabled !== '1' && ds.savedEnabled !== '0') {
+        const plugins = (state.settingsPayload && Array.isArray(state.settingsPayload.plugins)) ? state.settingsPayload.plugins : [];
+        const found = plugins.find((p) => p && p.id === pid);
+        curVal = found ? (typeof found.saved_enabled === 'boolean' ? found.saved_enabled : Boolean(found.enabled)) : false;
+      }
+      const nextVal = !curVal;
+      if (!state.pluginToggleBusy || typeof state.pluginToggleBusy !== 'object') state.pluginToggleBusy = {};
+      state.pluginToggleBusy[pid] = true;
+      renderSettingsView();
+      try {
+        await Promise.resolve(dispatchSettingsPatch({ plugin_enabled: { [pid]: nextVal } }));
+      } catch (err) {
+        showToast((err && err.message) || String(err), true);
+      } finally {
+        if (state.pluginToggleBusy) delete state.pluginToggleBusy[pid];
+        renderSettingsView();
+      }
     }
   });
 
@@ -1746,6 +2207,16 @@
         }
       }
     });
+    document.addEventListener('input', (evt) => {
+      const target = evt && evt.target;
+      if (!target || !target.dataset) return;
+      const eid = String(target.dataset.settingsCredInput || '').trim();
+      if (!eid) return;
+      if (!state.credentialDrafts || typeof state.credentialDrafts !== 'object') {
+        state.credentialDrafts = {};
+      }
+      state.credentialDrafts[eid] = String(target.value || '');
+    });
     document.addEventListener('focusout', (evt) => {
       if (evt && evt.target && evt.target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
         disarmSettingsReset();
@@ -1761,6 +2232,7 @@
     renderSettingsView,
     scrollToSettingsSection,
     settingsAvailableModels,
+    settingsAvailableModelsForSlot,
     findSettingsModelChoice,
     disarmSettingsReset,
     openSettingsModelPopover,
