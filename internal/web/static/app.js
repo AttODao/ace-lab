@@ -503,6 +503,12 @@
     }
     document.addEventListener('focusin', AceLab.showHandoffReplyPreview);
 
+    // Releasing the pointer outside the browser window never fires pointerup on
+    // document, so clear the pressed flag on blur to avoid a stuck gate.
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', AceLab.clearHandoffPointerDown);
+    }
+
     document.addEventListener('input', (evt) => {
       if (evt.target.id === 'lb-range') {
         state.evSliderPct = Number(evt.target.value);

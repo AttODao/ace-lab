@@ -598,8 +598,14 @@
     if (preview) preview.classList.remove('show');
   }
 
-  function markHandoffPointerDown() {
-    handoffPointerDown = true;
+  function markHandoffPointerDown(evt) {
+    // Only a press that begins inside the Handoff card gates the reply preview.
+    // Presses elsewhere on the page (and event-less direct calls from tests)
+    // keep the previous behaviour.
+    const insideCard = evt && evt.target && evt.target.closest
+      ? Boolean(evt.target.closest('#handoff-card, .handoff-card'))
+      : true;
+    if (insideCard) handoffPointerDown = true;
   }
 
   function clearHandoffPointerDown() {
