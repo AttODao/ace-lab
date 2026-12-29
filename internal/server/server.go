@@ -1859,6 +1859,7 @@ type patchSettingsRequest struct {
 	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours"`
 	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours"`
 	AutoAdjudicate            *bool                                   `json:"auto_adjudicate"`
+	FullAutoConsolidate       *bool                                   `json:"full_auto_consolidate"`
 	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis"`
 	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled"`
@@ -1989,6 +1990,9 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	}
 	if req.AutoAdjudicate != nil {
 		next.AutoAdjudicate = *req.AutoAdjudicate
+	}
+	if req.FullAutoConsolidate != nil {
+		next.FullAutoConsolidate = *req.FullAutoConsolidate
 	}
 	if req.AutoMacroSynthesis != nil {
 		next.AutoMacroSynthesis = *req.AutoMacroSynthesis
