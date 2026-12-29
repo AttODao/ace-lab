@@ -868,6 +868,16 @@ func AuditEnginePassthrough(spec config.EngineSpec, profile config.ModelBehavior
 		PassthroughConfigPath: spec.PassthroughConfigPath,
 		Passed:                true,
 	}
+	if strings.TrimSpace(spec.Kind) == "openai_http" {
+		if strings.TrimSpace(rep.Command) == "" {
+			rep.Command = spec.Endpoint
+		}
+		if strings.TrimSpace(spec.Endpoint) == "" {
+			rep.Passed = false
+			rep.Warnings = append(rep.Warnings, "engine endpoint is empty")
+		}
+		return rep
+	}
 	if strings.TrimSpace(spec.Command) == "" {
 		rep.Passed = false
 		rep.Warnings = append(rep.Warnings, "engine command is empty")
