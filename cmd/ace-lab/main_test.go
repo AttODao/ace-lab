@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -4318,5 +4319,858 @@ func TestDaemonServerDynamicProposalAdjudicatorResolution(t *testing.T) {
 	}
 	if gotStatus != "pending" || gotVerdict != "pending" {
 		t.Fatalf("second proposal %s state = (%q, %q), want (pending, pending)", prop2ID, gotStatus, gotVerdict)
+	}
+}
+
+func TestBuildExecutionStackUsesCompositeGuardAndPersistsHourlyUsage(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "run")
+	cfgDir := filepath.Join(cfgHome, "ace-lab")
+	dataDir := filepath.Join(dataHome, "ace-lab")
+	knowDir := filepath.Join(dataDir, "knowledge")
+	vendorDir := filepath.Join(knowDir, "vendor-skills")
+	for _, d := range []string{
+		homeDir, cfgDir, dataDir, runDir, knowDir, vendorDir,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	// Negative edge: nil store adapter rejects reads and writes cleanly.
+	if err := (&dbQuotaUsageAdapter{}).AddHourlyUsage(ctx, "primary-budget", 3600, quota.DetailedUsage{Requests: 1}, 3601); err == nil {
+		t.Fatal("expected nil-store dbQuotaUsageAdapter.AddHourlyUsage to fail")
+	}
+	if _, err := (&dbQuotaUsageAdapter{}).QueryUsageWindow(ctx, "primary-budget", 0, 7200); err == nil {
+		t.Fatal("expected nil-store dbQuotaUsageAdapter.QueryUsageWindow to fail")
+	}
+
+	bus := notify.NewEventBus(server.DefaultStreamBufferSize)
+	baseBundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:         dataDir,
+			RuntimeDir:      runDir,
+			KnowledgeDir:    knowDir,
+			VendorSkillsDir: vendorDir,
+			MaxWarmWorkers:  2,
+			IdleTTLSec:      60,
+			Execution:       config.ExecutionConfig{ActivityTimeoutS: 30},
+			Quota:           config.QuotaConfig{Mode: "budget_rate"},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-primary":  {QuotaBucket: "primary-budget"},
+				"eng-fallback": {UnlimitedQuota: true},
+			},
+		},
+	}
+
+	// Without configured Buckets, buildExecutionStack keeps the non-composite guard.
+	plainStack, err := buildExecutionStack(baseBundle, cfgDir, store, blobStore, bus)
+	if err != nil {
+		t.Fatalf("buildExecutionStack(no buckets): %v", err)
+	}
+	t.Cleanup(func() {
+		plainStack.acpMgr.Shutdown(context.Background())
+		if serr := plainStack.execRouter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("shutdown plainStack execRouter: %v", serr)
+		}
+	})
+	if _, isComp := plainStack.quotaGuard.(*quota.CompositeGuard); isComp {
+		t.Fatalf("expected non-composite guard when Quota.Buckets is empty, got %T", plainStack.quotaGuard)
+	}
+
+	// With a budget_rate bucket configured, buildExecutionStack builds *quota.CompositeGuard backed by SQLite.
+	compBundle := baseBundle
+	compBundle.Daemon.Quota.Buckets = map[string]config.QuotaBucketConfig{
+		"primary-budget": {
+			Mode:                   "budget_rate",
+			DailyCostUSDLimit:      10.0,
+			Rolling24hCostUSDLimit: 15.0,
+			MonthlyCostUSDLimit:    100.0,
+			SoftDailyLimit:         true,
+			OnSoftDailyLimit:       "fallback",
+			WarnRemainingRatio:     0.2,
+			BillingCycleDay:        1,
+			BillingTimezone:        "UTC",
+			FallbackEngine:         "eng-fallback",
+			FallbackModel:          "model-fallback",
+			FallbackEffort:         "low",
+		},
+	}
+	stack, err := buildExecutionStack(compBundle, cfgDir, store, blobStore, bus)
+	if err != nil {
+		t.Fatalf("buildExecutionStack(composite): %v", err)
+	}
+	t.Cleanup(func() {
+		stack.acpMgr.Shutdown(context.Background())
+		if serr := stack.execRouter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("shutdown stack execRouter: %v", serr)
+		}
+	})
+
+	cg, ok := stack.quotaGuard.(*quota.CompositeGuard)
+	if !ok {
+		t.Fatalf("stack.quotaGuard type = %T, want *quota.CompositeGuard", stack.quotaGuard)
+	}
+
+	st0, err := cg.CheckBeforeTurn(ctx, "eng-primary", "model-primary")
+	if err != nil || !st0.Allowed || st0.Bucket != "primary-budget" || math.Abs(st0.RemainingRatio-1.0) > 1e-9 {
+		t.Fatalf("initial CheckBeforeTurn = (%+v, %v), want allowed ratio=1.0", st0, err)
+	}
+
+	if err := cg.RecordDetailedUsage(ctx, "primary-budget", quota.DetailedUsage{
+		Requests:            2,
+		UncachedInputTokens: 1000,
+		CachedInputTokens:   3000,
+		OutputTokens:        500,
+		ReasoningTokens:     250,
+		EstimatedUSD:        2.50,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(1): %v", err)
+	}
+	if err := cg.RecordDetailedUsage(ctx, "primary-budget", quota.DetailedUsage{
+		Requests:            1,
+		UncachedInputTokens: 1000,
+		CachedInputTokens:   1000,
+		OutputTokens:        200,
+		ReasoningTokens:     50,
+		EstimatedUSD:        1.50,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(2): %v", err)
+	}
+
+	var (
+		rowCount  int
+		gotReqs   int64
+		gotUncach int64
+		gotCached int64
+		gotOut    int64
+		gotReason int64
+		gotEstUSD float64
+	)
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*),
+		       COALESCE(SUM(requests), 0),
+		       COALESCE(SUM(uncached_input_tokens), 0),
+		       COALESCE(SUM(cached_input_tokens), 0),
+		       COALESCE(SUM(output_tokens), 0),
+		       COALESCE(SUM(reasoning_tokens), 0),
+		       COALESCE(SUM(estimated_usd), 0)
+		FROM quota_usage_hourly
+		WHERE bucket = ?;`,
+		"primary-budget",
+	).Scan(&rowCount, &gotReqs, &gotUncach, &gotCached, &gotOut, &gotReason, &gotEstUSD); err != nil {
+		t.Fatalf("query quota_usage_hourly: %v", err)
+	}
+	if rowCount < 1 || gotReqs != 3 || gotUncach != 2000 || gotCached != 4000 || gotOut != 700 || gotReason != 300 || math.Abs(gotEstUSD-4.0) > 1e-9 {
+		t.Fatalf("quota_usage_hourly = (rows=%d req=%d uncached=%d cached=%d out=%d reason=%d usd=%.4f), want (>=1, 3, 2000, 4000, 700, 300, 4.0)",
+			rowCount, gotReqs, gotUncach, gotCached, gotOut, gotReason, gotEstUSD)
+	}
+
+	findBucketTelemetry := func(snaps []quota.BucketTelemetry, bucket string) quota.BucketTelemetry {
+		t.Helper()
+		for _, snap := range snaps {
+			if snap.Bucket == bucket {
+				return snap
+			}
+		}
+		t.Fatalf("bucket %q not found in BucketTelemetrySnapshot: %+v", bucket, snaps)
+		return quota.BucketTelemetry{}
+	}
+
+	tel := findBucketTelemetry(cg.BucketTelemetrySnapshot(ctx), "primary-budget")
+	if tel.Mode != "budget_rate" || !tel.Allowed || !tel.SoftDailyLimit ||
+		math.Abs(tel.DailyUsedUSD-4.0) > 1e-9 || math.Abs(tel.DailyLimitUSD-10.0) > 1e-9 ||
+		math.Abs(tel.Rolling24hUsedUSD-4.0) > 1e-9 || math.Abs(tel.Rolling24hLimitUSD-15.0) > 1e-9 ||
+		math.Abs(tel.MonthlyUsedUSD-4.0) > 1e-9 || math.Abs(tel.MonthlyLimitUSD-100.0) > 1e-9 ||
+		math.Abs(tel.RemainingRatio-0.6) > 1e-9 || math.Abs(tel.CacheHitRatio24h-(4000.0/6000.0)) > 1e-9 ||
+		tel.FallbackEngine != "eng-fallback" || tel.FallbackModel != "model-fallback" || tel.FallbackEffort != "low" {
+		t.Fatalf("unexpected BucketTelemetrySnapshot for primary-budget: %+v", tel)
+	}
+
+	// Rebuilding the stack against the same SQLite store reads back persisted hourly usage via dbQuotaUsageAdapter.
+	reloadedStack, err := buildExecutionStack(compBundle, cfgDir, store, blobStore, bus)
+	if err != nil {
+		t.Fatalf("buildExecutionStack(reloaded): %v", err)
+	}
+	t.Cleanup(func() {
+		reloadedStack.acpMgr.Shutdown(context.Background())
+		if serr := reloadedStack.execRouter.Shutdown(context.Background()); serr != nil {
+			t.Errorf("shutdown reloadedStack execRouter: %v", serr)
+		}
+	})
+	reloadedCG, ok := reloadedStack.quotaGuard.(*quota.CompositeGuard)
+	if !ok {
+		t.Fatalf("reloadedStack.quotaGuard type = %T, want *quota.CompositeGuard", reloadedStack.quotaGuard)
+	}
+	reloadedTel := findBucketTelemetry(reloadedCG.BucketTelemetrySnapshot(ctx), "primary-budget")
+	if math.Abs(reloadedTel.DailyUsedUSD-4.0) > 1e-9 || math.Abs(reloadedTel.Rolling24hUsedUSD-4.0) > 1e-9 || math.Abs(reloadedTel.MonthlyUsedUSD-4.0) > 1e-9 {
+		t.Fatalf("reloaded BucketTelemetrySnapshot did not read persisted SQLite usage: %+v", reloadedTel)
+	}
+
+	// Reaching the soft daily limit via persisted SQLite usage triggers ErrSoftQuotaFallback.
+	if err := reloadedCG.RecordDetailedUsage(ctx, "primary-budget", quota.DetailedUsage{
+		Requests:     1,
+		EstimatedUSD: 6.0,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(soft limit): %v", err)
+	}
+	stSoft, softErr := reloadedCG.CheckBeforeTurn(ctx, "eng-primary", "model-primary")
+	if !errors.Is(softErr, quota.ErrSoftQuotaFallback) || stSoft.Allowed || !stSoft.QuotaWarning || stSoft.Bucket != "primary-budget" {
+		t.Fatalf("soft daily limit CheckBeforeTurn = (%+v, %v), want ErrSoftQuotaFallback", stSoft, softErr)
+	}
+}
+
+type routerStubExecBackend struct {
+	mu      sync.Mutex
+	calls   []gate.ExecRequest
+	outcome gate.ExecOutcome
+	err     error
+}
+
+func (s *routerStubExecBackend) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, req)
+	out := s.outcome
+	err := s.err
+	s.mu.Unlock()
+	return out, err
+}
+
+func (s *routerStubExecBackend) StopSession(_ context.Context, _ string) error {
+	return nil
+}
+
+func (s *routerStubExecBackend) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
+	ctx := context.Background()
+	errHostOfflineNoWake := errors.New("offload: HOST_OFFLINE_NO_WAKE")
+
+	// (a) Offload backend returning a HOST_OFFLINE_NO_WAKE error falls back to local only when req.NoWake is true.
+	offloadErr := &routerStubExecBackend{err: errHostOfflineNoWake}
+	localForErr := &routerStubExecBackend{
+		outcome: gate.ExecOutcome{JobID: "local-from-err", Status: gate.ExecStatusPassed, Output: "local-ok-err"},
+	}
+	routerErr := newBackendRouter(map[string]gate.ExecutionBackend{
+		"offload": offloadErr,
+		"local":   localForErr,
+	})
+
+	out, err := routerErr.SubmitOrRun(ctx, gate.ExecRequest{
+		Backend: "offload",
+		Cmd:     "go test ./...",
+		NoWake:  true,
+	})
+	if err != nil || out.Status != gate.ExecStatusPassed || out.Output != "local-ok-err" {
+		t.Fatalf("NoWake=true offload error fallback = (%+v, %v), want passed local-ok-err", out, err)
+	}
+	if offloadErr.callCount() != 1 || localForErr.callCount() != 1 {
+		t.Fatalf("call counts after NoWake=true fallback = (offload=%d, local=%d), want (1, 1)", offloadErr.callCount(), localForErr.callCount())
+	}
+
+	out, err = routerErr.SubmitOrRun(ctx, gate.ExecRequest{
+		Backend: "offload",
+		Cmd:     "go test ./...",
+		NoWake:  false,
+	})
+	if !errors.Is(err, errHostOfflineNoWake) || out.Output != "" {
+		t.Fatalf("NoWake=false offload error = (%+v, %v), want unwrapped errHostOfflineNoWake", out, err)
+	}
+	if offloadErr.callCount() != 2 || localForErr.callCount() != 1 {
+		t.Fatalf("call counts after NoWake=false = (offload=%d, local=%d), want (2, 1)", offloadErr.callCount(), localForErr.callCount())
+	}
+
+	// (b) Offload backend returning HOST_OFFLINE_NO_WAKE infra_error falls back to local only when req.NoWake is true.
+	offloadInfra := &routerStubExecBackend{
+		outcome: gate.ExecOutcome{
+			JobID:       "offload-infra-1",
+			Status:      gate.ExecStatusInfraError,
+			InfraReason: "HOST_OFFLINE_NO_WAKE",
+		},
+	}
+	localForInfra := &routerStubExecBackend{
+		outcome: gate.ExecOutcome{JobID: "local-from-infra", Status: gate.ExecStatusPassed, Output: "local-ok-infra"},
+	}
+	routerInfra := newBackendRouter(map[string]gate.ExecutionBackend{
+		"offload": offloadInfra,
+		"local":   localForInfra,
+	})
+
+	out, err = routerInfra.SubmitOrRun(ctx, gate.ExecRequest{
+		Backend: "offload",
+		Cmd:     "go vet ./...",
+		NoWake:  true,
+	})
+	if err != nil || out.Status != gate.ExecStatusPassed || out.Output != "local-ok-infra" {
+		t.Fatalf("NoWake=true infra_error fallback = (%+v, %v), want passed local-ok-infra", out, err)
+	}
+	if offloadInfra.callCount() != 1 || localForInfra.callCount() != 1 {
+		t.Fatalf("infra call counts after NoWake=true = (offload=%d, local=%d), want (1, 1)", offloadInfra.callCount(), localForInfra.callCount())
+	}
+
+	out, err = routerInfra.SubmitOrRun(ctx, gate.ExecRequest{
+		Backend: "offload",
+		Cmd:     "go vet ./...",
+		NoWake:  false,
+	})
+	if err != nil || out.Status != gate.ExecStatusInfraError || out.InfraReason != "HOST_OFFLINE_NO_WAKE" {
+		t.Fatalf("NoWake=false infra_error = (%+v, %v), want infra_error HOST_OFFLINE_NO_WAKE", out, err)
+	}
+	if offloadInfra.callCount() != 2 || localForInfra.callCount() != 1 {
+		t.Fatalf("infra call counts after NoWake=false = (offload=%d, local=%d), want (2, 1)", offloadInfra.callCount(), localForInfra.callCount())
+	}
+
+	// (c) Case-insensitive HOST_OFFLINE_NO_WAKE in infra_error Output also triggers NoWake fallback.
+	offloadOutput := &routerStubExecBackend{
+		outcome: gate.ExecOutcome{
+			Status: gate.ExecStatusInfraError,
+			Output: "broker rejected lease: host_offline_no_wake",
+		},
+	}
+	localForOutput := &routerStubExecBackend{
+		outcome: gate.ExecOutcome{Status: gate.ExecStatusPassed, Output: "local-ok-output"},
+	}
+	routerOutput := newBackendRouter(map[string]gate.ExecutionBackend{
+		"offload": offloadOutput,
+		"local":   localForOutput,
+	})
+	out, err = routerOutput.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true})
+	if err != nil || out.Status != gate.ExecStatusPassed || out.Output != "local-ok-output" || localForOutput.callCount() != 1 {
+		t.Fatalf("NoWake=true output-based fallback = (%+v, %v, localCalls=%d), want passed local-ok-output", out, err, localForOutput.callCount())
+	}
+
+	// (d) Negative controls: non-offline infra errors, non-infra failures, and context cancellation never fall back (local calls == 0).
+	noFallbackCases := []struct {
+		name    string
+		outcome gate.ExecOutcome
+		err     error
+	}{
+		{
+			name:    "paused_by_human_infra_error",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: "PAUSED_BY_HUMAN"},
+		},
+		{
+			name:    "failed_exit_mentioning_marker",
+			outcome: gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1, Output: "HOST_OFFLINE_NO_WAKE"},
+		},
+		{
+			name: "canceled_context_with_marker",
+			err:  fmt.Errorf("HOST_OFFLINE_NO_WAKE: %w", context.Canceled),
+		},
+		{
+			name: "deadline_exceeded_with_marker",
+			err:  fmt.Errorf("HOST_OFFLINE_NO_WAKE: %w", context.DeadlineExceeded),
+		},
+	}
+	for _, tc := range noFallbackCases {
+		offStub := &routerStubExecBackend{outcome: tc.outcome, err: tc.err}
+		locStub := &routerStubExecBackend{outcome: gate.ExecOutcome{Status: gate.ExecStatusPassed, Output: "unexpected-local"}}
+		r := newBackendRouter(map[string]gate.ExecutionBackend{"offload": offStub, "local": locStub})
+		gotOut, gotErr := r.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true})
+		if locStub.callCount() != 0 {
+			t.Fatalf("case %s unexpectedly fell back to local (%d calls)", tc.name, locStub.callCount())
+		}
+		if offStub.callCount() != 1 || gotOut.Status != tc.outcome.Status || !errors.Is(gotErr, tc.err) {
+			t.Fatalf("case %s result = (%+v, %v, offCalls=%d), want status=%q err=%v", tc.name, gotOut, gotErr, offStub.callCount(), tc.outcome.Status, tc.err)
+		}
+	}
+
+	// (e) Without a registered local backend, NoWake=true preserves the offload error cleanly.
+	offOnly := &routerStubExecBackend{err: errHostOfflineNoWake}
+	routerNoLocal := newBackendRouter(map[string]gate.ExecutionBackend{"offload": offOnly})
+	if _, err := routerNoLocal.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true}); !errors.Is(err, errHostOfflineNoWake) {
+		t.Fatalf("NoWake=true without local backend err = %v, want errHostOfflineNoWake", err)
+	}
+}
+
+func TestDaemonFlowAgentRunnerModelOverrideFallbackAndStrike2Escalation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fakeBin := buildFakeACPBinary(t, tmp)
+
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := makeShortRunDir(t)
+	dataDir := filepath.Join(dataHome, "ace-lab")
+	workDir := filepath.Join(tmp, "work")
+	for _, d := range []string{
+		homeDir, cfgHome, dataDir, workDir,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"), filepath.Join(dataDir, "knowledge"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      dataDir,
+			RuntimeDir:   runDir,
+			KnowledgeDir: filepath.Join(dataDir, "knowledge"),
+			Quota: config.QuotaConfig{
+				Mode: "budget_rate",
+				Buckets: map[string]config.QuotaBucketConfig{
+					"soft-bucket": {
+						Mode:              "budget_rate",
+						DailyCostUSDLimit: 1.0,
+						SoftDailyLimit:    true,
+						OnSoftDailyLimit:  "fallback",
+						BillingCycleDay:   1,
+						BillingTimezone:   "UTC",
+						FallbackEngine:    "eng-bucket-fb",
+						FallbackModel:     "model-bucket-fb",
+						FallbackEffort:    "low",
+					},
+				},
+			},
+		},
+		Routing: config.RoutingConfig{
+			DisallowModels: []string{"forbidden-*"},
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleImplementer: {Engine: "eng-impl", Model: "model-impl", DefaultEffort: "medium", BehaviorProfile: "prof-impl"},
+				config.RoleArchitect:   {Engine: "eng-arch", Model: "model-arch", DefaultEffort: "xhigh", BehaviorProfile: "prof-arch"},
+				config.RoleReviewer:    {Engine: "eng-ro", Model: "model-ro", DefaultEffort: "medium", BehaviorProfile: "prof-ro"},
+			},
+			Models: []config.ModelCatalogEntry{
+				{Engine: "eng-impl", Model: "model-impl", BehaviorProfile: "prof-impl", DefaultEffort: "medium"},
+				{Engine: "eng-override", Model: "model-override", BehaviorProfile: "prof-override", DefaultEffort: "high"},
+				{Engine: "eng-fb", Model: "model-fb", BehaviorProfile: "prof-fb", DefaultEffort: "low"},
+				{Engine: "eng-bucket-fb", Model: "model-bucket-fb", BehaviorProfile: "prof-bucket-fb", DefaultEffort: "low"},
+				{Engine: "eng-arch", Model: "model-arch", BehaviorProfile: "prof-arch", DefaultEffort: "xhigh"},
+				{Engine: "eng-ro", Model: "model-ro", BehaviorProfile: "prof-ro", DefaultEffort: "medium"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-impl":      {Command: fakeBin, UnlimitedQuota: true},
+				"eng-override":  {Command: fakeBin, QuotaBucket: "soft-bucket"},
+				"eng-fb":        {Command: fakeBin, UnlimitedQuota: true},
+				"eng-bucket-fb": {Command: fakeBin, UnlimitedQuota: true},
+				"eng-arch":      {Command: fakeBin, UnlimitedQuota: true},
+				"eng-ro":        {Command: fakeBin, UnlimitedQuota: true},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"prof-impl":      {ProfileID: "prof-impl", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+			"prof-override":  {ProfileID: "prof-override", EditStrategy: config.EditStrategyConfig{Mode: "whole_file", BlockShellFileMutation: true}},
+			"prof-fb":        {ProfileID: "prof-fb", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+			"prof-bucket-fb": {ProfileID: "prof-bucket-fb", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+			"prof-arch":      {ProfileID: "prof-arch", EditStrategy: config.EditStrategyConfig{Mode: "unified_diff"}},
+			"prof-ro":        {ProfileID: "prof-ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+		},
+	}
+
+	clk := config.NewFakeClock(time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC))
+	compGuard := quota.NewCompositeGuard(
+		bundle.Daemon.Quota,
+		bundle.Engines,
+		&dbQuotaUsageAdapter{store: store},
+		quota.WithCompositeClock(clk),
+	)
+	mcpSrv := mcp.NewServer(store, blobStore, policy.NewBroker(&bundle.Daemon))
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+		acp.WithQuotaGuard(compGuard),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, "", filepath.Join(runDir, "ipc.sock"), "ace-lab")
+	runner.SetQuotaGuard(compGuard)
+
+	// (a) Per-node EngineID/ModelID/Effort override and ModelID-only engine inference.
+	snapOv, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{
+		NodeID: "n-ov", EngineID: "eng-override", ModelID: "model-override", Effort: "high",
+	})
+	if err != nil {
+		t.Fatalf("resolveNodeBindingSnapshot(override): %v", err)
+	}
+	if snapOv.binding.Engine != "eng-override" || snapOv.binding.Model != "model-override" || snapOv.effort != "high" || snapOv.prof.ProfileID != "prof-override" {
+		t.Fatalf("override snapshot = (%q, %q, %q, %q), want (eng-override, model-override, high, prof-override)",
+			snapOv.binding.Engine, snapOv.binding.Model, snapOv.effort, snapOv.prof.ProfileID)
+	}
+
+	snapInfer, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{
+		NodeID: "n-infer", ModelID: "model-override", Effort: "low",
+	})
+	if err != nil {
+		t.Fatalf("resolveNodeBindingSnapshot(infer): %v", err)
+	}
+	if snapInfer.binding.Engine != "eng-override" || snapInfer.binding.Model != "model-override" || snapInfer.effort != "low" || snapInfer.prof.ProfileID != "prof-override" {
+		t.Fatalf("inferred snapshot = (%q, %q, %q, %q), want (eng-override, model-override, low, prof-override)",
+			snapInfer.binding.Engine, snapInfer.binding.Model, snapInfer.effort, snapInfer.prof.ProfileID)
+	}
+
+	// (b) Reject disallowed model, read_only profile, unknown engine, and invalid effort with 0 SQLite session rows.
+	if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID: "run-rej", NodeID: "n-disallowed", SessionID: "flow:run-rej:n-disallowed", WorktreePath: workDir,
+		ModelID: "forbidden-v1",
+	}); !errors.Is(err, config.ErrDisallowedModel) {
+		t.Fatalf("disallowed model err = %v, want config.ErrDisallowedModel", err)
+	}
+	if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID: "run-rej", NodeID: "n-ro", SessionID: "flow:run-rej:n-ro", WorktreePath: workDir,
+		EngineID: "eng-ro", ModelID: "model-ro",
+	}); err == nil || !strings.Contains(err.Error(), "read_only") {
+		t.Fatalf("read_only profile err = %v, want read_only rejection", err)
+	}
+	if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID: "run-rej", NodeID: "n-bad-eng", SessionID: "flow:run-rej:n-bad-eng", WorktreePath: workDir,
+		EngineID: "eng-missing",
+	}); err == nil || !strings.Contains(err.Error(), "unknown engine") {
+		t.Fatalf("unknown engine err = %v, want unknown engine rejection", err)
+	}
+	if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID: "run-rej", NodeID: "n-bad-eff", SessionID: "flow:run-rej:n-bad-eff", WorktreePath: workDir,
+		Effort: "turbo",
+	}); err == nil || !strings.Contains(err.Error(), "invalid effort") {
+		t.Fatalf("invalid effort err = %v, want invalid effort rejection", err)
+	}
+	var rejSessCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&rejSessCount); err != nil {
+		t.Fatalf("count sessions after rejections: %v", err)
+	}
+	if rejSessCount != 0 {
+		t.Fatalf("sessions count after rejected overrides = %d, want 0", rejSessCount)
+	}
+
+	// (c) Immediate switch on quota.ErrSoftQuotaFallback: node-level fallback first, then bucket-policy fallback end-to-end.
+	softGuard := &recordingQuotaGuard{
+		errs: map[string]error{"eng-override|model-override": quota.ErrSoftQuotaFallback},
+	}
+	runner.SetQuotaGuard(softGuard)
+	snapSoftNode, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{
+		NodeID: "n-soft-node", EngineID: "eng-override", ModelID: "model-override", Effort: "high",
+		FallbackEngineID: "eng-fb", FallbackModelID: "model-fb", FallbackEffort: "low",
+	})
+	if err != nil {
+		t.Fatalf("resolveNodeBindingSnapshot(soft node fallback): %v", err)
+	}
+	if snapSoftNode.binding.Engine != "eng-fb" || snapSoftNode.binding.Model != "model-fb" || snapSoftNode.effort != "low" || snapSoftNode.prof.ProfileID != "prof-fb" {
+		t.Fatalf("soft node fallback = (%q, %q, %q, %q), want (eng-fb, model-fb, low, prof-fb)",
+			snapSoftNode.binding.Engine, snapSoftNode.binding.Model, snapSoftNode.effort, snapSoftNode.prof.ProfileID)
+	}
+
+	runner.SetQuotaGuard(compGuard)
+	if err := compGuard.RecordDetailedUsage(ctx, "soft-bucket", quota.DetailedUsage{Requests: 1, EstimatedUSD: 1.50}); err != nil {
+		t.Fatalf("RecordDetailedUsage(soft-bucket): %v", err)
+	}
+	if _, qerr := compGuard.CheckBeforeTurn(ctx, "eng-override", "model-override"); !errors.Is(qerr, quota.ErrSoftQuotaFallback) {
+		t.Fatalf("expected CompositeGuard soft-bucket CheckBeforeTurn to return ErrSoftQuotaFallback, got %v", qerr)
+	}
+	if res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID: "run-w5b", NodeID: "n-soft-bucket", SessionID: "flow:run-w5b:n-soft-bucket", WorktreePath: workDir,
+		Prompt: "run with bucket soft fallback", EngineID: "eng-override", ModelID: "model-override", Effort: "high",
+	}); err != nil || res.Failed {
+		t.Fatalf("RunAgentNode(bucket soft fallback) = (%+v, %v), want success", res, err)
+	}
+	var gotEng, gotMod, gotEff, gotProf string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT engine_id, model_id, effort, behavior_profile_id FROM sessions WHERE id = ?;`, "flow:run-w5b:n-soft-bucket",
+	).Scan(&gotEng, &gotMod, &gotEff, &gotProf); err != nil {
+		t.Fatalf("query soft fallback session: %v", err)
+	}
+	if gotEng != "eng-bucket-fb" || gotMod != "model-bucket-fb" || gotEff != "low" || gotProf != "prof-bucket-fb" {
+		t.Fatalf("persisted soft fallback session = (%q, %q, %q, %q), want (eng-bucket-fb, model-bucket-fb, low, prof-bucket-fb)",
+			gotEng, gotMod, gotEff, gotProf)
+	}
+
+	// (d) Strikes >= 2 escalates to explicit fallback when present, or architect role otherwise; Strikes == 1 does not escalate.
+	snapS1, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{NodeID: "n-s1", Strikes: 1})
+	if err != nil || snapS1.binding.Engine != "eng-impl" || snapS1.binding.Model != "model-impl" || snapS1.effort != "medium" {
+		t.Fatalf("Strikes=1 snapshot = (%+v, %v), want baseline implementer", snapS1.binding, err)
+	}
+	snapS2FB, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{
+		NodeID: "n-s2-fb", Strikes: 2, FallbackEngineID: "eng-fb", FallbackModelID: "model-fb", FallbackEffort: "high",
+	})
+	if err != nil || snapS2FB.binding.Engine != "eng-fb" || snapS2FB.binding.Model != "model-fb" || snapS2FB.effort != "high" || snapS2FB.prof.ProfileID != "prof-fb" {
+		t.Fatalf("Strikes=2 explicit fallback = (%+v, effort=%q, prof=%q, err=%v), want (eng-fb, model-fb, high, prof-fb)",
+			snapS2FB.binding, snapS2FB.effort, snapS2FB.prof.ProfileID, err)
+	}
+	if res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID: "run-w5b", NodeID: "n-s2-arch", SessionID: "flow:run-w5b:n-s2-arch", WorktreePath: workDir,
+		Prompt: "run with strike-2 architect escalation", Strikes: 2,
+	}); err != nil || res.Failed {
+		t.Fatalf("RunAgentNode(strike-2 architect) = (%+v, %v), want success", res, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT engine_id, model_id, effort, behavior_profile_id FROM sessions WHERE id = ?;`, "flow:run-w5b:n-s2-arch",
+	).Scan(&gotEng, &gotMod, &gotEff, &gotProf); err != nil {
+		t.Fatalf("query strike-2 architect session: %v", err)
+	}
+	if gotEng != "eng-arch" || gotMod != "model-arch" || gotEff != "xhigh" || gotProf != "prof-arch" {
+		t.Fatalf("persisted strike-2 architect session = (%q, %q, %q, %q), want (eng-arch, model-arch, xhigh, prof-arch)",
+			gotEng, gotMod, gotEff, gotProf)
+	}
+}
+
+type stubSwarmSweeper struct {
+	activeCount int
+	sweepCalls  int
+}
+
+func (s *stubSwarmSweeper) ActiveRunCount() int { return s.activeCount }
+func (s *stubSwarmSweeper) SweepExpiredRuns(_ context.Context) (int64, error) {
+	s.sweepCalls++
+	return 0, nil
+}
+
+func TestIdleConsolidationSkipsWhenSwarmActiveAndCtlGCPrunesGoCache(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "run")
+	idleDataDir := filepath.Join(tmp, "idle-data")
+	gcDataDir := filepath.Join(tmp, "gc-data")
+	tempCacheDir := filepath.Join(tmp, "gocache")
+	for _, d := range []string{
+		homeDir, cfgHome, dataHome, runDir, idleDataDir, gcDataDir, tempCacheDir,
+		filepath.Join(idleDataDir, "blobs"), filepath.Join(gcDataDir, "blobs"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	// (a) maybeRunIdleConsolidation skips RunConsolidation while swarmEngine.ActiveRunCount() > 0.
+	blobStore, err := blobs.NewStore(filepath.Join(idleDataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(idleDataDir, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	nowUnix := int64(1795000000)
+	if _, _, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "swarm-active-idle-skip",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      "facts.md",
+		Title:           "Pending proposal during active swarm",
+		Lesson:          "Idle consolidation must skip while a swarm run is active",
+		Confidence:      "medium",
+		ProposedContent: "Idle consolidation must skip while a swarm run is active",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       nowUnix,
+	}); err != nil {
+		t.Fatalf("InsertKnowledgeProposal: %v", err)
+	}
+
+	runner := &stubConsolidationRunner{}
+	swarmStub := &stubSwarmSweeper{activeCount: 2}
+	enabledBundle := &config.Bundle{
+		Daemon: config.DaemonConfig{Learning: config.DefaultLearningConfig()},
+	}
+	var stderrBuf bytes.Buffer
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:         runner,
+		bundle:      enabledBundle,
+		swarmEngine: swarmStub,
+	})
+	if runner.calls != 0 || stderrBuf.Len() != 0 {
+		t.Fatalf("active swarm must skip consolidation: calls=%d stderr=%q, want calls=0 stderr=\"\"", runner.calls, stderrBuf.String())
+	}
+	var savedState sleepTimeConsolidationState
+	found, err := store.LoadAppSettingJSON(ctx, consolidationStateSettingKey, &savedState)
+	if err != nil || found {
+		t.Fatalf("consolidation state after swarm-active skip = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	// Positive control: once ActiveRunCount drops to 0, idle consolidation proceeds normally.
+	swarmStub.activeCount = 0
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:         runner,
+		bundle:      enabledBundle,
+		swarmEngine: swarmStub,
+	})
+	if runner.calls != 1 || stderrBuf.Len() != 0 {
+		t.Fatalf("idle swarm should allow consolidation once: calls=%d stderr=%q, want calls=1 stderr=\"\"", runner.calls, stderrBuf.String())
+	}
+	found, err = store.LoadAppSettingJSON(ctx, consolidationStateSettingKey, &savedState)
+	if err != nil || !found || savedState.LastRunAt != nowUnix {
+		t.Fatalf("consolidation state after idle run = (found=%v, state=%+v, err=%v), want saved at %d", found, savedState, err, nowUnix)
+	}
+
+	// (b) Offline ctlGC prunes aged (>7d) files in 2-hex GOCACHE bucket dirs and reports JSON counts.
+	hexBucket := filepath.Join(tempCacheDir, "ab")
+	nonHexBucket := filepath.Join(tempCacheDir, "zz")
+	for _, d := range []string{hexBucket, nonHexBucket} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	agedPayload := bytes.Repeat([]byte("a"), 1234)
+	agedFile := filepath.Join(hexBucket, "aged-artifact-d")
+	freshFile := filepath.Join(hexBucket, "fresh-artifact-d")
+	metaFile := filepath.Join(tempCacheDir, "trim.txt")
+	nonHexFile := filepath.Join(nonHexBucket, "old-non-hex.bin")
+	outsideTarget := filepath.Join(tmp, "outside-target.bin")
+	symEntry := filepath.Join(hexBucket, "sym-entry")
+
+	for _, f := range []struct {
+		path string
+		data []byte
+	}{
+		{agedFile, agedPayload},
+		{freshFile, []byte("fresh-keep")},
+		{metaFile, []byte("trim-meta")},
+		{nonHexFile, []byte("non-hex-keep")},
+		{outsideTarget, []byte("outside-keep")},
+	} {
+		if err := os.WriteFile(f.path, f.data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", f.path, err)
+		}
+	}
+	eightDaysAgo := time.Now().Add(-8 * 24 * time.Hour)
+	tenDaysAgo := time.Now().Add(-10 * 24 * time.Hour)
+	twoHoursAgo := time.Now().Add(-2 * time.Hour)
+	for _, ts := range []struct {
+		path string
+		when time.Time
+	}{
+		{agedFile, eightDaysAgo},
+		{freshFile, twoHoursAgo},
+		{metaFile, tenDaysAgo},
+		{nonHexFile, tenDaysAgo},
+		{outsideTarget, tenDaysAgo},
+	} {
+		if err := os.Chtimes(ts.path, ts.when, ts.when); err != nil {
+			t.Fatalf("chtimes %s: %v", ts.path, err)
+		}
+	}
+	if err := os.Symlink(outsideTarget, symEntry); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", symEntry, outsideTarget, err)
+	}
+
+	t.Setenv("GOCACHE", tempCacheDir)
+	var gcOut bytes.Buffer
+	if err := ctlGC([]string{"--data-dir", gcDataDir}, &gcOut); err != nil {
+		t.Fatalf("offline ctlGC failed: %v", err)
+	}
+	var gcResp struct {
+		BlobsDeleted       int64 `json:"blobs_deleted"`
+		CheckpointsPruned  int   `json:"checkpoints_pruned"`
+		FTSRebuilt         bool  `json:"fts_rebuilt"`
+		GoCachePrunedFiles int   `json:"gocache_pruned_files"`
+		GoCachePrunedBytes int64 `json:"gocache_pruned_bytes"`
+	}
+	if err := json.Unmarshal(gcOut.Bytes(), &gcResp); err != nil {
+		t.Fatalf("decode ctlGC JSON: %v (raw=%s)", err, gcOut.String())
+	}
+	if !gcResp.FTSRebuilt || gcResp.GoCachePrunedFiles != 1 || gcResp.GoCachePrunedBytes != int64(len(agedPayload)) {
+		t.Fatalf("ctlGC JSON = %+v, want fts_rebuilt=true gocache_pruned_files=1 gocache_pruned_bytes=%d", gcResp, len(agedPayload))
+	}
+	if _, err := os.Stat(agedFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected aged cache file %s pruned, stat err=%v", agedFile, err)
+	}
+	for _, keepPath := range []string{freshFile, metaFile, nonHexFile, outsideTarget} {
+		if _, err := os.Stat(keepPath); err != nil {
+			t.Fatalf("expected %s preserved after ctlGC, stat err=%v", keepPath, err)
+		}
+	}
+	if _, err := os.Lstat(symEntry); err != nil {
+		t.Fatalf("expected symlink %s preserved after ctlGC, lstat err=%v", symEntry, err)
+	}
+
+	// Edge check: GOCACHE=off disables cache pruning cleanly (0 pruned files/bytes).
+	offBucket := filepath.Join(tempCacheDir, "cd")
+	if err := os.MkdirAll(offBucket, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", offBucket, err)
+	}
+	offAged := filepath.Join(offBucket, "aged-off-d")
+	if err := os.WriteFile(offAged, []byte("keep-when-off"), 0o600); err != nil {
+		t.Fatalf("write %s: %v", offAged, err)
+	}
+	if err := os.Chtimes(offAged, tenDaysAgo, tenDaysAgo); err != nil {
+		t.Fatalf("chtimes %s: %v", offAged, err)
+	}
+	t.Setenv("GOCACHE", "off")
+	gcOut.Reset()
+	if err := ctlGC([]string{"--data-dir", gcDataDir}, &gcOut); err != nil {
+		t.Fatalf("offline ctlGC (GOCACHE=off) failed: %v", err)
+	}
+	gcResp = struct {
+		BlobsDeleted       int64 `json:"blobs_deleted"`
+		CheckpointsPruned  int   `json:"checkpoints_pruned"`
+		FTSRebuilt         bool  `json:"fts_rebuilt"`
+		GoCachePrunedFiles int   `json:"gocache_pruned_files"`
+		GoCachePrunedBytes int64 `json:"gocache_pruned_bytes"`
+	}{}
+	if err := json.Unmarshal(gcOut.Bytes(), &gcResp); err != nil {
+		t.Fatalf("decode ctlGC (GOCACHE=off) JSON: %v (raw=%s)", err, gcOut.String())
+	}
+	if gcResp.GoCachePrunedFiles != 0 || gcResp.GoCachePrunedBytes != 0 {
+		t.Fatalf("ctlGC with GOCACHE=off = %+v, want 0 pruned files and bytes", gcResp)
+	}
+	if _, err := os.Stat(offAged); err != nil {
+		t.Fatalf("expected %s untouched when GOCACHE=off, stat err=%v", offAged, err)
 	}
 }
