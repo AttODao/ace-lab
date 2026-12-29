@@ -29,7 +29,8 @@ func NormalizeHashListJSON(raw []string) (string, error) {
 	return string(encoded), nil
 }
 
-// RecordAttachment inserts CAS blob metadata into attachments idempotently.
+// RecordAttachment inserts CAS blob metadata into attachments idempotently, refreshing
+// created_at monotonically on conflict so re-spilled blobs renew their GC grace window.
 func (s *Store) RecordAttachment(ctx context.Context, rec blobs.Record, createdAt int64) error {
 	norm, err := blobs.NormalizeSHA256Hex(rec.SHA256)
 	if err != nil {
@@ -38,7 +39,7 @@ func (s *Store) RecordAttachment(ctx context.Context, rec blobs.Record, createdA
 	if _, err := s.writer.ExecContext(ctx, `
 		INSERT INTO attachments(sha256, mime_type, byte_size, compression, storage_rel_path, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(sha256) DO NOTHING;`,
+		ON CONFLICT(sha256) DO UPDATE SET created_at = MAX(attachments.created_at, excluded.created_at);`,
 		norm, rec.MIMEType, rec.ByteSize, rec.Compression, rec.StorageRelPath, createdAt,
 	); err != nil {
 		return fmt.Errorf("db: insert attachment: %w", err)
@@ -409,7 +410,18 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 		AND NOT EXISTS (SELECT 1 FROM flow_nodes fn WHERE fn.visual_manifest_sha256 = a.sha256)
 		AND NOT EXISTS (SELECT 1 FROM prompt_queue pq, json_each(pq.attachment_hashes) j WHERE j.value = a.sha256)
 		AND NOT EXISTS (SELECT 1 FROM swarm_entries se WHERE se.payload_blob_sha256 = a.sha256)
-		AND NOT EXISTS (SELECT 1 FROM swarm_members sm, json_each(sm.spilled_blob_hashes_json) j WHERE j.value = a.sha256)`
+		AND NOT EXISTS (
+			SELECT 1 FROM swarm_members sm
+			WHERE sm.spilled_blob_hashes_json IS NOT NULL
+			  AND json_valid(sm.spilled_blob_hashes_json)
+			  AND json_type(sm.spilled_blob_hashes_json) = 'array'
+			  AND EXISTS (
+				SELECT 1 FROM json_each(
+					CASE WHEN json_valid(sm.spilled_blob_hashes_json) AND json_type(sm.spilled_blob_hashes_json) = 'array'
+					     THEN sm.spilled_blob_hashes_json ELSE '[]' END
+				) j WHERE j.value = a.sha256
+			  )
+		)`
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT a.sha256, a.storage_rel_path FROM attachments a WHERE `+unrefCond+`;`,

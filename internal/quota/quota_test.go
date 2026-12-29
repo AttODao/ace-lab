@@ -1814,3 +1814,291 @@ func TestInspectBucketPolicyRecord429WithTTLAndTelemetry(t *testing.T) {
 		t.Fatalf("CompositeGuard.Snapshot() = %+v", snap)
 	}
 }
+
+func TestCompositeGuardFractionalOffsetTimezoneBoundaries(t *testing.T) {
+	isolateEnv(t)
+	ctx := context.Background()
+
+	// Verify ceilHourUnix directly on exact hour, positive fractional, and negative fractional timestamps.
+	exactHour := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+	if got := ceilHourUnix(exactHour); got != exactHour.Unix() {
+		t.Fatalf("ceilHourUnix(exact) = %d, want %d", got, exactHour.Unix())
+	}
+	halfHour := time.Date(2026, 12, 31, 18, 30, 0, 0, time.UTC)
+	wantHalfCeil := time.Date(2026, 12, 31, 19, 0, 0, 0, time.UTC).Unix()
+	if got := ceilHourUnix(halfHour); got != wantHalfCeil {
+		t.Fatalf("ceilHourUnix(18:30Z) = %d, want %d", got, wantHalfCeil)
+	}
+	quarterHour := time.Date(2026, 12, 31, 18, 15, 0, 0, time.UTC)
+	if got := ceilHourUnix(quarterHour); got != wantHalfCeil {
+		t.Fatalf("ceilHourUnix(18:15Z) = %d, want %d", got, wantHalfCeil)
+	}
+	if got := ceilHourUnix(time.Unix(-1800, 0).UTC()); got != 0 {
+		t.Fatalf("ceilHourUnix(-1800) = %d, want 0", got)
+	}
+
+	// 1. Asia/Kolkata (+05:30) at 23:45 IST on the final day of the billing cycle (2026-12-31 18:15:00Z).
+	// dayEnd and cycleEnd are both 2027-01-01 00:00:00 IST == 2026-12-31 18:30:00Z.
+	// Spend recorded at 18:15Z lands in hour 18:00Z and must be included in BOTH daily and cycle totals.
+	tKolkata := time.Date(2026, 12, 31, 18, 15, 0, 0, time.UTC)
+	wantKolkataReset := time.Date(2026, 12, 31, 18, 30, 0, 0, time.UTC)
+	fcKolkata := config.NewFakeClock(tKolkata)
+	storeKolkata := newFakeUsageStore()
+	engines := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"eng-kolkata":   {Command: "cli", QuotaBucket: "b:kolkata"},
+			"eng-kathmandu": {Command: "cli", QuotaBucket: "b:kathmandu"},
+		},
+	}
+	qcfg := config.QuotaConfig{
+		Mode:               "budget_rate",
+		WarnRemainingRatio: 0.30,
+		CircuitBreaker429S: 60,
+		Buckets: map[string]config.QuotaBucketConfig{
+			"b:kolkata": {
+				Mode:                "budget_rate",
+				DailyCostUSDLimit:   5.0,
+				MonthlyCostUSDLimit: 10.0,
+				SoftDailyLimit:      true,
+				OnSoftDailyLimit:    "fallback",
+				WarnRemainingRatio:  0.30,
+				BillingCycleDay:     1,
+				BillingTimezone:     "Asia/Kolkata",
+				FallbackEngine:      "eng-kathmandu",
+			},
+			"b:kathmandu": {
+				Mode:                "budget_rate",
+				DailyCostUSDLimit:   4.0,
+				MonthlyCostUSDLimit: 8.0,
+				SoftDailyLimit:      false,
+				WarnRemainingRatio:  0.30,
+				BillingCycleDay:     1,
+				BillingTimezone:     "Asia/Kathmandu",
+			},
+		},
+	}
+
+	cg := NewCompositeGuard(qcfg, engines, storeKolkata, WithCompositeClock(fcKolkata))
+	if err := cg.RecordDetailedUsage(ctx, "b:kolkata", DetailedUsage{
+		Requests:            1,
+		UncachedInputTokens: 1000,
+		EstimatedUSD:        5.0,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(b:kolkata soft): %v", err)
+	}
+
+	tele := cg.BucketTelemetrySnapshot(ctx)
+	var kolkataBT *BucketTelemetry
+	for i := range tele {
+		if tele[i].Bucket == "b:kolkata" {
+			kolkataBT = &tele[i]
+			break
+		}
+	}
+	if kolkataBT == nil {
+		t.Fatalf("missing b:kolkata in telemetry: %+v", tele)
+	}
+	if math.Abs(kolkataBT.DailyUsedUSD-5.0) > 1e-9 || math.Abs(kolkataBT.MonthlyUsedUSD-5.0) > 1e-9 {
+		t.Fatalf("b:kolkata telemetry daily=%.4f monthly=%.4f, want both 5.0", kolkataBT.DailyUsedUSD, kolkataBT.MonthlyUsedUSD)
+	}
+
+	stSoft, errSoft := cg.CheckBeforeTurn(ctx, "eng-kolkata", "m1")
+	if !errors.Is(errSoft, ErrSoftQuotaFallback) || errors.Is(errSoft, ErrQuotaExhausted) || stSoft.Allowed {
+		t.Fatalf("b:kolkata at 23:45 IST soft limit = (%+v, %v), want ErrSoftQuotaFallback", stSoft, errSoft)
+	}
+	if stSoft.ResetAt == nil || !stSoft.ResetAt.Equal(wantKolkataReset) {
+		t.Fatalf("b:kolkata soft ResetAt = %v, want %v", stSoft.ResetAt, wantKolkataReset)
+	}
+
+	// Additional $5.0 at 23:45 IST reaches $10.0 monthly hard cycle limit (must also count 18:00Z in cycle).
+	if err := cg.RecordDetailedUsage(ctx, "b:kolkata", DetailedUsage{
+		Requests:     1,
+		EstimatedUSD: 5.0,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(b:kolkata hard): %v", err)
+	}
+	stHard, errHard := cg.CheckBeforeTurn(ctx, "eng-kolkata", "m1")
+	if !errors.Is(errHard, ErrQuotaExhausted) || errors.Is(errHard, ErrSoftQuotaFallback) || stHard.Allowed {
+		t.Fatalf("b:kolkata at 23:45 IST monthly hard limit = (%+v, %v), want ErrQuotaExhausted", stHard, errHard)
+	}
+	if stHard.ResetAt == nil || !stHard.ResetAt.Equal(wantKolkataReset) {
+		t.Fatalf("b:kolkata hard ResetAt = %v, want %v", stHard.ResetAt, wantKolkataReset)
+	}
+
+	// 2. Asia/Kathmandu (+05:45) at 23:50 NPT (2026-12-31 18:05:00Z, dayEnd/cycleEnd = 18:15:00Z).
+	tKathmandu := time.Date(2026, 12, 31, 18, 5, 0, 0, time.UTC)
+	wantKathmanduReset := time.Date(2026, 12, 31, 18, 15, 0, 0, time.UTC)
+	fcKath := config.NewFakeClock(tKathmandu)
+	cgKath := NewCompositeGuard(qcfg, engines, newFakeUsageStore(), WithCompositeClock(fcKath))
+	if err := cgKath.RecordDetailedUsage(ctx, "b:kathmandu", DetailedUsage{
+		Requests:     1,
+		EstimatedUSD: 4.0,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(b:kathmandu): %v", err)
+	}
+	stKath, errKath := cgKath.CheckBeforeTurn(ctx, "eng-kathmandu", "m1")
+	if !errors.Is(errKath, ErrQuotaExhausted) || stKath.Allowed || stKath.ResetAt == nil || !stKath.ResetAt.Equal(wantKathmanduReset) {
+		t.Fatalf("b:kathmandu at 23:50 NPT = (%+v, %v), want ErrQuotaExhausted ResetAt=%v", stKath, errKath, wantKathmanduReset)
+	}
+}
+
+type stubCommandGuard struct {
+	checkCalls  int
+	lastModelID string
+	status      Status
+	err         error
+}
+
+func (s *stubCommandGuard) CheckBeforeTurn(_ context.Context, _, modelID string) (Status, error) {
+	s.checkCalls++
+	s.lastModelID = modelID
+	return s.status, s.err
+}
+
+func (s *stubCommandGuard) RecordUsage(string, int64, float64) {}
+
+func (s *stubCommandGuard) Record429(string) {}
+
+func (s *stubCommandGuard) Snapshot() []Status {
+	if s.status.Bucket == "" {
+		return nil
+	}
+	return []Status{s.status}
+}
+
+func TestCompositeGuardPerBucketCommandModeAndCooldownPrecedence(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+
+	probeLog := filepath.Join(base, "probe-hits.log")
+	probeScript := filepath.Join(base, "probe-cmd.sh")
+	script := "#!/bin/sh\necho hit >> \"" + probeLog + "\"\nprintf '{\"cmd:explicit\":0.75,\"glob:overlap\":0.02}\\n'\n"
+	if err := os.WriteFile(probeScript, []byte(script), 0o700); err != nil {
+		t.Fatalf("write probeScript: %v", err)
+	}
+	probeHits := func() int {
+		t.Helper()
+		raw, err := os.ReadFile(probeLog)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		if err != nil {
+			t.Fatalf("read probeLog: %v", err)
+		}
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+
+	engines := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"eng-cmd":    {Command: "cli", QuotaBucket: "cmd:explicit"},
+			"eng-budget": {Command: "cli", QuotaBucket: "b:unconfigured"},
+		},
+	}
+	qcfg := config.QuotaConfig{
+		Mode:               "budget_rate",
+		DailyCostUSDLimit:  100.0,
+		MinRemainingRatio:  0.05,
+		WarnRemainingRatio: 0.30,
+		CircuitBreaker429S: 120,
+		ProbeCommand:       []string{probeScript},
+		ProbeCacheTTLS:     300,
+		BucketModelGlobs: map[string][]string{
+			"glob:overlap": {"*claude*"},
+		},
+		Buckets: map[string]config.QuotaBucketConfig{
+			"cmd:explicit": {
+				Mode: "command",
+			},
+		},
+	}
+
+	// 1. Top-level mode="budget_rate" with per-bucket mode="command" constructs a dedicated
+	// command guard, invokes probe_command, and resolves explicit EngineSpec.QuotaBucket
+	// rather than overlapping BucketModelGlobs.
+	cg := NewCompositeGuard(qcfg, engines, nil, WithCompositeClock(fc))
+	st, err := cg.CheckBeforeTurn(ctx, "eng-cmd", "model-claude-sonnet")
+	if err != nil || !st.Allowed || st.Bucket != "cmd:explicit" || st.RemainingRatio != 0.75 {
+		t.Fatalf("command bucket check = (%+v, %v), want Allowed=true bucket=cmd:explicit ratio=0.75", st, err)
+	}
+	if hits := probeHits(); hits != 1 {
+		t.Fatalf("probeHits after first check = %d, want 1", hits)
+	}
+
+	// Telemetry snapshot reflects the command guard's probed ratio.
+	findBT := func(bucket string) *BucketTelemetry {
+		t.Helper()
+		for _, bt := range cg.BucketTelemetrySnapshot(ctx) {
+			if bt.Bucket == bucket {
+				cp := bt
+				return &cp
+			}
+		}
+		return nil
+	}
+	btCmd := findBT("cmd:explicit")
+	if btCmd == nil || btCmd.Mode != "command" || !btCmd.Allowed || btCmd.RemainingRatio != 0.75 {
+		t.Fatalf("cmd:explicit telemetry = %+v, want command Allowed=true ratio=0.75", btCmd)
+	}
+
+	// InvalidateCache reaches the dedicated command guard even when top-level mode is budget_rate.
+	cg.InvalidateCache()
+	st2, err2 := cg.CheckBeforeTurn(ctx, "eng-cmd", "model-claude-sonnet")
+	if err2 != nil || !st2.Allowed || probeHits() != 2 {
+		t.Fatalf("post-InvalidateCache = (%+v, %v, hits=%d), want Allowed with 2 hits", st2, err2, probeHits())
+	}
+
+	// 2. Record429WithTTL keyed on explicit EngineSpec.QuotaBucket blocks BEFORE delegating
+	// to command guard even when BucketModelGlobs overlaps, with 0 extra probe calls.
+	cg.Record429WithTTL("cmd:explicit", 40*time.Second)
+	cg.InvalidateCache()
+	wantReset := t0.Add(40 * time.Second)
+	st429, err429 := cg.CheckBeforeTurn(ctx, "eng-cmd", "model-claude-sonnet")
+	if !errors.Is(err429, ErrQuotaExhausted) || !errors.Is(err429, ErrRateLimitCooldown) || st429.Allowed ||
+		st429.Bucket != "cmd:explicit" || st429.ResetAt == nil || !st429.ResetAt.Equal(wantReset) {
+		t.Fatalf("command bucket 429 check = (%+v, %v), want ErrRateLimitCooldown ResetAt=%v", st429, err429, wantReset)
+	}
+	if hits := probeHits(); hits != 2 {
+		t.Fatalf("probeHits during 429 cooldown = %d, want 2 (0 probes during cooldown)", hits)
+	}
+	btCooling := findBT("cmd:explicit")
+	if btCooling == nil || btCooling.Allowed || !btCooling.QuotaWarning || btCooling.ResetAt == nil || !btCooling.ResetAt.Equal(wantReset) {
+		t.Fatalf("cmd:explicit telemetry during 429 = %+v, want Allowed=false ResetAt=%v", btCooling, wantReset)
+	}
+
+	// After 40s cooldown expires, probe runs again and succeeds.
+	fc.Advance(40 * time.Second)
+	stAfter, errAfter := cg.CheckBeforeTurn(ctx, "eng-cmd", "model-claude-sonnet")
+	if errAfter != nil || !stAfter.Allowed || stAfter.Bucket != "cmd:explicit" || stAfter.RemainingRatio != 0.75 || probeHits() != 3 {
+		t.Fatalf("post-cooldown check = (%+v, %v, hits=%d), want Allowed 0.75 with 3 hits", stAfter, errAfter, probeHits())
+	}
+
+	// Unconfigured bucket still uses top-level budget_rate defaultGuard and is unaffected by
+	// RecordUsage on the command-mode bucket.
+	cg.RecordUsage("cmd:explicit", 500, 999.0)
+	stBud, errBud := cg.CheckBeforeTurn(ctx, "eng-budget", "model-other")
+	if errBud != nil || !stBud.Allowed || stBud.Bucket != "b:unconfigured" {
+		t.Fatalf("unconfigured budget_rate engine = (%+v, %v), want Allowed on b:unconfigured", stBud, errBud)
+	}
+
+	// 3. WithDefaultGuard(custom) preserves custom delegation for command-mode buckets while
+	// still honoring CompositeGuard's 429 cooldown before delegating.
+	stub := &stubCommandGuard{
+		status: Status{Allowed: true, Bucket: "cmd:explicit", RemainingRatio: 0.60},
+	}
+	cgInjected := NewCompositeGuard(qcfg, engines, nil, WithCompositeClock(fc), WithDefaultGuard(stub))
+	stInj, errInj := cgInjected.CheckBeforeTurn(ctx, "eng-cmd", "model-claude-sonnet")
+	if errInj != nil || !stInj.Allowed || stInj.RemainingRatio != 0.60 || stub.checkCalls != 1 || stub.lastModelID != "model-claude-sonnet" {
+		t.Fatalf("injected defaultGuard check = (%+v, %v, calls=%d, model=%q)", stInj, errInj, stub.checkCalls, stub.lastModelID)
+	}
+	cgInjected.Record429WithTTL("cmd:explicit", 30*time.Second)
+	stInj429, errInj429 := cgInjected.CheckBeforeTurn(ctx, "eng-cmd", "model-claude-sonnet")
+	if !errors.Is(errInj429, ErrRateLimitCooldown) || stInj429.Allowed || stub.checkCalls != 1 {
+		t.Fatalf("injected defaultGuard 429 = (%+v, %v, calls=%d), want ErrRateLimitCooldown with 1 call", stInj429, errInj429, stub.checkCalls)
+	}
+}

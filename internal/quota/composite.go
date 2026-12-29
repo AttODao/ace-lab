@@ -42,6 +42,7 @@ type CompositeGuard struct {
 	store        UsageStore
 	clock        config.Clock
 	defaultGuard Guard
+	cmdGuard     Guard
 
 	mu        sync.Mutex
 	cooldowns cooldownBreaker
@@ -59,7 +60,9 @@ var (
 
 // NewCompositeGuard constructs a CompositeGuard backed by store (or an in-memory hourly
 // map when store is nil). When no default guard is supplied via WithDefaultGuard, it
-// initializes one via NewGuardFromConfig(cfg, engines, clock).
+// initializes one via NewGuardFromConfig(cfg, engines, clock) and constructs a dedicated
+// command-mode guard when any bucket configures Mode == "command" under a non-command
+// top-level mode.
 func NewCompositeGuard(
 	cfg config.QuotaConfig,
 	engines config.EnginesConfig,
@@ -79,10 +82,34 @@ func NewCompositeGuard(
 			opt(g)
 		}
 	}
-	if g.defaultGuard == nil {
+	defaultInjected := g.defaultGuard != nil
+	if !defaultInjected {
 		g.defaultGuard = NewGuardFromConfig(cfg, engines, g.clock)
 	}
+	hasCommandBucket := false
+	for _, bcfg := range cfg.Buckets {
+		if bcfg.Mode == "command" {
+			hasCommandBucket = true
+			break
+		}
+	}
+	if hasCommandBucket {
+		if defaultInjected || cfg.Mode == "command" {
+			g.cmdGuard = g.defaultGuard
+		} else {
+			cmdCfg := cfg
+			cmdCfg.Mode = "command"
+			g.cmdGuard = NewGuardFromConfig(cmdCfg, engines, g.clock)
+		}
+	}
 	return g
+}
+
+func (g *CompositeGuard) commandGuard() Guard {
+	if g.cmdGuard != nil {
+		return g.cmdGuard
+	}
+	return g.defaultGuard
 }
 
 // resolveBucket checks explicit EngineSpec.QuotaBucket against cfg.Buckets BEFORE
@@ -120,6 +147,14 @@ func floorHourUnix(t time.Time) int64 {
 		return u - rem - 3600
 	}
 	return u - rem
+}
+
+func ceilHourUnix(t time.Time) int64 {
+	u := t.UTC().Unix()
+	if u%3600 == 0 {
+		return u
+	}
+	return floorHourUnix(t) + 3600
 }
 
 func loadBucketLocation(tz string) *time.Location {
@@ -311,7 +346,7 @@ func (g *CompositeGuard) loadBucketWindows(ctx context.Context, bucket string, b
 	cycleStart, cycleEnd := billingCycleWindow(now, bcfg.BillingCycleDay, loc)
 	nowHour := floorHourUnix(now)
 
-	daily, err := g.queryWindow(ctx, bucket, floorHourUnix(dayStart), floorHourUnix(dayEnd))
+	daily, err := g.queryWindow(ctx, bucket, floorHourUnix(dayStart), ceilHourUnix(dayEnd))
 	if err != nil {
 		return bucketWindows{}, err
 	}
@@ -319,7 +354,7 @@ func (g *CompositeGuard) loadBucketWindows(ctx context.Context, bucket string, b
 	if err != nil {
 		return bucketWindows{}, err
 	}
-	cycle, err := g.queryWindow(ctx, bucket, floorHourUnix(cycleStart), floorHourUnix(cycleEnd))
+	cycle, err := g.queryWindow(ctx, bucket, floorHourUnix(cycleStart), ceilHourUnix(cycleEnd))
 	if err != nil {
 		return bucketWindows{}, err
 	}
@@ -457,8 +492,8 @@ func (g *CompositeGuard) activeCooldown(bucket string, now time.Time) (time.Time
 }
 
 // CheckBeforeTurn enforces per-bucket cooldowns, hard billing-cycle and rolling 24h limits,
-// and soft/hard daily limits for buckets configured in cfg.Buckets, delegating other buckets
-// and command-mode buckets to defaultGuard.
+// and soft/hard daily limits for buckets configured in cfg.Buckets, delegating unconfigured
+// buckets to defaultGuard and command-mode buckets to cmdGuard (or an injected defaultGuard).
 func (g *CompositeGuard) CheckBeforeTurn(ctx context.Context, engineID, modelID string) (Status, error) {
 	spec, ok := g.engines.Engines[engineID]
 	if !ok {
@@ -486,13 +521,6 @@ func (g *CompositeGuard) CheckBeforeTurn(ctx context.Context, engineID, modelID 
 	if bcfg.Mode == "unlimited" {
 		return Status{Allowed: true, Bucket: bucket, RemainingRatio: 1.0}, nil
 	}
-	if bcfg.Mode == "command" {
-		if g.defaultGuard == nil {
-			err := fmt.Errorf("%w: missing default quota guard for command bucket %q", ErrQuotaProbeFailed, bucket)
-			return Status{Allowed: false, Bucket: bucket, Reason: err.Error()}, err
-		}
-		return g.defaultGuard.CheckBeforeTurn(ctx, engineID, modelID)
-	}
 
 	now := g.clock.Now()
 	if until, cooling := g.activeCooldown(bucket, now); cooling {
@@ -505,6 +533,19 @@ func (g *CompositeGuard) CheckBeforeTurn(ctx context.Context, engineID, modelID 
 			Reason:       reason,
 			ResetAt:      &u,
 		}, fmt.Errorf("%w: %w: %s", ErrQuotaExhausted, ErrRateLimitCooldown, reason)
+	}
+
+	if bcfg.Mode == "command" {
+		target := g.commandGuard()
+		if target == nil {
+			err := fmt.Errorf("%w: missing command quota guard for command bucket %q", ErrQuotaProbeFailed, bucket)
+			return Status{Allowed: false, Bucket: bucket, Reason: err.Error()}, err
+		}
+		delegateModelID := modelID
+		if _, isCmdGuard := target.(*CommandQuotaGuard); isCmdGuard && strings.TrimSpace(spec.QuotaBucket) != "" && spec.QuotaBucket == bucket {
+			delegateModelID = ""
+		}
+		return target.CheckBeforeTurn(ctx, engineID, delegateModelID)
 	}
 
 	w, err := g.loadBucketWindows(ctx, bucket, bcfg, now)
@@ -541,13 +582,19 @@ func (g *CompositeGuard) RecordDetailedUsage(ctx context.Context, bucket string,
 }
 
 // RecordUsage records aggregate token and USD usage, delegating to RecordDetailedUsage for
-// buckets configured in cfg.Buckets (non-command) and to defaultGuard otherwise.
+// non-command buckets in cfg.Buckets, to cmdGuard for command buckets, and to defaultGuard otherwise.
 func (g *CompositeGuard) RecordUsage(bucket string, tokens int64, costUSD float64) {
 	b := strings.TrimSpace(bucket)
 	if b == "" || g.isUnlimited(b) {
 		return
 	}
-	if bcfg, ok := g.cfg.Buckets[b]; ok && bcfg.Mode != "command" {
+	if bcfg, ok := g.cfg.Buckets[b]; ok {
+		if bcfg.Mode == "command" {
+			if target := g.commandGuard(); target != nil {
+				target.RecordUsage(b, tokens, costUSD)
+			}
+			return
+		}
 		cleanTokens := max(int64(0), tokens)
 		cleanCost := sanitizePositiveFloat(costUSD)
 		if cleanTokens == 0 && cleanCost == 0 {
@@ -574,14 +621,15 @@ func (g *CompositeGuard) Record429(bucket string) {
 }
 
 // Record429WithTTL trips the cooldown breaker for bucket using ttl (defaulting to
-// CircuitBreaker429S when ttl <= 0). Configured non-command buckets use composite
-// cooldowns; other buckets delegate to defaultGuard.
+// CircuitBreaker429S when ttl <= 0). Configured buckets use composite cooldowns
+// (checked before budget evaluation and command-mode delegation); unconfigured
+// buckets delegate to defaultGuard.
 func (g *CompositeGuard) Record429WithTTL(bucket string, ttl time.Duration) {
 	b := strings.TrimSpace(bucket)
 	if b == "" || g.isUnlimited(b) {
 		return
 	}
-	if bcfg, ok := g.cfg.Buckets[b]; ok && bcfg.Mode != "command" {
+	if _, ok := g.cfg.Buckets[b]; ok {
 		if ttl <= 0 {
 			ttl = time.Duration(g.cfg.CircuitBreaker429S) * time.Second
 		}
@@ -690,6 +738,13 @@ func (g *CompositeGuard) BucketTelemetrySnapshot(ctx context.Context) []BucketTe
 			defaultByBucket[st.Bucket] = st
 		}
 	}
+	cmdByBucket := defaultByBucket
+	if g.cmdGuard != nil && g.cmdGuard != g.defaultGuard {
+		cmdByBucket = make(map[string]Status)
+		for _, st := range g.cmdGuard.Snapshot() {
+			cmdByBucket[st.Bucket] = st
+		}
+	}
 
 	defaultMode := g.cfg.Mode
 	if strings.TrimSpace(defaultMode) == "" {
@@ -728,13 +783,20 @@ func (g *CompositeGuard) BucketTelemetrySnapshot(ctx context.Context) []BucketTe
 			continue
 		}
 		if mode == "command" {
-			st, ok := defaultByBucket[bucket]
+			st, ok := cmdByBucket[bucket]
 			if !ok {
 				st = Status{
 					Allowed:        true,
 					Bucket:         bucket,
 					RemainingRatio: 1.0,
 				}
+			}
+			if until, cooling := g.activeCooldown(bucket, now); cooling {
+				u := until.UTC()
+				st.Allowed = false
+				st.QuotaWarning = true
+				st.ResetAt = &u
+				st.Reason = fmt.Sprintf("bucket %s in 429 cooldown until %s", bucket, u.Format(time.RFC3339))
 			}
 			nowHour := floorHourUnix(now)
 			rolling, rerr := g.queryWindow(ctx, bucket, nowHour-23*3600, nowHour+3600)
@@ -832,9 +894,15 @@ func (g *CompositeGuard) BucketTelemetrySnapshot(ctx context.Context) []BucketTe
 	return out
 }
 
-// InvalidateCache forwards cache invalidation to defaultGuard when it implements CacheInvalidator.
+// InvalidateCache forwards cache invalidation to defaultGuard and cmdGuard when they
+// implement CacheInvalidator.
 func (g *CompositeGuard) InvalidateCache() {
 	if inv, ok := g.defaultGuard.(CacheInvalidator); ok {
 		inv.InvalidateCache()
+	}
+	if g.cmdGuard != nil && g.cmdGuard != g.defaultGuard {
+		if inv, ok := g.cmdGuard.(CacheInvalidator); ok {
+			inv.InvalidateCache()
+		}
 	}
 }
