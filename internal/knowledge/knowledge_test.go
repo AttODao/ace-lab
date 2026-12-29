@@ -4295,3 +4295,165 @@ func TestProseSecretAndBestEffortSkillStaging(t *testing.T) {
 		t.Fatalf("stale skills mount dir must be removed on fatal error, stat err=%v", serr)
 	}
 }
+
+func TestOwnerProfileFileThreeTierPrecedence(t *testing.T) {
+	// Tier 0 OWNER_PROFILE.md precedence:
+	//   1. <knowledgeDir>/OWNER_PROFILE.md -> Source "knowledge_dir"
+	//   2. LoadOptions.OwnerProfileFile    -> Source "plugin"
+	//   3. <configDir>/OWNER_PROFILE.md    -> Source "config_dir"
+	writeOwner := func(t *testing.T, dir, body string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		path := filepath.Join(dir, "OWNER_PROFILE.md")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writePluginOwner := func(t *testing.T, body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "plugin-OWNER_PROFILE.md")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("write plugin owner profile %s: %v", path, err)
+		}
+		return path
+	}
+
+	knowBody := "# Owner\nKnowledge-dir owner profile.\n"
+	pluginBody := "# Owner\nPlugin owner profile.\n"
+	cfgBody := "# Owner\nConfig-dir owner profile.\n"
+
+	cases := []struct {
+		name       string
+		knowOwner  string
+		pluginBody string
+		pluginGone bool
+		cfgOwner   string
+		wantBody   string
+		wantSource string
+	}{
+		{
+			name:       "knowledge_dir_beats_plugin_and_config_dir",
+			knowOwner:  knowBody,
+			pluginBody: pluginBody,
+			cfgOwner:   cfgBody,
+			wantBody:   knowBody,
+			wantSource: "knowledge_dir",
+		},
+		{
+			name:       "plugin_beats_config_dir_without_knowledge_dir_profile",
+			pluginBody: pluginBody,
+			cfgOwner:   cfgBody,
+			wantBody:   pluginBody,
+			wantSource: "plugin",
+		},
+		{
+			name:       "config_dir_used_when_plugin_file_missing",
+			pluginBody: pluginBody,
+			pluginGone: true,
+			cfgOwner:   cfgBody,
+			wantBody:   cfgBody,
+			wantSource: "config_dir",
+		},
+		{
+			name:       "config_dir_used_without_plugin_option",
+			cfgOwner:   cfgBody,
+			wantBody:   cfgBody,
+			wantSource: "config_dir",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			knowDir := t.TempDir()
+			cfgDir := t.TempDir()
+			if tc.knowOwner != "" {
+				writeOwner(t, knowDir, tc.knowOwner)
+			}
+			if tc.cfgOwner != "" {
+				writeOwner(t, cfgDir, tc.cfgOwner)
+			}
+			var loadOpts []knowledge.LoadOptions
+			switch {
+			case tc.pluginGone:
+				loadOpts = []knowledge.LoadOptions{{OwnerProfileFile: filepath.Join(t.TempDir(), "missing-OWNER_PROFILE.md")}}
+			case tc.pluginBody != "":
+				loadOpts = []knowledge.LoadOptions{{OwnerProfileFile: writePluginOwner(t, tc.pluginBody)}}
+			}
+
+			// 1. loadOwnerProfile resolution surfaced through LoadSessionKnowledge and the
+			//    assembled prompt context.
+			loaded, err := knowledge.LoadSessionKnowledge(knowDir, cfgDir, "", loadOpts...)
+			if err != nil {
+				t.Fatalf("LoadSessionKnowledge: %v", err)
+			}
+			wantTrimmed := strings.TrimSpace(tc.wantBody)
+			if loaded.OwnerProfile != wantTrimmed {
+				t.Fatalf("OwnerProfile = %q, want %q", loaded.OwnerProfile, wantTrimmed)
+			}
+			prefix := knowledge.BuildKnowledgeStaticPrefix("", loaded, false)
+			if !strings.Contains(prefix, "## Owner Profile\n"+wantTrimmed) {
+				t.Fatalf("prompt context missing winning owner profile %q: %q", wantTrimmed, prefix)
+			}
+			for _, loser := range []string{knowBody, pluginBody, cfgBody} {
+				loserTrimmed := strings.TrimSpace(loser)
+				if loserTrimmed == wantTrimmed {
+					continue
+				}
+				if strings.Contains(prefix, loserTrimmed) {
+					t.Fatalf("prompt context leaked losing owner profile %q: %q", loserTrimmed, prefix)
+				}
+			}
+
+			// 2. ReadKnowledgeInventory reports the same winner with the exact Source,
+			//    Exists, and untrimmed Content.
+			inv, err := knowledge.ReadKnowledgeInventory(knowDir, cfgDir, "", knowledge.LinterOptions{}, loadOpts...)
+			if err != nil {
+				t.Fatalf("ReadKnowledgeInventory: %v", err)
+			}
+			if !inv.OwnerProfile.Exists || inv.OwnerProfile.Source != tc.wantSource ||
+				inv.OwnerProfile.Content != tc.wantBody || inv.OwnerProfile.EstimatedTokens != knowledge.EstimateTokens(tc.wantBody) {
+				t.Fatalf("inventory owner profile = %+v, want source=%q content=%q", inv.OwnerProfile, tc.wantSource, tc.wantBody)
+			}
+		})
+	}
+
+	// 3. copyConfigFallbacksForStaging: staged lint validation stages the plugin
+	//    OwnerProfileFile when knowledgeDir lacks OWNER_PROFILE.md, prefers it over the
+	//    config-dir fallback, and never stages it when knowledgeDir already has one.
+	lintOpts := knowledge.LinterOptions{StaleTerms: []string{"StalePluginTerm"}}
+	pluginStaleBody := "# Owner\nPrompt mentions StalePluginTerm.\n"
+	ruleBody := "# Rule\nAlways verify before claiming done.\n"
+	stalePluginPath := writePluginOwner(t, pluginStaleBody)
+
+	// 3a. knowledgeDir has no OWNER_PROFILE.md, plugin profile trips a stale term, and the
+	//     config-dir fallback is clean: the staged lint must fail on the plugin profile.
+	stagedKnow := t.TempDir()
+	stagedCfg := t.TempDir()
+	writeOwner(t, stagedCfg, cfgBody)
+	if err := knowledge.WriteRule(stagedKnow, stagedCfg, "staged-plugin", ruleBody, lintOpts,
+		knowledge.LoadOptions{OwnerProfileFile: stalePluginPath}); !errors.Is(err, knowledge.ErrStaleTermFound) {
+		t.Fatalf("WriteRule(stale plugin owner profile) = %v, want ErrStaleTermFound", err)
+	}
+	if _, serr := os.Stat(filepath.Join(stagedKnow, "rules", "staged-plugin.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("failed staged lint must not commit the rule, stat err=%v", serr)
+	}
+
+	// 3b. Same dirs without the plugin option: only the clean config-dir fallback is staged,
+	//     so the write succeeds and no profile copy leaks into knowledgeDir.
+	if err := knowledge.WriteRule(stagedKnow, stagedCfg, "staged-config", ruleBody, lintOpts); err != nil {
+		t.Fatalf("WriteRule(config-dir fallback only): %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(stagedKnow, "OWNER_PROFILE.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("staged config-dir fallback must not leak into knowledgeDir, stat err=%v", serr)
+	}
+
+	// 3c. A knowledge-dir OWNER_PROFILE.md outranks the stale plugin profile during staging.
+	knowWithOwner := t.TempDir()
+	writeOwner(t, knowWithOwner, knowBody)
+	if err := knowledge.WriteRule(knowWithOwner, stagedCfg, "staged-knowledge", ruleBody, lintOpts,
+		knowledge.LoadOptions{OwnerProfileFile: stalePluginPath}); err != nil {
+		t.Fatalf("WriteRule(knowledge-dir owner profile outranks plugin): %v", err)
+	}
+}
