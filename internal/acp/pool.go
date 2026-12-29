@@ -9,12 +9,27 @@ import (
 	"sync"
 	"time"
 
-	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/notify"
 )
 
 type driverHealthChecker interface {
 	Alive() bool
+}
+
+type inProcessHTTPDriver interface {
+	IsInProcessHTTP() bool
+}
+
+func isInProcessHTTP(d EngineDriver, cfg SessionConfig) bool {
+	if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind {
+		return true
+	}
+	if d != nil {
+		if h, ok := d.(inProcessHTTPDriver); ok && h.IsInProcessHTTP() {
+			return true
+		}
+	}
+	return false
 }
 
 func isDriverAlive(d EngineDriver) bool {
@@ -34,7 +49,7 @@ func (m *WorkerManager) ActiveWarmWorkers() int {
 	seen := make(map[EngineDriver]struct{}, len(m.sessions))
 	for _, ms := range m.sessions {
 		ms.mu.Lock()
-		if isDriverAlive(ms.driver) {
+		if isDriverAlive(ms.driver) && !isInProcessHTTP(ms.driver, ms.cfg) {
 			seen[ms.driver] = struct{}{}
 		}
 		ms.mu.Unlock()
@@ -97,6 +112,7 @@ func (m *WorkerManager) handleDriverExit(drv EngineDriver) {
 	}
 	var detached []detachedSession
 	stillReferencedRunning := false
+	anyNonHTTP := false
 	m.mu.Lock()
 	for _, ms := range m.sessions {
 		if ms == nil {
@@ -104,6 +120,9 @@ func (m *WorkerManager) handleDriverExit(drv EngineDriver) {
 		}
 		ms.mu.Lock()
 		if ms.driver == drv {
+			if !isInProcessHTTP(drv, ms.cfg) {
+				anyNonHTTP = true
+			}
 			if !ms.running {
 				detached = append(detached, detachedSession{
 					runtimeDir:   ms.cfg.RuntimeDir,
@@ -130,7 +149,7 @@ func (m *WorkerManager) handleDriverExit(drv EngineDriver) {
 	if len(detached) > 0 {
 		m.cleanupDetached(context.Background(), detached)
 	}
-	if len(detached) > 0 || stillReferencedRunning {
+	if (len(detached) > 0 || stillReferencedRunning) && anyNonHTTP {
 		m.publishWorkersUpdated()
 	}
 }
@@ -158,8 +177,9 @@ func (m *WorkerManager) collectDriverSlotsLocked(excludeID string) map[EngineDri
 		ms.mu.Lock()
 		d := ms.driver
 		running := ms.running
+		httpDriver := isInProcessHTTP(d, ms.cfg)
 		ms.mu.Unlock()
-		if d == nil {
+		if d == nil || httpDriver {
 			continue
 		}
 		slot, ok := slots[d]
@@ -278,15 +298,6 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func (m *WorkerManager) toolNamesForProfile(prof config.ModelBehaviorProfile) []string {
-	defs := m.toolLister(prof)
-	names := make([]string, len(defs))
-	for i, d := range defs {
-		names[i] = d.Name
-	}
-	return names
-}
-
 func (m *WorkerManager) driverFactoryFor(kind string) (DriverFactory, error) {
 	k := strings.TrimSpace(kind)
 	if k == "" {
@@ -388,6 +399,14 @@ func (m *WorkerManager) ReapIdle() int {
 		m.syncDriverRefsLocked(slot.d)
 		toClose = append(toClose, slot.d)
 	}
+	m.ephemeralSessions.Range(func(k, _ any) bool {
+		if sid, ok := k.(string); ok {
+			if _, exists := m.sessions[sid]; !exists {
+				m.ephemeralSessions.Delete(sid)
+			}
+		}
+		return true
+	})
 	m.mu.Unlock()
 
 	for _, d := range toClose {
@@ -436,6 +455,8 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	existingHash := ms.frozenPrefixSHA256
 	baselineEffort := strings.TrimSpace(ms.baselineEffort)
 	ms.mu.Unlock()
+
+	isHTTP := strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind
 
 	if existing != nil && !forceNew {
 		if isDriverAlive(existing) {
@@ -486,7 +507,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			existing.Close()
 		}
 		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID)
-		m.publishWorkersUpdated()
+		if !isInProcessHTTP(existing, cfg) {
+			m.publishWorkersUpdated()
+		}
 		if cerr != nil {
 			return nil, "", "", false, cerr
 		}
@@ -507,7 +530,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 
 		if shouldClose {
 			existing.Close()
-			m.publishWorkersUpdated()
+			if !isInProcessHTTP(existing, cfg) {
+				m.publishWorkersUpdated()
+			}
 		} else if serr := existing.CancelSession(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 			if m.bus != nil {
 				m.bus.PublishEphemeral(notify.Event{
@@ -523,13 +548,12 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		}
 	}
 
-	m.evictLRUIfNeeded(cfg.SessionID)
+	if !isHTTP {
+		m.evictLRUIfNeeded(cfg.SessionID)
+	}
 
 	servers := m.buildCanonicalMCPServers(cfg)
-	var toolNames []string
-	if !cfg.DisableAllTools {
-		toolNames = m.toolNamesForProfile(cfg.Profile)
-	}
+	toolNames := m.toolNamesForConfig(cfg)
 	prefixSHA, err := ComputeFrozenPrefixSHA256(cfg.StaticPrefix, servers, toolNames)
 	if err != nil {
 		return nil, "", "", false, err
@@ -709,10 +733,12 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	if us, ok := drv.(UnattendedSetter); ok {
 		us.SetUnattended(liveUnattended)
 	}
-	m.evictLRUWithReserve(cfg.SessionID, 0)
-	m.publishWorkersUpdated()
+	if !isHTTP && !isInProcessHTTP(drv, cfg) {
+		m.evictLRUWithReserve(cfg.SessionID, 0)
+		m.publishWorkersUpdated()
+	}
 
-	if m.store != nil {
+	if m.store != nil && !cfg.Ephemeral {
 		m.mu.Lock()
 		sameSession := m.sessions[cfg.SessionID] == ms
 		m.mu.Unlock()
@@ -754,7 +780,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			if shouldClose {
 				drv.Close()
 			}
-			if detached {
+			if detached && !isHTTP && !isInProcessHTTP(drv, cfg) {
 				m.publishWorkersUpdated()
 			}
 			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)

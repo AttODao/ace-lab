@@ -27,6 +27,9 @@ import (
 	"github.com/AttODao/ace-lab/internal/quota"
 )
 
+// OpenAIHTTPDriverKind is the built-in in-process OpenAI-compatible HTTP engine driver kind.
+const OpenAIHTTPDriverKind = "openai_http"
+
 // SessionConfig defines the static and runtime parameters for an ACP-managed session.
 type SessionConfig struct {
 	SessionID       string
@@ -54,6 +57,11 @@ type SessionConfig struct {
 	AgentLanguage   string // "" | "default" | "en" | "ja"
 	UnattendedMode  bool
 	DisableAllTools bool
+	Ephemeral       bool
+	Visibility      *mcp.ToolVisibilityContext
+	SubprocessDepth int
+	MaxToolSteps    int
+	MaxCostUSD      float64
 	PolicyContext   policy.SessionContext
 	KnowledgeRules  []knowledge.RuleDoc
 	ExtraEnv        []EnvPair
@@ -62,15 +70,17 @@ type SessionConfig struct {
 
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
 type TurnRequest struct {
-	SessionID      string
-	TurnSeq        int
-	UserPrompt     string
-	Images         []PromptContentBlock
-	StateDeltas    []string
-	TouchedPaths   []string
-	ReanchorVars   map[string]string
-	History        []TurnRecord
-	EffortOverride string
+	SessionID            string
+	TurnSeq              int
+	UserPrompt           string
+	Images               []PromptContentBlock
+	StateDeltas          []string
+	TouchedPaths         []string
+	ReanchorVars         map[string]string
+	History              []TurnRecord
+	EffortOverride       string
+	MaxToolStepsOverride int
+	MaxCostUSDOverride   float64
 }
 
 // TurnResult captures the outcome of a completed turn.
@@ -113,6 +123,7 @@ type managedSession struct {
 	acceptingSteer      bool
 	turnSeq             int
 	attemptSteers       []string
+	ephemeralSteerQueue []string
 	regGen              uint64
 	loadingSession      bool
 	reviewerPinDrv      EngineDriver
@@ -277,11 +288,54 @@ func WithDriverFactory(kind string, fn DriverFactory) ManagerOption {
 	}
 }
 
+// InProcessToolCaller dispatches an authenticated built-in MCP tool call in-process.
+type InProcessToolCaller func(ctx context.Context, sessionID, token, toolName string, rawArgs json.RawMessage) (mcp.CallToolResult, error)
+
+// ToolVisibilityLister returns tool definitions visible for the given ToolVisibilityContext.
+type ToolVisibilityLister func(vctx mcp.ToolVisibilityContext) []mcp.ToolDefinition
+
+// PlanRecorder marks that a <plan> has been emitted for sessionID during the current turn.
+type PlanRecorder func(sessionID string) bool
+
 // WithToolLister overrides the tool definition lister used for frozen prefix hashing and PreToolUse policy.
 func WithToolLister(fn func(config.ModelBehaviorProfile) []mcp.ToolDefinition) ManagerOption {
 	return func(m *WorkerManager) {
 		if fn != nil {
 			m.toolLister = fn
+		}
+	}
+}
+
+// WithInProcessToolCaller wires an in-process MCP tool caller (e.g. mcpSrv.CallToolInProcess).
+func WithInProcessToolCaller(fn InProcessToolCaller) ManagerOption {
+	return func(m *WorkerManager) { m.inProcessToolCaller = fn }
+}
+
+// WithToolVisibilityLister overrides context-aware tool listing when SessionConfig.Visibility is set.
+func WithToolVisibilityLister(fn ToolVisibilityLister) ManagerOption {
+	return func(m *WorkerManager) { m.toolVisibilityLister = fn }
+}
+
+// WithPlanRecorder registers a callback invoked when an in-process driver observes a <plan> block.
+func WithPlanRecorder(fn PlanRecorder) ManagerOption {
+	return func(m *WorkerManager) { m.planRecorder = fn }
+}
+
+// WithMaxConcurrentSubprocesses configures the global subprocess concurrency cap.
+// Values <= 0 fall back to max(maxWarm+2, 5).
+func WithMaxConcurrentSubprocesses(n int) ManagerOption {
+	return func(m *WorkerManager) {
+		if n > 0 {
+			m.maxConcurrentSubprocesses = n
+		}
+	}
+}
+
+// WithOpenAIHTTPClient configures the HTTP client used by the openai_http in-process driver.
+func WithOpenAIHTTPClient(client *http.Client) ManagerOption {
+	return func(m *WorkerManager) {
+		if client != nil {
+			m.openAIHTTPClient = client
 		}
 	}
 }
@@ -328,36 +382,43 @@ func WithManagerLimits(maxWarm int, idleTTL, activityTimeout, cancelGrace, sigte
 // WorkerManager owns warm engine drivers, enforces LRU eviction and idle_ttl reaping,
 // isolates quota checks, handles mid-turn steer vs queue fallback, and runs 1-retry recovery.
 type WorkerManager struct {
-	store             *db.Store
-	blobs             *blobs.Store
-	bus               *notify.EventBus
-	quota             quota.Guard
-	quotaWait         config.QuotaConfig
-	quotaWaitCallback func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)
-	quotaWaitSleep    func(ctx context.Context, d time.Duration) error
-	middleware        *MiddlewareChain
-	clock             config.Clock
-	toolLister        func(config.ModelBehaviorProfile) []mcp.ToolDefinition
-	driverFactories   map[string]DriverFactory
-	maxWarm           int
-	idleTTL           time.Duration
-	activityTimeout   time.Duration
-	cancelGrace       time.Duration
-	sigtermGrace      time.Duration
-	onReap            func(reaped int)
-	onReaperArmed     func()
-	skillHitHook      SkillHitHook
-	knowledgeDir      string
-	vendorSkillsDir   string
+	store                     *db.Store
+	blobs                     *blobs.Store
+	bus                       *notify.EventBus
+	quota                     quota.Guard
+	quotaWait                 config.QuotaConfig
+	quotaWaitCallback         func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)
+	quotaWaitSleep            func(ctx context.Context, d time.Duration) error
+	middleware                *MiddlewareChain
+	clock                     config.Clock
+	toolLister                func(config.ModelBehaviorProfile) []mcp.ToolDefinition
+	inProcessToolCaller       InProcessToolCaller
+	toolVisibilityLister      ToolVisibilityLister
+	planRecorder              PlanRecorder
+	maxConcurrentSubprocesses int
+	openAIHTTPClient          *http.Client
+	subprocSem                *subprocessSemaphore
+	driverFactories           map[string]DriverFactory
+	maxWarm                   int
+	idleTTL                   time.Duration
+	activityTimeout           time.Duration
+	cancelGrace               time.Duration
+	sigtermGrace              time.Duration
+	onReap                    func(reaped int)
+	onReaperArmed             func()
+	skillHitHook              SkillHitHook
+	knowledgeDir              string
+	vendorSkillsDir           string
 
-	mu           sync.Mutex
-	shuttingDown bool
-	sessions     map[string]*managedSession
-	driverPins   map[EngineDriver]int
-	driverRefs   map[EngineDriver]int
-	nextRegGen   uint64
-	forkCount    atomic.Int64
-	newCount     atomic.Int64
+	mu                sync.Mutex
+	shuttingDown      bool
+	sessions          map[string]*managedSession
+	ephemeralSessions sync.Map
+	driverPins        map[EngineDriver]int
+	driverRefs        map[EngineDriver]int
+	nextRegGen        uint64
+	forkCount         atomic.Int64
+	newCount          atomic.Int64
 }
 
 // NewWorkerManager constructs a WorkerManager.
@@ -374,6 +435,7 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		sessions:        make(map[string]*managedSession),
 		driverPins:      make(map[EngineDriver]int),
 		driverRefs:      make(map[EngineDriver]int),
+		subprocSem:      &subprocessSemaphore{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -423,8 +485,265 @@ func (m *WorkerManager) SetMaxWarmWorkers(n int) {
 	}
 	m.mu.Lock()
 	m.maxWarm = n
+	sem := m.subprocSem
+	capVal := m.subprocessCapLocked()
 	m.mu.Unlock()
+	if sem != nil {
+		sem.mu.Lock()
+		sem.wakeEligibleLocked(capVal)
+		sem.mu.Unlock()
+	}
 	m.evictLRUWithReserve("", 0)
+}
+
+type subprocWaiter struct {
+	depth   int
+	ch      chan struct{}
+	granted bool
+}
+
+type subprocessSemaphore struct {
+	mu      sync.Mutex
+	inUse   int
+	waiters []*subprocWaiter
+}
+
+func subprocReservedSlots(capVal int) int {
+	if capVal < 2 {
+		return 0
+	}
+	r := capVal / 2
+	if r > 2 {
+		r = 2
+	}
+	return r
+}
+
+func subprocEligible(inUse, depth, capVal int) bool {
+	if capVal <= 0 {
+		return false
+	}
+	reserved := subprocReservedSlots(capVal)
+	if depth >= 1 {
+		return inUse < capVal
+	}
+	return inUse < capVal-reserved
+}
+
+func (s *subprocessSemaphore) grantWaiterLocked(idx int) {
+	w := s.waiters[idx]
+	copy(s.waiters[idx:], s.waiters[idx+1:])
+	s.waiters[len(s.waiters)-1] = nil
+	s.waiters = s.waiters[:len(s.waiters)-1]
+	w.granted = true
+	s.inUse++
+	w.ch <- struct{}{}
+}
+
+func (s *subprocessSemaphore) removeWaiterLocked(target *subprocWaiter) {
+	for i, w := range s.waiters {
+		if w == target {
+			copy(s.waiters[i:], s.waiters[i+1:])
+			s.waiters[len(s.waiters)-1] = nil
+			s.waiters = s.waiters[:len(s.waiters)-1]
+			return
+		}
+	}
+}
+
+func (s *subprocessSemaphore) wakeOneLocked(capVal int) bool {
+	if len(s.waiters) == 0 || s.inUse >= capVal {
+		return false
+	}
+	reserved := subprocReservedSlots(capVal)
+	topLimit := capVal - reserved
+	if s.inUse >= topLimit {
+		for i, w := range s.waiters {
+			if w.depth >= 1 {
+				s.grantWaiterLocked(i)
+				return true
+			}
+		}
+		return false
+	}
+	s.grantWaiterLocked(0)
+	return true
+}
+
+func (s *subprocessSemaphore) wakeEligibleLocked(capVal int) {
+	for s.wakeOneLocked(capVal) {
+	}
+}
+
+func (s *subprocessSemaphore) releaseLocked(capVal int) {
+	if s.inUse > 0 {
+		s.inUse--
+	}
+	s.wakeEligibleLocked(capVal)
+}
+
+func (m *WorkerManager) subprocessCapLocked() int {
+	if m.maxConcurrentSubprocesses > 0 {
+		return m.maxConcurrentSubprocesses
+	}
+	c := m.maxWarm + 2
+	if c < 5 {
+		c = 5
+	}
+	return c
+}
+
+func (m *WorkerManager) subprocessSemAndCap() (*subprocessSemaphore, int) {
+	m.mu.Lock()
+	if m.subprocSem == nil {
+		m.subprocSem = &subprocessSemaphore{}
+	}
+	sem := m.subprocSem
+	capVal := m.subprocessCapLocked()
+	m.mu.Unlock()
+	return sem, capVal
+}
+
+func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) (release func(), err error) {
+	if m == nil {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sem, capVal := m.subprocessSemAndCap()
+	makeRelease := func() func() {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				_, relCap := m.subprocessSemAndCap()
+				sem.mu.Lock()
+				sem.releaseLocked(relCap)
+				sem.mu.Unlock()
+			})
+		}
+	}
+
+	sem.mu.Lock()
+	sem.wakeEligibleLocked(capVal)
+	if subprocEligible(sem.inUse, depth, capVal) {
+		sem.inUse++
+		sem.mu.Unlock()
+		return makeRelease(), nil
+	}
+	w := &subprocWaiter{
+		depth: depth,
+		ch:    make(chan struct{}, 1),
+	}
+	sem.waiters = append(sem.waiters, w)
+	sem.mu.Unlock()
+
+	select {
+	case <-w.ch:
+		if err := ctx.Err(); err != nil {
+			_, relCap := m.subprocessSemAndCap()
+			sem.mu.Lock()
+			sem.releaseLocked(relCap)
+			sem.mu.Unlock()
+			return nil, err
+		}
+		return makeRelease(), nil
+	case <-ctx.Done():
+		_, relCap := m.subprocessSemAndCap()
+		sem.mu.Lock()
+		if w.granted {
+			sem.releaseLocked(relCap)
+			sem.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		sem.removeWaiterLocked(w)
+		sem.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+// PinSessionDriver pins sessionID's active warm driver so LRU eviction and idle reaping
+// cannot close it while the returned idempotent unpin function has not been called.
+func (m *WorkerManager) PinSessionDriver(sessionID string) (unpin func(), ok bool) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	ms, exists := m.sessions[sessionID]
+	if !exists || ms == nil {
+		m.mu.Unlock()
+		return nil, false
+	}
+	ms.mu.Lock()
+	drv := ms.driver
+	cfg := ms.cfg
+	ms.mu.Unlock()
+	if drv == nil {
+		m.mu.Unlock()
+		return nil, false
+	}
+	if m.driverPins == nil {
+		m.driverPins = make(map[EngineDriver]int)
+	}
+	m.driverPins[drv]++
+	m.syncDriverRefsLocked(drv)
+	m.mu.Unlock()
+
+	var once sync.Once
+	unpin = func() {
+		once.Do(func() {
+			var closeDrv bool
+			m.mu.Lock()
+			if n := m.driverPins[drv] - 1; n <= 0 {
+				delete(m.driverPins, drv)
+			} else {
+				m.driverPins[drv] = n
+			}
+			refs, anyRunning := m.syncDriverRefsLocked(drv)
+			if refs == 0 && !anyRunning {
+				closeDrv = true
+			}
+			m.mu.Unlock()
+			if closeDrv {
+				drv.Close()
+				if !isInProcessHTTP(drv, cfg) {
+					m.publishWorkersUpdated()
+				}
+			}
+		})
+	}
+	return unpin, true
+}
+
+func (m *WorkerManager) toolDefsForConfig(cfg SessionConfig) []mcp.ToolDefinition {
+	if cfg.DisableAllTools {
+		return nil
+	}
+	if cfg.Visibility != nil {
+		if m != nil && m.toolVisibilityLister != nil {
+			return m.toolVisibilityLister(*cfg.Visibility)
+		}
+		return mcp.DefaultRegistry().ListToolsForContext(*cfg.Visibility)
+	}
+	if m != nil && m.toolLister != nil {
+		return m.toolLister(cfg.Profile)
+	}
+	return mcp.ListTools(cfg.Profile)
+}
+
+func (m *WorkerManager) toolNamesForConfig(cfg SessionConfig) []string {
+	defs := m.toolDefsForConfig(cfg)
+	if len(defs) == 0 {
+		return nil
+	}
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Name
+	}
+	return names
 }
 
 // RegisterSession registers or updates static configuration for a managed session.
@@ -486,10 +805,21 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	m.mu.Unlock()
 
 	if mcpSrv != nil {
-		if err := mcpSrv.RegisterSession(cfg.SessionID, cfg.IPCToken, &mcp.SessionState{
-			Policy:  cfg.PolicyContext,
-			Profile: cfg.Profile,
-		}); err != nil {
+		st := &mcp.SessionState{
+			Policy:                cfg.PolicyContext,
+			Profile:               cfg.Profile,
+			EphemeralNoSessionRow: cfg.Ephemeral,
+		}
+		if cfg.Visibility != nil {
+			st.IsFlowWorker = cfg.Visibility.IsFlowWorker
+			st.IsSwarmWorker = cfg.Visibility.IsSwarmWorker
+			st.SwarmIsolationMode = cfg.Visibility.SwarmIsolationMode
+			st.Interactive = cfg.Visibility.Interactive
+			if cfg.Visibility.EphemeralNoSessionRow {
+				st.EphemeralNoSessionRow = true
+			}
+		}
+		if err := mcpSrv.RegisterSession(cfg.SessionID, cfg.IPCToken, st); err != nil {
 			m.mu.Lock()
 			if existed {
 				prev.mu.Lock()
@@ -504,6 +834,11 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 					prev.pendingDeltas = prevPendingDeltas
 					prev.baselineEffort = prevBaselineEffort
 					prev.regGen = prevRegGen
+					if prevCfg.Ephemeral {
+						m.ephemeralSessions.Store(cfg.SessionID, struct{}{})
+					} else {
+						m.ephemeralSessions.Delete(cfg.SessionID)
+					}
 				}
 				prev.mu.Unlock()
 			} else if cur, ok := m.sessions[cfg.SessionID]; ok && cur == registered {
@@ -512,6 +847,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 				cur.mu.Unlock()
 				if same {
 					delete(m.sessions, cfg.SessionID)
+					m.ephemeralSessions.Delete(cfg.SessionID)
 				}
 			}
 			m.mu.Unlock()
@@ -1099,6 +1435,10 @@ func (m *WorkerManager) recordPreToolUseDenial(ctx context.Context, sessionID, t
 	ms.steerMu.Unlock()
 
 	ms.mu.Lock()
+	if ms.cfg.Ephemeral {
+		ms.mu.Unlock()
+		return
+	}
 	curTurn := 0
 	if ms.activeTurn != nil && ms.activeTurn.turnSeq > 0 {
 		curTurn = ms.activeTurn.turnSeq
@@ -1180,7 +1520,7 @@ func (m *WorkerManager) recordPreToolUseDenial(ctx context.Context, sessionID, t
 }
 
 func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
-	if m == nil || m.store == nil || cfg == nil || strings.TrimSpace(cfg.ACPSessionRef) != "" {
+	if m == nil || m.store == nil || cfg == nil || cfg.Ephemeral || strings.TrimSpace(cfg.ACPSessionRef) != "" {
 		return
 	}
 	m.mu.Lock()
@@ -1238,6 +1578,10 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	cfg.SkillsAddDir = strings.TrimSpace(cfg.SkillsAddDir)
 	cfg.KnowledgeDir = strings.TrimSpace(cfg.KnowledgeDir)
 	cfg.VendorSkillsDir = strings.TrimSpace(cfg.VendorSkillsDir)
+	if cfg.Visibility != nil {
+		v := *cfg.Visibility
+		cfg.Visibility = &v
+	}
 	if cfg.SteerDir == "" && cfg.RuntimeDir != "" {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
 	}
@@ -1623,6 +1967,11 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 			existing.dirtyEditedPaths = make(map[string]struct{})
 		}
 		existing.mu.Unlock()
+		if cfg.Ephemeral {
+			m.ephemeralSessions.Store(cfg.SessionID, struct{}{})
+		} else {
+			m.ephemeralSessions.Delete(cfg.SessionID)
+		}
 		return existing
 	}
 	m.nextRegGen++
@@ -1640,6 +1989,11 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		dirtyEditedPaths:    make(map[string]struct{}),
 	}
 	m.sessions[cfg.SessionID] = ms
+	if cfg.Ephemeral {
+		m.ephemeralSessions.Store(cfg.SessionID, struct{}{})
+	} else {
+		m.ephemeralSessions.Delete(cfg.SessionID)
+	}
 	return ms
 }
 
@@ -1655,7 +2009,7 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 	cfg := ms.cfg
 	ms.mu.Unlock()
 
-	toolNames := m.toolNamesForProfile(cfg.Profile)
+	toolNames := m.toolNamesForConfig(cfg)
 	allowedNames := make(map[string]bool, len(toolNames))
 	for _, n := range toolNames {
 		allowedNames[strings.ToLower(strings.TrimSpace(n))] = true
@@ -1721,6 +2075,7 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 	}
 	ms.mu.Lock()
 	drv := ms.driver
+	cfg := ms.cfg
 	providerSID := ms.acpSessionID
 	running := ms.running
 	regGen := ms.regGen
@@ -1753,7 +2108,9 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 		m.mu.Unlock()
 		if closeDrv {
 			drv.Close()
-			m.publishWorkersUpdated()
+			if !isInProcessHTTP(drv, cfg) {
+				m.publishWorkersUpdated()
+			}
 		}
 	}()
 

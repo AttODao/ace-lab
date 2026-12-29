@@ -841,7 +841,15 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 }
 
 func (m *WorkerManager) publishStreamDelta(sessionID string, turnSeq int, payload StreamDeltaPayload) {
-	if m == nil || m.bus == nil {
+	if m == nil {
+		return
+	}
+	_, ephemeral := m.ephemeralSessions.Load(sessionID)
+	m.publishStreamDeltaChecked(sessionID, turnSeq, ephemeral, payload)
+}
+
+func (m *WorkerManager) publishStreamDeltaChecked(sessionID string, turnSeq int, ephemeral bool, payload StreamDeltaPayload) {
+	if m == nil || m.bus == nil || ephemeral {
 		return
 	}
 	b, err := json.Marshal(payload)
@@ -864,7 +872,7 @@ func (m *WorkerManager) beginTurnTrace(ms *managedSession, sessionID string, tur
 	ms.mu.Lock()
 	ms.activeTurn = newLiveTurnState(turnSeq, nowMS)
 	updateSeq := ms.activeTurn.updateSeq
-	m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
+	m.publishStreamDeltaChecked(sessionID, turnSeq, ms.cfg.Ephemeral, StreamDeltaPayload{
 		UpdateSeq: updateSeq,
 		DeltaKind: "turn_start",
 		Phase:     "starting",
@@ -882,7 +890,7 @@ func (m *WorkerManager) resetTurnTrace(ms *managedSession, sessionID string) {
 	}
 	turnSeq := ms.activeTurn.turnSeq
 	updateSeq := ms.activeTurn.reset(nowMS)
-	m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
+	m.publishStreamDeltaChecked(sessionID, turnSeq, ms.cfg.Ephemeral, StreamDeltaPayload{
 		UpdateSeq: updateSeq,
 		DeltaKind: "turn_reset",
 		Phase:     "starting",
@@ -1006,7 +1014,7 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 	if ms.activeTurn != nil && !ms.loadingSession {
 		turnSeq := ms.activeTurn.turnSeq
 		if delta, hasDelta := ms.activeTurn.applyUpdate(ev, nowMS); hasDelta {
-			m.publishStreamDelta(targetSID, turnSeq, delta)
+			m.publishStreamDeltaChecked(targetSID, turnSeq, ms.cfg.Ephemeral, delta)
 		}
 	}
 	ms.mu.Unlock()
@@ -1093,7 +1101,7 @@ func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, out
 		TSMS:       nowMS,
 	}
 	turnSeq := st.turnSeq
-	m.publishStreamDelta(sessionID, turnSeq, delta)
+	m.publishStreamDeltaChecked(sessionID, turnSeq, ms.cfg.Ephemeral, delta)
 	ms.mu.Unlock()
 }
 
@@ -1119,6 +1127,7 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 		return
 	}
 	turnSeq := st.turnSeq
+	ephemeral := ms.cfg.Ephemeral
 	for _, raw := range texts {
 		t := strings.TrimSpace(raw)
 		if t == "" {
@@ -1139,7 +1148,7 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 			TextOffset: off,
 		})
 		st.updateSeq++
-		m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
+		m.publishStreamDeltaChecked(sessionID, turnSeq, ephemeral, StreamDeltaPayload{
 			UpdateSeq:  st.updateSeq,
 			DeltaKind:  "steer_inject",
 			Phase:      st.phase,
