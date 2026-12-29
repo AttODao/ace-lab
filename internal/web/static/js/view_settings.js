@@ -89,7 +89,7 @@
   }
 
   function dispatchSettingsPatch(partialPatch) {
-    state.state.lastSettingsOp = { kind: 'patch', patch: partialPatch };
+    state.lastSettingsOp = { kind: 'patch', patch: partialPatch };
     const fn = typeof AceLab.dispatchSettingsPatch === 'function'
       ? AceLab.dispatchSettingsPatch
       : (typeof AceLab.patchSettings === 'function' ? AceLab.patchSettings : null);
