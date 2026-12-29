@@ -1457,7 +1457,7 @@ func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
 	vision := b.Vision
 	effort := strings.TrimSpace(b.DefaultEffort)
 	effBundle := s.effectiveBundle()
-	if cat, hasCat := effBundle.FindModelCatalogEntry(b.Engine, b.Model); hasCat {
+	if cat, hasCat := findReviewModelCatalogEntry(&effBundle, b.Engine, b.Model); hasCat {
 		if dn := strings.TrimSpace(cat.DisplayName); dn != "" {
 			displayName = dn
 		}
@@ -1476,6 +1476,144 @@ func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
 		Effort:            effort,
 		Vision:            vision,
 	}
+}
+
+type reviewModelCatalogProvider interface {
+	ResolvedReviewModelCatalog() []config.ModelCatalogEntry
+}
+
+func resolveReviewModelCatalog(bundle *config.Bundle) []config.ModelCatalogEntry {
+	if bundle == nil {
+		return nil
+	}
+	if p, ok := any(bundle).(reviewModelCatalogProvider); ok {
+		return p.ResolvedReviewModelCatalog()
+	}
+	entries := bundle.ResolvedModelCatalog()
+	baseCount := len(entries)
+	out := make([]config.ModelCatalogEntry, 0, baseCount+len(bundle.Routing.Roles)+len(bundle.Routing.OptionalProfiles))
+	type engModelKey struct {
+		engine string
+		model  string
+	}
+	indexByKey := make(map[engModelKey]int, baseCount)
+	for _, entry := range entries {
+		indexByKey[engModelKey{engine: entry.Engine, model: entry.Model}] = len(out)
+		out = append(out, entry)
+	}
+	appendRoleBinding := func(rb config.RoleBinding) {
+		if strings.TrimSpace(rb.Engine) == "" || strings.TrimSpace(rb.Model) == "" {
+			return
+		}
+		key := engModelKey{engine: rb.Engine, model: rb.Model}
+		if idx, exists := indexByKey[key]; exists {
+			if idx >= baseCount {
+				if eff := strings.TrimSpace(rb.DefaultEffort); eff != "" {
+					if out[idx].DefaultEffort == "" {
+						out[idx].DefaultEffort = eff
+					}
+					if !slices.Contains(out[idx].Efforts, eff) {
+						out[idx].Efforts = append(out[idx].Efforts, eff)
+					}
+				}
+				if (out[idx].Vision == nil || !*out[idx].Vision) && rb.Vision {
+					v := true
+					out[idx].Vision = &v
+				}
+			}
+			return
+		}
+		var visionPtr *bool
+		if rb.Vision {
+			v := true
+			visionPtr = &v
+		}
+		var efforts []string
+		eff := strings.TrimSpace(rb.DefaultEffort)
+		if eff != "" {
+			efforts = []string{eff}
+		}
+		indexByKey[key] = len(out)
+		out = append(out, config.ModelCatalogEntry{
+			Model:           rb.Model,
+			Engine:          rb.Engine,
+			BehaviorProfile: rb.BehaviorProfile,
+			Efforts:         efforts,
+			DefaultEffort:   eff,
+			Vision:          visionPtr,
+		})
+	}
+	for _, role := range []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast, config.RoleReviewer} {
+		if rb, ok := bundle.Routing.Roles[role]; ok {
+			appendRoleBinding(rb)
+		}
+	}
+	optKeys := make([]string, 0, len(bundle.Routing.OptionalProfiles))
+	for k := range bundle.Routing.OptionalProfiles {
+		optKeys = append(optKeys, k)
+	}
+	slices.Sort(optKeys)
+	for _, k := range optKeys {
+		appendRoleBinding(bundle.Routing.OptionalProfiles[k])
+	}
+	return out
+}
+
+func findReviewModelCatalogEntry(bundle *config.Bundle, engineID, modelID string) (config.ModelCatalogEntry, bool) {
+	if bundle == nil || modelID == "" {
+		return config.ModelCatalogEntry{}, false
+	}
+	for _, entry := range resolveReviewModelCatalog(bundle) {
+		if entry.Model != modelID {
+			continue
+		}
+		if engineID == "" || entry.Engine == engineID {
+			return entry, true
+		}
+	}
+	return config.ModelCatalogEntry{}, false
+}
+
+func (s *Server) buildReviewAvailableModelViews(bundle *config.Bundle) []modelCatalogItemView {
+	if bundle == nil {
+		return []modelCatalogItemView{}
+	}
+	entries := resolveReviewModelCatalog(bundle)
+	out := make([]modelCatalogItemView, 0, len(entries))
+	for _, entry := range entries {
+		displayName := strings.TrimSpace(entry.DisplayName)
+		if displayName == "" {
+			displayName = entry.Model
+		}
+		efforts := entry.Efforts
+		if efforts == nil {
+			efforts = []string{}
+		}
+		vision := entry.Vision != nil && *entry.Vision
+		supportsSteer := bundle.Engines.Engines[entry.Engine].SupportsMidTurnSteer
+		readOnly := false
+		if entry.BehaviorProfile != "" {
+			if prof, ok := bundle.Profiles[entry.BehaviorProfile]; ok {
+				readOnly = prof.EditStrategy.Mode == "read_only"
+			} else if effProf := s.EffectiveProfile(entry.BehaviorProfile, entry.Engine, entry.Model); effProf.EditStrategy.Mode == "read_only" {
+				readOnly = true
+			}
+		} else if effProf := s.EffectiveProfile("", entry.Engine, entry.Model); effProf.EditStrategy.Mode == "read_only" {
+			readOnly = true
+		}
+		out = append(out, modelCatalogItemView{
+			ModelID:              entry.Model,
+			DisplayName:          displayName,
+			EngineID:             entry.Engine,
+			BehaviorProfileID:    entry.BehaviorProfile,
+			Efforts:              efforts,
+			DefaultEffort:        entry.DefaultEffort,
+			SupportsMidTurnSteer: supportsSteer,
+			Vision:               vision,
+			ReadOnly:             readOnly,
+		})
+	}
+	return out
 }
 
 func (s *Server) defaultChatModelView(settings config.UserSettings) chatModelView {
@@ -1535,7 +1673,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		})
 	}
 	writableModels := s.writableAvailableModelViews()
-	allModels := s.availableModelViews(&effBundle)
+	reviewModels := s.buildReviewAvailableModelViews(&effBundle)
 	quotaMode := strings.TrimSpace(s.cfg.Quota.Mode)
 	if quotaMode == "" {
 		quotaMode = "budget_rate"
@@ -1556,7 +1694,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		DefaultChatModel:        s.defaultChatModelView(cleanCur),
 		FeatureSlots:            slots,
 		AvailableModels:         writableModels,
-		ReviewAvailableModels:   allModels,
+		ReviewAvailableModels:   reviewModels,
 		EngineCredentials:       s.buildEngineCredentialViews(),
 		Plugins:                 s.buildPluginViews(cleanCur),
 		PluginBootFallbackError: s.pluginBootFallbackError,
@@ -1856,7 +1994,15 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			reqProf := strings.TrimSpace(ovPtr.BehaviorProfile)
 			eng := reqEng
 			prof := reqProf
-			cat, hasCat := effBundle.FindModelCatalogEntry(reqEng, model)
+			var (
+				cat    config.ModelCatalogEntry
+				hasCat bool
+			)
+			if config.FeatureSlotAllowsReadOnly(slot) {
+				cat, hasCat = findReviewModelCatalogEntry(&effBundle, reqEng, model)
+			} else {
+				cat, hasCat = effBundle.FindModelCatalogEntry(reqEng, model)
+			}
 			if eng == "" && hasCat {
 				eng = strings.TrimSpace(cat.Engine)
 			}

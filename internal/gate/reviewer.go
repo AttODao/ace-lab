@@ -302,6 +302,7 @@ func (g *GateRunner) reviewSwarmEnabled() bool {
 type reviewSwarmHandle struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	clock  config.Clock
 	result SwarmReviewResult
 	err    error
 	joined bool
@@ -330,14 +331,21 @@ func (h *reviewSwarmHandle) wait(ctx context.Context, timeout time.Duration) (Sw
 	if h.joined {
 		return h.result, h.err, h.err == nil
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+	var timeoutCh <-chan time.Time
+	switch h.clock.(type) {
+	case nil, config.RealClock, *config.RealClock:
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	default:
+		timeoutCh = h.clock.After(timeout)
+	}
 	select {
 	case <-h.done:
 		h.joined = true
 		return h.result, h.err, h.err == nil
 	case <-ctx.Done():
-	case <-timer.C:
+	case <-timeoutCh:
 	}
 	h.cancel()
 	<-h.done
@@ -353,7 +361,7 @@ func (g *GateRunner) startReviewSwarm(ctx context.Context, req GateRunRequest, w
 	}
 	runner := g.swarmReviewer
 	swarmCtx, cancel := context.WithCancel(ctx)
-	h := &reviewSwarmHandle{cancel: cancel, done: make(chan struct{})}
+	h := &reviewSwarmHandle{cancel: cancel, done: make(chan struct{}), clock: g.clock}
 	swarmReq := SwarmReviewRequest{
 		OriginSessionID: req.SessionID,
 		WorktreePath:    worktreePath,
@@ -614,13 +622,22 @@ type ACPReviewer struct {
 	BundleProvider func() *config.Bundle
 	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
 	SettingsProvider func() config.UserSettings
+	// StaticPrefixBuilder optionally rebuilds StaticPrefix when FeatureSlotReview
+	// applies a resolved profile/engine/model binding.
+	StaticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string
 }
 
 // applyFeatureSlotReviewBinding resolves the dynamic FeatureSlotReview binding for one
 // review call and applies it to cfg, falling back to the RoleReviewer / BaseCfg values
 // already present when no binding can be resolved. When requireVision is set, a binding
 // that is not vision-capable is rejected so vision inspection keeps a vision model.
-func applyFeatureSlotReviewBinding(cfg *acp.SessionConfig, bundle *config.Bundle, settings config.UserSettings, requireVision bool) bool {
+func applyFeatureSlotReviewBinding(
+	cfg *acp.SessionConfig,
+	bundle *config.Bundle,
+	settings config.UserSettings,
+	requireVision bool,
+	staticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string,
+) bool {
 	if cfg == nil || bundle == nil {
 		return false
 	}
@@ -642,12 +659,19 @@ func applyFeatureSlotReviewBinding(cfg *acp.SessionConfig, bundle *config.Bundle
 	if !specOK || !profOK {
 		return false
 	}
+	prevProfile := cfg.Profile
+	changed := cfg.EngineID != engine || cfg.ModelID != model || cfg.Profile.ProfileID != profile.ProfileID
 	cfg.EngineID = engine
 	cfg.EngineSpec = engSpec
 	cfg.ModelID = model
 	cfg.Profile = profile
 	if effort := strings.TrimSpace(eff.DefaultEffort); effort != "" {
 		cfg.Effort = effort
+	}
+	if staticPrefixBuilder != nil {
+		cfg.StaticPrefix = staticPrefixBuilder(cfg.Profile, cfg.EngineID, cfg.ModelID)
+	} else if changed && strings.TrimSpace(cfg.StaticPrefix) == strings.TrimSpace(prevProfile.PromptOverlay.StaticPrefixAddendum) {
+		cfg.StaticPrefix = strings.TrimSpace(cfg.Profile.PromptOverlay.StaticPrefixAddendum)
 	}
 	return true
 }
@@ -662,7 +686,7 @@ func (a *ACPReviewer) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
 	if a.SettingsProvider != nil {
 		settings = a.SettingsProvider()
 	}
-	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, false)
+	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, false, a.StaticPrefixBuilder)
 }
 
 // Review starts a fresh clean-context read_only reviewer session (never session/fork,
@@ -754,6 +778,9 @@ type ACPVLMInspector struct {
 	BundleProvider func() *config.Bundle
 	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
 	SettingsProvider func() config.UserSettings
+	// StaticPrefixBuilder optionally rebuilds StaticPrefix when FeatureSlotReview
+	// applies a resolved profile/engine/model binding.
+	StaticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string
 }
 
 // resolveFeatureSlotReview resolves the FeatureSlotReview binding for one visual inspection
@@ -767,7 +794,7 @@ func (a *ACPVLMInspector) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool 
 	if a.SettingsProvider != nil {
 		settings = a.SettingsProvider()
 	}
-	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, true)
+	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, true, a.StaticPrefixBuilder)
 }
 
 // Inspect starts a fresh clean-context reviewer session/new and submits image blocks.

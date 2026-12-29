@@ -1551,11 +1551,6 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 	if p2Timeout <= 0 {
 		p2Timeout = defaultPhase2Timeout
 	}
-	if dl, ok := ar.runCtx.Deadline(); ok {
-		if rem := dl.Sub(e.clock.Now()); rem > 0 && rem < p2Timeout {
-			p2Timeout = rem
-		}
-	}
 	p2Ctx, p2Cancel, _ := contextWithClockTimeout(ar.runCtx, e.clock, p2Timeout)
 	defer p2Cancel()
 
