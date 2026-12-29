@@ -119,6 +119,7 @@ type ToolVisibilityContext struct {
 	IsFlowWorker          bool
 	IsSwarmWorker         bool
 	SwarmIsolationMode    string // "" | "blind" | "shared_board"
+	SwarmBoardReadable    bool
 	Interactive           bool
 	EphemeralNoSessionRow bool
 }
@@ -133,7 +134,7 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 		case "ace_read", "ace_shell", "ace_macro", "ace_swarm_post":
 			return true, ""
 		case "ace_swarm_board":
-			if vctx.SwarmIsolationMode == "shared_board" {
+			if vctx.SwarmIsolationMode == "shared_board" || vctx.SwarmBoardReadable {
 				return true, ""
 			}
 			return false, fmt.Sprintf("tool %q is disabled for swarm worker", name)
@@ -148,6 +149,12 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 		switch name {
 		case "ace_swarm_start", "ace_swarm_wait", "ace_swarm_get", "ace_swarm_list", "ace_swarm_control":
 			return false, fmt.Sprintf("tool %q is disabled for flow worker", name)
+		}
+	}
+	if vctx.EphemeralNoSessionRow {
+		switch name {
+		case "ace_swarm_start", "ace_swarm_wait", "ace_swarm_get", "ace_swarm_list", "ace_swarm_control":
+			return false, fmt.Sprintf("tool %q is disabled for ephemeral session", name)
 		}
 	}
 	if name == "ace_fact_append" || name == "ace_request_handoff" {

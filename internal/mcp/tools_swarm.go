@@ -2,13 +2,16 @@ package mcp
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/policy"
 )
 
 const (
@@ -385,7 +388,7 @@ func swarmToolSpecs() []ToolSpec {
 			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
 				return ToolDefinition{
 					Name:        "ace_swarm_board",
-					Description: "Read board entries posted by swarm members after since_seq (swarm workers in shared_board mode only).",
+					Description: "Read board entries posted by swarm members after since_seq (swarm workers in shared_board mode or adjudicating anchor).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -462,6 +465,38 @@ func marshalSwarmRunInfo(toolName string, info SwarmRunInfo) (string, bool) {
 	return string(out), false
 }
 
+func (s *Server) authorizeSwarmProject(ctx context.Context, pctx policy.SessionContext, stateLinkedIDs []string, explicitPID string) error {
+	if pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) == explicitPID {
+		return nil
+	}
+	for _, lid := range stateLinkedIDs {
+		if strings.TrimSpace(lid) == explicitPID {
+			return nil
+		}
+	}
+	if s.db != nil && s.db.Reader() != nil && strings.TrimSpace(pctx.SessionID) != "" {
+		var linkedJSON string
+		err := s.db.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, strings.TrimSpace(pctx.SessionID)).Scan(&linkedJSON)
+		if err == nil {
+			trimmed := strings.TrimSpace(linkedJSON)
+			if trimmed != "" && trimmed != "[]" {
+				var linkedIDs []string
+				if jerr := json.Unmarshal([]byte(trimmed), &linkedIDs); jerr != nil {
+					return fmt.Errorf("decode session linked_project_ids: %w", jerr)
+				}
+				for _, lid := range linkedIDs {
+					if strings.TrimSpace(lid) == explicitPID {
+						return nil
+					}
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("lookup session linked_project_ids: %w", err)
+		}
+	}
+	return fmt.Errorf("%w: primary_project_id %q is not authorized for this session", policy.ErrPolicyDenied, explicitPID)
+}
+
 func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	sc := s.swarmController()
 	if sc == nil {
@@ -472,12 +507,27 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	}
 	state.mu.Lock()
 	pctx := state.Policy
+	if state.Policy.PrimaryProjectID != nil {
+		pidCopy := *state.Policy.PrimaryProjectID
+		pctx.PrimaryProjectID = &pidCopy
+	}
+	if len(state.Policy.LinkedProjectPaths) > 0 {
+		pctx.LinkedProjectPaths = append([]string(nil), state.Policy.LinkedProjectPaths...)
+	}
+	var linkedProjectIDs []string
+	if len(state.LinkedProjectIDs) > 0 {
+		linkedProjectIDs = append([]string(nil), state.LinkedProjectIDs...)
+	}
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
+	ephemeral := state.EphemeralNoSessionRow
 	state.mu.Unlock()
 
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_start: refused inside a flow or swarm worker session", true
+	}
+	if ephemeral {
+		return "ace_swarm_start: refused inside an ephemeral session", true
 	}
 
 	var args struct {
@@ -594,15 +644,45 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	explicitPID := strings.TrimSpace(args.PrimaryProjectID)
 	var primaryPtr *string
 	if explicitPID != "" {
+		if err := s.authorizeSwarmProject(ctx, pctx, linkedProjectIDs, explicitPID); err != nil {
+			return "ace_swarm_start: primary_project_id denied by policy: " + err.Error(), true
+		}
 		primaryPtr = &explicitPID
 	} else if pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) != "" {
 		pid := strings.TrimSpace(*pctx.PrimaryProjectID)
 		primaryPtr = &pid
 	}
 
-	worktreePath := strings.TrimSpace(args.WorktreePath)
-	if worktreePath == "" && (explicitPID == "" || (pctx.PrimaryProjectID != nil && explicitPID == strings.TrimSpace(*pctx.PrimaryProjectID))) {
-		worktreePath = strings.TrimSpace(pctx.WorktreePath)
+	explicitWorktree := strings.TrimSpace(args.WorktreePath)
+	targetWorktree := explicitWorktree
+	isCallerPrimary := explicitPID == "" || (pctx.PrimaryProjectID != nil && explicitPID == strings.TrimSpace(*pctx.PrimaryProjectID))
+	if targetWorktree == "" {
+		if isCallerPrimary {
+			targetWorktree = strings.TrimSpace(pctx.WorktreePath)
+		} else if s.db != nil && s.db.Reader() != nil {
+			var rp string
+			if err := s.db.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, explicitPID).Scan(&rp); err == nil {
+				targetWorktree = strings.TrimSpace(rp)
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Sprintf("ace_swarm_start: resolve linked project %q root_path: %v", explicitPID, err), true
+			}
+		}
+	}
+	if targetWorktree != "" {
+		if s.policy != nil {
+			if err := s.policy.CheckPathAccess(pctx, targetWorktree, policy.AccessRead); err != nil {
+				return "ace_swarm_start: worktree_path denied by policy: " + err.Error(), true
+			}
+			if explicitWorktree != "" {
+				canonWT, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, targetWorktree)
+				if err != nil {
+					return "ace_swarm_start: worktree_path denied by policy: " + err.Error(), true
+				}
+				targetWorktree = canonWT
+			}
+		} else if explicitWorktree != "" && explicitWorktree != strings.TrimSpace(pctx.WorktreePath) {
+			return "ace_swarm_start: worktree_path denied by policy: policy broker not configured", true
+		}
 	}
 
 	var workerCount *int
@@ -624,7 +704,7 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	info, err := sc.StartRun(ctx, SwarmStartRequest{
 		OriginSessionID:   pctx.SessionID,
 		PrimaryProjectID:  primaryPtr,
-		WorktreePath:      worktreePath,
+		WorktreePath:      targetWorktree,
 		Preset:            preset,
 		Kind:              kind,
 		Title:             title,
@@ -659,9 +739,13 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 	state.mu.Lock()
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
+	ephemeral := state.EphemeralNoSessionRow
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_wait: refused inside a flow or swarm worker session", true
+	}
+	if ephemeral {
+		return "ace_swarm_wait: refused inside an ephemeral session", true
 	}
 
 	var args struct {
@@ -700,9 +784,13 @@ func (s *Server) toolSwarmGet(ctx context.Context, state *SessionState, rawArgs 
 	state.mu.Lock()
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
+	ephemeral := state.EphemeralNoSessionRow
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_get: refused inside a flow or swarm worker session", true
+	}
+	if ephemeral {
+		return "ace_swarm_get: refused inside an ephemeral session", true
 	}
 
 	var args struct {
@@ -747,9 +835,13 @@ func (s *Server) toolSwarmList(ctx context.Context, state *SessionState, rawArgs
 	sessionID := state.Policy.SessionID
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
+	ephemeral := state.EphemeralNoSessionRow
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_list: refused inside a flow or swarm worker session", true
+	}
+	if ephemeral {
+		return "ace_swarm_list: refused inside an ephemeral session", true
 	}
 
 	var args struct {
@@ -796,9 +888,13 @@ func (s *Server) toolSwarmControl(ctx context.Context, state *SessionState, rawA
 	state.mu.Lock()
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
+	ephemeral := state.EphemeralNoSessionRow
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_control: refused inside a flow or swarm worker session", true
+	}
+	if ephemeral {
+		return "ace_swarm_control: refused inside an ephemeral session", true
 	}
 
 	var args struct {
@@ -956,12 +1052,13 @@ func (s *Server) toolSwarmBoard(ctx context.Context, state *SessionState, rawArg
 	sessionID := state.Policy.SessionID
 	isSwarmWorker := state.IsSwarmWorker
 	isolationMode := state.SwarmIsolationMode
+	boardReadable := state.SwarmBoardReadable
 	state.mu.Unlock()
 	if !isSwarmWorker {
 		return "ace_swarm_board: only available to swarm worker sessions", true
 	}
-	if isolationMode != "shared_board" {
-		return "ace_swarm_board: disabled unless swarm isolation_mode is shared_board", true
+	if isolationMode != "shared_board" && !boardReadable {
+		return "ace_swarm_board: disabled unless swarm isolation_mode is shared_board or board reading is enabled", true
 	}
 
 	var args struct {

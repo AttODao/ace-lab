@@ -91,6 +91,7 @@ type SessionState struct {
 	mu                    sync.Mutex
 	editMu                sync.Mutex
 	Policy                policy.SessionContext
+	LinkedProjectIDs      []string
 	Profile               config.ModelBehaviorProfile
 	TurnSeq               int
 	PlanRecorded          bool
@@ -98,6 +99,7 @@ type SessionState struct {
 	IsFlowWorker          bool
 	IsSwarmWorker         bool
 	SwarmIsolationMode    string
+	SwarmBoardReadable    bool
 	Interactive           bool
 	EphemeralNoSessionRow bool
 	OnBlobSpilled         func(sha256 string) error
@@ -117,6 +119,7 @@ func (st *SessionState) visibilityContext() ToolVisibilityContext {
 		IsFlowWorker:          st.IsFlowWorker,
 		IsSwarmWorker:         st.IsSwarmWorker,
 		SwarmIsolationMode:    st.SwarmIsolationMode,
+		SwarmBoardReadable:    st.SwarmBoardReadable,
 		Interactive:           st.Interactive,
 		EphemeralNoSessionRow: st.EphemeralNoSessionRow,
 	}
