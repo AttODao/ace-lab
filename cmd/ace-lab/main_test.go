@@ -5480,3 +5480,318 @@ func TestDaemonSwarmWorktreeValidatorRejectsArbitraryHostPaths(t *testing.T) {
 		t.Fatalf("ShutdownContext after unblock = %v, want nil", err)
 	}
 }
+
+// writeTestConfigFile writes a fixture file under an isolated temp dir, creating parents.
+func writeTestConfigFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// writeTestCoreConfigBundle writes a minimal self-contained core config dir
+// (config.toml, engines.toml, routing.toml, models/base.toml). Routing roles reference the
+// "req-acp" engine, which is expected to be contributed by a drop-in plugin.
+func writeTestCoreConfigBundle(t *testing.T, dir, extraDaemonTOML string) {
+	t.Helper()
+	cfg := fmt.Sprintf(`listen_addr = "127.0.0.1:8790"
+compat_status_listen = "127.0.0.1:8799"
+data_dir = %q
+runtime_dir = %q
+max_warm_workers = 2
+idle_ttl_sec = 60
+grace_seconds = 10
+%s
+[execution]
+light_concurrency = 2
+heavy_concurrency = 1
+
+[quota]
+mode = "unlimited"
+
+[ship]
+policy = "local_commit"
+
+[[scheduled_jobs]]
+id = "core-maint"
+kind = "script"
+schedule = "0 3 * * *"
+trigger = "timer"
+command = ["true"]
+enabled = true
+`, filepath.Join(dir, "data"), filepath.Join(dir, "run"), extraDaemonTOML)
+
+	eng := `[engines.core-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`
+	routing := `disallow_models = ["claude-opus-*"]
+
+[roles.architect]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.implementer]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.reviewer]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.fast]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+`
+	model := `profile_id = "base-prof"
+inherits = ""
+match_patterns = ["*req*"]
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 100
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 100
+
+[context_policy]
+prune_after_turns = 5
+handoff_threshold_pct = 70
+max_active_skills = 2
+
+[engine_passthrough]
+reasoning_trace_mode = "none"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = []
+`
+	writeTestConfigFile(t, filepath.Join(dir, "config.toml"), cfg)
+	writeTestConfigFile(t, filepath.Join(dir, "engines.toml"), eng)
+	writeTestConfigFile(t, filepath.Join(dir, "routing.toml"), routing)
+	writeTestConfigFile(t, filepath.Join(dir, "models", "base.toml"), model)
+}
+
+// writeTestReqPlugin installs the drop-in plugin that provides the "req-acp" engine
+// referenced by the core routing.toml written by writeTestCoreConfigBundle.
+func writeTestReqPlugin(t *testing.T, cfgDir string) {
+	t.Helper()
+	writeTestConfigFile(t, filepath.Join(cfgDir, "plugins", "req-plugin", "plugin.toml"), `id = "req-plugin"
+version = "1.0.0"
+description = "Provides the engine referenced by core routing.toml"
+
+[engines.req-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+}
+
+func TestDaemonTwoPhasePluginBootFailOpenAndCLIOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestCoreConfigBundle(t, cfgDir, "")
+	writeTestReqPlugin(t, cfgDir)
+
+	// opt-plugin provides an independent extra engine that is safe to disable.
+	writeTestConfigFile(t, filepath.Join(cfgDir, "plugins", "opt-plugin", "plugin.toml"), `id = "opt-plugin"
+version = "1.0.0"
+description = "Provides an independent extra engine"
+
+[engines.opt-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+
+	bf := bundleFlags{configDir: cfgDir}
+	pluginStates := func(bundle config.Bundle) map[string]bool {
+		states := make(map[string]bool, len(bundle.Plugins))
+		for _, p := range bundle.Plugins {
+			states[p.ID] = p.Enabled
+		}
+		return states
+	}
+
+	// (b) Disabling an optional plugin must load cleanly with no fail-open fallback.
+	var optStderr bytes.Buffer
+	optBundle, optFallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"opt-plugin": false}, &optStderr)
+	if err != nil {
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(opt-plugin disabled) = %v, want nil", err)
+	}
+	if optFallbackErr != "" {
+		t.Fatalf("opt-plugin disabled fallbackErr = %q, want empty", optFallbackErr)
+	}
+	if optStderr.Len() != 0 {
+		t.Fatalf("opt-plugin disabled wrote unexpected stderr: %q", optStderr.String())
+	}
+	optStates := pluginStates(optBundle)
+	if enabled, present := optStates["opt-plugin"]; !present || enabled {
+		t.Fatalf("opt-plugin state = (present=%v, enabled=%v), want present and disabled", present, enabled)
+	}
+	if !optStates["req-plugin"] {
+		t.Fatalf("req-plugin state = %v, want enabled", optStates["req-plugin"])
+	}
+	if _, ok := optBundle.Engines.Engines["req-acp"]; !ok {
+		t.Fatalf("overridden bundle is missing the req-acp engine")
+	}
+	if _, ok := optBundle.Engines.Engines["opt-acp"]; ok {
+		t.Fatalf("overridden bundle still exposes opt-acp although opt-plugin is disabled")
+	}
+
+	// (c) Disabling a plugin that core routing depends on must fail open, never error.
+	var fallbackStderr bytes.Buffer
+	fallbackBundle, fallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"req-plugin": false}, &fallbackStderr)
+	if err != nil {
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(req-plugin disabled) = %v, want nil (fail-open)", err)
+	}
+	if fallbackErr == "" {
+		t.Fatalf("fallbackErr = empty, want the original plugin override load error")
+	}
+	if !strings.Contains(fallbackErr, "req-acp") {
+		t.Fatalf("fallbackErr = %q, want it to mention the undefined req-acp engine", fallbackErr)
+	}
+	if !strings.Contains(fallbackStderr.String(), "falling back") {
+		t.Fatalf("stderr = %q, want a fail-open diagnostic", fallbackStderr.String())
+	}
+	fallbackStates := pluginStates(fallbackBundle)
+	if !fallbackStates["req-plugin"] {
+		t.Fatalf("fallback bundle req-plugin state = %v, want enabled via default plugin load", fallbackStates["req-plugin"])
+	}
+	if _, ok := fallbackBundle.Engines.Engines["req-acp"]; !ok {
+		t.Fatalf("fallback bundle is missing the req-acp engine")
+	}
+	if _, ok := fallbackBundle.Engines.Engines["opt-acp"]; !ok {
+		t.Fatalf("fallback bundle is missing the opt-acp engine")
+	}
+
+	// (d) CLI overrides must be re-applied on both the normal and the fallback bundle.
+	overrideDataDir := filepath.Join(tmp, "override-data")
+	overrideRuntimeDir := filepath.Join(tmp, "override-run")
+	overrideListen := "127.0.0.1:8891"
+	overrideCompat := "127.0.0.1:8892"
+	overrideAuthTokenFile := filepath.Join(tmp, "override-auth.token")
+	writeTestConfigFile(t, overrideAuthTokenFile, "override-token\n")
+	applyCLIOverrides := func(dcfg *config.DaemonConfig) {
+		applyDaemonDirOverrides(dcfg, overrideDataDir, overrideRuntimeDir, overrideListen, overrideCompat)
+		dcfg.AuthTokenFile = overrideAuthTokenFile
+	}
+	for _, tc := range []struct {
+		name   string
+		bundle *config.Bundle
+	}{
+		{"normal", &optBundle},
+		{"fallback", &fallbackBundle},
+	} {
+		applyCLIOverrides(&tc.bundle.Daemon)
+		dcfg := tc.bundle.Daemon
+		if dcfg.DataDir != overrideDataDir {
+			t.Fatalf("%s bundle data_dir = %q, want %q", tc.name, dcfg.DataDir, overrideDataDir)
+		}
+		if dcfg.RuntimeDir != overrideRuntimeDir {
+			t.Fatalf("%s bundle runtime_dir = %q, want %q", tc.name, dcfg.RuntimeDir, overrideRuntimeDir)
+		}
+		if dcfg.ListenAddr != overrideListen {
+			t.Fatalf("%s bundle listen_addr = %q, want %q", tc.name, dcfg.ListenAddr, overrideListen)
+		}
+		if dcfg.CompatStatusListen != overrideCompat {
+			t.Fatalf("%s bundle compat_status_listen = %q, want %q", tc.name, dcfg.CompatStatusListen, overrideCompat)
+		}
+		if dcfg.AuthTokenFile != overrideAuthTokenFile {
+			t.Fatalf("%s bundle auth_token_file = %q, want %q", tc.name, dcfg.AuthTokenFile, overrideAuthTokenFile)
+		}
+	}
+}
+
+func TestCheckConfigOwnerProfileFileLint(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestCoreConfigBundle(t, cfgDir, `stale_terms = ["forbidden_stale"]`+"\n")
+	writeTestReqPlugin(t, cfgDir)
+
+	// Drop-in plugin claims OWNER_PROFILE.md as its owner profile; the path is resolved
+	// relative to the process working directory, so the test chdirs into the temp config dir.
+	writeTestConfigFile(t, filepath.Join(cfgDir, "plugins", "owner-profile", "plugin.toml"), `id = "owner-profile"
+version = "1.0.0"
+description = "Declares the plugin-owned OWNER_PROFILE.md"
+
+owner_profile_file = "OWNER_PROFILE.md"
+`)
+	ownerProfile := filepath.Join(cfgDir, "OWNER_PROFILE.md")
+	cleanOwnerProfile := `# Owner Profile
+
+- Language: Japanese
+- Git author: EruMaru
+- Keep changes minimal and verifiable.
+`
+	t.Chdir(cfgDir)
+
+	runCheckConfig := func() (string, error) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		err := cmdCheckConfig([]string{"--config-dir", cfgDir}, &stdout, &stderr)
+		if err != nil {
+			return "", fmt.Errorf("%w (stderr=%s)", err, stderr.String())
+		}
+		return stdout.String(), nil
+	}
+
+	t.Run("stale term", func(t *testing.T) {
+		writeTestConfigFile(t, ownerProfile, "# Owner Profile\n\nLegacy guidance still references forbidden_stale workflows.\n")
+		_, err := runCheckConfig()
+		if err == nil {
+			t.Fatalf("cmdCheckConfig with stale term = nil, want error mentioning OWNER_PROFILE.md")
+		}
+		if !strings.Contains(err.Error(), "OWNER_PROFILE.md") {
+			t.Fatalf("cmdCheckConfig stale-term error = %v, want it to mention OWNER_PROFILE.md", err)
+		}
+		if !strings.Contains(err.Error(), "forbidden_stale") {
+			t.Fatalf("cmdCheckConfig stale-term error = %v, want it to name the stale term", err)
+		}
+
+		writeTestConfigFile(t, ownerProfile, cleanOwnerProfile)
+		stdoutOut, err := runCheckConfig()
+		if err != nil {
+			t.Fatalf("cmdCheckConfig after clean OWNER_PROFILE.md = %v, want nil", err)
+		}
+		if !strings.Contains(stdoutOut, "OK:") {
+			t.Fatalf("cmdCheckConfig stdout = %q, want OK summary", stdoutOut)
+		}
+	})
+
+	t.Run("token budget", func(t *testing.T) {
+		writeTestConfigFile(t, ownerProfile, strings.Repeat("budget filler prose ", 500))
+		_, err := runCheckConfig()
+		if err == nil {
+			t.Fatalf("cmdCheckConfig with oversized OWNER_PROFILE.md = nil, want error mentioning OWNER_PROFILE.md")
+		}
+		if !strings.Contains(err.Error(), "OWNER_PROFILE.md") {
+			t.Fatalf("cmdCheckConfig budget error = %v, want it to mention OWNER_PROFILE.md", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds limit") {
+			t.Fatalf("cmdCheckConfig budget error = %v, want the token budget rule message", err)
+		}
+
+		writeTestConfigFile(t, ownerProfile, cleanOwnerProfile)
+		stdoutOut, err := runCheckConfig()
+		if err != nil {
+			t.Fatalf("cmdCheckConfig after trimming OWNER_PROFILE.md = %v, want nil", err)
+		}
+		if !strings.Contains(stdoutOut, "OK:") {
+			t.Fatalf("cmdCheckConfig stdout = %q, want OK summary", stdoutOut)
+		}
+	})
+}
