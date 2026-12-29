@@ -7115,3 +7115,272 @@ func TestSleepTimeConsolidationProgressCallbacksAndSentinel(t *testing.T) {
 		t.Fatalf("RunSleepTimeConsolidation(DryRun, OnProgress=nil) = (%+v, %v)", nilDryRep, err)
 	}
 }
+
+func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+	ctx := context.Background()
+
+	var (
+		mu              sync.Mutex
+		mode            = "offline"
+		leasePostCount  atomic.Int32
+		statusPollCount atomic.Int32
+		deleteCount     atomic.Int32
+		wolArmedCount   atomic.Int32
+		offloadStarted  atomic.Int32
+		localStarted    atomic.Int32
+		lastLeaseBody   map[string]any
+	)
+	wolArmedCh := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+			n := statusPollCount.Add(1)
+			mu.Lock()
+			if mode == "wol" && n >= 2 {
+				mode = "online"
+			}
+			cur := mode
+			mu.Unlock()
+			state := "ready"
+			if cur == "wol" {
+				state = "waking"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := fmt.Fprintf(w, `{"state":%q}`, state); err != nil {
+				return
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
+			raw, rerr := io.ReadAll(r.Body)
+			if rerr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			var parsed map[string]any
+			if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			lastLeaseBody = parsed
+			cur := mode
+			mu.Unlock()
+			leasePostCount.Add(1)
+			switch cur {
+			case "offline", "wol":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if _, err := w.Write([]byte(`{"code":"HOST_OFFLINE"}`)); err != nil {
+					return
+				}
+			case "draining_human":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if _, err := w.Write([]byte(`{"code":"DRAINING_HUMAN"}`)); err != nil {
+					return
+				}
+			case "draining_auto":
+				w.WriteHeader(http.StatusServiceUnavailable)
+				if _, err := w.Write([]byte(`{"code":"DRAINING_AUTO"}`)); err != nil {
+					return
+				}
+			case "paused":
+				w.WriteHeader(http.StatusLocked)
+				if _, err := w.Write([]byte(`{"code":"PAUSED_BY_HUMAN"}`)); err != nil {
+					return
+				}
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				if _, err := w.Write([]byte(`{"ok":true,"lease_id":"lease-nw-1"}`)); err != nil {
+					return
+				}
+			}
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+			deleteCount.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	fakeOffload := filepath.Join(base, "fake-offload-nw")
+	script := "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then shift; fi\nif [ \"$1\" = \"--\" ]; then shift; fi\nprintf 'OFFLOAD:'\nexec \"$@\"\n"
+	if err := os.WriteFile(fakeOffload, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-offload: %v", err)
+	}
+
+	broker := NewHttpOffloadBroker(config.ExecutionConfig{
+		OffloadBrokerURL:   srv.URL,
+		OffloadCommand:     fakeOffload + " run",
+		OffloadLeaseTTLSec: 120,
+		OffloadWoLGraceSec: 600,
+		ActivityTimeoutS:   60,
+	},
+		WithOffloadClock(clock),
+		WithOffloadPollInterval(5*time.Second),
+		WithOffloadHooks(ExecutorHooks{
+			OnWoLPollTickArmed: func(_ string) {
+				wolArmedCount.Add(1)
+				select {
+				case wolArmedCh <- struct{}{}:
+				default:
+				}
+			},
+			OnStarted: func(_, _ string, _ int) { offloadStarted.Add(1) },
+		}),
+	)
+
+	local := NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  2,
+		HeavyConcurrency:  1,
+		QueueWaitTimeoutS: 60,
+		SyncExecTimeoutS:  60,
+		ActivityTimeoutS:  60,
+	},
+		WithLocalClock(clock),
+		WithLocalHooks(ExecutorHooks{
+			OnStarted: func(_, _ string, _ int) { localStarted.Add(1) },
+		}),
+	)
+
+	router := &ExecutionRouter{Local: local, Offload: broker}
+
+	readWake := func() (bool, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		v, ok := lastLeaseBody["wake"]
+		if !ok {
+			return false, false
+		}
+		b, ok := v.(bool)
+		return b, ok
+	}
+	setMode := func(m string) {
+		mu.Lock()
+		mode = m
+		mu.Unlock()
+	}
+
+	// 1. NoWake: true on HTTP 503 HOST_OFFLINE fails fast with wake=false, 0 /v1/status polls, 0 WoL ticks.
+	setMode("offline")
+	out, err := broker.SubmitOrRun(ctx, ExecRequest{
+		JobID: "nw-offline", SessionID: "s-nw", Cmd: "printf hi", Backend: "offload", NoWake: true,
+	})
+	if err != nil || out.Status != ExecStatusInfraError || out.InfraReason != "HOST_OFFLINE_NO_WAKE" {
+		t.Fatalf("NoWake offline = (%+v, %v), want infra_error/HOST_OFFLINE_NO_WAKE", out, err)
+	}
+	if wake, ok := readWake(); !ok || wake {
+		t.Fatalf("NoWake lease POST wake = (%v, %v), want (false, true)", wake, ok)
+	}
+	if leasePostCount.Load() != 1 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 || offloadStarted.Load() != 0 || deleteCount.Load() != 0 {
+		t.Fatalf("NoWake offline side effects: posts=%d polls=%d wolArmed=%d started=%d del=%d",
+			leasePostCount.Load(), statusPollCount.Load(), wolArmedCount.Load(), offloadStarted.Load(), deleteCount.Load())
+	}
+
+	// Verify DRAINING_HUMAN and DRAINING_AUTO take precedence over HOST_OFFLINE_NO_WAKE.
+	for _, tc := range []struct{ mode, want string }{
+		{"draining_human", "DRAINING_HUMAN"},
+		{"draining_auto", "DRAINING_AUTO"},
+	} {
+		setMode(tc.mode)
+		dOut, dErr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID: "nw-" + tc.mode, SessionID: "s-nw", Cmd: "printf hi", Backend: "offload", NoWake: true,
+		})
+		if dErr != nil || dOut.Status != ExecStatusInfraError || dOut.InfraReason != tc.want {
+			t.Fatalf("NoWake %s = (%+v, %v), want infra_error/%s", tc.mode, dOut, dErr, tc.want)
+		}
+		if statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
+			t.Fatalf("NoWake %s triggered WoL: polls=%d wolArmed=%d", tc.mode, statusPollCount.Load(), wolArmedCount.Load())
+		}
+	}
+
+	// 2. ExecutionRouter default/empty backend with NoWake: true falls back to Local on infra_error,
+	//    while explicit Backend: "offload" or NoWake: false do NOT fall back to Local.
+	setMode("offline")
+	for i, backend := range []string{"default", ""} {
+		fbOut, fbErr := router.SubmitOrRun(ctx, ExecRequest{
+			JobID: fmt.Sprintf("nw-fb-%d", i), SessionID: "s-nw", Cmd: "printf ran-local", Backend: backend, NoWake: true,
+		})
+		if fbErr != nil || fbOut.Status != ExecStatusPassed || fbOut.Output != "ran-local" {
+			t.Fatalf("router backend=%q NoWake offline = (%+v, %v), want local passed", backend, fbOut, fbErr)
+		}
+		if wake, ok := readWake(); !ok || wake {
+			t.Fatalf("router backend=%q NoWake wake = (%v, %v), want false", backend, wake, ok)
+		}
+	}
+	if localStarted.Load() != 2 || offloadStarted.Load() != 0 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
+		t.Fatalf("unexpected fallback counters: local=%d offload=%d polls=%d wol=%d",
+			localStarted.Load(), offloadStarted.Load(), statusPollCount.Load(), wolArmedCount.Load())
+	}
+
+	explicitOut, explicitErr := router.SubmitOrRun(ctx, ExecRequest{
+		JobID: "nw-explicit-offload", SessionID: "s-nw", Cmd: "printf should-not-run", Backend: "offload", NoWake: true,
+	})
+	if explicitErr != nil || explicitOut.Status != ExecStatusInfraError || explicitOut.InfraReason != "HOST_OFFLINE_NO_WAKE" || localStarted.Load() != 2 {
+		t.Fatalf("explicit offload NoWake = (%+v, %v) localStarted=%d, want infra_error without local fallback",
+			explicitOut, explicitErr, localStarted.Load())
+	}
+
+	setMode("paused")
+	noFallbackOut, noFallbackErr := router.SubmitOrRun(ctx, ExecRequest{
+		JobID: "wake-paused-no-fb", SessionID: "s-nw", Cmd: "printf should-not-run", Backend: "default", NoWake: false,
+	})
+	if noFallbackErr != nil || noFallbackOut.Status != ExecStatusInfraError || noFallbackOut.InfraReason != "PAUSED_BY_HUMAN" || localStarted.Load() != 2 {
+		t.Fatalf("NoWake=false paused = (%+v, %v) localStarted=%d, want infra_error without local fallback",
+			noFallbackOut, noFallbackErr, localStarted.Load())
+	}
+
+	// 3. ExecutionRouter default + NoWake: true runs on Offload when host is online (HTTP 200).
+	setMode("online")
+	onOut, onErr := router.SubmitOrRun(ctx, ExecRequest{
+		JobID: "nw-online", SessionID: "s-nw", Cmd: "printf ran-remote", Backend: "default", NoWake: true,
+	})
+	if onErr != nil || onOut.Status != ExecStatusPassed || onOut.Output != "OFFLOAD:ran-remote" {
+		t.Fatalf("router NoWake online = (%+v, %v), want offload passed", onOut, onErr)
+	}
+	if wake, ok := readWake(); !ok || wake {
+		t.Fatalf("router NoWake online wake = (%v, %v), want false", wake, ok)
+	}
+	if offloadStarted.Load() != 1 || localStarted.Load() != 2 || deleteCount.Load() != 1 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
+		t.Fatalf("online NoWake counters: offload=%d local=%d del=%d polls=%d wol=%d",
+			offloadStarted.Load(), localStarted.Load(), deleteCount.Load(), statusPollCount.Load(), wolArmedCount.Load())
+	}
+
+	// 4. NoWake: false preserves wake=true and WoL polling until /v1/status becomes ready.
+	setMode("wol")
+	postsBeforeWoL := leasePostCount.Load()
+	type submitRes struct {
+		out ExecOutcome
+		err error
+	}
+	wolResCh := make(chan submitRes, 1)
+	go func() {
+		wOut, wErr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID: "wake-true-wol", SessionID: "s-nw", Cmd: "printf wol-ok", Backend: "offload", NoWake: false,
+		})
+		wolResCh <- submitRes{out: wOut, err: wErr}
+	}()
+
+	<-wolArmedCh
+	if wake, ok := readWake(); !ok || !wake {
+		t.Fatalf("NoWake=false lease POST wake = (%v, %v), want (true, true)", wake, ok)
+	}
+	clock.Advance(5 * time.Second)
+	waitPoll(t, &statusPollCount, 1)
+	if leasePostCount.Load() != postsBeforeWoL+1 {
+		t.Fatalf("expected 1 lease POST while waking, got %d", leasePostCount.Load()-postsBeforeWoL)
+	}
+	clock.Advance(5 * time.Second)
+	waitPoll(t, &statusPollCount, 2)
+
+	wolRes := <-wolResCh
+	if wolRes.err != nil || wolRes.out.Status != ExecStatusPassed || wolRes.out.Output != "OFFLOAD:wol-ok" {
+		t.Fatalf("NoWake=false WoL outcome = (%+v, %v), want passed/OFFLOAD:wol-ok", wolRes.out, wolRes.err)
+	}
+	if wolArmedCount.Load() != 1 || statusPollCount.Load() != 2 || leasePostCount.Load() != postsBeforeWoL+2 || offloadStarted.Load() != 2 || deleteCount.Load() != 2 {
+		t.Fatalf("NoWake=false WoL counters: wolArmed=%d polls=%d postsDelta=%d offload=%d del=%d",
+			wolArmedCount.Load(), statusPollCount.Load(), leasePostCount.Load()-postsBeforeWoL, offloadStarted.Load(), deleteCount.Load())
+	}
+}

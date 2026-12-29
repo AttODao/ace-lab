@@ -58,6 +58,9 @@ type ExecRequest struct {
 	LockClass    string            // "light" | "heavy" | "device:<name>"
 	Kind         string            // "offload" | "flow"
 	Metadata     map[string]string // optional lease metadata
+	// NoWake requests non-waking offload lease acquisition (wake=false) that fails fast
+	// on offline/HTTP 503 without WoL polling.
+	NoWake bool
 }
 
 // ExecOutcome captures the result of an ExecutionBackend invocation.
@@ -156,7 +159,11 @@ func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (Exe
 		return local.SubmitOrRun(ctx, req)
 	case "", "default":
 		if offload != nil {
-			return offload.SubmitOrRun(ctx, req)
+			out, err := offload.SubmitOrRun(ctx, req)
+			if req.NoWake && local != nil && err == nil && out.Status == ExecStatusInfraError {
+				return local.SubmitOrRun(ctx, req)
+			}
+			return out, err
 		}
 		if local != nil {
 			return local.SubmitOrRun(ctx, req)

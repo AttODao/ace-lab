@@ -317,7 +317,7 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 		Kind:     kind,
 		Owner:    "ace-lab:" + jobID,
 		TTLSec:   b.cfg.OffloadLeaseTTLSec,
-		Wake:     true,
+		Wake:     !req.NoWake,
 		Metadata: meta,
 	}
 	bodyBytes, err := json.Marshal(payload)
@@ -359,6 +359,9 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 			}
 			if strings.Contains(upper, "DRAINING_AUTO") {
 				return false, "", "DRAINING_AUTO", nil
+			}
+			if req.NoWake {
+				return false, "", "HOST_OFFLINE_NO_WAKE", nil
 			}
 			// HOST_OFFLINE or wake-in-progress: poll GET /v1/status until host reports ready
 			// WITHOUT re-POSTing /v1/leases on every tick.
