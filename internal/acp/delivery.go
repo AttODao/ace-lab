@@ -62,6 +62,17 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 	ms.steerMu.Unlock()
 
 	qid := ulid.Make().String()
+	ms.mu.Lock()
+	ephemeral := ms.cfg.Ephemeral
+	if ephemeral {
+		if trimmed := strings.TrimSpace(text); trimmed != "" {
+			ms.ephemeralSteerQueue = append(ms.ephemeralSteerQueue, trimmed)
+		}
+	}
+	ms.mu.Unlock()
+	if ephemeral {
+		return DeliveryResult{Mode: "queue", QueueID: qid}, nil
+	}
 	if m.store != nil {
 		if ierr := m.store.InsertPromptQueueItem(ctx, db.PromptQueueRecord{
 			ID:        qid,
@@ -267,6 +278,7 @@ func (m *WorkerManager) DeleteSession(ctx context.Context, sessionID string) err
 		cur.mu.Unlock()
 		if canDelete {
 			delete(m.sessions, sessionID)
+			m.ephemeralSessions.Delete(sessionID)
 		}
 	}
 	m.mu.Unlock()
@@ -491,7 +503,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		m.publishWorkersUpdated()
 	}
 
-	if m.store != nil {
+	if m.store != nil && !childCfg.Ephemeral {
 		if _, uerr := m.store.Writer().ExecContext(ctx,
 			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ?, updated_at = ? WHERE id = ?;`,
 			forkedSID, parentFrozen, m.clock.Now().Unix(), childSessionID,

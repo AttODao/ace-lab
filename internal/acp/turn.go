@@ -106,8 +106,12 @@ func (m *WorkerManager) checkDBContextPressure(ctx context.Context, ms *managedS
 		return false
 	}
 	ms.mu.Lock()
+	ephemeral := ms.cfg.Ephemeral
 	curACPSID := strings.TrimSpace(ms.acpSessionID)
 	ms.mu.Unlock()
+	if ephemeral {
+		return false
+	}
 
 	contextPressureMu.Lock()
 	st := getOrCreateContextPressureStateLocked(ms)
@@ -225,7 +229,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.attemptSteers = nil
 	ms.steerMu.Unlock()
 	defer func() {
-		if turnCtx.Err() == nil {
+		if turnCtx.Err() == nil && !cfg.Ephemeral {
 			m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
 		}
 		turnCancel()
@@ -255,7 +259,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 
 	// QuotaGuard check (with optional recovery wait) before spawning any engine driver.
 	if m.quota != nil {
-		if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptions(cfg.SessionID, req.TurnSeq)); qerr != nil {
+		if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID)); qerr != nil {
 			if turnCtx.Err() != nil {
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
@@ -300,7 +304,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	}
 
 	// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
-	if !alreadyHasContextPressureDelta(pendingDeltas) && m.store != nil {
+	if !cfg.Ephemeral && !alreadyHasContextPressureDelta(pendingDeltas) && m.store != nil {
 		if m.checkDBContextPressure(turnCtx, ms, cfg.SessionID) {
 			pendingDeltas = append(pendingDeltas, contextPressureAdvisoryDelta)
 		}
@@ -366,7 +370,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if langBlock := formatResponseLanguageBlock(cfg.AgentLanguage); langBlock != "" {
 		sections = append(sections, langBlock)
 	}
-	if stateDeltaAppended && m.store != nil {
+	if stateDeltaAppended && m.store != nil && !cfg.Ephemeral {
 		deltaSummary := strings.Join(deltaParts, "; ")
 		if deltaSummary == "" {
 			deltaSummary = "unattended mode active"
@@ -415,6 +419,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	retries := 0
 	nonQuotaRetries := 0
 	quotaWaitRetries := 0
+	if strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
+		releaseSubproc, perr := m.acquireSubprocessPermit(turnCtx, cfg.SubprocessDepth)
+		if perr != nil {
+			if turnCtx.Err() != nil {
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
+			return TurnResult{SessionID: req.SessionID}, perr
+		}
+		defer releaseSubproc()
+	}
 	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
 	for iteration := 0; ; iteration++ {
 		var retrySteers []string
@@ -459,21 +473,49 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 			}
 		}
-		fullPrompt := buildPrompt(replayPrefix, retrySteers)
-		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
-		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
-		blocks = append(blocks, req.Images...)
-
 		if turnCtx.Err() != nil {
 			serr := m.detachOrCancelDriver(ms, drv, acpSID)
 			return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 		}
+		if cfg.Ephemeral {
+			var ephemeralSteers []string
+			ms.mu.Lock()
+			if len(ms.ephemeralSteerQueue) > 0 {
+				ephemeralSteers = ms.ephemeralSteerQueue
+				ms.ephemeralSteerQueue = nil
+			}
+			ms.mu.Unlock()
+			if len(ephemeralSteers) > 0 {
+				retrySteers = append(retrySteers, ephemeralSteers...)
+				ms.steerMu.Lock()
+				ms.attemptSteers = append(ms.attemptSteers, ephemeralSteers...)
+				ms.steerMu.Unlock()
+			}
+		}
+		fullPrompt := buildPrompt(replayPrefix, retrySteers)
+		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
+		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
+		blocks = append(blocks, req.Images...)
 
 		deltasDispatched = true
 		ms.steerMu.Lock()
 		ms.acceptingSteer = true
 		ms.turnSeq = req.TurnSeq
 		ms.steerMu.Unlock()
+
+		if tos, ok := drv.(interface {
+			SetTurnOptions(turnSeq, maxToolSteps int, maxCostUSD float64)
+		}); ok {
+			maxSteps := cfg.MaxToolSteps
+			if req.MaxToolStepsOverride > 0 {
+				maxSteps = req.MaxToolStepsOverride
+			}
+			maxCost := cfg.MaxCostUSD
+			if req.MaxCostUSDOverride > 0 {
+				maxCost = req.MaxCostUSDOverride
+			}
+			tos.SetTurnOptions(req.TurnSeq, maxSteps, maxCost)
+		}
 
 		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
 		if perr == nil {
@@ -491,37 +533,40 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 			}
 
-			if m.quota != nil && m.quotaWait.WaitOnExhaustion && quotaWaitRetries < 5 && isRuntimeQuotaOr429Err(perr, res.Text) {
-				m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
-				m.closePoisonedDriver(turnCtx, ms, drv)
+			if m.quota != nil && quotaWaitRetries < 5 && isRuntimeQuotaOr429Err(perr, res.Text) {
+				midWaitOpts := m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID)
+				if midWaitOpts.WaitOnExhaustion {
+					m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
+					m.closePoisonedDriver(turnCtx, ms, drv)
 
-				if inv, ok := m.quota.(quota.CacheInvalidator); ok {
-					inv.InvalidateCache()
-				}
-				st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
-				if turnCtx.Err() != nil {
-					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-				}
-				if checkErr == nil {
-					bucket := strings.TrimSpace(st.Bucket)
-					if bucket == "" {
-						bucket = cfg.EngineID
+					if inv, ok := m.quota.(quota.CacheInvalidator); ok {
+						inv.InvalidateCache()
 					}
-					m.quota.Record429(bucket)
-				}
-				if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptions(cfg.SessionID, req.TurnSeq)); qerr != nil {
+					st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
 					if turnCtx.Err() != nil {
 						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 					}
-					return TurnResult{SessionID: req.SessionID}, qerr
+					if checkErr == nil {
+						bucket := strings.TrimSpace(st.Bucket)
+						if bucket == "" {
+							bucket = cfg.EngineID
+						}
+						m.quota.Record429(bucket)
+					}
+					if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, midWaitOpts); qerr != nil {
+						if turnCtx.Err() != nil {
+							return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+						}
+						return TurnResult{SessionID: req.SessionID}, qerr
+					}
+					if turnCtx.Err() != nil {
+						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+					}
+					quotaWaitRetries++
+					retries++
+					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+					continue
 				}
-				if turnCtx.Err() != nil {
-					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-				}
-				quotaWaitRetries++
-				retries++
-				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
-				continue
 			}
 
 			if isRetryableTurnErr(perr) {
@@ -569,7 +614,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		// via an immediate follow-up session/prompt so nothing is stranded on disk.
 		var unconsumedSteers []string
 		const maxSteerFollowups = 5
-		if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
+		if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" && strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
 			closedSteerWindow := false
 			pendingSep := false
 			for i := 0; i < maxSteerFollowups; i++ {
@@ -623,7 +668,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
 						ms.activeTurn.updateSeq++
 						pendingSep = true
-						m.publishStreamDelta(cfg.SessionID, ms.activeTurn.turnSeq, StreamDeltaPayload{
+						m.publishStreamDeltaChecked(cfg.SessionID, ms.activeTurn.turnSeq, cfg.Ephemeral, StreamDeltaPayload{
 							UpdateSeq:  ms.activeTurn.updateSeq,
 							DeltaKind:  "text_delta",
 							Phase:      ms.activeTurn.phase,
@@ -769,7 +814,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if turnCtx.Err() != nil {
 			return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 		}
-		if m.store != nil && len(decisions) > 0 {
+		if m.store != nil && !cfg.Ephemeral && len(decisions) > 0 {
 			decJSON, merr := json.Marshal(decisions)
 			if merr != nil {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
@@ -786,7 +831,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		})
 		ms.mu.Unlock()
 		ms.replanTracker.Reset()
-		m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
+		if !cfg.Ephemeral {
+			m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
+		}
 		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage, rewritten)
 		if trace != nil {
 			recordTurnContextPressure(ms, acpSID, trace.ContextPct)
@@ -818,7 +865,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.frozenPrefixSHA256 = ""
 	}
 	ms.mu.Unlock()
-	if m.store != nil {
+	if m.store != nil && !cfg.Ephemeral {
 		if _, uerr := m.store.Writer().ExecContext(turnCtx,
 			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
 			lastErr.Error(), m.clock.Now().Unix(), cfg.SessionID,
@@ -832,9 +879,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	return TurnResult{SessionID: req.SessionID}, lastErr
 }
 
-func (m *WorkerManager) buildQuotaWaitOptions(sessionID string, turnSeq int) quota.WaitOptions {
+func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, engineID, modelID string) quota.WaitOptions {
 	var lastResetKey string
-	return quota.WaitOptions{
+	opts := quota.WaitOptions{
 		WaitOnExhaustion: m.quotaWait.WaitOnExhaustion,
 		PollInterval:     time.Duration(m.quotaWait.WaitPollIntervalS) * time.Second,
 		MaxWait:          time.Duration(m.quotaWait.MaxWaitS) * time.Second,
@@ -879,6 +926,12 @@ func (m *WorkerManager) buildQuotaWaitOptions(sessionID string, turnSeq int) quo
 			}
 		},
 	}
+	if insp, ok := m.quota.(quota.BucketPolicyInspector); ok {
+		if pol, found := insp.InspectBucketPolicy(engineID, modelID); found {
+			opts.WaitOnExhaustion = pol.WaitOnExhaustion
+		}
+	}
+	return opts
 }
 
 func (m *WorkerManager) preserveSteersForRetry(turnCtx context.Context, ms *managedSession, cfg SessionConfig, acpSID string) {
@@ -912,7 +965,7 @@ func (m *WorkerManager) preserveSteersForRetry(turnCtx context.Context, ms *mana
 		}
 	}
 	var drainErr error
-	if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
+	if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" && strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
 		var undrained []string
 		undrained, drainErr = DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
 		for _, item := range undrained {
@@ -1230,7 +1283,7 @@ func sanitizeACPToolPreview(raw, worktreePath string) string {
 }
 
 func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managedSession, cfg SessionConfig, turnSeq int) {
-	if m == nil || m.store == nil || ms == nil {
+	if m == nil || m.store == nil || ms == nil || cfg.Ephemeral {
 		return
 	}
 	if ctx == nil {
