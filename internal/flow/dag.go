@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/AttODao/ace-lab/internal/config"
 )
 
 const (
@@ -48,18 +50,24 @@ var (
 
 // NodeSpec declares one node in a Flow DAG submission.
 type NodeSpec struct {
-	ID           string
-	Kind         string // "agent" | "exec" | "select" | custom registered NodeExecutor kind
-	ProjectID    string
-	RepoPath     string
-	LockClass    string // "light" | "heavy" | "device:<name>"
-	Backend      string // "default" | "local" | "offload"
-	Title        string
-	PromptSpec   string
-	Argv         []string          // optional direct argv for exec nodes (no shell interpolation)
-	Env          map[string]string // optional extra environment variables for exec nodes
-	ResourceLock string
-	DependsOn    []string
+	ID               string
+	Kind             string // "agent" | "exec" | "select" | custom registered NodeExecutor kind
+	ProjectID        string
+	RepoPath         string
+	LockClass        string // "light" | "heavy" | "device:<name>"
+	Backend          string // "default" | "local" | "offload"
+	Title            string
+	PromptSpec       string
+	Argv             []string          // optional direct argv for exec nodes (no shell interpolation)
+	Env              map[string]string // optional extra environment variables for exec nodes
+	ResourceLock     string
+	DependsOn        []string
+	EngineID         string
+	ModelID          string
+	Effort           string
+	FallbackEngineID string
+	FallbackModelID  string
+	FallbackEffort   string
 }
 
 // EdgeSpec declares a directed dependency edge From -> To.
@@ -95,6 +103,12 @@ type NodeView struct {
 	PromptSpec              string
 	Argv                    []string
 	Env                     map[string]string
+	EngineID                string
+	ModelID                 string
+	Effort                  string
+	FallbackEngineID        string
+	FallbackModelID         string
+	FallbackEffort          string
 	WorkerSessionID         *string
 	Status                  string
 	ResolutionState         string
@@ -177,6 +191,12 @@ func ComputeTopologicalWavesWithKinds(
 		}
 		if n.Kind != "" && !allowedKinds[n.Kind] {
 			return nil, 0, nil, nil, fmt.Errorf("%w: invalid node kind %q", ErrInvalidNodeSpec, n.Kind)
+		}
+		if n.Effort != "" && !config.IsValidEffortLevel(n.Effort) {
+			return nil, 0, nil, nil, fmt.Errorf("%w: invalid effort %q on node %q", ErrInvalidNodeSpec, n.Effort, n.ID)
+		}
+		if n.FallbackEffort != "" && !config.IsValidEffortLevel(n.FallbackEffort) {
+			return nil, 0, nil, nil, fmt.Errorf("%w: invalid fallback_effort %q on node %q", ErrInvalidNodeSpec, n.FallbackEffort, n.ID)
 		}
 		nodeSet[n.ID] = true
 	}

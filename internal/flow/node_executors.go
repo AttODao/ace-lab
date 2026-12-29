@@ -27,15 +27,21 @@ import (
 
 // AgentNodeRequest supplies execution context for an agent node.
 type AgentNodeRequest struct {
-	RunID        string
-	NodeID       string
-	ProjectID    string
-	WorktreePath string
-	SessionID    string
-	Prompt       string
-	Attempt      int
-	ErrorExcerpt string
-	Strikes      int
+	RunID            string
+	NodeID           string
+	ProjectID        string
+	WorktreePath     string
+	SessionID        string
+	Prompt           string
+	Attempt          int
+	ErrorExcerpt     string
+	Strikes          int
+	EngineID         string
+	ModelID          string
+	Effort           string
+	FallbackEngineID string
+	FallbackModelID  string
+	FallbackEffort   string
 	// AfterTurn, when non-nil, is invoked by ACPAgentNodeRunner right after RunTurn
 	// succeeds and BEFORE StopSession releases the ACP worker (for checkpoint capture).
 	AfterTurn func(ctx context.Context, res AgentNodeResult) error
@@ -368,14 +374,50 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		return nil
 	}
 
+	engineID := strings.TrimSpace(spec.EngineID)
+	modelID := strings.TrimSpace(spec.ModelID)
+	effort := strings.TrimSpace(spec.Effort)
+	fallbackEngineID := strings.TrimSpace(spec.FallbackEngineID)
+	fallbackModelID := strings.TrimSpace(spec.FallbackModelID)
+	fallbackEffort := strings.TrimSpace(spec.FallbackEffort)
+	strikes := 0
+	if e != nil && e.store != nil {
+		nv, gerr := e.checkNodeExists(ctx, runID, spec.ID)
+		if gerr != nil {
+			if ctx.Err() != nil {
+				return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+			}
+			if !errors.Is(gerr, ErrFlowRunNotFound) && !errors.Is(gerr, ErrFlowNodeNotFound) {
+				return NodeOutcome{Status: "failed", ErrSummary: gerr.Error(), OutputExcerpt: gerr.Error(), Err: gerr}
+			}
+		} else {
+			if nv.ConsecutiveGateFailures > 0 {
+				strikes = nv.ConsecutiveGateFailures
+			}
+			engineID = firstNonEmpty(engineID, nv.EngineID)
+			modelID = firstNonEmpty(modelID, nv.ModelID)
+			effort = firstNonEmpty(effort, nv.Effort)
+			fallbackEngineID = firstNonEmpty(fallbackEngineID, nv.FallbackEngineID)
+			fallbackModelID = firstNonEmpty(fallbackModelID, nv.FallbackModelID)
+			fallbackEffort = firstNonEmpty(fallbackEffort, nv.FallbackEffort)
+		}
+	}
+
 	res, aerr := e.agents.RunAgentNode(ctx, AgentNodeRequest{
-		RunID:        runID,
-		NodeID:       spec.ID,
-		ProjectID:    spec.ProjectID,
-		WorktreePath: wtPath,
-		SessionID:    sessID,
-		Prompt:       spec.PromptSpec,
-		AfterTurn:    captureNodeCP,
+		RunID:            runID,
+		NodeID:           spec.ID,
+		ProjectID:        spec.ProjectID,
+		WorktreePath:     wtPath,
+		SessionID:        sessID,
+		Prompt:           spec.PromptSpec,
+		Strikes:          strikes,
+		EngineID:         engineID,
+		ModelID:          modelID,
+		Effort:           effort,
+		FallbackEngineID: fallbackEngineID,
+		FallbackModelID:  fallbackModelID,
+		FallbackEffort:   fallbackEffort,
+		AfterTurn:        captureNodeCP,
 	})
 	if aerr != nil || res.Failed {
 		if ctx.Err() != nil {
@@ -573,18 +615,80 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 					return cerr
 				}
 			}
+			repairEngineID := strings.TrimSpace(spec.EngineID)
+			repairModelID := strings.TrimSpace(spec.ModelID)
+			repairEffort := strings.TrimSpace(spec.Effort)
+			repairFallbackEngineID := strings.TrimSpace(spec.FallbackEngineID)
+			repairFallbackModelID := strings.TrimSpace(spec.FallbackModelID)
+			repairFallbackEffort := strings.TrimSpace(spec.FallbackEffort)
+			if e != nil && e.store != nil {
+				rv, gerr := e.GetRun(ctx, runID)
+				if gerr != nil {
+					if ctx.Err() != nil {
+						return NodeOutcome{Status: "canceled", ErrSummary: "canceled", ExitCode: &ec, OutputExcerpt: combined, Err: ctx.Err()}
+					}
+					if !errors.Is(gerr, ErrFlowRunNotFound) {
+						return NodeOutcome{
+							Status:          "failed",
+							ErrSummary:      gerr.Error(),
+							ExitCode:        &ec,
+							OutputExcerpt:   combined,
+							Err:             fmt.Errorf("flow: exec node %s resolve repair routing: %w", spec.ID, gerr),
+							AlreadyRecorded: true,
+						}
+					}
+				} else {
+					byID := make(map[string]NodeView, len(rv.Nodes))
+					for _, nv := range rv.Nodes {
+						byID[nv.ID] = nv
+					}
+					if curNV, ok := byID[spec.ID]; ok {
+						repairEngineID = firstNonEmpty(repairEngineID, curNV.EngineID)
+						repairModelID = firstNonEmpty(repairModelID, curNV.ModelID)
+						repairEffort = firstNonEmpty(repairEffort, curNV.Effort)
+						repairFallbackEngineID = firstNonEmpty(repairFallbackEngineID, curNV.FallbackEngineID)
+						repairFallbackModelID = firstNonEmpty(repairFallbackModelID, curNV.FallbackModelID)
+						repairFallbackEffort = firstNonEmpty(repairFallbackEffort, curNV.FallbackEffort)
+					}
+					if upAgent, ok := findUpstreamAgentNode(spec.ID, byID, rv.Edges); ok {
+						e.mu.Lock()
+						upMeta, hasUpMeta := e.nodeMeta[nodeMetaKey(runID, upAgent.ID)]
+						e.mu.Unlock()
+						repairEngineID = firstNonEmpty(repairEngineID, upAgent.EngineID)
+						repairModelID = firstNonEmpty(repairModelID, upAgent.ModelID)
+						repairEffort = firstNonEmpty(repairEffort, upAgent.Effort)
+						repairFallbackEngineID = firstNonEmpty(repairFallbackEngineID, upAgent.FallbackEngineID)
+						repairFallbackModelID = firstNonEmpty(repairFallbackModelID, upAgent.FallbackModelID)
+						repairFallbackEffort = firstNonEmpty(repairFallbackEffort, upAgent.FallbackEffort)
+						if hasUpMeta {
+							repairEngineID = firstNonEmpty(repairEngineID, upMeta.EngineID)
+							repairModelID = firstNonEmpty(repairModelID, upMeta.ModelID)
+							repairEffort = firstNonEmpty(repairEffort, upMeta.Effort)
+							repairFallbackEngineID = firstNonEmpty(repairFallbackEngineID, upMeta.FallbackEngineID)
+							repairFallbackModelID = firstNonEmpty(repairFallbackModelID, upMeta.FallbackModelID)
+							repairFallbackEffort = firstNonEmpty(repairFallbackEffort, upMeta.FallbackEffort)
+						}
+					}
+				}
+			}
 			lastRepairSID = repairSID
 			repRes, agentErr := e.agents.RunAgentNode(ctx, AgentNodeRequest{
-				RunID:        runID,
-				NodeID:       spec.ID + "-repair",
-				ProjectID:    spec.ProjectID,
-				WorktreePath: execWT,
-				SessionID:    repairSID,
-				Prompt:       repairPrompt,
-				Attempt:      strikes,
-				ErrorExcerpt: msg,
-				Strikes:      strikes,
-				AfterTurn:    captureRepairCP,
+				RunID:            runID,
+				NodeID:           spec.ID + "-repair",
+				ProjectID:        spec.ProjectID,
+				WorktreePath:     execWT,
+				SessionID:        repairSID,
+				Prompt:           repairPrompt,
+				Attempt:          strikes,
+				ErrorExcerpt:     msg,
+				Strikes:          strikes,
+				EngineID:         repairEngineID,
+				ModelID:          repairModelID,
+				Effort:           repairEffort,
+				FallbackEngineID: repairFallbackEngineID,
+				FallbackModelID:  repairFallbackModelID,
+				FallbackEffort:   repairFallbackEffort,
+				AfterTurn:        captureRepairCP,
 			})
 			if strings.TrimSpace(repRes.SessionID) != "" {
 				lastRepairSID = strings.TrimSpace(repRes.SessionID)
@@ -974,6 +1078,13 @@ func resolveBranchWorktree(nodeID string, nodesByID map[string]NodeView, edges [
 		queue = append(queue, parents[cur]...)
 	}
 	return fallbackWT
+}
+
+func firstNonEmpty(primary, fallback string) string {
+	if v := strings.TrimSpace(primary); v != "" {
+		return v
+	}
+	return strings.TrimSpace(fallback)
 }
 
 func findUpstreamAgentNode(nodeID string, nodesByID map[string]NodeView, edges []EdgeSpec) (NodeView, bool) {

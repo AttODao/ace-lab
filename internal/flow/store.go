@@ -250,13 +250,23 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 		if n.ResourceLock != "" {
 			resLockPtr = sql.NullString{String: n.ResourceLock, Valid: true}
 		}
+		engineID := strings.TrimSpace(n.EngineID)
+		modelID := strings.TrimSpace(n.ModelID)
+		effort := strings.TrimSpace(n.Effort)
+		fallbackEngineID := strings.TrimSpace(n.FallbackEngineID)
+		fallbackModelID := strings.TrimSpace(n.FallbackModelID)
+		fallbackEffort := strings.TrimSpace(n.FallbackEffort)
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO flow_nodes(
 				id, run_id, wave_index, node_kind, project_id, repo_path, lock_class, resource_lock,
-				title, prompt_spec, status, resolution_state, consecutive_gate_failures, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?);`,
+				title, prompt_spec, engine_id, model_id, effort,
+				fallback_engine_id, fallback_model_id, fallback_effort,
+				status, resolution_state, consecutive_gate_failures, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?);`,
 			n.ID, runID, waves[n.ID], kind, projPtr, repoPtr, lockClass, resLockPtr,
-			n.Title, n.PromptSpec, ResolutionUnresolved, nowUnix,
+			n.Title, n.PromptSpec, engineID, modelID, effort,
+			fallbackEngineID, fallbackModelID, fallbackEffort,
+			ResolutionUnresolved, nowUnix,
 		); err != nil {
 			return RunView{}, fmt.Errorf("flow: insert flow_node %s: %w", n.ID, err)
 		}
@@ -315,6 +325,12 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 		if c.LockClass == "" {
 			c.LockClass = "light"
 		}
+		c.EngineID = strings.TrimSpace(c.EngineID)
+		c.ModelID = strings.TrimSpace(c.ModelID)
+		c.Effort = strings.TrimSpace(c.Effort)
+		c.FallbackEngineID = strings.TrimSpace(c.FallbackEngineID)
+		c.FallbackModelID = strings.TrimSpace(c.FallbackModelID)
+		c.FallbackEffort = strings.TrimSpace(c.FallbackEffort)
 		e.nodeMeta[nodeMetaKey(runID, c.ID)] = c
 	}
 	e.mu.Unlock()
@@ -430,6 +446,8 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 		SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
 		       n.lock_class, COALESCE(m.backend, ''), COALESCE(m.argv_json, ''), COALESCE(m.env_json, ''),
 		       n.resource_lock, n.title, n.prompt_spec,
+		       COALESCE(n.engine_id, ''), COALESCE(n.model_id, ''), COALESCE(n.effort, ''),
+		       COALESCE(n.fallback_engine_id, ''), COALESCE(n.fallback_model_id, ''), COALESCE(n.fallback_effort, ''),
 		       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
 		       n.completed_order, n.error_summary, n.updated_at,
 		       COALESCE(m.started_at, 0), COALESCE(m.finished_at, 0), m.exit_code,
@@ -455,6 +473,8 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 			&nv.ID, &nv.RunID, &nv.WaveIndex, &nv.Kind, &projID, &repoPath, &wtPath,
 			&nv.LockClass, &nv.Backend, &argvJSON, &envJSON,
 			&resLock, &nv.Title, &nv.PromptSpec,
+			&nv.EngineID, &nv.ModelID, &nv.Effort,
+			&nv.FallbackEngineID, &nv.FallbackModelID, &nv.FallbackEffort,
 			&workerSID, &nv.Status, &nv.ResolutionState, &nv.ConsecutiveGateFailures,
 			&compOrder, &errSum, &nv.UpdatedAt,
 			&nv.StartedAt, &nv.FinishedAt, &exitCode,
@@ -553,16 +573,22 @@ func (e *FlowEngine) checkNodeExists(ctx context.Context, runID, nodeID string) 
 
 func nodeSpecFromView(nv NodeView) NodeSpec {
 	spec := NodeSpec{
-		ID:           nv.ID,
-		Kind:         nv.Kind,
-		RepoPath:     nv.RepoPath,
-		LockClass:    nv.LockClass,
-		Backend:      nv.Backend,
-		ResourceLock: nv.ResourceLock,
-		Title:        nv.Title,
-		PromptSpec:   nv.PromptSpec,
-		Argv:         slices.Clone(nv.Argv),
-		Env:          maps.Clone(nv.Env),
+		ID:               nv.ID,
+		Kind:             nv.Kind,
+		RepoPath:         nv.RepoPath,
+		LockClass:        nv.LockClass,
+		Backend:          nv.Backend,
+		ResourceLock:     nv.ResourceLock,
+		Title:            nv.Title,
+		PromptSpec:       nv.PromptSpec,
+		Argv:             slices.Clone(nv.Argv),
+		Env:              maps.Clone(nv.Env),
+		EngineID:         nv.EngineID,
+		ModelID:          nv.ModelID,
+		Effort:           nv.Effort,
+		FallbackEngineID: nv.FallbackEngineID,
+		FallbackModelID:  nv.FallbackModelID,
+		FallbackEffort:   nv.FallbackEffort,
 	}
 	if nv.ProjectID != nil {
 		spec.ProjectID = *nv.ProjectID
