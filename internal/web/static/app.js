@@ -7,46 +7,18 @@
     isSessionBusy, activeEngineID, engineSupportsSteer, isPhoneViewport
   } = AceLab;
 
-  const VALID_SETTINGS_SECTIONS = new Set(['models', 'appearance', 'behavior', 'system']);
+  const VALID_SETTINGS_SECTIONS = new Set(['models', 'providers', 'plugins', 'behavior', 'appearance', 'runtime']);
   const VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'macros', 'rules']);
   const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'swarm', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
-  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
-  const SETTINGS_ENUM_FIELDS = new Set([
-    'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display'
-  ]);
-  const SETTINGS_BOOL_FIELDS = new Set([
-    'code_wrap', 'default_unattended', 'hide_flow_sessions', 'notify_sound'
-  ]);
-  const SETTINGS_CONCURRENCY_FIELDS = new Set([
-    'max_warm_workers', 'light_concurrency', 'heavy_concurrency'
-  ]);
-  const SETTINGS_RETENTION_META = {
-    flow_session_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_session_retention_hours', defaultFallback: 72 },
-    flow_node_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_node_retention_hours', defaultFallback: 168 },
-    flow_node_auto_dismiss_hours: { min: 1, max: 720, allowZero: false, defaultKey: 'default_flow_node_auto_dismiss_hours', defaultFallback: 24 },
-    session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 }
-  };
-  let settingsResetTimer = null;
   let lastSettingsOp = null;
 
-  function defaultRetentionValue(field) {
-    const meta = SETTINGS_RETENTION_META[field];
-    if (!meta) return 0;
-    const sys = (state.settingsPayload && state.settingsPayload.system_info) || null;
-    if (sys && typeof sys[meta.defaultKey] === 'number' && Number.isFinite(sys[meta.defaultKey])) {
-      const defNum = Math.trunc(sys[meta.defaultKey]);
-      if (meta.allowZero ? defNum >= 0 : defNum > 0) return defNum;
+  function normalizeSettingsSection(raw) {
+    if (typeof AceLab.normalizeSettingsSection === 'function') {
+      return AceLab.normalizeSettingsSection(raw);
     }
-    return meta.defaultFallback;
-  }
-
-  function currentRetentionEffective(field) {
-    const meta = SETTINGS_RETENTION_META[field];
-    if (!meta) return 0;
-    const s = state.settings || {};
-    const raw = Number(s[field] || 0);
-    if (Number.isInteger(raw) && raw > 0) return raw;
-    return defaultRetentionValue(field);
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'system') return 'runtime';
+    return VALID_SETTINGS_SECTIONS.has(s) ? s : '';
   }
 
   function ico(name, size) {
@@ -70,7 +42,7 @@
     } catch (err) {
       rawHash = '';
     }
-    const m = /^#(sessions|chat|flow|swarm(?:\/([A-Za-z0-9._-]+))?|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
+    const m = /^#(sessions|chat|flow|swarm(?:\/([A-Za-z0-9._-]+))?|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|providers|plugins|behavior|appearance|runtime|system))?)$/.exec(rawHash);
     if (!m) {
       return { view: 'chat', section: null, subtab: null, profileId: null, swarmId: null, explicit: false };
     }
@@ -90,7 +62,7 @@
     const swarmId = m[2] || null;
     const subtab = m[3] || null;
     const profileId = m[4] || null;
-    const section = m[5] || null;
+    const section = m[5] ? normalizeSettingsSection(m[5]) : null;
     if (view === 'sessions' && !isPhoneViewport()) {
       view = 'chat';
     }
@@ -116,8 +88,9 @@
         swarmId = optsOrSection.swarmId || null;
       }
       let nextHash = `#${view}`;
-      if (view === 'settings' && section && VALID_SETTINGS_SECTIONS.has(section)) {
-        nextHash = `#settings/${section}`;
+      const normSec = view === 'settings' ? normalizeSettingsSection(section) : '';
+      if (view === 'settings' && normSec && VALID_SETTINGS_SECTIONS.has(normSec)) {
+        nextHash = `#settings/${normSec}`;
       } else if (view === 'knowledge' && subtab && VALID_KNOWLEDGE_SUBTABS.has(subtab)) {
         nextHash = `#knowledge/${subtab}`;
       } else if (view === 'profiles' && typeof profileId === 'string' && profileId.trim() !== '') {
@@ -137,21 +110,9 @@
     }
   }
 
-  function disarmSettingsReset() {
-    if (settingsResetTimer) {
-      clearTimeout(settingsResetTimer);
-      settingsResetTimer = null;
-    }
-    if (state.settingsResetArmedUntil > 0) {
-      state.settingsResetArmedUntil = 0;
-      if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
-        AceLab.renderSettingsView();
-      }
-    }
-  }
-
   function dispatchSettingsPatch(partialPatch) {
     lastSettingsOp = { kind: 'patch', patch: partialPatch };
+    state.lastSettingsOp = lastSettingsOp;
     if (typeof AceLab.patchSettings === 'function') {
       return AceLab.patchSettings(partialPatch);
     }
@@ -164,7 +125,7 @@
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     const prevView = state.view;
     if (prevView === 'settings' && v !== 'settings') {
-      disarmSettingsReset();
+      if (typeof AceLab.disarmSettingsReset === 'function') AceLab.disarmSettingsReset();
     }
     if (prevView === 'flow' && v !== 'flow') {
       state.flowNeedsInitialNowScroll = true;
@@ -179,8 +140,11 @@
         state.flowNeedsInitialNowScroll = true;
       }
     }
-    if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
-      state.settingsSection = options.section;
+    if (v === 'settings' && options.section) {
+      const normSec = normalizeSettingsSection(options.section);
+      if (normSec && VALID_SETTINGS_SECTIONS.has(normSec)) {
+        state.settingsSection = normSec;
+      }
     }
     const validSubtab = options.subtab && VALID_KNOWLEDGE_SUBTABS.has(options.subtab) ? options.subtab : null;
     if (v === 'knowledge' && validSubtab) {
@@ -233,9 +197,12 @@
         Promise.resolve(AceLab.loadSwarms()).catch((err) => showToast((err && err.message) || String(err), true));
       }
     }
-    if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
-      if (typeof AceLab.scrollToSettingsSection === 'function') {
-        AceLab.scrollToSettingsSection(options.section);
+    if (v === 'settings' && options.section) {
+      const normScrollSec = normalizeSettingsSection(options.section);
+      if (normScrollSec && VALID_SETTINGS_SECTIONS.has(normScrollSec)) {
+        if (typeof AceLab.scrollToSettingsSection === 'function') {
+          AceLab.scrollToSettingsSection(normScrollSec);
+        }
       }
     }
   }
@@ -425,7 +392,7 @@
           return;
         }
         if (state.settingsResetArmedUntil > 0) {
-          disarmSettingsReset();
+          if (typeof AceLab.disarmSettingsReset === 'function') AceLab.disarmSettingsReset();
           return;
         }
         if (state.view === 'flow' && state.selectedNodeId) {
@@ -504,9 +471,6 @@
       if (evt.target && evt.target.id === 'inline-rename-in' && state.renamingSid) {
         AceLab.commitInlineRename(evt.target);
       }
-      if (evt.target && evt.target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
-        disarmSettingsReset();
-      }
       AceLab.hideHandoffReplyPreview(evt);
     });
 
@@ -573,35 +537,6 @@
       if (evt.target.id === 'project-filter' || (evt.target.dataset && evt.target.dataset.phoneFilter === '1')) {
         state.projectFilter = evt.target.value || 'ALL';
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
-        return;
-      }
-      if (evt.target && evt.target.dataset && evt.target.dataset.settingsRetentionField) {
-        const field = String(evt.target.dataset.settingsRetentionField || '').trim();
-        const meta = SETTINGS_RETENTION_META[field];
-        if (!meta) return;
-        const curEff = currentRetentionEffective(field);
-        const rawText = String(evt.target.value !== undefined ? evt.target.value : '').trim();
-        const validInt = /^\d+$/.test(rawText);
-        const parsed = validInt ? Number(rawText) : Number.NaN;
-        const inRange = validInt && Number.isInteger(parsed) && (
-          (meta.allowZero && parsed === 0) || (parsed >= meta.min && parsed <= meta.max)
-        );
-        if (!inRange) {
-          evt.target.value = String(curEff);
-          const errMsg = typeof AceLab.t === 'function'
-            ? AceLab.t('settings.retention.invalid_range', { min: meta.min, max: meta.max })
-            : `Enter a whole number between ${meta.min} and ${meta.max} hours.`;
-          showToast(errMsg, true);
-          if (typeof AceLab.renderSettingsView === 'function') {
-            AceLab.renderSettingsView();
-          }
-          return;
-        }
-        evt.target.value = String(parsed);
-        if (parsed !== curEff && typeof AceLab.patchSettings === 'function') {
-          const patchVal = (!meta.allowZero && parsed === defaultRetentionValue(field)) ? 0 : parsed;
-          Promise.resolve(dispatchSettingsPatch({ [field]: patchVal })).catch((err) => showToast((err && err.message) || String(err), true));
-        }
         return;
       }
     });

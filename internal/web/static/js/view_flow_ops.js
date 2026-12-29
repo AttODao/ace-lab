@@ -2892,6 +2892,9 @@
     if (view === 'profiles') {
       return Boolean(state.profileDirty) || isActiveFormControlInHost('profiles-host');
     }
+    if (view === 'settings') {
+      return Boolean(typeof AceLab.hasActiveSettingsEditor === 'function' && AceLab.hasActiveSettingsEditor()) || isActiveFormControlInHost('settings-host');
+    }
     return false;
   }
 
