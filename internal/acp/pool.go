@@ -51,25 +51,28 @@ func isSessionLoadNotFoundErr(err error) bool {
 	}
 	var rpcErr *RPCError
 	if errors.As(err, &rpcErr) {
+		msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
 		if rpcErr.Code == -32002 || rpcErr.Code == -32004 {
-			return true
-		}
-		msg := strings.ToLower(rpcErr.Message)
-		for _, needle := range []string{
-			"session not found",
-			"not found",
-			"no such session",
-			"unknown session",
-			"does not exist",
-			"expired",
-		} {
-			if strings.Contains(msg, needle) {
+			// Known session-scoped RPC codes: accept an empty or session-scoped
+			// message, but never swallow unrelated resource failures such as
+			// "model not found", "token expired" or "quota expired".
+			if msg == "" ||
+				strings.Contains(msg, "session") ||
+				msg == "not found" ||
+				msg == "resource not found" {
 				return true
 			}
 		}
-		return false
+		return hasSessionScopedNotFoundPhrase(msg)
 	}
-	msg := strings.ToLower(err.Error())
+	return hasSessionScopedNotFoundPhrase(strings.ToLower(err.Error()))
+}
+
+// hasSessionScopedNotFoundPhrase reports whether msg contains explicit
+// session-scoped missing/expired phrasing, so that generic provider errors
+// (for example "model not found" or "quota expired") are never misclassified
+// as a stale provider session.
+func hasSessionScopedNotFoundPhrase(msg string) bool {
 	for _, needle := range []string{
 		"session not found",
 		"no such session",
