@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -1421,5 +1422,1277 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, "simulated controller failure") {
 			t.Fatalf("expected controller error for %s, got %+v", tc.name, r)
 		}
+	}
+}
+
+type stubSwarmController struct {
+	mu sync.Mutex
+
+	startCalls     atomic.Int64
+	waitCalls      atomic.Int64
+	getCalls       atomic.Int64
+	listCalls      atomic.Int64
+	controlCalls   atomic.Int64
+	postCalls      atomic.Int64
+	readBoardCalls atomic.Int64
+
+	lastStart              mcp.SwarmStartRequest
+	lastWaitRunID          string
+	lastWaitTimeout        time.Duration
+	lastGetRunID           string
+	lastGetIncludeEntries  bool
+	lastGetSinceSeq        int64
+	lastGetLimit           int
+	lastListActiveOnly     bool
+	lastListOriginSession  string
+	lastListLimit          int
+	lastControl            mcp.SwarmControlRequest
+	lastPostSessionID      string
+	lastPostEntry          mcp.SwarmEntryInput
+	lastReadBoardSessionID string
+	lastReadBoardSinceSeq  int64
+	lastReadBoardLimit     int
+
+	startResp    *mcp.SwarmRunInfo
+	waitResp     *mcp.SwarmRunInfo
+	getResp      *mcp.SwarmRunInfo
+	listResp     []mcp.SwarmRunSummary
+	controlResp  *mcp.SwarmRunInfo
+	postResp     *mcp.SwarmBoardEntry
+	boardEntries []mcp.SwarmBoardEntry
+	boardNextSeq int64
+	err          error
+}
+
+func (s *stubSwarmController) totalCalls() int64 {
+	return s.startCalls.Load() +
+		s.waitCalls.Load() +
+		s.getCalls.Load() +
+		s.listCalls.Load() +
+		s.controlCalls.Load() +
+		s.postCalls.Load() +
+		s.readBoardCalls.Load()
+}
+
+func (s *stubSwarmController) setErr(err error) {
+	s.mu.Lock()
+	s.err = err
+	s.mu.Unlock()
+}
+
+func (s *stubSwarmController) StartRun(_ context.Context, req mcp.SwarmStartRequest) (mcp.SwarmRunInfo, error) {
+	s.startCalls.Add(1)
+	s.mu.Lock()
+	s.lastStart = req
+	resp := s.startResp
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return mcp.SwarmRunInfo{}, err
+	}
+	if resp != nil {
+		return *resp, nil
+	}
+	return mcp.SwarmRunInfo{
+		ID:            "swarm-stub-1",
+		Kind:          req.Kind,
+		Preset:        req.Preset,
+		IsolationMode: req.IsolationMode,
+		Title:         req.Title,
+		Goal:          req.Goal,
+		WorktreePath:  req.WorktreePath,
+		DiffRef:       req.DiffRef,
+		Status:        "completed",
+		Members:       []mcp.SwarmMemberInfo{},
+	}, nil
+}
+
+func (s *stubSwarmController) WaitRun(_ context.Context, runID string, timeout time.Duration) (mcp.SwarmRunInfo, error) {
+	s.waitCalls.Add(1)
+	s.mu.Lock()
+	s.lastWaitRunID = runID
+	s.lastWaitTimeout = timeout
+	resp := s.waitResp
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return mcp.SwarmRunInfo{}, err
+	}
+	if resp != nil {
+		out := *resp
+		out.ID = runID
+		return out, nil
+	}
+	return mcp.SwarmRunInfo{
+		ID:      runID,
+		Status:  "completed",
+		Members: []mcp.SwarmMemberInfo{},
+	}, nil
+}
+
+func (s *stubSwarmController) GetRun(_ context.Context, runID string, includeEntries bool, sinceSeq int64, limit int) (mcp.SwarmRunInfo, error) {
+	s.getCalls.Add(1)
+	s.mu.Lock()
+	s.lastGetRunID = runID
+	s.lastGetIncludeEntries = includeEntries
+	s.lastGetSinceSeq = sinceSeq
+	s.lastGetLimit = limit
+	resp := s.getResp
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return mcp.SwarmRunInfo{}, err
+	}
+	if resp != nil {
+		out := *resp
+		out.ID = runID
+		return out, nil
+	}
+	return mcp.SwarmRunInfo{
+		ID:      runID,
+		Status:  "running",
+		Members: []mcp.SwarmMemberInfo{},
+	}, nil
+}
+
+func (s *stubSwarmController) ListRuns(_ context.Context, activeOnly bool, originSessionID string, limit int) ([]mcp.SwarmRunSummary, error) {
+	s.listCalls.Add(1)
+	s.mu.Lock()
+	s.lastListActiveOnly = activeOnly
+	s.lastListOriginSession = originSessionID
+	s.lastListLimit = limit
+	resp := s.listResp
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil {
+		return resp, nil
+	}
+	return []mcp.SwarmRunSummary{{
+		ID:            "swarm-stub-1",
+		Kind:          "review",
+		IsolationMode: "blind",
+		Title:         "Stub Swarm",
+		Status:        "running",
+		MemberCount:   3,
+		DoneCount:     1,
+	}}, nil
+}
+
+func (s *stubSwarmController) ControlRun(_ context.Context, req mcp.SwarmControlRequest) (mcp.SwarmRunInfo, error) {
+	s.controlCalls.Add(1)
+	s.mu.Lock()
+	s.lastControl = req
+	resp := s.controlResp
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return mcp.SwarmRunInfo{}, err
+	}
+	if resp != nil {
+		out := *resp
+		out.ID = req.RunID
+		return out, nil
+	}
+	status := "running"
+	if req.Action == "cancel" {
+		status = "cancelled"
+	}
+	return mcp.SwarmRunInfo{
+		ID:      req.RunID,
+		Status:  status,
+		Members: []mcp.SwarmMemberInfo{},
+	}, nil
+}
+
+func (s *stubSwarmController) PostEntry(_ context.Context, sessionID string, entry mcp.SwarmEntryInput) (mcp.SwarmBoardEntry, error) {
+	s.postCalls.Add(1)
+	s.mu.Lock()
+	s.lastPostSessionID = sessionID
+	s.lastPostEntry = entry
+	resp := s.postResp
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return mcp.SwarmBoardEntry{}, err
+	}
+	if resp != nil {
+		return *resp, nil
+	}
+	return mcp.SwarmBoardEntry{
+		Seq:             1,
+		RunID:           "swarm-stub-1",
+		MemberID:        "member-1",
+		EntryKind:       entry.EntryKind,
+		Severity:        entry.Severity,
+		Category:        entry.Category,
+		FilePath:        entry.FilePath,
+		LineStart:       entry.LineStart,
+		LineEnd:         entry.LineEnd,
+		Symbol:          entry.Symbol,
+		Title:           entry.Title,
+		Detail:          entry.Detail,
+		EvidenceSnippet: entry.EvidenceSnippet,
+		SuggestedFix:    entry.SuggestedFix,
+		Confidence:      entry.Confidence,
+		CreatedAt:       1700002000,
+	}, nil
+}
+
+func (s *stubSwarmController) ReadBoard(_ context.Context, sessionID string, sinceSeq int64, limit int) ([]mcp.SwarmBoardEntry, int64, error) {
+	s.readBoardCalls.Add(1)
+	s.mu.Lock()
+	s.lastReadBoardSessionID = sessionID
+	s.lastReadBoardSinceSeq = sinceSeq
+	s.lastReadBoardLimit = limit
+	entries := s.boardEntries
+	nextSeq := s.boardNextSeq
+	err := s.err
+	s.mu.Unlock()
+	if err != nil {
+		return nil, 0, err
+	}
+	return entries, nextSeq, nil
+}
+
+func callMCPToolRPC(t *testing.T, srv *mcp.Server, sid, name string, args any) mcp.CallToolResult {
+	t.Helper()
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal args for %s: %v", name, err)
+	}
+	params, err := json.Marshal(map[string]any{
+		"name":      name,
+		"arguments": json.RawMessage(rawArgs),
+	})
+	if err != nil {
+		t.Fatalf("marshal params for %s: %v", name, err)
+	}
+	resp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  params,
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error for %s: %+v", name, resp.Error)
+	}
+	res, ok := resp.Result.(mcp.CallToolResult)
+	if !ok {
+		t.Fatalf("unexpected result type %T for %s", resp.Result, name)
+	}
+	return res
+}
+
+func listMCPToolNamesRPC(t *testing.T, srv *mcp.Server, sid string) []string {
+	t.Helper()
+	resp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/list",
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected tools/list RPC error for %s: %+v", sid, resp.Error)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tools/list result type %T", resp.Result)
+	}
+	defs, ok := resMap["tools"].([]mcp.ToolDefinition)
+	if !ok {
+		t.Fatalf("unexpected tools/list tools field type %T", resMap["tools"])
+	}
+	out := make([]string, len(defs))
+	for i, d := range defs {
+		out[i] = d.Name
+	}
+	return out
+}
+
+func makeSwarmLenses(n int) []map[string]any {
+	lenses := make([]map[string]any, n)
+	for i := range n {
+		lenses[i] = map[string]any{
+			"id":           fmt.Sprintf("lens-%d", i+1),
+			"title":        fmt.Sprintf("Lens %d", i+1),
+			"prompt_focus": fmt.Sprintf("focus %d", i+1),
+		}
+	}
+	return lenses
+}
+
+func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
+	parentSwarmTools := []string{
+		"ace_swarm_control",
+		"ace_swarm_get",
+		"ace_swarm_list",
+		"ace_swarm_start",
+		"ace_swarm_wait",
+	}
+	workerOnlySwarmTools := []string{
+		"ace_swarm_board",
+		"ace_swarm_post",
+	}
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	minProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+
+	toolNames := func(defs []mcp.ToolDefinition) []string {
+		out := make([]string, len(defs))
+		for i, d := range defs {
+			out[i] = d.Name
+		}
+		return out
+	}
+
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	sc := &stubSwarmController{}
+	fc := &stubFlowController{}
+
+	// Wiring checks: nil rejection, idempotent SetSwarmController, WithSwarmController(nil), package-level untouched.
+	baseSrv := mcp.NewServer(nil, nil, broker)
+	if err := baseSrv.SetSwarmController(nil); err == nil {
+		t.Fatal("expected SetSwarmController(nil) to fail")
+	}
+	if err := baseSrv.SetSwarmController(sc); err != nil {
+		t.Fatalf("SetSwarmController: %v", err)
+	}
+	if err := baseSrv.SetSwarmController(sc); err != nil {
+		t.Fatalf("second SetSwarmController should be idempotent, got: %v", err)
+	}
+	nilOptSrv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(nil))
+	if errs := nilOptSrv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("WithSwarmController(nil) ExtraToolErrors = %v", errs)
+	}
+	if names := toolNames(nilOptSrv.ListTools(stdProf)); slices.Contains(names, "ace_swarm_start") {
+		t.Fatalf("WithSwarmController(nil) unexpectedly registered swarm tools: %v", names)
+	}
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
+		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	}
+
+	srv := mcp.NewServer(nil, nil, broker,
+		mcp.WithFlowController(fc),
+		mcp.WithSwarmController(sc),
+	)
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
+	if minNames := toolNames(srv.ListTools(minProf)); slices.Contains(minNames, "ace_swarm_start") || slices.Contains(minNames, "ace_swarm_list") {
+		t.Fatalf("minimal preset must hide parent swarm tools, got %v", minNames)
+	}
+
+	wt := t.TempDir()
+	proj := "demo-proj"
+	reg := func(sid string, mutate func(*mcp.SessionState)) {
+		t.Helper()
+		st := &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sid,
+				PrimaryProjectID: &proj,
+				WorktreePath:     wt,
+				Mode:             "act",
+				EditStrategyMode: edit.ModeFuzzy4Stage,
+			},
+			Profile:     stdProf,
+			TurnSeq:     1,
+			Interactive: true,
+		}
+		if mutate != nil {
+			mutate(st)
+		}
+		if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+
+	reg("s-parent-ask", func(st *mcp.SessionState) {
+		st.Policy.Mode = "ask_plan"
+	})
+	reg("s-parent-act", nil)
+	reg("s-flow-worker", func(st *mcp.SessionState) {
+		st.IsFlowWorker = true
+		st.Interactive = false
+	})
+	reg("s-swarm-blind", func(st *mcp.SessionState) {
+		st.IsSwarmWorker = true
+		st.SwarmIsolationMode = "blind"
+		st.Interactive = false
+	})
+	reg("s-swarm-shared", func(st *mcp.SessionState) {
+		st.IsSwarmWorker = true
+		st.SwarmIsolationMode = "shared_board"
+		st.Interactive = false
+	})
+
+	// 1a. Parent interactive sessions (ask_plan & act): expose start/wait/get/list/control, hide post & board.
+	for _, sid := range []string{"s-parent-ask", "s-parent-act"} {
+		names := listMCPToolNamesRPC(t, srv, sid)
+		if !slices.IsSorted(names) {
+			t.Fatalf("%s tools/list not sorted: %v", sid, names)
+		}
+		if direct := toolNames(srv.ListToolsForSession(sid)); !slices.Equal(names, direct) {
+			t.Fatalf("%s RPC tools/list %v != ListToolsForSession %v", sid, names, direct)
+		}
+		for _, want := range parentSwarmTools {
+			if !slices.Contains(names, want) {
+				t.Fatalf("%s missing %s: %v", sid, want, names)
+			}
+		}
+		for _, hidden := range workerOnlySwarmTools {
+			if slices.Contains(names, hidden) {
+				t.Fatalf("%s must hide %s: %v", sid, hidden, names)
+			}
+			if r := callMCPToolRPC(t, srv, sid, hidden, map[string]any{"entry_kind": "note", "title": "blocked"}); !r.IsError {
+				t.Fatalf("%s should refuse %s: %+v", sid, hidden, r)
+			}
+		}
+	}
+
+	// 1b. Flow worker (IsFlowWorker=true): hides and refuses all ace_swarm_* tools with 0 controller calls.
+	flowWorkerNames := listMCPToolNamesRPC(t, srv, "s-flow-worker")
+	for _, tool := range append(slices.Clone(parentSwarmTools), workerOnlySwarmTools...) {
+		if slices.Contains(flowWorkerNames, tool) {
+			t.Fatalf("flow worker must hide %s: %v", tool, flowWorkerNames)
+		}
+		if r := callMCPToolRPC(t, srv, "s-flow-worker", tool, map[string]any{}); !r.IsError {
+			t.Fatalf("flow worker should refuse %s: %+v", tool, r)
+		}
+	}
+
+	// 1c. Blind swarm worker: exposes ONLY ace_macro, ace_read, ace_shell, ace_swarm_post; refuses everything else.
+	wantBlind := []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_post"}
+	if got := listMCPToolNamesRPC(t, srv, "s-swarm-blind"); !slices.Equal(got, wantBlind) {
+		t.Fatalf("blind swarm worker tools = %v, want %v", got, wantBlind)
+	}
+	blindDenied := []string{
+		"ace_swarm_board",
+		"ace_swarm_start",
+		"ace_swarm_wait",
+		"ace_swarm_get",
+		"ace_swarm_list",
+		"ace_swarm_control",
+		"ace_edit",
+		"ace_exec",
+		"ace_fact_append",
+		"ace_request_handoff",
+		"ace_flow_create",
+		"ace_flow_add_nodes",
+		"ace_flow_list",
+		"ace_flow_get",
+		"ace_flow_wait",
+		"ace_flow_node_action",
+		"ace_flow_cancel",
+	}
+	for _, tool := range blindDenied {
+		if r := callMCPToolRPC(t, srv, "s-swarm-blind", tool, map[string]any{}); !r.IsError {
+			t.Fatalf("blind swarm worker should refuse %s: %+v", tool, r)
+		}
+	}
+
+	// 1d. Shared-board swarm worker: additionally exposes and allows ace_swarm_board with delta cursor.
+	wantShared := []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_board", "ace_swarm_post"}
+	if got := listMCPToolNamesRPC(t, srv, "s-swarm-shared"); !slices.Equal(got, wantShared) {
+		t.Fatalf("shared_board swarm worker tools = %v, want %v", got, wantShared)
+	}
+	for _, tool := range []string{"ace_swarm_start", "ace_edit", "ace_exec", "ace_fact_append", "ace_request_handoff", "ace_flow_create"} {
+		if r := callMCPToolRPC(t, srv, "s-swarm-shared", tool, map[string]any{}); !r.IsError {
+			t.Fatalf("shared_board swarm worker should refuse %s: %+v", tool, r)
+		}
+	}
+	if sc.totalCalls() != 0 || fc.createCalls.Load() != 0 || fc.addNodesCalls.Load() != 0 || fc.actionCalls.Load() != 0 || fc.cancelCalls.Load() != 0 {
+		t.Fatalf("refused visibility calls caused side effects: swarm=%d flow_create=%d", sc.totalCalls(), fc.createCalls.Load())
+	}
+
+	sc.boardEntries = []mcp.SwarmBoardEntry{{
+		Seq:       5,
+		RunID:     "swarm-stub-1",
+		MemberID:  "lens-1",
+		EntryKind: "finding",
+		Severity:  "P1",
+		Title:     "Race on shared map",
+		CreatedAt: 1700002100,
+	}}
+	sc.boardNextSeq = 7
+	boardRes := callMCPToolRPC(t, srv, "s-swarm-shared", "ace_swarm_board", map[string]any{
+		"since_seq": 4,
+		"limit":     12,
+	})
+	if boardRes.IsError {
+		t.Fatalf("shared_board ace_swarm_board failed: %+v", boardRes)
+	}
+	if sc.readBoardCalls.Load() != 1 || sc.lastReadBoardSessionID != "s-swarm-shared" || sc.lastReadBoardSinceSeq != 4 || sc.lastReadBoardLimit != 12 {
+		t.Fatalf("unexpected ReadBoard args: calls=%d sid=%q since=%d limit=%d", sc.readBoardCalls.Load(), sc.lastReadBoardSessionID, sc.lastReadBoardSinceSeq, sc.lastReadBoardLimit)
+	}
+	var boardOut struct {
+		Entries []mcp.SwarmBoardEntry `json:"entries"`
+		NextSeq int64                 `json:"next_seq"`
+	}
+	if err := json.Unmarshal([]byte(boardRes.Content[0].Text), &boardOut); err != nil {
+		t.Fatalf("decode ace_swarm_board response: %v", err)
+	}
+	if boardOut.NextSeq != 7 || len(boardOut.Entries) != 1 || boardOut.Entries[0].Seq != 5 || boardOut.Entries[0].Title != "Race on shared map" {
+		t.Fatalf("unexpected ace_swarm_board payload: %+v", boardOut)
+	}
+}
+
+func TestSwarmMCPStartValidation(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	roProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeReadOnly},
+	}
+
+	wt := t.TempDir()
+	proj := "demo-proj"
+	reg := func(sid, mode string, prof config.ModelBehaviorProfile) {
+		t.Helper()
+		if err := srv.RegisterSession(sid, "tok-"+sid, &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sid,
+				PrimaryProjectID: &proj,
+				WorktreePath:     wt,
+				Mode:             mode,
+				EditStrategyMode: prof.EditStrategy.Mode,
+			},
+			Profile:     prof,
+			TurnSeq:     1,
+			Interactive: true,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+	reg("s-ask", "ask_plan", stdProf)
+	reg("s-act", "act", stdProf)
+	reg("s-ro", "ask_plan", roProf)
+
+	// 1. All rejections must produce 0 controller calls.
+	badStartCases := []struct {
+		name     string
+		args     map[string]any
+		wantText string
+	}{
+		{"missing_goal", map[string]any{"goal": "   "}, "goal is required"},
+		{"invalid_kind", map[string]any{"goal": "audit", "kind": "deploy"}, "invalid kind"},
+		{"invalid_isolation_mode", map[string]any{"goal": "audit", "isolation_mode": "open"}, "invalid isolation_mode"},
+		{"worker_count_zero", map[string]any{"goal": "audit", "worker_count": 0}, "worker_count must be >= 1"},
+		{"worker_count_negative", map[string]any{"goal": "audit", "worker_count": -1}, "worker_count must be >= 1"},
+		{"timeout_negative", map[string]any{"goal": "audit", "timeout_sec": -5}, "timeout_sec must be >= 0"},
+		{"max_cost_negative", map[string]any{"goal": "audit", "max_cost_usd": -0.5}, "max_cost_usd"},
+		{"quorum_negative", map[string]any{"goal": "audit", "quorum": -1}, "quorum must be >= 0"},
+		{"wait_timeout_zero", map[string]any{"goal": "audit", "wait_timeout_sec": 0}, "wait_timeout_sec must be in 1..300"},
+		{"wait_timeout_over_max", map[string]any{"goal": "audit", "wait_timeout_sec": 301}, "wait_timeout_sec must be in 1..300"},
+		{"unknown_field", map[string]any{"goal": "audit", "bogus": true}, "unknown field"},
+		{"lens_invalid_effort", map[string]any{"goal": "audit", "lenses": []map[string]any{{"id": "l1", "effort": "turbo"}}}, "invalid effort"},
+		{"anchor_invalid_effort", map[string]any{"goal": "audit", "anchor": map[string]any{"id": "a1", "effort": "ultra"}}, "invalid effort"},
+		{"lens_negative_steps", map[string]any{"goal": "audit", "lenses": []map[string]any{{"id": "l1", "max_tool_steps": -1}}}, "max_tool_steps"},
+		{"duplicate_lens_id", map[string]any{"goal": "audit", "lenses": []map[string]any{{"id": "dup"}, {"id": "dup"}}}, "duplicate lens id"},
+		{"anchor_dup_lens_id", map[string]any{"goal": "audit", "lenses": []map[string]any{{"id": "m1"}}, "anchor": map[string]any{"id": "m1"}}, "duplicates a lens id"},
+	}
+	for _, tc := range badStartCases {
+		r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_start", tc.args)
+		if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, tc.wantText) {
+			t.Fatalf("case %s: expected error containing %q, got %+v", tc.name, tc.wantText, r)
+		}
+	}
+
+	// Review cap <= 5 enforced across ALL 6 trigger paths for both worker_count=6 and len(lenses)==6.
+	reviewTriggers := []struct {
+		name  string
+		extra map[string]any
+	}{
+		{"preset_review", map[string]any{"preset": "review"}},
+		{"preset_final_review", map[string]any{"preset": "final_review"}},
+		{"kind_review", map[string]any{"kind": "review"}},
+		{"custom_diff_ref", map[string]any{"kind": "custom", "diff_ref": "HEAD~1..HEAD"}},
+		{"custom_blind", map[string]any{"kind": "custom", "isolation_mode": "blind"}},
+		{"custom_anchor_adjudicates", map[string]any{"kind": "custom", "anchor_adjudicates": true}},
+	}
+	for _, trig := range reviewTriggers {
+		wcArgs := map[string]any{"goal": "review diff", "worker_count": 6}
+		for k, v := range trig.extra {
+			wcArgs[k] = v
+		}
+		if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_start", wcArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "exceeds maximum 5") {
+			t.Fatalf("%s with worker_count=6 should be rejected: %+v", trig.name, r)
+		}
+
+		lensArgs := map[string]any{"goal": "review diff", "lenses": makeSwarmLenses(6)}
+		for k, v := range trig.extra {
+			lensArgs[k] = v
+		}
+		if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_start", lensArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "exceeds maximum 5") {
+			t.Fatalf("%s with 6 lenses should be rejected: %+v", trig.name, r)
+		}
+	}
+	if sc.totalCalls() != 0 {
+		t.Fatalf("rejected ace_swarm_start calls caused side effects: %d", sc.totalCalls())
+	}
+
+	// 2. Defaults: wait=true, wait_timeout_sec=180; allowed in ask_plan, act, and read_only modes.
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_start", map[string]any{
+		"goal": "  map the architecture  ",
+	}); r.IsError {
+		t.Fatalf("ask_plan ace_swarm_start failed: %+v", r)
+	}
+	if sc.startCalls.Load() != 1 ||
+		sc.lastStart.OriginSessionID != "s-ask" ||
+		sc.lastStart.PrimaryProjectID == nil || *sc.lastStart.PrimaryProjectID != "demo-proj" ||
+		sc.lastStart.WorktreePath != wt ||
+		sc.lastStart.Goal != "map the architecture" ||
+		!sc.lastStart.Wait || sc.lastStart.WaitTimeoutSec != mcp.DefaultSwarmWaitTimeoutSec {
+		t.Fatalf("unexpected ask_plan default StartRun req: calls=%d req=%+v", sc.startCalls.Load(), sc.lastStart)
+	}
+
+	if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_start", map[string]any{
+		"goal": "background explore",
+		"wait": false,
+	}); r.IsError {
+		t.Fatalf("act ace_swarm_start wait=false failed: %+v", r)
+	}
+	if sc.lastStart.OriginSessionID != "s-act" || sc.lastStart.Wait || sc.lastStart.WaitTimeoutSec != 180 {
+		t.Fatalf("unexpected wait=false StartRun req: %+v", sc.lastStart)
+	}
+
+	if r := callMCPToolRPC(t, srv, "s-ro", "ace_swarm_start", map[string]any{
+		"goal":             "read-only inspect",
+		"wait":             true,
+		"wait_timeout_sec": 45,
+	}); r.IsError {
+		t.Fatalf("read_only ace_swarm_start failed: %+v", r)
+	}
+	if !sc.lastStart.Wait || sc.lastStart.WaitTimeoutSec != 45 {
+		t.Fatalf("unexpected explicit wait_timeout_sec StartRun req: %+v", sc.lastStart)
+	}
+
+	// 3. Review cap positive boundary: worker_count 1..5 and 5 lenses allowed; explore with worker_count=6 allowed.
+	for wc := 1; wc <= 5; wc++ {
+		r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_start", map[string]any{
+			"preset":       "review",
+			"goal":         "review patch",
+			"worker_count": wc,
+		})
+		if r.IsError || sc.lastStart.WorkerCount == nil || *sc.lastStart.WorkerCount != wc {
+			t.Fatalf("review swarm worker_count=%d should succeed: req=%+v res=%+v", wc, sc.lastStart, r)
+		}
+	}
+	fiveLenses := makeSwarmLenses(5)
+	for i, eff := range []string{"low", "medium", "high", "xhigh", "max"} {
+		fiveLenses[i]["effort"] = " " + eff + " "
+	}
+	if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_start", map[string]any{
+		"kind":   "review",
+		"goal":   "five lens review",
+		"lenses": fiveLenses,
+		"anchor": map[string]any{
+			"id":     " anchor-1 ",
+			"engine": " engine-a ",
+			"model":  " model-a ",
+			"effort": " high ",
+		},
+	}); r.IsError {
+		t.Fatalf("review swarm with 5 lenses + valid efforts failed: %+v", r)
+	}
+	if len(sc.lastStart.Lenses) != 5 || sc.lastStart.Lenses[0].Effort != "low" || sc.lastStart.Lenses[4].Effort != "max" ||
+		sc.lastStart.Anchor == nil || sc.lastStart.Anchor.ID != "anchor-1" || sc.lastStart.Anchor.Engine != "engine-a" ||
+		sc.lastStart.Anchor.Model != "model-a" || sc.lastStart.Anchor.Effort != "high" {
+		t.Fatalf("unexpected normalized lenses/anchor: lenses=%+v anchor=%+v", sc.lastStart.Lenses, sc.lastStart.Anchor)
+	}
+
+	if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_start", map[string]any{
+		"kind":         "explore",
+		"goal":         "broad exploration",
+		"worker_count": 6,
+		"lenses":       makeSwarmLenses(6),
+	}); r.IsError {
+		t.Fatalf("explore swarm with worker_count=6 should succeed: %+v", r)
+	}
+	if sc.lastStart.Kind != "explore" || sc.lastStart.WorkerCount == nil || *sc.lastStart.WorkerCount != 6 || len(sc.lastStart.Lenses) != 6 {
+		t.Fatalf("unexpected explore StartRun req: %+v", sc.lastStart)
+	}
+}
+
+func TestSwarmMCPWaitGetList(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	wt := t.TempDir()
+	proj := "demo-proj"
+	if err := srv.RegisterSession("s-ask", "tok-ask", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        "s-ask",
+			PrimaryProjectID: &proj,
+			WorktreePath:     wt,
+			Mode:             "ask_plan",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession s-ask: %v", err)
+	}
+
+	// Rejections with 0 calls across wait/get/list.
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_wait", map[string]any{"run_id": "  "}); !r.IsError || !strings.Contains(r.Content[0].Text, "run_id is required") {
+		t.Fatalf("missing run_id should reject ace_swarm_wait: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_wait", map[string]any{"run_id": "sw-1", "timeout_sec": 0}); !r.IsError || !strings.Contains(r.Content[0].Text, "timeout_sec") {
+		t.Fatalf("timeout_sec=0 should reject ace_swarm_wait: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_wait", map[string]any{"run_id": "sw-1", "timeout_sec": 301}); !r.IsError || !strings.Contains(r.Content[0].Text, "timeout_sec") {
+		t.Fatalf("timeout_sec=301 should reject ace_swarm_wait: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_get", map[string]any{"run_id": ""}); !r.IsError || !strings.Contains(r.Content[0].Text, "run_id is required") {
+		t.Fatalf("missing run_id should reject ace_swarm_get: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_get", map[string]any{"run_id": "sw-1", "since_seq": -1}); !r.IsError || !strings.Contains(r.Content[0].Text, "since_seq") {
+		t.Fatalf("negative since_seq should reject ace_swarm_get: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_get", map[string]any{"run_id": "sw-1", "limit": -2}); !r.IsError || !strings.Contains(r.Content[0].Text, "limit") {
+		t.Fatalf("negative limit should reject ace_swarm_get: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_list", map[string]any{"limit": -1}); !r.IsError || !strings.Contains(r.Content[0].Text, "limit") {
+		t.Fatalf("negative limit should reject ace_swarm_list: %+v", r)
+	}
+	if sc.totalCalls() != 0 {
+		t.Fatalf("rejected wait/get/list calls caused side effects: %d", sc.totalCalls())
+	}
+
+	// Positive round-trips for wait (default + explicit timeout), get (limit clamping), list (origin_session_only + clamping).
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_wait", map[string]any{"run_id": "sw-1"}); r.IsError {
+		t.Fatalf("ace_swarm_wait default failed: %+v", r)
+	}
+	if sc.lastWaitRunID != "sw-1" || sc.lastWaitTimeout != 120*time.Second {
+		t.Fatalf("unexpected default WaitRun args: id=%q timeout=%s", sc.lastWaitRunID, sc.lastWaitTimeout)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_wait", map[string]any{"run_id": "sw-2", "timeout_sec": 30}); r.IsError {
+		t.Fatalf("ace_swarm_wait explicit failed: %+v", r)
+	}
+	if sc.lastWaitRunID != "sw-2" || sc.lastWaitTimeout != 30*time.Second {
+		t.Fatalf("unexpected explicit WaitRun args: id=%q timeout=%s", sc.lastWaitRunID, sc.lastWaitTimeout)
+	}
+
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_get", map[string]any{
+		"run_id":          "sw-1",
+		"include_entries": true,
+		"since_seq":       5,
+		"limit":           999,
+	}); r.IsError {
+		t.Fatalf("ace_swarm_get failed: %+v", r)
+	}
+	if sc.lastGetRunID != "sw-1" || !sc.lastGetIncludeEntries || sc.lastGetSinceSeq != 5 || sc.lastGetLimit != mcp.MaxSwarmBoardLimit {
+		t.Fatalf("unexpected GetRun args: id=%q inc=%v since=%d limit=%d", sc.lastGetRunID, sc.lastGetIncludeEntries, sc.lastGetSinceSeq, sc.lastGetLimit)
+	}
+
+	lRes := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_list", map[string]any{
+		"active_only":         true,
+		"origin_session_only": true,
+		"limit":               500,
+	})
+	if lRes.IsError {
+		t.Fatalf("ace_swarm_list failed: %+v", lRes)
+	}
+	if !sc.lastListActiveOnly || sc.lastListOriginSession != "s-ask" || sc.lastListLimit != mcp.MaxSwarmBoardLimit {
+		t.Fatalf("unexpected ListRuns args: active=%v origin=%q limit=%d", sc.lastListActiveOnly, sc.lastListOriginSession, sc.lastListLimit)
+	}
+	var listOut struct {
+		Swarms []mcp.SwarmRunSummary `json:"swarms"`
+	}
+	if err := json.Unmarshal([]byte(lRes.Content[0].Text), &listOut); err != nil {
+		t.Fatalf("decode ace_swarm_list response: %v", err)
+	}
+	if len(listOut.Swarms) != 1 || listOut.Swarms[0].ID != "swarm-stub-1" {
+		t.Fatalf("unexpected ace_swarm_list payload: %+v", listOut)
+	}
+
+	// Controller errors surface cleanly.
+	sc.setErr(errors.New("simulated swarm failure"))
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"ace_swarm_start", map[string]any{"goal": "x"}},
+		{"ace_swarm_wait", map[string]any{"run_id": "sw-1"}},
+		{"ace_swarm_get", map[string]any{"run_id": "sw-1"}},
+		{"ace_swarm_list", map[string]any{}},
+	} {
+		if r := callMCPToolRPC(t, srv, "s-ask", tc.tool, tc.args); !r.IsError || !strings.Contains(r.Content[0].Text, "simulated swarm failure") {
+			t.Fatalf("%s expected controller error, got %+v", tc.tool, r)
+		}
+	}
+}
+
+func TestSwarmMCPControlPostAndBoard(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	wt := t.TempDir()
+	proj := "demo-proj"
+	reg := func(sid string, mutate func(*mcp.SessionState)) {
+		t.Helper()
+		st := &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sid,
+				PrimaryProjectID: &proj,
+				WorktreePath:     wt,
+				Mode:             "act",
+				EditStrategyMode: edit.ModeFuzzy4Stage,
+			},
+			Profile:     stdProf,
+			TurnSeq:     1,
+			Interactive: true,
+		}
+		if mutate != nil {
+			mutate(st)
+		}
+		if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+	reg("s-act", nil)
+	reg("s-ask", func(st *mcp.SessionState) { st.Policy.Mode = "ask_plan" })
+	reg("s-flow", func(st *mcp.SessionState) { st.IsFlowWorker = true; st.Interactive = false })
+	reg("s-blind", func(st *mcp.SessionState) {
+		st.IsSwarmWorker = true
+		st.SwarmIsolationMode = "blind"
+		st.Interactive = false
+	})
+	reg("s-empty-iso", func(st *mcp.SessionState) {
+		st.IsSwarmWorker = true
+		st.SwarmIsolationMode = ""
+		st.Interactive = false
+	})
+	reg("s-shared", func(st *mcp.SessionState) {
+		st.IsSwarmWorker = true
+		st.SwarmIsolationMode = "shared_board"
+		st.Interactive = false
+	})
+
+	// 1. ace_swarm_control rejections (0 calls).
+	badControlCases := []struct {
+		sid      string
+		args     map[string]any
+		wantText string
+	}{
+		{"s-act", map[string]any{"run_id": "", "action": "cancel"}, "run_id is required"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": ""}, "unsupported action"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "pause"}, "unsupported action"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "steer"}, "text is required for steer"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "steer", "text": "   "}, "text is required for steer"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "add_member"}, "member is required for add_member"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "add_member", "member": map[string]any{"id": "m2", "effort": "extreme"}}, "invalid effort"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "add_member", "member": map[string]any{"id": "m2", "max_tool_steps": -1}}, "max_tool_steps"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "cancel_member"}, "member_id is required for cancel_member"},
+		{"s-act", map[string]any{"run_id": "sw-1", "action": "cancel", "extra": 1}, "unknown field"},
+		{"s-flow", map[string]any{"run_id": "sw-1", "action": "cancel"}, "disabled for flow worker"},
+		{"s-blind", map[string]any{"run_id": "sw-1", "action": "cancel"}, "disabled for swarm worker"},
+		{"s-shared", map[string]any{"run_id": "sw-1", "action": "cancel"}, "disabled for swarm worker"},
+	}
+	for _, tc := range badControlCases {
+		if r := callMCPToolRPC(t, srv, tc.sid, "ace_swarm_control", tc.args); !r.IsError || !strings.Contains(r.Content[0].Text, tc.wantText) {
+			t.Fatalf("ace_swarm_control(%s, %v) want %q, got %+v", tc.sid, tc.args, tc.wantText, r)
+		}
+	}
+
+	// 2. ace_swarm_post rejections (0 calls): non-swarm sessions + invalid fields.
+	for _, sid := range []string{"s-act", "s-ask", "s-flow"} {
+		if r := callMCPToolRPC(t, srv, sid, "ace_swarm_post", map[string]any{"entry_kind": "note", "title": "hi"}); !r.IsError {
+			t.Fatalf("non-swarm session %s should refuse ace_swarm_post: %+v", sid, r)
+		}
+	}
+	badPostCases := []struct {
+		args     map[string]any
+		wantText string
+	}{
+		{map[string]any{"entry_kind": "", "title": "x"}, "invalid entry_kind"},
+		{map[string]any{"entry_kind": "bug", "title": "x"}, "invalid entry_kind"},
+		{map[string]any{"entry_kind": "finding", "severity": "P3", "title": "x"}, "invalid severity"},
+		{map[string]any{"entry_kind": "finding", "severity": "critical", "title": "x"}, "invalid severity"},
+		{map[string]any{"entry_kind": "finding", "confidence": "certain", "title": "x"}, "invalid confidence"},
+		{map[string]any{"entry_kind": "note", "title": "   ", "detail": " "}, "title or detail is required"},
+		{map[string]any{"entry_kind": "finding", "title": "x", "line_start": -1}, "line_start and line_end must be >= 0"},
+		{map[string]any{"entry_kind": "finding", "title": "x", "line_start": 20, "line_end": 10}, "line_end must be >= line_start"},
+		{map[string]any{"entry_kind": "note", "title": "x", "unknown": true}, "unknown field"},
+	}
+	for _, tc := range badPostCases {
+		if r := callMCPToolRPC(t, srv, "s-blind", "ace_swarm_post", tc.args); !r.IsError || !strings.Contains(r.Content[0].Text, tc.wantText) {
+			t.Fatalf("ace_swarm_post(%v) want %q, got %+v", tc.args, tc.wantText, r)
+		}
+	}
+
+	// 3. ace_swarm_board rejections (0 calls): blind worker, empty isolation, non-swarm sessions, bad args.
+	for _, sid := range []string{"s-blind", "s-empty-iso", "s-act", "s-ask", "s-flow"} {
+		if r := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{}); !r.IsError {
+			t.Fatalf("session %s should refuse ace_swarm_board: %+v", sid, r)
+		}
+	}
+	if r := callMCPToolRPC(t, srv, "s-shared", "ace_swarm_board", map[string]any{"since_seq": -1}); !r.IsError || !strings.Contains(r.Content[0].Text, "since_seq") {
+		t.Fatalf("negative since_seq should reject ace_swarm_board: %+v", r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-shared", "ace_swarm_board", map[string]any{"extra": true}); !r.IsError || !strings.Contains(r.Content[0].Text, "unknown field") {
+		t.Fatalf("unknown field should reject ace_swarm_board: %+v", r)
+	}
+	if sc.totalCalls() != 0 {
+		t.Fatalf("rejected control/post/board calls caused side effects: %d", sc.totalCalls())
+	}
+
+	// 4. Positive ace_swarm_control round-trips for all 4 actions across ask_plan & act.
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_control", map[string]any{
+		"run_id":    " sw-1 ",
+		"action":    "steer",
+		"member_id": " lens-1 ",
+		"text":      " focus on lock ordering ",
+	}); r.IsError || sc.lastControl.RunID != "sw-1" || sc.lastControl.Action != "steer" || sc.lastControl.MemberID != "lens-1" || sc.lastControl.Text != "focus on lock ordering" {
+		t.Fatalf("steer failed: last=%+v res=%+v", sc.lastControl, r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_control", map[string]any{
+		"run_id": "sw-1",
+		"action": "add_member",
+		"member": map[string]any{
+			"id":             " lens-extra ",
+			"title":          " Extra Lens ",
+			"role":           " reviewer ",
+			"engine":         " engine-b ",
+			"model":          " model-b ",
+			"effort":         " xhigh ",
+			"prompt_focus":   " check sql ",
+			"max_tool_steps": 10,
+		},
+	}); r.IsError || sc.lastControl.Member == nil || sc.lastControl.Member.ID != "lens-extra" || sc.lastControl.Member.Effort != "xhigh" || sc.lastControl.Member.MaxToolSteps != 10 {
+		t.Fatalf("add_member failed: last=%+v res=%+v", sc.lastControl, r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-act", "ace_swarm_control", map[string]any{
+		"run_id":    "sw-1",
+		"action":    "cancel_member",
+		"member_id": "lens-2",
+	}); r.IsError || sc.lastControl.Action != "cancel_member" || sc.lastControl.MemberID != "lens-2" {
+		t.Fatalf("cancel_member failed: last=%+v res=%+v", sc.lastControl, r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_control", map[string]any{
+		"run_id": "sw-1",
+		"action": "cancel",
+	}); r.IsError || sc.lastControl.Action != "cancel" || !strings.Contains(r.Content[0].Text, `"status":"cancelled"`) {
+		t.Fatalf("cancel failed: last=%+v res=%+v", sc.lastControl, r)
+	}
+
+	// 5. Positive ace_swarm_post across all entry kinds, severities, and confidences on blind & shared_board.
+	validPosts := []struct {
+		sid        string
+		kind       string
+		severity   string
+		confidence string
+	}{
+		{"s-blind", "finding", "P0", "high"},
+		{"s-blind", "note", "info", "medium"},
+		{"s-shared", "question", "", "low"},
+		{"s-shared", "answer", "P2", ""},
+		{"s-blind", "claim", "P1", "high"},
+		{"s-shared", "adjudication", "P1", "high"},
+	}
+	for _, vp := range validPosts {
+		r := callMCPToolRPC(t, srv, vp.sid, "ace_swarm_post", map[string]any{
+			"entry_kind":       vp.kind,
+			"severity":         vp.severity,
+			"confidence":       vp.confidence,
+			"category":         "concurrency",
+			"file_path":        "internal/mcp/tools_swarm.go",
+			"line_start":       10,
+			"line_end":         20,
+			"symbol":           "toolSwarmStart",
+			"title":            "Verified " + vp.kind,
+			"detail":           "Detailed explanation",
+			"evidence_snippet": "if x < 0 { ... }",
+			"suggested_fix":    "add guard",
+		})
+		if r.IsError {
+			t.Fatalf("ace_swarm_post(%+v) failed: %+v", vp, r)
+		}
+		if sc.lastPostSessionID != vp.sid || sc.lastPostEntry.EntryKind != vp.kind || sc.lastPostEntry.Severity != vp.severity || sc.lastPostEntry.Confidence != vp.confidence || sc.lastPostEntry.LineStart != 10 || sc.lastPostEntry.LineEnd != 20 {
+			t.Fatalf("unexpected PostEntry args for %+v: sid=%q entry=%+v", vp, sc.lastPostSessionID, sc.lastPostEntry)
+		}
+	}
+
+	// 6. Positive ace_swarm_board for shared_board: empty default, delta cursor, clamping, and error propagation.
+	sc.boardEntries = nil
+	sc.boardNextSeq = 0
+	emptyBoard := callMCPToolRPC(t, srv, "s-shared", "ace_swarm_board", map[string]any{})
+	if emptyBoard.IsError || emptyBoard.Content[0].Text != `{"entries":[],"next_seq":0}` {
+		t.Fatalf("default empty ace_swarm_board = %+v, want {\"entries\":[],\"next_seq\":0}", emptyBoard)
+	}
+	if sc.lastReadBoardSinceSeq != 0 || sc.lastReadBoardLimit != mcp.DefaultSwarmBoardLimit {
+		t.Fatalf("unexpected default ReadBoard cursor: since=%d limit=%d", sc.lastReadBoardSinceSeq, sc.lastReadBoardLimit)
+	}
+
+	sc.boardEntries = []mcp.SwarmBoardEntry{
+		{Seq: 4, RunID: "sw-1", MemberID: "lens-1", EntryKind: "note", Title: "Checked parser", CreatedAt: 1700002200},
+		{Seq: 9, RunID: "sw-1", MemberID: "lens-2", EntryKind: "finding", Severity: "P1", Title: "Missing nil check", CreatedAt: 1700002205},
+	}
+	sc.boardNextSeq = 9
+	deltaBoard := callMCPToolRPC(t, srv, "s-shared", "ace_swarm_board", map[string]any{"since_seq": 3, "limit": 10})
+	if deltaBoard.IsError {
+		t.Fatalf("delta ace_swarm_board failed: %+v", deltaBoard)
+	}
+	var gotBoard struct {
+		Entries []mcp.SwarmBoardEntry `json:"entries"`
+		NextSeq int64                 `json:"next_seq"`
+	}
+	if err := json.Unmarshal([]byte(deltaBoard.Content[0].Text), &gotBoard); err != nil {
+		t.Fatalf("decode delta ace_swarm_board: %v", err)
+	}
+	if gotBoard.NextSeq != 9 || len(gotBoard.Entries) != 2 || gotBoard.Entries[0].Seq != 4 || gotBoard.Entries[1].Seq != 9 {
+		t.Fatalf("unexpected delta board payload: %+v", gotBoard)
+	}
+	if r := callMCPToolRPC(t, srv, "s-shared", "ace_swarm_board", map[string]any{"limit": 0}); r.IsError || sc.lastReadBoardLimit != 1 {
+		t.Fatalf("limit=0 should clamp to 1: limit=%d res=%+v", sc.lastReadBoardLimit, r)
+	}
+	if r := callMCPToolRPC(t, srv, "s-shared", "ace_swarm_board", map[string]any{"limit": 999}); r.IsError || sc.lastReadBoardLimit != mcp.MaxSwarmBoardLimit {
+		t.Fatalf("limit=999 should clamp to %d: limit=%d res=%+v", mcp.MaxSwarmBoardLimit, sc.lastReadBoardLimit, r)
+	}
+
+	sc.setErr(errors.New("simulated control/board error"))
+	for _, tc := range []struct {
+		sid  string
+		tool string
+		args map[string]any
+	}{
+		{"s-act", "ace_swarm_control", map[string]any{"run_id": "sw-1", "action": "cancel"}},
+		{"s-blind", "ace_swarm_post", map[string]any{"entry_kind": "note", "title": "x"}},
+		{"s-shared", "ace_swarm_board", map[string]any{}},
+	} {
+		if r := callMCPToolRPC(t, srv, tc.sid, tc.tool, tc.args); !r.IsError || !strings.Contains(r.Content[0].Text, "simulated control/board error") {
+			t.Fatalf("%s expected controller error, got %+v", tc.tool, r)
+		}
+	}
+}
+
+func TestFlowMCPNodeModelAndFallbackOverrides(t *testing.T) {
+	fc := &stubFlowController{activeRun: "run-model-1"}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithFlowController(fc))
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+
+	// 1. Verify all 6 model/fallback fields appear in both ace_flow_create and ace_flow_add_nodes schemas.
+	wantEffortEnum := []string{"low", "medium", "high", "xhigh", "max"}
+	for _, def := range srv.ListTools(stdProf) {
+		if def.Name != "ace_flow_create" && def.Name != "ace_flow_add_nodes" {
+			continue
+		}
+		props, ok := def.InputSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing properties map", def.Name)
+		}
+		nodesSchema, ok := props["nodes"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing nodes schema", def.Name)
+		}
+		itemsSchema, ok := nodesSchema["items"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing nodes.items schema", def.Name)
+		}
+		nodeProps, ok := itemsSchema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing nodes.items.properties", def.Name)
+		}
+		for _, field := range []string{"engine", "model", "effort", "fallback_engine", "fallback_model", "fallback_effort"} {
+			propSchema, ok := nodeProps[field].(map[string]any)
+			if !ok {
+				t.Fatalf("%s nodes.items.properties missing %q", def.Name, field)
+			}
+			if field == "effort" || field == "fallback_effort" {
+				enumVals, ok := propSchema["enum"].([]string)
+				if !ok || !slices.Equal(enumVals, wantEffortEnum) {
+					t.Fatalf("%s %s enum = %v, want %v", def.Name, field, propSchema["enum"], wantEffortEnum)
+				}
+			}
+		}
+	}
+
+	wt := t.TempDir()
+	proj := "demo-proj"
+	if err := srv.RegisterSession("s-act", "tok-act", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        "s-act",
+			PrimaryProjectID: &proj,
+			WorktreePath:     wt,
+			Mode:             "act",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession s-act: %v", err)
+	}
+
+	// 2. Reject invalid effort and fallback_effort on BOTH ace_flow_create and ace_flow_add_nodes with 0 calls.
+	badEffortCases := []struct {
+		name     string
+		node     map[string]any
+		wantText string
+	}{
+		{
+			name:     "invalid_effort",
+			node:     map[string]any{"id": "n-bad-e", "title": "Bad Effort", "prompt_spec": "work", "effort": "turbo"},
+			wantText: "invalid effort",
+		},
+		{
+			name:     "uppercase_effort",
+			node:     map[string]any{"id": "n-bad-uc", "title": "Uppercase Effort", "prompt_spec": "work", "effort": "HIGH"},
+			wantText: "invalid effort",
+		},
+		{
+			name:     "invalid_fallback_effort",
+			node:     map[string]any{"id": "n-bad-fe", "title": "Bad Fallback Effort", "prompt_spec": "work", "effort": "high", "fallback_effort": "super"},
+			wantText: "invalid fallback_effort",
+		},
+	}
+	for _, tc := range badEffortCases {
+		rCreate := callMCPToolRPC(t, srv, "s-act", "ace_flow_create", map[string]any{
+			"title": "Reject " + tc.name,
+			"nodes": []map[string]any{
+				{"id": "n-ok", "title": "OK", "prompt_spec": "ok", "effort": "low", "fallback_effort": "medium"},
+				tc.node,
+			},
+		})
+		if !rCreate.IsError || !strings.Contains(rCreate.Content[0].Text, tc.wantText) {
+			t.Fatalf("ace_flow_create(%s) want %q, got %+v", tc.name, tc.wantText, rCreate)
+		}
+
+		rAdd := callMCPToolRPC(t, srv, "s-act", "ace_flow_add_nodes", map[string]any{
+			"run_id": "run-model-1",
+			"nodes": []map[string]any{
+				{"id": "n-ok", "title": "OK", "prompt_spec": "ok", "effort": "high", "fallback_effort": "xhigh"},
+				tc.node,
+			},
+		})
+		if !rAdd.IsError || !strings.Contains(rAdd.Content[0].Text, tc.wantText) {
+			t.Fatalf("ace_flow_add_nodes(%s) want %q, got %+v", tc.name, tc.wantText, rAdd)
+		}
+	}
+	if fc.createCalls.Load() != 0 || fc.addNodesCalls.Load() != 0 {
+		t.Fatalf("rejected flow effort calls caused side effects: create=%d add_nodes=%d", fc.createCalls.Load(), fc.addNodesCalls.Load())
+	}
+
+	// 3. Positive pass-through (with trimming) for all 6 fields across all 5 canonical effort levels.
+	createNodes := make([]map[string]any, len(wantEffortEnum))
+	for i, eff := range wantEffortEnum {
+		fbEff := wantEffortEnum[(i+1)%len(wantEffortEnum)]
+		createNodes[i] = map[string]any{
+			"id":              fmt.Sprintf("n-create-%d", i+1),
+			"kind":            "agent",
+			"title":           fmt.Sprintf("Node %d", i+1),
+			"prompt_spec":     "implement step",
+			"engine":          fmt.Sprintf(" engine-p-%d ", i+1),
+			"model":           fmt.Sprintf(" model-p-%d ", i+1),
+			"effort":          " " + eff + " ",
+			"fallback_engine": fmt.Sprintf(" engine-f-%d ", i+1),
+			"fallback_model":  fmt.Sprintf(" model-f-%d ", i+1),
+			"fallback_effort": " " + fbEff + " ",
+		}
+	}
+	if r := callMCPToolRPC(t, srv, "s-act", "ace_flow_create", map[string]any{
+		"title": "Model Overrides Flow",
+		"nodes": createNodes,
+	}); r.IsError {
+		t.Fatalf("ace_flow_create with model/fallback fields failed: %+v", r)
+	}
+	if fc.createCalls.Load() != 1 || len(fc.lastCreate.Nodes) != len(wantEffortEnum) {
+		t.Fatalf("unexpected CreateAndStart state: calls=%d nodes=%+v", fc.createCalls.Load(), fc.lastCreate.Nodes)
+	}
+	for i, eff := range wantEffortEnum {
+		fbEff := wantEffortEnum[(i+1)%len(wantEffortEnum)]
+		got := fc.lastCreate.Nodes[i]
+		if got.Engine != fmt.Sprintf("engine-p-%d", i+1) ||
+			got.Model != fmt.Sprintf("model-p-%d", i+1) ||
+			got.Effort != eff ||
+			got.FallbackEngine != fmt.Sprintf("engine-f-%d", i+1) ||
+			got.FallbackModel != fmt.Sprintf("model-f-%d", i+1) ||
+			got.FallbackEffort != fbEff {
+			t.Fatalf("ace_flow_create node[%d] = %+v, want trimmed model/fallback fields (effort=%s fallback_effort=%s)", i, got, eff, fbEff)
+		}
+	}
+
+	fc.addNodesResp = &mcp.FlowRunInfo{
+		ID:     "run-model-1",
+		Title:  "Model Overrides Flow",
+		Status: "running",
+		Nodes: []mcp.FlowNodeInfo{{
+			ID:             "n-add-1",
+			WaveIndex:      2,
+			Kind:           "agent",
+			Title:          "Added Agent",
+			Status:         "queued",
+			Engine:         "engine-a",
+			Model:          "model-a",
+			Effort:         "xhigh",
+			FallbackEngine: "engine-b",
+			FallbackModel:  "model-b",
+			FallbackEffort: "max",
+		}},
+	}
+	rAddOK := callMCPToolRPC(t, srv, "s-act", "ace_flow_add_nodes", map[string]any{
+		"run_id": "run-model-1",
+		"nodes": []map[string]any{{
+			"id":              "n-add-1",
+			"kind":            "agent",
+			"title":           "Added Agent",
+			"prompt_spec":     "verify and refine",
+			"engine":          " engine-a ",
+			"model":           " model-a ",
+			"effort":          " xhigh ",
+			"fallback_engine": " engine-b ",
+			"fallback_model":  " model-b ",
+			"fallback_effort": " max ",
+		}},
+	})
+	if rAddOK.IsError {
+		t.Fatalf("ace_flow_add_nodes with model/fallback fields failed: %+v", rAddOK)
+	}
+	if fc.addNodesCalls.Load() != 1 || len(fc.lastAddNodes.Nodes) != 1 {
+		t.Fatalf("unexpected AddNodes state: calls=%d nodes=%+v", fc.addNodesCalls.Load(), fc.lastAddNodes.Nodes)
+	}
+	gotAdd := fc.lastAddNodes.Nodes[0]
+	if gotAdd.Engine != "engine-a" || gotAdd.Model != "model-a" || gotAdd.Effort != "xhigh" ||
+		gotAdd.FallbackEngine != "engine-b" || gotAdd.FallbackModel != "model-b" || gotAdd.FallbackEffort != "max" {
+		t.Fatalf("ace_flow_add_nodes node[0] = %+v, want exact trimmed model/fallback overrides", gotAdd)
+	}
+	var decodedRun mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(rAddOK.Content[0].Text), &decodedRun); err != nil {
+		t.Fatalf("decode ace_flow_add_nodes response: %v", err)
+	}
+	if len(decodedRun.Nodes) != 1 || decodedRun.Nodes[0].Engine != "engine-a" || decodedRun.Nodes[0].Model != "model-a" ||
+		decodedRun.Nodes[0].Effort != "xhigh" || decodedRun.Nodes[0].FallbackEngine != "engine-b" ||
+		decodedRun.Nodes[0].FallbackModel != "model-b" || decodedRun.Nodes[0].FallbackEffort != "max" {
+		t.Fatalf("unexpected decoded FlowNodeInfo model/fallback fields: %+v", decodedRun.Nodes)
 	}
 }
