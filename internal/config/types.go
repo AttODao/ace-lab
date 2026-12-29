@@ -68,32 +68,34 @@ var DefaultDenyGlobs = []string{
 
 // DaemonConfig is the root schema of config.toml.
 type DaemonConfig struct {
-	ListenAddr               string               `toml:"listen_addr"`
-	CompatStatusListen       string               `toml:"compat_status_listen"`
-	DataDir                  string               `toml:"data_dir"`
-	ArchiveDBPath            string               `toml:"archive_db_path"`
-	KnowledgeDir             string               `toml:"knowledge_dir"`
-	VendorSkillsDir          string               `toml:"vendor_skills_dir"`
-	RuntimeDir               string               `toml:"runtime_dir"`
-	MaxWarmWorkers           int                  `toml:"max_warm_workers"`
-	IdleTTLSec               int                  `toml:"idle_ttl_sec"`
-	GraceSeconds             int                  `toml:"grace_seconds"`
-	AuthTokenFile            string               `toml:"auth_token_file"`
-	AllowedOrigins           []string             `toml:"allowed_origins"`
-	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
-	ForgejoReproCommand      []string             `toml:"forgejo_repro_command"`
-	PluginsDirs              []string             `toml:"plugins_dirs"`
-	StaleTerms               []string             `toml:"stale_terms"`
-	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
-	Approvals                ApprovalsConfig      `toml:"approvals"`
-	Execution                ExecutionConfig      `toml:"execution"`
-	Quota                    QuotaConfig          `toml:"quota"`
-	Ship                     ShipConfig           `toml:"ship"`
-	Notifications            NotificationsConfig  `toml:"notifications"`
-	Learning                 LearningConfig       `toml:"learning"`
-	Middleware               []MiddlewareSpec     `toml:"middleware"`
-	Projects                 []ProjectConfig      `toml:"projects"`
-	ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
+	ListenAddr                string               `toml:"listen_addr"`
+	CompatStatusListen        string               `toml:"compat_status_listen"`
+	DataDir                   string               `toml:"data_dir"`
+	ArchiveDBPath             string               `toml:"archive_db_path"`
+	KnowledgeDir              string               `toml:"knowledge_dir"`
+	VendorSkillsDir           string               `toml:"vendor_skills_dir"`
+	RuntimeDir                string               `toml:"runtime_dir"`
+	MaxWarmWorkers            int                  `toml:"max_warm_workers"`
+	MaxConcurrentSubprocesses int                  `toml:"max_concurrent_subprocesses"`
+	IdleTTLSec                int                  `toml:"idle_ttl_sec"`
+	GraceSeconds              int                  `toml:"grace_seconds"`
+	AuthTokenFile             string               `toml:"auth_token_file"`
+	AllowedOrigins            []string             `toml:"allowed_origins"`
+	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
+	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
+	PluginsDirs               []string             `toml:"plugins_dirs"`
+	StaleTerms                []string             `toml:"stale_terms"`
+	GrandfatheredSkills       []string             `toml:"grandfathered_skills"`
+	Approvals                 ApprovalsConfig      `toml:"approvals"`
+	Execution                 ExecutionConfig      `toml:"execution"`
+	Quota                     QuotaConfig          `toml:"quota"`
+	Ship                      ShipConfig           `toml:"ship"`
+	Notifications             NotificationsConfig  `toml:"notifications"`
+	Learning                  LearningConfig       `toml:"learning"`
+	Swarm                     SwarmConfig          `toml:"swarm"`
+	Middleware                []MiddlewareSpec     `toml:"middleware"`
+	Projects                  []ProjectConfig      `toml:"projects"`
+	ScheduledJobs             []ScheduledJobConfig `toml:"scheduled_jobs"`
 }
 
 // ScheduledJobConfig declares an optional scheduled or event-triggered job in config.toml.
@@ -167,22 +169,45 @@ type ExecutionConfig struct {
 
 // QuotaConfig configures QuotaGuard enforcement.
 type QuotaConfig struct {
-	Mode                string              `toml:"mode"`
-	MinRemainingRatio   float64             `toml:"min_remaining_ratio"`
-	WarnRemainingRatio  float64             `toml:"warn_remaining_ratio"`
-	DailyTokenLimit     int64               `toml:"daily_token_limit"`
-	MonthlyTokenLimit   int64               `toml:"monthly_token_limit"`
-	DailyCostUSDLimit   float64             `toml:"daily_cost_usd_limit"`
-	MonthlyCostUSDLimit float64             `toml:"monthly_cost_usd_limit"`
-	CircuitBreaker429S  int                 `toml:"circuit_breaker_429_s"`
-	ProbeCommand        []string            `toml:"probe_command"`
-	ProbeTimeoutS       int                 `toml:"probe_timeout_s"`
-	ProbeCacheTTLS      int                 `toml:"probe_cache_ttl_s"`
-	WaitOnExhaustion    bool                `toml:"wait_on_exhaustion"`
-	WaitPollIntervalS   int                 `toml:"wait_poll_interval_s"`
-	MaxWaitS            int                 `toml:"max_wait_s"`
-	GroupMap            map[string]string   `toml:"group_map"`
-	BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`
+	Mode                string                       `toml:"mode"`
+	MinRemainingRatio   float64                      `toml:"min_remaining_ratio"`
+	WarnRemainingRatio  float64                      `toml:"warn_remaining_ratio"`
+	DailyTokenLimit     int64                        `toml:"daily_token_limit"`
+	MonthlyTokenLimit   int64                        `toml:"monthly_token_limit"`
+	DailyCostUSDLimit   float64                      `toml:"daily_cost_usd_limit"`
+	MonthlyCostUSDLimit float64                      `toml:"monthly_cost_usd_limit"`
+	CircuitBreaker429S  int                          `toml:"circuit_breaker_429_s"`
+	ProbeCommand        []string                     `toml:"probe_command"`
+	ProbeTimeoutS       int                          `toml:"probe_timeout_s"`
+	ProbeCacheTTLS      int                          `toml:"probe_cache_ttl_s"`
+	WaitOnExhaustion    bool                         `toml:"wait_on_exhaustion"`
+	WaitPollIntervalS   int                          `toml:"wait_poll_interval_s"`
+	MaxWaitS            int                          `toml:"max_wait_s"`
+	GroupMap            map[string]string            `toml:"group_map"`
+	BucketModelGlobs    map[string][]string          `toml:"bucket_model_globs"`
+	Buckets             map[string]QuotaBucketConfig `toml:"buckets"`
+}
+
+// QuotaBucketConfig configures per-bucket quota limits, soft-limit fallback, billing cycle, and pricing.
+type QuotaBucketConfig struct {
+	Mode                   string  `toml:"mode" json:"mode"`
+	DailyTokenLimit        int64   `toml:"daily_token_limit" json:"daily_token_limit"`
+	MonthlyTokenLimit      int64   `toml:"monthly_token_limit" json:"monthly_token_limit"`
+	DailyCostUSDLimit      float64 `toml:"daily_cost_usd_limit" json:"daily_cost_usd_limit"`
+	Rolling24hCostUSDLimit float64 `toml:"rolling_24h_cost_usd_limit" json:"rolling_24h_cost_usd_limit"`
+	MonthlyCostUSDLimit    float64 `toml:"monthly_cost_usd_limit" json:"monthly_cost_usd_limit"`
+	SoftDailyLimit         bool    `toml:"soft_daily_limit" json:"soft_daily_limit"`
+	OnSoftDailyLimit       string  `toml:"on_soft_daily_limit" json:"on_soft_daily_limit"`
+	WaitOnExhaustion       *bool   `toml:"wait_on_exhaustion" json:"wait_on_exhaustion,omitempty"`
+	WarnRemainingRatio     float64 `toml:"warn_remaining_ratio" json:"warn_remaining_ratio"`
+	BillingCycleDay        int     `toml:"billing_cycle_day" json:"billing_cycle_day"`
+	BillingTimezone        string  `toml:"billing_timezone" json:"billing_timezone"`
+	FallbackEngine         string  `toml:"fallback_engine" json:"fallback_engine"`
+	FallbackModel          string  `toml:"fallback_model" json:"fallback_model"`
+	FallbackEffort         string  `toml:"fallback_effort" json:"fallback_effort"`
+	PricingInputPerM       float64 `toml:"pricing_input_per_m" json:"pricing_input_per_m"`
+	PricingCachedInputPerM float64 `toml:"pricing_cached_input_per_m" json:"pricing_cached_input_per_m"`
+	PricingOutputPerM      float64 `toml:"pricing_output_per_m" json:"pricing_output_per_m"`
 }
 
 // ShipConfig configures post-gate shipping and checkpoint retention.
@@ -247,6 +272,59 @@ func DefaultLearningConfig() LearningConfig {
 	}
 }
 
+// SwarmConfig configures multi-agent swarm defaults, limits, retention, and named presets.
+type SwarmConfig struct {
+	MaxWorkersPerSwarm  int                          `toml:"max_workers_per_swarm" json:"max_workers_per_swarm"`
+	MaxReviewWorkers    int                          `toml:"max_review_workers" json:"max_review_workers"`
+	DefaultTimeoutS     int                          `toml:"default_timeout_s" json:"default_timeout_s"`
+	AnchorTimeoutS      int                          `toml:"anchor_timeout_s" json:"anchor_timeout_s"`
+	DefaultMaxToolSteps int                          `toml:"default_max_tool_steps" json:"default_max_tool_steps"`
+	DefaultMaxCostUSD   float64                      `toml:"default_max_cost_usd" json:"default_max_cost_usd"`
+	RetentionHours      int                          `toml:"retention_hours" json:"retention_hours"`
+	Presets             map[string]SwarmPresetConfig `toml:"presets" json:"presets,omitempty"`
+}
+
+// SwarmPresetConfig defines a named swarm preset template in config.toml.
+type SwarmPresetConfig struct {
+	Kind               string                `toml:"kind" json:"kind"`
+	IsolationMode      string                `toml:"isolation_mode" json:"isolation_mode"`
+	AnchorAdjudicates  bool                  `toml:"anchor_adjudicates" json:"anchor_adjudicates"`
+	DefaultWorkerCount int                   `toml:"default_worker_count" json:"default_worker_count"`
+	MaxWorkers         int                   `toml:"max_workers" json:"max_workers"`
+	Quorum             int                   `toml:"quorum" json:"quorum"`
+	FallbackMaxWorkers int                   `toml:"fallback_max_workers" json:"fallback_max_workers"`
+	TimeoutS           int                   `toml:"timeout_s" json:"timeout_s"`
+	MaxCostUSD         float64               `toml:"max_cost_usd" json:"max_cost_usd"`
+	Anchor             *SwarmMemberTemplate  `toml:"anchor" json:"anchor,omitempty"`
+	Lenses             []SwarmMemberTemplate `toml:"lenses" json:"lenses,omitempty"`
+}
+
+// SwarmMemberTemplate defines a member (anchor or lens worker) template for a swarm preset.
+type SwarmMemberTemplate struct {
+	ID              string `toml:"id" json:"id"`
+	Title           string `toml:"title" json:"title"`
+	Role            RoleID `toml:"role" json:"role,omitempty"`
+	Engine          string `toml:"engine" json:"engine,omitempty"`
+	Model           string `toml:"model" json:"model,omitempty"`
+	Effort          string `toml:"effort" json:"effort,omitempty"`
+	BehaviorProfile string `toml:"behavior_profile" json:"behavior_profile,omitempty"`
+	PromptFocus     string `toml:"prompt_focus" json:"prompt_focus,omitempty"`
+	MaxToolSteps    int    `toml:"max_tool_steps" json:"max_tool_steps,omitempty"`
+}
+
+// DefaultSwarmConfig returns the canonical default SwarmConfig.
+func DefaultSwarmConfig() SwarmConfig {
+	return SwarmConfig{
+		MaxWorkersPerSwarm:  6,
+		MaxReviewWorkers:    5,
+		DefaultTimeoutS:     180,
+		AnchorTimeoutS:      300,
+		DefaultMaxToolSteps: 25,
+		DefaultMaxCostUSD:   2.50,
+		RetentionHours:      168,
+	}
+}
+
 // MiddlewareSpec configures a pre/post prompt middleware plugin.
 type MiddlewareSpec struct {
 	ID       string   `toml:"id"`
@@ -287,6 +365,13 @@ type EngineSpec struct {
 	HealthCommand              []string          `toml:"health_command"`
 	HealthTimeoutS             int               `toml:"health_timeout_s"`
 	ActivityTimeoutS           int               `toml:"activity_timeout_s"`
+	MaxConcurrentRequests      int               `toml:"max_concurrent_requests"`
+	MaxRPM                     int               `toml:"max_rpm"`
+	DefaultMaxTokens           int               `toml:"default_max_tokens"`
+	ReadOnlyMaxTokens          int               `toml:"read_only_max_tokens"`
+	SessionIDHeader            string            `toml:"session_id_header"`
+	ExtraHeaders               map[string]string `toml:"extra_headers"`
+	SupportsReasoningEffort    bool              `toml:"supports_reasoning_effort"`
 }
 
 // RoutingConfig is the root schema of routing.toml.

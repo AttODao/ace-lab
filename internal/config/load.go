@@ -64,6 +64,20 @@ func normalizeEngineSpec(spec EngineSpec) EngineSpec {
 	if spec.Kind == "" {
 		spec.Kind = "acp_stdio"
 	}
+	if spec.Kind == "openai_http" {
+		if spec.MaxConcurrentRequests == 0 {
+			spec.MaxConcurrentRequests = 8
+		}
+		if spec.DefaultMaxTokens == 0 {
+			spec.DefaultMaxTokens = 32768
+		}
+		if spec.ReadOnlyMaxTokens == 0 {
+			spec.ReadOnlyMaxTokens = 16384
+		}
+		if spec.ActivityTimeoutS == 0 {
+			spec.ActivityTimeoutS = 300
+		}
+	}
 	if len(spec.PreTurnCommand) > 0 && spec.PreTurnTimeoutS == 0 {
 		spec.PreTurnTimeoutS = 30
 	}
@@ -290,32 +304,34 @@ func loadRawProfilesFromDir(absDir string) ([]RawModelBehaviorProfile, error) {
 
 // rawDaemonConfig preserves presence of booleans/defaults inside slices like webhooks and middleware.
 type rawDaemonConfig struct {
-	ListenAddr               string               `toml:"listen_addr"`
-	CompatStatusListen       string               `toml:"compat_status_listen"`
-	DataDir                  string               `toml:"data_dir"`
-	ArchiveDBPath            string               `toml:"archive_db_path"`
-	KnowledgeDir             string               `toml:"knowledge_dir"`
-	VendorSkillsDir          string               `toml:"vendor_skills_dir"`
-	RuntimeDir               string               `toml:"runtime_dir"`
-	MaxWarmWorkers           *int                 `toml:"max_warm_workers"`
-	IdleTTLSec               *int                 `toml:"idle_ttl_sec"`
-	GraceSeconds             *int                 `toml:"grace_seconds"`
-	AuthTokenFile            string               `toml:"auth_token_file"`
-	AllowedOrigins           []string             `toml:"allowed_origins"`
-	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
-	ForgejoReproCommand      []string             `toml:"forgejo_repro_command"`
-	PluginsDirs              []string             `toml:"plugins_dirs"`
-	StaleTerms               []string             `toml:"stale_terms"`
-	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
-	Approvals                ApprovalsConfig      `toml:"approvals"`
-	Execution                rawExecutionConfig   `toml:"execution"`
-	Quota                    rawQuotaConfig       `toml:"quota"`
-	Ship                     rawShipConfig        `toml:"ship"`
-	Notifications            rawNotifConfig       `toml:"notifications"`
-	Learning                 *rawLearningConfig   `toml:"learning"`
-	Middleware               []rawMiddlewareSpec  `toml:"middleware"`
-	Projects                 []ProjectConfig      `toml:"projects"`
-	ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
+	ListenAddr                string               `toml:"listen_addr"`
+	CompatStatusListen        string               `toml:"compat_status_listen"`
+	DataDir                   string               `toml:"data_dir"`
+	ArchiveDBPath             string               `toml:"archive_db_path"`
+	KnowledgeDir              string               `toml:"knowledge_dir"`
+	VendorSkillsDir           string               `toml:"vendor_skills_dir"`
+	RuntimeDir                string               `toml:"runtime_dir"`
+	MaxWarmWorkers            *int                 `toml:"max_warm_workers"`
+	MaxConcurrentSubprocesses *int                 `toml:"max_concurrent_subprocesses"`
+	IdleTTLSec                *int                 `toml:"idle_ttl_sec"`
+	GraceSeconds              *int                 `toml:"grace_seconds"`
+	AuthTokenFile             string               `toml:"auth_token_file"`
+	AllowedOrigins            []string             `toml:"allowed_origins"`
+	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
+	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
+	PluginsDirs               []string             `toml:"plugins_dirs"`
+	StaleTerms                []string             `toml:"stale_terms"`
+	GrandfatheredSkills       []string             `toml:"grandfathered_skills"`
+	Approvals                 ApprovalsConfig      `toml:"approvals"`
+	Execution                 rawExecutionConfig   `toml:"execution"`
+	Quota                     rawQuotaConfig       `toml:"quota"`
+	Ship                      rawShipConfig        `toml:"ship"`
+	Notifications             rawNotifConfig       `toml:"notifications"`
+	Learning                  *rawLearningConfig   `toml:"learning"`
+	Swarm                     *rawSwarmConfig      `toml:"swarm"`
+	Middleware                []rawMiddlewareSpec  `toml:"middleware"`
+	Projects                  []ProjectConfig      `toml:"projects"`
+	ScheduledJobs             []ScheduledJobConfig `toml:"scheduled_jobs"`
 }
 
 type rawExecutionConfig struct {
@@ -331,22 +347,69 @@ type rawExecutionConfig struct {
 }
 
 type rawQuotaConfig struct {
-	Mode                string              `toml:"mode"`
-	MinRemainingRatio   *float64            `toml:"min_remaining_ratio"`
-	WarnRemainingRatio  *float64            `toml:"warn_remaining_ratio"`
-	DailyTokenLimit     int64               `toml:"daily_token_limit"`
-	MonthlyTokenLimit   int64               `toml:"monthly_token_limit"`
-	DailyCostUSDLimit   float64             `toml:"daily_cost_usd_limit"`
-	MonthlyCostUSDLimit float64             `toml:"monthly_cost_usd_limit"`
-	CircuitBreaker429S  *int                `toml:"circuit_breaker_429_s"`
-	ProbeCommand        []string            `toml:"probe_command"`
-	ProbeTimeoutS       *int                `toml:"probe_timeout_s"`
-	ProbeCacheTTLS      *int                `toml:"probe_cache_ttl_s"`
-	WaitOnExhaustion    *bool               `toml:"wait_on_exhaustion"`
-	WaitPollIntervalS   *int                `toml:"wait_poll_interval_s"`
-	MaxWaitS            *int                `toml:"max_wait_s"`
-	GroupMap            map[string]string   `toml:"group_map"`
-	BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`
+	Mode                string                          `toml:"mode"`
+	MinRemainingRatio   *float64                        `toml:"min_remaining_ratio"`
+	WarnRemainingRatio  *float64                        `toml:"warn_remaining_ratio"`
+	DailyTokenLimit     int64                           `toml:"daily_token_limit"`
+	MonthlyTokenLimit   int64                           `toml:"monthly_token_limit"`
+	DailyCostUSDLimit   float64                         `toml:"daily_cost_usd_limit"`
+	MonthlyCostUSDLimit float64                         `toml:"monthly_cost_usd_limit"`
+	CircuitBreaker429S  *int                            `toml:"circuit_breaker_429_s"`
+	ProbeCommand        []string                        `toml:"probe_command"`
+	ProbeTimeoutS       *int                            `toml:"probe_timeout_s"`
+	ProbeCacheTTLS      *int                            `toml:"probe_cache_ttl_s"`
+	WaitOnExhaustion    *bool                           `toml:"wait_on_exhaustion"`
+	WaitPollIntervalS   *int                            `toml:"wait_poll_interval_s"`
+	MaxWaitS            *int                            `toml:"max_wait_s"`
+	GroupMap            map[string]string               `toml:"group_map"`
+	BucketModelGlobs    map[string][]string             `toml:"bucket_model_globs"`
+	Buckets             map[string]rawQuotaBucketConfig `toml:"buckets"`
+}
+
+type rawQuotaBucketConfig struct {
+	Mode                   string   `toml:"mode"`
+	DailyTokenLimit        int64    `toml:"daily_token_limit"`
+	MonthlyTokenLimit      int64    `toml:"monthly_token_limit"`
+	DailyCostUSDLimit      float64  `toml:"daily_cost_usd_limit"`
+	Rolling24hCostUSDLimit float64  `toml:"rolling_24h_cost_usd_limit"`
+	MonthlyCostUSDLimit    float64  `toml:"monthly_cost_usd_limit"`
+	SoftDailyLimit         bool     `toml:"soft_daily_limit"`
+	OnSoftDailyLimit       string   `toml:"on_soft_daily_limit"`
+	WaitOnExhaustion       *bool    `toml:"wait_on_exhaustion"`
+	WarnRemainingRatio     *float64 `toml:"warn_remaining_ratio"`
+	BillingCycleDay        *int     `toml:"billing_cycle_day"`
+	BillingTimezone        string   `toml:"billing_timezone"`
+	FallbackEngine         string   `toml:"fallback_engine"`
+	FallbackModel          string   `toml:"fallback_model"`
+	FallbackEffort         string   `toml:"fallback_effort"`
+	PricingInputPerM       float64  `toml:"pricing_input_per_m"`
+	PricingCachedInputPerM float64  `toml:"pricing_cached_input_per_m"`
+	PricingOutputPerM      float64  `toml:"pricing_output_per_m"`
+}
+
+type rawSwarmConfig struct {
+	MaxWorkersPerSwarm  *int                            `toml:"max_workers_per_swarm"`
+	MaxReviewWorkers    *int                            `toml:"max_review_workers"`
+	DefaultTimeoutS     *int                            `toml:"default_timeout_s"`
+	AnchorTimeoutS      *int                            `toml:"anchor_timeout_s"`
+	DefaultMaxToolSteps *int                            `toml:"default_max_tool_steps"`
+	DefaultMaxCostUSD   *float64                        `toml:"default_max_cost_usd"`
+	RetentionHours      *int                            `toml:"retention_hours"`
+	Presets             map[string]rawSwarmPresetConfig `toml:"presets"`
+}
+
+type rawSwarmPresetConfig struct {
+	Kind               string                `toml:"kind"`
+	IsolationMode      string                `toml:"isolation_mode"`
+	AnchorAdjudicates  *bool                 `toml:"anchor_adjudicates"`
+	DefaultWorkerCount int                   `toml:"default_worker_count"`
+	MaxWorkers         int                   `toml:"max_workers"`
+	Quorum             int                   `toml:"quorum"`
+	FallbackMaxWorkers *int                  `toml:"fallback_max_workers"`
+	TimeoutS           int                   `toml:"timeout_s"`
+	MaxCostUSD         float64               `toml:"max_cost_usd"`
+	Anchor             *SwarmMemberTemplate  `toml:"anchor"`
+	Lenses             []SwarmMemberTemplate `toml:"lenses"`
 }
 
 type rawShipConfig struct {
@@ -462,6 +525,84 @@ func defaultQuotaGroupMap() map[string]string {
 	}
 }
 
+func (rb rawQuotaBucketConfig) toQuotaBucketConfig() QuotaBucketConfig {
+	mode := rb.Mode
+	if mode == "" {
+		mode = "budget_rate"
+	}
+	onSoftDailyLimit := rb.OnSoftDailyLimit
+	if onSoftDailyLimit == "" {
+		if rb.SoftDailyLimit {
+			onSoftDailyLimit = "fallback"
+		} else {
+			onSoftDailyLimit = "warn"
+		}
+	}
+	billingTimezone := rb.BillingTimezone
+	if billingTimezone == "" {
+		billingTimezone = "UTC"
+	}
+	var waitOnExhaustion *bool
+	if rb.WaitOnExhaustion != nil {
+		v := *rb.WaitOnExhaustion
+		waitOnExhaustion = &v
+	}
+	return QuotaBucketConfig{
+		Mode:                   mode,
+		DailyTokenLimit:        rb.DailyTokenLimit,
+		MonthlyTokenLimit:      rb.MonthlyTokenLimit,
+		DailyCostUSDLimit:      rb.DailyCostUSDLimit,
+		Rolling24hCostUSDLimit: rb.Rolling24hCostUSDLimit,
+		MonthlyCostUSDLimit:    rb.MonthlyCostUSDLimit,
+		SoftDailyLimit:         rb.SoftDailyLimit,
+		OnSoftDailyLimit:       onSoftDailyLimit,
+		WaitOnExhaustion:       waitOnExhaustion,
+		WarnRemainingRatio:     floatOr(rb.WarnRemainingRatio, 0.30),
+		BillingCycleDay:        intOr(rb.BillingCycleDay, 1),
+		BillingTimezone:        billingTimezone,
+		FallbackEngine:         rb.FallbackEngine,
+		FallbackModel:          rb.FallbackModel,
+		FallbackEffort:         rb.FallbackEffort,
+		PricingInputPerM:       rb.PricingInputPerM,
+		PricingCachedInputPerM: rb.PricingCachedInputPerM,
+		PricingOutputPerM:      rb.PricingOutputPerM,
+	}
+}
+
+func (rp rawSwarmPresetConfig) toSwarmPresetConfig() SwarmPresetConfig {
+	isolationMode := rp.IsolationMode
+	if isolationMode == "" {
+		if rp.Kind == "review" {
+			isolationMode = "blind"
+		} else {
+			isolationMode = "shared_board"
+		}
+	}
+	var anchor *SwarmMemberTemplate
+	if rp.Anchor != nil {
+		copied := *rp.Anchor
+		anchor = &copied
+	}
+	var lenses []SwarmMemberTemplate
+	if rp.Lenses != nil {
+		lenses = make([]SwarmMemberTemplate, len(rp.Lenses))
+		copy(lenses, rp.Lenses)
+	}
+	return SwarmPresetConfig{
+		Kind:               rp.Kind,
+		IsolationMode:      isolationMode,
+		AnchorAdjudicates:  boolOr(rp.AnchorAdjudicates, rp.Kind == "review" && rp.Anchor != nil),
+		DefaultWorkerCount: rp.DefaultWorkerCount,
+		MaxWorkers:         rp.MaxWorkers,
+		Quorum:             rp.Quorum,
+		FallbackMaxWorkers: intOr(rp.FallbackMaxWorkers, 2),
+		TimeoutS:           rp.TimeoutS,
+		MaxCostUSD:         rp.MaxCostUSD,
+		Anchor:             anchor,
+		Lenses:             lenses,
+	}
+}
+
 func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMap bool) DaemonConfig {
 	dataDir := r.DataDir
 	if dataDir == "" {
@@ -553,25 +694,51 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		}
 	}
 
+	var quotaBuckets map[string]QuotaBucketConfig
+	if r.Quota.Buckets != nil {
+		quotaBuckets = make(map[string]QuotaBucketConfig, len(r.Quota.Buckets))
+		for name, rb := range r.Quota.Buckets {
+			quotaBuckets[name] = rb.toQuotaBucketConfig()
+		}
+	}
+
+	swarm := DefaultSwarmConfig()
+	if r.Swarm != nil {
+		swarm.MaxWorkersPerSwarm = intOr(r.Swarm.MaxWorkersPerSwarm, swarm.MaxWorkersPerSwarm)
+		swarm.MaxReviewWorkers = intOr(r.Swarm.MaxReviewWorkers, swarm.MaxReviewWorkers)
+		swarm.DefaultTimeoutS = intOr(r.Swarm.DefaultTimeoutS, swarm.DefaultTimeoutS)
+		swarm.AnchorTimeoutS = intOr(r.Swarm.AnchorTimeoutS, swarm.AnchorTimeoutS)
+		swarm.DefaultMaxToolSteps = intOr(r.Swarm.DefaultMaxToolSteps, swarm.DefaultMaxToolSteps)
+		swarm.DefaultMaxCostUSD = floatOr(r.Swarm.DefaultMaxCostUSD, swarm.DefaultMaxCostUSD)
+		swarm.RetentionHours = intOr(r.Swarm.RetentionHours, swarm.RetentionHours)
+		if r.Swarm.Presets != nil {
+			swarm.Presets = make(map[string]SwarmPresetConfig, len(r.Swarm.Presets))
+			for name, rp := range r.Swarm.Presets {
+				swarm.Presets[name] = rp.toSwarmPresetConfig()
+			}
+		}
+	}
+
 	return DaemonConfig{
-		ListenAddr:               listenAddr,
-		CompatStatusListen:       r.CompatStatusListen,
-		DataDir:                  dataDir,
-		ArchiveDBPath:            r.ArchiveDBPath,
-		KnowledgeDir:             knowledgeDir,
-		VendorSkillsDir:          vendorSkillsDir,
-		RuntimeDir:               runtimeDir,
-		MaxWarmWorkers:           intOr(r.MaxWarmWorkers, 3),
-		IdleTTLSec:               intOr(r.IdleTTLSec, 600),
-		GraceSeconds:             intOr(r.GraceSeconds, 30),
-		AuthTokenFile:            r.AuthTokenFile,
-		AllowedOrigins:           append([]string(nil), r.AllowedOrigins...),
-		ForgejoWebhookSecretFile: r.ForgejoWebhookSecretFile,
-		ForgejoReproCommand:      append([]string(nil), r.ForgejoReproCommand...),
-		PluginsDirs:              append([]string(nil), r.PluginsDirs...),
-		StaleTerms:               append([]string(nil), r.StaleTerms...),
-		GrandfatheredSkills:      append([]string(nil), r.GrandfatheredSkills...),
-		Approvals:                approvals,
+		ListenAddr:                listenAddr,
+		CompatStatusListen:        r.CompatStatusListen,
+		DataDir:                   dataDir,
+		ArchiveDBPath:             r.ArchiveDBPath,
+		KnowledgeDir:              knowledgeDir,
+		VendorSkillsDir:           vendorSkillsDir,
+		RuntimeDir:                runtimeDir,
+		MaxWarmWorkers:            intOr(r.MaxWarmWorkers, 3),
+		MaxConcurrentSubprocesses: intOr(r.MaxConcurrentSubprocesses, 0),
+		IdleTTLSec:                intOr(r.IdleTTLSec, 600),
+		GraceSeconds:              intOr(r.GraceSeconds, 30),
+		AuthTokenFile:             r.AuthTokenFile,
+		AllowedOrigins:            append([]string(nil), r.AllowedOrigins...),
+		ForgejoWebhookSecretFile:  r.ForgejoWebhookSecretFile,
+		ForgejoReproCommand:       append([]string(nil), r.ForgejoReproCommand...),
+		PluginsDirs:               append([]string(nil), r.PluginsDirs...),
+		StaleTerms:                append([]string(nil), r.StaleTerms...),
+		GrandfatheredSkills:       append([]string(nil), r.GrandfatheredSkills...),
+		Approvals:                 approvals,
 		Execution: ExecutionConfig{
 			LightConcurrency:   intOr(r.Execution.LightConcurrency, 4),
 			HeavyConcurrency:   intOr(r.Execution.HeavyConcurrency, 1),
@@ -600,6 +767,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			MaxWaitS:            intOr(r.Quota.MaxWaitS, 0),
 			GroupMap:            groupMap,
 			BucketModelGlobs:    r.Quota.BucketModelGlobs,
+			Buckets:             quotaBuckets,
 		},
 		Ship: ShipConfig{
 			Policy:                  shipPolicy,
@@ -619,6 +787,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			Webhooks:                   webhooks,
 		},
 		Learning:      learning,
+		Swarm:         swarm,
 		Middleware:    middlewares,
 		Projects:      append([]ProjectConfig(nil), r.Projects...),
 		ScheduledJobs: append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
