@@ -2871,9 +2871,38 @@ func (a *daemonSwarmReviewAdapter) resolveReviewWorkerCount(preset string) *int 
 		}
 	}
 
+	// When swarm_lens is not overridden, review lenses that resolve to the
+	// baseline RoleReviewer binding follow the review feature slot, so a
+	// FeatureSlotReview override pointing at an ACP engine must also enforce
+	// the single-worker ACP cap.
+	revEff := config.RoleBinding{}
+	revBase := config.RoleBinding{}
+	revOverridden := false
+	revOK := false
+	if a.settingsProvider != nil {
+		revEff, revBase, revOverridden, _, revOK = config.ResolveFeatureBinding(&a.bundle, a.settingsProvider(), config.FeatureSlotReview)
+	}
+	reviewPreset := defaultRole == config.RoleReviewer
+	reviewSlotNeedsACP := func(engineID, modelID string) bool {
+		if !reviewPreset || !revOK || !revOverridden {
+			return false
+		}
+		if strings.TrimSpace(revBase.Model) == "" {
+			return false
+		}
+		if strings.TrimSpace(modelID) != strings.TrimSpace(revBase.Model) {
+			return false
+		}
+		if baseEngine := strings.TrimSpace(revBase.Engine); baseEngine != "" && strings.TrimSpace(engineID) != baseEngine {
+			return false
+		}
+		return isACPEngine(revEff.Engine)
+	}
+
 	if len(presetCfg.Lenses) == 0 {
-		fallbackEngine := strings.TrimSpace(a.bundle.Routing.Roles[defaultRole].Engine)
-		if isACPEngine(fallbackEngine) {
+		fallbackBinding := a.bundle.Routing.Roles[defaultRole]
+		fallbackEngine := strings.TrimSpace(fallbackBinding.Engine)
+		if isACPEngine(fallbackEngine) || reviewSlotNeedsACP(fallbackEngine, fallbackBinding.Model) {
 			wc := 1
 			return &wc
 		}
@@ -2882,14 +2911,19 @@ func (a *daemonSwarmReviewAdapter) resolveReviewWorkerCount(preset string) *int 
 
 	for _, lens := range presetCfg.Lenses {
 		lensEngine := strings.TrimSpace(lens.Engine)
-		if lensEngine == "" {
-			role := config.RoleID(strings.TrimSpace(string(lens.Role)))
-			if role == "" {
-				role = defaultRole
-			}
-			lensEngine = strings.TrimSpace(a.bundle.Routing.Roles[role].Engine)
+		lensModel := strings.TrimSpace(lens.Model)
+		role := config.RoleID(strings.TrimSpace(string(lens.Role)))
+		if role == "" {
+			role = defaultRole
 		}
-		if isACPEngine(lensEngine) {
+		roleBinding := a.bundle.Routing.Roles[role]
+		if lensEngine == "" {
+			lensEngine = strings.TrimSpace(roleBinding.Engine)
+		}
+		if lensModel == "" {
+			lensModel = strings.TrimSpace(roleBinding.Model)
+		}
+		if isACPEngine(lensEngine) || reviewSlotNeedsACP(lensEngine, lensModel) {
 			wc := 1
 			return &wc
 		}

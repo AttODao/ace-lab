@@ -180,6 +180,7 @@ type activeRun struct {
 	worktreePath        string
 	diffRef             string
 	anchorAdjudicates   bool
+	isReview            bool
 	quorum              int
 	maxCostUSD          float64
 	defaultMaxToolSteps int
@@ -618,6 +619,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		worktreePath:          worktreePath,
 		diffRef:               diffRef,
 		anchorAdjudicates:     anchorAdjudicates,
+		isReview:              isReview,
 		quorum:                quorum,
 		maxCostUSD:            maxCostUSD,
 		defaultMaxToolSteps:   defaultMaxSteps,
@@ -2489,7 +2491,7 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	if tempSpec.ID == "" {
 		tempSpec.ID = "lens-pending"
 	}
-	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, IsReviewSwarm(ar.preset, ar.kind, ar.diffRef, ar.isolationMode, ar.anchorAdjudicates), ar.defaultMaxToolSteps, specExplicit{
+	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, ar.isReview, ar.defaultMaxToolSteps, specExplicit{
 		engine: strings.TrimSpace(spec.Engine) != "",
 		model:  strings.TrimSpace(spec.Model) != "",
 	})
