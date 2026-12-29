@@ -3419,6 +3419,10 @@ type applyProposalOpts struct {
 	ReviveItemID     string
 	ExtraAnchors     []string
 	RuleNameOverride string
+	// AllowAutoSkill permits actor="auto_critic" to apply a skill proposal. It is only set by
+	// the full-auto adjudicator path; human-approved applies and conservative adjudication keep
+	// rejecting auto-applied skills with ErrProposalApplyNotAllowed.
+	AllowAutoSkill bool
 }
 
 type proposalApplyPlan struct {
@@ -3498,7 +3502,7 @@ func applyApprovedProposalWithOpts(
 		return ApplyProposalResult{Proposal: updated, TargetPath: p.TargetPath}, nil
 
 	case "fact", "rule", "skill":
-		if isAuto && p.TargetKind == "skill" {
+		if isAuto && p.TargetKind == "skill" && !opts.AllowAutoSkill {
 			return ApplyProposalResult{}, fmt.Errorf("%w: skill cannot be auto-applied", ErrProposalApplyNotAllowed)
 		}
 	default:

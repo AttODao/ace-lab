@@ -3437,7 +3437,7 @@ func TestAdjudicationPromptCompaction(t *testing.T) {
 			LintStatus:      "passed",
 			EvidenceJSON:    `{}`,
 		},
-	}, active, archived)
+	}, active, archived, false)
 
 	// Sparse active item drops pinned=false, helpful/harmful zeros, globs=[], anchors=[].
 	wantSparseActive := "- id=item-sparse scope=project:proj-compact kind=invariant origin=auto title=\"Sparse item\" snippet=\"Sparse content\"\n"
@@ -6691,7 +6691,7 @@ func TestAdjudicationPromptAndConfidenceScoreNormalization(t *testing.T) {
 				LintStatus:      "passed",
 				EvidenceJSON:    `{}`,
 			},
-		}, nil, nil)
+		}, nil, nil, false)
 
 		for _, want := range []string{
 			"Set confidence_score as an integer from 0 to 100",
@@ -6985,6 +6985,140 @@ func TestProposalAdjudicatorFractionalConfidenceScoreEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(string(capRaw), "Set confidence_score as an integer from 0 to 100") || !strings.Contains(string(capRaw), `\"confidence_score\":85`) {
 		t.Fatalf("captured prompt missing 0-100 integer instruction or confidence_score:85 example:\n%s", string(capRaw))
+	}
+}
+
+func TestProposalAdjudicatorFullAutoConsolidateAppliesSkill(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	repoDir := filepath.Join(base, "repo-fullauto")
+	knowledgeDir := filepath.Join(base, "knowledge-fullauto")
+	initGateGitRepo(t, repoDir)
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+	projID := "proj-fullauto"
+	seedGateProject(t, store, projID, "PF", repoDir, now)
+
+	insertSkillProp := func(dedup, title, lesson, targetPath string, ts int64) string {
+		t.Helper()
+		ins, id, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			ProjectID:       &projID,
+			SourceKind:      "review_finding",
+			SourceDedupKey:  dedup,
+			Dimension:       "DOM",
+			TargetKind:      "skill",
+			TargetPath:      targetPath,
+			Title:           title,
+			Cue:             "internal/gate/**",
+			Lesson:          lesson,
+			Confidence:      "high",
+			ProposedContent: "# " + title + "\n\n## Trigger\n\nWhen editing internal/gate/reviewer.go:\n\n- keep the guard table exhaustive\n",
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pending",
+			Status:          "pending",
+			CreatedAt:       ts,
+		})
+		if err != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal %s: ins=%v err=%v", dedup, ins, err)
+		}
+		return id
+	}
+
+	pSkill := insertSkillProp(
+		"adj:fullauto-skill-apply",
+		"Keep gate guard table exhaustive",
+		"Every guard branch in internal/gate/reviewer.go must record an outcome",
+		"skills/gate-guard-table/SKILL.md",
+		now,
+	)
+	pDeferred := insertSkillProp(
+		"adj:fullauto-skill-defer-verdict",
+		"Deferred skill proposal",
+		"Skill proposals previously parked for human review must be re-adjudicated",
+		"skills/gate-deferred-skill/SKILL.md",
+		now+1,
+	)
+	// Simulate a proposal that conservative adjudication parked as defer_human.
+	if err := store.RecordProposalAdjudication(ctx, pDeferred, "pending", "pass", "auto_critic", `{"outcome":"defer_human","guard_reason":"requires_human_apply"}`, now+1); err != nil {
+		t.Fatalf("RecordProposalAdjudication(defer_human): %v", err)
+	}
+
+	rawReply := fmt.Sprintf(
+		"```json\n{\"decisions\":[{\"proposal_id\":%q,\"verdict\":\"approve\",\"confidence_score\":92,\"target_scope\":\"project:%s\",\"anchor_tokens\":[\"ProposalAdjudicator\",\"internal/gate/reviewer.go\"],\"rationale\":\"durable workflow skill\"},{\"proposal_id\":%q,\"verdict\":\"defer_human\",\"confidence_score\":92,\"target_scope\":\"project:%s\",\"rationale\":\"uncertain\"}]}\n```",
+		pSkill, projID, pDeferred, projID,
+	)
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	capPath := filepath.Join(base, "fullauto-capture.jsonl")
+	adjBin := writeMockEffortACP(t, base, "mock-fullauto-adj.sh", rawReply, capPath)
+	learningCfg := config.DefaultLearningConfig()
+	learningCfg.FullAutoConsolidate = true
+	adj := &ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID: "mock-fullauto-adj", EngineSpec: config.EngineSpec{Command: adjBin}, ModelID: "synth-critic", Effort: "medium",
+			WorktreePath: base, RuntimeDir: filepath.Join(base, "rt-fullauto"), SteerDir: filepath.Join(base, "steer-fullauto"),
+		},
+		Store: store, KnowledgeDir: knowledgeDir, LearningConfig: learningCfg, Clock: clock,
+	}
+
+	rep, err := adj.Adjudicate(ctx, projID)
+	if err != nil {
+		t.Fatalf("Adjudicate(full_auto_consolidate): %v", err)
+	}
+	if rep.Inspected != 2 || rep.Applied != 1 || rep.Rejected != 1 || rep.DeferredHuman != 0 || rep.OmittedByCritic != 0 {
+		t.Fatalf("unexpected AdjudicationReport: %+v", rep)
+	}
+	if len(rep.AppliedProposalIDs) != 1 || rep.AppliedProposalIDs[0] != pSkill {
+		t.Fatalf("AppliedProposalIDs = %v, want [%s]", rep.AppliedProposalIDs, pSkill)
+	}
+
+	skillPath := filepath.Join(knowledgeDir, "skills", "gate-guard-table", "SKILL.md")
+	skillRaw, rerr := os.ReadFile(skillPath)
+	if rerr != nil {
+		t.Fatalf("read applied SKILL.md: %v", rerr)
+	}
+	if !strings.Contains(string(skillRaw), "Keep gate guard table exhaustive") {
+		t.Fatalf("SKILL.md missing applied skill content:\n%s", string(skillRaw))
+	}
+
+	gotSkill, err := store.GetKnowledgeProposal(ctx, pSkill)
+	if err != nil || gotSkill.Status != "applied" || gotSkill.AdjudicatedBy != "auto_critic" {
+		t.Fatalf("pSkill proposal unexpected: %+v err=%v", gotSkill, err)
+	}
+	var recSkill adjudicationRecord
+	if err := json.Unmarshal([]byte(gotSkill.AdjudicationJSON), &recSkill); err != nil {
+		t.Fatalf("unmarshal pSkill adjudication_json: %v", err)
+	}
+	if recSkill.Outcome != "applied" || recSkill.Verdict != "approve" || recSkill.TargetScope != "project:"+projID {
+		t.Fatalf("pSkill adjudication record = %+v, want outcome=applied verdict=approve scope=project:%s", recSkill, projID)
+	}
+
+	gotDeferred, err := store.GetKnowledgeProposal(ctx, pDeferred)
+	if err != nil || gotDeferred.Status != "rejected" || gotDeferred.CriticVerdict != "fail" {
+		t.Fatalf("pDeferred proposal unexpected: %+v err=%v", gotDeferred, err)
+	}
+	var recDeferred adjudicationRecord
+	if err := json.Unmarshal([]byte(gotDeferred.AdjudicationJSON), &recDeferred); err != nil {
+		t.Fatalf("unmarshal pDeferred adjudication_json: %v", err)
+	}
+	if recDeferred.Outcome != "reject" || recDeferred.GuardReason != "critic_deferred_human_full_auto" {
+		t.Fatalf("pDeferred adjudication record = %+v, want outcome=reject guard_reason=critic_deferred_human_full_auto", recDeferred)
+	}
+
+	capRaw, err := os.ReadFile(capPath)
+	if err != nil {
+		t.Fatalf("read capture file: %v", err)
+	}
+	if !strings.Contains(string(capRaw), "NEVER emit") {
+		t.Fatalf("captured prompt missing full-auto decisiveness instruction:\n%s", string(capRaw))
 	}
 }
 
