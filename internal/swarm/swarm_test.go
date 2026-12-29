@@ -3062,6 +3062,228 @@ func TestSwarmFeatureSlotReviewAndSwarmLensOverrides(t *testing.T) {
 	})
 }
 
+// TestSwarmReviewSlotOverridePrecedence pins the review feature slot precedence rules:
+// an overridden review slot always drives review anchors (even over an explicit anchor
+// spec or on a non-"review" kind that still counts as a review swarm) and remaps review
+// lenses that resolve to the baseline reviewer binding.
+func TestSwarmReviewSlotOverridePrecedence(t *testing.T) {
+	ctx := context.Background()
+
+	type slotObs struct {
+		engineID string
+		modelID  string
+		effort   string
+	}
+	type harnessOpts struct {
+		reviewOverride *config.FeatureModelOverride
+		// reviewCatalogOnly registers the override model exclusively through a read_only
+		// OptionalProfile so it is discoverable only via the review model catalog.
+		reviewCatalogOnly bool
+	}
+
+	newHarness := func(t *testing.T, ho harnessOpts) (*testSwarmHarness, func(memberID string) (slotObs, bool)) {
+		t.Helper()
+		var (
+			mu   sync.Mutex
+			seen = make(map[string]slotObs)
+		)
+		h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+			mu.Lock()
+			seen[memberKey] = slotObs{engineID: call.EngineID, modelID: call.ModelID, effort: call.Effort}
+			mu.Unlock()
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{"eng-override-review", "eng-lens-default"} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			presets := opts.SwarmCfg.Presets
+			finalReview := presets["final_review"]
+			finalReview.Anchor = &config.SwarmMemberTemplate{
+				ID: "anchor", Title: "Final Review Anchor", Role: config.RoleReviewer,
+				Engine: "eng-anchor", Model: "model-anchor",
+			}
+			presets["final_review"] = finalReview
+			opts.SwarmCfg.Presets = presets
+
+			if ho.reviewCatalogOnly {
+				opts.Routing.Models = []config.ModelCatalogEntry{{
+					Engine: "eng-primary", Model: "model-fast", BehaviorProfile: "prof-default",
+					Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium",
+				}}
+				opts.Routing.OptionalProfiles = map[string]config.RoleBinding{
+					"review-ro": {
+						Engine: "eng-override-review", Model: "model-override-review",
+						BehaviorProfile: "prof-readonly", DefaultEffort: "high",
+					},
+				}
+				opts.Profiles["prof-readonly"] = config.ModelBehaviorProfile{
+					ProfileID:     "prof-readonly",
+					MatchPatterns: []string{"*"},
+					EditStrategy:  config.EditStrategyConfig{Mode: "read_only"},
+					ToolPreset:    config.ToolPresetConfig{Preset: "read_only", ToolOutputMaxLines: 200},
+				}
+			}
+
+			settings := config.DefaultUserSettings()
+			if ho.reviewOverride != nil {
+				settings.FeatureModels[config.FeatureSlotReview] = *ho.reviewOverride
+			}
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+		return h, func(memberID string) (slotObs, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			obs, ok := seen[memberID]
+			return obs, ok
+		}
+	}
+
+	memberByID := func(t *testing.T, info mcp.SwarmRunInfo, id string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, m := range info.Members {
+			if m.MemberID == id {
+				return m
+			}
+		}
+		t.Fatalf("member %q missing from run members %+v", id, info.Members)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	assertMember := func(t *testing.T, info mcp.SwarmRunInfo, observed func(string) (slotObs, bool), id, wantEngine, wantModel, wantEffort string) {
+		t.Helper()
+		m := memberByID(t, info, id)
+		if m.EngineID != wantEngine || m.ModelID != wantModel || m.Effort != wantEffort {
+			t.Fatalf("member %s binding = (%q, %q, %q), want (%q, %q, %q)", id, m.EngineID, m.ModelID, m.Effort, wantEngine, wantModel, wantEffort)
+		}
+		obs, ok := observed(id)
+		if !ok {
+			t.Fatalf("member %s never ran a prompt turn", id)
+		}
+		if obs.engineID != wantEngine || obs.modelID != wantModel || obs.effort != wantEffort {
+			t.Fatalf("member %s turn = (%q, %q, %q), want (%q, %q, %q)", id, obs.engineID, obs.modelID, obs.effort, wantEngine, wantModel, wantEffort)
+		}
+	}
+
+	t.Run("review_slot_override_beats_explicit_anchor_on_final_review", func(t *testing.T) {
+		h, observed := newHarness(t, harnessOpts{reviewOverride: &config.FeatureModelOverride{
+			Engine: "eng-override-review", Model: "model-override-review", BehaviorProfile: "prof-default", Effort: "xhigh",
+		}})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "final_review",
+			Goal:         "Confirm the configured review slot overrides an explicit anchor model",
+			WorktreePath: h.repoDir,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-custom", Engine: "eng-lens-default", Model: "model-lens-default", Effort: "low", PromptFocus: "Check the diff"},
+			},
+			Anchor: &mcp.SwarmLensSpec{
+				ID: "carbon-anchor", Engine: "eng-anchor", Model: "model-anchor", Effort: "high",
+			},
+			Wait: true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		assertMember(t, info, observed, "carbon-anchor", "eng-override-review", "model-override-review", "xhigh")
+		// A lens on a distinct model keeps its own binding despite the review slot override.
+		assertMember(t, info, observed, "lens-custom", "eng-lens-default", "model-lens-default", "low")
+	})
+
+	t.Run("review_slot_override_applies_to_custom_kind_with_diff_ref", func(t *testing.T) {
+		h, observed := newHarness(t, harnessOpts{reviewOverride: &config.FeatureModelOverride{
+			Engine: "eng-override-review", Model: "model-override-review", BehaviorProfile: "prof-default", Effort: "xhigh",
+		}})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Kind:          "custom",
+			DiffRef:       "HEAD~1..HEAD",
+			Goal:          "Confirm a custom swarm with a diff_ref still honors the review slot",
+			WorktreePath:  h.repoDir,
+			IncludeAnchor: boolPtr(true),
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-custom", Engine: "eng-lens-default", Model: "model-lens-default", Effort: "low", PromptFocus: "Check the diff"},
+			},
+			Wait: true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		assertMember(t, info, observed, "anchor", "eng-override-review", "model-override-review", "xhigh")
+	})
+
+	t.Run("review_slot_override_remaps_baseline_reviewer_lens_without_touching_non_baseline_lens", func(t *testing.T) {
+		h, observed := newHarness(t, harnessOpts{reviewOverride: &config.FeatureModelOverride{
+			Engine: "eng-override-review", Model: "model-override-review", BehaviorProfile: "prof-default", Effort: "xhigh",
+		}})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "review",
+			Goal:          "Confirm review lenses on the baseline reviewer follow the review slot",
+			WorktreePath:  h.repoDir,
+			IncludeAnchor: boolPtr(false),
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-role-reviewer", Role: "reviewer", PromptFocus: "Check correctness"},
+				{ID: "lens-baseline-explicit", Role: "reviewer", Engine: "eng-primary", Model: "model-fast", PromptFocus: "Check security"},
+				{ID: "lens-non-baseline", Role: "fast", Engine: "eng-lens-default", Model: "model-lens-default", Effort: "low", PromptFocus: "Check naming"},
+			},
+			Wait: true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		// Role default resolves to the baseline reviewer binding (eng-primary/model-fast).
+		assertMember(t, info, observed, "lens-role-reviewer", "eng-override-review", "model-override-review", "xhigh")
+		// Explicitly targeting the baseline reviewer model remaps as well.
+		assertMember(t, info, observed, "lens-baseline-explicit", "eng-override-review", "model-override-review", "xhigh")
+		// A distinct lens model is left alone.
+		assertMember(t, info, observed, "lens-non-baseline", "eng-lens-default", "model-lens-default", "low")
+	})
+
+	t.Run("review_slot_not_overridden_preserves_explicit_anchor", func(t *testing.T) {
+		h, observed := newHarness(t, harnessOpts{})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "final_review",
+			Goal:         "Confirm an explicit anchor binding survives when the review slot is untouched",
+			WorktreePath: h.repoDir,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-custom", Engine: "eng-lens-default", Model: "model-lens-default", Effort: "low", PromptFocus: "Check the diff"},
+			},
+			Anchor: &mcp.SwarmLensSpec{
+				ID: "explicit-anchor", Engine: "eng-lens-default", Model: "model-lens-default", Effort: "high",
+			},
+			Wait: true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		assertMember(t, info, observed, "explicit-anchor", "eng-lens-default", "model-lens-default", "high")
+	})
+
+	t.Run("review_slot_override_effort_falls_back_to_review_catalog_default", func(t *testing.T) {
+		h, observed := newHarness(t, harnessOpts{
+			reviewOverride: &config.FeatureModelOverride{
+				Engine: "eng-override-review", Model: "model-override-review", BehaviorProfile: "prof-readonly",
+			},
+			reviewCatalogOnly: true,
+		})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "final_review",
+			Goal:         "Confirm the review catalog supplies supported efforts for read-only review models",
+			WorktreePath: h.repoDir,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-custom", Engine: "eng-lens-default", Model: "model-lens-default", Effort: "low", PromptFocus: "Check the diff"},
+			},
+			Anchor: &mcp.SwarmLensSpec{
+				ID: "ro-anchor", Engine: "eng-anchor", Model: "model-anchor", Effort: "max",
+			},
+			Wait: true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		// The read-only review model only supports "high", so the explicit "max" is dropped.
+		assertMember(t, info, observed, "ro-anchor", "eng-override-review", "model-override-review", "high")
+	})
+}
+
 func TestApplyCollapsedQuotaFallbackTotalCapAndNoFallback(t *testing.T) {
 	ctx := context.Background()
 

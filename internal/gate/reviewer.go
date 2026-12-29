@@ -898,6 +898,27 @@ type ACPAnonymousSelector struct {
 	Manager *acp.WorkerManager
 	BaseCfg acp.SessionConfig
 	MCP     *mcp.Server
+	// BundleProvider optionally supplies the live config bundle so each selection call can
+	// resolve the dynamic FeatureSlotReview model binding.
+	BundleProvider func() *config.Bundle
+	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
+	SettingsProvider func() config.UserSettings
+	// StaticPrefixBuilder optionally rebuilds StaticPrefix when FeatureSlotReview
+	// applies a resolved profile/engine/model binding.
+	StaticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string
+}
+
+// resolveFeatureSlotReview resolves and applies the FeatureSlotReview binding when a
+// BundleProvider is wired. It is a no-op otherwise, preserving RoleReviewer / BaseCfg.
+func (a *ACPAnonymousSelector) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
+	if a.BundleProvider == nil {
+		return false
+	}
+	settings := config.DefaultUserSettings()
+	if a.SettingsProvider != nil {
+		settings = a.SettingsProvider()
+	}
+	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, false, a.StaticPrefixBuilder)
 }
 
 var _ Selector = (*ACPAnonymousSelector)(nil)
@@ -1071,6 +1092,7 @@ func (a *ACPAnonymousSelector) Select(ctx context.Context, req SelectionRequest)
 	cfg := a.BaseCfg
 	cfg.SessionID = fmt.Sprintf("sel-%s-%s", hex.EncodeToString(taskHash[:4]), ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
+	a.resolveFeatureSlotReview(&cfg)
 	cfg.UnattendedMode = false
 	cfg.Ephemeral = true
 	cfg.SubprocessDepth = 1

@@ -368,8 +368,9 @@ type daemonFlowSelector struct {
 	ipcSock   string
 	aceBin    string
 
-	mu              sync.Mutex
-	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile
+	mu               sync.Mutex
+	profileProvider  func(profileID, engineID, modelID string) config.ModelBehaviorProfile
+	settingsProvider func() config.UserSettings
 }
 
 var _ gate.Selector = (*daemonFlowSelector)(nil)
@@ -383,14 +384,24 @@ func (s *daemonFlowSelector) SetProfileProvider(fn func(profileID, engineID, mod
 	s.mu.Unlock()
 }
 
+func (s *daemonFlowSelector) SetSettingsProvider(fn func() config.UserSettings) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.settingsProvider = fn
+	s.mu.Unlock()
+}
+
 func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionRequest) (gate.SelectionResult, error) {
 	if s == nil || s.mgr == nil {
 		return gate.SelectionResult{}, errors.New("daemon: nil acp worker manager for flow selector")
 	}
 	s.mu.Lock()
 	profProvider := s.profileProvider
+	settingsProvider := s.settingsProvider
 	s.mu.Unlock()
-	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, "", profProvider)
+	baseCfg, loaded, err := newDaemonReviewerBaseConfigForProjectWithKnowledge(s.bundle, s.configDir, s.ipcSock, s.aceBin, "", "", profProvider)
 	if err != nil {
 		if errors.Is(err, errMissingReviewerBinding) {
 			return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
@@ -401,6 +412,21 @@ func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionReque
 		Manager: s.mgr,
 		MCP:     s.mcpSrv,
 		BaseCfg: baseCfg,
+		BundleProvider: func() *config.Bundle {
+			b := s.bundle
+			if profProvider != nil && len(s.bundle.Profiles) > 0 {
+				liveProfiles := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+				for id := range s.bundle.Profiles {
+					liveProfiles[id] = profProvider(id, "", "")
+				}
+				b.Profiles = liveProfiles
+			}
+			return &b
+		},
+		SettingsProvider: settingsProvider,
+		StaticPrefixBuilder: func(profile config.ModelBehaviorProfile, _, _ string) string {
+			return knowledge.BuildKnowledgeStaticPrefix(profile.PromptOverlay.StaticPrefixAddendum, loaded, false)
+		},
 	}
 	return inner.Select(ctx, req)
 }
