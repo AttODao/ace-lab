@@ -260,6 +260,57 @@ func (e *FlowEngine) autoDismissRunNodes(ctx context.Context, runID string, nowU
 	return nil
 }
 
+// autoDismissPriorFailedRunNodes auto-dismisses unresolved failed/skipped nodes (and resolves their
+// outbox notifications) of earlier failed runs that share runID's origin_session_id. It is called when
+// a successor run in the same session completes, so a fixed-forward retry clears stale alerts.
+func (e *FlowEngine) autoDismissPriorFailedRunNodes(ctx context.Context, runID string, nowUnix int64) error {
+	var originSessionID sql.NullString
+	var createdAt int64
+	if err := e.store.Reader().QueryRowContext(ctx,
+		`SELECT origin_session_id, created_at FROM flow_runs WHERE id = ?;`,
+		runID,
+	).Scan(&originSessionID, &createdAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("flow: read run %s for successor auto-dismiss: %w", runID, err)
+	}
+	if !originSessionID.Valid || strings.TrimSpace(originSessionID.String) == "" {
+		return nil
+	}
+	rows, err := e.store.Reader().QueryContext(ctx, `
+		SELECT id FROM flow_runs
+		WHERE origin_session_id = ? AND id != ? AND status = 'failed' AND created_at <= ?
+		ORDER BY created_at ASC, id ASC;`,
+		originSessionID.String, runID, createdAt,
+	)
+	if err != nil {
+		return fmt.Errorf("flow: query prior failed runs for session %s: %w", originSessionID.String, err)
+	}
+	var priorIDs []string
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			cerr := rows.Close()
+			return errors.Join(fmt.Errorf("flow: scan prior failed run id: %w", serr), cerr)
+		}
+		priorIDs = append(priorIDs, id)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return errors.Join(fmt.Errorf("flow: iterate prior failed run ids: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return fmt.Errorf("flow: close prior failed run rows: %w", cerr)
+	}
+	for _, priorID := range priorIDs {
+		if derr := e.autoDismissRunNodes(ctx, priorID, nowUnix); derr != nil {
+			return derr
+		}
+	}
+	return nil
+}
+
 // PurgeExpiredNodes deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= FlowNodeRetentionSec
 // (7 days) when neither the node nor its parent flow_run is running or active in-memory, prunes resulting 0-node
 // ghost flow_runs, resolves outbox notifications, and removes orphaned managed git worktrees and branches.

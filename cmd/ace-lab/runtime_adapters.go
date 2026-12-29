@@ -81,7 +81,7 @@ type executionStack struct {
 	acpMgr     *acp.WorkerManager
 }
 
-func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store, blobStore *blobs.Store, bus *notify.EventBus) (*executionStack, error) {
+func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store, blobStore *blobs.Store, bus *notify.EventBus, extraMCPOpts ...mcp.Option) (*executionStack, error) {
 	var protectedPaths []string
 	if dataDir := strings.TrimSpace(bundle.Daemon.DataDir); dataDir != "" {
 		protectedPaths = append(protectedPaths, filepath.Join(dataDir, "credentials"))
@@ -153,6 +153,7 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	if bus != nil {
 		mcpOpts = append(mcpOpts, mcp.WithEventPublisher(&mcpEventAdapter{bus: bus}))
 	}
+	mcpOpts = append(mcpOpts, extraMCPOpts...)
 	mcpSrv := mcp.NewServer(store, blobStore, broker, mcpOpts...)
 
 	var mws []acp.Middleware

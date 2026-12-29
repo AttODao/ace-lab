@@ -3,12 +3,16 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -165,5 +169,158 @@ func TestAudit8DWebhookSignature5xxRetryDanglingSymlinkAndAPISecurity(t *testing
 	handler.ServeHTTP(recFlow, reqFlow)
 	if recFlow.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("dangling symlink repo_path code=%d body=%s, want 422", recFlow.Code, recFlow.Body.String())
+	}
+}
+
+// TestAudit8DIncidentOutboxRichPayload covers incidentNotificationKind routing and
+// verifies ingestIncident writes a rich structured outbox payload_json
+// (type/kind/source/title/body plus backward-compatible job_id/fingerprint/severity/summary).
+func TestAudit8DIncidentOutboxRichPayload(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	bs, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.Open: %v", err)
+	}
+	fe, err := flow.NewFlowEngine(store)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+	srv, err := server.New(server.Options{
+		Bundle: config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:    dataDir,
+				RuntimeDir: filepath.Join(tmp, "run"),
+			},
+		},
+		Store:     store,
+		Blobs:     bs,
+		Flow:      fe,
+		AuthToken: "secret-token",
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	handler := srv.Handler()
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	projRoot := filepath.Join(tmp, "proj-root")
+	if mkerr := os.MkdirAll(projRoot, 0o700); mkerr != nil {
+		t.Fatalf("mkdir projRoot: %v", mkerr)
+	}
+	if rec := post("/api/v1/projects", `{"id":"proj-1","root_path":"`+projRoot+`"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("create project code=%d body=%s, want 201", rec.Code, rec.Body.String())
+	}
+
+	const summary = "first line with Bearer topsecret123\nsecond line"
+	cases := []struct {
+		jobID     string
+		severity  int
+		projectID string
+		wantType  string
+		wantKind  string
+		wantTier  int
+	}{
+		{jobID: "host-report-alert", severity: 3, wantType: "error", wantKind: "host_alert", wantTier: 1},
+		{jobID: "forgejo-action-failure", severity: 2, wantType: "error", wantKind: "ci_failure", wantTier: 1},
+		{jobID: "wishlist", severity: 1, projectID: "proj-1", wantType: "warn", wantKind: "price_watch", wantTier: 2},
+		{jobID: "morning-brief-ai", severity: 2, wantType: "error", wantKind: "brief", wantTier: 1},
+		{jobID: "nix-updates", severity: 1, wantType: "warn", wantKind: "pr_review", wantTier: 2},
+		{jobID: "housekeeping", severity: 2, wantType: "error", wantKind: "job_failed", wantTier: 1},
+		{jobID: "errors-watch", severity: 1, wantType: "warn", wantKind: "cron", wantTier: 2},
+	}
+	for _, tc := range cases {
+		body := fmt.Sprintf(`{"job_id":%q,"severity":%d,"summary":%q}`, tc.jobID, tc.severity, summary)
+		if tc.projectID != "" {
+			body = fmt.Sprintf(`{"job_id":%q,"severity":%d,"summary":%q,"project_id":%q}`, tc.jobID, tc.severity, summary, tc.projectID)
+		}
+		if rec := post("/api/v1/incidents/ingest", body); rec.Code != http.StatusOK {
+			t.Fatalf("ingest %s code=%d body=%s, want 200", tc.jobID, rec.Code, rec.Body.String())
+		}
+		var payloadJSON string
+		var tier int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT payload_json, tier FROM outbox_notifications WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+			"job:"+tc.jobID,
+		).Scan(&payloadJSON, &tier); qerr != nil {
+			t.Fatalf("query outbox for %s: %v", tc.jobID, qerr)
+		}
+		if tier != tc.wantTier {
+			t.Fatalf("%s tier=%d, want %d", tc.jobID, tier, tc.wantTier)
+		}
+		var got struct {
+			Type        string `json:"type"`
+			Kind        string `json:"kind"`
+			Source      string `json:"source"`
+			Title       string `json:"title"`
+			Body        string `json:"body"`
+			Summary     string `json:"summary"`
+			JobID       string `json:"job_id"`
+			Fingerprint string `json:"fingerprint"`
+			Severity    int    `json:"severity"`
+			ProjectID   string `json:"project_id"`
+		}
+		if jerr := json.Unmarshal([]byte(payloadJSON), &got); jerr != nil {
+			t.Fatalf("decode payload %s: %v", tc.jobID, jerr)
+		}
+		if got.Type != tc.wantType || got.Kind != tc.wantKind {
+			t.Fatalf("%s type/kind=%s/%s, want %s/%s", tc.jobID, got.Type, got.Kind, tc.wantType, tc.wantKind)
+		}
+		if got.Source != tc.jobID || got.JobID != tc.jobID || got.Severity != tc.severity || got.Fingerprint == "" {
+			t.Fatalf("%s compat fields mismatch: %+v", tc.jobID, got)
+		}
+		wantTitle := "[" + tc.jobID + "] first line with Bearer [REDACTED]"
+		if got.Title != wantTitle {
+			t.Fatalf("%s title=%q, want %q", tc.jobID, got.Title, wantTitle)
+		}
+		wantBody := "first line with Bearer [REDACTED]\nsecond line"
+		if got.Body != wantBody || got.Summary != wantBody {
+			t.Fatalf("%s body=%q summary=%q, want %q", tc.jobID, got.Body, got.Summary, wantBody)
+		}
+		if got.ProjectID != tc.projectID {
+			t.Fatalf("%s project_id=%q, want %q", tc.jobID, got.ProjectID, tc.projectID)
+		}
+	}
+
+	// Long multi-byte summary must truncate to exactly 120 runes without splitting a rune.
+	longSummary := strings.Repeat("あ", 200)
+	if rec := post("/api/v1/incidents/ingest", fmt.Sprintf(`{"job_id":"errors-watch","severity":3,"fingerprint":"fp-long","summary":%q}`, longSummary)); rec.Code != http.StatusOK {
+		t.Fatalf("ingest long summary code=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var longPayloadJSON string
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT payload_json FROM outbox_notifications WHERE external_upsert_key = 'job:errors-watch' AND resolved_at IS NULL ORDER BY id DESC LIMIT 1;`,
+	).Scan(&longPayloadJSON); qerr != nil {
+		t.Fatalf("query long-summary outbox: %v", qerr)
+	}
+	var longGot struct {
+		Title string `json:"title"`
+	}
+	if jerr := json.Unmarshal([]byte(longPayloadJSON), &longGot); jerr != nil {
+		t.Fatalf("decode long payload: %v", jerr)
+	}
+	if n := utf8.RuneCountInString(longGot.Title); n != 120 {
+		t.Fatalf("long title runes=%d, want 120", n)
+	}
+	if !utf8.ValidString(longGot.Title) || !strings.HasPrefix(longGot.Title, "[errors-watch] あ") {
+		t.Fatalf("long title corrupted: %q", longGot.Title)
 	}
 }

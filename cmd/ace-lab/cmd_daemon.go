@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -171,7 +172,8 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	stack, err := buildExecutionStack(bundle, bf.configDir, store, blobStore, bus)
+	stack, err := buildExecutionStack(bundle, bf.configDir, store, blobStore, bus,
+		mcp.WithHandoffOutboxEnqueuer(newDaemonHandoffOutboxEnqueuer(outbox)))
 	if err != nil {
 		return err
 	}
@@ -544,6 +546,63 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	return serveErr
+}
+
+// newDaemonHandoffOutboxEnqueuer adapts notify.OutboxWorker into an mcp.HandoffOutboxEnqueuer so
+// ace_request_handoff cards reach notification sinks even when no UI session is subscribed.
+// It returns nil when no outbox worker is configured, which disables outbox delivery.
+func newDaemonHandoffOutboxEnqueuer(outbox *notify.OutboxWorker) mcp.HandoffOutboxEnqueuer {
+	if outbox == nil {
+		return nil
+	}
+	return func(ctx context.Context, sessionID, cardID, projectID string, card mcp.HandoffCardPayload) error {
+		source := strings.TrimSpace(projectID)
+		if source == "" {
+			source = "ace-lab"
+		}
+		formattedBody := card.Reason
+		if len(card.Commands) > 0 {
+			var sb strings.Builder
+			sb.WriteString(card.Reason)
+			sb.WriteString("\n\n")
+			for i, c := range card.Commands {
+				if i > 0 {
+					sb.WriteString("\n")
+				}
+				if _, werr := fmt.Fprintf(&sb, "%d. %s", i+1, c.Cmd); werr != nil {
+					return fmt.Errorf("daemon: format handoff outbox body: %w", werr)
+				}
+			}
+			formattedBody = sb.String()
+		}
+		envelope, err := json.Marshal(map[string]any{
+			"type":    "handoff",
+			"kind":    "question",
+			"source":  source,
+			"title":   card.Title,
+			"summary": card.Reason,
+			"body":    formattedBody,
+			"card":    card,
+		})
+		if err != nil {
+			return fmt.Errorf("daemon: marshal handoff outbox payload: %w", err)
+		}
+		var sidPtr *string
+		if sid := strings.TrimSpace(sessionID); sid != "" {
+			s := sid
+			sidPtr = &s
+		}
+		if _, _, err := outbox.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey:     "handoff:" + cardID,
+			ExternalUpsertKey: "session:" + sessionID,
+			Tier:              1,
+			SessionID:         sidPtr,
+			PayloadJSON:       string(envelope),
+		}); err != nil {
+			return fmt.Errorf("daemon: enqueue handoff outbox: %w", err)
+		}
+		return nil
+	}
 }
 
 func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix int64) error {

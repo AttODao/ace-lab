@@ -471,6 +471,9 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 					if derr := e.autoDismissRunNodes(context.Background(), runID, nowUnix); derr != nil {
 						return RunView{}, derr
 					}
+					if derr := e.autoDismissPriorFailedRunNodes(context.Background(), runID, nowUnix); derr != nil {
+						return RunView{}, derr
+					}
 					e.persistFlowMilestoneEvent(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
 					out, gerr := e.GetRun(context.Background(), runID)
 					if gerr != nil {
@@ -940,9 +943,13 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	}
 
 	// Spec: when parent run reaches "completed", remaining unresolved failed/skipped nodes
-	// transition to "auto_dismissed" and clear matching outbox_notifications.
+	// transition to "auto_dismissed" and clear matching outbox_notifications. Earlier failed runs
+	// in the same origin session are auto-dismissed too, so a successful retry clears stale alerts.
 	if finalStatus == "completed" {
 		if err := e.autoDismissRunNodes(context.Background(), runID, nowUnix); err != nil {
+			return RunView{}, err
+		}
+		if err := e.autoDismissPriorFailedRunNodes(context.Background(), runID, nowUnix); err != nil {
 			return RunView{}, err
 		}
 	}

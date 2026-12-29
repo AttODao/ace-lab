@@ -96,19 +96,30 @@ func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, statu
 		return 0, fmt.Errorf("flow: read strikes for node %s: %w", nodeID, err)
 	}
 	if e.outbox != nil && (status == "failed" || status == "infra_error") {
-		payload, merr := json.Marshal(map[string]any{
-			"run_id":  runID,
-			"node_id": nodeID,
-			"status":  status,
-			"error":   procutil.ScrubSecrets(errMsg),
-		})
+		fc, ferr := e.loadFlowFailureContext(ctx, runID, nodeID)
+		if ferr != nil {
+			return strikes, ferr
+		}
+		payload, merr := json.Marshal(buildFlowFailurePayload(fc, runID, nodeID, status, errMsg, strikes))
 		if merr != nil {
 			return strikes, fmt.Errorf("flow: marshal failure outbox payload: %w", merr)
+		}
+		var sidPtr *string
+		if fc.originSessionID != "" {
+			sid := fc.originSessionID
+			sidPtr = &sid
+		}
+		// Tier 1 escalates once the node exhausts its strike budget or fails for infra reasons;
+		// earlier retriable failures stay tier 2 so they do not page the operator immediately.
+		tier := 2
+		if strikes >= 3 || status == "infra_error" {
+			tier = 1
 		}
 		if _, _, err := e.outbox.Enqueue(ctx, notify.EnqueueParams{
 			EventDedupKey:     fmt.Sprintf("flow_node:%s:%d:%s", nodeID, strikes, ulid.Make().String()),
 			ExternalUpsertKey: "flow_node:" + nodeID,
-			Tier:              1,
+			Tier:              tier,
+			SessionID:         sidPtr,
 			PayloadJSON:       string(payload),
 		}); err != nil {
 			return strikes, fmt.Errorf("flow: enqueue failure outbox: %w", err)
@@ -116,6 +127,102 @@ func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, statu
 	}
 	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s %s", runID, nodeID, status))
 	return strikes, nil
+}
+
+// flowFailureContext carries the run and node metadata enriched into flow failure outbox payloads.
+type flowFailureContext struct {
+	runTitle        string
+	projectID       string
+	originSessionID string
+	nodeTitle       string
+	nodeKind        string
+}
+
+// loadFlowFailureContext reads run and node titles for a failure notification. Missing rows are
+// tolerated (the caller falls back to raw IDs) so a notification is still emitted for orphaned nodes.
+func (e *FlowEngine) loadFlowFailureContext(ctx context.Context, runID, nodeID string) (flowFailureContext, error) {
+	var fc flowFailureContext
+	qerr := e.store.Reader().QueryRowContext(ctx,
+		`SELECT title, COALESCE(primary_project_id, ''), COALESCE(origin_session_id, '') FROM flow_runs WHERE id = ?;`,
+		runID,
+	).Scan(&fc.runTitle, &fc.projectID, &fc.originSessionID)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return fc, fmt.Errorf("flow: read run %s for failure payload: %w", runID, qerr)
+	}
+	nerr := e.store.Reader().QueryRowContext(ctx,
+		`SELECT title, node_kind FROM flow_nodes WHERE id = ? AND run_id = ?;`,
+		nodeID, runID,
+	).Scan(&fc.nodeTitle, &fc.nodeKind)
+	if nerr != nil && !errors.Is(nerr, sql.ErrNoRows) {
+		return fc, fmt.Errorf("flow: read node %s for failure payload: %w", nodeID, nerr)
+	}
+	return fc, nil
+}
+
+// oneLineExcerpt collapses all whitespace runs in s into single spaces and truncates to maxRunes.
+func oneLineExcerpt(s string, maxRunes int) string {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return procutil.TruncateRunes(strings.Join(fields, " "), maxRunes)
+}
+
+// buildFlowFailurePayload renders the rich outbox/webhook payload for a failed or infra_error node.
+// Every string field is secret-scrubbed before it reaches the outbox.
+func buildFlowFailurePayload(fc flowFailureContext, runID, nodeID, status, errMsg string, strikes int) map[string]any {
+	runTitle := strings.TrimSpace(procutil.ScrubSecrets(fc.runTitle))
+	if runTitle == "" {
+		runTitle = runID
+	}
+	nodeTitle := strings.TrimSpace(procutil.ScrubSecrets(fc.nodeTitle))
+	if nodeTitle == "" {
+		nodeTitle = nodeID
+	}
+	projectID := strings.TrimSpace(fc.projectID)
+	source := projectID
+	if source == "" {
+		source = "flow"
+	}
+	scrubbedErr := procutil.ScrubSecrets(errMsg)
+
+	title := fmt.Sprintf("%s / %s (%s)", procutil.TruncateRunes(runTitle, 60), procutil.TruncateRunes(nodeTitle, 60), status)
+	if projectID != "" {
+		title = fmt.Sprintf("[%s] %s", projectID, title)
+	}
+	title = procutil.TruncateRunes(title, 200)
+
+	summary := oneLineExcerpt(scrubbedErr, 240)
+	if summary == "" {
+		summary = fmt.Sprintf("Node %s ended with %s (strikes=%d)", nodeTitle, status, strikes)
+	}
+
+	var body strings.Builder
+	fmt.Fprintf(&body, "Flow: %s (%s)\n", runTitle, runID)
+	fmt.Fprintf(&body, "Node: %s (%s) kind=%s\n", nodeTitle, nodeID, fc.nodeKind)
+	fmt.Fprintf(&body, "Status: %s\n", status)
+	fmt.Fprintf(&body, "Strikes: %d\n", strikes)
+	if strings.TrimSpace(scrubbedErr) != "" {
+		fmt.Fprintf(&body, "Error: %s\n", scrubbedErr)
+	}
+
+	return map[string]any{
+		"type":       "error",
+		"kind":       "flow_failed",
+		"source":     source,
+		"title":      title,
+		"summary":    summary,
+		"body":       body.String(),
+		"run_id":     runID,
+		"node_id":    nodeID,
+		"status":     status,
+		"error":      scrubbedErr,
+		"run_title":  runTitle,
+		"node_title": nodeTitle,
+		"project_id": projectID,
+		"node_kind":  fc.nodeKind,
+		"strikes":    strikes,
+	}
 }
 
 func (e *FlowEngine) ensureNodeSkippedDB(ctx context.Context, runID, nodeID string) error {
@@ -221,12 +328,22 @@ func (e *FlowEngine) CancelRun(ctx context.Context, runID string) error {
 		`UPDATE flow_runs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status != 'completed';`,
 		nowUnix, runID,
 	)
+	cancelledNow := false
 	if uerr != nil {
 		stopErrs = append(stopErrs, fmt.Errorf("flow: mark run cancelled: %w", uerr))
 	} else if n, aerr := res.RowsAffected(); aerr != nil {
 		stopErrs = append(stopErrs, fmt.Errorf("flow: cancel run rows affected: %w", aerr))
 	} else if n == 0 {
 		stopErrs = append(stopErrs, fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID))
+	} else {
+		cancelledNow = true
+	}
+	// A cancelled run no longer needs operator attention: auto-dismiss its unresolved failed/skipped
+	// nodes and resolve their outbox notifications so sinks clear the alert.
+	if cancelledNow {
+		if derr := e.autoDismissRunNodes(context.Background(), runID, nowUnix); derr != nil {
+			stopErrs = append(stopErrs, fmt.Errorf("flow: auto-dismiss cancelled run %s nodes: %w", runID, derr))
+		}
 	}
 	if len(stopErrs) == 0 && ar == nil {
 		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s cancelled", runID))
@@ -484,6 +601,9 @@ func (e *FlowEngine) finalizeRunAfterRetry(ctx context.Context, runID string, ca
 		if err := e.autoDismissRunNodes(ctx, runID, nowUnix); err != nil {
 			return err
 		}
+		if err := e.autoDismissPriorFailedRunNodes(ctx, runID, nowUnix); err != nil {
+			return err
+		}
 		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s completed", runID))
 		return nil
 	}
@@ -739,6 +859,9 @@ func (e *FlowEngine) reconcileRunAfterSkip(ctx context.Context, runID string) (r
 
 	if completedNow {
 		if derr := e.autoDismissRunNodes(ctx, runID, nowUnix); derr != nil {
+			return derr
+		}
+		if derr := e.autoDismissPriorFailedRunNodes(ctx, runID, nowUnix); derr != nil {
 			return derr
 		}
 		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s completed", runID))

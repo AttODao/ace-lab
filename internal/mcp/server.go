@@ -84,6 +84,11 @@ type SkillHitHook func(ctx context.Context, sessionID, projectID, skillSlug stri
 // ProjectGatesLoader optionally resolves .ace/project.toml verification gates for a project ID.
 type ProjectGatesLoader func(projectID string) []config.GateSpec
 
+// HandoffOutboxEnqueuer enqueues a HandoffCard into the daemon notification outbox so
+// humans are notified even when no UI session is open. It is injected by cmd/ace-lab so
+// internal/mcp never imports internal/notify.
+type HandoffOutboxEnqueuer func(ctx context.Context, sessionID, cardID, projectID string, card HandoffCardPayload) error
+
 // SessionState holds mutable per-session MCP runtime state guarded by a mutex.
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
 // without holding mu across disk I/O or git locks.
@@ -223,6 +228,12 @@ func WithProjectGatesLoader(fn func(projectID string) []config.GateSpec) Option 
 	}
 }
 
+// WithHandoffOutboxEnqueuer wires the outbox callback used to deliver ace_request_handoff
+// cards to notification sinks.
+func WithHandoffOutboxEnqueuer(fn HandoffOutboxEnqueuer) Option {
+	return func(s *Server) { s.handoffOutbox = fn }
+}
+
 // WithClock configures an injectable Clock for event and card timestamps.
 func WithClock(clock config.Clock) Option {
 	return func(s *Server) {
@@ -288,6 +299,7 @@ type Server struct {
 	activityHook       func(sessionID string)
 	skillHitHook       func(ctx context.Context, sessionID, projectID, skillSlug string)
 	projectGatesLoader func(projectID string) []config.GateSpec
+	handoffOutbox      HandoffOutboxEnqueuer
 	registry           *ToolRegistry
 	extraToolErrs      []error
 

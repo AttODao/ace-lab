@@ -271,12 +271,26 @@ func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID string,
 			s := sessionID
 			sidPtr = &s
 		}
+		// handoff_cards.card_json and events.payload_json keep the raw card payload, but the
+		// outbox carries a self-describing notification envelope for sink renderers.
+		envelope, merr := json.Marshal(map[string]any{
+			"type":    "handoff",
+			"kind":    "question",
+			"source":  "ace-lab",
+			"title":   title,
+			"summary": reason,
+			"body":    reason,
+			"card":    payload,
+		})
+		if merr != nil {
+			return cardID
+		}
 		if _, _, err := g.outbox.Enqueue(ctx, notify.EnqueueParams{
 			EventDedupKey:     "handoff:" + cardID,
 			ExternalUpsertKey: "session:" + sessionID,
 			Tier:              1,
 			SessionID:         sidPtr,
-			PayloadJSON:       string(raw),
+			PayloadJSON:       string(envelope),
 		}); err != nil {
 			return cardID
 		}

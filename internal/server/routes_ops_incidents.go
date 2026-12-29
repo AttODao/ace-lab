@@ -866,6 +866,42 @@ func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
 	return out
 }
 
+// incidentNotificationKind maps an incident job ID to a coarse notification kind so
+// external sinks (webhooks, desktop, push) can route and style alerts without
+// hard-coding deployment-specific job IDs.
+func incidentNotificationKind(jobID string, severity int) string {
+	switch {
+	case strings.HasPrefix(jobID, "host-report"):
+		return "host_alert"
+	case jobID == "forgejo-action-failure":
+		return "ci_failure"
+	case jobID == "wishlist":
+		return "price_watch"
+	case strings.HasPrefix(jobID, "morning-brief"):
+		return "brief"
+	case strings.HasPrefix(jobID, "nix-updates"):
+		return "pr_review"
+	case severity >= 2:
+		return "job_failed"
+	default:
+		return "cron"
+	}
+}
+
+// incidentNotificationTitle builds a concise single-line notification title of the
+// form "[<job_id>] <first non-empty summary line>", truncated cleanly to 120 runes.
+// Callers pass an already secret-scrubbed summary so the title never leaks tokens.
+func incidentNotificationTitle(jobID, summary string) string {
+	first := ""
+	for _, line := range strings.Split(summary, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			first = trimmed
+			break
+		}
+	}
+	return procutil.TruncateRunes(fmt.Sprintf("[%s] %s", jobID, first), 120)
+}
+
 func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary string, severity int, projectID *string, cooldownSec int64) (status string, alerted bool, deduplicated bool, rollingSID string, resolvedCount int64, err error) {
 	s.incidentMu.Lock()
 	defer s.incidentMu.Unlock()
@@ -966,12 +1002,26 @@ func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary
 	); uerr != nil {
 		return "", false, false, "", 0, uerr
 	}
-	payloadBytes, merr := json.Marshal(map[string]any{
+	scrubbedSummary := procutil.ScrubSecrets(summary)
+	notifType := "warn"
+	if severity >= 2 {
+		notifType = "error"
+	}
+	payload := map[string]any{
+		"type":        notifType,
+		"kind":        incidentNotificationKind(jobID, severity),
+		"source":      jobID,
+		"title":       incidentNotificationTitle(jobID, scrubbedSummary),
+		"body":        scrubbedSummary,
 		"job_id":      jobID,
 		"fingerprint": fingerprint,
 		"severity":    severity,
-		"summary":     summary,
-	})
+		"summary":     scrubbedSummary,
+	}
+	if projectID != nil && strings.TrimSpace(*projectID) != "" {
+		payload["project_id"] = *projectID
+	}
+	payloadBytes, merr := json.Marshal(payload)
 	if merr != nil {
 		return "", false, false, "", 0, merr
 	}

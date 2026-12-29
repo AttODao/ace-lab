@@ -3714,3 +3714,91 @@ func TestMCPSwarmMaxToolStepsAndPostCap(t *testing.T) {
 		t.Fatalf("uncapped session counted tool steps: ToolStepsUsed=%d, want 0", uncapped.ToolStepsUsed)
 	}
 }
+
+// TestMCPRequestHandoffEnqueuesOutbox verifies that a committed HandoffCard is forwarded to the
+// injected outbox enqueuer with the session, card ID, primary project ID, and validated card,
+// and that a failing enqueuer never fails the tool call.
+func TestMCPRequestHandoffEnqueuesOutbox(t *testing.T) {
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	type enqueued struct {
+		sessionID string
+		cardID    string
+		projectID string
+		card      mcp.HandoffCardPayload
+	}
+	var calls []enqueued
+	var failNext bool
+	enqueuer := func(_ context.Context, sessionID, cardID, projectID string, card mcp.HandoffCardPayload) error {
+		calls = append(calls, enqueued{sessionID: sessionID, cardID: cardID, projectID: projectID, card: card})
+		if failNext {
+			return errors.New("outbox unavailable")
+		}
+		return nil
+	}
+	srv, store, _, sid, _, _ := setupMCPFixture(t, stdProf, false, &stubExec{}, mcp.WithHandoffOutboxEnqueuer(enqueuer))
+
+	replies := []mcp.QuickReply{
+		{ID: "ok", Label: "Proceed", ReplyText: "go", Intent: "confirm", ActionMode: "send"},
+		{ID: "no", Label: "Defer", ReplyText: "later", Intent: "defer", ActionMode: "send"},
+	}
+	args := map[string]any{
+		"title":         "Apply host rebuild",
+		"reason":        "verified commit needs host apply",
+		"commands":      []map[string]any{{"cmd": "ssh -t host 'apply'", "copyable": true}},
+		"quick_replies": replies,
+	}
+	res := callMCPTool(t, srv, sid, "ace_request_handoff", args)
+	if res.IsError {
+		t.Fatalf("ace_request_handoff failed: %s", res.Content[0].Text)
+	}
+	var resp struct {
+		CardID string `json:"card_id"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &resp); err != nil {
+		t.Fatalf("unmarshal handoff resp: %v", err)
+	}
+	if len(calls) != 1 {
+		t.Fatalf("outbox enqueuer calls=%d, want 1", len(calls))
+	}
+	got := calls[0]
+	if got.sessionID != sid || got.cardID != resp.CardID || got.projectID != "proj-1" {
+		t.Fatalf("enqueuer args = %+v, want session=%s card=%s project=proj-1", got, sid, resp.CardID)
+	}
+	if got.card.CardID != resp.CardID || got.card.Title != "Apply host rebuild" || len(got.card.Commands) != 1 || len(got.card.QuickReplies) != 2 {
+		t.Fatalf("enqueuer card payload = %+v, want committed card parity", got.card)
+	}
+	if got.card.Commands[0].RiskBadge != "standard" {
+		t.Fatalf("enqueuer card command risk_badge=%q, want standard", got.card.Commands[0].RiskBadge)
+	}
+
+	// A failing enqueuer must not fail the tool call, yet the card row is still committed.
+	failNext = true
+	res2 := callMCPTool(t, srv, sid, "ace_request_handoff", args)
+	if res2.IsError {
+		t.Fatalf("ace_request_handoff failed despite outbox error: %s", res2.Content[0].Text)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("outbox enqueuer calls=%d after second handoff, want 2", len(calls))
+	}
+	var pending int
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM handoff_cards WHERE session_id = ? AND status = 'pending';`, sid,
+	).Scan(&pending); err != nil || pending != 1 {
+		t.Fatalf("pending handoff_cards=%d err=%v, want 1 (prior card expired)", pending, err)
+	}
+
+	// Without an injected enqueuer the tool still commits the card (nil callback is a no-op).
+	srvNoOutbox, storeNoOutbox, _, sidNoOutbox, _, _ := setupMCPFixture(t, stdProf, false, &stubExec{})
+	if r := callMCPTool(t, srvNoOutbox, sidNoOutbox, "ace_request_handoff", args); r.IsError {
+		t.Fatalf("ace_request_handoff without outbox failed: %s", r.Content[0].Text)
+	}
+	var noOutboxCards int
+	if err := storeNoOutbox.Reader().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM handoff_cards WHERE session_id = ? AND status = 'pending';`, sidNoOutbox,
+	).Scan(&noOutboxCards); err != nil || noOutboxCards != 1 {
+		t.Fatalf("pending handoff_cards without outbox=%d err=%v, want 1", noOutboxCards, err)
+	}
+}

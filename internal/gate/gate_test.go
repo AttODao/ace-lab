@@ -1082,10 +1082,34 @@ func assertStrictHandoffCard(t *testing.T, store *db.Store, cardID, wantSubstr s
 		t.Fatalf("expected 1 handoff_card event for %s, got %d err=%v", cardID, evCount, err)
 	}
 	var tier int
+	var outboxPayload string
 	if err := store.Reader().QueryRowContext(context.Background(),
-		`SELECT tier FROM outbox_notifications WHERE event_dedup_key = ?;`, "handoff:"+cardID,
-	).Scan(&tier); err != nil || tier != 1 {
+		`SELECT tier, payload_json FROM outbox_notifications WHERE event_dedup_key = ?;`, "handoff:"+cardID,
+	).Scan(&tier, &outboxPayload); err != nil || tier != 1 {
 		t.Fatalf("expected tier 1 outbox notification for %s, got tier=%d err=%v", cardID, tier, err)
+	}
+	// The outbox payload is a self-describing notification envelope, not the raw card JSON.
+	var envelope struct {
+		Type    string                 `json:"type"`
+		Kind    string                 `json:"kind"`
+		Source  string                 `json:"source"`
+		Title   string                 `json:"title"`
+		Summary string                 `json:"summary"`
+		Body    string                 `json:"body"`
+		Card    mcp.HandoffCardPayload `json:"card"`
+	}
+	if err := json.Unmarshal([]byte(outboxPayload), &envelope); err != nil {
+		t.Fatalf("outbox payload %q is not a valid envelope: %v", outboxPayload, err)
+	}
+	if envelope.Type != "handoff" || envelope.Kind != "question" || envelope.Source != "ace-lab" {
+		t.Fatalf("outbox envelope header = %+v, want type=handoff kind=question source=ace-lab", envelope)
+	}
+	if envelope.Title != strict.Title || envelope.Summary != strict.Reason || envelope.Body != strict.Reason {
+		t.Fatalf("outbox envelope title/summary/body = %q/%q/%q, want %q/%q/%q",
+			envelope.Title, envelope.Summary, envelope.Body, strict.Title, strict.Reason, strict.Reason)
+	}
+	if envelope.Card.CardID != cardID || envelope.Card.Title != strict.Title || len(envelope.Card.QuickReplies) != len(strict.QuickReplies) {
+		t.Fatalf("outbox envelope card = %+v, want parity with card_json %+v", envelope.Card, strict)
 	}
 }
 

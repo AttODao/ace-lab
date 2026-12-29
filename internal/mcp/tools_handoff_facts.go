@@ -312,6 +312,18 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 		})
 	}
 
+	// Enqueue the committed card into the daemon notification outbox so humans are notified
+	// even when no UI session is subscribed. Enqueue failures never fail the tool call.
+	if s.handoffOutbox != nil {
+		projectID := ""
+		if pctx.PrimaryProjectID != nil {
+			projectID = strings.TrimSpace(*pctx.PrimaryProjectID)
+		}
+		if oerr := s.handoffOutbox(ctx, pctx.SessionID, cardID, projectID, card); oerr != nil {
+			log.Printf("mcp: enqueue handoff outbox session=%s card=%s: %v", pctx.SessionID, cardID, oerr)
+		}
+	}
+
 	respBytes, err := json.Marshal(map[string]any{
 		"card_id":  cardID,
 		"status":   "pending",
