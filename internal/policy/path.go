@@ -16,6 +16,38 @@ const (
 	maxResolveSteps = 4096
 )
 
+// WithProtectedPaths registers additional paths (typically secret files or directories such as
+// /run/ace-secrets, or a parent directory of one) that the Broker must deny for reads, writes,
+// and shell arguments. Each path is cleaned, and its EvalSymlinks target is stored alongside it
+// when resolvable, so both the logical and the symlink-resolved form are protected.
+func WithProtectedPaths(paths ...string) Option {
+	return func(b *Broker) {
+		for _, raw := range paths {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				continue
+			}
+			cleaned := filepath.Clean(b.expandTilde(trimmed))
+			b.protectedPaths = appendUniquePath(b.protectedPaths, cleaned)
+			if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
+				b.protectedPaths = appendUniquePath(b.protectedPaths, filepath.Clean(resolved))
+			}
+		}
+	}
+}
+
+func appendUniquePath(list []string, p string) []string {
+	if p == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == p {
+			return list
+		}
+	}
+	return append(list, p)
+}
+
 func (b *Broker) resolveHomeDir() string {
 	if b.homeDir != "" {
 		return b.homeDir
@@ -229,10 +261,21 @@ func (b *Broker) isDaemonProtectedDir(canonPath string, includeKnowledge bool) (
 			return true, "daemon config dir"
 		}
 	}
-	if b.cfg.DataDir != "" {
+	if b.cfg != nil && b.cfg.DataDir != "" {
 		canonDB, err := b.ResolveCanonicalPath("", filepath.Join(b.cfg.DataDir, "db"))
 		if err == nil && isWithinDir(canonPath, canonDB) {
 			return true, "daemon db dir"
+		}
+		canonCreds, err := b.ResolveCanonicalPath("", filepath.Join(b.cfg.DataDir, "credentials"))
+		if err == nil && isWithinDir(canonPath, canonCreds) {
+			return true, "daemon credentials dir"
+		}
+	}
+	// Entries registered through WithProtectedPaths are already stored cleaned together with
+	// their EvalSymlinks target, so they are compared directly against the canonical path.
+	for _, protected := range b.protectedPaths {
+		if isWithinDir(canonPath, protected) {
+			return true, "secret path"
 		}
 	}
 	if includeKnowledge {
@@ -250,6 +293,83 @@ func (b *Broker) isDaemonProtectedDir(canonPath string, includeKnowledge bool) (
 		}
 	}
 	return false, ""
+}
+
+// secretOrDBProtectedDirs returns the canonical directories that hold secrets or the daemon DB:
+// <dataDir>/credentials, <dataDir>/db, and every path registered via WithProtectedPaths.
+// Deliberately excluded are the daemon config dir, KnowledgeDir, and VendorSkillsDir so that
+// ancestor-only denial never trips over NixOS /nix/store symlink targets.
+func (b *Broker) secretOrDBProtectedDirs() []string {
+	dirs := make([]string, 0, len(b.protectedPaths)+4)
+	for _, p := range b.protectedPaths {
+		dirs = appendUniquePath(dirs, filepath.Clean(b.expandTilde(p)))
+	}
+	if b.cfg != nil && b.cfg.DataDir != "" {
+		for _, sub := range []string{"credentials", "db"} {
+			cleaned := filepath.Clean(filepath.Join(b.cfg.DataDir, sub))
+			dirs = appendUniquePath(dirs, cleaned)
+			if canon, err := b.ResolveCanonicalPath("", cleaned); err == nil && canon != "" {
+				dirs = appendUniquePath(dirs, canon)
+			}
+		}
+	}
+	return dirs
+}
+
+// isSecretOrDBProtectedPath reports whether canonPath is (or lies inside) a credential or
+// daemon DB directory.
+func (b *Broker) isSecretOrDBProtectedPath(canonPath string) bool {
+	for _, dir := range b.secretOrDBProtectedDirs() {
+		if isWithinDir(canonPath, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSharedRootExemptPath reports whether canonPath is a shared OS/mount root that must never be
+// denied merely for being an ancestor directory of a protected secret/DB path. Without this
+// exemption ordinary commands operating on /tmp, /home, /nix/store, ... would be falsely blocked.
+func (b *Broker) isSharedRootExemptPath(canonPath string) bool {
+	clean := filepath.Clean(canonPath)
+	exempt := []string{
+		string(filepath.Separator),
+		"/tmp", "/private/tmp", "/var/tmp", "/var", "/var/lib",
+		"/home", "/Users", "/nix", "/nix/store", "/etc",
+	}
+	if home := b.resolveHomeDir(); home != "" {
+		exempt = append(exempt, filepath.Clean(home))
+	}
+	for _, e := range exempt {
+		if filepath.Clean(e) == clean {
+			return true
+		}
+	}
+	return false
+}
+
+// isAncestorOfSecretOrDB reports whether canonPath is a strict ancestor directory of a protected
+// credential/DB path: <dataDir> itself, the parent directory of a protected secret file such as
+// /run/ace-secrets, and any other directory whose recursive read would expose secrets or the DB.
+// Sibling directories such as <dataDir>/worktrees/<sid> are not ancestors and stay allowed.
+func (b *Broker) isAncestorOfSecretOrDB(canonPath string) bool {
+	clean := filepath.Clean(canonPath)
+	if clean == "" || clean == "." {
+		return false
+	}
+	if b.isSharedRootExemptPath(clean) {
+		return false
+	}
+	if b.isSecretOrDBProtectedPath(clean) {
+		// The path itself (or a descendant) is handled by the direct protected-dir check.
+		return false
+	}
+	for _, dir := range b.secretOrDBProtectedDirs() {
+		if isWithinDir(filepath.Clean(dir), clean) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broker) canonicalSkillsMountDir(sessionCtx SessionContext) (string, bool) {

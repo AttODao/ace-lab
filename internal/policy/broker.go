@@ -81,10 +81,11 @@ func WithLookPath(fn func(file string) (string, error)) Option {
 
 // Broker enforces path, probe, shell, and 3-Strike security invariants.
 type Broker struct {
-	cfg       *config.DaemonConfig
-	configDir string
-	homeDir   string
-	lookPath  func(file string) (string, error)
+	cfg            *config.DaemonConfig
+	configDir      string
+	homeDir        string
+	lookPath       func(file string) (string, error)
+	protectedPaths []string
 }
 
 // NewBroker constructs a Policy Broker from cfg and optional overrides.

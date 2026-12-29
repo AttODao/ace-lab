@@ -696,9 +696,59 @@ func (b *Broker) checkShellArgPath(sessionCtx SessionContext, raw string, blockM
 		if protected, label := b.isDaemonProtectedDir(canon, blockMutation); protected {
 			return fmt.Errorf("%w: shell arg %q targets protected %s", ErrPolicyDenied, cand, label)
 		}
+		if b.isAncestorOfSecretOrDB(canon) {
+			return fmt.Errorf("%w: shell arg %q is an ancestor of a protected credential/db path", ErrPolicyDenied, cand)
+		}
+		if prefix, isGlob := staticGlobDirPrefix(cand); isGlob {
+			if err := b.checkShellGlobPrefix(sessionCtx, cand, prefix, blockMutation); err != nil {
+				return err
+			}
+		}
 		if blockMutation && isGitSensitivePath(canon) {
 			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell arg %q targets protected git path", cand))
 		}
+	}
+	return nil
+}
+
+// staticGlobDirPrefix returns the cleaned static directory prefix of a shell word containing
+// unquoted glob metacharacters: the segments preceding the first segment that holds '*', '?',
+// or '['. It reports false when the word has no glob metacharacter at all.
+func staticGlobDirPrefix(raw string) (string, bool) {
+	if !strings.ContainsAny(raw, "*?[") {
+		return "", false
+	}
+	segments := strings.Split(filepath.ToSlash(raw), "/")
+	prefix := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		if strings.ContainsAny(seg, "*?[") {
+			joined := strings.Join(prefix, "/")
+			if joined == "" {
+				joined = "."
+			}
+			return filepath.FromSlash(joined), true
+		}
+		prefix = append(prefix, seg)
+	}
+	return "", false
+}
+
+// checkShellGlobPrefix denies shell words whose glob metacharacters could expand into a protected
+// daemon directory or into a credential/DB ancestor directory. The canonical path of the whole
+// word cannot detect this because the wildcard segments do not exist on disk, so the static
+// prefix before the first wildcard segment is evaluated instead. The check is unconditional
+// (independent of blockMutation) because a glob read is still a read.
+func (b *Broker) checkShellGlobPrefix(sessionCtx SessionContext, cand, prefix string, blockMutation bool) error {
+	canonPrefix, _, cerr := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, prefix)
+	if cerr != nil {
+		// Unresolvable prefixes are already reported by the caller's own resolution check.
+		return nil
+	}
+	if protected, label := b.isDaemonProtectedDir(canonPrefix, blockMutation); protected {
+		return fmt.Errorf("%w: shell glob arg %q expands into protected %s", ErrPolicyDenied, cand, label)
+	}
+	if b.isAncestorOfSecretOrDB(canonPrefix) {
+		return fmt.Errorf("%w: shell glob arg %q expands into an ancestor of a protected credential/db path", ErrPolicyDenied, cand)
 	}
 	return nil
 }
