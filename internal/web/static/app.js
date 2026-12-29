@@ -380,8 +380,8 @@
         if (evt.isComposing || evt.keyCode === 229) return;
         if (evt.key === 'Enter') {
           if (typeof evt.preventDefault === 'function') evt.preventDefault();
-          if (typeof AceLab.actions['swarm-steer-submit'] === 'function') {
-            AceLab.actions['swarm-steer-submit'](evt.target, evt);
+          if (typeof AceLab.actions['swarm-steer-run'] === 'function') {
+            AceLab.actions['swarm-steer-run'](evt.target, evt);
           }
           return;
         }
@@ -1177,24 +1177,17 @@
   }
 
   const defaultSwarmActions = {
-    'open-swarm-view': (target, evt) => {
+    'open-swarm-view': (target) => {
       const ds = (target && target.dataset) || {};
       const runId = String(ds.swarmId || ds.runId || ds.id || '').trim();
-      if (typeof AceLab.openSwarmView === 'function') {
-        AceLab.openSwarmView(runId, target, evt);
-        return;
-      }
       switchView('swarm', runId ? { swarmId: runId } : undefined);
     },
-    'select-swarm-run': (target, evt) => {
+    'swarm-select-run': (target) => {
       const ds = (target && target.dataset) || {};
-      const runId = String(ds.swarmId || ds.runId || ds.id || '').trim();
+      const runId = String(ds.runId || ds.swarmId || ds.id || '').trim();
       if (!runId) return;
-      if (typeof AceLab.selectSwarmRun === 'function') {
-        Promise.resolve(AceLab.selectSwarmRun(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
-        return;
-      }
       state.currentSwarmId = runId;
+      state.currentSwarm = (state.swarmsByID && state.swarmsByID[runId]) || null;
       if (state.view === 'swarm') {
         syncViewHash('swarm', { swarmId: runId });
       }
@@ -1205,56 +1198,45 @@
         Promise.resolve(AceLab.loadSwarmDetail(runId)).catch((err) => showToast((err && err.message) || String(err), true));
       }
     },
-    'swarm-cancel': (target, evt) => {
+    'swarm-cancel-run': (target) => {
       const ds = (target && target.dataset) || {};
-      const runId = String(ds.swarmId || ds.runId || ds.id || state.currentSwarmId || '').trim();
-      if (!runId) return;
-      const fn = typeof AceLab.cancelSwarmRun === 'function'
-        ? AceLab.cancelSwarmRun
-        : (typeof AceLab.cancelSwarm === 'function' ? AceLab.cancelSwarm : null);
-      if (fn) {
-        Promise.resolve(fn(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
-      }
+      const runId = String(ds.runId || ds.swarmId || ds.id || state.currentSwarmId || '').trim();
+      if (!runId || typeof AceLab.controlSwarmRun !== 'function') return;
+      Promise.resolve(AceLab.controlSwarmRun(runId, { action: 'cancel' })).catch((err) => showToast((err && err.message) || String(err), true));
     },
-    'swarm-cancel-member': (target, evt) => {
+    'swarm-cancel-member': (target) => {
       const ds = (target && target.dataset) || {};
-      const runId = String(ds.swarmId || ds.runId || state.currentSwarmId || '').trim();
+      const runId = String(ds.runId || ds.swarmId || state.currentSwarmId || '').trim();
       const memberId = String(ds.memberId || ds.mid || '').trim();
-      if (!runId || !memberId) return;
-      if (typeof AceLab.cancelSwarmMember === 'function') {
-        Promise.resolve(AceLab.cancelSwarmMember(runId, memberId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
-      }
+      if (!runId || !memberId || typeof AceLab.controlSwarmRun !== 'function') return;
+      Promise.resolve(AceLab.controlSwarmRun(runId, { action: 'cancel_member', member_id: memberId })).catch((err) => showToast((err && err.message) || String(err), true));
     },
-    'swarm-steer-submit': (target, evt) => {
+    'swarm-steer-run': (target) => {
+      const inp = el('swarm-steer-in');
       const ds = (target && target.dataset) || {};
-      const runId = String(ds.swarmId || ds.runId || state.currentSwarmId || '').trim();
-      const memberId = String(ds.memberId || ds.mid || '').trim();
-      const fn = typeof AceLab.submitSwarmSteer === 'function'
-        ? AceLab.submitSwarmSteer
-        : (typeof AceLab.steerSwarm === 'function' ? AceLab.steerSwarm : null);
-      if (fn) {
-        Promise.resolve(fn(runId, memberId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+      const runId = String(ds.runId || ds.swarmId || (inp && inp.dataset && inp.dataset.runId) || state.currentSwarmId || '').trim();
+      const text = inp ? String(inp.value || '').trim() : '';
+      if (!runId || typeof AceLab.controlSwarmRun !== 'function') return;
+      if (!text) {
+        showToast('Enter steer guidance first', true);
+        return;
       }
+      Promise.resolve(AceLab.controlSwarmRun(runId, { action: 'steer', text })).then((res) => {
+        if (res) {
+          const liveIn = el('swarm-steer-in');
+          if (liveIn) liveIn.value = '';
+        }
+      }).catch((err) => showToast((err && err.message) || String(err), true));
     },
-    'swarm-delete': (target, evt) => {
+    'swarm-delete-run': (target) => {
       const ds = (target && target.dataset) || {};
-      const runId = String(ds.swarmId || ds.runId || ds.id || state.currentSwarmId || '').trim();
-      if (!runId) return;
-      const fn = typeof AceLab.deleteSwarmRun === 'function'
-        ? AceLab.deleteSwarmRun
-        : (typeof AceLab.deleteSwarm === 'function' ? AceLab.deleteSwarm : null);
-      if (fn) {
-        Promise.resolve(fn(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
-      }
+      const runId = String(ds.runId || ds.swarmId || ds.id || state.currentSwarmId || '').trim();
+      if (!runId || typeof AceLab.deleteSwarmRun !== 'function') return;
+      Promise.resolve(AceLab.deleteSwarmRun(runId)).catch((err) => showToast((err && err.message) || String(err), true));
     },
-    'swarm-refresh': (target, evt) => {
-      const ds = (target && target.dataset) || {};
-      const runId = String(ds.swarmId || ds.runId || state.currentSwarmId || '').trim();
-      const fn = typeof AceLab.refreshSwarms === 'function'
-        ? AceLab.refreshSwarms
-        : (typeof AceLab.loadSwarms === 'function' ? AceLab.loadSwarms : null);
-      if (fn) {
-        Promise.resolve(fn(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+    'swarm-refresh': () => {
+      if (typeof AceLab.loadSwarms === 'function') {
+        Promise.resolve(AceLab.loadSwarms()).catch((err) => showToast((err && err.message) || String(err), true));
       }
     }
   };

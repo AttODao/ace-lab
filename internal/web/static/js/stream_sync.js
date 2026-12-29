@@ -1095,6 +1095,16 @@
       }
       return false;
     }
+    if (raw.seq === 0 && (kind === 'swarm_updated' || kind === 'swarm_entry')) {
+      if (kind === 'swarm_updated') {
+        if (typeof AceLab.handleSwarmUpdated === 'function') {
+          AceLab.handleSwarmUpdated(raw);
+        }
+      } else if (typeof AceLab.handleSwarmEntry === 'function') {
+        AceLab.handleSwarmEntry(raw);
+      }
+      return true;
+    }
     if (raw.seq <= state.wsSnapshotFloorSeq || state.seenSeqs.has(raw.seq)) return false;
     state.seenSeqs.add(raw.seq);
     state.lastSeq = Math.max(state.lastSeq, raw.seq);
@@ -1258,7 +1268,36 @@
     }
     state.quota = Array.isArray(data.quota) ? data.quota : [];
     state.quotaBuckets = Array.isArray(data.quota_buckets) ? data.quota_buckets : (state.quotaBuckets || []);
-    state.swarms = Array.isArray(data.swarms) ? data.swarms : (state.swarms || []);
+    const staleSwarmDetailIds = [];
+    if (Array.isArray(data.swarms)) {
+      state.swarms = data.swarms;
+      for (let i = 0; i < data.swarms.length; i++) {
+        const r = data.swarms[i];
+        if (!r || !r.id) continue;
+        const cached = (state.swarmsByID && typeof state.swarmsByID === 'object') ? state.swarmsByID[r.id] : null;
+        const curMatch = (state.currentSwarm && state.currentSwarm.id === r.id) ? state.currentSwarm : null;
+        if (!cached && !curMatch) continue;
+        const prevStatus = cached ? cached.status : curMatch.status;
+        const statusChanged = r.status !== undefined && String(prevStatus || '') !== String(r.status || '');
+        const overlayTargets = [];
+        if (cached) overlayTargets.push(cached);
+        if (curMatch && curMatch !== cached) overlayTargets.push(curMatch);
+        for (let ti = 0; ti < overlayTargets.length; ti++) {
+          const target = overlayTargets[ti];
+          if (r.status !== undefined) target.status = r.status;
+          if (r.member_count !== undefined) target.member_count = r.member_count;
+          if (r.done_count !== undefined) target.done_count = r.done_count;
+          if (r.est_cost_usd !== undefined) target.est_cost_usd = r.est_cost_usd;
+          if (r.anchor_adjudicated !== undefined) target.anchor_adjudicated = r.anchor_adjudicated;
+          if (r.finished_at !== undefined) target.finished_at = r.finished_at;
+        }
+        if (statusChanged) {
+          staleSwarmDetailIds.push(r.id);
+        }
+      }
+    } else {
+      state.swarms = state.swarms || [];
+    }
     state.offloadLeases = Array.isArray(data.offload_leases) ? data.offload_leases : [];
     state.sessionsBuckets = data.sessions || { needs_attention: [], active_now: [], recent: [] };
     state.activeFlows = Array.isArray(data.active_flows) ? data.active_flows : [];
@@ -1412,6 +1451,12 @@
       }
       if (typeof AceLab.loadSwarms === 'function') {
         AceLab.loadSwarms().catch(() => {});
+      }
+    }
+    if (staleSwarmDetailIds.length > 0 && typeof AceLab.loadSwarmDetail === 'function') {
+      for (let i = 0; i < staleSwarmDetailIds.length; i++) {
+        const sid = staleSwarmDetailIds[i];
+        Promise.resolve(AceLab.loadSwarmDetail(sid, { preserveSelection: true })).catch(() => {});
       }
     }
 
@@ -1868,16 +1913,8 @@
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
-        if (frame.seq === 0 && frame.kind === 'swarm_updated') {
-          if (typeof AceLab.handleSwarmUpdated === 'function') {
-            AceLab.handleSwarmUpdated(frame);
-          }
-          return;
-        }
-        if (frame.seq === 0 && frame.kind === 'swarm_entry') {
-          if (typeof AceLab.handleSwarmEntry === 'function') {
-            AceLab.handleSwarmEntry(frame);
-          }
+        if (frame.seq === 0 && (frame.kind === 'swarm_updated' || frame.kind === 'swarm_entry')) {
+          ingestEvent(frame, true);
           return;
         }
         if (frame.seq === 0 && frame.kind === 'workers_updated') {

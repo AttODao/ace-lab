@@ -178,6 +178,13 @@
     renderInlineSwarmCard();
   }
 
+  function syncSwarmViewHash() {
+    const s = getState();
+    if (s.view === 'swarm' && typeof AceLab.syncViewHash === 'function') {
+      AceLab.syncViewHash('swarm', { swarmId: s.currentSwarmId || null });
+    }
+  }
+
   function upsertSwarmSummary(run) {
     if (!run || !run.id) return;
     const s = getState();
@@ -267,6 +274,7 @@
       if (!preserveSelection) {
         s.currentSwarmId = null;
         s.currentSwarm = null;
+        syncSwarmViewHash();
       }
       renderSwarmView();
       notifyIndicatorsAndInline();
@@ -290,6 +298,7 @@
     if (!preserveSelection && (seq === swarmDetailSeq || !s.currentSwarmId || s.currentSwarmId === run.id)) {
       s.currentSwarmId = run.id;
       s.currentSwarm = run;
+      syncSwarmViewHash();
     } else if (s.currentSwarmId === run.id) {
       s.currentSwarm = run;
     }
@@ -315,6 +324,7 @@
       const fallback = activeFirst || s.swarms[0] || null;
       s.currentSwarmId = fallback ? fallback.id : null;
       s.currentSwarm = (s.currentSwarmId && s.swarmsByID[s.currentSwarmId]) ? s.swarmsByID[s.currentSwarmId] : null;
+      syncSwarmViewHash();
     }
 
     if (s.currentSwarmId) {
@@ -452,6 +462,7 @@
       }
       if (!s.currentSwarmId) {
         s.currentSwarmId = runId;
+        syncSwarmViewHash();
       }
     }
     notifyIndicatorsAndInline();
@@ -549,6 +560,7 @@
         const nextRun = s.swarms.find((r) => r && isActiveSwarmStatus(r.status)) || s.swarms[0] || null;
         s.currentSwarmId = nextRun ? nextRun.id : null;
         s.currentSwarm = (s.currentSwarmId && s.swarmsByID[s.currentSwarmId]) ? s.swarmsByID[s.currentSwarmId] : null;
+        syncSwarmViewHash();
       }
       toast('Swarm run deleted');
       renderSwarmView();
@@ -1035,7 +1047,7 @@
       const r = s.swarmsByID[cachedKeys[i]];
       if (!r || !r.id || r.origin_session_id !== sessionID) continue;
       const prev = byId.get(r.id);
-      byId.set(r.id, prev ? Object.assign({}, prev, r) : r);
+      byId.set(r.id, prev ? Object.assign({}, r, prev) : r);
     }
     const candidates = Array.from(byId.values());
     if (candidates.length === 0) return null;
@@ -1049,7 +1061,8 @@
       return String(b.id || '').localeCompare(String(a.id || ''));
     });
     const best = candidates[0];
-    return s.swarmsByID[best.id] ? Object.assign({}, best, s.swarmsByID[best.id]) : best;
+    const cached = s.swarmsByID[best.id];
+    return cached ? Object.assign({}, cached, best) : best;
   }
 
   function renderInlineSwarmCard() {
@@ -1070,10 +1083,16 @@
 
     const digest = parseSwarmDigest(run);
     const members = Array.isArray(run.members) ? run.members : [];
-    const totalMembers = members.length > 0 ? members.length : Number((digest && digest.member_count) || run.member_count || 0);
-    const doneMembers = members.length > 0
-      ? members.filter((m) => m && m.status === 'done').length
-      : Number((digest && digest.done_count) || run.done_count || 0);
+    const totalMembers = Math.max(
+      members.length,
+      Number(run.member_count || 0),
+      Number((digest && digest.member_count) || 0)
+    );
+    const doneMembers = Math.max(
+      members.filter((m) => m && m.status === 'done').length,
+      Number(run.done_count || 0),
+      Number((digest && digest.done_count) || 0)
+    );
     const findings = (digest && Array.isArray(digest.consensus_findings)) ? digest.consensus_findings : [];
     const verifiedCount = findings.filter((f) => {
       const v = String((f && f.verification_status) || '').toLowerCase();
@@ -1182,9 +1201,10 @@
           }
         }
         if (typeof AceLab.switchView === 'function') {
-          AceLab.switchView('swarm');
+          AceLab.switchView('swarm', runId ? { swarmId: runId } : undefined);
         } else {
           s.view = 'swarm';
+          syncSwarmViewHash();
           renderSwarmView();
         }
         if (runId) {
@@ -1201,6 +1221,7 @@
         const s = getState();
         s.currentSwarmId = runId;
         s.currentSwarm = s.swarmsByID[runId] || null;
+        syncSwarmViewHash();
         renderSwarmView();
         loadSwarmDetail(runId).catch((err) => toast((err && err.message) || 'Failed to load swarm detail', true));
       },
@@ -1231,17 +1252,6 @@
         if (typeof AceLab.selectSession === 'function') {
           AceLab.selectSession(sid).catch((err) => toast((err && err.message) || 'Failed to open session', true));
         }
-      }
-    });
-  }
-
-  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
-    document.addEventListener('keydown', (evt) => {
-      if (!evt || !evt.target || evt.target.id !== 'swarm-steer-in') return;
-      if (evt.isComposing || evt.keyCode === 229) return;
-      if (evt.key === 'Enter') {
-        if (typeof evt.preventDefault === 'function') evt.preventDefault();
-        submitSteerFromInput(evt.target.dataset && evt.target.dataset.runId);
       }
     });
   }
