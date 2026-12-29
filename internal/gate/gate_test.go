@@ -7775,3 +7775,278 @@ drained:
 		t.Fatalf("expected 0 DB events from ephemeral clean sessions, got %d", eventCount)
 	}
 }
+
+// swarmReviewScript is a scripted SwarmReviewRunner used to exercise the concurrent
+// lens-only review swarm wiring of GateRunner.
+type swarmReviewScript struct {
+	mu    sync.Mutex
+	calls []SwarmReviewRequest
+	fn    func(ctx context.Context, req SwarmReviewRequest, call int) (SwarmReviewResult, error)
+}
+
+func (s *swarmReviewScript) RunReviewSwarm(ctx context.Context, req SwarmReviewRequest) (SwarmReviewResult, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, req)
+	call := len(s.calls)
+	s.mu.Unlock()
+	return s.fn(ctx, req, call)
+}
+
+func (s *swarmReviewScript) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func (s *swarmReviewScript) snapshot() []SwarmReviewRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]SwarmReviewRequest(nil), s.calls...)
+}
+
+func TestGateConcurrentReviewSwarmAndFeatureSlot(t *testing.T) {
+	swarmSettings := func() config.UserSettings { return config.DefaultUserSettings() }
+
+	t.Run("concurrent_launch_and_stage2_candidates", func(t *testing.T) {
+		ctx := context.Background()
+		swarmStarted := make(chan struct{})
+		releaseSwarm := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		swarm := &swarmReviewScript{fn: func(ctx context.Context, _ SwarmReviewRequest, _ int) (SwarmReviewResult, error) {
+			startOnce.Do(func() { close(swarmStarted) })
+			select {
+			case <-releaseSwarm:
+			case <-ctx.Done():
+				return SwarmReviewResult{}, ctx.Err()
+			}
+			return SwarmReviewResult{RunID: "swarm-run-1", Status: "completed",
+				Summary: "lens swarm: 2 verified P0/P1 candidates",
+				Findings: []SwarmReviewFinding{
+					{Severity: "P0", FilePath: "internal/gate/runner.go", LineStart: 42, Title: "Release mutex before graceful shutdown callback", Detail: "callback blocks while lock held", VerificationStatus: "verified"},
+					{Severity: "p1", FilePath: "internal/gate/reviewer.go", LineStart: 7, Title: "Reject empty stage2 candidate list", Detail: "empty prompt boundary", VerificationStatus: "confirmed"},
+					{Severity: "P0", FilePath: "internal/gate/missing.go", Title: "Phantom file finding", VerificationStatus: "file_missing"},
+					{Severity: "P1", FilePath: "internal/gate/runner.go", LineStart: 99, Title: "Mismatched snippet finding", VerificationStatus: "snippet_mismatch"},
+					{Severity: "P0", FilePath: "internal/gate/runner.go", LineStart: 12, Title: "Refuted finding", VerificationStatus: "refuted"},
+					{Severity: "P2", FilePath: "internal/gate/runner.go", LineStart: 13, Title: "Style nit finding", VerificationStatus: "verified"},
+				}}, nil
+		}}
+		var stage2Prompt string
+		rev := &scriptedReviewer{handler: func(req ReviewerRequest) (ReviewerResponse, error) {
+			if req.Stage == 1 {
+				// Stage 1 only completes once the swarm goroutine has started, proving the
+				// swarm runs concurrently with Stage 1 rather than after it.
+				select {
+				case <-swarmStarted:
+				case <-time.After(10 * time.Second):
+					return ReviewerResponse{}, errors.New("review swarm did not start concurrently with stage 1")
+				}
+				releaseOnce.Do(func() { close(releaseSwarm) })
+				return ReviewerResponse{Verdict: "pass"}, nil
+			}
+			stage2Prompt = req.Prompt
+			return ReviewerResponse{Verdict: "pass"}, nil
+		}}
+		gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGateReviewer(rev),
+			WithSwarmReviewer(swarm), WithSettingsProvider(swarmSettings))
+		rv, _, err := gr.runTwoStageReview(ctx, GateRunRequest{
+			SessionID: "s-swarm-1", TurnSeq: 1, WorktreePath: t.TempDir(),
+			ChangedFiles: []string{"internal/gate/runner.go"}, ChangedLines: 200,
+		})
+		if err != nil || rv.Verdict != "pass" {
+			t.Fatalf("runTwoStageReview = (verdict=%q, err=%v), want pass", rv.Verdict, err)
+		}
+		if rv.SwarmRunID != "swarm-run-1" || rv.SwarmSummary != "lens swarm: 2 verified P0/P1 candidates" {
+			t.Fatalf("ReviewVerdictRecord swarm fields = (%q, %q)", rv.SwarmRunID, rv.SwarmSummary)
+		}
+		if got := swarm.callCount(); got != 1 {
+			t.Fatalf("swarm invocations = %d, want 1", got)
+		}
+		if req := swarm.snapshot()[0]; req.Preset != "review" || req.ChangedLines != 200 ||
+			len(req.ChangedFiles) != 1 || req.OriginSessionID != "s-swarm-1" || req.Goal == "" {
+			t.Fatalf("SwarmReviewRequest = %+v", req)
+		}
+		for _, want := range []string{
+			EvidenceDataBoundaryPrompt, "<untrusted-swarm-candidates>", "</untrusted-swarm-candidates>",
+			"Release mutex before graceful shutdown callback", "Reject empty stage2 candidate list",
+		} {
+			if !strings.Contains(stage2Prompt, want) {
+				t.Fatalf("stage 2 prompt missing %q:\n%s", want, stage2Prompt)
+			}
+		}
+		for _, drop := range []string{"Phantom file finding", "Mismatched snippet finding", "Refuted finding", "Style nit finding"} {
+			if strings.Contains(stage2Prompt, drop) {
+				t.Fatalf("stage 2 prompt must exclude inadmissible swarm finding %q", drop)
+			}
+		}
+	})
+
+	t.Run("stage1_fail_cancels_and_joins_swarm_before_autoreturn", func(t *testing.T) {
+		ctx := context.Background()
+		var swarmCanceled, swarmExited atomic.Bool
+		swarm := &swarmReviewScript{fn: func(ctx context.Context, _ SwarmReviewRequest, call int) (SwarmReviewResult, error) {
+			if call > 1 {
+				return SwarmReviewResult{RunID: "swarm-run-late", Summary: "no verified candidates"}, nil
+			}
+			<-ctx.Done()
+			swarmCanceled.Store(ctx.Err() != nil)
+			swarmExited.Store(true)
+			return SwarmReviewResult{}, ctx.Err()
+		}}
+		rev := &scriptedReviewer{handler: func(req ReviewerRequest) (ReviewerResponse, error) {
+			if req.Round == 0 && req.Stage == 1 {
+				return ReviewerResponse{Verdict: "fail", Findings: []string{"Release mutex lock before invoking shutdown callback"}}, nil
+			}
+			return ReviewerResponse{Verdict: "pass"}, nil
+		}}
+		gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGateReviewer(rev),
+			WithSwarmReviewer(swarm), WithSettingsProvider(swarmSettings))
+		autoReturnCalls := 0
+		rv, _, err := gr.runTwoStageReview(ctx, GateRunRequest{
+			SessionID: "s-swarm-2", TurnSeq: 1, WorktreePath: t.TempDir(),
+			ChangedFiles: []string{"internal/gate/runner.go"}, ChangedLines: 10,
+			AutoReturnFn: func(_ context.Context, _ string, round int, _ []string) error {
+				autoReturnCalls++
+				if !swarmCanceled.Load() {
+					t.Errorf("swarm context not canceled before AutoReturnFn fired (round %d)", round)
+				}
+				if !swarmExited.Load() {
+					t.Errorf("swarm goroutine still running when AutoReturnFn fired (round %d)", round)
+				}
+				return nil
+			},
+		})
+		if err != nil || rv.Verdict != "pass" || autoReturnCalls != 1 {
+			t.Fatalf("runTwoStageReview = (verdict=%q, autoReturn=%d, err=%v), want pass/1/nil", rv.Verdict, autoReturnCalls, err)
+		}
+		if !swarmCanceled.Load() || !swarmExited.Load() {
+			t.Fatalf("swarm cancel+join not observed: canceled=%v exited=%v", swarmCanceled.Load(), swarmExited.Load())
+		}
+	})
+
+	t.Run("swarm_error_fails_open", func(t *testing.T) {
+		ctx := context.Background()
+		swarm := &swarmReviewScript{fn: func(context.Context, SwarmReviewRequest, int) (SwarmReviewResult, error) {
+			return SwarmReviewResult{}, errors.New("swarm: lens worker crashed")
+		}}
+		var stage2Prompt string
+		rev := &scriptedReviewer{handler: func(req ReviewerRequest) (ReviewerResponse, error) {
+			if req.Stage == 2 {
+				stage2Prompt = req.Prompt
+			}
+			return ReviewerResponse{Verdict: "pass"}, nil
+		}}
+		gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGateReviewer(rev),
+			WithSwarmReviewer(swarm), WithSettingsProvider(swarmSettings))
+		rv, _, err := gr.runTwoStageReview(ctx, GateRunRequest{
+			SessionID: "s-swarm-3", TurnSeq: 1, WorktreePath: t.TempDir(),
+			ChangedFiles: []string{"internal/gate/runner.go"}, ChangedLines: 10,
+		})
+		if err != nil || rv.Verdict != "pass" || rv.Stage1 != "pass" || rv.Stage2 != "pass" {
+			t.Fatalf("swarm error must fail open: rv=%+v err=%v", rv, err)
+		}
+		if rv.SwarmRunID != "" || rv.SwarmSummary != "" {
+			t.Fatalf("failed swarm must not record run id/summary: %+v", rv)
+		}
+		if strings.Contains(stage2Prompt, "<untrusted-swarm-candidates>") {
+			t.Fatalf("failed swarm must not inject candidates:\n%s", stage2Prompt)
+		}
+	})
+
+	t.Run("disabled_by_settings_skips_swarm", func(t *testing.T) {
+		ctx := context.Background()
+		swarm := &swarmReviewScript{fn: func(context.Context, SwarmReviewRequest, int) (SwarmReviewResult, error) {
+			t.Error("review swarm invoked while review_swarm_enabled is false")
+			return SwarmReviewResult{RunID: "unexpected"}, nil
+		}}
+		settings := config.DefaultUserSettings()
+		settings.ReviewSwarmEnabled = false
+		rev := &scriptedReviewer{handler: func(ReviewerRequest) (ReviewerResponse, error) {
+			return ReviewerResponse{Verdict: "pass"}, nil
+		}}
+		gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGateReviewer(rev),
+			WithSwarmReviewer(swarm), WithSettingsProvider(func() config.UserSettings { return settings }))
+		rv, _, err := gr.runTwoStageReview(ctx, GateRunRequest{
+			SessionID: "s-swarm-4", TurnSeq: 1, WorktreePath: t.TempDir(),
+			ChangedFiles: []string{"internal/gate/runner.go"}, ChangedLines: 10,
+		})
+		if err != nil || rv.Verdict != "pass" {
+			t.Fatalf("runTwoStageReview = (verdict=%q, err=%v), want pass", rv.Verdict, err)
+		}
+		if got := swarm.callCount(); got != 0 {
+			t.Fatalf("swarm invocations = %d, want 0 when disabled by settings", got)
+		}
+		if rv.SwarmRunID != "" {
+			t.Fatalf("disabled swarm recorded run id %q", rv.SwarmRunID)
+		}
+	})
+
+	t.Run("acp_reviewer_and_vlm_feature_slot_review", func(t *testing.T) {
+		visionTrue := true
+		bundle := &config.Bundle{
+			Engines: config.EnginesConfig{Engines: map[string]config.EngineSpec{
+				"eng":     {Kind: "acp", Command: "acp"},
+				"eng-alt": {Kind: "acp", Command: "acp-alt"},
+			}},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleReviewer: {Engine: "eng", Model: "m-rev", DefaultEffort: "high", BehaviorProfile: "ro"},
+				},
+				Models: []config.ModelCatalogEntry{
+					{Engine: "eng-alt", Model: "m-text", BehaviorProfile: "alt", Efforts: []string{"low", "medium"}, DefaultEffort: "low"},
+					{Engine: "eng-alt", Model: "m-vision", BehaviorProfile: "alt", Efforts: []string{"low", "medium"}, DefaultEffort: "low", Vision: &visionTrue},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"ro":  {ProfileID: "ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+				"alt": {ProfileID: "alt"},
+			},
+		}
+		bundleProvider := func() *config.Bundle { return bundle }
+
+		reviewer := &ACPReviewer{BundleProvider: bundleProvider, SettingsProvider: func() config.UserSettings {
+			s := config.DefaultUserSettings()
+			s.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+				Engine: "eng-alt", Model: "m-vision", BehaviorProfile: "alt", Effort: "low",
+			}
+			return s
+		}}
+		revCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev", RoleID: config.RoleReviewer, Effort: "high",
+			Profile: config.ModelBehaviorProfile{ProfileID: "ro"}}
+		if !reviewer.resolveFeatureSlotReview(&revCfg) {
+			t.Fatal("ACPReviewer did not adopt the FeatureSlotReview override")
+		}
+		if revCfg.EngineID != "eng-alt" || revCfg.ModelID != "m-vision" || revCfg.Effort != "low" ||
+			revCfg.Profile.ProfileID != "alt" || revCfg.EngineSpec.Command != "acp-alt" {
+			t.Fatalf("ACPReviewer cfg after FeatureSlotReview override = %+v", revCfg)
+		}
+
+		vlm := &ACPVLMInspector{BundleProvider: bundleProvider, SettingsProvider: func() config.UserSettings {
+			s := config.DefaultUserSettings()
+			s.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+				Engine: "eng-alt", Model: "m-text", BehaviorProfile: "alt", Effort: "medium",
+			}
+			return s
+		}}
+		vlmCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev-vision", RoleID: config.RoleReviewer, Effort: "high",
+			Profile: config.ModelBehaviorProfile{ProfileID: "ro"}}
+		if vlm.resolveFeatureSlotReview(&vlmCfg) {
+			t.Fatalf("ACPVLMInspector adopted a non-vision FeatureSlotReview override: %+v", vlmCfg)
+		}
+		if vlmCfg.EngineID != "eng" || vlmCfg.ModelID != "m-rev-vision" || vlmCfg.Effort != "high" || vlmCfg.Profile.ProfileID != "ro" {
+			t.Fatalf("ACPVLMInspector lost its vision-capable binding: %+v", vlmCfg)
+		}
+
+		// A vision-capable override is still adopted by the VLM inspector.
+		vlmVision := &ACPVLMInspector{BundleProvider: bundleProvider, SettingsProvider: func() config.UserSettings {
+			s := config.DefaultUserSettings()
+			s.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+				Engine: "eng-alt", Model: "m-vision", BehaviorProfile: "alt", Effort: "low",
+			}
+			return s
+		}}
+		visionCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev-vision", RoleID: config.RoleReviewer, Effort: "high"}
+		if !vlmVision.resolveFeatureSlotReview(&visionCfg) || visionCfg.ModelID != "m-vision" || visionCfg.Effort != "low" {
+			t.Fatalf("ACPVLMInspector did not adopt a vision-capable override: cfg=%+v", visionCfg)
+		}
+	})
+}
