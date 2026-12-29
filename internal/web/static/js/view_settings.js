@@ -46,6 +46,8 @@
   let settingsLoadSeq = 0;
   let pendingSettingsScroll = null;
   let settingsResetTimer = null;
+  let settingsIMEComposing = false;
+  let settingsPendingFlushTimer = null;
 
   function normalizeSettingsSection(raw) {
     const s = String(raw || '').trim().toLowerCase();
@@ -138,15 +140,61 @@
     }
   }
 
+  function isNodeInSettingsHost(node) {
+    if (!node) return false;
+    const host = el('settings-host');
+    if (host && typeof host.contains === 'function' && host.contains(node)) return true;
+    if (typeof node.closest === 'function' && node.closest('#settings-host')) return true;
+    return false;
+  }
+
   function hasActiveSettingsEditor() {
     if (typeof document === 'undefined' || !document || !document.activeElement) return false;
     const active = document.activeElement;
     const tag = String(active.tagName || '').toUpperCase();
     if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
-    const host = el('settings-host');
-    if (host && typeof host.contains === 'function' && host.contains(active)) return true;
-    if (typeof active.closest === 'function' && active.closest('#settings-host')) return true;
-    return false;
+    if (!isNodeInSettingsHost(active)) return false;
+    if (settingsIMEComposing) return true;
+    if (readSettingsFocusAttr(active, 'data-settings-cred-input', 'settingsCredInput')) return true;
+    const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
+    const learningField = readSettingsFocusAttr(active, 'data-settings-learning-field', 'settingsLearningField');
+    if (retentionField || learningField) {
+      const committedVal = readSettingsFocusAttr(active, 'data-committed-value', 'committedValue');
+      return committedVal === '' || String(active.value ?? '') !== committedVal;
+    }
+    return true;
+  }
+
+  function flushPendingSettingsRender() {
+    if (!state.settingsPendingRender || state.view !== 'settings') return false;
+    if (hasActiveSettingsEditor()) return false;
+    state.settingsPendingRender = false;
+    if (typeof AceLab.loadSettings === 'function') {
+      Promise.resolve(AceLab.loadSettings()).catch(() => {
+        if (state.view === 'settings') renderSettingsView();
+      });
+    } else {
+      renderSettingsView();
+    }
+    return true;
+  }
+
+  function schedulePendingSettingsFlush(leavingTarget) {
+    if (!state.settingsPendingRender && !settingsIMEComposing) return;
+    if (settingsPendingFlushTimer !== null) {
+      clearTimeout(settingsPendingFlushTimer);
+      settingsPendingFlushTimer = null;
+    }
+    settingsPendingFlushTimer = setTimeout(() => {
+      settingsPendingFlushTimer = null;
+      if (
+        settingsIMEComposing &&
+        (typeof document === 'undefined' || !document || !document.activeElement || (leavingTarget && document.activeElement !== leavingTarget))
+      ) {
+        settingsIMEComposing = false;
+      }
+      flushPendingSettingsRender();
+    }, 0);
   }
 
   /* ===== Borderless Operate Settings View (#view-settings) ===== */
@@ -283,7 +331,11 @@
         }
       }
     }
-    renderSettingsView();
+    if (hasActiveSettingsEditor()) {
+      state.settingsPendingRender = true;
+    } else {
+      renderSettingsView();
+    }
     return data;
   }
 
@@ -465,6 +517,42 @@
         } catch (_) {
           // Ignore InvalidStateError on input[type="number"] in browsers that reject setSelectionRange.
         }
+      }
+    }
+  }
+
+  function syncCredentialInputValues(host) {
+    if (!host) return;
+    const ids = new Set();
+    const creds = state.settingsPayload && Array.isArray(state.settingsPayload.engine_credentials)
+      ? state.settingsPayload.engine_credentials
+      : [];
+    for (const c of creds) {
+      const eid = c && typeof c === 'object' ? String(c.engine_id || '').trim() : '';
+      if (eid) ids.add(eid);
+    }
+    const drafts = state.credentialDrafts && typeof state.credentialDrafts === 'object'
+      ? state.credentialDrafts
+      : null;
+    if (drafts) {
+      for (const rawId of Object.keys(drafts)) {
+        const eid = String(rawId || '').trim();
+        if (eid) ids.add(eid);
+      }
+    }
+    for (const eid of ids) {
+      let inp = null;
+      if (typeof host.querySelector === 'function') {
+        inp = host.querySelector(`[data-settings-cred-input="${cssAttrEscape(eid)}"]`);
+      }
+      if (!inp) {
+        const byId = el(`settings-cred-input-${eid}`);
+        if (byId && (typeof host.contains !== 'function' || host.contains(byId))) {
+          inp = byId;
+        }
+      }
+      if (inp && (!inp.tagName || String(inp.tagName).toUpperCase() === 'INPUT')) {
+        inp.value = (drafts && typeof drafts[eid] === 'string') ? drafts[eid] : '';
       }
     }
   }
@@ -1002,7 +1090,6 @@
           sourceLabel = tr('settings.providers.source.external', 'External environment', '外部環境');
         }
 
-        const draft = (state.credentialDrafts && typeof state.credentialDrafts[eid] === 'string') ? state.credentialDrafts[eid] : '';
         const revealed = Boolean(state.credentialRevealed && state.credentialRevealed[eid]);
         const busy = state.credentialBusy && state.credentialBusy[eid];
         const isBusy = Boolean(busy);
@@ -1050,7 +1137,7 @@
           </div>
           <div class="settings-cred-input-row">
             <div class="settings-cred-input-wrap">
-              <input type="${revealed ? 'text' : 'password'}" id="settings-cred-input-${esc(eid)}" class="settings-cred-input mono" autocomplete="off" spellcheck="false" data-settings-cred-input="${esc(eid)}" placeholder="${esc(tr('settings.providers.key_placeholder', 'Paste API key…', 'API キーを貼り付け…'))}" aria-label="${esc(tr('settings.providers.key_aria', 'API key for {provider}', '{provider} の API キー', { provider: name }))}" value="${esc(draft)}"${isBusy ? ' disabled' : ''} />
+              <input type="${revealed ? 'text' : 'password'}" id="settings-cred-input-${esc(eid)}" class="settings-cred-input mono" autocomplete="off" spellcheck="false" data-settings-cred-input="${esc(eid)}" placeholder="${esc(tr('settings.providers.key_placeholder', 'Paste API key…', 'API キーを貼り付け…'))}" aria-label="${esc(tr('settings.providers.key_aria', 'API key for {provider}', '{provider} の API キー', { provider: name }))}" value=""${isBusy ? ' disabled' : ''} />
               <button type="button" class="btn ghost sm" data-action="settings-cred-toggle-reveal" data-engine-id="${esc(eid)}" aria-pressed="${revealed ? 'true' : 'false'}">${esc(revealed ? tr('settings.providers.hide_key', 'Hide key', 'キーを隠す') : tr('settings.providers.show_key', 'Show key', 'キーを表示'))}</button>
             </div>
             <button type="button" class="btn soft-aqua sm" data-action="settings-cred-save" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('save', 13)}<span>${esc(busy === 'save' ? tr('settings.providers.saving', 'Saving…', '保存中…') : tr('settings.providers.save', 'Save key', 'キーを保存'))}</span></button>
@@ -1545,6 +1632,8 @@
     </div>`;
     }
 
+    syncCredentialInputValues(host);
+
     const nextPane = existingPane || (typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null);
     const nextNav = existingNav || (typeof host.querySelector === 'function' ? host.querySelector('.settings-nav') : null);
     let resumeSection = '';
@@ -1583,6 +1672,11 @@
     if (resumeSection) {
       scrollToSettingsSection(resumeSection);
     }
+    if (settingsPendingFlushTimer !== null) {
+      clearTimeout(settingsPendingFlushTimer);
+      settingsPendingFlushTimer = null;
+    }
+    state.settingsPendingRender = false;
   }
 
 
@@ -2054,7 +2148,7 @@
       state.credentialBusy[eid] = 'save';
       renderSettingsView();
       try {
-        const resp = await apiFetch(`/api/v1/settings/engines/${encodeURIComponent(eid)}/api-key`, {
+        const resp = await apiFetch(`/api/v1/settings/credentials/${encodeURIComponent(eid)}`, {
           method: 'PUT',
           json: { api_key: draft }
         });
@@ -2084,7 +2178,7 @@
       renderSettingsView();
       const name = providerDisplayName(eid);
       try {
-        const resp = await apiFetch(`/api/v1/settings/engines/${encodeURIComponent(eid)}/api-key/test`, {
+        const resp = await apiFetch(`/api/v1/settings/credentials/${encodeURIComponent(eid)}/test`, {
           method: 'POST',
           json: draft ? { api_key: draft } : {}
         });
@@ -2129,7 +2223,7 @@
       state.credentialBusy[eid] = 'clear';
       renderSettingsView();
       try {
-        const resp = await apiFetch(`/api/v1/settings/engines/${encodeURIComponent(eid)}/api-key`, {
+        const resp = await apiFetch(`/api/v1/settings/credentials/${encodeURIComponent(eid)}`, {
           method: 'DELETE'
         });
         if (state.credentialDrafts) delete state.credentialDrafts[eid];
@@ -2228,9 +2322,30 @@
       }
       state.credentialDrafts[eid] = String(target.value || '');
     });
+    document.addEventListener('compositionstart', (evt) => {
+      const target = evt && evt.target;
+      if (isNodeInSettingsHost(target)) {
+        settingsIMEComposing = true;
+      }
+    });
+    document.addEventListener('compositionend', (evt) => {
+      const target = evt && evt.target;
+      if (!settingsIMEComposing) return;
+      if (!target || isNodeInSettingsHost(target)) {
+        settingsIMEComposing = false;
+        if (state.settingsPendingRender) {
+          schedulePendingSettingsFlush(null);
+        }
+      }
+    });
     document.addEventListener('focusout', (evt) => {
-      if (evt && evt.target && evt.target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
+      const target = evt && evt.target;
+      if (target && target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
         disarmSettingsReset();
+      }
+      const tag = String((target && target.tagName) || '').toUpperCase();
+      if ((tag === 'INPUT' || tag === 'TEXTAREA') && isNodeInSettingsHost(target)) {
+        schedulePendingSettingsFlush(target);
       }
     });
   }
@@ -2248,6 +2363,7 @@
     disarmSettingsReset,
     openSettingsModelPopover,
     openSettingsEffortPopover,
-    hasActiveSettingsEditor
+    hasActiveSettingsEditor,
+    flushPendingSettingsRender
   });
 })();

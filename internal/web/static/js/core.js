@@ -216,7 +216,6 @@
 
   const I18N = {
     en: {
-      'common.cancel': 'Cancel',
       'nav.chat': 'Chat',
       'nav.flow': 'Flow',
       'nav.flow_dag': 'Flow DAG',
@@ -1015,7 +1014,6 @@
       'settings.learning.prune_idle_epochs.invalid': 'Enter 0 (inherit daemon default) or an integer between 10 and 1000 epochs.'
     },
     ja: {
-      'common.cancel': 'キャンセル',
       'nav.chat': 'チャット',
       'nav.flow': 'フロー',
       'nav.flow_dag': 'フロー DAG',
@@ -1999,6 +1997,7 @@
     settingsError: '',
     settingsSection: 'models',
     settingsResetArmedUntil: 0,
+    settingsPendingRender: false,
     credentialDrafts: {},
     credentialRevealed: {},
     credentialBusy: {},
@@ -3246,7 +3245,9 @@
     if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
     if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
     if (state.flowCanvasHydrated && typeof AceLab.renderFlowView === 'function') AceLab.renderFlowView();
-    const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
+    const editorBusy = state.view === 'settings' && typeof AceLab.hasActiveSettingsEditor === 'function'
+      ? Boolean(AceLab.hasActiveSettingsEditor())
+      : (typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view));
     if (state.view === 'tasks') {
       if (!editorBusy && typeof AceLab.renderTasksView === 'function') AceLab.renderTasksView();
     } else if (state.view === 'knowledge') {
@@ -3254,7 +3255,8 @@
     } else if (state.view === 'profiles') {
       if (!editorBusy && typeof AceLab.renderProfilesView === 'function') AceLab.renderProfilesView();
     } else if (state.view === 'settings') {
-      renderSettingsIfOpen();
+      if (!editorBusy) renderSettingsIfOpen();
+      else state.settingsPendingRender = true;
     }
   }
 
