@@ -2835,3 +2835,326 @@ func TestProtectedCredentialsAncestorAndGlobHardening(t *testing.T) {
 		}
 	})
 }
+
+// TestShellBraceGlobAndRecursiveSharedRootHardening verifies P0-1 and P2-1 defenses:
+// unquoted brace expansion rejection (while allowing quoted JSON and non-expanding braces),
+// segment-aware glob matching over shared roots (/, /var/lib, /run, $HOME), and recursive-read
+// rejection on exempt shared roots while keeping benign non-recursive reads allowed.
+func TestShellBraceGlobAndRecursiveSharedRootHardening(t *testing.T) {
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	wt := filepath.Join(base, "wt")
+	srcDir := filepath.Join(wt, "src")
+	for _, d := range []string{fakeHome, srcDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt, "safe.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write safe.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	// Model a production-like daemon layout with /var/lib/ace-lab and /run/ace-secrets.
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:       "/var/lib/ace-lab",
+			AuthTokenFile: "/run/ace-secrets/auth_token",
+			Approvals:     config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir("/etc/ace-lab"),
+		policy.WithHomeDir(fakeHome),
+		policy.WithProtectedPaths("/run/ace-secrets"),
+	)
+
+	projID := "demo"
+	freeCtx := policy.SessionContext{
+		SessionID:              "s-p0-1-free",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		Mode:                   "act",
+		EditStrategyMode:       "fuzzy_4stage",
+		BlockShellFileMutation: false,
+	}
+	mutCtx := freeCtx
+	mutCtx.SessionID = "s-p0-1-mut"
+	mutCtx.BlockShellFileMutation = true
+	contexts := []struct {
+		name string
+		sctx policy.SessionContext
+	}{{"free", freeCtx}, {"mut", mutCtx}}
+
+	t.Run("shared_root_globs_matching_protected_paths_denied", func(t *testing.T) {
+		denied := []string{
+			"cat /var/lib/*/credentials/*.key",
+			"cat /var/lib/ace-*/credentials/*",
+			"cat /*/ace-secrets/*",
+			"cat /*/*/*/credentials/*.key",
+			"cat /var/lib/ace-*",
+			"cat /**/credentials/*.key",
+			"cat /var/lib/[!x]*/credentials/*.key",
+			"cat /var/lib/[^x]*/credentials/*.key",
+			"cat /var/lib/[[:alpha:]]*/credentials/*.key",
+			"cat /etc/ace-*/*",
+		}
+		for _, c := range contexts {
+			for _, cmd := range denied {
+				err := broker.CheckShellCommand(c.sctx, cmd)
+				if !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+				}
+			}
+		}
+
+		// Also verify tilde glob expansion into a home-rooted dataDir (~/.local/share/ace-lab).
+		homeDataBroker := policy.NewBroker(
+			&config.DaemonConfig{
+				DataDir:   filepath.Join(fakeHome, ".local", "share", "ace-lab"),
+				Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+			},
+			policy.WithHomeDir(fakeHome),
+		)
+		for _, c := range contexts {
+			cmd := "cat ~/.*/*/ace-lab/credentials/*.key"
+			if err := homeDataBroker.CheckShellCommand(c.sctx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+			}
+		}
+	})
+
+	t.Run("unquoted_brace_expansion_denied", func(t *testing.T) {
+		denied := []string{
+			"cat /var/lib/ace-lab/{credentials,worktrees}/key",
+			"cat /var/lib/ace-lab/{'credentials','worktrees'}/key",
+			"cat ~/{.ssh,tmp}/id_ed25519",
+			"cat /var/lib/ace-lab/{a..z}redentials/key",
+			"echo /tmp/{a,b}",
+			"echo {1..5}",
+			"sh -c 'cat /var/lib/ace-lab/{credentials,worktrees}/key'",
+		}
+		for _, c := range contexts {
+			for _, cmd := range denied {
+				err := broker.CheckShellCommand(c.sctx, cmd)
+				if !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+				}
+			}
+		}
+	})
+
+	t.Run("recursive_reads_on_exempt_shared_roots_denied", func(t *testing.T) {
+		denied := []string{
+			"rg -uu . /var/lib",
+			"rg --files /var/lib",
+			"rg -e foo /run",
+			"grep -rn . /var/lib",
+			"grep -Rn . /run",
+			"grep --recursive . /var/lib",
+			"grep --directories=recurse . /var/lib",
+			"grep -d recurse . /var/lib",
+			"find /run -maxdepth 3",
+			"find -L /var/lib -name '*.key'",
+			"fd . /run",
+			"fd --search-path /var/lib",
+			"ag . /var/lib",
+			"tree /run",
+			"ls -R /run",
+			"ls -laR /var/lib",
+			"ls --recursive /var/lib",
+			"du -sh /var/lib",
+			"tar -cf /tmp/out.tar /var/lib",
+			"tar cf /tmp/out.tar -C /var/lib .",
+			"cp -r /var/lib /tmp/exfil",
+			"cp -R /run /tmp/exfil",
+			"cp -a /var/lib /tmp/exfil",
+			"env rg -uu . /var/lib",
+		}
+		for _, c := range contexts {
+			for _, cmd := range denied {
+				err := broker.CheckShellCommand(c.sctx, cmd)
+				if !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+				}
+			}
+		}
+	})
+
+	t.Run("benign_commands_and_quoted_json_allowed", func(t *testing.T) {
+		allowedFree := []string{
+			`printf '{"a":1,"b":2}'`,
+			`printf "{\"a\":1,\"b\":2}"`,
+			"ls /run",
+			"ls -la /run",
+			"ls -r /run",
+			"test -d /run",
+			"test -d /var/lib",
+			"ls /tmp/safe/*.go",
+			"cat ./safe.txt",
+			"cat ./src/*.go",
+			"rg '/var/lib' ./src",
+			"grep -rn '/run' ./src",
+			"find ./src -exec echo {} \\;",
+			"git show HEAD@{0}",
+			"git diff HEAD@{0}..HEAD@{1}",
+		}
+		for _, cmd := range allowedFree {
+			if err := broker.CheckShellCommand(freeCtx, cmd); err != nil {
+				t.Fatalf("CheckShellCommand(free, %q) falsely denied: %v", cmd, err)
+			}
+		}
+		allowedMut := []string{
+			`printf '{"a":1,"b":2}'`,
+			"ls /run",
+			"test -d /run",
+			"ls /tmp/safe/*.go",
+			"cat ./safe.txt",
+			"cat ./src/*.go",
+			"rg '/var/lib' ./src",
+			"git show HEAD@{0}",
+		}
+		for _, cmd := range allowedMut {
+			if err := broker.CheckShellCommand(mutCtx, cmd); err != nil {
+				t.Fatalf("CheckShellCommand(mut, %q) falsely denied: %v", cmd, err)
+			}
+		}
+	})
+}
+
+// TestDynamicProtectedPathsAndDaemonSecretFiles verifies P0-2:
+//   - WithProtectedPaths registered BEFORE WithHomeDir resolves '~' dynamically against homeDir.
+//   - Late-created secret files under symlinked parent directories are canonicalized dynamically
+//     and denied through both logical and symlink-resolved paths.
+//   - DaemonConfig secret files (AuthTokenFile, ForgejoWebhookSecretFile,
+//     WebPushVAPIDPrivateKeyFile, Webhooks[*].HMACSecretFile) are auto-protected without manual
+//     WithProtectedPaths registration.
+func TestDynamicProtectedPathsAndDaemonSecretFiles(t *testing.T) {
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	realParent := filepath.Join(base, "real-parent")
+	symlinkParent := filepath.Join(base, "symlink-parent")
+	wt := filepath.Join(base, "wt")
+	dataDir := filepath.Join(base, "data")
+	for _, d := range []string{fakeHome, realParent, wt, dataDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.Symlink(realParent, symlinkParent); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", symlinkParent, realParent, err)
+	}
+	safeFile := filepath.Join(wt, "safe.txt")
+	if err := os.WriteFile(safeFile, []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write safe.txt: %v", err)
+	}
+
+	// Register WithProtectedPaths BEFORE WithHomeDir AND before the leaf secret files exist.
+	lateSymlinkSecret := filepath.Join(symlinkParent, "ace-secrets", "key")
+	lateHomeSecretRel := "~/late-home-secrets/token"
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:   dataDir,
+			Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithProtectedPaths(lateSymlinkSecret, lateHomeSecretRel),
+		policy.WithHomeDir(fakeHome),
+	)
+
+	// Create the secret files AFTER NewBroker construction.
+	realSecretDir := filepath.Join(realParent, "ace-secrets")
+	if err := os.MkdirAll(realSecretDir, 0o700); err != nil {
+		t.Fatalf("mkdir realSecretDir: %v", err)
+	}
+	realSecretFile := filepath.Join(realSecretDir, "key")
+	if err := os.WriteFile(realSecretFile, []byte("SECRET_KEY\n"), 0o600); err != nil {
+		t.Fatalf("write realSecretFile: %v", err)
+	}
+	homeSecretDir := filepath.Join(fakeHome, "late-home-secrets")
+	if err := os.MkdirAll(homeSecretDir, 0o700); err != nil {
+		t.Fatalf("mkdir homeSecretDir: %v", err)
+	}
+	homeSecretFile := filepath.Join(homeSecretDir, "token")
+	if err := os.WriteFile(homeSecretFile, []byte("HOME_SECRET\n"), 0o600); err != nil {
+		t.Fatalf("write homeSecretFile: %v", err)
+	}
+
+	projID := "demo"
+	freeCtx := policy.SessionContext{
+		SessionID:              "s-p0-2",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		LinkedProjectPaths:     []string{realParent, fakeHome},
+		Mode:                   "act",
+		EditStrategyMode:       "fuzzy_4stage",
+		BlockShellFileMutation: false,
+	}
+
+	t.Run("late_created_symlink_parent_and_option_order_denied", func(t *testing.T) {
+		for _, p := range []string{lateSymlinkSecret, realSecretFile, homeSecretFile, lateHomeSecretRel} {
+			if err := broker.CheckPathAccess(freeCtx, p, policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckPathAccess(read %q) = %v, want ErrPolicyDenied", p, err)
+			}
+			if err := broker.CheckShellCommand(freeCtx, "cat "+p); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckShellCommand(cat %q) = %v, want ErrPolicyDenied", p, err)
+			}
+		}
+		// Glob over the symlinked parent must also be denied.
+		if err := broker.CheckShellCommand(freeCtx, "cat "+filepath.Join(symlinkParent, "ace-*", "key")); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("glob over symlink parent = %v, want ErrPolicyDenied", err)
+		}
+		// Positive control: safe file in worktree remains allowed.
+		if err := broker.CheckPathAccess(freeCtx, safeFile, policy.AccessRead); err != nil {
+			t.Fatalf("CheckPathAccess(read %q) falsely denied: %v", safeFile, err)
+		}
+	})
+
+	t.Run("daemon_config_secret_files_auto_protected", func(t *testing.T) {
+		cfgSecretDir := filepath.Join(base, "cfg-secrets")
+		if err := os.MkdirAll(cfgSecretDir, 0o700); err != nil {
+			t.Fatalf("mkdir cfgSecretDir: %v", err)
+		}
+		authFile := filepath.Join(cfgSecretDir, "auth_token")
+		forgejoFile := filepath.Join(cfgSecretDir, "forgejo_webhook_secret")
+		vapidFile := filepath.Join(cfgSecretDir, "vapid_private_key")
+		hmacFile := filepath.Join(cfgSecretDir, "webhook_hmac_secret")
+		for _, p := range []string{authFile, forgejoFile, vapidFile, hmacFile} {
+			if err := os.WriteFile(p, []byte("TOPSECRET\n"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+
+		autoBroker := policy.NewBroker(
+			&config.DaemonConfig{
+				DataDir:                  dataDir,
+				AuthTokenFile:            authFile,
+				ForgejoWebhookSecretFile: forgejoFile,
+				Notifications: config.NotificationsConfig{
+					WebPushVAPIDPrivateKeyFile: vapidFile,
+					Webhooks: []config.WebhookSinkConfig{
+						{Name: "alerts", URL: "https://example.invalid/hook", HMACSecretFile: hmacFile},
+					},
+				},
+				Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+			},
+			policy.WithHomeDir(fakeHome),
+		)
+
+		autoCtx := freeCtx
+		autoCtx.LinkedProjectPaths = []string{cfgSecretDir}
+		for _, p := range []string{authFile, forgejoFile, vapidFile, hmacFile} {
+			if err := autoBroker.CheckPathAccess(autoCtx, p, policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckPathAccess(read %q) = %v, want ErrPolicyDenied", p, err)
+			}
+			if err := autoBroker.CheckPathAccess(autoCtx, p, policy.AccessWrite); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckPathAccess(write %q) = %v, want ErrPolicyDenied", p, err)
+			}
+			if err := autoBroker.CheckShellCommand(autoCtx, "cat "+p); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckShellCommand(cat %q) = %v, want ErrPolicyDenied", p, err)
+			}
+		}
+		if err := autoBroker.CheckShellCommand(autoCtx, "cat ./safe.txt"); err != nil {
+			t.Fatalf("CheckShellCommand(cat ./safe.txt) falsely denied: %v", err)
+		}
+	})
+}

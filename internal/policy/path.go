@@ -18,8 +18,9 @@ const (
 
 // WithProtectedPaths registers additional paths (typically secret files or directories such as
 // /run/ace-secrets, or a parent directory of one) that the Broker must deny for reads, writes,
-// and shell arguments. Each path is cleaned, and its EvalSymlinks target is stored alongside it
-// when resolvable, so both the logical and the symlink-resolved form are protected.
+// and shell arguments. Raw trimmed strings are stored as-is and dynamically expanded/canonicalized
+// by effectiveProtectedPaths at check time, so option ordering relative to WithHomeDir and
+// late-created files or symlinks are always handled accurately.
 func WithProtectedPaths(paths ...string) Option {
 	return func(b *Broker) {
 		for _, raw := range paths {
@@ -27,13 +28,44 @@ func WithProtectedPaths(paths ...string) Option {
 			if trimmed == "" {
 				continue
 			}
-			cleaned := filepath.Clean(b.expandTilde(trimmed))
-			b.protectedPaths = appendUniquePath(b.protectedPaths, cleaned)
-			if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
-				b.protectedPaths = appendUniquePath(b.protectedPaths, filepath.Clean(resolved))
-			}
+			b.protectedPaths = appendUniquePath(b.protectedPaths, trimmed)
 		}
 	}
+}
+
+// effectiveProtectedPaths combines all raw protected paths registered via WithProtectedPaths with
+// daemon secret file paths declared on DaemonConfig (AuthTokenFile, ForgejoWebhookSecretFile,
+// Notifications.WebPushVAPIDPrivateKeyFile, and every Notifications.Webhooks[*].HMACSecretFile),
+// dynamically expanding '~' and resolving parent symlinks via ResolveCanonicalPath even when the
+// leaf file does not exist yet.
+func (b *Broker) effectiveProtectedPaths() []string {
+	var raw []string
+	raw = append(raw, b.protectedPaths...)
+	if b.cfg != nil {
+		raw = append(raw,
+			b.cfg.AuthTokenFile,
+			b.cfg.ForgejoWebhookSecretFile,
+			b.cfg.Notifications.WebPushVAPIDPrivateKeyFile,
+		)
+		for _, wh := range b.cfg.Notifications.Webhooks {
+			raw = append(raw, wh.HMACSecretFile)
+		}
+	}
+	out := make([]string, 0, len(raw)*2)
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		expanded := b.expandTilde(trimmed)
+		if filepath.IsAbs(expanded) {
+			out = appendUniquePath(out, filepath.Clean(expanded))
+		}
+		if canon, err := b.ResolveCanonicalPath("", expanded); err == nil && canon != "" {
+			out = appendUniquePath(out, canon)
+		}
+	}
+	return out
 }
 
 func appendUniquePath(list []string, p string) []string {
@@ -271,14 +303,12 @@ func (b *Broker) isDaemonProtectedDir(canonPath string, includeKnowledge bool) (
 			return true, "daemon credentials dir"
 		}
 	}
-	// Entries registered through WithProtectedPaths are already stored cleaned together with
-	// their EvalSymlinks target, so they are compared directly against the canonical path.
-	for _, protected := range b.protectedPaths {
+	for _, protected := range b.effectiveProtectedPaths() {
 		if isWithinDir(canonPath, protected) {
 			return true, "secret path"
 		}
 	}
-	if includeKnowledge {
+	if includeKnowledge && b.cfg != nil {
 		if b.cfg.KnowledgeDir != "" {
 			canonK, err := b.ResolveCanonicalPath("", b.cfg.KnowledgeDir)
 			if err == nil && isWithinDir(canonPath, canonK) {
@@ -295,14 +325,16 @@ func (b *Broker) isDaemonProtectedDir(canonPath string, includeKnowledge bool) (
 	return false, ""
 }
 
-// secretOrDBProtectedDirs returns the canonical directories that hold secrets or the daemon DB:
-// <dataDir>/credentials, <dataDir>/db, and every path registered via WithProtectedPaths.
-// Deliberately excluded are the daemon config dir, KnowledgeDir, and VendorSkillsDir so that
-// ancestor-only denial never trips over NixOS /nix/store symlink targets.
+// secretOrDBProtectedDirs returns the canonical directories and files that hold secrets or the
+// daemon DB: <dataDir>/credentials, <dataDir>/db, and every effective protected path (from
+// WithProtectedPaths and DaemonConfig secret file fields). Deliberately excluded are the daemon
+// config dir, KnowledgeDir, and VendorSkillsDir so that ancestor-only denial never trips over
+// NixOS /nix/store symlink targets.
 func (b *Broker) secretOrDBProtectedDirs() []string {
-	dirs := make([]string, 0, len(b.protectedPaths)+4)
-	for _, p := range b.protectedPaths {
-		dirs = appendUniquePath(dirs, filepath.Clean(b.expandTilde(p)))
+	effective := b.effectiveProtectedPaths()
+	dirs := make([]string, 0, len(effective)+4)
+	for _, p := range effective {
+		dirs = appendUniquePath(dirs, p)
 	}
 	if b.cfg != nil && b.cfg.DataDir != "" {
 		for _, sub := range []string{"credentials", "db"} {
@@ -314,6 +346,32 @@ func (b *Broker) secretOrDBProtectedDirs() []string {
 		}
 	}
 	return dirs
+}
+
+// globProtectedPaths returns every protected secret, DB, config, and (when includeKnowledge is
+// true) knowledge/vendor-skills path in both cleaned logical and symlink-canonicalized forms for
+// shell glob matching.
+func (b *Broker) globProtectedPaths(includeKnowledge bool) []string {
+	paths := b.secretOrDBProtectedDirs()
+	addRaw := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		expanded := b.expandTilde(trimmed)
+		if filepath.IsAbs(expanded) {
+			paths = appendUniquePath(paths, filepath.Clean(expanded))
+		}
+		if canon, err := b.ResolveCanonicalPath("", expanded); err == nil && canon != "" {
+			paths = appendUniquePath(paths, canon)
+		}
+	}
+	addRaw(b.configDir)
+	if includeKnowledge && b.cfg != nil {
+		addRaw(b.cfg.KnowledgeDir)
+		addRaw(b.cfg.VendorSkillsDir)
+	}
+	return paths
 }
 
 // isSecretOrDBProtectedPath reports whether canonPath is (or lies inside) a credential or
@@ -329,19 +387,47 @@ func (b *Broker) isSecretOrDBProtectedPath(canonPath string) bool {
 
 // isSharedRootExemptPath reports whether canonPath is a shared OS/mount root that must never be
 // denied merely for being an ancestor directory of a protected secret/DB path. Without this
-// exemption ordinary commands operating on /tmp, /home, /nix/store, ... would be falsely blocked.
+// exemption ordinary non-recursive commands operating on /tmp, /run, /home, /nix/store, ...
+// would be falsely blocked.
 func (b *Broker) isSharedRootExemptPath(canonPath string) bool {
 	clean := filepath.Clean(canonPath)
 	exempt := []string{
 		string(filepath.Separator),
 		"/tmp", "/private/tmp", "/var/tmp", "/var", "/var/lib",
+		"/private/var", "/private/var/folders", "/run",
 		"/home", "/Users", "/nix", "/nix/store", "/etc",
 	}
 	if home := b.resolveHomeDir(); home != "" {
 		exempt = append(exempt, filepath.Clean(home))
+		if canonHome, err := b.ResolveCanonicalPath("", home); err == nil && canonHome != "" {
+			exempt = append(exempt, canonHome)
+		}
 	}
 	for _, e := range exempt {
 		if filepath.Clean(e) == clean {
+			return true
+		}
+	}
+	return false
+}
+
+// isExemptSharedRootAncestorOfSecretOrDB reports whether canonPath is a shared OS/mount root
+// exempted from non-recursive ancestor checks that is nevertheless a strict ancestor of at least
+// one protected secret/DB path. Recursive traversal tools targeting such roots must be denied.
+func (b *Broker) isExemptSharedRootAncestorOfSecretOrDB(canonPath string) bool {
+	clean := filepath.Clean(canonPath)
+	if clean == "" || clean == "." {
+		return false
+	}
+	if !b.isSharedRootExemptPath(clean) {
+		return false
+	}
+	if b.isSecretOrDBProtectedPath(clean) {
+		return false
+	}
+	for _, dir := range b.secretOrDBProtectedDirs() {
+		cleanDir := filepath.Clean(dir)
+		if cleanDir != clean && isWithinDir(cleanDir, clean) {
 			return true
 		}
 	}
