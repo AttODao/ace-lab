@@ -1349,6 +1349,113 @@ func TestModelCatalogValidationNormalizationAndLookup(t *testing.T) {
 			t.Fatalf("m-ro-only entry = %+v, want profile=rev vision=true", cat[5])
 		}
 	})
+
+	// Regression for Track A P1-3 / P2-5a: when routing.models is populated, dedicated
+	// read_only reviewer models (from roles.reviewer and read_only optional_profiles) must
+	// stay reachable for review slots even though they are absent from routing.models.
+	t.Run("ResolvedReviewModelCatalog keeps dedicated read_only reviewer models with vision when Models is populated", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		e.Engines["eng-alt"] = EngineSpec{Command: "acp-alt"}
+		r.Roles = map[RoleID]RoleBinding{
+			RoleImplementer: {Engine: "eng", Model: "m-impl", DefaultEffort: "medium", BehaviorProfile: "base"},
+			RoleArchitect:   {Engine: "eng", Model: "m-arch", DefaultEffort: "high", BehaviorProfile: "base"},
+			RoleFast:        {Engine: "eng", Model: "m-fast", DefaultEffort: "low", BehaviorProfile: "base"},
+			// Dedicated read_only reviewer model, intentionally NOT listed in routing.models.
+			RoleReviewer: {Engine: "eng-alt", Model: "m-rev-ro", DefaultEffort: "high", BehaviorProfile: "ro", Vision: true},
+		}
+		r.OptionalProfiles = map[string]RoleBinding{
+			"opt_ro": {Engine: "eng-alt", Model: "m-opt-ro", DefaultEffort: "low", BehaviorProfile: "ro", Vision: true},
+		}
+		r.Models = []ModelCatalogEntry{
+			{Engine: "eng", Model: "m-impl", BehaviorProfile: "base", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Engine: "eng", Model: "m-arch", BehaviorProfile: "base", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+		}
+		roProf := baseRawProfile("ro")
+		roProf.EditStrategy.Mode = strPtr("read_only")
+		profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), roProf})
+		if err != nil {
+			t.Fatalf("ResolveAndValidateAll: %v", err)
+		}
+		bundle := &Bundle{Daemon: d, Engines: e, Routing: r, Profiles: profiles}
+
+		// ResolvedReviewModelCatalog starts from ResolvedModelCatalog() (routing.models) and then
+		// appends the missing reviewer role binding followed by read_only optional profiles (sorted).
+		reviewCat := bundle.ResolvedReviewModelCatalog()
+		wantReviewModels := []string{"m-impl", "m-arch", "m-rev-ro", "m-opt-ro"}
+		if len(reviewCat) != len(wantReviewModels) {
+			t.Fatalf("review catalog len = %d (%+v), want %d", len(reviewCat), reviewCat, len(wantReviewModels))
+		}
+		for i, wm := range wantReviewModels {
+			if reviewCat[i].Model != wm {
+				t.Fatalf("reviewCat[%d].Model = %q, want %q (full=%+v)", i, reviewCat[i].Model, wm, reviewCat)
+			}
+		}
+		for i, wantEngine := range []string{"eng", "eng", "eng-alt", "eng-alt"} {
+			if reviewCat[i].Engine != wantEngine {
+				t.Fatalf("reviewCat[%d].Engine = %q, want %q", i, reviewCat[i].Engine, wantEngine)
+			}
+		}
+		// The dedicated read_only reviewer entries keep profile=ro and Vision=true.
+		for i, wantEffort := range map[int]string{2: "high", 3: "low"} {
+			if reviewCat[i].BehaviorProfile != "ro" {
+				t.Fatalf("reviewCat[%d].BehaviorProfile = %q, want ro", i, reviewCat[i].BehaviorProfile)
+			}
+			if reviewCat[i].Vision == nil || !*reviewCat[i].Vision {
+				t.Fatalf("reviewCat[%d] = %+v, want vision=true", i, reviewCat[i])
+			}
+			if reviewCat[i].DefaultEffort != wantEffort {
+				t.Fatalf("reviewCat[%d].DefaultEffort = %q, want %q", i, reviewCat[i].DefaultEffort, wantEffort)
+			}
+		}
+
+		// ResolvedModelCatalog (chat/flow catalog) must NOT expose the read_only-only models.
+		chatCat := bundle.ResolvedModelCatalog()
+		chatModels := make([]string, 0, len(chatCat))
+		for _, entry := range chatCat {
+			chatModels = append(chatModels, entry.Model)
+		}
+		if !slices.Equal(chatModels, []string{"m-impl", "m-arch"}) {
+			t.Fatalf("chat catalog models = %v, want [m-impl m-arch]", chatModels)
+		}
+		if _, ok := bundle.FindModelCatalogEntry("eng-alt", "m-rev-ro"); ok {
+			t.Fatal("FindModelCatalogEntry(m-rev-ro) ok = true, want false (read_only-only reviewer model)")
+		}
+		if _, ok := bundle.FindReviewModelCatalogEntry("m-rev-ro", "eng-alt"); !ok {
+			t.Fatal("FindReviewModelCatalogEntry(m-rev-ro) ok = false, want true")
+		}
+
+		// ResolveFeatureBinding on the review slot must preserve Vision=true for that model.
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotReview] = FeatureModelOverride{Engine: "eng-alt", Model: "m-rev-ro"}
+		wantReview := RoleBinding{Engine: "eng-alt", Model: "m-rev-ro", DefaultEffort: "high", BehaviorProfile: "ro", Vision: true}
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(bundle, settings, FeatureSlotReview)
+		if !ok || !overridden || stale != "" {
+			t.Fatalf("review binding = (ok=%v overridden=%v stale=%q), want ok=true overridden=true stale=\"\"", ok, overridden, stale)
+		}
+		if eff != wantReview {
+			t.Fatalf("review binding eff = %+v, want %+v", eff, wantReview)
+		}
+		if !eff.Vision {
+			t.Fatalf("review binding Vision = false, want true (eff=%+v)", eff)
+		}
+		if base != r.Roles[RoleReviewer] {
+			t.Fatalf("review binding base = %+v, want reviewer role %+v", base, r.Roles[RoleReviewer])
+		}
+
+		// The same override must stay rejected on a non-review slot (chat).
+		chatSettings := DefaultUserSettings()
+		chatSettings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{Engine: "eng-alt", Model: "m-rev-ro"}
+		chatEff, chatBase, chatOverridden, chatStale, chatOK := ResolveFeatureBinding(bundle, chatSettings, FeatureSlotChat)
+		if !chatOK || chatOverridden {
+			t.Fatalf("chat binding = (ok=%v overridden=%v stale=%q), want ok=true overridden=false", chatOK, chatOverridden, chatStale)
+		}
+		if chatEff != chatBase {
+			t.Fatalf("chat binding eff = %+v, want baseline %+v", chatEff, chatBase)
+		}
+		if chatStale == "" {
+			t.Fatal("chat binding staleReason = \"\", want rejection reason for read_only reviewer model")
+		}
+	})
 }
 
 func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
@@ -1374,8 +1481,21 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
 		got.AutoAdjudicate != want.AutoAdjudicate ||
 		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
+		got.ReviewSwarmEnabled != want.ReviewSwarmEnabled ||
 		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
+	}
+	if got.PluginEnabled == nil {
+		t.Fatal("PluginEnabled is nil, want non-nil map")
+	}
+	if len(got.PluginEnabled) != len(want.PluginEnabled) {
+		t.Fatalf("PluginEnabled len = %d (%+v), want %d (%+v)", len(got.PluginEnabled), got.PluginEnabled, len(want.PluginEnabled), want.PluginEnabled)
+	}
+	for k, wv := range want.PluginEnabled {
+		gv, ok := got.PluginEnabled[k]
+		if !ok || gv != wv {
+			t.Fatalf("PluginEnabled[%q] = (%v, %v), want (%v, true)", k, gv, ok, wv)
+		}
 	}
 	if got.FeatureModels == nil {
 		t.Fatal("FeatureModels is nil, want non-nil map")
@@ -1509,6 +1629,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		wantInvalid.NotifySound = true
 		wantInvalid.AutoAdjudicate = false
 		wantInvalid.AutoMacroSynthesis = false
+		wantInvalid.ReviewSwarmEnabled = false
 		assertUserSettingsEqual(t, gotInvalid, wantInvalid)
 
 		rawOverrides := map[string]FeatureModelOverride{
@@ -3777,6 +3898,7 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 			SessionAutoArchiveHours:   24,
 			AutoAdjudicate:            true,
 			AutoMacroSynthesis:        true,
+			ReviewSwarmEnabled:        true,
 			PruneIdleEpochs:           0,
 			FeatureModels: map[string]FeatureModelOverride{
 				FeatureSlotChat: {Engine: "eng", Model: "m1", BehaviorProfile: "base", Effort: "medium"},
