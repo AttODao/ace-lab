@@ -18103,3 +18103,273 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 		t.Fatalf("Node SPA UI fixes regression test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+// TestHandoffReplyPreviewNoShiftAndSingleClick locks in the HandoffCard button
+// UX fix: the reply preview must render below the button row, the card must opt
+// out of scroll anchoring, hover/focus previews must ignore touch/pen and
+// pointer-press induced focus so the button row never shifts mid-tap, and the
+// very first click on a quick-reply button must dispatch immediately.
+func TestHandoffReplyPreviewNoShiftAndSingleClick(t *testing.T) {
+	// (b) .handoff-card must opt out of scroll anchoring so an expanding preview
+	// below .btn-row cannot make the browser shift the button row.
+	cssBytes, err := fs.ReadFile(StaticFS(), "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	css := string(cssBytes)
+	const handoffRuleHead = ".handoff-card {"
+	ruleStart := strings.Index(css, handoffRuleHead)
+	if ruleStart < 0 {
+		t.Fatalf("app.css is missing the %q rule", handoffRuleHead)
+	}
+	ruleEnd := strings.Index(css[ruleStart:], "}")
+	if ruleEnd < 0 {
+		t.Fatalf("app.css %q rule is unterminated", handoffRuleHead)
+	}
+	handoffRule := css[ruleStart : ruleStart+ruleEnd+1]
+	if !strings.Contains(handoffRule, "overflow-anchor: none;") {
+		t.Fatalf(".handoff-card rule must contain overflow-anchor: none;, got:\n%s", handoffRule)
+	}
+
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)), remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => { if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (force) s.add(x); else s.delete(x); return Boolean(force); },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map(); const elListeners = {};
+  const node = {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false, disabled: false,
+    style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0,
+    clientHeight: 400, clientWidth: 1200, className: '', classList: makeClassList(),
+    selectionStart: null, selectionEnd: null, selectionDirection: undefined,
+    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, select() {}, click() {},
+    focus() { ctx.document.activeElement = node; },
+    setSelectionRange(a, b, d) { node.selectionStart = a; node.selectionEnd = b; node.selectionDirection = d; },
+    contains(other) { return other === node; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 1200, top: 0, bottom: 100, width: 1200, height: 100 }; },
+    scrollIntoView() {}
+  };
+  return node;
+}
+
+// --- fixtures and browser context ---
+
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {}; const fetchCalls = [];
+const sessionFixture = {
+  id: 's1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Handoff UX Chat', mode: 'act', unattended_mode: false, source: 'web',
+  active_flow_run_id: null, flow_node_id: null, role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a',
+  effort: 'high', attention_state: 'idle', turn_count: 1, updated_at: 1000
+};
+const handoffReplyFixture = {
+  card_id: 'hc-preview-1', status: 'answered', reply_text: 'Applied manually',
+  probe_ran: false, dispatched: true, delivery: 'send', turn_seq: 3
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; }
+    addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+    close() { this.readyState = 3; }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const target = String(url);
+    fetchCalls.push({ method, url: target, body: opts && opts.body });
+    const makeResp = (status, obj) => ({ ok: status >= 200 && status < 300, status, headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : '') }, json: async () => obj, text: async () => JSON.stringify(obj) });
+    if (target === '/api/v1/sessions/s1/handoff-reply' && method === 'POST') {
+      return makeResp(200, handoffReplyFixture);
+    }
+    if (target.startsWith('/api/v1/sessions/s1')) {
+      return makeResp(200, {
+        session: Object.assign({}, sessionFixture, { attention_state: 'running', turn_count: 3 }),
+        events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+      });
+    }
+    if (target.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 }, quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionFixture] }, active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', activeElement: null, body: makeEl('body', 'body'), documentElement: makeEl('html', 'html'),
+    getElementById: getEl, querySelector: () => null, querySelectorAll: () => [], createElement: (tag) => makeEl('', tag),
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: { innerWidth: 1280, innerHeight: 900, location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' }, visualViewport: { height: 900, addEventListener() {} }, addEventListener() {} }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of process.argv.slice(2)) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+// --- assertions ---
+
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+
+  // Controllable hover capability for the (hover: none) branch of
+  // showHandoffReplyPreview, defined after script load so module init is unaffected.
+  let hoverNone = false;
+  ctx.window.matchMedia = (q) => ({ matches: q === '(hover: none)' ? hoverNone : false, media: q, addEventListener() {}, removeEventListener() {} });
+
+  const makeReplyBtn = (replyId, focusVisible) => {
+    const btn = { disabled: false, dataset: { replyId }, matches: (sel) => (sel === ':focus-visible' ? Boolean(focusVisible) : false) };
+    btn.closest = (sel) => (sel === '[data-action="ho-reply"]' ? btn : null);
+    return btn;
+  };
+
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 's1';
+  AceLab.state.handoffSubmitting = false;
+  AceLab.state.handoffConsumedOverride = null;
+  AceLab.state.handoffError = null;
+  AceLab.state.renderedHandoffCardId = null;
+  AceLab.state.renderedHandoffCardKey = null;
+  AceLab.state.handoffCard = {
+    id: 'hc-preview-1', session_id: 's1', status: 'pending', created_at: 1000,
+    card: {
+      card_id: 'hc-preview-1', title: 'Apply host config', reason: 'Rollout the host change',
+      commands: [{ cmd: 'systemctl status demo', copyable: true, risk_badge: 'standard' }],
+      quick_replies: [
+        { id: 'done', label: 'Done', reply_text: 'Applied manually', intent: 'confirm', action_mode: 'send', run_verify_probe: false },
+        { id: 'later', label: 'Later', reply_text: 'Deferred', intent: 'defer', action_mode: 'send', run_verify_probe: false }
+      ]
+    }
+  };
+  AceLab.renderHandoffCard();
+
+  // (a) The preview node must sit strictly below .btn-row so showing it never
+  // pushes the button row away from the pointer.
+  const cardHTML = getEl('handoff-card').innerHTML;
+  const btnRowAt = cardHTML.indexOf('class="btn-row"');
+  const previewAt = cardHTML.indexOf('id="ho-reply-preview"');
+  assert(btnRowAt >= 0, 'handoff card must render a .btn-row container, got: ' + cardHTML);
+  assert(previewAt >= 0, 'handoff card must render #ho-reply-preview, got: ' + cardHTML);
+  assert(btnRowAt < previewAt, 'ho-reply-preview must render after .btn-row, got btnRowAt=' + btnRowAt + ' previewAt=' + previewAt);
+  assert(cardHTML.includes('<div id="ho-reply-preview" class="reply-hover-preview" aria-live="polite"></div>'),
+    'ho-reply-preview must stay an aria-live=polite region, got: ' + cardHTML);
+
+  // (c) Preview visibility gating.
+  const previewEl = getEl('ho-reply-preview');
+  previewEl.classList.remove('show');
+  previewEl.textContent = '';
+
+  // Touch and pen pointerover must never mutate the preview.
+  AceLab.showHandoffReplyPreview({ type: 'pointerover', pointerType: 'touch', target: makeReplyBtn('done', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'touch pointerover must not show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, '', 'touch pointerover must not write preview text');
+  AceLab.showHandoffReplyPreview({ type: 'pointerover', pointerType: 'pen', target: makeReplyBtn('done', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'pen pointerover must not show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, '', 'pen pointerover must not write preview text');
+
+  // Synthesized mouseover on a hover:none device must be ignored.
+  hoverNone = true;
+  AceLab.showHandoffReplyPreview({ type: 'mouseover', target: makeReplyBtn('done', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'mouseover on a (hover: none) device must not show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, '', 'mouseover on a (hover: none) device must not write preview text');
+  hoverNone = false;
+
+  // focusin while a pointer is pressed must be ignored.
+  AceLab.markHandoffPointerDown();
+  AceLab.showHandoffReplyPreview({ type: 'focusin', target: makeReplyBtn('done', true) });
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'focusin while markHandoffPointerDown is active must not show #ho-reply-preview');
+  AceLab.clearHandoffPointerDown();
+
+  // Pointer-induced focusin without :focus-visible must be ignored.
+  AceLab.showHandoffReplyPreview({ type: 'focusin', target: makeReplyBtn('done', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'focusin without :focus-visible must not show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, '', 'focusin without :focus-visible must not write preview text');
+
+  // Real mouse hover must still show the preview with the reply text.
+  AceLab.showHandoffReplyPreview({ type: 'pointerover', pointerType: 'mouse', target: makeReplyBtn('done', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), true, 'mouse pointerover must show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, 'Send: "Applied manually"', 'mouse pointerover preview text');
+
+  AceLab.hideHandoffReplyPreview({ target: makeReplyBtn('done', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'hideHandoffReplyPreview must remove .show');
+  AceLab.showHandoffReplyPreview({ type: 'mouseover', target: makeReplyBtn('later', false) });
+  assert.strictEqual(previewEl.classList.contains('show'), true, 'mouseover with hover support must show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, 'Send: "Deferred"', 'mouseover preview text');
+
+  // Keyboard focus (:focus-visible) must still show the preview.
+  AceLab.hideHandoffReplyPreview({ target: makeReplyBtn('later', false) });
+  AceLab.showHandoffReplyPreview({ type: 'focusin', target: makeReplyBtn('done', true) });
+  assert.strictEqual(previewEl.classList.contains('show'), true, 'keyboard :focus-visible focusin must show #ho-reply-preview');
+  assert.strictEqual(previewEl.textContent, 'Send: "Applied manually"', 'keyboard focus preview text');
+
+  // (d) The first click hides the preview and dispatches the reply immediately.
+  const replyPosts = () => fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/s1/handoff-reply');
+  const postsBefore = replyPosts().length;
+  previewEl.classList.add('show');
+  assert.strictEqual(previewEl.classList.contains('show'), true, '#ho-reply-preview is visible before the click');
+  AceLab.handleHandoffButton('done');
+  assert.strictEqual(previewEl.classList.contains('show'), false, 'first click must remove .show from #ho-reply-preview');
+  await flush(14);
+  assert.strictEqual(replyPosts().length - postsBefore, 1, 'first click must dispatch exactly one handoff-reply POST');
+  assert.deepStrictEqual(JSON.parse(replyPosts()[replyPosts().length - 1].body),
+    { card_id: 'hc-preview-1', reply_id: 'done' }, 'first click must post the clicked reply id');
+  assert.strictEqual(AceLab.state.handoffSubmitting, false, 'handoffSubmitting must be reset after the first-click POST resolves');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "handoff_preview_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write handoff_preview_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node HandoffCard preview/single-click regression test failed: %v\n%s", cerr, string(out))
+	}
+}
