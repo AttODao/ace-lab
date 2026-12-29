@@ -4862,7 +4862,9 @@ const fixtureAvailableModels = [
 const baselineSlots = {
   chat: { engine_id: 'eng-2', model_id: 'model-b', display_name: 'Model B', behavior_profile_id: 'prof-a', effort: '' },
   flow_agent: { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' },
-  architect: { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'xhigh' }
+  architect: { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'xhigh' },
+  review: { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' },
+  swarm_lens: { engine_id: 'eng-2', model_id: 'model-b', display_name: 'Model B', behavior_profile_id: 'prof-a', effort: '' }
 };
 
 function defaultSettingsObj() {
@@ -4905,7 +4907,7 @@ function cloneObj(o) {
 }
 
 function buildFeatureSlots() {
-  return ['chat', 'flow_agent', 'architect'].map((slot) => {
+  return ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens'].map((slot) => {
     const base = cloneObj(baselineSlots[slot]);
     const ov = fixtureSettings.feature_models && fixtureSettings.feature_models[slot];
     if (ov && ov.model) {
@@ -7474,7 +7476,7 @@ const restoreFocusOpts = [];
 const retentionInputNodes = new Map();
 
 const settingsSecSystemNode = {
-  id: 'settings-sec-system',
+  id: 'settings-sec-runtime',
   offsetTop: 920,
   get offsetParent() { return settingsPaneNode; },
   scrollIntoView() { anyScrollIntoViewCalls++; }
@@ -7620,8 +7622,8 @@ Object.defineProperty(settingsHost, 'innerHTML', {
         if (sel === '.settings-head') {
           return settingsContentNode.innerHTML.includes('class="settings-head"') ? settingsHeadNode : null;
         }
-        if (sel === '#settings-sec-system') {
-          return settingsContentNode.innerHTML.includes('id="settings-sec-system"') ? settingsSecSystemNode : null;
+        if (sel === '#settings-sec-runtime') {
+          return settingsContentNode.innerHTML.includes('id="settings-sec-runtime"') ? settingsSecSystemNode : null;
         }
         if (sel === '.settings-content') {
           return settingsContentNode;
@@ -7799,7 +7801,7 @@ function buildSettingsResp() {
     settings: cloneObj(fixtureSettings),
     revision: settingsRevision,
     default_chat_model: { engine_id: 'eng-1', model_id: 'model-a', behavior_profile_id: 'prof-a', effort: 'high' },
-    feature_slots: ['chat', 'flow_agent', 'architect'].map((slot) => ({
+    feature_slots: ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens'].map((slot) => ({
       slot,
       overridden: false,
       baseline: cloneObj(baseChat),
@@ -7996,8 +7998,8 @@ const ctx = {
     documentElement: docRoot,
     body: { classList: makeClassList() },
     getElementById: (id) => {
-      if (id === 'settings-sec-system') {
-        return (settingsContentNode && settingsContentNode.innerHTML.includes('id="settings-sec-system"'))
+      if (id === 'settings-sec-runtime') {
+        return (settingsContentNode && settingsContentNode.innerHTML.includes('id="settings-sec-runtime"'))
           ? settingsSecSystemNode
           : null;
       }
@@ -8242,8 +8244,8 @@ async function flush(ticks = 16) {
   //     - Verify invalid/out-of-range inputs dispatch 0 PATCH requests, show an error toast, and restore valid input value.
   //     - Verify clicking settings-reset-retention dispatches { [field]: 0 } and hides reset button.
   const extractSystemSection = (html) => {
-    const start = html.indexOf('id="settings-sec-system"');
-    assert(start >= 0, 'rendered settings HTML must contain #settings-sec-system');
+    const start = html.indexOf('id="settings-sec-runtime"');
+    assert(start >= 0, 'rendered settings HTML must contain #settings-sec-runtime');
     const end = html.indexOf('</section>', start);
     return end > start ? html.slice(start, end) : html.slice(start);
   };
@@ -14582,12 +14584,17 @@ func TestEmbeddedSPALearningLoopEpochsMacrosAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded js/view_flow_ops.js: %v", err)
 	}
+	viewSettingsBytes, err := fs.ReadFile(staticFS, "js/view_settings.js")
+	if err != nil {
+		t.Fatalf("read embedded js/view_settings.js: %v", err)
+	}
 	appJSBytes, err := fs.ReadFile(staticFS, "app.js")
 	if err != nil {
 		t.Fatalf("read embedded app.js: %v", err)
 	}
 	coreJS := string(coreJSBytes)
 	viewFlowOpsJS := string(viewFlowOpsBytes)
+	viewSettingsJS := string(viewSettingsBytes)
 	appJS := string(appJSBytes)
 
 	// 1. Static v8 borderless / zero-<select> / REST endpoint / marker invariants on app.js, core.js & view_flow_ops.js.
@@ -14600,21 +14607,27 @@ func TestEmbeddedSPALearningLoopEpochsMacrosAndSettings(t *testing.T) {
 	if !regexp.MustCompile(`Object\.assign\(AceLab,\s*\{[\s\S]*?\bdispatchSettingsPatch\b[\s\S]*?\}\)`).MatchString(appJS) {
 		t.Fatal("app.js must expose dispatchSettingsPatch on AceLab")
 	}
-	learningMarker := "/* --- Learning Settings Actions --- */"
-	learningStart := strings.Index(viewFlowOpsJS, learningMarker)
-	if learningStart < 0 {
-		t.Fatal("js/view_flow_ops.js missing Learning Settings Actions marker")
+	for _, wantLearningMarker := range []string{
+		"settings-toggle-learning",
+		"settings-step-prune-epochs",
+		"settings-reset-prune-epochs",
+		"dispatchSettingsPatch",
+	} {
+		if !strings.Contains(viewSettingsJS, wantLearningMarker) {
+			t.Fatalf("js/view_settings.js must contain learning settings marker %q", wantLearningMarker)
+		}
 	}
-	learningEndRel := strings.Index(viewFlowOpsJS[learningStart:], "handleViewFieldMutation(evt);")
-	if learningEndRel < 0 {
-		t.Fatal("js/view_flow_ops.js missing handleViewFieldMutation after Learning Settings Actions")
+	if strings.Contains(viewSettingsJS, "AceLab.patchSettings({") {
+		t.Fatal("js/view_settings.js learning settings handlers must not bypass dispatchSettingsPatch by calling AceLab.patchSettings({...}) directly")
 	}
-	learningSection := viewFlowOpsJS[learningStart : learningStart+learningEndRel]
-	if !strings.Contains(learningSection, "AceLab.dispatchSettingsPatch") {
-		t.Fatal("js/view_flow_ops.js learning settings handlers must route patches through AceLab.dispatchSettingsPatch")
+	if regexp.MustCompile(`(?i)<select\b`).MatchString(viewSettingsJS) {
+		t.Fatal("js/view_settings.js must contain zero native <select> tags")
 	}
-	if strings.Contains(learningSection, "AceLab.patchSettings({") {
-		t.Fatal("js/view_flow_ops.js learning settings handlers must not bypass dispatchSettingsPatch by calling AceLab.patchSettings({...}) directly")
+	if regexp.MustCompile(`(?i)style="[^"]*\bborder\s*:`).MatchString(viewSettingsJS) {
+		t.Fatal("js/view_settings.js must contain zero inline border styles")
+	}
+	if regexp.MustCompile(`(?i)\btransition(?:-property)?\s*:[^;{}]*\ball\b`).MatchString(viewSettingsJS) {
+		t.Fatal("js/view_settings.js must contain zero transition: all declarations")
 	}
 	if regexp.MustCompile(`(?i)<select\b`).MatchString(viewFlowOpsJS) {
 		t.Fatal("js/view_flow_ops.js must contain zero native <select> tags")
