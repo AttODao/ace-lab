@@ -13144,3 +13144,148 @@ func TestACPIdlePinnedSubprocessPreemptionAndAdoptedPermitCleanup(t *testing.T) 
 		}
 	})
 }
+
+func TestOpenAIHTTPReasoningEffortHTTP400Fallback(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name        string
+		startEffort string
+		// reject maps a requested reasoning_effort value ("" means the key was omitted,
+		// "*" matches anything) to the HTTP 400 error message returned by the server.
+		reject   map[string]string
+		wantReqs []string
+		wantErr  []string
+	}{
+		{
+			name:        "max_rejected_steps_down_to_high",
+			startEffort: "max",
+			reject:      map[string]string{"max": "unsupported reasoning_effort: max"},
+			wantReqs:    []string{"max", "high"},
+		},
+		{
+			name:        "high_rejected_omits_reasoning_effort",
+			startEffort: "high",
+			reject:      map[string]string{"high": "unknown parameter reasoning_effort"},
+			wantReqs:    []string{"high", ""},
+		},
+		{
+			name:        "max_then_high_rejected_then_omitted",
+			startEffort: "max",
+			reject: map[string]string{
+				"max":  "unsupported reasoning_effort: max",
+				"high": "unsupported reasoning_effort: high",
+			},
+			wantReqs: []string{"max", "high", ""},
+		},
+		{
+			name:        "unrelated_http_400_fails_without_fallback",
+			startEffort: "high",
+			reject:      map[string]string{"*": "invalid messages payload"},
+			wantReqs:    []string{"high"},
+			wantErr:     []string{"HTTP 400", "invalid messages"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, runtimeDir, worktree := newIsolatedEnv(t)
+			fc := config.NewFakeClock(time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC))
+
+			var reqMu sync.Mutex
+			var efforts []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				creq := decodeCapturedOpenAIReq(t, r)
+				eff := ""
+				if creq.HasEffortKey {
+					eff = creq.ReasoningEffort
+				}
+				reqMu.Lock()
+				efforts = append(efforts, eff)
+				reqMu.Unlock()
+
+				msg, rejected := tc.reject[eff]
+				if !rejected {
+					msg, rejected = tc.reject["*"]
+				}
+				if rejected {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					if _, werr := fmt.Fprintf(w, `{"error":{"message":%q}}`, msg); werr != nil {
+						t.Errorf("write HTTP 400 body: %v", werr)
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{
+						"index":         0,
+						"delta":         map[string]any{"content": "fallback-ok"},
+						"finish_reason": "stop",
+					}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			}))
+			defer srv.Close()
+
+			spec := config.EngineSpec{
+				Kind:                    OpenAIHTTPDriverKind,
+				Endpoint:                srv.URL,
+				SupportsReasoningEffort: true,
+			}
+			sid := "s-effort-400-" + tc.name
+			mgr := NewWorkerManager(
+				WithClock(fc),
+				WithOpenAIHTTPClient(srv.Client()),
+			)
+			defer mgr.Shutdown(ctx)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       sid,
+				EngineID:        "openai-effort-400",
+				EngineSpec:      spec,
+				ModelID:         "m-effort-400",
+				Profile:         defaultProfile(),
+				WorktreePath:    worktree,
+				DisableAllTools: true,
+				RuntimeDir:      runtimeDir,
+				Effort:          tc.startEffort,
+			}); err != nil {
+				t.Fatalf("RegisterSession: %v", err)
+			}
+
+			res, err := mgr.RunTurn(ctx, TurnRequest{
+				SessionID:  sid,
+				TurnSeq:    1,
+				UserPrompt: "reasoning_effort HTTP 400 probe",
+			})
+			if len(tc.wantErr) == 0 {
+				if err != nil {
+					t.Fatalf("RunTurn error = %v, want success after effort step-down", err)
+				}
+				if res.AssistantText != "fallback-ok" {
+					t.Fatalf("AssistantText = %q, want %q", res.AssistantText, "fallback-ok")
+				}
+			} else {
+				if err == nil {
+					t.Fatalf("RunTurn error = nil, want error containing %v", tc.wantErr)
+				}
+				for _, want := range tc.wantErr {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("RunTurn error = %q, want it to contain %q", err.Error(), want)
+					}
+				}
+			}
+
+			reqMu.Lock()
+			gotEfforts := append([]string(nil), efforts...)
+			reqMu.Unlock()
+			if !reflect.DeepEqual(gotEfforts, tc.wantReqs) {
+				t.Fatalf("requested reasoning_effort sequence = %v, want %v", gotEfforts, tc.wantReqs)
+			}
+			if gotCur := mgr.CurrentSessionEffort(sid); gotCur != tc.startEffort {
+				t.Fatalf("CurrentSessionEffort = %q, want %q (HTTP 400 fallback must not mutate session effort)", gotCur, tc.startEffort)
+			}
+		})
+	}
+}

@@ -1305,6 +1305,21 @@ func (e *openAIRetryableHTTPError) Error() string {
 	return fmt.Sprintf("acp: openai_http HTTP %d", e.statusCode)
 }
 
+type openAIHTTPStatusError struct {
+	statusCode int
+	excerpt    string
+	ioErr      error
+}
+
+func (e *openAIHTTPStatusError) Error() string {
+	if e.excerpt != "" {
+		return fmt.Sprintf("acp: openai_http HTTP %d: %s", e.statusCode, e.excerpt)
+	}
+	return fmt.Sprintf("acp: openai_http HTTP %d", e.statusCode)
+}
+
+func (e *openAIHTTPStatusError) Unwrap() error { return e.ioErr }
+
 type openAIRetryableStreamError struct {
 	err error
 }
@@ -1321,6 +1336,29 @@ func scrubOpenAIErrorText(s, apiKey string) string {
 		out = strings.ReplaceAll(out, apiKey, "[REDACTED]")
 	}
 	return procutil.ScrubSecrets(out)
+}
+
+// fallbackOpenAIReasoningEffort decides whether an HTTP status error should be
+// answered by stepping the requested reasoning_effort down instead of failing.
+// It only triggers for HTTP 400 responses that explicitly mention the
+// reasoning_effort parameter, and only when the current effort is non-empty.
+func fallbackOpenAIReasoningEffort(currentEffort string, statusCode int, excerpt string) (string, bool) {
+	if statusCode != http.StatusBadRequest {
+		return "", false
+	}
+	if strings.TrimSpace(currentEffort) == "" {
+		return "", false
+	}
+	low := strings.ToLower(excerpt)
+	if !strings.Contains(low, "reasoning_effort") && !strings.Contains(low, "reasoning effort") {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(currentEffort)) {
+	case "max", "xhigh":
+		return "high", true
+	default:
+		return "", true
+	}
 }
 
 func (d *openAIHTTPDriver) buildChatRequestBody(sess *openAIHTTPSession, maxTokens int, effort string, omitTools bool) ([]byte, error) {
@@ -1399,7 +1437,9 @@ func (d *openAIHTTPDriver) doStreamingStep(
 	if err != nil {
 		return openAIStepResult{}, err
 	}
-	bodyBytes, err := d.buildChatRequestBody(sess, maxTokens, effort, omitTools)
+	effectiveEffort := strings.TrimSpace(effort)
+	effortFallbacks := 0
+	bodyBytes, err := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
 	if err != nil {
 		return openAIStepResult{}, err
 	}
@@ -1433,6 +1473,21 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		}()
 		if herr == nil {
 			return res, nil
+		}
+
+		var statusErr *openAIHTTPStatusError
+		if errors.As(herr, &statusErr) && d.cfg.EngineSpec.SupportsReasoningEffort && effortFallbacks < 2 {
+			if nextEffort, ok := fallbackOpenAIReasoningEffort(effectiveEffort, statusErr.statusCode, statusErr.excerpt); ok {
+				effectiveEffort = nextEffort
+				effortFallbacks++
+				nextBody, berr := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
+				if berr != nil {
+					return openAIStepResult{}, berr
+				}
+				bodyBytes = nextBody
+				attempt = -1
+				continue
+			}
 		}
 
 		var retryErr *openAIRetryableHTTPError
@@ -1616,13 +1671,11 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		closeErr := resp.Body.Close()
 		scrubbedBody := scrubOpenAIErrorText(strings.TrimSpace(string(rawErr)), apiKey)
 		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(scrubbedBody, 512))
-		var baseErr error
-		if excerpt != "" {
-			baseErr = fmt.Errorf("acp: openai_http HTTP %d: %s", resp.StatusCode, excerpt)
-		} else {
-			baseErr = fmt.Errorf("acp: openai_http HTTP %d", resp.StatusCode)
+		return openAIStepResult{}, &openAIHTTPStatusError{
+			statusCode: resp.StatusCode,
+			excerpt:    excerpt,
+			ioErr:      errors.Join(readErr, drainErr, closeErr),
 		}
-		return openAIStepResult{}, errors.Join(baseErr, readErr, drainErr, closeErr)
 	}
 
 	stepRes, serr := d.readSSEStream(attemptCtx, attemptCancel, resp.Body, apiKey, providerSID, callbacks, stepIdx, int64(len(bodyBytes)), effectiveMaxCostUSD, pokeActivity, &timedOut, actTimeout, turnUsage, turnCostUSD)
