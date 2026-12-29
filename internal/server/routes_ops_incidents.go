@@ -423,6 +423,25 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// reflectEmptyReadRoot returns an isolated, empty directory that is safe to expose as the
+// read-only worktree root of a reflect critic session when no KnowledgeDir is configured.
+// Falling back to DataDir would expose <dataDir>/credentials and <dataDir>/db as readable
+// roots, so the fallback stays under RuntimeDir (or os.TempDir() as a last resort).
+func (s *Server) reflectEmptyReadRoot() string {
+	base := strings.TrimSpace(s.cfg.RuntimeDir)
+	if base == "" {
+		base = os.TempDir()
+	}
+	dir := filepath.Join(base, "reflect-empty")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		dir = filepath.Join(os.TempDir(), "ace-reflect-empty")
+		if merr := os.MkdirAll(dir, 0o700); merr != nil {
+			return ""
+		}
+	}
+	return dir
+}
+
 func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ProjectID string `json:"project_id"`
@@ -450,9 +469,9 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 				}
 				if pok {
 					aceBin := s.resolveACEBinary()
-					worktreePath := s.cfg.KnowledgeDir
-					if strings.TrimSpace(worktreePath) == "" {
-						worktreePath = s.cfg.DataDir
+					worktreePath := strings.TrimSpace(s.cfg.KnowledgeDir)
+					if worktreePath == "" {
+						worktreePath = s.reflectEmptyReadRoot()
 					}
 					critic = &gate.ACPReviewer{
 						Manager: s.acp,
@@ -2223,6 +2242,13 @@ func (s *Server) knowledgeLinterOptions() knowledge.LinterOptions {
 	return kopts
 }
 
+// knowledgeLoadOptions threads the plugin-bundled OWNER_PROFILE.md candidate into every
+// knowledge read/write so ops and knowledge handlers follow the same 3-tier Tier-0
+// precedence (knowledgeDir -> OwnerProfileFile -> configDir) as session prompt assembly.
+func (s *Server) knowledgeLoadOptions() knowledge.LoadOptions {
+	return knowledge.LoadOptions{OwnerProfileFile: strings.TrimSpace(s.cfg.OwnerProfileFile)}
+}
+
 func (s *Server) handleGetKnowledge(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	proposals, err := s.store.ListKnowledgeProposals(ctx, "", 100)
@@ -2239,7 +2265,7 @@ func (s *Server) handleGetKnowledge(w http.ResponseWriter, r *http.Request) {
 
 	s.knowledgeMu.Lock()
 	globalFacts, gerr := knowledge.ListGlobalFacts(s.cfg.KnowledgeDir, nowUnix)
-	inv, ierr := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts)
+	inv, ierr := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts, s.knowledgeLoadOptions())
 	s.knowledgeMu.Unlock()
 
 	if gerr != nil {
@@ -2436,11 +2462,11 @@ func (s *Server) handlePutOwnerProfile(w http.ResponseWriter, r *http.Request) {
 	s.knowledgeMu.Lock()
 	defer s.knowledgeMu.Unlock()
 
-	if err := knowledge.WriteOwnerProfile(s.cfg.KnowledgeDir, s.configDir, req.Content, kopts); err != nil {
+	if err := knowledge.WriteOwnerProfile(s.cfg.KnowledgeDir, s.configDir, req.Content, kopts, s.knowledgeLoadOptions()); err != nil {
 		writeKnowledgeError(w, err)
 		return
 	}
-	inv, err := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts)
+	inv, err := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts, s.knowledgeLoadOptions())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", err.Error())
 		return
@@ -2470,11 +2496,11 @@ func (s *Server) handlePutKnowledgeRule(w http.ResponseWriter, r *http.Request) 
 	s.knowledgeMu.Lock()
 	defer s.knowledgeMu.Unlock()
 
-	if err := knowledge.WriteRule(s.cfg.KnowledgeDir, s.configDir, cleanName, req.Content, kopts); err != nil {
+	if err := knowledge.WriteRule(s.cfg.KnowledgeDir, s.configDir, cleanName, req.Content, kopts, s.knowledgeLoadOptions()); err != nil {
 		writeKnowledgeError(w, err)
 		return
 	}
-	inv, err := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts)
+	inv, err := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts, s.knowledgeLoadOptions())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", err.Error())
 		return
@@ -2500,7 +2526,7 @@ func (s *Server) handleDeleteKnowledgeRule(w http.ResponseWriter, r *http.Reques
 	kopts := s.knowledgeLinterOptions()
 
 	s.knowledgeMu.Lock()
-	reverted, err := knowledge.DeleteRule(s.cfg.KnowledgeDir, s.configDir, cleanName, kopts)
+	reverted, err := knowledge.DeleteRule(s.cfg.KnowledgeDir, s.configDir, cleanName, kopts, s.knowledgeLoadOptions())
 	s.knowledgeMu.Unlock()
 	if err != nil {
 		writeKnowledgeError(w, err)
@@ -2723,13 +2749,24 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 	if !ok {
 		return nil
 	}
+	overrideEngine := strings.TrimSpace(lcfg.AdjudicatorEngine)
+	overrideModel := strings.TrimSpace(lcfg.AdjudicatorModel)
+	// With no explicit learning.adjudicator_engine/model override, prefer the dynamic
+	// FeatureSlotReview binding (whose baseline is RoleReviewer) so a user-configured
+	// review feature model also drives proposal adjudication instead of silently falling
+	// back to the static RoleReviewer binding. An empty adjudicator_engine must never crash.
+	if overrideEngine == "" && overrideModel == "" {
+		if eff, _, _, _, fok := s.EffectiveFeatureBinding(config.FeatureSlotReview); fok {
+			if strings.TrimSpace(eff.Engine) != "" && strings.TrimSpace(eff.Model) != "" {
+				revBinding = eff
+			}
+		}
+	}
 	engineID := revBinding.Engine
 	modelID := revBinding.Model
 	profileID := revBinding.BehaviorProfile
 	effort := s.resolveDefaultEffort(engineID, modelID, &revBinding)
 
-	overrideEngine := strings.TrimSpace(lcfg.AdjudicatorEngine)
-	overrideModel := strings.TrimSpace(lcfg.AdjudicatorModel)
 	if overrideEngine != "" || overrideModel != "" {
 		if overrideEngine != "" {
 			engineID = overrideEngine
@@ -3745,7 +3782,7 @@ func (s *Server) removeKnowledgeItemArtifact(ctx context.Context, item db.Knowle
 		if !ok {
 			return nil
 		}
-		if _, derr := knowledge.DeleteRule(s.cfg.KnowledgeDir, s.configDir, ruleName, s.knowledgeLinterOptions()); derr != nil {
+		if _, derr := knowledge.DeleteRule(s.cfg.KnowledgeDir, s.configDir, ruleName, s.knowledgeLinterOptions(), s.knowledgeLoadOptions()); derr != nil {
 			if errors.Is(derr, os.ErrNotExist) || errors.Is(derr, knowledge.ErrConfigManagedRule) {
 				return nil
 			}
@@ -3761,7 +3798,7 @@ func (s *Server) removeKnowledgeItemArtifact(ctx context.Context, item db.Knowle
 		if slug == "" {
 			return nil
 		}
-		if derr := knowledge.DeleteSkillWithOptions(s.cfg.KnowledgeDir, s.configDir, slug, s.knowledgeLinterOptions()); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		if derr := knowledge.DeleteSkillWithOptions(s.cfg.KnowledgeDir, s.configDir, slug, s.knowledgeLinterOptions(), s.knowledgeLoadOptions()); derr != nil && !errors.Is(derr, os.ErrNotExist) {
 			return derr
 		}
 		return nil
@@ -3826,7 +3863,7 @@ func (s *Server) restoreKnowledgeItemArtifact(ctx context.Context, item db.Knowl
 		if !ok {
 			return nil
 		}
-		return knowledge.WriteRule(s.cfg.KnowledgeDir, s.configDir, ruleName, item.Content, kopts)
+		return knowledge.WriteRule(s.cfg.KnowledgeDir, s.configDir, ruleName, item.Content, kopts, s.knowledgeLoadOptions())
 
 	case "skill":
 		if strings.TrimSpace(s.cfg.KnowledgeDir) == "" || strings.TrimSpace(item.Content) == "" {
@@ -3836,7 +3873,7 @@ func (s *Server) restoreKnowledgeItemArtifact(ctx context.Context, item db.Knowl
 		if slug == "" {
 			return nil
 		}
-		if _, werr := knowledge.WriteSkillWithOptions(s.cfg.KnowledgeDir, s.configDir, slug, item.Content, kopts); werr != nil {
+		if _, werr := knowledge.WriteSkillWithOptions(s.cfg.KnowledgeDir, s.configDir, slug, item.Content, kopts, s.knowledgeLoadOptions()); werr != nil {
 			return werr
 		}
 		return nil
