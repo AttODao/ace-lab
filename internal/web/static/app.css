@@ -2088,6 +2088,9 @@ ol.md-list ol.md-list ol.md-list {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  /* Expanding the reply preview / countdown / error line below .btn-row must
+     never let browser scroll anchoring shift the button row. */
+  overflow-anchor: none;
 }
 .handoff-card.consumed { background: var(--ef-tint-green); border-left-color: var(--ef-green); }
 .handoff-top {

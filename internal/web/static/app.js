@@ -486,8 +486,21 @@
       AceLab.hideHandoffReplyPreview(evt);
     });
 
-    document.addEventListener('mouseover', AceLab.showHandoffReplyPreview);
-    document.addEventListener('mouseout', AceLab.hideHandoffReplyPreview);
+    // Pointer-aware Handoff reply preview: hover previews must never mutate the
+    // card during a tap/press, otherwise the button row shifts and the first
+    // click is swallowed (double-click / double-tap bug).
+    if (typeof window !== 'undefined' && 'PointerEvent' in window) {
+      document.addEventListener('pointerover', AceLab.showHandoffReplyPreview);
+      document.addEventListener('pointerout', AceLab.hideHandoffReplyPreview);
+      document.addEventListener('pointerdown', AceLab.markHandoffPointerDown);
+      document.addEventListener('pointerup', AceLab.clearHandoffPointerDown);
+      document.addEventListener('pointercancel', AceLab.clearHandoffPointerDown);
+    } else {
+      document.addEventListener('mouseover', AceLab.showHandoffReplyPreview);
+      document.addEventListener('mouseout', AceLab.hideHandoffReplyPreview);
+      document.addEventListener('mousedown', AceLab.markHandoffPointerDown);
+      document.addEventListener('mouseup', AceLab.clearHandoffPointerDown);
+    }
     document.addEventListener('focusin', AceLab.showHandoffReplyPreview);
 
     document.addEventListener('input', (evt) => {

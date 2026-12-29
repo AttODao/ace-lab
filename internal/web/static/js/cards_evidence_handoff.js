@@ -7,6 +7,12 @@
     PROBE_COUNTDOWN_MS
   } = AceLab;
 
+  // True while a pointer is pressed (between pointerdown/mousedown and
+  // pointerup/pointercancel/mouseup). Used so pointer-induced focusin and hover
+  // events never mutate #ho-reply-preview before the click fires, which used to
+  // shift the button row mid-tap and require a second click.
+  let handoffPointerDown = false;
+
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
@@ -238,11 +244,11 @@
       <div class="handoff-reason">${esc(payload.reason)}</div>
       ${cmdHTML}
       ${probeHTML}
-      <div id="ho-reply-preview" class="reply-hover-preview"></div>
       <div class="btn-row">
         ${btnHTML}
         <button type="button" class="btn ghost sm" data-action="ho-open-free"${controlsDisabled ? ' disabled' : ''}>Other reply</button>
       </div>
+      <div id="ho-reply-preview" class="reply-hover-preview" aria-live="polite"></div>
       ${statusLine}
       ${errLine}
       <div class="handoff-free${preserveFreeOpen ? ' open' : ''}" id="ho-free-row">
@@ -520,6 +526,9 @@
   }
 
   function handleHandoffButton(replyID) {
+    handoffPointerDown = false;
+    const preview = el('ho-reply-preview');
+    if (preview) preview.classList.remove('show');
     if (state.draft || !state.currentSessionId || !state.handoffCard || !state.handoffCard.card || state.handoffSubmitting) return;
     if (state.handoffCard.status !== 'pending' || state.handoffConsumedOverride === state.handoffCard.id) return;
     const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === replyID);
@@ -553,8 +562,26 @@
   }
 
   function showHandoffReplyPreview(evt) {
-    const btn = evt.target && evt.target.closest ? evt.target.closest('[data-action="ho-reply"]') : null;
-    if (!btn || !state.handoffCard || !state.handoffCard.card) return;
+    const btn = evt && evt.target && evt.target.closest ? evt.target.closest('[data-action="ho-reply"]') : null;
+    if (!btn || btn.disabled || !state.handoffCard || !state.handoffCard.card) return;
+    // Touch/pen pointerover must never mutate the DOM: on mobile/Safari a hover
+    // preview appearing under the finger turns the first tap into a hover and
+    // forces a double tap.
+    if (evt.pointerType && evt.pointerType !== 'mouse') return;
+    // Touch devices synthesize mouseover without a real hover; ignore it.
+    if (evt.type === 'mouseover' && typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' && window.matchMedia('(hover: none)').matches) return;
+    // A pointer press must not flash the preview before the click fires.
+    if (handoffPointerDown) return;
+    if (evt.type === 'focusin') {
+      // Mouse/touch focus is not keyboard navigation; only :focus-visible shows
+      // the preview so keyboard Tab users still get it.
+      if (typeof btn.matches === 'function') {
+        try {
+          if (!btn.matches(':focus-visible')) return;
+        } catch (_) { /* :focus-visible unsupported */ }
+      }
+    }
     const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === btn.dataset.replyId);
     const preview = el('ho-reply-preview');
     if (qr && preview) {
@@ -565,10 +592,18 @@
   }
 
   function hideHandoffReplyPreview(evt) {
-    const btn = evt.target && evt.target.closest ? evt.target.closest('[data-action="ho-reply"]') : null;
+    const btn = evt && evt.target && evt.target.closest ? evt.target.closest('[data-action="ho-reply"]') : null;
     if (!btn) return;
     const preview = el('ho-reply-preview');
     if (preview) preview.classList.remove('show');
+  }
+
+  function markHandoffPointerDown() {
+    handoffPointerDown = true;
+  }
+
+  function clearHandoffPointerDown() {
+    handoffPointerDown = false;
   }
 
   AceLab.registerActions({
@@ -641,6 +676,8 @@
     submitHandoffReply,
     handleHandoffButton,
     showHandoffReplyPreview,
-    hideHandoffReplyPreview
+    hideHandoffReplyPreview,
+    markHandoffPointerDown,
+    clearHandoffPointerDown
   });
 })();
