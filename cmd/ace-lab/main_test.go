@@ -1719,7 +1719,7 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatalf("check-config examples exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// 2. Valid temp copy of profiles/attodao/ standalone (0 plugins) with isolated knowledge_dir inheriting from examples/models/.
+	// 2. Valid temp copy of profiles/attodao/ standalone (4 auto-discovered core plugins, zero ext-plugins) with isolated knowledge_dir inheriting from examples/models/.
 	attodaoCopy := filepath.Join(tmp, "attodao-copy")
 	copyDirRecursive(t, attodaoDir, attodaoCopy)
 	attodaoKnowDir := filepath.Join(tmp, "attodao-knowledge")
@@ -1775,30 +1775,30 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 
 	// Standalone check-config MUST pass WITHOUT --base-models-dir.
 	out, errout, code = runCheck("--config-dir", attodaoCopy)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "9 profile(s)") || !strings.Contains(out, "0 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "9 profile(s)") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone (no --base-models-dir) exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	standaloneNoBaseBundle, err := config.LoadConfigBundle(attodaoCopy)
 	if err != nil {
 		t.Fatalf("LoadConfigBundle(profiles/attodao standalone, 0 baseModelsDirs): %v", err)
 	}
-	if len(standaloneNoBaseBundle.Plugins) != 0 {
-		t.Fatalf("standalone (0 baseModelsDirs) plugins = %d, want 0", len(standaloneNoBaseBundle.Plugins))
+	if len(standaloneNoBaseBundle.Plugins) != 4 {
+		t.Fatalf("standalone (0 baseModelsDirs) plugins = %d, want 4", len(standaloneNoBaseBundle.Plugins))
 	}
 	assertDistinctModelProfiles("profiles/attodao standalone (0 baseModelsDirs)", standaloneNoBaseBundle, 9)
 
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// Verify standalone profiles/attodao has zero external plugin leakage.
+	// Verify standalone profiles/attodao has zero external plugin leakage (only the 4 core plugins).
 	standaloneBundle, err := config.LoadConfigBundle(attodaoCopy, examplesModelsDir)
 	if err != nil {
 		t.Fatalf("LoadConfigBundle(profiles/attodao standalone): %v", err)
 	}
-	if len(standaloneBundle.Plugins) != 0 {
-		t.Fatalf("standalone plugins = %d, want 0", len(standaloneBundle.Plugins))
+	if len(standaloneBundle.Plugins) != 4 {
+		t.Fatalf("standalone plugins = %d, want 4", len(standaloneBundle.Plugins))
 	}
 	if len(standaloneBundle.Daemon.ScheduledJobs) != 2 {
 		t.Fatalf("standalone scheduled_jobs = %d, want 2", len(standaloneBundle.Daemon.ScheduledJobs))
@@ -1817,28 +1817,28 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 
 	// 2b. Valid profiles/attodao with all 4 ext-plugins attached (MUST pass WITHOUT --base-models-dir).
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--plugin-dir", extPluginsDir)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "11 profile(s)") || !strings.Contains(out, "4 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "11 profile(s)") || !strings.Contains(out, "8 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + all ext-plugins (no --base-models-dir) exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	fullNoBaseBundle, err := config.LoadConfigBundleWithPlugins(attodaoCopy, nil, []string{extPluginsDir})
 	if err != nil {
 		t.Fatalf("LoadConfigBundleWithPlugins(all 4, 0 baseModelsDirs): %v", err)
 	}
-	if len(fullNoBaseBundle.Plugins) != 4 {
-		t.Fatalf("fullNoBaseBundle.Plugins = %d, want 4", len(fullNoBaseBundle.Plugins))
+	if len(fullNoBaseBundle.Plugins) != 8 {
+		t.Fatalf("fullNoBaseBundle.Plugins = %d, want 8", len(fullNoBaseBundle.Plugins))
 	}
 	assertDistinctModelProfiles("profiles/attodao + all 4 ext-plugins (0 baseModelsDirs)", fullNoBaseBundle, 11)
 
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", extPluginsDir)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "8 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + all ext-plugins exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	fullBundle, err := config.LoadConfigBundleWithPlugins(attodaoCopy, []string{examplesModelsDir}, []string{extPluginsDir})
 	if err != nil {
 		t.Fatalf("LoadConfigBundleWithPlugins(all 4): %v", err)
 	}
-	if len(fullBundle.Plugins) != 4 {
-		t.Fatalf("fullBundle.Plugins = %d, want 4", len(fullBundle.Plugins))
+	if len(fullBundle.Plugins) != 8 {
+		t.Fatalf("fullBundle.Plugins = %d, want 8", len(fullBundle.Plugins))
 	}
 	if len(fullBundle.Daemon.ScheduledJobs) != 16 {
 		t.Fatalf("fullBundle.Daemon.ScheduledJobs = %d, want 16", len(fullBundle.Daemon.ScheduledJobs))
@@ -1852,28 +1852,29 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 
 	// 2c. Valid profiles/attodao with individual strata plugin attached.
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", filepath.Join(extPluginsDir, "strata"))
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "1 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "5 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + strata plugin exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	// Verify OWNER_PROFILE.md token budget and absence of stale terms directly.
-	ownerPath := filepath.Join(attodaoDir, "OWNER_PROFILE.md")
+	ownerPath := filepath.Join(attodaoDir, "plugins", "attodao-workspace", "OWNER_PROFILE.md")
 	ownerBytes, err := os.ReadFile(ownerPath)
 	if err != nil {
 		t.Fatalf("read OWNER_PROFILE.md: %v", err)
 	}
 	ownerText := string(ownerBytes)
 	if tok := knowledge.EstimateTokens(ownerText); tok > knowledge.MaxOwnerProfileTokens {
-		t.Fatalf("profiles/attodao/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
+		t.Fatalf("profiles/attodao/plugins/attodao-workspace/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
 	}
 	lowerOwner := strings.ToLower(ownerText)
 	for _, banned := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
 		if strings.Contains(lowerOwner, banned) {
-			t.Fatalf("profiles/attodao/OWNER_PROFILE.md contains stale term %q", banned)
+			t.Fatalf("profiles/attodao/plugins/attodao-workspace/OWNER_PROFILE.md contains stale term %q", banned)
 		}
 	}
 	report, err := knowledge.LintKnowledgeDir(attodaoDir, knowledge.LinterOptions{
-		StaleTerms: []string{"kanban", "hermes-flow", "/var/lib/hermes"},
+		StaleTerms:       []string{"kanban", "hermes-flow", "/var/lib/hermes"},
+		OwnerProfileFile: ownerPath,
 	})
 	if err != nil || report.Err() != nil {
 		t.Fatalf("LintKnowledgeDir(profiles/attodao) failed: err=%v report=%v", err, report.Err())
@@ -1883,7 +1884,8 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	for _, stale := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
 		staleCopy := filepath.Join(tmp, "attodao-stale-"+strings.ReplaceAll(stale, "/", "_"))
 		copyDirRecursive(t, attodaoCopy, staleCopy)
-		if werr := os.WriteFile(filepath.Join(staleCopy, "OWNER_PROFILE.md"), []byte("# Owner\nLegacy "+stale+" reference.\n"), 0o600); werr != nil {
+		staleOwner := filepath.Join(staleCopy, "plugins", "attodao-workspace", "OWNER_PROFILE.md")
+		if werr := os.WriteFile(staleOwner, []byte("# Owner\nLegacy "+stale+" reference.\n"), 0o600); werr != nil {
 			t.Fatalf("write stale OWNER_PROFILE.md: %v", werr)
 		}
 		_, errout, code = runCheck("--config-dir", staleCopy, "--base-models-dir", examplesModelsDir)
@@ -1893,7 +1895,8 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	}
 	overBudgetCopy := filepath.Join(tmp, "attodao-overbudget")
 	copyDirRecursive(t, attodaoCopy, overBudgetCopy)
-	if werr := os.WriteFile(filepath.Join(overBudgetCopy, "OWNER_PROFILE.md"), []byte(strings.Repeat("alpha beta gamma delta ", 400)), 0o600); werr != nil {
+	overBudgetOwner := filepath.Join(overBudgetCopy, "plugins", "attodao-workspace", "OWNER_PROFILE.md")
+	if werr := os.WriteFile(overBudgetOwner, []byte(strings.Repeat("alpha beta gamma delta ", 400)), 0o600); werr != nil {
 		t.Fatalf("write overbudget OWNER_PROFILE.md: %v", werr)
 	}
 	_, errout, code = runCheck("--config-dir", overBudgetCopy, "--base-models-dir", examplesModelsDir)
