@@ -809,31 +809,59 @@ func truncateOutput(rawOut string, maxLines int, blobSHA string) string {
 		lines = lines[:len(lines)-1]
 	}
 	omitted := 0
+	lineTruncated := false
+	headCount := 0
+	var banner, headSrc, tailSrc string
 	joined := rawOut
 	if maxLines > 0 && len(lines) > maxLines {
-		headCount := maxLines / 2
+		lineTruncated = true
+		headCount = maxLines / 2
 		tailCount := maxLines - headCount
 		omitted = len(lines) - headCount - tailCount
-		banner := formatTruncationBanner(omitted, len(rawOut), blobSHA)
+		banner = formatTruncationBanner(omitted, len(rawOut), blobSHA)
 		out := make([]string, 0, headCount+1+tailCount)
 		out = append(out, lines[:headCount]...)
 		out = append(out, banner)
 		out = append(out, lines[len(lines)-tailCount:]...)
 		joined = strings.Join(out, "\n")
+		headSrc = strings.Join(lines[:headCount], "\n")
+		tailSrc = strings.Join(lines[len(lines)-tailCount:], "\n")
 	}
-	if len(joined) > blobs.ZstdThresholdBytes {
-		banner := formatTruncationBanner(omitted, len(rawOut), blobSHA)
-		budget := blobs.ZstdThresholdBytes - len(banner) - 2
-		if budget < 0 {
-			budget = 0
+	if lineTruncated {
+		if len(joined) <= blobs.ZstdThresholdBytes {
+			// The kept head/tail lines already fit the inline budget: keep every line intact.
+			return joined
 		}
-		headBudget := budget / 2
-		tailBudget := budget - headBudget
-		head := procutil.TruncateUTF8Bytes(joined, headBudget)
-		tail := procutil.SuffixUTF8Bytes(joined, tailBudget)
+		if headCount == 0 {
+			// maxLines == 1 keeps no head line, so spend the whole inline budget on the tail and
+			// emit the banner first instead of wasting half the budget on an empty head.
+			budget := blobs.ZstdThresholdBytes - len(banner) - 1
+			if budget < 0 {
+				budget = 0
+			}
+			return banner + "\n" + procutil.SuffixUTF8Bytes(tailSrc, budget)
+		}
+		head, tail := splitTruncationBudget(headSrc, tailSrc, banner)
 		return head + "\n" + banner + "\n" + tail
 	}
-	return joined
+	if len(rawOut) <= blobs.ZstdThresholdBytes {
+		return joined
+	}
+	banner = formatByteTruncationBanner(len(rawOut), blobSHA)
+	head, tail := splitTruncationBudget(joined, joined, banner)
+	return head + "\n" + banner + "\n" + tail
+}
+
+// splitTruncationBudget slices headSrc/tailSrc so that head + "\n" + banner + "\n" + tail fits
+// within blobs.ZstdThresholdBytes, always emitting the banner verbatim between the two halves.
+func splitTruncationBudget(headSrc, tailSrc, banner string) (string, string) {
+	budget := blobs.ZstdThresholdBytes - len(banner) - 2
+	if budget < 0 {
+		budget = 0
+	}
+	headBudget := budget / 2
+	tailBudget := budget - headBudget
+	return procutil.TruncateUTF8Bytes(headSrc, headBudget), procutil.SuffixUTF8Bytes(tailSrc, tailBudget)
 }
 
 func formatTruncationBanner(omittedLines, totalBytes int, blobSHA string) string {
@@ -841,6 +869,15 @@ func formatTruncationBanner(omittedLines, totalBytes int, blobSHA string) string
 		return fmt.Sprintf("[Truncated %d lines (%d bytes); full output stored in cas:sha256:%s]", omittedLines, totalBytes, blobSHA)
 	}
 	return fmt.Sprintf("[Truncated %d lines (%d bytes)]", omittedLines, totalBytes)
+}
+
+// formatByteTruncationBanner reports a byte-only truncation (no lines were dropped), so it never
+// emits the misleading "Truncated 0 lines" wording.
+func formatByteTruncationBanner(totalBytes int, blobSHA string) string {
+	if blobSHA != "" {
+		return fmt.Sprintf("[Truncated output (%d bytes); full output stored in cas:sha256:%s]", totalBytes, blobSHA)
+	}
+	return fmt.Sprintf("[Truncated output (%d bytes)]", totalBytes)
 }
 
 func decodeStrictArgs(raw json.RawMessage, dst any) error {

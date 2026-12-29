@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 8
+const CurrentSchemaVersion = 9
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -444,4 +444,113 @@ CREATE TABLE IF NOT EXISTS swarm_entries (
     created_at          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_swarm_entries_run_seq ON swarm_entries(run_id, seq);
+`
+
+// schemaV9FlowNodesCompositePKSQL creates the v9 staging tables used to rebuild flow_nodes
+// with PRIMARY KEY (run_id, id) so that distinct flow runs may reuse identical node IDs.
+// Every v8 flow_nodes column is preserved verbatim, and flow_edges_v9_new carries composite
+// foreign keys against flow_nodes_v9_new(run_id, id).
+const schemaV9FlowNodesCompositePKSQL = `
+CREATE TABLE flow_nodes_v9_new (
+    id                        TEXT NOT NULL,
+    run_id                    TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+    wave_index                INTEGER NOT NULL DEFAULT 1,
+    node_kind                 TEXT NOT NULL DEFAULT 'agent',
+    project_id                TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    repo_path                 TEXT,
+    worktree_path             TEXT,
+    lock_class                TEXT NOT NULL DEFAULT 'light',
+    resource_lock             TEXT,
+    title                     TEXT NOT NULL,
+    prompt_spec               TEXT NOT NULL DEFAULT '',
+    worker_session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    status                    TEXT NOT NULL,
+    resolution_state          TEXT NOT NULL DEFAULT 'unresolved',
+    consecutive_gate_failures INTEGER NOT NULL DEFAULT 0,
+    review_verdict_json       TEXT,
+    visual_manifest_sha256    TEXT REFERENCES attachments(sha256),
+    completed_order           INTEGER,
+    error_summary             TEXT,
+    updated_at                INTEGER NOT NULL,
+    engine_id                 TEXT NOT NULL DEFAULT '',
+    model_id                  TEXT NOT NULL DEFAULT '',
+    effort                    TEXT NOT NULL DEFAULT '',
+    fallback_engine_id        TEXT NOT NULL DEFAULT '',
+    fallback_model_id         TEXT NOT NULL DEFAULT '',
+    fallback_effort           TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, id)
+);
+
+CREATE TABLE flow_edges_v9_new (
+    run_id              TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+    from_node_id        TEXT NOT NULL,
+    to_node_id          TEXT NOT NULL,
+    PRIMARY KEY (run_id, from_node_id, to_node_id),
+    FOREIGN KEY (run_id, from_node_id) REFERENCES flow_nodes_v9_new(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (run_id, to_node_id) REFERENCES flow_nodes_v9_new(run_id, id) ON DELETE CASCADE
+);
+`
+
+// schemaV9FlowNodesCopySQL copies every v8 flow_nodes row into the v9 staging table. Legacy rows
+// whose run_id no longer resolves are dropped, and dangling nullable foreign keys (project_id,
+// worker_session_id, visual_manifest_sha256) are sanitized to NULL so the rebuild cannot fail on
+// pre-existing orphans, mirroring schemaV5KnowledgeProposalsSourcesSQL.
+const schemaV9FlowNodesCopySQL = `
+INSERT INTO flow_nodes_v9_new (
+    id, run_id, wave_index, node_kind, project_id, repo_path, worktree_path, lock_class,
+    resource_lock, title, prompt_spec, worker_session_id, status, resolution_state,
+    consecutive_gate_failures, review_verdict_json, visual_manifest_sha256, completed_order,
+    error_summary, updated_at, engine_id, model_id, effort, fallback_engine_id,
+    fallback_model_id, fallback_effort
+)
+SELECT
+    fn.id, fn.run_id, fn.wave_index, fn.node_kind,
+    CASE WHEN fn.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id = fn.project_id) THEN fn.project_id ELSE NULL END,
+    fn.repo_path, fn.worktree_path, fn.lock_class,
+    fn.resource_lock, fn.title, fn.prompt_spec,
+    CASE WHEN fn.worker_session_id IS NOT NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = fn.worker_session_id) THEN fn.worker_session_id ELSE NULL END,
+    fn.status, fn.resolution_state,
+    fn.consecutive_gate_failures, fn.review_verdict_json,
+    CASE WHEN fn.visual_manifest_sha256 IS NOT NULL AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = fn.visual_manifest_sha256) THEN fn.visual_manifest_sha256 ELSE NULL END,
+    fn.completed_order,
+    fn.error_summary, fn.updated_at, fn.engine_id, fn.model_id, fn.effort, fn.fallback_engine_id,
+    fn.fallback_model_id, fn.fallback_effort
+FROM flow_nodes fn
+WHERE EXISTS (SELECT 1 FROM flow_runs r WHERE r.id = fn.run_id);
+`
+
+// schemaV9FlowEdgesCopySQL copies flow_edges rows whose both endpoints resolve to a node
+// inside the same run, which is what the new composite foreign keys require.
+const schemaV9FlowEdgesCopySQL = `
+INSERT INTO flow_edges_v9_new (run_id, from_node_id, to_node_id)
+SELECT e.run_id, e.from_node_id, e.to_node_id
+FROM flow_edges e
+WHERE EXISTS (
+        SELECT 1 FROM flow_nodes_v9_new n
+        WHERE n.run_id = e.run_id AND n.id = e.from_node_id
+    )
+    AND EXISTS (
+        SELECT 1 FROM flow_nodes_v9_new n
+        WHERE n.run_id = e.run_id AND n.id = e.to_node_id
+    );
+`
+
+// schemaV9FlowNodeMetaStagingSQL creates the v9 staging table for flow_node_meta. It is only
+// executed when a legacy flow_node_meta table already exists, because flow_node_meta is created
+// lazily by flow.NewFlowEngine and must stay absent on FlowEngine-less databases.
+const schemaV9FlowNodeMetaStagingSQL = `
+CREATE TABLE flow_node_meta_v9_new (
+    run_id         TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+    node_id        TEXT NOT NULL,
+    backend        TEXT NOT NULL DEFAULT '',
+    argv_json      TEXT NOT NULL DEFAULT '',
+    env_json       TEXT NOT NULL DEFAULT '',
+    started_at     INTEGER NOT NULL DEFAULT 0,
+    finished_at    INTEGER NOT NULL DEFAULT 0,
+    exit_code      INTEGER,
+    output_excerpt TEXT NOT NULL DEFAULT '',
+    git_branch     TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (run_id, node_id),
+    FOREIGN KEY (run_id, node_id) REFERENCES flow_nodes_v9_new(run_id, id) ON DELETE CASCADE
+);
 `

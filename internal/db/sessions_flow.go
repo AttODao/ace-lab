@@ -328,6 +328,9 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) (retErr err
 }
 
 // DeleteFlowNode clears sessions.flow_node_id references transactionally before deleting nodeID.
+//
+// Deprecated: flow_nodes is keyed by (run_id, id), so a bare nodeID is ambiguous across runs.
+// Prefer DeleteFlowNodeForRun, which scopes both the session cleanup and the delete to one run.
 func (s *Store) DeleteFlowNode(ctx context.Context, nodeID string) (retErr error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -355,7 +358,57 @@ func (s *Store) DeleteFlowNode(ctx context.Context, nodeID string) (retErr error
 	return nil
 }
 
+// DeleteFlowNodeForRun clears sessions.flow_node_id references for runID before deleting the
+// (runID, nodeID) flow_nodes row. Sessions belonging to a different active_flow_run_id that
+// happen to reference the same logical node id are left untouched, and an unattached session
+// (active_flow_run_id IS NULL) is only cleared when no other run claims it as its worker session.
+func (s *Store) DeleteFlowNodeForRun(ctx context.Context, runID, nodeID string) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin DeleteFlowNodeForRun tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET flow_node_id = NULL
+		WHERE (flow_node_id = ?
+		       AND (active_flow_run_id = ?
+		            OR (active_flow_run_id IS NULL
+		                AND NOT EXISTS (
+		                    SELECT 1 FROM flow_nodes other
+		                    WHERE other.run_id != ? AND other.worker_session_id = sessions.id
+		                ))))
+		   OR id IN (
+			SELECT worker_session_id FROM flow_nodes
+			WHERE run_id = ? AND id = ? AND worker_session_id IS NOT NULL
+		   );`,
+		nodeID, runID, runID, runID, nodeID,
+	); err != nil {
+		return fmt.Errorf("db: clear sessions.flow_node_id for run %s node %s: %w", runID, nodeID, err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID)
+	if err != nil {
+		return fmt.Errorf("db: delete flow_node %s/%s: %w", runID, nodeID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: delete flow_node rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s/%s", ErrFlowNodeNotFound, runID, nodeID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit DeleteFlowNodeForRun tx: %w", err)
+	}
+	return nil
+}
+
 // DeleteFlowRun clears sessions.active_flow_run_id and sessions.flow_node_id references before deleting runID.
+// Only sessions tied to runID (by active_flow_run_id, by worker_session_id, or by an unattached
+// flow_node_id belonging to runID's nodes) are cleared, so other runs sharing the same logical
+// node ids keep their flow_node_id. An unattached session (active_flow_run_id IS NULL) that
+// another run still claims as its worker session is never cleared.
 func (s *Store) DeleteFlowRun(ctx context.Context, runID string) (retErr error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -367,8 +420,14 @@ func (s *Store) DeleteFlowRun(ctx context.Context, runID string) (retErr error) 
 		UPDATE sessions
 		SET active_flow_run_id = NULL, flow_node_id = NULL
 		WHERE active_flow_run_id = ?
-		   OR flow_node_id IN (SELECT id FROM flow_nodes WHERE run_id = ?);`,
-		runID, runID,
+		   OR (active_flow_run_id IS NULL
+		       AND flow_node_id IN (SELECT id FROM flow_nodes WHERE run_id = ?)
+		       AND NOT EXISTS (
+		           SELECT 1 FROM flow_nodes other
+		           WHERE other.run_id != ? AND other.worker_session_id = sessions.id
+		       ))
+		   OR id IN (SELECT worker_session_id FROM flow_nodes WHERE run_id = ? AND worker_session_id IS NOT NULL);`,
+		runID, runID, runID, runID,
 	); err != nil {
 		return fmt.Errorf("db: clear sessions flow refs: %w", err)
 	}
@@ -430,7 +489,10 @@ func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retention
 		  AND NOT EXISTS (
 			SELECT 1 FROM flow_nodes fn
 			JOIN flow_runs r ON r.id = fn.run_id
-			WHERE (fn.worker_session_id = sessions.id OR fn.id = sessions.flow_node_id)
+			WHERE (fn.worker_session_id = sessions.id
+			       OR (fn.id = sessions.flow_node_id
+			           AND (sessions.active_flow_run_id IS NULL
+			                OR fn.run_id = sessions.active_flow_run_id)))
 			  AND r.status IN ('queued', 'running')
 		  )
 		ORDER BY id ASC;`,
@@ -476,7 +538,10 @@ func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retention
 			  AND NOT EXISTS (
 				SELECT 1 FROM flow_nodes fn
 				JOIN flow_runs r ON r.id = fn.run_id
-				WHERE (fn.worker_session_id = sessions.id OR fn.id = sessions.flow_node_id)
+				WHERE (fn.worker_session_id = sessions.id
+				       OR (fn.id = sessions.flow_node_id
+				           AND (sessions.active_flow_run_id IS NULL
+				                OR fn.run_id = sessions.active_flow_run_id)))
 				  AND r.status IN ('queued', 'running')
 			  );`,
 			cand.ID, cutoff,

@@ -147,6 +147,7 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithPlanRecorder(mcpSrv.RecordPlan),
 		acp.WithKnowledgeDirs(bundle.Daemon.KnowledgeDir, bundle.Daemon.VendorSkillsDir),
 		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
+		acp.WithStopVerifyNudgeEnabled(bundle.Daemon.Learning.StopVerifyNudgeEnabled),
 		acp.WithManagerLimits(
 			bundle.Daemon.MaxWarmWorkers,
 			time.Duration(bundle.Daemon.IdleTTLSec)*time.Second,
@@ -501,7 +502,13 @@ func newDaemonFlowQuotaFn(bundle config.Bundle, qg quota.Guard) func(ctx context
 				st  quota.Status
 				err error
 			)
-			if bundle.Daemon.Quota.WaitOnExhaustion {
+			waitOnExhaust := bundle.Daemon.Quota.WaitOnExhaustion
+			if insp, ok := qg.(quota.BucketPolicyInspector); ok {
+				if pol, found := insp.InspectBucketPolicy(binding.Engine, binding.Model); found {
+					waitOnExhaust = pol.WaitOnExhaustion
+				}
+			}
+			if waitOnExhaust {
 				st, err = quota.WaitUntilAvailable(ctx, qg, binding.Engine, binding.Model, quota.WaitOptions{
 					WaitOnExhaustion: true,
 					PollInterval:     time.Duration(bundle.Daemon.Quota.WaitPollIntervalS) * time.Second,
@@ -1428,6 +1435,16 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		VendorSkillsDir: d.bundle.Daemon.VendorSkillsDir,
 		Mode:            "act",
 		PolicyContext:   pctx,
+		// Flow worker turns run nested acp_stdio subprocesses; depth 1 lets them claim
+		// the child-reserved permit slot instead of deadlocking behind full depth-0 slots.
+		SubprocessDepth: 1,
+		// Visibility marks the session as a Flow worker so MCP tool listing hides
+		// ace_swarm_* and PreToolUsePolicyLookup denies invoke_subagent.
+		Visibility: &mcp.ToolVisibilityContext{
+			Profile:      snap.prof,
+			IsFlowWorker: true,
+			Interactive:  false,
+		},
 	}
 }
 

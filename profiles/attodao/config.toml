@@ -82,13 +82,13 @@ desktop_command = "notify-send"
 [learning]
 adjudicator_engine = "agy-acp"
 adjudicator_model = "gemini-4-neon"
-adjudicator_effort = "xhigh"
+adjudicator_effort = "high"
 
 [swarm]
 max_workers_per_swarm = 6
 max_review_workers = 5
-default_timeout_s = 180
-anchor_timeout_s = 300
+default_timeout_s = 240
+anchor_timeout_s = 360
 default_max_tool_steps = 25
 default_max_cost_usd = 2.50
 retention_hours = 168
@@ -162,7 +162,7 @@ default_worker_count = 4
 max_workers = 5
 quorum = 2
 fallback_max_workers = 2
-timeout_s = 180
+timeout_s = 240
 max_cost_usd = 2.50
 
 [swarm.presets.review.anchor]

@@ -5821,8 +5821,8 @@ func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
 		store, _, clk := openTestStore(t)
 		ctx := context.Background()
 
-		if CurrentSchemaVersion != 8 {
-			t.Fatalf("CurrentSchemaVersion = %d, want 8", CurrentSchemaVersion)
+		if CurrentSchemaVersion != 9 {
+			t.Fatalf("CurrentSchemaVersion = %d, want 9", CurrentSchemaVersion)
 		}
 
 		var writerFK, readerFK, readerQO int
@@ -5843,8 +5843,8 @@ func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
 		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 			t.Fatalf("query schema_migrations: %v", err)
 		}
-		if maxVer != 8 || migCount != 8 {
-			t.Fatalf("schema_migrations = (max=%d, count=%d), want (8, 8)", maxVer, migCount)
+		if maxVer != 9 || migCount != 9 {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (9, 9)", maxVer, migCount)
 		}
 		var v8AppliedAt int64
 		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 8;`).Scan(&v8AppliedAt); err != nil {
@@ -5990,9 +5990,10 @@ func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
 			cerr := store.Close()
 			t.Fatalf("query schema_migrations after v8: %v", errors.Join(err, cerr))
 		}
-		if maxVer != 8 || migCount != 8 {
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
 			cerr := store.Close()
-			t.Fatalf("post-v8 schema_migrations = (max=%d, count=%d), want (8, 8) (close err=%v)", maxVer, migCount, cerr)
+			t.Fatalf("post-v8 schema_migrations = (max=%d, count=%d), want (%d, %d) (close err=%v)",
+				maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion, cerr)
 		}
 
 		var (
@@ -6437,4 +6438,1013 @@ func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
 		assertBlobPresent("bKeepSpill", bKeepSpill)
 		assertBlobPresent("bOrphanRecent", bOrphanRecent)
 	})
+}
+
+// v9Queryer is the shared subset of *sql.DB and *sql.Tx used by the v9 schema assertions.
+type v9Queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func v9TableDDL(t *testing.T, q v9Queryer, table string) string {
+	t.Helper()
+	var ddl sql.NullString
+	if err := q.QueryRowContext(context.Background(),
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?;`, table).Scan(&ddl); err != nil {
+		t.Fatalf("query sqlite_master DDL for %s: %v", table, err)
+	}
+	if !ddl.Valid {
+		t.Fatalf("sqlite_master has no table named %s", table)
+	}
+	return ddl.String
+}
+
+// v9UnquotedDDL strips identifier quoting so REFERENCES clauses can be compared verbatim,
+// because ALTER TABLE ... RENAME TO rewrites the reference as "flow_nodes"(run_id, id).
+func v9UnquotedDDL(ddl string) string {
+	return strings.ReplaceAll(ddl, `"`, "")
+}
+
+func v9PrimaryKeyColumns(t *testing.T, q v9Queryer, table string) []string {
+	t.Helper()
+	rows, err := q.QueryContext(context.Background(), fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		t.Fatalf("pragma table_info(%s): %v", table, err)
+	}
+	type pkCol struct {
+		ordinal int
+		name    string
+	}
+	var pkCols []pkCol
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if serr := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); serr != nil {
+			cerr := rows.Close()
+			t.Fatalf("scan pragma table_info(%s): %v (close err=%v)", table, serr, cerr)
+		}
+		if pk > 0 {
+			pkCols = append(pkCols, pkCol{ordinal: pk, name: name})
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		t.Fatalf("iterate pragma table_info(%s): %v (close err=%v)", table, rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close pragma table_info(%s): %v", table, cerr)
+	}
+	slices.SortFunc(pkCols, func(a, b pkCol) int { return a.ordinal - b.ordinal })
+	names := make([]string, 0, len(pkCols))
+	for _, col := range pkCols {
+		names = append(names, col.name)
+	}
+	return names
+}
+
+func v9ForeignKeyCheckRows(t *testing.T, q v9Queryer) int {
+	t.Helper()
+	rows, err := q.QueryContext(context.Background(), `PRAGMA foreign_key_check;`)
+	if err != nil {
+		t.Fatalf("pragma foreign_key_check: %v", err)
+	}
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		t.Fatalf("iterate pragma foreign_key_check: %v (close err=%v)", rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close pragma foreign_key_check: %v", cerr)
+	}
+	return count
+}
+
+func TestMigrationV9FlowNodesCompositePK(t *testing.T) {
+	v9FlowNodeColumns := []string{
+		"id", "run_id", "wave_index", "node_kind", "project_id", "repo_path", "worktree_path",
+		"lock_class", "resource_lock", "title", "prompt_spec", "worker_session_id", "status",
+		"resolution_state", "consecutive_gate_failures", "review_verdict_json",
+		"visual_manifest_sha256", "completed_order", "error_summary", "updated_at",
+		"engine_id", "model_id", "effort", "fallback_engine_id", "fallback_model_id",
+		"fallback_effort",
+	}
+	v9MetaColumns := []string{
+		"run_id", "node_id", "backend", "argv_json", "env_json", "started_at", "finished_at",
+		"exit_code", "output_excerpt", "git_branch",
+	}
+
+	t.Run("fresh_open_v9", func(t *testing.T) {
+		store, _, clk := openTestStore(t)
+		ctx := context.Background()
+
+		if CurrentSchemaVersion != 9 {
+			t.Fatalf("CurrentSchemaVersion = %d, want 9", CurrentSchemaVersion)
+		}
+
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			t.Fatalf("writer foreign_keys: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			t.Fatalf("reader foreign_keys: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			t.Fatalf("reader query_only: %v", err)
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			t.Fatalf("pragmas mismatch: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1", writerFK, readerFK, readerQO)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			t.Fatalf("query schema_migrations: %v", err)
+		}
+		if maxVer != 9 || migCount != 9 {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (9, 9)", maxVer, migCount)
+		}
+		var v9AppliedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 9;`).Scan(&v9AppliedAt); err != nil {
+			t.Fatalf("query v9 applied_at: %v", err)
+		}
+		if v9AppliedAt != clk.Now().Unix() {
+			t.Fatalf("v9 applied_at = %d, want %d", v9AppliedAt, clk.Now().Unix())
+		}
+
+		if got := v9PrimaryKeyColumns(t, store.Reader(), "flow_nodes"); !slices.Equal(got, []string{"run_id", "id"}) {
+			t.Fatalf("flow_nodes primary key = %v, want [run_id id]", got)
+		}
+		if got := v9PrimaryKeyColumns(t, store.Reader(), "flow_edges"); !slices.Equal(got, []string{"run_id", "from_node_id", "to_node_id"}) {
+			t.Fatalf("flow_edges primary key = %v, want [run_id from_node_id to_node_id]", got)
+		}
+		for _, col := range v9FlowNodeColumns {
+			if _, found, err := queryTableColumnInfo(ctx, store.Reader(), "flow_nodes", col); err != nil {
+				t.Fatalf("queryTableColumnInfo(flow_nodes.%s): %v", col, err)
+			} else if !found {
+				t.Fatalf("flow_nodes.%s missing after migration v9", col)
+			}
+		}
+
+		var idxCount int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_flow_nodes_run_status';`).Scan(&idxCount); err != nil {
+			t.Fatalf("check idx_flow_nodes_run_status: %v", err)
+		}
+		if idxCount != 1 {
+			t.Fatalf("idx_flow_nodes_run_status count = %d, want 1", idxCount)
+		}
+
+		for _, leftover := range []string{"flow_nodes_v9_new", "flow_edges_v9_new", "flow_node_meta_v9_new"} {
+			var c int
+			if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = ?;`, leftover).Scan(&c); err != nil {
+				t.Fatalf("check leftover %s: %v", leftover, err)
+			}
+			if c != 0 {
+				t.Fatalf("leftover staging object %s count = %d, want 0", leftover, c)
+			}
+		}
+
+		// db.Open must never create flow_node_meta; only flow.NewFlowEngine does.
+		var metaTables int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'flow_node_meta';`).Scan(&metaTables); err != nil {
+			t.Fatalf("check flow_node_meta absence: %v", err)
+		}
+		if metaTables != 0 {
+			t.Fatalf("flow_node_meta table count = %d, want 0 (db.Open must not create it)", metaTables)
+		}
+
+		// SQLite must have rewritten the staging table references to flow_nodes on RENAME TO.
+		edgesDDL := v9UnquotedDDL(v9TableDDL(t, store.Reader(), "flow_edges"))
+		if got := strings.Count(edgesDDL, "REFERENCES flow_nodes(run_id, id)"); got != 2 {
+			t.Fatalf("flow_edges DDL has %d composite REFERENCES flow_nodes(run_id, id) clauses, want 2:\n%s", got, edgesDDL)
+		}
+		if strings.Contains(edgesDDL, "flow_nodes_v9_new") {
+			t.Fatalf("flow_edges DDL still references staging table:\n%s", edgesDDL)
+		}
+		if strings.Contains(edgesDDL, "REFERENCES flow_nodes(id)") {
+			t.Fatalf("flow_edges DDL still has single-column REFERENCES flow_nodes(id):\n%s", edgesDDL)
+		}
+
+		if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+			t.Fatalf("PRAGMA foreign_key_check returned %d row(s), want 0", got)
+		}
+	})
+
+	t.Run("duplicate_node_ids_across_runs", func(t *testing.T) {
+		store, _, _ := openTestStore(t)
+		ctx := context.Background()
+
+		for _, runID := range []string{"runA", "runB"} {
+			if _, err := store.Writer().ExecContext(ctx,
+				`INSERT INTO flow_runs(id, title, status, created_at) VALUES (?, ?, 'running', 1700000000);`,
+				runID, "run "+runID); err != nil {
+				t.Fatalf("seed flow_runs %s: %v", runID, err)
+			}
+			for _, nodeID := range []string{"verify", "done"} {
+				if _, err := store.Writer().ExecContext(ctx, `
+					INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, status, resolution_state, consecutive_gate_failures, updated_at)
+					VALUES (?, ?, 1, 'agent', ?, 'pending', 'unresolved', 0, 1700000000);`,
+					nodeID, runID, nodeID); err != nil {
+					t.Fatalf("seed flow_nodes (%s, %s): %v", runID, nodeID, err)
+				}
+			}
+			if _, err := store.Writer().ExecContext(ctx,
+				`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES (?, 'verify', 'done');`, runID); err != nil {
+				t.Fatalf("seed flow_edges %s: %v", runID, err)
+			}
+		}
+
+		var nodeCount, edgeCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodeCount); err != nil {
+			t.Fatalf("count flow_nodes: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_edges;`).Scan(&edgeCount); err != nil {
+			t.Fatalf("count flow_edges: %v", err)
+		}
+		if nodeCount != 4 || edgeCount != 2 {
+			t.Fatalf("rows = (flow_nodes=%d, flow_edges=%d), want (4, 2)", nodeCount, edgeCount)
+		}
+
+		// The same node ID is shared by runA and runB, but repeating it inside one run must fail.
+		if _, err := store.Writer().ExecContext(ctx,
+			`INSERT INTO flow_nodes(id, run_id, title, status, updated_at) VALUES ('verify', 'runA', 'dup', 'pending', 1700000000);`); err == nil {
+			t.Fatal("expected SQLite to reject duplicate (run_id, id) = ('runA','verify')")
+		} else if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			t.Fatalf("duplicate (run_id, id) error = %v, want UNIQUE constraint failed", err)
+		}
+
+		// An edge may only reference nodes that live in the same run.
+		if _, err := store.Writer().ExecContext(ctx,
+			`INSERT INTO flow_nodes(id, run_id, title, status, updated_at) VALUES ('onlyA', 'runA', 'onlyA', 'pending', 1700000000);`); err != nil {
+			t.Fatalf("seed flow_nodes (runA, onlyA): %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES ('runB', 'onlyA', 'done');`); err == nil {
+			t.Fatal("expected composite FK to reject cross-run edge ('runB','onlyA','done')")
+		} else if !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+			t.Fatalf("cross-run edge error = %v, want FOREIGN KEY constraint failed", err)
+		}
+
+		if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+			t.Fatalf("PRAGMA foreign_key_check returned %d row(s), want 0", got)
+		}
+
+		// Deleting one run must cascade only through that run's nodes and edges.
+		if _, err := store.Writer().ExecContext(ctx, `DELETE FROM flow_runs WHERE id = 'runA';`); err != nil {
+			t.Fatalf("delete flow_runs runA: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodeCount); err != nil {
+			t.Fatalf("count flow_nodes after cascade: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_edges;`).Scan(&edgeCount); err != nil {
+			t.Fatalf("count flow_edges after cascade: %v", err)
+		}
+		if nodeCount != 2 || edgeCount != 1 {
+			t.Fatalf("post-cascade rows = (flow_nodes=%d, flow_edges=%d), want (2, 1)", nodeCount, edgeCount)
+		}
+		var runANodes int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE run_id = 'runA';`).Scan(&runANodes); err != nil {
+			t.Fatalf("count runA flow_nodes: %v", err)
+		}
+		if runANodes != 0 {
+			t.Fatalf("runA flow_nodes after cascade = %d, want 0", runANodes)
+		}
+		if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+			t.Fatalf("PRAGMA foreign_key_check after cascade returned %d row(s), want 0", got)
+		}
+	})
+
+	t.Run("upgrade_v8_to_v9_with_flow_node_meta", func(t *testing.T) {
+		ctx := context.Background()
+		tmp := isolateTestXDGEnv(t)
+		dbPath := filepath.Join(tmp, "legacy-v8.db")
+
+		rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+		if err != nil {
+			t.Fatalf("sql.Open v8 fixture: %v", err)
+		}
+		for _, ddl := range []string{
+			`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`,
+			schemaV1SQL,
+			schemaV3KnowledgeProposalsSQL,
+			schemaV4AppSettingsSQL,
+			schemaV5KnowledgeProposalsSourcesSQL,
+			schemaV6ProjectsDefaultLinksSQL,
+			schemaV7LearningLoopSQL,
+			`ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_by TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_at INTEGER;`,
+			`ALTER TABLE knowledge_proposals ADD COLUMN adjudication_json TEXT NOT NULL DEFAULT '{}';`,
+			schemaV8SwarmAndQuotaSQL,
+			`ALTER TABLE flow_nodes ADD COLUMN engine_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE flow_nodes ADD COLUMN model_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE flow_nodes ADD COLUMN effort TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE flow_nodes ADD COLUMN fallback_engine_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE flow_nodes ADD COLUMN fallback_model_id TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE flow_nodes ADD COLUMN fallback_effort TEXT NOT NULL DEFAULT '';`,
+			`INSERT INTO schema_migrations(version, applied_at) VALUES (1,1700000000),(2,1700000001),(3,1700000002),(4,1700000003),(5,1700000004),(6,1700000005),(7,1700000006),(8,1700000007);`,
+			`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at) VALUES ('p-v8', 'PV8', 'app', 'V8 Proj', '/tmp/v8', 'blue', 1700000000);`,
+			`INSERT INTO flow_runs(id, primary_project_id, title, status, created_at) VALUES ('run-v8-a', 'p-v8', 'V8 Run A', 'running', 1700000000);`,
+			`INSERT INTO flow_runs(id, primary_project_id, title, status, created_at) VALUES ('run-v8-b', 'p-v8', 'V8 Run B', 'running', 1700000001);`,
+			`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, resolution_state, consecutive_gate_failures, updated_at, engine_id, model_id, effort, fallback_engine_id, fallback_model_id, fallback_effort) VALUES ('node-a1', 'run-v8-a', 1, 'agent', 'p-v8', 'Node A1', 'done', 'unresolved', 0, 1700000010, 'eng-a', 'mod-a', 'high', 'eng-f', 'mod-f', 'low');`,
+			`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, resolution_state, consecutive_gate_failures, updated_at) VALUES ('node-a2', 'run-v8-a', 2, 'exec', 'p-v8', 'Node A2', 'pending', 'unresolved', 0, 1700000011);`,
+			`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, resolution_state, consecutive_gate_failures, updated_at) VALUES ('node-b1', 'run-v8-b', 1, 'agent', 'p-v8', 'Node B1', 'running', 'unresolved', 0, 1700000012);`,
+			`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, resolution_state, consecutive_gate_failures, updated_at) VALUES ('node-b2', 'run-v8-b', 2, 'select', 'p-v8', 'Node B2', 'pending', 'unresolved', 0, 1700000013);`,
+			`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES ('run-v8-a', 'node-a1', 'node-a2');`,
+			`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES ('run-v8-b', 'node-b1', 'node-b2');`,
+			`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES ('run-v8-b', 'node-a1', 'node-b2');`,
+			`CREATE TABLE flow_node_meta (run_id TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE, node_id TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE, backend TEXT NOT NULL DEFAULT '', PRIMARY KEY (run_id, node_id));`,
+			`INSERT INTO flow_node_meta(run_id, node_id, backend) VALUES ('run-v8-a', 'node-a1', 'local');`,
+			`INSERT INTO flow_node_meta(run_id, node_id, backend) VALUES ('run-v8-b', 'node-b1', 'offload');`,
+			`INSERT INTO flow_node_meta(run_id, node_id, backend) VALUES ('run-v8-b', 'node-a1', 'stale-cross-run');`,
+		} {
+			if _, execErr := rawDB.ExecContext(ctx, ddl); execErr != nil {
+				cerr := rawDB.Close()
+				t.Fatalf("seed v8 DDL failed: %v", errors.Join(execErr, cerr))
+			}
+		}
+
+		// Confirm the fixture really is a v8 DB: single-column node PK and single-column FKs.
+		var preMaxVer int
+		if err := rawDB.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&preMaxVer); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("query fixture MAX(version): %v", errors.Join(err, cerr))
+		}
+		if preMaxVer != 8 {
+			cerr := rawDB.Close()
+			t.Fatalf("v8 fixture MAX(version) = %d, want 8 (close err=%v)", preMaxVer, cerr)
+		}
+		if got := v9PrimaryKeyColumns(t, rawDB, "flow_nodes"); !slices.Equal(got, []string{"id"}) {
+			cerr := rawDB.Close()
+			t.Fatalf("v8 fixture flow_nodes primary key = %v, want [id] (close err=%v)", got, cerr)
+		}
+		legacyEdgesDDL := v9UnquotedDDL(v9TableDDL(t, rawDB, "flow_edges"))
+		if !strings.Contains(legacyEdgesDDL, "REFERENCES flow_nodes(id)") {
+			cerr := rawDB.Close()
+			t.Fatalf("v8 fixture flow_edges DDL lacks REFERENCES flow_nodes(id):\n%s (close err=%v)", legacyEdgesDDL, cerr)
+		}
+		legacyMetaDDL := v9TableDDL(t, rawDB, "flow_node_meta")
+		if !strings.Contains(legacyMetaDDL, "REFERENCES flow_nodes(id)") {
+			cerr := rawDB.Close()
+			t.Fatalf("v8 fixture flow_node_meta DDL lacks REFERENCES flow_nodes(id):\n%s (close err=%v)", legacyMetaDDL, cerr)
+		}
+		if got := v9ForeignKeyCheckRows(t, rawDB); got != 0 {
+			cerr := rawDB.Close()
+			t.Fatalf("v8 fixture PRAGMA foreign_key_check returned %d row(s), want 0 (close err=%v)", got, cerr)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+
+		blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+		if err != nil {
+			t.Fatalf("blobs.NewStore: %v", err)
+		}
+		clk := config.NewFakeClock(time.Unix(1700009000, 0))
+		store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+		if err != nil {
+			t.Fatalf("db.Open (v8 -> v9): %v", err)
+		}
+		closed := false
+		defer func() {
+			if closed {
+				return
+			}
+			if cerr := store.Close(); cerr != nil {
+				t.Errorf("store.Close: %v", cerr)
+			}
+		}()
+
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			t.Fatalf("writer foreign_keys after v9: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			t.Fatalf("reader foreign_keys after v9: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			t.Fatalf("reader query_only after v9: %v", err)
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			t.Fatalf("pragmas after v9 upgrade: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1", writerFK, readerFK, readerQO)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			t.Fatalf("query schema_migrations after v9: %v", err)
+		}
+		if maxVer != 9 || migCount != 9 {
+			t.Fatalf("post-upgrade schema_migrations = (max=%d, count=%d), want (9, 9)", maxVer, migCount)
+		}
+		var v9AppliedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 9;`).Scan(&v9AppliedAt); err != nil {
+			t.Fatalf("query v9 applied_at: %v", err)
+		}
+		if v9AppliedAt != clk.Now().Unix() {
+			t.Fatalf("v9 applied_at = %d, want %d", v9AppliedAt, clk.Now().Unix())
+		}
+
+		if got := v9PrimaryKeyColumns(t, store.Reader(), "flow_nodes"); !slices.Equal(got, []string{"run_id", "id"}) {
+			t.Fatalf("upgraded flow_nodes primary key = %v, want [run_id id]", got)
+		}
+		if got := v9PrimaryKeyColumns(t, store.Reader(), "flow_node_meta"); !slices.Equal(got, []string{"run_id", "node_id"}) {
+			t.Fatalf("upgraded flow_node_meta primary key = %v, want [run_id node_id]", got)
+		}
+		for _, col := range v9MetaColumns {
+			if _, found, err := queryTableColumnInfo(ctx, store.Reader(), "flow_node_meta", col); err != nil {
+				t.Fatalf("queryTableColumnInfo(flow_node_meta.%s): %v", col, err)
+			} else if !found {
+				t.Fatalf("flow_node_meta.%s missing after migration v9", col)
+			}
+		}
+
+		upgradedEdgesDDL := v9UnquotedDDL(v9TableDDL(t, store.Reader(), "flow_edges"))
+		if got := strings.Count(upgradedEdgesDDL, "REFERENCES flow_nodes(run_id, id)"); got != 2 {
+			t.Fatalf("upgraded flow_edges DDL has %d composite REFERENCES flow_nodes(run_id, id) clauses, want 2:\n%s", got, upgradedEdgesDDL)
+		}
+		if strings.Contains(upgradedEdgesDDL, "flow_nodes_v9_new") || strings.Contains(upgradedEdgesDDL, "REFERENCES flow_nodes(id)") {
+			t.Fatalf("upgraded flow_edges DDL is not fully rewritten:\n%s", upgradedEdgesDDL)
+		}
+		upgradedMetaDDL := v9UnquotedDDL(v9TableDDL(t, store.Reader(), "flow_node_meta"))
+		if got := strings.Count(upgradedMetaDDL, "REFERENCES flow_nodes(run_id, id)"); got != 1 {
+			t.Fatalf("upgraded flow_node_meta DDL has %d composite REFERENCES flow_nodes(run_id, id) clauses, want 1:\n%s", got, upgradedMetaDDL)
+		}
+		if strings.Contains(upgradedMetaDDL, "flow_nodes_v9_new") || strings.Contains(upgradedMetaDDL, "REFERENCES flow_nodes(id)") {
+			t.Fatalf("upgraded flow_node_meta DDL is not fully rewritten:\n%s", upgradedMetaDDL)
+		}
+
+		var idxCount int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_flow_nodes_run_status';`).Scan(&idxCount); err != nil {
+			t.Fatalf("check idx_flow_nodes_run_status after v9: %v", err)
+		}
+		if idxCount != 1 {
+			t.Fatalf("idx_flow_nodes_run_status count after v9 = %d, want 1", idxCount)
+		}
+		for _, leftover := range []string{"flow_nodes_v9_new", "flow_edges_v9_new", "flow_node_meta_v9_new"} {
+			var c int
+			if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE name = ?;`, leftover).Scan(&c); err != nil {
+				t.Fatalf("check leftover %s after v9: %v", leftover, err)
+			}
+			if c != 0 {
+				t.Fatalf("leftover staging object %s count after v9 = %d, want 0", leftover, c)
+			}
+		}
+		if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+			t.Fatalf("post-upgrade PRAGMA foreign_key_check returned %d row(s), want 0", got)
+		}
+
+		// Row preservation: the cross-run edge and the cross-run flow_node_meta row are the only
+		// rows dropped, because they cannot satisfy the new composite foreign keys.
+		var nodeCount, edgeCount, metaCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodeCount); err != nil {
+			t.Fatalf("count upgraded flow_nodes: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_edges;`).Scan(&edgeCount); err != nil {
+			t.Fatalf("count upgraded flow_edges: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_node_meta;`).Scan(&metaCount); err != nil {
+			t.Fatalf("count upgraded flow_node_meta: %v", err)
+		}
+		if nodeCount != 4 || edgeCount != 2 || metaCount != 2 {
+			t.Fatalf("upgraded rows = (flow_nodes=%d, flow_edges=%d, flow_node_meta=%d), want (4, 2, 2)", nodeCount, edgeCount, metaCount)
+		}
+
+		var (
+			waveIndex  int
+			nodeKind   string
+			projectID  sql.NullString
+			title      string
+			status     string
+			updatedAt  int64
+			engineID   string
+			modelID    string
+			effort     string
+			fbEngineID string
+			fbModelID  string
+			fbEffort   string
+		)
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT wave_index, node_kind, project_id, title, status, updated_at,
+			       engine_id, model_id, effort, fallback_engine_id, fallback_model_id, fallback_effort
+			FROM flow_nodes WHERE run_id = 'run-v8-a' AND id = 'node-a1';`).Scan(
+			&waveIndex, &nodeKind, &projectID, &title, &status, &updatedAt,
+			&engineID, &modelID, &effort, &fbEngineID, &fbModelID, &fbEffort); err != nil {
+			t.Fatalf("query migrated flow_nodes run-v8-a/node-a1: %v", err)
+		}
+		if waveIndex != 1 || nodeKind != "agent" || !projectID.Valid || projectID.String != "p-v8" ||
+			title != "Node A1" || status != "done" || updatedAt != 1700000010 ||
+			engineID != "eng-a" || modelID != "mod-a" || effort != "high" ||
+			fbEngineID != "eng-f" || fbModelID != "mod-f" || fbEffort != "low" {
+			t.Fatalf("migrated node-a1 mismatch: wave=%d kind=%q project=%+v title=%q status=%q updatedAt=%d engine=%q model=%q effort=%q fallback=(%q,%q,%q)",
+				waveIndex, nodeKind, projectID, title, status, updatedAt, engineID, modelID, effort, fbEngineID, fbModelID, fbEffort)
+		}
+
+		var crossRunEdges, staleMeta int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_edges WHERE run_id = 'run-v8-b' AND from_node_id = 'node-a1';`).Scan(&crossRunEdges); err != nil {
+			t.Fatalf("count cross-run flow_edges: %v", err)
+		}
+		if crossRunEdges != 0 {
+			t.Fatalf("cross-run flow_edges rows after v9 = %d, want 0", crossRunEdges)
+		}
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_node_meta WHERE backend = 'stale-cross-run';`).Scan(&staleMeta); err != nil {
+			t.Fatalf("count stale flow_node_meta rows: %v", err)
+		}
+		if staleMeta != 0 {
+			t.Fatalf("cross-run flow_node_meta rows after v9 = %d, want 0", staleMeta)
+		}
+
+		var (
+			backend       string
+			argvJSON      string
+			envJSON       string
+			startedAt     int64
+			finishedAt    int64
+			exitCode      sql.NullInt64
+			outputExcerpt string
+			gitBranch     string
+		)
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT backend, argv_json, env_json, started_at, finished_at, exit_code, output_excerpt, git_branch
+			FROM flow_node_meta WHERE run_id = 'run-v8-a' AND node_id = 'node-a1';`).Scan(
+			&backend, &argvJSON, &envJSON, &startedAt, &finishedAt, &exitCode, &outputExcerpt, &gitBranch); err != nil {
+			t.Fatalf("query migrated flow_node_meta run-v8-a/node-a1: %v", err)
+		}
+		if backend != "local" || argvJSON != "" || envJSON != "" || startedAt != 0 || finishedAt != 0 ||
+			exitCode.Valid || outputExcerpt != "" || gitBranch != "" {
+			t.Fatalf("migrated flow_node_meta defaults mismatch: backend=%q argv=%q env=%q startedAt=%d finishedAt=%d exitCode=%+v output=%q branch=%q",
+				backend, argvJSON, envJSON, startedAt, finishedAt, exitCode, outputExcerpt, gitBranch)
+		}
+
+		// A second run may now reuse node-a1 in both flow_nodes and flow_node_meta.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, status, resolution_state, consecutive_gate_failures, updated_at)
+			VALUES ('node-a1', 'run-v8-b', 3, 'agent', 'Node A1 in B', 'pending', 'unresolved', 0, 1700000020);`); err != nil {
+			t.Fatalf("insert duplicate node id node-a1 into run-v8-b: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_node_meta(run_id, node_id, backend, argv_json, env_json, started_at, finished_at, exit_code, output_excerpt, git_branch)
+			VALUES ('run-v8-b', 'node-a1', 'local', '["go","test"]', '{}', 1700000030, 1700000031, 0, 'ok', 'ace/v9');`); err != nil {
+			t.Fatalf("insert duplicate flow_node_meta row for run-v8-b/node-a1: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_node_meta(run_id, node_id, backend) VALUES ('run-v8-b', 'node-a1', 'dup');`); err == nil {
+			t.Fatal("expected SQLite to reject duplicate flow_node_meta (run_id, node_id) = ('run-v8-b','node-a1')")
+		} else if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			t.Fatalf("duplicate flow_node_meta error = %v, want UNIQUE constraint failed", err)
+		}
+
+		if _, err := store.Writer().ExecContext(ctx, `DELETE FROM flow_runs WHERE id = 'run-v8-a';`); err != nil {
+			t.Fatalf("delete flow_runs run-v8-a: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodeCount); err != nil {
+			t.Fatalf("count flow_nodes after cascade: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_edges;`).Scan(&edgeCount); err != nil {
+			t.Fatalf("count flow_edges after cascade: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_node_meta;`).Scan(&metaCount); err != nil {
+			t.Fatalf("count flow_node_meta after cascade: %v", err)
+		}
+		if nodeCount != 3 || edgeCount != 1 || metaCount != 2 {
+			t.Fatalf("post-cascade rows = (flow_nodes=%d, flow_edges=%d, flow_node_meta=%d), want (3, 1, 2)", nodeCount, edgeCount, metaCount)
+		}
+		if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+			t.Fatalf("post-cascade PRAGMA foreign_key_check returned %d row(s), want 0", got)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("close store before reopen: %v", err)
+		}
+		closed = true
+
+		// Reopening must be idempotent: v9 is recorded once and never re-applied.
+		reopened, err := Open(ctx, dbPath, blobStore, WithClock(config.NewFakeClock(time.Unix(1700009100, 0))))
+		if err != nil {
+			t.Fatalf("db.Open reopen after v9: %v", err)
+		}
+		defer func() {
+			if cerr := reopened.Close(); cerr != nil {
+				t.Errorf("reopened.Close: %v", cerr)
+			}
+		}()
+
+		var reopenMaxVer, reopenMigCount, reopenV9Count int
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&reopenMaxVer, &reopenMigCount); err != nil {
+			t.Fatalf("query schema_migrations after reopen: %v", err)
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 9;`).Scan(&reopenV9Count); err != nil {
+			t.Fatalf("count v9 marker after reopen: %v", err)
+		}
+		if reopenMaxVer != 9 || reopenMigCount != 9 || reopenV9Count != 1 {
+			t.Fatalf("reopen schema_migrations = (max=%d, count=%d, v9=%d), want (9, 9, 1)", reopenMaxVer, reopenMigCount, reopenV9Count)
+		}
+		var reopenedV9AppliedAt int64
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 9;`).Scan(&reopenedV9AppliedAt); err != nil {
+			t.Fatalf("query v9 applied_at after reopen: %v", err)
+		}
+		if reopenedV9AppliedAt != clk.Now().Unix() {
+			t.Fatalf("v9 applied_at after reopen = %d, want %d (migration must not re-run)", reopenedV9AppliedAt, clk.Now().Unix())
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodeCount); err != nil {
+			t.Fatalf("count flow_nodes after reopen: %v", err)
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_edges;`).Scan(&edgeCount); err != nil {
+			t.Fatalf("count flow_edges after reopen: %v", err)
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_node_meta;`).Scan(&metaCount); err != nil {
+			t.Fatalf("count flow_node_meta after reopen: %v", err)
+		}
+		if nodeCount != 3 || edgeCount != 1 || metaCount != 2 {
+			t.Fatalf("post-reopen rows = (flow_nodes=%d, flow_edges=%d, flow_node_meta=%d), want (3, 1, 2)", nodeCount, edgeCount, metaCount)
+		}
+		if got := v9PrimaryKeyColumns(t, reopened.Reader(), "flow_nodes"); !slices.Equal(got, []string{"run_id", "id"}) {
+			t.Fatalf("post-reopen flow_nodes primary key = %v, want [run_id id]", got)
+		}
+		if got := v9PrimaryKeyColumns(t, reopened.Reader(), "flow_node_meta"); !slices.Equal(got, []string{"run_id", "node_id"}) {
+			t.Fatalf("post-reopen flow_node_meta primary key = %v, want [run_id node_id]", got)
+		}
+		reopenedMetaDDL := v9UnquotedDDL(v9TableDDL(t, reopened.Reader(), "flow_node_meta"))
+		if !strings.Contains(reopenedMetaDDL, "REFERENCES flow_nodes(run_id, id)") {
+			t.Fatalf("post-reopen flow_node_meta DDL lacks composite reference:\n%s", reopenedMetaDDL)
+		}
+		var reopenedOutput string
+		if err := reopened.Reader().QueryRowContext(ctx, `
+			SELECT output_excerpt FROM flow_node_meta WHERE run_id = 'run-v8-b' AND node_id = 'node-a1';`).Scan(&reopenedOutput); err != nil {
+			t.Fatalf("query flow_node_meta after reopen: %v", err)
+		}
+		if reopenedOutput != "ok" {
+			t.Fatalf("flow_node_meta.output_excerpt after reopen = %q, want \"ok\"", reopenedOutput)
+		}
+		if got := v9ForeignKeyCheckRows(t, reopened.Reader()); got != 0 {
+			t.Fatalf("post-reopen PRAGMA foreign_key_check returned %d row(s), want 0", got)
+		}
+	})
+}
+
+// TestPurgeExpiredFlowSessionsReusedNodeIDFromOlderRun proves that an active run reusing the
+// logical node id "impl" no longer blocks purging an expired session owned by an older completed
+// run whose node also used "impl".
+func TestPurgeExpiredFlowSessionsReusedNodeIDFromOlderRun(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p1", "P1")
+
+	baseUnix := clk.Now().Unix()
+	nowUnix := baseUnix + FlowSessionRetentionSec
+	expiredTS := nowUnix - FlowSessionRetentionSec - 100
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, title, current_wave, total_waves, status, created_at, finished_at)
+		VALUES ('run-old', 'p1', 'Old Run', 1, 1, 'completed', ?, ?),
+		       ('run-new', 'p1', 'New Run', 1, 1, 'running', ?, NULL);`,
+		baseUnix, baseUnix, baseUnix,
+	); err != nil {
+		t.Fatalf("seed flow_runs: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, updated_at)
+		VALUES ('impl', 'run-old', 1, 'agent', 'p1', 'Old impl', 'done', ?),
+		       ('impl', 'run-new', 1, 'agent', 'p1', 'New impl', 'running', ?);`,
+		baseUnix, baseUnix,
+	); err != nil {
+		t.Fatalf("seed reused-id flow_nodes: %v", err)
+	}
+
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID: "s-old", PrimaryProjectID: strPtr("p1"), ActiveFlowRunID: strPtr("run-old"),
+		FlowNodeID: strPtr("impl"), Title: "s-old", Source: "flow",
+		WorktreePath: "/tmp/wt-s-old", EngineID: "eng", ModelID: "mod",
+		BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: expiredTS,
+	}); err != nil {
+		t.Fatalf("InsertSession s-old: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json)
+		VALUES ('ev-s-old', 'session:s-old', 1, 's-old', '{}');`); err != nil {
+		t.Fatalf("seed outbox s-old: %v", err)
+	}
+
+	purged, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, FlowSessionRetentionSec)
+	if err != nil {
+		t.Fatalf("PurgeExpiredFlowSessions: %v", err)
+	}
+	if len(purged) != 1 || purged[0].ID != "s-old" {
+		t.Fatalf("purged = %+v, want exactly [s-old]", purged)
+	}
+
+	var surviving int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = 's-old';`).Scan(&surviving); err != nil {
+		t.Fatalf("count s-old: %v", err)
+	}
+	if surviving != 0 {
+		t.Fatalf("s-old rows after purge = %d, want 0", surviving)
+	}
+	var resolvedAt sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = 'session:s-old';`).Scan(&resolvedAt); err != nil {
+		t.Fatalf("query outbox session:s-old: %v", err)
+	}
+	if !resolvedAt.Valid || resolvedAt.Int64 != nowUnix {
+		t.Fatalf("outbox(s-old).resolved_at = %+v, want %d", resolvedAt, nowUnix)
+	}
+
+	// The active run's reused-id node must survive the purge untouched.
+	var activeNodes int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM flow_nodes WHERE run_id = 'run-new' AND id = 'impl' AND status = 'running';`).Scan(&activeNodes); err != nil {
+		t.Fatalf("count run-new impl node: %v", err)
+	}
+	if activeNodes != 1 {
+		t.Fatalf("run-new/impl nodes after purge = %d, want 1", activeNodes)
+	}
+	var oldNodes int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM flow_nodes WHERE run_id = 'run-old' AND id = 'impl';`).Scan(&oldNodes); err != nil {
+		t.Fatalf("count run-old impl node: %v", err)
+	}
+	if oldNodes != 1 {
+		t.Fatalf("run-old/impl nodes after purge = %d, want 1", oldNodes)
+	}
+}
+
+// TestDeleteFlowRunAndNodeForRunPreserveOtherRunWorkerSession proves DeleteFlowRun and
+// DeleteFlowNodeForRun never clear flow_node_id on an unattached session
+// (active_flow_run_id IS NULL) that another run still claims as its worker session, while the
+// owning run still clears it.
+func TestDeleteFlowRunAndNodeForRunPreserveOtherRunWorkerSession(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p1", "P1")
+	now := clk.Now().Unix()
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, title, status, created_at)
+		VALUES ('run-a', 'p1', 'Run A', 'completed', ?),
+		       ('run-b', 'p1', 'Run B', 'running', ?),
+		       ('run-c', 'p1', 'Run C', 'completed', ?);`,
+		now, now, now,
+	); err != nil {
+		t.Fatalf("seed flow_runs: %v", err)
+	}
+	for _, rec := range []SessionRecord{
+		{ID: "s-shared", PrimaryProjectID: strPtr("p1"), FlowNodeID: strPtr("impl"), Title: "s-shared", Source: "flow", WorktreePath: "/tmp/wt-s-shared", EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: now},
+		{ID: "s-free", PrimaryProjectID: strPtr("p1"), FlowNodeID: strPtr("impl"), Title: "s-free", Source: "flow", WorktreePath: "/tmp/wt-s-free", EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: now},
+		{ID: "s-foreign", PrimaryProjectID: strPtr("p1"), ActiveFlowRunID: strPtr("run-b"), FlowNodeID: strPtr("impl"), Title: "s-foreign", Source: "flow", WorktreePath: "/tmp/wt-s-foreign", EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: now},
+	} {
+		if err := store.InsertSession(ctx, rec); err != nil {
+			t.Fatalf("InsertSession %s: %v", rec.ID, err)
+		}
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, worker_session_id, status, updated_at)
+		VALUES ('impl', 'run-a', 1, 'agent', 'p1', 'Run A impl', NULL, 'done', ?),
+		       ('impl', 'run-b', 1, 'agent', 'p1', 'Run B impl', 's-shared', 'running', ?),
+		       ('impl', 'run-c', 1, 'agent', 'p1', 'Run C impl', 's-foreign', 'done', ?);`,
+		now, now, now,
+	); err != nil {
+		t.Fatalf("seed flow_nodes: %v", err)
+	}
+
+	flowNodeID := func(sid string) sql.NullString {
+		t.Helper()
+		var v sql.NullString
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT flow_node_id FROM sessions WHERE id = ?;`, sid).Scan(&v); err != nil {
+			t.Fatalf("query sessions.flow_node_id for %s: %v", sid, err)
+		}
+		return v
+	}
+	activeRunID := func(sid string) sql.NullString {
+		t.Helper()
+		var v sql.NullString
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT active_flow_run_id FROM sessions WHERE id = ?;`, sid).Scan(&v); err != nil {
+			t.Fatalf("query sessions.active_flow_run_id for %s: %v", sid, err)
+		}
+		return v
+	}
+	flowNodeCount := func(runID string) int {
+		t.Helper()
+		var c int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_nodes WHERE run_id = ?;`, runID).Scan(&c); err != nil {
+			t.Fatalf("count flow_nodes for %s: %v", runID, err)
+		}
+		return c
+	}
+
+	// 1. DeleteFlowRun(run-a): s-shared is still claimed by run-b's worker_session_id, so it keeps
+	// its flow_node_id; s-free is claimed by nobody and is cleared.
+	if err := store.DeleteFlowRun(ctx, "run-a"); err != nil {
+		t.Fatalf("DeleteFlowRun run-a: %v", err)
+	}
+	if got := flowNodeCount("run-a"); got != 0 {
+		t.Fatalf("run-a flow_nodes after DeleteFlowRun = %d, want 0", got)
+	}
+	if got := flowNodeID("s-shared"); !got.Valid || got.String != "impl" {
+		t.Fatalf("s-shared.flow_node_id after DeleteFlowRun(run-a) = %+v, want impl", got)
+	}
+	if got := activeRunID("s-shared"); got.Valid {
+		t.Fatalf("s-shared.active_flow_run_id after DeleteFlowRun(run-a) = %q, want NULL", got.String)
+	}
+	if got := flowNodeID("s-free"); got.Valid {
+		t.Fatalf("s-free.flow_node_id after DeleteFlowRun(run-a) = %q, want NULL", got.String)
+	}
+	if got := flowNodeID("s-foreign"); !got.Valid || got.String != "impl" {
+		t.Fatalf("s-foreign.flow_node_id after DeleteFlowRun(run-a) = %+v, want impl", got)
+	}
+
+	// 2. DeleteFlowNodeForRun(run-c, impl): s-shared is untouched, s-foreign is cleared because it
+	// is run-c's node worker_session_id (active_flow_run_id stays run-b).
+	if err := store.DeleteFlowNodeForRun(ctx, "run-c", "impl"); err != nil {
+		t.Fatalf("DeleteFlowNodeForRun run-c/impl: %v", err)
+	}
+	if got := flowNodeCount("run-c"); got != 0 {
+		t.Fatalf("run-c flow_nodes after DeleteFlowNodeForRun = %d, want 0", got)
+	}
+	if got := flowNodeID("s-shared"); !got.Valid || got.String != "impl" {
+		t.Fatalf("s-shared.flow_node_id after DeleteFlowNodeForRun(run-c, impl) = %+v, want impl", got)
+	}
+	if got := flowNodeID("s-foreign"); got.Valid {
+		t.Fatalf("s-foreign.flow_node_id after DeleteFlowNodeForRun(run-c, impl) = %q, want NULL", got.String)
+	}
+	if got := activeRunID("s-foreign"); !got.Valid || got.String != "run-b" {
+		t.Fatalf("s-foreign.active_flow_run_id after DeleteFlowNodeForRun(run-c, impl) = %+v, want run-b", got)
+	}
+
+	// 3. Positive control: deleting the owning run's node clears s-shared.flow_node_id.
+	if err := store.DeleteFlowNodeForRun(ctx, "run-b", "impl"); err != nil {
+		t.Fatalf("DeleteFlowNodeForRun run-b/impl: %v", err)
+	}
+	if got := flowNodeCount("run-b"); got != 0 {
+		t.Fatalf("run-b flow_nodes after DeleteFlowNodeForRun = %d, want 0", got)
+	}
+	if got := flowNodeID("s-shared"); got.Valid {
+		t.Fatalf("s-shared.flow_node_id after DeleteFlowNodeForRun(run-b, impl) = %q, want NULL", got.String)
+	}
+}
+
+// TestMigrationV9SanitizesLegacyFlowNodeOrphans proves the v9 flow_nodes rebuild sanitizes
+// pre-existing dangling nullable foreign keys (project_id / worker_session_id /
+// visual_manifest_sha256) to NULL and drops rows whose run_id no longer resolves, instead of
+// failing db.Open.
+func TestMigrationV9SanitizesLegacyFlowNodeOrphans(t *testing.T) {
+	ctx := context.Background()
+	tmp := isolateTestXDGEnv(t)
+	dbPath := filepath.Join(tmp, "legacy-v8-orphans.db")
+
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v8 fixture: %v", err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`,
+		schemaV1SQL,
+		schemaV3KnowledgeProposalsSQL,
+		schemaV4AppSettingsSQL,
+		schemaV5KnowledgeProposalsSourcesSQL,
+		schemaV6ProjectsDefaultLinksSQL,
+		schemaV7LearningLoopSQL,
+		`ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_by TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_at INTEGER;`,
+		`ALTER TABLE knowledge_proposals ADD COLUMN adjudication_json TEXT NOT NULL DEFAULT '{}';`,
+		schemaV8SwarmAndQuotaSQL,
+		`ALTER TABLE flow_nodes ADD COLUMN engine_id TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE flow_nodes ADD COLUMN model_id TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE flow_nodes ADD COLUMN effort TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE flow_nodes ADD COLUMN fallback_engine_id TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE flow_nodes ADD COLUMN fallback_model_id TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE flow_nodes ADD COLUMN fallback_effort TEXT NOT NULL DEFAULT '';`,
+		`INSERT INTO schema_migrations(version, applied_at) VALUES (1,1700000000),(2,1700000001),(3,1700000002),(4,1700000003),(5,1700000004),(6,1700000005),(7,1700000006),(8,1700000007);`,
+		`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at) VALUES ('p-v8', 'PV8', 'app', 'V8 Proj', '/tmp/v8', 'blue', 1700000000);`,
+		`INSERT INTO sessions(id, primary_project_id, title, source, worktree_path, engine_id, model_id, behavior_profile_id, updated_at) VALUES ('s-v8', 'p-v8', 'V8 Session', 'flow', '/tmp/wt-v8', 'eng', 'mod', 'prof', 1700000000);`,
+		`INSERT INTO attachments(sha256, mime_type, byte_size, storage_rel_path, created_at) VALUES ('att-v8', 'application/json', 12, 'blobs/att-v8', 1700000000);`,
+		`INSERT INTO flow_runs(id, primary_project_id, title, status, created_at) VALUES ('run-v8-a', 'p-v8', 'V8 Run A', 'completed', 1700000000);`,
+		`INSERT INTO flow_runs(id, primary_project_id, title, status, created_at) VALUES ('run-v8-c', 'p-v8', 'V8 Run C', 'completed', 1700000002);`,
+		`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, prompt_spec, worker_session_id, status, resolution_state, consecutive_gate_failures, visual_manifest_sha256, updated_at, engine_id, model_id, effort, fallback_engine_id, fallback_model_id, fallback_effort) VALUES ('node-ok', 'run-v8-a', 1, 'agent', 'p-v8', 'Node OK', 'spec-ok', 's-v8', 'done', 'unresolved', 0, 'att-v8', 1700000010, 'eng-a', 'mod-a', 'high', 'eng-f', 'mod-f', 'low');`,
+	} {
+		if _, execErr := rawDB.ExecContext(ctx, ddl); execErr != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("seed v8 DDL failed: %v", errors.Join(execErr, cerr))
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// Dangling FKs can only be seeded with foreign_keys=0, mirroring the v5 orphan fixture.
+	orphanDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=foreign_keys(0)"))
+	if err != nil {
+		t.Fatalf("sql.Open orphan seed conn: %v", err)
+	}
+	for _, dml := range []string{
+		`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, prompt_spec, worker_session_id, status, resolution_state, consecutive_gate_failures, visual_manifest_sha256, updated_at) VALUES ('node-orphan', 'run-v8-c', 1, 'agent', 'deleted-proj', 'Orphan Node', 'spec-orphan', 'deleted-sess', 'done', 'unresolved', 0, 'deadbeef-sha', 1700000020);`,
+		`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, updated_at) VALUES ('node-no-run', 'deleted-run', 1, 'agent', 'p-v8', 'Node Without Run', 'pending', 1700000030);`,
+	} {
+		if _, execErr := orphanDB.ExecContext(ctx, dml); execErr != nil {
+			cerr := orphanDB.Close()
+			t.Fatalf("seed orphaned v8 flow_nodes row: %v", errors.Join(execErr, cerr))
+		}
+	}
+	if err := orphanDB.Close(); err != nil {
+		t.Fatalf("close orphanDB: %v", err)
+	}
+
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700009500, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open (v8 -> v9) with legacy orphans: %v", err)
+	}
+	closed := false
+	defer func() {
+		if closed {
+			return
+		}
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store.Close: %v", cerr)
+		}
+	}()
+
+	if got := v9PrimaryKeyColumns(t, store.Reader(), "flow_nodes"); !slices.Equal(got, []string{"run_id", "id"}) {
+		t.Fatalf("upgraded flow_nodes primary key = %v, want [run_id id]", got)
+	}
+	if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+		t.Fatalf("post-upgrade PRAGMA foreign_key_check returned %d row(s), want 0", got)
+	}
+
+	// The dangling-run_id row is dropped; the two resolvable rows survive.
+	var nodeCount, noRunCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodeCount); err != nil {
+		t.Fatalf("count upgraded flow_nodes: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM flow_nodes WHERE id = 'node-no-run';`).Scan(&noRunCount); err != nil {
+		t.Fatalf("count node-no-run: %v", err)
+	}
+	if nodeCount != 2 || noRunCount != 0 {
+		t.Fatalf("upgraded flow_nodes = %d rows with %d node-no-run rows, want 2 and 0", nodeCount, noRunCount)
+	}
+
+	// Valid nullable FKs are preserved verbatim.
+	var (
+		okProject, okWorker, okManifest sql.NullString
+		okTitle, okPrompt               string
+		okUpdatedAt                     int64
+		okEngine, okModel, okEffort     string
+	)
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT project_id, worker_session_id, visual_manifest_sha256, title, prompt_spec, updated_at,
+		       engine_id, model_id, effort
+		FROM flow_nodes WHERE run_id = 'run-v8-a' AND id = 'node-ok';`).Scan(
+		&okProject, &okWorker, &okManifest, &okTitle, &okPrompt, &okUpdatedAt,
+		&okEngine, &okModel, &okEffort); err != nil {
+		t.Fatalf("query migrated node-ok: %v", err)
+	}
+	if !okProject.Valid || okProject.String != "p-v8" ||
+		!okWorker.Valid || okWorker.String != "s-v8" ||
+		!okManifest.Valid || okManifest.String != "att-v8" ||
+		okTitle != "Node OK" || okPrompt != "spec-ok" || okUpdatedAt != 1700000010 ||
+		okEngine != "eng-a" || okModel != "mod-a" || okEffort != "high" {
+		t.Fatalf("migrated node-ok mismatch: project=%+v worker=%+v manifest=%+v title=%q prompt=%q updatedAt=%d engine=%q model=%q effort=%q",
+			okProject, okWorker, okManifest, okTitle, okPrompt, okUpdatedAt, okEngine, okModel, okEffort)
+	}
+
+	// Dangling nullable FKs are sanitized to NULL while every other column survives.
+	var (
+		orphProject, orphWorker, orphManifest sql.NullString
+		orphTitle, orphPrompt, orphStatus     string
+		orphUpdatedAt                         int64
+	)
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT project_id, worker_session_id, visual_manifest_sha256, title, prompt_spec, status, updated_at
+		FROM flow_nodes WHERE run_id = 'run-v8-c' AND id = 'node-orphan';`).Scan(
+		&orphProject, &orphWorker, &orphManifest, &orphTitle, &orphPrompt, &orphStatus,
+		&orphUpdatedAt); err != nil {
+		t.Fatalf("query migrated node-orphan: %v", err)
+	}
+	if orphProject.Valid || orphWorker.Valid || orphManifest.Valid {
+		t.Fatalf("orphaned FKs not sanitized: project=%+v worker=%+v manifest=%+v, want all NULL",
+			orphProject, orphWorker, orphManifest)
+	}
+	if orphTitle != "Orphan Node" || orphPrompt != "spec-orphan" || orphStatus != "done" || orphUpdatedAt != 1700000020 {
+		t.Fatalf("node-orphan non-FK columns mismatch: title=%q prompt=%q status=%q updatedAt=%d",
+			orphTitle, orphPrompt, orphStatus, orphUpdatedAt)
+	}
 }

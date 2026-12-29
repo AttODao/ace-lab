@@ -284,7 +284,11 @@ func (m *WorkerManager) buildCanonicalMCPServers(cfg SessionConfig) []MCPServerS
 		return nil
 	}
 	servers := make([]MCPServerSpec, 0, 1+len(cfg.ExtraMCPServers))
-	servers = append(servers, BuildBuiltinMCPServer(cfg.ACECommand, cfg.SessionID, cfg.IPCSock, cfg.IPCToken, cfg.SteerDir))
+	serverName := DefaultMCPServerName
+	if cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker {
+		serverName = SwarmMCPServerName
+	}
+	servers = append(servers, BuildBuiltinMCPServerNamed(serverName, cfg.ACECommand, cfg.SessionID, cfg.IPCSock, cfg.IPCToken, cfg.SteerDir))
 	servers = append(servers, cfg.ExtraMCPServers...)
 	return CanonicalizeMCPServers(servers)
 }

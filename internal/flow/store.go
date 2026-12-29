@@ -113,10 +113,12 @@ func NewFlowEngine(store *db.Store, opts ...EngineOption) (*FlowEngine, error) {
 		return nil, errors.New("flow: nil db store")
 	}
 	// Preserve execution backend, argv, env, and node telemetry metadata across restarts without altering 0001_v5_core.sql tables.
+	// The foreign key mirrors the v9 schema (PRIMARY KEY (run_id, id) on flow_nodes) so that
+	// distinct runs may reuse identical node IDs without a foreign key mismatch.
 	if _, err := store.Writer().ExecContext(context.Background(), `
 		CREATE TABLE IF NOT EXISTS flow_node_meta (
 			run_id         TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
-			node_id        TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
+			node_id        TEXT NOT NULL,
 			backend        TEXT NOT NULL DEFAULT '',
 			argv_json      TEXT NOT NULL DEFAULT '',
 			env_json       TEXT NOT NULL DEFAULT '',
@@ -125,7 +127,8 @@ func NewFlowEngine(store *db.Store, opts ...EngineOption) (*FlowEngine, error) {
 			exit_code      INTEGER,
 			output_excerpt TEXT NOT NULL DEFAULT '',
 			git_branch     TEXT NOT NULL DEFAULT '',
-			PRIMARY KEY (run_id, node_id)
+			PRIMARY KEY (run_id, node_id),
+			FOREIGN KEY (run_id, node_id) REFERENCES flow_nodes(run_id, id) ON DELETE CASCADE
 		);`); err != nil {
 		return nil, fmt.Errorf("flow: ensure flow_node_meta table: %w", err)
 	}

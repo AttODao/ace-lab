@@ -300,6 +300,11 @@ var dbMigrations = []dbMigration{
 		name:    "0008_swarm_and_quota",
 		apply:   applyMigrationV8SwarmAndQuota,
 	},
+	{
+		version: 9,
+		name:    "0009_flow_nodes_composite_pk",
+		apply:   applyMigrationV9FlowNodesCompositePK,
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -522,6 +527,175 @@ func applyMigrationV8SwarmAndQuota(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// applyMigrationV9FlowNodesCompositePK rebuilds flow_nodes with PRIMARY KEY (run_id, id) so that
+// distinct flow runs may reuse identical node IDs, and rewrites flow_edges / flow_node_meta with
+// composite foreign keys against flow_nodes(run_id, id). PRAGMA foreign_keys stays ON for the whole
+// migration (it is never toggled, and PRAGMA statements cannot change it inside a transaction), so
+// the rebuild stages new tables, copies rows, drops the legacy tables child-first, and renames the
+// staging tables into place. SQLite itself rewrites the flow_nodes_v9_new references inside the
+// flow_edges / flow_node_meta DDL to flow_nodes when the staging table is renamed.
+func applyMigrationV9FlowNodesCompositePK(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV9FlowNodesCompositePKSQL); err != nil {
+		return fmt.Errorf("db: create v9 flow_nodes/flow_edges staging tables: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, schemaV9FlowNodesCopySQL); err != nil {
+		return fmt.Errorf("db: copy flow_nodes rows into v9 staging table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, schemaV9FlowEdgesCopySQL); err != nil {
+		return fmt.Errorf("db: copy flow_edges rows into v9 staging table: %w", err)
+	}
+	hasMeta, err := hasTableTx(ctx, tx, "flow_node_meta")
+	if err != nil {
+		return err
+	}
+	if hasMeta {
+		if err := rebuildFlowNodeMetaV9Tx(ctx, tx); err != nil {
+			return err
+		}
+	}
+	// Legacy tables are dropped child-first (flow_node_meta was dropped by rebuildFlowNodeMetaV9Tx,
+	// then flow_edges, then flow_nodes) so ON DELETE CASCADE checks stay satisfied with
+	// foreign_keys = ON.
+	for _, stmt := range []string{
+		`DROP TABLE flow_edges;`,
+		`DROP TABLE flow_nodes;`,
+		`ALTER TABLE flow_nodes_v9_new RENAME TO flow_nodes;`,
+		`ALTER TABLE flow_edges_v9_new RENAME TO flow_edges;`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("db: apply v9 statement %q: %w", stmt, err)
+		}
+	}
+	if hasMeta {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE flow_node_meta_v9_new RENAME TO flow_node_meta;`); err != nil {
+			return fmt.Errorf("db: rename flow_node_meta_v9_new to flow_node_meta: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_flow_nodes_run_status ON flow_nodes(run_id, status);`); err != nil {
+		return fmt.Errorf("db: recreate idx_flow_nodes_run_status: %w", err)
+	}
+	checkedTables := []string{"flow_nodes", "flow_edges"}
+	if hasMeta {
+		checkedTables = append(checkedTables, "flow_node_meta")
+	}
+	violations, err := foreignKeyViolationsTx(ctx, tx, checkedTables...)
+	if err != nil {
+		return err
+	}
+	if len(violations) > 0 {
+		return fmt.Errorf("db: migration v9 left %d foreign key violation(s): %s",
+			len(violations), strings.Join(violations, "; "))
+	}
+	return nil
+}
+
+// rebuildFlowNodeMetaV9Tx rebuilds an existing flow_node_meta table with a composite foreign key
+// (run_id, node_id) -> flow_nodes_v9_new(run_id, id). Columns absent from the legacy table are
+// filled with their standard defaults. flow_node_meta is never created here when absent.
+func rebuildFlowNodeMetaV9Tx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV9FlowNodeMetaStagingSQL); err != nil {
+		return fmt.Errorf("db: create flow_node_meta_v9_new staging table: %w", err)
+	}
+	insertCols := make([]string, 0, len(flowNodeMetaV9Columns))
+	selectExprs := make([]string, 0, len(flowNodeMetaV9Columns))
+	for _, col := range flowNodeMetaV9Columns {
+		hasCol, err := hasTableColumnTx(ctx, tx, "flow_node_meta", col.name)
+		if err != nil {
+			return err
+		}
+		if hasCol {
+			insertCols = append(insertCols, col.name)
+			selectExprs = append(selectExprs, "m."+col.name)
+			continue
+		}
+		if col.defaultSQL == "" {
+			return fmt.Errorf("db: legacy flow_node_meta is missing required column %q", col.name)
+		}
+		insertCols = append(insertCols, col.name)
+		selectExprs = append(selectExprs, col.defaultSQL)
+	}
+	copySQL := fmt.Sprintf(`INSERT INTO flow_node_meta_v9_new (%s)
+SELECT %s
+FROM flow_node_meta m
+WHERE EXISTS (
+    SELECT 1 FROM flow_nodes_v9_new n
+    WHERE n.run_id = m.run_id AND n.id = m.node_id
+);`, strings.Join(insertCols, ", "), strings.Join(selectExprs, ", "))
+	if _, err := tx.ExecContext(ctx, copySQL); err != nil {
+		return fmt.Errorf("db: copy flow_node_meta rows into v9 staging table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE flow_node_meta;`); err != nil {
+		return fmt.Errorf("db: drop legacy flow_node_meta: %w", err)
+	}
+	return nil
+}
+
+// flowNodeMetaV9Columns lists every flow_node_meta column in canonical order together with the
+// literal default used when a legacy table lacks that column. run_id and node_id are mandatory.
+var flowNodeMetaV9Columns = []struct {
+	name       string
+	defaultSQL string
+}{
+	{name: "run_id"},
+	{name: "node_id"},
+	{name: "backend", defaultSQL: "''"},
+	{name: "argv_json", defaultSQL: "''"},
+	{name: "env_json", defaultSQL: "''"},
+	{name: "started_at", defaultSQL: "0"},
+	{name: "finished_at", defaultSQL: "0"},
+	{name: "exit_code", defaultSQL: "NULL"},
+	{name: "output_excerpt", defaultSQL: "''"},
+	{name: "git_branch", defaultSQL: "''"},
+}
+
+func hasTableTx(ctx context.Context, tx *sql.Tx, table string) (bool, error) {
+	var count int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?;`, table).Scan(&count); err != nil {
+		return false, fmt.Errorf("db: check sqlite_master for table %s: %w", table, err)
+	}
+	return count > 0, nil
+}
+
+// foreignKeyViolationsTx runs PRAGMA foreign_key_check on each of the given tables and renders
+// every violating row. Migration v9 scopes the check to the tables it rebuilt so an unrelated
+// pre-existing orphan row in another table cannot abort the upgrade, while every rebuilt table is
+// still verified strictly.
+func foreignKeyViolationsTx(ctx context.Context, tx *sql.Tx, tables ...string) ([]string, error) {
+	var violations []string
+	for _, table := range tables {
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`PRAGMA foreign_key_check("%s");`, table))
+		if err != nil {
+			return nil, fmt.Errorf("db: pragma foreign_key_check(%s): %w", table, err)
+		}
+		for rows.Next() {
+			var (
+				tableName string
+				rowid     any
+				parent    string
+				fkid      any
+			)
+			if serr := rows.Scan(&tableName, &rowid, &parent, &fkid); serr != nil {
+				if cerr := rows.Close(); cerr != nil {
+					return nil, errors.Join(fmt.Errorf("db: scan pragma foreign_key_check: %w", serr), cerr)
+				}
+				return nil, fmt.Errorf("db: scan pragma foreign_key_check: %w", serr)
+			}
+			violations = append(violations, fmt.Sprintf("%s(rowid=%v) references %s(fkid=%v)", tableName, rowid, parent, fkid))
+		}
+		if rerr := rows.Err(); rerr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				return nil, errors.Join(fmt.Errorf("db: iterate pragma foreign_key_check: %w", rerr), cerr)
+			}
+			return nil, fmt.Errorf("db: iterate pragma foreign_key_check: %w", rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			return nil, fmt.Errorf("db: close pragma foreign_key_check: %w", cerr)
+		}
+	}
+	return violations, nil
 }
 
 func applyMigrations(ctx context.Context, writer *sql.DB, nowUnix int64) (retErr error) {

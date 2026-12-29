@@ -17051,3 +17051,206 @@ const drainTimers = async () => {
 		t.Fatalf("Node SPA swarm R1 regression test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPAWarningFrameToast(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 1200, top: 0, bottom: 100, width: 1200, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const fetchCalls = [];
+const wsInstances = [];
+
+const sessionFixture = {
+  id: 's-warn', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Warning Frame Chat', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+  attention_state: 'idle', turn_count: 1, updated_at: 1000
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.handlers = {};
+      wsInstances.push(this);
+    }
+    addEventListener(ev, fn) {
+      this.handlers[ev] = this.handlers[ev] || [];
+      this.handlers[ev].push(fn);
+    }
+    emit(ev, payload) {
+      (this.handlers[ev] || []).forEach(fn => fn(payload));
+    }
+    close() {
+      this.readyState = 3;
+      this.emit('close', {});
+    }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    fetchCalls.push({ method, url });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300, status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj, text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionFixture] },
+        active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+  const toastEl = getEl('toast');
+  assert.strictEqual(typeof AceLab.connectWS, 'function', 'AceLab.connectWS exposed');
+  assert.strictEqual(typeof AceLab.showToast, 'function', 'AceLab.showToast exposed');
+
+  await AceLab.connectWS();
+  const ws = wsInstances[wsInstances.length - 1];
+  assert.strictEqual(AceLab.state.ws, ws, 'state.ws points at the socket created by connectWS');
+  const wsCountAfterConnect = wsInstances.length;
+
+  // 1. WS warning frame with summary shows an error toast carrying the summary verbatim.
+  const fetchesBeforeWarning = fetchCalls.length;
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', summary: 'quota low' }) });
+  assert(toastEl.innerHTML.startsWith('<span>quota low</span>'), 'warning frame renders summary in toast span, got: ' + toastEl.innerHTML);
+  assert.strictEqual(toastEl.classList.contains('err'), true, 'warning toast is flagged as error toast');
+  assert.strictEqual(toastEl.classList.contains('show'), true, 'warning toast is displayed');
+  assert.strictEqual(fetchCalls.length, fetchesBeforeWarning, 'warning frame triggers no extra fetch (no unhandled fallthrough)');
+  assert.strictEqual(wsInstances.length, wsCountAfterConnect, 'warning frame does not reconnect the socket');
+
+  // 2. message fallback is used when summary is absent, and summary wins when both are present.
+  toastEl.innerHTML = '';
+  toastEl.classList.remove('err', 'show');
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', message: 'fallback warning' }) });
+  assert(toastEl.innerHTML.startsWith('<span>fallback warning</span>'), 'warning frame falls back to frame.message, got: ' + toastEl.innerHTML);
+  assert.strictEqual(toastEl.classList.contains('err'), true, 'message-fallback warning toast is flagged as error toast');
+
+  toastEl.innerHTML = '';
+  toastEl.classList.remove('err', 'show');
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', summary: 'primary summary', message: 'secondary text' }) });
+  assert(toastEl.innerHTML.startsWith('<span>primary summary</span>'), 'warning frame prefers summary over message, got: ' + toastEl.innerHTML);
+  assert(!toastEl.innerHTML.includes('secondary text'), 'warning toast omits message when summary is present');
+
+  // 3. Empty warning frames neither crash nor emit a blank toast, and later frames still work.
+  toastEl.innerHTML = '';
+  toastEl.classList.remove('err', 'show');
+  const fetchesBeforeEmpty = fetchCalls.length;
+  ws.emit('message', { data: JSON.stringify({ type: 'warning' }) });
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', summary: '', message: '' }) });
+  assert.strictEqual(toastEl.innerHTML, '', 'empty warning frames do not render a blank toast');
+  assert.strictEqual(toastEl.classList.contains('show'), false, 'empty warning frames leave toast hidden');
+  assert.strictEqual(fetchCalls.length, fetchesBeforeEmpty, 'empty warning frames trigger no extra fetch');
+
+  ws.emit('message', { data: JSON.stringify({ type: 'warning', summary: 'after empty' }) });
+  assert(toastEl.innerHTML.startsWith('<span>after empty</span>'), 'socket handler still processes warnings after empty frames, got: ' + toastEl.innerHTML);
+  assert.strictEqual(AceLab.state.ws, ws, 'socket remains bound after empty warning frames');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "warning_frame_toast_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write warning_frame_toast_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA warning frame toast test failed: %v\n%s", cerr, string(out))
+	}
+}

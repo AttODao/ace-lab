@@ -305,6 +305,12 @@ type PreToolUsePolicy struct {
 	AllowedToolNames     map[string]bool
 	AllowedToolPrefixes  []string
 	AllowedMCPServers    map[string]bool
+	// DenySubagent blocks invoke_subagent inside Flow/Swarm worker sessions, where
+	// nested engine subagents bypass the parent orchestration and tool budget.
+	DenySubagent bool
+	// CheckToolStepBudget, when non-nil, is consulted for every would-be-allowed
+	// tool call so a worker can be stopped once its per-turn tool step budget is spent.
+	CheckToolStepBudget func(toolName string) (allowed bool, reason string)
 }
 
 // PreToolUseDecision is the JSON response emitted by pre-tool-use-hook.
@@ -409,6 +415,14 @@ func maybeNotifySkillRead(pol PreToolUsePolicy, obj map[string]json.RawMessage) 
 	}
 }
 
+// isBuiltInACEMCPServer reports whether serverName names one of the built-in
+// ACE MCP stdio servers ("ace" for regular/Flow sessions, the Swarm server name
+// for Swarm worker sessions).
+func isBuiltInACEMCPServer(serverName string) bool {
+	sn := strings.ToLower(strings.TrimSpace(serverName))
+	return sn == strings.ToLower(DefaultMCPServerName) || sn == strings.ToLower(SwarmMCPServerName)
+}
+
 func isAllowedMCPServer(serverName string, pol PreToolUsePolicy) bool {
 	sn := strings.ToLower(strings.TrimSpace(serverName))
 	if sn == "" {
@@ -446,6 +460,20 @@ func extractPreToolUseStringArg(obj map[string]json.RawMessage, keys ...string) 
 		}
 	}
 	return ""
+}
+
+// allowWithBudget routes every would-be-allowed tool call through the optional
+// per-session tool step budget before returning an allow decision.
+func allowWithBudget(pol PreToolUsePolicy, effectiveToolName string) PreToolUseDecision {
+	if pol.CheckToolStepBudget != nil {
+		if allowed, reason := pol.CheckToolStepBudget(effectiveToolName); !allowed {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   reason,
+			}
+		}
+	}
+	return PreToolUseDecision{Decision: "allow"}
 }
 
 // EvaluatePreToolUseRequestWithPolicy enforces a default-deny policy for native engine tools,
@@ -486,59 +514,92 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 				Reason:   "MCP server not allowlisted",
 			}
 		}
-		if serverName == strings.ToLower(DefaultMCPServerName) {
+		if isBuiltInACEMCPServer(serverName) {
+			allowed := false
 			if len(pol.AllowedToolNames) > 0 {
-				if pol.AllowedToolNames[toolName] {
-					if toolName == "ace_read" {
-						if inner, valid := extractNestedMCPArgs(obj); valid {
-							maybeNotifySkillRead(pol, inner)
-						}
-					}
-					return PreToolUseDecision{Decision: "allow"}
-				}
+				allowed = pol.AllowedToolNames[toolName]
+			} else {
+				allowed = strings.HasPrefix(toolName, "ace_") && len(toolName) > len("ace_")
+			}
+			if !allowed {
 				return PreToolUseDecision{
 					Decision: "deny",
 					Reason:   "MCP tool not allowlisted for built-in ace server.",
 				}
 			}
-			if strings.HasPrefix(toolName, "ace_") && len(toolName) > len("ace_") {
-				if toolName == "ace_read" {
-					if inner, valid := extractNestedMCPArgs(obj); valid {
-						maybeNotifySkillRead(pol, inner)
-					}
+			dec := allowWithBudget(pol, toolName)
+			// Skill-hit side effects must never fire for a call the step budget already denied.
+			if dec.Decision == "allow" && toolName == "ace_read" {
+				if inner, valid := extractNestedMCPArgs(obj); valid {
+					maybeNotifySkillRead(pol, inner)
 				}
-				return PreToolUseDecision{Decision: "allow"}
 			}
-			return PreToolUseDecision{
-				Decision: "deny",
-				Reason:   "MCP tool not allowlisted for built-in ace server.",
-			}
+			return dec
 		}
-		return PreToolUseDecision{Decision: "allow"}
+		return allowWithBudget(pol, toolName)
 	}
 
 	// Case B: Direct MCP tool name matching AllowedToolNames / ace_* / AllowedToolPrefixes.
+	// Namespaced MCP tool names ("mcp__<server>__<tool>") targeting a built-in ACE server are
+	// unwrapped and validated against AllowedMCPServers (failing closed) plus the ace_* allowlist,
+	// so a swarm-only server name can never be used from a normal session and vice versa.
+	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
+		if idx := strings.Index(rest, "__"); idx > 0 {
+			srv := rest[:idx]
+			inner := rest[idx+2:]
+			if isBuiltInACEMCPServer(srv) {
+				if !isAllowedMCPServer(srv, pol) {
+					return PreToolUseDecision{
+						Decision: "deny",
+						Reason:   "MCP server not allowlisted",
+					}
+				}
+				allowed := false
+				if len(pol.AllowedToolNames) > 0 {
+					allowed = pol.AllowedToolNames[inner]
+				} else {
+					allowed = strings.HasPrefix(inner, "ace_") && len(inner) > len("ace_")
+				}
+				if !allowed {
+					return PreToolUseDecision{
+						Decision: "deny",
+						Reason:   "MCP tool not allowlisted for built-in ace server.",
+					}
+				}
+				dec := allowWithBudget(pol, inner)
+				if dec.Decision == "allow" && inner == "ace_read" {
+					if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+						maybeNotifySkillRead(pol, obj)
+					}
+				}
+				return dec
+			}
+		}
+	}
 	if len(pol.AllowedToolNames) > 0 {
 		if name != "" && pol.AllowedToolNames[name] {
-			if name == "ace_read" {
+			dec := allowWithBudget(pol, name)
+			// Skill-hit side effects must never fire for a call the step budget already denied.
+			if dec.Decision == "allow" && name == "ace_read" {
 				if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
 					maybeNotifySkillRead(pol, obj)
 				}
 			}
-			return PreToolUseDecision{Decision: "allow"}
+			return dec
 		}
 	} else if strings.HasPrefix(name, "ace_") && len(name) > len("ace_") {
-		if name == "ace_read" {
+		dec := allowWithBudget(pol, name)
+		if dec.Decision == "allow" && name == "ace_read" {
 			if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
 				maybeNotifySkillRead(pol, obj)
 			}
 		}
-		return PreToolUseDecision{Decision: "allow"}
+		return dec
 	}
 	for _, pfx := range pol.AllowedToolPrefixes {
 		p := strings.ToLower(strings.TrimSpace(pfx))
 		if p != "" && strings.HasPrefix(name, p) && len(name) > len(p) {
-			return PreToolUseDecision{Decision: "allow"}
+			return allowWithBudget(pol, name)
 		}
 	}
 
@@ -584,7 +645,7 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 				Reason:   "MCP server not allowlisted",
 			}
 		}
-		return PreToolUseDecision{Decision: "allow"}
+		return allowWithBudget(pol, name)
 	}
 
 	// Case E: invoke_subagent blocks mutating types/workspaces in ask_plan or read_only mode.
@@ -593,6 +654,12 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 			return PreToolUseDecision{
 				Decision: "deny",
 				Reason:   "Native tools disabled; invoke_subagent denied.",
+			}
+		}
+		if pol.DenySubagent {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "invoke_subagent denied inside Flow/Swarm worker.",
 			}
 		}
 		if pol.Session.Mode == "ask_plan" || pol.Session.EditStrategyMode == "read_only" {
@@ -607,7 +674,7 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 				}
 			}
 		}
-		return PreToolUseDecision{Decision: "allow"}
+		return allowWithBudget(pol, name)
 	}
 
 	// Case F: Safe orchestration native tools (explicitly excluding swarm, schedule, run_workflow).
@@ -618,7 +685,7 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 				Reason:   "Native tools disabled; orchestration tool denied.",
 			}
 		}
-		return PreToolUseDecision{Decision: "allow"}
+		return allowWithBudget(pol, name)
 	}
 
 	// Case G: Safe read-only native tools.
@@ -630,11 +697,16 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 			}
 		}
 		if name == "read_file" || name == "view_file" {
-			if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
-				maybeNotifySkillRead(pol, obj)
+			dec := allowWithBudget(pol, name)
+			// Skill-hit side effects must never fire for a call the step budget already denied.
+			if dec.Decision == "allow" {
+				if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+					maybeNotifySkillRead(pol, obj)
+				}
 			}
+			return dec
 		}
-		return PreToolUseDecision{Decision: "allow"}
+		return allowWithBudget(pol, name)
 	}
 
 	return PreToolUseDecision{

@@ -1155,6 +1155,12 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 		model  string
 	}
 	type probeResult struct {
+		// blocked reports that the bucket cannot be used as-is (exhausted, soft-limited, or not allowed).
+		blocked bool
+		// waitable reports a blocked bucket whose policy opts into waiting on exhaustion recovery downstream.
+		waitable bool
+		// cause carries the underlying quota error used to aggregate dropped-bucket diagnostics.
+		cause         error
 		needsFallback bool
 		fbEngine      string
 		fbModel       string
@@ -1171,10 +1177,22 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			return pr, nil
 		}
 		st, err := e.quota.CheckBeforeTurn(ctx, eng, mod)
-		needsFB := errors.Is(err, quota.ErrSoftQuotaFallback) || errors.Is(err, quota.ErrQuotaExhausted) || !st.Allowed
-		pr := probeResult{}
-		if needsFB && hasInsp {
+		blocked := errors.Is(err, quota.ErrSoftQuotaFallback) || quota.IsWaitableExhaustion(err) || !st.Allowed
+		pr := probeResult{blocked: blocked}
+		if blocked {
+			pr.cause = err
+			if pr.cause == nil {
+				pr.cause = fmt.Errorf("%w: %s", quota.ErrQuotaExhausted, firstNonEmptyStr(st.Reason, "bucket not allowed"))
+			}
+		}
+		if blocked && hasInsp {
 			if pol, found := insp.InspectBucketPolicy(eng, mod); found {
+				if pol.WaitOnExhaustion && quota.IsWaitableExhaustion(err) {
+					// The bucket policy waits for exhaustion recovery downstream: keep the member.
+					pr.waitable = true
+					cache[k] = pr
+					return pr, nil
+				}
 				fbEng := strings.TrimSpace(pol.FallbackEngine)
 				fbMod := strings.TrimSpace(pol.FallbackModel)
 				if fbEng != "" && fbMod != "" {
@@ -1195,14 +1213,12 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 					if fbEff != "" && !config.IsValidEffortLevel(fbEff) {
 						return probeResult{}, fmt.Errorf("%w: quota fallback invalid effort %q", ErrSwarmInvalidSpec, fbEff)
 					}
-					pr = probeResult{
-						needsFallback: true,
-						fbEngine:      fbEng,
-						fbModel:       fbMod,
-						fbEffort:      fbEff,
-						fbProfileID:   fbProfID,
-						fbProfile:     fbProf,
-					}
+					pr.needsFallback = true
+					pr.fbEngine = fbEng
+					pr.fbModel = fbMod
+					pr.fbEffort = fbEff
+					pr.fbProfileID = fbProfID
+					pr.fbProfile = fbProf
 				}
 			}
 		}
@@ -1210,17 +1226,50 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 		return pr, nil
 	}
 
-	outLenses := make([]resolvedMemberPlan, 0, len(lenses))
-	reroutedCount := 0
-	for _, p := range lenses {
+	// Probe every lens before deciding the budget: the collapse cap is a budget for the whole
+	// swarm, so it can only be applied once we know whether any lens actually collapsed.
+	probes := make([]probeResult, len(lenses))
+	collapsed := false
+	for i, p := range lenses {
 		pr, err := probe(p.engineID, p.modelID)
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		if pr.needsFallback {
-			if reroutedCount >= fallbackMax {
-				continue
-			}
+		probes[i] = pr
+		if pr.needsFallback || (pr.blocked && !pr.waitable) {
+			collapsed = true
+		}
+	}
+
+	// totalCap is the hard ceiling on returned lenses: healthy lenses and rerouted fallback lenses
+	// share the same budget, so a quota collapse can never inflate len(outLenses) past fallbackMax.
+	totalCap := len(lenses)
+	if collapsed {
+		totalCap = min(len(lenses), fallbackMax)
+	}
+
+	outLenses := make([]resolvedMemberPlan, 0, totalCap)
+	reroutedCount := 0
+	var droppedCause error
+	// Pass 1: healthy and wait-on-exhaustion lenses keep their slot first, in original lens order.
+	for i, p := range lenses {
+		if len(outLenses) >= totalCap {
+			break
+		}
+		pr := probes[i]
+		if pr.needsFallback || (pr.blocked && !pr.waitable) {
+			continue
+		}
+		outLenses = append(outLenses, p)
+	}
+	// Pass 2: rerouted fallback lenses fill whatever budget is left, in original lens order.
+	for i, p := range lenses {
+		if len(outLenses) >= totalCap {
+			break
+		}
+		pr := probes[i]
+		switch {
+		case pr.needsFallback:
 			reroutedCount++
 			p.engineID = pr.fbEngine
 			p.engineSpec = e.engines.Engines[pr.fbEngine]
@@ -1231,6 +1280,14 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			p.profileID = pr.fbProfileID
 			p.profile = cloneProfile(pr.fbProfile)
 			p.rerouted = true
+		case pr.blocked && !pr.waitable:
+			// No fallback configured and the policy does not wait: never silently run an exhausted bucket.
+			if droppedCause == nil {
+				droppedCause = pr.cause
+			}
+			continue
+		default:
+			continue
 		}
 		outLenses = append(outLenses, p)
 	}
@@ -1240,7 +1297,8 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		if pr.needsFallback {
+		switch {
+		case pr.needsFallback:
 			reroutedCount++
 			cp := *anchor
 			cp.engineID = pr.fbEngine
@@ -1253,7 +1311,16 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			cp.profile = cloneProfile(pr.fbProfile)
 			cp.rerouted = true
 			anchor = &cp
+		case pr.blocked && !pr.waitable:
+			if droppedCause == nil {
+				droppedCause = pr.cause
+			}
+			anchor = nil
 		}
+	}
+
+	if len(outLenses) == 0 && anchor == nil && droppedCause != nil {
+		return nil, nil, 0, fmt.Errorf("%w: all swarm lenses blocked by quota: %w", quota.ErrQuotaExhausted, droppedCause)
 	}
 
 	return outLenses, anchor, reroutedCount, nil

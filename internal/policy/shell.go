@@ -1,10 +1,13 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 var (
@@ -682,6 +685,17 @@ func (b *Broker) checkShellArgPath(sessionCtx SessionContext, raw string, blockM
 		}
 		canon, logicalPaths, cerr := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, cand)
 		if cerr != nil {
+			// A component longer than NAME_MAX (for example a >255-byte jq filter or regex
+			// containing '/' that merely looks like a path token) cannot be stat'ed. Only
+			// tolerate it when shell file mutation is blocked (so every remaining argument is
+			// a read target, never a write target) and only after the security checks below
+			// have been applied to the normalized logical path.
+			if blockMutation && errors.Is(cerr, syscall.ENAMETOOLONG) {
+				if oerr := b.checkOverlongShellArgPath(sessionCtx, cand, blockMutation, cerr); oerr != nil {
+					return oerr
+				}
+				continue
+			}
 			// Only fail on explicit path-like strings or existing symlink loops.
 			if strings.ContainsRune(cand, '/') || strings.HasPrefix(cand, "~") || strings.Contains(cerr.Error(), "symlink loop") {
 				return cerr
@@ -698,6 +712,128 @@ func (b *Broker) checkShellArgPath(sessionCtx SessionContext, raw string, blockM
 		}
 		if blockMutation && isGitSensitivePath(canon) {
 			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell arg %q targets protected git path", cand))
+		}
+	}
+	return nil
+}
+
+// checkOverlongShellArgPath enforces the same security checks as checkShellArgPath for an
+// argument whose filesystem resolution failed with ENAMETOOLONG. The argument is walked
+// left-to-right from "/" with full symlink expansion (exactly like
+// resolveCanonicalPathWithLogical), so a symlinked parent that points at a denied or protected
+// directory is still resolved before an over-long component is tolerated. Only a component
+// that is itself longer than NAME_MAX (for example a >255-byte jq filter or regex containing
+// '/' that merely looks like a path token) may be tolerated; a PATH_MAX overflow produced by
+// normal-length segments, any symlink loop, and any unexpected Lstat failure all fail closed.
+// Deny globs, daemon protected dirs, and git-sensitive paths are then checked on both the
+// symlink-resolved path and every logical path. Returning nil here means the argument is not a
+// security-relevant path at all.
+func (b *Broker) checkOverlongShellArgPath(sessionCtx SessionContext, cand string, blockMutation bool, origErr error) error {
+	start, err := b.resolveStartPath(sessionCtx.WorktreePath, cand)
+	if err != nil {
+		return err
+	}
+	cleaned := filepath.Clean(start)
+	logicalPaths := []string{start, cleaned}
+	seenLogical := map[string]struct{}{start: {}, cleaned: {}}
+	addLogical := func(p string) {
+		c := filepath.Clean(p)
+		if _, ok := seenLogical[c]; !ok {
+			seenLogical[c] = struct{}{}
+			logicalPaths = append(logicalPaths, c)
+		}
+	}
+
+	cur := string(filepath.Separator)
+	pending := splitRawSegments(cleaned)
+	hops := 0
+	steps := 0
+	existsOnDisk := true
+
+	for len(pending) > 0 {
+		steps++
+		if steps > maxResolveSteps {
+			return fmt.Errorf("%w: path resolution step limit exceeded: %v", ErrPolicyDenied, origErr)
+		}
+		seg := pending[0]
+		pending = pending[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+
+		next := filepath.Join(cur, seg)
+		if !existsOnDisk {
+			cur = next
+			continue
+		}
+		info, lerr := os.Lstat(next)
+		switch {
+		case lerr == nil:
+			if info.Mode()&os.ModeSymlink != 0 {
+				if len(pending) > 0 {
+					addLogical(next + string(filepath.Separator) + strings.Join(pending, string(filepath.Separator)))
+				} else {
+					addLogical(next)
+				}
+				hops++
+				if hops > maxSymlinkHops {
+					return fmt.Errorf("%w: symlink loop resolving %q", ErrPolicyDenied, cand)
+				}
+				target, rerr := os.Readlink(next)
+				if rerr != nil {
+					return fmt.Errorf("%w: readlink %q: %v", ErrPolicyDenied, next, rerr)
+				}
+				targetSegs := splitRawSegments(target)
+				if filepath.IsAbs(target) {
+					cur = string(filepath.Separator)
+				}
+				combined := make([]string, 0, len(targetSegs)+len(pending))
+				combined = append(combined, targetSegs...)
+				combined = append(combined, pending...)
+				pending = combined
+				continue
+			}
+			cur = next
+		case errors.Is(lerr, os.ErrNotExist):
+			// Nothing deeper can exist, so the remaining segments are joined lexically onto
+			// the already symlink-resolved prefix.
+			existsOnDisk = false
+			cur = next
+		case errors.Is(lerr, syscall.ENAMETOOLONG):
+			// Only a single component that is itself longer than NAME_MAX may be tolerated:
+			// probing it as a top-level entry yields ENAMETOOLONG as well. A <=NAME_MAX
+			// segment whose Lstat overflowed PATH_MAX inside an existing directory is a
+			// real path and must fail closed.
+			if _, segErr := os.Lstat(string(filepath.Separator) + seg); !errors.Is(segErr, syscall.ENAMETOOLONG) {
+				return fmt.Errorf("%w: %v", ErrPolicyDenied, origErr)
+			}
+			existsOnDisk = false
+			cur = next
+		default:
+			return fmt.Errorf("%w: lstat %q: %v", ErrPolicyDenied, next, lerr)
+		}
+	}
+
+	resolved := filepath.Clean(cur)
+	if denied, pat, merr := b.matchesAnyDenyGlobs(resolved, logicalPaths); merr != nil {
+		return merr
+	} else if denied {
+		return fmt.Errorf("%w: shell arg %q matches deny glob %q", ErrPolicyDenied, cand, pat)
+	}
+	for _, p := range append([]string{resolved}, logicalPaths...) {
+		if protected, label := b.isDaemonProtectedDir(p, blockMutation); protected {
+			return fmt.Errorf("%w: shell arg %q targets protected %s", ErrPolicyDenied, cand, label)
+		}
+	}
+	if blockMutation {
+		for _, p := range append([]string{resolved}, logicalPaths...) {
+			if isGitSensitivePath(p) {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell arg %q targets protected git path", cand))
+			}
 		}
 	}
 	return nil

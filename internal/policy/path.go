@@ -122,7 +122,10 @@ func (b *Broker) resolveCanonicalPathWithLogical(baseDir, rawPath string) (strin
 			continue
 		}
 		if err != nil {
-			return "", nil, fmt.Errorf("%w: lstat %q: %v", ErrPolicyDenied, next, err)
+			// %w keeps errors.Is(err, syscall.ENAMETOOLONG) working for callers such as
+			// shell argument checks that must distinguish over-long components from
+			// genuine path denials.
+			return "", nil, fmt.Errorf("%w: lstat %q: %w", ErrPolicyDenied, next, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			if len(pending) > 0 {
@@ -302,7 +305,46 @@ func (b *Broker) isAllowedReadRoot(sessionCtx SessionContext, canonPath string) 
 	if canonSkills, ok := b.canonicalSkillsMountDir(sessionCtx); ok && isWithinDir(canonPath, canonSkills) {
 		return true
 	}
+	if canonWorktree, ok := b.canonicalPrimaryProjectWorktreeDir(sessionCtx); ok && isWithinDir(canonPath, canonWorktree) {
+		return true
+	}
 	return false
+}
+
+// isSafePathSegment reports whether s can be used verbatim as a single directory name.
+// It rejects empty strings, separators, parent/self traversal, and control characters so a
+// caller-supplied identifier can never escape the directory it is joined onto.
+func isSafePathSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	if strings.ContainsAny(s, `/\`) || strings.Contains(s, "..") {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// canonicalPrimaryProjectWorktreeDir returns the canonical managed worktree directory
+// (<DataDir>/worktrees/<primary_project_id>) when it is safely derivable. Only the session's
+// primary project is covered: linked projects and other projects' worktrees stay denied.
+func (b *Broker) canonicalPrimaryProjectWorktreeDir(sessionCtx SessionContext) (string, bool) {
+	if b.cfg.DataDir == "" || sessionCtx.PrimaryProjectID == nil {
+		return "", false
+	}
+	pid := strings.TrimSpace(*sessionCtx.PrimaryProjectID)
+	if !isSafePathSegment(pid) {
+		return "", false
+	}
+	canon, err := b.ResolveCanonicalPath("", filepath.Join(b.cfg.DataDir, "worktrees", pid))
+	if err != nil || canon == "" || canon == string(filepath.Separator) {
+		return "", false
+	}
+	return canon, true
 }
 
 // CheckPathAccess authorizes reading or writing rawPath under sessionCtx invariants.

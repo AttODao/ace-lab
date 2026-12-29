@@ -6188,3 +6188,350 @@ func TestFlowExecAutoRepairInheritsUpstreamModelFallback(t *testing.T) {
 			"eng-root", "mod-root", "xhigh", "eng-root-fb", "mod-root-fb", "medium")
 	})
 }
+
+// TestCompositeFlowNodesPKCrossRunSameID exercises the v9 composite PRIMARY KEY
+// flow_nodes(run_id, id) on a real SQLite database: two distinct runs may reuse identical
+// logical node ids, and every node-scoped mutation (sweep, purge, node delete, run delete)
+// must stay scoped to its own run without collateral damage to the sibling run.
+func TestCompositeFlowNodesPKCrossRunSameID(t *testing.T) {
+	ctx := context.Background()
+	startTime := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(startTime)
+	base, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+	eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	const (
+		runA = "run-cross-a"
+		runB = "run-cross-b"
+		// ttlSec is the sweep/purge TTL. runA's failed "verify" node is backdated by
+		// expiredSkew, so it sits strictly behind the cutoff while every node created at
+		// startTime stays strictly ahead of it.
+		ttlSec      = int64(3600)
+		expiredSkew = int64(7200)
+	)
+	baseUnix := startTime.Unix()
+	expiredAt := baseUnix - expiredSkew
+
+	requireNodeRow := func(label, runID, nodeID string, want bool) {
+		t.Helper()
+		var got int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+		).Scan(&got); qerr != nil {
+			t.Fatalf("%s: count flow_nodes(%s, %s): %v", label, runID, nodeID, qerr)
+		}
+		wantRows := 0
+		if want {
+			wantRows = 1
+		}
+		if got != wantRows {
+			t.Fatalf("%s: flow_nodes(%s, %s) rows = %d, want %d", label, runID, nodeID, got, wantRows)
+		}
+	}
+	requireMetaRow := func(label, runID, nodeID string, want bool) {
+		t.Helper()
+		var got int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_node_meta WHERE run_id = ? AND node_id = ?;`, runID, nodeID,
+		).Scan(&got); qerr != nil {
+			t.Fatalf("%s: count flow_node_meta(%s, %s): %v", label, runID, nodeID, qerr)
+		}
+		wantRows := 0
+		if want {
+			wantRows = 1
+		}
+		if got != wantRows {
+			t.Fatalf("%s: flow_node_meta(%s, %s) rows = %d, want %d", label, runID, nodeID, got, wantRows)
+		}
+	}
+	nodeState := func(label, runID, nodeID string) (string, string) {
+		t.Helper()
+		var status, resolution string
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT status, resolution_state FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+		).Scan(&status, &resolution); qerr != nil {
+			t.Fatalf("%s: query flow_nodes(%s, %s): %v", label, runID, nodeID, qerr)
+		}
+		return status, resolution
+	}
+	sessionRefs := func(label, sessionID string) (sql.NullString, sql.NullString) {
+		t.Helper()
+		var activeRun, nodeRef sql.NullString
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT active_flow_run_id, flow_node_id FROM sessions WHERE id = ?;`, sessionID,
+		).Scan(&activeRun, &nodeRef); qerr != nil {
+			t.Fatalf("%s: query sessions(%s): %v", label, sessionID, qerr)
+		}
+		return activeRun, nodeRef
+	}
+	requireRunRowCounts := func(label, runID string, wantNodes, wantEdges, wantMeta int) {
+		t.Helper()
+		var nodes, edges, meta int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_nodes WHERE run_id = ?;`, runID).Scan(&nodes); qerr != nil {
+			t.Fatalf("%s: count flow_nodes for %s: %v", label, runID, qerr)
+		}
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_edges WHERE run_id = ?;`, runID).Scan(&edges); qerr != nil {
+			t.Fatalf("%s: count flow_edges for %s: %v", label, runID, qerr)
+		}
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_node_meta WHERE run_id = ?;`, runID).Scan(&meta); qerr != nil {
+			t.Fatalf("%s: count flow_node_meta for %s: %v", label, runID, qerr)
+		}
+		if nodes != wantNodes || edges != wantEdges || meta != wantMeta {
+			t.Fatalf("%s: %s rows = (nodes=%d edges=%d meta=%d), want (nodes=%d edges=%d meta=%d)",
+				label, runID, nodes, edges, meta, wantNodes, wantEdges, wantMeta)
+		}
+	}
+	execExactlyOne := func(label, query string, args ...any) {
+		t.Helper()
+		res, eerr := store.Writer().ExecContext(ctx, query, args...)
+		if eerr != nil {
+			t.Fatalf("%s: %v", label, eerr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			t.Fatalf("%s: rows affected: %v", label, aerr)
+		}
+		if n != 1 {
+			t.Fatalf("%s: rows affected = %d, want 1", label, n)
+		}
+	}
+
+	// 1. Two distinct CreateRun calls reusing the exact same logical node ids both succeed.
+	for _, tc := range []struct {
+		runID string
+		title string
+	}{
+		{runID: runA, title: "cross-run A"},
+		{runID: runB, title: "cross-run B"},
+	} {
+		rv, cerr := eng.CreateRun(ctx, RunSpec{
+			ID:    tc.runID,
+			Title: tc.title,
+			Nodes: []NodeSpec{
+				{ID: "impl", Kind: NodeKindExec, Title: "impl", PromptSpec: "true"},
+				{ID: "verify", Kind: NodeKindExec, Title: "verify", PromptSpec: "true", DependsOn: []string{"impl"}},
+			},
+		})
+		if cerr != nil {
+			t.Fatalf("CreateRun %s with shared logical node ids: %v", tc.runID, cerr)
+		}
+		if rv.ID != tc.runID || rv.Status != "queued" || rv.TotalWaves != 2 {
+			t.Fatalf("CreateRun %s view = (id=%q status=%q total_waves=%d), want (id=%q status=queued total_waves=2)",
+				tc.runID, rv.ID, rv.Status, rv.TotalWaves, tc.runID)
+		}
+		if len(rv.Nodes) != 2 {
+			t.Fatalf("CreateRun %s nodes = %+v, want 2 nodes", tc.runID, rv.Nodes)
+		}
+		nodeIDs := make([]string, 0, len(rv.Nodes))
+		for _, n := range rv.Nodes {
+			nodeIDs = append(nodeIDs, n.ID)
+			if n.RunID != tc.runID {
+				t.Fatalf("CreateRun %s node %q run_id = %q, want %q", tc.runID, n.ID, n.RunID, tc.runID)
+			}
+			if n.Status != "queued" || n.ResolutionState != ResolutionUnresolved {
+				t.Fatalf("CreateRun %s node %q = (status=%q resolution=%q), want (queued, %s)",
+					tc.runID, n.ID, n.Status, n.ResolutionState, ResolutionUnresolved)
+			}
+		}
+		slices.Sort(nodeIDs)
+		if !slices.Equal(nodeIDs, []string{"impl", "verify"}) {
+			t.Fatalf("CreateRun %s node ids = %v, want [impl verify]", tc.runID, nodeIDs)
+		}
+		if len(rv.Edges) != 1 || rv.Edges[0].From != "impl" || rv.Edges[0].To != "verify" {
+			t.Fatalf("CreateRun %s edges = %+v, want [impl -> verify]", tc.runID, rv.Edges)
+		}
+	}
+	assertTableCount(t, store, "flow_nodes", 4)
+	assertTableCount(t, store, "flow_edges", 2)
+	assertTableCount(t, store, "flow_node_meta", 4)
+
+	// 2. AddNodes accepts the identical new node id "lint" in both runs, while a duplicate
+	// "lint" inside runA is rejected as an invalid node spec.
+	for _, runID := range []string{runA, runB} {
+		rv, injectedLive, aerr := eng.AddNodes(ctx, runID, []NodeSpec{
+			{ID: "lint", Kind: NodeKindExec, Title: "lint", PromptSpec: "true"},
+		}, nil)
+		if aerr != nil {
+			t.Fatalf("AddNodes(%s, lint): %v", runID, aerr)
+		}
+		if injectedLive {
+			t.Fatalf("AddNodes(%s, lint) injectedLive = true, want false for a run that is not executing", runID)
+		}
+		if len(rv.Nodes) != 3 {
+			t.Fatalf("AddNodes(%s, lint) nodes = %+v, want 3 nodes", runID, rv.Nodes)
+		}
+		requireNodeRow("AddNodes "+runID, runID, "lint", true)
+		requireMetaRow("AddNodes "+runID, runID, "lint", true)
+	}
+	if _, _, derr := eng.AddNodes(ctx, runA, []NodeSpec{
+		{ID: "lint", Kind: NodeKindExec, Title: "duplicate lint", PromptSpec: "true"},
+	}, nil); !errors.Is(derr, ErrInvalidNodeSpec) {
+		t.Fatalf("AddNodes(runA, duplicate lint) err = %v, want ErrInvalidNodeSpec", derr)
+	}
+	assertTableCount(t, store, "flow_nodes", 6)
+	assertTableCount(t, store, "flow_node_meta", 6)
+
+	// 3. Seed one session per run, both pointing at their run's "verify" node, then make
+	// runA's "verify" an expired failure while runB's "verify" stays active and fresh.
+	seedProjectAndSession(t, store, "proj-cross", "sess-cross-a", base, baseUnix)
+	seedProjectAndSession(t, store, "proj-cross", "sess-cross-b", base, baseUnix)
+	for _, bind := range []struct {
+		sessionID string
+		runID     string
+	}{
+		{sessionID: "sess-cross-a", runID: runA},
+		{sessionID: "sess-cross-b", runID: runB},
+	} {
+		execExactlyOne("bind "+bind.sessionID,
+			`UPDATE sessions SET active_flow_run_id = ?, flow_node_id = 'verify' WHERE id = ?;`,
+			bind.runID, bind.sessionID)
+	}
+	execExactlyOne("expire runA verify",
+		`UPDATE flow_nodes SET status = 'failed', resolution_state = ?, updated_at = ? WHERE run_id = ? AND id = 'verify';`,
+		ResolutionUnresolved, expiredAt, runA)
+	execExactlyOne("fail runA",
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`, expiredAt, runA)
+	execExactlyOne("keep runB verify active",
+		`UPDATE flow_nodes SET status = 'running', resolution_state = ?, updated_at = ? WHERE run_id = ? AND id = 'verify';`,
+		ResolutionUnresolved, baseUnix, runB)
+	execExactlyOne("keep runB active",
+		`UPDATE flow_runs SET status = 'running' WHERE id = ?;`, runB)
+
+	// 3a. Sweep touches only runA's expired "verify".
+	swept, err := eng.SweepExpiredNodesWithTTL(ctx, ttlSec)
+	if err != nil {
+		t.Fatalf("SweepExpiredNodesWithTTL: %v", err)
+	}
+	if !slices.Equal(swept, []string{"verify"}) {
+		t.Fatalf("SweepExpiredNodesWithTTL swept = %v, want [verify]", swept)
+	}
+	if st, res := nodeState("after sweep runA/verify", runA, "verify"); st != "failed" || res != ResolutionAutoDismissed {
+		t.Fatalf("runA/verify after sweep = (status=%q resolution=%q), want (failed, %s)",
+			st, res, ResolutionAutoDismissed)
+	}
+	if st, res := nodeState("after sweep runB/verify", runB, "verify"); st != "running" || res != ResolutionUnresolved {
+		t.Fatalf("runB/verify after sweep = (status=%q resolution=%q), want (running, %s)",
+			st, res, ResolutionUnresolved)
+	}
+	for _, untouched := range []string{"impl", "lint"} {
+		if st, res := nodeState("after sweep runA/"+untouched, runA, untouched); st != "queued" || res != ResolutionUnresolved {
+			t.Fatalf("runA/%s after sweep = (status=%q resolution=%q), want (queued, %s)",
+				untouched, st, res, ResolutionUnresolved)
+		}
+	}
+
+	// 3b. Purge deletes only runA's expired "verify" and clears sess-cross-a.flow_node_id.
+	purged, err := eng.PurgeExpiredNodesWithTTL(ctx, ttlSec)
+	if err != nil {
+		t.Fatalf("PurgeExpiredNodesWithTTL: %v", err)
+	}
+	if !slices.Equal(purged, []string{"verify"}) {
+		t.Fatalf("PurgeExpiredNodesWithTTL purged = %v, want [verify]", purged)
+	}
+	requireNodeRow("after purge", runA, "verify", false)
+	requireMetaRow("after purge", runA, "verify", false)
+	requireNodeRow("after purge", runB, "verify", true)
+	requireMetaRow("after purge", runB, "verify", true)
+	if st, res := nodeState("after purge runB/verify", runB, "verify"); st != "running" || res != ResolutionUnresolved {
+		t.Fatalf("runB/verify after purge = (status=%q resolution=%q), want (running, %s)",
+			st, res, ResolutionUnresolved)
+	}
+	requireRunRowCounts("after purge", runA, 2, 0, 2)
+	requireRunRowCounts("after purge", runB, 3, 1, 3)
+	activeRun, nodeRef := sessionRefs("after purge sess-cross-a", "sess-cross-a")
+	if !activeRun.Valid || activeRun.String != runA {
+		t.Fatalf("sess-cross-a.active_flow_run_id after purge = %+v, want %q", activeRun, runA)
+	}
+	if nodeRef.Valid {
+		t.Fatalf("sess-cross-a.flow_node_id after purge = %q, want NULL", nodeRef.String)
+	}
+	activeRun, nodeRef = sessionRefs("after purge sess-cross-b", "sess-cross-b")
+	if !activeRun.Valid || activeRun.String != runB || !nodeRef.Valid || nodeRef.String != "verify" {
+		t.Fatalf("sess-cross-b refs after purge = (%+v, %+v), want (%q, verify)", activeRun, nodeRef, runB)
+	}
+
+	// 3c. DeleteFlowNodeForRun removes only runA's "lint".
+	if err := store.DeleteFlowNodeForRun(ctx, runA, "lint"); err != nil {
+		t.Fatalf("DeleteFlowNodeForRun(%s, lint): %v", runA, err)
+	}
+	requireNodeRow("after DeleteFlowNodeForRun", runA, "lint", false)
+	requireMetaRow("after DeleteFlowNodeForRun", runA, "lint", false)
+	requireNodeRow("after DeleteFlowNodeForRun", runB, "lint", true)
+	requireMetaRow("after DeleteFlowNodeForRun", runB, "lint", true)
+	requireRunRowCounts("after DeleteFlowNodeForRun", runA, 1, 0, 1)
+	requireRunRowCounts("after DeleteFlowNodeForRun", runB, 3, 1, 3)
+	activeRun, nodeRef = sessionRefs("after DeleteFlowNodeForRun sess-cross-b", "sess-cross-b")
+	if !activeRun.Valid || activeRun.String != runB || !nodeRef.Valid || nodeRef.String != "verify" {
+		t.Fatalf("sess-cross-b refs after DeleteFlowNodeForRun = (%+v, %+v), want (%q, verify)",
+			activeRun, nodeRef, runB)
+	}
+
+	// 3d. DeleteFlowRun removes runA and clears sess-cross-a only.
+	if err := store.DeleteFlowRun(ctx, runA); err != nil {
+		t.Fatalf("DeleteFlowRun(%s): %v", runA, err)
+	}
+	if _, gerr := eng.GetRun(ctx, runA); !errors.Is(gerr, ErrFlowRunNotFound) {
+		t.Fatalf("GetRun(%s) after DeleteFlowRun = %v, want ErrFlowRunNotFound", runA, gerr)
+	}
+	requireRunRowCounts("after DeleteFlowRun", runA, 0, 0, 0)
+	requireRunRowCounts("after DeleteFlowRun", runB, 3, 1, 3)
+	activeRun, nodeRef = sessionRefs("after DeleteFlowRun sess-cross-a", "sess-cross-a")
+	if activeRun.Valid || nodeRef.Valid {
+		t.Fatalf("sess-cross-a refs after DeleteFlowRun = (%+v, %+v), want (NULL, NULL)", activeRun, nodeRef)
+	}
+	activeRun, nodeRef = sessionRefs("after DeleteFlowRun sess-cross-b", "sess-cross-b")
+	if !activeRun.Valid || activeRun.String != runB || !nodeRef.Valid || nodeRef.String != "verify" {
+		t.Fatalf("sess-cross-b refs after DeleteFlowRun = (%+v, %+v), want (%q, verify)",
+			activeRun, nodeRef, runB)
+	}
+	rvB, gerr := eng.GetRun(ctx, runB)
+	if gerr != nil {
+		t.Fatalf("GetRun(%s) after DeleteFlowRun(%s): %v", runB, runA, gerr)
+	}
+	if rvB.ID != runB || len(rvB.Nodes) != 3 || len(rvB.Edges) != 1 {
+		t.Fatalf("GetRun(%s) after DeleteFlowRun(%s) = (id=%q nodes=%d edges=%d), want (id=%q nodes=3 edges=1)",
+			runB, runA, rvB.ID, len(rvB.Nodes), len(rvB.Edges), runB)
+	}
+	remainingIDs := make([]string, 0, len(rvB.Nodes))
+	for _, n := range rvB.Nodes {
+		remainingIDs = append(remainingIDs, n.ID)
+		if n.RunID != runB {
+			t.Fatalf("runB node %q run_id = %q, want %q", n.ID, n.RunID, runB)
+		}
+	}
+	slices.Sort(remainingIDs)
+	if !slices.Equal(remainingIDs, []string{"impl", "lint", "verify"}) {
+		t.Fatalf("runB node ids after DeleteFlowRun(%s) = %v, want [impl lint verify]", runA, remainingIDs)
+	}
+	if st, res := nodeState("after DeleteFlowRun runB/verify", runB, "verify"); st != "running" || res != ResolutionUnresolved {
+		t.Fatalf("runB/verify after DeleteFlowRun(%s) = (status=%q resolution=%q), want (running, %s)",
+			runA, st, res, ResolutionUnresolved)
+	}
+
+	// 3e. No foreign key violations are left behind.
+	fkRows, ferr := store.Writer().QueryContext(ctx, `PRAGMA foreign_key_check;`)
+	if ferr != nil {
+		t.Fatalf("PRAGMA foreign_key_check: %v", ferr)
+	}
+	violations := 0
+	for fkRows.Next() {
+		violations++
+	}
+	if rerr := fkRows.Err(); rerr != nil {
+		cerr := fkRows.Close()
+		t.Fatalf("iterate PRAGMA foreign_key_check: %v (close err=%v)", rerr, cerr)
+	}
+	if cerr := fkRows.Close(); cerr != nil {
+		t.Fatalf("close PRAGMA foreign_key_check: %v", cerr)
+	}
+	if violations != 0 {
+		t.Fatalf("PRAGMA foreign_key_check returned %d row(s), want 0", violations)
+	}
+}

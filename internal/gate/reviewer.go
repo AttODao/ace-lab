@@ -1028,6 +1028,55 @@ func collectAdjudicationContextItems(
 	return activeItems, archivedItems, nil
 }
 
+// adjudicationJSONFieldEmpty reports whether a stored JSON array/text column
+// carries no usable value (blank, null, or an empty array).
+func adjudicationJSONFieldEmpty(raw string) bool {
+	switch strings.TrimSpace(raw) {
+	case "", "[]", "null":
+		return true
+	}
+	return false
+}
+
+// formatAdjudicationActiveItem renders one compact active knowledge item line,
+// omitting zero/empty fields (pinned=false, helpful=harmful=0, empty globs/anchors)
+// so deduplication fidelity is kept while prompt tokens shrink.
+func formatAdjudicationActiveItem(item db.KnowledgeItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- id=%s scope=%s kind=%s origin=%s", item.ID, item.Scope, item.ItemKind, item.Origin)
+	if item.Pinned {
+		b.WriteString(" pinned=true")
+	}
+	if item.HelpfulCount != 0 || item.HarmfulCount != 0 {
+		fmt.Fprintf(&b, " helpful=%d harmful=%d", item.HelpfulCount, item.HarmfulCount)
+	}
+	if !adjudicationJSONFieldEmpty(item.CueOrPathsJSON) {
+		fmt.Fprintf(&b, " globs=%s", strings.TrimSpace(item.CueOrPathsJSON))
+	}
+	if !adjudicationJSONFieldEmpty(item.AnchorTokensJSON) {
+		fmt.Fprintf(&b, " anchors=%s", strings.TrimSpace(item.AnchorTokensJSON))
+	}
+	fmt.Fprintf(&b, " title=%q snippet=%q\n",
+		truncateRunes(item.Title, 72), truncateRunes(normalizeSingleLine(item.Content), 100))
+	return b.String()
+}
+
+// formatAdjudicationArchivedItem renders one compact archived knowledge item line
+// with the same zero/empty field elision as active items.
+func formatAdjudicationArchivedItem(item db.KnowledgeItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- id=%s scope=%s kind=%s reason=%q", item.ID, item.Scope, item.ItemKind, item.ArchiveReason)
+	if !adjudicationJSONFieldEmpty(item.CueOrPathsJSON) {
+		fmt.Fprintf(&b, " globs=%s", strings.TrimSpace(item.CueOrPathsJSON))
+	}
+	if !adjudicationJSONFieldEmpty(item.AnchorTokensJSON) {
+		fmt.Fprintf(&b, " anchors=%s", strings.TrimSpace(item.AnchorTokensJSON))
+	}
+	fmt.Fprintf(&b, " title=%q snippet=%q\n",
+		truncateRunes(item.Title, 72), truncateRunes(normalizeSingleLine(item.Content), 100))
+	return b.String()
+}
+
 func buildAdjudicationPrompt(
 	proposals []db.KnowledgeProposal,
 	activeItems []db.KnowledgeItem,
@@ -1042,20 +1091,14 @@ func buildAdjudicationPrompt(
 	if len(activeItems) > 0 {
 		b.WriteString("\n=== Active Knowledge Items ===\n")
 		for _, item := range activeItems {
-			fmt.Fprintf(&b, "- id=%s scope=%s kind=%s origin=%s pinned=%t helpful=%d harmful=%d globs=%s anchors=%s title=%q snippet=%q\n",
-				item.ID, item.Scope, item.ItemKind, item.Origin, item.Pinned, item.HelpfulCount, item.HarmfulCount,
-				item.CueOrPathsJSON, item.AnchorTokensJSON, truncateRunes(item.Title, 80), truncateRunes(normalizeSingleLine(item.Content), 140),
-			)
+			b.WriteString(formatAdjudicationActiveItem(item))
 		}
 	}
 
 	if len(archivedItems) > 0 {
 		b.WriteString("\n=== Recently Archived Knowledge Items ===\n")
 		for _, item := range archivedItems {
-			fmt.Fprintf(&b, "- id=%s scope=%s kind=%s reason=%q globs=%s anchors=%s title=%q snippet=%q\n",
-				item.ID, item.Scope, item.ItemKind, item.ArchiveReason,
-				item.CueOrPathsJSON, item.AnchorTokensJSON, truncateRunes(item.Title, 80), truncateRunes(normalizeSingleLine(item.Content), 140),
-			)
+			b.WriteString(formatAdjudicationArchivedItem(item))
 		}
 	}
 
@@ -1065,11 +1108,18 @@ func buildAdjudicationPrompt(
 		if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
 			proj = *p.ProjectID
 		}
-		fmt.Fprintf(&b, "- proposal_id=%s project_id=%s source=%s dim=%s target_kind=%s target_path=%s confidence=%s cue=%q lint=%s\n  title=%q\n  lesson=%q\n  proposed_content=%q\n  evidence=%s\n",
-			p.ID, proj, p.SourceKind, p.Dimension, p.TargetKind, p.TargetPath, p.Confidence, p.Cue, p.LintStatus,
-			truncateRunes(p.Title, 100), truncateRunes(p.Lesson, 240), truncateRunes(p.ProposedContent, 260),
-			procutil.TruncateUTF8Bytes(p.EvidenceJSON, 300),
+		var pb strings.Builder
+		fmt.Fprintf(&pb, "- proposal_id=%s project_id=%s source=%s dim=%s target_kind=%s target_path=%s confidence=%s",
+			p.ID, proj, p.SourceKind, p.Dimension, p.TargetKind, p.TargetPath, p.Confidence)
+		if cue := strings.TrimSpace(p.Cue); cue != "" {
+			fmt.Fprintf(&pb, " cue=%q", cue)
+		}
+		fmt.Fprintf(&pb, " lint=%s\n", p.LintStatus)
+		fmt.Fprintf(&pb, "  title=%q\n  lesson=%q\n  proposed_content=%q\n  evidence=%s\n",
+			truncateRunes(p.Title, 90), truncateRunes(p.Lesson, 200), truncateRunes(p.ProposedContent, 220),
+			procutil.TruncateUTF8Bytes(p.EvidenceJSON, 220),
 		)
+		b.WriteString(pb.String())
 	}
 
 	b.WriteString("\nSet confidence_score as an integer from 0 to 100 (e.g. 85 for 85% confidence, never a 0.0-1.0 fraction).")

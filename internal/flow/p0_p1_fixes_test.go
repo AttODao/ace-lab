@@ -542,14 +542,6 @@ func TestAddNodesRejectionsZeroSideEffects(t *testing.T) {
 			wantErr: flow.ErrInvalidNodeSpec,
 		},
 		{
-			name:  "duplicate_global_node_id_from_other_run",
-			runID: baseRun.ID,
-			nodes: []flow.NodeSpec{
-				{ID: "other-global-1", Kind: flow.NodeKindExec, Title: "Dup Global", PromptSpec: "ok"},
-			},
-			wantErr: flow.ErrInvalidNodeSpec,
-		},
-		{
 			name:  "edge_referencing_unknown_node_in_depends_on",
 			runID: baseRun.ID,
 			nodes: []flow.NodeSpec{
@@ -635,6 +627,23 @@ func TestAddNodesRejectionsZeroSideEffects(t *testing.T) {
 			}
 		})
 	}
+
+	// Schema v9 keys flow_nodes by (run_id, id), so distinct runs may reuse a logical node ID.
+	t.Run("reuse_node_id_from_other_run_allowed", func(t *testing.T) {
+		if _, _, addErr := eng.AddNodes(ctx, baseRun.ID, []flow.NodeSpec{
+			{ID: "other-global-1", Kind: flow.NodeKindExec, Title: "Reused Global", PromptSpec: "ok"},
+		}, nil); addErr != nil {
+			t.Fatalf("AddNodes reusing node id from other run: %v", addErr)
+		}
+		var count int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM flow_nodes WHERE run_id = ? AND id = 'other-global-1';`, baseRun.ID).Scan(&count); err != nil {
+			t.Fatalf("count reused flow_nodes row: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("reused flow_nodes rows = %d, want 1", count)
+		}
+	})
 }
 
 func TestAddNodesOnCompletedRunReopensAndResumes(t *testing.T) {

@@ -701,7 +701,12 @@ func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, mo
 			d.mu.Unlock()
 		}
 	}
-	if meta.hasModes {
+	// Ephemeral and toolless internal sessions (ProposalAdjudicator, Reviewer, Selector,
+	// SwarmEngine workers) skip session/set_mode("plan") to avoid agy's ~2,000-token
+	// /plan template injection. Mechanical read-only safety is still enforced by the
+	// Policy Broker, PreToolUse hooks, and DisableAllTools. Interactive non-ephemeral
+	// ask_plan sessions keep the plan mode switch unchanged.
+	if meta.hasModes && !d.cfg.DisableAllTools && !d.cfg.Ephemeral {
 		if targetMode, supported := resolveACPMode(mode, meta.availableModes); supported && meta.currentModeID != targetMode {
 			if err := d.worker.SessionSetMode(ctx, acpSID, targetMode); err != nil {
 				return err

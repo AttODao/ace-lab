@@ -179,8 +179,8 @@ func (e *FlowEngine) SweepExpiredNodesWithTTL(ctx context.Context, autoDismissSe
 	for _, c := range candidates {
 		res, uerr := e.store.Writer().ExecContext(ctx, `
 			UPDATE flow_nodes SET resolution_state = ?
-			WHERE id = ? AND resolution_state = ? AND status IN ('failed', 'infra_error', 'skipped') AND updated_at <= ?;`,
-			ResolutionAutoDismissed, c.id, ResolutionUnresolved, cutoff,
+			WHERE id = ? AND run_id = ? AND resolution_state = ? AND status IN ('failed', 'infra_error', 'skipped') AND updated_at <= ?;`,
+			ResolutionAutoDismissed, c.id, c.runID, ResolutionUnresolved, cutoff,
 		)
 		if uerr != nil {
 			return swept, fmt.Errorf("flow: auto-dismiss node %s: %w", c.id, uerr)
@@ -339,7 +339,13 @@ func (e *FlowEngine) PurgeExpiredNodesWithTTL(ctx context.Context, retentionSec 
 	var deleted []purgeCandidate
 	affectedRuns := make(map[string]bool)
 	for _, c := range candidates {
-		if _, uerr := tx.ExecContext(ctx, `UPDATE sessions SET flow_node_id = NULL WHERE flow_node_id = ?;`, c.id); uerr != nil {
+		if _, uerr := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET flow_node_id = NULL
+			WHERE flow_node_id = ?
+			  AND (active_flow_run_id = ? OR active_flow_run_id IS NULL);`,
+			c.id, c.runID,
+		); uerr != nil {
 			return nil, fmt.Errorf("flow: clear sessions.flow_node_id for %s: %w", c.id, uerr)
 		}
 		res, derr := tx.ExecContext(ctx, `

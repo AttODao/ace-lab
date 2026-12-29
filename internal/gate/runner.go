@@ -1691,6 +1691,20 @@ var transientToolErrorSubstrings = []string{
 	"interrupted by daemon restart",
 }
 
+// mcpWrapperToolNames lists raw MCP wrapper tool names whose tool_failure rows
+// duplicate the inner ace_* tool failure rows recorded for the same call.
+var mcpWrapperToolNames = map[string]bool{
+	"call_mcp_tool": true,
+	"mcp_tool":      true,
+	"use_mcp_tool":  true,
+}
+
+// isMCPWrapperToolName reports whether toolName is a raw MCP wrapper tool
+// (matched case-insensitively) that must not seed duplicate tool_failure proposals.
+func isMCPWrapperToolName(toolName string) bool {
+	return mcpWrapperToolNames[strings.ToLower(strings.TrimSpace(toolName))]
+}
+
 func isTransientToolError(category, errText string) bool {
 	lowerCat := strings.ToLower(category)
 	lowerErr := strings.ToLower(errText)
@@ -2076,6 +2090,9 @@ func harvestToolFailures(
 	var groupOrder []toolFailGroupKey
 	groups := make(map[toolFailGroupKey]*toolFailGroup)
 	for _, obs := range observations {
+		if isMCPWrapperToolName(obs.toolName) {
+			continue
+		}
 		if isTransientToolError(obs.category, obs.errPreview) {
 			continue
 		}

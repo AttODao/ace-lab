@@ -5480,3 +5480,155 @@ func TestDaemonSwarmWorktreeValidatorRejectsArbitraryHostPaths(t *testing.T) {
 		t.Fatalf("ShutdownContext after unblock = %v, want nil", err)
 	}
 }
+
+type stubFlowQuotaBucketPolicyGuard struct {
+	checks       atomic.Int32
+	inspectCalls atomic.Int32
+	mu           sync.Mutex
+	lastEngine   string
+	lastModel    string
+}
+
+func (s *stubFlowQuotaBucketPolicyGuard) CheckBeforeTurn(_ context.Context, engineID, modelID string) (quota.Status, error) {
+	s.checks.Add(1)
+	s.mu.Lock()
+	s.lastEngine = engineID
+	s.lastModel = modelID
+	s.mu.Unlock()
+	return quota.Status{
+		Bucket:         "bucket-no-wait",
+		Allowed:        false,
+		RemainingRatio: 0,
+		Reason:         "exhausted",
+	}, quota.ErrQuotaExhausted
+}
+
+func (s *stubFlowQuotaBucketPolicyGuard) InspectBucketPolicy(_, _ string) (quota.BucketPolicy, bool) {
+	s.inspectCalls.Add(1)
+	return quota.BucketPolicy{
+		Bucket:           "bucket-no-wait",
+		Mode:             "command",
+		WaitOnExhaustion: false,
+	}, true
+}
+
+func (s *stubFlowQuotaBucketPolicyGuard) RecordUsage(_ string, _ int64, _ float64) {}
+func (s *stubFlowQuotaBucketPolicyGuard) Record429(_ string)                       {}
+func (s *stubFlowQuotaBucketPolicyGuard) Snapshot() []quota.Status                 { return nil }
+
+func TestNewDaemonFlowQuotaFnHonorsPerBucketWaitOnExhaustion(t *testing.T) {
+	var bundle config.Bundle
+	bundle.Daemon.Quota.Mode = "command"
+	bundle.Daemon.Quota.WaitOnExhaustion = true
+	bundle.Daemon.Quota.WaitPollIntervalS = 10
+	bundle.Daemon.Quota.MaxWaitS = 60
+	bundle.Routing.Roles = map[config.RoleID]config.RoleBinding{
+		config.RoleReviewer: {
+			Engine: "eng-rev",
+			Model:  "mod-rev",
+		},
+	}
+
+	stub := &stubFlowQuotaBucketPolicyGuard{}
+	fn := newDaemonFlowQuotaFn(bundle, stub)
+	rem, err := fn(context.Background())
+	if !errors.Is(err, quota.ErrQuotaExhausted) {
+		t.Fatalf("newDaemonFlowQuotaFn err = %v, want quota.ErrQuotaExhausted", err)
+	}
+	if rem != 0 {
+		t.Fatalf("newDaemonFlowQuotaFn remaining = %v, want 0", rem)
+	}
+	if got := stub.checks.Load(); got != 1 {
+		t.Fatalf("CheckBeforeTurn calls = %d, want 1 (must not poll/wait when per-bucket WaitOnExhaustion=false)", got)
+	}
+	if got := stub.inspectCalls.Load(); got != 1 {
+		t.Fatalf("InspectBucketPolicy calls = %d, want 1", got)
+	}
+	stub.mu.Lock()
+	gotEng, gotMod := stub.lastEngine, stub.lastModel
+	stub.mu.Unlock()
+	if gotEng != "eng-rev" || gotMod != "mod-rev" {
+		t.Fatalf("CheckBeforeTurn target = (%q, %q), want (%q, %q)", gotEng, gotMod, "eng-rev", "mod-rev")
+	}
+}
+
+// TestDaemonFlowAgentRunnerSessionConfigDepthAndVisibility pins the Flow worker
+// session config contract: depth 1 so nested acp_stdio subprocesses never deadlock
+// behind full depth-0 slots, and IsFlowWorker visibility so ace_swarm_* is hidden
+// from the MCP allowlist and invoke_subagent is denied by PreToolUse.
+func TestDaemonFlowAgentRunnerSessionConfigDepthAndVisibility(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatalf("mkdir workDir: %v", err)
+	}
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{DataDir: filepath.Join(tmp, "data")},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleImplementer: {Engine: "e1", Model: "m1", BehaviorProfile: "p1"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{"e1": {Command: "true"}},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"p1": {ProfileID: "p1", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+		},
+	}
+	mcpSrv := mcp.NewServer(nil, nil, policy.NewBroker(&bundle.Daemon))
+	if err := mcpSrv.RegisterTool(mcp.ToolSpec{
+		Name: "ace_swarm_start",
+		BuildDefinition: func(config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+			return mcp.ToolDefinition{Name: "ace_swarm_start", InputSchema: map[string]any{"type": "object"}}, true
+		},
+		Handler: func(context.Context, *mcp.Server, *mcp.SessionState, json.RawMessage) (string, bool) {
+			return "", false
+		},
+	}); err != nil {
+		t.Fatalf("RegisterTool ace_swarm_start: %v", err)
+	}
+	mgr := acp.NewWorkerManager(acp.WithToolVisibilityLister(mcpSrv.ListToolsForContext))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	runner := newDaemonFlowAgentRunner(nil, nil, mgr, mcpSrv, bundle, "", "", "ace-lab")
+	cfg := runner.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow-vis-1", WorktreePath: workDir})
+
+	if cfg.SubprocessDepth != 1 {
+		t.Fatalf("buildSessionConfig SubprocessDepth = %d, want 1", cfg.SubprocessDepth)
+	}
+	if cfg.Visibility == nil {
+		t.Fatalf("buildSessionConfig Visibility = nil, want IsFlowWorker=true Interactive=false")
+	}
+	if !cfg.Visibility.IsFlowWorker || cfg.Visibility.Interactive {
+		t.Fatalf("buildSessionConfig Visibility = (IsFlowWorker=%v Interactive=%v), want (true, false)",
+			cfg.Visibility.IsFlowWorker, cfg.Visibility.Interactive)
+	}
+	if cfg.Visibility.Profile.ProfileID != "p1" {
+		t.Fatalf("buildSessionConfig Visibility.Profile = %q, want p1", cfg.Visibility.Profile.ProfileID)
+	}
+
+	if err := mgr.RegisterSession(cfg); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	pol, ok := mgr.PreToolUsePolicyLookup(cfg.SessionID)
+	if !ok {
+		t.Fatalf("PreToolUsePolicyLookup(%s) = not found", cfg.SessionID)
+	}
+	if !pol.DenySubagent {
+		t.Fatalf("PreToolUsePolicyLookup DenySubagent = false, want true")
+	}
+	if pol.AllowedToolNames["ace_swarm_start"] {
+		t.Fatalf("AllowedToolNames unexpectedly contains ace_swarm_start: %v", pol.AllowedToolNames)
+	}
+	if !pol.AllowedToolNames["ace_read"] {
+		t.Fatalf("AllowedToolNames missing ace_read: %v", pol.AllowedToolNames)
+	}
+	subReq := acp.PreToolUseRequest{
+		ToolName:  "invoke_subagent",
+		ToolInput: json.RawMessage(`{"TypeName":"research","Workspace":"inherit"}`),
+	}
+	if dec := acp.EvaluatePreToolUseRequestWithPolicy(subReq, pol); dec.Decision != "deny" {
+		t.Fatalf("invoke_subagent decision = %+v, want deny", dec)
+	}
+}

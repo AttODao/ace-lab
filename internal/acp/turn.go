@@ -259,6 +259,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.turnCancel = nil
 		ms.turnDone = nil
 		ms.activeTurn = nil
+		// Clear the per-turn tool step budget so the next turn starts from a clean slate.
+		ms.turnMaxToolSteps = 0
+		ms.turnToolSteps = 0
 		hasHeldPinPermit := ms.turnEndPermit != nil || ms.adoptedPinPermit != nil
 		ms.mu.Unlock()
 		if hasHeldPinPermit {
@@ -448,6 +451,19 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 	}
 	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
+	// Reset per-turn live plan detection state whenever a new turn trace is initialized so a
+	// <plan> block is reported at most once per turn.
+	effectiveMaxSteps := cfg.MaxToolSteps
+	if req.MaxToolStepsOverride > 0 {
+		effectiveMaxSteps = req.MaxToolStepsOverride
+	}
+	ms.mu.Lock()
+	if ms.activeTurn != nil {
+		ms.activeTurn.planRecorded = false
+	}
+	ms.turnToolSteps = 0
+	ms.turnMaxToolSteps = effectiveMaxSteps
+	ms.mu.Unlock()
 	for iteration := 0; ; iteration++ {
 		var retrySteers []string
 		if iteration > 0 {
@@ -455,6 +471,8 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			ms.mu.Lock()
 			ms.lastToolFailed = false
 			ms.stopNudgeFiredTurn = 0
+			// A discarded attempt must not starve the retry attempt's tool step budget.
+			ms.turnToolSteps = 0
 			ms.mu.Unlock()
 			ms.steerMu.Lock()
 			if len(ms.attemptSteers) > 0 {
@@ -553,6 +571,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 
 		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
+		// Fallback <plan> detection for drivers that do not stream live updates through
+		// handleDriverUpdate (the in-process openai_http driver records plans itself).
+		if isSubproc {
+			m.recordPlanBlockFallback(ms, req.SessionID, res.Text)
+		}
 		if perr == nil {
 			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 && res.StopReason != "max_cost_usd" && res.StopReason != "quota_exceeded" {
 				perr = ErrEmptySuccess
@@ -1445,7 +1468,11 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 			toolName = strings.TrimSpace(tc.Title)
 		}
 		lowerName := strings.ToLower(toolName)
-		if strings.HasPrefix(id, "mcp-") || strings.HasPrefix(lowerName, "ace_") || strings.HasPrefix(lowerName, "mcp__ace__") {
+		if strings.HasPrefix(id, "mcp-") || strings.HasPrefix(lowerName, "ace_") || strings.HasPrefix(lowerName, "mcp__ace__") ||
+			lowerName == "call_mcp_tool" || lowerName == "mcp_tool" || lowerName == "use_mcp_tool" ||
+			strings.HasPrefix(lowerName, "mcp__"+strings.ToLower(SwarmMCPServerName)+"__") {
+			// Built-in MCP tools (and the wrapper calls that reach them) already record their
+			// own outcomes; skipping here avoids duplicate tool_failure events.
 			continue
 		}
 		if toolName == "" {
@@ -1580,9 +1607,61 @@ func isMCPToolName(name string) bool {
 	}
 	return strings.HasPrefix(low, "ace_") ||
 		strings.HasPrefix(low, "mcp__ace__") ||
+		strings.HasPrefix(low, "mcp__"+strings.ToLower(SwarmMCPServerName)+"__") ||
 		low == "call_mcp_tool" ||
 		low == "mcp_tool" ||
 		low == "use_mcp_tool"
+}
+
+// recordPlanBlockOnce reports a <plan>...</plan> block observed by an in-process driver step
+// unless the live stream path already reported one for the active turn. It clears
+// PolicyContext.ReplanRequired and invokes planRecorder outside ms.mu.
+func (m *WorkerManager) recordPlanBlockOnce(sessionID string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	m.mu.Lock()
+	ms := m.sessions[sessionID]
+	m.mu.Unlock()
+	if ms != nil {
+		ms.mu.Lock()
+		if ms.activeTurn != nil {
+			if ms.activeTurn.planRecorded {
+				ms.mu.Unlock()
+				return
+			}
+			ms.activeTurn.planRecorded = true
+		}
+		ms.cfg.PolicyContext.ReplanRequired = false
+		ms.mu.Unlock()
+	}
+	planRec := m.planRecorder
+	if planRec != nil {
+		planRec(sessionID)
+	}
+}
+
+// recordPlanBlockFallback reports a <plan>...</plan> block found in the completed turn text
+// when live stream detection did not already report it for this turn. It clears
+// PolicyContext.ReplanRequired and invokes planRecorder outside ms.mu.
+func (m *WorkerManager) recordPlanBlockFallback(ms *managedSession, sessionID, text string) {
+	if m == nil || ms == nil || !containsPlanBlock(text) {
+		return
+	}
+	ms.mu.Lock()
+	if ms.activeTurn != nil {
+		if ms.activeTurn.planRecorded {
+			ms.mu.Unlock()
+			return
+		}
+		ms.activeTurn.planRecorded = true
+	}
+	ms.cfg.PolicyContext.ReplanRequired = false
+	planRec := m.planRecorder
+	ms.mu.Unlock()
+	if planRec != nil {
+		planRec(sessionID)
+	}
 }
 
 func (m *WorkerManager) dispatchDriverUpdate(sessionID string, ev UpdateEvent) {
@@ -1691,7 +1770,9 @@ func (m *WorkerManager) recordStreamSkillReadHits(sessionID string, ev UpdateEve
 
 func isMacroToolName(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
-	return low == "ace_macro" || low == "mcp__ace__ace_macro"
+	return low == "ace_macro" ||
+		low == "mcp__ace__ace_macro" ||
+		low == "mcp__"+strings.ToLower(SwarmMCPServerName)+"__ace_macro"
 }
 
 func streamToolInputJSON(rawInput json.RawMessage, inputPreview string) string {
@@ -1708,6 +1789,8 @@ func streamToolInputJSON(rawInput json.RawMessage, inputPreview string) string {
 	return strings.TrimSpace(inputPreview)
 }
 
+// SwarmMCPServerName and isBuiltInACEMCPServer are declared in protocol.go and hooks.go.
+
 func isWrappedMCPMacroCall(toolName, argsJSON string) (isMacro bool, isRun bool) {
 	low := strings.ToLower(strings.TrimSpace(toolName))
 	if low != "call_mcp_tool" && low != "mcp_tool" && low != "use_mcp_tool" {
@@ -1718,7 +1801,7 @@ func isWrappedMCPMacroCall(toolName, argsJSON string) (isMacro bool, isRun bool)
 		return false, false
 	}
 	serverName := strings.ToLower(extractPreToolUseStringArg(obj, "ServerName", "serverName", "server_name", "server"))
-	if serverName != "" && serverName != strings.ToLower(DefaultMCPServerName) {
+	if serverName != "" && !isBuiltInACEMCPServer(serverName) {
 		return false, false
 	}
 	innerTool := extractPreToolUseStringArg(obj, "ToolName", "toolName", "tool_name", "name")

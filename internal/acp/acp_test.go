@@ -13447,3 +13447,1222 @@ func TestOpenAIHTTPReasoningEffortHTTP400Fallback(t *testing.T) {
 		})
 	}
 }
+
+func TestACPStdioLivePlanBlockRecordsPlanAndClearsReplan(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC))
+
+	var recMu sync.Mutex
+	var recorded []string
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithPlanRecorder(func(sid string) bool {
+			recMu.Lock()
+			recorded = append(recorded, sid)
+			recMu.Unlock()
+			return true
+		}),
+	)
+
+	sid := "s-live-plan-block"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-plan",
+		EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:      "mod-plan",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		PolicyContext: policy.SessionContext{
+			SessionID:      sid,
+			Mode:           "act",
+			ReplanRequired: true,
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	ms.mu.Lock()
+	ms.activeTurn = newLiveTurnState(1, fc.Now().UnixMilli())
+	ms.mu.Unlock()
+
+	// Non-plan text must not invoke planRecorder or clear ReplanRequired.
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "working on it "})
+	recMu.Lock()
+	gotCount := len(recorded)
+	recMu.Unlock()
+	ms.mu.Lock()
+	replan := ms.cfg.PolicyContext.ReplanRequired
+	ms.mu.Unlock()
+	if gotCount != 0 || !replan {
+		t.Fatalf("after non-plan text: recorded=%d replan=%v, want (0, true)", gotCount, replan)
+	}
+
+	// Partial <plan> without closing tag must not invoke yet.
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "<plan>1. edit"})
+	recMu.Lock()
+	gotCount = len(recorded)
+	recMu.Unlock()
+	ms.mu.Lock()
+	replan = ms.cfg.PolicyContext.ReplanRequired
+	ms.mu.Unlock()
+	if gotCount != 0 || !replan {
+		t.Fatalf("after partial plan chunk: recorded=%d replan=%v, want (0, true)", gotCount, replan)
+	}
+
+	// Closing </plan> invokes planRecorder once mid-turn and clears ReplanRequired.
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "</plan>"})
+	recMu.Lock()
+	gotCopy := append([]string(nil), recorded...)
+	recMu.Unlock()
+	ms.mu.Lock()
+	replan = ms.cfg.PolicyContext.ReplanRequired
+	ms.mu.Unlock()
+	if !reflect.DeepEqual(gotCopy, []string{sid}) || replan {
+		t.Fatalf("after closed plan block: recorded=%v replan=%v, want ([%s], false)", gotCopy, replan, sid)
+	}
+
+	// Duplicate plan chunk in the same turn must not double-invoke planRecorder.
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "\n<plan>2. duplicate</plan>"})
+	recMu.Lock()
+	gotCount = len(recorded)
+	recMu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("after duplicate plan chunk: recorded=%d, want 1", gotCount)
+	}
+}
+
+func TestWorkerManagerStopVerifyNudgeOption(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 5, 0, 0, time.UTC))
+
+	seedDirtyFailed := func(t *testing.T, mgr *WorkerManager, sid string) {
+		t.Helper()
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-nudge",
+			EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+			ModelID:      "mod-nudge",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+			PolicyContext: policy.SessionContext{
+				SessionID: sid,
+				Mode:      "act",
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+		ms, err := mgr.getSession(sid)
+		if err != nil {
+			t.Fatalf("getSession %s: %v", sid, err)
+		}
+		ms.mu.Lock()
+		ms.dirtyEditedPaths = map[string]struct{}{"main.go": {}}
+		ms.lastToolFailed = true
+		ms.mu.Unlock()
+	}
+
+	disabledMgr := NewWorkerManager(WithClock(fc), WithStopVerifyNudgeEnabled(false))
+	seedDirtyFailed(t, disabledMgr, "s-nudge-disabled")
+	if nudge, reason := disabledMgr.ShouldNudgeStopVerification("s-nudge-disabled"); nudge || reason != "" {
+		t.Fatalf("disabled ShouldNudgeStopVerification = (%v, %q), want (false, \"\")", nudge, reason)
+	}
+
+	defaultMgr := NewWorkerManager(WithClock(fc))
+	seedDirtyFailed(t, defaultMgr, "s-nudge-default")
+	if nudge, reason := defaultMgr.ShouldNudgeStopVerification("s-nudge-default"); !nudge || !strings.Contains(reason, "Files were edited") {
+		t.Fatalf("default 1st ShouldNudgeStopVerification = (%v, %q), want (true, containing Files were edited)", nudge, reason)
+	}
+	if nudge, reason := defaultMgr.ShouldNudgeStopVerification("s-nudge-default"); nudge || reason != "" {
+		t.Fatalf("default 2nd ShouldNudgeStopVerification = (%v, %q), want (false, \"\")", nudge, reason)
+	}
+}
+
+func TestSwarmWorkerMCPServerIsolationAndPreToolUse(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 10, 0, 0, time.UTC))
+	mgr := NewWorkerManager(WithClock(fc))
+
+	swarmCfg := SessionConfig{
+		SessionID:    "s-swarm-iso",
+		EngineID:     "eng-swarm",
+		EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:      "mod-swarm",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "ask_plan",
+		RuntimeDir:   runtimeDir,
+		ACECommand:   "ace-lab",
+		IPCSock:      filepath.Join(runtimeDir, "ipc.sock"),
+		IPCToken:     "tok-swarm",
+		Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+	}
+	regCfg := SessionConfig{
+		SessionID:    "s-reg-iso",
+		EngineID:     "eng-reg",
+		EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:      "mod-reg",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		ACECommand:   "ace-lab",
+		IPCSock:      filepath.Join(runtimeDir, "ipc.sock"),
+		IPCToken:     "tok-reg",
+	}
+	if err := mgr.RegisterSession(swarmCfg); err != nil {
+		t.Fatalf("RegisterSession swarm: %v", err)
+	}
+	if err := mgr.RegisterSession(regCfg); err != nil {
+		t.Fatalf("RegisterSession regular: %v", err)
+	}
+
+	swarmServers := mgr.buildCanonicalMCPServers(swarmCfg)
+	if len(swarmServers) != 1 || swarmServers[0].Name != SwarmMCPServerName {
+		t.Fatalf("swarm buildCanonicalMCPServers = %+v, want single server %q", swarmServers, SwarmMCPServerName)
+	}
+	regServers := mgr.buildCanonicalMCPServers(regCfg)
+	if len(regServers) != 1 || regServers[0].Name != DefaultMCPServerName {
+		t.Fatalf("regular buildCanonicalMCPServers = %+v, want single server %q", regServers, DefaultMCPServerName)
+	}
+
+	swarmPol, ok := mgr.PreToolUsePolicyLookup(swarmCfg.SessionID)
+	if !ok {
+		t.Fatal("PreToolUsePolicyLookup(swarm) returned ok=false")
+	}
+	if !swarmPol.AllowedMCPServers[SwarmMCPServerName] || swarmPol.AllowedMCPServers[DefaultMCPServerName] {
+		t.Fatalf("swarm AllowedMCPServers = %+v, want only %q", swarmPol.AllowedMCPServers, SwarmMCPServerName)
+	}
+	regPol, ok := mgr.PreToolUsePolicyLookup(regCfg.SessionID)
+	if !ok {
+		t.Fatal("PreToolUsePolicyLookup(regular) returned ok=false")
+	}
+	if !regPol.AllowedMCPServers[DefaultMCPServerName] || regPol.AllowedMCPServers[SwarmMCPServerName] {
+		t.Fatalf("regular AllowedMCPServers = %+v, want only %q", regPol.AllowedMCPServers, DefaultMCPServerName)
+	}
+
+	callMCP := func(server, tool string) PreToolUseRequest {
+		return PreToolUseRequest{
+			ToolName:  "call_mcp_tool",
+			ToolInput: json.RawMessage(fmt.Sprintf(`{"ServerName":%q,"ToolName":%q,"Arguments":{}}`, server, tool)),
+		}
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(callMCP(SwarmMCPServerName, "ace_read"), swarmPol); dec.Decision != "allow" {
+		t.Fatalf("swarm call_mcp_tool(%s, ace_read) = %+v, want allow", SwarmMCPServerName, dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(callMCP(DefaultMCPServerName, "ace_read"), swarmPol); dec.Decision != "deny" {
+		t.Fatalf("swarm call_mcp_tool(%s, ace_read) = %+v, want deny", DefaultMCPServerName, dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(callMCP(SwarmMCPServerName, "ace_read"), regPol); dec.Decision != "deny" {
+		t.Fatalf("regular call_mcp_tool(%s, ace_read) = %+v, want deny", SwarmMCPServerName, dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(callMCP(DefaultMCPServerName, "ace_read"), regPol); dec.Decision != "allow" {
+		t.Fatalf("regular call_mcp_tool(%s, ace_read) = %+v, want allow", DefaultMCPServerName, dec)
+	}
+}
+
+func TestACPStdioSkipsSetModeForEphemeralAndDisableAllTools(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 15, 0, 0, time.UTC))
+
+	runCase := func(t *testing.T, ephemeral, disableAllTools bool, wantModes []SessionSetModeParams) {
+		t.Helper()
+		srvIn, cliIn := io.Pipe()
+		cliOut, srvOut := io.Pipe()
+
+		var modeMu sync.Mutex
+		var gotModes []SessionSetModeParams
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			sc := bufio.NewScanner(srvIn)
+			for sc.Scan() {
+				var msg WireMessage
+				if err := json.Unmarshal(sc.Bytes(), &msg); err != nil {
+					continue
+				}
+				if msg.Method == "session/set_mode" {
+					var p SessionSetModeParams
+					if err := json.Unmarshal(msg.Params, &p); err == nil {
+						modeMu.Lock()
+						gotModes = append(gotModes, p)
+						modeMu.Unlock()
+					}
+				}
+				resp := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"result":{}}`+"\n", string(msg.ID))
+				if _, err := io.WriteString(srvOut, resp); err != nil {
+					return
+				}
+			}
+		}()
+
+		const acpSID = "acp-mode-1"
+		w := &Worker{
+			stdin:      cliIn,
+			stderrRing: &Ring64K{},
+			clock:      fc,
+			pending:    make(map[string]*pendingCall),
+			sessionMeta: map[string]*acpSessionMeta{
+				acpSID: {
+					hasModes:       true,
+					currentModeID:  "default",
+					availableModes: []string{"default", "plan", "accept-edits"},
+				},
+			},
+			activityCh: make(chan struct{}, 1),
+			lastAct:    fc.Now(),
+			turnSem:    make(chan struct{}, 1),
+			stdoutDone: make(chan struct{}),
+			stderrDone: make(chan struct{}),
+			waitDone:   make(chan struct{}),
+		}
+		go w.readStdout(cliOut)
+		defer func() {
+			if err := cliIn.Close(); err != nil {
+				t.Errorf("close cliIn: %v", err)
+			}
+			<-srvDone
+			if err := srvOut.Close(); err != nil {
+				t.Errorf("close srvOut: %v", err)
+			}
+			<-w.stdoutDone
+			if err := cliOut.Close(); err != nil {
+				t.Errorf("close cliOut: %v", err)
+			}
+			if err := srvIn.Close(); err != nil {
+				t.Errorf("close srvIn: %v", err)
+			}
+		}()
+
+		drv := &acpStdioDriver{
+			worker: w,
+			cfg: SessionConfig{
+				Ephemeral:       ephemeral,
+				DisableAllTools: disableAllTools,
+			},
+			sessModels:  make(map[string]*SessionModelsState),
+			sessConfigs: make(map[string][]SessionConfigOption),
+		}
+		if err := drv.syncSessionModelAndMode(ctx, acpSID, "", "ask_plan", ""); err != nil {
+			t.Fatalf("syncSessionModelAndMode: %v", err)
+		}
+
+		modeMu.Lock()
+		gotCopy := append([]SessionSetModeParams(nil), gotModes...)
+		modeMu.Unlock()
+		if !reflect.DeepEqual(gotCopy, wantModes) {
+			t.Fatalf("session/set_mode calls = %+v, want %+v", gotCopy, wantModes)
+		}
+	}
+
+	t.Run("ephemeral_skips_set_mode", func(t *testing.T) {
+		runCase(t, true, false, nil)
+	})
+	t.Run("disable_all_tools_skips_set_mode", func(t *testing.T) {
+		runCase(t, false, true, nil)
+	})
+	t.Run("interactive_ask_plan_calls_set_mode_plan", func(t *testing.T) {
+		runCase(t, false, false, []SessionSetModeParams{{SessionID: "acp-mode-1", ModeID: "plan"}})
+	})
+}
+
+func TestPreToolUseSwarmMaxToolStepsAndDenySubagent(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 20, 0, 0, time.UTC))
+
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithToolVisibilityLister(func(v mcp.ToolVisibilityContext) []mcp.ToolDefinition {
+			if v.IsSwarmWorker {
+				return []mcp.ToolDefinition{
+					{Name: "ace_read"},
+					{Name: "ace_shell"},
+					{Name: "ace_swarm_post"},
+					{Name: "ace_swarm_board"},
+				}
+			}
+			return mcp.DefaultRegistry().ListToolsForContext(v)
+		}),
+		WithDriverFactory("swarm_budget_stub", func(_ context.Context, _ SessionConfig, limits DriverLimits) (EngineDriver, error) {
+			return &stubControlledSubprocDriver{
+				pid:      4101,
+				clock:    limits.Clock,
+				lastUsed: limits.Clock.Now(),
+				onPrompt: func(_ context.Context, _ string) (SessionPromptResult, error) {
+					return SessionPromptResult{Text: "turn-done", StopReason: "end_turn"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	prof := defaultProfile()
+	prof.EnginePassthrough.DisableNativeTools = false
+
+	swarmSID := "s-swarm-budget"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    swarmSID,
+		EngineID:     "eng-sb",
+		EngineSpec:   config.EngineSpec{Kind: "swarm_budget_stub"},
+		ModelID:      "mod-sb",
+		Profile:      prof,
+		WorktreePath: worktree,
+		Mode:         "act",
+		MaxToolSteps: 2,
+		RuntimeDir:   runtimeDir,
+		Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+	}); err != nil {
+		t.Fatalf("RegisterSession swarm: %v", err)
+	}
+	flowSID := "s-flow-nosub"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    flowSID,
+		EngineID:     "eng-sb",
+		EngineSpec:   config.EngineSpec{Kind: "swarm_budget_stub"},
+		ModelID:      "mod-sb",
+		Profile:      prof,
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		Visibility:   &mcp.ToolVisibilityContext{IsFlowWorker: true},
+	}); err != nil {
+		t.Fatalf("RegisterSession flow: %v", err)
+	}
+	regSID := "s-reg-subok"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    regSID,
+		EngineID:     "eng-sb",
+		EngineSpec:   config.EngineSpec{Kind: "swarm_budget_stub"},
+		ModelID:      "mod-sb",
+		Profile:      prof,
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession regular: %v", err)
+	}
+
+	swarmPol, ok := mgr.PreToolUsePolicyLookup(swarmSID)
+	if !ok || !swarmPol.DenySubagent {
+		t.Fatalf("PreToolUsePolicyLookup(swarm) = (ok=%v, DenySubagent=%v), want (true, true)", ok, swarmPol.DenySubagent)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, swarmPol); dec.Decision != "allow" {
+		t.Fatalf("step 1 ace_read = %+v, want allow", dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_shell"}, swarmPol); dec.Decision != "allow" {
+		t.Fatalf("step 2 ace_shell = %+v, want allow", dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, swarmPol); dec.Decision != "deny" || !strings.Contains(dec.Reason, "max_tool_steps") {
+		t.Fatalf("step 3 ace_read = %+v, want deny with max_tool_steps", dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_swarm_post"}, swarmPol); dec.Decision != "allow" {
+		t.Fatalf("post-exhaustion ace_swarm_post = %+v, want allow", dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_swarm_board"}, swarmPol); dec.Decision != "allow" {
+		t.Fatalf("post-exhaustion ace_swarm_board = %+v, want allow", dec)
+	}
+
+	// Next turn resets turnToolSteps to 0.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: swarmSID, TurnSeq: 1, UserPrompt: "next turn"}); err != nil {
+		t.Fatalf("RunTurn reset: %v", err)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, swarmPol); dec.Decision != "allow" {
+		t.Fatalf("after next turn reset ace_read = %+v, want allow", dec)
+	}
+
+	subReq := PreToolUseRequest{
+		ToolName:  "invoke_subagent",
+		ToolInput: json.RawMessage(`{"TypeName":"research","Workspace":"inherit"}`),
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(subReq, swarmPol); dec.Decision != "deny" || !strings.Contains(dec.Reason, "Flow/Swarm worker") {
+		t.Fatalf("swarm invoke_subagent = %+v, want deny mentioning Flow/Swarm worker", dec)
+	}
+	flowPol, ok := mgr.PreToolUsePolicyLookup(flowSID)
+	if !ok || !flowPol.DenySubagent {
+		t.Fatalf("PreToolUsePolicyLookup(flow) = (ok=%v, DenySubagent=%v), want (true, true)", ok, flowPol.DenySubagent)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(subReq, flowPol); dec.Decision != "deny" || !strings.Contains(dec.Reason, "Flow/Swarm worker") {
+		t.Fatalf("flow invoke_subagent = %+v, want deny mentioning Flow/Swarm worker", dec)
+	}
+	regPol, ok := mgr.PreToolUsePolicyLookup(regSID)
+	if !ok || regPol.DenySubagent {
+		t.Fatalf("PreToolUsePolicyLookup(regular) = (ok=%v, DenySubagent=%v), want (true, false)", ok, regPol.DenySubagent)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(subReq, regPol); dec.Decision != "allow" {
+		t.Fatalf("regular invoke_subagent = %+v, want allow", dec)
+	}
+}
+
+func TestPersistTurnToolOutcomesSkipsMCPWrapperTools(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 25, 0, 0, time.UTC))
+
+	store, _ := openACPStore(t, filepath.Join(base, "outcomes-db"), fc)
+	sid := "s-outcomes-skip-wrapper"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	mgr := NewWorkerManager(WithClock(fc), WithStore(store))
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-out",
+		EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:      "mod-out",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	ms.mu.Lock()
+	ms.activeTurn = newLiveTurnState(1, fc.Now().UnixMilli())
+	ms.activeTurn.tools = []TurnToolTrace{
+		{ID: "t-wrap-1", Name: "call_mcp_tool", Status: "failed", OutputPreview: "wrapper fail 1"},
+		{ID: "t-wrap-2", Name: "mcp_tool", Status: "failed", OutputPreview: "wrapper fail 2"},
+		{ID: "t-wrap-3", Name: "use_mcp_tool", Status: "failed", OutputPreview: "wrapper fail 3"},
+		{ID: "t-native-1", Name: "native_grep", Status: "failed", OutputPreview: "rg exit status 2"},
+	}
+	cfg := ms.cfg
+	ms.mu.Unlock()
+
+	mgr.persistTurnToolOutcomes(ctx, ms, cfg, 1)
+
+	rows, err := store.Reader().QueryContext(ctx, `SELECT summary_text, payload_json FROM events WHERE session_id = ? AND kind = 'tool_failure' ORDER BY seq ASC;`, sid)
+	if err != nil {
+		t.Fatalf("query tool_failure events: %v", err)
+	}
+	defer func() {
+		if cerr := rows.Close(); cerr != nil {
+			t.Errorf("close rows: %v", cerr)
+		}
+	}()
+	var summaries, payloads []string
+	for rows.Next() {
+		var summary string
+		var payload *string
+		if serr := rows.Scan(&summary, &payload); serr != nil {
+			t.Fatalf("scan event row: %v", serr)
+		}
+		summaries = append(summaries, summary)
+		if payload != nil {
+			payloads = append(payloads, *payload)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows.Err: %v", err)
+	}
+	if len(summaries) != 1 {
+		t.Fatalf("tool_failure row count = %d (%v), want 1", len(summaries), summaries)
+	}
+	if !strings.Contains(summaries[0], "native_grep") || len(payloads) != 1 || !strings.Contains(payloads[0], `"tool":"native_grep"`) {
+		t.Fatalf("tool_failure row = (summary=%q payload=%v), want native_grep only", summaries[0], payloads)
+	}
+}
+
+func TestOpenAIHTTPReasoningEffort400FallbackMemoizedAcrossSteps(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 30, 0, 0, time.UTC))
+
+	var reqMu sync.Mutex
+	var efforts []string
+	var http400Count atomic.Int32
+	var acceptedSteps atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqMu.Lock()
+		efforts = append(efforts, creq.ReasoningEffort)
+		reqMu.Unlock()
+
+		if creq.ReasoningEffort == "xhigh" {
+			http400Count.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			if _, werr := io.WriteString(w, `{"error":{"message":"unsupported reasoning_effort: xhigh"}}`); werr != nil {
+				t.Errorf("write 400 body: %v", werr)
+			}
+			return
+		}
+
+		step := acceptedSteps.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if step == 1 {
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{map[string]any{
+							"index": 0,
+							"id":    "call_eff_1",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "ace_read",
+								"arguments": `{"path":"a.go"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+			return
+		}
+		writeOpenAISSEChunk(t, w, flusher, map[string]any{
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         map[string]any{"content": "memoized-ok"},
+				"finish_reason": "stop",
+			}},
+		})
+		writeOpenAISSEDone(t, w, flusher)
+	}))
+	defer srv.Close()
+
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(_ context.Context, _, _, _ string, _ json.RawMessage) (mcp.CallToolResult, error) {
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "ok"}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	sid := "s-openai-effort-memo"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "openai-memo",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, SupportsReasoningEffort: true},
+		ModelID:      "m-memo",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		Effort:       "xhigh",
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "two-step tool turn"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.AssistantText != "memoized-ok" || res.ToolCalls != 1 {
+		t.Fatalf("RunTurn outcome = (text=%q tools=%d), want (memoized-ok, 1)", res.AssistantText, res.ToolCalls)
+	}
+	if got400 := http400Count.Load(); got400 != 1 {
+		t.Fatalf("HTTP 400 count = %d, want 1 (step 2 must reuse memoized fallback without extra 400)", got400)
+	}
+	reqMu.Lock()
+	gotEfforts := append([]string(nil), efforts...)
+	reqMu.Unlock()
+	wantEfforts := []string{"xhigh", "high", "high"}
+	if !reflect.DeepEqual(gotEfforts, wantEfforts) {
+		t.Fatalf("reasoning_effort sequence = %v, want %v", gotEfforts, wantEfforts)
+	}
+	if gotCur := mgr.CurrentSessionEffort(sid); gotCur != "xhigh" {
+		t.Fatalf("CurrentSessionEffort = %q, want %q", gotCur, "xhigh")
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	ms.mu.Lock()
+	ei, ok := ms.driver.(EffortInspector)
+	acpSID := ms.acpSessionID
+	ms.mu.Unlock()
+	if !ok {
+		t.Fatal("expected openAIHTTPDriver to implement EffortInspector")
+	}
+	if gotLive := ei.CurrentEffort(acpSID); gotLive != "xhigh" {
+		t.Fatalf("driver.CurrentEffort = %q, want %q", gotLive, "xhigh")
+	}
+}
+
+func TestSubprocessDepthNormalizationReviewerVsRoot(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 35, 0, 0, time.UTC))
+
+	var depthMu sync.Mutex
+	seenDepths := make(map[string]int)
+	var pidSeq atomic.Int32
+	pidSeq.Store(5100)
+
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithMaxConcurrentSubprocesses(2), // 1 top-level (depth 0) slot + 1 child-reserved (depth >= 1) slot
+		WithDriverFactory("depth_norm_stub", func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+			depthMu.Lock()
+			seenDepths[cfg.SessionID] = cfg.SubprocessDepth
+			depthMu.Unlock()
+			return &stubControlledSubprocDriver{
+				pid:      int(pidSeq.Add(1)),
+				clock:    limits.Clock,
+				lastUsed: limits.Clock.Now(),
+				onPrompt: func(_ context.Context, _ string) (SessionPromptResult, error) {
+					return SessionPromptResult{Text: "ok", StopReason: "end_turn"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	// 1. wrapSubprocessFactory preserves raw depth 0 on root sessions (occupying the single top-level slot).
+	rootCfg := SessionConfig{
+		SessionID:       "s-root-depth0",
+		EngineID:        "eng-d",
+		EngineSpec:      config.EngineSpec{Kind: "depth_norm_stub"},
+		ModelID:         "mod-d",
+		Profile:         defaultProfile(),
+		WorktreePath:    worktree,
+		SubprocessDepth: 0,
+		RuntimeDir:      runtimeDir,
+	}
+	if err := mgr.RegisterSession(rootCfg); err != nil {
+		t.Fatalf("RegisterSession root: %v", err)
+	}
+	rootFactory := mgr.wrapSubprocessFactory(func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+		depthMu.Lock()
+		seenDepths[cfg.SessionID] = cfg.SubprocessDepth
+		depthMu.Unlock()
+		return &stubControlledSubprocDriver{
+			pid:      int(pidSeq.Add(1)),
+			clock:    limits.Clock,
+			lastUsed: limits.Clock.Now(),
+		}, nil
+	})
+	rootDrv, err := rootFactory(ctx, rootCfg, DriverLimits{Clock: fc})
+	if err != nil {
+		t.Fatalf("rootFactory depth 0: %v", err)
+	}
+	defer rootDrv.Close()
+
+	// A second root session (depth 0) must NOT steal the child-reserved slot when 1 slot is already in use.
+	shortCtx, cancelShort := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancelShort()
+	if _, serr := rootFactory(shortCtx, SessionConfig{
+		SessionID:       "s-root-blocked",
+		EngineID:        "eng-d",
+		EngineSpec:      config.EngineSpec{Kind: "depth_norm_stub"},
+		ModelID:         "mod-d",
+		Profile:         defaultProfile(),
+		WorktreePath:    worktree,
+		SubprocessDepth: 0,
+		RuntimeDir:      runtimeDir,
+	}, DriverLimits{Clock: fc}); !errors.Is(serr, context.DeadlineExceeded) {
+		t.Fatalf("second root (depth 0) err = %v, want context.DeadlineExceeded", serr)
+	}
+
+	// 2. SpawnReviewerSession normalizes SubprocessDepth <= 0 to 1, allowing it to claim the child-reserved slot.
+	revSID, err := mgr.SpawnReviewerSession(ctx, SessionConfig{
+		SessionID:       "s-rev-depth0",
+		EngineID:        "eng-d",
+		EngineSpec:      config.EngineSpec{Kind: "depth_norm_stub"},
+		ModelID:         "mod-d",
+		Profile:         defaultProfile(),
+		WorktreePath:    worktree,
+		SubprocessDepth: 0,
+		RuntimeDir:      runtimeDir,
+	})
+	if err != nil || revSID == "" {
+		t.Fatalf("SpawnReviewerSession(depth=0) = (%q, %v), want non-empty sid and nil err", revSID, err)
+	}
+
+	depthMu.Lock()
+	rootSeen := seenDepths["s-root-depth0"]
+	revSeen := seenDepths["s-rev-depth0"]
+	depthMu.Unlock()
+	if rootSeen != 0 {
+		t.Fatalf("root session SubprocessDepth seen by factory = %d, want 0", rootSeen)
+	}
+	if revSeen != 1 {
+		t.Fatalf("reviewer session SubprocessDepth seen by factory = %d, want 1", revSeen)
+	}
+	revMS, err := mgr.getSession("s-rev-depth0")
+	if err != nil {
+		t.Fatalf("getSession reviewer: %v", err)
+	}
+	revMS.mu.Lock()
+	gotRevDepth := revMS.cfg.SubprocessDepth
+	revMS.mu.Unlock()
+	if gotRevDepth != 1 {
+		t.Fatalf("reviewer managedSession.cfg.SubprocessDepth = %d, want 1", gotRevDepth)
+	}
+}
+
+// r2ForkStubDriver layers a working ForkSession onto stubControlledSubprocDriver so
+// SpawnReadOnlySubtask can be exercised without a real engine subprocess.
+type r2ForkStubDriver struct {
+	*stubControlledSubprocDriver
+}
+
+func (d *r2ForkStubDriver) ForkSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.Touch()
+	return "r2-fork-" + p.SessionID, nil
+}
+
+// TestCarbonR2ACPFixes pins the Carbon R2 ACP fixes: nested worker subprocess depth,
+// per-turn tool step override precedence, namespaced swarm MCP tools, skill-hit side
+// effects suppressed on budget denial, and plan recording after a mid-turn retry reset.
+func TestCarbonR2ACPFixes(t *testing.T) {
+	t.Run("NormalizeSessionConfigSubprocessDepth", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			depth     int
+			vis       *mcp.ToolVisibilityContext
+			wantDepth int
+		}{
+			{name: "flow worker depth 0", depth: 0, vis: &mcp.ToolVisibilityContext{IsFlowWorker: true}, wantDepth: 1},
+			{name: "swarm worker depth 0", depth: 0, vis: &mcp.ToolVisibilityContext{IsSwarmWorker: true}, wantDepth: 1},
+			{name: "swarm worker negative depth", depth: -3, vis: &mcp.ToolVisibilityContext{IsSwarmWorker: true}, wantDepth: 1},
+			{name: "flow worker explicit depth 2", depth: 2, vis: &mcp.ToolVisibilityContext{IsFlowWorker: true}, wantDepth: 2},
+			{name: "root interactive depth 0", depth: 0, vis: nil, wantDepth: 0},
+			{name: "root interactive non-worker visibility", depth: 0, vis: &mcp.ToolVisibilityContext{}, wantDepth: 0},
+		}
+		for _, tc := range cases {
+			cfg := normalizeSessionConfig(SessionConfig{
+				SessionID:       "s-r2-norm-" + strings.ReplaceAll(tc.name, " ", "-"),
+				SubprocessDepth: tc.depth,
+				Visibility:      tc.vis,
+			})
+			if cfg.SubprocessDepth != tc.wantDepth {
+				t.Fatalf("%s: normalizeSessionConfig SubprocessDepth = %d, want %d", tc.name, cfg.SubprocessDepth, tc.wantDepth)
+			}
+		}
+	})
+
+	t.Run("SpawnReadOnlySubtaskSubprocessDepth", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		ctx := context.Background()
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 40, 0, 0, time.UTC))
+
+		var pidSeq atomic.Int32
+		pidSeq.Store(4300)
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithDriverFactory("r2_fork_stub", func(_ context.Context, _ SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				return &r2ForkStubDriver{stubControlledSubprocDriver: &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+				}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		prof := defaultProfile()
+		prof.ContextPolicy.SubtaskPrefixSharing = true
+		registerParent := func(sid string, depth int) {
+			t.Helper()
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       sid,
+				EngineID:        "eng-r2-fork",
+				EngineSpec:      config.EngineSpec{Kind: "r2_fork_stub", SupportsSessionFork: true},
+				ModelID:         "mod-r2-fork",
+				Profile:         prof,
+				WorktreePath:    worktree,
+				Mode:            "act",
+				SubprocessDepth: depth,
+				RuntimeDir:      runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", sid, err)
+			}
+			if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm fork parent"}); err != nil {
+				t.Fatalf("RunTurn %s: %v", sid, err)
+			}
+		}
+		registerParent("s-r2-fork-root", 0)
+		registerParent("s-r2-fork-nested", 1)
+
+		cases := []struct {
+			parent, child string
+			wantDepth     int
+		}{
+			{parent: "s-r2-fork-root", child: "s-r2-fork-child-a", wantDepth: 1},
+			{parent: "s-r2-fork-nested", child: "s-r2-fork-child-b", wantDepth: 2},
+		}
+		for _, tc := range cases {
+			forkedSID, err := mgr.SpawnReadOnlySubtask(ctx, tc.parent, tc.child)
+			if err != nil || forkedSID != "r2-fork-"+tc.child {
+				t.Fatalf("SpawnReadOnlySubtask(%s, %s) = (%q, %v), want (%q, nil)", tc.parent, tc.child, forkedSID, err, "r2-fork-"+tc.child)
+			}
+			childMS, gerr := mgr.getSession(tc.child)
+			if gerr != nil {
+				t.Fatalf("getSession %s: %v", tc.child, gerr)
+			}
+			childMS.mu.Lock()
+			gotDepth := childMS.cfg.SubprocessDepth
+			childMS.mu.Unlock()
+			if gotDepth != tc.wantDepth {
+				t.Fatalf("%s SubprocessDepth = %d, want %d", tc.child, gotDepth, tc.wantDepth)
+			}
+		}
+	})
+
+	t.Run("PreToolUsePolicyLookupHonorsTurnMaxToolStepsOverride", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		ctx := context.Background()
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 45, 0, 0, time.UTC))
+
+		type attemptObs struct {
+			attempt        int
+			firstAllow     bool
+			secondDecision PreToolUseDecision
+			postAllow      bool
+			turnToolSteps  int
+		}
+
+		runCase := func(t *testing.T, sid string, cfgMaxToolSteps int, forceRetry bool) []attemptObs {
+			t.Helper()
+			var obsMu sync.Mutex
+			var observed []attemptObs
+			var attempts atomic.Int32
+			var pidSeq atomic.Int32
+			pidSeq.Store(4400)
+			var mgr *WorkerManager
+			mgr = NewWorkerManager(
+				WithClock(fc),
+				WithToolVisibilityLister(func(v mcp.ToolVisibilityContext) []mcp.ToolDefinition {
+					if v.IsSwarmWorker {
+						return []mcp.ToolDefinition{
+							{Name: "ace_read"},
+							{Name: "ace_shell"},
+							{Name: "ace_swarm_post"},
+							{Name: "ace_swarm_board"},
+						}
+					}
+					return mcp.DefaultRegistry().ListToolsForContext(v)
+				}),
+				WithDriverFactory("r2_budget_stub", func(_ context.Context, _ SessionConfig, limits DriverLimits) (EngineDriver, error) {
+					return &stubControlledSubprocDriver{
+						pid:      int(pidSeq.Add(1)),
+						clock:    limits.Clock,
+						lastUsed: limits.Clock.Now(),
+						onPrompt: func(_ context.Context, _ string) (SessionPromptResult, error) {
+							attempt := int(attempts.Add(1))
+							pol, ok := mgr.PreToolUsePolicyLookup(sid)
+							if !ok {
+								return SessionPromptResult{}, fmt.Errorf("PreToolUsePolicyLookup(%s) returned ok=false", sid)
+							}
+							first := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, pol)
+							second := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, pol)
+							post := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_swarm_post"}, pol)
+							ms, merr := mgr.getSession(sid)
+							if merr != nil {
+								return SessionPromptResult{}, fmt.Errorf("getSession(%s): %w", sid, merr)
+							}
+							ms.mu.Lock()
+							steps := ms.turnToolSteps
+							ms.mu.Unlock()
+							obsMu.Lock()
+							observed = append(observed, attemptObs{
+								attempt:        attempt,
+								firstAllow:     first.Decision == "allow",
+								secondDecision: second,
+								postAllow:      post.Decision == "allow",
+								turnToolSteps:  steps,
+							})
+							obsMu.Unlock()
+							if forceRetry && attempt == 1 {
+								// Whitespace-only text with zero tool calls is ErrEmptySuccess, which RunTurn retries.
+								return SessionPromptResult{Text: "   ", StopReason: "end_turn"}, nil
+							}
+							return SessionPromptResult{Text: "r2-budget-ok", StopReason: "end_turn"}, nil
+						},
+					}, nil
+				}),
+			)
+			t.Cleanup(func() { mgr.Shutdown(ctx) })
+
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:    sid,
+				EngineID:     "eng-r2-budget",
+				EngineSpec:   config.EngineSpec{Kind: "r2_budget_stub"},
+				ModelID:      "mod-r2-budget",
+				Profile:      defaultProfile(),
+				WorktreePath: worktree,
+				Mode:         "act",
+				MaxToolSteps: cfgMaxToolSteps,
+				RuntimeDir:   runtimeDir,
+				Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", sid, err)
+			}
+			if _, err := mgr.RunTurn(ctx, TurnRequest{
+				SessionID:            sid,
+				TurnSeq:              1,
+				UserPrompt:           "tool budget override",
+				MaxToolStepsOverride: 1,
+			}); err != nil {
+				t.Fatalf("RunTurn %s (cfg.MaxToolSteps=%d): %v", sid, cfgMaxToolSteps, err)
+			}
+			ms, gerr := mgr.getSession(sid)
+			if gerr != nil {
+				t.Fatalf("getSession %s after turn: %v", sid, gerr)
+			}
+			ms.mu.Lock()
+			afterSteps, afterMax := ms.turnToolSteps, ms.turnMaxToolSteps
+			ms.mu.Unlock()
+			if afterMax != 0 || afterSteps != 0 {
+				t.Fatalf("after RunTurn turnMaxToolSteps=%d turnToolSteps=%d, want 0 and 0", afterMax, afterSteps)
+			}
+			obsMu.Lock()
+			defer obsMu.Unlock()
+			return append([]attemptObs(nil), observed...)
+		}
+
+		// cfg.MaxToolSteps == 0: only the override creates a budget, and the retry attempt
+		// must start again from turnToolSteps == 0.
+		zeroObs := runCase(t, "s-r2-budget-zero", 0, true)
+		if len(zeroObs) != 2 {
+			t.Fatalf("cfg.MaxToolSteps=0 attempts = %d, want 2 (initial + retry)", len(zeroObs))
+		}
+		for _, ob := range zeroObs {
+			if !ob.firstAllow {
+				t.Fatalf("attempt %d first ace_read denied, want allow under override budget 1", ob.attempt)
+			}
+			if ob.secondDecision.Decision != "deny" || !strings.Contains(ob.secondDecision.Reason, "max_tool_steps (1)") {
+				t.Fatalf("attempt %d second ace_read = %+v, want deny mentioning max_tool_steps (1)", ob.attempt, ob.secondDecision)
+			}
+			if !ob.postAllow {
+				t.Fatalf("attempt %d ace_swarm_post denied, want exempt allow", ob.attempt)
+			}
+			if ob.turnToolSteps != 1 {
+				t.Fatalf("attempt %d turnToolSteps = %d, want 1", ob.attempt, ob.turnToolSteps)
+			}
+		}
+		if zeroObs[1].attempt != 2 {
+			t.Fatalf("retry attempt number = %d, want 2", zeroObs[1].attempt)
+		}
+
+		// cfg.MaxToolSteps == 5: the override of 1 must still win over the higher config value.
+		highObs := runCase(t, "s-r2-budget-high", 5, false)
+		if len(highObs) != 1 {
+			t.Fatalf("cfg.MaxToolSteps=5 attempts = %d, want 1", len(highObs))
+		}
+		if !highObs[0].firstAllow || highObs[0].secondDecision.Decision != "deny" ||
+			!strings.Contains(highObs[0].secondDecision.Reason, "max_tool_steps (1)") || highObs[0].turnToolSteps != 1 {
+			t.Fatalf("cfg.MaxToolSteps=5 first attempt = %+v, want override budget 1 enforced", highObs[0])
+		}
+	})
+
+	t.Run("DirectNamespacedSwarmMCPTools", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 50, 0, 0, time.UTC))
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithToolVisibilityLister(func(v mcp.ToolVisibilityContext) []mcp.ToolDefinition {
+				if v.IsSwarmWorker {
+					return []mcp.ToolDefinition{
+						{Name: "ace_read"},
+						{Name: "ace_swarm_post"},
+						{Name: "ace_swarm_board"},
+					}
+				}
+				return mcp.DefaultRegistry().ListToolsForContext(v)
+			}),
+		)
+		defer mgr.Shutdown(context.Background())
+
+		swarmSID := "s-r2-swarm-direct"
+		regSID := "s-r2-regular-direct"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    swarmSID,
+			EngineID:     "eng-r2-direct",
+			EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+			ModelID:      "mod-r2-direct",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+			Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+		}); err != nil {
+			t.Fatalf("RegisterSession swarm: %v", err)
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    regSID,
+			EngineID:     "eng-r2-direct",
+			EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+			ModelID:      "mod-r2-direct",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession regular: %v", err)
+		}
+
+		swarmPol, ok := mgr.PreToolUsePolicyLookup(swarmSID)
+		if !ok {
+			t.Fatal("PreToolUsePolicyLookup(swarm) returned ok=false")
+		}
+		regPol, ok := mgr.PreToolUsePolicyLookup(regSID)
+		if !ok {
+			t.Fatal("PreToolUsePolicyLookup(regular) returned ok=false")
+		}
+
+		direct := func(tool string) PreToolUseRequest {
+			return PreToolUseRequest{ToolName: tool}
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(direct("mcp__ace-swarm__ace_read"), swarmPol); dec.Decision != "allow" {
+			t.Fatalf("swarm mcp__ace-swarm__ace_read = %+v, want allow", dec)
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(direct("mcp__ace-swarm__ace_swarm_post"), swarmPol); dec.Decision != "allow" {
+			t.Fatalf("swarm mcp__ace-swarm__ace_swarm_post = %+v, want allow", dec)
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(direct("mcp__ace__ace_read"), swarmPol); dec.Decision != "deny" || dec.Reason != "MCP server not allowlisted" {
+			t.Fatalf("swarm mcp__ace__ace_read = %+v, want deny with MCP server not allowlisted", dec)
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(direct("mcp__ace-swarm__ace_read"), regPol); dec.Decision != "deny" || dec.Reason != "MCP server not allowlisted" {
+			t.Fatalf("regular mcp__ace-swarm__ace_read = %+v, want deny with MCP server not allowlisted", dec)
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(direct("mcp__ace__ace_read"), regPol); dec.Decision != "allow" {
+			t.Fatalf("regular mcp__ace__ace_read = %+v, want allow", dec)
+		}
+		if !isMacroToolName("mcp__ace-swarm__ace_macro") {
+			t.Fatal(`isMacroToolName("mcp__ace-swarm__ace_macro") = false, want true`)
+		}
+		if !isMacroToolName("mcp__ace__ace_macro") || !isMacroToolName("ace_macro") {
+			t.Fatal("isMacroToolName must still accept ace_macro and mcp__ace__ace_macro")
+		}
+		if isMacroToolName("mcp__ace-swarm__ace_read") {
+			t.Fatal(`isMacroToolName("mcp__ace-swarm__ace_read") = true, want false`)
+		}
+	})
+
+	t.Run("SkillReadSkippedWhenStepBudgetDenied", func(t *testing.T) {
+		mountDir := filepath.Join(t.TempDir(), "skills")
+		skillFile := filepath.Join(mountDir, "deploy-guard", "SKILL.md")
+		var hits []string
+		denyPol := PreToolUsePolicy{
+			SkillsMountDir: mountDir,
+			OnSkillRead:    func(slug string) { hits = append(hits, slug) },
+			CheckToolStepBudget: func(string) (bool, string) {
+				return false, "max_tool_steps (1) reached"
+			},
+		}
+
+		mcpReq := PreToolUseRequest{
+			ToolName:  "ace_read",
+			ToolInput: json.RawMessage(fmt.Sprintf(`{"Path":%q}`, skillFile)),
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(mcpReq, denyPol); dec.Decision != "deny" || dec.Reason != "max_tool_steps (1) reached" {
+			t.Fatalf("budget-denied ace_read = %+v, want deny with max_tool_steps (1) reached", dec)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("OnSkillRead hits after denied ace_read = %v, want none", hits)
+		}
+
+		nativeReq := PreToolUseRequest{
+			ToolName:  "read_file",
+			ToolInput: json.RawMessage(fmt.Sprintf(`{"file_path":%q}`, skillFile)),
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(nativeReq, denyPol); dec.Decision != "deny" || dec.Reason != "max_tool_steps (1) reached" {
+			t.Fatalf("budget-denied read_file = %+v, want deny with max_tool_steps (1) reached", dec)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("OnSkillRead hits after denied read_file = %v, want none", hits)
+		}
+
+		// Positive control: an allowed ace_read still reports the skill hit.
+		allowPol := denyPol
+		allowPol.CheckToolStepBudget = func(string) (bool, string) { return true, "" }
+		if dec := EvaluatePreToolUseRequestWithPolicy(mcpReq, allowPol); dec.Decision != "allow" {
+			t.Fatalf("budget-allowed ace_read = %+v, want allow", dec)
+		}
+		if len(hits) != 1 || hits[0] != "deploy-guard" {
+			t.Fatalf("OnSkillRead hits after allowed ace_read = %v, want [deploy-guard]", hits)
+		}
+	})
+
+	t.Run("LiveTurnStateResetClearsPlanRecorded", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		ctx := context.Background()
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 55, 0, 0, time.UTC))
+		var planMu sync.Mutex
+		var planCalls []string
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithPlanRecorder(func(sessionID string) bool {
+				planMu.Lock()
+				planCalls = append(planCalls, sessionID)
+				planMu.Unlock()
+				return true
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sid := "s-r2-plan-reset"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-r2-plan",
+			EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+			ModelID:      "mod-r2-plan",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+		ms, err := mgr.getSession(sid)
+		if err != nil {
+			t.Fatalf("getSession %s: %v", sid, err)
+		}
+
+		st := newLiveTurnState(1, 1000)
+		st.planRecorded = true
+		st.phase = "streaming"
+		seqBefore := st.updateSeq
+		if got := st.reset(2000); got != seqBefore+1 {
+			t.Fatalf("reset updateSeq = %d, want %d", got, seqBefore+1)
+		}
+		if st.planRecorded {
+			t.Fatal("liveTurnState.reset left planRecorded=true")
+		}
+		if st.phase != "starting" || st.startedAtMS != 2000 {
+			t.Fatalf("reset state = (phase=%q, startedAtMS=%d), want (starting, 2000)", st.phase, st.startedAtMS)
+		}
+
+		// A retried attempt must be able to report a fresh <plan> block after the reset.
+		ms.mu.Lock()
+		ms.activeTurn = st
+		ms.activeTurn.planRecorded = true
+		ms.mu.Unlock()
+		mgr.recordPlanBlockFallback(ms, sid, "<plan>step one</plan>")
+		planMu.Lock()
+		gotCalls := append([]string(nil), planCalls...)
+		planMu.Unlock()
+		if len(gotCalls) != 0 {
+			t.Fatalf("planRecorder calls before reset = %v, want none", gotCalls)
+		}
+
+		ms.mu.Lock()
+		ms.activeTurn.reset(3000)
+		ms.mu.Unlock()
+		mgr.recordPlanBlockFallback(ms, sid, "<plan>step two</plan>")
+		planMu.Lock()
+		gotCalls = append([]string(nil), planCalls...)
+		planMu.Unlock()
+		if len(gotCalls) != 1 || gotCalls[0] != sid {
+			t.Fatalf("planRecorder calls after reset = %v, want [%q]", gotCalls, sid)
+		}
+		ms.mu.Lock()
+		ms.activeTurn = nil
+		ms.mu.Unlock()
+	})
+}

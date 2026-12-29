@@ -1032,14 +1032,6 @@ func (e *FlowEngine) AddNodes(ctx context.Context, runID string, nodes []NodeSpe
 		if _, exists := existingNodes[n.ID]; exists {
 			return RunView{}, false, fmt.Errorf("%w: node id %q already exists in run %s", ErrInvalidNodeSpec, n.ID, runID)
 		}
-		var one int
-		qerr := tx.QueryRowContext(ctx, `SELECT 1 FROM flow_nodes WHERE id = ? LIMIT 1;`, n.ID).Scan(&one)
-		if qerr == nil {
-			return RunView{}, false, fmt.Errorf("%w: duplicate global node id %q", ErrInvalidNodeSpec, n.ID)
-		}
-		if !errors.Is(qerr, sql.ErrNoRows) {
-			return RunView{}, false, fmt.Errorf("flow: check global node id %s: %w", n.ID, qerr)
-		}
 	}
 
 	newEdges, newWaves, maxNewWave, parents, err := validateAndPlanAddedGraph(runID, existingNodes, existingEdges, normNodes, newNodeSet, extraEdges)
@@ -1081,6 +1073,13 @@ func (e *FlowEngine) AddNodes(ctx context.Context, runID string, nodes []NodeSpe
 			n.FallbackEngineID, n.FallbackModelID, n.FallbackEffort,
 			ResolutionUnresolved, nowUnix,
 		); err != nil {
+			// flow_nodes is keyed by (run_id, id); while a deployment still carries the legacy
+			// single-column PRIMARY KEY on flow_nodes.id, cross-run reuse of a logical node id
+			// surfaces as a raw UNIQUE violation. Map it to ErrInvalidNodeSpec so callers see a
+			// stable validation error instead of a storage failure.
+			if strings.Contains(err.Error(), "UNIQUE constraint failed: flow_nodes.id") {
+				return RunView{}, false, fmt.Errorf("%w: node id %q already exists (run %s)", ErrInvalidNodeSpec, n.ID, runID)
+			}
 			return RunView{}, false, fmt.Errorf("flow: insert flow_node %s: %w", n.ID, err)
 		}
 		var argvJSON, envJSON string

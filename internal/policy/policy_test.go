@@ -2623,3 +2623,325 @@ func TestRound2EnvInjectionExpansionAndWrapperHardening(t *testing.T) {
 		}
 	})
 }
+
+// TestManagedProjectWorktreeReadRootIsolation covers the managed project worktree read root:
+// <DataDir>/worktrees/<primary_project_id> is readable, while other projects' worktrees,
+// writes, deny-glob matches, and traversal in PrimaryProjectID stay denied.
+func TestManagedProjectWorktreeReadRootIsolation(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	projID := "proj-a"
+	otherID := "proj-b"
+	primaryWT := filepath.Join(dataDir, "worktrees", projID)
+	otherWT := filepath.Join(dataDir, "worktrees", otherID)
+	escapeWT := filepath.Join(dataDir, otherID) // what filepath.Join(dataDir, "worktrees", "../proj-b") yields
+	sessionWT := filepath.Join(t.TempDir(), "session-wt")
+	for _, d := range []string{
+		filepath.Join(primaryWT, "sub"),
+		otherWT,
+		escapeWT,
+		sessionWT,
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(primaryWT, "sub", "file.go"),
+		filepath.Join(primaryWT, "secret.age"),
+		filepath.Join(otherWT, "file.go"),
+		filepath.Join(escapeWT, "file.go"),
+	} {
+		if err := os.WriteFile(f, []byte("package p\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+
+	broker := policy.NewBroker(&config.DaemonConfig{
+		DataDir: dataDir,
+		Approvals: config.ApprovalsConfig{
+			DenyGlobs: config.DefaultDenyGlobs,
+		},
+	}, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	sctx := policy.SessionContext{
+		SessionID:        "s1",
+		PrimaryProjectID: &projID,
+		WorktreePath:     sessionWT,
+		Mode:             "act",
+		EditStrategyMode: "fuzzy_4stage",
+	}
+
+	// Positive control: the primary project's managed worktree is readable.
+	if err := broker.CheckPathAccess(sctx, filepath.Join(primaryWT, "sub", "file.go"), policy.AccessRead); err != nil {
+		t.Fatalf("primary managed worktree read unexpectedly denied: %v", err)
+	}
+
+	// Another project's managed worktree stays denied.
+	if err := broker.CheckPathAccess(sctx, filepath.Join(otherWT, "file.go"), policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("other project worktree read err=%v, want ErrPolicyDenied", err)
+	}
+
+	// AccessWrite is never widened: the managed worktree is outside ctx.WorktreePath.
+	if err := broker.CheckPathAccess(sctx, filepath.Join(primaryWT, "sub", "file.go"), policy.AccessWrite); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("managed worktree write err=%v, want ErrPolicyDenied", err)
+	}
+
+	// approvals.deny globs are still enforced inside the allowed managed worktree.
+	if err := broker.CheckPathAccess(sctx, filepath.Join(primaryWT, "secret.age"), policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("deny-glob read inside managed worktree err=%v, want ErrPolicyDenied", err)
+	}
+
+	// Traversal in PrimaryProjectID must not widen the read root.
+	travID := "../" + otherID
+	travCtx := sctx
+	travCtx.PrimaryProjectID = &travID
+	if err := broker.CheckPathAccess(travCtx, filepath.Join(escapeWT, "file.go"), policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("traversal project id read err=%v, want ErrPolicyDenied", err)
+	}
+
+	// Every unsafe project id shape is rejected by the path-segment guard.
+	for _, badID := range []string{"..", ".", projID + "/sub", `proj-a\sub`, "proj\x01a", "   "} {
+		bad := badID
+		badCtx := sctx
+		badCtx.PrimaryProjectID = &bad
+		if err := broker.CheckPathAccess(badCtx, filepath.Join(primaryWT, "sub", "file.go"), policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("unsafe project id %q read err=%v, want ErrPolicyDenied", badID, err)
+		}
+	}
+
+	// A projectless session keeps its scratch-only boundary.
+	projectlessCtx := sctx
+	projectlessCtx.PrimaryProjectID = nil
+	if err := broker.CheckPathAccess(projectlessCtx, filepath.Join(primaryWT, "sub", "file.go"), policy.AccessRead); !errors.Is(err, policy.ErrOutsideScratchBoundary) {
+		t.Fatalf("projectless read of managed worktree err=%v, want ErrOutsideScratchBoundary", err)
+	}
+}
+
+// TestOverlongShellArgPathToleratesOnlyNonSecurityArguments covers ENAMETOOLONG handling for
+// shell arguments whose path resolution fails because a component exceeds NAME_MAX: a long jq
+// filter containing '/' is allowed while mutation is blocked, but deny globs, daemon protected
+// dirs, and git-sensitive paths are still denied.
+func TestOverlongShellArgPathToleratesOnlyNonSecurityArguments(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	for _, d := range []string{filepath.Join(wt, ".git", "hooks"), filepath.Join(wt, "internal")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	broker := policy.NewBroker(&config.DaemonConfig{
+		DataDir: dataDir,
+		Approvals: config.ApprovalsConfig{
+			DenyGlobs: config.DefaultDenyGlobs,
+		},
+	}, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	projID := "demo"
+	readCtx := policy.SessionContext{
+		SessionID:              "s1",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		Mode:                   "act",
+		BlockShellFileMutation: true,
+	}
+	roCtx := readCtx
+	roCtx.EditStrategyMode = "read_only"
+	writeCtx := readCtx
+	writeCtx.BlockShellFileMutation = false
+
+	longSeg := strings.Repeat("a", 300)
+	jqFilter := `.["` + longSeg + `/b"]`
+
+	// Positive control: the >260-byte filter is tolerated in both mutation-blocked modes.
+	for _, tc := range []struct {
+		name string
+		ctx  policy.SessionContext
+	}{{"block_shell_file_mutation", readCtx}, {"read_only", roCtx}} {
+		cmd := "jq '" + jqFilter + "' internal/data.json"
+		if err := broker.CheckShellCommand(tc.ctx, cmd); err != nil {
+			t.Fatalf("mode=%s overlong jq filter denied: %v", tc.name, err)
+		}
+	}
+
+	// Adversarial: overlong arguments that hit a security check are still denied.
+	deniedCmds := []string{
+		"cat /run/secrets/" + longSeg,
+		"cat ~/.ssh/" + longSeg,
+		"cat .git/hooks/" + longSeg,
+		"cat " + filepath.Join(dataDir, "db") + "/" + longSeg,
+	}
+	for _, cmd := range deniedCmds {
+		if err := broker.CheckShellCommand(readCtx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("overlong security-relevant arg %q err=%v, want ErrPolicyDenied", cmd, err)
+		}
+	}
+
+	// Shell redirection blocking is not relaxed by the ENAMETOOLONG tolerance.
+	if err := broker.CheckShellCommand(readCtx, "echo x > "+filepath.Join(wt, "out.txt")); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("redirection in block_shell_file_mutation mode err=%v, want ErrPolicyDenied", err)
+	}
+
+	// ENAMETOOLONG is never tolerated when the shell may write files (write targets).
+	if err := broker.CheckShellCommand(writeCtx, "echo x > "+filepath.Join(wt, longSeg)); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("overlong write target err=%v, want ErrPolicyDenied", err)
+	}
+	if err := broker.CheckShellCommand(writeCtx, "jq '"+jqFilter+"' internal/data.json"); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("overlong arg in mutation-capable mode err=%v, want ErrPolicyDenied", err)
+	}
+}
+
+// TestOverlongShellArgPathResolvesSymlinksAndPathMaxOverflow is the Carbon P1-1 regression
+// suite for checkOverlongShellArgPath: an argument whose resolution fails with ENAMETOOLONG
+// must still be walked left-to-right from "/" with full symlink expansion, so a symlinked
+// parent pointing at a denied or protected directory is resolved before the over-long
+// component is tolerated, and a PATH_MAX overflow produced by normal-length segments fails
+// closed. The >255-byte jq filter positive control proves the tolerance itself still works.
+func TestOverlongShellArgPathResolvesSymlinksAndPathMaxOverflow(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	for _, d := range []string{
+		filepath.Join(wt, ".git", "hooks"),
+		filepath.Join(wt, "internal"),
+		filepath.Join(wt, "run", "ace-lab"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	broker := policy.NewBroker(&config.DaemonConfig{
+		DataDir: dataDir,
+		Approvals: config.ApprovalsConfig{
+			DenyGlobs: config.DefaultDenyGlobs,
+		},
+	}, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	projID := "demo"
+	readCtx := policy.SessionContext{
+		SessionID:              "s1",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		Mode:                   "act",
+		BlockShellFileMutation: true,
+	}
+
+	longSeg := strings.Repeat("a", 260)
+	jqFilter := `.["` + longSeg + `/b"]`
+
+	// Positive control: a legitimate >260-byte jq filter containing '/' is still allowed.
+	if err := broker.CheckShellCommand(readCtx, "jq '"+jqFilter+"' internal/data.json"); err != nil {
+		t.Fatalf("overlong jq filter denied: %v", err)
+	}
+
+	// Symlinks placed inside the worktree pointing at a benign directory (control) and at
+	// denied/protected directories (attack).
+	links := map[string]string{
+		"symok":    "internal",
+		"symdb":    filepath.Join(dataDir, "db"),
+		"symssh":   filepath.Join(homeDir, ".ssh"),
+		"symhooks": filepath.Join(".git", "hooks"),
+		"varrun":   "run",
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(wt, name)); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", name, target, err)
+		}
+	}
+
+	// Symlinked parent to a benign directory keeps the ENAMETOOLONG tolerance alive.
+	for _, arg := range []string{"symok/" + longSeg, "symok/" + longSeg + "/../file"} {
+		if err := broker.CheckShellCommand(readCtx, "cat "+arg); err != nil {
+			t.Fatalf("benign symlinked overlong arg %q denied: %v", arg, err)
+		}
+	}
+
+	// Attack: every symlink into a denied/protected directory is resolved before the
+	// over-long component is tolerated, in both the "<seg>" and "<seg>/../file" shapes.
+	deniedCases := []struct {
+		name    string
+		link    string
+		wantSub string
+	}{
+		{"daemon_db_dir", "symdb", "protected daemon db dir"},
+		{"home_ssh_deny_glob", "symssh", "matches deny glob"},
+		{"git_hooks", "symhooks", "targets protected git path"},
+	}
+	for _, tc := range deniedCases {
+		for _, arg := range []string{tc.link + "/" + longSeg, tc.link + "/" + longSeg + "/../file"} {
+			err := broker.CheckShellCommand(readCtx, "cat "+arg)
+			if !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("%s: overlong symlinked arg %q err=%v, want ErrPolicyDenied", tc.name, arg, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("%s: overlong symlinked arg %q err=%v, want message containing %q", tc.name, arg, err, tc.wantSub)
+			}
+		}
+	}
+
+	// OS symlinked parent directory: varrun -> run, and run/ace-lab is the daemon config dir.
+	cfgSymBroker := policy.NewBroker(&config.DaemonConfig{
+		DataDir: dataDir,
+		Approvals: config.ApprovalsConfig{
+			DenyGlobs: config.DefaultDenyGlobs,
+		},
+	}, policy.WithConfigDir(filepath.Join(wt, "run", "ace-lab")), policy.WithHomeDir(homeDir))
+	cfgArg := "varrun/ace-lab/" + longSeg
+	if err := cfgSymBroker.CheckShellCommand(readCtx, "cat "+cfgArg); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("symlinked config dir arg %q err=%v, want ErrPolicyDenied", cfgArg, err)
+	}
+	// Boundary control: escaping the protected dir through the same symlink is allowed.
+	if err := cfgSymBroker.CheckShellCommand(readCtx, "cat varrun/other/"+longSeg); err != nil {
+		t.Fatalf("symlinked benign sibling arg denied: %v", err)
+	}
+
+	// PATH_MAX overflow on normal-length segments (every component <= NAME_MAX) must fail
+	// closed instead of being tolerated: the on-disk chain is packed to just under PATH_MAX
+	// so the next Lstat overflows inside an existing directory.
+	seg200 := strings.Repeat("b", 200)
+	deepDir := filepath.Join(wt, "deep")
+	if err := os.Mkdir(deepDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", deepDir, err)
+	}
+	deepArg := "deep"
+	for {
+		next := filepath.Join(deepDir, seg200)
+		if len(next)+1 >= 4096 {
+			break
+		}
+		if err := os.Mkdir(next, 0o755); err != nil {
+			t.Fatalf("mkdir deep level %d: %v", len(next), err)
+		}
+		deepDir = next
+		deepArg += "/" + seg200
+	}
+	if pad := 4094 - len(deepDir); pad > 0 {
+		filler := strings.Repeat("c", pad)
+		next := filepath.Join(deepDir, filler)
+		if err := os.Mkdir(next, 0o755); err != nil {
+			t.Fatalf("mkdir deep pad %d: %v", len(next), err)
+		}
+		deepArg += "/" + filler
+	}
+	pathMaxArg := deepArg + "/" + seg200
+	for len(pathMaxArg) <= 4200 {
+		pathMaxArg += "/" + seg200
+	}
+	if err := broker.CheckShellCommand(readCtx, "cat "+pathMaxArg); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("PATH_MAX overflow arg (len=%d) err=%v, want ErrPolicyDenied", len(pathMaxArg), err)
+	} else if !strings.Contains(err.Error(), "lstat") {
+		t.Fatalf("PATH_MAX overflow arg err=%v, want underlying lstat error preserved", err)
+	}
+
+	// Rejections leave zero filesystem side effects behind.
+	sideEffectChecks := map[string]int{
+		filepath.Join(wt, "run", "ace-lab"): 0,
+		filepath.Join(dataDir, "db"):        0,
+		filepath.Join(homeDir, ".ssh"):      0,
+		filepath.Join(wt, ".git", "hooks"):  0,
+	}
+	for dir, want := range sideEffectChecks {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", dir, err)
+		}
+		if len(entries) != want {
+			t.Fatalf("%s has %d entries after rejected commands, want %d", dir, len(entries), want)
+		}
+	}
+}

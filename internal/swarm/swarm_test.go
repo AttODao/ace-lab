@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2654,4 +2655,362 @@ func TestSwarmHeterogeneousProfilesAndFallbackAddMemberCap(t *testing.T) {
 			t.Fatalf("persisted behavior_profile_id = %v, want lens-a/lens-fb-2=prof-fallback, lens-healthy=prof-default", persistedProf)
 		}
 	})
+}
+
+func TestApplyCollapsedQuotaFallbackTotalCapAndNoFallback(t *testing.T) {
+	ctx := context.Background()
+
+	newLens := func(id, engineID, modelID string) resolvedMemberPlan {
+		return resolvedMemberPlan{
+			memberID:  id,
+			title:     id,
+			roleKind:  RoleLens,
+			roleID:    config.RoleFast,
+			engineID:  engineID,
+			modelID:   modelID,
+			profileID: "prof-default",
+			maxSteps:  5,
+		}
+	}
+	noopHandler := func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "unused"}, nil
+	}
+
+	t.Run("fallback reroute cap is never exceeded", func(t *testing.T) {
+		h := newTestSwarmHarness(t, noopHandler, func(_ *Options, qg *stubQuotaGuard) {
+			qg.checks["eng-primary|model-fast"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "primary-bucket", Reason: "quota exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+				Bucket:         "primary-bucket",
+				FallbackEngine: "eng-fallback",
+				FallbackModel:  "model-fallback",
+			}
+		})
+
+		plans := []resolvedMemberPlan{
+			newLens("lens-healthy-1", "eng-healthy", "model-healthy"),
+			newLens("lens-healthy-2", "eng-healthy", "model-healthy"),
+			newLens("lens-fb-1", "eng-primary", "model-fast"),
+			newLens("lens-fb-2", "eng-primary", "model-fast"),
+			newLens("lens-fb-3", "eng-primary", "model-fast"),
+		}
+		out, anchor, rerouted, err := h.engine.applyCollapsedQuotaFallback(ctx, plans, nil, 2)
+		if err != nil {
+			t.Fatalf("applyCollapsedQuotaFallback: %v", err)
+		}
+		if anchor != nil {
+			t.Fatalf("anchor = %+v, want nil", anchor)
+		}
+		// fallbackMax is a hard total budget shared by healthy and rerouted lenses: the 2
+		// healthy lenses fill it, so no fallback lens is rerouted and len(out) never reaches 4.
+		if rerouted != 0 {
+			t.Fatalf("rerouted count = %d, want 0 (total cap already consumed by healthy lenses)", rerouted)
+		}
+		if len(out) != 2 {
+			t.Fatalf("returned lens count = %d, want 2 (strict total cap, never 4): %+v", len(out), out)
+		}
+		var reroutedLenses, healthyLenses int
+		keptHealthy := make([]string, 0, len(out))
+		for _, p := range out {
+			if p.rerouted {
+				reroutedLenses++
+				if p.engineID != "eng-fallback" || p.modelID != "model-fallback" {
+					t.Fatalf("rerouted lens %s = (%s, %s), want (eng-fallback, model-fallback)", p.memberID, p.engineID, p.modelID)
+				}
+				continue
+			}
+			healthyLenses++
+			keptHealthy = append(keptHealthy, p.memberID)
+			if p.engineID != "eng-healthy" || p.modelID != "model-healthy" {
+				t.Fatalf("healthy lens %s = (%s, %s), want (eng-healthy, model-healthy)", p.memberID, p.engineID, p.modelID)
+			}
+		}
+		if reroutedLenses != 0 || healthyLenses != 2 {
+			t.Fatalf("returned lenses = (%d rerouted, %d healthy), want (0, 2)", reroutedLenses, healthyLenses)
+		}
+		if !slices.Equal(keptHealthy, []string{"lens-healthy-1", "lens-healthy-2"}) {
+			t.Fatalf("kept healthy lens ids = %v, want [lens-healthy-1 lens-healthy-2]", keptHealthy)
+		}
+	})
+
+	t.Run("total cap splits between one healthy lens and one rerouted lens", func(t *testing.T) {
+		h := newTestSwarmHarness(t, noopHandler, func(_ *Options, qg *stubQuotaGuard) {
+			qg.checks["eng-primary|model-fast"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "primary-bucket", Reason: "quota exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+				Bucket:         "primary-bucket",
+				FallbackEngine: "eng-fallback",
+				FallbackModel:  "model-fallback",
+			}
+		})
+
+		plans := []resolvedMemberPlan{
+			newLens("lens-healthy-1", "eng-healthy", "model-healthy"),
+			newLens("lens-fb-1", "eng-primary", "model-fast"),
+			newLens("lens-fb-2", "eng-primary", "model-fast"),
+			newLens("lens-fb-3", "eng-primary", "model-fast"),
+		}
+		out, anchor, rerouted, err := h.engine.applyCollapsedQuotaFallback(ctx, plans, nil, 2)
+		if err != nil {
+			t.Fatalf("applyCollapsedQuotaFallback: %v", err)
+		}
+		if anchor != nil {
+			t.Fatalf("anchor = %+v, want nil", anchor)
+		}
+		if rerouted != 1 {
+			t.Fatalf("rerouted count = %d, want 1 (one remaining budget slot)", rerouted)
+		}
+		if len(out) != 2 {
+			t.Fatalf("returned lens count = %d, want 2 (1 healthy + 1 rerouted): %+v", len(out), out)
+		}
+		if out[0].memberID != "lens-healthy-1" || out[0].rerouted || out[0].engineID != "eng-healthy" || out[0].modelID != "model-healthy" {
+			t.Fatalf("out[0] = %+v, want the kept healthy lens lens-healthy-1 on (eng-healthy, model-healthy)", out[0])
+		}
+		if out[1].memberID != "lens-fb-1" || !out[1].rerouted || out[1].engineID != "eng-fallback" || out[1].modelID != "model-fallback" {
+			t.Fatalf("out[1] = %+v, want lens-fb-1 rerouted to (eng-fallback, model-fallback)", out[1])
+		}
+	})
+
+	t.Run("all buckets exhausted without fallback returns ErrQuotaExhausted", func(t *testing.T) {
+		h := newTestSwarmHarness(t, noopHandler, func(_ *Options, qg *stubQuotaGuard) {
+			qg.checks["eng-primary|model-fast"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "primary-bucket", Reason: "quota exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+				Bucket:           "primary-bucket",
+				WaitOnExhaustion: false,
+			}
+		})
+
+		plans := []resolvedMemberPlan{
+			newLens("lens-a", "eng-primary", "model-fast"),
+			newLens("lens-b", "eng-primary", "model-fast"),
+		}
+		out, anchor, rerouted, err := h.engine.applyCollapsedQuotaFallback(ctx, plans, nil, 2)
+		if !errors.Is(err, quota.ErrQuotaExhausted) {
+			t.Fatalf("err = %v, want errors.Is(err, quota.ErrQuotaExhausted)", err)
+		}
+		if out != nil || anchor != nil || rerouted != 0 {
+			t.Fatalf("result = (lenses=%+v anchor=%+v rerouted=%d), want (nil, nil, 0)", out, anchor, rerouted)
+		}
+	})
+
+	t.Run("wait on exhaustion policy keeps the lens", func(t *testing.T) {
+		h := newTestSwarmHarness(t, noopHandler, func(_ *Options, qg *stubQuotaGuard) {
+			qg.checks["eng-primary|model-fast"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "primary-bucket", Reason: "quota exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+				Bucket:           "primary-bucket",
+				WaitOnExhaustion: true,
+			}
+		})
+
+		plans := []resolvedMemberPlan{newLens("lens-a", "eng-primary", "model-fast")}
+		out, anchor, rerouted, err := h.engine.applyCollapsedQuotaFallback(ctx, plans, nil, 2)
+		if err != nil {
+			t.Fatalf("applyCollapsedQuotaFallback: %v", err)
+		}
+		if anchor != nil || rerouted != 0 {
+			t.Fatalf("anchor/rerouted = (%+v, %d), want (nil, 0)", anchor, rerouted)
+		}
+		if len(out) != 1 || out[0].memberID != "lens-a" || out[0].rerouted {
+			t.Fatalf("returned lenses = %+v, want the single wait-on-exhaustion lens unchanged", out)
+		}
+	})
+}
+
+// TestSynthesizeVerifyFindingDiffRefFallback pins the diff-ref verification contract.
+//
+// SynthesizeDigestWithPolicy verifies findings against workspace files on disk first and, when
+// the on-disk file is missing or mismatched, retries against the target revision of run.DiffRef
+// ("base..head" / "base...head") via `git show <target>:<path>` (docs/spec.md "Swarm Control &
+// Board"). A review swarm pinned to a base checkout therefore still confirms citations of
+// head-only content, while the allowRead policy boundary is enforced before any git command
+// runs: denied paths stay VerifyUnverified whether they exist on disk or only in history, so
+// contents never leak through a content-match oracle. An unsafe diff_ref ("--flag") yields no
+// target revision and is never forwarded to git, so head-only citations stay non-verified.
+func TestSynthesizeVerifyFindingDiffRefFallback(t *testing.T) {
+	ctx := context.Background()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGitStrict(t, repoDir, "init")
+	runGitStrict(t, repoDir, "config", "user.name", "Test Bot")
+	runGitStrict(t, repoDir, "config", "user.email", "test@example.com")
+
+	writeTestFile(t, filepath.Join(repoDir, "pkg", "auth.go"), `package pkg
+
+type Store struct{}
+
+func (s *Store) ValidateToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	return tok == "secret"
+}
+`)
+	writeTestFile(t, filepath.Join(repoDir, "pkg", "denied.go"), `package pkg
+
+const DeniedToken = "abc"
+`)
+	runGitStrict(t, repoDir, "add", ".")
+	runGitStrict(t, repoDir, "commit", "-m", "base")
+	runGitStrict(t, repoDir, "tag", "base")
+
+	writeTestFile(t, filepath.Join(repoDir, "pkg", "auth.go"), `package pkg
+
+type Store struct{}
+
+func (s *Store) ValidateToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if len(tok) > 64 {
+		return false
+	}
+	return tok == "secret"
+}
+`)
+	writeTestFile(t, filepath.Join(repoDir, "pkg", "added.go"), `package pkg
+
+func AddedGuard(v int) bool {
+	return v > 0
+}
+`)
+	writeTestFile(t, filepath.Join(repoDir, "pkg", "denied_head.go"), `package pkg
+
+const HeadDeniedToken = "head-secret"
+`)
+	runGitStrict(t, repoDir, "add", ".")
+	runGitStrict(t, repoDir, "commit", "-m", "head")
+	runGitStrict(t, repoDir, "tag", "head")
+
+	// Check out base so head-only content is absent from the workspace on disk.
+	runGitStrict(t, repoDir, "checkout", "base")
+	for _, headOnly := range []string{"added.go", "denied_head.go"} {
+		if _, err := os.Stat(filepath.Join(repoDir, "pkg", headOnly)); !os.IsNotExist(err) {
+			t.Fatalf("pkg/%s must not exist at base checkout, stat err = %v", headOnly, err)
+		}
+	}
+
+	allowRead := func(absPath string) bool {
+		switch filepath.Base(absPath) {
+		case "denied.go", "denied_head.go":
+			return false
+		default:
+			return true
+		}
+	}
+	members := []MemberRow{{RunID: "run-diffref", MemberID: "m1", RoleKind: RoleLens, Status: MemberDone}}
+	preSctx := SharedContext{WorktreePath: repoDir}
+	entries := []mcp.SwarmBoardEntry{
+		{
+			Seq: 1, RunID: "run-diffref", MemberID: "m1", EntryKind: EntryFinding,
+			Severity: "P1", Category: "modified-head", FilePath: "pkg/auth.go",
+			LineStart: 9, LineEnd: 10, Title: "Length guard added in head",
+			EvidenceSnippet: "if len(tok) > 64 {\n\t\treturn false", Confidence: "high",
+		},
+		{
+			Seq: 2, RunID: "run-diffref", MemberID: "m1", EntryKind: EntryFinding,
+			Severity: "P2", Category: "added-head", FilePath: "pkg/added.go",
+			LineStart: 4, LineEnd: 4, Title: "Added guard in head",
+			EvidenceSnippet: "return v > 0", Confidence: "high",
+		},
+		{
+			Seq: 3, RunID: "run-diffref", MemberID: "m1", EntryKind: EntryFinding,
+			Severity: "P0", Category: "denied", FilePath: "pkg/denied.go",
+			LineStart: 3, LineEnd: 3, Title: "Denied path content match",
+			EvidenceSnippet: `const DeniedToken = "abc"`, Confidence: "high",
+		},
+		{
+			Seq: 4, RunID: "run-diffref", MemberID: "m1", EntryKind: EntryFinding,
+			Severity: "P1", Category: "base-only", FilePath: "pkg/auth.go",
+			LineStart: 6, LineEnd: 7, Title: "Base token guard",
+			EvidenceSnippet: "if tok == \"\" {", Confidence: "medium",
+		},
+		{
+			Seq: 5, RunID: "run-diffref", MemberID: "m1", EntryKind: EntryFinding,
+			Severity: "P0", Category: "denied-head", FilePath: "pkg/denied_head.go",
+			LineStart: 3, LineEnd: 3, Title: "Denied head-only path content match",
+			EvidenceSnippet: `const HeadDeniedToken = "head-secret"`, Confidence: "high",
+		},
+	}
+
+	for _, diffRef := range []string{"base..head", "base...head"} {
+		run := RunRow{ID: "run-diffref", WorktreePath: repoDir, DiffRef: diffRef, Status: StatusDone, Quorum: 1}
+		digest, verMap := SynthesizeDigestWithPolicy(ctx, run, members, entries, preSctx, allowRead)
+		if verMap[1] != VerifyVerified {
+			t.Fatalf("diff_ref=%q entry 1 (head-only modified citation) status = %q, want %q", diffRef, verMap[1], VerifyVerified)
+		}
+		if verMap[2] != VerifyVerified {
+			t.Fatalf("diff_ref=%q entry 2 (head-only added file) status = %q, want %q", diffRef, verMap[2], VerifyVerified)
+		}
+		if verMap[3] != VerifyUnverified {
+			t.Fatalf("diff_ref=%q entry 3 (allowRead denied on disk) status = %q, want %q (zero content oracle)", diffRef, verMap[3], VerifyUnverified)
+		}
+		if verMap[4] != VerifyVerified {
+			t.Fatalf("diff_ref=%q entry 4 (base workspace citation) status = %q, want %q", diffRef, verMap[4], VerifyVerified)
+		}
+		if verMap[5] != VerifyUnverified {
+			t.Fatalf("diff_ref=%q entry 5 (allowRead denied head-only file) status = %q, want %q (zero content oracle)", diffRef, verMap[5], VerifyUnverified)
+		}
+		all := append(append([]ConsensusFinding{}, digest.ConsensusFindings...), digest.RejectedFindings...)
+		assertFinding := func(category, wantStatus, wantSymbol string) {
+			t.Helper()
+			var matched []ConsensusFinding
+			for _, cf := range all {
+				if cf.Category == category {
+					matched = append(matched, cf)
+				}
+			}
+			if len(matched) != 1 {
+				t.Fatalf("diff_ref=%q findings with category %q = %d (%+v), want exactly 1", diffRef, category, len(matched), matched)
+			}
+			if matched[0].VerificationStatus != wantStatus {
+				t.Fatalf("diff_ref=%q category %q verification_status = %q, want %q", diffRef, category, matched[0].VerificationStatus, wantStatus)
+			}
+			if matched[0].Symbol != wantSymbol {
+				t.Fatalf("diff_ref=%q category %q symbol = %q, want %q", diffRef, category, matched[0].Symbol, wantSymbol)
+			}
+		}
+		assertFinding("modified-head", VerifyVerified, "(*Store).ValidateToken")
+		assertFinding("added-head", VerifyVerified, "AddedGuard")
+		assertFinding("base-only", VerifyVerified, "(*Store).ValidateToken")
+		assertFinding("denied", VerifyUnverified, "")
+		// The denied head-only file is never read out of git history: the finding stays
+		// unverified and carries no enclosing symbol derived from the head blob.
+		assertFinding("denied-head", VerifyUnverified, "")
+	}
+
+	unsafeRun := RunRow{ID: "run-diffref", WorktreePath: repoDir, DiffRef: "--flag", Status: StatusDone, Quorum: 1}
+	_, unsafeVerMap := SynthesizeDigestWithPolicy(ctx, unsafeRun, members, entries, preSctx, allowRead)
+	if unsafeVerMap[1] != VerifySnippetMismatch || unsafeVerMap[2] != VerifyFileMissing {
+		t.Fatalf("unsafe diff_ref statuses = (seq1=%q, seq2=%q), want (%q, %q)", unsafeVerMap[1], unsafeVerMap[2], VerifySnippetMismatch, VerifyFileMissing)
+	}
+	if unsafeVerMap[3] != VerifyUnverified || unsafeVerMap[4] != VerifyVerified {
+		t.Fatalf("unsafe diff_ref statuses = (seq3=%q, seq4=%q), want (%q, %q)", unsafeVerMap[3], unsafeVerMap[4], VerifyUnverified, VerifyVerified)
+	}
+	if unsafeVerMap[5] != VerifyFileMissing {
+		t.Fatalf("unsafe diff_ref status for seq5 (denied head-only file) = %q, want %q", unsafeVerMap[5], VerifyFileMissing)
+	}
 }

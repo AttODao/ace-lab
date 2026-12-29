@@ -455,6 +455,9 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	childCfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	childCfg.PolicyContext.SessionID = childSessionID
 	childCfg.PolicyContext.EditStrategyMode = "read_only"
+	// Forked subtasks always run one level below their parent so they may use the
+	// reserved child subprocess slots instead of competing with root-level turns.
+	childCfg.SubprocessDepth = max(1, pcfg.SubprocessDepth+1)
 	childCfg = normalizeSessionConfig(childCfg)
 
 	servers := m.buildCanonicalMCPServers(childCfg)
@@ -558,6 +561,11 @@ func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionCon
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.EditStrategyMode = "read_only"
 	cfg.PolicyContext.SessionID = cfg.SessionID
+	// Clean-context reviewer/adjudicator/swarm subprocesses default to depth 1 so that
+	// interactive root turns remain depth 0 while nested workers are depth-limited.
+	if cfg.SubprocessDepth <= 0 {
+		cfg.SubprocessDepth = 1
+	}
 	if err := m.RegisterSession(cfg); err != nil {
 		return "", err
 	}

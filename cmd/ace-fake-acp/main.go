@@ -1321,7 +1321,7 @@ func (s *fakeServer) callMCPTool(sid, toolName string, args any) (string, error)
 	s.mu.Unlock()
 	var aceSrv *acp.MCPServerSpec
 	for i := range servers {
-		if servers[i].Name == acp.DefaultMCPServerName {
+		if servers[i].Name == acp.DefaultMCPServerName || servers[i].Name == acp.SwarmMCPServerName {
 			aceSrv = &servers[i]
 			break
 		}

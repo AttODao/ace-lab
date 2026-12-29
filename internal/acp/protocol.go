@@ -29,6 +29,10 @@ const (
 	ClientVersion = "0.1.0"
 	// DefaultMCPServerName is the built-in MCP server name registered in session/new.
 	DefaultMCPServerName = "ace"
+	// SwarmMCPServerName is the isolated built-in MCP server name registered for Swarm
+	// worker sessions so concurrent agy-acp workers do not clobber the shared
+	// <appDataDir>/mcp/ace/*.json server definition file.
+	SwarmMCPServerName = "ace-swarm"
 )
 
 // Sentinel errors returned by ACP runtime components.
@@ -165,6 +169,17 @@ func CanonicalizeMCPServers(servers []MCPServerSpec) []MCPServerSpec {
 
 // BuildBuiltinMCPServer constructs the standard built-in "ace" stdio MCP server entry.
 func BuildBuiltinMCPServer(command, sessionID, ipcSock, ipcToken, steerDir string) MCPServerSpec {
+	return BuildBuiltinMCPServerNamed(DefaultMCPServerName, command, sessionID, ipcSock, ipcToken, steerDir)
+}
+
+// BuildBuiltinMCPServerNamed constructs the built-in stdio MCP server entry under an
+// explicit server name. An empty or whitespace-only serverName falls back to
+// DefaultMCPServerName.
+func BuildBuiltinMCPServerNamed(serverName, command, sessionID, ipcSock, ipcToken, steerDir string) MCPServerSpec {
+	serverName = strings.TrimSpace(serverName)
+	if serverName == "" {
+		serverName = DefaultMCPServerName
+	}
 	if strings.TrimSpace(command) == "" {
 		command = "ace-lab"
 	}
@@ -176,7 +191,7 @@ func BuildBuiltinMCPServer(command, sessionID, ipcSock, ipcToken, steerDir strin
 	}
 	sort.Slice(env, func(i, j int) bool { return env[i].Name < env[j].Name })
 	return MCPServerSpec{
-		Name:    DefaultMCPServerName,
+		Name:    serverName,
 		Command: command,
 		Args:    []string{"ctl", "mcp-stdio", "--session", sessionID},
 		Env:     env,

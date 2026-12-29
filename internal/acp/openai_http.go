@@ -559,6 +559,7 @@ type openAIHTTPDriver struct {
 	lastUsed         time.Time
 	unattended       bool
 	effort           string
+	effortFallback   map[string]string
 	turnSeq          int
 	turnSeqSet       bool
 	turnMaxSteps     int
@@ -672,6 +673,37 @@ func (d *openAIHTTPDriver) CurrentEffort(_ string) string {
 		return ""
 	}
 	return d.effort
+}
+
+// lookupEffortFallback reports the discovered accepted reasoning effort for a
+// model/requested-effort pair. A stored empty string means the provider requires
+// the effort parameter to be omitted entirely.
+func (d *openAIHTTPDriver) lookupEffortFallback(cacheKey string) (string, bool) {
+	if d == nil || cacheKey == "" {
+		return "", false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.effortFallback == nil {
+		return "", false
+	}
+	cached, ok := d.effortFallback[cacheKey]
+	return cached, ok
+}
+
+// storeEffortFallback remembers the discovered accepted effort for a
+// model/requested-effort pair so later steps skip the failing round-trip.
+// It never mutates d.effort / CurrentEffort().
+func (d *openAIHTTPDriver) storeEffortFallback(cacheKey, effectiveEffort string) {
+	if d == nil || cacheKey == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.effortFallback == nil {
+		d.effortFallback = make(map[string]string, 4)
+	}
+	d.effortFallback[cacheKey] = effectiveEffort
 }
 
 func (d *openAIHTTPDriver) SetTurnOptions(turnSeq, maxToolSteps int, maxCostUSD float64) {
@@ -1074,8 +1106,10 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 	appendAssistantStep := func(stepRes openAIStepResult) {
 		if stepRes.Content != "" {
 			turnTextBuf.WriteString(stepRes.Content)
-			if containsPlanBlock(stepRes.Content) && d.manager != nil && d.manager.planRecorder != nil {
-				d.manager.planRecorder(d.cfg.SessionID)
+			if containsPlanBlock(stepRes.Content) && d.manager != nil {
+				// The live stream path may already have reported this <plan> block for the
+				// active turn; recordPlanBlockOnce deduplicates so each plan is recorded once.
+				d.manager.recordPlanBlockOnce(d.cfg.SessionID)
 			}
 		}
 		asst := openAIMessage{
@@ -1442,6 +1476,20 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		return openAIStepResult{}, err
 	}
 	effectiveEffort := strings.TrimSpace(effort)
+	requestedEffort := effectiveEffort
+	modelID := ""
+	if sess != nil {
+		modelID = strings.TrimSpace(sess.modelID)
+	}
+	if modelID == "" {
+		modelID = strings.TrimSpace(d.cfg.ModelID)
+	}
+	cacheKey := modelID + "\x00" + requestedEffort
+	if requestedEffort != "" {
+		if cached, ok := d.lookupEffortFallback(cacheKey); ok {
+			effectiveEffort = cached
+		}
+	}
 	effortFallbacks := 0
 	bodyBytes, err := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
 	if err != nil {
@@ -1476,6 +1524,9 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			return stepRes, stepErr
 		}()
 		if herr == nil {
+			if effectiveEffort != requestedEffort {
+				d.storeEffortFallback(cacheKey, effectiveEffort)
+			}
 			return res, nil
 		}
 

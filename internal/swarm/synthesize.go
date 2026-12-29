@@ -158,7 +158,7 @@ func SynthesizeDigestWithPolicy(
 	for _, e := range entries {
 		switch e.EntryKind {
 		case EntryFinding:
-			vf := verifyFindingEntry(worktreePath, e, fileCache, allowRead)
+			vf := verifyFindingEntry(worktreePath, e, run.DiffRef, fileCache, allowRead)
 			findings = append(findings, vf)
 			findingBySeq[e.Seq] = vf
 			verStatuses[e.Seq] = vf.verifyStatus
@@ -228,7 +228,210 @@ func isReadAllowed(allowRead func(absPath string) bool, absPath, logicalPath str
 	return true
 }
 
-func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache map[string]*cachedDiskFile, allowRead func(absPath string) bool) *verifiedFinding {
+// extractDiffTargetRef derives the git tree-ish whose file contents are used for zero-token
+// finding verification when a swarm run was configured with a diff_ref range such as
+// "base..head" or "base...head". Unsafe or malformed refs yield "".
+func extractDiffTargetRef(diffRef string) string {
+	ref := strings.TrimSpace(diffRef)
+	if ref == "" || !isSafeDiffRef(ref) {
+		return ""
+	}
+	target := ref
+	if idx := strings.LastIndex(ref, "..."); idx >= 0 {
+		target = ref[idx+len("..."):]
+	} else if idx := strings.LastIndex(ref, ".."); idx >= 0 {
+		target = ref[idx+len(".."):]
+	}
+	target = strings.TrimSpace(target)
+	if target == "" || strings.HasPrefix(target, "-") || strings.Contains(target, ":") ||
+		diffRefHasControlChar(target) || !isSafeDiffRef(target) {
+		return ""
+	}
+	return target
+}
+
+func diffRefHasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// isGitInternalPath reports whether a worktree-relative path addresses git internals.
+func isGitInternalPath(normRel string) bool {
+	for _, seg := range strings.Split(normRel, "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveWorktreeLogicalRelPath resolves rawPath relative to worktreePath without requiring
+// the file to exist on disk, so findings about files that only exist in another git revision
+// can still be verified. Empty paths, NUL bytes, parent traversal, escapes out of the
+// worktree, and .git internals are rejected.
+func resolveWorktreeLogicalRelPath(worktreePath, rawPath string) (logicalPath, normRel string, ok bool) {
+	wt := strings.TrimSpace(worktreePath)
+	raw := strings.TrimSpace(rawPath)
+	if wt == "" || raw == "" || strings.ContainsRune(wt, 0) || strings.ContainsRune(raw, 0) {
+		return "", "", false
+	}
+	if hasParentTraversalSegment(raw) {
+		return "", "", false
+	}
+	absWT, err := filepath.Abs(wt)
+	if err != nil {
+		return "", "", false
+	}
+	root := absWT
+	if canonWT, cerr := filepath.EvalSymlinks(absWT); cerr == nil {
+		root = canonWT
+	}
+
+	var candidate string
+	if filepath.IsAbs(raw) {
+		cleaned := filepath.Clean(raw)
+		if rel, inRoot := strictRelPath(root, cleaned); inRoot {
+			candidate = filepath.Join(root, rel)
+		} else if rel, inAbs := strictRelPath(absWT, cleaned); inAbs {
+			candidate = filepath.Join(root, rel)
+		} else {
+			return "", "", false
+		}
+	} else {
+		cleanedRel := filepath.Clean(raw)
+		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+			return "", "", false
+		}
+		candidate = filepath.Join(root, cleanedRel)
+	}
+
+	rel, inside := strictRelPath(root, candidate)
+	if !inside {
+		return "", "", false
+	}
+	normRel = filepath.ToSlash(rel)
+	if normRel == "" || isGitInternalPath(normRel) {
+		return "", "", false
+	}
+	return candidate, normRel, true
+}
+
+// loadGitShowFile reads a file's bytes as of targetRef from git history for zero-token
+// verification. The allowRead policy boundary is enforced BEFORE any git command runs so
+// denied files (approvals.deny globs, secret material) can never be read out of history.
+// Results are cached per (targetRef, normRel) including negative lookups.
+func loadGitShowFile(
+	worktreePath, targetRef, rawPath, absPath, logicalPath, normRel string,
+	cache map[string]*cachedDiskFile,
+	allowRead func(absPath string) bool,
+) (cf *cachedDiskFile, gitNormRel string, allowed bool, ok bool) {
+	if targetRef == "" || strings.TrimSpace(worktreePath) == "" {
+		return nil, "", false, false
+	}
+	if logicalPath == "" || normRel == "" {
+		logical, rel, resolved := resolveWorktreeLogicalRelPath(worktreePath, rawPath)
+		if !resolved {
+			return nil, "", false, false
+		}
+		logicalPath, normRel = logical, rel
+	}
+	if !isReadAllowed(allowRead, logicalPath, logicalPath) {
+		return nil, normRel, false, false
+	}
+	if absPath != "" && !isReadAllowed(allowRead, absPath, logicalPath) {
+		return nil, normRel, false, false
+	}
+
+	key := "git:" + targetRef + "\x00" + normRel
+	if cached, seen := cache[key]; seen {
+		if cached == nil {
+			return nil, normRel, true, false
+		}
+		return cached, normRel, true, true
+	}
+	out, overflow, err := runBoundedGit(context.Background(), worktreePath, maxVerifyFileBytes, "show", targetRef+":"+normRel)
+	if err != nil {
+		cache[key] = nil
+		return nil, normRel, true, false
+	}
+	loaded := &cachedDiskFile{
+		content:   out,
+		lines:     splitFileLines(out),
+		truncated: overflow,
+	}
+	cache[key] = loaded
+	return loaded, normRel, true, true
+}
+
+// applyCachedFileVerification derives verification status and enclosing-symbol bucket from a
+// loaded file snapshot (working tree or git history).
+func applyCachedFileVerification(vf *verifiedFinding, cf *cachedDiskFile, entry mcp.SwarmBoardEntry) {
+	if cf.truncated && max(entry.LineStart, entry.LineEnd) > len(cf.lines) {
+		vf.verifyStatus = VerifyUnverified
+	} else {
+		vf.verifyStatus = verifySnippetAndLines(cf, entry.LineStart, entry.LineEnd, entry.EvidenceSnippet)
+	}
+	goSym := extractGoEnclosingSymbol(cf, vf.normPath, entry.LineStart)
+	if goSym != "" {
+		vf.displaySym = goSym
+		vf.symbolBucket = goSym
+	} else {
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, cf, entry.LineStart, entry.Symbol)
+	}
+}
+
+// verifyFindingViaGitShow retries verification against the diff_ref target revision when the
+// working tree could not confirm the finding. Denied paths become VerifyUnverified without
+// ever invoking git, so file contents cannot leak through a content-match oracle.
+func verifyFindingViaGitShow(
+	vf *verifiedFinding,
+	worktreePath, diffRef, rawPath, absPath, logicalPath, normRel string,
+	cache map[string]*cachedDiskFile,
+	allowRead func(absPath string) bool,
+	entry mcp.SwarmBoardEntry,
+) {
+	diskStatus := vf.verifyStatus
+	if diskStatus != VerifyFileMissing && diskStatus != VerifySnippetMismatch {
+		return
+	}
+	targetRef := extractDiffTargetRef(diffRef)
+	if targetRef == "" {
+		return
+	}
+	gitCF, gitNormRel, allowed, ok := loadGitShowFile(worktreePath, targetRef, rawPath, absPath, logicalPath, normRel, cache, allowRead)
+	if !allowed {
+		vf.verifyStatus = VerifyUnverified
+		return
+	}
+	if !ok {
+		return
+	}
+	probe := &verifiedFinding{
+		entry:        entry,
+		normPath:     gitNormRel,
+		normCat:      vf.normCat,
+		verifyStatus: VerifyUnverified,
+	}
+	applyCachedFileVerification(probe, gitCF, entry)
+	switch {
+	case probe.verifyStatus == VerifyVerified:
+		vf.verifyStatus = VerifyVerified
+		vf.normPath = gitNormRel
+		vf.displaySym = probe.displaySym
+		vf.symbolBucket = probe.symbolBucket
+	case probe.verifyStatus == VerifyUnverified && diskStatus == VerifyFileMissing:
+		// Truncated git blob: the path exists in the target revision but cannot be confirmed.
+		vf.verifyStatus = VerifyUnverified
+		vf.normPath = gitNormRel
+	}
+}
+
+func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef string, cache map[string]*cachedDiskFile, allowRead func(absPath string) bool) *verifiedFinding {
 	rawPath := strings.TrimSpace(entry.FilePath)
 	vf := &verifiedFinding{
 		entry:        entry,
@@ -254,6 +457,7 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache ma
 		vf.verifyStatus = VerifyFileMissing
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
 		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, "", "", "", cache, allowRead, entry)
 		return vf
 	}
 	vf.normPath = normRel
@@ -270,21 +474,13 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache ma
 		vf.verifyStatus = VerifyFileMissing
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
 		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, absPath, logicalPath, normRel, cache, allowRead, entry)
 		return vf
 	}
 
-	if cf.truncated && max(entry.LineStart, entry.LineEnd) > len(cf.lines) {
-		vf.verifyStatus = VerifyUnverified
-	} else {
-		vf.verifyStatus = verifySnippetAndLines(cf, entry.LineStart, entry.LineEnd, entry.EvidenceSnippet)
-	}
-	goSym := extractGoEnclosingSymbol(cf, vf.normPath, entry.LineStart)
-	if goSym != "" {
-		vf.displaySym = goSym
-		vf.symbolBucket = goSym
-	} else {
-		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(vf.normPath, cf, entry.LineStart, entry.Symbol)
+	applyCachedFileVerification(vf, cf, entry)
+	if vf.verifyStatus == VerifySnippetMismatch {
+		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, absPath, logicalPath, normRel, cache, allowRead, entry)
 	}
 	return vf
 }

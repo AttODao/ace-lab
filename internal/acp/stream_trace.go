@@ -209,6 +209,9 @@ type liveTurnState struct {
 	contextPct           int
 	thinkCalls           int
 	thinkToolIDs         map[string]struct{}
+	// planRecorded marks that a live <plan>...</plan> block was already observed and
+	// reported to WorkerManager.planRecorder during this turn.
+	planRecorded bool
 }
 
 func newLiveTurnState(turnSeq int, nowMS int64) *liveTurnState {
@@ -246,6 +249,8 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.contextPct = 0
 	s.thinkCalls = 0
 	s.thinkToolIDs = make(map[string]struct{})
+	// Reset the plan marker so a mid-turn retry attempt can record a fresh <plan> block.
+	s.planRecorded = false
 	return s.updateSeq
 }
 
@@ -1000,6 +1005,7 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 		return
 	}
 	nowMS := m.clock.Now().UnixMilli()
+	var planRec PlanRecorder
 	ms.mu.Lock()
 	if !ms.loadingSession && len(ev.Locations) > 0 {
 		for _, loc := range ev.Locations {
@@ -1013,11 +1019,33 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 	}
 	if ms.activeTurn != nil && !ms.loadingSession {
 		turnSeq := ms.activeTurn.turnSeq
+		prevTextLen := ms.activeTurn.text.Len()
 		if delta, hasDelta := ms.activeTurn.applyUpdate(ev, nowMS); hasDelta {
 			m.publishStreamDeltaChecked(targetSID, turnSeq, ms.cfg.Ephemeral, delta)
 		}
+		if !ms.activeTurn.planRecorded && ms.activeTurn.text.Len() > prevTextLen {
+			// strings.Builder.String() returns the underlying buffer without copying, so
+			// only the newly appended tail (plus the len("</plan>")-byte overlap needed to
+			// catch a close tag split across chunks) has to be scanned. That keeps plan
+			// detection O(len(ev.Text)) instead of O(full turn text) on every delta.
+			full := ms.activeTurn.text.String()
+			tailStart := prevTextLen - len("</plan>")
+			if tailStart < 0 {
+				tailStart = 0
+			}
+			if strings.Contains(strings.ToLower(full[tailStart:]), "</plan>") && containsPlanBlock(full) {
+				ms.activeTurn.planRecorded = true
+				ms.cfg.PolicyContext.ReplanRequired = false
+				planRec = m.planRecorder
+			}
+		}
 	}
 	ms.mu.Unlock()
+	// The plan recorder runs external callbacks, so it must never be invoked while
+	// holding ms.mu.
+	if planRec != nil {
+		planRec(targetSID)
+	}
 }
 
 // ActiveTurnSnapshot returns a deep copy of the live TurnTrace for sessionID (including

@@ -1888,6 +1888,13 @@
         scheduleWSReconnect(delay);
         return;
       }
+      if (frame.type === 'warning') {
+        const warningText = String(frame.summary || frame.message || '');
+        if (warningText) {
+          showToast(warningText, true);
+        }
+        return;
+      }
       if (frame.type === 'stream_delta') {
         ingestStreamDelta(frame);
         return;

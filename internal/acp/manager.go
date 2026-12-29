@@ -30,6 +30,9 @@ import (
 // OpenAIHTTPDriverKind is the built-in in-process OpenAI-compatible HTTP engine driver kind.
 const OpenAIHTTPDriverKind = "openai_http"
 
+// SwarmMCPServerName is declared in protocol.go; Swarm worker sessions select it as the
+// single built-in MCP server allowed by PreToolUsePolicyLookup.
+
 // SessionConfig defines the static and runtime parameters for an ACP-managed session.
 type SessionConfig struct {
 	SessionID       string
@@ -153,6 +156,10 @@ type managedSession struct {
 	stopNudgeFiredTurn  int64
 	lastToolFailed      bool
 	dirtyEditedPaths    map[string]struct{}
+	turnToolSteps       int
+	// turnMaxToolSteps is the effective per-turn tool step budget for the running turn
+	// (MaxToolStepsOverride when set, otherwise cfg.MaxToolSteps); 0 when no turn is active.
+	turnMaxToolSteps int
 }
 
 func (ms *managedSession) getBaselineEffort() string {
@@ -375,6 +382,13 @@ func WithKnowledgeDirs(knowledgeDir, vendorSkillsDir string) ManagerOption {
 	}
 }
 
+// WithStopVerifyNudgeEnabled configures learning.stop_verify_nudge_enabled for the manager so
+// ShouldNudgeStopVerification reports (false, "") whenever the feature is disabled. The default
+// (when the option is not supplied) is enabled, preserving existing behavior.
+func WithStopVerifyNudgeEnabled(enabled bool) ManagerOption {
+	return func(m *WorkerManager) { m.stopVerifyNudgeEnabled = enabled }
+}
+
 // WithManagerLimits overrides MaxWarmWorkers, IdleTTL, ActivityTimeout, and teardown graces.
 func WithManagerLimits(maxWarm int, idleTTL, activityTimeout, cancelGrace, sigtermGrace time.Duration) ManagerOption {
 	return func(m *WorkerManager) {
@@ -429,6 +443,7 @@ type WorkerManager struct {
 	skillHitHook              SkillHitHook
 	knowledgeDir              string
 	vendorSkillsDir           string
+	stopVerifyNudgeEnabled    bool
 
 	mu                sync.Mutex
 	shuttingDown      bool
@@ -458,6 +473,8 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		driverPins:         make(map[EngineDriver]int),
 		driverRefs:         make(map[EngineDriver]int),
 		subprocSem:         &subprocessSemaphore{},
+
+		stopVerifyNudgeEnabled: true,
 	}
 	m.driverFactories[OpenAIHTTPDriverKind] = m.newOpenAIHTTPDriver
 	for _, opt := range opts {
@@ -1004,11 +1021,7 @@ func (m *WorkerManager) wrapSubprocessFactory(fn DriverFactory) DriverFactory {
 		if inTurn {
 			return fn(ctx, cfg, limits)
 		}
-		depth := cfg.SubprocessDepth
-		if depth <= 0 {
-			depth = 1
-		}
-		permit, perr := m.acquireSubprocessPermitHandle(ctx, depth)
+		permit, perr := m.acquireSubprocessPermitHandle(ctx, cfg.SubprocessDepth)
 		if perr != nil {
 			return nil, perr
 		}
@@ -2230,6 +2243,11 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	if cfg.Visibility != nil {
 		v := *cfg.Visibility
 		cfg.Visibility = &v
+		// Flow and swarm workers are nested agents; they must never run at depth 0
+		// or they would consume root-level subprocess slots.
+		if cfg.SubprocessDepth <= 0 && (cfg.Visibility.IsFlowWorker || cfg.Visibility.IsSwarmWorker) {
+			cfg.SubprocessDepth = 1
+		}
 	}
 	if cfg.SteerDir == "" && cfg.RuntimeDir != "" {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
@@ -2505,10 +2523,14 @@ func (m *WorkerManager) CurrentSessionEffort(sessionID string) string {
 }
 
 // ShouldNudgeStopVerification reports whether a stop-hook verification nudge should fire
-// for sessionID. It atomically enforces a 1-shot guard per turn so at most one nudge can
-// fire during any given turn.
+// for sessionID. It returns (false, "") immediately when the manager was constructed with
+// learning.stop_verify_nudge_enabled disabled, and otherwise atomically enforces a 1-shot
+// guard per turn so at most one nudge can fire during any given turn.
 func (m *WorkerManager) ShouldNudgeStopVerification(sessionID string) (nudge bool, reason string) {
 	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return false, ""
+	}
+	if !m.stopVerifyNudgeEnabled {
 		return false, ""
 	}
 	ms, err := m.getSession(sessionID)
@@ -2665,6 +2687,7 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 	}
 	ms.mu.Lock()
 	cfg := ms.cfg
+	turnMaxToolSteps := ms.turnMaxToolSteps
 	ms.mu.Unlock()
 
 	toolNames := m.toolNamesForConfig(cfg)
@@ -2672,8 +2695,14 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 	for _, n := range toolNames {
 		allowedNames[strings.ToLower(strings.TrimSpace(n))] = true
 	}
+	// Swarm worker sessions register the isolated built-in swarm MCP server instead of the
+	// default "ace" server, so the PreToolUse allowlist must follow the session visibility.
+	builtinServer := DefaultMCPServerName
+	if cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker {
+		builtinServer = SwarmMCPServerName
+	}
 	allowedServers := map[string]bool{
-		strings.ToLower(DefaultMCPServerName): true,
+		strings.ToLower(builtinServer): true,
 	}
 	var prefixes []string
 	for _, srv := range cfg.ExtraMCPServers {
@@ -2697,6 +2726,31 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 		}
 	}
 
+	// Swarm worker sessions get a per-turn tool step budget that always exempts the
+	// board-posting tools so a member can still publish verified findings and conclude.
+	// The per-turn override (TurnRequest.MaxToolStepsOverride) wins over cfg.MaxToolSteps.
+	var checkBudget func(toolName string) (bool, string)
+	maxSteps := turnMaxToolSteps
+	if maxSteps <= 0 {
+		maxSteps = cfg.MaxToolSteps
+	}
+	if maxSteps > 0 && cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker {
+		checkBudget = func(toolName string) (bool, string) {
+			low := strings.ToLower(strings.TrimSpace(toolName))
+			if low == "ace_swarm_post" || low == "ace_swarm_board" ||
+				strings.HasSuffix(low, "__ace_swarm_post") || strings.HasSuffix(low, "__ace_swarm_board") {
+				return true, ""
+			}
+			ms.mu.Lock()
+			defer ms.mu.Unlock()
+			if ms.turnToolSteps >= maxSteps {
+				return false, fmt.Sprintf("max_tool_steps (%d) reached; post verified findings via ace_swarm_post and conclude now.", maxSteps)
+			}
+			ms.turnToolSteps++
+			return true, ""
+		}
+	}
+
 	return PreToolUsePolicy{
 		Session:              cfg.PolicyContext,
 		NativeShellDenyFatal: cfg.EngineSpec.NativeShellDenyFatal || cfg.Profile.ToolPreset.NativeShellDenyFatal,
@@ -2707,6 +2761,8 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 		AllowedToolNames:     allowedNames,
 		AllowedToolPrefixes:  prefixes,
 		AllowedMCPServers:    allowedServers,
+		DenySubagent:         cfg.Visibility != nil && (cfg.Visibility.IsFlowWorker || cfg.Visibility.IsSwarmWorker),
+		CheckToolStepBudget:  checkBudget,
 	}, true
 }
 

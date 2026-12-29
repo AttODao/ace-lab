@@ -311,12 +311,12 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_wait",
-					Description: "Wait for a Flow DAG run to finish or encounter a node failure (bounded by timeout_sec, max 300s) and return the updated run snapshot.",
+					Description: "Wait for a Flow DAG run to finish or encounter a node failure (bounded by timeout_sec, default 120s, max 300s) and return the updated run snapshot. Pass timeout_sec <= 150 when the ACP client enforces a 180s MCP tool call timeout, so the call returns a snapshot instead of being cancelled by the client.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"run_id":          map[string]any{"type": "string", "description": "Flow run ID (optional; defaults to current session's active_flow_run_id)."},
-							"timeout_sec":     map[string]any{"type": "integer", "minimum": 1, "maximum": MaxFlowWaitTimeoutSec},
+							"timeout_sec":     map[string]any{"type": "integer", "minimum": 1, "maximum": MaxFlowWaitTimeoutSec, "description": "Maximum seconds to wait (default 120, range 1..300). Use <= 150 to stay under a 180s ACP client MCP tool call timeout."},
 							"stop_on_failure": map[string]any{"type": "boolean", "description": "Return early if any node fails (default true)."},
 						},
 					},

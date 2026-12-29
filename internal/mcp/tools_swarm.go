@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +17,8 @@ import (
 
 const (
 	// DefaultSwarmWaitTimeoutSec is the default wait duration for ace_swarm_start when wait=true.
-	DefaultSwarmWaitTimeoutSec = 180
+	// It stays safely below ACP clients' 180s MCP tool call timeout (matching DefaultFlowWaitTimeoutSec).
+	DefaultSwarmWaitTimeoutSec = 120
 	// MaxSwarmWaitTimeoutSec bounds blocking wait duration for ace_swarm_start and ace_swarm_wait.
 	MaxSwarmWaitTimeoutSec = 300
 	// MaxSwarmReviewWorkers caps total worker count (lenses plus any anchor) for review swarms.
@@ -224,7 +226,7 @@ func swarmToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_swarm_start",
-					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Defaults to wait=true (up to wait_timeout_sec, default 180s, max 300s). Review swarms are capped at 5 total workers including any anchor (at most 4 lenses when an anchor is enabled).",
+					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Defaults to wait=true (up to wait_timeout_sec, default 120s, max 300s; recommend <= 150s when called from ACP clients whose MCP tool call timeout is 180s). Review swarms are capped at 5 total workers including any anchor (at most 4 lenses when an anchor is enabled).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -245,7 +247,7 @@ func swarmToolSpecs() []ToolSpec {
 							"max_cost_usd":       map[string]any{"type": "number", "minimum": 0, "description": "Optional estimated cost cap in USD."},
 							"quorum":             map[string]any{"type": "integer", "minimum": 0, "description": "Optional minimum completed lens workers required for quorum."},
 							"wait":               map[string]any{"type": "boolean", "description": "Wait for the swarm run to finish before returning (default true)."},
-							"wait_timeout_sec":   map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmWaitTimeoutSec, "description": "Maximum seconds to wait when wait=true (default 180, range 1..300)."},
+							"wait_timeout_sec":   map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmWaitTimeoutSec, "description": "Maximum seconds to wait when wait=true (default 120, range 1..300; recommend <= 150 when called from ACP clients whose MCP tool call timeout is 180s)."},
 						},
 						"required": []string{"goal"},
 					},
@@ -263,12 +265,12 @@ func swarmToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_swarm_wait",
-					Description: "Wait for a swarm run to reach a terminal state (bounded by timeout_sec, default 120s, max 300s) and return the updated run snapshot.",
+					Description: "Wait for a swarm run to reach a terminal state (bounded by timeout_sec, default 120s, max 300s; recommend <= 150s when called from ACP clients whose MCP tool call timeout is 180s) and return the updated run snapshot.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"run_id":      map[string]any{"type": "string", "description": "Swarm run ID."},
-							"timeout_sec": map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmWaitTimeoutSec, "description": "Maximum seconds to wait (default 120, range 1..300)."},
+							"timeout_sec": map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmWaitTimeoutSec, "description": "Maximum seconds to wait (default 120, range 1..300; recommend <= 150 when called from ACP clients whose MCP tool call timeout is 180s)."},
 						},
 						"required": []string{"run_id"},
 					},
@@ -656,30 +658,58 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	explicitWorktree := strings.TrimSpace(args.WorktreePath)
 	targetWorktree := explicitWorktree
 	isCallerPrimary := explicitPID == "" || (pctx.PrimaryProjectID != nil && explicitPID == strings.TrimSpace(*pctx.PrimaryProjectID))
+	// Resolve the authorized target project's root_path so the read policy context covers
+	// that project's root and its managed worktree (<DataDir>/worktrees/<project_id>/...).
+	lookupPID := explicitPID
+	if lookupPID == "" && primaryPtr != nil {
+		lookupPID = strings.TrimSpace(*primaryPtr)
+	}
+	resolvedProjectRoot := ""
+	if lookupPID != "" && (!isCallerPrimary || explicitWorktree != "") && s.db != nil && s.db.Reader() != nil {
+		var rp string
+		if err := s.db.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, lookupPID).Scan(&rp); err == nil {
+			resolvedProjectRoot = strings.TrimSpace(rp)
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Sprintf("ace_swarm_start: resolve linked project %q root_path: %v", lookupPID, err), true
+		}
+	}
 	if targetWorktree == "" {
 		if isCallerPrimary {
 			targetWorktree = strings.TrimSpace(pctx.WorktreePath)
-		} else if s.db != nil && s.db.Reader() != nil {
-			var rp string
-			if err := s.db.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, explicitPID).Scan(&rp); err == nil {
-				targetWorktree = strings.TrimSpace(rp)
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Sprintf("ace_swarm_start: resolve linked project %q root_path: %v", explicitPID, err), true
-			}
+		} else {
+			targetWorktree = resolvedProjectRoot
 		}
 	}
+	if targetWorktree == "" && !isCallerPrimary {
+		// Fail closed: a linked project whose root_path could not be resolved (missing DB row or
+		// empty root_path) must never start a swarm with an empty worktree.
+		return fmt.Sprintf("ace_swarm_start: worktree_path could not be resolved for project %q", lookupPID), true
+	}
 	if targetWorktree != "" {
+		// Relative worktree paths and symlink canonicalization resolve against the target
+		// project's own root, not the caller's primary worktree.
+		baseDir := strings.TrimSpace(pctx.WorktreePath)
+		if !isCallerPrimary && resolvedProjectRoot != "" {
+			baseDir = resolvedProjectRoot
+		}
 		if s.policy != nil {
-			if err := s.policy.CheckPathAccess(pctx, targetWorktree, policy.AccessRead); err != nil {
+			readCtx := pctx
+			readCtx.WorktreePath = baseDir
+			if primaryPtr != nil && strings.TrimSpace(*primaryPtr) != "" {
+				pid := strings.TrimSpace(*primaryPtr)
+				readCtx.PrimaryProjectID = &pid
+			}
+			if resolvedProjectRoot != "" && !slices.Contains(readCtx.LinkedProjectPaths, resolvedProjectRoot) {
+				readCtx.LinkedProjectPaths = append(append([]string(nil), readCtx.LinkedProjectPaths...), resolvedProjectRoot)
+			}
+			if err := s.policy.CheckPathAccess(readCtx, targetWorktree, policy.AccessRead); err != nil {
 				return "ace_swarm_start: worktree_path denied by policy: " + err.Error(), true
 			}
-			if explicitWorktree != "" {
-				canonWT, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, targetWorktree)
-				if err != nil {
-					return "ace_swarm_start: worktree_path denied by policy: " + err.Error(), true
-				}
-				targetWorktree = canonWT
+			canonWT, err := s.policy.ResolveCanonicalPath(baseDir, targetWorktree)
+			if err != nil {
+				return "ace_swarm_start: worktree_path denied by policy: " + err.Error(), true
 			}
+			targetWorktree = canonWT
 		} else if explicitWorktree != "" && explicitWorktree != strings.TrimSpace(pctx.WorktreePath) {
 			return "ace_swarm_start: worktree_path denied by policy: policy broker not configured", true
 		}

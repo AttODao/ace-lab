@@ -2,16 +2,22 @@ package mcp_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/mcp"
@@ -2044,7 +2050,7 @@ func TestSwarmMCPStartValidation(t *testing.T) {
 		t.Fatalf("rejected ace_swarm_start calls caused side effects: %d", sc.totalCalls())
 	}
 
-	// 2. Defaults: wait=true, wait_timeout_sec=180; allowed in ask_plan, act, and read_only modes.
+	// 2. Defaults: wait=true, wait_timeout_sec=120 (below the 180s ACP tool timeout); allowed in ask_plan, act, and read_only modes.
 	if r := callMCPToolRPC(t, srv, "s-ask", "ace_swarm_start", map[string]any{
 		"goal": "  map the architecture  ",
 	}); r.IsError {
@@ -2065,8 +2071,11 @@ func TestSwarmMCPStartValidation(t *testing.T) {
 	}); r.IsError {
 		t.Fatalf("act ace_swarm_start wait=false failed: %+v", r)
 	}
-	if sc.lastStart.OriginSessionID != "s-act" || sc.lastStart.Wait || sc.lastStart.WaitTimeoutSec != 180 {
+	if sc.lastStart.OriginSessionID != "s-act" || sc.lastStart.Wait || sc.lastStart.WaitTimeoutSec != mcp.DefaultSwarmWaitTimeoutSec {
 		t.Fatalf("unexpected wait=false StartRun req: %+v", sc.lastStart)
+	}
+	if mcp.DefaultSwarmWaitTimeoutSec != 120 {
+		t.Fatalf("DefaultSwarmWaitTimeoutSec = %d, want 120", mcp.DefaultSwarmWaitTimeoutSec)
 	}
 
 	if r := callMCPToolRPC(t, srv, "s-ro", "ace_swarm_start", map[string]any{
@@ -2788,4 +2797,680 @@ func TestFlowAndSwarmSchemaDescriptionsGuideContinuityAndLanguage(t *testing.T) 
 	requireSubstrings("ace_swarm_start.properties.anchor.properties.title",
 		propDescription(swarmDef, "anchor", "properties", "title"),
 		"member title", "configured or conversation language")
+}
+
+func TestFlowWaitDefinitionAdvertisesTimeoutHint(t *testing.T) {
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithFlowController(&stubFlowController{}))
+	const sid = "s-flow-wait-def"
+	if err := srv.RegisterSession(sid, "tok-flow-wait-def", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:    sid,
+			WorktreePath: t.TempDir(),
+			Mode:         "act",
+		},
+		Profile: stdProf,
+		TurnSeq: 1,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+	resp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/list",
+	})
+	if resp.Error != nil {
+		t.Fatalf("tools/list error: %+v", resp.Error)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tools/list result type %T", resp.Result)
+	}
+	defs, ok := resMap["tools"].([]mcp.ToolDefinition)
+	if !ok {
+		t.Fatalf("unexpected tools/list tools field type %T", resMap["tools"])
+	}
+	var def *mcp.ToolDefinition
+	for _, d := range defs {
+		if d.Name == "ace_flow_wait" {
+			copied := d
+			def = &copied
+			break
+		}
+	}
+	if def == nil {
+		t.Fatalf("ace_flow_wait missing from standard tools/list (%d tools)", len(defs))
+	}
+	for _, want := range []string{"default 120s", "<= 150", "180s"} {
+		if !strings.Contains(def.Description, want) {
+			t.Fatalf("ace_flow_wait description %q missing hint %q", def.Description, want)
+		}
+	}
+	props, ok := def.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected ace_flow_wait properties type %T", def.InputSchema["properties"])
+	}
+	tsProp, ok := props["timeout_sec"].(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected timeout_sec schema type %T", props["timeout_sec"])
+	}
+	if got := tsProp["maximum"]; got != mcp.MaxFlowWaitTimeoutSec {
+		t.Fatalf("timeout_sec maximum = %v, want %d", got, mcp.MaxFlowWaitTimeoutSec)
+	}
+	if mcp.MaxFlowWaitTimeoutSec != 300 || mcp.DefaultFlowWaitTimeoutSec != 120 {
+		t.Fatalf("flow wait bounds drifted: max=%d default=%d", mcp.MaxFlowWaitTimeoutSec, mcp.DefaultFlowWaitTimeoutSec)
+	}
+	desc, ok := tsProp["description"].(string)
+	if !ok {
+		t.Fatalf("timeout_sec description type %T, want string", tsProp["description"])
+	}
+	for _, want := range []string{"default 120", "<= 150", "180s"} {
+		if !strings.Contains(desc, want) {
+			t.Fatalf("timeout_sec description %q missing hint %q", desc, want)
+		}
+	}
+}
+
+// TestTruncateOutputByteOnlyCapEmitsByteBanner covers a >16 KiB single-line output: exactly one
+// byte-cap banner (never "Truncated 0 lines"), output inside the inline cap, and a CAS blob that
+// round-trips byte-for-byte.
+func TestTruncateOutputByteOnlyCapEmitsByteBanner(t *testing.T) {
+	ctx := context.Background()
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 40
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, store, blobStore, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+	content := strings.Repeat("A", 40000)
+	if len(content) <= blobs.ZstdThresholdBytes {
+		t.Fatalf("fixture content %d bytes must exceed %d", len(content), blobs.ZstdThresholdBytes)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "single_line.txt"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write single_line.txt: %v", err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	wantSHA := hex.EncodeToString(sum[:])
+
+	res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "single_line.txt", "mode": "raw"})
+	if res.IsError {
+		t.Fatalf("ace_read single_line.txt failed: %s", res.Content[0].Text)
+	}
+	text := res.Content[0].Text
+	wantBanner := fmt.Sprintf("[Truncated output (%d bytes); full output stored in cas:sha256:%s]", len(content), wantSHA)
+	if !strings.Contains(text, wantBanner) {
+		t.Fatalf("byte-cap banner %q missing (output len=%d, bannerCount=%d)", wantBanner, len(text), strings.Count(text, "[Truncated "))
+	}
+	if strings.Contains(text, "Truncated 0 lines") {
+		t.Fatalf("byte-only truncation emitted \"Truncated 0 lines\" (bannerCount=%d)", strings.Count(text, "[Truncated "))
+	}
+	if got := strings.Count(text, "[Truncated "); got != 1 {
+		t.Fatalf("banner count = %d, want exactly 1", got)
+	}
+	if len(text) > blobs.ZstdThresholdBytes {
+		t.Fatalf("inline output = %d bytes, want <= %d", len(text), blobs.ZstdThresholdBytes)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatal("byte-capped output is not valid UTF-8")
+	}
+	if !strings.HasPrefix(text, "AAAA") || !strings.HasSuffix(text, "AAAA") {
+		t.Fatalf("byte-capped output lost head/tail content (len=%d)", len(text))
+	}
+
+	var relPath, comp string
+	var byteSize int
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT storage_rel_path, compression, byte_size FROM attachments WHERE sha256 = ?;`, wantSHA).
+		Scan(&relPath, &comp, &byteSize); err != nil {
+		t.Fatalf("query attachment %s: %v", wantSHA, err)
+	}
+	if comp != blobs.CompressionZstd || byteSize != len(content) {
+		t.Fatalf("attachment comp=%q size=%d, want %q/%d", comp, byteSize, blobs.CompressionZstd, len(content))
+	}
+	raw, err := blobStore.Get(relPath, comp)
+	if err != nil {
+		t.Fatalf("blobStore.Get(%s, %s): %v", relPath, comp, err)
+	}
+	if string(raw) != content {
+		t.Fatalf("CAS blob mismatch: got %d bytes, want %d bytes", len(raw), len(content))
+	}
+}
+
+// TestTruncateOutputCombinedLineAndByteCapEmitsSingleBanner covers a >250-line output whose kept
+// head+tail lines still exceed 16 KiB: exactly one complete banner, never two and never sliced.
+func TestTruncateOutputCombinedLineAndByteCapEmitsSingleBanner(t *testing.T) {
+	ctx := context.Background()
+	const (
+		maxLines   = 250
+		headLines  = maxLines / 2
+		tailLines  = maxLines - headLines
+		totalLines = 300
+		omitted    = totalLines - headLines - tailLines
+	)
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = maxLines
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, store, blobStore, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+	lines := make([]string, totalLines)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("L%03d:%s", i, strings.Repeat("W", 195)) // 200 bytes per line
+	}
+	content := strings.Join(lines, "\n")
+	if len(content) <= 40*1024 {
+		t.Fatalf("fixture content %d bytes must exceed 40 KiB", len(content))
+	}
+	if err := os.WriteFile(filepath.Join(wt, "combined.txt"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write combined.txt: %v", err)
+	}
+	sum := sha256.Sum256([]byte(content))
+	wantSHA := hex.EncodeToString(sum[:])
+
+	res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "combined.txt", "mode": "raw"})
+	if res.IsError {
+		t.Fatalf("ace_read combined.txt failed: %s", res.Content[0].Text)
+	}
+	text := res.Content[0].Text
+	wantBanner := fmt.Sprintf("[Truncated %d lines (%d bytes); full output stored in cas:sha256:%s]", omitted, len(content), wantSHA)
+	if got := strings.Count(text, "[Truncated "); got != 1 {
+		t.Fatalf("banner count = %d, want exactly 1 (len=%d)", got, len(text))
+	}
+	if !strings.Contains(text, wantBanner) {
+		t.Fatalf("combined banner %q missing (len=%d)", wantBanner, len(text))
+	}
+	if strings.Contains(text, "Truncated 0 lines") {
+		t.Fatal("combined truncation emitted \"Truncated 0 lines\"")
+	}
+	if len(text) > blobs.ZstdThresholdBytes {
+		t.Fatalf("inline output = %d bytes, want <= %d", len(text), blobs.ZstdThresholdBytes)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatal("combined output is not valid UTF-8")
+	}
+	if !strings.HasPrefix(text, lines[0][:50]) {
+		t.Fatalf("head content lost: output does not start with first line prefix")
+	}
+	if !strings.HasSuffix(text, lines[totalLines-1]) {
+		t.Fatalf("tail content lost: output does not end with last line %q", lines[totalLines-1][:6])
+	}
+
+	var relPath, comp string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`, wantSHA).
+		Scan(&relPath, &comp); err != nil {
+		t.Fatalf("query attachment %s: %v", wantSHA, err)
+	}
+	raw, err := blobStore.Get(relPath, comp)
+	if err != nil {
+		t.Fatalf("blobStore.Get(%s, %s): %v", relPath, comp, err)
+	}
+	if string(raw) != content {
+		t.Fatalf("CAS blob mismatch: got %d bytes, want %d bytes", len(raw), len(content))
+	}
+}
+
+// TestTruncateOutputCombinedCapNeverSlicesBanner pins the head block just under half the inline
+// budget so that slicing the already-joined output (head + banner + tail) would cut the banner in
+// half; the banner must stay verbatim while the kept head lines survive intact.
+func TestTruncateOutputCombinedCapNeverSlicesBanner(t *testing.T) {
+	const (
+		maxLines   = 250
+		headLines  = maxLines / 2
+		tailLines  = maxLines - headLines
+		totalLines = 300
+		omitted    = totalLines - headLines - tailLines
+	)
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = maxLines
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, _, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+
+	tail := make([]string, tailLines)
+	for i := range tail {
+		tail[i] = fmt.Sprintf("T%03d:%s", i, strings.Repeat("Y", 295)) // 300 bytes per line
+	}
+	middle := make([]string, omitted)
+	for i := range middle {
+		middle[i] = fmt.Sprintf("M%03d:%s", i, strings.Repeat("X", 195)) // 200 bytes per line
+	}
+	middleSrc := strings.Join(middle, "\n")
+	buildHead := func(headTotal int) []string {
+		head := make([]string, headLines)
+		for i := 0; i < headLines-1; i++ {
+			head[i] = fmt.Sprintf("H%03d", i)
+		}
+		prefix := len(strings.Join(head[:headLines-1], "\n")) + 1
+		if headTotal-prefix < 1 {
+			t.Fatalf("invalid headTotal %d (prefix %d)", headTotal, prefix)
+		}
+		head[headLines-1] = strings.Repeat("P", headTotal-prefix)
+		return head
+	}
+
+	headTotal := 8000
+	var content, headSrc, tailSrc, wantBanner string
+	var headBudget int
+	for range 8 {
+		headSrc = strings.Join(buildHead(headTotal), "\n")
+		tailSrc = strings.Join(tail, "\n")
+		content = headSrc + "\n" + middleSrc + "\n" + tailSrc
+		sum := sha256.Sum256([]byte(content))
+		wantBanner = fmt.Sprintf("[Truncated %d lines (%d bytes); full output stored in cas:sha256:%s]",
+			omitted, len(content), hex.EncodeToString(sum[:]))
+		headBudget = (blobs.ZstdThresholdBytes - len(wantBanner) - 2) / 2
+		if len(headSrc) == headBudget-40 {
+			break
+		}
+		headTotal = headBudget - 40
+	}
+	if len(headSrc) != headBudget-40 {
+		t.Fatalf("fixture head sizing did not converge: headSrc=%d headBudget=%d", len(headSrc), headBudget)
+	}
+	if len(content) <= blobs.ZstdThresholdBytes {
+		t.Fatalf("fixture content %d bytes must exceed %d", len(content), blobs.ZstdThresholdBytes)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "banner_guard.txt"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write banner_guard.txt: %v", err)
+	}
+
+	res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "banner_guard.txt", "mode": "raw"})
+	if res.IsError {
+		t.Fatalf("ace_read banner_guard.txt failed: %s", res.Content[0].Text)
+	}
+	text := res.Content[0].Text
+	if got := strings.Count(text, "[Truncated "); got != 1 {
+		t.Fatalf("banner count = %d, want exactly 1 (len=%d)", got, len(text))
+	}
+	if !strings.Contains(text, wantBanner) {
+		t.Fatalf("banner %q was sliced or altered (len=%d)", wantBanner, len(text))
+	}
+	if len(text) > blobs.ZstdThresholdBytes {
+		t.Fatalf("inline output = %d bytes, want <= %d", len(text), blobs.ZstdThresholdBytes)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatal("combined output is not valid UTF-8")
+	}
+	if !strings.HasPrefix(text, headSrc) {
+		t.Fatalf("head block (%d bytes, budget %d) must survive intact", len(headSrc), headBudget)
+	}
+	if !strings.HasSuffix(text, tail[tailLines-1]) {
+		t.Fatalf("tail content lost: output does not end with last tail line %q", tail[tailLines-1][:6])
+	}
+	if !strings.Contains(tailSrc, tail[tailLines-1]) {
+		t.Fatal("fixture tail block does not contain its last line")
+	}
+}
+
+// TestTruncateOutputLineOnlyCapPreservesHeadAndTail covers 500 short lines (>16 KiB raw) that line
+// truncate down to a head+tail+banner block still inside the 16 KiB budget: every kept line must
+// survive intact instead of being byte-sliced.
+func TestTruncateOutputLineOnlyCapPreservesHeadAndTail(t *testing.T) {
+	const (
+		maxLines   = 250
+		headLines  = maxLines / 2
+		tailLines  = maxLines - headLines
+		totalLines = 500
+		omitted    = totalLines - maxLines
+	)
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = maxLines
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, _, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+	lines := make([]string, totalLines)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("S%04d %s", i, strings.Repeat("s", 34)) // 40 bytes per line
+	}
+	content := strings.Join(lines, "\n")
+	if len(content) <= blobs.ZstdThresholdBytes {
+		t.Fatalf("fixture content %d bytes must exceed %d", len(content), blobs.ZstdThresholdBytes)
+	}
+	sum := sha256.Sum256([]byte(content))
+	wantSHA := hex.EncodeToString(sum[:])
+	wantBanner := fmt.Sprintf("[Truncated %d lines (%d bytes); full output stored in cas:sha256:%s]", omitted, len(content), wantSHA)
+	kept := make([]string, 0, headLines+1+tailLines)
+	kept = append(kept, lines[:headLines]...)
+	kept = append(kept, wantBanner)
+	kept = append(kept, lines[totalLines-tailLines:]...)
+	wantOut := strings.Join(kept, "\n")
+	if len(wantOut) > blobs.ZstdThresholdBytes {
+		t.Fatalf("fixture head+tail+banner = %d bytes must fit %d to exercise the line-only path", len(wantOut), blobs.ZstdThresholdBytes)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "short_lines.txt"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write short_lines.txt: %v", err)
+	}
+
+	res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "short_lines.txt", "mode": "raw"})
+	if res.IsError {
+		t.Fatalf("ace_read short_lines.txt failed: %s", res.Content[0].Text)
+	}
+	text := res.Content[0].Text
+	outLines := strings.Split(text, "\n")
+	if len(outLines) != headLines+1+tailLines {
+		t.Fatalf("returned line count = %d, want %d (head %d + banner + tail %d)",
+			len(outLines), headLines+1+tailLines, headLines, tailLines)
+	}
+	if outLines[headLines] != wantBanner {
+		t.Fatalf("banner line = %q, want %q", outLines[headLines], wantBanner)
+	}
+	if got := strings.Count(text, "[Truncated "); got != 1 {
+		t.Fatalf("banner count = %d, want exactly 1", got)
+	}
+	if text != wantOut {
+		t.Fatalf("line-only truncation altered kept lines: got %d bytes, want %d bytes", len(text), len(wantOut))
+	}
+	if len(text) > blobs.ZstdThresholdBytes {
+		t.Fatalf("inline output = %d bytes, want <= %d", len(text), blobs.ZstdThresholdBytes)
+	}
+}
+
+// TestSwarmStartLinkedProjectAuthorization covers ace_swarm_start authorization against a linked
+// project: an authorized linked project_id + worktree_path under its root succeeds, while an
+// unauthorized project_id and an out-of-root worktree_path are rejected with 0 StartRun calls.
+func TestSwarmStartLinkedProjectAuthorization(t *testing.T) {
+	ctx := context.Background()
+	const (
+		linkedPID = "linked-proj"
+		linkedSID = "01JLINKEDSESSION0000000001"
+	)
+	sc := &stubSwarmController{}
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 40
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, store, _, _, _, wt := setupMCPFixture(t, prof, false, &stubExec{}, mcp.WithSwarmController(sc))
+	linkedRoot := filepath.Join(filepath.Dir(wt), "linked-proj")
+	outsideRoot := filepath.Join(filepath.Dir(wt), "outside-proj")
+	for _, d := range []string{linkedRoot, outsideRoot} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	now := time.Now().Unix()
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES (?, 'LK', 'app', 'linked', ?, 'aqua', ?);`, linkedPID, linkedRoot, now); err != nil {
+		t.Fatalf("insert linked project: %v", err)
+	}
+	primaryPID := "proj-1"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, linked_project_ids, title, source, worktree_path, engine_id, model_id, behavior_profile_id, updated_at)
+		VALUES (?, ?, ?, 'Linked MCP Test', 'interactive', ?, 'eng', 'mdl', 'prof', ?);`,
+		linkedSID, primaryPID, `["`+linkedPID+`"]`, wt, now); err != nil {
+		t.Fatalf("insert linked session: %v", err)
+	}
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := srv.RegisterSession(linkedSID, tok, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:          linkedSID,
+			PrimaryProjectID:   &primaryPID,
+			WorktreePath:       wt,
+			LinkedProjectPaths: []string{linkedRoot},
+			Mode:               "act",
+			EditStrategyMode:   edit.ModeFuzzy4Stage,
+		},
+		Profile:     prof,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", linkedSID, err)
+	}
+
+	// 1. Unauthorized project_id: denied by policy with 0 controller calls.
+	rDenied := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit unauthorized project",
+		"primary_project_id": "not-linked-proj",
+	})
+	if !rDenied.IsError || len(rDenied.Content) == 0 ||
+		!strings.Contains(rDenied.Content[0].Text, "primary_project_id denied by policy") ||
+		!strings.Contains(rDenied.Content[0].Text, "not authorized") {
+		t.Fatalf("unauthorized primary_project_id must be denied: %+v", rDenied)
+	}
+	if got := sc.startCalls.Load(); got != 0 {
+		t.Fatalf("denied ace_swarm_start made %d StartRun calls, want 0", got)
+	}
+	if got := sc.totalCalls(); got != 0 {
+		t.Fatalf("denied ace_swarm_start made %d controller calls, want 0", got)
+	}
+
+	// 2. Authorized linked project_id + worktree_path under the linked project root succeeds.
+	canonLinked, err := filepath.EvalSymlinks(linkedRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", linkedRoot, err)
+	}
+	rOK := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit linked project",
+		"primary_project_id": linkedPID,
+		"worktree_path":      linkedRoot,
+	})
+	if rOK.IsError {
+		t.Fatalf("authorized linked project ace_swarm_start failed: %+v", rOK)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("StartRun calls = %d, want 1", got)
+	}
+	if sc.lastStart.PrimaryProjectID == nil || *sc.lastStart.PrimaryProjectID != linkedPID {
+		t.Fatalf("StartRun primary project = %v, want %q", sc.lastStart.PrimaryProjectID, linkedPID)
+	}
+	if sc.lastStart.WorktreePath != canonLinked {
+		t.Fatalf("StartRun worktree = %q, want %q", sc.lastStart.WorktreePath, canonLinked)
+	}
+	if sc.lastStart.OriginSessionID != linkedSID || sc.lastStart.Goal != "audit linked project" {
+		t.Fatalf("unexpected StartRun request: %+v", sc.lastStart)
+	}
+	var decoded mcp.SwarmRunInfo
+	if err := json.Unmarshal([]byte(rOK.Content[0].Text), &decoded); err != nil {
+		t.Fatalf("decode ace_swarm_start response: %v", err)
+	}
+	if decoded.ID != "swarm-stub-1" || decoded.WorktreePath != canonLinked {
+		t.Fatalf("unexpected swarm run info: %+v", decoded)
+	}
+
+	// 3. Authorized linked project_id without worktree_path resolves the linked project root.
+	rResolved := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit resolved linked root",
+		"primary_project_id": linkedPID,
+	})
+	if rResolved.IsError {
+		t.Fatalf("linked project root resolution failed: %+v", rResolved)
+	}
+	if got := sc.startCalls.Load(); got != 2 {
+		t.Fatalf("StartRun calls = %d, want 2", got)
+	}
+	if sc.lastStart.WorktreePath != linkedRoot {
+		t.Fatalf("resolved worktree = %q, want linked root %q", sc.lastStart.WorktreePath, linkedRoot)
+	}
+
+	// 4. Linked project_id with a worktree_path outside every allowed root is denied with no new call.
+	rOutside := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit outside path",
+		"primary_project_id": linkedPID,
+		"worktree_path":      outsideRoot,
+	})
+	if !rOutside.IsError || len(rOutside.Content) == 0 ||
+		!strings.Contains(rOutside.Content[0].Text, "worktree_path denied by policy") {
+		t.Fatalf("worktree_path outside linked roots must be denied: %+v", rOutside)
+	}
+	if got := sc.startCalls.Load(); got != 2 {
+		t.Fatalf("StartRun calls after outside-path denial = %d, want 2", got)
+	}
+}
+
+// TestTruncateOutputMaxLinesOneUsesFullTailBudget covers maxLines == 1, where no head line is kept:
+// the banner must lead the output with no spurious blank line and the tail line must consume the
+// full inline byte budget instead of wasting half of it on an empty head.
+func TestTruncateOutputMaxLinesOneUsesFullTailBudget(t *testing.T) {
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 1
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, _, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+	content := "FIRST-LINE-HEADER\n" + strings.Repeat("B", 40000)
+	if len(content) <= blobs.ZstdThresholdBytes {
+		t.Fatalf("fixture content %d bytes must exceed %d", len(content), blobs.ZstdThresholdBytes)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "two_lines.txt"), []byte(content), 0o600); err != nil {
+		t.Fatalf("write two_lines.txt: %v", err)
+	}
+
+	res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "two_lines.txt", "mode": "raw"})
+	if res.IsError {
+		t.Fatalf("ace_read two_lines.txt failed: %s", res.Content[0].Text)
+	}
+	text := res.Content[0].Text
+	if strings.HasPrefix(text, "\n") {
+		t.Fatal("maxLines=1 output has a spurious leading blank line")
+	}
+	if !strings.HasPrefix(text, "[Truncated ") {
+		t.Fatalf("maxLines=1 output must start with the banner, got prefix %q", text[:40])
+	}
+	if got := strings.Count(text, "[Truncated "); got != 1 {
+		t.Fatalf("banner count = %d, want exactly 1", got)
+	}
+	if len(text) > blobs.ZstdThresholdBytes {
+		t.Fatalf("inline output = %d bytes, want <= %d", len(text), blobs.ZstdThresholdBytes)
+	}
+	if len(text) <= blobs.ZstdThresholdBytes*3/4 {
+		t.Fatalf("inline output = %d bytes, want > %d so the tail gets the full budget",
+			len(text), blobs.ZstdThresholdBytes*3/4)
+	}
+	if !utf8.ValidString(text) {
+		t.Fatal("maxLines=1 truncated output is not valid UTF-8")
+	}
+	if !strings.HasSuffix(text, "BBBB") {
+		t.Fatalf("maxLines=1 output lost the kept tail line (len=%d)", len(text))
+	}
+}
+
+// TestSwarmStartLinkedProjectRelativeWorktreeAndFailClosed covers ace_swarm_start against a linked
+// project: a relative worktree_path must resolve against the linked project's root (not the
+// caller's primary worktree), and a linked project whose root_path cannot be resolved (no DB row
+// or empty root_path) must fail closed with 0 StartRun calls.
+func TestSwarmStartLinkedProjectRelativeWorktreeAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	const (
+		linkedPID = "linked-rel-proj"
+		ghostPID  = "ghost-linked-proj"
+		emptyPID  = "empty-root-proj"
+		linkedSID = "01JLINKEDRELSESSION00000001"
+	)
+	sc := &stubSwarmController{}
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 40
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, store, _, _, _, wt := setupMCPFixture(t, prof, false, &stubExec{}, mcp.WithSwarmController(sc))
+	linkedRoot := filepath.Join(filepath.Dir(wt), "linked-rel")
+	linkedSub := filepath.Join(linkedRoot, "sub")
+	// Decoy directory with the same relative name inside the caller's own worktree: a relative
+	// worktree_path for a linked project must never resolve here.
+	callerSub := filepath.Join(wt, "sub")
+	for _, d := range []string{linkedSub, callerSub} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	now := time.Now().Unix()
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES (?, 'LR', 'app', 'linked rel', ?, 'aqua', ?);`, linkedPID, linkedRoot, now); err != nil {
+		t.Fatalf("insert linked project: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES (?, 'ER', 'app', 'empty root', '', 'aqua', ?);`, emptyPID, now); err != nil {
+		t.Fatalf("insert empty-root project: %v", err)
+	}
+	primaryPID := "proj-1"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, linked_project_ids, title, source, worktree_path, engine_id, model_id, behavior_profile_id, updated_at)
+		VALUES (?, ?, ?, 'Linked Rel MCP Test', 'interactive', ?, 'eng', 'mdl', 'prof', ?);`,
+		linkedSID, primaryPID, `["`+linkedPID+`","`+ghostPID+`","`+emptyPID+`"]`, wt, now); err != nil {
+		t.Fatalf("insert linked session: %v", err)
+	}
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := srv.RegisterSession(linkedSID, tok, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:          linkedSID,
+			PrimaryProjectID:   &primaryPID,
+			WorktreePath:       wt,
+			LinkedProjectPaths: []string{linkedRoot},
+			Mode:               "act",
+			EditStrategyMode:   edit.ModeFuzzy4Stage,
+		},
+		Profile:     prof,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", linkedSID, err)
+	}
+
+	// 1. Relative worktree_path resolves against the linked project root, not the caller worktree.
+	canonLinkedSub, err := filepath.EvalSymlinks(linkedSub)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%s): %v", linkedSub, err)
+	}
+	rRel := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit relative linked worktree",
+		"primary_project_id": linkedPID,
+		"worktree_path":      "sub",
+	})
+	if rRel.IsError {
+		t.Fatalf("relative linked worktree ace_swarm_start failed: %+v", rRel)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("StartRun calls = %d, want 1", got)
+	}
+	if sc.lastStart.WorktreePath != canonLinkedSub {
+		t.Fatalf("relative worktree = %q, want linked-project path %q (caller worktree is %q)",
+			sc.lastStart.WorktreePath, canonLinkedSub, callerSub)
+	}
+
+	// 2. Linked project with no DB row fails closed with 0 additional StartRun calls.
+	rGhost := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit ghost linked project",
+		"primary_project_id": ghostPID,
+	})
+	if !rGhost.IsError || len(rGhost.Content) == 0 ||
+		!strings.Contains(rGhost.Content[0].Text, "worktree_path could not be resolved for project") ||
+		!strings.Contains(rGhost.Content[0].Text, ghostPID) {
+		t.Fatalf("linked project without a DB row must fail closed: %+v", rGhost)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("StartRun calls after ghost-project failure = %d, want 1", got)
+	}
+
+	// 3. Linked project with an empty root_path fails closed with 0 additional StartRun calls.
+	rEmpty := callMCPToolRPC(t, srv, linkedSID, "ace_swarm_start", map[string]any{
+		"goal":               "audit empty-root linked project",
+		"primary_project_id": emptyPID,
+	})
+	if !rEmpty.IsError || len(rEmpty.Content) == 0 ||
+		!strings.Contains(rEmpty.Content[0].Text, "worktree_path could not be resolved for project") ||
+		!strings.Contains(rEmpty.Content[0].Text, emptyPID) {
+		t.Fatalf("linked project with an empty root_path must fail closed: %+v", rEmpty)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("StartRun calls after empty-root failure = %d, want 1", got)
+	}
+	if got := sc.totalCalls(); got != 1 {
+		t.Fatalf("controller calls = %d, want 1 (rejected starts must have no side effects)", got)
+	}
 }
