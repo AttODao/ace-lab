@@ -874,6 +874,106 @@ func (b *Bundle) FindModelCatalogEntry(engineID, modelID string) (ModelCatalogEn
 	return ModelCatalogEntry{}, false
 }
 
+// ResolvedReviewModelCatalog returns the deterministic model catalog for review and read-only
+// feature slots. It starts with all entries from ResolvedModelCatalog() and appends any missing
+// (engine, model) entries from Routing.Roles[RoleReviewer] and read_only OptionalProfiles
+// (in sorted key order), preserving Vision, BehaviorProfile, DefaultEffort, and Efforts.
+func (b *Bundle) ResolvedReviewModelCatalog() []ModelCatalogEntry {
+	if b == nil {
+		return nil
+	}
+
+	out := b.ResolvedModelCatalog()
+	indexByKey := make(map[engineModelKey]int, len(out))
+	for i, entry := range out {
+		indexByKey[engineModelKey{engine: entry.Engine, model: entry.Model}] = i
+	}
+
+	findModelMeta := func(engineID, modelID string) (ModelCatalogEntry, bool) {
+		var fallback ModelCatalogEntry
+		hasFallback := false
+		for _, m := range b.Routing.Models {
+			if m.Model != modelID {
+				continue
+			}
+			if m.Engine == engineID {
+				return m, true
+			}
+			if !hasFallback {
+				fallback = m
+				hasFallback = true
+			}
+		}
+		return fallback, hasFallback
+	}
+
+	appendBinding := func(rb RoleBinding) {
+		if strings.TrimSpace(rb.Model) == "" {
+			return
+		}
+		key := engineModelKey{engine: rb.Engine, model: rb.Model}
+		if idx, exists := indexByKey[key]; exists {
+			if out[idx].Vision == nil && rb.Vision {
+				v := true
+				out[idx].Vision = &v
+			}
+			return
+		}
+		entry := roleBindingToCatalogEntry(rb)
+		if m, ok := findModelMeta(rb.Engine, rb.Model); ok {
+			if len(m.Efforts) > 0 {
+				entry.Efforts = append([]string(nil), m.Efforts...)
+				if entry.DefaultEffort != "" && !slices.Contains(entry.Efforts, entry.DefaultEffort) {
+					entry.Efforts = append(entry.Efforts, entry.DefaultEffort)
+				}
+			}
+			if entry.DisplayName == "" && strings.TrimSpace(m.DisplayName) != "" {
+				entry.DisplayName = strings.TrimSpace(m.DisplayName)
+			}
+		}
+		indexByKey[key] = len(out)
+		out = append(out, entry)
+	}
+
+	if rb, ok := b.Routing.Roles[RoleReviewer]; ok {
+		appendBinding(rb)
+	}
+
+	optKeys := make([]string, 0, len(b.Routing.OptionalProfiles))
+	for k := range b.Routing.OptionalProfiles {
+		optKeys = append(optKeys, k)
+	}
+	sort.Strings(optKeys)
+	for _, k := range optKeys {
+		rb := b.Routing.OptionalProfiles[k]
+		if !b.isReadOnlyProfile(rb.BehaviorProfile) {
+			continue
+		}
+		appendBinding(rb)
+	}
+
+	return out
+}
+
+// FindReviewModelCatalogEntry finds a review-catalog entry matching exact (engineID, modelID)
+// when engineID != "", or the first entry matching modelID when engineID == "".
+func (b *Bundle) FindReviewModelCatalogEntry(modelID, engineID string) (ModelCatalogEntry, bool) {
+	modelID = strings.TrimSpace(modelID)
+	engineID = strings.TrimSpace(engineID)
+	if b == nil || modelID == "" {
+		return ModelCatalogEntry{}, false
+	}
+	for _, entry := range b.ResolvedReviewModelCatalog() {
+		if entry.Model != modelID {
+			continue
+		}
+		if engineID == "" || entry.Engine == engineID {
+			return entry, true
+		}
+	}
+	return ModelCatalogEntry{}, false
+}
+
 // Feature slot identifiers for per-feature model overrides.
 const (
 	FeatureSlotChat      = "chat"
@@ -970,7 +1070,7 @@ func ResolveFeatureSlotBaseline(bundle *Bundle, slot string) (RoleBinding, bool)
 			if eff == "" {
 				eff = base.DefaultEffort
 			}
-			cat, hasCat := bundle.FindModelCatalogEntry(eng, model)
+			cat, hasCat := bundle.FindReviewModelCatalogEntry(model, eng)
 			if prof == "" && hasCat {
 				prof = strings.TrimSpace(cat.BehaviorProfile)
 			}
@@ -993,7 +1093,7 @@ func ResolveFeatureSlotBaseline(bundle *Bundle, slot string) (RoleBinding, bool)
 			continue
 		}
 
-		cat, hasCat := bundle.FindModelCatalogEntry(eng, model)
+		cat, hasCat := bundle.FindReviewModelCatalogEntry(model, eng)
 		if eng == "" {
 			if hasCat && strings.TrimSpace(cat.Engine) != "" {
 				eng = strings.TrimSpace(cat.Engine)
@@ -1408,7 +1508,15 @@ func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (
 
 	eng := strings.TrimSpace(ov.Engine)
 	prof := strings.TrimSpace(ov.BehaviorProfile)
-	cat, hasCat := bundle.FindModelCatalogEntry(eng, model)
+	var (
+		cat    ModelCatalogEntry
+		hasCat bool
+	)
+	if FeatureSlotAllowsReadOnly(slot) {
+		cat, hasCat = bundle.FindReviewModelCatalogEntry(model, eng)
+	} else {
+		cat, hasCat = bundle.FindModelCatalogEntry(eng, model)
+	}
 	if eng == "" && hasCat {
 		eng = strings.TrimSpace(cat.Engine)
 	}

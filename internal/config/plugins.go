@@ -273,7 +273,7 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 		}
 	}
 	if m.OwnerProfileFile != nil {
-		expanded := expandPluginDirStr(*m.OwnerProfileFile, pluginDir)
+		expanded := anchorOwnerProfileFile(expandPluginDirStr(*m.OwnerProfileFile, pluginDir), pluginDir)
 		m.OwnerProfileFile = &expanded
 	}
 	if m.QuotaOverride != nil && m.QuotaOverride.ProbeCommand != nil {

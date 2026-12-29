@@ -29,6 +29,22 @@ func DecodeStrictTOML[T any](path string, dst *T) (toml.MetaData, error) {
 	return meta, nil
 }
 
+func anchorOwnerProfileFile(path, baseDir string) string {
+	for _, r := range path {
+		if r == 0 || unicode.IsControl(r) {
+			return path
+		}
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if !filepath.IsAbs(trimmed) {
+		return filepath.Join(baseDir, trimmed)
+	}
+	return trimmed
+}
+
 // LoadDaemonConfig decodes config.toml strictly, applies defaults for omitted keys, and validates DaemonConfig.
 func LoadDaemonConfig(path string) (DaemonConfig, error) {
 	var raw rawDaemonConfig
@@ -37,6 +53,7 @@ func LoadDaemonConfig(path string) (DaemonConfig, error) {
 		return DaemonConfig{}, err
 	}
 	cfg := raw.toDaemonConfig(meta, true)
+	cfg.OwnerProfileFile = anchorOwnerProfileFile(cfg.OwnerProfileFile, filepath.Dir(path))
 	if err := ValidateDaemonConfig(&cfg); err != nil {
 		return DaemonConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
@@ -209,6 +226,7 @@ func LoadConfigBundleWithPluginOverrides(configDir string, baseModelsDirs []stri
 		return nil, err
 	}
 	daemon := rawDaemon.toDaemonConfig(meta, false)
+	daemon.OwnerProfileFile = anchorOwnerProfileFile(daemon.OwnerProfileFile, configDir)
 
 	engPath := filepath.Join(configDir, "engines.toml")
 	var engines EnginesConfig
