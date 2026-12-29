@@ -45,4 +45,4 @@ max_rpm = 110
 default_max_tokens = 32768
 read_only_max_tokens = 16384
 session_id_header = "x-session-id"
-supports_reasoning_effort = false
+supports_reasoning_effort = true
