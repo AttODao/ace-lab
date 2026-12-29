@@ -103,9 +103,17 @@ type SessionState struct {
 	Interactive           bool
 	EphemeralNoSessionRow bool
 	OnBlobSpilled         func(sha256 string) error
-	toolFailCounts        map[string]int
-	failedTools           map[string]bool
-	recoveredTools        map[string]bool
+	// EnforceMaxToolSteps enables the per-turn MCP tool-step budget for this session.
+	EnforceMaxToolSteps bool
+	// MaxToolSteps is the per-turn cap on counted (non-exempt) tool steps; <= 0 disables the cap.
+	MaxToolSteps int
+	// ToolStepsUsed counts budgeted tool steps consumed in the current turn.
+	ToolStepsUsed int
+	// SwarmPostCount counts ace_swarm_post calls made in the current turn.
+	SwarmPostCount int
+	toolFailCounts map[string]int
+	failedTools    map[string]bool
+	recoveredTools map[string]bool
 }
 
 func (st *SessionState) visibilityContext() ToolVisibilityContext {
@@ -537,9 +545,24 @@ func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	defer rs.state.mu.Unlock()
 	rs.state.TurnSeq = turnSeq
 	rs.state.PlanRecorded = false
+	rs.state.ToolStepsUsed = 0
+	rs.state.SwarmPostCount = 0
 	rs.state.EditedFiles = make(map[string]bool)
 	rs.state.toolFailCounts = make(map[string]int)
 	rs.state.recoveredTools = make(map[string]bool)
+	return true
+}
+
+// SetSessionToolStepLimit updates the per-turn tool-step cap for a registered session.
+// A non-positive maxSteps disables the cap while leaving enforcement flag untouched.
+func (s *Server) SetSessionToolStepLimit(sessionID string, maxSteps int) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil || rs.state == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	rs.state.MaxToolSteps = maxSteps
 	return true
 }
 
