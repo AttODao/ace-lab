@@ -4691,16 +4691,16 @@ func TestMigrationV7LearningLoopSchemaUpgradeAndIdempotency(t *testing.T) {
 		store, _, clk := openTestStore(t)
 		ctx := context.Background()
 
-		if CurrentSchemaVersion != 7 {
-			t.Fatalf("CurrentSchemaVersion = %d, want 7", CurrentSchemaVersion)
+		if CurrentSchemaVersion < 7 {
+			t.Fatalf("CurrentSchemaVersion = %d, want >= 7", CurrentSchemaVersion)
 		}
 
 		var maxVer, migCount int
 		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 			t.Fatalf("query schema_migrations: %v", err)
 		}
-		if maxVer != 7 || migCount != 7 {
-			t.Fatalf("schema_migrations = (max=%d, count=%d), want (7, 7)", maxVer, migCount)
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 		}
 		var v7AppliedAt int64
 		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 7;`).Scan(&v7AppliedAt); err != nil {
@@ -5797,4 +5797,644 @@ func TestCountExecutedFlowNodesTriModal(t *testing.T) {
 	if c, cerr := store.CountExecutedFlowNodes(canceledCtx, "run-mix"); !errors.Is(cerr, context.Canceled) || c != 0 {
 		t.Fatalf("CountExecutedFlowNodes(canceled ctx) = (%d, %v), want (0, context.Canceled)", c, cerr)
 	}
+}
+
+func TestMigrationV8SwarmQuotaAndBlobGC(t *testing.T) {
+	v8Tables := []string{"quota_usage_hourly", "swarm_runs", "swarm_members", "swarm_entries"}
+	v8Indexes := []string{
+		"idx_quota_usage_hourly_hour",
+		"idx_swarm_runs_origin_status",
+		"idx_swarm_runs_status_created",
+		"idx_swarm_members_run_status",
+		"idx_swarm_entries_run_seq",
+	}
+	v8FlowNodeCols := []string{
+		"engine_id",
+		"model_id",
+		"effort",
+		"fallback_engine_id",
+		"fallback_model_id",
+		"fallback_effort",
+	}
+
+	t.Run("fresh_open_v8", func(t *testing.T) {
+		store, _, clk := openTestStore(t)
+		ctx := context.Background()
+
+		if CurrentSchemaVersion != 8 {
+			t.Fatalf("CurrentSchemaVersion = %d, want 8", CurrentSchemaVersion)
+		}
+
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			t.Fatalf("writer foreign_keys: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			t.Fatalf("reader foreign_keys: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			t.Fatalf("reader query_only: %v", err)
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			t.Fatalf("pragmas mismatch: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1", writerFK, readerFK, readerQO)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			t.Fatalf("query schema_migrations: %v", err)
+		}
+		if maxVer != 8 || migCount != 8 {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (8, 8)", maxVer, migCount)
+		}
+		var v8AppliedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 8;`).Scan(&v8AppliedAt); err != nil {
+			t.Fatalf("query v8 applied_at: %v", err)
+		}
+		if v8AppliedAt != clk.Now().Unix() {
+			t.Fatalf("v8 applied_at = %d, want %d", v8AppliedAt, clk.Now().Unix())
+		}
+
+		for _, tbl := range v8Tables {
+			var c int
+			if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?;`, tbl).Scan(&c); err != nil {
+				t.Fatalf("check table %s: %v", tbl, err)
+			}
+			if c != 1 {
+				t.Fatalf("table %s count = %d, want 1", tbl, c)
+			}
+		}
+		for _, idx := range v8Indexes {
+			var c int
+			if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?;`, idx).Scan(&c); err != nil {
+				t.Fatalf("check index %s: %v", idx, err)
+			}
+			if c != 1 {
+				t.Fatalf("index %s count = %d, want 1", idx, c)
+			}
+		}
+		for _, col := range v8FlowNodeCols {
+			info, found, err := queryTableColumnInfo(ctx, store.Reader(), "flow_nodes", col)
+			if err != nil {
+				t.Fatalf("queryTableColumnInfo(flow_nodes.%s): %v", col, err)
+			}
+			if !found || info.colType != "TEXT" || info.notNull != 1 || !info.defaultVal.Valid || info.defaultVal.String != "''" {
+				t.Fatalf("flow_nodes.%s = (found=%v, %+v), want TEXT NOT NULL DEFAULT ''", col, found, info)
+			}
+		}
+
+		// CHECK constraints must reject invalid swarm enum values with 0 mutations.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_runs(id, kind, title, goal, status, created_at)
+			VALUES ('sr-bad-kind', 'invalid', 't', 'g', 'queued', 1);`); err == nil {
+			t.Fatal("expected CHECK constraint to reject invalid swarm_runs.kind")
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_runs(id, kind, title, goal, status, created_at)
+			VALUES ('sr-bad-status', 'review', 't', 'g', 'bogus', 1);`); err == nil {
+			t.Fatal("expected CHECK constraint to reject invalid swarm_runs.status")
+		}
+		var runCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_runs;`).Scan(&runCount); err != nil {
+			t.Fatalf("count swarm_runs after CHECK rejects: %v", err)
+		}
+		if runCount != 0 {
+			t.Fatalf("swarm_runs count after CHECK rejects = %d, want 0", runCount)
+		}
+	})
+
+	t.Run("upgrade_v7_to_v8_idempotent", func(t *testing.T) {
+		ctx := context.Background()
+		tmp := isolateTestXDGEnv(t)
+		dbPath := filepath.Join(tmp, "legacy-v7.db")
+
+		rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+		if err != nil {
+			t.Fatalf("sql.Open v7 fixture: %v", err)
+		}
+		for _, ddl := range []string{
+			`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`,
+			schemaV1SQL,
+			schemaV3KnowledgeProposalsSQL,
+			schemaV4AppSettingsSQL,
+			schemaV6ProjectsDefaultLinksSQL,
+			`ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_by TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_at INTEGER;`,
+			`ALTER TABLE knowledge_proposals ADD COLUMN adjudication_json TEXT NOT NULL DEFAULT '{}';`,
+			schemaV7LearningLoopSQL,
+			`INSERT INTO schema_migrations(version, applied_at) VALUES (1,1700000000),(2,1700000001),(3,1700000002),(4,1700000003),(5,1700000004),(6,1700000005),(7,1700000006);`,
+			`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at) VALUES ('p-v7', 'PV7', 'app', 'V7 Proj', '/tmp/v7', 'blue', 1700000000);`,
+			`INSERT INTO flow_runs(id, primary_project_id, title, status, created_at) VALUES ('run-v7', 'p-v7', 'Legacy V7 Flow', 'done', 1700000010);`,
+			`INSERT INTO flow_nodes(id, run_id, title, status, updated_at) VALUES ('node-v7-1', 'run-v7', 'Legacy Node', 'done', 1700000015);`,
+		} {
+			if _, execErr := rawDB.ExecContext(ctx, ddl); execErr != nil {
+				cerr := rawDB.Close()
+				t.Fatalf("seed v7 DDL failed: %v", errors.Join(execErr, cerr))
+			}
+		}
+		for _, col := range v8FlowNodeCols {
+			_, foundPre, colErr := queryTableColumnInfo(ctx, rawDB, "flow_nodes", col)
+			if colErr != nil {
+				cerr := rawDB.Close()
+				t.Fatalf("pre-v8 queryTableColumnInfo(%s): %v", col, errors.Join(colErr, cerr))
+			}
+			if foundPre {
+				cerr := rawDB.Close()
+				t.Fatalf("expected v7 fixture to lack flow_nodes.%s before upgrade (close err=%v)", col, cerr)
+			}
+		}
+		for _, tbl := range v8Tables {
+			var c int
+			if qerr := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?;`, tbl).Scan(&c); qerr != nil {
+				cerr := rawDB.Close()
+				t.Fatalf("pre-v8 check table %s: %v", tbl, errors.Join(qerr, cerr))
+			}
+			if c != 0 {
+				cerr := rawDB.Close()
+				t.Fatalf("expected v7 fixture to lack table %s before upgrade, got count=%d (close err=%v)", tbl, c, cerr)
+			}
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+
+		blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+		if err != nil {
+			t.Fatalf("blobs.NewStore: %v", err)
+		}
+		clk1 := config.NewFakeClock(time.Unix(1700008000, 0))
+		store, err := Open(ctx, dbPath, blobStore, WithClock(clk1))
+		if err != nil {
+			t.Fatalf("db.Open (v7 -> v8): %v", err)
+		}
+
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			cerr := store.Close()
+			t.Fatalf("writer foreign_keys after v8: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			cerr := store.Close()
+			t.Fatalf("reader foreign_keys after v8: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			cerr := store.Close()
+			t.Fatalf("reader query_only after v8: %v", errors.Join(err, cerr))
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			cerr := store.Close()
+			t.Fatalf("pragmas after v8: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1 (close err=%v)", writerFK, readerFK, readerQO, cerr)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query schema_migrations after v8: %v", errors.Join(err, cerr))
+		}
+		if maxVer != 8 || migCount != 8 {
+			cerr := store.Close()
+			t.Fatalf("post-v8 schema_migrations = (max=%d, count=%d), want (8, 8) (close err=%v)", maxVer, migCount, cerr)
+		}
+
+		var (
+			runID, title, status                             string
+			engID, modID, effort, fbEngID, fbModID, fbEffort string
+			updatedAt                                        int64
+		)
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT run_id, title, status, updated_at, engine_id, model_id, effort, fallback_engine_id, fallback_model_id, fallback_effort
+			FROM flow_nodes WHERE id = 'node-v7-1';`).Scan(
+			&runID, &title, &status, &updatedAt,
+			&engID, &modID, &effort, &fbEngID, &fbModID, &fbEffort,
+		); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query migrated node-v7-1: %v", errors.Join(err, cerr))
+		}
+		if runID != "run-v7" || title != "Legacy Node" || status != "done" || updatedAt != 1700000015 ||
+			engID != "" || modID != "" || effort != "" || fbEngID != "" || fbModID != "" || fbEffort != "" {
+			cerr := store.Close()
+			t.Fatalf("migrated node-v7-1 mismatch: run=%q title=%q status=%q updated=%d cols=(%q,%q,%q,%q,%q,%q) (close err=%v)",
+				runID, title, status, updatedAt, engID, modID, effort, fbEngID, fbModID, fbEffort, cerr)
+		}
+
+		// Populate v8 columns and tables, remove version 8 marker, and reopen to verify idempotency.
+		if _, err := store.Writer().ExecContext(ctx, `
+			UPDATE flow_nodes
+			SET engine_id = 'eng-1', model_id = 'mod-1', effort = 'high',
+			    fallback_engine_id = 'eng-2', fallback_model_id = 'mod-2', fallback_effort = 'medium'
+			WHERE id = 'node-v7-1';`); err != nil {
+			cerr := store.Close()
+			t.Fatalf("update node-v7-1 v8 cols: %v", errors.Join(err, cerr))
+		}
+		if err := store.AddQuotaUsageHourly(ctx, "idem-bucket", 1700006400, QuotaUsageTotals{Requests: 3, OutputTokens: 120, EstimatedUSD: 0.25}, 1700008010); err != nil {
+			cerr := store.Close()
+			t.Fatalf("AddQuotaUsageHourly before idempotent reopen: %v", errors.Join(err, cerr))
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_runs(id, primary_project_id, kind, title, goal, status, created_at)
+			VALUES ('sr-idem', 'p-v7', 'review', 'Idem Swarm', 'Verify idempotency', 'done', 1700008015);`); err != nil {
+			cerr := store.Close()
+			t.Fatalf("seed swarm_runs before idempotent reopen: %v", errors.Join(err, cerr))
+		}
+		if _, err := store.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 8;`); err != nil {
+			cerr := store.Close()
+			t.Fatalf("delete v8 marker: %v", errors.Join(err, cerr))
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("close store before v8 idempotent reopen: %v", err)
+		}
+
+		clk2 := config.NewFakeClock(time.Unix(1700008500, 0))
+		reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk2))
+		if err != nil {
+			t.Fatalf("db.Open idempotent v8 reopen: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := reopened.Close(); cerr != nil {
+				t.Errorf("close reopened v8 store: %v", cerr)
+			}
+		})
+
+		var v8ReappliedAt int64
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 8;`).Scan(&v8ReappliedAt); err != nil {
+			t.Fatalf("query reapplied v8 marker: %v", err)
+		}
+		if v8ReappliedAt != 1700008500 {
+			t.Fatalf("reapplied v8 applied_at = %d, want 1700008500", v8ReappliedAt)
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `
+			SELECT engine_id, model_id, effort, fallback_engine_id, fallback_model_id, fallback_effort
+			FROM flow_nodes WHERE id = 'node-v7-1';`).Scan(
+			&engID, &modID, &effort, &fbEngID, &fbModID, &fbEffort,
+		); err != nil {
+			t.Fatalf("query node-v7-1 after idempotent reopen: %v", err)
+		}
+		if engID != "eng-1" || modID != "mod-1" || effort != "high" ||
+			fbEngID != "eng-2" || fbModID != "mod-2" || fbEffort != "medium" {
+			t.Fatalf("node-v7-1 v8 cols lost after idempotent reopen: (%q,%q,%q,%q,%q,%q)",
+				engID, modID, effort, fbEngID, fbModID, fbEffort)
+		}
+		gotQuota, err := reopened.QueryQuotaUsageWindow(ctx, "idem-bucket", 1700006400, 1700010000)
+		if err != nil {
+			t.Fatalf("QueryQuotaUsageWindow after idempotent reopen: %v", err)
+		}
+		if gotQuota.Requests != 3 || gotQuota.OutputTokens != 120 || gotQuota.EstimatedUSD != 0.25 {
+			t.Fatalf("quota data lost after idempotent reopen: %+v", gotQuota)
+		}
+		var srTitle string
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT title FROM swarm_runs WHERE id = 'sr-idem';`).Scan(&srTitle); err != nil {
+			t.Fatalf("query sr-idem after idempotent reopen: %v", err)
+		}
+		if srTitle != "Idem Swarm" {
+			t.Fatalf("sr-idem title = %q, want %q", srTitle, "Idem Swarm")
+		}
+	})
+
+	t.Run("hourly_quota_accumulate_query_and_prune", func(t *testing.T) {
+		store, _, clk := openTestStore(t)
+		ctx := context.Background()
+
+		// Error modes: empty/whitespace bucket rejected with 0 mutations; reader pool rejects writes.
+		for _, badBucket := range []string{"", "   ", "\t\n"} {
+			if err := store.AddQuotaUsageHourly(ctx, badBucket, 1700000400, QuotaUsageTotals{Requests: 1}, 1700000401); err == nil {
+				t.Fatalf("AddQuotaUsageHourly(%q) = nil, want error", badBucket)
+			}
+			if _, err := store.QueryQuotaUsageWindow(ctx, badBucket, 1700000400, 1700004000); err == nil {
+				t.Fatalf("QueryQuotaUsageWindow(%q) = nil, want error", badBucket)
+			}
+		}
+		if _, err := store.Reader().ExecContext(ctx, `
+			INSERT INTO quota_usage_hourly(bucket, hour_unix, updated_at) VALUES ('ro-fail', 1700000400, 1700000400);`); err == nil {
+			t.Fatal("expected reader pool to reject INSERT into quota_usage_hourly")
+		}
+		var initRows int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM quota_usage_hourly;`).Scan(&initRows); err != nil {
+			t.Fatalf("count quota_usage_hourly after rejections: %v", err)
+		}
+		if initRows != 0 {
+			t.Fatalf("quota_usage_hourly rows after rejections = %d, want 0", initRows)
+		}
+
+		const (
+			h0 = int64(1700000400)
+			h1 = h0 + 3600
+			h2 = h0 + 7200
+			h3 = h0 + 10800
+		)
+
+		// Seed h0 (uses clock fallback nowUnix=0), h1 (two sequential calls accumulating same bucket/hour),
+		// h2 (8 concurrent goroutines accumulating atomically), h3 (upper boundary), and bucket-b (isolation).
+		if err := store.AddQuotaUsageHourly(ctx, "bucket-a", h0, QuotaUsageTotals{
+			Requests: 1, UncachedInputTokens: 100, CachedInputTokens: 20, OutputTokens: 30, ReasoningTokens: 5, EstimatedUSD: 0.0625,
+		}, 0); err != nil {
+			t.Fatalf("AddQuotaUsageHourly(bucket-a, h0): %v", err)
+		}
+		var h0UpdatedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT updated_at FROM quota_usage_hourly WHERE bucket = 'bucket-a' AND hour_unix = ?;`, h0).Scan(&h0UpdatedAt); err != nil {
+			t.Fatalf("query h0 updated_at: %v", err)
+		}
+		if h0UpdatedAt != clk.Now().Unix() {
+			t.Fatalf("h0 updated_at = %d, want fake clock %d", h0UpdatedAt, clk.Now().Unix())
+		}
+
+		if err := store.AddQuotaUsageHourly(ctx, "bucket-a", h1, QuotaUsageTotals{
+			Requests: 2, UncachedInputTokens: 1000, CachedInputTokens: 200, OutputTokens: 300, ReasoningTokens: 50, EstimatedUSD: 0.25,
+		}, h1+10); err != nil {
+			t.Fatalf("AddQuotaUsageHourly(bucket-a, h1 #1): %v", err)
+		}
+		if err := store.AddQuotaUsageHourly(ctx, "  bucket-a ", h1, QuotaUsageTotals{
+			Requests: 5, UncachedInputTokens: 400, CachedInputTokens: 800, OutputTokens: 150, ReasoningTokens: 25, EstimatedUSD: 0.5,
+		}, h1+20); err != nil {
+			t.Fatalf("AddQuotaUsageHourly(bucket-a, h1 #2): %v", err)
+		}
+
+		const workers = 8
+		startCh := make(chan struct{})
+		errCh := make(chan error, workers)
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-startCh
+				errCh <- store.AddQuotaUsageHourly(ctx, "bucket-a", h2, QuotaUsageTotals{
+					Requests: 1, UncachedInputTokens: 50, CachedInputTokens: 10, OutputTokens: 25, ReasoningTokens: 5, EstimatedUSD: 0.125,
+				}, h2+int64(idx+1))
+			}(i)
+		}
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+		for aerr := range errCh {
+			if aerr != nil {
+				t.Fatalf("concurrent AddQuotaUsageHourly(bucket-a, h2): %v", aerr)
+			}
+		}
+
+		if err := store.AddQuotaUsageHourly(ctx, "bucket-a", h3, QuotaUsageTotals{
+			Requests: 9, UncachedInputTokens: 900, CachedInputTokens: 90, OutputTokens: 90, ReasoningTokens: 9, EstimatedUSD: 2.0,
+		}, h3+5); err != nil {
+			t.Fatalf("AddQuotaUsageHourly(bucket-a, h3): %v", err)
+		}
+		if err := store.AddQuotaUsageHourly(ctx, "bucket-b", h1, QuotaUsageTotals{
+			Requests: 4, UncachedInputTokens: 4000, CachedInputTokens: 0, OutputTokens: 500, ReasoningTokens: 0, EstimatedUSD: 4.0,
+		}, h1+30); err != nil {
+			t.Fatalf("AddQuotaUsageHourly(bucket-b, h1): %v", err)
+		}
+
+		// Verify half-open [h1, h3) sums h1 (accumulated) + h2 (concurrent) ONLY (excludes h0, h3, bucket-b).
+		gotMid, err := store.QueryQuotaUsageWindow(ctx, "bucket-a", h1, h3)
+		if err != nil {
+			t.Fatalf("QueryQuotaUsageWindow([h1, h3)): %v", err)
+		}
+		wantMid := QuotaUsageTotals{
+			Requests:            2 + 5 + workers,
+			UncachedInputTokens: 1000 + 400 + workers*50,
+			CachedInputTokens:   200 + 800 + workers*10,
+			OutputTokens:        300 + 150 + workers*25,
+			ReasoningTokens:     50 + 25 + workers*5,
+			EstimatedUSD:        0.25 + 0.5 + float64(workers)*0.125,
+		}
+		if gotMid != wantMid {
+			t.Fatalf("QueryQuotaUsageWindow(bucket-a, [h1,h3)) = %+v, want %+v", gotMid, wantMid)
+		}
+
+		// Verify single-hour [h1, h2), empty [h1, h1), inverted [h3, h1), and bucket-b isolation.
+		gotH1, err := store.QueryQuotaUsageWindow(ctx, "bucket-a", h1, h2)
+		if err != nil {
+			t.Fatalf("QueryQuotaUsageWindow([h1, h2)): %v", err)
+		}
+		wantH1 := QuotaUsageTotals{Requests: 7, UncachedInputTokens: 1400, CachedInputTokens: 1000, OutputTokens: 450, ReasoningTokens: 75, EstimatedUSD: 0.75}
+		if gotH1 != wantH1 {
+			t.Fatalf("QueryQuotaUsageWindow(bucket-a, [h1,h2)) = %+v, want %+v", gotH1, wantH1)
+		}
+		gotEmpty, err := store.QueryQuotaUsageWindow(ctx, "bucket-a", h1, h1)
+		if err != nil || gotEmpty != (QuotaUsageTotals{}) {
+			t.Fatalf("QueryQuotaUsageWindow([h1,h1)) = (%+v, %v), want zero", gotEmpty, err)
+		}
+		gotInverted, err := store.QueryQuotaUsageWindow(ctx, "bucket-a", h3, h1)
+		if err != nil || gotInverted != (QuotaUsageTotals{}) {
+			t.Fatalf("QueryQuotaUsageWindow([h3,h1)) = (%+v, %v), want zero", gotInverted, err)
+		}
+		gotB, err := store.QueryQuotaUsageWindow(ctx, "bucket-b", h0, h3+1)
+		if err != nil {
+			t.Fatalf("QueryQuotaUsageWindow(bucket-b): %v", err)
+		}
+		wantB := QuotaUsageTotals{Requests: 4, UncachedInputTokens: 4000, OutputTokens: 500, EstimatedUSD: 4.0}
+		if gotB != wantB {
+			t.Fatalf("QueryQuotaUsageWindow(bucket-b) = %+v, want %+v", gotB, wantB)
+		}
+
+		// Prune strictly older than cutoff: cutoff=h0 deletes 0; cutoff=h1 deletes ONLY h0 (keeps h1!).
+		pruned0, err := store.PruneQuotaUsageHourly(ctx, h0)
+		if err != nil || pruned0 != 0 {
+			t.Fatalf("PruneQuotaUsageHourly(h0) = (%d, %v), want (0, nil)", pruned0, err)
+		}
+		pruned1, err := store.PruneQuotaUsageHourly(ctx, h1)
+		if err != nil || pruned1 != 1 {
+			t.Fatalf("PruneQuotaUsageHourly(h1) = (%d, %v), want (1, nil)", pruned1, err)
+		}
+		gotAfterPrune1, err := store.QueryQuotaUsageWindow(ctx, "bucket-a", h0, h3+1)
+		if err != nil {
+			t.Fatalf("QueryQuotaUsageWindow after prune(h1): %v", err)
+		}
+		wantAfterPrune1 := QuotaUsageTotals{
+			Requests:            wantMid.Requests + 9,
+			UncachedInputTokens: wantMid.UncachedInputTokens + 900,
+			CachedInputTokens:   wantMid.CachedInputTokens + 90,
+			OutputTokens:        wantMid.OutputTokens + 90,
+			ReasoningTokens:     wantMid.ReasoningTokens + 9,
+			EstimatedUSD:        wantMid.EstimatedUSD + 2.0,
+		}
+		if gotAfterPrune1 != wantAfterPrune1 {
+			t.Fatalf("bucket-a after prune(h1) = %+v, want %+v", gotAfterPrune1, wantAfterPrune1)
+		}
+
+		// Cutoff=h2 deletes both bucket-a@h1 and bucket-b@h1 (2 rows), leaving only bucket-a@h2 and bucket-a@h3.
+		pruned2, err := store.PruneQuotaUsageHourly(ctx, h2)
+		if err != nil || pruned2 != 2 {
+			t.Fatalf("PruneQuotaUsageHourly(h2) = (%d, %v), want (2, nil)", pruned2, err)
+		}
+		var remainingRows int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM quota_usage_hourly;`).Scan(&remainingRows); err != nil {
+			t.Fatalf("count remaining quota_usage_hourly: %v", err)
+		}
+		if remainingRows != 2 {
+			t.Fatalf("remaining quota_usage_hourly rows = %d, want 2", remainingRows)
+		}
+	})
+
+	t.Run("swarm_blob_gc_and_cascade_cleanup", func(t *testing.T) {
+		store, blobStore, _ := openTestStore(t)
+		ctx := context.Background()
+
+		const (
+			now      = int64(2_000_000_000)
+			graceSec = int64(DefaultBlobGCGraceSec)
+			oldTS    = now - graceSec - 3600
+			recentTS = now - graceSec + 60
+		)
+
+		putBlob := func(content string, createdAt int64) blobs.Record {
+			t.Helper()
+			rec, err := blobStore.PutBytes(ctx, []byte(content), "text/plain")
+			if err != nil {
+				t.Fatalf("PutBytes(%s): %v", content, err)
+			}
+			if err := store.RecordAttachment(ctx, rec, createdAt); err != nil {
+				t.Fatalf("RecordAttachment(%s): %v", content, err)
+			}
+			return rec
+		}
+
+		bEntry := putBlob("swarm-entry-payload-run1", oldTS)
+		bSpill1 := putBlob("swarm-member-spill-1-run1", oldTS)
+		bSpill2 := putBlob("swarm-member-spill-2-run1", oldTS)
+		bKeepEntry := putBlob("swarm-entry-payload-keep", oldTS)
+		bKeepSpill := putBlob("swarm-member-spill-keep", oldTS)
+		bOrphanOld := putBlob("swarm-orphan-old", oldTS)
+		bOrphanRecent := putBlob("swarm-orphan-recent", recentTS)
+
+		spilledRun1JSON, err := NormalizeHashListJSON([]string{"sha256:" + bSpill1.SHA256, bSpill2.SHA256})
+		if err != nil {
+			t.Fatalf("NormalizeHashListJSON(run1): %v", err)
+		}
+		spilledKeepJSON, err := NormalizeHashListJSON([]string{bKeepSpill.SHA256})
+		if err != nil {
+			t.Fatalf("NormalizeHashListJSON(keep): %v", err)
+		}
+
+		for _, runID := range []string{"run-gc-1", "run-gc-keep"} {
+			if _, err := store.Writer().ExecContext(ctx, `
+				INSERT INTO swarm_runs(id, kind, title, goal, status, created_at)
+				VALUES (?, 'review', ?, 'GC verification', 'done', ?);`, runID, runID, oldTS); err != nil {
+				t.Fatalf("seed swarm_runs(%s): %v", runID, err)
+			}
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_members(run_id, member_id, title, role_kind, engine_id, model_id, status, spilled_blob_hashes_json)
+			VALUES ('run-gc-1', 'm-1', 'Lens 1', 'lens', 'eng', 'mod', 'done', ?);`, spilledRun1JSON); err != nil {
+			t.Fatalf("seed swarm_members(run-gc-1): %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_entries(run_id, member_id, entry_kind, title, payload_blob_sha256, created_at)
+			VALUES ('run-gc-1', 'm-1', 'finding', 'Entry 1', ?, ?);`, bEntry.SHA256, oldTS); err != nil {
+			t.Fatalf("seed swarm_entries(run-gc-1): %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_members(run_id, member_id, title, role_kind, engine_id, model_id, status, spilled_blob_hashes_json)
+			VALUES ('run-gc-keep', 'm-keep', 'Anchor', 'anchor', 'eng', 'mod', 'done', ?);`, spilledKeepJSON); err != nil {
+			t.Fatalf("seed swarm_members(run-gc-keep): %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_entries(run_id, member_id, entry_kind, title, payload_blob_sha256, created_at)
+			VALUES ('run-gc-keep', 'm-keep', 'adjudication', 'Keep Entry', ?, ?);`, bKeepEntry.SHA256, oldTS); err != nil {
+			t.Fatalf("seed swarm_entries(run-gc-keep): %v", err)
+		}
+
+		// FK constraints must reject orphan run_id and nonexistent payload_blob_sha256.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_members(run_id, member_id, title, role_kind, engine_id, model_id, status)
+			VALUES ('no-such-run', 'm-x', 'Orphan', 'lens', 'eng', 'mod', 'queued');`); err == nil {
+			t.Fatal("expected FK failure for orphan swarm_members.run_id")
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_entries(run_id, member_id, entry_kind, payload_blob_sha256, created_at)
+			VALUES ('run-gc-1', 'm-1', 'note', ?, ?);`, strings.Repeat("f", 64), oldTS); err == nil {
+			t.Fatal("expected FK failure for nonexistent swarm_entries.payload_blob_sha256")
+		}
+
+		assertBlobPresent := func(label string, rec blobs.Record) {
+			t.Helper()
+			var c int
+			if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, rec.SHA256).Scan(&c); qerr != nil {
+				t.Fatalf("query attachment %s: %v", label, qerr)
+			}
+			if c != 1 {
+				t.Fatalf("blob %s (%s) count = %d, want 1", label, rec.SHA256, c)
+			}
+			if _, gerr := blobStore.Get(rec.StorageRelPath, rec.Compression); gerr != nil {
+				t.Fatalf("blob %s unreadable on disk: %v", label, gerr)
+			}
+		}
+		assertBlobRemoved := func(label string, rec blobs.Record) {
+			t.Helper()
+			var c int
+			if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, rec.SHA256).Scan(&c); qerr != nil {
+				t.Fatalf("query removed attachment %s: %v", label, qerr)
+			}
+			if c != 0 {
+				t.Fatalf("blob %s (%s) count = %d, want 0", label, rec.SHA256, c)
+			}
+			if _, gerr := blobStore.Get(rec.StorageRelPath, rec.Compression); !errors.Is(gerr, blobs.ErrBlobNotFound) {
+				t.Fatalf("blob %s still on disk, got err=%v want ErrBlobNotFound", label, gerr)
+			}
+		}
+
+		// Pass 1: GC must preserve all Swarm-referenced blobs (entry payload + member spilled hashes) and recent orphan,
+		// deleting ONLY bOrphanOld.
+		deleted1, err := store.GCUnreferencedBlobs(ctx, now, graceSec)
+		if err != nil {
+			t.Fatalf("GCUnreferencedBlobs pass 1: %v", err)
+		}
+		if deleted1 != 1 {
+			t.Fatalf("GCUnreferencedBlobs pass 1 deleted = %d, want 1 (bOrphanOld only)", deleted1)
+		}
+		assertBlobRemoved("bOrphanOld", bOrphanOld)
+		assertBlobPresent("bEntry", bEntry)
+		assertBlobPresent("bSpill1", bSpill1)
+		assertBlobPresent("bSpill2", bSpill2)
+		assertBlobPresent("bKeepEntry", bKeepEntry)
+		assertBlobPresent("bKeepSpill", bKeepSpill)
+		assertBlobPresent("bOrphanRecent", bOrphanRecent)
+
+		// Pass 2: Deleting run-gc-1 cascades to swarm_members and swarm_entries for run-gc-1 only.
+		if _, err := store.Writer().ExecContext(ctx, `DELETE FROM swarm_runs WHERE id = 'run-gc-1';`); err != nil {
+			t.Fatalf("delete swarm_runs(run-gc-1): %v", err)
+		}
+		var remMembersRun1, remEntriesRun1, remMembersKeep, remEntriesKeep int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_members WHERE run_id = 'run-gc-1';`).Scan(&remMembersRun1); err != nil {
+			t.Fatalf("count run-gc-1 members: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_entries WHERE run_id = 'run-gc-1';`).Scan(&remEntriesRun1); err != nil {
+			t.Fatalf("count run-gc-1 entries: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_members WHERE run_id = 'run-gc-keep';`).Scan(&remMembersKeep); err != nil {
+			t.Fatalf("count run-gc-keep members: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_entries WHERE run_id = 'run-gc-keep';`).Scan(&remEntriesKeep); err != nil {
+			t.Fatalf("count run-gc-keep entries: %v", err)
+		}
+		if remMembersRun1 != 0 || remEntriesRun1 != 0 || remMembersKeep != 1 || remEntriesKeep != 1 {
+			t.Fatalf("cascade counts = (run1 members=%d entries=%d, keep members=%d entries=%d), want (0, 0, 1, 1)",
+				remMembersRun1, remEntriesRun1, remMembersKeep, remEntriesKeep)
+		}
+
+		// Pass 3: Within graceSec (exact cutoff == oldTS), released blobs remain protected.
+		deletedGrace, err := store.GCUnreferencedBlobs(ctx, oldTS+graceSec, graceSec)
+		if err != nil {
+			t.Fatalf("GCUnreferencedBlobs at grace boundary: %v", err)
+		}
+		if deletedGrace != 0 {
+			t.Fatalf("GCUnreferencedBlobs at grace boundary deleted = %d, want 0", deletedGrace)
+		}
+		assertBlobPresent("bEntry-within-grace", bEntry)
+		assertBlobPresent("bSpill1-within-grace", bSpill1)
+		assertBlobPresent("bSpill2-within-grace", bSpill2)
+
+		// Pass 4: After graceSec, all 3 blobs formerly referenced by run-gc-1 are collected from DB and disk,
+		// while run-gc-keep's blobs and bOrphanRecent remain untouched.
+		deleted2, err := store.GCUnreferencedBlobs(ctx, now, graceSec)
+		if err != nil {
+			t.Fatalf("GCUnreferencedBlobs pass 2: %v", err)
+		}
+		if deleted2 != 3 {
+			t.Fatalf("GCUnreferencedBlobs pass 2 deleted = %d, want 3 (bEntry, bSpill1, bSpill2)", deleted2)
+		}
+		assertBlobRemoved("bEntry", bEntry)
+		assertBlobRemoved("bSpill1", bSpill1)
+		assertBlobRemoved("bSpill2", bSpill2)
+		assertBlobPresent("bKeepEntry", bKeepEntry)
+		assertBlobPresent("bKeepSpill", bKeepSpill)
+		assertBlobPresent("bOrphanRecent", bOrphanRecent)
+	})
 }
