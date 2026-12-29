@@ -126,6 +126,7 @@ type managedSession struct {
 	lastAgentLanguage   string
 	lastUILanguage      string
 	running             bool
+	activeMCPCalls      int
 	acceptingSteer      bool
 	turnSeq             int
 	attemptSteers       []string
@@ -792,7 +793,7 @@ func (m *WorkerManager) preemptIdlePinnedSubprocess(sem *subprocessSemaphore) bo
 			continue
 		}
 		ms.mu.Lock()
-		eligible := !ms.running && (ms.turnEndPermit != nil || ms.adoptedPinPermit != nil)
+		eligible := !ms.running && ms.activeMCPCalls == 0 && (ms.turnEndPermit != nil || ms.adoptedPinPermit != nil)
 		if eligible && sem != nil {
 			eligible = (ms.turnEndPermit != nil && ms.turnEndPermit.sem == sem) ||
 				(ms.adoptedPinPermit != nil && ms.adoptedPinPermit.sem == sem)
@@ -835,7 +836,7 @@ func (m *WorkerManager) preemptIdlePinnedSubprocess(sem *subprocessSemaphore) bo
 	}
 
 	victim.mu.Lock()
-	if !victim.running && (victim.turnEndPermit != nil || victim.adoptedPinPermit != nil) {
+	if !victim.running && victim.activeMCPCalls == 0 && (victim.turnEndPermit != nil || victim.adoptedPinPermit != nil) {
 		drv := victim.driver
 		cfg = victim.cfg
 		oldACPSID := victim.acpSessionID
@@ -1723,6 +1724,33 @@ func (m *WorkerManager) NotifySessionActivity(sessionID string) {
 	m.TouchSession(sessionID)
 }
 
+// beginSessionMCPCall marks an in-flight MCP IPC request on sessionID so LRU eviction,
+// idle TTL reaping, and idle pinned preemption cannot close its warm driver until the call completes.
+func (m *WorkerManager) beginSessionMCPCall(sessionID string) func() {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return func() {}
+	}
+	m.mu.Lock()
+	ms := m.sessions[sessionID]
+	m.mu.Unlock()
+	if ms == nil {
+		return func() {}
+	}
+	ms.mu.Lock()
+	ms.activeMCPCalls++
+	ms.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			ms.mu.Lock()
+			if ms.activeMCPCalls > 0 {
+				ms.activeMCPCalls--
+			}
+			ms.mu.Unlock()
+		})
+	}
+}
+
 func (m *WorkerManager) sessionActivityKeepaliveInterval(sessionID string) time.Duration {
 	const defaultInterval = 30 * time.Second
 	if m == nil {
@@ -1919,6 +1947,8 @@ func wrapMCPActivityKeepalive(next http.Handler, mcpSrv *mcp.Server, mgr *Worker
 			return
 		}
 		startMS := mgr.clock.Now().UnixMilli()
+		endMCP := mgr.beginSessionMCPCall(sessionID)
+		defer endMCP()
 
 		mgr.NotifySessionActivity(sessionID)
 		stopCh := make(chan struct{})

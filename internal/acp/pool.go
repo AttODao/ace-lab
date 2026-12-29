@@ -161,7 +161,7 @@ func (m *WorkerManager) driverRefsLocked(d EngineDriver) (refs int, anyRunning b
 		ms.mu.Lock()
 		if ms.driver == d {
 			refs++
-			if ms.running {
+			if ms.running || ms.activeMCPCalls > 0 {
 				anyRunning = true
 			}
 		}
@@ -176,7 +176,7 @@ func (m *WorkerManager) collectDriverSlotsLocked(excludeID string) map[EngineDri
 	for id, ms := range m.sessions {
 		ms.mu.Lock()
 		d := ms.driver
-		running := ms.running
+		busy := ms.running || ms.activeMCPCalls > 0
 		httpDriver := isInProcessHTTP(d, ms.cfg)
 		ms.mu.Unlock()
 		if d == nil || httpDriver {
@@ -191,7 +191,7 @@ func (m *WorkerManager) collectDriverSlotsLocked(excludeID string) map[EngineDri
 			}
 			slots[d] = slot
 		}
-		if running {
+		if busy {
 			slot.anyRunning = true
 		}
 		if id == excludeID {
@@ -350,7 +350,7 @@ func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) int {
 		delete(slots, oldest.d)
 		for _, ms := range oldest.sessions {
 			ms.mu.Lock()
-			if ms.driver == oldest.d && !ms.running {
+			if ms.driver == oldest.d && !ms.running && ms.activeMCPCalls == 0 {
 				detached = append(detached, detachedSession{
 					runtimeDir:   ms.cfg.RuntimeDir,
 					steerDir:     ms.cfg.SteerDir,
@@ -389,7 +389,7 @@ func (m *WorkerManager) ReapIdle() int {
 		}
 		for _, ms := range slot.sessions {
 			ms.mu.Lock()
-			if ms.driver == slot.d && !ms.running {
+			if ms.driver == slot.d && !ms.running && ms.activeMCPCalls == 0 {
 				detached = append(detached, detachedSession{
 					runtimeDir:   ms.cfg.RuntimeDir,
 					steerDir:     ms.cfg.SteerDir,

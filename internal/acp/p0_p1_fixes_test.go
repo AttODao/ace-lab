@@ -3906,3 +3906,133 @@ func TestIPCHookRoutesOversizedBody413(t *testing.T) {
 		t.Fatalf("exact 1 MiB steer-drained status=%d body=%s, want 200", exactSteerRec.Code, exactSteerRec.Body.String())
 	}
 }
+
+type closeTrackingStubDriver struct {
+	stubInlineDriver
+	closed atomic.Int64
+}
+
+func (d *closeTrackingStubDriver) Close() { d.closed.Add(1) }
+
+type blockingMCPExecSubmitter struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingMCPExecSubmitter) SubmitOrRun(ctx context.Context, _ mcp.ExecRequest) (mcp.ExecResult, error) {
+	close(b.started)
+	select {
+	case <-b.release:
+		return mcp.ExecResult{Status: "passed", Output: "exec-ok"}, nil
+	case <-ctx.Done():
+		return mcp.ExecResult{Status: "failed", Output: "canceled"}, ctx.Err()
+	}
+}
+
+func TestInFlightMCPCallPreventsLRUEvictionIdleReapAndPinnedPreemption(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	t0 := time.Date(2026, 12, 29, 22, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+
+	const sid = "s-mcp-in-flight-guard"
+	const token = "tok-mcp-in-flight-guard"
+	store, bs := openACPStore(t, base, fc)
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	execSub := &blockingMCPExecSubmitter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	mcpSrv := mcp.NewServer(store, bs, broker, mcp.WithClock(fc), mcp.WithExecSubmitter(execSub))
+
+	drv := &closeTrackingStubDriver{
+		stubInlineDriver: stubInlineDriver{
+			promptResult: SessionPromptResult{Text: "warmed", StopReason: "end_turn"},
+			clock:        fc,
+		},
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithManagerLimits(1, 60*time.Second, 180*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsSessionLoad: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		IPCToken:     token,
+		Mode:         "act",
+		PinOnTurnEnd: true,
+		PolicyContext: policy.SessionContext{
+			SessionID:    sid,
+			WorktreePath: worktree,
+			Mode:         "act",
+		},
+		RuntimeDir: runtimeDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm"}); err != nil {
+		t.Fatalf("RunTurn(warm): %v", err)
+	}
+
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+
+	callDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ace_exec","arguments":{"cmd":"echo hi","backend":"local","lock_class":"light"}}}`
+		req := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Ace-Session-ID", sid)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		callDone <- rec
+	}()
+
+	<-execSub.started
+
+	// Advance well past idleTTL while the MCP call is actively executing.
+	fc.Advance(120 * time.Second)
+	if evicted := mgr.evictLRUWithReserve("other-session", 1); evicted != 0 {
+		t.Fatalf("evictLRUWithReserve during in-flight MCP call = %d, want 0", evicted)
+	}
+	if reaped := mgr.ReapIdle(); reaped != 0 {
+		t.Fatalf("ReapIdle during in-flight MCP call = %d, want 0", reaped)
+	}
+	if preempted := mgr.preemptIdlePinnedSubprocess(nil); preempted {
+		t.Fatal("preemptIdlePinnedSubprocess preempted driver during in-flight MCP call")
+	}
+	if got := drv.closed.Load(); got != 0 {
+		t.Fatalf("driver closed %d times during in-flight MCP call, want 0", got)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers during in-flight MCP call = %d, want 1", got)
+	}
+
+	close(execSub.release)
+	rec := <-callDone
+	if rec.Code != http.StatusOK {
+		t.Fatalf("in-flight MCP call HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Once the MCP call finishes, idle pinned preemption (which releases the turn-end pin)
+	// and idle reaping can reclaim the driver cleanly.
+	if preempted := mgr.preemptIdlePinnedSubprocess(nil); !preempted {
+		t.Fatal("expected preemptIdlePinnedSubprocess to succeed after MCP call completed")
+	}
+	if got := drv.closed.Load(); got != 1 {
+		t.Fatalf("driver closed %d times after MCP call completed, want 1", got)
+	}
+}
