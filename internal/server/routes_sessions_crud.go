@@ -22,6 +22,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
+	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
@@ -287,12 +288,28 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	swarms := []mcp.SwarmRunSummary{}
+	activeSwarms := 0
+	if s.swarm != nil {
+		listed, serr := s.swarm.ListRuns(ctx, false, "", 50)
+		if serr != nil {
+			s.reportErr(serr)
+		} else if len(listed) > 0 {
+			swarms = listed
+		}
+		activeSwarms = s.swarm.ActiveRunCount()
+	}
+
 	var quotaSnap []quota.Status
 	if s.quota != nil {
 		quotaSnap = s.quota.Snapshot()
 	}
 	if quotaSnap == nil {
 		quotaSnap = []quota.Status{}
+	}
+	quotaBuckets := s.quotaBucketsTelemetry(ctx)
+	if quotaBuckets == nil {
+		quotaBuckets = []quota.BucketTelemetry{}
 	}
 
 	warmWorkers := 0
@@ -306,11 +323,13 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"projects":       projList,
 		"general_bucket": general,
 		"workers_summary": map[string]int{
-			"warm":     warmWorkers,
-			"max_warm": effWarm,
-			"running":  runningCount,
+			"warm":          warmWorkers,
+			"max_warm":      effWarm,
+			"running":       runningCount,
+			"active_swarms": activeSwarms,
 		},
 		"quota":          quotaSnap,
+		"quota_buckets":  quotaBuckets,
 		"offload_leases": offloadLeases,
 		"sessions": map[string]any{
 			"needs_attention": needsAttn,
@@ -318,6 +337,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"recent":          recent,
 		},
 		"active_flows":       flows,
+		"swarms":             swarms,
 		"available_models":   s.writableAvailableModelViews(),
 		"settings":           curSettings,
 		"settings_revision":  settingsRev,
