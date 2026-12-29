@@ -33,6 +33,7 @@ type flowSummaryView struct {
 	ID                  string  `json:"id"`
 	PrimaryProjectID    *string `json:"primary_project_id"`
 	OriginSessionID     *string `json:"origin_session_id,omitempty"`
+	OriginSessionTitle  string  `json:"origin_session_title,omitempty"`
 	Title               string  `json:"title"`
 	CurrentWave         int     `json:"current_wave"`
 	TotalWaves          int     `json:"total_waves"`
@@ -42,27 +43,44 @@ type flowSummaryView struct {
 	FinishedAt          *int64  `json:"finished_at,omitempty"`
 }
 
+// listFlowSummaries lists recent flow runs without an origin-session filter.
 func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flowSummaryView, error) {
-	q := `SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status,
+	return s.listFlowSummariesByOriginSession(ctx, activeOnly, "")
+}
+
+func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnly bool, originSessionID string) ([]flowSummaryView, error) {
+	originSessionID = strings.TrimSpace(originSessionID)
+	q := `SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
+		COALESCE(s.title, ''), flow_runs.title, flow_runs.current_wave, flow_runs.total_waves, flow_runs.status,
 		EXISTS (
 			SELECT 1 FROM flow_nodes fn
 			WHERE fn.run_id = flow_runs.id
 			  AND fn.status IN ('failed', 'infra_error')
 			  AND fn.resolution_state = 'unresolved'
 		),
-		created_at, finished_at
-	FROM flow_runs`
+		flow_runs.created_at, flow_runs.finished_at
+	FROM flow_runs
+	LEFT JOIN sessions s ON s.id = flow_runs.origin_session_id`
+	var conds []string
+	var args []any
+	if originSessionID != "" {
+		conds = append(conds, `flow_runs.origin_session_id = ?`)
+		args = append(args, originSessionID)
+	}
 	if activeOnly {
-		q += ` WHERE status IN ('queued', 'running')
-		   OR (status = 'failed' AND EXISTS (
+		conds = append(conds, `(flow_runs.status IN ('queued', 'running')
+		   OR (flow_runs.status = 'failed' AND EXISTS (
 		       SELECT 1 FROM flow_nodes fn
 		       WHERE fn.run_id = flow_runs.id
 		         AND fn.status IN ('failed', 'infra_error')
 		         AND fn.resolution_state = 'unresolved'
-		   ))`
+		   )))`)
 	}
-	q += ` ORDER BY created_at DESC, rowid DESC LIMIT 100;`
-	rows, err := s.store.Reader().QueryContext(ctx, q)
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	q += ` ORDER BY flow_runs.created_at DESC, flow_runs.rowid DESC LIMIT 100;`
+	rows, err := s.store.Reader().QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("server: query flow_runs: %w", err)
 	}
@@ -70,15 +88,17 @@ func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flow
 	for rows.Next() {
 		var fv flowSummaryView
 		var proj, originSID sql.NullString
+		var originSessionTitle string
 		var hasUnresolved int
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fv.ID, &proj, &originSID, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fv.ID, &proj, &originSID, &originSessionTitle, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
 		fv.HasUnresolvedFailed = hasUnresolved != 0
 		fv.PrimaryProjectID = nullStrPtr(proj)
 		fv.OriginSessionID = nullStrPtr(originSID)
+		fv.OriginSessionTitle = originSessionTitle
 		if fin.Valid {
 			v := fin.Int64
 			fv.FinishedAt = &v
@@ -95,12 +115,23 @@ func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flow
 	return out, nil
 }
 
-func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at
+func (s *Server) listFlowsWithGraph(ctx context.Context, originSessionID string) ([]flowRunJSON, error) {
+	originSessionID = strings.TrimSpace(originSessionID)
+	q := `
+		SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
+		       COALESCE(s.title, ''), flow_runs.title, flow_runs.current_wave, flow_runs.total_waves,
+		       flow_runs.status, flow_runs.created_at, flow_runs.finished_at
 		FROM flow_runs
-		ORDER BY created_at DESC, rowid DESC
-		LIMIT 100;`)
+		LEFT JOIN sessions s ON s.id = flow_runs.origin_session_id`
+	var queryArgs []any
+	if originSessionID != "" {
+		q += ` WHERE flow_runs.origin_session_id = ?`
+		queryArgs = append(queryArgs, originSessionID)
+	}
+	q += `
+		ORDER BY flow_runs.created_at DESC, flow_runs.rowid DESC
+		LIMIT 100;`
+	rows, err := s.store.Reader().QueryContext(ctx, q, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("server: query flow_runs: %w", err)
 	}
@@ -110,13 +141,15 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 	for rows.Next() {
 		var fr flowRunJSON
 		var proj, originSID sql.NullString
+		var originSessionTitle string
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fr.ID, &proj, &originSID, &fr.Title, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fr.ID, &proj, &originSID, &originSessionTitle, &fr.Title, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
 		fr.PrimaryProjectID = nullStrPtr(proj)
 		fr.OriginSessionID = nullStrPtr(originSID)
+		fr.OriginSessionTitle = originSessionTitle
 		if fin.Valid {
 			v := fin.Int64
 			fr.FinishedAt = &v
@@ -277,8 +310,9 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	originSessionID := strings.TrimSpace(r.URL.Query().Get("origin_session_id"))
 	if includeGraph {
-		flows, err := s.listFlowsWithGraph(r.Context())
+		flows, err := s.listFlowsWithGraph(r.Context(), originSessionID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
@@ -286,7 +320,7 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, map[string]any{"flows": flows})
 		return
 	}
-	flows, err := s.listFlowSummaries(r.Context(), false)
+	flows, err := s.listFlowSummariesByOriginSession(r.Context(), false, originSessionID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
@@ -336,17 +370,18 @@ type flowNodeJSON struct {
 }
 
 type flowRunJSON struct {
-	ID               string         `json:"id"`
-	PrimaryProjectID *string        `json:"primary_project_id"`
-	OriginSessionID  *string        `json:"origin_session_id,omitempty"`
-	Title            string         `json:"title"`
-	CurrentWave      int            `json:"current_wave"`
-	TotalWaves       int            `json:"total_waves"`
-	Status           string         `json:"status"`
-	CreatedAt        int64          `json:"created_at"`
-	FinishedAt       *int64         `json:"finished_at,omitempty"`
-	Nodes            []flowNodeJSON `json:"nodes"`
-	Edges            []flowEdgeJSON `json:"edges"`
+	ID                 string         `json:"id"`
+	PrimaryProjectID   *string        `json:"primary_project_id"`
+	OriginSessionID    *string        `json:"origin_session_id,omitempty"`
+	OriginSessionTitle string         `json:"origin_session_title,omitempty"`
+	Title              string         `json:"title"`
+	CurrentWave        int            `json:"current_wave"`
+	TotalWaves         int            `json:"total_waves"`
+	Status             string         `json:"status"`
+	CreatedAt          int64          `json:"created_at"`
+	FinishedAt         *int64         `json:"finished_at,omitempty"`
+	Nodes              []flowNodeJSON `json:"nodes"`
+	Edges              []flowEdgeJSON `json:"edges"`
 }
 
 var flowNodeSafeEnvKeys = map[string]bool{
@@ -493,6 +528,28 @@ func toFlowRunJSON(rv flow.RunView) flowRunJSON {
 		FinishedAt:       rv.FinishedAt,
 		Nodes:            nodes,
 		Edges:            edges,
+	}
+}
+
+// enrichFlowRunOriginTitle fills OriginSessionTitle from the origin session row when available.
+func (s *Server) enrichFlowRunOriginTitle(ctx context.Context, fr *flowRunJSON) {
+	if fr == nil || fr.OriginSessionID == nil || s.store == nil {
+		return
+	}
+	sid := strings.TrimSpace(*fr.OriginSessionID)
+	if sid == "" {
+		return
+	}
+	var sessTitle string
+	qerr := s.store.Reader().QueryRowContext(ctx,
+		`SELECT COALESCE(title, '') FROM sessions WHERE id = ?`, sid).Scan(&sessTitle)
+	switch {
+	case qerr == nil:
+		fr.OriginSessionTitle = sessTitle
+	case errors.Is(qerr, sql.ErrNoRows):
+		// best effort: session row may have been pruned
+	default:
+		s.reportErr(qerr)
 	}
 }
 
@@ -954,7 +1011,9 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	s.writeJSON(w, http.StatusCreated, toFlowRunJSON(rv))
+	out := toFlowRunJSON(rv)
+	s.enrichFlowRunOriginTitle(r.Context(), &out)
+	s.writeJSON(w, http.StatusCreated, out)
 }
 
 func (s *Server) handleAddFlowNodes(w http.ResponseWriter, r *http.Request) {
@@ -1023,7 +1082,9 @@ func (s *Server) handleAddFlowNodes(w http.ResponseWriter, r *http.Request) {
 	if start && !injectedLive {
 		s.launchResumeFlowAsync(runID)
 	}
-	s.writeJSON(w, http.StatusCreated, toFlowRunJSON(rv))
+	out := toFlowRunJSON(rv)
+	s.enrichFlowRunOriginTitle(r.Context(), &out)
+	s.writeJSON(w, http.StatusCreated, out)
 }
 
 func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
@@ -1041,7 +1102,9 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, toFlowRunJSON(rv))
+	out := toFlowRunJSON(rv)
+	s.enrichFlowRunOriginTitle(r.Context(), &out)
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 type flowNodeNeighborView struct {
@@ -1371,7 +1434,9 @@ func (s *Server) handleCancelFlow(w http.ResponseWriter, r *http.Request) {
 		s.writeFlowNodeErr(w, err)
 		return
 	}
-	s.writeJSON(w, http.StatusOK, toFlowRunJSON(rv))
+	out := toFlowRunJSON(rv)
+	s.enrichFlowRunOriginTitle(ctx, &out)
+	s.writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {

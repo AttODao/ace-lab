@@ -602,35 +602,6 @@
     }
   }
 
-  function openFlowRunDropdown(anchorEl) {
-    const flows = (Array.isArray(state.allFlows) && state.allFlows.length > 0)
-      ? state.allFlows
-      : (state.activeFlows || []);
-    let html = `<div class="sb-empty">No flow runs yet.</div>`;
-    if (flows.length > 0) {
-      const allSelected = !state.focusedRunId;
-      const topItem = `<button type="button" class="menu-item" role="option" aria-selected="${allSelected ? 'true' : 'false'}" data-action="select-flow-run" data-fid="ALL">
-        <span class="menu-item-left">${ico('flow', 14)}<span>All flows (${flows.length})</span></span>
-        <span class="menu-item-meta tabular">${allSelected ? ico('check', 13) : 'overview'}</span>
-      </button><div class="menu-sep"></div>`;
-      const rows = flows.map((f, idx) => {
-        const dotCls = f.status === 'running' ? 'purple pulse' : (f.status === 'failed' ? 'red' : (f.status === 'done' || f.status === 'completed' ? 'green' : 'muted'));
-        const selected = f.id === state.focusedRunId;
-        return `<button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="select-flow-run" data-fid="${esc(f.id)}">
-          <span class="menu-item-left"><i class="sdot ${dotCls}"></i><span class="menu-item-meta tabular">#${idx + 1}</span><span>${esc(f.title)}</span></span>
-          <span class="menu-item-meta tabular">wave ${esc(f.current_wave || 1)}/${esc(f.total_waves || 1)} · ${esc(f.status)}</span>
-        </button>`;
-      }).join('');
-      html = topItem + rows;
-    }
-    openPopover('flow-run', html, {
-      anchorEl: anchorEl || el('flow-run-btn'),
-      placement: 'bottom-start',
-      width: 332,
-      role: 'listbox'
-    });
-  }
-
   function openFlowQuickProjectDropdown(anchorEl) {
     const projects = orderedProjects();
     const currentProj = String(state.flowQuickProject || '');
@@ -1144,37 +1115,8 @@
       closePopover(true);
       AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
     },
-    'open-flow-run-menu': (target) => {
-      openFlowRunDropdown(target);
-    },
     'open-flow-quick-project': (target) => {
       openFlowQuickProjectDropdown(target);
-    },
-    'select-flow-run': (target) => {
-      const fid = target.dataset.fid || '';
-      closePopover(true);
-      if (fid === 'ALL') {
-        state.focusedRunId = null;
-        AceLab.renderFlowView();
-        return;
-      }
-      if (fid) {
-        state.focusedRunId = fid;
-        const focusRun = () => {
-          if (typeof AceLab.panToFlowRun === 'function') {
-            AceLab.panToFlowRun(fid);
-          }
-        };
-        const cached = state.flowsByID[fid];
-        if (cached && Array.isArray(cached.nodes)) {
-          state.currentFlowId = fid;
-          state.currentFlow = cached;
-          AceLab.renderFlowView();
-          focusRun();
-        } else {
-          AceLab.loadFlow(fid).then(focusRun).catch((err) => showToast(err.message, true));
-        }
-      }
     },
     'open-models-from-phone': () => {
       openModelDropdown(el('phone-compose-menu-btn')).catch((err) => showToast(err.message, true));
@@ -1364,7 +1306,6 @@
     buildWorkersPopoverHTML,
     openWorkersPopover,
     refreshWorkersPopover,
-    openFlowRunDropdown,
     openFlowQuickProjectDropdown,
     openPhoneComposePopover,
     openSplitSendPopover,

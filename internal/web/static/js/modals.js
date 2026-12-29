@@ -11,12 +11,20 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
-  function tr(key, fallback) {
+  function tr(key, fallback, vars) {
     if (typeof AceLab.t === 'function') {
-      const val = AceLab.t(key);
+      const val = AceLab.t(key, vars);
       if (val && val !== key) return val;
     }
-    return fallback !== undefined ? String(fallback) : String(key);
+    let out = fallback !== undefined ? String(fallback) : String(key);
+    if (vars && typeof vars === 'object') {
+      out = out.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : match
+      ));
+    }
+    return out;
   }
 
   let creatingProject = false;
@@ -239,15 +247,15 @@
     const seedPrompt = String(initialPrompt || '');
     if (preset === 'parallel') {
       return [
-        createFlowBuilderNode({ prefix: 'task-a', title: 'Task A', kind: 'agent', project_id: pid, prompt_spec: '' }, taken),
-        createFlowBuilderNode({ prefix: 'task-b', title: 'Task B', kind: 'agent', project_id: pid, prompt_spec: '' }, taken)
+        createFlowBuilderNode({ prefix: 'task-a', title: tr('flow.preset_node_task_a', 'Task A'), kind: 'agent', project_id: pid, prompt_spec: '' }, taken),
+        createFlowBuilderNode({ prefix: 'task-b', title: tr('flow.preset_node_task_b', 'Task B'), kind: 'agent', project_id: pid, prompt_spec: '' }, taken)
       ];
     }
     if (preset === 'impl-verify') {
-      const impl = createFlowBuilderNode({ prefix: 'impl', title: 'Implement', kind: 'agent', project_id: pid, prompt_spec: seedPrompt }, taken);
+      const impl = createFlowBuilderNode({ prefix: 'impl', title: tr('flow.preset_node_impl', 'Implement'), kind: 'agent', project_id: pid, prompt_spec: seedPrompt }, taken);
       const verify = createFlowBuilderNode({
         prefix: 'verify',
-        title: 'Verify',
+        title: tr('flow.preset_node_verify', 'Verify'),
         kind: 'exec',
         project_id: pid,
         prompt_spec: '',
@@ -261,7 +269,7 @@
       return [
         createFlowBuilderNode({
           prefix: 'exec',
-          title: 'Run Command',
+          title: tr('flow.preset_node_exec', 'Run Command'),
           kind: 'exec',
           project_id: pid,
           prompt_spec: '',
@@ -271,7 +279,7 @@
       ];
     }
     return [
-      createFlowBuilderNode({ prefix: 'task', title: 'Agent Task', kind: 'agent', project_id: pid, prompt_spec: seedPrompt }, taken)
+      createFlowBuilderNode({ prefix: 'task', title: tr('flow.preset_node_agent', 'Agent Task'), kind: 'agent', project_id: pid, prompt_spec: seedPrompt }, taken)
     ];
   }
 
@@ -1779,7 +1787,7 @@
         const taken = new Set(existingNodes.map((n) => (n && n.id ? String(n.id).trim() : '')).filter(Boolean));
         const seedNode = createFlowBuilderNode({
           prefix: 'task',
-          title: 'Follow-up Task',
+          title: tr('flow.preset_followup_title', 'Follow-up Task'),
           kind: 'agent',
           project_id: seedProj,
           prompt_spec: '',
@@ -1816,8 +1824,8 @@
       const defaultTitle = opts.title
         ? String(opts.title)
         : (allowChatLink
-          ? (draftPrompt ? draftPrompt.slice(0, 60) : (sess && sess.title ? `Flow: ${sess.title}` : 'Implementation Flow'))
-          : 'Implementation Flow');
+          ? (draftPrompt ? draftPrompt.slice(0, 60) : (sess && sess.title ? `Flow: ${sess.title}` : tr('flow.preset_default_flow_title', 'Implementation Flow')))
+          : tr('flow.preset_default_flow_title', 'Implementation Flow'));
       const preset = opts.preset && FLOW_PRESETS.some((p) => p.id === opts.preset) ? opts.preset : 'single';
       const presetConsumesPrompt = preset === 'single' || preset === 'impl-verify';
       const nodes = buildPresetNodes(preset, primaryProjectId, draftPrompt);
@@ -2117,8 +2125,10 @@
       const kind = VALID_FLOW_NODE_KINDS.has(String(ds.kind || '').trim()) ? String(ds.kind).trim() : 'agent';
       const nNum = flowBuilder.nodes.length + 1;
       const defaultTitle = kind === 'exec'
-        ? `Verify ${nNum}`
-        : (kind === 'select' ? `Select ${nNum}` : `Task ${nNum}`);
+        ? tr('flow.preset_node_verify_n', 'Verify {n}', { n: nNum })
+        : (kind === 'select'
+          ? tr('flow.preset_node_select_n', 'Select {n}', { n: nNum })
+          : tr('flow.preset_node_task_n', 'Task {n}', { n: nNum }));
       const lastNode = flowBuilder.nodes[flowBuilder.nodes.length - 1];
       const projId = flowBuilder.primaryProjectId || (lastNode && lastNode.project_id) || '';
       const newNode = createFlowBuilderNode({

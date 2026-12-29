@@ -174,12 +174,12 @@ func flowNodesInputSchema() map[string]any {
 				"repo_path":       map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
 				"lock_class":      map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
 				"backend":         map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
-				"title":           map[string]any{"type": "string"},
+				"title":           map[string]any{"type": "string", "description": "Concise human-facing node title displayed on the Flow DAG card, written in the user's configured or conversation language (keep technical identifiers/paths as-is)."},
 				"prompt_spec":     map[string]any{"type": "string", "description": "Task instructions for kind='agent' (required), shell command for kind='exec' (required unless argv is provided), or optional selection criteria for kind='select'."},
 				"argv":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"env":             map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 				"resource_lock":   map[string]any{"type": "string"},
-				"depends_on":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"depends_on":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Upstream node IDs that must finish before this node starts; link nodes explicitly so the entire implementation workflow connects with arrows without orphan nodes."},
 				"engine":          map[string]any{"type": "string", "description": "Optional engine override for agent nodes."},
 				"model":           map[string]any{"type": "string", "description": "Optional model override for agent nodes."},
 				"effort":          map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "Optional reasoning effort override for agent nodes."},
@@ -216,11 +216,11 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_create",
-					Description: "Create and start a multi-wave Flow DAG run linked to this chat session. Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch), build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on), and optional kind='select' nodes joining >= 2 probe branches (0-token single winner or quota-guarded anonymous selection). Then call ace_flow_wait to monitor completion.",
+					Description: "Create and start ONE multi-wave Flow DAG run per implementation task/session, linked to this chat session. Wire ALL nodes together via explicit depends_on or edges so every step's relationship is visible with arrows and no node is left orphaned. Reuse the same run via ace_flow_add_nodes for follow-up, review-fix, or verification waves instead of spawning separate disconnected runs. Write the flow and node title fields in the user's configured or conversation language (keep technical identifiers and paths as-is). Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch), build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on), and optional kind='select' nodes joining >= 2 probe branches (0-token single winner or quota-guarded anonymous selection). Then call ace_flow_wait to monitor completion.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"title":              map[string]any{"type": "string", "description": "Concise title of the flow run."},
+							"title":              map[string]any{"type": "string", "description": "Concise human-facing title of the flow run in the user's configured or conversation language."},
 							"primary_project_id": map[string]any{"type": "string", "description": "Optional project ID (defaults to current session project)."},
 							"linked_project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 							"start":              map[string]any{"type": "boolean", "description": "Start executing immediately (default true)."},
@@ -243,7 +243,7 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_add_nodes",
-					Description: "Dynamically append new DAG nodes and dependency edges to an existing non-cancelled Flow run (live-injected into active runs or reopening completed/failed runs when start=true).",
+					Description: "Dynamically append follow-up waves, review-fix steps, or verification nodes and dependency edges to an existing non-cancelled Flow run (live-injected into active runs or reopening completed/failed runs when start=true). Prefer this over calling ace_flow_create again for the same task, link new nodes to prior-wave leaf nodes via depends_on so the DAG stays connected with arrows, and write node titles in the user's configured or conversation language (keep technical identifiers and paths as-is).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{

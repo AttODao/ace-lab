@@ -219,6 +219,8 @@ match_patterns = ["*gemini*"]
 static_prefix_addendum = """
 Verify referenced file paths outside code fences before reporting completion.
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
+Keep one continuous Flow DAG per implementation task: start it with ace_flow_create and append follow-up, fix, or verification waves with ace_flow_add_nodes, connecting every node through explicit depends_on edges so continuity is never lost.
+Write user-facing Flow/Swarm run and node title fields in the user's configured language.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -260,6 +262,8 @@ match_patterns = ["*deepseek*"]
 static_prefix_addendum = """
 Keep changes minimal and verifiable. Never repeat identical failing commands without changing your hypothesis.
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
+Keep one continuous Flow DAG per implementation task: start it with ace_flow_create and append follow-up, fix, or verification waves with ace_flow_add_nodes, connecting every node through explicit depends_on edges so continuity is never lost.
+Write user-facing Flow/Swarm run and node title fields in the user's configured language.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -301,6 +305,8 @@ match_patterns = ["*claude*"]
 static_prefix_addendum = """
 Stay strictly scoped to requested files and functions; avoid unrelated refactors or extra abstractions.
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
+Keep one continuous Flow DAG per implementation task: start it with ace_flow_create and append follow-up, fix, or verification waves with ace_flow_add_nodes, connecting every node through explicit depends_on edges so continuity is never lost.
+Write user-facing Flow/Swarm run and node title fields in the user's configured language.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -342,6 +348,8 @@ match_patterns = ["*codex*", "*gpt*"]
 static_prefix_addendum = """
 Complete repository exploration before editing. Do not mutate source files via shell commands.
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
+Keep one continuous Flow DAG per implementation task: start it with ace_flow_create and append follow-up, fix, or verification waves with ace_flow_add_nodes, connecting every node through explicit depends_on edges so continuity is never lost.
+Write user-facing Flow/Swarm run and node title fields in the user's configured language.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>

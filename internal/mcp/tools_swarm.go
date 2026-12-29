@@ -198,7 +198,7 @@ func swarmLensInputSchema(description string) map[string]any {
 		"type": "object",
 		"properties": map[string]any{
 			"id":               map[string]any{"type": "string", "description": "Optional unique member identifier within the swarm."},
-			"title":            map[string]any{"type": "string", "description": "Optional human-readable member title."},
+			"title":            map[string]any{"type": "string", "description": "Optional human-readable member title written in the user's configured or conversation language (e.g. concise Japanese for Japanese users)."},
 			"role":             map[string]any{"type": "string", "description": "Optional capability role (architect, implementer, reviewer, fast)."},
 			"engine":           map[string]any{"type": "string", "description": "Optional engine override."},
 			"model":            map[string]any{"type": "string", "description": "Optional model override."},
@@ -230,7 +230,7 @@ func swarmToolSpecs() []ToolSpec {
 						"properties": map[string]any{
 							"preset":             map[string]any{"type": "string", "description": "Optional named swarm preset (e.g. explore, plan, review, final_review)."},
 							"kind":               map[string]any{"type": "string", "enum": []string{"explore", "plan", "review", "custom"}, "description": "Swarm kind."},
-							"title":              map[string]any{"type": "string", "description": "Optional concise title for the swarm run."},
+							"title":              map[string]any{"type": "string", "description": "Optional concise human-readable title for the swarm run, written in the user's configured or conversation language (e.g. concise Japanese for Japanese users)."},
 							"goal":               map[string]any{"type": "string", "description": "Required objective or question for the swarm members."},
 							"primary_project_id": map[string]any{"type": "string", "description": "Optional project ID (defaults to current session project)."},
 							"worktree_path":      map[string]any{"type": "string", "description": "Optional target worktree path."},

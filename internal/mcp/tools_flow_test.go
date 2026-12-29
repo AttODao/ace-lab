@@ -2696,3 +2696,96 @@ func TestFlowMCPNodeModelAndFallbackOverrides(t *testing.T) {
 		t.Fatalf("unexpected decoded FlowNodeInfo model/fallback fields: %+v", decodedRun.Nodes)
 	}
 }
+
+func TestFlowAndSwarmSchemaDescriptionsGuideContinuityAndLanguage(t *testing.T) {
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker,
+		mcp.WithFlowController(&stubFlowController{}),
+		mcp.WithSwarmController(&stubSwarmController{}),
+	)
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	defs := srv.ListTools(stdProf)
+	findTool := func(name string) mcp.ToolDefinition {
+		t.Helper()
+		for _, d := range defs {
+			if d.Name == name {
+				return d
+			}
+		}
+		t.Fatalf("tool %q missing from %d listed standard tools", name, len(defs))
+		return mcp.ToolDefinition{}
+	}
+	// schemaObject walks nested schema objects by key, failing loudly when a step is absent.
+	schemaObject := func(def mcp.ToolDefinition, path ...string) map[string]any {
+		t.Helper()
+		cur := def.InputSchema
+		if cur == nil {
+			t.Fatalf("%s: nil InputSchema for path %v", def.Name, path)
+		}
+		for _, key := range path {
+			next, ok := cur[key].(map[string]any)
+			if !ok {
+				t.Fatalf("%s: schema path %v missing object at %q (have %+v)", def.Name, path, key, cur)
+			}
+			cur = next
+		}
+		return cur
+	}
+	// propDescription reads properties.<path...>.description exactly as advertised to workers.
+	propDescription := func(def mcp.ToolDefinition, path ...string) string {
+		t.Helper()
+		full := append([]string{"properties"}, path...)
+		obj := schemaObject(def, full...)
+		desc, ok := obj["description"].(string)
+		if !ok {
+			t.Fatalf("%s: schema path properties.%v has no string description: %+v", def.Name, path, obj)
+		}
+		return desc
+	}
+	requireSubstrings := func(label, desc string, wants ...string) {
+		t.Helper()
+		if strings.TrimSpace(desc) == "" {
+			t.Fatalf("%s: description must be non-empty", label)
+		}
+		for _, want := range wants {
+			if !strings.Contains(desc, want) {
+				t.Fatalf("%s: description %q missing %q", label, desc, want)
+			}
+		}
+	}
+
+	// 1. Flow tool descriptions steer one continuous DAG with explicit depends_on edges and localized titles.
+	createDef := findTool("ace_flow_create")
+	addNodesDef := findTool("ace_flow_add_nodes")
+	requireSubstrings("ace_flow_create.description", createDef.Description,
+		"ace_flow_add_nodes", "depends_on", "title", "configured or conversation language")
+	requireSubstrings("ace_flow_add_nodes.description", addNodesDef.Description,
+		"ace_flow_create", "depends_on", "titles", "configured or conversation language")
+	requireSubstrings("ace_flow_create.properties.title", propDescription(createDef, "title"),
+		"title", "configured or conversation language")
+
+	// 2. nodes[].title carries the language rule and nodes[].depends_on carries the explicit-linking rule.
+	for _, def := range []mcp.ToolDefinition{createDef, addNodesDef} {
+		nodeTitleDesc := propDescription(def, "nodes", "items", "properties", "title")
+		requireSubstrings(def.Name+".nodes[].title", nodeTitleDesc, "node title", "configured or conversation language")
+		dependsDesc := propDescription(def, "nodes", "items", "properties", "depends_on")
+		requireSubstrings(def.Name+".nodes[].depends_on", dependsDesc, "Upstream node IDs", "link nodes explicitly")
+	}
+
+	// 3. Swarm run title plus lens/anchor member titles use the configured or conversation language.
+	swarmDef := findTool("ace_swarm_start")
+	requireSubstrings("ace_swarm_start.properties.title", propDescription(swarmDef, "title"),
+		"swarm run", "configured or conversation language")
+	requireSubstrings("ace_swarm_start.properties.lenses.items.properties.title",
+		propDescription(swarmDef, "lenses", "items", "properties", "title"),
+		"member title", "configured or conversation language")
+	requireSubstrings("ace_swarm_start.properties.anchor.properties.title",
+		propDescription(swarmDef, "anchor", "properties", "title"),
+		"member title", "configured or conversation language")
+}

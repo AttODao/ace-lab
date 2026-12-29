@@ -1715,10 +1715,11 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		s.reportErr(err)
 		loaded = knowledge.LoadedKnowledge{}
 	}
-	var agentLang string
+	var agentLang, uiLang string
 	if shouldApplyAgentLanguage(row) {
 		curSettings, _ := s.CurrentSettings()
 		agentLang = curSettings.AgentLanguage
+		uiLang = curSettings.UILanguage
 	}
 	return acp.SessionConfig{
 		SessionID:       row.ID,
@@ -1733,6 +1734,7 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		StaticPrefix:    knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
 		KnowledgeRules:  loaded.PathGatedRules,
 		AgentLanguage:   agentLang,
+		UILanguage:      uiLang,
 		ACECommand:      aceBin,
 		HookBinary:      aceBin,
 		IPCSock:         ipcSock,

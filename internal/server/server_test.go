@@ -3415,6 +3415,203 @@ func TestListFlowsIncludeGraphAndNilFlowEngine(t *testing.T) {
 	}
 }
 
+func TestListFlowsOriginSessionTitleAndOriginSessionFilter(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	createSession := func(title string) sessionView {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf",
+			"title":              title,
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session %q status=%d body=%s", title, st, string(raw))
+		}
+		var sv sessionView
+		if err := json.Unmarshal(raw, &sv); err != nil {
+			t.Fatalf("decode session %q: %v body=%s", title, err, string(raw))
+		}
+		if sv.Title != title {
+			t.Fatalf("created session title=%q, want %q", sv.Title, title)
+		}
+		return sv
+	}
+	originA := createSession("Alpha origin session")
+	originB := createSession("Beta origin session")
+
+	createRun := func(id, originSessionID string) {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+			"id":                 id,
+			"primary_project_id": "pf",
+			"origin_session_id":  originSessionID,
+			"title":              "Run " + id,
+			"start":              false,
+			"nodes": []map[string]any{
+				{"id": id + "-n1", "kind": "exec", "project_id": "pf", "backend": "local", "title": "Step " + id, "prompt_spec": "echo " + id},
+			},
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create flow %s status=%d body=%s", id, st, string(raw))
+		}
+	}
+	createRun("run-alpha", originA.ID)
+	createRun("run-beta", originB.ID)
+
+	getJSON := func(path string, out any) []byte {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodGet, path, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		if out != nil {
+			if err := json.Unmarshal(raw, out); err != nil {
+				t.Fatalf("decode GET %s: %v body=%s", path, err, string(raw))
+			}
+		}
+		return raw
+	}
+
+	wantTitles := map[string]string{"run-alpha": originA.Title, "run-beta": originB.Title}
+
+	// include_graph=0 (summary list) joins origin_session_title for every run.
+	var summary struct {
+		Flows []flowSummaryView `json:"flows"`
+	}
+	getJSON("/api/v1/flows?include_graph=0", &summary)
+	if len(summary.Flows) != 2 {
+		t.Fatalf("include_graph=0 returned %d flows, want 2: %+v", len(summary.Flows), summary.Flows)
+	}
+	for _, f := range summary.Flows {
+		want, known := wantTitles[f.ID]
+		if !known || f.OriginSessionTitle != want {
+			t.Fatalf("include_graph=0 flow %s origin_session_title=%q, want %q (known run=%v)", f.ID, f.OriginSessionTitle, want, known)
+		}
+	}
+
+	// include_graph=1 (graph list) carries the same origin_session_title values.
+	var graph struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	getJSON("/api/v1/flows?include_graph=1", &graph)
+	if len(graph.Flows) != 2 {
+		t.Fatalf("include_graph=1 returned %d flows, want 2: %+v", len(graph.Flows), graph.Flows)
+	}
+	for _, f := range graph.Flows {
+		want, known := wantTitles[f.ID]
+		if !known || f.OriginSessionTitle != want {
+			t.Fatalf("include_graph=1 flow %s origin_session_title=%q, want %q (known run=%v)", f.ID, f.OriginSessionTitle, want, known)
+		}
+	}
+
+	// origin_session_id filters both list shapes down to that session's runs.
+	var filteredSummary struct {
+		Flows []flowSummaryView `json:"flows"`
+	}
+	getJSON("/api/v1/flows?include_graph=0&origin_session_id="+originA.ID, &filteredSummary)
+	if len(filteredSummary.Flows) != 1 || filteredSummary.Flows[0].ID != "run-alpha" ||
+		filteredSummary.Flows[0].OriginSessionTitle != originA.Title {
+		t.Fatalf("include_graph=0 origin_session_id=%s flows=%+v, want only run-alpha with title %q",
+			originA.ID, filteredSummary.Flows, originA.Title)
+	}
+	var filteredGraph struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	getJSON("/api/v1/flows?include_graph=1&origin_session_id="+originB.ID, &filteredGraph)
+	if len(filteredGraph.Flows) != 1 || filteredGraph.Flows[0].ID != "run-beta" ||
+		filteredGraph.Flows[0].OriginSessionTitle != originB.Title {
+		t.Fatalf("include_graph=1 origin_session_id=%s flows=%+v, want only run-beta with title %q",
+			originB.ID, filteredGraph.Flows, originB.Title)
+	}
+
+	// A non-matching origin_session_id returns an empty list, never every run.
+	for _, path := range []string{
+		"/api/v1/flows?include_graph=0&origin_session_id=sess-no-such-origin",
+		"/api/v1/flows?include_graph=1&origin_session_id=sess-no-such-origin",
+	} {
+		if raw := getJSON(path, nil); strings.TrimSpace(string(raw)) != `{"flows":[]}` {
+			t.Fatalf("GET %s body=%s, want {\"flows\":[]}", path, string(raw))
+		}
+	}
+
+	// Single-run fetch also resolves origin_session_title.
+	var one flowRunJSON
+	getJSON("/api/v1/flows/run-alpha", &one)
+	if one.ID != "run-alpha" || one.OriginSessionTitle != originA.Title {
+		t.Fatalf("GET /api/v1/flows/run-alpha origin_session_title=%q, want %q", one.OriginSessionTitle, originA.Title)
+	}
+}
+
+func TestBuildACPSessionConfigPropagatesAgentAndUILanguage(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"ui_language":    "ja",
+		"agent_language": "en",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings status=%d body=%s", st, string(raw))
+	}
+	cur, _ := env.server.CurrentSettings()
+	if cur.UILanguage != "ja" || cur.AgentLanguage != "en" {
+		t.Fatalf("live settings ui_language=%q agent_language=%q, want ja/en", cur.UILanguage, cur.AgentLanguage)
+	}
+
+	pfID := "pf"
+	flowNodeID := "flow-node-lang"
+	engSpec := config.EngineSpec{Command: "true", UnlimitedQuota: true}
+	prof := config.ModelBehaviorProfile{ProfileID: "default-prof"}
+
+	// Interactive web session: both languages come from live UserSettings.
+	interactiveRow := sessionRow{
+		ID:                "sess-lang-interactive",
+		PrimaryProjectID:  &pfID,
+		Title:             "Interactive language session",
+		Source:            "web",
+		Mode:              "act",
+		WorktreePath:      env.repoPF,
+		EngineID:          "eng-a",
+		ModelID:           "model-a",
+		BehaviorProfileID: "default-prof",
+	}
+	if !shouldApplyAgentLanguage(interactiveRow) {
+		t.Fatalf("web session %+v must have shouldApplyAgentLanguage true", interactiveRow)
+	}
+	gotInteractive := env.server.buildACPSessionConfig(interactiveRow, engSpec, prof,
+		policy.SessionContext{SessionID: interactiveRow.ID, WorktreePath: env.repoPF, Mode: "act"}, "ipc-token", "", true)
+	if gotInteractive.SessionID != interactiveRow.ID {
+		t.Fatalf("interactive config SessionID=%q, want %q", gotInteractive.SessionID, interactiveRow.ID)
+	}
+	if gotInteractive.AgentLanguage != "en" || gotInteractive.UILanguage != "ja" {
+		t.Fatalf("interactive config AgentLanguage=%q UILanguage=%q, want en/ja",
+			gotInteractive.AgentLanguage, gotInteractive.UILanguage)
+	}
+
+	// Flow worker session: neither language may leak into the worker prompt.
+	workerRow := sessionRow{
+		ID:           "flow:flow-node-lang",
+		FlowNodeID:   &flowNodeID,
+		Title:        "Flow worker language session",
+		Source:       "flow",
+		Mode:         "act",
+		WorktreePath: env.repoPF,
+		EngineID:     "eng-a",
+		ModelID:      "model-a",
+	}
+	if shouldApplyAgentLanguage(workerRow) {
+		t.Fatalf("flow worker session %+v must have shouldApplyAgentLanguage false", workerRow)
+	}
+	gotWorker := env.server.buildACPSessionConfig(workerRow, engSpec, prof,
+		policy.SessionContext{SessionID: workerRow.ID, WorktreePath: env.repoPF, Mode: "act"}, "ipc-token", "", false)
+	if gotWorker.SessionID != workerRow.ID {
+		t.Fatalf("flow worker config SessionID=%q, want %q", gotWorker.SessionID, workerRow.ID)
+	}
+	if gotWorker.AgentLanguage != "" || gotWorker.UILanguage != "" {
+		t.Fatalf("flow worker config AgentLanguage=%q UILanguage=%q, want both empty",
+			gotWorker.AgentLanguage, gotWorker.UILanguage)
+	}
+}
+
 func TestListSessionsExcludeFlowFiltering(t *testing.T) {
 	baseEnv := newTestEnv(t, envConfig{})
 

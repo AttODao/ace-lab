@@ -636,7 +636,6 @@
     wireStatic('mode-toggle', 'click', () => AceLab.toggleMode());
     wireStatic('model-btn', 'click', (evt) => AceLab.openModelDropdown(evt.currentTarget || el('model-btn')).catch((err) => showToast(err.message, true)));
     wireStatic('unatt-pill', 'click', () => AceLab.toggleUnattended());
-    wireStatic('flow-run-btn', 'click', (evt) => AceLab.openFlowRunDropdown(evt.currentTarget || el('flow-run-btn')));
     wireStatic('attach-btn', 'click', () => {
       const fi = el('blob-file-input');
       if (fi) fi.click();

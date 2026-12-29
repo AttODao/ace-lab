@@ -383,7 +383,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, resolveReanchorVars(cfg, req)); reanchor != "" {
 		sections = append(sections, reanchor)
 	}
-	if langBlock := formatResponseLanguageBlock(cfg.AgentLanguage); langBlock != "" {
+	if langBlock := formatResponseLanguageBlockWithUI(cfg.AgentLanguage, cfg.UILanguage); langBlock != "" {
 		sections = append(sections, langBlock)
 	}
 	if stateDeltaAppended && m.store != nil && !cfg.Ephemeral {
@@ -1190,13 +1190,30 @@ func (m *WorkerManager) detachOrCancelDriver(ms *managedSession, drv EngineDrive
 }
 
 func formatResponseLanguageBlock(lang string) string {
-	switch strings.TrimSpace(lang) {
+	return formatResponseLanguageBlockWithUI(lang, "")
+}
+
+func formatResponseLanguageBlockWithUI(agentLang, uiLang string) string {
+	switch strings.TrimSpace(agentLang) {
 	case "ja":
-		return "<response-language>\nWrite final user-facing responses in natural Japanese. Keep code, identifiers, logs, commit messages, and structured JSON in English unless asked otherwise.\n</response-language>"
+		return "<response-language>\nWrite final user-facing responses and user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in natural Japanese. Keep code, identifiers, node IDs, prompt_spec instructions, logs, commit messages, and other structured JSON fields in English unless asked otherwise.\n</response-language>"
 	case "en":
-		return "<response-language>\nWrite final user-facing responses in clear, concise English.\n</response-language>"
+		return "<response-language>\nWrite final user-facing responses and user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in clear, concise English.\n</response-language>"
 	default:
-		return ""
+		switch strings.TrimSpace(agentLang) {
+		case "", "default":
+		default:
+			// Unknown non-empty agent language: fail closed instead of falling through to uiLang.
+			return ""
+		}
+		switch strings.TrimSpace(uiLang) {
+		case "ja":
+			return "<response-language>\nWrite user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in natural Japanese.\n</response-language>"
+		case "en":
+			return "<response-language>\nWrite user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in clear, concise English.\n</response-language>"
+		default:
+			return ""
+		}
 	}
 }
 

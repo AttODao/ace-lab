@@ -5094,8 +5094,10 @@ func TestPostTurnSteerEmptyIntermediateFollowupNoDoubleSeparator(t *testing.T) {
 
 func TestFormatResponseLanguageBlock(t *testing.T) {
 	const (
-		wantJA = "<response-language>\nWrite final user-facing responses in natural Japanese. Keep code, identifiers, logs, commit messages, and structured JSON in English unless asked otherwise.\n</response-language>"
-		wantEN = "<response-language>\nWrite final user-facing responses in clear, concise English.\n</response-language>"
+		wantJA   = "<response-language>\nWrite final user-facing responses and user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in natural Japanese. Keep code, identifiers, node IDs, prompt_spec instructions, logs, commit messages, and other structured JSON fields in English unless asked otherwise.\n</response-language>"
+		wantEN   = "<response-language>\nWrite final user-facing responses and user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in clear, concise English.\n</response-language>"
+		wantUIJA = "<response-language>\nWrite user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in natural Japanese.\n</response-language>"
+		wantUIEN = "<response-language>\nWrite user-facing Flow/Swarm run and node titles (e.g., ace_flow_create, ace_flow_add_nodes, and ace_swarm_start title fields) in clear, concise English.\n</response-language>"
 	)
 	cases := []struct {
 		in   string
@@ -5113,6 +5115,28 @@ func TestFormatResponseLanguageBlock(t *testing.T) {
 	for _, tc := range cases {
 		if got := formatResponseLanguageBlock(tc.in); got != tc.want {
 			t.Fatalf("formatResponseLanguageBlock(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	uiCases := []struct {
+		agentLang string
+		uiLang    string
+		want      string
+	}{
+		{agentLang: "default", uiLang: "ja", want: wantUIJA},
+		{agentLang: "", uiLang: "en", want: wantUIEN},
+		{agentLang: "", uiLang: " ja ", want: wantUIJA},
+		{agentLang: "ja", uiLang: "en", want: wantJA},
+		{agentLang: "en", uiLang: "ja", want: wantEN},
+		{agentLang: "default", uiLang: "auto", want: ""},
+		{agentLang: "default", uiLang: "", want: ""},
+		{agentLang: "", uiLang: "auto", want: ""},
+		{agentLang: "fr", uiLang: "auto", want: ""},
+		{agentLang: "fr", uiLang: "ja", want: ""},
+	}
+	for _, tc := range uiCases {
+		if got := formatResponseLanguageBlockWithUI(tc.agentLang, tc.uiLang); got != tc.want {
+			t.Fatalf("formatResponseLanguageBlockWithUI(%q, %q) = %q, want %q", tc.agentLang, tc.uiLang, got, tc.want)
 		}
 	}
 }
@@ -5276,6 +5300,140 @@ func TestAgentLanguageTailInjectionAndPrefixImmutability(t *testing.T) {
 		if ev.Kind == "state_delta" {
 			t.Fatalf("unexpected state_delta event on bus: %+v", ev)
 		}
+	}
+}
+
+func TestUILanguageTailInjectionAndPrefixImmutability(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	now := time.Now().Unix()
+	const (
+		sidDefaultJA  = "s-ui-lang-default-ja"
+		sidEmptyEN    = "s-ui-lang-empty-en"
+		uiResetDelta  = "UI title language preference cleared; follow user prompt context."
+		agentResetTxt = "Agent response language preference cleared"
+	)
+	seedSessionRow(t, store, sidDefaultJA, worktree, now)
+	seedSessionRow(t, store, sidEmptyEN, worktree, now)
+
+	prof := defaultProfile()
+	engineSpec := config.EngineSpec{
+		Command:                    fakeACPBinPath,
+		SupportsSystemPromptAppend: true,
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+	)
+	defer mgr.Shutdown(ctx)
+
+	newCfg := func(sid, agentLang, uiLang string) SessionConfig {
+		return SessionConfig{
+			SessionID:     sid,
+			EngineID:      "fake-acp",
+			EngineSpec:    engineSpec,
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       prof,
+			WorktreePath:  worktree,
+			StaticPrefix:  "FROZEN-UI-" + sid,
+			Mode:          "act",
+			AgentLanguage: agentLang,
+			UILanguage:    uiLang,
+			RuntimeDir:    runtimeDir,
+		}
+	}
+
+	// Session 1: AgentLanguage "default" + UILanguage "ja" -> "auto".
+	if err := mgr.RegisterSession(newCfg(sidDefaultJA, "default", "ja")); err != nil {
+		t.Fatalf("RegisterSession %s default/ja: %v", sidDefaultJA, err)
+	}
+	uiT1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidDefaultJA,
+		TurnSeq:    1,
+		UserPrompt: "turn 1 ui ja",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 1: %v", sidDefaultJA, err)
+	}
+	if !strings.Contains(uiT1.PromptSent, formatResponseLanguageBlockWithUI("default", "ja")) || uiT1.StateDeltaAppended {
+		t.Fatalf("%s turn 1 unexpected prompt/delta (delta=%v):\n%s", sidDefaultJA, uiT1.StateDeltaAppended, uiT1.PromptSent)
+	}
+	if strings.Contains(uiT1.PromptSent, "Write final user-facing responses") {
+		t.Fatalf("%s turn 1 emitted agent-language wording for UI-only preference:\n%s", sidDefaultJA, uiT1.PromptSent)
+	}
+
+	if err := mgr.RegisterSession(newCfg(sidDefaultJA, "default", "auto")); err != nil {
+		t.Fatalf("RegisterSession %s default/auto: %v", sidDefaultJA, err)
+	}
+	uiT2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidDefaultJA,
+		TurnSeq:    2,
+		UserPrompt: "turn 2 ui reset to auto",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 2: %v", sidDefaultJA, err)
+	}
+	if !uiT2.StateDeltaAppended ||
+		!strings.Contains(uiT2.PromptSent, uiResetDelta) ||
+		strings.Contains(uiT2.PromptSent, "<response-language>") ||
+		strings.Contains(uiT2.PromptSent, agentResetTxt) {
+		t.Fatalf("%s turn 2 reset mismatch (delta=%v):\n%s", sidDefaultJA, uiT2.StateDeltaAppended, uiT2.PromptSent)
+	}
+	if uiT2.FrozenPrefixSHA256 != uiT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s frozen_prefix_sha256 drifted: %s -> %s", sidDefaultJA, uiT1.FrozenPrefixSHA256, uiT2.FrozenPrefixSHA256)
+	}
+
+	// Follow-up turn still at "auto" must NOT re-emit the one-time reset delta.
+	uiT3, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidDefaultJA,
+		TurnSeq:    3,
+		UserPrompt: "turn 3 steady auto",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 3: %v", sidDefaultJA, err)
+	}
+	if uiT3.StateDeltaAppended || strings.Contains(uiT3.PromptSent, uiResetDelta) || strings.Contains(uiT3.PromptSent, "<response-language>") {
+		t.Fatalf("%s turn 3 unexpectedly emitted reset delta or language block (delta=%v):\n%s", sidDefaultJA, uiT3.StateDeltaAppended, uiT3.PromptSent)
+	}
+
+	// Session 2: AgentLanguage "" + UILanguage "en" -> "" (empty clears preference).
+	if err := mgr.RegisterSession(newCfg(sidEmptyEN, "", "en")); err != nil {
+		t.Fatalf("RegisterSession %s empty/en: %v", sidEmptyEN, err)
+	}
+	enT1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidEmptyEN,
+		TurnSeq:    1,
+		UserPrompt: "turn 1 ui en",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 1: %v", sidEmptyEN, err)
+	}
+	if !strings.Contains(enT1.PromptSent, formatResponseLanguageBlockWithUI("", "en")) || enT1.StateDeltaAppended {
+		t.Fatalf("%s turn 1 unexpected prompt/delta (delta=%v):\n%s", sidEmptyEN, enT1.StateDeltaAppended, enT1.PromptSent)
+	}
+
+	if err := mgr.RegisterSession(newCfg(sidEmptyEN, "", "")); err != nil {
+		t.Fatalf("RegisterSession %s empty/empty: %v", sidEmptyEN, err)
+	}
+	enT2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidEmptyEN,
+		TurnSeq:    2,
+		UserPrompt: "turn 2 ui cleared",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 2: %v", sidEmptyEN, err)
+	}
+	if !enT2.StateDeltaAppended ||
+		!strings.Contains(enT2.PromptSent, uiResetDelta) ||
+		strings.Contains(enT2.PromptSent, "<response-language>") {
+		t.Fatalf("%s turn 2 reset mismatch (delta=%v):\n%s", sidEmptyEN, enT2.StateDeltaAppended, enT2.PromptSent)
+	}
+	if enT2.FrozenPrefixSHA256 != enT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s frozen_prefix_sha256 drifted: %s -> %s", sidEmptyEN, enT1.FrozenPrefixSHA256, enT2.FrozenPrefixSHA256)
 	}
 }
 

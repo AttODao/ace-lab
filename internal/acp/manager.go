@@ -55,6 +55,7 @@ type SessionConfig struct {
 	Mode            string // "act" | "ask_plan"
 	Effort          string
 	AgentLanguage   string // "" | "default" | "en" | "ja"
+	UILanguage      string // "" | "auto" | "en" | "ja"
 	UnattendedMode  bool
 	DisableAllTools bool
 	Ephemeral       bool
@@ -120,6 +121,7 @@ type managedSession struct {
 	lastMode            string
 	lastUnattended      bool
 	lastAgentLanguage   string
+	lastUILanguage      string
 	running             bool
 	acceptingSteer      bool
 	turnSeq             int
@@ -1383,6 +1385,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	var prevLastMode string
 	var prevLastUnattended bool
 	var prevLastAgentLang string
+	var prevLastUILang string
 	var prevPendingDeltas []string
 	var prevBaselineEffort string
 	var prevRegGen uint64
@@ -1395,6 +1398,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 		prevLastMode = prev.lastMode
 		prevLastUnattended = prev.lastUnattended
 		prevLastAgentLang = prev.lastAgentLanguage
+		prevLastUILang = prev.lastUILanguage
 		prevPendingDeltas = append([]string(nil), prev.pendingDeltas...)
 		prevBaselineEffort = prev.baselineEffort
 		prevRegGen = prev.regGen
@@ -1434,6 +1438,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 					prev.lastMode = prevLastMode
 					prev.lastUnattended = prevLastUnattended
 					prev.lastAgentLanguage = prevLastAgentLang
+					prev.lastUILanguage = prevLastUILang
 					prev.pendingDeltas = prevPendingDeltas
 					prev.baselineEffort = prevBaselineEffort
 					prev.regGen = prevRegGen
@@ -2218,6 +2223,7 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	}
 	cfg.Effort = strings.TrimSpace(cfg.Effort)
 	cfg.AgentLanguage = strings.TrimSpace(cfg.AgentLanguage)
+	cfg.UILanguage = strings.TrimSpace(cfg.UILanguage)
 	cfg.SkillsAddDir = strings.TrimSpace(cfg.SkillsAddDir)
 	cfg.KnowledgeDir = strings.TrimSpace(cfg.KnowledgeDir)
 	cfg.VendorSkillsDir = strings.TrimSpace(cfg.VendorSkillsDir)
@@ -2586,10 +2592,17 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		existing.cfg = cfg
 		prevLang := strings.TrimSpace(existing.lastAgentLanguage)
 		nextLang := strings.TrimSpace(cfg.AgentLanguage)
+		prevUILang := strings.TrimSpace(existing.lastUILanguage)
+		nextUILang := strings.TrimSpace(cfg.UILanguage)
 		if hasActiveOrResumable && !wasPlaceholder {
 			existing.cfg.StaticPrefix = preservedPrefix
 			if (prevLang == "en" || prevLang == "ja") && (nextLang == "" || nextLang == "default") {
 				existing.pendingDeltas = append(existing.pendingDeltas, "Agent response language preference cleared; follow user prompt context.")
+			}
+			if nextLang == "" || nextLang == "default" {
+				if (prevUILang == "en" || prevUILang == "ja") && (nextUILang == "" || nextUILang == "auto") {
+					existing.pendingDeltas = append(existing.pendingDeltas, "UI title language preference cleared; follow user prompt context.")
+				}
 			}
 		} else {
 			existing.knowledgeTracker = knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills)
@@ -2603,6 +2616,7 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 			existing.baselineEffort = cfg.Effort
 		}
 		existing.lastAgentLanguage = nextLang
+		existing.lastUILanguage = nextUILang
 		if existing.pendingTouchedPaths == nil {
 			existing.pendingTouchedPaths = make(map[string]struct{})
 		}
@@ -2624,6 +2638,7 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		lastMode:            cfg.Mode,
 		lastUnattended:      cfg.UnattendedMode,
 		lastAgentLanguage:   strings.TrimSpace(cfg.AgentLanguage),
+		lastUILanguage:      strings.TrimSpace(cfg.UILanguage),
 		baselineEffort:      cfg.Effort,
 		regGen:              m.nextRegGen,
 		knowledgeTracker:    knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
@@ -2788,7 +2803,7 @@ func (m *WorkerManager) SetSessionMode(sessionID, mode string) error {
 		ms.cfg.PolicyContext.Mode = mode
 		delta := fmt.Sprintf("Mode switched to %s.", mode)
 		if mode == "act" {
-			delta = "Mode switched to act. For implementation, multi-file edits, builds, or test verification (when not inside a flow worker), orchestrate via ace_flow_create (agent + 0-ACP exec nodes) and ace_flow_wait."
+			delta = "Mode switched to act. For implementation, multi-file edits, builds, or test verification (when not inside a flow worker), keep one continuous Flow DAG per task: start via ace_flow_create and append follow-up waves via ace_flow_add_nodes with explicit depends_on edges (agent + 0-ACP exec nodes), writing flow/node titles in the user's configured language, and monitor via ace_flow_wait."
 		}
 		ms.pendingDeltas = append(ms.pendingDeltas, delta)
 		ms.lastMode = mode

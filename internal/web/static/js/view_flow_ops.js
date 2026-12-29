@@ -11,20 +11,22 @@
     state.pendingConsolidationRefresh = false;
   }
 
-  const MAX_NODES_PER_COL = 3;
-  const MAX_NODES_PER_ROW_COMPACT = 2;
-  const NODE_W = 214;
-  const NODE_H = 86;
-  const NODE_W_COMPACT = 168;
-  const NODE_H_COMPACT = 84;
-  const COL_GAP = 58;
-  const ROW_GAP = 24;
-  const COL_GAP_COMPACT = 14;
-  const ROW_GAP_COMPACT = 34;
-  const TRACK_GAP = 30;
-  const TRACK_GAP_COMPACT = 28;
-  const NOW_CLEARANCE_DESKTOP = 46;
-  const NOW_CLEARANCE_COMPACT = 32;
+  const NODE_W = 228;
+  const NODE_H = 96;
+  const NODE_W_COMPACT = 172;
+  const NODE_H_COMPACT = 94;
+  const COL_GAP = 64;
+  const ROW_GAP = 22;
+  const COL_GAP_COMPACT = 16;
+  const ROW_GAP_COMPACT = 38;
+  const TRACK_GAP = 40;
+  const TRACK_GAP_COMPACT = 36;
+  const TRACK_HEADER_H = 26;
+  const TRACK_HEADER_GAP = 10;
+  const TRACK_HEADER_H_COMPACT = 44;
+  const TRACK_HEADER_GAP_COMPACT = 10;
+  const NOW_CLEARANCE_DESKTOP = 48;
+  const NOW_CLEARANCE_COMPACT = 34;
   const BOARD_PAD_X = 28;
   const BOARD_PAD_Y = 38;
   const BOARD_PAD_X_COMPACT = 14;
@@ -417,200 +419,454 @@
     return d;
   }
 
-  function routeIntraFlowEdge(src, dst, trackBox, obstacles, edgeIdx, compact) {
-    const colGap = trackBox.colGap;
-    const rowGap = trackBox.rowGap;
-
-    if (!compact) {
-      const jitter = ((edgeIdx % 3) - 1) * 2;
-      // Desktop: strictly Left -> Right
-      if (dst.gridCol - src.gridCol === 1) {
-        const sx = src.right;
-        const sy = src.cy;
-        const ex = dst.x;
-        const ey = dst.cy;
-        const dx = Math.max(16, (ex - sx) * 0.45);
-        const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
-        return {
-          kind: 'bezier-h',
-          d,
-          points: [{ x: sx, y: sy }, { x: ex, y: ey }]
-        };
-      }
-
-      if (src.gridCol === dst.gridCol) {
-        const goDown = dst.y >= src.y;
-        const sx = src.cx;
-        const sy = goDown ? src.bottom : src.y;
-        const ex = dst.cx;
-        const ey = goDown ? dst.y : dst.bottom;
-        const directHits = obstacles.some((obs) => segmentIntersectsBox(sx, sy, ex, ey, obs, 4));
-        if (!directHits) {
-          const dy = (ey - sy) * 0.45;
-          const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
-          return {
-            kind: 'bezier-v',
-            d,
-            points: [{ x: sx, y: sy }, { x: ex, y: ey }]
-          };
-        }
-        const gutterOffset = Math.min(colGap * 0.42, 20);
-        const rightGutter = roundCoord(src.right + gutterOffset + jitter);
-        const leftGutter = roundCoord(Math.max(6, src.x - gutterOffset + jitter));
-        const sideCandidates = [
-          [
-            { x: src.right, y: src.cy },
-            { x: rightGutter, y: src.cy },
-            { x: rightGutter, y: dst.cy },
-            { x: dst.right, y: dst.cy }
-          ],
-          [
-            { x: src.x, y: src.cy },
-            { x: leftGutter, y: src.cy },
-            { x: leftGutter, y: dst.cy },
-            { x: dst.x, y: dst.cy }
-          ],
-          [
-            { x: src.right, y: src.cy },
-            { x: roundCoord(trackBox.right + 12), y: src.cy },
-            { x: roundCoord(trackBox.right + 12), y: dst.cy },
-            { x: dst.right, y: dst.cy }
-          ],
-          [
-            { x: src.x, y: src.cy },
-            { x: roundCoord(Math.max(6, trackBox.x - 12)), y: src.cy },
-            { x: roundCoord(Math.max(6, trackBox.x - 12)), y: dst.cy },
-            { x: dst.x, y: dst.cy }
-          ]
-        ];
-        for (const pts of sideCandidates) {
-          if (!polylineHitsObstacles(pts, obstacles, 3)) {
-            return { kind: 'ortho-side', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
-          }
-        }
-        return { kind: 'ortho-side', d: roundedOrthogonalPath(sideCandidates[0], 10), points: simplifyPoints(sideCandidates[0]) };
-      }
-
-      // Multi-column forward skip edges bounded inside the track corridor
-      const leadOff = Math.min(colGap * 0.36, 20);
-      const leadX = roundCoord(src.right + leadOff);
-      const approachX = roundCoord(dst.x - leadOff);
-      const topGutter = roundCoord(Math.max(6, trackBox.contentTop - 11 + jitter));
-      const botGutter = roundCoord(trackBox.contentBottom + 11 + jitter);
-      const midY = (trackBox.contentTop + trackBox.contentBottom) / 2;
-      const preferTop = (src.cy + dst.cy) / 2 < midY;
-      const candidateYs = preferTop
-        ? [topGutter, botGutter, roundCoord(Math.max(6, trackBox.y - 13)), roundCoord(trackBox.bottom + 13)]
-        : [botGutter, topGutter, roundCoord(trackBox.bottom + 13), roundCoord(Math.max(6, trackBox.y - 13))];
-
-      const buildForwardHorizontalGutter = (gy) => [
-        { x: src.right, y: src.cy },
-        { x: leadX, y: src.cy },
-        { x: leadX, y: gy },
-        { x: approachX, y: gy },
-        { x: approachX, y: dst.cy },
-        { x: dst.x, y: dst.cy }
-      ];
-
-      for (const gy of candidateYs) {
-        const pts = buildForwardHorizontalGutter(gy);
-        if (!polylineHitsObstacles(pts, obstacles, 3)) {
-          return { kind: 'ortho-gutter', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
-        }
-      }
-      const fallbackPts = buildForwardHorizontalGutter(candidateYs[0]);
-      return { kind: 'ortho-gutter', d: roundedOrthogonalPath(fallbackPts, 10), points: simplifyPoints(fallbackPts) };
+  function sampleCubicBezier(p0, p1, p2, p3, steps) {
+    const n = Math.max(2, steps || 16);
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const t = i / n;
+      const mt = 1 - t;
+      const mt2 = mt * mt;
+      const t2 = t * t;
+      const x = mt2 * mt * p0.x + 3 * mt2 * t * p1.x + 3 * mt * t2 * p2.x + t2 * t * p3.x;
+      const y = mt2 * mt * p0.y + 3 * mt2 * t * p1.y + 3 * mt * t2 * p2.y + t2 * t * p3.y;
+      pts.push({ x: roundCoord(x), y: roundCoord(y) });
     }
-
-    // Mobile (compact): strictly Top -> Bottom
-    const jitter = ((edgeIdx % 3) - 1) * 1.5;
-    if (dst.gridRow - src.gridRow === 1) {
-      const sx = src.cx;
-      const sy = src.bottom;
-      const ex = dst.cx;
-      const ey = dst.y;
-      const dy = Math.max(14, (ey - sy) * 0.45);
-      const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
-      return {
-        kind: 'bezier-v',
-        d,
-        points: [{ x: sx, y: sy }, { x: ex, y: ey }]
-      };
-    }
-
-    if (src.gridRow === dst.gridRow) {
-      const goRight = dst.x >= src.x;
-      const sx = goRight ? src.right : src.x;
-      const sy = src.cy;
-      const ex = goRight ? dst.x : dst.right;
-      const ey = dst.cy;
-      const directHits = obstacles.some((obs) => segmentIntersectsBox(sx, sy, ex, ey, obs, 4));
-      if (!directHits) {
-        const dx = (ex - sx) * 0.45;
-        const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
-        return {
-          kind: 'bezier-h',
-          d,
-          points: [{ x: sx, y: sy }, { x: ex, y: ey }]
-        };
-      }
-      const gOff = Math.min(rowGap * 0.4, 13);
-      const botG = roundCoord(src.bottom + gOff + jitter);
-      const topG = roundCoord(Math.max(6, src.y - gOff + jitter));
-      const rowCandidates = [
-        [
-          { x: src.cx, y: src.bottom },
-          { x: src.cx, y: botG },
-          { x: dst.cx, y: botG },
-          { x: dst.cx, y: dst.bottom }
-        ],
-        [
-          { x: src.cx, y: src.y },
-          { x: src.cx, y: topG },
-          { x: dst.cx, y: topG },
-          { x: dst.cx, y: dst.y }
-        ]
-      ];
-      for (const pts of rowCandidates) {
-        if (!polylineHitsObstacles(pts, obstacles, 3)) {
-          return { kind: 'ortho-side', d: roundedOrthogonalPath(pts, 8), points: simplifyPoints(pts) };
-        }
-      }
-      return { kind: 'ortho-side', d: roundedOrthogonalPath(rowCandidates[0], 8), points: simplifyPoints(rowCandidates[0]) };
-    }
-
-    // Multi-row downward skip edges bounded inside the track corridor
-    const leadOff = Math.min(rowGap * 0.36, 12);
-    const leadY = roundCoord(src.bottom + leadOff);
-    const approachY = roundCoord(dst.y - leadOff);
-    const leftGutter = roundCoord(Math.max(4, trackBox.contentLeft - 9 + jitter));
-    const rightGutter = roundCoord(trackBox.contentRight + 9 + jitter);
-    const midX = (trackBox.contentLeft + trackBox.contentRight) / 2;
-    const preferRight = (src.cx + dst.cx) / 2 >= midX;
-    const candidateXs = preferRight
-      ? [rightGutter, leftGutter, roundCoord(trackBox.right + 10), roundCoord(Math.max(4, trackBox.x - 10))]
-      : [leftGutter, rightGutter, roundCoord(Math.max(4, trackBox.x - 10)), roundCoord(trackBox.right + 10)];
-
-    const buildDownwardVerticalGutter = (gx) => [
-      { x: src.cx, y: src.bottom },
-      { x: src.cx, y: leadY },
-      { x: gx, y: leadY },
-      { x: gx, y: approachY },
-      { x: dst.cx, y: approachY },
-      { x: dst.cx, y: dst.y }
-    ];
-
-    for (const gx of candidateXs) {
-      const pts = buildDownwardVerticalGutter(gx);
-      if (!polylineHitsObstacles(pts, obstacles, 3)) {
-        return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(pts, 9), points: simplifyPoints(pts) };
-      }
-    }
-    const fallbackPts = buildDownwardVerticalGutter(candidateXs[0]);
-    return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(fallbackPts, 9), points: simplifyPoints(fallbackPts) };
+    return pts;
   }
 
-  function intraEdgeVisualClass(srcNode, dstNode, chainState) {
+  function bezierHitsObstacles(p0, p1, p2, p3, obstacles, pad) {
+    return polylineHitsObstacles(sampleCubicBezier(p0, p1, p2, p3, 16), obstacles, pad);
+  }
+
+  function findOpenCorridors(nodes, axis, boundMin, boundMax, minGap) {
+    const intervals = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const lo = (axis === 'y' ? n.y : n.x) - 4;
+      const hi = (axis === 'y' ? n.bottom : n.right) + 4;
+      intervals.push([lo, hi]);
+    }
+    intervals.sort((a, b) => a[0] - b[0]);
+    const merged = [];
+    for (let i = 0; i < intervals.length; i++) {
+      const cur = intervals[i];
+      if (merged.length === 0 || cur[0] > merged[merged.length - 1][1]) {
+        merged.push([cur[0], cur[1]]);
+      } else if (cur[1] > merged[merged.length - 1][1]) {
+        merged[merged.length - 1][1] = cur[1];
+      }
+    }
+    const gaps = [];
+    if (merged.length === 0) {
+      if (boundMax - boundMin >= minGap) {
+        gaps.push({ lo: boundMin, hi: boundMax, center: (boundMin + boundMax) / 2 });
+      }
+      return gaps;
+    }
+    if (merged[0][0] - boundMin >= minGap) {
+      gaps.push({ lo: boundMin, hi: merged[0][0], center: (boundMin + merged[0][0]) / 2 });
+    }
+    for (let i = 0; i < merged.length - 1; i++) {
+      const lo = merged[i][1];
+      const hi = merged[i + 1][0];
+      if (hi - lo >= minGap) {
+        gaps.push({ lo, hi, center: (lo + hi) / 2 });
+      }
+    }
+    const lastHi = merged[merged.length - 1][1];
+    if (boundMax - lastHi >= minGap) {
+      gaps.push({ lo: lastHi, hi: boundMax, center: (lastHi + boundMax) / 2 });
+    }
+    return gaps;
+  }
+
+  function routeIntraFlowEdge(src, dst, trackBox, obstacles, edgeIdx, compact, opts) {
+    const colGap = trackBox.colGap;
+    const rowGap = trackBox.rowGap;
+    const options = opts || {};
+    const targetOffset = Number(options.targetOffset) || 0;
+    const laneState = options.laneState || { topOuter: 0, botOuter: 0, leftOuter: 0, rightOuter: 0, corridors: new Map() };
+    const colDelta = dst.col - src.col;
+
+    if (!compact) {
+      // Desktop: strictly Left -> Right
+      const sx = src.right;
+      const sy = src.cy;
+      const ex = dst.x;
+      const ey = roundCoord(dst.cy + targetOffset);
+
+      if (colDelta === 1) {
+        const dx = Math.max(18, (ex - sx) * 0.45);
+        const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
+        return { kind: 'bezier-h', d, points: [{ x: sx, y: sy }, { x: ex, y: ey }] };
+      }
+
+      if (colDelta === 0) {
+        const goDown = dst.y >= src.y;
+        const vsx = src.cx;
+        const vsy = goDown ? src.bottom : src.y;
+        const vex = dst.cx;
+        const vey = goDown ? dst.y : dst.bottom;
+        const dy = (vey - vsy) * 0.45;
+        const d = `M ${roundCoord(vsx)} ${roundCoord(vsy)} C ${roundCoord(vsx)} ${roundCoord(vsy + dy)}, ${roundCoord(vex)} ${roundCoord(vey - dy)}, ${roundCoord(vex)} ${roundCoord(vey)}`;
+        return { kind: 'bezier-v', d, points: [{ x: vsx, y: vsy }, { x: vex, y: vey }] };
+      }
+
+      // 1. Direct smooth cubic Bezier test across 16 steps
+      const skipDx = Math.min((ex - sx) * 0.45, Math.max(24, (ex - sx) * 0.42));
+      const p0 = { x: sx, y: sy };
+      const p1 = { x: roundCoord(sx + skipDx), y: sy };
+      const p2 = { x: roundCoord(ex - skipDx), y: ey };
+      const p3 = { x: ex, y: ey };
+      if (sx < ex && !bezierHitsObstacles(p0, p1, p2, p3, obstacles, 6)) {
+        const d = `M ${roundCoord(p0.x)} ${roundCoord(p0.y)} C ${p1.x} ${roundCoord(p1.y)}, ${p2.x} ${roundCoord(p2.y)}, ${roundCoord(p3.x)} ${roundCoord(p3.y)}`;
+        return { kind: 'bezier-skip', d, points: sampleCubicBezier(p0, p1, p2, p3, 8) };
+      }
+
+      // 2. Open internal horizontal corridors between intermediate-layer nodes
+      const interNodes = (trackBox.nodes || []).filter((n) => n.col > src.col && n.col < dst.col);
+      const corridors = findOpenCorridors(interNodes, 'y', trackBox.contentTop, trackBox.contentBottom, 14);
+      const midTargetY = (sy + ey) / 2;
+      corridors.sort((a, b) => Math.abs(a.center - midTargetY) - Math.abs(b.center - midTargetY));
+      for (let i = 0; i < corridors.length; i++) {
+        const g = corridors[i];
+        const corKey = `h:${Math.round(g.center / 8)}`;
+        const used = laneState.corridors.get(corKey) || 0;
+        const mag = Math.ceil(used / 2) * 7;
+        const delta = used === 0 ? 0 : (used % 2 === 1 ? mag : -mag);
+        const gy = roundCoord(Math.max(g.lo + 5, Math.min(g.hi - 5, g.center + delta)));
+        const leadOff = Math.min(colGap * 0.42, 16 + (used % 3) * 6);
+        const leadX = roundCoord(sx + leadOff);
+        const approachX = roundCoord(ex - leadOff);
+        if (leadX <= approachX) {
+          const pts = [
+            { x: sx, y: sy },
+            { x: leadX, y: sy },
+            { x: leadX, y: gy },
+            { x: approachX, y: gy },
+            { x: approachX, y: ey },
+            { x: ex, y: ey }
+          ];
+          if (!polylineHitsObstacles(pts, obstacles, 5)) {
+            laneState.corridors.set(corKey, used + 1);
+            return { kind: 'ortho-corridor', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
+          }
+        }
+      }
+
+      // 3. Dedicated non-overlapping outer gutter lanes
+      const trackMidY = (trackBox.contentTop + trackBox.contentBottom) / 2;
+      const sides = midTargetY < trackMidY ? ['top', 'bot'] : ['bot', 'top'];
+      for (let sIdx = 0; sIdx < sides.length; sIdx++) {
+        const side = sides[sIdx];
+        const baseLane = side === 'top' ? laneState.topOuter : laneState.botOuter;
+        for (let bump = 0; bump < 4; bump++) {
+          const lane = baseLane + bump;
+          const gy = side === 'top'
+            ? roundCoord(trackBox.y - 12 - lane * 10)
+            : roundCoord(trackBox.contentBottom + 14 + lane * 10);
+          if (side === 'top' && gy < 8) break;
+          const leadOff = Math.min(colGap * 0.44, 16 + (lane % 4) * 6);
+          const leadX = roundCoord(sx + leadOff);
+          const approachX = roundCoord(ex - leadOff);
+          const pts = [
+            { x: sx, y: sy },
+            { x: leadX, y: sy },
+            { x: leadX, y: gy },
+            { x: approachX, y: gy },
+            { x: approachX, y: ey },
+            { x: ex, y: ey }
+          ];
+          if (!polylineHitsObstacles(pts, obstacles, 4)) {
+            if (side === 'top') laneState.topOuter = lane + 1;
+            else laneState.botOuter = lane + 1;
+            return { kind: 'ortho-gutter', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
+          }
+        }
+      }
+
+      const fallbackLane = laneState.botOuter++;
+      const fbLead = Math.min(colGap * 0.44, 16 + (fallbackLane % 4) * 6);
+      const fbY = roundCoord(trackBox.contentBottom + 14 + fallbackLane * 10);
+      const fbPts = [
+        { x: sx, y: sy },
+        { x: roundCoord(sx + fbLead), y: sy },
+        { x: roundCoord(sx + fbLead), y: fbY },
+        { x: roundCoord(ex - fbLead), y: fbY },
+        { x: roundCoord(ex - fbLead), y: ey },
+        { x: ex, y: ey }
+      ];
+      return { kind: 'ortho-gutter', d: roundedOrthogonalPath(fbPts, 10), points: simplifyPoints(fbPts) };
+    }
+
+    // Mobile (compact): strictly Bottom -> Top
+    const sx = src.cx;
+    const sy = src.y;
+    const ex = roundCoord(dst.cx + targetOffset);
+    const ey = dst.bottom;
+
+    if (colDelta === 1) {
+      const dy = Math.max(14, (sy - ey) * 0.45);
+      const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy - dy)}, ${roundCoord(ex)} ${roundCoord(ey + dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
+      return { kind: 'bezier-v', d, points: [{ x: sx, y: sy }, { x: ex, y: ey }] };
+    }
+
+    if (colDelta === 0) {
+      const goRight = dst.x >= src.x;
+      const hsx = goRight ? src.right : src.x;
+      const hsy = src.cy;
+      const hex = goRight ? dst.x : dst.right;
+      const hey = dst.cy;
+      const dx = (hex - hsx) * 0.45;
+      const d = `M ${roundCoord(hsx)} ${roundCoord(hsy)} C ${roundCoord(hsx + dx)} ${roundCoord(hsy)}, ${roundCoord(hex - dx)} ${roundCoord(hey)}, ${roundCoord(hex)} ${roundCoord(hey)}`;
+      return { kind: 'bezier-h', d, points: [{ x: hsx, y: hsy }, { x: hex, y: hey }] };
+    }
+
+    // 1. Direct smooth upward cubic Bezier test across 16 steps
+    const skipDy = Math.min((sy - ey) * 0.45, Math.max(18, (sy - ey) * 0.42));
+    const p0 = { x: sx, y: sy };
+    const p1 = { x: sx, y: roundCoord(sy - skipDy) };
+    const p2 = { x: ex, y: roundCoord(ey + skipDy) };
+    const p3 = { x: ex, y: ey };
+    if (sy > ey && !bezierHitsObstacles(p0, p1, p2, p3, obstacles, 6)) {
+      const d = `M ${roundCoord(p0.x)} ${roundCoord(p0.y)} C ${roundCoord(p1.x)} ${p1.y}, ${roundCoord(p2.x)} ${p2.y}, ${roundCoord(p3.x)} ${roundCoord(p3.y)}`;
+      return { kind: 'bezier-skip-v', d, points: sampleCubicBezier(p0, p1, p2, p3, 8) };
+    }
+
+    // 2. Open internal vertical corridors between intermediate-layer nodes
+    const interNodes = (trackBox.nodes || []).filter((n) => n.col > src.col && n.col < dst.col);
+    const corridors = findOpenCorridors(interNodes, 'x', trackBox.contentLeft, trackBox.contentRight, 12);
+    const midTargetX = (sx + ex) / 2;
+    corridors.sort((a, b) => Math.abs(a.center - midTargetX) - Math.abs(b.center - midTargetX));
+    for (let i = 0; i < corridors.length; i++) {
+      const g = corridors[i];
+      const corKey = `v:${Math.round(g.center / 8)}`;
+      const used = laneState.corridors.get(corKey) || 0;
+      const mag = Math.ceil(used / 2) * 6;
+      const delta = used === 0 ? 0 : (used % 2 === 1 ? mag : -mag);
+      const gx = roundCoord(Math.max(g.lo + 4, Math.min(g.hi - 4, g.center + delta)));
+      const leadOff = Math.min(rowGap * 0.42, 12 + (used % 3) * 4);
+      const leadY = roundCoord(sy - leadOff);
+      const approachY = roundCoord(ey + leadOff);
+      if (leadY >= approachY) {
+        const pts = [
+          { x: sx, y: sy },
+          { x: sx, y: leadY },
+          { x: gx, y: leadY },
+          { x: gx, y: approachY },
+          { x: ex, y: approachY },
+          { x: ex, y: ey }
+        ];
+        if (!polylineHitsObstacles(pts, obstacles, 5)) {
+          laneState.corridors.set(corKey, used + 1);
+          return { kind: 'ortho-corridor-v', d: roundedOrthogonalPath(pts, 9), points: simplifyPoints(pts) };
+        }
+      }
+    }
+
+    // 3. Dedicated non-overlapping outer vertical gutter lanes (Bottom -> Top)
+    const trackMidX = (trackBox.contentLeft + trackBox.contentRight) / 2;
+    const sides = midTargetX >= trackMidX ? ['right', 'left'] : ['left', 'right'];
+    for (let sIdx = 0; sIdx < sides.length; sIdx++) {
+      const side = sides[sIdx];
+      const baseLane = side === 'right' ? laneState.rightOuter : laneState.leftOuter;
+      for (let bump = 0; bump < 4; bump++) {
+        const lane = baseLane + bump;
+        const gx = side === 'right'
+          ? roundCoord(trackBox.contentRight + 12 + lane * 10)
+          : roundCoord(trackBox.contentLeft - 12 - lane * 10);
+        if (side === 'left' && gx < 6) break;
+        const leadOff = Math.min(rowGap * 0.44, 12 + (lane % 4) * 4);
+        const leadY = roundCoord(sy - leadOff);
+        const approachY = roundCoord(ey + leadOff);
+        const pts = [
+          { x: sx, y: sy },
+          { x: sx, y: leadY },
+          { x: gx, y: leadY },
+          { x: gx, y: approachY },
+          { x: ex, y: approachY },
+          { x: ex, y: ey }
+        ];
+        if (!polylineHitsObstacles(pts, obstacles, 4)) {
+          if (side === 'right') laneState.rightOuter = lane + 1;
+          else laneState.leftOuter = lane + 1;
+          return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(pts, 9), points: simplifyPoints(pts) };
+        }
+      }
+    }
+
+    const fallbackLane = laneState.rightOuter++;
+    const fbLead = Math.min(rowGap * 0.44, 12 + (fallbackLane % 4) * 4);
+    const fbX = roundCoord(trackBox.contentRight + 12 + fallbackLane * 10);
+    const fbPts = [
+      { x: sx, y: sy },
+      { x: sx, y: roundCoord(sy - fbLead) },
+      { x: fbX, y: roundCoord(sy - fbLead) },
+      { x: fbX, y: roundCoord(ey + fbLead) },
+      { x: ex, y: roundCoord(ey + fbLead) },
+      { x: ex, y: ey }
+    ];
+    return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(fbPts, 9), points: simplifyPoints(fbPts) };
+  }
+
+  function routeBundledBus(srcNodes, dstNodes, trackBox, obstacles, compact, targetOffsetByKey) {
+    if (!Array.isArray(srcNodes) || srcNodes.length <= 1 || !Array.isArray(dstNodes) || dstNodes.length <= 1) {
+      return null;
+    }
+
+    if (!compact) {
+      let maxSrcRight = Number.NEGATIVE_INFINITY;
+      let minDstLeft = Number.POSITIVE_INFINITY;
+      let sumY = 0;
+      for (const s of srcNodes) {
+        if (s.right > maxSrcRight) maxSrcRight = s.right;
+        sumY += s.cy;
+      }
+      for (const t of dstNodes) {
+        if (t.x < minDstLeft) minDstLeft = t.x;
+        sumY += t.cy;
+      }
+      const gap = minDstLeft - maxSrcRight;
+      if (gap < 24) return null;
+
+      const hubX = roundCoord((maxSrcRight + minDstLeft) / 2);
+      const halfTrunk = Math.min(8, Math.max(3, gap * 0.12));
+      const hubX1 = roundCoord(hubX - halfTrunk);
+      const hubX2 = roundCoord(hubX + halfTrunk);
+      const meanY = sumY / (srcNodes.length + dstNodes.length);
+      const minY = trackBox.contentTop + 12;
+      const maxY = Math.max(minY, trackBox.contentBottom - 12);
+      const yOffsets = [0, -18, 18, -36, 36];
+
+      for (let oi = 0; oi < yOffsets.length; oi++) {
+        const hubY = roundCoord(Math.max(minY, Math.min(maxY, meanY + yOffsets[oi])));
+        const trunkPts = [{ x: hubX1, y: hubY }, { x: hubX2, y: hubY }];
+        if (polylineHitsObstacles(trunkPts, obstacles, 5)) continue;
+
+        let ok = true;
+        const collectors = [];
+        for (const s of srcNodes) {
+          if (s.right >= hubX1) { ok = false; break; }
+          const dx = Math.max(10, (hubX1 - s.right) * 0.5);
+          const p0 = { x: s.right, y: s.cy };
+          const p1 = { x: roundCoord(s.right + dx), y: s.cy };
+          const p2 = { x: roundCoord(hubX1 - dx), y: hubY };
+          const p3 = { x: hubX1, y: hubY };
+          if (bezierHitsObstacles(p0, p1, p2, p3, obstacles, 5)) { ok = false; break; }
+          collectors.push({
+            src: s,
+            d: `M ${roundCoord(p0.x)} ${roundCoord(p0.y)} C ${p1.x} ${roundCoord(p1.y)}, ${p2.x} ${p2.y}, ${p3.x} ${p3.y}`,
+            points: [p0, p3]
+          });
+        }
+        if (!ok) continue;
+
+        const distributors = [];
+        for (const t of dstNodes) {
+          if (hubX2 >= t.x) { ok = false; break; }
+          const off = targetOffsetByKey ? (targetOffsetByKey.get(t.key) || 0) : 0;
+          const ey = roundCoord(t.cy + off);
+          const dx = Math.max(10, (t.x - hubX2) * 0.5);
+          const q0 = { x: hubX2, y: hubY };
+          const q1 = { x: roundCoord(hubX2 + dx), y: hubY };
+          const q2 = { x: roundCoord(t.x - dx), y: ey };
+          const q3 = { x: t.x, y: ey };
+          if (bezierHitsObstacles(q0, q1, q2, q3, obstacles, 5)) { ok = false; break; }
+          distributors.push({
+            dst: t,
+            d: `M ${q0.x} ${q0.y} C ${q1.x} ${q1.y}, ${q2.x} ${q2.y}, ${roundCoord(q3.x)} ${q3.y}`,
+            tailC: `C ${q1.x} ${q1.y}, ${q2.x} ${q2.y}, ${roundCoord(q3.x)} ${q3.y}`,
+            points: [q0, q3]
+          });
+        }
+        if (!ok) continue;
+
+        return {
+          collectors,
+          trunk: { d: `M ${hubX1} ${hubY} L ${hubX2} ${hubY}`, tailL: `L ${hubX2} ${hubY}`, points: trunkPts },
+          distributors
+        };
+      }
+      return null;
+    }
+
+    // Mobile (compact): strictly Bottom -> Top
+    let minSrcTop = Number.POSITIVE_INFINITY;
+    let maxDstBottom = Number.NEGATIVE_INFINITY;
+    let sumX = 0;
+    for (const s of srcNodes) {
+      if (s.y < minSrcTop) minSrcTop = s.y;
+      sumX += s.cx;
+    }
+    for (const t of dstNodes) {
+      if (t.bottom > maxDstBottom) maxDstBottom = t.bottom;
+      sumX += t.cx;
+    }
+    const gap = minSrcTop - maxDstBottom;
+    if (gap < 20) return null;
+
+    const hubY = roundCoord((minSrcTop + maxDstBottom) / 2);
+    const halfTrunk = Math.min(6, Math.max(2, gap * 0.12));
+    const hubY1 = roundCoord(hubY + halfTrunk);
+    const hubY2 = roundCoord(hubY - halfTrunk);
+    const meanX = sumX / (srcNodes.length + dstNodes.length);
+    const minX = trackBox.contentLeft + 16;
+    const maxX = Math.max(minX, trackBox.contentRight - 16);
+    const xOffsets = [0, 18, -18, 36, -36];
+
+    for (let oi = 0; oi < xOffsets.length; oi++) {
+      const hubX = roundCoord(Math.max(minX, Math.min(maxX, meanX + xOffsets[oi])));
+      const trunkPts = [{ x: hubX, y: hubY1 }, { x: hubX, y: hubY2 }];
+      if (polylineHitsObstacles(trunkPts, obstacles, 5)) continue;
+
+      let ok = true;
+      const collectors = [];
+      for (const s of srcNodes) {
+        if (s.y <= hubY1) { ok = false; break; }
+        const dy = Math.max(8, (s.y - hubY1) * 0.5);
+        const p0 = { x: s.cx, y: s.y };
+        const p1 = { x: s.cx, y: roundCoord(s.y - dy) };
+        const p2 = { x: hubX, y: roundCoord(hubY1 + dy) };
+        const p3 = { x: hubX, y: hubY1 };
+        if (bezierHitsObstacles(p0, p1, p2, p3, obstacles, 5)) { ok = false; break; }
+        collectors.push({
+          src: s,
+          d: `M ${roundCoord(p0.x)} ${roundCoord(p0.y)} C ${roundCoord(p1.x)} ${p1.y}, ${p2.x} ${p2.y}, ${p3.x} ${p3.y}`,
+          points: [p0, p3]
+        });
+      }
+      if (!ok) continue;
+
+      const distributors = [];
+      for (const t of dstNodes) {
+        if (hubY2 <= t.bottom) { ok = false; break; }
+        const off = targetOffsetByKey ? (targetOffsetByKey.get(t.key) || 0) : 0;
+        const ex = roundCoord(t.cx + off);
+        const dy = Math.max(8, (hubY2 - t.bottom) * 0.5);
+        const q0 = { x: hubX, y: hubY2 };
+        const q1 = { x: hubX, y: roundCoord(hubY2 - dy) };
+        const q2 = { x: ex, y: roundCoord(t.bottom + dy) };
+        const q3 = { x: ex, y: t.bottom };
+        if (bezierHitsObstacles(q0, q1, q2, q3, obstacles, 5)) { ok = false; break; }
+        distributors.push({
+          dst: t,
+          d: `M ${q0.x} ${q0.y} C ${q1.x} ${q1.y}, ${q2.x} ${q2.y}, ${q3.x} ${roundCoord(q3.y)}`,
+          tailC: `C ${q1.x} ${q1.y}, ${q2.x} ${q2.y}, ${q3.x} ${roundCoord(q3.y)}`,
+          points: [q0, q3]
+        });
+      }
+      if (!ok) continue;
+
+      return {
+        collectors,
+        trunk: { d: `M ${hubX} ${hubY1} L ${hubX} ${hubY2}`, tailL: `L ${hubX} ${hubY2}`, points: trunkPts },
+        distributors
+      };
+    }
+    return null;
+  }
+
+  function intraEdgeVisualClass(srcNode, dstNode, chainState, edgeKind) {
     let base = 'queued';
     let marker = 'arrow-intra';
     if (isFlowNodeFailed(srcNode) || isFlowNodeFailed(dstNode)) {
@@ -623,213 +879,733 @@
       base = 'done';
       marker = 'arrow-done';
     }
+    const inferredCls = edgeKind === 'inferred' ? ' inferred' : '';
     if (chainState === 'active') {
-      return { cls: `${base} chain-active`, marker: 'arrow-selected' };
+      return { cls: `${base}${inferredCls} chain-active`, marker: 'arrow-selected' };
     }
     if (chainState === 'dim') {
-      return { cls: `${base} chain-dim`, marker };
+      return { cls: `${base}${inferredCls} chain-dim`, marker };
     }
-    return { cls: base, marker };
+    return { cls: `${base}${inferredCls}`, marker };
   }
 
-  function decomposeRunTracks(run, graph) {
-    if (!run || !graph || graph.nodes.length === 0) return [];
-    const anyNodeFailed = graph.nodes.some(isFlowNodeFailed);
-    const sortedSeedNodes = graph.nodes.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    const visited = new Set();
-    const tracks = [];
+  function findSessionTitleByID(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) return '';
+    if (Array.isArray(state.sessions)) {
+      const hit = state.sessions.find((s) => s && s.id === sid && String(s.title || '').trim() !== '');
+      if (hit) return String(hit.title).trim();
+    }
+    if (typeof AceLab.allSessionsFlat === 'function') {
+      const hit = AceLab.allSessionsFlat().find((s) => s && s.id === sid && String(s.title || '').trim() !== '');
+      if (hit) return String(hit.title).trim();
+    }
+    const buckets = state.sessionsBuckets;
+    if (buckets && typeof buckets === 'object') {
+      const lists = [buckets.needs_attention, buckets.active_now, buckets.recent];
+      for (let i = 0; i < lists.length; i++) {
+        const arr = lists[i];
+        if (!Array.isArray(arr)) continue;
+        const hit = arr.find((s) => s && s.id === sid && String(s.title || '').trim() !== '');
+        if (hit) return String(hit.title).trim();
+      }
+    }
+    return '';
+  }
 
-    for (const seed of sortedSeedNodes) {
-      if (visited.has(seed.id)) continue;
-      const compIds = [];
-      const compSet = new Set([seed.id]);
-      visited.add(seed.id);
-      const q = [seed.id];
+  function resolveWorkflowTitle(runs, originSessionId) {
+    for (let i = 0; i < runs.length; i++) {
+      const ost = String(runs[i].origin_session_title || '').trim();
+      if (ost) return ost;
+    }
+    if (originSessionId) {
+      const sessTitle = findSessionTitleByID(originSessionId);
+      if (sessTitle) return sessTitle;
+    }
+    for (let i = 0; i < runs.length; i++) {
+      const rt = String(runs[i].title || '').trim();
+      if (rt) return rt;
+    }
+    return tr('flow.default_workflow_title', 'Workflow', 'ワークフロー');
+  }
+
+  function inferWorkflowComponentTransitions(
+    components, entryByKey, edgeSeen, allParentsByKey, allChildrenByKey, inferredEdges, transitionGroups
+  ) {
+    const m = components.length;
+    if (m <= 1) return;
+
+    const tieBreakBefore = (a, b) => {
+      if (a.runIdx !== b.runIdx) return a.runIdx < b.runIdx;
+      if (a.startTs !== b.startTs) return a.startTs < b.startTs;
+      return a.compIdx < b.compIdx;
+    };
+
+    const rawPrecedes = (a, b) => {
+      if (a.compIdx === b.compIdx) return false;
+      // Mandatory Zone Safety: NEVER create a Zone 1 -> Zone 0 inversion across NOW
+      if (a.maxZone > b.minZone) return false;
+      if (a.runIdx < b.runIdx) {
+        if (a.endTs < Number.POSITIVE_INFINITY && a.endTs > 0 && b.startTs > 0) {
+          return a.endTs <= b.startTs + 2;
+        }
+        if (a.allTerminal) return true;
+        if (a.startTs > 0 && b.startTs > 0) return false;
+        return true;
+      }
+      if (a.runIdx === b.runIdx) {
+        const tempBefore =
+          a.allTerminal &&
+          a.endTs > 0 &&
+          a.endTs < Number.POSITIVE_INFINITY &&
+          b.startTs > 0 &&
+          a.endTs <= b.startTs;
+        const waveBefore = a.maxWave < b.minWave;
+        return tempBefore || waveBefore;
+      }
+      return false;
+    };
+
+    // Build asymmetry-enforced candidate adjacency
+    const rawAdj = Array.from({ length: m }, () => Array(m).fill(false));
+    for (let i = 0; i < m; i++) {
+      for (let j = 0; j < m; j++) {
+        if (i !== j && rawPrecedes(components[i], components[j])) {
+          rawAdj[i][j] = true;
+        }
+      }
+    }
+    const candEdges = [];
+    for (let i = 0; i < m; i++) {
+      for (let j = i + 1; j < m; j++) {
+        if (rawAdj[i][j] && rawAdj[j][i]) {
+          if (tieBreakBefore(components[i], components[j])) candEdges.push([i, j]);
+          else candEdges.push([j, i]);
+        } else if (rawAdj[i][j]) {
+          candEdges.push([i, j]);
+        } else if (rawAdj[j][i]) {
+          candEdges.push([j, i]);
+        }
+      }
+    }
+    candEdges.sort((e1, e2) => {
+      const a1 = components[e1[0]];
+      const a2 = components[e2[0]];
+      if (a1.runIdx !== a2.runIdx) return a1.runIdx - a2.runIdx;
+      if (a1.startTs !== a2.startTs) return a1.startTs - a2.startTs;
+      if (a1.compIdx !== a2.compIdx) return a1.compIdx - a2.compIdx;
+      const b1 = components[e1[1]];
+      const b2 = components[e2[1]];
+      if (b1.runIdx !== b2.runIdx) return b1.runIdx - b2.runIdx;
+      if (b1.startTs !== b2.startTs) return b1.startTs - b2.startTs;
+      return b1.compIdx - b2.compIdx;
+    });
+
+    // Accept edges in canonical order while guaranteeing strict acyclicity
+    const adj = Array.from({ length: m }, () => Array(m).fill(false));
+    const canReach = (start, goal) => {
+      const seen = Array(m).fill(false);
+      const q = [start];
+      seen[start] = true;
       for (let qi = 0; qi < q.length; qi++) {
-        const cur = q[qi];
-        compIds.push(cur);
-        const neighbors = graph.undirectedById.get(cur) || [];
-        for (let i = 0; i < neighbors.length; i++) {
-          const nxt = neighbors[i];
-          if (!visited.has(nxt)) {
-            visited.add(nxt);
-            compSet.add(nxt);
-            q.push(nxt);
+        const u = q[qi];
+        if (u === goal) return true;
+        for (let v = 0; v < m; v++) {
+          if (adj[u][v] && !seen[v]) {
+            seen[v] = true;
+            q.push(v);
           }
         }
       }
-      const compNodes = compIds.map((id) => graph.nodeById.get(id)).filter(Boolean);
-      const compEdges = graph.edges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
+      return false;
+    };
+    for (let i = 0; i < candEdges.length; i++) {
+      const [u, v] = candEdges[i];
+      if (!canReach(v, u)) {
+        adj[u][v] = true;
+      }
+    }
+
+    // Transitive closure + Transitive Reduction (Hasse diagram)
+    const reach = adj.map((row) => row.slice());
+    for (let k = 0; k < m; k++) {
+      for (let i = 0; i < m; i++) {
+        if (!reach[i][k]) continue;
+        for (let j = 0; j < m; j++) {
+          if (reach[k][j]) reach[i][j] = true;
+        }
+      }
+    }
+    const hasseTargetsByComp = Array.from({ length: m }, () => []);
+    for (let i = 0; i < m; i++) {
+      for (let j = 0; j < m; j++) {
+        if (!adj[i][j]) continue;
+        let transitive = false;
+        for (let k = 0; k < m; k++) {
+          if (k !== i && k !== j && reach[i][k] && reach[k][j]) {
+            transitive = true;
+            break;
+          }
+        }
+        if (!transitive) {
+          hasseTargetsByComp[i].push(j);
+        }
+      }
+    }
+
+    // Coalesce complete bipartite Hasse groups sharing identical target sets
+    const groupedByTargets = new Map();
+    const targetKeyOrder = [];
+    for (let i = 0; i < m; i++) {
+      const tgts = hasseTargetsByComp[i];
+      if (tgts.length === 0) continue;
+      const tk = tgts.join(',');
+      if (!groupedByTargets.has(tk)) {
+        groupedByTargets.set(tk, { fromComps: [], toComps: tgts });
+        targetKeyOrder.push(tk);
+      }
+      groupedByTargets.get(tk).fromComps.push(i);
+    }
+
+    for (let gi = 0; gi < targetKeyOrder.length; gi++) {
+      const g = groupedByTargets.get(targetKeyOrder[gi]);
+      const srcKeys = [];
+      const srcSeen = new Set();
+      for (const ci of g.fromComps) {
+        for (const sk of components[ci].sinks) {
+          if (!srcSeen.has(sk)) {
+            srcSeen.add(sk);
+            srcKeys.push(sk);
+          }
+        }
+      }
+      const dstKeys = [];
+      const dstSeen = new Set();
+      for (const cj of g.toComps) {
+        for (const dk of components[cj].roots) {
+          if (!dstSeen.has(dk)) {
+            dstSeen.add(dk);
+            dstKeys.push(dk);
+          }
+        }
+      }
+      if (srcKeys.length === 0 || dstKeys.length === 0) continue;
+
+      transitionGroups.push({ sources: srcKeys, targets: dstKeys, edgeKind: 'inferred' });
+      for (const sk of srcKeys) {
+        const sEntry = entryByKey.get(sk);
+        for (const dk of dstKeys) {
+          if (sk === dk) continue;
+          const ek = `${sk}\0${dk}`;
+          if (edgeSeen.has(ek)) continue;
+          edgeSeen.add(ek);
+          const dEntry = entryByKey.get(dk);
+          inferredEdges.push({
+            fromKey: sk,
+            toKey: dk,
+            fromRunId: sEntry.runId,
+            toRunId: dEntry.runId,
+            from: sEntry.id,
+            to: dEntry.id,
+            edgeKind: 'inferred'
+          });
+          allParentsByKey.get(dk).push(sk);
+          allChildrenByKey.get(sk).push(dk);
+        }
+      }
+    }
+  }
+
+  function analyzeWorkflowBlockedAndZones(entries, entryByKey, explicitParentsByKey, explicitChildrenByKey) {
+    const deadMemo = new Map();
+    const deadState = new Map();
+    const isBranchDead = (nk) => {
+      if (deadMemo.has(nk)) return deadMemo.get(nk);
+      if (deadState.get(nk) === 1) return false;
+      deadState.set(nk, 1);
+      const entry = entryByKey.get(nk);
+      let dead = false;
+      if (entry && entry.node) {
+        const st = String(entry.node.status || '').toLowerCase();
+        if (isFlowNodeBlockedSource(entry.node)) {
+          dead = true;
+        } else if (st === 'done' || st === 'skipped') {
+          dead = false;
+        } else {
+          const parents = explicitParentsByKey.get(nk) || [];
+          if (parents.length > 0) {
+            dead = entry.node.kind === 'select'
+              ? parents.every((pk) => isBranchDead(pk))
+              : parents.some((pk) => isBranchDead(pk));
+          }
+        }
+      }
+      deadState.set(nk, 2);
+      deadMemo.set(nk, dead);
+      return dead;
+    };
+
+    const blockedByKey = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const st = String(entry.node.status || '').toLowerCase();
+      if (st === 'queued' || st === 'pending') {
+        const parents = explicitParentsByKey.get(entry.key) || [];
+        let blocked = false;
+        if (parents.length > 0) {
+          blocked = entry.node.kind === 'select'
+            ? parents.every((pk) => isBranchDead(pk))
+            : parents.some((pk) => isBranchDead(pk));
+        }
+        blockedByKey.set(entry.key, blocked);
+      } else {
+        blockedByKey.set(entry.key, false);
+      }
+    }
+
+    const zoneByKey = new Map();
+    const z1Queue = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const z = isFlowNodeZone0Initial(entry.node, Boolean(blockedByKey.get(entry.key))) ? 0 : 1;
+      zoneByKey.set(entry.key, z);
+      if (z === 1) z1Queue.push(entry.key);
+    }
+    for (let qi = 0; qi < z1Queue.length; qi++) {
+      const u = z1Queue[qi];
+      const kids = explicitChildrenByKey.get(u) || [];
+      for (let i = 0; i < kids.length; i++) {
+        const v = kids[i];
+        if (zoneByKey.get(v) !== 1) {
+          zoneByKey.set(v, 1);
+          z1Queue.push(v);
+        }
+      }
+    }
+    return { blockedByKey, zoneByKey };
+  }
+
+  function buildWorkflowTracks(flows) {
+    const list = Array.isArray(flows) ? flows.filter((f) => f && f.id) : [];
+    const groups = new Map();
+    const groupOrder = [];
+    for (let i = 0; i < list.length; i++) {
+      const run = list[i];
+      const originSessionId = String(run.origin_session_id || '').trim();
+      const groupId = originSessionId ? `session:${originSessionId}` : `run:${run.id}`;
+      if (!groups.has(groupId)) {
+        groups.set(groupId, { id: groupId, originSessionId, runs: [] });
+        groupOrder.push(groupId);
+      }
+      groups.get(groupId).runs.push(run);
+    }
+
+    const tracks = [];
+    for (let gi = 0; gi < groupOrder.length; gi++) {
+      const grp = groups.get(groupOrder[gi]);
+      const runs = grp.runs.slice().sort((a, b) =>
+        (Number(a.created_at || 0) - Number(b.created_at || 0)) || String(a.id).localeCompare(String(b.id))
+      );
+      const entries = [];
+      const entryByKey = new Map();
+      const explicitParentsByKey = new Map();
+      const explicitChildrenByKey = new Map();
+      const explicitUndirectedByKey = new Map();
+      const explicitEdges = [];
+      const edgeSeen = new Set();
+
+      for (let runIdx = 0; runIdx < runs.length; runIdx++) {
+        const run = runs[runIdx];
+        const rawNodes = Array.isArray(run.nodes) ? run.nodes.filter((n) => n && n.id) : [];
+        for (let ni = 0; ni < rawNodes.length; ni++) {
+          const n = rawNodes[ni];
+          const nk = `${run.id}:${n.id}`;
+          if (entryByKey.has(nk)) continue;
+          const entry = { key: nk, runId: run.id, runIdx, run, id: n.id, node: n };
+          entries.push(entry);
+          entryByKey.set(nk, entry);
+          explicitParentsByKey.set(nk, []);
+          explicitChildrenByKey.set(nk, []);
+          explicitUndirectedByKey.set(nk, []);
+        }
+        const rawEdges = Array.isArray(run.edges) ? run.edges.filter(Boolean) : [];
+        for (let ei = 0; ei < rawEdges.length; ei++) {
+          const e = rawEdges[ei];
+          const from = e.from || e.from_node_id || '';
+          const to = e.to || e.to_node_id || '';
+          if (!from || !to || from === to) continue;
+          const fromKey = `${run.id}:${from}`;
+          const toKey = `${run.id}:${to}`;
+          if (!entryByKey.has(fromKey) || !entryByKey.has(toKey)) continue;
+          const ek = `${fromKey}\0${toKey}`;
+          if (edgeSeen.has(ek)) continue;
+          edgeSeen.add(ek);
+          explicitEdges.push({ fromKey, toKey, fromRunId: run.id, toRunId: run.id, from, to, edgeKind: 'explicit' });
+          explicitParentsByKey.get(toKey).push(fromKey);
+          explicitChildrenByKey.get(fromKey).push(toKey);
+          explicitUndirectedByKey.get(fromKey).push(toKey);
+          explicitUndirectedByKey.get(toKey).push(fromKey);
+        }
+      }
+      if (entries.length === 0) continue;
+
+      const { blockedByKey, zoneByKey } = analyzeWorkflowBlockedAndZones(
+        entries, entryByKey, explicitParentsByKey, explicitChildrenByKey
+      );
+
+      const sortedSeeds = entries.slice().sort((a, b) =>
+        (a.runIdx - b.runIdx) || String(a.id).localeCompare(String(b.id))
+      );
+      const visited = new Set();
+      const components = [];
+      for (let i = 0; i < sortedSeeds.length; i++) {
+        const seed = sortedSeeds[i];
+        if (visited.has(seed.key)) continue;
+        visited.add(seed.key);
+        const q = [seed.key];
+        const keys = [];
+        for (let qi = 0; qi < q.length; qi++) {
+          const cur = q[qi];
+          keys.push(cur);
+          const nbrs = explicitUndirectedByKey.get(cur) || [];
+          for (let j = 0; j < nbrs.length; j++) {
+            if (!visited.has(nbrs[j])) {
+              visited.add(nbrs[j]);
+              q.push(nbrs[j]);
+            }
+          }
+        }
+        const roots = keys.filter((k) => (explicitParentsByKey.get(k) || []).length === 0);
+        const sinks = keys.filter((k) => (explicitChildrenByKey.get(k) || []).length === 0);
+        let minZone = 1;
+        let maxZone = 0;
+        let minStart = Number.POSITIVE_INFINITY;
+        let maxFin = 0;
+        let maxUpd = 0;
+        let minWave = Number.POSITIVE_INFINITY;
+        let maxWave = Number.NEGATIVE_INFINITY;
+        for (let j = 0; j < keys.length; j++) {
+          const e = entryByKey.get(keys[j]);
+          const z = zoneByKey.get(keys[j]);
+          if (z < minZone) minZone = z;
+          if (z > maxZone) maxZone = z;
+          const stTs = Number(e.node.started_at || 0);
+          if (stTs > 0 && stTs < minStart) minStart = stTs;
+          const fnTs = Number(e.node.finished_at || 0);
+          if (fnTs > maxFin) maxFin = fnTs;
+          const upTs = Number(e.node.updated_at || 0);
+          if (upTs > maxUpd) maxUpd = upTs;
+          const wv = Number(e.node.wave_index || 1);
+          if (wv < minWave) minWave = wv;
+          if (wv > maxWave) maxWave = wv;
+        }
+        const rep = entryByKey.get(keys[0]);
+        const runCreated = Number(rep.run.created_at || 0);
+        const runFinished = Number(rep.run.finished_at || 0);
+        const allTerminal = maxZone === 0;
+        components.push({
+          compIdx: components.length,
+          runIdx: rep.runIdx,
+          keys,
+          roots: roots.length > 0 ? roots : [keys[0]],
+          sinks: sinks.length > 0 ? sinks : [keys[keys.length - 1]],
+          minZone,
+          maxZone,
+          allTerminal,
+          startTs: Number.isFinite(minStart) ? minStart : (runCreated > 0 ? runCreated : 0),
+          endTs: allTerminal
+            ? (maxFin > 0 ? maxFin : (runFinished > 0 ? runFinished : maxUpd))
+            : Number.POSITIVE_INFINITY,
+          minWave: Number.isFinite(minWave) ? minWave : 1,
+          maxWave: Number.isFinite(maxWave) ? maxWave : 1
+        });
+      }
+
+      const allParentsByKey = new Map();
+      const allChildrenByKey = new Map();
+      for (let i = 0; i < entries.length; i++) {
+        const nk = entries[i].key;
+        allParentsByKey.set(nk, (explicitParentsByKey.get(nk) || []).slice());
+        allChildrenByKey.set(nk, (explicitChildrenByKey.get(nk) || []).slice());
+      }
+      const inferredEdges = [];
+      const transitionGroups = [];
+      inferWorkflowComponentTransitions(
+        components, entryByKey, edgeSeen, allParentsByKey, allChildrenByKey, inferredEdges, transitionGroups
+      );
+
       let hasZone0 = false;
       let hasZone1 = false;
-      let hasFailed = !anyNodeFailed && run.status === 'failed';
+      let hasFailed = runs.length === 1 && runs[0].status === 'failed';
       let maxNodeUpd = 0;
-      for (const n of compNodes) {
-        if (graph.zoneById.get(n.id) === 0) hasZone0 = true;
+      let doneCount = 0;
+      let projectId = '';
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (zoneByKey.get(e.key) === 0) hasZone0 = true;
         else hasZone1 = true;
-        if (isFlowNodeFailed(n)) hasFailed = true;
-        const upd = Number(n.updated_at || 0);
+        if (isFlowNodeFailed(e.node)) hasFailed = true;
+        if (e.node.status === 'done') doneCount++;
+        const upd = Number(e.node.updated_at || 0);
         if (upd > maxNodeUpd) maxNodeUpd = upd;
+        if (!projectId && e.node.project_id) projectId = e.node.project_id;
       }
-      const sortTs = maxNodeUpd > 0 ? maxNodeUpd : Number(run.created_at || 0);
-      const compIdx = tracks.length;
+      if (!projectId) {
+        const projRun = runs.find((r) => r && r.project_id);
+        if (projRun) projectId = projRun.project_id;
+      }
+      const maxRunCreated = runs.reduce((acc, r) => Math.max(acc, Number(r.created_at || 0)), 0);
       tracks.push({
-        id: `${run.id}:c${compIdx}`,
-        runId: run.id,
-        run,
-        compIdx,
-        nodes: compNodes,
-        edges: compEdges,
+        id: grp.id,
+        originSessionId: grp.originSessionId,
+        title: resolveWorkflowTitle(runs, grp.originSessionId),
+        projectId,
+        runs,
+        runId: runs[0].id,
+        run: runs[0],
+        entries,
+        entryByKey,
+        explicitEdges,
+        inferredEdges,
+        edges: explicitEdges.concat(inferredEdges),
+        transitionGroups,
+        allParentsByKey,
+        allChildrenByKey,
+        zoneByKey,
+        blockedByKey,
         hasZone0,
         hasZone1,
         hasActive: hasZone1,
         hasFailed,
-        sortTs,
-        graph
+        sortTs: maxNodeUpd > 0 ? maxNodeUpd : maxRunCreated,
+        doneCount,
+        totalCount: entries.length
       });
     }
     return tracks;
   }
 
+  function solveColumnPositions(targets, itemSize, itemGap, trackSpan) {
+    const k = targets.length;
+    if (k === 0) return [];
+    const step = itemSize + itemGap;
+    const maxShift = Math.max(0, trackSpan - itemSize - (k - 1) * step);
+    const blocks = [];
+    for (let i = 0; i < k; i++) {
+      blocks.push({ start: i, count: 1, sum: targets[i] - i * step });
+      while (blocks.length >= 2) {
+        const prev = blocks[blocks.length - 2];
+        const curr = blocks[blocks.length - 1];
+        if (prev.sum / prev.count > curr.sum / curr.count) {
+          prev.count += curr.count;
+          prev.sum += curr.sum;
+          blocks.pop();
+        } else {
+          break;
+        }
+      }
+    }
+    const out = new Array(k);
+    for (let b = 0; b < blocks.length; b++) {
+      const blk = blocks[b];
+      const w = Math.max(0, Math.min(maxShift, blk.sum / blk.count));
+      for (let j = blk.start; j < blk.start + blk.count; j++) {
+        out[j] = roundCoord(w + j * step);
+      }
+    }
+    return out;
+  }
+
   function assignTrackColumnsAndRows(track, compact) {
-    const { nodes, graph } = track;
-    const { parentsById, childrenById, zoneById } = graph;
-    const trackNodeSet = new Set(nodes.map((n) => n.id));
-    const groupCap = compact ? MAX_NODES_PER_ROW_COMPACT : MAX_NODES_PER_COL;
-    const rawColById = new Map();
+    const { entries, allParentsByKey, allChildrenByKey, zoneByKey } = track;
+    const trackKeySet = new Set(entries.map((e) => e.key));
+    const colByKey = new Map();
 
     const z0Visit = new Map();
-    const computeZ0Col = (id) => {
-      if (rawColById.has(id)) return rawColById.get(id);
-      if (z0Visit.get(id) === 1) return -1;
-      z0Visit.set(id, 1);
-      const kids = (childrenById.get(id) || []).filter((v) => trackNodeSet.has(v) && zoneById.get(v) === 0);
+    const computeZ0Col = (nk) => {
+      if (colByKey.has(nk)) return colByKey.get(nk);
+      if (z0Visit.get(nk) === 1) return -1;
+      z0Visit.set(nk, 1);
+      const kids = (allChildrenByKey.get(nk) || []).filter((v) => trackKeySet.has(v) && zoneByKey.get(v) === 0);
       let c = -1;
       for (let i = 0; i < kids.length; i++) {
         const cand = computeZ0Col(kids[i]) - 1;
         if (cand < c) c = cand;
       }
-      z0Visit.set(id, 2);
-      rawColById.set(id, c);
+      z0Visit.set(nk, 2);
+      colByKey.set(nk, c);
       return c;
     };
 
     const z1Visit = new Map();
-    const computeZ1Col = (id) => {
-      if (rawColById.has(id)) return rawColById.get(id);
-      if (z1Visit.get(id) === 1) return 0;
-      z1Visit.set(id, 1);
-      const parents = (parentsById.get(id) || []).filter((u) => trackNodeSet.has(u) && zoneById.get(u) === 1);
+    const computeZ1Col = (nk) => {
+      if (colByKey.has(nk)) return colByKey.get(nk);
+      if (z1Visit.get(nk) === 1) return 0;
+      z1Visit.set(nk, 1);
+      const parents = (allParentsByKey.get(nk) || []).filter((u) => trackKeySet.has(u) && zoneByKey.get(u) === 1);
       let c = 0;
       for (let i = 0; i < parents.length; i++) {
         const cand = computeZ1Col(parents[i]) + 1;
         if (cand > c) c = cand;
       }
-      z1Visit.set(id, 2);
-      rawColById.set(id, c);
+      z1Visit.set(nk, 2);
+      colByKey.set(nk, c);
       return c;
     };
 
-    for (const n of nodes) {
-      if (zoneById.get(n.id) === 0) computeZ0Col(n.id);
-      else computeZ1Col(n.id);
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (zoneByKey.get(e.key) === 0) computeZ0Col(e.key);
+      else computeZ1Col(e.key);
     }
 
-    const rawByCol = new Map();
-    for (const n of nodes) {
-      const c = rawColById.get(n.id);
-      if (!rawByCol.has(c)) rawByCol.set(c, []);
-      rawByCol.get(c).push(n);
+    const colsOrdered = new Map();
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const c = colByKey.get(e.key);
+      if (!colsOrdered.has(c)) colsOrdered.set(c, []);
+      colsOrdered.get(c).push(e);
     }
-    const rawSortedCols = Array.from(rawByCol.keys()).sort((a, b) => a - b);
+    const sortedCols = Array.from(colsOrdered.keys()).sort((a, b) => a - b);
 
-    const rowOrderById = new Map();
-    const chunksByRawCol = new Map();
-    for (const c of rawSortedCols) {
-      const colNodes = rawByCol.get(c).slice();
-      const baryMap = new Map();
-      for (const n of colNodes) {
-        const parents = (parentsById.get(n.id) || []).filter((pid) => trackNodeSet.has(pid));
+    const tieCompare = (a, b) => {
+      const ca = a.node.completed_order > 0 ? Number(a.node.completed_order) : Number.MAX_SAFE_INTEGER;
+      const cb = b.node.completed_order > 0 ? Number(b.node.completed_order) : Number.MAX_SAFE_INTEGER;
+      if (ca !== cb) return ca - cb;
+      if (a.runIdx !== b.runIdx) return a.runIdx - b.runIdx;
+      return String(a.id).localeCompare(String(b.id));
+    };
+
+    // Initial deterministic order and centered rank positions
+    const rankPosByKey = new Map();
+    const updateColRanks = (colNodes) => {
+      const mid = (colNodes.length - 1) / 2;
+      for (let i = 0; i < colNodes.length; i++) {
+        rankPosByKey.set(colNodes[i].key, i - mid);
+      }
+    };
+    for (let ci = 0; ci < sortedCols.length; ci++) {
+      const c = sortedCols[ci];
+      const colNodes = colsOrdered.get(c).slice().sort(tieCompare);
+      colsOrdered.set(c, colNodes);
+      updateColRanks(colNodes);
+    }
+
+    // 2-pass barycenter crossing minimization: forward (parents), then backward (children)
+    const runBaryPass = (colSeq, useParents) => {
+      for (let ci = 0; ci < colSeq.length; ci++) {
+        const c = colSeq[ci];
+        const colNodes = colsOrdered.get(c).slice();
+        if (colNodes.length > 1) {
+          const baryMap = new Map();
+          for (let i = 0; i < colNodes.length; i++) {
+            const e = colNodes[i];
+            const rels = useParents ? (allParentsByKey.get(e.key) || []) : (allChildrenByKey.get(e.key) || []);
+            let sum = 0;
+            let cnt = 0;
+            for (let j = 0; j < rels.length; j++) {
+              const rk = rels[j];
+              if (!rankPosByKey.has(rk)) continue;
+              const rCol = colByKey.get(rk);
+              if (useParents ? rCol < c : rCol > c) {
+                sum += rankPosByKey.get(rk);
+                cnt++;
+              }
+            }
+            baryMap.set(e.key, cnt > 0 ? sum / cnt : Number.POSITIVE_INFINITY);
+          }
+          colNodes.sort((a, b) => {
+            const ba = baryMap.get(a.key);
+            const bb = baryMap.get(b.key);
+            if (ba !== bb) {
+              if (!Number.isFinite(ba)) return 1;
+              if (!Number.isFinite(bb)) return -1;
+              return ba - bb;
+            }
+            return tieCompare(a, b);
+          });
+          colsOrdered.set(c, colNodes);
+        }
+        updateColRanks(colNodes);
+      }
+    };
+    runBaryPass(sortedCols, true);
+    runBaryPass(sortedCols.slice().reverse(), false);
+
+    let maxRows = 1;
+    let anchorIdx = 0;
+    for (let ci = 0; ci < sortedCols.length; ci++) {
+      const len = colsOrdered.get(sortedCols[ci]).length;
+      if (len > maxRows) {
+        maxRows = len;
+        anchorIdx = ci;
+      }
+    }
+
+    // Neighbor-aligned secondary-axis placement
+    const itemSize = compact ? NODE_W_COMPACT : NODE_H;
+    const itemGap = compact ? COL_GAP_COMPACT : ROW_GAP;
+    const step = itemSize + itemGap;
+    const trackSpan = maxRows * itemSize + Math.max(0, maxRows - 1) * itemGap;
+    const localOffsetByKey = new Map();
+
+    const placeCol = (c, mode) => {
+      const colNodes = colsOrdered.get(c);
+      const colSpan = colNodes.length * itemSize + Math.max(0, colNodes.length - 1) * itemGap;
+      const defaultStart = (trackSpan - colSpan) / 2;
+      const targets = colNodes.map((e, idx) => {
+        if (mode === 'uniform') return idx * step;
         let sum = 0;
         let cnt = 0;
-        for (const pid of parents) {
-          if (rowOrderById.has(pid)) {
-            sum += rowOrderById.get(pid);
-            cnt++;
+        if (mode === 'parents' || mode === 'both') {
+          const ps = allParentsByKey.get(e.key) || [];
+          for (let j = 0; j < ps.length; j++) {
+            if (localOffsetByKey.has(ps[j])) { sum += localOffsetByKey.get(ps[j]); cnt++; }
           }
         }
-        baryMap.set(n.id, cnt > 0 ? sum / cnt : Number.POSITIVE_INFINITY);
-      }
-      colNodes.sort((a, b) => {
-        const ba = baryMap.get(a.id);
-        const bb = baryMap.get(b.id);
-        if (ba !== bb) {
-          if (!Number.isFinite(ba)) return 1;
-          if (!Number.isFinite(bb)) return -1;
-          return ba - bb;
+        if (mode === 'children' || mode === 'both') {
+          const cs = allChildrenByKey.get(e.key) || [];
+          for (let j = 0; j < cs.length; j++) {
+            if (localOffsetByKey.has(cs[j])) { sum += localOffsetByKey.get(cs[j]); cnt++; }
+          }
         }
-        const ca = a.completed_order > 0 ? Number(a.completed_order) : Number.MAX_SAFE_INTEGER;
-        const cb = b.completed_order > 0 ? Number(b.completed_order) : Number.MAX_SAFE_INTEGER;
-        if (ca !== cb) return ca - cb;
-        return String(a.id).localeCompare(String(b.id));
+        return cnt > 0 ? (sum / cnt) : (defaultStart + idx * step);
       });
-      const chunks = [];
-      for (let i = 0; i < colNodes.length; i += groupCap) {
-        const chunk = colNodes.slice(i, i + groupCap);
-        chunk.forEach((n, rIdx) => {
-          rowOrderById.set(n.id, rIdx);
-        });
-        chunks.push(chunk);
-      }
-      chunksByRawCol.set(c, chunks);
-    }
-
-    // Split oversized depth buckets into consecutive sub-columns/sub-rows strictly within the same zone
-    // (Zone 0 < 0 shifted leftward/upward; Zone 1 >= 0 shifted rightward/downward).
-    const colById = new Map();
-    const colsOrdered = new Map();
-    let maxRows = 1;
-
-    const assignChunk = (finalCol, chunk) => {
-      colsOrdered.set(finalCol, chunk);
-      if (chunk.length > maxRows) maxRows = chunk.length;
-      for (const n of chunk) {
-        colById.set(n.id, finalCol);
+      const solved = solveColumnPositions(targets, itemSize, itemGap, trackSpan);
+      for (let i = 0; i < colNodes.length; i++) {
+        localOffsetByKey.set(colNodes[i].key, solved[i]);
       }
     };
 
-    const z0RawColsDesc = rawSortedCols.filter((c) => c < 0).sort((a, b) => b - a);
-    let nextZ0Col = -1;
-    for (const rawC of z0RawColsDesc) {
-      const chunks = chunksByRawCol.get(rawC) || [];
-      for (let k = chunks.length - 1; k >= 0; k--) {
-        assignChunk(nextZ0Col, chunks[k]);
-        nextZ0Col--;
+    if (sortedCols.length > 0) {
+      placeCol(sortedCols[anchorIdx], 'uniform');
+      for (let ci = anchorIdx + 1; ci < sortedCols.length; ci++) {
+        placeCol(sortedCols[ci], 'parents');
+      }
+      for (let ci = anchorIdx - 1; ci >= 0; ci--) {
+        placeCol(sortedCols[ci], 'children');
+      }
+      for (let ci = 0; ci < sortedCols.length; ci++) {
+        if (colsOrdered.get(sortedCols[ci]).length < maxRows) {
+          placeCol(sortedCols[ci], 'both');
+        }
       }
     }
 
-    const z1RawColsAsc = rawSortedCols.filter((c) => c >= 0);
-    let nextZ1Col = 0;
-    for (const rawC of z1RawColsAsc) {
-      const chunks = chunksByRawCol.get(rawC) || [];
-      for (let k = 0; k < chunks.length; k++) {
-        assignChunk(nextZ1Col, chunks[k]);
-        nextZ1Col++;
-      }
-    }
-
-    const sortedCols = Array.from(colsOrdered.keys()).sort((a, b) => a - b);
-    return { colById, sortedCols, colsOrdered, maxRows };
+    return { colByKey, sortedCols, colsOrdered, maxRows, trackSpan, localOffsetByKey };
   }
 
-  function computeConnectedChain(runGraphsById, selectedRunId, selectedNodeId) {
+  function computeConnectedChain(tracks, selectedRunId, selectedNodeId) {
     if (!selectedRunId || !selectedNodeId) return null;
-    const graph = runGraphsById.get(selectedRunId);
-    if (!graph || !graph.nodeById.has(selectedNodeId)) return null;
-    const chain = new Set([selectedNodeId]);
-    const upQ = [selectedNodeId];
+    const selKey = `${selectedRunId}:${selectedNodeId}`;
+    const trk = Array.isArray(tracks)
+      ? tracks.find((t) => t && t.entryByKey && t.entryByKey.has(selKey))
+      : null;
+    if (!trk) return null;
+    const chain = new Set([selKey]);
+    const upQ = [selKey];
     for (let i = 0; i < upQ.length; i++) {
-      const ps = graph.parentsById.get(upQ[i]) || [];
+      const ps = trk.allParentsByKey.get(upQ[i]) || [];
       for (let j = 0; j < ps.length; j++) {
         if (!chain.has(ps[j])) {
           chain.add(ps[j]);
@@ -837,9 +1613,9 @@
         }
       }
     }
-    const downQ = [selectedNodeId];
+    const downQ = [selKey];
     for (let i = 0; i < downQ.length; i++) {
-      const cs = graph.childrenById.get(downQ[i]) || [];
+      const cs = trk.allChildrenByKey.get(downQ[i]) || [];
       for (let j = 0; j < cs.length; j++) {
         if (!chain.has(cs[j])) {
           chain.add(cs[j]);
@@ -847,7 +1623,237 @@
         }
       }
     }
-    return { runId: selectedRunId, nodeIds: chain };
+    return { trackId: trk.id, keys: chain };
+  }
+
+  function busGroupVisualClass(srcNodes, dstNodes, chainState) {
+    let base = 'queued';
+    let marker = 'arrow-intra';
+    const anyFailed = srcNodes.some((s) => isFlowNodeFailed(s.node)) || dstNodes.some((t) => isFlowNodeFailed(t.node));
+    const anyRunning = srcNodes.some((s) => s.node.status === 'running') || dstNodes.some((t) => t.node.status === 'running');
+    const allDone = srcNodes.every((s) => s.node.status === 'done') && dstNodes.every((t) => t.node.status === 'done');
+    if (anyFailed) {
+      base = 'failed';
+      marker = 'arrow-failed';
+    } else if (anyRunning) {
+      base = 'active';
+      marker = 'arrow-active';
+    } else if (allDone) {
+      base = 'done';
+      marker = 'arrow-done';
+    }
+    if (chainState === 'active') {
+      return { cls: `${base} inferred chain-active`, marker: 'arrow-selected' };
+    }
+    if (chainState === 'dim') {
+      return { cls: `${base} inferred chain-dim`, marker };
+    }
+    return { cls: `${base} inferred`, marker };
+  }
+
+  function routeTrackEdges(tObj, globalObstacles, nowTagObstacle, compact, chain, intraEdges, busEdges) {
+    const laneState = { topOuter: 0, botOuter: 0, leftOuter: 0, rightOuter: 0, corridors: new Map() };
+    const trackNodeKeySet = new Set(tObj.nodes.map((n) => n.key));
+    const baseObstacles = globalObstacles.slice();
+    if (nowTagObstacle) baseObstacles.push(nowTagObstacle);
+
+    // 1. Identify which many-to-many inferred transition groups qualify for a clean bundled bus
+    const bundledPairKeys = new Set();
+    const plannedBuses = [];
+    const groups = Array.isArray(tObj.transitionGroups) ? tObj.transitionGroups : [];
+    for (let gi = 0; gi < groups.length; gi++) {
+      const tg = groups[gi];
+      if (!tg || tg.sources.length <= 1 || tg.targets.length <= 1) continue;
+      const srcNodes = tg.sources.map((k) => tObj.nodesByKey[k]).filter(Boolean);
+      const dstNodes = tg.targets.map((k) => tObj.nodesByKey[k]).filter(Boolean);
+      if (srcNodes.length <= 1 || dstNodes.length <= 1) continue;
+      const endpointSet = new Set(srcNodes.map((n) => n.key).concat(dstNodes.map((n) => n.key)));
+      const busObstacles = baseObstacles.filter((obs) => !obs.key || !endpointSet.has(obs.key));
+      const probe = routeBundledBus(srcNodes, dstNodes, tObj, busObstacles, compact, null);
+      if (!probe) continue;
+      plannedBuses.push({ tg, srcNodes, dstNodes, busObstacles });
+      for (const s of srcNodes) {
+        for (const t of dstNodes) {
+          bundledPairKeys.add(`${s.key}\0${t.key}`);
+        }
+      }
+    }
+
+    // 2. Compute fan-in port offsets per destination across all visual arrivals (buses + non-bundled edges)
+    const arrivalsByDst = new Map();
+    const addArrival = (dstKey, arrivalId, sortCoord, sortCol) => {
+      if (!arrivalsByDst.has(dstKey)) arrivalsByDst.set(dstKey, []);
+      arrivalsByDst.get(dstKey).push({ arrivalId, sortCoord, sortCol });
+    };
+    plannedBuses.forEach((pb, bIdx) => {
+      const meanCoord = pb.srcNodes.reduce((acc, s) => acc + (compact ? s.cx : s.cy), 0) / pb.srcNodes.length;
+      const maxCol = pb.srcNodes.reduce((acc, s) => Math.max(acc, s.col), Number.NEGATIVE_INFINITY);
+      for (const t of pb.dstNodes) {
+        addArrival(t.key, `bus:${bIdx}:${t.key}`, meanCoord, maxCol);
+      }
+    });
+    const nonBundledEdges = [];
+    tObj.edges.forEach((edge, edgeIdx) => {
+      const src = tObj.nodesByKey[edge.fromKey];
+      const dst = tObj.nodesByKey[edge.toKey];
+      if (!src || !dst || src.key === dst.key) return;
+      if (bundledPairKeys.has(`${src.key}\0${dst.key}`)) return;
+      nonBundledEdges.push({ edge, edgeIdx, src, dst });
+      addArrival(dst.key, `edge:${edge.fromKey}:${edge.toKey}`, compact ? src.cx : src.cy, src.col);
+    });
+
+    const offsetByArrivalId = new Map();
+    for (const [, list] of arrivalsByDst.entries()) {
+      const k = list.length;
+      if (k <= 1) {
+        if (k === 1) offsetByArrivalId.set(list[0].arrivalId, 0);
+        continue;
+      }
+      list.sort((a, b) => (a.sortCoord - b.sortCoord) || (a.sortCol - b.sortCol) || a.arrivalId.localeCompare(b.arrivalId));
+      const maxSpread = compact ? Math.min(34, (k - 1) * 9) : Math.min(24, (k - 1) * 7);
+      for (let i = 0; i < k; i++) {
+        const off = roundCoord(-maxSpread + (2 * maxSpread * i) / (k - 1));
+        offsetByArrivalId.set(list[i].arrivalId, off);
+      }
+    }
+
+    let maxEdgeBottom = 0;
+    let maxEdgeRight = 0;
+    const trackPointsExtent = (pts) => {
+      if (!Array.isArray(pts)) return;
+      for (let i = 0; i < pts.length; i++) {
+        if (pts[i].y > maxEdgeBottom) maxEdgeBottom = pts[i].y;
+        if (pts[i].x > maxEdgeRight) maxEdgeRight = pts[i].x;
+      }
+    };
+
+    // 3. Emit bundled buses + their logical intraEdge records
+    plannedBuses.forEach((pb, bIdx) => {
+      const dstOffsets = new Map();
+      for (const t of pb.dstNodes) {
+        dstOffsets.set(t.key, offsetByArrivalId.get(`bus:${bIdx}:${t.key}`) || 0);
+      }
+      const routedBus = routeBundledBus(pb.srcNodes, pb.dstNodes, tObj, pb.busObstacles, compact, dstOffsets);
+      if (!routedBus) {
+        // Fallback if port offsets caused collision: route individually
+        for (const s of pb.srcNodes) {
+          for (const t of pb.dstNodes) {
+            nonBundledEdges.push({
+              edge: { fromKey: s.key, toKey: t.key, from: s.id, to: t.id, edgeKind: 'inferred' },
+              edgeIdx: nonBundledEdges.length,
+              src: s,
+              dst: t
+            });
+          }
+        }
+        return;
+      }
+
+      const anySrcActive = chain ? pb.srcNodes.some((s) => chain.keys.has(s.key)) : false;
+      const anyDstActive = chain ? pb.dstNodes.some((t) => chain.keys.has(t.key)) : false;
+      const trunkChainState = chain ? (anySrcActive && anyDstActive ? 'active' : 'dim') : '';
+      const trunkVis = busGroupVisualClass(pb.srcNodes, pb.dstNodes, trunkChainState);
+
+      for (const col of routedBus.collectors) {
+        const cState = chain ? (chain.keys.has(col.src.key) && anyDstActive ? 'active' : 'dim') : '';
+        const vis = busGroupVisualClass([col.src], pb.dstNodes, cState);
+        busEdges.push({
+          trackId: tObj.id,
+          role: 'collector',
+          d: col.d,
+          points: col.points,
+          cls: vis.cls,
+          marker: ''
+        });
+        trackPointsExtent(col.points);
+      }
+      busEdges.push({
+        trackId: tObj.id,
+        role: 'trunk',
+        d: routedBus.trunk.d,
+        points: routedBus.trunk.points,
+        cls: trunkVis.cls,
+        marker: ''
+      });
+      trackPointsExtent(routedBus.trunk.points);
+      for (const dist of routedBus.distributors) {
+        const dState = chain ? (chain.keys.has(dist.dst.key) && anySrcActive ? 'active' : 'dim') : '';
+        const vis = busGroupVisualClass(pb.srcNodes, [dist.dst], dState);
+        busEdges.push({
+          trackId: tObj.id,
+          role: 'distributor',
+          d: dist.d,
+          points: dist.points,
+          cls: vis.cls,
+          marker: vis.marker
+        });
+        trackPointsExtent(dist.points);
+      }
+
+      // Emit clean logical intraEdge records for every (src, dst) pair
+      for (const col of routedBus.collectors) {
+        for (const dist of routedBus.distributors) {
+          const eChain = chain ? (chain.keys.has(col.src.key) && chain.keys.has(dist.dst.key) ? 'active' : 'dim') : '';
+          const vis = intraEdgeVisualClass(col.src.node, dist.dst.node, eChain, 'inferred');
+          const pairPts = [
+            col.points[0],
+            routedBus.trunk.points[0],
+            routedBus.trunk.points[1],
+            dist.points[dist.points.length - 1]
+          ];
+          intraEdges.push({
+            runId: col.src.runId,
+            fromRunId: col.src.runId,
+            toRunId: dist.dst.runId,
+            trackId: tObj.id,
+            from: col.src.id,
+            to: dist.dst.id,
+            fromKey: col.src.key,
+            toKey: dist.dst.key,
+            edgeKind: 'inferred',
+            bundled: true,
+            kind: 'bus',
+            d: `${col.d} ${routedBus.trunk.tailL} ${dist.tailC}`,
+            points: pairPts,
+            cls: vis.cls,
+            marker: vis.marker
+          });
+        }
+      }
+    });
+
+    // 4. Route all individual (explicit + non-bundled inferred) edges
+    for (let i = 0; i < nonBundledEdges.length; i++) {
+      const { edge, edgeIdx, src, dst } = nonBundledEdges[i];
+      if (!trackNodeKeySet.has(src.key) || !trackNodeKeySet.has(dst.key)) continue;
+      const obstacles = baseObstacles.filter((obs) => !obs.key || (obs.key !== src.key && obs.key !== dst.key));
+      const targetOffset = offsetByArrivalId.get(`edge:${edge.fromKey}:${edge.toKey}`) || 0;
+      const routed = routeIntraFlowEdge(src, dst, tObj, obstacles, edgeIdx, compact, { targetOffset, laneState });
+      const edgeChainState = chain
+        ? (chain.keys.has(src.key) && chain.keys.has(dst.key) ? 'active' : 'dim')
+        : '';
+      const vis = intraEdgeVisualClass(src.node, dst.node, edgeChainState, edge.edgeKind);
+      trackPointsExtent(routed.points);
+      intraEdges.push({
+        runId: src.runId,
+        fromRunId: src.runId,
+        toRunId: dst.runId,
+        trackId: tObj.id,
+        from: src.id,
+        to: dst.id,
+        fromKey: src.key,
+        toKey: dst.key,
+        edgeKind: edge.edgeKind || 'explicit',
+        bundled: false,
+        kind: routed.kind,
+        d: routed.d,
+        points: routed.points,
+        cls: vis.cls,
+        marker: vis.marker
+      });
+    }
+
+    return { maxEdgeBottom, maxEdgeRight };
   }
 
   function computeUnifiedFlowLayout(flows, opts) {
@@ -858,25 +1864,12 @@
     const statusFilter = String(options.statusFilter || state.flowStatusFilter || 'all').toLowerCase();
     const selectedRunId = options.selectedRunId || null;
     const selectedNodeId = options.selectedNodeId || null;
-    const list = Array.isArray(flows) ? flows.filter((f) => f && f.id) : [];
 
-    const runGraphsById = new Map();
-    const allTracks = [];
-    for (const run of list) {
-      const graph = analyzeRunGraph(run);
-      runGraphsById.set(run.id, graph);
-      const runTracks = decomposeRunTracks(run, graph);
-      for (const trk of runTracks) {
-        allTracks.push(trk);
-      }
-    }
-
+    const allTracks = buildWorkflowTracks(flows);
     allTracks.sort((a, b) => {
       if (a.hasZone1 !== b.hasZone1) return a.hasZone1 ? -1 : 1;
       if (a.sortTs !== b.sortTs) return b.sortTs - a.sortTs;
-      const rc = String(a.runId).localeCompare(String(b.runId));
-      if (rc !== 0) return rc;
-      return a.compIdx - b.compIdx;
+      return String(a.id).localeCompare(String(b.id));
     });
 
     const totalTrackCount = allTracks.length;
@@ -896,6 +1889,7 @@
         nodes: [],
         nodesByKey: {},
         intraEdges: [],
+        busEdges: [],
         interEdges: [],
         nowAnchor: null,
         totalTrackCount,
@@ -908,6 +1902,8 @@
     const colGap = compact ? COL_GAP_COMPACT : COL_GAP;
     const rowGap = compact ? ROW_GAP_COMPACT : ROW_GAP;
     const trackGap = compact ? TRACK_GAP_COMPACT : TRACK_GAP;
+    const headerH = compact ? TRACK_HEADER_H_COMPACT : TRACK_HEADER_H;
+    const headerGap = compact ? TRACK_HEADER_GAP_COMPACT : TRACK_HEADER_GAP;
     const nowClearance = compact ? NOW_CLEARANCE_COMPACT : NOW_CLEARANCE_DESKTOP;
     const boardPadX = compact ? BOARD_PAD_X_COMPACT : BOARD_PAD_X;
     const boardPadY = compact ? BOARD_PAD_Y_COMPACT : BOARD_PAD_Y;
@@ -969,31 +1965,35 @@
       for (const tl of trackLayouts) {
         const trk = tl.track;
         const grid = tl.grid;
-        const trackH = grid.maxRows * nodeH + Math.max(0, grid.maxRows - 1) * rowGap;
+        const headerY = accY;
+        const nodesTop = roundCoord(headerY + headerH + headerGap);
+        const nodesSpanH = grid.trackSpan;
+        const nodesBottom = roundCoord(nodesTop + nodesSpanH);
         const trackPlaced = [];
+        const trackNodesByKey = Object.create(null);
         const trackNodesById = Object.create(null);
         let minX = Number.POSITIVE_INFINITY;
         let maxR = Number.NEGATIVE_INFINITY;
 
         for (const c of grid.sortedCols) {
-          const colNodes = grid.colsOrdered.get(c) || [];
-          const colH = colNodes.length * nodeH + Math.max(0, colNodes.length - 1) * rowGap;
-          const offsetY = (trackH - colH) / 2;
+          const colEntries = grid.colsOrdered.get(c) || [];
           const x = colToX(c);
-          colNodes.forEach((node, rIdx) => {
-            const y = roundCoord(accY + offsetY + rIdx * (nodeH + rowGap));
+          colEntries.forEach((entry, rIdx) => {
+            const localY = grid.localOffsetByKey.get(entry.key) || 0;
+            const y = roundCoord(nodesTop + localY);
             const right = roundCoord(x + nodeW);
             const bottom = roundCoord(y + nodeH);
             if (x < minX) minX = x;
             if (right > maxR) maxR = right;
             const placed = {
-              runId: trk.runId,
+              key: entry.key,
+              runId: entry.runId,
               trackId: trk.id,
-              id: node.id,
-              node,
-              zone: trk.graph.zoneById.get(node.id),
+              id: entry.id,
+              node: entry.node,
+              zone: trk.zoneByKey.get(entry.key),
               col: c,
-              isBlocked: Boolean(trk.graph.blockedById.get(node.id)),
+              isBlocked: Boolean(trk.blockedByKey.get(entry.key)),
               chainState: '',
               x,
               y,
@@ -1008,44 +2008,74 @@
               rowIdx: rIdx,
               colInRow: 0
             };
-            nodesByKey[`${trk.runId}:${node.id}`] = placed;
+            nodesByKey[entry.key] = placed;
             trackPlaced.push(placed);
-            trackNodesById[node.id] = placed;
+            trackNodesByKey[entry.key] = placed;
+            if (!trackNodesById[entry.id]) trackNodesById[entry.id] = placed;
             allPlacedNodes.push(placed);
           });
         }
 
         if (!Number.isFinite(minX)) minX = boardPadX;
         if (!Number.isFinite(maxR)) maxR = minX + nodeW;
+        const spanW = roundCoord(maxR - minX);
+        const headerMaxW = Math.max(spanW, 280);
+        const headerBox = {
+          x: minX,
+          y: headerY,
+          right: roundCoord(minX + headerMaxW),
+          bottom: roundCoord(headerY + headerH)
+        };
+        const bandX = roundCoord(Math.max(4, minX - 14));
+        const bandY = roundCoord(Math.max(4, headerY - 8));
+        const bandW = roundCoord(spanW + 28);
+        const bandH = roundCoord((nodesBottom - headerY) + 18);
+
         tracks.push({
           id: trk.id,
+          originSessionId: trk.originSessionId,
+          title: trk.title,
+          projectId: trk.projectId,
+          runs: trk.runs,
           runId: trk.runId,
           run: trk.run,
-          compIdx: trk.compIdx,
+          doneCount: trk.doneCount,
+          totalCount: trk.totalCount,
           nodes: trackPlaced,
+          nodesByKey: trackNodesByKey,
           nodesById: trackNodesById,
           edges: trk.edges,
+          transitionGroups: trk.transitionGroups,
           hasZone0: trk.hasZone0,
           hasZone1: trk.hasZone1,
           hasActive: trk.hasActive,
           hasFailed: trk.hasFailed,
           sortTs: trk.sortTs,
           x: minX,
-          y: accY,
-          w: roundCoord(maxR - minX),
-          h: trackH,
+          y: headerY,
+          w: spanW,
+          h: roundCoord(nodesBottom - headerY),
           right: maxR,
-          bottom: roundCoord(accY + trackH),
+          bottom: nodesBottom,
           cx: roundCoord((minX + maxR) / 2),
-          cy: roundCoord(accY + trackH / 2),
+          cy: roundCoord((nodesTop + nodesBottom) / 2),
           contentLeft: minX,
           contentRight: maxR,
-          contentTop: accY,
-          contentBottom: roundCoord(accY + trackH),
+          contentTop: nodesTop,
+          contentBottom: nodesBottom,
+          headerX: minX,
+          headerY,
+          headerH,
+          headerMaxW,
+          headerBox,
+          bandX,
+          bandY,
+          bandW,
+          bandH,
           colGap,
           rowGap
         });
-        accY = roundCoord(accY + trackH + trackGap);
+        accY = roundCoord(nodesBottom + trackGap);
       }
 
       const contentW = Math.max(nodeW, contentRight - boardPadX);
@@ -1070,6 +2100,10 @@
             tObj.cy = roundCoord(tObj.cy + opticalShift);
             tObj.contentTop = roundCoord(tObj.contentTop + opticalShift);
             tObj.contentBottom = roundCoord(tObj.contentBottom + opticalShift);
+            tObj.headerY = roundCoord(tObj.headerY + opticalShift);
+            tObj.headerBox.y = roundCoord(tObj.headerBox.y + opticalShift);
+            tObj.headerBox.bottom = roundCoord(tObj.headerBox.bottom + opticalShift);
+            tObj.bandY = roundCoord(tObj.bandY + opticalShift);
           }
         }
       }
@@ -1090,60 +2124,64 @@
         focusY
       } : null;
     } else {
-      // Mobile (compact): vertical Top -> Bottom, horizontal NOW line, tracks laid out along X
+      // Mobile (compact): vertical Bottom -> Top, horizontal NOW line, tracks laid out along X
+      const topBaseY = roundCoord(boardPadY + headerH + headerGap);
       const rowStep = nodeH + rowGap;
+      let z1TopY = topBaseY;
+      let z0TopY = topBaseY;
       let nowY;
-      const z0BaseY = boardPadY;
-      let z1BaseY = boardPadY;
       let contentBottom;
 
       if (hasAnyZ0 && hasAnyZ1) {
-        const z0Bottom = z0BaseY + (-1 - minZ0Col) * rowStep + nodeH;
-        nowY = roundCoord(z0Bottom + nowClearance);
-        z1BaseY = roundCoord(nowY + nowClearance);
-        contentBottom = roundCoord(z1BaseY + maxZ1Col * rowStep + nodeH);
+        z1TopY = topBaseY;
+        const z1Bottom = z1TopY + maxZ1Col * rowStep + nodeH;
+        nowY = roundCoord(z1Bottom + nowClearance);
+        z0TopY = roundCoord(nowY + nowClearance);
+        contentBottom = roundCoord(z0TopY + (-1 - minZ0Col) * rowStep + nodeH);
       } else if (hasAnyZ0) {
-        const maxNodeBottom = z0BaseY + (-1 - minZ0Col) * rowStep + nodeH;
-        nowY = roundCoord(maxNodeBottom + nowClearance);
-        contentBottom = roundCoord(nowY + nowClearance);
+        nowY = roundCoord(topBaseY + nowClearance);
+        z0TopY = roundCoord(nowY + nowClearance);
+        contentBottom = roundCoord(z0TopY + (-1 - minZ0Col) * rowStep + nodeH);
       } else {
-        nowY = roundCoord(boardPadY + nowClearance);
-        z1BaseY = roundCoord(nowY + nowClearance);
-        contentBottom = roundCoord(z1BaseY + maxZ1Col * rowStep + nodeH);
+        z1TopY = topBaseY;
+        const z1Bottom = z1TopY + maxZ1Col * rowStep + nodeH;
+        nowY = roundCoord(z1Bottom + nowClearance);
+        contentBottom = roundCoord(nowY + nowClearance);
       }
-      const colToY = (c) => (c < 0
-        ? roundCoord(z0BaseY + (c - minZ0Col) * rowStep)
-        : roundCoord(z1BaseY + c * rowStep));
+      const colToY = (c) => (c >= 0
+        ? roundCoord(z1TopY + (maxZ1Col - c) * rowStep)
+        : roundCoord(z0TopY + (-1 - c) * rowStep));
 
       let accX = boardPadX;
       for (const tl of trackLayouts) {
         const trk = tl.track;
         const grid = tl.grid;
-        const trackW = grid.maxRows * nodeW + Math.max(0, grid.maxRows - 1) * colGap;
+        const trackW = grid.trackSpan;
         const trackPlaced = [];
+        const trackNodesByKey = Object.create(null);
         const trackNodesById = Object.create(null);
         let minY = Number.POSITIVE_INFINITY;
         let maxB = Number.NEGATIVE_INFINITY;
 
         for (const c of grid.sortedCols) {
-          const rowNodes = grid.colsOrdered.get(c) || [];
-          const rowW = rowNodes.length * nodeW + Math.max(0, rowNodes.length - 1) * colGap;
-          const offsetX = (trackW - rowW) / 2;
+          const rowEntries = grid.colsOrdered.get(c) || [];
           const y = colToY(c);
-          rowNodes.forEach((node, cIdx) => {
-            const x = roundCoord(accX + offsetX + cIdx * (nodeW + colGap));
+          rowEntries.forEach((entry, cIdx) => {
+            const localX = grid.localOffsetByKey.get(entry.key) || 0;
+            const x = roundCoord(accX + localX);
             const right = roundCoord(x + nodeW);
             const bottom = roundCoord(y + nodeH);
             if (y < minY) minY = y;
             if (bottom > maxB) maxB = bottom;
             const placed = {
-              runId: trk.runId,
+              key: entry.key,
+              runId: entry.runId,
               trackId: trk.id,
-              id: node.id,
-              node,
-              zone: trk.graph.zoneById.get(node.id),
+              id: entry.id,
+              node: entry.node,
+              zone: trk.zoneByKey.get(entry.key),
               col: c,
-              isBlocked: Boolean(trk.graph.blockedById.get(node.id)),
+              isBlocked: Boolean(trk.blockedByKey.get(entry.key)),
               chainState: '',
               x,
               y,
@@ -1158,23 +2196,44 @@
               rowIdx: c,
               colInRow: cIdx
             };
-            nodesByKey[`${trk.runId}:${node.id}`] = placed;
+            nodesByKey[entry.key] = placed;
             trackPlaced.push(placed);
-            trackNodesById[node.id] = placed;
+            trackNodesByKey[entry.key] = placed;
+            if (!trackNodesById[entry.id]) trackNodesById[entry.id] = placed;
             allPlacedNodes.push(placed);
           });
         }
 
-        if (!Number.isFinite(minY)) minY = boardPadY;
+        if (!Number.isFinite(minY)) minY = topBaseY;
         if (!Number.isFinite(maxB)) maxB = minY + nodeH;
+        const headerX = accX;
+        const headerY = boardPadY;
+        const headerBox = {
+          x: headerX,
+          y: headerY,
+          right: roundCoord(headerX + trackW),
+          bottom: roundCoord(headerY + headerH)
+        };
+        const bandX = roundCoord(Math.max(4, accX - 8));
+        const bandY = roundCoord(Math.max(4, headerY - 6));
+        const bandW = roundCoord(trackW + 16);
+        const bandH = roundCoord(Math.max(maxB, topBaseY + nodeH) - bandY + 10);
+
         tracks.push({
           id: trk.id,
+          originSessionId: trk.originSessionId,
+          title: trk.title,
+          projectId: trk.projectId,
+          runs: trk.runs,
           runId: trk.runId,
           run: trk.run,
-          compIdx: trk.compIdx,
+          doneCount: trk.doneCount,
+          totalCount: trk.totalCount,
           nodes: trackPlaced,
+          nodesByKey: trackNodesByKey,
           nodesById: trackNodesById,
           edges: trk.edges,
+          transitionGroups: trk.transitionGroups,
           hasZone0: trk.hasZone0,
           hasZone1: trk.hasZone1,
           hasActive: trk.hasActive,
@@ -1192,6 +2251,15 @@
           contentRight: roundCoord(accX + trackW),
           contentTop: minY,
           contentBottom: maxB,
+          headerX,
+          headerY,
+          headerH,
+          headerMaxW: trackW,
+          headerBox,
+          bandX,
+          bandY,
+          bandW,
+          bandH,
           colGap,
           rowGap
         });
@@ -1202,7 +2270,7 @@
       const contentH = Math.max(nodeH, contentBottom - boardPadY);
       boardW = Math.max(Math.round(contentW + boardPadX * 2), Math.round(viewportWidth || 320));
       boardH = Math.max(Math.round(contentH + boardPadY * 2), Math.round(viewportHeight || 240));
-      if (hasAnyZ0 && !hasAnyZ1) {
+      if (!hasAnyZ0 && hasAnyZ1) {
         boardH = Math.max(boardH, Math.round(nowY + nowClearance + boardPadY));
       }
 
@@ -1223,7 +2291,7 @@
       } : null;
     }
 
-    // Connected-chain highlight when a visible node is selected
+    // Connected-chain highlight across the full workflow (explicit + inferred edges)
     let effectiveSelRunId = selectedRunId;
     if (!effectiveSelRunId && selectedNodeId) {
       const hit = allPlacedNodes.find((pn) => pn.id === selectedNodeId);
@@ -1235,51 +2303,38 @@
       nodesByKey[`${effectiveSelRunId}:${selectedNodeId}`]
     );
     const chain = hasVisibleSelection
-      ? computeConnectedChain(runGraphsById, effectiveSelRunId, selectedNodeId)
+      ? computeConnectedChain(visibleRawTracks, effectiveSelRunId, selectedNodeId)
       : null;
 
     if (chain) {
       for (const pn of allPlacedNodes) {
-        pn.chainState = (pn.runId === chain.runId && chain.nodeIds.has(pn.id)) ? 'active' : 'dim';
+        pn.chainState = chain.keys.has(pn.key) ? 'active' : 'dim';
       }
     }
 
-    // Compute .now-tag badge obstacle box so cross-NOW skip-edge gutters never collide with it.
     const nowTagObstacle = nowAnchor
       ? (nowAnchor.orientation === 'horizontal'
         ? { x: 2, y: roundCoord(nowAnchor.y - 15), right: 60, bottom: roundCoord(nowAnchor.y + 15) }
         : { x: roundCoord(nowAnchor.x - 28), y: 2, right: roundCoord(nowAnchor.x + 28), bottom: 34 })
       : null;
 
-    // Per-track bounded edge routing (post-shift coordinates)
+    const globalObstacles = allPlacedNodes.concat(tracks.map((t) => t.headerBox).filter(Boolean));
     const intraEdges = [];
+    const busEdges = [];
+    let maxEdgeBottom = 0;
+    let maxEdgeRight = 0;
     for (const tObj of tracks) {
-      tObj.edges.forEach((edge, edgeIdx) => {
-        const src = tObj.nodesById[edge.from];
-        const dst = tObj.nodesById[edge.to];
-        if (!src || !dst || src.id === dst.id) return;
-        const obstacles = tObj.nodes.filter((other) => other.id !== src.id && other.id !== dst.id);
-        if (nowTagObstacle) obstacles.push(nowTagObstacle);
-        const routed = routeIntraFlowEdge(src, dst, tObj, obstacles, edgeIdx, compact);
-        let edgeChainState = '';
-        if (chain) {
-          edgeChainState = (tObj.runId === chain.runId && chain.nodeIds.has(edge.from) && chain.nodeIds.has(edge.to))
-            ? 'active'
-            : 'dim';
-        }
-        const vis = intraEdgeVisualClass(src.node, dst.node, edgeChainState);
-        intraEdges.push({
-          runId: tObj.runId,
-          trackId: tObj.id,
-          from: edge.from,
-          to: edge.to,
-          kind: routed.kind,
-          d: routed.d,
-          points: routed.points,
-          cls: vis.cls,
-          marker: vis.marker
-        });
-      });
+      const ext = routeTrackEdges(tObj, globalObstacles, nowTagObstacle, compact, chain, intraEdges, busEdges);
+      if (ext.maxEdgeBottom > maxEdgeBottom) maxEdgeBottom = ext.maxEdgeBottom;
+      if (ext.maxEdgeRight > maxEdgeRight) maxEdgeRight = ext.maxEdgeRight;
+    }
+    if (maxEdgeBottom + 16 > boardH) {
+      boardH = Math.ceil(maxEdgeBottom + 16);
+      if (nowAnchor && nowAnchor.orientation === 'vertical') nowAnchor.h = boardH;
+    }
+    if (maxEdgeRight + 16 > boardW) {
+      boardW = Math.ceil(maxEdgeRight + 16);
+      if (nowAnchor && nowAnchor.orientation === 'horizontal') nowAnchor.w = boardW;
     }
 
     return {
@@ -1290,6 +2345,7 @@
       nodes: allPlacedNodes,
       nodesByKey,
       intraEdges,
+      busEdges,
       interEdges: [],
       nowAnchor,
       totalTrackCount,
@@ -1351,7 +2407,7 @@
       : '';
     return `<button type="button" class="dag-node ${flowNodeClass(n, isBlocked)}${compactCls}${focusedCls}${chainCls}${sel}"${posStyle} data-action="inspect-node" data-run-id="${esc(runId || '')}" data-node-id="${esc(n.id)}" data-ctx="flow-node">
       <div class="node-top"><span class="node-top-left">${monogramHTML(mono, tone)}<span class="node-kind-tag kind-${esc(kind)}">${esc(kind)}</span></span><span class="node-top-right">${orderBadge}<span class="${st.cls}">${esc(st.text)}</span></span></div>
-      <div class="node-title">${esc(n.title || n.id)}</div>
+      <div class="node-title" title="${esc(n.title || n.id)}">${esc(n.title || n.id)}</div>
       <div class="node-sub">${modelBadgeHTML}${modelBadgeHTML && sub ? ' · ' : ''}${esc(sub)}</div>
     </button>`;
   }
@@ -2195,17 +3251,37 @@
     updateNowButtonState();
   }
 
-  function flowStatusDotClass(status) {
-    if (status === 'running') return 'purple pulse';
-    if (status === 'failed') return 'red';
-    if (status === 'done' || status === 'completed') return 'green';
-    return 'muted';
+  function buildFlowTrackBandHTML(tObj, compact) {
+    if (!tObj || (tObj.nodes.length <= 1 && !tObj.title)) return '';
+    const compactCls = compact ? ' compact' : '';
+    return `<div class="flow-track-band${compactCls}" style="left:${tObj.bandX}px;top:${tObj.bandY}px;width:${tObj.bandW}px;height:${tObj.bandH}px;" data-track-id="${esc(tObj.id)}" aria-hidden="true"></div>`;
+  }
+
+  function buildFlowTrackHeaderHTML(tObj, compact) {
+    if (!tObj) return '';
+    const proj = tObj.projectId ? projectByID(tObj.projectId) : null;
+    const mono = proj ? proj.monogram : 'GN';
+    const tone = proj ? safeTone(proj.accent_token) : 'neutral';
+    const compactCls = compact ? ' compact' : '';
+    const runsBadge = tObj.runs && tObj.runs.length > 1
+      ? `<span class="flow-track-meta flow-track-runs-badge tabular">${esc(tr('flow.track_runs_badge', '{count} runs', '{count} フロー', { count: tObj.runs.length }))}</span>`
+      : '';
+    const originLabel = tr('flow.origin_chat', 'Origin Chat', '元のチャット');
+    const originBtn = tObj.originSessionId
+      ? `<button type="button" class="btn ghost sm flow-track-origin-btn" data-action="flow-open-session" data-sid="${esc(tObj.originSessionId)}" title="${esc(originLabel)}" aria-label="${esc(originLabel)}">${ico('chat', 12)}<span>${esc(originLabel)}</span></button>`
+      : '';
+    return `<div class="flow-track-header${compactCls}" style="left:${tObj.headerX}px;top:${tObj.headerY}px;max-width:${tObj.headerMaxW}px;" data-track-id="${esc(tObj.id)}">
+      ${monogramHTML(mono, tone)}
+      <span class="flow-track-title" title="${esc(tObj.title)}">${esc(tObj.title)}</span>
+      <span class="flow-track-meta tabular">${esc(tr('flow.track_progress', '{done}/{total} done', '{done}/{total} 完了', { done: tObj.doneCount, total: tObj.totalCount }))}</span>
+      ${runsBadge}
+      ${originBtn}
+    </div>`;
   }
 
   function renderFlowView(opts) {
     state.flowCanvasHydrated = true;
     state.flowCanvasDirty = false;
-    const runLabel = el('flow-run-label');
     const meta = el('flow-run-meta');
     const canvas = el('dag-canvas');
 
@@ -2223,25 +3299,6 @@
       totalNodes += ns.length;
       for (const n of ns) {
         if (n && n.status === 'done') doneNodes++;
-      }
-    }
-
-    if (runLabel) {
-      if (flows.length === 0) {
-        runLabel.innerHTML = `<span>${esc(tr('flow.no_runs', 'No flow runs'))}</span>`;
-      } else {
-        const focusedIdx = state.focusedRunId
-          ? flows.findIndex((f) => f.id === state.focusedRunId)
-          : -1;
-        if (focusedIdx >= 0) {
-          const focused = flows[focusedIdx];
-          runLabel.innerHTML = `<i class="sdot ${flowStatusDotClass(focused.status)}"></i><span>All flows (${flows.length}) · #${focusedIdx + 1} ${esc(focused.title)}</span>`;
-        } else {
-          const anyRunning = flows.some((f) => f.status === 'running');
-          const anyFailed = flows.some((f) => f.status === 'failed');
-          const dotCls = anyRunning ? 'purple pulse' : (anyFailed ? 'red' : 'green');
-          runLabel.innerHTML = `<i class="sdot ${dotCls}"></i><span>All flows (${flows.length})</span>`;
-        }
       }
     }
 
@@ -2281,23 +3338,46 @@
         lastBoardSize = { w: layout.boardW, h: layout.boardH };
 
         if (meta) {
-          meta.textContent = layout.visibleTrackCount < layout.totalTrackCount
-            ? `${layout.visibleTrackCount}/${layout.totalTrackCount} tracks · ${doneNodes}/${totalNodes} nodes done`
-            : `${flows.length} run${flows.length === 1 ? '' : 's'} · ${doneNodes}/${totalNodes} nodes done`;
+          if (layout.visibleTrackCount < layout.totalTrackCount) {
+            let visibleDone = 0;
+            let visibleTotal = 0;
+            for (const tObj of (layout.tracks || [])) {
+              visibleDone += Number(tObj.doneCount) || 0;
+              visibleTotal += Number(tObj.totalCount) || 0;
+            }
+            meta.textContent = tr('flow.meta_filtered', '{visible}/{total} workflows · {done}/{nodes} done', '{visible}/{total} ワークフロー · {done}/{nodes} 完了', {
+              visible: layout.visibleTrackCount,
+              total: layout.totalTrackCount,
+              done: visibleDone,
+              nodes: visibleTotal
+            });
+          } else {
+            meta.textContent = tr('flow.meta_summary', '{workflows} workflow{ws} · {done}/{total} done', '{workflows} ワークフロー · {done}/{total} 完了', {
+              workflows: layout.totalTrackCount,
+              ws: layout.totalTrackCount === 1 ? '' : 's',
+              done: doneNodes,
+              total: totalNodes
+            });
+          }
         }
 
         if (layout.nodes.length === 0) {
           activeSmoothFlowScroll = null;
           const emptyMsg = layout.totalTrackCount > 0 && activeFilter !== 'all'
-            ? tr('flow.empty_filtered', 'No {filter} tracks to display.', '該当するトラック ({filter}) がありません。', { filter: activeFilter })
+            ? tr('flow.empty_filtered', 'No {filter} workflows to display.', '該当するワークフロー ({filter}) がありません。', { filter: activeFilter })
             : tr('flow.empty_nodes', 'Flow runs have no nodes yet.', 'フロー実行にノードがまだありません。');
           const resetBtn = layout.totalTrackCount > 0 && activeFilter !== 'all'
             ? ` <button type="button" class="btn ghost sm" data-action="flow-set-filter" data-filter="all">${esc(tr('flow.filter_all', 'All'))}</button>`
             : '';
           canvas.innerHTML = `<div class="flow-empty-state">${esc(emptyMsg)}${resetBtn}</div><div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
         } else {
-          const intraSVG = layout.intraEdges.map((e) =>
-            `<path class="flow-edge-intra ${esc(e.cls)}" d="${e.d}" marker-end="url(#${esc(e.marker)})" data-run-id="${esc(e.runId)}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" />`
+          const intraSVG = layout.intraEdges
+            .filter((e) => !e.bundled)
+            .map((e) =>
+              `<path class="flow-edge-intra ${esc(e.cls)}" d="${e.d}" marker-end="url(#${esc(e.marker)})" data-run-id="${esc(e.runId)}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" data-edge-kind="${esc(e.edgeKind || 'explicit')}" />`
+            ).join('');
+          const busSVG = (layout.busEdges || []).map((b) =>
+            `<path class="flow-edge-bus ${esc(b.cls)}" d="${b.d}"${b.marker ? ` marker-end="url(#${esc(b.marker)})"` : ''} data-track-id="${esc(b.trackId)}" data-bus-role="${esc(b.role)}" />`
           ).join('');
 
           const svgHTML = `<svg class="flow-svg-layer" width="${layout.boardW}" height="${layout.boardH}" viewBox="0 0 ${layout.boardW} ${layout.boardH}" aria-hidden="true">
@@ -2309,8 +3389,11 @@
               <marker id="arrow-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-aqua)" /></marker>
             </defs>
             ${intraSVG}
+            ${busSVG}
           </svg>`;
 
+          const bandsHTML = layout.tracks.map((tObj) => buildFlowTrackBandHTML(tObj, compact)).join('');
+          const headersHTML = layout.tracks.map((tObj) => buildFlowTrackHeaderHTML(tObj, compact)).join('');
           const nodesHTML = layout.nodes.map((pn) =>
             buildFlowNodeHTML(pn.node, pn.runId, pn, compact)
           ).join('');
@@ -2325,7 +3408,9 @@
           }
 
           canvas.innerHTML = `<div class="flow-board" style="width:${layout.boardW}px;height:${layout.boardH}px;">
+            ${bandsHTML}
             ${svgHTML}
+            ${headersHTML}
             ${nodesHTML}
             ${nowHTML}
           </div>`;
@@ -2388,8 +3473,14 @@
         }
       }
     } else if (meta) {
-      meta.textContent = flows.length > 0
-        ? `${flows.length} run${flows.length === 1 ? '' : 's'} · ${doneNodes}/${totalNodes} nodes done`
+      const wfCount = flows.length > 0 ? buildWorkflowTracks(flows).length : 0;
+      meta.textContent = wfCount > 0
+        ? tr('flow.meta_summary', '{workflows} workflow{ws} · {done}/{total} done', '{workflows} ワークフロー · {done}/{total} 完了', {
+          workflows: wfCount,
+          ws: wfCount === 1 ? '' : 's',
+          done: doneNodes,
+          total: totalNodes
+        })
         : '';
     }
 
@@ -6181,6 +7272,7 @@
     'close-inspector': () => {
       state.selectedNodeId = null;
       state.selectedRunId = null;
+      state.focusedRunId = null;
       state.flowInspectorDetail = null;
       state.flowInspectorLoading = false;
       state.flowInspectorReqSeq = (state.flowInspectorReqSeq || 0) + 1;

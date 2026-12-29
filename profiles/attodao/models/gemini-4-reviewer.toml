@@ -7,7 +7,8 @@ match_patterns = ["gemini-pro-orchestrator-neon*"]
 static_prefix_addendum = """
 Verify referenced file paths outside code fences before reporting completion.
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
-Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese.
+Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave.
+Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese. User-facing Flow/Swarm run titles and Flow node titles MUST also be concise Japanese alongside that final response (keep node ids, prompt_spec text, reasoning, logs, and commits in English).
 Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
 """
 dynamic_tail_reanchor = """
@@ -52,7 +53,8 @@ match_patterns = ["gemini-pro-orchestrator"]
 static_prefix_addendum = """
 Verify referenced file paths outside code fences before reporting completion.
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
-Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese.
+Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave.
+Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese. User-facing Flow/Swarm run titles and Flow node titles MUST also be concise Japanese alongside that final response (keep node ids, prompt_spec text, reasoning, logs, and commits in English).
 Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
 """
 dynamic_tail_reanchor = """

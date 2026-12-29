@@ -400,9 +400,10 @@ for (const k of htmlKeys) {
 		`id="popover-host"`,
 		`id="project-filter-btn"`,
 		`id="toggle-flow-sessions-btn"`,
-		`id="flow-run-btn"`,
 		`id="flow-filter-group"`,
+		`id="flow-run-meta"`,
 		`id="flow-toolbar-run-actions"`,
+		`id="new-flow-btn"`,
 		`id="flow-body"`,
 		`id="flow-quick-bar"`,
 		`id="flow-quick-proj-btn"`,
@@ -432,6 +433,11 @@ for (const k of htmlKeys) {
 	} {
 		if !strings.Contains(indexHTML, reqID) {
 			t.Fatalf("index.html missing required v8 element %s", reqID)
+		}
+	}
+	for _, removedID := range []string{`id="flow-run-btn"`, `id="flow-run-label"`} {
+		if strings.Contains(indexHTML, removedID) {
+			t.Fatalf("index.html must not contain removed top-left flow selector %s", removedID)
 		}
 	}
 	liveIdx := strings.Index(indexHTML, `id="live-turn-node"`)
@@ -1390,16 +1396,16 @@ async function flush(ticks = 12) {
   await flush(10);
   assert(calls.some(c => c.kind === 'fetch' && c.url === '/api/v1/flows?include_graph=true'), 'switchView(flow) refreshes full flow list with include_graph=true');
   assert(getEl('node-inspector').hidden === true, 'node inspector collapsed by default');
-  clickAction({ action: 'open-flow-run-menu' });
-  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('All flows (3)') && getEl('popover-host').innerHTML.includes('Cancelled Run'), 'flow run dropdown lists All flows (3) and Cancelled Run');
+  assert.strictEqual(typeof ctx.window.AceLab.openFlowRunDropdown, 'undefined', 'top-left openFlowRunDropdown removed from AceLab');
 
-  // Focus f-2 via select-flow-run -> adds .focused-run to f-2 nodes WITHOUT hiding sibling flows f-1 and f-3.
-  clickAction({ action: 'select-flow-run', fid: 'f-2' });
+  // Focus f-2 via open-flow from chat -> switches to flow view, consumes pendingOpenFlowRunId, and adds .focused-run to f-2 nodes WITHOUT hiding sibling flows f-1 and f-3.
+  clickView('chat');
+  clickAction({ action: 'open-flow', runId: 'f-2' });
   await flush(10);
   const dagHTML = getEl('dag-canvas').innerHTML;
   assert(!dagHTML.includes('flow-cluster'), 'focusing a run still renders zero .flow-cluster elements');
   assert(!dagHTML.includes('flow-edge-inter'), 'focusing a run still renders zero inter-flow edges');
-  assert(/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-2"/.test(dagHTML), 'select-flow-run adds .focused-run to f-2 nodes');
+  assert(/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-2"/.test(dagHTML), 'open-flow adds .focused-run to f-2 nodes');
   assert(!/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-1"/.test(dagHTML) && !/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-3"/.test(dagHTML), 'sibling flows do not receive .focused-run');
   assert(dagHTML.includes('data-run-id="f-1"') && dagHTML.includes('data-run-id="f-2"') && dagHTML.includes('data-run-id="f-3"'), 'focusing f-2 keeps sibling flows f-1 and f-3 visible');
   assert(dagHTML.includes('dag-node failed') && dagHTML.includes('INFRA ERROR'), 'infra_error node styled as failed with INFRA ERROR label');
@@ -1473,7 +1479,7 @@ async function flush(ticks = 12) {
     assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2bBox), 'desktop skip-edge b1->b3 must route outside intermediate node b2b');
   }
 
-  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Mobile (compact: true, strict T -> B)
+  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Mobile (compact: true, strict Bottom -> Top)
   const mobLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: true, viewportWidth: 412 });
   assert.strictEqual(mobLayout.clusters.length, 0, 'redesigned mobile flat DAG produces 0 clusters');
   assert.strictEqual(mobLayout.interEdges.length, 0, 'redesigned mobile flat DAG produces 0 interEdges');
@@ -1492,38 +1498,38 @@ async function flush(ticks = 12) {
       assert(!boxesOverlap(mobLayout.nodes[i], mobLayout.nodes[j]), 'zero overlapping mobile node boxes');
     }
   }
-  // Mobile: EVERY intra-flow edge is strictly Top -> Bottom and never crosses Zone 1 -> Zone 0
+  // Mobile: EVERY intra-flow edge is strictly Bottom -> Top and never crosses Zone 1 -> Zone 0
   for (const e of mobLayout.intraEdges) {
     const src = mobLayout.nodesByKey[e.runId + ':' + e.from];
     const dst = mobLayout.nodesByKey[e.runId + ':' + e.to];
-    assert(src.y < dst.y && src.bottom < dst.y, 'mobile intra-flow edge ' + e.from + '->' + e.to + ' must move strictly T->B');
+    assert(src.y > dst.y && src.y > dst.bottom, 'mobile intra-flow edge ' + e.from + '->' + e.to + ' must move strictly Bottom->Top');
     assert(src.zone <= dst.zone, 'mobile edge ' + e.from + '->' + e.to + ' must never cross Zone 1 -> Zone 0');
   }
-  // Mobile skip-edge b1 -> b3 routes strictly downward outside b2a and b2b
+  // Mobile skip-edge b1 -> b3 routes strictly upward outside b2a and b2b
   const mobSkipEdge = mobLayout.intraEdges.find(e => e.runId === 'f-3' && e.from === 'b1' && e.to === 'b3');
-  assert(mobSkipEdge && mobSkipEdge.kind === 'ortho-gutter-v' && mobSkipEdge.points.length >= 4, 'mobile skip-edge b1->b3 routed via downward vertical gutter');
+  assert(mobSkipEdge && ['ortho-gutter-v', 'ortho-corridor-v', 'bezier-skip-v'].includes(mobSkipEdge.kind) && mobSkipEdge.points.length >= 2, 'mobile skip-edge b1->b3 routed cleanly upward');
   const mobB2a = mobLayout.nodesByKey['f-3:b2a'];
   const mobB2b = mobLayout.nodesByKey['f-3:b2b'];
   for (let i = 0; i < mobSkipEdge.points.length - 1; i++) {
     const a = mobSkipEdge.points[i], b = mobSkipEdge.points[i + 1];
-    assert(b.y >= a.y, 'mobile skip-edge b1->b3 segments must never reverse upward');
+    assert(b.y <= a.y, 'mobile skip-edge b1->b3 segments must never reverse downward');
     assert(!segIntersectsBox(a.x, a.y, b.x, b.y, mobB2a), 'mobile skip-edge b1->b3 must route outside b2a');
     assert(!segIntersectsBox(a.x, a.y, b.x, b.y, mobB2b), 'mobile skip-edge b1->b3 must route outside b2b');
   }
-  // Mobile full-span horizontal NOW divider with two-sided >= 28px clearance
+  // Mobile full-span horizontal NOW divider with two-sided >= 28px clearance (Zone 1 ABOVE NOW, Zone 0 BELOW NOW)
   assert(mobLayout.nowAnchor && mobLayout.nowAnchor.orientation === 'horizontal', 'mobile nowAnchor must be horizontal');
   assert.strictEqual(mobLayout.nowAnchor.x, 0, 'mobile nowAnchor spans from x=0');
   assert.strictEqual(mobLayout.nowAnchor.w, mobLayout.boardW, 'mobile nowAnchor spans full boardW');
   assert(mobLayout.nowAnchor.y >= 28 && (mobLayout.boardH - mobLayout.nowAnchor.y) >= 28, 'mobile nowAnchor has >= 28px board edge clearance');
   for (const pn of mobLayout.nodes) {
     if (pn.zone === 0) {
-      assert(mobLayout.nowAnchor.y - pn.bottom >= 28, 'mobile Zone 0 node ' + pn.id + ' sits strictly above NOW with >= 28px clearance');
+      assert(pn.y - mobLayout.nowAnchor.y >= 28, 'mobile Zone 0 node ' + pn.id + ' sits strictly below NOW with >= 28px clearance');
     } else {
-      assert(pn.y - mobLayout.nowAnchor.y >= 28, 'mobile Zone 1 node ' + pn.id + ' sits strictly below NOW with >= 28px clearance');
+      assert(mobLayout.nowAnchor.y - pn.bottom >= 28, 'mobile Zone 1 node ' + pn.id + ' sits strictly above NOW with >= 28px clearance');
     }
   }
 
-  // Verify idle (all-done) NOW anchor sits strictly after all nodes with two-sided clearance
+  // Verify idle (all-done) NOW anchor sits strictly after all nodes with two-sided clearance (left on desktop, below on mobile)
   const allDoneFlow = {
     id: 'f-done', title: 'All Done', status: 'done',
     nodes: [
@@ -1540,8 +1546,8 @@ async function flush(ticks = 12) {
         assert(doneLayout.nowAnchor.x - pn.right >= 40, 'desktop all-done nowAnchor placed after all nodes with >= 40px clearance');
         assert(doneLayout.boardW - doneLayout.nowAnchor.x >= 40, 'desktop all-done nowAnchor keeps >= 40px right board clearance');
       } else {
-        assert(doneLayout.nowAnchor.y - pn.bottom >= 28, 'mobile all-done nowAnchor placed after all nodes with >= 28px clearance');
-        assert(doneLayout.boardH - doneLayout.nowAnchor.y >= 28, 'mobile all-done nowAnchor keeps >= 28px bottom board clearance');
+        assert(pn.y - doneLayout.nowAnchor.y >= 28, 'mobile all-done Zone 0 node placed strictly below horizontal NOW with >= 28px clearance');
+        assert(doneLayout.nowAnchor.y >= 28 && (doneLayout.boardH - doneLayout.nowAnchor.y) >= 28, 'mobile all-done nowAnchor keeps >= 28px two-sided board clearance');
       }
     }
   }
@@ -1596,13 +1602,13 @@ async function flush(ticks = 12) {
   assert(mobAnchor && mobAnchor.orientation === 'horizontal', 'mobile resize updates flowNowAnchor to horizontal');
   const expectedMobScrollTop = Math.max(0, Math.min(Math.max(0, mobLayoutForCanvas.boardH - 280), Math.round(mobAnchor.focusY - 140)));
   assert.strictEqual(dagCanvas.scrollTop, expectedMobScrollTop, 'mobile Flow view centers #dag-canvas.scrollTop on horizontal NOW');
-  // Mobile scroll away -> shows '↓ NOW' when scrolled to top, '↑ NOW' when scrolled past NOW
+  // Mobile scroll away -> shows '↓ NOW' when scrolled up into Zone 1, '↑ NOW' when scrolled down into Zone 0
   dagCanvas.scrollTop = 0;
   dagCanvas.dispatch('scroll', {});
-  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↓ NOW', 'mobile #nowBtnLabel shows ↓ NOW when scrolled above NOW');
+  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↓ NOW', 'mobile #nowBtnLabel shows ↓ NOW when scrolled up into Zone 1 (above NOW)');
   dagCanvas.scrollTop = Math.max(0, mobLayoutForCanvas.boardH - 280);
   dagCanvas.dispatch('scroll', {});
-  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↑ NOW', 'mobile #nowBtnLabel shows ↑ NOW when scrolled below NOW');
+  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↑ NOW', 'mobile #nowBtnLabel shows ↑ NOW when scrolled down into Zone 0 (below NOW)');
   // Cross back to desktop (> 640px) and back to 412 for remaining smoke assertions
   ctx.window.innerWidth = 1280;
   ctx.window.AceLab.handleFlowViewportResize();
@@ -1610,7 +1616,7 @@ async function flush(ticks = 12) {
   ctx.window.innerWidth = 412;
   ctx.window.AceLab.handleFlowViewportResize();
 
-  // Verify disconnected components within a run split into independent flat tracks with zero cluster boxes.
+  // Verify concurrent same-wave disconnected components within a single run stay together inside one unified workflow track.
   const twoFlowLayout = ctx.window.AceLab.computeUnifiedFlowLayout([
     { id: 'lin2', title: 'Two Step', nodes: [{ id: 'a', wave_index: 1, title: 'A', status: 'done' }, { id: 'b', wave_index: 2, title: 'B', status: 'pending' }], edges: [{ from: 'a', to: 'b' }] },
     { id: 'colskip', title: 'Multi Component', nodes: [
@@ -1622,8 +1628,8 @@ async function flush(ticks = 12) {
   ], { compact: false, viewportWidth: 1280 });
   assert.strictEqual(twoFlowLayout.clusters.length, 0, 'twoFlowLayout has 0 clusters');
   assert.strictEqual(twoFlowLayout.interEdges.length, 0, 'twoFlowLayout has 0 interEdges');
-  assert.strictEqual(twoFlowLayout.tracks.filter(t => t.runId === 'colskip').length, 3, 'disconnected components in colskip split into 3 independent tracks');
-  assert.strictEqual(twoFlowLayout.tracks.length, 4, 'total 4 independent tracks across 2 runs');
+  assert.strictEqual(twoFlowLayout.tracks.filter(t => t.runId === 'colskip').length, 1, 'same-wave disconnected components in colskip stay inside 1 unified workflow track');
+  assert.strictEqual(twoFlowLayout.tracks.length, 2, 'total 2 standalone workflow tracks across 2 runs');
   assert(twoFlowLayout.nodesByKey['lin2:a'].right + 40 <= twoFlowLayout.nowAnchor.x, 'lin2:a sits left of NOW');
   assert(twoFlowLayout.nodesByKey['lin2:b'].x - 40 >= twoFlowLayout.nowAnchor.x, 'lin2:b sits right of NOW');
   assert(twoFlowLayout.nodesByKey['colskip:w1'].right + 40 <= twoFlowLayout.nowAnchor.x, 'colskip:w1 sits left of NOW');
@@ -1693,14 +1699,19 @@ async function flush(ticks = 12) {
   assert.strictEqual(storageMap.get('ace_lab_hide_flow_sessions_v1'), '1', 'toggling back persists 1 to localStorage');
   assert(!getEl('sidebar-sections').innerHTML.includes('Flow Worker Node n1'), 'flow worker hidden again after toggling back');
 
-  // Verify select-flow-run ALL clears focusedRunId and close-inspector hides inspector.
+  // Verify inspect-node focuses the clicked run and close-inspector hides inspector & clears selection.
   clickView('flow');
   await flush(8);
-  clickAction({ action: 'select-flow-run', fid: 'ALL' });
-  assert.strictEqual(ctx.window.AceLab.state.focusedRunId, null, 'select-flow-run ALL clears focusedRunId');
+  clickAction({ action: 'inspect-node', runId: 'f-2', nodeId: 'n-infra' });
+  assert.strictEqual(ctx.window.AceLab.state.focusedRunId, 'f-2', 'inspect-node sets focusedRunId to f-2');
   clickAction({ action: 'close-inspector' });
   assert(getEl('node-inspector').hidden === true, 'close-inspector hides node inspector');
   assert.strictEqual(ctx.window.AceLab.state.selectedRunId, null, 'close-inspector clears selectedRunId');
+  // Regression: closing the inspector must also release the focused-run highlight so focused-run toolbar actions do not stay stuck.
+  assert.strictEqual(ctx.window.AceLab.state.focusedRunId, null, 'close-inspector clears focusedRunId');
+  const postCloseHTML = getEl('dag-canvas').innerHTML;
+  assert(postCloseHTML.includes('dag-node'), 'flow canvas still renders dag nodes after close-inspector');
+  assert(!postCloseHTML.includes('focused-run'), 'close-inspector removes .focused-run highlight from all nodes');
 
   // Verify GFM Markdown rendering (including streaming unclosed fence), XSS escaping, javascript: blocking, and file:// link conversion.
   const bt = String.fromCharCode(96);
@@ -4816,7 +4827,6 @@ const i18nTextEls = [
   bindI18nEl('mode-act', 'span', { text: 'chat.act' }),
   bindI18nEl('sb-hint-text', 'span', { text: 'sidebar.right_click_hint' }),
   bindI18nEl('sb-new-label', 'span', { text: 'sidebar.new' }),
-  bindI18nEl('flow-run-label', 'span', { text: 'flow.no_runs' }),
   bindI18nEl('new-flow-label', 'span', { text: 'flow.new_flow' })
 ];
 const i18nPlaceholderEls = [
@@ -9452,7 +9462,7 @@ async function flush(ticks = 12) {
       if (!compact) {
         assert(l.nowAnchor.x - pn.right >= 40, 'desktop idle node ' + pn.id + ' strictly LEFT of NOW with >= 40px clearance');
       } else {
-        assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile idle node ' + pn.id + ' strictly ABOVE NOW with >= 28px clearance');
+        assert(pn.y - l.nowAnchor.y >= 28, 'mobile idle node ' + pn.id + ' strictly BELOW NOW with >= 28px clearance');
       }
     }
     if (!compact) {
@@ -9464,7 +9474,7 @@ async function flush(ticks = 12) {
       const s = l.nodesByKey[e.runId + ':' + e.from];
       const d = l.nodesByKey[e.runId + ':' + e.to];
       if (!compact) assert(s.right < d.x, 'desktop idle edge strictly L->R');
-      else assert(s.bottom < d.y, 'mobile idle edge strictly T->B');
+      else assert(s.y > d.bottom, 'mobile idle edge strictly Bottom->Top');
     }
   }
 
@@ -9498,13 +9508,19 @@ async function flush(ticks = 12) {
       if (!compact) {
         assert(pn.x - l.nowAnchor.x >= 40, 'desktop all-active node ' + pn.id + ' strictly RIGHT of NOW with >= 40px clearance');
       } else {
-        assert(pn.y - l.nowAnchor.y >= 28, 'mobile all-active node ' + pn.id + ' strictly BELOW NOW with >= 28px clearance');
+        assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile all-active node ' + pn.id + ' strictly ABOVE NOW with >= 28px clearance');
       }
     }
     if (!compact) {
       assert(l.nowAnchor.x >= 40 && (l.boardW - l.nowAnchor.x) >= 40, 'desktop all-active NOW has two-sided >= 40px board clearance');
     } else {
       assert(l.nowAnchor.y >= 28 && (l.boardH - l.nowAnchor.y) >= 28, 'mobile all-active NOW has two-sided >= 28px board clearance');
+    }
+    for (const e of l.intraEdges) {
+      const s = l.nodesByKey[e.runId + ':' + e.from];
+      const d = l.nodesByKey[e.runId + ':' + e.to];
+      if (!compact) assert(s.right < d.x, 'desktop all-active edge strictly L->R');
+      else assert(s.y > d.bottom, 'mobile all-active edge strictly Bottom->Top');
     }
   }
 
@@ -9526,7 +9542,7 @@ async function flush(ticks = 12) {
     const l = AceLab.computeUnifiedFlowLayout([failedBlockedRun], { compact, viewportWidth: compact ? 412 : 1000, viewportHeight: 600 });
     assert(l.nowAnchor !== null, 'failed/blocked layout produces non-null nowAnchor');
     assert.strictEqual(l.nodes.length, 4, 'failed/blocked layout places all 4 nodes');
-    assert.strictEqual(l.tracks.length, 2, 'failed/blocked layout decomposes into 2 tracks');
+    assert.strictEqual(l.tracks.length, 1, 'failed/blocked single run stays 1 unified workflow track');
     for (const trk of l.tracks) {
       assert.strictEqual(trk.hasZone1, false, 'failed/blocked track ' + trk.id + ' must have hasZone1 === false');
       assert.strictEqual(trk.hasFailed, true, 'failed/blocked track ' + trk.id + ' must have hasFailed === true');
@@ -9537,7 +9553,7 @@ async function flush(ticks = 12) {
       if (!compact) {
         assert(l.nowAnchor.x - pn.right >= 40, 'desktop failed/blocked node ' + pn.id + ' strictly LEFT of NOW with >= 40px clearance');
       } else {
-        assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile failed/blocked node ' + pn.id + ' strictly ABOVE NOW with >= 28px clearance');
+        assert(pn.y - l.nowAnchor.y >= 28, 'mobile failed/blocked node ' + pn.id + ' strictly BELOW NOW with >= 28px clearance');
       }
     }
     assert.strictEqual(l.nodesByKey['f-failed-blocked:fb3'].isBlocked, true, 'fb3 downstream of failed fb1 is blocked');
@@ -9547,7 +9563,7 @@ async function flush(ticks = 12) {
       const d = l.nodesByKey[e.runId + ':' + e.to];
       assert(s.zone <= d.zone, 'failed/blocked edge ' + e.from + '->' + e.to + ' satisfies s.zone <= d.zone');
       if (!compact) assert(s.right < d.x, 'desktop failed/blocked edge ' + e.from + '->' + e.to + ' strictly L->R');
-      else assert(s.bottom < d.y, 'mobile failed/blocked edge ' + e.from + '->' + e.to + ' strictly T->B');
+      else assert(s.y > d.bottom, 'mobile failed/blocked edge ' + e.from + '->' + e.to + ' strictly Bottom->Top');
     }
   }
 
@@ -9592,12 +9608,12 @@ async function flush(ticks = 12) {
       if (expectedZ0.has(pn.id)) {
         assert.strictEqual(pn.zone, 0, pn.id + ' must remain in Zone 0');
         if (!compact) assert(l.nowAnchor.x - pn.right >= 40, 'desktop Zone 0 ' + pn.id + ' >= 40px left of NOW');
-        else assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile Zone 0 ' + pn.id + ' >= 28px above NOW');
+        else assert(pn.y - l.nowAnchor.y >= 28, 'mobile Zone 0 ' + pn.id + ' >= 28px below NOW');
       } else {
         assert(expectedZ1.has(pn.id), 'unexpected node ' + pn.id);
         assert.strictEqual(pn.zone, 1, pn.id + ' (including forward-closure descendants) must be in Zone 1');
         if (!compact) assert(pn.x - l.nowAnchor.x >= 40, 'desktop Zone 1 ' + pn.id + ' >= 40px right of NOW');
-        else assert(pn.y - l.nowAnchor.y >= 28, 'mobile Zone 1 ' + pn.id + ' >= 28px below NOW');
+        else assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile Zone 1 ' + pn.id + ' >= 28px above NOW');
       }
     }
     if (!compact) {
@@ -9617,7 +9633,7 @@ async function flush(ticks = 12) {
       if (!compact) {
         assert(s.right < d.x, 'desktop mixed edge ' + e.from + '->' + e.to + ' strictly L->R (zero right-to-left across NOW)');
       } else {
-        assert(s.bottom < d.y, 'mobile mixed edge ' + e.from + '->' + e.to + ' strictly T->B');
+        assert(s.y > d.bottom, 'mobile mixed edge ' + e.from + '->' + e.to + ' strictly Bottom->Top');
       }
     }
   }
@@ -9625,7 +9641,7 @@ async function flush(ticks = 12) {
   // 1e. Hybrid select DAG + Retry restoration to Zone 1:
   //     p1 (failed, unresolved) -> sel (select, queued) & d1 (agent, queued)
   //     p2 (running) -> sel (select, queued)
-  //     Before retry: p1 & blocked d1 in Zone 0; p2 & unblocked sel in Zone 1; all edges strictly L->R / T->B.
+  //     Before retry: p1 & blocked d1 in Zone 0; p2 & unblocked sel in Zone 1; all edges strictly L->R / B->T.
   //     After retrying p1 (status: 'running'): p1 and unblocked downstream d1 move back into Zone 1!
   const hybridSelectRun = {
     id: 'f-hybrid-sel', title: 'Hybrid Select DAG', status: 'running', created_at: 45,
@@ -9653,12 +9669,16 @@ async function flush(ticks = 12) {
     assert.strictEqual(p2.zone, 1, 'hybrid select: running p2 sits in Zone 1');
     assert.strictEqual(sel.zone, 1, 'hybrid select: select join sel sits in Zone 1');
     assert.strictEqual(sel.isBlocked, false, 'hybrid select: sel is NOT blocked because p2 is running');
+    if (compact) {
+      assert(p1.y - l.nowAnchor.y >= 28 && d1.y - l.nowAnchor.y >= 28, 'mobile hybrid select Zone 0 nodes strictly below NOW');
+      assert(l.nowAnchor.y - p2.bottom >= 28 && l.nowAnchor.y - sel.bottom >= 28, 'mobile hybrid select Zone 1 nodes strictly above NOW');
+    }
     for (const e of l.intraEdges) {
       const s = l.nodesByKey[e.runId + ':' + e.from];
       const d = l.nodesByKey[e.runId + ':' + e.to];
       assert(s.zone <= d.zone, 'hybrid select edge ' + e.from + '->' + e.to + ' satisfies s.zone <= d.zone');
       if (!compact) assert(s.right < d.x, 'desktop hybrid select edge ' + e.from + '->' + e.to + ' strictly L->R');
-      else assert(s.bottom < d.y, 'mobile hybrid select edge ' + e.from + '->' + e.to + ' strictly T->B');
+      else assert(s.y > d.bottom, 'mobile hybrid select edge ' + e.from + '->' + e.to + ' strictly Bottom->Top');
     }
   }
   const retriedHybridRun = {
@@ -9679,11 +9699,11 @@ async function flush(ticks = 12) {
       const d = l.nodesByKey[e.runId + ':' + e.to];
       assert(s.zone <= d.zone, 'retried hybrid select edge ' + e.from + '->' + e.to + ' satisfies s.zone <= d.zone');
       if (!compact) assert(s.right < d.x, 'desktop retried hybrid select edge ' + e.from + '->' + e.to + ' strictly L->R');
-      else assert(s.bottom < d.y, 'mobile retried hybrid select edge ' + e.from + '->' + e.to + ' strictly T->B');
+      else assert(s.y > d.bottom, 'mobile retried hybrid select edge ' + e.from + '->' + e.to + ' strictly Bottom->Top');
     }
   }
   // =========================================================================
-  // 2. Desktop Full-Height Board & Optical Vertical Centering
+  // 2. Desktop Full-Height Board & Optical Vertical Centering (NODE_H=96 + Track Header)
   // =========================================================================
   const shortRun = {
     id: 'f-short', title: 'Short Track', status: 'running', created_at: 50,
@@ -9700,9 +9720,11 @@ async function flush(ticks = 12) {
   assert.strictEqual(opticalLayout.nowAnchor.h, 800, 'desktop NOW divider spans full height >= 800');
   const s1Pos = opticalLayout.nodesByKey['f-short:s1'];
   const s2Pos = opticalLayout.nodesByKey['f-short:s2'];
-  assert(s1Pos.y > 24 && s2Pos.y > 24, 'short track nodes optically shifted downward (y > 24), got ' + s1Pos.y);
-  assert.strictEqual(s1Pos.y, 300, 'exact 0.42 optical shift places 86px node at y=300 in 800px board');
-  assert.strictEqual(s2Pos.y, 300, 'sibling node on same track shares optically shifted y=300');
+  const optTrack0 = opticalLayout.tracks[0];
+  assert.strictEqual(s1Pos.h, 96, 'desktop node height is NODE_H=96');
+  assert.strictEqual(optTrack0.headerY, 281, 'exact 0.42 optical shift places 26px+10px+96px=132px track header at y=281 in 800px board');
+  assert.strictEqual(s1Pos.y, 317, 'exact 0.42 optical shift places 96px node below track header at y=317 in 800px board');
+  assert.strictEqual(s2Pos.y, 317, 'sibling node on same track shares optically shifted y=317');
   assert.strictEqual(opticalLayout.intraEdges[0].points[0].y, s1Pos.cy, 'post-shift edge y matches shifted node cy');
 
   const dagCanvas = getEl('dag-canvas');
@@ -9751,37 +9773,35 @@ async function flush(ticks = 12) {
   AceLab.renderFlowView();
 
   const allFilterLayout = AceLab.computeUnifiedFlowLayout([failRun, splitRun], { compact: false, statusFilter: 'all' });
-  assert.strictEqual(allFilterLayout.totalTrackCount, 3, '2 runs with 1 split run produce 3 total independent tracks');
-  assert.strictEqual(allFilterLayout.visibleTrackCount, 3, 'filter=all shows all 3 tracks');
-  assert.strictEqual(allFilterLayout.tracks.filter(t => t.runId === 'f-split').length, 2, 'disconnected components in f-split split into 2 independent tracks');
+  assert.strictEqual(allFilterLayout.totalTrackCount, 2, '2 standalone runs produce 2 unified workflow tracks');
+  assert.strictEqual(allFilterLayout.visibleTrackCount, 2, 'filter=all shows both workflow tracks');
+  assert.strictEqual(allFilterLayout.tracks.filter(t => t.runId === 'f-split').length, 1, 'same-run components in f-split stay inside 1 unified workflow track');
   const failTrack = allFilterLayout.tracks.find(t => t.runId === 'f-fail');
   assert(failTrack && failTrack.hasZone1 === false && failTrack.hasFailed === true, 'failRun track (done -> failed -> queued(blocked)) has hasZone1 === false and hasFailed === true');
-  assert.strictEqual(allFilterLayout.tracks[0].hasZone1, true, 'active track sorts above non-Zone-1 tracks');
-  assert.strictEqual(allFilterLayout.tracks[1].hasZone1, false, 'non-Zone-1 tracks sort after active tracks');
-  assert.strictEqual(allFilterLayout.tracks[2].hasZone1, false, 'idle/failed tracks sort after active tracks');
+  assert.strictEqual(allFilterLayout.tracks[0].hasZone1, true, 'active workflow track sorts above non-Zone-1 tracks');
+  assert.strictEqual(allFilterLayout.tracks[1].hasZone1, false, 'non-Zone-1 workflow track sorts after active tracks');
 
-  // Filter -> active: keeps ONLY genuinely active tracks (hasZone1 === true), hiding failed-only and idle tracks.
+  // Filter -> active: keeps ONLY genuinely active workflow tracks (hasZone1 === true), hiding failed-only and idle tracks.
   clickAction({ action: 'flow-set-filter', filter: 'active' });
   assert.strictEqual(AceLab.state.flowStatusFilter, 'active', 'flow-set-filter updates state to active');
   assert.strictEqual(filterBtnActive.classList.contains('active'), true, 'active filter button has .active');
   assert.strictEqual(filterBtnActive.getAttribute('aria-checked'), 'true', 'active filter button aria-checked=true');
   assert.strictEqual(filterBtnAll.getAttribute('aria-checked'), 'false', 'all filter button aria-checked=false');
   const activeCanvasHTML = dagCanvas.innerHTML;
-  assert(activeCanvasHTML.includes('ActiveUpstreamDone') && activeCanvasHTML.includes('ActiveRunning'), 'active filter retains entire active track including done upstream node');
-  assert(activeCanvasHTML.includes('data-from="act-1" data-to="act-2"'), 'active filter retains intact edges for active track');
+  assert(activeCanvasHTML.includes('ActiveUpstreamDone') && activeCanvasHTML.includes('ActiveRunning'), 'active filter retains entire active workflow track including done upstream node');
+  assert(activeCanvasHTML.includes('data-from="act-1" data-to="act-2"'), 'active filter retains intact edges for active workflow track');
   assert(!activeCanvasHTML.includes('FailUpstreamDone') && !activeCanvasHTML.includes('FailStep') && !activeCanvasHTML.includes('FailDownstream'), 'active filter hides failed/blocked-only track (Zone 0)');
-  assert(!activeCanvasHTML.includes('IdleDone1') && !activeCanvasHTML.includes('IdleDone2'), 'active filter hides pure-idle track completely');
-  assert(getEl('flow-run-meta').textContent.includes('1/3 tracks'), 'meta label displays 1/3 tracks under active filter');
+  assert(getEl('flow-run-meta').textContent.includes('1/2 workflows'), 'meta label displays 1/2 workflows under active filter');
 
-  // Filter -> failed: keeps ONLY the failed track with its done upstream & edges intact, red .failed styling, FAILED label, and inspector controls.
+  // Filter -> failed: keeps ONLY the failed workflow track with its done upstream & edges intact, red .failed styling, FAILED label, and inspector controls.
   clickAction({ action: 'flow-set-filter', filter: 'failed' });
   assert.strictEqual(AceLab.state.flowStatusFilter, 'failed', 'flow-set-filter updates state to failed');
   assert.strictEqual(filterBtnFailed.getAttribute('aria-checked'), 'true', 'failed filter button aria-checked=true');
   const failedCanvasHTML = dagCanvas.innerHTML;
-  assert(failedCanvasHTML.includes('FailUpstreamDone') && failedCanvasHTML.includes('FailStep') && failedCanvasHTML.includes('FailDownstream'), 'failed filter keeps full failed track including done upstream');
-  assert(failedCanvasHTML.includes('data-from="fl-1" data-to="fl-2"') && failedCanvasHTML.includes('data-from="fl-2" data-to="fl-3"'), 'failed filter preserves edges of matching track');
-  assert(!failedCanvasHTML.includes('ActiveRunning') && !failedCanvasHTML.includes('IdleDone1'), 'failed filter hides non-failed tracks');
-  assert(getEl('flow-run-meta').textContent.includes('1/3 tracks'), 'meta label displays 1/3 tracks under failed filter');
+  assert(failedCanvasHTML.includes('FailUpstreamDone') && failedCanvasHTML.includes('FailStep') && failedCanvasHTML.includes('FailDownstream'), 'failed filter keeps full failed workflow track including done upstream');
+  assert(failedCanvasHTML.includes('data-from="fl-1" data-to="fl-2"') && failedCanvasHTML.includes('data-from="fl-2" data-to="fl-3"'), 'failed filter preserves edges of matching workflow track');
+  assert(!failedCanvasHTML.includes('ActiveRunning') && !failedCanvasHTML.includes('IdleDone1'), 'failed filter hides non-failed workflow tracks');
+  assert(getEl('flow-run-meta').textContent.includes('1/2 workflows'), 'meta label displays 1/2 workflows under failed filter');
   assert(/class="dag-node failed[^"]*"[^>]*data-node-id="fl-2"/.test(failedCanvasHTML), 'FailStep still renders with red .failed class in Zone 0');
   assert(failedCanvasHTML.includes('<span class="node-st-failed">FAILED</span>'), 'FailStep still renders FAILED status label in Zone 0');
 
@@ -9803,49 +9823,57 @@ async function flush(ticks = 12) {
   AceLab.state.allFlows = [pureDoneRun];
   AceLab.state.flowsByID = { 'f-pure-done': pureDoneRun };
   AceLab.renderFlowView();
-  assert(dagCanvas.innerHTML.includes('No failed tracks to display.'), 'empty filtered view shows filter-specific empty message');
+  assert(dagCanvas.innerHTML.includes('No failed workflows to display.'), 'empty filtered view shows filter-specific workflows empty message');
   assert(dagCanvas.innerHTML.includes('data-action="flow-set-filter" data-filter="all"'), 'empty filtered view renders reset-to-all button');
   assert(dagCanvas.innerHTML.includes('id="now-divider" hidden'), 'empty filtered view hides #now-divider');
   clickAction({ action: 'flow-set-filter', filter: 'all' });
 
-  // [P1-4] Multi-component run (status='failed') where Component A failed and Component B succeeded (done):
-  // selecting Failed filter shows ONLY Component A and hides healthy Component B.
-  const multiCompFailRun = {
-    id: 'f-multi-fail', title: 'Multi-Component Partial Fail', status: 'failed', created_at: 105,
+  // [P1-4] Failed filter across two distinct workflow tracks (one failed, one healthy):
+  // selecting Failed filter shows ONLY the failed workflow and hides the healthy workflow.
+  const failedWorkflowRun = {
+    id: 'f-wf-fail', title: 'Failed Workflow', status: 'failed', created_at: 105,
     nodes: [
       { id: 'comp-a-1', kind: 'agent', wave_index: 1, title: 'CompAUp', status: 'done' },
       { id: 'comp-a-2', kind: 'exec', wave_index: 2, title: 'CompAFail', status: 'failed', resolution_state: 'unresolved' },
-      { id: 'comp-a-3', kind: 'agent', wave_index: 3, title: 'CompADown', status: 'queued' },
-      { id: 'comp-b-1', kind: 'agent', wave_index: 1, title: 'CompBDone1', status: 'done' },
-      { id: 'comp-b-2', kind: 'exec', wave_index: 2, title: 'CompBDone2', status: 'done' }
+      { id: 'comp-a-3', kind: 'agent', wave_index: 3, title: 'CompADown', status: 'queued' }
     ],
     edges: [
       { from: 'comp-a-1', to: 'comp-a-2' },
-      { from: 'comp-a-2', to: 'comp-a-3' },
-      { from: 'comp-b-1', to: 'comp-b-2' }
+      { from: 'comp-a-2', to: 'comp-a-3' }
     ]
   };
-  const multiAllLayout = AceLab.computeUnifiedFlowLayout([multiCompFailRun], { compact: false, statusFilter: 'all' });
-  assert.strictEqual(multiAllLayout.totalTrackCount, 2, 'P1-4 multi-component run decomposes into 2 tracks');
-  assert.strictEqual(multiAllLayout.visibleTrackCount, 2, 'P1-4 all filter shows both components');
+  const healthyWorkflowRun = {
+    id: 'f-wf-healthy', title: 'Healthy Workflow', status: 'done', created_at: 104,
+    nodes: [
+      { id: 'comp-b-1', kind: 'agent', wave_index: 1, title: 'CompBDone1', status: 'done' },
+      { id: 'comp-b-2', kind: 'exec', wave_index: 2, title: 'CompBDone2', status: 'done' }
+    ],
+    edges: [{ from: 'comp-b-1', to: 'comp-b-2' }]
+  };
+  const multiAllLayout = AceLab.computeUnifiedFlowLayout([failedWorkflowRun, healthyWorkflowRun], { compact: false, statusFilter: 'all' });
+  assert.strictEqual(multiAllLayout.totalTrackCount, 2, 'P1-4 2 standalone runs produce 2 workflow tracks');
+  assert.strictEqual(multiAllLayout.visibleTrackCount, 2, 'P1-4 all filter shows both workflow tracks');
   const compATrack = multiAllLayout.tracks.find(t => t.nodesById['comp-a-2']);
   const compBTrack = multiAllLayout.tracks.find(t => t.nodesById['comp-b-1']);
-  assert(compATrack && compATrack.hasFailed === true, 'P1-4 Component A track flagged hasFailed=true');
-  assert(compBTrack && compBTrack.hasFailed === false, 'P1-4 healthy Component B track flagged hasFailed=false despite run.status=failed');
+  assert(compATrack && compATrack.hasFailed === true, 'P1-4 Failed workflow track flagged hasFailed=true');
+  assert(compBTrack && compBTrack.hasFailed === false, 'P1-4 Healthy workflow track flagged hasFailed=false');
 
-  const multiFailedLayout = AceLab.computeUnifiedFlowLayout([multiCompFailRun], { compact: false, statusFilter: 'failed' });
+  const multiFailedLayout = AceLab.computeUnifiedFlowLayout([failedWorkflowRun, healthyWorkflowRun], { compact: false, statusFilter: 'failed' });
   assert.strictEqual(multiFailedLayout.totalTrackCount, 2, 'P1-4 failed filter preserves totalTrackCount=2');
-  assert.strictEqual(multiFailedLayout.visibleTrackCount, 1, 'P1-4 failed filter keeps only 1 matching track');
-  assert.deepStrictEqual(Array.from(multiFailedLayout.nodes, n => n.id).sort(), ['comp-a-1', 'comp-a-2', 'comp-a-3'], 'P1-4 failed layout contains ONLY Component A nodes');
+  assert.strictEqual(multiFailedLayout.visibleTrackCount, 1, 'P1-4 failed filter keeps only 1 matching workflow track');
+  assert.deepStrictEqual(Array.from(multiFailedLayout.nodes, n => n.id).sort(), ['comp-a-1', 'comp-a-2', 'comp-a-3'], 'P1-4 failed layout contains ONLY failed workflow nodes');
 
-  AceLab.state.allFlows = [multiCompFailRun];
-  AceLab.state.flowsByID = { 'f-multi-fail': multiCompFailRun };
+  AceLab.state.allFlows = [failedWorkflowRun, healthyWorkflowRun];
+  AceLab.state.flowsByID = { 'f-wf-fail': failedWorkflowRun, 'f-wf-healthy': healthyWorkflowRun };
   clickAction({ action: 'flow-set-filter', filter: 'failed' });
   const multiFailHTML = dagCanvas.innerHTML;
-  assert(multiFailHTML.includes('CompAUp') && multiFailHTML.includes('CompAFail') && multiFailHTML.includes('CompADown'), 'P1-4 Failed filter renders Component A');
-  assert(multiFailHTML.includes('data-from="comp-a-1" data-to="comp-a-2"') && multiFailHTML.includes('data-from="comp-a-2" data-to="comp-a-3"'), 'P1-4 Failed filter preserves Component A edges');
-  assert(!multiFailHTML.includes('CompBDone1') && !multiFailHTML.includes('CompBDone2') && !multiFailHTML.includes('data-node-id="comp-b-1"'), 'P1-4 Failed filter hides healthy Component B');
-  assert(getEl('flow-run-meta').textContent.includes('1/2 tracks'), 'P1-4 meta displays 1/2 tracks');
+  assert(multiFailHTML.includes('CompAUp') && multiFailHTML.includes('CompAFail') && multiFailHTML.includes('CompADown'), 'P1-4 Failed filter renders failed workflow');
+  assert(multiFailHTML.includes('data-from="comp-a-1" data-to="comp-a-2"') && multiFailHTML.includes('data-from="comp-a-2" data-to="comp-a-3"'), 'P1-4 Failed filter preserves failed workflow edges');
+  assert(!multiFailHTML.includes('CompBDone1') && !multiFailHTML.includes('CompBDone2') && !multiFailHTML.includes('data-node-id="comp-b-1"'), 'P1-4 Failed filter hides healthy workflow');
+  assert(getEl('flow-run-meta').textContent.includes('1/2 workflows'), 'P1-4 meta displays 1/2 workflows');
+  // Regression: filtered meta must count ONLY the visible (failed) track's nodes (1/3 done), not every loaded flow (3/5 done).
+  assert(getEl('flow-run-meta').textContent.includes('1/3 done'), 'P1-4 filtered meta reports visible-track node done/total counts (1/3 done)');
+  assert(!getEl('flow-run-meta').textContent.includes('3/5 done'), 'P1-4 filtered meta excludes hidden-track nodes from the progress count');
   clickAction({ action: 'flow-set-filter', filter: 'all' });
 
   // =========================================================================
@@ -9883,20 +9911,20 @@ async function flush(ticks = 12) {
   assert.strictEqual(z2aNode.zone, 1, 'P1-6 z2a sits in Zone 1');
   assert.strictEqual(z2aNode.gridCol - z0aNode.gridCol, 2, 'P1-6 z0a->z2a is a cross-NOW multi-column skip edge');
   assert((z0aNode.cy + z2aNode.cy) / 2 < (ntTrack0.contentTop + ntTrack0.contentBottom) / 2, 'P1-6 z0a->z2a sits above track midpoint so preferTop triggers');
-  assert(ntTrack0.contentTop - 11 <= 30, 'P1-6 top gutter would intersect .now-tag without obstacle avoidance (non-vacuous)');
+  assert(ntTrack0.y - 12 <= 34, 'P1-6 top gutter would intersect .now-tag without obstacle avoidance (non-vacuous)');
   const crossNowSkip = nowTagDesktop.intraEdges.find(e => e.from === 'z0a' && e.to === 'z2a');
-  assert(crossNowSkip && crossNowSkip.kind === 'ortho-gutter' && crossNowSkip.points.length >= 4, 'P1-6 cross-NOW skip edge routed via ortho-gutter');
-  const nowTagBoxDesktop = { x: nowTagDesktop.nowAnchor.x - 24, y: 6, right: nowTagDesktop.nowAnchor.x + 24, bottom: 30 };
+  assert(crossNowSkip && ['ortho-corridor', 'ortho-gutter', 'bezier-skip'].includes(crossNowSkip.kind) && crossNowSkip.points.length >= 4, 'P1-6 cross-NOW skip edge routed via clean forward path');
+  const nowTagBoxDesktop = { x: nowTagDesktop.nowAnchor.x - 28, y: 2, right: nowTagDesktop.nowAnchor.x + 28, bottom: 34 };
   for (let i = 0; i < crossNowSkip.points.length - 1; i++) {
     const a = crossNowSkip.points[i], b = crossNowSkip.points[i + 1];
     assert(b.x >= a.x, 'P1-6 desktop skip edge never reverses leftward');
-    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagBoxDesktop), 'P1-6 desktop Track 0 cross-NOW skip edge must have zero intersection with .now-tag [nowX-24, nowX+24] x [6, 30]');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagBoxDesktop), 'P1-6 desktop Track 0 cross-NOW skip edge must have zero intersection with .now-tag [nowX-28, nowX+28] x [2, 34]');
     for (const midId of ['z1a', 'z1b', 'z1c']) {
       assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagDesktop.nodesByKey['f-nowtag:' + midId]), 'P1-6 desktop skip edge must not intersect intermediate node ' + midId);
     }
   }
 
-  // Also verify mobile Track 0 cross-NOW skip edge avoids horizontal .now-tag box [2, 60] x [nowY-15, nowY+15].
+  // Also verify mobile Track 0 cross-NOW skip edge routes strictly Bottom -> Top and avoids horizontal .now-tag box [2, 60] x [nowY-15, nowY+15].
   const nowTagMobileRun = {
     id: 'f-nowtag-m', title: 'Mobile Track 0 Cross-NOW Skip', status: 'running', created_at: 107,
     nodes: [
@@ -9921,28 +9949,31 @@ async function flush(ticks = 12) {
   const mobTrack0 = nowTagMobile.tracks[0];
   const m0aNode = nowTagMobile.nodesByKey['f-nowtag-m:m0a'];
   const m2aNode = nowTagMobile.nodesByKey['f-nowtag-m:m2a'];
+  assert(m0aNode.y - nowTagMobile.nowAnchor.y >= 28, 'P1-6 mobile Zone 0 m0a sits strictly below NOW');
+  assert(nowTagMobile.nowAnchor.y - m2aNode.bottom >= 28, 'P1-6 mobile Zone 1 m2a sits strictly above NOW');
   assert((m0aNode.cx + m2aNode.cx) / 2 < (mobTrack0.contentLeft + mobTrack0.contentRight) / 2, 'P1-6 mobile m0a->m2a sits left of track midpoint so left gutter is preferred');
-  assert(mobTrack0.contentLeft - 9 <= 60, 'P1-6 mobile left gutter would intersect horizontal .now-tag without obstacle avoidance');
+  assert(mobTrack0.contentLeft - 12 <= 60, 'P1-6 mobile left gutter would intersect horizontal .now-tag without obstacle avoidance');
   const mobCrossSkip = nowTagMobile.intraEdges.find(e => e.from === 'm0a' && e.to === 'm2a');
-  assert(mobCrossSkip && mobCrossSkip.kind === 'ortho-gutter-v' && mobCrossSkip.points.length >= 4, 'P1-6 mobile cross-NOW skip edge routed via ortho-gutter-v');
+  assert(mobCrossSkip && ['ortho-corridor-v', 'ortho-gutter-v', 'bezier-skip-v'].includes(mobCrossSkip.kind) && mobCrossSkip.points.length >= 4, 'P1-6 mobile cross-NOW skip edge routed via clean upward path');
   const nowTagBoxMobile = { x: 2, y: nowTagMobile.nowAnchor.y - 15, right: 60, bottom: nowTagMobile.nowAnchor.y + 15 };
   for (let i = 0; i < mobCrossSkip.points.length - 1; i++) {
     const a = mobCrossSkip.points[i], b = mobCrossSkip.points[i + 1];
-    assert(b.y >= a.y, 'P1-6 mobile skip edge never reverses upward');
-    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagBoxMobile), 'P1-6 mobile Track 0 cross-NOW skip edge must avoid horizontal .now-tag box');
+    assert(b.y <= a.y, 'P1-6 mobile skip edge moves monotonically upward (never reverses downward)');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagBoxMobile), 'P1-6 mobile Track 0 cross-NOW skip edge must avoid horizontal .now-tag box [2,60]x[nowY-15,nowY+15]');
+    for (const midId of ['m1a', 'm1b']) {
+      assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagMobile.nodesByKey['f-nowtag-m:' + midId]), 'P1-6 mobile skip edge must not intersect intermediate node ' + midId);
+    }
   }
 
   // =========================================================================
-  // 3c. [P1-7] Oversized Parallel Wave Sub-Column / Sub-Row Splitting Within Same Zone
+  // 3c. Parallel Waves Without Artificial Column/Row Wrapping + Skip Edges + Fan-In Ports
   // =========================================================================
-  // Desktop: 4 parallel nodes in Zone 0 AND 4 parallel nodes in Zone 1 (> MAX_NODES_PER_COL = 3).
+  // Desktop: root r0 -> 4 parallel siblings {w1, w2, w3, w4} -> merge m1.
+  // All 4 siblings stay in the EXACT SAME column (no artificial wrap at 3) and use clean adjacent bezier-h curves!
   const wideDesktopRun = {
     id: 'f-wide-desk', title: 'Wide Desktop Wave', status: 'running', created_at: 108,
     nodes: [
-      { id: 'd1', kind: 'agent', wave_index: 1, title: 'D1', status: 'done' },
-      { id: 'd2', kind: 'agent', wave_index: 1, title: 'D2', status: 'done' },
-      { id: 'd3', kind: 'agent', wave_index: 1, title: 'D3', status: 'done' },
-      { id: 'd4', kind: 'agent', wave_index: 1, title: 'D4', status: 'done' },
+      { id: 'r0', kind: 'agent', wave_index: 1, title: 'Root', status: 'done' },
       { id: 'w1', kind: 'agent', wave_index: 2, title: 'W1', status: 'running' },
       { id: 'w2', kind: 'agent', wave_index: 2, title: 'W2', status: 'running' },
       { id: 'w3', kind: 'exec', wave_index: 2, title: 'W3', status: 'running' },
@@ -9950,10 +9981,10 @@ async function flush(ticks = 12) {
       { id: 'm1', kind: 'select', wave_index: 3, title: 'Merge', status: 'queued' }
     ],
     edges: [
-      { from: 'd1', to: 'w1' },
-      { from: 'd2', to: 'w2' },
-      { from: 'd3', to: 'w3' },
-      { from: 'd4', to: 'w4' },
+      { from: 'r0', to: 'w1' },
+      { from: 'r0', to: 'w2' },
+      { from: 'r0', to: 'w3' },
+      { from: 'r0', to: 'w4' },
       { from: 'w1', to: 'm1' },
       { from: 'w2', to: 'm1' },
       { from: 'w3', to: 'm1' },
@@ -9961,87 +9992,331 @@ async function flush(ticks = 12) {
     ]
   };
   const wideDeskLayout = AceLab.computeUnifiedFlowLayout([wideDesktopRun], { compact: false, viewportWidth: 1280, viewportHeight: 600 });
-  const deskColCounts = new Map();
   for (const pn of wideDeskLayout.nodes) {
-    deskColCounts.set(pn.col, (deskColCounts.get(pn.col) || 0) + 1);
     if (pn.zone === 0) {
-      assert(pn.col < 0, 'P1-7 desktop Zone 0 node ' + pn.id + ' stays in col < 0');
-      assert(wideDeskLayout.nowAnchor.x - pn.right >= 40, 'P1-7 desktop Zone 0 node ' + pn.id + ' keeps >= 40px left of NOW');
+      assert(pn.col < 0, 'desktop wide wave Zone 0 node ' + pn.id + ' stays in col < 0');
+      assert(wideDeskLayout.nowAnchor.x - pn.right >= 40, 'desktop wide wave Zone 0 node ' + pn.id + ' keeps >= 40px left of NOW');
     } else {
-      assert(pn.col >= 0, 'P1-7 desktop Zone 1 node ' + pn.id + ' stays in col >= 0');
-      assert(pn.x - wideDeskLayout.nowAnchor.x >= 40, 'P1-7 desktop Zone 1 node ' + pn.id + ' keeps >= 40px right of NOW');
+      assert(pn.col >= 0, 'desktop wide wave Zone 1 node ' + pn.id + ' stays in col >= 0');
+      assert(pn.x - wideDeskLayout.nowAnchor.x >= 40, 'desktop wide wave Zone 1 node ' + pn.id + ' keeps >= 40px right of NOW');
     }
   }
-  for (const [col, count] of deskColCounts.entries()) {
-    assert(count <= 3, 'P1-7 desktop column ' + col + ' must have <= MAX_NODES_PER_COL (3) nodes, got ' + count);
+  const deskSiblingCols = new Set(['w1', 'w2', 'w3', 'w4'].map(id => wideDeskLayout.nodesByKey['f-wide-desk:' + id].col));
+  assert.strictEqual(deskSiblingCols.size, 1, 'desktop 4 parallel siblings share the EXACT SAME column (zero artificial wrapping)');
+  assert.strictEqual(wideDeskLayout.nodesByKey['f-wide-desk:w1'].col, 0, 'desktop 4 parallel siblings sit at col 0');
+  assert.strictEqual(wideDeskLayout.nodesByKey['f-wide-desk:m1'].col, 1, 'desktop merge m1 sits immediately adjacent at col 1');
+  for (const sid of ['w1', 'w2', 'w3', 'w4']) {
+    const e = wideDeskLayout.intraEdges.find(ed => ed.from === 'r0' && ed.to === sid);
+    assert(e && e.kind === 'bezier-h', 'desktop root->' + sid + ' uses clean adjacent bezier-h (got ' + (e && e.kind) + ')');
   }
-  const deskZ0Cols = Array.from(new Set(['d1', 'd2', 'd3', 'd4'].map(id => wideDeskLayout.nodesByKey['f-wide-desk:' + id].col))).sort((a, b) => a - b);
-  const deskZ1Cols = Array.from(new Set(['w1', 'w2', 'w3', 'w4'].map(id => wideDeskLayout.nodesByKey['f-wide-desk:' + id].col))).sort((a, b) => a - b);
-  assert.deepStrictEqual(deskZ0Cols, [-2, -1], 'P1-7 desktop 4-node Zone 0 wave splits into sub-columns [-2, -1]');
-  assert.deepStrictEqual(deskZ1Cols, [0, 1], 'P1-7 desktop 4-node Zone 1 wave splits into sub-columns [0, 1]');
-  assert.strictEqual(wideDeskLayout.nodesByKey['f-wide-desk:m1'].col, 2, 'P1-7 desktop downstream merge shifts to col 2 after split sub-columns');
+  assert(!wideDeskLayout.intraEdges.some(e => e.kind === 'ortho-gutter'), 'desktop parallel wave has ZERO ortho-gutter outer detours');
+  const deskFanInYs = ['w1', 'w2', 'w3', 'w4'].map(id => {
+    const e = wideDeskLayout.intraEdges.find(ed => ed.from === id && ed.to === 'm1');
+    assert(e && e.kind === 'bezier-h', 'desktop fan-in ' + id + '->m1 uses bezier-h');
+    return e.points[e.points.length - 1].y;
+  });
+  const deskM1 = wideDeskLayout.nodesByKey['f-wide-desk:m1'];
+  assert.strictEqual(new Set(deskFanInYs).size, 4, 'desktop 4-parent fan-in m1 receives 4 distinct arrival Y ports (no stacked arrowheads)');
+  for (const ay of deskFanInYs) {
+    assert(ay > deskM1.y && ay < deskM1.bottom, 'desktop fan-in arrival Y ' + ay + ' stays strictly inside m1 vertical bounds');
+  }
   for (let i = 0; i < wideDeskLayout.nodes.length; i++) {
     for (let j = i + 1; j < wideDeskLayout.nodes.length; j++) {
-      assert(!boxesOverlap(wideDeskLayout.nodes[i], wideDeskLayout.nodes[j]), 'P1-7 desktop split layout has zero overlapping node boxes');
+      assert(!boxesOverlap(wideDeskLayout.nodes[i], wideDeskLayout.nodes[j]), 'desktop wide wave has zero overlapping node boxes');
     }
   }
   for (const e of wideDeskLayout.intraEdges) {
     const s = wideDeskLayout.nodesByKey[e.runId + ':' + e.from];
     const d = wideDeskLayout.nodesByKey[e.runId + ':' + e.to];
-    assert(s.right < d.x && s.zone <= d.zone, 'P1-7 desktop split edge ' + e.from + '->' + e.to + ' stays strictly L->R and preserves 2-zone separation');
+    assert(s.right < d.x && s.zone <= d.zone, 'desktop wide wave edge ' + e.from + '->' + e.to + ' stays strictly L->R');
   }
 
-  // Mobile: 3 parallel nodes in Zone 0 AND 3 parallel nodes in Zone 1 (> MAX_NODES_PER_ROW_COMPACT = 2).
+  // Mobile: root mr0 -> 4 parallel siblings {a1, a2, a3, a4} -> join jm (Bottom -> Top).
+  // All 4 siblings share the EXACT SAME row (no artificial splitting at 2) and use clean adjacent bezier-v curves!
   const wideMobileRun = {
     id: 'f-wide-mob', title: 'Wide Mobile Wave', status: 'running', created_at: 109,
     nodes: [
-      { id: 'p1', kind: 'agent', wave_index: 1, title: 'P1', status: 'done' },
-      { id: 'p2', kind: 'agent', wave_index: 1, title: 'P2', status: 'done' },
-      { id: 'p3', kind: 'agent', wave_index: 1, title: 'P3', status: 'done' },
+      { id: 'mr0', kind: 'agent', wave_index: 1, title: 'MRoot', status: 'done' },
       { id: 'a1', kind: 'agent', wave_index: 2, title: 'A1', status: 'running' },
       { id: 'a2', kind: 'agent', wave_index: 2, title: 'A2', status: 'running' },
       { id: 'a3', kind: 'exec', wave_index: 2, title: 'A3', status: 'running' },
+      { id: 'a4', kind: 'exec', wave_index: 2, title: 'A4', status: 'running' },
       { id: 'jm', kind: 'select', wave_index: 3, title: 'JoinM', status: 'queued' }
     ],
     edges: [
-      { from: 'p1', to: 'a1' },
-      { from: 'p2', to: 'a2' },
-      { from: 'p3', to: 'a3' },
+      { from: 'mr0', to: 'a1' },
+      { from: 'mr0', to: 'a2' },
+      { from: 'mr0', to: 'a3' },
+      { from: 'mr0', to: 'a4' },
       { from: 'a1', to: 'jm' },
       { from: 'a2', to: 'jm' },
-      { from: 'a3', to: 'jm' }
+      { from: 'a3', to: 'jm' },
+      { from: 'a4', to: 'jm' }
     ]
   };
   const wideMobLayout = AceLab.computeUnifiedFlowLayout([wideMobileRun], { compact: true, viewportWidth: 412, viewportHeight: 700 });
-  const mobRowCounts = new Map();
   for (const pn of wideMobLayout.nodes) {
-    mobRowCounts.set(pn.gridRow, (mobRowCounts.get(pn.gridRow) || 0) + 1);
     if (pn.zone === 0) {
-      assert(pn.gridRow < 0, 'P1-7 mobile Zone 0 node ' + pn.id + ' stays in row < 0');
-      assert(wideMobLayout.nowAnchor.y - pn.bottom >= 28, 'P1-7 mobile Zone 0 node ' + pn.id + ' keeps >= 28px above NOW');
+      assert(pn.gridRow < 0, 'mobile wide wave Zone 0 node ' + pn.id + ' stays in row < 0');
+      assert(pn.y - wideMobLayout.nowAnchor.y >= 28, 'mobile wide wave Zone 0 node ' + pn.id + ' keeps >= 28px below NOW');
     } else {
-      assert(pn.gridRow >= 0, 'P1-7 mobile Zone 1 node ' + pn.id + ' stays in row >= 0');
-      assert(pn.y - wideMobLayout.nowAnchor.y >= 28, 'P1-7 mobile Zone 1 node ' + pn.id + ' keeps >= 28px below NOW');
+      assert(pn.gridRow >= 0, 'mobile wide wave Zone 1 node ' + pn.id + ' stays in row >= 0');
+      assert(wideMobLayout.nowAnchor.y - pn.bottom >= 28, 'mobile wide wave Zone 1 node ' + pn.id + ' keeps >= 28px above NOW');
     }
   }
-  for (const [row, count] of mobRowCounts.entries()) {
-    assert(count <= 2, 'P1-7 mobile row ' + row + ' must have <= MAX_NODES_PER_ROW_COMPACT (2) nodes, got ' + count);
+  const mobSiblingRows = new Set(['a1', 'a2', 'a3', 'a4'].map(id => wideMobLayout.nodesByKey['f-wide-mob:' + id].gridRow));
+  assert.strictEqual(mobSiblingRows.size, 1, 'mobile 4 parallel siblings share the EXACT SAME row (zero artificial wrapping)');
+  assert.strictEqual(wideMobLayout.nodesByKey['f-wide-mob:a1'].gridRow, 0, 'mobile 4 parallel siblings sit at row 0');
+  assert.strictEqual(wideMobLayout.nodesByKey['f-wide-mob:jm'].gridRow, 1, 'mobile join jm sits immediately adjacent at row 1');
+  for (const sid of ['a1', 'a2', 'a3', 'a4']) {
+    const e = wideMobLayout.intraEdges.find(ed => ed.from === 'mr0' && ed.to === sid);
+    assert(e && e.kind === 'bezier-v', 'mobile root->' + sid + ' uses clean adjacent bezier-v (got ' + (e && e.kind) + ')');
   }
-  const mobZ0Rows = Array.from(new Set(['p1', 'p2', 'p3'].map(id => wideMobLayout.nodesByKey['f-wide-mob:' + id].gridRow))).sort((a, b) => a - b);
-  const mobZ1Rows = Array.from(new Set(['a1', 'a2', 'a3'].map(id => wideMobLayout.nodesByKey['f-wide-mob:' + id].gridRow))).sort((a, b) => a - b);
-  assert.deepStrictEqual(mobZ0Rows, [-2, -1], 'P1-7 mobile 3-node Zone 0 wave splits into sub-rows [-2, -1]');
-  assert.deepStrictEqual(mobZ1Rows, [0, 1], 'P1-7 mobile 3-node Zone 1 wave splits into sub-rows [0, 1]');
-  assert.strictEqual(wideMobLayout.nodesByKey['f-wide-mob:jm'].gridRow, 2, 'P1-7 mobile downstream join shifts to row 2 after split sub-rows');
+  assert(!wideMobLayout.intraEdges.some(e => e.kind === 'ortho-gutter-v'), 'mobile parallel wave has ZERO ortho-gutter-v outer detours');
+  const mobFanInXs = ['a1', 'a2', 'a3', 'a4'].map(id => {
+    const e = wideMobLayout.intraEdges.find(ed => ed.from === id && ed.to === 'jm');
+    assert(e && e.kind === 'bezier-v', 'mobile fan-in ' + id + '->jm uses bezier-v');
+    return e.points[e.points.length - 1].x;
+  });
+  const mobJm = wideMobLayout.nodesByKey['f-wide-mob:jm'];
+  assert.strictEqual(new Set(mobFanInXs).size, 4, 'mobile 4-parent fan-in jm receives 4 distinct arrival X ports (no stacked arrowheads)');
+  for (const ax of mobFanInXs) {
+    assert(ax > mobJm.x && ax < mobJm.right, 'mobile fan-in arrival X ' + ax + ' stays strictly inside jm horizontal bounds');
+  }
   for (let i = 0; i < wideMobLayout.nodes.length; i++) {
     for (let j = i + 1; j < wideMobLayout.nodes.length; j++) {
-      assert(!boxesOverlap(wideMobLayout.nodes[i], wideMobLayout.nodes[j]), 'P1-7 mobile split layout has zero overlapping node boxes');
+      assert(!boxesOverlap(wideMobLayout.nodes[i], wideMobLayout.nodes[j]), 'mobile wide wave has zero overlapping node boxes');
     }
   }
   for (const e of wideMobLayout.intraEdges) {
     const s = wideMobLayout.nodesByKey[e.runId + ':' + e.from];
     const d = wideMobLayout.nodesByKey[e.runId + ':' + e.to];
-    assert(s.bottom < d.y && s.zone <= d.zone, 'P1-7 mobile split edge ' + e.from + '->' + e.to + ' stays strictly T->B and preserves 2-zone separation');
+    assert(s.y > d.bottom && s.zone <= d.zone, 'mobile wide wave edge ' + e.from + '->' + e.to + ' stays strictly Bottom->Top');
   }
+
+  // Genuine multi-column skip edges:
+  // (a) Direct obstacle-free skip edge routes as smooth 'bezier-skip' (desktop) / 'bezier-skip-v' (mobile) through open space.
+  const openSkipRun = {
+    id: 'f-open-skip', title: 'Open Space Skip', status: 'running', created_at: 109.2,
+    nodes: [
+      { id: 'p0', kind: 'agent', wave_index: 1, title: 'P0', status: 'running' },
+      { id: 'p1', kind: 'agent', wave_index: 2, title: 'P1', status: 'queued' },
+      { id: 'p2', kind: 'agent', wave_index: 3, title: 'P2', status: 'queued' },
+      { id: 'm0', kind: 'agent', wave_index: 1, title: 'M0', status: 'running' },
+      { id: 'm1', kind: 'agent', wave_index: 2, title: 'M1', status: 'queued' },
+      { id: 'm2', kind: 'agent', wave_index: 3, title: 'M2', status: 'queued' },
+      { id: 'q0', kind: 'agent', wave_index: 1, title: 'Q0', status: 'running' },
+      { id: 'q2', kind: 'exec', wave_index: 3, title: 'Q2', status: 'queued' }
+    ],
+    edges: [
+      { from: 'p0', to: 'p1' }, { from: 'p1', to: 'p2' },
+      { from: 'm0', to: 'm1' }, { from: 'm1', to: 'm2' },
+      { from: 'm1', to: 'q2' }, { from: 'q0', to: 'q2' }
+    ]
+  };
+  for (const compact of [false, true]) {
+    const ol = AceLab.computeUnifiedFlowLayout([openSkipRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
+    const q0 = ol.nodesByKey['f-open-skip:q0'];
+    const q2 = ol.nodesByKey['f-open-skip:q2'];
+    assert.strictEqual(q2.col - q0.col, 2, 'q0->q2 spans 2 columns (compact=' + compact + ')');
+    const skip = ol.intraEdges.find(e => e.from === 'q0' && e.to === 'q2');
+    assert(skip && skip.kind === (compact ? 'bezier-skip-v' : 'bezier-skip'), 'obstacle-free skip edge q0->q2 routes as smooth ' + (compact ? 'bezier-skip-v' : 'bezier-skip') + ' (got ' + (skip && skip.kind) + ')');
+    for (let i = 0; i < skip.points.length - 1; i++) {
+      const a = skip.points[i], b = skip.points[i + 1];
+      if (!compact) assert(b.x >= a.x, 'desktop bezier-skip moves forward');
+      else assert(b.y <= a.y, 'mobile bezier-skip-v moves upward');
+      for (const midId of ['p1', 'm1']) {
+        assert(!segIntersectsBox(a.x, a.y, b.x, b.y, ol.nodesByKey['f-open-skip:' + midId]), 'bezier-skip avoids intermediate node ' + midId);
+      }
+    }
+  }
+
+  // (b) Multiple blocked skip edges sharing an outer gutter receive distinct non-overlapping lane coordinates inside board bounds.
+  const multiGutterRun = {
+    id: 'f-multi-gutter', title: 'Multi Gutter Lanes', status: 'running', created_at: 109.5,
+    nodes: [
+      { id: 'g0', kind: 'agent', wave_index: 1, title: 'G0', status: 'running' },
+      { id: 'g1', kind: 'agent', wave_index: 2, title: 'G1', status: 'queued' },
+      { id: 'g2', kind: 'agent', wave_index: 3, title: 'G2', status: 'queued' },
+      { id: 'g3', kind: 'agent', wave_index: 4, title: 'G3', status: 'queued' },
+      { id: 'g4', kind: 'exec', wave_index: 5, title: 'G4', status: 'queued' }
+    ],
+    edges: [
+      { from: 'g0', to: 'g1' }, { from: 'g1', to: 'g2' }, { from: 'g2', to: 'g3' }, { from: 'g3', to: 'g4' },
+      { from: 'g0', to: 'g2' }, { from: 'g1', to: 'g3' }, { from: 'g0', to: 'g4' }
+    ]
+  };
+  for (const compact of [false, true]) {
+    const gl = AceLab.computeUnifiedFlowLayout([multiGutterRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 300 });
+    const wantKind = compact ? 'ortho-gutter-v' : 'ortho-gutter';
+    const gutterEdges = [['g0', 'g2'], ['g1', 'g3'], ['g0', 'g4']].map(([f, t]) => {
+      const e = gl.intraEdges.find(ed => ed.from === f && ed.to === t);
+      assert(e && e.kind === wantKind && e.points.length >= 4, 'blocked skip edge ' + f + '->' + t + ' uses ' + wantKind + ' (got ' + (e && e.kind) + ')');
+      return e;
+    });
+    const laneCoords = new Set();
+    for (const ge of gutterEdges) {
+      for (const pt of ge.points) {
+        assert(pt.x >= 0 && pt.x <= gl.boardW && pt.y >= 0 && pt.y <= gl.boardH, 'gutter point (' + pt.x + ',' + pt.y + ') stays inside boardW/boardH (' + gl.boardW + 'x' + gl.boardH + ')');
+      }
+      for (let i = 0; i < ge.points.length - 1; i++) {
+        const a = ge.points[i], b = ge.points[i + 1];
+        if (!compact) assert(b.x >= a.x, 'desktop gutter edge never reverses leftward');
+        else assert(b.y <= a.y, 'mobile gutter edge never reverses downward');
+        for (const pn of gl.nodes) {
+          if (pn.id === ge.from || pn.id === ge.to) continue;
+          assert(!segIntersectsBox(a.x, a.y, b.x, b.y, pn), 'gutter edge ' + ge.from + '->' + ge.to + ' avoids node ' + pn.id);
+        }
+      }
+      // Mid segment carries the outer gutter lane coordinate (y on desktop, x on mobile)
+      const midPt = ge.points[2];
+      laneCoords.add(compact ? midPt.x : midPt.y);
+    }
+    assert.strictEqual(laneCoords.size, 3, '3 blocked skip edges sharing outer gutter receive 3 distinct non-overlapping lane coordinates (compact=' + compact + ')');
+  }
+
+  // =========================================================================
+  // 3d. Unified Workflow Track Grouping + Inferred Sequence Arrows + Bundled Fork-Join Bus
+  // =========================================================================
+  const wfRun1 = {
+    id: 'f-wf-r1', title: 'Wave 1 Plan', primary_project_id: 'proj-a',
+    origin_session_id: 's-wf-1', origin_session_title: 'Auth Refactor Session',
+    status: 'done', created_at: 200, finished_at: 220,
+    nodes: [
+      { id: 'n1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'N1 Spec', status: 'done', started_at: 200, finished_at: 210 },
+      { id: 'n2', kind: 'agent', project_id: 'proj-a', wave_index: 2, title: 'N2 Backend', status: 'done', started_at: 211, finished_at: 218 },
+      { id: 'n3', kind: 'agent', project_id: 'proj-a', wave_index: 2, title: 'N3 Frontend', status: 'done', started_at: 211, finished_at: 219 }
+    ],
+    edges: [{ from: 'n1', to: 'n2' }, { from: 'n1', to: 'n3' }]
+  };
+  const wfRun2 = {
+    id: 'f-wf-r2', title: 'Wave 2 Verify', primary_project_id: 'proj-a',
+    origin_session_id: 's-wf-1', origin_session_title: 'Auth Refactor Session',
+    status: 'running', created_at: 225,
+    nodes: [
+      { id: 'n4', kind: 'exec', project_id: 'proj-a', wave_index: 1, title: 'N4 UnitTests', status: 'running', started_at: 225 },
+      { id: 'n5', kind: 'exec', project_id: 'proj-a', wave_index: 1, title: 'N5 Lint', status: 'running', started_at: 225 }
+    ],
+    edges: []
+  };
+  for (const compact of [false, true]) {
+    const wl = AceLab.computeUnifiedFlowLayout([wfRun1, wfRun2], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
+    assert.strictEqual(wl.tracks.length, 1, 'sequential runs sharing origin_session_id merge into 1 unified workflow track (compact=' + compact + ')');
+    assert.strictEqual(wl.tracks[0].title, 'Auth Refactor Session', 'unified track uses origin_session_title');
+    assert.strictEqual(wl.tracks[0].runs.length, 2, 'unified track tracks both merged runs');
+    assert.strictEqual(wl.tracks[0].doneCount, 3, 'unified track doneCount=3');
+    assert.strictEqual(wl.tracks[0].totalCount, 5, 'unified track totalCount=5');
+    const infEdges = wl.intraEdges.filter(e => e.edgeKind === 'inferred');
+    assert.strictEqual(infEdges.length, 4, '2x2 inferred transition synthesizes 4 logical inferred edges (compact=' + compact + ')');
+    for (const ie of infEdges) {
+      const s = wl.nodesByKey[ie.fromKey];
+      const d = wl.nodesByKey[ie.toKey];
+      assert(s && d && s.zone <= d.zone, 'inferred edge ' + ie.from + '->' + ie.to + ' respects s.zone <= d.zone');
+      if (!compact) assert(s.right < d.x, 'desktop inferred edge crosses NOW strictly L->R');
+      else assert(s.y > d.bottom, 'mobile inferred edge crosses NOW strictly Bottom->Top');
+    }
+    assert(wl.busEdges.length === 5, '2x2 inferred transition emits bundled fork-join bus (2 collectors + 1 trunk + 2 distributors), got ' + wl.busEdges.length);
+    assert.strictEqual(wl.busEdges.filter(b => b.role === 'collector').length, 2, 'bus has 2 collectors');
+    assert.strictEqual(wl.busEdges.filter(b => b.role === 'trunk').length, 1, 'bus has 1 trunk');
+    assert.strictEqual(wl.busEdges.filter(b => b.role === 'distributor').length, 2, 'bus has 2 distributors');
+    for (const b of wl.busEdges) {
+      for (let i = 0; i < b.points.length - 1; i++) {
+        const p0 = b.points[i], p1 = b.points[i + 1];
+        for (const pn of wl.nodes) {
+          if (pn.id === 'n2' || pn.id === 'n3' || pn.id === 'n4' || pn.id === 'n5') continue;
+          assert(!segIntersectsBox(p0.x, p0.y, p1.x, p1.y, pn), 'bus segment avoids non-endpoint node ' + pn.id);
+        }
+      }
+    }
+  }
+
+  // Render unified workflow track header & SVG bus + verify fallback title when origin_session_title is omitted.
+  ctx.window.innerWidth = 1280;
+  AceLab.state.allFlows = [wfRun1, wfRun2];
+  AceLab.state.flowsByID = { 'f-wf-r1': wfRun1, 'f-wf-r2': wfRun2 };
+  AceLab.renderFlowView();
+  const wfHTML = dagCanvas.innerHTML;
+  assert(wfHTML.includes('class="flow-track-header"') && wfHTML.includes('Auth Refactor Session'), 'rendered .flow-track-header shows origin_session_title');
+  assert(wfHTML.includes('3/5') && wfHTML.includes('2 runs'), 'rendered .flow-track-header shows progress 3/5 and 2 runs badge');
+  assert(wfHTML.includes('data-action="flow-open-session" data-sid="s-wf-1"') && wfHTML.includes('Origin Chat'), 'rendered .flow-track-header includes Origin Chat button');
+  // Regression: track header must use the registered i18n keys flow.track_runs_badge / flow.track_progress
+  // (never the unregistered flow.runs_count) and expose aria-label on the icon-only mobile origin button.
+  assert(wfHTML.includes('>2 runs<'), 'track header runs badge renders registered flow.track_runs_badge (2 runs)');
+  assert(wfHTML.includes('>3/5 done<'), 'track header progress pill renders registered flow.track_progress (3/5 done)');
+  assert(/class="btn ghost sm flow-track-origin-btn"[^>]*title="Origin Chat"[^>]*aria-label="Origin Chat"/.test(wfHTML), 'origin chat button carries an explicit aria-label for icon-only mobile rendering');
+  AceLab.state.settings.ui_language = 'ja';
+  AceLab.renderFlowView();
+  const wfJaHTML = dagCanvas.innerHTML;
+  assert(wfJaHTML.includes('>2 フロー<'), 'track header runs badge renders Japanese flow.track_runs_badge (2 フロー)');
+  assert(wfJaHTML.includes('>3/5 完了<'), 'track header progress pill renders Japanese flow.track_progress (3/5 完了)');
+  assert(wfJaHTML.includes('aria-label="起動元チャット"'), 'origin chat button aria-label is localized in Japanese');
+  AceLab.state.settings.ui_language = 'en';
+  AceLab.renderFlowView();
+  assert(wfHTML.includes('class="flow-edge-bus ') && wfHTML.includes('data-bus-role="trunk"'), 'rendered SVG emits bundled .flow-edge-bus trunk');
+
+  const fallbackWfRun = Object.assign({}, wfRun1, { id: 'f-wf-fb', origin_session_id: 's-missing-title', origin_session_title: '' });
+  const fbLayout = AceLab.computeUnifiedFlowLayout([fallbackWfRun], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(fbLayout.tracks[0].title, 'Wave 1 Plan', 'workflow track title falls back to run.title when origin_session_title is absent');
+
+  // Different origin_session_id runs stay separate tracks and NEVER get cross-linked; standalone null runs stay separate.
+  const wfOtherSession = {
+    id: 'f-wf-other', title: 'Other Session Run', origin_session_id: 's-wf-2', origin_session_title: 'Billing Session',
+    status: 'running', created_at: 230,
+    nodes: [{ id: 'o1', kind: 'agent', wave_index: 1, title: 'O1', status: 'running' }], edges: []
+  };
+  const sepSessionLayout = AceLab.computeUnifiedFlowLayout([wfRun1, wfOtherSession], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(sepSessionLayout.tracks.length, 2, 'runs with different origin_session_id stay in 2 separate tracks');
+  assert.strictEqual(sepSessionLayout.intraEdges.filter(e => e.edgeKind === 'inferred').length, 0, 'different origin_session_id tracks never get cross-linked');
+
+  const standaloneA = { id: 'f-sa', title: 'Standalone A', origin_session_id: null, status: 'done', created_at: 240, nodes: [{ id: 'sa1', kind: 'agent', wave_index: 1, title: 'SA1', status: 'done' }], edges: [] };
+  const standaloneB = { id: 'f-sb', title: 'Standalone B', origin_session_id: null, status: 'running', created_at: 245, nodes: [{ id: 'sb1', kind: 'agent', wave_index: 1, title: 'SB1', status: 'running' }], edges: [] };
+  const standaloneLayout = AceLab.computeUnifiedFlowLayout([standaloneA, standaloneB], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(standaloneLayout.tracks.length, 2, 'standalone runs with origin_session_id=null stay in separate tracks');
+  assert.strictEqual(standaloneLayout.intraEdges.length, 0, 'standalone null runs never get cross-linked');
+
+  // Within a single run: strictly sequential disconnected components get Hasse inferred edges (no transitive shortcuts),
+  // while concurrent same-wave components stay parallel siblings inside the same track.
+  const intraSeqRun = {
+    id: 'f-intra-seq', title: 'Intra Sequential Waves', status: 'running', created_at: 250,
+    nodes: [
+      { id: 'c1', kind: 'agent', wave_index: 1, title: 'Wave1', status: 'done', started_at: 100, finished_at: 110 },
+      { id: 'c2', kind: 'exec', wave_index: 2, title: 'Wave2', status: 'done', started_at: 115, finished_at: 125 },
+      { id: 'c3', kind: 'agent', wave_index: 3, title: 'Wave3', status: 'running', started_at: 130 }
+    ],
+    edges: []
+  };
+  const intraSeqLayout = AceLab.computeUnifiedFlowLayout([intraSeqRun], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(intraSeqLayout.tracks.length, 1, 'single-run sequential components share 1 track');
+  const seqPairs = Array.from(intraSeqLayout.intraEdges.filter(e => e.edgeKind === 'inferred').map(e => e.from + '->' + e.to)).sort();
+  assert.deepStrictEqual(seqPairs, ['c1->c2', 'c2->c3'], 'Hasse transitive reduction infers c1->c2 and c2->c3 without transitive c1->c3');
+
+  const intraConcRun = {
+    id: 'f-intra-conc', title: 'Intra Concurrent Same Wave', status: 'running', created_at: 260,
+    nodes: [
+      { id: 'k1', kind: 'agent', wave_index: 1, title: 'Conc1', status: 'running', started_at: 100 },
+      { id: 'k2', kind: 'agent', wave_index: 1, title: 'Conc2', status: 'running', started_at: 101 }
+    ],
+    edges: []
+  };
+  const intraConcLayout = AceLab.computeUnifiedFlowLayout([intraConcRun], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(intraConcLayout.tracks.length, 1, 'concurrent same-wave components stay in 1 workflow track');
+  assert.strictEqual(intraConcLayout.intraEdges.length, 0, 'concurrent same-wave components stay parallel siblings with 0 inferred edges');
+
+  // Connected-chain highlight crosses BOTH explicit (n1->n2) AND inferred (n2->n4, n2->n5) edges inside the unified workflow!
+  AceLab.state.allFlows = [wfRun1, wfRun2, wfOtherSession];
+  AceLab.state.flowsByID = { 'f-wf-r1': wfRun1, 'f-wf-r2': wfRun2, 'f-wf-other': wfOtherSession };
+  flowsFixture = [wfRun1, wfRun2, wfOtherSession];
+  clickAction({ action: 'inspect-node', runId: 'f-wf-r1', nodeId: 'n2' });
+  await flush(6);
+  const wfChainHTML = dagCanvas.innerHTML;
+  for (const activeId of ['n1', 'n2', 'n4', 'n5']) {
+    assert(new RegExp('class="dag-node [^"]*chain-active[^"]*"[^>]*data-node-id="' + activeId + '"').test(wfChainHTML), 'unified workflow chain highlights ' + activeId + ' across explicit+inferred edges');
+  }
+  for (const dimId of ['n3', 'o1']) {
+    assert(new RegExp('class="dag-node [^"]*chain-dim[^"]*"[^>]*data-node-id="' + dimId + '"').test(wfChainHTML), 'unified workflow chain dims unrelated node ' + dimId);
+  }
+  assert(wfChainHTML.includes('flow-edge-bus') && wfChainHTML.includes('inferred chain-active'), 'unified workflow chain highlights inferred bus segments with chain-active');
+  clickAction({ action: 'close-inspector' });
 
   // =========================================================================
   // 4. Blocked State & Connected-Chain Highlight
@@ -10185,17 +10460,40 @@ async function flush(ticks = 12) {
   assert.strictEqual(dagCanvas.scrollLeft, expectedFocusLeft, 'desktop scrollToNow(false) still centers scrollLeft');
   assert.strictEqual(dagCanvas.scrollTop, tallLayout.boardH - 400, 'desktop scrollToNow(false) clamps overflowing scrollTop to maxTop');
 
-  // Focusing a run via select-flow-run adds .focused-run and pans to that run without hiding sibling tracks.
+  // Focusing a run via open-flow adds .focused-run and pans to that run without hiding sibling tracks.
+  flowsFixture = tallRuns;
   dagCanvas.scrollLeft = 0;
   dagCanvas.scrollTop = 0;
-  clickAction({ action: 'select-flow-run', fid: 'f-tall-1' });
+  clickAction({ action: 'open-flow', runId: 'f-tall-1' });
+  await flush(10);
   const focusedTallHTML = dagCanvas.innerHTML;
   assert(!focusedTallHTML.includes('flow-cluster'), 'focused multi-track view renders zero .flow-cluster boxes');
-  assert(/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-tall-1"/.test(focusedTallHTML), 'select-flow-run adds .focused-run to f-tall-1');
-  assert(focusedTallHTML.includes('data-run-id="f-tall-8"'), 'select-flow-run keeps sibling tracks visible');
-  assert(dagCanvas.scrollTop > 0, 'select-flow-run pans #dag-canvas vertically toward bottom-most track f-tall-1');
-  clickAction({ action: 'select-flow-run', fid: 'ALL' });
-  assert(!dagCanvas.innerHTML.includes('focused-run'), 'select-flow-run ALL clears .focused-run');
+  assert(/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-tall-1"/.test(focusedTallHTML), 'open-flow adds .focused-run to f-tall-1');
+  assert(focusedTallHTML.includes('data-run-id="f-tall-8"'), 'open-flow keeps sibling tracks visible');
+  assert(dagCanvas.scrollTop > 0, 'open-flow pans #dag-canvas vertically toward bottom-most track f-tall-1');
+  AceLab.state.focusedRunId = null;
+  AceLab.renderFlowView();
+  assert(!dagCanvas.innerHTML.includes('focused-run'), 'clearing focusedRunId removes .focused-run');
+
+  // Verify mobile NOW jump button directional labels for Bottom -> Top orientation:
+  // scrolled down into Zone 0 -> '↑ NOW', scrolled up into Zone 1 -> '↓ NOW'.
+  ctx.window.innerWidth = 412;
+  dagCanvas.clientWidth = 390;
+  dagCanvas.clientHeight = 260;
+  AceLab.renderFlowView({ recenterNow: true });
+  const mobTallLayout = AceLab.computeUnifiedFlowLayout(tallRuns, { compact: true, viewportWidth: 390, viewportHeight: 260 });
+  assert(mobTallLayout.nowAnchor && mobTallLayout.nowAnchor.orientation === 'horizontal', 'mobile tall layout sets horizontal NOW anchor');
+  dagCanvas.scrollTop = Math.max(0, mobTallLayout.boardH - 260);
+  AceLab.updateNowButtonState();
+  assert.strictEqual(getEl('nowBtn').classList.contains('show'), true, 'mobile NOW button visible when scrolled down into Zone 0');
+  assert.strictEqual(getEl('nowBtnLabel').textContent, '↑ NOW', 'mobile NOW button shows ↑ NOW when scrolled down into Zone 0');
+  dagCanvas.scrollTop = 0;
+  AceLab.updateNowButtonState();
+  assert.strictEqual(getEl('nowBtn').classList.contains('show'), true, 'mobile NOW button visible when scrolled up into Zone 1');
+  assert.strictEqual(getEl('nowBtnLabel').textContent, '↓ NOW', 'mobile NOW button shows ↓ NOW when scrolled up into Zone 1');
+  ctx.window.innerWidth = 1280;
+  dagCanvas.clientWidth = 600;
+  dagCanvas.clientHeight = 400;
 
   // =========================================================================
   // 6. Quick Launch Bar (#flow-quick-bar)
@@ -11520,6 +11818,55 @@ async function flush(ticks = 12) {
   assert.deepStrictEqual(addPayload.nodes[1].depends_on, ['followup-1'], 'followup-verify depends on followup-1');
   assert.strictEqual(AceLab.state.modalKind, null, 'modal closed after successful add-nodes submit');
   assert(AceLab.state.flowsByID['f-existing'].nodes.some(n => n.id === 'followup-verify'), 'f-existing refreshed with appended nodes');
+
+  // =========================================================================
+  // 7. Localized Flow Modal Presets & Default Titles (JA vs EN)
+  // =========================================================================
+  AceLab.state.settings = Object.assign({}, AceLab.state.settings, { ui_language: 'ja' });
+  AceLab.state.currentSessionId = null;
+  AceLab.state.currentSession = null;
+  clickAction({ action: 'open-flow-create' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.flowBuilder.title, '実装フロー', 'JA default flow title is 実装フロー');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].title, 'エージェント作業', 'JA single preset default node title is エージェント作業');
+  clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes, n => n.title), ['タスク A', 'タスク B'], 'JA parallel preset renders タスク A & タスク B');
+  clickAction({ action: 'flow-builder-preset', preset: 'impl-verify' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes, n => n.title), ['実装', '検証'], 'JA impl-verify preset renders 実装 & 検証');
+  clickAction({ action: 'flow-builder-preset', preset: 'exec' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes, n => n.title), ['コマンド実行'], 'JA exec preset renders コマンド実行');
+  clickAction({ action: 'flow-builder-add-node', kind: 'agent' });
+  clickAction({ action: 'flow-builder-add-node', kind: 'exec' });
+  clickAction({ action: 'flow-builder-add-node', kind: 'select' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes.slice(1), n => n.title), ['タスク 2', '検証 3', '選択 4'], 'JA Add Node generates タスク 2, 検証 3, 選択 4');
+  clickAction({ action: 'close-modal' });
+
+  clickAction({ action: 'open-flow-add-node', runId: 'f-existing', parentNodeId: 'e2' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].title, '後続タスク', 'JA Follow-up Task seed title is 後続タスク');
+  clickAction({ action: 'close-modal' });
+
+  AceLab.state.settings = Object.assign({}, AceLab.state.settings, { ui_language: 'en' });
+  clickAction({ action: 'open-flow-create' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.flowBuilder.title, 'Implementation Flow', 'EN default flow title is Implementation Flow');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].title, 'Agent Task', 'EN single preset default node title is Agent Task');
+  clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes, n => n.title), ['Task A', 'Task B'], 'EN parallel preset renders Task A & Task B');
+  clickAction({ action: 'flow-builder-preset', preset: 'impl-verify' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes, n => n.title), ['Implement', 'Verify'], 'EN impl-verify preset renders Implement & Verify');
+  clickAction({ action: 'flow-builder-preset', preset: 'exec' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes, n => n.title), ['Run Command'], 'EN exec preset renders Run Command');
+  clickAction({ action: 'flow-builder-add-node', kind: 'agent' });
+  clickAction({ action: 'flow-builder-add-node', kind: 'exec' });
+  clickAction({ action: 'flow-builder-add-node', kind: 'select' });
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes.slice(1), n => n.title), ['Task 2', 'Verify 3', 'Select 4'], 'EN Add Node generates Task 2, Verify 3, Select 4');
+  clickAction({ action: 'close-modal' });
+
+  clickAction({ action: 'open-flow-add-node', runId: 'f-existing', parentNodeId: 'e2' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].title, 'Follow-up Task', 'EN Follow-up Task seed title is Follow-up Task');
+  clickAction({ action: 'close-modal' });
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
