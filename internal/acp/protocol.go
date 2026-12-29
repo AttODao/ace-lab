@@ -99,24 +99,55 @@ type AgentCapabilities struct {
 }
 
 // InitializeResult matches the ACP initialize result schema.
+// AgentCapabilities.Meta is kept as raw JSON per namespace so that engine-specific
+// _meta namespaces (see config.EngineSpec.EffectiveACPDialect) can be negotiated
+// without hardcoding a single vendor key.
 type InitializeResult struct {
 	ProtocolVersion   int `json:"protocolVersion"`
 	AgentCapabilities struct {
-		PromptCapabilities PromptCapabilities `json:"promptCapabilities"`
-		Meta               struct {
-			Antigravity struct {
-				SystemPrompt struct {
-					Append bool `json:"append"`
-				} `json:"systemPrompt"`
-			} `json:"antigravity"`
-		} `json:"_meta"`
+		PromptCapabilities PromptCapabilities         `json:"promptCapabilities"`
+		Meta               map[string]json.RawMessage `json:"_meta,omitempty"`
 	} `json:"agentCapabilities"`
 }
 
-// ParsedCapabilities extracts normalized capability flags from InitializeResult.
+// defaultSystemPromptMetaNamespace is the ACP _meta namespace used when an engine
+// dialect does not configure one explicitly.
+const defaultSystemPromptMetaNamespace = "antigravity"
+
+// SupportsSystemPromptAppend reports whether the agent advertised
+// _meta.<namespace>.systemPrompt.append in its initialize capabilities.
+// An empty namespace falls back to the canonical "antigravity" namespace.
+func (r InitializeResult) SupportsSystemPromptAppend(namespace string) bool {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultSystemPromptMetaNamespace
+	}
+	raw, ok := r.AgentCapabilities.Meta[ns]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	var probe struct {
+		SystemPrompt struct {
+			Append bool `json:"append"`
+		} `json:"systemPrompt"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return false
+	}
+	return probe.SystemPrompt.Append
+}
+
+// ParsedCapabilities extracts normalized capability flags from InitializeResult
+// using the default _meta namespace.
 func (r InitializeResult) ParsedCapabilities() AgentCapabilities {
+	return r.ParsedCapabilitiesForNamespace("")
+}
+
+// ParsedCapabilitiesForNamespace extracts normalized capability flags from
+// InitializeResult for the given _meta namespace (empty selects the default).
+func (r InitializeResult) ParsedCapabilitiesForNamespace(namespace string) AgentCapabilities {
 	return AgentCapabilities{
-		SystemPromptAppend: r.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append,
+		SystemPromptAppend: r.SupportsSystemPromptAppend(namespace),
 		Prompt:             r.AgentCapabilities.PromptCapabilities,
 	}
 }
@@ -218,13 +249,24 @@ type SessionNewParams struct {
 	Meta       map[string]any  `json:"_meta,omitempty"`
 }
 
-// BuildSystemPromptMeta returns the _meta object carrying the frozen static prefix append.
+// BuildSystemPromptMeta returns the _meta object carrying the frozen static prefix append
+// under the default _meta namespace.
 func BuildSystemPromptMeta(staticPrefix string) map[string]any {
+	return BuildSystemPromptMetaWithNamespace(staticPrefix, "")
+}
+
+// BuildSystemPromptMetaWithNamespace returns the _meta object carrying the frozen static
+// prefix append under the given engine _meta namespace (empty selects the default).
+func BuildSystemPromptMetaWithNamespace(staticPrefix, namespace string) map[string]any {
 	if staticPrefix == "" {
 		return nil
 	}
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = defaultSystemPromptMetaNamespace
+	}
 	return map[string]any{
-		"antigravity": map[string]any{
+		ns: map[string]any{
 			"systemPrompt": map[string]any{
 				"append": staticPrefix,
 			},

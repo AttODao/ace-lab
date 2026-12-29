@@ -81,12 +81,14 @@ type HookSpec struct {
 	Stop           []HookCommandHandler `json:"Stop,omitempty"`
 }
 
-// HooksFile is the JSON schema written to <runtimeDir>/add-dirs/<sessionID>/.agents/hooks.json.
+// HooksFile is the JSON schema written to <runtimeDir>/add-dirs/<sessionID>/<HooksRelPath>
+// (default .agents/hooks.json).
 type HooksFile struct {
 	Hooks HookSpec `json:"hooks"`
 }
 
-// WriteAddDirHooks writes <runtimeDir>/add-dirs/<safe_session_id>/.agents/hooks.json (0600)
+// WriteAddDirHooks writes <runtimeDir>/add-dirs/<safe_session_id>/<HooksRelPath> (0600),
+// where HooksRelPath comes from spec.EffectiveACPDialect() (default .agents/hooks.json),
 // without touching the git worktree. Returns "" if neither PreToolUse nor MidTurnSteer is enabled.
 func WriteAddDirHooks(runtimeDir, sessionID, hookBin string, hookArgsPrefix []string, spec config.EngineSpec) (string, error) {
 	if !spec.SupportsPreToolUseHook && !spec.SupportsMidTurnSteer {
@@ -114,9 +116,10 @@ func writeAddDirHooksInDir(addDir, hookBin string, hookArgsPrefix []string, spec
 	if len(prefix) == 0 && filepath.Base(hookBin) != "ace-ctl" {
 		prefix = []string{"ctl"}
 	}
-	agentsDir := filepath.Join(addDir, ".agents")
-	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
-		return "", fmt.Errorf("acp: mkdir add-dir .agents: %w", err)
+	hooksRelPath := spec.EffectiveACPDialect().HooksRelPath
+	hooksDir := filepath.Dir(filepath.Join(addDir, hooksRelPath))
+	if err := os.MkdirAll(hooksDir, 0o700); err != nil {
+		return "", fmt.Errorf("acp: mkdir add-dir hooks dir: %w", err)
 	}
 
 	var hookSpec HookSpec
@@ -152,7 +155,7 @@ func writeAddDirHooksInDir(addDir, hookBin string, hookArgsPrefix []string, spec
 		return "", fmt.Errorf("acp: marshal hooks.json: %w", err)
 	}
 	data = append(data, '\n')
-	if err := writeFileAtomic0600(filepath.Join(agentsDir, "hooks.json"), data); err != nil {
+	if err := writeFileAtomic0600(filepath.Join(addDir, hooksRelPath), data); err != nil {
 		return "", fmt.Errorf("acp: write hooks.json: %w", err)
 	}
 	return addDir, nil
