@@ -194,6 +194,8 @@ func externalCredentialFile(rawPath string) (string, os.FileInfo) {
 }
 
 // readCredentialKey reads a bounded credential file and returns the trimmed key.
+// A file that cannot be read or closed is reported as "no key" so callers fall through
+// to the next credential source instead of failing the request.
 func readCredentialKey(path string) (string, bool) {
 	if strings.TrimSpace(path) == "" {
 		return "", false
@@ -202,11 +204,15 @@ func readCredentialKey(path string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	defer func() {
-		_ = f.Close()
-	}()
 	buf := make([]byte, credentialHintReadBytes)
-	n, _ := f.Read(buf)
+	n, rerr := f.Read(buf)
+	cerr := f.Close()
+	if rerr != nil && !errors.Is(rerr, io.EOF) {
+		return "", false
+	}
+	if cerr != nil {
+		return "", false
+	}
 	key := strings.Trim(string(buf[:max(n, 0)]), "\r\n")
 	if strings.TrimSpace(key) == "" {
 		return "", false
@@ -322,37 +328,46 @@ func (s *Server) publishCredentialsUpdated() {
 
 // writeCredentialFileAtomic writes key to a temp file inside dir, fsyncs it, and renames it
 // onto target so readers observe either the old or the new credential, never a partial one.
-func writeCredentialFileAtomic(dir, target, key string) error {
+// Cleanup failures (close, temp-file removal) are joined into the returned error instead of
+// being discarded.
+func writeCredentialFileAtomic(dir, target, key string) (err error) {
 	tmp, err := os.CreateTemp(dir, ".credential-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
 	cleanup := true
+	// closeTmp closes tmp on a failure path and joins the close error with the cause that
+	// triggered the cleanup, so a close failure is never silently swallowed.
+	closeTmp := func(cause error) error {
+		if cerr := tmp.Close(); cerr != nil {
+			return errors.Join(cause, cerr)
+		}
+		return cause
+	}
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			if rerr := os.Remove(tmpName); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				err = errors.Join(err, rerr)
+			}
 		}
 	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
+	if cerr := tmp.Chmod(0o600); cerr != nil {
+		return closeTmp(cerr)
 	}
-	if _, err := tmp.Write([]byte(key)); err != nil {
-		_ = tmp.Close()
-		return err
+	if _, werr := tmp.Write([]byte(key)); werr != nil {
+		return closeTmp(werr)
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	if serr := tmp.Sync(); serr != nil {
+		return closeTmp(serr)
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return err
+	if cerr := tmp.Close(); cerr != nil {
+		return cerr
 	}
 	cleanup = false
+	if rerr := os.Rename(tmpName, target); rerr != nil {
+		return rerr
+	}
 	return nil
 }
 
@@ -541,9 +556,13 @@ func (s *Server) handleTestEngineCredential(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer func() {
-		_ = resp.Body.Close()
+		if cerr := resp.Body.Close(); cerr != nil {
+			s.reportErr(fmt.Errorf("server: close credential probe response body: %w", cerr))
+		}
 	}()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, credentialProbeDrainBytes))
+	if _, derr := io.Copy(io.Discard, io.LimitReader(resp.Body, credentialProbeDrainBytes)); derr != nil {
+		s.reportErr(fmt.Errorf("server: drain credential probe response body: %w", derr))
+	}
 	okStatus := resp.StatusCode >= 200 && resp.StatusCode < 300
 	s.writeJSON(w, http.StatusOK, credentialTestResponse{
 		OK:         okStatus,

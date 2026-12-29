@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"path/filepath"
 	"regexp"
@@ -380,10 +381,14 @@ func (g *GateRunner) runReviewRound(ctx context.Context, req GateRunRequest, rou
 	out := reviewRoundResult{}
 	swarm := g.startReviewSwarm(ctx, req, worktreePath, primaryProjectID)
 	// Guarantee cancel + join before this round returns to the caller, so AutoReturnFn and
-	// every Stage 1 fail/error return never race a live swarm goroutine.
+	// every Stage 1 fail/error return never race a live swarm goroutine. The swarm stays
+	// fail-open: a cleanup join error is logged, never propagated into the round result.
 	defer func() {
-		if swarm != nil {
-			_, _ = swarm.join()
+		if swarm == nil {
+			return
+		}
+		if _, jerr := swarm.join(); jerr != nil {
+			log.Printf("gate: review swarm cleanup join: %v", jerr)
 		}
 	}()
 
