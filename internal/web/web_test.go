@@ -16013,3 +16013,355 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 		t.Fatalf("Node SPA learning loop UI test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestWebSPASwarmViewRoutingAndDeltaSync(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+
+	indexBytes, err := fs.ReadFile(staticFS, "index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	indexHTML := string(indexBytes)
+
+	for _, reqID := range []string{
+		`id="view-swarm"`,
+		`id="inline-swarm-card"`,
+		`id="rail-swarm-dot"`,
+	} {
+		if !strings.Contains(indexHTML, reqID) {
+			t.Fatalf("index.html missing required Swarm element %s", reqID)
+		}
+	}
+	bottomNavRe := regexp.MustCompile(`(?s)<nav\s+class="bottom-nav"[^>]*>(.*?)</nav>`)
+	bnMatch := bottomNavRe.FindStringSubmatch(indexHTML)
+	if len(bnMatch) < 2 {
+		t.Fatal("index.html missing <nav class=\"bottom-nav\"> block")
+	}
+	buttonRe := regexp.MustCompile(`<button\b`)
+	if got := len(buttonRe.FindAllString(bnMatch[1], -1)); got != 5 {
+		t.Fatalf(".bottom-nav has %d buttons, want strictly 5", got)
+	}
+
+	cssBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+	for _, wantSel := range []string{
+		".inline-swarm-card",
+		".swarm-run-pills",
+		".swarm-run-header",
+		".swarm-run-title",
+		".swarm-metrics",
+		".swarm-drift-banner",
+		".swarm-steer-bar",
+		".swarm-members-grid",
+		".swarm-member-card",
+		".swarm-member-preview",
+		".swarm-sev-group",
+		".swarm-sev-group-head",
+		".swarm-finding-row",
+		".swarm-finding-fix",
+		".swarm-details-group",
+		".swarm-details",
+		".popover-quota-row",
+		".quota-bucket-row",
+		".node-model-badge",
+	} {
+		if !strings.Contains(cleanCSS, wantSel) {
+			t.Fatalf("app.css missing required Swarm/Quota/Flow selector %s", wantSel)
+		}
+	}
+	if len(extractMediaBlocks(cleanCSS, "(max-width: 760px)")) == 0 {
+		t.Fatal("app.css missing responsive @media (max-width: 760px) block for Swarm layout")
+	}
+	if hits := auditFontSizes("app.css", cleanCSS); len(hits) != 0 {
+		t.Fatalf("app.css font-size < 11.5px violations:\n%s", strings.Join(hits, "\n"))
+	}
+	if m := regexp.MustCompile(`(?i)\btransition(?:-property)?\s*:[^;{}]*\ball\b`).FindString(cleanCSS); m != "" {
+		t.Fatalf("app.css must contain zero 'transition: all' declarations, found %q", m)
+	}
+
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 600, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener() {}, removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const viewSwarm = getEl('view-swarm');
+const railChatBtn = makeEl('rail-chat-btn', 'button'); railChatBtn.dataset.view = 'chat'; railChatBtn.classList.add('rail-btn', 'active');
+const railSwarmBtn = makeEl('rail-swarm-btn', 'button'); railSwarmBtn.dataset.view = 'swarm'; railSwarmBtn.classList.add('rail-btn');
+const bnavMoreBtn = getEl('bnav-more-btn'); bnavMoreBtn.classList.add('bnav-btn');
+
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const hashHistory = [];
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#swarm/run-123' };
+
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const swarmsFixture = [
+  {
+    id: 'run-other', origin_session_id: 'sess-other', kind: 'custom', title: 'Archived Audit',
+    status: 'done', member_count: 2, done_count: 2, est_cost_usd: 0.04, created_at: 1700000050
+  },
+  {
+    id: 'run-123', origin_session_id: 'sess-1', kind: 'review', preset: 'multi-lens',
+    isolation_mode: 'blind', title: 'Security & Concurrency Swarm', status: 'running',
+    member_count: 2, done_count: 0, est_cost_usd: 0.02, created_at: 1700000100
+  }
+];
+const swarmDetail123 = {
+  id: 'run-123', origin_session_id: 'sess-1', kind: 'review', preset: 'multi-lens',
+  isolation_mode: 'blind', title: 'Security & Concurrency Swarm', goal: 'Audit locking and auth paths',
+  status: 'running', quorum: 2, max_cost_usd: 1.5, est_cost_usd: 0.02, created_at: 1700000100,
+  members: [
+    {
+      member_id: 'lens-sec', role_kind: 'lens', title: 'Security Lens', status: 'running', phase: 'reading',
+      engine_id: 'engine-a', model_id: 'model-lens-1', effort: 'high',
+      tool_calls: 2, input_tokens: 4000, cached_input_tokens: 2000, output_tokens: 180, est_cost_usd: 0.01
+    },
+    {
+      member_id: 'anchor-1', role_kind: 'anchor', title: 'Anchor Judge', status: 'queued', phase: 'waiting',
+      engine_id: 'engine-b', model_id: 'model-anchor-1', effort: 'high',
+      tool_calls: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, est_cost_usd: 0
+    }
+  ],
+  entries: []
+};
+const quotaBucketsFixture = [
+  {
+    bucket: 'tier-primary', mode: 'budget_rate', allowed: true, quota_warning: true,
+    daily_used_usd: 4.25, daily_limit_usd: 5.0, rolling_24h_used_usd: 4.25, rolling_24h_limit_usd: 6.0,
+    monthly_used_usd: 18.5, monthly_limit_usd: 50.0, cache_hit_ratio_24h: 0.72,
+    fallback_engine: 'engine-b', fallback_model: 'model-fallback', fallback_effort: 'medium',
+    reason: 'Approaching daily soft budget'
+  }
+];
+const sessObj = {
+  id: 'sess-1', title: 'Primary Session', monogram: 'GN', accent_token: 'neutral',
+  attention_state: 'idle', updated_at: 1700000100
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS,
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 1, active_swarms: 1 },
+        quota: [{ provider: 'tier-primary', remaining_ratio: 0.15 }],
+        quota_buckets: JSON.parse(JSON.stringify(quotaBucketsFixture)),
+        swarms: JSON.parse(JSON.stringify(swarmsFixture)),
+        offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessObj] },
+        active_flows: [], events_delta: [], latest_seq: 120
+      });
+    }
+    if (url === '/api/v1/swarms') return makeResp(200, { swarms: JSON.parse(JSON.stringify(swarmsFixture)) });
+    if (url.startsWith('/api/v1/swarms/run-123')) return makeResp(200, JSON.parse(JSON.stringify(swarmDetail123)));
+    if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
+    if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: sessObj, events: [], checkpoints: [], prompt_queue: [] });
+    if (url === '/api/v1/ops') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], scheduled_jobs: [], knowledge_proposals: [],
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} }
+      });
+    }
+    return makeResp(404, { error: 'unhandled route: ' + url });
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: (sel) => {
+      if (sel === '.view') return [viewChat, viewSwarm];
+      if (sel === '.rail-btn, .bnav-btn') return [railChatBtn, railSwarmBtn, bnavMoreBtn];
+      return [];
+    },
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { hashHistory.push(String(nextHash)); winLocation.hash = String(nextHash); } },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+
+(async () => {
+  await flush(64);
+
+  // 1. Booting #swarm/run-123 selects view 'swarm' and preserves currentSwarmId === 'run-123'.
+  assert.strictEqual(AceLab.state.view, 'swarm', 'boot hash #swarm/run-123 selects view "swarm"');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-123', 'boot hash #swarm/run-123 sets state.currentSwarmId="run-123"');
+  assert.strictEqual(viewSwarm.classList.contains('active'), true, '#view-swarm marked active');
+  assert.strictEqual(viewChat.classList.contains('active'), false, '#view-chat inactive');
+  assert.strictEqual(bnavMoreBtn.classList.contains('active'), true, '#bnav-more-btn active for swarm view');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#swarm/run-123', 'URL hash preserved as #swarm/run-123');
+  assert(getEl('swarm-host').innerHTML.includes('Security &amp; Concurrency Swarm'), 'swarm view renders run-123 title');
+
+  // 2. Bootstrap hydration populates state.swarms, state.quotaBuckets, indicators, inline card, and workers popover telemetry.
+  assert.strictEqual(AceLab.state.swarms.length, 2, 'bootstrap hydrated state.swarms');
+  assert.strictEqual(AceLab.state.quotaBuckets.length, 1, 'bootstrap hydrated state.quotaBuckets');
+  assert.strictEqual(AceLab.state.quotaBuckets[0].bucket, 'tier-primary', 'quotaBuckets retains bucket name');
+  assert.strictEqual(getEl('rail-swarm-dot').hidden, false, '#rail-swarm-dot shown for active swarm');
+  assert.strictEqual(getEl('bnav-more-badge').hidden, false, '#bnav-more-badge shown for active swarm');
+  assert.strictEqual(getEl('bnav-more-badge').textContent, '1', '#bnav-more-badge shows 1 active swarm');
+
+  const inlineCard = getEl('inline-swarm-card');
+  assert.strictEqual(inlineCard.hidden, false, '#inline-swarm-card visible for session-bound swarm');
+  assert(inlineCard.innerHTML.includes('Security &amp; Concurrency Swarm') && inlineCard.innerHTML.includes('0/2 members') && inlineCard.innerHTML.includes('data-swarm-id="run-123"'), '#inline-swarm-card renders title, progress, and open-swarm-view action');
+
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  const popHost = getEl('popover-host');
+  assert.strictEqual(popHost.hidden, false, 'workers popover opens');
+  assert(popHost.innerHTML.includes('popover-quota-list') && popHost.innerHTML.includes('popover-quota-row'), 'workers popover renders quota bucket list');
+  assert(popHost.innerHTML.includes('tier-primary') && popHost.innerHTML.includes('$4.25/$5.00/d') && popHost.innerHTML.includes('24h cache 72%'), 'workers popover renders bucket spend & cache ratio');
+  assert(popHost.innerHTML.includes('fallback → engine-b/model-fallback (medium)'), 'workers popover renders quota fallback badge');
+  AceLab.closePopover(false);
+
+  // 3. WS swarm_member_delta updates member progress & live preview without dropping behind wsSnapshotFloorSeq.
+  assert.strictEqual(AceLab.state.wsSnapshotFloorSeq, 120, 'wsSnapshotFloorSeq initialized from bootstrap latest_seq=120');
+  assert(wsInstances.length > 0, 'WebSocket connected after bootstrap');
+  const ws = wsInstances[wsInstances.length - 1];
+
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-123', member_id: 'lens-sec', phase: 'analyzing', status: 'running',
+        tool_calls: 7, text_preview: 'Checking mutex lock ordering in handler.go',
+        input_tokens: 12000, cached_input_tokens: 9000, output_tokens: 640, est_cost_usd: 0.035,
+        ts_ms: 1700000200000
+      })
+    })
+  });
+  const liveSnap1 = AceLab.state.swarmMemberDeltas['run-123']['lens-sec'];
+  assert(liveSnap1 && liveSnap1.tool_calls === 7 && liveSnap1.phase === 'analyzing', 'seq=0 swarm_member_delta accepted despite wsSnapshotFloorSeq=120');
+  assert.strictEqual(AceLab.state.wsSnapshotFloorSeq, 120, 'swarm_member_delta preserves wsSnapshotFloorSeq');
+  assert.strictEqual(AceLab.state.lastSeq, 120, 'swarm_member_delta preserves lastSeq');
+  assert(AceLab.state.currentSwarm && Array.isArray(AceLab.state.currentSwarm.members) && AceLab.state.currentSwarm.members.length === 2, 'currentSwarm detail hydrated with 2 members, got: ' + JSON.stringify(AceLab.state.currentSwarm));
+  const swarmHTML1 = getEl('swarm-host').innerHTML;
+  assert(swarmHTML1.includes('7 tools') && swarmHTML1.includes('in 12.0k · out 640') && swarmHTML1.includes('cache 75%'), 'swarm card reflects live delta token/tool metrics; got: ' + swarmHTML1);
+  assert(swarmHTML1.includes('analyzing') && swarmHTML1.includes('Checking mutex lock ordering in handler.go'), 'swarm card reflects live phase & preview');
+
+  // Second delta with seq=42 (still <= wsSnapshotFloorSeq=120) flushes on throttle timer; stale ts_ms is ignored.
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 42, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-123', member_id: 'lens-sec', phase: 'verifying', status: 'running',
+        tool_calls: 9, text_preview: 'Found lock inversion candidate',
+        input_tokens: 14000, cached_input_tokens: 10500, output_tokens: 800, est_cost_usd: 0.042,
+        ts_ms: 1700000205000
+      })
+    })
+  });
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-123', member_id: 'lens-sec', phase: 'stale', status: 'running',
+        tool_calls: 1, text_preview: 'Stale preview must be ignored', ts_ms: 1700000100000
+      })
+    })
+  });
+  const renderTimers = pendingTimers.filter(t => t.ms === 80);
+  pendingTimers = pendingTimers.filter(t => t.ms !== 80);
+  renderTimers.forEach(t => t.fn());
+  const swarmHTML2 = getEl('swarm-host').innerHTML;
+  assert(swarmHTML2.includes('9 tools') && swarmHTML2.includes('Found lock inversion candidate') && !swarmHTML2.includes('Stale preview must be ignored'), 'throttled delta renders latest progress and drops stale ts_ms');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "swarm_view_routing_delta_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write swarm_view_routing_delta_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA swarm view routing & delta test failed: %v\n%s", cerr, string(out))
+	}
+}
