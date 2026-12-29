@@ -17,10 +17,12 @@ func (fuzzyStrategy) InputSchema() map[string]any {
 		"type": "object",
 		"properties": map[string]any{
 			"path":     map[string]any{"type": "string"},
+			"action":   map[string]any{"type": "string", "enum": []string{"edit", "create", "delete"}, "description": "Optional file operation: 'edit' (default) applies old_text/new_text; 'create' writes a new file from content (or new_text/replacement); 'delete' removes the file."},
+			"content":  map[string]any{"type": "string", "description": "Full file content for action='create'."},
 			"old_text": map[string]any{"type": "string"},
 			"new_text": map[string]any{"type": "string"},
 		},
-		"required": []string{"path", "old_text", "new_text"},
+		"required": []string{"path"},
 	}
 }
 

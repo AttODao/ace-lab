@@ -36,11 +36,13 @@ func (hashlineStrategy) InputSchema() map[string]any {
 		"type": "object",
 		"properties": map[string]any{
 			"path":        map[string]any{"type": "string"},
+			"action":      map[string]any{"type": "string", "enum": []string{"edit", "create", "delete"}, "description": "Optional file operation: 'edit' (default) applies start_ref/end_ref/replacement; 'create' writes a new file from content (or replacement); 'delete' removes the file."},
+			"content":     map[string]any{"type": "string", "description": "Full file content for action='create'."},
 			"start_ref":   map[string]any{"type": "string"},
 			"end_ref":     map[string]any{"type": "string"},
 			"replacement": map[string]any{"type": "string"},
 		},
-		"required": []string{"path", "start_ref", "end_ref", "replacement"},
+		"required": []string{"path"},
 	}
 }
 

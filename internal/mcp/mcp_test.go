@@ -265,17 +265,31 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 	if hProps["verify_probe"].(map[string]any)["properties"] == nil {
 		t.Fatalf("verify_probe schema missing properties: %+v", hProps["verify_probe"])
 	}
-	hashEditReq := findTool(mcp.ListTools(minProf), "ace_edit").InputSchema["required"].([]string)
-	if !reflect.DeepEqual(hashEditReq, []string{"path", "start_ref", "end_ref", "replacement"}) {
-		t.Fatalf("hashline ace_edit required=%v", hashEditReq)
+	hashEdit := findTool(mcp.ListTools(minProf), "ace_edit").InputSchema
+	if !reflect.DeepEqual(hashEdit["required"].([]string), []string{"path"}) {
+		t.Fatalf("hashline ace_edit required=%v", hashEdit["required"])
+	}
+	hashProps := hashEdit["properties"].(map[string]any)
+	if !reflect.DeepEqual(hashProps["action"].(map[string]any)["enum"], []string{"edit", "create", "delete"}) {
+		t.Fatalf("hashline ace_edit action enum=%v", hashProps["action"])
+	}
+	if hashProps["content"].(map[string]any)["type"] != "string" {
+		t.Fatalf("hashline ace_edit content schema=%v", hashProps["content"])
 	}
 	v4aEditReq := findTool(mcp.ListTools(v4aProf), "ace_edit").InputSchema["required"].([]string)
 	if !reflect.DeepEqual(v4aEditReq, []string{"patch"}) {
 		t.Fatalf("v4a ace_edit required=%v", v4aEditReq)
 	}
-	fuzzyEditReq := findTool(mcp.ListTools(stdProf), "ace_edit").InputSchema["required"].([]string)
-	if !reflect.DeepEqual(fuzzyEditReq, []string{"path", "old_text", "new_text"}) {
-		t.Fatalf("fuzzy ace_edit required=%v", fuzzyEditReq)
+	fuzzyEdit := findTool(mcp.ListTools(stdProf), "ace_edit").InputSchema
+	if !reflect.DeepEqual(fuzzyEdit["required"].([]string), []string{"path"}) {
+		t.Fatalf("fuzzy ace_edit required=%v", fuzzyEdit["required"])
+	}
+	fuzzyProps := fuzzyEdit["properties"].(map[string]any)
+	if !reflect.DeepEqual(fuzzyProps["action"].(map[string]any)["enum"], []string{"edit", "create", "delete"}) {
+		t.Fatalf("fuzzy ace_edit action enum=%v", fuzzyProps["action"])
+	}
+	if fuzzyProps["content"].(map[string]any)["type"] != "string" {
+		t.Fatalf("fuzzy ace_edit content schema=%v", fuzzyProps["content"])
 	}
 
 	// 2. Per-session IPC bearer token authentication on tools/call (exact JSON error schema + 0 execs).
@@ -3800,5 +3814,89 @@ func TestMCPRequestHandoffEnqueuesOutbox(t *testing.T) {
 		`SELECT COUNT(*) FROM handoff_cards WHERE session_id = ? AND status = 'pending';`, sidNoOutbox,
 	).Scan(&noOutboxCards); err != nil || noOutboxCards != 1 {
 		t.Fatalf("pending handoff_cards without outbox=%d err=%v, want 1", noOutboxCards, err)
+	}
+}
+
+func TestMCPEditActionCreateAndDelete(t *testing.T) {
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	prof.EditStrategy.MaxSingleEditLines = 2
+	srv, _, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+
+	// 1. action=create writes a new file (content is not subject to max_single_edit_lines).
+	body := "1\n2\n3\n4\n5\n"
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "deep/dir/created.txt", "action": "create", "content": body}); r.IsError {
+		t.Fatalf("create ace_edit failed: %s", r.Content[0].Text)
+	}
+	created := filepath.Join(wt, "deep", "dir", "created.txt")
+	if got, err := os.ReadFile(created); err != nil || string(got) != body {
+		t.Fatalf("created file content=(%q, %v), want %q", got, err, body)
+	}
+
+	// 2. create over an existing file fails and preserves the original bytes.
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "deep/dir/created.txt", "action": "create", "content": "clobber\n"}); !r.IsError {
+		t.Fatal("expected create over existing file to fail")
+	}
+	if got, err := os.ReadFile(created); err != nil || string(got) != body {
+		t.Fatalf("existing file clobbered: (%q, %v)", got, err)
+	}
+
+	// 3. create falls back to new_text when content is absent.
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "fallback.txt", "action": "create", "new_text": "via-new-text\n"}); r.IsError {
+		t.Fatalf("create fallback ace_edit failed: %s", r.Content[0].Text)
+	}
+	if got, err := os.ReadFile(filepath.Join(wt, "fallback.txt")); err != nil || string(got) != "via-new-text\n" {
+		t.Fatalf("new_text fallback content=(%q, %v)", got, err)
+	}
+
+	// 4. Unknown action values are rejected before any filesystem mutation.
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "never.txt", "action": "rename"}); !r.IsError {
+		t.Fatal("expected invalid action to fail")
+	}
+	if _, err := os.Lstat(filepath.Join(wt, "never.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid action still created a file: %v", err)
+	}
+
+	// 5. action=delete removes a regular file.
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "fallback.txt", "action": "delete"}); r.IsError {
+		t.Fatalf("delete ace_edit failed: %s", r.Content[0].Text)
+	}
+	if _, err := os.Lstat(filepath.Join(wt, "fallback.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted file still present: %v", err)
+	}
+
+	// 6. delete on a missing path and on a directory both fail closed.
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "fallback.txt", "action": "delete"}); !r.IsError {
+		t.Fatal("expected delete of missing file to fail")
+	}
+	adir := filepath.Join(wt, "adir")
+	if err := os.MkdirAll(adir, 0o755); err != nil {
+		t.Fatalf("mkdir adir: %v", err)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "adir", "action": "delete"}); !r.IsError {
+		t.Fatal("expected delete of directory to fail")
+	}
+	if info, err := os.Lstat(adir); err != nil || !info.IsDir() {
+		t.Fatalf("directory removed by delete action: (%v, %v)", info, err)
+	}
+
+	// 7. create/delete go through the require_plan_above_files gate.
+	var gated config.ModelBehaviorProfile
+	gated.ToolPreset.Preset = "standard"
+	gated.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	gated.WorkflowPolicy.RequirePlanAboveFiles = 1
+	gSrv, _, _, gSID, _, gWT := setupMCPFixture(t, gated, false, &stubExec{})
+	if r := callMCPTool(t, gSrv, gSID, "ace_edit", map[string]string{"path": "gated.txt", "action": "create", "content": "x\n"}); !r.IsError {
+		t.Fatal("expected create blocked by require_plan_above_files=1")
+	}
+	if _, err := os.Lstat(filepath.Join(gWT, "gated.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("gated create still wrote file: %v", err)
+	}
+	if !gSrv.RecordPlan(gSID) {
+		t.Fatal("RecordPlan failed")
+	}
+	if r := callMCPTool(t, gSrv, gSID, "ace_edit", map[string]string{"path": "gated.txt", "action": "create", "content": "x\n"}); r.IsError {
+		t.Fatalf("create after RecordPlan failed: %s", r.Content[0].Text)
 	}
 }

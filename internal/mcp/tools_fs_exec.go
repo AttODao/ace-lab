@@ -157,6 +157,8 @@ func extractSkillSlugFromRoot(canonPath, canonRoot string) (string, bool) {
 func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Path        string `json:"path"`
+		Action      string `json:"action"`
+		Content     string `json:"content"`
 		StartRef    string `json:"start_ref"`
 		EndRef      string `json:"end_ref"`
 		Replacement string `json:"replacement"`
@@ -243,6 +245,49 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 			return gitlock.WithWorktreeLock(ctx, pctx.WorktreePath, fn)
 		}
 		return fn()
+	}
+
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if action == "" {
+		action = "edit"
+	}
+	switch action {
+	case "edit", "create", "delete":
+	default:
+		return fmt.Sprintf("ace_edit: invalid action %q (want edit, create, or delete)", args.Action), true
+	}
+
+	if action == "create" || action == "delete" {
+		target := strings.TrimSpace(args.Path)
+		if target == "" {
+			return "ace_edit: path is required", true
+		}
+		if err := checkPlanGate([]string{target}); err != nil {
+			return err.Error(), true
+		}
+		canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, target)
+		if err != nil {
+			return err.Error(), true
+		}
+		if action == "delete" {
+			if err := withLock(func() error { return edit.DeleteFile(canon, auth) }); err != nil {
+				return err.Error(), true
+			}
+			recordEdited([]string{target})
+			return fmt.Sprintf("deleted %s", target), false
+		}
+		content := args.Content
+		if content == "" {
+			content = args.NewText
+		}
+		if content == "" {
+			content = args.Replacement
+		}
+		if err := withLock(func() error { return edit.CreateFile(canon, content, auth) }); err != nil {
+			return err.Error(), true
+		}
+		recordEdited([]string{target})
+		return fmt.Sprintf("created %s (%d bytes)", target, len(content)), false
 	}
 
 	strat := resolveEditStrategy(prof.EditStrategy.Mode)

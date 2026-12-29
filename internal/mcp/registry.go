@@ -370,7 +370,7 @@ func builtinToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_edit",
-					Description: "Edit file(s) using the profile's configured edit strategy with atomic writes and Policy Broker checks.",
+					Description: "Edit, create, or delete file(s) using the profile's configured edit strategy with atomic writes and Policy Broker checks. Pass action=\"create\" with content to create a new file, or action=\"delete\" to remove a regular file.",
 					InputSchema: schema,
 				}, true
 			},

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Strategy mode constants matching ModelBehaviorProfile.EditStrategy.Mode.
@@ -279,6 +280,59 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 			return errors.Join(fmt.Errorf("edit: rename %s: %w", path, err), rerr)
 		}
 		return fmt.Errorf("edit: rename %s: %w", path, err)
+	}
+	return nil
+}
+
+// CreateFile atomically creates a new regular file with the given UTF-8 content.
+// Missing parent directories are created and rolled back if the write fails.
+// Unlike in-place edits, create is not subject to max_single_edit_lines.
+func CreateFile(path, content string, auth PathAuthorizer) error {
+	if !utf8.ValidString(content) {
+		return fmt.Errorf("%w: content is not valid UTF-8", ErrInvalidEdit)
+	}
+	if auth != nil {
+		if err := auth(path); err != nil {
+			return err
+		}
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("%w: %q already exists", ErrInvalidEdit, path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("edit: lstat %s: %w", path, err)
+	}
+	created, err := mkdirAllTrack(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	if err := atomicWriteFile(path, []byte(content), 0o644); err != nil {
+		for i := len(created) - 1; i >= 0; i-- {
+			if rerr := os.Remove(created[i]); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				err = errors.Join(err, fmt.Errorf("edit: rollback dir %s: %w", created[i], rerr))
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// DeleteFile removes an existing regular file. Non-regular targets (directories,
+// symlinks) are rejected so a delete can never traverse outside the authorized path.
+func DeleteFile(path string, auth PathAuthorizer) error {
+	if auth != nil {
+		if err := auth(path); err != nil {
+			return err
+		}
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %q is not a regular file", ErrInvalidEdit, path)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("edit: remove %s: %w", path, err)
 	}
 	return nil
 }

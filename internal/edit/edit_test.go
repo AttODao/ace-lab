@@ -730,3 +730,89 @@ func TestReadOnlyAndMaxSingleEditLinesInsertionAndDeletionEnforcement(t *testing
 	}
 	assertNoTmpFiles(t, dir)
 }
+
+func TestCreateFileAndDeleteFile(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "a", "b", "new.txt")
+	if err := edit.CreateFile(nested, "hello\nworld\n", nil); err != nil {
+		t.Fatalf("CreateFile: %v", err)
+	}
+	got, err := os.ReadFile(nested)
+	if err != nil {
+		t.Fatalf("read created file: %v", err)
+	}
+	if string(got) != "hello\nworld\n" {
+		t.Fatalf("created content=%q", got)
+	}
+	info, err := os.Lstat(nested)
+	if err != nil {
+		t.Fatalf("lstat created file: %v", err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("created perm=%o, want 644", info.Mode().Perm())
+	}
+	assertNoTmpFiles(t, dir)
+
+	// Existing target must be rejected without touching the file.
+	if err := edit.CreateFile(nested, "clobber", nil); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("CreateFile over existing err=%v, want ErrInvalidEdit", err)
+	}
+	if got, err := os.ReadFile(nested); err != nil || string(got) != "hello\nworld\n" {
+		t.Fatalf("existing file clobbered: (%q, %v)", got, err)
+	}
+
+	// Invalid UTF-8 content is rejected before any filesystem mutation.
+	badPath := filepath.Join(dir, "bad.txt")
+	if err := edit.CreateFile(badPath, "\xff\xfe", nil); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("invalid UTF-8 err=%v, want ErrInvalidEdit", err)
+	}
+	if _, err := os.Lstat(badPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid UTF-8 create still wrote file: %v", err)
+	}
+
+	// Authorizer denial propagates unchanged.
+	denied := errors.New("denied by policy")
+	deniedPath := filepath.Join(dir, "denied.txt")
+	if err := edit.CreateFile(deniedPath, "x", func(string) error { return denied }); !errors.Is(err, denied) {
+		t.Fatalf("CreateFile auth err=%v, want denied", err)
+	}
+	if _, err := os.Lstat(deniedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("denied create still wrote file: %v", err)
+	}
+
+	// Parent path that is a regular file fails without leaving artifacts.
+	blocker := filepath.Join(dir, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	if err := edit.CreateFile(filepath.Join(blocker, "child.txt"), "x", nil); err == nil {
+		t.Fatal("CreateFile under regular file unexpectedly succeeded")
+	}
+	assertNoTmpFiles(t, dir)
+
+	// DeleteFile removes an existing regular file.
+	if err := edit.DeleteFile(nested, nil); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if _, err := os.Lstat(nested); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted file still present: %v", err)
+	}
+	// Deleting a missing path surfaces the underlying error.
+	if err := edit.DeleteFile(nested, nil); err == nil {
+		t.Fatal("DeleteFile on missing path unexpectedly succeeded")
+	}
+	// Directories are never deleted.
+	if err := edit.DeleteFile(filepath.Join(dir, "a"), nil); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("DeleteFile on directory err=%v, want ErrInvalidEdit", err)
+	}
+	if info, err := os.Lstat(filepath.Join(dir, "a")); err != nil || !info.IsDir() {
+		t.Fatalf("directory removed by DeleteFile: (%v, %v)", info, err)
+	}
+	// DeleteFile honors the authorizer.
+	if err := edit.DeleteFile(blocker, func(string) error { return denied }); !errors.Is(err, denied) {
+		t.Fatalf("DeleteFile auth err=%v, want denied", err)
+	}
+	if _, err := os.Lstat(blocker); err != nil {
+		t.Fatalf("denied delete removed file: %v", err)
+	}
+}
