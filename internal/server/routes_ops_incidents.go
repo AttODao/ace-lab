@@ -2807,6 +2807,7 @@ func (s *Server) effectiveLearningConfig() config.LearningConfig {
 	}
 	curSettings, _ := s.CurrentSettings()
 	base.AutoAdjudicate = base.AutoAdjudicate && curSettings.AutoAdjudicate
+	base.FullAutoConsolidate = base.AutoAdjudicate && (base.FullAutoConsolidate || curSettings.FullAutoConsolidate)
 	base.AutoMacroSynthesis = base.AutoMacroSynthesis && curSettings.AutoMacroSynthesis
 	if curSettings.PruneIdleEpochs > 0 {
 		base.PruneIdleEpochs = curSettings.PruneIdleEpochs
