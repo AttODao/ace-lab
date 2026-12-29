@@ -259,6 +259,19 @@ func prepareCleanSessionMCP(mcpSrv *mcp.Server, cfg *acp.SessionConfig) (func(),
 	if cfg == nil {
 		return func() {}, errors.New("gate: nil session config")
 	}
+	cfg.Ephemeral = true
+	cfg.SubprocessDepth = 1
+	if cfg.Visibility == nil {
+		cfg.Visibility = &mcp.ToolVisibilityContext{
+			Profile:               cfg.Profile,
+			EphemeralNoSessionRow: true,
+		}
+	} else {
+		vis := *cfg.Visibility
+		vis.Profile = cfg.Profile
+		vis.EphemeralNoSessionRow = true
+		cfg.Visibility = &vis
+	}
 	if mcpSrv == nil {
 		cfg.ACECommand = ""
 		cfg.IPCSock = ""
@@ -271,9 +284,10 @@ func prepareCleanSessionMCP(mcpSrv *mcp.Server, cfg *acp.SessionConfig) (func(),
 	}
 	cfg.IPCToken = token
 	if err := mcpSrv.RegisterSession(cfg.SessionID, cfg.IPCToken, &mcp.SessionState{
-		Policy:       cfg.PolicyContext,
-		Profile:      cfg.Profile,
-		IsFlowWorker: false,
+		Policy:                cfg.PolicyContext,
+		Profile:               cfg.Profile,
+		IsFlowWorker:          false,
+		EphemeralNoSessionRow: true,
 	}); err != nil {
 		return func() {}, fmt.Errorf("gate: register clean session mcp: %w", err)
 	}
@@ -306,6 +320,8 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 	cfg.RoleID = config.RoleReviewer
 	cfg.UnattendedMode = false
 	cfg.Mode = "ask_plan"
+	cfg.Ephemeral = true
+	cfg.SubprocessDepth = 1
 	cfg.Profile.EditStrategy.Mode = "read_only"
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.SessionID = cfg.SessionID
@@ -388,6 +404,8 @@ func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (r
 	cfg.SessionID = fmt.Sprintf("vlm-%s-r%d-%s", req.CheckName, req.Round, ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
 	cfg.UnattendedMode = false
+	cfg.Ephemeral = true
+	cfg.SubprocessDepth = 1
 	cfg.Profile.EditStrategy.Mode = "read_only"
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.EditStrategyMode = "read_only"
@@ -651,6 +669,8 @@ func (a *ACPAnonymousSelector) Select(ctx context.Context, req SelectionRequest)
 	cfg.SessionID = fmt.Sprintf("sel-%s-%s", hex.EncodeToString(taskHash[:4]), ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
 	cfg.UnattendedMode = false
+	cfg.Ephemeral = true
+	cfg.SubprocessDepth = 1
 	cfg.Profile.EditStrategy.Mode = "read_only"
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.EditStrategyMode = "read_only"
@@ -866,6 +886,8 @@ func (a *ProposalAdjudicator) Adjudicate(ctx context.Context, projectID string) 
 	cfg.UnattendedMode = false
 	cfg.Mode = "ask_plan"
 	cfg.DisableAllTools = true
+	cfg.Ephemeral = true
+	cfg.SubprocessDepth = 1
 	cfg.ACECommand = ""
 	cfg.IPCSock = ""
 	cfg.IPCToken = ""
@@ -877,6 +899,10 @@ func (a *ProposalAdjudicator) Adjudicate(ctx context.Context, projectID string) 
 	cfg.PolicyContext.Mode = "ask_plan"
 	cfg.PolicyContext.EditStrategyMode = "read_only"
 	cfg.PolicyContext.BlockShellFileMutation = true
+	cfg.Visibility = &mcp.ToolVisibilityContext{
+		Profile:               cfg.Profile,
+		EphemeralNoSessionRow: true,
+	}
 	report.SessionID = cfg.SessionID
 
 	if _, err := a.Manager.SpawnReviewerSession(ctx, cfg); err != nil {

@@ -7384,3 +7384,215 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 			wolArmedCount.Load(), statusPollCount.Load(), leasePostCount.Load()-postsBeforeWoL, offloadStarted.Load(), deleteCount.Load())
 	}
 }
+
+func TestPrepareCleanSessionMCPEphemeralAndVisibility(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 16, 12, 0, 0, 0, time.UTC))
+	base, store, bs, bus, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	fakeACPBin := buildFakeACP(t, base)
+	mcpSrv := mcp.NewServer(store, bs, policy.NewBroker(nil), mcp.WithClock(clock))
+
+	// 1. Nil SessionConfig fails closed.
+	if _, err := prepareCleanSessionMCP(mcpSrv, nil); err == nil {
+		t.Fatal("expected error for nil SessionConfig")
+	}
+
+	// 2. MCP != nil marks config Ephemeral, SubprocessDepth=1, initializes Visibility with
+	//    EphemeralNoSessionRow=true, and registers an ephemeral MCP session state.
+	cfgWithMCP := acp.SessionConfig{
+		SessionID:    "rev-ephemeral-1",
+		WorktreePath: base,
+		ACECommand:   fakeACPBin,
+		IPCSock:      filepath.Join(base, "ipc.sock"),
+		PolicyContext: policy.SessionContext{
+			SessionID:        "rev-ephemeral-1",
+			WorktreePath:     base,
+			EditStrategyMode: "read_only",
+		},
+	}
+	cfgWithMCP.Profile.EditStrategy.Mode = "read_only"
+
+	cleanup, err := prepareCleanSessionMCP(mcpSrv, &cfgWithMCP)
+	if err != nil {
+		t.Fatalf("prepareCleanSessionMCP(mcpSrv): %v", err)
+	}
+	if !cfgWithMCP.Ephemeral {
+		t.Fatal("expected cfg.Ephemeral == true")
+	}
+	if cfgWithMCP.SubprocessDepth != 1 {
+		t.Fatalf("expected cfg.SubprocessDepth == 1, got %d", cfgWithMCP.SubprocessDepth)
+	}
+	if cfgWithMCP.Visibility == nil || !cfgWithMCP.Visibility.EphemeralNoSessionRow {
+		t.Fatalf("expected cfg.Visibility with EphemeralNoSessionRow=true, got %+v", cfgWithMCP.Visibility)
+	}
+	if cfgWithMCP.Visibility.Profile.EditStrategy.Mode != "read_only" {
+		t.Fatalf("expected cfg.Visibility.Profile.EditStrategy.Mode=read_only, got %q", cfgWithMCP.Visibility.Profile.EditStrategy.Mode)
+	}
+	vctx, ok := mcpSrv.SessionVisibilityContext(cfgWithMCP.SessionID)
+	if !ok {
+		t.Fatalf("expected SessionVisibilityContext(%q) to be registered", cfgWithMCP.SessionID)
+	}
+	if !vctx.EphemeralNoSessionRow || vctx.IsFlowWorker || vctx.IsSwarmWorker || vctx.Profile.EditStrategy.Mode != "read_only" {
+		t.Fatalf("unexpected MCP SessionVisibilityContext: %+v", vctx)
+	}
+	for _, tool := range mcpSrv.ListToolsForSession(cfgWithMCP.SessionID) {
+		if tool.Name == "ace_fact_append" || tool.Name == "ace_request_handoff" {
+			t.Fatalf("ephemeral clean session must not expose %q", tool.Name)
+		}
+	}
+	cleanup()
+	if _, stillOK := mcpSrv.SessionVisibilityContext(cfgWithMCP.SessionID); stillOK {
+		t.Fatalf("expected SessionVisibilityContext(%q) unregistered after cleanup", cfgWithMCP.SessionID)
+	}
+
+	// 3. MCP == nil still marks Ephemeral, SubprocessDepth=1, and EphemeralNoSessionRow=true
+	//    while clearing IPC fields.
+	cfgNoMCP := acp.SessionConfig{
+		SessionID:  "rev-ephemeral-nil-1",
+		ACECommand: fakeACPBin,
+		IPCSock:    filepath.Join(base, "ipc.sock"),
+		IPCToken:   "stale-token",
+	}
+	cfgNoMCP.Profile.EditStrategy.Mode = "read_only"
+	cleanupNil, err := prepareCleanSessionMCP(nil, &cfgNoMCP)
+	if err != nil {
+		t.Fatalf("prepareCleanSessionMCP(nil): %v", err)
+	}
+	if !cfgNoMCP.Ephemeral || cfgNoMCP.SubprocessDepth != 1 {
+		t.Fatalf("expected Ephemeral=true SubprocessDepth=1 when mcpSrv==nil, got ephemeral=%v depth=%d",
+			cfgNoMCP.Ephemeral, cfgNoMCP.SubprocessDepth)
+	}
+	if cfgNoMCP.Visibility == nil || !cfgNoMCP.Visibility.EphemeralNoSessionRow {
+		t.Fatalf("expected non-nil Visibility with EphemeralNoSessionRow=true when mcpSrv==nil, got %+v", cfgNoMCP.Visibility)
+	}
+	if cfgNoMCP.ACECommand != "" || cfgNoMCP.IPCSock != "" || cfgNoMCP.IPCToken != "" {
+		t.Fatalf("expected IPC fields cleared when mcpSrv==nil, got cmd=%q sock=%q tok=%q",
+			cfgNoMCP.ACECommand, cfgNoMCP.IPCSock, cfgNoMCP.IPCToken)
+	}
+	cleanupNil()
+
+	// 4. Pre-existing Visibility pointer is cloned without mutating caller's struct and forces EphemeralNoSessionRow=true.
+	origVis := &mcp.ToolVisibilityContext{
+		Interactive:           true,
+		EphemeralNoSessionRow: false,
+	}
+	cfgPreVis := acp.SessionConfig{
+		SessionID:  "rev-ephemeral-previs-1",
+		Visibility: origVis,
+	}
+	cfgPreVis.Profile.EditStrategy.Mode = "read_only"
+	cleanupPreVis, err := prepareCleanSessionMCP(mcpSrv, &cfgPreVis)
+	if err != nil {
+		t.Fatalf("prepareCleanSessionMCP(pre-vis): %v", err)
+	}
+	if origVis.EphemeralNoSessionRow {
+		t.Fatal("prepareCleanSessionMCP must not mutate caller's original Visibility struct")
+	}
+	if cfgPreVis.Visibility == nil || cfgPreVis.Visibility == origVis || !cfgPreVis.Visibility.EphemeralNoSessionRow {
+		t.Fatalf("expected cloned Visibility with EphemeralNoSessionRow=true, got %+v", cfgPreVis.Visibility)
+	}
+	preVctx, preOK := mcpSrv.SessionVisibilityContext(cfgPreVis.SessionID)
+	if !preOK || !preVctx.EphemeralNoSessionRow {
+		t.Fatalf("expected registered MCP visibility with EphemeralNoSessionRow=true, got ok=%v vctx=%+v", preOK, preVctx)
+	}
+	cleanupPreVis()
+
+	// 5. End-to-end ACPReviewer, ACPVLMInspector, and ACPAnonymousSelector propagate
+	//    Ephemeral=true (zero stream_delta events) and Visibility.EphemeralNoSessionRow=true.
+	var (
+		visMu   sync.Mutex
+		seenVis []mcp.ToolVisibilityContext
+	)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithEventBus(bus),
+		acp.WithManagerLimits(4, 0, 0, 0, 0),
+		acp.WithToolVisibilityLister(func(v mcp.ToolVisibilityContext) []mcp.ToolDefinition {
+			visMu.Lock()
+			seenVis = append(seenVis, v)
+			visMu.Unlock()
+			return mcpSrv.ListToolsForContext(v)
+		}),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	baseCfg := acp.SessionConfig{
+		EngineID:       "fake",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+		ModelID:        "fake-m",
+		RoleID:         config.RoleReviewer,
+		WorktreePath:   base,
+		RuntimeDir:     filepath.Join(base, "rt-eph"),
+		SteerDir:       filepath.Join(base, "steer-eph"),
+		ACECommand:     fakeACPBin,
+		HookBinary:     fakeACPBin,
+		HookArgsPrefix: []string{"--run-hook"},
+		IPCSock:        filepath.Join(base, "ipc.sock"),
+	}
+
+	rev := &ACPReviewer{Manager: mgr, BaseCfg: baseCfg, MCP: mcpSrv}
+	if _, rerr := rev.Review(ctx, ReviewerRequest{
+		SessionID: "s-eph-rev", Stage: 1, Round: 0, ChangedFiles: []string{"a.go"}, ChangedLines: 10, Prompt: "audit",
+	}); rerr != nil {
+		t.Fatalf("ACPReviewer.Review: %v", rerr)
+	}
+
+	vlm := &ACPVLMInspector{Manager: mgr, BaseCfg: baseCfg, MCP: mcpSrv}
+	if _, verr := vlm.Inspect(ctx, visual.VLMRequest{CheckName: "ui-eph", Round: 0}); verr != nil {
+		t.Fatalf("ACPVLMInspector.Inspect: %v", verr)
+	}
+
+	capturePath := filepath.Join(base, "sel-eph-capture.jsonl")
+	mockSelBin := writeMockSelectorACP(t, base, "mock-sel-eph.sh", `{"chosen":"A","why":"clean"}`, capturePath)
+	selCfg := baseCfg
+	selCfg.EngineID = "mock-sel-eph"
+	selCfg.EngineSpec = config.EngineSpec{Command: mockSelBin}
+	sel := &ACPAnonymousSelector{Manager: mgr, BaseCfg: selCfg, MCP: mcpSrv}
+	selRes, serr := sel.Select(ctx, SelectionRequest{
+		TaskKey: "task-eph",
+		Prompt:  "pick best",
+		Candidates: []SelectionCandidate{
+			{ID: "cand-1", DiffSummary: "small"},
+			{ID: "cand-2", DiffSummary: "large"},
+		},
+	})
+	if serr != nil || selRes.ZeroToken || selRes.ChosenLabel != "A" {
+		t.Fatalf("ACPAnonymousSelector.Select unexpected: res=%+v err=%v", selRes, serr)
+	}
+
+	visMu.Lock()
+	gotVis := append([]mcp.ToolVisibilityContext(nil), seenVis...)
+	visMu.Unlock()
+	if len(gotVis) < 3 {
+		t.Fatalf("expected tool visibility lister invoked at least 3 times (reviewer/VLM/selector), got %d", len(gotVis))
+	}
+	for i, v := range gotVis {
+		if !v.EphemeralNoSessionRow || v.Profile.EditStrategy.Mode != "read_only" {
+			t.Fatalf("visibility call %d expected EphemeralNoSessionRow=true and read_only, got %+v", i, v)
+		}
+	}
+
+	// Ephemeral sessions must not publish stream_delta events to the bus.
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind == "stream_delta" {
+				t.Fatalf("unexpected stream_delta event for ephemeral clean session: %+v", ev)
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
+	var eventCount int
+	if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&eventCount); qerr != nil {
+		t.Fatalf("count events: %v", qerr)
+	}
+	if eventCount != 0 {
+		t.Fatalf("expected 0 DB events from ephemeral clean sessions, got %d", eventCount)
+	}
+}
