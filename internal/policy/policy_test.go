@@ -1823,3 +1823,320 @@ func TestMacroRenderReadOnlyEnforcementAndConcurrency(t *testing.T) {
 		}
 	})
 }
+
+func TestTwoTierStrictReadOnlyShellHardening(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	wt := t.TempDir()
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:   dataDir,
+			Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir(cfgDir),
+		policy.WithHomeDir(homeDir),
+	)
+	projID := "demo"
+	actCtx := policy.SessionContext{
+		SessionID:              "s-act",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		Mode:                   "act",
+		EditStrategyMode:       "fuzzy_4stage",
+		BlockShellFileMutation: true,
+	}
+
+	t.Run("act_mode_block_mutation_preserves_git_and_non_strict_workflows", func(t *testing.T) {
+		actAllowed := []string{
+			"git add a.go",
+			"git commit -m msg",
+			"git push origin feat",
+			"git fetch origin",
+			"git worktree list",
+			"git worktree add ../wt-feat feat",
+			"git branch feat",
+			"git tag v1.0.0",
+			"python3 -c 'print(1)'",
+			"bash script.sh",
+			"curl -o out.txt https://example.com",
+			"wget https://example.com",
+		}
+		for _, cmd := range actAllowed {
+			if err := broker.CheckShellCommand(actCtx, cmd); err != nil {
+				t.Fatalf("act+BlockShellFileMutation cmd %q unexpectedly denied: %v", cmd, err)
+			}
+		}
+		for _, cmd := range []string{"git push --force", "git checkout main", "rm a.go"} {
+			if err := broker.CheckShellCommand(actCtx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("act+BlockShellFileMutation blocked cmd %q got err=%v, want ErrPolicyDenied", cmd, err)
+			}
+		}
+	})
+
+	strictModes := []struct {
+		name    string
+		sctx    policy.SessionContext
+		wantErr error
+	}{
+		{
+			name: "ask_plan",
+			sctx: policy.SessionContext{
+				SessionID:              "s-ask",
+				PrimaryProjectID:       &projID,
+				WorktreePath:           wt,
+				Mode:                   "ask_plan",
+				EditStrategyMode:       "fuzzy_4stage",
+				BlockShellFileMutation: false,
+			},
+			wantErr: policy.ErrReadOnlyMode,
+		},
+		{
+			name: "read_only_strategy",
+			sctx: policy.SessionContext{
+				SessionID:              "s-ro",
+				PrimaryProjectID:       &projID,
+				WorktreePath:           wt,
+				Mode:                   "act",
+				EditStrategyMode:       "read_only",
+				BlockShellFileMutation: false,
+			},
+			wantErr: policy.ErrReadOnlyMode,
+		},
+		{
+			name: "three_strike_lock",
+			sctx: policy.SessionContext{
+				SessionID:               "s-3strike",
+				PrimaryProjectID:        &projID,
+				WorktreePath:            wt,
+				Mode:                    "act",
+				EditStrategyMode:        "fuzzy_4stage",
+				ConsecutiveGateFailures: 3,
+			},
+			wantErr: policy.ErrEditHardLocked,
+		},
+		{
+			name: "replan_required",
+			sctx: policy.SessionContext{
+				SessionID:        "s-replan",
+				PrimaryProjectID: &projID,
+				WorktreePath:     wt,
+				Mode:             "act",
+				EditStrategyMode: "fuzzy_4stage",
+				ReplanRequired:   true,
+			},
+			wantErr: policy.ErrReplanRequired,
+		},
+	}
+
+	strictAllowed := []string{
+		"git status",
+		"git status -uno",
+		"git diff HEAD~1",
+		"git log -n 5",
+		"git show HEAD",
+		"git rev-parse HEAD",
+		"git rev-list --count HEAD",
+		"git ls-files",
+		"git ls-tree HEAD",
+		"git cat-file -t HEAD",
+		"git blame a.go",
+		"git annotate a.go",
+		"git grep foo",
+		"git shortlog -sn",
+		"git describe --tags",
+		"git name-rev HEAD",
+		"git for-each-ref",
+		"git merge-base HEAD main",
+		"git cherry",
+		"git check-ignore a.go",
+		"git check-attr all a.go",
+		"git var -l",
+		"git version",
+		"git help status",
+		"git branch",
+		"git branch --list",
+		"git branch -l 'feat/*'",
+		"git branch --contains HEAD",
+		"git branch --no-contains HEAD",
+		"git branch --merged main",
+		"git branch --no-merged main",
+		"git branch --points-at HEAD",
+		"git branch --sort=-committerdate",
+		"git branch --sort -committerdate",
+		"git branch --format '%(refname:short)'",
+		"git tag",
+		"git tag --list 'v1.*'",
+		"git tag --points-at HEAD",
+		"git remote",
+		"git remote -v",
+		"git remote --verbose",
+		"git remote show origin",
+		"git remote get-url origin",
+		"git config --list",
+		"git config -l",
+		"git config --get user.name",
+		"git config --get-all core.autocrlf",
+		"git config --get-regexp '^user\\.'",
+		"git config --show-origin --list",
+		"git config --show-scope user.name",
+		"rg foo",
+		"sed -n '1,5p' a.go",
+		"curl https://example.com",
+		"curl -sS -X GET https://example.com",
+		"curl --request=HEAD https://example.com",
+		"curl -H 'Host: example.com' https://example.com",
+		"wget --spider https://example.com",
+		"wget -O - https://example.com",
+		"wget -qO- https://example.com",
+		"wget --output-document=- https://example.com",
+		"wget -O - --method=HEAD https://example.com",
+		"python3 --version",
+		"python3 -V",
+		"node -v",
+		"perl -V",
+		"deno --version",
+		"bash -c 'git status'",
+	}
+
+	strictRejected := []string{
+		"git commit -m x",
+		"git add .",
+		"git push",
+		"git fetch origin",
+		"git pull",
+		"git reset --hard",
+		"git checkout main",
+		"git switch main",
+		"git merge main",
+		"git rebase main",
+		"git cherry-pick HEAD",
+		"git revert HEAD",
+		"git apply a.diff",
+		"git am a.mbox",
+		"git clean -fd",
+		"git stash",
+		"git worktree list",
+		"git worktree add ../wt feat",
+		"git submodule update",
+		"git init",
+		"git clone https://example.com/repo",
+		"git gc",
+		"git prune",
+		"git update-ref refs/heads/a HEAD",
+		"git branch foo",
+		"git branch -d feat",
+		"git branch -D feat",
+		"git branch -m a b",
+		"git branch -M a b",
+		"git branch -c a b",
+		"git branch -C a b",
+		"git branch -f a",
+		"git branch -a",
+		"git branch -u origin/main",
+		"git branch --delete feat",
+		"git branch --move a b",
+		"git branch --copy a b",
+		"git branch --force a",
+		"git branch --set-upstream-to=origin/main",
+		"git branch --unset-upstream",
+		"git branch --edit-description",
+		"git branch --create-reflog",
+		"git branch --contains HEAD extra",
+		"git branch --sort=-committerdate extra",
+		"git tag v1",
+		"git tag -a v1 -m msg",
+		"git tag -s v1 -m msg",
+		"git tag -d v1",
+		"git tag --annotate v1",
+		"git tag --sign v1",
+		"git tag --force v1",
+		"git diff --output=x",
+		"git diff --output x",
+		"git log -o x",
+		"git status -o",
+		"git config user.name x",
+		"git config --set user.name x",
+		"git config --add user.name x",
+		"git config --replace-all user.name x",
+		"git config --unset user.name",
+		"git config --unset-all user.name",
+		"git config --rename-section a b",
+		"git config --remove-section a",
+		"git config -e",
+		"git config --edit",
+		"git config --file-write",
+		"git config --list --unset user.name",
+		"git config --show-origin user.name evil",
+		"git remote add x y",
+		"git remote remove x",
+		"git remote rm x",
+		"git remote rename a b",
+		"git remote set-url origin u",
+		"git remote set-head origin main",
+		"git remote set-branches origin main",
+		"git remote prune origin",
+		"git remote update",
+		"bash script.sh",
+		"sh file.sh",
+		"env bash script.sh",
+		"bash evil.sh -c 'git status'",
+		"bash -- evil.sh -c 'git status'",
+		"sh - evil.sh -c 'git status'",
+		"bash --rcfile evil.sh -c 'git status'",
+		"bash -c 'git commit -m x'",
+		"python3 -c 'print(1)'",
+		"python3 script.py",
+		"python3 -v script.py",
+		"node -e '1'",
+		"deno eval '1'",
+		"bun -e '1'",
+		"ruby -e '1'",
+		"php -r '1;'",
+		"lua -e '1'",
+		"perl -e '1'",
+		"perl script.pl",
+		"curl -o out.txt https://example.com",
+		"curl --output out.txt https://example.com",
+		"curl --output=out.txt https://example.com",
+		"curl -O https://example.com/a",
+		"curl --remote-name https://example.com/a",
+		"curl --remote-name-all https://example.com/a",
+		"curl -T a.txt https://example.com",
+		"curl --upload-file a.txt https://example.com",
+		"curl -K cfg https://example.com",
+		"curl --config cfg https://example.com",
+		"curl -d 'a=1' https://example.com",
+		"curl --data-raw 'a=1' https://example.com",
+		"curl -F 'a=1' https://example.com",
+		"curl --form 'a=1' https://example.com",
+		"curl -X POST https://example.com",
+		"curl --request PUT https://example.com",
+		"curl --request=DELETE https://example.com",
+		"curl -sXPOST https://example.com",
+		"curl -so out.txt https://example.com",
+		"wget https://example.com",
+		"wget -O out.txt https://example.com",
+		"wget --output-document=out.txt https://example.com",
+		"wget --spider --post-data='a=1' https://example.com",
+		"wget -O - --post-file=a.txt https://example.com",
+		"wget -O - --body-data='a=1' https://example.com",
+		"wget -O - --body-file=a.txt https://example.com",
+		"wget -O - --method=POST https://example.com",
+		"wget -O - --method DELETE https://example.com",
+	}
+
+	for _, sm := range strictModes {
+		t.Run("strict_"+sm.name, func(t *testing.T) {
+			for _, cmd := range strictAllowed {
+				if err := broker.CheckShellCommand(sm.sctx, cmd); err != nil {
+					t.Fatalf("mode=%s allowed cmd %q unexpectedly denied: %v", sm.name, cmd, err)
+				}
+			}
+			for _, cmd := range strictRejected {
+				err := broker.CheckShellCommand(sm.sctx, cmd)
+				if !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, sm.wantErr) {
+					t.Fatalf("mode=%s rejected cmd %q got err=%v, want ErrPolicyDenied + %v", sm.name, cmd, err, sm.wantErr)
+				}
+			}
+		})
+	}
+}

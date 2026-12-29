@@ -54,11 +54,11 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		return fmt.Errorf("%w: empty shell command", ErrPolicyDenied)
 	}
 
-	blockMutation := sessionCtx.BlockShellFileMutation ||
-		sessionCtx.Mode == "ask_plan" ||
+	strictReadOnly := sessionCtx.Mode == "ask_plan" ||
 		sessionCtx.EditStrategyMode == "read_only" ||
 		sessionCtx.ConsecutiveGateFailures >= 3 ||
 		sessionCtx.ReplanRequired
+	blockMutation := sessionCtx.BlockShellFileMutation || strictReadOnly
 
 	// Check every lexed token for substitutions/redirections (in mutation-blocked mode) and denied paths.
 	for _, tok := range tokens {
@@ -117,7 +117,7 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		}
 		s := seg
 		seg = nil
-		return b.checkCommandSegment(sessionCtx, s, blockMutation, depth)
+		return b.checkCommandSegment(sessionCtx, s, blockMutation, strictReadOnly, depth)
 	}
 	for _, tok := range tokens {
 		if tok.Kind == TokOperator || tok.Kind == TokSubshell {
@@ -164,7 +164,7 @@ func collectShellArgs(seg []ShellToken) []shellArg {
 	return out
 }
 
-func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken, blockMutation bool, depth int) error {
+func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken, blockMutation, strictReadOnly bool, depth int) error {
 	idx := 0
 	for idx < len(seg) {
 		end, _ := nextJoinedSpan(seg, idx)
@@ -207,11 +207,14 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 		if handled, rerr := b.checkInlineShellRecursion(sessionCtx, bin, sargs, depth); handled {
 			return rerr
 		}
+		if strictReadOnly {
+			return b.wrapMutationErr(sessionCtx, "shell script invocation forbidden in read-only mode")
+		}
 	}
 
 	// Inspect git subcommands (skipping global flags).
 	if bin == "git" {
-		return b.checkGitSegment(sessionCtx, args, blockMutation)
+		return b.checkGitSegment(sessionCtx, args, blockMutation, strictReadOnly)
 	}
 
 	if !blockMutation {
@@ -221,12 +224,31 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 	if shellMutationBins[bin] {
 		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("mutating command %q forbidden", bin))
 	}
-	return b.checkMutatingToolFlags(sessionCtx, bin, args)
+	if err := b.checkMutatingToolFlags(sessionCtx, bin, args); err != nil {
+		return err
+	}
+	if strictReadOnly {
+		return b.checkStrictReadOnlyTool(sessionCtx, bin, args)
+	}
+	return nil
 }
 
 func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string, sargs []shellArg, depth int) (bool, error) {
 	for i := 0; i < len(sargs); i++ {
 		a := sargs[i].value
+		if a == "--" || a == "-" {
+			return false, nil
+		}
+		if a == "-o" || a == "+o" {
+			i++
+			continue
+		}
+		if a == "--rcfile" || strings.HasPrefix(a, "--rcfile=") || a == "--init-file" || strings.HasPrefix(a, "--init-file=") {
+			return false, nil
+		}
+		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+") {
+			return false, nil
+		}
 		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
 			if cPos := strings.IndexByte(a, 'c'); strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && cPos >= 1 && cPos+1 < len(a) {
 				if sargs[i].hasExp {
@@ -287,6 +309,203 @@ func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, a
 	return nil
 }
 
+func isStrictReadOnlyBlockedInterpreter(bin string) bool {
+	if strings.HasPrefix(bin, "python") {
+		return true
+	}
+	switch bin {
+	case "node", "nodejs", "deno", "bun", "ruby", "php", "lua", "perl":
+		return true
+	}
+	return false
+}
+
+func (b *Broker) checkStrictReadOnlyTool(sessionCtx SessionContext, bin string, args []string) error {
+	if isStrictReadOnlyBlockedInterpreter(bin) {
+		if len(args) == 1 && (args[0] == "--version" || args[0] == "-V" || args[0] == "-v") {
+			return nil
+		}
+		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("script interpreter %q forbidden in read-only mode", bin))
+	}
+	switch bin {
+	case "curl":
+		return b.checkStrictReadOnlyCurl(sessionCtx, args)
+	case "wget":
+		return b.checkStrictReadOnlyWget(sessionCtx, args)
+	}
+	return nil
+}
+
+func (b *Broker) checkStrictReadOnlyCurl(sessionCtx SessionContext, args []string) error {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--output" || strings.HasPrefix(a, "--output=") ||
+			a == "--remote-name" || strings.HasPrefix(a, "--remote-name=") ||
+			a == "--remote-name-all" || strings.HasPrefix(a, "--remote-name-all=") ||
+			a == "--upload-file" || strings.HasPrefix(a, "--upload-file=") ||
+			a == "--config" || strings.HasPrefix(a, "--config=") ||
+			a == "--data" || strings.HasPrefix(a, "--data=") || strings.HasPrefix(a, "--data-") ||
+			a == "--form" || strings.HasPrefix(a, "--form=") ||
+			a == "--form-string" || strings.HasPrefix(a, "--form-string=") ||
+			a == "--json" || strings.HasPrefix(a, "--json=") ||
+			a == "--dump-header" || strings.HasPrefix(a, "--dump-header=") ||
+			a == "--cookie-jar" || strings.HasPrefix(a, "--cookie-jar=") {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("curl flag %q forbidden in read-only mode", a))
+		}
+		if a == "--request" {
+			if i+1 >= len(args) {
+				return b.wrapMutationErr(sessionCtx, "curl missing method after --request in read-only mode")
+			}
+			m := strings.ToUpper(args[i+1])
+			if m != "GET" && m != "HEAD" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("curl method %q forbidden in read-only mode", args[i+1]))
+			}
+			i++
+			continue
+		}
+		if rest, ok := strings.CutPrefix(a, "--request="); ok {
+			m := strings.ToUpper(rest)
+			if m != "GET" && m != "HEAD" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("curl method %q forbidden in read-only mode", rest))
+			}
+			continue
+		}
+		if a == "--header" || a == "--user-agent" || a == "--user" || a == "--referer" || a == "--max-time" || a == "--write-out" {
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'o', 'O', 'T', 'K', 'd', 'F', 'D', 'c':
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("curl flag %q forbidden in read-only mode", a))
+				case 'X':
+					var method string
+					if k+1 < len(a) {
+						method = a[k+1:]
+					} else {
+						if i+1 >= len(args) {
+							return b.wrapMutationErr(sessionCtx, fmt.Sprintf("curl missing method after %s in read-only mode", a))
+						}
+						method = args[i+1]
+						i++
+					}
+					m := strings.ToUpper(method)
+					if m != "GET" && m != "HEAD" {
+						return b.wrapMutationErr(sessionCtx, fmt.Sprintf("curl method %q forbidden in read-only mode", method))
+					}
+					k = len(a)
+				case 'H', 'A', 'e', 'u', 'w', 'm', 'b', 'x', 'U', 'r', 'C', 'z', 't', 'y', 'Y', 'E':
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					k = len(a)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (b *Broker) checkStrictReadOnlyWget(sessionCtx SessionContext, args []string) error {
+	hasSpider := false
+	hasStdoutOutput := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--spider" {
+			hasSpider = true
+			continue
+		}
+		if a == "--output-document" {
+			if i+1 >= len(args) {
+				return b.wrapMutationErr(sessionCtx, "wget missing value after --output-document in read-only mode")
+			}
+			if args[i+1] != "-" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget --output-document %q forbidden in read-only mode", args[i+1]))
+			}
+			hasStdoutOutput = true
+			i++
+			continue
+		}
+		if val, ok := strings.CutPrefix(a, "--output-document="); ok {
+			if val != "-" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget %q forbidden in read-only mode", a))
+			}
+			hasStdoutOutput = true
+			continue
+		}
+		if strings.HasPrefix(a, "--post-") || strings.HasPrefix(a, "--body-") ||
+			a == "--output-file" || strings.HasPrefix(a, "--output-file=") ||
+			a == "--append-output" || strings.HasPrefix(a, "--append-output=") ||
+			a == "--save-cookies" || strings.HasPrefix(a, "--save-cookies=") ||
+			a == "--warc-file" || strings.HasPrefix(a, "--warc-file=") ||
+			a == "--rejected-log" || strings.HasPrefix(a, "--rejected-log=") ||
+			a == "--execute" || strings.HasPrefix(a, "--execute=") ||
+			a == "--config" || strings.HasPrefix(a, "--config=") {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget flag %q forbidden in read-only mode", a))
+		}
+		if a == "--method" {
+			if i+1 >= len(args) {
+				return b.wrapMutationErr(sessionCtx, "wget missing method after --method in read-only mode")
+			}
+			m := strings.ToUpper(args[i+1])
+			if m != "GET" && m != "HEAD" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget method %q forbidden in read-only mode", args[i+1]))
+			}
+			i++
+			continue
+		}
+		if val, ok := strings.CutPrefix(a, "--method="); ok {
+			m := strings.ToUpper(val)
+			if m != "GET" && m != "HEAD" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget method %q forbidden in read-only mode", val))
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'O':
+					var target string
+					if k+1 < len(a) {
+						target = a[k+1:]
+					} else {
+						if i+1 >= len(args) {
+							return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget missing target after %s in read-only mode", a))
+						}
+						target = args[i+1]
+						i++
+					}
+					if target != "-" {
+						return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget output target %q forbidden in read-only mode", target))
+					}
+					hasStdoutOutput = true
+					k = len(a)
+				case 'o', 'a', 'e':
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("wget flag %q forbidden in read-only mode", a))
+				case 'i', 't', 'T', 'w', 'Q', 'U', 'l', 'A', 'R', 'D', 'X', 'I', 'B', 'P':
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					k = len(a)
+				}
+			}
+		}
+	}
+	if !hasSpider && !hasStdoutOutput {
+		return b.wrapMutationErr(sessionCtx, "wget requires --spider or -O -/--output-document=- in read-only mode")
+	}
+	return nil
+}
+
 func extractGitSubcommand(args []string) (string, int) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -303,7 +522,91 @@ func extractGitSubcommand(args []string) (string, int) {
 	return "", -1
 }
 
-func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, blockMutation bool) error {
+var (
+	gitReadOnlyAllowedSubcmds = map[string]bool{
+		"status":       true,
+		"diff":         true,
+		"log":          true,
+		"show":         true,
+		"rev-parse":    true,
+		"rev-list":     true,
+		"ls-files":     true,
+		"ls-tree":      true,
+		"cat-file":     true,
+		"blame":        true,
+		"annotate":     true,
+		"grep":         true,
+		"shortlog":     true,
+		"describe":     true,
+		"name-rev":     true,
+		"for-each-ref": true,
+		"merge-base":   true,
+		"cherry":       true,
+		"check-ignore": true,
+		"check-attr":   true,
+		"var":          true,
+		"version":      true,
+		"help":         true,
+	}
+	gitBranchTagMutatingLongFlags = map[string]bool{
+		"--delete":           true,
+		"--move":             true,
+		"--copy":             true,
+		"--force":            true,
+		"--annotate":         true,
+		"--sign":             true,
+		"--set-upstream-to":  true,
+		"--unset-upstream":   true,
+		"--edit-description": true,
+		"--create-reflog":    true,
+		"--message":          true,
+		"--file":             true,
+		"--local-user":       true,
+		"--track":            true,
+		"--set-upstream":     true,
+	}
+	gitBranchTagInspectOptArgFlags = map[string]bool{
+		"--contains":    true,
+		"--no-contains": true,
+		"--merged":      true,
+		"--no-merged":   true,
+		"--points-at":   true,
+	}
+	gitBranchTagInspectReqArgFlags = map[string]bool{
+		"--sort":   true,
+		"--format": true,
+	}
+	gitConfigInspectActionFlags = map[string]bool{
+		"--get":        true,
+		"--get-all":    true,
+		"--get-regexp": true,
+		"--list":       true,
+	}
+	gitConfigInspectDisplayFlags = map[string]bool{
+		"--show-origin": true,
+		"--show-scope":  true,
+	}
+	gitConfigMutatingLongFlags = map[string]bool{
+		"--set":            true,
+		"--add":            true,
+		"--replace-all":    true,
+		"--unset":          true,
+		"--unset-all":      true,
+		"--rename-section": true,
+		"--remove-section": true,
+		"--edit":           true,
+		"--file-write":     true,
+		"--comment":        true,
+	}
+	gitConfigValueLongFlags = map[string]bool{
+		"--file":    true,
+		"--blob":    true,
+		"--default": true,
+		"--type":    true,
+	}
+)
+
+func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, blockMutation, strictReadOnly bool) error {
 	sub, subIdx := extractGitSubcommand(args)
 	if sub == "" {
 		return nil
@@ -323,6 +626,159 @@ func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, block
 	case "apply", "rm", "mv", "clean", "am", "cherry-pick",
 		"checkout", "restore", "reset", "switch", "stash", "revert", "merge", "rebase", "pull":
 		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s forbidden when mutation blocked", sub))
+	}
+	if !strictReadOnly {
+		return nil
+	}
+	for _, a := range rest {
+		if a == "--output" || strings.HasPrefix(a, "--output=") || strings.HasPrefix(a, "-o") {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git flag %q forbidden in read-only mode", a))
+		}
+	}
+	if gitReadOnlyAllowedSubcmds[sub] {
+		return nil
+	}
+	switch sub {
+	case "branch", "tag":
+		return b.checkGitBranchOrTagReadOnly(sessionCtx, sub, rest)
+	case "remote":
+		return b.checkGitRemoteReadOnly(sessionCtx, rest)
+	case "config":
+		return b.checkGitConfigReadOnly(sessionCtx, rest)
+	default:
+		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s forbidden in read-only mode", sub))
+	}
+}
+
+func (b *Broker) checkGitRemoteReadOnly(sessionCtx SessionContext, rest []string) error {
+	for _, a := range rest {
+		if a == "-v" || a == "--verbose" {
+			continue
+		}
+		if a == "show" || a == "get-url" {
+			return nil
+		}
+		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git remote %q forbidden in read-only mode", a))
+	}
+	return nil
+}
+
+func (b *Broker) checkGitBranchOrTagReadOnly(sessionCtx SessionContext, sub string, rest []string) error {
+	listMode := false
+	expectReqVal := false
+	expectOptVal := false
+	afterDoubleDash := false
+
+	for _, a := range rest {
+		if expectReqVal {
+			expectReqVal = false
+			continue
+		}
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			expectOptVal = false
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			expectOptVal = false
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if gitBranchTagMutatingLongFlags[flag] {
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s flag %q forbidden in read-only mode", sub, a))
+				}
+				if flag == "--list" {
+					listMode = true
+					continue
+				}
+				if gitBranchTagInspectReqArgFlags[flag] {
+					if !hasEq {
+						expectReqVal = true
+					}
+					continue
+				}
+				if gitBranchTagInspectOptArgFlags[flag] {
+					if !hasEq {
+						expectOptVal = true
+					}
+					continue
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'd', 'D', 'm', 'M', 'c', 'C', 'f', 'a', 's', 'u', 'F':
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s flag %q forbidden in read-only mode", sub, a))
+				case 'l':
+					listMode = true
+				}
+			}
+			continue
+		}
+		if expectOptVal {
+			expectOptVal = false
+			continue
+		}
+		if listMode {
+			continue
+		}
+		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s positional argument %q forbidden in read-only mode", sub, a))
+	}
+	return nil
+}
+
+func (b *Broker) checkGitConfigReadOnly(sessionCtx SessionContext, rest []string) error {
+	hasReadAction := false
+	hasReadDisplay := false
+	positionalCount := 0
+	afterDoubleDash := false
+
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if gitConfigMutatingLongFlags[flag] {
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git config flag %q forbidden in read-only mode", a))
+				}
+				if gitConfigInspectActionFlags[flag] {
+					hasReadAction = true
+					continue
+				}
+				if gitConfigInspectDisplayFlags[flag] {
+					hasReadDisplay = true
+					continue
+				}
+				if gitConfigValueLongFlags[flag] && !hasEq && i+1 < len(rest) {
+					i++
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'e':
+					return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git config flag %q forbidden in read-only mode", a))
+				case 'l':
+					hasReadAction = true
+				case 'f':
+					if k == len(a)-1 && i+1 < len(rest) {
+						i++
+					}
+					k = len(a)
+				}
+			}
+			continue
+		}
+		positionalCount++
+	}
+	if !hasReadAction && !hasReadDisplay {
+		return b.wrapMutationErr(sessionCtx, "git config requires an explicit read-only inspection flag in read-only mode")
+	}
+	if !hasReadAction && positionalCount >= 2 {
+		return b.wrapMutationErr(sessionCtx, "git config write arguments forbidden in read-only mode")
 	}
 	return nil
 }
