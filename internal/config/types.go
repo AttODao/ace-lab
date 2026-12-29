@@ -83,6 +83,7 @@ type DaemonConfig struct {
 	AllowedOrigins            []string             `toml:"allowed_origins"`
 	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
+	OwnerProfileFile          string               `toml:"owner_profile_file" json:"owner_profile_file,omitempty"`
 	PluginsDirs               []string             `toml:"plugins_dirs"`
 	StaleTerms                []string             `toml:"stale_terms"`
 	GrandfatheredSkills       []string             `toml:"grandfathered_skills"`
@@ -278,6 +279,7 @@ type SwarmConfig struct {
 	MaxReviewWorkers    int                          `toml:"max_review_workers" json:"max_review_workers"`
 	DefaultTimeoutS     int                          `toml:"default_timeout_s" json:"default_timeout_s"`
 	AnchorTimeoutS      int                          `toml:"anchor_timeout_s" json:"anchor_timeout_s"`
+	Phase2TimeoutSec    int                          `toml:"phase2_timeout_s" json:"phase2_timeout_s"`
 	DefaultMaxToolSteps int                          `toml:"default_max_tool_steps" json:"default_max_tool_steps"`
 	DefaultMaxCostUSD   float64                      `toml:"default_max_cost_usd" json:"default_max_cost_usd"`
 	RetentionHours      int                          `toml:"retention_hours" json:"retention_hours"`
@@ -319,6 +321,7 @@ func DefaultSwarmConfig() SwarmConfig {
 		MaxReviewWorkers:    5,
 		DefaultTimeoutS:     180,
 		AnchorTimeoutS:      300,
+		Phase2TimeoutSec:    120,
 		DefaultMaxToolSteps: 25,
 		DefaultMaxCostUSD:   2.50,
 		RetentionHours:      168,
@@ -339,6 +342,15 @@ type MiddlewareSpec struct {
 // EnginesConfig is the root schema of engines.toml.
 type EnginesConfig struct {
 	Engines map[string]EngineSpec `toml:"engines"`
+}
+
+// ACPDialectConfig configures ACP subprocess dialect conventions such as metadata namespace,
+// add-dir CLI flag, hooks relative path, and skills relative directory.
+type ACPDialectConfig struct {
+	SystemPromptMetaNamespace string `toml:"system_prompt_meta_namespace,omitempty" json:"system_prompt_meta_namespace,omitempty"`
+	AddDirFlag                string `toml:"add_dir_flag,omitempty" json:"add_dir_flag,omitempty"`
+	HooksRelPath              string `toml:"hooks_rel_path,omitempty" json:"hooks_rel_path,omitempty"`
+	SkillsRelDir              string `toml:"skills_rel_dir,omitempty" json:"skills_rel_dir,omitempty"`
 }
 
 // EngineSpec declares an ACP subprocess or direct HTTP engine adapter.
@@ -372,6 +384,37 @@ type EngineSpec struct {
 	SessionIDHeader            string            `toml:"session_id_header"`
 	ExtraHeaders               map[string]string `toml:"extra_headers"`
 	SupportsReasoningEffort    bool              `toml:"supports_reasoning_effort"`
+	ACPDialect                 *ACPDialectConfig `toml:"acp_dialect,omitempty" json:"acp_dialect,omitempty"`
+}
+
+// EffectiveACPDialect returns the resolved ACP dialect settings for e with canonical defaults.
+func (e EngineSpec) EffectiveACPDialect() ACPDialectConfig {
+	out := ACPDialectConfig{
+		SystemPromptMetaNamespace: "antigravity",
+		AddDirFlag:                "--add-dir",
+		HooksRelPath:              ".agents/hooks.json",
+		SkillsRelDir:              ".agents/skills",
+	}
+	if e.ACPDialect == nil {
+		return out
+	}
+	if ns := strings.TrimSpace(e.ACPDialect.SystemPromptMetaNamespace); ns != "" {
+		out.SystemPromptMetaNamespace = ns
+	}
+	if flag := strings.TrimSpace(e.ACPDialect.AddDirFlag); flag != "" {
+		if flag == "none" {
+			out.AddDirFlag = ""
+		} else {
+			out.AddDirFlag = flag
+		}
+	}
+	if hooks := strings.TrimSpace(e.ACPDialect.HooksRelPath); hooks != "" {
+		out.HooksRelPath = hooks
+	}
+	if skills := strings.TrimSpace(e.ACPDialect.SkillsRelDir); skills != "" {
+		out.SkillsRelDir = skills
+	}
+	return out
 }
 
 // RoutingConfig is the root schema of routing.toml.
@@ -577,16 +620,34 @@ type PostApplyProbeSpec struct {
 
 // LoadedPlugin records metadata about a discovered drop-in plugin.
 type LoadedPlugin struct {
-	ID          string
-	Version     string
-	Dir         string
-	Enabled     bool
-	Description string
+	ID                   string   `json:"id"`
+	Version              string   `json:"version"`
+	Category             string   `json:"category"`
+	Dir                  string   `json:"dir"`
+	Enabled              bool     `json:"enabled"`
+	ManifestEnabled      bool     `json:"manifest_enabled"`
+	Description          string   `json:"description,omitempty"`
+	ProvidedEngines      []string `json:"provided_engines,omitempty"`
+	ProvidedModelsCount  int      `json:"provided_models_count"`
+	ProvidedBucketsCount int      `json:"provided_buckets_count"`
+	ProvidedPresetsCount int      `json:"provided_presets_count"`
+	ProvidedJobsCount    int      `json:"provided_jobs_count"`
+	HasCredentials       bool     `json:"has_credentials"`
 }
 
 // PluginNotificationsSpec declares notification sinks contributed by a plugin.
 type PluginNotificationsSpec struct {
 	Webhooks []WebhookSinkConfig `toml:"webhooks"`
+}
+
+// PluginQuotaOverride selectively overrides DaemonConfig.Quota fields from a plugin.
+type PluginQuotaOverride struct {
+	Mode               *string   `toml:"mode"`
+	ProbeCommand       *[]string `toml:"probe_command"`
+	ProbeTimeoutSec    *int      `toml:"probe_timeout_s"`
+	ProbeCacheTTLSec   *int      `toml:"probe_cache_ttl_s"`
+	MinRemainingRatio  *float64  `toml:"min_remaining_ratio"`
+	WarnRemainingRatio *float64  `toml:"warn_remaining_ratio"`
 }
 
 // PluginExecutionOverride selectively overrides DaemonConfig.Execution fields from a plugin.
@@ -616,22 +677,32 @@ type PluginServerOverride struct {
 
 // PluginManifest is the strict TOML schema of <plugin-dir>/plugin.toml.
 type PluginManifest struct {
-	ID                    string                   `toml:"id"`
-	Version               string                   `toml:"version"`
-	Enabled               *bool                    `toml:"enabled"`
-	Description           string                   `toml:"description"`
-	Engines               map[string]EngineSpec    `toml:"engines"`
-	OptionalProfiles      map[string]RoleBinding   `toml:"optional_profiles"`
-	Models                []ModelCatalogEntry      `toml:"models"`
-	Middleware            []MiddlewareSpec         `toml:"middleware"`
-	Notifications         PluginNotificationsSpec  `toml:"notifications"`
-	ScheduledJobs         []ScheduledJobConfig     `toml:"scheduled_jobs"`
-	AllowProbeCommands    []ProbeCommandRule       `toml:"allow_probe_commands"`
-	QuotaGroupMap         map[string]string        `toml:"quota_group_map"`
-	QuotaBucketModelGlobs map[string][]string      `toml:"quota_bucket_model_globs"`
-	ExecutionOverride     *PluginExecutionOverride `toml:"execution_override"`
-	ShipOverride          *PluginShipOverride      `toml:"ship_override"`
-	ServerOverride        *PluginServerOverride    `toml:"server_override"`
+	ID                    string                       `toml:"id"`
+	Version               string                       `toml:"version"`
+	Category              string                       `toml:"category"`
+	Enabled               *bool                        `toml:"enabled"`
+	Description           string                       `toml:"description"`
+	Engines               map[string]EngineSpec        `toml:"engines"`
+	Roles                 map[RoleID]RoleBinding       `toml:"roles"`
+	OptionalProfiles      map[string]RoleBinding       `toml:"optional_profiles"`
+	Models                []ModelCatalogEntry          `toml:"models"`
+	Middleware            []MiddlewareSpec             `toml:"middleware"`
+	Notifications         PluginNotificationsSpec      `toml:"notifications"`
+	ScheduledJobs         []ScheduledJobConfig         `toml:"scheduled_jobs"`
+	AllowProbeCommands    []ProbeCommandRule           `toml:"allow_probe_commands"`
+	QuotaGroupMap         map[string]string            `toml:"quota_group_map"`
+	QuotaBucketModelGlobs map[string][]string          `toml:"quota_bucket_model_globs"`
+	QuotaBuckets          map[string]QuotaBucketConfig `toml:"quota_buckets"`
+	QuotaOverride         *PluginQuotaOverride         `toml:"quota_override"`
+	SwarmPresets          map[string]SwarmPresetConfig `toml:"swarm_presets"`
+	Projects              []ProjectConfig              `toml:"projects"`
+	OwnerProfileFile      *string                      `toml:"owner_profile_file"`
+	ApprovalsDeny         []string                     `toml:"approvals_deny"`
+	StaleTerms            []string                     `toml:"stale_terms"`
+	GrandfatheredSkills   []string                     `toml:"grandfathered_skills"`
+	ExecutionOverride     *PluginExecutionOverride     `toml:"execution_override"`
+	ShipOverride          *PluginShipOverride          `toml:"ship_override"`
+	ServerOverride        *PluginServerOverride        `toml:"server_override"`
 }
 
 // Bundle contains a fully loaded, resolved, and cross-validated configuration set.
@@ -808,6 +879,8 @@ const (
 	FeatureSlotChat      = "chat"
 	FeatureSlotFlowAgent = "flow_agent"
 	FeatureSlotArchitect = "architect"
+	FeatureSlotReview    = "review"
+	FeatureSlotSwarmLens = "swarm_lens"
 )
 
 // AllFeatureSlots lists all canonical feature slots in deterministic display order.
@@ -815,6 +888,8 @@ var AllFeatureSlots = []string{
 	FeatureSlotChat,
 	FeatureSlotFlowAgent,
 	FeatureSlotArchitect,
+	FeatureSlotReview,
+	FeatureSlotSwarmLens,
 }
 
 // BaselineRoleForFeatureSlot maps a feature slot to its baseline routing RoleID.
@@ -824,9 +899,139 @@ func BaselineRoleForFeatureSlot(slot string) (RoleID, bool) {
 		return RoleImplementer, true
 	case FeatureSlotArchitect:
 		return RoleArchitect, true
+	case FeatureSlotReview:
+		return RoleReviewer, true
+	case FeatureSlotSwarmLens:
+		return RoleFast, true
 	default:
 		return "", false
 	}
+}
+
+// FeatureSlotAllowsReadOnly reports whether a feature slot permits read_only behavior profiles.
+func FeatureSlotAllowsReadOnly(slot string) bool {
+	switch slot {
+	case FeatureSlotReview, FeatureSlotSwarmLens:
+		return true
+	default:
+		return false
+	}
+}
+
+// ResolveFeatureSlotBaseline resolves the baseline RoleBinding for slot from bundle.
+// For FeatureSlotSwarmLens it inspects bundle.Daemon.Swarm.Presets["review"].Lenses[0]
+// then Presets["explore"].Lenses[0] (filling missing fields from RoleFast/catalog),
+// falling back to bundle.Routing.Roles[RoleFast].
+func ResolveFeatureSlotBaseline(bundle *Bundle, slot string) (RoleBinding, bool) {
+	if bundle == nil {
+		return RoleBinding{}, false
+	}
+	if slot != FeatureSlotSwarmLens {
+		baselineRole, validSlot := BaselineRoleForFeatureSlot(slot)
+		if !validSlot {
+			return RoleBinding{}, false
+		}
+		rb, found := bundle.Routing.Roles[baselineRole]
+		return rb, found
+	}
+
+	fastRB, hasFast := bundle.Routing.Roles[RoleFast]
+	for _, presetName := range []string{"review", "explore"} {
+		preset, ok := bundle.Daemon.Swarm.Presets[presetName]
+		if !ok || len(preset.Lenses) == 0 {
+			continue
+		}
+		lens := preset.Lenses[0]
+		base := fastRB
+		hasBase := hasFast
+		if lens.Role != "" {
+			if rb, rok := bundle.Routing.Roles[lens.Role]; rok {
+				base = rb
+				hasBase = true
+			}
+		}
+
+		eng := strings.TrimSpace(lens.Engine)
+		model := strings.TrimSpace(lens.Model)
+		prof := strings.TrimSpace(lens.BehaviorProfile)
+		eff := strings.TrimSpace(lens.Effort)
+
+		if model == "" {
+			if !hasBase {
+				continue
+			}
+			model = base.Model
+			if eng == "" {
+				eng = base.Engine
+			}
+			if prof == "" {
+				prof = base.BehaviorProfile
+			}
+			if eff == "" {
+				eff = base.DefaultEffort
+			}
+			cat, hasCat := bundle.FindModelCatalogEntry(eng, model)
+			if prof == "" && hasCat {
+				prof = strings.TrimSpace(cat.BehaviorProfile)
+			}
+			if eff == "" && hasCat {
+				eff = strings.TrimSpace(cat.DefaultEffort)
+			}
+			vision := base.Vision
+			if hasCat && cat.Vision != nil {
+				vision = *cat.Vision
+			}
+			if eng != "" && model != "" && prof != "" {
+				return RoleBinding{
+					Engine:          eng,
+					Model:           model,
+					DefaultEffort:   eff,
+					BehaviorProfile: prof,
+					Vision:          vision,
+				}, true
+			}
+			continue
+		}
+
+		cat, hasCat := bundle.FindModelCatalogEntry(eng, model)
+		if eng == "" {
+			if hasCat && strings.TrimSpace(cat.Engine) != "" {
+				eng = strings.TrimSpace(cat.Engine)
+			} else if hasBase {
+				eng = base.Engine
+			}
+		}
+		if prof == "" {
+			if hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
+				prof = strings.TrimSpace(cat.BehaviorProfile)
+			} else if hasBase {
+				prof = base.BehaviorProfile
+			}
+		}
+		if eff == "" {
+			if hasCat {
+				eff = strings.TrimSpace(cat.DefaultEffort)
+			} else if hasBase {
+				eff = base.DefaultEffort
+			}
+		}
+		vision := false
+		if hasCat && cat.Vision != nil {
+			vision = *cat.Vision
+		} else if hasBase && eng == base.Engine && model == base.Model {
+			vision = base.Vision
+		}
+		if eng != "" && model != "" && prof != "" {
+			return RoleBinding{
+				Engine:          eng,
+				Model:           model,
+				DefaultEffort:   eff,
+				BehaviorProfile: prof,
+				Vision:          vision,
+			}, true
+		}
+	}
+	return fastRB, hasFast
 }
 
 // FeatureModelOverride defines an optional per-feature model/engine/profile/effort override.
@@ -884,7 +1089,9 @@ type UserSettings struct {
 	AutoAdjudicate            bool                            `json:"auto_adjudicate"`
 	AutoMacroSynthesis        bool                            `json:"auto_macro_synthesis"`
 	PruneIdleEpochs           int                             `json:"prune_idle_epochs"`
+	ReviewSwarmEnabled        bool                            `json:"review_swarm_enabled"`
 	FeatureModels             map[string]FeatureModelOverride `json:"feature_models"`
+	PluginEnabled             map[string]bool                 `json:"plugin_enabled"`
 }
 
 // DefaultUserSettings returns the canonical default UserSettings.
@@ -912,7 +1119,9 @@ func DefaultUserSettings() UserSettings {
 		AutoAdjudicate:            true,
 		AutoMacroSynthesis:        true,
 		PruneIdleEpochs:           0,
+		ReviewSwarmEnabled:        true,
 		FeatureModels:             map[string]FeatureModelOverride{},
+		PluginEnabled:             map[string]bool{},
 	}
 }
 
@@ -1073,20 +1282,24 @@ func EffectiveSessionAutoArchiveSec(s UserSettings) int64 {
 	return 0
 }
 
-// CloneUserSettings returns a deep copy of s with a guaranteed non-nil FeatureModels map.
+// CloneUserSettings returns a deep copy of s with guaranteed non-nil FeatureModels and PluginEnabled maps.
 func CloneUserSettings(s UserSettings) UserSettings {
 	out := s
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for k, v := range s.FeatureModels {
 		out.FeatureModels[k] = v
 	}
+	out.PluginEnabled = make(map[string]bool, len(s.PluginEnabled))
+	for k, v := range s.PluginEnabled {
+		out.PluginEnabled[k] = v
+	}
 	return out
 }
 
 // NormalizeUserSettings fills invalid or empty enum values from defaults, resets
-// out-of-range concurrency and retention overrides to 0, and prunes unknown slots or empty-model
-// entries from FeatureModels. It always returns a valid UserSettings with a non-nil
-// FeatureModels map.
+// out-of-range concurrency and retention overrides to 0, prunes unknown slots or empty-model
+// entries from FeatureModels, and prunes invalid plugin IDs from PluginEnabled.
+// It always returns a valid UserSettings with non-nil FeatureModels and PluginEnabled maps.
 func NormalizeUserSettings(s UserSettings) UserSettings {
 	def := DefaultUserSettings()
 	out := s
@@ -1151,6 +1364,13 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 			Effort:          strings.TrimSpace(ov.Effort),
 		}
 	}
+	out.PluginEnabled = make(map[string]bool, len(s.PluginEnabled))
+	for id, enabled := range s.PluginEnabled {
+		if !pluginIDRE.MatchString(id) {
+			continue
+		}
+		out.PluginEnabled[id] = enabled
+	}
 	return out
 }
 
@@ -1161,11 +1381,7 @@ func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (
 	if bundle == nil {
 		return RoleBinding{}, RoleBinding{}, false, "", false
 	}
-	baselineRole, validSlot := BaselineRoleForFeatureSlot(slot)
-	if !validSlot {
-		return RoleBinding{}, RoleBinding{}, false, "", false
-	}
-	baseline, found := bundle.Routing.Roles[baselineRole]
+	baseline, found := ResolveFeatureSlotBaseline(bundle, slot)
 	if !found {
 		return RoleBinding{}, RoleBinding{}, false, "", false
 	}
@@ -1213,7 +1429,7 @@ func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (
 	if !exists {
 		return baseline, baseline, false, fmt.Sprintf("behavior profile %q is not configured", prof), true
 	}
-	if profSpec.EditStrategy.Mode == "read_only" {
+	if profSpec.EditStrategy.Mode == "read_only" && !FeatureSlotAllowsReadOnly(slot) {
 		return baseline, baseline, false, fmt.Sprintf("behavior profile %q is read_only", prof), true
 	}
 

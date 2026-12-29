@@ -191,25 +191,36 @@ func LoadConfigBundle(configDir string, baseModelsDirs ...string) (Bundle, error
 // optional <configDir>/plugins, DaemonConfig.PluginsDirs, and extraPluginDirs, then runs full
 // inheritance resolution and post-merge cross-config validation.
 func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extraPluginDirs []string) (Bundle, error) {
+	b, err := LoadConfigBundleWithPluginOverrides(configDir, baseModelsDirs, extraPluginDirs, nil)
+	if err != nil {
+		return Bundle{}, err
+	}
+	return *b, nil
+}
+
+// LoadConfigBundleWithPluginOverrides loads core configuration plus drop-in plugins discovered from
+// optional <configDir>/plugins, DaemonConfig.PluginsDirs, and extraPluginDirs with optional
+// per-plugin enabled overrides, then runs full inheritance resolution and post-merge cross-config validation.
+func LoadConfigBundleWithPluginOverrides(configDir string, baseModelsDirs []string, extraPluginDirs []string, pluginOverrides map[string]bool) (*Bundle, error) {
 	cfgPath := filepath.Join(configDir, "config.toml")
 	var rawDaemon rawDaemonConfig
 	meta, err := DecodeStrictTOML(cfgPath, &rawDaemon)
 	if err != nil {
-		return Bundle{}, err
+		return nil, err
 	}
 	daemon := rawDaemon.toDaemonConfig(meta, false)
 
 	engPath := filepath.Join(configDir, "engines.toml")
 	var engines EnginesConfig
 	if _, err := DecodeStrictTOML(engPath, &engines); err != nil {
-		return Bundle{}, err
+		return nil, err
 	}
 	normalizeEnginesConfig(&engines)
 
 	routePath := filepath.Join(configDir, "routing.toml")
 	var routing RoutingConfig
 	if _, err := DecodeStrictTOML(routePath, &routing); err != nil {
-		return Bundle{}, err
+		return nil, err
 	}
 
 	var rawProfiles []RawModelBehaviorProfile
@@ -218,7 +229,7 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 	for _, dir := range modelDirs {
 		absDir, err := filepath.Abs(dir)
 		if err != nil {
-			return Bundle{}, fmt.Errorf("config: abs models dir %s: %w", dir, err)
+			return nil, fmt.Errorf("config: abs models dir %s: %w", dir, err)
 		}
 		if seenDirs[absDir] {
 			continue
@@ -226,14 +237,14 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 		seenDirs[absDir] = true
 		loaded, err := loadRawProfilesFromDir(absDir)
 		if err != nil {
-			return Bundle{}, err
+			return nil, err
 		}
 		rawProfiles = append(rawProfiles, loaded...)
 	}
 
-	plugins, pluginDefinedGroupMap, err := loadAndMergePlugins(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs)
+	plugins, pluginDefinedGroupMap, err := loadAndMergePluginsWithOverrides(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs, pluginOverrides)
 	if err != nil {
-		return Bundle{}, err
+		return nil, err
 	}
 	if !meta.IsDefined("quota", "group_map") && !pluginDefinedGroupMap {
 		daemon.Quota.GroupMap = defaultQuotaGroupMap()
@@ -241,15 +252,15 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 
 	profiles, err := ResolveAndValidateAll(&daemon, &engines, &routing, rawProfiles)
 	if err != nil {
-		return Bundle{}, err
+		return nil, err
 	}
 	if err := validateLearningConfig(daemon.Learning); err != nil {
-		return Bundle{}, fmt.Errorf("%s: %w", cfgPath, err)
+		return nil, fmt.Errorf("%s: %w", cfgPath, err)
 	}
 	if err := validateLearningBundleRefs(daemon.Learning, engines, routing); err != nil {
-		return Bundle{}, fmt.Errorf("%s: %w", cfgPath, err)
+		return nil, fmt.Errorf("%s: %w", cfgPath, err)
 	}
-	return Bundle{
+	return &Bundle{
 		Daemon:   daemon,
 		Engines:  engines,
 		Routing:  routing,
@@ -319,6 +330,7 @@ type rawDaemonConfig struct {
 	AllowedOrigins            []string             `toml:"allowed_origins"`
 	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
+	OwnerProfileFile          string               `toml:"owner_profile_file"`
 	PluginsDirs               []string             `toml:"plugins_dirs"`
 	StaleTerms                []string             `toml:"stale_terms"`
 	GrandfatheredSkills       []string             `toml:"grandfathered_skills"`
@@ -392,6 +404,7 @@ type rawSwarmConfig struct {
 	MaxReviewWorkers    *int                            `toml:"max_review_workers"`
 	DefaultTimeoutS     *int                            `toml:"default_timeout_s"`
 	AnchorTimeoutS      *int                            `toml:"anchor_timeout_s"`
+	Phase2TimeoutSec    *int                            `toml:"phase2_timeout_s"`
 	DefaultMaxToolSteps *int                            `toml:"default_max_tool_steps"`
 	DefaultMaxCostUSD   *float64                        `toml:"default_max_cost_usd"`
 	RetentionHours      *int                            `toml:"retention_hours"`
@@ -708,6 +721,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		swarm.MaxReviewWorkers = intOr(r.Swarm.MaxReviewWorkers, swarm.MaxReviewWorkers)
 		swarm.DefaultTimeoutS = intOr(r.Swarm.DefaultTimeoutS, swarm.DefaultTimeoutS)
 		swarm.AnchorTimeoutS = intOr(r.Swarm.AnchorTimeoutS, swarm.AnchorTimeoutS)
+		swarm.Phase2TimeoutSec = intOr(r.Swarm.Phase2TimeoutSec, swarm.Phase2TimeoutSec)
 		swarm.DefaultMaxToolSteps = intOr(r.Swarm.DefaultMaxToolSteps, swarm.DefaultMaxToolSteps)
 		swarm.DefaultMaxCostUSD = floatOr(r.Swarm.DefaultMaxCostUSD, swarm.DefaultMaxCostUSD)
 		swarm.RetentionHours = intOr(r.Swarm.RetentionHours, swarm.RetentionHours)
@@ -735,6 +749,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		AllowedOrigins:            append([]string(nil), r.AllowedOrigins...),
 		ForgejoWebhookSecretFile:  r.ForgejoWebhookSecretFile,
 		ForgejoReproCommand:       append([]string(nil), r.ForgejoReproCommand...),
+		OwnerProfileFile:          r.OwnerProfileFile,
 		PluginsDirs:               append([]string(nil), r.PluginsDirs...),
 		StaleTerms:                append([]string(nil), r.StaleTerms...),
 		GrandfatheredSkills:       append([]string(nil), r.GrandfatheredSkills...),
