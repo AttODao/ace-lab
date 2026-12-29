@@ -9505,3 +9505,1866 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		}
 	})
 }
+
+type testOpenAIHookClock struct {
+	*config.FakeClock
+	onAfter func(d time.Duration)
+}
+
+func (c *testOpenAIHookClock) After(d time.Duration) <-chan time.Time {
+	ch := c.FakeClock.After(d)
+	if c.onAfter != nil {
+		c.onAfter(d)
+	}
+	return ch
+}
+
+type capturedOpenAIReq struct {
+	AuthHeader      string
+	SessionIDHeader string
+	Model           string
+	MaxTokens       int
+	ReasoningEffort string
+	HasEffortKey    bool
+	ToolChoice      string
+	Tools           []openAIToolDef
+	Messages        []map[string]json.RawMessage
+}
+
+func decodeCapturedOpenAIReq(t *testing.T, r *http.Request) capturedOpenAIReq {
+	t.Helper()
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+		t.Errorf("decode openai_http request JSON: %v", err)
+	}
+	if cerr := r.Body.Close(); cerr != nil {
+		t.Errorf("close openai_http request body: %v", cerr)
+	}
+	out := capturedOpenAIReq{
+		AuthHeader:      r.Header.Get("Authorization"),
+		SessionIDHeader: r.Header.Get("x-session-id"),
+	}
+	if b, ok := raw["model"]; ok {
+		if err := json.Unmarshal(b, &out.Model); err != nil {
+			t.Errorf("unmarshal model: %v", err)
+		}
+	}
+	if b, ok := raw["max_tokens"]; ok {
+		if err := json.Unmarshal(b, &out.MaxTokens); err != nil {
+			t.Errorf("unmarshal max_tokens: %v", err)
+		}
+	}
+	if b, ok := raw["reasoning_effort"]; ok {
+		out.HasEffortKey = true
+		if err := json.Unmarshal(b, &out.ReasoningEffort); err != nil {
+			t.Errorf("unmarshal reasoning_effort: %v", err)
+		}
+	}
+	if b, ok := raw["tool_choice"]; ok {
+		if err := json.Unmarshal(b, &out.ToolChoice); err != nil {
+			t.Errorf("unmarshal tool_choice: %v", err)
+		}
+	}
+	if b, ok := raw["tools"]; ok {
+		if err := json.Unmarshal(b, &out.Tools); err != nil {
+			t.Errorf("unmarshal tools: %v", err)
+		}
+	}
+	if b, ok := raw["messages"]; ok {
+		if err := json.Unmarshal(b, &out.Messages); err != nil {
+			t.Errorf("unmarshal messages: %v", err)
+		}
+	}
+	return out
+}
+
+func writeOpenAISSEChunk(t *testing.T, w http.ResponseWriter, flusher http.Flusher, payload any) {
+	t.Helper()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		t.Errorf("marshal SSE payload: %v", err)
+		return
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+		t.Errorf("write SSE chunk: %v", err)
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func writeOpenAISSEDone(t *testing.T, w http.ResponseWriter, flusher http.Flusher) {
+	t.Helper()
+	if _, err := w.Write([]byte("data: [DONE]\n\n")); err != nil {
+		t.Errorf("write SSE [DONE]: %v", err)
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func mustUnmarshalJSONString(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("unmarshal JSON string %s: %v", string(raw), err)
+	}
+	return s
+}
+
+type recordedUsageEntry struct {
+	Bucket string
+	Usage  quota.DetailedUsage
+}
+
+type recordingQuotaUsageStore struct {
+	mu      sync.Mutex
+	entries []recordedUsageEntry
+	byHour  map[string]map[int64]quota.DetailedUsage
+}
+
+func newRecordingQuotaUsageStore() *recordingQuotaUsageStore {
+	return &recordingQuotaUsageStore{
+		byHour: make(map[string]map[int64]quota.DetailedUsage),
+	}
+}
+
+func (s *recordingQuotaUsageStore) AddHourlyUsage(_ context.Context, bucket string, hourUnix int64, delta quota.DetailedUsage, _ int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = append(s.entries, recordedUsageEntry{Bucket: bucket, Usage: delta})
+	hours := s.byHour[bucket]
+	if hours == nil {
+		hours = make(map[int64]quota.DetailedUsage)
+		s.byHour[bucket] = hours
+	}
+	cur := hours[hourUnix]
+	cur.Requests += delta.Requests
+	cur.UncachedInputTokens += delta.UncachedInputTokens
+	cur.CachedInputTokens += delta.CachedInputTokens
+	cur.OutputTokens += delta.OutputTokens
+	cur.ReasoningTokens += delta.ReasoningTokens
+	cur.EstimatedUSD += delta.EstimatedUSD
+	hours[hourUnix] = cur
+	return nil
+}
+
+func (s *recordingQuotaUsageStore) QueryUsageWindow(_ context.Context, bucket string, sinceHourUnix, untilHourUnix int64) (quota.DetailedUsage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total quota.DetailedUsage
+	for h, u := range s.byHour[bucket] {
+		if h >= sinceHourUnix && h < untilHourUnix {
+			total.Requests += u.Requests
+			total.UncachedInputTokens += u.UncachedInputTokens
+			total.CachedInputTokens += u.CachedInputTokens
+			total.OutputTokens += u.OutputTokens
+			total.ReasoningTokens += u.ReasoningTokens
+			total.EstimatedUSD += u.EstimatedUSD
+		}
+	}
+	return total, nil
+}
+
+func (s *recordingQuotaUsageStore) SnapshotEntries() []recordedUsageEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]recordedUsageEntry(nil), s.entries...)
+}
+
+type stubControlledSubprocDriver struct {
+	pid      int
+	clock    config.Clock
+	onPrompt func(ctx context.Context, providerSID string) (SessionPromptResult, error)
+	mu       sync.Mutex
+	lastUsed time.Time
+	closed   bool
+}
+
+func (d *stubControlledSubprocDriver) PID() int { return d.pid }
+func (d *stubControlledSubprocDriver) Alive() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.closed
+}
+func (d *stubControlledSubprocDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *stubControlledSubprocDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = d.clock.Now()
+	d.mu.Unlock()
+}
+func (d *stubControlledSubprocDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.Touch()
+	return "sub-sid-" + p.SessionID, nil
+}
+func (d *stubControlledSubprocDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.Touch()
+	return p.ProviderSessionID, nil
+}
+func (d *stubControlledSubprocDriver) ForkSession(_ context.Context, _ DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *stubControlledSubprocDriver) Prompt(ctx context.Context, providerSID string, _ []PromptContentBlock) (SessionPromptResult, error) {
+	d.Touch()
+	if d.onPrompt != nil {
+		return d.onPrompt(ctx, providerSID)
+	}
+	return SessionPromptResult{Text: "subproc-ok", StopReason: "end_turn"}, nil
+}
+func (d *stubControlledSubprocDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+func (d *stubControlledSubprocDriver) CancelSession(_ string) error { return nil }
+func (d *stubControlledSubprocDriver) Close() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+}
+
+func TestOpenAIHTTPDriverSSEStreamingToolLoopAndReasoningPurge(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+	ctx := context.Background()
+
+	keyFile := filepath.Join(base, "api.key")
+	if err := os.WriteFile(keyFile, []byte("key-v1\n"), 0o600); err != nil {
+		t.Fatalf("write api_key_file v1: %v", err)
+	}
+	stat1, err := os.Stat(keyFile)
+	if err != nil {
+		t.Fatalf("stat api_key_file v1: %v", err)
+	}
+
+	largeText := strings.Repeat("L", 72*1024)
+	var reqMu sync.Mutex
+	var reqs []capturedOpenAIReq
+	var callIdx atomic.Int32
+	var step2SnapTools int
+	var step2LastFailed bool
+	var step2EditedApp bool
+	var step3LastFailed bool
+	var mgr *WorkerManager
+	sid := "s-openai-loop-1"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqMu.Lock()
+		reqs = append(reqs, creq)
+		reqMu.Unlock()
+		n := callIdx.Add(1)
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		switch n {
+		case 1:
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": "step1-thought-part1 "}}},
+			})
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"reasoning_content": "step1-thought-part2", "content": largeText}}},
+			})
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"tool_calls": []any{
+						map[string]any{"index": 0, "id": "call_edit_1", "type": "function", "function": map[string]any{"name": "ace_", "arguments": "{\"path\":\"src/"}},
+						map[string]any{"index": 1, "id": "call_exec_2", "type": "function", "function": map[string]any{"name": "ace_exec", "arguments": ""}},
+					},
+				}}},
+			})
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"tool_calls": []any{
+						map[string]any{"index": 0, "function": map[string]any{"name": "edit", "arguments": "app.go\"}"}},
+					},
+				}, "finish_reason": "tool_calls"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		case 2:
+			s2Failed := mgr.LastToolFailed(sid)
+			s2Tools := 0
+			if snap, ok := mgr.ActiveTurnSnapshot(sid); ok {
+				s2Tools = len(snap.ToolCalls)
+			}
+			s2Edited := false
+			if ms, gerr := mgr.getSession(sid); gerr == nil {
+				ms.mu.Lock()
+				_, s2Edited = ms.dirtyEditedPaths["src/app.go"]
+				ms.mu.Unlock()
+			}
+			reqMu.Lock()
+			step2LastFailed = s2Failed
+			step2SnapTools = s2Tools
+			step2EditedApp = s2Edited
+			reqMu.Unlock()
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"reasoning_content": "step2-thought",
+					"tool_calls":        []any{map[string]any{"index": 0, "id": "call_sh_3", "type": "function", "function": map[string]any{"name": "ace_shell", "arguments": "{\"cmd\":\"go test\"}"}}},
+				}, "finish_reason": "tool_calls"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		case 3:
+			s3Failed := mgr.LastToolFailed(sid)
+			reqMu.Lock()
+			step3LastFailed = s3Failed
+			reqMu.Unlock()
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"reasoning_content": "step3-thought",
+					"content":           "<plan>\n1. Apply patch\n2. Verify\n</plan>\nAll done.",
+				}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		default:
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "ok-followup"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}
+	}))
+	defer srv.Close()
+
+	var planRecorded atomic.Int32
+	var execArgsMu sync.Mutex
+	var recordedExecArgs string
+
+	mgr = NewWorkerManager(
+		WithClock(fc),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithPlanRecorder(func(sessionID string) bool {
+			if sessionID == sid {
+				planRecorded.Add(1)
+				return true
+			}
+			return false
+		}),
+		WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, rawArgs json.RawMessage) (mcp.CallToolResult, error) {
+			switch toolName {
+			case "ace_edit":
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "edited src/app.go"}}}, nil
+			case "ace_exec":
+				execArgsMu.Lock()
+				recordedExecArgs = string(rawArgs)
+				execArgsMu.Unlock()
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "exec failed"}}, IsError: true}, nil
+			case "ace_shell":
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "tests passed"}}}, nil
+			default:
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "unexpected tool"}}, IsError: true}, nil
+			}
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	prof := defaultProfile()
+	prof.EnginePassthrough.ReasoningTraceMode = "purge_on_user_turn"
+	specWithEffort := config.EngineSpec{
+		Kind:                    OpenAIHTTPDriverKind,
+		Endpoint:                srv.URL + "/v1",
+		APIKeyFile:              keyFile,
+		SessionIDHeader:         "x-session-id",
+		DefaultMaxTokens:        12345,
+		ReadOnlyMaxTokens:       4321,
+		SupportsReasoningEffort: true,
+	}
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "openai-effort",
+		EngineSpec:   specWithEffort,
+		ModelID:      "test-model-a",
+		RoleID:       config.RoleImplementer,
+		Profile:      prof,
+		WorktreePath: worktree,
+		StaticPrefix: "SYSTEM-PREFIX-V1",
+		Mode:         "act",
+		Effort:       "high",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession %s: %v", sid, err)
+	}
+	res1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "inspect screenshot and edit",
+		Images:     []PromptContentBlock{{Type: "image", MIMEType: "image/png", Data: "iVBORw0KGgo="}},
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if !strings.Contains(res1.AssistantText, largeText) || !strings.Contains(res1.AssistantText, "<plan>") {
+		t.Fatalf("Turn 1 AssistantText missing >70KiB content or <plan> (len=%d)", len(res1.AssistantText))
+	}
+	if res1.ToolCalls != 3 || res1.Trace == nil || len(res1.Trace.ToolCalls) != 3 {
+		t.Fatalf("Turn 1 tool calls = %d trace=%+v, want 3", res1.ToolCalls, res1.Trace)
+	}
+	if planRecorded.Load() != 1 {
+		t.Fatalf("planRecorded = %d, want 1", planRecorded.Load())
+	}
+	execArgsMu.Lock()
+	gotExecArgs := recordedExecArgs
+	execArgsMu.Unlock()
+	if gotExecArgs != "{}" {
+		t.Fatalf("ace_exec empty args normalized to %q, want %q", gotExecArgs, "{}")
+	}
+	reqMu.Lock()
+	gotStep2Failed, gotStep2Edited, gotStep2Snap, gotStep3Failed := step2LastFailed, step2EditedApp, step2SnapTools, step3LastFailed
+	reqMu.Unlock()
+	if !gotStep2Failed || !gotStep2Edited || gotStep2Snap != 2 || gotStep3Failed {
+		t.Fatalf("post-tool bookkeeping mismatch: step2LastFailed=%v step2EditedApp=%v step2SnapTools=%d step3LastFailed=%v",
+			gotStep2Failed, gotStep2Edited, gotStep2Snap, gotStep3Failed)
+	}
+
+	// Reload api_key_file via mtime change (same size) and switch to ask_plan for ReadOnlyMaxTokens.
+	if err := os.WriteFile(keyFile, []byte("key-v2\n"), 0o600); err != nil {
+		t.Fatalf("write api_key_file v2: %v", err)
+	}
+	bumped := stat1.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(keyFile, bumped, bumped); err != nil {
+		t.Fatalf("chtimes api_key_file v2: %v", err)
+	}
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode ask_plan: %v", err)
+	}
+	res2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    2,
+		UserPrompt: "follow-up read-only turn",
+	})
+	if err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if res2.ACPSessionID != res1.ACPSessionID {
+		t.Fatalf("sticky provider SID changed: %q -> %q", res1.ACPSessionID, res2.ACPSessionID)
+	}
+
+	// Second session with SupportsReasoningEffort=false must omit reasoning_effort entirely.
+	specNoEffort := specWithEffort
+	specNoEffort.SupportsReasoningEffort = false
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "s-openai-no-effort",
+		EngineID:     "openai-no-effort",
+		EngineSpec:   specNoEffort,
+		ModelID:      "test-model-b",
+		RoleID:       config.RoleReviewer,
+		Profile:      prof,
+		WorktreePath: worktree,
+		Mode:         "ask_plan",
+		Effort:       "xhigh",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession no-effort: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-no-effort", TurnSeq: 1, UserPrompt: "check no effort"}); err != nil {
+		t.Fatalf("no-effort RunTurn failed: %v", err)
+	}
+
+	reqMu.Lock()
+	gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+	reqMu.Unlock()
+	if len(gotReqs) != 5 {
+		t.Fatalf("captured HTTP requests = %d, want 5", len(gotReqs))
+	}
+	// Request 0: Bearer key-v1, sticky x-session-id, DefaultMaxTokens, reasoning_effort="high", multimodal image_url.
+	if gotReqs[0].AuthHeader != "Bearer key-v1" || gotReqs[0].SessionIDHeader != res1.ACPSessionID ||
+		gotReqs[0].MaxTokens != 12345 || !gotReqs[0].HasEffortKey || gotReqs[0].ReasoningEffort != "high" {
+		t.Fatalf("req[0] mismatch: %+v", gotReqs[0])
+	}
+	var userParts []openAIContentPart
+	if err := json.Unmarshal(gotReqs[0].Messages[1]["content"], &userParts); err != nil {
+		t.Fatalf("unmarshal multimodal content parts: %v", err)
+	}
+	if len(userParts) != 2 || userParts[1].Type != "image_url" || userParts[1].ImageURL == nil || userParts[1].ImageURL.URL != "data:image/png;base64,iVBORw0KGgo=" {
+		t.Fatalf("multimodal content parts = %+v, want text + data:image/png;base64,...", userParts)
+	}
+	// Request 1 & 2 (within Turn 1): reasoning_content preserved on prior assistant messages and empty args normalized to "{}".
+	if gotR := mustUnmarshalJSONString(t, gotReqs[1].Messages[2]["reasoning_content"]); gotR != "step1-thought-part1 step1-thought-part2" {
+		t.Fatalf("req[1] assistant reasoning_content = %q, want preserved", gotR)
+	}
+	var tcWire []openAIToolCall
+	if err := json.Unmarshal(gotReqs[1].Messages[2]["tool_calls"], &tcWire); err != nil {
+		t.Fatalf("unmarshal req[1] tool_calls: %v", err)
+	}
+	if len(tcWire) != 2 || tcWire[0].Function.Name != "ace_edit" || tcWire[1].Function.Arguments != "{}" {
+		t.Fatalf("req[1] tool_calls = %+v, want ace_edit + normalized {}", tcWire)
+	}
+	if gotR2 := mustUnmarshalJSONString(t, gotReqs[2].Messages[5]["reasoning_content"]); gotR2 != "step2-thought" {
+		t.Fatalf("req[2] assistant reasoning_content = %q, want step2-thought", gotR2)
+	}
+	if gotR1Still := mustUnmarshalJSONString(t, gotReqs[2].Messages[2]["reasoning_content"]); gotR1Still != "step1-thought-part1 step1-thought-part2" {
+		t.Fatalf("req[2] earlier Turn 1 assistant reasoning_content = %q, want still preserved", gotR1Still)
+	}
+	// Request 3 (Turn 2): reloaded key-v2, same x-session-id, ReadOnlyMaxTokens=4321, ALL prior assistant reasoning_content purged!
+	if gotReqs[3].AuthHeader != "Bearer key-v2" || gotReqs[3].SessionIDHeader != res1.ACPSessionID || gotReqs[3].MaxTokens != 4321 {
+		t.Fatalf("req[3] mismatch: auth=%q sid=%q maxTokens=%d", gotReqs[3].AuthHeader, gotReqs[3].SessionIDHeader, gotReqs[3].MaxTokens)
+	}
+	purgedAssts := 0
+	for i, msg := range gotReqs[3].Messages {
+		if mustUnmarshalJSONString(t, msg["role"]) == "assistant" {
+			purgedAssts++
+			if _, hasReasoning := msg["reasoning_content"]; hasReasoning {
+				t.Fatalf("Turn 2 req[3] messages[%d] still has reasoning_content=%s; expected purge_on_user_turn", i, string(msg["reasoning_content"]))
+			}
+		}
+	}
+	if purgedAssts != 3 {
+		t.Fatalf("Turn 2 prior assistant count = %d, want 3", purgedAssts)
+	}
+	// Request 4 (no-effort session): reasoning_effort omitted, ReadOnlyMaxTokens=4321.
+	if gotReqs[4].HasEffortKey || gotReqs[4].MaxTokens != 4321 || gotReqs[4].AuthHeader != "Bearer key-v2" {
+		t.Fatalf("req[4] no-effort mismatch: hasEffort=%v maxTokens=%d auth=%q", gotReqs[4].HasEffortKey, gotReqs[4].MaxTokens, gotReqs[4].AuthHeader)
+	}
+}
+
+func TestOpenAIHTTPDriverParallelReadOnlyBatchOrderAndSerialFallback(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 10, 30, 0, 0, time.UTC))
+	ctx := context.Background()
+
+	t.Run("parallel_readonly_preserves_exact_tool_call_order", func(t *testing.T) {
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if callIdx.Add(1) == 1 {
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{
+							map[string]any{"index": 0, "id": "call_par_0", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": "{\"path\":\"a.go\"}"}},
+							map[string]any{"index": 1, "id": "call_par_1", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": "{\"path\":\"b.go\"}"}},
+							map[string]any{"index": 2, "id": "call_par_2", "type": "function", "function": map[string]any{"name": "ace_shell", "arguments": "{\"cmd\":\"git status\"}"}},
+						},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "parallel-done"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		started0 := make(chan struct{})
+		started1 := make(chan struct{})
+		done2 := make(chan struct{})
+		done1 := make(chan struct{})
+		var compMu sync.Mutex
+		var completionOrder []string
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(tctx context.Context, _, _, toolName string, rawArgs json.RawMessage) (mcp.CallToolResult, error) {
+				switch {
+				case toolName == "ace_read" && strings.Contains(string(rawArgs), "a.go"):
+					close(started0)
+					select {
+					case <-done1:
+					case <-tctx.Done():
+						return mcp.CallToolResult{}, tctx.Err()
+					}
+					compMu.Lock()
+					completionOrder = append(completionOrder, "call_par_0")
+					compMu.Unlock()
+					return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result-0"}}}, nil
+				case toolName == "ace_read" && strings.Contains(string(rawArgs), "b.go"):
+					close(started1)
+					select {
+					case <-done2:
+					case <-tctx.Done():
+						return mcp.CallToolResult{}, tctx.Err()
+					}
+					compMu.Lock()
+					completionOrder = append(completionOrder, "call_par_1")
+					compMu.Unlock()
+					close(done1)
+					return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result-1"}}}, nil
+				case toolName == "ace_shell":
+					for _, ch := range []chan struct{}{started0, started1} {
+						select {
+						case <-ch:
+						case <-tctx.Done():
+							return mcp.CallToolResult{}, tctx.Err()
+						}
+					}
+					compMu.Lock()
+					completionOrder = append(completionOrder, "call_par_2")
+					compMu.Unlock()
+					close(done2)
+					return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result-2"}}}, nil
+				default:
+					return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "unexpected"}}, IsError: true}, nil
+				}
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-openai-par",
+			EngineID:     "openai-par",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-par",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "ask_plan",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession parallel: %v", err)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-par", TurnSeq: 1, UserPrompt: "read in parallel"})
+		if err != nil {
+			t.Fatalf("parallel RunTurn failed: %v", err)
+		}
+		if res.AssistantText != "parallel-done" || res.ToolCalls != 3 {
+			t.Fatalf("parallel TurnResult = (%q, tools=%d), want (parallel-done, 3)", res.AssistantText, res.ToolCalls)
+		}
+		compMu.Lock()
+		gotOrder := append([]string(nil), completionOrder...)
+		compMu.Unlock()
+		wantComp := []string{"call_par_2", "call_par_1", "call_par_0"}
+		if !reflect.DeepEqual(gotOrder, wantComp) {
+			t.Fatalf("completion order = %v, want %v (proving concurrent out-of-order finish)", gotOrder, wantComp)
+		}
+
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 2 {
+			t.Fatalf("parallel HTTP calls = %d, want 2", len(gotReqs))
+		}
+		var toolIDs, toolContents []string
+		for _, m := range gotReqs[1].Messages {
+			if mustUnmarshalJSONString(t, m["role"]) == "tool" {
+				toolIDs = append(toolIDs, mustUnmarshalJSONString(t, m["tool_call_id"]))
+				toolContents = append(toolContents, mustUnmarshalJSONString(t, m["content"]))
+			}
+		}
+		if !reflect.DeepEqual(toolIDs, []string{"call_par_0", "call_par_1", "call_par_2"}) ||
+			!reflect.DeepEqual(toolContents, []string{"result-0", "result-1", "result-2"}) {
+			t.Fatalf("tool messages sent to LLM = (ids=%v, contents=%v), want exact [0,1,2] order", toolIDs, toolContents)
+		}
+	})
+
+	t.Run("mixed_serial_batch_executes_strictly_sequentially", func(t *testing.T) {
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if callIdx.Add(1) == 1 {
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{
+							map[string]any{"index": 0, "id": "call_ser_0", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": "{\"path\":\"x.go\"}"}},
+							map[string]any{"index": 1, "id": "call_ser_1", "type": "function", "function": map[string]any{"name": "ace_edit", "arguments": "{\"path\":\"x.go\"}"}},
+							map[string]any{"index": 2, "id": "call_ser_2", "type": "function", "function": map[string]any{"name": "ace_swarm_board", "arguments": "{}"}},
+						},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "serial-done"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		var inFlight atomic.Int32
+		var maxInFlight atomic.Int32
+		var traceMu sync.Mutex
+		var traceEvents []string
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				traceMu.Lock()
+				traceEvents = append(traceEvents, "start:"+toolName)
+				traceMu.Unlock()
+				defer func() {
+					traceMu.Lock()
+					traceEvents = append(traceEvents, "end:"+toolName)
+					traceMu.Unlock()
+					inFlight.Add(-1)
+				}()
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "ok-" + toolName}}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-openai-ser",
+			EngineID:     "openai-ser",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-ser",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession serial: %v", err)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-ser", TurnSeq: 1, UserPrompt: "mixed batch"})
+		if err != nil {
+			t.Fatalf("serial RunTurn failed: %v", err)
+		}
+		if res.AssistantText != "serial-done" || res.ToolCalls != 3 {
+			t.Fatalf("serial TurnResult = (%q, tools=%d), want (serial-done, 3)", res.AssistantText, res.ToolCalls)
+		}
+		if maxInFlight.Load() != 1 {
+			t.Fatalf("serial batch max concurrent tools = %d, want 1", maxInFlight.Load())
+		}
+		wantTrace := []string{
+			"start:ace_read", "end:ace_read",
+			"start:ace_edit", "end:ace_edit",
+			"start:ace_swarm_board", "end:ace_swarm_board",
+		}
+		traceMu.Lock()
+		gotTrace := append([]string(nil), traceEvents...)
+		traceMu.Unlock()
+		if !reflect.DeepEqual(gotTrace, wantTrace) {
+			t.Fatalf("serial execution trace = %v, want %v", gotTrace, wantTrace)
+		}
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 2 {
+			t.Fatalf("serial HTTP calls = %d, want 2", len(gotReqs))
+		}
+		var serToolIDs []string
+		for _, m := range gotReqs[1].Messages {
+			if mustUnmarshalJSONString(t, m["role"]) == "tool" {
+				serToolIDs = append(serToolIDs, mustUnmarshalJSONString(t, m["tool_call_id"]))
+			}
+		}
+		if !reflect.DeepEqual(serToolIDs, []string{"call_ser_0", "call_ser_1", "call_ser_2"}) {
+			t.Fatalf("serial tool messages sent to LLM = %v, want [call_ser_0 call_ser_1 call_ser_2]", serToolIDs)
+		}
+	})
+}
+
+func TestOpenAIHTTPDriver429BackoffQuotaAndLoopGuard(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	t.Run("retry_after_429_preserves_history_and_midstream_abort_estimate", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 11, 0, 0, 0, time.UTC))
+		retryDelayCh := make(chan time.Duration, 4)
+		hookClock := &testOpenAIHookClock{
+			FakeClock: fc,
+			onAfter: func(d time.Duration) {
+				if d == time.Second {
+					retryDelayCh <- d
+				}
+			},
+		}
+
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			n := callIdx.Add(1)
+
+			switch n {
+			case 1:
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "turn1-reply"}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			case 2:
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				if _, werr := w.Write([]byte(`{"error":"rate limited"}`)); werr != nil {
+					t.Errorf("write 429 body: %v", werr)
+				}
+			case 3:
+				w.Header().Set("Content-Type", "text/event-stream")
+				flusher, _ := w.(http.Flusher)
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "turn2-recovered"}, "finish_reason": "stop"}},
+					"usage": map[string]any{
+						"prompt_tokens":         1000,
+						"completion_tokens":     200,
+						"total_tokens":          1200,
+						"prompt_tokens_details": map[string]any{"cached_tokens": 600},
+					},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			default:
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Errorf("ResponseWriter missing http.Hijacker")
+					return
+				}
+				conn, rw, herr := hj.Hijack()
+				if herr != nil {
+					t.Errorf("Hijack: %v", herr)
+					return
+				}
+				chunkBody := fmt.Sprintf("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", strings.Repeat("A", 400))
+				rawResp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(chunkBody), chunkBody)
+				if _, werr := rw.WriteString(rawResp); werr != nil {
+					t.Errorf("write hijacked SSE chunk: %v", werr)
+				}
+				if ferr := rw.Flush(); ferr != nil {
+					t.Errorf("flush hijacked SSE chunk: %v", ferr)
+				}
+				if cerr := conn.Close(); cerr != nil {
+					t.Errorf("close hijacked conn: %v", cerr)
+				}
+			}
+		}))
+		defer srv.Close()
+
+		spec := config.EngineSpec{
+			Kind:        OpenAIHTTPDriverKind,
+			Endpoint:    srv.URL,
+			QuotaBucket: "openai-api",
+		}
+		qcfg := config.QuotaConfig{
+			Mode: "budget_rate",
+			Buckets: map[string]config.QuotaBucketConfig{
+				"openai-api": {
+					Mode:                   "budget_rate",
+					DailyCostUSDLimit:      100.0,
+					PricingInputPerM:       2.0,
+					PricingCachedInputPerM: 0.5,
+					PricingOutputPerM:      8.0,
+				},
+			},
+		}
+		ecfg := config.EnginesConfig{Engines: map[string]config.EngineSpec{"openai-q": spec}}
+		recStore := newRecordingQuotaUsageStore()
+		cg := quota.NewCompositeGuard(qcfg, ecfg, recStore, quota.WithCompositeClock(hookClock))
+
+		mgr := NewWorkerManager(
+			WithClock(hookClock),
+			WithQuotaGuard(cg),
+			WithOpenAIHTTPClient(srv.Client()),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sid := "s-openai-429"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-q",
+			EngineSpec:   spec,
+			ModelID:      "m-q",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			StaticPrefix: "SYS-Q",
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession 429: %v", err)
+		}
+
+		res1, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello turn 1"})
+		if err != nil || res1.AssistantText != "turn1-reply" {
+			t.Fatalf("Turn 1 = (%+v, %v), want turn1-reply", res1, err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		t2Ch := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "hello turn 2"})
+			t2Ch <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case d := <-retryDelayCh:
+			if d != time.Second {
+				t.Fatalf("Retry-After delay = %s, want 1s", d)
+			}
+			fc.Advance(d)
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for Retry-After timer")
+		}
+
+		var t2Out turnOut
+		select {
+		case t2Out = <-t2Ch:
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for Turn 2 completion")
+		}
+		if t2Out.err != nil {
+			t.Fatalf("Turn 2 failed after 429 retry: %v", t2Out.err)
+		}
+		if t2Out.res.AssistantText != "turn2-recovered" || t2Out.res.Retries != 0 ||
+			t2Out.res.ACPSessionID != res1.ACPSessionID || mgr.SessionNewCount() != 1 {
+			t.Fatalf("Turn 2 unexpected restart/result: res=%+v newCount=%d", t2Out.res, mgr.SessionNewCount())
+		}
+		if t2Out.res.Trace == nil || t2Out.res.Trace.Usage == nil || t2Out.res.Trace.Usage.CachedReadTokens != 600 {
+			t.Fatalf("Turn 2 trace usage = %+v, want CachedReadTokens=600", t2Out.res.Trace)
+		}
+		reqMu.Lock()
+		attempt2Msgs := reqs[2].Messages
+		reqMu.Unlock()
+		if len(attempt2Msgs) != 4 ||
+			mustUnmarshalJSONString(t, attempt2Msgs[0]["role"]) != "system" ||
+			mustUnmarshalJSONString(t, attempt2Msgs[1]["role"]) != "user" ||
+			mustUnmarshalJSONString(t, attempt2Msgs[2]["role"]) != "assistant" ||
+			mustUnmarshalJSONString(t, attempt2Msgs[2]["content"]) != "turn1-reply" ||
+			mustUnmarshalJSONString(t, attempt2Msgs[3]["role"]) != "user" {
+			t.Fatalf("Turn 2 retry did not preserve in-place message history: len=%d", len(attempt2Msgs))
+		}
+
+		entries := recStore.SnapshotEntries()
+		if len(entries) != 1 || entries[0].Bucket != "openai-api" ||
+			entries[0].Usage.UncachedInputTokens != 400 || entries[0].Usage.CachedInputTokens != 600 ||
+			entries[0].Usage.OutputTokens != 200 {
+			t.Fatalf("recorded DetailedUsage after Turn 2 = %+v, want uncached=400 cached=600 out=200", entries)
+		}
+		if diff := entries[0].Usage.EstimatedUSD - 0.0027; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("Turn 2 EstimatedUSD = %.8f, want 0.0027", entries[0].Usage.EstimatedUSD)
+		}
+
+		// Turn 3: mid-stream abort after 400 content bytes must record conservative bytes/4 = 100 output tokens.
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 3, UserPrompt: "trigger abort"}); err == nil {
+			t.Fatal("expected mid-stream abort Turn 3 to return error")
+		}
+		entriesAfterAbort := recStore.SnapshotEntries()
+		if len(entriesAfterAbort) != 2 || entriesAfterAbort[1].Bucket != "openai-api" || entriesAfterAbort[1].Usage.OutputTokens != 100 {
+			t.Fatalf("mid-stream abort usage = %+v, want second entry OutputTokens=100 (400/4)", entriesAfterAbort)
+		}
+		if diff := entriesAfterAbort[1].Usage.EstimatedUSD - 0.0008; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("abort EstimatedUSD = %.8f, want 0.0008", entriesAfterAbort[1].Usage.EstimatedUSD)
+		}
+	})
+
+	t.Run("sliding_window_loop_guard_and_max_tool_steps_wrapup", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 11, 30, 0, 0, time.UTC))
+
+		// Subcase A: 4 identical tool calls trigger warning at 3 and forced wrap-up at 4 without running 4th call.
+		var loopReqsMu sync.Mutex
+		var loopReqs []capturedOpenAIReq
+		var loopStep atomic.Int32
+		var loopToolRuns atomic.Int32
+		loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			loopReqsMu.Lock()
+			loopReqs = append(loopReqs, creq)
+			loopReqsMu.Unlock()
+			n := loopStep.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if n <= 4 {
+				args := `{"path":"same.go"}`
+				if n == 3 {
+					args = `{ "path" : "same.go" }` // canonical JSON hash must match
+				}
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{map[string]any{"index": 0, "id": fmt.Sprintf("call_dup_%d", n), "type": "function", "function": map[string]any{"name": "ace_read", "arguments": args}}},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "loop-wrapped"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer loopSrv.Close()
+
+		loopMgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(loopSrv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, _ string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				loopToolRuns.Add(1)
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "same-contents"}}}, nil
+			}),
+		)
+		defer loopMgr.Shutdown(ctx)
+
+		if err := loopMgr.RegisterSession(SessionConfig{
+			SessionID:    "s-openai-loop-guard",
+			EngineID:     "openai-lg",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: loopSrv.URL},
+			ModelID:      "m-lg",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession loop-guard: %v", err)
+		}
+		lres, err := loopMgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-loop-guard", TurnSeq: 1, UserPrompt: "read file"})
+		if err != nil {
+			t.Fatalf("loop-guard RunTurn: %v", err)
+		}
+		if lres.StopReason != "loop_guard" || lres.AssistantText != "loop-wrapped" || lres.ToolCalls != 3 || loopToolRuns.Load() != 3 {
+			t.Fatalf("loop-guard outcome = (stop=%q text=%q tools=%d runs=%d), want (loop_guard, loop-wrapped, 3, 3)",
+				lres.StopReason, lres.AssistantText, lres.ToolCalls, loopToolRuns.Load())
+		}
+		loopReqsMu.Lock()
+		gotLoopReqs := append([]capturedOpenAIReq(nil), loopReqs...)
+		loopReqsMu.Unlock()
+		if len(gotLoopReqs) != 5 {
+			t.Fatalf("loop-guard HTTP calls = %d, want 5", len(gotLoopReqs))
+		}
+		warnMsg := mustUnmarshalJSONString(t, gotLoopReqs[3].Messages[len(gotLoopReqs[3].Messages)-1]["content"])
+		if !strings.Contains(warnMsg, "Loop guard warning") || !strings.Contains(warnMsg, "repeated 3 times") {
+			t.Fatalf("req[3] missing 3-repeat loop guard warning, got %q", warnMsg)
+		}
+		if len(gotLoopReqs[4].Tools) != 0 {
+			t.Fatalf("final loop_guard synthesis must omit tools, got %d", len(gotLoopReqs[4].Tools))
+		}
+		wrapMsg := mustUnmarshalJSONString(t, gotLoopReqs[4].Messages[len(gotLoopReqs[4].Messages)-1]["content"])
+		if !strings.Contains(wrapMsg, "Loop guard reached") {
+			t.Fatalf("req[4] missing loop guard wrap-up message, got %q", wrapMsg)
+		}
+
+		// Subcase B: max_tool_steps=2 emits 1-step notice then forced synthesis without tools.
+		var stepReqsMu sync.Mutex
+		var stepReqs []capturedOpenAIReq
+		var stepIdx atomic.Int32
+		stepSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			stepReqsMu.Lock()
+			stepReqs = append(stepReqs, creq)
+			stepReqsMu.Unlock()
+			n := stepIdx.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if n <= 2 {
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{map[string]any{"index": 0, "id": fmt.Sprintf("call_step_%d", n), "type": "function", "function": map[string]any{"name": "ace_read", "arguments": fmt.Sprintf(`{"path":"f%d.go"}`, n)}}},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "steps-wrapped"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer stepSrv.Close()
+
+		stepMgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(stepSrv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, _ string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "file-data"}}}, nil
+			}),
+		)
+		defer stepMgr.Shutdown(ctx)
+
+		if err := stepMgr.RegisterSession(SessionConfig{
+			SessionID:    "s-openai-max-steps",
+			EngineID:     "openai-ms",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: stepSrv.URL},
+			ModelID:      "m-ms",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession max-steps: %v", err)
+		}
+		sres, err := stepMgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-max-steps", TurnSeq: 1, UserPrompt: "step budget", MaxToolStepsOverride: 2})
+		if err != nil {
+			t.Fatalf("max-steps RunTurn: %v", err)
+		}
+		if sres.StopReason != "max_tool_steps" || sres.ToolCalls != 2 || sres.AssistantText != "steps-wrapped" {
+			t.Fatalf("max-steps outcome = (stop=%q tools=%d text=%q), want (max_tool_steps, 2, steps-wrapped)",
+				sres.StopReason, sres.ToolCalls, sres.AssistantText)
+		}
+		stepReqsMu.Lock()
+		gotStepReqs := append([]capturedOpenAIReq(nil), stepReqs...)
+		stepReqsMu.Unlock()
+		if len(gotStepReqs) != 3 || len(gotStepReqs[2].Tools) != 0 {
+			t.Fatalf("max-steps HTTP calls = %d (final tools=%d), want 3 (0 tools)", len(gotStepReqs), len(gotStepReqs[len(gotStepReqs)-1].Tools))
+		}
+		noticeMsg := mustUnmarshalJSONString(t, gotStepReqs[1].Messages[len(gotStepReqs[1].Messages)-1]["content"])
+		budgetMsg := mustUnmarshalJSONString(t, gotStepReqs[2].Messages[len(gotStepReqs[2].Messages)-1]["content"])
+		if !strings.Contains(noticeMsg, "1 final step remaining") || !strings.Contains(budgetMsg, "Tool step budget reached") {
+			t.Fatalf("max-steps notices mismatch: notice=%q budget=%q", noticeMsg, budgetMsg)
+		}
+	})
+
+	t.Run("atomic_midturn_steer_and_single_stop_verification_nudge", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC))
+		store, bs := openACPStore(t, filepath.Join(base, "steer-db"), fc)
+		sid := "s-openai-steer-nudge"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		call2Ready := make(chan struct{})
+		steerSent := make(chan struct{})
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			n := callIdx.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+
+			switch n {
+			case 1:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{
+							map[string]any{"index": 0, "id": "call_ed_1", "type": "function", "function": map[string]any{"name": "ace_edit", "arguments": `{"path":"main.go"}`}},
+							map[string]any{"index": 1, "id": "call_ex_2", "type": "function", "function": map[string]any{"name": "ace_exec", "arguments": `{"cmd":"go test"}`}},
+						},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			case 2:
+				close(call2Ready)
+				select {
+				case <-steerSent:
+				case <-r.Context().Done():
+					return
+				}
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "first-stop. "}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			case 3:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "after-steer. "}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			default:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "after-nudge."}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			}
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				if toolName == "ace_edit" {
+					return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "edited main.go"}}}, nil
+				}
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "test failed"}}, IsError: true}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-sn",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, SupportsMidTurnSteer: true},
+			ModelID:      "m-sn",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession steer-nudge: %v", err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "edit and test"})
+			doneCh <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case <-call2Ready:
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for call 2")
+		}
+		deliv, serr := mgr.Steer(ctx, sid, "check edge cases too")
+		close(steerSent)
+		if serr != nil {
+			t.Fatalf("mid-turn Steer: %v", serr)
+		}
+		if deliv.Mode != "steer" || deliv.TurnSeq != 1 {
+			t.Fatalf("Steer delivery = %+v, want {Mode:steer TurnSeq:1}", deliv)
+		}
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for steer-nudge turn completion")
+		}
+		if out.err != nil {
+			t.Fatalf("steer-nudge RunTurn: %v", out.err)
+		}
+		if out.res.StopReason != "end_turn" ||
+			!strings.Contains(out.res.AssistantText, "first-stop.") ||
+			!strings.Contains(out.res.AssistantText, "after-steer.") ||
+			!strings.Contains(out.res.AssistantText, "after-nudge.") {
+			t.Fatalf("steer-nudge TurnResult = %+v", out.res)
+		}
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 4 {
+			t.Fatalf("HTTP calls = %d, want 4 (tools -> stop+steer -> stop+single-nudge -> final stop)", len(gotReqs))
+		}
+		steerMsg := mustUnmarshalJSONString(t, gotReqs[2].Messages[len(gotReqs[2].Messages)-1]["content"])
+		if steerMsg != "[User mid-turn steer]: check edge cases too" {
+			t.Fatalf("req[2] steer message = %q, want [User mid-turn steer]: check edge cases too", steerMsg)
+		}
+		nudgeMsg := mustUnmarshalJSONString(t, gotReqs[3].Messages[len(gotReqs[3].Messages)-1]["content"])
+		if !strings.Contains(nudgeMsg, "[Verification required]:") {
+			t.Fatalf("req[3] nudge message = %q, want [Verification required]: ...", nudgeMsg)
+		}
+		var pqRows int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sid).Scan(&pqRows); err != nil {
+			t.Fatalf("count prompt_queue: %v", err)
+		}
+		if pqRows != 0 {
+			t.Fatalf("prompt_queue rows = %d, want 0 for atomic in-memory steer", pqRows)
+		}
+		foundSteerStep := false
+		if out.res.Trace != nil {
+			for _, st := range out.res.Trace.Steps {
+				if st.Kind == "steer" && st.Text == "check edge cases too" {
+					foundSteerStep = true
+					break
+				}
+			}
+		}
+		if !foundSteerStep {
+			t.Fatalf("TurnTrace missing steer step: %+v", out.res.Trace)
+		}
+	})
+}
+
+func TestOpenAIHTTPExemptionAndSubprocessSemaphoreAndEphemeral(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	t.Run("openai_http_exempt_from_pid_warm_count_and_lru", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "http-ok"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		var nextPID atomic.Int32
+		nextPID.Store(1000)
+		var subMu sync.Mutex
+		subDrivers := make(map[string]*stubControlledSubprocDriver)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(2, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory("stub_subproc_lru", func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				d := &stubControlledSubprocDriver{
+					pid:      int(nextPID.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+				}
+				subMu.Lock()
+				subDrivers[cfg.SessionID] = d
+				subMu.Unlock()
+				return d, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		httpSID := "s-http-exempt"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    httpSID,
+			EngineID:     "openai-ex",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-ex",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession http: %v", err)
+		}
+		hres1, err := mgr.RunTurn(ctx, TurnRequest{SessionID: httpSID, TurnSeq: 1, UserPrompt: "warm http"})
+		if err != nil {
+			t.Fatalf("http Turn 1: %v", err)
+		}
+		if mgr.WorkerPID(httpSID) != 0 {
+			t.Fatalf("openai_http WorkerPID = %d, want 0", mgr.WorkerPID(httpSID))
+		}
+		if mgr.ActiveWarmWorkers() != 0 {
+			t.Fatalf("ActiveWarmWorkers after openai_http turn = %d, want 0", mgr.ActiveWarmWorkers())
+		}
+		hms, err := mgr.getSession(httpSID)
+		if err != nil {
+			t.Fatalf("getSession http: %v", err)
+		}
+		hms.mu.Lock()
+		httpDrv := hms.driver
+		hms.mu.Unlock()
+		if httpDrv == nil || httpDrv.PID() != 0 {
+			t.Fatalf("openai_http driver = %v (PID=%d), want non-nil with PID=0", httpDrv, mgr.WorkerPID(httpSID))
+		}
+
+		// Spawn 3 subprocess workers exceeding maxWarm=2; openai_http has the oldest LastUsed
+		// but must NEVER be evicted, while sub-lru-1 (oldest subprocess) IS evicted.
+		for i := 1; i <= 3; i++ {
+			fc.Advance(10 * time.Second)
+			sid := fmt.Sprintf("sub-lru-%d", i)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:    sid,
+				EngineID:     "sub-eng",
+				EngineSpec:   config.EngineSpec{Kind: "stub_subproc_lru"},
+				ModelID:      "m-sub",
+				Profile:      defaultProfile(),
+				WorktreePath: worktree,
+				RuntimeDir:   runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", sid, err)
+			}
+			if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm sub"}); err != nil {
+				t.Fatalf("RunTurn %s: %v", sid, err)
+			}
+		}
+		if mgr.ActiveWarmWorkers() != 2 {
+			t.Fatalf("ActiveWarmWorkers after 3 subprocess sessions with maxWarm=2 = %d, want 2", mgr.ActiveWarmWorkers())
+		}
+		subMu.Lock()
+		sub1Alive := subDrivers["sub-lru-1"].Alive()
+		sub2Alive := subDrivers["sub-lru-2"].Alive()
+		sub3Alive := subDrivers["sub-lru-3"].Alive()
+		subMu.Unlock()
+		if sub1Alive || !sub2Alive || !sub3Alive {
+			t.Fatalf("LRU state = (sub1=%v sub2=%v sub3=%v), want (false, true, true)", sub1Alive, sub2Alive, sub3Alive)
+		}
+		if !isDriverAlive(httpDrv) {
+			t.Fatal("openai_http driver was evicted by subprocess LRU")
+		}
+
+		// ReapIdle also leaves openai_http intact while reaping idle subprocess drivers.
+		fc.Advance(700 * time.Second)
+		if reaped := mgr.ReapIdle(); reaped != 2 || mgr.ActiveWarmWorkers() != 0 {
+			t.Fatalf("ReapIdle = %d (warm=%d), want 2 (warm=0)", reaped, mgr.ActiveWarmWorkers())
+		}
+		if !isDriverAlive(httpDrv) {
+			t.Fatal("openai_http driver was evicted by ReapIdle")
+		}
+		newBefore := mgr.SessionNewCount()
+		hres2, err := mgr.RunTurn(ctx, TurnRequest{SessionID: httpSID, TurnSeq: 2, UserPrompt: "still warm"})
+		if err != nil {
+			t.Fatalf("http Turn 2: %v", err)
+		}
+		if hres2.ACPSessionID != hres1.ACPSessionID || mgr.SessionNewCount() != newBefore {
+			t.Fatalf("openai_http restarted unexpectedly: sid %q->%q newCount %d->%d", hres1.ACPSessionID, hres2.ACPSessionID, newBefore, mgr.SessionNewCount())
+		}
+	})
+
+	t.Run("two_tier_subprocess_semaphore_and_cancel", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 13, 15, 0, 0, time.UTC))
+		httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "bypass-ok"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer httpSrv.Close()
+
+		entered := map[string]chan struct{}{
+			"top-1":    make(chan struct{}),
+			"top-2":    make(chan struct{}),
+			"top-3":    make(chan struct{}),
+			"nested-1": make(chan struct{}),
+			"nested-2": make(chan struct{}),
+		}
+		release := map[string]chan struct{}{
+			"top-1":    make(chan struct{}),
+			"top-2":    make(chan struct{}),
+			"top-3":    make(chan struct{}),
+			"nested-1": make(chan struct{}),
+			"nested-2": make(chan struct{}),
+		}
+		var pidSeq atomic.Int32
+		pidSeq.Store(2000)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(httpSrv.Client()),
+			WithMaxConcurrentSubprocesses(4),
+			WithManagerLimits(6, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory("block_subproc", func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				return &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(pctx context.Context, _ string) (SessionPromptResult, error) {
+						if ch, ok := entered[sid]; ok {
+							select {
+							case <-ch:
+							default:
+								close(ch)
+							}
+						}
+						if rch, ok := release[sid]; ok {
+							select {
+							case <-rch:
+							case <-pctx.Done():
+								return SessionPromptResult{}, pctx.Err()
+							}
+						}
+						return SessionPromptResult{Text: "done-" + sid, StopReason: "end_turn"}, nil
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		for _, item := range []struct {
+			id    string
+			depth int
+		}{
+			{"top-1", 0}, {"top-2", 0}, {"top-3", 0}, {"nested-1", 1}, {"nested-2", 1},
+		} {
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:       item.id,
+				EngineID:        "sub-sem",
+				EngineSpec:      config.EngineSpec{Kind: "block_subproc"},
+				ModelID:         "m-sem",
+				Profile:         defaultProfile(),
+				WorktreePath:    worktree,
+				SubprocessDepth: item.depth,
+				RuntimeDir:      runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", item.id, err)
+			}
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "http-bypass",
+			EngineID:     "openai-bp",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: httpSrv.URL},
+			ModelID:      "m-bp",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession http-bypass: %v", err)
+		}
+
+		startTurn := func(tctx context.Context, sid string) <-chan error {
+			ch := make(chan error, 1)
+			go func() {
+				_, err := mgr.RunTurn(tctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "run " + sid})
+				ch <- err
+			}()
+			return ch
+		}
+		waitCh := func(ch <-chan struct{}, label string) {
+			t.Helper()
+			wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			select {
+			case <-ch:
+			case <-wctx.Done():
+				t.Fatalf("timed out waiting for %s", label)
+			}
+		}
+
+		// Fill top-level capacity (2 of 4; 2 reserved for depth >= 1).
+		top1Err := startTurn(ctx, "top-1")
+		top2Err := startTurn(ctx, "top-2")
+		waitCh(entered["top-1"], "top-1 enter")
+		waitCh(entered["top-2"], "top-2 enter")
+
+		// 3rd depth=0 turn must block waiting on the semaphore.
+		top3Ctx, cancelTop3 := context.WithCancel(ctx)
+		top3Err := startTurn(top3Ctx, "top-3")
+		waitForWaiter := func(want int) {
+			t.Helper()
+			wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			tk := time.NewTicker(time.Millisecond)
+			defer tk.Stop()
+			for {
+				mgr.subprocSem.mu.Lock()
+				n := len(mgr.subprocSem.waiters)
+				mgr.subprocSem.mu.Unlock()
+				if n == want {
+					return
+				}
+				select {
+				case <-wctx.Done():
+					t.Fatalf("timed out waiting for semaphore waiters=%d (got %d)", want, n)
+				case <-tk.C:
+				}
+			}
+		}
+		waitForWaiter(1)
+		select {
+		case <-entered["top-3"]:
+			t.Fatal("top-3 unexpectedly acquired permit while top-level capacity was full")
+		default:
+		}
+
+		// While top-3 is blocked, 2 depth=1 nested turns MUST acquire immediately with zero deadlock.
+		nested1Err := startTurn(ctx, "nested-1")
+		nested2Err := startTurn(ctx, "nested-2")
+		waitCh(entered["nested-1"], "nested-1 enter")
+		waitCh(entered["nested-2"], "nested-2 enter")
+
+		// An openai_http turn also succeeds immediately even while all 4 subprocess slots are busy.
+		if bres, berr := mgr.RunTurn(ctx, TurnRequest{SessionID: "http-bypass", TurnSeq: 1, UserPrompt: "bypass"}); berr != nil || bres.AssistantText != "bypass-ok" {
+			t.Fatalf("openai_http bypass while semaphore full = (%+v, %v), want bypass-ok", bres, berr)
+		}
+
+		// Cancel blocked top-3 waiter ctx: must return context.Canceled cleanly without releasing active slots.
+		cancelTop3()
+		wctx, cancelW := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelW()
+		select {
+		case err := <-top3Err:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled top-3 err = %v, want context.Canceled", err)
+			}
+		case <-wctx.Done():
+			t.Fatal("timed out waiting for canceled top-3 to return")
+		}
+		select {
+		case <-entered["top-3"]:
+			t.Fatal("canceled top-3 must not have entered Prompt")
+		default:
+		}
+		mgr.subprocSem.mu.Lock()
+		inUseAfterCancel := mgr.subprocSem.inUse
+		waitersAfterCancel := len(mgr.subprocSem.waiters)
+		mgr.subprocSem.mu.Unlock()
+		if inUseAfterCancel != 4 || waitersAfterCancel != 0 {
+			t.Fatalf("semaphore after top-3 cancel = (inUse=%d waiters=%d), want (4, 0)", inUseAfterCancel, waitersAfterCancel)
+		}
+
+		// Release all 4 active turns and verify semaphore returns to 0 cleanly.
+		close(release["nested-1"])
+		close(release["nested-2"])
+		close(release["top-1"])
+		close(release["top-2"])
+		for name, ch := range map[string]<-chan error{
+			"top-1": top1Err, "top-2": top2Err, "nested-1": nested1Err, "nested-2": nested2Err,
+		} {
+			select {
+			case err := <-ch:
+				if err != nil {
+					t.Fatalf("%s RunTurn failed: %v", name, err)
+				}
+			case <-wctx.Done():
+				t.Fatalf("timed out waiting for %s completion", name)
+			}
+		}
+		mgr.subprocSem.mu.Lock()
+		finalInUse := mgr.subprocSem.inUse
+		finalWaiters := len(mgr.subprocSem.waiters)
+		mgr.subprocSem.mu.Unlock()
+		if finalInUse != 0 || finalWaiters != 0 {
+			t.Fatalf("semaphore after release = (inUse=%d waiters=%d), want (0, 0)", finalInUse, finalWaiters)
+		}
+		close(release["top-3"])
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "top-3", TurnSeq: 2, UserPrompt: "retry top-3"}); err != nil {
+			t.Fatalf("top-3 RunTurn after permits released failed: %v", err)
+		}
+	})
+
+	t.Run("ephemeral_session_isolation_zero_db_rows_steer_and_stream_suppression", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 13, 30, 0, 0, time.UTC))
+		store, bs := openACPStore(t, filepath.Join(base, "ephemeral-db"), fc)
+		bus := notify.NewEventBus(64)
+		sub := bus.Subscribe(256)
+		defer sub.Close()
+
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var step atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if step.Add(1) == 1 {
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"reasoning_content": "ephemeral-thought",
+						"tool_calls":        []any{map[string]any{"index": 0, "id": "call_eph_1", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": `{"path":"README.md"}`}}},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"content": `ephemeral-done <autonomous-decision>{"topic":"t","decision":"d","reason":"r"}</autonomous-decision>`,
+				}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithEventBus(bus),
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, _ string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "readme-body"}}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sid := "s-ephemeral-iso"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:      sid,
+			EngineID:       "openai-eph",
+			EngineSpec:     config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:        "m-eph",
+			Profile:        defaultProfile(),
+			WorktreePath:   worktree,
+			Mode:           "act",
+			UnattendedMode: true,
+			Ephemeral:      true,
+			RuntimeDir:     runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession ephemeral: %v", err)
+		}
+
+		// Pre-turn Steer must buffer in memory with 0 rows in prompt_queue.
+		deliv, err := mgr.Steer(ctx, sid, "pre-turn-ephemeral-note")
+		if err != nil || deliv.Mode != "queue" {
+			t.Fatalf("pre-turn ephemeral Steer = (%+v, %v), want queue", deliv, err)
+		}
+		var pqBefore int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM prompt_queue;`).Scan(&pqBefore); err != nil {
+			t.Fatalf("count prompt_queue before turn: %v", err)
+		}
+		if pqBefore != 0 {
+			t.Fatalf("ephemeral pre-turn Steer wrote %d prompt_queue rows, want 0", pqBefore)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:   sid,
+			TurnSeq:     1,
+			UserPrompt:  "run ephemeral task",
+			StateDeltas: []string{"ephemeral state delta"},
+		})
+		if err != nil {
+			t.Fatalf("ephemeral RunTurn failed: %v", err)
+		}
+		if !strings.Contains(res.PromptSent, "[User mid-turn steer]: pre-turn-ephemeral-note") {
+			t.Fatalf("ephemeral Turn 1 prompt did not receive buffered pre-turn steer:\n%s", res.PromptSent)
+		}
+		if res.Trace == nil || res.Trace.Reasoning != "ephemeral-thought" || len(res.Trace.ToolCalls) != 1 {
+			t.Fatalf("ephemeral in-memory trace missing expected reasoning/tool: %+v", res.Trace)
+		}
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 2 || !strings.Contains(mustUnmarshalJSONString(t, gotReqs[0].Messages[0]["content"]), "pre-turn-ephemeral-note") {
+			t.Fatalf("ephemeral wire request did not carry buffered steer: reqs=%d", len(gotReqs))
+		}
+
+		// Verify 0 rows written to sessions, events, prompt_queue, and checkpoints.
+		for _, table := range []string{"sessions", "events", "prompt_queue", "checkpoints"} {
+			var cnt int
+			if err := store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+";").Scan(&cnt); err != nil {
+				t.Fatalf("count %s: %v", table, err)
+			}
+			if cnt != 0 {
+				t.Fatalf("ephemeral session wrote %d rows to %s, want 0", cnt, table)
+			}
+		}
+
+		// Direct publishStreamDelta also honors ephemeralSessions and suppresses EventBus delivery.
+		mgr.publishStreamDelta(sid, 1, StreamDeltaPayload{
+			UpdateSeq: 999,
+			DeltaKind: "text_delta",
+			Phase:     "streaming",
+			Text:      "must-be-suppressed",
+			TSMS:      fc.Now().UnixMilli(),
+		})
+
+		// Verify stream_delta is completely suppressed on EventBus for ephemeral sessions.
+		streamDeltas := 0
+	drainBus:
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind == "stream_delta" {
+					streamDeltas++
+				}
+			default:
+				break drainBus
+			}
+		}
+		if streamDeltas != 0 {
+			t.Fatalf("EventBus received %d stream_delta events for ephemeral session, want 0", streamDeltas)
+		}
+	})
+
+	t.Run("per_bucket_wait_on_exhaustion_false_fails_fast", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 13, 45, 0, 0, time.UTC))
+		var httpHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "recovered-ok"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		waitFalse := false
+		waitTrue := true
+		fastSpec := config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, QuotaBucket: "fast-fail-bucket"}
+		waitSpec := config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, QuotaBucket: "wait-bucket"}
+		qcfg := config.QuotaConfig{
+			Mode:              "budget_rate",
+			WaitOnExhaustion:  true,
+			WaitPollIntervalS: 5,
+			MaxWaitS:          120,
+			Buckets: map[string]config.QuotaBucketConfig{
+				"fast-fail-bucket": {
+					Mode:              "budget_rate",
+					DailyCostUSDLimit: 10.0,
+					WaitOnExhaustion:  &waitFalse,
+				},
+				"wait-bucket": {
+					Mode:              "budget_rate",
+					DailyCostUSDLimit: 10.0,
+					WaitOnExhaustion:  &waitTrue,
+				},
+			},
+		}
+		ecfg := config.EnginesConfig{Engines: map[string]config.EngineSpec{
+			"eng-fast": fastSpec,
+			"eng-wait": waitSpec,
+		}}
+		cg := quota.NewCompositeGuard(qcfg, ecfg, nil, quota.WithCompositeClock(fc))
+		cg.Record429WithTTL("fast-fail-bucket", 60*time.Second)
+		cg.Record429WithTTL("wait-bucket", 10*time.Second)
+
+		var waitCallbacks atomic.Int32
+		var sleepCalls atomic.Int32
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithQuotaGuard(cg),
+			WithQuotaWaitConfig(qcfg),
+			WithQuotaWaitCallback(func(_ string, _ quota.Status, _ time.Time, _ int) {
+				waitCallbacks.Add(1)
+			}),
+			WithQuotaWaitSleep(func(_ context.Context, d time.Duration) error {
+				sleepCalls.Add(1)
+				fc.Advance(d)
+				return nil
+			}),
+			WithOpenAIHTTPClient(srv.Client()),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-bucket-fast-fail",
+			EngineID:     "eng-fast",
+			EngineSpec:   fastSpec,
+			ModelID:      "m-fast",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession fast-fail: %v", err)
+		}
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-bucket-fast-fail", TurnSeq: 1, UserPrompt: "should fail fast"}); !errors.Is(err, quota.ErrQuotaExhausted) {
+			t.Fatalf("fast-fail bucket RunTurn err = %v, want quota.ErrQuotaExhausted", err)
+		}
+		if waitCallbacks.Load() != 0 || sleepCalls.Load() != 0 || httpHits.Load() != 0 {
+			t.Fatalf("fast-fail bucket must not wait or hit upstream: callbacks=%d sleeps=%d hits=%d",
+				waitCallbacks.Load(), sleepCalls.Load(), httpHits.Load())
+		}
+
+		// Control bucket with WaitOnExhaustion=true waits until cooldown expires and succeeds.
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-bucket-wait-ok",
+			EngineID:     "eng-wait",
+			EngineSpec:   waitSpec,
+			ModelID:      "m-wait",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession wait-ok: %v", err)
+		}
+		wres, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-bucket-wait-ok", TurnSeq: 1, UserPrompt: "wait and succeed"})
+		if err != nil || wres.AssistantText != "recovered-ok" {
+			t.Fatalf("wait-bucket RunTurn = (%+v, %v), want recovered-ok", wres, err)
+		}
+		if waitCallbacks.Load() != 1 || sleepCalls.Load() != 1 || httpHits.Load() != 1 {
+			t.Fatalf("wait-bucket counts = (callbacks=%d sleeps=%d hits=%d), want (1, 1, 1)",
+				waitCallbacks.Load(), sleepCalls.Load(), httpHits.Load())
+		}
+	})
+}
