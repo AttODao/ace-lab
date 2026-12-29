@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10449,25 +10450,48 @@ func TestOpenAIHTTPDriver429BackoffQuotaAndLoopGuard(t *testing.T) {
 		}
 
 		entries := recStore.SnapshotEntries()
-		if len(entries) != 1 || entries[0].Bucket != "openai-api" ||
-			entries[0].Usage.UncachedInputTokens != 400 || entries[0].Usage.CachedInputTokens != 600 ||
-			entries[0].Usage.OutputTokens != 200 {
-			t.Fatalf("recorded DetailedUsage after Turn 2 = %+v, want uncached=400 cached=600 out=200", entries)
+		if len(entries) != 2 {
+			t.Fatalf("recorded DetailedUsage count after Turn 2 = %d (%+v), want 2 (Turn 1 fallback estimate + Turn 2 exact usage)", len(entries), entries)
 		}
-		if diff := entries[0].Usage.EstimatedUSD - 0.0027; diff < -1e-9 || diff > 1e-9 {
-			t.Fatalf("Turn 2 EstimatedUSD = %.8f, want 0.0027", entries[0].Usage.EstimatedUSD)
+		// Entry 0 (Turn 1 without usage chunk): conservative fallback estimate recorded for "openai-api".
+		e0 := entries[0]
+		if e0.Bucket != "openai-api" || e0.Usage.Requests != 1 ||
+			e0.Usage.UncachedInputTokens <= 0 || e0.Usage.CachedInputTokens != 0 ||
+			e0.Usage.OutputTokens != int64(len("turn1-reply")/4) || e0.Usage.EstimatedUSD <= 0 {
+			t.Fatalf("Turn 1 conservative fallback usage = %+v, want non-zero estimate for openai-api", e0)
+		}
+		wantTurn1USD := (float64(e0.Usage.UncachedInputTokens)*2.0 + float64(e0.Usage.OutputTokens)*8.0) / 1e6
+		if diff := e0.Usage.EstimatedUSD - wantTurn1USD; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("Turn 1 fallback EstimatedUSD = %.8f, want %.8f", e0.Usage.EstimatedUSD, wantTurn1USD)
+		}
+		// Entry 1 (Turn 2 with exact usage chunk): exact prompt/cached/output breakdown and USD.
+		e1 := entries[1]
+		if e1.Bucket != "openai-api" ||
+			e1.Usage.UncachedInputTokens != 400 || e1.Usage.CachedInputTokens != 600 ||
+			e1.Usage.OutputTokens != 200 {
+			t.Fatalf("recorded DetailedUsage for Turn 2 = %+v, want uncached=400 cached=600 out=200", e1)
+		}
+		if diff := e1.Usage.EstimatedUSD - 0.0027; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("Turn 2 EstimatedUSD = %.8f, want 0.0027", e1.Usage.EstimatedUSD)
 		}
 
-		// Turn 3: mid-stream abort after 400 content bytes must record conservative bytes/4 = 100 output tokens.
+		// Turn 3: mid-stream abort after 400 content bytes must record conservative bytes/4 = 100 output tokens + prompt estimate.
 		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 3, UserPrompt: "trigger abort"}); err == nil {
 			t.Fatal("expected mid-stream abort Turn 3 to return error")
 		}
 		entriesAfterAbort := recStore.SnapshotEntries()
-		if len(entriesAfterAbort) != 2 || entriesAfterAbort[1].Bucket != "openai-api" || entriesAfterAbort[1].Usage.OutputTokens != 100 {
-			t.Fatalf("mid-stream abort usage = %+v, want second entry OutputTokens=100 (400/4)", entriesAfterAbort)
+		if len(entriesAfterAbort) != 3 {
+			t.Fatalf("mid-stream abort usage count = %d (%+v), want 3", len(entriesAfterAbort), entriesAfterAbort)
 		}
-		if diff := entriesAfterAbort[1].Usage.EstimatedUSD - 0.0008; diff < -1e-9 || diff > 1e-9 {
-			t.Fatalf("abort EstimatedUSD = %.8f, want 0.0008", entriesAfterAbort[1].Usage.EstimatedUSD)
+		e2 := entriesAfterAbort[2]
+		if e2.Bucket != "openai-api" || e2.Usage.Requests != 1 ||
+			e2.Usage.UncachedInputTokens <= 0 || e2.Usage.CachedInputTokens != 0 ||
+			e2.Usage.OutputTokens != 100 || e2.Usage.EstimatedUSD <= 0 {
+			t.Fatalf("mid-stream abort usage = %+v, want third entry OutputTokens=100 (400/4) + conservative prompt estimate", e2)
+		}
+		wantAbortUSD := (float64(e2.Usage.UncachedInputTokens)*2.0 + float64(e2.Usage.OutputTokens)*8.0) / 1e6
+		if diff := e2.Usage.EstimatedUSD - wantAbortUSD; diff < -1e-9 || diff > 1e-9 {
+			t.Fatalf("abort EstimatedUSD = %.8f, want %.8f", e2.Usage.EstimatedUSD, wantAbortUSD)
 		}
 	})
 
@@ -11365,6 +11389,1047 @@ func TestOpenAIHTTPExemptionAndSubprocessSemaphoreAndEphemeral(t *testing.T) {
 		if waitCallbacks.Load() != 1 || sleepCalls.Load() != 1 || httpHits.Load() != 1 {
 			t.Fatalf("wait-bucket counts = (callbacks=%d sleeps=%d hits=%d), want (1, 1, 1)",
 				waitCallbacks.Load(), sleepCalls.Load(), httpHits.Load())
+		}
+	})
+}
+
+func TestOpenAIHTTPPrematureEOFRetryTruncatedToolJSONAndSecretScrub(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	t.Run("premature_eof_before_done_retries_and_wraps_unexpected_eof", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC))
+		retryDelayCh := make(chan time.Duration, 8)
+		hookClock := &testOpenAIHookClock{
+			FakeClock: fc,
+			onAfter: func(d time.Duration) {
+				if d == 2*time.Second || d == 4*time.Second || d == 8*time.Second {
+					retryDelayCh <- d
+				}
+			},
+		}
+
+		var recoverCalls atomic.Int32
+		var exhaustCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if strings.HasPrefix(r.URL.Path, "/exhaust/") {
+				exhaustCalls.Add(1)
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "partial-eof"}}},
+				})
+				return
+			}
+			if recoverCalls.Add(1) == 1 {
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "partial-drop"}}},
+				})
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "recovered-after-eof"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(hookClock),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(3, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-eof-recover",
+			EngineID:     "openai-eof-rec",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL + "/recover"},
+			ModelID:      "m-eof",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-eof-recover: %v", err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		recCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-eof-recover", TurnSeq: 1, UserPrompt: "stream eof recover"})
+			recCh <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case d := <-retryDelayCh:
+			if d != 2*time.Second {
+				t.Fatalf("premature EOF retry delay = %s, want 2s", d)
+			}
+			fc.Advance(d)
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for premature EOF retry backoff")
+		}
+		var recOut turnOut
+		select {
+		case recOut = <-recCh:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for recovered turn")
+		}
+		if recOut.err != nil {
+			t.Fatalf("premature EOF recover RunTurn failed: %v", recOut.err)
+		}
+		if recOut.res.AssistantText != "recovered-after-eof" || recOut.res.Retries != 0 || recoverCalls.Load() != 2 {
+			t.Fatalf("recover outcome = (text=%q retries=%d calls=%d), want (recovered-after-eof, 0, 2)",
+				recOut.res.AssistantText, recOut.res.Retries, recoverCalls.Load())
+		}
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-eof-exhaust",
+			EngineID:     "openai-eof-exh",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL + "/exhaust"},
+			ModelID:      "m-eof",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-eof-exhaust: %v", err)
+		}
+		exhCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-eof-exhaust", TurnSeq: 1, UserPrompt: "stream eof exhaust"})
+			exhCh <- turnOut{res: r, err: e}
+		}()
+		for i, want := range []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second} {
+			select {
+			case d := <-retryDelayCh:
+				if d != want {
+					t.Fatalf("exhaust retry[%d] delay = %s, want %s", i, d, want)
+				}
+				fc.Advance(d)
+			case <-waitCtx.Done():
+				t.Fatalf("timed out waiting for exhaust retry[%d] backoff", i)
+			}
+		}
+		var exhOut turnOut
+		select {
+		case exhOut = <-exhCh:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for exhausted premature EOF turn")
+		}
+		if !errors.Is(exhOut.err, io.ErrUnexpectedEOF) || exhaustCalls.Load() != 4 {
+			t.Fatalf("exhaust outcome = (err=%v calls=%d), want io.ErrUnexpectedEOF after 4 attempts", exhOut.err, exhaustCalls.Load())
+		}
+	})
+
+	t.Run("truncated_tool_calls_json_on_length_rolls_back_without_corrupting_history", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 14, 15, 0, 0, time.UTC))
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			switch callIdx.Add(1) {
+			case 1:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "turn1-clean"}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			case 2:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{map[string]any{"index": 0, "id": "call_read_ok", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": `{"path":"ok.go"}`}}},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			case 3:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{map[string]any{"index": 0, "id": "call_trunc_len", "type": "function", "function": map[string]any{"name": "ace_edit", "arguments": `{"path":"broken.go","new_text":"unterminated`}}},
+					}, "finish_reason": "length"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			default:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "turn3-valid-history"}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			}
+		}))
+		defer srv.Close()
+
+		var readCalls atomic.Int32
+		var editCalls atomic.Int32
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				if toolName == "ace_read" {
+					readCalls.Add(1)
+					return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "ok-body"}}}, nil
+				}
+				editCalls.Add(1)
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "must-not-run"}}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sessCfg := SessionConfig{
+			SessionID:    "s-trunc-tool",
+			EngineID:     "openai-trunc",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-trunc",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			StaticPrefix: "SYS-TRUNC",
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}
+		if err := mgr.RegisterSession(sessCfg); err != nil {
+			t.Fatalf("RegisterSession s-trunc-tool: %v", err)
+		}
+		drv, err := mgr.newOpenAIHTTPDriver(ctx, sessCfg, DriverLimits{Clock: fc, ActivityTimeout: 30 * time.Second})
+		if err != nil {
+			t.Fatalf("newOpenAIHTTPDriver: %v", err)
+		}
+		defer drv.Close()
+
+		providerSID, err := drv.NewSession(ctx, DriverSessionParams{
+			SessionID:    sessCfg.SessionID,
+			StaticPrefix: sessCfg.StaticPrefix,
+			ModelID:      sessCfg.ModelID,
+		})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		res1, err := drv.Prompt(ctx, providerSID, []PromptContentBlock{{Type: "text", Text: "turn 1"}})
+		if err != nil || res1.Text != "turn1-clean" {
+			t.Fatalf("Turn 1 = (%+v, %v), want turn1-clean", res1, err)
+		}
+		if _, err := drv.Prompt(ctx, providerSID, []PromptContentBlock{{Type: "text", Text: "turn 2"}}); err == nil ||
+			!strings.Contains(err.Error(), "truncated at max_tokens") || !strings.Contains(err.Error(), "finish_reason=length") {
+			t.Fatalf("Turn 2 truncated tool_calls err = %v, want finish_reason=length truncation error", err)
+		}
+		if readCalls.Load() != 1 || editCalls.Load() != 0 {
+			t.Fatalf("tool call counts after truncation = (read=%d edit=%d), want (1, 0)", readCalls.Load(), editCalls.Load())
+		}
+
+		oaDrv := drv.(*openAIHTTPDriver)
+		oaDrv.mu.Lock()
+		sessMsgs := append([]openAIMessage(nil), oaDrv.sessions[providerSID].messages...)
+		oaDrv.mu.Unlock()
+		if len(sessMsgs) != 3 || sessMsgs[0].Role != "system" || sessMsgs[1].Role != "user" ||
+			sessMsgs[2].Role != "assistant" || sessMsgs[2].ContentText != "turn1-clean" || len(sessMsgs[2].ToolCalls) != 0 {
+			t.Fatalf("sess.messages after rollback = %+v, want clean 3-message Turn 1 history", sessMsgs)
+		}
+
+		res3, err := drv.Prompt(ctx, providerSID, []PromptContentBlock{{Type: "text", Text: "turn 3"}})
+		if err != nil || res3.Text != "turn3-valid-history" {
+			t.Fatalf("Turn 3 after rollback = (%+v, %v), want turn3-valid-history", res3, err)
+		}
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 4 || len(gotReqs[3].Messages) != 4 {
+			t.Fatalf("captured reqs = %d (req[3] msgs=%d), want 4 reqs with 4 messages on Turn 3", len(gotReqs), len(gotReqs[len(gotReqs)-1].Messages))
+		}
+		for i, msg := range gotReqs[3].Messages {
+			if _, hasTC := msg["tool_calls"]; hasTC {
+				t.Fatalf("Turn 3 wire messages[%d] unexpectedly contains malformed tool_calls: %s", i, string(msg["tool_calls"]))
+			}
+		}
+	})
+
+	t.Run("http_401_error_body_scrubs_literal_api_key", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 14, 30, 0, 0, time.UTC))
+		secretKey := "opaque-key-literal-7f9b2c4e"
+		keyFile := filepath.Join(base, "secret-401.key")
+		if err := os.WriteFile(keyFile, []byte(secretKey+"\n"), 0o600); err != nil {
+			t.Fatalf("write secret-401.key: %v", err)
+		}
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			if _, werr := fmt.Fprintf(w, `{"error":{"message":"invalid credential %s rejected"}}`, secretKey); werr != nil {
+				t.Errorf("write 401 body: %v", werr)
+			}
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(WithClock(fc), WithOpenAIHTTPClient(srv.Client()))
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-401-scrub",
+			EngineID:     "openai-401",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, APIKeyFile: keyFile},
+			ModelID:      "m-401",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-401-scrub: %v", err)
+		}
+		_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-401-scrub", TurnSeq: 1, UserPrompt: "check 401 scrub"})
+		if err == nil {
+			t.Fatal("expected HTTP 401 error, got nil")
+		}
+		if hits.Load() != 1 {
+			t.Fatalf("HTTP 401 attempts = %d, want 1 (no retries)", hits.Load())
+		}
+		if !strings.Contains(err.Error(), "HTTP 401") || !strings.Contains(err.Error(), "[REDACTED]") {
+			t.Fatalf("401 error = %q, want HTTP 401 with [REDACTED]", err.Error())
+		}
+		if strings.Contains(err.Error(), secretKey) {
+			t.Fatalf("401 error leaked literal api_key_file secret: %q", err.Error())
+		}
+	})
+
+	t.Run("midstream_max_cost_usd_aborts_before_exceeding_budget", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 14, 45, 0, 0, time.UTC))
+		chunk1 := strings.Repeat("A", 80)  // 20 output tokens -> $0.02
+		chunk2 := strings.Repeat("B", 200) // +50 = 70 output tokens -> $0.07 >= $0.05 budget
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": chunk1}}},
+			})
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": chunk2}}},
+			})
+			// Client aborts stream immediately on chunk 2; if write fails due to client close, return cleanly.
+			c3, merr := json.Marshal(map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "NEVER-SEEN-AFTER-BUDGET"}, "finish_reason": "stop"}},
+			})
+			if merr != nil {
+				t.Errorf("marshal chunk3: %v", merr)
+				return
+			}
+			if _, werr := fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", c3); werr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		spec := config.EngineSpec{
+			Kind:        OpenAIHTTPDriverKind,
+			Endpoint:    srv.URL,
+			QuotaBucket: "openai-budget",
+		}
+		qcfg := config.QuotaConfig{
+			Mode: "budget_rate",
+			Buckets: map[string]config.QuotaBucketConfig{
+				"openai-budget": {
+					Mode:                   "budget_rate",
+					DailyCostUSDLimit:      100.0,
+					PricingInputPerM:       1.0,
+					PricingCachedInputPerM: 0.5,
+					PricingOutputPerM:      1000.0,
+				},
+			},
+		}
+		ecfg := config.EnginesConfig{Engines: map[string]config.EngineSpec{"openai-b": spec}}
+		recStore := newRecordingQuotaUsageStore()
+		cg := quota.NewCompositeGuard(qcfg, ecfg, recStore, quota.WithCompositeClock(fc))
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithQuotaGuard(cg),
+			WithOpenAIHTTPClient(srv.Client()),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:       "s-budget-abort",
+			EngineID:        "openai-b",
+			EngineSpec:      spec,
+			ModelID:         "m-b",
+			Profile:         defaultProfile(),
+			WorktreePath:    worktree,
+			DisableAllTools: true,
+			RuntimeDir:      runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-budget-abort: %v", err)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:          "s-budget-abort",
+			TurnSeq:            1,
+			UserPrompt:         "stream within budget",
+			MaxCostUSDOverride: 0.05,
+		})
+		if err != nil {
+			t.Fatalf("mid-stream max_cost_usd RunTurn returned error: %v", err)
+		}
+		if res.StopReason != "max_cost_usd" {
+			t.Fatalf("StopReason = %q, want max_cost_usd", res.StopReason)
+		}
+		if res.AssistantText != chunk1+chunk2 || strings.Contains(res.AssistantText, "NEVER-SEEN-AFTER-BUDGET") {
+			t.Fatalf("AssistantText = len %d (contains chunk3=%v), want exact chunk1+chunk2", len(res.AssistantText), strings.Contains(res.AssistantText, "NEVER-SEEN-AFTER-BUDGET"))
+		}
+		entries := recStore.SnapshotEntries()
+		if len(entries) != 1 || entries[0].Bucket != "openai-budget" || entries[0].Usage.OutputTokens != 70 || entries[0].Usage.EstimatedUSD < 0.05 {
+			t.Fatalf("recorded budget-abort usage = %+v, want 1 entry with OutputTokens=70 and EstimatedUSD>=0.05", entries)
+		}
+	})
+}
+
+func TestOpenAIHTTPSteerSingleTraceAndUnconsumedDrain(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	t.Run("midturn_steer_emits_single_trace_step", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC))
+		call1Ready := make(chan struct{})
+		steerSent := make(chan struct{})
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if callIdx.Add(1) == 1 {
+				close(call1Ready)
+				select {
+				case <-steerSent:
+				case <-r.Context().Done():
+					return
+				}
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "part1. "}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "part2."}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(WithClock(fc), WithOpenAIHTTPClient(srv.Client()))
+		defer mgr.Shutdown(ctx)
+
+		sid := "s-openai-single-steer"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-st",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, SupportsMidTurnSteer: true},
+			ModelID:      "m-st",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "run steer test"})
+			doneCh <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case <-call1Ready:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for HTTP call 1")
+		}
+		deliv, serr := mgr.Steer(ctx, sid, "focus on edge cases")
+		close(steerSent)
+		if serr != nil || deliv.Mode != "steer" || deliv.TurnSeq != 1 {
+			t.Fatalf("mid-turn Steer = (%+v, %v), want {Mode:steer TurnSeq:1}", deliv, serr)
+		}
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for steer turn completion")
+		}
+		if out.err != nil {
+			t.Fatalf("RunTurn failed: %v", out.err)
+		}
+		if out.res.StopReason != "end_turn" || out.res.AssistantText != "part1. part2." || len(out.res.UnconsumedSteers) != 0 {
+			t.Fatalf("TurnResult = (stop=%q text=%q unconsumed=%v), want (end_turn, part1. part2., [])",
+				out.res.StopReason, out.res.AssistantText, out.res.UnconsumedSteers)
+		}
+		if out.res.Trace == nil {
+			t.Fatal("TurnTrace is nil")
+		}
+		var steerSteps []TurnStepTrace
+		for _, st := range out.res.Trace.Steps {
+			if st.Kind == "steer" {
+				steerSteps = append(steerSteps, st)
+			}
+		}
+		if len(steerSteps) != 1 || steerSteps[0].ID != "st-1" || steerSteps[0].Text != "focus on edge cases" {
+			t.Fatalf("TurnTrace steer steps = %+v, want exactly 1 step {ID:st-1 Text:'focus on edge cases'}", steerSteps)
+		}
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 2 {
+			t.Fatalf("HTTP calls = %d, want 2", len(gotReqs))
+		}
+		lastMsg := mustUnmarshalJSONString(t, gotReqs[1].Messages[len(gotReqs[1].Messages)-1]["content"])
+		if lastMsg != "[User mid-turn steer]: focus on edge cases" {
+			t.Fatalf("req[1] steer message = %q, want [User mid-turn steer]: focus on edge cases", lastMsg)
+		}
+	})
+
+	t.Run("unconsumed_steers_drain_on_max_tool_steps_exit", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 15, 10, 0, 0, time.UTC))
+		synthReady := make(chan struct{})
+		steersQueued := make(chan struct{})
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			switch callIdx.Add(1) {
+			case 1:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{map[string]any{"index": 0, "id": "call_step_1", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": `{"path":"a.go"}`}}},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			case 2:
+				close(synthReady)
+				select {
+				case <-steersQueued:
+				case <-r.Context().Done():
+					return
+				}
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "max-steps-synthesis"}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			default:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "turn2-clean"}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+			}
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, _ string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "file-a"}}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sid := "s-openai-unconsumed-drain"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-drain",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, SupportsMidTurnSteer: true},
+			ModelID:      "m-drain",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{
+				SessionID:            sid,
+				TurnSeq:              1,
+				UserPrompt:           "hit max tool steps",
+				MaxToolStepsOverride: 1,
+			})
+			doneCh <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case <-synthReady:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for final synthesis call")
+		}
+		d1, err1 := mgr.Steer(ctx, sid, "late steer one")
+		d2, err2 := mgr.Steer(ctx, sid, "late steer two")
+		close(steersQueued)
+		if err1 != nil || d1.Mode != "steer" || err2 != nil || d2.Mode != "steer" {
+			t.Fatalf("late Steer results = (%+v,%v) (%+v,%v), want both Mode=steer", d1, err1, d2, err2)
+		}
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for max_tool_steps turn completion")
+		}
+		if out.err != nil {
+			t.Fatalf("max_tool_steps RunTurn failed: %v", out.err)
+		}
+		wantUnconsumed := []string{"late steer one", "late steer two"}
+		if out.res.StopReason != "max_tool_steps" || out.res.AssistantText != "max-steps-synthesis" ||
+			out.res.ToolCalls != 1 || !reflect.DeepEqual(out.res.UnconsumedSteers, wantUnconsumed) {
+			t.Fatalf("Turn 1 outcome = (stop=%q text=%q tools=%d unconsumed=%v), want (max_tool_steps, max-steps-synthesis, 1, %v)",
+				out.res.StopReason, out.res.AssistantText, out.res.ToolCalls, out.res.UnconsumedSteers, wantUnconsumed)
+		}
+
+		res2, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "follow up"})
+		if err != nil || res2.AssistantText != "turn2-clean" || len(res2.UnconsumedSteers) != 0 {
+			t.Fatalf("Turn 2 = (%+v, %v), want turn2-clean with 0 unconsumed steers", res2, err)
+		}
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 3 {
+			t.Fatalf("HTTP calls = %d, want 3", len(gotReqs))
+		}
+		for i, msg := range gotReqs[2].Messages {
+			if strings.Contains(string(msg["content"]), "late steer") {
+				t.Fatalf("Turn 2 messages[%d] leaked drained unconsumed steer: %s", i, string(msg["content"]))
+			}
+		}
+	})
+}
+
+func TestACPSubprocessSemaphoreReleaseOnQuotaWaitPinOnTurnEndAndEphemeralWait(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	t.Run("subprocess_semaphore_released_during_midturn_quota_wait", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 15, 20, 0, 0, time.UTC))
+		waitTrue := true
+		specA := config.EngineSpec{Kind: "sub_quota_wait", QuotaBucket: "sub-429-bucket"}
+		specB := config.EngineSpec{Kind: "sub_quota_wait", QuotaBucket: "sub-other-bucket"}
+		qcfg := config.QuotaConfig{
+			Mode:               "budget_rate",
+			WaitOnExhaustion:   true,
+			WaitPollIntervalS:  5,
+			MaxWaitS:           120,
+			CircuitBreaker429S: 10,
+			Buckets: map[string]config.QuotaBucketConfig{
+				"sub-429-bucket":   {Mode: "budget_rate", DailyCostUSDLimit: 100.0, WaitOnExhaustion: &waitTrue},
+				"sub-other-bucket": {Mode: "budget_rate", DailyCostUSDLimit: 100.0, WaitOnExhaustion: &waitTrue},
+			},
+		}
+		ecfg := config.EnginesConfig{Engines: map[string]config.EngineSpec{
+			"eng-sub-a": specA,
+			"eng-sub-b": specB,
+		}}
+		cg := quota.NewCompositeGuard(qcfg, ecfg, nil, quota.WithCompositeClock(fc))
+
+		inQuotaWait := make(chan struct{})
+		releaseQuotaWait := make(chan struct{})
+		var inWaitOnce sync.Once
+		var pidSeq atomic.Int32
+		pidSeq.Store(3000)
+		var attemptsA atomic.Int32
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithQuotaGuard(cg),
+			WithQuotaWaitConfig(qcfg),
+			WithMaxConcurrentSubprocesses(2), // 1 top-level slot + 1 child-reserved slot
+			WithManagerLimits(4, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithQuotaWaitSleep(func(wctx context.Context, d time.Duration) error {
+				inWaitOnce.Do(func() { close(inQuotaWait) })
+				select {
+				case <-releaseQuotaWait:
+					fc.Advance(d)
+					return nil
+				case <-wctx.Done():
+					return wctx.Err()
+				}
+			}),
+			WithDriverFactory("sub_quota_wait", func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				return &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(_ context.Context, _ string) (SessionPromptResult, error) {
+						if sid == "s-sub-a" {
+							if attemptsA.Add(1) == 1 {
+								return SessionPromptResult{}, errors.New("429 rate_limit_error")
+							}
+							return SessionPromptResult{Text: "sub-a-recovered", StopReason: "end_turn"}, nil
+						}
+						return SessionPromptResult{Text: "sub-b-ok", StopReason: "end_turn"}, nil
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:       "s-sub-a",
+			EngineID:        "eng-sub-a",
+			EngineSpec:      specA,
+			ModelID:         "m-sub-a",
+			Profile:         defaultProfile(),
+			WorktreePath:    worktree,
+			SubprocessDepth: 0,
+			RuntimeDir:      runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-sub-a: %v", err)
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:       "s-sub-b",
+			EngineID:        "eng-sub-b",
+			EngineSpec:      specB,
+			ModelID:         "m-sub-b",
+			Profile:         defaultProfile(),
+			WorktreePath:    worktree,
+			SubprocessDepth: 0,
+			RuntimeDir:      runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-sub-b: %v", err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		aDone := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-sub-a", TurnSeq: 1, UserPrompt: "hit 429 then wait"})
+			aDone <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case <-inQuotaWait:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for s-sub-a to enter mid-turn quota wait")
+		}
+
+		mgr.subprocSem.mu.Lock()
+		inUseDuringWait := mgr.subprocSem.inUse
+		mgr.subprocSem.mu.Unlock()
+		if inUseDuringWait != 0 {
+			t.Fatalf("subprocess semaphore inUse during quota wait = %d, want 0 (permit must be released)", inUseDuringWait)
+		}
+
+		// With only 1 top-level slot (maxConcurrent=2), s-sub-b can only run if s-sub-a released its permit.
+		bRes, bErr := mgr.RunTurn(waitCtx, TurnRequest{SessionID: "s-sub-b", TurnSeq: 1, UserPrompt: "run while A waits"})
+		if bErr != nil || bRes.AssistantText != "sub-b-ok" {
+			t.Fatalf("s-sub-b while s-sub-a in quota wait = (%+v, %v), want sub-b-ok", bRes, bErr)
+		}
+
+		close(releaseQuotaWait)
+		var aOut turnOut
+		select {
+		case aOut = <-aDone:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for s-sub-a recovery after quota wait")
+		}
+		if aOut.err != nil || aOut.res.AssistantText != "sub-a-recovered" || aOut.res.Retries != 1 {
+			t.Fatalf("s-sub-a outcome = (%+v, %v), want (sub-a-recovered, retries=1)", aOut.res, aOut.err)
+		}
+		mgr.subprocSem.mu.Lock()
+		finalInUse := mgr.subprocSem.inUse
+		finalWaiters := len(mgr.subprocSem.waiters)
+		mgr.subprocSem.mu.Unlock()
+		if finalInUse != 0 || finalWaiters != 0 {
+			t.Fatalf("semaphore after recovery = (inUse=%d waiters=%d), want (0, 0)", finalInUse, finalWaiters)
+		}
+	})
+
+	t.Run("pin_on_turn_end_atomic_and_unpin_releases_cleanly", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 15, 30, 0, 0, time.UTC))
+		var pidSeq atomic.Int32
+		pidSeq.Store(3100)
+		var drvMu sync.Mutex
+		drivers := make(map[string]*stubControlledSubprocDriver)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithMaxConcurrentSubprocesses(4),
+			WithManagerLimits(1, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+			WithDriverFactory("pin_end_subproc", func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				d := &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+				}
+				drvMu.Lock()
+				drivers[cfg.SessionID] = d
+				drvMu.Unlock()
+				return d, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-pin-end",
+			EngineID:     "eng-pin",
+			EngineSpec:   config.EngineSpec{Kind: "pin_end_subproc"},
+			ModelID:      "m-pin",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			PinOnTurnEnd: true,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-pin-end: %v", err)
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-evictor",
+			EngineID:     "eng-pin",
+			EngineSpec:   config.EngineSpec{Kind: "pin_end_subproc"},
+			ModelID:      "m-pin",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-evictor: %v", err)
+		}
+
+		if res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-pin-end", TurnSeq: 1, UserPrompt: "pin atomically"}); err != nil || res.AssistantText != "subproc-ok" {
+			t.Fatalf("s-pin-end Turn 1 = (%+v, %v), want subproc-ok", res, err)
+		}
+		drvMu.Lock()
+		pinnedDrv := drivers["s-pin-end"]
+		drvMu.Unlock()
+		if pinnedDrv == nil || !pinnedDrv.Alive() {
+			t.Fatalf("pinnedDrv = %v (alive=%v), want alive immediately after RunTurn", pinnedDrv, pinnedDrv != nil && pinnedDrv.Alive())
+		}
+
+		// Before PinSessionDriver is even called, competing LRU eviction (maxWarm=1) and idle reaping must NOT evict pinnedDrv.
+		fc.Advance(10 * time.Second)
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-evictor", TurnSeq: 1, UserPrompt: "attempt lru eviction"}); err != nil {
+			t.Fatalf("s-evictor RunTurn: %v", err)
+		}
+		mgr.SetMaxWarmWorkers(1)
+		fc.Advance(700 * time.Second)
+		if reaped := mgr.ReapIdle(); reaped != 0 {
+			t.Fatalf("ReapIdle while turn-end pinned = %d, want 0", reaped)
+		}
+
+		drvMu.Lock()
+		evictorDrv := drivers["s-evictor"]
+		drvMu.Unlock()
+		if !pinnedDrv.Alive() || evictorDrv == nil || evictorDrv.Alive() {
+			t.Fatalf("after eviction+reap: pinnedAlive=%v evictorAlive=%v, want (true, false)",
+				pinnedDrv.Alive(), evictorDrv != nil && evictorDrv.Alive())
+		}
+
+		// PinSessionDriver adopts the turn-end pin without double-pinning.
+		unpin, ok := mgr.PinSessionDriver("s-pin-end")
+		if !ok || unpin == nil {
+			t.Fatalf("PinSessionDriver(s-pin-end) = (%v, %v), want (non-nil, true)", unpin != nil, ok)
+		}
+		mgr.mu.Lock()
+		pinCount := mgr.driverPins[pinnedDrv]
+		mgr.mu.Unlock()
+		mgr.subprocSem.mu.Lock()
+		semWhilePinned := mgr.subprocSem.inUse
+		mgr.subprocSem.mu.Unlock()
+		if pinCount != 1 || semWhilePinned != 1 {
+			t.Fatalf("adopted pin state = (pinCount=%d semInUse=%d), want (1, 1)", pinCount, semWhilePinned)
+		}
+		if reaped := mgr.ReapIdle(); reaped != 0 || !pinnedDrv.Alive() {
+			t.Fatalf("ReapIdle while adopted-pinned = (reaped=%d alive=%v), want (0, true)", reaped, pinnedDrv.Alive())
+		}
+
+		// Idempotent unpin releases both driver pin and adopted subprocess permit cleanly.
+		unpin()
+		unpin()
+		mgr.mu.Lock()
+		pinCountAfter := mgr.driverPins[pinnedDrv]
+		mgr.mu.Unlock()
+		mgr.subprocSem.mu.Lock()
+		semAfterUnpin := mgr.subprocSem.inUse
+		mgr.subprocSem.mu.Unlock()
+		if pinCountAfter != 0 || semAfterUnpin != 0 {
+			t.Fatalf("after unpin = (pinCount=%d semInUse=%d), want (0, 0)", pinCountAfter, semAfterUnpin)
+		}
+		if reaped := mgr.ReapIdle(); reaped != 1 || pinnedDrv.Alive() || mgr.ActiveWarmWorkers() != 0 {
+			t.Fatalf("ReapIdle after unpin = (reaped=%d alive=%v warm=%d), want (1, false, 0)",
+				reaped, pinnedDrv.Alive(), mgr.ActiveWarmWorkers())
+		}
+	})
+
+	t.Run("ephemeral_quota_wait_suppresses_callback_and_persistent_bus_events", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 15, 40, 0, 0, time.UTC))
+		bus := notify.NewEventBus(64)
+		sub := bus.Subscribe(256)
+		defer sub.Close()
+
+		waitTrue := true
+		spec := config.EngineSpec{Kind: "eph_qwait_subproc", QuotaBucket: "eph-wait-bucket"}
+		qcfg := config.QuotaConfig{
+			Mode:               "budget_rate",
+			WaitOnExhaustion:   true,
+			WaitPollIntervalS:  5,
+			MaxWaitS:           120,
+			CircuitBreaker429S: 10,
+			Buckets: map[string]config.QuotaBucketConfig{
+				"eph-wait-bucket": {Mode: "budget_rate", DailyCostUSDLimit: 10.0, WaitOnExhaustion: &waitTrue},
+			},
+		}
+		ecfg := config.EnginesConfig{Engines: map[string]config.EngineSpec{"eng-eph-qw": spec}}
+		cg := quota.NewCompositeGuard(qcfg, ecfg, nil, quota.WithCompositeClock(fc))
+		cg.Record429WithTTL("eph-wait-bucket", 10*time.Second)
+
+		var waitCallbacks atomic.Int32
+		var sleepCalls atomic.Int32
+		var ephAttempts atomic.Int32
+		var pidSeq atomic.Int32
+		pidSeq.Store(3200)
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithEventBus(bus),
+			WithQuotaGuard(cg),
+			WithQuotaWaitConfig(qcfg),
+			WithQuotaWaitCallback(func(_ string, _ quota.Status, _ time.Time, _ int) {
+				waitCallbacks.Add(1)
+			}),
+			WithQuotaWaitSleep(func(_ context.Context, d time.Duration) error {
+				sleepCalls.Add(1)
+				fc.Advance(d)
+				return nil
+			}),
+			WithDriverFactory("eph_qwait_subproc", func(_ context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+				sid := cfg.SessionID
+				return &stubControlledSubprocDriver{
+					pid:      int(pidSeq.Add(1)),
+					clock:    limits.Clock,
+					lastUsed: limits.Clock.Now(),
+					onPrompt: func(_ context.Context, _ string) (SessionPromptResult, error) {
+						if sid == "s-eph-qwait" {
+							if ephAttempts.Add(1) == 1 {
+								return SessionPromptResult{}, errors.New("429 rate_limit_error")
+							}
+							return SessionPromptResult{Text: "eph-recovered", StopReason: "end_turn"}, nil
+						}
+						return SessionPromptResult{Text: "persist-recovered", StopReason: "end_turn"}, nil
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-eph-qwait",
+			EngineID:     "eng-eph-qw",
+			EngineSpec:   spec,
+			ModelID:      "m-eph-qw",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Ephemeral:    true,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-eph-qwait: %v", err)
+		}
+		eres, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-eph-qwait", TurnSeq: 1, UserPrompt: "ephemeral wait"})
+		if err != nil || eres.AssistantText != "eph-recovered" || eres.Retries != 1 {
+			t.Fatalf("ephemeral quota wait RunTurn = (%+v, %v), want (eph-recovered, retries=1)", eres, err)
+		}
+		if sleepCalls.Load() != 2 || waitCallbacks.Load() != 0 {
+			t.Fatalf("ephemeral quota wait counts = (sleeps=%d callbacks=%d), want (2, 0)", sleepCalls.Load(), waitCallbacks.Load())
+		}
+
+		ephStatusEvents := 0
+		ephSessionEvents := 0
+	drainEph:
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind == "status" {
+					ephStatusEvents++
+				}
+				if ev.SessionID == "s-eph-qwait" {
+					ephSessionEvents++
+				}
+			default:
+				break drainEph
+			}
+		}
+		if ephStatusEvents != 0 || ephSessionEvents != 0 {
+			t.Fatalf("ephemeral quota wait published bus events = (status=%d session=%d), want (0, 0)", ephStatusEvents, ephSessionEvents)
+		}
+
+		// Control: non-ephemeral session waiting on the same bucket DOES invoke callback and publish status event.
+		cg.Record429WithTTL("eph-wait-bucket", 10*time.Second)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    "s-persist-qwait",
+			EngineID:     "eng-eph-qw",
+			EngineSpec:   spec,
+			ModelID:      "m-eph-qw",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession s-persist-qwait: %v", err)
+		}
+		pres, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-persist-qwait", TurnSeq: 1, UserPrompt: "persistent wait"})
+		if err != nil || pres.AssistantText != "persist-recovered" {
+			t.Fatalf("persistent control RunTurn = (%+v, %v), want persist-recovered", pres, err)
+		}
+		if sleepCalls.Load() != 3 || waitCallbacks.Load() != 1 {
+			t.Fatalf("persistent control counts = (sleeps=%d callbacks=%d), want (3, 1)", sleepCalls.Load(), waitCallbacks.Load())
+		}
+		persistStatusEvents := 0
+	drainPersist:
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind == "status" && ev.SessionID == "s-persist-qwait" && strings.Contains(ev.Summary, "waiting for quota recovery") {
+					persistStatusEvents++
+				}
+			default:
+				break drainPersist
+			}
+		}
+		if persistStatusEvents != 1 {
+			t.Fatalf("persistent control status events = %d, want 1", persistStatusEvents)
 		}
 	})
 }
