@@ -3338,6 +3338,374 @@ func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
 	}
 }
 
+type sessionLoadErrDriver struct {
+	mu        sync.Mutex
+	loadErr   error
+	newErr    error
+	loadCalls []string
+	newCalls  int
+}
+
+func (d *sessionLoadErrDriver) PID() int            { return 0 }
+func (d *sessionLoadErrDriver) LastUsed() time.Time { return time.Now() }
+func (d *sessionLoadErrDriver) Touch()              {}
+func (d *sessionLoadErrDriver) Close()              {}
+func (d *sessionLoadErrDriver) NewSession(_ context.Context, _ DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.newCalls++
+	if d.newErr != nil {
+		return "", d.newErr
+	}
+	return "fresh-load-sid", nil
+}
+func (d *sessionLoadErrDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.loadCalls = append(d.loadCalls, p.ProviderSessionID)
+	if d.loadErr != nil {
+		return "", d.loadErr
+	}
+	return p.ProviderSessionID, nil
+}
+func (d *sessionLoadErrDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *sessionLoadErrDriver) Prompt(_ context.Context, _ string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	text := ""
+	if len(blocks) > 0 {
+		text = blocks[0].Text
+	}
+	return SessionPromptResult{StopReason: "end_turn", Text: "ok:" + text}, nil
+}
+func (d *sessionLoadErrDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *sessionLoadErrDriver) CancelSession(string) error { return nil }
+func (d *sessionLoadErrDriver) snapshot() (int, []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.newCalls, append([]string(nil), d.loadCalls...)
+}
+
+func drainEventBusWarnings(sub *notify.Subscription) []notify.Event {
+	var warnings []notify.Event
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind == "warning" {
+				warnings = append(warnings, ev)
+			}
+		default:
+			return warnings
+		}
+	}
+}
+
+func TestSessionLoadNotFoundRPCErrorRecoversWithoutWarning(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC))
+	cases := []struct {
+		name    string
+		loadErr error
+	}{
+		{name: "code -32002 Session not found", loadErr: &RPCError{Code: -32002, Message: "Session not found: 01MB1033193VPFKF4W478X79B7"}},
+		{name: "code -32004 session not found", loadErr: &RPCError{Code: -32004, Message: "session not found"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base, runtimeDir, worktree := newIsolatedEnv(t)
+			store, bs := openACPStore(t, base, fc)
+			bus := notify.NewEventBus(32)
+			sub := bus.Subscribe(32)
+			defer sub.Close()
+
+			sid := "s-load-not-found"
+			seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+			drv := &sessionLoadErrDriver{loadErr: tc.loadErr}
+			mgr := NewWorkerManager(
+				WithStore(store),
+				WithBlobStore(bs),
+				WithEventBus(bus),
+				WithClock(fc),
+				WithDriverFactory("stub_load_notfound", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+					return drv, nil
+				}),
+			)
+			defer mgr.Shutdown(ctx)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:     sid,
+				EngineID:      "eng",
+				EngineSpec:    config.EngineSpec{Kind: "stub_load_notfound", SupportsSessionLoad: true},
+				ModelID:       "m1",
+				RoleID:        config.RoleImplementer,
+				Profile:       defaultProfile(),
+				WorktreePath:  worktree,
+				ACPSessionRef: "stale-provider-sid",
+				RuntimeDir:    runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession: %v", err)
+			}
+			res, err := mgr.RunTurn(ctx, TurnRequest{
+				SessionID:  sid,
+				TurnSeq:    2,
+				UserPrompt: "continue after stale session",
+				History: []TurnRecord{
+					{TurnSeq: 1, UserPrompt: "prior question", Assistant: "prior answer"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+			newCalls, loadCalls := drv.snapshot()
+			if newCalls != 1 || len(loadCalls) != 1 || loadCalls[0] != "stale-provider-sid" {
+				t.Fatalf("expected LoadSession(stale-provider-sid) then 1 NewSession; got new=%d loads=%v", newCalls, loadCalls)
+			}
+			if res.ACPSessionID != "fresh-load-sid" {
+				t.Fatalf("ACPSessionID = %q, want fresh-load-sid", res.ACPSessionID)
+			}
+			if !strings.Contains(res.PromptSent, "prior question") || !strings.Contains(res.PromptSent, "prior answer") {
+				t.Fatalf("Stage 1 replay missing history:\n%s", res.PromptSent)
+			}
+			if warnings := drainEventBusWarnings(sub); len(warnings) != 0 {
+				t.Fatalf("expected 0 warning events for not-found recovery, got %d: %+v", len(warnings), warnings)
+			}
+		})
+	}
+}
+
+func TestSessionLoadUnexpectedRPCErrorRecoversWithWarning(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC))
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, fc)
+	bus := notify.NewEventBus(32)
+	sub := bus.Subscribe(32)
+	defer sub.Close()
+
+	sid := "s-load-unexpected-err"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	drv := &sessionLoadErrDriver{loadErr: &RPCError{Code: -32603, Message: "internal error"}}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithDriverFactory("stub_load_unexpected", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sid,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Kind: "stub_load_unexpected", SupportsSessionLoad: true},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		ACPSessionRef: "stale-provider-sid",
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "after unexpected load error"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	newCalls, loadCalls := drv.snapshot()
+	if newCalls != 1 || len(loadCalls) != 1 || loadCalls[0] != "stale-provider-sid" {
+		t.Fatalf("expected LoadSession(stale-provider-sid) then 1 NewSession; got new=%d loads=%v", newCalls, loadCalls)
+	}
+	if res.ACPSessionID != "fresh-load-sid" {
+		t.Fatalf("ACPSessionID = %q, want fresh-load-sid", res.ACPSessionID)
+	}
+	warnings := drainEventBusWarnings(sub)
+	if len(warnings) != 1 {
+		t.Fatalf("expected exactly 1 warning event, got %d: %+v", len(warnings), warnings)
+	}
+	w := warnings[0]
+	if w.SessionID != sid ||
+		!strings.Contains(w.Summary, "session/load failed for stale-provider-sid") ||
+		!strings.Contains(w.Summary, "internal error") ||
+		!strings.Contains(w.Summary, "falling back to session/new") {
+		t.Fatalf("unexpected warning event: %+v", w)
+	}
+}
+
+func TestSessionLoadAndNewSessionFailureEmitsNoWarning(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 45, 0, 0, time.UTC))
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, fc)
+	bus := notify.NewEventBus(32)
+	sub := bus.Subscribe(32)
+	defer sub.Close()
+
+	sid := "s-load-and-new-fail"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	drv := &sessionLoadErrDriver{
+		loadErr: &RPCError{Code: -32002, Message: "Session not found: 01MB1033193VPFKF4W478X79B7"},
+		newErr:  errors.New("provider spawn failed"),
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithDriverFactory("stub_load_and_new_fail", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sid,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Kind: "stub_load_and_new_fail", SupportsSessionLoad: true},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		ACPSessionRef: "stale-provider-sid",
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "both fail"})
+	if err == nil {
+		t.Fatalf("expected RunTurn error when session/load and session/new both fail; got res=%+v", res)
+	}
+	if !strings.Contains(err.Error(), "provider spawn failed") {
+		t.Fatalf("RunTurn error = %v, want provider spawn failed", err)
+	}
+	newCalls, loadCalls := drv.snapshot()
+	if newCalls != 1 || len(loadCalls) != 1 || loadCalls[0] != "stale-provider-sid" {
+		t.Fatalf("expected LoadSession(stale-provider-sid) then 1 NewSession attempt; got new=%d loads=%v", newCalls, loadCalls)
+	}
+	if warnings := drainEventBusWarnings(sub); len(warnings) != 0 {
+		t.Fatalf("expected 0 warning events when session/new also fails, got %d: %+v", len(warnings), warnings)
+	}
+}
+
+func TestRegisterSessionEngineChangeClearsStaleACPSessionID(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, fc)
+
+	t.Run("different engine clears stale acpSessionID", func(t *testing.T) {
+		sid := "s-engine-switch"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+		drv := &sessionLoadErrDriver{}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub_new_engine", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:     sid,
+			EngineID:      "eng-openai-http",
+			EngineSpec:    config.EngineSpec{Kind: "stub_old_engine", SupportsSessionLoad: true},
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       defaultProfile(),
+			WorktreePath:  worktree,
+			ACPSessionRef: "01MB1033193VPFKF4W478X79B7",
+			RuntimeDir:    runtimeDir,
+		}); err != nil {
+			t.Fatalf("first RegisterSession: %v", err)
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-agy-acp",
+			EngineSpec:   config.EngineSpec{Kind: "stub_new_engine", SupportsSessionLoad: true},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("second RegisterSession: %v", err)
+		}
+		mgr.mu.Lock()
+		ms := mgr.sessions[sid]
+		mgr.mu.Unlock()
+		if ms == nil {
+			t.Fatalf("session %s not registered", sid)
+		}
+		ms.mu.Lock()
+		staleSID := ms.acpSessionID
+		staleHash := ms.frozenPrefixSHA256
+		ms.mu.Unlock()
+		if staleSID != "" || staleHash != "" {
+			t.Fatalf("expected cleared acpSessionID/frozenPrefixSHA256 after engine change; got (%q, %q)", staleSID, staleHash)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello new engine"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		newCalls, loadCalls := drv.snapshot()
+		if len(loadCalls) != 0 {
+			t.Fatalf("expected 0 LoadSession calls after engine change; got %v", loadCalls)
+		}
+		if newCalls != 1 || res.ACPSessionID != "fresh-load-sid" {
+			t.Fatalf("expected 1 NewSession to fresh-load-sid; got new=%d sid=%q", newCalls, res.ACPSessionID)
+		}
+	})
+
+	t.Run("same engine preserves acpSessionID", func(t *testing.T) {
+		sid := "s-engine-same"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+		drv := &sessionLoadErrDriver{}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub_same_engine", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:     sid,
+			EngineID:      "eng-same",
+			EngineSpec:    config.EngineSpec{Kind: "stub_same_engine", SupportsSessionLoad: true},
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       defaultProfile(),
+			WorktreePath:  worktree,
+			ACPSessionRef: "keep-provider-sid",
+			RuntimeDir:    runtimeDir,
+		}); err != nil {
+			t.Fatalf("first RegisterSession: %v", err)
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-same",
+			EngineSpec:   config.EngineSpec{Kind: "stub_same_engine", SupportsSessionLoad: true},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("second RegisterSession: %v", err)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello same engine"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		newCalls, loadCalls := drv.snapshot()
+		if newCalls != 0 || len(loadCalls) != 1 || loadCalls[0] != "keep-provider-sid" || res.ACPSessionID != "keep-provider-sid" {
+			t.Fatalf("expected LoadSession(keep-provider-sid) with 0 NewSession; got new=%d loads=%v sid=%q", newCalls, loadCalls, res.ACPSessionID)
+		}
+	})
+}
+
 func TestDetectInlineAPIErrorPrecision(t *testing.T) {
 	prettyJSON := "{\n" +
 		"  \"error\": {\n" +

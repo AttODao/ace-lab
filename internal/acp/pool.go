@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +41,47 @@ func isDriverAlive(d EngineDriver) bool {
 		return hc.Alive()
 	}
 	return true
+}
+
+// isSessionLoadNotFoundErr reports whether err represents a stale or missing
+// provider session (as opposed to an unexpected transport/protocol failure).
+func isSessionLoadNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Code == -32002 || rpcErr.Code == -32004 {
+			return true
+		}
+		msg := strings.ToLower(rpcErr.Message)
+		for _, needle := range []string{
+			"session not found",
+			"not found",
+			"no such session",
+			"unknown session",
+			"does not exist",
+			"expired",
+		} {
+			if strings.Contains(msg, needle) {
+				return true
+			}
+		}
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"session not found",
+		"no such session",
+		"unknown session",
+		"session does not exist",
+		"session expired",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return strings.Contains(msg, "openai_http session") && strings.Contains(msg, "not found")
 }
 
 // ActiveWarmWorkers returns the number of unique currently live warm engine drivers.
@@ -656,18 +698,21 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			return drv.LoadSession(ctx, sessParams)
 		}()
 		if nerr != nil && ctx.Err() == nil && !errors.Is(nerr, ErrWorkerCrashed) && !errors.Is(nerr, ErrWorkerClosed) {
-			if m.bus != nil {
-				m.bus.PublishEphemeral(notify.Event{
-					SessionID: cfg.SessionID,
-					Kind:      "warning",
-					Summary:   fmt.Sprintf("session/load failed for %s (%v); falling back to session/new", existingSID, nerr),
-					CreatedAt: m.clock.Now().Unix(),
-				})
-			}
+			loadErr := nerr
 			acpSID, nerr = drv.NewSession(ctx, sessParams)
 			if nerr == nil {
 				m.newCount.Add(1)
 				startedFresh = true
+				if isSessionLoadNotFoundErr(loadErr) {
+					log.Printf("acp: session/load not found for session=%s provider_sid=%s (%v); recovered via session/new", cfg.SessionID, existingSID, loadErr)
+				} else if m.bus != nil {
+					m.bus.PublishEphemeral(notify.Event{
+						SessionID: cfg.SessionID,
+						Kind:      "warning",
+						Summary:   fmt.Sprintf("session/load failed for %s (%v); falling back to session/new", existingSID, loadErr),
+						CreatedAt: m.clock.Now().Unix(),
+					})
+				}
 			}
 		}
 	} else {

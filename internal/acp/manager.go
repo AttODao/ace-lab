@@ -2651,8 +2651,14 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		m.nextRegGen++
 		existing.mu.Lock()
 		existing.regGen = m.nextRegGen
-		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
-			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
+		if existing.driver == nil {
+			if existing.cfg.EngineID != "" && cfg.EngineID != "" && existing.cfg.EngineID != cfg.EngineID {
+				existing.acpSessionID = ""
+				existing.frozenPrefixSHA256 = ""
+			}
+			if existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
+				existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
+			}
 		}
 		preservedPrefix := existing.cfg.StaticPrefix
 		prevEffort := strings.TrimSpace(existing.cfg.Effort)
