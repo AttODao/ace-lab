@@ -304,7 +304,7 @@ func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string
 			// the script is always the next operand, never an inline attached suffix.
 			for k := 1; k < len(a); k++ {
 				ch := a[k]
-				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') {
 					return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("malformed inline %s -c flag %q forbidden", bin, a))
 				}
 			}
@@ -830,7 +830,7 @@ func skipSedDelimited(s string, i int, delim byte, regexMode bool) (int, bool) {
 			if c == '[' && i+1 < len(s) && (s[i+1] == ':' || s[i+1] == '.' || s[i+1] == '=') {
 				tag := s[i+1]
 				i += 2
-				for i+1 < len(s) && !(s[i] == tag && s[i+1] == ']') {
+				for i+1 < len(s) && (s[i] != tag || s[i+1] != ']') {
 					i++
 				}
 				if i+1 < len(s) {
@@ -839,7 +839,7 @@ func skipSedDelimited(s string, i int, delim byte, regexMode bool) (int, bool) {
 				}
 				return i, false
 			}
-			if c == ']' && (i > classStart && !(i == classStart+1 && s[classStart] == '^')) {
+			if c == ']' && i > classStart && (i != classStart+1 || s[classStart] != '^') {
 				inClass = false
 			}
 			i++

@@ -756,16 +756,6 @@ func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth
 	}
 }
 
-func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) (release func(), err error) {
-	p, err := m.acquireSubprocessPermitHandle(ctx, depth)
-	if err != nil {
-		return nil, err
-	}
-	return func() {
-		p.release(m)
-	}, nil
-}
-
 func (m *WorkerManager) wrapSubprocessFactory(fn DriverFactory) DriverFactory {
 	return func(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
 		if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind {
