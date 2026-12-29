@@ -488,6 +488,17 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 					critic = &gate.ACPReviewer{
 						Manager: s.acp,
 						MCP:     s.mcp,
+						BundleProvider: func() *config.Bundle {
+							b := s.effectiveBundle()
+							return &b
+						},
+						SettingsProvider: func() config.UserSettings {
+							st, _ := s.CurrentSettings()
+							return st
+						},
+						StaticPrefixBuilder: func(profile config.ModelBehaviorProfile, _, _ string) string {
+							return strings.TrimSpace(profile.PromptOverlay.StaticPrefixAddendum)
+						},
 						BaseCfg: acp.SessionConfig{
 							EngineID:     revBinding.Engine,
 							EngineSpec:   engSpec,

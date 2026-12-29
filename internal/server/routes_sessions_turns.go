@@ -1670,7 +1670,11 @@ func (s *Server) stageSessionSkills(ctx context.Context, row sessionRow) (addDir
 	if strings.TrimSpace(s.cfg.RuntimeDir) == "" || strings.TrimSpace(row.ID) == "" {
 		return "", ""
 	}
-	addDir, skillsMountDir = acp.SessionSkillsAddDir(s.cfg.RuntimeDir, row.ID)
+	var skillsRelDir string
+	if spec, ok := s.bundle.Engines.Engines[strings.TrimSpace(row.EngineID)]; ok {
+		skillsRelDir = spec.EffectiveACPDialect().SkillsRelDir
+	}
+	addDir, skillsMountDir = acp.SessionSkillsAddDirForDialect(s.cfg.RuntimeDir, row.ID, skillsRelDir)
 	if addDir == "" || skillsMountDir == "" {
 		return "", ""
 	}
