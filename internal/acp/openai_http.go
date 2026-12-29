@@ -1312,10 +1312,14 @@ type openAIHTTPStatusError struct {
 }
 
 func (e *openAIHTTPStatusError) Error() string {
+	base := fmt.Sprintf("acp: openai_http HTTP %d", e.statusCode)
 	if e.excerpt != "" {
-		return fmt.Sprintf("acp: openai_http HTTP %d: %s", e.statusCode, e.excerpt)
+		base += ": " + e.excerpt
 	}
-	return fmt.Sprintf("acp: openai_http HTTP %d", e.statusCode)
+	if e.ioErr != nil {
+		return base + "\n" + e.ioErr.Error()
+	}
+	return base
 }
 
 func (e *openAIHTTPStatusError) Unwrap() error { return e.ioErr }
@@ -1485,7 +1489,7 @@ func (d *openAIHTTPDriver) doStreamingStep(
 					return openAIStepResult{}, berr
 				}
 				bodyBytes = nextBody
-				attempt = -1
+				attempt--
 				continue
 			}
 		}

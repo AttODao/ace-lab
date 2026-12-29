@@ -1086,7 +1086,7 @@ Without modifying a single line of the Part I Generic Core, this part documents 
 - **Roles & Model Catalog (`profiles/attodao/routing.toml`)**:
   - `disallow_models = ["claude-opus-*"]` (hard-excluded from all roles and UI pickers).
   - **4 Required Roles**: `architect` (`agy-acp` / `gemini-4-carbon` / `high` / `gemini-carbon`), `implementer` (`agy-acp` / `gemini-4-neon` / `high` / `gemini-neon`), `reviewer` (`agy-acp` / `gemini-4-carbon` / `high` / `gemini-carbon` / `vision = true`, dedicated to cross-model code review, Visual Evidence VLM self-inspection, and anonymous candidate selection while proposal adjudication is configured separately via `[learning]` in `profiles/attodao/config.toml`), `fast` (`agy-acp` / `gemini-helium` / `low` / `gemini-helium`).
-  - **2 Base `optional_profiles`**: `deepseek_v4` (`routerplus` [`kind = "openai_http"`] / `deepseek/deepseek-v4.1-flash-1214` / `deepseek-v4`), `claude_sonnet` (`opencode-acp` / `anthropic/claude-sonnet-4-6` / `claude-sonnet-4-6`).
+  - **2 Base `optional_profiles`**: `deepseek_v4` (`routerplus` [`kind = "openai_http"`] / `deepseek/deepseek-v4.1-flash-1214` / `high` / `deepseek-v4`), `claude_sonnet` (`opencode-acp` / `anthropic/claude-sonnet-4-6` / `claude-sonnet-4-6`).
   - **9 Base Interactive Models (`[[models]]`) + 2 `strata` Plugin Models (11 Total)**:
 
 | File (`profiles/attodao/models/`) | `profile_id` (all `inherits = ""`) | Bound Models (`engine`) / Efforts | Key Profile Settings |
