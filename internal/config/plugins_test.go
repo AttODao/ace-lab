@@ -459,6 +459,62 @@ func TestPluginConflictAndValidationRejections(t *testing.T) {
 			substr:  "server_override.compat_status_listen",
 		},
 		{
+			name: "duplicate project id across plugins",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "p1")
+				p2 := filepath.Join(tmp, "p2")
+				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"proj-a\"\n[[projects]]\nid = \"dup-proj\"\nmonogram = \"DA\"\ncategory_glyph = \"app\"\ndisplay_name = \"Dup A\"\nroot_path = \"/tmp/dup-a\"\naccent_token = \"aqua\"\n")
+				writeFileStrict(t, filepath.Join(p2, "plugin.toml"), "id = \"proj-b\"\n[[projects]]\nid = \"dup-proj\"\nmonogram = \"DB\"\ncategory_glyph = \"app\"\ndisplay_name = \"Dup B\"\nroot_path = \"/tmp/dup-b\"\naccent_token = \"blue\"\n")
+				return []string{p1, p2}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "duplicate project id",
+		},
+		{
+			name: "duplicate project monogram across plugins",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "p1")
+				p2 := filepath.Join(tmp, "p2")
+				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"mono-a\"\n[[projects]]\nid = \"mono-proj-a\"\nmonogram = \"DM\"\ncategory_glyph = \"app\"\ndisplay_name = \"Mono A\"\nroot_path = \"/tmp/mono-a\"\naccent_token = \"aqua\"\n")
+				writeFileStrict(t, filepath.Join(p2, "plugin.toml"), "id = \"mono-b\"\n[[projects]]\nid = \"mono-proj-b\"\nmonogram = \"DM\"\ncategory_glyph = \"app\"\ndisplay_name = \"Mono B\"\nroot_path = \"/tmp/mono-b\"\naccent_token = \"blue\"\n")
+				return []string{p1, p2}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "duplicate project monogram",
+		},
+		{
+			name: "conflicting owner_profile_file",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "p1")
+				p2 := filepath.Join(tmp, "p2")
+				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"op1\"\nowner_profile_file = \"${PLUGIN_DIR}/owner.md\"\n")
+				writeFileStrict(t, filepath.Join(p2, "plugin.toml"), "id = \"op2\"\nowner_profile_file = \"${PLUGIN_DIR}/other-owner.md\"\n")
+				return []string{p1, p2}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "owner_profile_file",
+		},
+		{
+			name: "duplicate role key",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "p1")
+				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"role-dup\"\n[roles.fast]\nengine = \"core-acp\"\nmodel = \"base-model\"\nbehavior_profile = \"base-prof\"\n")
+				return []string{p1}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "duplicate role",
+		},
+		{
+			name: "invalid plugin category",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "p1")
+				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"bad-cat\"\ncategory = \"bogus\"\n")
+				return []string{p1}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "plugin category",
+		},
+		{
 			name: "disallowed model declared inside plugin",
 			setup: func(t *testing.T, tmp, cfgDir string) []string {
 				p1 := filepath.Join(tmp, "p1")
