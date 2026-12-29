@@ -504,7 +504,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	}
 
 	lensPlans, anchorPlan, err := e.resolveMemberPlans(
-		ctx, kind, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps,
+		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps,
 	)
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
@@ -762,6 +762,7 @@ func (e *SwarmEngine) synthesisAllowRead(ar *activeRun) func(absPath string) boo
 func (e *SwarmEngine) resolveMemberPlans(
 	_ context.Context,
 	kind string,
+	isReview bool,
 	hasPreset bool,
 	presetCfg config.SwarmPresetConfig,
 	workerCount *int,
@@ -872,7 +873,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 			explicit.engine = strings.TrimSpace(reqLenses[i].Engine) != ""
 			explicit.model = strings.TrimSpace(reqLenses[i].Model) != ""
 		}
-		plan, err := e.resolveSingleMember(spec, RoleLens, kind, defaultMaxSteps, explicit)
+		plan, err := e.resolveSingleMember(spec, RoleLens, kind, isReview, defaultMaxSteps, explicit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -905,7 +906,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 		if strings.TrimSpace(aSpec.Title) == "" {
 			aSpec.Title = "Anchor"
 		}
-		plan, err := e.resolveSingleMember(aSpec, RoleAnchor, kind, defaultMaxSteps, anchorExplicit)
+		plan, err := e.resolveSingleMember(aSpec, RoleAnchor, kind, isReview, defaultMaxSteps, anchorExplicit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -999,7 +1000,7 @@ func (s specExplicit) any() bool {
 	return s.engine || s.model
 }
 
-func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind string, defaultMaxSteps int, explicit specExplicit) (resolvedMemberPlan, error) {
+func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind string, isReview bool, defaultMaxSteps int, explicit specExplicit) (resolvedMemberPlan, error) {
 	roleID, rb, hasBinding := e.lookupRoleBinding(spec.Role, roleKind, kind)
 	if strings.TrimSpace(spec.Role) != "" && !hasBinding && strings.TrimSpace(spec.Engine) == "" && strings.TrimSpace(spec.Model) == "" {
 		return resolvedMemberPlan{}, fmt.Errorf("%w: unknown role %q", ErrSwarmInvalidSpec, spec.Role)
@@ -1010,15 +1011,45 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 	profileID := firstNonEmptyStr(spec.BehaviorProfile, rb.BehaviorProfile)
 	effort := firstNonEmptyStr(spec.Effort, rb.DefaultEffort)
 
-	if !explicit.any() && e.settingsProvider != nil {
-		if slot := featureSlotForMember(roleKind, kind); slot != "" {
+	if e.settingsProvider != nil {
+		switch slot := featureSlotForMember(roleKind, isReview); slot {
+		case config.FeatureSlotReview:
+			// A review anchor always honors the user's review feature slot, taking
+			// precedence over preset anchor defaults and caller-supplied
+			// engine/model/effort so the configured review model always adjudicates.
 			settings := e.settingsProvider()
 			bundle := e.featureBundle()
-			if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, slot); ok && overridden {
+			if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview); ok && overridden {
 				engineID = eff.Engine
 				modelID = eff.Model
 				profileID = eff.BehaviorProfile
-				effort = resolveSlotEffort(bundle, slot, effort, eff, settings)
+				effort = resolveSlotEffort(bundle, config.FeatureSlotReview, effort, eff, settings)
+			}
+		case config.FeatureSlotSwarmLens:
+			settings := e.settingsProvider()
+			bundle := e.featureBundle()
+			applied := false
+			if !explicit.any() {
+				if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotSwarmLens); ok && overridden {
+					engineID = eff.Engine
+					modelID = eff.Model
+					profileID = eff.BehaviorProfile
+					effort = resolveSlotEffort(bundle, config.FeatureSlotSwarmLens, effort, eff, settings)
+					applied = true
+				}
+			}
+			if !applied && isReview {
+				// Review lenses that resolve to the baseline reviewer binding (role
+				// defaults or the baseline reviewer model itself) follow the review
+				// feature slot; distinct lens models stay untouched.
+				if eff, baseline, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview); ok && overridden {
+					if baseline.Model != "" && modelID == baseline.Model && (baseline.Engine == "" || engineID == baseline.Engine) {
+						engineID = eff.Engine
+						modelID = eff.Model
+						profileID = eff.BehaviorProfile
+						effort = resolveSlotEffort(bundle, config.FeatureSlotReview, effort, eff, settings)
+					}
+				}
 			}
 		}
 	}
@@ -1182,11 +1213,12 @@ func (e *SwarmEngine) featureBundle() *config.Bundle {
 }
 
 // featureSlotForMember maps a swarm member to the feature slot that may override it.
-// Only review anchors and swarm lenses are user-configurable.
-func featureSlotForMember(roleKind, kind string) string {
+// Only review anchors (on any review swarm, whatever the preset or kind) and swarm
+// lenses are user-configurable.
+func featureSlotForMember(roleKind string, isReview bool) string {
 	switch roleKind {
 	case RoleAnchor:
-		if kind == "review" {
+		if isReview {
 			return config.FeatureSlotReview
 		}
 	case RoleLens:
@@ -1205,6 +1237,11 @@ func resolveSlotEffort(bundle *config.Bundle, slot, presetEffort string, eff con
 		}
 	}
 	cat, hasCat := bundle.FindModelCatalogEntry(eff.Engine, eff.Model)
+	if config.FeatureSlotAllowsReadOnly(slot) {
+		if reviewCat, ok := bundle.FindReviewModelCatalogEntry(eff.Model, eff.Engine); ok {
+			cat, hasCat = reviewCat, true
+		}
+	}
 	if preset := strings.TrimSpace(presetEffort); preset != "" && config.IsValidEffortLevel(preset) {
 		if !hasCat || len(cat.Efforts) == 0 || containsStringValue(cat.Efforts, preset) {
 			return preset
@@ -2452,7 +2489,7 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	if tempSpec.ID == "" {
 		tempSpec.ID = "lens-pending"
 	}
-	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, ar.defaultMaxToolSteps, specExplicit{
+	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, IsReviewSwarm(ar.preset, ar.kind, ar.diffRef, ar.isolationMode, ar.anchorAdjudicates), ar.defaultMaxToolSteps, specExplicit{
 		engine: strings.TrimSpace(spec.Engine) != "",
 		model:  strings.TrimSpace(spec.Model) != "",
 	})
