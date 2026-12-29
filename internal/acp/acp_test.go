@@ -14836,3 +14836,73 @@ func TestCarbonR2ACPFixes(t *testing.T) {
 		ms.mu.Unlock()
 	})
 }
+
+// staticPrefixInbandStubDriver simulates an ACP stdio engine (for example agy-acp) that never
+// advertises the systemPrompt.append capability, so StaticPrefix must be delivered in-band.
+type staticPrefixInbandStubDriver struct {
+	prefixAndRulesStubDriver
+	confirmed bool
+}
+
+func (d *staticPrefixInbandStubDriver) SystemPromptAppendConfirmed() bool { return d.confirmed }
+
+func TestStaticPrefixInjectedInPromptWhenSystemPromptAppendNotAdvertised(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-static-prefix-inband"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	stub := &staticPrefixInbandStubDriver{confirmed: false}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithDriverFactory("stub_no_sysappend", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return stub, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "eng-inband",
+		EngineSpec: config.EngineSpec{
+			Kind: "stub_no_sysappend",
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		StaticPrefix: "INBAND-STATIC-PREFIX-V1",
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// Turn 1 opens a fresh ACP session on an engine that does not advertise systemPrompt.append,
+	// so the frozen StaticPrefix must be prepended in-band exactly once.
+	t1, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "turn one"})
+	if err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	wantBlock := "<ace-system-instructions>\nINBAND-STATIC-PREFIX-V1\n</ace-system-instructions>"
+	if !strings.HasPrefix(t1.PromptSent, wantBlock) {
+		t.Fatalf("Turn 1 prompt does not start with in-band StaticPrefix block %q:\n%s", wantBlock, t1.PromptSent)
+	}
+	if n := strings.Count(t1.PromptSent, "<ace-system-instructions>"); n != 1 {
+		t.Fatalf("Turn 1 prompt has %d ace-system-instructions blocks, want 1:\n%s", n, t1.PromptSent)
+	}
+
+	// Turn 2 reuses the same ACP session: the in-band prefix must NOT be duplicated.
+	t2, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "turn two"})
+	if err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	if strings.Contains(t2.PromptSent, "<ace-system-instructions>") {
+		t.Fatalf("Turn 2 prompt duplicated in-band StaticPrefix block:\n%s", t2.PromptSent)
+	}
+	if strings.Contains(t2.PromptSent, "INBAND-STATIC-PREFIX-V1") {
+		t.Fatalf("Turn 2 prompt re-sent StaticPrefix:\n%s", t2.PromptSent)
+	}
+}

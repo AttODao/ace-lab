@@ -90,6 +90,14 @@ type UnattendedSetter interface {
 	SetUnattended(bool)
 }
 
+// SystemPromptAppendInspector is an optional interface implemented by EngineDrivers that can
+// report whether the live engine session actually advertised the ACP systemPrompt.append
+// capability. Drivers that do not implement it are treated as "not confirmed", which makes the
+// manager deliver StaticPrefix in-band on the first turn of a fresh session.
+type SystemPromptAppendInspector interface {
+	SystemPromptAppendConfirmed() bool
+}
+
 // DriverLimits carries clock and teardown/watchdog timing bounds for driver instantiation.
 type DriverLimits struct {
 	Clock           config.Clock
@@ -261,6 +269,16 @@ func (d *acpStdioDriver) Close() {
 
 func (d *acpStdioDriver) includeSystemPromptAppend() bool {
 	return d.cfg.EngineSpec.SupportsSystemPromptAppend || d.caps.SystemPromptAppend
+}
+
+// SystemPromptAppendConfirmed reports whether the engine advertised systemPrompt.append during
+// the ACP initialize handshake of this driver (used by the turn loop to fall back to in-band
+// StaticPrefix delivery on engines such as agy-acp that never advertise it).
+func (d *acpStdioDriver) SystemPromptAppendConfirmed() bool {
+	if d == nil {
+		return false
+	}
+	return d.caps.SystemPromptAppend
 }
 
 // systemPromptMetaNamespace returns the engine's resolved ACP dialect metadata namespace.

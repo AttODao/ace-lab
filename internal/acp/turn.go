@@ -546,6 +546,14 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 		}
 		fullPrompt := buildPrompt(replayPrefix, retrySteers)
+		// Guarantee StaticPrefix delivery on engines that never advertise systemPrompt.append
+		// (for example agy-acp): inject the frozen prefix in-band once per fresh ACP session.
+		// Later turns of the same session skip this so the prefix is never duplicated.
+		if staticPrefix := strings.TrimSpace(cfg.StaticPrefix); startedFresh && staticPrefix != "" {
+			if insp, ok := drv.(SystemPromptAppendInspector); ok && !insp.SystemPromptAppendConfirmed() {
+				fullPrompt = "<ace-system-instructions>\n" + cfg.StaticPrefix + "\n</ace-system-instructions>\n\n" + fullPrompt
+			}
+		}
 		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
 		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
 		blocks = append(blocks, req.Images...)
