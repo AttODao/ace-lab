@@ -194,20 +194,21 @@ func BuildKnowledgeStaticPrefix(basePrefix string, loaded LoadedKnowledge, inter
 
 func loadOwnerProfile(knowledgeDir, configDir string, loadOpts ...LoadOptions) (string, error) {
 	if strings.TrimSpace(knowledgeDir) != "" {
-		raw, err := readOptionalFile(filepath.Join(knowledgeDir, "OWNER_PROFILE.md"))
-		if err != nil {
+		ownerPath := filepath.Join(knowledgeDir, "OWNER_PROFILE.md")
+		data, err := readRegularNoSymlinkFile(ownerPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("knowledge: read owner profile: %w", err)
 		}
-		if s := strings.TrimSpace(raw); s != "" {
+		if s := strings.TrimSpace(string(data)); s != "" {
 			return s, nil
 		}
 	}
 	if pluginOwner := pluginOwnerProfileFile(loadOpts); pluginOwner != "" {
-		raw, err := readOptionalFile(pluginOwner)
-		if err != nil {
+		data, err := readRegularNoSymlinkFile(pluginOwner)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
 		}
-		if s := strings.TrimSpace(raw); s != "" {
+		if s := strings.TrimSpace(string(data)); s != "" {
 			return s, nil
 		}
 	}
@@ -289,6 +290,22 @@ func readOptionalFile(path string) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// readRegularNoSymlinkFile rejects symlinks and non-regular files (such as FIFOs or directories)
+// via os.Lstat before reading path, preserving os.ErrNotExist when path does not exist.
+func readRegularNoSymlinkFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("knowledge: %s must be a regular file (got mode %s)", path, info.Mode())
+	}
+	return os.ReadFile(path)
 }
 
 func stripFactMetadata(raw string) string {
@@ -428,7 +445,7 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 	var knowEmptyOwner *string
 	if knowDir != "" {
 		ownerPath := filepath.Join(knowDir, "OWNER_PROFILE.md")
-		data, err := os.ReadFile(ownerPath)
+		data, err := readRegularNoSymlinkFile(ownerPath)
 		if err == nil {
 			raw := string(data)
 			if strings.TrimSpace(raw) != "" {
@@ -445,7 +462,7 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 		}
 	}
 	if !ownerLoaded && pluginOwner != "" {
-		data, err := os.ReadFile(pluginOwner)
+		data, err := readRegularNoSymlinkFile(pluginOwner)
 		if err == nil {
 			raw := string(data)
 			if strings.TrimSpace(raw) != "" {
@@ -570,7 +587,11 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 			if !info.IsDir() {
 				return Inventory{}, fmt.Errorf("knowledge: %s is not a directory", knowDir)
 			}
-			rep, lerr := LintKnowledgeDir(knowDir, opts)
+			lintOpts := opts
+			if pluginOwner != "" {
+				lintOpts.OwnerProfileFile = pluginOwner
+			}
+			rep, lerr := LintKnowledgeDir(knowDir, lintOpts)
 			if lerr != nil {
 				return Inventory{}, lerr
 			}
@@ -674,19 +695,25 @@ func validateStagedKnowledgeMutation(
 		}
 	}()
 
+	lintOpts := opts
+	if p := pluginOwnerProfileFile(loadOpts); p != "" {
+		lintOpts.OwnerProfileFile = p
+	}
+	pluginOwner := strings.TrimSpace(lintOpts.OwnerProfileFile)
+
 	if knowExists {
 		if err := copyDirForStaging(absKnow, stageDir); err != nil {
 			return err
 		}
 	}
-	if err := copyConfigFallbacksForStaging(stageDir, absKnow, configDir, loadOpts...); err != nil {
-		return err
-	}
 	if err := mutate(stageDir); err != nil {
 		return err
 	}
+	if err := copyConfigFallbacksForStaging(stageDir, absKnow, configDir, pluginOwner); err != nil {
+		return err
+	}
 
-	rep, err := LintKnowledgeDir(stageDir, opts)
+	rep, err := LintKnowledgeDir(stageDir, lintOpts)
 	if err != nil {
 		return err
 	}
@@ -747,35 +774,40 @@ func copyDirForStaging(srcDir, dstDir string) error {
 	})
 }
 
-func copyConfigFallbacksForStaging(stageDir, absKnow, configDir string, loadOpts ...LoadOptions) error {
+func copyConfigFallbacksForStaging(stageDir, absKnow, configDir, pluginOwner string) error {
 	cfgDir := strings.TrimSpace(configDir)
-	pluginOwner := pluginOwnerProfileFile(loadOpts)
+	pluginOwner = strings.TrimSpace(pluginOwner)
 
 	stageOwner := filepath.Join(stageDir, "OWNER_PROFILE.md")
 	needOwnerFallback := false
-	if existingOwner, err := os.ReadFile(stageOwner); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
+	if linfo, lerr := os.Lstat(stageOwner); lerr != nil {
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: lstat staged owner profile: %w", lerr)
+		}
+		needOwnerFallback = true
+	} else if linfo.Mode()&os.ModeSymlink == 0 && linfo.Mode().IsRegular() {
+		existingOwner, err := os.ReadFile(stageOwner)
+		if err != nil {
 			return fmt.Errorf("knowledge: read staged owner profile: %w", err)
 		}
-		needOwnerFallback = true
-	} else if strings.TrimSpace(string(existingOwner)) == "" {
-		needOwnerFallback = true
+		if strings.TrimSpace(string(existingOwner)) == "" {
+			needOwnerFallback = true
+		}
 	}
 	if needOwnerFallback {
-		// Precedence: plugin OwnerProfileFile -> <configDir>/OWNER_PROFILE.md.
-		copied := false
+		// Precedence: plugin OwnerProfileFile (linted in-place via LinterOptions.OwnerProfileFile
+		// so relative links resolve against its own directory) -> <configDir>/OWNER_PROFILE.md.
+		pluginOwnerActive := false
 		if pluginOwner != "" {
-			data, err := os.ReadFile(pluginOwner)
-			if err == nil && strings.TrimSpace(string(data)) != "" {
-				if werr := writeStageFile(stageOwner, string(data)); werr != nil {
-					return werr
-				}
-				copied = true
-			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			data, err := readRegularNoSymlinkFile(pluginOwner)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
 			}
+			if err == nil && strings.TrimSpace(string(data)) != "" {
+				pluginOwnerActive = true
+			}
 		}
-		if !copied && cfgDir != "" && !sameDir(absKnow, cfgDir) {
+		if !pluginOwnerActive && cfgDir != "" && !sameDir(absKnow, cfgDir) {
 			cfgOwner := filepath.Join(cfgDir, "OWNER_PROFILE.md")
 			data, err := os.ReadFile(cfgOwner)
 			if err == nil && strings.TrimSpace(string(data)) != "" {
