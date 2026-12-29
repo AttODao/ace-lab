@@ -2623,3 +2623,215 @@ func TestRound2EnvInjectionExpansionAndWrapperHardening(t *testing.T) {
 		}
 	})
 }
+
+// TestProtectedCredentialsAncestorAndGlobHardening covers the credential/ancestor/glob hardening
+// of PolicyBroker: direct reads of <dataDir>/credentials and WithProtectedPaths credential files,
+// recursive reads of the <dataDir> ancestor, unquoted glob words that could expand into those
+// paths (even when shell file mutation is not blocked), and the positive controls proving that
+// sibling worktrees and shared OS/mount roots are never falsely denied.
+func TestProtectedCredentialsAncestorAndGlobHardening(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+
+	credsDir := filepath.Join(dataDir, "credentials")
+	if err := os.MkdirAll(credsDir, 0o700); err != nil {
+		t.Fatalf("mkdir credentials: %v", err)
+	}
+	credKey := filepath.Join(credsDir, "eng.key")
+	if err := os.WriteFile(credKey, []byte("KEYMATERIAL\n"), 0o600); err != nil {
+		t.Fatalf("write eng.key: %v", err)
+	}
+
+	// Credential files registered through WithProtectedPaths, mirroring AuthTokenFile/APIKeyFile.
+	secretsDir := filepath.Join(t.TempDir(), "ace-secrets")
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		t.Fatalf("mkdir secretsDir: %v", err)
+	}
+	authTokenFile := filepath.Join(secretsDir, "auth_token")
+	apiKeyFile := filepath.Join(secretsDir, "engine_api_key")
+	for _, p := range []string{authTokenFile, apiKeyFile} {
+		if err := os.WriteFile(p, []byte("TOPSECRET\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	// Sibling directory under the same dataDir: not an ancestor of credentials/db, so it stays allowed.
+	wtSibling := filepath.Join(dataDir, "worktrees", "w1")
+	if err := os.MkdirAll(wtSibling, 0o700); err != nil {
+		t.Fatalf("mkdir sibling worktree: %v", err)
+	}
+	siblingNote := filepath.Join(wtSibling, "notes.txt")
+	if err := os.WriteFile(siblingNote, []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:   dataDir,
+			Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir(cfgDir),
+		policy.WithHomeDir(homeDir),
+		policy.WithProtectedPaths(secretsDir, authTokenFile, apiKeyFile),
+	)
+	projID := "demo"
+	baseCtx := policy.SessionContext{
+		SessionID:        "s-cred-hardening",
+		PrimaryProjectID: &projID,
+		WorktreePath:     wtSibling,
+		Mode:             "act",
+		EditStrategyMode: "fuzzy_4stage",
+	}
+	freeCtx := baseCtx
+	freeCtx.BlockShellFileMutation = false
+	mutCtx := baseCtx
+	mutCtx.BlockShellFileMutation = true
+	shellContexts := []struct {
+		name string
+		sctx policy.SessionContext
+	}{{"free", freeCtx}, {"mut", mutCtx}}
+
+	t.Run("direct_read_of_credentials_and_protected_files_denied", func(t *testing.T) {
+		for _, p := range []string{credKey, credsDir, authTokenFile, apiKeyFile, secretsDir} {
+			if err := broker.CheckPathAccess(baseCtx, p, policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckPathAccess(read %q) = %v, want ErrPolicyDenied", p, err)
+			}
+		}
+	})
+
+	t.Run("direct_shell_access_denied", func(t *testing.T) {
+		for _, cmd := range []string{
+			"cat " + credKey,
+			"ls -la " + credsDir,
+			"grep -rn KEYMATERIAL " + credKey,
+			"cat " + filepath.Join(dataDir, "db") + "/../credentials/eng.key",
+			"cat " + authTokenFile,
+			"cat " + apiKeyFile,
+			"ls " + secretsDir,
+		} {
+			for _, c := range shellContexts {
+				if err := broker.CheckShellCommand(c.sctx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+				}
+			}
+		}
+	})
+
+	t.Run("recursive_dataDir_ancestor_denied", func(t *testing.T) {
+		for _, cmd := range []string{
+			"grep -rn . " + dataDir,
+			"ls -la " + dataDir,
+			"rg KEYMATERIAL " + dataDir,
+		} {
+			err := broker.CheckShellCommand(freeCtx, cmd)
+			if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "ancestor of a protected credential/db path") {
+				t.Fatalf("CheckShellCommand(%q) = %v, want ancestor ErrPolicyDenied", cmd, err)
+			}
+		}
+		// Positive control: a non-ancestor subdirectory of dataDir is not caught by the ancestor rule.
+		for _, cmd := range []string{"ls -la " + filepath.Join(dataDir, "worktrees"), "ls -la " + filepath.Join(dataDir, "db", "..", "worktrees")} {
+			if err := broker.CheckShellCommand(freeCtx, cmd); err != nil {
+				t.Fatalf("non-ancestor dataDir subdir command %q denied: %v", cmd, err)
+			}
+		}
+	})
+
+	t.Run("unquoted_glob_bypass_denied_even_without_mutation_block", func(t *testing.T) {
+		// The whole word does not exist on disk, so only the static prefix before the first
+		// wildcard segment can reveal that the expansion would land on <dataDir> or credentials/.
+		ancestorGlobs := []string{
+			"cat " + filepath.Join(dataDir, "cred*", "*.key"),
+			"cat " + filepath.Join(dataDir, "*") + "/eng.key",
+			"cat " + filepath.Join(dataDir, "?redentials") + "/eng.key",
+		}
+		directGlobs := []string{
+			"cat " + filepath.Join(credsDir, "*.key"),
+			"cat " + filepath.Join(credsDir, "[e]ng.key"),
+		}
+		for _, c := range shellContexts {
+			for _, cmd := range ancestorGlobs {
+				err := broker.CheckShellCommand(c.sctx, cmd)
+				if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "ancestor of a protected credential/db path") {
+					t.Fatalf("CheckShellCommand(%s, %q) = %v, want glob ancestor ErrPolicyDenied", c.name, cmd, err)
+				}
+			}
+			for _, cmd := range directGlobs {
+				if err := broker.CheckShellCommand(c.sctx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+				}
+			}
+		}
+		// Positive controls: globs whose static prefix is a sibling directory stay allowed.
+		for _, cmd := range []string{
+			"ls " + filepath.Join(dataDir, "worktrees") + "/*",
+			"ls " + filepath.Join(wtSibling, "*.txt"),
+		} {
+			if err := broker.CheckShellCommand(freeCtx, cmd); err != nil {
+				t.Fatalf("sibling glob command %q denied: %v", cmd, err)
+			}
+		}
+	})
+
+	t.Run("sibling_worktree_allowed", func(t *testing.T) {
+		for _, p := range []string{siblingNote, wtSibling} {
+			if err := broker.CheckPathAccess(baseCtx, p, policy.AccessRead); err != nil {
+				t.Fatalf("CheckPathAccess(read sibling %q) denied: %v", p, err)
+			}
+		}
+		for _, cmd := range []string{
+			"ls -la " + wtSibling,
+			"cat " + siblingNote,
+			"grep -rn ok " + wtSibling,
+		} {
+			for _, c := range shellContexts {
+				if err := broker.CheckShellCommand(c.sctx, cmd); err != nil {
+					t.Fatalf("CheckShellCommand(%s, sibling %q) denied: %v", c.name, cmd, err)
+				}
+			}
+		}
+	})
+
+	t.Run("shared_os_and_mount_roots_not_falsely_denied", func(t *testing.T) {
+		for _, cmd := range []string{"ls /tmp", "ls -la /nix/store", "ls $HOME"} {
+			if err := broker.CheckShellCommand(freeCtx, cmd); err != nil {
+				t.Fatalf("shared root command %q falsely denied: %v", cmd, err)
+			}
+		}
+		// Reading inside a worktree rooted under /tmp (t.TempDir() default) must still succeed.
+		tmpRoot := filepath.Clean(os.TempDir()) + string(filepath.Separator)
+		if !strings.HasPrefix(filepath.Clean(siblingNote), tmpRoot) {
+			t.Skipf("temp dir %q is not under %q; skipping /tmp-rooted read assertion", siblingNote, tmpRoot)
+		}
+		if err := broker.CheckPathAccess(baseCtx, siblingNote, policy.AccessRead); err != nil {
+			t.Fatalf("/tmp-rooted worktree read denied: %v", err)
+		}
+	})
+
+	t.Run("home_root_exempt_but_dataDir_ancestor_still_denied", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		homeDataDir := filepath.Join(fakeHome, "xdg-data")
+		if err := os.MkdirAll(filepath.Join(homeDataDir, "credentials"), 0o700); err != nil {
+			t.Fatalf("mkdir homeDataDir/credentials: %v", err)
+		}
+		homeBroker := policy.NewBroker(
+			&config.DaemonConfig{
+				DataDir:   homeDataDir,
+				Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+			},
+			policy.WithConfigDir(cfgDir),
+			policy.WithHomeDir(fakeHome),
+		)
+		homeCtx := baseCtx
+		homeCtx.SessionID = "s-cred-hardening-home"
+		// The broker home dir is an ancestor of <dataDir>/credentials but is a shared root: never denied.
+		for _, cmd := range []string{"ls $HOME", "ls ~", "ls -la " + fakeHome} {
+			if err := homeBroker.CheckShellCommand(homeCtx, cmd); err != nil {
+				t.Fatalf("home root command %q falsely denied: %v", cmd, err)
+			}
+		}
+		// One level down the ancestor rule must still fire.
+		err := homeBroker.CheckShellCommand(homeCtx, "grep -rn . "+homeDataDir)
+		if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "ancestor of a protected credential/db path") {
+			t.Fatalf("grep over %q = %v, want ancestor ErrPolicyDenied", homeDataDir, err)
+		}
+	})
+}
