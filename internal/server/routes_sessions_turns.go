@@ -1710,7 +1710,7 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 	if row.PrimaryProjectID != nil {
 		primaryProjectID = strings.TrimSpace(*row.PrimaryProjectID)
 	}
-	loaded, err := knowledge.LoadSessionKnowledgeForProject(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath, primaryProjectID)
+	loaded, err := knowledge.LoadSessionKnowledgeForProject(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath, primaryProjectID, s.knowledgeLoadOptions())
 	if err != nil {
 		s.reportErr(err)
 		loaded = knowledge.LoadedKnowledge{}

@@ -229,7 +229,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	if xerr != nil {
 		aceBin = "ace-lab"
 	}
-	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, bf.configDir, workDir)
+	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, bf.configDir, workDir, knowledge.LoadOptions{OwnerProfileFile: bundle.Daemon.OwnerProfileFile})
 	if lerr != nil {
 		return fmt.Errorf("ctl acp-run: load session knowledge: %w", lerr)
 	}

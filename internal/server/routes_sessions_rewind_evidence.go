@@ -392,7 +392,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 				archPolicy.SessionID = archSID
 				archPolicy.EditStrategyMode = "read_only"
 				aceBin := s.resolveACEBinary()
-				loaded, lerr := knowledge.LoadSessionKnowledge(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath)
+				loaded, lerr := knowledge.LoadSessionKnowledge(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath, s.knowledgeLoadOptions())
 				if lerr != nil {
 					s.reportErr(lerr)
 					loaded = knowledge.LoadedKnowledge{}
