@@ -3567,3 +3567,150 @@ func TestMCPMacroStrictReadOnlyAndSwarmFiltering(t *testing.T) {
 		t.Fatalf("act mut_exec got isErr=%v calls=%d text=%q", r.IsError, execStub.calls.Load(), r.Content[0].Text)
 	}
 }
+
+func TestMCPSwarmMaxToolStepsAndPostCap(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+
+	prof := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeReadOnly},
+	}
+	wt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt, "note.txt"), []byte("swarm worker note\n"), 0o600); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+	proj := "swarm-budget-proj"
+	reg := func(sid string, mutate func(*mcp.SessionState)) *mcp.SessionState {
+		t.Helper()
+		st := &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:              sid,
+				PrimaryProjectID:       &proj,
+				WorktreePath:           wt,
+				Mode:                   "act",
+				EditStrategyMode:       edit.ModeReadOnly,
+				BlockShellFileMutation: true,
+			},
+			Profile:            prof,
+			TurnSeq:            1,
+			IsSwarmWorker:      true,
+			SwarmIsolationMode: "shared_board",
+		}
+		if mutate != nil {
+			mutate(st)
+		}
+		if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+		return st
+	}
+
+	budgetSID := "sw-budget"
+	budget := reg(budgetSID, func(st *mcp.SessionState) {
+		st.EnforceMaxToolSteps = true
+		st.MaxToolSteps = 5
+	})
+	readArgs := map[string]any{"path": "note.txt"}
+	postArgs := map[string]any{"entry_kind": "note", "title": "progress"}
+
+	// 1a. Steps 1..3 succeed without a warning; step 4 (80% threshold) succeeds with the wrap-up
+	// warning; step 5 succeeds silently; step 6 is denied fail-closed.
+	for i := 1; i <= 3; i++ {
+		res := callMCPTool(t, srv, budgetSID, "ace_read", readArgs)
+		if res.IsError || res.Content[0].Text != "swarm worker note\n" {
+			t.Fatalf("step %d ace_read: isErr=%v text=%q", i, res.IsError, res.Content[0].Text)
+		}
+	}
+
+	// 1b. ace_swarm_board is exempt from MaxToolSteps and must not consume budget mid-turn.
+	if res := callMCPTool(t, srv, budgetSID, "ace_swarm_board", map[string]any{}); res.IsError {
+		t.Fatalf("mid-turn ace_swarm_board failed: %+v", res)
+	}
+	if budget.ToolStepsUsed != 3 {
+		t.Fatalf("mid-turn ace_swarm_board consumed step budget: ToolStepsUsed=%d, want 3", budget.ToolStepsUsed)
+	}
+
+	wantWarn := "[tool-step budget: 4/5 used; 1 read step remaining before wrap-up]"
+	step4 := callMCPTool(t, srv, budgetSID, "ace_read", readArgs)
+	if step4.IsError || !strings.HasPrefix(step4.Content[0].Text, "swarm worker note\n") || !strings.Contains(step4.Content[0].Text, wantWarn) {
+		t.Fatalf("step 4 ace_read: isErr=%v text=%q, want success carrying %q", step4.IsError, step4.Content[0].Text, wantWarn)
+	}
+	step5 := callMCPTool(t, srv, budgetSID, "ace_read", readArgs)
+	if step5.IsError || step5.Content[0].Text != "swarm worker note\n" {
+		t.Fatalf("step 5 ace_read: isErr=%v text=%q, want clean success at the cap", step5.IsError, step5.Content[0].Text)
+	}
+	step6 := callMCPTool(t, srv, budgetSID, "ace_read", readArgs)
+	if !step6.IsError || !strings.Contains(step6.Content[0].Text, "tool step budget exhausted (5/5 steps used this turn)") ||
+		!strings.Contains(step6.Content[0].Text, "concise final summary immediately") {
+		t.Fatalf("step 6 ace_read: isErr=%v text=%q, want fail-closed wrap-up denial", step6.IsError, step6.Content[0].Text)
+	}
+	if budget.ToolStepsUsed != 5 {
+		t.Fatalf("denied step changed ToolStepsUsed=%d, want 5", budget.ToolStepsUsed)
+	}
+
+	// 1c. ace_swarm_board still succeeds after the step cap without touching ToolStepsUsed.
+	if res := callMCPTool(t, srv, budgetSID, "ace_swarm_board", map[string]any{}); res.IsError {
+		t.Fatalf("post-cap ace_swarm_board failed: %+v", res)
+	}
+	if budget.ToolStepsUsed != 5 {
+		t.Fatalf("post-cap ace_swarm_board changed ToolStepsUsed=%d, want 5", budget.ToolStepsUsed)
+	}
+
+	// 1d. ace_swarm_post stays available after the step cap up to 32 posts per turn.
+	for i := 1; i <= 32; i++ {
+		if res := callMCPTool(t, srv, budgetSID, "ace_swarm_post", postArgs); res.IsError {
+			t.Fatalf("post %d ace_swarm_post failed: %+v", i, res)
+		}
+	}
+	if budget.ToolStepsUsed != 5 || budget.SwarmPostCount != 32 {
+		t.Fatalf("posts mutated counters: ToolStepsUsed=%d SwarmPostCount=%d, want 5/32", budget.ToolStepsUsed, budget.SwarmPostCount)
+	}
+	post33 := callMCPTool(t, srv, budgetSID, "ace_swarm_post", postArgs)
+	if !post33.IsError || !strings.Contains(post33.Content[0].Text, "runaway post cap reached (32 posts this turn)") ||
+		!strings.Contains(post33.Content[0].Text, "concise final summary immediately") {
+		t.Fatalf("33rd ace_swarm_post: isErr=%v text=%q, want fail-closed runaway cap denial", post33.IsError, post33.Content[0].Text)
+	}
+
+	// 2. AdvanceTurn resets per-turn step and post counters, and SetSessionToolStepLimit tightens the cap.
+	if !srv.AdvanceTurn(budgetSID, 2) {
+		t.Fatal("AdvanceTurn(sw-budget, 2) returned false")
+	}
+	if budget.TurnSeq != 2 || budget.ToolStepsUsed != 0 || budget.SwarmPostCount != 0 {
+		t.Fatalf("AdvanceTurn did not reset per-turn state: TurnSeq=%d ToolStepsUsed=%d SwarmPostCount=%d, want 2/0/0",
+			budget.TurnSeq, budget.ToolStepsUsed, budget.SwarmPostCount)
+	}
+	if res := callMCPTool(t, srv, budgetSID, "ace_swarm_post", postArgs); res.IsError || budget.SwarmPostCount != 1 {
+		t.Fatalf("turn 2 ace_swarm_post after cap reset: isErr=%v SwarmPostCount=%d res=%+v", res.IsError, budget.SwarmPostCount, res)
+	}
+	if !srv.SetSessionToolStepLimit(budgetSID, 2) {
+		t.Fatal("SetSessionToolStepLimit(sw-budget, 2) returned false")
+	}
+	for i := 1; i <= 2; i++ {
+		res := callMCPTool(t, srv, budgetSID, "ace_read", readArgs)
+		if res.IsError || !strings.HasPrefix(res.Content[0].Text, "swarm worker note\n") {
+			t.Fatalf("turn 2 step %d ace_read: isErr=%v text=%q, want success under the 2-step limit", i, res.IsError, res.Content[0].Text)
+		}
+	}
+	turn2Step3 := callMCPTool(t, srv, budgetSID, "ace_read", readArgs)
+	if !turn2Step3.IsError || !strings.Contains(turn2Step3.Content[0].Text, "tool step budget exhausted (2/2 steps used this turn)") {
+		t.Fatalf("turn 2 step 3 ace_read: isErr=%v text=%q, want fail-closed 2-step denial", turn2Step3.IsError, turn2Step3.Content[0].Text)
+	}
+
+	// 3. Sessions without EnforceMaxToolSteps (e.g. openai_http workers) never hit an MCP step limit.
+	uncappedSID := "sw-openai-uncapped"
+	uncapped := reg(uncappedSID, func(st *mcp.SessionState) {
+		st.EnforceMaxToolSteps = false
+		st.MaxToolSteps = 5
+	})
+	for i := 1; i <= 8; i++ {
+		res := callMCPTool(t, srv, uncappedSID, "ace_read", readArgs)
+		if res.IsError || res.Content[0].Text != "swarm worker note\n" {
+			t.Fatalf("uncapped step %d ace_read: isErr=%v text=%q, want unlimited success", i, res.IsError, res.Content[0].Text)
+		}
+	}
+	if uncapped.ToolStepsUsed != 0 {
+		t.Fatalf("uncapped session counted tool steps: ToolStepsUsed=%d, want 0", uncapped.ToolStepsUsed)
+	}
+}
