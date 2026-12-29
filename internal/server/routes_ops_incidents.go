@@ -251,6 +251,7 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 		"reversible_facts":    facts,
 		"knowledge_proposals": proposals,
 		"scheduled_jobs":      jobs,
+		"quota_buckets":       s.quotaBucketsTelemetry(ctx),
 		"engine_inspector": map[string]any{
 			"engines":             s.bundle.Engines.Engines,
 			"routing":             s.bundle.Routing,
@@ -674,6 +675,22 @@ func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
 	return prunedTotal, nil
 }
 
+func resolveGoBuildCacheDir() string {
+	if v := strings.TrimSpace(os.Getenv("GOCACHE")); v != "" {
+		if strings.EqualFold(v, "off") {
+			return ""
+		}
+		return filepath.Clean(v)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+		return filepath.Join(filepath.Clean(xdg), "go-build")
+	}
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		return filepath.Join(filepath.Clean(home), ".cache", "go-build")
+	}
+	return ""
+}
+
 func (s *Server) handleOpsGC(w http.ResponseWriter, r *http.Request) {
 	var body struct{}
 	if !decodeStrictJSON(w, r, &body, true) {
@@ -694,10 +711,22 @@ func (s *Server) handleOpsGC(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
 		return
 	}
+	var gocachePrunedFiles int
+	var gocachePrunedBytes int64
+	if cacheDir := resolveGoBuildCacheDir(); cacheDir != "" {
+		prunedFiles, prunedBytes, perr := procutil.PruneGoBuildCache(cacheDir, 7*24*time.Hour, s.clock.Now())
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			s.reportErr(fmt.Errorf("server: prune go build cache: %w", perr))
+		}
+		gocachePrunedFiles = prunedFiles
+		gocachePrunedBytes = prunedBytes
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"blobs_deleted":      blobsDeleted,
-		"checkpoints_pruned": checkpointsPruned,
-		"fts_rebuilt":        true,
+		"blobs_deleted":        blobsDeleted,
+		"checkpoints_pruned":   checkpointsPruned,
+		"fts_rebuilt":          true,
+		"gocache_pruned_files": gocachePrunedFiles,
+		"gocache_pruned_bytes": gocachePrunedBytes,
 	})
 }
 

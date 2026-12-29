@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -143,6 +144,8 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 		nodeSQL = `
 			SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
 			       n.lock_class, COALESCE(m.backend, ''), n.resource_lock, n.title, n.prompt_spec,
+			       COALESCE(n.engine_id, ''), COALESCE(n.model_id, ''), COALESCE(n.effort, ''),
+			       COALESCE(n.fallback_engine_id, ''), COALESCE(n.fallback_model_id, ''), COALESCE(n.fallback_effort, ''),
 			       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
 			       n.completed_order, n.error_summary, n.updated_at,
 			       m.started_at, m.finished_at, m.exit_code, COALESCE(m.git_branch, '')
@@ -157,6 +160,8 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 		nodeSQL = `
 			SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
 			       n.lock_class, '', n.resource_lock, n.title, n.prompt_spec,
+			       COALESCE(n.engine_id, ''), COALESCE(n.model_id, ''), COALESCE(n.effort, ''),
+			       COALESCE(n.fallback_engine_id, ''), COALESCE(n.fallback_model_id, ''), COALESCE(n.fallback_effort, ''),
 			       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
 			       n.completed_order, n.error_summary, n.updated_at,
 			       NULL, NULL, NULL, ''
@@ -178,6 +183,8 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 		if serr := nrows.Scan(
 			&fn.ID, &fn.RunID, &fn.WaveIndex, &fn.Kind, &projID, &repoPath, &wtPath,
 			&fn.LockClass, &fn.Backend, &resLock, &fn.Title, &fn.PromptSpec,
+			&fn.Engine, &fn.Model, &fn.Effort,
+			&fn.FallbackEngine, &fn.FallbackModel, &fn.FallbackEffort,
 			&workerSID, &fn.Status, &fn.ResolutionState, &fn.ConsecutiveGateFailures,
 			&compOrder, &errSum, &fn.UpdatedAt,
 			&startedAt, &finishedAt, &exitCode, &fn.GitBranch,
@@ -305,6 +312,12 @@ type flowNodeJSON struct {
 	ResourceLock            string            `json:"resource_lock,omitempty"`
 	Title                   string            `json:"title"`
 	PromptSpec              string            `json:"prompt_spec"`
+	Engine                  string            `json:"engine,omitempty"`
+	Model                   string            `json:"model,omitempty"`
+	Effort                  string            `json:"effort,omitempty"`
+	FallbackEngine          string            `json:"fallback_engine,omitempty"`
+	FallbackModel           string            `json:"fallback_model,omitempty"`
+	FallbackEffort          string            `json:"fallback_effort,omitempty"`
 	WorkerSessionID         *string           `json:"worker_session_id,omitempty"`
 	Status                  string            `json:"status"`
 	ResolutionState         string            `json:"resolution_state"`
@@ -435,6 +448,12 @@ func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
 		ResourceLock:            n.ResourceLock,
 		Title:                   n.Title,
 		PromptSpec:              procutil.ScrubSecrets(n.PromptSpec),
+		Engine:                  n.EngineID,
+		Model:                   n.ModelID,
+		Effort:                  n.Effort,
+		FallbackEngine:          n.FallbackEngineID,
+		FallbackModel:           n.FallbackModelID,
+		FallbackEffort:          n.FallbackEffort,
 		WorkerSessionID:         n.WorkerSessionID,
 		Status:                  n.Status,
 		ResolutionState:         n.ResolutionState,
@@ -572,23 +591,146 @@ func (s *Server) lookupProjectRootPath(pid string, projMap map[string]projectVie
 }
 
 type flowNodeReqSpec struct {
-	ID           string            `json:"id"`
-	Kind         string            `json:"kind"`
-	ProjectID    string            `json:"project_id"`
-	RepoPath     string            `json:"repo_path"`
-	LockClass    string            `json:"lock_class"`
-	Backend      string            `json:"backend"`
-	Title        string            `json:"title"`
-	PromptSpec   string            `json:"prompt_spec"`
-	Argv         []string          `json:"argv"`
-	Env          map[string]string `json:"env"`
-	ResourceLock string            `json:"resource_lock"`
-	DependsOn    []string          `json:"depends_on"`
+	ID             string            `json:"id"`
+	Kind           string            `json:"kind"`
+	ProjectID      string            `json:"project_id"`
+	RepoPath       string            `json:"repo_path"`
+	LockClass      string            `json:"lock_class"`
+	Backend        string            `json:"backend"`
+	Title          string            `json:"title"`
+	PromptSpec     string            `json:"prompt_spec"`
+	Argv           []string          `json:"argv"`
+	Env            map[string]string `json:"env"`
+	ResourceLock   string            `json:"resource_lock"`
+	DependsOn      []string          `json:"depends_on"`
+	Engine         string            `json:"engine"`
+	Model          string            `json:"model"`
+	Effort         string            `json:"effort"`
+	FallbackEngine string            `json:"fallback_engine"`
+	FallbackModel  string            `json:"fallback_model"`
+	FallbackEffort string            `json:"fallback_effort"`
 }
 
 type flowEdgeReqSpec struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+}
+
+func (s *Server) resolvesToReadOnlyProfile(engineID, modelID string) (string, bool) {
+	if engineID == "" && modelID == "" {
+		return "", false
+	}
+	resolvedModel := modelID
+	if resolvedModel == "" && engineID != "" {
+		if eff, _, _, _, ok := s.EffectiveFeatureBinding(config.FeatureSlotFlowAgent); ok && eff.Engine == engineID {
+			resolvedModel = eff.Model
+		} else if rb, ok := s.findRoleBinding(string(config.RoleImplementer)); ok && rb.Engine == engineID {
+			resolvedModel = rb.Model
+		}
+	}
+	pickRO := func(cur, cand string) string {
+		if cur == "" || (cand != "" && cand < cur) {
+			return cand
+		}
+		return cur
+	}
+	if resolvedModel == "" {
+		effBundle := s.effectiveBundle()
+		matchedAny := false
+		var roProfile string
+		for _, entry := range effBundle.ResolvedModelCatalog() {
+			if entry.Engine != engineID {
+				continue
+			}
+			matchedAny = true
+			prof := s.EffectiveProfile(entry.BehaviorProfile, entry.Engine, entry.Model)
+			if prof.EditStrategy.Mode != "read_only" {
+				return "", false
+			}
+			name := prof.ProfileID
+			if name == "" {
+				name = entry.BehaviorProfile
+			}
+			roProfile = pickRO(roProfile, name)
+		}
+		if matchedAny {
+			return roProfile, roProfile != ""
+		}
+		for _, rb := range s.bundle.Routing.Roles {
+			if rb.Engine != engineID {
+				continue
+			}
+			matchedAny = true
+			prof := s.EffectiveProfile(rb.BehaviorProfile, rb.Engine, rb.Model)
+			if prof.EditStrategy.Mode != "read_only" {
+				return "", false
+			}
+			name := prof.ProfileID
+			if name == "" {
+				name = rb.BehaviorProfile
+			}
+			roProfile = pickRO(roProfile, name)
+		}
+		for _, rb := range s.bundle.Routing.OptionalProfiles {
+			if rb.Engine != engineID {
+				continue
+			}
+			matchedAny = true
+			prof := s.EffectiveProfile(rb.BehaviorProfile, rb.Engine, rb.Model)
+			if prof.EditStrategy.Mode != "read_only" {
+				return "", false
+			}
+			name := prof.ProfileID
+			if name == "" {
+				name = rb.BehaviorProfile
+			}
+			roProfile = pickRO(roProfile, name)
+		}
+		if matchedAny {
+			return roProfile, roProfile != ""
+		}
+		return "", false
+	}
+
+	effProf := s.EffectiveProfile("", engineID, resolvedModel)
+	if effProf.EditStrategy.Mode == "read_only" {
+		return effProf.ProfileID, true
+	}
+	if effProf.ProfileID != "" || effProf.EditStrategy.Mode != "" {
+		return "", false
+	}
+	var roProfile string
+	for _, rb := range s.bundle.Routing.Roles {
+		if rb.Model != resolvedModel || (engineID != "" && rb.Engine != engineID) {
+			continue
+		}
+		if prof, ok := s.EffectiveProfileByID(rb.BehaviorProfile); ok {
+			if prof.EditStrategy.Mode != "read_only" {
+				return "", false
+			}
+			name := prof.ProfileID
+			if name == "" {
+				name = rb.BehaviorProfile
+			}
+			roProfile = pickRO(roProfile, name)
+		}
+	}
+	for _, rb := range s.bundle.Routing.OptionalProfiles {
+		if rb.Model != resolvedModel || (engineID != "" && rb.Engine != engineID) {
+			continue
+		}
+		if prof, ok := s.EffectiveProfileByID(rb.BehaviorProfile); ok {
+			if prof.EditStrategy.Mode != "read_only" {
+				return "", false
+			}
+			name := prof.ProfileID
+			if name == "" {
+				name = rb.BehaviorProfile
+			}
+			roProfile = pickRO(roProfile, name)
+		}
+	}
+	return roProfile, roProfile != ""
 }
 
 func (s *Server) buildValidatedFlowNodeSpecs(w http.ResponseWriter, reqNodes []flowNodeReqSpec, defaultProjectID *string, projMap map[string]projectView) ([]flow.NodeSpec, bool) {
@@ -615,19 +757,85 @@ func (s *Server) buildValidatedFlowNodeSpecs(w http.ResponseWriter, reqNodes []f
 			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_repo_path", fmt.Sprintf("node %q repo_path must match a configured project or managed worktree", n.ID))
 			return nil, false
 		}
+
+		engineID := strings.TrimSpace(n.Engine)
+		modelID := strings.TrimSpace(n.Model)
+		effort := strings.TrimSpace(n.Effort)
+		fallbackEngineID := strings.TrimSpace(n.FallbackEngine)
+		fallbackModelID := strings.TrimSpace(n.FallbackModel)
+		fallbackEffort := strings.TrimSpace(n.FallbackEffort)
+
+		if effort != "" && !config.IsValidEffortLevel(effort) {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q invalid effort %q", n.ID, effort))
+			return nil, false
+		}
+		if fallbackEffort != "" && !config.IsValidEffortLevel(fallbackEffort) {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q invalid fallback_effort %q", n.ID, fallbackEffort))
+			return nil, false
+		}
+		if len(s.bundle.Engines.Engines) > 0 {
+			if engineID != "" {
+				if _, exists := s.bundle.Engines.Engines[engineID]; !exists {
+					writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q references unknown engine %q", n.ID, engineID))
+					return nil, false
+				}
+			}
+			if fallbackEngineID != "" {
+				if _, exists := s.bundle.Engines.Engines[fallbackEngineID]; !exists {
+					writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q references unknown fallback_engine %q", n.ID, fallbackEngineID))
+					return nil, false
+				}
+			}
+		}
+		if modelID != "" {
+			if disallowed, derr := s.isModelDisallowed(modelID); derr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
+				return nil, false
+			} else if disallowed {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q model %q is disallowed by routing policy", n.ID, modelID))
+				return nil, false
+			}
+		}
+		if fallbackModelID != "" {
+			if disallowed, derr := s.isModelDisallowed(fallbackModelID); derr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
+				return nil, false
+			} else if disallowed {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q fallback_model %q is disallowed by routing policy", n.ID, fallbackModelID))
+				return nil, false
+			}
+		}
+		kind := strings.TrimSpace(n.Kind)
+		if kind == "" || kind == flow.NodeKindAgent {
+			if roProf, isRO := s.resolvesToReadOnlyProfile(engineID, modelID); isRO {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q model/engine resolves to read_only behavior_profile %q", n.ID, roProf))
+				return nil, false
+			}
+			if roProf, isRO := s.resolvesToReadOnlyProfile(fallbackEngineID, fallbackModelID); isRO {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("node %q fallback model/engine resolves to read_only behavior_profile %q", n.ID, roProf))
+				return nil, false
+			}
+		}
+
 		nodes[i] = flow.NodeSpec{
-			ID:           n.ID,
-			Kind:         n.Kind,
-			ProjectID:    pid,
-			RepoPath:     repoPath,
-			LockClass:    n.LockClass,
-			Backend:      n.Backend,
-			Title:        n.Title,
-			PromptSpec:   n.PromptSpec,
-			Argv:         n.Argv,
-			Env:          n.Env,
-			ResourceLock: n.ResourceLock,
-			DependsOn:    n.DependsOn,
+			ID:               n.ID,
+			Kind:             n.Kind,
+			ProjectID:        pid,
+			RepoPath:         repoPath,
+			LockClass:        n.LockClass,
+			Backend:          n.Backend,
+			Title:            n.Title,
+			PromptSpec:       n.PromptSpec,
+			Argv:             n.Argv,
+			Env:              n.Env,
+			ResourceLock:     n.ResourceLock,
+			DependsOn:        n.DependsOn,
+			EngineID:         engineID,
+			ModelID:          modelID,
+			Effort:           effort,
+			FallbackEngineID: fallbackEngineID,
+			FallbackModelID:  fallbackModelID,
+			FallbackEffort:   fallbackEffort,
 		}
 	}
 	return nodes, true

@@ -1,3 +1,423 @@
 package server
 
-func (s *Server) registerSwarmRoutes() {}
+import (
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/swarm"
+)
+
+func (s *Server) registerSwarmRoutes() {
+	s.mux.HandleFunc("GET /api/v1/swarms", s.handleListSwarms)
+	s.mux.HandleFunc("POST /api/v1/swarms", s.handleStartSwarm)
+	s.mux.HandleFunc("GET /api/v1/swarms/{id}", s.handleGetSwarm)
+	s.mux.HandleFunc("POST /api/v1/swarms/{id}/control", s.handleControlSwarm)
+	s.mux.HandleFunc("DELETE /api/v1/swarms/{id}", s.handleDeleteSwarm)
+}
+
+func parseOptionalBoolQuery(raw string, defaultVal bool) (bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal, nil
+	}
+	switch strings.ToLower(trimmed) {
+	case "true", "1":
+		return true, nil
+	case "false", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q", raw)
+	}
+}
+
+func parseNonNegativeInt64Query(r *http.Request, name string) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid %s %q (must be non-negative integer)", name, raw)
+	}
+	return n, nil
+}
+
+func normalizeAndValidateRestSwarmLens(fieldName string, spec mcp.SwarmLensSpec) (mcp.SwarmLensSpec, string) {
+	spec.ID = strings.TrimSpace(spec.ID)
+	spec.Title = strings.TrimSpace(spec.Title)
+	spec.Role = strings.TrimSpace(spec.Role)
+	spec.Engine = strings.TrimSpace(spec.Engine)
+	spec.Model = strings.TrimSpace(spec.Model)
+	spec.Effort = strings.TrimSpace(spec.Effort)
+	spec.BehaviorProfile = strings.TrimSpace(spec.BehaviorProfile)
+	spec.PromptFocus = strings.TrimSpace(spec.PromptFocus)
+	if spec.Effort != "" && !config.IsValidEffortLevel(spec.Effort) {
+		return mcp.SwarmLensSpec{}, fmt.Sprintf("%s invalid effort %q (must be low, medium, high, xhigh, or max)", fieldName, spec.Effort)
+	}
+	if spec.MaxToolSteps < 0 {
+		return mcp.SwarmLensSpec{}, fmt.Sprintf("%s max_tool_steps must be >= 0", fieldName)
+	}
+	return spec, ""
+}
+
+func (s *Server) writeSwarmErr(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	code := "swarm_error"
+	switch {
+	case errors.Is(err, swarm.ErrSwarmNotFound), errors.Is(err, swarm.ErrSwarmMemberNotFound):
+		status = http.StatusNotFound
+		code = "not_found"
+	case errors.Is(err, swarm.ErrSwarmPhaseClosed):
+		status = http.StatusConflict
+		code = "conflict"
+	case errors.Is(err, swarm.ErrSwarmCapExceeded), errors.Is(err, swarm.ErrSwarmInvalidSpec):
+		status = http.StatusBadRequest
+		code = "bad_request"
+	}
+	writeJSONError(w, status, code, procutil.ScrubSecrets(err.Error()))
+}
+
+func (s *Server) handleListSwarms(w http.ResponseWriter, r *http.Request) {
+	activeOnly, err := parseOptionalBoolQuery(r.URL.Query().Get("active_only"), false)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid active_only value")
+		return
+	}
+	limit, err := parseEventLimit(r, mcp.DefaultSwarmBoardLimit, mcp.MaxSwarmBoardLimit)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	originSessionID := strings.TrimSpace(r.URL.Query().Get("origin_session_id"))
+	if s.swarm == nil {
+		s.writeJSON(w, http.StatusOK, map[string]any{"swarms": []mcp.SwarmRunSummary{}})
+		return
+	}
+	list, err := s.swarm.ListRuns(r.Context(), activeOnly, originSessionID, limit)
+	if err != nil {
+		s.writeSwarmErr(w, err)
+		return
+	}
+	if list == nil {
+		list = []mcp.SwarmRunSummary{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"swarms": list})
+}
+
+type startSwarmRequest struct {
+	Preset            string              `json:"preset"`
+	Kind              string              `json:"kind"`
+	Title             string              `json:"title"`
+	Goal              string              `json:"goal"`
+	PrimaryProjectID  *string             `json:"primary_project_id"`
+	WorktreePath      string              `json:"worktree_path"`
+	DiffRef           string              `json:"diff_ref"`
+	IsolationMode     string              `json:"isolation_mode"`
+	WorkerCount       *int                `json:"worker_count"`
+	IncludeAnchor     *bool               `json:"include_anchor"`
+	AnchorAdjudicates *bool               `json:"anchor_adjudicates"`
+	Lenses            []mcp.SwarmLensSpec `json:"lenses"`
+	Anchor            *mcp.SwarmLensSpec  `json:"anchor"`
+	TimeoutSec        int                 `json:"timeout_sec"`
+	MaxCostUSD        float64             `json:"max_cost_usd"`
+	Quorum            int                 `json:"quorum"`
+	OriginSessionID   string              `json:"origin_session_id"`
+	Wait              bool                `json:"wait"`
+	WaitTimeoutSec    int                 `json:"wait_timeout_sec"`
+}
+
+func (s *Server) handleStartSwarm(w http.ResponseWriter, r *http.Request) {
+	if s.swarm == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "swarm_unavailable", "swarm engine not configured")
+		return
+	}
+	var req startSwarmRequest
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new swarm start")
+		return
+	}
+	goal := strings.TrimSpace(req.Goal)
+	if goal == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "goal is required")
+		return
+	}
+	preset := strings.TrimSpace(req.Preset)
+	kind := strings.TrimSpace(req.Kind)
+	if kind != "" {
+		switch kind {
+		case "explore", "plan", "review", "custom":
+		default:
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("invalid kind %q (must be explore, plan, review, or custom)", kind))
+			return
+		}
+	}
+	isolationMode := strings.TrimSpace(req.IsolationMode)
+	if isolationMode != "" {
+		switch isolationMode {
+		case swarm.IsolationBlind, swarm.IsolationSharedBoard:
+		default:
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("invalid isolation_mode %q (must be blind or shared_board)", isolationMode))
+			return
+		}
+	}
+	diffRef := strings.TrimSpace(req.DiffRef)
+	title := strings.TrimSpace(req.Title)
+
+	if req.WorkerCount != nil && *req.WorkerCount < 1 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "worker_count must be >= 1")
+		return
+	}
+	if req.TimeoutSec < 0 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "timeout_sec must be >= 0")
+		return
+	}
+	if math.IsNaN(req.MaxCostUSD) || math.IsInf(req.MaxCostUSD, 0) || req.MaxCostUSD < 0 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "max_cost_usd must be finite and >= 0")
+		return
+	}
+	if req.Quorum < 0 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "quorum must be >= 0")
+		return
+	}
+	if req.WaitTimeoutSec < 0 || req.WaitTimeoutSec > mcp.MaxSwarmWaitTimeoutSec {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("wait_timeout_sec must be in 0..%d", mcp.MaxSwarmWaitTimeoutSec))
+		return
+	}
+
+	seenIDs := make(map[string]bool)
+	var lenses []mcp.SwarmLensSpec
+	if len(req.Lenses) > 0 {
+		lenses = make([]mcp.SwarmLensSpec, len(req.Lenses))
+		for i, rawLens := range req.Lenses {
+			norm, errMsg := normalizeAndValidateRestSwarmLens(fmt.Sprintf("lenses[%d]", i), rawLens)
+			if errMsg != "" {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", errMsg)
+				return
+			}
+			if norm.ID != "" {
+				if seenIDs[norm.ID] {
+					writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("duplicate lens id %q", norm.ID))
+					return
+				}
+				seenIDs[norm.ID] = true
+			}
+			lenses[i] = norm
+		}
+	}
+	var anchor *mcp.SwarmLensSpec
+	if req.Anchor != nil {
+		norm, errMsg := normalizeAndValidateRestSwarmLens("anchor", *req.Anchor)
+		if errMsg != "" {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", errMsg)
+			return
+		}
+		if norm.ID != "" && seenIDs[norm.ID] {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("anchor id %q duplicates a lens id", norm.ID))
+			return
+		}
+		anchor = &norm
+	}
+	anchorAdj := req.AnchorAdjudicates != nil && *req.AnchorAdjudicates
+	if swarm.IsReviewSwarm(preset, kind, diffRef, isolationMode, anchorAdj) {
+		if req.WorkerCount != nil && *req.WorkerCount > swarm.MaxReviewWorkersHardCap {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm worker_count %d exceeds maximum %d", *req.WorkerCount, swarm.MaxReviewWorkersHardCap))
+			return
+		}
+		if len(lenses) > swarm.MaxReviewWorkersHardCap {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("review swarm lenses count %d exceeds maximum %d", len(lenses), swarm.MaxReviewWorkersHardCap))
+			return
+		}
+	}
+	var primaryPtr *string
+	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
+		pid := strings.TrimSpace(*req.PrimaryProjectID)
+		primaryPtr = &pid
+	}
+	var workerCount *int
+	if req.WorkerCount != nil {
+		wc := *req.WorkerCount
+		workerCount = &wc
+	}
+	var includeAnchor *bool
+	if req.IncludeAnchor != nil {
+		ia := *req.IncludeAnchor
+		includeAnchor = &ia
+	}
+	var anchorAdjudicates *bool
+	if req.AnchorAdjudicates != nil {
+		aa := *req.AnchorAdjudicates
+		anchorAdjudicates = &aa
+	}
+	waitTimeoutSec := req.WaitTimeoutSec
+	if req.Wait && waitTimeoutSec == 0 {
+		waitTimeoutSec = mcp.DefaultSwarmWaitTimeoutSec
+	}
+
+	info, err := s.swarm.StartRun(r.Context(), mcp.SwarmStartRequest{
+		OriginSessionID:   strings.TrimSpace(req.OriginSessionID),
+		PrimaryProjectID:  primaryPtr,
+		WorktreePath:      strings.TrimSpace(req.WorktreePath),
+		Preset:            preset,
+		Kind:              kind,
+		Title:             title,
+		Goal:              goal,
+		DiffRef:           diffRef,
+		IsolationMode:     isolationMode,
+		WorkerCount:       workerCount,
+		IncludeAnchor:     includeAnchor,
+		AnchorAdjudicates: anchorAdjudicates,
+		Lenses:            lenses,
+		Anchor:            anchor,
+		TimeoutSec:        req.TimeoutSec,
+		MaxCostUSD:        req.MaxCostUSD,
+		Quorum:            req.Quorum,
+		Wait:              req.Wait,
+		WaitTimeoutSec:    waitTimeoutSec,
+	})
+	if err != nil {
+		s.writeSwarmErr(w, err)
+		return
+	}
+	if info.Members == nil {
+		info.Members = []mcp.SwarmMemberInfo{}
+	}
+	s.writeJSON(w, http.StatusCreated, info)
+}
+
+func (s *Server) handleGetSwarm(w http.ResponseWriter, r *http.Request) {
+	if s.swarm == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "swarm_unavailable", "swarm engine not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "swarm id is required")
+		return
+	}
+	includeEntries, err := parseOptionalBoolQuery(r.URL.Query().Get("include_entries"), true)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid include_entries value")
+		return
+	}
+	sinceSeq, err := parseNonNegativeInt64Query(r, "since_seq")
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	limit, err := parseEventLimit(r, mcp.DefaultSwarmBoardLimit, mcp.MaxSwarmBoardLimit)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	info, err := s.swarm.GetRun(r.Context(), id, includeEntries, sinceSeq, limit)
+	if err != nil {
+		s.writeSwarmErr(w, err)
+		return
+	}
+	if info.Members == nil {
+		info.Members = []mcp.SwarmMemberInfo{}
+	}
+	s.writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleControlSwarm(w http.ResponseWriter, r *http.Request) {
+	if s.swarm == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "swarm_unavailable", "swarm engine not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "swarm id is required")
+		return
+	}
+	var req struct {
+		Action   string             `json:"action"`
+		MemberID string             `json:"member_id"`
+		Text     string             `json:"text"`
+		Member   *mcp.SwarmLensSpec `json:"member"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	memberID := strings.TrimSpace(req.MemberID)
+	text := strings.TrimSpace(req.Text)
+	var member *mcp.SwarmLensSpec
+	switch action {
+	case "steer":
+		if text == "" {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "text is required for steer")
+			return
+		}
+	case "add_member":
+		if s.IsDraining() {
+			writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new swarm member")
+			return
+		}
+		if req.Member == nil {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "member is required for add_member")
+			return
+		}
+		norm, errMsg := normalizeAndValidateRestSwarmLens("member", *req.Member)
+		if errMsg != "" {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", errMsg)
+			return
+		}
+		member = &norm
+	case "cancel_member":
+		if memberID == "" {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "member_id is required for cancel_member")
+			return
+		}
+	case "cancel":
+	default:
+		writeJSONError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("unsupported action %q (must be steer, add_member, cancel_member, or cancel)", action))
+		return
+	}
+
+	info, err := s.swarm.ControlRun(r.Context(), mcp.SwarmControlRequest{
+		RunID:    id,
+		Action:   action,
+		MemberID: memberID,
+		Text:     text,
+		Member:   member,
+	})
+	if err != nil {
+		s.writeSwarmErr(w, err)
+		return
+	}
+	if info.Members == nil {
+		info.Members = []mcp.SwarmMemberInfo{}
+	}
+	s.writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleDeleteSwarm(w http.ResponseWriter, r *http.Request) {
+	if s.swarm == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "swarm_unavailable", "swarm engine not configured")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "swarm id is required")
+		return
+	}
+	if err := s.swarm.DeleteRun(r.Context(), id); err != nil {
+		s.writeSwarmErr(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"id":      id,
+	})
+}
