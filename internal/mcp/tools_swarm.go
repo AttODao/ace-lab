@@ -19,7 +19,7 @@ const (
 	DefaultSwarmWaitTimeoutSec = 180
 	// MaxSwarmWaitTimeoutSec bounds blocking wait duration for ace_swarm_start and ace_swarm_wait.
 	MaxSwarmWaitTimeoutSec = 300
-	// MaxSwarmReviewWorkers caps lens worker count for review swarms.
+	// MaxSwarmReviewWorkers caps total worker count (lenses plus any anchor) for review swarms.
 	MaxSwarmReviewWorkers = 5
 	// DefaultSwarmBoardLimit is the default page size for ace_swarm_board.
 	DefaultSwarmBoardLimit = 50
@@ -224,7 +224,7 @@ func swarmToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_swarm_start",
-					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Defaults to wait=true (up to wait_timeout_sec, default 180s, max 300s). Review swarms are capped at 5 lens workers.",
+					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Defaults to wait=true (up to wait_timeout_sec, default 180s, max 300s). Review swarms are capped at 5 total workers including any anchor (at most 4 lenses when an anchor is enabled).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -236,10 +236,10 @@ func swarmToolSpecs() []ToolSpec {
 							"worktree_path":      map[string]any{"type": "string", "description": "Optional target worktree path."},
 							"diff_ref":           map[string]any{"type": "string", "description": "Optional git diff ref or range for review swarms."},
 							"isolation_mode":     map[string]any{"type": "string", "enum": []string{"blind", "shared_board"}, "description": "Member isolation mode ('blind' or 'shared_board')."},
-							"worker_count":       map[string]any{"type": "integer", "minimum": 1, "description": "Optional number of lens workers (>= 1; review swarms capped at 5)."},
+							"worker_count":       map[string]any{"type": "integer", "minimum": 1, "description": "Optional number of lens workers (>= 1; review swarms are capped at 5 total workers including any anchor, so at most 4 lenses when an anchor is enabled)."},
 							"include_anchor":     map[string]any{"type": "boolean", "description": "Whether to include an anchor member."},
 							"anchor_adjudicates": map[string]any{"type": "boolean", "description": "Whether the anchor adjudicates worker findings."},
-							"lenses":             map[string]any{"type": "array", "items": swarmLensInputSchema(""), "description": "Optional explicit lens member specifications (review swarms capped at 5)."},
+							"lenses":             map[string]any{"type": "array", "items": swarmLensInputSchema(""), "description": "Optional explicit lens member specifications (review swarms are capped at 5 total workers including any anchor, so at most 4 lenses when an anchor is enabled)."},
 							"anchor":             swarmLensInputSchema("Optional explicit anchor member specification."),
 							"timeout_sec":        map[string]any{"type": "integer", "minimum": 0, "description": "Optional swarm member timeout in seconds."},
 							"max_cost_usd":       map[string]any{"type": "number", "minimum": 0, "description": "Optional estimated cost cap in USD."},

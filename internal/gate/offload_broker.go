@@ -350,18 +350,21 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 			return true, adopted, "", nil
 		}
 		if statusCode == http.StatusLocked {
-			return false, "", "PAUSED_BY_HUMAN", nil
+			return false, "", InfraReasonPausedByHuman, nil
 		}
 		if statusCode == http.StatusServiceUnavailable {
 			upper := strings.ToUpper(bodyStr)
 			if strings.Contains(upper, "DRAINING_HUMAN") {
-				return false, "", "DRAINING_HUMAN", nil
+				return false, "", InfraReasonDrainingHuman, nil
 			}
 			if strings.Contains(upper, "DRAINING_AUTO") {
-				return false, "", "DRAINING_AUTO", nil
+				return false, "", InfraReasonDrainingAuto, nil
+			}
+			if strings.Contains(upper, "DRAINING_REBOOT") {
+				return false, "", InfraReasonDrainingReboot, nil
 			}
 			if req.NoWake {
-				return false, "", "HOST_OFFLINE_NO_WAKE", nil
+				return false, "", InfraReasonHostOfflineNoWake, nil
 			}
 			// HOST_OFFLINE or wake-in-progress: poll GET /v1/status until host reports ready
 			// WITHOUT re-POSTing /v1/leases on every tick.
