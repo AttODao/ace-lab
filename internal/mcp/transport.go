@@ -413,13 +413,10 @@ func (s *Server) HandleRPCMessage(ctx context.Context, sessionID string, req RPC
 			Result:  map[string]any{},
 		}, true
 	case "tools/list":
-		rs.state.mu.Lock()
-		prof := rs.state.Profile
-		rs.state.mu.Unlock()
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.ListTools(prof)},
+			Result:  map[string]any{"tools": s.ListToolsForSession(sessionID)},
 		}, true
 	case "tools/call":
 		var params struct {

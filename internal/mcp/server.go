@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -87,18 +88,38 @@ type ProjectGatesLoader func(projectID string) []config.GateSpec
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
 // without holding mu across disk I/O or git locks.
 type SessionState struct {
-	mu             sync.Mutex
-	editMu         sync.Mutex
-	Policy         policy.SessionContext
-	Profile        config.ModelBehaviorProfile
-	TurnSeq        int
-	PlanRecorded   bool
-	EditedFiles    map[string]bool
-	IsFlowWorker   bool
-	Interactive    bool
-	toolFailCounts map[string]int
-	failedTools    map[string]bool
-	recoveredTools map[string]bool
+	mu                    sync.Mutex
+	editMu                sync.Mutex
+	Policy                policy.SessionContext
+	Profile               config.ModelBehaviorProfile
+	TurnSeq               int
+	PlanRecorded          bool
+	EditedFiles           map[string]bool
+	IsFlowWorker          bool
+	IsSwarmWorker         bool
+	SwarmIsolationMode    string
+	Interactive           bool
+	EphemeralNoSessionRow bool
+	OnBlobSpilled         func(sha256 string) error
+	toolFailCounts        map[string]int
+	failedTools           map[string]bool
+	recoveredTools        map[string]bool
+}
+
+func (st *SessionState) visibilityContext() ToolVisibilityContext {
+	if st == nil {
+		return ToolVisibilityContext{}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return ToolVisibilityContext{
+		Profile:               rsProfileCopy(st.Profile),
+		IsFlowWorker:          st.IsFlowWorker,
+		IsSwarmWorker:         st.IsSwarmWorker,
+		SwarmIsolationMode:    st.SwarmIsolationMode,
+		Interactive:           st.Interactive,
+		EphemeralNoSessionRow: st.EphemeralNoSessionRow,
+	}
 }
 
 type registeredSession struct {
@@ -365,6 +386,37 @@ func (s *Server) ListTools(prof config.ModelBehaviorProfile) []ToolDefinition {
 	return s.registry.ListTools(prof)
 }
 
+// ListToolsForContext returns the lexicographically sorted tool schemas registered
+// on this Server that are enabled and allowed for vctx.
+func (s *Server) ListToolsForContext(vctx ToolVisibilityContext) []ToolDefinition {
+	if s == nil {
+		return nil
+	}
+	return s.registry.ListToolsForContext(vctx)
+}
+
+// SessionVisibilityContext snapshots the ToolVisibilityContext for a registered session.
+func (s *Server) SessionVisibilityContext(sessionID string) (ToolVisibilityContext, bool) {
+	if s == nil {
+		return ToolVisibilityContext{}, false
+	}
+	rs := s.lookup(sessionID)
+	if rs == nil || rs.state == nil {
+		return ToolVisibilityContext{}, false
+	}
+	return rs.state.visibilityContext(), true
+}
+
+// ListToolsForSession returns the lexicographically sorted tool schemas visible to sessionID,
+// or nil if sessionID is not registered.
+func (s *Server) ListToolsForSession(sessionID string) []ToolDefinition {
+	vctx, ok := s.SessionVisibilityContext(sessionID)
+	if !ok {
+		return nil
+	}
+	return s.ListToolsForContext(vctx)
+}
+
 // GenerateIPCToken generates a cryptographically random 256-bit lowercase hex bearer token.
 func GenerateIPCToken() (string, error) {
 	var buf [32]byte
@@ -474,4 +526,30 @@ func (s *Server) Authenticate(sessionID, authHeader string) int {
 		return http.StatusForbidden
 	}
 	return 0
+}
+
+// CallToolInProcess authenticates an in-process tool invocation using the session's
+// IPC bearer token and dispatches it through the standard MCP callTool pipeline.
+func (s *Server) CallToolInProcess(ctx context.Context, sessionID, token, toolName string, rawArgs json.RawMessage) (CallToolResult, error) {
+	if s == nil {
+		return CallToolResult{}, errors.New("mcp: nil server")
+	}
+	if status := s.Authenticate(sessionID, "Bearer "+token); status != 0 {
+		if status == http.StatusUnauthorized {
+			return CallToolResult{}, errors.New("mcp: unauthorized in-process tool call")
+		}
+		if status == http.StatusForbidden {
+			return CallToolResult{}, errors.New("mcp: forbidden in-process tool call")
+		}
+		return CallToolResult{}, fmt.Errorf("mcp: in-process tool call authentication failed (status %d)", status)
+	}
+	rs := s.lookup(sessionID)
+	if rs == nil || rs.state == nil {
+		return CallToolResult{}, fmt.Errorf("mcp: unknown session %q", sessionID)
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(rs.token)) != 1 {
+		return CallToolResult{}, errors.New("mcp: forbidden in-process tool call")
+	}
+	res := s.callTool(ctx, rs.state, toolName, rawArgs)
+	return res, nil
 }

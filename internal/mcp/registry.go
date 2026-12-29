@@ -112,6 +112,97 @@ func (r *ToolRegistry) Lookup(name string) (ToolSpec, bool) {
 	return spec, ok
 }
 
+// ToolVisibilityContext captures session-level visibility and execution guards
+// for MCP tool listing and dispatch.
+type ToolVisibilityContext struct {
+	Profile               config.ModelBehaviorProfile
+	IsFlowWorker          bool
+	IsSwarmWorker         bool
+	SwarmIsolationMode    string // "" | "blind" | "shared_board"
+	Interactive           bool
+	EphemeralNoSessionRow bool
+}
+
+func isSwarmMemberOnlyTool(name string) bool {
+	return name == "ace_swarm_post" || name == "ace_swarm_board"
+}
+
+func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, string) {
+	if vctx.IsSwarmWorker {
+		switch name {
+		case "ace_read", "ace_shell", "ace_macro", "ace_swarm_post":
+			return true, ""
+		case "ace_swarm_board":
+			if vctx.SwarmIsolationMode == "shared_board" {
+				return true, ""
+			}
+			return false, fmt.Sprintf("tool %q is disabled for swarm worker", name)
+		default:
+			return false, fmt.Sprintf("tool %q is disabled for swarm worker", name)
+		}
+	}
+	if isSwarmMemberOnlyTool(name) {
+		return false, fmt.Sprintf("tool %q is only available to swarm members", name)
+	}
+	if vctx.IsFlowWorker {
+		switch name {
+		case "ace_swarm_start", "ace_swarm_wait", "ace_swarm_get", "ace_swarm_list", "ace_swarm_control":
+			return false, fmt.Sprintf("tool %q is disabled for flow worker", name)
+		}
+	}
+	if name == "ace_fact_append" || name == "ace_request_handoff" {
+		if vctx.EphemeralNoSessionRow {
+			return false, fmt.Sprintf("tool %q is disabled for ephemeral session", name)
+		}
+		if vctx.Profile.EditStrategy.Mode == edit.ModeReadOnly {
+			return false, fmt.Sprintf("tool %q is disabled for read-only session", name)
+		}
+	}
+	return true, ""
+}
+
+func effectiveProfileForContext(vctx ToolVisibilityContext) config.ModelBehaviorProfile {
+	prof := rsProfileCopy(vctx.Profile)
+	if vctx.IsSwarmWorker {
+		prof.ToolPreset.Preset = "standard"
+	}
+	return prof
+}
+
+// ListToolsForContext collects all enabled tool definitions allowed by vctx,
+// sorted lexicographically by Name.
+func (r *ToolRegistry) ListToolsForContext(vctx ToolVisibilityContext) []ToolDefinition {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	specs := make([]ToolSpec, 0, len(r.tools))
+	for _, spec := range r.tools {
+		specs = append(specs, spec)
+	}
+	r.mu.RUnlock()
+
+	buildProf := effectiveProfileForContext(vctx)
+	tools := make([]ToolDefinition, 0, len(specs))
+	for _, spec := range specs {
+		def, enabled := spec.BuildDefinition(buildProf)
+		if !enabled {
+			continue
+		}
+		if def.Name == "" {
+			def.Name = spec.Name
+		}
+		if allowed, _ := isToolAllowedInContext(def.Name, vctx); !allowed {
+			continue
+		}
+		tools = append(tools, def)
+	}
+	sort.Slice(tools, func(i, j int) bool {
+		return tools[i].Name < tools[j].Name
+	})
+	return tools
+}
+
 // ListTools collects all enabled tool definitions for profile sorted lexicographically by Name.
 func (r *ToolRegistry) ListTools(profile config.ModelBehaviorProfile) []ToolDefinition {
 	if r == nil {
@@ -132,6 +223,9 @@ func (r *ToolRegistry) ListTools(profile config.ModelBehaviorProfile) []ToolDefi
 		}
 		if def.Name == "" {
 			def.Name = spec.Name
+		}
+		if isSwarmMemberOnlyTool(def.Name) {
+			continue
 		}
 		tools = append(tools, def)
 	}
@@ -372,13 +466,16 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	var isErr bool
 
 	if spec, ok := s.registry.Lookup(name); ok {
-		state.mu.Lock()
-		prof := rsProfileCopy(state.Profile)
-		state.mu.Unlock()
-		if _, enabled := spec.BuildDefinition(prof); !enabled {
-			rawOutput, isErr = fmt.Sprintf("tool %q is disabled for this session profile", name), true
+		vctx := state.visibilityContext()
+		if allowed, denyMsg := isToolAllowedInContext(name, vctx); !allowed {
+			rawOutput, isErr = denyMsg, true
 		} else {
-			rawOutput, isErr = spec.Handler(ctx, s, state, rawArgs)
+			buildProf := effectiveProfileForContext(vctx)
+			if _, enabled := spec.BuildDefinition(buildProf); !enabled {
+				rawOutput, isErr = fmt.Sprintf("tool %q is disabled for this session profile", name), true
+			} else {
+				rawOutput, isErr = spec.Handler(ctx, s, state, rawArgs)
+			}
 		}
 	} else {
 		rawOutput, isErr = fmt.Sprintf("unknown tool %q", name), true
@@ -485,7 +582,13 @@ func (s *Server) publishEvent(ev EventNotification) {
 }
 
 func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, sessionID, name, rawOutput string, isErr bool) {
-	if s.db == nil || strings.TrimSpace(sessionID) == "" || ctx.Err() != nil {
+	if s.db == nil || state == nil || strings.TrimSpace(sessionID) == "" || ctx.Err() != nil {
+		return
+	}
+	state.mu.Lock()
+	ephemeral := state.EphemeralNoSessionRow
+	state.mu.Unlock()
+	if ephemeral {
 		return
 	}
 
@@ -628,6 +731,8 @@ func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, tool
 	sessionID := state.Policy.SessionID
 	turnSeq := state.TurnSeq
 	maxLines := state.Profile.ToolPreset.ToolOutputMaxLines
+	ephemeral := state.EphemeralNoSessionRow
+	onBlobSpilled := state.OnBlobSpilled
 	state.mu.Unlock()
 
 	var blobSHA string
@@ -650,30 +755,40 @@ func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, tool
 
 	result := truncateOutput(rawOut, maxLines, blobSHA)
 
-	if s.db != nil && blobSHA != "" {
-		summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("%s output (%d bytes)", toolName, len(rawOut)), db.MaxEventSummaryBytes)
-		shaCopy := blobSHA
-		seq, err := s.db.InsertEvent(ctx, db.EventRecord{
-			SessionID:         sessionID,
-			TurnSeq:           turnSeq,
-			Layer:             2,
-			Kind:              "tool_group",
-			SummaryText:       summary,
-			PayloadBlobSHA256: &shaCopy,
-			CreatedAt:         nowUnix,
-		})
-		if err != nil {
-			return "", fmt.Errorf("insert tool spill event: %w", err)
+	if blobSHA != "" {
+		if ephemeral {
+			if onBlobSpilled != nil {
+				if err := onBlobSpilled(blobSHA); err != nil {
+					return "", fmt.Errorf("record ephemeral spilled blob: %w", err)
+				}
+			}
+			return result, nil
 		}
-		s.publishEvent(EventNotification{
-			Seq:       seq,
-			SessionID: sessionID,
-			TurnSeq:   turnSeq,
-			Layer:     2,
-			Kind:      "tool_group",
-			Summary:   summary,
-			CreatedAt: nowUnix,
-		})
+		if s.db != nil {
+			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("%s output (%d bytes)", toolName, len(rawOut)), db.MaxEventSummaryBytes)
+			shaCopy := blobSHA
+			seq, err := s.db.InsertEvent(ctx, db.EventRecord{
+				SessionID:         sessionID,
+				TurnSeq:           turnSeq,
+				Layer:             2,
+				Kind:              "tool_group",
+				SummaryText:       summary,
+				PayloadBlobSHA256: &shaCopy,
+				CreatedAt:         nowUnix,
+			})
+			if err != nil {
+				return "", fmt.Errorf("insert tool spill event: %w", err)
+			}
+			s.publishEvent(EventNotification{
+				Seq:       seq,
+				SessionID: sessionID,
+				TurnSeq:   turnSeq,
+				Layer:     2,
+				Kind:      "tool_group",
+				Summary:   summary,
+				CreatedAt: nowUnix,
+			})
+		}
 	}
 	return result, nil
 }
