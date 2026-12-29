@@ -77,6 +77,7 @@
     flow_node_auto_dismiss_hours: 0,
     session_auto_archive_hours: 0,
     auto_adjudicate: true,
+    full_auto_consolidate: false,
     auto_macro_synthesis: true,
     prune_idle_epochs: 0,
     review_swarm_enabled: true,
@@ -123,6 +124,7 @@
         ? src.session_auto_archive_hours
         : DEFAULT_USER_SETTINGS.session_auto_archive_hours,
       auto_adjudicate: typeof src.auto_adjudicate === 'boolean' ? src.auto_adjudicate : DEFAULT_USER_SETTINGS.auto_adjudicate,
+      full_auto_consolidate: typeof src.full_auto_consolidate === 'boolean' ? src.full_auto_consolidate : DEFAULT_USER_SETTINGS.full_auto_consolidate,
       auto_macro_synthesis: typeof src.auto_macro_synthesis === 'boolean' ? src.auto_macro_synthesis : DEFAULT_USER_SETTINGS.auto_macro_synthesis,
       prune_idle_epochs: typeof src.prune_idle_epochs === 'number' && Number.isInteger(src.prune_idle_epochs)
         ? src.prune_idle_epochs
@@ -190,6 +192,7 @@
       flow_node_auto_dismiss_hours: normalizeConcurrencyInt(src.flow_node_auto_dismiss_hours, MAX_USER_FLOW_NODE_AUTO_DISMISS_HOURS),
       session_auto_archive_hours: normalizeConcurrencyInt(src.session_auto_archive_hours, MAX_USER_SESSION_AUTO_ARCHIVE_HOURS),
       auto_adjudicate: typeof src.auto_adjudicate === 'boolean' ? src.auto_adjudicate : DEFAULT_USER_SETTINGS.auto_adjudicate,
+      full_auto_consolidate: typeof src.full_auto_consolidate === 'boolean' ? src.full_auto_consolidate : DEFAULT_USER_SETTINGS.full_auto_consolidate,
       auto_macro_synthesis: typeof src.auto_macro_synthesis === 'boolean' ? src.auto_macro_synthesis : DEFAULT_USER_SETTINGS.auto_macro_synthesis,
       prune_idle_epochs: normalizePruneIdleEpochs(src.prune_idle_epochs),
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
@@ -1060,6 +1063,8 @@
       'settings.learning.group_title': 'Knowledge & Autonomous Learning',
       'settings.learning.auto_adjudicate.label': 'Auto-adjudicate proposals',
       'settings.learning.auto_adjudicate.desc': 'Let the reviewer critic automatically approve or reject pending knowledge proposals during consolidation.',
+      'settings.learning.full_auto_consolidate.label': 'Full autonomous consolidation (no manual review)',
+      'settings.learning.full_auto_consolidate.desc': 'Let the agent adjudicate and apply or reject all knowledge proposals without deferring to manual confirmation (hard safety lints still enforced).',
       'settings.learning.auto_macro_synthesis.label': 'Auto-synthesize tool macros',
       'settings.learning.auto_macro_synthesis.desc': 'Automatically mine recurring command sequences into reusable auto-* tool macros during consolidation.',
       'settings.learning.prune_idle_epochs.label': 'Idle epoch prune threshold',
@@ -1904,6 +1909,8 @@
       'settings.learning.group_title': 'ナレッジと自律学習',
       'settings.learning.auto_adjudicate.label': '提案の自動審査・適用',
       'settings.learning.auto_adjudicate.desc': '統合処理中にレビュー批評モデルが未審査のナレッジ提案を自動で承認・却下できるようにします。',
+      'settings.learning.full_auto_consolidate.label': '完全自律統合（手動確認なし）',
+      'settings.learning.full_auto_consolidate.desc': 'ナレッジ提案を人の手動確認に回さず、エージェント側で承認・統合または却下まで完結します（シークレット検査などの安全ガードは維持）。',
       'settings.learning.auto_macro_synthesis.label': 'ツールマクロの自動合成',
       'settings.learning.auto_macro_synthesis.desc': '統合処理中に繰り返し実行されるコマンド列を抽出し、再利用可能な auto-* マクロを自動合成します。',
       'settings.learning.prune_idle_epochs.label': 'アイドル知識の整理しきい値 (エポック)',
@@ -1990,6 +1997,8 @@
     checkpoints: [],
     promptQueue: [],
     handoffCard: null,
+    renderedHandoffCardKey: null,
+    lastAutoChatScrollAt: 0,
     handoffConsumedOverride: null,
     handoffSubmitting: false,
     handoffError: null,

@@ -245,6 +245,7 @@ type WebhookSinkConfig struct {
 // adaptive effort escalation, and verification nudges.
 type LearningConfig struct {
 	AutoAdjudicate            bool   `toml:"auto_adjudicate"`
+	FullAutoConsolidate       bool   `toml:"full_auto_consolidate"`
 	AutoApproveMinScore       int    `toml:"auto_approve_min_score"`
 	PruneIdleEpochs           int    `toml:"prune_idle_epochs"`
 	GlobalPruneIdleEpochs     int    `toml:"global_prune_idle_epochs"`
@@ -262,6 +263,7 @@ type LearningConfig struct {
 func DefaultLearningConfig() LearningConfig {
 	return LearningConfig{
 		AutoAdjudicate:            true,
+		FullAutoConsolidate:       false,
 		AutoApproveMinScore:       80,
 		PruneIdleEpochs:           50,
 		GlobalPruneIdleEpochs:     80,
@@ -1189,6 +1191,7 @@ type UserSettings struct {
 	FlowNodeAutoDismissHours  int                             `json:"flow_node_auto_dismiss_hours"`
 	SessionAutoArchiveHours   int                             `json:"session_auto_archive_hours"`
 	AutoAdjudicate            bool                            `json:"auto_adjudicate"`
+	FullAutoConsolidate       bool                            `json:"full_auto_consolidate"`
 	AutoMacroSynthesis        bool                            `json:"auto_macro_synthesis"`
 	PruneIdleEpochs           int                             `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled        bool                            `json:"review_swarm_enabled"`
@@ -1221,6 +1224,7 @@ func DefaultUserSettings() UserSettings {
 		FlowNodeAutoDismissHours:  0,
 		SessionAutoArchiveHours:   0,
 		AutoAdjudicate:            true,
+		FullAutoConsolidate:       false,
 		AutoMacroSynthesis:        true,
 		PruneIdleEpochs:           0,
 		ReviewSwarmEnabled:        true,

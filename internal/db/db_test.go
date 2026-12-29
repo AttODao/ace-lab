@@ -5211,6 +5211,130 @@ func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
 	}
 }
 
+func TestListUnadjudicatedProposalsIncludeDeferredHuman(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "p-dh-1", "PDH1")
+	seedProject(t, store, "p-dh-2", "PDH2")
+
+	mkProp := func(dedup string, proj *string, createdAt int64) string {
+		t.Helper()
+		p := validTestProposal(dedup)
+		p.ProjectID = proj
+		p.CreatedAt = createdAt
+		ins, id, err := store.InsertKnowledgeProposal(ctx, p)
+		if err != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal(%s): ins=%v err=%v", dedup, ins, err)
+		}
+		return id
+	}
+
+	idFresh := mkProp("dedup:dh:fresh", strPtr("p-dh-1"), now+1)
+	idDeferHuman1 := mkProp("dedup:dh:human1", strPtr("p-dh-1"), now+2)
+	idDeferHuman2 := mkProp("dedup:dh:human2", strPtr("p-dh-2"), now+3)
+	idApproved := mkProp("dedup:dh:approved", strPtr("p-dh-1"), now+4)
+	idRejected := mkProp("dedup:dh:rejected", strPtr("p-dh-1"), now+5)
+	idApplied := mkProp("dedup:dh:applied", strPtr("p-dh-1"), now+6)
+	idDeferFuture := mkProp("dedup:dh:defer-future", strPtr("p-dh-1"), now+7)
+
+	if err := store.RecordProposalAdjudication(ctx, idDeferHuman1, "pending", "pass", "auto", `{"outcome":"defer_human","reason":"needs human"}`, now+10); err != nil {
+		t.Fatalf("defer_human p-dh-1: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idDeferHuman2, "pending", "fail", "auto", `{"outcome":"defer_human"}`, now+10); err != nil {
+		t.Fatalf("defer_human p-dh-2: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idApproved, "approved", "pass", "auto", `{"outcome":"auto_approve"}`, now+10); err != nil {
+		t.Fatalf("approved: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idRejected, "rejected", "fail", "auto", `{"outcome":"reject"}`, now+10); err != nil {
+		t.Fatalf("rejected: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idApplied, "applied", "pass", "auto", `{"outcome":"applied"}`, now+10); err != nil {
+		t.Fatalf("applied: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idDeferFuture, "pending", "pass", "auto", fmt.Sprintf(`{"outcome":"defer_dirty_worktree","retry_after_unix":%d}`, now+1000), now+10); err != nil {
+		t.Fatalf("defer future: %v", err)
+	}
+
+	idsOf := func(props []KnowledgeProposal) []string {
+		t.Helper()
+		out := make([]string, 0, len(props))
+		for _, p := range props {
+			out = append(out, p.ID)
+		}
+		return out
+	}
+	assertIDs := func(label string, props []KnowledgeProposal, want ...string) {
+		t.Helper()
+		got := idsOf(props)
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s ids = %v, want %v", label, got, want)
+		}
+	}
+
+	// 1. Legacy listing skips defer_human rows entirely (global and per-project).
+	legacyGlobal, err := store.ListUnadjudicatedProposals(ctx, "", 50, now+50)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals(global): %v", err)
+	}
+	assertIDs("legacy global", legacyGlobal, idFresh)
+
+	legacyProj, err := store.ListUnadjudicatedProposals(ctx, "p-dh-1", 50, now+50)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals(p-dh-1): %v", err)
+	}
+	assertIDs("legacy p-dh-1", legacyProj, idFresh)
+
+	// 2. includeDeferredHuman=false behaves identically to the legacy call.
+	optFalse, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "", 50, now+50, false)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(false): %v", err)
+	}
+	assertIDs("opts false global", optFalse, idFresh)
+
+	// 3. includeDeferredHuman=true returns defer_human rows, still excluding resolved and future-backoff rows.
+	optGlobal, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "", 50, now+50, true)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(true, global): %v", err)
+	}
+	assertIDs("opts true global", optGlobal, idFresh, idDeferHuman1, idDeferHuman2)
+
+	optProj1, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "p-dh-1", 50, now+50, true)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(true, p-dh-1): %v", err)
+	}
+	assertIDs("opts true p-dh-1", optProj1, idFresh, idDeferHuman1)
+
+	optProj2, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "p-dh-2", 50, now+50, true)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(true, p-dh-2): %v", err)
+	}
+	assertIDs("opts true p-dh-2", optProj2, idDeferHuman2)
+
+	// 4. Once the dirty-worktree backoff elapses, the deferred row joins the defer_human rows.
+	optLater, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "", 50, now+1000, true)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(true, later): %v", err)
+	}
+	assertIDs("opts true later global", optLater, idFresh, idDeferHuman1, idDeferHuman2, idDeferFuture)
+
+	// 5. Resolved rows stay excluded even with includeDeferredHuman=true and a far-future now.
+	optFar, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "p-dh-1", 50, now+100000, true)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(true, far): %v", err)
+	}
+	assertIDs("opts true far p-dh-1", optFar, idFresh, idDeferHuman1, idDeferFuture)
+	for _, excluded := range []string{idApproved, idRejected, idApplied} {
+		for _, p := range optFar {
+			if p.ID == excluded {
+				t.Fatalf("resolved proposal %s leaked into opts true result", excluded)
+			}
+		}
+	}
+}
+
 func TestV7KnowledgeItemsLifecycleUsageStaleAndPurge(t *testing.T) {
 	store, _, clk := openTestStore(t)
 	ctx := context.Background()

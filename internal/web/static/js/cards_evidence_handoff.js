@@ -145,6 +145,7 @@
       cardEl.hidden = true;
       cardEl.innerHTML = '';
       state.renderedHandoffCardId = null;
+      state.renderedHandoffCardKey = null;
       clearProbeTimer();
       return;
     }
@@ -158,8 +159,25 @@
     const sameCard = state.renderedHandoffCardId === hc.id;
     const preserveFreeOpen = Boolean(sameCard && !consumed && prevRow && prevRow.classList.contains('open'));
     const preserveFreeValue = (sameCard && !consumed && prevIn) ? prevIn.value : '';
+    // Deterministic fingerprint of the card's non-input state. When nothing but
+    // the live free-text input changed we must not touch innerHTML at all,
+    // otherwise focus, caret position and IME composition are destroyed on every
+    // renderChatView()/WebSocket sync tick.
+    const renderKey = JSON.stringify({
+      id: hc.id,
+      status: hc.status,
+      consumed,
+      submitting,
+      err: state.handoffError || '',
+      probe: state.probeTarget ? state.probeTarget.replyText : '',
+      card: payload
+    });
     cardEl.hidden = false;
     cardEl.classList.toggle('consumed', consumed);
+
+    if (sameCard && state.renderedHandoffCardKey === renderKey && prevIn && (!cardEl.contains || cardEl.contains(prevIn))) {
+      return;
+    }
 
     const commands = Array.isArray(payload.commands) ? payload.commands : [];
     const hasPriv = commands.some((c) => c.risk_badge === 'privileged_or_destructive');
@@ -199,6 +217,19 @@
       ? `<div class="handoff-error-msg">${esc(state.handoffError)}</div>`
       : '';
 
+    // Capture focus + caret/selection so a needed re-render (error text or probe
+    // countdown changing on the same card) does not steal focus from the user.
+    let wasFreeFocused = false;
+    let selStart = null;
+    let selEnd = null;
+    let selDir = 'none';
+    if (sameCard && !controlsDisabled && prevIn && typeof document !== 'undefined' && document.activeElement === prevIn) {
+      wasFreeFocused = true;
+      if (typeof prevIn.selectionStart === 'number') selStart = prevIn.selectionStart;
+      if (typeof prevIn.selectionEnd === 'number') selEnd = prevIn.selectionEnd;
+      if (prevIn.selectionDirection === 'forward' || prevIn.selectionDirection === 'backward') selDir = prevIn.selectionDirection;
+    }
+
     cardEl.innerHTML = `
       <div class="handoff-top">
         <span class="handoff-top-title">${ico('zap', 14)}<span>${esc(payload.title)}</span></span>
@@ -219,6 +250,7 @@
         <button type="button" class="btn soft-ok sm" data-action="ho-send-free"${controlsDisabled ? ' disabled' : ''}>Send</button>
       </div>`;
     state.renderedHandoffCardId = hc.id;
+    state.renderedHandoffCardKey = renderKey;
     const nextRow = el('ho-free-row');
     const nextIn = el('ho-free-in');
     if (nextRow) nextRow.classList.toggle('open', preserveFreeOpen);
@@ -226,6 +258,20 @@
       nextIn.value = '';
     } else if (nextIn && preserveFreeValue) {
       nextIn.value = preserveFreeValue;
+    }
+    if (wasFreeFocused && nextIn && !nextIn.disabled) {
+      try {
+        nextIn.focus({ preventScroll: true });
+      } catch (_) {
+        nextIn.focus();
+      }
+      if (selStart !== null && selEnd !== null && typeof nextIn.setSelectionRange === 'function') {
+        try {
+          nextIn.setSelectionRange(selStart, selEnd, selDir);
+        } catch (_) {
+          // Ignore selection restore failures on inputs that do not support it.
+        }
+      }
     }
   }
 
@@ -396,7 +442,10 @@
           AceLab.renderComposerActions();
         }
         const sc = el('chat-scroll');
-        if (sc) sc.scrollTop = sc.scrollHeight;
+        if (sc) {
+          state.lastAutoChatScrollAt = Date.now();
+          if (sc.scrollTop !== sc.scrollHeight) sc.scrollTop = sc.scrollHeight;
+        }
       } else if (onSameSession && res && res.dispatched && res.delivery === 'queue') {
         clearStaleWaitingExecLiveTurn(sid, false);
         const qid = String(res.queue_id || '').trim();

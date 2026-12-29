@@ -1897,6 +1897,14 @@ func (s *Store) RecordProposalAdjudication(ctx context.Context, id, status, crit
 // adjudicated (adjudicated_at IS NULL) or were deferred due to a dirty worktree with
 // critic_verdict = 'pass' and retry_after_unix <= nowUnix.
 func (s *Store) ListUnadjudicatedProposals(ctx context.Context, projectID string, limit int, nowUnix int64) ([]KnowledgeProposal, error) {
+	return s.ListUnadjudicatedProposalsWithOptions(ctx, projectID, limit, nowUnix, false)
+}
+
+// ListUnadjudicatedProposalsWithOptions extends ListUnadjudicatedProposals. When
+// includeDeferredHuman is true it additionally returns pending proposals previously
+// adjudicated with adjudication_json outcome = 'defer_human' so full-autonomous
+// consolidation can re-adjudicate them.
+func (s *Store) ListUnadjudicatedProposalsWithOptions(ctx context.Context, projectID string, limit int, nowUnix int64, includeDeferredHuman bool) ([]KnowledgeProposal, error) {
 	if limit <= 0 {
 		limit = defaultProposalListLimit
 	} else if limit > maxProposalListLimit {
@@ -1906,7 +1914,7 @@ func (s *Store) ListUnadjudicatedProposals(ctx context.Context, projectID string
 		nowUnix = s.clock.Now().Unix()
 	}
 
-	const unadjudicatedWhere = `
+	where := `
 		status = 'pending'
 		AND (
 			adjudicated_at IS NULL
@@ -1915,7 +1923,12 @@ func (s *Store) ListUnadjudicatedProposals(ctx context.Context, projectID string
 				AND CASE WHEN json_valid(adjudication_json) THEN json_extract(adjudication_json, '$.outcome') END = 'defer_dirty_worktree'
 				AND CASE WHEN json_valid(adjudication_json) THEN json_type(adjudication_json, '$.retry_after_unix') END IN ('integer', 'real')
 				AND CASE WHEN json_valid(adjudication_json) THEN json_extract(adjudication_json, '$.retry_after_unix') END <= ?
-			)
+			)`
+	if includeDeferredHuman {
+		where += `
+			OR CASE WHEN json_valid(adjudication_json) THEN json_extract(adjudication_json, '$.outcome') END = 'defer_human'`
+	}
+	where += `
 		)`
 
 	proj := strings.TrimSpace(projectID)
@@ -1927,7 +1940,7 @@ func (s *Store) ListUnadjudicatedProposals(ctx context.Context, projectID string
 		rows, err = s.reader.QueryContext(ctx,
 			`SELECT `+knowledgeProposalSelectColumns+`
 			 FROM knowledge_proposals
-			 WHERE `+unadjudicatedWhere+`
+			 WHERE `+where+`
 			 ORDER BY created_at ASC, id ASC
 			 LIMIT ?;`,
 			nowUnix, limit,
@@ -1936,7 +1949,7 @@ func (s *Store) ListUnadjudicatedProposals(ctx context.Context, projectID string
 		rows, err = s.reader.QueryContext(ctx,
 			`SELECT `+knowledgeProposalSelectColumns+`
 			 FROM knowledge_proposals
-			 WHERE project_id = ? AND `+unadjudicatedWhere+`
+			 WHERE project_id = ? AND `+where+`
 			 ORDER BY created_at ASC, id ASC
 			 LIMIT ?;`,
 			proj, nowUnix, limit,

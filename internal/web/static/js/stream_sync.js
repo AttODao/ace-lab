@@ -1924,6 +1924,14 @@
         return;
       }
       if (frame.type === 'warning') {
+        const warningSessionId = String(frame.session_id || '').trim();
+        const activeSessionId = String(state.currentSessionId || '').trim();
+        // Scope session-level warnings: never interrupt the user with a global error toast
+        // for a background/other session's warning. Global warnings (no session_id) and
+        // warnings belonging to the active session are still surfaced.
+        if (warningSessionId && activeSessionId && warningSessionId !== activeSessionId) {
+          return;
+        }
         const warningText = String(frame.summary || frame.message || '');
         if (warningText) {
           showToast(warningText, true);

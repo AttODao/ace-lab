@@ -655,6 +655,8 @@
 
   function renderSettingsLearningGroup(s) {
     const autoAdj = typeof s.auto_adjudicate === 'boolean' ? s.auto_adjudicate : true;
+    const fullAutoConsolidate = Boolean(s.full_auto_consolidate);
+    const fullAutoOn = autoAdj && fullAutoConsolidate;
     const autoMacro = typeof s.auto_macro_synthesis === 'boolean' ? s.auto_macro_synthesis : true;
     const rawPrune = Number(s.prune_idle_epochs || 0);
     const pruneVal = Number.isInteger(rawPrune) && (rawPrune === 0 || (rawPrune >= 10 && rawPrune <= 1000)) ? rawPrune : 0;
@@ -680,6 +682,15 @@
           </div>
           <div class="setting-ctrl">
             <button type="button" class="switch-btn${autoAdj ? ' is-on' : ''}" role="switch" aria-checked="${autoAdj ? 'true' : 'false'}" aria-label="${esc(tr('settings.learning.auto_adjudicate.label', 'Auto-adjudicate proposals', '提案の自動審査・適用'))}" data-action="settings-toggle-learning" data-field="auto_adjudicate"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+        <div class="setting-row" data-learning-row="full_auto_consolidate">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.learning.full_auto_consolidate.label', 'Full autonomous consolidation (no manual review)', '完全自律統合（手動確認なし）'))}</div>
+            <div class="setting-desc">${esc(tr('settings.learning.full_auto_consolidate.desc', 'Let the agent adjudicate and apply or reject all knowledge proposals without deferring to manual confirmation (hard safety lints still enforced).', 'ナレッジ提案を人の手動確認に回さず、エージェント側で承認・統合または却下まで完結します（シークレット検査などの安全ガードは維持）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="switch-btn${fullAutoOn ? ' is-on' : ''}" role="switch" aria-checked="${fullAutoOn ? 'true' : 'false'}" aria-label="${esc(tr('settings.learning.full_auto_consolidate.label', 'Full autonomous consolidation (no manual review)', '完全自律統合（手動確認なし）'))}" data-action="settings-toggle-learning" data-field="full_auto_consolidate"><span class="switch-thumb"></span></button>
           </div>
         </div>
         <div class="setting-row" data-learning-row="auto_macro_synthesis">
@@ -2295,9 +2306,29 @@
     },
     'settings-toggle-learning': (target) => {
       const field = String((target && target.dataset && target.dataset.field) || '').trim();
-      if (field !== 'auto_adjudicate' && field !== 'auto_macro_synthesis') return;
-      const curVal = state.settings && typeof state.settings[field] === 'boolean' ? state.settings[field] : true;
-      Promise.resolve(dispatchSettingsPatch({ [field]: !curVal })).catch((err) => showToast((err && err.message) || String(err), true));
+      if (field !== 'auto_adjudicate' && field !== 'full_auto_consolidate' && field !== 'auto_macro_synthesis') return;
+      const cur = (state.settings && typeof state.settings === 'object') ? state.settings : {};
+      const curAdj = typeof cur.auto_adjudicate === 'boolean' ? cur.auto_adjudicate : true;
+      const curFull = Boolean(cur.full_auto_consolidate);
+      let patch;
+      if (field === 'full_auto_consolidate') {
+        // The switch renders as (auto_adjudicate && full_auto_consolidate), so flip that effective state.
+        const nextVal = !(curAdj && curFull);
+        // Turning full auto-consolidation on requires auto-adjudication to be on as well.
+        patch = nextVal === true && !curAdj
+          ? { auto_adjudicate: true, full_auto_consolidate: true }
+          : { full_auto_consolidate: nextVal };
+      } else if (field === 'auto_adjudicate') {
+        const nextVal = !curAdj;
+        // Disabling auto-adjudication implies disabling full autonomous consolidation.
+        patch = nextVal === false && curFull
+          ? { auto_adjudicate: false, full_auto_consolidate: false }
+          : { auto_adjudicate: nextVal };
+      } else {
+        const curVal = typeof cur[field] === 'boolean' ? cur[field] : true;
+        patch = { [field]: !curVal };
+      }
+      Promise.resolve(dispatchSettingsPatch(patch)).catch((err) => showToast((err && err.message) || String(err), true));
     },
     'settings-step-prune-epochs': (target) => {
       const ds = (target && target.dataset) || {};

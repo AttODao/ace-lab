@@ -300,9 +300,21 @@
     document.addEventListener('scroll', (evt) => {
       const target = evt && evt.target;
       const popHost = el('popover-host');
-      if (state.popover && popHost && !popHost.hidden && target !== popHost && !(target && typeof popHost.contains === 'function' && popHost.contains(target))) {
+      if (!state.popover || !popHost || popHost.hidden) return;
+      if (target === popHost || (target && typeof popHost.contains === 'function' && popHost.contains(target))) return;
+      // Programmatic chat streaming auto-scroll must never dismiss a popover.
+      const chatScroll = el('chat-scroll');
+      if (chatScroll && target === chatScroll && state.lastAutoChatScrollAt && (Date.now() - state.lastAutoChatScrollAt) < 250) return;
+      const anchorEl = state.popover.anchorEl;
+      if (anchorEl) {
+        const isRootScroll = target === document || target === document.documentElement || target === document.body || target === window;
+        const targetContainsAnchor = Boolean(target && typeof target.contains === 'function' && target.contains(anchorEl));
+        if (!isRootScroll && !targetContainsAnchor) return;
         AceLab.closePopover(false);
+        return;
       }
+      // Point-based popovers (context menus) close on user-driven scroll.
+      AceLab.closePopover(false);
     }, true);
 
     document.addEventListener('keydown', (evt) => {

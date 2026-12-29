@@ -472,6 +472,7 @@ type rawWebhookSinkConfig struct {
 
 type rawLearningConfig struct {
 	AutoAdjudicate            *bool   `toml:"auto_adjudicate"`
+	FullAutoConsolidate       *bool   `toml:"full_auto_consolidate"`
 	AutoApproveMinScore       *int    `toml:"auto_approve_min_score"`
 	PruneIdleEpochs           *int    `toml:"prune_idle_epochs"`
 	GlobalPruneIdleEpochs     *int    `toml:"global_prune_idle_epochs"`
@@ -706,6 +707,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 	learning := DefaultLearningConfig()
 	if r.Learning != nil {
 		learning.AutoAdjudicate = boolOr(r.Learning.AutoAdjudicate, learning.AutoAdjudicate)
+		learning.FullAutoConsolidate = boolOr(r.Learning.FullAutoConsolidate, learning.FullAutoConsolidate)
 		learning.AutoApproveMinScore = intOr(r.Learning.AutoApproveMinScore, learning.AutoApproveMinScore)
 		learning.PruneIdleEpochs = intOr(r.Learning.PruneIdleEpochs, learning.PruneIdleEpochs)
 		learning.GlobalPruneIdleEpochs = intOr(r.Learning.GlobalPruneIdleEpochs, learning.GlobalPruneIdleEpochs)

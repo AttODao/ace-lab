@@ -12,6 +12,17 @@
 
   const ALWAYS_EXPANDED_RECENT_TURNS = 20;
 
+  // Programmatic auto-scroll helper: marks the timestamp so the capture-phase
+  // document scroll listener (app.js) can distinguish streaming auto-scroll from
+  // user-initiated scrolling and avoid closing open popovers.
+  function scrollChatToBottom(sc) {
+    if (!sc) return;
+    state.lastAutoChatScrollAt = Date.now();
+    if (sc.scrollTop !== sc.scrollHeight) {
+      sc.scrollTop = sc.scrollHeight;
+    }
+  }
+
   function ico(name, size, extra) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
@@ -1004,7 +1015,7 @@
 
     if (contentMutated && state.pinnedToBottom) {
       const sc = el('chat-scroll');
-      if (sc) sc.scrollTop = sc.scrollHeight;
+      scrollChatToBottom(sc);
     }
     updateJumpLiveButton();
   }
@@ -1831,7 +1842,7 @@
           renderTimeline();
           renderComposerActions();
           const sc = el('chat-scroll');
-          if (sc) sc.scrollTop = sc.scrollHeight;
+          scrollChatToBottom(sc);
 
           const created = await existingDraftPromise;
           if (!created || !created.id || (state.cancelledDraftIds && state.cancelledDraftIds.has(sendingDraftId))) {
@@ -1871,7 +1882,7 @@
         renderTimeline();
         renderComposerActions();
         const sc = el('chat-scroll');
-        if (sc) sc.scrollTop = sc.scrollHeight;
+        scrollChatToBottom(sc);
 
         let created;
         try {
@@ -1957,7 +1968,7 @@
       renderTimeline();
       renderComposerActions();
       const sc = el('chat-scroll');
-      if (sc) sc.scrollTop = sc.scrollHeight;
+      scrollChatToBottom(sc);
 
       await postSessionMessage(sendingSid, text, effDelivery, attHashes, clientId, optEntry);
     } catch (err) {
