@@ -1086,7 +1086,17 @@
       ? `<div class="settings-info-banner" role="status" data-plugin-pending-banner="1">${ico('clock', 14)}<span>${esc(tr('settings.plugins.pending_banner', 'Some plugin changes take effect after the next daemon restart.', '一部のプラグイン変更は次回のデーモン再起動後に反映されます。'))}</span></div>`
       : '';
 
-    const catOrder = ['provider', 'acp_adapter', 'workspace', 'integration', 'other'];
+    const catOrder = ['provider', 'acp_adapter', 'models', 'workflow', 'environment', 'ops', 'extension', 'other'];
+    const catFallbacks = {
+      provider: ['Provider', 'プロバイダー'],
+      acp_adapter: ['ACP adapter', 'ACP アダプター'],
+      models: ['Models', 'モデル'],
+      workflow: ['Workflow', 'ワークフロー'],
+      environment: ['Environment', '環境・ワークスペース'],
+      ops: ['Operations', '運用・連携'],
+      extension: ['Extensions', '拡張機能'],
+      other: ['Other', 'その他']
+    };
     const catSet = new Set(catOrder);
     let bodyHTML = '';
     if (plugins.length === 0) {
@@ -1160,7 +1170,8 @@
           </div>`;
         }).filter(Boolean).join('');
 
-        return `<div class="settings-group-kicker">${esc(tr(`settings.plugins.cat.${cat}`, cat, cat))}</div>
+        const catFallback = catFallbacks[cat] || [cat, cat];
+        return `<div class="settings-group-kicker">${esc(tr(`settings.plugins.cat.${cat}`, catFallback[0], catFallback[1]))}</div>
           <div class="settings-group" data-settings-group="plugins-${esc(cat)}">${rowsHTML}</div>`;
       }).filter(Boolean).join('');
     }

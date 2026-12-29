@@ -16827,21 +16827,21 @@ const fixtureSettings = {
   default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'default',
   code_wrap: false, hide_flow_sessions: true, notify_browser: false, notify_sound: false,
   review_swarm_enabled: true, feature_models: {},
-  plugin_enabled: { routerplus: true, 'attodao-workspace': true }
+  plugin_enabled: { 'acme-http': true, 'acme-env': true }
 };
-let routerplusCred = {
-  engine_id: 'routerplus', display_name: 'routerplus', kind: 'openai_http', endpoint_host: 'api.routerplus.test',
-  configured: false, source: 'none', masked_hint: '', external_configured: false, updated_at: 0, plugin_id: 'routerplus'
+let acmeHTTPCred = {
+  engine_id: 'acme-http', display_name: 'acme-http', kind: 'openai_http', endpoint_host: 'api.acme-http.test',
+  configured: false, source: 'none', masked_hint: '', external_configured: false, updated_at: 0, plugin_id: 'acme-http'
 };
 const pluginsFixture = [
   {
-    id: 'routerplus', version: '1.0.0', category: 'provider', description: 'RouterPlus HTTP engine',
+    id: 'acme-http', version: '1.0.0', category: 'provider', description: 'Acme HTTP engine',
     enabled: true, manifest_enabled: true, saved_enabled: true, pending_restart: true,
-    provided_engines: ['routerplus'], provided_models_count: 1, provided_buckets_count: 1,
+    provided_engines: ['acme-http'], provided_models_count: 1, provided_buckets_count: 1,
     provided_presets_count: 3, provided_jobs_count: 0, has_credentials: true
   },
   {
-    id: 'attodao-workspace', version: '1.0.0', category: 'workspace', description: 'AttoDao workspace plugin',
+    id: 'acme-env', version: '1.0.0', category: 'environment', description: 'Acme environment plugin',
     enabled: true, manifest_enabled: true, saved_enabled: true, pending_restart: false,
     provided_engines: [], provided_models_count: 0, provided_buckets_count: 0,
     provided_presets_count: 0, provided_jobs_count: 0, has_credentials: false
@@ -16858,7 +16858,7 @@ const buildSettingsResp = () => ({
   feature_slots: buildFeatureSlots(),
   available_models: [cloneObj(modelA)],
   review_available_models: [cloneObj(modelA), cloneObj(modelRO)],
-  engine_credentials: [cloneObj(routerplusCred)],
+  engine_credentials: [cloneObj(acmeHTTPCred)],
   plugins: cloneObj(pluginsFixture),
   plugin_boot_fallback_error: 'simulated plugin fallback',
   system_info: { engines_count: 2, projects_count: 0, quota_mode: 'local', auth_enabled: false, archive_attached: false, disallow_models_count: 0 }
@@ -16915,20 +16915,20 @@ const ctx = {
       settingsRevision++;
       return makeResp(200, buildSettingsResp());
     }
-    if (method === 'POST' && url === '/api/v1/settings/engines/routerplus/api-key/test') {
+    if (method === 'POST' && url === '/api/v1/settings/engines/acme-http/api-key/test') {
       return makeResp(200, { ok: true, status_code: 200, latency_ms: 42, message: 'endpoint responded with HTTP 200' });
     }
-    if (method === 'PUT' && url === '/api/v1/settings/engines/routerplus/api-key') {
-      routerplusCred = Object.assign({}, routerplusCred, {
+    if (method === 'PUT' && url === '/api/v1/settings/engines/acme-http/api-key') {
+      acmeHTTPCred = Object.assign({}, acmeHTTPCred, {
         configured: true, source: 'settings_ui', masked_hint: '••••3456', updated_at: 1700000900
       });
-      return makeResp(200, cloneObj(routerplusCred));
+      return makeResp(200, cloneObj(acmeHTTPCred));
     }
-    if (method === 'DELETE' && url === '/api/v1/settings/engines/routerplus/api-key') {
-      routerplusCred = Object.assign({}, routerplusCred, {
+    if (method === 'DELETE' && url === '/api/v1/settings/engines/acme-http/api-key') {
+      acmeHTTPCred = Object.assign({}, acmeHTTPCred, {
         configured: false, source: 'none', masked_hint: '', updated_at: 0
       });
-      return makeResp(200, cloneObj(routerplusCred));
+      return makeResp(200, cloneObj(acmeHTTPCred));
     }
     if (method === 'GET' && url.startsWith('/api/v1/sessions/s1/evidence')) return makeResp(200, { captures: [] });
     if (method === 'GET' && url.startsWith('/api/v1/sessions/s1')) return makeResp(200, { session: sessS1, events: [], checkpoints: [], prompt_queue: [] });
@@ -16984,6 +16984,8 @@ const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.reso
   assert(html.includes('data-slot-row="review"'), 'rendered #settings-host missing data-slot-row="review"');
   assert(html.includes('data-slot-row="swarm_lens"'), 'rendered #settings-host missing data-slot-row="swarm_lens"');
   assert(html.includes('data-field="review_swarm_enabled"'), 'rendered #settings-host missing data-field="review_swarm_enabled"');
+  assert(html.includes('data-settings-group="plugins-provider"'), 'rendered #settings-host missing data-settings-group="plugins-provider"');
+  assert(html.includes('data-settings-group="plugins-environment"'), 'rendered #settings-host missing data-settings-group="plugins-environment"');
 
   // 4. Read-only review model catalog scoping.
   assert.strictEqual(typeof AceLab.settingsAvailableModelsForSlot, 'function', 'settingsAvailableModelsForSlot must be exported on AceLab');
@@ -17002,18 +17004,18 @@ const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.reso
   assert.deepStrictEqual(JSON.parse(reviewTogglePatches[0].body), { review_swarm_enabled: false }, 'review_swarm_enabled PATCH body');
 
   // 6. Provider credential CRUD.
-  AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'routerplus' } });
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'acme-http' } });
   await flush(32);
-  assert.strictEqual(fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/routerplus/api-key').length, 0, 'empty draft save sends 0 PUT requests');
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/acme-http/api-key').length, 0, 'empty draft save sends 0 PUT requests');
 
   const credInputTarget = {
-    id: 'settings-cred-input-routerplus', tagName: 'INPUT',
-    dataset: { settingsCredInput: 'routerplus' }, value: 'sk-test-secret-123456',
-    getAttribute: (k) => (k === 'data-settings-cred-input' ? 'routerplus' : null)
+    id: 'settings-cred-input-acme-http', tagName: 'INPUT',
+    dataset: { settingsCredInput: 'acme-http' }, value: 'sk-test-secret-123456',
+    getAttribute: (k) => (k === 'data-settings-cred-input' ? 'acme-http' : null)
   };
   (docListeners.input || []).forEach(fn => fn({ target: credInputTarget }));
   await flush(16);
-  assert.strictEqual(AceLab.state.credentialDrafts.routerplus, 'sk-test-secret-123456', 'input updates state.credentialDrafts.routerplus');
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', "input updates state.credentialDrafts['acme-http']");
   for (const [k, v] of storageMap.entries()) {
     assert(!String(k).includes('sk-test-secret') && !String(v).includes('sk-test-secret'), 'credential draft must never be stored in localStorage: ' + k);
   }
@@ -17028,37 +17030,37 @@ const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.reso
     })
   });
   await flush(64);
-  assert.strictEqual(AceLab.state.credentialDrafts.routerplus, 'sk-test-secret-123456', 'credential draft survives WS settings_updated re-render');
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', 'credential draft survives WS settings_updated re-render');
 
-  AceLab.handleActionClick({ dataset: { action: 'settings-cred-test', engineId: 'routerplus' } });
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-test', engineId: 'acme-http' } });
   await flush(64);
-  const testPosts = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/settings/engines/routerplus/api-key/test');
+  const testPosts = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/settings/engines/acme-http/api-key/test');
   assert.strictEqual(testPosts.length, 1, 'settings-cred-test sends 1 POST');
   assert.deepStrictEqual(JSON.parse(testPosts[0].body), { api_key: 'sk-test-secret-123456' }, 'settings-cred-test POST body');
   assert(getEl('settings-host').innerHTML.includes('settings-cred-feedback is-ok'), 'settings-cred-test renders settings-cred-feedback is-ok');
 
-  AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'routerplus' } });
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'acme-http' } });
   await flush(64);
-  const savePuts = fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/routerplus/api-key');
+  const savePuts = fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/acme-http/api-key');
   assert.strictEqual(savePuts.length, 1, 'settings-cred-save sends 1 PUT');
   assert.deepStrictEqual(JSON.parse(savePuts[0].body), { api_key: 'sk-test-secret-123456' }, 'settings-cred-save PUT body');
-  assert.strictEqual(AceLab.state.credentialDrafts.routerplus, undefined, 'settings-cred-save clears credentialDrafts.routerplus');
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], undefined, "settings-cred-save clears credentialDrafts['acme-http']");
   const htmlAfterSave = getEl('settings-host').innerHTML;
   assert(htmlAfterSave.includes('••••3456'), 'rendered #settings-host shows masked hint ••••3456 after save');
   assert(htmlAfterSave.includes('settings-cred-clear'), 'rendered #settings-host shows settings-cred-clear after save');
 
-  AceLab.handleActionClick({ dataset: { action: 'settings-cred-clear', engineId: 'routerplus' } });
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-clear', engineId: 'acme-http' } });
   await flush(64);
-  const clearDeletes = fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings/engines/routerplus/api-key');
+  const clearDeletes = fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings/engines/acme-http/api-key');
   assert.strictEqual(clearDeletes.length, 1, 'settings-cred-clear sends 1 DELETE');
 
-  // 7. Plugin toggle -> exact PATCH { plugin_enabled: { routerplus: false } }.
+  // 7. Plugin toggle -> exact PATCH { plugin_enabled: { 'acme-http': false } }.
   const patchesBeforePluginToggle = fetchCalls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
-  AceLab.handleActionClick({ dataset: { action: 'settings-plugin-toggle', pluginId: 'routerplus', savedEnabled: '1' } });
+  AceLab.handleActionClick({ dataset: { action: 'settings-plugin-toggle', pluginId: 'acme-http', savedEnabled: '1' } });
   await flush(64);
   const pluginPatches = fetchCalls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').slice(patchesBeforePluginToggle);
   assert.strictEqual(pluginPatches.length, 1, 'settings-plugin-toggle sends 1 PATCH');
-  assert.deepStrictEqual(JSON.parse(pluginPatches[0].body), { plugin_enabled: { routerplus: false } }, 'settings-plugin-toggle PATCH body');
+  assert.deepStrictEqual(JSON.parse(pluginPatches[0].body), { plugin_enabled: { 'acme-http': false } }, 'settings-plugin-toggle PATCH body');
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
