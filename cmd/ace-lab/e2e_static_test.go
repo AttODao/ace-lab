@@ -584,7 +584,7 @@ func TestCompiledStaticBinaryDaemonLifecycleGracefulShutdownAndRSS(t *testing.T)
 		"--config-dir", attodaoCopy,
 		"--base-models-dir", baseModelsDir,
 	}, baseEnv)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	out, errout, code = e2eRunCmd(t, aceLabBin, []string{
@@ -593,7 +593,7 @@ func TestCompiledStaticBinaryDaemonLifecycleGracefulShutdownAndRSS(t *testing.T)
 		"--base-models-dir", baseModelsDir,
 		"--plugin-dir", attodaoPluginsDir,
 	}, baseEnv)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "8 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + ext-plugins exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
