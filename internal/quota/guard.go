@@ -13,6 +13,148 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 )
 
+// ErrSoftQuotaFallback indicates a soft daily quota limit was reached and the caller
+// should fall back to an alternate engine/model rather than waiting on exhaustion.
+// It intentionally does not wrap ErrQuotaExhausted so IsWaitableExhaustion returns false.
+var ErrSoftQuotaFallback = errors.New("quota: soft daily limit reached; fallback required")
+
+// DetailedUsage captures structured request, token, and estimated USD usage totals.
+type DetailedUsage struct {
+	Requests            int64   `json:"requests"`
+	UncachedInputTokens int64   `json:"uncached_input_tokens"`
+	CachedInputTokens   int64   `json:"cached_input_tokens"`
+	OutputTokens        int64   `json:"output_tokens"`
+	ReasoningTokens     int64   `json:"reasoning_tokens"`
+	EstimatedUSD        float64 `json:"estimated_usd"`
+}
+
+// UsageStore persists and queries hourly aggregated bucket usage totals.
+type UsageStore interface {
+	AddHourlyUsage(ctx context.Context, bucket string, hourUnix int64, delta DetailedUsage, nowUnix int64) error
+	QueryUsageWindow(ctx context.Context, bucket string, sinceHourUnix, untilHourUnix int64) (DetailedUsage, error)
+}
+
+// BucketPolicy describes resolved quota enforcement, fallback, and pricing policy for an engine/model.
+type BucketPolicy struct {
+	Bucket                 string  `json:"bucket"`
+	Mode                   string  `json:"mode"`
+	WaitOnExhaustion       bool    `json:"wait_on_exhaustion"`
+	FallbackEngine         string  `json:"fallback_engine,omitempty"`
+	FallbackModel          string  `json:"fallback_model,omitempty"`
+	FallbackEffort         string  `json:"fallback_effort,omitempty"`
+	PricingInputPerM       float64 `json:"pricing_input_per_m,omitempty"`
+	PricingCachedInputPerM float64 `json:"pricing_cached_input_per_m,omitempty"`
+	PricingOutputPerM      float64 `json:"pricing_output_per_m,omitempty"`
+	DailyCostUSDLimit      float64 `json:"daily_cost_usd_limit,omitempty"`
+	Rolling24hCostUSDLimit float64 `json:"rolling_24h_cost_usd_limit,omitempty"`
+	MonthlyCostUSDLimit    float64 `json:"monthly_cost_usd_limit,omitempty"`
+	SoftDailyLimit         bool    `json:"soft_daily_limit,omitempty"`
+	OnSoftDailyLimit       string  `json:"on_soft_daily_limit,omitempty"`
+}
+
+// BucketPolicyInspector exposes resolved per-bucket quota policy for an engine/model pair.
+type BucketPolicyInspector interface {
+	InspectBucketPolicy(engineID, modelID string) (BucketPolicy, bool)
+}
+
+// DetailedUsageRecorder records structured token and estimated USD usage for a bucket.
+type DetailedUsageRecorder interface {
+	RecordDetailedUsage(ctx context.Context, bucket string, usage DetailedUsage) error
+}
+
+// TTLRatelimitRecorder trips a bucket's HTTP 429 cooldown with an explicit TTL.
+type TTLRatelimitRecorder interface {
+	Record429WithTTL(bucket string, ttl time.Duration)
+}
+
+// BucketTelemetry captures comprehensive per-bucket quota status, spend windows,
+// cache efficiency, and fallback routing metadata for observability.
+type BucketTelemetry struct {
+	Bucket             string     `json:"bucket"`
+	Mode               string     `json:"mode"`
+	Allowed            bool       `json:"allowed"`
+	QuotaWarning       bool       `json:"quota_warning"`
+	RemainingRatio     float64    `json:"remaining_ratio"`
+	Reason             string     `json:"reason,omitempty"`
+	ResetAt            *time.Time `json:"reset_at,omitempty"`
+	DailyUsedUSD       float64    `json:"daily_used_usd"`
+	DailyLimitUSD      float64    `json:"daily_limit_usd"`
+	SoftDailyLimit     bool       `json:"soft_daily_limit"`
+	Rolling24hUsedUSD  float64    `json:"rolling_24h_used_usd"`
+	Rolling24hLimitUSD float64    `json:"rolling_24h_limit_usd"`
+	MonthlyUsedUSD     float64    `json:"monthly_used_usd"`
+	MonthlyLimitUSD    float64    `json:"monthly_limit_usd"`
+	BillingCycleStart  *time.Time `json:"billing_cycle_start,omitempty"`
+	BillingCycleEnd    *time.Time `json:"billing_cycle_end,omitempty"`
+	CacheHitRatio24h   float64    `json:"cache_hit_ratio_24h"`
+	FallbackEngine     string     `json:"fallback_engine,omitempty"`
+	FallbackModel      string     `json:"fallback_model,omitempty"`
+	FallbackEffort     string     `json:"fallback_effort,omitempty"`
+}
+
+// TelemetrySnapshotter returns a deterministic per-bucket telemetry snapshot.
+type TelemetrySnapshotter interface {
+	BucketTelemetrySnapshot(ctx context.Context) []BucketTelemetry
+}
+
+// EstimateCostUSD normalizes token counts, attributes any excess total tokens beyond
+// prompt+completion as reasoning tokens billed at the output rate, and estimates USD cost.
+func EstimateCostUSD(
+	promptTokens, cachedPromptTokens, completionTokens, totalTokens int64,
+	pricingInputPerM, pricingCachedPerM, pricingOutputPerM float64,
+) (DetailedUsage, float64) {
+	if promptTokens < 0 {
+		promptTokens = 0
+	}
+	if cachedPromptTokens < 0 {
+		cachedPromptTokens = 0
+	}
+	if completionTokens < 0 {
+		completionTokens = 0
+	}
+	if totalTokens < 0 {
+		totalTokens = 0
+	}
+
+	cached := cachedPromptTokens
+	if cached > promptTokens {
+		cached = promptTokens
+	}
+	uncached := promptTokens - cached
+
+	var excess int64
+	if totalTokens > promptTokens && totalTokens-promptTokens > completionTokens {
+		excess = totalTokens - promptTokens - completionTokens
+	}
+	effectiveOut := completionTokens + excess
+
+	inPerM := sanitizePositiveFloat(pricingInputPerM)
+	cachedPerM := sanitizePositiveFloat(pricingCachedPerM)
+	outPerM := sanitizePositiveFloat(pricingOutputPerM)
+
+	cost := (float64(uncached)*inPerM + float64(cached)*cachedPerM + float64(effectiveOut)*outPerM) / 1e6
+	if math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 {
+		cost = 0
+	}
+
+	usage := DetailedUsage{
+		Requests:            1,
+		UncachedInputTokens: uncached,
+		CachedInputTokens:   cached,
+		OutputTokens:        completionTokens,
+		ReasoningTokens:     excess,
+		EstimatedUSD:        cost,
+	}
+	return usage, cost
+}
+
+func sanitizePositiveFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
 // Status describes the result of a pre-turn quota check or current bucket snapshot.
 type Status struct {
 	Allowed        bool       `json:"allowed"`
@@ -291,13 +433,22 @@ func (g *CommandQuotaGuard) RecordUsage(bucket string, tokens int64, costUSD flo
 
 // Record429 trips the per-bucket cooldown breaker for CircuitBreaker429S (no-op for unlimited buckets).
 func (g *CommandQuotaGuard) Record429(bucket string) {
-	if strings.TrimSpace(bucket) == "" || isUnlimitedBucket(g.cfg, g.engines, bucket) {
+	g.Record429WithTTL(bucket, 0)
+}
+
+// Record429WithTTL trips the per-bucket cooldown breaker for ttl (defaulting to
+// CircuitBreaker429S when ttl <= 0; no-op for blank or unlimited buckets).
+func (g *CommandQuotaGuard) Record429WithTTL(bucket string, ttl time.Duration) {
+	b := strings.TrimSpace(bucket)
+	if b == "" || isUnlimitedBucket(g.cfg, g.engines, b) {
 		return
 	}
-	ttl := time.Duration(g.cfg.CircuitBreaker429S) * time.Second
+	if ttl <= 0 {
+		ttl = time.Duration(g.cfg.CircuitBreaker429S) * time.Second
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.cooldowns.trip(bucket, g.clock.Now(), ttl)
+	g.cooldowns.trip(b, g.clock.Now(), ttl)
 }
 
 // Snapshot returns the last cached bucket statuses sorted by bucket name.
@@ -483,13 +634,22 @@ func (g *BudgetRateGuard) RecordUsage(bucket string, tokens int64, costUSD float
 // Record429 trips the per-bucket cooldown circuit breaker for CircuitBreaker429S seconds
 // (no-op for unlimited buckets).
 func (g *BudgetRateGuard) Record429(bucket string) {
-	if strings.TrimSpace(bucket) == "" || isUnlimitedBucket(g.cfg, g.engines, bucket) {
+	g.Record429WithTTL(bucket, 0)
+}
+
+// Record429WithTTL trips the per-bucket cooldown circuit breaker for ttl (defaulting to
+// CircuitBreaker429S when ttl <= 0; no-op for blank or unlimited buckets).
+func (g *BudgetRateGuard) Record429WithTTL(bucket string, ttl time.Duration) {
+	b := strings.TrimSpace(bucket)
+	if b == "" || isUnlimitedBucket(g.cfg, g.engines, b) {
 		return
 	}
-	ttl := time.Duration(g.cfg.CircuitBreaker429S) * time.Second
+	if ttl <= 0 {
+		ttl = time.Duration(g.cfg.CircuitBreaker429S) * time.Second
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.cooldowns.trip(bucket, g.clock.Now(), ttl)
+	g.cooldowns.trip(b, g.clock.Now(), ttl)
 }
 
 // Snapshot returns current budget utilization and any active 429 cooldown buckets.
@@ -613,7 +773,13 @@ type CacheInvalidator interface {
 	InvalidateCache()
 }
 
-var _ CacheInvalidator = (*CommandQuotaGuard)(nil)
+var (
+	_ Guard                = (*CommandQuotaGuard)(nil)
+	_ CacheInvalidator     = (*CommandQuotaGuard)(nil)
+	_ TTLRatelimitRecorder = (*CommandQuotaGuard)(nil)
+	_ Guard                = (*BudgetRateGuard)(nil)
+	_ TTLRatelimitRecorder = (*BudgetRateGuard)(nil)
+)
 
 // WaitOptions configures quota exhaustion waiting behavior in WaitUntilAvailable.
 type WaitOptions struct {

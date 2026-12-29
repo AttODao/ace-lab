@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -1173,4 +1174,643 @@ func TestWaitUntilAvailable(t *testing.T) {
 			t.Fatalf("past reset sleeps = %v, want [60s]", pastSleeps)
 		}
 	})
+}
+
+type fakeUsageStore struct {
+	rows     map[string]map[int64]DetailedUsage
+	addErr   error
+	queryErr error
+	addCalls int
+}
+
+func newFakeUsageStore() *fakeUsageStore {
+	return &fakeUsageStore{rows: make(map[string]map[int64]DetailedUsage)}
+}
+
+func (f *fakeUsageStore) AddHourlyUsage(_ context.Context, bucket string, hourUnix int64, delta DetailedUsage, _ int64) error {
+	f.addCalls++
+	if f.addErr != nil {
+		return f.addErr
+	}
+	if f.rows[bucket] == nil {
+		f.rows[bucket] = make(map[int64]DetailedUsage)
+	}
+	f.rows[bucket][hourUnix] = addDetailedUsage(f.rows[bucket][hourUnix], delta)
+	return nil
+}
+
+func (f *fakeUsageStore) QueryUsageWindow(_ context.Context, bucket string, sinceHourUnix, untilHourUnix int64) (DetailedUsage, error) {
+	if f.queryErr != nil {
+		return DetailedUsage{}, f.queryErr
+	}
+	var out DetailedUsage
+	for h, u := range f.rows[bucket] {
+		if h >= sinceHourUnix && h < untilHourUnix {
+			out = addDetailedUsage(out, u)
+		}
+	}
+	return out, nil
+}
+
+func TestCompositeGuardExplicitBucketPrecedenceOverModelGlobs(t *testing.T) {
+	isolateEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC))
+
+	engines := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"api-direct": {Command: "api-cli", QuotaBucket: "api:direct"},
+			"multi-cli":  {Command: "multi-cli", QuotaBucket: "legacy:default"},
+			"local":      {Command: "local-cli", UnlimitedQuota: true},
+		},
+	}
+	qcfg := config.QuotaConfig{
+		Mode:               "command",
+		MinRemainingRatio:  0.05,
+		WarnRemainingRatio: 0.30,
+		CircuitBreaker429S: 120,
+		ProbeCommand:       []string{"usage-cli", "--json"},
+		ProbeCacheTTLS:     300,
+		BucketModelGlobs: map[string][]string{
+			"agy:claude": {"*claude*"},
+			"agy:gemini": {"*gemini*"},
+		},
+		Buckets: map[string]config.QuotaBucketConfig{
+			"api:direct": {
+				Mode:               "budget_rate",
+				DailyCostUSDLimit:  10.0,
+				WarnRemainingRatio: 0.30,
+				BillingCycleDay:    1,
+				BillingTimezone:    "UTC",
+			},
+		},
+	}
+
+	var probeCalls atomic.Int32
+	cmdGuard := NewCommandQuotaGuard(qcfg, engines, WithCommandClock(fc), WithProbeRunner(func(_ context.Context, _ []string) ([]byte, error) {
+		probeCalls.Add(1)
+		return []byte(`{"agy:claude":0.01,"agy:gemini":0.80}`), nil
+	}))
+	cg := NewCompositeGuard(qcfg, engines, nil, WithCompositeClock(fc), WithDefaultGuard(cmdGuard))
+
+	// Legacy ResolveBucket remains unchanged (globs checked first).
+	legacyBucket, err := ResolveBucket(engines.Engines["api-direct"], qcfg, "model-claude-sonnet")
+	if err != nil || legacyBucket != "agy:claude" {
+		t.Fatalf("legacy ResolveBucket = (%q, %v), want (\"agy:claude\", nil)", legacyBucket, err)
+	}
+
+	// CompositeGuard must route api-direct + *claude* to explicit cfg.Buckets["api:direct"]
+	// BEFORE checking BucketModelGlobs, so exhausted agy:claude does NOT block api-direct and
+	// 0 probe calls occur.
+	stAPI, err := cg.CheckBeforeTurn(ctx, "api-direct", "model-claude-sonnet")
+	if err != nil || !stAPI.Allowed || stAPI.Bucket != "api:direct" || probeCalls.Load() != 0 {
+		t.Fatalf("api-direct check = (%+v, %v, probes=%d), want Allowed on api:direct with 0 probes", stAPI, err, probeCalls.Load())
+	}
+
+	// Engine whose QuotaBucket is NOT in cfg.Buckets falls back to ResolveBucket -> BucketModelGlobs -> defaultGuard.
+	stMultiCla, err := cg.CheckBeforeTurn(ctx, "multi-cli", "model-claude-sonnet")
+	if !errors.Is(err, ErrQuotaExhausted) || stMultiCla.Allowed || stMultiCla.Bucket != "agy:claude" {
+		t.Fatalf("multi-cli claude check = (%+v, %v), want ErrQuotaExhausted on agy:claude", stMultiCla, err)
+	}
+	stMultiGem, err := cg.CheckBeforeTurn(ctx, "multi-cli", "model-gemini-pro")
+	if err != nil || !stMultiGem.Allowed || stMultiGem.Bucket != "agy:gemini" || stMultiGem.RemainingRatio != 0.80 {
+		t.Fatalf("multi-cli gemini check = (%+v, %v), want Allowed 0.80 on agy:gemini", stMultiGem, err)
+	}
+
+	// InvalidateCache forwards to defaultGuard.
+	if probeCalls.Load() != 1 {
+		t.Fatalf("probeCalls before InvalidateCache = %d, want 1", probeCalls.Load())
+	}
+	cg.InvalidateCache()
+	stMultiGem2, err := cg.CheckBeforeTurn(ctx, "multi-cli", "model-gemini-pro")
+	if err != nil || !stMultiGem2.Allowed || probeCalls.Load() != 2 {
+		t.Fatalf("after InvalidateCache = (%+v, %v, probes=%d), want Allowed with 2 probes", stMultiGem2, err, probeCalls.Load())
+	}
+
+	// Unknown engine fails closed; unlimited engine is always allowed.
+	if stUnk, uerr := cg.CheckBeforeTurn(ctx, "missing-engine", "m"); !errors.Is(uerr, ErrQuotaProbeFailed) || stUnk.Allowed {
+		t.Fatalf("unknown engine = (%+v, %v), want ErrQuotaProbeFailed", stUnk, uerr)
+	}
+	if stLoc, lerr := cg.CheckBeforeTurn(ctx, "local", "m"); lerr != nil || !stLoc.Allowed || stLoc.Bucket != "unlimited" {
+		t.Fatalf("unlimited engine = (%+v, %v), want Allowed unlimited", stLoc, lerr)
+	}
+}
+
+func TestCompositeGuardSoftDailyFallbackWarnAndHardLimits(t *testing.T) {
+	isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+	store := newFakeUsageStore()
+
+	engines := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"eng-fallback": {Command: "cli", QuotaBucket: "b:fallback"},
+			"eng-warn":     {Command: "cli", QuotaBucket: "b:warn"},
+			"eng-hard":     {Command: "cli", QuotaBucket: "b:hard"},
+		},
+	}
+	qcfg := config.QuotaConfig{
+		Mode:               "budget_rate",
+		WarnRemainingRatio: 0.30,
+		CircuitBreaker429S: 60,
+		Buckets: map[string]config.QuotaBucketConfig{
+			"b:fallback": {
+				Mode:                   "budget_rate",
+				DailyCostUSDLimit:      5.0,
+				Rolling24hCostUSDLimit: 8.0,
+				MonthlyCostUSDLimit:    15.0,
+				SoftDailyLimit:         true,
+				OnSoftDailyLimit:       "fallback",
+				WarnRemainingRatio:     0.30,
+				BillingCycleDay:        1,
+				BillingTimezone:        "UTC",
+				FallbackEngine:         "fallback-local",
+				FallbackModel:          "model-fast",
+				FallbackEffort:         "low",
+			},
+			"b:warn": {
+				Mode:               "budget_rate",
+				DailyCostUSDLimit:  5.0,
+				SoftDailyLimit:     true,
+				OnSoftDailyLimit:   "warn",
+				WarnRemainingRatio: 0.30,
+				BillingCycleDay:    1,
+				BillingTimezone:    "UTC",
+			},
+			"b:hard": {
+				Mode:               "budget_rate",
+				DailyTokenLimit:    1000,
+				MonthlyTokenLimit:  2500,
+				SoftDailyLimit:     false,
+				WarnRemainingRatio: 0.30,
+				BillingCycleDay:    1,
+				BillingTimezone:    "UTC",
+			},
+		},
+	}
+
+	cg := NewCompositeGuard(qcfg, engines, store, WithCompositeClock(fc))
+
+	// 1. Soft daily fallback returns ErrSoftQuotaFallback with IsWaitableExhaustion == false.
+	if err := cg.RecordDetailedUsage(ctx, "b:fallback", DetailedUsage{
+		Requests:            1,
+		UncachedInputTokens: 600,
+		CachedInputTokens:   400,
+		OutputTokens:        200,
+		EstimatedUSD:        5.0,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage(b:fallback): %v", err)
+	}
+	wantDayEnd := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	stSoft, errSoft := cg.CheckBeforeTurn(ctx, "eng-fallback", "m1")
+	if !errors.Is(errSoft, ErrSoftQuotaFallback) {
+		t.Fatalf("soft daily err = %v, want ErrSoftQuotaFallback", errSoft)
+	}
+	if errors.Is(errSoft, ErrQuotaExhausted) || IsWaitableExhaustion(errSoft) {
+		t.Fatalf("ErrSoftQuotaFallback must NOT wrap ErrQuotaExhausted or be waitable: err=%v", errSoft)
+	}
+	if stSoft.Allowed || !stSoft.QuotaWarning || stSoft.ResetAt == nil || !stSoft.ResetAt.Equal(wantDayEnd) {
+		t.Fatalf("soft daily status = %+v, want Allowed=false QuotaWarning=true ResetAt=%v", stSoft, wantDayEnd)
+	}
+
+	// WaitUntilAvailable must NOT sleep on ErrSoftQuotaFallback even when WaitOnExhaustion=true.
+	var sleeps int
+	_, waitErr := WaitUntilAvailable(ctx, cg, "eng-fallback", "m1", WaitOptions{
+		WaitOnExhaustion: true,
+		Clock:            fc,
+		Sleep: func(_ context.Context, _ time.Duration) error {
+			sleeps++
+			return nil
+		},
+	})
+	if !errors.Is(waitErr, ErrSoftQuotaFallback) || sleeps != 0 {
+		t.Fatalf("WaitUntilAvailable(soft fallback) = (%v, sleeps=%d), want ErrSoftQuotaFallback with 0 sleeps", waitErr, sleeps)
+	}
+
+	// 2. Rolling 24h hard limit takes precedence over soft daily fallback and IS waitable.
+	if err := cg.RecordDetailedUsage(ctx, "b:fallback", DetailedUsage{Requests: 1, EstimatedUSD: 3.0}); err != nil {
+		t.Fatalf("RecordDetailedUsage(rolling24h): %v", err)
+	}
+	wantRollingReset := time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC)
+	stRoll, errRoll := cg.CheckBeforeTurn(ctx, "eng-fallback", "m1")
+	if !errors.Is(errRoll, ErrQuotaExhausted) || !IsWaitableExhaustion(errRoll) || errors.Is(errRoll, ErrSoftQuotaFallback) {
+		t.Fatalf("rolling 24h err = %v, want waitable ErrQuotaExhausted", errRoll)
+	}
+	if stRoll.Allowed || stRoll.ResetAt == nil || !stRoll.ResetAt.Equal(wantRollingReset) {
+		t.Fatalf("rolling 24h status = %+v, want Allowed=false ResetAt=%v", stRoll, wantRollingReset)
+	}
+
+	// 3. Advance 25 hours so daily & rolling 24h clear, then cross monthly hard limit ($15).
+	fc.Advance(25 * time.Hour) // 2026-12-16 11:30 UTC
+	if err := cg.RecordDetailedUsage(ctx, "b:fallback", DetailedUsage{Requests: 1, EstimatedUSD: 7.0}); err != nil {
+		t.Fatalf("RecordDetailedUsage(monthly): %v", err)
+	}
+	wantCycleEnd := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	stMon, errMon := cg.CheckBeforeTurn(ctx, "eng-fallback", "m1")
+	if !errors.Is(errMon, ErrQuotaExhausted) || !IsWaitableExhaustion(errMon) || stMon.Allowed {
+		t.Fatalf("monthly hard stop = (%+v, %v), want waitable ErrQuotaExhausted", stMon, errMon)
+	}
+	if stMon.ResetAt == nil || !stMon.ResetAt.Equal(wantCycleEnd) {
+		t.Fatalf("monthly ResetAt = %v, want %v", stMon.ResetAt, wantCycleEnd)
+	}
+
+	// 4. Soft daily warn allows with QuotaWarning=true.
+	cg.RecordUsage("b:warn", 100, 5.5)
+	stWarn, errWarn := cg.CheckBeforeTurn(ctx, "eng-warn", "m1")
+	if errWarn != nil || !stWarn.Allowed || !stWarn.QuotaWarning || stWarn.Bucket != "b:warn" {
+		t.Fatalf("soft daily warn = (%+v, %v), want Allowed=true QuotaWarning=true", stWarn, errWarn)
+	}
+
+	// 5. Hard daily token limit and hard monthly token limit both return waitable ErrQuotaExhausted.
+	cg.RecordUsage("b:hard", 1000, 0)
+	if stHT, errHT := cg.CheckBeforeTurn(ctx, "eng-hard", "m1"); !errors.Is(errHT, ErrQuotaExhausted) || !IsWaitableExhaustion(errHT) || stHT.Allowed {
+		t.Fatalf("hard daily token = (%+v, %v), want waitable ErrQuotaExhausted", stHT, errHT)
+	}
+	fc.Advance(24 * time.Hour)
+	cg.RecordUsage("b:hard", 900, 0)
+	fc.Advance(24 * time.Hour)
+	cg.RecordUsage("b:hard", 600, 0) // daily=600 < 1000, monthly=2500 >= 2500
+	if stMT, errMT := cg.CheckBeforeTurn(ctx, "eng-hard", "m1"); !errors.Is(errMT, ErrQuotaExhausted) || !IsWaitableExhaustion(errMT) || stMT.Allowed {
+		t.Fatalf("hard monthly token = (%+v, %v), want waitable ErrQuotaExhausted", stMT, errMT)
+	}
+
+	// 6. Store query failure fails closed with ErrQuotaProbeFailed.
+	store.queryErr = errors.New("sqlite busy")
+	if stErr, qerr := cg.CheckBeforeTurn(ctx, "eng-warn", "m1"); !errors.Is(qerr, ErrQuotaProbeFailed) || stErr.Allowed {
+		t.Fatalf("store error = (%+v, %v), want ErrQuotaProbeFailed", stErr, qerr)
+	}
+	store.queryErr = nil
+}
+
+func TestBillingCycleWindowCalendarBoundaries(t *testing.T) {
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatalf("LoadLocation(Asia/Tokyo): %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		now       time.Time
+		cycleDay  int
+		loc       *time.Location
+		wantStart time.Time
+		wantEnd   time.Time
+	}{
+		// Non-leap Feb 2027 (28 days), UTC
+		{
+			name:      "utc_day31_feb2027_before_anchor",
+			now:       time.Date(2027, 2, 15, 12, 0, 0, 0, time.UTC),
+			cycleDay:  31,
+			loc:       time.UTC,
+			wantStart: time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2027, 2, 28, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day31_feb2027_on_anchor",
+			now:       time.Date(2027, 2, 28, 0, 0, 0, 0, time.UTC),
+			cycleDay:  31,
+			loc:       time.UTC,
+			wantStart: time.Date(2027, 2, 28, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2027, 3, 31, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day30_feb2027_before_anchor",
+			now:       time.Date(2027, 2, 27, 23, 59, 59, 0, time.UTC),
+			cycleDay:  30,
+			loc:       time.UTC,
+			wantStart: time.Date(2027, 1, 30, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2027, 2, 28, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day29_feb2027_on_clamped_28",
+			now:       time.Date(2027, 2, 28, 12, 0, 0, 0, time.UTC),
+			cycleDay:  29,
+			loc:       time.UTC,
+			wantStart: time.Date(2027, 2, 28, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2027, 3, 29, 0, 0, 0, 0, time.UTC),
+		},
+		// Leap Feb 2028 (29 days), UTC
+		{
+			name:      "utc_day29_feb2028_before_leap_anchor",
+			now:       time.Date(2028, 2, 28, 23, 59, 59, 0, time.UTC),
+			cycleDay:  29,
+			loc:       time.UTC,
+			wantStart: time.Date(2028, 1, 29, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day29_feb2028_on_leap_anchor",
+			now:       time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+			cycleDay:  29,
+			loc:       time.UTC,
+			wantStart: time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2028, 3, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day30_feb2028_on_clamped_29",
+			now:       time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+			cycleDay:  30,
+			loc:       time.UTC,
+			wantStart: time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2028, 3, 30, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day31_feb2028_on_clamped_29",
+			now:       time.Date(2028, 2, 29, 10, 0, 0, 0, time.UTC),
+			cycleDay:  31,
+			loc:       time.UTC,
+			wantStart: time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2028, 3, 31, 0, 0, 0, 0, time.UTC),
+		},
+		// Dec -> Jan year rollover in UTC
+		{
+			name:      "utc_day31_dec_to_jan_after_anchor",
+			now:       time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
+			cycleDay:  31,
+			loc:       time.UTC,
+			wantStart: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:      "utc_day31_jan_before_anchor_steps_to_prev_dec",
+			now:       time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC),
+			cycleDay:  31,
+			loc:       time.UTC,
+			wantStart: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC),
+			wantEnd:   time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC),
+		},
+		// Asia/Tokyo timezone boundaries (Feb 2027, Feb 2028, Dec->Jan midnight JST)
+		{
+			name:      "tokyo_day31_feb2027_utc_1500_is_feb28_0000_jst",
+			now:       time.Date(2027, 2, 27, 15, 0, 0, 0, time.UTC),
+			cycleDay:  31,
+			loc:       tokyo,
+			wantStart: time.Date(2027, 2, 28, 0, 0, 0, 0, tokyo),
+			wantEnd:   time.Date(2027, 3, 31, 0, 0, 0, 0, tokyo),
+		},
+		{
+			name:      "tokyo_day29_feb2028_leap_before_anchor",
+			now:       time.Date(2028, 2, 28, 14, 59, 59, 0, time.UTC), // 2028-02-28 23:59:59 JST
+			cycleDay:  29,
+			loc:       tokyo,
+			wantStart: time.Date(2028, 1, 29, 0, 0, 0, 0, tokyo),
+			wantEnd:   time.Date(2028, 2, 29, 0, 0, 0, 0, tokyo),
+		},
+		{
+			name:      "tokyo_day30_feb2028_leap_on_anchor",
+			now:       time.Date(2028, 2, 28, 15, 0, 0, 0, time.UTC), // 2028-02-29 00:00:00 JST
+			cycleDay:  30,
+			loc:       tokyo,
+			wantStart: time.Date(2028, 2, 29, 0, 0, 0, 0, tokyo),
+			wantEnd:   time.Date(2028, 3, 30, 0, 0, 0, 0, tokyo),
+		},
+		{
+			name:      "tokyo_day31_dec_to_jan_rollover_at_jst_midnight",
+			now:       time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC), // 2027-01-01 00:00:00 JST
+			cycleDay:  31,
+			loc:       tokyo,
+			wantStart: time.Date(2026, 12, 31, 0, 0, 0, 0, tokyo),
+			wantEnd:   time.Date(2027, 1, 31, 0, 0, 0, 0, tokyo),
+		},
+		{
+			name:      "tokyo_day1_dec_to_jan_rollover_at_jst_midnight",
+			now:       time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC), // 2027-01-01 00:00:00 JST
+			cycleDay:  1,
+			loc:       tokyo,
+			wantStart: time.Date(2027, 1, 1, 0, 0, 0, 0, tokyo),
+			wantEnd:   time.Date(2027, 2, 1, 0, 0, 0, 0, tokyo),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStart, gotEnd := billingCycleWindow(tc.now, tc.cycleDay, tc.loc)
+			if !gotStart.Equal(tc.wantStart) || gotStart.Location() != tc.loc {
+				t.Fatalf("start = %v (loc=%v), want %v (loc=%v)", gotStart, gotStart.Location(), tc.wantStart, tc.loc)
+			}
+			if !gotEnd.Equal(tc.wantEnd) || gotEnd.Location() != tc.loc {
+				t.Fatalf("end = %v (loc=%v), want %v (loc=%v)", gotEnd, gotEnd.Location(), tc.wantEnd, tc.loc)
+			}
+		})
+	}
+}
+
+func TestEstimateCostUSD(t *testing.T) {
+	// Standard cached + uncached + reasoning excess tokens.
+	// prompt=1000000, cached=400000 => uncached=600000; completion=200000, total=1500000 => excess=300000, effectiveOut=500000.
+	// cost = (600000*3.0 + 400000*0.30 + 500000*15.0) / 1e6 = 1.80 + 0.12 + 7.50 = 9.42.
+	u, cost := EstimateCostUSD(1_000_000, 400_000, 200_000, 1_500_000, 3.0, 0.30, 15.0)
+	if u.Requests != 1 || u.UncachedInputTokens != 600_000 || u.CachedInputTokens != 400_000 ||
+		u.OutputTokens != 200_000 || u.ReasoningTokens != 300_000 {
+		t.Fatalf("unexpected DetailedUsage: %+v", u)
+	}
+	if math.Abs(cost-9.42) > 1e-9 || math.Abs(u.EstimatedUSD-9.42) > 1e-9 {
+		t.Fatalf("cost = (%.9f, %.9f), want 9.42", cost, u.EstimatedUSD)
+	}
+
+	// cached > prompt clamps to prompt (uncached=0); total < prompt+completion clamps excess to 0.
+	u2, cost2 := EstimateCostUSD(100_000, 250_000, 50_000, 10_000, 2.0, 0.50, 10.0)
+	// cost2 = (0 + 100000*0.50 + 50000*10.0)/1e6 = 0.05 + 0.50 = 0.55.
+	if u2.UncachedInputTokens != 0 || u2.CachedInputTokens != 100_000 || u2.ReasoningTokens != 0 {
+		t.Fatalf("clamped cached usage = %+v", u2)
+	}
+	if math.Abs(cost2-0.55) > 1e-9 {
+		t.Fatalf("cost2 = %.9f, want 0.55", cost2)
+	}
+
+	// Negative token counts and non-finite/negative pricing clamp cleanly to 0.
+	u3, cost3 := EstimateCostUSD(-100, -50, -20, -10, math.NaN(), -1.0, math.Inf(1))
+	if u3.Requests != 1 || u3.UncachedInputTokens != 0 || u3.CachedInputTokens != 0 ||
+		u3.OutputTokens != 0 || u3.ReasoningTokens != 0 || cost3 != 0 || u3.EstimatedUSD != 0 {
+		t.Fatalf("negative/NaN usage = (%+v, %v), want zero tokens and 0 cost", u3, cost3)
+	}
+}
+
+func TestInspectBucketPolicyRecord429WithTTLAndTelemetry(t *testing.T) {
+	isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+
+	waitFalse := false
+	engines := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"eng-no-wait":  {Command: "cli", QuotaBucket: "b:nowait"},
+			"eng-inherit":  {Command: "cli", QuotaBucket: "b:inherit"},
+			"eng-default":  {Command: "cli", QuotaBucket: "agy:gemini"},
+			"eng-unlim-bk": {Command: "cli", QuotaBucket: "b:unlim"},
+		},
+	}
+	qcfg := config.QuotaConfig{
+		Mode:               "command",
+		MinRemainingRatio:  0.05,
+		WarnRemainingRatio: 0.30,
+		CircuitBreaker429S: 120,
+		WaitOnExhaustion:   true,
+		ProbeCommand:       []string{"usage-cli", "--json"},
+		ProbeCacheTTLS:     300,
+		Buckets: map[string]config.QuotaBucketConfig{
+			"b:nowait": {
+				Mode:                   "budget_rate",
+				WaitOnExhaustion:       &waitFalse,
+				DailyCostUSDLimit:      10.0,
+				Rolling24hCostUSDLimit: 20.0,
+				MonthlyCostUSDLimit:    100.0,
+				SoftDailyLimit:         true,
+				OnSoftDailyLimit:       "fallback",
+				WarnRemainingRatio:     0.30,
+				BillingCycleDay:        15,
+				BillingTimezone:        "UTC",
+				FallbackEngine:         "eng-unlim-bk",
+				FallbackModel:          "m-fallback",
+				FallbackEffort:         "medium",
+				PricingInputPerM:       3.0,
+				PricingCachedInputPerM: 0.3,
+				PricingOutputPerM:      15.0,
+			},
+			"b:inherit": {
+				Mode:               "budget_rate",
+				WaitOnExhaustion:   nil, // inherits top-level true
+				DailyCostUSDLimit:  10.0,
+				WarnRemainingRatio: 0.30,
+				BillingCycleDay:    1,
+				BillingTimezone:    "UTC",
+			},
+			"b:unlim": {
+				Mode: "unlimited",
+			},
+		},
+	}
+
+	cmdGuard := NewCommandQuotaGuard(qcfg, engines, WithCommandClock(fc), WithProbeRunner(func(_ context.Context, _ []string) ([]byte, error) {
+		return []byte(`{"agy:gemini":0.65}`), nil
+	}))
+	cg := NewCompositeGuard(qcfg, engines, nil, WithCompositeClock(fc), WithDefaultGuard(cmdGuard))
+
+	// 1. InspectBucketPolicy: explicit WaitOnExhaustion=false overrides top-level true; nil inherits true.
+	polNoWait, ok := cg.InspectBucketPolicy("eng-no-wait", "m1")
+	if !ok || polNoWait.Bucket != "b:nowait" || polNoWait.WaitOnExhaustion ||
+		polNoWait.FallbackEngine != "eng-unlim-bk" || polNoWait.FallbackModel != "m-fallback" ||
+		polNoWait.FallbackEffort != "medium" || polNoWait.PricingInputPerM != 3.0 ||
+		polNoWait.PricingCachedInputPerM != 0.3 || polNoWait.PricingOutputPerM != 15.0 {
+		t.Fatalf("polNoWait = (%+v, %v), want WaitOnExhaustion=false and full metadata", polNoWait, ok)
+	}
+	polInherit, ok := cg.InspectBucketPolicy("eng-inherit", "m1")
+	if !ok || polInherit.Bucket != "b:inherit" || !polInherit.WaitOnExhaustion {
+		t.Fatalf("polInherit = (%+v, %v), want WaitOnExhaustion=true (inherited)", polInherit, ok)
+	}
+	polDefault, ok := cg.InspectBucketPolicy("eng-default", "m1")
+	if !ok || polDefault.Bucket != "agy:gemini" || !polDefault.WaitOnExhaustion || polDefault.Mode != "command" {
+		t.Fatalf("polDefault = (%+v, %v), want agy:gemini command WaitOnExhaustion=true", polDefault, ok)
+	}
+	if _, ok := cg.InspectBucketPolicy("unknown-eng", "m1"); ok {
+		t.Fatalf("unknown engine InspectBucketPolicy returned ok=true, want false")
+	}
+
+	// 2. Record429WithTTL expiry via FakeClock on CompositeGuard (configured + delegated), CommandQuotaGuard, and BudgetRateGuard.
+	cg.Record429WithTTL("b:unlim", 30*time.Second)
+	cg.Record429WithTTL("   ", 30*time.Second)
+	if st, err := cg.CheckBeforeTurn(ctx, "eng-unlim-bk", "m1"); err != nil || !st.Allowed {
+		t.Fatalf("unlimited bucket must ignore 429: (%+v, %v)", st, err)
+	}
+
+	cg.Record429WithTTL("b:nowait", 45*time.Second)
+	st429, err429 := cg.CheckBeforeTurn(ctx, "eng-no-wait", "m1")
+	if !errors.Is(err429, ErrQuotaExhausted) || !errors.Is(err429, ErrRateLimitCooldown) || st429.Allowed ||
+		st429.ResetAt == nil || !st429.ResetAt.Equal(t0.Add(45*time.Second)) {
+		t.Fatalf("CompositeGuard 429 TTL = (%+v, %v), want ResetAt=+45s", st429, err429)
+	}
+	// Delegated command bucket uses custom TTL too.
+	cg.Record429WithTTL("agy:gemini", 25*time.Second)
+	stCmd429, errCmd429 := cg.CheckBeforeTurn(ctx, "eng-default", "m1")
+	if !errors.Is(errCmd429, ErrRateLimitCooldown) || stCmd429.ResetAt == nil || !stCmd429.ResetAt.Equal(t0.Add(25*time.Second)) {
+		t.Fatalf("delegated CommandQuotaGuard 429 TTL = (%+v, %v), want ResetAt=+25s", stCmd429, errCmd429)
+	}
+
+	// Advance +25s: agy:gemini clears, b:nowait still cooling.
+	fc.Advance(25 * time.Second)
+	if stCmdOK, errCmdOK := cg.CheckBeforeTurn(ctx, "eng-default", "m1"); errCmdOK != nil || !stCmdOK.Allowed {
+		t.Fatalf("agy:gemini at +25s = (%+v, %v), want Allowed", stCmdOK, errCmdOK)
+	}
+	if _, errStill := cg.CheckBeforeTurn(ctx, "eng-no-wait", "m1"); !errors.Is(errStill, ErrRateLimitCooldown) {
+		t.Fatalf("b:nowait at +25s err = %v, want ErrRateLimitCooldown", errStill)
+	}
+	// Advance +20s (total +45s): b:nowait clears.
+	fc.Advance(20 * time.Second)
+	if stOK, errOK := cg.CheckBeforeTurn(ctx, "eng-no-wait", "m1"); errOK != nil || !stOK.Allowed {
+		t.Fatalf("b:nowait at +45s = (%+v, %v), want Allowed", stOK, errOK)
+	}
+
+	// BudgetRateGuard.Record429WithTTL: explicit TTL and <=0 fallback to CircuitBreaker429S.
+	bgClock := config.NewFakeClock(t0)
+	bg := NewBudgetRateGuard(config.QuotaConfig{Mode: "budget_rate", CircuitBreaker429S: 90}, engines, bgClock)
+	bg.Record429WithTTL("b:nowait", 15*time.Second)
+	stBG, errBG := bg.CheckBeforeTurn(ctx, "eng-no-wait", "m1")
+	if !errors.Is(errBG, ErrRateLimitCooldown) || stBG.ResetAt == nil || !stBG.ResetAt.Equal(t0.Add(15*time.Second)) {
+		t.Fatalf("BudgetRateGuard 429 explicit TTL = (%+v, %v), want +15s", stBG, errBG)
+	}
+	bgClock.Advance(15 * time.Second)
+	if stBG2, errBG2 := bg.CheckBeforeTurn(ctx, "eng-no-wait", "m1"); errBG2 != nil || !stBG2.Allowed {
+		t.Fatalf("BudgetRateGuard at +15s = (%+v, %v), want Allowed", stBG2, errBG2)
+	}
+	bg.Record429WithTTL("b:nowait", 0)
+	stBGDef, errBGDef := bg.CheckBeforeTurn(ctx, "eng-no-wait", "m1")
+	if !errors.Is(errBGDef, ErrRateLimitCooldown) || stBGDef.ResetAt == nil || !stBGDef.ResetAt.Equal(t0.Add(105*time.Second)) {
+		t.Fatalf("BudgetRateGuard 429 default TTL = (%+v, %v), want +90s from t0+15s", stBGDef, errBGDef)
+	}
+
+	// 3. BucketTelemetrySnapshot & Snapshot: deterministic sort, 24h cache hit ratio, billing cycle, and JSON tags.
+	if err := cg.RecordDetailedUsage(ctx, "b:nowait", DetailedUsage{
+		Requests:            1,
+		UncachedInputTokens: 300,
+		CachedInputTokens:   700,
+		OutputTokens:        100,
+		EstimatedUSD:        2.5,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage: %v", err)
+	}
+	tele := cg.BucketTelemetrySnapshot(ctx)
+	wantOrder := []string{"agy:gemini", "b:inherit", "b:nowait", "b:unlim"}
+	if len(tele) != len(wantOrder) {
+		t.Fatalf("telemetry len = %d (%+v), want %d", len(tele), tele, len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if tele[i].Bucket != want {
+			t.Fatalf("tele[%d].Bucket = %q, want %q", i, tele[i].Bucket, want)
+		}
+	}
+	bt := tele[2] // b:nowait
+	if math.Abs(bt.CacheHitRatio24h-0.7) > 1e-9 || math.Abs(bt.DailyUsedUSD-2.5) > 1e-9 ||
+		math.Abs(bt.Rolling24hUsedUSD-2.5) > 1e-9 || math.Abs(bt.MonthlyUsedUSD-2.5) > 1e-9 {
+		t.Fatalf("b:nowait telemetry metrics = %+v", bt)
+	}
+	if bt.BillingCycleStart == nil || !bt.BillingCycleStart.Equal(time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)) ||
+		bt.BillingCycleEnd == nil || !bt.BillingCycleEnd.Equal(time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("b:nowait billing cycle = (%v, %v)", bt.BillingCycleStart, bt.BillingCycleEnd)
+	}
+	rawJSON, err := json.Marshal(bt)
+	if err != nil {
+		t.Fatalf("json.Marshal(BucketTelemetry): %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(BucketTelemetry): %v", err)
+	}
+	for _, key := range []string{
+		"bucket", "mode", "allowed", "quota_warning", "remaining_ratio",
+		"daily_used_usd", "daily_limit_usd", "soft_daily_limit",
+		"rolling_24h_used_usd", "rolling_24h_limit_usd",
+		"monthly_used_usd", "monthly_limit_usd",
+		"billing_cycle_start", "billing_cycle_end", "cache_hit_ratio_24h",
+		"fallback_engine", "fallback_model", "fallback_effort",
+	} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("BucketTelemetry JSON missing key %q in %s", key, string(rawJSON))
+		}
+	}
+	snap := cg.Snapshot()
+	if len(snap) != len(wantOrder) || snap[0].Bucket != "agy:gemini" || snap[2].Bucket != "b:nowait" {
+		t.Fatalf("CompositeGuard.Snapshot() = %+v", snap)
+	}
 }
