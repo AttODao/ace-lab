@@ -4349,10 +4349,10 @@ ol.md-list ol.md-list ol.md-list {
   font-size: 12px;
   line-height: 1.45;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
+  justify-content: flex-start;
   gap: 10px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 .settings-warn-banner {
   background: var(--ef-tint-yellow);
@@ -4364,10 +4364,15 @@ ol.md-list ol.md-list ol.md-list {
   font-size: 12px;
   line-height: 1.45;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
+  justify-content: flex-start;
   gap: 10px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+.settings-info-banner > svg,
+.settings-warn-banner > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 .settings-group-kicker {
   font-family: var(--font-mono);
@@ -5548,6 +5553,10 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .settings-picker-btn,
   .flow-builder-picker-btn,
   .theme-swatch {
+    min-height: 44px;
+  }
+  .settings-cred-input,
+  .settings-hours-input {
     min-height: 44px;
   }
   .switch-btn::before {

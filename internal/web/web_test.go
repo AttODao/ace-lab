@@ -16915,16 +16915,16 @@ const ctx = {
       settingsRevision++;
       return makeResp(200, buildSettingsResp());
     }
-    if (method === 'POST' && url === '/api/v1/settings/engines/acme-http/api-key/test') {
+    if (method === 'POST' && url === '/api/v1/settings/credentials/acme-http/test') {
       return makeResp(200, { ok: true, status_code: 200, latency_ms: 42, message: 'endpoint responded with HTTP 200' });
     }
-    if (method === 'PUT' && url === '/api/v1/settings/engines/acme-http/api-key') {
+    if (method === 'PUT' && url === '/api/v1/settings/credentials/acme-http') {
       acmeHTTPCred = Object.assign({}, acmeHTTPCred, {
         configured: true, source: 'settings_ui', masked_hint: '••••3456', updated_at: 1700000900
       });
       return makeResp(200, cloneObj(acmeHTTPCred));
     }
-    if (method === 'DELETE' && url === '/api/v1/settings/engines/acme-http/api-key') {
+    if (method === 'DELETE' && url === '/api/v1/settings/credentials/acme-http') {
       acmeHTTPCred = Object.assign({}, acmeHTTPCred, {
         configured: false, source: 'none', masked_hint: '', updated_at: 0
       });
@@ -16943,6 +16943,7 @@ const ctx = {
   },
   document: {
     readyState: 'complete',
+    activeElement: null,
     documentElement: makeEl('html', 'html'),
     body: { classList: makeClassList() },
     getElementById: getEl,
@@ -17003,22 +17004,41 @@ const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.reso
   assert.strictEqual(reviewTogglePatches.length, 1, 'review_swarm_enabled toggle sends exactly 1 PATCH');
   assert.deepStrictEqual(JSON.parse(reviewTogglePatches[0].body), { review_swarm_enabled: false }, 'review_swarm_enabled PATCH body');
 
-  // 6. Provider credential CRUD.
+  // 6. Provider credential CRUD + P0-1 plaintext HTML non-interpolation + P1-2 focused editor WS deferral.
   AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'acme-http' } });
   await flush(32);
-  assert.strictEqual(fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/acme-http/api-key').length, 0, 'empty draft save sends 0 PUT requests');
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/credentials/acme-http').length, 0, 'empty draft save sends 0 PUT requests');
 
-  const credInputTarget = {
-    id: 'settings-cred-input-acme-http', tagName: 'INPUT',
-    dataset: { settingsCredInput: 'acme-http' }, value: 'sk-test-secret-123456',
-    getAttribute: (k) => (k === 'data-settings-cred-input' ? 'acme-http' : null)
-  };
-  (docListeners.input || []).forEach(fn => fn({ target: credInputTarget }));
+  const settingsHost = getEl('settings-host');
+  const credInp = makeEl('settings-cred-input-acme-http', 'input');
+  credInp.dataset.settingsCredInput = 'acme-http';
+  credInp.setAttribute('data-settings-cred-input', 'acme-http');
+  credInp.value = 'sk-test-secret-123456';
+  credInp.closest = (sel) => (sel === '#settings-host' ? settingsHost : null);
+  elements.set('settings-cred-input-acme-http', credInp);
+  const origSettingsHostContains = settingsHost.contains;
+  settingsHost.contains = (other) => other === credInp || origSettingsHostContains.call(settingsHost, other);
+  settingsHost.querySelectorAll = (sel) => (String(sel || '').includes('data-settings-cred-input') ? [credInp] : []);
+  settingsHost.querySelector = (sel) => ((String(sel || '').includes('data-settings-cred-input') || String(sel || '').includes('settings-cred-input-acme-http')) ? credInp : null);
+
+  (docListeners.input || []).forEach(fn => fn({ target: credInp }));
   await flush(16);
   assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', "input updates state.credentialDrafts['acme-http']");
   for (const [k, v] of storageMap.entries()) {
     assert(!String(k).includes('sk-test-secret') && !String(v).includes('sk-test-secret'), 'credential draft must never be stored in localStorage: ' + k);
   }
+
+  // P0-1: Trigger settings-cred-toggle-reveal (which calls renderSettingsView()); plaintext secret must NEVER be interpolated into HTML markup.
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-toggle-reveal', engineId: 'acme-http' } });
+  await flush(32);
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', "settings-cred-toggle-reveal preserves credentialDrafts['acme-http']");
+  assert(!getEl('settings-host').innerHTML.includes('sk-test-secret-123456'), 'P0-1: plaintext credential draft must never be interpolated into #settings-host innerHTML after toggle-reveal');
+
+  // P1-2: While credential input is focused inside #settings-host, WS settings_updated must defer refresh until blur (focusout).
+  const settingsGetsBeforeWS = fetchCalls.filter(c => c.method === 'GET' && c.url === '/api/v1/settings').length;
+  ctx.document.activeElement = credInp;
+  assert.strictEqual(AceLab.hasActiveSettingsEditor(), true, 'P1-2: focused credential input inside #settings-host reports hasActiveSettingsEditor() === true');
+  const htmlBeforeFocusedWS = getEl('settings-host').innerHTML;
 
   settingsRevision++;
   const ws = wsInstances[wsInstances.length - 1];
@@ -17030,28 +17050,48 @@ const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.reso
     })
   });
   await flush(64);
-  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', 'credential draft survives WS settings_updated re-render');
+  assert.strictEqual(AceLab.state.settingsPendingRender, true, 'P1-2: WS settings_updated sets settingsPendingRender === true while settings editor is focused');
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'GET' && c.url === '/api/v1/settings').length, settingsGetsBeforeWS, 'P1-2: 0 GET /api/v1/settings calls triggered while credential input is focused');
+  assert.strictEqual(getEl('settings-host').innerHTML, htmlBeforeFocusedWS, 'P1-2: #settings-host DOM is not clobbered while credential input is focused');
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', 'credential draft survives deferred WS settings_updated');
+
+  const timersBeforeFocusOut = new Set(pendingTimers.map(t => t.id));
+  ctx.document.activeElement = null;
+  (docListeners.focusout || []).forEach(fn => fn({ target: credInp }));
+  for (let round = 0; round < 3; round++) {
+    const ready = pendingTimers.filter(t => !timersBeforeFocusOut.has(t.id));
+    pendingTimers = pendingTimers.filter(t => timersBeforeFocusOut.has(t.id));
+    ready.forEach(t => t.fn());
+    await flush(64);
+  }
+  assert.strictEqual(AceLab.state.settingsPendingRender, false, 'P1-2: focusout blur clears settingsPendingRender');
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'GET' && c.url === '/api/v1/settings').length, settingsGetsBeforeWS + 1, 'P1-2: focusout blur flushes pending GET /api/v1/settings refresh');
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', 'credential draft survives flushed WS settings_updated re-render');
+  assert(!getEl('settings-host').innerHTML.includes('sk-test-secret-123456'), 'P0-1: plaintext credential draft must never be interpolated into #settings-host innerHTML after WS refresh');
 
   AceLab.handleActionClick({ dataset: { action: 'settings-cred-test', engineId: 'acme-http' } });
   await flush(64);
-  const testPosts = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/settings/engines/acme-http/api-key/test');
+  const testPosts = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/settings/credentials/acme-http/test');
   assert.strictEqual(testPosts.length, 1, 'settings-cred-test sends 1 POST');
   assert.deepStrictEqual(JSON.parse(testPosts[0].body), { api_key: 'sk-test-secret-123456' }, 'settings-cred-test POST body');
   assert(getEl('settings-host').innerHTML.includes('settings-cred-feedback is-ok'), 'settings-cred-test renders settings-cred-feedback is-ok');
+  assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], 'sk-test-secret-123456', "settings-cred-test preserves credentialDrafts['acme-http']");
+  assert(!getEl('settings-host').innerHTML.includes('sk-test-secret-123456'), 'P0-1: plaintext credential draft must never be interpolated into #settings-host innerHTML after settings-cred-test');
 
   AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'acme-http' } });
   await flush(64);
-  const savePuts = fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/acme-http/api-key');
+  const savePuts = fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/credentials/acme-http');
   assert.strictEqual(savePuts.length, 1, 'settings-cred-save sends 1 PUT');
   assert.deepStrictEqual(JSON.parse(savePuts[0].body), { api_key: 'sk-test-secret-123456' }, 'settings-cred-save PUT body');
   assert.strictEqual(AceLab.state.credentialDrafts['acme-http'], undefined, "settings-cred-save clears credentialDrafts['acme-http']");
   const htmlAfterSave = getEl('settings-host').innerHTML;
+  assert(!htmlAfterSave.includes('sk-test-secret-123456'), 'P0-1: plaintext credential must never appear in #settings-host innerHTML after save');
   assert(htmlAfterSave.includes('••••3456'), 'rendered #settings-host shows masked hint ••••3456 after save');
   assert(htmlAfterSave.includes('settings-cred-clear'), 'rendered #settings-host shows settings-cred-clear after save');
 
   AceLab.handleActionClick({ dataset: { action: 'settings-cred-clear', engineId: 'acme-http' } });
   await flush(64);
-  const clearDeletes = fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings/engines/acme-http/api-key');
+  const clearDeletes = fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings/credentials/acme-http');
   assert.strictEqual(clearDeletes.length, 1, 'settings-cred-clear sends 1 DELETE');
 
   // 7. Plugin toggle -> exact PATCH { plugin_enabled: { 'acme-http': false } }.

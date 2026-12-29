@@ -49,7 +49,7 @@ command = "true"
 args = ["acp"]
 unlimited_quota = true
 `
-	routing := `disallow_models = ["claude-opus-*"]
+	routing := `disallow_models = ["disallowed-model-*"]
 
 [roles.architect]
 engine = "core-acp"
@@ -191,7 +191,7 @@ command = "true"
 
 [optional_profiles.disabled_opt]
 engine = "disabled-acp"
-model = "claude-opus-99"
+model = "disallowed-model-99"
 behavior_profile = "disabled-prof"
 
 [[middleware]]
@@ -518,11 +518,11 @@ func TestPluginConflictAndValidationRejections(t *testing.T) {
 			name: "disallowed model declared inside plugin",
 			setup: func(t *testing.T, tmp, cfgDir string) []string {
 				p1 := filepath.Join(tmp, "p1")
-				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"bad-model\"\n[optional_profiles.forbidden]\nengine = \"core-acp\"\nmodel = \"claude-opus-5\"\nbehavior_profile = \"base-prof\"\n")
+				writeFileStrict(t, filepath.Join(p1, "plugin.toml"), "id = \"bad-model\"\n[optional_profiles.forbidden]\nengine = \"core-acp\"\nmodel = \"disallowed-model-5\"\nbehavior_profile = \"base-prof\"\n")
 				return []string{p1}
 			},
 			wantErr: ErrDisallowedModel,
-			substr:  "claude-opus-5",
+			substr:  "disallowed-model-5",
 		},
 		{
 			name: "missing explicit plugin dir fails closed",
@@ -848,7 +848,7 @@ behavior_profile = "base-prof"
 id = "disallowed-model-plugin"
 
 [[models]]
-model = "claude-opus-9"
+model = "disallowed-model-9"
 engine = "core-acp"
 behavior_profile = "base-prof"
 `)
