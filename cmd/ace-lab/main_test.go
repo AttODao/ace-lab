@@ -5725,22 +5725,22 @@ func TestCheckConfigOwnerProfileFileLint(t *testing.T) {
 	writeTestCoreConfigBundle(t, cfgDir, `stale_terms = ["forbidden_stale"]`+"\n")
 	writeTestReqPlugin(t, cfgDir)
 
-	// Drop-in plugin claims OWNER_PROFILE.md as its owner profile; the path is resolved
-	// relative to the process working directory, so the test chdirs into the temp config dir.
-	writeTestConfigFile(t, filepath.Join(cfgDir, "plugins", "owner-profile", "plugin.toml"), `id = "owner-profile"
+	// Drop-in plugin claims OWNER_PROFILE.md as its owner profile; relative paths in
+	// plugin.toml are anchored to the plugin directory.
+	pluginDir := filepath.Join(cfgDir, "plugins", "owner-profile")
+	writeTestConfigFile(t, filepath.Join(pluginDir, "plugin.toml"), `id = "owner-profile"
 version = "1.0.0"
 description = "Declares the plugin-owned OWNER_PROFILE.md"
 
 owner_profile_file = "OWNER_PROFILE.md"
 `)
-	ownerProfile := filepath.Join(cfgDir, "OWNER_PROFILE.md")
+	ownerProfile := filepath.Join(pluginDir, "OWNER_PROFILE.md")
 	cleanOwnerProfile := `# Owner Profile
 
 - Language: Japanese
 - Git author: EruMaru
 - Keep changes minimal and verifiable.
 `
-	t.Chdir(cfgDir)
 
 	runCheckConfig := func() (string, error) {
 		t.Helper()
@@ -5795,6 +5795,316 @@ owner_profile_file = "OWNER_PROFILE.md"
 		}
 		if !strings.Contains(stdoutOut, "OK:") {
 			t.Fatalf("cmdCheckConfig stdout = %q, want OK summary", stdoutOut)
+		}
+	})
+}
+
+func TestDaemonSwarmReviewAdapterWorkerCapLogic(t *testing.T) {
+	baseBundle := func(lenses []config.SwarmMemberTemplate) config.Bundle {
+		return config.Bundle{
+			Daemon: config.DaemonConfig{
+				Swarm: config.SwarmConfig{
+					Presets: map[string]config.SwarmPresetConfig{
+						"review": {
+							Kind:   "review",
+							Lenses: lenses,
+						},
+						"final_review": {
+							Kind:   "review",
+							Lenses: lenses,
+						},
+						"explore": {
+							Kind:   "explore",
+							Lenses: lenses,
+						},
+					},
+				},
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-acp":  {Kind: "acp_stdio", Command: "true"},
+					"eng-http": {Kind: "openai_http", Endpoint: "http://127.0.0.1:1/v1"},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleFast:     {Engine: "eng-acp", Model: "model-acp", BehaviorProfile: "prof-default"},
+					config.RoleReviewer: {Engine: "eng-http", Model: "model-http", BehaviorProfile: "prof-default"},
+				},
+				Models: []config.ModelCatalogEntry{
+					{Engine: "eng-acp", Model: "model-acp", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}},
+					{Engine: "eng-http", Model: "model-http", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"prof-default": {ProfileID: "prof-default", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+			},
+		}
+	}
+
+	httpLenses := []config.SwarmMemberTemplate{
+		{ID: "l1", Engine: "eng-http", Model: "model-http"},
+		{ID: "l2", Engine: "eng-http", Model: "model-http"},
+		{ID: "l3", Engine: "eng-http", Model: "model-http"},
+		{ID: "l4", Engine: "eng-http", Model: "model-http"},
+	}
+	mixedLenses := []config.SwarmMemberTemplate{
+		{ID: "l1", Engine: "eng-http", Model: "model-http"},
+		{ID: "l2", Engine: "eng-http", Model: "model-http"},
+		{ID: "l3", Engine: "eng-http", Model: "model-http"},
+		{ID: "l4", Engine: "eng-acp", Model: "model-acp"},
+	}
+	acpLenses := []config.SwarmMemberTemplate{
+		{ID: "l1", Engine: "eng-acp", Model: "model-acp"},
+		{ID: "l2", Engine: "eng-acp", Model: "model-acp"},
+		{ID: "l3", Engine: "eng-acp", Model: "model-acp"},
+		{ID: "l4", Engine: "eng-acp", Model: "model-acp"},
+	}
+
+	t.Run("default_settings_4_http_lenses_with_acp_role_fast_not_throttled", func(t *testing.T) {
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(httpLenses),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		if got := a.resolveReviewWorkerCount("review"); got != nil {
+			t.Fatalf("resolveReviewWorkerCount(review) = %d, want nil (full preset concurrency)", *got)
+		}
+	})
+
+	t.Run("default_settings_with_acp_lens_caps_to_1", func(t *testing.T) {
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(mixedLenses),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		got := a.resolveReviewWorkerCount("review")
+		if got == nil || *got != 1 {
+			t.Fatalf("resolveReviewWorkerCount(review) = %v, want 1", got)
+		}
+	})
+
+	t.Run("default_settings_empty_engine_and_empty_lenses_use_role_fallback", func(t *testing.T) {
+		aEmpty := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(nil),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		if got := aEmpty.resolveReviewWorkerCount("review"); got != nil {
+			t.Fatalf("empty lenses review workerCount = %d, want nil (RoleReviewer is openai_http)", *got)
+		}
+		if got := aEmpty.resolveReviewWorkerCount("final_review"); got != nil {
+			t.Fatalf("empty lenses final_review workerCount = %d, want nil (RoleReviewer is openai_http)", *got)
+		}
+		if got := aEmpty.resolveReviewWorkerCount("explore"); got == nil || *got != 1 {
+			t.Fatalf("empty lenses explore workerCount = %v, want 1 (RoleFast is acp_stdio)", got)
+		}
+
+		aRoleLens := &daemonSwarmReviewAdapter{
+			bundle: baseBundle([]config.SwarmMemberTemplate{
+				{ID: "l1", Engine: "eng-http", Model: "model-http"},
+				{ID: "l2", Role: config.RoleFast},
+			}),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		if got := aRoleLens.resolveReviewWorkerCount("review"); got == nil || *got != 1 {
+			t.Fatalf("role-fallback lens workerCount = %v, want 1", got)
+		}
+	})
+
+	t.Run("explicit_override_to_acp_caps_to_1", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+			Engine:          "eng-acp",
+			Model:           "model-acp",
+			BehaviorProfile: "prof-default",
+		}
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(httpLenses),
+			settingsProvider: func() config.UserSettings { return config.CloneUserSettings(settings) },
+		}
+		got := a.resolveReviewWorkerCount("review")
+		if got == nil || *got != 1 {
+			t.Fatalf("explicit acp_stdio override workerCount = %v, want 1", got)
+		}
+	})
+
+	t.Run("explicit_override_to_http_does_not_cap", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+			Engine:          "eng-http",
+			Model:           "model-http",
+			BehaviorProfile: "prof-default",
+		}
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(acpLenses),
+			settingsProvider: func() config.UserSettings { return config.CloneUserSettings(settings) },
+		}
+		if got := a.resolveReviewWorkerCount("review"); got != nil {
+			t.Fatalf("explicit openai_http override workerCount = %d, want nil", *got)
+		}
+	})
+}
+
+func TestTrackACmdWiringSecurityDialectReviewerAndEffort(t *testing.T) {
+	t.Run("p0_2_buildExecutionStack_protects_daemon_secret_files", func(t *testing.T) {
+		tmp := t.TempDir()
+		wtDir := filepath.Join(tmp, "wt")
+		if err := os.MkdirAll(wtDir, 0o700); err != nil {
+			t.Fatalf("mkdir wt: %v", err)
+		}
+		forgejoSec := filepath.Join(wtDir, "forgejo.hmac")
+		vapidSec := filepath.Join(wtDir, "vapid.key")
+		whSec := filepath.Join(wtDir, "webhook.hmac")
+		normalFile := filepath.Join(wtDir, "normal.txt")
+		for _, p := range []string{forgejoSec, vapidSec, whSec, normalFile} {
+			if err := os.WriteFile(p, []byte("test"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+		bundle := config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:                  filepath.Join(tmp, "data"),
+				RuntimeDir:               filepath.Join(tmp, "run"),
+				KnowledgeDir:             filepath.Join(tmp, "knowledge"),
+				ForgejoWebhookSecretFile: forgejoSec,
+				Notifications: config.NotificationsConfig{
+					WebPushVAPIDPrivateKeyFile: vapidSec,
+					Webhooks: []config.WebhookSinkConfig{
+						{Name: "alerts", URL: "https://example.invalid/hook", HMACSecretFile: whSec},
+					},
+				},
+			},
+		}
+		stack, err := buildExecutionStack(bundle, filepath.Join(tmp, "cfg"), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildExecutionStack: %v", err)
+		}
+		defer stack.acpMgr.Shutdown(context.Background())
+
+		pctx := policy.SessionContext{WorktreePath: wtDir, Mode: "act"}
+		for _, sec := range []string{forgejoSec, vapidSec, whSec} {
+			if err := stack.broker.CheckPathAccess(pctx, sec, policy.AccessRead); err == nil {
+				t.Fatalf("CheckPathAccess(%s) = nil, want denied protected secret path", sec)
+			}
+		}
+		if err := stack.broker.CheckPathAccess(pctx, normalFile, policy.AccessRead); err != nil {
+			t.Fatalf("CheckPathAccess(%s) = %v, want nil", normalFile, err)
+		}
+	})
+
+	t.Run("p1_2_flow_agent_runner_custom_skills_dialect", func(t *testing.T) {
+		tmp := t.TempDir()
+		runDir := filepath.Join(tmp, "run")
+		workDir := filepath.Join(tmp, "work")
+		knowDir := filepath.Join(tmp, "knowledge")
+		for _, d := range []string{runDir, workDir, knowDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		bundle := config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:      filepath.Join(tmp, "data"),
+				RuntimeDir:   runDir,
+				KnowledgeDir: knowDir,
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-custom": {
+						Command:    "true",
+						ACPDialect: &config.ACPDialectConfig{SkillsRelDir: ".custom/skills"},
+					},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleImplementer: {Engine: "eng-custom", Model: "m1", BehaviorProfile: "p1"},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"p1": {ProfileID: "p1", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+			},
+		}
+		runner := newDaemonFlowAgentRunner(nil, nil, nil, nil, bundle, filepath.Join(tmp, "cfg"), "", "ace-lab")
+		cfg := runner.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow:run1:n1", WorktreePath: workDir})
+		wantAdd, wantMount := acp.SessionSkillsAddDirForDialect(runDir, "flow:run1:n1", ".custom/skills")
+		if cfg.SkillsAddDir != wantAdd || cfg.PolicyContext.SkillsMountDir != wantMount {
+			t.Fatalf("dialect skills paths = (%q, %q), want (%q, %q)", cfg.SkillsAddDir, cfg.PolicyContext.SkillsMountDir, wantAdd, wantMount)
+		}
+	})
+
+	t.Run("p1_4_daemon_reviewer_live_profiles_and_static_prefix_builder", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		knowDir := filepath.Join(tmp, "knowledge")
+		wtDir := filepath.Join(tmp, "wt")
+		for _, d := range []string{cfgDir, knowDir, wtDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(knowDir, "OWNER_PROFILE.md"), []byte("OWNER_MARKER_TEXT"), 0o600); err != nil {
+			t.Fatalf("write OWNER_PROFILE.md: %v", err)
+		}
+		bundle := config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:      filepath.Join(tmp, "data"),
+				RuntimeDir:   filepath.Join(tmp, "run"),
+				KnowledgeDir: knowDir,
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-base":     {Command: "true"},
+					"eng-override": {Command: "true"},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleReviewer: {Engine: "eng-base", Model: "m-base", BehaviorProfile: "prof-base"},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"prof-base":     {ProfileID: "prof-base", PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "STALE_BASE_ADDENDUM"}},
+				"prof-override": {ProfileID: "prof-override", PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "STALE_OVERRIDE_ADDENDUM"}},
+			},
+		}
+		mgr := acp.NewWorkerManager()
+		defer mgr.Shutdown(context.Background())
+
+		rev := newDaemonReviewer(bundle, mgr, nil, cfgDir, "", "ace-lab")
+		rev.SetProfileProvider(func(profileID, _, _ string) config.ModelBehaviorProfile {
+			if profileID == "prof-override" {
+				return config.ModelBehaviorProfile{
+					ProfileID:     "prof-override",
+					PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "LIVE_OVERRIDE_ADDENDUM"},
+				}
+			}
+			return bundle.Profiles[profileID]
+		})
+		inner, err := rev.buildACPReviewer(gate.ReviewerRequest{SessionID: "s1", WorktreePath: wtDir})
+		if err != nil {
+			t.Fatalf("buildACPReviewer: %v", err)
+		}
+		liveBundle := inner.BundleProvider()
+		gotLive := liveBundle.Profiles["prof-override"]
+		if gotLive.PromptOverlay.StaticPrefixAddendum != "LIVE_OVERRIDE_ADDENDUM" {
+			t.Fatalf("live BundleProvider addendum = %q, want LIVE_OVERRIDE_ADDENDUM", gotLive.PromptOverlay.StaticPrefixAddendum)
+		}
+		if bundle.Profiles["prof-override"].PromptOverlay.StaticPrefixAddendum != "STALE_OVERRIDE_ADDENDUM" {
+			t.Fatalf("BundleProvider mutated original bundle profiles")
+		}
+		rebuilt := inner.StaticPrefixBuilder(gotLive, "eng-override", "m-override")
+		if !strings.Contains(rebuilt, "LIVE_OVERRIDE_ADDENDUM") || !strings.Contains(rebuilt, "OWNER_MARKER_TEXT") {
+			t.Fatalf("rebuilt StaticPrefix = %q, want LIVE_OVERRIDE_ADDENDUM and OWNER_MARKER_TEXT", rebuilt)
+		}
+		if strings.Contains(rebuilt, "STALE_BASE_ADDENDUM") {
+			t.Fatalf("rebuilt StaticPrefix leaked STALE_BASE_ADDENDUM: %q", rebuilt)
+		}
+	})
+
+	t.Run("p2_5b_ctl_acp_run_effort_error_includes_max", func(t *testing.T) {
+		var out bytes.Buffer
+		err := ctlACPRun([]string{"--prompt", "hi", "--effort", "bogus"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "(must be low|medium|high|xhigh|max)") {
+			t.Fatalf("ctlACPRun invalid effort err = %v, want message containing (must be low|medium|high|xhigh|max)", err)
 		}
 	})
 }

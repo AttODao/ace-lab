@@ -89,6 +89,17 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	if tokFile := strings.TrimSpace(bundle.Daemon.AuthTokenFile); tokFile != "" {
 		protectedPaths = append(protectedPaths, tokFile)
 	}
+	if forgejoSecret := strings.TrimSpace(bundle.Daemon.ForgejoWebhookSecretFile); forgejoSecret != "" {
+		protectedPaths = append(protectedPaths, forgejoSecret)
+	}
+	if vapidKey := strings.TrimSpace(bundle.Daemon.Notifications.WebPushVAPIDPrivateKeyFile); vapidKey != "" {
+		protectedPaths = append(protectedPaths, vapidKey)
+	}
+	for _, wh := range bundle.Daemon.Notifications.Webhooks {
+		if hmacSecret := strings.TrimSpace(wh.HMACSecretFile); hmacSecret != "" {
+			protectedPaths = append(protectedPaths, hmacSecret)
+		}
+	}
 	engineIDs := make([]string, 0, len(bundle.Engines.Engines))
 	for id := range bundle.Engines.Engines {
 		engineIDs = append(engineIDs, id)
@@ -271,13 +282,22 @@ func newDaemonReviewerBaseConfigForProject(
 	configDir, ipcSock, aceBin, workDir, projectID string,
 	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
 ) (acp.SessionConfig, error) {
+	cfg, _, err := newDaemonReviewerBaseConfigForProjectWithKnowledge(bundle, configDir, ipcSock, aceBin, workDir, projectID, profileProvider)
+	return cfg, err
+}
+
+func newDaemonReviewerBaseConfigForProjectWithKnowledge(
+	bundle config.Bundle,
+	configDir, ipcSock, aceBin, workDir, projectID string,
+	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
+) (acp.SessionConfig, knowledge.LoadedKnowledge, error) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
 	if !ok || strings.TrimSpace(binding.Engine) == "" {
-		return acp.SessionConfig{}, errMissingReviewerBinding
+		return acp.SessionConfig{}, knowledge.LoadedKnowledge{}, errMissingReviewerBinding
 	}
 	engSpec, ok := bundle.Engines.Engines[binding.Engine]
 	if !ok {
-		return acp.SessionConfig{}, errMissingReviewerBinding
+		return acp.SessionConfig{}, knowledge.LoadedKnowledge{}, errMissingReviewerBinding
 	}
 	prof := bundle.Profiles[binding.BehaviorProfile]
 	if profileProvider != nil {
@@ -306,7 +326,7 @@ func newDaemonReviewerBaseConfigForProject(
 	loaded, lerr := knowledge.LoadSessionKnowledgeForProject(bundle.Daemon.KnowledgeDir, configDir, workDir, pid, knowledge.LoadOptions{OwnerProfileFile: strings.TrimSpace(bundle.Daemon.OwnerProfileFile)})
 	if lerr != nil {
 		log.Printf("daemon: reviewer load session knowledge failed: %v", lerr)
-		return acp.SessionConfig{}, fmt.Errorf("daemon: load reviewer session knowledge: %w", lerr)
+		return acp.SessionConfig{}, knowledge.LoadedKnowledge{}, fmt.Errorf("daemon: load reviewer session knowledge: %w", lerr)
 	}
 	pctx := policy.SessionContext{
 		WorktreePath:           workDir,
@@ -335,7 +355,7 @@ func newDaemonReviewerBaseConfigForProject(
 		VendorSkillsDir: bundle.Daemon.VendorSkillsDir,
 		Mode:            "ask_plan",
 		PolicyContext:   pctx,
-	}, nil
+	}, loaded, nil
 }
 
 type daemonFlowSelector struct {
@@ -430,9 +450,9 @@ func (r *daemonReviewer) SetSettingsProvider(fn func() config.UserSettings) {
 	r.mu.Unlock()
 }
 
-func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (gate.ReviewerResponse, error) {
+func (r *daemonReviewer) buildACPReviewer(req gate.ReviewerRequest) (*gate.ACPReviewer, error) {
 	if r == nil || r.mgr == nil {
-		return gate.ReviewerResponse{}, errors.New("daemon: nil acp worker manager for reviewer")
+		return nil, errors.New("daemon: nil acp worker manager for reviewer")
 	}
 	r.mu.Lock()
 	profProvider := r.profileProvider
@@ -442,22 +462,39 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 	if req.PrimaryProjectID != nil {
 		projectID = strings.TrimSpace(*req.PrimaryProjectID)
 	}
-	baseCfg, err := newDaemonReviewerBaseConfigForProject(r.bundle, r.configDir, r.ipcSock, r.aceBin, req.WorktreePath, projectID, profProvider)
+	baseCfg, loaded, err := newDaemonReviewerBaseConfigForProjectWithKnowledge(r.bundle, r.configDir, r.ipcSock, r.aceBin, req.WorktreePath, projectID, profProvider)
 	if err != nil {
 		if errors.Is(err, errMissingReviewerBinding) {
-			return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
+			return nil, errors.New("daemon: missing reviewer role binding for reviewer")
 		}
-		return gate.ReviewerResponse{}, fmt.Errorf("daemon: reviewer base config: %w", err)
+		return nil, fmt.Errorf("daemon: reviewer base config: %w", err)
 	}
-	inner := &gate.ACPReviewer{
+	return &gate.ACPReviewer{
 		Manager: r.mgr,
 		MCP:     r.mcpSrv,
 		BaseCfg: baseCfg,
 		BundleProvider: func() *config.Bundle {
 			b := r.bundle
+			if profProvider != nil && len(r.bundle.Profiles) > 0 {
+				liveProfiles := make(map[string]config.ModelBehaviorProfile, len(r.bundle.Profiles))
+				for id := range r.bundle.Profiles {
+					liveProfiles[id] = profProvider(id, "", "")
+				}
+				b.Profiles = liveProfiles
+			}
 			return &b
 		},
 		SettingsProvider: settingsProvider,
+		StaticPrefixBuilder: func(profile config.ModelBehaviorProfile, _, _ string) string {
+			return knowledge.BuildKnowledgeStaticPrefix(profile.PromptOverlay.StaticPrefixAddendum, loaded, false)
+		},
+	}, nil
+}
+
+func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (gate.ReviewerResponse, error) {
+	inner, err := r.buildACPReviewer(req)
+	if err != nil {
+		return gate.ReviewerResponse{}, err
 	}
 	return inner.Review(ctx, req)
 }
@@ -1421,7 +1458,8 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 	skillsAddDir := snap.skillsAddDir
 	skillsMountDir := snap.skillsMountDir
 	if !snap.hasSkills && strings.TrimSpace(d.bundle.Daemon.RuntimeDir) != "" && strings.TrimSpace(req.SessionID) != "" {
-		skillsAddDir, skillsMountDir = acp.SessionSkillsAddDir(d.bundle.Daemon.RuntimeDir, req.SessionID)
+		skillsRelDir := d.bundle.Engines.Engines[snap.binding.Engine].EffectiveACPDialect().SkillsRelDir
+		skillsAddDir, skillsMountDir = acp.SessionSkillsAddDirForDialect(d.bundle.Daemon.RuntimeDir, req.SessionID, skillsRelDir)
 	}
 	pctx := policy.SessionContext{
 		SessionID:               req.SessionID,
@@ -1494,7 +1532,8 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 	}
 	var skillsAddDir, skillsMountDir string
 	if rtDir := strings.TrimSpace(d.bundle.Daemon.RuntimeDir); rtDir != "" && strings.TrimSpace(req.SessionID) != "" {
-		addDir, mountDir := acp.SessionSkillsAddDir(rtDir, req.SessionID)
+		skillsRelDir := d.bundle.Engines.Engines[snap.binding.Engine].EffectiveACPDialect().SkillsRelDir
+		addDir, mountDir := acp.SessionSkillsAddDirForDialect(rtDir, req.SessionID, skillsRelDir)
 		if addDir != "" && mountDir != "" {
 			macros := collectFlowSkillMacros(ctx, d.store, projectID, worktree)
 			_, warns, serr := knowledge.StageDriverSkillsDirBestEffort(mountDir, d.bundle.Daemon.KnowledgeDir, d.bundle.Daemon.VendorSkillsDir, projectID, macros)
@@ -2757,6 +2796,63 @@ type daemonSwarmReviewAdapter struct {
 
 var _ gate.SwarmReviewRunner = (*daemonSwarmReviewAdapter)(nil)
 
+func (a *daemonSwarmReviewAdapter) resolveReviewWorkerCount(preset string) *int {
+	isACPEngine := func(engineID string) bool {
+		spec := a.bundle.Engines.Engines[strings.TrimSpace(engineID)]
+		kind := strings.TrimSpace(spec.Kind)
+		return kind == "" || kind == "acp_stdio"
+	}
+
+	if a.settingsProvider != nil {
+		eff, _, overridden, _, ok := config.ResolveFeatureBinding(&a.bundle, a.settingsProvider(), config.FeatureSlotSwarmLens)
+		if ok && overridden {
+			if isACPEngine(eff.Engine) {
+				wc := 1
+				return &wc
+			}
+			return nil
+		}
+	}
+
+	presetCfg := a.bundle.Daemon.Swarm.Presets[preset]
+	defaultRole := config.RoleFast
+	switch preset {
+	case "review", "final_review":
+		defaultRole = config.RoleReviewer
+	case "explore":
+		defaultRole = config.RoleFast
+	default:
+		if strings.TrimSpace(presetCfg.Kind) == "review" {
+			defaultRole = config.RoleReviewer
+		}
+	}
+
+	if len(presetCfg.Lenses) == 0 {
+		fallbackEngine := strings.TrimSpace(a.bundle.Routing.Roles[defaultRole].Engine)
+		if isACPEngine(fallbackEngine) {
+			wc := 1
+			return &wc
+		}
+		return nil
+	}
+
+	for _, lens := range presetCfg.Lenses {
+		lensEngine := strings.TrimSpace(lens.Engine)
+		if lensEngine == "" {
+			role := config.RoleID(strings.TrimSpace(string(lens.Role)))
+			if role == "" {
+				role = defaultRole
+			}
+			lensEngine = strings.TrimSpace(a.bundle.Routing.Roles[role].Engine)
+		}
+		if isACPEngine(lensEngine) {
+			wc := 1
+			return &wc
+		}
+	}
+	return nil
+}
+
 func (a *daemonSwarmReviewAdapter) RunReviewSwarm(ctx context.Context, req gate.SwarmReviewRequest) (gate.SwarmReviewResult, error) {
 	if a == nil || a.engine == nil {
 		return gate.SwarmReviewResult{}, errors.New("daemon: swarm engine unavailable")
@@ -2766,28 +2862,9 @@ func (a *daemonSwarmReviewAdapter) RunReviewSwarm(ctx context.Context, req gate.
 		preset = "review"
 	}
 
-	// Resolve the lens engine so ACP subprocess lenses can be capped to a single worker
-	// instead of fanning out one subprocess per lens template.
-	lensEngine := ""
-	if a.settingsProvider != nil {
-		eff, _, _, _, ok := config.ResolveFeatureBinding(&a.bundle, a.settingsProvider(), config.FeatureSlotSwarmLens)
-		if ok {
-			lensEngine = strings.TrimSpace(eff.Engine)
-		}
-	}
-	if lensEngine == "" {
-		if p, ok := a.bundle.Daemon.Swarm.Presets[preset]; ok && len(p.Lenses) > 0 {
-			lensEngine = strings.TrimSpace(p.Lenses[0].Engine)
-		}
-	}
-	if lensEngine == "" {
-		lensEngine = strings.TrimSpace(a.bundle.Routing.Roles[config.RoleFast].Engine)
-	}
-	var workerCount *int
-	if kind := strings.TrimSpace(a.bundle.Engines.Engines[lensEngine].Kind); kind == "" || kind == "acp_stdio" {
-		wc := 1
-		workerCount = &wc
-	}
+	// Resolve effective lens engines so ACP subprocess lenses are capped to a single worker
+	// while pure openai_http presets keep full lens concurrency.
+	workerCount := a.resolveReviewWorkerCount(preset)
 
 	includeAnchor := false
 	info, err := a.engine.StartRun(ctx, mcp.SwarmStartRequest{
