@@ -5644,3 +5644,547 @@ func TestACPAgentNodeRunnerEffortOverrideEscalationTriModal(t *testing.T) {
 		}
 	})
 }
+
+func assertNodeModelRouting(t *testing.T, label string, nv NodeView, wantEngine, wantModel, wantEffort, wantFallbackEngine, wantFallbackModel, wantFallbackEffort string) {
+	t.Helper()
+	if nv.EngineID != wantEngine ||
+		nv.ModelID != wantModel ||
+		nv.Effort != wantEffort ||
+		nv.FallbackEngineID != wantFallbackEngine ||
+		nv.FallbackModelID != wantFallbackModel ||
+		nv.FallbackEffort != wantFallbackEffort {
+		t.Fatalf("%s model routing = (engine=%q model=%q effort=%q fb_engine=%q fb_model=%q fb_effort=%q), want (%q %q %q %q %q %q)",
+			label,
+			nv.EngineID, nv.ModelID, nv.Effort,
+			nv.FallbackEngineID, nv.FallbackModelID, nv.FallbackEffort,
+			wantEngine, wantModel, wantEffort,
+			wantFallbackEngine, wantFallbackModel, wantFallbackEffort,
+		)
+	}
+}
+
+func TestFlowNodeModelAndFallbackPersistenceAndValidation(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC))
+	_, store, bus, ob, _ := setupFlowEnv(t, clock)
+	ctx := context.Background()
+
+	eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	// Invalid Effort / FallbackEffort on CreateRun must fail with ErrInvalidNodeSpec and leave zero rows.
+	invalidCreateCases := []struct {
+		name string
+		node NodeSpec
+	}{
+		{
+			name: "invalid_effort",
+			node: NodeSpec{ID: "n-bad-eff", Kind: NodeKindAgent, Effort: "turbo"},
+		},
+		{
+			name: "invalid_fallback_effort",
+			node: NodeSpec{ID: "n-bad-fbeff", Kind: NodeKindAgent, Effort: "high", FallbackEffort: "turbo"},
+		},
+		{
+			name: "whitespace_effort",
+			node: NodeSpec{ID: "n-ws-eff", Kind: NodeKindAgent, Effort: "   "},
+		},
+		{
+			name: "uppercase_fallback_effort",
+			node: NodeSpec{ID: "n-uc-fbeff", Kind: NodeKindAgent, FallbackEffort: "HIGH"},
+		},
+	}
+	for _, tc := range invalidCreateCases {
+		if _, cerr := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-bad-" + tc.name,
+			Title: tc.name,
+			Nodes: []NodeSpec{tc.node},
+		}); !errors.Is(cerr, ErrInvalidNodeSpec) {
+			t.Fatalf("CreateRun(%s) err = %v, want ErrInvalidNodeSpec", tc.name, cerr)
+		}
+	}
+	for _, tbl := range []string{"flow_runs", "flow_nodes", "flow_edges", "flow_node_meta"} {
+		assertTableCount(t, store, tbl, 0)
+	}
+
+	created, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-model-persist",
+		Title: "model fallback persistence",
+		Nodes: []NodeSpec{
+			{
+				ID:               "n-create-1",
+				Kind:             NodeKindAgent,
+				Title:            "Primary routed agent",
+				PromptSpec:       "implement step 1",
+				EngineID:         " eng-primary ",
+				ModelID:          " mod-primary ",
+				Effort:           "high",
+				FallbackEngineID: " eng-fallback ",
+				FallbackModelID:  " mod-fallback ",
+				FallbackEffort:   "medium",
+			},
+			{
+				ID:         "n-create-default",
+				Kind:       NodeKindAgent,
+				Title:      "Default routed agent",
+				PromptSpec: "implement step 2",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun valid: %v", err)
+	}
+
+	byID := make(map[string]NodeView, len(created.Nodes))
+	for _, nv := range created.Nodes {
+		byID[nv.ID] = nv
+	}
+	assertNodeModelRouting(t, "CreateRun n-create-1", byID["n-create-1"], "eng-primary", "mod-primary", "high", "eng-fallback", "mod-fallback", "medium")
+	assertNodeModelRouting(t, "CreateRun n-create-default", byID["n-create-default"], "", "", "", "", "", "")
+
+	// Invalid Effort / FallbackEffort on AddNodes must fail atomically with ErrInvalidNodeSpec and insert zero new rows.
+	invalidAddCases := []struct {
+		name  string
+		nodes []NodeSpec
+	}{
+		{
+			name: "invalid_effort_with_valid_sibling",
+			nodes: []NodeSpec{
+				{ID: "n-add-ok-sib", Kind: NodeKindAgent, EngineID: "eng-a", Effort: "low"},
+				{ID: "n-add-bad-eff", Kind: NodeKindAgent, Effort: "turbo"},
+			},
+		},
+		{
+			name: "invalid_fallback_effort",
+			nodes: []NodeSpec{
+				{ID: "n-add-bad-fbeff", Kind: NodeKindAgent, Effort: "medium", FallbackEffort: "turbo"},
+			},
+		},
+	}
+	for _, tc := range invalidAddCases {
+		_, injected, aerr := eng.AddNodes(ctx, "run-model-persist", tc.nodes, nil)
+		if !errors.Is(aerr, ErrInvalidNodeSpec) || injected {
+			t.Fatalf("AddNodes(%s) = (injected=%v, err=%v), want (false, ErrInvalidNodeSpec)", tc.name, injected, aerr)
+		}
+	}
+	assertTableCount(t, store, "flow_runs", 1)
+	assertTableCount(t, store, "flow_nodes", 2)
+	assertTableCount(t, store, "flow_edges", 0)
+	assertTableCount(t, store, "flow_node_meta", 2)
+
+	added, injected, err := eng.AddNodes(ctx, "run-model-persist", []NodeSpec{
+		{
+			ID:               "n-added-1",
+			Kind:             NodeKindAgent,
+			Title:            "Added routed agent",
+			PromptSpec:       "implement step 3",
+			DependsOn:        []string{"n-create-1"},
+			EngineID:         " eng-added ",
+			ModelID:          " mod-added ",
+			Effort:           "xhigh",
+			FallbackEngineID: " eng-added-fb ",
+			FallbackModelID:  " mod-added-fb ",
+			FallbackEffort:   "low",
+		},
+		{
+			ID:               "n-added-max",
+			Kind:             NodeKindAgent,
+			Title:            "Added max effort agent",
+			PromptSpec:       "implement step 4",
+			EngineID:         "eng-max",
+			ModelID:          "mod-max",
+			Effort:           "max",
+			FallbackEngineID: "eng-max-fb",
+			FallbackModelID:  "mod-max-fb",
+			FallbackEffort:   "medium",
+		},
+	}, nil)
+	if err != nil || injected {
+		t.Fatalf("AddNodes valid = (injected=%v, err=%v), want (false, nil)", injected, err)
+	}
+	if len(added.Nodes) != 4 {
+		t.Fatalf("AddNodes node count = %d, want 4", len(added.Nodes))
+	}
+
+	// Reload through a fresh FlowEngine instance to verify full SQLite persistence of all 6 fields.
+	restarted, err := NewFlowEngine(store, WithClock(clock))
+	if err != nil {
+		t.Fatalf("NewFlowEngine restarted: %v", err)
+	}
+	reloaded, err := restarted.GetRun(ctx, "run-model-persist")
+	if err != nil {
+		t.Fatalf("GetRun after restart: %v", err)
+	}
+	reloadedByID := make(map[string]NodeView, len(reloaded.Nodes))
+	for _, nv := range reloaded.Nodes {
+		reloadedByID[nv.ID] = nv
+	}
+	assertNodeModelRouting(t, "GetRun n-create-1", reloadedByID["n-create-1"], "eng-primary", "mod-primary", "high", "eng-fallback", "mod-fallback", "medium")
+	assertNodeModelRouting(t, "GetRun n-create-default", reloadedByID["n-create-default"], "", "", "", "", "", "")
+	assertNodeModelRouting(t, "GetRun n-added-1", reloadedByID["n-added-1"], "eng-added", "mod-added", "xhigh", "eng-added-fb", "mod-added-fb", "low")
+	assertNodeModelRouting(t, "GetRun n-added-max", reloadedByID["n-added-max"], "eng-max", "mod-max", "max", "eng-max-fb", "mod-max-fb", "medium")
+}
+
+func assertAgentRequestRouting(t *testing.T, label string, req AgentNodeRequest, wantEngine, wantModel, wantEffort, wantFallbackEngine, wantFallbackModel, wantFallbackEffort string) {
+	t.Helper()
+	if req.EngineID != wantEngine ||
+		req.ModelID != wantModel ||
+		req.Effort != wantEffort ||
+		req.FallbackEngineID != wantFallbackEngine ||
+		req.FallbackModelID != wantFallbackModel ||
+		req.FallbackEffort != wantFallbackEffort {
+		t.Fatalf("%s AgentNodeRequest routing = (engine=%q model=%q effort=%q fb_engine=%q fb_model=%q fb_effort=%q), want (%q %q %q %q %q %q)",
+			label,
+			req.EngineID, req.ModelID, req.Effort,
+			req.FallbackEngineID, req.FallbackModelID, req.FallbackEffort,
+			wantEngine, wantModel, wantEffort,
+			wantFallbackEngine, wantFallbackModel, wantFallbackEffort,
+		)
+	}
+}
+
+func TestFlowAgentNodePassesModelFallbackAndStrikes(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC))
+	base, store, bus, ob, _ := setupFlowEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+	for _, proj := range []struct {
+		id       string
+		monogram string
+	}{
+		{id: "proj-a", monogram: "PJA"},
+		{id: "proj-b", monogram: "PJB"},
+	} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+			VALUES (?, ?, 'app', ?, ?, 'aqua', ?);`,
+			proj.id, proj.monogram, proj.id, filepath.Join(base, proj.id), now,
+		); err != nil {
+			t.Fatalf("insert project %s: %v", proj.id, err)
+		}
+	}
+
+	var (
+		mu       sync.Mutex
+		captured []AgentNodeRequest
+	)
+	runner := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			mu.Lock()
+			captured = append(captured, req)
+			callNum := len(captured)
+			mu.Unlock()
+			if req.NodeID == "ag-routed" && callNum <= 2 {
+				err := fmt.Errorf("agent attempt %d failed", callNum)
+				return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: err.Error()}, err
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+
+	eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithAgentRunner(runner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-agent-routing",
+		Title: "agent model fallback and strikes",
+		Nodes: []NodeSpec{
+			{
+				ID:               "ag-routed",
+				Kind:             NodeKindAgent,
+				ProjectID:        "proj-a",
+				Title:            "Routed agent",
+				PromptSpec:       "implement routed feature",
+				EngineID:         "eng-alpha",
+				ModelID:          "mod-alpha-1",
+				Effort:           "high",
+				FallbackEngineID: "eng-beta",
+				FallbackModelID:  "mod-beta-1",
+				FallbackEffort:   "medium",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	rv1, err := eng.ExecuteRun(ctx, "run-agent-routing")
+	if err == nil || rv1.Status != "failed" {
+		t.Fatalf("ExecuteRun attempt 1 = (status=%q err=%v), want (failed, non-nil)", rv1.Status, err)
+	}
+	if rv1.Nodes[0].ConsecutiveGateFailures != 1 {
+		t.Fatalf("ConsecutiveGateFailures after strike 1 = %d, want 1", rv1.Nodes[0].ConsecutiveGateFailures)
+	}
+
+	// Retry across a fresh FlowEngine (empty nodeMeta) to verify SQLite hydration of all 6 fields + Strikes.
+	restarted, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithAgentRunner(runner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine restarted: %v", err)
+	}
+	nv2, err := restarted.RetryNode(ctx, "run-agent-routing", "ag-routed")
+	if err == nil || nv2.Status != "failed" || nv2.ConsecutiveGateFailures != 2 {
+		t.Fatalf("RetryNode strike 2 = (status=%q strikes=%d err=%v), want (failed, 2, non-nil)", nv2.Status, nv2.ConsecutiveGateFailures, err)
+	}
+
+	nv3, err := restarted.RetryNode(ctx, "run-agent-routing", "ag-routed")
+	if err != nil || nv3.Status != "done" || nv3.ResolutionState != ResolutionSuperseded || nv3.ConsecutiveGateFailures != 2 {
+		t.Fatalf("RetryNode strike 3 = (status=%q res=%q strikes=%d err=%v), want (done, superseded, 2, nil)",
+			nv3.Status, nv3.ResolutionState, nv3.ConsecutiveGateFailures, err)
+	}
+
+	// Add a new routed agent node via AddNodes and execute it on another fresh engine instance.
+	if _, _, err := restarted.AddNodes(ctx, "run-agent-routing", []NodeSpec{
+		{
+			ID:               "ag-added-routed",
+			Kind:             NodeKindAgent,
+			ProjectID:        "proj-b",
+			Title:            "Added routed agent",
+			PromptSpec:       "implement added feature",
+			DependsOn:        []string{"ag-routed"},
+			EngineID:         "eng-gamma",
+			ModelID:          "mod-gamma-1",
+			Effort:           "xhigh",
+			FallbackEngineID: "eng-delta",
+			FallbackModelID:  "mod-delta-1",
+			FallbackEffort:   "low",
+		},
+	}, nil); err != nil {
+		t.Fatalf("AddNodes ag-added-routed: %v", err)
+	}
+	restarted2, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithAgentRunner(runner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine restarted2: %v", err)
+	}
+	if err := restarted2.ResumeRun(ctx, "run-agent-routing"); err != nil {
+		t.Fatalf("ResumeRun ag-added-routed: %v", err)
+	}
+
+	mu.Lock()
+	got := slices.Clone(captured)
+	mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("AgentNodeRunner calls = %d, want 4", len(got))
+	}
+	for i := 0; i < 3; i++ {
+		if got[i].RunID != "run-agent-routing" || got[i].NodeID != "ag-routed" || got[i].ProjectID != "proj-a" || got[i].Prompt != "implement routed feature" {
+			t.Fatalf("call %d identity = %+v", i, got[i])
+		}
+		if got[i].Strikes != i {
+			t.Fatalf("call %d Strikes = %d, want %d", i, got[i].Strikes, i)
+		}
+		assertAgentRequestRouting(t, fmt.Sprintf("ag-routed call %d", i), got[i],
+			"eng-alpha", "mod-alpha-1", "high", "eng-beta", "mod-beta-1", "medium")
+	}
+	if got[3].RunID != "run-agent-routing" || got[3].NodeID != "ag-added-routed" || got[3].ProjectID != "proj-b" || got[3].Strikes != 0 {
+		t.Fatalf("call 3 identity/strikes = %+v", got[3])
+	}
+	assertAgentRequestRouting(t, "ag-added-routed call 3", got[3],
+		"eng-gamma", "mod-gamma-1", "xhigh", "eng-delta", "mod-delta-1", "low")
+}
+
+func TestFlowExecAutoRepairInheritsUpstreamModelFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("inherits_upstream_agent_routing_across_strikes", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		markerPath := filepath.Join(base, "gate-fixed.flag")
+		var (
+			mu       sync.Mutex
+			captured []AgentNodeRequest
+		)
+		runner := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				mu.Lock()
+				captured = append(captured, req)
+				mu.Unlock()
+				// Leave the gate broken on strike 1 so strike 2 also triggers repair and proves increment.
+				if req.NodeID == "ex-verify-repair" && req.Strikes == 2 {
+					if err := os.WriteFile(markerPath, []byte("ok\n"), 0o600); err != nil {
+						return AgentNodeResult{}, err
+					}
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+			},
+		}
+
+		localExec := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithBackend(localExec),
+			WithAgentRunner(runner),
+			WithAutoRepair(true),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-repair-inherit",
+			Title: "exec auto-repair inherits upstream routing",
+			Nodes: []NodeSpec{
+				{
+					ID:               "ag-upstream",
+					Kind:             NodeKindAgent,
+					Title:            "Upstream agent",
+					PromptSpec:       "write code",
+					EngineID:         "eng-up",
+					ModelID:          "mod-up",
+					Effort:           "medium",
+					FallbackEngineID: "eng-up-fb",
+					FallbackModelID:  "mod-up-fb",
+					FallbackEffort:   "high",
+				},
+				{
+					ID:         "ex-verify",
+					Kind:       NodeKindExec,
+					Title:      "Verification gate",
+					PromptSpec: fmt.Sprintf("test -f %q || (echo gate-broken >&2; exit 1)", markerPath),
+					DependsOn:  []string{"ag-upstream"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-repair-inherit")
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("run status = %q, want completed", rv.Status)
+		}
+		byID := make(map[string]NodeView, len(rv.Nodes))
+		for _, nv := range rv.Nodes {
+			byID[nv.ID] = nv
+		}
+		if byID["ex-verify"].Status != "done" || byID["ex-verify"].ResolutionState != ResolutionSuperseded || byID["ex-verify"].ConsecutiveGateFailures != 2 {
+			t.Fatalf("ex-verify final state = %+v, want done/superseded/2 strikes", byID["ex-verify"])
+		}
+
+		mu.Lock()
+		got := slices.Clone(captured)
+		mu.Unlock()
+		if len(got) != 3 {
+			t.Fatalf("AgentNodeRunner calls = %d, want 3 (1 initial + 2 repairs)", len(got))
+		}
+		if got[0].NodeID != "ag-upstream" || got[0].Attempt != 0 || got[0].Strikes != 0 {
+			t.Fatalf("call 0 = (node=%q attempt=%d strikes=%d), want (ag-upstream, 0, 0)", got[0].NodeID, got[0].Attempt, got[0].Strikes)
+		}
+		assertAgentRequestRouting(t, "upstream agent", got[0],
+			"eng-up", "mod-up", "medium", "eng-up-fb", "mod-up-fb", "high")
+
+		for strike := 1; strike <= 2; strike++ {
+			req := got[strike]
+			if req.RunID != "run-repair-inherit" ||
+				req.NodeID != "ex-verify-repair" ||
+				req.SessionID != "flow:run-repair-inherit:ex-verify-repair" ||
+				req.Attempt != strike ||
+				req.Strikes != strike ||
+				!strings.Contains(req.ErrorExcerpt, "gate-broken") {
+				t.Fatalf("repair strike %d req = %+v", strike, req)
+			}
+			assertAgentRequestRouting(t, fmt.Sprintf("repair strike %d", strike), req,
+				"eng-up", "mod-up", "medium", "eng-up-fb", "mod-up-fb", "high")
+		}
+	})
+
+	t.Run("transitive_inheritance_after_restart_respects_exec_override", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		leafMarker := filepath.Join(base, "leaf-fixed.flag")
+		var (
+			mu       sync.Mutex
+			captured []AgentNodeRequest
+		)
+		runner := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				mu.Lock()
+				captured = append(captured, req)
+				mu.Unlock()
+				if req.NodeID == "ex-leaf-repair" {
+					if err := os.WriteFile(leafMarker, []byte("ok\n"), 0o600); err != nil {
+						return AgentNodeResult{}, err
+					}
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+			},
+		}
+
+		creatorEng, err := NewFlowEngine(store, WithClock(clock))
+		if err != nil {
+			t.Fatalf("NewFlowEngine creator: %v", err)
+		}
+		if _, err := creatorEng.CreateRun(ctx, RunSpec{
+			ID:    "run-repair-transitive",
+			Title: "transitive repair inheritance after restart",
+			Nodes: []NodeSpec{
+				{
+					ID:               "ag-root",
+					Kind:             NodeKindAgent,
+					Title:            "Root agent",
+					PromptSpec:       "root work",
+					EngineID:         "eng-root",
+					ModelID:          "mod-root",
+					Effort:           "low",
+					FallbackEngineID: "eng-root-fb",
+					FallbackModelID:  "mod-root-fb",
+					FallbackEffort:   "medium",
+				},
+				{
+					ID:         "ex-mid",
+					Kind:       NodeKindExec,
+					Title:      "Intermediate gate",
+					PromptSpec: "true",
+					DependsOn:  []string{"ag-root"},
+				},
+				{
+					ID:         "ex-leaf",
+					Kind:       NodeKindExec,
+					Title:      "Leaf gate with effort override",
+					PromptSpec: fmt.Sprintf("test -f %q || (echo leaf-broken >&2; exit 1)", leafMarker),
+					DependsOn:  []string{"ex-mid"},
+					Effort:     "xhigh",
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun transitive: %v", err)
+		}
+
+		// Execute on a fresh FlowEngine with empty in-memory nodeMeta to verify SQLite-backed inheritance.
+		localExec := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		execEng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithBackend(localExec),
+			WithAgentRunner(runner),
+			WithAutoRepair(true),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine exec: %v", err)
+		}
+		rv, err := execEng.ExecuteRun(ctx, "run-repair-transitive")
+		if err != nil || rv.Status != "completed" {
+			t.Fatalf("ExecuteRun transitive = (status=%q err=%v), want (completed, nil)", rv.Status, err)
+		}
+
+		mu.Lock()
+		got := slices.Clone(captured)
+		mu.Unlock()
+		if len(got) != 2 {
+			t.Fatalf("AgentNodeRunner calls = %d, want 2 (root + leaf repair)", len(got))
+		}
+		rep := got[1]
+		if rep.NodeID != "ex-leaf-repair" || rep.Attempt != 1 || rep.Strikes != 1 || !strings.Contains(rep.ErrorExcerpt, "leaf-broken") {
+			t.Fatalf("leaf repair req = %+v", rep)
+		}
+		assertAgentRequestRouting(t, "transitive leaf repair", rep,
+			"eng-root", "mod-root", "xhigh", "eng-root-fb", "mod-root-fb", "medium")
+	})
+}

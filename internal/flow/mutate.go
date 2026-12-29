@@ -9,8 +9,10 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
@@ -970,6 +972,12 @@ func (e *FlowEngine) AddNodes(ctx context.Context, runID string, nodes []NodeSpe
 		if !allowedKinds[kind] {
 			return RunView{}, false, fmt.Errorf("%w: invalid node kind %q", ErrInvalidNodeSpec, n.Kind)
 		}
+		if n.Effort != "" && !config.IsValidEffortLevel(n.Effort) {
+			return RunView{}, false, fmt.Errorf("%w: invalid effort %q on node %q", ErrInvalidNodeSpec, n.Effort, n.ID)
+		}
+		if n.FallbackEffort != "" && !config.IsValidEffortLevel(n.FallbackEffort) {
+			return RunView{}, false, fmt.Errorf("%w: invalid fallback_effort %q on node %q", ErrInvalidNodeSpec, n.FallbackEffort, n.ID)
+		}
 		lockClass := n.LockClass
 		if lockClass == "" {
 			lockClass = "light"
@@ -977,6 +985,12 @@ func (e *FlowEngine) AddNodes(ctx context.Context, runID string, nodes []NodeSpe
 		norm := cloneNodeSpec(n)
 		norm.Kind = kind
 		norm.LockClass = lockClass
+		norm.EngineID = strings.TrimSpace(norm.EngineID)
+		norm.ModelID = strings.TrimSpace(norm.ModelID)
+		norm.Effort = strings.TrimSpace(norm.Effort)
+		norm.FallbackEngineID = strings.TrimSpace(norm.FallbackEngineID)
+		norm.FallbackModelID = strings.TrimSpace(norm.FallbackModelID)
+		norm.FallbackEffort = strings.TrimSpace(norm.FallbackEffort)
 		normNodes[i] = norm
 		newNodeSet[norm.ID] = norm
 	}
@@ -1058,10 +1072,14 @@ func (e *FlowEngine) AddNodes(ctx context.Context, runID string, nodes []NodeSpe
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO flow_nodes(
 				id, run_id, wave_index, node_kind, project_id, repo_path, lock_class, resource_lock,
-				title, prompt_spec, status, resolution_state, consecutive_gate_failures, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?);`,
+				title, prompt_spec, engine_id, model_id, effort,
+				fallback_engine_id, fallback_model_id, fallback_effort,
+				status, resolution_state, consecutive_gate_failures, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?);`,
 			n.ID, runID, newWaves[n.ID], n.Kind, projPtr, repoPtr, n.LockClass, resLockPtr,
-			n.Title, n.PromptSpec, ResolutionUnresolved, nowUnix,
+			n.Title, n.PromptSpec, n.EngineID, n.ModelID, n.Effort,
+			n.FallbackEngineID, n.FallbackModelID, n.FallbackEffort,
+			ResolutionUnresolved, nowUnix,
 		); err != nil {
 			return RunView{}, false, fmt.Errorf("flow: insert flow_node %s: %w", n.ID, err)
 		}
