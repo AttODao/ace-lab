@@ -44,6 +44,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/AttODao/ace-lab/internal/swarm"
 	"github.com/AttODao/ace-lab/internal/visual"
 	"github.com/coder/websocket"
 	_ "modernc.org/sqlite"
@@ -302,6 +303,7 @@ type envConfig struct {
 	supportsSteer         bool
 	supportsPreToolUse    bool
 	withFlowBackend       gate.ExecutionBackend
+	swarmRuntime          SwarmRuntime
 	reviewer              gate.Reviewer
 	withFakeACP           bool
 	bindIPC               bool
@@ -597,6 +599,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		GateRunner:            gateRunner,
 		Checkpoints:           cpMgr,
 		Flow:                  flowEng,
+		Swarm:                 ec.swarmRuntime,
 		StaticFS:              ec.staticFS,
 		Clock:                 clock,
 		FixtureMode:           !ec.withFakeACP,
@@ -15524,4 +15527,1118 @@ func TestServerShutdownConsolidationConcurrencyRace(t *testing.T) {
 			assertPostShutdownRejected(t, srv, snap, &postShutClockCalls)
 		}
 	})
+}
+
+type stubSwarmListCall struct {
+	activeOnly      bool
+	originSessionID string
+	limit           int
+}
+
+type stubSwarmGetCall struct {
+	runID          string
+	includeEntries bool
+	sinceSeq       int64
+	limit          int
+}
+
+type stubSwarmRuntime struct {
+	mu              sync.Mutex
+	nextID          int
+	runs            map[string]mcp.SwarmRunInfo
+	order           []string
+	startReqs       []mcp.SwarmStartRequest
+	listCalls       []stubSwarmListCall
+	getCalls        []stubSwarmGetCall
+	controlReqs     []mcp.SwarmControlRequest
+	deleteIDs       []string
+	cancelOriginIDs []string
+	cancelAllCalls  int
+	controlErr      error
+	nowUnix         int64
+}
+
+var _ SwarmRuntime = (*stubSwarmRuntime)(nil)
+
+func newStubSwarmRuntime(nowUnix int64) *stubSwarmRuntime {
+	return &stubSwarmRuntime{
+		runs:    make(map[string]mcp.SwarmRunInfo),
+		nowUnix: nowUnix,
+	}
+}
+
+func (r *stubSwarmRuntime) seedRun(info mcp.SwarmRunInfo) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.runs[info.ID]; !exists {
+		r.order = append(r.order, info.ID)
+	}
+	r.runs[info.ID] = info
+}
+
+func (r *stubSwarmRuntime) setControlErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.controlErr = err
+}
+
+func (r *stubSwarmRuntime) StartRun(_ context.Context, req mcp.SwarmStartRequest) (mcp.SwarmRunInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.startReqs = append(r.startReqs, req)
+	r.nextID++
+	id := fmt.Sprintf("swm-stub-%02d", r.nextID)
+	kind := req.Kind
+	if kind == "" {
+		kind = "explore"
+	}
+	iso := req.IsolationMode
+	if iso == "" {
+		iso = swarm.IsolationSharedBoard
+	}
+	title := req.Title
+	if title == "" {
+		title = req.Goal
+	}
+	var originPtr *string
+	if req.OriginSessionID != "" {
+		v := req.OriginSessionID
+		originPtr = &v
+	}
+	info := mcp.SwarmRunInfo{
+		ID:               id,
+		OriginSessionID:  originPtr,
+		PrimaryProjectID: req.PrimaryProjectID,
+		Kind:             kind,
+		Preset:           req.Preset,
+		IsolationMode:    iso,
+		Title:            title,
+		Goal:             req.Goal,
+		WorktreePath:     req.WorktreePath,
+		DiffRef:          req.DiffRef,
+		Status:           swarm.StatusRunning,
+		Quorum:           req.Quorum,
+		MaxCostUSD:       req.MaxCostUSD,
+		CreatedAt:        r.nowUnix,
+		Members: []mcp.SwarmMemberInfo{
+			{
+				MemberID: "lens-1",
+				Title:    "Lens 1",
+				RoleKind: swarm.RoleLens,
+				EngineID: "eng-a",
+				ModelID:  "model-a",
+				Status:   swarm.MemberRunning,
+			},
+		},
+	}
+	r.runs[id] = info
+	r.order = append(r.order, id)
+	return info, nil
+}
+
+func (r *stubSwarmRuntime) WaitRun(_ context.Context, runID string, _ time.Duration) (mcp.SwarmRunInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info, ok := r.runs[runID]
+	if !ok {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: %s", swarm.ErrSwarmNotFound, runID)
+	}
+	return info, nil
+}
+
+func (r *stubSwarmRuntime) GetRun(_ context.Context, runID string, includeEntries bool, sinceSeq int64, limit int) (mcp.SwarmRunInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.getCalls = append(r.getCalls, stubSwarmGetCall{
+		runID:          runID,
+		includeEntries: includeEntries,
+		sinceSeq:       sinceSeq,
+		limit:          limit,
+	})
+	info, ok := r.runs[runID]
+	if !ok {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: %s", swarm.ErrSwarmNotFound, runID)
+	}
+	if !includeEntries {
+		info.Entries = nil
+	}
+	return info, nil
+}
+
+func (r *stubSwarmRuntime) ListRuns(_ context.Context, activeOnly bool, originSessionID string, limit int) ([]mcp.SwarmRunSummary, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.listCalls = append(r.listCalls, stubSwarmListCall{
+		activeOnly:      activeOnly,
+		originSessionID: originSessionID,
+		limit:           limit,
+	})
+	out := make([]mcp.SwarmRunSummary, 0, len(r.order))
+	for _, id := range r.order {
+		info, ok := r.runs[id]
+		if !ok {
+			continue
+		}
+		if activeOnly && swarm.IsTerminalRunStatus(info.Status) {
+			continue
+		}
+		if originSessionID != "" && (info.OriginSessionID == nil || *info.OriginSessionID != originSessionID) {
+			continue
+		}
+		doneCount := 0
+		for _, m := range info.Members {
+			if m.Status == swarm.MemberDone {
+				doneCount++
+			}
+		}
+		out = append(out, mcp.SwarmRunSummary{
+			ID:                info.ID,
+			OriginSessionID:   info.OriginSessionID,
+			PrimaryProjectID:  info.PrimaryProjectID,
+			Kind:              info.Kind,
+			Preset:            info.Preset,
+			IsolationMode:     info.IsolationMode,
+			Title:             info.Title,
+			Status:            info.Status,
+			MemberCount:       len(info.Members),
+			DoneCount:         doneCount,
+			EstCostUSD:        info.EstCostUSD,
+			AnchorAdjudicated: info.AnchorAdjudicated,
+			CreatedAt:         info.CreatedAt,
+			FinishedAt:        info.FinishedAt,
+		})
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (r *stubSwarmRuntime) ControlRun(_ context.Context, req mcp.SwarmControlRequest) (mcp.SwarmRunInfo, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.controlReqs = append(r.controlReqs, req)
+	if r.controlErr != nil {
+		return mcp.SwarmRunInfo{}, r.controlErr
+	}
+	info, ok := r.runs[req.RunID]
+	if !ok {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: %s", swarm.ErrSwarmNotFound, req.RunID)
+	}
+	if req.Action == "cancel" {
+		info.Status = swarm.StatusCanceled
+		r.runs[req.RunID] = info
+	}
+	return info, nil
+}
+
+func (r *stubSwarmRuntime) PostEntry(_ context.Context, sessionID string, _ mcp.SwarmEntryInput) (mcp.SwarmBoardEntry, error) {
+	return mcp.SwarmBoardEntry{}, fmt.Errorf("%w: %s", swarm.ErrSwarmNotFound, sessionID)
+}
+
+func (r *stubSwarmRuntime) ReadBoard(_ context.Context, sessionID string, _ int64, _ int) ([]mcp.SwarmBoardEntry, int64, error) {
+	return nil, 0, fmt.Errorf("%w: %s", swarm.ErrSwarmNotFound, sessionID)
+}
+
+func (r *stubSwarmRuntime) DeleteRun(_ context.Context, runID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleteIDs = append(r.deleteIDs, runID)
+	if _, ok := r.runs[runID]; !ok {
+		return fmt.Errorf("%w: %s", swarm.ErrSwarmNotFound, runID)
+	}
+	delete(r.runs, runID)
+	filtered := r.order[:0]
+	for _, id := range r.order {
+		if id != runID {
+			filtered = append(filtered, id)
+		}
+	}
+	r.order = filtered
+	return nil
+}
+
+func (r *stubSwarmRuntime) CancelAll(_ context.Context) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cancelAllCalls++
+	canceled := 0
+	for id, info := range r.runs {
+		if !swarm.IsTerminalRunStatus(info.Status) {
+			info.Status = swarm.StatusCanceled
+			r.runs[id] = info
+			canceled++
+		}
+	}
+	return canceled
+}
+
+func (r *stubSwarmRuntime) CancelByOriginSession(_ context.Context, originSessionID string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cancelOriginIDs = append(r.cancelOriginIDs, originSessionID)
+	canceled := 0
+	for id, info := range r.runs {
+		if !swarm.IsTerminalRunStatus(info.Status) && info.OriginSessionID != nil && *info.OriginSessionID == originSessionID {
+			info.Status = swarm.StatusCanceled
+			r.runs[id] = info
+			canceled++
+		}
+	}
+	return canceled
+}
+
+func (r *stubSwarmRuntime) ActiveRunCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	active := 0
+	for _, info := range r.runs {
+		if !swarm.IsTerminalRunStatus(info.Status) {
+			active++
+		}
+	}
+	return active
+}
+
+func TestServerSwarmsRESTEndpointsAndValidation(t *testing.T) {
+	// 1. When SwarmRuntime is nil, POST/GET-by-id/DELETE fail closed with 503 swarm_unavailable
+	// while GET /api/v1/swarms gracefully returns an empty array.
+	nilEnv := newTestEnv(t, envConfig{})
+	st, raw := nilEnv.doJSON(http.MethodPost, "/api/v1/swarms", map[string]any{"goal": "inspect auth"})
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/v1/swarms (nil runtime) status = %d, want 503; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "swarm_unavailable")
+
+	st, raw = nilEnv.doJSON(http.MethodGet, "/api/v1/swarms", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/swarms (nil runtime) status = %d, want 200; body=%s", st, string(raw))
+	}
+	var nilList struct {
+		Swarms []mcp.SwarmRunSummary `json:"swarms"`
+	}
+	if err := json.Unmarshal(raw, &nilList); err != nil || nilList.Swarms == nil || len(nilList.Swarms) != 0 {
+		t.Fatalf("GET /api/v1/swarms (nil runtime) decode = (%+v, err=%v), want empty non-nil slice", nilList, err)
+	}
+
+	// 2. Wire stub SwarmRuntime and verify empty list + input validation with 0 StartRun side effects.
+	stub := newStubSwarmRuntime(1750000000)
+	env := newTestEnv(t, envConfig{swarmRuntime: stub})
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/swarms", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/swarms (empty) status = %d, want 200; body=%s", st, string(raw))
+	}
+	var emptyList struct {
+		Swarms []mcp.SwarmRunSummary `json:"swarms"`
+	}
+	if err := json.Unmarshal(raw, &emptyList); err != nil || emptyList.Swarms == nil || len(emptyList.Swarms) != 0 {
+		t.Fatalf("GET /api/v1/swarms (empty) = (%+v, err=%v), want []", emptyList, err)
+	}
+
+	invalidStarts := []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "empty_goal", body: map[string]any{"goal": "   "}},
+		{name: "review_worker_count_gt_5", body: map[string]any{"kind": "review", "goal": "audit diff", "worker_count": 6}},
+		{name: "review_preset_lenses_gt_5", body: map[string]any{
+			"preset": "review",
+			"goal":   "audit diff",
+			"lenses": []map[string]any{
+				{"id": "l1"}, {"id": "l2"}, {"id": "l3"}, {"id": "l4"}, {"id": "l5"}, {"id": "l6"},
+			},
+		}},
+		{name: "invalid_kind", body: map[string]any{"kind": "bogus", "goal": "audit"}},
+		{name: "worker_count_zero", body: map[string]any{"goal": "audit", "worker_count": 0}},
+		{name: "invalid_lens_effort", body: map[string]any{"goal": "audit", "lenses": []map[string]any{{"id": "l1", "effort": "turbo"}}}},
+	}
+	for _, tc := range invalidStarts {
+		pst, pbody := env.doJSON(http.MethodPost, "/api/v1/swarms", tc.body)
+		if pst != http.StatusBadRequest {
+			t.Fatalf("POST /api/v1/swarms (%s) status = %d, want 400; body=%s", tc.name, pst, string(pbody))
+		}
+		assertAPIErrorEnvelope(t, pbody, "bad_request")
+	}
+	stub.mu.Lock()
+	rejectedStarts := len(stub.startReqs)
+	stub.mu.Unlock()
+	if rejectedStarts != 0 {
+		t.Fatalf("StartRun calls after rejected POSTs = %d, want 0", rejectedStarts)
+	}
+
+	// 3. Valid POST /api/v1/swarms defaults wait=false and returns 201.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/swarms", map[string]any{
+		"kind":              "explore",
+		"title":             "Explore Auth",
+		"goal":              "Trace auth middleware",
+		"origin_session_id": "sess-alpha",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/swarms status = %d, want 201; body=%s", st, string(raw))
+	}
+	var run1 mcp.SwarmRunInfo
+	if err := json.Unmarshal(raw, &run1); err != nil {
+		t.Fatalf("decode run1: %v", err)
+	}
+	if run1.ID != "swm-stub-01" || run1.Kind != "explore" || run1.Status != swarm.StatusRunning || run1.Title != "Explore Auth" {
+		t.Fatalf("unexpected run1: %+v", run1)
+	}
+	stub.mu.Lock()
+	if len(stub.startReqs) != 1 || stub.startReqs[0].Wait || stub.startReqs[0].WaitTimeoutSec != 0 {
+		t.Fatalf("startReqs[0] = %+v, want wait=false wait_timeout_sec=0", stub.startReqs)
+	}
+	stub.mu.Unlock()
+
+	// Boundary check: review swarm with worker_count=5 is accepted with 201.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/swarms", map[string]any{
+		"kind":              "review",
+		"title":             "Review Boundary",
+		"goal":              "Audit release diff",
+		"worker_count":      5,
+		"origin_session_id": "sess-beta",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/swarms (review worker_count=5) status = %d, want 201; body=%s", st, string(raw))
+	}
+
+	// Seed a terminal run under sess-alpha to verify active_only and origin_session_id filters.
+	alphaOrigin := "sess-alpha"
+	finAt := env.clock.Now().Unix()
+	stub.seedRun(mcp.SwarmRunInfo{
+		ID:              "swm-done-03",
+		OriginSessionID: &alphaOrigin,
+		Kind:            "explore",
+		IsolationMode:   swarm.IsolationSharedBoard,
+		Title:           "Completed Alpha",
+		Goal:            "Done",
+		Status:          swarm.StatusDone,
+		CreatedAt:       finAt - 60,
+		FinishedAt:      &finAt,
+	})
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/swarms", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/swarms (all) status = %d, want 200; body=%s", st, string(raw))
+	}
+	var allRuns struct {
+		Swarms []mcp.SwarmRunSummary `json:"swarms"`
+	}
+	if err := json.Unmarshal(raw, &allRuns); err != nil || len(allRuns.Swarms) != 3 {
+		t.Fatalf("GET /api/v1/swarms (all) = (len=%d, err=%v), want 3", len(allRuns.Swarms), err)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/swarms?active_only=true&origin_session_id=sess-alpha&limit=10", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/swarms (filtered) status = %d, want 200; body=%s", st, string(raw))
+	}
+	var filteredRuns struct {
+		Swarms []mcp.SwarmRunSummary `json:"swarms"`
+	}
+	if err := json.Unmarshal(raw, &filteredRuns); err != nil || len(filteredRuns.Swarms) != 1 || filteredRuns.Swarms[0].ID != run1.ID {
+		t.Fatalf("GET /api/v1/swarms (filtered) = (%+v, err=%v), want only %s", filteredRuns.Swarms, err, run1.ID)
+	}
+	stub.mu.Lock()
+	lastList := stub.listCalls[len(stub.listCalls)-1]
+	stub.mu.Unlock()
+	if !lastList.activeOnly || lastList.originSessionID != "sess-alpha" || lastList.limit != 10 {
+		t.Fatalf("last ListRuns args = %+v, want activeOnly=true origin=sess-alpha limit=10", lastList)
+	}
+
+	// 4. GET /api/v1/swarms/{id} -> 200 & 404.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/swarms/"+run1.ID+"?include_entries=false&since_seq=3&limit=25", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/swarms/{id} status = %d, want 200; body=%s", st, string(raw))
+	}
+	var gotRun mcp.SwarmRunInfo
+	if err := json.Unmarshal(raw, &gotRun); err != nil || gotRun.ID != run1.ID || len(gotRun.Members) != 1 {
+		t.Fatalf("GET /api/v1/swarms/{id} decode = (%+v, err=%v)", gotRun, err)
+	}
+	stub.mu.Lock()
+	lastGet := stub.getCalls[len(stub.getCalls)-1]
+	stub.mu.Unlock()
+	if lastGet.runID != run1.ID || lastGet.includeEntries || lastGet.sinceSeq != 3 || lastGet.limit != 25 {
+		t.Fatalf("last GetRun args = %+v, want id=%s includeEntries=false sinceSeq=3 limit=25", lastGet, run1.ID)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/swarms/swm-missing", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/swarms/swm-missing status = %d, want 404; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// 5. POST /api/v1/swarms/{id}/control -> validation 400, 200, 409 ErrSwarmPhaseClosed, 400 ErrSwarmCapExceeded.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/swarms/"+run1.ID+"/control", map[string]any{"action": "steer", "text": "   "})
+	if st != http.StatusBadRequest {
+		t.Fatalf("control empty steer status = %d, want 400; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+	stub.mu.Lock()
+	ctrlBefore := len(stub.controlReqs)
+	stub.mu.Unlock()
+	if ctrlBefore != 0 {
+		t.Fatalf("ControlRun calls after rejected control = %d, want 0", ctrlBefore)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/swarms/"+run1.ID+"/control", map[string]any{
+		"action":    "steer",
+		"member_id": "lens-1",
+		"text":      "verify transaction boundary",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("control steer status = %d, want 200; body=%s", st, string(raw))
+	}
+
+	stub.setControlErr(fmt.Errorf("phase already closed: %w", swarm.ErrSwarmPhaseClosed))
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/swarms/"+run1.ID+"/control", map[string]any{
+		"action": "steer",
+		"text":   "late steer",
+	})
+	if st != http.StatusConflict {
+		t.Fatalf("control ErrSwarmPhaseClosed status = %d, want 409; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "conflict")
+
+	stub.setControlErr(fmt.Errorf("worker cap exceeded: %w", swarm.ErrSwarmCapExceeded))
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/swarms/"+run1.ID+"/control", map[string]any{
+		"action": "add_member",
+		"member": map[string]any{"id": "lens-extra", "effort": "high"},
+	})
+	if st != http.StatusBadRequest {
+		t.Fatalf("control ErrSwarmCapExceeded status = %d, want 400; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+	stub.setControlErr(nil)
+
+	// 6. DELETE /api/v1/swarms/{id} -> 200 then 404.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/swarms/"+run1.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/swarms/{id} status = %d, want 200; body=%s", st, string(raw))
+	}
+	var delResp struct {
+		Deleted bool   `json:"deleted"`
+		ID      string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &delResp); err != nil || !delResp.Deleted || delResp.ID != run1.ID {
+		t.Fatalf("DELETE /api/v1/swarms/{id} decode = (%+v, err=%v)", delResp, err)
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/swarms/"+run1.ID, nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("DELETE /api/v1/swarms/{id} second time status = %d, want 404; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+}
+
+func TestServerWSSwarmMemberDeltaFrameAndStopHooks(t *testing.T) {
+	// 1. Verify isEphemeralSessionID recognizes swarm-* member sessions and excludes regular sessions.
+	if !isEphemeralSessionID("swarm-01ABC-lens-1") {
+		t.Fatalf("isEphemeralSessionID(\"swarm-01ABC-lens-1\") = false, want true")
+	}
+	if !isEphemeralSessionID("  swarm-01ABC-lens-1  ") {
+		t.Fatalf("isEphemeralSessionID trimmed swarm id = false, want true")
+	}
+	if isEphemeralSessionID("01JTESTSESSION000000000001") {
+		t.Fatalf("isEphemeralSessionID regular ULID = true, want false")
+	}
+
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	stub := newStubSwarmRuntime(1750000000)
+	env := newTestEnv(t, envConfig{
+		swarmRuntime: stub,
+		onStreamSubscribed: func() {
+			subOnce.Do(func() {
+				close(subscribedCh)
+			})
+		},
+	})
+
+	// 2. Connect real WebSocket to /api/v1/stream and assert swarm_member_delta frame type and payload.
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream"
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer wsCancel()
+	conn, wsResp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	if wsResp != nil && wsResp.Body != nil {
+		if cerr := wsResp.Body.Close(); cerr != nil {
+			t.Fatalf("close ws upgrade body: %v", cerr)
+		}
+	}
+	defer func() {
+		if cerr := conn.CloseNow(); cerr != nil {
+			t.Logf("ws close: %v", cerr)
+		}
+	}()
+
+	select {
+	case <-subscribedCh:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for WS stream subscription")
+	}
+
+	deltaPayload := swarm.MemberDeltaPayload{
+		RunID:             "swm-01ABC",
+		MemberID:          "lens-1",
+		Phase:             "reading",
+		Status:            swarm.MemberRunning,
+		ToolCalls:         3,
+		TextPreview:       "inspecting handlers",
+		InputTokens:       1200,
+		CachedInputTokens: 800,
+		OutputTokens:      150,
+		EstCostUSD:        0.0042,
+		TSMS:              env.clock.Now().UnixMilli(),
+	}
+	deltaBytes, err := json.Marshal(deltaPayload)
+	if err != nil {
+		t.Fatalf("marshal MemberDeltaPayload: %v", err)
+	}
+	env.bus.Publish(notify.Event{
+		Seq:       0,
+		SessionID: "swarm-01ABC-lens-1",
+		TurnSeq:   1,
+		Layer:     1,
+		Kind:      "swarm_member_delta",
+		Summary:   "lens-1 scanning",
+		Payload:   string(deltaBytes),
+		CreatedAt: env.clock.Now().Unix(),
+	})
+
+	_, frameBytes, err := conn.Read(wsCtx)
+	if err != nil {
+		t.Fatalf("ws read swarm_member_delta: %v", err)
+	}
+	var rawFrame map[string]any
+	if err := json.Unmarshal(frameBytes, &rawFrame); err != nil {
+		t.Fatalf("decode raw ws frame: %v", err)
+	}
+	if rawFrame["type"] != "swarm_member_delta" {
+		t.Fatalf("WS frame JSON type = %#v, want \"swarm_member_delta\" (raw=%s)", rawFrame["type"], string(frameBytes))
+	}
+	var typedFrame streamEventFrame
+	if err := json.Unmarshal(frameBytes, &typedFrame); err != nil {
+		t.Fatalf("decode typed ws frame: %v", err)
+	}
+	if typedFrame.Type != "swarm_member_delta" || typedFrame.Seq != 0 || typedFrame.Kind != "swarm_member_delta" ||
+		typedFrame.SessionID != "swarm-01ABC-lens-1" || typedFrame.Summary != "lens-1 scanning" {
+		t.Fatalf("unexpected streamEventFrame: %+v", typedFrame)
+	}
+	var decodedDelta swarm.MemberDeltaPayload
+	if err := json.Unmarshal([]byte(typedFrame.Payload), &decodedDelta); err != nil {
+		t.Fatalf("decode MemberDeltaPayload from ws frame: %v", err)
+	}
+	if decodedDelta.RunID != deltaPayload.RunID || decodedDelta.MemberID != deltaPayload.MemberID || decodedDelta.ToolCalls != 3 {
+		t.Fatalf("decoded MemberDeltaPayload = %+v, want %+v", decodedDelta, deltaPayload)
+	}
+
+	// 3. Create a session, seed swarms, and verify POST /api/v1/sessions/{id}/stop calls CancelByOriginSession(id).
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Origin Session For Swarm Stop",
+		"mode":               "act",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions status = %d, want 201; body=%s", st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode created session: %v", err)
+	}
+	sessID := sess.ID
+	otherOrigin := "sess-other"
+	stub.seedRun(mcp.SwarmRunInfo{
+		ID:              "swm-origin-1",
+		OriginSessionID: &sessID,
+		Kind:            "explore",
+		IsolationMode:   swarm.IsolationSharedBoard,
+		Title:           "Owned Swarm",
+		Goal:            "Goal 1",
+		Status:          swarm.StatusRunning,
+		CreatedAt:       env.clock.Now().Unix(),
+	})
+	stub.seedRun(mcp.SwarmRunInfo{
+		ID:              "swm-other-1",
+		OriginSessionID: &otherOrigin,
+		Kind:            "explore",
+		IsolationMode:   swarm.IsolationSharedBoard,
+		Title:           "Other Swarm 1",
+		Goal:            "Goal 2",
+		Status:          swarm.StatusRunning,
+		CreatedAt:       env.clock.Now().Unix(),
+	})
+	stub.seedRun(mcp.SwarmRunInfo{
+		ID:              "swm-other-2",
+		OriginSessionID: &otherOrigin,
+		Kind:            "plan",
+		IsolationMode:   swarm.IsolationSharedBoard,
+		Title:           "Other Swarm 2",
+		Goal:            "Goal 3",
+		Status:          swarm.StatusRunning,
+		CreatedAt:       env.clock.Now().Unix(),
+	})
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sessID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/sessions/{id}/stop status = %d, want 200; body=%s", st, string(raw))
+	}
+	stub.mu.Lock()
+	gotOriginCancels := slices.Clone(stub.cancelOriginIDs)
+	stub.mu.Unlock()
+	if !slices.Equal(gotOriginCancels, []string{sessID}) {
+		t.Fatalf("CancelByOriginSession calls = %v, want [%s]", gotOriginCancels, sessID)
+	}
+	if active := stub.ActiveRunCount(); active != 2 {
+		t.Fatalf("ActiveRunCount after single-session stop = %d, want 2", active)
+	}
+
+	// 4. Two-step POST /api/v1/workers/stop-all reports active_swarms on arm and cancels all on confirm.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"arm": true})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/workers/stop-all (arm) status = %d, want 202; body=%s", st, string(raw))
+	}
+	var armResp struct {
+		ConfirmToken  string `json:"confirm_token"`
+		ExpiresInSec  int    `json:"expires_in_sec"`
+		ActiveWorkers int    `json:"active_workers"`
+		ActiveSwarms  int    `json:"active_swarms"`
+	}
+	if err := json.Unmarshal(raw, &armResp); err != nil {
+		t.Fatalf("decode stop-all arm response: %v", err)
+	}
+	if armResp.ConfirmToken == "" || armResp.ExpiresInSec != int(DefaultStopAllTokenTTL.Seconds()) ||
+		armResp.ActiveSwarms != 2 || armResp.ActiveWorkers != 2 {
+		t.Fatalf("stop-all arm response = %+v, want token!=\"\" expires=30 active_swarms=2 active_workers=2", armResp)
+	}
+	stub.mu.Lock()
+	cancelAllBeforeConfirm := stub.cancelAllCalls
+	stub.mu.Unlock()
+	if cancelAllBeforeConfirm != 0 {
+		t.Fatalf("CancelAll calls during arm phase = %d, want 0", cancelAllBeforeConfirm)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": armResp.ConfirmToken})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/workers/stop-all (confirm) status = %d, want 200; body=%s", st, string(raw))
+	}
+	var confirmResp struct {
+		Stopped        bool `json:"stopped"`
+		StoppedWorkers int  `json:"stopped_workers"`
+		SwarmsCanceled int  `json:"swarms_canceled"`
+	}
+	if err := json.Unmarshal(raw, &confirmResp); err != nil {
+		t.Fatalf("decode stop-all confirm response: %v", err)
+	}
+	if !confirmResp.Stopped || confirmResp.SwarmsCanceled != 2 {
+		t.Fatalf("stop-all confirm response = %+v, want stopped=true swarms_canceled=2", confirmResp)
+	}
+	stub.mu.Lock()
+	cancelAllAfterConfirm := stub.cancelAllCalls
+	stub.mu.Unlock()
+	if cancelAllAfterConfirm != 1 || stub.ActiveRunCount() != 0 {
+		t.Fatalf("after stop-all confirm: cancelAllCalls=%d activeRuns=%d, want 1 and 0", cancelAllAfterConfirm, stub.ActiveRunCount())
+	}
+
+	// Single-use confirm_token replay fails closed with 403 and 0 extra CancelAll calls.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": armResp.ConfirmToken})
+	if st != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/workers/stop-all (replay) status = %d, want 403; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_confirm_token")
+	stub.mu.Lock()
+	cancelAllAfterReplay := stub.cancelAllCalls
+	stub.mu.Unlock()
+	if cancelAllAfterReplay != 1 {
+		t.Fatalf("CancelAll calls after rejected token replay = %d, want 1", cancelAllAfterReplay)
+	}
+}
+
+func TestServerBootstrapOpsGCAndFlowModelRouting(t *testing.T) {
+	ctx := context.Background()
+	compClock := config.NewFakeClock(time.Unix(1750000000, 0).UTC())
+	qCfg := config.QuotaConfig{
+		Mode:               "unlimited",
+		MinRemainingRatio:  0.05,
+		WarnRemainingRatio: 0.30,
+		CircuitBreaker429S: 120,
+		Buckets: map[string]config.QuotaBucketConfig{
+			"bucket-primary": {
+				Mode:                   "budget_rate",
+				DailyCostUSDLimit:      25.0,
+				Rolling24hCostUSDLimit: 30.0,
+				MonthlyCostUSDLimit:    200.0,
+				SoftDailyLimit:         true,
+				OnSoftDailyLimit:       "fallback",
+				BillingCycleDay:        1,
+				BillingTimezone:        "UTC",
+				FallbackEngine:         "eng-b",
+				FallbackModel:          "model-b",
+				FallbackEffort:         "medium",
+			},
+			"bucket-unlimited": {
+				Mode: "unlimited",
+			},
+		},
+	}
+	enginesCfg := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"eng-a": {Command: "true", QuotaBucket: "bucket-primary"},
+			"eng-b": {Command: "true", QuotaBucket: "bucket-unlimited", UnlimitedQuota: true},
+		},
+	}
+	compGuard := quota.NewCompositeGuard(qCfg, enginesCfg, nil, quota.WithCompositeClock(compClock))
+	if err := compGuard.RecordDetailedUsage(ctx, "bucket-primary", quota.DetailedUsage{
+		Requests:            2,
+		UncachedInputTokens: 1000,
+		CachedInputTokens:   3000,
+		OutputTokens:        500,
+		EstimatedUSD:        1.75,
+	}); err != nil {
+		t.Fatalf("RecordDetailedUsage: %v", err)
+	}
+
+	stub := newStubSwarmRuntime(1750000000)
+	stub.seedRun(mcp.SwarmRunInfo{
+		ID:            "swm-boot-active",
+		Kind:          "explore",
+		IsolationMode: swarm.IsolationSharedBoard,
+		Title:         "Bootstrap Active Swarm",
+		Goal:          "Inspect runtime",
+		Status:        swarm.StatusRunning,
+		CreatedAt:     1750000000,
+	})
+	finAt := int64(1749999900)
+	stub.seedRun(mcp.SwarmRunInfo{
+		ID:            "swm-boot-done",
+		Kind:          "review",
+		IsolationMode: swarm.IsolationBlind,
+		Title:         "Bootstrap Completed Swarm",
+		Goal:          "Audit diff",
+		Status:        swarm.StatusDone,
+		CreatedAt:     1749999800,
+		FinishedAt:    &finAt,
+	})
+
+	profRO := config.ModelBehaviorProfile{
+		ProfileID:     "prof-readonly",
+		MatchPatterns: []string{"model-ro*"},
+	}
+	profRO.EditStrategy.Mode = "read_only"
+	profRO.EditStrategy.MaxSingleEditLines = 0
+	profRO.EditStrategy.BlockShellFileMutation = true
+
+	env := newTestEnv(t, envConfig{
+		quotaGuard:     compGuard,
+		swarmRuntime:   stub,
+		disallowModels: []string{"model-banned*"},
+		extraProfiles: map[string]config.ModelBehaviorProfile{
+			"prof-readonly": profRO,
+		},
+		models: []config.ModelCatalogEntry{
+			{Model: "model-a", DisplayName: "Model A", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "medium"},
+			{Model: "model-b", DisplayName: "Model B", Engine: "eng-b", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "medium"},
+			{Model: "model-ro", DisplayName: "Model RO", Engine: "eng-b", BehaviorProfile: "prof-readonly", Efforts: []string{"medium", "high"}, DefaultEffort: "medium"},
+		},
+	})
+
+	// 1. /api/v1/bootstrap returns non-nil quota_buckets, swarms, and workers_summary.active_swarms.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/bootstrap status = %d, want 200; body=%s", st, string(raw))
+	}
+	var bootResp struct {
+		QuotaBuckets   []quota.BucketTelemetry `json:"quota_buckets"`
+		Swarms         []mcp.SwarmRunSummary   `json:"swarms"`
+		WorkersSummary map[string]int          `json:"workers_summary"`
+	}
+	if err := json.Unmarshal(raw, &bootResp); err != nil {
+		t.Fatalf("decode /api/v1/bootstrap: %v", err)
+	}
+	if bootResp.QuotaBuckets == nil || len(bootResp.QuotaBuckets) < 2 {
+		t.Fatalf("bootstrap quota_buckets = %+v, want non-nil slice with >= 2 buckets", bootResp.QuotaBuckets)
+	}
+	foundPrimary := false
+	for _, b := range bootResp.QuotaBuckets {
+		if b.Bucket == "bucket-primary" {
+			foundPrimary = true
+			if b.DailyUsedUSD != 1.75 || b.DailyLimitUSD != 25.0 || b.MonthlyLimitUSD != 200.0 ||
+				b.FallbackEngine != "eng-b" || b.FallbackModel != "model-b" || b.FallbackEffort != "medium" {
+				t.Fatalf("bootstrap bucket-primary telemetry mismatch: %+v", b)
+			}
+		}
+	}
+	if !foundPrimary {
+		t.Fatalf("bootstrap quota_buckets missing bucket-primary: %+v", bootResp.QuotaBuckets)
+	}
+	if len(bootResp.Swarms) != 2 || bootResp.WorkersSummary["active_swarms"] != 1 {
+		t.Fatalf("bootstrap swarms/active_swarms mismatch: swarms=%+v workers_summary=%+v", bootResp.Swarms, bootResp.WorkersSummary)
+	}
+
+	// 2. /api/v1/ops also returns non-nil quota_buckets telemetry.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/ops status = %d, want 200; body=%s", st, string(raw))
+	}
+	var opsResp struct {
+		QuotaBuckets []quota.BucketTelemetry `json:"quota_buckets"`
+	}
+	if err := json.Unmarshal(raw, &opsResp); err != nil {
+		t.Fatalf("decode /api/v1/ops: %v", err)
+	}
+	if opsResp.QuotaBuckets == nil || len(opsResp.QuotaBuckets) < 2 {
+		t.Fatalf("ops quota_buckets = %+v, want non-nil slice with >= 2 buckets", opsResp.QuotaBuckets)
+	}
+	opsFoundPrimary := false
+	for _, b := range opsResp.QuotaBuckets {
+		if b.Bucket == "bucket-primary" && b.DailyUsedUSD == 1.75 && b.MonthlyLimitUSD == 200.0 {
+			opsFoundPrimary = true
+		}
+	}
+	if !opsFoundPrimary {
+		t.Fatalf("ops quota_buckets missing expected bucket-primary: %+v", opsResp.QuotaBuckets)
+	}
+
+	// 3. POST /api/v1/ops/gc prunes old (>7d) GOCACHE bucket entries while preserving fresh entries.
+	tempCacheDir := filepath.Join(t.TempDir(), "go-build-cache")
+	bucketDir := filepath.Join(tempCacheDir, "0a")
+	if err := os.MkdirAll(bucketDir, 0o700); err != nil {
+		t.Fatalf("mkdir gocache bucket: %v", err)
+	}
+	oldFile := filepath.Join(bucketDir, "old-entry")
+	oldBytes := bytes.Repeat([]byte("a"), 512)
+	if err := os.WriteFile(oldFile, oldBytes, 0o600); err != nil {
+		t.Fatalf("write old cache entry: %v", err)
+	}
+	oldTime := env.clock.Now().Add(-(7*24*time.Hour + time.Hour))
+	if err := os.Chtimes(oldFile, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes old cache entry: %v", err)
+	}
+	freshFile := filepath.Join(bucketDir, "fresh-entry")
+	if err := os.WriteFile(freshFile, []byte("fresh-cache-data"), 0o600); err != nil {
+		t.Fatalf("write fresh cache entry: %v", err)
+	}
+	freshTime := env.clock.Now().Add(-24 * time.Hour)
+	if err := os.Chtimes(freshFile, freshTime, freshTime); err != nil {
+		t.Fatalf("chtimes fresh cache entry: %v", err)
+	}
+	t.Setenv("GOCACHE", tempCacheDir)
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/gc", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/gc status = %d, want 200; body=%s", st, string(raw))
+	}
+	var gcResp struct {
+		FTSRebuilt         bool  `json:"fts_rebuilt"`
+		GoCachePrunedFiles int   `json:"gocache_pruned_files"`
+		GoCachePrunedBytes int64 `json:"gocache_pruned_bytes"`
+	}
+	if err := json.Unmarshal(raw, &gcResp); err != nil {
+		t.Fatalf("decode /api/v1/ops/gc: %v", err)
+	}
+	if !gcResp.FTSRebuilt || gcResp.GoCachePrunedFiles < 1 || gcResp.GoCachePrunedFiles != 1 || gcResp.GoCachePrunedBytes != int64(len(oldBytes)) {
+		t.Fatalf("POST /api/v1/ops/gc response = %+v, want fts_rebuilt=true gocache_pruned_files=1 gocache_pruned_bytes=%d", gcResp, len(oldBytes))
+	}
+	if _, err := os.Stat(oldFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected old cache file %s to be pruned, stat err = %v", oldFile, err)
+	}
+	if gotFresh, err := os.ReadFile(freshFile); err != nil || string(gotFresh) != "fresh-cache-data" {
+		t.Fatalf("expected fresh cache file %s to survive intact: data=%q err=%v", freshFile, string(gotFresh), err)
+	}
+
+	// 4. POST /api/v1/flows and POST /api/v1/flows/{id}/nodes persist & return all 6 model/fallback fields.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-model-routing-01",
+		"primary_project_id": "pf",
+		"title":              "Flow Model Routing",
+		"start":              false,
+		"nodes": []map[string]any{
+			{
+				"id":              "n-model-1",
+				"kind":            flow.NodeKindAgent,
+				"title":           "Primary Agent Node",
+				"prompt_spec":     "Implement feature",
+				"engine":          "eng-a",
+				"model":           "model-a",
+				"effort":          "high",
+				"fallback_engine": "eng-b",
+				"fallback_model":  "model-b",
+				"fallback_effort": "medium",
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/flows status = %d, want 201; body=%s", st, string(raw))
+	}
+	var createdFlow flowRunJSON
+	if err := json.Unmarshal(raw, &createdFlow); err != nil {
+		t.Fatalf("decode POST /api/v1/flows: %v", err)
+	}
+	if len(createdFlow.Nodes) != 1 {
+		t.Fatalf("createdFlow.Nodes len = %d, want 1", len(createdFlow.Nodes))
+	}
+	assertNodeRouting := func(label string, n flowNodeJSON, eng, mod, eff, fbEng, fbMod, fbEff string) {
+		t.Helper()
+		if n.Engine != eng || n.Model != mod || n.Effort != eff ||
+			n.FallbackEngine != fbEng || n.FallbackModel != fbMod || n.FallbackEffort != fbEff {
+			t.Fatalf("%s routing = (%q,%q,%q,%q,%q,%q), want (%q,%q,%q,%q,%q,%q)",
+				label, n.Engine, n.Model, n.Effort, n.FallbackEngine, n.FallbackModel, n.FallbackEffort,
+				eng, mod, eff, fbEng, fbMod, fbEff)
+		}
+	}
+	assertNodeRouting("POST /flows n-model-1", createdFlow.Nodes[0], "eng-a", "model-a", "high", "eng-b", "model-b", "medium")
+
+	// Verify SQLite persistence directly in flow_nodes.
+	var dbEng, dbMod, dbEff, dbFBEng, dbFBMod, dbFBEff string
+	if err := env.store.Reader().QueryRowContext(ctx, `
+		SELECT COALESCE(engine_id, ''), COALESCE(model_id, ''), COALESCE(effort, ''),
+		       COALESCE(fallback_engine_id, ''), COALESCE(fallback_model_id, ''), COALESCE(fallback_effort, '')
+		FROM flow_nodes WHERE run_id = ? AND id = ?;`,
+		createdFlow.ID, "n-model-1",
+	).Scan(&dbEng, &dbMod, &dbEff, &dbFBEng, &dbFBMod, &dbFBEff); err != nil {
+		t.Fatalf("query persisted flow_nodes routing: %v", err)
+	}
+	if dbEng != "eng-a" || dbMod != "model-a" || dbEff != "high" || dbFBEng != "eng-b" || dbFBMod != "model-b" || dbFBEff != "medium" {
+		t.Fatalf("SQLite flow_nodes routing = (%q,%q,%q,%q,%q,%q), want (eng-a,model-a,high,eng-b,model-b,medium)",
+			dbEng, dbMod, dbEff, dbFBEng, dbFBMod, dbFBEff)
+	}
+
+	// Append a second agent node via POST /api/v1/flows/{id}/nodes and verify all 6 routing fields round-trip.
+	startFalse := false
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes", map[string]any{
+		"start": &startFalse,
+		"nodes": []map[string]any{
+			{
+				"id":              "n-model-2",
+				"kind":            flow.NodeKindAgent,
+				"title":           "Added Agent Node",
+				"prompt_spec":     "Follow up",
+				"depends_on":      []string{"n-model-1"},
+				"engine":          "eng-b",
+				"model":           "model-b",
+				"effort":          "xhigh",
+				"fallback_engine": "eng-a",
+				"fallback_model":  "model-a",
+				"fallback_effort": "low",
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/flows/{id}/nodes status = %d, want 201; body=%s", st, string(raw))
+	}
+	var updatedFlow flowRunJSON
+	if err := json.Unmarshal(raw, &updatedFlow); err != nil {
+		t.Fatalf("decode POST /flows/{id}/nodes: %v", err)
+	}
+	nodeByID := make(map[string]flowNodeJSON, len(updatedFlow.Nodes))
+	for _, n := range updatedFlow.Nodes {
+		nodeByID[n.ID] = n
+	}
+	assertNodeRouting("POST /flows/{id}/nodes n-model-2", nodeByID["n-model-2"], "eng-b", "model-b", "xhigh", "eng-a", "model-a", "low")
+
+	// Verify GET /api/v1/flows/{id} and GET /api/v1/flows?include_graph=true expose all 6 fields.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/"+createdFlow.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows/{id} status = %d, want 200; body=%s", st, string(raw))
+	}
+	var fetchedFlow flowRunJSON
+	if err := json.Unmarshal(raw, &fetchedFlow); err != nil {
+		t.Fatalf("decode GET /api/v1/flows/{id}: %v", err)
+	}
+	fetchedByID := make(map[string]flowNodeJSON, len(fetchedFlow.Nodes))
+	for _, n := range fetchedFlow.Nodes {
+		fetchedByID[n.ID] = n
+	}
+	assertNodeRouting("GET /flows/{id} n-model-1", fetchedByID["n-model-1"], "eng-a", "model-a", "high", "eng-b", "model-b", "medium")
+	assertNodeRouting("GET /flows/{id} n-model-2", fetchedByID["n-model-2"], "eng-b", "model-b", "xhigh", "eng-a", "model-a", "low")
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=true", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows?include_graph=true status = %d, want 200; body=%s", st, string(raw))
+	}
+	var graphResp struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	if err := json.Unmarshal(raw, &graphResp); err != nil || len(graphResp.Flows) != 1 || len(graphResp.Flows[0].Nodes) != 2 {
+		t.Fatalf("decode GET /flows?include_graph=true: (%+v, err=%v)", graphResp, err)
+	}
+	graphByID := make(map[string]flowNodeJSON, len(graphResp.Flows[0].Nodes))
+	for _, n := range graphResp.Flows[0].Nodes {
+		graphByID[n.ID] = n
+	}
+	assertNodeRouting("GET /flows?include_graph=true n-model-1", graphByID["n-model-1"], "eng-a", "model-a", "high", "eng-b", "model-b", "medium")
+	assertNodeRouting("GET /flows?include_graph=true n-model-2", graphByID["n-model-2"], "eng-b", "model-b", "xhigh", "eng-a", "model-a", "low")
+
+	// Positive contrast: non-agent select node is allowed to use a read_only profile model.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes", map[string]any{
+		"start": &startFalse,
+		"nodes": []map[string]any{
+			{
+				"id":          "n-select-ro",
+				"kind":        flow.NodeKindSelect,
+				"title":       "Selector Node",
+				"prompt_spec": "Pick winner",
+				"depends_on":  []string{"n-model-1", "n-model-2"},
+				"engine":      "eng-b",
+				"model":       "model-ro",
+				"effort":      "medium",
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /flows/{id}/nodes (select read_only model) status = %d, want 201; body=%s", st, string(raw))
+	}
+
+	// 5. Reject disallowed model, invalid effort, unknown engine, and read_only profile on agent nodes with 400 and 0 DB mutations.
+	countFlowTables := func() (runsCount, nodesCount int) {
+		t.Helper()
+		if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_runs;`).Scan(&runsCount); err != nil {
+			t.Fatalf("count flow_runs: %v", err)
+		}
+		if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodesCount); err != nil {
+			t.Fatalf("count flow_nodes: %v", err)
+		}
+		return runsCount, nodesCount
+	}
+	runsBefore, nodesBefore := countFlowTables()
+
+	invalidNodes := []struct {
+		name string
+		node map[string]any
+	}{
+		{name: "disallowed_model", node: map[string]any{"id": "n-bad-1", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-a", "model": "model-banned-v1"}},
+		{name: "disallowed_fallback_model", node: map[string]any{"id": "n-bad-2", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-a", "model": "model-a", "fallback_model": "model-banned-v2"}},
+		{name: "invalid_effort", node: map[string]any{"id": "n-bad-3", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-a", "model": "model-a", "effort": "ultra"}},
+		{name: "invalid_fallback_effort", node: map[string]any{"id": "n-bad-4", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-a", "model": "model-a", "fallback_effort": "turbo"}},
+		{name: "unknown_engine", node: map[string]any{"id": "n-bad-5", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-unknown", "model": "model-a"}},
+		{name: "unknown_fallback_engine", node: map[string]any{"id": "n-bad-6", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-a", "model": "model-a", "fallback_engine": "eng-missing"}},
+		{name: "readonly_agent_model", node: map[string]any{"id": "n-bad-7", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-b", "model": "model-ro"}},
+		{name: "readonly_agent_fallback_model", node: map[string]any{"id": "n-bad-8", "kind": flow.NodeKindAgent, "title": "Bad", "prompt_spec": "p", "engine": "eng-a", "model": "model-a", "fallback_engine": "eng-b", "fallback_model": "model-ro"}},
+	}
+	for _, tc := range invalidNodes {
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+			"primary_project_id": "pf",
+			"title":              "Rejected Flow " + tc.name,
+			"start":              false,
+			"nodes":              []map[string]any{tc.node},
+		})
+		if st != http.StatusBadRequest {
+			t.Fatalf("POST /api/v1/flows (%s) status = %d, want 400; body=%s", tc.name, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes", map[string]any{
+			"start": &startFalse,
+			"nodes": []map[string]any{tc.node},
+		})
+		if st != http.StatusBadRequest {
+			t.Fatalf("POST /api/v1/flows/{id}/nodes (%s) status = %d, want 400; body=%s", tc.name, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+	}
+	runsAfter, nodesAfter := countFlowTables()
+	if runsAfter != runsBefore || nodesAfter != nodesBefore {
+		t.Fatalf("rejected flow routing mutations leaked rows: runs %d->%d nodes %d->%d", runsBefore, runsAfter, nodesBefore, nodesAfter)
+	}
 }
