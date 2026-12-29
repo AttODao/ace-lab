@@ -5878,7 +5878,7 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		},
 	})
 
-	// 1. GET /api/v1/settings: defaults, revision 0, 3 feature slots, catalog, sanitized system_info.
+	// 1. GET /api/v1/settings: defaults, revision 0, 5 feature slots, catalog, sanitized system_info.
 	status, raw := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
 	if status != http.StatusOK {
 		t.Fatalf("GET /api/v1/settings status=%d want 200 body=%s", status, string(raw))
@@ -5895,13 +5895,15 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 	assertUserSettingsEqual(t, getResp.Defaults, defaults)
 	assertSanitizedSettingsSystemInfo(t, raw, env)
 
-	if len(getResp.FeatureSlots) != 3 {
-		t.Fatalf("feature_slots len = %d, want 3: %+v", len(getResp.FeatureSlots), getResp.FeatureSlots)
+	if len(getResp.FeatureSlots) != 5 {
+		t.Fatalf("feature_slots len = %d, want 5: %+v", len(getResp.FeatureSlots), getResp.FeatureSlots)
 	}
-	wantSlots := [3][2]string{
+	wantSlots := [5][2]string{
 		{config.FeatureSlotChat, string(config.RoleImplementer)},
 		{config.FeatureSlotFlowAgent, string(config.RoleImplementer)},
 		{config.FeatureSlotArchitect, string(config.RoleArchitect)},
+		{config.FeatureSlotReview, string(config.RoleReviewer)},
+		{config.FeatureSlotSwarmLens, string(config.RoleFast)},
 	}
 	for i, ws := range wantSlots {
 		sl := getResp.FeatureSlots[i]
@@ -6528,6 +6530,24 @@ func TestSettingsSynthesizedCatalogEffortsAndReadOnlyFilter(t *testing.T) {
 		if _, found := modelsByID[forbidden]; found {
 			t.Fatalf("GET /api/v1/settings available_models should exclude read_only model %q: %+v", forbidden, getResp.AvailableModels)
 		}
+	}
+	// review_available_models keeps every catalog entry, flagging read_only ones.
+	reviewByID := make(map[string]modelCatalogItemView, len(getResp.ReviewAvailableModels))
+	for _, m := range getResp.ReviewAvailableModels {
+		reviewByID[m.ModelID] = m
+	}
+	for _, roModel := range []string{"model-ro", "model-opt-ro"} {
+		got, found := reviewByID[roModel]
+		if !found {
+			t.Fatalf("review_available_models missing read_only model %q: %+v", roModel, getResp.ReviewAvailableModels)
+		}
+		if !got.ReadOnly {
+			t.Fatalf("review_available_models[%q].read_only = false, want true: %+v", roModel, got)
+		}
+	}
+	if len(getResp.ReviewAvailableModels) != len(modelsByID)+2 {
+		t.Fatalf("review_available_models len = %d, want %d (writable %d + 2 read_only): %+v",
+			len(getResp.ReviewAvailableModels), len(modelsByID)+2, len(modelsByID), getResp.ReviewAvailableModels)
 	}
 	wantEfforts := map[string]struct {
 		defaultEffort string
