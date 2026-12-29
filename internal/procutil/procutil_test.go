@@ -3,9 +3,12 @@ package procutil_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -372,4 +375,283 @@ func TestPGIDGuardsAndBoundedWaitDone(t *testing.T) {
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("KillProcessGroup did not bound stuck waitDone")
 	}
+}
+
+func TestReadSystemPressure(t *testing.T) {
+	dir := t.TempDir()
+	p, err := procutil.ReadSystemPressure(dir)
+	if err != nil {
+		t.Fatalf("ReadSystemPressure(%q): %v", dir, err)
+	}
+	if p.CPUs < 1 || p.CPUs != runtime.NumCPU() {
+		t.Fatalf("ReadSystemPressure CPUs = %d, want >= 1 and == %d", p.CPUs, runtime.NumCPU())
+	}
+	if runtime.GOOS == "linux" {
+		if p.MemAvailableBytes == 0 {
+			t.Fatal("ReadSystemPressure MemAvailableBytes = 0 on linux, want > 0")
+		}
+		if p.DiskFreeBytes == 0 {
+			t.Fatal("ReadSystemPressure DiskFreeBytes = 0 on linux, want > 0")
+		}
+		if math.IsNaN(p.LoadAvg1) || math.IsInf(p.LoadAvg1, 0) || p.LoadAvg1 < 0 {
+			t.Fatalf("ReadSystemPressure LoadAvg1 = %v, want finite >= 0", p.LoadAvg1)
+		}
+	}
+
+	// Blank path skips statfs while preserving CPU and memory telemetry.
+	pBlank, err := procutil.ReadSystemPressure("   ")
+	if err != nil {
+		t.Fatalf("ReadSystemPressure(blank): %v", err)
+	}
+	if pBlank.CPUs < 1 || pBlank.CPUs != runtime.NumCPU() {
+		t.Fatalf("ReadSystemPressure(blank) CPUs = %d, want %d", pBlank.CPUs, runtime.NumCPU())
+	}
+	if pBlank.DiskFreeBytes != 0 {
+		t.Fatalf("ReadSystemPressure(blank) DiskFreeBytes = %d, want 0", pBlank.DiskFreeBytes)
+	}
+	if runtime.GOOS == "linux" && pBlank.MemAvailableBytes == 0 {
+		t.Fatal("ReadSystemPressure(blank) MemAvailableBytes = 0 on linux, want > 0")
+	}
+
+	// Non-existent path reports statfs error on linux while still returning partial telemetry.
+	missingPath := filepath.Join(dir, "does-not-exist")
+	pMissing, err := procutil.ReadSystemPressure(missingPath)
+	if pMissing.CPUs < 1 || pMissing.CPUs != runtime.NumCPU() {
+		t.Fatalf("ReadSystemPressure(missing) CPUs = %d, want %d", pMissing.CPUs, runtime.NumCPU())
+	}
+	if runtime.GOOS == "linux" {
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("ReadSystemPressure(%q) err = %v, want os.ErrNotExist", missingPath, err)
+		}
+		if pMissing.DiskFreeBytes != 0 {
+			t.Fatalf("ReadSystemPressure(missing) DiskFreeBytes = %d, want 0", pMissing.DiskFreeBytes)
+		}
+		if pMissing.MemAvailableBytes == 0 {
+			t.Fatal("ReadSystemPressure(missing) MemAvailableBytes = 0 on linux, want > 0")
+		}
+	} else if err != nil {
+		t.Fatalf("ReadSystemPressure(missing) on non-linux: %v", err)
+	}
+}
+
+func writeDatedFile(t *testing.T, path string, data []byte, modTime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("WriteFile(%s): %v", path, err)
+	}
+	if err := os.Chtimes(path, modTime, modTime); err != nil {
+		t.Fatalf("Chtimes(%s): %v", path, err)
+	}
+}
+
+func assertFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		t.Fatalf("Stat(%s) mode = %v, want regular file", path, info.Mode())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", path, err)
+	}
+	if string(got) != want {
+		t.Fatalf("ReadFile(%s) = %q, want %q", path, string(got), want)
+	}
+}
+
+func assertNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Lstat(%s) err = %v, want os.ErrNotExist", path, err)
+	}
+}
+
+func assertSymlinkExists(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat(%s): %v", path, err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("Lstat(%s) mode = %v, want symlink", path, info.Mode())
+	}
+}
+
+func TestPruneGoBuildCache(t *testing.T) {
+	baseDir := t.TempDir()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	maxAge := 7 * 24 * time.Hour
+	oldTime := now.Add(-maxAge - time.Hour)
+	boundaryTime := now.Add(-maxAge)
+	freshTime := now.Add(-time.Hour)
+
+	// 1. Guard/no-op cases: empty path, whitespace path, non-existent path, regular file as cacheDir.
+	regularAsDir := filepath.Join(baseDir, "not-a-dir")
+	writeDatedFile(t, regularAsDir, []byte("keep-regular"), oldTime)
+
+	noopCases := []struct {
+		name     string
+		cacheDir string
+		maxAge   time.Duration
+	}{
+		{"empty_path", "", maxAge},
+		{"whitespace_path", "   \t ", maxAge},
+		{"missing_path", filepath.Join(baseDir, "missing-cache"), maxAge},
+		{"regular_file_root", regularAsDir, maxAge},
+	}
+	for _, tc := range noopCases {
+		t.Run(tc.name, func(t *testing.T) {
+			files, bytesPruned, err := procutil.PruneGoBuildCache(tc.cacheDir, tc.maxAge, now)
+			if err != nil || files != 0 || bytesPruned != 0 {
+				t.Fatalf("PruneGoBuildCache(%q, %v) = (%d, %d, %v), want (0, 0, nil)", tc.cacheDir, tc.maxAge, files, bytesPruned, err)
+			}
+		})
+	}
+	assertFileContent(t, regularAsDir, "keep-regular")
+
+	// 2. Build realistic cache directory + external symlink targets.
+	cacheDir := filepath.Join(baseDir, "go-build")
+	outsideDir := filepath.Join(baseDir, "outside")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", cacheDir, err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(%s): %v", outsideDir, err)
+	}
+
+	expiredA1 := filepath.Join(cacheDir, "0a", "expired-a1")
+	expiredA2 := filepath.Join(cacheDir, "0a", "expired-a2")
+	expiredF1 := filepath.Join(cacheDir, "ff", "expired-f1")
+	const (
+		expiredA1Body = "expired-alpha-1"
+		expiredA2Body = "expired-alpha-two-payload"
+		expiredF1Body = "expired-ff-entry!!"
+	)
+	writeDatedFile(t, expiredA1, []byte(expiredA1Body), oldTime)
+	writeDatedFile(t, expiredA2, []byte(expiredA2Body), oldTime)
+	writeDatedFile(t, expiredF1, []byte(expiredF1Body), oldTime)
+
+	freshA := filepath.Join(cacheDir, "0a", "fresh-a")
+	boundaryA := filepath.Join(cacheDir, "0a", "boundary-a")
+	freshF := filepath.Join(cacheDir, "ff", "fresh-f")
+	nestedInBucket := filepath.Join(cacheDir, "0a", "nested", "old-nested")
+	writeDatedFile(t, freshA, []byte("fresh-alpha"), freshTime)
+	writeDatedFile(t, boundaryA, []byte("exact-boundary"), boundaryTime)
+	writeDatedFile(t, freshF, []byte("fresh-ff"), freshTime)
+	writeDatedFile(t, nestedInBucket, []byte("nested-keep"), oldTime)
+	if err := os.Chtimes(filepath.Dir(nestedInBucket), oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes(nested dir): %v", err)
+	}
+
+	nonHexFile := filepath.Join(cacheDir, "zz", "old-nonhex")
+	upperHexFile := filepath.Join(cacheDir, "0B", "old-upper")
+	trimTxt := filepath.Join(cacheDir, "trim.txt")
+	readme := filepath.Join(cacheDir, "README")
+	topHexFile := filepath.Join(cacheDir, "00")
+	writeDatedFile(t, nonHexFile, []byte("non-hex-keep"), oldTime)
+	writeDatedFile(t, upperHexFile, []byte("upper-hex-keep"), oldTime)
+	writeDatedFile(t, trimTxt, []byte("1700000000"), oldTime)
+	writeDatedFile(t, readme, []byte("Go build cache"), oldTime)
+	writeDatedFile(t, topHexFile, []byte("top-level-regular"), oldTime)
+
+	// Symlinked file inside "0a" pointing to an old external target.
+	externalTargetFile := filepath.Join(outsideDir, "external-old.dat")
+	writeDatedFile(t, externalTargetFile, []byte("external-target-must-survive"), oldTime)
+	symlinkInBucket := filepath.Join(cacheDir, "0a", "link-old")
+	if err := os.Symlink(externalTargetFile, symlinkInBucket); err != nil {
+		t.Fatalf("Symlink(%s -> %s): %v", symlinkInBucket, externalTargetFile, err)
+	}
+
+	// Symlinked bucket dir "ab" pointing to an external dir containing an old file.
+	externalBucketDir := filepath.Join(outsideDir, "linked-bucket")
+	externalBucketFile := filepath.Join(externalBucketDir, "old-in-linked-bucket.dat")
+	writeDatedFile(t, externalBucketFile, []byte("linked-bucket-file-must-survive"), oldTime)
+	symlinkBucket := filepath.Join(cacheDir, "ab")
+	if err := os.Symlink(externalBucketDir, symlinkBucket); err != nil {
+		t.Fatalf("Symlink(%s -> %s): %v", symlinkBucket, externalBucketDir, err)
+	}
+
+	// Symlinked cacheDir root pointing to a real cache dir containing an expired regular file.
+	linkedRootReal := filepath.Join(outsideDir, "real-linked-cache")
+	linkedRootFile := filepath.Join(linkedRootReal, "0a", "expired-under-linked-root")
+	writeDatedFile(t, linkedRootFile, []byte("linked-root-file-must-survive"), oldTime)
+	symlinkCacheRoot := filepath.Join(baseDir, "cache-root-link")
+	if err := os.Symlink(linkedRootReal, symlinkCacheRoot); err != nil {
+		t.Fatalf("Symlink(%s -> %s): %v", symlinkCacheRoot, linkedRootReal, err)
+	}
+
+	// 3. maxAge <= 0 on populated cacheDir must be a pure no-op with zero deletions.
+	for _, badAge := range []time.Duration{0, -time.Second, -maxAge} {
+		files, bytesPruned, err := procutil.PruneGoBuildCache(cacheDir, badAge, now)
+		if err != nil || files != 0 || bytesPruned != 0 {
+			t.Fatalf("PruneGoBuildCache(maxAge=%v) = (%d, %d, %v), want (0, 0, nil)", badAge, files, bytesPruned, err)
+		}
+	}
+
+	// 4. Symlinked cacheDir root must not be followed or modified.
+	if files, bytesPruned, err := procutil.PruneGoBuildCache(symlinkCacheRoot, maxAge, now); err != nil || files != 0 || bytesPruned != 0 {
+		t.Fatalf("PruneGoBuildCache(symlinkCacheRoot) = (%d, %d, %v), want (0, 0, nil)", files, bytesPruned, err)
+	}
+	assertSymlinkExists(t, symlinkCacheRoot)
+	assertFileContent(t, linkedRootFile, "linked-root-file-must-survive")
+
+	// 5. Real prune removes ONLY strictly expired regular files inside lowercase 2-hex buckets.
+	wantFiles := 3
+	wantBytes := int64(len(expiredA1Body) + len(expiredA2Body) + len(expiredF1Body))
+	gotFiles, gotBytes, err := procutil.PruneGoBuildCache(cacheDir, maxAge, now)
+	if err != nil {
+		t.Fatalf("PruneGoBuildCache(%q): %v", cacheDir, err)
+	}
+	if gotFiles != wantFiles || gotBytes != wantBytes {
+		t.Fatalf("PruneGoBuildCache(%q) = (%d files, %d bytes), want (%d files, %d bytes)", cacheDir, gotFiles, gotBytes, wantFiles, wantBytes)
+	}
+
+	// Expired regular files inside "0a" and "ff" are gone.
+	assertNotExist(t, expiredA1)
+	assertNotExist(t, expiredA2)
+	assertNotExist(t, expiredF1)
+
+	// Fresh, exact-boundary, nested-dir, non-hex, uppercase-hex, and metadata files are preserved.
+	assertFileContent(t, freshA, "fresh-alpha")
+	assertFileContent(t, boundaryA, "exact-boundary")
+	assertFileContent(t, freshF, "fresh-ff")
+	assertFileContent(t, nestedInBucket, "nested-keep")
+	assertFileContent(t, nonHexFile, "non-hex-keep")
+	assertFileContent(t, upperHexFile, "upper-hex-keep")
+	assertFileContent(t, trimTxt, "1700000000")
+	assertFileContent(t, readme, "Go build cache")
+	assertFileContent(t, topHexFile, "top-level-regular")
+
+	// All symlinks and ALL external symlink targets remain completely untouched.
+	assertSymlinkExists(t, symlinkInBucket)
+	assertSymlinkExists(t, symlinkBucket)
+	assertSymlinkExists(t, symlinkCacheRoot)
+	assertFileContent(t, externalTargetFile, "external-target-must-survive")
+	assertFileContent(t, externalBucketFile, "linked-bucket-file-must-survive")
+	assertFileContent(t, linkedRootFile, "linked-root-file-must-survive")
+
+	// 6. Second prune with the same cutoff is idempotent.
+	if files, bytesPruned, err := procutil.PruneGoBuildCache(cacheDir, maxAge, now); err != nil || files != 0 || bytesPruned != 0 {
+		t.Fatalf("second PruneGoBuildCache = (%d, %d, %v), want (0, 0, nil)", files, bytesPruned, err)
+	}
+
+	// 7. Zero now defaults to current wall clock and prunes an ancient file.
+	zeroNowDir := filepath.Join(baseDir, "zero-now-cache")
+	ancientFile := filepath.Join(zeroNowDir, "09", "ancient-entry")
+	const ancientBody = "ancient-cache-payload"
+	writeDatedFile(t, ancientFile, []byte(ancientBody), time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
+	gotFiles, gotBytes, err = procutil.PruneGoBuildCache(zeroNowDir, 24*time.Hour, time.Time{})
+	if err != nil {
+		t.Fatalf("PruneGoBuildCache(zero now): %v", err)
+	}
+	if gotFiles != 1 || gotBytes != int64(len(ancientBody)) {
+		t.Fatalf("PruneGoBuildCache(zero now) = (%d, %d), want (1, %d)", gotFiles, gotBytes, len(ancientBody))
+	}
+	assertNotExist(t, ancientFile)
 }
