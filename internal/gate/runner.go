@@ -150,6 +150,19 @@ func WithGateLearningConfig(cfg config.LearningConfig) GateOption {
 	return func(g *GateRunner) { g.learningCfg = cfg }
 }
 
+// WithSwarmReviewer attaches a lens-only review swarm runner that runs concurrently with
+// Stage 1 of the 2-stage adversarial review. Its findings are surfaced to Stage 2 only as
+// untrusted candidates, and swarm errors or timeouts never fail the gate closed.
+func WithSwarmReviewer(r SwarmReviewRunner) GateOption {
+	return func(g *GateRunner) { g.swarmReviewer = r }
+}
+
+// WithSettingsProvider attaches a live user settings provider used to read
+// review_swarm_enabled. A nil provider means the review swarm is enabled.
+func WithSettingsProvider(fn func() config.UserSettings) GateOption {
+	return func(g *GateRunner) { g.settingsProvider = fn }
+}
+
 type replanEntry struct {
 	maxSame int
 	tracker *acp.ReplanTracker
@@ -170,6 +183,11 @@ type GateRunner struct {
 	knowledgeDir string
 	linterOpts   knowledge.LinterOptions
 	learningCfg  config.LearningConfig
+
+	// swarmReviewer optionally runs a lens-only review swarm concurrently with Stage 1.
+	swarmReviewer SwarmReviewRunner
+	// settingsProvider optionally supplies live user settings (for review_swarm_enabled).
+	settingsProvider func() config.UserSettings
 
 	mu      sync.Mutex
 	replans map[string]replanEntry

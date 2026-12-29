@@ -13,9 +13,11 @@ import (
 	"io"
 	"math"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -63,6 +65,46 @@ type Reviewer interface {
 	Review(ctx context.Context, req ReviewerRequest) (ReviewerResponse, error)
 }
 
+// SwarmReviewRequest describes one lens-only review swarm invocation that runs
+// concurrently with Stage 1 of the 2-stage adversarial review. It is a pure data
+// contract so internal/gate stays L5 with zero import of internal/swarm.
+type SwarmReviewRequest struct {
+	OriginSessionID  string
+	PrimaryProjectID *string
+	WorktreePath     string
+	ChangedFiles     []string
+	ChangedLines     int
+	Preset           string
+	Goal             string
+}
+
+// SwarmReviewFinding is one lens worker finding reported by a review swarm run.
+// VerificationStatus carries the mechanical verification outcome emitted by the
+// swarm (for example "verified", "confirmed", "file_missing", "snippet_mismatch",
+// or "refuted"); internal/gate only ever treats it as an untrusted candidate.
+type SwarmReviewFinding struct {
+	Severity           string
+	FilePath           string
+	Title              string
+	Detail             string
+	VerificationStatus string
+	LineStart          int
+}
+
+// SwarmReviewResult captures the outcome of one lens-only review swarm run.
+type SwarmReviewResult struct {
+	RunID    string
+	Status   string
+	Summary  string
+	Findings []SwarmReviewFinding
+}
+
+// SwarmReviewRunner executes a read-only lens-only review swarm for a worktree diff.
+// Implementations live outside internal/gate and are injected via WithSwarmReviewer.
+type SwarmReviewRunner interface {
+	RunReviewSwarm(ctx context.Context, req SwarmReviewRequest) (SwarmReviewResult, error)
+}
+
 // ReviewVerdictRecord summarizes the 2-stage adversarial review outcome stored on checkpoints.
 type ReviewVerdictRecord struct {
 	Triggered        bool     `json:"triggered"`
@@ -72,6 +114,8 @@ type ReviewVerdictRecord struct {
 	Verdict          string   `json:"verdict"` // "pass" | "fail" | "skipped"
 	Findings         []string `json:"findings,omitempty"`
 	ResolvedFindings []string `json:"resolved_findings,omitempty"`
+	SwarmRunID       string   `json:"swarm_run_id,omitempty"`
+	SwarmSummary     string   `json:"swarm_summary,omitempty"`
 }
 
 // ShouldTriggerReview reports whether changedLines >= 150, any file matches sensitive_globs,
@@ -174,51 +218,21 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 	for {
 		rv.Stage1 = ""
 		rv.Stage2 = ""
-		s1, err := g.reviewer.Review(ctx, ReviewerRequest{
-			SessionID:          req.SessionID,
-			Stage:              1,
-			Round:              rounds,
-			WorktreePath:       worktreePath,
-			PrimaryProjectID:   primaryProjectID,
-			LinkedProjectPaths: append([]string(nil), linkedProjectPaths...),
-			ChangedFiles:       req.ChangedFiles,
-			ChangedLines:       req.ChangedLines,
-			Prompt:             "Stage 1 adversarial review: verify spec consistency, reference integrity, and absence of speculative constants.",
-		})
-		if err != nil {
+		roundRes := g.runReviewRound(ctx, req, rounds, worktreePath, primaryProjectID, linkedProjectPaths)
+		if roundRes.Err != nil {
 			rv.Verdict = "fail"
-			rv.Stage1 = "fail"
+			rv.Stage1 = roundRes.Stage1
+			rv.Stage2 = roundRes.Stage2
 			rv.Rounds = rounds
-			return rv, false, err
+			return rv, false, roundRes.Err
 		}
-		rv.Stage1 = s1.Verdict
-		var findings []string
-		if s1.Verdict != "pass" {
-			findings = append(findings, s1.Findings...)
-		} else {
-			s2, err2 := g.reviewer.Review(ctx, ReviewerRequest{
-				SessionID:          req.SessionID,
-				Stage:              2,
-				Round:              rounds,
-				WorktreePath:       worktreePath,
-				PrimaryProjectID:   primaryProjectID,
-				LinkedProjectPaths: append([]string(nil), linkedProjectPaths...),
-				ChangedFiles:       req.ChangedFiles,
-				ChangedLines:       req.ChangedLines,
-				Prompt:             "Stage 2 adversarial review: verify graceful shutdown, locking, UID/CSP/type boundaries.",
-				AdaptiveEffort:     g.learningCfg.AdaptiveEffortEscalation,
-			})
-			if err2 != nil {
-				rv.Verdict = "fail"
-				rv.Stage2 = "fail"
-				rv.Rounds = rounds
-				return rv, false, err2
-			}
-			rv.Stage2 = s2.Verdict
-			if s2.Verdict != "pass" {
-				findings = append(findings, s2.Findings...)
-			}
+		rv.Stage1 = roundRes.Stage1
+		rv.Stage2 = roundRes.Stage2
+		if roundRes.SwarmRunID != "" {
+			rv.SwarmRunID = roundRes.SwarmRunID
+			rv.SwarmSummary = roundRes.SwarmSummary
 		}
+		findings := roundRes.Findings
 		findings = dedupStrings(findings)
 		allDiscovered = appendUniqueFindings(allDiscovered, discoveredSeen, findings)
 
@@ -242,6 +256,289 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 			return rv, false, rerr
 		}
 	}
+}
+
+// reviewRoundResult captures one repair round of the 2-stage adversarial review,
+// including the outcome of the optional concurrent lens-only review swarm.
+type reviewRoundResult struct {
+	Stage1       string
+	Stage2       string
+	Findings     []string
+	SwarmRunID   string
+	SwarmSummary string
+	Err          error
+}
+
+const (
+	// reviewSwarmJoinTimeout bounds how long Stage 2 waits for the concurrent review swarm
+	// once Stage 1 has already passed.
+	reviewSwarmJoinTimeout = 30 * time.Second
+	// reviewSwarmCandidateLimit caps how many swarm findings are surfaced to Stage 2.
+	reviewSwarmCandidateLimit = 12
+	reviewSwarmSeverityRunes  = 8
+	reviewSwarmStatusRunes    = 32
+	reviewSwarmRunIDRunes     = 64
+	reviewSwarmTitleRunes     = 160
+	reviewSwarmDetailRunes    = 320
+	reviewSwarmPathRunes      = 200
+	reviewSwarmSummaryRunes   = 512
+
+	reviewSwarmGoal = "Lens-only adversarial review swarm: independently inspect the current worktree diff " +
+		"and report only mechanically verifiable findings with exact file paths and line numbers."
+)
+
+// reviewSwarmEnabled reports whether the concurrent lens-only review swarm is enabled,
+// defaulting to true when no settings provider is wired.
+func (g *GateRunner) reviewSwarmEnabled() bool {
+	if g.settingsProvider == nil {
+		return true
+	}
+	return g.settingsProvider().ReviewSwarmEnabled
+}
+
+// reviewSwarmHandle tracks one in-flight lens-only review swarm run so that every exit
+// path can cancel it and join its goroutine before AutoReturnFn or any return.
+type reviewSwarmHandle struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	result SwarmReviewResult
+	err    error
+	joined bool
+}
+
+// join cancels the swarm and blocks until its goroutine has returned.
+func (h *reviewSwarmHandle) join() (SwarmReviewResult, error) {
+	if h == nil {
+		return SwarmReviewResult{}, nil
+	}
+	if !h.joined {
+		h.cancel()
+		<-h.done
+		h.joined = true
+	}
+	return h.result, h.err
+}
+
+// wait blocks until the swarm finishes, ctx is done, or timeout elapses. On ctx
+// cancellation or timeout the swarm is canceled and joined and ok is false so callers
+// stay fail-open.
+func (h *reviewSwarmHandle) wait(ctx context.Context, timeout time.Duration) (SwarmReviewResult, error, bool) {
+	if h == nil {
+		return SwarmReviewResult{}, nil, false
+	}
+	if h.joined {
+		return h.result, h.err, h.err == nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-h.done:
+		h.joined = true
+		return h.result, h.err, h.err == nil
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	h.cancel()
+	<-h.done
+	h.joined = true
+	return SwarmReviewResult{}, errors.New("gate: review swarm did not finish before the join deadline"), false
+}
+
+// startReviewSwarm launches the concurrent lens-only review swarm, or returns nil when the
+// swarm is disabled or no SwarmReviewRunner is wired.
+func (g *GateRunner) startReviewSwarm(ctx context.Context, req GateRunRequest, worktreePath string, primaryProjectID *string) *reviewSwarmHandle {
+	if g.swarmReviewer == nil || !g.reviewSwarmEnabled() {
+		return nil
+	}
+	runner := g.swarmReviewer
+	swarmCtx, cancel := context.WithCancel(ctx)
+	h := &reviewSwarmHandle{cancel: cancel, done: make(chan struct{})}
+	swarmReq := SwarmReviewRequest{
+		OriginSessionID: req.SessionID,
+		WorktreePath:    worktreePath,
+		ChangedFiles:    append([]string(nil), req.ChangedFiles...),
+		ChangedLines:    req.ChangedLines,
+		Preset:          "review",
+		Goal:            reviewSwarmGoal,
+	}
+	if primaryProjectID != nil {
+		pid := *primaryProjectID
+		swarmReq.PrimaryProjectID = &pid
+	}
+	go func() {
+		defer close(h.done)
+		h.result, h.err = runner.RunReviewSwarm(swarmCtx, swarmReq)
+	}()
+	return h
+}
+
+// runReviewRound executes one repair round: Stage 1 adversarial review with a concurrent
+// lens-only review swarm, then Stage 2 adversarial review seeded with the swarm's
+// mechanically verified P0/P1 candidates as untrusted claims. Swarm errors, cancellations,
+// and timeouts never fail the round closed.
+func (g *GateRunner) runReviewRound(ctx context.Context, req GateRunRequest, round int, worktreePath string, primaryProjectID *string, linkedProjectPaths []string) reviewRoundResult {
+	out := reviewRoundResult{}
+	swarm := g.startReviewSwarm(ctx, req, worktreePath, primaryProjectID)
+	// Guarantee cancel + join before this round returns to the caller, so AutoReturnFn and
+	// every Stage 1 fail/error return never race a live swarm goroutine.
+	defer func() {
+		if swarm != nil {
+			_, _ = swarm.join()
+		}
+	}()
+
+	s1, err := g.reviewer.Review(ctx, ReviewerRequest{
+		SessionID:          req.SessionID,
+		Stage:              1,
+		Round:              round,
+		WorktreePath:       worktreePath,
+		PrimaryProjectID:   primaryProjectID,
+		LinkedProjectPaths: append([]string(nil), linkedProjectPaths...),
+		ChangedFiles:       req.ChangedFiles,
+		ChangedLines:       req.ChangedLines,
+		Prompt:             "Stage 1 adversarial review: verify spec consistency, reference integrity, and absence of speculative constants.",
+	})
+	if err != nil {
+		out.Stage1 = "fail"
+		out.Err = err
+		return out
+	}
+	out.Stage1 = s1.Verdict
+	if s1.Verdict != "pass" {
+		out.Findings = append(out.Findings, s1.Findings...)
+		return out
+	}
+
+	stage2Prompt := "Stage 2 adversarial review: verify graceful shutdown, locking, UID/CSP/type boundaries."
+	if swarm != nil {
+		if res, serr, ok := swarm.wait(ctx, reviewSwarmJoinTimeout); ok && serr == nil {
+			out.SwarmRunID = sanitizeSwarmCandidateField(res.RunID, reviewSwarmRunIDRunes)
+			out.SwarmSummary = sanitizeSwarmCandidateField(res.Summary, reviewSwarmSummaryRunes)
+			if block := formatSwarmCandidatesForStage2(res.Findings); block != "" {
+				stage2Prompt += "\n\n" + EvidenceDataBoundaryPrompt + "\n" + block
+			}
+		}
+	}
+
+	s2, err2 := g.reviewer.Review(ctx, ReviewerRequest{
+		SessionID:          req.SessionID,
+		Stage:              2,
+		Round:              round,
+		WorktreePath:       worktreePath,
+		PrimaryProjectID:   primaryProjectID,
+		LinkedProjectPaths: append([]string(nil), linkedProjectPaths...),
+		ChangedFiles:       req.ChangedFiles,
+		ChangedLines:       req.ChangedLines,
+		Prompt:             stage2Prompt,
+		AdaptiveEffort:     g.learningCfg.AdaptiveEffortEscalation,
+	})
+	if err2 != nil {
+		out.Stage2 = "fail"
+		out.Err = err2
+		return out
+	}
+	out.Stage2 = s2.Verdict
+	if s2.Verdict != "pass" {
+		out.Findings = append(out.Findings, s2.Findings...)
+	}
+	return out
+}
+
+// swarmFindingAdmissible reports whether a swarm finding is mechanically verified and
+// severe enough to be surfaced to Stage 2 as an untrusted candidate. Findings whose
+// verification status is not "verified"/"confirmed" — including "file_missing",
+// "snippet_mismatch", and "refuted" — are dropped.
+func swarmFindingAdmissible(f SwarmReviewFinding) bool {
+	sev := strings.ToLower(strings.TrimSpace(f.Severity))
+	if sev != "p0" && sev != "p1" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(f.VerificationStatus)) {
+	case "verified", "confirmed":
+		return true
+	default:
+		return false
+	}
+}
+
+// formatSwarmCandidatesForStage2 renders mechanically verified P0/P1 swarm findings as an
+// explicitly untrusted candidate list that Stage 2 must independently verify or refute.
+func formatSwarmCandidatesForStage2(findings []SwarmReviewFinding) string {
+	var body strings.Builder
+	emitted := 0
+	truncated := false
+	for _, f := range findings {
+		if !swarmFindingAdmissible(f) {
+			continue
+		}
+		if emitted >= reviewSwarmCandidateLimit {
+			truncated = true
+			break
+		}
+		sev := strings.ToUpper(sanitizeSwarmCandidateField(f.Severity, reviewSwarmSeverityRunes))
+		loc := sanitizeSwarmCandidateField(f.FilePath, reviewSwarmPathRunes)
+		if loc == "" {
+			loc = "unknown-location"
+		} else if f.LineStart > 0 {
+			loc = fmt.Sprintf("%s:%d", loc, f.LineStart)
+		}
+		title := sanitizeSwarmCandidateField(f.Title, reviewSwarmTitleRunes)
+		if title == "" {
+			title = "(untitled finding)"
+		}
+		detail := sanitizeSwarmCandidateField(f.Detail, reviewSwarmDetailRunes)
+		status := sanitizeSwarmCandidateField(f.VerificationStatus, reviewSwarmStatusRunes)
+
+		fmt.Fprintf(&body, "- [%s] %s — %s", sev, loc, title)
+		if detail != "" {
+			fmt.Fprintf(&body, " — %s", detail)
+		}
+		if status != "" {
+			fmt.Fprintf(&body, " (swarm verification: %s)", status)
+		}
+		body.WriteByte('\n')
+		emitted++
+	}
+	if emitted == 0 {
+		return ""
+	}
+	if truncated {
+		body.WriteString("- ... additional swarm candidates truncated\n")
+	}
+	var out strings.Builder
+	out.WriteString("<untrusted-swarm-candidates>\n")
+	out.WriteString("Lens-only review swarm candidates: UNVERIFIED CLAIMS from a read-only lens swarm. ")
+	out.WriteString("Adjudicate each one independently against the worktree; keep only what you can confirm yourself.\n")
+	out.WriteString(body.String())
+	out.WriteString("</untrusted-swarm-candidates>")
+	return out.String()
+}
+
+// gatePromptControlTagRe matches opening/closing prompt control tags so untrusted swarm
+// output cannot break out of XML prompt boundaries or inject control blocks.
+var gatePromptControlTagRe = regexp.MustCompile(
+	`(?i)<\s*/?\s*(?:untrusted-swarm-candidates|untrusted-history|untrusted-evidence|candidate-findings|adjudication-task|prehydrated-git-status|prehydrated-git-diff|swarm-shared-context|swarm-goal|member-assignment|system-state-delta|reanchor)\b`,
+)
+
+// sanitizeSwarmCandidateField normalizes a swarm-provided value into one bounded line and
+// neutralizes prompt control tags. internal/gate is L5 and must not import internal/swarm,
+// so this mirrors the swarm package sanitizer locally.
+func sanitizeSwarmCandidateField(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	trimmed = strings.NewReplacer("\r", " ", "\n", " ", "\u2028", " ", "\u2029", " ").Replace(trimmed)
+	trimmed = strings.Join(strings.Fields(trimmed), " ")
+	if strings.ContainsRune(trimmed, '<') {
+		trimmed = gatePromptControlTagRe.ReplaceAllStringFunc(trimmed, func(m string) string {
+			return "&lt;" + m[1:]
+		})
+	}
+	if maxRunes > 0 {
+		trimmed = truncateRunes(trimmed, maxRunes)
+	}
+	return trimmed
 }
 
 func prependEvidenceBoundary(prompt string) string {
@@ -307,6 +604,60 @@ type ACPReviewer struct {
 	BaseCfg                  acp.SessionConfig
 	MCP                      *mcp.Server
 	AdaptiveEffortEscalation bool
+	// BundleProvider optionally supplies the live config bundle so each review call can
+	// resolve the dynamic FeatureSlotReview model binding.
+	BundleProvider func() *config.Bundle
+	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
+	SettingsProvider func() config.UserSettings
+}
+
+// applyFeatureSlotReviewBinding resolves the dynamic FeatureSlotReview binding for one
+// review call and applies it to cfg, falling back to the RoleReviewer / BaseCfg values
+// already present when no binding can be resolved. When requireVision is set, a binding
+// that is not vision-capable is rejected so vision inspection keeps a vision model.
+func applyFeatureSlotReviewBinding(cfg *acp.SessionConfig, bundle *config.Bundle, settings config.UserSettings, requireVision bool) bool {
+	if cfg == nil || bundle == nil {
+		return false
+	}
+	eff, _, _, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview)
+	if !ok {
+		return false
+	}
+	if requireVision && !eff.Vision {
+		return false
+	}
+	engine := strings.TrimSpace(eff.Engine)
+	model := strings.TrimSpace(eff.Model)
+	profileName := strings.TrimSpace(eff.BehaviorProfile)
+	if engine == "" || model == "" || profileName == "" {
+		return false
+	}
+	engSpec, specOK := bundle.Engines.Engines[engine]
+	profile, profOK := bundle.Profiles[profileName]
+	if !specOK || !profOK {
+		return false
+	}
+	cfg.EngineID = engine
+	cfg.EngineSpec = engSpec
+	cfg.ModelID = model
+	cfg.Profile = profile
+	if effort := strings.TrimSpace(eff.DefaultEffort); effort != "" {
+		cfg.Effort = effort
+	}
+	return true
+}
+
+// resolveFeatureSlotReview resolves and applies the FeatureSlotReview binding when a
+// BundleProvider is wired. It is a no-op otherwise, preserving RoleReviewer / BaseCfg.
+func (a *ACPReviewer) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
+	if a.BundleProvider == nil {
+		return false
+	}
+	settings := config.DefaultUserSettings()
+	if a.SettingsProvider != nil {
+		settings = a.SettingsProvider()
+	}
+	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, false)
 }
 
 // Review starts a fresh clean-context read_only reviewer session (never session/fork,
@@ -318,6 +669,7 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 	cfg := a.BaseCfg
 	cfg.SessionID = fmt.Sprintf("rev-%s-s%d-r%d-%s", req.SessionID, req.Stage, req.Round, ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
+	a.resolveFeatureSlotReview(&cfg)
 	cfg.UnattendedMode = false
 	cfg.Mode = "ask_plan"
 	cfg.Ephemeral = true
@@ -393,6 +745,24 @@ type ACPVLMInspector struct {
 	Manager *acp.WorkerManager
 	BaseCfg acp.SessionConfig
 	MCP     *mcp.Server
+	// BundleProvider optionally supplies the live config bundle for FeatureSlotReview resolution.
+	BundleProvider func() *config.Bundle
+	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
+	SettingsProvider func() config.UserSettings
+}
+
+// resolveFeatureSlotReview resolves the FeatureSlotReview binding for one visual inspection
+// call. It keeps the Vision guard: a binding that is not vision-capable is rejected and the
+// vision-capable RoleReviewer / BaseCfg values are kept instead.
+func (a *ACPVLMInspector) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
+	if a.BundleProvider == nil {
+		return false
+	}
+	settings := config.DefaultUserSettings()
+	if a.SettingsProvider != nil {
+		settings = a.SettingsProvider()
+	}
+	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, true)
 }
 
 // Inspect starts a fresh clean-context reviewer session/new and submits image blocks.
@@ -403,6 +773,7 @@ func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (r
 	cfg := a.BaseCfg
 	cfg.SessionID = fmt.Sprintf("vlm-%s-r%d-%s", req.CheckName, req.Round, ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
+	a.resolveFeatureSlotReview(&cfg)
 	cfg.UnattendedMode = false
 	cfg.Ephemeral = true
 	cfg.SubprocessDepth = 1
