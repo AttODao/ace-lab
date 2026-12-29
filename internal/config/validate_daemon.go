@@ -139,8 +139,8 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.MaxWarmWorkers < 1 {
 		return fmt.Errorf("%w: max_warm_workers must be >= 1, got %d", ErrInvalidConfig, cfg.MaxWarmWorkers)
 	}
-	if cfg.MaxConcurrentSubprocesses < 0 {
-		return fmt.Errorf("%w: max_concurrent_subprocesses must be >= 0, got %d", ErrInvalidConfig, cfg.MaxConcurrentSubprocesses)
+	if cfg.MaxConcurrentSubprocesses != 0 && cfg.MaxConcurrentSubprocesses < 2 {
+		return fmt.Errorf("%w: max_concurrent_subprocesses must be 0 or >= 2, got %d", ErrInvalidConfig, cfg.MaxConcurrentSubprocesses)
 	}
 	if cfg.IdleTTLSec < 10 {
 		return fmt.Errorf("%w: idle_ttl_sec must be >= 10, got %d", ErrInvalidConfig, cfg.IdleTTLSec)
@@ -368,7 +368,8 @@ func validateQuotaConfig(q QuotaConfig) error {
 	if q.MaxWaitS < 0 {
 		return fmt.Errorf("%w: quota.max_wait_s must be >= 0, got %d", ErrInvalidConfig, q.MaxWaitS)
 	}
-	if q.Mode == "command" && (len(q.ProbeCommand) == 0 || strings.TrimSpace(q.ProbeCommand[0]) == "") {
+	hasProbeCommand := len(q.ProbeCommand) > 0 && strings.TrimSpace(q.ProbeCommand[0]) != ""
+	if q.Mode == "command" && !hasProbeCommand {
 		return fmt.Errorf("%w: quota.probe_command required when quota.mode == \"command\"", ErrInvalidConfig)
 	}
 	for k, v := range q.GroupMap {
@@ -407,6 +408,9 @@ func validateQuotaConfig(q QuotaConfig) error {
 			case "", "budget_rate", "command", "unlimited":
 			default:
 				return fmt.Errorf("%w: quota.buckets.%s.mode %q invalid", ErrInvalidConfig, k, b.Mode)
+			}
+			if b.Mode == "command" && !hasProbeCommand {
+				return fmt.Errorf("%w: quota.probe_command required when quota.buckets.%s.mode == \"command\"", ErrInvalidConfig, k)
 			}
 			if b.DailyTokenLimit < 0 || b.MonthlyTokenLimit < 0 {
 				return fmt.Errorf("%w: quota.buckets.%s token limits must be >= 0", ErrInvalidConfig, k)
@@ -634,12 +638,27 @@ func validateSwarmConfig(s SwarmConfig) error {
 		if !isFiniteNonNeg(p.MaxCostUSD) {
 			return fmt.Errorf("%w: %s.max_cost_usd must be finite and >= 0, got %v", ErrInvalidConfig, prefix, p.MaxCostUSD)
 		}
-		if p.Kind == "review" {
+		isReviewPreset := strings.EqualFold(name, "review") ||
+			strings.EqualFold(name, "final_review") ||
+			p.Kind == "review" ||
+			p.IsolationMode == "blind" ||
+			p.AnchorAdjudicates
+		totalTemplateMembers := len(p.Lenses)
+		if p.Anchor != nil {
+			totalTemplateMembers++
+		}
+		if isReviewPreset {
 			if p.MaxWorkers > effectiveMaxReviewCap {
 				return fmt.Errorf("%w: %s.max_workers %d exceeds review cap %d", ErrInvalidConfig, prefix, p.MaxWorkers, effectiveMaxReviewCap)
 			}
 			if p.DefaultWorkerCount > effectiveMaxReviewCap {
 				return fmt.Errorf("%w: %s.default_worker_count %d exceeds review cap %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount, effectiveMaxReviewCap)
+			}
+			if len(p.Lenses) > effectiveMaxReviewCap {
+				return fmt.Errorf("%w: %s.lenses count %d exceeds review cap %d", ErrInvalidConfig, prefix, len(p.Lenses), effectiveMaxReviewCap)
+			}
+			if totalTemplateMembers > effectiveMaxReviewCap {
+				return fmt.Errorf("%w: %s template member count %d exceeds review cap %d", ErrInvalidConfig, prefix, totalTemplateMembers, effectiveMaxReviewCap)
 			}
 		}
 		if p.MaxWorkers > effectiveMaxSwarmCap {
@@ -648,8 +667,17 @@ func validateSwarmConfig(s SwarmConfig) error {
 		if p.DefaultWorkerCount > effectiveMaxSwarmCap {
 			return fmt.Errorf("%w: %s.default_worker_count %d exceeds swarm cap %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount, effectiveMaxSwarmCap)
 		}
+		if len(p.Lenses) > effectiveMaxSwarmCap {
+			return fmt.Errorf("%w: %s.lenses count %d exceeds swarm cap %d", ErrInvalidConfig, prefix, len(p.Lenses), effectiveMaxSwarmCap)
+		}
+		if totalTemplateMembers > effectiveMaxSwarmCap {
+			return fmt.Errorf("%w: %s template member count %d exceeds swarm cap %d", ErrInvalidConfig, prefix, totalTemplateMembers, effectiveMaxSwarmCap)
+		}
 		if p.MaxWorkers > 0 && p.DefaultWorkerCount > p.MaxWorkers {
 			return fmt.Errorf("%w: %s.default_worker_count %d exceeds max_workers %d", ErrInvalidConfig, prefix, p.DefaultWorkerCount, p.MaxWorkers)
+		}
+		if p.MaxWorkers > 0 && len(p.Lenses) > p.MaxWorkers {
+			return fmt.Errorf("%w: %s.lenses count %d exceeds max_workers %d", ErrInvalidConfig, prefix, len(p.Lenses), p.MaxWorkers)
 		}
 		seenIDs := make(map[string]bool, len(p.Lenses)+1)
 		if p.Anchor != nil {

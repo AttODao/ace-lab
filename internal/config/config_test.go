@@ -3986,17 +3986,17 @@ Content-Type = "application/json"
 func TestSwarmConfigAndMaxConcurrentSubprocessesValidation(t *testing.T) {
 	t.Run("max_concurrent_subprocesses bounds", func(t *testing.T) {
 		d, _, _ := minimalValidBundle(t)
-		d.MaxConcurrentSubprocesses = 0
-		if err := ValidateDaemonConfig(&d); err != nil {
-			t.Fatalf("max_concurrent_subprocesses=0 unexpected err: %v", err)
+		for _, valid := range []int{0, 2, 4} {
+			d.MaxConcurrentSubprocesses = valid
+			if err := ValidateDaemonConfig(&d); err != nil {
+				t.Fatalf("max_concurrent_subprocesses=%d unexpected err: %v", valid, err)
+			}
 		}
-		d.MaxConcurrentSubprocesses = 4
-		if err := ValidateDaemonConfig(&d); err != nil {
-			t.Fatalf("max_concurrent_subprocesses=4 unexpected err: %v", err)
-		}
-		d.MaxConcurrentSubprocesses = -1
-		if err := ValidateDaemonConfig(&d); !errors.Is(err, ErrInvalidConfig) {
-			t.Fatalf("max_concurrent_subprocesses=-1 err = %v, want ErrInvalidConfig", err)
+		for _, invalid := range []int{-1, 1} {
+			d.MaxConcurrentSubprocesses = invalid
+			if err := ValidateDaemonConfig(&d); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("max_concurrent_subprocesses=%d err = %v, want ErrInvalidConfig", invalid, err)
+			}
 		}
 	})
 
@@ -4007,7 +4007,8 @@ func TestSwarmConfigAndMaxConcurrentSubprocessesValidation(t *testing.T) {
 			"code-review": {
 				Kind:               "review",
 				IsolationMode:      "blind",
-				DefaultWorkerCount: 3,
+				AnchorAdjudicates:  true,
+				DefaultWorkerCount: 4,
 				MaxWorkers:         5,
 				Quorum:             2,
 				FallbackMaxWorkers: 2,
@@ -4025,6 +4026,8 @@ func TestSwarmConfigAndMaxConcurrentSubprocessesValidation(t *testing.T) {
 				Lenses: []SwarmMemberTemplate{
 					{ID: "lens-sec", Role: RoleReviewer, Engine: "eng", Model: "model-b", Effort: "xhigh", BehaviorProfile: "base", MaxToolSteps: 15},
 					{ID: "lens-perf", Role: RoleFast, Effort: "low"},
+					{ID: "lens-logic", Role: RoleReviewer, Effort: "medium"},
+					{ID: "lens-spec", Role: RoleReviewer, Effort: "high"},
 				},
 			},
 		}
@@ -4098,6 +4101,119 @@ func TestSwarmConfigAndMaxConcurrentSubprocessesValidation(t *testing.T) {
 				mutate: func(s *SwarmConfig) {
 					s.MaxReviewWorkers = 3
 					s.Presets = map[string]SwarmPresetConfig{"rev": {Kind: "review", DefaultWorkerCount: 4}}
+				},
+			},
+			{
+				name: "review preset with 8 lenses and omitted max_workers",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 16
+					s.Presets = map[string]SwarmPresetConfig{
+						"rev": {
+							Kind: "review",
+							Lenses: []SwarmMemberTemplate{
+								{ID: "l1"}, {ID: "l2"}, {ID: "l3"}, {ID: "l4"},
+								{ID: "l5"}, {ID: "l6"}, {ID: "l7"}, {ID: "l8"},
+							},
+						},
+					}
+				},
+			},
+			{
+				name: "review preset with 5 lenses plus 1 anchor exceeds review cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{
+						"rev": {
+							Kind:       "review",
+							MaxWorkers: 5,
+							Anchor:     &SwarmMemberTemplate{ID: "anchor"},
+							Lenses: []SwarmMemberTemplate{
+								{ID: "l1"}, {ID: "l2"}, {ID: "l3"}, {ID: "l4"}, {ID: "l5"},
+							},
+						},
+					}
+				},
+			},
+			{
+				name: "custom kind blind preset max_workers > review cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{
+						"blind-custom": {Kind: "custom", IsolationMode: "blind", MaxWorkers: 6},
+					}
+				},
+			},
+			{
+				name: "custom kind anchor_adjudicates preset max_workers > review cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{
+						"adj-custom": {Kind: "custom", AnchorAdjudicates: true, MaxWorkers: 6},
+					}
+				},
+			},
+			{
+				name: "review named custom preset max_workers > review cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{
+						"review": {Kind: "custom", MaxWorkers: 6},
+					}
+				},
+			},
+			{
+				name: "final_review named custom preset max_workers > review cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{
+						"FINAL_REVIEW": {Kind: "custom", MaxWorkers: 6},
+					}
+				},
+			},
+			{
+				name: "explore lenses exceed effective swarm cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 6
+					s.Presets = map[string]SwarmPresetConfig{
+						"exp": {
+							Kind: "explore",
+							Lenses: []SwarmMemberTemplate{
+								{ID: "l1"}, {ID: "l2"}, {ID: "l3"}, {ID: "l4"},
+								{ID: "l5"}, {ID: "l6"}, {ID: "l7"},
+							},
+						},
+					}
+				},
+			},
+			{
+				name: "explore lenses plus anchor exceed effective swarm cap",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 6
+					s.Presets = map[string]SwarmPresetConfig{
+						"exp": {
+							Kind:   "explore",
+							Anchor: &SwarmMemberTemplate{ID: "anchor"},
+							Lenses: []SwarmMemberTemplate{
+								{ID: "l1"}, {ID: "l2"}, {ID: "l3"}, {ID: "l4"},
+								{ID: "l5"}, {ID: "l6"},
+							},
+						},
+					}
+				},
+			},
+			{
+				name: "explore lenses exceed preset max_workers",
+				mutate: func(s *SwarmConfig) {
+					s.MaxWorkersPerSwarm = 10
+					s.Presets = map[string]SwarmPresetConfig{
+						"exp": {
+							Kind:       "explore",
+							MaxWorkers: 3,
+							Lenses: []SwarmMemberTemplate{
+								{ID: "l1"}, {ID: "l2"}, {ID: "l3"}, {ID: "l4"},
+							},
+						},
+					}
 				},
 			},
 			{
@@ -4347,6 +4463,7 @@ monthly_token_limit = 1000000
 		}{
 			{"blank bucket key", map[string]QuotaBucketConfig{"   ": {}}},
 			{"invalid mode", map[string]QuotaBucketConfig{"b1": {Mode: "fixed"}}},
+			{"command mode without top-level probe_command", map[string]QuotaBucketConfig{"b1": {Mode: "command"}}},
 			{"negative daily_token_limit", map[string]QuotaBucketConfig{"b1": {DailyTokenLimit: -1}}},
 			{"negative monthly_token_limit", map[string]QuotaBucketConfig{"b1": {MonthlyTokenLimit: -1}}},
 			{"negative daily_cost_usd_limit", map[string]QuotaBucketConfig{"b1": {DailyCostUSDLimit: -0.1}}},
@@ -4373,6 +4490,40 @@ monthly_token_limit = 1000000
 				d.Quota.Buckets = tc.buckets
 				if err := ValidateDaemonConfig(&d); !errors.Is(err, ErrInvalidConfig) {
 					t.Fatalf("%s err = %v, want ErrInvalidConfig", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("per-bucket command mode requires quota.probe_command even when top-level mode is budget_rate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			probeCmd []string
+			wantErr  bool
+		}{
+			{"empty probe_command rejected", nil, true},
+			{"whitespace probe_command rejected", []string{"   "}, true},
+			{"valid probe_command accepted", []string{"my-quota", "--json"}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				d, _, _ := minimalValidBundle(t)
+				d.Quota.Mode = "budget_rate"
+				d.Quota.ProbeCommand = tc.probeCmd
+				d.Quota.Buckets = map[string]QuotaBucketConfig{
+					"cmd-bucket": {Mode: "command"},
+				}
+				err := ValidateDaemonConfig(&d)
+				if tc.wantErr {
+					if !errors.Is(err, ErrInvalidConfig) {
+						t.Fatalf("err = %v, want ErrInvalidConfig", err)
+					}
+					if !strings.Contains(err.Error(), "probe_command") {
+						t.Fatalf("err = %q, want mention of probe_command", err.Error())
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("unexpected err: %v", err)
 				}
 			})
 		}
