@@ -427,6 +427,7 @@ type WorkerManager struct {
 	skillHitHook              SkillHitHook
 	knowledgeDir              string
 	vendorSkillsDir           string
+	managedCredentialsDir     string
 
 	mu                sync.Mutex
 	shuttingDown      bool
@@ -2185,28 +2186,44 @@ func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
 	}
 }
 
-// SessionSkillsAddDir returns the session-scoped --add-dir path and its nested
-// .agents/skills mount directory for runtimeDir and sessionID.
-func SessionSkillsAddDir(runtimeDir, sessionID string) (addDir, skillsMountDir string) {
+// SessionSkillsAddDirForDialect returns the session-scoped --add-dir path and its nested
+// skills mount directory for runtimeDir, sessionID, and dialect skillsRelDir.
+// When skillsRelDir is empty, it falls back to ".agents/skills".
+func SessionSkillsAddDirForDialect(runtimeDir, sessionID, skillsRelDir string) (addDir, skillsDir string) {
 	rt := strings.TrimSpace(runtimeDir)
 	sid := strings.TrimSpace(sessionID)
 	if rt == "" || sid == "" {
 		return "", ""
 	}
 	addDir = filepath.Join(rt, "add-dirs", SanitizeSessionID(sid))
-	skillsMountDir = filepath.Join(addDir, ".agents", "skills")
-	return addDir, skillsMountDir
+	rel := strings.TrimSpace(skillsRelDir)
+	if rel == "" {
+		skillsDir = filepath.Join(addDir, ".agents", "skills")
+	} else {
+		skillsDir = filepath.Join(addDir, filepath.FromSlash(rel))
+	}
+	return addDir, skillsDir
+}
+
+// SessionSkillsAddDir returns the session-scoped --add-dir path and its nested
+// .agents/skills mount directory for runtimeDir and sessionID.
+func SessionSkillsAddDir(runtimeDir, sessionID string) (addDir, skillsMountDir string) {
+	return SessionSkillsAddDirForDialect(runtimeDir, sessionID, "")
 }
 
 func resolveSessionSkillsMountDir(cfg SessionConfig) string {
 	if mount := strings.TrimSpace(cfg.PolicyContext.SkillsMountDir); mount != "" {
 		return mount
 	}
+	skillsRelDir := strings.TrimSpace(cfg.EngineSpec.EffectiveACPDialect().SkillsRelDir)
 	if addDir := strings.TrimSpace(cfg.SkillsAddDir); addDir != "" {
-		return filepath.Join(addDir, ".agents", "skills")
+		if skillsRelDir == "" {
+			return filepath.Join(addDir, ".agents", "skills")
+		}
+		return filepath.Join(addDir, filepath.FromSlash(skillsRelDir))
 	}
 	if !cfg.DisableAllTools && strings.TrimSpace(cfg.RuntimeDir) != "" && strings.TrimSpace(cfg.SessionID) != "" {
-		_, mount := SessionSkillsAddDir(cfg.RuntimeDir, cfg.SessionID)
+		_, mount := SessionSkillsAddDirForDialect(cfg.RuntimeDir, cfg.SessionID, skillsRelDir)
 		return mount
 	}
 	return ""
@@ -2229,7 +2246,7 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
 	}
 	if !cfg.DisableAllTools && cfg.SkillsAddDir == "" && strings.TrimSpace(cfg.RuntimeDir) != "" && strings.TrimSpace(cfg.SessionID) != "" {
-		cfg.SkillsAddDir, _ = SessionSkillsAddDir(cfg.RuntimeDir, cfg.SessionID)
+		cfg.SkillsAddDir, _ = SessionSkillsAddDirForDialect(cfg.RuntimeDir, cfg.SessionID, cfg.EngineSpec.EffectiveACPDialect().SkillsRelDir)
 	}
 	if cfg.ACECommand == "" {
 		cfg.ACECommand = "ace-lab"

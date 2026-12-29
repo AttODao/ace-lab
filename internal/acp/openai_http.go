@@ -267,10 +267,6 @@ func ResolveEffectiveAPIKeyFile(managedDir, engineID, externalPath string) strin
 	return managed
 }
 
-// managedCredDirs holds the per-manager managed credentials directory configured through
-// WithManagedCredentialsDir, keyed by *WorkerManager.
-var managedCredDirs sync.Map
-
 // WithManagedCredentialsDir configures the directory holding managed per-engine
 // credential files (<dir>/<engineID>.key) used by the openai_http driver.
 func WithManagedCredentialsDir(dir string) ManagerOption {
@@ -278,24 +274,17 @@ func WithManagedCredentialsDir(dir string) ManagerOption {
 		if m == nil {
 			return
 		}
-		trimmed := strings.TrimSpace(dir)
-		if trimmed == "" {
-			managedCredDirs.Delete(m)
-			return
-		}
-		managedCredDirs.Store(m, trimmed)
+		m.managedCredentialsDir = strings.TrimSpace(dir)
 	}
 }
 
-func (m *WorkerManager) managedCredentialsDir() string {
+func (m *WorkerManager) getManagedCredentialsDir() string {
 	if m == nil {
 		return ""
 	}
-	v, ok := managedCredDirs.Load(m)
-	if !ok {
-		return ""
-	}
-	dir, _ := v.(string)
+	m.mu.Lock()
+	dir := m.managedCredentialsDir
+	m.mu.Unlock()
 	return dir
 }
 
@@ -399,16 +388,17 @@ func (m *WorkerManager) newOpenAIHTTPDriver(_ context.Context, cfg SessionConfig
 		effort = strings.TrimSpace(cfg.Effort)
 	}
 	return &openAIHTTPDriver{
-		manager:    m,
-		cfg:        cfg,
-		limits:     limits,
-		clock:      clock,
-		client:     client,
-		limiter:    lim,
-		lastUsed:   clock.Now(),
-		unattended: cfg.UnattendedMode,
-		effort:     effort,
-		sessions:   make(map[string]*openAIHTTPSession),
+		manager:         m,
+		cfg:             cfg,
+		limits:          limits,
+		clock:           clock,
+		client:          client,
+		limiter:         lim,
+		lastUsed:        clock.Now(),
+		unattended:      cfg.UnattendedMode,
+		effort:          effort,
+		effortFallbacks: make(map[openAIEffortFallbackKey]string),
+		sessions:        make(map[string]*openAIHTTPSession),
 	}, nil
 }
 
@@ -654,6 +644,11 @@ type openAIHTTPSession struct {
 	pendingSteers []string
 }
 
+type openAIEffortFallbackKey struct {
+	model  string
+	effort string
+}
+
 type openAIHTTPDriver struct {
 	manager *WorkerManager
 	cfg     SessionConfig
@@ -667,12 +662,47 @@ type openAIHTTPDriver struct {
 	lastUsed         time.Time
 	unattended       bool
 	effort           string
+	effortFallbacks  map[openAIEffortFallbackKey]string
 	turnSeq          int
 	turnSeqSet       bool
 	turnMaxSteps     int
 	turnMaxCost      float64
 	activeActivityCh chan struct{}
 	sessions         map[string]*openAIHTTPSession
+}
+
+func (d *openAIHTTPDriver) resolveCachedEffort(model, requestedEffort string) string {
+	req := strings.TrimSpace(requestedEffort)
+	if d == nil || req == "" {
+		return req
+	}
+	key := openAIEffortFallbackKey{
+		model:  strings.TrimSpace(model),
+		effort: strings.ToLower(req),
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cached, ok := d.effortFallbacks[key]; ok {
+		return cached
+	}
+	return req
+}
+
+func (d *openAIHTTPDriver) cacheFallbackEffort(model, requestedEffort, effectiveEffort string) {
+	req := strings.TrimSpace(requestedEffort)
+	if d == nil || req == "" {
+		return
+	}
+	key := openAIEffortFallbackKey{
+		model:  strings.TrimSpace(model),
+		effort: strings.ToLower(req),
+	}
+	d.mu.Lock()
+	if d.effortFallbacks == nil {
+		d.effortFallbacks = make(map[openAIEffortFallbackKey]string)
+	}
+	d.effortFallbacks[key] = strings.TrimSpace(effectiveEffort)
+	d.mu.Unlock()
 }
 
 type pendingSteerDrainer interface {
@@ -684,7 +714,7 @@ type pendingSteerDrainer interface {
 func (d *openAIHTTPDriver) effectiveAPIKeyFile() string {
 	managedDir := ""
 	if d.manager != nil {
-		managedDir = d.manager.managedCredentialsDir()
+		managedDir = d.manager.getManagedCredentialsDir()
 	}
 	return ResolveEffectiveAPIKeyFile(managedDir, d.cfg.EngineID, d.cfg.EngineSpec.APIKeyFile)
 }
@@ -1559,7 +1589,11 @@ func (d *openAIHTTPDriver) doStreamingStep(
 	if err != nil {
 		return openAIStepResult{}, err
 	}
-	effectiveEffort := strings.TrimSpace(effort)
+	requestedEffort := strings.TrimSpace(effort)
+	effectiveEffort := requestedEffort
+	if d.cfg.EngineSpec.SupportsReasoningEffort && requestedEffort != "" {
+		effectiveEffort = d.resolveCachedEffort(sess.modelID, requestedEffort)
+	}
 	effortFallbacks := 0
 	bodyBytes, err := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
 	if err != nil {
@@ -1600,8 +1634,13 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		var statusErr *openAIHTTPStatusError
 		if errors.As(herr, &statusErr) && d.cfg.EngineSpec.SupportsReasoningEffort && effortFallbacks < 2 {
 			if nextEffort, ok := fallbackOpenAIReasoningEffort(effectiveEffort, statusErr.statusCode, statusErr.excerpt); ok {
+				prevEffort := effectiveEffort
 				effectiveEffort = nextEffort
 				effortFallbacks++
+				d.cacheFallbackEffort(sess.modelID, requestedEffort, effectiveEffort)
+				if !strings.EqualFold(prevEffort, requestedEffort) {
+					d.cacheFallbackEffort(sess.modelID, prevEffort, effectiveEffort)
+				}
 				nextBody, berr := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
 				if berr != nil {
 					return openAIStepResult{}, berr
