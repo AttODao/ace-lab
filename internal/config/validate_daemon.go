@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -134,6 +135,29 @@ func validateProbeBinary(bin string) error {
 	return nil
 }
 
+// validateOwnerProfileFile requires a real, non-symlink regular file when configured.
+func validateOwnerProfileFile(path string) error {
+	if path == "" {
+		return nil
+	}
+	for _, r := range path {
+		if r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("%w: owner_profile_file must not contain NUL or control characters", ErrInvalidConfig)
+		}
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("%w: owner_profile_file %q is not accessible: %v", ErrInvalidConfig, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: owner_profile_file %q must not be a symlink", ErrInvalidConfig, path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: owner_profile_file %q must be a regular file", ErrInvalidConfig, path)
+	}
+	return nil
+}
+
 // ValidateDaemonConfig checks all scalar bounds, enums, globs, URLs, probe rules, and project uniqueness.
 func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.MaxWarmWorkers < 1 {
@@ -150,6 +174,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	}
 	if cfg.AuthTokenFile != "" && strings.TrimSpace(cfg.AuthTokenFile) == "" {
 		return fmt.Errorf("%w: auth_token_file must not be whitespace-only", ErrInvalidConfig)
+	}
+	if err := validateOwnerProfileFile(cfg.OwnerProfileFile); err != nil {
+		return err
 	}
 	for i, origin := range cfg.AllowedOrigins {
 		if err := validateOriginURL(origin); err != nil {
@@ -193,7 +220,7 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 			return err
 		}
 	}
-	if err := validateSwarmConfig(cfg.Swarm); err != nil {
+	if err := validateSwarmConfig(&cfg.Swarm); err != nil {
 		return err
 	}
 
@@ -557,7 +584,7 @@ func validateLearningConfig(l LearningConfig) error {
 	return nil
 }
 
-func validateSwarmConfig(s SwarmConfig) error {
+func validateSwarmConfig(s *SwarmConfig) error {
 	if s.MaxWorkersPerSwarm < 0 {
 		return fmt.Errorf("%w: swarm.max_workers_per_swarm must be >= 0, got %d", ErrInvalidConfig, s.MaxWorkersPerSwarm)
 	}
@@ -584,6 +611,12 @@ func validateSwarmConfig(s SwarmConfig) error {
 	}
 	if !isFiniteNonNeg(s.DefaultMaxCostUSD) {
 		return fmt.Errorf("%w: swarm.default_max_cost_usd must be finite and >= 0, got %v", ErrInvalidConfig, s.DefaultMaxCostUSD)
+	}
+	if s.Phase2TimeoutSec < 0 || s.Phase2TimeoutSec > 3600 {
+		return fmt.Errorf("%w: swarm.phase2_timeout_s must be in 0..3600, got %d", ErrInvalidConfig, s.Phase2TimeoutSec)
+	}
+	if s.Phase2TimeoutSec == 0 {
+		s.Phase2TimeoutSec = 120
 	}
 	effectiveMaxReviewCap := s.MaxReviewWorkers
 	if effectiveMaxReviewCap == 0 {
