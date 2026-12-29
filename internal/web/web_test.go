@@ -730,6 +730,8 @@ function makeClassList() {
   };
 }
 
+// Mock focus/caret tracking so the SPA focus- and IME-preserving re-render logic can be asserted.
+let activeEl = null;
 function makeEl(id, tag = 'div') {
   const attrs = new Map();
   const elListeners = {};
@@ -737,6 +739,7 @@ function makeEl(id, tag = 'div') {
     id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
     disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 800,
     classList: makeClassList(), className: '',
+    selectionStart: 0, selectionEnd: 0, selectionDirection: 'none', selectionRangeCalls: [],
     scrollTo(opts) {
       if (opts && typeof opts === 'object') {
         if (typeof opts.left === 'number') this.scrollLeft = opts.left;
@@ -749,7 +752,14 @@ function makeEl(id, tag = 'div') {
     addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
     removeEventListener() {},
     dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
-    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    focus() { activeEl = this; }, select() {},
+    setSelectionRange(a, b, dir) {
+      this.selectionStart = a;
+      this.selectionEnd = b;
+      this.selectionDirection = dir || 'none';
+      this.selectionRangeCalls.push([a, b, dir || 'none']);
+    },
+    click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
     contains(other) { return other === this; },
     closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
     getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
