@@ -30,16 +30,94 @@ var (
 		"pathlib", "shutil.", "os.remove", "os.rename", "os.replace",
 		"os.mkdir", "os.rmdir", "os.chmod", "os.truncate", "os.symlink", "fileutils",
 	}
+	dangerousEnvVarPrefixes = []string{
+		"GIT_",
+		"LD_",
+		"DYLD_",
+		"BASH_FUNC_",
+		"PYTHON",
+	}
+	dangerousEnvVarExact = map[string]bool{
+		"PAGER":          true,
+		"MANPAGER":       true,
+		"LESSOPEN":       true,
+		"LESSCLOSE":      true,
+		"EDITOR":         true,
+		"VISUAL":         true,
+		"FCEDIT":         true,
+		"BASH_ENV":       true,
+		"ENV":            true,
+		"ZDOTDIR":        true,
+		"PROMPT_COMMAND": true,
+		"SHELLOPTS":      true,
+		"BASHOPTS":       true,
+		"PATH":           true,
+		"CDPATH":         true,
+		"IFS":            true,
+		"SSH_ASKPASS":    true,
+		"SUDO_ASKPASS":   true,
+		"NODE_OPTIONS":   true,
+		"RUBYOPT":        true,
+		"RUBYLIB":        true,
+		"PERL5OPT":       true,
+		"PERL5LIB":       true,
+		"GCONV_PATH":     true,
+		"HOSTALIASES":    true,
+	}
+	shellEnvStateBuiltins = map[string]bool{
+		"export":   true,
+		"declare":  true,
+		"typeset":  true,
+		"readonly": true,
+		"local":    true,
+	}
+	strictReadOnlyStateBuiltins = map[string]bool{
+		"export":   true,
+		"declare":  true,
+		"typeset":  true,
+		"readonly": true,
+		"local":    true,
+		"set":      true,
+		"unset":    true,
+		"alias":    true,
+		"eval":     true,
+		"source":   true,
+		".":        true,
+	}
 )
+
+func isDangerousEnvVar(name string) bool {
+	if name == "" {
+		return false
+	}
+	if dangerousEnvVarExact[name] {
+		return true
+	}
+	for _, prefix := range dangerousEnvVarPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isANSICOrLocaleQuoteToken(tok ShellToken) bool {
+	if tok.Kind != TokExpansion {
+		return false
+	}
+	return strings.HasPrefix(tok.Value, "$'") ||
+		strings.HasPrefix(tok.Value, `$"`) ||
+		tok.Value == "$"
+}
 
 // CheckShellCommand validates a shell command against privilege escalation, destructive git flags,
 // approvals.deny path access, and (when block_shell_file_mutation, read-only, 3-strike, or replan
 // is active) file-mutation detectors.
 func (b *Broker) CheckShellCommand(sessionCtx SessionContext, cmd string) error {
-	return b.checkShellCommandDepth(sessionCtx, cmd, 0)
+	return b.checkShellCommandDepth(sessionCtx, cmd, 0, nil)
 }
 
-func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, depth int) error {
+func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, depth int, parentVars map[string]string) error {
 	if depth > 4 {
 		return fmt.Errorf("%w: excessive nested shell invocation depth", ErrPolicyDenied)
 	}
@@ -60,11 +138,15 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		sessionCtx.ReplanRequired
 	blockMutation := sessionCtx.BlockShellFileMutation || strictReadOnly
 
-	// Check every lexed token for substitutions/redirections (in mutation-blocked mode) and denied paths.
+	// Check every lexed token for ANSI-C/locale quoting, expansions/redirections (in mutation-blocked mode),
+	// and denied paths.
 	for _, tok := range tokens {
 		if tok.Kind == TokExpansion {
-			if blockMutation && (tok.Value == "$(" || tok.Value == "`" || tok.Value == "<(" || tok.Value == ">(") {
-				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("command/process substitution %q forbidden", tok.Value))
+			if isANSICOrLocaleQuoteToken(tok) {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("ANSI-C/locale quoting %q forbidden", tok.Value))
+			}
+			if blockMutation {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell expansion %q forbidden when mutation blocked", tok.Value))
 			}
 			continue
 		}
@@ -77,39 +159,15 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		if tok.Kind != TokWord {
 			continue
 		}
-		// Reject denied path targets in shell arguments (including --flag=VAL, KEY=VAL, and if=PATH).
-		candidates := []string{tok.Value}
-		if _, val, ok := strings.Cut(tok.Value, "="); ok && val != "" {
-			candidates = append(candidates, val)
-		}
-		for _, cand := range candidates {
-			if cand == "" || strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
-				continue
-			}
-			canon, logicalPaths, cerr := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, cand)
-			if cerr != nil {
-				// Only fail on explicit path-like strings or existing symlink loops.
-				if strings.ContainsRune(cand, '/') || strings.HasPrefix(cand, "~") || strings.Contains(cerr.Error(), "symlink loop") {
-					return cerr
-				}
-				continue
-			}
-			if denied, pat, merr := b.matchesAnyDenyGlobs(canon, logicalPaths); merr != nil {
-				return merr
-			} else if denied {
-				return fmt.Errorf("%w: shell arg %q matches deny glob %q", ErrPolicyDenied, cand, pat)
-			}
-			if protected, label := b.isDaemonProtectedDir(canon, blockMutation); protected {
-				return fmt.Errorf("%w: shell arg %q targets protected %s", ErrPolicyDenied, cand, label)
-			}
-			if blockMutation && isGitSensitivePath(canon) {
-				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell arg %q targets protected git path", cand))
-			}
+		if err := b.checkShellArgPath(sessionCtx, tok.Value, blockMutation); err != nil {
+			return err
 		}
 	}
 
+	assignedVars := cloneStringMap(parentVars)
+
 	// Split into command segments on control/pipe operators, keeping TokExpansion for
-	// command-position expansion rejection.
+	// command-position expansion rejection and variable-expansion deny-glob checking.
 	var seg []ShellToken
 	flushSeg := func() error {
 		if len(seg) == 0 {
@@ -117,7 +175,7 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		}
 		s := seg
 		seg = nil
-		return b.checkCommandSegment(sessionCtx, s, blockMutation, strictReadOnly, depth)
+		return b.checkCommandSegment(sessionCtx, s, blockMutation, strictReadOnly, depth, assignedVars)
 	}
 	for _, tok := range tokens {
 		if tok.Kind == TokOperator || tok.Kind == TokSubshell {
@@ -154,37 +212,605 @@ func collectShellArgs(seg []ShellToken) []shellArg {
 	var out []shellArg
 	for i := 0; i < len(seg); {
 		end, hasExp := nextJoinedSpan(seg, i)
-		var b strings.Builder
-		for _, tok := range seg[i:end] {
-			b.WriteString(tok.Value)
-		}
-		out = append(out, shellArg{value: b.String(), hasExp: hasExp})
+		out = append(out, shellArg{value: joinSpanValues(seg[i:end]), hasExp: hasExp})
 		i = end
 	}
 	return out
 }
 
-func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken, blockMutation, strictReadOnly bool, depth int) error {
+func joinSpanValues(span []ShellToken) string {
+	var b strings.Builder
+	for _, tok := range span {
+		b.WriteString(tok.Value)
+	}
+	return b.String()
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func mergeStringMaps(base, overlay map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range overlay {
+		out[k] = v
+	}
+	return out
+}
+
+func isPOSIXVarStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isPOSIXVarChar(b byte) bool {
+	return isPOSIXVarStart(b) || (b >= '0' && b <= '9')
+}
+
+func isPOSIXVarName(name string) bool {
+	if len(name) == 0 || !isPOSIXVarStart(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isPOSIXVarChar(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseShellAssignment parses KEY=VAL, KEY+=VAL, KEY[sub]=VAL, and KEY[sub]+=VAL.
+func parseShellAssignment(word string) (name, val string, isAppend, hasSubscript, ok bool) {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return "", "", false, false, false
+	}
+	lhs := word[:eq]
+	val = word[eq+1:]
+	if strings.HasSuffix(lhs, "+") {
+		isAppend = true
+		lhs = lhs[:len(lhs)-1]
+	}
+	if br := strings.IndexByte(lhs, '['); br > 0 && strings.HasSuffix(lhs, "]") {
+		hasSubscript = true
+		lhs = lhs[:br]
+	}
+	if !isPOSIXVarName(lhs) {
+		return "", "", false, false, false
+	}
+	return lhs, val, isAppend, hasSubscript, true
+}
+
+func extractSpanAssignment(
+	span []ShellToken,
+	assignedVars map[string]string,
+	homeDir string,
+) (name, val string, cands []string, isAppend, hasSubscript, ok bool) {
+	if len(span) == 0 || span[0].Kind != TokWord {
+		return "", "", nil, false, false, false
+	}
+	name, valPrefix, isAppend, hasSubscript, ok := parseShellAssignment(span[0].Value)
+	if !ok {
+		return "", "", nil, false, false, false
+	}
+	if len(span) == 1 {
+		return name, valPrefix, []string{valPrefix}, isAppend, hasSubscript, true
+	}
+	valTokens := make([]ShellToken, 0, len(span))
+	if valPrefix != "" {
+		first := span[0]
+		first.Value = valPrefix
+		valTokens = append(valTokens, first)
+	}
+	valTokens = append(valTokens, span[1:]...)
+	primary, expCands := expandShellSpan(valTokens, assignedVars, homeDir)
+	return name, primary, expCands, isAppend, hasSubscript, true
+}
+
+func (b *Broker) checkExpandedSegmentSpans(
+	sessionCtx SessionContext,
+	seg []ShellToken,
+	blockMutation bool,
+	assignedVars map[string]string,
+	homeDir string,
+) error {
+	for s := 0; s < len(seg); {
+		end, hasExp := nextJoinedSpan(seg, s)
+		if hasExp {
+			_, cands := expandShellSpan(seg[s:end], assignedVars, homeDir)
+			for _, cand := range cands {
+				if err := b.checkShellArgPath(sessionCtx, cand, blockMutation); err != nil {
+					return err
+				}
+			}
+		}
+		s = end
+	}
+	return nil
+}
+
+func (b *Broker) checkAndTrackEnvStateBuiltin(
+	sessionCtx SessionContext,
+	bin string,
+	argTokens []ShellToken,
+	blockMutation bool,
+	assignedVars map[string]string,
+	homeDir string,
+) error {
+	afterDoubleDash := false
+	hasNameref := false
+	for i := 0; i < len(argTokens); {
+		end, _ := nextJoinedSpan(argTokens, i)
+		span := argTokens[i:end]
+		i = end
+
+		raw := joinSpanValues(span)
+		if !afterDoubleDash && raw == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && (strings.HasPrefix(raw, "-") || strings.HasPrefix(raw, "+")) && len(raw) > 1 {
+			if (bin == "declare" || bin == "typeset" || bin == "local") && strings.ContainsRune(raw[1:], 'n') {
+				hasNameref = true
+			}
+			continue
+		}
+		if name, val, cands, isAppend, hasSubscript, ok := extractSpanAssignment(span, assignedVars, homeDir); ok {
+			if blockMutation && isDangerousEnvVar(name) {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("dangerous environment variable %q forbidden in %s", name, bin))
+			}
+			if blockMutation && hasNameref && isDangerousEnvVar(val) {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("dangerous nameref target %q forbidden in %s", val, bin))
+			}
+			for _, cand := range cands {
+				if err := b.checkShellArgPath(sessionCtx, cand, blockMutation); err != nil {
+					return err
+				}
+			}
+			effectiveVal := val
+			if isAppend && !hasSubscript {
+				effectiveVal = assignedVars[name] + val
+				if err := b.checkShellArgPath(sessionCtx, effectiveVal, blockMutation); err != nil {
+					return err
+				}
+			}
+			if !hasSubscript {
+				assignedVars[name] = effectiveVal
+			}
+			continue
+		}
+		key := raw
+		if br := strings.IndexByte(key, '['); br > 0 {
+			key = key[:br]
+		}
+		if blockMutation && isDangerousEnvVar(key) {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("dangerous environment variable %q forbidden in %s", key, bin))
+		}
+	}
+	return nil
+}
+
+func trackUnsetVars(args []string, assignedVars map[string]string) {
+	afterDoubleDash := false
+	for _, a := range args {
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && len(a) > 1 {
+			continue
+		}
+		delete(assignedVars, a)
+	}
+}
+
+type expandedSpanPart struct {
+	literal   string
+	unknown   bool
+	altValues []string
+}
+
+func lookupShellVar(name string, assignedVars map[string]string, homeDir string) (string, bool) {
+	if val, ok := assignedVars[name]; ok {
+		return val, true
+	}
+	if name == "HOME" && homeDir != "" {
+		return homeDir, true
+	}
+	return "", false
+}
+
+func extractBraceParamOperand(opRest string) (string, bool) {
+	for _, op := range []string{":-", ":=", ":+", ":?", "-", "=", "+", "?"} {
+		if strings.HasPrefix(opRest, op) {
+			return opRest[len(op):], true
+		}
+	}
+	return "", false
+}
+
+func expandShellSpan(span []ShellToken, assignedVars map[string]string, homeDir string) (string, []string) {
+	return expandShellSpanDepth(span, assignedVars, homeDir, 0)
+}
+
+func expandShellSpanDepth(span []ShellToken, assignedVars map[string]string, homeDir string, depth int) (string, []string) {
+	parts := parseSpanParts(span, assignedVars, homeDir, depth)
+	const unknownPlaceholder = "__ace_var__"
+
+	build := func(useLastAlt bool, unknownMode int) string {
+		var sb strings.Builder
+		for _, p := range parts {
+			if !p.unknown {
+				sb.WriteString(p.literal)
+				continue
+			}
+			if len(p.altValues) > 0 {
+				if useLastAlt {
+					sb.WriteString(p.altValues[len(p.altValues)-1])
+				} else {
+					sb.WriteString(p.altValues[0])
+				}
+				continue
+			}
+			switch unknownMode {
+			case 0:
+			case 1:
+				sb.WriteString(unknownPlaceholder)
+			case 2:
+				if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "/") {
+					sb.WriteByte('/')
+				}
+				sb.WriteString(unknownPlaceholder)
+			}
+		}
+		return sb.String()
+	}
+
+	hasUnknown := false
+	hasMultiAlt := false
+	for _, p := range parts {
+		if p.unknown {
+			if len(p.altValues) == 0 {
+				hasUnknown = true
+			} else if len(p.altValues) > 1 {
+				hasMultiAlt = true
+			}
+		}
+	}
+
+	primary := build(false, 0)
+	cands := make([]string, 0, 5)
+	seen := make(map[string]struct{}, 5)
+	addCand := func(s string) {
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		cands = append(cands, s)
+	}
+
+	addCand(primary)
+	if hasUnknown {
+		addCand(build(false, 1))
+		addCand(build(false, 2))
+	}
+	if hasMultiAlt {
+		addCand(build(true, 0))
+		if hasUnknown {
+			addCand(build(true, 1))
+		}
+	}
+	return primary, cands
+}
+
+func parseSpanParts(span []ShellToken, assignedVars map[string]string, homeDir string, depth int) []expandedSpanPart {
+	if depth > 4 {
+		return []expandedSpanPart{{unknown: true}}
+	}
+	var parts []expandedSpanPart
+	for i := 0; i < len(span); {
+		tok := span[i]
+		if tok.Kind == TokWord {
+			parts = append(parts, expandedSpanPart{literal: tok.Value})
+			i++
+			continue
+		}
+		if tok.Kind != TokExpansion {
+			i++
+			continue
+		}
+
+		if tok.Value == "${" {
+			if i+1 < len(span) && span[i+1].Kind == TokWord {
+				closeTokIdx := -1
+				closeByteIdx := -1
+				for j := i + 1; j < len(span); j++ {
+					if span[j].Kind == TokWord {
+						if cb := strings.IndexByte(span[j].Value, '}'); cb >= 0 {
+							closeTokIdx = j
+							closeByteIdx = cb
+							break
+						}
+					}
+				}
+				if closeTokIdx == i+1 {
+					expr := span[i+1].Value[:closeByteIdx]
+					rest := span[i+1].Value[closeByteIdx+1:]
+					parts = append(parts, evalBraceExpr(expr, nil, assignedVars, homeDir, depth)...)
+					if rest != "" {
+						parts = append(parts, expandedSpanPart{literal: rest})
+					}
+					i += 2
+					continue
+				}
+				if closeTokIdx > i+1 {
+					firstVal := span[i+1].Value
+					var inner []ShellToken
+					inner = append(inner, span[i+2:closeTokIdx]...)
+					beforeClose := span[closeTokIdx].Value[:closeByteIdx]
+					rest := span[closeTokIdx].Value[closeByteIdx+1:]
+					if beforeClose != "" {
+						t := span[closeTokIdx]
+						t.Value = beforeClose
+						inner = append(inner, t)
+					}
+					parts = append(parts, evalBraceExpr(firstVal, inner, assignedVars, homeDir, depth)...)
+					if rest != "" {
+						parts = append(parts, expandedSpanPart{literal: rest})
+					}
+					i = closeTokIdx + 1
+					continue
+				}
+			}
+			parts = append(parts, expandedSpanPart{unknown: true})
+			i++
+			continue
+		}
+
+		if len(tok.Value) == 2 && tok.Value[0] == '$' && isPOSIXVarStart(tok.Value[1]) {
+			first := tok.Value[1:2]
+			if i+1 < len(span) && span[i+1].Kind == TokWord {
+				nextVal := span[i+1].Value
+				suffixEnd := 0
+				for suffixEnd < len(nextVal) && isPOSIXVarChar(nextVal[suffixEnd]) {
+					suffixEnd++
+				}
+				fullName := first + nextVal[:suffixEnd]
+				rest := nextVal[suffixEnd:]
+				if val, ok := lookupShellVar(fullName, assignedVars, homeDir); ok {
+					parts = append(parts, expandedSpanPart{literal: val})
+				} else if suffixEnd > 0 {
+					matchedAlt := ""
+					for pLen := len(fullName) - 1; pLen >= 1; pLen-- {
+						if val, ok := lookupShellVar(fullName[:pLen], assignedVars, homeDir); ok {
+							matchedAlt = val + fullName[pLen:]
+							break
+						}
+					}
+					if matchedAlt != "" {
+						parts = append(parts, expandedSpanPart{unknown: true, altValues: []string{matchedAlt}})
+					} else {
+						parts = append(parts, expandedSpanPart{unknown: true})
+					}
+				} else {
+					parts = append(parts, expandedSpanPart{unknown: true})
+				}
+				if rest != "" {
+					parts = append(parts, expandedSpanPart{literal: rest})
+				}
+				i += 2
+				continue
+			}
+			if val, ok := lookupShellVar(first, assignedVars, homeDir); ok {
+				parts = append(parts, expandedSpanPart{literal: val})
+			} else {
+				parts = append(parts, expandedSpanPart{unknown: true})
+			}
+			i++
+			continue
+		}
+
+		parts = append(parts, expandedSpanPart{unknown: true})
+		i++
+	}
+	return parts
+}
+
+func evalBraceExpr(
+	firstExpr string,
+	trailingTokens []ShellToken,
+	assignedVars map[string]string,
+	homeDir string,
+	depth int,
+) []expandedSpanPart {
+	nameEnd := 0
+	if len(firstExpr) > 0 && isPOSIXVarStart(firstExpr[0]) {
+		nameEnd = 1
+		for nameEnd < len(firstExpr) && isPOSIXVarChar(firstExpr[nameEnd]) {
+			nameEnd++
+		}
+	}
+	if nameEnd == 0 {
+		return []expandedSpanPart{{unknown: true}}
+	}
+	varName := firstExpr[:nameEnd]
+	opRest := firstExpr[nameEnd:]
+
+	if opRest == "" && len(trailingTokens) == 0 {
+		if val, ok := lookupShellVar(varName, assignedVars, homeDir); ok {
+			return []expandedSpanPart{{literal: val}}
+		}
+		return []expandedSpanPart{{unknown: true}}
+	}
+
+	var alts []string
+	if val, ok := lookupShellVar(varName, assignedVars, homeDir); ok {
+		alts = append(alts, val)
+	}
+	if fallbackPrefix, ok := extractBraceParamOperand(opRest); ok {
+		if len(trailingTokens) == 0 {
+			alts = append(alts, fallbackPrefix)
+		} else {
+			subTokens := make([]ShellToken, 0, 1+len(trailingTokens))
+			if fallbackPrefix != "" {
+				subTokens = append(subTokens, ShellToken{Kind: TokWord, Value: fallbackPrefix})
+			}
+			subTokens = append(subTokens, trailingTokens...)
+			primaryFallback, _ := expandShellSpanDepth(subTokens, assignedVars, homeDir, depth+1)
+			alts = append(alts, primaryFallback)
+		}
+	}
+	if len(alts) > 0 {
+		return []expandedSpanPart{{unknown: true, altValues: alts}}
+	}
+	return []expandedSpanPart{{unknown: true}}
+}
+
+func (b *Broker) checkShellArgPath(sessionCtx SessionContext, raw string, blockMutation bool) error {
+	for _, cand := range extractShellPathCandidates(raw) {
+		if cand == "" || strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
+			continue
+		}
+		canon, logicalPaths, cerr := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, cand)
+		if cerr != nil {
+			// Only fail on explicit path-like strings or existing symlink loops.
+			if strings.ContainsRune(cand, '/') || strings.HasPrefix(cand, "~") || strings.Contains(cerr.Error(), "symlink loop") {
+				return cerr
+			}
+			continue
+		}
+		if denied, pat, merr := b.matchesAnyDenyGlobs(canon, logicalPaths); merr != nil {
+			return merr
+		} else if denied {
+			return fmt.Errorf("%w: shell arg %q matches deny glob %q", ErrPolicyDenied, cand, pat)
+		}
+		if protected, label := b.isDaemonProtectedDir(canon, blockMutation); protected {
+			return fmt.Errorf("%w: shell arg %q targets protected %s", ErrPolicyDenied, cand, label)
+		}
+		if blockMutation && isGitSensitivePath(canon) {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell arg %q targets protected git path", cand))
+		}
+	}
+	return nil
+}
+
+func extractShellPathCandidates(raw string) []string {
+	candidates := []string{raw}
+	if _, val, ok := strings.Cut(raw, "="); ok && val != "" {
+		candidates = append(candidates, val)
+		if strings.HasPrefix(val, "@") && len(val) > 1 {
+			candidates = append(candidates, val[1:])
+		}
+	}
+	if strings.HasPrefix(raw, "@") && len(raw) > 1 {
+		candidates = append(candidates, raw[1:])
+	} else if strings.HasPrefix(raw, "-") && !strings.HasPrefix(raw, "--") && len(raw) > 2 {
+		for k := 2; k < len(raw); k++ {
+			if raw[k] == '/' || raw[k] == '~' || raw[k] == '@' {
+				sub := raw[k:]
+				candidates = append(candidates, sub)
+				if raw[k] == '@' && len(sub) > 1 {
+					candidates = append(candidates, sub[1:])
+				}
+				break
+			}
+		}
+	}
+	return candidates
+}
+
+func (b *Broker) checkCommandSegment(
+	sessionCtx SessionContext,
+	seg []ShellToken,
+	blockMutation, strictReadOnly bool,
+	depth int,
+	assignedVars map[string]string,
+) error {
+	homeDir := b.resolveHomeDir()
 	idx := 0
+	var segEnvAssigns map[string]string
+	type pendingAssign struct {
+		name         string
+		val          string
+		hasSubscript bool
+	}
+	var leadingAssigns []pendingAssign
+
 	for idx < len(seg) {
 		end, _ := nextJoinedSpan(seg, idx)
-		if seg[idx].Kind != TokWord || !isEnvAssignment(seg[idx].Value) {
+		view := mergeStringMaps(assignedVars, segEnvAssigns)
+		name, val, cands, isAppend, hasSubscript, ok := extractSpanAssignment(seg[idx:end], view, homeDir)
+		if !ok {
 			break
 		}
+		if blockMutation && isDangerousEnvVar(name) {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("dangerous environment variable %q forbidden", name))
+		}
+		for _, cand := range cands {
+			if err := b.checkShellArgPath(sessionCtx, cand, blockMutation); err != nil {
+				return err
+			}
+		}
+		effectiveVal := val
+		if isAppend && !hasSubscript {
+			effectiveVal = view[name] + val
+			if err := b.checkShellArgPath(sessionCtx, effectiveVal, blockMutation); err != nil {
+				return err
+			}
+		}
+		if segEnvAssigns == nil {
+			segEnvAssigns = make(map[string]string)
+		}
+		if !hasSubscript {
+			segEnvAssigns[name] = effectiveVal
+		}
+		leadingAssigns = append(leadingAssigns, pendingAssign{
+			name:         name,
+			val:          effectiveVal,
+			hasSubscript: hasSubscript,
+		})
 		idx = end
 	}
 	if idx >= len(seg) {
+		for _, a := range leadingAssigns {
+			if !a.hasSubscript {
+				assignedVars[a.name] = a.val
+			}
+		}
 		return nil
 	}
 
+	activeVars := mergeStringMaps(assignedVars, segEnvAssigns)
+	if err := b.checkExpandedSegmentSpans(sessionCtx, seg[idx:], blockMutation, activeVars, homeDir); err != nil {
+		return err
+	}
+
+	wrapperEnv := make(map[string]string)
 	var mutReason string
 	var err error
-	idx, mutReason, err = peelShellWrappers(seg, idx, blockMutation)
+	idx, mutReason, err = peelShellWrappers(seg, idx, blockMutation, wrapperEnv)
 	if err != nil {
 		return err
 	}
 	if mutReason != "" {
 		return b.wrapMutationErr(sessionCtx, mutReason)
+	}
+	if len(wrapperEnv) > 0 {
+		for k, v := range wrapperEnv {
+			if err := b.checkShellArgPath(sessionCtx, v, blockMutation); err != nil {
+				return err
+			}
+			activeVars[k] = v
+		}
 	}
 	if idx >= len(seg) {
 		return nil
@@ -195,10 +821,19 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 		return fmt.Errorf("%w: shell expansion in command position forbidden", ErrPolicyDenied)
 	}
 	bin := filepath.Base(seg[idx].Value)
+	if len(wrapperEnv) > 0 {
+		if err := b.checkExpandedSegmentSpans(sessionCtx, seg[cmdEnd:], blockMutation, activeVars, homeDir); err != nil {
+			return err
+		}
+	}
 	sargs := collectShellArgs(seg[cmdEnd:])
 	args := make([]string, len(sargs))
 	for i, sa := range sargs {
 		args[i] = sa.value
+	}
+
+	if strictReadOnly && strictReadOnlyStateBuiltins[bin] {
+		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell state builtin %q forbidden in read-only mode", bin))
 	}
 
 	// Always-denied privilege escalation and host-destructive commands (including eval).
@@ -206,9 +841,23 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 		return fmt.Errorf("%w: command %q forbidden", ErrPolicyDenied, bin)
 	}
 
+	if shellEnvStateBuiltins[bin] {
+		if err := b.checkAndTrackEnvStateBuiltin(sessionCtx, bin, seg[cmdEnd:], blockMutation, assignedVars, homeDir); err != nil {
+			return err
+		}
+	} else if bin == "unset" {
+		trackUnsetVars(args, assignedVars)
+	} else if bin == ":" {
+		for _, a := range leadingAssigns {
+			if !a.hasSubscript {
+				assignedVars[a.name] = a.val
+			}
+		}
+	}
+
 	// Recursively inspect inline shells (sh -c "...", bash -ce "...", etc.).
 	if shellInterpreters[bin] {
-		if handled, rerr := b.checkInlineShellRecursion(sessionCtx, bin, sargs, blockMutation, strictReadOnly, depth); handled {
+		if handled, rerr := b.checkInlineShellRecursion(sessionCtx, bin, sargs, blockMutation, strictReadOnly, depth, activeVars); handled {
 			return rerr
 		}
 		if strictReadOnly {
@@ -237,7 +886,7 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 	return nil
 }
 
-func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string, sargs []shellArg, blockMutation, strictReadOnly bool, depth int) (bool, error) {
+func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string, sargs []shellArg, blockMutation, strictReadOnly bool, depth int, parentVars map[string]string) (bool, error) {
 	sawC := false
 	scriptIdx := -1
 	for i := 0; i < len(sargs); i++ {
@@ -273,7 +922,7 @@ func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string
 				if blockMutation && i+1 < len(sargs) {
 					return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("trailing positional arguments after %s --command script forbidden", bin))
 				}
-				return true, b.checkShellCommandDepth(sessionCtx, rest, depth+1)
+				return true, b.checkShellCommandDepth(sessionCtx, rest, depth+1, parentVars)
 			}
 			if i+1 >= len(sargs) {
 				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("missing command script after %s --command", bin))
@@ -284,7 +933,7 @@ func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string
 			if blockMutation && i+2 < len(sargs) {
 				return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("trailing positional arguments after %s --command script forbidden", bin))
 			}
-			return true, b.checkShellCommandDepth(sessionCtx, sargs[i+1].value, depth+1)
+			return true, b.checkShellCommandDepth(sessionCtx, sargs[i+1].value, depth+1, parentVars)
 		}
 		if !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+") {
 			if sawC {
@@ -328,7 +977,7 @@ func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string
 	if blockMutation && scriptIdx+1 < len(sargs) {
 		return true, b.wrapMutationErr(sessionCtx, fmt.Sprintf("trailing positional arguments after %s -c script forbidden", bin))
 	}
-	return true, b.checkShellCommandDepth(sessionCtx, sargs[scriptIdx].value, depth+1)
+	return true, b.checkShellCommandDepth(sessionCtx, sargs[scriptIdx].value, depth+1, parentVars)
 }
 
 func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, args []string) error {
@@ -1843,8 +2492,15 @@ func checkReadOnlyMacroSegment(seg []ShellToken) error {
 	idx := 0
 	for idx < len(seg) {
 		end, _ := nextJoinedSpan(seg, idx)
-		if seg[idx].Kind != TokWord || !isEnvAssignment(seg[idx].Value) {
+		if seg[idx].Kind != TokWord {
 			break
+		}
+		name, _, _, _, ok := parseShellAssignment(seg[idx].Value)
+		if !ok {
+			break
+		}
+		if isDangerousEnvVar(name) {
+			return fmt.Errorf("%w: %w: dangerous environment variable %q forbidden in read-only macro", ErrPolicyDenied, ErrMacroMutatingInReadOnlyMode, name)
 		}
 		idx = end
 	}
@@ -1853,7 +2509,7 @@ func checkReadOnlyMacroSegment(seg []ShellToken) error {
 	}
 	var mutReason string
 	var err error
-	idx, mutReason, err = peelShellWrappers(seg, idx, true)
+	idx, mutReason, err = peelShellWrappers(seg, idx, true, nil)
 	if err != nil {
 		return err
 	}

@@ -69,9 +69,10 @@ var wrapperOptionSpecs = map[string]wrapperSpec{
 }
 
 // peelShellWrappers advances idx past leading command wrappers (env, xargs, timeout, nice, etc.),
-// rejects any shell expansion in command/wrapper position, and reports mutating wrapper flags
-// (such as time -o/--output) when blockMutation is true.
-func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool) (int, string, error) {
+// rejects any shell expansion in command/wrapper position, records env wrapper assignments when
+// envAssigns is non-nil, and reports mutating/dangerous wrapper flags or env assignments
+// (such as time -o/--output, env -P/--altpath, or dangerous env vars) when blockMutation is true.
+func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool, envAssigns map[string]string) (int, string, error) {
 	for idx < len(seg) {
 		end, hasExp := nextJoinedSpan(seg, idx)
 		if hasExp {
@@ -83,6 +84,7 @@ func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool) (int, stri
 		}
 		spec := wrapperOptionSpecs[bin]
 		consumedPositional := false
+		optionsEnded := false
 		idx = end
 		for idx < len(seg) {
 			aend, ahasExp := nextJoinedSpan(seg, idx)
@@ -90,21 +92,24 @@ func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool) (int, stri
 				return idx, "", fmt.Errorf("%w: shell expansion in wrapper command position forbidden", ErrPolicyDenied)
 			}
 			cur := seg[idx].Value
-			if isEnvAssignment(cur) {
+			if !optionsEnded && cur == "--" {
 				idx = aend
-				continue
-			}
-			if cur == "--" {
-				idx = aend
+				if bin == "env" {
+					optionsEnded = true
+					continue
+				}
 				break
 			}
-			if bin == "env" && hasEnvSplitStringFlag(cur) {
-				return idx, "", fmt.Errorf("%w: env split-string flag %q forbidden", ErrPolicyDenied, cur)
-			}
-			if blockMutation && bin == "time" && hasTimeOutputFlag(cur) {
-				return idx, fmt.Sprintf("time output flag %q forbidden", cur), nil
-			}
-			if strings.HasPrefix(cur, "-") {
+			if !optionsEnded && strings.HasPrefix(cur, "-") {
+				if bin == "env" && hasEnvSplitStringFlag(cur) {
+					return idx, "", fmt.Errorf("%w: env split-string flag %q forbidden", ErrPolicyDenied, cur)
+				}
+				if blockMutation && bin == "env" && hasEnvAltPathFlag(cur) {
+					return idx, fmt.Sprintf("env altpath flag %q forbidden", cur), nil
+				}
+				if blockMutation && bin == "time" && hasTimeOutputFlag(cur) {
+					return idx, fmt.Sprintf("time output flag %q forbidden", cur), nil
+				}
 				idx = aend
 				consumesNext := false
 				matchedValFlag := false
@@ -131,7 +136,18 @@ func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool) (int, stri
 				}
 				continue
 			}
-			if !consumedPositional && matchesWrapperPositional(spec.positionalKind, cur) {
+			if bin == "env" && isEnvWrapperAssignment(cur) {
+				key, val, _ := strings.Cut(cur, "=")
+				if blockMutation && isDangerousEnvVar(key) {
+					return idx, fmt.Sprintf("dangerous environment variable %q forbidden", key), nil
+				}
+				if envAssigns != nil {
+					envAssigns[key] = val
+				}
+				idx = aend
+				continue
+			}
+			if !optionsEnded && !consumedPositional && matchesWrapperPositional(spec.positionalKind, cur) {
 				consumedPositional = true
 				idx = aend
 				continue
@@ -140,6 +156,10 @@ func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool) (int, stri
 		}
 	}
 	return idx, "", nil
+}
+
+func isEnvWrapperAssignment(cur string) bool {
+	return isEnvAssignment(cur) || strings.IndexByte(cur, '=') > 0
 }
 
 func hasTimeOutputFlag(cur string) bool {
@@ -176,6 +196,23 @@ func hasEnvSplitStringFlag(cur string) bool {
 	return false
 }
 
+func hasEnvAltPathFlag(cur string) bool {
+	if cur == "--altpath" || strings.HasPrefix(cur, "--altpath=") {
+		return true
+	}
+	if strings.HasPrefix(cur, "-") && !strings.HasPrefix(cur, "--") && len(cur) > 1 {
+		for i := 1; i < len(cur); i++ {
+			switch cur[i] {
+			case 'P':
+				return true
+			case 'u', 'C', 'S', 'a':
+				return false
+			}
+		}
+	}
+	return false
+}
+
 func parseShortWrapperFlag(cur, shortValFlags string) (matched, consumesNext bool) {
 	if shortValFlags == "" || !strings.HasPrefix(cur, "-") || strings.HasPrefix(cur, "--") || len(cur) < 2 {
 		return false, false
@@ -201,7 +238,9 @@ func parseLongWrapperFlag(cur string, longValFlags []string) (matched, consumesN
 }
 
 func isShellInspectedCmd(bin string) bool {
-	if alwaysBannedPrivBins[bin] || shellMutationBins[bin] || shellWrappers[bin] || shellInterpreters[bin] || strictReadOnlyBlockedBins[bin] {
+	if alwaysBannedPrivBins[bin] || shellMutationBins[bin] || shellWrappers[bin] ||
+		shellInterpreters[bin] || strictReadOnlyBlockedBins[bin] ||
+		shellEnvStateBuiltins[bin] || strictReadOnlyStateBuiltins[bin] {
 		return true
 	}
 	if strings.HasPrefix(bin, "mkfs") || strings.HasPrefix(bin, "python") {
