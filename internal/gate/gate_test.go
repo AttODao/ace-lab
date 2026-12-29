@@ -7296,10 +7296,10 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 		}
 	}
 
-	// 2. ExecutionRouter default/empty backend with NoWake: true falls back to Local on infra_error,
-	//    while explicit Backend: "offload" or NoWake: false do NOT fall back to Local.
+	// 2. ExecutionRouter default/empty/offload backends with NoWake: true fall back to Local
+	//    ONLY on HOST_OFFLINE_NO_WAKE; paused/draining or NoWake: false NEVER fall back to Local.
 	setMode("offline")
-	for i, backend := range []string{"default", ""} {
+	for i, backend := range []string{"default", "", "offload"} {
 		fbOut, fbErr := router.SubmitOrRun(ctx, ExecRequest{
 			JobID: fmt.Sprintf("nw-fb-%d", i), SessionID: "s-nw", Cmd: "printf ran-local", Backend: backend, NoWake: true,
 		})
@@ -7310,24 +7310,33 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 			t.Fatalf("router backend=%q NoWake wake = (%v, %v), want false", backend, wake, ok)
 		}
 	}
-	if localStarted.Load() != 2 || offloadStarted.Load() != 0 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
+	if localStarted.Load() != 3 || offloadStarted.Load() != 0 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
 		t.Fatalf("unexpected fallback counters: local=%d offload=%d polls=%d wol=%d",
 			localStarted.Load(), offloadStarted.Load(), statusPollCount.Load(), wolArmedCount.Load())
 	}
 
-	explicitOut, explicitErr := router.SubmitOrRun(ctx, ExecRequest{
-		JobID: "nw-explicit-offload", SessionID: "s-nw", Cmd: "printf should-not-run", Backend: "offload", NoWake: true,
-	})
-	if explicitErr != nil || explicitOut.Status != ExecStatusInfraError || explicitOut.InfraReason != "HOST_OFFLINE_NO_WAKE" || localStarted.Load() != 2 {
-		t.Fatalf("explicit offload NoWake = (%+v, %v) localStarted=%d, want infra_error without local fallback",
-			explicitOut, explicitErr, localStarted.Load())
+	for _, tc := range []struct{ mode, want string }{
+		{"paused", InfraReasonPausedByHuman},
+		{"draining_human", InfraReasonDrainingHuman},
+		{"draining_auto", InfraReasonDrainingAuto},
+	} {
+		setMode(tc.mode)
+		for _, backend := range []string{"default", "offload"} {
+			nfOut, nfErr := router.SubmitOrRun(ctx, ExecRequest{
+				JobID: "nw-nofb-" + tc.mode + "-" + backend, SessionID: "s-nw", Cmd: "printf should-not-run", Backend: backend, NoWake: true,
+			})
+			if nfErr != nil || nfOut.Status != ExecStatusInfraError || nfOut.InfraReason != tc.want || localStarted.Load() != 3 {
+				t.Fatalf("NoWake=true %s backend=%q = (%+v, %v) localStarted=%d, want infra_error/%s without local fallback",
+					tc.mode, backend, nfOut, nfErr, localStarted.Load(), tc.want)
+			}
+		}
 	}
 
 	setMode("paused")
 	noFallbackOut, noFallbackErr := router.SubmitOrRun(ctx, ExecRequest{
 		JobID: "wake-paused-no-fb", SessionID: "s-nw", Cmd: "printf should-not-run", Backend: "default", NoWake: false,
 	})
-	if noFallbackErr != nil || noFallbackOut.Status != ExecStatusInfraError || noFallbackOut.InfraReason != "PAUSED_BY_HUMAN" || localStarted.Load() != 2 {
+	if noFallbackErr != nil || noFallbackOut.Status != ExecStatusInfraError || noFallbackOut.InfraReason != InfraReasonPausedByHuman || localStarted.Load() != 3 {
 		t.Fatalf("NoWake=false paused = (%+v, %v) localStarted=%d, want infra_error without local fallback",
 			noFallbackOut, noFallbackErr, localStarted.Load())
 	}
@@ -7343,7 +7352,7 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 	if wake, ok := readWake(); !ok || wake {
 		t.Fatalf("router NoWake online wake = (%v, %v), want false", wake, ok)
 	}
-	if offloadStarted.Load() != 1 || localStarted.Load() != 2 || deleteCount.Load() != 1 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
+	if offloadStarted.Load() != 1 || localStarted.Load() != 3 || deleteCount.Load() != 1 || statusPollCount.Load() != 0 || wolArmedCount.Load() != 0 {
 		t.Fatalf("online NoWake counters: offload=%d local=%d del=%d polls=%d wol=%d",
 			offloadStarted.Load(), localStarted.Load(), deleteCount.Load(), statusPollCount.Load(), wolArmedCount.Load())
 	}
@@ -7382,6 +7391,176 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 	if wolArmedCount.Load() != 1 || statusPollCount.Load() != 2 || leasePostCount.Load() != postsBeforeWoL+2 || offloadStarted.Load() != 2 || deleteCount.Load() != 2 {
 		t.Fatalf("NoWake=false WoL counters: wolArmed=%d polls=%d postsDelta=%d offload=%d del=%d",
 			wolArmedCount.Load(), statusPollCount.Load(), leasePostCount.Load()-postsBeforeWoL, offloadStarted.Load(), deleteCount.Load())
+	}
+}
+
+type stubOutcomeBackend struct {
+	calls atomic.Int32
+	out   ExecOutcome
+	err   error
+}
+
+func (s *stubOutcomeBackend) SubmitOrRun(_ context.Context, req ExecRequest) (ExecOutcome, error) {
+	s.calls.Add(1)
+	out := s.out
+	if out.JobID == "" {
+		out.JobID = req.JobID
+	}
+	return out, s.err
+}
+
+func (s *stubOutcomeBackend) StopSession(_ context.Context, _ string) error {
+	return nil
+}
+
+func TestExecutionRouterNoWakeFallbackScope(t *testing.T) {
+	ctx := context.Background()
+	backends := []string{"default", "", "offload"}
+
+	// 1. NoWake: true falls back immediately to local ONLY on ExecStatusInfraError + InfraReasonHostOfflineNoWake
+	//    across "default", "", and "offload" backends.
+	for _, backend := range backends {
+		t.Run("fallback_host_offline_no_wake_"+backend, func(t *testing.T) {
+			offload := &stubOutcomeBackend{
+				out: ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonHostOfflineNoWake},
+			}
+			local := &stubOutcomeBackend{
+				out: ExecOutcome{Status: ExecStatusPassed, Output: "local-ok"},
+			}
+			router := &ExecutionRouter{Local: local, Offload: offload}
+
+			out, err := router.SubmitOrRun(ctx, ExecRequest{
+				JobID:   "job-fb-" + backend,
+				Backend: backend,
+				Cmd:     "true",
+				NoWake:  true,
+			})
+			if err != nil || out.Status != ExecStatusPassed || out.Output != "local-ok" {
+				t.Fatalf("backend=%q NoWake=true HOST_OFFLINE_NO_WAKE = (%+v, %v), want local passed", backend, out, err)
+			}
+			if offloadCalls, localCalls := offload.calls.Load(), local.calls.Load(); offloadCalls != 1 || localCalls != 1 {
+				t.Fatalf("backend=%q call counts = (offload=%d, local=%d), want (1, 1)", backend, offloadCalls, localCalls)
+			}
+		})
+	}
+
+	// 2. NoWake: true MUST NOT fall back to local on human-paused, draining, generic broker errors,
+	//    non-nil returned errors, or non-infra failures.
+	errBrokerTransport := errors.New("broker transport error")
+	noFallbackCases := []struct {
+		name string
+		out  ExecOutcome
+		err  error
+	}{
+		{
+			name: "paused_by_human",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonPausedByHuman},
+		},
+		{
+			name: "draining_human",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonDrainingHuman},
+		},
+		{
+			name: "draining_auto",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonDrainingAuto},
+		},
+		{
+			name: "draining_reboot",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonDrainingReboot},
+		},
+		{
+			name: "generic_broker_http_500",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: "broker HTTP 500: internal error"},
+		},
+		{
+			name: "offload_exit_75",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: "offload exit 75"},
+		},
+		{
+			name: "returned_error_with_nowake_reason",
+			out:  ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonHostOfflineNoWake},
+			err:  errBrokerTransport,
+		},
+		{
+			name: "non_infra_failed_status",
+			out:  ExecOutcome{Status: ExecStatusFailed, ExitCode: 1, InfraReason: InfraReasonHostOfflineNoWake},
+		},
+	}
+
+	for _, tc := range noFallbackCases {
+		for _, backend := range backends {
+			t.Run("no_fallback_"+tc.name+"_"+backend, func(t *testing.T) {
+				offload := &stubOutcomeBackend{out: tc.out, err: tc.err}
+				local := &stubOutcomeBackend{
+					out: ExecOutcome{Status: ExecStatusPassed, Output: "unexpected-local"},
+				}
+				router := &ExecutionRouter{Local: local, Offload: offload}
+
+				out, err := router.SubmitOrRun(ctx, ExecRequest{
+					JobID:   "job-nofb-" + tc.name + "-" + backend,
+					Backend: backend,
+					Cmd:     "true",
+					NoWake:  true,
+				})
+				if localCalls := local.calls.Load(); localCalls != 0 {
+					t.Fatalf("backend=%q case=%s unexpectedly fell back to local (localCalls=%d, want 0)", backend, tc.name, localCalls)
+				}
+				if offloadCalls := offload.calls.Load(); offloadCalls != 1 {
+					t.Fatalf("backend=%q case=%s offloadCalls=%d, want 1", backend, tc.name, offloadCalls)
+				}
+				if !errors.Is(err, tc.err) || out.Status != tc.out.Status || out.InfraReason != tc.out.InfraReason {
+					t.Fatalf("backend=%q case=%s = (%+v, %v), want status=%q reason=%q err=%v",
+						backend, tc.name, out, err, tc.out.Status, tc.out.InfraReason, tc.err)
+				}
+			})
+		}
+	}
+
+	// 3. NoWake: false NEVER falls back to local even on InfraReasonHostOfflineNoWake.
+	for _, backend := range backends {
+		t.Run("wake_enabled_no_fallback_"+backend, func(t *testing.T) {
+			offload := &stubOutcomeBackend{
+				out: ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonHostOfflineNoWake},
+			}
+			local := &stubOutcomeBackend{
+				out: ExecOutcome{Status: ExecStatusPassed, Output: "unexpected-local"},
+			}
+			router := &ExecutionRouter{Local: local, Offload: offload}
+
+			out, err := router.SubmitOrRun(ctx, ExecRequest{
+				JobID:   "job-wake-" + backend,
+				Backend: backend,
+				Cmd:     "true",
+				NoWake:  false,
+			})
+			if localCalls := local.calls.Load(); localCalls != 0 {
+				t.Fatalf("backend=%q NoWake=false unexpectedly fell back to local (localCalls=%d, want 0)", backend, localCalls)
+			}
+			if err != nil || out.Status != ExecStatusInfraError || out.InfraReason != InfraReasonHostOfflineNoWake {
+				t.Fatalf("backend=%q NoWake=false = (%+v, %v), want infra_error/%s", backend, out, err, InfraReasonHostOfflineNoWake)
+			}
+		})
+	}
+
+	// 4. Local == nil with NoWake: true preserves the offload HOST_OFFLINE_NO_WAKE outcome cleanly.
+	for _, backend := range backends {
+		t.Run("nil_local_preserves_outcome_"+backend, func(t *testing.T) {
+			offload := &stubOutcomeBackend{
+				out: ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonHostOfflineNoWake},
+			}
+			router := &ExecutionRouter{Offload: offload}
+
+			out, err := router.SubmitOrRun(ctx, ExecRequest{
+				JobID:   "job-nillocal-" + backend,
+				Backend: backend,
+				Cmd:     "true",
+				NoWake:  true,
+			})
+			if err != nil || out.Status != ExecStatusInfraError || out.InfraReason != InfraReasonHostOfflineNoWake || offload.calls.Load() != 1 {
+				t.Fatalf("backend=%q Local=nil = (%+v, %v, offloadCalls=%d), want infra_error/%s",
+					backend, out, err, offload.calls.Load(), InfraReasonHostOfflineNoWake)
+			}
+		})
 	}
 }
 

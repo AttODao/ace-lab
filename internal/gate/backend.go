@@ -46,6 +46,15 @@ const (
 	ExecStatusCanceled        ExecStatus = "canceled"
 )
 
+// Well-known ExecOutcome.InfraReason values returned by offload lease brokers.
+const (
+	InfraReasonHostOfflineNoWake = "HOST_OFFLINE_NO_WAKE"
+	InfraReasonPausedByHuman     = "PAUSED_BY_HUMAN"
+	InfraReasonDrainingHuman     = "DRAINING_HUMAN"
+	InfraReasonDrainingAuto      = "DRAINING_AUTO"
+	InfraReasonDrainingReboot    = "DRAINING_REBOOT"
+)
+
 // ExecRequest describes a command submitted to LocalExecutor, HttpOffloadBroker, or custom backends.
 type ExecRequest struct {
 	JobID        string
@@ -151,7 +160,11 @@ func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (Exe
 		if offload == nil {
 			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "offload backend not configured"}, nil
 		}
-		return offload.SubmitOrRun(ctx, req)
+		out, err := offload.SubmitOrRun(ctx, req)
+		if req.NoWake && local != nil && err == nil && out.Status == ExecStatusInfraError && out.InfraReason == InfraReasonHostOfflineNoWake {
+			return local.SubmitOrRun(ctx, req)
+		}
+		return out, err
 	case "local":
 		if local == nil {
 			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "local backend not configured"}, nil
@@ -160,7 +173,7 @@ func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (Exe
 	case "", "default":
 		if offload != nil {
 			out, err := offload.SubmitOrRun(ctx, req)
-			if req.NoWake && local != nil && err == nil && out.Status == ExecStatusInfraError {
+			if req.NoWake && local != nil && err == nil && out.Status == ExecStatusInfraError && out.InfraReason == InfraReasonHostOfflineNoWake {
 				return local.SubmitOrRun(ctx, req)
 			}
 			return out, err
