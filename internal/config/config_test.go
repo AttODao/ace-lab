@@ -1482,6 +1482,7 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
 		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
 		got.AutoAdjudicate != want.AutoAdjudicate ||
+		got.FullAutoConsolidate != want.FullAutoConsolidate ||
 		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
 		got.ReviewSwarmEnabled != want.ReviewSwarmEnabled ||
 		got.PruneIdleEpochs != want.PruneIdleEpochs {
@@ -4036,6 +4037,121 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 		cloned.PruneIdleEpochs = 100
 		if orig.AutoAdjudicate || orig.AutoMacroSynthesis || orig.PruneIdleEpochs != 40 {
 			t.Fatalf("mutating clone affected original learning fields: %+v", orig)
+		}
+	})
+}
+
+func TestFullAutoConsolidateConfigAndUserSettings(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	t.Run("defaults are false", func(t *testing.T) {
+		if got := DefaultLearningConfig().FullAutoConsolidate; got {
+			t.Fatalf("DefaultLearningConfig().FullAutoConsolidate = %v, want false", got)
+		}
+		if got := DefaultUserSettings().FullAutoConsolidate; got {
+			t.Fatalf("DefaultUserSettings().FullAutoConsolidate = %v, want false", got)
+		}
+	})
+
+	t.Run("toml full_auto_consolidate sets and defaults", func(t *testing.T) {
+		enabledPath := writeTempFile(t, dir, "fac-enabled.toml", "[learning]\nfull_auto_consolidate = true\n")
+		cfg, err := LoadDaemonConfig(enabledPath)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig(full_auto_consolidate = true): %v", err)
+		}
+		if !cfg.Learning.FullAutoConsolidate {
+			t.Fatal("cfg.Learning.FullAutoConsolidate = false, want true")
+		}
+		if !cfg.Learning.AutoAdjudicate {
+			t.Fatal("cfg.Learning.AutoAdjudicate = false, want true (sibling learning default must be preserved)")
+		}
+
+		omittedPath := writeTempFile(t, dir, "fac-omitted.toml", "[learning]\nprune_idle_epochs = 30\n")
+		cfgOmitted, err := LoadDaemonConfig(omittedPath)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig(omitted full_auto_consolidate): %v", err)
+		}
+		if cfgOmitted.Learning.FullAutoConsolidate {
+			t.Fatal("cfg.Learning.FullAutoConsolidate = true, want false when key omitted")
+		}
+		if cfgOmitted.Learning.PruneIdleEpochs != 30 {
+			t.Fatalf("cfg.Learning.PruneIdleEpochs = %d, want 30", cfgOmitted.Learning.PruneIdleEpochs)
+		}
+
+		explicitFalsePath := writeTempFile(t, dir, "fac-false.toml", "[learning]\nfull_auto_consolidate = false\n")
+		cfgFalse, err := LoadDaemonConfig(explicitFalsePath)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig(full_auto_consolidate = false): %v", err)
+		}
+		if cfgFalse.Learning.FullAutoConsolidate {
+			t.Fatal("cfg.Learning.FullAutoConsolidate = true, want false when explicitly false")
+		}
+	})
+
+	t.Run("NormalizeUserSettings preserves full_auto_consolidate", func(t *testing.T) {
+		in := DefaultUserSettings()
+		in.FullAutoConsolidate = true
+		got := NormalizeUserSettings(in)
+		if !got.FullAutoConsolidate {
+			t.Fatal("NormalizeUserSettings reset FullAutoConsolidate = true to false")
+		}
+		want := DefaultUserSettings()
+		want.FullAutoConsolidate = true
+		assertUserSettingsEqual(t, got, want)
+
+		off := DefaultUserSettings()
+		off.FullAutoConsolidate = false
+		assertUserSettingsEqual(t, NormalizeUserSettings(off), DefaultUserSettings())
+	})
+
+	t.Run("CloneUserSettings preserves full_auto_consolidate independently", func(t *testing.T) {
+		orig := DefaultUserSettings()
+		orig.FullAutoConsolidate = true
+		cloned := CloneUserSettings(orig)
+		assertUserSettingsEqual(t, cloned, orig)
+		if !cloned.FullAutoConsolidate {
+			t.Fatal("CloneUserSettings dropped FullAutoConsolidate = true")
+		}
+		cloned.FullAutoConsolidate = false
+		if !orig.FullAutoConsolidate {
+			t.Fatal("mutating clone affected original FullAutoConsolidate")
+		}
+	})
+
+	t.Run("equality distinguishes full_auto_consolidate and json round-trips", func(t *testing.T) {
+		off := DefaultUserSettings()
+		on := DefaultUserSettings()
+		on.FullAutoConsolidate = true
+		if off.FullAutoConsolidate == on.FullAutoConsolidate {
+			t.Fatal("FullAutoConsolidate did not differ between constructed settings")
+		}
+		offJSON, err := json.Marshal(off)
+		if err != nil {
+			t.Fatalf("json.Marshal(off): %v", err)
+		}
+		onJSON, err := json.Marshal(on)
+		if err != nil {
+			t.Fatalf("json.Marshal(on): %v", err)
+		}
+		if string(offJSON) == string(onJSON) {
+			t.Fatal("UserSettings differing only in FullAutoConsolidate serialized identically")
+		}
+		if !strings.Contains(string(onJSON), `"full_auto_consolidate":true`) {
+			t.Fatalf("onJSON missing full_auto_consolidate tag: %s", onJSON)
+		}
+
+		roundTrip := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{"full_auto_consolidate":true}`), &roundTrip); err != nil {
+			t.Fatalf("json.Unmarshal full_auto_consolidate: %v", err)
+		}
+		assertUserSettingsEqual(t, roundTrip, on)
+
+		legacy := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{"theme":"tokyo-night"}`), &legacy); err != nil {
+			t.Fatalf("json.Unmarshal legacy blob: %v", err)
+		}
+		if legacy.FullAutoConsolidate {
+			t.Fatal("legacy JSON without full_auto_consolidate yielded true, want false")
 		}
 	})
 }
