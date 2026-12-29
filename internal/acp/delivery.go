@@ -202,7 +202,20 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	drv := ms.driver
 	acpSID := ms.acpSessionID
 	cfg := ms.cfg
+	var toRelease []*subprocPermit
 	m.clearReviewerPinLocked(ms)
+	if p := m.clearTurnEndPinLocked(ms); p != nil {
+		toRelease = append(toRelease, p)
+	}
+	if p := m.clearAdoptedPinLocked(ms); p != nil {
+		toRelease = append(toRelease, p)
+	}
+	if ms.spawnedPermit != nil && (drv == nil || ms.spawnedPermitDrv == drv) {
+		toRelease = append(toRelease, ms.spawnedPermit)
+		ms.spawnedPermit = nil
+		ms.spawnedPermitDrv = nil
+		ms.spawnedAttached = false
+	}
 	ms.driver = nil
 	ms.acpSessionID = ""
 	ms.mu.Unlock()
@@ -212,6 +225,7 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 		refs, anyRunning := m.syncDriverRefsLocked(drv)
 		shouldClose = refs == 0 && !anyRunning
 	}
+	capVal := m.subprocessCapLocked()
 	m.mu.Unlock()
 
 	ms.steerMu.Lock()
@@ -229,6 +243,9 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 			cancelErr = serr
 		}
 		m.publishWorkersUpdated()
+	}
+	for _, p := range toRelease {
+		p.releaseWithCap(capVal)
 	}
 	var waitErr error
 	if doneCh != nil {
@@ -358,6 +375,13 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 		}(d)
 	}
 	wg.Wait()
+	m.mu.Lock()
+	permitsToRelease := m.collectDetachedPermitsLocked()
+	capVal := m.subprocessCapLocked()
+	m.mu.Unlock()
+	for _, p := range permitsToRelease {
+		p.releaseWithCap(capVal)
+	}
 	if !markShutdown && len(drivers) > 0 {
 		m.publishWorkersUpdated()
 	}

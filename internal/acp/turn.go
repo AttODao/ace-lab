@@ -208,13 +208,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.dirtyEditedPaths = make(map[string]struct{})
 	ms.stopNudgeFiredTurn = 0
 	m.clearReviewerPinLocked(ms)
-	var clearedTurnEndPermit *subprocPermit
-	if ms.turnEndPinned {
-		ms.turnEndPinned = false
-		ms.turnEndPinDrv = nil
-		clearedTurnEndPermit = ms.turnEndPermit
-		ms.turnEndPermit = nil
-	}
+	clearedTurnEndPermit := m.clearTurnEndPinLocked(ms)
 	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
 	ms.pendingDeltas = nil
 	var drainedTouched []string
@@ -265,7 +259,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.turnCancel = nil
 		ms.turnDone = nil
 		ms.activeTurn = nil
+		hasHeldPinPermit := ms.turnEndPermit != nil || ms.adoptedPinPermit != nil
 		ms.mu.Unlock()
+		if hasHeldPinPermit {
+			m.preemptIdlePinnedForWaiters()
+		}
 		close(doneCh)
 	}()
 	defer func() {
@@ -475,6 +473,23 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
 			if nonQuotaRetries == 0 && isRetryableTurnErr(derr) {
+				if isSubproc && activePermit == nil && borrowedAdopted {
+					ms.mu.Lock()
+					staleDrv := ms.driver
+					ms.mu.Unlock()
+					if staleDrv != nil {
+						m.closePoisonedDriver(turnCtx, ms, staleDrv)
+					}
+					reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
+					if aerr != nil {
+						if turnCtx.Err() != nil {
+							return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+						}
+						return TurnResult{SessionID: req.SessionID}, aerr
+					}
+					activePermit = reacq
+					borrowedAdopted = false
+				}
 				nonQuotaRetries++
 				retries++
 				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
@@ -634,6 +649,17 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 
 			lastErr = perr
 			if nonQuotaRetries == 0 && isRetryableTurnErr(perr) {
+				if isSubproc && activePermit == nil && borrowedAdopted {
+					reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
+					if aerr != nil {
+						if turnCtx.Err() != nil {
+							return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+						}
+						return TurnResult{SessionID: req.SessionID}, aerr
+					}
+					activePermit = reacq
+					borrowedAdopted = false
+				}
 				nonQuotaRetries++
 				retries++
 				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
@@ -1060,22 +1086,24 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 				})
 			}
 			m.clearReviewerPinLocked(other)
-			if other.turnEndPinned && other.turnEndPinDrv == drv {
-				other.turnEndPinned = false
-				other.turnEndPinDrv = nil
-				if other.turnEndPermit != nil {
-					toRelease = append(toRelease, other.turnEndPermit)
-					other.turnEndPermit = nil
-				}
-			}
-			if other.spawnedPermit != nil && other.spawnedPermitDrv == drv {
-				toRelease = append(toRelease, other.spawnedPermit)
-				other.spawnedPermit = nil
-				other.spawnedPermitDrv = nil
-				other.spawnedAttached = false
-			}
 			other.driver = nil
 			other.acpSessionID = ""
+		}
+		if other.turnEndPinDrv == drv && (other.turnEndPinned || other.turnEndPermit != nil) {
+			if p := m.clearTurnEndPinLocked(other); p != nil {
+				toRelease = append(toRelease, p)
+			}
+		}
+		if other.adoptedPinDrv == drv && (other.adoptedPinCount > 0 || other.adoptedPinPermit != nil) {
+			if p := m.clearAdoptedPinLocked(other); p != nil {
+				toRelease = append(toRelease, p)
+			}
+		}
+		if other.spawnedPermit != nil && other.spawnedPermitDrv == drv {
+			toRelease = append(toRelease, other.spawnedPermit)
+			other.spawnedPermit = nil
+			other.spawnedPermitDrv = nil
+			other.spawnedAttached = false
 		}
 		other.mu.Unlock()
 	}
