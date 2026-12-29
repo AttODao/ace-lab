@@ -131,8 +131,8 @@ timeout_s = 240
 max_cost_usd = 2.50
 
 [swarm_presets.review.anchor]
-id = "anchor-neon"
-title = "Review Anchor (Neon)"
+id = "anchor"
+title = "Review Anchor"
 role = "reviewer"
 engine = "agy-acp"
 model = "gemini-4-neon"
@@ -192,8 +192,8 @@ timeout_s = 240
 max_cost_usd = 3.00
 
 [swarm_presets.final_review.anchor]
-id = "anchor-carbon"
-title = "Final Review Anchor (Carbon)"
+id = "anchor"
+title = "Final Review Anchor"
 role = "reviewer"
 engine = "agy-acp"
 model = "gemini-4-carbon"
