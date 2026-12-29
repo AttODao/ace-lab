@@ -34,6 +34,33 @@ import (
 	"github.com/AttODao/ace-lab/internal/web"
 )
 
+// loadDaemonBundleWithPluginOverrides performs Phase B of the two-phase daemon bootstrap: it
+// loads the full configuration bundle while honoring the persisted plugin_enabled overrides
+// from user settings. If that load fails (for example a plugin toggled on that no longer
+// resolves), the failure is reported and the daemon falls back to the default plugin
+// resolution instead of crash-looping. The returned string is empty unless the fail-open
+// fallback was taken, in which case it carries the original error for surfacing in the UI.
+func loadDaemonBundleWithPluginOverrides(bf *bundleFlags, pluginEnabled map[string]bool, stderr io.Writer) (config.Bundle, string, error) {
+	if len(pluginEnabled) == 0 {
+		bundle, err := bf.load()
+		return bundle, "", err
+	}
+	overridden, err := config.LoadConfigBundleWithPluginOverrides(bf.configDir, bf.baseModelsDirs, bf.pluginDirs, pluginEnabled)
+	if err == nil {
+		return *overridden, "", nil
+	}
+	// Fail open: a plugin that cannot load must never crash-loop ace-labd.
+	if _, werr := fmt.Fprintf(stderr, "daemon: plugin override load failed, falling back to default plugin load: %v\n", err); werr != nil {
+		return config.Bundle{}, "", werr
+	}
+	log.Printf("daemon: plugin override load failed, retrying without persisted plugin overrides: %v", err)
+	bundle, ferr := config.LoadConfigBundleWithPlugins(bf.configDir, bf.baseModelsDirs, bf.pluginDirs)
+	if ferr != nil {
+		return config.Bundle{}, "", ferr
+	}
+	return bundle, err.Error(), nil
+}
+
 func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	var bf bundleFlags
@@ -47,17 +74,80 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	bundle, err := bf.load()
+	// --- Phase A: raw config.toml + CLI flag overrides + leader lock + core DB ---
+	// Phase A deliberately skips drop-in plugin resolution so that a broken plugin can
+	// never prevent ace-labd from acquiring leader.lock or opening core.db. The persisted
+	// user settings (including plugin_enabled) are read from that DB and used in Phase B.
+	phaseA, err := config.LoadDaemonConfig(filepath.Join(bf.configDir, "config.toml"))
 	if err != nil {
 		return err
 	}
-	applyDaemonDirOverrides(&bundle.Daemon, *dataDirOverride, *runtimeDirOverride, *listenOverride, *compatOverride)
-	if flagWasSet(fs, "auth-token-file") {
-		if strings.TrimSpace(*authTokenFileOverride) == "" {
-			return errors.New("daemon: --auth-token-file must not be empty")
-		}
-		bundle.Daemon.AuthTokenFile = strings.TrimSpace(*authTokenFileOverride)
+	authTokenFileSet := flagWasSet(fs, "auth-token-file")
+	if authTokenFileSet && strings.TrimSpace(*authTokenFileOverride) == "" {
+		return errors.New("daemon: --auth-token-file must not be empty")
 	}
+	// applyCLIOverrides re-applies every CLI flag override onto a DaemonConfig. Phase B
+	// re-reads config.toml from disk, so it must run again on the returned bundle for both
+	// the normal path and the fail-open fallback path.
+	applyCLIOverrides := func(dcfg *config.DaemonConfig) {
+		applyDaemonDirOverrides(dcfg, *dataDirOverride, *runtimeDirOverride, *listenOverride, *compatOverride)
+		if authTokenFileSet {
+			dcfg.AuthTokenFile = strings.TrimSpace(*authTokenFileOverride)
+		}
+	}
+	applyCLIOverrides(&phaseA)
+
+	// Acquire single-leader exclusive flock on <runtime_dir>/leader.lock.
+	leader, err := acp.AcquireLeaderLock(phaseA.RuntimeDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := leader.Release(); rerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "release leader.lock: %v\n", rerr); werr != nil {
+				return
+			}
+		}
+	}()
+
+	blobStore, err := blobs.NewStore(filepath.Join(phaseA.DataDir, "blobs"))
+	if err != nil {
+		return err
+	}
+	var dbOpts []db.Option
+	if phaseA.ArchiveDBPath != "" {
+		dbOpts = append(dbOpts, db.WithArchiveDBPath(phaseA.ArchiveDBPath))
+	}
+	ctx := context.Background()
+	dbPath := coreDBPath(phaseA.DataDir)
+	store, err := db.Open(ctx, dbPath, blobStore, dbOpts...)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "close db: %v\n", cerr); werr != nil {
+				return
+			}
+		}
+	}()
+
+	userSettings, _, uerr := store.LoadUserSettings(ctx)
+	if uerr != nil {
+		// Fail open: persisted settings are an optimization, never a boot precondition.
+		if _, werr := fmt.Fprintf(stderr, "daemon: load persisted user settings: %v\n", uerr); werr != nil {
+			return werr
+		}
+	}
+
+	// --- Phase B: full bundle honoring persisted plugin overrides (fail-open) ---
+	bundle, pluginBootFallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, userSettings.PluginEnabled, stderr)
+	if err != nil {
+		return err
+	}
+	// Re-apply ALL CLI overrides after Phase B on both the normal and fallback path.
+	applyCLIOverrides(&bundle.Daemon)
+
 	var authToken string
 	if strings.TrimSpace(bundle.Daemon.AuthTokenFile) != "" {
 		tok, terr := loadAuthTokenFile(bundle.Daemon.AuthTokenFile)
@@ -70,41 +160,6 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := lintKnowledgeDirs(&bundle.Daemon, "", false, stderr); err != nil {
 		return err
 	}
-
-	// Acquire single-leader exclusive flock on <runtime_dir>/leader.lock.
-	leader, err := acp.AcquireLeaderLock(bundle.Daemon.RuntimeDir)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if rerr := leader.Release(); rerr != nil {
-			if _, werr := fmt.Fprintf(stderr, "release leader.lock: %v\n", rerr); werr != nil {
-				return
-			}
-		}
-	}()
-
-	blobStore, err := blobs.NewStore(filepath.Join(bundle.Daemon.DataDir, "blobs"))
-	if err != nil {
-		return err
-	}
-	var dbOpts []db.Option
-	if bundle.Daemon.ArchiveDBPath != "" {
-		dbOpts = append(dbOpts, db.WithArchiveDBPath(bundle.Daemon.ArchiveDBPath))
-	}
-	ctx := context.Background()
-	dbPath := coreDBPath(bundle.Daemon.DataDir)
-	store, err := db.Open(ctx, dbPath, blobStore, dbOpts...)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if cerr := store.Close(); cerr != nil {
-			if _, werr := fmt.Fprintf(stderr, "close db: %v\n", cerr); werr != nil {
-				return
-			}
-		}
-	}()
 
 	bus := notify.NewEventBus(server.DefaultStreamBufferSize)
 	sinks, err := buildNotificationSinks(bundle.Daemon.Notifications)
@@ -190,25 +245,28 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 
 	srv, err := server.New(server.Options{
-		Bundle:         bundle,
-		ConfigDir:      bf.configDir,
-		ACEBinary:      aceBin,
-		Store:          store,
-		Blobs:          blobStore,
-		Policy:         stack.broker,
-		Bus:            bus,
-		Outbox:         outbox,
-		Quota:          stack.quotaGuard,
-		MCP:            stack.mcpSrv,
-		ACP:            stack.acpMgr,
-		Backend:        stack.execRouter,
-		GateRunner:     gateRunner,
-		Checkpoints:    cpMgr,
-		Flow:           flowEngine,
-		Swarm:          swarmEngine,
-		StaticFS:       web.StaticFS(),
-		AuthToken:      authToken,
-		AllowedOrigins: bundle.Daemon.AllowedOrigins,
+		Bundle:                  bundle,
+		ConfigDir:               bf.configDir,
+		BaseModelsDirs:          bf.baseModelsDirs,
+		ExtraPluginDirs:         bf.pluginDirs,
+		PluginBootFallbackError: pluginBootFallbackErr,
+		ACEBinary:               aceBin,
+		Store:                   store,
+		Blobs:                   blobStore,
+		Policy:                  stack.broker,
+		Bus:                     bus,
+		Outbox:                  outbox,
+		Quota:                   stack.quotaGuard,
+		MCP:                     stack.mcpSrv,
+		ACP:                     stack.acpMgr,
+		Backend:                 stack.execRouter,
+		GateRunner:              gateRunner,
+		Checkpoints:             cpMgr,
+		Flow:                    flowEngine,
+		Swarm:                   swarmEngine,
+		StaticFS:                web.StaticFS(),
+		AuthToken:               authToken,
+		AllowedOrigins:          bundle.Daemon.AllowedOrigins,
 		OnError: func(e error) {
 			if _, werr := fmt.Fprintf(stderr, "server error: %v\n", e); werr != nil {
 				return
@@ -232,10 +290,13 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
+	ledgerLintOpts := knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)
+	ledgerLintOpts.OwnerProfileFile = strings.TrimSpace(bundle.Daemon.OwnerProfileFile)
 	if synced, serr := gate.SyncDiskKnowledgeToLedger(ctx, gate.ConsolidationDeps{
-		Store:        store,
-		KnowledgeDir: bundle.Daemon.KnowledgeDir,
-		ConfigDir:    stack.configDir,
+		Store:         store,
+		KnowledgeDir:  bundle.Daemon.KnowledgeDir,
+		ConfigDir:     stack.configDir,
+		LinterOptions: ledgerLintOpts,
 	}); serr != nil {
 		reportDaemonSweepError(stderr, "startup disk knowledge ledger sync: %v", serr)
 	} else if synced > 0 {
