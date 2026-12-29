@@ -23,6 +23,7 @@ var ScriptLoadOrder = []string{
 	"js/view_flow_ops.js",
 	"js/view_swarm.js",
 	"js/modals.js",
+	"js/view_settings.js",
 	"app.js",
 }
 
