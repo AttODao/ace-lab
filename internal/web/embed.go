@@ -21,6 +21,7 @@ var ScriptLoadOrder = []string{
 	"js/view_chat.js",
 	"js/cards_evidence_handoff.js",
 	"js/view_flow_ops.js",
+	"js/view_swarm.js",
 	"js/modals.js",
 	"app.js",
 }
