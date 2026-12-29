@@ -2104,6 +2104,108 @@ func TestEvidenceDataBoundaryPromptsAndACPAnonymousSelector(t *testing.T) {
 	}
 }
 
+// writeMockSelectorSlotACP writes a mock ACP engine that advertises a models state and a
+// thought_level config option, records every request it receives to capturePath, and replies
+// to session/prompt with replyText. It lets a test assert the exact engine, model, effort,
+// and StaticPrefix that reached the wire for one anonymous selector session.
+func writeMockSelectorSlotACP(t *testing.T, dir, name, replyText, capturePath string) string {
+	t.Helper()
+	escapedReply, err := json.Marshal(replyText)
+	if err != nil {
+		t.Fatalf("marshal mock selector slot reply: %v", err)
+	}
+	shReply := "'" + strings.ReplaceAll(string(escapedReply), "'", `'\''`) + "'"
+	script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s\n' "$line" | sed -n 's/^{"jsonrpc":"2\.0","id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mock-slot-sid","models":{"currentModelId":"model-unset","availableModels":[{"modelId":"model-rev","name":"Model Rev"},{"modelId":"model-slot","name":"Model Slot"}]},"configOptions":[{"id":"thought_level","category":"thought_level","name":"Thought Level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"XHigh"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","text":%%s}}\n' "$id" %s
+      ;;
+  esac
+done
+`, capturePath, capturePath, capturePath, capturePath, shReply)
+	binPath := filepath.Join(dir, name)
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock selector slot acp %s: %v", name, err)
+	}
+	return binPath
+}
+
+// selectorSlotWire holds the wire-level observations captured by writeMockSelectorSlotACP.
+type selectorSlotWire struct {
+	staticPrefixes []string
+	setModels      []string
+	efforts        []string
+	prompts        int
+}
+
+// readSelectorSlotWire decodes the captured requests of one mock selector slot engine.
+func readSelectorSlotWire(t *testing.T, capturePath string) selectorSlotWire {
+	t.Helper()
+	raw, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read selector slot capture %s: %v", capturePath, err)
+	}
+	var out selectorSlotWire
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(ln) == "" {
+			continue
+		}
+		var msg acp.WireMessage
+		if uerr := json.Unmarshal([]byte(ln), &msg); uerr != nil {
+			t.Fatalf("unmarshal selector slot wire line %q: %v", ln, uerr)
+		}
+		switch msg.Method {
+		case "session/new":
+			var p struct {
+				Meta map[string]struct {
+					SystemPrompt struct {
+						Append string `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"_meta"`
+			}
+			if uerr := json.Unmarshal(msg.Params, &p); uerr != nil {
+				t.Fatalf("unmarshal selector session/new params: %v", uerr)
+			}
+			out.staticPrefixes = append(out.staticPrefixes, p.Meta["antigravity"].SystemPrompt.Append)
+		case "session/set_model":
+			var p acp.SessionSetModelParams
+			if uerr := json.Unmarshal(msg.Params, &p); uerr != nil {
+				t.Fatalf("unmarshal selector set_model params: %v", uerr)
+			}
+			out.setModels = append(out.setModels, p.ModelID)
+		case "session/set_config_option":
+			var p acp.SessionSetConfigOptionParams
+			if uerr := json.Unmarshal(msg.Params, &p); uerr != nil {
+				t.Fatalf("unmarshal selector set_config_option params: %v", uerr)
+			}
+			if p.ConfigID == "thought_level" {
+				out.efforts = append(out.efforts, p.Value)
+			}
+		case "session/prompt":
+			out.prompts++
+		}
+	}
+	return out
+}
+
 func TestPrepareCleanSessionMCPAndReviewerMCPAuth(t *testing.T) {
 	clock := config.NewFakeClock(time.Date(2026, 6, 5, 10, 0, 0, 0, time.UTC))
 	base, store, bs, _, _ := setupGateEnv(t, clock)
