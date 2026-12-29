@@ -9,7 +9,7 @@
 
   const VALID_SETTINGS_SECTIONS = new Set(['models', 'appearance', 'behavior', 'system']);
   const VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'macros', 'rules']);
-  const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
+  const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'swarm', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
   const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
   const SETTINGS_ENUM_FIELDS = new Set([
     'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display'
@@ -70,14 +70,16 @@
     } catch (err) {
       rawHash = '';
     }
-    const m = /^#(sessions|chat|flow|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
+    const m = /^#(sessions|chat|flow|swarm(?:\/([A-Za-z0-9._-]+))?|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
     if (!m) {
-      return { view: 'chat', section: null, subtab: null, profileId: null, explicit: false };
+      return { view: 'chat', section: null, subtab: null, profileId: null, swarmId: null, explicit: false };
     }
     const head = m[1];
     let view = head;
     if (head === 'ops') {
       view = (AceLab.views && AceLab.views.tasks) ? 'tasks' : 'ops';
+    } else if (head.startsWith('swarm')) {
+      view = 'swarm';
     } else if (head.startsWith('knowledge')) {
       view = 'knowledge';
     } else if (head.startsWith('profiles')) {
@@ -85,13 +87,14 @@
     } else if (head.startsWith('settings')) {
       view = 'settings';
     }
-    const subtab = m[2] || null;
-    const profileId = m[3] || null;
-    const section = m[4] || null;
+    const swarmId = m[2] || null;
+    const subtab = m[3] || null;
+    const profileId = m[4] || null;
+    const section = m[5] || null;
     if (view === 'sessions' && !isPhoneViewport()) {
       view = 'chat';
     }
-    return { view, section, subtab, profileId, explicit: true };
+    return { view, section, subtab, profileId, swarmId, explicit: true };
   }
 
   function syncViewHash(v, optsOrSection) {
@@ -103,12 +106,14 @@
       let section = null;
       let subtab = null;
       let profileId = null;
+      let swarmId = null;
       if (typeof optsOrSection === 'string') {
         section = optsOrSection;
       } else if (optsOrSection && typeof optsOrSection === 'object') {
         section = optsOrSection.section || null;
         subtab = optsOrSection.subtab || null;
         profileId = optsOrSection.profileId || null;
+        swarmId = optsOrSection.swarmId || null;
       }
       let nextHash = `#${view}`;
       if (view === 'settings' && section && VALID_SETTINGS_SECTIONS.has(section)) {
@@ -119,6 +124,11 @@
         const trimmedId = profileId.trim();
         if (/^[A-Za-z0-9._-]+$/.test(trimmedId)) {
           nextHash = `#profiles/${trimmedId}`;
+        }
+      } else if (view === 'swarm' && typeof swarmId === 'string' && swarmId.trim() !== '') {
+        const trimmedId = swarmId.trim();
+        if (/^[A-Za-z0-9._-]+$/.test(trimmedId)) {
+          nextHash = `#swarm/${trimmedId}`;
         }
       }
       window.history.replaceState(null, '', nextHash);
@@ -180,6 +190,10 @@
     if (v === 'profiles' && validProfileId) {
       state.selectedProfileId = validProfileId;
     }
+    const validSwarmId = typeof options.swarmId === 'string' && options.swarmId.trim() !== '' ? options.swarmId.trim() : null;
+    if (v === 'swarm' && validSwarmId) {
+      state.currentSwarmId = validSwarmId;
+    }
     state.view = v;
     document.querySelectorAll('.view').forEach((node) => {
       node.classList.toggle('active', node.id === `view-${v}`);
@@ -189,13 +203,14 @@
     });
     const moreBtn = el('bnav-more-btn');
     if (moreBtn) {
-      moreBtn.classList.toggle('active', v === 'knowledge' || v === 'profiles' || v === 'settings');
+      moreBtn.classList.toggle('active', v === 'swarm' || v === 'knowledge' || v === 'profiles' || v === 'settings');
     }
     if (!options.skipHash) {
       syncViewHash(v, {
         section: v === 'settings' ? (options.section || null) : null,
         subtab: v === 'knowledge' ? (validSubtab || state.knowledgeSubtab || null) : null,
-        profileId: v === 'profiles' ? (validProfileId || state.selectedProfileId || null) : null
+        profileId: v === 'profiles' ? (validProfileId || state.selectedProfileId || null) : null,
+        swarmId: v === 'swarm' ? (validSwarmId || state.currentSwarmId || null) : null
       });
     }
     if (v !== 'flow' && typeof AceLab.updateNowButtonState === 'function') {
@@ -208,6 +223,14 @@
       }
       if (typeof spec.onActivate === 'function') {
         spec.onActivate();
+      }
+    }
+    if (v === 'swarm') {
+      if ((!spec || typeof spec.render !== 'function') && typeof AceLab.renderSwarmView === 'function') {
+        AceLab.renderSwarmView();
+      }
+      if ((!spec || typeof spec.onActivate !== 'function') && typeof AceLab.loadSwarms === 'function') {
+        Promise.resolve(AceLab.loadSwarms()).catch((err) => showToast((err && err.message) || String(err), true));
       }
     }
     if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
@@ -348,6 +371,17 @@
           const nid = state.selectedNodeId || '';
           if (rid && nid && typeof AceLab.actions['flow-node-op'] === 'function') {
             AceLab.actions['flow-node-op']({ dataset: { op: 'steer', runId: rid, nodeId: nid } }, evt);
+          }
+          return;
+        }
+      }
+
+      if (evt.target && evt.target.id === 'swarm-steer-in') {
+        if (evt.isComposing || evt.keyCode === 229) return;
+        if (evt.key === 'Enter') {
+          if (typeof evt.preventDefault === 'function') evt.preventDefault();
+          if (typeof AceLab.actions['swarm-steer-submit'] === 'function') {
+            AceLab.actions['swarm-steer-submit'](evt.target, evt);
           }
           return;
         }
@@ -1126,7 +1160,116 @@
     }
   });
 
+  if (typeof AceLab.registerView === 'function' && !(AceLab.views && AceLab.views.swarm)) {
+    AceLab.registerView('swarm', {
+      el: el('view-swarm'),
+      render: () => {
+        if (typeof AceLab.renderSwarmView === 'function') {
+          AceLab.renderSwarmView();
+        }
+      },
+      onActivate: () => {
+        if (typeof AceLab.loadSwarms === 'function') {
+          Promise.resolve(AceLab.loadSwarms()).catch((err) => showToast((err && err.message) || String(err), true));
+        }
+      }
+    });
+  }
+
+  const defaultSwarmActions = {
+    'open-swarm-view': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || ds.id || '').trim();
+      if (typeof AceLab.openSwarmView === 'function') {
+        AceLab.openSwarmView(runId, target, evt);
+        return;
+      }
+      switchView('swarm', runId ? { swarmId: runId } : undefined);
+    },
+    'select-swarm-run': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || ds.id || '').trim();
+      if (!runId) return;
+      if (typeof AceLab.selectSwarmRun === 'function') {
+        Promise.resolve(AceLab.selectSwarmRun(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+        return;
+      }
+      state.currentSwarmId = runId;
+      if (state.view === 'swarm') {
+        syncViewHash('swarm', { swarmId: runId });
+      }
+      if (typeof AceLab.renderSwarmView === 'function') {
+        AceLab.renderSwarmView();
+      }
+      if (typeof AceLab.loadSwarmDetail === 'function') {
+        Promise.resolve(AceLab.loadSwarmDetail(runId)).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'swarm-cancel': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || ds.id || state.currentSwarmId || '').trim();
+      if (!runId) return;
+      const fn = typeof AceLab.cancelSwarmRun === 'function'
+        ? AceLab.cancelSwarmRun
+        : (typeof AceLab.cancelSwarm === 'function' ? AceLab.cancelSwarm : null);
+      if (fn) {
+        Promise.resolve(fn(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'swarm-cancel-member': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || state.currentSwarmId || '').trim();
+      const memberId = String(ds.memberId || ds.mid || '').trim();
+      if (!runId || !memberId) return;
+      if (typeof AceLab.cancelSwarmMember === 'function') {
+        Promise.resolve(AceLab.cancelSwarmMember(runId, memberId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'swarm-steer-submit': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || state.currentSwarmId || '').trim();
+      const memberId = String(ds.memberId || ds.mid || '').trim();
+      const fn = typeof AceLab.submitSwarmSteer === 'function'
+        ? AceLab.submitSwarmSteer
+        : (typeof AceLab.steerSwarm === 'function' ? AceLab.steerSwarm : null);
+      if (fn) {
+        Promise.resolve(fn(runId, memberId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'swarm-delete': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || ds.id || state.currentSwarmId || '').trim();
+      if (!runId) return;
+      const fn = typeof AceLab.deleteSwarmRun === 'function'
+        ? AceLab.deleteSwarmRun
+        : (typeof AceLab.deleteSwarm === 'function' ? AceLab.deleteSwarm : null);
+      if (fn) {
+        Promise.resolve(fn(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'swarm-refresh': (target, evt) => {
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.swarmId || ds.runId || state.currentSwarmId || '').trim();
+      const fn = typeof AceLab.refreshSwarms === 'function'
+        ? AceLab.refreshSwarms
+        : (typeof AceLab.loadSwarms === 'function' ? AceLab.loadSwarms : null);
+      if (fn) {
+        Promise.resolve(fn(runId, target, evt)).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    }
+  };
+  const missingSwarmActions = {};
+  for (const key of Object.keys(defaultSwarmActions)) {
+    if (!AceLab.actions || typeof AceLab.actions[key] !== 'function') {
+      missingSwarmActions[key] = defaultSwarmActions[key];
+    }
+  }
+  AceLab.registerActions(missingSwarmActions);
+
   async function init() {
+    if (AceLab.views && AceLab.views.swarm && !AceLab.views.swarm.el) {
+      AceLab.views.swarm.el = el('view-swarm');
+    }
     if (typeof AceLab.loadUIPrefsFromStorage === 'function') {
       AceLab.loadUIPrefsFromStorage();
     }
@@ -1139,6 +1282,9 @@
     }
     if (bootTarget.profileId) {
       state.selectedProfileId = bootTarget.profileId;
+    }
+    if (bootTarget.swarmId) {
+      state.currentSwarmId = bootTarget.swarmId;
     }
     if (typeof AceLab.loadSessionInputsFromStorage === 'function') {
       AceLab.loadSessionInputsFromStorage();
@@ -1168,7 +1314,8 @@
       switchView(bootTarget.view, {
         section: bootTarget.section,
         subtab: bootTarget.subtab,
-        profileId: bootTarget.profileId
+        profileId: bootTarget.profileId,
+        swarmId: bootTarget.swarmId
       });
     }
     AceLab.loadOps().catch(() => {});

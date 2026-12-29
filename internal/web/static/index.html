@@ -34,6 +34,10 @@
         <span data-ico="flow" data-size="18"></span>
         <span class="rail-dot purple" id="rail-flow-dot" hidden></span>
       </button>
+      <button type="button" class="rail-btn" data-view="swarm" aria-label="Swarm" title="Swarm" data-i18n-aria="nav.swarm" data-i18n-title="nav.swarm">
+        <span data-ico="target" data-size="18"></span>
+        <span class="rail-dot aqua" id="rail-swarm-dot" hidden></span>
+      </button>
       <div class="rail-sep" aria-hidden="true"></div>
       <button type="button" class="rail-btn" data-view="tasks" aria-label="Scheduled Tasks" title="Scheduled Tasks" data-i18n-aria="nav.scheduled_tasks" data-i18n-title="nav.scheduled_tasks">
         <span data-ico="clock" data-size="18"></span>
@@ -140,6 +144,7 @@
               <div id="timeline-host" class="timeline-host"></div>
               <div id="live-turn-node" class="live-turn-host" hidden></div>
               <div class="inline-flow-card" id="inline-flow-card" hidden></div>
+              <div class="inline-swarm-card" id="inline-swarm-card" hidden></div>
               <div class="evidence-card" id="ev-card" hidden></div>
               <div class="handoff-card" id="handoff-card" hidden></div>
               <div class="waiting-banner tabular" id="waiting-banner" hidden></div>
@@ -252,6 +257,13 @@
         </div>
       </section>
 
+      <!-- VIEW 2B: MULTI-AGENT SWARM -->
+      <section class="view" id="view-swarm" aria-label="Swarm" data-i18n-aria="nav.swarm">
+        <div class="page-scroll">
+          <div class="page-inner page-wide" id="swarm-host"></div>
+        </div>
+      </section>
+
       <!-- VIEW 3: SCHEDULED TASKS & INCIDENTS -->
       <section class="view" id="view-tasks" aria-label="Scheduled Tasks" data-i18n-aria="nav.scheduled_tasks">
         <div class="page-scroll">
@@ -326,6 +338,7 @@
 <script src="/js/view_chat.js"></script>
 <script src="/js/cards_evidence_handoff.js"></script>
 <script src="/js/view_flow_ops.js"></script>
+<script src="/js/view_swarm.js"></script>
 <script src="/js/modals.js"></script>
 <script src="/app.js"></script>
 </body>

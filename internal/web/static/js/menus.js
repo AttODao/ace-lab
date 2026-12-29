@@ -377,12 +377,118 @@
     return false;
   }
 
+  function isSwarmRunActive(run) {
+    if (!run || typeof run !== 'object') return false;
+    const st = String(run.status || '').toLowerCase();
+    return st === 'queued' || st === 'running' || st === 'adjudicating' || st === 'synthesizing';
+  }
+
+  function activeSwarmCount() {
+    const ws = state.workersSummary || null;
+    const summaryCount = (ws && typeof ws.active_swarms === 'number' && Number.isFinite(ws.active_swarms) && ws.active_swarms > 0)
+      ? Math.trunc(ws.active_swarms)
+      : 0;
+    const runs = Array.isArray(state.swarms)
+      ? state.swarms
+      : (Array.isArray(state.activeSwarms) ? state.activeSwarms : []);
+    let listCount = 0;
+    for (let i = 0; i < runs.length; i++) {
+      if (isSwarmRunActive(runs[i])) listCount++;
+    }
+    return Math.max(summaryCount, listCount);
+  }
+
+  function formatQuotaUsd(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return '$0.00';
+    return `$${n.toFixed(2)}`;
+  }
+
+  function formatBucketSpend(b) {
+    const parts = [];
+    const dailyLim = Number(b.daily_limit_usd || 0);
+    const dailyUsed = Number(b.daily_used_usd || 0);
+    const rollLim = Number(b.rolling_24h_limit_usd || 0);
+    const rollUsed = Number(b.rolling_24h_used_usd || 0);
+    const monthLim = Number(b.monthly_limit_usd || 0);
+    const monthUsed = Number(b.monthly_used_usd || 0);
+
+    if (dailyLim > 0) {
+      parts.push(`${formatQuotaUsd(dailyUsed)}/${formatQuotaUsd(dailyLim)}/d`);
+    } else if (rollLim > 0) {
+      parts.push(`${formatQuotaUsd(rollUsed)}/${formatQuotaUsd(rollLim)}/24h`);
+    } else if (monthLim > 0) {
+      parts.push(`${formatQuotaUsd(monthUsed)}/${formatQuotaUsd(monthLim)}/mo`);
+    } else if (dailyUsed > 0) {
+      parts.push(`${formatQuotaUsd(dailyUsed)}/d`);
+    } else if (rollUsed > 0) {
+      parts.push(`${formatQuotaUsd(rollUsed)}/24h`);
+    } else if (monthUsed > 0) {
+      parts.push(`${formatQuotaUsd(monthUsed)}/mo`);
+    } else if (typeof b.remaining_ratio === 'number' && Number.isFinite(b.remaining_ratio)) {
+      parts.push(`${Math.round(Math.max(0, Math.min(1, b.remaining_ratio)) * 100)}%`);
+    } else {
+      parts.push(String(b.mode || 'tracked'));
+    }
+
+    if (dailyLim > 0 && monthLim > 0) {
+      parts.push(`${formatQuotaUsd(monthUsed)}/${formatQuotaUsd(monthLim)}/mo`);
+    }
+    return parts.join(' · ');
+  }
+
+  function buildQuotaBucketsHTML() {
+    if (!Array.isArray(state.quotaBuckets) || state.quotaBuckets.length === 0) return '';
+    const rows = state.quotaBuckets.map((b) => {
+      if (!b || typeof b !== 'object') return '';
+      const name = String(b.bucket || b.name || 'default');
+      const blocked = b.allowed === false;
+      const warn = Boolean(b.quota_warning);
+      const dotCls = blocked ? 'red' : (warn ? 'yellow' : 'green');
+      const spend = formatBucketSpend(b);
+      const rawCache = Number(b.cache_hit_ratio_24h);
+      const cachePct = Number.isFinite(rawCache) ? Math.round(Math.max(0, Math.min(1, rawCache)) * 100) : 0;
+      const cacheLabel = tr('workers.quota_cache', '24h cache {pct}%', { pct: cachePct });
+      const fbParts = [];
+      if (b.fallback_engine) fbParts.push(String(b.fallback_engine));
+      if (b.fallback_model) fbParts.push(String(b.fallback_model));
+      const fbTarget = fbParts.join('/');
+      const fbEffort = b.fallback_effort ? ` (${String(b.fallback_effort)})` : '';
+      let badgeHTML = '';
+      if (blocked || warn) {
+        if (fbTarget) {
+          badgeHTML = `<span class="menu-badge-warn">${esc(tr('workers.quota_fallback', 'fallback → {target}', { target: fbTarget + fbEffort }))}</span>`;
+        } else if (blocked) {
+          badgeHTML = `<span class="menu-badge-warn">${esc(tr('workers.quota_limit', 'limit reached'))}</span>`;
+        } else {
+          badgeHTML = `<span class="menu-badge-warn">${esc(tr('workers.quota_warn', 'quota warn'))}</span>`;
+        }
+      }
+      const titleAttr = b.reason ? ` title="${esc(b.reason)}"` : '';
+      return `<div class="list-row popover-worker-row popover-quota-row"${titleAttr}>
+        <div class="row-main">
+          <div class="row-title"><i class="sdot ${dotCls}"></i><span>${esc(name)}</span></div>
+          <div class="row-sub tabular">${esc(spend)} · ${esc(cacheLabel)}</div>
+        </div>
+        ${badgeHTML}
+      </div>`;
+    }).filter(Boolean).join('');
+    if (!rows) return '';
+    return `<div class="menu-sep"></div>
+      <div class="menu-section-label">${esc(tr('workers.quota_buckets', 'QUOTA BUCKETS'))}</div>
+      <div class="popover-quota-list">${rows}</div>`;
+  }
+
   function buildWorkersPopoverHTML() {
     const ws = state.workersSummary || { warm: 0, max_warm: 0, running: 0 };
     const worstQ = lowestQuota();
     const qPct = worstQ ? Math.round(Math.max(0, Math.min(1, worstQ.remaining_ratio)) * 100) : 100;
     const qFillCls = worstQ && worstQ.remaining_ratio <= 0.05 ? 'low' : (worstQ && worstQ.remaining_ratio <= 0.30 ? 'warn' : '');
     const running = state.sessionsBuckets.active_now || [];
+    const activeSwarms = activeSwarmCount();
+    const swarmStatHTML = activeSwarms > 0
+      ? `<span>${esc(tr('workers.swarms', 'Swarms'))}: <strong>${activeSwarms}</strong></span>`
+      : '';
     const rows = running.length
       ? running.map((s) => {
         const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
@@ -397,7 +503,7 @@
       </div>`;
       }).join('')
       : `<div class="sb-empty">0 active workers running.</div>`;
-    const activeCount = Math.max(running.length, ws.warm || 0);
+    const activeCount = Math.max(running.length, ws.warm || 0) + activeSwarms;
     let stopAllLabel = tr('workers.stop_all', 'Stop All ({count})', { count: activeCount });
     if (activeCount === 0) {
       state.stopAllToken = null;
@@ -410,13 +516,16 @@
     const stopAllBtn = activeCount > 0
       ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all"${stopAllDisabled}>${esc(stopAllLabel)}</button></div>`
       : '';
+    const quotaBucketsHTML = buildQuotaBucketsHTML();
     return `<div class="popover-card-pad">
       <div class="popover-stat-bar tabular">
         <span>Warm <strong>${ws.warm || 0}/${ws.max_warm || 0}</strong></span>
         <span>Quota ${qPct}% <span class="quota-mini"><span class="quota-fill ${qFillCls}" style="width:${qPct}%"></span><span class="quota-5pct"></span></span></span>
         <span>Leases: ${(state.offloadLeases || []).length}</span>
+        ${swarmStatHTML}
       </div>
       ${rows}
+      ${quotaBucketsHTML}
       ${stopAllBtn}
     </div>`;
   }
@@ -613,9 +722,15 @@
       if (p && p.status === 'pending') pendingCount++;
     }
 
+    const activeSwarms = activeSwarmCount();
+    const isSwarm = state.view === 'swarm';
     const isKnowledge = state.view === 'knowledge';
     const isProfiles = state.view === 'profiles';
     const isSettings = state.view === 'settings';
+
+    const swarmRight = isSwarm
+      ? `<span class="menu-badge-ok">${ico('check', 13)}</span>`
+      : (activeSwarms > 0 ? `<span class="menu-item-meta tabular">${activeSwarms}</span>` : '');
 
     const knowledgeRight = isKnowledge
       ? `<span class="menu-badge-ok">${ico('check', 13)}</span>`
@@ -623,6 +738,10 @@
 
     const html = `
       <div class="menu-section-label">${esc(tr('nav.more_menu', 'More navigation'))}</div>
+      <button type="button" class="menu-item" data-action="more-nav-select" data-view="swarm"${isSwarm ? ' aria-current="page"' : ''}>
+        <span class="menu-item-left">${ico('target', 16)}<span>${esc(tr('nav.swarm', 'Swarm'))}</span></span>
+        ${swarmRight}
+      </button>
       <button type="button" class="menu-item" data-action="more-nav-select" data-view="knowledge"${isKnowledge ? ' aria-current="page"' : ''}>
         <span class="menu-item-left">${ico('book', 16)}<span>${esc(tr('nav.knowledge', 'Knowledge'))}</span></span>
         ${knowledgeRight}
