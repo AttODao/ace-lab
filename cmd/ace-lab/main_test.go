@@ -6347,3 +6347,293 @@ func TestDaemonFlowAgentRunnerSessionConfigDepthAndVisibility(t *testing.T) {
 		t.Fatalf("invoke_subagent decision = %+v, want deny", dec)
 	}
 }
+
+// makeFeatureSlotReviewBundle builds the minimal bundle used by the
+// resolveAdjudicatorQuotaTargetWithSettings regression cases: RoleReviewer is the static
+// baseline, and the Routing.Models entry makes the FeatureSlotReview override resolvable.
+func makeFeatureSlotReviewBundle(adjEngine, adjModel string) config.Bundle {
+	return config.Bundle{
+		Daemon: config.DaemonConfig{
+			Learning: config.LearningConfig{
+				AdjudicatorEngine: adjEngine,
+				AdjudicatorModel:  adjModel,
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-rev": {},
+				"eng-ov":  {},
+				"eng-adj": {},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"prof-rev": {ProfileID: "prof-rev", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+			"prof-ov":  {ProfileID: "prof-ov", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleReviewer: {Engine: "eng-rev", Model: "model-rev", BehaviorProfile: "prof-rev"},
+			},
+			Models: []config.ModelCatalogEntry{
+				{Engine: "eng-ov", Model: "model-ov", BehaviorProfile: "prof-ov", DefaultEffort: "high"},
+			},
+		},
+	}
+}
+
+func TestResolveAdjudicatorQuotaTargetWithSettings(t *testing.T) {
+	overrideSettings := config.DefaultUserSettings()
+	overrideSettings.FeatureModels = map[string]config.FeatureModelOverride{
+		config.FeatureSlotReview: {
+			Engine:          "eng-ov",
+			Model:           "model-ov",
+			BehaviorProfile: "prof-ov",
+		},
+	}
+	untouchedSettings := config.DefaultUserSettings()
+
+	// Precondition: the FeatureSlotReview override must actually resolve, otherwise every
+	// assertion below would silently degrade into a baseline comparison.
+	preconditionBundle := makeFeatureSlotReviewBundle("", "")
+	eff, _, overridden, staleReason, ok := config.ResolveFeatureBinding(&preconditionBundle, overrideSettings, config.FeatureSlotReview)
+	if !ok || !overridden || staleReason != "" {
+		t.Fatalf("FeatureSlotReview override precondition = (ok=%v, overridden=%v, staleReason=%q), want (true, true, \"\")", ok, overridden, staleReason)
+	}
+	if eff.Engine != "eng-ov" || eff.Model != "model-ov" {
+		t.Fatalf("FeatureSlotReview effective binding = (%q, %q), want (eng-ov, model-ov)", eff.Engine, eff.Model)
+	}
+
+	cases := []struct {
+		name      string
+		adjEngine string
+		adjModel  string
+		settings  config.UserSettings
+		wantEng   string
+		wantModel string
+	}{
+		{
+			name:      "empty_adjudicator_uses_feature_slot_review_override",
+			adjEngine: "", adjModel: "",
+			settings: overrideSettings,
+			wantEng:  "eng-ov", wantModel: "model-ov",
+		},
+		{
+			name:      "empty_adjudicator_uses_role_reviewer_baseline_when_untouched",
+			adjEngine: "", adjModel: "",
+			settings: untouchedSettings,
+			wantEng:  "eng-rev", wantModel: "model-rev",
+		},
+		{
+			name:      "explicit_adjudicator_wins_over_feature_slot_review_override",
+			adjEngine: "eng-adj", adjModel: "model-adj",
+			settings: overrideSettings,
+			wantEng:  "eng-adj", wantModel: "model-adj",
+		},
+		{
+			name:      "model_only_fills_engine_from_feature_slot_review_override",
+			adjEngine: "", adjModel: "model-adj-only",
+			settings: overrideSettings,
+			wantEng:  "eng-ov", wantModel: "model-adj-only",
+		},
+		{
+			name:      "model_only_fills_engine_from_role_reviewer_baseline_when_untouched",
+			adjEngine: "", adjModel: "model-adj-only",
+			settings: untouchedSettings,
+			wantEng:  "eng-rev", wantModel: "model-adj-only",
+		},
+		{
+			name:      "engine_only_fills_model_from_feature_slot_review_override",
+			adjEngine: "eng-adj", adjModel: "",
+			settings: overrideSettings,
+			wantEng:  "eng-adj", wantModel: "model-ov",
+		},
+		{
+			name:      "engine_only_fills_model_from_role_reviewer_baseline_when_untouched",
+			adjEngine: "eng-adj", adjModel: "",
+			settings: untouchedSettings,
+			wantEng:  "eng-adj", wantModel: "model-rev",
+		},
+	}
+	for _, tc := range cases {
+		bundle := makeFeatureSlotReviewBundle(tc.adjEngine, tc.adjModel)
+		gotEng, gotMod := resolveAdjudicatorQuotaTargetWithSettings(&bundle, tc.settings)
+		if gotEng != tc.wantEng || gotMod != tc.wantModel {
+			t.Fatalf("resolveAdjudicatorQuotaTargetWithSettings(%s) = (%q, %q), want (%q, %q)", tc.name, gotEng, gotMod, tc.wantEng, tc.wantModel)
+		}
+	}
+}
+
+// readCapturedSessionNewStaticPrefix extracts the frozen StaticPrefix append delivered in the
+// single captured ACP session/new _meta.<namespace>.systemPrompt.append payload.
+func readCapturedSessionNewStaticPrefix(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read capture %s: %v", path, err)
+	}
+	var prefix string
+	sessionNewCount := 0
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if ln == "" {
+			continue
+		}
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				Meta map[string]struct {
+					SystemPrompt struct {
+						Append string `json:"append"`
+					} `json:"systemPrompt"`
+				} `json:"_meta"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(ln), &msg); err != nil {
+			t.Fatalf("unmarshal captured RPC line %q: %v", ln, err)
+		}
+		if msg.Method != "session/new" {
+			continue
+		}
+		sessionNewCount++
+		ns, ok := msg.Params.Meta["antigravity"]
+		if !ok {
+			t.Fatalf("captured session/new missing antigravity _meta namespace: %s", ln)
+		}
+		prefix = ns.SystemPrompt.Append
+	}
+	if sessionNewCount != 1 {
+		t.Fatalf("captured session/new count = %d, want 1", sessionNewCount)
+	}
+	return strings.TrimSpace(prefix)
+}
+
+func TestDaemonFlowSelectorFeatureSlotReviewOverride(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	revCapPath := filepath.Join(tmp, "rev-cap.jsonl")
+	ovCapPath := filepath.Join(tmp, "ov-cap.jsonl")
+	revMockBin := writeMockAdjudicatorACP(t, tmp, "mock-rev.sh", `{"chosen":"A","why":"mock selection"}`, revCapPath)
+	ovMockBin := writeMockAdjudicatorACP(t, tmp, "mock-ov.sh", `{"chosen":"A","why":"mock selection"}`, ovCapPath)
+
+	profRev := config.ModelBehaviorProfile{ProfileID: "prof-rev", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}}
+	profRev.PromptOverlay.StaticPrefixAddendum = "Baseline reviewer addendum."
+	profOv := config.ModelBehaviorProfile{ProfileID: "prof-ov", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}}
+	profOv.PromptOverlay.StaticPrefixAddendum = "Override reviewer addendum."
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      filepath.Join(tmp, "data"),
+			RuntimeDir:   filepath.Join(tmp, "run"),
+			KnowledgeDir: filepath.Join(tmp, "knowledge"),
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-rev": {Command: revMockBin, UnlimitedQuota: true},
+				"eng-ov":  {Command: ovMockBin, UnlimitedQuota: true},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"prof-rev": profRev,
+			"prof-ov":  profOv,
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleReviewer: {
+					Engine:          "eng-rev",
+					Model:           "model-rev",
+					BehaviorProfile: "prof-rev",
+					DefaultEffort:   "low",
+				},
+			},
+			Models: []config.ModelCatalogEntry{
+				{
+					Engine:          "eng-ov",
+					Model:           "model-ov",
+					BehaviorProfile: "prof-ov",
+					DefaultEffort:   "low",
+					Efforts:         []string{"low", "medium", "high", "xhigh"},
+				},
+			},
+		},
+	}
+
+	settings := config.DefaultUserSettings()
+	settings.FeatureModels = map[string]config.FeatureModelOverride{
+		config.FeatureSlotReview: {
+			Engine:          "eng-ov",
+			Model:           "model-ov",
+			BehaviorProfile: "prof-ov",
+			Effort:          "xhigh",
+		},
+	}
+	eff, _, overridden, staleReason, ok := config.ResolveFeatureBinding(&bundle, settings, config.FeatureSlotReview)
+	if !ok || !overridden || staleReason != "" {
+		t.Fatalf("FeatureSlotReview override precondition = (ok=%v, overridden=%v, staleReason=%q), want (true, true, \"\")", ok, overridden, staleReason)
+	}
+	if eff.Engine != "eng-ov" || eff.Model != "model-ov" || eff.DefaultEffort != "xhigh" {
+		t.Fatalf("FeatureSlotReview effective binding = (%q, %q, %q), want (eng-ov, model-ov, xhigh)", eff.Engine, eff.Model, eff.DefaultEffort)
+	}
+
+	mgr := acp.NewWorkerManager()
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	sel := &daemonFlowSelector{
+		bundle:    bundle,
+		mgr:       mgr,
+		configDir: filepath.Join(tmp, "config"),
+		aceBin:    "ace-lab",
+	}
+	sel.SetSettingsProvider(func() config.UserSettings { return settings })
+
+	res, err := sel.Select(ctx, gate.SelectionRequest{
+		TaskKey: "flow-selector-feature-slot-review",
+		Prompt:  "pick the strongest candidate",
+		Candidates: []gate.SelectionCandidate{
+			{ID: "cand-a", DiffSummary: "1 file changed", GateSummary: "all green"},
+			{ID: "cand-b", DiffSummary: "2 files changed", GateSummary: "all green"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("daemonFlowSelector.Select: %v", err)
+	}
+	if res.ZeroToken {
+		t.Fatalf("daemonFlowSelector.Select ZeroToken = true, want false for 2 candidates")
+	}
+	if res.ChosenLabel != "A" {
+		t.Fatalf("daemonFlowSelector.Select ChosenLabel = %q, want A", res.ChosenLabel)
+	}
+	if res.ChosenID != res.LabelMap["A"] {
+		t.Fatalf("daemonFlowSelector.Select ChosenID = %q, want label A mapping %q", res.ChosenID, res.LabelMap["A"])
+	}
+	if res.Why != "mock selection" {
+		t.Fatalf("daemonFlowSelector.Select Why = %q, want %q", res.Why, "mock selection")
+	}
+	var gotLabeledIDs []string
+	for _, id := range res.LabelMap {
+		gotLabeledIDs = append(gotLabeledIDs, id)
+	}
+	slices.Sort(gotLabeledIDs)
+	if !slices.Equal(gotLabeledIDs, []string{"cand-a", "cand-b"}) {
+		t.Fatalf("daemonFlowSelector.Select LabelMap IDs = %v, want [cand-a cand-b]", gotLabeledIDs)
+	}
+	if got := mgr.SessionNewCount(); got != 1 {
+		t.Fatalf("daemonFlowSelector.Select session/new count = %d, want 1", got)
+	}
+
+	// The baseline RoleReviewer engine must never be invoked once FeatureSlotReview overrides it (S9).
+	if _, statErr := os.Stat(revCapPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected baseline reviewer engine capture %s to not exist, statErr=%v", revCapPath, statErr)
+	}
+	gotModels, gotEfforts, gotPrompts := readCapturedAdjudicatorRPCs(t, ovCapPath)
+	if !slices.Equal(gotModels, []string{"model-ov"}) {
+		t.Fatalf("selector set_model calls = %v, want [model-ov]", gotModels)
+	}
+	if !slices.Equal(gotEfforts, []string{"xhigh"}) {
+		t.Fatalf("selector thought_level calls = %v, want [xhigh]", gotEfforts)
+	}
+	if gotPrompts != 1 {
+		t.Fatalf("selector prompt calls = %d, want 1", gotPrompts)
+	}
+	if gotPrefix := readCapturedSessionNewStaticPrefix(t, ovCapPath); gotPrefix != "Override reviewer addendum." {
+		t.Fatalf("selector session/new StaticPrefix append = %q, want %q", gotPrefix, "Override reviewer addendum.")
+	}
+}
