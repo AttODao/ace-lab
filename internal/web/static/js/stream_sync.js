@@ -1928,8 +1928,9 @@
         const activeSessionId = String(state.currentSessionId || '').trim();
         // Scope session-level warnings: never interrupt the user with a global error toast
         // for a background/other session's warning. Global warnings (no session_id) and
-        // warnings belonging to the active session are still surfaced.
-        if (warningSessionId && activeSessionId && warningSessionId !== activeSessionId) {
+        // warnings belonging to the active session are still surfaced, but session-scoped
+        // warnings are suppressed while no session is open or while the user is in draft view.
+        if (warningSessionId && (state.draft || !activeSessionId || warningSessionId !== activeSessionId)) {
           return;
         }
         const warningText = String(frame.summary || frame.message || '');
