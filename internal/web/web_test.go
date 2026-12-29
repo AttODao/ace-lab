@@ -16717,3 +16717,357 @@ const drainTimers = async () => {
 		t.Fatalf("Node SPA swarm R1 regression test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestWebSPASettingsSixSectionsCredentialsAndPlugins(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+const cloneObj = (v) => JSON.parse(JSON.stringify(v));
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 600, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
+    addEventListener() {}, removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const viewSettings = getEl('view-settings');
+const railChatBtn = makeEl('rail-chat-btn', 'button'); railChatBtn.dataset.view = 'chat'; railChatBtn.classList.add('rail-btn', 'active');
+const railSettingsBtn = makeEl('rail-settings-btn', 'button'); railSettingsBtn.dataset.view = 'settings'; railSettingsBtn.classList.add('rail-btn');
+const bnavMoreBtn = getEl('bnav-more-btn'); bnavMoreBtn.classList.add('bnav-btn');
+
+const storageMap = new Map();
+const docListeners = {};
+const wsInstances = [];
+const fetchCalls = [];
+const hashHistory = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#settings/system' };
+
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+
+const sessS1 = {
+  id: 's1', title: 'Primary Session', monogram: 'GN', accent_token: 'neutral',
+  attention_state: 'idle', updated_at: 1700000100
+};
+const modelA = {
+  model_id: 'model-a', display_name: 'Model A', engine_id: 'eng-1', behavior_profile_id: 'prof-a',
+  efforts: ['low', 'medium', 'high'], default_effort: 'high', supports_mid_turn_steer: true, vision: true, read_only: false
+};
+const modelRO = {
+  model_id: 'model-ro', display_name: 'Model RO', engine_id: 'eng-ro', behavior_profile_id: 'prof-ro',
+  efforts: ['medium', 'high'], default_effort: 'high', supports_mid_turn_steer: false, vision: false, read_only: true
+};
+let settingsRevision = 2;
+const fixtureSettings = {
+  theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act',
+  default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'default',
+  code_wrap: false, hide_flow_sessions: true, notify_browser: false, notify_sound: false,
+  review_swarm_enabled: true, feature_models: {},
+  plugin_enabled: { routerplus: true, 'attodao-workspace': true }
+};
+let routerplusCred = {
+  engine_id: 'routerplus', display_name: 'routerplus', kind: 'openai_http', endpoint_host: 'api.routerplus.test',
+  configured: false, source: 'none', masked_hint: '', external_configured: false, updated_at: 0, plugin_id: 'routerplus'
+};
+const pluginsFixture = [
+  {
+    id: 'routerplus', version: '1.0.0', category: 'provider', description: 'RouterPlus HTTP engine',
+    enabled: true, manifest_enabled: true, saved_enabled: true, pending_restart: true,
+    provided_engines: ['routerplus'], provided_models_count: 1, provided_buckets_count: 1,
+    provided_presets_count: 3, provided_jobs_count: 0, has_credentials: true
+  },
+  {
+    id: 'attodao-workspace', version: '1.0.0', category: 'workspace', description: 'AttoDao workspace plugin',
+    enabled: true, manifest_enabled: true, saved_enabled: true, pending_restart: false,
+    provided_engines: [], provided_models_count: 0, provided_buckets_count: 0,
+    provided_presets_count: 0, provided_jobs_count: 0, has_credentials: false
+  }
+];
+const baseSlot = { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' };
+const buildFeatureSlots = () => ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens'].map((slot) => ({
+  slot, overridden: false, baseline: cloneObj(baseSlot), effective: cloneObj(baseSlot), stale_reason: ''
+}));
+const buildSettingsResp = () => ({
+  settings: cloneObj(fixtureSettings),
+  revision: settingsRevision,
+  default_chat_model: { engine_id: 'eng-1', model_id: 'model-a', behavior_profile_id: 'prof-a', effort: 'high' },
+  feature_slots: buildFeatureSlots(),
+  available_models: [cloneObj(modelA)],
+  review_available_models: [cloneObj(modelA), cloneObj(modelRO)],
+  engine_credentials: [cloneObj(routerplusCred)],
+  plugins: cloneObj(pluginsFixture),
+  plugin_boot_fallback_error: 'simulated plugin fallback',
+  system_info: { engines_count: 2, projects_count: 0, quota_mode: 'local', auth_enabled: false, archive_attached: false, disallow_models_count: 0 }
+});
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); }
+  },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS,
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method ? String(opts.method) : 'GET').toUpperCase();
+    const body = opts && opts.body !== undefined ? String(opts.body) : '';
+    fetchCalls.push({ method, url, body });
+    if (method === 'GET' && url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0, active_swarms: 0 },
+        quota: [], quota_buckets: [], swarms: [], offload_leases: [],
+        available_models: [cloneObj(modelA)],
+        settings: cloneObj(fixtureSettings),
+        settings_revision: settingsRevision,
+        default_chat_model: { engine_id: 'eng-1', model_id: 'model-a', behavior_profile_id: 'prof-a', effort: 'high' },
+        sessions: { needs_attention: [], active_now: [], recent: [sessS1] },
+        active_flows: [], events_delta: [], latest_seq: 10
+      });
+    }
+    if (method === 'GET' && url === '/api/v1/settings') {
+      return makeResp(200, buildSettingsResp());
+    }
+    if (method === 'PATCH' && url === '/api/v1/settings') {
+      const patch = JSON.parse(body || '{}');
+      for (const k of Object.keys(patch)) {
+        if (k === 'plugin_enabled' && patch.plugin_enabled && typeof patch.plugin_enabled === 'object') {
+          fixtureSettings.plugin_enabled = Object.assign({}, fixtureSettings.plugin_enabled, patch.plugin_enabled);
+          for (const p of pluginsFixture) {
+            if (Object.prototype.hasOwnProperty.call(patch.plugin_enabled, p.id)) {
+              p.saved_enabled = Boolean(patch.plugin_enabled[p.id]);
+              p.pending_restart = p.saved_enabled !== p.enabled;
+            }
+          }
+        } else {
+          fixtureSettings[k] = patch[k];
+        }
+      }
+      settingsRevision++;
+      return makeResp(200, buildSettingsResp());
+    }
+    if (method === 'POST' && url === '/api/v1/settings/engines/routerplus/api-key/test') {
+      return makeResp(200, { ok: true, status_code: 200, latency_ms: 42, message: 'endpoint responded with HTTP 200' });
+    }
+    if (method === 'PUT' && url === '/api/v1/settings/engines/routerplus/api-key') {
+      routerplusCred = Object.assign({}, routerplusCred, {
+        configured: true, source: 'settings_ui', masked_hint: '••••3456', updated_at: 1700000900
+      });
+      return makeResp(200, cloneObj(routerplusCred));
+    }
+    if (method === 'DELETE' && url === '/api/v1/settings/engines/routerplus/api-key') {
+      routerplusCred = Object.assign({}, routerplusCred, {
+        configured: false, source: 'none', masked_hint: '', updated_at: 0
+      });
+      return makeResp(200, cloneObj(routerplusCred));
+    }
+    if (method === 'GET' && url.startsWith('/api/v1/sessions/s1/evidence')) return makeResp(200, { captures: [] });
+    if (method === 'GET' && url.startsWith('/api/v1/sessions/s1')) return makeResp(200, { session: sessS1, events: [], checkpoints: [], prompt_queue: [] });
+    if (method === 'GET' && url === '/api/v1/ops') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], scheduled_jobs: [], knowledge_proposals: [],
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} }
+      });
+    }
+    return makeResp(404, { error: 'unhandled route: ' + method + ' ' + url });
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: (sel) => {
+      if (sel === '.view') return [viewChat, viewSettings];
+      if (sel === '.rail-btn, .bnav-btn') return [railChatBtn, railSettingsBtn, bnavMoreBtn];
+      return [];
+    },
+    addEventListener: (ev, fn) => { docListeners[ev] = docListeners[ev] || []; docListeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { hashHistory.push(String(nextHash)); winLocation.hash = String(nextHash); } },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+
+(async () => {
+  await flush(64);
+  // 1. Boot hash normalization: #settings/system -> view=settings, settingsSection=runtime.
+  assert.strictEqual(AceLab.state.view, 'settings', 'boot hash #settings/system opens settings view');
+  assert.strictEqual(AceLab.state.settingsSection, 'runtime', 'legacy #settings/system normalizes to runtime section');
+  assert.strictEqual(winLocation.hash, '#settings/runtime', 'normalized hash written to window.location.hash');
+
+  // 3. Assert rendered #settings-host HTML contains all 6 sections, workbench strip, plugin banners, and review slots/toggle.
+  const html = getEl('settings-host').innerHTML;
+  for (const secId of ['settings-sec-models', 'settings-sec-providers', 'settings-sec-plugins', 'settings-sec-behavior', 'settings-sec-appearance', 'settings-sec-runtime']) {
+    assert(html.includes('id="' + secId + '"'), 'rendered #settings-host missing section ' + secId);
+  }
+  assert(html.includes('settings-workbench-strip'), 'rendered #settings-host missing .settings-workbench-strip');
+  assert(html.includes('data-plugin-pending-banner="1"'), 'rendered #settings-host missing data-plugin-pending-banner="1"');
+  assert(html.includes('data-plugin-fallback-banner="1"'), 'rendered #settings-host missing data-plugin-fallback-banner="1"');
+  assert(html.includes('data-slot-row="review"'), 'rendered #settings-host missing data-slot-row="review"');
+  assert(html.includes('data-slot-row="swarm_lens"'), 'rendered #settings-host missing data-slot-row="swarm_lens"');
+  assert(html.includes('data-field="review_swarm_enabled"'), 'rendered #settings-host missing data-field="review_swarm_enabled"');
+
+  // 4. Read-only review model catalog scoping.
+  assert.strictEqual(typeof AceLab.settingsAvailableModelsForSlot, 'function', 'settingsAvailableModelsForSlot must be exported on AceLab');
+  const reviewModels = AceLab.settingsAvailableModelsForSlot('review');
+  const chatModels = AceLab.settingsAvailableModelsForSlot('chat');
+  const roChoice = reviewModels.find(m => m && m.model_id === 'model-ro');
+  assert(roChoice && roChoice.read_only === true, 'review slot catalog includes model-ro with read_only === true');
+  assert(!chatModels.some(m => m && m.model_id === 'model-ro'), 'chat slot catalog excludes read_only model-ro');
+
+  // 5. Toggle review_swarm_enabled -> exact PATCH { review_swarm_enabled: false }.
+  const patchesBeforeReviewToggle = fetchCalls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  AceLab.handleActionClick({ dataset: { action: 'settings-toggle-field', field: 'review_swarm_enabled' } });
+  await flush(64);
+  const reviewTogglePatches = fetchCalls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').slice(patchesBeforeReviewToggle);
+  assert.strictEqual(reviewTogglePatches.length, 1, 'review_swarm_enabled toggle sends exactly 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(reviewTogglePatches[0].body), { review_swarm_enabled: false }, 'review_swarm_enabled PATCH body');
+
+  // 6. Provider credential CRUD.
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'routerplus' } });
+  await flush(32);
+  assert.strictEqual(fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/routerplus/api-key').length, 0, 'empty draft save sends 0 PUT requests');
+
+  const credInputTarget = {
+    id: 'settings-cred-input-routerplus', tagName: 'INPUT',
+    dataset: { settingsCredInput: 'routerplus' }, value: 'sk-test-secret-123456',
+    getAttribute: (k) => (k === 'data-settings-cred-input' ? 'routerplus' : null)
+  };
+  (docListeners.input || []).forEach(fn => fn({ target: credInputTarget }));
+  await flush(16);
+  assert.strictEqual(AceLab.state.credentialDrafts.routerplus, 'sk-test-secret-123456', 'input updates state.credentialDrafts.routerplus');
+  for (const [k, v] of storageMap.entries()) {
+    assert(!String(k).includes('sk-test-secret') && !String(v).includes('sk-test-secret'), 'credential draft must never be stored in localStorage: ' + k);
+  }
+
+  settingsRevision++;
+  const ws = wsInstances[wsInstances.length - 1];
+  assert(ws, 'WebSocket connected');
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'settings_updated',
+      payload: JSON.stringify({ revision: settingsRevision, settings: cloneObj(fixtureSettings) })
+    })
+  });
+  await flush(64);
+  assert.strictEqual(AceLab.state.credentialDrafts.routerplus, 'sk-test-secret-123456', 'credential draft survives WS settings_updated re-render');
+
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-test', engineId: 'routerplus' } });
+  await flush(64);
+  const testPosts = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/settings/engines/routerplus/api-key/test');
+  assert.strictEqual(testPosts.length, 1, 'settings-cred-test sends 1 POST');
+  assert.deepStrictEqual(JSON.parse(testPosts[0].body), { api_key: 'sk-test-secret-123456' }, 'settings-cred-test POST body');
+  assert(getEl('settings-host').innerHTML.includes('settings-cred-feedback is-ok'), 'settings-cred-test renders settings-cred-feedback is-ok');
+
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-save', engineId: 'routerplus' } });
+  await flush(64);
+  const savePuts = fetchCalls.filter(c => c.method === 'PUT' && c.url === '/api/v1/settings/engines/routerplus/api-key');
+  assert.strictEqual(savePuts.length, 1, 'settings-cred-save sends 1 PUT');
+  assert.deepStrictEqual(JSON.parse(savePuts[0].body), { api_key: 'sk-test-secret-123456' }, 'settings-cred-save PUT body');
+  assert.strictEqual(AceLab.state.credentialDrafts.routerplus, undefined, 'settings-cred-save clears credentialDrafts.routerplus');
+  const htmlAfterSave = getEl('settings-host').innerHTML;
+  assert(htmlAfterSave.includes('••••3456'), 'rendered #settings-host shows masked hint ••••3456 after save');
+  assert(htmlAfterSave.includes('settings-cred-clear'), 'rendered #settings-host shows settings-cred-clear after save');
+
+  AceLab.handleActionClick({ dataset: { action: 'settings-cred-clear', engineId: 'routerplus' } });
+  await flush(64);
+  const clearDeletes = fetchCalls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings/engines/routerplus/api-key');
+  assert.strictEqual(clearDeletes.length, 1, 'settings-cred-clear sends 1 DELETE');
+
+  // 7. Plugin toggle -> exact PATCH { plugin_enabled: { routerplus: false } }.
+  const patchesBeforePluginToggle = fetchCalls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  AceLab.handleActionClick({ dataset: { action: 'settings-plugin-toggle', pluginId: 'routerplus', savedEnabled: '1' } });
+  await flush(64);
+  const pluginPatches = fetchCalls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').slice(patchesBeforePluginToggle);
+  assert.strictEqual(pluginPatches.length, 1, 'settings-plugin-toggle sends 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(pluginPatches[0].body), { plugin_enabled: { routerplus: false } }, 'settings-plugin-toggle PATCH body');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "settings_six_sections_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write settings_six_sections_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA settings six sections test failed: %v\n%s", cerr, string(out))
+	}
+}
