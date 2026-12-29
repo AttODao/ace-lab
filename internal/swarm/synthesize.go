@@ -1,3 +1,1059 @@
 package swarm
 
-// synthesize_impl
+import (
+	"context"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/mcp"
+)
+
+const (
+	maxVerifyFileBytes = 2 << 20 // 2 MiB mechanical verification read bound
+	verifyLineWindow   = 5
+)
+
+var (
+	seqRefRe      = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9_])(?:seq\s*:\s*|#)(\d+)\b`)
+	refuteSignals = []string{
+		"refuted",
+		"false positive",
+		"false_positive",
+		"invalid",
+		"dismissed",
+		"not a bug",
+		"rejected",
+		"verdict: refute",
+		"verdict:refute",
+	}
+)
+
+type parsedGoFile struct {
+	fset *token.FileSet
+	file *ast.File
+}
+
+type cachedDiskFile struct {
+	content string
+	lines   []string
+	goAST   *parsedGoFile
+	parsed  bool
+}
+
+type verifiedFinding struct {
+	entry        mcp.SwarmBoardEntry
+	normPath     string
+	symbolBucket string
+	displaySym   string
+	normCat      string
+	verifyStatus string
+	anchorVerd   string
+	adjSeq       int64
+}
+
+// SynthesizeDigest mechanically verifies findings against workspace files on disk,
+// clusters duplicate findings using go/parser symbol buckets, applies anchor adjudications,
+// detects workspace drift, and computes run-level telemetry and summary metrics.
+// It returns the synthesized Digest and a map from finding entry seq to verification_status.
+func SynthesizeDigest(
+	ctx context.Context,
+	run RunRow,
+	members []MemberRow,
+	entries []mcp.SwarmBoardEntry,
+	preSctx SharedContext,
+) (Digest, map[int64]string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	worktreePath := strings.TrimSpace(run.WorktreePath)
+	if worktreePath == "" {
+		worktreePath = strings.TrimSpace(preSctx.WorktreePath)
+	}
+
+	anchorMembers := make(map[string]bool)
+	var (
+		doneCount         int
+		failedCount       int
+		totalInputTokens  int64
+		totalCachedTokens int64
+		memberCostSum     float64
+	)
+	for _, m := range members {
+		if m.RoleKind == RoleAnchor {
+			anchorMembers[m.MemberID] = true
+		}
+		switch m.Status {
+		case MemberDone:
+			doneCount++
+		case MemberFailed, MemberTimedOut, MemberCanceled:
+			failedCount++
+		}
+		if m.InputTokens > 0 {
+			totalInputTokens += m.InputTokens
+		}
+		if m.CachedInputTokens > 0 {
+			totalCachedTokens += m.CachedInputTokens
+		}
+		if m.EstCostUSD > 0 {
+			memberCostSum += m.EstCostUSD
+		}
+	}
+
+	estCost := memberCostSum
+	if estCost == 0 && run.EstCostUSD > 0 {
+		estCost = run.EstCostUSD
+	}
+	var cacheHitRatio float64
+	if totalInputTokens > 0 {
+		cacheHitRatio = float64(totalCachedTokens) / float64(totalInputTokens)
+		if cacheHitRatio < 0 {
+			cacheHitRatio = 0
+		} else if cacheHitRatio > 1 {
+			cacheHitRatio = 1
+		}
+	}
+
+	fileCache := make(map[string]*cachedDiskFile)
+	verStatuses := make(map[int64]string)
+	findings := make([]*verifiedFinding, 0)
+	findingBySeq := make(map[int64]*verifiedFinding)
+	var adjudications []mcp.SwarmBoardEntry
+
+	for _, e := range entries {
+		switch e.EntryKind {
+		case EntryFinding:
+			vf := verifyFindingEntry(worktreePath, e, fileCache)
+			findings = append(findings, vf)
+			findingBySeq[e.Seq] = vf
+			verStatuses[e.Seq] = vf.verifyStatus
+		case EntryAdjudication:
+			adjudications = append(adjudications, e)
+		}
+	}
+
+	sawAnchorAdj := applyAdjudications(worktreePath, adjudications, anchorMembers, findings, findingBySeq, fileCache)
+	for _, vf := range findings {
+		verStatuses[vf.entry.Seq] = vf.verifyStatus
+	}
+
+	consensus, rejected := clusterFindings(findings)
+	notes, openQuestions := collectNotesAndQuestions(entries, worktreePath)
+
+	var drifted bool
+	var driftWarning string
+	if worktreePath != "" && (strings.TrimSpace(preSctx.BaseHeadSHA) != "" || strings.TrimSpace(preSctx.DirtyFingerprint) != "") {
+		curHead, curDirty := ComputeWorkspaceFingerprint(ctx, worktreePath)
+		headChanged := strings.TrimSpace(preSctx.BaseHeadSHA) != "" && curHead != strings.TrimSpace(preSctx.BaseHeadSHA)
+		dirtyChanged := strings.TrimSpace(preSctx.DirtyFingerprint) != "" && curDirty != strings.TrimSpace(preSctx.DirtyFingerprint)
+		if headChanged || dirtyChanged {
+			drifted = true
+			switch {
+			case headChanged && dirtyChanged:
+				driftWarning = fmt.Sprintf("workspace drifted during swarm run: HEAD changed (%s -> %s) and working-tree fingerprint changed", preSctx.BaseHeadSHA, curHead)
+			case headChanged:
+				driftWarning = fmt.Sprintf("workspace drifted during swarm run: HEAD changed (%s -> %s)", preSctx.BaseHeadSHA, curHead)
+			default:
+				driftWarning = "workspace drifted during swarm run: working-tree files modified after pre-hydration snapshot"
+			}
+		}
+	}
+
+	anchorAdjudicated := run.AnchorAdjudicated || sawAnchorAdj
+	digest := Digest{
+		Status:            run.Status,
+		MemberCount:       len(members),
+		DoneCount:         doneCount,
+		FailedCount:       failedCount,
+		Quorum:            run.Quorum,
+		AnchorAdjudicated: anchorAdjudicated,
+		WorkspaceDrifted:  drifted,
+		DriftWarning:      driftWarning,
+		CacheHitRatio:     cacheHitRatio,
+		EstCostUSD:        estCost,
+		ConsensusFindings: consensus,
+		RejectedFindings:  rejected,
+		Notes:             notes,
+		OpenQuestions:     openQuestions,
+	}
+	digest.Summary = buildDigestSummary(digest)
+	return digest, verStatuses
+}
+
+func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, cache map[string]*cachedDiskFile) *verifiedFinding {
+	rawPath := strings.TrimSpace(entry.FilePath)
+	vf := &verifiedFinding{
+		entry:        entry,
+		normCat:      normalizeCategory(entry.Category),
+		verifyStatus: VerifyUnverified,
+	}
+	if rawPath == "" {
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket("", nil, entry.LineStart, entry.Symbol)
+		return vf
+	}
+
+	absPath, normRel, ok := resolveWorktreeFile(worktreePath, rawPath)
+	if !ok {
+		vf.normPath = normalizeFallbackPath(rawPath)
+		vf.verifyStatus = VerifyFileMissing
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		return vf
+	}
+	vf.normPath = normRel
+
+	cf, err := loadCachedDiskFile(absPath, cache)
+	if err != nil {
+		vf.verifyStatus = VerifyFileMissing
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		return vf
+	}
+
+	vf.verifyStatus = verifySnippetAndLines(cf, entry.LineStart, entry.LineEnd, entry.EvidenceSnippet)
+	goSym := extractGoEnclosingSymbol(cf, vf.normPath, entry.LineStart)
+	if goSym != "" {
+		vf.displaySym = goSym
+		vf.symbolBucket = goSym
+	} else {
+		vf.displaySym = strings.TrimSpace(entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, cf, entry.LineStart, entry.Symbol)
+	}
+	return vf
+}
+
+func verifySnippetAndLines(cf *cachedDiskFile, lineStart, lineEnd int, snippet string) string {
+	if lineStart > len(cf.lines) {
+		return VerifySnippetMismatch
+	}
+	trimmedSnippet := strings.TrimSpace(snippet)
+	if trimmedSnippet == "" {
+		return VerifyVerified
+	}
+	needle := normalizeWS(trimmedSnippet)
+	if needle == "" {
+		return VerifyVerified
+	}
+
+	var window string
+	if lineStart <= 0 {
+		window = cf.content
+	} else {
+		end := lineEnd
+		if end < lineStart {
+			end = lineStart
+		}
+		lo := lineStart - verifyLineWindow
+		if lo < 1 {
+			lo = 1
+		}
+		hi := end + verifyLineWindow
+		if hi > len(cf.lines) {
+			hi = len(cf.lines)
+		}
+		if lo > hi || lo < 1 || hi > len(cf.lines) {
+			return VerifySnippetMismatch
+		}
+		window = strings.Join(cf.lines[lo-1:hi], "\n")
+	}
+	if strings.Contains(normalizeWS(window), needle) {
+		return VerifyVerified
+	}
+	return VerifySnippetMismatch
+}
+
+func hasParentTraversalSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func strictRelPath(root, target string) (string, bool) {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+func resolveWorktreeFile(worktreePath, rawPath string) (absPath, normRel string, ok bool) {
+	wt := strings.TrimSpace(worktreePath)
+	raw := strings.TrimSpace(rawPath)
+	if wt == "" || raw == "" || strings.ContainsRune(wt, 0) || strings.ContainsRune(raw, 0) {
+		return "", "", false
+	}
+	if hasParentTraversalSegment(raw) {
+		return "", "", false
+	}
+	absWT, err := filepath.Abs(wt)
+	if err != nil {
+		return "", "", false
+	}
+	canonWT, err := filepath.EvalSymlinks(absWT)
+	if err != nil {
+		return "", "", false
+	}
+
+	var candidate string
+	if filepath.IsAbs(raw) {
+		cleaned := filepath.Clean(raw)
+		if _, inAbs := strictRelPath(absWT, cleaned); !inAbs {
+			if _, inCanon := strictRelPath(canonWT, cleaned); !inCanon {
+				return "", "", false
+			}
+		}
+		candidate = cleaned
+	} else {
+		cleanedRel := filepath.Clean(raw)
+		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+			return "", "", false
+		}
+		candidate = filepath.Join(canonWT, cleanedRel)
+	}
+
+	canonTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", "", false
+	}
+	rel, inside := strictRelPath(canonWT, canonTarget)
+	if !inside {
+		return "", "", false
+	}
+	info, err := os.Stat(canonTarget)
+	if err != nil || info.IsDir() {
+		return "", "", false
+	}
+	return canonTarget, filepath.ToSlash(rel), true
+}
+
+func loadCachedDiskFile(absPath string, cache map[string]*cachedDiskFile) (*cachedDiskFile, error) {
+	if cf, ok := cache[absPath]; ok {
+		return cf, nil
+	}
+	data, err := readBoundedFile(absPath)
+	if err != nil {
+		return nil, err
+	}
+	content := string(data)
+	cf := &cachedDiskFile{
+		content: content,
+		lines:   splitFileLines(content),
+	}
+	cache[absPath] = cf
+	return cf, nil
+}
+
+func readBoundedFile(absPath string) (data []byte, retErr error) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(f, maxVerifyFileBytes))
+	cerr := f.Close()
+	if rerr != nil {
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return raw, nil
+}
+
+func splitFileLines(content string) []string {
+	if content == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	norm = strings.TrimSuffix(norm, "\n")
+	return strings.Split(norm, "\n")
+}
+
+func normalizeWS(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func normalizeFallbackPath(rawPath string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	cleaned := path.Clean(p)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+func normalizeCategory(cat string) string {
+	return strings.ToLower(strings.TrimSpace(cat))
+}
+
+func normalizeTitleKey(title string) string {
+	return strings.ToLower(normalizeWS(title))
+}
+
+func resolveSymbolBucket(normPath string, cf *cachedDiskFile, lineStart int, rawSymbol string) string {
+	if cf != nil && normPath != "" {
+		if goSym := extractGoEnclosingSymbol(cf, normPath, lineStart); goSym != "" {
+			return goSym
+		}
+	}
+	if sym := strings.TrimSpace(rawSymbol); sym != "" {
+		return sym
+	}
+	if lineStart < 0 {
+		lineStart = 0
+	}
+	return fmt.Sprintf("L%d", (lineStart/10)*10)
+}
+
+func extractGoEnclosingSymbol(cf *cachedDiskFile, normPath string, lineStart int) string {
+	if cf == nil || lineStart <= 0 || !strings.HasSuffix(strings.ToLower(normPath), ".go") {
+		return ""
+	}
+	if !cf.parsed {
+		cf.parsed = true
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, normPath, cf.content, 0)
+		if err == nil && file != nil {
+			cf.goAST = &parsedGoFile{fset: fset, file: file}
+		}
+	}
+	if cf.goAST == nil {
+		return ""
+	}
+	fset := cf.goAST.fset
+	for _, decl := range cf.goAST.file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			start := fset.Position(d.Pos()).Line
+			end := fset.Position(d.End()).Line
+			if lineStart >= start && lineStart <= end {
+				if d.Recv != nil && len(d.Recv.List) > 0 {
+					recv := formatReceiverType(d.Recv.List[0].Type)
+					if recv != "" {
+						return recv + "." + d.Name.Name
+					}
+				}
+				return d.Name.Name
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch sp := spec.(type) {
+				case *ast.TypeSpec:
+					start := fset.Position(sp.Pos()).Line
+					end := fset.Position(sp.End()).Line
+					if lineStart >= start && lineStart <= end {
+						return sp.Name.Name
+					}
+				case *ast.ValueSpec:
+					start := fset.Position(sp.Pos()).Line
+					end := fset.Position(sp.End()).Line
+					if lineStart >= start && lineStart <= end && len(sp.Names) > 0 {
+						return sp.Names[0].Name
+					}
+				}
+			}
+			if len(d.Specs) == 1 {
+				start := fset.Position(d.Pos()).Line
+				end := fset.Position(d.End()).Line
+				if lineStart >= start && lineStart <= end {
+					switch sp := d.Specs[0].(type) {
+					case *ast.TypeSpec:
+						return sp.Name.Name
+					case *ast.ValueSpec:
+						if len(sp.Names) > 0 {
+							return sp.Names[0].Name
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func formatReceiverType(expr ast.Expr) string {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		if base := baseTypeName(star.X); base != "" {
+			return "(*" + base + ")"
+		}
+		return ""
+	}
+	return baseTypeName(expr)
+}
+
+func baseTypeName(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.IndexExpr:
+		return baseTypeName(e.X)
+	case *ast.IndexListExpr:
+		return baseTypeName(e.X)
+	case *ast.SelectorExpr:
+		return e.Sel.Name
+	default:
+		return ""
+	}
+}
+
+func applyAdjudications(
+	worktreePath string,
+	adjudications []mcp.SwarmBoardEntry,
+	anchorMembers map[string]bool,
+	findings []*verifiedFinding,
+	findingBySeq map[int64]*verifiedFinding,
+	fileCache map[string]*cachedDiskFile,
+) bool {
+	if len(adjudications) == 0 {
+		return false
+	}
+	ordered := make([]mcp.SwarmBoardEntry, 0, len(adjudications))
+	sawAnchorAdj := false
+	for _, adj := range adjudications {
+		if !anchorMembers[adj.MemberID] {
+			ordered = append(ordered, adj)
+		}
+	}
+	for _, adj := range adjudications {
+		if anchorMembers[adj.MemberID] {
+			sawAnchorAdj = true
+			ordered = append(ordered, adj)
+		}
+	}
+
+	for _, adj := range ordered {
+		verdict := classifyAdjudicationVerdict(adj.Title, adj.Detail)
+		targetStatus := VerifyConfirmed
+		if verdict == "refuted" {
+			targetStatus = VerifyRefuted
+		}
+
+		matched := make([]*verifiedFinding, 0)
+		seenMatched := make(map[int64]bool)
+		addMatch := func(vf *verifiedFinding) {
+			if vf == nil || seenMatched[vf.entry.Seq] {
+				return
+			}
+			seenMatched[vf.entry.Seq] = true
+			matched = append(matched, vf)
+		}
+
+		for _, refSeq := range extractExplicitSeqRefs(adj.Title + "\n" + adj.Detail) {
+			if vf, ok := findingBySeq[refSeq]; ok {
+				addMatch(vf)
+			}
+		}
+
+		if len(matched) == 0 && strings.TrimSpace(adj.FilePath) != "" {
+			adjNormPath := normalizeFallbackPath(adj.FilePath)
+			var cf *cachedDiskFile
+			if absPath, normRel, ok := resolveWorktreeFile(worktreePath, adj.FilePath); ok {
+				adjNormPath = normRel
+				if loaded, lerr := loadCachedDiskFile(absPath, fileCache); lerr == nil {
+					cf = loaded
+				}
+			}
+			adjSym := resolveSymbolBucket(adjNormPath, cf, adj.LineStart, adj.Symbol)
+			adjCat := normalizeCategory(adj.Category)
+
+			for _, vf := range findings {
+				if vf.normPath != adjNormPath {
+					continue
+				}
+				if vf.symbolBucket != adjSym {
+					continue
+				}
+				if adjCat != "" && vf.normCat != adjCat {
+					continue
+				}
+				addMatch(vf)
+			}
+
+			if len(matched) == 0 && adj.LineStart > 0 {
+				for _, vf := range findings {
+					if vf.normPath != adjNormPath || vf.entry.LineStart <= 0 {
+						continue
+					}
+					if absInt(vf.entry.LineStart-adj.LineStart) <= verifyLineWindow {
+						addMatch(vf)
+					}
+				}
+			}
+		}
+
+		for _, vf := range matched {
+			vf.anchorVerd = verdict
+			vf.verifyStatus = targetStatus
+			vf.adjSeq = adj.Seq
+		}
+	}
+	return sawAnchorAdj
+}
+
+func extractExplicitSeqRefs(text string) []int64 {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	matches := seqRefRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(matches))
+	seen := make(map[int64]bool, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil || v <= 0 || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+func classifyAdjudicationVerdict(title, detail string) string {
+	combined := strings.ToLower(normalizeWS(title + " " + detail))
+	for _, sig := range refuteSignals {
+		if strings.Contains(combined, sig) {
+			return "refuted"
+		}
+	}
+	return "confirmed"
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+type findingClusterKey struct {
+	filePath     string
+	symbolOrName string
+	category     string
+}
+
+func severityRank(sev string) int {
+	switch strings.TrimSpace(sev) {
+	case "P0":
+		return 4
+	case "P1":
+		return 3
+	case "P2":
+		return 2
+	case "info":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func confidenceRank(conf string) int {
+	switch strings.ToLower(strings.TrimSpace(conf)) {
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func verifyStatusRank(st string) int {
+	switch st {
+	case VerifyConfirmed:
+		return 5
+	case VerifyVerified:
+		return 4
+	case VerifyUnverified:
+		return 3
+	case VerifySnippetMismatch:
+		return 2
+	case VerifyFileMissing:
+		return 1
+	case VerifyRefuted:
+		return 0
+	default:
+		return 0
+	}
+}
+
+func clusterFindings(findings []*verifiedFinding) (consensus []ConsensusFinding, rejected []ConsensusFinding) {
+	consensus = make([]ConsensusFinding, 0)
+	if len(findings) == 0 {
+		return consensus, nil
+	}
+
+	type clusterAcc struct {
+		items []*verifiedFinding
+	}
+	byKey := make(map[findingClusterKey]*clusterAcc)
+	order := make([]findingClusterKey, 0)
+
+	for _, vf := range findings {
+		var key findingClusterKey
+		if vf.normPath != "" {
+			key = findingClusterKey{
+				filePath:     vf.normPath,
+				symbolOrName: vf.symbolBucket,
+				category:     vf.normCat,
+			}
+		} else {
+			key = findingClusterKey{
+				filePath:     "",
+				symbolOrName: normalizeTitleKey(vf.entry.Title),
+				category:     vf.normCat,
+			}
+		}
+		acc, ok := byKey[key]
+		if !ok {
+			acc = &clusterAcc{}
+			byKey[key] = acc
+			order = append(order, key)
+		}
+		acc.items = append(acc.items, vf)
+	}
+
+	for _, key := range order {
+		acc := byKey[key]
+		cf := buildConsensusFinding(acc.items)
+		isRejected := cf.AnchorVerdict == "refuted" ||
+			(cf.AnchorVerdict != "confirmed" &&
+				(cf.VerificationStatus == VerifyFileMissing || cf.VerificationStatus == VerifySnippetMismatch))
+		if isRejected {
+			rejected = append(rejected, cf)
+		} else {
+			consensus = append(consensus, cf)
+		}
+	}
+
+	sortConsensusFindings(consensus)
+	sortConsensusFindings(rejected)
+	return consensus, rejected
+}
+
+func buildConsensusFinding(items []*verifiedFinding) ConsensusFinding {
+	memberSet := make(map[string]bool, len(items))
+	memberIDs := make([]string, 0, len(items))
+	seqs := make([]int64, 0, len(items))
+
+	var (
+		bestSev        string
+		bestCat        string
+		bestFile       string
+		bestLineStart  int
+		bestLineEnd    int
+		bestSymbol     string
+		bestTitle      string
+		bestDetail     string
+		bestDetailRank int
+		bestFix        string
+		bestFixRank    int
+		bestConf       string
+		anchorVerdict  string
+		latestAdjSeq   int64
+		bestMechStatus string
+		bestMechRank   = -1
+	)
+
+	for _, vf := range items {
+		e := vf.entry
+		if mid := strings.TrimSpace(e.MemberID); mid != "" && !memberSet[mid] {
+			memberSet[mid] = true
+			memberIDs = append(memberIDs, mid)
+		}
+		seqs = append(seqs, e.Seq)
+
+		if severityRank(e.Severity) > severityRank(bestSev) {
+			bestSev = strings.TrimSpace(e.Severity)
+		}
+		if bestCat == "" && strings.TrimSpace(e.Category) != "" {
+			bestCat = strings.TrimSpace(e.Category)
+		}
+		if bestFile == "" && vf.normPath != "" {
+			bestFile = vf.normPath
+		}
+		if e.LineStart > 0 && (bestLineStart == 0 || e.LineStart < bestLineStart) {
+			bestLineStart = e.LineStart
+		}
+		if e.LineEnd > bestLineEnd {
+			bestLineEnd = e.LineEnd
+		}
+		if bestSymbol == "" && vf.displaySym != "" {
+			bestSymbol = vf.displaySym
+		}
+		if confidenceRank(e.Confidence) > confidenceRank(bestConf) {
+			bestConf = strings.ToLower(strings.TrimSpace(e.Confidence))
+		}
+		if bestTitle == "" && strings.TrimSpace(e.Title) != "" {
+			bestTitle = strings.TrimSpace(e.Title)
+		}
+
+		entryRank := confidenceRank(e.Confidence)*10 + verifyStatusRank(vf.verifyStatus)
+		if det := strings.TrimSpace(e.Detail); det != "" {
+			if bestDetail == "" || entryRank > bestDetailRank || (entryRank == bestDetailRank && len(det) > len(bestDetail)) {
+				bestDetail = det
+				bestDetailRank = entryRank
+				if t := strings.TrimSpace(e.Title); t != "" {
+					bestTitle = t
+				}
+			}
+		}
+		if fix := strings.TrimSpace(e.SuggestedFix); fix != "" {
+			if bestFix == "" || entryRank > bestFixRank || (entryRank == bestFixRank && len(fix) > len(bestFix)) {
+				bestFix = fix
+				bestFixRank = entryRank
+			}
+		}
+
+		if vf.anchorVerd != "" {
+			if anchorVerdict == "" || vf.adjSeq >= latestAdjSeq {
+				anchorVerdict = vf.anchorVerd
+				latestAdjSeq = vf.adjSeq
+			}
+		}
+		if r := verifyStatusRank(vf.verifyStatus); r > bestMechRank {
+			bestMechRank = r
+			bestMechStatus = vf.verifyStatus
+		}
+	}
+
+	sort.Strings(memberIDs)
+	slices.Sort(seqs)
+	if bestLineEnd > 0 && bestLineEnd < bestLineStart {
+		bestLineEnd = bestLineStart
+	}
+	if bestTitle == "" && bestDetail != "" {
+		bestTitle = bestDetail
+	}
+
+	finalVerStatus := bestMechStatus
+	switch anchorVerdict {
+	case "refuted":
+		finalVerStatus = VerifyRefuted
+	case "confirmed":
+		finalVerStatus = VerifyConfirmed
+	}
+	if finalVerStatus == "" {
+		finalVerStatus = VerifyUnverified
+	}
+
+	return ConsensusFinding{
+		Severity:           bestSev,
+		Category:           bestCat,
+		FilePath:           bestFile,
+		LineStart:          bestLineStart,
+		LineEnd:            bestLineEnd,
+		Symbol:             bestSymbol,
+		Title:              bestTitle,
+		Detail:             bestDetail,
+		SuggestedFix:       bestFix,
+		Confidence:         bestConf,
+		VerificationStatus: finalVerStatus,
+		AnchorVerdict:      anchorVerdict,
+		MemberIDs:          memberIDs,
+		EntrySeqs:          seqs,
+		AgreementCount:     len(memberIDs),
+	}
+}
+
+func sortConsensusFindings(list []ConsensusFinding) {
+	sort.SliceStable(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		if ra, rb := severityRank(a.Severity), severityRank(b.Severity); ra != rb {
+			return ra > rb
+		}
+		aConf := a.AnchorVerdict == "confirmed"
+		bConf := b.AnchorVerdict == "confirmed"
+		if aConf != bConf {
+			return aConf
+		}
+		if a.AgreementCount != b.AgreementCount {
+			return a.AgreementCount > b.AgreementCount
+		}
+		if a.FilePath != b.FilePath {
+			return a.FilePath < b.FilePath
+		}
+		if a.LineStart != b.LineStart {
+			return a.LineStart < b.LineStart
+		}
+		if a.Symbol != b.Symbol {
+			return a.Symbol < b.Symbol
+		}
+		return a.Title < b.Title
+	})
+}
+
+func normalizeQuestionTitle(raw string) string {
+	s := strings.ToLower(normalizeWS(raw))
+	for {
+		trimmed := s
+		for _, pfx := range []string{"re:", "answer:", "ans:", "a:"} {
+			if strings.HasPrefix(trimmed, pfx) {
+				trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, pfx))
+			}
+		}
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	return s
+}
+
+func formatBoardSummaryLine(e mcp.SwarmBoardEntry) string {
+	title := strings.TrimSpace(e.Title)
+	detail := strings.TrimSpace(e.Detail)
+	var body string
+	switch {
+	case title != "" && detail != "" && title != detail:
+		body = title + ": " + detail
+	case title != "":
+		body = title
+	default:
+		body = detail
+	}
+	if body == "" {
+		return ""
+	}
+	if mid := strings.TrimSpace(e.MemberID); mid != "" {
+		return fmt.Sprintf("[%s] %s", mid, body)
+	}
+	return body
+}
+
+func collectNotesAndQuestions(entries []mcp.SwarmBoardEntry, worktreePath string) (notes []string, openQuestions []string) {
+	var (
+		questions []mcp.SwarmBoardEntry
+		answers   []mcp.SwarmBoardEntry
+		seenNotes = make(map[string]bool)
+	)
+	for _, e := range entries {
+		switch e.EntryKind {
+		case EntryNote:
+			line := formatBoardSummaryLine(e)
+			if line != "" && !seenNotes[line] {
+				seenNotes[line] = true
+				notes = append(notes, line)
+			}
+		case EntryQuestion:
+			questions = append(questions, e)
+		case EntryAnswer:
+			answers = append(answers, e)
+		}
+	}
+	if len(questions) == 0 {
+		return notes, nil
+	}
+
+	normEntryPath := func(raw string) string {
+		if _, rel, ok := resolveWorktreeFile(worktreePath, raw); ok {
+			return rel
+		}
+		return normalizeFallbackPath(raw)
+	}
+
+	answered := make(map[int64]bool, len(questions))
+	for _, ans := range answers {
+		matchedExplicit := false
+		for _, refSeq := range extractExplicitSeqRefs(ans.Title + "\n" + ans.Detail) {
+			for _, q := range questions {
+				if q.Seq == refSeq {
+					answered[q.Seq] = true
+					matchedExplicit = true
+				}
+			}
+		}
+		if matchedExplicit {
+			continue
+		}
+		ansTitle := normalizeQuestionTitle(ans.Title)
+		ansPath := normEntryPath(ans.FilePath)
+		for _, q := range questions {
+			if answered[q.Seq] {
+				continue
+			}
+			qTitle := normalizeQuestionTitle(q.Title)
+			if ansTitle != "" && qTitle != "" && ansTitle == qTitle {
+				answered[q.Seq] = true
+				continue
+			}
+			qPath := normEntryPath(q.FilePath)
+			if ansPath != "" && qPath != "" && ansPath == qPath && ans.Seq > q.Seq {
+				if ans.LineStart <= 0 || q.LineStart <= 0 || absInt(ans.LineStart-q.LineStart) <= verifyLineWindow {
+					answered[q.Seq] = true
+				}
+			}
+		}
+	}
+
+	seenQ := make(map[string]bool)
+	for _, q := range questions {
+		if answered[q.Seq] {
+			continue
+		}
+		line := formatBoardSummaryLine(q)
+		if line != "" && !seenQ[line] {
+			seenQ[line] = true
+			openQuestions = append(openQuestions, line)
+		}
+	}
+	return notes, openQuestions
+}
+
+func buildDigestSummary(d Digest) string {
+	var p0, p1 int
+	for _, f := range d.ConsensusFindings {
+		switch f.Severity {
+		case "P0":
+			p0++
+		case "P1":
+			p1++
+		}
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("Swarm completed %d/%d members (quorum %d)", d.DoneCount, d.MemberCount, d.Quorum))
+	if len(d.ConsensusFindings) > 0 {
+		parts = append(parts, fmt.Sprintf("%d consensus findings (P0=%d, P1=%d)", len(d.ConsensusFindings), p0, p1))
+	} else {
+		parts = append(parts, "0 consensus findings")
+	}
+	if len(d.RejectedFindings) > 0 {
+		parts = append(parts, fmt.Sprintf("%d rejected", len(d.RejectedFindings)))
+	}
+	if d.AnchorAdjudicated {
+		parts = append(parts, "anchor adjudicated")
+	}
+	if d.WorkspaceDrifted {
+		parts = append(parts, "workspace drift detected")
+	}
+	return strings.Join(parts, "; ") + "."
+}
