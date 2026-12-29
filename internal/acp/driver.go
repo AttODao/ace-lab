@@ -131,6 +131,7 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	if strings.TrimSpace(cfg.SteerDir) == "" && strings.TrimSpace(cfg.RuntimeDir) != "" {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
 	}
+	dialect := cfg.EngineSpec.EffectiveACPDialect()
 	args := append([]string(nil), cfg.EngineSpec.Args...)
 	var driverDir string
 	if strings.TrimSpace(cfg.RuntimeDir) != "" {
@@ -153,13 +154,14 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	if herr != nil {
 		return nil, errors.Join(herr, cleanupDriverDir())
 	}
-	if addDir != "" {
-		args = append(args, "--add-dir", addDir)
+	if addDir != "" && dialect.AddDirFlag != "" {
+		args = append(args, dialect.AddDirFlag, addDir)
 	}
-	if skillsAddDir := strings.TrimSpace(cfg.SkillsAddDir); skillsAddDir != "" {
+	if skillsAddDir := strings.TrimSpace(cfg.SkillsAddDir); skillsAddDir != "" && dialect.AddDirFlag != "" {
 		if addDir == "" || filepath.Clean(skillsAddDir) != filepath.Clean(addDir) {
-			if info, serr := os.Stat(filepath.Join(skillsAddDir, ".agents", "skills")); serr == nil && info.IsDir() {
-				args = append(args, "--add-dir", skillsAddDir)
+			skillsRel := filepath.FromSlash(dialect.SkillsRelDir)
+			if info, serr := os.Stat(filepath.Join(skillsAddDir, skillsRel)); serr == nil && info.IsDir() {
+				args = append(args, dialect.AddDirFlag, skillsAddDir)
 			}
 		}
 	}
@@ -183,7 +185,7 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 
 	d := &acpStdioDriver{
 		cfg:         cfg,
-		dialect:     cfg.EngineSpec.EffectiveACPDialect(),
+		dialect:     dialect,
 		driverDir:   driverDir,
 		effort:      strings.TrimSpace(cfg.Effort),
 		sessConfigs: make(map[string][]SessionConfigOption),
@@ -221,7 +223,7 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 		return nil, errors.Join(serr, cleanupDriverDir())
 	}
 
-	caps, ierr := w.Initialize(ctx)
+	caps, ierr := w.InitializeForNamespace(ctx, dialect.SystemPromptMetaNamespace)
 	if ierr != nil {
 		w.KillWorkerGroup()
 		return nil, errors.Join(ierr, cleanupDriverDir())
@@ -261,36 +263,14 @@ func (d *acpStdioDriver) includeSystemPromptAppend() bool {
 	return d.cfg.EngineSpec.SupportsSystemPromptAppend || d.caps.SystemPromptAppend
 }
 
-// defaultSystemPromptMetaNamespace matches the default resolved by
-// config.EngineSpec.EffectiveACPDialect for engines without acp_dialect overrides.
-const defaultSystemPromptMetaNamespace = "antigravity"
-
 // systemPromptMetaNamespace returns the engine's resolved ACP dialect metadata namespace.
+// An empty namespace falls back to defaultSystemPromptMetaNamespace (declared in protocol.go).
 func (d *acpStdioDriver) systemPromptMetaNamespace() string {
 	ns := strings.TrimSpace(d.dialect.SystemPromptMetaNamespace)
 	if ns == "" {
 		ns = defaultSystemPromptMetaNamespace
 	}
 	return ns
-}
-
-// buildSystemPromptMetaWithNamespace places the frozen static prefix append under the
-// engine's configured ACP dialect metadata namespace.
-func buildSystemPromptMetaWithNamespace(namespace, staticPrefix string) map[string]any {
-	if staticPrefix == "" {
-		return nil
-	}
-	ns := strings.TrimSpace(namespace)
-	if ns == "" {
-		ns = defaultSystemPromptMetaNamespace
-	}
-	return map[string]any{
-		ns: map[string]any{
-			"systemPrompt": map[string]any{
-				"append": staticPrefix,
-			},
-		},
-	}
 }
 
 // sessionNew issues session/new with the frozen prefix append nested under the engine's
@@ -301,7 +281,7 @@ func (d *acpStdioDriver) sessionNew(ctx context.Context, cwd string, servers []M
 		MCPServers: CanonicalizeMCPServers(servers),
 	}
 	if d.includeSystemPromptAppend() && staticPrefix != "" {
-		params.Meta = buildSystemPromptMetaWithNamespace(d.systemPromptMetaNamespace(), staticPrefix)
+		params.Meta = BuildSystemPromptMetaWithNamespace(staticPrefix, d.systemPromptMetaNamespace())
 	}
 	var res SessionIDResult
 	if err := d.worker.Call(ctx, "session/new", params, &res); err != nil {
@@ -323,7 +303,7 @@ func (d *acpStdioDriver) sessionLoad(ctx context.Context, acpSessionID, cwd stri
 		MCPServers: CanonicalizeMCPServers(servers),
 	}
 	if d.includeSystemPromptAppend() && staticPrefix != "" {
-		params.Meta = buildSystemPromptMetaWithNamespace(d.systemPromptMetaNamespace(), staticPrefix)
+		params.Meta = BuildSystemPromptMetaWithNamespace(staticPrefix, d.systemPromptMetaNamespace())
 	}
 	var res SessionIDResult
 	if err := d.worker.Call(ctx, "session/load", params, &res); err != nil {
