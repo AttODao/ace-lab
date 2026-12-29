@@ -4295,3 +4295,345 @@ func TestProseSecretAndBestEffortSkillStaging(t *testing.T) {
 		t.Fatalf("stale skills mount dir must be removed on fatal error, stat err=%v", serr)
 	}
 }
+
+func TestOwnerProfileFileThreeTierPrecedence(t *testing.T) {
+	// Tier 0 OWNER_PROFILE.md precedence:
+	//   1. <knowledgeDir>/OWNER_PROFILE.md -> Source "knowledge_dir"
+	//   2. LoadOptions.OwnerProfileFile    -> Source "plugin"
+	//   3. <configDir>/OWNER_PROFILE.md    -> Source "config_dir"
+	writeOwner := func(t *testing.T, dir, body string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		path := filepath.Join(dir, "OWNER_PROFILE.md")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writePluginOwner := func(t *testing.T, body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "plugin-OWNER_PROFILE.md")
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatalf("write plugin owner profile %s: %v", path, err)
+		}
+		return path
+	}
+
+	knowBody := "# Owner\nKnowledge-dir owner profile.\n"
+	pluginBody := "# Owner\nPlugin owner profile.\n"
+	cfgBody := "# Owner\nConfig-dir owner profile.\n"
+
+	cases := []struct {
+		name       string
+		knowOwner  string
+		pluginBody string
+		pluginGone bool
+		cfgOwner   string
+		wantBody   string
+		wantSource string
+	}{
+		{
+			name:       "knowledge_dir_beats_plugin_and_config_dir",
+			knowOwner:  knowBody,
+			pluginBody: pluginBody,
+			cfgOwner:   cfgBody,
+			wantBody:   knowBody,
+			wantSource: "knowledge_dir",
+		},
+		{
+			name:       "plugin_beats_config_dir_without_knowledge_dir_profile",
+			pluginBody: pluginBody,
+			cfgOwner:   cfgBody,
+			wantBody:   pluginBody,
+			wantSource: "plugin",
+		},
+		{
+			name:       "config_dir_used_when_plugin_file_missing",
+			pluginBody: pluginBody,
+			pluginGone: true,
+			cfgOwner:   cfgBody,
+			wantBody:   cfgBody,
+			wantSource: "config_dir",
+		},
+		{
+			name:       "config_dir_used_without_plugin_option",
+			cfgOwner:   cfgBody,
+			wantBody:   cfgBody,
+			wantSource: "config_dir",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			knowDir := t.TempDir()
+			cfgDir := t.TempDir()
+			if tc.knowOwner != "" {
+				writeOwner(t, knowDir, tc.knowOwner)
+			}
+			if tc.cfgOwner != "" {
+				writeOwner(t, cfgDir, tc.cfgOwner)
+			}
+			var loadOpts []knowledge.LoadOptions
+			switch {
+			case tc.pluginGone:
+				loadOpts = []knowledge.LoadOptions{{OwnerProfileFile: filepath.Join(t.TempDir(), "missing-OWNER_PROFILE.md")}}
+			case tc.pluginBody != "":
+				loadOpts = []knowledge.LoadOptions{{OwnerProfileFile: writePluginOwner(t, tc.pluginBody)}}
+			}
+
+			// 1. loadOwnerProfile resolution surfaced through LoadSessionKnowledge and the
+			//    assembled prompt context.
+			loaded, err := knowledge.LoadSessionKnowledge(knowDir, cfgDir, "", loadOpts...)
+			if err != nil {
+				t.Fatalf("LoadSessionKnowledge: %v", err)
+			}
+			wantTrimmed := strings.TrimSpace(tc.wantBody)
+			if loaded.OwnerProfile != wantTrimmed {
+				t.Fatalf("OwnerProfile = %q, want %q", loaded.OwnerProfile, wantTrimmed)
+			}
+			prefix := knowledge.BuildKnowledgeStaticPrefix("", loaded, false)
+			if !strings.Contains(prefix, "## Owner Profile\n"+wantTrimmed) {
+				t.Fatalf("prompt context missing winning owner profile %q: %q", wantTrimmed, prefix)
+			}
+			for _, loser := range []string{knowBody, pluginBody, cfgBody} {
+				loserTrimmed := strings.TrimSpace(loser)
+				if loserTrimmed == wantTrimmed {
+					continue
+				}
+				if strings.Contains(prefix, loserTrimmed) {
+					t.Fatalf("prompt context leaked losing owner profile %q: %q", loserTrimmed, prefix)
+				}
+			}
+
+			// 2. ReadKnowledgeInventory reports the same winner with the exact Source,
+			//    Exists, and untrimmed Content.
+			inv, err := knowledge.ReadKnowledgeInventory(knowDir, cfgDir, "", knowledge.LinterOptions{}, loadOpts...)
+			if err != nil {
+				t.Fatalf("ReadKnowledgeInventory: %v", err)
+			}
+			if !inv.OwnerProfile.Exists || inv.OwnerProfile.Source != tc.wantSource ||
+				inv.OwnerProfile.Content != tc.wantBody || inv.OwnerProfile.EstimatedTokens != knowledge.EstimateTokens(tc.wantBody) {
+				t.Fatalf("inventory owner profile = %+v, want source=%q content=%q", inv.OwnerProfile, tc.wantSource, tc.wantBody)
+			}
+		})
+	}
+
+	// 3. copyConfigFallbacksForStaging: staged lint validation stages the plugin
+	//    OwnerProfileFile when knowledgeDir lacks OWNER_PROFILE.md, prefers it over the
+	//    config-dir fallback, and never stages it when knowledgeDir already has one.
+	lintOpts := knowledge.LinterOptions{StaleTerms: []string{"StalePluginTerm"}}
+	pluginStaleBody := "# Owner\nPrompt mentions StalePluginTerm.\n"
+	ruleBody := "# Rule\nAlways verify before claiming done.\n"
+	stalePluginPath := writePluginOwner(t, pluginStaleBody)
+
+	// 3a. knowledgeDir has no OWNER_PROFILE.md, plugin profile trips a stale term, and the
+	//     config-dir fallback is clean: the staged lint must fail on the plugin profile.
+	stagedKnow := t.TempDir()
+	stagedCfg := t.TempDir()
+	writeOwner(t, stagedCfg, cfgBody)
+	if err := knowledge.WriteRule(stagedKnow, stagedCfg, "staged-plugin", ruleBody, lintOpts,
+		knowledge.LoadOptions{OwnerProfileFile: stalePluginPath}); !errors.Is(err, knowledge.ErrStaleTermFound) {
+		t.Fatalf("WriteRule(stale plugin owner profile) = %v, want ErrStaleTermFound", err)
+	}
+	if _, serr := os.Stat(filepath.Join(stagedKnow, "rules", "staged-plugin.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("failed staged lint must not commit the rule, stat err=%v", serr)
+	}
+
+	// 3b. Same dirs without the plugin option: only the clean config-dir fallback is staged,
+	//     so the write succeeds and no profile copy leaks into knowledgeDir.
+	if err := knowledge.WriteRule(stagedKnow, stagedCfg, "staged-config", ruleBody, lintOpts); err != nil {
+		t.Fatalf("WriteRule(config-dir fallback only): %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(stagedKnow, "OWNER_PROFILE.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("staged config-dir fallback must not leak into knowledgeDir, stat err=%v", serr)
+	}
+
+	// 3c. A knowledge-dir OWNER_PROFILE.md outranks the stale plugin profile during staging.
+	knowWithOwner := t.TempDir()
+	writeOwner(t, knowWithOwner, knowBody)
+	if err := knowledge.WriteRule(knowWithOwner, stagedCfg, "staged-knowledge", ruleBody, lintOpts,
+		knowledge.LoadOptions{OwnerProfileFile: stalePluginPath}); err != nil {
+		t.Fatalf("WriteRule(knowledge-dir owner profile outranks plugin): %v", err)
+	}
+}
+
+func TestOwnerProfileFileStagedRelativeLinksWhitespaceFallbackAndSymlinkRejection(t *testing.T) {
+	// 1. Staged WriteRule preserves valid relative markdown links in plugin OwnerProfileFile
+	//    (linted in-place with scanRoot = filepath.Dir(ownerPath)) while still rejecting broken links.
+	pluginDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(pluginDir, "sibling.md"), []byte("# Sibling Guide\n"), 0o644); err != nil {
+		t.Fatalf("write sibling.md: %v", err)
+	}
+	pluginOwner := filepath.Join(pluginDir, "OWNER_PROFILE.md")
+	if err := os.WriteFile(pluginOwner, []byte("# Owner\nConsult [guide](sibling.md).\n"), 0o644); err != nil {
+		t.Fatalf("write plugin OWNER_PROFILE.md: %v", err)
+	}
+
+	knowDir := t.TempDir()
+	cfgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, "OWNER_PROFILE.md"), []byte("# Config Owner\nFallback.\n"), 0o644); err != nil {
+		t.Fatalf("write config OWNER_PROFILE.md: %v", err)
+	}
+	const cleanRule = "# Rule\nAlways verify before claiming done.\n"
+	if err := knowledge.WriteRule(knowDir, cfgDir, "linked-via-load-opts", cleanRule, knowledge.LinterOptions{},
+		knowledge.LoadOptions{OwnerProfileFile: pluginOwner}); err != nil {
+		t.Fatalf("WriteRule(plugin OwnerProfileFile with valid relative link via LoadOptions): %v", err)
+	}
+	if err := knowledge.WriteRule(knowDir, cfgDir, "linked-via-linter-opts", cleanRule,
+		knowledge.LinterOptions{OwnerProfileFile: pluginOwner}); err != nil {
+		t.Fatalf("WriteRule(plugin OwnerProfileFile with valid relative link via LinterOptions): %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "OWNER_PROFILE.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("plugin OWNER_PROFILE.md must not be copied into knowledgeDir, stat err=%v", serr)
+	}
+
+	brokenPluginOwner := filepath.Join(pluginDir, "BROKEN_OWNER_PROFILE.md")
+	if err := os.WriteFile(brokenPluginOwner, []byte("# Owner\nSee [missing](missing.md).\n"), 0o644); err != nil {
+		t.Fatalf("write broken plugin OWNER_PROFILE.md: %v", err)
+	}
+	if err := knowledge.WriteRule(knowDir, cfgDir, "blocked-broken-link", cleanRule, knowledge.LinterOptions{},
+		knowledge.LoadOptions{OwnerProfileFile: brokenPluginOwner}); !errors.Is(err, knowledge.ErrBrokenMarkdownLink) {
+		t.Fatalf("WriteRule(broken plugin relative link) = %v, want ErrBrokenMarkdownLink", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "rules", "blocked-broken-link.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected WriteRule must not create rule file, stat err=%v", serr)
+	}
+
+	// 2. Whitespace-only <knowledgeDir>/OWNER_PROFILE.md falls back to opts.OwnerProfileFile
+	//    in LintKnowledgeDir, catching stale terms and counting tokens toward MaxAlwaysOnTokens.
+	wsKnow := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsKnow, "rules"), 0o755); err != nil {
+		t.Fatalf("mkdir wsKnow rules: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsKnow, "OWNER_PROFILE.md"), []byte("   \n\t\n"), 0o644); err != nil {
+		t.Fatalf("write whitespace OWNER_PROFILE.md: %v", err)
+	}
+	// Three unconditional rules totaling 2000 tokens (800 + 800 + 400).
+	for name, size := range map[string]int{"r1.md": 3200, "r2.md": 3200, "r3.md": 1600} {
+		if err := os.WriteFile(filepath.Join(wsKnow, "rules", name), []byte(strings.Repeat("r", size)), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	staleFallback := filepath.Join(t.TempDir(), "stale-owner.md")
+	if err := os.WriteFile(staleFallback, []byte("# Owner\nAvoid StaleFallbackTerm.\n"), 0o644); err != nil {
+		t.Fatalf("write stale fallback: %v", err)
+	}
+	staleRep, err := knowledge.LintKnowledgeDir(wsKnow, knowledge.LinterOptions{
+		StaleTerms:       []string{"StaleFallbackTerm"},
+		OwnerProfileFile: staleFallback,
+	})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(whitespace owner -> stale fallback) err: %v", err)
+	}
+	if !errors.Is(staleRep.Err(), knowledge.ErrStaleTermFound) {
+		t.Fatalf("LintKnowledgeDir(whitespace owner -> stale fallback) rep.Err() = %v, want ErrStaleTermFound", staleRep.Err())
+	}
+
+	// Exact MaxAlwaysOnTokens boundary: 2000 rule tokens + 400 owner tokens == 2400 (passes);
+	// 2000 + 401 == 2401 (fails with ErrKnowledgeBudgetExceeded).
+	exact400 := filepath.Join(t.TempDir(), "owner-400.md")
+	if err := os.WriteFile(exact400, []byte(strings.Repeat("a", 1600)), 0o644); err != nil {
+		t.Fatalf("write owner-400.md: %v", err)
+	}
+	okRep, err := knowledge.LintKnowledgeDir(wsKnow, knowledge.LinterOptions{OwnerProfileFile: exact400})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(exact 2400 boundary) err: %v", err)
+	}
+	if err := okRep.Err(); err != nil {
+		t.Fatalf("LintKnowledgeDir(exact 2400 boundary) rep.Err() = %v, want nil", err)
+	}
+	over401 := filepath.Join(t.TempDir(), "owner-401.md")
+	if err := os.WriteFile(over401, []byte(strings.Repeat("a", 1604)), 0o644); err != nil {
+		t.Fatalf("write owner-401.md: %v", err)
+	}
+	overRep, err := knowledge.LintKnowledgeDir(wsKnow, knowledge.LinterOptions{OwnerProfileFile: over401})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(2401 over budget) err: %v", err)
+	}
+	if !errors.Is(overRep.Err(), knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("LintKnowledgeDir(2401 over budget) rep.Err() = %v, want ErrKnowledgeBudgetExceeded", overRep.Err())
+	}
+
+	// Non-regular file (directory) at OwnerProfileFile and <knowledgeDir>/OWNER_PROFILE.md is rejected.
+	dirAsOwner := filepath.Join(t.TempDir(), "dir-owner")
+	if err := os.MkdirAll(dirAsOwner, 0o755); err != nil {
+		t.Fatalf("mkdir dirAsOwner: %v", err)
+	}
+	nonRegRep, err := knowledge.LintKnowledgeDir(wsKnow, knowledge.LinterOptions{OwnerProfileFile: dirAsOwner})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(non-regular fallback) err: %v", err)
+	}
+	if nonRegRep.Err() == nil || !strings.Contains(nonRegRep.Err().Error(), "owner_profile_non_regular") {
+		t.Fatalf("LintKnowledgeDir(non-regular fallback) rep.Err() = %v, want owner_profile_non_regular", nonRegRep.Err())
+	}
+	if _, err := knowledge.LoadSessionKnowledge(wsKnow, "", "", knowledge.LoadOptions{OwnerProfileFile: dirAsOwner}); err == nil {
+		t.Fatal("LoadSessionKnowledge(non-regular OwnerProfileFile) = nil, want error")
+	}
+	if _, err := knowledge.ReadKnowledgeInventory(wsKnow, "", "", knowledge.LinterOptions{}, knowledge.LoadOptions{OwnerProfileFile: dirAsOwner}); err == nil {
+		t.Fatal("ReadKnowledgeInventory(non-regular OwnerProfileFile) = nil, want error")
+	}
+
+	nonRegKnow := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(nonRegKnow, "OWNER_PROFILE.md"), 0o755); err != nil {
+		t.Fatalf("mkdir nonRegKnow OWNER_PROFILE.md: %v", err)
+	}
+	nonRegKnowRep, err := knowledge.LintKnowledgeDir(nonRegKnow, knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(non-regular knowledgeDir owner) err: %v", err)
+	}
+	if nonRegKnowRep.Err() == nil || !strings.Contains(nonRegKnowRep.Err().Error(), "owner_profile_non_regular") {
+		t.Fatalf("LintKnowledgeDir(non-regular knowledgeDir owner) rep.Err() = %v, want owner_profile_non_regular", nonRegKnowRep.Err())
+	}
+
+	// 3. Symlink at OwnerProfileFile (and <knowledgeDir>/OWNER_PROFILE.md) is rejected fail-closed
+	//    by LoadSessionKnowledge (loadOwnerProfile), ReadKnowledgeInventory, LintKnowledgeDir, and WriteRule.
+	outsideOwner := filepath.Join(t.TempDir(), "outside-owner.md")
+	if err := os.WriteFile(outsideOwner, []byte("# Outside\nShould never load through symlink.\n"), 0o644); err != nil {
+		t.Fatalf("write outside-owner.md: %v", err)
+	}
+	symPluginOwner := filepath.Join(t.TempDir(), "symlink-OWNER_PROFILE.md")
+	if err := os.Symlink(outsideOwner, symPluginOwner); err != nil {
+		t.Fatalf("symlink plugin OwnerProfileFile: %v", err)
+	}
+	emptyKnow := t.TempDir()
+	if _, err := knowledge.LoadSessionKnowledge(emptyKnow, "", "", knowledge.LoadOptions{OwnerProfileFile: symPluginOwner}); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("LoadSessionKnowledge(symlink OwnerProfileFile) = %v, want ErrSymlinkRejected", err)
+	}
+	if _, err := knowledge.ReadKnowledgeInventory(emptyKnow, "", "", knowledge.LinterOptions{}, knowledge.LoadOptions{OwnerProfileFile: symPluginOwner}); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("ReadKnowledgeInventory(symlink OwnerProfileFile) = %v, want ErrSymlinkRejected", err)
+	}
+	symLintRep, err := knowledge.LintKnowledgeDir(emptyKnow, knowledge.LinterOptions{OwnerProfileFile: symPluginOwner})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(symlink OwnerProfileFile) err: %v", err)
+	}
+	if !errors.Is(symLintRep.Err(), knowledge.ErrSymlinkRejected) {
+		t.Fatalf("LintKnowledgeDir(symlink OwnerProfileFile) rep.Err() = %v, want ErrSymlinkRejected", symLintRep.Err())
+	}
+	if err := knowledge.WriteRule(emptyKnow, "", "sym-blocked", cleanRule, knowledge.LinterOptions{},
+		knowledge.LoadOptions{OwnerProfileFile: symPluginOwner}); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteRule(symlink OwnerProfileFile) = %v, want ErrSymlinkRejected", err)
+	}
+	if _, serr := os.Stat(filepath.Join(emptyKnow, "rules", "sym-blocked.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected WriteRule on symlink OwnerProfileFile created rule file, stat err=%v", serr)
+	}
+
+	symKnow := t.TempDir()
+	if err := os.Symlink(outsideOwner, filepath.Join(symKnow, "OWNER_PROFILE.md")); err != nil {
+		t.Fatalf("symlink knowledgeDir OWNER_PROFILE.md: %v", err)
+	}
+	if _, err := knowledge.LoadSessionKnowledge(symKnow, "", ""); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("LoadSessionKnowledge(symlink knowledgeDir OWNER_PROFILE.md) = %v, want ErrSymlinkRejected", err)
+	}
+	if _, err := knowledge.ReadKnowledgeInventory(symKnow, "", "", knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("ReadKnowledgeInventory(symlink knowledgeDir OWNER_PROFILE.md) = %v, want ErrSymlinkRejected", err)
+	}
+	symKnowRep, err := knowledge.LintKnowledgeDir(symKnow, knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir(symlink knowledgeDir OWNER_PROFILE.md) err: %v", err)
+	}
+	if !errors.Is(symKnowRep.Err(), knowledge.ErrSymlinkRejected) {
+		t.Fatalf("LintKnowledgeDir(symlink knowledgeDir OWNER_PROFILE.md) rep.Err() = %v, want ErrSymlinkRejected", symKnowRep.Err())
+	}
+}

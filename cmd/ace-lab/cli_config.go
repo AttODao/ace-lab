@@ -132,6 +132,11 @@ func canonicalDirKey(dir string) string {
 
 func lintKnowledgeDirs(dcfg *config.DaemonConfig, configDir string, checkConfigDir bool, stderr io.Writer) error {
 	lintOpts := knowledge.LinterOptionsFromConfig(dcfg, nil)
+	// Thread the plugin-provided OWNER_PROFILE.md path so a plugin owner profile is linted
+	// for token budget, stale terms, and prose secrets even when knowledge_dir has none.
+	if dcfg != nil {
+		lintOpts.OwnerProfileFile = strings.TrimSpace(dcfg.OwnerProfileFile)
+	}
 	linted := make(map[string]bool)
 	lintDir := func(dir string, optsForDir knowledge.LinterOptions) error {
 		key := canonicalDirKey(dir)
@@ -165,7 +170,7 @@ func lintKnowledgeDirs(dcfg *config.DaemonConfig, configDir string, checkConfigD
 			return fmt.Errorf("check-config: stat knowledge_dir %s: %w", dcfg.KnowledgeDir, serr)
 		}
 	}
-	if checkConfigDir && configDir != "" && hasKnowledgeEntries(configDir) {
+	if checkConfigDir && configDir != "" && (hasKnowledgeEntries(configDir) || lintOpts.OwnerProfileFile != "") {
 		optsForDir := lintOpts
 		if dcfg.KnowledgeDir == "" || canonicalDirKey(configDir) != canonicalDirKey(dcfg.KnowledgeDir) {
 			optsForDir.VendorSkillsDir = ""

@@ -7,46 +7,18 @@
     isSessionBusy, activeEngineID, engineSupportsSteer, isPhoneViewport
   } = AceLab;
 
-  const VALID_SETTINGS_SECTIONS = new Set(['models', 'appearance', 'behavior', 'system']);
+  const VALID_SETTINGS_SECTIONS = new Set(['models', 'providers', 'plugins', 'behavior', 'appearance', 'runtime']);
   const VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'macros', 'rules']);
   const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'swarm', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
-  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
-  const SETTINGS_ENUM_FIELDS = new Set([
-    'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display'
-  ]);
-  const SETTINGS_BOOL_FIELDS = new Set([
-    'code_wrap', 'default_unattended', 'hide_flow_sessions', 'notify_sound'
-  ]);
-  const SETTINGS_CONCURRENCY_FIELDS = new Set([
-    'max_warm_workers', 'light_concurrency', 'heavy_concurrency'
-  ]);
-  const SETTINGS_RETENTION_META = {
-    flow_session_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_session_retention_hours', defaultFallback: 72 },
-    flow_node_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_node_retention_hours', defaultFallback: 168 },
-    flow_node_auto_dismiss_hours: { min: 1, max: 720, allowZero: false, defaultKey: 'default_flow_node_auto_dismiss_hours', defaultFallback: 24 },
-    session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 }
-  };
-  let settingsResetTimer = null;
   let lastSettingsOp = null;
 
-  function defaultRetentionValue(field) {
-    const meta = SETTINGS_RETENTION_META[field];
-    if (!meta) return 0;
-    const sys = (state.settingsPayload && state.settingsPayload.system_info) || null;
-    if (sys && typeof sys[meta.defaultKey] === 'number' && Number.isFinite(sys[meta.defaultKey])) {
-      const defNum = Math.trunc(sys[meta.defaultKey]);
-      if (meta.allowZero ? defNum >= 0 : defNum > 0) return defNum;
+  function normalizeSettingsSection(raw) {
+    if (typeof AceLab.normalizeSettingsSection === 'function') {
+      return AceLab.normalizeSettingsSection(raw);
     }
-    return meta.defaultFallback;
-  }
-
-  function currentRetentionEffective(field) {
-    const meta = SETTINGS_RETENTION_META[field];
-    if (!meta) return 0;
-    const s = state.settings || {};
-    const raw = Number(s[field] || 0);
-    if (Number.isInteger(raw) && raw > 0) return raw;
-    return defaultRetentionValue(field);
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'system') return 'runtime';
+    return VALID_SETTINGS_SECTIONS.has(s) ? s : '';
   }
 
   function ico(name, size) {
@@ -70,7 +42,7 @@
     } catch (err) {
       rawHash = '';
     }
-    const m = /^#(sessions|chat|flow|swarm(?:\/([A-Za-z0-9._-]+))?|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
+    const m = /^#(sessions|chat|flow|swarm(?:\/([A-Za-z0-9._-]+))?|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|providers|plugins|behavior|appearance|runtime|system))?)$/.exec(rawHash);
     if (!m) {
       return { view: 'chat', section: null, subtab: null, profileId: null, swarmId: null, explicit: false };
     }
@@ -90,7 +62,7 @@
     const swarmId = m[2] || null;
     const subtab = m[3] || null;
     const profileId = m[4] || null;
-    const section = m[5] || null;
+    const section = m[5] ? normalizeSettingsSection(m[5]) : null;
     if (view === 'sessions' && !isPhoneViewport()) {
       view = 'chat';
     }
@@ -116,8 +88,9 @@
         swarmId = optsOrSection.swarmId || null;
       }
       let nextHash = `#${view}`;
-      if (view === 'settings' && section && VALID_SETTINGS_SECTIONS.has(section)) {
-        nextHash = `#settings/${section}`;
+      const normSec = view === 'settings' ? normalizeSettingsSection(section) : '';
+      if (view === 'settings' && normSec && VALID_SETTINGS_SECTIONS.has(normSec)) {
+        nextHash = `#settings/${normSec}`;
       } else if (view === 'knowledge' && subtab && VALID_KNOWLEDGE_SUBTABS.has(subtab)) {
         nextHash = `#knowledge/${subtab}`;
       } else if (view === 'profiles' && typeof profileId === 'string' && profileId.trim() !== '') {
@@ -137,21 +110,9 @@
     }
   }
 
-  function disarmSettingsReset() {
-    if (settingsResetTimer) {
-      clearTimeout(settingsResetTimer);
-      settingsResetTimer = null;
-    }
-    if (state.settingsResetArmedUntil > 0) {
-      state.settingsResetArmedUntil = 0;
-      if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
-        AceLab.renderSettingsView();
-      }
-    }
-  }
-
   function dispatchSettingsPatch(partialPatch) {
     lastSettingsOp = { kind: 'patch', patch: partialPatch };
+    state.lastSettingsOp = lastSettingsOp;
     if (typeof AceLab.patchSettings === 'function') {
       return AceLab.patchSettings(partialPatch);
     }
@@ -164,7 +125,7 @@
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     const prevView = state.view;
     if (prevView === 'settings' && v !== 'settings') {
-      disarmSettingsReset();
+      if (typeof AceLab.disarmSettingsReset === 'function') AceLab.disarmSettingsReset();
     }
     if (prevView === 'flow' && v !== 'flow') {
       state.flowNeedsInitialNowScroll = true;
@@ -179,8 +140,11 @@
         state.flowNeedsInitialNowScroll = true;
       }
     }
-    if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
-      state.settingsSection = options.section;
+    if (v === 'settings' && options.section) {
+      const normSec = normalizeSettingsSection(options.section);
+      if (normSec && VALID_SETTINGS_SECTIONS.has(normSec)) {
+        state.settingsSection = normSec;
+      }
     }
     const validSubtab = options.subtab && VALID_KNOWLEDGE_SUBTABS.has(options.subtab) ? options.subtab : null;
     if (v === 'knowledge' && validSubtab) {
@@ -233,9 +197,12 @@
         Promise.resolve(AceLab.loadSwarms()).catch((err) => showToast((err && err.message) || String(err), true));
       }
     }
-    if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
-      if (typeof AceLab.scrollToSettingsSection === 'function') {
-        AceLab.scrollToSettingsSection(options.section);
+    if (v === 'settings' && options.section) {
+      const normScrollSec = normalizeSettingsSection(options.section);
+      if (normScrollSec && VALID_SETTINGS_SECTIONS.has(normScrollSec)) {
+        if (typeof AceLab.scrollToSettingsSection === 'function') {
+          AceLab.scrollToSettingsSection(normScrollSec);
+        }
       }
     }
   }
@@ -425,7 +392,7 @@
           return;
         }
         if (state.settingsResetArmedUntil > 0) {
-          disarmSettingsReset();
+          if (typeof AceLab.disarmSettingsReset === 'function') AceLab.disarmSettingsReset();
           return;
         }
         if (state.view === 'flow' && state.selectedNodeId) {
@@ -504,9 +471,6 @@
       if (evt.target && evt.target.id === 'inline-rename-in' && state.renamingSid) {
         AceLab.commitInlineRename(evt.target);
       }
-      if (evt.target && evt.target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
-        disarmSettingsReset();
-      }
       AceLab.hideHandoffReplyPreview(evt);
     });
 
@@ -573,35 +537,6 @@
       if (evt.target.id === 'project-filter' || (evt.target.dataset && evt.target.dataset.phoneFilter === '1')) {
         state.projectFilter = evt.target.value || 'ALL';
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
-        return;
-      }
-      if (evt.target && evt.target.dataset && evt.target.dataset.settingsRetentionField) {
-        const field = String(evt.target.dataset.settingsRetentionField || '').trim();
-        const meta = SETTINGS_RETENTION_META[field];
-        if (!meta) return;
-        const curEff = currentRetentionEffective(field);
-        const rawText = String(evt.target.value !== undefined ? evt.target.value : '').trim();
-        const validInt = /^\d+$/.test(rawText);
-        const parsed = validInt ? Number(rawText) : Number.NaN;
-        const inRange = validInt && Number.isInteger(parsed) && (
-          (meta.allowZero && parsed === 0) || (parsed >= meta.min && parsed <= meta.max)
-        );
-        if (!inRange) {
-          evt.target.value = String(curEff);
-          const errMsg = typeof AceLab.t === 'function'
-            ? AceLab.t('settings.retention.invalid_range', { min: meta.min, max: meta.max })
-            : `Enter a whole number between ${meta.min} and ${meta.max} hours.`;
-          showToast(errMsg, true);
-          if (typeof AceLab.renderSettingsView === 'function') {
-            AceLab.renderSettingsView();
-          }
-          return;
-        }
-        evt.target.value = String(parsed);
-        if (parsed !== curEff && typeof AceLab.patchSettings === 'function') {
-          const patchVal = (!meta.allowZero && parsed === defaultRetentionValue(field)) ? 0 : parsed;
-          Promise.resolve(dispatchSettingsPatch({ [field]: patchVal })).catch((err) => showToast((err && err.message) || String(err), true));
-        }
         return;
       }
     });
@@ -755,116 +690,6 @@
     });
   }
 
-  function findSettingsSlotView(slotName) {
-    const slots = state.settingsPayload && Array.isArray(state.settingsPayload.feature_slots)
-      ? state.settingsPayload.feature_slots
-      : [];
-    return slots.find((s) => s && s.slot === slotName) || null;
-  }
-
-  function currentSlotBinding(slotName) {
-    const slotView = findSettingsSlotView(slotName);
-    const localOv = state.settings && state.settings.feature_models && state.settings.feature_models[slotName];
-    if (localOv && localOv.model) {
-      return {
-        engine_id: localOv.engine || (slotView && slotView.effective && slotView.effective.engine_id) || '',
-        model_id: localOv.model,
-        behavior_profile_id: localOv.behavior_profile || (slotView && slotView.effective && slotView.effective.behavior_profile_id) || '',
-        effort: localOv.effort || ''
-      };
-    }
-    if (slotView && slotView.effective && slotView.effective.model_id) {
-      return {
-        engine_id: slotView.effective.engine_id || '',
-        model_id: slotView.effective.model_id || '',
-        behavior_profile_id: slotView.effective.behavior_profile_id || '',
-        effort: slotView.effective.effort || ''
-      };
-    }
-    if (slotView && slotView.baseline && slotView.baseline.model_id) {
-      return {
-        engine_id: slotView.baseline.engine_id || '',
-        model_id: slotView.baseline.model_id || '',
-        behavior_profile_id: slotView.baseline.behavior_profile_id || '',
-        effort: slotView.baseline.effort || ''
-      };
-    }
-    return { engine_id: '', model_id: '', behavior_profile_id: '', effort: '' };
-  }
-
-  function openSettingsModelPopover(slotName, anchorEl) {
-    if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
-    const slotView = findSettingsSlotView(slotName);
-    const isOverridden = Boolean(
-      (slotView && slotView.overridden) ||
-      (state.settings && state.settings.feature_models && state.settings.feature_models[slotName] && state.settings.feature_models[slotName].model)
-    );
-    const cur = currentSlotBinding(slotName);
-    const base = (slotView && slotView.baseline) || {};
-    const baseLabel = base.display_name || base.model_id || '';
-    const rawChoices = typeof AceLab.settingsAvailableModels === 'function'
-      ? AceLab.settingsAvailableModels()
-      : (typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : []);
-    const choices = rawChoices.filter((m) => !(typeof AceLab.isReadOnlyModelChoice === 'function' && AceLab.isReadOnlyModelChoice(m)));
-
-    const defaultRow = `<button type="button" class="menu-item" data-action="settings-reset-slot" data-slot="${esc(slotName)}">
-      <span class="menu-item-col">
-        <span><strong>${esc(tr('settings.slot.use_config_default', 'Config default'))}</strong></span>
-        ${baseLabel ? `<span class="menu-item-sub">${esc(baseLabel)}</span>` : ''}
-      </span>
-      ${!isOverridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-    </button>`;
-
-    const modelRows = choices.length
-      ? choices.map((m) => {
-        const same = isOverridden && m.model_id === cur.model_id && (!cur.engine_id || !m.engine_id || m.engine_id === cur.engine_id);
-        const primaryLabel = m.display_name || m.model_id;
-        const metaParts = [];
-        if (m.display_name && m.display_name !== m.model_id) metaParts.push(m.model_id);
-        if (m.engine_id) metaParts.push(m.engine_id);
-        const capParts = [];
-        if (m.vision) capParts.push(`<span class="menu-item-meta">${esc('Vision')}</span>`);
-        if (m.steer) capParts.push(`<span class="menu-item-meta">${esc('Steer')}</span>`);
-        const subChunks = [];
-        if (metaParts.length) subChunks.push(`<span>${esc(metaParts.join(' · '))}</span>`);
-        if (capParts.length) subChunks.push(capParts.join(' · '));
-        const subHTML = subChunks.length ? `<span class="menu-item-sub">${subChunks.join(' · ')}</span>` : '';
-        return `<button type="button" class="menu-item" data-action="settings-select-model" data-slot="${esc(slotName)}" data-model-id="${esc(m.model_id)}" data-engine-id="${esc(m.engine_id || '')}" data-profile-id="${esc(m.behavior_profile_id || '')}" data-default-effort="${esc(m.default_effort || '')}">
-          <span class="menu-item-col">
-            <span><strong>${esc(primaryLabel)}</strong></span>
-            ${subHTML}
-          </span>
-          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-        </button>`;
-      }).join('')
-      : `<div class="sb-empty">${esc(tr('settings.slot.no_models', 'No models available in catalog.'))}</div>`;
-
-    const html = `<div class="menu-section-label">${esc(tr('settings.slot.model_label', 'Model'))}</div>${defaultRow}<div class="menu-sep"></div>${modelRows}`;
-    AceLab.openPopover(`settings-model-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 320 });
-  }
-
-  function openSettingsEffortPopover(slotName, anchorEl) {
-    if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
-    const cur = currentSlotBinding(slotName);
-    const choice = typeof AceLab.findSettingsModelChoice === 'function'
-      ? AceLab.findSettingsModelChoice(cur.model_id, cur.engine_id)
-      : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(cur.model_id, cur.engine_id) : null);
-    if (!choice || !Array.isArray(choice.efforts) || choice.efforts.length === 0) return;
-    const curEffort = typeof AceLab.resolveEffortForModel === 'function'
-      ? AceLab.resolveEffortForModel(choice, cur.effort || '')
-      : (cur.effort || '');
-    const fmt = typeof AceLab.formatEffortLabel === 'function' ? AceLab.formatEffortLabel : (e) => e;
-    const rows = choice.efforts.map((eff) => {
-      const same = eff === curEffort;
-      return `<button type="button" class="menu-item" data-action="settings-select-effort" data-slot="${esc(slotName)}" data-effort="${esc(eff)}">
-        <span class="menu-item-left"><span>${esc(fmt(eff) || eff)}</span></span>
-        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-      </button>`;
-    }).join('');
-    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort'))}</div>${rows}`;
-    AceLab.openPopover(`settings-effort-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 204 });
-  }
-
   AceLab.registerActions({
     'toggle-flow-sessions': () => {
       const next = !Boolean(state.hideFlowSessions);
@@ -881,261 +706,6 @@
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
       }
     },
-    'settings-nav': (target) => {
-      const sec = String((target && target.dataset && target.dataset.section) || '').trim();
-      if (!VALID_SETTINGS_SECTIONS.has(sec)) return;
-      state.settingsSection = sec;
-      if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-      syncViewHash('settings', sec);
-      if (typeof AceLab.scrollToSettingsSection === 'function') AceLab.scrollToSettingsSection(sec);
-    },
-    'settings-set-theme': (target) => {
-      const theme = String((target && target.dataset && target.dataset.theme) || '').trim();
-      if (!theme) return;
-      dispatchSettingsPatch({ theme });
-    },
-    'settings-set-field': (target) => {
-      const field = String((target && target.dataset && target.dataset.field) || '').trim();
-      const val = String((target && target.dataset && target.dataset.val) || '').trim();
-      if (!SETTINGS_ENUM_FIELDS.has(field) || !val) return;
-      dispatchSettingsPatch({ [field]: val });
-    },
-    'settings-toggle-field': (target) => {
-      const field = String((target && target.dataset && target.dataset.field) || '').trim();
-      if (!SETTINGS_BOOL_FIELDS.has(field)) return;
-      const next = !(state.settings && state.settings[field]);
-      if (field === 'hide_flow_sessions') {
-        AceLab.setHideFlowSessions(next);
-        const cb = el('palette-hide-flow-cb');
-        if (cb) cb.checked = next;
-        if (state.searchQuery.trim() !== '' || state.includeArchive) {
-          AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
-        } else {
-          AceLab.renderSidebar();
-        }
-      }
-      dispatchSettingsPatch({ [field]: next });
-    },
-    'settings-step-concurrency': (target) => {
-      const ds = (target && target.dataset) || {};
-      const field = String(ds.field || '').trim();
-      if (!SETTINGS_CONCURRENCY_FIELDS.has(field)) return;
-      const dir = Number(ds.dir || 0);
-      const min = Number(ds.min || 1);
-      const max = Number(ds.max || 16);
-      const eff = Number(ds.eff || min);
-      if (!Number.isFinite(dir) || !Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(eff)) return;
-      const next = Math.max(min, Math.min(max, eff + dir));
-      if (next !== eff && typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(dispatchSettingsPatch({ [field]: next })).catch((err) => showToast((err && err.message) || String(err), true));
-      }
-    },
-    'settings-reset-concurrency': (target) => {
-      const ds = (target && target.dataset) || {};
-      const field = String(ds.field || '').trim();
-      if (!SETTINGS_CONCURRENCY_FIELDS.has(field)) return;
-      if (typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(dispatchSettingsPatch({ [field]: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
-      }
-    },
-    'settings-reset-retention': (target) => {
-      const ds = (target && target.dataset) || {};
-      const field = String(ds.field || '').trim();
-      if (!Object.prototype.hasOwnProperty.call(SETTINGS_RETENTION_META, field)) return;
-      if (typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(dispatchSettingsPatch({ [field]: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
-      }
-    },
-    'settings-toggle-notify-browser': () => {
-      const cur = Boolean(state.settings && state.settings.notify_browser);
-      if (cur) {
-        dispatchSettingsPatch({ notify_browser: false });
-        return;
-      }
-      let NotifCtor = null;
-      try {
-        NotifCtor = (typeof Notification !== 'undefined' && Notification) ||
-          (typeof window !== 'undefined' && window && window.Notification) ||
-          null;
-      } catch (err) {
-        NotifCtor = null;
-      }
-      if (typeof NotifCtor !== 'function') {
-        showToast(tr('settings.toast.notify_unavailable', 'Browser notifications are unavailable in this browser.'), true);
-        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-        return;
-      }
-      if (NotifCtor.permission === 'granted') {
-        dispatchSettingsPatch({ notify_browser: true });
-        showToast(tr('settings.toast.notify_enabled', 'Browser notifications enabled'));
-        return;
-      }
-      if (NotifCtor.permission === 'denied') {
-        showToast(tr('settings.toast.notify_denied', 'Browser notifications are blocked in browser permissions.'), true);
-        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-        return;
-      }
-      if (typeof NotifCtor.requestPermission !== 'function') {
-        showToast(tr('settings.toast.notify_unavailable', 'Browser notifications are unavailable in this browser.'), true);
-        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-        return;
-      }
-      let permResult;
-      try {
-        permResult = NotifCtor.requestPermission();
-      } catch (err) {
-        showToast(tr('settings.toast.notify_not_granted', 'Browser notification permission was not granted.'), true);
-        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-        return;
-      }
-      Promise.resolve(permResult).then((perm) => {
-        if (perm === 'granted') {
-          dispatchSettingsPatch({ notify_browser: true });
-          showToast(tr('settings.toast.notify_enabled', 'Browser notifications enabled'));
-        } else {
-          showToast(tr('settings.toast.notify_not_granted', 'Browser notification permission was not granted.'), true);
-          if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-        }
-      }).catch(() => {
-        showToast(tr('settings.toast.notify_not_granted', 'Browser notification permission was not granted.'), true);
-        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-      });
-    },
-    'settings-test-notify': () => {
-      let NotifCtor = null;
-      try {
-        NotifCtor = (typeof Notification !== 'undefined' && Notification) ||
-          (typeof window !== 'undefined' && window && window.Notification) ||
-          null;
-      } catch (err) {
-        NotifCtor = null;
-      }
-      if (typeof NotifCtor !== 'function' || NotifCtor.permission !== 'granted') {
-        showToast(tr('settings.toast.notify_need_permission', 'Grant browser notification permission first.'), true);
-        return;
-      }
-      const title = tr('settings.toast.notify_test_title', tr('settings.notify_test.title', 'ace-lab notification test'));
-      const body = tr('settings.toast.notify_test_body', tr('settings.notify_test.body', 'Browser notifications are working.'));
-      if (typeof AceLab.triggerBrowserNotification === 'function') {
-        AceLab.triggerBrowserNotification(title, body, { forceBrowser: true });
-      }
-      showToast(tr('settings.toast.notify_test_sent', 'Test notification sent'));
-    },
-    'settings-test-sound': () => {
-      const played = typeof AceLab.playNotificationChime === 'function' && AceLab.playNotificationChime();
-      if (played) {
-        showToast(tr('settings.toast.sound_played', 'Notification chime played'));
-      } else {
-        showToast(tr('settings.toast.sound_unavailable', 'Audio playback unavailable in this browser.'), true);
-      }
-    },
-    'settings-open-model': (target) => {
-      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
-      openSettingsModelPopover(slot, target);
-    },
-    'settings-open-effort': (target) => {
-      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
-      openSettingsEffortPopover(slot, target);
-    },
-    'settings-select-model': (target) => {
-      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
-      const modelId = String((target && target.dataset && target.dataset.modelId) || '').trim();
-      const engineId = String((target && target.dataset && target.dataset.engineId) || '').trim();
-      const profileId = String((target && target.dataset && target.dataset.profileId) || '').trim();
-      if (!VALID_FEATURE_SLOTS.has(slot) || !modelId) return;
-      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-      const choice = typeof AceLab.findSettingsModelChoice === 'function'
-        ? AceLab.findSettingsModelChoice(modelId, engineId)
-        : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(modelId, engineId) : null);
-      const cur = currentSlotBinding(slot);
-      const sameModel = Boolean(cur && cur.model_id === modelId && (!engineId || cur.engine_id === engineId));
-      const preferredEffort = sameModel
-        ? (cur.effort || '')
-        : ((target.dataset && target.dataset.defaultEffort) || (choice && choice.default_effort) || '');
-      const resolvedEffort = choice && typeof AceLab.resolveEffortForModel === 'function'
-        ? AceLab.resolveEffortForModel(choice, preferredEffort)
-        : '';
-      dispatchSettingsPatch({
-        feature_models: {
-          [slot]: {
-            engine: engineId || (choice && choice.engine_id) || '',
-            model: modelId,
-            behavior_profile: profileId || (choice && choice.behavior_profile_id) || '',
-            effort: resolvedEffort || ''
-          }
-        }
-      });
-    },
-    'settings-select-effort': (target) => {
-      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
-      const effort = String((target && target.dataset && target.dataset.effort) || '').trim().toLowerCase();
-      if (!VALID_FEATURE_SLOTS.has(slot) || !effort) return;
-      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-      const cur = currentSlotBinding(slot);
-      if (!cur.model_id) return;
-      dispatchSettingsPatch({
-        feature_models: {
-          [slot]: {
-            engine: cur.engine_id || '',
-            model: cur.model_id,
-            behavior_profile: cur.behavior_profile_id || '',
-            effort
-          }
-        }
-      });
-    },
-    'settings-reset-slot': (target) => {
-      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
-      if (!VALID_FEATURE_SLOTS.has(slot)) return;
-      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      dispatchSettingsPatch({ feature_models: { [slot]: null } });
-    },
-    'settings-reset-all': (target) => {
-      const now = Date.now();
-      const isArmed = Boolean(target && target.dataset && target.dataset.armed === '1' && state.settingsResetArmedUntil > now);
-      if (!isArmed) {
-        if (settingsResetTimer) {
-          clearTimeout(settingsResetTimer);
-          settingsResetTimer = null;
-        }
-        state.settingsResetArmedUntil = now + 3000;
-        settingsResetTimer = setTimeout(() => {
-          settingsResetTimer = null;
-          disarmSettingsReset();
-        }, 3000);
-        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-        const btn = el('settings-reset-all-btn');
-        if (btn && typeof btn.focus === 'function') btn.focus();
-        return;
-      }
-      if (settingsResetTimer) {
-        clearTimeout(settingsResetTimer);
-        settingsResetTimer = null;
-      }
-      state.settingsResetArmedUntil = 0;
-      lastSettingsOp = { kind: 'reset' };
-      if (typeof AceLab.resetAllSettings === 'function') {
-        AceLab.resetAllSettings().then((resp) => {
-          if (resp) {
-            const doneMsg = typeof AceLab.t === 'function' ? AceLab.t('settings.reset.done') : 'All settings reset to defaults';
-            showToast(doneMsg);
-          }
-        });
-      }
-    },
-    'settings-retry-save': () => {
-      if (lastSettingsOp && lastSettingsOp.kind === 'reset' && typeof AceLab.resetAllSettings === 'function') {
-        AceLab.resetAllSettings();
-        return;
-      }
-      if (lastSettingsOp && lastSettingsOp.kind === 'patch' && lastSettingsOp.patch) {
-        dispatchSettingsPatch(lastSettingsOp.patch);
-        return;
-      }
-      if (typeof AceLab.loadSettings === 'function') {
-        AceLab.loadSettings().catch((err) => showToast(err.message, true));
-      }
-    },
     'open-more-nav': (target) => {
       if (typeof AceLab.openMobileMorePopover === 'function') {
         AceLab.openMobileMorePopover(target || el('bnav-more-btn'));
@@ -1147,15 +717,6 @@
       if (VALID_NAV_VIEWS.has(nextView)) {
         switchView(nextView);
       }
-    },
-    'settings-open-profiles': () => {
-      switchView('profiles');
-    },
-    'settings-open-tasks': () => {
-      switchView('tasks');
-    },
-    'settings-open-ops': () => {
-      switchView('tasks');
     }
   });
 

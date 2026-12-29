@@ -116,6 +116,16 @@ type Options struct {
 	// WebhookProviders registers or overrides named webhook providers mounted
 	// at POST /api/v1/webhooks/{provider} (with "forgejo" pre-registered).
 	WebhookProviders map[string]WebhookProvider
+
+	// BaseModelsDirs and ExtraPluginDirs mirror the daemon's plugin discovery
+	// roots so settings dry-run validation resolves the same plugin graph.
+	BaseModelsDirs  []string
+	ExtraPluginDirs []string
+	// PluginBootFallbackError records a non-fatal plugin boot failure surfaced
+	// to the settings UI so operators can see degraded plugin state.
+	PluginBootFallbackError string
+	// CredentialProbeClient performs outbound engine credential probes.
+	CredentialProbeClient *http.Client
 }
 
 // Server serves /api/v1/*, WebSocket /api/v1/stream, optional static SPA assets,
@@ -156,6 +166,11 @@ type Server struct {
 
 	extraRouteGroups []func(*http.ServeMux)
 	webhookProviders map[string]WebhookProvider
+
+	baseModelsDirs          []string
+	extraPluginDirs         []string
+	pluginBootFallbackError string
+	credentialProbeClient   *http.Client
 
 	draining atomic.Bool
 
@@ -316,6 +331,10 @@ func New(opts Options) (*Server, error) {
 		compatMux:             http.NewServeMux(),
 		ipcMux:                http.NewServeMux(),
 	}
+	s.baseModelsDirs = slices.Clone(opts.BaseModelsDirs)
+	s.extraPluginDirs = slices.Clone(opts.ExtraPluginDirs)
+	s.pluginBootFallbackError = opts.PluginBootFallbackError
+	s.credentialProbeClient = opts.CredentialProbeClient
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
 	} else {
@@ -845,6 +864,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	s.mux.HandleFunc("PATCH /api/v1/settings", s.handlePatchSettings)
 	s.mux.HandleFunc("DELETE /api/v1/settings", s.handleDeleteSettings)
+	s.mux.HandleFunc("PUT /api/v1/settings/credentials/{engineID}", s.handlePutEngineCredential)
+	s.mux.HandleFunc("DELETE /api/v1/settings/credentials/{engineID}", s.handleDeleteEngineCredential)
+	s.mux.HandleFunc("POST /api/v1/settings/credentials/{engineID}/test", s.handleTestEngineCredential)
 
 	s.registerSessionRoutes()
 	s.registerProjectRoutes()
@@ -1365,13 +1387,69 @@ type settingsSystemInfoView struct {
 }
 
 type settingsResponse struct {
-	Revision         int64                  `json:"revision"`
-	Settings         config.UserSettings    `json:"settings"`
-	Defaults         config.UserSettings    `json:"defaults"`
-	DefaultChatModel chatModelView          `json:"default_chat_model"`
-	FeatureSlots     []featureSlotView      `json:"feature_slots"`
-	AvailableModels  []modelCatalogItemView `json:"available_models"`
-	SystemInfo       settingsSystemInfoView `json:"system_info"`
+	Revision                int64                  `json:"revision"`
+	Settings                config.UserSettings    `json:"settings"`
+	Defaults                config.UserSettings    `json:"defaults"`
+	DefaultChatModel        chatModelView          `json:"default_chat_model"`
+	FeatureSlots            []featureSlotView      `json:"feature_slots"`
+	AvailableModels         []modelCatalogItemView `json:"available_models"`
+	ReviewAvailableModels   []modelCatalogItemView `json:"review_available_models"`
+	EngineCredentials       []engineCredentialView `json:"engine_credentials"`
+	Plugins                 []pluginView           `json:"plugins"`
+	PluginBootFallbackError string                 `json:"plugin_boot_fallback_error,omitempty"`
+	SystemInfo              settingsSystemInfoView `json:"system_info"`
+}
+
+// pluginView is the settings wire representation of a discovered drop-in plugin.
+type pluginView struct {
+	ID                   string   `json:"id"`
+	Version              string   `json:"version"`
+	Category             string   `json:"category"`
+	Description          string   `json:"description,omitempty"`
+	Enabled              bool     `json:"enabled"`
+	ManifestEnabled      bool     `json:"manifest_enabled"`
+	SavedEnabled         bool     `json:"saved_enabled"`
+	PendingRestart       bool     `json:"pending_restart"`
+	ProvidedEngines      []string `json:"provided_engines"`
+	ProvidedModelsCount  int      `json:"provided_models_count"`
+	ProvidedBucketsCount int      `json:"provided_buckets_count"`
+	ProvidedPresetsCount int      `json:"provided_presets_count"`
+	ProvidedJobsCount    int      `json:"provided_jobs_count"`
+	HasCredentials       bool     `json:"has_credentials"`
+}
+
+// buildPluginViews renders every discovered plugin with its effective runtime
+// enablement, the persisted override (when any), and whether a restart is
+// required for the saved override to take effect.
+func (s *Server) buildPluginViews(cur config.UserSettings) []pluginView {
+	out := make([]pluginView, 0, len(s.bundle.Plugins))
+	for _, p := range s.bundle.Plugins {
+		engines := p.ProvidedEngines
+		if engines == nil {
+			engines = []string{}
+		}
+		saved := p.ManifestEnabled
+		if v, ok := cur.PluginEnabled[p.ID]; ok {
+			saved = v
+		}
+		out = append(out, pluginView{
+			ID:                   p.ID,
+			Version:              p.Version,
+			Category:             p.Category,
+			Description:          p.Description,
+			Enabled:              p.Enabled,
+			ManifestEnabled:      p.ManifestEnabled,
+			SavedEnabled:         saved,
+			PendingRestart:       saved != p.Enabled,
+			ProvidedEngines:      engines,
+			ProvidedModelsCount:  p.ProvidedModelsCount,
+			ProvidedBucketsCount: p.ProvidedBucketsCount,
+			ProvidedPresetsCount: p.ProvidedPresetsCount,
+			ProvidedJobsCount:    p.ProvidedJobsCount,
+			HasCredentials:       p.HasCredentials,
+		})
+	}
+	return out
 }
 
 func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
@@ -1379,7 +1457,7 @@ func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
 	vision := b.Vision
 	effort := strings.TrimSpace(b.DefaultEffort)
 	effBundle := s.effectiveBundle()
-	if cat, hasCat := effBundle.FindModelCatalogEntry(b.Engine, b.Model); hasCat {
+	if cat, hasCat := findReviewModelCatalogEntry(&effBundle, b.Engine, b.Model); hasCat {
 		if dn := strings.TrimSpace(cat.DisplayName); dn != "" {
 			displayName = dn
 		}
@@ -1398,6 +1476,144 @@ func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
 		Effort:            effort,
 		Vision:            vision,
 	}
+}
+
+type reviewModelCatalogProvider interface {
+	ResolvedReviewModelCatalog() []config.ModelCatalogEntry
+}
+
+func resolveReviewModelCatalog(bundle *config.Bundle) []config.ModelCatalogEntry {
+	if bundle == nil {
+		return nil
+	}
+	if p, ok := any(bundle).(reviewModelCatalogProvider); ok {
+		return p.ResolvedReviewModelCatalog()
+	}
+	entries := bundle.ResolvedModelCatalog()
+	baseCount := len(entries)
+	out := make([]config.ModelCatalogEntry, 0, baseCount+len(bundle.Routing.Roles)+len(bundle.Routing.OptionalProfiles))
+	type engModelKey struct {
+		engine string
+		model  string
+	}
+	indexByKey := make(map[engModelKey]int, baseCount)
+	for _, entry := range entries {
+		indexByKey[engModelKey{engine: entry.Engine, model: entry.Model}] = len(out)
+		out = append(out, entry)
+	}
+	appendRoleBinding := func(rb config.RoleBinding) {
+		if strings.TrimSpace(rb.Engine) == "" || strings.TrimSpace(rb.Model) == "" {
+			return
+		}
+		key := engModelKey{engine: rb.Engine, model: rb.Model}
+		if idx, exists := indexByKey[key]; exists {
+			if idx >= baseCount {
+				if eff := strings.TrimSpace(rb.DefaultEffort); eff != "" {
+					if out[idx].DefaultEffort == "" {
+						out[idx].DefaultEffort = eff
+					}
+					if !slices.Contains(out[idx].Efforts, eff) {
+						out[idx].Efforts = append(out[idx].Efforts, eff)
+					}
+				}
+				if (out[idx].Vision == nil || !*out[idx].Vision) && rb.Vision {
+					v := true
+					out[idx].Vision = &v
+				}
+			}
+			return
+		}
+		var visionPtr *bool
+		if rb.Vision {
+			v := true
+			visionPtr = &v
+		}
+		var efforts []string
+		eff := strings.TrimSpace(rb.DefaultEffort)
+		if eff != "" {
+			efforts = []string{eff}
+		}
+		indexByKey[key] = len(out)
+		out = append(out, config.ModelCatalogEntry{
+			Model:           rb.Model,
+			Engine:          rb.Engine,
+			BehaviorProfile: rb.BehaviorProfile,
+			Efforts:         efforts,
+			DefaultEffort:   eff,
+			Vision:          visionPtr,
+		})
+	}
+	for _, role := range []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast, config.RoleReviewer} {
+		if rb, ok := bundle.Routing.Roles[role]; ok {
+			appendRoleBinding(rb)
+		}
+	}
+	optKeys := make([]string, 0, len(bundle.Routing.OptionalProfiles))
+	for k := range bundle.Routing.OptionalProfiles {
+		optKeys = append(optKeys, k)
+	}
+	slices.Sort(optKeys)
+	for _, k := range optKeys {
+		appendRoleBinding(bundle.Routing.OptionalProfiles[k])
+	}
+	return out
+}
+
+func findReviewModelCatalogEntry(bundle *config.Bundle, engineID, modelID string) (config.ModelCatalogEntry, bool) {
+	if bundle == nil || modelID == "" {
+		return config.ModelCatalogEntry{}, false
+	}
+	for _, entry := range resolveReviewModelCatalog(bundle) {
+		if entry.Model != modelID {
+			continue
+		}
+		if engineID == "" || entry.Engine == engineID {
+			return entry, true
+		}
+	}
+	return config.ModelCatalogEntry{}, false
+}
+
+func (s *Server) buildReviewAvailableModelViews(bundle *config.Bundle) []modelCatalogItemView {
+	if bundle == nil {
+		return []modelCatalogItemView{}
+	}
+	entries := resolveReviewModelCatalog(bundle)
+	out := make([]modelCatalogItemView, 0, len(entries))
+	for _, entry := range entries {
+		displayName := strings.TrimSpace(entry.DisplayName)
+		if displayName == "" {
+			displayName = entry.Model
+		}
+		efforts := entry.Efforts
+		if efforts == nil {
+			efforts = []string{}
+		}
+		vision := entry.Vision != nil && *entry.Vision
+		supportsSteer := bundle.Engines.Engines[entry.Engine].SupportsMidTurnSteer
+		readOnly := false
+		if entry.BehaviorProfile != "" {
+			if prof, ok := bundle.Profiles[entry.BehaviorProfile]; ok {
+				readOnly = prof.EditStrategy.Mode == "read_only"
+			} else if effProf := s.EffectiveProfile(entry.BehaviorProfile, entry.Engine, entry.Model); effProf.EditStrategy.Mode == "read_only" {
+				readOnly = true
+			}
+		} else if effProf := s.EffectiveProfile("", entry.Engine, entry.Model); effProf.EditStrategy.Mode == "read_only" {
+			readOnly = true
+		}
+		out = append(out, modelCatalogItemView{
+			ModelID:              entry.Model,
+			DisplayName:          displayName,
+			EngineID:             entry.Engine,
+			BehaviorProfileID:    entry.BehaviorProfile,
+			Efforts:              efforts,
+			DefaultEffort:        entry.DefaultEffort,
+			SupportsMidTurnSteer: supportsSteer,
+			Vision:               vision,
+			ReadOnly:             readOnly,
+		})
+	}
+	return out
 }
 
 func (s *Server) defaultChatModelView(settings config.UserSettings) chatModelView {
@@ -1457,6 +1673,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		})
 	}
 	writableModels := s.writableAvailableModelViews()
+	reviewModels := s.buildReviewAvailableModelViews(&effBundle)
 	quotaMode := strings.TrimSpace(s.cfg.Quota.Mode)
 	if quotaMode == "" {
 		quotaMode = "budget_rate"
@@ -1471,12 +1688,16 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	defWarm, defLight, defHeavy := s.defaultConcurrency()
 	effWarm, effLight, effHeavy := s.effectiveConcurrencyFor(cleanCur)
 	return settingsResponse{
-		Revision:         rev,
-		Settings:         cleanCur,
-		Defaults:         config.DefaultUserSettings(),
-		DefaultChatModel: s.defaultChatModelView(cleanCur),
-		FeatureSlots:     slots,
-		AvailableModels:  writableModels,
+		Revision:                rev,
+		Settings:                cleanCur,
+		Defaults:                config.DefaultUserSettings(),
+		DefaultChatModel:        s.defaultChatModelView(cleanCur),
+		FeatureSlots:            slots,
+		AvailableModels:         writableModels,
+		ReviewAvailableModels:   reviewModels,
+		EngineCredentials:       s.buildEngineCredentialViews(),
+		Plugins:                 s.buildPluginViews(cleanCur),
+		PluginBootFallbackError: s.pluginBootFallbackError,
 		SystemInfo: settingsSystemInfoView{
 			EnginesCount:                       len(s.bundle.Engines.Engines),
 			ProjectsCount:                      projectsCount,
@@ -1581,6 +1802,8 @@ type patchSettingsRequest struct {
 	AutoAdjudicate            *bool                                   `json:"auto_adjudicate"`
 	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis"`
 	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs"`
+	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled"`
+	PluginEnabled             map[string]*bool                        `json:"plugin_enabled"`
 	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
 
@@ -1705,6 +1928,42 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 		}
 		next.PruneIdleEpochs = *req.PruneIdleEpochs
 	}
+	if req.ReviewSwarmEnabled != nil {
+		next.ReviewSwarmEnabled = *req.ReviewSwarmEnabled
+	}
+
+	if len(req.PluginEnabled) > 0 {
+		known := make(map[string]struct{}, len(s.bundle.Plugins))
+		for _, p := range s.bundle.Plugins {
+			known[p.ID] = struct{}{}
+		}
+		if next.PluginEnabled == nil {
+			next.PluginEnabled = make(map[string]bool)
+		}
+		ids := make([]string, 0, len(req.PluginEnabled))
+		for id := range req.PluginEnabled {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			if _, ok := known[id]; !ok {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_plugin", fmt.Errorf("unknown plugin %q", id)
+			}
+			val := req.PluginEnabled[id]
+			if val == nil {
+				delete(next.PluginEnabled, id)
+				continue
+			}
+			next.PluginEnabled[id] = *val
+		}
+		// Dry-run the plugin graph before persisting so a dependency or
+		// capability violation rejects the whole patch with zero side effects.
+		if s.configDir != "" {
+			if _, derr := config.LoadConfigBundleWithPluginOverrides(s.configDir, s.baseModelsDirs, s.extraPluginDirs, next.PluginEnabled); derr != nil {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "plugin_dependency_violation", derr
+			}
+		}
+	}
 
 	if len(req.FeatureModels) > 0 {
 		effBundle := s.effectiveBundle()
@@ -1735,7 +1994,15 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			reqProf := strings.TrimSpace(ovPtr.BehaviorProfile)
 			eng := reqEng
 			prof := reqProf
-			cat, hasCat := effBundle.FindModelCatalogEntry(reqEng, model)
+			var (
+				cat    config.ModelCatalogEntry
+				hasCat bool
+			)
+			if config.FeatureSlotAllowsReadOnly(slot) {
+				cat, hasCat = findReviewModelCatalogEntry(&effBundle, reqEng, model)
+			} else {
+				cat, hasCat = effBundle.FindModelCatalogEntry(reqEng, model)
+			}
 			if eng == "" && hasCat {
 				eng = strings.TrimSpace(cat.Engine)
 			}
@@ -1749,7 +2016,7 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			if !exists {
 				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_profile", fmt.Errorf("unknown behavior_profile %q for slot %q", prof, slot)
 			}
-			if profSpec.EditStrategy.Mode == "read_only" {
+			if profSpec.EditStrategy.Mode == "read_only" && !config.FeatureSlotAllowsReadOnly(slot) {
 				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_profile", fmt.Errorf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot)
 			}
 			eff := strings.TrimSpace(ovPtr.Effort)
@@ -1807,6 +2074,9 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, resp)
 }
 
+// resetUserSettings restores DefaultUserSettings. It deliberately resets only
+// persisted UserSettings rows: managed engine credentials stored under
+// <dataDir>/credentials/*.key are never deleted by DELETE /api/v1/settings.
 func (s *Server) resetUserSettings(ctx context.Context) (settingsResponse, error) {
 	s.settingsWriteMu.Lock()
 	defer s.settingsWriteMu.Unlock()

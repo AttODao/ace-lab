@@ -2657,6 +2657,411 @@ func TestSwarmHeterogeneousProfilesAndFallbackAddMemberCap(t *testing.T) {
 	})
 }
 
+// TestSwarmPhase2TimeoutAndACPStdioStepGuard verifies that swarm members always force
+// MCP-only tooling (DisableNativeTools), that subprocess (acp_stdio) members enforce the
+// per-turn MCP tool-step budget while openai_http members stay exempt, and that phase-2
+// adjudication applies swarm.phase2_timeout_s (5s here, not the 120s default) plus
+// SetSessionToolStepLimit(2).
+func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		phase2TimeoutSec = 5
+		phase1MaxSteps   = 4
+		stepDenialText   = "tool step budget exhausted"
+		readArgs         = `{"path":"pkg/auth.go"}`
+	)
+
+	type turnObs struct {
+		engineID           string
+		modelID            string
+		disableNativeTools bool
+		maxToolSteps       int
+		hasDeadline        bool
+		remaining          time.Duration
+		stepTexts          []string
+	}
+
+	var (
+		mu                     sync.Mutex
+		seen                   = make(map[string]turnObs)
+		baseDisableNativeTools bool
+	)
+	denialCount := func(texts []string) int {
+		n := 0
+		for _, tx := range texts {
+			if strings.Contains(tx, stepDenialText) {
+				n++
+			}
+		}
+		return n
+	}
+
+	var h *testSwarmHarness
+	handler := func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		cfg := call.Driver.cfg
+		memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+		callCount := phase1MaxSteps + 1
+		if memberKey == "anchor" && call.TurnSeq == 2 {
+			// Phase 2 caps the anchor at 2 counted MCP steps via SetSessionToolStepLimit(2).
+			callCount = 3
+		}
+		obs := turnObs{
+			engineID:           call.EngineID,
+			modelID:            call.ModelID,
+			disableNativeTools: cfg.Profile.EnginePassthrough.DisableNativeTools,
+			maxToolSteps:       call.MaxToolSteps,
+		}
+		if dl, dok := pctx.Deadline(); dok {
+			obs.hasDeadline = true
+			obs.remaining = time.Until(dl)
+		}
+		for i := 0; i < callCount; i++ {
+			res, cerr := h.mcpSrv.CallToolInProcess(pctx, call.SessionID, cfg.IPCToken, "ace_read", json.RawMessage(readArgs))
+			if cerr != nil {
+				return acp.SessionPromptResult{}, cerr
+			}
+			text := ""
+			if len(res.Content) > 0 {
+				text = res.Content[0].Text
+			}
+			obs.stepTexts = append(obs.stepTexts, text)
+		}
+		mu.Lock()
+		seen[fmt.Sprintf("%s/turn%d", memberKey, call.TurnSeq)] = obs
+		mu.Unlock()
+		if memberKey == "lens-http" && call.TurnSeq == 1 {
+			// Post one Phase 1 candidate finding so Phase 2 adjudication actually
+			// triggers a second Anchor turn.
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind:       EntryFinding,
+				Severity:        "P1",
+				Category:        "security",
+				FilePath:        "pkg/auth.go",
+				LineStart:       9,
+				Title:           "Test finding for phase 2",
+				EvidenceSnippet: `return tok == "secret"`,
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+		}
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+	}
+	var mgr *acp.WorkerManager
+	h = newTestSwarmHarness(t, handler, func(opts *Options, _ *stubQuotaGuard) {
+		driverClk := opts.Clock
+		// A real clock is required so the phase-2 context carries a measurable deadline.
+		opts.Clock = config.RealClock{}
+		opts.SwarmCfg.Phase2TimeoutSec = phase2TimeoutSec
+		opts.SwarmCfg.DefaultMaxToolSteps = phase1MaxSteps
+
+		base := opts.Profiles["prof-default"]
+		baseDisableNativeTools = base.EnginePassthrough.DisableNativeTools
+		base.EnginePassthrough.DisableNativeTools = false
+		opts.Profiles["prof-default"] = base
+
+		opts.Engines.Engines["eng-stdio"] = config.EngineSpec{Kind: "acp_stdio", SupportsMidTurnSteer: true}
+		opts.Engines.Engines["eng-http"] = config.EngineSpec{Kind: "openai_http", Endpoint: "http://127.0.0.1:9/v1", SupportsMidTurnSteer: true}
+
+		presets := opts.SwarmCfg.Presets
+		presets["review"] = config.SwarmPresetConfig{
+			Kind:               "review",
+			IsolationMode:      IsolationBlind,
+			AnchorAdjudicates:  true,
+			DefaultWorkerCount: 1,
+			MaxWorkers:         5,
+			FallbackMaxWorkers: 2,
+			Anchor: &config.SwarmMemberTemplate{
+				ID:     "anchor",
+				Title:  "Stdio Anchor",
+				Role:   config.RoleReviewer,
+				Engine: "eng-stdio",
+				Model:  "model-anchor",
+			},
+			Lenses: []config.SwarmMemberTemplate{
+				{ID: "lens-http", Title: "HTTP Lens", Role: config.RoleFast, Engine: "eng-http", Model: "model-http", PromptFocus: "Check correctness"},
+			},
+		}
+		opts.SwarmCfg.Presets = presets
+
+		factory := func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+			return &fakeSwarmDriver{cfg: cfg, clock: driverClk, handler: handler, lastUsed: driverClk.Now()}, nil
+		}
+		mgr = acp.NewWorkerManager(
+			acp.WithStore(opts.DB),
+			acp.WithEventBus(opts.Bus),
+			acp.WithQuotaGuard(opts.Quota),
+			acp.WithClock(driverClk),
+			acp.WithManagerLimits(4, 10*time.Minute, 60*time.Second, 200*time.Millisecond, 500*time.Millisecond),
+			acp.WithMaxConcurrentSubprocesses(12),
+			acp.WithInProcessToolCaller(opts.MCP.CallToolInProcess),
+			acp.WithToolVisibilityLister(opts.MCP.ListToolsForContext),
+			acp.WithDriverFactory("acp_stdio", factory),
+			acp.WithDriverFactory("openai_http", factory),
+		)
+		opts.ACP = mgr
+	})
+	t.Cleanup(func() {
+		mgr.Shutdown(context.Background())
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:        "review",
+		Goal:          "Verify phase-2 timeout and acp_stdio MCP step guard",
+		WorktreePath:  h.repoDir,
+		WorkerCount:   intPtr(1),
+		IncludeAnchor: boolPtr(true),
+		Wait:          true,
+	})
+	if err != nil || info.Status != StatusDone {
+		t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+	}
+
+	mu.Lock()
+	anchorT1, okA1 := seen["anchor/turn1"]
+	anchorT2, okA2 := seen["anchor/turn2"]
+	lensT1, okL1 := seen["lens-http/turn1"]
+	mu.Unlock()
+	if !okA1 || !okA2 || !okL1 {
+		t.Fatalf("missing turns: anchor/turn1=%v anchor/turn2=%v lens-http/turn1=%v", okA1, okA2, okL1)
+	}
+
+	if baseDisableNativeTools {
+		t.Fatal("base profile already disabled native tools; test cannot prove the swarm clone forces it on")
+	}
+	for name, o := range map[string]turnObs{"anchor/turn1": anchorT1, "anchor/turn2": anchorT2, "lens-http/turn1": lensT1} {
+		if !o.disableNativeTools {
+			t.Fatalf("%s cloned swarm profile did not force EnginePassthrough.DisableNativeTools=true", name)
+		}
+	}
+
+	// (b) acp_stdio anchor turn 1: MCP step budget enforced at the swarm default cap.
+	if anchorT1.engineID != "eng-stdio" || anchorT1.maxToolSteps != phase1MaxSteps {
+		t.Fatalf("anchor turn 1 = (engine=%q maxToolSteps=%d), want (eng-stdio, %d)", anchorT1.engineID, anchorT1.maxToolSteps, phase1MaxSteps)
+	}
+	if len(anchorT1.stepTexts) != phase1MaxSteps+1 || denialCount(anchorT1.stepTexts) != 1 || !strings.Contains(anchorT1.stepTexts[phase1MaxSteps], stepDenialText) {
+		t.Fatalf("anchor turn 1 step texts = %q, want %d allowed reads then one budget denial", anchorT1.stepTexts, phase1MaxSteps)
+	}
+	if !strings.Contains(anchorT1.stepTexts[0], "ValidateToken") {
+		t.Fatalf("anchor turn 1 first read did not return pkg/auth.go content: %q", anchorT1.stepTexts[0])
+	}
+	// openai_http lens: same cap, but no MCP step-budget enforcement.
+	if lensT1.engineID != "eng-http" || lensT1.maxToolSteps != phase1MaxSteps {
+		t.Fatalf("lens turn 1 = (engine=%q maxToolSteps=%d), want (eng-http, %d)", lensT1.engineID, lensT1.maxToolSteps, phase1MaxSteps)
+	}
+	if len(lensT1.stepTexts) != phase1MaxSteps+1 || denialCount(lensT1.stepTexts) != 0 {
+		t.Fatalf("openai_http lens step texts = %q, want %d allowed reads and zero budget denials", lensT1.stepTexts, phase1MaxSteps+1)
+	}
+
+	// (c) anchor phase 2: phase2_timeout_s deadline plus SetSessionToolStepLimit(2).
+	if !anchorT2.hasDeadline {
+		t.Fatal("anchor phase-2 context has no deadline; phase2_timeout_s was not applied")
+	}
+	if anchorT2.remaining <= 0 || anchorT2.remaining > 10*time.Second {
+		t.Fatalf("anchor phase-2 context remaining = %v, want >0 and <=10s for phase2_timeout_s=%d (not the 120s default)", anchorT2.remaining, phase2TimeoutSec)
+	}
+	if anchorT2.maxToolSteps != 2 {
+		t.Fatalf("anchor phase-2 MaxToolSteps = %d, want 2", anchorT2.maxToolSteps)
+	}
+	if len(anchorT2.stepTexts) != 3 || denialCount(anchorT2.stepTexts) != 1 || !strings.Contains(anchorT2.stepTexts[2], stepDenialText) {
+		t.Fatalf("anchor phase-2 step texts = %q, want 2 allowed reads then one budget denial from SetSessionToolStepLimit(2)", anchorT2.stepTexts)
+	}
+}
+
+func TestSwarmFeatureSlotReviewAndSwarmLensOverrides(t *testing.T) {
+	ctx := context.Background()
+
+	type slotObs struct {
+		engineID     string
+		modelID      string
+		effort       string
+		maxToolSteps int
+	}
+	newHarness := func(t *testing.T) (*testSwarmHarness, func(memberID string) (slotObs, bool)) {
+		t.Helper()
+		var (
+			mu   sync.Mutex
+			seen = make(map[string]slotObs)
+		)
+		h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+			mu.Lock()
+			seen[memberKey] = slotObs{
+				engineID:     call.EngineID,
+				modelID:      call.ModelID,
+				effort:       call.Effort,
+				maxToolSteps: call.MaxToolSteps,
+			}
+			mu.Unlock()
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{
+				"eng-override-review", "eng-override-lens",
+				"eng-review-anchor", "eng-explore-anchor", "eng-lens-default",
+			} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			presets := opts.SwarmCfg.Presets
+			presets["review"] = config.SwarmPresetConfig{
+				Kind:               "review",
+				IsolationMode:      IsolationBlind,
+				AnchorAdjudicates:  true,
+				DefaultWorkerCount: 2,
+				MaxWorkers:         5,
+				FallbackMaxWorkers: 2,
+				Anchor: &config.SwarmMemberTemplate{
+					ID: "anchor", Title: "Review Anchor", Role: config.RoleReviewer,
+					Engine: "eng-review-anchor", Model: "model-review-anchor",
+				},
+				Lenses: []config.SwarmMemberTemplate{
+					{ID: "lens-correctness", Title: "Correctness Lens", Role: config.RoleFast, Engine: "eng-lens-default", Model: "model-lens-default", PromptFocus: "Check correctness", MaxToolSteps: 7},
+					{ID: "lens-security", Title: "Security Lens", Role: config.RoleFast, Engine: "eng-lens-default", Model: "model-lens-default", PromptFocus: "Check security", MaxToolSteps: 9},
+				},
+			}
+			presets["explore"] = config.SwarmPresetConfig{
+				Kind:               "explore",
+				IsolationMode:      IsolationSharedBoard,
+				DefaultWorkerCount: 2,
+				MaxWorkers:         6,
+				Anchor: &config.SwarmMemberTemplate{
+					ID: "anchor", Title: "Explore Anchor", Role: config.RoleArchitect,
+					Engine: "eng-explore-anchor", Model: "model-explore-anchor",
+				},
+				Lenses: []config.SwarmMemberTemplate{
+					{ID: "lens-explore-a", Title: "Explore Lens A", Role: config.RoleFast, Engine: "eng-lens-default", Model: "model-lens-default", PromptFocus: "Map the call graph", MaxToolSteps: 5},
+					{ID: "lens-explore-b", Title: "Explore Lens B", Role: config.RoleFast, Engine: "eng-lens-default", Model: "model-lens-default", PromptFocus: "Find risky invariants", MaxToolSteps: 6},
+				},
+			}
+			opts.SwarmCfg.Presets = presets
+
+			settings := config.DefaultUserSettings()
+			settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+				Engine: "eng-override-review", Model: "model-override-review", BehaviorProfile: "prof-default", Effort: "max",
+			}
+			settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+				Engine: "eng-override-lens", Model: "model-override-lens", BehaviorProfile: "prof-default", Effort: "low",
+			}
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+		return h, func(memberID string) (slotObs, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			obs, ok := seen[memberID]
+			return obs, ok
+		}
+	}
+	memberByID := func(t *testing.T, info mcp.SwarmRunInfo, id string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, m := range info.Members {
+			if m.MemberID == id {
+				return m
+			}
+		}
+		t.Fatalf("member %q missing from run members %+v", id, info.Members)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	t.Run("review_preset_overrides_lenses_and_anchor", func(t *testing.T) {
+		h, observed := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "review",
+			Goal:          "Verify review and swarm lens feature slots on the review preset",
+			WorktreePath:  h.repoDir,
+			WorkerCount:   intPtr(2),
+			IncludeAnchor: boolPtr(true),
+			Wait:          true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+
+		lensWants := []struct {
+			id           string
+			title        string
+			promptFocus  string
+			maxToolSteps int
+		}{
+			{"lens-correctness", "Correctness Lens", "Check correctness", 7},
+			{"lens-security", "Security Lens", "Check security", 9},
+		}
+		for _, want := range lensWants {
+			m := memberByID(t, info, want.id)
+			if m.EngineID != "eng-override-lens" || m.ModelID != "model-override-lens" || m.Effort != "low" {
+				t.Fatalf("lens %s binding = (%q, %q, %q), want (eng-override-lens, model-override-lens, low)", want.id, m.EngineID, m.ModelID, m.Effort)
+			}
+			if m.Title != want.title || m.PromptFocus != want.promptFocus {
+				t.Fatalf("lens %s preset fields = (title=%q focus=%q), want (%q, %q)", want.id, m.Title, m.PromptFocus, want.title, want.promptFocus)
+			}
+			obs, ok := observed(want.id)
+			if !ok {
+				t.Fatalf("lens %s never ran a prompt turn", want.id)
+			}
+			if obs.engineID != "eng-override-lens" || obs.modelID != "model-override-lens" || obs.effort != "low" {
+				t.Fatalf("lens %s turn = (%q, %q, %q), want (eng-override-lens, model-override-lens, low)", want.id, obs.engineID, obs.modelID, obs.effort)
+			}
+			if obs.maxToolSteps != want.maxToolSteps {
+				t.Fatalf("lens %s MaxToolSteps = %d, want %d", want.id, obs.maxToolSteps, want.maxToolSteps)
+			}
+		}
+
+		anchor := memberByID(t, info, "anchor")
+		if anchor.EngineID != "eng-override-review" || anchor.ModelID != "model-override-review" || anchor.Effort != "max" {
+			t.Fatalf("review anchor binding = (%q, %q, %q), want (eng-override-review, model-override-review, max)", anchor.EngineID, anchor.ModelID, anchor.Effort)
+		}
+		anchorObs, ok := observed("anchor")
+		if !ok {
+			t.Fatal("review anchor never ran a prompt turn")
+		}
+		if anchorObs.engineID != "eng-override-review" || anchorObs.modelID != "model-override-review" || anchorObs.effort != "max" {
+			t.Fatalf("review anchor turn = (%q, %q, %q), want (eng-override-review, model-override-review, max)", anchorObs.engineID, anchorObs.modelID, anchorObs.effort)
+		}
+	})
+
+	t.Run("explore_preset_overrides_lenses_only", func(t *testing.T) {
+		h, observed := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "explore",
+			Goal:          "Verify the swarm lens slot on explore while the explore anchor keeps its binding",
+			WorktreePath:  h.repoDir,
+			WorkerCount:   intPtr(2),
+			IncludeAnchor: boolPtr(true),
+			Wait:          true,
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+
+		lensWants := []struct {
+			id           string
+			maxToolSteps int
+		}{
+			{"lens-explore-a", 5},
+			{"lens-explore-b", 6},
+		}
+		for _, want := range lensWants {
+			m := memberByID(t, info, want.id)
+			if m.EngineID != "eng-override-lens" || m.ModelID != "model-override-lens" || m.Effort != "low" {
+				t.Fatalf("explore lens %s binding = (%q, %q, %q), want (eng-override-lens, model-override-lens, low)", want.id, m.EngineID, m.ModelID, m.Effort)
+			}
+			obs, ok := observed(want.id)
+			if !ok {
+				t.Fatalf("explore lens %s never ran a prompt turn", want.id)
+			}
+			if obs.maxToolSteps != want.maxToolSteps {
+				t.Fatalf("explore lens %s MaxToolSteps = %d, want %d", want.id, obs.maxToolSteps, want.maxToolSteps)
+			}
+		}
+
+		anchor := memberByID(t, info, "anchor")
+		if anchor.EngineID != "eng-explore-anchor" || anchor.ModelID != "model-explore-anchor" {
+			t.Fatalf("explore anchor binding = (%q, %q), want (eng-explore-anchor, model-explore-anchor) without any review slot override", anchor.EngineID, anchor.ModelID)
+		}
+		if anchor.Effort == "max" || anchor.Effort == "low" {
+			t.Fatalf("explore anchor effort = %q, want the architect binding effort instead of a feature slot override", anchor.Effort)
+		}
+	})
+}
+
 func TestApplyCollapsedQuotaFallbackTotalCapAndNoFallback(t *testing.T) {
 	ctx := context.Background()
 

@@ -536,6 +536,8 @@ type SettingsPatchRequest struct {
 	AutoAdjudicate            *bool                                   `json:"auto_adjudicate,omitempty"`
 	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis,omitempty"`
 	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs,omitempty"`
+	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled,omitempty"`
+	PluginEnabled             map[string]*bool                        `json:"plugin_enabled,omitempty"`
 	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
 	Reset                     bool                                    `json:"reset,omitempty"`
 }
@@ -834,7 +836,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, auto_macro_synthesis, prune_idle_epochs, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -891,16 +893,27 @@ func workspaceAdminToolSpecs() []ToolSpec {
 								"maximum":     1000,
 								"description": "Idle activity epochs before archiving stale auto-generated knowledge items (0 = inherit config.toml; otherwise 10..1000).",
 							},
+							"review_swarm_enabled": map[string]any{
+								"type":        "boolean",
+								"description": "Enable multi-lens review swarms for review gates.",
+							},
+							"plugin_enabled": map[string]any{
+								"type":        "object",
+								"description": "Per-plugin enabled overrides keyed by plugin ID; pass true/false to override or null to clear.",
+								"additionalProperties": map[string]any{
+									"type": []string{"boolean", "null"},
+								},
+							},
 							"feature_models": map[string]any{
 								"type":        "object",
-								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect'); pass null or empty model to clear a slot.",
+								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect', 'review', 'swarm_lens'); pass null or empty model to clear a slot.",
 								"additionalProperties": map[string]any{
 									"type": []string{"object", "null"},
 									"properties": map[string]any{
 										"engine":           map[string]any{"type": "string"},
 										"model":            map[string]any{"type": "string"},
 										"behavior_profile": map[string]any{"type": "string"},
-										"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh"}},
+										"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
 									},
 								},
 							},

@@ -524,7 +524,9 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 		res.ProtocolVersion = acp.ProtocolVersion
 		res.AgentCapabilities.PromptCapabilities.Image = true
 		res.AgentCapabilities.PromptCapabilities.EmbeddedContext = true
-		res.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append = true
+		res.AgentCapabilities.Meta = map[string]json.RawMessage{
+			"antigravity": json.RawMessage(`{"systemPrompt":{"append":true}}`),
+		}
 		return s.replyResult(msg.ID, res)
 
 	case "session/new":

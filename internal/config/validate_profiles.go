@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
@@ -144,8 +145,70 @@ func ValidateEnginesConfig(cfg *EnginesConfig) error {
 				}
 			}
 		}
+		if err := validateACPDialect(id, spec.ACPDialect); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// validateDialectToken rejects NUL, control, and whitespace characters in a single-line
+// acp_dialect token. Empty values are allowed and fall back to canonical defaults.
+func validateDialectToken(field, value string) error {
+	for _, r := range value {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return fmt.Errorf("%w: %s %q must not contain whitespace, NUL, or control characters", ErrInvalidConfig, field, value)
+		}
+	}
+	return nil
+}
+
+// validateDialectRelPath requires a clean relative subpath when value is non-empty.
+func validateDialectRelPath(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	for _, r := range value {
+		if r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("%w: %s %q must not contain NUL or control characters", ErrInvalidConfig, field, value)
+		}
+	}
+	if strings.ContainsRune(value, '\\') {
+		return fmt.Errorf("%w: %s %q must not contain backslash", ErrInvalidConfig, field, value)
+	}
+	if filepath.IsAbs(value) {
+		return fmt.Errorf("%w: %s %q must be a relative path", ErrInvalidConfig, field, value)
+	}
+	if filepath.Clean(value) != value {
+		return fmt.Errorf("%w: %s %q must be a clean path", ErrInvalidConfig, field, value)
+	}
+	if value == "." {
+		return fmt.Errorf("%w: %s %q must not be \".\"", ErrInvalidConfig, field, value)
+	}
+	for _, seg := range strings.Split(value, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%w: %s %q must not contain \"..\" segments", ErrInvalidConfig, field, value)
+		}
+	}
+	return nil
+}
+
+// validateACPDialect validates an engine's optional acp_dialect block.
+func validateACPDialect(engineID string, d *ACPDialectConfig) error {
+	if d == nil {
+		return nil
+	}
+	prefix := fmt.Sprintf("engines.%s.acp_dialect", engineID)
+	if err := validateDialectToken(prefix+".system_prompt_meta_namespace", d.SystemPromptMetaNamespace); err != nil {
+		return err
+	}
+	if err := validateDialectToken(prefix+".add_dir_flag", d.AddDirFlag); err != nil {
+		return err
+	}
+	if err := validateDialectRelPath(prefix+".hooks_rel_path", d.HooksRelPath); err != nil {
+		return err
+	}
+	return validateDialectRelPath(prefix+".skills_rel_dir", d.SkillsRelDir)
 }
 
 // ValidateRoutingStandalone validates routing.toml invariants without requiring engines/profiles maps.

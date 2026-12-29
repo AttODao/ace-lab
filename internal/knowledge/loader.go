@@ -39,20 +39,40 @@ type LoadedKnowledge struct {
 	ProjectFacts       string
 }
 
-// LoadSessionKnowledge loads Tier 0 OWNER_PROFILE.md (falling back from knowledgeDir to configDir),
-// Tier 1 rules/*.md (split into UnconditionalRules and PathGatedRules), Global Operational Facts,
-// and repository .ace/facts.md. Missing optional files or directories are ignored cleanly.
-func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string) (LoadedKnowledge, error) {
-	return LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, "")
+// LoadOptions carries optional plugin-provided fallbacks consulted while resolving Tier 0
+// knowledge. OwnerProfileFile is an additional OWNER_PROFILE.md candidate that is used after
+// <knowledgeDir>/OWNER_PROFILE.md and before <configDir>/OWNER_PROFILE.md, so a plugin-bundled
+// owner profile wins over the generic config-dir fallback while a user-edited knowledge-dir copy
+// still takes precedence over everything else.
+type LoadOptions struct {
+	OwnerProfileFile string
+}
+
+// pluginOwnerProfileFile returns the first non-empty OwnerProfileFile from opts, or "".
+func pluginOwnerProfileFile(opts []LoadOptions) string {
+	for _, o := range opts {
+		if p := strings.TrimSpace(o.OwnerProfileFile); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+// LoadSessionKnowledge loads Tier 0 OWNER_PROFILE.md (falling back from knowledgeDir to the
+// optional plugin OwnerProfileFile and then to configDir), Tier 1 rules/*.md (split into
+// UnconditionalRules and PathGatedRules), Global Operational Facts, and repository .ace/facts.md.
+// Missing optional files or directories are ignored cleanly.
+func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string, loadOpts ...LoadOptions) (LoadedKnowledge, error) {
+	return LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, "", loadOpts...)
 }
 
 // LoadSessionKnowledgeForProject loads Tier 0 OWNER_PROFILE.md, Tier 1 rules/*.md scoped to
 // primaryProjectID (skipping rules whose frontmatter project: is non-empty and does not match
 // primaryProjectID), Global Operational Facts, and repository .ace/facts.md.
-func LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, primaryProjectID string) (LoadedKnowledge, error) {
+func LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, primaryProjectID string, loadOpts ...LoadOptions) (LoadedKnowledge, error) {
 	var loaded LoadedKnowledge
 
-	owner, err := loadOwnerProfile(knowledgeDir, configDir)
+	owner, err := loadOwnerProfile(knowledgeDir, configDir, loadOpts...)
 	if err != nil {
 		return loaded, err
 	}
@@ -172,13 +192,23 @@ func BuildKnowledgeStaticPrefix(basePrefix string, loaded LoadedKnowledge, inter
 	return strings.Join(sections, "\n\n")
 }
 
-func loadOwnerProfile(knowledgeDir, configDir string) (string, error) {
+func loadOwnerProfile(knowledgeDir, configDir string, loadOpts ...LoadOptions) (string, error) {
 	if strings.TrimSpace(knowledgeDir) != "" {
-		raw, err := readOptionalFile(filepath.Join(knowledgeDir, "OWNER_PROFILE.md"))
-		if err != nil {
+		ownerPath := filepath.Join(knowledgeDir, "OWNER_PROFILE.md")
+		data, err := readRegularNoSymlinkFile(ownerPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("knowledge: read owner profile: %w", err)
 		}
-		if s := strings.TrimSpace(raw); s != "" {
+		if s := strings.TrimSpace(string(data)); s != "" {
+			return s, nil
+		}
+	}
+	if pluginOwner := pluginOwnerProfileFile(loadOpts); pluginOwner != "" {
+		data, err := readRegularNoSymlinkFile(pluginOwner)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
+		}
+		if s := strings.TrimSpace(string(data)); s != "" {
 			return s, nil
 		}
 	}
@@ -260,6 +290,22 @@ func readOptionalFile(path string) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+// readRegularNoSymlinkFile rejects symlinks and non-regular files (such as FIFOs or directories)
+// via os.Lstat before reading path, preserving os.ErrNotExist when path does not exist.
+func readRegularNoSymlinkFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("knowledge: %s must be a regular file (got mode %s)", path, info.Mode())
+	}
+	return os.ReadFile(path)
 }
 
 func stripFactMetadata(raw string) string {
@@ -367,10 +413,13 @@ func ValidateRuleName(raw string) (string, error) {
 
 // ReadKnowledgeInventory reads effective OWNER_PROFILE.md, merged rules/*.md from knowledgeDir
 // and configDir, discovered skills from knowledgeDir and vendorSkillsDir, and lint findings
-// for knowledgeDir (when non-empty and present on disk).
-func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opts LinterOptions) (Inventory, error) {
+// for knowledgeDir (when non-empty and present on disk). Owner profile resolution follows the
+// <knowledgeDir>/OWNER_PROFILE.md -> LoadOptions.OwnerProfileFile -> <configDir>/OWNER_PROFILE.md
+// precedence and reports the winning source as "knowledge_dir", "plugin", or "config_dir".
+func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opts LinterOptions, loadOpts ...LoadOptions) (Inventory, error) {
 	knowDir := strings.TrimSpace(knowledgeDir)
 	cfgDir := strings.TrimSpace(configDir)
+	pluginOwner := pluginOwnerProfileFile(loadOpts)
 	vendorDir := strings.TrimSpace(vendorSkillsDir)
 	if vendorDir == "" {
 		vendorDir = strings.TrimSpace(opts.VendorSkillsDir)
@@ -396,7 +445,7 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 	var knowEmptyOwner *string
 	if knowDir != "" {
 		ownerPath := filepath.Join(knowDir, "OWNER_PROFILE.md")
-		data, err := os.ReadFile(ownerPath)
+		data, err := readRegularNoSymlinkFile(ownerPath)
 		if err == nil {
 			raw := string(data)
 			if strings.TrimSpace(raw) != "" {
@@ -410,6 +459,21 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return Inventory{}, fmt.Errorf("knowledge: read owner profile %s: %w", ownerPath, err)
+		}
+	}
+	if !ownerLoaded && pluginOwner != "" {
+		data, err := readRegularNoSymlinkFile(pluginOwner)
+		if err == nil {
+			raw := string(data)
+			if strings.TrimSpace(raw) != "" {
+				inv.OwnerProfile.Exists = true
+				inv.OwnerProfile.Content = raw
+				inv.OwnerProfile.EstimatedTokens = EstimateTokens(raw)
+				inv.OwnerProfile.Source = "plugin"
+				ownerLoaded = true
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Inventory{}, fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
 		}
 	}
 	if !ownerLoaded && cfgDir != "" && !sameDir(knowDir, cfgDir) {
@@ -523,7 +587,11 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 			if !info.IsDir() {
 				return Inventory{}, fmt.Errorf("knowledge: %s is not a directory", knowDir)
 			}
-			rep, lerr := LintKnowledgeDir(knowDir, opts)
+			lintOpts := opts
+			if pluginOwner != "" {
+				lintOpts.OwnerProfileFile = pluginOwner
+			}
+			rep, lerr := LintKnowledgeDir(knowDir, lintOpts)
 			if lerr != nil {
 				return Inventory{}, lerr
 			}
@@ -614,6 +682,7 @@ func validateStagedKnowledgeMutation(
 	knowExists bool,
 	configDir string,
 	opts LinterOptions,
+	loadOpts []LoadOptions,
 	mutate func(stageDir string) error,
 ) (retErr error) {
 	stageDir, err := os.MkdirTemp("", "ace-knowledge-stage-*")
@@ -626,19 +695,25 @@ func validateStagedKnowledgeMutation(
 		}
 	}()
 
+	lintOpts := opts
+	if p := pluginOwnerProfileFile(loadOpts); p != "" {
+		lintOpts.OwnerProfileFile = p
+	}
+	pluginOwner := strings.TrimSpace(lintOpts.OwnerProfileFile)
+
 	if knowExists {
 		if err := copyDirForStaging(absKnow, stageDir); err != nil {
 			return err
 		}
 	}
-	if err := copyConfigFallbacksForStaging(stageDir, absKnow, configDir); err != nil {
-		return err
-	}
 	if err := mutate(stageDir); err != nil {
 		return err
 	}
+	if err := copyConfigFallbacksForStaging(stageDir, absKnow, configDir, pluginOwner); err != nil {
+		return err
+	}
 
-	rep, err := LintKnowledgeDir(stageDir, opts)
+	rep, err := LintKnowledgeDir(stageDir, lintOpts)
 	if err != nil {
 		return err
 	}
@@ -699,32 +774,54 @@ func copyDirForStaging(srcDir, dstDir string) error {
 	})
 }
 
-func copyConfigFallbacksForStaging(stageDir, absKnow, configDir string) error {
+func copyConfigFallbacksForStaging(stageDir, absKnow, configDir, pluginOwner string) error {
 	cfgDir := strings.TrimSpace(configDir)
-	if cfgDir == "" || sameDir(absKnow, cfgDir) {
-		return nil
-	}
+	pluginOwner = strings.TrimSpace(pluginOwner)
 
 	stageOwner := filepath.Join(stageDir, "OWNER_PROFILE.md")
 	needOwnerFallback := false
-	if existingOwner, err := os.ReadFile(stageOwner); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
+	if linfo, lerr := os.Lstat(stageOwner); lerr != nil {
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: lstat staged owner profile: %w", lerr)
+		}
+		needOwnerFallback = true
+	} else if linfo.Mode()&os.ModeSymlink == 0 && linfo.Mode().IsRegular() {
+		existingOwner, err := os.ReadFile(stageOwner)
+		if err != nil {
 			return fmt.Errorf("knowledge: read staged owner profile: %w", err)
 		}
-		needOwnerFallback = true
-	} else if strings.TrimSpace(string(existingOwner)) == "" {
-		needOwnerFallback = true
+		if strings.TrimSpace(string(existingOwner)) == "" {
+			needOwnerFallback = true
+		}
 	}
 	if needOwnerFallback {
-		cfgOwner := filepath.Join(cfgDir, "OWNER_PROFILE.md")
-		data, err := os.ReadFile(cfgOwner)
-		if err == nil && strings.TrimSpace(string(data)) != "" {
-			if werr := writeStageFile(stageOwner, string(data)); werr != nil {
-				return werr
+		// Precedence: plugin OwnerProfileFile (linted in-place via LinterOptions.OwnerProfileFile
+		// so relative links resolve against its own directory) -> <configDir>/OWNER_PROFILE.md.
+		pluginOwnerActive := false
+		if pluginOwner != "" {
+			data, err := readRegularNoSymlinkFile(pluginOwner)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
 			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("knowledge: read config owner profile %s: %w", cfgOwner, err)
+			if err == nil && strings.TrimSpace(string(data)) != "" {
+				pluginOwnerActive = true
+			}
 		}
+		if !pluginOwnerActive && cfgDir != "" && !sameDir(absKnow, cfgDir) {
+			cfgOwner := filepath.Join(cfgDir, "OWNER_PROFILE.md")
+			data, err := os.ReadFile(cfgOwner)
+			if err == nil && strings.TrimSpace(string(data)) != "" {
+				if werr := writeStageFile(stageOwner, string(data)); werr != nil {
+					return werr
+				}
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("knowledge: read config owner profile %s: %w", cfgOwner, err)
+			}
+		}
+	}
+
+	if cfgDir == "" || sameDir(absKnow, cfgDir) {
+		return nil
 	}
 
 	cfgRulesDir := filepath.Join(cfgDir, "rules")
@@ -802,7 +899,7 @@ func rewriteStagedLintPaths(report *LintReport, stageDir, absKnow string) {
 // OWNER_PROFILE <= 800 tokens, joint always-on <= 2400 tokens across knowledgeDir + non-shadowed
 // configDir fallbacks, stale terms, secret markers, /tmp/ paths, and relative links) and
 // atomically commits <knowledgeDir>/OWNER_PROFILE.md under .knowledge.lock.
-func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptions) error {
+func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptions, loadOpts ...LoadOptions) error {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return ErrKnowledgeDirUnset
 	}
@@ -845,7 +942,7 @@ func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptio
 				return ferr
 			}
 		}
-		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, loadOpts, func(stageDir string) error {
 			return writeStageFile(filepath.Join(stageDir, "OWNER_PROFILE.md"), content)
 		}); err != nil {
 			return err
@@ -872,7 +969,7 @@ func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptio
 // WriteRule validates name and content via a full staged LintKnowledgeDir check, ensures
 // <knowledgeDir>/rules/ exists, and atomically commits <knowledgeDir>/rules/<name>.md
 // under .knowledge.lock.
-func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions) error {
+func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions, loadOpts ...LoadOptions) error {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return ErrKnowledgeDirUnset
 	}
@@ -932,7 +1029,7 @@ func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions
 				}
 			}
 		}
-		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, loadOpts, func(stageDir string) error {
 			return writeStageFile(filepath.Join(stageDir, "rules", cleanName+".md"), content)
 		}); err != nil {
 			return err
@@ -972,7 +1069,7 @@ func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions
 // safety and running a staged full-directory lint (restoring any <configDir>/rules/<name>.md
 // fallback in staging so broken links or budget regressions fail cleanly with 0 disk mutations).
 // Returns revertedToConfig=true when a <configDir> fallback rule remains active.
-func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (revertedToConfig bool, err error) {
+func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions, loadOpts ...LoadOptions) (revertedToConfig bool, err error) {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return false, ErrKnowledgeDirUnset
 	}
@@ -1055,7 +1152,7 @@ func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (rever
 			return missingErr()
 		}
 
-		if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, loadOpts, func(stageDir string) error {
 			stageRule := filepath.Join(stageDir, "rules", cleanName+".md")
 			if rerr := os.Remove(stageRule); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 				return fmt.Errorf("knowledge: remove staged rule %s: %w", stageRule, rerr)
@@ -1104,14 +1201,14 @@ func validateSkillSlug(slug string) error {
 
 // WriteSkill validates slug and SKILL.md content (UTF-8, no NUL/shebang/secrets, plus full staged
 // LintKnowledgeDir check) and atomically writes <knowledgeDir>/skills/<slug>/SKILL.md under .knowledge.lock.
-func WriteSkill(knowledgeDir, slug, content string) (string, error) {
-	return WriteSkillWithOptions(knowledgeDir, "", slug, content, LinterOptions{})
+func WriteSkill(knowledgeDir, slug, content string, loadOpts ...LoadOptions) (string, error) {
+	return WriteSkillWithOptions(knowledgeDir, "", slug, content, LinterOptions{}, loadOpts...)
 }
 
 // WriteSkillWithOptions validates slug and SKILL.md content (UTF-8, no NUL/shebang/secrets, plus full
 // staged LintKnowledgeDir check with configDir fallbacks and opts) and atomically writes
 // <knowledgeDir>/skills/<slug>/SKILL.md under .knowledge.lock.
-func WriteSkillWithOptions(knowledgeDir, configDir, slug, content string, opts LinterOptions) (string, error) {
+func WriteSkillWithOptions(knowledgeDir, configDir, slug, content string, opts LinterOptions, loadOpts ...LoadOptions) (string, error) {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return "", ErrKnowledgeDirUnset
 	}
@@ -1196,7 +1293,7 @@ func WriteSkillWithOptions(knowledgeDir, configDir, slug, content string, opts L
 				}
 			}
 		}
-		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, loadOpts, func(stageDir string) error {
 			return writeStageFile(filepath.Join(stageDir, "skills", slug, "SKILL.md"), content)
 		}); err != nil {
 			return err
@@ -1256,7 +1353,7 @@ func DeleteSkill(knowledgeDir, slug string) error {
 // DeleteSkillWithOptions removes <knowledgeDir>/skills/<slug>/ under .knowledge.lock after verifying
 // symlink safety and running a staged LintKnowledgeDir check with configDir fallbacks and opts
 // (aborting with 0 disk mutations on broken links or lint failures).
-func DeleteSkillWithOptions(knowledgeDir, configDir, slug string, opts LinterOptions) error {
+func DeleteSkillWithOptions(knowledgeDir, configDir, slug string, opts LinterOptions, loadOpts ...LoadOptions) error {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return ErrKnowledgeDirUnset
 	}
@@ -1336,7 +1433,7 @@ func DeleteSkillWithOptions(knowledgeDir, configDir, slug string, opts LinterOpt
 			return missingErr()
 		}
 
-		if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, loadOpts, func(stageDir string) error {
 			return makeTreeWritableAndRemove(filepath.Join(stageDir, "skills", slug))
 		}); err != nil {
 			return err

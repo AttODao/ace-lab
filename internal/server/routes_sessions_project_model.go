@@ -3143,6 +3143,8 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		AutoAdjudicate:            req.AutoAdjudicate,
 		AutoMacroSynthesis:        req.AutoMacroSynthesis,
 		PruneIdleEpochs:           req.PruneIdleEpochs,
+		ReviewSwarmEnabled:        req.ReviewSwarmEnabled,
+		PluginEnabled:             req.PluginEnabled,
 		FeatureModels:             req.FeatureModels,
 	}
 	resp, _, _, err := c.s.applySettingsPatch(ctx, patch)

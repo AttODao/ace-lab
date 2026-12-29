@@ -23,6 +23,14 @@ import (
 const (
 	maxToolFailuresPerCategoryPerTurn = 5
 	maxToolErrorPreviewBytes          = 512
+	// maxSwarmPostsPerTurn caps ace_swarm_post calls per turn to stop runaway posting.
+	maxSwarmPostsPerTurn = 32
+	// toolStepBudgetWarnNumerator/toolStepBudgetWarnDenominator define the 80% wrap-up warning threshold.
+	toolStepBudgetWarnNumerator   = 4
+	toolStepBudgetWarnDenominator = 5
+	// swarmBoardToolName and swarmPostToolName are exempt from the per-turn MaxToolSteps budget.
+	swarmBoardToolName = "ace_swarm_board"
+	swarmPostToolName  = "ace_swarm_post"
 )
 
 var (
@@ -472,7 +480,11 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	var rawOutput string
 	var isErr bool
 
-	if spec, ok := s.registry.Lookup(name); ok {
+	denyMsg, stepCounted, stepsUsed, maxSteps := s.enforceToolStepBudget(state, name)
+
+	if denyMsg != "" {
+		rawOutput, isErr = denyMsg, true
+	} else if spec, ok := s.registry.Lookup(name); ok {
 		vctx := state.visibilityContext()
 		if allowed, denyMsg := isToolAllowedInContext(name, vctx); !allowed {
 			rawOutput, isErr = denyMsg, true
@@ -488,6 +500,16 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 		rawOutput, isErr = fmt.Sprintf("unknown tool %q", name), true
 	}
 
+	if stepCounted {
+		if warn := toolStepBudgetWarning(stepsUsed, maxSteps); warn != "" {
+			if strings.TrimSpace(rawOutput) == "" {
+				rawOutput = warn
+			} else {
+				rawOutput = rawOutput + "\n" + warn
+			}
+		}
+	}
+
 	s.recordToolOutcome(ctx, state, sessionID, name, rawOutput, isErr)
 
 	finalText, spillErr := s.spillAndTruncate(ctx, state, name, rawOutput)
@@ -501,6 +523,55 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 		Content: []ContentBlock{{Type: "text", Text: finalText}},
 		IsError: isErr,
 	}
+}
+
+// enforceToolStepBudget applies the per-turn MCP tool-step budget for sessions with
+// EnforceMaxToolSteps enabled. It returns a non-empty denial message when the call must
+// fail closed, whether the step was counted against MaxToolSteps, and the budget snapshot
+// used for post-execution wrap-up warnings. All state access happens under state.mu.
+func (s *Server) enforceToolStepBudget(state *SessionState, name string) (denyMsg string, counted bool, stepsUsed, maxSteps int) {
+	if state == nil {
+		return "", false, 0, 0
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.EnforceMaxToolSteps || state.MaxToolSteps <= 0 {
+		return "", false, 0, 0
+	}
+	switch name {
+	case swarmBoardToolName:
+		// ace_swarm_board is exempt from MaxToolSteps and never increments the counter.
+	case swarmPostToolName:
+		if state.SwarmPostCount >= maxSwarmPostsPerTurn {
+			return fmt.Sprintf("ace_swarm_post: runaway post cap reached (%d posts this turn); stop posting and output your concise final summary immediately", maxSwarmPostsPerTurn), false, state.ToolStepsUsed, state.MaxToolSteps
+		}
+		state.SwarmPostCount++
+	default:
+		if state.ToolStepsUsed >= state.MaxToolSteps {
+			return fmt.Sprintf("tool step budget exhausted (%d/%d steps used this turn): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately", state.ToolStepsUsed, state.MaxToolSteps), false, state.ToolStepsUsed, state.MaxToolSteps
+		}
+		state.ToolStepsUsed++
+		counted = true
+	}
+	return "", counted, state.ToolStepsUsed, state.MaxToolSteps
+}
+
+// toolStepBudgetWarning returns a single concise wrap-up warning once a session crosses
+// the 80% threshold of its per-turn tool-step budget, and "" otherwise.
+func toolStepBudgetWarning(stepsUsed, maxSteps int) string {
+	if maxSteps <= 0 {
+		return ""
+	}
+	threshold := (maxSteps * toolStepBudgetWarnNumerator) / toolStepBudgetWarnDenominator
+	if stepsUsed < threshold || stepsUsed >= maxSteps {
+		return ""
+	}
+	remaining := maxSteps - stepsUsed
+	noun := "steps"
+	if remaining == 1 {
+		noun = "step"
+	}
+	return fmt.Sprintf("[tool-step budget: %d/%d used; %d read %s remaining before wrap-up]", stepsUsed, maxSteps, remaining, noun)
 }
 
 func classifyMCPToolFailure(toolName, rawOut string) string {

@@ -1719,7 +1719,7 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatalf("check-config examples exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// 2. Valid temp copy of profiles/attodao/ standalone (0 plugins) with isolated knowledge_dir inheriting from examples/models/.
+	// 2. Valid temp copy of profiles/attodao/ standalone (4 auto-discovered core plugins, zero ext-plugins) with isolated knowledge_dir inheriting from examples/models/.
 	attodaoCopy := filepath.Join(tmp, "attodao-copy")
 	copyDirRecursive(t, attodaoDir, attodaoCopy)
 	attodaoKnowDir := filepath.Join(tmp, "attodao-knowledge")
@@ -1775,30 +1775,30 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 
 	// Standalone check-config MUST pass WITHOUT --base-models-dir.
 	out, errout, code = runCheck("--config-dir", attodaoCopy)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "9 profile(s)") || !strings.Contains(out, "0 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "9 profile(s)") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone (no --base-models-dir) exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	standaloneNoBaseBundle, err := config.LoadConfigBundle(attodaoCopy)
 	if err != nil {
 		t.Fatalf("LoadConfigBundle(profiles/attodao standalone, 0 baseModelsDirs): %v", err)
 	}
-	if len(standaloneNoBaseBundle.Plugins) != 0 {
-		t.Fatalf("standalone (0 baseModelsDirs) plugins = %d, want 0", len(standaloneNoBaseBundle.Plugins))
+	if len(standaloneNoBaseBundle.Plugins) != 4 {
+		t.Fatalf("standalone (0 baseModelsDirs) plugins = %d, want 4", len(standaloneNoBaseBundle.Plugins))
 	}
 	assertDistinctModelProfiles("profiles/attodao standalone (0 baseModelsDirs)", standaloneNoBaseBundle, 9)
 
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// Verify standalone profiles/attodao has zero external plugin leakage.
+	// Verify standalone profiles/attodao has zero external plugin leakage (only the 4 core plugins).
 	standaloneBundle, err := config.LoadConfigBundle(attodaoCopy, examplesModelsDir)
 	if err != nil {
 		t.Fatalf("LoadConfigBundle(profiles/attodao standalone): %v", err)
 	}
-	if len(standaloneBundle.Plugins) != 0 {
-		t.Fatalf("standalone plugins = %d, want 0", len(standaloneBundle.Plugins))
+	if len(standaloneBundle.Plugins) != 4 {
+		t.Fatalf("standalone plugins = %d, want 4", len(standaloneBundle.Plugins))
 	}
 	if len(standaloneBundle.Daemon.ScheduledJobs) != 2 {
 		t.Fatalf("standalone scheduled_jobs = %d, want 2", len(standaloneBundle.Daemon.ScheduledJobs))
@@ -1817,28 +1817,28 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 
 	// 2b. Valid profiles/attodao with all 4 ext-plugins attached (MUST pass WITHOUT --base-models-dir).
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--plugin-dir", extPluginsDir)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "11 profile(s)") || !strings.Contains(out, "4 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "11 profile(s)") || !strings.Contains(out, "8 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + all ext-plugins (no --base-models-dir) exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	fullNoBaseBundle, err := config.LoadConfigBundleWithPlugins(attodaoCopy, nil, []string{extPluginsDir})
 	if err != nil {
 		t.Fatalf("LoadConfigBundleWithPlugins(all 4, 0 baseModelsDirs): %v", err)
 	}
-	if len(fullNoBaseBundle.Plugins) != 4 {
-		t.Fatalf("fullNoBaseBundle.Plugins = %d, want 4", len(fullNoBaseBundle.Plugins))
+	if len(fullNoBaseBundle.Plugins) != 8 {
+		t.Fatalf("fullNoBaseBundle.Plugins = %d, want 8", len(fullNoBaseBundle.Plugins))
 	}
 	assertDistinctModelProfiles("profiles/attodao + all 4 ext-plugins (0 baseModelsDirs)", fullNoBaseBundle, 11)
 
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", extPluginsDir)
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "8 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + all ext-plugins exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	fullBundle, err := config.LoadConfigBundleWithPlugins(attodaoCopy, []string{examplesModelsDir}, []string{extPluginsDir})
 	if err != nil {
 		t.Fatalf("LoadConfigBundleWithPlugins(all 4): %v", err)
 	}
-	if len(fullBundle.Plugins) != 4 {
-		t.Fatalf("fullBundle.Plugins = %d, want 4", len(fullBundle.Plugins))
+	if len(fullBundle.Plugins) != 8 {
+		t.Fatalf("fullBundle.Plugins = %d, want 8", len(fullBundle.Plugins))
 	}
 	if len(fullBundle.Daemon.ScheduledJobs) != 16 {
 		t.Fatalf("fullBundle.Daemon.ScheduledJobs = %d, want 16", len(fullBundle.Daemon.ScheduledJobs))
@@ -1852,28 +1852,29 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 
 	// 2c. Valid profiles/attodao with individual strata plugin attached.
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", filepath.Join(extPluginsDir, "strata"))
-	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "1 plugin(s)") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "5 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + strata plugin exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	// Verify OWNER_PROFILE.md token budget and absence of stale terms directly.
-	ownerPath := filepath.Join(attodaoDir, "OWNER_PROFILE.md")
+	ownerPath := filepath.Join(attodaoDir, "plugins", "attodao-workspace", "OWNER_PROFILE.md")
 	ownerBytes, err := os.ReadFile(ownerPath)
 	if err != nil {
 		t.Fatalf("read OWNER_PROFILE.md: %v", err)
 	}
 	ownerText := string(ownerBytes)
 	if tok := knowledge.EstimateTokens(ownerText); tok > knowledge.MaxOwnerProfileTokens {
-		t.Fatalf("profiles/attodao/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
+		t.Fatalf("profiles/attodao/plugins/attodao-workspace/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
 	}
 	lowerOwner := strings.ToLower(ownerText)
 	for _, banned := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
 		if strings.Contains(lowerOwner, banned) {
-			t.Fatalf("profiles/attodao/OWNER_PROFILE.md contains stale term %q", banned)
+			t.Fatalf("profiles/attodao/plugins/attodao-workspace/OWNER_PROFILE.md contains stale term %q", banned)
 		}
 	}
 	report, err := knowledge.LintKnowledgeDir(attodaoDir, knowledge.LinterOptions{
-		StaleTerms: []string{"kanban", "hermes-flow", "/var/lib/hermes"},
+		StaleTerms:       []string{"kanban", "hermes-flow", "/var/lib/hermes"},
+		OwnerProfileFile: ownerPath,
 	})
 	if err != nil || report.Err() != nil {
 		t.Fatalf("LintKnowledgeDir(profiles/attodao) failed: err=%v report=%v", err, report.Err())
@@ -1883,7 +1884,8 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	for _, stale := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
 		staleCopy := filepath.Join(tmp, "attodao-stale-"+strings.ReplaceAll(stale, "/", "_"))
 		copyDirRecursive(t, attodaoCopy, staleCopy)
-		if werr := os.WriteFile(filepath.Join(staleCopy, "OWNER_PROFILE.md"), []byte("# Owner\nLegacy "+stale+" reference.\n"), 0o600); werr != nil {
+		staleOwner := filepath.Join(staleCopy, "plugins", "attodao-workspace", "OWNER_PROFILE.md")
+		if werr := os.WriteFile(staleOwner, []byte("# Owner\nLegacy "+stale+" reference.\n"), 0o600); werr != nil {
 			t.Fatalf("write stale OWNER_PROFILE.md: %v", werr)
 		}
 		_, errout, code = runCheck("--config-dir", staleCopy, "--base-models-dir", examplesModelsDir)
@@ -1893,7 +1895,8 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	}
 	overBudgetCopy := filepath.Join(tmp, "attodao-overbudget")
 	copyDirRecursive(t, attodaoCopy, overBudgetCopy)
-	if werr := os.WriteFile(filepath.Join(overBudgetCopy, "OWNER_PROFILE.md"), []byte(strings.Repeat("alpha beta gamma delta ", 400)), 0o600); werr != nil {
+	overBudgetOwner := filepath.Join(overBudgetCopy, "plugins", "attodao-workspace", "OWNER_PROFILE.md")
+	if werr := os.WriteFile(overBudgetOwner, []byte(strings.Repeat("alpha beta gamma delta ", 400)), 0o600); werr != nil {
 		t.Fatalf("write overbudget OWNER_PROFILE.md: %v", werr)
 	}
 	_, errout, code = runCheck("--config-dir", overBudgetCopy, "--base-models-dir", examplesModelsDir)
@@ -5479,6 +5482,631 @@ func TestDaemonSwarmWorktreeValidatorRejectsArbitraryHostPaths(t *testing.T) {
 	if err := flowCtrl.ShutdownContext(ctx); err != nil {
 		t.Fatalf("ShutdownContext after unblock = %v, want nil", err)
 	}
+}
+
+// writeTestConfigFile writes a fixture file under an isolated temp dir, creating parents.
+func writeTestConfigFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// writeTestCoreConfigBundle writes a minimal self-contained core config dir
+// (config.toml, engines.toml, routing.toml, models/base.toml). Routing roles reference the
+// "req-acp" engine, which is expected to be contributed by a drop-in plugin.
+func writeTestCoreConfigBundle(t *testing.T, dir, extraDaemonTOML string) {
+	t.Helper()
+	cfg := fmt.Sprintf(`listen_addr = "127.0.0.1:8790"
+compat_status_listen = "127.0.0.1:8799"
+data_dir = %q
+runtime_dir = %q
+max_warm_workers = 2
+idle_ttl_sec = 60
+grace_seconds = 10
+%s
+[execution]
+light_concurrency = 2
+heavy_concurrency = 1
+
+[quota]
+mode = "unlimited"
+
+[ship]
+policy = "local_commit"
+
+[[scheduled_jobs]]
+id = "core-maint"
+kind = "script"
+schedule = "0 3 * * *"
+trigger = "timer"
+command = ["true"]
+enabled = true
+`, filepath.Join(dir, "data"), filepath.Join(dir, "run"), extraDaemonTOML)
+
+	eng := `[engines.core-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`
+	routing := `disallow_models = ["claude-opus-*"]
+
+[roles.architect]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.implementer]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.reviewer]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+
+[roles.fast]
+engine = "req-acp"
+model = "req-model"
+behavior_profile = "base-prof"
+`
+	model := `profile_id = "base-prof"
+inherits = ""
+match_patterns = ["*req*"]
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 100
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 100
+
+[context_policy]
+prune_after_turns = 5
+handoff_threshold_pct = 70
+max_active_skills = 2
+
+[engine_passthrough]
+reasoning_trace_mode = "none"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = []
+`
+	writeTestConfigFile(t, filepath.Join(dir, "config.toml"), cfg)
+	writeTestConfigFile(t, filepath.Join(dir, "engines.toml"), eng)
+	writeTestConfigFile(t, filepath.Join(dir, "routing.toml"), routing)
+	writeTestConfigFile(t, filepath.Join(dir, "models", "base.toml"), model)
+}
+
+// writeTestReqPlugin installs the drop-in plugin that provides the "req-acp" engine
+// referenced by the core routing.toml written by writeTestCoreConfigBundle.
+func writeTestReqPlugin(t *testing.T, cfgDir string) {
+	t.Helper()
+	writeTestConfigFile(t, filepath.Join(cfgDir, "plugins", "req-plugin", "plugin.toml"), `id = "req-plugin"
+version = "1.0.0"
+description = "Provides the engine referenced by core routing.toml"
+
+[engines.req-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+}
+
+func TestDaemonTwoPhasePluginBootFailOpenAndCLIOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestCoreConfigBundle(t, cfgDir, "")
+	writeTestReqPlugin(t, cfgDir)
+
+	// opt-plugin provides an independent extra engine that is safe to disable.
+	writeTestConfigFile(t, filepath.Join(cfgDir, "plugins", "opt-plugin", "plugin.toml"), `id = "opt-plugin"
+version = "1.0.0"
+description = "Provides an independent extra engine"
+
+[engines.opt-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+
+	bf := bundleFlags{configDir: cfgDir}
+	pluginStates := func(bundle config.Bundle) map[string]bool {
+		states := make(map[string]bool, len(bundle.Plugins))
+		for _, p := range bundle.Plugins {
+			states[p.ID] = p.Enabled
+		}
+		return states
+	}
+
+	// (b) Disabling an optional plugin must load cleanly with no fail-open fallback.
+	var optStderr bytes.Buffer
+	optBundle, optFallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"opt-plugin": false}, &optStderr)
+	if err != nil {
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(opt-plugin disabled) = %v, want nil", err)
+	}
+	if optFallbackErr != "" {
+		t.Fatalf("opt-plugin disabled fallbackErr = %q, want empty", optFallbackErr)
+	}
+	if optStderr.Len() != 0 {
+		t.Fatalf("opt-plugin disabled wrote unexpected stderr: %q", optStderr.String())
+	}
+	optStates := pluginStates(optBundle)
+	if enabled, present := optStates["opt-plugin"]; !present || enabled {
+		t.Fatalf("opt-plugin state = (present=%v, enabled=%v), want present and disabled", present, enabled)
+	}
+	if !optStates["req-plugin"] {
+		t.Fatalf("req-plugin state = %v, want enabled", optStates["req-plugin"])
+	}
+	if _, ok := optBundle.Engines.Engines["req-acp"]; !ok {
+		t.Fatalf("overridden bundle is missing the req-acp engine")
+	}
+	if _, ok := optBundle.Engines.Engines["opt-acp"]; ok {
+		t.Fatalf("overridden bundle still exposes opt-acp although opt-plugin is disabled")
+	}
+
+	// (c) Disabling a plugin that core routing depends on must fail open, never error.
+	var fallbackStderr bytes.Buffer
+	fallbackBundle, fallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"req-plugin": false}, &fallbackStderr)
+	if err != nil {
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(req-plugin disabled) = %v, want nil (fail-open)", err)
+	}
+	if fallbackErr == "" {
+		t.Fatalf("fallbackErr = empty, want the original plugin override load error")
+	}
+	if !strings.Contains(fallbackErr, "req-acp") {
+		t.Fatalf("fallbackErr = %q, want it to mention the undefined req-acp engine", fallbackErr)
+	}
+	if !strings.Contains(fallbackStderr.String(), "falling back") {
+		t.Fatalf("stderr = %q, want a fail-open diagnostic", fallbackStderr.String())
+	}
+	fallbackStates := pluginStates(fallbackBundle)
+	if !fallbackStates["req-plugin"] {
+		t.Fatalf("fallback bundle req-plugin state = %v, want enabled via default plugin load", fallbackStates["req-plugin"])
+	}
+	if _, ok := fallbackBundle.Engines.Engines["req-acp"]; !ok {
+		t.Fatalf("fallback bundle is missing the req-acp engine")
+	}
+	if _, ok := fallbackBundle.Engines.Engines["opt-acp"]; !ok {
+		t.Fatalf("fallback bundle is missing the opt-acp engine")
+	}
+
+	// (d) CLI overrides must be re-applied on both the normal and the fallback bundle.
+	overrideDataDir := filepath.Join(tmp, "override-data")
+	overrideRuntimeDir := filepath.Join(tmp, "override-run")
+	overrideListen := "127.0.0.1:8891"
+	overrideCompat := "127.0.0.1:8892"
+	overrideAuthTokenFile := filepath.Join(tmp, "override-auth.token")
+	writeTestConfigFile(t, overrideAuthTokenFile, "override-token\n")
+	applyCLIOverrides := func(dcfg *config.DaemonConfig) {
+		applyDaemonDirOverrides(dcfg, overrideDataDir, overrideRuntimeDir, overrideListen, overrideCompat)
+		dcfg.AuthTokenFile = overrideAuthTokenFile
+	}
+	for _, tc := range []struct {
+		name   string
+		bundle *config.Bundle
+	}{
+		{"normal", &optBundle},
+		{"fallback", &fallbackBundle},
+	} {
+		applyCLIOverrides(&tc.bundle.Daemon)
+		dcfg := tc.bundle.Daemon
+		if dcfg.DataDir != overrideDataDir {
+			t.Fatalf("%s bundle data_dir = %q, want %q", tc.name, dcfg.DataDir, overrideDataDir)
+		}
+		if dcfg.RuntimeDir != overrideRuntimeDir {
+			t.Fatalf("%s bundle runtime_dir = %q, want %q", tc.name, dcfg.RuntimeDir, overrideRuntimeDir)
+		}
+		if dcfg.ListenAddr != overrideListen {
+			t.Fatalf("%s bundle listen_addr = %q, want %q", tc.name, dcfg.ListenAddr, overrideListen)
+		}
+		if dcfg.CompatStatusListen != overrideCompat {
+			t.Fatalf("%s bundle compat_status_listen = %q, want %q", tc.name, dcfg.CompatStatusListen, overrideCompat)
+		}
+		if dcfg.AuthTokenFile != overrideAuthTokenFile {
+			t.Fatalf("%s bundle auth_token_file = %q, want %q", tc.name, dcfg.AuthTokenFile, overrideAuthTokenFile)
+		}
+	}
+}
+
+func TestCheckConfigOwnerProfileFileLint(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestCoreConfigBundle(t, cfgDir, `stale_terms = ["forbidden_stale"]`+"\n")
+	writeTestReqPlugin(t, cfgDir)
+
+	// Drop-in plugin claims OWNER_PROFILE.md as its owner profile; relative paths in
+	// plugin.toml are anchored to the plugin directory.
+	pluginDir := filepath.Join(cfgDir, "plugins", "owner-profile")
+	writeTestConfigFile(t, filepath.Join(pluginDir, "plugin.toml"), `id = "owner-profile"
+version = "1.0.0"
+description = "Declares the plugin-owned OWNER_PROFILE.md"
+
+owner_profile_file = "OWNER_PROFILE.md"
+`)
+	ownerProfile := filepath.Join(pluginDir, "OWNER_PROFILE.md")
+	cleanOwnerProfile := `# Owner Profile
+
+- Language: Japanese
+- Git author: EruMaru
+- Keep changes minimal and verifiable.
+`
+
+	runCheckConfig := func() (string, error) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		err := cmdCheckConfig([]string{"--config-dir", cfgDir}, &stdout, &stderr)
+		if err != nil {
+			return "", fmt.Errorf("%w (stderr=%s)", err, stderr.String())
+		}
+		return stdout.String(), nil
+	}
+
+	t.Run("stale term", func(t *testing.T) {
+		writeTestConfigFile(t, ownerProfile, "# Owner Profile\n\nLegacy guidance still references forbidden_stale workflows.\n")
+		_, err := runCheckConfig()
+		if err == nil {
+			t.Fatalf("cmdCheckConfig with stale term = nil, want error mentioning OWNER_PROFILE.md")
+		}
+		if !strings.Contains(err.Error(), "OWNER_PROFILE.md") {
+			t.Fatalf("cmdCheckConfig stale-term error = %v, want it to mention OWNER_PROFILE.md", err)
+		}
+		if !strings.Contains(err.Error(), "forbidden_stale") {
+			t.Fatalf("cmdCheckConfig stale-term error = %v, want it to name the stale term", err)
+		}
+
+		writeTestConfigFile(t, ownerProfile, cleanOwnerProfile)
+		stdoutOut, err := runCheckConfig()
+		if err != nil {
+			t.Fatalf("cmdCheckConfig after clean OWNER_PROFILE.md = %v, want nil", err)
+		}
+		if !strings.Contains(stdoutOut, "OK:") {
+			t.Fatalf("cmdCheckConfig stdout = %q, want OK summary", stdoutOut)
+		}
+	})
+
+	t.Run("token budget", func(t *testing.T) {
+		writeTestConfigFile(t, ownerProfile, strings.Repeat("budget filler prose ", 500))
+		_, err := runCheckConfig()
+		if err == nil {
+			t.Fatalf("cmdCheckConfig with oversized OWNER_PROFILE.md = nil, want error mentioning OWNER_PROFILE.md")
+		}
+		if !strings.Contains(err.Error(), "OWNER_PROFILE.md") {
+			t.Fatalf("cmdCheckConfig budget error = %v, want it to mention OWNER_PROFILE.md", err)
+		}
+		if !strings.Contains(err.Error(), "exceeds limit") {
+			t.Fatalf("cmdCheckConfig budget error = %v, want the token budget rule message", err)
+		}
+
+		writeTestConfigFile(t, ownerProfile, cleanOwnerProfile)
+		stdoutOut, err := runCheckConfig()
+		if err != nil {
+			t.Fatalf("cmdCheckConfig after trimming OWNER_PROFILE.md = %v, want nil", err)
+		}
+		if !strings.Contains(stdoutOut, "OK:") {
+			t.Fatalf("cmdCheckConfig stdout = %q, want OK summary", stdoutOut)
+		}
+	})
+}
+
+func TestDaemonSwarmReviewAdapterWorkerCapLogic(t *testing.T) {
+	baseBundle := func(lenses []config.SwarmMemberTemplate) config.Bundle {
+		return config.Bundle{
+			Daemon: config.DaemonConfig{
+				Swarm: config.SwarmConfig{
+					Presets: map[string]config.SwarmPresetConfig{
+						"review": {
+							Kind:   "review",
+							Lenses: lenses,
+						},
+						"final_review": {
+							Kind:   "review",
+							Lenses: lenses,
+						},
+						"explore": {
+							Kind:   "explore",
+							Lenses: lenses,
+						},
+					},
+				},
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-acp":  {Kind: "acp_stdio", Command: "true"},
+					"eng-http": {Kind: "openai_http", Endpoint: "http://127.0.0.1:1/v1"},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleFast:     {Engine: "eng-acp", Model: "model-acp", BehaviorProfile: "prof-default"},
+					config.RoleReviewer: {Engine: "eng-http", Model: "model-http", BehaviorProfile: "prof-default"},
+				},
+				Models: []config.ModelCatalogEntry{
+					{Engine: "eng-acp", Model: "model-acp", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}},
+					{Engine: "eng-http", Model: "model-http", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"prof-default": {ProfileID: "prof-default", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+			},
+		}
+	}
+
+	httpLenses := []config.SwarmMemberTemplate{
+		{ID: "l1", Engine: "eng-http", Model: "model-http"},
+		{ID: "l2", Engine: "eng-http", Model: "model-http"},
+		{ID: "l3", Engine: "eng-http", Model: "model-http"},
+		{ID: "l4", Engine: "eng-http", Model: "model-http"},
+	}
+	mixedLenses := []config.SwarmMemberTemplate{
+		{ID: "l1", Engine: "eng-http", Model: "model-http"},
+		{ID: "l2", Engine: "eng-http", Model: "model-http"},
+		{ID: "l3", Engine: "eng-http", Model: "model-http"},
+		{ID: "l4", Engine: "eng-acp", Model: "model-acp"},
+	}
+	acpLenses := []config.SwarmMemberTemplate{
+		{ID: "l1", Engine: "eng-acp", Model: "model-acp"},
+		{ID: "l2", Engine: "eng-acp", Model: "model-acp"},
+		{ID: "l3", Engine: "eng-acp", Model: "model-acp"},
+		{ID: "l4", Engine: "eng-acp", Model: "model-acp"},
+	}
+
+	t.Run("default_settings_4_http_lenses_with_acp_role_fast_not_throttled", func(t *testing.T) {
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(httpLenses),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		if got := a.resolveReviewWorkerCount("review"); got != nil {
+			t.Fatalf("resolveReviewWorkerCount(review) = %d, want nil (full preset concurrency)", *got)
+		}
+	})
+
+	t.Run("default_settings_with_acp_lens_caps_to_1", func(t *testing.T) {
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(mixedLenses),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		got := a.resolveReviewWorkerCount("review")
+		if got == nil || *got != 1 {
+			t.Fatalf("resolveReviewWorkerCount(review) = %v, want 1", got)
+		}
+	})
+
+	t.Run("default_settings_empty_engine_and_empty_lenses_use_role_fallback", func(t *testing.T) {
+		aEmpty := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(nil),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		if got := aEmpty.resolveReviewWorkerCount("review"); got != nil {
+			t.Fatalf("empty lenses review workerCount = %d, want nil (RoleReviewer is openai_http)", *got)
+		}
+		if got := aEmpty.resolveReviewWorkerCount("final_review"); got != nil {
+			t.Fatalf("empty lenses final_review workerCount = %d, want nil (RoleReviewer is openai_http)", *got)
+		}
+		if got := aEmpty.resolveReviewWorkerCount("explore"); got == nil || *got != 1 {
+			t.Fatalf("empty lenses explore workerCount = %v, want 1 (RoleFast is acp_stdio)", got)
+		}
+
+		aRoleLens := &daemonSwarmReviewAdapter{
+			bundle: baseBundle([]config.SwarmMemberTemplate{
+				{ID: "l1", Engine: "eng-http", Model: "model-http"},
+				{ID: "l2", Role: config.RoleFast},
+			}),
+			settingsProvider: config.DefaultUserSettings,
+		}
+		if got := aRoleLens.resolveReviewWorkerCount("review"); got == nil || *got != 1 {
+			t.Fatalf("role-fallback lens workerCount = %v, want 1", got)
+		}
+	})
+
+	t.Run("explicit_override_to_acp_caps_to_1", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+			Engine:          "eng-acp",
+			Model:           "model-acp",
+			BehaviorProfile: "prof-default",
+		}
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(httpLenses),
+			settingsProvider: func() config.UserSettings { return config.CloneUserSettings(settings) },
+		}
+		got := a.resolveReviewWorkerCount("review")
+		if got == nil || *got != 1 {
+			t.Fatalf("explicit acp_stdio override workerCount = %v, want 1", got)
+		}
+	})
+
+	t.Run("explicit_override_to_http_does_not_cap", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+			Engine:          "eng-http",
+			Model:           "model-http",
+			BehaviorProfile: "prof-default",
+		}
+		a := &daemonSwarmReviewAdapter{
+			bundle:           baseBundle(acpLenses),
+			settingsProvider: func() config.UserSettings { return config.CloneUserSettings(settings) },
+		}
+		if got := a.resolveReviewWorkerCount("review"); got != nil {
+			t.Fatalf("explicit openai_http override workerCount = %d, want nil", *got)
+		}
+	})
+}
+
+func TestTrackACmdWiringSecurityDialectReviewerAndEffort(t *testing.T) {
+	t.Run("p0_2_buildExecutionStack_protects_daemon_secret_files", func(t *testing.T) {
+		tmp := t.TempDir()
+		wtDir := filepath.Join(tmp, "wt")
+		if err := os.MkdirAll(wtDir, 0o700); err != nil {
+			t.Fatalf("mkdir wt: %v", err)
+		}
+		forgejoSec := filepath.Join(wtDir, "forgejo.hmac")
+		vapidSec := filepath.Join(wtDir, "vapid.key")
+		whSec := filepath.Join(wtDir, "webhook.hmac")
+		normalFile := filepath.Join(wtDir, "normal.txt")
+		for _, p := range []string{forgejoSec, vapidSec, whSec, normalFile} {
+			if err := os.WriteFile(p, []byte("test"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", p, err)
+			}
+		}
+		bundle := config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:                  filepath.Join(tmp, "data"),
+				RuntimeDir:               filepath.Join(tmp, "run"),
+				KnowledgeDir:             filepath.Join(tmp, "knowledge"),
+				ForgejoWebhookSecretFile: forgejoSec,
+				Notifications: config.NotificationsConfig{
+					WebPushVAPIDPrivateKeyFile: vapidSec,
+					Webhooks: []config.WebhookSinkConfig{
+						{Name: "alerts", URL: "https://example.invalid/hook", HMACSecretFile: whSec},
+					},
+				},
+			},
+		}
+		stack, err := buildExecutionStack(bundle, filepath.Join(tmp, "cfg"), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildExecutionStack: %v", err)
+		}
+		defer stack.acpMgr.Shutdown(context.Background())
+
+		pctx := policy.SessionContext{WorktreePath: wtDir, Mode: "act"}
+		for _, sec := range []string{forgejoSec, vapidSec, whSec} {
+			if err := stack.broker.CheckPathAccess(pctx, sec, policy.AccessRead); err == nil {
+				t.Fatalf("CheckPathAccess(%s) = nil, want denied protected secret path", sec)
+			}
+		}
+		if err := stack.broker.CheckPathAccess(pctx, normalFile, policy.AccessRead); err != nil {
+			t.Fatalf("CheckPathAccess(%s) = %v, want nil", normalFile, err)
+		}
+	})
+
+	t.Run("p1_2_flow_agent_runner_custom_skills_dialect", func(t *testing.T) {
+		tmp := t.TempDir()
+		runDir := filepath.Join(tmp, "run")
+		workDir := filepath.Join(tmp, "work")
+		knowDir := filepath.Join(tmp, "knowledge")
+		for _, d := range []string{runDir, workDir, knowDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		bundle := config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:      filepath.Join(tmp, "data"),
+				RuntimeDir:   runDir,
+				KnowledgeDir: knowDir,
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-custom": {
+						Command:    "true",
+						ACPDialect: &config.ACPDialectConfig{SkillsRelDir: ".custom/skills"},
+					},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleImplementer: {Engine: "eng-custom", Model: "m1", BehaviorProfile: "p1"},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"p1": {ProfileID: "p1", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+			},
+		}
+		runner := newDaemonFlowAgentRunner(nil, nil, nil, nil, bundle, filepath.Join(tmp, "cfg"), "", "ace-lab")
+		cfg := runner.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow:run1:n1", WorktreePath: workDir})
+		wantAdd, wantMount := acp.SessionSkillsAddDirForDialect(runDir, "flow:run1:n1", ".custom/skills")
+		if cfg.SkillsAddDir != wantAdd || cfg.PolicyContext.SkillsMountDir != wantMount {
+			t.Fatalf("dialect skills paths = (%q, %q), want (%q, %q)", cfg.SkillsAddDir, cfg.PolicyContext.SkillsMountDir, wantAdd, wantMount)
+		}
+	})
+
+	t.Run("p1_4_daemon_reviewer_live_profiles_and_static_prefix_builder", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		knowDir := filepath.Join(tmp, "knowledge")
+		wtDir := filepath.Join(tmp, "wt")
+		for _, d := range []string{cfgDir, knowDir, wtDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(knowDir, "OWNER_PROFILE.md"), []byte("OWNER_MARKER_TEXT"), 0o600); err != nil {
+			t.Fatalf("write OWNER_PROFILE.md: %v", err)
+		}
+		bundle := config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:      filepath.Join(tmp, "data"),
+				RuntimeDir:   filepath.Join(tmp, "run"),
+				KnowledgeDir: knowDir,
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-base":     {Command: "true"},
+					"eng-override": {Command: "true"},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleReviewer: {Engine: "eng-base", Model: "m-base", BehaviorProfile: "prof-base"},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"prof-base":     {ProfileID: "prof-base", PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "STALE_BASE_ADDENDUM"}},
+				"prof-override": {ProfileID: "prof-override", PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "STALE_OVERRIDE_ADDENDUM"}},
+			},
+		}
+		mgr := acp.NewWorkerManager()
+		defer mgr.Shutdown(context.Background())
+
+		rev := newDaemonReviewer(bundle, mgr, nil, cfgDir, "", "ace-lab")
+		rev.SetProfileProvider(func(profileID, _, _ string) config.ModelBehaviorProfile {
+			if profileID == "prof-override" {
+				return config.ModelBehaviorProfile{
+					ProfileID:     "prof-override",
+					PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "LIVE_OVERRIDE_ADDENDUM"},
+				}
+			}
+			return bundle.Profiles[profileID]
+		})
+		inner, err := rev.buildACPReviewer(gate.ReviewerRequest{SessionID: "s1", WorktreePath: wtDir})
+		if err != nil {
+			t.Fatalf("buildACPReviewer: %v", err)
+		}
+		liveBundle := inner.BundleProvider()
+		gotLive := liveBundle.Profiles["prof-override"]
+		if gotLive.PromptOverlay.StaticPrefixAddendum != "LIVE_OVERRIDE_ADDENDUM" {
+			t.Fatalf("live BundleProvider addendum = %q, want LIVE_OVERRIDE_ADDENDUM", gotLive.PromptOverlay.StaticPrefixAddendum)
+		}
+		if bundle.Profiles["prof-override"].PromptOverlay.StaticPrefixAddendum != "STALE_OVERRIDE_ADDENDUM" {
+			t.Fatalf("BundleProvider mutated original bundle profiles")
+		}
+		rebuilt := inner.StaticPrefixBuilder(gotLive, "eng-override", "m-override")
+		if !strings.Contains(rebuilt, "LIVE_OVERRIDE_ADDENDUM") || !strings.Contains(rebuilt, "OWNER_MARKER_TEXT") {
+			t.Fatalf("rebuilt StaticPrefix = %q, want LIVE_OVERRIDE_ADDENDUM and OWNER_MARKER_TEXT", rebuilt)
+		}
+		if strings.Contains(rebuilt, "STALE_BASE_ADDENDUM") {
+			t.Fatalf("rebuilt StaticPrefix leaked STALE_BASE_ADDENDUM: %q", rebuilt)
+		}
+	})
+
+	t.Run("p2_5b_ctl_acp_run_effort_error_includes_max", func(t *testing.T) {
+		var out bytes.Buffer
+		err := ctlACPRun([]string{"--prompt", "hi", "--effort", "bogus"}, &out)
+		if err == nil || !strings.Contains(err.Error(), "(must be low|medium|high|xhigh|max)") {
+			t.Fatalf("ctlACPRun invalid effort err = %v, want message containing (must be low|medium|high|xhigh|max)", err)
+		}
+	})
 }
 
 type stubFlowQuotaBucketPolicyGuard struct {

@@ -241,7 +241,7 @@ func TestPhase0AttodaoProfileCheckConfigStandaloneAndWithPlugins(t *testing.T) {
 	if err := cmdCheckConfig([]string{"--config-dir", profileDir, "--base-models-dir", baseModelsDir}, &out, &errOut); err != nil {
 		t.Fatalf("check-config standalone failed: %v\nstderr: %s", err, errOut.String())
 	}
-	if !strings.Contains(out.String(), "OK:") {
+	if !strings.Contains(out.String(), "OK:") || !strings.Contains(out.String(), "4 plugin(s)") {
 		t.Fatalf("unexpected check-config standalone output: %s", out.String())
 	}
 
@@ -251,8 +251,8 @@ func TestPhase0AttodaoProfileCheckConfigStandaloneAndWithPlugins(t *testing.T) {
 	if err := cmdCheckConfig([]string{"--config-dir", profileDir, "--base-models-dir", baseModelsDir, "--plugin-dir", extPluginsDir}, &out, &errOut); err != nil {
 		t.Fatalf("check-config with ext-plugins failed: %v\nstderr: %s", err, errOut.String())
 	}
-	if !strings.Contains(out.String(), "4 plugin(s)") {
-		t.Fatalf("expected 4 plugins loaded, got: %s", out.String())
+	if !strings.Contains(out.String(), "8 plugin(s)") {
+		t.Fatalf("expected 8 plugins loaded, got: %s", out.String())
 	}
 
 	// 3. Verify strata helper scripts exist and are executable.

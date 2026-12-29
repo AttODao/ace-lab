@@ -30,7 +30,7 @@ import (
 func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("ctl acp-run", flag.ContinueOnError)
 	role := fs.String("role", "fast", "role id (architect|implementer|reviewer|fast)")
-	effort := fs.String("effort", "", "optional effort level (low|medium|high|xhigh)")
+	effort := fs.String("effort", "", "optional effort level (low|medium|high|xhigh|max)")
 	prompt := fs.String("prompt", "", "prompt text")
 	archive := fs.Bool("archive", false, "mark created session as archived")
 	var bf bundleFlags
@@ -45,7 +45,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	}
 	reqEffort := strings.TrimSpace(*effort)
 	if reqEffort != "" && !config.IsValidEffortLevel(reqEffort) {
-		return fmt.Errorf("ctl acp-run: invalid --effort %q (must be low, medium, high, or xhigh)", reqEffort)
+		return fmt.Errorf("ctl acp-run: invalid --effort %q (must be low|medium|high|xhigh|max)", reqEffort)
 	}
 	if strings.TrimSpace(*addr) != "" {
 		tok, terr := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), bf.configDir, flagWasSet(fs, "config-dir"), bf.pluginDirs)
@@ -229,7 +229,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	if xerr != nil {
 		aceBin = "ace-lab"
 	}
-	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, bf.configDir, workDir)
+	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, bf.configDir, workDir, knowledge.LoadOptions{OwnerProfileFile: bundle.Daemon.OwnerProfileFile})
 	if lerr != nil {
 		return fmt.Errorf("ctl acp-run: load session knowledge: %w", lerr)
 	}

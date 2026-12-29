@@ -1,5 +1,6 @@
 id = "strata"
 version = "1.0.0"
+category = "provider"
 enabled = true
 description = "Strata local LLM ACP engine, Qwen optional profiles, and PLaMo translation middleware"
 

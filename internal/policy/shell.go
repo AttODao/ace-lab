@@ -4,10 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"syscall"
+
+	"github.com/AttODao/ace-lab/internal/glob"
 )
 
 var (
@@ -133,6 +136,9 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 	}
 	if len(tokens) == 0 {
 		return fmt.Errorf("%w: empty shell command", ErrPolicyDenied)
+	}
+	if hasBrace, snippet := hasUnquotedBraceExpansion(cmd); hasBrace {
+		return fmt.Errorf("%w: unquoted brace expansion %q forbidden", ErrPolicyDenied, snippet)
 	}
 
 	strictReadOnly := sessionCtx.Mode == "ask_plan" ||
@@ -710,9 +716,140 @@ func (b *Broker) checkShellArgPath(sessionCtx SessionContext, raw string, blockM
 		if protected, label := b.isDaemonProtectedDir(canon, blockMutation); protected {
 			return fmt.Errorf("%w: shell arg %q targets protected %s", ErrPolicyDenied, cand, label)
 		}
+		if b.isAncestorOfSecretOrDB(canon) {
+			return fmt.Errorf("%w: shell arg %q is an ancestor of a protected credential/db path", ErrPolicyDenied, cand)
+		}
+		if prefix, rest, isGlob := staticGlobDirPrefix(cand); isGlob {
+			if err := b.checkShellGlobPrefix(sessionCtx, cand, prefix, rest, blockMutation); err != nil {
+				return err
+			}
+		}
 		if blockMutation && isGitSensitivePath(canon) {
 			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("shell arg %q targets protected git path", cand))
 		}
+	}
+	return nil
+}
+
+type braceFrame struct {
+	isParamExp bool
+	hasComma   bool
+	hasDotDot  bool
+	startIdx   int
+}
+
+// hasUnquotedBraceExpansion scans raw shell command text with exact single-quote, double-quote,
+// and backslash-escape tracking and reports any unquoted brace expansion ({...,...} or
+// {... .. ...}) within a single word. Quoted JSON strings (e.g. '{"a":1,"b":2}'), parameter
+// expansions (${var:-a,b}), and plain braces without ',' or '..' (e.g. find -exec {}, HEAD@{0})
+// are allowed.
+func hasUnquotedBraceExpansion(cmd string) (bool, string) {
+	state := stateNormal
+	var stack []braceFrame
+	for i := 0; i < len(cmd); i++ {
+		b := cmd[i]
+		switch state {
+		case stateSingleQuote:
+			if b == '\'' {
+				state = stateNormal
+			}
+		case stateDoubleQuote:
+			switch b {
+			case '"':
+				state = stateNormal
+			case '\\':
+				state = stateDoubleQuoteEscape
+			}
+		case stateEscape:
+			state = stateNormal
+		case stateDoubleQuoteEscape:
+			state = stateDoubleQuote
+		case stateNormal:
+			switch b {
+			case ' ', '\t', '\n', ';', '&', '|', '<', '>', '(', ')':
+				stack = stack[:0]
+			case '\'':
+				state = stateSingleQuote
+			case '"':
+				state = stateDoubleQuote
+			case '\\':
+				state = stateEscape
+			case '$':
+				if i+1 < len(cmd) && cmd[i+1] == '{' {
+					stack = append(stack, braceFrame{isParamExp: true, startIdx: i})
+					i++
+				}
+			case '{':
+				stack = append(stack, braceFrame{startIdx: i})
+			case ',':
+				if n := len(stack); n > 0 && !stack[n-1].isParamExp {
+					stack[n-1].hasComma = true
+				}
+			case '.':
+				if i+1 < len(cmd) && cmd[i+1] == '.' {
+					if n := len(stack); n > 0 && !stack[n-1].isParamExp {
+						stack[n-1].hasDotDot = true
+					}
+					i++
+				}
+			case '}':
+				if n := len(stack); n > 0 {
+					top := stack[n-1]
+					stack = stack[:n-1]
+					if !top.isParamExp && (top.hasComma || top.hasDotDot) {
+						return true, cmd[top.startIdx : i+1]
+					}
+				}
+			}
+		}
+	}
+	return false, ""
+}
+
+// staticGlobDirPrefix returns the static directory prefix and trailing glob remainder of a shell
+// word containing glob metacharacters ('*', '?', or '['): the segments preceding the first segment
+// that holds a metacharacter, and the remaining segments from that first wildcard onward.
+// It reports false when the word has no glob metacharacter at all.
+func staticGlobDirPrefix(raw string) (prefix, rest string, isGlob bool) {
+	if !strings.ContainsAny(raw, "*?[") {
+		return "", "", false
+	}
+	slash := filepath.ToSlash(raw)
+	segments := strings.Split(slash, "/")
+	prefixSegs := make([]string, 0, len(segments))
+	for i, seg := range segments {
+		if strings.ContainsAny(seg, "*?[") {
+			joined := strings.Join(prefixSegs, "/")
+			if joined == "" {
+				if strings.HasPrefix(slash, "/") {
+					joined = "/"
+				} else {
+					joined = "."
+				}
+			}
+			return filepath.FromSlash(joined), strings.Join(segments[i:], "/"), true
+		}
+		prefixSegs = append(prefixSegs, seg)
+	}
+	return "", "", false
+}
+
+// checkShellGlobPrefix denies shell words whose glob metacharacters could expand into a protected
+// daemon directory, into a credential/DB ancestor directory, or onto any protected path (even when
+// the static prefix is an exempt shared root such as /, /var/lib, /run, or $HOME). The check is
+// unconditional (independent of blockMutation) because a glob read is still a read.
+func (b *Broker) checkShellGlobPrefix(sessionCtx SessionContext, cand, prefix, rest string, blockMutation bool) error {
+	canonPrefix, _, cerr := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, prefix)
+	if cerr == nil {
+		if protected, label := b.isDaemonProtectedDir(canonPrefix, blockMutation); protected {
+			return fmt.Errorf("%w: shell glob arg %q expands into protected %s", ErrPolicyDenied, cand, label)
+		}
+		if b.isAncestorOfSecretOrDB(canonPrefix) {
+			return fmt.Errorf("%w: shell glob arg %q expands into an ancestor of a protected credential/db path", ErrPolicyDenied, cand)
+		}
+	}
+	if b.globMatchesProtectedPath(sessionCtx.WorktreePath, cand, rest, canonPrefix, cerr == nil, blockMutation) {
+		return fmt.Errorf("%w: shell glob arg %q matches protected path", ErrPolicyDenied, cand)
 	}
 	return nil
 }
@@ -837,6 +974,173 @@ func (b *Broker) checkOverlongShellArgPath(sessionCtx SessionContext, cand strin
 		}
 	}
 	return nil
+}
+
+func (b *Broker) globMatchesProtectedPath(workDir, cand, rest, canonPrefix string, hasCanonPrefix, blockMutation bool) bool {
+	var patNorms []string
+	if start, err := b.resolveStartPath(workDir, cand); err == nil && start != "" {
+		patNorms = appendUniquePath(patNorms, filepath.ToSlash(filepath.Clean(start)))
+	}
+	if hasCanonPrefix && canonPrefix != "" {
+		joined := filepath.ToSlash(canonPrefix)
+		if rest != "" {
+			if strings.HasSuffix(joined, "/") {
+				joined += rest
+			} else {
+				joined += "/" + rest
+			}
+		}
+		patNorms = appendUniquePath(patNorms, filepath.ToSlash(filepath.Clean(joined)))
+	}
+	if len(patNorms) == 0 {
+		return false
+	}
+
+	protected := b.globProtectedPaths(blockMutation)
+	for _, patNorm := range patNorms {
+		patSegs := splitSlashSegments(patNorm)
+		if len(patSegs) == 0 {
+			continue
+		}
+		for _, prot := range protected {
+			protSegs := splitSlashSegments(filepath.ToSlash(filepath.Clean(prot)))
+			if len(protSegs) == 0 {
+				continue
+			}
+			if globSegsCanHitProtected(patSegs, protSegs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitSlashSegments(p string) []string {
+	raw := strings.Split(p, "/")
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if s == "" || s == "." {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// globSegsCanHitProtected reports whether normalized absolute glob segments patSegs can match
+// protSegs itself, a descendant inside protSegs/..., or an ancestor prefix of protSegs (e.g.
+// /var/lib/ace-* expanding onto /var/lib/ace-lab before reaching credentials).
+func globSegsCanHitProtected(patSegs, protSegs []string) bool {
+	pLen := len(patSegs)
+	tLen := len(protSegs)
+	if pLen == 0 || tLen == 0 {
+		return false
+	}
+	prev := make([]bool, tLen+1)
+	curr := make([]bool, tLen+1)
+	prev[0] = true
+
+	for i := 1; i <= pLen; i++ {
+		clear(curr)
+		ps := patSegs[i-1]
+		if ps == "**" {
+			curr[0] = prev[0]
+			for j := 1; j <= tLen; j++ {
+				curr[j] = prev[j] || curr[j-1]
+			}
+		} else {
+			for j := 1; j <= tLen; j++ {
+				if prev[j-1] && globSegmentMatches(ps, protSegs[j-1]) {
+					curr[j] = true
+				}
+			}
+		}
+		if curr[tLen] {
+			// patSegs[:i] matches protSegs, so patSegs matches protSegs or a descendant of protSegs.
+			return true
+		}
+		prev, curr = curr, prev
+	}
+	// If the full pattern matches any non-empty prefix of protSegs, it can expand onto protSegs
+	// or an ancestor directory of protSegs.
+	for j := 1; j <= tLen; j++ {
+		if prev[j] {
+			return true
+		}
+	}
+	return false
+}
+
+func globSegmentMatches(patSeg, targetSeg string) bool {
+	okPath, errPath := path.Match(patSeg, targetSeg)
+	if errPath == nil && okPath {
+		return true
+	}
+	okGlob, errGlob := glob.MatchGlobstar(patSeg, targetSeg)
+	if errGlob == nil && okGlob {
+		return true
+	}
+	// Bash supports POSIX bracket classes (e.g. [[:alpha:]]*, [[:alnum:]_-]*) that path.Match
+	// and glob.MatchGlobstar misparse as literal ']'. Over-approximate each POSIX bracket class
+	// as '?' (any single rune) and re-check.
+	if strings.Contains(patSeg, "[:") || strings.Contains(patSeg, "[.") || strings.Contains(patSeg, "[=") {
+		norm := normalizePOSIXCharClasses(patSeg)
+		if norm != patSeg {
+			if ok, err := path.Match(norm, targetSeg); err == nil && ok {
+				return true
+			}
+			if ok, err := glob.MatchGlobstar(norm, targetSeg); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizePOSIXCharClasses(seg string) string {
+	var b strings.Builder
+	for i := 0; i < len(seg); i++ {
+		if seg[i] != '[' {
+			b.WriteByte(seg[i])
+			continue
+		}
+		j := i + 1
+		if j < len(seg) && (seg[j] == '!' || seg[j] == '^') {
+			j++
+		}
+		if j < len(seg) && seg[j] == ']' {
+			j++
+		}
+		hasPOSIX := false
+		closed := false
+		for j < len(seg) {
+			if seg[j] == '[' && j+1 < len(seg) && (seg[j+1] == ':' || seg[j+1] == '.' || seg[j+1] == '=') {
+				tag := seg[j+1]
+				k := j + 2
+				for k+1 < len(seg) && (seg[k] != tag || seg[k+1] != ']') {
+					k++
+				}
+				if k+1 < len(seg) {
+					hasPOSIX = true
+					j = k + 2
+					continue
+				}
+			}
+			if seg[j] == ']' {
+				closed = true
+				j++
+				break
+			}
+			j++
+		}
+		if hasPOSIX && closed {
+			b.WriteByte('?')
+			i = j - 1
+			continue
+		}
+		b.WriteByte(seg[i])
+	}
+	return b.String()
 }
 
 func extractShellPathCandidates(raw string) []string {
@@ -1006,6 +1310,10 @@ func (b *Broker) checkCommandSegment(
 		return b.checkGitSegment(sessionCtx, args, blockMutation, strictReadOnly)
 	}
 
+	if err := b.checkRecursiveSharedRootRead(sessionCtx, bin, seg[cmdEnd:], activeVars, homeDir); err != nil {
+		return err
+	}
+
 	if !blockMutation {
 		return nil
 	}
@@ -1020,6 +1328,514 @@ func (b *Broker) checkCommandSegment(
 		return b.checkStrictReadOnlyTool(sessionCtx, bin, args)
 	}
 	return nil
+}
+
+type expandedShellArg struct {
+	primary string
+	cands   []string
+}
+
+func collectExpandedShellArgs(argTokens []ShellToken, activeVars map[string]string, homeDir string) []expandedShellArg {
+	var out []expandedShellArg
+	for i := 0; i < len(argTokens); {
+		end, hasExp := nextJoinedSpan(argTokens, i)
+		span := argTokens[i:end]
+		i = end
+		if hasExp {
+			primary, cands := expandShellSpan(span, activeVars, homeDir)
+			out = append(out, expandedShellArg{primary: primary, cands: cands})
+		} else {
+			val := joinSpanValues(span)
+			out = append(out, expandedShellArg{primary: val, cands: []string{val}})
+		}
+	}
+	return out
+}
+
+// checkRecursiveSharedRootRead denies recursive directory traversal tools (rg, grep -r/-R, find,
+// fd, ag, tree, ls -R, du, tar, cp -r/-R/-a) when any target path resolves to an exempt shared
+// OS/mount root (/, /var, /var/lib, /run, /tmp, $HOME, ...) that is a strict ancestor of a
+// protected credential or daemon DB path. Non-recursive reads (e.g. ls /run) remain allowed.
+func (b *Broker) checkRecursiveSharedRootRead(
+	sessionCtx SessionContext,
+	bin string,
+	argTokens []ShellToken,
+	activeVars map[string]string,
+	homeDir string,
+) error {
+	switch bin {
+	case "rg", "ripgrep", "grep", "egrep", "fgrep", "find", "fd", "fdfind", "ag", "tree", "ls", "du", "tar", "gtar", "cp":
+	default:
+		return nil
+	}
+	eargs := collectExpandedShellArgs(argTokens, activeVars, homeDir)
+	recursive, pathCands := collectRecursiveReadPathCandidates(bin, eargs)
+	if !recursive {
+		return nil
+	}
+	for _, cand := range pathCands {
+		for _, pathCand := range extractShellPathCandidates(cand) {
+			if pathCand == "" || strings.HasPrefix(pathCand, "http://") || strings.HasPrefix(pathCand, "https://") {
+				continue
+			}
+			canon, _, err := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, pathCand)
+			if err != nil {
+				continue
+			}
+			if b.isExemptSharedRootAncestorOfSecretOrDB(canon) {
+				return fmt.Errorf("%w: recursive command %q on shared root ancestor %q of protected credential/db path forbidden", ErrPolicyDenied, bin, pathCand)
+			}
+		}
+	}
+	return nil
+}
+
+func appendExpandedArgCands(dst []string, arg expandedShellArg) []string {
+	if len(arg.cands) > 0 {
+		return append(dst, arg.cands...)
+	}
+	if arg.primary != "" {
+		return append(dst, arg.primary)
+	}
+	return dst
+}
+
+func longFlagTakesValue(flag string, valueFlags []string) bool {
+	for _, vf := range valueFlags {
+		if flag == vf {
+			return true
+		}
+	}
+	return false
+}
+
+func shortFlagBundleConsumesNext(arg, shortValFlags string) bool {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) < 2 {
+		return false
+	}
+	for k := 1; k < len(arg); k++ {
+		if strings.IndexByte(shortValFlags, arg[k]) >= 0 {
+			return k == len(arg)-1
+		}
+	}
+	return false
+}
+
+func collectRecursiveReadPathCandidates(bin string, args []expandedShellArg) (bool, []string) {
+	switch bin {
+	case "rg", "ripgrep", "ag":
+		return collectSearchToolPaths(bin, args, true)
+	case "grep", "egrep", "fgrep":
+		return collectSearchToolPaths(bin, args, false)
+	case "find":
+		return true, collectFindStartPaths(args)
+	case "fd", "fdfind":
+		return true, collectFdPaths(args)
+	case "tree":
+		return true, collectPositionalPaths(args, "LPIoHT", []string{"--charset", "--filelimit", "--timefmt", "--sort", "--fromfile"}, true)
+	case "du":
+		return true, collectPositionalPaths(args, "BdtX", []string{"--block-size", "--max-depth", "--threshold", "--time-style", "--exclude-from", "--exclude"}, true)
+	case "ls":
+		return collectLsRecursivePaths(args)
+	case "cp":
+		return collectCpRecursivePaths(args)
+	case "tar", "gtar":
+		return true, collectTarPaths(args)
+	default:
+		return false, nil
+	}
+}
+
+var (
+	rgLongValFlags = []string{
+		"--after-context", "--before-context", "--context", "--context-separator",
+		"--color", "--colors", "--encoding", "--engine", "--field-context-separator",
+		"--field-match-separator", "--file", "--glob", "--iglob", "--hostname-bin",
+		"--hyperlink-format", "--ignore-file", "--max-columns", "--max-count",
+		"--max-depth", "--max-filesize", "--path-separator", "--pre", "--pre-glob",
+		"--regexp", "--replace", "--sort", "--sortr", "--threads", "--type",
+		"--type-add", "--type-clear", "--type-not",
+	}
+	grepLongValFlags = []string{
+		"--after-context", "--before-context", "--context", "--devices", "--directories",
+		"--regexp", "--file", "--max-count", "--label", "--exclude", "--exclude-from",
+		"--exclude-dir", "--include", "--binary-files", "--color", "--colour",
+	}
+	agLongValFlags = []string{
+		"--depth", "--ignore", "--ignore-dir", "--file-search-regex", "--workers",
+		"--width", "--after", "--before", "--context", "--max-count", "--path-to-ignore",
+	}
+	fdLongValFlags = []string{
+		"--max-depth", "--min-depth", "--exact-depth", "--type", "--extension",
+		"--exclude", "--color", "--threads", "--size", "--changed-within",
+		"--changed-before", "--ignore-file", "--exec", "--exec-batch", "--format",
+		"--path-separator", "--strip-cwd-prefix", "--max-results", "--max-buffer-time",
+	}
+)
+
+func collectSearchToolPaths(bin string, args []expandedShellArg, alwaysRecursive bool) (bool, []string) {
+	recursive := alwaysRecursive
+	hasExplicitPattern := false
+	afterDoubleDash := false
+	var positionals []expandedShellArg
+
+	var shortValFlags string
+	var longValFlags []string
+	switch bin {
+	case "rg", "ripgrep":
+		shortValFlags = "ABCEfgjMmrtTde"
+		longValFlags = rgLongValFlags
+	case "ag":
+		shortValFlags = "ABCGgmp"
+		longValFlags = agLongValFlags
+	default: // grep, egrep, fgrep
+		shortValFlags = "ABCdDefm"
+		longValFlags = grepLongValFlags
+	}
+
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, val, hasEq := strings.Cut(a, "=")
+				switch {
+				case flag == "--recursive" || flag == "--dereference-recursive":
+					recursive = true
+				case flag == "--directories":
+					dirMode := val
+					if !hasEq && i+1 < len(args) {
+						dirMode = args[i+1].primary
+					}
+					if dirMode == "recurse" {
+						recursive = true
+					}
+				case flag == "--regexp" || flag == "--file":
+					hasExplicitPattern = true
+				case (bin == "rg" || bin == "ripgrep") && flag == "--files":
+					hasExplicitPattern = true
+				}
+				if !hasEq && longFlagTakesValue(flag, longValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				ch := a[k]
+				if !alwaysRecursive && (ch == 'r' || ch == 'R') {
+					recursive = true
+				}
+				if !alwaysRecursive && ch == 'd' {
+					dirMode := ""
+					if k+1 < len(a) {
+						dirMode = a[k+1:]
+					} else if i+1 < len(args) {
+						dirMode = args[i+1].primary
+						i++
+					}
+					if dirMode == "recurse" {
+						recursive = true
+					}
+					break
+				}
+				if ch == 'e' || ch == 'f' || (bin == "ag" && ch == 'g') {
+					hasExplicitPattern = true
+				}
+				if strings.IndexByte(shortValFlags, ch) >= 0 {
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		positionals = append(positionals, args[i])
+	}
+	if !recursive {
+		return false, nil
+	}
+	startIdx := 0
+	if !hasExplicitPattern && len(positionals) > 0 {
+		startIdx = 1
+	}
+	var out []string
+	for _, p := range positionals[startIdx:] {
+		out = appendExpandedArgCands(out, p)
+	}
+	if len(out) == 0 {
+		out = append(out, ".")
+	}
+	return true, out
+}
+
+func collectFindStartPaths(args []expandedShellArg) []string {
+	i := 0
+	for i < len(args) {
+		a := args[i].primary
+		if a == "-H" || a == "-L" || a == "-P" || strings.HasPrefix(a, "-O") {
+			i++
+			continue
+		}
+		if a == "-D" {
+			i += 2
+			continue
+		}
+		break
+	}
+	if i < len(args) && args[i].primary == "--" {
+		i++
+	}
+	var out []string
+	for ; i < len(args); i++ {
+		a := args[i].primary
+		if a == "" || strings.HasPrefix(a, "-") || a == "!" || a == "(" || a == "," {
+			break
+		}
+		out = appendExpandedArgCands(out, args[i])
+	}
+	if len(out) == 0 {
+		out = append(out, ".")
+	}
+	return out
+}
+
+func collectFdPaths(args []expandedShellArg) []string {
+	afterDoubleDash := false
+	var explicitPaths []string
+	var positionals []expandedShellArg
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, val, hasEq := strings.Cut(a, "=")
+				if flag == "--search-path" || flag == "--base-directory" {
+					if hasEq {
+						explicitPaths = append(explicitPaths, val)
+					} else if i+1 < len(args) {
+						explicitPaths = appendExpandedArgCands(explicitPaths, args[i+1])
+						i++
+					}
+					continue
+				}
+				if !hasEq && longFlagTakesValue(flag, fdLongValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if shortFlagBundleConsumesNext(a, "dteEcjSxX") && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		positionals = append(positionals, args[i])
+	}
+	out := append([]string(nil), explicitPaths...)
+	if len(positionals) >= 2 {
+		for _, p := range positionals[1:] {
+			out = appendExpandedArgCands(out, p)
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, ".")
+	}
+	return out
+}
+
+func collectPositionalPaths(args []expandedShellArg, shortValFlags string, longValFlags []string, defaultDot bool) []string {
+	afterDoubleDash := false
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if !hasEq && longFlagTakesValue(flag, longValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if shortFlagBundleConsumesNext(a, shortValFlags) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		out = appendExpandedArgCands(out, args[i])
+	}
+	if len(out) == 0 && defaultDot {
+		out = append(out, ".")
+	}
+	return out
+}
+
+func collectLsRecursivePaths(args []expandedShellArg) (bool, []string) {
+	recursive := false
+	afterDoubleDash := false
+	longValFlags := []string{
+		"--ignore", "--tabsize", "--width", "--block-size", "--color", "--format",
+		"--hide", "--indicator-style", "--quoting-style", "--sort", "--time", "--time-style",
+	}
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if flag == "--recursive" {
+					recursive = true
+				}
+				if !hasEq && longFlagTakesValue(flag, longValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				if a[k] == 'R' {
+					recursive = true
+				}
+				if strings.IndexByte("ITw", a[k]) >= 0 {
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		out = appendExpandedArgCands(out, args[i])
+	}
+	if !recursive {
+		return false, nil
+	}
+	if len(out) == 0 {
+		out = append(out, ".")
+	}
+	return true, out
+}
+
+func collectCpRecursivePaths(args []expandedShellArg) (bool, []string) {
+	recursive := false
+	afterDoubleDash := false
+	longValFlags := []string{"--suffix", "--target-directory", "--backup", "--preserve", "--no-preserve", "--reflink", "--sparse"}
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if flag == "--recursive" || flag == "--archive" {
+					recursive = true
+				}
+				if !hasEq && longFlagTakesValue(flag, longValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				if a[k] == 'r' || a[k] == 'R' || a[k] == 'a' {
+					recursive = true
+				}
+				if strings.IndexByte("St", a[k]) >= 0 {
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					break
+				}
+			}
+			continue
+		}
+		out = appendExpandedArgCands(out, args[i])
+	}
+	if !recursive {
+		return false, nil
+	}
+	return true, out
+}
+
+func collectTarPaths(args []expandedShellArg) []string {
+	afterDoubleDash := false
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if i == 0 && !strings.HasPrefix(a, "-") && !strings.ContainsRune(a, '/') {
+			// Legacy bundled tar flags without leading '-' (e.g. "tar czf out.tar /var/lib").
+			for k := 0; k < len(a); k++ {
+				switch a[k] {
+				case 'f', 'T', 'X', 'b', 'L', 'V':
+					if i+1 < len(args) {
+						i++
+					}
+				case 'C':
+					if i+1 < len(args) {
+						i++
+						out = appendExpandedArgCands(out, args[i])
+					}
+				}
+			}
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, val, hasEq := strings.Cut(a, "=")
+				if flag == "--directory" {
+					if hasEq {
+						out = append(out, val)
+					} else if i+1 < len(args) {
+						out = appendExpandedArgCands(out, args[i+1])
+						i++
+					}
+					continue
+				}
+				if !hasEq && longFlagTakesValue(flag, []string{"--file", "--files-from", "--exclude-from", "--exclude", "--transform", "--strip-components"}) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			for k := 1; k < len(a); k++ {
+				switch a[k] {
+				case 'C':
+					if k+1 < len(a) {
+						out = append(out, a[k+1:])
+					} else if i+1 < len(args) {
+						out = appendExpandedArgCands(out, args[i+1])
+						i++
+					}
+					k = len(a)
+				case 'f', 'T', 'X', 'b', 'L', 'V':
+					if k == len(a)-1 && i+1 < len(args) {
+						i++
+					}
+					k = len(a)
+				}
+			}
+			continue
+		}
+		out = appendExpandedArgCands(out, args[i])
+	}
+	return out
 }
 
 func (b *Broker) checkInlineShellRecursion(sessionCtx SessionContext, bin string, sargs []shellArg, blockMutation, strictReadOnly bool, depth int, parentVars map[string]string) (bool, error) {

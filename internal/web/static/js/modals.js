@@ -1736,8 +1736,11 @@
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="profiles"><span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('palette.open_profiles', 'Open Model Profiles'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings"><span class="menu-item-left">${ico('settings', 15)}<span>${esc(tr('palette.open_settings', 'Open Settings'))}</span></span><span class="menu-item-meta">Ctrl+,</span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-models"><span class="menu-item-left">${ico('cpu', 15)}<span>${esc(tr('palette.settings_models', 'Settings: Models & Features'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-providers"><span class="menu-item-left">${ico('shield', 15)}<span>${esc(tr('palette.settings_providers', 'Settings: Providers'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-plugins"><span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('palette.settings_plugins', 'Settings: Plugins'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-appearance"><span class="menu-item-left">${ico('palette', 15)}<span>${esc(tr('palette.settings_appearance', 'Settings: Appearance'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-behavior"><span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('palette.settings_behavior', 'Settings: Chat & Behavior'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-runtime"><span class="menu-item-left">${ico('settings', 15)}<span>${esc(tr('palette.settings_runtime', 'Settings: Runtime'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="models"><span class="menu-item-left">${ico('sparkles', 15)}<span>${esc(tr('palette.switch_model', 'Switch Model Profile'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 13)}<span>${esc(tr('palette.manage_workers', 'Manage Active Workers'))}</span></span></button>
         <div class="menu-sep"></div>
@@ -2598,8 +2601,9 @@
       } else if (cmd === 'settings') {
         closeModal();
         AceLab.switchView('settings');
-      } else if (cmd === 'settings-models' || cmd === 'settings-appearance' || cmd === 'settings-behavior' || cmd === 'settings-system') {
-        const sec = cmd.slice('settings-'.length);
+      } else if (cmd === 'settings-models' || cmd === 'settings-providers' || cmd === 'settings-plugins' || cmd === 'settings-behavior' || cmd === 'settings-appearance' || cmd === 'settings-runtime' || cmd === 'settings-system') {
+        let sec = cmd.slice('settings-'.length);
+        if (sec === 'system') sec = 'runtime';
         closeModal();
         state.settingsSection = sec;
         AceLab.switchView('settings', { section: sec });

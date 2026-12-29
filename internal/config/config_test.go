@@ -1349,6 +1349,113 @@ func TestModelCatalogValidationNormalizationAndLookup(t *testing.T) {
 			t.Fatalf("m-ro-only entry = %+v, want profile=rev vision=true", cat[5])
 		}
 	})
+
+	// Regression for Track A P1-3 / P2-5a: when routing.models is populated, dedicated
+	// read_only reviewer models (from roles.reviewer and read_only optional_profiles) must
+	// stay reachable for review slots even though they are absent from routing.models.
+	t.Run("ResolvedReviewModelCatalog keeps dedicated read_only reviewer models with vision when Models is populated", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		e.Engines["eng-alt"] = EngineSpec{Command: "acp-alt"}
+		r.Roles = map[RoleID]RoleBinding{
+			RoleImplementer: {Engine: "eng", Model: "m-impl", DefaultEffort: "medium", BehaviorProfile: "base"},
+			RoleArchitect:   {Engine: "eng", Model: "m-arch", DefaultEffort: "high", BehaviorProfile: "base"},
+			RoleFast:        {Engine: "eng", Model: "m-fast", DefaultEffort: "low", BehaviorProfile: "base"},
+			// Dedicated read_only reviewer model, intentionally NOT listed in routing.models.
+			RoleReviewer: {Engine: "eng-alt", Model: "m-rev-ro", DefaultEffort: "high", BehaviorProfile: "ro", Vision: true},
+		}
+		r.OptionalProfiles = map[string]RoleBinding{
+			"opt_ro": {Engine: "eng-alt", Model: "m-opt-ro", DefaultEffort: "low", BehaviorProfile: "ro", Vision: true},
+		}
+		r.Models = []ModelCatalogEntry{
+			{Engine: "eng", Model: "m-impl", BehaviorProfile: "base", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Engine: "eng", Model: "m-arch", BehaviorProfile: "base", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+		}
+		roProf := baseRawProfile("ro")
+		roProf.EditStrategy.Mode = strPtr("read_only")
+		profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), roProf})
+		if err != nil {
+			t.Fatalf("ResolveAndValidateAll: %v", err)
+		}
+		bundle := &Bundle{Daemon: d, Engines: e, Routing: r, Profiles: profiles}
+
+		// ResolvedReviewModelCatalog starts from ResolvedModelCatalog() (routing.models) and then
+		// appends the missing reviewer role binding followed by read_only optional profiles (sorted).
+		reviewCat := bundle.ResolvedReviewModelCatalog()
+		wantReviewModels := []string{"m-impl", "m-arch", "m-rev-ro", "m-opt-ro"}
+		if len(reviewCat) != len(wantReviewModels) {
+			t.Fatalf("review catalog len = %d (%+v), want %d", len(reviewCat), reviewCat, len(wantReviewModels))
+		}
+		for i, wm := range wantReviewModels {
+			if reviewCat[i].Model != wm {
+				t.Fatalf("reviewCat[%d].Model = %q, want %q (full=%+v)", i, reviewCat[i].Model, wm, reviewCat)
+			}
+		}
+		for i, wantEngine := range []string{"eng", "eng", "eng-alt", "eng-alt"} {
+			if reviewCat[i].Engine != wantEngine {
+				t.Fatalf("reviewCat[%d].Engine = %q, want %q", i, reviewCat[i].Engine, wantEngine)
+			}
+		}
+		// The dedicated read_only reviewer entries keep profile=ro and Vision=true.
+		for i, wantEffort := range map[int]string{2: "high", 3: "low"} {
+			if reviewCat[i].BehaviorProfile != "ro" {
+				t.Fatalf("reviewCat[%d].BehaviorProfile = %q, want ro", i, reviewCat[i].BehaviorProfile)
+			}
+			if reviewCat[i].Vision == nil || !*reviewCat[i].Vision {
+				t.Fatalf("reviewCat[%d] = %+v, want vision=true", i, reviewCat[i])
+			}
+			if reviewCat[i].DefaultEffort != wantEffort {
+				t.Fatalf("reviewCat[%d].DefaultEffort = %q, want %q", i, reviewCat[i].DefaultEffort, wantEffort)
+			}
+		}
+
+		// ResolvedModelCatalog (chat/flow catalog) must NOT expose the read_only-only models.
+		chatCat := bundle.ResolvedModelCatalog()
+		chatModels := make([]string, 0, len(chatCat))
+		for _, entry := range chatCat {
+			chatModels = append(chatModels, entry.Model)
+		}
+		if !slices.Equal(chatModels, []string{"m-impl", "m-arch"}) {
+			t.Fatalf("chat catalog models = %v, want [m-impl m-arch]", chatModels)
+		}
+		if _, ok := bundle.FindModelCatalogEntry("eng-alt", "m-rev-ro"); ok {
+			t.Fatal("FindModelCatalogEntry(m-rev-ro) ok = true, want false (read_only-only reviewer model)")
+		}
+		if _, ok := bundle.FindReviewModelCatalogEntry("m-rev-ro", "eng-alt"); !ok {
+			t.Fatal("FindReviewModelCatalogEntry(m-rev-ro) ok = false, want true")
+		}
+
+		// ResolveFeatureBinding on the review slot must preserve Vision=true for that model.
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotReview] = FeatureModelOverride{Engine: "eng-alt", Model: "m-rev-ro"}
+		wantReview := RoleBinding{Engine: "eng-alt", Model: "m-rev-ro", DefaultEffort: "high", BehaviorProfile: "ro", Vision: true}
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(bundle, settings, FeatureSlotReview)
+		if !ok || !overridden || stale != "" {
+			t.Fatalf("review binding = (ok=%v overridden=%v stale=%q), want ok=true overridden=true stale=\"\"", ok, overridden, stale)
+		}
+		if eff != wantReview {
+			t.Fatalf("review binding eff = %+v, want %+v", eff, wantReview)
+		}
+		if !eff.Vision {
+			t.Fatalf("review binding Vision = false, want true (eff=%+v)", eff)
+		}
+		if base != r.Roles[RoleReviewer] {
+			t.Fatalf("review binding base = %+v, want reviewer role %+v", base, r.Roles[RoleReviewer])
+		}
+
+		// The same override must stay rejected on a non-review slot (chat).
+		chatSettings := DefaultUserSettings()
+		chatSettings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{Engine: "eng-alt", Model: "m-rev-ro"}
+		chatEff, chatBase, chatOverridden, chatStale, chatOK := ResolveFeatureBinding(bundle, chatSettings, FeatureSlotChat)
+		if !chatOK || chatOverridden {
+			t.Fatalf("chat binding = (ok=%v overridden=%v stale=%q), want ok=true overridden=false", chatOK, chatOverridden, chatStale)
+		}
+		if chatEff != chatBase {
+			t.Fatalf("chat binding eff = %+v, want baseline %+v", chatEff, chatBase)
+		}
+		if chatStale == "" {
+			t.Fatal("chat binding staleReason = \"\", want rejection reason for read_only reviewer model")
+		}
+	})
 }
 
 func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
@@ -1374,8 +1481,21 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
 		got.AutoAdjudicate != want.AutoAdjudicate ||
 		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
+		got.ReviewSwarmEnabled != want.ReviewSwarmEnabled ||
 		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
+	}
+	if got.PluginEnabled == nil {
+		t.Fatal("PluginEnabled is nil, want non-nil map")
+	}
+	if len(got.PluginEnabled) != len(want.PluginEnabled) {
+		t.Fatalf("PluginEnabled len = %d (%+v), want %d (%+v)", len(got.PluginEnabled), got.PluginEnabled, len(want.PluginEnabled), want.PluginEnabled)
+	}
+	for k, wv := range want.PluginEnabled {
+		gv, ok := got.PluginEnabled[k]
+		if !ok || gv != wv {
+			t.Fatalf("PluginEnabled[%q] = (%v, %v), want (%v, true)", k, gv, ok, wv)
+		}
 	}
 	if got.FeatureModels == nil {
 		t.Fatal("FeatureModels is nil, want non-nil map")
@@ -1410,14 +1530,22 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			AutoAdjudicate:     true,
 			AutoMacroSynthesis: true,
 			PruneIdleEpochs:    0,
+			ReviewSwarmEnabled: true,
 			FeatureModels:      map[string]FeatureModelOverride{},
+			PluginEnabled:      map[string]bool{},
 		}
 		assertUserSettingsEqual(t, got, want)
 		if !got.HideFlowSessions {
 			t.Fatal("DefaultUserSettings().HideFlowSessions = false, want true")
 		}
-		if !slices.Equal(AllFeatureSlots, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect}) {
-			t.Fatalf("AllFeatureSlots = %v, want [chat flow_agent architect]", AllFeatureSlots)
+		if !got.ReviewSwarmEnabled {
+			t.Fatal("DefaultUserSettings().ReviewSwarmEnabled = false, want true")
+		}
+		if got.PluginEnabled == nil || len(got.PluginEnabled) != 0 {
+			t.Fatalf("DefaultUserSettings().PluginEnabled = %#v, want non-nil empty map", got.PluginEnabled)
+		}
+		if !slices.Equal(AllFeatureSlots, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, FeatureSlotReview, FeatureSlotSwarmLens}) {
+			t.Fatalf("AllFeatureSlots = %v, want [chat flow_agent architect review swarm_lens]", AllFeatureSlots)
 		}
 	})
 
@@ -1435,7 +1563,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{"IsValidSendKey", IsValidSendKey, []string{"enter", "ctrl_enter"}, []string{"", "cmd_enter", "shift_enter", "Enter"}},
 			{"IsValidThinkingDisplay", IsValidThinkingDisplay, []string{"collapse_on_reply", "always_expanded", "always_collapsed"}, []string{"", "hidden", "expanded", "collapse"}},
 			{"IsValidFontScale", IsValidFontScale, []string{"compact", "default", "comfortable"}, []string{"", "small", "large", "DEFAULT"}},
-			{"IsValidFeatureSlot", IsValidFeatureSlot, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect}, []string{"", "reviewer", "fast", "implementer", "CHAT"}},
+			{"IsValidFeatureSlot", IsValidFeatureSlot, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, FeatureSlotReview, FeatureSlotSwarmLens}, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens"}},
 		}
 		for _, tc := range boolCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1460,6 +1588,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{FeatureSlotChat, RoleImplementer, true},
 			{FeatureSlotFlowAgent, RoleImplementer, true},
 			{FeatureSlotArchitect, RoleArchitect, true},
+			{FeatureSlotReview, RoleReviewer, true},
+			{FeatureSlotSwarmLens, RoleFast, true},
 			{"", "", false},
 			{"reviewer", "", false},
 			{"fast", "", false},
@@ -1499,6 +1629,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		wantInvalid.NotifySound = true
 		wantInvalid.AutoAdjudicate = false
 		wantInvalid.AutoMacroSynthesis = false
+		wantInvalid.ReviewSwarmEnabled = false
 		assertUserSettingsEqual(t, gotInvalid, wantInvalid)
 
 		rawOverrides := map[string]FeatureModelOverride{
@@ -1566,6 +1697,67 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		nilClone.FeatureModels[FeatureSlotChat] = FeatureModelOverride{Model: "m1"}
 		if nilOrig.FeatureModels != nil {
 			t.Fatalf("mutating nilClone affected nilOrig: %#v", nilOrig.FeatureModels)
+		}
+	})
+}
+
+func TestUserSettingsReviewSwarmAndPluginEnabledNormalizeClone(t *testing.T) {
+	t.Run("NormalizeUserSettings prunes invalid plugin IDs and preserves review flag", func(t *testing.T) {
+		in := DefaultUserSettings()
+		in.ReviewSwarmEnabled = false
+		in.PluginEnabled = map[string]bool{
+			"good-plugin":   true,
+			"good.plugin_2": false,
+			"Bad_Upper":     true,
+			"-leading-dash": true,
+			"":              true,
+			"with space":    true,
+		}
+		got := NormalizeUserSettings(in)
+		if got.ReviewSwarmEnabled {
+			t.Fatal("NormalizeUserSettings reset ReviewSwarmEnabled to true, want explicit false preserved")
+		}
+		wantPlugins := map[string]bool{"good-plugin": true, "good.plugin_2": false}
+		if len(got.PluginEnabled) != len(wantPlugins) {
+			t.Fatalf("PluginEnabled = %+v, want %+v", got.PluginEnabled, wantPlugins)
+		}
+		for id, wantEnabled := range wantPlugins {
+			gotEnabled, ok := got.PluginEnabled[id]
+			if !ok || gotEnabled != wantEnabled {
+				t.Fatalf("PluginEnabled[%q] = (%v, %v), want (%v, true)", id, gotEnabled, ok, wantEnabled)
+			}
+		}
+		if len(in.PluginEnabled) != 6 {
+			t.Fatalf("NormalizeUserSettings mutated caller PluginEnabled map: %+v", in.PluginEnabled)
+		}
+	})
+
+	t.Run("CloneUserSettings deep copies PluginEnabled", func(t *testing.T) {
+		orig := DefaultUserSettings()
+		orig.ReviewSwarmEnabled = false
+		orig.PluginEnabled["alpha-plugin"] = true
+
+		cloned := CloneUserSettings(orig)
+		if cloned.ReviewSwarmEnabled {
+			t.Fatal("clone lost ReviewSwarmEnabled=false")
+		}
+		if !cloned.PluginEnabled["alpha-plugin"] {
+			t.Fatalf("clone PluginEnabled = %+v, want alpha-plugin=true", cloned.PluginEnabled)
+		}
+		cloned.PluginEnabled["alpha-plugin"] = false
+		cloned.PluginEnabled["beta-plugin"] = true
+		if !orig.PluginEnabled["alpha-plugin"] || len(orig.PluginEnabled) != 1 {
+			t.Fatalf("mutating clone affected original PluginEnabled: %+v", orig.PluginEnabled)
+		}
+
+		nilOrig := UserSettings{Theme: "system"}
+		nilClone := CloneUserSettings(nilOrig)
+		if nilClone.PluginEnabled == nil || len(nilClone.PluginEnabled) != 0 {
+			t.Fatalf("CloneUserSettings(nil PluginEnabled) = %#v, want non-nil empty map", nilClone.PluginEnabled)
+		}
+		nilClone.PluginEnabled["gamma-plugin"] = true
+		if nilOrig.PluginEnabled != nil {
+			t.Fatalf("mutating nilClone affected nilOrig: %#v", nilOrig.PluginEnabled)
 		}
 	})
 }
@@ -3706,6 +3898,7 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 			SessionAutoArchiveHours:   24,
 			AutoAdjudicate:            true,
 			AutoMacroSynthesis:        true,
+			ReviewSwarmEnabled:        true,
 			PruneIdleEpochs:           0,
 			FeatureModels: map[string]FeatureModelOverride{
 				FeatureSlotChat: {Engine: "eng", Model: "m1", BehaviorProfile: "base", Effort: "medium"},
@@ -4563,6 +4756,168 @@ monthly_token_limit = 1000000
 		d.Quota.Buckets["api-primary"] = b
 		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); err != nil {
 			t.Fatalf("valid fallback refs unexpected err: %v", err)
+		}
+	})
+}
+
+func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
+	t.Run("FeatureSlotAllowsReadOnly", func(t *testing.T) {
+		for _, slot := range []string{FeatureSlotReview, FeatureSlotSwarmLens} {
+			if !FeatureSlotAllowsReadOnly(slot) {
+				t.Fatalf("FeatureSlotAllowsReadOnly(%q) = false, want true", slot)
+			}
+		}
+		for _, slot := range []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, "", "unknown_slot"} {
+			if FeatureSlotAllowsReadOnly(slot) {
+				t.Fatalf("FeatureSlotAllowsReadOnly(%q) = true, want false", slot)
+			}
+		}
+	})
+
+	t.Run("ResolveFeatureSlotBaseline non-swarm slots", func(t *testing.T) {
+		if _, ok := ResolveFeatureSlotBaseline(nil, FeatureSlotChat); ok {
+			t.Fatal("nil bundle ok = true, want false")
+		}
+		b := newFeatureBindingTestBundle(t)
+		if _, ok := ResolveFeatureSlotBaseline(b, "unknown_slot"); ok {
+			t.Fatal("unknown slot ok = true, want false")
+		}
+		cases := []struct {
+			slot     string
+			wantRole RoleID
+		}{
+			{FeatureSlotChat, RoleImplementer},
+			{FeatureSlotFlowAgent, RoleImplementer},
+			{FeatureSlotArchitect, RoleArchitect},
+			{FeatureSlotReview, RoleReviewer},
+		}
+		for _, tc := range cases {
+			got, ok := ResolveFeatureSlotBaseline(b, tc.slot)
+			if !ok || got != b.Routing.Roles[tc.wantRole] {
+				t.Fatalf("ResolveFeatureSlotBaseline(%q) = (%+v, %v), want role %q binding", tc.slot, got, ok, tc.wantRole)
+			}
+		}
+		delete(b.Routing.Roles, RoleReviewer)
+		if _, ok := ResolveFeatureSlotBaseline(b, FeatureSlotReview); ok {
+			t.Fatal("missing reviewer role ok = true, want false")
+		}
+	})
+
+	t.Run("ResolveFeatureSlotBaseline swarm_lens preset precedence", func(t *testing.T) {
+		b := newFeatureBindingTestBundle(t)
+		b.Daemon.Swarm.Presets = nil
+		got, ok := ResolveFeatureSlotBaseline(b, FeatureSlotSwarmLens)
+		if !ok || got != b.Routing.Roles[RoleFast] {
+			t.Fatalf("no-preset swarm_lens = (%+v, %v), want RoleFast binding %+v", got, ok, b.Routing.Roles[RoleFast])
+		}
+
+		b.Daemon.Swarm.Presets = map[string]SwarmPresetConfig{
+			"explore": {
+				Kind:   "explore",
+				Lenses: []SwarmMemberTemplate{{ID: "lens-explore", Engine: "eng-alt", Model: "m-cat", Effort: "low", BehaviorProfile: "alt"}},
+			},
+		}
+		wantExplore := RoleBinding{Engine: "eng-alt", Model: "m-cat", DefaultEffort: "low", BehaviorProfile: "alt", Vision: true}
+		got, ok = ResolveFeatureSlotBaseline(b, FeatureSlotSwarmLens)
+		if !ok || got != wantExplore {
+			t.Fatalf("explore-preset swarm_lens = (%+v, %v), want %+v", got, ok, wantExplore)
+		}
+
+		b.Daemon.Swarm.Presets["review"] = SwarmPresetConfig{
+			Kind:   "review",
+			Lenses: []SwarmMemberTemplate{{ID: "lens-review", Role: RoleReviewer}},
+		}
+		wantReview := RoleBinding{Engine: "eng", Model: "m-rev", DefaultEffort: "high", BehaviorProfile: "ro"}
+		got, ok = ResolveFeatureSlotBaseline(b, FeatureSlotSwarmLens)
+		if !ok || got != wantReview {
+			t.Fatalf("review-preset swarm_lens = (%+v, %v), want %+v", got, ok, wantReview)
+		}
+
+		delete(b.Routing.Roles, RoleFast)
+		if _, ok := ResolveFeatureSlotBaseline(b, FeatureSlotSwarmLens); !ok {
+			t.Fatal("swarm_lens with review preset but no fast role ok = false, want true")
+		}
+	})
+
+	t.Run("ResolveFeatureBinding read_only profile allowed only on review slots", func(t *testing.T) {
+		b := newFeatureBindingTestBundle(t)
+		readOnlyOverride := FeatureModelOverride{Engine: "eng", Model: "m-impl", BehaviorProfile: "ro"}
+		wantEff := RoleBinding{Engine: "eng", Model: "m-impl", DefaultEffort: "medium", BehaviorProfile: "ro"}
+		allowed := []struct {
+			slot     string
+			wantBase RoleBinding
+		}{
+			{FeatureSlotReview, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotSwarmLens, b.Routing.Roles[RoleFast]},
+		}
+		for _, tc := range allowed {
+			settings := DefaultUserSettings()
+			settings.FeatureModels[tc.slot] = readOnlyOverride
+			eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, tc.slot)
+			if !ok || !overridden || stale != "" || eff != wantEff || base != tc.wantBase {
+				t.Fatalf("slot %s read_only override = (%+v, %+v, %v, %q, %v), want eff=%+v base=%+v", tc.slot, eff, base, overridden, stale, ok, wantEff, tc.wantBase)
+			}
+		}
+		for _, slot := range []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect} {
+			settings := DefaultUserSettings()
+			settings.FeatureModels[slot] = readOnlyOverride
+			wantBase, found := ResolveFeatureSlotBaseline(b, slot)
+			if !found {
+				t.Fatalf("ResolveFeatureSlotBaseline(%q) not found", slot)
+			}
+			eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, slot)
+			if !ok || overridden || eff != wantBase || base != wantBase {
+				t.Fatalf("slot %s read_only override = (%+v, %+v, %v, %q, %v), want baseline %+v", slot, eff, base, overridden, stale, ok, wantBase)
+			}
+			if !strings.Contains(stale, "read_only") {
+				t.Fatalf("slot %s staleReason = %q, want read_only rejection", slot, stale)
+			}
+		}
+	})
+}
+
+func TestEffectiveACPDialectDefaultsAndOverrides(t *testing.T) {
+	wantDefault := ACPDialectConfig{
+		SystemPromptMetaNamespace: "antigravity",
+		AddDirFlag:                "--add-dir",
+		HooksRelPath:              ".agents/hooks.json",
+		SkillsRelDir:              ".agents/skills",
+	}
+
+	t.Run("nil and blank dialect use canonical defaults", func(t *testing.T) {
+		if got := (EngineSpec{}).EffectiveACPDialect(); got != wantDefault {
+			t.Fatalf("nil dialect = %+v, want %+v", got, wantDefault)
+		}
+		blank := EngineSpec{ACPDialect: &ACPDialectConfig{SystemPromptMetaNamespace: "   ", AddDirFlag: " ", HooksRelPath: "", SkillsRelDir: "\t"}}
+		if got := blank.EffectiveACPDialect(); got != wantDefault {
+			t.Fatalf("blank dialect = %+v, want %+v", got, wantDefault)
+		}
+	})
+
+	t.Run("add_dir_flag none disables the flag", func(t *testing.T) {
+		spec := EngineSpec{ACPDialect: &ACPDialectConfig{AddDirFlag: " none "}}
+		want := wantDefault
+		want.AddDirFlag = ""
+		if got := spec.EffectiveACPDialect(); got != want {
+			t.Fatalf("add_dir_flag none dialect = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("explicit overrides win and are trimmed", func(t *testing.T) {
+		spec := EngineSpec{ACPDialect: &ACPDialectConfig{
+			SystemPromptMetaNamespace: " custom-ns ",
+			AddDirFlag:                "--context-dir",
+			HooksRelPath:              ".hooks/hooks.json",
+			SkillsRelDir:              ".custom-skills",
+		}}
+		want := ACPDialectConfig{
+			SystemPromptMetaNamespace: "custom-ns",
+			AddDirFlag:                "--context-dir",
+			HooksRelPath:              ".hooks/hooks.json",
+			SkillsRelDir:              ".custom-skills",
+		}
+		if got := spec.EffectiveACPDialect(); got != want {
+			t.Fatalf("override dialect = %+v, want %+v", got, want)
 		}
 	})
 }

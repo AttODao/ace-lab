@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -77,6 +79,10 @@ type openAIHTTPEngineLimiter struct {
 	keySize    int64
 	keyValue   string
 	keyLoaded  bool
+	// keyCacheGen is bumped on every explicit invalidation; keyEntryGen records the
+	// generation at which the cached entry was loaded so the cache key covers it.
+	keyCacheGen uint64
+	keyEntryGen uint64
 }
 
 func newOpenAIHTTPEngineLimiter(maxConcurrent, maxRPM int, clock config.Clock) *openAIHTTPEngineLimiter {
@@ -167,14 +173,14 @@ func (l *openAIHTTPEngineLimiter) loadAPIKey(rawPath string) (string, error) {
 	}
 	info, err := os.Stat(p)
 	if err != nil {
-		l.invalidateKeyCache(p)
+		l.invalidateKeyCacheForPath(p)
 		return "", fmt.Errorf("acp: stat api_key_file %q: %w", p, err)
 	}
 	modTime := info.ModTime()
 	size := info.Size()
 
 	l.keyMu.Lock()
-	if l.keyLoaded && l.keyPath == p && l.keyModTime.Equal(modTime) && l.keySize == size {
+	if l.keyLoaded && l.keyEntryGen == l.keyCacheGen && l.keyPath == p && l.keyModTime.Equal(modTime) && l.keySize == size {
 		val := l.keyValue
 		l.keyMu.Unlock()
 		return val, nil
@@ -183,12 +189,12 @@ func (l *openAIHTTPEngineLimiter) loadAPIKey(rawPath string) (string, error) {
 
 	raw, err := os.ReadFile(p)
 	if err != nil {
-		l.invalidateKeyCache(p)
+		l.invalidateKeyCacheForPath(p)
 		return "", fmt.Errorf("acp: read api_key_file %q: %w", p, err)
 	}
 	key := strings.TrimSpace(string(raw))
 	if key == "" {
-		l.invalidateKeyCache(p)
+		l.invalidateKeyCacheForPath(p)
 		return "", fmt.Errorf("acp: api_key_file %q is empty", p)
 	}
 	l.keyMu.Lock()
@@ -197,17 +203,108 @@ func (l *openAIHTTPEngineLimiter) loadAPIKey(rawPath string) (string, error) {
 	l.keySize = size
 	l.keyValue = key
 	l.keyLoaded = true
+	l.keyEntryGen = l.keyCacheGen
 	l.keyMu.Unlock()
 	return key, nil
 }
 
-func (l *openAIHTTPEngineLimiter) invalidateKeyCache(path string) {
+// invalidateKeyCache drops the cached credential and bumps the cache generation so any
+// in-flight reader that already observed the old generation must reload from disk.
+func (l *openAIHTTPEngineLimiter) invalidateKeyCache() {
+	l.keyMu.Lock()
+	l.keyCacheGen++
+	l.keyLoaded = false
+	l.keyValue = ""
+	l.keyPath = ""
+	l.keyMu.Unlock()
+}
+
+func (l *openAIHTTPEngineLimiter) invalidateKeyCacheForPath(path string) {
 	l.keyMu.Lock()
 	if l.keyPath == path {
+		l.keyCacheGen++
 		l.keyLoaded = false
 		l.keyValue = ""
 	}
 	l.keyMu.Unlock()
+}
+
+// managedCredentialEngineIDPattern constrains managed credential file names to a
+// conservative, path-safe character set so engine IDs can never escape the credentials dir.
+var managedCredentialEngineIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+// ResolveManagedCredentialPath returns the managed credential file path
+// <credentialsDir>/<engineID>.key after validating engineID.
+func ResolveManagedCredentialPath(credentialsDir, engineID string) (string, error) {
+	dir := strings.TrimSpace(credentialsDir)
+	if dir == "" {
+		return "", errors.New("acp: managed credentials dir is required")
+	}
+	if !managedCredentialEngineIDPattern.MatchString(engineID) {
+		return "", fmt.Errorf("acp: invalid managed credential engine id %q", engineID)
+	}
+	return filepath.Join(dir, engineID+".key"), nil
+}
+
+// ResolveEffectiveAPIKeyFile prefers the managed per-engine credential file over the
+// externally configured api_key_file. The managed file wins only when it exists as a
+// regular, non-symlink file with non-zero size; otherwise externalPath is returned as-is.
+func ResolveEffectiveAPIKeyFile(managedDir, engineID, externalPath string) string {
+	if strings.TrimSpace(managedDir) == "" {
+		return externalPath
+	}
+	managed, err := ResolveManagedCredentialPath(managedDir, engineID)
+	if err != nil {
+		return externalPath
+	}
+	info, lerr := os.Lstat(managed)
+	if lerr != nil {
+		return externalPath
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		return externalPath
+	}
+	return managed
+}
+
+// WithManagedCredentialsDir configures the directory holding managed per-engine
+// credential files (<dir>/<engineID>.key) used by the openai_http driver.
+func WithManagedCredentialsDir(dir string) ManagerOption {
+	return func(m *WorkerManager) {
+		if m == nil {
+			return
+		}
+		m.managedCredentialsDir = strings.TrimSpace(dir)
+	}
+}
+
+func (m *WorkerManager) getManagedCredentialsDir() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.Lock()
+	dir := m.managedCredentialsDir
+	m.mu.Unlock()
+	return dir
+}
+
+// InvalidateAPIKeyCache drops cached api_key_file contents for engineID so the next
+// request re-reads the credential from disk. An empty engineID invalidates every limiter.
+func (m *WorkerManager) InvalidateAPIKeyCache(engineID string) {
+	if m == nil {
+		return
+	}
+	target := strings.TrimSpace(engineID)
+	m.openAIHTTPMu.Lock()
+	defer m.openAIHTTPMu.Unlock()
+	for key, lim := range m.openAIHTTPLimiters {
+		if lim == nil {
+			continue
+		}
+		if target == "" || key == target {
+			lim.invalidateKeyCache()
+		}
+	}
 }
 
 func (m *WorkerManager) getOpenAIHTTPResources(engineID string, spec config.EngineSpec, clock config.Clock) (*http.Client, *openAIHTTPEngineLimiter) {
@@ -291,16 +388,17 @@ func (m *WorkerManager) newOpenAIHTTPDriver(_ context.Context, cfg SessionConfig
 		effort = strings.TrimSpace(cfg.Effort)
 	}
 	return &openAIHTTPDriver{
-		manager:    m,
-		cfg:        cfg,
-		limits:     limits,
-		clock:      clock,
-		client:     client,
-		limiter:    lim,
-		lastUsed:   clock.Now(),
-		unattended: cfg.UnattendedMode,
-		effort:     effort,
-		sessions:   make(map[string]*openAIHTTPSession),
+		manager:         m,
+		cfg:             cfg,
+		limits:          limits,
+		clock:           clock,
+		client:          client,
+		limiter:         lim,
+		lastUsed:        clock.Now(),
+		unattended:      cfg.UnattendedMode,
+		effort:          effort,
+		effortFallbacks: make(map[openAIEffortFallbackKey]string),
+		sessions:        make(map[string]*openAIHTTPSession),
 	}, nil
 }
 
@@ -546,6 +644,11 @@ type openAIHTTPSession struct {
 	pendingSteers []string
 }
 
+type openAIEffortFallbackKey struct {
+	model  string
+	effort string
+}
+
 type openAIHTTPDriver struct {
 	manager *WorkerManager
 	cfg     SessionConfig
@@ -559,7 +662,7 @@ type openAIHTTPDriver struct {
 	lastUsed         time.Time
 	unattended       bool
 	effort           string
-	effortFallback   map[string]string
+	effortFallbacks  map[openAIEffortFallbackKey]string
 	turnSeq          int
 	turnSeqSet       bool
 	turnMaxSteps     int
@@ -568,8 +671,52 @@ type openAIHTTPDriver struct {
 	sessions         map[string]*openAIHTTPSession
 }
 
+func (d *openAIHTTPDriver) resolveCachedEffort(model, requestedEffort string) string {
+	req := strings.TrimSpace(requestedEffort)
+	if d == nil || req == "" {
+		return req
+	}
+	key := openAIEffortFallbackKey{
+		model:  strings.TrimSpace(model),
+		effort: strings.ToLower(req),
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cached, ok := d.effortFallbacks[key]; ok {
+		return cached
+	}
+	return req
+}
+
+func (d *openAIHTTPDriver) cacheFallbackEffort(model, requestedEffort, effectiveEffort string) {
+	req := strings.TrimSpace(requestedEffort)
+	if d == nil || req == "" {
+		return
+	}
+	key := openAIEffortFallbackKey{
+		model:  strings.TrimSpace(model),
+		effort: strings.ToLower(req),
+	}
+	d.mu.Lock()
+	if d.effortFallbacks == nil {
+		d.effortFallbacks = make(map[openAIEffortFallbackKey]string)
+	}
+	d.effortFallbacks[key] = strings.TrimSpace(effectiveEffort)
+	d.mu.Unlock()
+}
+
 type pendingSteerDrainer interface {
 	DrainPendingSteers(providerSID string) []string
+}
+
+// effectiveAPIKeyFile resolves the credential file used for this driver's engine: the
+// managed per-engine credential file wins over the engine's api_key_file when present.
+func (d *openAIHTTPDriver) effectiveAPIKeyFile() string {
+	managedDir := ""
+	if d.manager != nil {
+		managedDir = d.manager.getManagedCredentialsDir()
+	}
+	return ResolveEffectiveAPIKeyFile(managedDir, d.cfg.EngineID, d.cfg.EngineSpec.APIKeyFile)
 }
 
 var (
@@ -673,37 +820,6 @@ func (d *openAIHTTPDriver) CurrentEffort(_ string) string {
 		return ""
 	}
 	return d.effort
-}
-
-// lookupEffortFallback reports the discovered accepted reasoning effort for a
-// model/requested-effort pair. A stored empty string means the provider requires
-// the effort parameter to be omitted entirely.
-func (d *openAIHTTPDriver) lookupEffortFallback(cacheKey string) (string, bool) {
-	if d == nil || cacheKey == "" {
-		return "", false
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.effortFallback == nil {
-		return "", false
-	}
-	cached, ok := d.effortFallback[cacheKey]
-	return cached, ok
-}
-
-// storeEffortFallback remembers the discovered accepted effort for a
-// model/requested-effort pair so later steps skip the failing round-trip.
-// It never mutates d.effort / CurrentEffort().
-func (d *openAIHTTPDriver) storeEffortFallback(cacheKey, effectiveEffort string) {
-	if d == nil || cacheKey == "" {
-		return
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.effortFallback == nil {
-		d.effortFallback = make(map[string]string, 4)
-	}
-	d.effortFallback[cacheKey] = effectiveEffort
 }
 
 func (d *openAIHTTPDriver) SetTurnOptions(turnSeq, maxToolSteps int, maxCostUSD float64) {
@@ -1475,8 +1591,8 @@ func (d *openAIHTTPDriver) doStreamingStep(
 	if err != nil {
 		return openAIStepResult{}, err
 	}
-	effectiveEffort := strings.TrimSpace(effort)
-	requestedEffort := effectiveEffort
+	requestedEffort := strings.TrimSpace(effort)
+	effectiveEffort := requestedEffort
 	modelID := ""
 	if sess != nil {
 		modelID = strings.TrimSpace(sess.modelID)
@@ -1484,11 +1600,8 @@ func (d *openAIHTTPDriver) doStreamingStep(
 	if modelID == "" {
 		modelID = strings.TrimSpace(d.cfg.ModelID)
 	}
-	cacheKey := modelID + "\x00" + requestedEffort
-	if requestedEffort != "" {
-		if cached, ok := d.lookupEffortFallback(cacheKey); ok {
-			effectiveEffort = cached
-		}
+	if d.cfg.EngineSpec.SupportsReasoningEffort && requestedEffort != "" {
+		effectiveEffort = d.resolveCachedEffort(modelID, requestedEffort)
 	}
 	effortFallbacks := 0
 	bodyBytes, err := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
@@ -1500,7 +1613,7 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		if err := ctx.Err(); err != nil {
 			return openAIStepResult{}, err
 		}
-		apiKey, kerr := d.limiter.loadAPIKey(d.cfg.EngineSpec.APIKeyFile)
+		apiKey, kerr := d.limiter.loadAPIKey(d.effectiveAPIKeyFile())
 		if kerr != nil {
 			return openAIStepResult{}, kerr
 		}
@@ -1524,17 +1637,19 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			return stepRes, stepErr
 		}()
 		if herr == nil {
-			if effectiveEffort != requestedEffort {
-				d.storeEffortFallback(cacheKey, effectiveEffort)
-			}
 			return res, nil
 		}
 
 		var statusErr *openAIHTTPStatusError
 		if errors.As(herr, &statusErr) && d.cfg.EngineSpec.SupportsReasoningEffort && effortFallbacks < 2 {
 			if nextEffort, ok := fallbackOpenAIReasoningEffort(effectiveEffort, statusErr.statusCode, statusErr.excerpt); ok {
+				prevEffort := effectiveEffort
 				effectiveEffort = nextEffort
 				effortFallbacks++
+				d.cacheFallbackEffort(modelID, requestedEffort, effectiveEffort)
+				if !strings.EqualFold(prevEffort, requestedEffort) {
+					d.cacheFallbackEffort(modelID, prevEffort, effectiveEffort)
+				}
 				nextBody, berr := d.buildChatRequestBody(sess, maxTokens, effectiveEffort, omitTools)
 				if berr != nil {
 					return openAIStepResult{}, berr

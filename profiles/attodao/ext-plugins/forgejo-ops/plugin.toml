@@ -1,5 +1,6 @@
 id = "forgejo-ops"
 version = "1.0.0"
+category = "ops"
 enabled = true
 description = "Forgejo CI webhook verification, auto-merge ship policy, and housekeeping / Nix update jobs"
 

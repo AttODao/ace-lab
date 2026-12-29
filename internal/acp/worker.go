@@ -262,6 +262,21 @@ func (w *Worker) IsUnattended() bool {
 	return w.unattended.Load()
 }
 
+// InitializeForNamespace performs the ACP initialize handshake and parses the advertised
+// agent capabilities under the engine's resolved ACP dialect _meta namespace. An empty
+// namespace falls back to the canonical default namespace.
+func (w *Worker) InitializeForNamespace(ctx context.Context, namespace string) (AgentCapabilities, error) {
+	var res InitializeResult
+	if err := w.Call(ctx, "initialize", InitializeParams{
+		ProtocolVersion:    ProtocolVersion,
+		ClientCapabilities: map[string]any{},
+		ClientInfo:         ClientInfo{Name: ClientName, Version: ClientVersion},
+	}, &res); err != nil {
+		return AgentCapabilities{}, err
+	}
+	return res.ParsedCapabilitiesForNamespace(namespace), nil
+}
+
 func (w *Worker) isClosed() bool {
 	if w == nil {
 		return true

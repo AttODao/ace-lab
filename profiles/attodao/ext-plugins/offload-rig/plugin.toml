@@ -1,5 +1,6 @@
 id = "offload-rig"
 version = "1.0.0"
+category = "environment"
 enabled = true
 description = "Remote WoL build offload broker configuration"
 

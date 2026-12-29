@@ -1,5 +1,6 @@
 id = "hypermonitor"
 version = "1.0.0"
+category = "ops"
 enabled = true
 description = "HyperMonitor alert webhook bridge, :9119 compat status listener, and morning brief / host monitoring jobs"
 

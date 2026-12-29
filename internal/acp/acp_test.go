@@ -13448,6 +13448,176 @@ func TestOpenAIHTTPReasoningEffortHTTP400Fallback(t *testing.T) {
 	}
 }
 
+// TestOpenAIHTTPManagedCredentialPrecedenceAndCacheInvalidation verifies that the managed
+// per-engine credential (<credsDir>/<engineID>.key) overrides the engine's external
+// api_key_file, that removing it falls back to api_key_file, and that a same-size,
+// same-mtime rotation is picked up immediately after InvalidateAPIKeyCache.
+func TestOpenAIHTTPManagedCredentialPrecedenceAndCacheInvalidation(t *testing.T) {
+	ctx := context.Background()
+	credsDir := t.TempDir()
+	externalDir := t.TempDir()
+	engineID := "openai-creds-engine"
+	managedPath := filepath.Join(credsDir, engineID+".key")
+	externalPath := filepath.Join(externalDir, "external.key")
+	fixedTime := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	writeKey := func(path, key string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(key+"\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		if err := os.Chtimes(path, fixedTime, fixedTime); err != nil {
+			t.Fatalf("chtimes %s: %v", path, err)
+		}
+	}
+	writeKey(externalPath, "external-key")
+	writeKey(managedPath, "managed-key-1")
+
+	spec := config.EngineSpec{
+		Kind:       OpenAIHTTPDriverKind,
+		Endpoint:   "https://example.invalid/v1",
+		APIKeyFile: externalPath,
+	}
+	mgr := NewWorkerManager(WithManagedCredentialsDir(credsDir))
+	defer mgr.Shutdown(ctx)
+	_, lim := mgr.getOpenAIHTTPResources(engineID, spec, config.NewFakeClock(fixedTime))
+	d := &openAIHTTPDriver{
+		manager: mgr,
+		cfg:     SessionConfig{EngineID: engineID, EngineSpec: spec},
+		limiter: lim,
+	}
+
+	// 1. The managed credential wins over the externally configured api_key_file.
+	if got := d.effectiveAPIKeyFile(); got != managedPath {
+		t.Fatalf("effectiveAPIKeyFile() = %q, want managed %q", got, managedPath)
+	}
+	key, err := lim.loadAPIKey(d.effectiveAPIKeyFile())
+	if err != nil {
+		t.Fatalf("loadAPIKey(managed): %v", err)
+	}
+	if key != "managed-key-1" {
+		t.Fatalf("managed key = %q, want %q", key, "managed-key-1")
+	}
+
+	// 2. A same-size rotation written within the same mtime second is masked by the cache.
+	writeKey(managedPath, "managed-key-2")
+	if key, err = lim.loadAPIKey(d.effectiveAPIKeyFile()); err != nil {
+		t.Fatalf("loadAPIKey(cached managed): %v", err)
+	}
+	if key != "managed-key-1" {
+		t.Fatalf("cached managed key = %q, want stale %q before cache invalidation", key, "managed-key-1")
+	}
+
+	// 3. InvalidateAPIKeyCache makes the rotated credential visible immediately.
+	mgr.InvalidateAPIKeyCache(engineID)
+	if key, err = lim.loadAPIKey(d.effectiveAPIKeyFile()); err != nil {
+		t.Fatalf("loadAPIKey(rotated managed): %v", err)
+	}
+	if key != "managed-key-2" {
+		t.Fatalf("rotated managed key = %q, want %q after InvalidateAPIKeyCache", key, "managed-key-2")
+	}
+
+	// 4. Removing the managed credential falls back to the external api_key_file.
+	if err := os.Remove(managedPath); err != nil {
+		t.Fatalf("remove managed credential: %v", err)
+	}
+	if got := d.effectiveAPIKeyFile(); got != externalPath {
+		t.Fatalf("effectiveAPIKeyFile() after remove = %q, want external %q", got, externalPath)
+	}
+	if key, err = lim.loadAPIKey(d.effectiveAPIKeyFile()); err != nil {
+		t.Fatalf("loadAPIKey(external): %v", err)
+	}
+	if key != "external-key" {
+		t.Fatalf("external fallback key = %q, want %q", key, "external-key")
+	}
+}
+
+// TestACPDialectCustomNamespaceAndHooksPath verifies that EffectiveACPDialect overrides are
+// honored end to end: capability parsing and _meta building use the custom namespace, and
+// WriteAddDirHooks writes to the custom hooks_rel_path.
+func TestACPDialectCustomNamespaceAndHooksPath(t *testing.T) {
+	const customNS = "custom-ns"
+
+	// 1. Capability parsing honors the custom namespace and keeps the default namespace isolated.
+	var res InitializeResult
+	initJSON := `{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true},` +
+		`"_meta":{"custom-ns":{"systemPrompt":{"append":true}},"antigravity":{"systemPrompt":{"append":false}}}}}`
+	if err := json.Unmarshal([]byte(initJSON), &res); err != nil {
+		t.Fatalf("unmarshal InitializeResult: %v", err)
+	}
+	if caps := res.ParsedCapabilitiesForNamespace(customNS); !caps.SystemPromptAppend {
+		t.Fatalf("ParsedCapabilitiesForNamespace(%q).SystemPromptAppend = false, want true", customNS)
+	}
+	if caps := res.ParsedCapabilities(); caps.SystemPromptAppend {
+		t.Fatalf("default namespace SystemPromptAppend = true, want false (must not read %q)", customNS)
+	}
+	if caps := res.ParsedCapabilitiesForNamespace(""); caps.SystemPromptAppend {
+		t.Fatalf("empty namespace SystemPromptAppend = true, want false")
+	}
+
+	// 2. The frozen prefix append is nested under the custom namespace only.
+	meta := BuildSystemPromptMetaWithNamespace("prefix", customNS)
+	wantMeta := map[string]any{
+		customNS: map[string]any{
+			"systemPrompt": map[string]any{"append": "prefix"},
+		},
+	}
+	if !reflect.DeepEqual(meta, wantMeta) {
+		t.Fatalf("BuildSystemPromptMetaWithNamespace = %#v, want %#v", meta, wantMeta)
+	}
+	if _, ok := meta[defaultSystemPromptMetaNamespace]; ok {
+		t.Fatalf("custom namespace meta must not also emit %q: %#v", defaultSystemPromptMetaNamespace, meta)
+	}
+	if got := BuildSystemPromptMetaWithNamespace("", customNS); got != nil {
+		t.Fatalf("empty static prefix meta = %#v, want nil", got)
+	}
+
+	// 3. Dialect resolution surfaces the custom hooks path and add-dir flag, and
+	// add_dir_flag = "none" resolves to an empty flag so the driver omits it.
+	spec := config.EngineSpec{
+		SupportsPreToolUseHook: true,
+		ACPDialect: &config.ACPDialectConfig{
+			SystemPromptMetaNamespace: customNS,
+			AddDirFlag:                "--extra-dir",
+			HooksRelPath:              ".custom/hooks.json",
+			SkillsRelDir:              ".custom/skills",
+		},
+	}
+	dialect := spec.EffectiveACPDialect()
+	if dialect.SystemPromptMetaNamespace != customNS || dialect.AddDirFlag != "--extra-dir" ||
+		dialect.HooksRelPath != ".custom/hooks.json" || dialect.SkillsRelDir != ".custom/skills" {
+		t.Fatalf("EffectiveACPDialect() = %+v, want custom overrides", dialect)
+	}
+	if got := (config.EngineSpec{ACPDialect: &config.ACPDialectConfig{AddDirFlag: "none"}}).EffectiveACPDialect().AddDirFlag; got != "" {
+		t.Fatalf("add_dir_flag = none resolved AddDirFlag = %q, want empty (omit flag)", got)
+	}
+
+	// 4. WriteAddDirHooks writes to the custom hooks_rel_path, not the default one.
+	runtimeDir := t.TempDir()
+	addDir, err := WriteAddDirHooks(runtimeDir, "sess-custom", "/usr/bin/ace-lab", nil, spec)
+	if err != nil {
+		t.Fatalf("WriteAddDirHooks custom hooks path: %v", err)
+	}
+	wantHooks := filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("sess-custom"), ".custom", "hooks.json")
+	if filepath.Clean(filepath.Join(addDir, ".custom", "hooks.json")) != filepath.Clean(wantHooks) {
+		t.Fatalf("custom hooks path = %q, want %q", filepath.Join(addDir, ".custom", "hooks.json"), wantHooks)
+	}
+	raw, err := os.ReadFile(wantHooks)
+	if err != nil {
+		t.Fatalf("read custom hooks.json: %v", err)
+	}
+	var hf HooksFile
+	if err := json.Unmarshal(raw, &hf); err != nil {
+		t.Fatalf("unmarshal custom hooks.json: %v", err)
+	}
+	if len(hf.Hooks.PreToolUse) != 1 || hf.Hooks.PreToolUse[0].Hooks[0].Command != "/usr/bin/ace-lab ctl pre-tool-use-hook" {
+		t.Fatalf("unexpected custom PreToolUse hooks: %+v", hf.Hooks.PreToolUse)
+	}
+	if _, serr := os.Stat(filepath.Join(addDir, ".agents", "hooks.json")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("default .agents/hooks.json must not be written when hooks_rel_path is custom (stat err = %v)", serr)
+	}
+}
+
 func TestACPStdioLivePlanBlockRecordsPlanAndClearsReplan(t *testing.T) {
 	_, runtimeDir, worktree := newIsolatedEnv(t)
 	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC))

@@ -28,7 +28,7 @@
   const VALID_SEND_KEYS = new Set(['enter', 'ctrl_enter']);
   const VALID_THINKING_DISPLAYS = new Set(['collapse_on_reply', 'always_expanded', 'always_collapsed']);
   const VALID_FONT_SCALES = new Set(['compact', 'default', 'comfortable']);
-  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
+  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect', 'review', 'swarm_lens']);
   const MAX_USER_WARM_WORKERS = 16;
   const MAX_USER_LIGHT_CONCURRENCY = 16;
   const MAX_USER_HEAVY_CONCURRENCY = 4;
@@ -75,7 +75,9 @@
     auto_adjudicate: true,
     auto_macro_synthesis: true,
     prune_idle_epochs: 0,
-    feature_models: {}
+    review_swarm_enabled: true,
+    feature_models: {},
+    plugin_enabled: {}
   };
 
   function cloneSettings(raw) {
@@ -119,7 +121,11 @@
       prune_idle_epochs: typeof src.prune_idle_epochs === 'number' && Number.isInteger(src.prune_idle_epochs)
         ? src.prune_idle_epochs
         : DEFAULT_USER_SETTINGS.prune_idle_epochs,
-      feature_models: {}
+      review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
+        ? src.review_swarm_enabled
+        : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      feature_models: {},
+      plugin_enabled: {}
     };
     if (src.feature_models && typeof src.feature_models === 'object' && !Array.isArray(src.feature_models)) {
       for (const slot of Object.keys(src.feature_models)) {
@@ -131,6 +137,13 @@
           behavior_profile: String(ov.behavior_profile || ''),
           effort: String(ov.effort || '')
         };
+      }
+    }
+    if (src.plugin_enabled && typeof src.plugin_enabled === 'object' && !Array.isArray(src.plugin_enabled)) {
+      for (const rawId of Object.keys(src.plugin_enabled)) {
+        const id = String(rawId).trim();
+        if (!id) continue;
+        out.plugin_enabled[id] = Boolean(src.plugin_enabled[rawId]);
       }
     }
     return out;
@@ -169,7 +182,11 @@
       auto_adjudicate: typeof src.auto_adjudicate === 'boolean' ? src.auto_adjudicate : DEFAULT_USER_SETTINGS.auto_adjudicate,
       auto_macro_synthesis: typeof src.auto_macro_synthesis === 'boolean' ? src.auto_macro_synthesis : DEFAULT_USER_SETTINGS.auto_macro_synthesis,
       prune_idle_epochs: normalizePruneIdleEpochs(src.prune_idle_epochs),
-      feature_models: {}
+      review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
+        ? src.review_swarm_enabled
+        : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      feature_models: {},
+      plugin_enabled: {}
     };
 
     if (src.feature_models && typeof src.feature_models === 'object' && !Array.isArray(src.feature_models)) {
@@ -187,12 +204,18 @@
         };
       }
     }
+    if (src.plugin_enabled && typeof src.plugin_enabled === 'object' && !Array.isArray(src.plugin_enabled)) {
+      for (const rawId of Object.keys(src.plugin_enabled)) {
+        const id = String(rawId).trim();
+        if (!id) continue;
+        out.plugin_enabled[id] = Boolean(src.plugin_enabled[rawId]);
+      }
+    }
     return out;
   }
 
   const I18N = {
     en: {
-      'common.cancel': 'Cancel',
       'nav.chat': 'Chat',
       'nav.flow': 'Flow',
       'nav.flow_dag': 'Flow DAG',
@@ -326,9 +349,16 @@
       'palette.settings_models': 'Settings: Models & Features',
       'palette.settings_appearance': 'Settings: Appearance',
       'palette.settings_behavior': 'Settings: Chat & Behavior',
+      'palette.settings_providers': 'Settings: Providers & Credentials',
+      'palette.settings_plugins': 'Settings: Plugins',
+      'palette.settings_runtime': 'Settings: Runtime',
       'palette.manage_projects': 'Manage Projects',
       'settings.title': 'Settings',
       'settings.subtitle': 'Customize models, appearance, chat behavior, and notifications.',
+      'settings.workbench.providers': '{count} providers',
+      'settings.workbench.plugins': '{count} plugins',
+      'settings.workbench.overrides': '{count} overrides',
+      'settings.workbench.revision': 'Revision {revision}',
       'settings.section.models': 'Models',
       'settings.section.models_title': 'Models & Features',
       'settings.section.models_desc': 'Choose which model handles each workflow slot. Unset slots inherit your routing config.',
@@ -344,6 +374,15 @@
       'settings.section.system': 'System',
       'settings.section.system_title': 'System & Reset',
       'settings.section.system_desc': 'Inspect workspace runtime details and reset all saved preferences.',
+      'settings.section.providers': 'Providers',
+      'settings.section.providers_title': 'Providers & Credentials',
+      'settings.section.providers_desc': 'Manage provider API keys stored on the server and review quota status for each provider.',
+      'settings.section.plugins': 'Plugins',
+      'settings.section.plugins_title': 'Plugins & Capabilities',
+      'settings.section.plugins_desc': 'Enable or disable installed plugins and review the engines, models, roles, presets, tools, and knowledge each one contributes.',
+      'settings.section.runtime': 'Runtime',
+      'settings.section.runtime_title': 'Runtime & System',
+      'settings.section.runtime_desc': 'Inspect daemon runtime details and catalog size, and reset all saved preferences.',
       'settings.slot.chat.title': 'Chat',
       'settings.slot.chat.desc': 'Default model for new interactive chat sessions and drafts.',
       'settings.slot.flow_agent.title': 'Flow Agent',
@@ -359,6 +398,15 @@
       'settings.slot.reset_slot': 'Reset to default',
       'settings.slot.baseline_hint': 'Baseline: {model}',
       'settings.slot.no_models': 'No models available in catalog.',
+      'settings.models.group_execution': 'Execution slots',
+      'settings.models.group_review': 'Review & analysis slots',
+      'settings.slot.review.title': 'Review',
+      'settings.slot.review.desc': 'Model used by adversarial review gates and critic passes.',
+      'settings.slot.swarm_lens.title': 'Swarm Lens',
+      'settings.slot.swarm_lens.desc': 'Model used by read-only swarm lens workers.',
+      'settings.slot.readonly_badge': 'Read-only',
+      'settings.review_swarm_enabled.label': 'Enable review swarm',
+      'settings.review_swarm_enabled.desc': 'Allow multi-lens review swarms to run for review gates.',
       'settings.theme.label': 'Theme',
       'settings.theme.desc': 'Color palette applied across the entire workspace.',
       'settings.theme.everforest-dark': 'Everforest Dark',
@@ -432,6 +480,51 @@
       'settings.reset.arm': 'Reset all settings',
       'settings.reset.confirm': 'Confirm reset',
       'settings.reset.done': 'All settings reset to defaults',
+      'settings.reset.creds_preserved': 'Provider API keys stored on the server are kept.',
+      'settings.providers.credentials_kicker': 'Credentials',
+      'settings.providers.quota_kicker': 'Quota',
+      'settings.providers.empty': 'No providers are registered yet.',
+      'settings.providers.source.managed': 'Managed here',
+      'settings.providers.source.external': 'External environment',
+      'settings.providers.source.none': 'Not configured',
+      'settings.providers.external_fallback': 'This provider is configured from the external environment; saving a key here overrides it.',
+      'settings.providers.key_placeholder': 'Paste API key…',
+      'settings.providers.key_aria': 'API key for {provider}',
+      'settings.providers.show_key': 'Show key',
+      'settings.providers.hide_key': 'Hide key',
+      'settings.providers.save': 'Save key',
+      'settings.providers.saving': 'Saving…',
+      'settings.providers.test': 'Test key',
+      'settings.providers.testing': 'Testing…',
+      'settings.providers.clear': 'Clear key',
+      'settings.providers.saved_toast': 'Saved key for {provider}.',
+      'settings.providers.cleared_toast': 'Cleared stored key for {provider}.',
+      'settings.providers.key_required': 'Enter an API key before saving.',
+      'settings.providers.test_ok': 'Credential check passed for {provider}.',
+      'settings.providers.test_fail': 'Credential check failed for {provider}: {reason}',
+      'settings.plugins.empty': 'No plugins are installed.',
+      'settings.plugins.pending_restart': 'Restart required',
+      'settings.plugins.pending_banner': 'Some plugin changes take effect after the next daemon restart.',
+      'settings.plugins.fallback_banner': 'Plugin state could not be loaded from the server; showing the built-in catalog.',
+      'settings.plugins.cat.provider': 'Provider',
+      'settings.plugins.cat.acp_adapter': 'ACP adapter',
+      'settings.plugins.cat.models': 'Models',
+      'settings.plugins.cat.workflow': 'Workflow',
+      'settings.plugins.cat.environment': 'Environment',
+      'settings.plugins.cat.ops': 'Operations',
+      'settings.plugins.cat.extension': 'Extensions',
+      'settings.plugins.cat.workspace': 'Workspace',
+      'settings.plugins.cat.integration': 'Integration',
+      'settings.plugins.cat.other': 'Other',
+      'settings.plugins.cap.engines': 'Engines',
+      'settings.plugins.cap.models': 'Models',
+      'settings.plugins.cap.roles': 'Roles',
+      'settings.plugins.cap.presets': 'Presets',
+      'settings.plugins.cap.tools': 'Tools',
+      'settings.plugins.cap.knowledge': 'Knowledge',
+      'settings.plugins.toggle_aria': 'Enable {plugin}',
+      'settings.plugins.enabled': 'Enabled',
+      'settings.plugins.disabled': 'Disabled',
       'settings.toast.notify_unavailable': 'Browser notifications are not available in this context.',
       'settings.toast.notify_denied': 'Browser notifications are blocked. Allow them in browser site settings.',
       'settings.toast.notify_not_granted': 'Notification permission was not granted.',
@@ -938,7 +1031,6 @@
       'settings.learning.prune_idle_epochs.invalid': 'Enter 0 (inherit daemon default) or an integer between 10 and 1000 epochs.'
     },
     ja: {
-      'common.cancel': 'キャンセル',
       'nav.chat': 'チャット',
       'nav.flow': 'フロー',
       'nav.flow_dag': 'フロー DAG',
@@ -1072,9 +1164,16 @@
       'palette.settings_models': '設定: モデルと機能',
       'palette.settings_appearance': '設定: 外観',
       'palette.settings_behavior': '設定: チャットと動作',
+      'palette.settings_providers': '設定: プロバイダーと認証情報',
+      'palette.settings_plugins': '設定: プラグイン',
+      'palette.settings_runtime': '設定: ランタイム',
       'palette.manage_projects': 'プロジェクトを管理',
       'settings.title': '設定',
       'settings.subtitle': 'モデル、外観、チャット動作、通知を設定します。',
+      'settings.workbench.providers': 'プロバイダー {count} 件',
+      'settings.workbench.plugins': 'プラグイン {count} 件',
+      'settings.workbench.overrides': '上書き {count} 件',
+      'settings.workbench.revision': 'リビジョン {revision}',
       'settings.section.models': 'モデル',
       'settings.section.models_title': 'モデルと機能',
       'settings.section.models_desc': '各機能スロットで使用するモデルを選択します。未設定の場合はルーティング設定を引き継ぎます。',
@@ -1090,6 +1189,15 @@
       'settings.section.system': 'システム',
       'settings.section.system_title': 'システムとリセット',
       'settings.section.system_desc': 'ランタイム情報を確認し、保存済み設定を初期化します。',
+      'settings.section.providers': 'プロバイダー',
+      'settings.section.providers_title': 'プロバイダーと認証情報',
+      'settings.section.providers_desc': 'サーバーに保存されたプロバイダーの API キーを管理し、各プロバイダーのクォータ状況を確認します。',
+      'settings.section.plugins': 'プラグイン',
+      'settings.section.plugins_title': 'プラグインと機能',
+      'settings.section.plugins_desc': 'インストール済みプラグインの有効・無効を切り替え、各プラグインが提供するエンジン・モデル・ロール・プリセット・ツール・ナレッジを確認します。',
+      'settings.section.runtime': 'ランタイム',
+      'settings.section.runtime_title': 'ランタイムとシステム',
+      'settings.section.runtime_desc': 'デーモンのランタイム情報やカタログ件数を確認し、保存済み設定を初期化します。',
       'settings.slot.chat.title': 'チャット',
       'settings.slot.chat.desc': '新規チャットセッションおよび下書きの既定モデル。',
       'settings.slot.flow_agent.title': 'フローエージェント',
@@ -1105,6 +1213,15 @@
       'settings.slot.reset_slot': '既定に戻す',
       'settings.slot.baseline_hint': 'ベースライン: {model}',
       'settings.slot.no_models': '利用可能なモデルがカタログにありません。',
+      'settings.models.group_execution': '実行スロット',
+      'settings.models.group_review': 'レビュー・分析スロット',
+      'settings.slot.review.title': 'レビュー',
+      'settings.slot.review.desc': '敵対的レビューゲートや批評パスで使用するモデル。',
+      'settings.slot.swarm_lens.title': 'スウォームレンズ',
+      'settings.slot.swarm_lens.desc': '読み取り専用スウォームレンズワーカーが使用するモデル。',
+      'settings.slot.readonly_badge': '読み取り専用',
+      'settings.review_swarm_enabled.label': 'レビュースウォームを有効化',
+      'settings.review_swarm_enabled.desc': 'レビューゲートでマルチレンズのレビュースウォームを実行できるようにします。',
       'settings.theme.label': 'テーマ',
       'settings.theme.desc': 'ワークスペース全体に適用されるカラーパレット。',
       'settings.theme.everforest-dark': 'Everforest Dark',
@@ -1178,6 +1295,51 @@
       'settings.reset.arm': 'すべての設定をリセット',
       'settings.reset.confirm': 'リセットを確定',
       'settings.reset.done': 'すべての設定を初期値に戻しました',
+      'settings.reset.creds_preserved': 'サーバーに保存されたプロバイダーの API キーは保持されます。',
+      'settings.providers.credentials_kicker': '認証情報',
+      'settings.providers.quota_kicker': 'クォータ',
+      'settings.providers.empty': '登録されているプロバイダーはまだありません。',
+      'settings.providers.source.managed': 'ここで管理',
+      'settings.providers.source.external': '外部環境',
+      'settings.providers.source.none': '未設定',
+      'settings.providers.external_fallback': 'このプロバイダーは外部環境から設定されています。ここでキーを保存すると上書きされます。',
+      'settings.providers.key_placeholder': 'API キーを貼り付け…',
+      'settings.providers.key_aria': '{provider} の API キー',
+      'settings.providers.show_key': 'キーを表示',
+      'settings.providers.hide_key': 'キーを隠す',
+      'settings.providers.save': 'キーを保存',
+      'settings.providers.saving': '保存中…',
+      'settings.providers.test': 'キーをテスト',
+      'settings.providers.testing': 'テスト中…',
+      'settings.providers.clear': 'キーを削除',
+      'settings.providers.saved_toast': '{provider} のキーを保存しました。',
+      'settings.providers.cleared_toast': '{provider} の保存済みキーを削除しました。',
+      'settings.providers.key_required': '保存する前に API キーを入力してください。',
+      'settings.providers.test_ok': '{provider} の認証情報チェックに成功しました。',
+      'settings.providers.test_fail': '{provider} の認証情報チェックに失敗しました: {reason}',
+      'settings.plugins.empty': 'インストールされているプラグインはありません。',
+      'settings.plugins.pending_restart': '再起動が必要',
+      'settings.plugins.pending_banner': '一部のプラグイン変更は次回のデーモン再起動後に反映されます。',
+      'settings.plugins.fallback_banner': 'サーバーからプラグイン状態を取得できませんでした。組み込みのカタログを表示しています。',
+      'settings.plugins.cat.provider': 'プロバイダー',
+      'settings.plugins.cat.acp_adapter': 'ACP アダプター',
+      'settings.plugins.cat.models': 'モデル',
+      'settings.plugins.cat.workflow': 'ワークフロー',
+      'settings.plugins.cat.environment': '環境・ワークスペース',
+      'settings.plugins.cat.ops': '運用・連携',
+      'settings.plugins.cat.extension': '拡張機能',
+      'settings.plugins.cat.workspace': 'ワークスペース',
+      'settings.plugins.cat.integration': '連携',
+      'settings.plugins.cat.other': 'その他',
+      'settings.plugins.cap.engines': 'エンジン',
+      'settings.plugins.cap.models': 'モデル',
+      'settings.plugins.cap.roles': 'ロール',
+      'settings.plugins.cap.presets': 'プリセット',
+      'settings.plugins.cap.tools': 'ツール',
+      'settings.plugins.cap.knowledge': 'ナレッジ',
+      'settings.plugins.toggle_aria': '{plugin} を有効化',
+      'settings.plugins.enabled': '有効',
+      'settings.plugins.disabled': '無効',
       'settings.toast.notify_unavailable': 'この環境ではブラウザ通知を利用できません。',
       'settings.toast.notify_denied': 'ブラウザ通知がブロックされています。ブラウザのサイト設定から許可してください。',
       'settings.toast.notify_not_granted': '通知の許可が得られませんでした。',
@@ -1869,6 +2031,12 @@
     settingsError: '',
     settingsSection: 'models',
     settingsResetArmedUntil: 0,
+    settingsPendingRender: false,
+    credentialDrafts: {},
+    credentialRevealed: {},
+    credentialBusy: {},
+    credentialTestState: {},
+    pluginToggleBusy: {},
     notifiedEventSeqs: new Set()
   };
 
@@ -3111,7 +3279,9 @@
     if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
     if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
     if (state.flowCanvasHydrated && typeof AceLab.renderFlowView === 'function') AceLab.renderFlowView();
-    const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
+    const editorBusy = state.view === 'settings' && typeof AceLab.hasActiveSettingsEditor === 'function'
+      ? Boolean(AceLab.hasActiveSettingsEditor())
+      : (typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view));
     if (state.view === 'tasks') {
       if (!editorBusy && typeof AceLab.renderTasksView === 'function') AceLab.renderTasksView();
     } else if (state.view === 'knowledge') {
@@ -3119,7 +3289,8 @@
     } else if (state.view === 'profiles') {
       if (!editorBusy && typeof AceLab.renderProfilesView === 'function') AceLab.renderProfilesView();
     } else if (state.view === 'settings') {
-      renderSettingsIfOpen();
+      if (!editorBusy) renderSettingsIfOpen();
+      else state.settingsPendingRender = true;
     }
   }
 
@@ -3159,6 +3330,22 @@
               delete merged.feature_models[slot];
             } else {
               merged.feature_models[slot] = Object.assign({}, ov);
+            }
+          }
+        }
+      } else if (key === 'plugin_enabled') {
+        const pe = patch.plugin_enabled;
+        if (pe === null) {
+          merged.plugin_enabled = {};
+        } else if (pe && typeof pe === 'object' && !Array.isArray(pe)) {
+          for (const rawId of Object.keys(pe)) {
+            const id = String(rawId).trim();
+            if (!id) continue;
+            const val = pe[rawId];
+            if (val === null || val === undefined) {
+              delete merged.plugin_enabled[id];
+            } else {
+              merged.plugin_enabled[id] = val === true;
             }
           }
         }

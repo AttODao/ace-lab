@@ -1977,9 +1977,13 @@
             }
             if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
           }
-          const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
+          const editorBusy = state.view === 'settings' && typeof AceLab.hasActiveSettingsEditor === 'function'
+            ? Boolean(AceLab.hasActiveSettingsEditor())
+            : (typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view));
           if (state.view === 'settings') {
-            if (typeof AceLab.loadSettings === 'function') {
+            if (editorBusy) {
+              state.settingsPendingRender = true;
+            } else if (typeof AceLab.loadSettings === 'function') {
               Promise.resolve(AceLab.loadSettings()).catch(() => {});
             } else if (typeof AceLab.renderSettingsView === 'function') {
               AceLab.renderSettingsView();

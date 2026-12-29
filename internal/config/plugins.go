@@ -12,30 +12,56 @@ import (
 
 var pluginIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
 
+// IsValidPluginCategory reports whether s is a valid plugin category.
+// Empty string is valid and normalizes to "extension".
+func IsValidPluginCategory(s string) bool {
+	switch s {
+	case "", "acp_adapter", "provider", "models", "workflow", "environment", "ops", "extension":
+		return true
+	default:
+		return false
+	}
+}
+
 type rawPluginNotificationsSpec struct {
 	Webhooks []rawWebhookSinkConfig `toml:"webhooks"`
 }
 
 type rawPluginManifest struct {
-	ID                    string                     `toml:"id"`
-	Version               string                     `toml:"version"`
-	Enabled               *bool                      `toml:"enabled"`
-	Description           string                     `toml:"description"`
-	Engines               map[string]EngineSpec      `toml:"engines"`
-	OptionalProfiles      map[string]RoleBinding     `toml:"optional_profiles"`
-	Models                []ModelCatalogEntry        `toml:"models"`
-	Middleware            []rawMiddlewareSpec        `toml:"middleware"`
-	Notifications         rawPluginNotificationsSpec `toml:"notifications"`
-	ScheduledJobs         []ScheduledJobConfig       `toml:"scheduled_jobs"`
-	AllowProbeCommands    []ProbeCommandRule         `toml:"allow_probe_commands"`
-	QuotaGroupMap         map[string]string          `toml:"quota_group_map"`
-	QuotaBucketModelGlobs map[string][]string        `toml:"quota_bucket_model_globs"`
-	ExecutionOverride     *PluginExecutionOverride   `toml:"execution_override"`
-	ShipOverride          *PluginShipOverride        `toml:"ship_override"`
-	ServerOverride        *PluginServerOverride      `toml:"server_override"`
+	ID                    string                          `toml:"id"`
+	Version               string                          `toml:"version"`
+	Category              string                          `toml:"category"`
+	Enabled               *bool                           `toml:"enabled"`
+	Description           string                          `toml:"description"`
+	Engines               map[string]EngineSpec           `toml:"engines"`
+	Roles                 map[RoleID]RoleBinding          `toml:"roles"`
+	OptionalProfiles      map[string]RoleBinding          `toml:"optional_profiles"`
+	Models                []ModelCatalogEntry             `toml:"models"`
+	Middleware            []rawMiddlewareSpec             `toml:"middleware"`
+	Notifications         rawPluginNotificationsSpec      `toml:"notifications"`
+	ScheduledJobs         []ScheduledJobConfig            `toml:"scheduled_jobs"`
+	AllowProbeCommands    []ProbeCommandRule              `toml:"allow_probe_commands"`
+	QuotaGroupMap         map[string]string               `toml:"quota_group_map"`
+	QuotaBucketModelGlobs map[string][]string             `toml:"quota_bucket_model_globs"`
+	QuotaBuckets          map[string]rawQuotaBucketConfig `toml:"quota_buckets"`
+	QuotaOverride         *PluginQuotaOverride            `toml:"quota_override"`
+	SwarmPresets          map[string]rawSwarmPresetConfig `toml:"swarm_presets"`
+	Projects              []ProjectConfig                 `toml:"projects"`
+	OwnerProfileFile      *string                         `toml:"owner_profile_file"`
+	ApprovalsDeny         []string                        `toml:"approvals_deny"`
+	StaleTerms            []string                        `toml:"stale_terms"`
+	GrandfatheredSkills   []string                        `toml:"grandfathered_skills"`
+	ExecutionOverride     *PluginExecutionOverride        `toml:"execution_override"`
+	ShipOverride          *PluginShipOverride             `toml:"ship_override"`
+	ServerOverride        *PluginServerOverride           `toml:"server_override"`
 }
 
 func (r *rawPluginManifest) toPluginManifest() PluginManifest {
+	category := r.Category
+	if category == "" {
+		category = "extension"
+	}
+
 	webhooks := make([]WebhookSinkConfig, len(r.Notifications.Webhooks))
 	for i, w := range r.Notifications.Webhooks {
 		webhooks[i] = WebhookSinkConfig{
@@ -69,12 +95,52 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 		models[i] = cloneModelCatalogEntry(mc)
 	}
 
+	var quotaBuckets map[string]QuotaBucketConfig
+	if r.QuotaBuckets != nil {
+		quotaBuckets = make(map[string]QuotaBucketConfig, len(r.QuotaBuckets))
+		for name, rb := range r.QuotaBuckets {
+			quotaBuckets[name] = rb.toQuotaBucketConfig()
+		}
+	}
+
+	var swarmPresets map[string]SwarmPresetConfig
+	if r.SwarmPresets != nil {
+		swarmPresets = make(map[string]SwarmPresetConfig, len(r.SwarmPresets))
+		for name, rp := range r.SwarmPresets {
+			swarmPresets[name] = rp.toSwarmPresetConfig()
+		}
+	}
+
+	var projects []ProjectConfig
+	if r.Projects != nil {
+		projects = make([]ProjectConfig, len(r.Projects))
+		for i, p := range r.Projects {
+			cp := p
+			if p.CapabilityTags != nil {
+				cp.CapabilityTags = append([]string(nil), p.CapabilityTags...)
+			}
+			if p.PinnedRank != nil {
+				v := *p.PinnedRank
+				cp.PinnedRank = &v
+			}
+			projects[i] = cp
+		}
+	}
+
+	var ownerProfileFile *string
+	if r.OwnerProfileFile != nil {
+		v := *r.OwnerProfileFile
+		ownerProfileFile = &v
+	}
+
 	return PluginManifest{
 		ID:                    r.ID,
 		Version:               r.Version,
+		Category:              category,
 		Enabled:               r.Enabled,
 		Description:           r.Description,
 		Engines:               r.Engines,
+		Roles:                 r.Roles,
 		OptionalProfiles:      r.OptionalProfiles,
 		Models:                models,
 		Middleware:            middlewares,
@@ -83,6 +149,14 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 		AllowProbeCommands:    append([]ProbeCommandRule(nil), r.AllowProbeCommands...),
 		QuotaGroupMap:         r.QuotaGroupMap,
 		QuotaBucketModelGlobs: r.QuotaBucketModelGlobs,
+		QuotaBuckets:          quotaBuckets,
+		QuotaOverride:         r.QuotaOverride,
+		SwarmPresets:          swarmPresets,
+		Projects:              projects,
+		OwnerProfileFile:      ownerProfileFile,
+		ApprovalsDeny:         append([]string(nil), r.ApprovalsDeny...),
+		StaleTerms:            append([]string(nil), r.StaleTerms...),
+		GrandfatheredSkills:   append([]string(nil), r.GrandfatheredSkills...),
 		ExecutionOverride:     r.ExecutionOverride,
 		ShipOverride:          r.ShipOverride,
 		ServerOverride:        r.ServerOverride,
@@ -99,6 +173,9 @@ func LoadPluginManifest(pluginDir string) (PluginManifest, error) {
 	var raw rawPluginManifest
 	if _, err := DecodeStrictTOML(manifestPath, &raw); err != nil {
 		return PluginManifest{}, err
+	}
+	if !IsValidPluginCategory(raw.Category) {
+		return PluginManifest{}, fmt.Errorf("%s: %w: plugin category %q invalid", manifestPath, ErrInvalidConfig, raw.Category)
 	}
 	m := raw.toPluginManifest()
 	if !pluginIDRE.MatchString(m.ID) {
@@ -195,6 +272,18 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 			m.ServerOverride.ForgejoReproCommand = &expanded
 		}
 	}
+	if m.OwnerProfileFile != nil {
+		expanded := anchorOwnerProfileFile(expandPluginDirStr(*m.OwnerProfileFile, pluginDir), pluginDir)
+		m.OwnerProfileFile = &expanded
+	}
+	if m.QuotaOverride != nil && m.QuotaOverride.ProbeCommand != nil {
+		expanded := expandPluginDirSlice(*m.QuotaOverride.ProbeCommand, pluginDir)
+		m.QuotaOverride.ProbeCommand = &expanded
+	}
+	for i := range m.Projects {
+		m.Projects[i].RootPath = expandPluginDirStr(m.Projects[i].RootPath, pluginDir)
+	}
+	m.ApprovalsDeny = expandPluginDirSlice(m.ApprovalsDeny, pluginDir)
 }
 
 type pluginSource struct {
@@ -346,6 +435,18 @@ func loadAndMergePlugins(
 	rawProfiles *[]RawModelBehaviorProfile,
 	extraPluginDirs []string,
 ) ([]LoadedPlugin, bool, error) {
+	return loadAndMergePluginsWithOverrides(configDir, daemon, engines, routing, rawProfiles, extraPluginDirs, nil)
+}
+
+func loadAndMergePluginsWithOverrides(
+	configDir string,
+	daemon *DaemonConfig,
+	engines *EnginesConfig,
+	routing *RoutingConfig,
+	rawProfiles *[]RawModelBehaviorProfile,
+	extraPluginDirs []string,
+	pluginOverrides map[string]bool,
+) ([]LoadedPlugin, bool, error) {
 	pluginDirs, err := discoverPluginDirs(configDir, daemon.PluginsDirs, extraPluginDirs)
 	if err != nil {
 		return nil, false, err
@@ -356,6 +457,9 @@ func loadAndMergePlugins(
 
 	if engines.Engines == nil {
 		engines.Engines = make(map[string]EngineSpec)
+	}
+	if routing.Roles == nil {
+		routing.Roles = make(map[RoleID]RoleBinding)
 	}
 	if routing.OptionalProfiles == nil {
 		routing.OptionalProfiles = make(map[string]RoleBinding)
@@ -382,6 +486,28 @@ func loadAndMergePlugins(
 	for _, mc := range routing.Models {
 		seenModels[engineModelKey{engine: mc.Engine, model: mc.Model}] = true
 	}
+	projIDs := make(map[string]bool, len(daemon.Projects))
+	projMonos := make(map[string]bool, len(daemon.Projects))
+	for _, p := range daemon.Projects {
+		if p.ID != "" {
+			projIDs[p.ID] = true
+		}
+		if p.Monogram != "" {
+			projMonos[p.Monogram] = true
+		}
+	}
+	approvalsDenySeen := make(map[string]bool, len(daemon.Approvals.DenyGlobs))
+	for _, g := range daemon.Approvals.DenyGlobs {
+		approvalsDenySeen[g] = true
+	}
+	staleTermsSeen := make(map[string]bool, len(daemon.StaleTerms))
+	for _, term := range daemon.StaleTerms {
+		staleTermsSeen[term] = true
+	}
+	grandfatheredSeen := make(map[string]bool, len(daemon.GrandfatheredSkills))
+	for _, skill := range daemon.GrandfatheredSkills {
+		grandfatheredSeen[skill] = true
+	}
 	overrideOwner := make(map[string]string)
 	pluginDefinedGroupMap := false
 
@@ -404,29 +530,70 @@ func loadAndMergePlugins(
 		}
 		seenPluginIDs[m.ID] = pdir
 
-		enabled := m.Enabled == nil || *m.Enabled
+		manifestEnabled := m.Enabled == nil || *m.Enabled
+		effectiveEnabled := manifestEnabled
+		if ov, has := pluginOverrides[m.ID]; has {
+			effectiveEnabled = ov
+		}
+
+		engKeys := make([]string, 0, len(m.Engines))
+		hasCredentials := false
+		for k, spec := range m.Engines {
+			engKeys = append(engKeys, k)
+			if spec.Kind == "openai_http" {
+				hasCredentials = true
+			}
+		}
+		sort.Strings(engKeys)
+		var providedEngines []string
+		if len(engKeys) > 0 {
+			providedEngines = engKeys
+		}
+
 		loaded = append(loaded, LoadedPlugin{
-			ID:          m.ID,
-			Version:     m.Version,
-			Dir:         pdir,
-			Enabled:     enabled,
-			Description: m.Description,
+			ID:                   m.ID,
+			Version:              m.Version,
+			Category:             m.Category,
+			Dir:                  pdir,
+			Enabled:              effectiveEnabled,
+			ManifestEnabled:      manifestEnabled,
+			Description:          m.Description,
+			ProvidedEngines:      providedEngines,
+			ProvidedModelsCount:  len(m.Models),
+			ProvidedBucketsCount: len(m.QuotaBuckets),
+			ProvidedPresetsCount: len(m.SwarmPresets),
+			ProvidedJobsCount:    len(m.ScheduledJobs),
+			HasCredentials:       hasCredentials,
 		})
-		if !enabled {
+		if !effectiveEnabled {
 			continue
 		}
 
 		// Merge engines (deterministic key order).
-		engKeys := make([]string, 0, len(m.Engines))
-		for k := range m.Engines {
-			engKeys = append(engKeys, k)
-		}
-		sort.Strings(engKeys)
 		for _, k := range engKeys {
 			if _, exists := engines.Engines[k]; exists {
 				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate engine %q", ErrInvalidConfig, m.ID, k)
 			}
 			engines.Engines[k] = m.Engines[k]
+		}
+
+		// Merge roles (deterministic key order, reject duplicate against routing.Roles and cross-plugin conflicts).
+		if len(m.Roles) > 0 {
+			roleKeys := make([]string, 0, len(m.Roles))
+			for rk := range m.Roles {
+				roleKeys = append(roleKeys, string(rk))
+			}
+			sort.Strings(roleKeys)
+			for _, rk := range roleKeys {
+				roleID := RoleID(rk)
+				if err := claimOverride("roles."+rk, m.ID); err != nil {
+					return nil, false, err
+				}
+				if _, exists := routing.Roles[roleID]; exists {
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate role %q", ErrInvalidConfig, m.ID, rk)
+				}
+				routing.Roles[roleID] = m.Roles[roleID]
+			}
 		}
 
 		// Merge optional_profiles (deterministic key order).
@@ -528,6 +695,136 @@ func loadAndMergePlugins(
 				}
 				daemon.Quota.BucketModelGlobs[k] = append([]string(nil), m.QuotaBucketModelGlobs[k]...)
 			}
+		}
+
+		// Merge quota_buckets (deterministic key order, duplicate-key rejection, claimOverride).
+		if len(m.QuotaBuckets) > 0 {
+			if daemon.Quota.Buckets == nil {
+				daemon.Quota.Buckets = make(map[string]QuotaBucketConfig, len(m.QuotaBuckets))
+			}
+			qbKeys := make([]string, 0, len(m.QuotaBuckets))
+			for k := range m.QuotaBuckets {
+				qbKeys = append(qbKeys, k)
+			}
+			sort.Strings(qbKeys)
+			for _, k := range qbKeys {
+				if err := claimOverride("quota_buckets."+k, m.ID); err != nil {
+					return nil, false, err
+				}
+				if _, exists := daemon.Quota.Buckets[k]; exists {
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate quota_buckets key %q", ErrInvalidConfig, m.ID, k)
+				}
+				daemon.Quota.Buckets[k] = m.QuotaBuckets[k]
+			}
+		}
+
+		// Merge quota_override (single-owner claimOverride per non-nil subfield).
+		if ov := m.QuotaOverride; ov != nil {
+			if ov.Mode != nil {
+				if err := claimOverride("quota_override.mode", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.Quota.Mode = *ov.Mode
+			}
+			if ov.ProbeCommand != nil {
+				if err := claimOverride("quota_override.probe_command", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.Quota.ProbeCommand = append([]string(nil), (*ov.ProbeCommand)...)
+			}
+			if ov.ProbeTimeoutSec != nil {
+				if err := claimOverride("quota_override.probe_timeout_s", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.Quota.ProbeTimeoutS = *ov.ProbeTimeoutSec
+			}
+			if ov.ProbeCacheTTLSec != nil {
+				if err := claimOverride("quota_override.probe_cache_ttl_s", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.Quota.ProbeCacheTTLS = *ov.ProbeCacheTTLSec
+			}
+			if ov.MinRemainingRatio != nil {
+				if err := claimOverride("quota_override.min_remaining_ratio", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.Quota.MinRemainingRatio = *ov.MinRemainingRatio
+			}
+			if ov.WarnRemainingRatio != nil {
+				if err := claimOverride("quota_override.warn_remaining_ratio", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.Quota.WarnRemainingRatio = *ov.WarnRemainingRatio
+			}
+		}
+
+		// Merge swarm_presets (deterministic key order, duplicate-key rejection, claimOverride).
+		if len(m.SwarmPresets) > 0 {
+			if daemon.Swarm.Presets == nil {
+				daemon.Swarm.Presets = make(map[string]SwarmPresetConfig, len(m.SwarmPresets))
+			}
+			spKeys := make([]string, 0, len(m.SwarmPresets))
+			for k := range m.SwarmPresets {
+				spKeys = append(spKeys, k)
+			}
+			sort.Strings(spKeys)
+			for _, k := range spKeys {
+				if err := claimOverride("swarm_presets."+k, m.ID); err != nil {
+					return nil, false, err
+				}
+				if _, exists := daemon.Swarm.Presets[k]; exists {
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate swarm_presets key %q", ErrInvalidConfig, m.ID, k)
+				}
+				daemon.Swarm.Presets[k] = m.SwarmPresets[k]
+			}
+		}
+
+		// Merge projects (reject duplicate ID and duplicate Monogram across daemon.Projects + plugins).
+		for _, p := range m.Projects {
+			if p.ID != "" {
+				if projIDs[p.ID] {
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate project id %q", ErrInvalidConfig, m.ID, p.ID)
+				}
+				projIDs[p.ID] = true
+			}
+			if p.Monogram != "" {
+				if projMonos[p.Monogram] {
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate project monogram %q", ErrInvalidConfig, m.ID, p.Monogram)
+				}
+				projMonos[p.Monogram] = true
+			}
+			daemon.Projects = append(daemon.Projects, p)
+		}
+
+		// Merge owner_profile_file (single-owner claimOverride).
+		if m.OwnerProfileFile != nil {
+			if err := claimOverride("owner_profile_file", m.ID); err != nil {
+				return nil, false, err
+			}
+			daemon.OwnerProfileFile = *m.OwnerProfileFile
+		}
+
+		// Merge additive deduplicated approvals_deny, stale_terms, and grandfathered_skills.
+		for _, g := range m.ApprovalsDeny {
+			if approvalsDenySeen[g] {
+				continue
+			}
+			approvalsDenySeen[g] = true
+			daemon.Approvals.DenyGlobs = append(daemon.Approvals.DenyGlobs, g)
+		}
+		for _, term := range m.StaleTerms {
+			if staleTermsSeen[term] {
+				continue
+			}
+			staleTermsSeen[term] = true
+			daemon.StaleTerms = append(daemon.StaleTerms, term)
+		}
+		for _, skill := range m.GrandfatheredSkills {
+			if grandfatheredSeen[skill] {
+				continue
+			}
+			grandfatheredSeen[skill] = true
+			daemon.GrandfatheredSkills = append(daemon.GrandfatheredSkills, skill)
 		}
 
 		// Merge <pluginDir>/models/*.toml if present.
