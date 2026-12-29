@@ -13432,6 +13432,102 @@ func TestSettingsLearningDefaultsRESTAndMCPForwarding(t *testing.T) {
 	}
 }
 
+func TestSettingsFullAutoConsolidateRESTAndMCPForwarding(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	ctrl := env.server.NewWorkspaceAdminController()
+	if err := env.mcpSrv.SetWorkspaceAdminController(ctrl); err != nil {
+		t.Fatalf("SetWorkspaceAdminController: %v", err)
+	}
+
+	// 1. Baseline: full_auto_consolidate defaults to false, so the effective learning config
+	//    keeps FullAutoConsolidate=false even though AutoAdjudicate is true.
+	if got := env.server.effectiveLearningConfig(); !got.AutoAdjudicate || got.FullAutoConsolidate {
+		t.Fatalf("baseline effectiveLearningConfig() = (auto_adjudicate=%v, full_auto_consolidate=%v), want (true, false)",
+			got.AutoAdjudicate, got.FullAutoConsolidate)
+	}
+
+	// 2. PATCH /api/v1/settings {"full_auto_consolidate": true} persists and round-trips.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"full_auto_consolidate": true})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH full_auto_consolidate=true status = %d, want 200; body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+	}
+	var sr settingsResponse
+	if err := json.Unmarshal(raw, &sr); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if !sr.Settings.FullAutoConsolidate {
+		t.Fatalf("GET settings full_auto_consolidate = false, want true (%+v)", sr.Settings)
+	}
+	persisted, found, err := env.store.LoadUserSettings(ctx)
+	if err != nil || !found || !persisted.FullAutoConsolidate {
+		t.Fatalf("LoadUserSettings = (%+v, found=%v, err=%v), want full_auto_consolidate=true", persisted, found, err)
+	}
+
+	// 3. effectiveLearningConfig honors the setting only while AutoAdjudicate stays true.
+	if got := env.server.effectiveLearningConfig(); !got.FullAutoConsolidate {
+		t.Fatal("effectiveLearningConfig() with auto_adjudicate=true, full_auto_consolidate=true: FullAutoConsolidate = false, want true")
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_adjudicate": false})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH auto_adjudicate=false status = %d, want 200; body=%s", st, string(raw))
+	}
+	if got := env.server.effectiveLearningConfig(); got.AutoAdjudicate || got.FullAutoConsolidate {
+		t.Fatalf("effectiveLearningConfig() with auto_adjudicate=false: (auto_adjudicate=%v, full_auto_consolidate=%v), want (false, false)",
+			got.AutoAdjudicate, got.FullAutoConsolidate)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_adjudicate": true})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH auto_adjudicate=true status = %d, want 200; body=%s", st, string(raw))
+	}
+
+	// 4. MCP UpdateSettings adapter forwards FullAutoConsolidate (false and true).
+	off := false
+	resAny, err := ctrl.UpdateSettings(ctx, mcp.SettingsPatchRequest{FullAutoConsolidate: &off})
+	if err != nil {
+		t.Fatalf("UpdateSettings(full_auto_consolidate=false): %v", err)
+	}
+	resTyped, ok := resAny.(settingsResponse)
+	if !ok {
+		t.Fatalf("UpdateSettings returned %T, want settingsResponse", resAny)
+	}
+	if resTyped.Settings.FullAutoConsolidate {
+		t.Fatalf("UpdateSettings(full_auto_consolidate=false) did not forward: %+v", resTyped.Settings)
+	}
+	on := true
+	resAny, err = ctrl.UpdateSettings(ctx, mcp.SettingsPatchRequest{FullAutoConsolidate: &on})
+	if err != nil {
+		t.Fatalf("UpdateSettings(full_auto_consolidate=true): %v", err)
+	}
+	resTyped, ok = resAny.(settingsResponse)
+	if !ok {
+		t.Fatalf("UpdateSettings returned %T, want settingsResponse", resAny)
+	}
+	if !resTyped.Settings.FullAutoConsolidate {
+		t.Fatalf("UpdateSettings(full_auto_consolidate=true) did not forward: %+v", resTyped.Settings)
+	}
+	persisted, found, err = env.store.LoadUserSettings(ctx)
+	if err != nil || !found || !persisted.FullAutoConsolidate {
+		t.Fatalf("LoadUserSettings after UpdateSettings = (%+v, found=%v, err=%v), want full_auto_consolidate=true", persisted, found, err)
+	}
+	if cur, _ := env.server.CurrentSettings(); !cur.FullAutoConsolidate {
+		t.Fatalf("CurrentSettings after UpdateSettings = %+v, want full_auto_consolidate=true", cur)
+	}
+
+	// 5. An unrelated patch that omits full_auto_consolidate must not clobber the stored value.
+	darkTheme := "tokyo-night"
+	if _, uerr := ctrl.UpdateSettings(ctx, mcp.SettingsPatchRequest{Theme: &darkTheme}); uerr != nil {
+		t.Fatalf("UpdateSettings(theme only): %v", uerr)
+	}
+	if cur, _ := env.server.CurrentSettings(); cur.Theme != darkTheme || !cur.FullAutoConsolidate {
+		t.Fatalf("omitted full_auto_consolidate clobbered: theme=%q full_auto_consolidate=%v", cur.Theme, cur.FullAutoConsolidate)
+	}
+}
+
 func TestPolicyContextSkillsMountPreservationAndDeleteCleanup(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})

@@ -3729,6 +3729,93 @@ func TestIdleConsolidationGatesPendingCheckOnAutoAdjudicate(t *testing.T) {
 	}
 }
 
+func TestIdleConsolidationFullAutoConsolidateDetectsDeferredHumanProposal(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	nowUnix := int64(1790002000)
+
+	_, propID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "idle-sweep-defer-human-test",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      "facts.md",
+		Title:           "Deferred-to-human pending proposal",
+		Lesson:          "FullAutoConsolidate should re-detect defer_human proposals during idle sweeps",
+		Confidence:      "medium",
+		ProposedContent: "FullAutoConsolidate should re-detect defer_human proposals during idle sweeps",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       nowUnix,
+	})
+	if err != nil {
+		t.Fatalf("InsertKnowledgeProposal: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, propID, "pending", "pass", "auto",
+		`{"outcome":"defer_human","reason":"needs human"}`, nowUnix+10); err != nil {
+		t.Fatalf("RecordProposalAdjudication(defer_human): %v", err)
+	}
+
+	// The legacy (FullAutoConsolidate=false) listing must not see the defer_human row,
+	// while the full-auto listing must.
+	legacyPending, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "", 10, nowUnix+100, false)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(includeDeferredHuman=false): %v", err)
+	}
+	if len(legacyPending) != 0 {
+		t.Fatalf("legacy pending list = %d rows, want 0 (defer_human excluded)", len(legacyPending))
+	}
+	fullAutoPending, err := store.ListUnadjudicatedProposalsWithOptions(ctx, "", 10, nowUnix+100, true)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposalsWithOptions(includeDeferredHuman=true): %v", err)
+	}
+	if len(fullAutoPending) != 1 {
+		t.Fatalf("full-auto pending list = %d rows, want 1 (defer_human included)", len(fullAutoPending))
+	}
+
+	runner := &stubConsolidationRunner{}
+	var stderrBuf bytes.Buffer
+	bundle := &config.Bundle{
+		Daemon: config.DaemonConfig{Learning: config.DefaultLearningConfig()},
+	}
+
+	// (a) FullAutoConsolidate=false: the defer_human proposal is invisible, so no consolidation run.
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix+100, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: bundle,
+	})
+	if runner.calls != 0 || stderrBuf.Len() != 0 {
+		t.Fatalf("FullAutoConsolidate=false should skip defer_human-only consolidation, calls=%d stderr=%q", runner.calls, stderrBuf.String())
+	}
+
+	// (b) FullAutoConsolidate=true with AutoAdjudicate=true: the defer_human proposal triggers one run.
+	fullAutoSettings := config.DefaultUserSettings()
+	fullAutoSettings.AutoAdjudicate = true
+	fullAutoSettings.FullAutoConsolidate = true
+	maybeRunIdleConsolidation(ctx, store, fullAutoSettings, nowUnix+100, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: bundle,
+	})
+	if runner.calls != 1 || stderrBuf.Len() != 0 {
+		t.Fatalf("FullAutoConsolidate=true should trigger consolidation once, calls=%d stderr=%q", runner.calls, stderrBuf.String())
+	}
+}
+
 func TestCtlConsolidateFlagsAndBoundsTriModal(t *testing.T) {
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")

@@ -3143,6 +3143,7 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		FlowNodeAutoDismissHours:  req.FlowNodeAutoDismissHours,
 		SessionAutoArchiveHours:   req.SessionAutoArchiveHours,
 		AutoAdjudicate:            req.AutoAdjudicate,
+		FullAutoConsolidate:       req.FullAutoConsolidate,
 		AutoMacroSynthesis:        req.AutoMacroSynthesis,
 		PruneIdleEpochs:           req.PruneIdleEpochs,
 		ReviewSwarmEnabled:        req.ReviewSwarmEnabled,
