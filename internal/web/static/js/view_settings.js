@@ -184,16 +184,58 @@
     return fallback.filter((m) => !isReadOnly(m));
   }
 
-  function findSettingsModelChoice(modelId, engineId) {
+  function normalizeReadOnlyChoice(item) {
+    if (!item || typeof item !== 'object') return null;
+    if (typeof AceLab.normalizeAvailableModel !== 'function') return null;
+    const norm = AceLab.normalizeAvailableModel(item);
+    if (!norm) return null;
+    return Object.assign({}, norm, { read_only: Boolean(item.read_only) });
+  }
+
+  function reviewCatalogChoices() {
+    const raw = state.settingsPayload && Array.isArray(state.settingsPayload.review_available_models)
+      ? state.settingsPayload.review_available_models
+      : null;
+    if (!raw || raw.length === 0) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const norm = normalizeReadOnlyChoice(item);
+      if (!norm || seen.has(norm.key)) continue;
+      seen.add(norm.key);
+      out.push(norm);
+    }
+    return out;
+  }
+
+  function settingsAvailableModelsForSlot(slotName) {
+    const slot = String(slotName || '').trim();
+    if (READONLY_ALLOWED_SLOTS.has(slot)) {
+      const reviewChoices = reviewCatalogChoices();
+      if (reviewChoices.length > 0) return reviewChoices;
+      return settingsAvailableModels();
+    }
+    return settingsAvailableModels();
+  }
+
+  function pickModelChoice(choices, mId, eId) {
+    if (!Array.isArray(choices) || choices.length === 0) return null;
+    if (eId) {
+      const exact = choices.find((c) => c && c.model_id === mId && c.engine_id === eId);
+      if (exact) return exact;
+    }
+    return choices.find((c) => c && c.model_id === mId) || null;
+  }
+
+  function findSettingsModelChoice(modelId, engineId, slotName) {
     const mId = String(modelId || '').trim();
     const eId = String(engineId || '').trim();
     if (!mId) return null;
-    const choices = settingsAvailableModels();
-    if (eId) {
-      const exact = choices.find((c) => c.model_id === mId && c.engine_id === eId);
-      if (exact) return exact;
-    }
-    return choices.find((c) => c.model_id === mId) || null;
+    const slotHit = pickModelChoice(settingsAvailableModelsForSlot(slotName), mId, eId);
+    if (slotHit) return slotHit;
+    const defaultHit = pickModelChoice(settingsAvailableModels(), mId, eId);
+    if (defaultHit) return defaultHit;
+    return pickModelChoice(reviewCatalogChoices(), mId, eId);
   }
 
   async function loadSettings() {
@@ -246,10 +288,11 @@
   }
 
   function computeSettingsSectionTarget(sec) {
+    const normSec = normalizeSettingsSection(sec) || String(sec || '').trim();
     const host = el('settings-host');
     const pane = host && typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null;
-    const target = el(`settings-sec-${sec}`) ||
-      (pane && typeof pane.querySelector === 'function' ? pane.querySelector(`#settings-sec-${sec}`) : null);
+    const target = el(`settings-sec-${normSec}`) ||
+      (pane && typeof pane.querySelector === 'function' ? pane.querySelector(`#settings-sec-${normSec}`) : null);
     if (!pane || !target) return null;
     const head = typeof pane.querySelector === 'function' ? pane.querySelector('.settings-head') : null;
     const headH = head ? (head.offsetHeight || 0) : 0;
@@ -270,11 +313,12 @@
   }
 
   function scrollToSettingsSection(sec) {
-    const info = computeSettingsSectionTarget(sec);
+    const normSec = normalizeSettingsSection(sec) || String(sec || '').trim();
+    const info = computeSettingsSectionTarget(normSec);
     if (!info) return;
     const { pane, nextTop } = info;
     attachSettingsScrollGuard(pane);
-    pendingSettingsScroll = { section: sec, until: Date.now() + 700 };
+    pendingSettingsScroll = { section: normSec, until: Date.now() + 700 };
     const reduceMotion = prefersReducedMotion();
     if (typeof pane.scrollTo === 'function') {
       pane.scrollTo({ top: nextTop, behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -306,6 +350,7 @@
     if (typeof host.contains !== 'function' || !host.contains(active)) return null;
     const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
     const learningField = readSettingsFocusAttr(active, 'data-settings-learning-field', 'settingsLearningField');
+    const credEngine = readSettingsFocusAttr(active, 'data-settings-cred-input', 'settingsCredInput');
     const spec = {
       id: active.id ? String(active.id) : '',
       action: readSettingsFocusAttr(active, 'data-action', 'action'),
@@ -331,7 +376,18 @@
         }
       }
     }
-    if (!spec.id && !spec.action && !spec.retentionField && !spec.learningField) return null;
+    if (credEngine) {
+      spec.credEngine = credEngine;
+      const draftVal = state.credentialDrafts && state.credentialDrafts[credEngine];
+      spec.credValue = typeof draftVal === 'string' ? draftVal : String(active.value ?? '');
+      if (typeof active.selectionStart === 'number' && Number.isFinite(active.selectionStart)) {
+        spec.selectionStart = active.selectionStart;
+      }
+      if (typeof active.selectionEnd === 'number' && Number.isFinite(active.selectionEnd)) {
+        spec.selectionEnd = active.selectionEnd;
+      }
+    }
+    if (!spec.id && !spec.action && !spec.retentionField && !spec.learningField && !spec.credEngine) return null;
     return spec;
   }
 
@@ -353,6 +409,9 @@
     if (!nextFocus && spec.learningField) {
       nextFocus = host.querySelector(`[data-settings-learning-field="${cssAttrEscape(spec.learningField)}"]`);
     }
+    if (!nextFocus && spec.credEngine) {
+      nextFocus = host.querySelector(`[data-settings-cred-input="${cssAttrEscape(spec.credEngine)}"]`);
+    }
     if (!nextFocus && spec.action) {
       let sel = `[data-action="${cssAttrEscape(spec.action)}"]`;
       for (const k of ['field', 'val', 'slot', 'theme', 'section', 'dir']) {
@@ -365,6 +424,7 @@
     if (nextFocus) {
       const nextRetentionField = readSettingsFocusAttr(nextFocus, 'data-settings-retention-field', 'settingsRetentionField');
       const nextLearningField = readSettingsFocusAttr(nextFocus, 'data-settings-learning-field', 'settingsLearningField');
+      const nextCredEngine = readSettingsFocusAttr(nextFocus, 'data-settings-cred-input', 'settingsCredInput');
       const matchesNumericField = Boolean(
         (nextRetentionField && (!spec.retentionField || nextRetentionField === spec.retentionField)) ||
         (nextLearningField && (!spec.learningField || nextLearningField === spec.learningField))
@@ -376,6 +436,17 @@
       ) {
         nextFocus.value = spec.retentionValue;
       }
+      if (
+        nextCredEngine &&
+        (!spec.credEngine || nextCredEngine === spec.credEngine) &&
+        String(nextFocus.tagName || '').toUpperCase() === 'INPUT'
+      ) {
+        const draftVal = state.credentialDrafts && state.credentialDrafts[nextCredEngine];
+        const desired = typeof draftVal === 'string' ? draftVal : (spec.credValue !== undefined ? spec.credValue : null);
+        if (desired !== null && String(nextFocus.value ?? '') !== desired) {
+          nextFocus.value = desired;
+        }
+      }
       if (typeof nextFocus.focus === 'function') {
         try {
           nextFocus.focus({ preventScroll: true });
@@ -384,7 +455,7 @@
         }
       }
       if (
-        spec.retentionValue !== undefined &&
+        (spec.retentionValue !== undefined || spec.credEngine !== undefined) &&
         typeof nextFocus.setSelectionRange === 'function' &&
         typeof spec.selectionStart === 'number' &&
         typeof spec.selectionEnd === 'number'
@@ -596,6 +667,18 @@
         ? `${Math.round(Math.max(0, Math.min(1, rawCache)) * 100)}%`
         : '0%';
 
+      const spendRatios = [];
+      if (dailyLimit > 0) spendRatios.push(dailyUsed / dailyLimit);
+      if (rollLimit > 0) spendRatios.push(rollUsed / rollLimit);
+      if (monthLimit > 0) spendRatios.push(monthUsed / monthLimit);
+      let spendBarHTML = '';
+      if (spendRatios.length > 0) {
+        const maxRatio = Math.max.apply(null, spendRatios.concat([0]));
+        const spendPct = Math.max(0, Math.min(100, Math.round(maxRatio * 100)));
+        const barCls = (!allowed || spendPct >= 95) ? ' is-err' : (spendPct >= 75 ? ' is-warn' : '');
+        spendBarHTML = `<div class="settings-quota-bar" role="presentation"><div class="settings-quota-bar-fill${barCls}" style="width:${spendPct}%;"></div></div>`;
+      }
+
       const fbEngine = String(b.fallback_engine || '').trim();
       const fbModel = String(b.fallback_model || '').trim();
       const fbEffort = String(b.fallback_effort || '').trim();
@@ -640,6 +723,7 @@
             <span class="settings-sys-val tabular">${esc(cachePct)}</span>
           </div>
         </div>
+        ${spendBarHTML}
         ${fbHTML}
         ${reasonHTML}
       </div>`;
