@@ -20,18 +20,24 @@ const (
 
 // FlowNodeSpec describes one node in an ace_flow_create DAG request.
 type FlowNodeSpec struct {
-	ID           string            `json:"id"`
-	Kind         string            `json:"kind,omitempty"`
-	ProjectID    string            `json:"project_id,omitempty"`
-	RepoPath     string            `json:"repo_path,omitempty"`
-	LockClass    string            `json:"lock_class,omitempty"`
-	Backend      string            `json:"backend,omitempty"`
-	Title        string            `json:"title"`
-	PromptSpec   string            `json:"prompt_spec"`
-	Argv         []string          `json:"argv,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	ResourceLock string            `json:"resource_lock,omitempty"`
-	DependsOn    []string          `json:"depends_on,omitempty"`
+	ID             string            `json:"id"`
+	Kind           string            `json:"kind,omitempty"`
+	ProjectID      string            `json:"project_id,omitempty"`
+	RepoPath       string            `json:"repo_path,omitempty"`
+	LockClass      string            `json:"lock_class,omitempty"`
+	Backend        string            `json:"backend,omitempty"`
+	Title          string            `json:"title"`
+	PromptSpec     string            `json:"prompt_spec"`
+	Argv           []string          `json:"argv,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	ResourceLock   string            `json:"resource_lock,omitempty"`
+	DependsOn      []string          `json:"depends_on,omitempty"`
+	Engine         string            `json:"engine,omitempty"`
+	Model          string            `json:"model,omitempty"`
+	Effort         string            `json:"effort,omitempty"`
+	FallbackEngine string            `json:"fallback_engine,omitempty"`
+	FallbackModel  string            `json:"fallback_model,omitempty"`
+	FallbackEffort string            `json:"fallback_effort,omitempty"`
 }
 
 // FlowEdgeSpec declares a directed dependency edge From -> To.
@@ -70,6 +76,12 @@ type FlowNodeInfo struct {
 	LockClass               string  `json:"lock_class,omitempty"`
 	Backend                 string  `json:"backend,omitempty"`
 	ResourceLock            string  `json:"resource_lock,omitempty"`
+	Engine                  string  `json:"engine,omitempty"`
+	Model                   string  `json:"model,omitempty"`
+	Effort                  string  `json:"effort,omitempty"`
+	FallbackEngine          string  `json:"fallback_engine,omitempty"`
+	FallbackModel           string  `json:"fallback_model,omitempty"`
+	FallbackEffort          string  `json:"fallback_effort,omitempty"`
 	Title                   string  `json:"title"`
 	WorkerSessionID         *string `json:"worker_session_id,omitempty"`
 	Status                  string  `json:"status"`
@@ -156,18 +168,24 @@ func flowNodesInputSchema() map[string]any {
 		"items": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"id":            map[string]any{"type": "string", "description": "Unique safe node identifier (e.g. 'impl', 'test')."},
-				"kind":          map[string]any{"type": "string", "enum": []string{"agent", "exec", "select"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots; 'select' joins >= 2 probe branches (0-token single winner or quota-guarded anonymous selection)."},
-				"project_id":    map[string]any{"type": "string", "description": "Configured project ID (defaults to session primary project)."},
-				"repo_path":     map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
-				"lock_class":    map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
-				"backend":       map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
-				"title":         map[string]any{"type": "string"},
-				"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent' (required), shell command for kind='exec' (required unless argv is provided), or optional selection criteria for kind='select'."},
-				"argv":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-				"env":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-				"resource_lock": map[string]any{"type": "string"},
-				"depends_on":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"id":              map[string]any{"type": "string", "description": "Unique safe node identifier (e.g. 'impl', 'test')."},
+				"kind":            map[string]any{"type": "string", "enum": []string{"agent", "exec", "select"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots; 'select' joins >= 2 probe branches (0-token single winner or quota-guarded anonymous selection)."},
+				"project_id":      map[string]any{"type": "string", "description": "Configured project ID (defaults to session primary project)."},
+				"repo_path":       map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
+				"lock_class":      map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
+				"backend":         map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
+				"title":           map[string]any{"type": "string"},
+				"prompt_spec":     map[string]any{"type": "string", "description": "Task instructions for kind='agent' (required), shell command for kind='exec' (required unless argv is provided), or optional selection criteria for kind='select'."},
+				"argv":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"env":             map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"resource_lock":   map[string]any{"type": "string"},
+				"depends_on":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"engine":          map[string]any{"type": "string", "description": "Optional engine override for agent nodes."},
+				"model":           map[string]any{"type": "string", "description": "Optional model override for agent nodes."},
+				"effort":          map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "Optional reasoning effort override for agent nodes."},
+				"fallback_engine": map[string]any{"type": "string", "description": "Optional fallback engine override."},
+				"fallback_model":  map[string]any{"type": "string", "description": "Optional fallback model override."},
+				"fallback_effort": map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "Optional fallback reasoning effort level."},
 			},
 			"required": []string{"id", "title"},
 		},
@@ -419,6 +437,18 @@ func normalizeAndValidateFlowNode(toolName string, n FlowNodeSpec) (FlowNodeSpec
 		return FlowNodeSpec{}, fmt.Sprintf("%s: node %q unsupported kind %q (must be agent, exec, or select)", toolName, nodeID, kind)
 	}
 	n.Kind = kind
+	n.Engine = strings.TrimSpace(n.Engine)
+	n.Model = strings.TrimSpace(n.Model)
+	n.Effort = strings.TrimSpace(n.Effort)
+	n.FallbackEngine = strings.TrimSpace(n.FallbackEngine)
+	n.FallbackModel = strings.TrimSpace(n.FallbackModel)
+	n.FallbackEffort = strings.TrimSpace(n.FallbackEffort)
+	if n.Effort != "" && !config.IsValidEffortLevel(n.Effort) {
+		return FlowNodeSpec{}, fmt.Sprintf("%s: node %q invalid effort %q (must be low, medium, high, xhigh, or max)", toolName, nodeID, n.Effort)
+	}
+	if n.FallbackEffort != "" && !config.IsValidEffortLevel(n.FallbackEffort) {
+		return FlowNodeSpec{}, fmt.Sprintf("%s: node %q invalid fallback_effort %q (must be low, medium, high, xhigh, or max)", toolName, nodeID, n.FallbackEffort)
+	}
 	return n, ""
 }
 

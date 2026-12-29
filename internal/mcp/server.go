@@ -148,6 +148,19 @@ func WithFlowController(fc FlowController) Option {
 	}
 }
 
+// WithSwarmController wires the SwarmController implementation and registers ace_swarm_* tools.
+func WithSwarmController(sc SwarmController) Option {
+	return func(s *Server) {
+		if sc == nil {
+			return
+		}
+		s.swarm = sc
+		if err := s.registerSwarmTools(); err != nil {
+			s.extraToolErrs = append(s.extraToolErrs, err)
+		}
+	}
+}
+
 // WithWorkspaceAdminController wires the WorkspaceAdminController implementation and
 // registers the workspace admin MCP tools.
 func WithWorkspaceAdminController(c WorkspaceAdminController) Option {
@@ -252,6 +265,7 @@ type Server struct {
 	policy             *policy.Broker
 	exec               ExecSubmitter
 	flow               FlowController
+	swarm              SwarmController
 	admin              WorkspaceAdminController
 	events             EventPublisher
 	knowledgeOpts      knowledge.LinterOptions
@@ -358,6 +372,30 @@ func (s *Server) SetFlowController(fc FlowController) error {
 	s.flow = fc
 	s.mu.Unlock()
 	return s.registerFlowTools()
+}
+
+// SetSwarmController attaches a SwarmController after Server construction and registers ace_swarm_* tools.
+func (s *Server) SetSwarmController(sc SwarmController) error {
+	if s == nil {
+		return errors.New("mcp: nil server")
+	}
+	if sc == nil {
+		return errors.New("mcp: swarm controller is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.swarm = sc
+	return s.registerSwarmTools()
+}
+
+func (s *Server) swarmController() SwarmController {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	sc := s.swarm
+	s.mu.RUnlock()
+	return sc
 }
 
 // SetWorkspaceAdminController attaches a WorkspaceAdminController after Server construction

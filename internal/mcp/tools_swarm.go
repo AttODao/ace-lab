@@ -1,3 +1,1003 @@
 package mcp
 
-// tools_swarm_impl
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
+)
+
+const (
+	// DefaultSwarmWaitTimeoutSec is the default wait duration for ace_swarm_start when wait=true.
+	DefaultSwarmWaitTimeoutSec = 180
+	// MaxSwarmWaitTimeoutSec bounds blocking wait duration for ace_swarm_start and ace_swarm_wait.
+	MaxSwarmWaitTimeoutSec = 300
+	// MaxSwarmReviewWorkers caps lens worker count for review swarms.
+	MaxSwarmReviewWorkers = 5
+	// DefaultSwarmBoardLimit is the default page size for ace_swarm_board.
+	DefaultSwarmBoardLimit = 50
+	// MaxSwarmBoardLimit caps page size for ace_swarm_board.
+	MaxSwarmBoardLimit = 200
+
+	defaultSwarmWaitCallTimeoutSec = 120
+)
+
+// SwarmLensSpec describes an individual lens or anchor member configuration for a swarm run.
+type SwarmLensSpec struct {
+	ID              string `json:"id,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Role            string `json:"role,omitempty"`
+	Engine          string `json:"engine,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	BehaviorProfile string `json:"behavior_profile,omitempty"`
+	PromptFocus     string `json:"prompt_focus,omitempty"`
+	MaxToolSteps    int    `json:"max_tool_steps,omitempty"`
+}
+
+// SwarmStartRequest carries a validated ace_swarm_start request to SwarmController.
+type SwarmStartRequest struct {
+	OriginSessionID   string
+	PrimaryProjectID  *string
+	WorktreePath      string
+	Preset            string
+	Kind              string
+	Title             string
+	Goal              string
+	DiffRef           string
+	IsolationMode     string
+	WorkerCount       *int
+	IncludeAnchor     *bool
+	AnchorAdjudicates *bool
+	Lenses            []SwarmLensSpec
+	Anchor            *SwarmLensSpec
+	TimeoutSec        int
+	MaxCostUSD        float64
+	Quorum            int
+	Wait              bool
+	WaitTimeoutSec    int
+}
+
+// SwarmEntryInput carries a validated board entry posted by a swarm worker via ace_swarm_post.
+type SwarmEntryInput struct {
+	RunID             string `json:"run_id,omitempty"`
+	MemberID          string `json:"member_id,omitempty"`
+	EntryKind         string `json:"entry_kind"`
+	Severity          string `json:"severity,omitempty"`
+	Category          string `json:"category,omitempty"`
+	FilePath          string `json:"file_path,omitempty"`
+	LineStart         int    `json:"line_start,omitempty"`
+	LineEnd           int    `json:"line_end,omitempty"`
+	Symbol            string `json:"symbol,omitempty"`
+	Title             string `json:"title,omitempty"`
+	Detail            string `json:"detail,omitempty"`
+	EvidenceSnippet   string `json:"evidence_snippet,omitempty"`
+	SuggestedFix      string `json:"suggested_fix,omitempty"`
+	Confidence        string `json:"confidence,omitempty"`
+	PayloadBlobSHA256 string `json:"payload_blob_sha256,omitempty"`
+}
+
+// SwarmBoardEntry is a persisted swarm board entry returned by ace_swarm_post, ace_swarm_board, and ace_swarm_get.
+type SwarmBoardEntry struct {
+	Seq                int64  `json:"seq"`
+	RunID              string `json:"run_id"`
+	MemberID           string `json:"member_id"`
+	EntryKind          string `json:"entry_kind"`
+	Severity           string `json:"severity,omitempty"`
+	Category           string `json:"category,omitempty"`
+	FilePath           string `json:"file_path,omitempty"`
+	LineStart          int    `json:"line_start,omitempty"`
+	LineEnd            int    `json:"line_end,omitempty"`
+	Symbol             string `json:"symbol,omitempty"`
+	Title              string `json:"title,omitempty"`
+	Detail             string `json:"detail,omitempty"`
+	EvidenceSnippet    string `json:"evidence_snippet,omitempty"`
+	SuggestedFix       string `json:"suggested_fix,omitempty"`
+	Confidence         string `json:"confidence,omitempty"`
+	VerificationStatus string `json:"verification_status,omitempty"`
+	CreatedAt          int64  `json:"created_at"`
+}
+
+// SwarmMemberInfo is a normalized member snapshot returned inside SwarmRunInfo.
+type SwarmMemberInfo struct {
+	MemberID          string  `json:"member_id"`
+	Title             string  `json:"title"`
+	RoleKind          string  `json:"role_kind"`
+	EngineID          string  `json:"engine_id"`
+	ModelID           string  `json:"model_id"`
+	Effort            string  `json:"effort,omitempty"`
+	PromptFocus       string  `json:"prompt_focus,omitempty"`
+	Status            string  `json:"status"`
+	Phase             string  `json:"phase,omitempty"`
+	ToolCalls         int     `json:"tool_calls"`
+	InputTokens       int64   `json:"input_tokens"`
+	CachedInputTokens int64   `json:"cached_input_tokens"`
+	OutputTokens      int64   `json:"output_tokens"`
+	EstCostUSD        float64 `json:"est_cost_usd"`
+	SummaryText       string  `json:"summary_text,omitempty"`
+	ErrorSummary      string  `json:"error_summary,omitempty"`
+	StartedAt         *int64  `json:"started_at,omitempty"`
+	FinishedAt        *int64  `json:"finished_at,omitempty"`
+}
+
+// SwarmRunInfo is the full swarm run snapshot returned by ace_swarm_* tools.
+type SwarmRunInfo struct {
+	ID                string            `json:"id"`
+	OriginSessionID   *string           `json:"origin_session_id,omitempty"`
+	PrimaryProjectID  *string           `json:"primary_project_id,omitempty"`
+	Kind              string            `json:"kind"`
+	Preset            string            `json:"preset,omitempty"`
+	IsolationMode     string            `json:"isolation_mode"`
+	Title             string            `json:"title"`
+	Goal              string            `json:"goal"`
+	WorktreePath      string            `json:"worktree_path,omitempty"`
+	BaseHeadSHA       string            `json:"base_head_sha,omitempty"`
+	DiffRef           string            `json:"diff_ref,omitempty"`
+	Status            string            `json:"status"`
+	Quorum            int               `json:"quorum"`
+	MaxCostUSD        float64           `json:"max_cost_usd"`
+	EstCostUSD        float64           `json:"est_cost_usd"`
+	AnchorAdjudicated bool              `json:"anchor_adjudicated"`
+	Digest            json.RawMessage   `json:"digest,omitempty"`
+	ErrorSummary      string            `json:"error_summary,omitempty"`
+	CreatedAt         int64             `json:"created_at"`
+	StartedAt         *int64            `json:"started_at,omitempty"`
+	FinishedAt        *int64            `json:"finished_at,omitempty"`
+	Members           []SwarmMemberInfo `json:"members"`
+	Entries           []SwarmBoardEntry `json:"entries,omitempty"`
+}
+
+// SwarmRunSummary describes a swarm run entry returned by ace_swarm_list.
+type SwarmRunSummary struct {
+	ID                string  `json:"id"`
+	OriginSessionID   *string `json:"origin_session_id,omitempty"`
+	PrimaryProjectID  *string `json:"primary_project_id,omitempty"`
+	Kind              string  `json:"kind"`
+	Preset            string  `json:"preset,omitempty"`
+	IsolationMode     string  `json:"isolation_mode"`
+	Title             string  `json:"title"`
+	Status            string  `json:"status"`
+	MemberCount       int     `json:"member_count"`
+	DoneCount         int     `json:"done_count"`
+	EstCostUSD        float64 `json:"est_cost_usd"`
+	AnchorAdjudicated bool    `json:"anchor_adjudicated"`
+	CreatedAt         int64   `json:"created_at"`
+	FinishedAt        *int64  `json:"finished_at,omitempty"`
+}
+
+// SwarmControlRequest carries a validated ace_swarm_control request to SwarmController.
+type SwarmControlRequest struct {
+	RunID    string
+	Action   string // "steer" | "add_member" | "cancel_member" | "cancel"
+	MemberID string
+	Text     string
+	Member   *SwarmLensSpec
+}
+
+// SwarmController is the consumer-defined interface allowing internal/mcp to orchestrate
+// read-only multi-agent swarms without importing internal/swarm.
+type SwarmController interface {
+	StartRun(ctx context.Context, req SwarmStartRequest) (SwarmRunInfo, error)
+	WaitRun(ctx context.Context, runID string, timeout time.Duration) (SwarmRunInfo, error)
+	GetRun(ctx context.Context, runID string, includeEntries bool, sinceSeq int64, limit int) (SwarmRunInfo, error)
+	ListRuns(ctx context.Context, activeOnly bool, originSessionID string, limit int) ([]SwarmRunSummary, error)
+	ControlRun(ctx context.Context, req SwarmControlRequest) (SwarmRunInfo, error)
+	PostEntry(ctx context.Context, sessionID string, entry SwarmEntryInput) (SwarmBoardEntry, error)
+	ReadBoard(ctx context.Context, sessionID string, sinceSeq int64, limit int) ([]SwarmBoardEntry, int64, error)
+}
+
+func swarmLensInputSchema(description string) map[string]any {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id":               map[string]any{"type": "string", "description": "Optional unique member identifier within the swarm."},
+			"title":            map[string]any{"type": "string", "description": "Optional human-readable member title."},
+			"role":             map[string]any{"type": "string", "description": "Optional capability role (architect, implementer, reviewer, fast)."},
+			"engine":           map[string]any{"type": "string", "description": "Optional engine override."},
+			"model":            map[string]any{"type": "string", "description": "Optional model override."},
+			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "Optional reasoning effort level."},
+			"behavior_profile": map[string]any{"type": "string", "description": "Optional behavior profile override."},
+			"prompt_focus":     map[string]any{"type": "string", "description": "Optional lens-specific focus instructions."},
+			"max_tool_steps":   map[string]any{"type": "integer", "minimum": 0, "description": "Optional cap on read-only tool steps for this member."},
+		},
+	}
+	if description != "" {
+		schema["description"] = description
+	}
+	return schema
+}
+
+func swarmToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		{
+			Name: "ace_swarm_start",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_swarm_start",
+					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Defaults to wait=true (up to wait_timeout_sec, default 180s, max 300s). Review swarms are capped at 5 lens workers.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"preset":             map[string]any{"type": "string", "description": "Optional named swarm preset (e.g. explore, plan, review, final_review)."},
+							"kind":               map[string]any{"type": "string", "enum": []string{"explore", "plan", "review", "custom"}, "description": "Swarm kind."},
+							"title":              map[string]any{"type": "string", "description": "Optional concise title for the swarm run."},
+							"goal":               map[string]any{"type": "string", "description": "Required objective or question for the swarm members."},
+							"primary_project_id": map[string]any{"type": "string", "description": "Optional project ID (defaults to current session project)."},
+							"worktree_path":      map[string]any{"type": "string", "description": "Optional target worktree path."},
+							"diff_ref":           map[string]any{"type": "string", "description": "Optional git diff ref or range for review swarms."},
+							"isolation_mode":     map[string]any{"type": "string", "enum": []string{"blind", "shared_board"}, "description": "Member isolation mode ('blind' or 'shared_board')."},
+							"worker_count":       map[string]any{"type": "integer", "minimum": 1, "description": "Optional number of lens workers (>= 1; review swarms capped at 5)."},
+							"include_anchor":     map[string]any{"type": "boolean", "description": "Whether to include an anchor member."},
+							"anchor_adjudicates": map[string]any{"type": "boolean", "description": "Whether the anchor adjudicates worker findings."},
+							"lenses":             map[string]any{"type": "array", "items": swarmLensInputSchema(""), "description": "Optional explicit lens member specifications (review swarms capped at 5)."},
+							"anchor":             swarmLensInputSchema("Optional explicit anchor member specification."),
+							"timeout_sec":        map[string]any{"type": "integer", "minimum": 0, "description": "Optional swarm member timeout in seconds."},
+							"max_cost_usd":       map[string]any{"type": "number", "minimum": 0, "description": "Optional estimated cost cap in USD."},
+							"quorum":             map[string]any{"type": "integer", "minimum": 0, "description": "Optional minimum completed lens workers required for quorum."},
+							"wait":               map[string]any{"type": "boolean", "description": "Wait for the swarm run to finish before returning (default true)."},
+							"wait_timeout_sec":   map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmWaitTimeoutSec, "description": "Maximum seconds to wait when wait=true (default 180, range 1..300)."},
+						},
+						"required": []string{"goal"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmStart(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_swarm_wait",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_swarm_wait",
+					Description: "Wait for a swarm run to reach a terminal state (bounded by timeout_sec, default 120s, max 300s) and return the updated run snapshot.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id":      map[string]any{"type": "string", "description": "Swarm run ID."},
+							"timeout_sec": map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmWaitTimeoutSec, "description": "Maximum seconds to wait (default 120, range 1..300)."},
+						},
+						"required": []string{"run_id"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmWait(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_swarm_get",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_swarm_get",
+					Description: "Inspect full status, members, digest, and optional board entries of a swarm run.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id":          map[string]any{"type": "string", "description": "Swarm run ID."},
+							"include_entries": map[string]any{"type": "boolean", "description": "Include swarm board entries in the response."},
+							"since_seq":       map[string]any{"type": "integer", "minimum": 0, "description": "Return entries with seq > since_seq when include_entries=true."},
+							"limit":           map[string]any{"type": "integer", "minimum": 0, "maximum": MaxSwarmBoardLimit, "description": "Maximum board entries to include."},
+						},
+						"required": []string{"run_id"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmGet(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_swarm_list",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_swarm_list",
+					Description: "List swarm runs with member progress and status (optionally filtered to active runs or the current chat session).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"active_only":         map[string]any{"type": "boolean"},
+							"origin_session_only": map[string]any{"type": "boolean"},
+							"limit":               map[string]any{"type": "integer", "minimum": 0, "maximum": MaxSwarmBoardLimit},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmList(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_swarm_control",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_swarm_control",
+					Description: "Control a running swarm: steer members, add a new member, cancel a specific member, or cancel the entire swarm run.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id":    map[string]any{"type": "string", "description": "Swarm run ID."},
+							"action":    map[string]any{"type": "string", "enum": []string{"steer", "add_member", "cancel_member", "cancel"}, "description": "Control action to apply."},
+							"member_id": map[string]any{"type": "string", "description": "Target member ID (required for cancel_member; optional for steer)."},
+							"text":      map[string]any{"type": "string", "description": "Guidance text (required when action='steer')."},
+							"member":    swarmLensInputSchema("Member specification (required when action='add_member')."),
+						},
+						"required": []string{"run_id", "action"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmControl(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_swarm_post",
+			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				return ToolDefinition{
+					Name:        "ace_swarm_post",
+					Description: "Post a structured finding, note, question, answer, claim, or adjudication to the current swarm run board (swarm workers only).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"entry_kind":          map[string]any{"type": "string", "enum": []string{"finding", "note", "question", "answer", "claim", "adjudication"}},
+							"severity":            map[string]any{"type": "string", "enum": []string{"", "P0", "P1", "P2", "info"}},
+							"category":            map[string]any{"type": "string"},
+							"file_path":           map[string]any{"type": "string"},
+							"line_start":          map[string]any{"type": "integer", "minimum": 0},
+							"line_end":            map[string]any{"type": "integer", "minimum": 0},
+							"symbol":              map[string]any{"type": "string"},
+							"title":               map[string]any{"type": "string"},
+							"detail":              map[string]any{"type": "string"},
+							"evidence_snippet":    map[string]any{"type": "string"},
+							"suggested_fix":       map[string]any{"type": "string"},
+							"confidence":          map[string]any{"type": "string", "enum": []string{"", "high", "medium", "low"}},
+							"payload_blob_sha256": map[string]any{"type": "string"},
+						},
+						"required": []string{"entry_kind"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmPost(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_swarm_board",
+			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				return ToolDefinition{
+					Name:        "ace_swarm_board",
+					Description: "Read board entries posted by swarm members after since_seq (swarm workers in shared_board mode only).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"since_seq": map[string]any{"type": "integer", "minimum": 0, "description": "Return entries with seq > since_seq (default 0)."},
+							"limit":     map[string]any{"type": "integer", "minimum": 1, "maximum": MaxSwarmBoardLimit, "description": "Maximum entries to return (default 50, clamped 1..200)."},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSwarmBoard(ctx, state, rawArgs)
+			},
+		},
+	}
+}
+
+func (s *Server) registerSwarmTools() error {
+	for _, spec := range swarmToolSpecs() {
+		if _, exists := s.registry.Lookup(spec.Name); exists {
+			continue
+		}
+		if err := s.registry.Register(spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeAndValidateSwarmLens(toolName, fieldName string, spec SwarmLensSpec) (SwarmLensSpec, string) {
+	spec.ID = strings.TrimSpace(spec.ID)
+	spec.Title = strings.TrimSpace(spec.Title)
+	spec.Role = strings.TrimSpace(spec.Role)
+	spec.Engine = strings.TrimSpace(spec.Engine)
+	spec.Model = strings.TrimSpace(spec.Model)
+	spec.Effort = strings.TrimSpace(spec.Effort)
+	spec.BehaviorProfile = strings.TrimSpace(spec.BehaviorProfile)
+	spec.PromptFocus = strings.TrimSpace(spec.PromptFocus)
+	if spec.Effort != "" && !config.IsValidEffortLevel(spec.Effort) {
+		return SwarmLensSpec{}, fmt.Sprintf("%s: %s invalid effort %q (must be low, medium, high, xhigh, or max)", toolName, fieldName, spec.Effort)
+	}
+	if spec.MaxToolSteps < 0 {
+		return SwarmLensSpec{}, fmt.Sprintf("%s: %s max_tool_steps must be >= 0", toolName, fieldName)
+	}
+	return spec, ""
+}
+
+func isReviewSwarmStart(preset, kind, diffRef, isolationMode string, anchorAdjudicates *bool) bool {
+	if strings.EqualFold(preset, "review") || strings.EqualFold(preset, "final_review") {
+		return true
+	}
+	if kind == "review" {
+		return true
+	}
+	if strings.TrimSpace(diffRef) != "" {
+		return true
+	}
+	if anchorAdjudicates != nil && *anchorAdjudicates {
+		return true
+	}
+	if isolationMode == "blind" {
+		return true
+	}
+	return false
+}
+
+func marshalSwarmRunInfo(toolName string, info SwarmRunInfo) (string, bool) {
+	if info.Members == nil {
+		info.Members = []SwarmMemberInfo{}
+	}
+	out, err := json.Marshal(info)
+	if err != nil {
+		return fmt.Sprintf("%s: marshal result: %v", toolName, err), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_start: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_start: missing session state", true
+	}
+	state.mu.Lock()
+	pctx := state.Policy
+	isFlowWorker := state.IsFlowWorker
+	isSwarmWorker := state.IsSwarmWorker
+	state.mu.Unlock()
+
+	if isFlowWorker || isSwarmWorker {
+		return "ace_swarm_start: refused inside a flow or swarm worker session", true
+	}
+
+	var args struct {
+		Preset            string          `json:"preset"`
+		Kind              string          `json:"kind"`
+		Title             string          `json:"title"`
+		Goal              string          `json:"goal"`
+		PrimaryProjectID  string          `json:"primary_project_id"`
+		WorktreePath      string          `json:"worktree_path"`
+		DiffRef           string          `json:"diff_ref"`
+		IsolationMode     string          `json:"isolation_mode"`
+		WorkerCount       *int            `json:"worker_count"`
+		IncludeAnchor     *bool           `json:"include_anchor"`
+		AnchorAdjudicates *bool           `json:"anchor_adjudicates"`
+		Lenses            []SwarmLensSpec `json:"lenses"`
+		Anchor            *SwarmLensSpec  `json:"anchor"`
+		TimeoutSec        int             `json:"timeout_sec"`
+		MaxCostUSD        float64         `json:"max_cost_usd"`
+		Quorum            int             `json:"quorum"`
+		Wait              *bool           `json:"wait"`
+		WaitTimeoutSec    *int            `json:"wait_timeout_sec"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_start: " + err.Error(), true
+	}
+	goal := strings.TrimSpace(args.Goal)
+	if goal == "" {
+		return "ace_swarm_start: goal is required", true
+	}
+	preset := strings.TrimSpace(args.Preset)
+	kind := strings.TrimSpace(args.Kind)
+	if kind != "" {
+		switch kind {
+		case "explore", "plan", "review", "custom":
+		default:
+			return fmt.Sprintf("ace_swarm_start: invalid kind %q (must be explore, plan, review, or custom)", kind), true
+		}
+	}
+	isolationMode := strings.TrimSpace(args.IsolationMode)
+	if isolationMode != "" {
+		switch isolationMode {
+		case "blind", "shared_board":
+		default:
+			return fmt.Sprintf("ace_swarm_start: invalid isolation_mode %q (must be blind or shared_board)", isolationMode), true
+		}
+	}
+	diffRef := strings.TrimSpace(args.DiffRef)
+	title := strings.TrimSpace(args.Title)
+
+	if args.WorkerCount != nil && *args.WorkerCount < 1 {
+		return "ace_swarm_start: worker_count must be >= 1", true
+	}
+	if args.TimeoutSec < 0 {
+		return "ace_swarm_start: timeout_sec must be >= 0", true
+	}
+	if math.IsNaN(args.MaxCostUSD) || math.IsInf(args.MaxCostUSD, 0) || args.MaxCostUSD < 0 {
+		return "ace_swarm_start: max_cost_usd must be finite and >= 0", true
+	}
+	if args.Quorum < 0 {
+		return "ace_swarm_start: quorum must be >= 0", true
+	}
+
+	wait := true
+	if args.Wait != nil {
+		wait = *args.Wait
+	}
+	waitTimeoutSec := DefaultSwarmWaitTimeoutSec
+	if args.WaitTimeoutSec != nil {
+		if *args.WaitTimeoutSec < 1 || *args.WaitTimeoutSec > MaxSwarmWaitTimeoutSec {
+			return fmt.Sprintf("ace_swarm_start: wait_timeout_sec must be in 1..%d", MaxSwarmWaitTimeoutSec), true
+		}
+		waitTimeoutSec = *args.WaitTimeoutSec
+	}
+
+	seenIDs := make(map[string]bool)
+	var lenses []SwarmLensSpec
+	if len(args.Lenses) > 0 {
+		lenses = make([]SwarmLensSpec, len(args.Lenses))
+		for i, rawLens := range args.Lenses {
+			norm, errMsg := normalizeAndValidateSwarmLens("ace_swarm_start", fmt.Sprintf("lenses[%d]", i), rawLens)
+			if errMsg != "" {
+				return errMsg, true
+			}
+			if norm.ID != "" {
+				if seenIDs[norm.ID] {
+					return fmt.Sprintf("ace_swarm_start: duplicate lens id %q", norm.ID), true
+				}
+				seenIDs[norm.ID] = true
+			}
+			lenses[i] = norm
+		}
+	}
+	var anchor *SwarmLensSpec
+	if args.Anchor != nil {
+		norm, errMsg := normalizeAndValidateSwarmLens("ace_swarm_start", "anchor", *args.Anchor)
+		if errMsg != "" {
+			return errMsg, true
+		}
+		if norm.ID != "" && seenIDs[norm.ID] {
+			return fmt.Sprintf("ace_swarm_start: anchor id %q duplicates a lens id", norm.ID), true
+		}
+		anchor = &norm
+	}
+
+	if isReviewSwarmStart(preset, kind, diffRef, isolationMode, args.AnchorAdjudicates) {
+		if args.WorkerCount != nil && *args.WorkerCount > MaxSwarmReviewWorkers {
+			return fmt.Sprintf("ace_swarm_start: review swarm worker_count %d exceeds maximum %d", *args.WorkerCount, MaxSwarmReviewWorkers), true
+		}
+		if len(lenses) > MaxSwarmReviewWorkers {
+			return fmt.Sprintf("ace_swarm_start: review swarm lenses count %d exceeds maximum %d", len(lenses), MaxSwarmReviewWorkers), true
+		}
+	}
+
+	explicitPID := strings.TrimSpace(args.PrimaryProjectID)
+	var primaryPtr *string
+	if explicitPID != "" {
+		primaryPtr = &explicitPID
+	} else if pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) != "" {
+		pid := strings.TrimSpace(*pctx.PrimaryProjectID)
+		primaryPtr = &pid
+	}
+
+	worktreePath := strings.TrimSpace(args.WorktreePath)
+	if worktreePath == "" && (explicitPID == "" || (pctx.PrimaryProjectID != nil && explicitPID == strings.TrimSpace(*pctx.PrimaryProjectID))) {
+		worktreePath = strings.TrimSpace(pctx.WorktreePath)
+	}
+
+	var workerCount *int
+	if args.WorkerCount != nil {
+		wc := *args.WorkerCount
+		workerCount = &wc
+	}
+	var includeAnchor *bool
+	if args.IncludeAnchor != nil {
+		ia := *args.IncludeAnchor
+		includeAnchor = &ia
+	}
+	var anchorAdjudicates *bool
+	if args.AnchorAdjudicates != nil {
+		aa := *args.AnchorAdjudicates
+		anchorAdjudicates = &aa
+	}
+
+	info, err := sc.StartRun(ctx, SwarmStartRequest{
+		OriginSessionID:   pctx.SessionID,
+		PrimaryProjectID:  primaryPtr,
+		WorktreePath:      worktreePath,
+		Preset:            preset,
+		Kind:              kind,
+		Title:             title,
+		Goal:              goal,
+		DiffRef:           diffRef,
+		IsolationMode:     isolationMode,
+		WorkerCount:       workerCount,
+		IncludeAnchor:     includeAnchor,
+		AnchorAdjudicates: anchorAdjudicates,
+		Lenses:            lenses,
+		Anchor:            anchor,
+		TimeoutSec:        args.TimeoutSec,
+		MaxCostUSD:        args.MaxCostUSD,
+		Quorum:            args.Quorum,
+		Wait:              wait,
+		WaitTimeoutSec:    waitTimeoutSec,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_start: %v", err), true
+	}
+	return marshalSwarmRunInfo("ace_swarm_start", info)
+}
+
+func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_wait: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_wait: missing session state", true
+	}
+	state.mu.Lock()
+	isFlowWorker := state.IsFlowWorker
+	isSwarmWorker := state.IsSwarmWorker
+	state.mu.Unlock()
+	if isFlowWorker || isSwarmWorker {
+		return "ace_swarm_wait: refused inside a flow or swarm worker session", true
+	}
+
+	var args struct {
+		RunID      string `json:"run_id"`
+		TimeoutSec *int   `json:"timeout_sec"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_wait: " + err.Error(), true
+	}
+	runID := strings.TrimSpace(args.RunID)
+	if runID == "" {
+		return "ace_swarm_wait: run_id is required", true
+	}
+	timeoutSec := defaultSwarmWaitCallTimeoutSec
+	if args.TimeoutSec != nil {
+		if *args.TimeoutSec < 1 || *args.TimeoutSec > MaxSwarmWaitTimeoutSec {
+			return fmt.Sprintf("ace_swarm_wait: timeout_sec must be in 1..%d", MaxSwarmWaitTimeoutSec), true
+		}
+		timeoutSec = *args.TimeoutSec
+	}
+	info, err := sc.WaitRun(ctx, runID, time.Duration(timeoutSec)*time.Second)
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_wait: %v", err), true
+	}
+	return marshalSwarmRunInfo("ace_swarm_wait", info)
+}
+
+func (s *Server) toolSwarmGet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_get: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_get: missing session state", true
+	}
+	state.mu.Lock()
+	isFlowWorker := state.IsFlowWorker
+	isSwarmWorker := state.IsSwarmWorker
+	state.mu.Unlock()
+	if isFlowWorker || isSwarmWorker {
+		return "ace_swarm_get: refused inside a flow or swarm worker session", true
+	}
+
+	var args struct {
+		RunID          string `json:"run_id"`
+		IncludeEntries bool   `json:"include_entries"`
+		SinceSeq       int64  `json:"since_seq"`
+		Limit          int    `json:"limit"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_get: " + err.Error(), true
+	}
+	runID := strings.TrimSpace(args.RunID)
+	if runID == "" {
+		return "ace_swarm_get: run_id is required", true
+	}
+	if args.SinceSeq < 0 {
+		return "ace_swarm_get: since_seq must be >= 0", true
+	}
+	if args.Limit < 0 {
+		return "ace_swarm_get: limit must be >= 0", true
+	}
+	limit := args.Limit
+	if limit > MaxSwarmBoardLimit {
+		limit = MaxSwarmBoardLimit
+	}
+	info, err := sc.GetRun(ctx, runID, args.IncludeEntries, args.SinceSeq, limit)
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_get: %v", err), true
+	}
+	return marshalSwarmRunInfo("ace_swarm_get", info)
+}
+
+func (s *Server) toolSwarmList(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_list: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_list: missing session state", true
+	}
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	isFlowWorker := state.IsFlowWorker
+	isSwarmWorker := state.IsSwarmWorker
+	state.mu.Unlock()
+	if isFlowWorker || isSwarmWorker {
+		return "ace_swarm_list: refused inside a flow or swarm worker session", true
+	}
+
+	var args struct {
+		ActiveOnly        bool `json:"active_only"`
+		OriginSessionOnly bool `json:"origin_session_only"`
+		Limit             int  `json:"limit"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_list: " + err.Error(), true
+	}
+	if args.Limit < 0 {
+		return "ace_swarm_list: limit must be >= 0", true
+	}
+	limit := args.Limit
+	if limit > MaxSwarmBoardLimit {
+		limit = MaxSwarmBoardLimit
+	}
+	originSID := ""
+	if args.OriginSessionOnly {
+		originSID = sessionID
+	}
+	runs, err := sc.ListRuns(ctx, args.ActiveOnly, originSID, limit)
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_list: %v", err), true
+	}
+	if runs == nil {
+		runs = []SwarmRunSummary{}
+	}
+	out, merr := json.Marshal(map[string]any{"swarms": runs})
+	if merr != nil {
+		return fmt.Sprintf("ace_swarm_list: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolSwarmControl(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_control: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_control: missing session state", true
+	}
+	state.mu.Lock()
+	isFlowWorker := state.IsFlowWorker
+	isSwarmWorker := state.IsSwarmWorker
+	state.mu.Unlock()
+	if isFlowWorker || isSwarmWorker {
+		return "ace_swarm_control: refused inside a flow or swarm worker session", true
+	}
+
+	var args struct {
+		RunID    string         `json:"run_id"`
+		Action   string         `json:"action"`
+		MemberID string         `json:"member_id"`
+		Text     string         `json:"text"`
+		Member   *SwarmLensSpec `json:"member"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_control: " + err.Error(), true
+	}
+	runID := strings.TrimSpace(args.RunID)
+	if runID == "" {
+		return "ace_swarm_control: run_id is required", true
+	}
+	action := strings.TrimSpace(args.Action)
+	memberID := strings.TrimSpace(args.MemberID)
+	text := strings.TrimSpace(args.Text)
+	var member *SwarmLensSpec
+	switch action {
+	case "steer":
+		if text == "" {
+			return "ace_swarm_control: text is required for steer", true
+		}
+	case "add_member":
+		if args.Member == nil {
+			return "ace_swarm_control: member is required for add_member", true
+		}
+		norm, errMsg := normalizeAndValidateSwarmLens("ace_swarm_control", "member", *args.Member)
+		if errMsg != "" {
+			return errMsg, true
+		}
+		member = &norm
+	case "cancel_member":
+		if memberID == "" {
+			return "ace_swarm_control: member_id is required for cancel_member", true
+		}
+	case "cancel":
+	default:
+		return fmt.Sprintf("ace_swarm_control: unsupported action %q (must be steer, add_member, cancel_member, or cancel)", action), true
+	}
+	info, err := sc.ControlRun(ctx, SwarmControlRequest{
+		RunID:    runID,
+		Action:   action,
+		MemberID: memberID,
+		Text:     text,
+		Member:   member,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_control: %v", err), true
+	}
+	return marshalSwarmRunInfo("ace_swarm_control", info)
+}
+
+func (s *Server) toolSwarmPost(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_post: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_post: missing session state", true
+	}
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	isSwarmWorker := state.IsSwarmWorker
+	state.mu.Unlock()
+	if !isSwarmWorker {
+		return "ace_swarm_post: only available to swarm worker sessions", true
+	}
+
+	var args struct {
+		EntryKind         string `json:"entry_kind"`
+		Severity          string `json:"severity"`
+		Category          string `json:"category"`
+		FilePath          string `json:"file_path"`
+		LineStart         int    `json:"line_start"`
+		LineEnd           int    `json:"line_end"`
+		Symbol            string `json:"symbol"`
+		Title             string `json:"title"`
+		Detail            string `json:"detail"`
+		EvidenceSnippet   string `json:"evidence_snippet"`
+		SuggestedFix      string `json:"suggested_fix"`
+		Confidence        string `json:"confidence"`
+		PayloadBlobSHA256 string `json:"payload_blob_sha256"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_post: " + err.Error(), true
+	}
+
+	entryKind := strings.TrimSpace(args.EntryKind)
+	switch entryKind {
+	case "finding", "note", "question", "answer", "claim", "adjudication":
+	default:
+		return fmt.Sprintf("ace_swarm_post: invalid entry_kind %q (must be finding, note, question, answer, claim, or adjudication)", entryKind), true
+	}
+	severity := strings.TrimSpace(args.Severity)
+	switch severity {
+	case "", "P0", "P1", "P2", "info":
+	default:
+		return fmt.Sprintf("ace_swarm_post: invalid severity %q (must be empty, P0, P1, P2, or info)", severity), true
+	}
+	confidence := strings.TrimSpace(args.Confidence)
+	switch confidence {
+	case "", "high", "medium", "low":
+	default:
+		return fmt.Sprintf("ace_swarm_post: invalid confidence %q (must be empty, high, medium, or low)", confidence), true
+	}
+	title := strings.TrimSpace(args.Title)
+	detail := strings.TrimSpace(args.Detail)
+	if title == "" && detail == "" {
+		return "ace_swarm_post: title or detail is required", true
+	}
+	if args.LineStart < 0 || args.LineEnd < 0 {
+		return "ace_swarm_post: line_start and line_end must be >= 0", true
+	}
+	if args.LineEnd > 0 && args.LineStart > args.LineEnd {
+		return "ace_swarm_post: line_end must be >= line_start", true
+	}
+
+	posted, err := sc.PostEntry(ctx, sessionID, SwarmEntryInput{
+		EntryKind:         entryKind,
+		Severity:          severity,
+		Category:          strings.TrimSpace(args.Category),
+		FilePath:          strings.TrimSpace(args.FilePath),
+		LineStart:         args.LineStart,
+		LineEnd:           args.LineEnd,
+		Symbol:            strings.TrimSpace(args.Symbol),
+		Title:             title,
+		Detail:            detail,
+		EvidenceSnippet:   args.EvidenceSnippet,
+		SuggestedFix:      args.SuggestedFix,
+		Confidence:        confidence,
+		PayloadBlobSHA256: strings.TrimSpace(args.PayloadBlobSHA256),
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_post: %v", err), true
+	}
+	out, merr := json.Marshal(posted)
+	if merr != nil {
+		return fmt.Sprintf("ace_swarm_post: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolSwarmBoard(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	sc := s.swarmController()
+	if sc == nil {
+		return "ace_swarm_board: swarm controller not configured", true
+	}
+	if state == nil {
+		return "ace_swarm_board: missing session state", true
+	}
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	isSwarmWorker := state.IsSwarmWorker
+	isolationMode := state.SwarmIsolationMode
+	state.mu.Unlock()
+	if !isSwarmWorker {
+		return "ace_swarm_board: only available to swarm worker sessions", true
+	}
+	if isolationMode != "shared_board" {
+		return "ace_swarm_board: disabled unless swarm isolation_mode is shared_board", true
+	}
+
+	var args struct {
+		SinceSeq int64 `json:"since_seq"`
+		Limit    *int  `json:"limit"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_swarm_board: " + err.Error(), true
+	}
+	if args.SinceSeq < 0 {
+		return "ace_swarm_board: since_seq must be >= 0", true
+	}
+	limit := DefaultSwarmBoardLimit
+	if args.Limit != nil {
+		limit = *args.Limit
+		if limit < 1 {
+			limit = 1
+		}
+		if limit > MaxSwarmBoardLimit {
+			limit = MaxSwarmBoardLimit
+		}
+	}
+
+	entries, nextSeq, err := sc.ReadBoard(ctx, sessionID, args.SinceSeq, limit)
+	if err != nil {
+		return fmt.Sprintf("ace_swarm_board: %v", err), true
+	}
+	if entries == nil {
+		entries = []SwarmBoardEntry{}
+	}
+	out, merr := json.Marshal(map[string]any{
+		"entries":  entries,
+		"next_seq": nextSeq,
+	})
+	if merr != nil {
+		return fmt.Sprintf("ace_swarm_board: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
