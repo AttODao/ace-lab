@@ -567,6 +567,10 @@ type openAIHTTPDriver struct {
 	sessions         map[string]*openAIHTTPSession
 }
 
+type pendingSteerDrainer interface {
+	DrainPendingSteers(providerSID string) []string
+}
+
 var (
 	_ EngineDriver        = (*openAIHTTPDriver)(nil)
 	_ inProcessHTTPDriver = (*openAIHTTPDriver)(nil)
@@ -575,6 +579,7 @@ var (
 	_ EffortUpdater       = (*openAIHTTPDriver)(nil)
 	_ EffortInspector     = (*openAIHTTPDriver)(nil)
 	_ activityNotifier    = (*openAIHTTPDriver)(nil)
+	_ pendingSteerDrainer = (*openAIHTTPDriver)(nil)
 )
 
 func (d *openAIHTTPDriver) PID() int              { return 0 }
@@ -822,6 +827,22 @@ func (d *openAIHTTPDriver) Steer(_ context.Context, providerSID, text string) (b
 	return true, nil
 }
 
+func (d *openAIHTTPDriver) DrainPendingSteers(providerSID string) []string {
+	if d == nil {
+		return nil
+	}
+	sid := strings.TrimSpace(providerSID)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sess := d.sessions[sid]
+	if sess == nil || len(sess.pendingSteers) == 0 {
+		return nil
+	}
+	drained := append([]string(nil), sess.pendingSteers...)
+	sess.pendingSteers = nil
+	return drained
+}
+
 func (d *openAIHTTPDriver) CancelSession(providerSID string) error {
 	if d == nil {
 		return nil
@@ -910,7 +931,7 @@ func buildOpenAIUserMessage(blocks []PromptContentBlock) openAIMessage {
 	return openAIMessage{Role: "user", ContentParts: parts, HasContent: true}
 }
 
-func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, blocks []PromptContentBlock) (retRes SessionPromptResult, retErr error) {
 	if d == nil {
 		return SessionPromptResult{}, ErrWorkerClosed
 	}
@@ -957,7 +978,6 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		d.mu.Lock()
 		sess.activeTurn = false
 		sess.activeCancel = nil
-		sess.pendingSteers = nil
 		d.activeActivityCh = nil
 		d.lastUsed = d.clock.Now()
 		d.mu.Unlock()
@@ -985,13 +1005,12 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 	}
 
 	preTurnMsgLen := len(sess.messages)
-	sess.messages = append(sess.messages, buildOpenAIUserMessage(blocks))
-	producedAssistant := false
-	rollbackIfUnproduced := func() {
-		if !producedAssistant && len(sess.messages) > preTurnMsgLen {
+	defer func() {
+		if retErr != nil && len(sess.messages) > preTurnMsgLen {
 			sess.messages = sess.messages[:preTurnMsgLen]
 		}
-	}
+	}()
+	sess.messages = append(sess.messages, buildOpenAIUserMessage(blocks))
 
 	strictReadOnly := d.manager.sessionLiveStrictReadOnly(d.cfg)
 	maxTokens := d.cfg.EngineSpec.DefaultMaxTokens
@@ -1070,7 +1089,6 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 			asst.ReasoningContent = &r
 		}
 		sess.messages = append(sess.messages, asst)
-		producedAssistant = true
 	}
 
 	runFinalSynthesis := func(forcedStopReason string) (SessionPromptResult, error) {
@@ -1087,28 +1105,30 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 			}, nil
 		}
 		effort := d.CurrentEffort(sid)
-		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, true, httpCallIdx, &turnUsage, &turnCostUSD)
+		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, true, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD)
 		httpCallIdx++
 		if serr != nil {
 			return SessionPromptResult{}, serr
 		}
 		appendAssistantStep(stepRes)
+		finalReason := forcedStopReason
+		if stepRes.BudgetAbort {
+			finalReason = "max_cost_usd"
+		}
 		return SessionPromptResult{
 			Text:       turnTextBuf.String(),
 			ToolCalls:  totalToolCalls,
-			StopReason: forcedStopReason,
+			StopReason: finalReason,
 			Usage:      &turnUsage,
 		}, nil
 	}
 
 	for {
 		if err := turnCtx.Err(); err != nil {
-			rollbackIfUnproduced()
 			return SessionPromptResult{}, err
 		}
 		stopReason, berr := checkPreCallBudget(httpCallIdx == 0)
 		if berr != nil {
-			rollbackIfUnproduced()
 			return SessionPromptResult{}, berr
 		}
 		if stopReason != "" {
@@ -1121,13 +1141,23 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		}
 
 		effort := d.CurrentEffort(sid)
-		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, false, httpCallIdx, &turnUsage, &turnCostUSD)
+		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, false, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD)
 		httpCallIdx++
 		if serr != nil {
-			rollbackIfUnproduced()
 			return SessionPromptResult{}, serr
 		}
 		appendAssistantStep(stepRes)
+		if stepRes.BudgetAbort {
+			d.mu.Lock()
+			sess.activeTurn = false
+			d.mu.Unlock()
+			return SessionPromptResult{
+				Text:       turnTextBuf.String(),
+				ToolCalls:  totalToolCalls,
+				StopReason: "max_cost_usd",
+				Usage:      &turnUsage,
+			}, nil
+		}
 
 		if len(stepRes.ToolCalls) == 0 {
 			var steers []string
@@ -1139,10 +1169,6 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 			}
 			d.mu.Unlock()
 			if len(steers) > 0 {
-				if d.manager != nil {
-					d.manager.RecordMidTurnSteer(d.cfg.SessionID, steers...)
-					d.manager.RecordSteerDrained(d.cfg.SessionID, steers...)
-				}
 				sess.messages = append(sess.messages, openAIMessage{
 					Role:        "user",
 					ContentText: "[User mid-turn steer]: " + strings.Join(steers, "\n"),
@@ -1165,6 +1191,21 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 					continue
 				}
 			}
+			d.mu.Lock()
+			if steerFollowups < openAIMaxSteerFollowups && len(sess.pendingSteers) > 0 {
+				steers = append([]string(nil), sess.pendingSteers...)
+				sess.pendingSteers = nil
+				steerFollowups++
+				d.mu.Unlock()
+				sess.messages = append(sess.messages, openAIMessage{
+					Role:        "user",
+					ContentText: "[User mid-turn steer]: " + strings.Join(steers, "\n"),
+					HasContent:  true,
+				})
+				continue
+			}
+			sess.activeTurn = false
+			d.mu.Unlock()
 			return SessionPromptResult{
 				Text:       turnTextBuf.String(),
 				ToolCalls:  totalToolCalls,
@@ -1246,6 +1287,7 @@ type openAIStepResult struct {
 	Reasoning    string
 	ToolCalls    []openAIToolCall
 	FinishReason string
+	BudgetAbort  bool
 }
 
 type openAIRetryableHTTPError struct {
@@ -1261,6 +1303,24 @@ func (e *openAIRetryableHTTPError) Error() string {
 		return fmt.Sprintf("acp: openai_http HTTP %d: %s", e.statusCode, e.excerpt)
 	}
 	return fmt.Sprintf("acp: openai_http HTTP %d", e.statusCode)
+}
+
+type openAIRetryableStreamError struct {
+	err error
+}
+
+func (e *openAIRetryableStreamError) Error() string { return e.err.Error() }
+func (e *openAIRetryableStreamError) Unwrap() error { return e.err }
+
+func scrubOpenAIErrorText(s, apiKey string) string {
+	if s == "" {
+		return ""
+	}
+	out := s
+	if len(apiKey) >= 4 {
+		out = strings.ReplaceAll(out, apiKey, "[REDACTED]")
+	}
+	return procutil.ScrubSecrets(out)
 }
 
 func (d *openAIHTTPDriver) buildChatRequestBody(sess *openAIHTTPSession, maxTokens int, effort string, omitTools bool) ([]byte, error) {
@@ -1331,6 +1391,7 @@ func (d *openAIHTTPDriver) doStreamingStep(
 	effort string,
 	omitTools bool,
 	stepIdx int,
+	effectiveMaxCostUSD float64,
 	turnUsage *SessionPromptUsage,
 	turnCostUSD *float64,
 ) (openAIStepResult, error) {
@@ -1351,28 +1412,39 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		if kerr != nil {
 			return openAIStepResult{}, kerr
 		}
-		releaseConc, aerr := d.limiter.acquireConcurrency(ctx)
-		if aerr != nil {
-			return openAIStepResult{}, aerr
-		}
-		if rerr := d.limiter.waitRPM(ctx); rerr != nil {
-			releaseConc()
-			return openAIStepResult{}, rerr
-		}
 
-		res, herr := d.executeSingleHTTPAttempt(ctx, url, bodyBytes, apiKey, sess.providerSID, callbacks, stepIdx, turnUsage, turnCostUSD)
-		releaseConc()
+		res, herr := func() (openAIStepResult, error) {
+			releaseConc, aerr := d.limiter.acquireConcurrency(ctx)
+			if aerr != nil {
+				return openAIStepResult{}, aerr
+			}
+			var releaseOnce sync.Once
+			safeRelease := func() {
+				releaseOnce.Do(releaseConc)
+			}
+			defer safeRelease()
+
+			if rerr := d.limiter.waitRPM(ctx); rerr != nil {
+				return openAIStepResult{}, rerr
+			}
+			stepRes, stepErr := d.executeSingleHTTPAttempt(ctx, url, bodyBytes, apiKey, sess.providerSID, callbacks, stepIdx, effectiveMaxCostUSD, turnUsage, turnCostUSD)
+			safeRelease()
+			return stepRes, stepErr
+		}()
 		if herr == nil {
 			return res, nil
 		}
 
 		var retryErr *openAIRetryableHTTPError
-		if !errors.As(herr, &retryErr) {
+		var retryStreamErr *openAIRetryableStreamError
+		isRetryHTTP := errors.As(herr, &retryErr)
+		isRetryStream := !isRetryHTTP && errors.As(herr, &retryStreamErr)
+		if !isRetryHTTP && !isRetryStream {
 			return openAIStepResult{}, herr
 		}
 		if attempt < openAIMaxRetries {
 			delay := time.Second << uint(attempt+1)
-			if retryErr.hasRetryAfter {
+			if isRetryHTTP && retryErr.hasRetryAfter {
 				delay = retryErr.retryAfter
 			}
 			timerCh := d.clock.After(delay)
@@ -1382,6 +1454,9 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			case <-timerCh:
 				continue
 			}
+		}
+		if isRetryStream {
+			return openAIStepResult{}, herr
 		}
 		if retryErr.statusCode == http.StatusTooManyRequests && d.manager != nil && d.manager.quota != nil {
 			bucket, _, _, _ := d.resolveQuotaBucketAndPricing()
@@ -1423,6 +1498,7 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 	apiKey, providerSID string,
 	callbacks WorkerCallbacks,
 	stepIdx int,
+	effectiveMaxCostUSD float64,
 	turnUsage *SessionPromptUsage,
 	turnCostUSD *float64,
 ) (openAIStepResult, error) {
@@ -1491,7 +1567,7 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return openAIStepResult{}, fmt.Errorf("acp: build openai_http request: %w", err)
+		return openAIStepResult{}, fmt.Errorf("acp: build openai_http request: %s", scrubOpenAIErrorText(err.Error(), apiKey))
 	}
 	if err := d.applyOpenAIHeaders(req, apiKey, providerSID); err != nil {
 		return openAIStepResult{}, err
@@ -1502,7 +1578,19 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		if timedOut.Load() {
 			return openAIStepResult{}, fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout)
 		}
-		return openAIStepResult{}, fmt.Errorf("acp: openai_http request failed: %w", err)
+		if cerr := ctx.Err(); cerr != nil {
+			return openAIStepResult{}, cerr
+		}
+		if cerr := attemptCtx.Err(); cerr != nil {
+			return openAIStepResult{}, cerr
+		}
+		scrubbed := scrubOpenAIErrorText(err.Error(), apiKey)
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return openAIStepResult{}, &openAIRetryableStreamError{
+				err: fmt.Errorf("acp: openai_http request failed: %s: %w", scrubbed, io.ErrUnexpectedEOF),
+			}
+		}
+		return openAIStepResult{}, fmt.Errorf("acp: openai_http request failed: %s", scrubbed)
 	}
 	pokeActivity()
 
@@ -1511,7 +1599,8 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		closeErr := resp.Body.Close()
 		retryDur, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), d.clock.Now())
-		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(strings.TrimSpace(string(rawErr)), 512))
+		scrubbedBody := scrubOpenAIErrorText(strings.TrimSpace(string(rawErr)), apiKey)
+		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(scrubbedBody, 512))
 		return openAIStepResult{}, &openAIRetryableHTTPError{
 			statusCode:    resp.StatusCode,
 			retryAfter:    retryDur,
@@ -1525,7 +1614,8 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		rawErr, readErr := io.ReadAll(io.LimitReader(resp.Body, openAIErrorBodyMaxBytes))
 		_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		closeErr := resp.Body.Close()
-		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(strings.TrimSpace(string(rawErr)), 512))
+		scrubbedBody := scrubOpenAIErrorText(strings.TrimSpace(string(rawErr)), apiKey)
+		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(scrubbedBody, 512))
 		var baseErr error
 		if excerpt != "" {
 			baseErr = fmt.Errorf("acp: openai_http HTTP %d: %s", resp.StatusCode, excerpt)
@@ -1535,14 +1625,20 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		return openAIStepResult{}, errors.Join(baseErr, readErr, drainErr, closeErr)
 	}
 
-	stepRes, serr := d.readSSEStream(attemptCtx, resp.Body, providerSID, callbacks, stepIdx, pokeActivity, &timedOut, actTimeout, turnUsage, turnCostUSD)
+	stepRes, serr := d.readSSEStream(attemptCtx, attemptCancel, resp.Body, apiKey, providerSID, callbacks, stepIdx, int64(len(bodyBytes)), effectiveMaxCostUSD, pokeActivity, &timedOut, actTimeout, turnUsage, turnCostUSD)
 	var drainErr error
-	if serr == nil {
+	if serr == nil && !stepRes.BudgetAbort {
 		_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	}
 	closeErr := resp.Body.Close()
 	if serr != nil {
 		return openAIStepResult{}, errors.Join(serr, closeErr)
+	}
+	if stepRes.BudgetAbort {
+		if closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+			return openAIStepResult{}, fmt.Errorf("acp: close openai_http response body: %w", closeErr)
+		}
+		return stepRes, nil
 	}
 	if err := errors.Join(drainErr, closeErr); err != nil {
 		return openAIStepResult{}, fmt.Errorf("acp: close openai_http response body: %w", err)
@@ -1576,10 +1672,14 @@ type openAIToolCallAcc struct {
 
 func (d *openAIHTTPDriver) readSSEStream(
 	attemptCtx context.Context,
+	attemptCancel context.CancelFunc,
 	body io.Reader,
+	apiKey string,
 	providerSID string,
 	callbacks WorkerCallbacks,
 	stepIdx int,
+	promptBytes int64,
+	effectiveMaxCostUSD float64,
 	pokeActivity func(),
 	timedOut *atomic.Bool,
 	actTimeout time.Duration,
@@ -1592,6 +1692,12 @@ func (d *openAIHTTPDriver) readSSEStream(
 	}
 	br := bufio.NewReaderSize(lr, 32*1024)
 
+	bucket, inPerM, cachedPerM, outPerM := d.resolveQuotaBucketAndPricing()
+	estPromptTokens := promptBytes / 4
+	if promptBytes > 0 && estPromptTokens < 1 {
+		estPromptTokens = 1
+	}
+
 	var contentBuf strings.Builder
 	var reasoningBuf strings.Builder
 	toolMap := make(map[int]*openAIToolCallAcc)
@@ -1599,26 +1705,41 @@ func (d *openAIHTTPDriver) readSSEStream(
 	var lastUsage *openAIUsageWire
 	sawUsage := false
 	sawDone := false
+	emittedDelta := false
 	var outputBytes int64
 	var rawSSEDataBytes int64
+	recordedUsage := false
 
-	recordAbortEstimate := func() {
-		if sawUsage || (outputBytes == 0 && rawSSEDataBytes == 0) {
-			return
-		}
+	estimateOutputTokens := func() int64 {
 		estBytes := outputBytes
 		if estBytes == 0 {
 			estBytes = rawSSEDataBytes
+		}
+		if estBytes == 0 {
+			return 0
 		}
 		estOut := estBytes / 4
 		if estOut < 1 {
 			estOut = 1
 		}
-		bucket, inPerM, cachedPerM, outPerM := d.resolveQuotaBucketAndPricing()
-		detailed, costUSD := quota.EstimateCostUSD(0, 0, estOut, estOut, inPerM, cachedPerM, outPerM)
-		d.recordQuotaUsage(attemptCtx, bucket, detailed, estOut, costUSD)
+		return estOut
+	}
+
+	recordAbortEstimate := func() {
+		if recordedUsage || sawUsage {
+			return
+		}
+		estOut := estimateOutputTokens()
+		if estPromptTokens == 0 && estOut == 0 {
+			return
+		}
+		recordedUsage = true
+		totalEst := estPromptTokens + estOut
+		detailed, costUSD := quota.EstimateCostUSD(estPromptTokens, 0, estOut, totalEst, inPerM, cachedPerM, outPerM)
+		d.recordQuotaUsage(attemptCtx, bucket, detailed, totalEst, costUSD)
+		turnUsage.InputTokens += estPromptTokens
 		turnUsage.OutputTokens += estOut
-		turnUsage.TotalTokens += estOut
+		turnUsage.TotalTokens += totalEst
 		*turnCostUSD += costUSD
 	}
 
@@ -1652,10 +1773,11 @@ func (d *openAIHTTPDriver) readSSEStream(
 					}
 					if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" {
 						recordAbortEstimate()
-						return openAIStepResult{}, fmt.Errorf("acp: openai_http stream error: %s", strings.TrimSpace(chunk.Error.Message))
+						return openAIStepResult{}, fmt.Errorf("acp: openai_http stream error: %s", scrubOpenAIErrorText(strings.TrimSpace(chunk.Error.Message), apiKey))
 					}
 					for _, ch := range chunk.Choices {
 						if ch.Delta.ReasoningContent != "" {
+							emittedDelta = true
 							reasoningBuf.WriteString(ch.Delta.ReasoningContent)
 							outputBytes += int64(len(ch.Delta.ReasoningContent))
 							if callbacks.OnUpdate != nil {
@@ -1667,6 +1789,7 @@ func (d *openAIHTTPDriver) readSSEStream(
 							}
 						}
 						if ch.Delta.Content != "" {
+							emittedDelta = true
 							contentBuf.WriteString(ch.Delta.Content)
 							outputBytes += int64(len(ch.Delta.Content))
 							if callbacks.OnUpdate != nil {
@@ -1707,6 +1830,42 @@ func (d *openAIHTTPDriver) readSSEStream(
 						lastUsage = &u
 						sawUsage = true
 					}
+					if effectiveMaxCostUSD > 0 {
+						var estRunningUSD float64
+						if sawUsage && lastUsage != nil {
+							var cached int64
+							if lastUsage.PromptTokensDetails != nil && lastUsage.PromptTokensDetails.CachedTokens > 0 {
+								cached = lastUsage.PromptTokensDetails.CachedTokens
+							} else if lastUsage.PromptCacheHitToks > 0 {
+								cached = lastUsage.PromptCacheHitToks
+							}
+							tot := lastUsage.TotalTokens
+							if tot <= 0 && (lastUsage.PromptTokens > 0 || lastUsage.CompletionTokens > 0) {
+								tot = lastUsage.PromptTokens + lastUsage.CompletionTokens
+							}
+							_, estRunningUSD = quota.EstimateCostUSD(lastUsage.PromptTokens, cached, lastUsage.CompletionTokens, tot, inPerM, cachedPerM, outPerM)
+						} else {
+							estOut := estimateOutputTokens()
+							_, estRunningUSD = quota.EstimateCostUSD(estPromptTokens, 0, estOut, estPromptTokens+estOut, inPerM, cachedPerM, outPerM)
+						}
+						if *turnCostUSD+estRunningUSD >= effectiveMaxCostUSD {
+							if attemptCancel != nil {
+								attemptCancel()
+							}
+							if sawUsage && lastUsage != nil {
+								recordedUsage = true
+								d.applyOpenAIUsage(attemptCtx, lastUsage, turnUsage, turnCostUSD)
+							} else {
+								recordAbortEstimate()
+							}
+							return openAIStepResult{
+								Content:      contentBuf.String(),
+								Reasoning:    reasoningBuf.String(),
+								FinishReason: "max_cost_usd",
+								BudgetAbort:  true,
+							}, nil
+						}
+					}
 				}
 			}
 		}
@@ -1722,7 +1881,15 @@ func (d *openAIHTTPDriver) readSSEStream(
 			if cerr := attemptCtx.Err(); cerr != nil {
 				return openAIStepResult{}, cerr
 			}
-			return openAIStepResult{}, fmt.Errorf("acp: read openai_http SSE stream: %w", rerr)
+			if errors.Is(rerr, io.ErrUnexpectedEOF) && !emittedDelta {
+				return openAIStepResult{}, &openAIRetryableStreamError{
+					err: fmt.Errorf("acp: read openai_http SSE stream: %w", rerr),
+				}
+			}
+			if errors.Is(rerr, io.ErrUnexpectedEOF) {
+				return openAIStepResult{}, fmt.Errorf("acp: read openai_http SSE stream: %w", rerr)
+			}
+			return openAIStepResult{}, fmt.Errorf("acp: read openai_http SSE stream: %s", scrubOpenAIErrorText(rerr.Error(), apiKey))
 		}
 	}
 
@@ -1735,10 +1902,19 @@ func (d *openAIHTTPDriver) readSSEStream(
 			recordAbortEstimate()
 			return openAIStepResult{}, cerr
 		}
+		if finishReason == "" {
+			recordAbortEstimate()
+			return openAIStepResult{}, &openAIRetryableStreamError{
+				err: fmt.Errorf("acp: openai_http SSE stream ended before [DONE]: %w", io.ErrUnexpectedEOF),
+			}
+		}
 	}
 
 	if sawUsage && lastUsage != nil {
+		recordedUsage = true
 		d.applyOpenAIUsage(attemptCtx, lastUsage, turnUsage, turnCostUSD)
+	} else {
+		recordAbortEstimate()
 	}
 
 	var toolCalls []openAIToolCall
@@ -1759,15 +1935,27 @@ func (d *openAIHTTPDriver) readSSEStream(
 			if typ == "" {
 				typ = "function"
 			}
+			name := strings.TrimSpace(acc.name)
 			args := strings.TrimSpace(acc.args.String())
 			if args == "" {
 				args = "{}"
+			}
+			if !json.Valid([]byte(args)) {
+				if finishReason == "length" {
+					return openAIStepResult{}, fmt.Errorf("acp: openai_http tool_call %q arguments truncated at max_tokens (finish_reason=length)", name)
+				}
+				if !sawDone {
+					return openAIStepResult{}, &openAIRetryableStreamError{
+						err: fmt.Errorf("acp: openai_http tool_call %q arguments truncated before [DONE]: %w", name, io.ErrUnexpectedEOF),
+					}
+				}
+				return openAIStepResult{}, fmt.Errorf("acp: openai_http tool_call %q has invalid JSON arguments", name)
 			}
 			toolCalls = append(toolCalls, openAIToolCall{
 				ID:   id,
 				Type: typ,
 				Function: openAIFunctionCall{
-					Name:      strings.TrimSpace(acc.name),
+					Name:      name,
 					Arguments: args,
 				},
 			})
@@ -1833,6 +2021,15 @@ func (d *openAIHTTPDriver) applyOpenAIUsage(ctx context.Context, u *openAIUsageW
 	}
 	bucket, inPerM, cachedPerM, outPerM := d.resolveQuotaBucketAndPricing()
 	detailed, costUSD := quota.EstimateCostUSD(u.PromptTokens, cachedTokens, u.CompletionTokens, totalTokens, inPerM, cachedPerM, outPerM)
+	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens > 0 && detailed.ReasoningTokens == 0 {
+		rt := u.CompletionTokensDetails.ReasoningTokens
+		detailed.ReasoningTokens = rt
+		if u.CompletionTokens > rt {
+			detailed.OutputTokens = u.CompletionTokens - rt
+		} else {
+			detailed.OutputTokens = 0
+		}
+	}
 	d.recordQuotaUsage(ctx, bucket, detailed, totalTokens, costUSD)
 
 	turnUsage.InputTokens += u.PromptTokens
@@ -1841,8 +2038,6 @@ func (d *openAIHTTPDriver) applyOpenAIUsage(ctx context.Context, u *openAIUsageW
 	turnUsage.TotalTokens += totalTokens
 	if detailed.ReasoningTokens > 0 {
 		turnUsage.ThoughtTokens += detailed.ReasoningTokens
-	} else if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens > 0 {
-		turnUsage.ThoughtTokens += u.CompletionTokensDetails.ReasoningTokens
 	}
 	*turnCostUSD += costUSD
 }

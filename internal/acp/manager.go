@@ -58,6 +58,7 @@ type SessionConfig struct {
 	UnattendedMode  bool
 	DisableAllTools bool
 	Ephemeral       bool
+	PinOnTurnEnd    bool
 	Visibility      *mcp.ToolVisibilityContext
 	SubprocessDepth int
 	MaxToolSteps    int
@@ -127,6 +128,15 @@ type managedSession struct {
 	regGen              uint64
 	loadingSession      bool
 	reviewerPinDrv      EngineDriver
+	turnEndPinned       bool
+	turnEndPinDrv       EngineDriver
+	turnEndPermit       *subprocPermit
+	adoptedPinCount     int
+	adoptedPinDrv       EngineDriver
+	adoptedPinPermit    *subprocPermit
+	spawnedPermitDrv    EngineDriver
+	spawnedPermit       *subprocPermit
+	spawnedAttached     bool
 	turnCancel          context.CancelFunc
 	turnDone            chan struct{}
 	activeTurn          *liveTurnState
@@ -322,10 +332,15 @@ func WithPlanRecorder(fn PlanRecorder) ManagerOption {
 }
 
 // WithMaxConcurrentSubprocesses configures the global subprocess concurrency cap.
-// Values <= 0 fall back to max(maxWarm+2, 5).
+// Values <= 0 fall back to max(maxWarm+2, 5). Values == 1 are clamped to 2 to
+// guarantee at least 1 top-level slot and 1 child-reserved slot so depth-0 -> depth-1
+// cannot self-deadlock.
 func WithMaxConcurrentSubprocesses(n int) ManagerOption {
 	return func(m *WorkerManager) {
 		if n > 0 {
+			if n == 1 {
+				n = 2
+			}
 			m.maxConcurrentSubprocesses = n
 		}
 	}
@@ -448,6 +463,12 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 			opt(m)
 		}
 	}
+	m.subprocSem = newSubprocessSemaphore(m.subprocessCapLocked())
+	for kind, fn := range m.driverFactories {
+		if kind != OpenAIHTTPDriverKind && fn != nil {
+			m.driverFactories[kind] = m.wrapSubprocessFactory(fn)
+		}
+	}
 	if m.middleware != nil && m.bus != nil {
 		m.middleware.setOnWarningIfNil(func(mwID, stage string, mctx MiddlewareContext, err error) {
 			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("middleware %s (%s) failed open: %v", mwID, stage, err), db.MaxEventSummaryBytes)
@@ -509,12 +530,50 @@ type subprocWaiter struct {
 }
 
 type subprocessSemaphore struct {
-	mu      sync.Mutex
-	inUse   int
-	waiters []*subprocWaiter
+	mu       sync.Mutex
+	maxTotal int
+	inUse    int
+	waiters  []*subprocWaiter
+}
+
+func newSubprocessSemaphore(maxTotal int) *subprocessSemaphore {
+	if maxTotal == 1 {
+		maxTotal = 2
+	}
+	return &subprocessSemaphore{maxTotal: maxTotal}
+}
+
+type subprocPermit struct {
+	sem  *subprocessSemaphore
+	once sync.Once
+}
+
+func (p *subprocPermit) releaseWithCap(capVal int) {
+	if p == nil || p.sem == nil {
+		return
+	}
+	p.once.Do(func() {
+		p.sem.mu.Lock()
+		p.sem.releaseLocked(capVal)
+		p.sem.mu.Unlock()
+	})
+}
+
+func (p *subprocPermit) release(m *WorkerManager) {
+	if p == nil || p.sem == nil {
+		return
+	}
+	capVal := p.sem.maxTotal
+	if m != nil {
+		_, capVal = m.subprocessSemAndCap()
+	}
+	p.releaseWithCap(capVal)
 }
 
 func subprocReservedSlots(capVal int) int {
+	if capVal == 1 {
+		capVal = 2
+	}
 	if capVal < 2 {
 		return 0
 	}
@@ -528,6 +587,9 @@ func subprocReservedSlots(capVal int) int {
 func subprocEligible(inUse, depth, capVal int) bool {
 	if capVal <= 0 {
 		return false
+	}
+	if capVal == 1 {
+		capVal = 2
 	}
 	reserved := subprocReservedSlots(capVal)
 	if depth >= 1 {
@@ -558,6 +620,9 @@ func (s *subprocessSemaphore) removeWaiterLocked(target *subprocWaiter) {
 }
 
 func (s *subprocessSemaphore) wakeOneLocked(capVal int) bool {
+	if capVal == 1 {
+		capVal = 2
+	}
 	if len(s.waiters) == 0 || s.inUse >= capVal {
 		return false
 	}
@@ -590,6 +655,9 @@ func (s *subprocessSemaphore) releaseLocked(capVal int) {
 
 func (m *WorkerManager) subprocessCapLocked() int {
 	if m.maxConcurrentSubprocesses > 0 {
+		if m.maxConcurrentSubprocesses == 1 {
+			return 2
+		}
 		return m.maxConcurrentSubprocesses
 	}
 	c := m.maxWarm + 2
@@ -599,20 +667,48 @@ func (m *WorkerManager) subprocessCapLocked() int {
 	return c
 }
 
+func (m *WorkerManager) collectDetachedPermitsLocked() []*subprocPermit {
+	var toRelease []*subprocPermit
+	for _, ms := range m.sessions {
+		if ms == nil {
+			continue
+		}
+		ms.mu.Lock()
+		if ms.spawnedPermit != nil && ((ms.spawnedAttached && ms.driver != ms.spawnedPermitDrv) || !isDriverAlive(ms.spawnedPermitDrv)) {
+			toRelease = append(toRelease, ms.spawnedPermit)
+			ms.spawnedPermit = nil
+			ms.spawnedPermitDrv = nil
+			ms.spawnedAttached = false
+		}
+		if ms.turnEndPermit != nil && (ms.driver != ms.turnEndPinDrv || !isDriverAlive(ms.turnEndPinDrv)) {
+			toRelease = append(toRelease, ms.turnEndPermit)
+			ms.turnEndPermit = nil
+			ms.turnEndPinned = false
+			ms.turnEndPinDrv = nil
+		}
+		ms.mu.Unlock()
+	}
+	return toRelease
+}
+
 func (m *WorkerManager) subprocessSemAndCap() (*subprocessSemaphore, int) {
 	m.mu.Lock()
+	capVal := m.subprocessCapLocked()
 	if m.subprocSem == nil {
-		m.subprocSem = &subprocessSemaphore{}
+		m.subprocSem = newSubprocessSemaphore(capVal)
 	}
 	sem := m.subprocSem
-	capVal := m.subprocessCapLocked()
+	detached := m.collectDetachedPermitsLocked()
 	m.mu.Unlock()
+	for _, p := range detached {
+		p.releaseWithCap(capVal)
+	}
 	return sem, capVal
 }
 
-func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) (release func(), err error) {
+func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth int) (*subprocPermit, error) {
 	if m == nil {
-		return func() {}, nil
+		return nil, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -621,24 +717,13 @@ func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) 
 		return nil, err
 	}
 	sem, capVal := m.subprocessSemAndCap()
-	makeRelease := func() func() {
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				_, relCap := m.subprocessSemAndCap()
-				sem.mu.Lock()
-				sem.releaseLocked(relCap)
-				sem.mu.Unlock()
-			})
-		}
-	}
 
 	sem.mu.Lock()
 	sem.wakeEligibleLocked(capVal)
 	if subprocEligible(sem.inUse, depth, capVal) {
 		sem.inUse++
 		sem.mu.Unlock()
-		return makeRelease(), nil
+		return &subprocPermit{sem: sem}, nil
 	}
 	w := &subprocWaiter{
 		depth: depth,
@@ -656,7 +741,7 @@ func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) 
 			sem.mu.Unlock()
 			return nil, err
 		}
-		return makeRelease(), nil
+		return &subprocPermit{sem: sem}, nil
 	case <-ctx.Done():
 		_, relCap := m.subprocessSemAndCap()
 		sem.mu.Lock()
@@ -671,8 +756,238 @@ func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) 
 	}
 }
 
+func (m *WorkerManager) acquireSubprocessPermit(ctx context.Context, depth int) (release func(), err error) {
+	p, err := m.acquireSubprocessPermitHandle(ctx, depth)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		p.release(m)
+	}, nil
+}
+
+func (m *WorkerManager) wrapSubprocessFactory(fn DriverFactory) DriverFactory {
+	return func(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+		if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind {
+			return fn(ctx, cfg, limits)
+		}
+		var ms *managedSession
+		m.mu.Lock()
+		if m.sessions != nil {
+			ms = m.sessions[cfg.SessionID]
+		}
+		m.mu.Unlock()
+		inTurn := false
+		if ms != nil {
+			ms.mu.Lock()
+			inTurn = ms.running
+			ms.mu.Unlock()
+		}
+		if inTurn {
+			return fn(ctx, cfg, limits)
+		}
+		depth := cfg.SubprocessDepth
+		if depth <= 0 {
+			depth = 1
+		}
+		permit, perr := m.acquireSubprocessPermitHandle(ctx, depth)
+		if perr != nil {
+			return nil, perr
+		}
+		origOnExit := cfg.Callbacks.OnExit
+		var boundMu sync.Mutex
+		var boundDrv EngineDriver
+		exitedEarly := false
+		cfg.Callbacks.OnExit = func() {
+			boundMu.Lock()
+			d := boundDrv
+			if d == nil {
+				exitedEarly = true
+			}
+			boundMu.Unlock()
+			if d != nil {
+				m.releaseSessionDriverPermit(ms, d)
+			} else {
+				permit.release(m)
+			}
+			if origOnExit != nil {
+				origOnExit()
+			}
+		}
+		drv, derr := fn(ctx, cfg, limits)
+		if derr != nil {
+			permit.release(m)
+			return nil, derr
+		}
+		if isInProcessHTTP(drv, cfg) {
+			permit.release(m)
+			return drv, nil
+		}
+		boundMu.Lock()
+		boundDrv = drv
+		early := exitedEarly
+		boundMu.Unlock()
+		if early || !isDriverAlive(drv) {
+			permit.release(m)
+			return drv, nil
+		}
+		if ms != nil {
+			var prevPermit *subprocPermit
+			m.mu.Lock()
+			ms.mu.Lock()
+			prevPermit = ms.spawnedPermit
+			ms.spawnedPermitDrv = drv
+			ms.spawnedPermit = permit
+			ms.spawnedAttached = false
+			ms.mu.Unlock()
+			capVal := m.subprocessCapLocked()
+			m.mu.Unlock()
+			if prevPermit != nil {
+				prevPermit.releaseWithCap(capVal)
+			}
+		} else {
+			permit.release(m)
+		}
+		return drv, nil
+	}
+}
+
+func (m *WorkerManager) releaseSessionDriverPermit(ms *managedSession, drv EngineDriver) {
+	if m == nil || ms == nil || drv == nil {
+		return
+	}
+	var toRelease []*subprocPermit
+	m.mu.Lock()
+	ms.mu.Lock()
+	if ms.spawnedPermit != nil && ms.spawnedPermitDrv == drv {
+		toRelease = append(toRelease, ms.spawnedPermit)
+		ms.spawnedPermit = nil
+		ms.spawnedPermitDrv = nil
+		ms.spawnedAttached = false
+	}
+	if ms.turnEndPermit != nil && ms.turnEndPinDrv == drv {
+		toRelease = append(toRelease, ms.turnEndPermit)
+		ms.turnEndPermit = nil
+		ms.turnEndPinned = false
+		ms.turnEndPinDrv = nil
+	}
+	ms.mu.Unlock()
+	capVal := m.subprocessCapLocked()
+	m.mu.Unlock()
+	for _, p := range toRelease {
+		p.releaseWithCap(capVal)
+	}
+}
+
+func (m *WorkerManager) takeOrAcquireTurnPermit(ctx context.Context, ms *managedSession, depth int) (permit *subprocPermit, borrowedAdopted bool, err error) {
+	if m != nil && ms != nil {
+		var stale *subprocPermit
+		m.mu.Lock()
+		ms.mu.Lock()
+		if ms.spawnedPermit != nil {
+			if ms.driver != nil && ms.spawnedPermitDrv == ms.driver {
+				p := ms.spawnedPermit
+				ms.spawnedPermit = nil
+				ms.spawnedPermitDrv = nil
+				ms.spawnedAttached = false
+				ms.mu.Unlock()
+				m.mu.Unlock()
+				return p, false, nil
+			}
+			stale = ms.spawnedPermit
+			ms.spawnedPermit = nil
+			ms.spawnedPermitDrv = nil
+			ms.spawnedAttached = false
+		}
+		if ms.adoptedPinPermit != nil && ms.driver != nil && ms.adoptedPinDrv == ms.driver {
+			borrowedAdopted = true
+		}
+		ms.mu.Unlock()
+		capVal := m.subprocessCapLocked()
+		m.mu.Unlock()
+		if stale != nil {
+			stale.releaseWithCap(capVal)
+		}
+		if borrowedAdopted {
+			return nil, true, nil
+		}
+	}
+	p, err := m.acquireSubprocessPermitHandle(ctx, depth)
+	return p, false, err
+}
+
+func (m *WorkerManager) releaseAdoptedPinPermit(ms *managedSession, drv EngineDriver) {
+	if m == nil || ms == nil {
+		return
+	}
+	var toRelease *subprocPermit
+	m.mu.Lock()
+	ms.mu.Lock()
+	if ms.adoptedPinPermit != nil && (drv == nil || ms.adoptedPinDrv == drv) {
+		toRelease = ms.adoptedPinPermit
+		ms.adoptedPinPermit = nil
+	}
+	ms.mu.Unlock()
+	capVal := m.subprocessCapLocked()
+	m.mu.Unlock()
+	if toRelease != nil {
+		toRelease.releaseWithCap(capVal)
+	}
+}
+
+func (m *WorkerManager) pinTurnEndDriver(ms *managedSession, drv EngineDriver, permit *subprocPermit) {
+	if m == nil || ms == nil || drv == nil {
+		if permit != nil {
+			permit.release(m)
+		}
+		return
+	}
+	var releaseUnused *subprocPermit
+	m.mu.Lock()
+	ms.mu.Lock()
+	if ms.driver == drv {
+		if ms.adoptedPinCount > 0 && ms.adoptedPinDrv == drv {
+			if permit != nil {
+				if ms.adoptedPinPermit == nil {
+					ms.adoptedPinPermit = permit
+				} else if ms.adoptedPinPermit != permit {
+					releaseUnused = permit
+				}
+			}
+		} else if !ms.turnEndPinned || ms.turnEndPinDrv != drv {
+			if m.driverPins == nil {
+				m.driverPins = make(map[EngineDriver]int)
+			}
+			if ms.reviewerPinDrv != nil {
+				m.clearReviewerPinLocked(ms)
+			}
+			if ms.turnEndPermit != nil && ms.turnEndPermit != permit {
+				releaseUnused = ms.turnEndPermit
+			}
+			m.driverPins[drv]++
+			ms.reviewerPinDrv = drv
+			ms.turnEndPinned = true
+			ms.turnEndPinDrv = drv
+			ms.turnEndPermit = permit
+		} else if permit != nil && ms.turnEndPermit != permit {
+			releaseUnused = permit
+		}
+	} else {
+		releaseUnused = permit
+	}
+	ms.mu.Unlock()
+	m.syncDriverRefsLocked(drv)
+	capVal := m.subprocessCapLocked()
+	m.mu.Unlock()
+	if releaseUnused != nil {
+		releaseUnused.releaseWithCap(capVal)
+	}
+}
+
 // PinSessionDriver pins sessionID's active warm driver so LRU eviction and idle reaping
 // cannot close it while the returned idempotent unpin function has not been called.
+// When the session was pinned atomically via SessionConfig.PinOnTurnEnd, PinSessionDriver
+// adopts that pin (and any held subprocess permit) without double-pinning.
 func (m *WorkerManager) PinSessionDriver(sessionID string) (unpin func(), ok bool) {
 	if m == nil || strings.TrimSpace(sessionID) == "" {
 		return nil, false
@@ -686,15 +1001,34 @@ func (m *WorkerManager) PinSessionDriver(sessionID string) (unpin func(), ok boo
 	ms.mu.Lock()
 	drv := ms.driver
 	cfg := ms.cfg
+	var heldPermit *subprocPermit
+	adoptedTurnEnd := false
+	if drv != nil && ms.turnEndPinned && ms.turnEndPinDrv == drv {
+		adoptedTurnEnd = true
+		ms.turnEndPinned = false
+		ms.turnEndPinDrv = nil
+		if ms.reviewerPinDrv == drv {
+			ms.reviewerPinDrv = nil
+		}
+		heldPermit = ms.turnEndPermit
+		ms.turnEndPermit = nil
+		ms.adoptedPinCount++
+		ms.adoptedPinDrv = drv
+		if heldPermit != nil {
+			ms.adoptedPinPermit = heldPermit
+		}
+	}
 	ms.mu.Unlock()
 	if drv == nil {
 		m.mu.Unlock()
 		return nil, false
 	}
-	if m.driverPins == nil {
-		m.driverPins = make(map[EngineDriver]int)
+	if !adoptedTurnEnd {
+		if m.driverPins == nil {
+			m.driverPins = make(map[EngineDriver]int)
+		}
+		m.driverPins[drv]++
 	}
-	m.driverPins[drv]++
 	m.syncDriverRefsLocked(drv)
 	m.mu.Unlock()
 
@@ -702,7 +1036,28 @@ func (m *WorkerManager) PinSessionDriver(sessionID string) (unpin func(), ok boo
 	unpin = func() {
 		once.Do(func() {
 			var closeDrv bool
+			var permitToRelease *subprocPermit
+			var capVal int
 			m.mu.Lock()
+			if adoptedTurnEnd {
+				ms.mu.Lock()
+				if ms.adoptedPinCount > 0 {
+					ms.adoptedPinCount--
+				}
+				if ms.adoptedPinCount == 0 && ms.adoptedPinDrv == drv {
+					ms.adoptedPinDrv = nil
+				}
+				if heldPermit != nil {
+					if ms.adoptedPinPermit == heldPermit {
+						ms.adoptedPinPermit = nil
+					}
+					permitToRelease = heldPermit
+				} else if ms.adoptedPinCount == 0 && ms.adoptedPinPermit != nil {
+					permitToRelease = ms.adoptedPinPermit
+					ms.adoptedPinPermit = nil
+				}
+				ms.mu.Unlock()
+			}
 			if n := m.driverPins[drv] - 1; n <= 0 {
 				delete(m.driverPins, drv)
 			} else {
@@ -712,12 +1067,16 @@ func (m *WorkerManager) PinSessionDriver(sessionID string) (unpin func(), ok boo
 			if refs == 0 && !anyRunning {
 				closeDrv = true
 			}
+			capVal = m.subprocessCapLocked()
 			m.mu.Unlock()
 			if closeDrv {
 				drv.Close()
 				if !isInProcessHTTP(drv, cfg) {
 					m.publishWorkersUpdated()
 				}
+			}
+			if permitToRelease != nil {
+				permitToRelease.releaseWithCap(capVal)
 			}
 		})
 	}
@@ -893,10 +1252,48 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 	}
 }
 
-// syncDriverRefsLocked refreshes m.driverRefs[d] from active sessions and pins. Caller must hold m.mu.
+// syncDriverRefsLocked refreshes m.driverRefs[d] from active sessions and pins,
+// and releases any reviewer-spawned or turn-end subprocess permits whose driver has
+// been detached or closed. Caller must hold m.mu.
 func (m *WorkerManager) syncDriverRefsLocked(d EngineDriver) (refs int, anyRunning bool) {
 	if d == nil {
 		return 0, false
+	}
+	var toRelease []*subprocPermit
+	for _, ms := range m.sessions {
+		if ms == nil {
+			continue
+		}
+		ms.mu.Lock()
+		if ms.spawnedPermit != nil && ms.spawnedPermitDrv == d {
+			if ms.driver == d {
+				ms.spawnedAttached = true
+			} else if ms.spawnedAttached || !isDriverAlive(d) {
+				toRelease = append(toRelease, ms.spawnedPermit)
+				ms.spawnedPermit = nil
+				ms.spawnedPermitDrv = nil
+				ms.spawnedAttached = false
+			}
+		}
+		if ms.turnEndPermit != nil && ms.turnEndPinDrv == d {
+			if ms.driver != d || !isDriverAlive(d) {
+				toRelease = append(toRelease, ms.turnEndPermit)
+				ms.turnEndPermit = nil
+				ms.turnEndPinned = false
+				ms.turnEndPinDrv = nil
+			}
+		}
+		if ms.turnEndPinned && ms.turnEndPinDrv == d && (ms.driver != d || !isDriverAlive(d)) {
+			ms.turnEndPinned = false
+			ms.turnEndPinDrv = nil
+		}
+		ms.mu.Unlock()
+	}
+	if len(toRelease) > 0 {
+		capVal := m.subprocessCapLocked()
+		for _, p := range toRelease {
+			p.releaseWithCap(capVal)
+		}
 	}
 	refs, anyRunning = m.driverRefsLocked(d)
 	if m.driverRefs == nil {

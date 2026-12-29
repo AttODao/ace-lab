@@ -208,6 +208,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.dirtyEditedPaths = make(map[string]struct{})
 	ms.stopNudgeFiredTurn = 0
 	m.clearReviewerPinLocked(ms)
+	var clearedTurnEndPermit *subprocPermit
+	if ms.turnEndPinned {
+		ms.turnEndPinned = false
+		ms.turnEndPinDrv = nil
+		clearedTurnEndPermit = ms.turnEndPermit
+		ms.turnEndPermit = nil
+	}
 	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
 	ms.pendingDeltas = nil
 	var drainedTouched []string
@@ -223,6 +230,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.mu.Unlock()
 	m.mu.Unlock()
 
+	if clearedTurnEndPermit != nil {
+		clearedTurnEndPermit.release(m)
+	}
+
+	var activePermit *subprocPermit
 	deltasDispatched := false
 	ms.steerMu.Lock()
 	ms.acceptingSteer = false
@@ -256,10 +268,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.mu.Unlock()
 		close(doneCh)
 	}()
+	defer func() {
+		if activePermit != nil {
+			activePermit.release(m)
+			activePermit = nil
+		}
+	}()
 
 	// QuotaGuard check (with optional recovery wait) before spawning any engine driver.
 	if m.quota != nil {
-		if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID)); qerr != nil {
+		if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)); qerr != nil {
 			if turnCtx.Err() != nil {
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
@@ -419,15 +437,17 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	retries := 0
 	nonQuotaRetries := 0
 	quotaWaitRetries := 0
-	if strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
-		releaseSubproc, perr := m.acquireSubprocessPermit(turnCtx, cfg.SubprocessDepth)
+	isSubproc := strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind
+	borrowedAdopted := false
+	if isSubproc {
+		var perr error
+		activePermit, borrowedAdopted, perr = m.takeOrAcquireTurnPermit(turnCtx, ms, cfg.SubprocessDepth)
 		if perr != nil {
 			if turnCtx.Err() != nil {
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
 			return TurnResult{SessionID: req.SessionID}, perr
 		}
-		defer releaseSubproc()
 	}
 	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
 	for iteration := 0; ; iteration++ {
@@ -519,7 +539,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 
 		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
 		if perr == nil {
-			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 {
+			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 && res.StopReason != "max_cost_usd" && res.StopReason != "quota_exceeded" {
 				perr = ErrEmptySuccess
 			} else if res.ToolCalls == 0 {
 				if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
@@ -534,10 +554,19 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 
 			if m.quota != nil && quotaWaitRetries < 5 && isRuntimeQuotaOr429Err(perr, res.Text) {
-				midWaitOpts := m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID)
+				midWaitOpts := m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)
 				if midWaitOpts.WaitOnExhaustion {
 					m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
 					m.closePoisonedDriver(turnCtx, ms, drv)
+					if isSubproc {
+						if activePermit != nil {
+							activePermit.release(m)
+							activePermit = nil
+						} else if borrowedAdopted {
+							m.releaseAdoptedPinPermit(ms, drv)
+							borrowedAdopted = false
+						}
+					}
 
 					if inv, ok := m.quota.(quota.CacheInvalidator); ok {
 						inv.InvalidateCache()
@@ -561,6 +590,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					}
 					if turnCtx.Err() != nil {
 						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+					}
+					if isSubproc {
+						reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
+						if aerr != nil {
+							if turnCtx.Err() != nil {
+								return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+							}
+							return TurnResult{SessionID: req.SessionID}, aerr
+						}
+						activePermit = reacq
 					}
 					quotaWaitRetries++
 					retries++
@@ -779,6 +818,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		} else {
 			ms.steerMu.Lock()
 			ms.acceptingSteer = false
+			if drainer, ok := drv.(pendingSteerDrainer); ok && acpSID != "" {
+				if remaining := drainer.DrainPendingSteers(acpSID); len(remaining) > 0 {
+					unconsumedSteers = remaining
+				}
+			}
 			ms.steerMu.Unlock()
 		}
 
@@ -838,6 +882,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if trace != nil {
 			recordTurnContextPressure(ms, acpSID, trace.ContextPct)
 		}
+		if cfg.PinOnTurnEnd && drv != nil {
+			m.pinTurnEndDriver(ms, drv, activePermit)
+			activePermit = nil
+		}
 		return TurnResult{
 			SessionID:           cfg.SessionID,
 			ACPSessionID:        acpSID,
@@ -879,7 +927,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	return TurnResult{SessionID: req.SessionID}, lastErr
 }
 
-func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, engineID, modelID string) quota.WaitOptions {
+func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, engineID, modelID string, ephemeral bool) quota.WaitOptions {
 	var lastResetKey string
 	opts := quota.WaitOptions{
 		WaitOnExhaustion: m.quotaWait.WaitOnExhaustion,
@@ -888,6 +936,9 @@ func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, 
 		Clock:            m.clock,
 		Sleep:            m.quotaWaitSleep,
 		OnWait: func(st quota.Status, nextCheck time.Time, attempt int) {
+			if ephemeral {
+				return
+			}
 			if m.quotaWaitCallback != nil {
 				m.quotaWaitCallback(sessionID, st, nextCheck, attempt)
 			}
@@ -989,6 +1040,7 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 	// Poisoned/crashed driver: detach all sessions sharing drv and close immediately.
 	var detached []detachedSession
 	var otherSessions []*managedSession
+	var toRelease []*subprocPermit
 	hadBound := false
 	m.mu.Lock()
 	for _, other := range m.sessions {
@@ -1008,12 +1060,27 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 				})
 			}
 			m.clearReviewerPinLocked(other)
+			if other.turnEndPinned && other.turnEndPinDrv == drv {
+				other.turnEndPinned = false
+				other.turnEndPinDrv = nil
+				if other.turnEndPermit != nil {
+					toRelease = append(toRelease, other.turnEndPermit)
+					other.turnEndPermit = nil
+				}
+			}
+			if other.spawnedPermit != nil && other.spawnedPermitDrv == drv {
+				toRelease = append(toRelease, other.spawnedPermit)
+				other.spawnedPermit = nil
+				other.spawnedPermitDrv = nil
+				other.spawnedAttached = false
+			}
 			other.driver = nil
 			other.acpSessionID = ""
 		}
 		other.mu.Unlock()
 	}
 	delete(m.driverRefs, drv)
+	capVal := m.subprocessCapLocked()
 	m.mu.Unlock()
 	for _, other := range otherSessions {
 		other.steerMu.Lock()
@@ -1021,6 +1088,9 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 		other.steerMu.Unlock()
 	}
 	drv.Close()
+	for _, p := range toRelease {
+		p.releaseWithCap(capVal)
+	}
 	if hadBound {
 		m.publishWorkersUpdated()
 	}
