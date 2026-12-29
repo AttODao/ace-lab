@@ -23,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -30,7 +31,46 @@ import (
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
+	"github.com/AttODao/ace-lab/internal/swarm"
 )
+
+type dbQuotaUsageAdapter struct {
+	store *db.Store
+}
+
+var _ quota.UsageStore = (*dbQuotaUsageAdapter)(nil)
+
+func (a *dbQuotaUsageAdapter) AddHourlyUsage(ctx context.Context, bucket string, hourUnix int64, delta quota.DetailedUsage, nowUnix int64) error {
+	if a == nil || a.store == nil {
+		return errors.New("daemon: nil db store for quota usage write")
+	}
+	return a.store.AddQuotaUsageHourly(ctx, bucket, hourUnix, db.QuotaUsageTotals{
+		Requests:            delta.Requests,
+		UncachedInputTokens: delta.UncachedInputTokens,
+		CachedInputTokens:   delta.CachedInputTokens,
+		OutputTokens:        delta.OutputTokens,
+		ReasoningTokens:     delta.ReasoningTokens,
+		EstimatedUSD:        delta.EstimatedUSD,
+	}, nowUnix)
+}
+
+func (a *dbQuotaUsageAdapter) QueryUsageWindow(ctx context.Context, bucket string, sinceHourUnix, untilHourUnix int64) (quota.DetailedUsage, error) {
+	if a == nil || a.store == nil {
+		return quota.DetailedUsage{}, errors.New("daemon: nil db store for quota usage query")
+	}
+	totals, err := a.store.QueryQuotaUsageWindow(ctx, bucket, sinceHourUnix, untilHourUnix)
+	if err != nil {
+		return quota.DetailedUsage{}, err
+	}
+	return quota.DetailedUsage{
+		Requests:            totals.Requests,
+		UncachedInputTokens: totals.UncachedInputTokens,
+		CachedInputTokens:   totals.CachedInputTokens,
+		OutputTokens:        totals.OutputTokens,
+		ReasoningTokens:     totals.ReasoningTokens,
+		EstimatedUSD:        totals.EstimatedUSD,
+	}, nil
+}
 
 type executionStack struct {
 	configDir  string
@@ -43,7 +83,21 @@ type executionStack struct {
 
 func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store, blobStore *blobs.Store, bus *notify.EventBus) (*executionStack, error) {
 	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(configDir))
-	qg := quota.NewGuardFromConfig(bundle.Daemon.Quota, bundle.Engines, config.RealClock{})
+	var qg quota.Guard
+	if len(bundle.Daemon.Quota.Buckets) > 0 {
+		var usageStore quota.UsageStore
+		if store != nil {
+			usageStore = &dbQuotaUsageAdapter{store: store}
+		}
+		qg = quota.NewCompositeGuard(
+			bundle.Daemon.Quota,
+			bundle.Engines,
+			usageStore,
+			quota.WithCompositeClock(config.RealClock{}),
+		)
+	} else {
+		qg = quota.NewGuardFromConfig(bundle.Daemon.Quota, bundle.Engines, config.RealClock{})
+	}
 
 	var localOpts []gate.LocalOption
 	if store != nil {
@@ -88,6 +142,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithQuotaWaitConfig(bundle.Daemon.Quota),
 		acp.WithQuotaWaitCallback(newDaemonQuotaWaitCallback(store)),
 		acp.WithToolLister(mcpSrv.ListTools),
+		acp.WithInProcessToolCaller(mcpSrv.CallToolInProcess),
+		acp.WithToolVisibilityLister(mcpSrv.ListToolsForContext),
+		acp.WithPlanRecorder(mcpSrv.RecordPlan),
 		acp.WithKnowledgeDirs(bundle.Daemon.KnowledgeDir, bundle.Daemon.VendorSkillsDir),
 		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
 		acp.WithManagerLimits(
@@ -96,6 +153,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 			time.Duration(bundle.Daemon.Execution.ActivityTimeoutS)*time.Second,
 			0, 0,
 		),
+	}
+	if bundle.Daemon.MaxConcurrentSubprocesses > 0 {
+		acpOpts = append(acpOpts, acp.WithMaxConcurrentSubprocesses(bundle.Daemon.MaxConcurrentSubprocesses))
 	}
 	if skillHitHook != nil {
 		acpOpts = append(acpOpts, acp.WithSkillHitHook(skillHitHook))
@@ -522,9 +582,33 @@ func (r *backendRouter) orderedBackendNames() []string {
 	return names
 }
 
+func isHostOfflineNoWakeOutcome(out gate.ExecOutcome, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if err != nil && strings.Contains(strings.ToUpper(err.Error()), "HOST_OFFLINE_NO_WAKE") {
+		return true
+	}
+	if out.Status != gate.ExecStatusInfraError {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(out.InfraReason), "HOST_OFFLINE_NO_WAKE") ||
+		strings.Contains(strings.ToUpper(out.Output), "HOST_OFFLINE_NO_WAKE")
+}
+
 func (r *backendRouter) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
-	if b, ok := r.backends[req.Backend]; ok && b != nil {
-		return b.SubmitOrRun(ctx, req)
+	if r == nil {
+		return gate.ExecOutcome{}, errors.New("backendRouter: nil router")
+	}
+	target := strings.TrimSpace(req.Backend)
+	if b, ok := r.backends[target]; ok && b != nil {
+		out, err := b.SubmitOrRun(ctx, req)
+		if req.NoWake && target != "local" && isHostOfflineNoWakeOutcome(out, err) {
+			if local, lok := r.backends["local"]; lok && local != nil {
+				return local.SubmitOrRun(ctx, req)
+			}
+		}
+		return out, err
 	}
 	if b, ok := r.backends["local"]; ok && b != nil {
 		return b.SubmitOrRun(ctx, req)
@@ -761,6 +845,7 @@ type daemonFlowAgentRunner struct {
 	aceBin    string
 
 	mu               sync.Mutex
+	quotaGuard       quota.Guard
 	settingsProvider func() config.UserSettings
 	profileProvider  func(profileID, engineID, modelID string) config.ModelBehaviorProfile
 	tokens           map[string]string
@@ -786,6 +871,15 @@ func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.Wo
 	return r
 }
 
+func (d *daemonFlowAgentRunner) SetQuotaGuard(qg quota.Guard) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.quotaGuard = qg
+	d.mu.Unlock()
+}
+
 func (d *daemonFlowAgentRunner) SetSettingsProvider(fn func() config.UserSettings) {
 	if d == nil {
 		return
@@ -802,6 +896,189 @@ func (d *daemonFlowAgentRunner) SetProfileProvider(fn func(profileID, engineID, 
 	d.mu.Lock()
 	d.profileProvider = fn
 	d.mu.Unlock()
+}
+
+func checkDisallowedFlowModel(model string, disallowPatterns []string) error {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return nil
+	}
+	for _, pat := range disallowPatterns {
+		matched, err := glob.MatchGlobstar(pat, m)
+		if err != nil {
+			return fmt.Errorf("invalid disallow_models pattern %q: %w", pat, err)
+		}
+		if matched {
+			return fmt.Errorf("%w: model %q matches disallow pattern %q", config.ErrDisallowedModel, m, pat)
+		}
+	}
+	return nil
+}
+
+func inferFlowEngineForModel(bundle config.Bundle, modelID string) string {
+	m := strings.TrimSpace(modelID)
+	if m == "" {
+		return ""
+	}
+	if cat, hasCat := bundle.FindModelCatalogEntry("", m); hasCat && strings.TrimSpace(cat.Engine) != "" {
+		return strings.TrimSpace(cat.Engine)
+	}
+	for _, role := range []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast, config.RoleReviewer} {
+		if rb, ok := bundle.Routing.Roles[role]; ok && strings.TrimSpace(rb.Model) == m && strings.TrimSpace(rb.Engine) != "" {
+			return strings.TrimSpace(rb.Engine)
+		}
+	}
+	if len(bundle.Routing.OptionalProfiles) > 0 {
+		optKeys := make([]string, 0, len(bundle.Routing.OptionalProfiles))
+		for k := range bundle.Routing.OptionalProfiles {
+			optKeys = append(optKeys, k)
+		}
+		sort.Strings(optKeys)
+		for _, k := range optKeys {
+			rb := bundle.Routing.OptionalProfiles[k]
+			if strings.TrimSpace(rb.Model) == m && strings.TrimSpace(rb.Engine) != "" {
+				return strings.TrimSpace(rb.Engine)
+			}
+		}
+	}
+	return ""
+}
+
+func inferFlowModelForEngine(bundle config.Bundle, engineID string) string {
+	eng := strings.TrimSpace(engineID)
+	if eng == "" {
+		return ""
+	}
+	var deferredReadOnly string
+	checkCandidate := func(mod, profID string) string {
+		m := strings.TrimSpace(mod)
+		if m == "" {
+			return ""
+		}
+		if p, ok := bundle.Profiles[strings.TrimSpace(profID)]; ok && p.EditStrategy.Mode == "read_only" {
+			if deferredReadOnly == "" {
+				deferredReadOnly = m
+			}
+			return ""
+		}
+		return m
+	}
+	for _, cat := range bundle.ResolvedModelCatalog() {
+		if strings.TrimSpace(cat.Engine) != eng {
+			continue
+		}
+		if m := checkCandidate(cat.Model, cat.BehaviorProfile); m != "" {
+			return m
+		}
+	}
+	for _, role := range []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast, config.RoleReviewer} {
+		if rb, ok := bundle.Routing.Roles[role]; ok && strings.TrimSpace(rb.Engine) == eng {
+			if m := checkCandidate(rb.Model, rb.BehaviorProfile); m != "" {
+				return m
+			}
+		}
+	}
+	if len(bundle.Routing.OptionalProfiles) > 0 {
+		optKeys := make([]string, 0, len(bundle.Routing.OptionalProfiles))
+		for k := range bundle.Routing.OptionalProfiles {
+			optKeys = append(optKeys, k)
+		}
+		sort.Strings(optKeys)
+		for _, k := range optKeys {
+			rb := bundle.Routing.OptionalProfiles[k]
+			if strings.TrimSpace(rb.Engine) == eng {
+				if m := checkCandidate(rb.Model, rb.BehaviorProfile); m != "" {
+					return m
+				}
+			}
+		}
+	}
+	return deferredReadOnly
+}
+
+func resolveProfileForTarget(
+	bundle config.Bundle,
+	profProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
+	preferredProfileID, engineID, modelID string,
+) (string, config.ModelBehaviorProfile) {
+	profID := strings.TrimSpace(preferredProfileID)
+	if profID == "" {
+		if cat, hasCat := bundle.FindModelCatalogEntry(engineID, modelID); hasCat {
+			profID = strings.TrimSpace(cat.BehaviorProfile)
+		}
+	}
+	if profID == "" && modelID != "" {
+		var deferredReadOnly string
+		checkBinding := func(rb config.RoleBinding) {
+			if profID != "" {
+				return
+			}
+			if (engineID != "" && strings.TrimSpace(rb.Engine) != engineID) || strings.TrimSpace(rb.Model) != modelID {
+				return
+			}
+			pid := strings.TrimSpace(rb.BehaviorProfile)
+			if pid == "" {
+				return
+			}
+			if p, ok := bundle.Profiles[pid]; ok && p.EditStrategy.Mode == "read_only" {
+				if deferredReadOnly == "" {
+					deferredReadOnly = pid
+				}
+				return
+			}
+			profID = pid
+		}
+		for _, role := range []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast, config.RoleReviewer} {
+			if rb, ok := bundle.Routing.Roles[role]; ok {
+				checkBinding(rb)
+			}
+		}
+		if profID == "" && len(bundle.Routing.OptionalProfiles) > 0 {
+			optKeys := make([]string, 0, len(bundle.Routing.OptionalProfiles))
+			for k := range bundle.Routing.OptionalProfiles {
+				optKeys = append(optKeys, k)
+			}
+			sort.Strings(optKeys)
+			for _, k := range optKeys {
+				checkBinding(bundle.Routing.OptionalProfiles[k])
+			}
+		}
+		if profID == "" && deferredReadOnly != "" {
+			profID = deferredReadOnly
+		}
+	}
+	if profID == "" && modelID != "" && len(bundle.Profiles) > 0 {
+		keys := make([]string, 0, len(bundle.Profiles))
+		for k := range bundle.Profiles {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			p := bundle.Profiles[k]
+			for _, pat := range p.MatchPatterns {
+				if matched, err := glob.MatchGlobstar(pat, modelID); err == nil && matched {
+					profID = k
+					break
+				}
+			}
+			if profID != "" {
+				break
+			}
+		}
+	}
+	if profProvider != nil {
+		prof := profProvider(profID, engineID, modelID)
+		if profID == "" && strings.TrimSpace(prof.ProfileID) != "" {
+			profID = strings.TrimSpace(prof.ProfileID)
+		}
+		return profID, prof
+	}
+	if profID != "" {
+		if prof, ok := bundle.Profiles[profID]; ok {
+			return profID, prof
+		}
+	}
+	return profID, config.ModelBehaviorProfile{}
 }
 
 func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapshot, bool) {
@@ -890,13 +1167,226 @@ func resolveRoleDefaultEffort(bundle *config.Bundle, bind config.RoleBinding) st
 	return ""
 }
 
+func applyFlowBindingOverride(
+	bundle config.Bundle,
+	profProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
+	base flowBindingSnapshot,
+	reqEngine, reqModel, reqEffort string,
+) (flowBindingSnapshot, error) {
+	engID := strings.TrimSpace(reqEngine)
+	modID := strings.TrimSpace(reqModel)
+	eff := strings.TrimSpace(reqEffort)
+
+	if eff != "" && !config.IsValidEffortLevel(eff) {
+		return flowBindingSnapshot{}, fmt.Errorf("invalid effort %q (must be low, medium, high, xhigh, or max)", eff)
+	}
+	if engID == "" && modID == "" {
+		if base.prof.EditStrategy.Mode == "read_only" {
+			return flowBindingSnapshot{}, fmt.Errorf("behavior profile %q is read_only and cannot be used on flow agent nodes", base.binding.BehaviorProfile)
+		}
+		out := base
+		if eff != "" {
+			out.effort = eff
+		}
+		return out, nil
+	}
+
+	if engID == "" && modID != "" {
+		engID = inferFlowEngineForModel(bundle, modID)
+		if engID == "" {
+			engID = strings.TrimSpace(base.binding.Engine)
+		}
+	}
+
+	var engSpec config.EngineSpec
+	if engID != "" {
+		spec, ok := bundle.Engines.Engines[engID]
+		if !ok {
+			return flowBindingSnapshot{}, fmt.Errorf("unknown engine %q", engID)
+		}
+		engSpec = spec
+	}
+
+	if modID == "" {
+		if engID == strings.TrimSpace(base.binding.Engine) {
+			modID = strings.TrimSpace(base.binding.Model)
+		} else {
+			modID = inferFlowModelForEngine(bundle, engID)
+			if modID == "" {
+				modID = strings.TrimSpace(base.binding.Model)
+			}
+		}
+	}
+	if err := checkDisallowedFlowModel(modID, bundle.Routing.DisallowModels); err != nil {
+		return flowBindingSnapshot{}, err
+	}
+
+	var (
+		profID string
+		prof   config.ModelBehaviorProfile
+	)
+	sameTarget := engID == strings.TrimSpace(base.binding.Engine) && modID == strings.TrimSpace(base.binding.Model)
+	if sameTarget {
+		profID = base.binding.BehaviorProfile
+		prof = base.prof
+	} else {
+		profID, prof = resolveProfileForTarget(bundle, profProvider, "", engID, modID)
+		if profID == "" && prof.ProfileID == "" {
+			profID = base.binding.BehaviorProfile
+			prof = base.prof
+		}
+	}
+	if prof.EditStrategy.Mode == "read_only" {
+		name := strings.TrimSpace(prof.ProfileID)
+		if name == "" {
+			name = profID
+		}
+		return flowBindingSnapshot{}, fmt.Errorf("behavior profile %q is read_only and cannot be used on flow agent nodes", name)
+	}
+
+	resolvedEffort := eff
+	if resolvedEffort == "" {
+		if sameTarget {
+			resolvedEffort = base.effort
+		} else {
+			resolvedEffort = resolveRoleDefaultEffort(&bundle, config.RoleBinding{Engine: engID, Model: modID})
+			if resolvedEffort == "" {
+				for _, role := range []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast, config.RoleReviewer} {
+					if rb, ok := bundle.Routing.Roles[role]; ok && strings.TrimSpace(rb.Engine) == engID && strings.TrimSpace(rb.Model) == modID {
+						if dEff := strings.TrimSpace(rb.DefaultEffort); dEff != "" {
+							resolvedEffort = dEff
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+
+	next := base
+	next.binding = config.RoleBinding{
+		Engine:          engID,
+		Model:           modID,
+		DefaultEffort:   resolvedEffort,
+		BehaviorProfile: profID,
+		Vision:          base.binding.Vision,
+	}
+	if cat, hasCat := bundle.FindModelCatalogEntry(engID, modID); hasCat {
+		next.binding.Vision = cat.Vision != nil && *cat.Vision
+	}
+	next.engSpec = engSpec
+	next.prof = prof
+	next.effort = resolvedEffort
+	return next, nil
+}
+
+func (d *daemonFlowAgentRunner) resolveNodeBindingSnapshot(ctx context.Context, req flow.AgentNodeRequest) (flowBindingSnapshot, error) {
+	snap, ok := d.resolveFlowBindingSnapshot()
+	if !ok {
+		return flowBindingSnapshot{}, errors.New("daemon: missing implementer role binding for flow agent node")
+	}
+	d.mu.Lock()
+	profProvider := d.profileProvider
+	qg := d.quotaGuard
+	d.mu.Unlock()
+
+	if strings.TrimSpace(req.EngineID) != "" || strings.TrimSpace(req.ModelID) != "" || strings.TrimSpace(req.Effort) != "" {
+		next, err := applyFlowBindingOverride(d.bundle, profProvider, snap, req.EngineID, req.ModelID, req.Effort)
+		if err != nil {
+			return flowBindingSnapshot{}, fmt.Errorf("daemon: flow node %q model override: %w", req.NodeID, err)
+		}
+		snap = next
+	}
+
+	fbEng := strings.TrimSpace(req.FallbackEngineID)
+	fbMod := strings.TrimSpace(req.FallbackModelID)
+	fbEff := strings.TrimSpace(req.FallbackEffort)
+
+	if req.Strikes >= 2 {
+		if fbEng != "" || fbMod != "" {
+			next, err := applyFlowBindingOverride(d.bundle, profProvider, snap, fbEng, fbMod, fbEff)
+			if err != nil {
+				return flowBindingSnapshot{}, fmt.Errorf("daemon: flow node %q strike-2 fallback: %w", req.NodeID, err)
+			}
+			snap = next
+		} else if arch, hasArch := d.bundle.Routing.Roles[config.RoleArchitect]; hasArch {
+			archEng := strings.TrimSpace(arch.Engine)
+			archMod := strings.TrimSpace(arch.Model)
+			if archEng != "" && (snap.binding.Engine != archEng || snap.binding.Model != archMod) {
+				if engSpec, engOK := d.bundle.Engines.Engines[archEng]; engOK {
+					if derr := checkDisallowedFlowModel(archMod, d.bundle.Routing.DisallowModels); derr == nil {
+						archProfID, archProf := resolveProfileForTarget(d.bundle, profProvider, arch.BehaviorProfile, archEng, archMod)
+						if archProf.EditStrategy.Mode != "read_only" {
+							archBinding := arch
+							archBinding.Engine = archEng
+							archBinding.Model = archMod
+							if archProfID != "" {
+								archBinding.BehaviorProfile = archProfID
+							}
+							archEffort := resolveRoleDefaultEffort(&d.bundle, archBinding)
+							if fbEff != "" && config.IsValidEffortLevel(fbEff) {
+								archEffort = fbEff
+							}
+							snap.binding = archBinding
+							snap.engSpec = engSpec
+							snap.prof = archProf
+							snap.effort = archEffort
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if qg != nil {
+		qCtx := ctx
+		if qCtx == nil {
+			qCtx = context.Background()
+		}
+		st, qerr := qg.CheckBeforeTurn(qCtx, snap.binding.Engine, snap.binding.Model)
+		if errors.Is(qerr, quota.ErrSoftQuotaFallback) || errors.Is(qerr, quota.ErrQuotaExhausted) || (qerr == nil && !st.Allowed) {
+			switched := false
+			if fbEng != "" || fbMod != "" {
+				cand, cerr := applyFlowBindingOverride(d.bundle, profProvider, snap, fbEng, fbMod, fbEff)
+				if cerr != nil {
+					return flowBindingSnapshot{}, fmt.Errorf("daemon: flow node %q quota fallback: %w", req.NodeID, cerr)
+				}
+				if cand.binding.Engine != snap.binding.Engine || cand.binding.Model != snap.binding.Model {
+					snap = cand
+					switched = true
+				}
+			}
+			if !switched {
+				if insp, hasInsp := qg.(quota.BucketPolicyInspector); hasInsp {
+					if pol, found := insp.InspectBucketPolicy(snap.binding.Engine, snap.binding.Model); found {
+						polEng := strings.TrimSpace(pol.FallbackEngine)
+						polMod := strings.TrimSpace(pol.FallbackModel)
+						polEff := strings.TrimSpace(pol.FallbackEffort)
+						if polEng != "" || polMod != "" {
+							next, ferr := applyFlowBindingOverride(d.bundle, profProvider, snap, polEng, polMod, polEff)
+							if ferr != nil {
+								return flowBindingSnapshot{}, fmt.Errorf("daemon: flow node %q bucket quota fallback: %w", req.NodeID, ferr)
+							}
+							snap = next
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return snap, nil
+}
+
 func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) acp.SessionConfig {
 	d.mu.Lock()
 	tok := d.tokens[req.SessionID]
 	snap, hasSnap := d.activeBindings[req.SessionID]
 	d.mu.Unlock()
 	if !hasSnap {
-		if resolved, ok := d.resolveFlowBindingSnapshot(); ok {
+		if resolved, err := d.resolveNodeBindingSnapshot(context.Background(), req); err == nil {
+			snap = resolved
+		} else if resolved, ok := d.resolveFlowBindingSnapshot(); ok {
 			snap = resolved
 		}
 	}
@@ -956,9 +1446,9 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 }
 
 func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.AgentNodeRequest) (res flow.AgentNodeResult, retErr error) {
-	snap, ok := d.resolveFlowBindingSnapshot()
-	if !ok {
-		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
+	snap, err := d.resolveNodeBindingSnapshot(ctx, req)
+	if err != nil {
+		return flow.AgentNodeResult{}, err
 	}
 	worktree := strings.TrimSpace(req.WorktreePath)
 	createScratch := false
@@ -1496,6 +1986,41 @@ func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
 	return false
 }
 
+func validateFlowNodeModelSpec(bundle config.Bundle, nodeID, kind, label, engineID, modelID, effort string) error {
+	if effort != "" && !config.IsValidEffortLevel(effort) {
+		return fmt.Errorf("node %q invalid %seffort %q (must be low, medium, high, xhigh, or max)", nodeID, label, effort)
+	}
+	if engineID == "" && modelID == "" {
+		return nil
+	}
+	if engineID != "" {
+		if _, ok := bundle.Engines.Engines[engineID]; !ok {
+			return fmt.Errorf("node %q references unknown %sengine %q", nodeID, label, engineID)
+		}
+	}
+	if modelID != "" {
+		if err := checkDisallowedFlowModel(modelID, bundle.Routing.DisallowModels); err != nil {
+			return fmt.Errorf("node %q invalid %smodel: %w", nodeID, label, err)
+		}
+	}
+	if kind != "" && kind != flow.NodeKindAgent {
+		return nil
+	}
+	var base flowBindingSnapshot
+	if impl, ok := bundle.Routing.Roles[config.RoleImplementer]; ok {
+		base = flowBindingSnapshot{
+			binding: impl,
+			engSpec: bundle.Engines.Engines[impl.Engine],
+			prof:    bundle.Profiles[impl.BehaviorProfile],
+			effort:  resolveRoleDefaultEffort(&bundle, impl),
+		}
+	}
+	if _, err := applyFlowBindingOverride(bundle, nil, base, engineID, modelID, effort); err != nil {
+		return fmt.Errorf("node %q invalid %smodel configuration: %w", nodeID, label, err)
+	}
+	return nil
+}
+
 func (c *daemonFlowController) prepareNodeSpecs(rawNodes []mcp.FlowNodeSpec, defaultProjectID string) ([]flow.NodeSpec, error) {
 	nodes := make([]flow.NodeSpec, len(rawNodes))
 	for i, n := range rawNodes {
@@ -1520,19 +2045,39 @@ func (c *daemonFlowController) prepareNodeSpecs(rawNodes []mcp.FlowNodeSpec, def
 		if repoPath != "" && !c.isAllowedRepoPath(repoPath) {
 			return nil, fmt.Errorf("node %q repo_path must match a configured project or managed worktree", n.ID)
 		}
+		nodeID := strings.TrimSpace(n.ID)
+		kind := strings.TrimSpace(n.Kind)
+		engineID := strings.TrimSpace(n.Engine)
+		modelID := strings.TrimSpace(n.Model)
+		effort := strings.TrimSpace(n.Effort)
+		fbEngineID := strings.TrimSpace(n.FallbackEngine)
+		fbModelID := strings.TrimSpace(n.FallbackModel)
+		fbEffort := strings.TrimSpace(n.FallbackEffort)
+		if err := validateFlowNodeModelSpec(c.bundle, nodeID, kind, "", engineID, modelID, effort); err != nil {
+			return nil, err
+		}
+		if err := validateFlowNodeModelSpec(c.bundle, nodeID, kind, "fallback_", fbEngineID, fbModelID, fbEffort); err != nil {
+			return nil, err
+		}
 		nodes[i] = flow.NodeSpec{
-			ID:           strings.TrimSpace(n.ID),
-			Kind:         strings.TrimSpace(n.Kind),
-			ProjectID:    pid,
-			RepoPath:     repoPath,
-			LockClass:    strings.TrimSpace(n.LockClass),
-			Backend:      strings.TrimSpace(n.Backend),
-			Title:        strings.TrimSpace(n.Title),
-			PromptSpec:   n.PromptSpec,
-			Argv:         append([]string(nil), n.Argv...),
-			Env:          n.Env,
-			ResourceLock: strings.TrimSpace(n.ResourceLock),
-			DependsOn:    append([]string(nil), n.DependsOn...),
+			ID:               nodeID,
+			Kind:             kind,
+			ProjectID:        pid,
+			RepoPath:         repoPath,
+			LockClass:        strings.TrimSpace(n.LockClass),
+			Backend:          strings.TrimSpace(n.Backend),
+			Title:            strings.TrimSpace(n.Title),
+			PromptSpec:       n.PromptSpec,
+			Argv:             append([]string(nil), n.Argv...),
+			Env:              n.Env,
+			ResourceLock:     strings.TrimSpace(n.ResourceLock),
+			DependsOn:        append([]string(nil), n.DependsOn...),
+			EngineID:         engineID,
+			ModelID:          modelID,
+			Effort:           effort,
+			FallbackEngineID: fbEngineID,
+			FallbackModelID:  fbModelID,
+			FallbackEffort:   fbEffort,
 		}
 	}
 	return nodes, nil
@@ -1934,6 +2479,12 @@ func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunVie
 			LockClass:               n.LockClass,
 			Backend:                 n.Backend,
 			ResourceLock:            n.ResourceLock,
+			Engine:                  n.EngineID,
+			Model:                   n.ModelID,
+			Effort:                  n.Effort,
+			FallbackEngine:          n.FallbackEngineID,
+			FallbackModel:           n.FallbackModelID,
+			FallbackEffort:          n.FallbackEffort,
 			Title:                   n.Title,
 			WorkerSessionID:         n.WorkerSessionID,
 			Status:                  n.Status,
@@ -1962,4 +2513,104 @@ func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunVie
 		Nodes:       nodes,
 		Edges:       edges,
 	}
+}
+
+func newDaemonSwarmEngine(
+	bundle config.Bundle,
+	store *db.Store,
+	stack *executionStack,
+	bus *notify.EventBus,
+	configDir, ipcSock, aceBin string,
+) *swarm.SwarmEngine {
+	var (
+		acpMgr     *acp.WorkerManager
+		mcpSrv     *mcp.Server
+		quotaGuard quota.Guard
+	)
+	if stack != nil {
+		acpMgr = stack.acpMgr
+		mcpSrv = stack.mcpSrv
+		quotaGuard = stack.quotaGuard
+	}
+	if strings.TrimSpace(aceBin) == "" {
+		aceBin = "ace-lab"
+	}
+	if strings.TrimSpace(ipcSock) == "" && strings.TrimSpace(bundle.Daemon.RuntimeDir) != "" {
+		ipcSock = filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
+	}
+
+	resolveProjectPath := func(projectID string) string {
+		pid := strings.TrimSpace(projectID)
+		if pid == "" {
+			return ""
+		}
+		if store != nil {
+			qCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			var rootPath string
+			err := store.Reader().QueryRowContext(qCtx,
+				`SELECT COALESCE(root_path, '') FROM projects WHERE id = ?;`,
+				pid,
+			).Scan(&rootPath)
+			if err == nil {
+				return strings.TrimSpace(rootPath)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					log.Printf("daemon: swarm resolve project path %s: %v", pid, err)
+				}
+				return ""
+			}
+			deleted, derr := store.LoadDeletedProjectIDs(qCtx)
+			if derr != nil {
+				if !errors.Is(derr, context.Canceled) && !errors.Is(derr, context.DeadlineExceeded) {
+					log.Printf("daemon: swarm check deleted project %s: %v", pid, derr)
+				}
+				return ""
+			}
+			if deleted[pid] {
+				return ""
+			}
+		}
+		for _, p := range bundle.Daemon.Projects {
+			if strings.TrimSpace(p.ID) == pid {
+				return strings.TrimSpace(p.RootPath)
+			}
+		}
+		return ""
+	}
+
+	staticPrefixBuilder := func(projectID, worktreePath string, profile config.ModelBehaviorProfile) string {
+		loaded, err := knowledge.LoadSessionKnowledgeForProject(
+			bundle.Daemon.KnowledgeDir,
+			configDir,
+			strings.TrimSpace(worktreePath),
+			strings.TrimSpace(projectID),
+		)
+		if err != nil {
+			log.Printf("daemon: swarm load session knowledge (project=%s): %v", projectID, err)
+			return profile.PromptOverlay.StaticPrefixAddendum
+		}
+		return knowledge.BuildKnowledgeStaticPrefix(profile.PromptOverlay.StaticPrefixAddendum, loaded, false)
+	}
+
+	return swarm.NewSwarmEngine(swarm.Options{
+		DB:                  store,
+		ACP:                 acpMgr,
+		MCP:                 mcpSrv,
+		Quota:               quotaGuard,
+		Bus:                 bus,
+		SwarmCfg:            bundle.Daemon.Swarm,
+		Engines:             bundle.Engines,
+		Routing:             bundle.Routing,
+		Profiles:            bundle.Profiles,
+		ResolveProjectPath:  resolveProjectPath,
+		StaticPrefixBuilder: staticPrefixBuilder,
+		RuntimeDir:          bundle.Daemon.RuntimeDir,
+		ACECommand:          aceBin,
+		IPCSock:             ipcSock,
+		KnowledgeDir:        bundle.Daemon.KnowledgeDir,
+		VendorSkillsDir:     bundle.Daemon.VendorSkillsDir,
+		Clock:               config.RealClock{},
+	})
 }

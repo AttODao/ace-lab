@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 func ctlCommands() []cliCommand {
@@ -412,6 +414,22 @@ func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 	return err
 }
 
+func goCacheDir() string {
+	if d := strings.TrimSpace(os.Getenv("GOCACHE")); d != "" {
+		if d == "off" {
+			return ""
+		}
+		return d
+	}
+	if d := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); d != "" {
+		return filepath.Join(d, "go-build")
+	}
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return filepath.Join(h, ".cache", "go-build")
+	}
+	return ""
+}
+
 func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("ctl gc", flag.ContinueOnError)
 	addr := fs.String("addr", "", "optional running daemon HTTP base URL (calls POST /api/v1/ops/gc)")
@@ -473,10 +491,22 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	if err := store.RebuildFTS(ctx); err != nil {
 		return err
 	}
+	var gocachePrunedFiles int
+	var gocachePrunedBytes int64
+	if cacheDir := goCacheDir(); cacheDir != "" {
+		pf, pb, perr := procutil.PruneGoBuildCache(cacheDir, 7*24*time.Hour, time.Now())
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			log.Printf("ctl gc: prune go build cache %s: %v", cacheDir, perr)
+		}
+		gocachePrunedFiles = pf
+		gocachePrunedBytes = pb
+	}
 	out, merr := json.Marshal(map[string]any{
-		"blobs_deleted":      blobsDeleted,
-		"checkpoints_pruned": 0,
-		"fts_rebuilt":        true,
+		"blobs_deleted":        blobsDeleted,
+		"checkpoints_pruned":   0,
+		"fts_rebuilt":          true,
+		"gocache_pruned_files": gocachePrunedFiles,
+		"gocache_pruned_bytes": gocachePrunedBytes,
 	})
 	if merr != nil {
 		return merr

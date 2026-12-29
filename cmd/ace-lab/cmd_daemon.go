@@ -133,6 +133,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		ship.WithContextHandoffRunner(rewindCtrl),
 	)
 	flowAgentRunner := newDaemonFlowAgentRunner(store, bus, stack.acpMgr, stack.mcpSrv, bundle, stack.configDir, sockPath, aceBin)
+	flowAgentRunner.SetQuotaGuard(stack.quotaGuard)
 	flowSelector := newDaemonFlowSelector(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
 	flowQuotaFn := newDaemonFlowQuotaFn(bundle, stack.quotaGuard)
 	flowOpts := []flow.EngineOption{
@@ -172,13 +173,20 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := stack.mcpSrv.SetFlowController(flowCtrl); err != nil {
 		return fmt.Errorf("daemon: register flow MCP tools: %w", err)
 	}
+	swarmEngine := newDaemonSwarmEngine(bundle, store, stack, bus, stack.configDir, sockPath, aceBin)
+	if err := stack.mcpSrv.SetSwarmController(swarmEngine); err != nil {
+		return fmt.Errorf("daemon: register swarm MCP tools: %w", err)
+	}
 
-	// Recover interrupted sessions and flow runs left by prior crash.
+	// Recover interrupted sessions, flow runs, and swarm runs left by prior crash.
 	if uerr := recoverInterruptedSessions(ctx, store, time.Now().Unix()); uerr != nil {
 		return fmt.Errorf("daemon: recover running sessions: %w", uerr)
 	}
 	if _, _, rerr := flowEngine.RecoverInterruptedRuns(ctx); rerr != nil {
 		return fmt.Errorf("daemon: recover interrupted flow runs: %w", rerr)
+	}
+	if _, serr := swarmEngine.RecoverInterrupted(ctx); serr != nil {
+		return fmt.Errorf("daemon: recover interrupted swarm runs: %w", serr)
 	}
 
 	srv, err := server.New(server.Options{
@@ -197,6 +205,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		GateRunner:     gateRunner,
 		Checkpoints:    cpMgr,
 		Flow:           flowEngine,
+		Swarm:          swarmEngine,
 		StaticFS:       web.StaticFS(),
 		AuthToken:      authToken,
 		AllowedOrigins: bundle.Daemon.AllowedOrigins,
@@ -244,6 +253,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	if cpMgr != nil {
 		sweepDeps.cpMgr = cpMgr
+	}
+	if swarmEngine != nil {
+		sweepDeps.swarmEngine = swarmEngine
 	}
 	startupSweepDeps := sweepDeps
 	startupSweepDeps.srv = nil
@@ -384,9 +396,15 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	phase1Cancel()
 
-	// Phase 2: stop active turns, capture shadow git checkpoints for active git-backed sessions,
-	// and shut down warm ACP workers + local/offload executors in parallel while preserving prompt_queue.
+	// Phase 2: stop active turns, shut down active swarms before warm ACP workers, capture shadow
+	// git checkpoints for active git-backed sessions, and shut down warm ACP workers + local/offload
+	// executors in parallel while preserving prompt_queue.
 	phase2Ctx, phase2Cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if swarmEngine != nil {
+		if swErr := swarmEngine.Shutdown(phase2Ctx); swErr != nil {
+			serveErr = errors.Join(serveErr, swErr)
+		}
+	}
 	if serr := srv.Shutdown(phase2Ctx); serr != nil {
 		serveErr = errors.Join(serveErr, serr)
 	}
@@ -452,14 +470,20 @@ type cpRefCleaner interface {
 	DeleteSessionRefs(ctx context.Context, worktreePath, sessionID string) ([]string, error)
 }
 
+type swarmSweeper interface {
+	ActiveRunCount() int
+	SweepExpiredRuns(ctx context.Context) (int64, error)
+}
+
 type daemonSweepDeps struct {
-	acpMgr     workerStopper
-	workerPool workerPoolInspector
-	cpMgr      cpRefCleaner
-	bus        *notify.EventBus
-	srv        consolidationRunner
-	quotaGuard quota.Guard
-	bundle     *config.Bundle
+	acpMgr      workerStopper
+	workerPool  workerPoolInspector
+	cpMgr       cpRefCleaner
+	bus         *notify.EventBus
+	srv         consolidationRunner
+	quotaGuard  quota.Guard
+	bundle      *config.Bundle
+	swarmEngine swarmSweeper
 }
 
 func mergeDaemonSweepDeps(deps []daemonSweepDeps) daemonSweepDeps {
@@ -485,6 +509,9 @@ func mergeDaemonSweepDeps(deps []daemonSweepDeps) daemonSweepDeps {
 		}
 		if d.bundle != nil {
 			out.bundle = d.bundle
+		}
+		if d.swarmEngine != nil {
+			out.swarmEngine = d.swarmEngine
 		}
 	}
 	return out
@@ -602,6 +629,9 @@ func maybeRunIdleConsolidation(
 		return
 	}
 	if d.srv.IsDraining() {
+		return
+	}
+	if d.swarmEngine != nil && d.swarmEngine.ActiveRunCount() != 0 {
 		return
 	}
 	pool := d.workerPool
@@ -793,7 +823,18 @@ func runDaemonFlowSweeps(
 			}
 		}
 	}
-	maybeRunIdleConsolidation(ctx, store, settings, nowUnix, stderr, mergeDaemonSweepDeps(deps))
+	mergedDeps := mergeDaemonSweepDeps(deps)
+	if mergedDeps.swarmEngine != nil {
+		if _, serr := mergedDeps.swarmEngine.SweepExpiredRuns(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
+			reportDaemonSweepError(stderr, "swarm sweep: %v", serr)
+		}
+	}
+	if store != nil {
+		if _, perr := store.PruneQuotaUsageHourly(ctx, nowUnix-95*86400); perr != nil && !errors.Is(perr, context.Canceled) {
+			reportDaemonSweepError(stderr, "quota usage hourly prune: %v", perr)
+		}
+	}
+	maybeRunIdleConsolidation(ctx, store, settings, nowUnix, stderr, mergedDeps)
 }
 
 func newDaemonFlowRunTerminalHook(store *db.Store, stderr io.Writer) func(ctx context.Context, rv flow.RunView) {
