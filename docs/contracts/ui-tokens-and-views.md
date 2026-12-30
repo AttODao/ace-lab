@@ -133,14 +133,23 @@ match the embedded `.js` files in `StaticFS()` 1:1 and the `<script src="/...">`
 Adding a module requires appending it to `ScriptLoadOrder`, to `index.html`, and to the embedded
 `static/js/` directory in the same change.
 
-## 6. Zero Native `<select>` Invariant
+## 6. Zero Native `<select>` Invariant (whole asset tree)
 
-`index.html` must contain zero native `<select>` elements (case-insensitive match on `<select`).
-Every selector is a custom anchor-positioned dropdown or popover rendered by `js/menus.js`:
-project filter, header project switcher, session menu, composer model popover, workers/quota
-popover, Flow run selector, and the phone composer sheet. The only `<select>` allowed anywhere in
-the asset tree is the programmatically generated rewind turn picker inside the rewind modal
-markup; it must never be moved into `index.html`.
+The entire embedded asset tree (`index.html`, `app.css`, `app.js`, and every `js/*.js` module)
+contains **zero** native `<select>` markup: a case-insensitive search for `<select` across all
+`.html` and `.js` files returns no match, and no code path creates a `select` element at runtime.
+Every selector is a custom borderless control:
+
+- Anchor-positioned dropdowns / popovers rendered by `js/menus.js`: project filter, header
+  project switcher, session menu, composer model popover, workers/quota popover, and the phone
+  composer sheet.
+- Segmented `role="radiogroup"` button groups rendered by `js/modals.js`: the Rewind turn picker
+  (`.seg-group.rewind-turn-group` + `.seg-btn`, `data-action="rewind-select-turn"`) and the
+  Projects accent / category pickers (`PROJECT_ACCENT_OPTIONS` / `PROJECT_CATEGORY_OPTIONS` via
+  `projectSegButtonsHTML`, `data-action="modal-seg-select"`, `data-seg-for` groups synchronized
+  by `syncModalSegGroup`).
+
+There is no exception to this rule: the Rewind turn picker is a button group, never a `<select>`.
 
 ## 7. WCAG 2.1 Rules
 
@@ -190,11 +199,89 @@ Modal invariants:
 
 - Opened through `AceLab.openModal('rewind', { turnSeq })`; reachable from the session menu, the
   chat timeline header, and the message context menu.
-- With more than one checkpoint, the modal renders a turn picker (`#rewind-turn-select`) and
-  re-runs `preview` for the selected turn; with a single checkpoint the picker is omitted.
+- **`preview` is fetched automatically on open**, never through a button: the modal renders from
+  the checkpoint's cached `changed_files_text` / `agent_created_untracked` / `skipped_paths`
+  first, then awaits `POST .../rewind { mode: "preview" }` and replaces the lists with the
+  server's `affected_files` (falling back to `deleted_files`), `agent_created_untracked`, and
+  `skipped_paths`. A failed preview surfaces the error as a toast and leaves the cached lists in
+  place.
+- The modal body renders three escaped preview sections — **Affected files**, **Agent-created
+  untracked files to remove**, and **Skipped paths (not restored: >2 MiB, build outputs, result
+  symlinks, submodules)** — plus a non-interactive **preserved untracked** note stating that
+  pre-existing untracked files (e.g. `.env`) are left untouched. Empty lists render the localized
+  `rewind.none` placeholder instead of an empty `<ul>`.
+- With more than one checkpoint, the modal renders a custom borderless turn picker
+  (`.rewind-turn-picker` + `.seg-group.rewind-turn-group` of `.seg-btn` buttons,
+  `data-action="rewind-select-turn"`) and re-opens/re-runs `preview` for the selected turn; with a
+  single checkpoint the picker is omitted.
 - With no checkpoints the modal renders an empty state ("No checkpoints recorded for this
   session.") and no action buttons.
+- **Execution controls** are exactly three custom borderless mode buttons
+  (`.rewind-mode-btn` with `.rewind-mode-code` / `.rewind-mode-both` /
+  `.rewind-mode-context`, `data-action="do-rewind"`, `data-mode`, `data-turn`), each showing a
+  localized title and one-line description: `code_only`, `both`, `context_only`. `both` also
+  renders the `rewind.both_hint` line explaining that it stops the active ACP worker and replays
+  pruned turns into a fresh session.
+- **Read-only side sessions disable the modal**: when the active session is a side session
+  (`source`/`task_kind == "side_session"`, `isSideSession`, or the open side-session drawer
+  targets it), the modal renders only `.rewind-readonly-note` and a Close button — no preview
+  fetch, no turn picker, and no mode buttons. The server independently rejects side-session
+  rewind with `422 side_session_read_only`.
 - Rewind is refused server-side for archived (`session_archived`) and busy (`session_busy`)
   sessions; the UI surfaces the error as a toast.
+- **i18n**: every rewind label resolves through `tr(key, fallback, vars)` against the `rewind.*`
+  namespace, and the `rewind.*` entries present in `AceLab.I18N.en` and `AceLab.I18N.ja` are
+  strict 1:1 (`title`, `title_turn`, `no_checkpoints`, `side_session_disabled`, `turn_label`,
+  `turn_item`, `preview_heading`, `preview_loading`, `preview_error`, `affected_files`,
+  `agent_untracked`, `preserved_untracked`, `skipped_paths`, `none`, `mode_heading`,
+  `mode_code_only`, `mode_code_only_desc`, `mode_both`, `mode_both_desc`, `mode_context_only`,
+  `mode_context_only_desc`, `run_btn`).
 - The four mode identifiers above are the complete set: no additional mode may be introduced
   without updating this contract, the modal, and the server validation.
+
+## 10. Safe DOM Construction, URL Sanitization & Event Delegation
+
+The SPA is zero-build (no bundler, no framework, no template engine), so every DOM write goes
+through primitives exported on `window.AceLab` from `js/core.js`.
+
+- **`AceLab.el(tag, props, ...children)`** (internal `buildEl`) — safe element builder.
+  - String and number children always become **text nodes** (auto-escaped, never parsed as HTML).
+  - `on*` props must be **functions** and are attached with `addEventListener`; inline handler
+    strings are dropped, and `setSafeAttr` refuses any attribute whose name starts with `on`.
+  - `href`, `src`, `action`, `formaction`, `poster`, `xlink:href`, and `data` are routed through
+    `sanitizeHref`, and the attribute is removed when the URL is unsafe. `style` strings
+    containing `javascript:` or `expression(` are rejected.
+  - Structured props: `className`/`class`, `text`/`textContent`, `dataset`, `attrs`, and an
+    object `style`.
+  - Legacy compatibility: `AceLab.el('modal-box')` (one non-tag string, no props, no children)
+    resolves `document.getElementById('modal-box')`.
+- **`AceLab.sanitizeHref(rawURL, opts)`** — entity-aware URL scheme sanitizer. It decodes HTML
+  entities **twice** (numeric decimal/hex plus a named-entity table), strips ASCII control
+  characters and invisible Unicode spacing/format characters, and re-checks a percent-decoded
+  probe. Allowlist: `https:`, `http:`, `mailto:`, in-page `#` anchors, and internal
+  `/api/v1/blobs/<64 hex>` URLs. Every other scheme (`javascript:`, `vbscript:`, `data:`,
+  `file:`, `blob:`), protocol-relative `//host`, and bare relative path returns `''`.
+  `{ allowDataImage: true }` additionally permits inline PNG data URLs and is used only for `img`
+  `src`.
+- **`AceLab.delegateEvent(root, eventType, selector, handler)`** — safe delegation helper: it
+  resolves `ev.target.closest(selector)`, verifies the match lives inside `root`, then calls
+  `handler(ev, matchedElement)`; it returns an unsubscribe function.
+- **`js/markdown.js`** applies the same hardening independently for rendered Markdown:
+  `decodeHrefEntities` (two passes, so double-encoded payloads such as `&amp;#106;avascript:` are
+  caught) plus `HREF_STRIP_RE` control/invisible-character stripping run **before** the scheme
+  check in both `sanitizeExternalHref` (strict `http`/`https`/`mailto` + `#` + internal blob
+  allowlist) and `parseFileLinkTarget` (rejects any explicit scheme, protocol-relative `//`, and
+  empty targets while still resolving `file://` and workspace-relative paths).
+
+## 11. Zero Inline Handlers & Single-Source Rendering
+
+- **Zero inline `onclick=` (or any other `on*`) attributes**: a search for `onclick=` across the
+  whole embedded asset tree returns no match. Interaction is declared as `data-action="..."`
+  markup and dispatched through `AceLab.actions` (registered with `AceLab.registerActions`) by
+  the delegated click handler in `app.js`.
+- **Single-source session rendering, zero DOM cloning**: session rows are produced by exactly one
+  builder, `buildSessionRowHTML(s, isAttnSection)` in `js/sidebar_sessions.js`, and the resulting
+  HTML is written to both the desktop `#sidebar-sections` host and the phone
+  `#phone-sessions-host` (through `setHTMLIfChanged` for idempotent writes). The asset tree
+  contains **zero** `cloneNode` calls: no code path duplicates a live DOM subtree to render a
+  second surface.

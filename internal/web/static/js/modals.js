@@ -99,6 +99,8 @@
     if (monoEl) monoEl.value = draft.mono;
     if (accentEl && draft.accent) accentEl.value = draft.accent;
     if (catEl && draft.category) catEl.value = draft.category;
+    if (draft.accent) syncModalSegGroup('proj-add-accent', draft.accent);
+    if (draft.category) syncModalSegGroup('proj-add-category', draft.category);
     if (errEl) errEl.textContent = draft.error;
 
     const linkSet = new Set(Array.isArray(draft.defaultLinks) ? draft.defaultLinks : []);
@@ -1652,42 +1654,169 @@
     renderPaletteSessionsList(raw.filter(isSessionVisibleInList), q);
   }
 
+  /* Rewind modal helpers: custom borderless pickers only, 4-mode parity, escaped preview lists. */
+  const REWIND_MODES = [
+    {
+      mode: 'code_only',
+      cls: 'rewind-mode-code',
+      titleKey: 'rewind.mode_code_only',
+      title: 'Restore Code Only',
+      descKey: 'rewind.mode_code_only_desc',
+      desc: 'Restores worktree files to this checkpoint while keeping chat context and prompt queue.'
+    },
+    {
+      mode: 'both',
+      cls: 'rewind-mode-both',
+      titleKey: 'rewind.mode_both',
+      title: 'Restore Code & Context',
+      descKey: 'rewind.mode_both_desc',
+      desc: 'Stops the active ACP worker and rewinds both worktree files and conversation history.'
+    },
+    {
+      mode: 'context_only',
+      cls: 'rewind-mode-context',
+      titleKey: 'rewind.mode_context_only',
+      title: 'Rewind Context Only',
+      descKey: 'rewind.mode_context_only_desc',
+      desc: 'Rewinds conversation context and queue without modifying worktree files.'
+    }
+  ];
+
+  const PROJECT_ACCENT_OPTIONS = ['aqua', 'green', 'blue', 'yellow', 'orange', 'purple', 'red', 'neutral'];
+  const PROJECT_CATEGORY_OPTIONS = ['app', 'os', 'hw', 'game', 'personal'];
+
+  function isRewindReadOnlySession(opts) {
+    const sess = activeSessionObj();
+    if (opts && opts.isSideSession) return true;
+    if (sess && (String(sess.source || '') === 'side_session' || String(sess.task_kind || '') === 'side_session')) {
+      return true;
+    }
+    if (
+      state.sideSessionOpen &&
+      state.sideSessionId &&
+      String(state.sideSessionId) === String(state.currentSessionId || '')
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function rewindPathList(items) {
+    if (!Array.isArray(items)) return [];
+    return items
+      .map((v) => String(v === undefined || v === null ? '' : v).trim())
+      .filter(Boolean);
+  }
+
+  function rewindListHTML(items) {
+    const list = rewindPathList(items);
+    if (list.length === 0) {
+      return `<div class="rewind-list-empty">${esc(tr('rewind.none', 'none'))}</div>`;
+    }
+    return `<ul class="rewind-list">${list.map((v) => `<li>${esc(v)}</li>`).join('')}</ul>`;
+  }
+
+  function rewindPreviewSectionHTML(label, items) {
+    return `<section class="rewind-section">
+      <div class="rewind-section-label">${esc(label)}</div>
+      ${rewindListHTML(items)}
+    </section>`;
+  }
+
+  function rewindTurnButtonsHTML(cps, turnSeq) {
+    const ordered = cps.slice().sort((a, b) => Number(a && a.turn_seq ? a.turn_seq : 0) - Number(b && b.turn_seq ? b.turn_seq : 0));
+    return ordered.map((c) => {
+      const ts = Number(c && c.turn_seq ? c.turn_seq : 0);
+      const active = ts === Number(turnSeq);
+      const title = tr('rewind.turn_option_title', 'Preview rewind to turn #{turn}', { turn: ts });
+      return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="rewind-select-turn" data-turn="${esc(ts)}" title="${esc(title)}">${esc(tr('rewind.turn_option', 'Turn #{turn}', { turn: ts }))}</button>`;
+    }).join('');
+  }
+
+  function projectSegButtonsHTML(targetId, values, current) {
+    const cur = String(current || '');
+    return values.map((v) => {
+      const active = String(v) === cur;
+      return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="modal-seg-select" data-target-id="${esc(targetId)}" data-val="${esc(v)}">${esc(v)}</button>`;
+    }).join('');
+  }
+
+  function syncModalSegGroup(targetId, value) {
+    if (!targetId) return;
+    const box = el('modal-box');
+    const groups = box && typeof box.querySelectorAll === 'function'
+      ? Array.from(box.querySelectorAll(`[data-seg-for="${targetId}"]`))
+      : [];
+    for (const group of groups) {
+      if (!group || typeof group.querySelectorAll !== 'function') continue;
+      for (const btn of Array.from(group.querySelectorAll('.seg-btn'))) {
+        if (!btn) continue;
+        const isMatch = Boolean(btn.dataset && String(btn.dataset.val) === String(value));
+        if (btn.classList) btn.classList.toggle('active', isMatch);
+        if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+      }
+    }
+  }
+
   /* Centered Modals: lightbox, palette, rewind, flow-create, file-preview, projects, auth */
   AceLab.registerModal('rewind', {
     render: async (extra) => {
+      const opts = extra && typeof extra === 'object' ? extra : {};
+      const plainHeading = `<div class="modal-title" id="modal-title-heading"><span>${esc(tr('rewind.title', 'Rewind Checkpoint'))}</span>${modalCloseBtnHTML()}</div>`;
+      if (isRewindReadOnlySession(opts)) {
+        return `${plainHeading}
+          <div class="modal-warn-box rewind-readonly-note" role="status">${esc(tr('rewind.side_session_disabled', 'Rewind is disabled for read-only side sessions.'))}</div>
+          <div class="btn-row modal-foot"><button type="button" class="btn ghost" data-action="close-modal">${esc(tr('rewind.close', 'Close'))}</button></div>`;
+      }
       const sess = activeSessionObj();
       const cps = Array.isArray(state.checkpoints) ? state.checkpoints : [];
       if (!sess || !cps.length) {
-        return `<div class="modal-title" id="modal-title-heading"><span>Rewind Checkpoint</span>${modalCloseBtnHTML()}</div><div class="sb-empty">No checkpoints recorded for this session.</div>`;
+        return `${plainHeading}<div class="sb-empty">${esc(tr('rewind.no_checkpoints', 'No checkpoints recorded for this session.'))}</div>`;
       }
-      const reqTurn = extra && Number(extra.turnSeq) > 0 ? Number(extra.turnSeq) : 0;
-      const targetCP = (reqTurn > 0 ? cps.find((c) => c.turn_seq === reqTurn) : null) || cps[0];
-      const turnSeq = reqTurn > 0 ? reqTurn : targetCP.turn_seq;
+      const reqTurn = Number(opts.turnSeq) > 0 ? Number(opts.turnSeq) : 0;
+      const targetCP = (reqTurn > 0 ? cps.find((c) => Number(c.turn_seq) === reqTurn) : null) || cps[0];
+      const turnSeq = reqTurn > 0 ? reqTurn : Number(targetCP.turn_seq) || 0;
 
-      let skipped = targetCP && Array.isArray(targetCP.skipped_paths) ? targetCP.skipped_paths : [];
+      let affected = rewindPathList(String(targetCP.changed_files_text || '').replace(/\r\n/g, '\n').split('\n'));
+      let untracked = rewindPathList(targetCP.agent_created_untracked);
+      let skipped = rewindPathList(targetCP.skipped_paths);
       try {
         const prev = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sess.id)}/rewind`, {
           method: 'POST',
           json: { turn_seq: turnSeq, mode: 'preview' }
         });
-        if (prev && Array.isArray(prev.skipped_paths)) skipped = prev.skipped_paths;
+        if (prev && typeof prev === 'object') {
+          if (Array.isArray(prev.skipped_paths)) skipped = rewindPathList(prev.skipped_paths);
+          if (Array.isArray(prev.agent_created_untracked)) untracked = rewindPathList(prev.agent_created_untracked);
+          if (Array.isArray(prev.affected_files)) affected = rewindPathList(prev.affected_files);
+          else if (Array.isArray(prev.deleted_files)) affected = rewindPathList(prev.deleted_files);
+        }
       } catch (err) {
         showToast(err.message, true);
       }
-      const skippedText = skipped.length ? skipped.join(', ') : 'none';
-      const turnOpts = cps.length > 1
-        ? `<label class="row-sub" for="rewind-turn-select">Target checkpoint turn</label>
-           <select class="proj-select" id="rewind-turn-select">${cps.map((c) => `<option value="${c.turn_seq}"${c.turn_seq === turnSeq ? ' selected' : ''}>Turn #${c.turn_seq}</option>`).join('')}</select>`
+
+      const heading = `<div class="modal-title" id="modal-title-heading"><span>${esc(tr('rewind.title_turn', 'Rewind Checkpoint (Turn #{turn})', { turn: turnSeq }))}</span>${modalCloseBtnHTML()}</div>`;
+      const turnPickerHTML = cps.length > 1
+        ? `<div class="rewind-turn-picker">
+            <div class="row-sub" id="rewind-turn-picker-label">${esc(tr('rewind.target_turn', 'Target checkpoint turn'))}</div>
+            <div class="seg-group rewind-turn-group" role="radiogroup" aria-labelledby="rewind-turn-picker-label">${rewindTurnButtonsHTML(cps, turnSeq)}</div>
+          </div>`
         : '';
-      return `<div class="modal-title" id="modal-title-heading"><span>Rewind Checkpoint (Turn #${turnSeq})</span>${modalCloseBtnHTML()}</div>
-        ${turnOpts}
-        <div class="row-sub">Restore Both stops the active worker and replays pruned turns into a fresh session.</div>
-        <div class="modal-warn-box">Skipped paths (not restored): ${esc(skippedText)}</div>
-        <div class="btn-row">
-          <button type="button" class="btn soft-ok" data-action="do-rewind" data-mode="code_only" data-turn="${turnSeq}">Code Only</button>
-          <button type="button" class="btn soft-aqua" data-action="do-rewind" data-mode="both" data-turn="${turnSeq}">Restore Both</button>
-          <button type="button" class="btn" data-action="do-rewind" data-mode="context_only" data-turn="${turnSeq}">Context Only</button>
-        </div>`;
+      const modeButtonsHTML = REWIND_MODES.map((m) => `<button type="button" class="btn rewind-mode-btn ${m.cls}" data-action="do-rewind" data-mode="${esc(m.mode)}" data-turn="${esc(turnSeq)}" title="${esc(tr(m.descKey, m.desc))}">
+            <span class="rewind-mode-title">${esc(tr(m.titleKey, m.title))}</span>
+            <span class="rewind-mode-desc">${esc(tr(m.descKey, m.desc))}</span>
+          </button>`).join('');
+
+      return `${heading}
+        ${turnPickerHTML}
+        <div class="row-sub">${esc(tr('rewind.both_hint', 'Restore Code & Context stops the active ACP worker and replays pruned turns into a fresh session.'))}</div>
+        <div class="rewind-preview">
+          ${rewindPreviewSectionHTML(tr('rewind.affected_files', 'Affected files'), affected)}
+          ${rewindPreviewSectionHTML(tr('rewind.agent_untracked', 'Agent-created untracked files to remove'), untracked)}
+          <div class="rewind-note">${esc(tr('rewind.preserved_untracked', 'Pre-existing untracked files (e.g. .env) are preserved untouched.'))}</div>
+          ${rewindPreviewSectionHTML(tr('rewind.skipped_paths', 'Skipped paths (not restored: >2 MiB, build outputs, result symlinks, submodules)'), skipped)}
+        </div>
+        <div class="rewind-mode-list" role="group" aria-label="${esc(tr('rewind.modes_aria', 'Rewind mode'))}">${modeButtonsHTML}</div>`;
     }
   });
 
@@ -1957,27 +2086,14 @@
               <input type="text" class="modal-input" id="proj-add-mono" placeholder="${esc(tr('projects.mono_placeholder', 'auto-derived'))}" maxlength="3" autocomplete="off" />
             </div>
             <div>
-              <label class="row-sub" for="proj-add-accent">${esc(tr('projects.accent_label', 'Accent color'))}</label>
-              <select class="proj-select" id="proj-add-accent">
-                <option value="aqua">aqua</option>
-                <option value="green">green</option>
-                <option value="blue">blue</option>
-                <option value="yellow">yellow</option>
-                <option value="orange">orange</option>
-                <option value="purple">purple</option>
-                <option value="red">red</option>
-                <option value="neutral">neutral</option>
-              </select>
+              <div class="row-sub" id="proj-add-accent-label">${esc(tr('projects.accent_label', 'Accent color'))}</div>
+              <input type="hidden" id="proj-add-accent" value="aqua" />
+              <div class="seg-group proj-add-seg-group" role="radiogroup" aria-labelledby="proj-add-accent-label" data-seg-for="proj-add-accent">${projectSegButtonsHTML('proj-add-accent', PROJECT_ACCENT_OPTIONS, 'aqua')}</div>
             </div>
             <div>
-              <label class="row-sub" for="proj-add-category">${esc(tr('projects.category_label', 'Category'))}</label>
-              <select class="proj-select" id="proj-add-category">
-                <option value="app">app</option>
-                <option value="os">os</option>
-                <option value="hw">hw</option>
-                <option value="game">game</option>
-                <option value="personal">personal</option>
-              </select>
+              <div class="row-sub" id="proj-add-category-label">${esc(tr('projects.category_label', 'Category'))}</div>
+              <input type="hidden" id="proj-add-category" value="app" />
+              <div class="seg-group proj-add-seg-group" role="radiogroup" aria-labelledby="proj-add-category-label" data-seg-for="proj-add-category">${projectSegButtonsHTML('proj-add-category', PROJECT_CATEGORY_OPTIONS, 'app')}</div>
             </div>
           </div>
           ${defaultLinksSection}
@@ -2461,6 +2577,19 @@
     'open-projects-modal': () => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       openModal('projects').catch((err) => showToast(err.message, true));
+    },
+    'modal-seg-select': (target) => {
+      const targetId = String((target && target.dataset && target.dataset.targetId) || '').trim();
+      const val = String((target && target.dataset && target.dataset.val) || '').trim();
+      if (!targetId || !val || (target && target.disabled)) return;
+      const hiddenEl = el(targetId);
+      if (hiddenEl) hiddenEl.value = val;
+      syncModalSegGroup(targetId, val);
+    },
+    'rewind-select-turn': (target) => {
+      const turn = Number((target && target.dataset && target.dataset.turn) || 0);
+      if (!(turn > 0)) return;
+      openModal('rewind', { turnSeq: turn }).catch((err) => showToast(err.message, true));
     },
     'submit-create-project': () => {
       if (creatingProject) return;

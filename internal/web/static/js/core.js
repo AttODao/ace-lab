@@ -1323,7 +1323,29 @@
       'swarm.toast.load_failed': 'Failed to load swarms',
       'swarm.toast.refresh_failed': 'Failed to refresh swarms',
       'swarm.toast.detail_failed': 'Failed to load swarm detail',
-      'swarm.toast.open_session_failed': 'Failed to open session'
+      'swarm.toast.open_session_failed': 'Failed to open session',
+      'rewind.title': 'Rewind',
+      'rewind.title_turn': 'Rewind to Turn #{turn}',
+      'rewind.no_checkpoints': 'No checkpoints recorded for this session.',
+      'rewind.side_session_disabled': 'Rewind is unavailable for side sessions.',
+      'rewind.turn_label': 'Checkpoint turn',
+      'rewind.turn_item': 'Turn #{turn}',
+      'rewind.preview_heading': 'Preview (dry run)',
+      'rewind.preview_loading': 'Running preview…',
+      'rewind.preview_error': 'Preview failed: {message}',
+      'rewind.affected_files': 'Affected files',
+      'rewind.agent_untracked': 'Agent-created untracked files',
+      'rewind.preserved_untracked': 'Preserved untracked files',
+      'rewind.skipped_paths': 'Skipped paths (not restored)',
+      'rewind.none': 'None',
+      'rewind.mode_heading': 'Rewind mode',
+      'rewind.mode_code_only': 'Code Only',
+      'rewind.mode_code_only_desc': 'Restore workspace files from the checkpoint only; conversation context is untouched.',
+      'rewind.mode_both': 'Restore Both',
+      'rewind.mode_both_desc': 'Stop the active worker, restore files, and replay pruned turns into a fresh session.',
+      'rewind.mode_context_only': 'Context Only',
+      'rewind.mode_context_only_desc': 'Rewind conversation context only; workspace files are untouched.',
+      'rewind.run_btn': 'Run Rewind'
     },
     ja: {
       'nav.chat': 'チャット',
@@ -2327,7 +2349,29 @@
       'swarm.toast.load_failed': 'スウォーム一覧の読み込みに失敗しました',
       'swarm.toast.refresh_failed': 'スウォーム一覧の更新に失敗しました',
       'swarm.toast.detail_failed': 'スウォーム詳細の読み込みに失敗しました',
-      'swarm.toast.open_session_failed': 'セッションを開けませんでした'
+      'swarm.toast.open_session_failed': 'セッションを開けませんでした',
+      'rewind.title': '巻き戻し',
+      'rewind.title_turn': 'ターン #{turn} へ巻き戻し',
+      'rewind.no_checkpoints': 'このセッションにはチェックポイントが記録されていません。',
+      'rewind.side_session_disabled': 'サイドセッションでは巻き戻しを利用できません。',
+      'rewind.turn_label': 'チェックポイントのターン',
+      'rewind.turn_item': 'ターン #{turn}',
+      'rewind.preview_heading': 'プレビュー（ドライラン）',
+      'rewind.preview_loading': 'プレビューを実行中…',
+      'rewind.preview_error': 'プレビューに失敗しました: {message}',
+      'rewind.affected_files': '影響を受けるファイル',
+      'rewind.agent_untracked': 'エージェントが作成した未追跡ファイル',
+      'rewind.preserved_untracked': '保持される未追跡ファイル',
+      'rewind.skipped_paths': 'スキップされたパス（復元されません）',
+      'rewind.none': 'なし',
+      'rewind.mode_heading': '巻き戻しモード',
+      'rewind.mode_code_only': 'コードのみ',
+      'rewind.mode_code_only_desc': 'チェックポイントのワークスペースファイルだけを復元し、会話コンテキストは変更しません。',
+      'rewind.mode_both': 'コードとコンテキストを復元',
+      'rewind.mode_both_desc': '実行中のワーカーを停止し、ファイルを復元して、切り詰めたターンを新しいセッションへ再生します。',
+      'rewind.mode_context_only': 'コンテキストのみ',
+      'rewind.mode_context_only_desc': '会話コンテキストだけを巻き戻し、ワークスペースのファイルは変更しません。',
+      'rewind.run_btn': '巻き戻しを実行'
     }
   };
 
@@ -2594,6 +2638,295 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  /* ===== Safe URL sanitization, safe DOM builder, and safe event delegation ===== */
+
+  // ASCII control characters plus invisible Unicode spacing/format characters that
+  // browsers strip or ignore when parsing a URL scheme ("java\tscript:", "java\u200Bscript:").
+  const HREF_STRIP_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]+/g;
+
+  const HREF_NAMED_ENTITIES = {
+    colon: ':', tab: '\t', newline: '\n', amp: '&', lt: '<', gt: '>',
+    quot: '"', apos: "'", sol: '/', bsol: '\\', period: '.', percnt: '%',
+    num: '#', quest: '?', equals: '=', semi: ';', nbsp: ' '
+  };
+
+  function decodeHrefEntitiesOnce(str) {
+    return String(str).replace(/&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,10});?/g, (match, body) => {
+      if (body.charCodeAt(0) === 35 /* # */) {
+        const isHex = body.charCodeAt(1) === 120 || body.charCodeAt(1) === 88;
+        const code = Number.parseInt(isHex ? body.slice(2) : body.slice(1), isHex ? 16 : 10);
+        if (!Number.isFinite(code) || code < 0 || code > 0x10FFFF) return match;
+        try {
+          return String.fromCodePoint(code);
+        } catch (err) {
+          return match;
+        }
+      }
+      const named = HREF_NAMED_ENTITIES[body.toLowerCase()];
+      return named === undefined ? match : named;
+    });
+  }
+
+  // Decode HTML entities (twice, so double-encoded payloads are caught) and strip
+  // control / invisible characters before any scheme inspection.
+  function normalizeHrefCandidate(rawURL) {
+    let s = String(rawURL === null || rawURL === undefined ? '' : rawURL);
+    s = decodeHrefEntitiesOnce(decodeHrefEntitiesOnce(s));
+    return s.replace(HREF_STRIP_RE, '').trim();
+  }
+
+  // Allows only https://, http://, mailto:, in-page "#" anchors, and internal
+  // /api/v1/blobs/<64 hex> URLs. Every other scheme (javascript:, vbscript:, data:,
+  // file:, blob:, protocol-relative //host, relative paths) returns ''.
+  // Pass { allowDataImage: true } to additionally allow inline PNG data URLs (img src).
+  function sanitizeHref(rawURL, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const rawStr = String(rawURL === null || rawURL === undefined ? '' : rawURL);
+    const cleaned = normalizeHrefCandidate(rawStr);
+    if (!cleaned) return '';
+
+    // Percent-decoded probe: catches "%6Aavascript:" style obfuscation.
+    let probe = cleaned;
+    try {
+      probe = decodeURIComponent(cleaned);
+    } catch (err) {
+      // Keep the raw probe when percent-decoding fails.
+    }
+    probe = probe.replace(HREF_STRIP_RE, '').trim();
+    if (!probe) return '';
+
+    const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(probe);
+    if (scheme) {
+      const proto = scheme[1].toLowerCase();
+      if (proto === 'https' || proto === 'http' || proto === 'mailto') {
+        // Reject control characters smuggled into an otherwise allowed scheme.
+        if (/[\u0000-\u001F\u007F]/.test(rawStr)) return '';
+        return cleaned;
+      }
+      if (proto === 'data') {
+        if (options.allowDataImage && /^data:image\/png;base64,[a-zA-Z0-9+/=]+$/i.test(probe)) {
+          return probe;
+        }
+        return '';
+      }
+      return '';
+    }
+
+    if (cleaned.startsWith('#')) return cleaned;
+    if (/^\/api\/v1\/blobs\/[0-9a-f]{64}$/i.test(cleaned)) return cleaned;
+    return '';
+  }
+
+  const HTML_TAG_NAMES = new Set([
+    'a', 'abbr', 'address', 'area', 'article', 'aside', 'audio', 'b', 'base', 'bdi', 'bdo',
+    'blockquote', 'body', 'br', 'button', 'canvas', 'caption', 'cite', 'code', 'col', 'colgroup',
+    'data', 'datalist', 'dd', 'del', 'details', 'dfn', 'dialog', 'div', 'dl', 'dt', 'em',
+    'embed', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+    'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'i', 'iframe', 'img', 'input',
+    'ins', 'kbd', 'label', 'legend', 'li', 'link', 'main', 'map', 'mark', 'menu', 'meta',
+    'meter', 'nav', 'noscript', 'object', 'ol', 'optgroup', 'option', 'output', 'p', 'param',
+    'picture', 'pre', 'progress', 'q', 'rp', 'rt', 'ruby', 's', 'samp', 'script', 'section',
+    'select', 'slot', 'small', 'source', 'span', 'strong', 'style', 'sub', 'summary', 'sup',
+    'table', 'tbody', 'td', 'template', 'textarea', 'tfoot', 'th', 'thead', 'time', 'title',
+    'tr', 'track', 'u', 'ul', 'var', 'video', 'wbr'
+  ]);
+
+  const URL_ATTR_NAMES = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href', 'data']);
+
+  function camelToKebab(name) {
+    return String(name).replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+  }
+
+  function createShimNode(tag) {
+    const upper = String(tag || 'div').toUpperCase();
+    return {
+      tagName: upper,
+      nodeName: upper,
+      nodeType: 1,
+      className: '',
+      id: '',
+      textContent: '',
+      children: [],
+      attributes: Object.create(null),
+      dataset: {},
+      style: {},
+      listeners: Object.create(null),
+      setAttribute(k, v) { this.attributes[String(k)] = String(v); },
+      getAttribute(k) {
+        const key = String(k);
+        return Object.prototype.hasOwnProperty.call(this.attributes, key) ? this.attributes[key] : null;
+      },
+      removeAttribute(k) { delete this.attributes[String(k)]; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(type, fn) {
+        const arr = this.listeners[type] || (this.listeners[type] = []);
+        arr.push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = this.listeners[type];
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+        contains() { return false; }
+      }
+    };
+  }
+
+  // Writes an attribute, blocking inline event handlers and unsafe URL values.
+  function setSafeAttr(node, name, value) {
+    if (!node || typeof node.setAttribute !== 'function') return;
+    const raw = String(name);
+    const lname = raw.toLowerCase();
+    if (lname.startsWith('on')) return;
+    let out = value;
+    if (URL_ATTR_NAMES.has(lname)) {
+      const safe = sanitizeHref(value, lname === 'src' ? { allowDataImage: true } : undefined);
+      if (!safe) {
+        if (typeof node.removeAttribute === 'function') node.removeAttribute(raw);
+        return;
+      }
+      out = safe;
+    } else if (lname === 'style') {
+      const styleStr = String(value);
+      if (/javascript:|expression\s*\(/i.test(styleStr)) return;
+      out = styleStr;
+    }
+    node.setAttribute(raw, String(out));
+  }
+
+  function appendSafeChild(node, child, doc) {
+    if (child === null || child === undefined || child === false || child === true) return;
+    if (Array.isArray(child)) {
+      for (const item of child) appendSafeChild(node, item, doc);
+      return;
+    }
+    if (typeof child === 'string' || typeof child === 'number') {
+      const text = String(child);
+      if (doc && typeof doc.createTextNode === 'function' && typeof node.appendChild === 'function') {
+        node.appendChild(doc.createTextNode(text));
+      } else if (typeof node.appendChild === 'function') {
+        node.appendChild(text);
+        node.textContent = String(node.textContent || '') + text;
+      }
+      return;
+    }
+    if (typeof node.appendChild === 'function') node.appendChild(child);
+  }
+
+  function applyElProps(node, props, doc) {
+    for (const key of Object.keys(props)) {
+      const value = props[key];
+      if (value === null || value === undefined || value === false) continue;
+      if (key === 'className' || key === 'class') {
+        if (typeof value === 'string') node.className = value;
+        continue;
+      }
+      if (key === 'text' || key === 'textContent') {
+        node.textContent = String(value);
+        continue;
+      }
+      if (key === 'dataset' && typeof value === 'object') {
+        for (const dk of Object.keys(value)) {
+          const dv = value[dk];
+          if (dv === null || dv === undefined) continue;
+          if (node.dataset) node.dataset[dk] = String(dv);
+          setSafeAttr(node, `data-${camelToKebab(dk)}`, dv);
+        }
+        continue;
+      }
+      if (key === 'attrs' && typeof value === 'object') {
+        for (const ak of Object.keys(value)) {
+          const av = value[ak];
+          if (av === null || av === undefined || av === false) continue;
+          setSafeAttr(node, ak, av);
+        }
+        continue;
+      }
+      if (key === 'style' && typeof value === 'object') {
+        for (const sk of Object.keys(value)) {
+          const sv = value[sk];
+          if (sv === null || sv === undefined) continue;
+          if (node.style && typeof node.style.setProperty === 'function') {
+            node.style.setProperty(sk, String(sv));
+          } else if (node.style) {
+            node.style[sk] = String(sv);
+          }
+        }
+        continue;
+      }
+      if (/^on[A-Za-z]/.test(key)) {
+        // Listeners attach programmatically; inline handler strings are dropped.
+        if (typeof value === 'function' && typeof node.addEventListener === 'function') {
+          node.addEventListener(key.slice(2).toLowerCase(), value);
+        }
+        continue;
+      }
+      if (URL_ATTR_NAMES.has(String(key).toLowerCase())) {
+        setSafeAttr(node, key, value);
+        continue;
+      }
+      if (key in node && typeof node[key] !== 'function') {
+        try {
+          node[key] = value;
+        } catch (err) {
+          setSafeAttr(node, key, value);
+        }
+        continue;
+      }
+      setSafeAttr(node, key, value);
+    }
+  }
+
+  // Zero-build safe DOM builder. String and number children always become text nodes
+  // (auto-escaped, never parsed as HTML). Event handlers must be functions passed as
+  // on* props; inline handler strings are ignored. href/src values pass through
+  // sanitizeHref and are dropped when unsafe.
+  //
+  // Legacy compatibility: a single non-tag string argument resolves an element by id
+  // (el('modal-box')), the historical AceLab.el(id) contract used across the SPA
+  // modules. Passing props or children always selects the builder form.
+  function buildEl(tag, props, ...children) {
+    const tagName = typeof tag === 'string' ? tag.trim() : '';
+    if (!tagName) return null;
+    const isKnownTag = HTML_TAG_NAMES.has(tagName.toLowerCase());
+    if (!isKnownTag && props === undefined && children.length === 0) {
+      return (typeof document !== 'undefined' && document && typeof document.getElementById === 'function')
+        ? document.getElementById(tagName)
+        : null;
+    }
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const node = (doc && typeof doc.createElement === 'function')
+      ? doc.createElement(tagName)
+      : createShimNode(tagName);
+    if (props && typeof props === 'object') applyElProps(node, props, doc);
+    for (const child of children) appendSafeChild(node, child, doc);
+    return node;
+  }
+
+  // Safe event delegation: resolves ev.target.closest(selector), verifies the match
+  // lives inside root, then invokes handler(ev, matchedElement). Returns an unsubscribe fn.
+  function delegateEvent(root, eventType, selector, handler) {
+    const noop = () => {};
+    if (!root || typeof root.addEventListener !== 'function' || typeof handler !== 'function') return noop;
+    const listener = (ev) => {
+      const target = ev && ev.target ? ev.target : null;
+      if (!target || typeof target.closest !== 'function') return;
+      const matched = target.closest(selector);
+      if (!matched) return;
+      if (matched !== root && typeof root.contains === 'function' && !root.contains(matched)) return;
+      handler(ev, matched);
+    };
+    root.addEventListener(eventType, listener);
+    return () => {
+      if (typeof root.removeEventListener === 'function') root.removeEventListener(eventType, listener);
+    };
   }
 
   function safeTone(tone) {
@@ -4825,9 +5158,11 @@
     registerView,
     registerModal,
     registerActions,
-    el,
+    el: buildEl,
     setHTMLIfChanged,
     esc,
+    sanitizeHref,
+    delegateEvent,
     safeTone,
     normalizeSHA256,
     blobURL,

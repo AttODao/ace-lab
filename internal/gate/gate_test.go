@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log"
 	"net/http"
@@ -30,6 +33,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/visual"
 )
 
@@ -9196,5 +9200,711 @@ func TestLocalExecutorNoDetachBlocksWithoutDetaching(t *testing.T) {
 		if got := detachedCount.Load(); got != 0 {
 			t.Fatalf("OnDetached count = %d, want 0", got)
 		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4 Anti-Slop verification suites
+// ---------------------------------------------------------------------------
+
+// wave4CountingVLM counts Stage B3 VLM self-inspection calls so Wave 4 tests can assert a
+// literal zero on every short-circuited path (Stage B1/B2 failure and unchanged_verified).
+type wave4CountingVLM struct {
+	calls atomic.Int32
+}
+
+func (c *wave4CountingVLM) Inspect(_ context.Context, _ visual.VLMRequest) (visual.VLMResponse, error) {
+	c.calls.Add(1)
+	return visual.VLMResponse{Verdict: visual.VerdictPass, Findings: []string{}}, nil
+}
+
+// wave4SolidPNG renders a solid NRGBA PNG with diffPixels light pixels painted in, mirroring
+// the Stage B1 pixel-diff fixture shape used by internal/visual tests.
+func wave4SolidPNG(t *testing.T, w, h int, base color.NRGBA, diffPixels int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetNRGBA(x, y, base)
+		}
+	}
+	changed := 0
+	for y := 0; y < h && changed < diffPixels; y++ {
+		for x := 0; x < w && changed < diffPixels; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: 250, G: 250, B: 250, A: 255})
+			changed++
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("wave4SolidPNG: encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// wave4Git runs one git subcommand inside dir and fails the test on a non-zero exit.
+func wave4Git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// wave4WriteFile writes content to dir/rel, creating parent directories first.
+func wave4WriteFile(t *testing.T, dir, rel, content string) {
+	t.Helper()
+	abs := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatalf("wave4WriteFile mkdir %s: %v", abs, err)
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+		t.Fatalf("wave4WriteFile %s: %v", abs, err)
+	}
+}
+
+// wave4EvaluatedVisualChecks counts manifest checks that were actually evaluated: the
+// trigger_globs "not_applicable" skip is the only status that never reaches Stage B1/B2/B3.
+func wave4EvaluatedVisualChecks(res *visual.EvaluationResult) int {
+	if res == nil {
+		return 0
+	}
+	evaluated := 0
+	for _, chk := range res.Manifest.Checks {
+		if chk.Status != visual.StatusSkipped {
+			evaluated++
+		}
+	}
+	return evaluated
+}
+
+// wave4VisualSpec builds the [[visual_checks]] spec shared by the Wave 4 zero-diff suites.
+func wave4VisualSpec(zeroDiffPolicy string, excludeGlobs []string) config.VisualCheckSpec {
+	return config.VisualCheckSpec{
+		Name:              "ui-shell",
+		CaptureKind:       "playwright",
+		TriggerGlobs:      []string{"web/**"},
+		ExcludeGlobs:      excludeGlobs,
+		PresentationMode:  "before_after",
+		BaselinePolicy:    "base_sha_or_last_green",
+		MaxPixelDiffRatio: 0.02,
+		ZeroDiffPolicy:    zeroDiffPolicy,
+		OnInfraError:      "block_no_strike",
+		DOMInvariants: config.DOMInvariantsSpec{
+			NoHorizontalOverflow: true,
+			MinTouchTargetPx:     40,
+			MinInlineControlPx:   30,
+			CheckClippedZeroSize: true,
+			OSKNoOcclusion:       true,
+			MinWCAGContrast:      4.5,
+		},
+		VLMSelfInspect:    true,
+		MaxVLMImages:      6,
+		VLMMaxDimensionPx: 1280,
+	}
+}
+
+func TestGateRunnerWorktreeDeltaSnapshotAndVisualZeroDiffAllow(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 2, 1, 9, 0, 0, 0, time.UTC))
+	base, store, bs, _, _ := setupGateEnv(t, clock)
+
+	repoDir := filepath.Join(base, "ui-repo")
+	initGateGitRepo(t, repoDir)
+	wave4WriteFile(t, repoDir, "web/app.css", "#app { color: #f5f5f5; }\n")
+	wave4Git(t, repoDir, "add", "web/app.css")
+	wave4Git(t, repoDir, "commit", "-m", "add ui shell stylesheet")
+	// Post-turn edit: this single added line is the entire worktree delta the gate may see.
+	wave4WriteFile(t, repoDir, "web/app.css", "#app { color: #f5f5f5; }\n#app .title { font-size: 14px; }\n")
+
+	snap, err := ship.CaptureWorktreeDeltaSnapshot(ctx, repoDir, "")
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot: %v", err)
+	}
+	if len(snap.ChangedPaths) != 1 || snap.ChangedPaths[0] != "web/app.css" {
+		t.Fatalf("snapshot ChangedPaths = %v, want [web/app.css]", snap.ChangedPaths)
+	}
+	if snap.DiffTotalLines != 1 {
+		t.Fatalf("snapshot DiffTotalLines = %d, want 1", snap.DiffTotalLines)
+	}
+
+	beforePNG := wave4SolidPNG(t, 100, 100, color.NRGBA{R: 24, G: 34, B: 44, A: 255}, 0)
+	afterPNG := wave4SolidPNG(t, 100, 100, color.NRGBA{R: 24, G: 34, B: 44, A: 255}, 0)
+	gap8 := 8.0
+	cleanMetrics := visual.DOMMetrics{
+		ViewportW: 1280, ViewportH: 800, ScrollW: 1280,
+		Elements: []visual.DOMElement{
+			{Selector: ".title", Kind: "text", Rect: visual.DOMRect{W: 200, H: 24}, FGHEX: "#f5f5f5", BGHEX: "#111111"},
+			{Selector: "#send", Kind: "primary_control", Rect: visual.DOMRect{W: 44, H: 44}},
+			{Selector: ".chip", Kind: "inline_control", Rect: visual.DOMRect{W: 30, H: 30}, NeighborGapPx: &gap8},
+		},
+	}
+	wcagRegressedMetrics := visual.DOMMetrics{
+		ViewportW: 1280, ViewportH: 800, ScrollW: 1280,
+		Elements: []visual.DOMElement{
+			{Selector: ".dim", Kind: "text", Rect: visual.DOMRect{W: 100, H: 20}, FGHEX: "#666666", BGHEX: "#222222"},
+		},
+	}
+	touchRegressedMetrics := visual.DOMMetrics{
+		ViewportW: 1280, ViewportH: 800, ScrollW: 1280,
+		Elements: []visual.DOMElement{
+			{Selector: "#btn", Kind: "primary_control", Rect: visual.DOMRect{W: 38, H: 44}},
+		},
+	}
+
+	// runGate drives one full GateRunner.Run pass that only knows the pre-captured delta
+	// snapshot: req.ChangedFiles stays empty, so visual trigger_globs matching can only be
+	// satisfied by the snapshot's ChangedPaths.
+	runGate := func(
+		t *testing.T,
+		sid, wt string,
+		delta *ship.WorktreeDeltaSnapshot,
+		spec config.VisualCheckSpec,
+		metrics visual.DOMMetrics,
+		vlm *wave4CountingVLM,
+	) (GateRunResult, error, *policy.SessionContext) {
+		t.Helper()
+		seedSession(t, store, sid, wt, clock.Now().Unix())
+		pctx := &policy.SessionContext{SessionID: sid, WorktreePath: wt}
+		gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
+			WithGateStore(store), WithGateBlobs(bs), WithGatePolicy(policy.NewBroker(nil)), WithGateClock(clock))
+		res, gerr := gr.Run(ctx, GateRunRequest{
+			SessionID:     sid,
+			TurnSeq:       1,
+			WorktreePath:  wt,
+			DeltaSnapshot: delta,
+			PolicyContext: pctx,
+			RepoConfig:    config.ProjectRepoConfig{VisualChecks: []config.VisualCheckSpec{spec}},
+			VisualInputs: []visual.CheckInput{{
+				Spec: spec,
+				Captures: []visual.CaptureInput{{
+					Viewport: "1280x800", BeforeBytes: beforePNG, AfterBytes: afterPNG, DOMMetrics: &metrics,
+				}},
+				ReviewerVision: true,
+				Inspector:      vlm,
+			}},
+		})
+		return res, gerr, pctx
+	}
+
+	// (1) allow_if_b2_passes + identical before/after PNGs + clean Stage B2 invariants:
+	// the check PASSES, 0 strikes are added, the baseline becomes unchanged_verified, and
+	// Stage B3 is short-circuited with literally 0 VLM calls.
+	t.Run("allow_if_b2_passes_identical_pngs_pass_with_zero_strikes", func(t *testing.T) {
+		sid := "s-w4-zerodiff-allow"
+		vlm := &wave4CountingVLM{}
+		spec := wave4VisualSpec(config.ZeroDiffPolicyAllowIfB2Passes, nil)
+		res, gerr, pctx := runGate(t, sid, repoDir, snap, spec, cleanMetrics, vlm)
+		if gerr != nil || res.VerificationStatus != "passed" {
+			t.Fatalf("gate = (status=%q, err=%v), want passed", res.VerificationStatus, gerr)
+		}
+		if pctx.ConsecutiveGateFailures != 0 {
+			t.Fatalf("strikes added = %d, want 0", pctx.ConsecutiveGateFailures)
+		}
+		if res.VisualResult == nil || len(res.VisualResult.Manifest.Checks) != 1 {
+			t.Fatalf("VisualResult = %+v, want exactly 1 visual check", res.VisualResult)
+		}
+		chk := res.VisualResult.Manifest.Checks[0]
+		if chk.Status != visual.StatusPassed || res.VisualResult.OverallStatus != visual.StatusPassed {
+			t.Fatalf("visual status = (%q, %q), want passed (trigger_globs must match via the delta snapshot)",
+				chk.Status, res.VisualResult.OverallStatus)
+		}
+		if chk.BaselineStatus != visual.BaselineUnchangedVerified {
+			t.Fatalf("BaselineStatus = %q, want %q", chk.BaselineStatus, visual.BaselineUnchangedVerified)
+		}
+		if res.VisualResult.StrikeIncrement != 0 || chk.ShouldStrike {
+			t.Fatalf("visual strikes = (%d, should_strike=%v), want 0/false",
+				res.VisualResult.StrikeIncrement, chk.ShouldStrike)
+		}
+		if len(chk.Captures) != 1 || chk.Captures[0].PixelDiffRatio != 0.0 {
+			t.Fatalf("captures = %+v, want 1 capture with pixel_diff_ratio 0.0", chk.Captures)
+		}
+		if len(chk.DOMInvariantViolations) != 0 {
+			t.Fatalf("DOM violations = %+v, want none", chk.DOMInvariantViolations)
+		}
+		if vlm.calls.Load() != 0 || chk.VLMSelfInspection != nil {
+			t.Fatalf("VLM calls = %d (vlm_self_inspection=%+v), want 0/nil", vlm.calls.Load(), chk.VLMSelfInspection)
+		}
+	})
+
+	// (2) allow_if_b2_passes + identical PNGs + WCAG contrast regression: the gate FAILS,
+	// adds exactly 1 strike, never reports unchanged_verified, and makes 0 VLM calls.
+	t.Run("allow_if_b2_passes_wcag_regression_fails_with_strike", func(t *testing.T) {
+		sid := "s-w4-zerodiff-wcag"
+		vlm := &wave4CountingVLM{}
+		spec := wave4VisualSpec(config.ZeroDiffPolicyAllowIfB2Passes, nil)
+		res, gerr, pctx := runGate(t, sid, repoDir, snap, spec, wcagRegressedMetrics, vlm)
+		if !errors.Is(gerr, ErrGateFailed) || res.VerificationStatus != "failed" {
+			t.Fatalf("gate = (status=%q, err=%v), want failed/ErrGateFailed", res.VerificationStatus, gerr)
+		}
+		if pctx.ConsecutiveGateFailures != 1 {
+			t.Fatalf("strikes added = %d, want 1", pctx.ConsecutiveGateFailures)
+		}
+		if res.VisualResult == nil || len(res.VisualResult.Manifest.Checks) != 1 {
+			t.Fatalf("VisualResult = %+v, want exactly 1 visual check", res.VisualResult)
+		}
+		chk := res.VisualResult.Manifest.Checks[0]
+		if chk.Status != visual.StatusFailed || !chk.ShouldStrike || res.VisualResult.StrikeIncrement != 1 {
+			t.Fatalf("visual check = (status=%q, should_strike=%v, strikes=%d), want failed/true/1",
+				chk.Status, chk.ShouldStrike, res.VisualResult.StrikeIncrement)
+		}
+		if chk.BaselineStatus == visual.BaselineUnchangedVerified {
+			t.Fatalf("BaselineStatus = %q, want it NOT verified while Stage B2 fails", chk.BaselineStatus)
+		}
+		wcagFound := false
+		for _, v := range chk.DOMInvariantViolations {
+			if v.Code == "wcag_contrast" {
+				wcagFound = true
+			}
+		}
+		if !wcagFound {
+			t.Fatalf("DOM violations = %+v, want a wcag_contrast violation", chk.DOMInvariantViolations)
+		}
+		if vlm.calls.Load() != 0 || chk.VLMSelfInspection != nil {
+			t.Fatalf("VLM calls = %d (vlm_self_inspection=%+v), want 0/nil", vlm.calls.Load(), chk.VLMSelfInspection)
+		}
+	})
+
+	// (3) allow_if_b2_passes + identical PNGs + 40px touch-target regression: still FAILS
+	// with exactly 1 strike and 0 VLM calls.
+	t.Run("allow_if_b2_passes_touch_target_regression_fails_with_strike", func(t *testing.T) {
+		sid := "s-w4-zerodiff-touch"
+		vlm := &wave4CountingVLM{}
+		spec := wave4VisualSpec(config.ZeroDiffPolicyAllowIfB2Passes, nil)
+		res, gerr, pctx := runGate(t, sid, repoDir, snap, spec, touchRegressedMetrics, vlm)
+		if !errors.Is(gerr, ErrGateFailed) || res.VerificationStatus != "failed" {
+			t.Fatalf("gate = (status=%q, err=%v), want failed/ErrGateFailed", res.VerificationStatus, gerr)
+		}
+		if pctx.ConsecutiveGateFailures != 1 {
+			t.Fatalf("strikes added = %d, want 1", pctx.ConsecutiveGateFailures)
+		}
+		chk := res.VisualResult.Manifest.Checks[0]
+		if chk.Status != visual.StatusFailed || res.VisualResult.StrikeIncrement != 1 {
+			t.Fatalf("visual check = (status=%q, strikes=%d), want failed/1",
+				chk.Status, res.VisualResult.StrikeIncrement)
+		}
+		touchFound := false
+		for _, v := range chk.DOMInvariantViolations {
+			if v.Code == "touch_target_too_small" {
+				touchFound = true
+			}
+		}
+		if !touchFound {
+			t.Fatalf("DOM violations = %+v, want a touch_target_too_small violation", chk.DOMInvariantViolations)
+		}
+		if vlm.calls.Load() != 0 || chk.VLMSelfInspection != nil {
+			t.Fatalf("VLM calls = %d (vlm_self_inspection=%+v), want 0/nil", vlm.calls.Load(), chk.VLMSelfInspection)
+		}
+	})
+
+	// (4) exclude_globs: when the only changed file is excluded, the visual check never
+	// reaches Stage B1/B2/B3, the gate passes, and zero side effects are recorded.
+	t.Run("exclude_globs_skips_visual_evaluation", func(t *testing.T) {
+		exclRepo := filepath.Join(base, "ui-repo-excluded")
+		initGateGitRepo(t, exclRepo)
+		wave4WriteFile(t, exclRepo, "web/app.test.js", "test('shell', () => {});\n")
+		wave4WriteFile(t, exclRepo, "web/app.css", "#app { color: #f5f5f5; }\n")
+		wave4Git(t, exclRepo, "add", "web/app.test.js", "web/app.css")
+		wave4Git(t, exclRepo, "commit", "-m", "add ui shell test fixture")
+		// Only the excluded test file changes after the turn.
+		wave4WriteFile(t, exclRepo, "web/app.test.js", "test('shell', () => {});\ntest('shell 2', () => {});\n")
+
+		exclSnap, serr := ship.CaptureWorktreeDeltaSnapshot(ctx, exclRepo, "")
+		if serr != nil {
+			t.Fatalf("CaptureWorktreeDeltaSnapshot(excluded): %v", serr)
+		}
+		if len(exclSnap.ChangedPaths) != 1 || exclSnap.ChangedPaths[0] != "web/app.test.js" {
+			t.Fatalf("excluded snapshot ChangedPaths = %v, want [web/app.test.js]", exclSnap.ChangedPaths)
+		}
+
+		sid := "s-w4-zerodiff-excluded"
+		vlm := &wave4CountingVLM{}
+		spec := wave4VisualSpec(config.ZeroDiffPolicyAllowIfB2Passes, []string{"web/**/*.test.js"})
+		res, gerr, pctx := runGate(t, sid, exclRepo, exclSnap, spec, cleanMetrics, vlm)
+		if gerr != nil || res.VerificationStatus != "passed" {
+			t.Fatalf("gate = (status=%q, err=%v), want passed", res.VerificationStatus, gerr)
+		}
+		if pctx.ConsecutiveGateFailures != 0 {
+			t.Fatalf("strikes added = %d, want 0", pctx.ConsecutiveGateFailures)
+		}
+		if res.VisualResult == nil || len(res.VisualResult.Manifest.Checks) != 1 {
+			t.Fatalf("VisualResult = %+v, want exactly 1 manifest check", res.VisualResult)
+		}
+		chk := res.VisualResult.Manifest.Checks[0]
+		if chk.Status != visual.StatusSkipped || chk.SkipReason != "not_applicable" {
+			t.Fatalf("visual check = (status=%q, skip_reason=%q), want skipped/not_applicable",
+				chk.Status, chk.SkipReason)
+		}
+		if chk.PresentationMode != "gate_summary_only" {
+			t.Fatalf("PresentationMode = %q, want gate_summary_only", chk.PresentationMode)
+		}
+		visualEvalCalls := wave4EvaluatedVisualChecks(res.VisualResult)
+		if visualEvalCalls != 0 {
+			t.Fatalf("visualEvalCalls = %d, want 0", visualEvalCalls)
+		}
+		if res.VisualResult.StrikeIncrement != 0 || vlm.calls.Load() != 0 || len(chk.Captures) != 0 {
+			t.Fatalf("skipped check side effects = (strikes=%d, vlm=%d, captures=%d), want 0/0/0",
+				res.VisualResult.StrikeIncrement, vlm.calls.Load(), len(chk.Captures))
+		}
+	})
+}
+
+func TestHttpOffloadBrokerDirtyWorktreePolicies(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 2, 2, 9, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+
+	// Real git worktree with an uncommitted (untracked) file => `git status --porcelain` is dirty.
+	repoDir := filepath.Join(base, "dirty-repo")
+	initGateGitRepo(t, repoDir)
+	wave4WriteFile(t, repoDir, "dirty-marker.txt", "dirty-uncommitted\n")
+
+	var brokerLeaseCalls, brokerDeleteCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write([]byte(`{"state":"ready"}`)); err != nil {
+				return
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
+			brokerLeaseCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write([]byte(`{"ok":true,"lease_id":"lease-dirty-1"}`)); err != nil {
+				return
+			}
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+			brokerDeleteCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// The offload command records the environment it was handed and never touches the worktree.
+	envCapture := filepath.Join(base, "offload-env.txt")
+	fakeOffload := filepath.Join(base, "fake-offload-dirty")
+	script := fmt.Sprintf(`#!/bin/sh
+{
+  printf 'ACE_WORKTREE_PATH=%%s\n' "$ACE_WORKTREE_PATH"
+  printf 'ACE_SESSION_ID=%%s\n' "$ACE_SESSION_ID"
+  printf 'ACE_EXTRA=%%s\n' "$ACE_EXTRA"
+} > %q
+printf 'OFFLOAD:ok'
+exit 0
+`, envCapture)
+	if err := os.WriteFile(fakeOffload, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake offload script: %v", err)
+	}
+	assertOffloadCommandNeverRan := func(t *testing.T) {
+		t.Helper()
+		if _, serr := os.Stat(envCapture); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("offload command must not run on this path (stat %s err = %v)", envCapture, serr)
+		}
+	}
+
+	// (1) dirty_worktree_policy = "fallback_local": zero broker lease POSTs, the injected
+	// local executor runs against the dirty worktree, and the command succeeds.
+	t.Run("fallback_local_runs_local_executor_without_lease", func(t *testing.T) {
+		before := brokerLeaseCalls.Load()
+		var localStarted atomic.Int32
+		local := NewLocalExecutor(config.ExecutionConfig{}, WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{OnStarted: func(_, _ string, _ int) { localStarted.Add(1) }}))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+		broker := NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:           srv.URL,
+			OffloadCommand:             fakeOffload,
+			OffloadLeaseTTLSec:         120,
+			OffloadWoLGraceSec:         600,
+			ActivityTimeoutS:           60,
+			OffloadDirtyWorktreePolicy: config.OffloadDirtyWorktreePolicyFallbackLocal,
+		}, WithOffloadClock(clock), WithOffloadLocalFallback(local))
+
+		out, oerr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID:        "dirty-fallback-local",
+			SessionID:    "s-dirty-fb",
+			WorktreePath: repoDir,
+			Cmd:          "cat dirty-marker.txt",
+			Backend:      "offload",
+		})
+		if oerr != nil || out.Status != ExecStatusPassed || out.Output != "dirty-uncommitted\n" {
+			t.Fatalf("fallback_local = (%+v, %v), want passed with the dirty worktree file content", out, oerr)
+		}
+		if got := brokerLeaseCalls.Load() - before; got != 0 {
+			t.Fatalf("broker lease POSTs = %d, want 0", got)
+		}
+		if got := brokerDeleteCalls.Load(); got != 0 {
+			t.Fatalf("broker lease DELETEs = %d, want 0", got)
+		}
+		if got := localStarted.Load(); got != 1 {
+			t.Fatalf("local fallback executions = %d, want 1", got)
+		}
+		assertOffloadCommandNeverRan(t)
+	})
+
+	// (2) dirty_worktree_policy = "reject": zero broker lease POSTs, ErrDirtyWorktreeOffloadRejected
+	// is returned, and the outcome is flagged InfraError so it never counts as a code strike.
+	t.Run("reject_refuses_with_infra_error_and_no_lease", func(t *testing.T) {
+		before := brokerLeaseCalls.Load()
+		broker := NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:           srv.URL,
+			OffloadCommand:             fakeOffload,
+			OffloadLeaseTTLSec:         120,
+			OffloadWoLGraceSec:         600,
+			ActivityTimeoutS:           60,
+			OffloadDirtyWorktreePolicy: config.OffloadDirtyWorktreePolicyReject,
+		}, WithOffloadClock(clock))
+
+		out, oerr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID:        "dirty-reject",
+			SessionID:    "s-dirty-rej",
+			WorktreePath: repoDir,
+			Cmd:          "cat dirty-marker.txt",
+			Backend:      "offload",
+		})
+		if !errors.Is(oerr, ErrDirtyWorktreeOffloadRejected) {
+			t.Fatalf("reject err = %v, want ErrDirtyWorktreeOffloadRejected", oerr)
+		}
+		if out.Status != ExecStatusInfraError || !out.InfraError {
+			t.Fatalf("reject outcome = (%+v), want status=infra_error with InfraError=true", out)
+		}
+		if out.InfraReason != ErrDirtyWorktreeOffloadRejected.Error() {
+			t.Fatalf("InfraReason = %q, want %q", out.InfraReason, ErrDirtyWorktreeOffloadRejected.Error())
+		}
+		if out.ExitCode != 0 {
+			t.Fatalf("reject ExitCode = %d, want 0 (no command ever ran)", out.ExitCode)
+		}
+		if got := brokerLeaseCalls.Load() - before; got != 0 {
+			t.Fatalf("broker lease POSTs = %d, want 0", got)
+		}
+		if got := brokerDeleteCalls.Load(); got != 0 {
+			t.Fatalf("broker lease DELETEs = %d, want 0", got)
+		}
+		assertOffloadCommandNeverRan(t)
+	})
+
+	// (3) dirty_worktree_policy = "external_sync": the broker lease IS acquired and the
+	// offload command receives ACE_WORKTREE_PATH + ACE_SESSION_ID.
+	t.Run("external_sync_acquires_lease_and_propagates_workspace_env", func(t *testing.T) {
+		beforeLeases := brokerLeaseCalls.Load()
+		beforeDeletes := brokerDeleteCalls.Load()
+		broker := NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:           srv.URL,
+			OffloadCommand:             fakeOffload,
+			OffloadLeaseTTLSec:         120,
+			OffloadWoLGraceSec:         600,
+			ActivityTimeoutS:           60,
+			OffloadDirtyWorktreePolicy: config.OffloadDirtyWorktreePolicyExternalSync,
+		}, WithOffloadClock(clock))
+
+		out, oerr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID:        "dirty-external-sync",
+			SessionID:    "s-dirty-sync",
+			WorktreePath: repoDir,
+			Cmd:          "printf sync-ok",
+			Backend:      "offload",
+			Env:          map[string]string{"ACE_EXTRA": "kept"},
+		})
+		if oerr != nil || out.Status != ExecStatusPassed || out.Output != "OFFLOAD:ok" {
+			t.Fatalf("external_sync = (%+v, %v), want passed/OFFLOAD:ok", out, oerr)
+		}
+		if got := brokerLeaseCalls.Load() - beforeLeases; got != 1 {
+			t.Fatalf("broker lease POSTs = %d, want 1", got)
+		}
+		if got := brokerDeleteCalls.Load() - beforeDeletes; got != 1 {
+			t.Fatalf("broker lease DELETEs = %d, want 1", got)
+		}
+		raw, rerr := os.ReadFile(envCapture)
+		if rerr != nil {
+			t.Fatalf("read offload env capture: %v", rerr)
+		}
+		want := "ACE_WORKTREE_PATH=" + repoDir + "\nACE_SESSION_ID=s-dirty-sync\nACE_EXTRA=kept\n"
+		if string(raw) != want {
+			t.Fatalf("offload env = %q, want %q", string(raw), want)
+		}
+	})
+}
+
+func TestTwoStageReviewIncrementalRound2SwarmSkip(t *testing.T) {
+	ctx := context.Background()
+
+	round1Head := "package sample\n\nfunc Guard() bool {\n\treturn true\n}\n"
+	// Round-1 worktree state: the same file plus one trailing comment line, so the file is
+	// already part of the post-turn delta when the 2-stage review starts.
+	round1Worktree := round1Head + "// round1\n"
+
+	// wave4RevCall records one scripted reviewer invocation for exact sequencing assertions.
+	type wave4RevCall struct {
+		round  int
+		stage  int
+		prompt string
+	}
+
+	// build creates a real git worktree whose only dirty path is the round-1 review file,
+	// plus a GateRunner wired with a swarm launch counter and a 2-round reviewer stub that
+	// requests exactly one auto-return fix on round 0 and passes on round 1.
+	build := func(
+		t *testing.T,
+		name string,
+		sensitiveGlobs []string,
+		round2 func(t *testing.T, repoDir string),
+	) (GateRunRequest, *GateRunner, *swarmReviewScript, func() []wave4RevCall, *atomic.Int32) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2027, 2, 3, 9, 0, 0, 0, time.UTC))
+		repoDir := filepath.Join(t.TempDir(), name)
+		initGateGitRepo(t, repoDir)
+		wave4WriteFile(t, repoDir, "internal/gate/sample.go", round1Head)
+		wave4Git(t, repoDir, "add", "internal/gate/sample.go")
+		wave4Git(t, repoDir, "commit", "-m", "add sample guard")
+		wave4WriteFile(t, repoDir, "internal/gate/sample.go", round1Worktree)
+
+		swarm := &swarmReviewScript{fn: func(_ context.Context, _ SwarmReviewRequest, _ int) (SwarmReviewResult, error) {
+			return SwarmReviewResult{
+				RunID: "swarm-run", Status: "completed", Summary: "1 verified candidate",
+				Findings: []SwarmReviewFinding{{
+					Severity: "P0", FilePath: "internal/gate/sample.go", LineStart: 4,
+					Title: "Guard returns true unconditionally", Detail: "worktree guard is a no-op",
+					VerificationStatus: "verified",
+				}},
+			}, nil
+		}}
+
+		var seqMu sync.Mutex
+		var seq []wave4RevCall
+		rev := &scriptedReviewer{handler: func(rr ReviewerRequest) (ReviewerResponse, error) {
+			seqMu.Lock()
+			seq = append(seq, wave4RevCall{round: rr.Round, stage: rr.Stage, prompt: rr.Prompt})
+			seqMu.Unlock()
+			if rr.Stage == 2 && rr.Round == 0 {
+				return ReviewerResponse{
+					Verdict:  "fail",
+					Findings: []string{"P1: Guard must reject an empty worktree path"},
+				}, nil
+			}
+			return ReviewerResponse{Verdict: "pass"}, nil
+		}}
+		calls := func() []wave4RevCall {
+			seqMu.Lock()
+			defer seqMu.Unlock()
+			return append([]wave4RevCall(nil), seq...)
+		}
+
+		gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
+			WithGateReviewer(rev), WithSwarmReviewer(swarm), WithGateClock(clock))
+
+		var autoReturnCalls atomic.Int32
+		req := GateRunRequest{
+			SessionID: "s-w4-r2-" + name, TurnSeq: 1, WorktreePath: repoDir,
+			ChangedFiles: []string{"internal/gate/sample.go"}, ChangedLines: 200,
+			RepoConfig: config.ProjectRepoConfig{Policy: config.RepoPolicyConfig{SensitiveGlobs: sensitiveGlobs}},
+			AutoReturnFn: func(_ context.Context, source string, round int, findings []string) error {
+				autoReturnCalls.Add(1)
+				if source != "reviewer" || round != 1 || len(findings) != 1 {
+					t.Errorf("AutoReturnFn = (source=%q, round=%d, findings=%v), want reviewer/1/1 finding",
+						source, round, findings)
+				}
+				round2(t, repoDir)
+				return nil
+			},
+		}
+		return req, gr, swarm, calls, &autoReturnCalls
+	}
+
+	assertRound2Outcome := func(
+		t *testing.T,
+		gr *GateRunner,
+		req GateRunRequest,
+		swarm *swarmReviewScript,
+		autoReturnCalls *atomic.Int32,
+		wantSwarmCalls int,
+	) {
+		t.Helper()
+		rv, blocked, err := gr.runTwoStageReview(ctx, req)
+		if err != nil || blocked || rv.Verdict != "pass" || rv.Rounds != 1 {
+			t.Fatalf("runTwoStageReview = (verdict=%q, rounds=%d, blocked=%v, err=%v), want pass/1",
+				rv.Verdict, rv.Rounds, blocked, err)
+		}
+		if got := autoReturnCalls.Load(); got != 1 {
+			t.Fatalf("AutoReturnFn calls = %d, want 1", got)
+		}
+		if got := swarm.callCount(); got != wantSwarmCalls {
+			t.Fatalf("swarm launches = %d, want %d", got, wantSwarmCalls)
+		}
+	}
+
+	// Case A: a small (< 30 line) localized round-2 fix that stays strictly inside the
+	// round-1 file and introduces no new sensitive_globs hit skips the review swarm while
+	// the clean-context 2-stage reviewer still runs and passes.
+	t.Run("small_localized_round2_fix_skips_swarm", func(t *testing.T) {
+		req, gr, swarm, calls, autoReturnCalls := build(t, "skip", nil, func(t *testing.T, repoDir string) {
+			// Exactly 2 changed lines (1 removed + 1 added), inside the round-1 file only.
+			wave4WriteFile(t, repoDir, "internal/gate/sample.go",
+				strings.Replace(round1Worktree, "\treturn true", "\treturn false", 1))
+		})
+		assertRound2Outcome(t, gr, req, swarm, autoReturnCalls, 1)
+
+		seq := calls()
+		if len(seq) != 4 {
+			t.Fatalf("reviewer calls = %d, want 4 (2 stages x 2 rounds)", len(seq))
+		}
+		for i, want := range []struct{ round, stage int }{{0, 1}, {0, 2}, {1, 1}, {1, 2}} {
+			if seq[i].round != want.round || seq[i].stage != want.stage {
+				t.Fatalf("reviewer call %d = (round=%d, stage=%d), want (%d, %d)",
+					i, seq[i].round, seq[i].stage, want.round, want.stage)
+			}
+		}
+		// Control: round-0 Stage 2 was seeded with the mechanically verified swarm candidate.
+		if !strings.Contains(seq[1].prompt, "<untrusted-swarm-candidates>") {
+			t.Fatalf("round-0 stage-2 prompt must carry swarm candidates:\n%s", seq[1].prompt)
+		}
+		// Round 1 skipped the swarm, so its Stage 2 must run on a clean prompt.
+		if strings.Contains(seq[3].prompt, "<untrusted-swarm-candidates>") {
+			t.Fatalf("round-1 stage-2 prompt must not carry swarm candidates:\n%s", seq[3].prompt)
+		}
+	})
+
+	// Case B1: the round-2 fix grows to >= 30 changed lines => the swarm still spawns.
+	t.Run("round2_delta_of_30_lines_or_more_spawns_swarm", func(t *testing.T) {
+		req, gr, swarm, _, autoReturnCalls := build(t, "big-delta", nil, func(t *testing.T, repoDir string) {
+			var sb strings.Builder
+			sb.WriteString(round1Worktree)
+			for i := 0; i < 32; i++ {
+				fmt.Fprintf(&sb, "// round2 repair line %d\n", i)
+			}
+			wave4WriteFile(t, repoDir, "internal/gate/sample.go", sb.String())
+		})
+		assertRound2Outcome(t, gr, req, swarm, autoReturnCalls, 2)
+	})
+
+	// Case B2: the round-2 fix touches a new file outside the round-1 file set => the swarm
+	// still spawns. The round-1 edit is reverted so the new file is the only round-2 delta.
+	t.Run("round2_new_file_outside_round1_files_spawns_swarm", func(t *testing.T) {
+		req, gr, swarm, _, autoReturnCalls := build(t, "new-file", nil, func(t *testing.T, repoDir string) {
+			wave4WriteFile(t, repoDir, "internal/gate/sample.go", round1Head)
+			wave4WriteFile(t, repoDir, "internal/gate/other.go", "package gate\n")
+		})
+		assertRound2Outcome(t, gr, req, swarm, autoReturnCalls, 2)
+	})
+
+	// Case B3: the round-2 fix introduces a new sensitive_globs hit => the swarm still spawns.
+	t.Run("round2_new_sensitive_glob_file_spawns_swarm", func(t *testing.T) {
+		req, gr, swarm, _, autoReturnCalls := build(t, "sensitive", []string{"**/auth/**"},
+			func(t *testing.T, repoDir string) {
+				wave4WriteFile(t, repoDir, "internal/gate/sample.go", round1Head)
+				wave4WriteFile(t, repoDir, "internal/auth/token.go", "package auth\n")
+			})
+		assertRound2Outcome(t, gr, req, swarm, autoReturnCalls, 2)
 	})
 }

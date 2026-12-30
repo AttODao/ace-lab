@@ -211,9 +211,17 @@
           const rowsHTML = decisions.length
             ? decisions.slice(-6).map((d, idx) => `<div><strong>${idx + 1}. ${esc(d.topic || 'Decision')}:</strong> ${esc(d.decision || '')}${d.rationale ? ` (${esc(d.rationale)})` : ''}</div>`).join('')
             : `<div>Reversible autonomous decisions will be logged here automatically.</div>`;
-          const rewindBtn = sess && state.checkpoints.length
-            ? `<div class="btn-row"><button type="button" class="btn ghost sm" data-action="open-rewind" data-turn-seq="${state.checkpoints[0].turn_seq}">${ico('rewind', 13)}<span>Rewind checkpoint</span></button></div>`
-            : '';
+          // Rewind is only offered for writable sessions; read-only side sessions get an explicit note.
+          const rewindReadOnly = Boolean(sess && (
+            String(sess.source || '') === 'side_session' ||
+            String(sess.task_kind || '') === 'side_session'
+          ));
+          let rewindBtn = '';
+          if (sess && state.checkpoints.length) {
+            rewindBtn = rewindReadOnly
+              ? `<div class="row-sub rewind-readonly-note">${esc(tr('rewind.side_session_disabled', 'Rewind is disabled for read-only side sessions.'))}</div>`
+              : `<div class="btn-row"><button type="button" class="btn ghost sm" data-action="open-rewind" data-turn-seq="${esc(state.checkpoints[0].turn_seq)}">${ico('rewind', 13)}<span>${esc(tr('chat.rewind_checkpoint', 'Rewind checkpoint'))}</span></button></div>`;
+          }
           listEl.innerHTML = `${rowsHTML}${rewindBtn}`;
         }
       }
@@ -630,7 +638,7 @@
           : (t.kind === 'mcp' ? 'mcp'
             : ((t.kind === 'read' || t.kind === 'search') ? 'read' : 'other')));
       const diffStat = (t.added || t.removed)
-        ? `<span class="tool-diff-stat tabular"><span class="diff-add">+${t.added || 0}</span><span class="diff-del">-${t.removed || 0}</span></span>`
+        ? `<span class="tool-diff-stat tabular"><span class="diff-add">+${esc(t.added || 0)}</span><span class="diff-del">-${esc(t.removed || 0)}</span></span>`
         : '';
       const stHTML = t.status === 'in_progress'
         ? `<span class="tool-st-run">${ico('spinner', 13, 'ico-spin')}<span>running</span></span>`

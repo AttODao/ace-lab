@@ -22392,3 +22392,486 @@ const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.reso
 `
 	runEmbeddedSPAScriptHarness(t, "flow_worker_non_attention_harness", harness)
 }
+
+// TestEmbeddedSPAWave5DOMSafetyI18nAnd4ModeRewind pins the Wave 5b anti-slop SPA
+// guarantees: zero native <select> elements, zero inline onclick= handlers, zero
+// syncPhoneSessions references, 1:1 en/ja i18n parity, an escaping DOM builder with a
+// hardened URL sanitizer, adversarial XSS payload escaping across markdown/sidebar/
+// menus/handoff/rewind views, and full 4-mode rewind modal parity.
+func TestEmbeddedSPAWave5DOMSafetyI18nAnd4ModeRewind(t *testing.T) {
+	staticFS := StaticFS()
+
+	type staticAsset struct {
+		relPath string
+		content string
+	}
+	var assets []staticAsset
+	jsAssetCount := 0
+	if werr := fs.WalkDir(staticFS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext != ".html" && ext != ".js" {
+			return nil
+		}
+		b, rerr := fs.ReadFile(staticFS, p)
+		if rerr != nil {
+			return rerr
+		}
+		if len(b) == 0 {
+			t.Fatalf("embedded asset %q is empty", p)
+		}
+		assets = append(assets, staticAsset{relPath: p, content: string(b)})
+		if ext == ".js" {
+			jsAssetCount++
+		}
+		return nil
+	}); werr != nil {
+		t.Fatalf("walk StaticFS: %v", werr)
+	}
+	if jsAssetCount != len(ScriptLoadOrder) {
+		t.Fatalf("StaticFS exposes %d .js assets, want %d matching ScriptLoadOrder", jsAssetCount, len(ScriptLoadOrder))
+	}
+
+	// 1. Zero <select>, zero inline onclick=, zero syncPhoneSessions in every .html/.js asset.
+	sawIndex := false
+	for _, a := range assets {
+		if a.relPath == "index.html" {
+			sawIndex = true
+		}
+		lower := strings.ToLower(a.content)
+		if strings.Contains(lower, "<select") {
+			t.Fatalf("%s contains a native <select> element; custom borderless pickers are mandatory", a.relPath)
+		}
+		if strings.Contains(lower, "onclick=") {
+			t.Fatalf("%s contains an inline onclick= attribute", a.relPath)
+		}
+		if strings.Contains(a.content, "syncPhoneSessions") {
+			t.Fatalf("%s still references the removed syncPhoneSessions helper", a.relPath)
+		}
+	}
+	if !sawIndex {
+		t.Fatal("index.html missing from StaticFS walk")
+	}
+
+	// 2. Non-skipping node --check on every embedded .js asset.
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	checkDir := t.TempDir()
+	checkedJS := 0
+	for _, a := range assets {
+		if strings.ToLower(filepath.Ext(a.relPath)) != ".js" {
+			continue
+		}
+		tmp := filepath.Join(checkDir, filepath.FromSlash(a.relPath))
+		if mkErr := os.MkdirAll(filepath.Dir(tmp), 0o700); mkErr != nil {
+			t.Fatalf("mkdir for %s: %v", a.relPath, mkErr)
+		}
+		if werr := os.WriteFile(tmp, []byte(a.content), 0o600); werr != nil {
+			t.Fatalf("write temp %s: %v", a.relPath, werr)
+		}
+		if out, cerr := exec.Command(nodePath, "--check", tmp).CombinedOutput(); cerr != nil {
+			t.Fatalf("node --check failed for %s: %v\n%s", a.relPath, cerr, string(out))
+		}
+		checkedJS++
+	}
+	if checkedJS != jsAssetCount || checkedJS == 0 {
+		t.Fatalf("node --check covered %d of %d embedded .js assets", checkedJS, jsAssetCount)
+	}
+
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+class FakeNotification { constructor(title, opts) { this.title = title; this.opts = opts || {}; } }
+FakeNotification.permission = 'denied';
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json' : '') },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+
+const XSS_ATTR = '"><img src=x onerror=alert(1)>';
+const XSS_TAG = '<script>alert(1)</script>';
+const XSS_MD_LINK = '[x](java&#x09;script:alert(1))';
+
+let bootSettings = { ui_language: 'en', hide_flow_sessions: false, notify_browser: false, notify_sound: false };
+let bootSettingsRev = 1;
+const rewindCalls = [];
+let rewindPreview = { affected_files: [], skipped_paths: [], agent_created_untracked: [], deleted_files: [] };
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Notification: FakeNotification,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = String((opts && opts.method) || 'GET').toUpperCase();
+    const rawBody = opts && opts.body ? String(opts.body) : '';
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [] }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 4, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: cloneObj(bootSettings), settings_revision: bootSettingsRev,
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 1
+      });
+    }
+    if (url.indexOf('/api/v1/sessions/') === 0 && url.indexOf('/rewind') !== -1) {
+      rewindCalls.push({ url, method, body: rawBody });
+      let parsed = {};
+      try { parsed = rawBody ? JSON.parse(rawBody) : {}; } catch (err) { parsed = {}; }
+      if (parsed.mode === 'preview') {
+        return makeResp(200, {
+          mode: 'preview', turn_seq: parsed.turn_seq, user_prompt_raw: '',
+          affected_files: cloneObj(rewindPreview.affected_files),
+          skipped_paths: cloneObj(rewindPreview.skipped_paths),
+          agent_created_untracked: cloneObj(rewindPreview.agent_created_untracked),
+          deleted_files: cloneObj(rewindPreview.deleted_files)
+        });
+      }
+      return makeResp(200, { mode: parsed.mode, turn_seq: parsed.turn_seq, user_prompt_raw: '' });
+    }
+    if (url.startsWith('/api/v1/sessions/')) {
+      const m = /^\/api\/v1\/sessions\/([^/?]+)/.exec(url);
+      const sid = m ? decodeURIComponent(m[1]) : 'sess-default';
+      if (url.indexOf('/evidence') !== -1) return makeResp(200, { captures: [] });
+      return makeResp(200, { session: { id: sid, title: sid, attention_state: 'idle', turn_count: 1 }, events: [], checkpoints: [], prompt_queue: [] });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, Notification: FakeNotification,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const settle = async (n = 16) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+
+function assertNoUnsafeMarkup(label, html) {
+  const src = String(html || '');
+  assert(!/<script/i.test(src), label + ': unescaped <script tag leaked');
+  assert(!/<img/i.test(src), label + ': unescaped <img tag leaked');
+  // Walk every raw tag and inspect only real attribute-name positions. Quoted attribute
+  // values are blanked first, because escaped payload text legitimately contains
+  // substrings like "onerror=" as inert text (&quot;&gt;&lt;img src=x onerror=...&gt;).
+  const tagRe = /<([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>/g;
+  let tm;
+  while ((tm = tagRe.exec(src)) !== null) {
+    const tagName = tm[1];
+    const attrs = tm[2] || '';
+    const stripped = attrs.replace(/"[^"]*"/g, '""').replace(/'[^']*'/g, "''");
+    const inlineM = /\son[a-zA-Z]+\s*=/.exec(' ' + stripped);
+    assert(!inlineM, label + ': inline event handler attribute leaked on <' + tagName + '>: ' + (inlineM ? inlineM[0] : ''));
+    const urlRe = /\s(href|src|action|formaction|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+    let um;
+    while ((um = urlRe.exec(attrs)) !== null) {
+      const rawVal = um[2] !== undefined ? um[2] : (um[3] !== undefined ? um[3] : (um[4] !== undefined ? um[4] : ''));
+      const decoded = rawVal
+        .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+        .replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
+      assert(!/^\s*(?:javascript|vbscript|data)\s*:/i.test(decoded), label + ': unsafe URL scheme in ' + um[1] + '=' + rawVal);
+    }
+  }
+}
+
+(async () => {
+  await settle(24);
+
+  // ---------- A. 1:1 en/ja i18n parity ----------
+  const en = AceLab.I18N.en;
+  const ja = AceLab.I18N.ja;
+  assert(en && ja && typeof en === 'object' && typeof ja === 'object', 'I18N.en and I18N.ja must be objects');
+  const enKeys = Object.keys(en).sort();
+  const jaKeys = Object.keys(ja).sort();
+  assert(enKeys.length > 100, 'I18N.en must be populated, got ' + enKeys.length + ' keys');
+  assert.deepStrictEqual(jaKeys, enKeys, 'I18N.ja must expose exactly the same key set as I18N.en');
+  for (const k of enKeys) {
+    assert.strictEqual(typeof en[k], 'string', 'I18N.en[' + k + '] must be a string');
+    assert(en[k].trim() !== '', 'I18N.en[' + k + '] must be a non-empty string');
+    assert.strictEqual(typeof ja[k], 'string', 'I18N.ja[' + k + '] must be a string');
+    assert(ja[k].trim() !== '', 'I18N.ja[' + k + '] must be a non-empty string');
+  }
+  const rewindKeys = enKeys.filter((k) => k.indexOf('rewind.') === 0);
+  const requiredRewindKeys = [
+    'rewind.title', 'rewind.title_turn', 'rewind.no_checkpoints', 'rewind.side_session_disabled',
+    'rewind.turn_label', 'rewind.turn_item', 'rewind.preview_heading', 'rewind.preview_loading',
+    'rewind.preview_error', 'rewind.affected_files', 'rewind.agent_untracked',
+    'rewind.preserved_untracked', 'rewind.skipped_paths', 'rewind.none', 'rewind.mode_heading',
+    'rewind.mode_code_only', 'rewind.mode_code_only_desc', 'rewind.mode_both',
+    'rewind.mode_both_desc', 'rewind.mode_context_only', 'rewind.mode_context_only_desc',
+    'rewind.run_btn'
+  ];
+  for (const k of requiredRewindKeys) {
+    assert(rewindKeys.indexOf(k) !== -1, 'missing rewind i18n key ' + k);
+    assert(en[k] !== ja[k], k + ' must be localized (en and ja strings must differ)');
+  }
+  assert(rewindKeys.length >= requiredRewindKeys.length, 'rewind.* key count regressed to ' + rewindKeys.length);
+
+  // ---------- B. Safe DOM builder + URL sanitizer ----------
+  ctx.document.createElement = (tag) => {
+    const n = makeNode(tag);
+    n._listeners = [];
+    n.addEventListener = (type, fn) => { n._listeners.push([type, fn]); };
+    n.removeEventListener = (type, fn) => { n._listeners = n._listeners.filter((p) => !(p[0] === type && p[1] === fn)); };
+    return n;
+  };
+  ctx.document.createTextNode = (text) => ({ nodeType: 3, _textNode: true, textContent: String(text) });
+
+  const escaped = AceLab.el('div', { className: 'probe' }, XSS_TAG, XSS_ATTR);
+  assert.strictEqual(escaped.innerHTML, '', 'AceLab.el must never assign innerHTML');
+  assert.strictEqual(escaped.className, 'probe', 'className prop must set className');
+  assert.strictEqual(escaped.children.length, 2, 'AceLab.el must emit one text node per string child');
+  assert.strictEqual(escaped.children[0].nodeType, 3, 'string children must become text nodes, never parsed HTML');
+  assert.strictEqual(escaped.children[0].textContent, XSS_TAG, 'text node must carry the raw <script> payload verbatim');
+  assert.strictEqual(escaped.children[1].textContent, XSS_ATTR, 'text node must carry the attribute-breakout payload verbatim');
+
+  const nested = AceLab.el('ul', { className: 'list' }, [AceLab.el('li', { text: XSS_TAG }), 'plain']);
+  assert.strictEqual(nested.children.length, 2, 'array children must be flattened');
+  assert.strictEqual(nested.children[0].tagName, 'LI', 'nested element child must be appended as an element');
+  assert.strictEqual(nested.children[0].textContent, XSS_TAG, 'text prop must assign textContent verbatim');
+  assert.strictEqual(nested.children[1].textContent, 'plain', 'trailing string child becomes a text node');
+
+  let clickCount = 0;
+  const handler = () => { clickCount += 1; };
+  const boundBtn = AceLab.el('button', { type: 'button', onClick: handler }, 'Run');
+  assert.strictEqual(boundBtn.hasAttribute('onclick'), false, 'onClick must never be serialized as an inline attribute');
+  assert.strictEqual(boundBtn._listeners.length, 1, 'onClick must register exactly one listener');
+  assert.strictEqual(boundBtn._listeners[0][0], 'click', 'onClick must bind the click event');
+  boundBtn._listeners[0][1]();
+  assert.strictEqual(clickCount, 1, 'bound click listener must fire');
+
+  const inlineStrBtn = AceLab.el('button', { onclick: 'alert(1)', onmouseover: 'alert(2)' }, 'x');
+  assert.strictEqual(inlineStrBtn.hasAttribute('onclick'), false, 'inline onclick string must be dropped');
+  assert.strictEqual(inlineStrBtn.hasAttribute('onmouseover'), false, 'inline onmouseover string must be dropped');
+  assert.strictEqual(inlineStrBtn._listeners.length, 0, 'inline handler strings must never be attached as listeners');
+
+  const badAnchor = AceLab.el('a', { href: 'javascript:alert(1)' }, 'x');
+  assert.strictEqual(badAnchor.getAttribute('href'), null, 'unsafe href must be dropped by the builder');
+  const goodAnchor = AceLab.el('a', { href: 'https://example.com/ok' }, 'x');
+  assert.strictEqual(goodAnchor.getAttribute('href'), 'https://example.com/ok', 'safe https href must be preserved');
+  const badImg = AceLab.el('img', { src: 'data:text/html,<script>alert(1)</script>' }, null);
+  assert.strictEqual(badImg.getAttribute('src'), null, 'unsafe data: src must be dropped by the builder');
+  assert.strictEqual(AceLab.el('modal-box'), getEl('modal-box'), 'single non-tag string arg still resolves by element id');
+
+  for (const raw of ['javascript:alert(1)', 'java&#x09;script:alert(1)', '&#106;avascript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'vbscript:msgbox(1)']) {
+    assert.strictEqual(AceLab.sanitizeHref(raw), '', 'sanitizeHref must reject ' + raw);
+  }
+  const safeHrefs = ['https://example.com', 'mailto:a@b.c', '#sec', '/api/v1/blobs/' + 'a'.repeat(64)];
+  for (const raw of safeHrefs) {
+    assert.strictEqual(AceLab.sanitizeHref(raw), raw, 'sanitizeHref must allow ' + raw);
+  }
+
+    // ---------- C. Adversarial XSS payloads across rendered views ----------
+    // C1. Markdown renderer.
+    const mdHTML = AceLab.renderMarkdown('# ' + XSS_TAG + '\n\n' + XSS_ATTR + '\n\n' + XSS_MD_LINK + '\n\n<svg onload=alert(1)>', {});
+    assertNoUnsafeMarkup('markdown render', mdHTML);
+    assert(mdHTML.indexOf('&lt;script&gt;alert(1)&lt;/script&gt;') !== -1, 'markdown must escape <script> into text');
+    assert(mdHTML.indexOf('&lt;img src=x onerror=alert(1)&gt;') !== -1, 'markdown must escape <img onerror> into text');
+    assert(mdHTML.indexOf('javascript:') === -1, 'markdown must drop the obfuscated javascript: link entirely');
+    assert(!/<svg/i.test(mdHTML), 'markdown must escape raw <svg> payloads');
+    assert(mdHTML.indexOf('<a href="https://example.com/x"') === -1, 'sanity: no external link was present in the adversarial markdown');
+    const mdSafeHTML = AceLab.renderMarkdown('[ok](https://example.com/x)');
+    assert(mdSafeHTML.indexOf('<a href="https://example.com/x" target="_blank" rel="noopener noreferrer">ok</a>') !== -1, 'safe external markdown links must still render');
+
+    // C2. Sidebar session rows.
+    const xssSession = {
+      id: 'sess-xss', primary_project_id: 'proj-a', linked_project_ids: [],
+      monogram: 'ALP', display_name: XSS_ATTR, accent_token: 'aqua',
+      title: XSS_TAG + ' ' + XSS_ATTR, mode: 'act', unattended_mode: false,
+      source: 'web', active_flow_run_id: null, flow_node_id: null,
+      attention_state: 'idle', turn_count: 2, updated_at: 5000
+    };
+    AceLab.state.searchResults = null;
+    AceLab.state.sessionsBuckets.needs_attention = [];
+    AceLab.state.sessionsBuckets.active_now = [];
+    AceLab.state.sessionsBuckets.recent = [cloneObj(xssSession)];
+    AceLab.renderSidebar();
+    const sidebarHTML = getEl('sidebar-sections').innerHTML;
+    assertNoUnsafeMarkup('sidebar session row', sidebarHTML);
+    assert(sidebarHTML.indexOf('&lt;script&gt;alert(1)&lt;/script&gt;') !== -1, 'sidebar must escape the adversarial session title');
+    assert(sidebarHTML.indexOf('&lt;img src=x onerror=alert(1)&gt;') !== -1, 'sidebar must escape the adversarial display name');
+
+    // C3. Session menu + turn context menu (rewind rows present).
+    AceLab.state.currentSessionId = 'sess-xss';
+    AceLab.state.currentSession = cloneObj(xssSession);
+    AceLab.state.draft = null;
+    AceLab.state.checkpoints = [{ turn_seq: 3, changed_files_text: XSS_ATTR }];
+    AceLab.openSessionMenuDropdown(getEl('session-menu-btn'));
+    const menuHTML = getEl('popover-host').innerHTML;
+    assertNoUnsafeMarkup('session menu', menuHTML);
+    assert(menuHTML.indexOf('data-action="open-rewind"') !== -1, 'session menu must expose the rewind row when checkpoints exist');
+    AceLab.openTurnContextMenu('9', 3, null, { x: 10, y: 20 });
+    const turnMenuHTML = getEl('popover-host').innerHTML;
+    assertNoUnsafeMarkup('turn context menu', turnMenuHTML);
+    assert(turnMenuHTML.indexOf('data-action="open-rewind"') !== -1, 'turn context menu must expose rewind for a checkpointed turn');
+
+    // C4. Handoff card.
+    AceLab.state.handoffCard = {
+      id: 'hc-xss',
+      status: 'pending',
+      card: {
+        title: XSS_TAG,
+        reason: XSS_ATTR,
+        commands: [{ cmd: 'ssh -t host ' + XSS_ATTR, host_hint: XSS_TAG, risk_badge: 'privileged_or_destructive', copyable: true }],
+        verify_probe: { cmd: XSS_TAG + XSS_ATTR },
+        quick_replies: [{ id: 'r1', label: XSS_ATTR, intent: 'confirm', action_mode: 'send', reply_text: XSS_TAG }]
+      }
+    };
+    AceLab.renderHandoffCard();
+    const handoffHTML = getEl('handoff-card').innerHTML;
+    assertNoUnsafeMarkup('handoff card', handoffHTML);
+    assert(handoffHTML.indexOf('&lt;script&gt;alert(1)&lt;/script&gt;') !== -1, 'handoff card must escape adversarial title/probe text');
+    assert(handoffHTML.indexOf('&lt;img src=x onerror=alert(1)&gt;') !== -1, 'handoff card must escape adversarial command text');
+    assert(handoffHTML.indexOf('data-action="ho-copy"') !== -1, 'handoff card must still render the copy command button');
+    AceLab.state.handoffCard = null;
+    AceLab.renderHandoffCard();
+
+    // ---------- D. Full 4-mode rewind modal parity ----------
+    rewindPreview = {
+      affected_files: ['src/"><img src=x onerror=alert(1)>/main.go', 'internal/web/web_test.go'],
+      skipped_paths: ['<script>alert(1)</script>', 'build/out.o'],
+      agent_created_untracked: ['tmp/"><img src=x onerror=alert(1)>'],
+      deleted_files: []
+    };
+    const rewindSession = {
+      id: 'sess-rewind-1', primary_project_id: 'proj-a', linked_project_ids: [],
+      monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+      title: 'Rewind Target', mode: 'act', unattended_mode: false,
+      source: 'web', attention_state: 'idle', turn_count: 2, updated_at: 6000
+    };
+    AceLab.state.draft = null;
+    AceLab.state.currentSessionId = 'sess-rewind-1';
+    AceLab.state.currentSession = cloneObj(rewindSession);
+    AceLab.state.sideSessionOpen = false;
+    AceLab.state.sideSessionId = null;
+    AceLab.state.checkpoints = [
+      { turn_seq: 2, changed_files_text: 'src/two.go\n', agent_created_untracked: [], skipped_paths: [] },
+      { turn_seq: 1, changed_files_text: 'src/one.go\n', agent_created_untracked: [], skipped_paths: [] }
+    ];
+
+    // D1. Opening the modal auto-runs a preview for the latest checkpoint turn.
+    rewindCalls.length = 0;
+    await AceLab.openModal('rewind', {});
+    await settle(6);
+    assert.strictEqual(rewindCalls.length, 1, 'opening the rewind modal must issue exactly one preview request, got ' + rewindCalls.length);
+    assert.strictEqual(rewindCalls[0].url, '/api/v1/sessions/sess-rewind-1/rewind', 'preview must target the active session rewind endpoint');
+    assert.strictEqual(rewindCalls[0].method, 'POST', 'preview must be a POST');
+    assert.deepStrictEqual(JSON.parse(rewindCalls[0].body), { turn_seq: 2, mode: 'preview' }, 'auto preview must request mode=preview for the latest checkpoint turn');
+
+    const modalBox = getEl('modal-box');
+    const previewHTML = modalBox.innerHTML;
+    assertNoUnsafeMarkup('rewind modal preview', previewHTML);
+    assert(previewHTML.indexOf('src/&quot;&gt;&lt;img src=x onerror=alert(1)&gt;/main.go') !== -1, 'rewind modal must escape and render adversarial affected files');
+    assert(previewHTML.indexOf('internal/web/web_test.go') !== -1, 'rewind modal must render every affected file');
+    assert(previewHTML.indexOf('tmp/&quot;&gt;&lt;img src=x onerror=alert(1)&gt;') !== -1, 'rewind modal must escape and render agent_created_untracked paths');
+    assert(previewHTML.indexOf('&lt;script&gt;alert(1)&lt;/script&gt;') !== -1, 'rewind modal must escape and render skipped_paths');
+    assert(previewHTML.indexOf('build/out.o') !== -1, 'rewind modal must render every skipped path');
+    assert(previewHTML.indexOf(AceLab.I18N.en['rewind.preserved_untracked']) !== -1, 'rewind modal must render the preserved-untracked notice');
+    assert(previewHTML.indexOf('data-action="rewind-select-turn"') !== -1, 'rewind modal must render the custom borderless turn picker');
+    assert.strictEqual((previewHTML.match(/data-action="rewind-select-turn"/g) || []).length, 2, 'turn picker must render one button per checkpoint');
+    assert.strictEqual((previewHTML.match(/data-action="do-rewind"/g) || []).length, 3, 'rewind modal must render exactly 3 mode buttons');
+    assert.strictEqual(previewHTML.indexOf('<select'), -1, 'rewind modal must not contain any native <select>');
+
+      // D2. Switching the checkpoint turn via the borderless picker re-runs a fresh preview.
+      rewindCalls.length = 0;
+      AceLab.actions['rewind-select-turn']({ dataset: { turn: '1' } });
+      await settle(10);
+      assert.strictEqual(rewindCalls.length, 1, 'selecting a checkpoint turn must issue exactly one fresh preview request, got ' + rewindCalls.length);
+      assert.strictEqual(rewindCalls[0].url, '/api/v1/sessions/sess-rewind-1/rewind', 'turn switch must target the same rewind endpoint');
+      assert.strictEqual(rewindCalls[0].method, 'POST', 'turn switch preview must be a POST');
+      assert.deepStrictEqual(JSON.parse(rewindCalls[0].body), { turn_seq: 1, mode: 'preview' }, 'turn picker must re-preview the newly selected turn');
+      assert(modalBox.innerHTML.indexOf(AceLab.I18N.en['rewind.title_turn'].replace('{turn}', '1')) !== -1, 'modal heading must reflect the newly selected turn');
+
+      // D3. Each rewind mode dispatches the exact {turn_seq, mode} payload.
+      for (const mode of ['code_only', 'both', 'context_only']) {
+        rewindCalls.length = 0;
+        AceLab.actions['do-rewind']({ dataset: { turn: '1', mode: mode } });
+        await settle(10);
+        assert.strictEqual(rewindCalls.length, 1, 'do-rewind ' + mode + ' must issue exactly one request, got ' + rewindCalls.length);
+        assert.strictEqual(rewindCalls[0].url, '/api/v1/sessions/sess-rewind-1/rewind', 'do-rewind ' + mode + ' must target the rewind endpoint');
+        assert.strictEqual(rewindCalls[0].method, 'POST', 'do-rewind ' + mode + ' must POST');
+        assert.deepStrictEqual(JSON.parse(rewindCalls[0].body), { turn_seq: 1, mode: mode }, 'do-rewind ' + mode + ' payload mismatch');
+      }
+
+      // D4. Read-only side sessions: localized disabled notice, zero do-rewind buttons, zero requests.
+      bootSettings = Object.assign({}, bootSettings, { ui_language: 'ja' });
+      bootSettingsRev = 2;
+      AceLab.applyResolvedSettings(cloneObj(bootSettings), 2);
+      assert.strictEqual(AceLab.resolveEffectiveLocale('ja'), 'ja', 'locale must switch to ja');
+      assert.strictEqual(AceLab.state.settings.ui_language, 'ja', 'settings must record ui_language=ja');
+
+      AceLab.state.draft = null;
+      AceLab.state.currentSessionId = 'sess-side-1';
+      AceLab.state.currentSession = {
+        id: 'sess-side-1', primary_project_id: 'proj-a', linked_project_ids: [],
+        monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+        title: 'Side Session', mode: 'ask_plan', unattended_mode: false,
+        source: 'side_session', attention_state: 'idle', turn_count: 1, updated_at: 7000
+      };
+      AceLab.state.sideSessionOpen = true;
+      AceLab.state.sideSessionId = 'sess-side-1';
+      AceLab.state.checkpoints = [{ turn_seq: 1, changed_files_text: 'src/one.go\n' }];
+      rewindCalls.length = 0;
+      await AceLab.openModal('rewind', {});
+      await settle(6);
+      const sideHTML = getEl('modal-box').innerHTML;
+      assert.strictEqual(rewindCalls.length, 0, 'read-only side sessions must never issue a rewind request');
+      assert.strictEqual(sideHTML.indexOf('data-action="do-rewind"'), -1, 'side session rewind modal must render zero do-rewind buttons');
+      assert(sideHTML.indexOf('rewind-readonly-note') !== -1, 'side session rewind modal must render the read-only notice box');
+      assert(sideHTML.indexOf(AceLab.I18N.ja['rewind.side_session_disabled']) !== -1, 'side session notice must be localized in ja');
+      assert(sideHTML.indexOf(AceLab.I18N.en['rewind.side_session_disabled']) === -1, 'ja locale must not fall back to the English notice');
+
+      // ---------- E. Custom borderless Projects modal pickers ----------
+      await AceLab.openModal('projects', {});
+      const projHTML = getEl('modal-box').innerHTML;
+      assert.strictEqual(projHTML.indexOf('<select'), -1, 'projects modal must not contain any native <select>');
+      assert(projHTML.indexOf('data-seg-for="proj-add-accent"') !== -1, 'projects modal must render the custom accent picker group');
+      assert(projHTML.indexOf('data-seg-for="proj-add-category"') !== -1, 'projects modal must render the custom category picker group');
+      assert.strictEqual(getEl('proj-add-accent').value, 'aqua', 'accent picker must start on aqua');
+      assert.strictEqual(getEl('proj-add-category').value, 'app', 'category picker must start on app');
+
+      AceLab.actions['modal-seg-select']({ dataset: { targetId: 'proj-add-accent', val: 'purple' } });
+      assert.strictEqual(getEl('proj-add-accent').value, 'purple', 'accent picker must update the hidden input value');
+      AceLab.actions['modal-seg-select']({ dataset: { targetId: 'proj-add-category', val: 'game' } });
+      assert.strictEqual(getEl('proj-add-category').value, 'game', 'category picker must update the hidden input value');
+
+      const segBtns = getEl('modal-box').querySelectorAll('.seg-btn');
+      const purpleBtn = segBtns.find((b) => b.dataset.targetId === 'proj-add-accent' && b.dataset.val === 'purple');
+      const aquaBtn = segBtns.find((b) => b.dataset.targetId === 'proj-add-accent' && b.dataset.val === 'aqua');
+      assert(purpleBtn && aquaBtn, 'accent picker buttons must be present in the modal DOM');
+      assert.strictEqual(purpleBtn.classList.contains('active'), true, 'newly selected accent button must be marked active');
+      assert.strictEqual(purpleBtn.getAttribute('aria-checked'), 'true', 'newly selected accent button must be aria-checked');
+      assert.strictEqual(aquaBtn.classList.contains('active'), false, 'previously selected accent button must be deactivated');
+      assert.strictEqual(aquaBtn.getAttribute('aria-checked'), 'false', 'previously selected accent button must be aria-unchecked');
+
+      process.exit(0);
+    })().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "wave5_dom_safety_i18n_rewind_harness", harness)
+}

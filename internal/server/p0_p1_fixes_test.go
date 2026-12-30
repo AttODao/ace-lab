@@ -27,6 +27,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/quota"
+	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/coder/websocket"
 )
 
@@ -2650,4 +2651,433 @@ func TestUnifiedFlowNodeActionRoutes(t *testing.T) {
 	if got := len(steerExec.capturedSteers()); got != 2 {
 		t.Fatalf("invalid requests delivered %d extra steers, want 0 (total 2)", got-2)
 	}
+}
+
+// TestHTTPRewindAll4ModesAndSideSessionReadOnly drives POST /api/v1/sessions/{id}/rewind
+// end-to-end against a real temp git worktree and SQLite DB for all four modes
+// (preview, code_only, context_only, both) plus the read-only side-session contract.
+func TestHTTPRewindAll4ModesAndSideSessionReadOnly(t *testing.T) {
+	// setupRewindSession builds a real worktree with one checkpointed turn: a modified
+	// tracked file, a pre-existing untracked .env, an agent-created untracked file, and a
+	// skipped build output.
+	setupRewindSession := func(t *testing.T, title string) (*dispatchHarness, sessionView) {
+		t.Helper()
+		h := newDispatchHarness(t, dispatchHarnessOpts{initGitRepo: true})
+		sess := h.createSession(title, "act", false)
+		if strings.TrimSpace(sess.WorktreePath) == "" {
+			t.Fatalf("session %s has an empty worktree path", sess.ID)
+		}
+		if err := os.WriteFile(filepath.Join(sess.WorktreePath, ".env"), []byte("SECRET=keep\n"), 0o600); err != nil {
+			t.Fatalf("write pre-existing .env: %v", err)
+		}
+		projID := "demo-proj"
+		preSnap, err := h.cpMgr.CapturePreTurn(context.Background(), ship.PreTurnRequest{
+			SessionID:        sess.ID,
+			PrimaryProjectID: &projID,
+			WorktreePath:     sess.WorktreePath,
+			TurnSeq:          1,
+		})
+		if err != nil {
+			t.Fatalf("CapturePreTurn: %v", err)
+		}
+		if preSnap.PreTreeSHA == nil || strings.TrimSpace(*preSnap.PreTreeSHA) == "" {
+			t.Fatalf("CapturePreTurn returned an empty PreTreeSHA: %+v", preSnap)
+		}
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content":  "Edit app.txt to v2",
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("turn 1 send status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if err := os.WriteFile(filepath.Join(sess.WorktreePath, "app.txt"), []byte("v2-mutated\n"), 0o600); err != nil {
+			t.Fatalf("mutate app.txt: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(sess.WorktreePath, "agent_new.txt"), []byte("agent output\n"), 0o600); err != nil {
+			t.Fatalf("write agent_new.txt: %v", err)
+		}
+		buildDir := filepath.Join(sess.WorktreePath, "build")
+		if err := os.MkdirAll(buildDir, 0o700); err != nil {
+			t.Fatalf("mkdir build: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(buildDir, "out.o"), []byte("object\n"), 0o600); err != nil {
+			t.Fatalf("write build/out.o: %v", err)
+		}
+		if _, err := h.cpMgr.CaptureCheckpoint(context.Background(), ship.CaptureCheckpointRequest{
+			SessionID:          sess.ID,
+			PrimaryProjectID:   &projID,
+			WorktreePath:       sess.WorktreePath,
+			TurnSeq:            1,
+			UserPromptRaw:      "Edit app.txt to v2",
+			PreSnapshot:        &preSnap,
+			VerificationStatus: "passed",
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint: %v", err)
+		}
+		if _, qerr := h.srv.enqueuePrompt(context.Background(), sess.ID, "queue", "queued follow-up prompt", nil, time.Now().Unix()); qerr != nil {
+			t.Fatalf("enqueuePrompt: %v", qerr)
+		}
+		return h, sess
+	}
+
+	assertFileText := func(t *testing.T, path, want string) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("%s = %q, want %q", path, string(got), want)
+		}
+	}
+	assertFileAbsent := func(t *testing.T, path string) {
+		t.Helper()
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s must not exist after rewind (lstat err=%v)", path, err)
+		}
+	}
+	countEvents := func(t *testing.T, h *dispatchHarness, sid string, kinds ...string) int {
+		t.Helper()
+		q := `SELECT COUNT(*) FROM events WHERE session_id = ?;`
+		args := []any{sid}
+		if len(kinds) > 0 {
+			ph := strings.Repeat("?,", len(kinds))
+			q = `SELECT COUNT(*) FROM events WHERE session_id = ? AND kind IN (` + ph[:len(ph)-1] + `);`
+			for _, k := range kinds {
+				args = append(args, k)
+			}
+		}
+		var n int
+		if err := h.store.Reader().QueryRowContext(context.Background(), q, args...).Scan(&n); err != nil {
+			t.Fatalf("count events(%s): %v", sid, err)
+		}
+		return n
+	}
+	sessionRow := func(t *testing.T, h *dispatchHarness, sid string) (int, string, string) {
+		t.Helper()
+		var turnCount int
+		var acpRef, prefixSHA string
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COALESCE(turn_count, 0), COALESCE(acp_session_ref, ''), COALESCE(frozen_prefix_sha256, '') FROM sessions WHERE id = ?;`, sid,
+		).Scan(&turnCount, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query session row(%s): %v", sid, err)
+		}
+		return turnCount, acpRef, prefixSHA
+	}
+
+	t.Run("PreviewReportsPlanWithZeroMutations", func(t *testing.T) {
+		h, sess := setupRewindSession(t, "wave5 rewind preview")
+		eventsBefore := countEvents(t, h, sess.ID)
+		queueBefore := h.queryQueueContents(sess.ID)
+		turnsBefore, acpBefore, prefixBefore := sessionRow(t, h, sess.ID)
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{
+			"turn_seq": 1,
+			"mode":     "preview",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("preview rewind status=%d body=%s", st, string(raw))
+		}
+		var res ship.RewindResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode RewindResult: %v", err)
+		}
+		if res.Mode != ship.RewindPreview || res.TurnSeq != 1 {
+			t.Fatalf("preview result mode=%q turn_seq=%d, want preview/1", res.Mode, res.TurnSeq)
+		}
+		if !slices.Contains(res.AgentCreatedUntracked, "agent_new.txt") {
+			t.Fatalf("preview agent_created_untracked = %v, want agent_new.txt", res.AgentCreatedUntracked)
+		}
+		if !slices.Contains(res.SkippedPaths, "build/out.o") {
+			t.Fatalf("preview skipped_paths = %v, want build/out.o", res.SkippedPaths)
+		}
+		if slices.Contains(res.SkippedPaths, "agent_new.txt") {
+			t.Fatalf("preview skipped_paths must not contain agent-created agent_new.txt: %v", res.SkippedPaths)
+		}
+		if strings.TrimSpace(res.RestoredTreeSHA) == "" {
+			t.Fatalf("preview result must expose the checkpoint pre-tree SHA: %+v", res)
+		}
+
+		// Preview must not mutate the worktree, the event log, the prompt queue, or the session row.
+		assertFileText(t, filepath.Join(sess.WorktreePath, "app.txt"), "v2-mutated\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, "agent_new.txt"), "agent output\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, ".env"), "SECRET=keep\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, "build", "out.o"), "object\n")
+		if got := countEvents(t, h, sess.ID); got != eventsBefore {
+			t.Fatalf("preview appended events: %d -> %d", eventsBefore, got)
+		}
+		if got := h.queryQueueContents(sess.ID); !slices.Equal(got, queueBefore) {
+			t.Fatalf("preview mutated the prompt queue: %v -> %v", queueBefore, got)
+		}
+		turnsAfter, acpAfter, prefixAfter := sessionRow(t, h, sess.ID)
+		if turnsAfter != turnsBefore || acpAfter != acpBefore || prefixAfter != prefixBefore {
+			t.Fatalf("preview mutated the session row: (%d,%q,%q) -> (%d,%q,%q)", turnsBefore, acpBefore, prefixBefore, turnsAfter, acpAfter, prefixAfter)
+		}
+	})
+
+	t.Run("CodeOnlyRestoresWorktreeAndPreservesConversation", func(t *testing.T) {
+		h, sess := setupRewindSession(t, "wave5 rewind code_only")
+		eventsBefore := countEvents(t, h, sess.ID)
+		chatEventsBefore := countEvents(t, h, sess.ID, "user_message", "assistant_message", "user_steer")
+		stateDeltasBefore := countEvents(t, h, sess.ID, "state_delta")
+		queueBefore := h.queryQueueContents(sess.ID)
+		turnsBefore, acpBefore, _ := sessionRow(t, h, sess.ID)
+		if chatEventsBefore == 0 {
+			t.Fatal("precondition: the checkpointed turn must have persisted chat events")
+		}
+		if len(queueBefore) == 0 {
+			t.Fatal("precondition: the prompt queue must be non-empty")
+		}
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{
+			"turn_seq": 1,
+			"mode":     "code_only",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("code_only rewind status=%d body=%s", st, string(raw))
+		}
+		var res ship.RewindResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode RewindResult: %v", err)
+		}
+		if res.Mode != ship.RewindCodeOnly {
+			t.Fatalf("code_only result mode=%q, want code_only", res.Mode)
+		}
+		if !slices.Contains(res.DeletedFiles, "agent_new.txt") {
+			t.Fatalf("code_only deleted_files = %v, want agent_new.txt", res.DeletedFiles)
+		}
+		if !strings.Contains(res.StateDelta, "code_only") {
+			t.Fatalf("code_only state_delta = %q, want a code_only state delta", res.StateDelta)
+		}
+
+		// Tracked file restored; agent-created untracked removed; pre-existing .env and skipped output kept.
+		assertFileText(t, filepath.Join(sess.WorktreePath, "app.txt"), "v1\n")
+		assertFileAbsent(t, filepath.Join(sess.WorktreePath, "agent_new.txt"))
+		assertFileText(t, filepath.Join(sess.WorktreePath, ".env"), "SECRET=keep\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, "build", "out.o"), "object\n")
+
+		// Conversation context and prompt queue must be untouched; only one state_delta event is added.
+		if got := countEvents(t, h, sess.ID, "user_message", "assistant_message", "user_steer"); got != chatEventsBefore {
+			t.Fatalf("code_only altered chat events: %d -> %d", chatEventsBefore, got)
+		}
+		if got := countEvents(t, h, sess.ID); got != eventsBefore+1 {
+			t.Fatalf("code_only event count = %d, want %d (pre-rewind events + 1 state_delta)", got, eventsBefore+1)
+		}
+		if got := countEvents(t, h, sess.ID, "state_delta"); got != stateDeltasBefore+1 {
+			t.Fatalf("code_only state_delta events = %d, want %d (pre-rewind state deltas + 1)", got, stateDeltasBefore+1)
+		}
+		if got := h.queryQueueContents(sess.ID); !slices.Equal(got, queueBefore) {
+			t.Fatalf("code_only mutated the prompt queue: %v -> %v", queueBefore, got)
+		}
+		turnsAfter, acpAfter, _ := sessionRow(t, h, sess.ID)
+		if turnsAfter != turnsBefore || acpAfter != acpBefore {
+			t.Fatalf("code_only mutated conversation state: turns %d -> %d, acp_session_ref %q -> %q", turnsBefore, turnsAfter, acpBefore, acpAfter)
+		}
+	})
+
+	t.Run("ContextOnlyPreservesWorktreeAndHandsOffSuccessor", func(t *testing.T) {
+		h, sess := setupRewindSession(t, "wave5 rewind context_only")
+		eventsBefore := countEvents(t, h, sess.ID)
+		chatEventsBefore := countEvents(t, h, sess.ID, "user_message", "assistant_message", "user_steer")
+		queueBefore := h.queryQueueContents(sess.ID)
+		turnsBefore, acpBefore, prefixBefore := sessionRow(t, h, sess.ID)
+		if chatEventsBefore == 0 {
+			t.Fatal("precondition: the checkpointed turn must have persisted chat events")
+		}
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{
+			"turn_seq": 1,
+			"mode":     "context_only",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("context_only rewind status=%d body=%s", st, string(raw))
+		}
+		var res ship.RewindResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode RewindResult: %v", err)
+		}
+		if res.Mode != ship.RewindContextOnly || res.TurnSeq != 1 {
+			t.Fatalf("context_only result mode=%q turn_seq=%d, want context_only/1", res.Mode, res.TurnSeq)
+		}
+		if strings.TrimSpace(res.StateDelta) != "" {
+			t.Fatalf("context_only must not emit a code state delta, got %q", res.StateDelta)
+		}
+		if strings.TrimSpace(res.SuccessorSessionID) == "" {
+			t.Fatalf("context_only must hand off to a successor session: %+v", res)
+		}
+		if strings.TrimSpace(res.HandoffSummary) == "" {
+			t.Fatalf("context_only must expose the stage-2 handoff summary: %+v", res)
+		}
+
+		// Zero disk edits: the dirty worktree stays byte-identical.
+		assertFileText(t, filepath.Join(sess.WorktreePath, "app.txt"), "v2-mutated\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, "agent_new.txt"), "agent output\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, ".env"), "SECRET=keep\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, "build", "out.o"), "object\n")
+
+		// The parent event log, prompt queue, and session row must all stay untouched.
+		if got := countEvents(t, h, sess.ID); got != eventsBefore {
+			t.Fatalf("context_only appended %d events to the parent session, want 0", got-eventsBefore)
+		}
+		if got := countEvents(t, h, sess.ID, "user_message", "assistant_message", "user_steer"); got != chatEventsBefore {
+			t.Fatalf("context_only altered parent chat events: %d -> %d", chatEventsBefore, got)
+		}
+		if got := h.queryQueueContents(sess.ID); !slices.Equal(got, queueBefore) {
+			t.Fatalf("context_only mutated the prompt queue: %v -> %v", queueBefore, got)
+		}
+		turnsAfter, acpAfter, prefixAfter := sessionRow(t, h, sess.ID)
+		if turnsAfter != turnsBefore || acpAfter != acpBefore || prefixAfter != prefixBefore {
+			t.Fatalf("context_only mutated the session row: (%d,%q,%q) -> (%d,%q,%q)", turnsBefore, acpBefore, prefixBefore, turnsAfter, acpAfter, prefixAfter)
+		}
+
+		// The successor is a real source="handoff" session seeded with the summary state_delta.
+		var succSource, succParent string
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT source, COALESCE(parent_session_id, '') FROM sessions WHERE id = ?;`, res.SuccessorSessionID,
+		).Scan(&succSource, &succParent); err != nil {
+			t.Fatalf("query successor session row: %v", err)
+		}
+		if succSource != "handoff" || succParent != sess.ID {
+			t.Fatalf("successor row source=%q parent=%q, want handoff/%q", succSource, succParent, sess.ID)
+		}
+		if got := countEvents(t, h, res.SuccessorSessionID, "state_delta"); got != 1 {
+			t.Fatalf("successor state_delta events = %d, want 1", got)
+		}
+	})
+
+	t.Run("BothRestoresWorktreeAndDropsAbandonedTurn", func(t *testing.T) {
+		h, sess := setupRewindSession(t, "wave5 rewind both")
+		chatEventsBefore := countEvents(t, h, sess.ID, "user_message", "assistant_message", "user_steer")
+		if chatEventsBefore == 0 {
+			t.Fatal("precondition: the checkpointed turn must have persisted chat events")
+		}
+		var checkpointsBefore int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND turn_seq >= 1;`, sess.ID,
+		).Scan(&checkpointsBefore); err != nil {
+			t.Fatalf("count checkpoints: %v", err)
+		}
+		if checkpointsBefore == 0 {
+			t.Fatal("precondition: the checkpointed turn must have a checkpoints row")
+		}
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{
+			"turn_seq": 1,
+			"mode":     "both",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("both rewind status=%d body=%s", st, string(raw))
+		}
+		var res ship.RewindResult
+		if err := json.Unmarshal(raw, &res); err != nil {
+			t.Fatalf("decode RewindResult: %v", err)
+		}
+		if res.Mode != ship.RewindBoth || res.TurnSeq != 1 {
+			t.Fatalf("both result mode=%q turn_seq=%d, want both/1", res.Mode, res.TurnSeq)
+		}
+		if !slices.Contains(res.DeletedFiles, "agent_new.txt") {
+			t.Fatalf("both deleted_files = %v, want agent_new.txt", res.DeletedFiles)
+		}
+
+		// Code layer restored; agent-created untracked removed; pre-existing .env and skipped output kept.
+		assertFileText(t, filepath.Join(sess.WorktreePath, "app.txt"), "v1\n")
+		assertFileAbsent(t, filepath.Join(sess.WorktreePath, "agent_new.txt"))
+		assertFileText(t, filepath.Join(sess.WorktreePath, ".env"), "SECRET=keep\n")
+		assertFileText(t, filepath.Join(sess.WorktreePath, "build", "out.o"), "object\n")
+
+		// Conversation layer: abandoned turn events and checkpoints are gone.
+		if got := countEvents(t, h, sess.ID, "user_message", "assistant_message", "user_steer"); got != 0 {
+			t.Fatalf("both kept %d abandoned chat events, want 0", got)
+		}
+		var eventsAfter, checkpointsAfter int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND turn_seq >= 1;`, sess.ID,
+		).Scan(&eventsAfter); err != nil {
+			t.Fatalf("count events turn_seq>=1: %v", err)
+		}
+		if eventsAfter != 0 {
+			t.Fatalf("both kept %d events at turn_seq >= 1, want 0", eventsAfter)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND turn_seq >= 1;`, sess.ID,
+		).Scan(&checkpointsAfter); err != nil {
+			t.Fatalf("count checkpoints turn_seq>=1: %v", err)
+		}
+		if checkpointsAfter != 0 {
+			t.Fatalf("both kept %d checkpoints at turn_seq >= 1, want 0", checkpointsAfter)
+		}
+
+		// The session row is rewound to turn 0 with a cleared ACP session ref.
+		turnsAfter, acpAfter, _ := sessionRow(t, h, sess.ID)
+		if turnsAfter != 0 {
+			t.Fatalf("both turn_count = %d, want 0", turnsAfter)
+		}
+		if strings.TrimSpace(acpAfter) != "" {
+			t.Fatalf("both left acp_session_ref = %q, want it cleared", acpAfter)
+		}
+	})
+
+	t.Run("SideSessionRewindIsReadOnlyForAllModes", func(t *testing.T) {
+		h, parent := setupRewindSession(t, "wave5 rewind side parent")
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+parent.ID+"/side-session", map[string]any{})
+		if st != http.StatusCreated {
+			t.Fatalf("create side session status=%d body=%s", st, string(raw))
+		}
+		var created struct {
+			Session sessionView `json:"session"`
+		}
+		if err := json.Unmarshal(raw, &created); err != nil {
+			t.Fatalf("decode side session: %v", err)
+		}
+		side := created.Session
+		if strings.TrimSpace(side.ID) == "" || side.Source != "side_session" {
+			t.Fatalf("unexpected side session: %+v", side)
+		}
+
+		parentEventsBefore := countEvents(t, h, parent.ID)
+		sideEventsBefore := countEvents(t, h, side.ID)
+		sideTurnsBefore, sideACPBefore, sidePrefixBefore := sessionRow(t, h, side.ID)
+		if sideEventsBefore != 0 {
+			t.Fatalf("precondition: fresh side session has %d events, want 0", sideEventsBefore)
+		}
+
+		for _, mode := range []string{"preview", "code_only", "context_only", "both"} {
+			st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+side.ID+"/rewind", map[string]any{
+				"turn_seq": 1,
+				"mode":     mode,
+			})
+			if st != http.StatusUnprocessableEntity {
+				t.Fatalf("side session rewind mode=%s status=%d want 422 body=%s", mode, st, string(raw))
+			}
+			assertAPIErrorEnvelope(t, raw, "side_session_read_only")
+
+			// The rejected rewind must leave both sessions and the shared worktree untouched.
+			if got := countEvents(t, h, side.ID); got != sideEventsBefore {
+				t.Fatalf("side session rewind mode=%s appended %d side events, want 0", mode, got-sideEventsBefore)
+			}
+			if got := countEvents(t, h, parent.ID); got != parentEventsBefore {
+				t.Fatalf("side session rewind mode=%s appended %d parent events, want 0", mode, got-parentEventsBefore)
+			}
+			sideTurnsAfter, sideACPAfter, sidePrefixAfter := sessionRow(t, h, side.ID)
+			if sideTurnsAfter != sideTurnsBefore || sideACPAfter != sideACPBefore || sidePrefixAfter != sidePrefixBefore {
+				t.Fatalf("side session rewind mode=%s mutated the side row: (%d,%q,%q) -> (%d,%q,%q)",
+					mode, sideTurnsBefore, sideACPBefore, sidePrefixBefore, sideTurnsAfter, sideACPAfter, sidePrefixAfter)
+			}
+			assertFileText(t, filepath.Join(parent.WorktreePath, "app.txt"), "v2-mutated\n")
+			assertFileText(t, filepath.Join(parent.WorktreePath, "agent_new.txt"), "agent output\n")
+			assertFileText(t, filepath.Join(parent.WorktreePath, ".env"), "SECRET=keep\n")
+		}
+
+		// Sanity check: the parent session itself is still rewindable (preview succeeds),
+		// proving the 422 above was the side-session read-only guard and not a bad fixture.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+parent.ID+"/rewind", map[string]any{
+			"turn_seq": 1,
+			"mode":     "preview",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("parent preview rewind status=%d body=%s", st, string(raw))
+		}
+	})
 }

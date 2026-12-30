@@ -8,8 +8,42 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  /* ===== URL hardening: decode entities / strip control chars before scheme checks ===== */
+
+  // ASCII control chars plus invisible Unicode spacing/format chars that browsers
+  // ignore while parsing a URL scheme ("java\tscript:", "java\u200Bscript:").
+  const HREF_STRIP_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]+/g;
+
+  const HREF_NAMED_ENTITIES = {
+    colon: ':', tab: '\t', newline: '\n', amp: '&', lt: '<', gt: '>',
+    quot: '"', apos: "'", sol: '/', bsol: '\\', period: '.', percnt: '%',
+    num: '#', quest: '?', equals: '=', semi: ';', nbsp: ' '
+  };
+
+  function decodeHrefEntitiesOnce(str) {
+    return String(str).replace(/&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,10});?/g, (match, body) => {
+      if (body.charCodeAt(0) === 35 /* # */) {
+        const isHex = body.charCodeAt(1) === 120 || body.charCodeAt(1) === 88;
+        const code = Number.parseInt(isHex ? body.slice(2) : body.slice(1), isHex ? 16 : 10);
+        if (!Number.isFinite(code) || code < 0 || code > 0x10FFFF) return match;
+        try {
+          return String.fromCodePoint(code);
+        } catch (err) {
+          return match;
+        }
+      }
+      const named = HREF_NAMED_ENTITIES[body.toLowerCase()];
+      return named === undefined ? match : named;
+    });
+  }
+
+  // Two decode passes so double-encoded payloads ("&amp;#106;avascript:") are caught.
+  function decodeHrefEntities(str) {
+    return decodeHrefEntitiesOnce(decodeHrefEntitiesOnce(String(str === null || str === undefined ? '' : str)));
+  }
+
   function parseFileLinkTarget(rawURL, baseDir) {
-    const trimmed = String(rawURL || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    const trimmed = decodeHrefEntities(rawURL).replace(HREF_STRIP_RE, '').trim();
     if (!trimmed) return null;
 
     let pathPart = trimmed;
@@ -45,7 +79,20 @@
     }
 
     // Disallow external schemes or protocol-relative URLs or pure hash anchors.
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathPart) || pathPart.startsWith('//') || !pathPart) {
+    // Percent-decoding the probe catches "%6Aavascript:" style obfuscation.
+    let schemeProbe = pathPart;
+    try {
+      schemeProbe = decodeURIComponent(pathPart);
+    } catch (err) {
+      // Keep the raw probe when percent-decoding fails.
+    }
+    schemeProbe = schemeProbe.replace(HREF_STRIP_RE, '');
+    if (
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(pathPart) ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(schemeProbe) ||
+      pathPart.startsWith('//') ||
+      !pathPart
+    ) {
       return null;
     }
 
@@ -60,14 +107,36 @@
     return { path: rel, lineStart, lineEnd };
   }
 
+  // Strict external-link allowlist. Entities are decoded and control/invisible
+  // characters are stripped BEFORE the scheme check so obfuscated payloads such as
+  // "java&#x09;script:alert(1)", "&#106;avascript:alert(1)", "vbscript:..." and
+  // "data:text/html,..." always return ''.
   function sanitizeExternalHref(rawURL) {
-    const cleaned = String(rawURL || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
-    if (/^(https?:\/\/|mailto:|#)/i.test(cleaned)) {
+    const cleaned = decodeHrefEntities(rawURL).replace(HREF_STRIP_RE, '').trim();
+    if (!cleaned) return '';
+
+    // Percent-decoded probe: catches "%6Aavascript:" style obfuscation.
+    let probe = cleaned;
+    try {
+      probe = decodeURIComponent(cleaned);
+    } catch (err) {
+      // Keep the raw probe when percent-decoding fails.
+    }
+    probe = probe.replace(HREF_STRIP_RE, '').trim();
+    if (!probe) return '';
+
+    // Any explicit scheme outside the allowlist (javascript:, vbscript:, data:, file:,
+    // blob:, ...) is rejected outright.
+    const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(probe);
+    if (scheme) {
+      const proto = scheme[1].toLowerCase();
+      if (proto !== 'http' && proto !== 'https' && proto !== 'mailto') return '';
+      if (/[\u0000-\u001F\u007F]/.test(String(rawURL === null || rawURL === undefined ? '' : rawURL))) return '';
       return cleaned;
     }
-    if (/^\/api\/v1\/blobs\/[0-9a-f]{64}$/i.test(cleaned)) {
-      return cleaned;
-    }
+
+    if (cleaned.startsWith('#')) return cleaned;
+    if (/^\/api\/v1\/blobs\/[0-9a-f]{64}$/i.test(cleaned)) return cleaned;
     return '';
   }
 
