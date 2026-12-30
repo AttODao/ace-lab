@@ -2159,7 +2159,7 @@ async function flush(ticks = 12) {
   const liveInterleavedHTML = getEl('live-turn-node').innerHTML;
   assert(liveInterleavedHTML.includes('trace-steps-stack'), 'live interleaved trace wrapped in .trace-steps-stack');
   assert(liveInterleavedHTML.includes('think-row') && liveInterleavedHTML.includes('tool-row'), 'live DOM renders .think-row and .tool-row directly while streaming');
-  assert(!liveInterleavedHTML.includes('trace-summary-btn'), 'live DOM does not collapse into .trace-summary-btn');
+  assert(liveInterleavedHTML.includes('trace-summary-btn is-live') && liveInterleavedHTML.includes('aria-expanded="true"'), 'live trace renders an expanded .trace-summary-btn.is-live disclosure under collapse_on_reply');
   const lTh1Pos = liveInterleavedHTML.indexOf('data-step-id="th-1"');
   const lTool1Pos = liveInterleavedHTML.indexOf('alpha.go');
   const lTh2Pos = liveInterleavedHTML.indexOf('data-step-id="th-2"');
@@ -13676,29 +13676,29 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   ];
   AceLab.renderTimeline();
   const tlInterleaved = getEl('timeline-host').innerHTML;
-  const cTrace1Pos = tlInterleaved.indexOf('data-trace-key="ev-50"');
-  const cText1Pos = tlInterleaved.indexOf(tx1Text);
-  const cTrace2Pos = tlInterleaved.indexOf('data-trace-key="ev-50-blk-2"');
+  const cTracePos = tlInterleaved.indexOf('data-trace-key="ev-50"');
   const cText2Pos = tlInterleaved.indexOf(tx2Text);
-  assert(cTrace1Pos >= 0 && cText1Pos >= 0 && cTrace2Pos >= 0 && cText2Pos >= 0, 'completed turn renders trace1, text1, trace2, text2');
-  assert(cTrace1Pos < cText1Pos && cText1Pos < cTrace2Pos && cTrace2Pos < cText2Pos, 'completed turn DOM order inside .turn-ai is trace1 < text1 < trace2 < text2');
-  assert(tlInterleaved.includes('data-trace-key="ev-50" aria-expanded="false"'), 'trace1 starts collapsed under collapse_on_reply');
-  assert(tlInterleaved.includes('data-trace-key="ev-50-blk-2" aria-expanded="false"'), 'trace2 starts collapsed under collapse_on_reply');
+  assert(cTracePos >= 0 && cText2Pos > cTracePos, 'completed turn renders unified trace block above the final prose');
+  assert(tlInterleaved.includes('data-trace-key="ev-50" aria-expanded="false"'), 'unified trace block starts collapsed under collapse_on_reply');
+  assert(!tlInterleaved.includes('ev-50-blk-2') && !tlInterleaved.includes('ev-50-tail'), 'pre-final interleaved steps unify into a single trace block (no per-block keys)');
+  assert(!tlInterleaved.includes(tx1Text), 'intermediate prose tx-1 folds into the collapsed trace block');
+  assert(tlInterleaved.includes('2 tool calls') && tlInterleaved.includes('1 output'), 'collapsed summary reports tool call and intermediate output counts');
 
   AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50' } });
-  const tlAfterT1 = getEl('timeline-host').innerHTML;
-  assert(tlAfterT1.includes('data-trace-key="ev-50" aria-expanded="true"') && tlAfterT1.includes('cmd_one'), 'clicking toggle-trace expands trace1 and reveals tc-1');
-  assert(tlAfterT1.includes('data-trace-key="ev-50-blk-2" aria-expanded="false"') && !tlAfterT1.includes('cmd_two'), 'expanding trace1 leaves trace2 collapsed');
-
-  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50-blk-2' } });
-  const tlAfterT2 = getEl('timeline-host').innerHTML;
-  assert(tlAfterT2.includes('data-trace-key="ev-50" aria-expanded="true"') && tlAfterT2.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'both trace1 and trace2 open independently');
-  assert(tlAfterT2.includes('cmd_one') && tlAfterT2.includes('cmd_two'), 'both tc-1 and tc-2 visible when both traces expanded');
+  const tlExpanded = getEl('timeline-host').innerHTML;
+  assert(tlExpanded.includes('data-trace-key="ev-50" aria-expanded="true"'), 'toggle-trace expands the unified trace block');
+  const pTh1 = tlExpanded.indexOf('data-think-key="ev-50-th-1"');
+  const pTool1 = tlExpanded.indexOf('cmd_one');
+  const pOut1 = tlExpanded.indexOf(tx1Text);
+  const pTh2 = tlExpanded.indexOf('data-think-key="ev-50-th-2"');
+  const pTool2 = tlExpanded.indexOf('cmd_two');
+  assert(pTh1 >= 0 && pTool1 > pTh1 && pOut1 > pTool1 && pTh2 > pOut1 && pTool2 > pTh2, 'expanded unified trace renders interleaved th-1 < tc-1 < tx-1 < th-2 < tc-2');
+  assert(tlExpanded.includes('trace-output-block') && tlExpanded.includes('data-output-key="ev-50-out-tx-1"'), 'intermediate prose renders as a toggleable trace output block');
 
   AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50' } });
-  const tlAfterCloseT1 = getEl('timeline-host').innerHTML;
-  assert(tlAfterCloseT1.includes('data-trace-key="ev-50" aria-expanded="false"'), 'second toggle collapses trace1');
-  assert(tlAfterCloseT1.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'collapsing trace1 leaves trace2 open');
+  const tlReCollapsed = getEl('timeline-host').innerHTML;
+  assert(tlReCollapsed.includes('data-trace-key="ev-50" aria-expanded="false"'), 'second toggle collapses the unified trace block');
+  assert(!tlReCollapsed.includes('cmd_one') && !tlReCollapsed.includes(tx1Text), 're-collapsing hides tool and intermediate output bodies');
 
   AceLab.state.expandedTraces.clear();
   if (AceLab.state.collapsedTraces instanceof Set) AceLab.state.collapsedTraces.clear();
@@ -13706,38 +13706,32 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   AceLab.state.settings.thinking_display = 'always_expanded';
   AceLab.renderTimeline();
   const tlAutoExp = getEl('timeline-host').innerHTML;
-  assert(tlAutoExp.includes('data-trace-key="ev-50" aria-expanded="true" data-auto-open="1"'), 'always_expanded auto-expands trace1 for recent turn');
-  assert(tlAutoExp.includes('data-trace-key="ev-50-blk-2" aria-expanded="true" data-auto-open="1"'), 'always_expanded auto-expands trace2 for recent turn');
-  assert(tlAutoExp.includes('Thought block one') && tlAutoExp.includes('Thought block two'), 'always_expanded reveals thinking text in both trace1 and trace2');
+  assert(tlAutoExp.includes('data-trace-key="ev-50" aria-expanded="true" data-auto-open="1"'), 'always_expanded auto-expands the unified trace block for recent turn');
+  assert(tlAutoExp.includes('Thought block one') && tlAutoExp.includes('Thought block two') && tlAutoExp.includes(tx1Text), 'always_expanded reveals thinking text and intermediate output');
 
   AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50', autoOpen: '1' } });
-  const tlAutoExpCollapse1 = getEl('timeline-host').innerHTML;
-  assert(tlAutoExpCollapse1.includes('data-trace-key="ev-50" aria-expanded="false"'), 'trace1 collapses explicitly under always_expanded');
-  assert(tlAutoExpCollapse1.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'trace2 remains auto-expanded under always_expanded');
+  const tlAutoExpCollapse = getEl('timeline-host').innerHTML;
+  assert(tlAutoExpCollapse.includes('data-trace-key="ev-50" aria-expanded="false"'), 'unified trace collapses explicitly under always_expanded');
 
-  // 3b. P1-2: Collapsed tool-only interleaved trace block (thinkCount === 0) under always_expanded opens on FIRST click
+  // 3b. P1-2: Collapsed tool-only unified trace block (thinkCount === 0) under always_expanded opens on FIRST click
   AceLab.state.expandedTraces.clear();
   if (AceLab.state.collapsedTraces instanceof Set) AceLab.state.collapsedTraces.clear();
   if (AceLab.state.collapsedThinking instanceof Set) AceLab.state.collapsedThinking.clear();
   AceLab.state.settings.thinking_display = 'always_expanded';
-  const p12MidText = 'P1-2 mid prose.';
   const p12FinalText = 'P1-2 final prose.';
   AceLab.state.events = [
     {
       seq: 55, session_id: 's-1', turn_seq: 5, layer: 1, kind: 'assistant_message',
-      summary_text: p12MidText + p12FinalText,
+      summary_text: p12FinalText,
       payload_json: JSON.stringify({
         v: 1, turn_seq: 5, duration_ms: 1200,
         steps: [
-          { kind: 'thinking', id: 'th-1', text: 'P1-2 thought in block 1', duration_sec: 1.0 },
           { kind: 'tool', id: 'p12-tc-1' },
-          { kind: 'text', id: 'tx-1', text_offset: 0, text_len: p12MidText.length },
-          { kind: 'tool', id: 'p12-tc-2' },
-          { kind: 'text', id: 'tx-2', text_offset: p12MidText.length, text_len: p12FinalText.length }
+          { kind: 'tool', id: 'p12-tc-2' }
         ],
         tool_calls: [
-          { id: 'p12-tc-1', kind: 'execute', name: 'ace_exec', title: 'block1_think_cmd', status: 'completed' },
-          { id: 'p12-tc-2', kind: 'execute', name: 'ace_exec', title: 'block2_tool_only_cmd', status: 'completed' }
+          { id: 'p12-tc-1', kind: 'execute', name: 'ace_exec', title: 'p12_tool_only_cmd_1', status: 'completed' },
+          { id: 'p12-tc-2', kind: 'execute', name: 'ace_exec', title: 'p12_tool_only_cmd_2', status: 'completed' }
         ]
       }),
       created_at: 1250
@@ -13745,28 +13739,26 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   ];
   AceLab.renderTimeline();
   const tlP12Init = getEl('timeline-host').innerHTML;
-  assert(tlP12Init.includes('data-trace-key="ev-55" aria-expanded="true" data-auto-open="1"'), 'P1-2: block 1 (thinkCount=1) auto-expands under always_expanded');
-  const p12Blk2BtnMatch = tlP12Init.match(/<button[^>]*data-trace-key="ev-55-blk-2"[^>]*>/);
-  assert(p12Blk2BtnMatch, 'P1-2: tool-only block 2 summary button rendered');
-  assert(p12Blk2BtnMatch[0].includes('aria-expanded="false"'), 'P1-2: tool-only block 2 starts collapsed under always_expanded');
-  const p12AutoOpenAttr = p12Blk2BtnMatch[0].match(/data-auto-open="([^"]*)"/);
-  assert(p12AutoOpenAttr && p12AutoOpenAttr[1] === '0', 'P1-2: tool-only block 2 explicitly renders data-auto-open="0"');
-  assert(!tlP12Init.includes('block2_tool_only_cmd'), 'P1-2: tool-only block 2 body hidden while collapsed');
+  const p12BtnMatch = tlP12Init.match(/<button[^>]*data-trace-key="ev-55"[^>]*>/);
+  assert(p12BtnMatch, 'P1-2: tool-only unified trace summary button rendered');
+  assert(p12BtnMatch[0].includes('aria-expanded="false"'), 'P1-2: tool-only trace (thinkCount=0) starts collapsed under always_expanded');
+  const p12AutoOpenAttr = p12BtnMatch[0].match(/data-auto-open="([^"]*)"/);
+  assert(p12AutoOpenAttr && p12AutoOpenAttr[1] === '0', 'P1-2: tool-only trace explicitly renders data-auto-open="0"');
+  assert(!tlP12Init.includes('p12_tool_only_cmd_1'), 'P1-2: tool-only trace body hidden while collapsed');
 
   // Parse actual rendered attribute (never hardcode) and click ONCE.
-  const p12Dataset = { traceKey: 'ev-55-blk-2' };
+  const p12Dataset = { traceKey: 'ev-55' };
   if (p12AutoOpenAttr) p12Dataset.autoOpen = p12AutoOpenAttr[1];
   AceLab.actions['toggle-trace']({ dataset: p12Dataset });
   const tlP12AfterFirstClick = getEl('timeline-host').innerHTML;
-  assert(tlP12AfterFirstClick.includes('data-trace-key="ev-55-blk-2" aria-expanded="true" data-auto-open="0"'), 'P1-2: clicking collapsed tool-only trace block under always_expanded opens it on FIRST click');
-  assert(tlP12AfterFirstClick.includes('block2_tool_only_cmd'), 'P1-2: tool-only block 2 reveals tool body on FIRST click');
-  assert(tlP12AfterFirstClick.includes('data-trace-key="ev-55" aria-expanded="true" data-auto-open="1"'), 'P1-2: opening block 2 preserves block 1 auto-expanded state');
+  assert(tlP12AfterFirstClick.includes('data-trace-key="ev-55" aria-expanded="true" data-auto-open="0"'), 'P1-2: clicking collapsed tool-only trace under always_expanded opens it on FIRST click');
+  assert(tlP12AfterFirstClick.includes('p12_tool_only_cmd_1') && tlP12AfterFirstClick.includes('p12_tool_only_cmd_2'), 'P1-2: tool-only trace reveals tool bodies on FIRST click');
 
   // Second click collapses it cleanly.
   AceLab.actions['toggle-trace']({ dataset: p12Dataset });
   const tlP12AfterSecondClick = getEl('timeline-host').innerHTML;
-  assert(tlP12AfterSecondClick.includes('data-trace-key="ev-55-blk-2" aria-expanded="false" data-auto-open="0"'), 'P1-2: second click collapses tool-only block 2 cleanly');
-  assert(!tlP12AfterSecondClick.includes('block2_tool_only_cmd'), 'P1-2: tool-only block 2 body hidden after second click');
+  assert(tlP12AfterSecondClick.includes('data-trace-key="ev-55" aria-expanded="false" data-auto-open="0"'), 'P1-2: second click collapses tool-only trace cleanly');
+  assert(!tlP12AfterSecondClick.includes('p12_tool_only_cmd_1'), 'P1-2: tool-only trace body hidden after second click');
   AceLab.state.settings.thinking_display = 'collapse_on_reply';
   // 4. Interleaved text + steer combined in both live and completed turns (with UTF-16 surrogate pair emoji 🚀)
   const preTextA = 'Alpha 🚀 pre-a. ';
@@ -13849,17 +13841,30 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
     }
   ];
   AceLab.renderTimeline();
+  const compCollapsedHTML = getEl('timeline-host').innerHTML;
+  assert.strictEqual(hasLoneSurrogate(compCollapsedHTML), false, 'completed combined text+steer HTML has zero lone UTF-16 surrogates');
+  assert(compCollapsedHTML.includes('data-trace-key="ev-61" aria-expanded="false"'), 'combined turn seg-0 unified trace starts collapsed under collapse_on_reply');
+  assert(compCollapsedHTML.includes('data-trace-key="ev-61-seg-1" aria-expanded="false"'), 'combined turn seg-1 unified trace starts collapsed under collapse_on_reply');
+  assert(!compCollapsedHTML.includes('ev-61-blk-2') && !compCollapsedHTML.includes('ev-61-seg-1-blk-2'), 'combined turn folds per-block traces into one block per steer segment');
+  assert(!compCollapsedHTML.includes('Alpha 🚀 pre-a.') && !compCollapsedHTML.includes('Post-a 🚀 mid.'), 'intermediate prose folds inside the collapsed trace blocks');
+  assert(compCollapsedHTML.includes('Pre-b 🚀') && compCollapsedHTML.includes('Final 🚀 tail.'), 'each steer segment keeps its final prose expanded');
+
+  // Expand both unified trace blocks to verify chronological interleaving across the steer boundary.
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-61' } });
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-61-seg-1' } });
   const compCombHTML = getEl('timeline-host').innerHTML;
-  assert.strictEqual(hasLoneSurrogate(compCombHTML), false, 'completed combined text+steer HTML has zero lone UTF-16 surrogates');
+  assert.strictEqual(hasLoneSurrogate(compCombHTML), false, 'expanded combined text+steer HTML has zero lone UTF-16 surrogates');
   const compOrder = [
     compCombHTML.indexOf('data-trace-key="ev-61"'),
+    compCombHTML.indexOf('comp_tool_1'),
     compCombHTML.indexOf('Alpha 🚀 pre-a.'),
-    compCombHTML.indexOf('data-trace-key="ev-61-blk-2"'),
+    compCombHTML.indexOf('comp_tool_2'),
     compCombHTML.indexOf('Pre-b 🚀'),
     compCombHTML.indexOf('[Steer] Steer with 🚀 now'),
     compCombHTML.indexOf('data-trace-key="ev-61-seg-1"'),
+    compCombHTML.indexOf('comp_tool_3'),
     compCombHTML.indexOf('Post-a 🚀 mid.'),
-    compCombHTML.indexOf('data-trace-key="ev-61-seg-1-blk-2"'),
+    compCombHTML.indexOf('comp_tool_4'),
     compCombHTML.indexOf('Final 🚀 tail.')
   ];
   for (let i = 0; i < compOrder.length; i++) {
