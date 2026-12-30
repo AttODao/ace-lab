@@ -5668,8 +5668,8 @@ func TestSwarmInlineWarningErrorMarksMemberFailed(t *testing.T) {
 		if anchorRow.SummaryText != "" || anchorRow.FinishedAt == nil {
 			t.Fatalf("anchor summary=%q finished_at=%v, want empty summary and non-nil finished_at", anchorRow.SummaryText, anchorRow.FinishedAt)
 		}
-		if !strings.HasPrefix(anchorRow.ErrorSummary, "⚠ INVALID_ARGUMENT (code 400):") {
-			t.Fatalf("anchor error_summary = %q, want prefix %q", anchorRow.ErrorSummary, "⚠ INVALID_ARGUMENT (code 400):")
+		if !strings.HasPrefix(anchorRow.ErrorSummary, "[provider_banner] ⚠ INVALID_ARGUMENT (code 400):") {
+			t.Fatalf("anchor error_summary = %q, want prefix %q", anchorRow.ErrorSummary, "[provider_banner] ⚠ INVALID_ARGUMENT (code 400):")
 		}
 		if strings.Contains(anchorRow.ErrorSummary, secretTok) || !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
 			t.Fatalf("anchor error_summary = %q, want secret scrubbed with [REDACTED]", anchorRow.ErrorSummary)
@@ -5728,7 +5728,7 @@ func TestSwarmInlineWarningErrorMarksMemberFailed(t *testing.T) {
 		if lensA.Status != MemberFailed || lensA.SummaryText != "" {
 			t.Fatalf("lens-a = (status=%q summary=%q), want (failed, empty)", lensA.Status, lensA.SummaryText)
 		}
-		if !strings.HasPrefix(lensA.ErrorSummary, "⚠ RESOURCE_EXHAUSTED (code 429):") ||
+		if !strings.HasPrefix(lensA.ErrorSummary, "[provider_banner] ⚠ RESOURCE_EXHAUSTED (code 429):") ||
 			strings.Contains(lensA.ErrorSummary, secretTok) || !strings.Contains(lensA.ErrorSummary, "[REDACTED]") {
 			t.Fatalf("lens-a error_summary = %q, want scrubbed inline warning", lensA.ErrorSummary)
 		}
@@ -5801,7 +5801,7 @@ func TestSwarmInlineWarningErrorMarksMemberFailed(t *testing.T) {
 		if lensA.Status != MemberFailed || lensA.SummaryText != "" {
 			t.Fatalf("lens-a = (status=%q summary=%q), want (failed, empty)", lensA.Status, lensA.SummaryText)
 		}
-		if !strings.HasPrefix(lensA.ErrorSummary, "\u26a0\ufe0f RESOURCE_EXHAUSTED (code 429):") ||
+		if !strings.HasPrefix(lensA.ErrorSummary, "[provider_banner] \u26a0\ufe0f RESOURCE_EXHAUSTED (code 429):") ||
 			strings.Contains(lensA.ErrorSummary, phase1Secret) || !strings.Contains(lensA.ErrorSummary, "[REDACTED]") {
 			t.Fatalf("lens-a error_summary = %q, want scrubbed variation-selector warning", lensA.ErrorSummary)
 		}
@@ -5813,7 +5813,7 @@ func TestSwarmInlineWarningErrorMarksMemberFailed(t *testing.T) {
 		if anchorRow.SummaryText != "anchor phase1 summary" {
 			t.Fatalf("anchor summary = %q, want preserved Phase 1 summary", anchorRow.SummaryText)
 		}
-		if !strings.HasPrefix(anchorRow.ErrorSummary, "phase2 adjudication failed: \u26a0\ufe0f UNAVAILABLE (code 503):") ||
+		if !strings.HasPrefix(anchorRow.ErrorSummary, "phase2 adjudication failed: [provider_banner] \u26a0\ufe0f UNAVAILABLE (code 503):") ||
 			strings.Contains(anchorRow.ErrorSummary, phase2Secret) || !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
 			t.Fatalf("anchor error_summary = %q, want scrubbed Phase 2 inline warning error", anchorRow.ErrorSummary)
 		}
@@ -5826,6 +5826,176 @@ func TestSwarmInlineWarningErrorMarksMemberFailed(t *testing.T) {
 			t.Fatalf("digest = (adjudicated=%v skip=%q), want (false, %q)", digest.AnchorAdjudicated, digest.AnchorSkipReason, "phase2 adjudication failed")
 		}
 	})
+}
+
+// TestSwarmPhase1StructuredProviderBannerFailure proves that a lens which executes one read
+// tool call and then receives a non-emoji upstream error banner is recorded as MemberFailed
+// with a scrubbed structured reason instead of being reported as MemberDone.
+func TestSwarmPhase1StructuredProviderBannerFailure(t *testing.T) {
+	ctx := context.Background()
+
+	findMember := func(t *testing.T, rows []mcp.SwarmMemberInfo, memberID string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, row := range rows {
+			if row.MemberID == memberID {
+				return row
+			}
+		}
+		t.Fatalf("member %q missing from %+v", memberID, rows)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	const secretTok = "sk-phase1banner1234567890ab"
+	h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		if strings.HasSuffix(call.SessionID, "-lens-a") {
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "RESOURCE_EXHAUSTED: quota exceeded for key " + secretTok,
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 1200, CachedReadTokens: 0, OutputTokens: 0},
+			}, nil
+		}
+		return acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       "lens-b reviewed internal/acp/turn.go and found no defect",
+			ToolCalls:  1,
+			Usage:      &acp.SessionPromptUsage{InputTokens: 900, CachedReadTokens: 0, OutputTokens: 120},
+		}, nil
+	}, nil)
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:        "review",
+		Goal:          "Detect a mid-turn provider banner after a tool call",
+		WorktreePath:  h.repoDir,
+		WorkerCount:   intPtr(2),
+		IncludeAnchor: boolPtr(false),
+		Wait:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	if info.Status != StatusPartialDone {
+		t.Fatalf("run status = %q, want %q", info.Status, StatusPartialDone)
+	}
+
+	lensA := findMember(t, info.Members, "lens-a")
+	if lensA.Status != MemberFailed {
+		t.Fatalf("lens-a status = %q, want %q", lensA.Status, MemberFailed)
+	}
+	if lensA.SummaryText != "" {
+		t.Fatalf("lens-a summary = %q, want empty for a crashed member", lensA.SummaryText)
+	}
+	if !strings.HasPrefix(lensA.ErrorSummary, "[provider_banner] RESOURCE_EXHAUSTED:") {
+		t.Fatalf("lens-a error_summary = %q, want a [provider_banner] RESOURCE_EXHAUSTED prefix", lensA.ErrorSummary)
+	}
+	if strings.Contains(lensA.ErrorSummary, secretTok) || !strings.Contains(lensA.ErrorSummary, "[REDACTED]") {
+		t.Fatalf("lens-a error_summary = %q, want the secret token scrubbed", lensA.ErrorSummary)
+	}
+
+	lensB := findMember(t, info.Members, "lens-b")
+	if lensB.Status != MemberDone || lensB.ErrorSummary != "" {
+		t.Fatalf("lens-b = (status=%q err=%q), want (done, empty)", lensB.Status, lensB.ErrorSummary)
+	}
+	if lensB.SummaryText != "lens-b reviewed internal/acp/turn.go and found no defect" {
+		t.Fatalf("lens-b summary = %q, want the preserved report text", lensB.SummaryText)
+	}
+}
+
+// TestSwarmPhase2StructuredCrashPreservesPhase1Findings proves that when the anchor runs a
+// read tool call in Phase 2 and the upstream provider drops the stream mid-turn, the Phase 1
+// findings survive (phase1_only, adjudicated=false) with a scrubbed structured skip reason.
+func TestSwarmPhase2StructuredCrashPreservesPhase1Findings(t *testing.T) {
+	ctx := context.Background()
+
+	findMember := func(t *testing.T, rows []mcp.SwarmMemberInfo, memberID string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, row := range rows {
+			if row.MemberID == memberID {
+				return row
+			}
+		}
+		t.Fatalf("member %q missing from %+v", memberID, rows)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	const phase2Secret = "sk-phase2crash1234567890ab"
+	var h *testSwarmHarness
+	h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		switch {
+		case strings.HasSuffix(call.SessionID, "-lens-a"):
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryFinding, Severity: "P1", Category: "security",
+				FilePath: "pkg/auth.go", LineStart: 9, Title: "Literal token compare",
+				EvidenceSnippet: `return tok == "secret"`,
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens-a posted one finding", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 600, OutputTokens: 80},
+			}, nil
+		case strings.HasSuffix(call.SessionID, "-lens-b"):
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens-b found nothing further", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 500, OutputTokens: 60},
+			}, nil
+		case strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "stream disconnected: unexpected EOF (key " + phase2Secret + ")",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 800, OutputTokens: 0},
+			}, nil
+		default:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "anchor phase 1 complete", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 700, OutputTokens: 90},
+			}, nil
+		}
+	}, nil)
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:        "review",
+		Goal:          "Preserve Phase 1 findings when Phase 2 dies mid-turn",
+		WorktreePath:  h.repoDir,
+		WorkerCount:   intPtr(2),
+		IncludeAnchor: boolPtr(true),
+		Wait:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	if info.Status != StatusDone {
+		t.Fatalf("run status = %q, want %q", info.Status, StatusDone)
+	}
+	if info.AnchorAdjudicated {
+		t.Fatal("AnchorAdjudicated = true, want false when Phase 2 dies mid-turn")
+	}
+
+	anchorRow := findMember(t, info.Members, "anchor")
+	if anchorRow.Status != MemberDone || anchorRow.Phase != "phase1_only" {
+		t.Fatalf("anchor = (status=%q phase=%q), want (done, phase1_only)", anchorRow.Status, anchorRow.Phase)
+	}
+	if anchorRow.SummaryText != "anchor phase 1 complete" {
+		t.Fatalf("anchor summary = %q, want the preserved Phase 1 summary", anchorRow.SummaryText)
+	}
+	if !strings.HasPrefix(anchorRow.ErrorSummary, "phase2 adjudication failed: [provider_banner] stream disconnected: unexpected EOF") {
+		t.Fatalf("anchor error_summary = %q, want a scrubbed [provider_banner] stream disconnect reason", anchorRow.ErrorSummary)
+	}
+	if strings.Contains(anchorRow.ErrorSummary, phase2Secret) || !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
+		t.Fatalf("anchor error_summary = %q, want the secret token scrubbed", anchorRow.ErrorSummary)
+	}
+
+	var digest Digest
+	if derr := json.Unmarshal(info.Digest, &digest); derr != nil {
+		t.Fatalf("unmarshal digest: %v", derr)
+	}
+	if digest.AnchorAdjudicated {
+		t.Fatal("digest.AnchorAdjudicated = true, want false")
+	}
+	if digest.AnchorSkipReason != "phase2 adjudication failed" {
+		t.Fatalf("digest.AnchorSkipReason = %q, want %q", digest.AnchorSkipReason, "phase2 adjudication failed")
+	}
 }
 
 func TestSwarmPruneExcessRunsAndAutoPruneOnFinish(t *testing.T) {

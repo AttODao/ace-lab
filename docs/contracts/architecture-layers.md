@@ -33,8 +33,8 @@ package imports today, with the layer of each dependency in parentheses.
 | L3 | `internal/ship` | Ship pipeline: checkpoint refs, commit/push, apply-ready preparation | `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2) |
 | L3 | `internal/visual` | Visual capture manifests, image metrics, pixel-diff accounting | `internal/blobs` (L0), `internal/glob` (L0), `internal/config` (L1), `internal/db` (L2) |
 | L4 | `internal/acp` | ACP engine manager/pool/driver, turn traces, tool hooks, IPC endpoints | `internal/blobs` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2), `internal/quota` (L2), `internal/mcp` (L3), `internal/notify` (L3) |
-| L5 | `internal/gate` | Verification gate runner and adversarial reviewer orchestration | `internal/blobs` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2), `internal/mcp` (L3), `internal/notify` (L3), `internal/visual` (L3), `internal/acp` (L4) |
-| L5 | `internal/swarm` | Swarm run engine: lens/anchor members, isolation modes, adjudication | `internal/blobs` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/db` (L2), `internal/policy` (L2), `internal/quota` (L2), `internal/mcp` (L3), `internal/notify` (L3), `internal/acp` (L4) |
+| L5 | `internal/gate` | Verification gate runner and adversarial reviewer orchestration | `internal/blobs` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2), `internal/mcp` (L3), `internal/notify` (L3), `internal/ship` (L3), `internal/visual` (L3), `internal/acp` (L4) |
+| L5 | `internal/swarm` | Swarm run engine: lens/anchor members, isolation modes, adjudication | `internal/blobs` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/db` (L2), `internal/policy` (L2), `internal/quota` (L2), `internal/mcp` (L3), `internal/notify` (L3), `internal/ship` (L3), `internal/acp` (L4) |
 | L5 | `cmd/ace-fake-acp` | Deterministic fake ACP engine used by tests and fixtures | `internal/mcp` (L3), `internal/acp` (L4) |
 | L6 | `internal/flow` | Flow DAG engine: waves, node lifecycle, worktree chaining, node metadata | `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2), `internal/notify` (L3), `internal/ship` (L3), `internal/acp` (L4), `internal/gate` (L5) |
 | L7 | `internal/server` | REST API, WebSocket stream, IPC mux, embedded SPA static serving | `internal/blobs` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/web` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2), `internal/quota` (L2), `internal/mcp` (L3), `internal/notify` (L3), `internal/ship` (L3), `internal/visual` (L3), `internal/acp` (L4), `internal/gate` (L5), `internal/swarm` (L5), `internal/flow` (L6) |
@@ -78,3 +78,10 @@ package imports today, with the layer of each dependency in parentheses.
   the sqlite driver without importing `internal/db`.
 - `internal/server` is the only package allowed to import `internal/flow` (L6) other than
   `cmd/ace-lab`, which is intentional: the DAG engine must never depend on the HTTP surface.
+- `internal/gate` (L5) and `internal/swarm` (L5) both import `internal/ship` (L3) so they can
+  consume the single post-turn, git-locked `ship.WorktreeDeltaSnapshot` (sorted changed paths,
+  diff line counts, deterministic workspace fingerprint, bounded lazy `go/ast` symbol cache)
+  instead of each re-walking the worktree. The edge flows strictly downward (`L5 -> L3`).
+- `internal/visual` sits at the same layer as `internal/ship` (`L3`), so it must never import
+  `internal/ship`; it receives the snapshot's changed paths and per-check evidence as plain
+  values threaded through `internal/gate`.

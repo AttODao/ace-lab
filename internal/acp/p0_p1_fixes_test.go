@@ -5880,6 +5880,183 @@ For reversible, non-destructive ambiguities, proceed without halting.
 	}
 }
 
+// TestClassifyEngineTurnFailureBannersAndEmptyCompletions proves that a member which ran
+// tool calls before the upstream provider died mid-turn is still classified as failed, and
+// that inline provider banners keep their legacy emoji compatibility.
+func TestClassifyEngineTurnFailureBannersAndEmptyCompletions(t *testing.T) {
+	t.Run("emoji_banner_with_zero_activity_is_provider_banner", func(t *testing.T) {
+		for _, text := range []string{
+			"⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded",
+			"\u26a0\ufe0f UNAVAILABLE (code 503): backend overloaded",
+			"  ⚠ Warning: inline engine banner with unknown wording  ",
+		} {
+			got := ClassifyEngineTurnFailure(EngineFailureInput{ResponseText: text})
+			if !got.Failed || got.Kind != EngineFailureProviderBanner {
+				t.Fatalf("ClassifyEngineTurnFailure(%q) = (%v, %q), want (true, %q)",
+					text, got.Failed, got.Kind, EngineFailureProviderBanner)
+			}
+			if strings.TrimSpace(got.Reason) == "" {
+				t.Fatalf("ClassifyEngineTurnFailure(%q) produced an empty reason", text)
+			}
+		}
+	})
+
+	t.Run("non_emoji_banners_after_tool_call_are_provider_banner", func(t *testing.T) {
+		cases := []struct {
+			name string
+			text string
+		}{
+			{name: "resource_exhausted", text: "RESOURCE_EXHAUSTED: quota exceeded for model gemini-x"},
+			{name: "http_status_error", text: "Error 503: service unavailable"},
+			{name: "stream_disconnect", text: "stream disconnected: unexpected EOF"},
+			{name: "grpc_not_found", text: "NOT_FOUND (code 404): model not available"},
+			{name: "json_error_envelope", text: `{"error":{"code":503,"message":"service unavailable"}}`},
+			{name: "status_phrase", text: "429 too many requests: retry later"},
+		}
+		for _, tc := range cases {
+			// The regression this guards: the member already ran one read tool call and had
+			// token accounting, so the legacy 0-tool/0-token heuristic silently reported the
+			// crashed turn as a success.
+			got := ClassifyEngineTurnFailure(EngineFailureInput{
+				ResponseText: tc.text,
+				ToolCalls:    1,
+				InputTokens:  4200,
+				OutputTokens: 0,
+			})
+			if !got.Failed || got.Kind != EngineFailureProviderBanner {
+				t.Fatalf("%s: ClassifyEngineTurnFailure(%q) = (%v, %q), want (true, %q)",
+					tc.name, tc.text, got.Failed, got.Kind, EngineFailureProviderBanner)
+			}
+		}
+	})
+
+	t.Run("empty_completion_after_tool_call_is_empty_completion", func(t *testing.T) {
+		got := ClassifyEngineTurnFailure(EngineFailureInput{
+			ResponseText: "   \n\t ",
+			ToolCalls:    1,
+			InputTokens:  1200,
+			OutputTokens: 0,
+		})
+		if !got.Failed || got.Kind != EngineFailureEmptyCompletion {
+			t.Fatalf("empty completion = (%v, %q), want (true, %q)", got.Failed, got.Kind, EngineFailureEmptyCompletion)
+		}
+		if !strings.Contains(got.Reason, "1 tool call") {
+			t.Fatalf("empty completion reason = %q, want it to mention the tool call count", got.Reason)
+		}
+
+		posted := ClassifyEngineTurnFailure(EngineFailureInput{ResponseText: "", HasBoardPosts: true})
+		if posted.Failed {
+			t.Fatalf("empty text with board posts = (%v, %q), want no failure", posted.Failed, posted.Kind)
+		}
+	})
+}
+
+// TestClassifyEngineTurnFailureNoFalsePositivesAndScrubbing proves that technical reports
+// quoting error wording are never mistaken for provider banners, that transport/rate-limit
+// errors outrank tool-call activity, and that stored reasons are scrubbed.
+func TestClassifyEngineTurnFailureNoFalsePositivesAndScrubbing(t *testing.T) {
+	t.Run("substantive_report_mentioning_errors_is_not_a_failure", func(t *testing.T) {
+		markdownReport := "## Review of retry handling\n\n" +
+			"The retry loop swallows **API error** responses:\n" +
+			"- `handleResponse` drops HTTP 429 without backoff\n" +
+			"- transport errors are logged then discarded\n\n" +
+			"Overall the error handling is unsound.\n"
+		plainProse := "Reviewed internal/acp/turn.go: the API error path double-records 429 quota events " +
+			"before returning to the caller, which inflates the cooldown window."
+		quotedBanner := "The engine emitted `⚠ RESOURCE_EXHAUSTED (code 429)` during the last soak run, " +
+			"so the retry budget never engaged."
+
+		for _, tc := range []struct {
+			name string
+			in   EngineFailureInput
+		}{
+			{name: "markdown_report", in: EngineFailureInput{
+				ResponseText: markdownReport, ToolCalls: 3, InputTokens: 9000, OutputTokens: 420,
+			}},
+			{name: "plain_prose", in: EngineFailureInput{
+				ResponseText: plainProse, ToolCalls: 2, InputTokens: 800, OutputTokens: 120,
+			}},
+			{name: "quoted_banner_prose", in: EngineFailureInput{
+				ResponseText: quotedBanner, ToolCalls: 1, InputTokens: 700, OutputTokens: 90,
+			}},
+			{name: "emoji_prose_warning_with_activity", in: EngineFailureInput{
+				ResponseText: "⚠ Warning: confirmed token comparison defect",
+				ToolCalls:    1, InputTokens: 200, OutputTokens: 30,
+			}},
+		} {
+			got := ClassifyEngineTurnFailure(tc.in)
+			if got.Failed {
+				t.Fatalf("%s: false positive (kind=%q reason=%q) for %q", tc.name, got.Kind, got.Reason, tc.in.ResponseText)
+			}
+			if got.Summary() != "" {
+				t.Fatalf("%s: Summary() = %q, want empty for a successful turn", tc.name, got.Summary())
+			}
+		}
+	})
+
+	t.Run("transport_and_rate_limit_errors_win_over_tool_calls", func(t *testing.T) {
+		transport := ClassifyEngineTurnFailure(EngineFailureInput{
+			Err:          errors.New("rpc error: EOF"),
+			ResponseText: "partial output",
+			ToolCalls:    3,
+			InputTokens:  500,
+			OutputTokens: 40,
+		})
+		if !transport.Failed || transport.Kind != EngineFailureTransport {
+			t.Fatalf("transport = (%v, %q), want (true, %q)", transport.Failed, transport.Kind, EngineFailureTransport)
+		}
+
+		for _, err := range []error{
+			errors.New("HTTP 429 Too Many Requests"),
+			errors.New("RESOURCE_EXHAUSTED: quota exceeded"),
+			errors.New("rate_limit_error: slow down"),
+		} {
+			got := ClassifyEngineTurnFailure(EngineFailureInput{Err: err, ToolCalls: 2})
+			if !got.Failed || got.Kind != EngineFailureRateLimit {
+				t.Fatalf("ClassifyEngineTurnFailure(%v) = (%v, %q), want (true, %q)",
+					err, got.Failed, got.Kind, EngineFailureRateLimit)
+			}
+		}
+	})
+
+	t.Run("secrets_are_scrubbed_from_reason", func(t *testing.T) {
+		const secret = "sk-classify1234567890abcdef"
+		for _, in := range []EngineFailureInput{
+			{Err: errors.New("provider request failed with api key " + secret + " rejected"), ToolCalls: 1},
+			{ResponseText: "⚠ UNAVAILABLE (code 503): token " + secret + " denied", ToolCalls: 1},
+			{ResponseText: "Error 503: service unavailable for key " + secret, ToolCalls: 1},
+		} {
+			got := ClassifyEngineTurnFailure(in)
+			if !got.Failed {
+				t.Fatalf("input %+v was not classified as a failure", in)
+			}
+			if strings.Contains(got.Reason, secret) {
+				t.Fatalf("reason %q leaked the secret token", got.Reason)
+			}
+			if !strings.Contains(got.Reason, "[REDACTED]") {
+				t.Fatalf("reason %q missing [REDACTED] marker", got.Reason)
+			}
+			if strings.ContainsAny(got.Reason, "\n\r") {
+				t.Fatalf("reason %q must be a single line", got.Reason)
+			}
+		}
+	})
+
+	t.Run("summary_formats_kind_and_reason", func(t *testing.T) {
+		if got := (EngineTurnFailure{}).Summary(); got != "" {
+			t.Fatalf("zero verdict Summary() = %q, want empty", got)
+		}
+		got := EngineTurnFailure{Failed: true, Kind: EngineFailureTransport, Reason: "rpc error: EOF"}.Summary()
+		if got != "[transport_error] rpc error: EOF" {
+			t.Fatalf("Summary() = %q, want %q", got, "[transport_error] rpc error: EOF")
+		}
+		empty := EngineTurnFailure{Failed: true, Kind: EngineFailureProviderBanner}.Summary()
+		if empty != "[provider_banner] engine turn failed" {
+			t.Fatalf("empty-reason Summary() = %q, want %q", empty, "[provider_banner] engine turn failed")
+		}
+	})
+}
+
 // TestFrozenPrefixSHA256StableAcrossAskActSwitchesAndCompaction proves that the frozen
 // prefix digest stays byte-for-byte identical while a session alternates Ask <-> Act mode
 // toggles and tail <system-state-delta> compaction rewrites older turns.

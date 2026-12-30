@@ -158,6 +158,7 @@ type activeMember struct {
 	status                   string
 	phase                    string
 	toolCalls                int
+	postedEntries            int
 	seenToolIDs              map[string]struct{}
 	textPreview              string
 	reasoningPreview         string
@@ -1879,8 +1880,8 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 	am.turnStreamedCostUSD = 0
 	preToolCalls := am.toolCalls
 	preInputTokens := am.inputTokens
-	preCachedTokens := am.cachedInputTokens
 	preOutputTokens := am.outputTokens
+	prePostedEntries := am.postedEntries
 	rowStart := am.toRowLocked(ar.id)
 	am.mu.Unlock()
 	// A dedicated fresh teardown context for the pre-turn progress write: reusing a context
@@ -1977,15 +1978,16 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 			am.estCostUSD += remCost
 		}
 	}
-	inlineEngineErr := ""
-	if err == nil && res.ToolCalls == 0 && am.toolCalls == preToolCalls &&
-		am.inputTokens == preInputTokens && am.cachedInputTokens == preCachedTokens && am.outputTokens == preOutputTokens {
-		if trimmed := strings.TrimSpace(res.AssistantText); isInlineEngineErrorText(trimmed) {
-			inlineEngineErr = trimmed
-		}
-	}
 	am.status = MemberDone
-	adjudicated := err == nil && inlineEngineErr == ""
+	turnFailure := acp.ClassifyEngineTurnFailure(acp.EngineFailureInput{
+		Err:           err,
+		ResponseText:  res.AssistantText,
+		ToolCalls:     res.ToolCalls,
+		InputTokens:   int(am.inputTokens - preInputTokens),
+		OutputTokens:  int(am.outputTokens - preOutputTokens),
+		HasBoardPosts: am.postedEntries > prePostedEntries,
+	})
+	adjudicated := !turnFailure.Failed
 	if adjudicated {
 		am.phase = "done"
 		if txt := strings.TrimSpace(res.AssistantText); txt != "" {
@@ -1995,16 +1997,11 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 		// Keep the anchor's Phase 1 findings intact (status stays done, phase1_only) but
 		// record why Phase 2 did not complete instead of silently masking the failure.
 		am.phase = "phase1_only"
-		if inlineEngineErr != "" {
-			scrubbed := procutil.ScrubSecrets(inlineEngineErr)
-			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
+		scrubbed := turnFailure.Summary()
+		if p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication timed out: "+scrubbed, maxMemberErrBytes)
 		} else {
-			scrubbed := procutil.ScrubSecrets(err.Error())
-			if p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
-				am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication timed out: "+scrubbed, maxMemberErrBytes)
-			} else {
-				am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
-			}
+			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
 		}
 	}
 	am.finishedAt = &nowUnix
@@ -2614,7 +2611,6 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 
 	finUnix := e.clock.Now().Unix()
 	var remCost float64
-	inlineEngineErr := ""
 	am.mu.Lock()
 	am.cancel = nil
 	if res.ToolCalls > am.toolCalls {
@@ -2637,12 +2633,20 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 			am.estCostUSD += remCost
 		}
 	}
-	if turnErr == nil && am.toolCalls == 0 && am.inputTokens == 0 && am.outputTokens == 0 {
-		if trimmed := strings.TrimSpace(res.AssistantText); isInlineEngineErrorText(trimmed) {
-			inlineEngineErr = trimmed
-		}
+	turnInputTokens, turnOutputTokens := int(am.inputTokens), int(am.outputTokens)
+	if res.Trace != nil && res.Trace.Usage != nil {
+		turnInputTokens = int(res.Trace.Usage.InputTokens)
+		turnOutputTokens = int(res.Trace.Usage.OutputTokens)
 	}
-	if turnErr == nil && inlineEngineErr == "" {
+	turnFailure := acp.ClassifyEngineTurnFailure(acp.EngineFailureInput{
+		Err:           turnErr,
+		ResponseText:  res.AssistantText,
+		ToolCalls:     res.ToolCalls,
+		InputTokens:   turnInputTokens,
+		OutputTokens:  turnOutputTokens,
+		HasBoardPosts: am.postedEntries > 0,
+	})
+	if !turnFailure.Failed {
 		am.status = MemberDone
 		if anchorWarmPhase2 {
 			am.phase = "phase1_done"
@@ -2651,11 +2655,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		}
 		am.summaryText = procutil.TruncateUTF8Bytes(strings.TrimSpace(res.AssistantText), maxMemberSummaryBytes)
 		am.finishedAt = &finUnix
-	} else if inlineEngineErr != "" {
-		am.status = MemberFailed
-		am.errorSummary = procutil.TruncateUTF8Bytes(procutil.ScrubSecrets(inlineEngineErr), maxMemberErrBytes)
-		am.finishedAt = &finUnix
-	} else {
+	} else if turnErr != nil {
 		switch {
 		case errors.Is(turnErr, context.DeadlineExceeded):
 			am.status = MemberTimedOut
@@ -2664,7 +2664,13 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		default:
 			am.status = MemberFailed
 		}
-		am.errorSummary = procutil.TruncateUTF8Bytes(turnErr.Error(), maxMemberErrBytes)
+		am.errorSummary = procutil.TruncateUTF8Bytes(turnFailure.Summary(), maxMemberErrBytes)
+		am.finishedAt = &finUnix
+	} else {
+		// An inline provider banner or an empty completion without a transport error means
+		// the member produced no usable result, so it must never be reported as done.
+		am.status = MemberFailed
+		am.errorSummary = procutil.TruncateUTF8Bytes(turnFailure.Summary(), maxMemberErrBytes)
 		am.finishedAt = &finUnix
 	}
 	endRow := am.toRowLocked(ar.id)
@@ -2676,7 +2682,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		}
 	}
 
-	if turnErr == nil && inlineEngineErr == "" && anchorWarmPhase2 && ar.runCtx.Err() == nil && !ar.isCanceled() && !ar.isCostExceeded() {
+	if !turnFailure.Failed && anchorWarmPhase2 && ar.runCtx.Err() == nil && !ar.isCanceled() && !ar.isCostExceeded() {
 		if unpin, ok := e.acp.PinSessionDriver(memberSID); ok && unpin != nil {
 			anchorUnpin = unpin
 		}
@@ -3169,6 +3175,16 @@ func (e *SwarmEngine) PostEntry(ctx context.Context, sessionID string, entry mcp
 	if err != nil {
 		return mcp.SwarmBoardEntry{}, err
 	}
+	// Track per-member board output so turn-failure classification can distinguish a member
+	// that posted verified findings from one that died without producing anything.
+	ref.run.mu.Lock()
+	am := ref.run.members[ref.memberID]
+	ref.run.mu.Unlock()
+	if am != nil {
+		am.mu.Lock()
+		am.postedEntries++
+		am.mu.Unlock()
+	}
 
 	if e.bus != nil {
 		raw, merr := json.Marshal(posted)
@@ -3439,13 +3455,6 @@ func (e *SwarmEngine) pruneExcessRunsWithLimitAndExclude(ctx context.Context, ma
 		}
 	}
 	return e.store.PruneExcessRunsExcluding(ctx, maxRuns, excludeRunID)
-}
-
-// isInlineEngineErrorText reports whether raw starts with an inline engine warning prefix
-// ("⚠ " U+26A0 or "⚠️ " U+26A0 U+FE0F) after trimming surrounding whitespace.
-func isInlineEngineErrorText(raw string) bool {
-	trimmed := strings.TrimSpace(raw)
-	return strings.HasPrefix(trimmed, "\u26a0 ") || strings.HasPrefix(trimmed, "\u26a0\ufe0f ")
 }
 
 // DeleteRun cancels runID if active, waits for it to settle, and deletes it from SQLite.

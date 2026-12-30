@@ -592,6 +592,11 @@ func validateExecutionConfig(ex ExecutionConfig) error {
 	if ex.OffloadWoLGraceSec < 5 {
 		return fmt.Errorf("%w: execution.offload_wol_grace_s must be >= 5, got %d", ErrInvalidConfig, ex.OffloadWoLGraceSec)
 	}
+	switch ex.OffloadDirtyWorktreePolicy {
+	case "", OffloadDirtyWorktreePolicyExternalSync, OffloadDirtyWorktreePolicyFallbackLocal, OffloadDirtyWorktreePolicyReject:
+	default:
+		return fmt.Errorf("%w: execution.dirty_worktree_policy %q invalid", ErrInvalidConfig, ex.OffloadDirtyWorktreePolicy)
+	}
 	return nil
 }
 

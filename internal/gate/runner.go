@@ -28,6 +28,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/visual"
 )
 
@@ -69,6 +70,11 @@ type GateRunRequest struct {
 	AutoReturnFn     func(ctx context.Context, source string, round int, findings []string) error
 	MiddlewareText   string
 	OnProbeStarted   func(probeName string, pid int)
+	// DeltaSnapshot optionally supplies a pre-captured post-turn worktree delta so the gate
+	// reuses its changed paths, diff line total, and workspace fingerprint instead of
+	// re-running git diff and filesystem walks for the review threshold, sensitive_globs,
+	// and visual trigger_globs.
+	DeltaSnapshot *ship.WorktreeDeltaSnapshot
 }
 
 // GateRunResult summarizes the complete Tier 4 gate evaluation.
@@ -267,12 +273,42 @@ func EvaluatePrePolicy(repoCfg config.ProjectRepoConfig, taskKind, reproEvidence
 	return subs, nil
 }
 
+// resolveGateDelta resolves the single post-turn worktree delta snapshot for one gate pass.
+//
+// When the request already carries a DeltaSnapshot it is reused verbatim. Otherwise, if the
+// caller supplied neither changed files nor changed lines and WorktreePath is a usable git
+// worktree, exactly one ship.CaptureWorktreeDeltaSnapshot is captured and shared by every
+// downstream check (150-line review threshold, sensitive_globs, visual trigger_globs, and the
+// 2-stage reviewer). Caller-supplied values always win, and a failed capture (for example a
+// non-git worktree) leaves the request untouched instead of failing the gate closed.
+func resolveGateDelta(ctx context.Context, req GateRunRequest) (GateRunRequest, *ship.WorktreeDeltaSnapshot) {
+	snap := req.DeltaSnapshot
+	if snap == nil && len(req.ChangedFiles) == 0 && req.ChangedLines == 0 && strings.TrimSpace(req.WorktreePath) != "" {
+		if captured, cerr := ship.CaptureWorktreeDeltaSnapshot(ctx, req.WorktreePath, req.BaseSHA); cerr == nil {
+			snap = captured
+		}
+	}
+	if snap == nil {
+		return req, nil
+	}
+	req.DeltaSnapshot = snap
+	if len(req.ChangedFiles) == 0 && len(snap.ChangedPaths) > 0 {
+		req.ChangedFiles = snap.CloneChangedPaths()
+	}
+	if req.ChangedLines == 0 && snap.DiffTotalLines > 0 {
+		req.ChangedLines = snap.DiffTotalLines
+	}
+	return req, snap
+}
+
 // Run executes the full Tier 4 gate sequence.
 func (g *GateRunner) Run(ctx context.Context, req GateRunRequest) (GateRunResult, error) {
 	res := GateRunResult{
 		VerificationStatus: "passed",
 		ReviewVerdict:      ReviewVerdictRecord{Verdict: "skipped"},
 	}
+
+	req, _ = resolveGateDelta(ctx, req)
 
 	if g.middleware != nil && req.MiddlewareText != "" {
 		pre, merr := g.middleware.RunPrePrompt(ctx, req.Profile.WorkflowPolicy.Middleware, acp.MiddlewareContext{

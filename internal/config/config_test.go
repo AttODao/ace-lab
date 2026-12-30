@@ -6172,3 +6172,158 @@ func TestLoadConfigBundleWithPluginQuarantineIsolatesBrokenEnabledPlugin(t *test
 		t.Fatalf("quarantine bundle lost the core-acp engine")
 	}
 }
+
+func TestVisualCheckZeroDiffPolicyAndExcludeGlobsValidation(t *testing.T) {
+	dir := t.TempDir()
+	baseTOML := `
+[[visual_checks]]
+name = "shell-ui"
+capture_kind = "playwright"
+target = "http://127.0.0.1:4173"
+trigger_globs = ["web/**"]
+viewports = ["1280x800"]
+presentation_mode = "before_after"
+baseline_policy = "base_sha_or_last_green"
+max_pixel_diff_ratio = 0.02
+on_infra_error = "block_no_strike"
+`
+
+	// (1) Omitted keys: zero_diff_policy stays "" and resolves to backward-compatible
+	// "require_diff"; exclude_globs stays empty.
+	defCfg, err := LoadProjectRepoConfig(writeTempFile(t, dir, "default.toml", baseTOML))
+	if err != nil {
+		t.Fatalf("LoadProjectRepoConfig default: %v", err)
+	}
+	if len(defCfg.VisualChecks) != 1 {
+		t.Fatalf("default visual_checks len = %d, want 1", len(defCfg.VisualChecks))
+	}
+	if defCfg.VisualChecks[0].ZeroDiffPolicy != "" {
+		t.Fatalf("default zero_diff_policy = %q, want empty", defCfg.VisualChecks[0].ZeroDiffPolicy)
+	}
+	if got := defCfg.VisualChecks[0].EffectiveZeroDiffPolicy(); got != ZeroDiffPolicyRequireDiff {
+		t.Fatalf("default EffectiveZeroDiffPolicy = %q, want %q", got, ZeroDiffPolicyRequireDiff)
+	}
+	if len(defCfg.VisualChecks[0].ExcludeGlobs) != 0 {
+		t.Fatalf("default exclude_globs = %v, want empty", defCfg.VisualChecks[0].ExcludeGlobs)
+	}
+
+	// (2) Both new keys round-trip through strict TOML decoding.
+	allowedTOML := baseTOML + `zero_diff_policy = "allow_if_b2_passes"
+exclude_globs = ["web/**/*.test.js", "web/internal/**"]
+`
+	allowedCfg, err := LoadProjectRepoConfig(writeTempFile(t, dir, "allowed.toml", allowedTOML))
+	if err != nil {
+		t.Fatalf("LoadProjectRepoConfig allowed: %v", err)
+	}
+	vc := allowedCfg.VisualChecks[0]
+	if vc.ZeroDiffPolicy != ZeroDiffPolicyAllowIfB2Passes {
+		t.Fatalf("zero_diff_policy = %q, want %q", vc.ZeroDiffPolicy, ZeroDiffPolicyAllowIfB2Passes)
+	}
+	if got := vc.EffectiveZeroDiffPolicy(); got != ZeroDiffPolicyAllowIfB2Passes {
+		t.Fatalf("EffectiveZeroDiffPolicy = %q, want %q", got, ZeroDiffPolicyAllowIfB2Passes)
+	}
+	wantExcludes := []string{"web/**/*.test.js", "web/internal/**"}
+	if !slices.Equal(vc.ExcludeGlobs, wantExcludes) {
+		t.Fatalf("exclude_globs = %v, want %v", vc.ExcludeGlobs, wantExcludes)
+	}
+
+	// (3) Every allowed zero_diff_policy value passes validation (positive controls).
+	for _, policy := range []string{"", ZeroDiffPolicyRequireDiff, ZeroDiffPolicyAllowIfB2Passes} {
+		cfg := allowedCfg
+		cfg.VisualChecks = append([]VisualCheckSpec{}, allowedCfg.VisualChecks...)
+		cfg.VisualChecks[0].ZeroDiffPolicy = policy
+		if err := ValidateProjectRepoConfig(&cfg); err != nil {
+			t.Fatalf("zero_diff_policy=%q err = %v, want nil", policy, err)
+		}
+	}
+
+	// (4) Unknown zero_diff_policy values are rejected with ErrInvalidConfig.
+	for _, policy := range []string{"allow", "ALLOW_IF_B2_PASSES", "require_diff ", "zero_diff", "b2"} {
+		cfg := allowedCfg
+		cfg.VisualChecks = append([]VisualCheckSpec{}, allowedCfg.VisualChecks...)
+		cfg.VisualChecks[0].ZeroDiffPolicy = policy
+		perr := ValidateProjectRepoConfig(&cfg)
+		if !errors.Is(perr, ErrInvalidConfig) {
+			t.Fatalf("zero_diff_policy=%q err = %v, want ErrInvalidConfig", policy, perr)
+		}
+		if !strings.Contains(perr.Error(), "zero_diff_policy") {
+			t.Fatalf("zero_diff_policy=%q err = %q, want zero_diff_policy mention", policy, perr.Error())
+		}
+	}
+
+	// (5) Malformed exclude_globs patterns are rejected by the same glob rules as trigger_globs.
+	for _, pattern := range []string{"", "web/[abc", "web/[]", "web/[z-a]", "web/\\"} {
+		cfg := allowedCfg
+		cfg.VisualChecks = append([]VisualCheckSpec{}, allowedCfg.VisualChecks...)
+		cfg.VisualChecks[0].ExcludeGlobs = []string{pattern}
+		perr := ValidateProjectRepoConfig(&cfg)
+		if !errors.Is(perr, ErrInvalidConfig) {
+			t.Fatalf("exclude_globs %q err = %v, want ErrInvalidConfig", pattern, perr)
+		}
+		if !strings.Contains(perr.Error(), "exclude_globs") {
+			t.Fatalf("exclude_globs %q err = %q, want exclude_globs mention", pattern, perr.Error())
+		}
+	}
+}
+
+func TestExecutionOffloadDirtyWorktreePolicyValidation(t *testing.T) {
+	isolateXDGEnv(t)
+	dir := t.TempDir()
+
+	// (1) Default: empty value resolves to "external_sync".
+	d, _, _ := minimalValidBundle(t)
+	if d.Execution.OffloadDirtyWorktreePolicy != "" {
+		t.Fatalf("default dirty_worktree_policy = %q, want empty", d.Execution.OffloadDirtyWorktreePolicy)
+	}
+	if got := d.Execution.EffectiveOffloadDirtyWorktreePolicy(); got != OffloadDirtyWorktreePolicyExternalSync {
+		t.Fatalf("default EffectiveOffloadDirtyWorktreePolicy = %q, want %q", got, OffloadDirtyWorktreePolicyExternalSync)
+	}
+	if err := ValidateDaemonConfig(&d); err != nil {
+		t.Fatalf("ValidateDaemonConfig default dirty_worktree_policy err = %v, want nil", err)
+	}
+
+	// (2) Every allowed value passes validation and resolves through Effective*.
+	for _, policy := range []string{
+		OffloadDirtyWorktreePolicyExternalSync,
+		OffloadDirtyWorktreePolicyFallbackLocal,
+		OffloadDirtyWorktreePolicyReject,
+	} {
+		dc, _, _ := minimalValidBundle(t)
+		dc.Execution.OffloadDirtyWorktreePolicy = policy
+		if err := ValidateDaemonConfig(&dc); err != nil {
+			t.Fatalf("dirty_worktree_policy=%q err = %v, want nil", policy, err)
+		}
+		if got := dc.Execution.EffectiveOffloadDirtyWorktreePolicy(); got != policy {
+			t.Fatalf("EffectiveOffloadDirtyWorktreePolicy = %q, want %q", got, policy)
+		}
+	}
+
+	// (3) Unknown values are rejected with ErrInvalidConfig.
+	for _, policy := range []string{"sync", "EXTERNAL_SYNC", "fallback_local ", "local", "skip"} {
+		dc, _, _ := minimalValidBundle(t)
+		dc.Execution.OffloadDirtyWorktreePolicy = policy
+		err := ValidateDaemonConfig(&dc)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("dirty_worktree_policy=%q err = %v, want ErrInvalidConfig", policy, err)
+		}
+		if !strings.Contains(err.Error(), "dirty_worktree_policy") {
+			t.Fatalf("dirty_worktree_policy=%q err = %q, want dirty_worktree_policy mention", policy, err.Error())
+		}
+	}
+
+	// (4) Strict TOML round-trip through [execution].
+	cfgPath := writeTempFile(t, dir, "config.toml", "[execution]\ndirty_worktree_policy = \"reject\"\n")
+	loaded, err := LoadDaemonConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig dirty_worktree_policy: %v", err)
+	}
+	if loaded.Execution.OffloadDirtyWorktreePolicy != OffloadDirtyWorktreePolicyReject {
+		t.Fatalf("loaded dirty_worktree_policy = %q, want %q", loaded.Execution.OffloadDirtyWorktreePolicy, OffloadDirtyWorktreePolicyReject)
+	}
+
+	// (5) An unknown value fails strict loading too.
+	badPath := writeTempFile(t, dir, "bad-config.toml", "[execution]\ndirty_worktree_policy = \"nope\"\n")
+	if _, err := LoadDaemonConfig(badPath); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("LoadDaemonConfig dirty_worktree_policy=nope err = %v, want ErrInvalidConfig", err)
+	}
+}

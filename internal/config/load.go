@@ -443,15 +443,16 @@ type rawDaemonConfig struct {
 }
 
 type rawExecutionConfig struct {
-	LightConcurrency   *int    `toml:"light_concurrency"`
-	HeavyConcurrency   *int    `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS  *int    `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS   *int    `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS   *int    `toml:"activity_timeout_s"`
-	OffloadBrokerURL   string  `toml:"offload_broker_url"`
-	OffloadCommand     *string `toml:"offload_command"`
-	OffloadLeaseTTLSec *int    `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec *int    `toml:"offload_wol_grace_s"`
+	LightConcurrency           *int    `toml:"light_concurrency"`
+	HeavyConcurrency           *int    `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          *int    `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           *int    `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           *int    `toml:"activity_timeout_s"`
+	OffloadBrokerURL           string  `toml:"offload_broker_url"`
+	OffloadCommand             *string `toml:"offload_command"`
+	OffloadLeaseTTLSec         *int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         *int    `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string  `toml:"dirty_worktree_policy"`
 }
 
 type rawQuotaConfig struct {
@@ -856,15 +857,16 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		GrandfatheredSkills:       append([]string(nil), r.GrandfatheredSkills...),
 		Approvals:                 approvals,
 		Execution: ExecutionConfig{
-			LightConcurrency:   intOr(r.Execution.LightConcurrency, 4),
-			HeavyConcurrency:   intOr(r.Execution.HeavyConcurrency, 1),
-			QueueWaitTimeoutS:  intOr(r.Execution.QueueWaitTimeoutS, 60),
-			SyncExecTimeoutS:   intOr(r.Execution.SyncExecTimeoutS, 180),
-			ActivityTimeoutS:   intOr(r.Execution.ActivityTimeoutS, 180),
-			OffloadBrokerURL:   r.Execution.OffloadBrokerURL,
-			OffloadCommand:     strOr(r.Execution.OffloadCommand, "offload run"),
-			OffloadLeaseTTLSec: intOr(r.Execution.OffloadLeaseTTLSec, 120),
-			OffloadWoLGraceSec: intOr(r.Execution.OffloadWoLGraceSec, 600),
+			LightConcurrency:           intOr(r.Execution.LightConcurrency, 4),
+			HeavyConcurrency:           intOr(r.Execution.HeavyConcurrency, 1),
+			QueueWaitTimeoutS:          intOr(r.Execution.QueueWaitTimeoutS, 60),
+			SyncExecTimeoutS:           intOr(r.Execution.SyncExecTimeoutS, 180),
+			ActivityTimeoutS:           intOr(r.Execution.ActivityTimeoutS, 180),
+			OffloadBrokerURL:           r.Execution.OffloadBrokerURL,
+			OffloadCommand:             strOr(r.Execution.OffloadCommand, "offload run"),
+			OffloadLeaseTTLSec:         intOr(r.Execution.OffloadLeaseTTLSec, 120),
+			OffloadWoLGraceSec:         intOr(r.Execution.OffloadWoLGraceSec, 600),
+			OffloadDirtyWorktreePolicy: r.Execution.OffloadDirtyWorktreePolicy,
 		},
 		Quota: QuotaConfig{
 			Mode:                quotaMode,

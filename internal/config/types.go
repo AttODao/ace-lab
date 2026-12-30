@@ -157,16 +157,41 @@ type ProbeCommandRule struct {
 }
 
 // ExecutionConfig configures local semaphores and optional offload broker behavior.
+//
+// OffloadDirtyWorktreePolicy governs how the offload/ship path reacts to a worktree that still
+// carries uncommitted changes at offload time. It is strictly distinct from the knowledge and
+// adjudication clean-worktree guard (knowledge.ErrDirtyWorktreeForAutoFact), which always refuses
+// unattended fact mutations on a dirty worktree regardless of this setting.
 type ExecutionConfig struct {
-	LightConcurrency   int    `toml:"light_concurrency"`
-	HeavyConcurrency   int    `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS  int    `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS   int    `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS   int    `toml:"activity_timeout_s"`
-	OffloadBrokerURL   string `toml:"offload_broker_url"`
-	OffloadCommand     string `toml:"offload_command"`
-	OffloadLeaseTTLSec int    `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec int    `toml:"offload_wol_grace_s"`
+	LightConcurrency           int    `toml:"light_concurrency"`
+	HeavyConcurrency           int    `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          int    `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           int    `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           int    `toml:"activity_timeout_s"`
+	OffloadBrokerURL           string `toml:"offload_broker_url"`
+	OffloadCommand             string `toml:"offload_command"`
+	OffloadLeaseTTLSec         int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         int    `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string `toml:"dirty_worktree_policy" json:"dirty_worktree_policy,omitempty"`
+}
+
+// OffloadDirtyWorktreePolicy values accepted by ExecutionConfig.OffloadDirtyWorktreePolicy.
+const (
+	// OffloadDirtyWorktreePolicyExternalSync is the default ("") behavior: sync the dirty
+	// worktree state outward before offloading and continue.
+	OffloadDirtyWorktreePolicyExternalSync = "external_sync"
+	// OffloadDirtyWorktreePolicyFallbackLocal runs the workload locally when the worktree is dirty.
+	OffloadDirtyWorktreePolicyFallbackLocal = "fallback_local"
+	// OffloadDirtyWorktreePolicyReject refuses the offload outright when the worktree is dirty.
+	OffloadDirtyWorktreePolicyReject = "reject"
+)
+
+// EffectiveOffloadDirtyWorktreePolicy resolves the empty default to "external_sync".
+func (e ExecutionConfig) EffectiveOffloadDirtyWorktreePolicy() string {
+	if e.OffloadDirtyWorktreePolicy == "" {
+		return OffloadDirtyWorktreePolicyExternalSync
+	}
+	return e.OffloadDirtyWorktreePolicy
 }
 
 // QuotaConfig configures QuotaGuard enforcement.
@@ -592,15 +617,35 @@ type VisualCheckSpec struct {
 	LockClass         string            `toml:"lock_class"`
 	Target            string            `toml:"target"`
 	TriggerGlobs      []string          `toml:"trigger_globs"`
+	ExcludeGlobs      []string          `toml:"exclude_globs" json:"exclude_globs,omitempty"`
 	Viewports         []string          `toml:"viewports"`
 	PresentationMode  string            `toml:"presentation_mode"`
 	BaselinePolicy    string            `toml:"baseline_policy"`
 	MaxPixelDiffRatio float64           `toml:"max_pixel_diff_ratio"`
+	ZeroDiffPolicy    string            `toml:"zero_diff_policy" json:"zero_diff_policy,omitempty"`
 	OnInfraError      string            `toml:"on_infra_error"`
 	DOMInvariants     DOMInvariantsSpec `toml:"dom_invariants"`
 	VLMSelfInspect    bool              `toml:"vlm_self_inspect"`
 	MaxVLMImages      int               `toml:"max_vlm_images"`
 	VLMMaxDimensionPx int               `toml:"vlm_max_dimension_px"`
+}
+
+// ZeroDiffPolicy values accepted by VisualCheckSpec.ZeroDiffPolicy.
+const (
+	// ZeroDiffPolicyRequireDiff is the backward-compatible default (""): an all-viewport
+	// pixel_diff_ratio == 0.0 is treated as a zero_visual_change Stage B1 strike.
+	ZeroDiffPolicyRequireDiff = "require_diff"
+	// ZeroDiffPolicyAllowIfB2Passes accepts an all-viewport pixel_diff_ratio == 0.0 as
+	// baseline_status "unchanged_verified" when every Stage B2 DOM/WCAG invariant passes.
+	ZeroDiffPolicyAllowIfB2Passes = "allow_if_b2_passes"
+)
+
+// EffectiveZeroDiffPolicy resolves the empty default to "require_diff".
+func (v VisualCheckSpec) EffectiveZeroDiffPolicy() string {
+	if v.ZeroDiffPolicy == "" {
+		return ZeroDiffPolicyRequireDiff
+	}
+	return v.ZeroDiffPolicy
 }
 
 // DOMInvariantsSpec defines Stage B2 DOM and contrast invariant checks.

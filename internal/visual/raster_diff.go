@@ -176,17 +176,27 @@ func (e *Evaluator) runStageB1AndB2(
 		ev.Captures = append(ev.Captures, vres.capture)
 	}
 
+	zeroDiffAll := matchedCount > 0 && zeroDiffCount == matchedCount
+	b2Failed := len(ev.DOMInvariantViolations) > 0
 	if matchedCount > 0 {
 		ev.BaselineStatus = BaselineMatched
 		// Multi-viewport zero_visual_change triggers ONLY when ALL matched viewports are 0.0.
-		if zeroDiffCount == matchedCount {
-			b1Failed = true
+		if zeroDiffAll {
+			if spec.EffectiveZeroDiffPolicy() == config.ZeroDiffPolicyAllowIfB2Passes {
+				// Zero diff is not a Stage B1 strike when Stage B2 proves the surface is intact:
+				// the unchanged baseline becomes verified evidence instead of a false strike.
+				if !b2Failed {
+					ev.BaselineStatus = BaselineUnchangedVerified
+				}
+			} else {
+				// Empty default and explicit "require_diff" keep the legacy zero_visual_change strike.
+				b1Failed = true
+			}
 		}
 	} else if newSurfaceCount > 0 {
 		ev.BaselineStatus = BaselineNewSurface
 	}
 
-	b2Failed := len(ev.DOMInvariantViolations) > 0
 	return ev, hashes, !b1Failed && !b2Failed, afterImgs, "", nil
 }
 

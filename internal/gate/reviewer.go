@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -27,6 +28,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/visual"
 	"github.com/oklog/ulid/v2"
 )
@@ -128,6 +130,12 @@ func ShouldTriggerReview(sensitiveGlobs []string, strictness string, changedFile
 	if changedLines >= DefaultReviewDiffLineThreshold {
 		return true, nil
 	}
+	return matchesAnySensitiveGlob(sensitiveGlobs, changedFiles)
+}
+
+// matchesAnySensitiveGlob reports whether any of changedFiles matches one of sensitiveGlobs.
+// An invalid glob pattern fails closed with a wrapped error.
+func matchesAnySensitiveGlob(sensitiveGlobs []string, changedFiles []string) (bool, error) {
 	for _, file := range changedFiles {
 		for _, pat := range sensitiveGlobs {
 			ok, err := glob.MatchGlobstar(pat, file)
@@ -216,10 +224,13 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 		}
 	}
 
+	round2Guard := newRound2SwarmGuard(req, worktreePath)
+
 	for {
 		rv.Stage1 = ""
 		rv.Stage2 = ""
-		roundRes := g.runReviewRound(ctx, req, rounds, worktreePath, primaryProjectID, linkedProjectPaths)
+		skipSwarm := rounds >= 1 && round2Guard.shouldSkipSwarm(ctx, req, worktreePath)
+		roundRes := g.runReviewRound(ctx, req, rounds, worktreePath, primaryProjectID, linkedProjectPaths, skipSwarm)
 		if roundRes.Err != nil {
 			rv.Verdict = "fail"
 			rv.Stage1 = roundRes.Stage1
@@ -257,6 +268,176 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 			return rv, false, rerr
 		}
 	}
+}
+
+const (
+	// round2SwarmSkipMaxDeltaLines is the largest incremental round-2 delta, in changed lines,
+	// that still skips the auxiliary parallel review swarm.
+	round2SwarmSkipMaxDeltaLines = 30
+	// round2BaselineMaxFileBytes bounds the per-file round-1 baseline retained to measure the
+	// incremental round-2 delta.
+	round2BaselineMaxFileBytes = 2 << 20
+)
+
+// round2SwarmGuard records the round-1 review delta (touched files, sensitive-glob hits, and
+// per-file line baselines) so an auto-return round 2 can measure only the incremental repair
+// delta and decide whether the auxiliary parallel review swarm still adds signal.
+type round2SwarmGuard struct {
+	files     map[string]bool
+	sensitive map[string]bool
+	baseline  map[string][]string
+	gitRepo   bool
+}
+
+// newRound2SwarmGuard captures the round-1 delta baseline for worktreePath. Files that cannot
+// be read (missing, non-regular, or oversized) are left out of the baseline, which makes the
+// guard fail safe by never skipping the swarm for them.
+func newRound2SwarmGuard(req GateRunRequest, worktreePath string) *round2SwarmGuard {
+	g := &round2SwarmGuard{
+		files:     make(map[string]bool),
+		sensitive: make(map[string]bool),
+		baseline:  make(map[string][]string),
+	}
+	files := req.ChangedFiles
+	if req.DeltaSnapshot != nil && len(req.DeltaSnapshot.ChangedPaths) > 0 {
+		files = req.DeltaSnapshot.ChangedPaths
+	}
+	wt := strings.TrimSpace(worktreePath)
+	for _, raw := range files {
+		rel := normalizeRoundPath(raw)
+		if rel == "" {
+			continue
+		}
+		g.files[rel] = true
+		if hit, gerr := matchesAnySensitiveGlob(req.RepoConfig.Policy.SensitiveGlobs, []string{rel}); gerr == nil && hit {
+			g.sensitive[rel] = true
+		}
+		if wt == "" {
+			continue
+		}
+		if lines, ok := readRoundBaselineLines(filepath.Join(wt, filepath.FromSlash(rel))); ok {
+			g.baseline[rel] = lines
+		}
+	}
+	if wt != "" {
+		// `.git` is a directory in a primary checkout and a file in a linked worktree.
+		if info, serr := os.Stat(filepath.Join(wt, ".git")); serr == nil && info != nil {
+			g.gitRepo = true
+		}
+	}
+	return g
+}
+
+// shouldSkipSwarm reports whether the current auto-return round may skip the auxiliary
+// parallel review swarm: the incremental delta must stay strictly inside the round-1 touched
+// files, stay below round2SwarmSkipMaxDeltaLines changed lines, and introduce no new
+// sensitive_globs hit. The clean-context 2-stage reviewer always runs regardless.
+func (g *round2SwarmGuard) shouldSkipSwarm(ctx context.Context, req GateRunRequest, worktreePath string) bool {
+	if g == nil || len(g.files) == 0 {
+		return false
+	}
+	paths, changedLines, ok := g.incrementalDelta(ctx, req, worktreePath)
+	if !ok || changedLines >= round2SwarmSkipMaxDeltaLines {
+		return false
+	}
+	for _, raw := range paths {
+		rel := normalizeRoundPath(raw)
+		if rel == "" {
+			continue
+		}
+		if !g.files[rel] {
+			return false
+		}
+		if g.sensitive[rel] {
+			continue
+		}
+		hit, herr := matchesAnySensitiveGlob(req.RepoConfig.Policy.SensitiveGlobs, []string{rel})
+		if herr != nil || hit {
+			return false
+		}
+	}
+	return true
+}
+
+// incrementalDelta measures the delta accumulated since round 1. In a git worktree a fresh
+// snapshot supplies the changed path set while the round-1 line baselines supply the per-file
+// line delta; outside a git worktree the caller-supplied request delta is the only available
+// measure. ok=false means the delta could not be measured, so the swarm must not be skipped.
+func (g *round2SwarmGuard) incrementalDelta(ctx context.Context, req GateRunRequest, worktreePath string) ([]string, int, bool) {
+	wt := strings.TrimSpace(worktreePath)
+	if g.gitRepo && wt != "" {
+		if snap, err := ship.CaptureWorktreeDeltaSnapshot(ctx, wt, ""); err == nil && snap != nil {
+			lines := 0
+			for _, rel := range snap.ChangedPaths {
+				base, known := g.baseline[rel]
+				if !known {
+					// A path without a readable round-1 baseline (new file, or a file that was
+					// absent in round 1) cannot be measured incrementally: treat it as unbounded.
+					return snap.ChangedPaths, round2SwarmSkipMaxDeltaLines, true
+				}
+				cur, curOK := readRoundBaselineLines(filepath.Join(wt, filepath.FromSlash(rel)))
+				if !curOK {
+					return snap.ChangedPaths, round2SwarmSkipMaxDeltaLines, true
+				}
+				lines += changedLineSpan(base, cur)
+			}
+			return snap.ChangedPaths, lines, true
+		}
+	}
+	if len(req.ChangedFiles) == 0 && req.ChangedLines == 0 {
+		return nil, 0, false
+	}
+	return req.ChangedFiles, req.ChangedLines, true
+}
+
+// normalizeRoundPath slash-normalizes a repo-relative path and strips "./" and leading "/".
+func normalizeRoundPath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	p = filepath.ToSlash(p)
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimPrefix(p, "/")
+	if p == "" || p == "." {
+		return ""
+	}
+	return p
+}
+
+// readRoundBaselineLines returns the newline-split content of absPath. Missing, non-regular,
+// and oversized files report ok=false so the caller keeps the conservative no-skip decision.
+func readRoundBaselineLines(absPath string) ([]string, bool) {
+	info, err := os.Lstat(absPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > round2BaselineMaxFileBytes {
+		return nil, false
+	}
+	data, rerr := os.ReadFile(absPath)
+	if rerr != nil {
+		return nil, false
+	}
+	content := strings.ReplaceAll(string(data), "\r\n", "\n")
+	content = strings.TrimSuffix(content, "\n")
+	if content == "" {
+		return nil, true
+	}
+	return strings.Split(content, "\n"), true
+}
+
+// changedLineSpan returns a conservative count of changed lines between two line slices by
+// trimming the common prefix and suffix and counting the remaining lines on both sides. It
+// never undercounts a real line diff, which keeps the round-2 swarm skip decision safe.
+func changedLineSpan(before, after []string) int {
+	prefix := 0
+	for prefix < len(before) && prefix < len(after) && before[prefix] == after[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(before)-prefix && suffix < len(after)-prefix &&
+		before[len(before)-1-suffix] == after[len(after)-1-suffix] {
+		suffix++
+	}
+	return (len(before) - prefix - suffix) + (len(after) - prefix - suffix)
 }
 
 // reviewRoundResult captures one repair round of the 2-stage adversarial review,
@@ -384,10 +565,15 @@ func (g *GateRunner) startReviewSwarm(ctx context.Context, req GateRunRequest, w
 // runReviewRound executes one repair round: Stage 1 adversarial review with a concurrent
 // lens-only review swarm, then Stage 2 adversarial review seeded with the swarm's
 // mechanically verified P0/P1 candidates as untrusted claims. Swarm errors, cancellations,
-// and timeouts never fail the round closed.
-func (g *GateRunner) runReviewRound(ctx context.Context, req GateRunRequest, round int, worktreePath string, primaryProjectID *string, linkedProjectPaths []string) reviewRoundResult {
+// and timeouts never fail the round closed. skipSwarm suppresses the auxiliary swarm launch
+// for a small, localized auto-return round-2 fix while the clean-context 2-stage reviewer
+// still runs unchanged.
+func (g *GateRunner) runReviewRound(ctx context.Context, req GateRunRequest, round int, worktreePath string, primaryProjectID *string, linkedProjectPaths []string, skipSwarm bool) reviewRoundResult {
 	out := reviewRoundResult{}
-	swarm := g.startReviewSwarm(ctx, req, worktreePath, primaryProjectID)
+	var swarm *reviewSwarmHandle
+	if !skipSwarm {
+		swarm = g.startReviewSwarm(ctx, req, worktreePath, primaryProjectID)
+	}
 	// Guarantee cancel + join before this round returns to the caller, so AutoReturnFn and
 	// every Stage 1 fail/error return never race a live swarm goroutine. The swarm stays
 	// fail-open: a cleanup join error is logged, never propagated into the round result.
