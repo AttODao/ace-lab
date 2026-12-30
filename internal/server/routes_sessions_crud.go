@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -455,6 +457,80 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const duplicateActiveSessionWindowSec int64 = 15
+
+func validateOptionalClientToken(field, raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '/' || c == '\\' || c < 0x20 || c == 0x7f {
+			return "", fmt.Errorf("%s contains invalid characters", field)
+		}
+	}
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", nil
+	}
+	if len(v) > 128 {
+		return "", fmt.Errorf("%s must be at most 128 characters", field)
+	}
+	return v, nil
+}
+
+func computeSessionCreateRequestHash(
+	primaryProjectID string,
+	linkedProjectIDs []string,
+	mode string,
+	unattendedMode bool,
+	taskKind string,
+	roleID string,
+	engineID string,
+	modelID string,
+	effort string,
+	behaviorProfileID string,
+	initialMessage string,
+	attachmentHashes []string,
+) string {
+	if linkedProjectIDs == nil {
+		linkedProjectIDs = []string{}
+	}
+	if attachmentHashes == nil {
+		attachmentHashes = []string{}
+	}
+	payload := struct {
+		PrimaryProjectID  string   `json:"primary_project_id"`
+		LinkedProjectIDs  []string `json:"linked_project_ids"`
+		Mode              string   `json:"mode"`
+		UnattendedMode    bool     `json:"unattended_mode"`
+		TaskKind          string   `json:"task_kind"`
+		RoleID            string   `json:"role_id"`
+		EngineID          string   `json:"engine_id"`
+		ModelID           string   `json:"model_id"`
+		Effort            string   `json:"effort"`
+		BehaviorProfileID string   `json:"behavior_profile_id"`
+		InitialMessage    string   `json:"initial_message"`
+		AttachmentHashes  []string `json:"attachment_hashes"`
+	}{
+		PrimaryProjectID:  strings.TrimSpace(primaryProjectID),
+		LinkedProjectIDs:  linkedProjectIDs,
+		Mode:              mode,
+		UnattendedMode:    unattendedMode,
+		TaskKind:          taskKind,
+		RoleID:            roleID,
+		EngineID:          engineID,
+		ModelID:           modelID,
+		Effort:            effort,
+		BehaviorProfileID: behaviorProfileID,
+		InitialMessage:    strings.TrimSpace(initialMessage),
+		AttachmentHashes:  attachmentHashes,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PrimaryProjectID  *string  `json:"primary_project_id"`
@@ -471,11 +547,57 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		AttachmentHashes  []string `json:"attachment_hashes"`
 		InitialMessage    *string  `json:"initial_message"`
 		ClientID          string   `json:"client_id"`
+		DraftID           string   `json:"draft_id"`
+		IdempotencyKey    string   `json:"idempotency_key"`
+		SourceClientID    string   `json:"source_client_id"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
 	clientID := strings.TrimSpace(req.ClientID)
+	draftID, err := validateOptionalClientToken("draft_id", req.DraftID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	bodyIdemKey, err := validateOptionalClientToken("idempotency_key", req.IdempotencyKey)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	headerIdemKey, err := validateOptionalClientToken("Idempotency-Key", r.Header.Get("Idempotency-Key"))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	sourceClientID, err := validateOptionalClientToken("source_client_id", req.SourceClientID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if headerIdemKey != "" && bodyIdemKey != "" && headerIdemKey != bodyIdemKey {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "conflicting Idempotency-Key header and idempotency_key field")
+		return
+	}
+	explicitIdemKey := headerIdemKey
+	if explicitIdemKey == "" {
+		explicitIdemKey = bodyIdemKey
+	}
+	candidateKeys := make([]string, 0, 3)
+	appendCandidateKey := func(k string) {
+		if k != "" && !slices.Contains(candidateKeys, k) {
+			candidateKeys = append(candidateKeys, k)
+		}
+	}
+	if explicitIdemKey != "" {
+		appendCandidateKey("idem:" + explicitIdemKey)
+	}
+	if draftID != "" {
+		appendCandidateKey("draft:" + draftID)
+	}
+	if clientID != "" {
+		appendCandidateKey("client:" + clientID)
+	}
 	ctx := r.Context()
 	curSettings, _ := s.CurrentSettings()
 
@@ -603,6 +725,39 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasInitMsg := req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != ""
+	writeIdempotentReplay := func(existingSessionID string, projMap map[string]projectView) bool {
+		if projMap == nil {
+			loaded, _, perr := s.loadProjectMap(ctx)
+			if perr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", perr.Error())
+				return true
+			}
+			projMap = loaded
+		}
+		existingRow, lerr := s.loadSessionRow(ctx, existingSessionID)
+		if lerr != nil {
+			if errors.Is(lerr, sql.ErrNoRows) || errors.Is(lerr, db.ErrSessionNotFound) {
+				return false
+			}
+			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+			return true
+		}
+		w.Header().Set("X-Ace-Idempotent-Replay", "true")
+		s.writeJSON(w, http.StatusOK, toSessionView(existingRow, projMap))
+		return true
+	}
+
+	if len(candidateKeys) > 0 {
+		existingID, found, lerr := s.store.LookupSessionCreateIdempotency(ctx, candidateKeys)
+		if lerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+			return
+		}
+		if found && writeIdempotentReplay(existingID, nil) {
+			return
+		}
+	}
+
 	if hasInitMsg && s.IsDraining() {
 		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new turn dispatch")
 		return
@@ -662,6 +817,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var requestHash string
+	if hasInitMsg {
+		primaryID := ""
+		if primaryPtr != nil {
+			primaryID = *primaryPtr
+		}
+		requestHash = computeSessionCreateRequestHash(
+			primaryID,
+			dedupLinked,
+			mode,
+			unattended,
+			taskKind,
+			roleID,
+			engineID,
+			modelID,
+			effort,
+			profileID,
+			strings.TrimSpace(*req.InitialMessage),
+			normHashes,
+		)
+	}
+
 	sessionID := ulid.Make().String()
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -674,20 +851,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	var worktreePath string
 	var gitBranch *string
-	committed := false
 	if primaryPtr == nil {
 		worktreePath = s.scratchDirForSession(sessionID)
-		if err := os.MkdirAll(worktreePath, 0o700); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "io_error", "failed to create scratch directory: "+err.Error())
-			return
-		}
-		defer func() {
-			if !committed {
-				if remErr := os.RemoveAll(worktreePath); remErr != nil {
-					s.reportErr(remErr)
-				}
-			}
-		}()
 	} else {
 		pv := projMap[*primaryPtr]
 		worktreePath = pv.RootPath
@@ -705,18 +870,74 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	committed := false
+	scratchCreated := false
+	defer func() {
+		if !committed && scratchCreated {
+			if remErr := os.RemoveAll(worktreePath); remErr != nil {
+				s.reportErr(remErr)
+			}
+		}
+	}()
+
 	tx, err := s.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
 	defer func() {
-		if !committed {
+		if !committed && tx != nil {
 			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 				s.reportErr(rerr)
 			}
 		}
 	}()
+
+	var replaySessionID string
+	var replayFound bool
+	if len(candidateKeys) > 0 {
+		existingID, found, lerr := s.store.LookupSessionCreateIdempotencyTx(ctx, tx, candidateKeys)
+		if lerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+			return
+		}
+		if found {
+			replaySessionID = existingID
+			replayFound = true
+		}
+	}
+	if !replayFound && hasInitMsg && explicitIdemKey == "" && requestHash != "" {
+		existingID, found, lerr := s.store.LookupRecentActiveSessionByRequestHashTx(ctx, tx, requestHash, nowUnix-duplicateActiveSessionWindowSec)
+		if lerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+			return
+		}
+		if found {
+			replaySessionID = existingID
+			replayFound = true
+		}
+	}
+	if replayFound {
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			s.reportErr(rerr)
+		}
+		if writeIdempotentReplay(replaySessionID, projMap) {
+			return
+		}
+		tx, err = s.store.Writer().BeginTx(ctx, nil)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+
+	if primaryPtr == nil {
+		if err := os.MkdirAll(worktreePath, 0o700); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "io_error", "failed to create scratch directory: "+err.Error())
+			return
+		}
+		scratchCreated = true
+	}
 
 	if err := s.store.InsertSessionTx(ctx, tx, db.SessionRecord{
 		ID:                sessionID,
@@ -778,6 +999,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	if err := s.store.RecordSessionCreateIdempotencyTx(ctx, tx, sessionID, draftID, requestHash, candidateKeys, nowUnix); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if draftID != "" {
+		if _, err := s.store.DeletePromptDraftTx(ctx, tx, draftID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
@@ -790,6 +1021,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, evPayloadStr, nowUnix))
+	if draftID != "" {
+		s.publishDraftsUpdated(map[string]any{
+			"scope":              "prompt",
+			"op":                 "delete",
+			"id":                 draftID,
+			"created_session_id": sessionID,
+			"source_client_id":   sourceClientID,
+		})
+	}
 
 	if hasInitMsg && !s.fixtureMode && s.acp != nil {
 		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage), normHashes)
@@ -1341,14 +1581,22 @@ func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "encode_error", err.Error())
 		return
 	}
-	if err := s.store.UpsertPromptDraft(r.Context(), db.PromptDraftRecord{
+	consumedSessionID, err := s.store.UpsertPromptDraftIfNotConsumed(r.Context(), db.PromptDraftRecord{
 		ID:               draftID,
 		PrimaryProjectID: req.PrimaryProjectID,
 		PayloadJSON:      string(payloadBytes),
 		CreatedAt:        createdAt,
 		UpdatedAt:        updatedAt,
-	}); err != nil {
+	})
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if consumedSessionID != "" {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"consumed":   true,
+			"session_id": consumedSessionID,
+		})
 		return
 	}
 	s.publishDraftsUpdated(map[string]any{

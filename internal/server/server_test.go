@@ -19361,3 +19361,541 @@ func TestServerSyncOpsConsolidateDetachesFromClientDisconnect(t *testing.T) {
 		t.Fatalf("OnError calls after live dry_run = %d, want %d: %v", len(liveErrs), len(dryErrs), liveErrs)
 	}
 }
+
+func TestCreateSessionIdempotencyDraftHeaderClientAndConsumedDraft(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.server.bus.Subscribe(64)
+	defer sub.Close()
+
+	doReq := func(method, path string, body any, headers map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		var r io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal %s %s: %v", method, path, err)
+			}
+			r = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, env.ts.URL+path, r)
+		if err != nil {
+			t.Fatalf("new req %s %s: %v", method, path, err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, path, err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close %s %s: %v %v", method, path, rerr, cerr)
+		}
+		return resp, raw
+	}
+
+	countSessions := func() int {
+		t.Helper()
+		var n int
+		if err := env.store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sessions;`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	countScratchDirs := func() int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(env.dataDir, "scratch"))
+		if err != nil {
+			t.Fatalf("readdir scratch: %v", err)
+		}
+		return len(entries)
+	}
+
+	decodeSessionID := func(raw []byte) string {
+		t.Helper()
+		var view struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatalf("decode session view: %v body=%s", err, string(raw))
+		}
+		if view.ID == "" {
+			t.Fatalf("empty session id in body=%s", string(raw))
+		}
+		return view.ID
+	}
+
+	drainBus := func() []notify.Event {
+		var evs []notify.Event
+		for {
+			select {
+			case ev := <-sub.C():
+				evs = append(evs, ev)
+			default:
+				return evs
+			}
+		}
+	}
+
+	// 1. Upsert prompt draft D1.
+	resp, raw := doReq(http.MethodPut, "/api/v1/drafts/prompts/D1", map[string]any{
+		"title":            "Fix bug draft",
+		"text":             "fix bug",
+		"mode":             "act",
+		"explicitly_saved": true,
+		"created_at":       1000,
+		"updated_at":       1000,
+		"source_client_id": "tab-a",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT D1 = %d %s, want 200", resp.StatusCode, string(raw))
+	}
+	drainBus()
+
+	// 2. Create session consuming D1.
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":         "D1",
+		"client_id":        "cli-1",
+		"source_client_id": "tab-a",
+		"initial_message":  "fix bug",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST session D1 = %d %s, want 201", resp.StatusCode, string(raw))
+	}
+	if got := resp.Header.Get("X-Ace-Idempotent-Replay"); got != "" {
+		t.Fatalf("initial POST X-Ace-Idempotent-Replay = %q, want empty", got)
+	}
+	s1ID := decodeSessionID(raw)
+	if countSessions() != 1 || countScratchDirs() != 1 {
+		t.Fatalf("after create: sessions=%d scratch=%d, want 1/1", countSessions(), countScratchDirs())
+	}
+
+	// Draft D1 must be deleted and drafts_updated delete event must carry created_session_id == s1ID.
+	resp, raw = doReq(http.MethodGet, "/api/v1/drafts", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/drafts = %d %s", resp.StatusCode, string(raw))
+	}
+	var draftsResp struct {
+		PromptDrafts []sharedPromptDraftView `json:"prompt_drafts"`
+	}
+	if err := json.Unmarshal(raw, &draftsResp); err != nil {
+		t.Fatalf("decode /api/v1/drafts: %v", err)
+	}
+	if len(draftsResp.PromptDrafts) != 0 {
+		t.Fatalf("prompt_drafts after consume = %+v, want empty", draftsResp.PromptDrafts)
+	}
+	sawDraftDelete := false
+	for _, ev := range drainBus() {
+		if ev.Kind != "drafts_updated" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(ev.Payload), &payload); err != nil {
+			t.Fatalf("decode drafts_updated payload: %v", err)
+		}
+		if payload["scope"] == "prompt" && payload["op"] == "delete" && payload["id"] == "D1" &&
+			payload["created_session_id"] == s1ID && payload["source_client_id"] == "tab-a" {
+			sawDraftDelete = true
+		}
+	}
+	if !sawDraftDelete {
+		t.Fatalf("expected drafts_updated delete event for D1 with created_session_id=%s", s1ID)
+	}
+
+	// 3. Re-sending POST with draft_id D1 (even with different client_id) replays S1 with zero side effects.
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D1",
+		"client_id":       "cli-2",
+		"initial_message": "fix bug",
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("replay POST D1 = %d %s, want 200", resp.StatusCode, string(raw))
+	}
+	if got := resp.Header.Get("X-Ace-Idempotent-Replay"); got != "true" {
+		t.Fatalf("replay X-Ace-Idempotent-Replay = %q, want true", got)
+	}
+	if gotID := decodeSessionID(raw); gotID != s1ID {
+		t.Fatalf("replay session id = %q, want %q", gotID, s1ID)
+	}
+	if countSessions() != 1 || countScratchDirs() != 1 {
+		t.Fatalf("after replay: sessions=%d scratch=%d, want 1/1", countSessions(), countScratchDirs())
+	}
+
+	// 4. Re-sending PUT /api/v1/drafts/prompts/D1 after consumption returns consumed=true and does not resurrect draft or publish drafts_updated.
+	drainBus()
+	resp, raw = doReq(http.MethodPut, "/api/v1/drafts/prompts/D1", map[string]any{
+		"title":      "Late autosave",
+		"text":       "fix bug late",
+		"mode":       "act",
+		"created_at": 1000,
+		"updated_at": 2000,
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT consumed D1 = %d %s, want 200", resp.StatusCode, string(raw))
+	}
+	var consumedResp struct {
+		Consumed  bool   `json:"consumed"`
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(raw, &consumedResp); err != nil {
+		t.Fatalf("decode consumed response: %v", err)
+	}
+	if !consumedResp.Consumed || consumedResp.SessionID != s1ID {
+		t.Fatalf("consumed response = %+v, want {Consumed:true SessionID:%s}", consumedResp, s1ID)
+	}
+	for _, ev := range drainBus() {
+		if ev.Kind == "drafts_updated" {
+			t.Fatalf("unexpected drafts_updated event on consumed draft PUT: %+v", ev)
+		}
+	}
+	resp, raw = doReq(http.MethodGet, "/api/v1/drafts", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/drafts after consumed PUT = %d %s", resp.StatusCode, string(raw))
+	}
+	draftsResp.PromptDrafts = nil
+	if err := json.Unmarshal(raw, &draftsResp); err != nil {
+		t.Fatalf("decode /api/v1/drafts after consumed PUT: %v", err)
+	}
+	if len(draftsResp.PromptDrafts) != 0 {
+		t.Fatalf("prompt_drafts resurrected after consumed PUT: %+v", draftsResp.PromptDrafts)
+	}
+
+	// 5. Idempotency-Key header replay and conflicting header vs body rejection.
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"initial_message": "header idempotent",
+	}, map[string]string{"Idempotency-Key": "hdr-idem-1"})
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Ace-Idempotent-Replay") != "" {
+		t.Fatalf("POST with Idempotency-Key = %d replay=%q body=%s, want 201", resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+	sHdrID := decodeSessionID(raw)
+
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"idempotency_key": "hdr-idem-1",
+		"initial_message": "header idempotent",
+	}, map[string]string{"Idempotency-Key": "hdr-idem-1"})
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Ace-Idempotent-Replay") != "true" || decodeSessionID(raw) != sHdrID {
+		t.Fatalf("replay Idempotency-Key = %d replay=%q body=%s, want 200 id=%s", resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw), sHdrID)
+	}
+
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"idempotency_key": "body-key-b",
+		"initial_message": "conflict",
+	}, map[string]string{"Idempotency-Key": "header-key-a"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("conflicting idempotency keys = %d %s, want 400", resp.StatusCode, string(raw))
+	}
+
+	// Invalid client tokens must return 400.
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id": "bad/slash",
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid draft_id = %d %s, want 400", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"source_client_id": strings.Repeat("x", 129),
+	}, nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("too long source_client_id = %d %s, want 400", resp.StatusCode, string(raw))
+	}
+
+	// 6. client_id replay (without draft_id or Idempotency-Key).
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"client_id":       "cli-only-1",
+		"initial_message": "client only msg",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Ace-Idempotent-Replay") != "" {
+		t.Fatalf("POST client_id = %d replay=%q body=%s, want 201", resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+	sCliID := decodeSessionID(raw)
+
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"client_id":       "cli-only-1",
+		"initial_message": "client only msg",
+	}, nil)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Ace-Idempotent-Replay") != "true" || decodeSessionID(raw) != sCliID {
+		t.Fatalf("replay client_id = %d replay=%q body=%s, want 200 id=%s", resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw), sCliID)
+	}
+
+	// 7. Invalid request (422) does NOT consume draft_id; subsequent valid request creates 201.
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-err",
+		"mode":            "invalid-mode",
+		"initial_message": "should fail",
+	}, nil)
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid mode POST = %d %s, want 422", resp.StatusCode, string(raw))
+	}
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-err",
+		"mode":            "act",
+		"initial_message": "now valid",
+	}, nil)
+	if resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Ace-Idempotent-Replay") != "" {
+		t.Fatalf("retry after 422 with D-err = %d replay=%q body=%s, want 201", resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+
+	// 8. Replay succeeds (200 OK) even while draining, while brand-new initial_message creation returns 503.
+	env.server.SetDraining(true)
+	defer env.server.SetDraining(false)
+	sessionsBeforeDrain := countSessions()
+	scratchBeforeDrain := countScratchDirs()
+
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D1",
+		"initial_message": "fix bug",
+	}, nil)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Ace-Idempotent-Replay") != "true" || decodeSessionID(raw) != s1ID {
+		t.Fatalf("draining replay D1 = %d replay=%q body=%s, want 200 id=%s", resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw), s1ID)
+	}
+	resp, raw = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-new-while-draining",
+		"initial_message": "new while draining",
+	}, nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("new session while draining = %d %s, want 503", resp.StatusCode, string(raw))
+	}
+	if countSessions() != sessionsBeforeDrain || countScratchDirs() != scratchBeforeDrain {
+		t.Fatalf("draining mutated state: sessions=%d/%d scratch=%d/%d", countSessions(), sessionsBeforeDrain, countScratchDirs(), scratchBeforeDrain)
+	}
+}
+
+func TestCreateSessionConcurrentDuplicatesAndActiveRequestHashWindow(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	doReq := func(method, path string, body any, headers map[string]string) (*http.Response, []byte, error) {
+		var r io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				return nil, nil, fmt.Errorf("marshal: %w", err)
+			}
+			r = bytes.NewReader(b)
+		}
+		req, err := http.NewRequest(method, env.ts.URL+path, r)
+		if err != nil {
+			return nil, nil, fmt.Errorf("new req: %w", err)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			return nil, nil, fmt.Errorf("do: %w", err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			return resp, raw, errors.Join(rerr, cerr)
+		}
+		return resp, raw, nil
+	}
+
+	countSessions := func() int {
+		t.Helper()
+		var n int
+		if err := env.store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sessions;`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	countScratchDirs := func() int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(env.dataDir, "scratch"))
+		if err != nil {
+			t.Fatalf("readdir scratch: %v", err)
+		}
+		return len(entries)
+	}
+
+	// Pre-populate prompt draft D-race so the winning goroutine consumes it atomically.
+	resp, raw, err := doReq(http.MethodPut, "/api/v1/drafts/prompts/D-race", map[string]any{
+		"title":      "Concurrent draft",
+		"text":       "launch concurrent",
+		"mode":       "act",
+		"created_at": 1000,
+		"updated_at": 1000,
+	}, nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT D-race = err=%v status=%d body=%s", err, resp.StatusCode, string(raw))
+	}
+
+	// 1. Fire 8 concurrent goroutines sending identical POST /api/v1/sessions with draft_id: "D-race".
+	const workers = 8
+	type raceResult struct {
+		status int
+		replay string
+		id     string
+		body   string
+		err    error
+	}
+	results := make([]raceResult, workers)
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		idx := i
+		go func() {
+			defer wg.Done()
+			<-startCh
+			r, b, rerr := doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+				"draft_id":        "D-race",
+				"initial_message": "launch concurrent",
+			}, nil)
+			if rerr != nil {
+				results[idx] = raceResult{err: rerr}
+				return
+			}
+			var view struct {
+				ID string `json:"id"`
+			}
+			uerr := json.Unmarshal(b, &view)
+			results[idx] = raceResult{
+				status: r.StatusCode,
+				replay: r.Header.Get("X-Ace-Idempotent-Replay"),
+				id:     view.ID,
+				body:   string(b),
+				err:    uerr,
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	createdCount := 0
+	replayCount := 0
+	raceSessionID := ""
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("worker %d err: %v body=%s", i, res.err, res.body)
+		}
+		if res.id == "" {
+			t.Fatalf("worker %d empty session id body=%s", i, res.body)
+		}
+		if raceSessionID == "" {
+			raceSessionID = res.id
+		} else if res.id != raceSessionID {
+			t.Fatalf("worker %d session id=%q want %q", i, res.id, raceSessionID)
+		}
+		switch res.status {
+		case http.StatusCreated:
+			if res.replay != "" {
+				t.Fatalf("worker %d 201 had unexpected replay header %q", i, res.replay)
+			}
+			createdCount++
+		case http.StatusOK:
+			if res.replay != "true" {
+				t.Fatalf("worker %d 200 missing X-Ace-Idempotent-Replay=true, got %q", i, res.replay)
+			}
+			replayCount++
+		default:
+			t.Fatalf("worker %d unexpected status=%d body=%s", i, res.status, res.body)
+		}
+	}
+	if createdCount != 1 || replayCount != workers-1 {
+		t.Fatalf("concurrent counts: created=%d replay=%d, want 1/%d", createdCount, replayCount, workers-1)
+	}
+	if countSessions() != 1 || countScratchDirs() != 1 {
+		t.Fatalf("after concurrent race: sessions=%d scratch=%d, want 1/1", countSessions(), countScratchDirs())
+	}
+
+	// 2. Active-session identical-request guard within 15s window.
+	resp, raw, err = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-win-1",
+		"initial_message": "deploy release",
+	}, nil)
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST D-win-1 = err=%v status=%d body=%s", err, resp.StatusCode, string(raw))
+	}
+	var sWin1 struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &sWin1); err != nil || sWin1.ID == "" {
+		t.Fatalf("decode D-win-1: %v body=%s", err, string(raw))
+	}
+	if _, err := env.store.Writer().ExecContext(context.Background(), `UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, sWin1.ID); err != nil {
+		t.Fatalf("set sWin1 running: %v", err)
+	}
+	var turnCount int
+	if err := env.store.Reader().QueryRowContext(context.Background(), `SELECT turn_count FROM sessions WHERE id = ?;`, sWin1.ID).Scan(&turnCount); err != nil || turnCount != 1 {
+		t.Fatalf("sWin1 turn_count = (%d, %v), want (1, nil)", turnCount, err)
+	}
+
+	// Advance 5s (still within 15s window): different draft_id + identical initial_message replays sWin1.
+	env.clock.Advance(5 * time.Second)
+	resp, raw, err = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-win-2",
+		"initial_message": "deploy release",
+	}, nil)
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("X-Ace-Idempotent-Replay") != "true" {
+		t.Fatalf("POST D-win-2 while sWin1 running = err=%v status=%d replay=%q body=%s, want 200 replay", err, resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+	var sWin2 struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &sWin2); err != nil || sWin2.ID != sWin1.ID {
+		t.Fatalf("D-win-2 replay id = %q (err=%v), want %q", sWin2.ID, err, sWin1.ID)
+	}
+	if countSessions() != 2 || countScratchDirs() != 2 {
+		t.Fatalf("after request-hash replay: sessions=%d scratch=%d, want 2/2", countSessions(), countScratchDirs())
+	}
+
+	// Distinct explicit Idempotency-Key header while sWin1 is running IS allowed to create a new session (201).
+	resp, raw, err = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-win-explicit",
+		"initial_message": "deploy release",
+	}, map[string]string{"Idempotency-Key": "explicit-new-while-running"})
+	if err != nil || resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Ace-Idempotent-Replay") != "" {
+		t.Fatalf("POST explicit Idempotency-Key while running = err=%v status=%d replay=%q body=%s, want 201", err, resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+	var sExplicit struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &sExplicit); err != nil || sExplicit.ID == "" || sExplicit.ID == sWin1.ID {
+		t.Fatalf("explicit Idempotency-Key session id = %q (err=%v), want new id != %q", sExplicit.ID, err, sWin1.ID)
+	}
+
+	// After setting sWin1 to idle, a 3rd request with a new draft_id creates a new session (201).
+	if _, err := env.store.Writer().ExecContext(context.Background(), `UPDATE sessions SET attention_state = 'idle' WHERE id = ?;`, sWin1.ID); err != nil {
+		t.Fatalf("set sWin1 idle: %v", err)
+	}
+	resp, raw, err = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-win-3",
+		"initial_message": "deploy release",
+	}, nil)
+	if err != nil || resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Ace-Idempotent-Replay") != "" {
+		t.Fatalf("POST D-win-3 after sWin1 idle = err=%v status=%d replay=%q body=%s, want 201", err, resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+	var sWin3 struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &sWin3); err != nil || sWin3.ID == "" || sWin3.ID == sWin1.ID || sWin3.ID == sExplicit.ID {
+		t.Fatalf("D-win-3 session id = %q (err=%v), want new id distinct from %q/%q", sWin3.ID, err, sWin1.ID, sExplicit.ID)
+	}
+
+	// Once the 15s window expires, even an actively running session does not block a new request.
+	if _, err := env.store.Writer().ExecContext(context.Background(), `UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, sWin3.ID); err != nil {
+		t.Fatalf("set sWin3 running: %v", err)
+	}
+	env.clock.Advance(16 * time.Second)
+	resp, raw, err = doReq(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"draft_id":        "D-win-4",
+		"initial_message": "deploy release",
+	}, nil)
+	if err != nil || resp.StatusCode != http.StatusCreated || resp.Header.Get("X-Ace-Idempotent-Replay") != "" {
+		t.Fatalf("POST D-win-4 after 15s window = err=%v status=%d replay=%q body=%s, want 201", err, resp.StatusCode, resp.Header.Get("X-Ace-Idempotent-Replay"), string(raw))
+	}
+	if countSessions() != 5 || countScratchDirs() != 5 {
+		t.Fatalf("final counts: sessions=%d scratch=%d, want 5/5", countSessions(), countScratchDirs())
+	}
+}

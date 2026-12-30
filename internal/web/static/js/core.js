@@ -2143,6 +2143,7 @@
     dequeuedQueueIds: new Set(),
     draftCreatePromises: {},
     cancelledDraftIds: new Set(),
+    consumedDraftIds: new Set(),
     liveRafId: null,
     pinnedToBottom: true,
     expandedTraces: new Set(),
@@ -2614,6 +2615,30 @@
       if (oldest === undefined) break;
       state.dequeuedQueueIds.delete(oldest);
     }
+  }
+
+  const MAX_CONSUMED_DRAFT_IDS = 128;
+
+  function markDraftConsumed(draftId) {
+    const id = String(draftId || '').trim();
+    if (!id) return;
+    if (!(state.consumedDraftIds instanceof Set)) {
+      state.consumedDraftIds = new Set();
+    }
+    if (state.consumedDraftIds.has(id)) {
+      state.consumedDraftIds.delete(id);
+    }
+    state.consumedDraftIds.add(id);
+    while (state.consumedDraftIds.size > MAX_CONSUMED_DRAFT_IDS) {
+      const oldest = state.consumedDraftIds.values().next().value;
+      if (oldest === undefined) break;
+      state.consumedDraftIds.delete(oldest);
+    }
+  }
+
+  function isDraftConsumed(draftId) {
+    const id = String(draftId || '').trim();
+    return Boolean(id && state.consumedDraftIds instanceof Set && state.consumedDraftIds.has(id));
   }
 
   function isDraftCreating(draft) {
@@ -3273,8 +3298,13 @@
   }
 
   function deleteNewDraft(draftId, opts) {
-    if (!draftId || !Array.isArray(state.newDrafts)) return false;
+    if (!draftId) return false;
     const o = opts && typeof opts === 'object' ? opts : {};
+    cancelPendingPromptDraftSync(draftId);
+    if (o.consumed) {
+      markDraftConsumed(draftId);
+    }
+    if (!Array.isArray(state.newDrafts)) return false;
     const before = state.newDrafts.length;
     state.newDrafts = state.newDrafts.filter((d) => d && d.id !== draftId);
     if (state.newDrafts.length !== before) {
@@ -3378,6 +3408,51 @@
   const pendingPromptSync = new Map();
   const pendingSessionSync = new Map();
 
+  function cancelPendingPromptDraftSync(draftId) {
+    if (!draftId) return;
+    const prev = pendingPromptSync.get(draftId);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    pendingPromptSync.delete(draftId);
+  }
+
+  function handleConsumedPromptDraft(draftId, createdSessionId) {
+    if (!draftId) return;
+    deleteNewDraft(draftId, { skipRemote: true, consumed: true });
+    if (!state.currentSessionId && state.draft && state.draft.id === draftId && !isDraftCreating(state.draft)) {
+      state.draft = null;
+      const inp = el('chat-in');
+      if (inp) inp.value = '';
+      state.attachments = [];
+      if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+      if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+      if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+      if (createdSessionId) {
+        state.currentSessionId = createdSessionId;
+        state.currentSession = null;
+        state.events = [];
+        state.checkpoints = [];
+        state.promptQueue = [];
+        state.handoffCard = null;
+        state.evidence = null;
+        if (typeof AceLab.loadBootstrap === 'function') {
+          AceLab.loadBootstrap(true).then(() => {
+            if (!state.draft && state.currentSessionId === createdSessionId && typeof AceLab.selectSession === 'function') {
+              return AceLab.selectSession(createdSessionId);
+            }
+          }).catch(() => {});
+        } else if (typeof AceLab.selectSession === 'function') {
+          Promise.resolve(AceLab.selectSession(createdSessionId)).catch(() => {});
+        }
+        showToast('Draft started in another tab — opened session');
+      } else if (typeof AceLab.startLazyDraft === 'function') {
+        AceLab.startLazyDraft(null, true);
+      }
+    }
+    if (typeof AceLab.renderSidebar === 'function') {
+      AceLab.renderSidebar();
+    }
+  }
+
   function sendDraftRequest(url, method, bodyObj, useKeepalive) {
     if (typeof fetch !== 'function') return Promise.resolve();
     const opts = {
@@ -3423,7 +3498,17 @@
       updated_at: Number(draftObj.updated_at || Date.now()),
       source_client_id: String(state.clientTabId || '')
     };
-    sendDraftRequest(`/api/v1/drafts/prompts/${encodeURIComponent(draftId)}`, 'PUT', payload, useKeepalive);
+    const req = sendDraftRequest(`/api/v1/drafts/prompts/${encodeURIComponent(draftId)}`, 'PUT', payload, useKeepalive);
+    if (!useKeepalive && req && typeof req.then === 'function') {
+      req.then((resp) => {
+        if (!resp || !resp.ok || typeof resp.json !== 'function') return null;
+        return resp.json().catch(() => null);
+      }).then((data) => {
+        if (data && data.consumed === true) {
+          handleConsumedPromptDraft(draftId, data.session_id ? String(data.session_id) : '');
+        }
+      }).catch(() => {});
+    }
   }
 
   function pushSessionInputToServer(sid, inputObj, useKeepalive) {
@@ -3509,6 +3594,7 @@
         if (!local || !local.id) continue;
         const srv = mergedMap.get(local.id);
         if (!srv) {
+          if (isDraftConsumed(local.id) || isDraftCreating(local)) continue;
           if (hasDraftContent(local) || local.explicitly_saved) {
             mergedMap.set(local.id, local);
             pushPromptDraftToServer(local.id, local, false);
@@ -3523,7 +3609,7 @@
       state.newDrafts = nextList.slice(0, MAX_NEW_DRAFTS);
       persistNewDraftsToStorage();
       sidebarChanged = true;
-      if (!state.currentSessionId && state.draft && serverIds.has(state.draft.id)) {
+      if (!state.currentSessionId && state.draft && serverIds.has(state.draft.id) && !isDraftCreating(state.draft)) {
         const synced = mergedMap.get(state.draft.id);
         if (synced && Number(synced.updated_at || 0) > Number(state.draft.updated_at || 0)) {
           state.draft = Object.assign({}, synced, {
@@ -3590,21 +3676,38 @@
     }
     if (payload.scope === 'prompt') {
       if (payload.op === 'delete' && payload.id) {
-        const removed = deleteNewDraft(String(payload.id), { skipRemote: true });
-        if (removed && typeof AceLab.renderSidebar === 'function') {
+        const deletedId = String(payload.id);
+        cancelPendingPromptDraftSync(deletedId);
+        if (payload.created_session_id) {
+          handleConsumedPromptDraft(deletedId, String(payload.created_session_id));
+          return true;
+        }
+        const removed = deleteNewDraft(deletedId, { skipRemote: true });
+        if (!state.currentSessionId && state.draft && state.draft.id === deletedId && !isDraftCreating(state.draft)) {
+          state.draft = null;
+          const inp = el('chat-in');
+          if (inp) inp.value = '';
+          state.attachments = [];
+          if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+          if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(null, true);
+        }
+        if (typeof AceLab.renderSidebar === 'function') {
           AceLab.renderSidebar();
         }
-        return removed;
+        return removed || true;
       }
       if (payload.op === 'upsert' && payload.draft && payload.draft.id) {
         const incoming = normalizeDraftRecord(payload.draft);
         if (!incoming) return false;
+        if (isDraftConsumed(incoming.id)) return false;
         const existing = findNewDraft(incoming.id);
         if (existing && Number(existing.updated_at || 0) > Number(incoming.updated_at || 0)) {
           return false;
         }
         upsertNewDraft(incoming, { skipRemote: true, preserveUpdatedAt: true });
-        if (!state.currentSessionId && state.draft && state.draft.id === incoming.id) {
+        if (!state.currentSessionId && state.draft && state.draft.id === incoming.id && !isDraftCreating(state.draft)) {
           state.draft = Object.assign({}, incoming, {
             linked_project_ids: incoming.linked_project_ids.slice(),
             attachments: cloneAttachments(incoming.attachments)
@@ -4512,6 +4615,8 @@
     findNewDraft,
     upsertNewDraft,
     deleteNewDraft,
+    cancelPendingPromptDraftSync,
+    markDraftConsumed,
     syncActiveComposerToState,
     restoreComposerFromActiveTarget,
     flushPendingDraftSync,

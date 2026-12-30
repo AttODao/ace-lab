@@ -315,6 +315,16 @@ var dbMigrations = []dbMigration{
 			return nil
 		},
 	},
+	{
+		version: 11,
+		name:    "0011_session_create_idempotency",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV11SessionCreateIdempotencySQL); err != nil {
+				return fmt.Errorf("db: apply migration v11: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -3365,18 +3375,49 @@ func (s *Store) ListPromptDrafts(ctx context.Context, limit int) ([]PromptDraftR
 }
 
 // UpsertPromptDraft inserts or updates a shared prompt draft while preserving original created_at.
+// It delegates to UpsertPromptDraftIfNotConsumed and discards the consumed-session identifier, so
+// drafts already claimed by a session-creation idempotency row are never resurrected.
 func (s *Store) UpsertPromptDraft(ctx context.Context, rec PromptDraftRecord) error {
+	_, err := s.UpsertPromptDraftIfNotConsumed(ctx, rec)
+	return err
+}
+
+// UpsertPromptDraftIfNotConsumed inserts or updates a shared prompt draft unless the draft was
+// already consumed by a session-creation idempotency row ("draft:"+rec.ID). When the draft is
+// consumed it returns the consuming session ID and leaves prompt_drafts untouched; otherwise it
+// writes the row and returns an empty session ID.
+func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDraftRecord) (consumedSessionID string, err error) {
 	if strings.TrimSpace(rec.ID) == "" {
-		return errors.New("db: empty prompt draft id")
+		return "", errors.New("db: empty prompt draft id")
 	}
 	if !json.Valid([]byte(rec.PayloadJSON)) {
-		return errors.New("db: prompt draft payload_json must be valid JSON")
+		return "", errors.New("db: prompt draft payload_json must be valid JSON")
 	}
 	var proj sql.NullString
 	if rec.PrimaryProjectID != nil && strings.TrimSpace(*rec.PrimaryProjectID) != "" {
 		proj = sql.NullString{String: strings.TrimSpace(*rec.PrimaryProjectID), Valid: true}
 	}
-	_, err := s.writer.ExecContext(ctx, `
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("db: begin UpsertPromptDraftIfNotConsumed tx: %w", err)
+	}
+	defer rollbackInto(tx, &err)
+
+	var existing string
+	qerr := tx.QueryRowContext(ctx, `
+		SELECT sci.session_id
+		FROM session_create_idempotency sci
+		INNER JOIN sessions s ON s.id = sci.session_id
+		WHERE sci.idempotency_key = ?
+		LIMIT 1;`, "draft:"+rec.ID).Scan(&existing)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return "", fmt.Errorf("db: check prompt draft %q consumption: %w", rec.ID, qerr)
+	}
+	if qerr == nil {
+		// Draft already consumed: report the owning session without writing prompt_drafts.
+		return existing, nil
+	}
+	if _, xerr := tx.ExecContext(ctx, `
 		INSERT INTO prompt_drafts(id, primary_project_id, payload_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -3385,11 +3426,13 @@ func (s *Store) UpsertPromptDraft(ctx context.Context, rec PromptDraftRecord) er
 			updated_at = excluded.updated_at
 		WHERE excluded.updated_at >= prompt_drafts.updated_at;`,
 		rec.ID, proj, rec.PayloadJSON, rec.CreatedAt, rec.UpdatedAt,
-	)
-	if err != nil {
-		return fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, err)
+	); xerr != nil {
+		return "", fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, xerr)
 	}
-	return nil
+	if cerr := tx.Commit(); cerr != nil {
+		return "", fmt.Errorf("db: commit UpsertPromptDraftIfNotConsumed tx: %w", cerr)
+	}
+	return "", nil
 }
 
 // DeletePromptDraft removes a shared prompt draft by ID.
@@ -3403,6 +3446,144 @@ func (s *Store) DeletePromptDraft(ctx context.Context, id string) (bool, error) 
 		return false, fmt.Errorf("db: delete prompt draft rows affected: %w", err)
 	}
 	return n > 0, nil
+}
+
+// DeletePromptDraftTx removes a shared prompt draft inside tx and reports whether a row was
+// deleted, so a session-creation transaction can consume the draft atomically.
+func (s *Store) DeletePromptDraftTx(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
+	if tx == nil {
+		return false, errors.New("db: nil tx")
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM prompt_drafts WHERE id = ?;`, id)
+	if err != nil {
+		return false, fmt.Errorf("db: delete prompt draft %q in tx: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: delete prompt draft rows affected in tx: %w", err)
+	}
+	return n > 0, nil
+}
+
+// rowQueryer is satisfied by *sql.DB and *sql.Tx for single-row reads.
+type rowQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// lookupSessionCreateIdempotency resolves the first matching idempotency key against
+// session_create_idempotency joined with live sessions rows.
+func lookupSessionCreateIdempotency(ctx context.Context, q rowQueryer, keys []string) (string, bool, error) {
+	for _, raw := range keys {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		var sessionID string
+		err := q.QueryRowContext(ctx, `
+			SELECT sci.session_id
+			FROM session_create_idempotency sci
+			INNER JOIN sessions s ON s.id = sci.session_id
+			WHERE sci.idempotency_key = ?
+			LIMIT 1;`, key).Scan(&sessionID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("db: lookup session create idempotency %q: %w", key, err)
+		}
+		return sessionID, true, nil
+	}
+	return "", false, nil
+}
+
+// LookupSessionCreateIdempotency resolves the first matching trimmed key from the read-only pool.
+// It returns ("", false, nil) when no key maps to a live session.
+func (s *Store) LookupSessionCreateIdempotency(ctx context.Context, keys []string) (string, bool, error) {
+	return lookupSessionCreateIdempotency(ctx, s.reader, keys)
+}
+
+// LookupSessionCreateIdempotencyTx resolves the first matching trimmed key inside tx.
+// It returns ("", false, nil) when no key maps to a live session.
+func (s *Store) LookupSessionCreateIdempotencyTx(ctx context.Context, tx *sql.Tx, keys []string) (string, bool, error) {
+	if tx == nil {
+		return "", false, errors.New("db: nil tx")
+	}
+	return lookupSessionCreateIdempotency(ctx, tx, keys)
+}
+
+// LookupRecentActiveSessionByRequestHashTx finds the newest first-turn session created for
+// requestHash at or after minCreatedAt that is still actively working. It returns ("", false, nil)
+// for an empty hash or when no such session exists.
+func (s *Store) LookupRecentActiveSessionByRequestHashTx(ctx context.Context, tx *sql.Tx, requestHash string, minCreatedAt int64) (string, bool, error) {
+	if tx == nil {
+		return "", false, errors.New("db: nil tx")
+	}
+	hash := strings.TrimSpace(requestHash)
+	if hash == "" {
+		return "", false, nil
+	}
+	var sessionID string
+	err := tx.QueryRowContext(ctx, `
+		SELECT sci.session_id
+		FROM session_create_idempotency sci
+		INNER JOIN sessions s ON s.id = sci.session_id
+		WHERE sci.request_hash = ?
+			AND sci.created_at >= ?
+			AND s.attention_state IN ('running', 'waiting_exec')
+			AND s.turn_count = 1
+		ORDER BY sci.created_at DESC, sci.session_id DESC
+		LIMIT 1;`, hash, minCreatedAt).Scan(&sessionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("db: lookup recent active session by request hash %q: %w", hash, err)
+	}
+	return sessionID, true, nil
+}
+
+// RecordSessionCreateIdempotencyTx records deduplicated trimmed keys for sessionID inside tx.
+// When no key is supplied but requestHash is non-empty, it records the synthetic "session:<id>"
+// key so request-hash retries still resolve. When neither is present it is a no-op.
+func (s *Store) RecordSessionCreateIdempotencyTx(ctx context.Context, tx *sql.Tx, sessionID, draftID, requestHash string, keys []string, createdAt int64) error {
+	if tx == nil {
+		return errors.New("db: nil tx")
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return errors.New("db: empty session_id for session create idempotency")
+	}
+	hash := strings.TrimSpace(requestHash)
+	seen := make(map[string]bool, len(keys)+1)
+	ordered := make([]string, 0, len(keys)+1)
+	for _, raw := range keys {
+		key := strings.TrimSpace(raw)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		ordered = append(ordered, key)
+	}
+	if len(ordered) == 0 && hash != "" {
+		ordered = append(ordered, "session:"+sid)
+	}
+	if len(ordered) == 0 {
+		return nil
+	}
+	at := createdAt
+	if at == 0 && s.clock != nil {
+		at = s.clock.Now().Unix()
+	}
+	for _, key := range ordered {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_create_idempotency(idempotency_key, session_id, draft_id, request_hash, created_at)
+			VALUES (?, ?, ?, ?, ?);`,
+			key, sid, draftID, hash, at,
+		); err != nil {
+			return fmt.Errorf("db: record session create idempotency key %q for session %s: %w", key, sid, err)
+		}
+	}
+	return nil
 }
 
 // ListSessionDraftInputs returns shared unsent session reply inputs ordered by updated_at DESC.

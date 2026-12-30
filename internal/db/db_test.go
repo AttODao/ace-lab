@@ -7577,8 +7577,8 @@ func TestMigrationV10PasskeysAndSharedDrafts(t *testing.T) {
 	store, _, _ := openTestStore(t)
 	ctx := context.Background()
 
-	if CurrentSchemaVersion != 10 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 10", CurrentSchemaVersion)
+	if CurrentSchemaVersion < 10 {
+		t.Fatalf("CurrentSchemaVersion = %d, want >= 10", CurrentSchemaVersion)
 	}
 
 	// 1. Passkey CRUD lifecycle.
@@ -8106,5 +8106,371 @@ func TestListLiveWorktreePathsIncludesSwarmRuns(t *testing.T) {
 	}
 	if slices.Contains(paths, "") {
 		t.Fatalf("ListLiveWorktreePaths = %v, must not contain an empty worktree path", paths)
+	}
+}
+
+// mustBeginTx starts a writer transaction that is rolled back at test cleanup unless committed.
+func mustBeginTx(t *testing.T, s *Store) *sql.Tx {
+	t.Helper()
+	tx, err := s.Writer().BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	t.Cleanup(func() {
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			t.Errorf("rollback tx: %v", rerr)
+		}
+	})
+	return tx
+}
+
+func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	// --- 1. Fresh open reaches schema v11 and materializes the table plus both indexes. ---
+	if CurrentSchemaVersion != 11 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 11", CurrentSchemaVersion)
+	}
+	var (
+		maxVer   int
+		migCount int
+	)
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version), 0), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	if maxVer != 11 || migCount != 11 {
+		t.Fatalf("schema_migrations = (max=%d, count=%d), want (11, 11)", maxVer, migCount)
+	}
+	var tableSQL string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_create_idempotency';`).Scan(&tableSQL); err != nil {
+		t.Fatalf("query session_create_idempotency DDL: %v", err)
+	}
+	for _, want := range []string{
+		"idempotency_key", "session_id", "draft_id", "request_hash", "created_at",
+		"REFERENCES sessions(id) ON DELETE CASCADE",
+	} {
+		if !strings.Contains(tableSQL, want) {
+			t.Fatalf("session_create_idempotency DDL missing %q: %s", want, tableSQL)
+		}
+	}
+	idxRows, err := store.Reader().QueryContext(ctx,
+		`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'session_create_idempotency';`)
+	if err != nil {
+		t.Fatalf("query session_create_idempotency indexes: %v", err)
+	}
+	indexNames := make([]string, 0, 2)
+	for idxRows.Next() {
+		var name string
+		if serr := idxRows.Scan(&name); serr != nil {
+			t.Fatalf("scan index name: %v", serr)
+		}
+		indexNames = append(indexNames, name)
+	}
+	if rerr := idxRows.Err(); rerr != nil {
+		t.Fatalf("iterate index names: %v", rerr)
+	}
+	if cerr := idxRows.Close(); cerr != nil {
+		t.Fatalf("close index rows: %v", cerr)
+	}
+	for _, want := range []string{
+		"idx_session_create_idempotency_session",
+		"idx_session_create_idempotency_hash_created",
+	} {
+		if !slices.Contains(indexNames, want) {
+			t.Fatalf("session_create_idempotency indexes = %v, missing %q", indexNames, want)
+		}
+	}
+
+	countIdem := func() int {
+		t.Helper()
+		var n int
+		if cerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM session_create_idempotency;`).Scan(&n); cerr != nil {
+			t.Fatalf("count session_create_idempotency: %v", cerr)
+		}
+		return n
+	}
+	countIdemFor := func(sessionID string) int {
+		t.Helper()
+		var n int
+		if cerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM session_create_idempotency WHERE session_id = ?;`, sessionID).Scan(&n); cerr != nil {
+			t.Fatalf("count session_create_idempotency for %s: %v", sessionID, cerr)
+		}
+		return n
+	}
+	countDrafts := func() int {
+		t.Helper()
+		var n int
+		if cerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM prompt_drafts;`).Scan(&n); cerr != nil {
+			t.Fatalf("count prompt_drafts: %v", cerr)
+		}
+		return n
+	}
+	setTurnCount := func(id string, n int) {
+		t.Helper()
+		if _, uerr := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET turn_count = ? WHERE id = ?;`, n, id); uerr != nil {
+			t.Fatalf("update turn_count %s: %v", id, uerr)
+		}
+	}
+
+	// --- 2. Recording deduplicated keys and resolving them (reader pool and tx). ---
+	seedSession(t, store, "sess-idem-1", nil, "idem one", "running")
+	seedSession(t, store, "sess-idem-2", nil, "idem two", "idle")
+	setTurnCount("sess-idem-1", 1)
+
+	recTx := mustBeginTx(t, store)
+	if rerr := store.RecordSessionCreateIdempotencyTx(ctx, recTx, "sess-idem-1", "draft-consumed", "hash-abc",
+		[]string{" key-1 ", "key-2", "key-1", "", "   "}, 1700000500); rerr != nil {
+		t.Fatalf("RecordSessionCreateIdempotencyTx: %v", rerr)
+	}
+	if cerr := recTx.Commit(); cerr != nil {
+		t.Fatalf("commit record tx: %v", cerr)
+	}
+	if n := countIdem(); n != 2 {
+		t.Fatalf("session_create_idempotency rows = %d, want 2 (trimmed + deduplicated)", n)
+	}
+
+	// A consumed-draft key is recorded for the session that consumed it.
+	consumeTx := mustBeginTx(t, store)
+	if rerr := store.RecordSessionCreateIdempotencyTx(ctx, consumeTx, "sess-idem-1", "draft-consumed", "hash-consume",
+		[]string{"draft:draft-consumed"}, 1700000600); rerr != nil {
+		t.Fatalf("RecordSessionCreateIdempotencyTx draft key: %v", rerr)
+	}
+	if cerr := consumeTx.Commit(); cerr != nil {
+		t.Fatalf("commit draft key tx: %v", cerr)
+	}
+
+	// A request hash without any client key falls back to the synthetic "session:<id>" key.
+	hashOnlyTx := mustBeginTx(t, store)
+	if rerr := store.RecordSessionCreateIdempotencyTx(ctx, hashOnlyTx, "sess-idem-2", "", "hash-only", nil, 1700000700); rerr != nil {
+		t.Fatalf("RecordSessionCreateIdempotencyTx hash-only: %v", rerr)
+	}
+	if cerr := hashOnlyTx.Commit(); cerr != nil {
+		t.Fatalf("commit hash-only tx: %v", cerr)
+	}
+
+	// No keys and no request hash is a no-op.
+	noopTx := mustBeginTx(t, store)
+	if rerr := store.RecordSessionCreateIdempotencyTx(ctx, noopTx, "sess-idem-2", "", "  ", []string{"", "   "}, 1700000800); rerr != nil {
+		t.Fatalf("RecordSessionCreateIdempotencyTx no-op: %v", rerr)
+	}
+	if cerr := noopTx.Commit(); cerr != nil {
+		t.Fatalf("commit no-op tx: %v", cerr)
+	}
+	if n := countIdem(); n != 4 {
+		t.Fatalf("session_create_idempotency rows = %d, want 4 (2 client keys + draft key + synthetic key)", n)
+	}
+	if rerr := store.RecordSessionCreateIdempotencyTx(ctx, nil, "sess-idem-1", "", "hash-x", []string{"k"}, 1700000801); rerr == nil {
+		t.Fatal("RecordSessionCreateIdempotencyTx(nil tx) = nil error, want error")
+	}
+
+	if sid, found, lerr := store.LookupSessionCreateIdempotency(ctx, []string{"  ", "nope", " key-2 "}); lerr != nil || !found || sid != "sess-idem-1" {
+		t.Fatalf("LookupSessionCreateIdempotency hit = (%q, %v, %v), want (sess-idem-1, true, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupSessionCreateIdempotency(ctx, []string{"nope", "", "   "}); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupSessionCreateIdempotency miss = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupSessionCreateIdempotency(ctx, []string{"session:sess-idem-2"}); lerr != nil || !found || sid != "sess-idem-2" {
+		t.Fatalf("LookupSessionCreateIdempotency synthetic key = (%q, %v, %v), want (sess-idem-2, true, nil)", sid, found, lerr)
+	}
+	lookTx := mustBeginTx(t, store)
+	if sid, found, lerr := store.LookupSessionCreateIdempotencyTx(ctx, lookTx, []string{"key-1"}); lerr != nil || !found || sid != "sess-idem-1" {
+		t.Fatalf("LookupSessionCreateIdempotencyTx hit = (%q, %v, %v), want (sess-idem-1, true, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupSessionCreateIdempotencyTx(ctx, lookTx, []string{"absent"}); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupSessionCreateIdempotencyTx miss = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	if _, _, lerr := store.LookupSessionCreateIdempotencyTx(ctx, nil, []string{"key-1"}); lerr == nil {
+		t.Fatal("LookupSessionCreateIdempotencyTx(nil tx) = nil error, want error")
+	}
+	if rerr := lookTx.Rollback(); rerr != nil {
+		t.Fatalf("rollback lookup tx: %v", rerr)
+	}
+	// --- 3. Request-hash lookups honor attention_state, turn_count, and the time window. ---
+	seedSession(t, store, "sess-run-1", nil, "run one", "running")
+	seedSession(t, store, "sess-wait-2", nil, "wait two", "waiting_exec")
+	seedSession(t, store, "sess-idle-3", nil, "idle three", "idle")
+	seedSession(t, store, "sess-turn2-4", nil, "turn two", "running")
+	seedSession(t, store, "sess-stale-5", nil, "stale five", "running")
+	setTurnCount("sess-run-1", 1)
+	setTurnCount("sess-wait-2", 1)
+	setTurnCount("sess-idle-3", 1)
+	setTurnCount("sess-turn2-4", 2)
+	setTurnCount("sess-stale-5", 1)
+
+	recordHash := func(key, sessionID, hash string, createdAt int64) {
+		t.Helper()
+		tx := mustBeginTx(t, store)
+		if rerr := store.RecordSessionCreateIdempotencyTx(ctx, tx, sessionID, "", hash, []string{key}, createdAt); rerr != nil {
+			t.Fatalf("RecordSessionCreateIdempotencyTx %s: %v", key, rerr)
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			t.Fatalf("commit record %s tx: %v", key, cerr)
+		}
+	}
+	recordHash("k-run", "sess-run-1", "hash-run", 1700000900)
+	recordHash("k-wait", "sess-wait-2", "hash-wait", 1700000900)
+	recordHash("k-idle", "sess-idle-3", "hash-idle", 1700000900)
+	recordHash("k-turn2", "sess-turn2-4", "hash-turn2", 1700000900)
+	recordHash("k-stale", "sess-stale-5", "hash-stale", 1000)
+	// Two live first-turn sessions share a hash: the newest created_at must win.
+	recordHash("k-dup-old", "sess-wait-2", "hash-dup", 1700000950)
+	recordHash("k-dup-new", "sess-run-1", "hash-dup", 1700001000)
+
+	hashTx := mustBeginTx(t, store)
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-run", 1700000800); lerr != nil || !found || sid != "sess-run-1" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(running) = (%q, %v, %v), want (sess-run-1, true, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-wait", 1700000800); lerr != nil || !found || sid != "sess-wait-2" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(waiting_exec) = (%q, %v, %v), want (sess-wait-2, true, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-dup", 1700000800); lerr != nil || !found || sid != "sess-run-1" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(duplicate hash) = (%q, %v, %v), want (sess-run-1, true, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-idle", 1700000800); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(idle) = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-turn2", 1700000800); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(turn_count>1) = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-stale", 1700000800); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(expired) = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	// The same row is found once the window is widened, proving created_at is the filter.
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "hash-stale", 0); lerr != nil || !found || sid != "sess-stale-5" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(wide window) = (%q, %v, %v), want (sess-stale-5, true, nil)", sid, found, lerr)
+	}
+	if sid, found, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, hashTx, "   ", 0); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupRecentActiveSessionByRequestHashTx(empty hash) = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	if _, _, lerr := store.LookupRecentActiveSessionByRequestHashTx(ctx, nil, "hash-run", 0); lerr == nil {
+		t.Fatal("LookupRecentActiveSessionByRequestHashTx(nil tx) = nil error, want error")
+	}
+	if rerr := hashTx.Rollback(); rerr != nil {
+		t.Fatalf("rollback hash tx: %v", rerr)
+	}
+
+	// --- 4. DeletePromptDraftTx reports affected rows inside tx. ---
+	if uerr := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-tx-delete",
+		PayloadJSON: `{"id":"draft-tx-delete","text":"consume me"}`,
+		CreatedAt:   1700001000,
+		UpdatedAt:   1700001000,
+	}); uerr != nil {
+		t.Fatalf("UpsertPromptDraft draft-tx-delete: %v", uerr)
+	}
+	delTx := mustBeginTx(t, store)
+	deleted, derr := store.DeletePromptDraftTx(ctx, delTx, "draft-tx-delete")
+	if derr != nil || !deleted {
+		t.Fatalf("DeletePromptDraftTx = (%v, %v), want (true, nil)", deleted, derr)
+	}
+	if cerr := delTx.Commit(); cerr != nil {
+		t.Fatalf("commit draft delete tx: %v", cerr)
+	}
+	delAgainTx := mustBeginTx(t, store)
+	deleted, derr = store.DeletePromptDraftTx(ctx, delAgainTx, "draft-tx-delete")
+	if derr != nil || deleted {
+		t.Fatalf("DeletePromptDraftTx second = (%v, %v), want (false, nil)", deleted, derr)
+	}
+	if cerr := delAgainTx.Commit(); cerr != nil {
+		t.Fatalf("commit second draft delete tx: %v", cerr)
+	}
+	if _, derr := store.DeletePromptDraftTx(ctx, nil, "draft-tx-delete"); derr == nil {
+		t.Fatal("DeletePromptDraftTx(nil tx) = nil error, want error")
+	}
+	if n := countDrafts(); n != 0 {
+		t.Fatalf("prompt_drafts rows = %d, want 0 after tx delete", n)
+	}
+
+	// --- 5. Consumed drafts are never resurrected; unconsumed drafts upsert normally. ---
+	consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          "draft-consumed",
+		PayloadJSON: `{"id":"draft-consumed","text":"already sent"}`,
+		CreatedAt:   1700002000,
+		UpdatedAt:   1700002000,
+	})
+	if uerr != nil || consumed != "sess-idem-1" {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(consumed) = (%q, %v), want (sess-idem-1, nil)", consumed, uerr)
+	}
+	if n := countDrafts(); n != 0 {
+		t.Fatalf("prompt_drafts rows after consumed upsert = %d, want 0", n)
+	}
+	// UpsertPromptDraft delegates, so it also refuses to resurrect the consumed draft.
+	if uerr := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-consumed",
+		PayloadJSON: `{"id":"draft-consumed","text":"delegated"}`,
+		CreatedAt:   1700002001,
+		UpdatedAt:   1700002001,
+	}); uerr != nil {
+		t.Fatalf("UpsertPromptDraft(consumed): %v", uerr)
+	}
+	if n := countDrafts(); n != 0 {
+		t.Fatalf("prompt_drafts rows after delegated consumed upsert = %d, want 0", n)
+	}
+	if consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          "draft-fresh",
+		PayloadJSON: `{"id":"draft-fresh","text":"v1"}`,
+		CreatedAt:   1700002100,
+		UpdatedAt:   1700002100,
+	}); uerr != nil || consumed != "" {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(fresh) = (%q, %v), want (\"\", nil)", consumed, uerr)
+	}
+	// Stale updated_at still must not overwrite newer content.
+	if consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          "draft-fresh",
+		PayloadJSON: `{"id":"draft-fresh","text":"stale"}`,
+		CreatedAt:   1700002100,
+		UpdatedAt:   1700001000,
+	}); uerr != nil || consumed != "" {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(stale) = (%q, %v), want (\"\", nil)", consumed, uerr)
+	}
+	drafts, lerr := store.ListPromptDrafts(ctx, 50)
+	if lerr != nil || len(drafts) != 1 || drafts[0].ID != "draft-fresh" || !strings.Contains(drafts[0].PayloadJSON, `"v1"`) {
+		t.Fatalf("ListPromptDrafts = (%+v, %v), want single draft-fresh v1", drafts, lerr)
+	}
+	// Input validation is preserved.
+	if _, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{ID: "  ", PayloadJSON: `{}`}); uerr == nil {
+		t.Fatal("UpsertPromptDraftIfNotConsumed(empty id) = nil error, want error")
+	}
+	if _, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{ID: "draft-bad-json", PayloadJSON: "not-json"}); uerr == nil {
+		t.Fatal("UpsertPromptDraftIfNotConsumed(invalid JSON) = nil error, want error")
+	}
+
+	// --- 6. Deleting the owning session cascades its idempotency rows. ---
+	var fkOn int
+	if qerr := store.Writer().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fkOn); qerr != nil {
+		t.Fatalf("pragma foreign_keys: %v", qerr)
+	}
+	if fkOn != 1 {
+		t.Fatalf("writer foreign_keys = %d, want 1", fkOn)
+	}
+	if before := countIdemFor("sess-idem-1"); before == 0 {
+		t.Fatal("expected sess-idem-1 to own session_create_idempotency rows before delete")
+	}
+	if derr := store.DeleteSession(ctx, "sess-idem-1"); derr != nil {
+		t.Fatalf("DeleteSession sess-idem-1: %v", derr)
+	}
+	if after := countIdemFor("sess-idem-1"); after != 0 {
+		t.Fatalf("session_create_idempotency rows for sess-idem-1 after cascade = %d, want 0", after)
+	}
+	if other := countIdemFor("sess-idem-2"); other == 0 {
+		t.Fatal("cascade removed unrelated sess-idem-2 idempotency rows")
+	}
+	if sid, found, lerr := store.LookupSessionCreateIdempotency(ctx, []string{"key-1"}); lerr != nil || found || sid != "" {
+		t.Fatalf("LookupSessionCreateIdempotency after cascade = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
+	}
+	// The consuming session is gone, so the draft is no longer reported as consumed.
+	if consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          "draft-consumed",
+		PayloadJSON: `{"id":"draft-consumed","text":"after cascade"}`,
+		CreatedAt:   1700003000,
+		UpdatedAt:   1700003000,
+	}); uerr != nil || consumed != "" {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed after cascade = (%q, %v), want (\"\", nil)", consumed, uerr)
 	}
 }

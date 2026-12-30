@@ -19460,3 +19460,429 @@ const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => 
 		t.Fatalf("Node SPA 11-slot fallback UI test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestDuplicateSessionPreventionDraftIdempotencyAndRemoteConsumedSync(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, f) => { if (f === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (f) s.add(x); else s.delete(x); return Boolean(f); },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false, disabled: false,
+    style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 400, clientWidth: 1280,
+    classList: makeClassList(), className: '', children: [],
+    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); }, addEventListener() {}, removeEventListener() {},
+    focus() {}, contains(o) { return o === this; }, closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 100, right: 320, top: 80, bottom: 112, width: 220, height: 32 }; }
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const storageMap = new Map();
+const localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => { storageMap.set(k, String(v)); },
+  removeItem: (k) => { storageMap.delete(k); }
+};
+
+let nextTimerId = 1;
+const timers = new Map();
+const clearedTimers = new Set();
+const fakeSetTimeout = (fn, ms) => { const id = nextTimerId++; timers.set(id, { fn, ms: Number(ms) || 0 }); return id; };
+const fakeClearTimeout = (id) => { if (timers.has(id)) { timers.delete(id); clearedTimers.add(id); } };
+const runAllTimers = () => {
+  for (const [id, entry] of Array.from(timers.entries())) {
+    if (timers.has(id)) { timers.delete(id); entry.fn(); }
+  }
+};
+
+let activeWS = null;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this._listeners = {};
+    activeWS = this;
+  }
+  addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); }
+  close() { this.readyState = 3; }
+  emitMessage(frameObj) {
+    const raw = JSON.stringify(frameObj);
+    for (const fn of (this._listeners.message || [])) fn({ data: raw });
+  }
+}
+
+const fetchCalls = [];
+const sessionsStore = new Map();
+const loadedSessionIds = [];
+const promptPutResponses = new Map();
+let sessionCreateHandler = null;
+const mkResp = (obj, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: () => 'application/json' },
+  json: async () => obj,
+  text: async () => JSON.stringify(obj)
+});
+
+const ctx = {
+  console, URL, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error, Promise,
+  localStorage,
+  navigator: { language: 'en-US', languages: ['en-US'], clipboard: { writeText: async () => {} } },
+  WebSocket: FakeWebSocket,
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout, setInterval: () => 1, clearInterval() {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const rawBody = opts && opts.body !== undefined ? String(opts.body) : '';
+    let parsedBody = null;
+    if (rawBody) { try { parsedBody = JSON.parse(rawBody); } catch (_e) { parsedBody = null; } }
+    fetchCalls.push({ url: String(url), method, body: rawBody, json: parsedBody });
+
+    if (String(url).startsWith('/api/v1/bootstrap')) {
+      return mkResp({
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: sessionsStore.size, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [],
+        available_models: [{ engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'rw', read_only: false, vision: false, efforts: ['medium'], default_effort: 'medium' }],
+        settings: { theme: 'everforest-dark', ui_language: 'en', default_mode: 'act', default_unattended: false, send_key: 'enter' },
+        settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: Array.from(sessionsStore.values()) },
+        active_flows: [], prompt_drafts: [], session_inputs: {}, events_delta: [], latest_seq: 1
+      });
+    }
+    if (url === '/api/v1/sessions' && method === 'POST') {
+      if (typeof sessionCreateHandler === 'function') return await sessionCreateHandler(parsedBody);
+      throw new Error('unexpected POST /api/v1/sessions');
+    }
+    const sessMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)/);
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      loadedSessionIds.push(sid);
+      const sess = sessionsStore.get(sid) || { id: sid, primary_project_id: null, title: sid, attention_state: 'idle', turn_count: 0 };
+      return mkResp({ session: sess, events: [], checkpoints: [], prompt_queue: [] });
+    }
+    const putDraftMatch = String(url).match(/^\/api\/v1\/drafts\/prompts\/([^/?]+)/);
+    if (putDraftMatch && method === 'PUT') {
+      const did = decodeURIComponent(putDraftMatch[1]);
+      if (promptPutResponses.has(did)) return mkResp(promptPutResponses.get(did), 200);
+      return mkResp({ ok: true }, 200);
+    }
+    if (putDraftMatch && method === 'DELETE') {
+      return mkResp({ ok: true }, 200);
+    }
+    return mkResp({}, 200);
+  },
+  document: {
+    readyState: 'complete', hidden: false, documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl, querySelector: () => null, querySelectorAll: () => [],
+    createElement: (tag) => makeEl('', tag),
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+ctx.window.document = ctx.document;
+ctx.window.localStorage = localStorage;
+ctx.window.fetch = ctx.fetch;
+ctx.window.navigator = ctx.navigator;
+vm.createContext(ctx);
+for (const p of scriptFiles) vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
+
+const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+const clickAction = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
+  target: { closest: (sel) => sel === '[data-action]' ? Object.assign(anchor || makeEl('btn', 'button'), { dataset }) : null }
+}));
+
+(async () => {
+  await flush();
+  const AceLab = ctx.window.AceLab;
+  assert.strictEqual(AceLab.state.hydrated, true, 'app must be hydrated');
+  assert(Boolean(AceLab.state.clientTabId), 'clientTabId must be populated');
+  assert(activeWS !== null, 'WebSocket must connect on boot');
+
+  const failures = [];
+  const runCase = async (name, fn) => {
+    try {
+      await fn();
+    } catch (err) {
+      failures.push({ name, err });
+    }
+  };
+
+  await runCase('1-draft-send-idempotency-and-cancel-debounce', async () => {
+  // 1. Sending a draft sends draft_id + source_client_id, cancels pending debounced PUT, and emits no redundant DELETE.
+  AceLab.startLazyDraft(null, true);
+  const draftId1 = AceLab.state.draft.id;
+  const timersBefore1 = new Set(timers.keys());
+  getEl('chat-in').value = 'First draft message';
+  AceLab.syncActiveComposerToState();
+  const newTimers1 = Array.from(timers.entries()).filter(([id, t]) => !timersBefore1.has(id) && t.ms === 350);
+  assert.strictEqual(newTimers1.length, 1, 'typing into draft must schedule 1 debounced PUT timer');
+  const syncTimerId1 = newTimers1[0][0];
+  assert.strictEqual(
+    fetchCalls.filter(c => c.method === 'PUT' && c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftId1))).length,
+    0, 'debounced PUT must not fire before debounce expires'
+  );
+
+  sessionCreateHandler = async (body) => {
+    const sess = { id: 'sess-draft-1', primary_project_id: null, title: body.title, attention_state: 'running', turn_count: 1 };
+    sessionsStore.set(sess.id, sess);
+    return mkResp(sess, 201);
+  };
+  await AceLab.sendComposerMessage('send');
+  await flush();
+
+  const posts1 = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions' && c.json && c.json.draft_id === draftId1);
+  assert.strictEqual(posts1.length, 1, 'sending draft must issue exactly 1 POST /api/v1/sessions');
+  assert.strictEqual(posts1[0].json.draft_id, draftId1, 'POST /api/v1/sessions draft_id must match active draft');
+  assert.strictEqual(posts1[0].json.source_client_id, AceLab.state.clientTabId, 'POST /api/v1/sessions source_client_id must match state.clientTabId');
+  assert.strictEqual(posts1[0].json.initial_message, 'First draft message');
+  assert(Boolean(posts1[0].json.client_id), 'POST /api/v1/sessions must include client_id');
+  assert.strictEqual(clearedTimers.has(syncTimerId1), true, 'pending debounced PUT timer must be cancelled on send');
+  assert.strictEqual(timers.has(syncTimerId1), false, 'cancelled debounced PUT timer must not remain queued');
+
+  runAllTimers();
+  await flush();
+  assert.strictEqual(
+    fetchCalls.filter(c => c.method === 'PUT' && c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftId1))).length,
+    0, 'cancelled debounced PUT must never fire'
+  );
+  assert.strictEqual(
+    fetchCalls.filter(c => c.method === 'DELETE' && c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftId1))).length,
+    0, 'must NOT issue redundant DELETE /api/v1/drafts/prompts/{id} after session creation'
+  );
+  assert.strictEqual(AceLab.state.draft, null, 'active draft cleared after session creation');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-draft-1', 'transitioned to created session');
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftId1), false, 'consumed draft removed from state.newDrafts');
+  });
+
+  await runCase('2-network-error-retry-opt-idempotent-replay', async () => {
+  // 2. Network error on POST /api/v1/sessions + retry-opt sends exact same draft_id & client_id, transitions on 200 OK replay.
+  AceLab.startLazyDraft(null, true);
+  const draftId2 = AceLab.state.draft.id;
+  getEl('chat-in').value = 'Idempotent retry prompt';
+  AceLab.syncActiveComposerToState();
+
+  let attempt2 = 0;
+  sessionCreateHandler = async (body) => {
+    attempt2++;
+    if (attempt2 === 1) throw new Error('simulated network disconnect');
+    const sess = { id: 'sess-replay-2', primary_project_id: null, title: body.title, attention_state: 'idle', turn_count: 1 };
+    sessionsStore.set(sess.id, sess);
+    return mkResp(sess, 200);
+  };
+  await AceLab.sendComposerMessage('send');
+  await flush();
+
+  const failedPosts2 = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions' && c.json && c.json.draft_id === draftId2);
+  assert.strictEqual(failedPosts2.length, 1, 'initial failed send must make 1 POST /api/v1/sessions');
+  const failedClientId = failedPosts2[0].json.client_id;
+  assert(Boolean(failedClientId), 'failed attempt must carry client_id');
+  assert.strictEqual(AceLab.state.draft && AceLab.state.draft.id, draftId2, 'draft stays active after network error');
+  assert.strictEqual(AceLab.state.currentSessionId, null, 'no session active after network error');
+  const failedOpt = AceLab.state.optimisticMessages.find(m => m.clientId === failedClientId && m.status === 'failed');
+  assert(Boolean(failedOpt), 'failed optimistic message recorded with original clientId');
+  assert(getEl('timeline-host').innerHTML.includes('data-action="retry-opt"') && getEl('timeline-host').innerHTML.includes(failedClientId), 'timeline must render retry-opt button for failed clientId');
+
+  clickAction({ action: 'retry-opt', clientId: failedClientId });
+  await flush(30);
+
+  const allPosts2 = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions' && c.json && c.json.draft_id === draftId2);
+  assert.strictEqual(allPosts2.length, 2, 'retry-opt must issue 2nd POST /api/v1/sessions');
+  assert.strictEqual(allPosts2[1].json.draft_id, allPosts2[0].json.draft_id, 'retry must send EXACT same draft_id');
+  assert.strictEqual(allPosts2[1].json.client_id, allPosts2[0].json.client_id, 'retry must send EXACT same client_id');
+  assert.strictEqual(allPosts2[1].json.initial_message, 'Idempotent retry prompt');
+  assert.strictEqual(AceLab.state.draft, null, 'active draft cleared after 200 OK replay');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-replay-2', 'cleanly transitioned to replayed session');
+  assert.strictEqual(AceLab.state.currentSession && AceLab.state.currentSession.id, 'sess-replay-2', 'currentSession hydrated for replayed session');
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftId2), false, 'replayed draft removed from newDrafts');
+  assert.strictEqual(AceLab.state.optimisticMessages.some(m => m.clientId === failedClientId && m.status === 'failed'), false, 'failed optimistic entry cleared after replay');
+  assert.strictEqual(
+    fetchCalls.filter(c => c.method === 'DELETE' && c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftId2))).length,
+    0, 'no redundant DELETE after idempotent replay'
+  );
+  });
+
+  await runCase('3-remote-ws-consumed-draft-clears-tab-b-and-loads-session', async () => {
+  // 3. Remote WS drafts_updated delete with created_session_id clears Tab B active draft, composer, attachments, newDrafts, and loads created session.
+  const draftId3 = 'draft-tab-b-3';
+  const createdSess1 = { id: 'sess-created-1', primary_project_id: null, title: 'Created in Tab A', attention_state: 'running', turn_count: 1 };
+  sessionsStore.set(createdSess1.id, createdSess1);
+  AceLab.state.currentSessionId = null;
+  AceLab.state.currentSession = null;
+  AceLab.state.draft = {
+    id: draftId3, primary_project_id: null, linked_project_ids: [], title: 'Tab B Draft',
+    text: 'Unsent Tab B prompt', attachments: [{ sha256: 'a'.repeat(64), label: 'spec.txt' }],
+    mode: 'act', unattended_mode: false, role_id: 'implementer', created_at: 1000, updated_at: 1000, explicitly_saved: true
+  };
+  AceLab.state.newDrafts = [Object.assign({}, AceLab.state.draft)];
+  getEl('chat-in').value = 'Unsent Tab B prompt';
+  AceLab.state.attachments = [{ sha256: 'a'.repeat(64), label: 'spec.txt' }];
+
+  const loadsBefore3 = loadedSessionIds.length;
+  activeWS.emitMessage({
+    type: 'event', seq: 0, kind: 'drafts_updated',
+    payload: { scope: 'prompt', op: 'delete', id: draftId3, created_session_id: 'sess-created-1', source_client_id: 'other-tab' }
+  });
+  assert.strictEqual(AceLab.state.draft, null, 'remote consumed delete must synchronously clear state.draft');
+  assert.strictEqual(getEl('chat-in').value, '', 'remote consumed delete must clear #chat-in');
+  assert.strictEqual(AceLab.state.attachments.length, 0, 'remote consumed delete must clear state.attachments');
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftId3), false, 'remote consumed delete must remove D from state.newDrafts');
+
+  await flush(30);
+  assert(loadedSessionIds.slice(loadsBefore3).includes('sess-created-1'), 'Tab B must trigger load for created_session_id sess-created-1');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-created-1', 'Tab B must navigate to sess-created-1');
+  assert.strictEqual(AceLab.state.currentSession && AceLab.state.currentSession.id, 'sess-created-1', 'Tab B currentSession loaded for sess-created-1');
+  assert.strictEqual(
+    fetchCalls.filter(c => c.method === 'DELETE' && c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftId3))).length,
+    0, 'remote consumed delete must not echo DELETE back to server'
+  );
+  });
+
+  await runCase('4a-inflight-draft-create-guards-merge-and-remote-upsert', async () => {
+  // 4a. While draftCreatePromises[D] is in-flight, mergeServerDrafts & applyRemoteDraftEvent (upsert) do NOT restore cleared prompt text into #chat-in.
+  AceLab.startLazyDraft(null, true);
+  const draftId4 = AceLab.state.draft.id;
+  getEl('chat-in').value = 'In-flight draft text';
+  AceLab.syncActiveComposerToState();
+
+  let resolveCreate4 = null;
+  sessionCreateHandler = () => new Promise(resolve => { resolveCreate4 = resolve; });
+  const sendPromise4 = AceLab.sendComposerMessage('send');
+  assert(Boolean(AceLab.state.draftCreatePromises && AceLab.state.draftCreatePromises[draftId4]), 'draftCreatePromises[D] must be in-flight');
+  assert.strictEqual(getEl('chat-in').value, '', '#chat-in must be cleared synchronously when send starts');
+  assert.strictEqual(AceLab.state.draft && AceLab.state.draft.id, draftId4, 'draft remains mounted while create is in-flight');
+
+  AceLab.mergeServerDrafts([{
+    id: draftId4, primary_project_id: null, linked_project_ids: [], title: 'Stale server draft',
+    text: 'RESURRECTED BY MERGE', attachments: [], mode: 'act', unattended_mode: false,
+    role_id: 'implementer', created_at: 1000, updated_at: Date.now() + 60000, explicitly_saved: true
+  }], {});
+  assert.strictEqual(getEl('chat-in').value, '', 'mergeServerDrafts must NOT restore cleared text into #chat-in while draftCreatePromises[D] is in-flight');
+  assert.strictEqual(AceLab.state.draft.text, '', 'mergeServerDrafts must NOT overwrite cleared state.draft.text while in-flight');
+
+  AceLab.applyRemoteDraftEvent({
+    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
+    draft: {
+      id: draftId4, primary_project_id: null, linked_project_ids: [], title: 'Stale remote upsert',
+      text: 'RESURRECTED BY UPSERT', attachments: [], mode: 'act', unattended_mode: false,
+      role_id: 'implementer', created_at: 1000, updated_at: Date.now() + 120000, explicitly_saved: true
+    }
+  });
+  assert.strictEqual(getEl('chat-in').value, '', 'applyRemoteDraftEvent(upsert) must NOT restore cleared text into #chat-in while draftCreatePromises[D] is in-flight');
+  assert.strictEqual(AceLab.state.draft.text, '', 'applyRemoteDraftEvent(upsert) must NOT overwrite cleared state.draft.text while in-flight');
+
+  const sess4 = { id: 'sess-inflight-4', primary_project_id: null, title: 'In-flight draft text', attention_state: 'idle', turn_count: 1 };
+  sessionsStore.set(sess4.id, sess4);
+  resolveCreate4(mkResp(sess4, 201));
+  await sendPromise4;
+  await flush(30);
+  assert.strictEqual(Boolean(AceLab.state.draftCreatePromises && AceLab.state.draftCreatePromises[draftId4]), false, 'draftCreatePromises[D] cleared after resolve');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-inflight-4', 'transitioned after deferred create resolved');
+  });
+
+  await runCase('4b-late-put-consumed-removes-draft-and-clears-matching-active-draft', async () => {
+  // 4b. Late PUT /api/v1/drafts/prompts/D2 receiving {"consumed":true,"session_id":"sess-consumed-2"} removes D2 locally and clears active state.draft if matching D2.
+  const sessConsumed2 = { id: 'sess-consumed-2', primary_project_id: null, title: 'Consumed session 2', attention_state: 'idle', turn_count: 1 };
+  sessionsStore.set(sessConsumed2.id, sessConsumed2);
+  AceLab.startLazyDraft(null, true);
+  const draftIdD2 = AceLab.state.draft.id;
+  promptPutResponses.set(draftIdD2, { consumed: true, session_id: 'sess-consumed-2' });
+  getEl('chat-in').value = 'Late PUT on consumed draft D2';
+  AceLab.syncActiveComposerToState();
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftIdD2), true, 'D2 present locally before late PUT fires');
+
+  const loadsBefore4b = loadedSessionIds.length;
+  runAllTimers();
+  await flush(30);
+  assert.strictEqual(
+    fetchCalls.filter(c => c.method === 'PUT' && c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftIdD2))).length,
+    1, 'late debounced PUT /api/v1/drafts/prompts/D2 must execute'
+  );
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftIdD2), false, 'consumed PUT response must remove D2 from state.newDrafts');
+  assert.strictEqual(AceLab.state.draft, null, 'consumed PUT response must clear matching active state.draft');
+  assert.strictEqual(getEl('chat-in').value, '', 'consumed PUT response must clear #chat-in for matching active draft');
+  assert(loadedSessionIds.slice(loadsBefore4b).includes('sess-consumed-2'), 'consumed PUT response must trigger load for sess-consumed-2');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-consumed-2', 'consumed PUT response must transition to sess-consumed-2');
+  });
+
+  await runCase('4c-late-put-consumed-preserves-unrelated-active-draft', async () => {
+  // Verify non-matching active draft is preserved when a different background draft D3 gets consumed on PUT.
+  AceLab.startLazyDraft(null, true);
+  const draftIdD3 = AceLab.state.draft.id;
+  promptPutResponses.set(draftIdD3, { consumed: true, session_id: 'sess-consumed-3' });
+  getEl('chat-in').value = 'Background draft D3';
+  AceLab.syncActiveComposerToState();
+  AceLab.startLazyDraft(null, true);
+  const draftIdKeep = AceLab.state.draft.id;
+  getEl('chat-in').value = 'Active unrelated draft';
+  runAllTimers();
+  await flush(20);
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftIdD3), false, 'consumed background draft D3 removed from state.newDrafts');
+  assert.strictEqual(AceLab.state.draft && AceLab.state.draft.id, draftIdKeep, 'unrelated active state.draft must NOT be cleared when D3 is consumed');
+  assert.strictEqual(getEl('chat-in').value, 'Active unrelated draft', 'unrelated active #chat-in text must NOT be cleared when D3 is consumed');
+  });
+
+  if (failures.length > 0) {
+    for (const f of failures) {
+      console.error('CASE FAILED [' + f.name + ']:', f.err && f.err.stack ? f.err.stack : f.err);
+    }
+    process.exit(1);
+  }
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "dup_session_draft_idempotency_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA duplicate-session draft idempotency test failed: %v\n%s", cerr, string(out))
+	}
+}

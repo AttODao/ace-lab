@@ -2069,7 +2069,7 @@
     AceLab.loadBootstrap(true).catch(() => {});
   }
 
-  async function sendComposerMessage(delivery, explicitText, explicitAttachments) {
+  async function sendComposerMessage(delivery, explicitText, explicitAttachments, explicitClientId) {
     const inp = el('chat-in');
     const text = explicitText !== undefined ? String(explicitText).trim() : (inp ? inp.value.trim() : '');
     if (!text) return;
@@ -2120,7 +2120,7 @@
       !(m.status === 'failed' && m.sessionId === curSidKey && (!sendingDraftId || !m.draftId || m.draftId === sendingDraftId) && m.text === text)
     );
 
-    const clientId = nextClientID();
+    const clientId = (explicitClientId && String(explicitClientId).trim()) || nextClientID();
     const optEntry = {
       clientId,
       sessionId: curSidKey,
@@ -2167,13 +2167,18 @@
           role_id: sendingDraft.role_id || 'implementer',
           effort: sendingDraft.effort || '',
           initial_message: text,
-          client_id: clientId
+          client_id: clientId,
+          draft_id: sendingDraftId,
+          source_client_id: String(state.clientTabId || '')
         };
         if (sendingDraft.model_id) basePayload.model_id = sendingDraft.model_id;
         if (sendingDraft.engine_id) basePayload.engine_id = sendingDraft.engine_id;
         if (sendingDraft.behavior_profile_id) basePayload.behavior_profile_id = sendingDraft.behavior_profile_id;
         if (attHashes.length > 0) basePayload.attachment_hashes = attHashes;
 
+        if (typeof AceLab.cancelPendingPromptDraftSync === 'function') {
+          AceLab.cancelPendingPromptDraftSync(sendingDraftId);
+        }
         const createPromise = apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
         if (!state.draftCreatePromises || typeof state.draftCreatePromises !== 'object') {
           state.draftCreatePromises = {};
@@ -2194,7 +2199,7 @@
           }
         }
 
-        AceLab.deleteNewDraft(sendingDraftId);
+        AceLab.deleteNewDraft(sendingDraftId, { skipRemote: true, consumed: true });
         optEntry.sessionId = created.id;
         optEntry.status = 'sent';
 
@@ -2472,7 +2477,7 @@
         inp.value = '';
         resizeTextarea();
       }
-      sendComposerMessage(item.delivery || 'send', item.text, item.attachments);
+      sendComposerMessage(item.delivery || 'send', item.text, item.attachments, item.clientId);
     },
     'dismiss-opt': (target) => {
       const cid = target.dataset.clientId;

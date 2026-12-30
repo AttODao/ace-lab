@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 10
+const CurrentSchemaVersion = 11
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -585,4 +585,20 @@ CREATE TABLE IF NOT EXISTS session_draft_inputs (
     attachments_json TEXT NOT NULL DEFAULT '[]',
     updated_at       INTEGER NOT NULL
 );
+`
+
+// schemaV11SessionCreateIdempotencySQL creates the v11 session-creation idempotency ledger.
+// It maps client-supplied idempotency keys (including synthetic "session:<id>" and "draft:<id>"
+// keys) onto the session that was created for them, so retries resolve to the same session and
+// already-consumed prompt drafts cannot be resurrected. Rows die with their session via cascade.
+const schemaV11SessionCreateIdempotencySQL = `
+CREATE TABLE IF NOT EXISTS session_create_idempotency (
+    idempotency_key TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    draft_id        TEXT NOT NULL DEFAULT '',
+    request_hash    TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_create_idempotency_session ON session_create_idempotency(session_id);
+CREATE INDEX IF NOT EXISTS idx_session_create_idempotency_hash_created ON session_create_idempotency(request_hash, created_at DESC);
 `
