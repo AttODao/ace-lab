@@ -1,6 +1,7 @@
 # `ace-lab` Adversarial Go Test Architecture (`test-plan.md`)
 
-- **Revision**: v3 (Synchronized with `spec.md` & `design.md` v4 — SQLite `v1..v7` learning loop, 22-tool MCP `ace_macro`, ACP reasoning quality upgrades, and v8+ borderless EN/JA SPA)
+- **Revision**: v3 (Synchronized with `spec.md` & `design.md` v6 — SQLite `v1..v11` migrations including the v7 learning loop, 30-tool MCP server with `ace_macro`, ACP reasoning quality upgrades, and v8+ borderless EN/JA SPA)
+- **Tier-1 Contracts (single sources of truth)**: [docs/contracts/architecture-layers.md](contracts/architecture-layers.md), [docs/contracts/schema-ledger.md](contracts/schema-ledger.md), [docs/contracts/api-and-mcp.md](contracts/api-and-mcp.md), [docs/contracts/ui-tokens-and-views.md](contracts/ui-tokens-and-views.md)
 - **Role**: Binding **Verification, Security & Anti-Slop Contract** across Waves 1–7 (`1, 2, 3, 4, 5A, 5B, 6, 7`) plus the v7 learning loop / ACP reasoning quality matrix (§2.9) and for every post-wave clean-context adversarial audit. Any wave that violates Section 1 or omits/weakens any test or assertion in Section 2 is **automatically rejected**.
 
 ---
@@ -476,7 +477,7 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
 
 ---
 
-### 2.6 Wave 5B: `internal/web` (Embedded Everforest v7 SPA & `serve --fixture`)
+### 2.6 Wave 5B: `internal/web` (Embedded v8+ Borderless SPA & `serve --fixture`)
 
 - **`TestServeFixtureReflectsConfigProjectRemoval`**:
   - Boots `serve --fixture` with 3 projects in `config.toml` $\rightarrow$ `/api/v1/bootstrap` returns 3 projects + `[GN] General`, seeded `[GN]` session, `handoff` session, 2-zone Flow DAG, and real generated PNG blobs; removes 1 project from `config.toml` and restarts fixture server $\rightarrow$ removed project is completely absent from `/api/v1/bootstrap` and all served HTML/CSS/JS.
@@ -552,7 +553,7 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
 
 ---
 
-### 2.9 Learning Loop (SQLite v7), 22-Tool MCP Macros & ACP Reasoning Quality Adversarial Matrix
+### 2.9 Learning Loop (SQLite v7), 30-Tool MCP Macros & ACP Reasoning Quality Adversarial Matrix
 
 Every learning-loop, macro-security, and ACP reasoning-quality contract is verified by dedicated tri-modal tests (`-race -count=1 -shuffle=on`, real `modernc.org/sqlite` files, real git repos, real `cmd/ace-fake-acp` subprocesses, zero `time.Sleep`):
 

@@ -1,0 +1,218 @@
+# Tier-1 Contract — REST API Surface and MCP Tool Registry
+
+Status: normative single source of truth (SSOT). Machine-verified against
+`internal/server/` route registrations and `internal/mcp/` tool specs.
+
+## Part A — REST API Surface
+
+All domain routes are registered on the primary `http.ServeMux` with Go 1.22 method+pattern
+syntax (`"<METHOD> /api/v1/..."`). Exactly **102** `/api/v1/...` routes exist. Unknown `/api/`
+paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
+
+| Method | Path | Handler / Area |
+| --- | --- | --- |
+| POST | `/api/v1/auth/logout` | `handleAuthLogout` (Auth) |
+| GET | `/api/v1/auth/passkeys` | `handleListPasskeys` (Auth / passkeys) |
+| POST | `/api/v1/auth/passkeys/login/finish` | `handlePasskeyLoginFinish` (Auth / passkeys) |
+| POST | `/api/v1/auth/passkeys/login/options` | `handlePasskeyLoginOptions` (Auth / passkeys) |
+| POST | `/api/v1/auth/passkeys/register/finish` | `handlePasskeyRegisterFinish` (Auth / passkeys) |
+| POST | `/api/v1/auth/passkeys/register/options` | `handlePasskeyRegisterOptions` (Auth / passkeys) |
+| DELETE | `/api/v1/auth/passkeys/{id}` | `handleDeletePasskey` (Auth / passkeys) |
+| PATCH | `/api/v1/auth/passkeys/{id}` | `handleRenamePasskey` (Auth / passkeys) |
+| POST | `/api/v1/auth/session` | `handleAuthSession` (Auth) |
+| GET | `/api/v1/auth/status` | `handleAuthStatus` (Auth) |
+| POST | `/api/v1/blobs` | `handleUploadBlob` (Blobs / CAS) |
+| GET | `/api/v1/blobs/{sha256}` | `handleGetBlob` (Blobs / CAS) |
+| GET | `/api/v1/bootstrap` | `handleBootstrap` (Bootstrap) |
+| GET | `/api/v1/drafts` | `handleGetDrafts` (Drafts) |
+| DELETE | `/api/v1/drafts/prompts/{id}` | `handleDeletePromptDraft` (Drafts) |
+| PUT | `/api/v1/drafts/prompts/{id}` | `handlePutPromptDraft` (Drafts) |
+| DELETE | `/api/v1/drafts/sessions/{id}` | `handleDeleteSessionDraftInput` (Drafts) |
+| PUT | `/api/v1/drafts/sessions/{id}` | `handlePutSessionDraftInput` (Drafts) |
+| POST | `/api/v1/facts/{sha}/undo` | `handleUndoFact` (Knowledge / reversible facts) |
+| GET | `/api/v1/flows` | `handleListFlows` (Flow DAG) |
+| POST | `/api/v1/flows` | `handleCreateFlow` (Flow DAG) |
+| DELETE | `/api/v1/flows/{run_id}` | `handleDeleteFlow` (Flow DAG) |
+| GET | `/api/v1/flows/{run_id}` | `handleGetFlow` (Flow DAG) |
+| POST | `/api/v1/flows/{run_id}/cancel` | `handleCancelFlow` (Flow DAG) |
+| POST | `/api/v1/flows/{run_id}/nodes` | `handleAddFlowNodes` (Flow DAG) |
+| GET | `/api/v1/flows/{run_id}/nodes/{node_id}` | `handleGetFlowNodeDetail` (Flow DAG) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/ack` | `handleAckFlowNode` (Flow DAG) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/steer` | `handleSteerFlowNode` (Flow DAG) |
+| POST | `/api/v1/incidents/ingest` | `handleIngestIncident` (Incidents) |
+| POST | `/api/v1/incidents/{job_id}/resolve` | `handleResolveIncident` (Incidents) |
+| GET | `/api/v1/knowledge` | `handleGetKnowledge` (Knowledge) |
+| POST | `/api/v1/knowledge/facts` | `handlePostKnowledgeFact` (Knowledge) |
+| DELETE | `/api/v1/knowledge/global-facts/{id}` | `handleDeleteGlobalFact` (Knowledge) |
+| PUT | `/api/v1/knowledge/owner-profile` | `handlePutOwnerProfile` (Knowledge) |
+| DELETE | `/api/v1/knowledge/rules/{name}` | `handleDeleteKnowledgeRule` (Knowledge) |
+| PUT | `/api/v1/knowledge/rules/{name}` | `handlePutKnowledgeRule` (Knowledge) |
+| GET | `/api/v1/ops` | `handleGetOps` (Ops) |
+| POST | `/api/v1/ops/consolidate` | `handleOpsConsolidate` (Ops / consolidation) |
+| GET | `/api/v1/ops/consolidate/status` | `handleOpsConsolidateStatus` (Ops / consolidation) |
+| POST | `/api/v1/ops/gc` | `handleOpsGC` (Ops / GC) |
+| GET | `/api/v1/ops/knowledge-items` | `handleListKnowledgeItems` (Ops / knowledge items) |
+| POST | `/api/v1/ops/knowledge-items/{id}/archive` | `handleArchiveKnowledgeItem` (Ops / knowledge items) |
+| POST | `/api/v1/ops/knowledge-items/{id}/pin` | `handlePinKnowledgeItem` (Ops / knowledge items) |
+| POST | `/api/v1/ops/knowledge-items/{id}/restore` | `handleRestoreKnowledgeItem` (Ops / knowledge items) |
+| GET | `/api/v1/ops/macros` | `handleListMacros` (Ops / macros) |
+| POST | `/api/v1/ops/macros/{id}/archive` | `handleArchiveMacro` (Ops / macros) |
+| POST | `/api/v1/ops/macros/{id}/pin` | `handlePinMacro` (Ops / macros) |
+| POST | `/api/v1/ops/macros/{id}/restore` | `handleRestoreMacro` (Ops / macros) |
+| POST | `/api/v1/ops/reflect` | `handleOpsReflect` (Ops / reflection) |
+| GET | `/api/v1/profiles` | `handleListProfiles` (Profiles) |
+| PATCH | `/api/v1/profiles/{id}` | `handlePatchProfile` (Profiles) |
+| DELETE | `/api/v1/profiles/{id}/override` | `handleDeleteProfileOverride` (Profiles) |
+| GET | `/api/v1/projects` | `handleListProjects` (Projects) |
+| POST | `/api/v1/projects` | `handleCreateProject` (Projects) |
+| DELETE | `/api/v1/projects/{id}` | `handleDeleteProject` (Projects) |
+| PATCH | `/api/v1/projects/{id}` | `handlePatchProject` (Projects) |
+| GET | `/api/v1/projects/{id}/config` | `handleGetProjectConfig` (Projects / config) |
+| PUT | `/api/v1/projects/{id}/config` | `handlePutProjectConfig` (Projects / config) |
+| PATCH | `/api/v1/proposals/{id}` | `handlePatchProposal` (Knowledge proposals) |
+| POST | `/api/v1/proposals/{id}/approve` | `handleApproveProposal` (Knowledge proposals) |
+| POST | `/api/v1/proposals/{id}/reject` | `handleRejectProposal` (Knowledge proposals) |
+| GET | `/api/v1/sessions` | `handleListSessions` (Sessions) |
+| POST | `/api/v1/sessions` | `handleCreateSession` (Sessions) |
+| DELETE | `/api/v1/sessions/{id}` | `handleDeleteSession` (Sessions) |
+| GET | `/api/v1/sessions/{id}` | `handleGetSession` (Sessions) |
+| PATCH | `/api/v1/sessions/{id}` | `handlePatchSession` (Sessions) |
+| GET | `/api/v1/sessions/{id}/evidence` | `handleGetEvidence` (Sessions / evidence) |
+| GET | `/api/v1/sessions/{id}/file` | `handleGetSessionFile` (Sessions / workspace files) |
+| GET | `/api/v1/sessions/{id}/file/raw` | `handleGetSessionFileRaw` (Sessions / workspace files) |
+| GET | `/api/v1/sessions/{id}/files` | `handleListSessionFiles` (Sessions / workspace files) |
+| POST | `/api/v1/sessions/{id}/handoff` | `handleHandoffSession` (Sessions / handoff) |
+| POST | `/api/v1/sessions/{id}/handoff-reply` | `handleHandoffReply` (Sessions / handoff) |
+| POST | `/api/v1/sessions/{id}/messages` | `handlePostMessage` (Sessions / turns) |
+| PATCH | `/api/v1/sessions/{id}/model` | `handlePatchSessionModel` (Sessions / model) |
+| PATCH | `/api/v1/sessions/{id}/project` | `handlePatchSessionProject` (Sessions / project binding) |
+| DELETE | `/api/v1/sessions/{id}/queue/{queue_id}` | `handleDeletePromptQueueItem` (Sessions / prompt queue) |
+| POST | `/api/v1/sessions/{id}/review` | `handleSessionReview` (Sessions / review) |
+| POST | `/api/v1/sessions/{id}/rewind` | `handleRewindSession` (Sessions / rewind) |
+| DELETE | `/api/v1/sessions/{id}/side-session` | `handleDeleteSideSession` (Sessions / side session) |
+| GET | `/api/v1/sessions/{id}/side-session` | `handleGetSideSession` (Sessions / side session) |
+| POST | `/api/v1/sessions/{id}/side-session` | `handleCreateOrGetSideSession` (Sessions / side session) |
+| POST | `/api/v1/sessions/{id}/stop` | `handleStopSession` (Sessions) |
+| POST | `/api/v1/sessions/{id}/unlock` | `handleUnlockSession` (Sessions) |
+| DELETE | `/api/v1/settings` | `handleDeleteSettings` (Settings) |
+| GET | `/api/v1/settings` | `handleGetSettings` (Settings) |
+| PATCH | `/api/v1/settings` | `handlePatchSettings` (Settings) |
+| DELETE | `/api/v1/settings/credentials/{engineID}` | `handleDeleteEngineCredential` (Settings / credentials) |
+| PUT | `/api/v1/settings/credentials/{engineID}` | `handlePutEngineCredential` (Settings / credentials) |
+| POST | `/api/v1/settings/credentials/{engineID}/test` | `handleTestEngineCredential` (Settings / credentials) |
+| POST | `/api/v1/skills/trial` | `handleMountTrialSkill` (Skills) |
+| GET | `/api/v1/stream` | `handleStreamWS` (WebSocket stream) |
+| GET | `/api/v1/swarms` | `handleListSwarms` (Swarm) |
+| POST | `/api/v1/swarms` | `handleStartSwarm` (Swarm) |
+| DELETE | `/api/v1/swarms/{id}` | `handleDeleteSwarm` (Swarm) |
+| GET | `/api/v1/swarms/{id}` | `handleGetSwarm` (Swarm) |
+| POST | `/api/v1/swarms/{id}/control` | `handleControlSwarm` (Swarm) |
+| GET | `/api/v1/tasks` | `handleListTasks` (Scheduled tasks) |
+| PATCH | `/api/v1/tasks/{id}` | `handlePatchTask` (Scheduled tasks) |
+| DELETE | `/api/v1/tasks/{id}/override` | `handleDeleteTaskOverride` (Scheduled tasks) |
+| POST | `/api/v1/tasks/{id}/run` | `handleRunTask` (Scheduled tasks) |
+| POST | `/api/v1/webhooks/{provider}` | `handleWebhook` (Webhooks) |
+| POST | `/api/v1/workers/stop-all` | `handleStopAllWorkers` (Workers) |
+
+### Non-`/api/v1` Surface
+
+| Mux | Pattern | Behavior |
+| --- | --- | --- |
+| primary | `/api/` | Uniform JSON 404 (`not_found`, "API endpoint not found"). |
+| primary | `/` | `handleStatic` — embedded SPA static assets with SPA fallback. |
+| compat | `GET /api/status` | `handleCompatStatus` legacy status probe. |
+| compat | `/` | JSON 404 (`not_found`, "endpoint not found"). |
+| IPC | `POST /internal/ipc/mcp` | MCP JSON-RPC over IPC for spawned engine processes. |
+| IPC | `POST <pre-tool-use path>` | Policy Broker pre-tool-use hook. |
+| IPC | `POST <steer-drained path>` | Steer-drain notification hook. |
+| IPC | `POST <stop-check path>` | `handleIPCStopCheck` cooperative stop check. |
+| IPC | `/` | JSON 404 (`not_found`, "IPC endpoint not found"). |
+
+## Part B — MCP Tool Registry
+
+Exactly **30** MCP tools are registered. Names are listed in strict lexicographical order.
+
+Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` = filtered out;
+`cond` = conditionally available (see the notes below the table).
+
+| Tool Name | minimal | standard | side_session | flow_worker | swarm_worker | ephemeral | critic |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `ace_edit` | yes | yes | no | yes | no | yes | no |
+| `ace_exec` | yes | yes | no | yes | no | yes | no |
+| `ace_fact_append` | no | yes | no | yes | no | no | no |
+| `ace_flow_add_nodes` | no | yes | no | yes | no | yes | no |
+| `ace_flow_cancel` | no | yes | no | yes | no | yes | no |
+| `ace_flow_create` | no | yes | no | yes | no | yes | no |
+| `ace_flow_get` | no | yes | yes | yes | no | yes | no |
+| `ace_flow_list` | no | yes | yes | yes | no | yes | no |
+| `ace_flow_node_action` | no | yes | no | yes | no | yes | no |
+| `ace_flow_wait` | no | yes | no | yes | no | yes | no |
+| `ace_macro` | no | yes | no | yes | yes | yes | no |
+| `ace_parent_context` | no | no | yes | no | no | no | no |
+| `ace_project_config_get` | no | yes | no | yes | no | yes | no |
+| `ace_project_config_set` | no | yes | no | yes | no | yes | no |
+| `ace_project_delete` | no | yes | no | yes | no | yes | no |
+| `ace_project_list` | no | yes | no | yes | no | yes | no |
+| `ace_project_upsert` | no | yes | no | yes | no | yes | no |
+| `ace_read` | yes | yes | yes | yes | yes | yes | no |
+| `ace_request_handoff` | yes | yes | no | yes | no | no | no |
+| `ace_session_projects_set` | no | yes | no | yes | no | yes | no |
+| `ace_settings_get` | no | yes | no | yes | no | yes | no |
+| `ace_settings_update` | no | yes | no | yes | no | yes | no |
+| `ace_shell` | yes | yes | yes | yes | yes | yes | no |
+| `ace_swarm_board` | no | no | no | no | cond | no | no |
+| `ace_swarm_control` | no | yes | no | no | no | no | no |
+| `ace_swarm_get` | no | yes | yes | no | no | no | no |
+| `ace_swarm_list` | no | yes | yes | no | no | no | no |
+| `ace_swarm_post` | no | no | no | no | yes | no | no |
+| `ace_swarm_start` | no | yes | no | no | no | no | no |
+| `ace_swarm_wait` | no | yes | no | no | no | no | no |
+
+### Column Semantics
+
+- **minimal** — interactive session with `ToolPreset.Preset = "minimal"`, writable edit strategy.
+  Only the five core tools plus `ace_request_handoff` are listed; every `isStandardPreset`-gated
+  tool is absent.
+- **standard** — interactive session with `ToolPreset.Preset = "standard"`, writable edit
+  strategy. `ace_swarm_post` / `ace_swarm_board` stay absent because they are swarm-member-only,
+  and `ace_parent_context` stays absent because it is side-session-only.
+- **side_session** — `effectiveProfileForContext` forces preset `standard` and forces
+  `EditStrategy.Mode = read_only` with `BlockShellFileMutation = true`. The allowlist is exactly
+  `ace_read`, `ace_shell`, `ace_parent_context`, `ace_flow_list`, `ace_flow_get`,
+  `ace_swarm_list`, `ace_swarm_get`.
+- **flow_worker** — the node profile preset is inherited (normally `standard`). The visibility
+  guard removes `ace_swarm_start`, `ace_swarm_wait`, `ace_swarm_get`, `ace_swarm_list`, and
+  `ace_swarm_control`; all other standard tools remain.
+- **swarm_worker** — `effectiveProfileForContext` forces preset `standard`, and the allowlist is
+  exactly `ace_read`, `ace_shell`, `ace_macro`, `ace_swarm_post`, plus `ace_swarm_board` only
+  when `SwarmIsolationMode == "shared_board"` or `SwarmBoardReadable` is true (hence `cond`).
+  `blind` isolation hides the board entirely.
+- **ephemeral** — a session with `EphemeralNoSessionRow = true` (for example a clean-room
+  verification session). It loses the five `ace_swarm_*` control tools plus `ace_fact_append`
+  and `ace_request_handoff`, which require a real session row.
+- **critic** — `DisableAllTools = true` (adjudicator/reviewer configuration): no MCP server is
+  exposed to the engine at all, so the tool list is empty.
+
+### Additional Visibility Rules
+
+1. `ace_edit` is dropped whenever `EditStrategy.Mode == read_only` or the configured strategy
+   cannot be resolved.
+2. `ace_fact_append` and `ace_request_handoff` are dropped in read-only sessions in addition to
+   the ephemeral rule above.
+3. `ListTools(profile)` (no context) always excludes `ace_swarm_post`, `ace_swarm_board`, and
+   `ace_parent_context`.
+4. `ace_swarm_board` and `ace_swarm_post` are exempt from the per-turn `MaxToolSteps` budget.
+5. Per-turn `ace_swarm_post` calls are capped at 32.
+6. Registration is idempotent: `ace_parent_context` and `ace_macro` are only registered when a
+   provider/controller is attached and are skipped if already present.
+
+### Names That Must Never Appear as Registered Tools
+
+The following names are legacy, renamed, or never existed. Their presence in the registry — or
+in this table — is a contract violation:
+
+- `ace_flow_show`, `ace_swarm_show` — superseded by `ace_flow_get` / `ace_swarm_get`.
+- `ace_flow_ack` — superseded by `ace_flow_node_action`.
+- `ace_admin_*` — no administrative MCP tools exist; workspace administration uses
+  `ace_settings_*` and `ace_project_*`.
+- `ace_swarm_stop`, `ace_flow_stop`, `ace_session_*` other than `ace_session_projects_set`.
