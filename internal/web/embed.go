@@ -16,6 +16,7 @@ var ScriptLoadOrder = []string{
 	"js/markdown.js",
 	"js/menus.js",
 	"js/file_viewer.js",
+	"js/side_session.js",
 	"js/stream_sync.js",
 	"js/sidebar_sessions.js",
 	"js/view_chat.js",

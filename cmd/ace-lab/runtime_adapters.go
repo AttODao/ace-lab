@@ -2781,16 +2781,23 @@ func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunVie
 	for i, e := range rv.Edges {
 		edges[i] = mcp.FlowEdgeSpec{From: e.From, To: e.To}
 	}
+	var originSessionID *string
+	if rv.OriginSessionID != nil {
+		if trimmed := strings.TrimSpace(*rv.OriginSessionID); trimmed != "" {
+			originSessionID = &trimmed
+		}
+	}
 	return mcp.FlowRunInfo{
-		ID:          rv.ID,
-		Title:       rv.Title,
-		CurrentWave: rv.CurrentWave,
-		TotalWaves:  rv.TotalWaves,
-		Status:      rv.Status,
-		CreatedAt:   rv.CreatedAt,
-		FinishedAt:  rv.FinishedAt,
-		Nodes:       nodes,
-		Edges:       edges,
+		ID:              rv.ID,
+		OriginSessionID: originSessionID,
+		Title:           rv.Title,
+		CurrentWave:     rv.CurrentWave,
+		TotalWaves:      rv.TotalWaves,
+		Status:          rv.Status,
+		CreatedAt:       rv.CreatedAt,
+		FinishedAt:      rv.FinishedAt,
+		Nodes:           nodes,
+		Edges:           edges,
 	}
 }
 

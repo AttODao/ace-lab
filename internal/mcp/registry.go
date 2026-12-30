@@ -128,6 +128,8 @@ type ToolVisibilityContext struct {
 	Profile               config.ModelBehaviorProfile
 	IsFlowWorker          bool
 	IsSwarmWorker         bool
+	IsSideSession         bool
+	ParentSessionID       string
 	SwarmIsolationMode    string // "" | "blind" | "shared_board"
 	SwarmBoardReadable    bool
 	Interactive           bool
@@ -136,6 +138,10 @@ type ToolVisibilityContext struct {
 
 func isSwarmMemberOnlyTool(name string) bool {
 	return name == "ace_swarm_post" || name == "ace_swarm_board"
+}
+
+func isSideSessionOnlyTool(name string) bool {
+	return name == "ace_parent_context"
 }
 
 func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, string) {
@@ -151,6 +157,17 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 		default:
 			return false, fmt.Sprintf("tool %q is disabled for swarm worker", name)
 		}
+	}
+	if vctx.IsSideSession {
+		switch name {
+		case "ace_read", "ace_shell", "ace_parent_context", "ace_flow_list", "ace_flow_get", "ace_swarm_list", "ace_swarm_get":
+			return true, ""
+		default:
+			return false, fmt.Sprintf("tool %q is disabled for read-only side session", name)
+		}
+	}
+	if isSideSessionOnlyTool(name) {
+		return false, fmt.Sprintf("tool %q is only available to side sessions", name)
 	}
 	if isSwarmMemberOnlyTool(name) {
 		return false, fmt.Sprintf("tool %q is only available to swarm members", name)
@@ -182,6 +199,11 @@ func effectiveProfileForContext(vctx ToolVisibilityContext) config.ModelBehavior
 	prof := rsProfileCopy(vctx.Profile)
 	if vctx.IsSwarmWorker {
 		prof.ToolPreset.Preset = "standard"
+	}
+	if vctx.IsSideSession {
+		prof.ToolPreset.Preset = "standard"
+		prof.EditStrategy.Mode = edit.ModeReadOnly
+		prof.EditStrategy.BlockShellFileMutation = true
 	}
 	return prof
 }
@@ -241,7 +263,7 @@ func (r *ToolRegistry) ListTools(profile config.ModelBehaviorProfile) []ToolDefi
 		if def.Name == "" {
 			def.Name = spec.Name
 		}
-		if isSwarmMemberOnlyTool(def.Name) {
+		if isSwarmMemberOnlyTool(def.Name) || isSideSessionOnlyTool(def.Name) {
 			continue
 		}
 		tools = append(tools, def)

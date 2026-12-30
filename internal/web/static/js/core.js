@@ -33,7 +33,7 @@
   const VALID_FEATURE_SLOTS = new Set([
     'chat', 'flow_agent', 'architect',
     'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
-    'handoff', 'adjudicator', 'reflect'
+    'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'
   ]);
   const MAX_FEATURE_FALLBACKS = 2;
   const MAX_USER_WARM_WORKERS = 16;
@@ -51,6 +51,8 @@
   const MAX_USER_CACHE_RETENTION_HOURS = 2160;
   const MIN_USER_PRUNE_IDLE_EPOCHS = 10;
   const MAX_USER_PRUNE_IDLE_EPOCHS = 1000;
+  const DEFAULT_AUTO_TITLE_INTERVAL = 2;
+  const MAX_USER_AUTO_TITLE_INTERVAL = 50;
 
   function normalizeConcurrencyInt(val, maxVal) {
     if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
@@ -62,6 +64,12 @@
     if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
     if (val === 0) return 0;
     if (val < MIN_USER_PRUNE_IDLE_EPOCHS || val > MAX_USER_PRUNE_IDLE_EPOCHS) return 0;
+    return val;
+  }
+
+  function normalizeAutoTitleInterval(val) {
+    if (typeof val !== 'number' || !Number.isInteger(val)) return DEFAULT_AUTO_TITLE_INTERVAL;
+    if (val < 0 || val > MAX_USER_AUTO_TITLE_INTERVAL) return DEFAULT_AUTO_TITLE_INTERVAL;
     return val;
   }
 
@@ -98,6 +106,7 @@
     auto_macro_synthesis: true,
     prune_idle_epochs: 0,
     review_swarm_enabled: true,
+    auto_title_interval: DEFAULT_AUTO_TITLE_INTERVAL,
     feature_models: {},
     plugin_enabled: {}
   };
@@ -167,6 +176,9 @@
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
         ? src.review_swarm_enabled
         : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      auto_title_interval: typeof src.auto_title_interval === 'number' && Number.isInteger(src.auto_title_interval)
+        ? src.auto_title_interval
+        : DEFAULT_USER_SETTINGS.auto_title_interval,
       feature_models: {},
       plugin_enabled: {}
     };
@@ -258,6 +270,7 @@
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
         ? src.review_swarm_enabled
         : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      auto_title_interval: normalizeAutoTitleInterval(src.auto_title_interval),
       feature_models: {},
       plugin_enabled: {}
     };
@@ -360,6 +373,19 @@
       'chat.trace_show': 'Expand',
       'chat.new_draft': 'New draft',
       'chat.select_session': 'Select or create a session',
+      'chat.side_session': 'Side',
+      'chat.side_session_aria': 'Side session',
+      'chat.side_session_title': 'SIDE SESSION',
+      'chat.side_session_readonly': 'READ-ONLY',
+      'chat.side_session_empty': 'Ask about this session, its projects, flows, or swarms. Read-only — cannot edit files or run work.',
+      'chat.side_session_no_session': 'Select or start a session to open its read-only side session.',
+      'chat.side_session_placeholder': 'Ask about this session…',
+      'chat.side_session_reset': 'Reset',
+      'chat.side_session_quote_main': 'Copy to main composer',
+      'chat.side_session_quoted_toast': 'Copied to main composer',
+      'chat.side_session_close': 'Close side session',
+      'session.copy_id': 'Copy session ID',
+      'session.copied_id': 'Copied session ID',
       'composer.aria': 'Message input',
       'composer.attach': 'Attach file',
       'flow.new_flow': 'New Flow',
@@ -514,6 +540,19 @@
       'settings.slot.adjudicator.desc': 'Critic model used to adjudicate pending autonomous knowledge proposals.',
       'settings.slot.reflect.title': 'History Reflection',
       'settings.slot.reflect.desc': 'Critic model used to mine improvement proposals from past sessions.',
+      'settings.slot.side_session.title': 'Side Session',
+      'settings.slot.side_session.label': 'Side Session',
+      'settings.slot.side_session.desc': 'Read-only companion chat attached to a session to inspect its work, projects, flows, and swarms.',
+      'settings.slot.auto_title.title': 'Auto Session Title',
+      'settings.slot.auto_title.label': 'Auto Session Title',
+      'settings.slot.auto_title.desc': 'Lightweight model used to automatically generate and refresh session titles.',
+      'settings.behavior.auto_title_interval.label': 'Auto-title update interval',
+      'settings.behavior.auto_title_interval.desc': 'Update session title on the 1st chat send and every N sends thereafter (0 disables auto-titling).',
+      'settings.behavior.auto_title_interval.unit': 'sends',
+      'settings.behavior.auto_title_interval.off': 'Off',
+      'settings.behavior.auto_title_interval.summary': '1st + every {val} sends',
+      'settings.behavior.auto_title_interval.default_hint': 'Default: {val}',
+      'settings.behavior.auto_title_interval.invalid': 'Enter a whole number between 0 and 50 sends (0 disables auto-titling).',
       'settings.slot.primary_label': 'Primary',
       'settings.slot.fallback_1_label': 'Fallback 1',
       'settings.slot.fallback_2_label': 'Fallback 2',
@@ -1338,6 +1377,19 @@
       'chat.trace_show': '展開',
       'chat.new_draft': '新しい下書き',
       'chat.select_session': 'セッションを選択または作成',
+      'chat.side_session': 'サイド',
+      'chat.side_session_aria': 'サイドセッション',
+      'chat.side_session_title': 'サイドセッション',
+      'chat.side_session_readonly': '参照専用',
+      'chat.side_session_empty': 'このセッションやプロジェクト・Flow・Swarmの内容について質問できます。参照専用のため編集や作業は行いません。',
+      'chat.side_session_no_session': 'セッションを選択または開始すると参照専用のサイドセッションを開けます。',
+      'chat.side_session_placeholder': 'このセッションについて質問…',
+      'chat.side_session_reset': 'リセット',
+      'chat.side_session_quote_main': 'メイン入力欄へ転記',
+      'chat.side_session_quoted_toast': 'メイン入力欄に転記しました',
+      'chat.side_session_close': 'サイドセッションを閉じる',
+      'session.copy_id': 'セッションIDをコピー',
+      'session.copied_id': 'セッションIDをコピーしました',
       'composer.aria': 'メッセージ入力',
       'composer.attach': 'ファイルを添付',
       'flow.new_flow': '新規フロー',
@@ -1492,6 +1544,19 @@
       'settings.slot.adjudicator.desc': '自律学習で未審査のナレッジ提案を判定する批評モデル。',
       'settings.slot.reflect.title': '履歴リフレクション',
       'settings.slot.reflect.desc': '過去セッションから改善提案を抽出する批評モデル。',
+      'settings.slot.side_session.title': 'サイドセッション',
+      'settings.slot.side_session.label': 'サイドセッション',
+      'settings.slot.side_session.desc': 'セッションに紐づく参照専用のサイドセッションで使用するモデル。',
+      'settings.slot.auto_title.title': '自動タイトル生成',
+      'settings.slot.auto_title.label': '自動タイトル生成',
+      'settings.slot.auto_title.desc': 'セッションタイトルを自動生成・更新する軽量モデル。',
+      'settings.behavior.auto_title_interval.label': '自動タイトル更新間隔',
+      'settings.behavior.auto_title_interval.desc': '初回と以降N回ごとのチャット送信時にタイトルを自動更新します（0で無効）。',
+      'settings.behavior.auto_title_interval.unit': '回',
+      'settings.behavior.auto_title_interval.off': 'オフ',
+      'settings.behavior.auto_title_interval.summary': '初回 + {val}回ごと',
+      'settings.behavior.auto_title_interval.default_hint': '既定: {val}',
+      'settings.behavior.auto_title_interval.invalid': '0〜50 の整数を入力してください（0で無効）。',
       'settings.slot.primary_label': 'プライマリ',
       'settings.slot.fallback_1_label': 'フォールバック 1',
       'settings.slot.fallback_2_label': 'フォールバック 2',
@@ -2450,6 +2515,16 @@
     fileError: '',
     fileLoading: false,
     fileLoadSeq: 0,
+    sideSessionOpen: false,
+    sideSessionParentId: null,
+    sideSessionId: null,
+    sideSession: null,
+    sideSessionEvents: [],
+    sideSessionLoading: false,
+    sideSessionError: '',
+    sideSessionConfiguredSlot: null,
+    sideSessionDrafts: {},
+    sideSessionSending: false,
     clientMsgSeq: 0,
     settings: cloneSettings(DEFAULT_USER_SETTINGS),
     settingsRevision: 0,
@@ -4734,6 +4809,9 @@
     HIDE_FLOW_SESSIONS_KEY,
     INSPECTOR_DOCK_KEY,
     UI_PREFS_STORAGE_KEY,
+    DEFAULT_AUTO_TITLE_INTERVAL,
+    MAX_USER_AUTO_TITLE_INTERVAL,
+    VALID_FEATURE_SLOTS,
     DEFAULT_USER_SETTINGS,
     I18N,
     SESSION_INPUTS_KEY,
@@ -4823,6 +4901,7 @@
     formatTime,
     cloneSettings,
     normalizeUserSettings,
+    normalizeAutoTitleInterval,
     currentThinkingDisplay,
     resolveEffectiveLocale,
     resolveEffectiveTheme,

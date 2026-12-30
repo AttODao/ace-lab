@@ -26,8 +26,9 @@ import (
 )
 
 var (
-	errSessionBusy     = errors.New("session is busy")
-	errSessionArchived = errors.New("session is archived")
+	errSessionBusy         = errors.New("session is busy")
+	errSessionArchived     = errors.New("session is archived")
+	errSideSessionReadOnly = errors.New("side sessions are read-only")
 )
 
 func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +43,10 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	}
 	row, ok := s.requireSession(ctx, w, id)
 	if !ok {
+		return
+	}
+	if isSideSessionRow(row) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", "side sessions are read-only and cannot be rewound")
 		return
 	}
 	if row.AttentionState == "archived" {
@@ -352,6 +357,9 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 	if err != nil {
 		return handoffResult{}, err
 	}
+	if isSideSessionRow(row) {
+		return handoffResult{}, fmt.Errorf("%w: cannot handoff a side session", errSideSessionReadOnly)
+	}
 	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
 		return handoffResult{}, fmt.Errorf("%w: cannot handoff while session is %s", errSessionBusy, row.AttentionState)
 	}
@@ -571,6 +579,8 @@ func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, db.ErrSessionNotFound):
 			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, errSideSessionReadOnly):
+			writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", err.Error())
 		case errors.Is(err, errSessionBusy):
 			writeJSONError(w, http.StatusConflict, "session_busy", err.Error())
 		default:

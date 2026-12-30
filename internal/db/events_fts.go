@@ -231,6 +231,38 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, sessionID, title string,
 	return nil
 }
 
+// UpdateSessionTitleIfMatch atomically updates sessions.title and synchronizes events_fts.title
+// only when the session still matches expectedTitle and is not archived.
+func (s *Store) UpdateSessionTitleIfMatch(ctx context.Context, sessionID, expectedTitle, newTitle string, nowUnix int64) (updated bool, retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("db: begin UpdateSessionTitleIfMatch tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, updated_at = ? WHERE id = ? AND title = ? AND attention_state != 'archived';`,
+		newTitle, nowUnix, sessionID, expectedTitle,
+	)
+	if err != nil {
+		return false, fmt.Errorf("db: update session title if match: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: rows affected title if match: %w", err)
+	}
+	if n == 0 {
+		return false, nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE events_fts SET title = ? WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`, newTitle, sessionID); err != nil {
+		return false, fmt.Errorf("db: sync events_fts title if match: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("db: commit UpdateSessionTitleIfMatch tx: %w", err)
+	}
+	return true, nil
+}
+
 // RebuildFTS clears, rebuilds, and optimizes events_fts from core tables in one transaction.
 func (s *Store) RebuildFTS(ctx context.Context) (retErr error) {
 	tx, err := s.writer.BeginTx(ctx, nil)

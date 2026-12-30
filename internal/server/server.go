@@ -228,6 +228,11 @@ type Server struct {
 	consolidateMu  sync.Mutex
 	consolidateJob *consolidateJobStatus
 
+	sideSessionMu sync.Mutex
+
+	autoTitleMu  sync.Mutex
+	autoTitleGen map[string]uint64
+
 	// gcSemOnce lazily initialises gcSem; gcSem is a 1-buffered semaphore that
 	// serializes storage GC so the periodic daemon GC and POST /api/v1/ops/gc
 	// never run concurrently. A channel (rather than a sync.Mutex) is used so
@@ -356,6 +361,7 @@ func New(opts Options) (*Server, error) {
 		taskRuns:              make(map[string]config.ScheduledJobRunRecord),
 		activeTaskRuns:        make(map[string]bool),
 		taskRunner:            opts.TaskRunner,
+		autoTitleGen:          make(map[string]uint64),
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		mux:                   http.NewServeMux(),
@@ -419,6 +425,11 @@ func New(opts Options) (*Server, error) {
 	}
 
 	s.wireWaitingExecCallback(s.backend)
+	if s.mcp != nil {
+		if err := s.mcp.SetParentContextProvider(s); err != nil {
+			s.reportErr(err)
+		}
+	}
 	s.registerRoutes()
 	s.registerCompatRoutes()
 	s.registerIPCRoutes()
@@ -1835,37 +1846,46 @@ func (s *Server) writableAvailableModelViews() []modelCatalogItemView {
 	return writableModels
 }
 
+func (s *Server) buildFeatureSlotViewWithBundle(effBundle *config.Bundle, cur config.UserSettings, slot string) featureSlotView {
+	baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
+	res, _ := config.ResolveFeatureSlot(effBundle, cur, slot)
+	fbViews := make([]featureFallbackView, 0, len(res.Fallbacks))
+	for _, fb := range res.Fallbacks {
+		bv := s.toFeatureBindingView(fb.Binding)
+		fbViews = append(fbViews, featureFallbackView{
+			EngineID:          bv.EngineID,
+			ModelID:           bv.ModelID,
+			DisplayName:       bv.DisplayName,
+			BehaviorProfileID: bv.BehaviorProfileID,
+			Effort:            bv.Effort,
+			Vision:            bv.Vision,
+			StaleReason:       fb.StaleReason,
+		})
+	}
+	return featureSlotView{
+		Slot:              slot,
+		BaselineRole:      string(baselineRole),
+		Baseline:          s.toFeatureBindingView(res.Baseline),
+		Effective:         s.toFeatureBindingView(res.Effective),
+		Overridden:        res.Overridden,
+		PrimaryOverridden: res.PrimaryOverridden,
+		StaleReason:       res.StaleReason,
+		NoFallback:        res.NoFallback,
+		Fallbacks:         fbViews,
+	}
+}
+
+func (s *Server) buildFeatureSlotView(cur config.UserSettings, slot string) featureSlotView {
+	effBundle := s.effectiveBundle()
+	return s.buildFeatureSlotViewWithBundle(&effBundle, config.CloneUserSettings(cur), slot)
+}
+
 func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) settingsResponse {
 	cleanCur := config.CloneUserSettings(cur)
 	effBundle := s.effectiveBundle()
 	slots := make([]featureSlotView, 0, len(config.AllFeatureSlots))
 	for _, slot := range config.AllFeatureSlots {
-		baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
-		res, _ := config.ResolveFeatureSlot(&effBundle, cleanCur, slot)
-		fbViews := make([]featureFallbackView, 0, len(res.Fallbacks))
-		for _, fb := range res.Fallbacks {
-			bv := s.toFeatureBindingView(fb.Binding)
-			fbViews = append(fbViews, featureFallbackView{
-				EngineID:          bv.EngineID,
-				ModelID:           bv.ModelID,
-				DisplayName:       bv.DisplayName,
-				BehaviorProfileID: bv.BehaviorProfileID,
-				Effort:            bv.Effort,
-				Vision:            bv.Vision,
-				StaleReason:       fb.StaleReason,
-			})
-		}
-		slots = append(slots, featureSlotView{
-			Slot:              slot,
-			BaselineRole:      string(baselineRole),
-			Baseline:          s.toFeatureBindingView(res.Baseline),
-			Effective:         s.toFeatureBindingView(res.Effective),
-			Overridden:        res.Overridden,
-			PrimaryOverridden: res.PrimaryOverridden,
-			StaleReason:       res.StaleReason,
-			NoFallback:        res.NoFallback,
-			Fallbacks:         fbViews,
-		})
+		slots = append(slots, s.buildFeatureSlotViewWithBundle(&effBundle, cleanCur, slot))
 	}
 	writableModels := s.writableAvailableModelViews()
 	reviewModels := s.buildReviewAvailableModelViews(&effBundle)
@@ -2032,6 +2052,7 @@ type patchSettingsRequest struct {
 	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis"`
 	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled"`
+	AutoTitleInterval             *int                                    `json:"auto_title_interval"`
 	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled"`
 	FeatureModels                 map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
@@ -2210,6 +2231,12 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	}
 	if req.ReviewSwarmEnabled != nil {
 		next.ReviewSwarmEnabled = *req.ReviewSwarmEnabled
+	}
+	if req.AutoTitleInterval != nil {
+		if !config.IsValidAutoTitleInterval(*req.AutoTitleInterval) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_auto_title_interval", fmt.Errorf("invalid auto_title_interval %d (must be 0..%d)", *req.AutoTitleInterval, config.MaxUserAutoTitleInterval)
+		}
+		next.AutoTitleInterval = *req.AutoTitleInterval
 	}
 
 	if len(req.PluginEnabled) > 0 {

@@ -24,12 +24,24 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
 
-  function tr(key, fallback, vars) {
+  function tr(key, enFallback, jaOrVars, maybeVars) {
+    const hasJa = typeof jaOrVars === 'string';
+    const jaFallback = hasJa ? jaOrVars : undefined;
+    const vars = hasJa ? maybeVars : jaOrVars;
+    const loc = typeof AceLab.resolveEffectiveLocale === 'function'
+      ? AceLab.resolveEffectiveLocale(state.settings && state.settings.ui_language)
+      : 'en';
+    const dict = AceLab.I18N && (AceLab.I18N[loc] || AceLab.I18N.en);
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key) && typeof AceLab.t === 'function') {
+      return AceLab.t(key, vars);
+    }
     if (typeof AceLab.t === 'function') {
       const val = AceLab.t(key, vars);
       if (val && val !== key) return val;
     }
-    const base = fallback !== undefined ? String(fallback) : String(key);
+    const base = (loc === 'ja' && jaFallback !== undefined)
+      ? String(jaFallback)
+      : (enFallback !== undefined ? String(enFallback) : String(key));
     if (vars && typeof vars === 'object') {
       return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
         Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
@@ -273,6 +285,11 @@
           <span class="menu-item-left">${ico('edit', 15)}<span>Rename session…</span></span>
         </button>`
       : '';
+    const copyIdRow = sess
+      ? `<button type="button" class="menu-item" data-action="ctx-copy-session-id" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
+        </button>`
+      : '';
     const rewindRow = sess && state.checkpoints && state.checkpoints.length > 0
       ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${latestTurn}">
           <span class="menu-item-left">${ico('rewind', 15)}<span>Rewind checkpoint…</span></span>
@@ -302,6 +319,7 @@
 
     const html = `
       ${renameRow}
+      ${copyIdRow}
       <button type="button" class="menu-item" data-action="toggle-unattended">
         <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
         <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
@@ -745,6 +763,9 @@
       <button type="button" class="menu-item" data-action="ctx-rename" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('edit', 15)}<span>Rename session…</span></span>
       </button>
+      <button type="button" class="menu-item" data-action="ctx-copy-session-id" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
+      </button>
       <button type="button" class="menu-item" data-action="ctx-toggle-unatt" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('moon', 15)}<span>Toggle Unattended</span></span>
         <span class="${s.unattended_mode ? 'menu-badge-purple' : 'menu-item-meta'}">${s.unattended_mode ? 'ON' : 'OFF'}</span>
@@ -1155,6 +1176,12 @@
       closePopover(false);
       state.renamingSid = sid;
       AceLab.renderSidebar();
+    },
+    'ctx-copy-session-id': (target) => {
+      const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId;
+      if (!sid) return;
+      closePopover(false);
+      copyTextToClipboard(sid, tr('session.copied_id', 'Copied session ID', 'セッションIDをコピーしました'));
     },
     'ctx-toggle-unatt': (target) => {
       const sid = target.dataset.sid;

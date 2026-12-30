@@ -98,6 +98,22 @@ func (s *Server) refreshMCPSessionState(sessionID string, pctx policy.SessionCon
 	})
 }
 
+func (s *Server) refreshMCPSessionStateWithSide(sessionID string, pctx policy.SessionContext, prof config.ModelBehaviorProfile, isSide bool, parentID string) {
+	if s.mcp == nil {
+		return
+	}
+	st := s.getMCPSessionState(sessionID)
+	clonedProf := cloneModelBehaviorProfile(prof)
+	s.mcp.UpdateSessionPolicy(sessionID, func(pc *policy.SessionContext) {
+		*pc = pctx
+		if st != nil && &st.Policy == pc {
+			st.Profile = clonedProf
+			st.IsSideSession = isSide
+			st.ParentSessionID = parentID
+		}
+	})
+}
+
 func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
 	s.beginStoppingSession(sessionID)
 	defer s.endStoppingSession(sessionID)
@@ -262,6 +278,44 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	row, ok := s.requireSession(ctx, w, id)
 	if !ok {
 		return
+	}
+	if isSideSessionRow(row) {
+		if req.Mode != nil && *req.Mode == "act" {
+			writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", "side sessions are strictly read-only and cannot use act mode")
+			return
+		}
+		if row.ParentSessionID == nil || strings.TrimSpace(*row.ParentSessionID) == "" {
+			writeJSONError(w, http.StatusConflict, "parent_session_missing", "side session has no parent session")
+			return
+		}
+		parentID := strings.TrimSpace(*row.ParentSessionID)
+		parentRow, perr := s.loadSessionRow(ctx, parentID)
+		if perr != nil {
+			if errors.Is(perr, db.ErrSessionNotFound) {
+				writeJSONError(w, http.StatusConflict, "parent_session_missing", "parent session no longer exists")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "db_error", perr.Error())
+			return
+		}
+		if parentRow.AttentionState == "archived" {
+			writeJSONError(w, http.StatusConflict, "parent_session_archived", "cannot send messages to a side session while its parent session is archived")
+			return
+		}
+		if row.AttentionState != "running" && row.AttentionState != "waiting_exec" {
+			s.sideSessionMu.Lock()
+			synced, serr := s.syncSideSessionFromParentAndSlot(ctx, row, parentRow)
+			s.sideSessionMu.Unlock()
+			if serr != nil {
+				if errors.Is(serr, db.ErrSessionNotFound) {
+					writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
+					return
+				}
+				writeJSONError(w, http.StatusInternalServerError, "db_error", serr.Error())
+				return
+			}
+			row = synced
+		}
 	}
 	if row.AttentionState == "blocked" {
 		writeJSONError(w, http.StatusConflict, "session_locked", "session is blocked; unlock via POST /api/v1/sessions/{id}/unlock")
@@ -618,6 +672,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				row.EngineID = claimRes.engineID
 				row.ModelID = claimRes.modelID
 				s.dispatchTurnAsync(row, claimRes.dispatchPrompt, claimRes.dispatchHashes)
+				s.maybeScheduleAutoTitle(row, claimRes.turnSeq)
 				if claimRes.outcome == sendClaimDispatchedFIFO {
 					resp := map[string]any{
 						"delivery": "queue",
@@ -1210,6 +1265,7 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 	curRow.EngineID = curEngineID
 	curRow.ModelID = curModelID
 	s.dispatchTurnAsync(curRow, headContent, headHashes)
+	s.maybeScheduleAutoTitle(curRow, newTurn)
 }
 
 func (s *Server) publishQueueUpdated(sessionID, action, queueID string, nowUnix int64) {
@@ -1577,12 +1633,12 @@ func isInteractiveSession(row sessionRow) bool {
 }
 
 func shouldApplyAgentLanguage(row sessionRow) bool {
-	return isInteractiveSession(row) || (!isFlowWorkerSession(row) && row.Source == "incident")
+	return isInteractiveSession(row) || isSideSessionRow(row) || (!isFlowWorkerSession(row) && row.Source == "incident")
 }
 
 func isEphemeralSessionID(sessionID string) bool {
 	sid := strings.TrimSpace(sessionID)
-	for _, pref := range []string{"rev-", "sel-", "adj-", "arch-", "flow:", "swarm-"} {
+	for _, pref := range []string{"rev-", "sel-", "adj-", "arch-", "flow:", "swarm-", "auto-title-"} {
 		if strings.HasPrefix(sid, pref) {
 			return true
 		}
@@ -1725,8 +1781,46 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		agentLang = curSettings.AgentLanguage
 		uiLang = curSettings.UILanguage
 	}
+	isSide := isSideSessionRow(row)
+	var parentID string
+	var sideVisibility *mcp.ToolVisibilityContext
+	staticPrefix := knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive)
 	var sessionFallbacks []acp.FallbackCandidate
-	if slot := featureSlotForSessionRole(row.RoleID); slot != "" {
+	if isSide {
+		row.Mode = "ask_plan"
+		row.UnattendedMode = false
+		prof.EditStrategy.Mode = "read_only"
+		prof.EditStrategy.MaxSingleEditLines = 0
+		prof.EditStrategy.BlockShellFileMutation = true
+		pctx.Mode = "ask_plan"
+		pctx.EditStrategyMode = "read_only"
+		pctx.BlockShellFileMutation = true
+		var parentRow sessionRow
+		if row.ParentSessionID != nil {
+			parentID = strings.TrimSpace(*row.ParentSessionID)
+			if parentID != "" {
+				if pr, perr := s.loadSessionRow(context.Background(), parentID); perr == nil {
+					parentRow = pr
+				} else {
+					parentRow = sessionRow{ID: parentID}
+				}
+			}
+		}
+		sidePrompt := s.buildSideSessionSystemPrompt(context.Background(), row, parentRow)
+		if staticPrefix == "" {
+			staticPrefix = sidePrompt
+		} else {
+			staticPrefix = staticPrefix + "\n\n" + sidePrompt
+		}
+		if slotRes, ok := s.EffectiveFeatureSlot(config.FeatureSlotSideSession); ok && !slotRes.NoFallback {
+			sessionFallbacks = s.buildFeatureFallbackCandidates(slotRes, row.EngineID, row.ModelID, row.Effort, loaded, false, true, false)
+		}
+		sideVisibility = &mcp.ToolVisibilityContext{
+			Profile:         prof,
+			IsSideSession:   true,
+			ParentSessionID: parentID,
+		}
+	} else if slot := featureSlotForSessionRole(row.RoleID); slot != "" {
 		if slotRes, ok := s.EffectiveFeatureSlot(slot); ok && !slotRes.NoFallback {
 			sessionFallbacks = s.buildFeatureFallbackCandidates(slotRes, row.EngineID, row.ModelID, row.Effort, loaded, interactive, false, false)
 		}
@@ -1741,7 +1835,7 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		Profile:         prof,
 		WorktreePath:    row.WorktreePath,
 		ACPSessionRef:   acpRef,
-		StaticPrefix:    knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
+		StaticPrefix:    staticPrefix,
 		KnowledgeRules:  loaded.PathGatedRules,
 		AgentLanguage:   agentLang,
 		UILanguage:      uiLang,
@@ -1755,6 +1849,7 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		VendorSkillsDir: s.cfg.VendorSkillsDir,
 		Mode:            row.Mode,
 		UnattendedMode:  row.UnattendedMode,
+		Visibility:      sideVisibility,
 		PolicyContext:   pctx,
 		Callbacks:       callbacks,
 		Fallbacks:       sessionFallbacks,
@@ -1965,9 +2060,24 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		failPreSpawn(serr)
 		return
 	}
+	isSide := isSideSessionRow(row)
+	var parentID string
+	if isSide && row.ParentSessionID != nil {
+		parentID = strings.TrimSpace(*row.ParentSessionID)
+	}
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
 	pctx := s.buildPolicyContext(turnCtx, row)
 	syncPolicyWithEffectiveProfile(&pctx, prof)
+	if isSide {
+		row.Mode = "ask_plan"
+		row.UnattendedMode = false
+		prof.EditStrategy.Mode = "read_only"
+		prof.EditStrategy.MaxSingleEditLines = 0
+		prof.EditStrategy.BlockShellFileMutation = true
+		pctx.Mode = "ask_plan"
+		pctx.EditStrategyMode = "read_only"
+		pctx.BlockShellFileMutation = true
+	}
 	skillsAddDir, skillsMountDir := s.stageSessionSkills(turnCtx, row)
 	pctx.SkillsMountDir = skillsMountDir
 	ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
@@ -1986,11 +2096,13 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 	if s.mcp != nil {
 		if created {
 			st := &mcp.SessionState{
-				Policy:       pctx,
-				Profile:      cloneModelBehaviorProfile(prof),
-				TurnSeq:      row.TurnCount,
-				IsFlowWorker: isFlowWorker,
-				Interactive:  interactive,
+				Policy:          pctx,
+				Profile:         cloneModelBehaviorProfile(prof),
+				TurnSeq:         row.TurnCount,
+				IsFlowWorker:    isFlowWorker,
+				IsSideSession:   isSide,
+				ParentSessionID: parentID,
+				Interactive:     interactive,
 			}
 			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
 				s.clearIPCToken(row.ID)
@@ -2000,11 +2112,13 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			s.setMCPSessionState(row.ID, st)
 		} else if !s.mcp.AdvanceTurn(row.ID, row.TurnCount) {
 			st := &mcp.SessionState{
-				Policy:       pctx,
-				Profile:      cloneModelBehaviorProfile(prof),
-				TurnSeq:      row.TurnCount,
-				IsFlowWorker: isFlowWorker,
-				Interactive:  interactive,
+				Policy:          pctx,
+				Profile:         cloneModelBehaviorProfile(prof),
+				TurnSeq:         row.TurnCount,
+				IsFlowWorker:    isFlowWorker,
+				IsSideSession:   isSide,
+				ParentSessionID: parentID,
+				Interactive:     interactive,
 			}
 			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
 				failPreSpawn(rerr)
@@ -2012,7 +2126,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			s.setMCPSessionState(row.ID, st)
 		} else {
-			s.refreshMCPSessionState(row.ID, pctx, prof)
+			s.refreshMCPSessionStateWithSide(row.ID, pctx, prof, isSide, parentID)
 		}
 	}
 	if turnCtx.Err() != nil {
@@ -2475,19 +2589,34 @@ func (s *Server) finishOrDequeueNextTurn(
 				payloadStr = *nextPayloadJSON
 			}
 			s.bus.Publish(notifyEventFromRecord(evSeq, sessionID, candidateTurn, 1, "user_message", nextSummary, payloadStr, nextNow))
+			isSide := isSideSessionRow(freshRow)
+			var parentID string
+			if isSide && freshRow.ParentSessionID != nil {
+				parentID = strings.TrimSpace(*freshRow.ParentSessionID)
+			}
 			nextProf := s.EffectiveProfile(freshRow.BehaviorProfileID, freshRow.EngineID, freshRow.ModelID)
 			nextPctx := s.buildPolicyContext(turnCtx, freshRow)
 			syncPolicyWithEffectiveProfile(&nextPctx, nextProf)
+			if isSide {
+				nextProf.EditStrategy.Mode = "read_only"
+				nextProf.EditStrategy.MaxSingleEditLines = 0
+				nextProf.EditStrategy.BlockShellFileMutation = true
+				nextPctx.Mode = "ask_plan"
+				nextPctx.EditStrategyMode = "read_only"
+				nextPctx.BlockShellFileMutation = true
+			}
 			_, nextSkillsMountDir := s.stageSessionSkills(turnCtx, freshRow)
 			nextPctx.SkillsMountDir = nextSkillsMountDir
 			if s.mcp != nil && s.mcp.AdvanceTurn(sessionID, candidateTurn) {
-				s.refreshMCPSessionState(sessionID, nextPctx, nextProf)
+				s.refreshMCPSessionStateWithSide(sessionID, nextPctx, nextProf, isSide, parentID)
 			}
 			if s.acp != nil {
 				s.acp.UpdateSessionPolicyContext(sessionID, func(pc *policy.SessionContext) {
 					*pc = nextPctx
 				})
 			}
+			freshRow.TurnCount = candidateTurn
+			s.maybeScheduleAutoTitle(freshRow, candidateTurn)
 			return candidateTurn, peeked.Content, peeked.AttachmentHashes, true
 		}
 	}

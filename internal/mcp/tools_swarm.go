@@ -814,12 +814,17 @@ func (s *Server) toolSwarmGet(ctx context.Context, state *SessionState, rawArgs 
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
 	ephemeral := state.EphemeralNoSessionRow
+	isSideSession := state.IsSideSession
+	parentSessionID := strings.TrimSpace(state.ParentSessionID)
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_get: refused inside a flow or swarm worker session", true
 	}
 	if ephemeral {
 		return "ace_swarm_get: refused inside an ephemeral session", true
+	}
+	if isSideSession && parentSessionID == "" {
+		return "ace_swarm_get: side session is missing parent_session_id", true
 	}
 
 	var args struct {
@@ -849,6 +854,11 @@ func (s *Server) toolSwarmGet(ctx context.Context, state *SessionState, rawArgs 
 	if err != nil {
 		return fmt.Sprintf("ace_swarm_get: %v", err), true
 	}
+	if isSideSession {
+		if info.OriginSessionID == nil || strings.TrimSpace(*info.OriginSessionID) != parentSessionID {
+			return "ace_swarm_get: swarm run is not accessible from this side session", true
+		}
+	}
 	return marshalSwarmRunInfo("ace_swarm_get", info)
 }
 
@@ -865,6 +875,8 @@ func (s *Server) toolSwarmList(ctx context.Context, state *SessionState, rawArgs
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
 	ephemeral := state.EphemeralNoSessionRow
+	isSideSession := state.IsSideSession
+	parentSessionID := strings.TrimSpace(state.ParentSessionID)
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_list: refused inside a flow or swarm worker session", true
@@ -889,7 +901,12 @@ func (s *Server) toolSwarmList(ctx context.Context, state *SessionState, rawArgs
 		limit = MaxSwarmBoardLimit
 	}
 	originSID := ""
-	if args.OriginSessionOnly {
+	if isSideSession {
+		if parentSessionID == "" {
+			return "ace_swarm_list: side session is missing parent_session_id", true
+		}
+		originSID = parentSessionID
+	} else if args.OriginSessionOnly {
 		originSID = sessionID
 	}
 	runs, err := sc.ListRuns(ctx, args.ActiveOnly, originSID, limit)

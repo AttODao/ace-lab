@@ -8474,3 +8474,83 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		t.Fatalf("UpsertPromptDraftIfNotConsumed after cascade = (%q, %v), want (\"\", nil)", consumed, uerr)
 	}
 }
+
+func TestUpdateSessionTitleIfMatch(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedSession(t, store, "s-cas", nil, "Original CAS Title", "idle")
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s-cas",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "user_message",
+		SummaryText: "cas title event payload",
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("InsertEvent: %v", err)
+	}
+
+	// Mismatched expectedTitle -> 0-row no-op, returns (false, nil), no FTS change.
+	updated, err := store.UpdateSessionTitleIfMatch(ctx, "s-cas", "Wrong Expected Title", "Should Not Apply", now+1)
+	if err != nil || updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(mismatch) = (%v, %v), want (false, nil)", updated, err)
+	}
+	var curTitle string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-cas';`).Scan(&curTitle); err != nil {
+		t.Fatalf("query title after mismatch: %v", err)
+	}
+	if curTitle != "Original CAS Title" {
+		t.Fatalf("title after mismatch = %q, want %q", curTitle, "Original CAS Title")
+	}
+	hits, err := store.SearchEvents(ctx, "GENERAL", "Should Not Apply")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("events_fts updated on mismatch: hits=%+v err=%v", hits, err)
+	}
+
+	// Matching expectedTitle on non-archived session -> updates sessions.title and events_fts.title, returns (true, nil).
+	updated, err = store.UpdateSessionTitleIfMatch(ctx, "s-cas", "Original CAS Title", "Matched CAS Title", now+2)
+	if err != nil || !updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(match) = (%v, %v), want (true, nil)", updated, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-cas';`).Scan(&curTitle); err != nil {
+		t.Fatalf("query title after match: %v", err)
+	}
+	if curTitle != "Matched CAS Title" {
+		t.Fatalf("title after match = %q, want %q", curTitle, "Matched CAS Title")
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "Matched CAS Title")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-cas" {
+		t.Fatalf("events_fts missing updated title: hits=%+v err=%v", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "Original CAS Title")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("events_fts kept stale title: hits=%+v err=%v", hits, err)
+	}
+
+	// Archived session -> 0-row no-op, returns (false, nil), no FTS change.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'archived' WHERE id = 's-cas';`); err != nil {
+		t.Fatalf("archive session: %v", err)
+	}
+	updated, err = store.UpdateSessionTitleIfMatch(ctx, "s-cas", "Matched CAS Title", "Archived Clobber Title", now+3)
+	if err != nil || updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(archived) = (%v, %v), want (false, nil)", updated, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-cas';`).Scan(&curTitle); err != nil {
+		t.Fatalf("query title after archived attempt: %v", err)
+	}
+	if curTitle != "Matched CAS Title" {
+		t.Fatalf("title after archived attempt = %q, want %q", curTitle, "Matched CAS Title")
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "Archived Clobber Title")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("events_fts updated for archived session: hits=%+v err=%v", hits, err)
+	}
+
+	// Non-existent session -> 0-row no-op, returns (false, nil).
+	updated, err = store.UpdateSessionTitleIfMatch(ctx, "no-such-session", "Any", "Other", now+4)
+	if err != nil || updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(missing) = (%v, %v), want (false, nil)", updated, err)
+	}
+}

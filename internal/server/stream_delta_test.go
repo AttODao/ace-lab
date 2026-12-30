@@ -158,6 +158,9 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	})
 	env.server.acp = acpMgr
 	env.server.fixtureMode = false
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
 
 	// 1. Connect WebSocket subscriber before sending message.
 	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
@@ -1235,6 +1238,9 @@ func attachStubWarmACP(t *testing.T, env *testEnv) *acp.WorkerManager {
 	env.acpMgr = mgr
 	env.server.acp = mgr
 	env.server.fixtureMode = false
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
 	return mgr
 }
 
@@ -1445,17 +1451,24 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 			}
 		}
 
-		// Title-only PATCH must NOT emit session_updated.
+		// Title-only PATCH emits session_updated with reason="title".
 		st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sess.ID, map[string]any{
 			"title": "Renamed Only",
 		})
 		if st != http.StatusOK {
 			t.Fatalf("PATCH title status=%d body=%s", st, string(raw))
 		}
+		var titleUpdated []notify.Event
 		for _, ev := range collectBusEvents(sub) {
 			if ev.Kind == "session_updated" {
-				t.Fatalf("unexpected session_updated on title-only PATCH: %+v", ev)
+				titleUpdated = append(titleUpdated, ev)
 			}
+		}
+		if len(titleUpdated) != 1 {
+			t.Fatalf("expected 1 session_updated on title-only PATCH, got %+v", titleUpdated)
+		}
+		if titleUpdated[0].Seq != 0 || titleUpdated[0].SessionID != sess.ID || titleUpdated[0].Layer != 1 || decodeSessionUpdatedReason(t, titleUpdated[0].Payload) != "title" {
+			t.Fatalf("unexpected title session_updated event: %+v", titleUpdated[0])
 		}
 
 		// attention_state PATCH emits session_updated with reason="attention_state".

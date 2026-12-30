@@ -3148,6 +3148,176 @@ func TestDaemonFlowCreateAndStartScrubbingAndRunAgentNodeSessionUpsert(t *testin
 	})
 }
 
+func TestDaemonFlowControllerOriginSessionIDAndSideSessionOwnership(t *testing.T) {
+	h := newFlowMCPTestHarness(t, nil)
+
+	t.Run("toFlowRunInfo_deep_copies_and_normalizes_origin_session_id", func(t *testing.T) {
+		orig := "  sess-parent-copy  "
+		rv := flow.RunView{
+			ID:              "run-copy-1",
+			OriginSessionID: &orig,
+			Title:           "Origin copy test",
+			Status:          "queued",
+		}
+		info := h.flowCtrl.toFlowRunInfo(h.ctx, rv)
+		orig = "mutated-origin"
+		if info.OriginSessionID == nil || *info.OriginSessionID != "sess-parent-copy" {
+			t.Fatalf("toFlowRunInfo OriginSessionID = %v, want %q", info.OriginSessionID, "sess-parent-copy")
+		}
+
+		blank := "   "
+		blankInfo := h.flowCtrl.toFlowRunInfo(h.ctx, flow.RunView{
+			ID:              "run-copy-blank",
+			OriginSessionID: &blank,
+			Title:           "Blank origin test",
+			Status:          "queued",
+		})
+		if blankInfo.OriginSessionID != nil {
+			t.Fatalf("toFlowRunInfo blank OriginSessionID = %q, want nil", *blankInfo.OriginSessionID)
+		}
+
+		nilInfo := h.flowCtrl.toFlowRunInfo(h.ctx, flow.RunView{
+			ID:     "run-copy-nil",
+			Title:  "Nil origin test",
+			Status: "queued",
+		})
+		if nilInfo.OriginSessionID != nil {
+			t.Fatalf("toFlowRunInfo nil OriginSessionID = %q, want nil", *nilInfo.OriginSessionID)
+		}
+	})
+
+	t.Run("get_run_propagates_origin_session_id_for_mcp_side_session_idor", func(t *testing.T) {
+		otherSID := "chat-other-2"
+		if err := h.store.InsertSession(h.ctx, db.SessionRecord{
+			ID:                otherSID,
+			PrimaryProjectID:  &h.projID,
+			Title:             "Other Chat",
+			Source:            "web",
+			TaskKind:          "feature",
+			Mode:              "act",
+			WorktreePath:      h.repoDir,
+			RoleID:            "implementer",
+			EngineID:          "stub",
+			ModelID:           "m1",
+			BehaviorProfileID: "std-prof",
+			AttentionState:    "idle",
+			UpdatedAt:         time.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("InsertSession other: %v", err)
+		}
+
+		ownedRun, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			ID:               "run-owned-by-parent",
+			PrimaryProjectID: &h.projID,
+			OriginSessionID:  &h.chatSID,
+			Title:            "Parent Owned Run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "n1",
+				Kind:       flow.NodeKindExec,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Step 1",
+				PromptSpec: "echo owned",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun owned: %v", err)
+		}
+		otherRun, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			ID:               "run-owned-by-other",
+			PrimaryProjectID: &h.projID,
+			OriginSessionID:  &otherSID,
+			Title:            "Other Session Run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "n1",
+				Kind:       flow.NodeKindExec,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Step 1",
+				PromptSpec: "echo other",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun other: %v", err)
+		}
+		standaloneRun, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			ID:               "run-standalone-no-origin",
+			PrimaryProjectID: &h.projID,
+			Title:            "Standalone Run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "n1",
+				Kind:       flow.NodeKindExec,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Step 1",
+				PromptSpec: "echo standalone",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun standalone: %v", err)
+		}
+
+		gotOwned, err := h.flowCtrl.GetRun(h.ctx, ownedRun.ID)
+		if err != nil {
+			t.Fatalf("flowCtrl.GetRun(%s): %v", ownedRun.ID, err)
+		}
+		if gotOwned.OriginSessionID == nil || *gotOwned.OriginSessionID != h.chatSID {
+			t.Fatalf("flowCtrl.GetRun(%s) OriginSessionID = %v, want %q", ownedRun.ID, gotOwned.OriginSessionID, h.chatSID)
+		}
+
+		sideSID := "side-session-of-parent"
+		sideProf := h.prof
+		sideProf.EditStrategy.Mode = edit.ModeReadOnly
+		if err := h.mcpSrv.RegisterSession(sideSID, "tok-side", &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sideSID,
+				PrimaryProjectID: &h.projID,
+				WorktreePath:     h.repoDir,
+				Mode:             "ask_plan",
+				EditStrategyMode: edit.ModeReadOnly,
+			},
+			Profile:         sideProf,
+			TurnSeq:         1,
+			Interactive:     true,
+			IsSideSession:   true,
+			ParentSessionID: h.chatSID,
+		}); err != nil {
+			t.Fatalf("RegisterSession side: %v", err)
+		}
+
+		// 1. Implicit lookup via parent_session_id active_flow_run_id succeeds.
+		implicitRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{})
+		if implicitRes.IsError {
+			t.Fatalf("side session implicit ace_flow_get failed: %s", implicitRes.Content[0].Text)
+		}
+		var implicitInfo mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(implicitRes.Content[0].Text), &implicitInfo); err != nil {
+			t.Fatalf("decode implicit ace_flow_get: %v", err)
+		}
+		if implicitInfo.ID != ownedRun.ID || implicitInfo.OriginSessionID == nil || *implicitInfo.OriginSessionID != h.chatSID {
+			t.Fatalf("implicit ace_flow_get = (id=%q origin=%v), want (id=%q origin=%q)", implicitInfo.ID, implicitInfo.OriginSessionID, ownedRun.ID, h.chatSID)
+		}
+
+		// 2. Explicit lookup of parent-owned run succeeds.
+		explicitRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{"run_id": ownedRun.ID})
+		if explicitRes.IsError {
+			t.Fatalf("side session explicit ace_flow_get(owned) failed: %s", explicitRes.Content[0].Text)
+		}
+
+		// 3. Explicit lookup of another session's run is rejected.
+		otherRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{"run_id": otherRun.ID})
+		if !otherRes.IsError || !strings.Contains(otherRes.Content[0].Text, "not accessible from this side session") {
+			t.Fatalf("side session ace_flow_get(other) = (isErr=%v text=%q), want IDOR rejection", otherRes.IsError, otherRes.Content[0].Text)
+		}
+
+		// 4. Explicit lookup of a standalone run (nil origin_session_id) is rejected.
+		standaloneRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{"run_id": standaloneRun.ID})
+		if !standaloneRes.IsError || !strings.Contains(standaloneRes.Content[0].Text, "not accessible from this side session") {
+			t.Fatalf("side session ace_flow_get(standalone) = (isErr=%v text=%q), want IDOR rejection", standaloneRes.IsError, standaloneRes.Content[0].Text)
+		}
+	})
+}
+
 func TestFlowWorkerRecoverInterruptedClearsFlowAttentionStates(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()

@@ -97,15 +97,16 @@ type FlowNodeInfo struct {
 
 // FlowRunInfo is the normalized Flow DAG run snapshot returned by ace_flow_* tools.
 type FlowRunInfo struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	CurrentWave int            `json:"current_wave"`
-	TotalWaves  int            `json:"total_waves"`
-	Status      string         `json:"status"`
-	CreatedAt   int64          `json:"created_at"`
-	FinishedAt  *int64         `json:"finished_at,omitempty"`
-	Nodes       []FlowNodeInfo `json:"nodes"`
-	Edges       []FlowEdgeSpec `json:"edges"`
+	ID              string         `json:"id"`
+	OriginSessionID *string        `json:"origin_session_id,omitempty"`
+	Title           string         `json:"title"`
+	CurrentWave     int            `json:"current_wave"`
+	TotalWaves      int            `json:"total_waves"`
+	Status          string         `json:"status"`
+	CreatedAt       int64          `json:"created_at"`
+	FinishedAt      *int64         `json:"finished_at,omitempty"`
+	Nodes           []FlowNodeInfo `json:"nodes"`
+	Edges           []FlowEdgeSpec `json:"edges"`
 }
 
 // FlowRunSummary describes a Flow run entry returned by ace_flow_list.
@@ -608,6 +609,9 @@ func (s *Server) toolFlowList(ctx context.Context, state *SessionState, rawArgs 
 	if fc == nil {
 		return "ace_flow_list: flow controller not configured", true
 	}
+	if state == nil {
+		return "ace_flow_list: missing session state", true
+	}
 	var args struct {
 		ActiveOnly        bool `json:"active_only"`
 		OriginSessionOnly bool `json:"origin_session_only"`
@@ -615,11 +619,20 @@ func (s *Server) toolFlowList(ctx context.Context, state *SessionState, rawArgs 
 	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
 		return "ace_flow_list: " + err.Error(), true
 	}
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	isSideSession := state.IsSideSession
+	parentSessionID := strings.TrimSpace(state.ParentSessionID)
+	state.mu.Unlock()
+
 	originSID := ""
-	if args.OriginSessionOnly {
-		state.mu.Lock()
-		originSID = state.Policy.SessionID
-		state.mu.Unlock()
+	if isSideSession {
+		if parentSessionID == "" {
+			return "ace_flow_list: side session is missing parent_session_id", true
+		}
+		originSID = parentSessionID
+	} else if args.OriginSessionOnly {
+		originSID = sessionID
 	}
 	runs, err := fc.ListRuns(ctx, args.ActiveOnly, originSID)
 	if err != nil {
@@ -640,6 +653,9 @@ func (s *Server) toolFlowGet(ctx context.Context, state *SessionState, rawArgs j
 	if fc == nil {
 		return "ace_flow_get: flow controller not configured", true
 	}
+	if state == nil {
+		return "ace_flow_get: missing session state", true
+	}
 	var args struct {
 		RunID string `json:"run_id"`
 	}
@@ -648,15 +664,30 @@ func (s *Server) toolFlowGet(ctx context.Context, state *SessionState, rawArgs j
 	}
 	state.mu.Lock()
 	sessionID := state.Policy.SessionID
+	isSideSession := state.IsSideSession
+	parentSessionID := strings.TrimSpace(state.ParentSessionID)
 	state.mu.Unlock()
 
-	runID, err := s.resolveFlowRunID(ctx, fc, sessionID, args.RunID)
+	lookupSessionID := sessionID
+	if isSideSession {
+		if parentSessionID == "" {
+			return "ace_flow_get: side session is missing parent_session_id", true
+		}
+		lookupSessionID = parentSessionID
+	}
+
+	runID, err := s.resolveFlowRunID(ctx, fc, lookupSessionID, args.RunID)
 	if err != nil {
 		return fmt.Sprintf("ace_flow_get: %v", err), true
 	}
 	info, err := fc.GetRun(ctx, runID)
 	if err != nil {
 		return fmt.Sprintf("ace_flow_get: %v", err), true
+	}
+	if isSideSession {
+		if info.OriginSessionID == nil || strings.TrimSpace(*info.OriginSessionID) != parentSessionID {
+			return "ace_flow_get: flow run is not accessible from this side session", true
+		}
 	}
 	out, merr := json.Marshal(info)
 	if merr != nil {

@@ -2088,6 +2088,9 @@ func TestHTTPFakeACPWarmTurnsSteerStopAndModelSwitch(t *testing.T) {
 			}
 		},
 	})
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
 
 	// 1. Multi-turn warm-worker Turn 1 -> Turn 2 MCP tool call & PreToolUse hook (proves IPC token stability!).
 	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
@@ -5857,7 +5860,8 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.SwarmMaxRetainedRuns != want.SwarmMaxRetainedRuns ||
 		got.BlobGCGraceHours != want.BlobGCGraceHours ||
 		got.CheckpointRetentionHours != want.CheckpointRetentionHours ||
-		got.CacheRetentionHours != want.CacheRetentionHours {
+		got.CacheRetentionHours != want.CacheRetentionHours ||
+		got.AutoTitleInterval != want.AutoTitleInterval {
 		t.Fatalf("UserSettings scalar mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 	if len(got.FeatureModels) != len(want.FeatureModels) {
@@ -6133,6 +6137,8 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		{config.FeatureSlotHandoff, string(config.RoleArchitect)},
 		{config.FeatureSlotAdjudicator, string(config.RoleReviewer)},
 		{config.FeatureSlotReflect, string(config.RoleReviewer)},
+		{config.FeatureSlotSideSession, string(config.RoleImplementer)},
+		{config.FeatureSlotAutoTitle, string(config.RoleFast)},
 	}
 	for i, ws := range wantSlots {
 		sl := getResp.FeatureSlots[i]
@@ -6239,6 +6245,7 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		ThinkingDisplay: "always_expanded", FontScale: "comfortable",
 		CodeWrap: true, HideFlowSessions: false, NotifyBrowser: true, NotifySound: true,
 		NotifyLevel: "all", NotifyDetail: "full",
+		AutoTitleInterval: config.DefaultAutoTitleInterval,
 		FeatureModels: map[string]config.FeatureModelOverride{
 			config.FeatureSlotChat:      {Engine: "eng-b", Model: "model-b", BehaviorProfile: "default-prof", Effort: "high"},
 			config.FeatureSlotFlowAgent: {Engine: "eng-a", Model: "model-c", BehaviorProfile: "default-prof", Effort: "medium"},
@@ -12138,6 +12145,9 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 			}
 		},
 	})
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
 
 	busSub := env.bus.Subscribe(64)
 	defer busSub.Close()

@@ -4099,3 +4099,497 @@ func TestMCPTurnSoftDeadlineWrapUpAndWarning(t *testing.T) {
 		t.Fatalf("S9 combined-warning ToolStepsUsed=%d, want 4", st.ToolStepsUsed)
 	}
 }
+
+type stubParentContextProvider struct {
+	mu      sync.Mutex
+	calls   atomic.Int64
+	lastReq mcp.ParentContextRequest
+	resp    any
+	err     error
+}
+
+func (p *stubParentContextProvider) InspectParentContext(_ context.Context, req mcp.ParentContextRequest) (any, error) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	p.lastReq = req
+	resp := p.resp
+	err := p.err
+	p.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil {
+		return resp, nil
+	}
+	return map[string]any{
+		"parent_session_id": req.ParentSessionID,
+		"section":           req.Section,
+		"after_seq":         req.AfterSeq,
+		"limit":             req.Limit,
+	}, nil
+}
+
+type sideScopedFlowController struct {
+	stubFlowController
+	mu                sync.Mutex
+	lastListOriginSID string
+	lastActiveSID     string
+	runsByID          map[string]mcp.FlowRunInfo
+	activeBySession   map[string]string
+}
+
+func (f *sideScopedFlowController) ListRuns(_ context.Context, activeOnly bool, originSessionID string) ([]mcp.FlowRunSummary, error) {
+	f.mu.Lock()
+	f.lastListOriginSID = originSessionID
+	f.mu.Unlock()
+	var orig *string
+	if originSessionID != "" {
+		v := originSessionID
+		orig = &v
+	}
+	return []mcp.FlowRunSummary{{
+		ID:              "flow-parent-1",
+		OriginSessionID: orig,
+		Title:           "Parent Flow",
+		CurrentWave:     1,
+		TotalWaves:      1,
+		Status:          "running",
+	}}, nil
+}
+
+func (f *sideScopedFlowController) GetRun(_ context.Context, runID string) (mcp.FlowRunInfo, error) {
+	f.mu.Lock()
+	info, ok := f.runsByID[runID]
+	f.mu.Unlock()
+	if !ok {
+		return mcp.FlowRunInfo{}, fmt.Errorf("flow run %q not found", runID)
+	}
+	return info, nil
+}
+
+func (f *sideScopedFlowController) ActiveRunForSession(_ context.Context, sessionID string) (string, error) {
+	f.mu.Lock()
+	f.lastActiveSID = sessionID
+	runID := f.activeBySession[sessionID]
+	f.mu.Unlock()
+	return runID, nil
+}
+
+func listSessionToolNames(t *testing.T, srv *mcp.Server, sid string) []string {
+	t.Helper()
+	resp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/list",
+	})
+	if resp.Error != nil {
+		t.Fatalf("tools/list RPC error for %s: %+v", sid, resp.Error)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list unexpected result type %T", resp.Result)
+	}
+	defs, ok := resMap["tools"].([]mcp.ToolDefinition)
+	if !ok {
+		t.Fatalf("tools/list unexpected tools type %T", resMap["tools"])
+	}
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Name
+	}
+	return names
+}
+
+func TestMCPSideSessionScopingAndParentContext(t *testing.T) {
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	execStub := &stubExec{}
+	flowCtrl := &sideScopedFlowController{
+		runsByID:        map[string]mcp.FlowRunInfo{},
+		activeBySession: map[string]string{},
+	}
+	swarmCtrl := &stubSwarmController{}
+	adminCtrl := &stubWorkspaceAdminController{}
+	parentProv := &stubParentContextProvider{}
+
+	srv, store, _, normalSID, _, wt := setupMCPFixture(
+		t, stdProf, false, execStub,
+		mcp.WithFlowController(flowCtrl),
+		mcp.WithSwarmController(swarmCtrl),
+		mcp.WithWorkspaceAdminController(adminCtrl),
+		mcp.WithParentContextProvider(parentProv),
+	)
+	if err := srv.SetParentContextProvider(parentProv); err != nil {
+		t.Fatalf("idempotent SetParentContextProvider failed: %v", err)
+	}
+
+	notePath := filepath.Join(wt, "note.txt")
+	if err := os.WriteFile(notePath, []byte("side session note\n"), 0o600); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+
+	const sideSID = "01JSIDESESSION000000000001"
+	var permissiveProf config.ModelBehaviorProfile
+	permissiveProf.ToolPreset.Preset = "minimal"
+	permissiveProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	permissiveProf.EditStrategy.BlockShellFileMutation = false
+	projID := "proj-1"
+	if err := srv.RegisterSession(sideSID, "tok-side-1", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:              sideSID,
+			PrimaryProjectID:       &projID,
+			WorktreePath:           wt,
+			Mode:                   "act",
+			EditStrategyMode:       edit.ModeFuzzy4Stage,
+			BlockShellFileMutation: false,
+		},
+		Profile:         permissiveProf,
+		TurnSeq:         1,
+		Interactive:     true,
+		IsSideSession:   true,
+		ParentSessionID: normalSID,
+	}); err != nil {
+		t.Fatalf("RegisterSession(side): %v", err)
+	}
+
+	// 1. tools/list for side session exposes ONLY the strict 7-tool read-only allowlist.
+	wantSideTools := []string{
+		"ace_flow_get",
+		"ace_flow_list",
+		"ace_parent_context",
+		"ace_read",
+		"ace_shell",
+		"ace_swarm_get",
+		"ace_swarm_list",
+	}
+	if got := listSessionToolNames(t, srv, sideSID); !slices.Equal(got, wantSideTools) {
+		t.Fatalf("side session tools/list = %v, want %v", got, wantSideTools)
+	}
+
+	// 2. Normal session tools/list and non-context ListTools exclude ace_parent_context.
+	if slices.Contains(listSessionToolNames(t, srv, normalSID), "ace_parent_context") {
+		t.Fatal("normal session tools/list unexpectedly exposed ace_parent_context")
+	}
+	for _, d := range srv.ListTools(stdProf) {
+		if d.Name == "ace_parent_context" {
+			t.Fatal("Server.ListTools unexpectedly exposed ace_parent_context")
+		}
+	}
+
+	// 3. Calling blocked tools from side session fails closed with 0 side effects.
+	blockedCalls := []struct {
+		name string
+		args map[string]any
+	}{
+		{"ace_edit", map[string]any{"path": "note.txt", "old_text": "side", "new_text": "mutated"}},
+		{"ace_exec", map[string]any{"cmd": "echo hi"}},
+		{"ace_macro", map[string]any{"action": "list"}},
+		{"ace_flow_create", map[string]any{"title": "t", "nodes": []map[string]any{{"id": "n1", "title": "t", "prompt_spec": "p"}}}},
+		{"ace_flow_add_nodes", map[string]any{"run_id": "r1", "nodes": []map[string]any{{"id": "n2", "title": "t", "prompt_spec": "p"}}}},
+		{"ace_flow_node_action", map[string]any{"run_id": "r1", "node_id": "n1", "action": "cancel"}},
+		{"ace_flow_cancel", map[string]any{"run_id": "r1"}},
+		{"ace_flow_wait", map[string]any{"run_id": "r1"}},
+		{"ace_swarm_start", map[string]any{"goal": "explore"}},
+		{"ace_swarm_control", map[string]any{"run_id": "s1", "action": "cancel"}},
+		{"ace_swarm_wait", map[string]any{"run_id": "s1"}},
+		{"ace_swarm_post", map[string]any{"title": "finding"}},
+		{"ace_swarm_board", map[string]any{}},
+		{"ace_fact_append", map[string]any{"entry": "fact"}},
+		{"ace_request_handoff", map[string]any{"title": "t", "reason": "r", "quick_replies": []mcp.QuickReply{
+			{ID: "a", Label: "ok", ReplyText: "y", Intent: "confirm", ActionMode: "send"},
+			{ID: "b", Label: "no", ReplyText: "n", Intent: "defer", ActionMode: "send"},
+		}}},
+		{"ace_settings_get", map[string]any{}},
+		{"ace_settings_update", map[string]any{"theme": "tokyo-night"}},
+		{"ace_project_list", map[string]any{}},
+		{"ace_project_upsert", map[string]any{"id": "p2"}},
+		{"ace_project_delete", map[string]any{"id": "proj-1"}},
+		{"ace_project_config_get", map[string]any{"project_id": "proj-1"}},
+		{"ace_project_config_set", map[string]any{"project_id": "proj-1", "raw_toml": ""}},
+		{"ace_session_projects_set", map[string]any{"linked_project_ids": []string{}}},
+	}
+	for _, bc := range blockedCalls {
+		res := callMCPTool(t, srv, sideSID, bc.name, bc.args)
+		wantErr := fmt.Sprintf("tool %q is disabled for read-only side session", bc.name)
+		if !res.IsError || res.Content[0].Text != wantErr {
+			t.Fatalf("side session call %s got isErr=%v text=%q, want isErr=true text=%q", bc.name, res.IsError, res.Content[0].Text, wantErr)
+		}
+	}
+	if execStub.calls.Load() != 0 {
+		t.Fatalf("execStub.calls = %d, want 0", execStub.calls.Load())
+	}
+	if flowCtrl.createCalls.Load() != 0 || flowCtrl.addNodesCalls.Load() != 0 || flowCtrl.actionCalls.Load() != 0 || flowCtrl.cancelCalls.Load() != 0 {
+		t.Fatalf("flow mutating calls non-zero after side rejections: create=%d add=%d action=%d cancel=%d",
+			flowCtrl.createCalls.Load(), flowCtrl.addNodesCalls.Load(), flowCtrl.actionCalls.Load(), flowCtrl.cancelCalls.Load())
+	}
+	if swarmCtrl.totalCalls() != 0 {
+		t.Fatalf("swarmCtrl.totalCalls = %d, want 0", swarmCtrl.totalCalls())
+	}
+	if adminCtrl.totalMutatingCalls() != 0 || adminCtrl.getSettingsCalls.Load() != 0 || adminCtrl.listProjectsCalls.Load() != 0 {
+		t.Fatalf("adminCtrl calls non-zero after side rejections")
+	}
+	if got, err := os.ReadFile(notePath); err != nil || string(got) != "side session note\n" {
+		t.Fatalf("note.txt mutated on denied side ace_edit: (%q, %v)", got, err)
+	}
+	var handoffCount int
+	if err := store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM handoff_cards;`).Scan(&handoffCount); err != nil || handoffCount != 0 {
+		t.Fatalf("handoff_cards=%d err=%v, want 0", handoffCount, err)
+	}
+
+	// 4. ace_parent_context denied from normal session; strictly scoped and validated from side session.
+	normRes := callMCPTool(t, srv, normalSID, "ace_parent_context", map[string]any{})
+	wantNormErr := `tool "ace_parent_context" is only available to side sessions`
+	if !normRes.IsError || normRes.Content[0].Text != wantNormErr {
+		t.Fatalf("normal session ace_parent_context got isErr=%v text=%q, want %q", normRes.IsError, normRes.Content[0].Text, wantNormErr)
+	}
+	if parentProv.calls.Load() != 0 {
+		t.Fatalf("parentProv.calls = %d after normal session denial, want 0", parentProv.calls.Load())
+	}
+	if r := callMCPTool(t, srv, sideSID, "ace_parent_context", map[string]any{}); r.IsError {
+		t.Fatalf("side ace_parent_context default failed: %s", r.Content[0].Text)
+	}
+	if parentProv.calls.Load() != 1 || parentProv.lastReq != (mcp.ParentContextRequest{
+		ParentSessionID: normalSID, Section: "overview", AfterSeq: 0, Limit: 40,
+	}) {
+		t.Fatalf("unexpected default parent context req: calls=%d req=%+v", parentProv.calls.Load(), parentProv.lastReq)
+	}
+	if r := callMCPTool(t, srv, sideSID, "ace_parent_context", map[string]any{"section": "events", "after_seq": 12, "limit": 999}); r.IsError {
+		t.Fatalf("side ace_parent_context events failed: %s", r.Content[0].Text)
+	}
+	if parentProv.lastReq != (mcp.ParentContextRequest{
+		ParentSessionID: normalSID, Section: "events", AfterSeq: 12, Limit: 200,
+	}) {
+		t.Fatalf("unexpected clamped parent context req: %+v", parentProv.lastReq)
+	}
+	if r := callMCPTool(t, srv, sideSID, "ace_parent_context", map[string]any{"section": "checkpoints", "limit": 0}); r.IsError {
+		t.Fatalf("side ace_parent_context limit=0 failed: %s", r.Content[0].Text)
+	}
+	if parentProv.lastReq.Limit != 1 || parentProv.lastReq.Section != "checkpoints" {
+		t.Fatalf("expected limit clamped to 1 for checkpoints, got %+v", parentProv.lastReq)
+	}
+	beforeCalls := parentProv.calls.Load()
+	for _, badArgs := range []map[string]any{
+		{"section": "secrets"},
+		{"session_id": "other-session"},
+		{"parent_session_id": "other-session"},
+		{"section": "events", "after_seq": -1},
+	} {
+		if r := callMCPTool(t, srv, sideSID, "ace_parent_context", badArgs); !r.IsError {
+			t.Fatalf("ace_parent_context %v unexpectedly succeeded: %s", badArgs, r.Content[0].Text)
+		}
+	}
+	if parentProv.calls.Load() != beforeCalls {
+		t.Fatalf("parentProv.calls incremented on rejected args: got %d, want %d", parentProv.calls.Load(), beforeCalls)
+	}
+
+	// 5. ace_read and read-only ace_shell succeed; mutating ace_shell is denied by Policy Broker even after UpdateSessionPolicy.
+	if r := callMCPTool(t, srv, sideSID, "ace_read", map[string]any{"path": "note.txt"}); r.IsError || r.Content[0].Text != "side session note\n" {
+		t.Fatalf("side ace_read failed: isErr=%v text=%q", r.IsError, r.Content[0].Text)
+	}
+	srv.UpdateSessionPolicy(sideSID, func(pc *policy.SessionContext) {
+		pc.Mode = "act"
+		pc.EditStrategyMode = edit.ModeFuzzy4Stage
+		pc.BlockShellFileMutation = false
+	})
+	if r := callMCPTool(t, srv, sideSID, "ace_shell", map[string]any{"cmd": "cat note.txt"}); r.IsError || r.Content[0].Text != "side session note\n" {
+		t.Fatalf("side read-only ace_shell failed: isErr=%v text=%q", r.IsError, r.Content[0].Text)
+	}
+	for _, mutCmd := range []string{"rm note.txt", "touch pwn.txt", "echo bad > note.txt"} {
+		if r := callMCPTool(t, srv, sideSID, "ace_shell", map[string]any{"cmd": mutCmd}); !r.IsError {
+			t.Fatalf("side mutating ace_shell %q unexpectedly succeeded: %s", mutCmd, r.Content[0].Text)
+		}
+	}
+	if got, err := os.ReadFile(notePath); err != nil || string(got) != "side session note\n" {
+		t.Fatalf("note.txt mutated by side ace_shell: (%q, %v)", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(wt, "pwn.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pwn.txt created by side ace_shell: %v", err)
+	}
+}
+
+type sideScopedSwarmController struct {
+	stubSwarmController
+	mu       sync.Mutex
+	runsByID map[string]mcp.SwarmRunInfo
+}
+
+func (s *sideScopedSwarmController) GetRun(_ context.Context, runID string, includeEntries bool, sinceSeq int64, limit int) (mcp.SwarmRunInfo, error) {
+	s.getCalls.Add(1)
+	s.mu.Lock()
+	s.lastGetRunID = runID
+	s.lastGetIncludeEntries = includeEntries
+	s.lastGetSinceSeq = sinceSeq
+	s.lastGetLimit = limit
+	info, ok := s.runsByID[runID]
+	s.mu.Unlock()
+	if !ok {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("swarm run %q not found", runID)
+	}
+	return info, nil
+}
+
+func TestMCPSideSessionFlowSwarmIDORAndAutoTitleInterval(t *testing.T) {
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	parentSID := "01JTESTSESSION000000000001"
+	otherSID := "01JOTHERSESSION00000000002"
+
+	flowCtrl := &sideScopedFlowController{
+		runsByID: map[string]mcp.FlowRunInfo{
+			"flow-parent": {ID: "flow-parent", OriginSessionID: &parentSID, Title: "Parent Flow", Status: "running"},
+			"flow-other":  {ID: "flow-other", OriginSessionID: &otherSID, Title: "Other Flow", Status: "running"},
+			"flow-nil":    {ID: "flow-nil", OriginSessionID: nil, Title: "Orphan Flow", Status: "running"},
+		},
+		activeBySession: map[string]string{
+			parentSID: "flow-parent",
+		},
+	}
+	swarmCtrl := &sideScopedSwarmController{
+		runsByID: map[string]mcp.SwarmRunInfo{
+			"swarm-parent": {ID: "swarm-parent", OriginSessionID: &parentSID, Title: "Parent Swarm", Status: "completed"},
+			"swarm-other":  {ID: "swarm-other", OriginSessionID: &otherSID, Title: "Other Swarm", Status: "completed"},
+			"swarm-nil":    {ID: "swarm-nil", OriginSessionID: nil, Title: "Orphan Swarm", Status: "completed"},
+		},
+	}
+	adminCtrl := &stubWorkspaceAdminController{}
+	parentProv := &stubParentContextProvider{}
+
+	srv, _, _, normalSID, _, wt := setupMCPFixture(
+		t, stdProf, false, &stubExec{},
+		mcp.WithFlowController(flowCtrl),
+		mcp.WithSwarmController(swarmCtrl),
+		mcp.WithWorkspaceAdminController(adminCtrl),
+		mcp.WithParentContextProvider(parentProv),
+	)
+	// Make normal session interactive for ace_settings_update test.
+	const actSID = "01JACTINTERACTIVE000000001"
+	projID := "proj-1"
+	if err := srv.RegisterSession(actSID, "tok-act", &mcp.SessionState{
+		Policy:      policy.SessionContext{SessionID: actSID, PrimaryProjectID: &projID, WorktreePath: wt, Mode: "act", EditStrategyMode: edit.ModeFuzzy4Stage},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession(act): %v", err)
+	}
+
+	const sideSID = "01JSIDESESSION000000000002"
+	if err := srv.RegisterSession(sideSID, "tok-side-2", &mcp.SessionState{
+		Policy:          policy.SessionContext{SessionID: sideSID, PrimaryProjectID: &projID, WorktreePath: wt, Mode: "ask_plan", EditStrategyMode: edit.ModeReadOnly, BlockShellFileMutation: true},
+		Profile:         stdProf,
+		TurnSeq:         1,
+		Interactive:     true,
+		IsSideSession:   true,
+		ParentSessionID: normalSID,
+	}); err != nil {
+		t.Fatalf("RegisterSession(side): %v", err)
+	}
+
+	// 1. ace_flow_list ALWAYS forces originSessionID = ParentSessionID even when origin_session_only=false.
+	if r := callMCPTool(t, srv, sideSID, "ace_flow_list", map[string]any{"origin_session_only": false}); r.IsError {
+		t.Fatalf("side ace_flow_list failed: %s", r.Content[0].Text)
+	}
+	if flowCtrl.lastListOriginSID != normalSID {
+		t.Fatalf("side ace_flow_list originSessionID = %q, want %q", flowCtrl.lastListOriginSID, normalSID)
+	}
+
+	// 2. ace_flow_get succeeds for parent run (explicit and default active run) and blocks cross-session/nil runs.
+	if r := callMCPTool(t, srv, sideSID, "ace_flow_get", map[string]any{"run_id": "flow-parent"}); r.IsError {
+		t.Fatalf("side ace_flow_get(flow-parent) failed: %s", r.Content[0].Text)
+	}
+	if r := callMCPTool(t, srv, sideSID, "ace_flow_get", map[string]any{}); r.IsError {
+		t.Fatalf("side ace_flow_get(default) failed: %s", r.Content[0].Text)
+	}
+	if flowCtrl.lastActiveSID != normalSID {
+		t.Fatalf("side ace_flow_get default ActiveRunForSession = %q, want %q", flowCtrl.lastActiveSID, normalSID)
+	}
+	for _, badRunID := range []string{"flow-other", "flow-nil"} {
+		res := callMCPTool(t, srv, sideSID, "ace_flow_get", map[string]any{"run_id": badRunID})
+		want := "ace_flow_get: flow run is not accessible from this side session"
+		if !res.IsError || res.Content[0].Text != want {
+			t.Fatalf("side ace_flow_get(%s) got isErr=%v text=%q, want %q", badRunID, res.IsError, res.Content[0].Text, want)
+		}
+	}
+
+	// 3. ace_swarm_list ALWAYS forces originSessionID = ParentSessionID even when origin_session_only=false.
+	if r := callMCPTool(t, srv, sideSID, "ace_swarm_list", map[string]any{"origin_session_only": false}); r.IsError {
+		t.Fatalf("side ace_swarm_list failed: %s", r.Content[0].Text)
+	}
+	if swarmCtrl.lastListOriginSession != normalSID {
+		t.Fatalf("side ace_swarm_list originSessionID = %q, want %q", swarmCtrl.lastListOriginSession, normalSID)
+	}
+
+	// 4. ace_swarm_get succeeds for parent run and blocks cross-session/nil runs.
+	if r := callMCPTool(t, srv, sideSID, "ace_swarm_get", map[string]any{"run_id": "swarm-parent"}); r.IsError {
+		t.Fatalf("side ace_swarm_get(swarm-parent) failed: %s", r.Content[0].Text)
+	}
+	for _, badRunID := range []string{"swarm-other", "swarm-nil"} {
+		res := callMCPTool(t, srv, sideSID, "ace_swarm_get", map[string]any{"run_id": badRunID})
+		want := "ace_swarm_get: swarm run is not accessible from this side session"
+		if !res.IsError || res.Content[0].Text != want {
+			t.Fatalf("side ace_swarm_get(%s) got isErr=%v text=%q, want %q", badRunID, res.IsError, res.Content[0].Text, want)
+		}
+	}
+
+	// 5. Side session missing ParentSessionID fails closed across parent-scoped tools.
+	const orphanSideSID = "01JSIDESESSIONORPHAN000001"
+	if err := srv.RegisterSession(orphanSideSID, "tok-side-orphan", &mcp.SessionState{
+		Policy:        policy.SessionContext{SessionID: orphanSideSID, WorktreePath: wt},
+		Profile:       stdProf,
+		IsSideSession: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession(orphan side): %v", err)
+	}
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"ace_parent_context", map[string]any{}},
+		{"ace_flow_list", map[string]any{}},
+		{"ace_flow_get", map[string]any{"run_id": "flow-parent"}},
+		{"ace_swarm_list", map[string]any{}},
+		{"ace_swarm_get", map[string]any{"run_id": "swarm-parent"}},
+	} {
+		if r := callMCPTool(t, srv, orphanSideSID, tc.tool, tc.args); !r.IsError {
+			t.Fatalf("orphan side %s unexpectedly succeeded: %s", tc.tool, r.Content[0].Text)
+		}
+	}
+
+	// 6. auto_title_interval schema, valid forwarding, and out-of-range rejection on ace_settings_update.
+	var settingsDef mcp.ToolDefinition
+	for _, d := range srv.ListToolsForSession(actSID) {
+		if d.Name == "ace_settings_update" {
+			settingsDef = d
+			break
+		}
+	}
+	if !strings.Contains(settingsDef.Description, "auto_title_interval") {
+		t.Fatalf("ace_settings_update description missing auto_title_interval: %q", settingsDef.Description)
+	}
+	props := settingsDef.InputSchema["properties"].(map[string]any)
+	atiProp, ok := props["auto_title_interval"].(map[string]any)
+	if !ok || atiProp["type"] != "integer" || atiProp["minimum"] != 0 || atiProp["maximum"] != 50 {
+		t.Fatalf("unexpected auto_title_interval schema: %+v", atiProp)
+	}
+	for _, validVal := range []int{0, 5, 50} {
+		if r := callMCPTool(t, srv, actSID, "ace_settings_update", map[string]any{"auto_title_interval": validVal}); r.IsError {
+			t.Fatalf("ace_settings_update auto_title_interval=%d failed: %s", validVal, r.Content[0].Text)
+		}
+		if adminCtrl.lastSettingsPatch.AutoTitleInterval == nil || *adminCtrl.lastSettingsPatch.AutoTitleInterval != validVal {
+			t.Fatalf("lastSettingsPatch.AutoTitleInterval = %v, want %d", adminCtrl.lastSettingsPatch.AutoTitleInterval, validVal)
+		}
+	}
+	beforeUpdates := adminCtrl.updateSettingsCalls.Load()
+	for _, invalidVal := range []int{-1, 51} {
+		if r := callMCPTool(t, srv, actSID, "ace_settings_update", map[string]any{"auto_title_interval": invalidVal}); !r.IsError {
+			t.Fatalf("ace_settings_update auto_title_interval=%d unexpectedly succeeded: %s", invalidVal, r.Content[0].Text)
+		}
+	}
+	if adminCtrl.updateSettingsCalls.Load() != beforeUpdates {
+		t.Fatalf("updateSettingsCalls incremented on invalid auto_title_interval: got %d, want %d", adminCtrl.updateSettingsCalls.Load(), beforeUpdates)
+	}
+}

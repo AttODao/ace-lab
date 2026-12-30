@@ -993,6 +993,8 @@ const (
 	FeatureSlotHandoff       = "handoff"
 	FeatureSlotAdjudicator   = "adjudicator"
 	FeatureSlotReflect       = "reflect"
+	FeatureSlotSideSession   = "side_session"
+	FeatureSlotAutoTitle     = "auto_title"
 )
 
 // AllFeatureSlots lists all canonical feature slots in deterministic display order.
@@ -1008,18 +1010,20 @@ var AllFeatureSlots = []string{
 	FeatureSlotHandoff,
 	FeatureSlotAdjudicator,
 	FeatureSlotReflect,
+	FeatureSlotSideSession,
+	FeatureSlotAutoTitle,
 }
 
 // BaselineRoleForFeatureSlot maps a feature slot to its baseline routing RoleID.
 func BaselineRoleForFeatureSlot(slot string) (RoleID, bool) {
 	switch slot {
-	case FeatureSlotChat, FeatureSlotFlowAgent:
+	case FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotSideSession:
 		return RoleImplementer, true
 	case FeatureSlotArchitect, FeatureSlotSwarmAnchor, FeatureSlotHandoff:
 		return RoleArchitect, true
 	case FeatureSlotReview, FeatureSlotVisualInspect, FeatureSlotFlowSelector, FeatureSlotAdjudicator, FeatureSlotReflect:
 		return RoleReviewer, true
-	case FeatureSlotSwarmLens:
+	case FeatureSlotSwarmLens, FeatureSlotAutoTitle:
 		return RoleFast, true
 	default:
 		return "", false
@@ -1036,7 +1040,9 @@ func FeatureSlotAllowsReadOnly(slot string) bool {
 		FeatureSlotFlowSelector,
 		FeatureSlotHandoff,
 		FeatureSlotAdjudicator,
-		FeatureSlotReflect:
+		FeatureSlotReflect,
+		FeatureSlotSideSession,
+		FeatureSlotAutoTitle:
 		return true
 	default:
 		return false
@@ -1327,6 +1333,13 @@ const (
 	MaxUserCacheRetentionHours = 2160
 )
 
+// Defaults and upper bounds for automatic session titling interval in UserSettings
+// (0 disables auto-titling; 1..MaxUserAutoTitleInterval updates on the 1st send and every N sends thereafter).
+const (
+	DefaultAutoTitleInterval = 2
+	MaxUserAutoTitleInterval = 50
+)
+
 // UserSettings stores persisted user interface and agent preference settings.
 type UserSettings struct {
 	Theme                         string                          `json:"theme"`
@@ -1361,6 +1374,7 @@ type UserSettings struct {
 	AutoMacroSynthesis            bool                            `json:"auto_macro_synthesis"`
 	PruneIdleEpochs               int                             `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled            bool                            `json:"review_swarm_enabled"`
+	AutoTitleInterval             int                             `json:"auto_title_interval"`
 	FeatureModels                 map[string]FeatureModelOverride `json:"feature_models"`
 	PluginEnabled                 map[string]bool                 `json:"plugin_enabled"`
 }
@@ -1400,6 +1414,7 @@ func DefaultUserSettings() UserSettings {
 		AutoMacroSynthesis:            true,
 		PruneIdleEpochs:               0,
 		ReviewSwarmEnabled:            true,
+		AutoTitleInterval:             DefaultAutoTitleInterval,
 		FeatureModels:                 map[string]FeatureModelOverride{},
 		PluginEnabled:                 map[string]bool{},
 	}
@@ -1583,6 +1598,19 @@ func IsValidCacheRetentionHours(n int) bool {
 // (0 means inherit DaemonConfig.Learning.PruneIdleEpochs; otherwise 10..1000).
 func IsValidPruneIdleEpochs(n int) bool {
 	return n == 0 || (10 <= n && n <= 1000)
+}
+
+// IsValidAutoTitleInterval reports whether n is a valid automatic session titling interval
+// (0 disables auto-titling; 1..MaxUserAutoTitleInterval updates on the 1st send and every N sends thereafter).
+func IsValidAutoTitleInterval(n int) bool {
+	return 0 <= n && n <= MaxUserAutoTitleInterval
+}
+
+// ShouldAutoTitleOnSendCount reports whether automatic session titling should trigger on
+// the 1-based chat sendCount for the given interval (0 disables auto-titling; interval=N
+// triggers on send counts 1, 1+N, 1+2N, ...).
+func ShouldAutoTitleOnSendCount(interval, sendCount int) bool {
+	return interval > 0 && sendCount >= 1 && (sendCount-1)%interval == 0
 }
 
 // EffectiveFlowSessionRetentionSec returns the effective flow session retention TTL in seconds.
@@ -1803,6 +1831,9 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidPruneIdleEpochs(out.PruneIdleEpochs) {
 		out.PruneIdleEpochs = 0
+	}
+	if !IsValidAutoTitleInterval(out.AutoTitleInterval) {
+		out.AutoTitleInterval = def.AutoTitleInterval
 	}
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for slot, ov := range s.FeatureModels {

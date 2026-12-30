@@ -561,6 +561,9 @@ func (s *Server) updateSessionProjects(ctx context.Context, sessionID string, pr
 		}
 		return nil, http.StatusInternalServerError, "db_error", err
 	}
+	if isSideSessionRow(row) {
+		return nil, http.StatusUnprocessableEntity, "side_session_read_only", errors.New("side sessions inherit projects from their parent session and cannot be modified directly")
+	}
 
 	var curPrimary *string
 	if row.PrimaryProjectID != nil && *row.PrimaryProjectID != "" {
@@ -3156,6 +3159,7 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		AutoMacroSynthesis:            req.AutoMacroSynthesis,
 		PruneIdleEpochs:               req.PruneIdleEpochs,
 		ReviewSwarmEnabled:            req.ReviewSwarmEnabled,
+		AutoTitleInterval:             req.AutoTitleInterval,
 		PluginEnabled:                 req.PluginEnabled,
 		FeatureModels:                 req.FeatureModels,
 	}

@@ -1485,6 +1485,7 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.FullAutoConsolidate != want.FullAutoConsolidate ||
 		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
 		got.ReviewSwarmEnabled != want.ReviewSwarmEnabled ||
+		got.AutoTitleInterval != want.AutoTitleInterval ||
 		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
@@ -1536,6 +1537,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			AutoMacroSynthesis: true,
 			PruneIdleEpochs:    0,
 			ReviewSwarmEnabled: true,
+			AutoTitleInterval:  DefaultAutoTitleInterval,
 			FeatureModels:      map[string]FeatureModelOverride{},
 			PluginEnabled:      map[string]bool{},
 		}
@@ -1546,6 +1548,9 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		if !got.ReviewSwarmEnabled {
 			t.Fatal("DefaultUserSettings().ReviewSwarmEnabled = false, want true")
 		}
+		if got.AutoTitleInterval != 2 {
+			t.Fatalf("DefaultUserSettings().AutoTitleInterval = %d, want 2", got.AutoTitleInterval)
+		}
 		if got.PluginEnabled == nil || len(got.PluginEnabled) != 0 {
 			t.Fatalf("DefaultUserSettings().PluginEnabled = %#v, want non-nil empty map", got.PluginEnabled)
 		}
@@ -1554,9 +1559,10 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			FeatureSlotReview, FeatureSlotSwarmLens, FeatureSlotSwarmAnchor,
 			FeatureSlotVisualInspect, FeatureSlotFlowSelector,
 			FeatureSlotHandoff, FeatureSlotAdjudicator, FeatureSlotReflect,
+			FeatureSlotSideSession, FeatureSlotAutoTitle,
 		}
-		if !slices.Equal(AllFeatureSlots, wantAllSlots) {
-			t.Fatalf("AllFeatureSlots = %v, want %v", AllFeatureSlots, wantAllSlots)
+		if len(AllFeatureSlots) != 13 || !slices.Equal(AllFeatureSlots, wantAllSlots) {
+			t.Fatalf("AllFeatureSlots = %v (len=%d), want %v (len=13)", AllFeatureSlots, len(AllFeatureSlots), wantAllSlots)
 		}
 	})
 
@@ -1574,7 +1580,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{"IsValidSendKey", IsValidSendKey, []string{"enter", "ctrl_enter"}, []string{"", "cmd_enter", "shift_enter", "Enter"}},
 			{"IsValidThinkingDisplay", IsValidThinkingDisplay, []string{"collapse_on_reply", "always_expanded", "always_collapsed"}, []string{"", "hidden", "expanded", "collapse"}},
 			{"IsValidFontScale", IsValidFontScale, []string{"compact", "default", "comfortable"}, []string{"", "small", "large", "DEFAULT"}},
-			{"IsValidFeatureSlot", IsValidFeatureSlot, AllFeatureSlots, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens"}},
+			{"IsValidFeatureSlot", IsValidFeatureSlot, AllFeatureSlots, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens", "side-session", "auto-title"}},
 		}
 		for _, tc := range boolCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1607,6 +1613,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{FeatureSlotHandoff, RoleArchitect, true},
 			{FeatureSlotAdjudicator, RoleReviewer, true},
 			{FeatureSlotReflect, RoleReviewer, true},
+			{FeatureSlotSideSession, RoleImplementer, true},
+			{FeatureSlotAutoTitle, RoleFast, true},
 			{"", "", false},
 			{"reviewer", "", false},
 			{"fast", "", false},
@@ -1635,6 +1643,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			HideFlowSessions:  false,
 			NotifyBrowser:     true,
 			NotifySound:       true,
+			AutoTitleInterval: -1,
 			FeatureModels:     nil,
 		}
 		gotInvalid := NormalizeUserSettings(inInvalid)
@@ -3922,6 +3931,7 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 			AutoAdjudicate:            true,
 			AutoMacroSynthesis:        true,
 			ReviewSwarmEnabled:        true,
+			AutoTitleInterval:         DefaultAutoTitleInterval,
 			PruneIdleEpochs:           0,
 			FeatureModels: map[string]FeatureModelOverride{
 				FeatureSlotChat: {Engine: "eng", Model: "m1", BehaviorProfile: "base", Effort: "medium"},
@@ -4900,15 +4910,31 @@ monthly_token_limit = 1000000
 
 func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 	t.Run("FeatureSlotAllowsReadOnly", func(t *testing.T) {
-		for _, slot := range []string{FeatureSlotReview, FeatureSlotSwarmLens} {
+		readOnlySlots := []string{
+			FeatureSlotReview,
+			FeatureSlotSwarmLens,
+			FeatureSlotSwarmAnchor,
+			FeatureSlotVisualInspect,
+			FeatureSlotFlowSelector,
+			FeatureSlotHandoff,
+			FeatureSlotAdjudicator,
+			FeatureSlotReflect,
+			FeatureSlotSideSession,
+			FeatureSlotAutoTitle,
+		}
+		for _, slot := range readOnlySlots {
 			if !FeatureSlotAllowsReadOnly(slot) {
 				t.Fatalf("FeatureSlotAllowsReadOnly(%q) = false, want true", slot)
 			}
 		}
-		for _, slot := range []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, "", "unknown_slot"} {
+		nonReadOnlySlots := []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect}
+		for _, slot := range append(append([]string(nil), nonReadOnlySlots...), "", "unknown_slot") {
 			if FeatureSlotAllowsReadOnly(slot) {
 				t.Fatalf("FeatureSlotAllowsReadOnly(%q) = true, want false", slot)
 			}
+		}
+		if len(readOnlySlots)+len(nonReadOnlySlots) != len(AllFeatureSlots) {
+			t.Fatalf("readOnly (%d) + nonReadOnly (%d) != len(AllFeatureSlots) (%d)", len(readOnlySlots), len(nonReadOnlySlots), len(AllFeatureSlots))
 		}
 	})
 
@@ -4928,6 +4954,11 @@ func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 			{FeatureSlotFlowAgent, RoleImplementer},
 			{FeatureSlotArchitect, RoleArchitect},
 			{FeatureSlotReview, RoleReviewer},
+			{FeatureSlotFlowSelector, RoleReviewer},
+			{FeatureSlotHandoff, RoleArchitect},
+			{FeatureSlotReflect, RoleReviewer},
+			{FeatureSlotSideSession, RoleImplementer},
+			{FeatureSlotAutoTitle, RoleFast},
 		}
 		for _, tc := range cases {
 			got, ok := ResolveFeatureSlotBaseline(b, tc.slot)
@@ -4977,7 +5008,7 @@ func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 		}
 	})
 
-	t.Run("ResolveFeatureBinding read_only profile allowed only on review slots", func(t *testing.T) {
+	t.Run("ResolveFeatureBinding read_only profile allowed only on read-only slots", func(t *testing.T) {
 		b := newFeatureBindingTestBundle(t)
 		readOnlyOverride := FeatureModelOverride{Engine: "eng", Model: "m-impl", BehaviorProfile: "ro"}
 		wantEff := RoleBinding{Engine: "eng", Model: "m-impl", DefaultEffort: "medium", BehaviorProfile: "ro"}
@@ -4987,6 +5018,13 @@ func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 		}{
 			{FeatureSlotReview, b.Routing.Roles[RoleReviewer]},
 			{FeatureSlotSwarmLens, b.Routing.Roles[RoleFast]},
+			{FeatureSlotSwarmAnchor, b.Routing.Roles[RoleArchitect]},
+			{FeatureSlotFlowSelector, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotHandoff, b.Routing.Roles[RoleArchitect]},
+			{FeatureSlotAdjudicator, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotReflect, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotSideSession, b.Routing.Roles[RoleImplementer]},
+			{FeatureSlotAutoTitle, b.Routing.Roles[RoleFast]},
 		}
 		for _, tc := range allowed {
 			settings := DefaultUserSettings()
@@ -5335,7 +5373,7 @@ cache_prune_dirs = ["~/.cache", %q]
 	}
 }
 
-func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
+func TestResolveFeatureSlotFallbacksAndAll13Slots(t *testing.T) {
 	visionTrue := true
 	visionFalse := false
 	bundle := &Bundle{
@@ -5381,9 +5419,22 @@ func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
 		},
 	}
 
-	// Verify specialized baselines across the expanded 11 slots.
-	if !FeatureSlotRequiresVision(FeatureSlotVisualInspect) || FeatureSlotRequiresVision(FeatureSlotReview) {
-		t.Fatal("FeatureSlotRequiresVision must be true only for visual_inspect")
+	// Verify all 13 feature slots resolve cleanly and check specialized baselines.
+	if len(AllFeatureSlots) != 13 {
+		t.Fatalf("len(AllFeatureSlots) = %d, want 13", len(AllFeatureSlots))
+	}
+	for _, slot := range AllFeatureSlots {
+		r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), slot)
+		if !ok {
+			t.Fatalf("ResolveFeatureSlot(%q) = false, want true", slot)
+		}
+		wantVision := slot == FeatureSlotVisualInspect
+		if FeatureSlotRequiresVision(slot) != wantVision {
+			t.Fatalf("FeatureSlotRequiresVision(%q) = %v, want %v", slot, FeatureSlotRequiresVision(slot), wantVision)
+		}
+		if r.Effective != r.Baseline || r.Overridden || r.PrimaryOverridden || r.StaleReason != "" {
+			t.Fatalf("default ResolveFeatureSlot(%q) = %+v, want un-overridden baseline", slot, r)
+		}
 	}
 	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotSwarmAnchor); !ok || r.Baseline.Engine != "eng-b" || r.Baseline.Model != "m-adj" || r.Baseline.DefaultEffort != "medium" {
 		t.Fatalf("swarm_anchor baseline = (ok=%v, %+v), want explore preset anchor eng-b/m-adj@medium", ok, r.Baseline)
@@ -5393,6 +5444,33 @@ func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
 	}
 	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotVisualInspect); !ok || r.Baseline.Model != "m-vision-1" {
 		t.Fatalf("visual_inspect baseline = (ok=%v, %+v), want first vision catalog model m-vision-1 when reviewer lacks vision", ok, r.Baseline)
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotSideSession); !ok || r.BaselineRole != RoleImplementer || r.Baseline != bundle.Routing.Roles[RoleImplementer] {
+		t.Fatalf("side_session baseline = (ok=%v, %+v), want RoleImplementer %+v", ok, r, bundle.Routing.Roles[RoleImplementer])
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotAutoTitle); !ok || r.BaselineRole != RoleFast || r.Baseline != bundle.Routing.Roles[RoleFast] {
+		t.Fatalf("auto_title baseline = (ok=%v, %+v), want RoleFast %+v", ok, r, bundle.Routing.Roles[RoleFast])
+	}
+
+	// Side session and auto_title both permit read_only primary and fallback bindings.
+	roSlotSettings := DefaultUserSettings()
+	roSlotSettings.FeatureModels[FeatureSlotSideSession] = FeatureModelOverride{
+		Engine: "eng-a", Model: "m-rev", Effort: "low",
+		Fallbacks: []FallbackTarget{{Engine: "eng-b", Model: "m-fast", Effort: "low"}},
+	}
+	roSlotSettings.FeatureModels[FeatureSlotAutoTitle] = FeatureModelOverride{
+		Engine: "eng-b", Model: "m-adj", Effort: "medium",
+		Fallbacks: []FallbackTarget{{Engine: "eng-a", Model: "m-rev", Effort: "low"}},
+	}
+	if sr, ok := ResolveFeatureSlot(bundle, roSlotSettings, FeatureSlotSideSession); !ok || !sr.PrimaryOverridden || sr.StaleReason != "" ||
+		sr.Effective.Model != "m-rev" || sr.Effective.BehaviorProfile != "ro" || sr.Effective.DefaultEffort != "low" ||
+		len(sr.ValidFallbacks()) != 1 || sr.ValidFallbacks()[0].Model != "m-fast" {
+		t.Fatalf("side_session read_only override = (ok=%v, %+v), want m-rev@low + fallback m-fast", ok, sr)
+	}
+	if tr, ok := ResolveFeatureSlot(bundle, roSlotSettings, FeatureSlotAutoTitle); !ok || !tr.PrimaryOverridden || tr.StaleReason != "" ||
+		tr.Effective.Model != "m-adj" || tr.Effective.BehaviorProfile != "ro" || tr.Effective.DefaultEffort != "medium" ||
+		len(tr.ValidFallbacks()) != 1 || tr.ValidFallbacks()[0].Model != "m-rev" {
+		t.Fatalf("auto_title read_only override = (ok=%v, %+v), want m-adj@medium + fallback m-rev", ok, tr)
 	}
 
 	// Primary untouched + 2 valid fallbacks + custom efforts must preserve baseline primary while resolving fallbacks.
@@ -5645,4 +5723,178 @@ func TestIsProtectedCachePrunePathAllowsCacheUnderDataDirAndHome(t *testing.T) {
 	} {
 		assertCachePrunePathBlocked(t, cfg, path)
 	}
+}
+
+func TestUserSettingsAutoTitleIntervalAndTriggerSchedule(t *testing.T) {
+	t.Run("defaults and constants", func(t *testing.T) {
+		if DefaultAutoTitleInterval != 2 {
+			t.Fatalf("DefaultAutoTitleInterval = %d, want 2", DefaultAutoTitleInterval)
+		}
+		if MaxUserAutoTitleInterval != 50 {
+			t.Fatalf("MaxUserAutoTitleInterval = %d, want 50", MaxUserAutoTitleInterval)
+		}
+		def := DefaultUserSettings()
+		if def.AutoTitleInterval != 2 {
+			t.Fatalf("DefaultUserSettings().AutoTitleInterval = %d, want 2", def.AutoTitleInterval)
+		}
+	})
+
+	t.Run("IsValidAutoTitleInterval bounds", func(t *testing.T) {
+		cases := []struct {
+			in   int
+			want bool
+		}{
+			{-100, false},
+			{-1, false},
+			{0, true},
+			{1, true},
+			{2, true},
+			{25, true},
+			{50, true},
+			{51, false},
+			{100, false},
+		}
+		for _, tc := range cases {
+			if got := IsValidAutoTitleInterval(tc.in); got != tc.want {
+				t.Fatalf("IsValidAutoTitleInterval(%d) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("legacy partial JSON preserves default and explicit values round-trip", func(t *testing.T) {
+		emptyTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{}`), &emptyTarget); err != nil {
+			t.Fatalf("json.Unmarshal empty: %v", err)
+		}
+		if emptyTarget.AutoTitleInterval != 2 {
+			t.Fatalf("empty JSON AutoTitleInterval = %d, want 2", emptyTarget.AutoTitleInterval)
+		}
+
+		partialTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{"theme":"tokyo-night","send_key":"ctrl_enter"}`), &partialTarget); err != nil {
+			t.Fatalf("json.Unmarshal partial: %v", err)
+		}
+		if partialTarget.AutoTitleInterval != 2 {
+			t.Fatalf("partial JSON without auto_title_interval = %d, want 2", partialTarget.AutoTitleInterval)
+		}
+		if norm := NormalizeUserSettings(partialTarget); norm.AutoTitleInterval != 2 {
+			t.Fatalf("NormalizeUserSettings(partial).AutoTitleInterval = %d, want 2", norm.AutoTitleInterval)
+		}
+
+		disabledTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{"auto_title_interval":0}`), &disabledTarget); err != nil {
+			t.Fatalf("json.Unmarshal zero: %v", err)
+		}
+		if disabledTarget.AutoTitleInterval != 0 {
+			t.Fatalf("explicit 0 AutoTitleInterval = %d, want 0", disabledTarget.AutoTitleInterval)
+		}
+		if norm := NormalizeUserSettings(disabledTarget); norm.AutoTitleInterval != 0 {
+			t.Fatalf("NormalizeUserSettings(0).AutoTitleInterval = %d, want 0", norm.AutoTitleInterval)
+		}
+
+		orig := DefaultUserSettings()
+		orig.AutoTitleInterval = 7
+		raw, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		roundTrip := DefaultUserSettings()
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("json.Unmarshal round-trip: %v", err)
+		}
+		assertUserSettingsEqual(t, roundTrip, orig)
+	})
+
+	t.Run("NormalizeUserSettings and CloneUserSettings bounds", func(t *testing.T) {
+		cases := []struct {
+			in   int
+			want int
+		}{
+			{-100, DefaultAutoTitleInterval},
+			{-1, DefaultAutoTitleInterval},
+			{0, 0},
+			{1, 1},
+			{2, 2},
+			{15, 15},
+			{50, 50},
+			{51, DefaultAutoTitleInterval},
+			{1000, DefaultAutoTitleInterval},
+		}
+		for _, tc := range cases {
+			in := DefaultUserSettings()
+			in.AutoTitleInterval = tc.in
+			got := NormalizeUserSettings(in)
+			if got.AutoTitleInterval != tc.want {
+				t.Fatalf("NormalizeUserSettings(AutoTitleInterval=%d) = %d, want %d", tc.in, got.AutoTitleInterval, tc.want)
+			}
+			want := DefaultUserSettings()
+			want.AutoTitleInterval = tc.want
+			assertUserSettingsEqual(t, got, want)
+		}
+
+		orig := DefaultUserSettings()
+		orig.AutoTitleInterval = 12
+		cloned := CloneUserSettings(orig)
+		assertUserSettingsEqual(t, cloned, orig)
+		cloned.AutoTitleInterval = 0
+		if orig.AutoTitleInterval != 12 {
+			t.Fatalf("mutating clone changed orig.AutoTitleInterval to %d, want 12", orig.AutoTitleInterval)
+		}
+	})
+
+	t.Run("ShouldAutoTitleOnSendCount exact truth table", func(t *testing.T) {
+		cases := []struct {
+			interval  int
+			sendCount int
+			want      bool
+		}{
+			// Disabled (interval <= 0) never triggers.
+			{0, -1, false},
+			{0, 0, false},
+			{0, 1, false},
+			{0, 2, false},
+			{0, 3, false},
+			{-1, 1, false},
+			{-2, 3, false},
+			// Non-positive send counts never trigger.
+			{1, -1, false},
+			{1, 0, false},
+			{2, -1, false},
+			{2, 0, false},
+			// interval=1 triggers on every send >= 1.
+			{1, 1, true},
+			{1, 2, true},
+			{1, 3, true},
+			{1, 4, true},
+			// interval=2 triggers on 1, 3, 5, 7...
+			{2, 1, true},
+			{2, 2, false},
+			{2, 3, true},
+			{2, 4, false},
+			{2, 5, true},
+			{2, 6, false},
+			{2, 7, true},
+			// interval=3 triggers on 1, 4, 7, 10...
+			{3, 1, true},
+			{3, 2, false},
+			{3, 3, false},
+			{3, 4, true},
+			{3, 5, false},
+			{3, 6, false},
+			{3, 7, true},
+			{3, 10, true},
+			// interval=50 triggers on 1, 51, 101...
+			{50, 1, true},
+			{50, 2, false},
+			{50, 50, false},
+			{50, 51, true},
+			{50, 52, false},
+			{50, 101, true},
+		}
+		for _, tc := range cases {
+			if got := ShouldAutoTitleOnSendCount(tc.interval, tc.sendCount); got != tc.want {
+				t.Fatalf("ShouldAutoTitleOnSendCount(%d, %d) = %v, want %v", tc.interval, tc.sendCount, got, tc.want)
+			}
+		}
+	})
 }

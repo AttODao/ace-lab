@@ -418,6 +418,9 @@ for (const k of htmlKeys) {
 		`id="jump-live-btn"`,
 		`id="sidebar-resizer"`,
 		`id="file-drawer-resizer"`,
+		`id="side-session-toggle-btn"`,
+		`id="side-session-resizer"`,
+		`id="side-session-drawer"`,
 		`id="inspector-resizer"`,
 		`id="dag-canvas"`,
 		`id="now-divider"`,
@@ -19395,13 +19398,13 @@ const elements = new Map();
 const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
 const listeners = {};
 const patches = [];
-const allSlots = ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector', 'handoff', 'adjudicator', 'reflect'];
+const allSlots = ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector', 'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'];
 const availModels = [
   { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'rw', read_only: false, vision: false, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
   { engine_id: 'eng-2', model_id: 'model-v1', display_name: 'Model V1', behavior_profile_id: 'rw', read_only: false, vision: true, efforts: ['low', 'high'], default_effort: 'high' },
   { engine_id: 'eng-2', model_id: 'model-v2', display_name: 'Model V2', behavior_profile_id: 'ro', read_only: true, vision: true, efforts: ['low', 'medium'], default_effort: 'low' }
 ];
-let fixtureSettings = { theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act', default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'comfortable', code_wrap: false, hide_flow_sessions: true, notify_browser: false, notify_sound: false, feature_models: {} };
+let fixtureSettings = { theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act', default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'comfortable', code_wrap: false, hide_flow_sessions: true, auto_title_interval: 2, notify_browser: false, notify_sound: false, feature_models: {} };
 let rev = 1;
 const clone = (o) => JSON.parse(JSON.stringify(o));
 function buildSlots() {
@@ -19436,6 +19439,7 @@ const ctx = {
       const patch = JSON.parse(opts.body);
       patches.push(patch);
       if (patch.ui_language) fixtureSettings.ui_language = patch.ui_language;
+      if (patch.auto_title_interval !== undefined) fixtureSettings.auto_title_interval = patch.auto_title_interval;
       if (patch.feature_models) {
         for (const [k, v] of Object.entries(patch.feature_models)) {
           if (v === null) delete fixtureSettings.feature_models[k];
@@ -19497,10 +19501,59 @@ const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => 
   assert(!vPop.includes('data-model-id="model-a"'), 'visual_inspect picker must filter out non-vision model-a');
   assert(vPop.includes('data-model-id="model-v1"') && vPop.includes('data-model-id="model-v2"'), 'visual_inspect picker must include vision models');
 
-  // Japanese locale renders フォールバックしない.
+  // side_session and auto_title primary pickers must permit read-only model-v2.
+  for (const roSlot of ['side_session', 'auto_title']) {
+    clickAction({ action: 'settings-open-model', slot: roSlot });
+    const roPop = getEl('popover-host').innerHTML;
+    assert(roPop.includes('data-model-id="model-a"'), roSlot + ' picker must include writable model-a');
+    assert(roPop.includes('data-model-id="model-v2"'), roSlot + ' picker must permit read-only model-v2');
+  }
+
+  // Behavior section: auto_title_interval default 2, stepper updates, 0 shows Off, invalid rejected, reset restores 2.
+  const initHtml = getEl('settings-host').innerHTML;
+  assert(initHtml.includes('id="settings-behavior-auto-title-interval"'), 'Behavior section missing auto_title_interval input');
+  assert(initHtml.includes('value="2"'), 'auto_title_interval default must be 2');
+  assert(initHtml.includes('1st + every 2 sends'), 'auto_title_interval summary must show 1st + every 2 sends');
+  assert(!initHtml.includes('data-action="settings-reset-auto-title-interval"'), 'reset button hidden when auto_title_interval is at default 2');
+
+  clickAction({ action: 'settings-step-auto-title-interval', dir: '1', cur: '2' });
+  await flush();
+  assert.strictEqual(patches[patches.length - 1].auto_title_interval, 3, 'stepping up from 2 must PATCH auto_title_interval=3');
+  assert(getEl('settings-host').innerHTML.includes('data-action="settings-reset-auto-title-interval"'), 'reset button must appear when overridden to 3');
+
+  const changeAutoTitle = (val) => {
+    const inp = Object.assign(makeEl('settings-behavior-auto-title-interval', 'input'), {
+      value: String(val),
+      dataset: { settingsBehaviorField: 'auto_title_interval' }
+    });
+    (listeners.change || []).forEach(fn => fn({ target: inp }));
+    return inp;
+  };
+  changeAutoTitle('0');
+  await flush();
+  assert.strictEqual(patches[patches.length - 1].auto_title_interval, 0, 'changing input to 0 must PATCH auto_title_interval=0');
+  const offHtml = getEl('settings-host').innerHTML;
+  assert(offHtml.includes('<span class="settings-unit">Off</span>'), 'auto_title_interval=0 must display Off unit');
+  assert(offHtml.includes('Off · Default: 2'), 'auto_title_interval=0 provenance must display Off · Default: 2');
+
+  const patchCountBeforeInvalid = patches.length;
+  const badInp = changeAutoTitle('99');
+  await flush();
+  assert.strictEqual(patches.length, patchCountBeforeInvalid, 'out-of-range auto_title_interval must not send PATCH');
+  assert.strictEqual(badInp.value, '0', 'out-of-range auto_title_interval input must revert to current value');
+
+  // Japanese locale renders フォールバックしない and オフ.
   AceLab.state.settings.ui_language = 'ja';
   AceLab.renderSettingsView();
-  assert(getEl('settings-host').innerHTML.includes('フォールバックしない'), 'JA label フォールバックしない missing when no_fallback active');
+  const jaHtml = getEl('settings-host').innerHTML;
+  assert(jaHtml.includes('フォールバックしない'), 'JA label フォールバックしない missing when no_fallback active');
+  assert(jaHtml.includes('オフ'), 'JA label オフ missing when auto_title_interval is 0');
+  assert(jaHtml.includes('サイドセッション') && jaHtml.includes('自動タイトル生成'), 'JA labels for side_session and auto_title slots missing');
+
+  clickAction({ action: 'settings-reset-auto-title-interval' });
+  await flush();
+  assert.strictEqual(patches[patches.length - 1].auto_title_interval, 2, 'reset must PATCH auto_title_interval=2');
+  assert(!getEl('settings-host').innerHTML.includes('data-action="settings-reset-auto-title-interval"'), 'reset button hidden after restoring default 2');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
 `
@@ -19937,6 +19990,751 @@ const clickAction = (dataset, anchor) => (listeners.click || []).forEach(fn => f
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA duplicate-session draft idempotency test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPASideSessionAndCopySessionID(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, f) => { if (f === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (f) s.add(x); else s.delete(x); return Boolean(f); },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false, disabled: false,
+    style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 400, clientWidth: 1280,
+    classList: makeClassList(), className: '', children: [],
+    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); }, addEventListener() {}, removeEventListener() {},
+    focus() {}, contains(o) { return o === this; }, closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 100, right: 320, top: 80, bottom: 112, width: 220, height: 32 }; }
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const clipboardWrites = [];
+let activeWS = null;
+class FakeWebSocket {
+  constructor(url) { this.url = url; this.readyState = 1; this._listeners = {}; activeWS = this; }
+  addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); }
+  close() { this.readyState = 3; }
+  emitMessage(frameObj) { const raw = JSON.stringify(frameObj); for (const fn of (this._listeners.message || [])) fn({ data: raw }); }
+}
+
+const fetchCalls = [];
+const parentSessions = new Map([
+  ['parent-1', { id: 'parent-1', primary_project_id: null, title: 'Parent One', attention_state: 'idle', turn_count: 1, mode: 'act', unattended_mode: false, model_id: 'model-a', engine_id: 'eng-1' }],
+  ['parent-2', { id: 'parent-2', primary_project_id: null, title: 'Parent Two', attention_state: 'idle', turn_count: 1, mode: 'act', unattended_mode: false, model_id: 'model-a', engine_id: 'eng-1' }]
+]);
+const sideSlot = { slot: 'side_session', overridden: false, baseline: { engine_id: 'eng-1', model_id: 'model-ro', display_name: 'Model RO' }, effective: { engine_id: 'eng-1', model_id: 'model-ro', display_name: 'Model RO' } };
+let sideSeq = 0;
+const sideStore = new Map();
+const sideById = new Map();
+const mkResp = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => 'application/json' }, json: async () => obj, text: async () => JSON.stringify(obj) });
+
+const ctx = {
+  console, URL, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error, Promise,
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  navigator: { language: 'en-US', languages: ['en-US'], clipboard: { writeText: async (txt) => { clipboardWrites.push(String(txt)); } } },
+  WebSocket: FakeWebSocket,
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const rawBody = opts && opts.body !== undefined ? String(opts.body) : '';
+    let parsedBody = null;
+    if (rawBody) { try { parsedBody = JSON.parse(rawBody); } catch (_e) { parsedBody = null; } }
+    fetchCalls.push({ url: String(url), method, json: parsedBody });
+
+    if (String(url).startsWith('/api/v1/bootstrap')) {
+      return mkResp({
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 2, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 }, quota: [], offload_leases: [],
+        available_models: [
+          { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'rw', read_only: false, vision: false, efforts: ['medium'], default_effort: 'medium' },
+          { engine_id: 'eng-1', model_id: 'model-ro', display_name: 'Model RO', behavior_profile_id: 'ro', read_only: true, vision: false, efforts: ['low'], default_effort: 'low' }
+        ],
+        settings: { theme: 'everforest-dark', ui_language: 'en', default_mode: 'act', default_unattended: false, send_key: 'enter', auto_title_interval: 2 },
+        settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: Array.from(parentSessions.values()) },
+        active_flows: [], prompt_drafts: [], session_inputs: {}, events_delta: [], latest_seq: 1
+      });
+    }
+    const sideMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)\/side-session$/);
+    if (sideMatch) {
+      const pid = decodeURIComponent(sideMatch[1]);
+      if (method === 'GET') {
+        const entry = sideStore.get(pid);
+        if (!entry) return mkResp({ exists: false, parent_session_id: pid, configured_slot: sideSlot, events: [] });
+        return mkResp({ exists: true, parent_session_id: pid, session: entry.session, events: entry.events.slice(), configured_slot: sideSlot });
+      }
+      if (method === 'POST') {
+        const isReset = Boolean(parsedBody && parsedBody.reset === true);
+        if (!isReset && sideStore.has(pid)) {
+          const ex = sideStore.get(pid);
+          return mkResp({ exists: true, parent_session_id: pid, session: ex.session, events: ex.events.slice(), configured_slot: sideSlot });
+        }
+        const sid = 'side-' + (++sideSeq);
+        const sess = { id: sid, parent_session_id: pid, source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 0, engine_id: 'eng-1', model_id: 'model-ro' };
+        const entry = { session: sess, events: [] };
+        sideStore.set(pid, entry);
+        sideById.set(sid, entry);
+        return mkResp({ exists: true, parent_session_id: pid, session: sess, events: [], configured_slot: sideSlot }, 201);
+      }
+    }
+    const msgMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)\/messages$/);
+    if (msgMatch && method === 'POST') {
+      const sid = decodeURIComponent(msgMatch[1]);
+      const entry = sideById.get(sid);
+      if (entry) {
+        entry.session.attention_state = 'running';
+        entry.session.turn_count = (entry.session.turn_count || 0) + 1;
+        entry.events.push({ seq: 100 + entry.events.length + 1, session_id: sid, kind: 'user_message', summary_text: parsedBody.content });
+      }
+      return mkResp({ ok: true }, 200);
+    }
+    if (String(url).includes('/files')) return mkResp({ root_id: 'worktree', path: '', parent_path: '', entries: [], roots: [{ id: 'worktree', label: 'Worktree' }] });
+    if (String(url).includes('/evidence')) return mkResp({});
+    const sessMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)/);
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      return mkResp({ session: parentSessions.get(sid) || { id: sid, title: sid, attention_state: 'idle', turn_count: 0 }, events: [], checkpoints: [], prompt_queue: [] });
+    }
+    return mkResp({});
+  },
+  document: {
+    readyState: 'complete', hidden: false, documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl, querySelector: () => null, querySelectorAll: () => [],
+    createElement: (tag) => makeEl('', tag),
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800, location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} }, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 800, addEventListener() {} }, addEventListener() {}
+  }
+};
+ctx.window.document = ctx.document;
+ctx.window.localStorage = ctx.localStorage;
+ctx.window.fetch = ctx.fetch;
+ctx.window.navigator = ctx.navigator;
+vm.createContext(ctx);
+for (const p of scriptFiles) vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
+
+const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+const clickAction = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
+  target: { closest: (sel) => sel === '[data-action]' ? Object.assign(anchor || makeEl('btn', 'button'), { dataset }) : null }
+}));
+
+(async () => {
+  await flush();
+  const AceLab = ctx.window.AceLab;
+  assert(activeWS !== null, 'WebSocket must connect');
+  await AceLab.selectSession('parent-1');
+  await flush();
+  // 1. Mutual exclusion between file drawer and side session drawer + GET /side-session fetch.
+  clickAction({ action: 'toggle-files' });
+  await flush();
+  assert.strictEqual(AceLab.state.filePanelOpen, true, 'file drawer must open');
+  assert.strictEqual(getEl('file-drawer').hidden, false, '#file-drawer must be visible');
+
+  clickAction({ action: 'toggle-side-session' });
+  await flush();
+  assert.strictEqual(AceLab.state.sideSessionOpen, true, 'side session must open');
+  assert.strictEqual(getEl('side-session-drawer').hidden, false, '#side-session-drawer must be visible');
+  assert.strictEqual(getEl('side-session-resizer').hidden, false, '#side-session-resizer must be visible');
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'opening side session must close file drawer');
+  assert.strictEqual(getEl('file-drawer').hidden, true, '#file-drawer must be hidden when side session opens');
+  assert(fetchCalls.some(c => c.method === 'GET' && c.url === '/api/v1/sessions/parent-1/side-session'), 'opening side session must GET /api/v1/sessions/parent-1/side-session');
+
+  clickAction({ action: 'toggle-files' });
+  await flush();
+  assert.strictEqual(AceLab.state.filePanelOpen, true, 'file drawer re-opens');
+  assert.strictEqual(AceLab.state.sideSessionOpen, false, 'opening file drawer must close side session');
+  assert.strictEqual(getEl('side-session-drawer').hidden, true, '#side-session-drawer must hide when file drawer opens');
+  assert.strictEqual(getEl('side-session-resizer').hidden, true, '#side-session-resizer must hide when file drawer opens');
+
+  // 2. Escape in chat view closes #side-session-drawer.
+  clickAction({ action: 'toggle-side-session' });
+  await flush();
+  assert.strictEqual(AceLab.state.sideSessionOpen, true, 'side session re-opened');
+  (listeners.keydown || []).forEach(fn => fn({ key: 'Escape', preventDefault() {} }));
+  assert.strictEqual(AceLab.state.sideSessionOpen, false, 'Escape must close side session');
+  assert.strictEqual(getEl('side-session-drawer').hidden, true, '#side-session-drawer hidden after Escape');
+  assert.strictEqual(getEl('side-session-resizer').hidden, true, '#side-session-resizer hidden after Escape');
+
+  // 3. Sending a message lazy-creates side session via POST /side-session and posts mode="ask_plan" to /messages.
+  clickAction({ action: 'toggle-side-session' });
+  await flush();
+  getEl('side-chat-in').value = 'Inspect this session';
+  clickAction({ action: 'side-session-send' });
+  await flush();
+  const createCall = fetchCalls.find(c => c.method === 'POST' && c.url === '/api/v1/sessions/parent-1/side-session' && !(c.json && c.json.reset));
+  assert(createCall, 'sending first side message must lazy-create via POST /api/v1/sessions/parent-1/side-session');
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-1', 'state.sideSessionId must bind to created side-1');
+  const msgCall = fetchCalls.find(c => c.method === 'POST' && c.url === '/api/v1/sessions/side-1/messages');
+  assert(msgCall, 'must POST to /api/v1/sessions/side-1/messages');
+  assert.strictEqual(msgCall.json.content, 'Inspect this session', 'side message content mismatch');
+  assert.strictEqual(msgCall.json.mode, 'ask_plan', 'side message must enforce mode=ask_plan');
+
+  // 4. Live stream_delta frames render incrementally in #ss-live-turn without clobbering #side-chat-in.
+  getEl('side-chat-in').value = 'Unsent follow-up draft';
+  (listeners.input || []).forEach(fn => fn({ target: getEl('side-chat-in') }));
+  activeWS.emitMessage({ type: 'stream_delta', session_id: 'side-1', turn_seq: 1, kind: 'turn_start', payload: { kind: 'turn_start', update_seq: 1 } });
+  activeWS.emitMessage({ type: 'stream_delta', session_id: 'side-1', turn_seq: 1, kind: 'text_delta', payload: { kind: 'text_delta', update_seq: 2, text: 'Chunk A ' } });
+  assert.strictEqual(getEl('ss-live-turn').hidden, false, '#ss-live-turn must be visible during streaming');
+  assert(getEl('ss-live-turn').innerHTML.includes('Chunk A'), '#ss-live-turn must render first delta');
+  assert.strictEqual(getEl('side-chat-in').value, 'Unsent follow-up draft', '#side-chat-in must not be clobbered by delta 1');
+
+  activeWS.emitMessage({ type: 'stream_delta', session_id: 'side-1', turn_seq: 1, kind: 'text_delta', payload: { kind: 'text_delta', update_seq: 3, text: 'Chunk B' } });
+  assert(getEl('ss-live-turn').innerHTML.includes('Chunk A Chunk B'), '#ss-live-turn must append second delta incrementally');
+  assert.strictEqual(getEl('side-chat-in').value, 'Unsent follow-up draft', '#side-chat-in must not be clobbered by delta 2');
+
+  // 5. Completed assistant_message renders quote button and clicking side-session-quote-main copies into #chat-in.
+  sideById.get('side-1').session.attention_state = 'idle';
+  sideById.get('side-1').events.push({ seq: 102, session_id: 'side-1', kind: 'assistant_message', summary_text: 'Try checking embed.go' });
+  activeWS.emitMessage({ type: 'event', session_id: 'side-1', seq: 102, kind: 'assistant_message', summary: 'Try checking embed.go' });
+  await flush();
+  assert.strictEqual(getEl('ss-live-turn').hidden, true, '#ss-live-turn must hide after assistant_message');
+  assert(getEl('ss-messages-list').innerHTML.includes('data-action="side-session-quote-main"'), 'assistant reply must render side-session-quote-main button');
+  assert.strictEqual(getEl('side-chat-in').value, 'Unsent follow-up draft', '#side-chat-in still preserved after completion');
+
+  getEl('chat-in').value = '';
+  clickAction({ action: 'side-session-quote-main', evSeq: '102' });
+  assert.strictEqual(getEl('chat-in').value, 'Try checking embed.go', 'quote button must copy reply into #chat-in');
+  clickAction({ action: 'side-session-quote-main', evSeq: '102' });
+  assert.strictEqual(getEl('chat-in').value, 'Try checking embed.go\n\nTry checking embed.go', 'second quote must append with blank line');
+
+  // 6. Reset sends POST /api/v1/sessions/parent-1/side-session with {reset: true}.
+  clickAction({ action: 'side-session-reset' });
+  await flush();
+  const resetCall = fetchCalls.find(c => c.method === 'POST' && c.url === '/api/v1/sessions/parent-1/side-session' && c.json && c.json.reset === true);
+  assert(resetCall, 'reset must POST {reset: true}');
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-2', 'reset must switch to fresh side-2');
+  assert.strictEqual(AceLab.state.sideSessionEvents.length, 0, 'reset must clear prior side session events');
+
+  // 7. Switching parent session refreshes/clears side session cleanly + JA i18n check.
+  const p2Side = { id: 'side-p2', parent_session_id: 'parent-2', source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 1, engine_id: 'eng-1', model_id: 'model-ro' };
+  sideStore.set('parent-2', { session: p2Side, events: [{ seq: 201, session_id: 'side-p2', kind: 'assistant_message', summary_text: 'Parent 2 side note' }] });
+  sideById.set('side-p2', sideStore.get('parent-2'));
+  await AceLab.selectSession('parent-2');
+  await flush();
+  assert.strictEqual(AceLab.state.sideSessionParentId, 'parent-2', 'sideSessionParentId updated to parent-2');
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-p2', 'sideSessionId switched to side-p2');
+  assert(getEl('ss-messages-list').innerHTML.includes('Parent 2 side note'), 'parent-2 side session events rendered');
+
+  AceLab.state.settings.ui_language = 'ja';
+  AceLab.renderSideSessionDrawer();
+  assert(getEl('ss-head').innerHTML.includes('サイドセッション') && getEl('ss-head').innerHTML.includes('参照専用'), 'JA side session header labels missing');
+  assert(getEl('ss-messages-list').innerHTML.includes('メイン入力欄へ転記'), 'JA quote button label missing');
+
+  AceLab.startLazyDraft(null, true);
+  await flush();
+  assert.strictEqual(AceLab.state.sideSessionParentId, null, 'draft clears sideSessionParentId');
+  assert.strictEqual(AceLab.state.sideSessionId, null, 'draft clears sideSessionId');
+  assert.strictEqual(AceLab.state.sideSessionEvents.length, 0, 'draft clears sideSessionEvents');
+
+  // 8. Copy Session ID in both row context menu and header session dropdown.
+  AceLab.state.settings.ui_language = 'en';
+  await AceLab.selectSession('parent-1');
+  await flush();
+  AceLab.openSessionContextMenu('parent-1', { x: 120, y: 160 });
+  const ctxHtml = getEl('popover-host').innerHTML;
+  assert(ctxHtml.includes('data-action="ctx-copy-session-id" data-sid="parent-1"'), 'row context menu must include ctx-copy-session-id with exact sid');
+  clickAction({ action: 'ctx-copy-session-id', sid: 'parent-1' });
+  await flush();
+  assert.strictEqual(clipboardWrites[clipboardWrites.length - 1], 'parent-1', 'row context menu copy must write exact session ID');
+
+  AceLab.openSessionMenuDropdown(getEl('session-menu-btn'));
+  const hdrHtml = getEl('popover-host').innerHTML;
+  assert(hdrHtml.includes('data-action="ctx-copy-session-id" data-sid="parent-1"'), 'header session dropdown must include ctx-copy-session-id with exact sid');
+  clickAction({ action: 'ctx-copy-session-id', sid: 'parent-1' });
+  await flush();
+  assert.strictEqual(clipboardWrites.length, 2, 'header dropdown copy must invoke clipboard write');
+  assert.strictEqual(clipboardWrites[1], 'parent-1', 'header dropdown copy must write exact session ID');
+
+  AceLab.state.settings.ui_language = 'ja';
+  AceLab.openSessionContextMenu('parent-2', { x: 120, y: 160 });
+  assert(getEl('popover-host').innerHTML.includes('セッションIDをコピー'), 'JA label missing in row context menu');
+  AceLab.openSessionMenuDropdown(getEl('session-menu-btn'));
+  assert(getEl('popover-host').innerHTML.includes('セッションIDをコピー'), 'JA label missing in header session dropdown');
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "side_session_and_copy_id_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA side-session and copy-session-id test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPASideSessionConcurrencyAndRaceGuards(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, f) => { if (f === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (f) s.add(x); else s.delete(x); return Boolean(f); },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false, disabled: false,
+    style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 400, clientWidth: 1280,
+    classList: makeClassList(), className: '', children: [],
+    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); }, addEventListener() {}, removeEventListener() {},
+    focus() {}, contains(o) { return o === this; }, closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 100, right: 320, top: 80, bottom: 112, width: 220, height: 32 }; }
+  };
+}
+function defer() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+class FakeWebSocket {
+  constructor(url) { this.url = url; this.readyState = 1; this._listeners = {}; }
+  addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); }
+  close() { this.readyState = 3; }
+}
+
+const fetchCalls = [];
+const parentSessions = new Map([
+  ['parent-1', { id: 'parent-1', primary_project_id: null, title: 'Parent One', attention_state: 'idle', turn_count: 1, mode: 'act', unattended_mode: false, model_id: 'model-a', engine_id: 'eng-1' }],
+  ['parent-2', { id: 'parent-2', primary_project_id: null, title: 'Parent Two', attention_state: 'idle', turn_count: 1, mode: 'act', unattended_mode: false, model_id: 'model-a', engine_id: 'eng-1' }],
+  ['parent-3', { id: 'parent-3', primary_project_id: null, title: 'Parent Three', attention_state: 'idle', turn_count: 1, mode: 'act', unattended_mode: false, model_id: 'model-a', engine_id: 'eng-1' }]
+]);
+const sideSlot = { slot: 'side_session', overridden: false, baseline: { engine_id: 'eng-1', model_id: 'model-ro', display_name: 'Model RO' }, effective: { engine_id: 'eng-1', model_id: 'model-ro', display_name: 'Model RO' } };
+let sideSeq = 0;
+const sideStore = new Map();
+const sideById = new Map();
+const mkResp = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: { get: () => 'application/json' }, json: async () => JSON.parse(JSON.stringify(obj)), text: async () => JSON.stringify(obj) });
+let getSideOverride = null;
+let postSideOverride = null;
+let postMsgOverride = null;
+
+const ctx = {
+  console, URL, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error, Promise,
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  navigator: { language: 'en-US', languages: ['en-US'], clipboard: { writeText: async () => {} } },
+  WebSocket: FakeWebSocket,
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const rawBody = opts && opts.body !== undefined ? String(opts.body) : '';
+    let parsedBody = null;
+    if (rawBody) { try { parsedBody = JSON.parse(rawBody); } catch (_e) { parsedBody = null; } }
+    fetchCalls.push({ url: String(url), method, json: parsedBody });
+    if (String(url).startsWith('/api/v1/bootstrap')) {
+      return mkResp({
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 3, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 }, quota: [], offload_leases: [],
+        available_models: [
+          { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'rw', read_only: false, vision: false, efforts: ['medium'], default_effort: 'medium' },
+          { engine_id: 'eng-1', model_id: 'model-ro', display_name: 'Model RO', behavior_profile_id: 'ro', read_only: true, vision: false, efforts: ['low'], default_effort: 'low' }
+        ],
+        settings: { theme: 'everforest-dark', ui_language: 'en', default_mode: 'act', default_unattended: false, send_key: 'enter', auto_title_interval: 2 },
+        settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: Array.from(parentSessions.values()) },
+        active_flows: [], prompt_drafts: [], session_inputs: {}, events_delta: [], latest_seq: 1
+      });
+    }
+    const sideMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)\/side-session$/);
+    if (sideMatch) {
+      const pid = decodeURIComponent(sideMatch[1]);
+      if (method === 'GET') {
+        if (getSideOverride) {
+          const custom = getSideOverride(pid);
+          if (custom) return custom;
+        }
+        const entry = sideStore.get(pid);
+        if (!entry) return mkResp({ exists: false, parent_session_id: pid, configured_slot: sideSlot, events: [] });
+        return mkResp({ exists: true, parent_session_id: pid, session: entry.session, events: entry.events.slice(), configured_slot: sideSlot });
+      }
+      if (method === 'POST') {
+        if (postSideOverride) {
+          const custom = postSideOverride(pid, parsedBody);
+          if (custom) return custom;
+        }
+        const isReset = Boolean(parsedBody && parsedBody.reset === true);
+        if (!isReset && sideStore.has(pid)) {
+          const ex = sideStore.get(pid);
+          return mkResp({ exists: true, parent_session_id: pid, session: ex.session, events: ex.events.slice(), configured_slot: sideSlot });
+        }
+        const sid = 'side-' + (++sideSeq);
+        const sess = { id: sid, parent_session_id: pid, source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 0, engine_id: 'eng-1', model_id: 'model-ro' };
+        const entry = { session: sess, events: [] };
+        sideStore.set(pid, entry);
+        sideById.set(sid, entry);
+        return mkResp({ exists: true, parent_session_id: pid, session: sess, events: [], configured_slot: sideSlot }, 201);
+      }
+    }
+    const msgMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)\/messages$/);
+    if (msgMatch && method === 'POST') {
+      const sid = decodeURIComponent(msgMatch[1]);
+      if (postMsgOverride) {
+        const custom = postMsgOverride(sid, parsedBody);
+        if (custom) return custom;
+      }
+      const entry = sideById.get(sid);
+      if (entry) {
+        entry.session.attention_state = 'running';
+        entry.session.turn_count = (entry.session.turn_count || 0) + 1;
+        entry.events.push({ seq: 100 + entry.events.length + 1, session_id: sid, kind: 'user_message', summary_text: parsedBody.content });
+      }
+      return mkResp({ ok: true }, 200);
+    }
+    if (String(url).includes('/files')) return mkResp({ root_id: 'worktree', path: '', parent_path: '', entries: [], roots: [{ id: 'worktree', label: 'Worktree' }] });
+    if (String(url).includes('/evidence')) return mkResp({});
+    const sessMatch = String(url).match(/^\/api\/v1\/sessions\/([^/?]+)/);
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      return mkResp({ session: parentSessions.get(sid) || { id: sid, title: sid, attention_state: 'idle', turn_count: 0 }, events: [], checkpoints: [], prompt_queue: [] });
+    }
+    return mkResp({});
+  },
+  document: {
+    readyState: 'complete', hidden: false, documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl, querySelector: () => null, querySelectorAll: () => [],
+    createElement: (tag) => makeEl('', tag),
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800, location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} }, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 800, addEventListener() {} }, addEventListener() {}
+  }
+};
+ctx.window.document = ctx.document;
+ctx.window.localStorage = ctx.localStorage;
+ctx.window.fetch = ctx.fetch;
+ctx.window.navigator = ctx.navigator;
+vm.createContext(ctx);
+for (const p of scriptFiles) vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
+
+const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+const clickAction = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
+  target: { closest: (sel) => sel === '[data-action]' ? Object.assign(anchor || makeEl('btn', 'button'), { dataset }) : null }
+}));
+
+(async () => {
+  await flush();
+  const AceLab = ctx.window.AceLab;
+  const p2Side = { id: 'side-p2', parent_session_id: 'parent-2', source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 1, engine_id: 'eng-1', model_id: 'model-ro' };
+  sideStore.set('parent-2', { session: p2Side, events: [{ seq: 201, session_id: 'side-p2', kind: 'assistant_message', summary_text: 'Parent 2 note' }] });
+  sideById.set('side-p2', sideStore.get('parent-2'));
+
+  await AceLab.selectSession('parent-1');
+  await flush();
+  // Case 1 (seq:638): Stale GET /side-session (exists: false) before AND during POST /side-session must NOT clobber state or liveTurns.
+  const staleGetBeforeSend = defer();
+  const staleGetDuringCreate = defer();
+  const createDefer1 = defer();
+  const msgDefer1 = defer();
+  let getCount1 = 0;
+  getSideOverride = (pid) => {
+    if (pid !== 'parent-1') return null;
+    getCount1++;
+    if (getCount1 === 1) return staleGetBeforeSend.promise;
+    if (getCount1 === 2) return staleGetDuringCreate.promise;
+    return null;
+  };
+  postSideOverride = (pid, body) => {
+    if (pid === 'parent-1' && !(body && body.reset)) {
+      postSideOverride = null;
+      return createDefer1.promise;
+    }
+    return null;
+  };
+  postMsgOverride = (sid) => {
+    if (sid === 'side-1') {
+      postMsgOverride = null;
+      return msgDefer1.promise;
+    }
+    return null;
+  };
+
+  AceLab.openSideSession();
+  await flush(5);
+  assert.strictEqual(getCount1, 1, 'openSideSession must start initial GET');
+  const sendP1 = AceLab.ensureSideSessionAndSend('Race test prompt');
+  await flush(5);
+  const midRefreshP = AceLab.refreshSideSession();
+  await flush(5);
+  assert.strictEqual(getCount1, 2, 'concurrent refreshSideSession must start 2nd GET during create');
+
+  const side1 = { id: 'side-1', parent_session_id: 'parent-1', source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 0, engine_id: 'eng-1', model_id: 'model-ro' };
+  sideStore.set('parent-1', { session: side1, events: [] });
+  sideById.set('side-1', sideStore.get('parent-1'));
+  createDefer1.resolve(mkResp({ exists: true, parent_session_id: 'parent-1', session: side1, events: [], configured_slot: sideSlot }, 201));
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-1', 'sideSessionId must bind to side-1');
+  assert(Boolean(AceLab.state.liveTurns['side-1']), 'liveTurns[side-1] must exist before stale GET resolves');
+
+  staleGetBeforeSend.resolve(mkResp({ exists: false, parent_session_id: 'parent-1', configured_slot: sideSlot, events: [] }));
+  staleGetDuringCreate.resolve(mkResp({ exists: false, parent_session_id: 'parent-1', configured_slot: sideSlot, events: [] }));
+  await midRefreshP;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-1', 'stale GETs must NOT overwrite state.sideSessionId');
+  assert.strictEqual(AceLab.state.sideSession && AceLab.state.sideSession.id, 'side-1', 'stale GETs must NOT wipe state.sideSession');
+  assert(Boolean(AceLab.state.liveTurns['side-1']), 'stale GETs must NOT wipe state.liveTurns[side-1]');
+  assert.strictEqual(AceLab.state.sideSessionLoading, false, 'loading flag must stay false');
+
+  getSideOverride = null;
+  msgDefer1.resolve(mkResp({ ok: true }, 200));
+  await sendP1;
+  await flush(10);
+  delete AceLab.state.liveTurns['side-1'];
+  side1.attention_state = 'idle';
+  AceLab.state.sideSession.attention_state = 'idle';
+
+  // Case 2 (seq:638): Overlapping resetSideSession clicks issue only 1 POST, and stale GET after reset does NOT overwrite new side session.
+  const staleGetBeforeReset = defer();
+  const resetDefer1 = defer();
+  getSideOverride = (pid) => {
+    if (pid === 'parent-1') {
+      getSideOverride = null;
+      return staleGetBeforeReset.promise;
+    }
+    return null;
+  };
+  postSideOverride = (pid, body) => {
+    if (pid === 'parent-1' && body && body.reset === true) {
+      postSideOverride = null;
+      return resetDefer1.promise;
+    }
+    return null;
+  };
+  const resetPostsBefore = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/parent-1/side-session' && c.json && c.json.reset === true).length;
+  const staleResetLoadP = AceLab.loadSideSessionForParent('parent-1', { silent: true });
+  await flush(5);
+  clickAction({ action: 'side-session-reset' });
+  clickAction({ action: 'side-session-reset' });
+  AceLab.resetSideSession();
+  await flush(5);
+  const resetPostsDuring = fetchCalls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/parent-1/side-session' && c.json && c.json.reset === true).length;
+  assert.strictEqual(resetPostsDuring - resetPostsBefore, 1, 'overlapping reset clicks must issue exactly 1 POST {reset: true}');
+  assert.strictEqual(AceLab.state.sideSessionResetting, true, 'sideSessionResetting must be true while reset is in-flight');
+
+  const side2 = { id: 'side-2', parent_session_id: 'parent-1', source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 0, engine_id: 'eng-1', model_id: 'model-ro' };
+  sideStore.set('parent-1', { session: side2, events: [] });
+  sideById.set('side-2', sideStore.get('parent-1'));
+  resetDefer1.resolve(mkResp({ exists: true, parent_session_id: 'parent-1', session: side2, events: [], configured_slot: sideSlot }, 201));
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-2', 'reset must bind to side-2');
+  assert.strictEqual(AceLab.state.sideSessionResetting, false, 'sideSessionResetting cleared after reset');
+
+  staleGetBeforeReset.resolve(mkResp({ exists: false, parent_session_id: 'parent-1', configured_slot: sideSlot, events: [] }));
+  await staleResetLoadP;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-2', 'stale GET resolving after reset must NOT overwrite side-2');
+  assert.strictEqual(AceLab.state.sideSession && AceLab.state.sideSession.id, 'side-2', 'stale GET resolving after reset must NOT wipe state.sideSession');
+
+  // Case 2b (seq:638): Reset resolving after parent switch does NOT mutate active parent-2 drawer state.
+  const resetDeferCrossParent = defer();
+  postSideOverride = (pid, body) => {
+    if (pid === 'parent-1' && body && body.reset === true) {
+      postSideOverride = null;
+      return resetDeferCrossParent.promise;
+    }
+    return null;
+  };
+  const resetCrossP = AceLab.resetSideSession();
+  await flush(5);
+  await AceLab.selectSession('parent-2');
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-p2', 'switched to parent-2 side-p2');
+  const side3 = { id: 'side-3', parent_session_id: 'parent-1', source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 0, engine_id: 'eng-1', model_id: 'model-ro' };
+  sideStore.set('parent-1', { session: side3, events: [] });
+  sideById.set('side-3', sideStore.get('parent-1'));
+  resetDeferCrossParent.resolve(mkResp({ exists: true, parent_session_id: 'parent-1', session: side3, events: [], configured_slot: sideSlot }, 201));
+  await resetCrossP;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionParentId, 'parent-2', 'cross-parent reset completion must NOT overwrite sideSessionParentId');
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-p2', 'cross-parent reset completion must NOT overwrite parent-2 sideSessionId');
+
+  // Case 3 (seq:645): Parent switch mid-send + error on parent A does NOT corrupt parent B and cleans up sideSessionOptimistic[parentA].
+  await AceLab.selectSession('parent-1');
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-3');
+  const failingMsgDefer = defer();
+  postMsgOverride = (sid) => {
+    if (sid === 'side-3') {
+      postMsgOverride = null;
+      return failingMsgDefer.promise;
+    }
+    return null;
+  };
+  const sendFailP = AceLab.ensureSideSessionAndSend('Doomed message for parent-1');
+  await flush(5);
+  assert(Boolean(AceLab.state.sideSessionOptimistic['parent-1']), 'optimistic entry must exist for parent-1 during send');
+  assert(Boolean(AceLab.state.liveTurns['side-3']), 'liveTurns[side-3] must exist during send');
+
+  await AceLab.selectSession('parent-2');
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-p2');
+  AceLab.state.sideSessionSending = true;
+  AceLab.state.sideSession.attention_state = 'running';
+  AceLab.state.liveTurns['side-p2'] = { id: 'live-p2', sessionID: 'side-p2', phase: 'streaming', startedAtMs: Date.now(), text: 'Parent 2 live turn', tools: [], thinking: { text: '' } };
+  getEl('side-chat-in').value = 'Parent 2 active draft';
+
+  failingMsgDefer.reject(new Error('network timeout on parent-1'));
+  await sendFailP;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionOptimistic['parent-1'], undefined, 'failed send after parent switch must clean up sideSessionOptimistic[parent-1]');
+  assert.strictEqual(AceLab.state.liveTurns['side-3'], undefined, 'failed send must delete captured sideId live turn only');
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-p2', 'parent-2 sideSessionId must remain intact');
+  assert.strictEqual(AceLab.state.sideSession && AceLab.state.sideSession.attention_state, 'running', 'parent-2 attention_state must NOT be reset to idle');
+  assert.strictEqual(AceLab.state.liveTurns['side-p2'] && AceLab.state.liveTurns['side-p2'].text, 'Parent 2 live turn', 'parent-2 liveTurns must NOT be deleted');
+  assert.strictEqual(AceLab.state.sideSessionSending, true, 'parent-2 sideSessionSending must NOT be cleared');
+  assert.strictEqual(getEl('side-chat-in').value, 'Parent 2 active draft', 'parent-2 composer input must NOT be clobbered');
+  AceLab.state.sideSessionSending = false;
+  AceLab.state.sideSession.attention_state = 'idle';
+  delete AceLab.state.liveTurns['side-p2'];
+
+  // Case 4 (seq:645): Parent switch mid-create cleans up sideSessionOptimistic[parent-3] before early return and skips POST /messages.
+  await AceLab.selectSession('parent-3');
+  await flush(10);
+  const createP3Defer = defer();
+  postSideOverride = (pid) => {
+    if (pid === 'parent-3') {
+      postSideOverride = null;
+      return createP3Defer.promise;
+    }
+    return null;
+  };
+  const sendP3 = AceLab.ensureSideSessionAndSend('Parent 3 create msg');
+  await flush(5);
+  assert(Boolean(AceLab.state.sideSessionOptimistic['parent-3']), 'optimistic entry must exist for parent-3');
+  await AceLab.selectSession('parent-2');
+  await flush(10);
+  const sideP3 = { id: 'side-p3', parent_session_id: 'parent-3', source: 'side_session', mode: 'ask_plan', attention_state: 'idle', turn_count: 0, engine_id: 'eng-1', model_id: 'model-ro' };
+  createP3Defer.resolve(mkResp({ exists: true, parent_session_id: 'parent-3', session: sideP3, events: [], configured_slot: sideSlot }, 201));
+  await sendP3;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionOptimistic['parent-3'], undefined, 'early return after create must delete sideSessionOptimistic[parent-3]');
+  assert.strictEqual(AceLab.state.sideSessionId, 'side-p2', 'early return must not overwrite parent-2 sideSessionId');
+  assert.strictEqual(fetchCalls.filter(c => c.url === '/api/v1/sessions/side-p3/messages').length, 0, 'early return must not POST /messages for abandoned parent');
+
+  // Case 5 (seq:645): Switching A -> B -> A and starting send 2 before old send 1 settles must not let old send 1 clear send 2 state.
+  await AceLab.selectSession('parent-1');
+  await flush(10);
+  const send1Defer = defer();
+  const send2Defer = defer();
+  let side3MsgCalls = 0;
+  postMsgOverride = (sid) => {
+    if (sid !== 'side-3') return null;
+    side3MsgCalls++;
+    if (side3MsgCalls === 1) return send1Defer.promise;
+    if (side3MsgCalls === 2) { postMsgOverride = null; return send2Defer.promise; }
+    return null;
+  };
+  const oldSendP = AceLab.ensureSideSessionAndSend('Old send 1');
+  await flush(5);
+  await AceLab.selectSession('parent-2');
+  await flush(5);
+  await AceLab.selectSession('parent-1');
+  await flush(10);
+  const newSendP = AceLab.ensureSideSessionAndSend('New send 2');
+  await flush(5);
+  assert.strictEqual(AceLab.state.sideSessionSending, true, 'send 2 must set sideSessionSending=true');
+  assert.strictEqual(AceLab.state.sideSessionOptimistic['parent-1'] && AceLab.state.sideSessionOptimistic['parent-1'].text, 'New send 2');
+  send1Defer.reject(new Error('late failure from send 1'));
+  await oldSendP;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionSending, true, 'late failure from send 1 must NOT clear send 2 sideSessionSending');
+  assert.strictEqual(AceLab.state.sideSessionOptimistic['parent-1'] && AceLab.state.sideSessionOptimistic['parent-1'].text, 'New send 2', 'late failure from send 1 must NOT delete send 2 optimistic message');
+  assert(Boolean(AceLab.state.liveTurns['side-3']), 'late failure from send 1 must NOT delete send 2 live turn');
+  send2Defer.resolve(mkResp({ ok: true }, 200));
+  await newSendP;
+  await flush(10);
+  assert.strictEqual(AceLab.state.sideSessionSending, false, 'send 2 completion clears sideSessionSending');
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "side_session_race_guards_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA side-session concurrency & race guards test failed: %v\n%s", cerr, string(out))
 	}
 }
 
