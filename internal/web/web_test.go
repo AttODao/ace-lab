@@ -14094,6 +14094,39 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   AceLab.state.currentSession.attention_state = 'idle';
   AceLab.patchLiveTurnNode();
 
+  // 4f. Edge case: completed assistant_message with top-level thinking but text-only steps must not drop the thinking trace
+  AceLab.state.settings.thinking_display = 'collapse_on_reply';
+  const edgeReply = 'Text-only steps reply.';
+  AceLab.state.events = [
+    {
+      seq: 66, session_id: 's-1', turn_seq: 10, layer: 1, kind: 'assistant_message',
+      summary_text: edgeReply,
+      payload_json: JSON.stringify({
+        v: 1, turn_seq: 10, duration_ms: 700,
+        thinking: 'Edge-case thinking trace kept.',
+        thinking_duration_sec: 0.9,
+        steps: [
+          { kind: 'text', id: 'tx-1', text_offset: 0, text_len: edgeReply.length }
+        ]
+      }),
+      created_at: 1400
+    }
+  ];
+  AceLab.renderTimeline();
+  const edgeCollapsedHTML = getEl('timeline-host').innerHTML;
+  assert(edgeCollapsedHTML.includes('class="trace-summary-block"'), 'text-only steps with top-level thinking still render a collapsed .trace-summary-block');
+  assert(edgeCollapsedHTML.includes('data-trace-key="ev-66" aria-expanded="false"'), 'edge-case thinking trace starts collapsed under collapse_on_reply');
+  assert(!edgeCollapsedHTML.includes('Edge-case thinking trace kept.'), 'collapsed edge-case trace hides the top-level thinking text');
+  assert(edgeCollapsedHTML.includes(edgeReply), 'final prose stays expanded next to the collapsed thinking trace');
+
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-66' } });
+  const edgeExpandedHTML = getEl('timeline-host').innerHTML;
+  assert(edgeExpandedHTML.includes('data-trace-key="ev-66" aria-expanded="true"'), 'toggle-trace expands the edge-case thinking trace');
+  assert(edgeExpandedHTML.includes('data-think-key="ev-66-th-1"'), 'expanded edge-case trace exposes the nested thinking toggle');
+
+  AceLab.actions['toggle-thinking']({ dataset: { thinkKey: 'ev-66-th-1', stepId: 'th-1', live: '0' } });
+  assert(getEl('timeline-host').innerHTML.includes('Edge-case thinking trace kept.'), 'toggle-thinking on the nested edge-case block reveals the top-level thinking text');
+
   // 5. WS workers_updated updates #top-workers-label & open popover in-place WITHOUT bootstrap, preserving armed Stop All label
   AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 0 };
   AceLab.state.sessionsBuckets.active_now = [];

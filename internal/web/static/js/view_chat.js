@@ -104,8 +104,20 @@
 
   function isLiveTraceCollapsed(live, traceKey) {
     const key = String(traceKey || '');
-    if (live && live.traceUserPinnedByKey && live.traceUserPinnedByKey[key]) {
-      return Boolean(live.traceCollapsedByKey && live.traceCollapsedByKey[key]);
+    const pinnedByKey = Boolean(
+      live &&
+      live.traceUserPinnedByKey &&
+      typeof live.traceUserPinnedByKey === 'object' &&
+      Object.prototype.hasOwnProperty.call(live.traceUserPinnedByKey, key) &&
+      live.traceUserPinnedByKey[key]
+    );
+    if (pinnedByKey) {
+      const collapsedByKey = (
+        live.traceCollapsedByKey &&
+        typeof live.traceCollapsedByKey === 'object' &&
+        Object.prototype.hasOwnProperty.call(live.traceCollapsedByKey, key)
+      ) ? live.traceCollapsedByKey[key] : undefined;
+      return Boolean(collapsedByKey);
     }
     if (live && key === live.id && live.traceUserPinned) {
       return Boolean(live.traceCollapsed);
@@ -995,10 +1007,18 @@
       }
 
       const segParts = [];
-      if (preBlocks.length > 0 || preTools.length > 0) {
+      const preThinking = (
+        !split &&
+        postBlocks.length === 0 &&
+        i === 0 &&
+        trace &&
+        trace.thinking &&
+        String(trace.thinking.text || '').trim() !== ''
+      ) ? trace.thinking : null;
+      if (preBlocks.length > 0 || preTools.length > 0 || preThinking) {
         const preHTML = renderCollapsedCompletedTraceHTML({
           blocks: preBlocks,
-          thinking: (!split && postBlocks.length === 0 && i === 0) ? (trace ? trace.thinking : null) : null,
+          thinking: preThinking,
           steps: [],
           tools: preTools,
           durationSec: 0,
@@ -1286,7 +1306,7 @@
           const summary = buildTraceSummary(segBlks, segTools, {
             isLive: true,
             isThinking: (i === lastIdx && isThinking),
-            thinking: i === 0 ? live.thinking : null
+            thinking: (!split && i === 0) ? live.thinking : null
           });
           let innerHTML = '';
           if (open) {

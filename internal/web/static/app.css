@@ -1304,10 +1304,15 @@ body.is-resizing-row {
   color: var(--ef-fg);
 }
 .trace-summary-btn:focus-visible,
-.trace-output-toggle:focus-visible,
 .thinking-toggle:focus-visible {
   outline: 2px solid var(--ef-aqua);
   outline-offset: 2px;
+}
+/* The output toggle lives inside `.trace-output-block { overflow: hidden }`,
+   so an outward offset would clip the keyboard focus ring on every side. */
+.trace-output-toggle:focus-visible {
+  outline: 2px solid var(--ef-aqua);
+  outline-offset: -2px;
 }
 .trace-summary-left {
   display: inline-flex;

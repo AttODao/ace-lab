@@ -22,6 +22,20 @@
     }
   }
 
+  // Drop per-live-turn collapsed-output keys (`${liveId}-*`) once a live turn
+  // resets or goes away so stale live keys do not accumulate forever.
+  function pruneLiveCollapsedOutputs(liveId) {
+    const id = String(liveId || '');
+    if (!id) return;
+    if (!(state.collapsedOutputs instanceof Set)) return;
+    const prefix = `${id}-`;
+    for (const key of Array.from(state.collapsedOutputs)) {
+      if (typeof key === 'string' && key.startsWith(prefix)) {
+        state.collapsedOutputs.delete(key);
+      }
+    }
+  }
+
   function normalizeToolKind(rawKind, rawName) {
     const k = String(rawKind || '').toLowerCase();
     const n = String(rawName || '').toLowerCase();
@@ -274,6 +288,7 @@
     }
 
     if (kind === 'turn_reset') {
+      pruneLiveCollapsedOutputs(live.id);
       live.phase = 'starting';
       live.startedAtMs = Number(delta.ts_ms) || Date.now();
       live.thinking = { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false };
@@ -541,6 +556,7 @@
         { hydratedBase: true }
       );
       state.liveTurns[sid] = live;
+      if (prevLive && prevLive.id !== live.id) pruneLiveCollapsedOutputs(prevLive.id);
       syncTimelineIfMoved(live);
       if (sid === state.currentSessionId) scheduleLivePatch();
       return true;
@@ -597,6 +613,7 @@
       const existing = state.liveTurns[sessionID];
       const shouldDelete = attn === 'waiting_exec' || (attn !== 'running' && !hasInFlightOptimisticLiveTurn(existing));
       if (shouldDelete) {
+        pruneLiveCollapsedOutputs(existing && existing.id);
         delete state.liveTurns[sessionID];
         if (sessionID === state.currentSessionId) {
           if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
@@ -612,6 +629,7 @@
     const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sessionID]) || 0);
     if (isStopping || (stoppedSeq > 0 && snapTurnSeq > 0 && snapTurnSeq <= stoppedSeq)) {
       if (existing && stoppedSeq > 0 && Number(existing.turnSeq || 0) <= stoppedSeq) {
+        pruneLiveCollapsedOutputs(existing.id);
         delete state.liveTurns[sessionID];
         if (sessionID === state.currentSessionId) {
           if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
@@ -1249,6 +1267,7 @@
     const isStaleTurnEvent = Boolean(live && live.turnSeq > 0 && evTurnSeq > 0 && evTurnSeq < live.turnSeq);
     if (kind === 'assistant_message' || kind === 'error') {
       if (live && !isStaleTurnEvent) {
+        pruneLiveCollapsedOutputs(live.id);
         delete state.liveTurns[sessionID];
         if (sessionID === state.currentSessionId && typeof AceLab.renderComposerActions === 'function') {
           AceLab.renderComposerActions();
@@ -1265,6 +1284,7 @@
     } else if (kind === 'state_delta' && isStopStateDelta(summary, payload)) {
       if (!isStaleTurnEvent) {
         if (live) {
+          pruneLiveCollapsedOutputs(live.id);
           delete state.liveTurns[sessionID];
         }
         if (sessionID && evTurnSeq > 0) {
@@ -1520,6 +1540,7 @@
         ) {
           continue;
         }
+        pruneLiveCollapsedOutputs(live.id);
         delete state.liveTurns[s.id];
         if (s.id === state.currentSessionId) {
           clearedCurrentLive = true;
