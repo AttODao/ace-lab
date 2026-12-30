@@ -1815,6 +1815,19 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	if standaloneBundle.Daemon.Ship.Policy != "local_commit" {
 		t.Fatalf("standalone ship.policy = %q, want local_commit", standaloneBundle.Daemon.Ship.Policy)
 	}
+	rpBucket, ok := standaloneBundle.Daemon.Quota.Buckets["routerplus:pass"]
+	if !ok {
+		t.Fatalf("standalone missing routerplus:pass quota bucket")
+	}
+	// toQuotaBucketConfig normalizes empty on_soft_daily_limit with soft_daily_limit=false to "warn".
+	if rpBucket.DailyCostUSDLimit != 0 ||
+		rpBucket.SoftDailyLimit ||
+		rpBucket.OnSoftDailyLimit != "warn" ||
+		rpBucket.Rolling24hCostUSDLimit != 48.0 ||
+		rpBucket.MonthlyCostUSDLimit != 250.0 ||
+		rpBucket.FallbackEngine != "agy-acp" {
+		t.Fatalf("standalone routerplus:pass bucket = %+v, want daily=0 soft=false on_soft=\"warn\" rolling24h=48 monthly=250 fallback=agy-acp", rpBucket)
+	}
 
 	// 2b. Valid profiles/attodao with all 4 ext-plugins attached (MUST pass WITHOUT --base-models-dir).
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--plugin-dir", extPluginsDir)
