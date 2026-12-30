@@ -776,6 +776,8 @@ type flowBindingSnapshot struct {
 	engSpec        config.EngineSpec
 	prof           config.ModelBehaviorProfile
 	effort         string
+	noFallback     bool
+	fallbacks      []acp.FallbackCandidate
 	knowledge      knowledge.LoadedKnowledge
 	hasKnow        bool
 	skillsAddDir   string
@@ -1186,6 +1188,8 @@ func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapsho
 		resolvedKey [3]string
 		resolved    config.ModelBehaviorProfile
 		hasResolved bool
+		noFallback  bool
+		fallbacks   []acp.FallbackCandidate
 	)
 	if provider != nil {
 		settings := provider()
@@ -1219,10 +1223,33 @@ func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapsho
 				}
 			}
 		}
-		var eff config.RoleBinding
-		eff, _, _, _, ok = config.ResolveFeatureBinding(&effBundle, settings, config.FeatureSlotFlowAgent)
+		var slotRes config.ResolvedFeatureSlot
+		slotRes, ok = config.ResolveFeatureSlot(&effBundle, settings, config.FeatureSlotFlowAgent)
 		if ok {
-			binding = eff
+			binding = slotRes.Effective
+			noFallback = slotRes.NoFallback
+			if !noFallback {
+				for _, fb := range slotRes.ValidFallbacks() {
+					fbEngSpec, eok := d.bundle.Engines.Engines[fb.Engine]
+					if !eok {
+						continue
+					}
+					_, fbProf := resolveProfileForTarget(d.bundle, profProvider, fb.BehaviorProfile, fb.Engine, fb.Model)
+					if fbProf.EditStrategy.Mode == "read_only" {
+						continue
+					}
+					fallbacks = append(fallbacks, acp.FallbackCandidate{
+						EngineID:   fb.Engine,
+						EngineSpec: fbEngSpec,
+						ModelID:    fb.Model,
+						Effort:     resolveRoleDefaultEffort(&d.bundle, fb),
+						Profile:    fbProf,
+					})
+					if len(fallbacks) >= config.MaxFeatureModelFallbacks {
+						break
+					}
+				}
+			}
 		}
 	}
 	if !ok {
@@ -1241,10 +1268,12 @@ func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapsho
 		prof = d.bundle.Profiles[binding.BehaviorProfile]
 	}
 	return flowBindingSnapshot{
-		binding: binding,
-		engSpec: d.bundle.Engines.Engines[binding.Engine],
-		prof:    prof,
-		effort:  resolveRoleDefaultEffort(&d.bundle, binding),
+		binding:    binding,
+		engSpec:    d.bundle.Engines.Engines[binding.Engine],
+		prof:       prof,
+		effort:     resolveRoleDefaultEffort(&d.bundle, binding),
+		noFallback: noFallback,
+		fallbacks:  fallbacks,
 	}, true
 }
 
@@ -1394,36 +1423,76 @@ func (d *daemonFlowAgentRunner) resolveNodeBindingSnapshot(ctx context.Context, 
 	fbEng := strings.TrimSpace(req.FallbackEngineID)
 	fbMod := strings.TrimSpace(req.FallbackModelID)
 	fbEff := strings.TrimSpace(req.FallbackEffort)
+	hasNodeExplicitFB := fbEng != "" || fbMod != ""
+
+	promoteSlotFallback := func(idx int) {
+		cand := snap.fallbacks[idx]
+		snap.binding = config.RoleBinding{
+			Engine:          cand.EngineID,
+			Model:           cand.ModelID,
+			DefaultEffort:   cand.Effort,
+			BehaviorProfile: cand.Profile.ProfileID,
+		}
+		snap.engSpec = cand.EngineSpec
+		snap.prof = cand.Profile
+		snap.effort = cand.Effort
+		if idx+1 < len(snap.fallbacks) {
+			snap.fallbacks = append([]acp.FallbackCandidate(nil), snap.fallbacks[idx+1:]...)
+		} else {
+			snap.fallbacks = nil
+		}
+	}
 
 	if req.Strikes >= 2 {
-		if fbEng != "" || fbMod != "" {
+		if hasNodeExplicitFB {
 			next, err := applyFlowBindingOverride(d.bundle, profProvider, snap, fbEng, fbMod, fbEff)
 			if err != nil {
 				return flowBindingSnapshot{}, fmt.Errorf("daemon: flow node %q strike-2 fallback: %w", req.NodeID, err)
 			}
 			snap = next
-		} else if arch, hasArch := d.bundle.Routing.Roles[config.RoleArchitect]; hasArch {
-			archEng := strings.TrimSpace(arch.Engine)
-			archMod := strings.TrimSpace(arch.Model)
-			if archEng != "" && (snap.binding.Engine != archEng || snap.binding.Model != archMod) {
-				if engSpec, engOK := d.bundle.Engines.Engines[archEng]; engOK {
-					if derr := checkDisallowedFlowModel(archMod, d.bundle.Routing.DisallowModels); derr == nil {
-						archProfID, archProf := resolveProfileForTarget(d.bundle, profProvider, arch.BehaviorProfile, archEng, archMod)
-						if archProf.EditStrategy.Mode != "read_only" {
-							archBinding := arch
-							archBinding.Engine = archEng
-							archBinding.Model = archMod
-							if archProfID != "" {
-								archBinding.BehaviorProfile = archProfID
+		} else if snap.noFallback {
+			// Explicit no_fallback on flow_agent disables automatic strike-2 fallback.
+		} else if len(snap.fallbacks) > 0 {
+			promoteSlotFallback(0)
+		} else {
+			var (
+				arch    config.RoleBinding
+				hasArch bool
+			)
+			d.mu.Lock()
+			settingsProvider := d.settingsProvider
+			d.mu.Unlock()
+			if settingsProvider != nil {
+				if eff, _, _, _, ok := config.ResolveFeatureBinding(&d.bundle, settingsProvider(), config.FeatureSlotArchitect); ok {
+					arch, hasArch = eff, true
+				}
+			}
+			if !hasArch {
+				arch, hasArch = d.bundle.Routing.Roles[config.RoleArchitect]
+			}
+			if hasArch {
+				archEng := strings.TrimSpace(arch.Engine)
+				archMod := strings.TrimSpace(arch.Model)
+				if archEng != "" && (snap.binding.Engine != archEng || snap.binding.Model != archMod) {
+					if engSpec, engOK := d.bundle.Engines.Engines[archEng]; engOK {
+						if derr := checkDisallowedFlowModel(archMod, d.bundle.Routing.DisallowModels); derr == nil {
+							archProfID, archProf := resolveProfileForTarget(d.bundle, profProvider, arch.BehaviorProfile, archEng, archMod)
+							if archProf.EditStrategy.Mode != "read_only" {
+								archBinding := arch
+								archBinding.Engine = archEng
+								archBinding.Model = archMod
+								if archProfID != "" {
+									archBinding.BehaviorProfile = archProfID
+								}
+								archEffort := resolveRoleDefaultEffort(&d.bundle, archBinding)
+								if fbEff != "" && config.IsValidEffortLevel(fbEff) {
+									archEffort = fbEff
+								}
+								snap.binding = archBinding
+								snap.engSpec = engSpec
+								snap.prof = archProf
+								snap.effort = archEffort
 							}
-							archEffort := resolveRoleDefaultEffort(&d.bundle, archBinding)
-							if fbEff != "" && config.IsValidEffortLevel(fbEff) {
-								archEffort = fbEff
-							}
-							snap.binding = archBinding
-							snap.engSpec = engSpec
-							snap.prof = archProf
-							snap.effort = archEffort
 						}
 					}
 				}
@@ -1439,7 +1508,7 @@ func (d *daemonFlowAgentRunner) resolveNodeBindingSnapshot(ctx context.Context, 
 		st, qerr := qg.CheckBeforeTurn(qCtx, snap.binding.Engine, snap.binding.Model)
 		if errors.Is(qerr, quota.ErrSoftQuotaFallback) || errors.Is(qerr, quota.ErrQuotaExhausted) || (qerr == nil && !st.Allowed) {
 			switched := false
-			if fbEng != "" || fbMod != "" {
+			if hasNodeExplicitFB {
 				cand, cerr := applyFlowBindingOverride(d.bundle, profProvider, snap, fbEng, fbMod, fbEff)
 				if cerr != nil {
 					return flowBindingSnapshot{}, fmt.Errorf("daemon: flow node %q quota fallback: %w", req.NodeID, cerr)
@@ -1448,8 +1517,17 @@ func (d *daemonFlowAgentRunner) resolveNodeBindingSnapshot(ctx context.Context, 
 					snap = cand
 					switched = true
 				}
+			} else if !snap.noFallback && len(snap.fallbacks) > 0 {
+				for fi, fb := range snap.fallbacks {
+					fst, ferr := qg.CheckBeforeTurn(qCtx, fb.EngineID, fb.ModelID)
+					if ferr == nil && fst.Allowed {
+						promoteSlotFallback(fi)
+						switched = true
+						break
+					}
+				}
 			}
-			if !switched {
+			if !switched && !snap.noFallback && len(snap.fallbacks) == 0 {
 				if insp, hasInsp := qg.(quota.BucketPolicyInspector); hasInsp {
 					if pol, found := insp.InspectBucketPolicy(snap.binding.Engine, snap.binding.Model); found {
 						polEng := strings.TrimSpace(pol.FallbackEngine)
@@ -1515,6 +1593,18 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 			log.Printf("daemon: buildSessionConfig %s load session knowledge failed: %v", req.SessionID, lerr)
 		}
 	}
+	var nodeFallbacks []acp.FallbackCandidate
+	if !snap.noFallback && len(snap.fallbacks) > 0 {
+		nodeFallbacks = make([]acp.FallbackCandidate, 0, len(snap.fallbacks))
+		for _, fb := range snap.fallbacks {
+			if fb.EngineID == snap.binding.Engine && fb.ModelID == snap.binding.Model && fb.Effort == snap.effort {
+				continue
+			}
+			fbCopy := fb
+			fbCopy.StaticPrefix = knowledge.BuildKnowledgeStaticPrefix(fbCopy.Profile.PromptOverlay.StaticPrefixAddendum, loaded, false)
+			nodeFallbacks = append(nodeFallbacks, fbCopy)
+		}
+	}
 	return acp.SessionConfig{
 		SessionID:       req.SessionID,
 		EngineID:        snap.binding.Engine,
@@ -1536,6 +1626,7 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		VendorSkillsDir: d.bundle.Daemon.VendorSkillsDir,
 		Mode:            "act",
 		PolicyContext:   pctx,
+		Fallbacks:       nodeFallbacks,
 		// Flow worker turns run nested acp_stdio subprocesses; depth 1 lets them claim
 		// the child-reserved permit slot instead of deadlocking behind full depth-0 slots.
 		SubprocessDepth: 1,

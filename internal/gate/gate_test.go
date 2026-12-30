@@ -7456,6 +7456,7 @@ func TestProposalAdjudicatorExplicitEffortOverride(t *testing.T) {
 		name              string
 		baseEffort        string
 		adjudicatorEffort string
+		explicitEffort    bool
 		wantEfforts       []string
 	}{
 		{
@@ -7487,6 +7488,13 @@ func TestProposalAdjudicatorExplicitEffortOverride(t *testing.T) {
 			baseEffort:        "high",
 			adjudicatorEffort: "   ",
 			wantEfforts:       []string{"high", "xhigh"},
+		},
+		{
+			name:              "slot_explicit_effort_prevents_escalation",
+			baseEffort:        "low",
+			adjudicatorEffort: "",
+			explicitEffort:    true,
+			wantEfforts:       []string{"low"},
 		},
 	}
 
@@ -7544,6 +7552,7 @@ func TestProposalAdjudicatorExplicitEffortOverride(t *testing.T) {
 				KnowledgeDir:   knowledgeDir,
 				LearningConfig: lcfg,
 				Clock:          clock,
+				ExplicitEffort: tc.explicitEffort,
 			}
 
 			rep, err := adj.Adjudicate(ctx, "")
@@ -8717,6 +8726,66 @@ func TestGateConcurrentReviewSwarmAndFeatureSlot(t *testing.T) {
 		visionCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev-vision", RoleID: config.RoleReviewer, Effort: "high"}
 		if !vlmVision.resolveFeatureSlotReview(&visionCfg) || visionCfg.ModelID != "m-vision" || visionCfg.Effort != "low" {
 			t.Fatalf("ACPVLMInspector did not adopt a vision-capable override: cfg=%+v", visionCfg)
+		}
+
+		// Dedicated FeatureSlotVisualInspect overrides FeatureSlotReview and attaches vision-only fallbacks.
+		vlmDedicated := &ACPVLMInspector{BundleProvider: bundleProvider, SettingsProvider: func() config.UserSettings {
+			s := config.DefaultUserSettings()
+			s.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+				Engine: "eng-alt", Model: "m-text", BehaviorProfile: "alt", Effort: "medium",
+			}
+			s.FeatureModels[config.FeatureSlotVisualInspect] = config.FeatureModelOverride{
+				Engine: "eng-alt", Model: "m-vision", BehaviorProfile: "alt", Effort: "low",
+				Fallbacks: []config.FallbackTarget{
+					{Engine: "eng-alt", Model: "m-text", Effort: "medium"}, // non-vision: must be filtered out
+				},
+			}
+			return s
+		}}
+		dedCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev-vision", RoleID: config.RoleReviewer, Effort: "high"}
+		if !vlmDedicated.resolveFeatureSlotReview(&dedCfg) || dedCfg.ModelID != "m-vision" || dedCfg.Effort != "low" || len(dedCfg.Fallbacks) != 0 {
+			t.Fatalf("ACPVLMInspector dedicated visual_inspect cfg = %+v, want m-vision@low with 0 non-vision fallbacks", dedCfg)
+		}
+
+		// ACPAnonymousSelector adopts FeatureSlotFlowSelector with fallbacks.
+		selector := &ACPAnonymousSelector{BundleProvider: bundleProvider, SettingsProvider: func() config.UserSettings {
+			s := config.DefaultUserSettings()
+			s.FeatureModels[config.FeatureSlotFlowSelector] = config.FeatureModelOverride{
+				Engine: "eng-alt", Model: "m-text", BehaviorProfile: "alt", Effort: "medium",
+				Fallbacks: []config.FallbackTarget{
+					{Engine: "eng-alt", Model: "m-vision", Effort: "low"},
+				},
+			}
+			return s
+		}}
+		selCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev", RoleID: config.RoleReviewer, Effort: "high",
+			Profile: config.ModelBehaviorProfile{ProfileID: "ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}}}
+		if !selector.resolveFeatureSlotSelector(&selCfg) || selCfg.ModelID != "m-text" || selCfg.Effort != "medium" ||
+			len(selCfg.Fallbacks) != 1 || selCfg.Fallbacks[0].ModelID != "m-vision" || selCfg.Fallbacks[0].Effort != "low" ||
+			selCfg.Fallbacks[0].Profile.EditStrategy.Mode != "read_only" {
+			t.Fatalf("ACPAnonymousSelector cfg = %+v, want m-text@medium + read_only fallback m-vision@low", selCfg)
+		}
+
+		// ACPReviewer configured for FeatureSlotReflect prefers reflect slot over review slot.
+		reflectRev := &ACPReviewer{
+			FeatureSlot:         config.FeatureSlotReflect,
+			FallbackFeatureSlot: config.FeatureSlotReview,
+			BundleProvider:      bundleProvider,
+			SettingsProvider: func() config.UserSettings {
+				s := config.DefaultUserSettings()
+				s.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+					Engine: "eng-alt", Model: "m-vision", BehaviorProfile: "alt", Effort: "low",
+				}
+				s.FeatureModels[config.FeatureSlotReflect] = config.FeatureModelOverride{
+					Engine: "eng-alt", Model: "m-text", BehaviorProfile: "alt", Effort: "medium",
+					Fallbacks: []config.FallbackTarget{{Engine: "eng-alt", Model: "m-vision", Effort: "low"}},
+				}
+				return s
+			},
+		}
+		reflCfg := acp.SessionConfig{EngineID: "eng", ModelID: "m-rev", RoleID: config.RoleReviewer, Effort: "high"}
+		if !reflectRev.resolveFeatureSlotReview(&reflCfg) || reflCfg.ModelID != "m-text" || reflCfg.Effort != "medium" || len(reflCfg.Fallbacks) != 1 {
+			t.Fatalf("ACPReviewer reflect slot cfg = %+v, want m-text@medium with 1 fallback", reflCfg)
 		}
 	})
 }

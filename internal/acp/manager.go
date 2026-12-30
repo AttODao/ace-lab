@@ -34,6 +34,17 @@ const OpenAIHTTPDriverKind = "openai_http"
 // SwarmMCPServerName is declared in protocol.go; Swarm worker sessions select it as the
 // single built-in MCP server allowed by PreToolUsePolicyLookup.
 
+// FallbackCandidate defines one resolved fallback engine/model/profile/effort candidate
+// tried in order when the primary model is quota-blocked or fails during spawn/turn execution.
+type FallbackCandidate struct {
+	EngineID     string
+	EngineSpec   config.EngineSpec
+	ModelID      string
+	Effort       string
+	Profile      config.ModelBehaviorProfile
+	StaticPrefix string
+}
+
 // SessionConfig defines the static and runtime parameters for an ACP-managed session.
 type SessionConfig struct {
 	SessionID       string
@@ -76,6 +87,7 @@ type SessionConfig struct {
 	KnowledgeRules []knowledge.RuleDoc
 	ExtraEnv       []EnvPair
 	Callbacks      WorkerCallbacks
+	Fallbacks      []FallbackCandidate
 }
 
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
@@ -99,6 +111,11 @@ type TurnRequest struct {
 // TurnResult captures the outcome of a completed turn.
 type TurnResult struct {
 	SessionID           string
+	EngineID            string
+	ModelID             string
+	Effort              string
+	FallbackIndex       int
+	FallbackReason      string
 	ACPSessionID        string
 	FrozenPrefixSHA256  string
 	AssistantText       string
@@ -2320,7 +2337,80 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	if cfg.HookBinary == "" {
 		cfg.HookBinary = cfg.ACECommand
 	}
+	if len(cfg.Fallbacks) > 0 {
+		cleaned := make([]FallbackCandidate, 0, min(len(cfg.Fallbacks), config.MaxFeatureModelFallbacks))
+		for _, fb := range cfg.Fallbacks {
+			eng := strings.TrimSpace(fb.EngineID)
+			mod := strings.TrimSpace(fb.ModelID)
+			if eng == "" || mod == "" {
+				continue
+			}
+			fb.EngineID = eng
+			fb.ModelID = mod
+			fb.Effort = strings.TrimSpace(fb.Effort)
+			cleaned = append(cleaned, fb)
+			if len(cleaned) >= config.MaxFeatureModelFallbacks {
+				break
+			}
+		}
+		cfg.Fallbacks = cleaned
+	} else {
+		cfg.Fallbacks = nil
+	}
 	return cfg
+}
+
+func applyFallbackCandidate(base SessionConfig, fb FallbackCandidate, remaining []FallbackCandidate) SessionConfig {
+	next := base
+	next.EngineID = strings.TrimSpace(fb.EngineID)
+	next.EngineSpec = fb.EngineSpec
+	next.ModelID = strings.TrimSpace(fb.ModelID)
+	next.Effort = strings.TrimSpace(fb.Effort)
+	next.ACPSessionRef = ""
+	if fb.Profile.ProfileID != "" || fb.Profile.EditStrategy.Mode != "" {
+		next.Profile = fb.Profile
+	}
+	forceReadOnly := base.Profile.EditStrategy.Mode == "read_only" || base.PolicyContext.EditStrategyMode == "read_only"
+	if forceReadOnly {
+		next.Profile.EditStrategy.Mode = "read_only"
+		next.Profile.EditStrategy.MaxSingleEditLines = 0
+		next.PolicyContext.EditStrategyMode = "read_only"
+		next.PolicyContext.BlockShellFileMutation = true
+	} else if next.Profile.EditStrategy.Mode != "" {
+		next.PolicyContext.EditStrategyMode = next.Profile.EditStrategy.Mode
+		next.PolicyContext.BlockShellFileMutation = next.Profile.EditStrategy.BlockShellFileMutation
+	}
+	if strings.TrimSpace(fb.StaticPrefix) != "" {
+		next.StaticPrefix = fb.StaticPrefix
+	} else if strings.TrimSpace(base.StaticPrefix) == strings.TrimSpace(base.Profile.PromptOverlay.StaticPrefixAddendum) {
+		next.StaticPrefix = strings.TrimSpace(next.Profile.PromptOverlay.StaticPrefixAddendum)
+	}
+	if base.Visibility != nil {
+		v := *base.Visibility
+		v.Profile = next.Profile
+		next.Visibility = &v
+	}
+	if !next.DisableAllTools && strings.TrimSpace(next.RuntimeDir) != "" && strings.TrimSpace(next.SessionID) != "" {
+		next.SkillsAddDir, _ = SessionSkillsAddDirForDialect(next.RuntimeDir, next.SessionID, next.EngineSpec.EffectiveACPDialect().SkillsRelDir)
+	}
+	if len(remaining) > 0 {
+		next.Fallbacks = append([]FallbackCandidate(nil), remaining...)
+	} else {
+		next.Fallbacks = nil
+	}
+	return normalizeSessionConfig(next)
+}
+
+func buildTurnCandidates(primary SessionConfig) []SessionConfig {
+	out := make([]SessionConfig, 0, 1+len(primary.Fallbacks))
+	out = append(out, primary)
+	for i, fb := range primary.Fallbacks {
+		if i >= config.MaxFeatureModelFallbacks {
+			break
+		}
+		out = append(out, applyFallbackCandidate(primary, fb, nil))
+	}
+	return out
 }
 
 func (m *WorkerManager) getSkillHitHook() SkillHitHook {

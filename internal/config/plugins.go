@@ -49,6 +49,7 @@ type rawPluginManifest struct {
 	Projects              []ProjectConfig                 `toml:"projects"`
 	OwnerProfileFile      *string                         `toml:"owner_profile_file"`
 	ApprovalsDeny         []string                        `toml:"approvals_deny"`
+	CachePruneDirs        []string                        `toml:"cache_prune_dirs"`
 	StaleTerms            []string                        `toml:"stale_terms"`
 	GrandfatheredSkills   []string                        `toml:"grandfathered_skills"`
 	ExecutionOverride     *PluginExecutionOverride        `toml:"execution_override"`
@@ -155,6 +156,7 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 		Projects:              projects,
 		OwnerProfileFile:      ownerProfileFile,
 		ApprovalsDeny:         append([]string(nil), r.ApprovalsDeny...),
+		CachePruneDirs:        append([]string(nil), r.CachePruneDirs...),
 		StaleTerms:            append([]string(nil), r.StaleTerms...),
 		GrandfatheredSkills:   append([]string(nil), r.GrandfatheredSkills...),
 		ExecutionOverride:     r.ExecutionOverride,
@@ -284,6 +286,7 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 		m.Projects[i].RootPath = expandPluginDirStr(m.Projects[i].RootPath, pluginDir)
 	}
 	m.ApprovalsDeny = expandPluginDirSlice(m.ApprovalsDeny, pluginDir)
+	m.CachePruneDirs = expandPluginDirSlice(m.CachePruneDirs, pluginDir)
 }
 
 type pluginSource struct {
@@ -499,6 +502,10 @@ func loadAndMergePluginsWithOverrides(
 	approvalsDenySeen := make(map[string]bool, len(daemon.Approvals.DenyGlobs))
 	for _, g := range daemon.Approvals.DenyGlobs {
 		approvalsDenySeen[g] = true
+	}
+	cachePruneDirsSeen := make(map[string]bool, len(daemon.CachePruneDirs))
+	for _, d := range daemon.CachePruneDirs {
+		cachePruneDirsSeen[d] = true
 	}
 	staleTermsSeen := make(map[string]bool, len(daemon.StaleTerms))
 	for _, term := range daemon.StaleTerms {
@@ -804,13 +811,20 @@ func loadAndMergePluginsWithOverrides(
 			daemon.OwnerProfileFile = *m.OwnerProfileFile
 		}
 
-		// Merge additive deduplicated approvals_deny, stale_terms, and grandfathered_skills.
+		// Merge additive deduplicated approvals_deny, cache_prune_dirs, stale_terms, and grandfathered_skills.
 		for _, g := range m.ApprovalsDeny {
 			if approvalsDenySeen[g] {
 				continue
 			}
 			approvalsDenySeen[g] = true
 			daemon.Approvals.DenyGlobs = append(daemon.Approvals.DenyGlobs, g)
+		}
+		for _, d := range m.CachePruneDirs {
+			if cachePruneDirsSeen[d] {
+				continue
+			}
+			cachePruneDirsSeen[d] = true
+			daemon.CachePruneDirs = append(daemon.CachePruneDirs, d)
 		}
 		for _, term := range m.StaleTerms {
 			if staleTermsSeen[term] {

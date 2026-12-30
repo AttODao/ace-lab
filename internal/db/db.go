@@ -3475,3 +3475,36 @@ func (s *Store) DeleteSessionDraftInput(ctx context.Context, sessionID string) (
 	}
 	return n > 0, nil
 }
+
+// PruneResolvedOutbox deletes resolved outbox_notifications rows whose resolved_at <= cutoffUnix
+// and returns the number of deleted rows.
+func (s *Store) PruneResolvedOutbox(ctx context.Context, cutoffUnix int64) (int64, error) {
+	if cutoffUnix <= 0 {
+		return 0, nil
+	}
+	res, err := s.writer.ExecContext(ctx,
+		`DELETE FROM outbox_notifications WHERE resolved_at IS NOT NULL AND resolved_at <= ?;`,
+		cutoffUnix,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("db: prune resolved outbox_notifications: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("db: prune resolved outbox_notifications rows affected: %w", err)
+	}
+	return n, nil
+}
+
+// CheckpointWAL truncates the SQLite WAL file and runs PRAGMA optimize on the writer pool
+// so deleted rows/sessions reclaim disk space promptly.
+func (s *Store) CheckpointWAL(ctx context.Context) error {
+	var busy, logFrames, checkpointed int
+	if err := s.writer.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return fmt.Errorf("db: wal_checkpoint(TRUNCATE): %w", err)
+	}
+	if _, err := s.writer.ExecContext(ctx, `PRAGMA optimize;`); err != nil {
+		return fmt.Errorf("db: pragma optimize: %w", err)
+	}
+	return nil
+}

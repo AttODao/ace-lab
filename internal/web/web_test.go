@@ -8002,6 +8002,11 @@ let fixtureSettings = {
   flow_node_retention_hours: 0,
   flow_node_auto_dismiss_hours: 0,
   session_auto_archive_hours: 0,
+  archived_session_retention_hours: 0,
+  swarm_retention_hours: 0,
+  blob_gc_grace_hours: 0,
+  checkpoint_retention_hours: 0,
+  cache_retention_hours: 0,
   feature_models: {}
 };
 let settingsRevision = 3;
@@ -8015,6 +8020,11 @@ const defaultFlowSessionRet = 72;
 const defaultFlowNodeRet = 168;
 const defaultFlowAutoDismiss = 24;
 const defaultSessionAutoArchive = 0;
+const defaultArchivedSessionRet = 0;
+const defaultSwarmRet = 168;
+const defaultBlobGCGrace = 336;
+const defaultCheckpointRet = 168;
+const defaultCacheRet = 168;
 
 function buildSettingsResp() {
   const effWarm = fixtureSettings.max_warm_workers > 0 ? fixtureSettings.max_warm_workers : defaultWarmWorkers;
@@ -8024,6 +8034,11 @@ function buildSettingsResp() {
   const effFlowNodeRet = fixtureSettings.flow_node_retention_hours > 0 ? fixtureSettings.flow_node_retention_hours : defaultFlowNodeRet;
   const effFlowAutoDismiss = fixtureSettings.flow_node_auto_dismiss_hours > 0 ? fixtureSettings.flow_node_auto_dismiss_hours : defaultFlowAutoDismiss;
   const effSessionAutoArchive = fixtureSettings.session_auto_archive_hours > 0 ? fixtureSettings.session_auto_archive_hours : defaultSessionAutoArchive;
+  const effArchivedSessionRet = fixtureSettings.archived_session_retention_hours > 0 ? fixtureSettings.archived_session_retention_hours : defaultArchivedSessionRet;
+  const effSwarmRet = fixtureSettings.swarm_retention_hours > 0 ? fixtureSettings.swarm_retention_hours : defaultSwarmRet;
+  const effBlobGCGrace = fixtureSettings.blob_gc_grace_hours > 0 ? fixtureSettings.blob_gc_grace_hours : defaultBlobGCGrace;
+  const effCheckpointRet = fixtureSettings.checkpoint_retention_hours > 0 ? fixtureSettings.checkpoint_retention_hours : defaultCheckpointRet;
+  const effCacheRet = fixtureSettings.cache_retention_hours > 0 ? fixtureSettings.cache_retention_hours : defaultCacheRet;
   const baseChat = { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' };
   return {
     settings: cloneObj(fixtureSettings),
@@ -8037,6 +8052,10 @@ function buildSettingsResp() {
       stale_reason: ''
     })),
     available_models: cloneObj(fixtureAvailableModels),
+    storage: {
+      disk_free_bytes: 12 * 1024 * 1024 * 1024,
+      cache_prune_dirs_count: 1
+    },
     system_info: {
       engines_count: 1,
       projects_count: fixtureProjects.length,
@@ -8054,10 +8073,20 @@ function buildSettingsResp() {
       default_flow_node_retention_hours: defaultFlowNodeRet,
       default_flow_node_auto_dismiss_hours: defaultFlowAutoDismiss,
       default_session_auto_archive_hours: defaultSessionAutoArchive,
+      default_archived_session_retention_hours: defaultArchivedSessionRet,
+      default_swarm_retention_hours: defaultSwarmRet,
+      default_blob_gc_grace_hours: defaultBlobGCGrace,
+      default_checkpoint_retention_hours: defaultCheckpointRet,
+      default_cache_retention_hours: defaultCacheRet,
       effective_flow_session_retention_hours: effFlowSessionRet,
       effective_flow_node_retention_hours: effFlowNodeRet,
       effective_flow_node_auto_dismiss_hours: effFlowAutoDismiss,
-      effective_session_auto_archive_hours: effSessionAutoArchive
+      effective_session_auto_archive_hours: effSessionAutoArchive,
+      effective_archived_session_retention_hours: effArchivedSessionRet,
+      effective_swarm_retention_hours: effSwarmRet,
+      effective_blob_gc_grace_hours: effBlobGCGrace,
+      effective_checkpoint_retention_hours: effCheckpointRet,
+      effective_cache_retention_hours: effCacheRet
     }
   };
 }
@@ -8482,21 +8511,33 @@ async function flush(ticks = 16) {
     'flow_session_retention_hours',
     'flow_node_retention_hours',
     'flow_node_auto_dismiss_hours',
-    'session_auto_archive_hours'
+    'session_auto_archive_hours',
+    'archived_session_retention_hours',
+    'swarm_retention_hours',
+    'blob_gc_grace_hours',
+    'checkpoint_retention_hours',
+    'cache_retention_hours'
   ]) {
     assert(enSystemHTML.includes('data-retention-row="' + field + '"'), '#settings-sec-system renders retention row ' + field);
     assert(enSystemHTML.includes('id="settings-retention-' + field + '"'), '#settings-sec-system renders input for ' + field);
   }
+  assert(enSystemHTML.includes('data-action="settings-run-gc"'), '#settings-sec-runtime renders Run cleanup now action button');
   assert(enSystemHTML.includes('Retention &amp; Auto-Cleanup'), 'EN #settings-sec-system includes Retention & Auto-Cleanup group heading');
   assert(enSystemHTML.includes('Default: 72h (3d)'), 'EN flow_session_retention_hours default provenance shows 72h (3d)');
   assert(enSystemHTML.includes('Default: 168h (7d)'), 'EN flow_node_retention_hours default provenance shows 168h (7d)');
   assert(enSystemHTML.includes('Default: 24h (1d)'), 'EN flow_node_auto_dismiss_hours default provenance shows 24h (1d)');
+  assert(enSystemHTML.includes('Default: 336h (14d)'), 'EN blob_gc_grace_hours default provenance shows 336h (14d)');
   assert(enSystemHTML.includes('Default: Off'), 'EN session_auto_archive_hours default provenance shows Off');
-  assert(!enSystemHTML.includes('data-action="settings-reset-retention"'), 'no retention reset buttons shown when all 4 fields are at default 0');
+  assert(!enSystemHTML.includes('data-action="settings-reset-retention"'), 'no retention reset buttons shown when all 9 fields are at default 0');
   assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '72', 'default input value for flow_session_retention_hours is 72');
   assert.strictEqual(getEl('settings-retention-flow_node_retention_hours').value, '168', 'default input value for flow_node_retention_hours is 168');
   assert.strictEqual(getEl('settings-retention-flow_node_auto_dismiss_hours').value, '24', 'default input value for flow_node_auto_dismiss_hours is 24');
   assert.strictEqual(getEl('settings-retention-session_auto_archive_hours').value, '0', 'default input value for session_auto_archive_hours is 0');
+  assert.strictEqual(getEl('settings-retention-archived_session_retention_hours').value, '0', 'default input value for archived_session_retention_hours is 0');
+  assert.strictEqual(getEl('settings-retention-swarm_retention_hours').value, '168', 'default input value for swarm_retention_hours is 168');
+  assert.strictEqual(getEl('settings-retention-blob_gc_grace_hours').value, '336', 'default input value for blob_gc_grace_hours is 336');
+  assert.strictEqual(getEl('settings-retention-checkpoint_retention_hours').value, '168', 'default input value for checkpoint_retention_hours is 168');
+  assert.strictEqual(getEl('settings-retention-cache_retention_hours').value, '168', 'default input value for cache_retention_hours is 168');
 
   // Verify Japanese (ui_language: 'ja') rendering of all 4 default retention provenance hints.
   clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'ja' });
@@ -18532,6 +18573,451 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 	}
 }
 
+func TestWebSPASwarmLivePatchingNoFlicker(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	cssBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+	for _, want := range []string{
+		"#view-swarm > .page-scroll",
+		".swarm-view-body",
+		".swarm-details > .swarm-details-body > .surface-list",
+		"scrollbar-gutter: stable;",
+	} {
+		if !strings.Contains(cleanCSS, want) {
+			t.Fatalf("app.css missing required Swarm anti-flicker rule %q", want)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+const cloneObj = (v) => JSON.parse(JSON.stringify(v));
+
+function toCamel(s) { return s.replace(/-([a-z])/g, (_, c) => c.toUpperCase()); }
+function toKebab(s) { return s.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()); }
+function decodeEnt(s) {
+  return String(s).replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+function makeClassList(node) {
+  const getSet = () => new Set(String(node._className || '').split(/\s+/).filter(Boolean));
+  const writeSet = (s) => { node._className = Array.from(s).join(' '); };
+  return {
+    add: (...xs) => { const s = getSet(); xs.forEach(x => s.add(x)); writeSet(s); },
+    remove: (...xs) => { const s = getSet(); xs.forEach(x => s.delete(x)); writeSet(s); },
+    toggle: (x, force) => {
+      const s = getSet();
+      if (force === undefined) { if (s.has(x)) { s.delete(x); writeSet(s); return false; } s.add(x); writeSet(s); return true; }
+      if (force) s.add(x); else s.delete(x);
+      writeSet(s);
+      return Boolean(force);
+    },
+    contains: (x) => getSet().has(x)
+  };
+}
+const VOID_TAGS = new Set(['input', 'img', 'br', 'hr']);
+function parseHTMLInto(parent, html) {
+  parent.children = [];
+  const stack = [parent];
+  const re = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const cur = stack[stack.length - 1];
+    if (m[1]) {
+      const closeTag = m[1].toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === closeTag) { stack.length = i; break; }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || '';
+      const selfClose = Boolean(m[4]) || VOID_TAGS.has(tag);
+      const child = makeNode(tag);
+      const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr)) !== null) {
+        const k = am[1];
+        const v = am[2] !== undefined ? decodeEnt(am[2]) : (am[3] !== undefined ? decodeEnt(am[3]) : '');
+        if (k === 'id') child.id = v;
+        else if (k === 'class') child.className = v;
+        else if (k === 'hidden') child.hidden = true;
+        else if (k === 'open') child.open = true;
+        else if (k === 'value') child.value = v;
+        else if (k.startsWith('data-')) child.dataset[toCamel(k.slice(5))] = v;
+        child._attrs.set(k, v);
+      }
+      cur.appendChild(child);
+      if (!selfClose) stack.push(child);
+    } else if (m[5]) {
+      if (cur.children.length === 0) cur._text = (cur._text || '') + decodeEnt(m[5]);
+    }
+  }
+}
+function matchSel(node, sel) {
+  const s = sel.trim();
+  if (s.startsWith('#')) return node.id === s.slice(1);
+  let rest = s;
+  const tagM = /^([a-zA-Z0-9-]+)/.exec(rest);
+  if (tagM) {
+    if (node.tagName !== tagM[1].toUpperCase()) return false;
+    rest = rest.slice(tagM[0].length);
+  }
+  const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+  let m;
+  let matched = Boolean(tagM);
+  while ((m = attrRe.exec(rest)) !== null) {
+    matched = true;
+    const attr = m[1];
+    const want = m[2];
+    const val = attr.startsWith('data-') ? node.dataset[toCamel(attr.slice(5))] : node.getAttribute(attr);
+    if (val === undefined || val === null) return false;
+    if (want !== undefined && String(val) !== want) return false;
+  }
+  return matched;
+}
+function walkFind(root, sel, all) {
+  const out = [];
+  const visit = (n) => {
+    for (const c of (n.children || [])) {
+      if (matchSel(c, sel)) {
+        if (!all) return c;
+        out.push(c);
+      }
+      const sub = visit(c);
+      if (!all && sub) return sub;
+    }
+    return null;
+  };
+  const first = visit(root);
+  return all ? out : first;
+}
+const byIdMap = new Map();
+function makeNode(tag = 'div', id = '') {
+  const node = {
+    tagName: tag.toUpperCase(), _id: id, _className: '', _html: '', _text: '', _attrs: new Map(),
+    _innerHTMLWrites: 0, _insertBeforeCount: 0,
+    hidden: false, open: false, disabled: false, value: '',
+    scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 150, clientWidth: 400,
+    style: { setProperty() {} }, children: [], parentNode: null,
+    dataset: new Proxy({}, {
+      set(t, k, v) { t[k] = String(v); node._attrs.set('data-' + toKebab(String(k)), String(v)); return true; },
+      deleteProperty(t, k) { delete t[k]; node._attrs.delete('data-' + toKebab(String(k))); return true; }
+    }),
+    get id() { return this._id; },
+    set id(v) { this._id = String(v || ''); if (this._id) byIdMap.set(this._id, this); },
+    get className() { return this._className; },
+    set className(v) { this._className = String(v || ''); },
+    get firstChild() { return this.children[0] || null; },
+    get textContent() { return this._text; },
+    set textContent(v) {
+      this._text = String(v === null || v === undefined ? '' : v);
+      this.children = [];
+      this.scrollHeight = this._text ? Math.max(150, this._text.length * 4) : 0;
+    },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) {
+      this._innerHTMLWrites++;
+      this._html = String(v || '');
+      this._text = '';
+      parseHTMLInto(this, this._html);
+    },
+    setAttribute(k, v) {
+      this._attrs.set(k, String(v));
+      if (k.startsWith('data-')) this.dataset[toCamel(k.slice(5))] = String(v);
+    },
+    getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; },
+    hasAttribute(k) { return this._attrs.has(k); },
+    removeAttribute(k) { this._attrs.delete(k); },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode.children) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx >= 0) child.parentNode.children.splice(idx, 1);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      this._insertBeforeCount++;
+      if (child.parentNode && child.parentNode.children) {
+        const oldIdx = child.parentNode.children.indexOf(child);
+        if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+      }
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    querySelector(sel) { return walkFind(this, sel, false); },
+    querySelectorAll(sel) { return walkFind(this, sel, true); },
+    addEventListener() {}, removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; }, closest() { return null; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+  node.classList = makeClassList(node);
+  if (id) byIdMap.set(id, node);
+  return node;
+}
+const getEl = (id) => {
+  if (!byIdMap.has(id)) makeNode('div', id);
+  return byIdMap.get(id);
+};
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const viewSwarm = getEl('view-swarm');
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#swarm/run-live' };
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const swarmsFixture = [
+  { id: 'run-live', origin_session_id: 'sess-1', kind: 'review', preset: 'multi-lens', isolation_mode: 'blind', title: 'Live Review Swarm', status: 'running', member_count: 2, done_count: 0, est_cost_usd: 0, created_at: 1700000200 },
+  { id: 'run-prev', origin_session_id: 'sess-1', kind: 'review', preset: 'multi-lens', isolation_mode: 'blind', title: 'Previous Swarm', status: 'done', member_count: 1, done_count: 1, est_cost_usd: 0.05, created_at: 1700000100 }
+];
+const detailLive = {
+  id: 'run-live', origin_session_id: 'sess-1', kind: 'review', preset: 'multi-lens', isolation_mode: 'blind',
+  title: 'Live Review Swarm', goal: 'Check race conditions', status: 'running', quorum: 2, max_cost_usd: 1.5, est_cost_usd: 0,
+  members: [
+    { member_id: 'lens-a', role_kind: 'lens', title: 'Lens A', status: 'running', phase: 'reading', engine_id: 'eng-1', model_id: 'mod-1', effort: 'high', tool_calls: 1, input_tokens: 1000, cached_input_tokens: 500, output_tokens: 50, est_cost_usd: 0 },
+    { member_id: 'anchor-1', role_kind: 'anchor', title: 'Anchor', status: 'queued', phase: 'waiting', engine_id: 'eng-2', model_id: 'mod-2', effort: 'high', tool_calls: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, est_cost_usd: 0 }
+  ],
+  entries: []
+};
+const detailPrev = {
+  id: 'run-prev', origin_session_id: 'sess-1', kind: 'review', preset: 'multi-lens', isolation_mode: 'blind',
+  title: 'Previous Swarm', status: 'done', quorum: 1, est_cost_usd: 0.05,
+  members: [{ member_id: 'lens-old', role_kind: 'lens', title: 'Old Lens', status: 'done', engine_id: 'eng-1', model_id: 'mod-1', tool_calls: 2, input_tokens: 500, output_tokens: 100, est_cost_usd: 0.05 }],
+  entries: []
+};
+const sessObj = { id: 'sess-1', title: 'Primary', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', updated_at: 1700000200 };
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS,
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [], general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 1, active_swarms: 1 },
+        quota: [], quota_buckets: [], swarms: cloneObj(swarmsFixture), offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessObj] }, active_flows: [], events_delta: [], latest_seq: 10
+      });
+    }
+    if (url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(swarmsFixture) });
+    if (url.startsWith('/api/v1/swarms/run-live')) return makeResp(200, cloneObj(detailLive));
+    if (url.startsWith('/api/v1/swarms/run-prev')) return makeResp(200, cloneObj(detailPrev));
+    if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
+    if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: sessObj, events: [], checkpoints: [], prompt_queue: [] });
+    if (url === '/api/v1/ops') return makeResp(200, { incidents: [], reversible_facts: [], scheduled_jobs: [], knowledge_proposals: [], knowledge_flags: { stale_terms: [], grandfathered_skills: [] }, engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} } });
+    return makeResp(404, { error: 'unhandled: ' + url });
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: makeNode('html', 'html'),
+    body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag),
+    getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat, viewSwarm] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { winLocation.hash = String(nextHash); } },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const drainRenderTimers = () => {
+  const ready = pendingTimers.filter(t => t.ms === 80);
+  pendingTimers = pendingTimers.filter(t => t.ms !== 80);
+  ready.forEach(t => t.fn());
+};
+
+(async () => {
+  await flush(64);
+  const host = getEl('swarm-host');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'initial Swarm mount writes #swarm-host.innerHTML strictly once');
+
+  const refreshBtn = host.querySelector('[data-action="swarm-refresh"]');
+  const pillsEl = host.querySelector('[data-swarm-slot="run-pills"]');
+  const livePill = host.querySelector('[data-action="swarm-select-run"][data-run-id="run-live"]');
+  const livePillDot = livePill.querySelector('[data-pill-slot="dot"]');
+  const originBtn = host.querySelector('[data-swarm-btn="origin"]');
+  const cancelBtn = host.querySelector('[data-swarm-btn="cancel"]');
+  const deleteBtn = host.querySelector('[data-swarm-btn="delete"]');
+  const steerBtn = host.querySelector('[data-swarm-btn="steer"]');
+  const steerIn = host.querySelector('#swarm-steer-in');
+  const gridEl = host.querySelector('[data-swarm-slot="members-grid"]');
+  const lensCard = host.querySelector('[data-member-id="lens-a"]');
+  const cancelMemberBtn = lensCard.querySelector('[data-action="swarm-cancel-member"]');
+  const previewPre = lensCard.querySelector('[data-member-slot="preview"]');
+  const entriesDetails = host.querySelector('details[data-swarm-details="entries"]');
+  const findingsBody = host.querySelector('[data-swarm-slot="findings-body"]');
+  const entriesBody = host.querySelector('[data-swarm-slot="entries-body"]');
+  const inlineCard = getEl('inline-swarm-card');
+  const openSwarmBtn = inlineCard.querySelector('[data-action="open-swarm-view"]');
+
+  assert(refreshBtn && livePill && livePillDot && originBtn && cancelBtn && deleteBtn && steerBtn && steerIn && lensCard && cancelMemberBtn && previewPre && entriesDetails && openSwarmBtn, 'all Swarm UI buttons and slots mounted');
+  steerIn.value = 'focus on auth locks';
+  entriesDetails.open = true;
+  pillsEl._insertBeforeCount = 0;
+  gridEl._insertBeforeCount = 0;
+  findingsBody._innerHTMLWrites = 0;
+  entriesBody._innerHTMLWrites = 0;
+  inlineCard._innerHTMLWrites = 0;
+
+  const ws = wsInstances[wsInstances.length - 1];
+  const longText1 = 'Scanning auth.go line by line. '.repeat(20);
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-live', member_id: 'lens-a', phase: 'analyzing', status: 'running',
+        tool_calls: 5, text_preview: longText1,
+        input_tokens: 8000, cached_input_tokens: 6000, output_tokens: 400, est_cost_usd: 0.04,
+        ts_ms: 1700000201000
+      })
+    })
+  });
+  drainRenderTimers();
+
+  // User scrolls up inside member preview; subsequent delta must keep scrollTop intact.
+  previewPre.scrollTop = 20;
+  const longText2 = longText1 + 'Found lock inversion candidate in handler.go. ';
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-live', member_id: 'lens-a', phase: 'verifying', status: 'running',
+        tool_calls: 8, text_preview: longText2,
+        input_tokens: 12000, cached_input_tokens: 9000, output_tokens: 700, est_cost_usd: 0.06,
+        ts_ms: 1700000202000
+      })
+    })
+  });
+  drainRenderTimers();
+
+  assert.strictEqual(host._innerHTMLWrites, 1, 'live swarm_member_delta updates never rewrite #swarm-host.innerHTML');
+  assert.strictEqual(host.querySelector('[data-action="swarm-refresh"]'), refreshBtn, 'Refresh button DOM identity preserved');
+  assert.strictEqual(host.querySelector('[data-action="swarm-select-run"][data-run-id="run-live"]'), livePill, 'Run pill button DOM identity preserved');
+  assert.strictEqual(livePill.querySelector('[data-pill-slot="dot"]'), livePillDot, 'Run pill pulse dot DOM identity preserved');
+  assert.strictEqual(host.querySelector('[data-swarm-btn="origin"]'), originBtn, 'Origin Chat button DOM identity preserved');
+  assert.strictEqual(host.querySelector('[data-swarm-btn="cancel"]'), cancelBtn, 'Cancel button DOM identity preserved');
+  assert.strictEqual(host.querySelector('[data-swarm-btn="delete"]'), deleteBtn, 'Delete button DOM identity preserved');
+  assert.strictEqual(host.querySelector('[data-swarm-btn="steer"]'), steerBtn, 'Steer button DOM identity preserved');
+  assert.strictEqual(host.querySelector('#swarm-steer-in'), steerIn, 'Steer input DOM identity preserved');
+  assert.strictEqual(steerIn.value, 'focus on auth locks', 'Steer input draft text preserved during live deltas');
+  assert.strictEqual(host.querySelector('[data-member-id="lens-a"]'), lensCard, 'Member card DOM identity preserved');
+  assert.strictEqual(lensCard.querySelector('[data-action="swarm-cancel-member"]'), cancelMemberBtn, 'Cancel Member button DOM identity preserved');
+  assert.strictEqual(lensCard.querySelector('[data-member-slot="preview"]'), previewPre, 'Member preview <pre> DOM identity preserved');
+  assert.strictEqual(previewPre.scrollTop, 20, 'User-scrolled preview scrollTop preserved across live delta updates');
+  assert.strictEqual(previewPre.textContent, longText2, 'Member preview text updated in place');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="entries"]'), entriesDetails, 'Details element DOM identity preserved');
+  assert.strictEqual(entriesDetails.open, true, 'User-opened details state preserved');
+  assert.strictEqual(pillsEl._insertBeforeCount, 0, 'Already-ordered run pills are not detached/reinserted');
+  assert.strictEqual(gridEl._insertBeforeCount, 0, 'Already-ordered member cards are not detached/reinserted');
+  assert.strictEqual(findingsBody._innerHTMLWrites, 0, 'Unchanged findings body has zero DOM writes during streaming');
+  assert.strictEqual(entriesBody._innerHTMLWrites, 0, 'Unchanged entries body has zero DOM writes during streaming');
+  assert.strictEqual(inlineCard._innerHTMLWrites, 0, 'Inline swarm card patches in place without replacing innerHTML');
+  assert.strictEqual(inlineCard.querySelector('[data-action="open-swarm-view"]'), openSwarmBtn, 'Inline Open Swarm button DOM identity preserved');
+  assert.strictEqual(host.querySelector('[data-swarm-slot="metric-cost"]').textContent, '$0.06 / $1.50', 'Run cost reflects live member delta');
+
+  // When pinned at bottom, preview follows newly streamed text to bottom.
+  previewPre.scrollTop = previewPre.scrollHeight - previewPre.clientHeight;
+  const longText3 = longText2 + 'Confirming final line. ';
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-live', member_id: 'lens-a', phase: 'verifying', status: 'running',
+        tool_calls: 9, text_preview: longText3,
+        input_tokens: 13000, cached_input_tokens: 9500, output_tokens: 750, est_cost_usd: 0.07,
+        ts_ms: 1700000203000
+      })
+    })
+  });
+  drainRenderTimers();
+  assert.strictEqual(previewPre.scrollTop, previewPre.scrollHeight, 'Pinned preview follows bottom on new streamed output');
+
+  // Detail reload returning stale DB est_cost_usd=0 must not dip displayed cost backward or recreate buttons.
+  await AceLab.loadSwarmDetail('run-live');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'loadSwarmDetail patches in place without rewriting #swarm-host.innerHTML');
+  assert.strictEqual(host.querySelector('[data-swarm-slot="metric-cost"]').textContent, '$0.07 / $1.50', 'Est. Cost stays monotonic across detail refresh');
+  assert.strictEqual(lensCard.querySelector('[data-action="swarm-cancel-member"]'), cancelMemberBtn, 'Cancel Member button survives detail refresh');
+
+  // Switching to historical run clears steer draft, hides active controls, and keeps Refresh button intact.
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-prev' } });
+  await flush(32);
+  assert.strictEqual(host._innerHTMLWrites, 1, 'Switching swarm runs patches in place');
+  assert.strictEqual(host.querySelector('[data-action="swarm-refresh"]'), refreshBtn, 'Refresh button survives run switch');
+  assert.strictEqual(steerIn.value, '', 'Steer input clears when switching to another run');
+  assert.strictEqual(cancelBtn.hidden, true, 'Cancel button hidden for completed run');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "swarm_live_patching_no_flicker_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write swarm_live_patching_no_flicker_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA swarm live patching anti-flicker test failed: %v\n%s", cerr, string(out))
+	}
+}
+
 // TestHandoffReplyPreviewNoShiftAndSingleClick locks in the HandoffCard button
 // UX fix: the reply preview must render below the button row, the card must opt
 // out of scroll anchoring, hover/focus previews must ignore touch/pen and
@@ -18799,5 +19285,178 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node HandoffCard preview/single-click regression test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPASettingsAll11SlotsAndFallbacksUI(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, f) => { if (f === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (f) s.add(x); else s.delete(x); return Boolean(f); },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false, disabled: false,
+    style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 400, clientWidth: 1280,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); }, getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); }, addEventListener() {}, removeEventListener() {},
+    focus() {}, contains(o) { return o === this; }, closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 100, right: 320, top: 80, bottom: 112, width: 220, height: 32 }; }
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const patches = [];
+const allSlots = ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector', 'handoff', 'adjudicator', 'reflect'];
+const availModels = [
+  { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'rw', read_only: false, vision: false, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+  { engine_id: 'eng-2', model_id: 'model-v1', display_name: 'Model V1', behavior_profile_id: 'rw', read_only: false, vision: true, efforts: ['low', 'high'], default_effort: 'high' },
+  { engine_id: 'eng-2', model_id: 'model-v2', display_name: 'Model V2', behavior_profile_id: 'ro', read_only: true, vision: true, efforts: ['low', 'medium'], default_effort: 'low' }
+];
+let fixtureSettings = { theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act', default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'comfortable', code_wrap: false, hide_flow_sessions: true, notify_browser: false, notify_sound: false, feature_models: {} };
+let rev = 1;
+const clone = (o) => JSON.parse(JSON.stringify(o));
+function buildSlots() {
+  return allSlots.map(slot => {
+    const baseModel = slot === 'visual_inspect' ? availModels[1] : availModels[0];
+    const base = { engine_id: baseModel.engine_id, model_id: baseModel.model_id, display_name: baseModel.display_name, behavior_profile_id: baseModel.behavior_profile_id, effort: baseModel.default_effort };
+    const ov = fixtureSettings.feature_models[slot];
+    const fbs = (ov && !ov.no_fallback && Array.isArray(ov.fallbacks) ? ov.fallbacks : []).map(fb => {
+      const m = availModels.find(x => x.model_id === fb.model) || baseModel;
+      return { engine_id: fb.engine || m.engine_id, model_id: fb.model, display_name: m.display_name, behavior_profile_id: fb.behavior_profile || m.behavior_profile_id, effort: fb.effort || m.default_effort, valid: true, stale_reason: '' };
+    });
+    const eff = (ov && ov.model) ? { engine_id: ov.engine || base.engine_id, model_id: ov.model, display_name: (availModels.find(x => x.model_id === ov.model) || base).display_name, behavior_profile_id: ov.behavior_profile || base.behavior_profile_id, effort: ov.effort || base.effort } : clone(base);
+    return { slot, overridden: Boolean(ov), primary_overridden: Boolean(ov && (ov.model || ov.effort)), no_fallback: Boolean(ov && ov.no_fallback), baseline: base, effective: eff, fallbacks: fbs, stale_reason: '' };
+  });
+}
+function settingsResp() {
+  return { settings: clone(fixtureSettings), revision: rev, default_chat_model: buildSlots()[0].effective, feature_slots: buildSlots(), available_models: clone(availModels), review_available_models: clone(availModels), system_info: { engines_count: 2, projects_count: 1, quota_mode: 'local', auth_enabled: false, archive_attached: false, disallow_models_count: 0 } };
+}
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  navigator: { language: 'en-US', languages: ['en-US'], clipboard: { writeText: async () => {} } },
+  WebSocket: class { constructor() { this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: (fn) => { fn(); return 1; }, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const resp = (obj) => ({ ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => obj, text: async () => JSON.stringify(obj) });
+    if (url.startsWith('/api/v1/bootstrap')) return resp({ projects: [], general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 }, workers_summary: { warm: 0, max_warm: 2, running: 0 }, quota: [], offload_leases: [], available_models: clone(availModels), settings: clone(fixtureSettings), settings_revision: rev, default_chat_model: buildSlots()[0].effective, sessions: { needs_attention: [], active_now: [], recent: [] }, active_flows: [], events_delta: [], latest_seq: 1 });
+    if (url === '/api/v1/settings' && method === 'GET') return resp(settingsResp());
+    if (url === '/api/v1/settings' && method === 'PATCH') {
+      const patch = JSON.parse(opts.body);
+      patches.push(patch);
+      if (patch.ui_language) fixtureSettings.ui_language = patch.ui_language;
+      if (patch.feature_models) {
+        for (const [k, v] of Object.entries(patch.feature_models)) {
+          if (v === null) delete fixtureSettings.feature_models[k];
+          else fixtureSettings.feature_models[k] = clone(v);
+        }
+      }
+      rev++;
+      return resp(settingsResp());
+    }
+    return resp({});
+  },
+  document: { readyState: 'complete', documentElement: makeEl('html', 'html'), body: { classList: makeClassList() }, getElementById: getEl, querySelectorAll: () => [], addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); } },
+  window: { innerWidth: 1280, innerHeight: 800, location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' }, history: { replaceState() {} }, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), visualViewport: { height: 800, addEventListener() {} }, addEventListener() {} }
+};
+vm.createContext(ctx);
+for (const p of scriptFiles) vm.runInContext(fs.readFileSync(p, 'utf8'), ctx, { filename: p });
+const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(r => setImmediate(r)); };
+(async () => {
+  await flush();
+  const AceLab = ctx.window.AceLab;
+  const clickAction = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({ target: { closest: (sel) => sel === '[data-action]' ? Object.assign(anchor || makeEl('btn', 'button'), { dataset }) : null } }));
+  AceLab.state.view = 'settings';
+  await AceLab.loadSettings();
+  await flush();
+  const html = getEl('settings-host').innerHTML;
+  for (const slot of allSlots) {
+    assert(html.includes('data-slot="' + slot + '"'), 'missing settings row for slot ' + slot);
+  }
+  assert(html.includes('Maintenance &amp; learning slots') || html.includes('Maintenance & learning slots'), 'missing maintenance group heading');
+  assert(!html.includes('data-action="settings-open-fallback" data-slot="chat" data-fallback-index="1"'), 'Fallback 2 hidden before Fallback 1 is set');
+
+  // Open Fallback 1 popover on chat and verify Do not fallback option is offered.
+  clickAction({ action: 'settings-open-fallback', slot: 'chat', fallbackIndex: '0' });
+  const pop1 = getEl('popover-host').innerHTML;
+  assert(pop1.includes('data-action="settings-select-no-fallback"'), 'Fallback 1 popover must include Do not fallback');
+  assert(pop1.includes('Do not fallback'), 'EN label for Do not fallback missing');
+  assert(!pop1.includes('model-v2'), 'Writable chat slot fallback popover must filter out read_only model-v2');
+
+  // Select Fallback 1 = model-v1 -> Fallback 2 control appears -> select Fallback 1 effort low.
+  clickAction({ action: 'settings-select-fallback', slot: 'chat', fallbackIndex: '0', engineId: 'eng-2', modelId: 'model-v1', profileId: 'rw', defaultEffort: 'high' });
+  await flush();
+  assert(getEl('settings-host').innerHTML.includes('data-action="settings-open-fallback" data-slot="chat" data-fallback-index="1"'), 'Fallback 2 must appear after Fallback 1 is selected');
+  clickAction({ action: 'settings-select-fallback-effort', slot: 'chat', fallbackIndex: '0', effort: 'low' });
+  await flush();
+  const lastPatch = patches[patches.length - 1];
+  assert.strictEqual(lastPatch.feature_models.chat.fallbacks[0].effort, 'low', 'fallback effort patch mismatch');
+
+  // Select Do not fallback on chat -> sends no_fallback: true with no fallbacks and hides Fallback 2.
+  clickAction({ action: 'settings-select-no-fallback', slot: 'chat' });
+  await flush();
+  const noFbPatch = patches[patches.length - 1];
+  assert.strictEqual(noFbPatch.feature_models.chat.no_fallback, true, 'no_fallback patch must be true');
+  assert.strictEqual(noFbPatch.feature_models.chat.fallbacks, undefined, 'no_fallback patch must omit fallbacks');
+  assert(!getEl('settings-host').innerHTML.includes('data-action="settings-open-fallback" data-slot="chat" data-fallback-index="1"'), 'Fallback 2 hidden when no_fallback active');
+
+  // visual_inspect primary picker must filter out non-vision model-a.
+  clickAction({ action: 'settings-open-model', slot: 'visual_inspect' });
+  const vPop = getEl('popover-host').innerHTML;
+  assert(!vPop.includes('data-model-id="model-a"'), 'visual_inspect picker must filter out non-vision model-a');
+  assert(vPop.includes('data-model-id="model-v1"') && vPop.includes('data-model-id="model-v2"'), 'visual_inspect picker must include vision models');
+
+  // Japanese locale renders フォールバックしない.
+  AceLab.state.settings.ui_language = 'ja';
+  AceLab.renderSettingsView();
+  assert(getEl('settings-host').innerHTML.includes('フォールバックしない'), 'JA label フォールバックしない missing when no_fallback active');
+  process.exit(0);
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "settings_all11_fallbacks_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write harness: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA 11-slot fallback UI test failed: %v\n%s", cerr, string(out))
 	}
 }

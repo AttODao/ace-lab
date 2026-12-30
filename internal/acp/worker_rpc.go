@@ -588,14 +588,10 @@ func (w *Worker) SessionPrompt(ctx context.Context, acpSessionID string, blocks 
 	cancel()
 	<-watchdogDone
 
-	if timedOut.Load() {
-		w.KillWorkerGroup()
-		return SessionPromptResult{}, fmt.Errorf("%w: silent for %s", ErrActivityTimeout, w.actTimeout)
-	}
-	if callErr != nil {
-		return SessionPromptResult{}, callErr
-	}
-
+	// Snapshot the accumulated partial output BEFORE any error return so a mid-turn
+	// activity timeout or RPC error still surfaces the assistant text and tool-call count
+	// the subprocess already produced (mirroring openAIHTTPDriver's partialResult) instead
+	// of a zero-value SessionPromptResult{}.
 	w.promptAccumMu.Lock()
 	accText := acc.text.String()
 	accToolCalls := acc.toolCalls
@@ -604,13 +600,24 @@ func (w *Worker) SessionPrompt(ctx context.Context, acpSessionID string, blocks 
 	}
 	w.promptAccumMu.Unlock()
 
-	if strings.TrimSpace(res.Text) == "" && accText != "" {
-		res.Text = accText
+	withPartial := func(r SessionPromptResult) SessionPromptResult {
+		if strings.TrimSpace(r.Text) == "" && accText != "" {
+			r.Text = accText
+		}
+		if r.ToolCalls == 0 && accToolCalls > 0 {
+			r.ToolCalls = accToolCalls
+		}
+		return r
 	}
-	if res.ToolCalls == 0 && accToolCalls > 0 {
-		res.ToolCalls = accToolCalls
+
+	if timedOut.Load() {
+		w.KillWorkerGroup()
+		return withPartial(res), fmt.Errorf("%w: silent for %s", ErrActivityTimeout, w.actTimeout)
 	}
-	return res, nil
+	if callErr != nil {
+		return withPartial(res), callErr
+	}
+	return withPartial(res), nil
 }
 
 func (w *Worker) runActivityWatchdog(ctx context.Context, cancel context.CancelFunc, timedOut *atomic.Bool, done chan struct{}) {

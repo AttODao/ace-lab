@@ -1508,7 +1508,7 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 	}
 	for k, wv := range want.FeatureModels {
 		gv, ok := got.FeatureModels[k]
-		if !ok || gv != wv {
+		if !ok || !gv.Equal(wv) {
 			t.Fatalf("FeatureModels[%q] = (%+v, %v), want (%+v, true)", k, gv, ok, wv)
 		}
 	}
@@ -1549,8 +1549,14 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		if got.PluginEnabled == nil || len(got.PluginEnabled) != 0 {
 			t.Fatalf("DefaultUserSettings().PluginEnabled = %#v, want non-nil empty map", got.PluginEnabled)
 		}
-		if !slices.Equal(AllFeatureSlots, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, FeatureSlotReview, FeatureSlotSwarmLens}) {
-			t.Fatalf("AllFeatureSlots = %v, want [chat flow_agent architect review swarm_lens]", AllFeatureSlots)
+		wantAllSlots := []string{
+			FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect,
+			FeatureSlotReview, FeatureSlotSwarmLens, FeatureSlotSwarmAnchor,
+			FeatureSlotVisualInspect, FeatureSlotFlowSelector,
+			FeatureSlotHandoff, FeatureSlotAdjudicator, FeatureSlotReflect,
+		}
+		if !slices.Equal(AllFeatureSlots, wantAllSlots) {
+			t.Fatalf("AllFeatureSlots = %v, want %v", AllFeatureSlots, wantAllSlots)
 		}
 	})
 
@@ -1568,7 +1574,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{"IsValidSendKey", IsValidSendKey, []string{"enter", "ctrl_enter"}, []string{"", "cmd_enter", "shift_enter", "Enter"}},
 			{"IsValidThinkingDisplay", IsValidThinkingDisplay, []string{"collapse_on_reply", "always_expanded", "always_collapsed"}, []string{"", "hidden", "expanded", "collapse"}},
 			{"IsValidFontScale", IsValidFontScale, []string{"compact", "default", "comfortable"}, []string{"", "small", "large", "DEFAULT"}},
-			{"IsValidFeatureSlot", IsValidFeatureSlot, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, FeatureSlotReview, FeatureSlotSwarmLens}, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens"}},
+			{"IsValidFeatureSlot", IsValidFeatureSlot, AllFeatureSlots, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens"}},
 		}
 		for _, tc := range boolCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1595,6 +1601,12 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{FeatureSlotArchitect, RoleArchitect, true},
 			{FeatureSlotReview, RoleReviewer, true},
 			{FeatureSlotSwarmLens, RoleFast, true},
+			{FeatureSlotSwarmAnchor, RoleArchitect, true},
+			{FeatureSlotVisualInspect, RoleReviewer, true},
+			{FeatureSlotFlowSelector, RoleReviewer, true},
+			{FeatureSlotHandoff, RoleArchitect, true},
+			{FeatureSlotAdjudicator, RoleReviewer, true},
+			{FeatureSlotReflect, RoleReviewer, true},
 			{"", "", false},
 			{"reviewer", "", false},
 			{"fast", "", false},
@@ -5046,4 +5058,502 @@ func TestEffectiveACPDialectDefaultsAndOverrides(t *testing.T) {
 			t.Fatalf("override dialect = %+v, want %+v", got, want)
 		}
 	})
+}
+
+func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
+	def := DefaultUserSettings()
+	if def.ArchivedSessionRetentionHours != 0 ||
+		def.SwarmRetentionHours != 0 ||
+		def.BlobGCGraceHours != 0 ||
+		def.CheckpointRetentionHours != 0 ||
+		def.CacheRetentionHours != 0 {
+		t.Fatalf("DefaultUserSettings storage retention = (%d, %d, %d, %d, %d), want all 0",
+			def.ArchivedSessionRetentionHours, def.SwarmRetentionHours, def.BlobGCGraceHours,
+			def.CheckpointRetentionHours, def.CacheRetentionHours)
+	}
+
+	validators := []struct {
+		name string
+		fn   func(int) bool
+		max  int
+	}{
+		{"ArchivedSession", IsValidArchivedSessionRetentionHours, MaxUserArchivedSessionRetentionHours},
+		{"Swarm", IsValidSwarmRetentionHours, MaxUserSwarmRetentionHours},
+		{"BlobGC", IsValidBlobGCGraceHours, MaxUserBlobGCGraceHours},
+		{"Checkpoint", IsValidCheckpointRetentionHours, MaxUserCheckpointRetentionHours},
+		{"Cache", IsValidCacheRetentionHours, MaxUserCacheRetentionHours},
+	}
+	for _, v := range validators {
+		if v.fn(-1) || !v.fn(0) || !v.fn(1) || !v.fn(v.max) || v.fn(v.max+1) {
+			t.Fatalf("%s validator boundary failed (max=%d)", v.name, v.max)
+		}
+	}
+
+	// Normalize resets out-of-range fields to 0 while keeping valid values.
+	in := DefaultUserSettings()
+	in.ArchivedSessionRetentionHours = -5
+	in.SwarmRetentionHours = 48
+	in.BlobGCGraceHours = MaxUserBlobGCGraceHours + 1
+	in.CheckpointRetentionHours = 72
+	in.CacheRetentionHours = -1
+	norm := NormalizeUserSettings(in)
+	if norm.ArchivedSessionRetentionHours != 0 || norm.SwarmRetentionHours != 48 ||
+		norm.BlobGCGraceHours != 0 || norm.CheckpointRetentionHours != 72 || norm.CacheRetentionHours != 0 {
+		t.Fatalf("NormalizeUserSettings storage retention = %+v", norm)
+	}
+
+	// Effective TTL calculations with config baselines vs explicit overrides.
+	swarmCfg := SwarmConfig{RetentionHours: 96}
+	shipCfg := ShipConfig{CheckpointRetentionDays: 10}
+	if DefaultSwarmRetentionHoursFor(SwarmConfig{}) != DefaultSwarmRetentionHours || DefaultSwarmRetentionHoursFor(swarmCfg) != 96 {
+		t.Fatalf("DefaultSwarmRetentionHoursFor mismatch")
+	}
+	if DefaultCheckpointRetentionHoursFor(ShipConfig{}) != DefaultCheckpointRetentionHours || DefaultCheckpointRetentionHoursFor(shipCfg) != 240 {
+		t.Fatalf("DefaultCheckpointRetentionHoursFor mismatch")
+	}
+
+	base := DefaultUserSettings()
+	if EffectiveArchivedSessionRetentionSec(base) != 0 ||
+		EffectiveSwarmRetentionSec(base, swarmCfg) != 96*3600 ||
+		EffectiveBlobGCGraceSec(base) != int64(DefaultBlobGCGraceHours)*3600 ||
+		EffectiveCheckpointRetentionSec(base, shipCfg) != 240*3600 ||
+		EffectiveCacheRetentionSec(base) != int64(DefaultCacheRetentionHours)*3600 {
+		t.Fatalf("baseline Effective*Sec mismatch")
+	}
+	ovr := DefaultUserSettings()
+	ovr.ArchivedSessionRetentionHours = 720
+	ovr.SwarmRetentionHours = 24
+	ovr.BlobGCGraceHours = 48
+	ovr.CheckpointRetentionHours = 36
+	ovr.CacheRetentionHours = 12
+	if EffectiveArchivedSessionRetentionSec(ovr) != 720*3600 ||
+		EffectiveSwarmRetentionSec(ovr, swarmCfg) != 24*3600 ||
+		EffectiveBlobGCGraceSec(ovr) != 48*3600 ||
+		EffectiveCheckpointRetentionSec(ovr, shipCfg) != 36*3600 ||
+		EffectiveCacheRetentionSec(ovr) != 12*3600 {
+		t.Fatalf("override Effective*Sec mismatch")
+	}
+}
+
+func TestCachePruneDirsLoadPluginMergeAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(tmp, "run")
+	knowDir := filepath.Join(tmp, "knowledge")
+	plugDir := filepath.Join(tmp, "plugins", "cache-plug")
+	for _, d := range []string{homeDir, cfgDir, dataDir, runDir, knowDir, plugDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writeFile(filepath.Join(cfgDir, "engines.toml"), "[engines.e1]\ncommand = \"true\"\n")
+	writeFile(filepath.Join(cfgDir, "routing.toml"), `
+[roles.implementer]
+engine = "e1"
+model = "m1"
+behavior_profile = "p1"
+[roles.architect]
+engine = "e1"
+model = "m1"
+behavior_profile = "p1"
+[roles.reviewer]
+engine = "e1"
+model = "m1"
+behavior_profile = "p1"
+[roles.fast]
+engine = "e1"
+model = "m1"
+behavior_profile = "p1"
+`)
+	if err := os.MkdirAll(filepath.Join(cfgDir, "models"), 0o700); err != nil {
+		t.Fatalf("mkdir models: %v", err)
+	}
+	writeFile(filepath.Join(cfgDir, "models", "p1.toml"), `
+profile_id = "p1"
+match_patterns = ["m1"]
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+[context_policy]
+prune_after_turns = 8
+handoff_threshold_pct = 75
+max_active_skills = 3
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 3
+review_strictness = "standard"
+`)
+	writeFile(filepath.Join(plugDir, "plugin.toml"), `
+id = "cache-plug"
+version = "1.0.0"
+description = "Cache Plug"
+cache_prune_dirs = ["~/.cache", "${PLUGIN_DIR}/tmp-cache"]
+`)
+	writeFile(filepath.Join(cfgDir, "config.toml"), fmt.Sprintf(`
+data_dir = %q
+runtime_dir = %q
+knowledge_dir = %q
+plugins_dirs = [%q]
+cache_prune_dirs = ["~/.cache", %q]
+`, dataDir, runDir, knowDir, filepath.Dir(plugDir), filepath.Join(tmp, "extra-cache")))
+
+	bundle, err := LoadConfigBundle(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadConfigBundle valid cache_prune_dirs: %v", err)
+	}
+	wantDirs := []string{
+		"~/.cache",
+		filepath.Join(tmp, "extra-cache"),
+		filepath.Join(plugDir, "tmp-cache"),
+	}
+	if !slices.Equal(bundle.Daemon.CachePruneDirs, wantDirs) {
+		t.Fatalf("CachePruneDirs = %v, want %v", bundle.Daemon.CachePruneDirs, wantDirs)
+	}
+
+	// Reject relative, unsafe, and daemon-protected cache_prune_dirs.
+	badCases := []string{
+		"relative/cache",
+		"/",
+		"/etc",
+		homeDir,
+		dataDir,
+		filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "db"),
+		knowDir,
+	}
+	for _, bad := range badCases {
+		dcfg := bundle.Daemon
+		dcfg.CachePruneDirs = []string{bad}
+		if verr := validateCachePruneDirs(&dcfg); verr == nil {
+			t.Fatalf("validateCachePruneDirs(%q) = nil, want error", bad)
+		}
+	}
+}
+
+func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
+	visionTrue := true
+	visionFalse := false
+	bundle := &Bundle{
+		Daemon: DaemonConfig{
+			Learning: LearningConfig{
+				AdjudicatorEngine: "eng-b",
+				AdjudicatorModel:  "m-adj",
+			},
+			Swarm: SwarmConfig{
+				Presets: map[string]SwarmPresetConfig{
+					"explore": {
+						Anchor: &SwarmMemberTemplate{Engine: "eng-b", Model: "m-adj", Effort: "medium", BehaviorProfile: "ro"},
+					},
+				},
+			},
+		},
+		Engines: EnginesConfig{Engines: map[string]EngineSpec{
+			"eng-a": {Kind: "acp_stdio", Command: "acp-a", QuotaBucket: "b-a"},
+			"eng-b": {Kind: "acp_stdio", Command: "acp-b", QuotaBucket: "b-b"},
+			"eng-c": {Kind: "openai_http", Endpoint: "http://127.0.0.1:18080/v1", QuotaBucket: "b-c"},
+		}},
+		Routing: RoutingConfig{
+			Roles: map[RoleID]RoleBinding{
+				RoleImplementer: {Engine: "eng-a", Model: "m-impl", BehaviorProfile: "rw", DefaultEffort: "medium"},
+				RoleArchitect:   {Engine: "eng-a", Model: "m-arch", BehaviorProfile: "rw", DefaultEffort: "high"},
+				RoleReviewer:    {Engine: "eng-a", Model: "m-rev", BehaviorProfile: "ro", DefaultEffort: "high"},
+				RoleFast:        {Engine: "eng-b", Model: "m-fast", BehaviorProfile: "ro", DefaultEffort: "low"},
+			},
+			Models: []ModelCatalogEntry{
+				{Engine: "eng-a", Model: "m-impl", BehaviorProfile: "rw", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-a", Model: "m-arch", BehaviorProfile: "rw", Efforts: []string{"medium", "high"}, DefaultEffort: "high"},
+				{Engine: "eng-a", Model: "m-rev", BehaviorProfile: "ro", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high", Vision: &visionFalse},
+				{Engine: "eng-b", Model: "m-fast", BehaviorProfile: "ro", Efforts: []string{"low", "medium"}, DefaultEffort: "low"},
+				{Engine: "eng-b", Model: "m-adj", BehaviorProfile: "ro", Efforts: []string{"medium", "high"}, DefaultEffort: "high"},
+				{Engine: "eng-b", Model: "m-vision-1", BehaviorProfile: "ro", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium", Vision: &visionTrue},
+				{Engine: "eng-c", Model: "m-vision-2", BehaviorProfile: "rw", Efforts: []string{"low", "high"}, DefaultEffort: "low", Vision: &visionTrue},
+				{Engine: "eng-c", Model: "m-backup", BehaviorProfile: "rw", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+			},
+		},
+		Profiles: map[string]ModelBehaviorProfile{
+			"rw": {ProfileID: "rw", EditStrategy: EditStrategyConfig{Mode: "fuzzy_4stage"}},
+			"ro": {ProfileID: "ro", EditStrategy: EditStrategyConfig{Mode: "read_only"}},
+		},
+	}
+
+	// Verify specialized baselines across the expanded 11 slots.
+	if !FeatureSlotRequiresVision(FeatureSlotVisualInspect) || FeatureSlotRequiresVision(FeatureSlotReview) {
+		t.Fatal("FeatureSlotRequiresVision must be true only for visual_inspect")
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotSwarmAnchor); !ok || r.Baseline.Engine != "eng-b" || r.Baseline.Model != "m-adj" || r.Baseline.DefaultEffort != "medium" {
+		t.Fatalf("swarm_anchor baseline = (ok=%v, %+v), want explore preset anchor eng-b/m-adj@medium", ok, r.Baseline)
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotAdjudicator); !ok || r.Baseline.Engine != "eng-b" || r.Baseline.Model != "m-adj" {
+		t.Fatalf("adjudicator baseline = (ok=%v, %+v), want learning adjudicator eng-b/m-adj", ok, r.Baseline)
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotVisualInspect); !ok || r.Baseline.Model != "m-vision-1" {
+		t.Fatalf("visual_inspect baseline = (ok=%v, %+v), want first vision catalog model m-vision-1 when reviewer lacks vision", ok, r.Baseline)
+	}
+
+	// Primary untouched + 2 valid fallbacks + custom efforts must preserve baseline primary while resolving fallbacks.
+	s := DefaultUserSettings()
+	s.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+		Fallbacks: []FallbackTarget{
+			{Engine: "eng-a", Model: "m-arch", Effort: "medium"},
+			{Engine: "eng-c", Model: "m-backup", Effort: "low"},
+		},
+	}
+	resolved, ok := ResolveFeatureSlot(bundle, s, FeatureSlotChat)
+	if !ok || !resolved.Overridden || resolved.PrimaryOverridden || resolved.NoFallback {
+		t.Fatalf("fallback-only slot = (ok=%v, %+v), want ok=true Overridden=true PrimaryOverridden=false NoFallback=false", ok, resolved)
+	}
+	if resolved.Effective.Model != "m-impl" || resolved.Effective.DefaultEffort != "medium" {
+		t.Fatalf("fallback-only effective = %+v, want baseline m-impl@medium", resolved.Effective)
+	}
+	validFB := resolved.ValidFallbacks()
+	if len(validFB) != 2 || validFB[0].Model != "m-arch" || validFB[0].DefaultEffort != "medium" ||
+		validFB[1].Model != "m-backup" || validFB[1].DefaultEffort != "low" {
+		t.Fatalf("valid fallbacks = %+v, want [m-arch@medium, m-backup@low]", validFB)
+	}
+
+	// NoFallback with no primary override must be preserved by NormalizeUserSettings and suppress fallbacks.
+	raw := DefaultUserSettings()
+	raw.FeatureModels[FeatureSlotFlowAgent] = FeatureModelOverride{
+		NoFallback: true,
+		Fallbacks: []FallbackTarget{
+			{Engine: "eng-a", Model: "m-arch"},
+		},
+	}
+	raw.FeatureModels[FeatureSlotReview] = FeatureModelOverride{
+		Fallbacks: []FallbackTarget{
+			{Engine: "eng-b", Model: "m-fast", Effort: "low"},
+			{Engine: "eng-c", Model: "m-backup", Effort: "high"},
+			{Engine: "eng-a", Model: "m-arch", Effort: "high"}, // 3rd must be capped
+		},
+	}
+	norm := NormalizeUserSettings(raw)
+	faOv, hasFA := norm.FeatureModels[FeatureSlotFlowAgent]
+	if !hasFA || !faOv.NoFallback || len(faOv.Fallbacks) != 0 {
+		t.Fatalf("normalized flow_agent = (present=%v, %+v), want NoFallback=true with cleared fallbacks", hasFA, faOv)
+	}
+	revOv := norm.FeatureModels[FeatureSlotReview]
+	if len(revOv.Fallbacks) != MaxFeatureModelFallbacks || revOv.Fallbacks[0].Model != "m-fast" || revOv.Fallbacks[1].Model != "m-backup" {
+		t.Fatalf("normalized review fallbacks = %+v, want capped at 2", revOv.Fallbacks)
+	}
+	cloned := CloneUserSettings(norm)
+	cloned.FeatureModels[FeatureSlotReview].Fallbacks[0].Model = "mutated"
+	if norm.FeatureModels[FeatureSlotReview].Fallbacks[0].Model != "m-fast" {
+		t.Fatalf("CloneUserSettings did not deep-copy Fallbacks slice")
+	}
+
+	// Visual inspect rejects non-vision primary and non-vision/duplicate fallbacks.
+	vs := DefaultUserSettings()
+	vs.FeatureModels[FeatureSlotVisualInspect] = FeatureModelOverride{
+		Engine: "eng-a", Model: "m-rev", // Vision=false -> stale primary
+		Fallbacks: []FallbackTarget{
+			{Engine: "eng-c", Model: "m-vision-2", Effort: "high"},
+			{Engine: "eng-b", Model: "m-fast", Effort: "low"}, // Vision=false -> stale fallback
+		},
+	}
+	vres, vok := ResolveFeatureSlot(bundle, vs, FeatureSlotVisualInspect)
+	if !vok || vres.PrimaryOverridden || !vres.Overridden || !strings.Contains(vres.StaleReason, "vision") {
+		t.Fatalf("visual_inspect non-vision primary = (ok=%v, %+v), want PrimaryOverridden=false Overridden=true stale vision reason", vok, vres)
+	}
+	if len(vres.Fallbacks) != 2 || !vres.Fallbacks[0].Valid || vres.Fallbacks[1].Valid || !strings.Contains(vres.Fallbacks[1].StaleReason, "vision") {
+		t.Fatalf("visual_inspect fallbacks = %+v, want [valid m-vision-2, invalid m-fast vision]", vres.Fallbacks)
+	}
+}
+
+// newCachePruneRegressionFixture builds an isolated daemon layout (data_dir, runtime_dir,
+// knowledge_dir, HOME) whose protected state subtrees exist on disk so that symlink
+// resolution tests exercise real filesystem state.
+func newCachePruneRegressionFixture(t *testing.T) (*DaemonConfig, string, string, string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	runtimeDir := filepath.Join(tmp, "run")
+	knowledgeDir := filepath.Join(tmp, "knowledge")
+	for _, d := range []string{
+		homeDir,
+		dataDir,
+		runtimeDir,
+		knowledgeDir,
+		filepath.Join(dataDir, ".cache"),
+		filepath.Join(dataDir, "db"),
+		filepath.Join(dataDir, "blobs", "sha256"),
+		filepath.Join(dataDir, "credentials", "sub"),
+		filepath.Join(dataDir, "scratch", "s1"),
+		filepath.Join(dataDir, "knowledge", "skills"),
+		filepath.Join(runtimeDir, "sub"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	cfg := &DaemonConfig{DataDir: dataDir, RuntimeDir: runtimeDir, KnowledgeDir: knowledgeDir}
+	return cfg, homeDir, dataDir, runtimeDir, knowledgeDir
+}
+
+// assertCachePrunePathBlocked checks both the pure predicate and the config validator.
+func assertCachePrunePathBlocked(t *testing.T, cfg *DaemonConfig, path string) {
+	t.Helper()
+	blocked, reason := IsProtectedCachePrunePath(cfg, path)
+	if !blocked {
+		t.Errorf("IsProtectedCachePrunePath(%q) = allowed, want blocked", path)
+	} else if reason == "" {
+		t.Errorf("IsProtectedCachePrunePath(%q) = blocked with empty reason", path)
+	}
+	dcfg := *cfg
+	dcfg.CachePruneDirs = []string{path}
+	err := validateCachePruneDirs(&dcfg)
+	if err == nil {
+		t.Errorf("validateCachePruneDirs([%q]) = nil, want error", path)
+		return
+	}
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("validateCachePruneDirs([%q]) error = %v, want ErrInvalidConfig", path, err)
+	}
+}
+
+func assertCachePrunePathAllowed(t *testing.T, cfg *DaemonConfig, path string) {
+	t.Helper()
+	if blocked, reason := IsProtectedCachePrunePath(cfg, path); blocked {
+		t.Errorf("IsProtectedCachePrunePath(%q) = blocked (%s), want allowed", path, reason)
+	}
+}
+
+// S1-S9 regression: descendants of protected state subtrees must never be prunable.
+func TestIsProtectedCachePrunePathRejectsProtectedStateDescendants(t *testing.T) {
+	cfg, _, dataDir, runtimeDir, _ := newCachePruneRegressionFixture(t)
+	for _, path := range []string{
+		filepath.Join(dataDir, "blobs", "sha256"),
+		filepath.Join(dataDir, "credentials", "sub"),
+		filepath.Join(dataDir, "scratch", "s1"),
+		filepath.Join(dataDir, "knowledge", "skills"),
+		filepath.Join(runtimeDir, "sub"),
+		filepath.Join(cfg.KnowledgeDir, "skills", "deeper"),
+		"/etc/ace-lab",
+		"/etc/ace-lab/cache",
+		"/etc",
+	} {
+		assertCachePrunePathBlocked(t, cfg, path)
+	}
+}
+
+// S1-S9 regression: ancestors of data_dir / knowledge_dir / runtime_dir / HOME are rejected,
+// so cache GC can never widen its scope to the container itself.
+func TestIsProtectedCachePrunePathRejectsContainerAncestors(t *testing.T) {
+	cfg, homeDir, dataDir, runtimeDir, knowledgeDir := newCachePruneRegressionFixture(t)
+	for _, path := range []string{
+		filepath.Dir(dataDir),
+		filepath.Dir(knowledgeDir),
+		filepath.Dir(runtimeDir),
+		filepath.Dir(homeDir),
+		dataDir,
+		knowledgeDir,
+		runtimeDir,
+		homeDir,
+		"/etc",
+		"/run",
+		"/var/lib",
+		"/nix",
+		"/home",
+		"/tmp",
+	} {
+		assertCachePrunePathBlocked(t, cfg, path)
+	}
+}
+
+// S1-S9 regression: symlinks pointing into a protected subtree (or at data_dir itself)
+// are rejected even though the lexical link path looks harmless.
+func TestIsProtectedCachePrunePathRejectsSymlinksIntoProtectedSubtrees(t *testing.T) {
+	cfg, _, dataDir, _, _ := newCachePruneRegressionFixture(t)
+	tmp := filepath.Dir(dataDir)
+	link := func(name, target string) string {
+		t.Helper()
+		p := filepath.Join(tmp, name)
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", p, target, err)
+		}
+		return p
+	}
+	blobsLink := link("sym-blobs", filepath.Join(dataDir, "blobs", "sha256"))
+	credLink := link("sym-creds", filepath.Join(dataDir, "credentials", "sub"))
+	dataLink := link("sym-datadir", dataDir)
+	cacheLink := link("sym-cache", filepath.Join(dataDir, ".cache"))
+
+	for _, path := range []string{
+		blobsLink,
+		credLink,
+		dataLink,
+		filepath.Join(blobsLink, "nested"),
+		filepath.Join(dataLink, "blobs", "sha256"),
+		filepath.Join(dataLink, "db"),
+		filepath.Join(dataLink, "knowledge", "skills"),
+	} {
+		assertCachePrunePathBlocked(t, cfg, path)
+	}
+	// A symlink to the allowed <data_dir>/.cache stays allowed.
+	assertCachePrunePathAllowed(t, cfg, cacheLink)
+}
+
+// S1-S9 regression: the reference profile layout has data_dir == HOME, and ~/.cache
+// (== <data_dir>/.cache) must stay prunable while the container itself stays protected.
+func TestIsProtectedCachePrunePathAllowsCacheUnderDataDirAndHome(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(tmp, "run")
+	for _, d := range []string{dataDir, filepath.Join(dataDir, ".cache"), filepath.Join(dataDir, "db"), runDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	// Reference profile layout: data_dir is also HOME.
+	t.Setenv("HOME", dataDir)
+	cfg := &DaemonConfig{
+		DataDir:      dataDir,
+		RuntimeDir:   runDir,
+		KnowledgeDir: filepath.Join(dataDir, "knowledge"),
+	}
+
+	allowed := []string{
+		"~/.cache",
+		filepath.Join(dataDir, ".cache"),
+		filepath.Join(dataDir, ".cache", "go-build"),
+	}
+	for _, path := range allowed {
+		assertCachePrunePathAllowed(t, cfg, path)
+	}
+	dcfg := *cfg
+	dcfg.CachePruneDirs = allowed
+	if err := validateCachePruneDirs(&dcfg); err != nil {
+		t.Errorf("validateCachePruneDirs(%v) = %v, want nil", allowed, err)
+	}
+
+	// The container itself and its protected subtrees remain blocked under HOME == data_dir.
+	for _, path := range []string{
+		"~",
+		"~/",
+		"~/.ssh",
+		dataDir,
+		filepath.Join(dataDir, "db"),
+		filepath.Join(dataDir, "knowledge"),
+		filepath.Join(dataDir, "knowledge", "skills"),
+		filepath.Join(dataDir, "blobs", "sha256"),
+	} {
+		assertCachePrunePathBlocked(t, cfg, path)
+	}
 }

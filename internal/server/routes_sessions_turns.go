@@ -1725,6 +1725,12 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		agentLang = curSettings.AgentLanguage
 		uiLang = curSettings.UILanguage
 	}
+	var sessionFallbacks []acp.FallbackCandidate
+	if slot := featureSlotForSessionRole(row.RoleID); slot != "" {
+		if slotRes, ok := s.EffectiveFeatureSlot(slot); ok && !slotRes.NoFallback {
+			sessionFallbacks = s.buildFeatureFallbackCandidates(slotRes, row.EngineID, row.ModelID, row.Effort, loaded, interactive, false, false)
+		}
+	}
 	return acp.SessionConfig{
 		SessionID:       row.ID,
 		EngineID:        row.EngineID,
@@ -1751,6 +1757,18 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		UnattendedMode:  row.UnattendedMode,
 		PolicyContext:   pctx,
 		Callbacks:       callbacks,
+		Fallbacks:       sessionFallbacks,
+	}
+}
+
+func featureSlotForSessionRole(roleID string) string {
+	switch config.RoleID(strings.TrimSpace(roleID)) {
+	case config.RoleArchitect:
+		return config.FeatureSlotArchitect
+	case config.RoleImplementer, "":
+		return config.FeatureSlotChat
+	default:
+		return ""
 	}
 }
 

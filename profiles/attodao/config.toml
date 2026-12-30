@@ -13,6 +13,7 @@ auth_token_file = "/run/secrets/ace-lab-auth-token"
 allowed_origins = ["https://ace.attodao.cc", "https://home.attodao.cc"]
 forgejo_webhook_secret_file = ""
 plugins_dirs = []
+cache_prune_dirs = ["~/.cache"]
 
 [approvals]
 deny = ["~/.ssh/**", "/run/secrets/**", "**/*.age", "**/*keystore*"]

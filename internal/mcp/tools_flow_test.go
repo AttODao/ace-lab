@@ -893,6 +893,11 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		{"flow_node_retention_hours", 2160},
 		{"flow_node_auto_dismiss_hours", 720},
 		{"session_auto_archive_hours", 8760},
+		{"archived_session_retention_hours", 8760},
+		{"swarm_retention_hours", 2160},
+		{"blob_gc_grace_hours", 2160},
+		{"checkpoint_retention_hours", 2160},
+		{"cache_retention_hours", 2160},
 	} {
 		propSchema, ok := settingsUpdateProps[tc.field].(map[string]any)
 		if !ok {
@@ -1129,26 +1134,31 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 
 	// ace_settings_update: scalar pointers, concurrency ints, retention ints, feature_models override + explicit null clear, reset.
 	updRes := call("s-act", "ace_settings_update", map[string]any{
-		"theme":                        "tokyo-night",
-		"ui_language":                  "ja",
-		"agent_language":               "en",
-		"default_mode":                 "ask_plan",
-		"default_unattended":           true,
-		"send_key":                     "ctrl_enter",
-		"thinking_display":             "always_expanded",
-		"font_scale":                   "comfortable",
-		"code_wrap":                    true,
-		"hide_flow_sessions":           false,
-		"notify_browser":               true,
-		"notify_sound":                 true,
-		"max_warm_workers":             4,
-		"light_concurrency":            6,
-		"heavy_concurrency":            2,
-		"flow_session_retention_hours": 48,
-		"flow_node_retention_hours":    336,
-		"flow_node_auto_dismiss_hours": 12,
-		"session_auto_archive_hours":   720,
-		"full_auto_consolidate":        true,
+		"theme":                            "tokyo-night",
+		"ui_language":                      "ja",
+		"agent_language":                   "en",
+		"default_mode":                     "ask_plan",
+		"default_unattended":               true,
+		"send_key":                         "ctrl_enter",
+		"thinking_display":                 "always_expanded",
+		"font_scale":                       "comfortable",
+		"code_wrap":                        true,
+		"hide_flow_sessions":               false,
+		"notify_browser":                   true,
+		"notify_sound":                     true,
+		"max_warm_workers":                 4,
+		"light_concurrency":                6,
+		"heavy_concurrency":                2,
+		"flow_session_retention_hours":     48,
+		"flow_node_retention_hours":        336,
+		"flow_node_auto_dismiss_hours":     12,
+		"session_auto_archive_hours":       720,
+		"archived_session_retention_hours": 1440,
+		"swarm_retention_hours":            72,
+		"blob_gc_grace_hours":              96,
+		"checkpoint_retention_hours":       120,
+		"cache_retention_hours":            36,
+		"full_auto_consolidate":            true,
 		"feature_models": map[string]any{
 			"chat": map[string]any{
 				"engine":           "engine-a",
@@ -1184,6 +1194,11 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		gotPatch.FlowNodeAutoDismissHours == nil || *gotPatch.FlowNodeAutoDismissHours != 12 ||
 		gotPatch.SessionAutoArchiveHours == nil || *gotPatch.SessionAutoArchiveHours != 720 ||
 		gotPatch.FullAutoConsolidate == nil || !*gotPatch.FullAutoConsolidate ||
+		gotPatch.ArchivedSessionRetentionHours == nil || *gotPatch.ArchivedSessionRetentionHours != 1440 ||
+		gotPatch.SwarmRetentionHours == nil || *gotPatch.SwarmRetentionHours != 72 ||
+		gotPatch.BlobGCGraceHours == nil || *gotPatch.BlobGCGraceHours != 96 ||
+		gotPatch.CheckpointRetentionHours == nil || *gotPatch.CheckpointRetentionHours != 120 ||
+		gotPatch.CacheRetentionHours == nil || *gotPatch.CacheRetentionHours != 36 ||
 		gotPatch.Reset {
 		t.Fatalf("unexpected SettingsPatchRequest: %+v", gotPatch)
 	}

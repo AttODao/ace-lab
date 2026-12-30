@@ -6637,3 +6637,652 @@ func TestDaemonFlowSelectorFeatureSlotReviewOverride(t *testing.T) {
 		t.Fatalf("selector session/new StaticPrefix append = %q, want %q", gotPrefix, "Override reviewer addendum.")
 	}
 }
+
+func TestRunDaemonFlowSweepsPurgesExpiredArchivedSessionsAndCtlGCPrunesStorage(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+	runtimeDir := filepath.Join(tmp, "run")
+	repoDir := filepath.Join(tmp, "repo")
+	extraCacheDir := filepath.Join(tmp, "extra-cache")
+	for _, d := range []string{
+		homeDir, cfgDir, dataDir, runtimeDir, repoDir, extraCacheDir,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "scratch"), filepath.Join(dataDir, "worktrees"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(repoDir, "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit(repoDir, "add", "README.md")
+	runGit(repoDir, "commit", "-m", "init")
+
+	nowUnix := int64(1750000000)
+	clk := config.NewFakeClock(time.Unix(nowUnix, 0).UTC())
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore, db.WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p1', 'P1', 'app', 'Proj 1', ?, 'aqua', ?);`, repoDir, nowUnix); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+
+	// Create managed worktrees for expired archived session, fresh archived session, and an orphan worktree.
+	archExpWT := filepath.Join(dataDir, "worktrees", "p1", "sess-arch-exp")
+	archFreshWT := filepath.Join(dataDir, "worktrees", "p1", "sess-arch-fresh")
+	orphanWT := filepath.Join(dataDir, "worktrees", "p1", "orphan-wt")
+	runGit(repoDir, "worktree", "add", "-b", "ace/sess-arch-exp", archExpWT, "HEAD")
+	runGit(repoDir, "worktree", "add", "-b", "ace/sess-arch-fresh", archFreshWT, "HEAD")
+	runGit(repoDir, "worktree", "add", "-b", "ace/orphan-wt", orphanWT, "HEAD")
+
+	p1ID := "p1"
+	expBr := "ace/sess-arch-exp"
+	freshBr := "ace/sess-arch-fresh"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID: "sess-arch-exp", Title: "Archived Expired", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: archExpWT, GitBranch: &expBr,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "archived", UpdatedAt: nowUnix - 48*3600,
+	}); err != nil {
+		t.Fatalf("insert sess-arch-exp: %v", err)
+	}
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID: "sess-arch-fresh", Title: "Archived Fresh", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: archFreshWT, GitBranch: &freshBr,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "archived", UpdatedAt: nowUnix - 6*3600,
+	}); err != nil {
+		t.Fatalf("insert sess-arch-fresh: %v", err)
+	}
+	// Idle session old enough to be auto-archived (24h) — must be archived, NOT immediately purged in the same sweep.
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID: "sess-idle-to-archive", Title: "Idle To Archive", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: repoDir,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "idle", UpdatedAt: nowUnix - 48*3600,
+	}); err != nil {
+		t.Fatalf("insert sess-idle-to-archive: %v", err)
+	}
+
+	sink := &daemonTestResolveSink{}
+	outbox, err := notify.NewOutboxWorker(store, []notify.NotificationSink{sink}, notify.WithClock(clk))
+	if err != nil {
+		t.Fatalf("NewOutboxWorker: %v", err)
+	}
+	flowEngine, err := flow.NewFlowEngine(store, flow.WithWorktreesRoot(filepath.Join(dataDir, "worktrees")), flow.WithClock(clk), flow.WithOutbox(outbox))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	us := config.DefaultUserSettings()
+	us.SessionAutoArchiveHours = 24
+	us.ArchivedSessionRetentionHours = 24
+	us.CacheRetentionHours = 12
+	var stderrBuf bytes.Buffer
+	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, us, dataDir, runtimeDir, nowUnix, &stderrBuf)
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected sweep stderr: %s", stderrBuf.String())
+	}
+
+	// Expired archived session purged, worktree and branch deleted.
+	var cnt int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = 'sess-arch-exp';`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("sess-arch-exp count=%d err=%v, want 0", cnt, err)
+	}
+	if _, serr := os.Stat(archExpWT); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected archExpWT removed, err=%v", serr)
+	}
+	if branches := runGit(repoDir, "branch", "--list", "ace/sess-arch-exp"); branches != "" {
+		t.Fatalf("expected branch ace/sess-arch-exp deleted, got %q", branches)
+	}
+	// Fresh archived session survived; idle session was archived (not purged in same cycle).
+	var freshState, idleState string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state FROM sessions WHERE id = 'sess-arch-fresh';`).Scan(&freshState); err != nil || freshState != "archived" {
+		t.Fatalf("sess-arch-fresh state=%q err=%v, want archived", freshState, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state FROM sessions WHERE id = 'sess-idle-to-archive';`).Scan(&idleState); err != nil || idleState != "archived" {
+		t.Fatalf("sess-idle-to-archive state=%q err=%v, want archived", idleState, err)
+	}
+
+	// Offline ctlGC honors persisted CacheRetentionHours (12h), cache_prune_dirs, and prunes expired orphan worktrees.
+	if err := store.SaveUserSettings(ctx, us, nowUnix); err != nil {
+		t.Fatalf("SaveUserSettings: %v", err)
+	}
+	oldFileTime := time.Now().Add(-24 * time.Hour) // > 12h custom cache retention, < 7d default
+	oldCacheFile := filepath.Join(extraCacheDir, "old.cache")
+	if err := os.WriteFile(oldCacheFile, []byte("old-cache-data"), 0o600); err != nil {
+		t.Fatalf("write oldCacheFile: %v", err)
+	}
+	if err := os.Chtimes(oldCacheFile, oldFileTime, oldFileTime); err != nil {
+		t.Fatalf("chtimes oldCacheFile: %v", err)
+	}
+	// Backdate every entry in orphanWT so newest mtime is > 12h old.
+	if err := filepath.Walk(orphanWT, func(p string, _ os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		return os.Chtimes(p, oldFileTime, oldFileTime)
+	}); err != nil {
+		t.Fatalf("backdate orphanWT: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(fmt.Sprintf(
+		"data_dir = %q\nruntime_dir = %q\ncache_prune_dirs = [%q]\n", dataDir, runtimeDir, extraCacheDir,
+	)), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	t.Setenv("GOCACHE", "off")
+	var gcOut bytes.Buffer
+	if err := ctlGC([]string{"--config-dir", cfgDir, "--data-dir", dataDir}, &gcOut); err != nil {
+		t.Fatalf("offline ctlGC: %v", err)
+	}
+	var rep struct {
+		CachePrunedFiles int   `json:"cache_pruned_files"`
+		CachePrunedBytes int64 `json:"cache_pruned_bytes"`
+		OrphanDirsPruned int   `json:"orphan_dirs_pruned"`
+	}
+	if err := json.Unmarshal(gcOut.Bytes(), &rep); err != nil {
+		t.Fatalf("decode ctlGC output: %v (raw=%s)", err, gcOut.String())
+	}
+	if rep.CachePrunedFiles != 1 || rep.CachePrunedBytes != int64(len("old-cache-data")) || rep.OrphanDirsPruned < 1 {
+		t.Fatalf("ctlGC report = %+v, want cache_pruned_files=1 orphan_dirs_pruned>=1", rep)
+	}
+	if _, serr := os.Stat(oldCacheFile); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected oldCacheFile pruned, err=%v", serr)
+	}
+	if _, serr := os.Stat(orphanWT); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected orphanWT pruned, err=%v", serr)
+	}
+	if _, serr := os.Stat(archFreshWT); serr != nil {
+		t.Fatalf("expected live archFreshWT preserved, err=%v", serr)
+	}
+	if _, serr := os.Stat(filepath.Join(repoDir, "README.md")); serr != nil {
+		t.Fatalf("expected main repoDir preserved, err=%v", serr)
+	}
+}
+
+func TestFlowAgentAndAdjudicatorFallbackAndNoFallback(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(tmp, "test.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Fatalf("store.Close: %v", cerr)
+		}
+	}()
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, blobStore, broker)
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithBlobStore(blobStore))
+	defer mgr.Shutdown(ctx)
+
+	bundle := config.Bundle{
+		Engines: config.EnginesConfig{Engines: map[string]config.EngineSpec{
+			"eng-a": {Kind: "acp_stdio", Command: "acp-a", QuotaBucket: "b-a"},
+			"eng-b": {Kind: "acp_stdio", Command: "acp-b", QuotaBucket: "b-b"},
+			"eng-c": {Kind: "acp_stdio", Command: "acp-c", QuotaBucket: "b-c"},
+		}},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleImplementer: {Engine: "eng-a", Model: "m-impl", BehaviorProfile: "rw", DefaultEffort: "medium"},
+				config.RoleArchitect:   {Engine: "eng-c", Model: "m-arch", BehaviorProfile: "rw", DefaultEffort: "high"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "m-rev", BehaviorProfile: "ro", DefaultEffort: "high"},
+			},
+			Models: []config.ModelCatalogEntry{
+				{Engine: "eng-a", Model: "m-impl", BehaviorProfile: "rw", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-b", Model: "m-fb1", BehaviorProfile: "rw", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "low"},
+				{Engine: "eng-c", Model: "m-fb2", BehaviorProfile: "rw", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+				{Engine: "eng-c", Model: "m-arch", BehaviorProfile: "rw", Efforts: []string{"medium", "high"}, DefaultEffort: "high"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"rw": {ProfileID: "rw", EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"}},
+			"ro": {ProfileID: "ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+		},
+	}
+
+	qg := &recordingQuotaGuard{
+		results: map[string]quota.Status{
+			"eng-a|m-impl": {Allowed: false, Bucket: "b-a"},
+			"eng-b|m-fb1":  {Allowed: true, Bucket: "b-b"},
+			"eng-c|m-fb2":  {Allowed: true, Bucket: "b-c"},
+			"eng-a|m-rev":  {Allowed: false, Bucket: "b-a"},
+		},
+	}
+	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, "", filepath.Join(tmp, "ipc.sock"), "ace-lab")
+	runner.SetQuotaGuard(qg)
+
+	// 1. NoFallback=true on flow_agent suppresses both strike-2 architect fallback and quota-bucket fallback.
+	noFBSettings := config.DefaultUserSettings()
+	noFBSettings.FeatureModels[config.FeatureSlotFlowAgent] = config.FeatureModelOverride{NoFallback: true}
+	runner.SetSettingsProvider(func() config.UserSettings { return config.CloneUserSettings(noFBSettings) })
+	snapNoFB, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{NodeID: "n-nofb", Strikes: 2})
+	if err != nil {
+		t.Fatalf("resolveNodeBindingSnapshot(NoFallback): %v", err)
+	}
+	if snapNoFB.binding.Engine != "eng-a" || snapNoFB.binding.Model != "m-impl" || !snapNoFB.noFallback || len(snapNoFB.fallbacks) != 0 {
+		t.Fatalf("NoFallback flow snapshot = %+v, want primary eng-a/m-impl with noFallback=true and 0 fallbacks", snapNoFB)
+	}
+
+	// 2. Explicit slot fallbacks promote fb1 on strike-2 and keep fb2 as remaining runtime fallback.
+	fbSettings := config.DefaultUserSettings()
+	fbSettings.FeatureModels[config.FeatureSlotFlowAgent] = config.FeatureModelOverride{
+		Fallbacks: []config.FallbackTarget{
+			{Engine: "eng-b", Model: "m-fb1", Effort: "low"},
+			{Engine: "eng-c", Model: "m-fb2", Effort: "high"},
+		},
+	}
+	runner.SetSettingsProvider(func() config.UserSettings { return config.CloneUserSettings(fbSettings) })
+	snapFB, err := runner.resolveNodeBindingSnapshot(ctx, flow.AgentNodeRequest{NodeID: "n-fb", Strikes: 2})
+	if err != nil {
+		t.Fatalf("resolveNodeBindingSnapshot(Fallbacks): %v", err)
+	}
+	if snapFB.binding.Engine != "eng-b" || snapFB.binding.Model != "m-fb1" || snapFB.effort != "low" || len(snapFB.fallbacks) != 1 || snapFB.fallbacks[0].ModelID != "m-fb2" {
+		t.Fatalf("Fallbacks strike-2 snapshot = %+v, want eng-b/m-fb1@low with remaining fallback m-fb2", snapFB)
+	}
+
+	// 3. isAdjudicatorQuotaHealthyWithSettings honors FeatureSlotAdjudicator NoFallback and healthy Fallbacks.
+	adjNoFB := config.DefaultUserSettings()
+	adjNoFB.FeatureModels[config.FeatureSlotAdjudicator] = config.FeatureModelOverride{NoFallback: true}
+	if got := isAdjudicatorQuotaHealthyWithSettings(ctx, &bundle, qg, adjNoFB); got {
+		t.Fatal("isAdjudicatorQuotaHealthyWithSettings(NoFallback with blocked primary) = true, want false")
+	}
+	adjWithFB := config.DefaultUserSettings()
+	adjWithFB.FeatureModels[config.FeatureSlotAdjudicator] = config.FeatureModelOverride{
+		Fallbacks: []config.FallbackTarget{{Engine: "eng-b", Model: "m-fb1", Effort: "low"}},
+	}
+	if got := isAdjudicatorQuotaHealthyWithSettings(ctx, &bundle, qg, adjWithFB); !got {
+		t.Fatal("isAdjudicatorQuotaHealthyWithSettings(blocked primary + healthy fallback) = false, want true")
+	}
+}
+
+// TestSweepExpiredArchivedSessionsSkipsLiveReferencedWorktreeAndKeepsUserBranch pins the Wave 6
+// archived-session purge guards: a managed worktree still referenced by a surviving session must
+// never be deleted underneath it, and automatic `git branch -D` is restricted to ephemeral
+// ace/-prefixed branches whose worktree actually existed on disk.
+func TestSweepExpiredArchivedSessionsSkipsLiveReferencedWorktreeAndKeepsUserBranch(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runtimeDir := filepath.Join(tmp, "run")
+	repoDir := filepath.Join(tmp, "repo")
+	for _, d := range []string{
+		filepath.Join(dataDir, "db"),
+		filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "scratch"),
+		filepath.Join(dataDir, "worktrees"),
+		runtimeDir,
+		repoDir,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(repoDir, "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit(repoDir, "add", "README.md")
+	runGit(repoDir, "commit", "-m", "init")
+
+	nowUnix := int64(1750000000)
+	clk := config.NewFakeClock(time.Unix(nowUnix, 0).UTC())
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore, db.WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p1', 'P1', 'app', 'Proj 1', ?, 'aqua', ?);`, repoDir, nowUnix); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+
+	sharedWT := filepath.Join(dataDir, "worktrees", "p1", "shared-wt")
+	ephWT := filepath.Join(dataDir, "worktrees", "p1", "ephemeral-wt")
+	featWT := filepath.Join(dataDir, "worktrees", "p1", "feat-wt")
+	ghostWT := filepath.Join(dataDir, "worktrees", "p1", "ghost-wt")
+	runGit(repoDir, "worktree", "add", "-b", "ace/shared", sharedWT, "HEAD")
+	runGit(repoDir, "worktree", "add", "-b", "ace/ephemeral", ephWT, "HEAD")
+	runGit(repoDir, "worktree", "add", "-b", "feat/keep-me", featWT, "HEAD")
+	runGit(repoDir, "worktree", "add", "-b", "ace/ghost", ghostWT, "HEAD")
+	if err := os.WriteFile(filepath.Join(sharedWT, "shared.txt"), []byte("still-in-use\n"), 0o600); err != nil {
+		t.Fatalf("write shared worktree marker: %v", err)
+	}
+
+	retentionSec := int64(24 * 3600)
+	expiredAt := nowUnix - retentionSec - 3600
+	p1ID := "p1"
+	sharedBr := "ace/shared"
+	ephBr := "ace/ephemeral"
+	featBr := "feat/keep-me"
+	insertSession := func(rec db.SessionRecord) {
+		t.Helper()
+		if ierr := store.InsertSession(ctx, rec); ierr != nil {
+			t.Fatalf("InsertSession %s: %v", rec.ID, ierr)
+		}
+	}
+	// Expired archived session whose managed worktree is shared with a surviving live session.
+	insertSession(db.SessionRecord{
+		ID: "sess-shared-exp", Title: "Shared Expired", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: sharedWT, GitBranch: &sharedBr,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "archived", UpdatedAt: expiredAt,
+	})
+	// Surviving live session that still references the very same managed worktree.
+	insertSession(db.SessionRecord{
+		ID: "sess-shared-live", Title: "Shared Live", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: sharedWT, GitBranch: &sharedBr,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "idle", UpdatedAt: nowUnix,
+	})
+	// Unreferenced ephemeral ace/ worktree: directory and branch must both go away.
+	insertSession(db.SessionRecord{
+		ID: "sess-eph-exp", Title: "Ephemeral Expired", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: ephWT, GitBranch: &ephBr,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "archived", UpdatedAt: expiredAt,
+	})
+	// User-owned branch: the managed worktree is removed but the branch must survive.
+	insertSession(db.SessionRecord{
+		ID: "sess-feat-exp", Title: "User Branch Expired", Source: "web",
+		PrimaryProjectID: &p1ID, WorktreePath: featWT, GitBranch: &featBr,
+		EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "archived", UpdatedAt: expiredAt,
+	})
+
+	purged, err := sweepExpiredArchivedSessions(ctx, store, nil, dataDir, runtimeDir, nowUnix, retentionSec)
+	if err != nil {
+		t.Fatalf("sweepExpiredArchivedSessions: %v", err)
+	}
+	if purged != 3 {
+		t.Fatalf("purged = %d, want 3", purged)
+	}
+
+	// 1. The worktree referenced by a live session survives on disk together with its branch.
+	if b, rerr := os.ReadFile(filepath.Join(sharedWT, "shared.txt")); rerr != nil || string(b) != "still-in-use\n" {
+		t.Fatalf("expected live-referenced worktree %s preserved, content=%q err=%v", sharedWT, string(b), rerr)
+	}
+	if branches := runGit(repoDir, "branch", "--list", "ace/shared"); !strings.Contains(branches, "ace/shared") {
+		t.Fatalf("expected branch ace/shared preserved, got %q", branches)
+	}
+	var liveCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = 'sess-shared-live';`).Scan(&liveCount); err != nil || liveCount != 1 {
+		t.Fatalf("sess-shared-live count=%d err=%v, want 1", liveCount, err)
+	}
+
+	// 2. The unreferenced ephemeral ace/ worktree is removed and its ace/ branch deleted.
+	if _, serr := os.Stat(ephWT); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected ephemeral worktree %s removed, err=%v", ephWT, serr)
+	}
+	if branches := runGit(repoDir, "branch", "--list", "ace/ephemeral"); branches != "" {
+		t.Fatalf("expected branch ace/ephemeral deleted, got %q", branches)
+	}
+
+	// 3. A non-ace/ user branch is never auto-deleted even though its worktree is removed.
+	if _, serr := os.Stat(featWT); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected user-branch worktree %s removed, err=%v", featWT, serr)
+	}
+	if branches := runGit(repoDir, "branch", "--list", "feat/keep-me"); !strings.Contains(branches, "feat/keep-me") {
+		t.Fatalf("expected user branch feat/keep-me preserved, got %q", branches)
+	}
+
+	// 4. Direct call with an already-missing worktree must not delete even an ace/ branch,
+	//    because branch deletion requires the worktree to have existed on disk.
+	if rerr := os.RemoveAll(ghostWT); rerr != nil {
+		t.Fatalf("remove ghost worktree dir: %v", rerr)
+	}
+	absWorktreesRoot := filepath.Clean(filepath.Join(dataDir, "worktrees"))
+	if werr := removeManagedSessionWorktree(ctx, absWorktreesRoot, repoDir, ghostWT, "ace/ghost"); werr != nil {
+		t.Fatalf("removeManagedSessionWorktree(ghost): %v", werr)
+	}
+	if branches := runGit(repoDir, "branch", "--list", "ace/ghost"); !strings.Contains(branches, "ace/ghost") {
+		t.Fatalf("expected branch ace/ghost preserved when worktree was already missing, got %q", branches)
+	}
+}
+
+// TestAdjudicatorQuotaHealthyInheritsReviewFallbackUnlessNoFallback pins the Wave 6 fix that the
+// adjudicator quota probe (which gates sleep-time consolidation) keeps the inherited
+// FeatureSlotReview fallbacks in its probe set while FeatureSlotAdjudicator stays untouched, so an
+// exhausted primary review model does not block consolidation while a review fallback is healthy.
+func TestAdjudicatorQuotaHealthyInheritsReviewFallbackUnlessNoFallback(t *testing.T) {
+	ctx := context.Background()
+	bundle := config.Bundle{
+		Engines: config.EnginesConfig{Engines: map[string]config.EngineSpec{
+			"eng-rev": {Kind: "acp_stdio", Command: "acp-rev", QuotaBucket: "b-rev"},
+			"eng-fb":  {Kind: "acp_stdio", Command: "acp-fb", QuotaBucket: "b-fb"},
+		}},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleReviewer: {Engine: "eng-rev", Model: "m-rev", BehaviorProfile: "ro", DefaultEffort: "high"},
+			},
+			Models: []config.ModelCatalogEntry{
+				{Engine: "eng-rev", Model: "m-rev", BehaviorProfile: "ro", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+				{Engine: "eng-fb", Model: "m-fb", BehaviorProfile: "ro", Efforts: []string{"low", "high"}, DefaultEffort: "low"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"ro": {ProfileID: "ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+		},
+	}
+	qg := &recordingQuotaGuard{
+		results: map[string]quota.Status{
+			"eng-rev|m-rev": {Allowed: false, Bucket: "b-rev"},
+			"eng-fb|m-fb":   {Allowed: true, Bucket: "b-fb"},
+		},
+	}
+
+	// Precondition: the review fallback must resolve as valid and the adjudicator slot must stay
+	// untouched, otherwise the assertions below would pass trivially.
+	fbSettings := config.DefaultUserSettings()
+	fbSettings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+		Fallbacks: []config.FallbackTarget{{Engine: "eng-fb", Model: "m-fb", Effort: "low"}},
+	}
+	reviewRes, rok := config.ResolveFeatureSlot(&bundle, fbSettings, config.FeatureSlotReview)
+	if !rok || reviewRes.NoFallback || len(reviewRes.ValidFallbacks()) != 1 || reviewRes.ValidFallbacks()[0].Model != "m-fb" {
+		t.Fatalf("FeatureSlotReview fallback precondition = (ok=%v, noFallback=%v, validFallbacks=%v), want exactly one valid m-fb fallback", rok, reviewRes.NoFallback, reviewRes.ValidFallbacks())
+	}
+	if adjRes, aok := config.ResolveFeatureSlot(&bundle, fbSettings, config.FeatureSlotAdjudicator); !aok || adjRes.Overridden {
+		t.Fatalf("FeatureSlotAdjudicator precondition = (ok=%v, overridden=%v), want untouched (ok=true, overridden=false)", aok, adjRes.Overridden)
+	}
+
+	// 1. Untouched adjudicator slot + quota-exhausted primary review model + healthy inherited
+	//    review fallback must report healthy.
+	if got := isAdjudicatorQuotaHealthyWithSettings(ctx, &bundle, qg, fbSettings); !got {
+		t.Fatal("isAdjudicatorQuotaHealthyWithSettings(untouched adjudicator, blocked primary, healthy inherited review fallback) = false, want true")
+	}
+	probedPrimary := false
+	probedFallback := false
+	for _, call := range qg.takeCalls() {
+		if call.engineID == "eng-rev" && call.modelID == "m-rev" {
+			probedPrimary = true
+		}
+		if call.engineID == "eng-fb" && call.modelID == "m-fb" {
+			probedFallback = true
+		}
+	}
+	if !probedPrimary || !probedFallback {
+		t.Fatalf("quota probe calls = primary:%v fallback:%v, want both the blocked primary and the inherited review fallback probed", probedPrimary, probedFallback)
+	}
+
+	// 2. FeatureSlotReview NoFallback suppresses the inherited fallback probe, so the blocked
+	//    primary alone decides and the adjudicator is reported unhealthy.
+	noFBSettings := config.DefaultUserSettings()
+	noFBSettings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{NoFallback: true}
+	if got := isAdjudicatorQuotaHealthyWithSettings(ctx, &bundle, qg, noFBSettings); got {
+		t.Fatal("isAdjudicatorQuotaHealthyWithSettings(FeatureSlotReview NoFallback with blocked primary) = true, want false")
+	}
+	for _, call := range qg.takeCalls() {
+		if call.engineID == "eng-fb" || call.modelID == "m-fb" {
+			t.Fatalf("FeatureSlotReview NoFallback must not probe the fallback target, got call %+v", call)
+		}
+	}
+}
+
+// TestOfflineCtlGCSkipsProtectedCachePruneSubtrees pins the Wave 6 offline GC guard: a
+// cache_prune_dirs entry targeting a protected daemon state subtree of the effective --data-dir
+// (evaluated against the runtime data dir, not the config file's own data_dir) must be skipped so
+// aged files inside it are never pruned.
+func TestOfflineCtlGCSkipsProtectedCachePruneSubtrees(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+	decoyDataDir := filepath.Join(tmp, "decoy-data")
+	runtimeDir := filepath.Join(tmp, "run")
+	scratchSub := filepath.Join(dataDir, "scratch", "sub")
+	credSub := filepath.Join(dataDir, "credentials", "sub")
+	for _, d := range []string{
+		homeDir, cfgDir, decoyDataDir, runtimeDir,
+		filepath.Join(dataDir, "db"),
+		filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "scratch"),
+		filepath.Join(dataDir, "worktrees"),
+		scratchSub,
+		credSub,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	t.Setenv("GOCACHE", "off")
+
+	aged := time.Now().Add(-30 * 24 * time.Hour)
+	agedFiles := []string{
+		filepath.Join(scratchSub, "aged-scratch.tmp"),
+		filepath.Join(credSub, "aged-credential.tmp"),
+	}
+	for _, f := range agedFiles {
+		if err := os.WriteFile(f, []byte("protected-aged-data"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+		if err := os.Chtimes(f, aged, aged); err != nil {
+			t.Fatalf("chtimes %s: %v", f, err)
+		}
+	}
+	// Backdate the protected subtree dirs too so orphan-subdir pruning would consider them expired.
+	for _, d := range []string{scratchSub, credSub} {
+		if err := os.Chtimes(d, aged, aged); err != nil {
+			t.Fatalf("chtimes %s: %v", d, err)
+		}
+	}
+	// The config file's data_dir is a decoy so config validation accepts these cache_prune_dirs;
+	// the effective protection check must still use the --data-dir actually being GC'd.
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(fmt.Sprintf(
+		"data_dir = %q\nruntime_dir = %q\ncache_prune_dirs = [%q, %q]\n",
+		decoyDataDir, runtimeDir, scratchSub, credSub,
+	)), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	// A live session named "sub" keeps <data_dir>/scratch/sub out of orphan scratch pruning, so the
+	// assertions below isolate the cache_prune_dirs protection check.
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	seed, err := db.Open(ctx, coreDBPath(dataDir), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if err := seed.InsertSession(ctx, db.SessionRecord{
+		ID: "sub", Title: "Live Scratch Owner", Source: "web",
+		WorktreePath: scratchSub,
+		EngineID:     "eng", ModelID: "mod", BehaviorProfileID: "prof",
+		AttentionState: "idle", UpdatedAt: time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession sub: %v", err)
+	}
+	if cerr := seed.Close(); cerr != nil {
+		t.Fatalf("close seed store: %v", cerr)
+	}
+
+	var gcOut bytes.Buffer
+	if err := ctlGC([]string{"--config-dir", cfgDir, "--data-dir", dataDir}, &gcOut); err != nil {
+		t.Fatalf("offline ctlGC: %v", err)
+	}
+	var rep struct {
+		CachePrunedFiles int   `json:"cache_pruned_files"`
+		CachePrunedBytes int64 `json:"cache_pruned_bytes"`
+	}
+	if err := json.Unmarshal(gcOut.Bytes(), &rep); err != nil {
+		t.Fatalf("decode ctlGC output: %v (raw=%s)", err, gcOut.String())
+	}
+	if rep.CachePrunedFiles != 0 || rep.CachePrunedBytes != 0 {
+		t.Fatalf("ctlGC report = %+v, want 0 cache_pruned_files and 0 cache_pruned_bytes for protected subtrees", rep)
+	}
+	for _, f := range agedFiles {
+		if b, rerr := os.ReadFile(f); rerr != nil || string(b) != "protected-aged-data" {
+			t.Fatalf("expected aged protected file %s untouched, content=%q err=%v", f, string(b), rerr)
+		}
+	}
+}

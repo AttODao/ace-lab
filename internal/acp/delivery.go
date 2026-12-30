@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -621,7 +623,9 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 }
 
 // SpawnReviewerSession ALWAYS starts a fresh clean-context session/new (never session/fork)
-// enforcing read_only edit strategy.
+// enforcing read_only edit strategy. When cfg.Fallbacks is populated, it tries the primary
+// candidate and up to 2 fallback candidates in order on quota-block or spawn errors (never
+// on caller context cancellation), keeping any untried fallbacks attached for RunTurn.
 func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionConfig) (acpSID string, err error) {
 	cfg.Profile.EditStrategy.Mode = "read_only"
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
@@ -632,25 +636,104 @@ func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionCon
 	if cfg.SubprocessDepth <= 0 {
 		cfg.SubprocessDepth = 1
 	}
-	if err := m.RegisterSession(cfg); err != nil {
-		return "", err
+	cfg = normalizeSessionConfig(cfg)
+
+	fallbacks := append([]FallbackCandidate(nil), cfg.Fallbacks...)
+	total := 1 + len(fallbacks)
+	var lastErr error
+	for idx := 0; idx < total; idx++ {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if idx > 0 {
+			// Before retrying on a fallback candidate, detach/stop any leftover driver from the
+			// failed primary/prior attempt and clear the stale ACP session id and frozen prefix
+			// so the fallback candidate starts from a completely clean state.
+			if prevMS, perr := m.getSession(cfg.SessionID); perr == nil && prevMS != nil {
+				prevMS.mu.Lock()
+				staleDrv := prevMS.driver
+				staleSID := prevMS.acpSessionID
+				prevMS.mu.Unlock()
+				if staleDrv != nil {
+					if derr := m.detachOrCancelDriver(prevMS, staleDrv, staleSID); derr != nil {
+						log.Printf("acp: detach failed reviewer driver for %s: %v", cfg.SessionID, derr)
+					}
+				}
+				prevMS.mu.Lock()
+				prevMS.acpSessionID = ""
+				prevMS.frozenPrefixSHA256 = ""
+				prevMS.mu.Unlock()
+			}
+		}
+		var candCfg SessionConfig
+		if idx == 0 {
+			candCfg = cfg
+		} else {
+			var remaining []FallbackCandidate
+			if idx < len(fallbacks) {
+				remaining = fallbacks[idx:]
+			}
+			candCfg = applyFallbackCandidate(cfg, fallbacks[idx-1], remaining)
+		}
+		candCfg.Profile.EditStrategy.Mode = "read_only"
+		candCfg.Profile.EditStrategy.MaxSingleEditLines = 0
+		candCfg.PolicyContext.EditStrategyMode = "read_only"
+		candCfg.PolicyContext.SessionID = candCfg.SessionID
+		if candCfg.SubprocessDepth <= 0 {
+			candCfg.SubprocessDepth = 1
+		}
+
+		hasNext := idx+1 < total
+		if hasNext && m.quota != nil {
+			st, qerr := m.quota.CheckBeforeTurn(ctx, candCfg.EngineID, candCfg.ModelID)
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if qerr != nil || !st.Allowed {
+				if qerr != nil {
+					lastErr = qerr
+				} else {
+					lastErr = fmt.Errorf("%w: %s", quota.ErrQuotaExhausted, strings.TrimSpace(st.Reason))
+				}
+				continue
+			}
+		}
+
+		if rerr := m.RegisterSession(candCfg); rerr != nil {
+			lastErr = rerr
+			if !hasNext || ctx.Err() != nil {
+				return "", rerr
+			}
+			continue
+		}
+		ms, gerr := m.getSession(candCfg.SessionID)
+		if gerr != nil {
+			return "", gerr
+		}
+		drv, sid, _, _, derr := m.ensureDriver(ctx, ms, true)
+		if derr != nil {
+			lastErr = derr
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if hasNext {
+				continue
+			}
+			return "", derr
+		}
+		m.mu.Lock()
+		ms.mu.Lock()
+		if ms.driver == drv && !ms.running && ms.reviewerPinDrv != drv {
+			m.clearReviewerPinLocked(ms)
+			m.driverPins[drv]++
+			ms.reviewerPinDrv = drv
+		}
+		ms.mu.Unlock()
+		m.mu.Unlock()
+		return sid, nil
 	}
-	ms, err := m.getSession(cfg.SessionID)
-	if err != nil {
-		return "", err
+	if lastErr != nil {
+		return "", lastErr
 	}
-	drv, acpSID, _, _, err := m.ensureDriver(ctx, ms, true)
-	if err != nil {
-		return "", err
-	}
-	m.mu.Lock()
-	ms.mu.Lock()
-	if ms.driver == drv && !ms.running && ms.reviewerPinDrv != drv {
-		m.clearReviewerPinLocked(ms)
-		m.driverPins[drv]++
-		ms.reviewerPinDrv = drv
-	}
-	ms.mu.Unlock()
-	m.mu.Unlock()
-	return acpSID, nil
+	return "", errors.New("acp: no reviewer candidate available")
 }

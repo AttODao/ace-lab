@@ -526,35 +526,40 @@ func (s *Server) recordAppendedFactKnowledgeItem(
 
 // SettingsPatchRequest carries an ace_settings_update request to WorkspaceAdminController.
 type SettingsPatchRequest struct {
-	Theme                     *string                                 `json:"theme,omitempty"`
-	UILanguage                *string                                 `json:"ui_language,omitempty"`
-	AgentLanguage             *string                                 `json:"agent_language,omitempty"`
-	DefaultMode               *string                                 `json:"default_mode,omitempty"`
-	DefaultUnattended         *bool                                   `json:"default_unattended,omitempty"`
-	SendKey                   *string                                 `json:"send_key,omitempty"`
-	ThinkingDisplay           *string                                 `json:"thinking_display,omitempty"`
-	FontScale                 *string                                 `json:"font_scale,omitempty"`
-	CodeWrap                  *bool                                   `json:"code_wrap,omitempty"`
-	HideFlowSessions          *bool                                   `json:"hide_flow_sessions,omitempty"`
-	NotifyBrowser             *bool                                   `json:"notify_browser,omitempty"`
-	NotifySound               *bool                                   `json:"notify_sound,omitempty"`
-	NotifyLevel               *string                                 `json:"notify_level,omitempty"`
-	NotifyDetail              *string                                 `json:"notify_detail,omitempty"`
-	MaxWarmWorkers            *int                                    `json:"max_warm_workers,omitempty"`
-	LightConcurrency          *int                                    `json:"light_concurrency,omitempty"`
-	HeavyConcurrency          *int                                    `json:"heavy_concurrency,omitempty"`
-	FlowSessionRetentionHours *int                                    `json:"flow_session_retention_hours,omitempty"`
-	FlowNodeRetentionHours    *int                                    `json:"flow_node_retention_hours,omitempty"`
-	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours,omitempty"`
-	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours,omitempty"`
-	AutoAdjudicate            *bool                                   `json:"auto_adjudicate,omitempty"`
-	FullAutoConsolidate       *bool                                   `json:"full_auto_consolidate,omitempty"`
-	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis,omitempty"`
-	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs,omitempty"`
-	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled,omitempty"`
-	PluginEnabled             map[string]*bool                        `json:"plugin_enabled,omitempty"`
-	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
-	Reset                     bool                                    `json:"reset,omitempty"`
+	Theme                         *string                                 `json:"theme,omitempty"`
+	UILanguage                    *string                                 `json:"ui_language,omitempty"`
+	AgentLanguage                 *string                                 `json:"agent_language,omitempty"`
+	DefaultMode                   *string                                 `json:"default_mode,omitempty"`
+	DefaultUnattended             *bool                                   `json:"default_unattended,omitempty"`
+	SendKey                       *string                                 `json:"send_key,omitempty"`
+	ThinkingDisplay               *string                                 `json:"thinking_display,omitempty"`
+	FontScale                     *string                                 `json:"font_scale,omitempty"`
+	CodeWrap                      *bool                                   `json:"code_wrap,omitempty"`
+	HideFlowSessions              *bool                                   `json:"hide_flow_sessions,omitempty"`
+	NotifyBrowser                 *bool                                   `json:"notify_browser,omitempty"`
+	NotifySound                   *bool                                   `json:"notify_sound,omitempty"`
+	NotifyLevel                   *string                                 `json:"notify_level,omitempty"`
+	NotifyDetail                  *string                                 `json:"notify_detail,omitempty"`
+	MaxWarmWorkers                *int                                    `json:"max_warm_workers,omitempty"`
+	LightConcurrency              *int                                    `json:"light_concurrency,omitempty"`
+	HeavyConcurrency              *int                                    `json:"heavy_concurrency,omitempty"`
+	FlowSessionRetentionHours     *int                                    `json:"flow_session_retention_hours,omitempty"`
+	FlowNodeRetentionHours        *int                                    `json:"flow_node_retention_hours,omitempty"`
+	FlowNodeAutoDismissHours      *int                                    `json:"flow_node_auto_dismiss_hours,omitempty"`
+	SessionAutoArchiveHours       *int                                    `json:"session_auto_archive_hours,omitempty"`
+	ArchivedSessionRetentionHours *int                                    `json:"archived_session_retention_hours,omitempty"`
+	SwarmRetentionHours           *int                                    `json:"swarm_retention_hours,omitempty"`
+	BlobGCGraceHours              *int                                    `json:"blob_gc_grace_hours,omitempty"`
+	CheckpointRetentionHours      *int                                    `json:"checkpoint_retention_hours,omitempty"`
+	CacheRetentionHours           *int                                    `json:"cache_retention_hours,omitempty"`
+	AutoAdjudicate                *bool                                   `json:"auto_adjudicate,omitempty"`
+	FullAutoConsolidate           *bool                                   `json:"full_auto_consolidate,omitempty"`
+	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis,omitempty"`
+	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs,omitempty"`
+	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled,omitempty"`
+	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled,omitempty"`
+	FeatureModels                 map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
+	Reset                         bool                                    `json:"reset,omitempty"`
 }
 
 // ProjectUpsertRequest carries an ace_project_upsert request to WorkspaceAdminController.
@@ -851,7 +856,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -896,6 +901,36 @@ func workspaceAdminToolSpecs() []ToolSpec {
 								"maximum":     config.MaxUserSessionAutoArchiveHours,
 								"description": "Hours of inactivity before idle user sessions are auto-archived (0 = disabled).",
 							},
+							"archived_session_retention_hours": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     config.MaxUserArchivedSessionRetentionHours,
+								"description": "Hours to retain archived sessions before auto-deleting them and their worktrees/scratch/blobs (0 = disabled).",
+							},
+							"swarm_retention_hours": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     config.MaxUserSwarmRetentionHours,
+								"description": "Hours to retain terminal swarm runs before purging (0 = inherit config.toml [swarm].retention_hours, default 168h).",
+							},
+							"blob_gc_grace_hours": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     config.MaxUserBlobGCGraceHours,
+								"description": "Hours before unreferenced CAS blobs and orphaned blob files are garbage-collected (0 = default 336h / 14d).",
+							},
+							"checkpoint_retention_hours": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     config.MaxUserCheckpointRetentionHours,
+								"description": "Hours to retain git checkpoint refs before GC (0 = inherit config.toml [ship].checkpoint_retention_days, default 168h / 7d).",
+							},
+							"cache_retention_hours": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     config.MaxUserCacheRetentionHours,
+								"description": "Hours to retain build caches (Go cache, configured cache_prune_dirs) and orphaned scratch/runtime directories before pruning (0 = default 168h / 7d).",
+							},
 							"auto_adjudicate": map[string]any{
 								"type":        "boolean",
 								"description": "Enable automatic critic adjudication of pending knowledge proposals.",
@@ -927,7 +962,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 							},
 							"feature_models": map[string]any{
 								"type":        "object",
-								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect', 'review', 'swarm_lens'); pass null or empty model to clear a slot.",
+								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect', 'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector', 'handoff', 'adjudicator', 'reflect'); pass null to reset a slot. Each slot supports primary model/effort, no_fallback (disable fallback), and up to 2 ordered fallbacks.",
 								"additionalProperties": map[string]any{
 									"type": []string{"object", "null"},
 									"properties": map[string]any{
@@ -935,6 +970,21 @@ func workspaceAdminToolSpecs() []ToolSpec {
 										"model":            map[string]any{"type": "string"},
 										"behavior_profile": map[string]any{"type": "string"},
 										"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
+										"no_fallback":      map[string]any{"type": "boolean", "description": "Explicitly disable all model fallbacks for this slot."},
+										"fallbacks": map[string]any{
+											"type":        "array",
+											"maxItems":    config.MaxFeatureModelFallbacks,
+											"description": "Up to 2 ordered fallback targets tried when the primary model fails or is quota-blocked.",
+											"items": map[string]any{
+												"type": "object",
+												"properties": map[string]any{
+													"engine":           map[string]any{"type": "string"},
+													"model":            map[string]any{"type": "string"},
+													"behavior_profile": map[string]any{"type": "string"},
+													"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
+												},
+											},
+										},
 									},
 								},
 							},

@@ -372,8 +372,19 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 	summary := stage1
 
 	if !s.fixtureMode && s.acp != nil {
-		archBinding, _, _, _, ok := s.EffectiveFeatureBinding(config.FeatureSlotArchitect)
-		if !ok {
+		handoffSlot, hasSlot := s.EffectiveFeatureSlot(config.FeatureSlotHandoff)
+		if !hasSlot || !handoffSlot.Overridden {
+			if archSlot, archOK := s.EffectiveFeatureSlot(config.FeatureSlotArchitect); archOK && archSlot.Overridden {
+				handoffSlot = archSlot
+				hasSlot = true
+			}
+		}
+		var archBinding config.RoleBinding
+		ok := false
+		if hasSlot {
+			archBinding = handoffSlot.Effective
+			ok = true
+		} else {
 			archBinding, ok = s.findRoleBinding(string(config.RoleArchitect))
 		}
 		if ok {
@@ -397,6 +408,10 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 					s.reportErr(lerr)
 					loaded = knowledge.LoadedKnowledge{}
 				}
+				var handoffFallbacks []acp.FallbackCandidate
+				if hasSlot && !handoffSlot.NoFallback {
+					handoffFallbacks = s.buildFeatureFallbackCandidates(handoffSlot, archBinding.Engine, archBinding.Model, archEffort, loaded, false, true, false)
+				}
 				if rerr := s.acp.BindSessionWithMCP(s.mcp, acp.SessionConfig{
 					SessionID:      archSID,
 					EngineID:       archBinding.Engine,
@@ -416,6 +431,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 					Mode:           "ask_plan",
 					UnattendedMode: false,
 					PolicyContext:  archPolicy,
+					Fallbacks:      handoffFallbacks,
 				}); rerr != nil {
 					return handoffResult{}, rerr
 				}

@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -158,6 +159,236 @@ func validateOwnerProfileFile(path string) error {
 	return nil
 }
 
+var unsafeConfigCachePruneRoots = map[string]bool{
+	"/":          true,
+	"/bin":       true,
+	"/boot":      true,
+	"/dev":       true,
+	"/etc":       true,
+	"/home":      true,
+	"/lib":       true,
+	"/lib64":     true,
+	"/nix":       true,
+	"/nix/store": true,
+	"/opt":       true,
+	"/proc":      true,
+	"/root":      true,
+	"/run":       true,
+	"/sbin":      true,
+	"/sys":       true,
+	"/tmp":       true,
+	"/usr":       true,
+	"/Users":     true,
+	"/var":       true,
+	"/var/lib":   true,
+	"/var/tmp":   true,
+}
+
+// cachePruneHomeDir returns the home directory used to expand "~/" cache prune paths.
+func cachePruneHomeDir() string {
+	if home := strings.TrimSpace(os.Getenv("HOME")); home != "" {
+		return home
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return strings.TrimSpace(h)
+	}
+	return ""
+}
+
+// cachePruneProtectedStateDirs lists daemon state subtrees under data_dir that cache GC
+// must never touch.
+var cachePruneProtectedStateDirs = []string{
+	"db",
+	"credentials",
+	"knowledge",
+	"blobs",
+	"worktrees",
+	"workspace",
+	"scratch",
+}
+
+// resolveCachePruneRealPath resolves symlinks for p by evaluating the nearest existing
+// ancestor and re-joining the remaining (not yet created) path suffix.
+func resolveCachePruneRealPath(p string) string {
+	clean := filepath.Clean(p)
+	suffix := ""
+	cur := clean
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			if suffix == "" {
+				return filepath.Clean(resolved)
+			}
+			return filepath.Clean(filepath.Join(resolved, suffix))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		if suffix == "" {
+			suffix = filepath.Base(cur)
+		} else {
+			suffix = filepath.Join(filepath.Base(cur), suffix)
+		}
+		cur = parent
+	}
+}
+
+// cachePruneRootSet holds resolved protection roots. Containers reject only exact matches
+// and ancestors (subdirectories such as ~/.cache stay allowed); subtrees reject exact
+// matches, descendants, and ancestors.
+type cachePruneRootSet struct {
+	containers []string
+	subtrees   []string
+}
+
+func buildCachePruneRootSet(cfg *DaemonConfig, home string, resolve func(string) string) cachePruneRootSet {
+	var rs cachePruneRootSet
+	addContainer := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		rs.containers = append(rs.containers, resolve(filepath.Clean(p)))
+	}
+	addSubtree := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		rs.subtrees = append(rs.subtrees, resolve(filepath.Clean(p)))
+	}
+	addContainer(home)
+	if cfg != nil {
+		if dd := strings.TrimSpace(cfg.DataDir); dd != "" {
+			cleanDD := filepath.Clean(dd)
+			addContainer(cleanDD)
+			for _, sub := range cachePruneProtectedStateDirs {
+				addSubtree(filepath.Join(cleanDD, sub))
+			}
+		}
+		addSubtree(cfg.KnowledgeDir)
+		addSubtree(cfg.VendorSkillsDir)
+		addSubtree(cfg.RuntimeDir)
+	}
+	addSubtree("/etc")
+	addSubtree("/etc/ace-lab")
+	addSubtree("/run/secrets")
+	if home != "" {
+		addSubtree(filepath.Join(home, ".ssh"))
+	}
+	return rs
+}
+
+func cachePrunePathBlockedReason(clean string, rs cachePruneRootSet) (bool, string) {
+	if clean == "" || clean == "." || clean == ".." {
+		return true, "path must be absolute and normalized"
+	}
+	if unsafeConfigCachePruneRoots[clean] {
+		return true, "system or mount root " + clean
+	}
+	sep := string(filepath.Separator)
+	for _, root := range rs.containers {
+		if clean == root {
+			return true, "container root " + root
+		}
+		if strings.HasPrefix(root, clean+sep) {
+			return true, "ancestor of container root " + root
+		}
+	}
+	for _, root := range rs.subtrees {
+		if clean == root {
+			return true, "protected state root " + root
+		}
+		if strings.HasPrefix(clean, root+sep) {
+			return true, "inside protected state root " + root
+		}
+		if strings.HasPrefix(root, clean+sep) {
+			return true, "ancestor of protected state root " + root
+		}
+	}
+	return false, ""
+}
+
+// IsProtectedCachePrunePath reports whether rawOrExpanded targets a directory that cache GC
+// must never prune: unsafe system roots, the home/data_dir container itself, or daemon
+// state subtrees (and their ancestors). Subdirectories of the container such as ~/.cache
+// remain allowed, so profiles with data_dir == HOME can still prune "~/.cache".
+// Symlinked paths are resolved and re-checked against both lexical and resolved roots.
+func IsProtectedCachePrunePath(cfg *DaemonConfig, rawOrExpanded string) (bool, string) {
+	raw := strings.TrimSpace(rawOrExpanded)
+	if raw == "" {
+		return true, "empty path"
+	}
+	home := cachePruneHomeDir()
+	expanded := raw
+	if raw == "~" {
+		if home == "" {
+			return true, "home directory"
+		}
+		expanded = home
+	} else if strings.HasPrefix(raw, "~/") {
+		if home == "" {
+			return true, "home-relative path without HOME"
+		}
+		expanded = filepath.Join(home, raw[2:])
+	}
+	if !filepath.IsAbs(expanded) {
+		return true, "relative path " + raw
+	}
+	clean := filepath.Clean(expanded)
+	realPath := resolveCachePruneRealPath(clean)
+	lexicalRoots := buildCachePruneRootSet(cfg, home, func(p string) string { return filepath.Clean(p) })
+	realRoots := buildCachePruneRootSet(cfg, home, resolveCachePruneRealPath)
+	for _, candidate := range []string{clean, realPath} {
+		if blocked, reason := cachePrunePathBlockedReason(candidate, lexicalRoots); blocked {
+			return true, reason
+		}
+		if blocked, reason := cachePrunePathBlockedReason(candidate, realRoots); blocked {
+			return true, reason
+		}
+	}
+	return false, ""
+}
+
+func validateCachePruneDirs(cfg *DaemonConfig) error {
+	if len(cfg.CachePruneDirs) == 0 {
+		return nil
+	}
+	home := cachePruneHomeDir()
+	for i, raw := range cfg.CachePruneDirs {
+		if raw == "" || strings.TrimSpace(raw) != raw {
+			return fmt.Errorf("%w: cache_prune_dirs[%d] must be non-empty without leading or trailing whitespace", ErrInvalidConfig, i)
+		}
+		for _, r := range raw {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: cache_prune_dirs[%d] must not contain NUL or control characters", ErrInvalidConfig, i)
+			}
+		}
+		if raw == "~" {
+			return fmt.Errorf("%w: cache_prune_dirs[%d] must not target home directory directly", ErrInvalidConfig, i)
+		}
+		resolved := raw
+		if strings.HasPrefix(raw, "~/") {
+			if home != "" {
+				resolved = filepath.Join(home, raw[2:])
+			} else {
+				// Validate structural safety even when HOME is unset.
+				rest := filepath.Clean(raw[2:])
+				if rest == "." || rest == ".." || strings.HasPrefix(rest, ".."+string(filepath.Separator)) {
+					return fmt.Errorf("%w: cache_prune_dirs[%d] %q escapes home directory", ErrInvalidConfig, i, raw)
+				}
+				continue
+			}
+		} else if !filepath.IsAbs(raw) {
+			return fmt.Errorf("%w: cache_prune_dirs[%d] %q must be an absolute path or start with ~/", ErrInvalidConfig, i, raw)
+		}
+		if blocked, reason := IsProtectedCachePrunePath(cfg, resolved); blocked {
+			return fmt.Errorf("%w: cache_prune_dirs[%d] %q targets protected or unsafe root %s", ErrInvalidConfig, i, raw, reason)
+		}
+	}
+	return nil
+}
+
 // ValidateDaemonConfig checks all scalar bounds, enums, globs, URLs, probe rules, and project uniqueness.
 func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.MaxWarmWorkers < 1 {
@@ -176,6 +407,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		return fmt.Errorf("%w: auth_token_file must not be whitespace-only", ErrInvalidConfig)
 	}
 	if err := validateOwnerProfileFile(cfg.OwnerProfileFile); err != nil {
+		return err
+	}
+	if err := validateCachePruneDirs(cfg); err != nil {
 		return err
 	}
 	for i, origin := range cfg.AllowedOrigins {

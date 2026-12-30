@@ -45,6 +45,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("ACE_STALE_EFFORT_ACP_HELPER") == "1" {
 		os.Exit(runStaleEffortACPHelperProcess())
 	}
+	if os.Getenv("ACE_PARTIAL_TOOLCALL_ACP_HELPER") == "1" {
+		os.Exit(runPartialToolCallACPHelperProcess())
+	}
 	tmpDir, err := os.MkdirTemp("", "ace-fake-acp-bin-*")
 	if err != nil {
 		if _, werr := fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err); werr != nil {
@@ -16027,5 +16030,999 @@ func TestPreToolUseSoftDeadlineWrapUpDeniesReadAllowsSwarmPost(t *testing.T) {
 	ms.mu.Unlock()
 	if !afterDeadline.IsZero() || afterMargin != 0 || afterSteps != 0 {
 		t.Fatalf("post-turn state = (deadline=%v margin=%v steps=%d), want zero values", afterDeadline, afterMargin, afterSteps)
+	}
+}
+
+func TestWorkerManagerFallbackChainsAndCancellation(t *testing.T) {
+	t.Run("RunTurnFallsBackThroughChainAndRestoresPrimary", func(t *testing.T) {
+		ctx := context.Background()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 17, 0, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+		sid := "s-fb-chain"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var spawnOrder []string
+		var capturedEffort string
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub_fb", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				spawnOrder = append(spawnOrder, cfg.EngineID+"/"+cfg.ModelID+"@"+cfg.Effort)
+				return &quotaWaitStubDriver{
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						switch cfg.ModelID {
+						case "m-primary":
+							return SessionPromptResult{}, errors.New("primary backend unavailable")
+						case "m-fb1":
+							return SessionPromptResult{}, errors.New("fallback 1 failed")
+						case "m-fb2":
+							capturedEffort = cfg.Effort
+							return SessionPromptResult{StopReason: "end_turn", Text: "answered by fb2"}, nil
+						default:
+							return SessionPromptResult{}, fmt.Errorf("unexpected model %s", cfg.ModelID)
+						}
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-p",
+			EngineSpec:   config.EngineSpec{Kind: "stub_fb"},
+			ModelID:      "m-primary",
+			Effort:       "high",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Fallbacks: []FallbackCandidate{
+				{EngineID: "eng-f1", EngineSpec: config.EngineSpec{Kind: "stub_fb"}, ModelID: "m-fb1", Effort: "medium", Profile: defaultProfile()},
+				{EngineID: "eng-f2", EngineSpec: config.EngineSpec{Kind: "stub_fb"}, ModelID: "m-fb2", Effort: "low", Profile: defaultProfile()},
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello fallback"})
+		if err != nil {
+			t.Fatalf("RunTurn err = %v, want nil", err)
+		}
+		if res.AssistantText != "answered by fb2" || res.EngineID != "eng-f2" || res.ModelID != "m-fb2" || res.Effort != "low" || res.FallbackIndex != 2 {
+			t.Fatalf("RunTurn result = %+v, want fb2 (FallbackIndex=2, Effort=low)", res)
+		}
+		if capturedEffort != "low" {
+			t.Fatalf("capturedEffort = %q, want low", capturedEffort)
+		}
+		wantOrder := []string{"eng-p/m-primary@high", "eng-f1/m-fb1@medium", "eng-f2/m-fb2@low"}
+		if !reflect.DeepEqual(spawnOrder, wantOrder) {
+			t.Fatalf("spawnOrder = %v, want %v", spawnOrder, wantOrder)
+		}
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			t.Fatalf("getSession: %v", gerr)
+		}
+		ms.mu.Lock()
+		gotPrimaryEngine, gotPrimaryModel, gotPrimaryEffort := ms.cfg.EngineID, ms.cfg.ModelID, ms.cfg.Effort
+		ms.mu.Unlock()
+		if gotPrimaryEngine != "eng-p" || gotPrimaryModel != "m-primary" || gotPrimaryEffort != "high" {
+			t.Fatalf("post-turn session cfg = (%s, %s, %s), want restored primary (eng-p, m-primary, high)", gotPrimaryEngine, gotPrimaryModel, gotPrimaryEffort)
+		}
+	})
+
+	t.Run("QuotaBlockedPrimarySkipsDirectlyToFallbackWithoutSpawningPrimary", func(t *testing.T) {
+		ctx := context.Background()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		t0 := time.Date(2026, 12, 29, 17, 10, 0, 0, time.UTC)
+		fc := config.NewFakeClock(t0)
+		store, bs := openACPStore(t, base, fc)
+		sid := "s-fb-quota"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		probe := &stubDetailedQuotaProbe{
+			details: func(int) (map[string]quota.BucketSnapshot, error) {
+				return map[string]quota.BucketSnapshot{
+					"b-empty": {RemainingRatio: 0.0},
+					"b-ok":    {RemainingRatio: 0.9},
+				}, nil
+			},
+		}
+		qCfg := config.QuotaConfig{Mode: "command", MinRemainingRatio: 0.05, ProbeCacheTTLS: 60}
+		engCfg := config.EnginesConfig{Engines: map[string]config.EngineSpec{
+			"eng-empty": {Kind: "stub_fbq", QuotaBucket: "b-empty"},
+			"eng-ok":    {Kind: "stub_fbq", QuotaBucket: "b-ok"},
+		}}
+		qg := quota.NewCommandQuotaGuard(qCfg, engCfg, quota.WithCommandClock(fc), quota.WithProbeAdapter(probe))
+
+		var spawnedModels []string
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithQuotaGuard(qg),
+			WithDriverFactory("stub_fbq", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				spawnedModels = append(spawnedModels, cfg.ModelID)
+				return &quotaWaitStubDriver{
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						return SessionPromptResult{StopReason: "end_turn", Text: "ok from quota fallback"}, nil
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-empty",
+			EngineSpec:   engCfg.Engines["eng-empty"],
+			ModelID:      "m-empty",
+			Effort:       "high",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Fallbacks: []FallbackCandidate{
+				{EngineID: "eng-ok", EngineSpec: engCfg.Engines["eng-ok"], ModelID: "m-ok", Effort: "low", Profile: defaultProfile()},
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "run with quota fallback"})
+		if err != nil {
+			t.Fatalf("RunTurn err = %v, want nil", err)
+		}
+		if res.ModelID != "m-ok" || res.FallbackIndex != 1 {
+			t.Fatalf("RunTurn result = %+v, want m-ok FallbackIndex=1", res)
+		}
+		if !reflect.DeepEqual(spawnedModels, []string{"m-ok"}) {
+			t.Fatalf("spawnedModels = %v, want [m-ok]", spawnedModels)
+		}
+	})
+
+	t.Run("ContextCanceledNeverTriggersFallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 17, 20, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+		sid := "s-fb-cancel"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var fbSpawns atomic.Int32
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub_fbc", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				if cfg.ModelID == "m-fb1" {
+					fbSpawns.Add(1)
+				}
+				return &quotaWaitStubDriver{
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						cancel()
+						return SessionPromptResult{}, context.Canceled
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(context.Background())
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-p",
+			EngineSpec:   config.EngineSpec{Kind: "stub_fbc"},
+			ModelID:      "m-primary",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Fallbacks: []FallbackCandidate{
+				{EngineID: "eng-f1", EngineSpec: config.EngineSpec{Kind: "stub_fbc"}, ModelID: "m-fb1", Profile: defaultProfile()},
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "cancel me"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunTurn err = %v, want context.Canceled", err)
+		}
+		if got := fbSpawns.Load(); got != 0 {
+			t.Fatalf("fallback spawns after context.Canceled = %d, want 0", got)
+		}
+	})
+
+	t.Run("SpawnReviewerSessionFallsBackAndRetainsRemainingFallbacks", func(t *testing.T) {
+		ctx := context.Background()
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 29, 17, 30, 0, 0, time.UTC))
+
+		var spawned []string
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithDriverFactory("stub_revfb", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				spawned = append(spawned, cfg.ModelID)
+				if cfg.ModelID == "m-primary" {
+					return nil, errors.New("primary spawn boom")
+				}
+				return &quotaWaitStubDriver{
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						if cfg.ModelID == "m-fb1" {
+							return SessionPromptResult{}, errors.New("fb1 prompt boom")
+						}
+						return SessionPromptResult{StopReason: "end_turn", Text: "reviewer fb2 ok"}, nil
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sid := "rev-fb-1"
+		if _, err := mgr.SpawnReviewerSession(ctx, SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-p",
+			EngineSpec:   config.EngineSpec{Kind: "stub_revfb"},
+			ModelID:      "m-primary",
+			RoleID:       config.RoleReviewer,
+			Profile:      config.ModelBehaviorProfile{ProfileID: "ro", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Ephemeral:    true,
+			Fallbacks: []FallbackCandidate{
+				{EngineID: "eng-f1", EngineSpec: config.EngineSpec{Kind: "stub_revfb"}, ModelID: "m-fb1", Effort: "medium", Profile: defaultProfile()},
+				{EngineID: "eng-f2", EngineSpec: config.EngineSpec{Kind: "stub_revfb"}, ModelID: "m-fb2", Effort: "low", Profile: defaultProfile()},
+			},
+		}); err != nil {
+			t.Fatalf("SpawnReviewerSession: %v", err)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "review patch"})
+		if err != nil {
+			t.Fatalf("RunTurn reviewer fallback err = %v, want nil", err)
+		}
+		if res.ModelID != "m-fb2" || res.AssistantText != "reviewer fb2 ok" {
+			t.Fatalf("reviewer RunTurn = %+v, want m-fb2", res)
+		}
+		if !reflect.DeepEqual(spawned, []string{"m-primary", "m-fb1", "m-fb2"}) {
+			t.Fatalf("reviewer spawn sequence = %v, want [m-primary m-fb1 m-fb2]", spawned)
+		}
+	})
+}
+
+// wave6ReviewerStubDriver is a minimal in-process EngineDriver that records the
+// DriverSessionParams handed to session/new so tests can assert which ACP session ref and
+// static prefix a reviewer candidate was actually spawned with.
+type wave6ReviewerStubDriver struct {
+	mu      sync.Mutex
+	nextSID int
+	closed  atomic.Bool
+	onNew   func(DriverSessionParams)
+}
+
+func (d *wave6ReviewerStubDriver) PID() int            { return 0 }
+func (d *wave6ReviewerStubDriver) LastUsed() time.Time { return time.Now() }
+func (d *wave6ReviewerStubDriver) Touch()              {}
+func (d *wave6ReviewerStubDriver) Close()              { d.closed.Store(true) }
+
+func (d *wave6ReviewerStubDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.nextSID++
+	sid := fmt.Sprintf("wave6-rev-sid-%d", d.nextSID)
+	d.mu.Unlock()
+	if d.onNew != nil {
+		d.onNew(p)
+	}
+	return sid, nil
+}
+
+func (d *wave6ReviewerStubDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+
+func (d *wave6ReviewerStubDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+
+func (d *wave6ReviewerStubDriver) Prompt(context.Context, string, []PromptContentBlock) (SessionPromptResult, error) {
+	return SessionPromptResult{StopReason: "end_turn", Text: "wave6 reviewer ok"}, nil
+}
+
+func (d *wave6ReviewerStubDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func (d *wave6ReviewerStubDriver) CancelSession(string) error { return nil }
+
+// TestWave6ACPFallbackRegressions pins the Wave 6 ACP fallback-safety fixes: reviewer
+// fallback spawn hygiene (stale acpSessionID + StaticPrefix leakage), no turn replay on a
+// fallback engine after side-effecting tool calls, and UTF-8 safe reason truncation.
+func TestWave6ACPFallbackRegressions(t *testing.T) {
+	t.Run("S1_SpawnReviewerFallbackClearsStaleACPSessionIDAndUsesFallbackStaticPrefix", func(t *testing.T) {
+		ctx := context.Background()
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC))
+
+		const (
+			stalePrimarySID = "stale-primary-acp-sid"
+			primaryPrefix   = "PRIMARY-STATIC-PREFIX-MUST-NOT-LEAK"
+			fallbackPrefix  = "FALLBACK-STATIC-PREFIX-OWN"
+		)
+
+		var mu sync.Mutex
+		var newSessionParams []DriverSessionParams
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithDriverFactory("stub_w6_rev", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				if cfg.ModelID == "m-primary" {
+					return nil, errors.New("primary reviewer spawn boom")
+				}
+				return &wave6ReviewerStubDriver{onNew: func(p DriverSessionParams) {
+					mu.Lock()
+					newSessionParams = append(newSessionParams, p)
+					mu.Unlock()
+				}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		sid := "s-w6-rev-fallback"
+		gotSID, err := mgr.SpawnReviewerSession(ctx, SessionConfig{
+			SessionID:     sid,
+			EngineID:      "eng-shared",
+			EngineSpec:    config.EngineSpec{Kind: "stub_w6_rev"},
+			ModelID:       "m-primary",
+			RoleID:        config.RoleReviewer,
+			Profile:       defaultProfile(),
+			WorktreePath:  worktree,
+			RuntimeDir:    runtimeDir,
+			ACPSessionRef: stalePrimarySID,
+			StaticPrefix:  primaryPrefix,
+			Ephemeral:     true,
+			Fallbacks: []FallbackCandidate{
+				// The fallback shares the primary EngineID so RegisterSession's engineChanged
+				// reset cannot mask a leaked acpSessionID or a leaked StaticPrefix.
+				{EngineID: "eng-shared", EngineSpec: config.EngineSpec{Kind: "stub_w6_rev"}, ModelID: "m-fb1", StaticPrefix: fallbackPrefix, Profile: defaultProfile()},
+			},
+		})
+		if err != nil {
+			t.Fatalf("SpawnReviewerSession: %v", err)
+		}
+		if gotSID != "wave6-rev-sid-1" {
+			t.Fatalf("SpawnReviewerSession sid = %q, want wave6-rev-sid-1", gotSID)
+		}
+
+		mu.Lock()
+		params := append([]DriverSessionParams(nil), newSessionParams...)
+		mu.Unlock()
+		if len(params) != 1 {
+			t.Fatalf("fallback session/new calls = %d, want 1", len(params))
+		}
+		if params[0].ProviderSessionID != "" {
+			t.Fatalf("fallback session/new ProviderSessionID = %q, want empty (stale primary ACP session id leaked)", params[0].ProviderSessionID)
+		}
+		if params[0].ModelID != "m-fb1" {
+			t.Fatalf("fallback session/new ModelID = %q, want m-fb1", params[0].ModelID)
+		}
+		if params[0].StaticPrefix != fallbackPrefix || strings.Contains(params[0].StaticPrefix, primaryPrefix) {
+			t.Fatalf("fallback session/new StaticPrefix = %q, want %q without the primary prefix", params[0].StaticPrefix, fallbackPrefix)
+		}
+
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			t.Fatalf("getSession(%s): %v", sid, gerr)
+		}
+		ms.mu.Lock()
+		gotACP, gotCfg := ms.acpSessionID, ms.cfg
+		ms.mu.Unlock()
+		if gotACP != gotSID {
+			t.Fatalf("session acpSessionID = %q, want %q", gotACP, gotSID)
+		}
+		if gotCfg.ModelID != "m-fb1" {
+			t.Fatalf("session cfg.ModelID = %q, want m-fb1", gotCfg.ModelID)
+		}
+		if gotCfg.StaticPrefix != fallbackPrefix || strings.Contains(gotCfg.StaticPrefix, primaryPrefix) {
+			t.Fatalf("session cfg.StaticPrefix = %q, want %q without the primary prefix", gotCfg.StaticPrefix, fallbackPrefix)
+		}
+	})
+
+	t.Run("S2_Runtime429AfterToolCallsDoesNotReplayTurnOnFallback", func(t *testing.T) {
+		ctx := context.Background()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 18, 10, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+		sid := "s-w6-no-fallback-replay"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var spawnedMu sync.Mutex
+		var spawnedModels []string
+		var primaryPrompts atomic.Int32
+		var fallbackPrompts atomic.Int32
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithQuotaGuard(&fakeQuotaGuard{}),
+			WithDriverFactory("stub_w6_noreplay", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				spawnedMu.Lock()
+				spawnedModels = append(spawnedModels, cfg.ModelID)
+				spawnedMu.Unlock()
+				model := cfg.ModelID
+				return &quotaWaitStubDriver{
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						if model != "m-primary" {
+							fallbackPrompts.Add(1)
+							return SessionPromptResult{StopReason: "end_turn", Text: "replayed on fallback"}, nil
+						}
+						primaryPrompts.Add(1)
+						// Tool calls already executed before the runtime 429 arrived: replaying
+						// this turn on a fallback candidate would re-run those side effects.
+						return SessionPromptResult{StopReason: "end_turn", Text: "already applied edits", ToolCalls: 3},
+							&RPCError{Code: -32603, Message: "HTTP 429 resource_exhausted"}
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-p",
+			EngineSpec:   config.EngineSpec{Kind: "stub_w6_noreplay"},
+			ModelID:      "m-primary",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Fallbacks: []FallbackCandidate{
+				{EngineID: "eng-f1", EngineSpec: config.EngineSpec{Kind: "stub_w6_noreplay"}, ModelID: "m-fb1", Profile: defaultProfile()},
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "apply the edits"})
+		if err == nil {
+			t.Fatalf("RunTurn err = nil, want the runtime 429 error")
+		}
+		if !isRuntimeQuotaOr429Err(err, "") {
+			t.Fatalf("RunTurn err = %v, want a runtime 429/quota error", err)
+		}
+		spawnedMu.Lock()
+		gotSpawned := append([]string(nil), spawnedModels...)
+		spawnedMu.Unlock()
+		if len(gotSpawned) != 1 || gotSpawned[0] != "m-primary" {
+			t.Fatalf("spawned engines = %v, want [m-primary] (fallback engine must never be instantiated)", gotSpawned)
+		}
+		if got := fallbackPrompts.Load(); got != 0 {
+			t.Fatalf("fallback prompt calls = %d, want 0", got)
+		}
+		if got := primaryPrompts.Load(); got != 1 {
+			t.Fatalf("primary prompt calls = %d, want 1", got)
+		}
+		if res.ToolCalls != 3 || res.AssistantText != "already applied edits" {
+			t.Fatalf("TurnResult = %+v, want partial telemetry ToolCalls=3 AssistantText=already applied edits", res)
+		}
+	})
+
+	t.Run("S3_RecordFallbackActivationKeepsMultibyteReasonUTF8Valid", func(t *testing.T) {
+		ctx := context.Background()
+		base, _, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 18, 20, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+		bus := notify.NewEventBus(16)
+		sub := bus.Subscribe(16)
+		defer sub.Close()
+
+		sid := "s-w6-utf8-reason"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithEventBus(bus),
+		)
+		defer mgr.Shutdown(ctx)
+
+		// "失敗理由: " is 14 bytes and every "あ" is 3 bytes, so byte offset 240 lands inside a
+		// multi-byte rune: a naive reason[:240] slice would emit a corrupted trailing rune.
+		reason := "失敗理由: " + strings.Repeat("あ", 100)
+		if len(reason) <= 240 {
+			t.Fatalf("precondition: len(reason) = %d, want > 240", len(reason))
+		}
+
+		primaryCfg := SessionConfig{SessionID: sid, EngineID: "eng-p", ModelID: "m-primary", WorktreePath: worktree}
+		fromCfg := primaryCfg
+		toCfg := SessionConfig{SessionID: sid, EngineID: "eng-f1", ModelID: "m-fb1", Effort: "low"}
+		mgr.recordFallbackActivation(ctx, primaryCfg, 7, fromCfg, toCfg, 1, reason)
+
+		var summary string
+		select {
+		case ev := <-sub.C():
+			summary = ev.Summary
+		default:
+			t.Fatalf("recordFallbackActivation published no EventBus event")
+		}
+		if !utf8.ValidString(summary) {
+			t.Fatalf("fallback activation summary is not valid UTF-8: %q", summary)
+		}
+		if strings.ContainsRune(summary, utf8.RuneError) {
+			t.Fatalf("fallback activation summary contains a U+FFFD replacement rune: %q", summary)
+		}
+		const wantTransition = "Model fallback #1: eng-p/m-primary -> eng-f1/m-fb1 (low)"
+		if !strings.HasPrefix(summary, wantTransition) {
+			t.Fatalf("fallback activation summary = %q, want prefix %q", summary, wantTransition)
+		}
+		if !strings.Contains(summary, "失敗理由: ああ") {
+			t.Fatalf("fallback activation summary lost the Japanese reason prefix: %q", summary)
+		}
+		if strings.Contains(summary, reason) {
+			t.Fatalf("fallback activation summary kept the untruncated %d-byte reason", len(reason))
+		}
+		reasonStart := strings.Index(summary, "失敗理由: ")
+		reasonEnd := strings.LastIndex(summary, ")")
+		if reasonStart < 0 || reasonEnd <= reasonStart {
+			t.Fatalf("cannot delimit the reason inside summary: %q", summary)
+		}
+		truncated := summary[reasonStart:reasonEnd]
+		if len(truncated) > 240 || len(truncated) < 237 {
+			t.Fatalf("truncated reason = %d bytes, want 237..240", len(truncated))
+		}
+		if !utf8.ValidString(truncated) || strings.ContainsRune(truncated, utf8.RuneError) {
+			t.Fatalf("truncated reason is not valid UTF-8: %q", truncated)
+		}
+
+		var dbSummary string
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT summary_text FROM events WHERE session_id = ? AND kind = 'state_delta' ORDER BY seq DESC LIMIT 1;`, sid,
+		).Scan(&dbSummary); err != nil {
+			t.Fatalf("query fallback activation event row: %v", err)
+		}
+		if dbSummary != summary {
+			t.Fatalf("db summary_text != bus summary: db=%q bus=%q", dbSummary, summary)
+		}
+		if !utf8.ValidString(dbSummary) {
+			t.Fatalf("persisted summary_text is not valid UTF-8: %q", dbSummary)
+		}
+	})
+}
+
+// recordingQuota429Guard wraps fakeQuotaGuard and records Record429 bucket calls so the
+// runtime-429 cleanup path can be asserted.
+type recordingQuota429Guard struct {
+	fakeQuotaGuard
+	mu      sync.Mutex
+	buckets []string
+}
+
+func (g *recordingQuota429Guard) Record429(bucket string) {
+	g.mu.Lock()
+	g.buckets = append(g.buckets, bucket)
+	g.mu.Unlock()
+}
+
+func (g *recordingQuota429Guard) recorded429() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.buckets...)
+}
+
+type p1NoReplayHarness struct {
+	mgr             *WorkerManager
+	quota           *recordingQuota429Guard
+	sid             string
+	primaryDriver   *quotaWaitStubDriver
+	primaryPrompts  *atomic.Int32
+	fallbackPrompts *atomic.Int32
+	fallbackSpawns  *atomic.Int32
+}
+
+// newP1NoReplayHarness wires a primary implementer session with one fallback candidate.
+// The fallback candidate counts both spawns and prompts so a test can prove the turn was
+// never replayed on it.
+func newP1NoReplayHarness(t *testing.T, promptFn func(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error)) *p1NoReplayHarness {
+	t.Helper()
+	return newNoReplayHarness(t, &recordingQuota429Guard{}, promptFn)
+}
+
+// newNoReplayHarness is newP1NoReplayHarness with an injectable quota guard. Passing a nil
+// guard models the "runtime 429 with no quota guard attached" path.
+func newNoReplayHarness(t *testing.T, qg quota.Guard, promptFn func(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error)) *p1NoReplayHarness {
+	t.Helper()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	sid := "s-p1-noreplay"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	h := &p1NoReplayHarness{
+		sid:             sid,
+		primaryPrompts:  &atomic.Int32{},
+		fallbackPrompts: &atomic.Int32{},
+		fallbackSpawns:  &atomic.Int32{},
+	}
+	if rq, ok := qg.(*recordingQuota429Guard); ok {
+		h.quota = rq
+	}
+	mgrOpts := []ManagerOption{
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_p1_noreplay", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			if cfg.ModelID != "m-primary" {
+				h.fallbackSpawns.Add(1)
+				return &quotaWaitStubDriver{
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						h.fallbackPrompts.Add(1)
+						return SessionPromptResult{StopReason: "end_turn", Text: "replayed on fallback"}, nil
+					},
+				}, nil
+			}
+			d := &quotaWaitStubDriver{
+				promptFn: func(pctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+					h.primaryPrompts.Add(1)
+					return promptFn(pctx, providerSID, blocks)
+				},
+			}
+			h.primaryDriver = d
+			return d, nil
+		}),
+	}
+	if qg != nil {
+		mgrOpts = append(mgrOpts, WithQuotaGuard(qg))
+	}
+	mgr := NewWorkerManager(mgrOpts...)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-p1-primary",
+		EngineSpec:   config.EngineSpec{Kind: "stub_p1_noreplay"},
+		ModelID:      "m-primary",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Fallbacks: []FallbackCandidate{
+			{EngineID: "eng-p1-fallback", EngineSpec: config.EngineSpec{Kind: "stub_p1_noreplay"}, ModelID: "m-fb1", Profile: defaultProfile()},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	h.mgr = mgr
+	return h
+}
+
+// TestP1NoFallbackReplayAfterSideEffectingToolCalls pins the two Final Review P1 fixes:
+// P1-A — any mid-turn error after side-effecting tool calls must never advance to a
+// fallback candidate and replay the prompt; P1-B — a runtime 429 in that same situation
+// must still run the full cleanup (steer discard, poisoned-driver close, Record429)
+// before surfacing the error.
+func TestP1NoFallbackReplayAfterSideEffectingToolCalls(t *testing.T) {
+	t.Run("A_non429ErrorAfterToolCallsDoesNotAdvanceToFallback", func(t *testing.T) {
+		h := newP1NoReplayHarness(t, func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+			// Side-effecting tool calls already ran before the upstream 502 arrived.
+			return SessionPromptResult{StopReason: "end_turn", Text: "applied two edits", ToolCalls: 2},
+				errors.New("HTTP 502 upstream bad gateway")
+		})
+
+		res, err := h.mgr.RunTurn(context.Background(), TurnRequest{SessionID: h.sid, TurnSeq: 1, UserPrompt: "apply the edits"})
+		if err == nil {
+			t.Fatalf("RunTurn err = nil, want the mid-turn 502 error")
+		}
+		if !strings.Contains(err.Error(), "502") {
+			t.Fatalf("RunTurn err = %v, want the upstream 502 error", err)
+		}
+		if got := h.primaryPrompts.Load(); got != 1 {
+			t.Fatalf("primary prompt calls = %d, want 1", got)
+		}
+		if got := h.fallbackPrompts.Load(); got != 0 {
+			t.Fatalf("fallback prompt calls = %d, want 0 (turn must never be replayed after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackSpawns.Load(); got != 0 {
+			t.Fatalf("fallback driver spawns = %d, want 0", got)
+		}
+		if got := h.quota.recorded429(); len(got) != 0 {
+			t.Fatalf("Record429 buckets = %v, want none for a non-quota error", got)
+		}
+		if res.ToolCalls != 2 || res.AssistantText != "applied two edits" {
+			t.Fatalf("TurnResult = %+v, want partial telemetry ToolCalls=2 AssistantText=applied two edits", res)
+		}
+	})
+
+	t.Run("B_runtime429AfterToolCallsRunsCleanupAndSkipsFallback", func(t *testing.T) {
+		h := newP1NoReplayHarness(t, func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+			// Side-effecting tool calls already ran before the runtime 429 arrived.
+			return SessionPromptResult{StopReason: "end_turn", Text: "applied two edits", ToolCalls: 2},
+				&RPCError{Code: -32603, Message: "HTTP 429 resource_exhausted"}
+		})
+
+		res, err := h.mgr.RunTurn(context.Background(), TurnRequest{SessionID: h.sid, TurnSeq: 1, UserPrompt: "apply the edits"})
+		if err == nil {
+			t.Fatalf("RunTurn err = nil, want the runtime 429 error")
+		}
+		if !isRuntimeQuotaOr429Err(err, "") {
+			t.Fatalf("RunTurn err = %v, want a runtime 429/quota error", err)
+		}
+
+		// Cleanup must still run even though the fallback is skipped: cooldown bookkeeping...
+		got429 := h.quota.recorded429()
+		if len(got429) != 1 || got429[0] != "cloud" {
+			t.Fatalf("Record429 buckets = %v, want [cloud]", got429)
+		}
+		// ...and the poisoned driver must be closed and detached from the session.
+		if h.primaryDriver == nil {
+			t.Fatalf("primary driver was never constructed")
+		}
+		if !h.primaryDriver.closed.Load() {
+			t.Fatalf("poisoned primary driver was not closed")
+		}
+		ms, gerr := h.mgr.getSession(h.sid)
+		if gerr != nil {
+			t.Fatalf("getSession(%s): %v", h.sid, gerr)
+		}
+		ms.mu.Lock()
+		gotDriver := ms.driver
+		ms.mu.Unlock()
+		if gotDriver != nil {
+			t.Fatalf("session driver = %v, want nil (poisoned driver must be detached)", gotDriver)
+		}
+
+		if got := h.primaryPrompts.Load(); got != 1 {
+			t.Fatalf("primary prompt calls = %d, want 1", got)
+		}
+		if got := h.fallbackPrompts.Load(); got != 0 {
+			t.Fatalf("fallback prompt calls = %d, want 0 (turn must never be replayed after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackSpawns.Load(); got != 0 {
+			t.Fatalf("fallback driver spawns = %d, want 0", got)
+		}
+		if res.ToolCalls != 2 || res.AssistantText != "applied two edits" {
+			t.Fatalf("TurnResult = %+v, want partial telemetry ToolCalls=2 AssistantText=applied two edits", res)
+		}
+	})
+}
+
+// runPartialToolCallACPHelperProcess is the subprocess half of the partial-output
+// regression test. It completes the ACP handshake, then answers session/prompt by streaming
+// tool_call / text-delta session/update notifications and ONLY THEN failing the turn with a
+// JSON-RPC -32603 error, so Worker.SessionPrompt can prove it still surfaces the partial
+// ToolCalls and assistant Text produced before the failure.
+func runPartialToolCallACPHelperProcess() int {
+	const sessionID = "partial-toolcall-sess-1"
+
+	writeFrame := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		_, err = os.Stdout.Write(b)
+		return err
+	}
+	replyResult := func(id json.RawMessage, result any) error {
+		resBytes, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, ID: id, Result: resBytes})
+	}
+	replyError := func(id json.RawMessage, code int, message string) error {
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, ID: id, Error: &RPCError{Code: code, Message: message}})
+	}
+	sendUpdate := func(rawParams string) error {
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, Method: "session/update", Params: json.RawMessage(rawParams)})
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		trimmed := bytes.TrimSpace(scanner.Bytes())
+		if len(trimmed) == 0 {
+			continue
+		}
+		var msg WireMessage
+		if err := json.Unmarshal(trimmed, &msg); err != nil {
+			return 2
+		}
+		if msg.Method == "" {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			if err := replyResult(msg.ID, map[string]any{"protocolVersion": ProtocolVersion, "agentCapabilities": map[string]any{}}); err != nil {
+				return 3
+			}
+		case "session/new":
+			if err := replyResult(msg.ID, map[string]any{
+				"sessionId": sessionID,
+				"models": map[string]any{
+					"currentModelId": "partial-model",
+					"availableModels": []map[string]string{
+						{"modelId": "partial-model", "name": "Partial Model"},
+					},
+				},
+				"modes": map[string]any{
+					"currentModeId":  "default",
+					"availableModes": []map[string]string{{"id": "default", "name": "Default"}},
+				},
+			}); err != nil {
+				return 4
+			}
+		case "session/set_model", "session/set_mode", "session/set_config_option":
+			if err := replyResult(msg.ID, map[string]any{}); err != nil {
+				return 5
+			}
+		case "session/cancel":
+			// Notification only; no response.
+		case "session/prompt":
+			var pp SessionPromptParams
+			if err := json.Unmarshal(msg.Params, &pp); err != nil {
+				return 6
+			}
+			sid := pp.SessionID
+			if sid == "" {
+				sid = sessionID
+			}
+			updates := []string{
+				fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-partial-1","name":"ace_shell","title":"Run command","kind":"execute","status":"in_progress"}}`, sid),
+				fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-partial-1","status":"completed"}}`, sid),
+				fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-partial-2","name":"ace_edit","title":"Edit file","kind":"edit","status":"in_progress"}}`, sid),
+				fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial assistant text before the upstream error"}}}`, sid),
+			}
+			for _, u := range updates {
+				if err := sendUpdate(u); err != nil {
+					return 7
+				}
+			}
+			// Fail the turn only AFTER the side-effecting notifications were streamed.
+			if err := replyError(msg.ID, -32603, "upstream internal error after partial output"); err != nil {
+				return 8
+			}
+		}
+	}
+	return 0
+}
+
+// TestP1NoSameCandidateRetryAfterSideEffectingToolCalls extends the universal no-replay
+// guard coverage to the remaining mid-turn error shapes that used to trigger a same-candidate
+// replay on a fresh session: a worker crash, a JSON-RPC -32603 internal error, and a runtime
+// 429 that arrives while no quota guard is attached.
+func TestP1NoSameCandidateRetryAfterSideEffectingToolCalls(t *testing.T) {
+	t.Run("A_workerCrashedAfterToolCallsDoesNotRetryOrFallback", func(t *testing.T) {
+		h := newP1NoReplayHarness(t, func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+			// Side-effecting tool calls already ran before the worker died.
+			return SessionPromptResult{StopReason: "end_turn", Text: "applied two edits", ToolCalls: 2},
+				fmt.Errorf("%w: EOF while reading session/prompt response", ErrWorkerCrashed)
+		})
+
+		res, err := h.mgr.RunTurn(context.Background(), TurnRequest{SessionID: h.sid, TurnSeq: 1, UserPrompt: "apply the edits"})
+		if err == nil {
+			t.Fatalf("RunTurn err = nil, want the worker crash error")
+		}
+		if !errors.Is(err, ErrWorkerCrashed) {
+			t.Fatalf("RunTurn err = %v, want ErrWorkerCrashed", err)
+		}
+		if got := h.primaryPrompts.Load(); got != 1 {
+			t.Fatalf("primary prompt calls = %d, want 1 (a crashed candidate must not be re-prompted after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackPrompts.Load(); got != 0 {
+			t.Fatalf("fallback prompt calls = %d, want 0 (turn must never be replayed on a fallback after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackSpawns.Load(); got != 0 {
+			t.Fatalf("fallback driver spawns = %d, want 0", got)
+		}
+		if res.ToolCalls != 2 || res.AssistantText != "applied two edits" {
+			t.Fatalf("TurnResult = %+v, want partial telemetry ToolCalls=2 AssistantText=applied two edits", res)
+		}
+	})
+
+	t.Run("B_rpc32603AfterToolCallsDoesNotRetryOrFallback", func(t *testing.T) {
+		h := newP1NoReplayHarness(t, func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+			return SessionPromptResult{StopReason: "end_turn", Text: "applied two edits", ToolCalls: 2},
+				&RPCError{Code: -32603, Message: "upstream internal error"}
+		})
+
+		res, err := h.mgr.RunTurn(context.Background(), TurnRequest{SessionID: h.sid, TurnSeq: 1, UserPrompt: "apply the edits"})
+		if err == nil {
+			t.Fatalf("RunTurn err = nil, want the -32603 RPC error")
+		}
+		var rpcErr *RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32603 {
+			t.Fatalf("RunTurn err = %v, want *RPCError with code -32603", err)
+		}
+		if got := h.primaryPrompts.Load(); got != 1 {
+			t.Fatalf("primary prompt calls = %d, want 1 (a retryable -32603 must not re-prompt after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackPrompts.Load(); got != 0 {
+			t.Fatalf("fallback prompt calls = %d, want 0 (turn must never be replayed on a fallback after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackSpawns.Load(); got != 0 {
+			t.Fatalf("fallback driver spawns = %d, want 0", got)
+		}
+		if got := h.quota.recorded429(); len(got) != 0 {
+			t.Fatalf("Record429 buckets = %v, want none for a non-quota error", got)
+		}
+		if res.ToolCalls != 2 || res.AssistantText != "applied two edits" {
+			t.Fatalf("TurnResult = %+v, want partial telemetry ToolCalls=2 AssistantText=applied two edits", res)
+		}
+	})
+
+	t.Run("C_runtime429WithoutQuotaGuardAfterToolCallsDoesNotRetryOrFallback", func(t *testing.T) {
+		// No quota guard attached: the runtime-429 branch is skipped entirely, so the turn
+		// falls through to the generic retryable-error path where the no-replay latch must
+		// still block both a same-candidate retry and a fallback replay.
+		h := newNoReplayHarness(t, nil, func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+			return SessionPromptResult{StopReason: "end_turn", Text: "applied two edits", ToolCalls: 2},
+				&RPCError{Code: -32603, Message: "HTTP 429 resource_exhausted"}
+		})
+
+		res, err := h.mgr.RunTurn(context.Background(), TurnRequest{SessionID: h.sid, TurnSeq: 1, UserPrompt: "apply the edits"})
+		if err == nil {
+			t.Fatalf("RunTurn err = nil, want the runtime 429 error")
+		}
+		if !isRuntimeQuotaOr429Err(err, "") {
+			t.Fatalf("RunTurn err = %v, want a runtime 429/quota error", err)
+		}
+		if got := h.primaryPrompts.Load(); got != 1 {
+			t.Fatalf("primary prompt calls = %d, want 1 (a runtime 429 without a quota guard must not re-prompt after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackPrompts.Load(); got != 0 {
+			t.Fatalf("fallback prompt calls = %d, want 0 (turn must never be replayed on a fallback after side-effecting tool calls)", got)
+		}
+		if got := h.fallbackSpawns.Load(); got != 0 {
+			t.Fatalf("fallback driver spawns = %d, want 0", got)
+		}
+		if res.ToolCalls != 2 || res.AssistantText != "applied two edits" {
+			t.Fatalf("TurnResult = %+v, want partial telemetry ToolCalls=2 AssistantText=applied two edits", res)
+		}
+	})
+}
+
+// TestWorkerSessionPromptPreservesPartialOutputOnRPCError drives the real subprocess helper
+// that streams tool_call + assistant-text notifications and then fails session/prompt with
+// JSON-RPC -32603. Worker.SessionPrompt must return the error AND still report the partial
+// ToolCalls/Text accumulated from the stream.
+func TestWorkerSessionPromptPreservesPartialOutputOnRPCError(t *testing.T) {
+	_, _, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	w, err := SpawnWorker(WorkerConfig{
+		Command: os.Args[0],
+		Cwd:     worktree,
+		Env: []EnvPair{
+			{Name: "ACE_PARTIAL_TOOLCALL_ACP_HELPER", Value: "1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker: %v", err)
+	}
+	defer w.KillWorkerGroup()
+
+	if _, ierr := w.Initialize(ctx); ierr != nil {
+		t.Fatalf("Initialize: %v", ierr)
+	}
+	sid, serr := w.SessionNew(ctx, worktree, nil, "", false)
+	if serr != nil {
+		t.Fatalf("SessionNew: %v", serr)
+	}
+
+	res, perr := w.SessionPrompt(ctx, sid, []PromptContentBlock{{Type: "text", Text: "do the work"}})
+	if perr == nil {
+		t.Fatalf("SessionPrompt err = nil, want the JSON-RPC -32603 error")
+	}
+	var rpcErr *RPCError
+	if !errors.As(perr, &rpcErr) || rpcErr.Code != -32603 {
+		t.Fatalf("SessionPrompt err = %v, want *RPCError with code -32603", perr)
+	}
+	if res.ToolCalls < 1 {
+		t.Fatalf("SessionPrompt ToolCalls = %d, want >= 1 (streamed tool_call updates must survive the RPC error)", res.ToolCalls)
+	}
+	if strings.TrimSpace(res.Text) == "" {
+		t.Fatalf("SessionPrompt Text = %q, want the assistant text streamed before the error", res.Text)
+	}
+	if !strings.Contains(res.Text, "partial assistant text") {
+		t.Fatalf("SessionPrompt Text = %q, want it to contain the streamed delta", res.Text)
 	}
 }

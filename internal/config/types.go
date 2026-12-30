@@ -85,6 +85,7 @@ type DaemonConfig struct {
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
 	OwnerProfileFile          string               `toml:"owner_profile_file" json:"owner_profile_file,omitempty"`
 	PluginsDirs               []string             `toml:"plugins_dirs"`
+	CachePruneDirs            []string             `toml:"cache_prune_dirs"`
 	StaleTerms                []string             `toml:"stale_terms"`
 	GrandfatheredSkills       []string             `toml:"grandfathered_skills"`
 	Approvals                 ApprovalsConfig      `toml:"approvals"`
@@ -700,6 +701,7 @@ type PluginManifest struct {
 	Projects              []ProjectConfig              `toml:"projects"`
 	OwnerProfileFile      *string                      `toml:"owner_profile_file"`
 	ApprovalsDeny         []string                     `toml:"approvals_deny"`
+	CachePruneDirs        []string                     `toml:"cache_prune_dirs"`
 	StaleTerms            []string                     `toml:"stale_terms"`
 	GrandfatheredSkills   []string                     `toml:"grandfathered_skills"`
 	ExecutionOverride     *PluginExecutionOverride     `toml:"execution_override"`
@@ -978,11 +980,17 @@ func (b *Bundle) FindReviewModelCatalogEntry(modelID, engineID string) (ModelCat
 
 // Feature slot identifiers for per-feature model overrides.
 const (
-	FeatureSlotChat      = "chat"
-	FeatureSlotFlowAgent = "flow_agent"
-	FeatureSlotArchitect = "architect"
-	FeatureSlotReview    = "review"
-	FeatureSlotSwarmLens = "swarm_lens"
+	FeatureSlotChat          = "chat"
+	FeatureSlotFlowAgent     = "flow_agent"
+	FeatureSlotArchitect     = "architect"
+	FeatureSlotReview        = "review"
+	FeatureSlotSwarmLens     = "swarm_lens"
+	FeatureSlotSwarmAnchor   = "swarm_anchor"
+	FeatureSlotVisualInspect = "visual_inspect"
+	FeatureSlotFlowSelector  = "flow_selector"
+	FeatureSlotHandoff       = "handoff"
+	FeatureSlotAdjudicator   = "adjudicator"
+	FeatureSlotReflect       = "reflect"
 )
 
 // AllFeatureSlots lists all canonical feature slots in deterministic display order.
@@ -992,6 +1000,12 @@ var AllFeatureSlots = []string{
 	FeatureSlotArchitect,
 	FeatureSlotReview,
 	FeatureSlotSwarmLens,
+	FeatureSlotSwarmAnchor,
+	FeatureSlotVisualInspect,
+	FeatureSlotFlowSelector,
+	FeatureSlotHandoff,
+	FeatureSlotAdjudicator,
+	FeatureSlotReflect,
 }
 
 // BaselineRoleForFeatureSlot maps a feature slot to its baseline routing RoleID.
@@ -999,9 +1013,9 @@ func BaselineRoleForFeatureSlot(slot string) (RoleID, bool) {
 	switch slot {
 	case FeatureSlotChat, FeatureSlotFlowAgent:
 		return RoleImplementer, true
-	case FeatureSlotArchitect:
+	case FeatureSlotArchitect, FeatureSlotSwarmAnchor, FeatureSlotHandoff:
 		return RoleArchitect, true
-	case FeatureSlotReview:
+	case FeatureSlotReview, FeatureSlotVisualInspect, FeatureSlotFlowSelector, FeatureSlotAdjudicator, FeatureSlotReflect:
 		return RoleReviewer, true
 	case FeatureSlotSwarmLens:
 		return RoleFast, true
@@ -1013,115 +1027,65 @@ func BaselineRoleForFeatureSlot(slot string) (RoleID, bool) {
 // FeatureSlotAllowsReadOnly reports whether a feature slot permits read_only behavior profiles.
 func FeatureSlotAllowsReadOnly(slot string) bool {
 	switch slot {
-	case FeatureSlotReview, FeatureSlotSwarmLens:
+	case FeatureSlotReview,
+		FeatureSlotSwarmLens,
+		FeatureSlotSwarmAnchor,
+		FeatureSlotVisualInspect,
+		FeatureSlotFlowSelector,
+		FeatureSlotHandoff,
+		FeatureSlotAdjudicator,
+		FeatureSlotReflect:
 		return true
 	default:
 		return false
 	}
 }
 
-// ResolveFeatureSlotBaseline resolves the baseline RoleBinding for slot from bundle.
-// For FeatureSlotSwarmLens it inspects bundle.Daemon.Swarm.Presets["review"].Lenses[0]
-// then Presets["explore"].Lenses[0] (filling missing fields from RoleFast/catalog),
-// falling back to bundle.Routing.Roles[RoleFast].
-func ResolveFeatureSlotBaseline(bundle *Bundle, slot string) (RoleBinding, bool) {
-	if bundle == nil {
-		return RoleBinding{}, false
+// FeatureSlotRequiresVision reports whether a feature slot requires a vision-capable model.
+func FeatureSlotRequiresVision(slot string) bool {
+	return slot == FeatureSlotVisualInspect
+}
+
+func resolveSwarmTemplateBaseline(bundle *Bundle, tmpl SwarmMemberTemplate, fallbackRole RoleID) (RoleBinding, bool) {
+	fallbackRB, hasFallback := bundle.Routing.Roles[fallbackRole]
+	base := fallbackRB
+	hasBase := hasFallback
+	if tmpl.Role != "" {
+		if rb, rok := bundle.Routing.Roles[tmpl.Role]; rok {
+			base = rb
+			hasBase = true
+		}
 	}
-	if slot != FeatureSlotSwarmLens {
-		baselineRole, validSlot := BaselineRoleForFeatureSlot(slot)
-		if !validSlot {
+
+	eng := strings.TrimSpace(tmpl.Engine)
+	model := strings.TrimSpace(tmpl.Model)
+	prof := strings.TrimSpace(tmpl.BehaviorProfile)
+	eff := strings.TrimSpace(tmpl.Effort)
+
+	if model == "" {
+		if !hasBase {
 			return RoleBinding{}, false
 		}
-		rb, found := bundle.Routing.Roles[baselineRole]
-		return rb, found
-	}
-
-	fastRB, hasFast := bundle.Routing.Roles[RoleFast]
-	for _, presetName := range []string{"review", "explore"} {
-		preset, ok := bundle.Daemon.Swarm.Presets[presetName]
-		if !ok || len(preset.Lenses) == 0 {
-			continue
-		}
-		lens := preset.Lenses[0]
-		base := fastRB
-		hasBase := hasFast
-		if lens.Role != "" {
-			if rb, rok := bundle.Routing.Roles[lens.Role]; rok {
-				base = rb
-				hasBase = true
-			}
-		}
-
-		eng := strings.TrimSpace(lens.Engine)
-		model := strings.TrimSpace(lens.Model)
-		prof := strings.TrimSpace(lens.BehaviorProfile)
-		eff := strings.TrimSpace(lens.Effort)
-
-		if model == "" {
-			if !hasBase {
-				continue
-			}
-			model = base.Model
-			if eng == "" {
-				eng = base.Engine
-			}
-			if prof == "" {
-				prof = base.BehaviorProfile
-			}
-			if eff == "" {
-				eff = base.DefaultEffort
-			}
-			cat, hasCat := bundle.FindReviewModelCatalogEntry(model, eng)
-			if prof == "" && hasCat {
-				prof = strings.TrimSpace(cat.BehaviorProfile)
-			}
-			if eff == "" && hasCat {
-				eff = strings.TrimSpace(cat.DefaultEffort)
-			}
-			vision := base.Vision
-			if hasCat && cat.Vision != nil {
-				vision = *cat.Vision
-			}
-			if eng != "" && model != "" && prof != "" {
-				return RoleBinding{
-					Engine:          eng,
-					Model:           model,
-					DefaultEffort:   eff,
-					BehaviorProfile: prof,
-					Vision:          vision,
-				}, true
-			}
-			continue
-		}
-
-		cat, hasCat := bundle.FindReviewModelCatalogEntry(model, eng)
+		model = base.Model
 		if eng == "" {
-			if hasCat && strings.TrimSpace(cat.Engine) != "" {
-				eng = strings.TrimSpace(cat.Engine)
-			} else if hasBase {
-				eng = base.Engine
-			}
+			eng = base.Engine
 		}
 		if prof == "" {
-			if hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
-				prof = strings.TrimSpace(cat.BehaviorProfile)
-			} else if hasBase {
-				prof = base.BehaviorProfile
-			}
+			prof = base.BehaviorProfile
 		}
 		if eff == "" {
-			if hasCat {
-				eff = strings.TrimSpace(cat.DefaultEffort)
-			} else if hasBase {
-				eff = base.DefaultEffort
-			}
+			eff = base.DefaultEffort
 		}
-		vision := false
+		cat, hasCat := bundle.FindReviewModelCatalogEntry(model, eng)
+		if prof == "" && hasCat {
+			prof = strings.TrimSpace(cat.BehaviorProfile)
+		}
+		if eff == "" && hasCat {
+			eff = strings.TrimSpace(cat.DefaultEffort)
+		}
+		vision := base.Vision
 		if hasCat && cat.Vision != nil {
 			vision = *cat.Vision
-		} else if hasBase && eng == base.Engine && model == base.Model {
-			vision = base.Vision
 		}
 		if eng != "" && model != "" && prof != "" {
 			return RoleBinding{
@@ -1132,16 +1096,192 @@ func ResolveFeatureSlotBaseline(bundle *Bundle, slot string) (RoleBinding, bool)
 				Vision:          vision,
 			}, true
 		}
+		return RoleBinding{}, false
 	}
-	return fastRB, hasFast
+
+	cat, hasCat := bundle.FindReviewModelCatalogEntry(model, eng)
+	if eng == "" {
+		if hasCat && strings.TrimSpace(cat.Engine) != "" {
+			eng = strings.TrimSpace(cat.Engine)
+		} else if hasBase {
+			eng = base.Engine
+		}
+	}
+	if prof == "" {
+		if hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
+			prof = strings.TrimSpace(cat.BehaviorProfile)
+		} else if hasBase {
+			prof = base.BehaviorProfile
+		}
+	}
+	if eff == "" {
+		if hasCat {
+			eff = strings.TrimSpace(cat.DefaultEffort)
+		} else if hasBase {
+			eff = base.DefaultEffort
+		}
+	}
+	vision := false
+	if hasCat && cat.Vision != nil {
+		vision = *cat.Vision
+	} else if hasBase && eng == base.Engine && model == base.Model {
+		vision = base.Vision
+	}
+	if eng != "" && model != "" && prof != "" {
+		return RoleBinding{
+			Engine:          eng,
+			Model:           model,
+			DefaultEffort:   eff,
+			BehaviorProfile: prof,
+			Vision:          vision,
+		}, true
+	}
+	return RoleBinding{}, false
 }
 
-// FeatureModelOverride defines an optional per-feature model/engine/profile/effort override.
-type FeatureModelOverride struct {
+func resolveAdjudicatorBaseline(bundle *Bundle) (RoleBinding, bool) {
+	revRB, hasRev := bundle.Routing.Roles[RoleReviewer]
+	adjEng := strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorEngine)
+	adjMod := strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorModel)
+	adjEff := strings.ToLower(strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorEffort))
+	if adjEng == "" && adjMod == "" {
+		if !hasRev {
+			return RoleBinding{}, false
+		}
+		if adjEff != "" && IsValidEffortLevel(adjEff) {
+			revRB.DefaultEffort = adjEff
+		}
+		return revRB, true
+	}
+	eng := adjEng
+	mod := adjMod
+	prof := ""
+	eff := adjEff
+	vision := false
+	if mod != "" {
+		if cat, hasCat := bundle.FindReviewModelCatalogEntry(mod, eng); hasCat {
+			if eng == "" {
+				eng = strings.TrimSpace(cat.Engine)
+			}
+			prof = strings.TrimSpace(cat.BehaviorProfile)
+			if eff == "" {
+				eff = strings.TrimSpace(cat.DefaultEffort)
+			}
+			if cat.Vision != nil {
+				vision = *cat.Vision
+			}
+		}
+	}
+	if eng == "" && hasRev {
+		eng = revRB.Engine
+	}
+	if mod == "" && hasRev {
+		mod = revRB.Model
+	}
+	if prof == "" && hasRev {
+		prof = revRB.BehaviorProfile
+	}
+	if eff == "" && hasRev && eng == revRB.Engine && mod == revRB.Model {
+		eff = revRB.DefaultEffort
+	}
+	if !vision && hasRev && eng == revRB.Engine && mod == revRB.Model {
+		vision = revRB.Vision
+	}
+	if eng != "" && mod != "" && prof != "" {
+		return RoleBinding{
+			Engine:          eng,
+			Model:           mod,
+			DefaultEffort:   eff,
+			BehaviorProfile: prof,
+			Vision:          vision,
+		}, true
+	}
+	return revRB, hasRev
+}
+
+// ResolveFeatureSlotBaseline resolves the baseline RoleBinding for slot from bundle.
+func ResolveFeatureSlotBaseline(bundle *Bundle, slot string) (RoleBinding, bool) {
+	if bundle == nil {
+		return RoleBinding{}, false
+	}
+	switch slot {
+	case FeatureSlotSwarmLens:
+		for _, presetName := range []string{"review", "explore"} {
+			preset, ok := bundle.Daemon.Swarm.Presets[presetName]
+			if !ok || len(preset.Lenses) == 0 {
+				continue
+			}
+			if rb, ok := resolveSwarmTemplateBaseline(bundle, preset.Lenses[0], RoleFast); ok {
+				return rb, true
+			}
+		}
+		fastRB, hasFast := bundle.Routing.Roles[RoleFast]
+		return fastRB, hasFast
+	case FeatureSlotSwarmAnchor:
+		if preset, ok := bundle.Daemon.Swarm.Presets["explore"]; ok && preset.Anchor != nil {
+			if rb, rok := resolveSwarmTemplateBaseline(bundle, *preset.Anchor, RoleArchitect); rok {
+				return rb, true
+			}
+		}
+		archRB, hasArch := bundle.Routing.Roles[RoleArchitect]
+		return archRB, hasArch
+	case FeatureSlotAdjudicator:
+		return resolveAdjudicatorBaseline(bundle)
+	case FeatureSlotVisualInspect:
+		revRB, hasRev := bundle.Routing.Roles[RoleReviewer]
+		if hasRev {
+			if revRB.Vision {
+				return revRB, true
+			}
+			if cat, hasCat := bundle.FindReviewModelCatalogEntry(revRB.Model, revRB.Engine); hasCat && cat.Vision != nil && *cat.Vision {
+				revRB.Vision = true
+				return revRB, true
+			}
+		}
+		for _, cat := range bundle.ResolvedReviewModelCatalog() {
+			if cat.Vision != nil && *cat.Vision && strings.TrimSpace(cat.Engine) != "" && strings.TrimSpace(cat.Model) != "" && strings.TrimSpace(cat.BehaviorProfile) != "" {
+				return RoleBinding{
+					Engine:          strings.TrimSpace(cat.Engine),
+					Model:           strings.TrimSpace(cat.Model),
+					DefaultEffort:   strings.TrimSpace(cat.DefaultEffort),
+					BehaviorProfile: strings.TrimSpace(cat.BehaviorProfile),
+					Vision:          true,
+				}, true
+			}
+		}
+		return revRB, hasRev
+	default:
+		baselineRole, validSlot := BaselineRoleForFeatureSlot(slot)
+		if !validSlot {
+			return RoleBinding{}, false
+		}
+		rb, found := bundle.Routing.Roles[baselineRole]
+		return rb, found
+	}
+}
+
+// MaxFeatureModelFallbacks is the maximum number of ordered fallback models allowed per feature slot.
+const MaxFeatureModelFallbacks = 2
+
+// FallbackTarget defines one ordered fallback model/engine/profile/effort candidate
+// for a feature slot when the primary model fails or is quota-blocked.
+type FallbackTarget struct {
 	Engine          string `json:"engine,omitempty"`
 	Model           string `json:"model,omitempty"`
 	BehaviorProfile string `json:"behavior_profile,omitempty"`
 	Effort          string `json:"effort,omitempty"`
+}
+
+// FeatureModelOverride defines an optional per-feature model/engine/profile/effort override,
+// along with up to MaxFeatureModelFallbacks (2) ordered fallback targets and an optional
+// explicit no-fallback flag.
+type FeatureModelOverride struct {
+	Engine          string           `json:"engine,omitempty"`
+	Model           string           `json:"model,omitempty"`
+	BehaviorProfile string           `json:"behavior_profile,omitempty"`
+	Effort          string           `json:"effort,omitempty"`
+	NoFallback      bool             `json:"no_fallback,omitempty"`
+	Fallbacks       []FallbackTarget `json:"fallbacks,omitempty"`
 }
 
 // Bounds for optional live concurrency overrides in UserSettings (0 means inherit from config.toml).
@@ -1165,71 +1305,96 @@ const (
 
 	DefaultSessionAutoArchiveHours = 0
 	MaxUserSessionAutoArchiveHours = 8760
+
+	DefaultArchivedSessionRetentionHours = 0
+	MaxUserArchivedSessionRetentionHours = 8760
+
+	DefaultSwarmRetentionHours = 168
+	MaxUserSwarmRetentionHours = 2160
+
+	DefaultBlobGCGraceHours = 336
+	MaxUserBlobGCGraceHours = 2160
+
+	DefaultCheckpointRetentionHours = 168
+	MaxUserCheckpointRetentionHours = 2160
+
+	DefaultCacheRetentionHours = 168
+	MaxUserCacheRetentionHours = 2160
 )
 
 // UserSettings stores persisted user interface and agent preference settings.
 type UserSettings struct {
-	Theme                     string                          `json:"theme"`
-	UILanguage                string                          `json:"ui_language"`
-	AgentLanguage             string                          `json:"agent_language"`
-	DefaultMode               string                          `json:"default_mode"`
-	DefaultUnattended         bool                            `json:"default_unattended"`
-	SendKey                   string                          `json:"send_key"`
-	ThinkingDisplay           string                          `json:"thinking_display"`
-	FontScale                 string                          `json:"font_scale"`
-	CodeWrap                  bool                            `json:"code_wrap"`
-	HideFlowSessions          bool                            `json:"hide_flow_sessions"`
-	NotifyBrowser             bool                            `json:"notify_browser"`
-	NotifySound               bool                            `json:"notify_sound"`
-	NotifyLevel               string                          `json:"notify_level"`
-	NotifyDetail              string                          `json:"notify_detail"`
-	MaxWarmWorkers            int                             `json:"max_warm_workers"`
-	LightConcurrency          int                             `json:"light_concurrency"`
-	HeavyConcurrency          int                             `json:"heavy_concurrency"`
-	FlowSessionRetentionHours int                             `json:"flow_session_retention_hours"`
-	FlowNodeRetentionHours    int                             `json:"flow_node_retention_hours"`
-	FlowNodeAutoDismissHours  int                             `json:"flow_node_auto_dismiss_hours"`
-	SessionAutoArchiveHours   int                             `json:"session_auto_archive_hours"`
-	AutoAdjudicate            bool                            `json:"auto_adjudicate"`
-	FullAutoConsolidate       bool                            `json:"full_auto_consolidate"`
-	AutoMacroSynthesis        bool                            `json:"auto_macro_synthesis"`
-	PruneIdleEpochs           int                             `json:"prune_idle_epochs"`
-	ReviewSwarmEnabled        bool                            `json:"review_swarm_enabled"`
-	FeatureModels             map[string]FeatureModelOverride `json:"feature_models"`
-	PluginEnabled             map[string]bool                 `json:"plugin_enabled"`
+	Theme                         string                          `json:"theme"`
+	UILanguage                    string                          `json:"ui_language"`
+	AgentLanguage                 string                          `json:"agent_language"`
+	DefaultMode                   string                          `json:"default_mode"`
+	DefaultUnattended             bool                            `json:"default_unattended"`
+	SendKey                       string                          `json:"send_key"`
+	ThinkingDisplay               string                          `json:"thinking_display"`
+	FontScale                     string                          `json:"font_scale"`
+	CodeWrap                      bool                            `json:"code_wrap"`
+	HideFlowSessions              bool                            `json:"hide_flow_sessions"`
+	NotifyBrowser                 bool                            `json:"notify_browser"`
+	NotifySound                   bool                            `json:"notify_sound"`
+	NotifyLevel                   string                          `json:"notify_level"`
+	NotifyDetail                  string                          `json:"notify_detail"`
+	MaxWarmWorkers                int                             `json:"max_warm_workers"`
+	LightConcurrency              int                             `json:"light_concurrency"`
+	HeavyConcurrency              int                             `json:"heavy_concurrency"`
+	FlowSessionRetentionHours     int                             `json:"flow_session_retention_hours"`
+	FlowNodeRetentionHours        int                             `json:"flow_node_retention_hours"`
+	FlowNodeAutoDismissHours      int                             `json:"flow_node_auto_dismiss_hours"`
+	SessionAutoArchiveHours       int                             `json:"session_auto_archive_hours"`
+	ArchivedSessionRetentionHours int                             `json:"archived_session_retention_hours"`
+	SwarmRetentionHours           int                             `json:"swarm_retention_hours"`
+	BlobGCGraceHours              int                             `json:"blob_gc_grace_hours"`
+	CheckpointRetentionHours      int                             `json:"checkpoint_retention_hours"`
+	CacheRetentionHours           int                             `json:"cache_retention_hours"`
+	AutoAdjudicate                bool                            `json:"auto_adjudicate"`
+	FullAutoConsolidate           bool                            `json:"full_auto_consolidate"`
+	AutoMacroSynthesis            bool                            `json:"auto_macro_synthesis"`
+	PruneIdleEpochs               int                             `json:"prune_idle_epochs"`
+	ReviewSwarmEnabled            bool                            `json:"review_swarm_enabled"`
+	FeatureModels                 map[string]FeatureModelOverride `json:"feature_models"`
+	PluginEnabled                 map[string]bool                 `json:"plugin_enabled"`
 }
 
 // DefaultUserSettings returns the canonical default UserSettings.
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
-		Theme:                     "everforest-dark",
-		UILanguage:                "auto",
-		AgentLanguage:             "default",
-		DefaultMode:               "act",
-		DefaultUnattended:         false,
-		SendKey:                   "enter",
-		ThinkingDisplay:           "collapse_on_reply",
-		FontScale:                 "default",
-		CodeWrap:                  false,
-		HideFlowSessions:          true,
-		NotifyBrowser:             false,
-		NotifySound:               false,
-		NotifyLevel:               "all",
-		NotifyDetail:              "full",
-		MaxWarmWorkers:            0,
-		LightConcurrency:          0,
-		HeavyConcurrency:          0,
-		FlowSessionRetentionHours: 0,
-		FlowNodeRetentionHours:    0,
-		FlowNodeAutoDismissHours:  0,
-		SessionAutoArchiveHours:   0,
-		AutoAdjudicate:            true,
-		FullAutoConsolidate:       false,
-		AutoMacroSynthesis:        true,
-		PruneIdleEpochs:           0,
-		ReviewSwarmEnabled:        true,
-		FeatureModels:             map[string]FeatureModelOverride{},
-		PluginEnabled:             map[string]bool{},
+		Theme:                         "everforest-dark",
+		UILanguage:                    "auto",
+		AgentLanguage:                 "default",
+		DefaultMode:                   "act",
+		DefaultUnattended:             false,
+		SendKey:                       "enter",
+		ThinkingDisplay:               "collapse_on_reply",
+		FontScale:                     "default",
+		CodeWrap:                      false,
+		HideFlowSessions:              true,
+		NotifyBrowser:                 false,
+		NotifySound:                   false,
+		NotifyLevel:                   "all",
+		NotifyDetail:                  "full",
+		MaxWarmWorkers:                0,
+		LightConcurrency:              0,
+		HeavyConcurrency:              0,
+		FlowSessionRetentionHours:     0,
+		FlowNodeRetentionHours:        0,
+		FlowNodeAutoDismissHours:      0,
+		SessionAutoArchiveHours:       0,
+		ArchivedSessionRetentionHours: 0,
+		SwarmRetentionHours:           0,
+		BlobGCGraceHours:              0,
+		CheckpointRetentionHours:      0,
+		CacheRetentionHours:           0,
+		AutoAdjudicate:                true,
+		FullAutoConsolidate:           false,
+		AutoMacroSynthesis:            true,
+		PruneIdleEpochs:               0,
+		ReviewSwarmEnabled:            true,
+		FeatureModels:                 map[string]FeatureModelOverride{},
+		PluginEnabled:                 map[string]bool{},
 	}
 }
 
@@ -1371,6 +1536,36 @@ func IsValidSessionAutoArchiveHours(n int) bool {
 	return 0 <= n && n <= MaxUserSessionAutoArchiveHours
 }
 
+// IsValidArchivedSessionRetentionHours reports whether n is a valid archived session auto-delete override
+// in hours (0 means disabled).
+func IsValidArchivedSessionRetentionHours(n int) bool {
+	return 0 <= n && n <= MaxUserArchivedSessionRetentionHours
+}
+
+// IsValidSwarmRetentionHours reports whether n is a valid swarm retention override in hours
+// (0 means inherit config.toml [swarm].retention_hours).
+func IsValidSwarmRetentionHours(n int) bool {
+	return 0 <= n && n <= MaxUserSwarmRetentionHours
+}
+
+// IsValidBlobGCGraceHours reports whether n is a valid CAS blob GC grace window override in hours
+// (0 means use DefaultBlobGCGraceHours).
+func IsValidBlobGCGraceHours(n int) bool {
+	return 0 <= n && n <= MaxUserBlobGCGraceHours
+}
+
+// IsValidCheckpointRetentionHours reports whether n is a valid checkpoint ref retention override in hours
+// (0 means inherit config.toml [ship].checkpoint_retention_days).
+func IsValidCheckpointRetentionHours(n int) bool {
+	return 0 <= n && n <= MaxUserCheckpointRetentionHours
+}
+
+// IsValidCacheRetentionHours reports whether n is a valid cache/orphan cleanup retention override in hours
+// (0 means use DefaultCacheRetentionHours).
+func IsValidCacheRetentionHours(n int) bool {
+	return 0 <= n && n <= MaxUserCacheRetentionHours
+}
+
 // IsValidPruneIdleEpochs reports whether n is a valid prune idle epochs override
 // (0 means inherit DaemonConfig.Learning.PruneIdleEpochs; otherwise 10..1000).
 func IsValidPruneIdleEpochs(n int) bool {
@@ -1410,12 +1605,92 @@ func EffectiveSessionAutoArchiveSec(s UserSettings) int64 {
 	return 0
 }
 
+// EffectiveArchivedSessionRetentionSec returns the effective archived session auto-delete TTL in seconds
+// (0 means disabled).
+func EffectiveArchivedSessionRetentionSec(s UserSettings) int64 {
+	if s.ArchivedSessionRetentionHours > 0 {
+		return int64(s.ArchivedSessionRetentionHours) * 3600
+	}
+	return 0
+}
+
+// DefaultSwarmRetentionHoursFor returns the baseline swarm retention in hours from cfg (or DefaultSwarmRetentionHours).
+func DefaultSwarmRetentionHoursFor(cfg SwarmConfig) int {
+	if cfg.RetentionHours > 0 {
+		return cfg.RetentionHours
+	}
+	return DefaultSwarmRetentionHours
+}
+
+// EffectiveSwarmRetentionSec returns the effective terminal swarm run retention TTL in seconds.
+func EffectiveSwarmRetentionSec(s UserSettings, cfg SwarmConfig) int64 {
+	if s.SwarmRetentionHours > 0 {
+		return int64(s.SwarmRetentionHours) * 3600
+	}
+	return int64(DefaultSwarmRetentionHoursFor(cfg)) * 3600
+}
+
+// EffectiveBlobGCGraceSec returns the effective unreferenced CAS blob GC grace period in seconds.
+func EffectiveBlobGCGraceSec(s UserSettings) int64 {
+	if s.BlobGCGraceHours > 0 {
+		return int64(s.BlobGCGraceHours) * 3600
+	}
+	return int64(DefaultBlobGCGraceHours) * 3600
+}
+
+// DefaultCheckpointRetentionHoursFor returns the baseline checkpoint ref retention in hours from cfg
+// (or DefaultCheckpointRetentionHours).
+func DefaultCheckpointRetentionHoursFor(cfg ShipConfig) int {
+	if cfg.CheckpointRetentionDays > 0 {
+		return cfg.CheckpointRetentionDays * 24
+	}
+	return DefaultCheckpointRetentionHours
+}
+
+// EffectiveCheckpointRetentionSec returns the effective git checkpoint ref retention TTL in seconds.
+func EffectiveCheckpointRetentionSec(s UserSettings, cfg ShipConfig) int64 {
+	if s.CheckpointRetentionHours > 0 {
+		return int64(s.CheckpointRetentionHours) * 3600
+	}
+	return int64(DefaultCheckpointRetentionHoursFor(cfg)) * 3600
+}
+
+// EffectiveCacheRetentionSec returns the effective cache and orphan temp cleanup TTL in seconds.
+func EffectiveCacheRetentionSec(s UserSettings) int64 {
+	if s.CacheRetentionHours > 0 {
+		return int64(s.CacheRetentionHours) * 3600
+	}
+	return int64(DefaultCacheRetentionHours) * 3600
+}
+
+// Equal reports whether a and b represent the exact same feature model override and fallback chain.
+func (a FeatureModelOverride) Equal(b FeatureModelOverride) bool {
+	return a.Engine == b.Engine &&
+		a.Model == b.Model &&
+		a.BehaviorProfile == b.BehaviorProfile &&
+		a.Effort == b.Effort &&
+		a.NoFallback == b.NoFallback &&
+		slices.Equal(a.Fallbacks, b.Fallbacks)
+}
+
+// CloneFeatureModelOverride returns a deep copy of ov with a freshly allocated Fallbacks slice.
+func CloneFeatureModelOverride(ov FeatureModelOverride) FeatureModelOverride {
+	cp := ov
+	if len(ov.Fallbacks) > 0 {
+		cp.Fallbacks = make([]FallbackTarget, len(ov.Fallbacks))
+		copy(cp.Fallbacks, ov.Fallbacks)
+	} else {
+		cp.Fallbacks = nil
+	}
+	return cp
+}
+
 // CloneUserSettings returns a deep copy of s with guaranteed non-nil FeatureModels and PluginEnabled maps.
 func CloneUserSettings(s UserSettings) UserSettings {
 	out := s
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for k, v := range s.FeatureModels {
-		out.FeatureModels[k] = v
+		out.FeatureModels[k] = CloneFeatureModelOverride(v)
 	}
 	out.PluginEnabled = make(map[string]bool, len(s.PluginEnabled))
 	for k, v := range s.PluginEnabled {
@@ -1479,6 +1754,21 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	if !IsValidSessionAutoArchiveHours(out.SessionAutoArchiveHours) {
 		out.SessionAutoArchiveHours = 0
 	}
+	if !IsValidArchivedSessionRetentionHours(out.ArchivedSessionRetentionHours) {
+		out.ArchivedSessionRetentionHours = 0
+	}
+	if !IsValidSwarmRetentionHours(out.SwarmRetentionHours) {
+		out.SwarmRetentionHours = 0
+	}
+	if !IsValidBlobGCGraceHours(out.BlobGCGraceHours) {
+		out.BlobGCGraceHours = 0
+	}
+	if !IsValidCheckpointRetentionHours(out.CheckpointRetentionHours) {
+		out.CheckpointRetentionHours = 0
+	}
+	if !IsValidCacheRetentionHours(out.CacheRetentionHours) {
+		out.CacheRetentionHours = 0
+	}
 	if !IsValidPruneIdleEpochs(out.PruneIdleEpochs) {
 		out.PruneIdleEpochs = 0
 	}
@@ -1488,14 +1778,41 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 			continue
 		}
 		model := strings.TrimSpace(ov.Model)
-		if model == "" {
+		effort := strings.TrimSpace(ov.Effort)
+		var fallbacks []FallbackTarget
+		if !ov.NoFallback && len(ov.Fallbacks) > 0 {
+			for _, fb := range ov.Fallbacks {
+				fbModel := strings.TrimSpace(fb.Model)
+				if fbModel == "" {
+					continue
+				}
+				fallbacks = append(fallbacks, FallbackTarget{
+					Engine:          strings.TrimSpace(fb.Engine),
+					Model:           fbModel,
+					BehaviorProfile: strings.TrimSpace(fb.BehaviorProfile),
+					Effort:          strings.TrimSpace(fb.Effort),
+				})
+				if len(fallbacks) >= MaxFeatureModelFallbacks {
+					break
+				}
+			}
+		}
+		if model == "" && !ov.NoFallback && len(fallbacks) == 0 && effort == "" {
 			continue
 		}
+		engine := ""
+		profile := ""
+		if model != "" {
+			engine = strings.TrimSpace(ov.Engine)
+			profile = strings.TrimSpace(ov.BehaviorProfile)
+		}
 		out.FeatureModels[slot] = FeatureModelOverride{
-			Engine:          strings.TrimSpace(ov.Engine),
+			Engine:          engine,
 			Model:           model,
-			BehaviorProfile: strings.TrimSpace(ov.BehaviorProfile),
-			Effort:          strings.TrimSpace(ov.Effort),
+			BehaviorProfile: profile,
+			Effort:          effort,
+			NoFallback:      ov.NoFallback,
+			Fallbacks:       fallbacks,
 		}
 	}
 	out.PluginEnabled = make(map[string]bool, len(s.PluginEnabled))
@@ -1508,40 +1825,78 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	return out
 }
 
-// ResolveFeatureBinding resolves the effective RoleBinding for a feature slot given the loaded
-// config bundle and persisted user settings. If an override is stale or invalid against the
-// current bundle, it falls back to the baseline RoleBinding and reports staleReason.
-func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (effective RoleBinding, baseline RoleBinding, overridden bool, staleReason string, ok bool) {
+// ResolvedFallbackBinding captures one resolved fallback target and its optional stale reason.
+type ResolvedFallbackBinding struct {
+	Binding     RoleBinding
+	StaleReason string
+	Valid       bool
+}
+
+// ResolvedFeatureSlot is the full resolved configuration for a feature slot including primary
+// binding, explicit NoFallback policy, and up to MaxFeatureModelFallbacks resolved fallbacks.
+type ResolvedFeatureSlot struct {
+	Slot              string
+	BaselineRole      RoleID
+	Baseline          RoleBinding
+	Effective         RoleBinding
+	Overridden        bool
+	PrimaryOverridden bool
+	StaleReason       string
+	NoFallback        bool
+	Fallbacks         []ResolvedFallbackBinding
+}
+
+// ValidFallbacks returns the ordered slice of valid resolved fallback RoleBindings.
+func (r ResolvedFeatureSlot) ValidFallbacks() []RoleBinding {
+	if r.NoFallback || len(r.Fallbacks) == 0 {
+		return nil
+	}
+	out := make([]RoleBinding, 0, len(r.Fallbacks))
+	for _, fb := range r.Fallbacks {
+		if fb.Valid {
+			out = append(out, fb.Binding)
+		}
+	}
+	return out
+}
+
+func isVisionCapableBinding(bundle *Bundle, eng, model string, cat ModelCatalogEntry, hasCat bool) bool {
+	if hasCat && cat.Vision != nil {
+		return *cat.Vision
+	}
 	if bundle == nil {
-		return RoleBinding{}, RoleBinding{}, false, "", false
+		return false
 	}
-	baseline, found := ResolveFeatureSlotBaseline(bundle, slot)
-	if !found {
-		return RoleBinding{}, RoleBinding{}, false, "", false
+	for _, rb := range bundle.Routing.Roles {
+		if rb.Engine == eng && rb.Model == model && rb.Vision {
+			return true
+		}
 	}
-	effective = baseline
+	for _, rb := range bundle.Routing.OptionalProfiles {
+		if rb.Engine == eng && rb.Model == model && rb.Vision {
+			return true
+		}
+	}
+	return false
+}
 
-	ov, has := settings.FeatureModels[slot]
-	if !has {
-		return effective, baseline, false, "", true
-	}
-	model := strings.TrimSpace(ov.Model)
+func resolveFeatureCandidateBinding(bundle *Bundle, slot, rawEngine, rawModel, rawProfile, rawEffort string) (RoleBinding, string, bool) {
+	model := strings.TrimSpace(rawModel)
 	if model == "" {
-		return effective, baseline, false, "", true
+		return RoleBinding{}, "model is empty", false
 	}
-
 	for _, pat := range bundle.Routing.DisallowModels {
 		matched, err := glob.MatchGlobstar(pat, model)
 		if err != nil {
-			return baseline, baseline, false, fmt.Sprintf("invalid disallow pattern %q: %v", pat, err), true
+			return RoleBinding{}, fmt.Sprintf("invalid disallow pattern %q: %v", pat, err), false
 		}
 		if matched {
-			return baseline, baseline, false, "model is disallowed by routing policy", true
+			return RoleBinding{}, "model is disallowed by routing policy", false
 		}
 	}
 
-	eng := strings.TrimSpace(ov.Engine)
-	prof := strings.TrimSpace(ov.BehaviorProfile)
+	eng := strings.TrimSpace(rawEngine)
+	prof := strings.TrimSpace(rawProfile)
 	var (
 		cat    ModelCatalogEntry
 		hasCat bool
@@ -1559,41 +1914,171 @@ func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (
 	}
 
 	if eng == "" {
-		return baseline, baseline, false, fmt.Sprintf("engine could not be resolved for model %q", model), true
+		return RoleBinding{}, fmt.Sprintf("engine could not be resolved for model %q", model), false
 	}
 	if _, exists := bundle.Engines.Engines[eng]; !exists {
-		return baseline, baseline, false, fmt.Sprintf("engine %q is not configured", eng), true
+		return RoleBinding{}, fmt.Sprintf("engine %q is not configured", eng), false
 	}
 	if prof == "" {
-		return baseline, baseline, false, fmt.Sprintf("behavior profile could not be resolved for model %q", model), true
+		return RoleBinding{}, fmt.Sprintf("behavior profile could not be resolved for model %q", model), false
 	}
 	profSpec, exists := bundle.Profiles[prof]
 	if !exists {
-		return baseline, baseline, false, fmt.Sprintf("behavior profile %q is not configured", prof), true
+		return RoleBinding{}, fmt.Sprintf("behavior profile %q is not configured", prof), false
 	}
 	if profSpec.EditStrategy.Mode == "read_only" && !FeatureSlotAllowsReadOnly(slot) {
-		return baseline, baseline, false, fmt.Sprintf("behavior profile %q is read_only", prof), true
+		return RoleBinding{}, fmt.Sprintf("behavior profile %q is read_only", prof), false
 	}
 
-	eff := strings.TrimSpace(ov.Effort)
+	vision := isVisionCapableBinding(bundle, eng, model, cat, hasCat)
+	if FeatureSlotRequiresVision(slot) && !vision {
+		return RoleBinding{}, fmt.Sprintf("model %q does not support vision", model), false
+	}
+
+	eff := strings.TrimSpace(rawEffort)
 	if eff != "" {
 		if !IsValidEffortLevel(eff) {
-			return baseline, baseline, false, fmt.Sprintf("effort %q is invalid (must be low|medium|high|xhigh|max)", eff), true
+			return RoleBinding{}, fmt.Sprintf("effort %q is invalid (must be low|medium|high|xhigh|max)", eff), false
 		}
 		if hasCat && !slices.Contains(cat.Efforts, eff) {
-			return baseline, baseline, false, fmt.Sprintf("effort %q is not supported by model %q", eff, model), true
+			return RoleBinding{}, fmt.Sprintf("effort %q is not supported by model %q", eff, model), false
 		}
 	} else if hasCat {
 		eff = strings.TrimSpace(cat.DefaultEffort)
 	}
 
-	vision := hasCat && cat.Vision != nil && *cat.Vision
-	effective = RoleBinding{
+	return RoleBinding{
 		Engine:          eng,
 		Model:           model,
 		DefaultEffort:   eff,
 		BehaviorProfile: prof,
 		Vision:          vision,
+	}, "", true
+}
+
+// ResolveFeatureSlot resolves the complete effective configuration for a feature slot,
+// including primary model/effort override, explicit NoFallback policy, and up to
+// MaxFeatureModelFallbacks ordered fallback targets.
+func ResolveFeatureSlot(bundle *Bundle, settings UserSettings, slot string) (ResolvedFeatureSlot, bool) {
+	if bundle == nil {
+		return ResolvedFeatureSlot{}, false
 	}
-	return effective, baseline, true, "", true
+	baselineRole, validSlot := BaselineRoleForFeatureSlot(slot)
+	if !validSlot {
+		return ResolvedFeatureSlot{}, false
+	}
+	baseline, found := ResolveFeatureSlotBaseline(bundle, slot)
+	if !found {
+		return ResolvedFeatureSlot{}, false
+	}
+
+	res := ResolvedFeatureSlot{
+		Slot:         slot,
+		BaselineRole: baselineRole,
+		Baseline:     baseline,
+		Effective:    baseline,
+	}
+
+	ov, has := settings.FeatureModels[slot]
+	if !has {
+		return res, true
+	}
+
+	model := strings.TrimSpace(ov.Model)
+	effort := strings.TrimSpace(ov.Effort)
+	if model != "" {
+		resolved, reason, ok := resolveFeatureCandidateBinding(bundle, slot, ov.Engine, model, ov.BehaviorProfile, effort)
+		if ok {
+			res.Effective = resolved
+			res.PrimaryOverridden = true
+		} else {
+			res.StaleReason = reason
+		}
+	} else if effort != "" {
+		if !IsValidEffortLevel(effort) {
+			res.StaleReason = fmt.Sprintf("effort %q is invalid (must be low|medium|high|xhigh|max)", effort)
+		} else {
+			var (
+				cat    ModelCatalogEntry
+				hasCat bool
+			)
+			if FeatureSlotAllowsReadOnly(slot) {
+				cat, hasCat = bundle.FindReviewModelCatalogEntry(baseline.Model, baseline.Engine)
+			} else {
+				cat, hasCat = bundle.FindModelCatalogEntry(baseline.Engine, baseline.Model)
+			}
+			if hasCat && !slices.Contains(cat.Efforts, effort) {
+				res.StaleReason = fmt.Sprintf("effort %q is not supported by model %q", effort, baseline.Model)
+			} else {
+				res.Effective.DefaultEffort = effort
+				res.PrimaryOverridden = true
+			}
+		}
+	}
+
+	if ov.NoFallback {
+		res.NoFallback = true
+	} else if len(ov.Fallbacks) > 0 {
+		type targetKey struct {
+			engine string
+			model  string
+			effort string
+		}
+		seen := map[targetKey]bool{
+			{engine: res.Effective.Engine, model: res.Effective.Model, effort: res.Effective.DefaultEffort}: true,
+		}
+		limit := len(ov.Fallbacks)
+		if limit > MaxFeatureModelFallbacks {
+			limit = MaxFeatureModelFallbacks
+		}
+		res.Fallbacks = make([]ResolvedFallbackBinding, 0, limit)
+		for _, fb := range ov.Fallbacks[:limit] {
+			fbModel := strings.TrimSpace(fb.Model)
+			if fbModel == "" {
+				continue
+			}
+			resolved, reason, ok := resolveFeatureCandidateBinding(bundle, slot, fb.Engine, fbModel, fb.BehaviorProfile, fb.Effort)
+			if !ok {
+				res.Fallbacks = append(res.Fallbacks, ResolvedFallbackBinding{
+					Binding: RoleBinding{
+						Engine:          strings.TrimSpace(fb.Engine),
+						Model:           fbModel,
+						DefaultEffort:   strings.TrimSpace(fb.Effort),
+						BehaviorProfile: strings.TrimSpace(fb.BehaviorProfile),
+					},
+					StaleReason: reason,
+					Valid:       false,
+				})
+				continue
+			}
+			k := targetKey{engine: resolved.Engine, model: resolved.Model, effort: resolved.DefaultEffort}
+			if seen[k] {
+				res.Fallbacks = append(res.Fallbacks, ResolvedFallbackBinding{
+					Binding:     resolved,
+					StaleReason: "duplicate fallback target",
+					Valid:       false,
+				})
+				continue
+			}
+			seen[k] = true
+			res.Fallbacks = append(res.Fallbacks, ResolvedFallbackBinding{
+				Binding: resolved,
+				Valid:   true,
+			})
+		}
+	}
+
+	res.Overridden = res.PrimaryOverridden || res.NoFallback || len(res.Fallbacks) > 0
+	return res, true
+}
+
+// ResolveFeatureBinding resolves the effective RoleBinding for a feature slot given the loaded
+// config bundle and persisted user settings. If an override is stale or invalid against the
+// current bundle, it falls back to the baseline RoleBinding and reports staleReason.
+func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (effective RoleBinding, baseline RoleBinding, overridden bool, staleReason string, ok bool) {
+	res, found := ResolveFeatureSlot(bundle, settings, slot)
+	if !found {
+		return RoleBinding{}, RoleBinding{}, false, "", false
+	}
+	return res.Effective, res.Baseline, res.PrimaryOverridden, res.StaleReason, true
 }

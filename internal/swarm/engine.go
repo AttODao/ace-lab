@@ -136,6 +136,8 @@ type resolvedMemberPlan struct {
 	profile    config.ModelBehaviorProfile
 	maxSteps   int
 	rerouted   bool
+	noFallback bool
+	fallbacks  []acp.FallbackCandidate
 }
 
 type activeMemberRef struct {
@@ -1019,32 +1021,38 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 	profileID := firstNonEmptyStr(spec.BehaviorProfile, rb.BehaviorProfile)
 	effort := firstNonEmptyStr(spec.Effort, rb.DefaultEffort)
 
+	var (
+		noFallback bool
+		fallbacks  []acp.FallbackCandidate
+	)
 	if e.settingsProvider != nil {
+		settings := e.settingsProvider()
+		bundle := e.featureBundle()
 		switch slot := featureSlotForMember(roleKind, isReview); slot {
 		case config.FeatureSlotReview:
 			// A review anchor always honors the user's review feature slot, taking
 			// precedence over preset anchor defaults and caller-supplied
 			// engine/model/effort so the configured review model always adjudicates.
-			settings := e.settingsProvider()
-			bundle := e.featureBundle()
 			if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview); ok && overridden {
 				engineID = eff.Engine
 				modelID = eff.Model
 				profileID = eff.BehaviorProfile
 				effort = resolveSlotEffort(bundle, config.FeatureSlotReview, effort, eff, settings)
 			}
-		case config.FeatureSlotSwarmLens:
-			settings := e.settingsProvider()
-			bundle := e.featureBundle()
+			if !explicit.any() {
+				noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, config.FeatureSlotReview, engineID, modelID, effort)
+			}
+		case config.FeatureSlotSwarmLens, config.FeatureSlotSwarmAnchor:
 			applied := false
 			if !explicit.any() {
-				if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotSwarmLens); ok && overridden {
+				if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, slot); ok && overridden {
 					engineID = eff.Engine
 					modelID = eff.Model
 					profileID = eff.BehaviorProfile
-					effort = resolveSlotEffort(bundle, config.FeatureSlotSwarmLens, effort, eff, settings)
+					effort = resolveSlotEffort(bundle, slot, effort, eff, settings)
 					applied = true
 				}
+				noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, slot, engineID, modelID, effort)
 			}
 			if !applied && isReview {
 				// Review lenses that resolve to the baseline reviewer binding (role
@@ -1056,6 +1064,9 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 						modelID = eff.Model
 						profileID = eff.BehaviorProfile
 						effort = resolveSlotEffort(bundle, config.FeatureSlotReview, effort, eff, settings)
+						if !explicit.any() {
+							noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, config.FeatureSlotReview, engineID, modelID, effort)
+						}
 					}
 				}
 			}
@@ -1119,6 +1130,8 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 		profileID:  resolvedProfID,
 		profile:    prof,
 		maxSteps:   maxSteps,
+		noFallback: noFallback,
+		fallbacks:  fallbacks,
 	}, nil
 }
 
@@ -1220,15 +1233,61 @@ func (e *SwarmEngine) featureBundle() *config.Bundle {
 	}
 }
 
+// resolveSlotFallbacks converts a feature slot's resolved fallback chain into ACP
+// fallback candidates for a swarm member. It reports the slot's explicit NoFallback
+// policy alongside the chain, skipping fallback targets that duplicate the member's
+// primary binding, reference unknown engines, or resolve to an invalid profile.
+func (e *SwarmEngine) resolveSlotFallbacks(bundle *config.Bundle, settings config.UserSettings, slot, engineID, modelID, effort string) (bool, []acp.FallbackCandidate) {
+	slotRes, ok := config.ResolveFeatureSlot(bundle, settings, slot)
+	if !ok {
+		return false, nil
+	}
+	if slotRes.NoFallback {
+		return true, nil
+	}
+	var fallbacks []acp.FallbackCandidate
+	for _, fb := range slotRes.ValidFallbacks() {
+		fbEng := strings.TrimSpace(fb.Engine)
+		fbMod := strings.TrimSpace(fb.Model)
+		fbEff := strings.TrimSpace(fb.DefaultEffort)
+		if fbEng == "" || fbMod == "" {
+			continue
+		}
+		if fbEng == engineID && fbMod == modelID && fbEff == effort {
+			continue
+		}
+		fbEngSpec, eok := e.engines.Engines[fbEng]
+		if !eok {
+			continue
+		}
+		fbProf, _, perr := e.resolveReadOnlyProfile(fb.BehaviorProfile, fbMod)
+		if perr != nil {
+			continue
+		}
+		fallbacks = append(fallbacks, acp.FallbackCandidate{
+			EngineID:   fbEng,
+			EngineSpec: fbEngSpec,
+			ModelID:    fbMod,
+			Effort:     fbEff,
+			Profile:    fbProf,
+		})
+		if len(fallbacks) >= config.MaxFeatureModelFallbacks {
+			break
+		}
+	}
+	return false, fallbacks
+}
+
 // featureSlotForMember maps a swarm member to the feature slot that may override it.
-// Only review anchors (on any review swarm, whatever the preset or kind) and swarm
-// lenses are user-configurable.
+// Only review anchors (on any review swarm, whatever the preset or kind), other
+// anchors, and swarm lenses are user-configurable.
 func featureSlotForMember(roleKind string, isReview bool) string {
 	switch roleKind {
 	case RoleAnchor:
 		if isReview {
 			return config.FeatureSlotReview
 		}
+		return config.FeatureSlotSwarmAnchor
 	case RoleLens:
 		return config.FeatureSlotSwarmLens
 	}
@@ -1331,11 +1390,67 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 		fbEffort      string
 		fbProfileID   string
 		fbProfile     config.ModelBehaviorProfile
+		remainingFBs  []acp.FallbackCandidate
 	}
 	cache := make(map[bucketKey]probeResult)
 	insp, hasInsp := e.quota.(quota.BucketPolicyInspector)
 
-	probe := func(eng, mod string) (probeResult, error) {
+	probeRaw := func(eng, mod string) (blocked bool, waitable bool, cause error) {
+		st, err := e.quota.CheckBeforeTurn(ctx, eng, mod)
+		blocked = errors.Is(err, quota.ErrSoftQuotaFallback) || quota.IsWaitableExhaustion(err) || !st.Allowed
+		if blocked {
+			cause = err
+			if cause == nil {
+				cause = fmt.Errorf("%w: %s", quota.ErrQuotaExhausted, firstNonEmptyStr(st.Reason, "bucket not allowed"))
+			}
+			if hasInsp {
+				if pol, found := insp.InspectBucketPolicy(eng, mod); found {
+					if pol.WaitOnExhaustion && quota.IsWaitableExhaustion(err) {
+						waitable = true
+					}
+				}
+			}
+		}
+		return blocked, waitable, cause
+	}
+
+	probe := func(p resolvedMemberPlan) (probeResult, error) {
+		eng, mod := p.engineID, p.modelID
+		if p.noFallback {
+			blocked, waitable, cause := probeRaw(eng, mod)
+			return probeResult{blocked: blocked, waitable: waitable, cause: cause}, nil
+		}
+		if len(p.fallbacks) > 0 {
+			blocked, _, cause := probeRaw(eng, mod)
+			if !blocked {
+				return probeResult{}, nil
+			}
+			for fi, fb := range p.fallbacks {
+				fbBlocked, fbWaitable, fbCause := probeRaw(fb.EngineID, fb.ModelID)
+				if !fbBlocked || fbWaitable {
+					var rem []acp.FallbackCandidate
+					if fi+1 < len(p.fallbacks) {
+						rem = append([]acp.FallbackCandidate(nil), p.fallbacks[fi+1:]...)
+					}
+					return probeResult{
+						blocked:       true,
+						cause:         cause,
+						needsFallback: true,
+						fbEngine:      fb.EngineID,
+						fbModel:       fb.ModelID,
+						fbEffort:      fb.Effort,
+						fbProfileID:   fb.Profile.ProfileID,
+						fbProfile:     fb.Profile,
+						remainingFBs:  rem,
+					}, nil
+				}
+				if fbCause != nil {
+					cause = fbCause
+				}
+			}
+			return probeResult{blocked: true, cause: cause}, nil
+		}
+
 		k := bucketKey{engine: eng, model: mod}
 		if pr, ok := cache[k]; ok {
 			return pr, nil
@@ -1395,7 +1510,7 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 	probes := make([]probeResult, len(lenses))
 	collapsed := false
 	for i, p := range lenses {
-		pr, err := probe(p.engineID, p.modelID)
+		pr, err := probe(p)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -1440,9 +1555,12 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			p.modelID = pr.fbModel
 			if pr.fbEffort != "" {
 				p.effort = pr.fbEffort
+			} else if len(p.fallbacks) > 0 {
+				p.effort = ""
 			}
 			p.profileID = pr.fbProfileID
 			p.profile = cloneProfile(pr.fbProfile)
+			p.fallbacks = pr.remainingFBs
 			p.rerouted = true
 		case pr.blocked && !pr.waitable:
 			// No fallback configured and the policy does not wait: never silently run an exhausted bucket.
@@ -1457,7 +1575,7 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 	}
 
 	if anchor != nil {
-		pr, err := probe(anchor.engineID, anchor.modelID)
+		pr, err := probe(*anchor)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -1470,9 +1588,12 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 			cp.modelID = pr.fbModel
 			if pr.fbEffort != "" {
 				cp.effort = pr.fbEffort
+			} else if len(cp.fallbacks) > 0 {
+				cp.effort = ""
 			}
 			cp.profileID = pr.fbProfileID
 			cp.profile = cloneProfile(pr.fbProfile)
+			cp.fallbacks = pr.remainingFBs
 			cp.rerouted = true
 			anchor = &cp
 		case pr.blocked && !pr.waitable:
@@ -2201,6 +2322,20 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	}
 
 	if setupErr == nil {
+		var memberFallbacks []acp.FallbackCandidate
+		if !am.plan.noFallback && len(am.plan.fallbacks) > 0 {
+			memberFallbacks = make([]acp.FallbackCandidate, 0, len(am.plan.fallbacks))
+			for _, fb := range am.plan.fallbacks {
+				fbCopy := fb
+				fbCopy.Profile = cloneProfile(fb.Profile)
+				fbCopy.Profile.EditStrategy.Mode = "read_only"
+				fbCopy.Profile.EditStrategy.MaxSingleEditLines = 0
+				fbCopy.Profile.EditStrategy.BlockShellFileMutation = true
+				fbCopy.Profile.EnginePassthrough.DisableNativeTools = true
+				fbCopy.StaticPrefix = e.staticPrefixForMember(ar, fbCopy.Profile.ProfileID, fbCopy.Profile)
+				memberFallbacks = append(memberFallbacks, fbCopy)
+			}
+		}
 		sessCfg := acp.SessionConfig{
 			SessionID:       memberSID,
 			EngineID:        am.plan.engineID,
@@ -2228,6 +2363,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 			WrapUpMargin:    wrapUpMargin,
 			MaxCostUSD:      ar.maxCostUSD,
 			PolicyContext:   polCtx,
+			Fallbacks:       memberFallbacks,
 			Visibility: &mcp.ToolVisibilityContext{
 				Profile:               prof,
 				IsSwarmWorker:         true,
@@ -3032,17 +3168,26 @@ func (e *SwarmEngine) ActiveRunCount() int {
 
 // SweepExpiredRuns deletes terminal swarm runs older than configured RetentionHours.
 func (e *SwarmEngine) SweepExpiredRuns(ctx context.Context) (int64, error) {
+	return e.SweepExpiredRunsWithTTL(ctx, 0)
+}
+
+// SweepExpiredRunsWithTTL deletes terminal swarm runs older than retentionSec
+// (falling back to configured swarmCfg.RetentionHours / DefaultRetentionHours when retentionSec <= 0).
+func (e *SwarmEngine) SweepExpiredRunsWithTTL(ctx context.Context, retentionSec int64) (int64, error) {
 	if e == nil || e.store == nil {
 		return 0, errors.New("swarm: engine store not configured")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	retHours := e.swarmCfg.RetentionHours
-	if retHours <= 0 {
-		retHours = DefaultRetentionHours
+	if retentionSec <= 0 {
+		retHours := e.swarmCfg.RetentionHours
+		if retHours <= 0 {
+			retHours = DefaultRetentionHours
+		}
+		retentionSec = int64(retHours) * 3600
 	}
-	cutoffUnix := e.clock.Now().Unix() - int64(retHours)*3600
+	cutoffUnix := e.clock.Now().Unix() - retentionSec
 	return e.store.PruneExpiredRuns(ctx, cutoffUnix)
 }
 

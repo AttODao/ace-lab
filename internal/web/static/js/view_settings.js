@@ -7,8 +7,17 @@
   } = AceLab;
 
   const VALID_SETTINGS_SECTIONS = new Set(['models', 'providers', 'plugins', 'behavior', 'appearance', 'runtime']);
-  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect', 'review', 'swarm_lens']);
-  const READONLY_ALLOWED_SLOTS = new Set(['review', 'swarm_lens']);
+  const VALID_FEATURE_SLOTS = new Set([
+    'chat', 'flow_agent', 'architect',
+    'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
+    'handoff', 'adjudicator', 'reflect'
+  ]);
+  const READONLY_ALLOWED_SLOTS = new Set([
+    'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
+    'handoff', 'adjudicator', 'reflect'
+  ]);
+  const VISION_REQUIRED_SLOTS = new Set(['visual_inspect']);
+  const MAX_FEATURE_FALLBACKS = 2;
   const SETTINGS_ENUM_FIELDS = new Set([
     'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display',
     'notify_level', 'notify_detail'
@@ -23,10 +32,19 @@
     flow_session_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_session_retention_hours', defaultFallback: 72 },
     flow_node_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_node_retention_hours', defaultFallback: 168 },
     flow_node_auto_dismiss_hours: { min: 1, max: 720, allowZero: false, defaultKey: 'default_flow_node_auto_dismiss_hours', defaultFallback: 24 },
-    session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 }
+    session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 },
+    archived_session_retention_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_archived_session_retention_hours', defaultFallback: 0 },
+    swarm_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_swarm_retention_hours', defaultFallback: 168 },
+    blob_gc_grace_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_blob_gc_grace_hours', defaultFallback: 336 },
+    checkpoint_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_checkpoint_retention_hours', defaultFallback: 168 },
+    cache_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_cache_retention_hours', defaultFallback: 168 }
   };
 
-  const FEATURE_SLOT_ORDER = ['chat', 'flow_agent', 'architect', 'review', 'swarm_lens'];
+  const FEATURE_SLOT_ORDER = [
+    'chat', 'flow_agent', 'architect',
+    'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
+    'handoff', 'adjudicator', 'reflect'
+  ];
   const SETTINGS_SECTIONS = [
     { id: 'models', icon: 'cpu', labelKey: 'settings.section.models' },
     { id: 'providers', icon: 'shield', labelKey: 'settings.section.providers' },
@@ -49,6 +67,22 @@
   let settingsResetTimer = null;
   let settingsIMEComposing = false;
   let settingsPendingFlushTimer = null;
+  let settingsGCRunning = false;
+
+  function formatStorageBytes(rawBytes) {
+    const n = Number(rawBytes);
+    if (!Number.isFinite(n) || n < 0) return '—';
+    if (n === 0) return '0 B';
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let val = n;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    if (idx === 0) return `${Math.round(val)} B`;
+    return `${val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+  }
 
   function normalizeSettingsSection(raw) {
     const s = String(raw || '').trim().toLowerCase();
@@ -259,12 +293,17 @@
 
   function settingsAvailableModelsForSlot(slotName) {
     const slot = String(slotName || '').trim();
+    let list;
     if (READONLY_ALLOWED_SLOTS.has(slot)) {
       const reviewChoices = reviewCatalogChoices();
-      if (reviewChoices.length > 0) return reviewChoices;
-      return settingsAvailableModels();
+      list = reviewChoices.length > 0 ? reviewChoices : settingsAvailableModels();
+    } else {
+      list = settingsAvailableModels();
     }
-    return settingsAvailableModels();
+    if (VISION_REQUIRED_SLOTS.has(slot)) {
+      return list.filter((m) => Boolean(m && m.vision));
+    }
+    return list;
   }
 
   function pickModelChoice(choices, mId, eId) {
@@ -423,6 +462,7 @@
       field: readSettingsFocusAttr(active, 'data-field', 'field'),
       val: readSettingsFocusAttr(active, 'data-val', 'val'),
       slot: readSettingsFocusAttr(active, 'data-slot', 'slot'),
+      fallbackIndex: readSettingsFocusAttr(active, 'data-fallback-index', 'fallbackIndex'),
       theme: readSettingsFocusAttr(active, 'data-theme', 'theme'),
       section: readSettingsFocusAttr(active, 'data-section', 'section'),
       dir: readSettingsFocusAttr(active, 'data-dir', 'dir')
@@ -484,6 +524,9 @@
         if (spec[k]) {
           sel += `[data-${k}="${cssAttrEscape(spec[k])}"]`;
         }
+      }
+      if (spec.fallbackIndex) {
+        sel += `[data-fallback-index="${cssAttrEscape(spec.fallbackIndex)}"]`;
       }
       nextFocus = host.querySelector(sel);
     }
@@ -856,6 +899,59 @@
     return `<div class="seg-group" role="radiogroup" aria-label="${esc(ariaLabel)}">${buttons}</div>`;
   }
 
+  function normalizeFallbackEntry(fb) {
+    if (!fb || typeof fb !== 'object') return null;
+    const model = String(fb.model_id || fb.model || '').trim();
+    if (!model) return null;
+    return {
+      engine_id: String(fb.engine_id || fb.engine || '').trim(),
+      model_id: model,
+      display_name: String(fb.display_name || '').trim(),
+      behavior_profile_id: String(fb.behavior_profile_id || fb.behavior_profile || '').trim(),
+      effort: String(fb.effort || '').trim().toLowerCase(),
+      stale_reason: String(fb.stale_reason || '').trim()
+    };
+  }
+
+  function currentSlotFallbackState(slotName, slotObj) {
+    const s = state.settings || {};
+    const localOv = (s.feature_models && s.feature_models[slotName]) || null;
+    if (localOv && typeof localOv === 'object') {
+      const noFallback = Boolean(localOv.no_fallback);
+      const list = [];
+      if (!noFallback && Array.isArray(localOv.fallbacks)) {
+        for (const raw of localOv.fallbacks) {
+          const norm = normalizeFallbackEntry(raw);
+          if (norm) list.push(norm);
+          if (list.length >= MAX_FEATURE_FALLBACKS) break;
+        }
+      }
+      if (slotObj && Array.isArray(slotObj.fallbacks)) {
+        for (let i = 0; i < list.length && i < slotObj.fallbacks.length; i++) {
+          const sv = slotObj.fallbacks[i];
+          if (sv && sv.model_id === list[i].model_id) {
+            if (!list[i].display_name && sv.display_name) list[i].display_name = sv.display_name;
+            if (sv.stale_reason) list[i].stale_reason = sv.stale_reason;
+          }
+        }
+      }
+      return { no_fallback: noFallback, fallbacks: list };
+    }
+    if (slotObj && typeof slotObj === 'object') {
+      const noFallback = Boolean(slotObj.no_fallback);
+      const list = [];
+      if (!noFallback && Array.isArray(slotObj.fallbacks)) {
+        for (const raw of slotObj.fallbacks) {
+          const norm = normalizeFallbackEntry(raw);
+          if (norm) list.push(norm);
+          if (list.length >= MAX_FEATURE_FALLBACKS) break;
+        }
+      }
+      return { no_fallback: noFallback, fallbacks: list };
+    }
+    return { no_fallback: false, fallbacks: [] };
+  }
+
   function renderSettingsModelRow(slotName, slotObj) {
     const titleKey = `settings.slot.${slotName}.title`;
     const descKey = `settings.slot.${slotName}.desc`;
@@ -889,6 +985,11 @@
       };
     }
 
+    const fbState = currentSlotFallbackState(slotName, slotObj);
+    if (!overridden && (fbState.no_fallback || fbState.fallbacks.length > 0)) {
+      overridden = true;
+    }
+
     const choice = findSettingsModelChoice(eff.model_id, eff.engine_id, slotName);
     const effDisplay = eff.display_name || (choice && choice.display_name) || eff.model_id || tr('settings.slot.use_config_default', 'Config default', '設定ファイルの既定値');
     const efforts = (choice && Array.isArray(choice.efforts)) ? choice.efforts : [];
@@ -914,6 +1015,12 @@
     const readOnlyBadgeHTML = ((choice && choice.read_only) || eff.read_only)
       ? `<span class="ops-badge ops-badge-blue">${esc(tr('settings.slot.readonly_badge', 'Read-only', '読み取り専用'))}</span>`
       : '';
+    const visionBadgeHTML = VISION_REQUIRED_SLOTS.has(slotName)
+      ? `<span class="ops-badge ops-badge-aqua">${esc(tr('settings.slot.vision_badge', 'Vision', 'ビジョン'))}</span>`
+      : '';
+    const noFallbackBadgeHTML = fbState.no_fallback
+      ? `<span class="ops-badge ops-badge-neutral">${esc(tr('settings.slot.no_fallback_badge', 'No fallback', 'フォールバックなし'))}</span>`
+      : '';
 
     const effortBtnHTML = efforts.length > 0
       ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-effort" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(effEffortLabel)}</span>${ico('chevron-down', 12)}</button>`
@@ -922,19 +1029,76 @@
       ? `<button type="button" class="btn ghost sm" data-action="settings-reset-slot" data-slot="${esc(slotName)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
       : '';
 
-    return `<div class="setting-row" data-slot-row="${esc(slotName)}">
-      <div class="setting-meta">
-        <div class="setting-title"><span>${esc(tr(titleKey, slotName, slotName))}</span>${stalePillHTML}${readOnlyBadgeHTML}</div>
-        <div class="setting-desc">${esc(tr(descKey, '', ''))}</div>
-        <div class="setting-provenance">${esc(provenanceText)}</div>
+    const noFallbackLabel = tr('settings.slot.no_fallback', 'Do not fallback', 'フォールバックしない');
+    const renderFallbackTier = (fbIdx) => {
+      const fb = fbState.fallbacks[fbIdx] || null;
+      const tierLabel = fbIdx === 0
+        ? tr('settings.slot.fallback_1_label', 'Fallback 1', 'フォールバック 1')
+        : tr('settings.slot.fallback_2_label', 'Fallback 2', 'フォールバック 2');
+      if (!fb) {
+        return `<div class="settings-model-tier" data-fallback-tier="${fbIdx}">
+          <span class="settings-model-tier-label">${esc(tierLabel)}</span>
+          <div class="settings-model-tier-ctrl">
+            <button type="button" class="settings-picker-btn is-muted" data-action="settings-open-fallback" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)}">
+              <span class="settings-picker-btn-label">${esc(noFallbackLabel)}</span>
+              ${ico('chevron-down', 12)}
+            </button>
+          </div>
+        </div>`;
+      }
+      const fbChoice = findSettingsModelChoice(fb.model_id, fb.engine_id, slotName);
+      const fbDisplay = fb.display_name || (fbChoice && fbChoice.display_name) || fb.model_id;
+      const fbEfforts = (fbChoice && Array.isArray(fbChoice.efforts)) ? fbChoice.efforts : [];
+      const fbEff = fbEfforts.length > 0
+        ? (typeof AceLab.resolveEffortForModel === 'function' ? AceLab.resolveEffortForModel(fbChoice, fb.effort || '') : (fb.effort || fbEfforts[0]))
+        : '';
+      const fbEffLabel = fbEff
+        ? (typeof AceLab.formatEffortLabel === 'function' ? (AceLab.formatEffortLabel(fbEff) || fbEff) : fbEff)
+        : '';
+      const fbEffortBtnHTML = fbEfforts.length > 0
+        ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-fallback-effort" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)} · ${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(fbEffLabel)}</span>${ico('chevron-down', 12)}</button>`
+        : '';
+      const fbStaleHTML = fb.stale_reason
+        ? `<span class="settings-stale-pill" title="${esc(fb.stale_reason)}">${esc(fb.stale_reason)}</span>`
+        : '';
+      return `<div class="settings-model-tier" data-fallback-tier="${fbIdx}">
+        <span class="settings-model-tier-label">${esc(tierLabel)}</span>
+        <div class="settings-model-tier-ctrl">
+          <button type="button" class="settings-picker-btn" data-action="settings-open-fallback" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)}">
+            <span class="settings-picker-btn-label">${esc(fbDisplay)}</span>
+            ${ico('chevron-down', 12)}
+          </button>
+          ${fbEffortBtnHTML}
+          ${fbStaleHTML}
+        </div>
+      </div>`;
+    };
+
+    const fb1HTML = renderFallbackTier(0);
+    const fb2HTML = fbState.fallbacks.length >= 1 ? renderFallbackTier(1) : '';
+
+    return `<div class="setting-row is-stacked settings-model-row" data-slot-row="${esc(slotName)}">
+      <div class="settings-model-head">
+        <div class="setting-meta">
+          <div class="setting-title"><span>${esc(tr(titleKey, slotName, slotName))}</span>${stalePillHTML}${readOnlyBadgeHTML}${visionBadgeHTML}${noFallbackBadgeHTML}</div>
+          <div class="setting-desc">${esc(tr(descKey, '', ''))}</div>
+          <div class="setting-provenance">${esc(provenanceText)}</div>
+        </div>
+        ${resetBtnHTML ? `<div class="setting-ctrl">${resetBtnHTML}</div>` : ''}
       </div>
-      <div class="setting-ctrl">
-        <button type="button" class="settings-picker-btn" data-action="settings-open-model" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.model_label', 'Model', 'モデル'))}">
-          <span class="settings-picker-btn-label">${esc(effDisplay)}</span>
-          ${ico('chevron-down', 12)}
-        </button>
-        ${effortBtnHTML}
-        ${resetBtnHTML}
+      <div class="settings-model-chain">
+        <div class="settings-model-tier is-primary">
+          <span class="settings-model-tier-label">${esc(tr('settings.slot.primary_label', 'Primary', 'プライマリ'))}</span>
+          <div class="settings-model-tier-ctrl">
+            <button type="button" class="settings-picker-btn" data-action="settings-open-model" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.model_label', 'Model', 'モデル'))}">
+              <span class="settings-picker-btn-label">${esc(effDisplay)}</span>
+              ${ico('chevron-down', 12)}
+            </button>
+            ${effortBtnHTML}
+          </div>
+        </div>
+        ${fb1HTML}
+        ${fb2HTML}
       </div>
     </div>`;
   }
@@ -1124,7 +1288,10 @@
     if (payloadSlots.length > 0) {
       overriddenSlots = payloadSlots.filter((slot) => slot && slot.overridden).length;
     } else if (s && s.feature_models && typeof s.feature_models === 'object') {
-      overriddenSlots = Object.keys(s.feature_models).filter((k) => s.feature_models[k] && s.feature_models[k].model).length;
+      overriddenSlots = Object.keys(s.feature_models).filter((k) => {
+        const ov = s.feature_models[k];
+        return ov && (ov.model || ov.effort || ov.no_fallback || (Array.isArray(ov.fallbacks) && ov.fallbacks.length > 0));
+      }).length;
     }
     const rev = (payload && typeof payload.revision === 'number' && Number.isFinite(payload.revision))
       ? payload.revision
@@ -1432,7 +1599,10 @@
     const execModelRowsHTML = ['chat', 'flow_agent', 'architect'].map((slotName) =>
       renderSettingsModelRow(slotName, slotMap[slotName] || null)
     ).join('');
-    const reviewModelRowsHTML = ['review', 'swarm_lens'].map((slotName) =>
+    const reviewModelRowsHTML = ['review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector'].map((slotName) =>
+      renderSettingsModelRow(slotName, slotMap[slotName] || null)
+    ).join('');
+    const maintenanceModelRowsHTML = ['handoff', 'adjudicator', 'reflect'].map((slotName) =>
       renderSettingsModelRow(slotName, slotMap[slotName] || null)
     ).join('');
     const reviewSwarmOn = s.review_swarm_enabled !== false;
@@ -1518,7 +1688,42 @@
     const defSessionAutoArchive = (sys && typeof sys.default_session_auto_archive_hours === 'number' && sys.default_session_auto_archive_hours >= 0)
       ? Math.trunc(sys.default_session_auto_archive_hours)
       : 0;
+    const defArchivedSessionRet = (sys && typeof sys.default_archived_session_retention_hours === 'number' && sys.default_archived_session_retention_hours >= 0)
+      ? Math.trunc(sys.default_archived_session_retention_hours)
+      : 0;
+    const defSwarmRet = (sys && typeof sys.default_swarm_retention_hours === 'number' && sys.default_swarm_retention_hours > 0)
+      ? Math.trunc(sys.default_swarm_retention_hours)
+      : 168;
+    const defBlobGCGrace = (sys && typeof sys.default_blob_gc_grace_hours === 'number' && sys.default_blob_gc_grace_hours > 0)
+      ? Math.trunc(sys.default_blob_gc_grace_hours)
+      : 336;
+    const defCheckpointRet = (sys && typeof sys.default_checkpoint_retention_hours === 'number' && sys.default_checkpoint_retention_hours > 0)
+      ? Math.trunc(sys.default_checkpoint_retention_hours)
+      : 168;
+    const defCacheRet = (sys && typeof sys.default_cache_retention_hours === 'number' && sys.default_cache_retention_hours > 0)
+      ? Math.trunc(sys.default_cache_retention_hours)
+      : 168;
     const retentionRowsHTML = [
+      renderRetentionRow(
+        'session_auto_archive_hours',
+        tr('settings.retention.session_auto_archive.label', 'Auto-archive idle chat sessions', 'アイドル状態のチャットセッションの自動アーカイブ'),
+        tr('settings.retention.session_auto_archive.desc', 'Archive idle interactive chat sessions after this duration (0 disables, 1–8760h).', '操作のない対話チャットセッションをこの時間経過後に自動アーカイブします (0で無効、1〜8760時間)。'),
+        Number(s.session_auto_archive_hours || 0),
+        defSessionAutoArchive,
+        0,
+        8760,
+        true
+      ),
+      renderRetentionRow(
+        'archived_session_retention_hours',
+        tr('settings.retention.archived_session.label', 'Auto-delete archived sessions', 'アーカイブ済みセッションの自動削除'),
+        tr('settings.retention.archived_session.desc', 'Permanently delete archived sessions and their worktrees, scratch dirs, and checkpoint refs after this duration (0 disables, 1–8760h).', 'アーカイブ済みセッションとワークツリー・スクラッチ・チェックポイント参照をこの時間経過後に自動削除します (0で無効、1〜8760時間)。'),
+        Number(s.archived_session_retention_hours || 0),
+        defArchivedSessionRet,
+        0,
+        8760,
+        true
+      ),
       renderRetentionRow(
         'flow_session_retention_hours',
         tr('settings.retention.flow_session.label', 'Auto-delete flow worker sessions', 'フローワーカーセッションの自動削除'),
@@ -1550,15 +1755,54 @@
         false
       ),
       renderRetentionRow(
-        'session_auto_archive_hours',
-        tr('settings.retention.session_auto_archive.label', 'Auto-archive idle chat sessions', 'アイドル状態のチャットセッションの自動アーカイブ'),
-        tr('settings.retention.session_auto_archive.desc', 'Archive idle interactive chat sessions after this duration (0 disables, 1–8760h).', '操作のない対話チャットセッションをこの時間経過後に自動アーカイブします (0で無効、1〜8760時間)。'),
-        Number(s.session_auto_archive_hours || 0),
-        defSessionAutoArchive,
-        0,
-        8760,
-        true
-      )
+        'swarm_retention_hours',
+        tr('settings.retention.swarm.label', 'Auto-delete finished swarms', '完了済みスウォームの自動削除'),
+        tr('settings.retention.swarm.desc', 'Delete terminal swarm runs and board entries older than this duration (1–2160h).', '終了したスウォーム実行とボード履歴をこの時間経過後に自動削除します (1〜2160時間)。'),
+        Number(s.swarm_retention_hours || 0),
+        defSwarmRet,
+        1,
+        2160,
+        false
+      ),
+      renderRetentionRow(
+        'blob_gc_grace_hours',
+        tr('settings.retention.blob_gc.label', 'CAS blob garbage collection grace period', 'CAS ブロブの削除猶予期間'),
+        tr('settings.retention.blob_gc.desc', 'Delete unreferenced blobs and orphaned blob files older than this duration (1–2160h).', '未参照の CAS ブロブや孤立ブロブファイルをこの時間経過後に自動削除します (1〜2160時間)。'),
+        Number(s.blob_gc_grace_hours || 0),
+        defBlobGCGrace,
+        1,
+        2160,
+        false
+      ),
+      renderRetentionRow(
+        'checkpoint_retention_hours',
+        tr('settings.retention.checkpoint.label', 'Git checkpoint ref retention', 'Git チェックポイント参照の保持期間'),
+        tr('settings.retention.checkpoint.desc', 'Prune shadow-index git checkpoint refs older than this duration (1–2160h).', 'シャドウインデックスの Git チェックポイント参照をこの時間経過後に整理します (1〜2160時間)。'),
+        Number(s.checkpoint_retention_hours || 0),
+        defCheckpointRet,
+        1,
+        2160,
+        false
+      ),
+      renderRetentionRow(
+        'cache_retention_hours',
+        tr('settings.retention.cache.label', 'Build & runtime cache retention', 'ビルド・ランタイムキャッシュの保持期間'),
+        tr('settings.retention.cache.desc', 'Prune Go build cache, configured cache directories, and orphaned scratch/runtime dirs older than this duration (1–2160h).', 'Go ビルドキャッシュ、設定済みキャッシュディレクトリ、孤立したスクラッチ/ランタイムをこの時間経過後に削除します (1〜2160時間)。'),
+        Number(s.cache_retention_hours || 0),
+        defCacheRet,
+        1,
+        2160,
+        false
+      ),
+      `<div class="setting-row" data-retention-action="run-gc">
+        <div class="setting-meta">
+          <div class="setting-title">${esc(tr('settings.retention.run_gc.label', 'Storage cleanup', 'ストレージのクリーンアップ'))}</div>
+          <div class="setting-desc">${esc(tr('settings.retention.run_gc.desc', 'Run CAS blob GC, checkpoint GC, build/runtime cache pruning, and SQLite WAL checkpoint immediately.', 'CAS ブロブ GC、チェックポイント整理、キャッシュ削除、SQLite WAL チェックポイントを今すぐ実行します。'))}</div>
+        </div>
+        <div class="setting-ctrl">
+          <button type="button" class="btn ghost sm" id="settings-run-gc-btn" data-action="settings-run-gc"${settingsGCRunning ? ' disabled' : ''}>${esc(settingsGCRunning ? tr('settings.retention.run_gc.running', 'Cleaning…', 'クリーンアップ中…') : tr('settings.retention.run_gc.btn', 'Run cleanup now', '今すぐクリーンアップ'))}</button>
+        </div>
+      </div>`
     ].join('');
 
     const yesLabel = tr('settings.system.enabled', 'Enabled', '有効');
@@ -1590,6 +1834,12 @@
       {
         label: tr('settings.system.disallow_models', 'Disallowed model rules', '禁止モデルルール'),
         value: sys && typeof sys.disallow_models_count === 'number' ? String(sys.disallow_models_count) : '—'
+      },
+      {
+        label: tr('settings.system.disk_free', 'Available disk space', 'ディスク空き容量'),
+        value: state.settingsPayload && state.settingsPayload.storage && typeof state.settingsPayload.storage.disk_free_bytes === 'number' && state.settingsPayload.storage.disk_free_bytes > 0
+          ? formatStorageBytes(state.settingsPayload.storage.disk_free_bytes)
+          : '—'
       }
     ];
     const sysGridHTML = sysItems.map((item) => `<div class="settings-sys-item">
@@ -1631,6 +1881,8 @@
                 </div>
               </div>
             </div>
+            <div class="settings-group-kicker">${esc(tr('settings.models.group_maintenance', 'Maintenance & learning slots', 'メンテナンス・学習スロット'))}</div>
+            <div class="settings-group">${maintenanceModelRowsHTML}</div>
           </section>
 
           ${renderSettingsProvidersSection()}
@@ -1824,52 +2076,139 @@
     return { engine_id: '', model_id: '', behavior_profile_id: '', effort: '' };
   }
 
+  function buildSlotOverridePayload(slotName, updates) {
+    const slotView = findSettingsSlotView(slotName);
+    const localOv = (state.settings && state.settings.feature_models && state.settings.feature_models[slotName]) || null;
+    const fbState = currentSlotFallbackState(slotName, slotView);
+
+    let engine = (localOv && localOv.model) ? (localOv.engine || '') : '';
+    let model = (localOv && localOv.model) ? localOv.model : '';
+    let behaviorProfile = (localOv && localOv.model) ? (localOv.behavior_profile || '') : '';
+    let effort = localOv ? (localOv.effort || '') : '';
+    let noFallback = Boolean(fbState.no_fallback);
+    let fallbacks = fbState.fallbacks.map((fb) => ({
+      engine: fb.engine_id || '',
+      model: fb.model_id || '',
+      behavior_profile: fb.behavior_profile_id || '',
+      effort: fb.effort || ''
+    }));
+
+    if (updates) {
+      if (Object.prototype.hasOwnProperty.call(updates, 'engine')) engine = updates.engine || '';
+      if (Object.prototype.hasOwnProperty.call(updates, 'model')) model = updates.model || '';
+      if (Object.prototype.hasOwnProperty.call(updates, 'behavior_profile')) behaviorProfile = updates.behavior_profile || '';
+      if (Object.prototype.hasOwnProperty.call(updates, 'effort')) effort = updates.effort || '';
+      if (Object.prototype.hasOwnProperty.call(updates, 'no_fallback')) noFallback = Boolean(updates.no_fallback);
+      if (Object.prototype.hasOwnProperty.call(updates, 'fallbacks')) fallbacks = Array.isArray(updates.fallbacks) ? updates.fallbacks : [];
+    }
+
+    if (noFallback) {
+      fallbacks = [];
+    } else {
+      const effPrimary = model
+        ? { engine, model, effort }
+        : {
+          engine: (slotView && slotView.baseline && slotView.baseline.engine_id) || '',
+          model: (slotView && slotView.baseline && slotView.baseline.model_id) || '',
+          effort: effort || (slotView && slotView.baseline && slotView.baseline.effort) || ''
+        };
+      const deduped = [];
+      const seen = new Set();
+      if (effPrimary.model) {
+        seen.add(`${effPrimary.engine}\0${effPrimary.model}\0${effPrimary.effort}`);
+      }
+      for (const fb of fallbacks) {
+        if (!fb || !String(fb.model || '').trim()) continue;
+        const k = `${fb.engine || ''}\0${fb.model}\0${fb.effort || ''}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        deduped.push({
+          engine: fb.engine || '',
+          model: fb.model,
+          behavior_profile: fb.behavior_profile || '',
+          effort: fb.effort || ''
+        });
+        if (deduped.length >= MAX_FEATURE_FALLBACKS) break;
+      }
+      fallbacks = deduped;
+    }
+
+    if (!model && !effort && !noFallback && fallbacks.length === 0) {
+      return null;
+    }
+    const payload = {
+      engine: model ? engine : '',
+      model,
+      behavior_profile: model ? behaviorProfile : '',
+      effort
+    };
+    if (noFallback) payload.no_fallback = true;
+    if (fallbacks.length > 0) payload.fallbacks = fallbacks;
+    return payload;
+  }
+
+  function renderModelMenuRows(choices, opts) {
+    const {
+      action, slotName, extraAttrs, isSelectedFn, emptyKey, emptyEn, emptyJa
+    } = opts;
+    if (!choices || choices.length === 0) {
+      return `<div class="sb-empty">${esc(tr(emptyKey, emptyEn, emptyJa))}</div>`;
+    }
+    return choices.map((m) => {
+      const same = typeof isSelectedFn === 'function' && isSelectedFn(m);
+      const primaryLabel = m.display_name || m.model_id;
+      const metaParts = [];
+      if (m.display_name && m.display_name !== m.model_id) metaParts.push(m.model_id);
+      if (m.engine_id) metaParts.push(m.engine_id);
+      const capParts = [];
+      if (m.vision) capParts.push(`<span class="menu-item-meta">${esc('Vision')}</span>`);
+      if (m.steer) capParts.push(`<span class="menu-item-meta">${esc('Steer')}</span>`);
+      if (m.read_only) capParts.push(`<span class="ops-badge ops-badge-blue">${esc(tr('settings.slot.readonly_badge', 'Read-only', '読み取り専用'))}</span>`);
+      const subChunks = [];
+      if (metaParts.length) subChunks.push(`<span>${esc(metaParts.join(' · '))}</span>`);
+      if (capParts.length) subChunks.push(capParts.join(' · '));
+      const subHTML = subChunks.length ? `<span class="menu-item-sub">${subChunks.join(' · ')}</span>` : '';
+      return `<button type="button" class="menu-item" data-action="${esc(action)}" data-slot="${esc(slotName)}"${extraAttrs || ''} data-model-id="${esc(m.model_id)}" data-engine-id="${esc(m.engine_id || '')}" data-profile-id="${esc(m.behavior_profile_id || '')}" data-default-effort="${esc(m.default_effort || '')}">
+        <span class="menu-item-col">
+          <span><strong>${esc(primaryLabel)}</strong></span>
+          ${subHTML}
+        </span>
+        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      </button>`;
+    }).join('');
+  }
+
   function openSettingsModelPopover(slotName, anchorEl) {
     if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
     const slotView = findSettingsSlotView(slotName);
-    const isOverridden = Boolean(
-      (slotView && slotView.overridden) ||
-      (state.settings && state.settings.feature_models && state.settings.feature_models[slotName] && state.settings.feature_models[slotName].model)
+    const localOv = (state.settings && state.settings.feature_models && state.settings.feature_models[slotName]) || null;
+    const isPrimaryOverridden = Boolean(
+      (slotView && typeof slotView.primary_overridden === 'boolean' ? slotView.primary_overridden : (slotView && slotView.overridden && !slotView.no_fallback && !(Array.isArray(slotView.fallbacks) && slotView.fallbacks.length > 0))) ||
+      (localOv && localOv.model)
     );
     const cur = currentSlotBinding(slotName);
     const base = (slotView && slotView.baseline) || {};
     const baseLabel = base.display_name || base.model_id || '';
     const choices = settingsAvailableModelsForSlot(slotName);
 
-    const defaultRow = `<button type="button" class="menu-item" data-action="settings-reset-slot" data-slot="${esc(slotName)}">
+    const defaultRow = `<button type="button" class="menu-item" data-action="settings-select-primary-default" data-slot="${esc(slotName)}">
       <span class="menu-item-col">
-        <span><strong>${esc(tr('settings.slot.use_config_default', 'Config default'))}</strong></span>
+        <span><strong>${esc(tr('settings.slot.use_config_default', 'Config default', '設定ファイルの既定値'))}</strong></span>
         ${baseLabel ? `<span class="menu-item-sub">${esc(baseLabel)}</span>` : ''}
       </span>
-      ${!isOverridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      ${!isPrimaryOverridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
     </button>`;
 
-    const modelRows = choices.length
-      ? choices.map((m) => {
-        const same = isOverridden && m.model_id === cur.model_id && (!cur.engine_id || !m.engine_id || m.engine_id === cur.engine_id);
-        const primaryLabel = m.display_name || m.model_id;
-        const metaParts = [];
-        if (m.display_name && m.display_name !== m.model_id) metaParts.push(m.model_id);
-        if (m.engine_id) metaParts.push(m.engine_id);
-        const capParts = [];
-        if (m.vision) capParts.push(`<span class="menu-item-meta">${esc('Vision')}</span>`);
-        if (m.steer) capParts.push(`<span class="menu-item-meta">${esc('Steer')}</span>`);
-        if (m.read_only) capParts.push(`<span class="ops-badge ops-badge-blue">${esc(tr('settings.slot.readonly_badge', 'Read-only', '読み取り専用'))}</span>`);
-        const subChunks = [];
-        if (metaParts.length) subChunks.push(`<span>${esc(metaParts.join(' · '))}</span>`);
-        if (capParts.length) subChunks.push(capParts.join(' · '));
-        const subHTML = subChunks.length ? `<span class="menu-item-sub">${subChunks.join(' · ')}</span>` : '';
-        return `<button type="button" class="menu-item" data-action="settings-select-model" data-slot="${esc(slotName)}" data-model-id="${esc(m.model_id)}" data-engine-id="${esc(m.engine_id || '')}" data-profile-id="${esc(m.behavior_profile_id || '')}" data-default-effort="${esc(m.default_effort || '')}">
-          <span class="menu-item-col">
-            <span><strong>${esc(primaryLabel)}</strong></span>
-            ${subHTML}
-          </span>
-          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-        </button>`;
-      }).join('')
-      : `<div class="sb-empty">${esc(tr('settings.slot.no_models', 'No models available in catalog.'))}</div>`;
+    const modelRows = renderModelMenuRows(choices, {
+      action: 'settings-select-model',
+      slotName,
+      isSelectedFn: (m) => isPrimaryOverridden && m.model_id === cur.model_id && (!cur.engine_id || !m.engine_id || m.engine_id === cur.engine_id),
+      emptyKey: VISION_REQUIRED_SLOTS.has(slotName) ? 'settings.slot.no_vision_models' : 'settings.slot.no_models',
+      emptyEn: VISION_REQUIRED_SLOTS.has(slotName) ? 'No vision-capable models available in catalog.' : 'No models available in catalog.',
+      emptyJa: VISION_REQUIRED_SLOTS.has(slotName) ? 'ビジョン対応モデルがカタログにありません。' : '利用可能なモデルがカタログにありません。'
+    });
 
-    const html = `<div class="menu-section-label">${esc(tr('settings.slot.model_label', 'Model'))}</div>${defaultRow}<div class="menu-sep"></div>${modelRows}`;
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.model_label', 'Model', 'モデル'))}</div>${defaultRow}<div class="menu-sep"></div>${modelRows}`;
     AceLab.openPopover(`settings-model-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 320 });
   }
 
@@ -1891,8 +2230,81 @@
         ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
       </button>`;
     }).join('');
-    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort'))}</div>${rows}`;
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}</div>${rows}`;
     AceLab.openPopover(`settings-effort-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 204 });
+  }
+
+  function openSettingsFallbackPopover(slotName, fbIdx, anchorEl) {
+    if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
+    const idx = Number(fbIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_FEATURE_FALLBACKS) return;
+    const slotView = findSettingsSlotView(slotName);
+    const curPrimary = currentSlotBinding(slotName);
+    const fbState = currentSlotFallbackState(slotName, slotView);
+    const curFB = fbState.fallbacks[idx] || null;
+    const otherFB = fbState.fallbacks[idx === 0 ? 1 : 0] || null;
+    const isNoFallbackSelected = !curFB;
+
+    const noFBRow = `<button type="button" class="menu-item" data-action="settings-select-no-fallback" data-slot="${esc(slotName)}" data-fallback-index="${idx}">
+      <span class="menu-item-col">
+        <span><strong>${esc(tr('settings.slot.no_fallback', 'Do not fallback', 'フォールバックしない'))}</strong></span>
+        ${idx === 0 ? `<span class="menu-item-sub">${esc(tr('settings.slot.no_fallback_desc', 'Stay on primary model without falling back to another model.', '別モデルへフォールバックせずプライマリのみを使用します。'))}</span>` : ''}
+      </span>
+      ${isNoFallbackSelected ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+    </button>`;
+
+    const allChoices = settingsAvailableModelsForSlot(slotName);
+    const eligible = allChoices.filter((m) => {
+      if (curFB && m.model_id === curFB.model_id && (!curFB.engine_id || !m.engine_id || m.engine_id === curFB.engine_id)) {
+        return true;
+      }
+      const sameAsPrimary = curPrimary && m.model_id === curPrimary.model_id && (!curPrimary.engine_id || !m.engine_id || m.engine_id === curPrimary.engine_id);
+      if (sameAsPrimary) return false;
+      const sameAsOther = otherFB && m.model_id === otherFB.model_id && (!otherFB.engine_id || !m.engine_id || m.engine_id === otherFB.engine_id);
+      if (sameAsOther) return false;
+      return true;
+    });
+
+    const modelRows = renderModelMenuRows(eligible, {
+      action: 'settings-select-fallback',
+      slotName,
+      extraAttrs: ` data-fallback-index="${idx}"`,
+      isSelectedFn: (m) => Boolean(curFB && m.model_id === curFB.model_id && (!curFB.engine_id || !m.engine_id || m.engine_id === curFB.engine_id)),
+      emptyKey: VISION_REQUIRED_SLOTS.has(slotName) ? 'settings.slot.no_vision_models' : 'settings.slot.no_models',
+      emptyEn: VISION_REQUIRED_SLOTS.has(slotName) ? 'No vision-capable models available in catalog.' : 'No models available in catalog.',
+      emptyJa: VISION_REQUIRED_SLOTS.has(slotName) ? 'ビジョン対応モデルがカタログにありません。' : '利用可能なモデルがカタログにありません。'
+    });
+
+    const title = idx === 0
+      ? tr('settings.slot.fallback_1_label', 'Fallback 1', 'フォールバック 1')
+      : tr('settings.slot.fallback_2_label', 'Fallback 2', 'フォールバック 2');
+    const html = `<div class="menu-section-label">${esc(title)}</div>${noFBRow}<div class="menu-sep"></div>${modelRows}`;
+    AceLab.openPopover(`settings-fallback-${slotName}-${idx}`, html, { anchorEl, placement: 'bottom-end', width: 320 });
+  }
+
+  function openSettingsFallbackEffortPopover(slotName, fbIdx, anchorEl) {
+    if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
+    const idx = Number(fbIdx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= MAX_FEATURE_FALLBACKS) return;
+    const slotView = findSettingsSlotView(slotName);
+    const fbState = currentSlotFallbackState(slotName, slotView);
+    const curFB = fbState.fallbacks[idx] || null;
+    if (!curFB || !curFB.model_id) return;
+    const choice = findSettingsModelChoice(curFB.model_id, curFB.engine_id, slotName);
+    if (!choice || !Array.isArray(choice.efforts) || choice.efforts.length === 0) return;
+    const curEffort = typeof AceLab.resolveEffortForModel === 'function'
+      ? AceLab.resolveEffortForModel(choice, curFB.effort || '')
+      : (curFB.effort || '');
+    const fmt = typeof AceLab.formatEffortLabel === 'function' ? AceLab.formatEffortLabel : (e) => e;
+    const rows = choice.efforts.map((eff) => {
+      const same = eff === curEffort;
+      return `<button type="button" class="menu-item" data-action="settings-select-fallback-effort" data-slot="${esc(slotName)}" data-fallback-index="${idx}" data-effort="${esc(eff)}">
+        <span class="menu-item-left"><span>${esc(fmt(eff) || eff)}</span></span>
+        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      </button>`;
+    }).join('');
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}</div>${rows}`;
+    AceLab.openPopover(`settings-fallback-effort-${slotName}-${idx}`, html, { anchorEl, placement: 'bottom-end', width: 204 });
   }
 
 
@@ -2012,6 +2424,33 @@
       if (typeof AceLab.patchSettings === 'function') {
         Promise.resolve(dispatchSettingsPatch({ [field]: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
       }
+    },
+    'settings-run-gc': (target) => {
+      if (settingsGCRunning || (target && target.disabled)) return;
+      settingsGCRunning = true;
+      renderSettingsView();
+      apiFetch('/api/v1/ops/gc', {
+        method: 'POST',
+        json: {}
+      }).then((res) => {
+        settingsGCRunning = false;
+        const blobs = Number((res && res.blobs_deleted) || 0) + Number((res && res.orphan_blobs_deleted) || 0);
+        const checkpoints = Number((res && res.checkpoints_pruned) || 0);
+        const reclaimedBytes = Number((res && res.gocache_pruned_bytes) || 0) + Number((res && res.cache_pruned_bytes) || 0) + Number((res && res.orphan_dirs_bytes) || 0) + Number((res && res.orphan_blobs_bytes) || 0);
+        showToast(tr(
+          'settings.retention.run_gc.done',
+          'Cleanup complete: {blobs} blobs, {checkpoints} checkpoints, {cache} reclaimed',
+          'クリーンアップ完了: ブロブ {blobs} 件、チェックポイント {checkpoints} 件、キャッシュ {cache} を解放',
+          { blobs, checkpoints, cache: formatStorageBytes(reclaimedBytes) }
+        ));
+        loadSettings().catch(() => {
+          renderSettingsView();
+        });
+      }).catch((err) => {
+        settingsGCRunning = false;
+        showToast((err && err.message) || String(err), true);
+        renderSettingsView();
+      });
     },
     'settings-toggle-notify-browser': () => {
       const cur = Boolean(state.settings && state.settings.notify_browser);
@@ -2196,6 +2635,28 @@
       const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
       openSettingsEffortPopover(slot, target);
     },
+    'settings-open-fallback': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const idx = Number((target && target.dataset && target.dataset.fallbackIndex) || 0);
+      openSettingsFallbackPopover(slot, idx, target);
+    },
+    'settings-open-fallback-effort': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const idx = Number((target && target.dataset && target.dataset.fallbackIndex) || 0);
+      openSettingsFallbackEffortPopover(slot, idx, target);
+    },
+    'settings-select-primary-default': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      if (!VALID_FEATURE_SLOTS.has(slot)) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const nextPayload = buildSlotOverridePayload(slot, {
+        engine: '',
+        model: '',
+        behavior_profile: '',
+        effort: ''
+      });
+      dispatchSettingsPatch({ feature_models: { [slot]: nextPayload } });
+    },
     'settings-select-model': (target) => {
       const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
       const modelId = String((target && target.dataset && target.dataset.modelId) || '').trim();
@@ -2214,14 +2675,15 @@
       const resolvedEffort = choice && typeof AceLab.resolveEffortForModel === 'function'
         ? AceLab.resolveEffortForModel(choice, preferredEffort)
         : '';
+      const nextPayload = buildSlotOverridePayload(slot, {
+        engine: engineId || (choice && choice.engine_id) || '',
+        model: modelId,
+        behavior_profile: profileId || (choice && choice.behavior_profile_id) || '',
+        effort: resolvedEffort || ''
+      });
       dispatchSettingsPatch({
         feature_models: {
-          [slot]: {
-            engine: engineId || (choice && choice.engine_id) || '',
-            model: modelId,
-            behavior_profile: profileId || (choice && choice.behavior_profile_id) || '',
-            effort: resolvedEffort || ''
-          }
+          [slot]: nextPayload
         }
       });
     },
@@ -2232,14 +2694,117 @@
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
       const cur = currentSlotBinding(slot);
       if (!cur.model_id) return;
+      const nextPayload = buildSlotOverridePayload(slot, {
+        engine: cur.engine_id || '',
+        model: cur.model_id,
+        behavior_profile: cur.behavior_profile_id || '',
+        effort
+      });
       dispatchSettingsPatch({
         feature_models: {
-          [slot]: {
-            engine: cur.engine_id || '',
-            model: cur.model_id,
-            behavior_profile: cur.behavior_profile_id || '',
-            effort
-          }
+          [slot]: nextPayload
+        }
+      });
+    },
+    'settings-select-fallback': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const idx = Number((target && target.dataset && target.dataset.fallbackIndex) || 0);
+      const modelId = String((target && target.dataset && target.dataset.modelId) || '').trim();
+      const engineId = String((target && target.dataset && target.dataset.engineId) || '').trim();
+      const profileId = String((target && target.dataset && target.dataset.profileId) || '').trim();
+      if (!VALID_FEATURE_SLOTS.has(slot) || !modelId || !Number.isInteger(idx) || idx < 0 || idx >= MAX_FEATURE_FALLBACKS) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const slotView = findSettingsSlotView(slot);
+      const fbState = currentSlotFallbackState(slot, slotView);
+      const choice = findSettingsModelChoice(modelId, engineId, slot);
+      const prev = fbState.fallbacks[idx] || null;
+      const sameModel = Boolean(prev && prev.model_id === modelId && (!engineId || prev.engine_id === engineId));
+      const preferredEffort = sameModel
+        ? (prev.effort || '')
+        : ((target.dataset && target.dataset.defaultEffort) || (choice && choice.default_effort) || '');
+      const resolvedEffort = choice && typeof AceLab.resolveEffortForModel === 'function'
+        ? AceLab.resolveEffortForModel(choice, preferredEffort)
+        : '';
+      const nextList = fbState.fallbacks.map((fb) => ({
+        engine: fb.engine_id || '',
+        model: fb.model_id || '',
+        behavior_profile: fb.behavior_profile_id || '',
+        effort: fb.effort || ''
+      }));
+      const nextEntry = {
+        engine: engineId || (choice && choice.engine_id) || '',
+        model: modelId,
+        behavior_profile: profileId || (choice && choice.behavior_profile_id) || '',
+        effort: resolvedEffort || ''
+      };
+      if (idx < nextList.length) {
+        nextList[idx] = nextEntry;
+      } else {
+        nextList.push(nextEntry);
+      }
+      const nextPayload = buildSlotOverridePayload(slot, {
+        no_fallback: false,
+        fallbacks: nextList
+      });
+      dispatchSettingsPatch({
+        feature_models: {
+          [slot]: nextPayload
+        }
+      });
+    },
+    'settings-select-fallback-effort': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const idx = Number((target && target.dataset && target.dataset.fallbackIndex) || 0);
+      const effort = String((target && target.dataset && target.dataset.effort) || '').trim().toLowerCase();
+      if (!VALID_FEATURE_SLOTS.has(slot) || !effort || !Number.isInteger(idx) || idx < 0 || idx >= MAX_FEATURE_FALLBACKS) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const slotView = findSettingsSlotView(slot);
+      const fbState = currentSlotFallbackState(slot, slotView);
+      if (idx >= fbState.fallbacks.length) return;
+      const nextList = fbState.fallbacks.map((fb, i) => ({
+        engine: fb.engine_id || '',
+        model: fb.model_id || '',
+        behavior_profile: fb.behavior_profile_id || '',
+        effort: i === idx ? effort : (fb.effort || '')
+      }));
+      const nextPayload = buildSlotOverridePayload(slot, {
+        no_fallback: false,
+        fallbacks: nextList
+      });
+      dispatchSettingsPatch({
+        feature_models: {
+          [slot]: nextPayload
+        }
+      });
+    },
+    'settings-select-no-fallback': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const idx = Number((target && target.dataset && target.dataset.fallbackIndex) || 0);
+      if (!VALID_FEATURE_SLOTS.has(slot) || !Number.isInteger(idx) || idx < 0 || idx >= MAX_FEATURE_FALLBACKS) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const slotView = findSettingsSlotView(slot);
+      const fbState = currentSlotFallbackState(slot, slotView);
+      let nextPayload;
+      if (idx === 0) {
+        nextPayload = buildSlotOverridePayload(slot, {
+          no_fallback: true,
+          fallbacks: []
+        });
+      } else {
+        const kept = fbState.fallbacks.slice(0, 1).map((fb) => ({
+          engine: fb.engine_id || '',
+          model: fb.model_id || '',
+          behavior_profile: fb.behavior_profile_id || '',
+          effort: fb.effort || ''
+        }));
+        nextPayload = buildSlotOverridePayload(slot, {
+          no_fallback: false,
+          fallbacks: kept
+        });
+      }
+      dispatchSettingsPatch({
+        feature_models: {
+          [slot]: nextPayload
         }
       });
     },
@@ -2581,6 +3146,8 @@
     disarmSettingsReset,
     openSettingsModelPopover,
     openSettingsEffortPopover,
+    openSettingsFallbackPopover,
+    openSettingsFallbackEffortPopover,
     hasActiveSettingsEditor,
     flushPendingSettingsRender
   });

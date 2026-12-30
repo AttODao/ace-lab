@@ -5851,7 +5851,12 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.FlowSessionRetentionHours != want.FlowSessionRetentionHours ||
 		got.FlowNodeRetentionHours != want.FlowNodeRetentionHours ||
 		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
-		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours {
+		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
+		got.ArchivedSessionRetentionHours != want.ArchivedSessionRetentionHours ||
+		got.SwarmRetentionHours != want.SwarmRetentionHours ||
+		got.BlobGCGraceHours != want.BlobGCGraceHours ||
+		got.CheckpointRetentionHours != want.CheckpointRetentionHours ||
+		got.CacheRetentionHours != want.CacheRetentionHours {
 		t.Fatalf("UserSettings scalar mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 	if len(got.FeatureModels) != len(want.FeatureModels) {
@@ -5859,7 +5864,7 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 	}
 	for k, wantOv := range want.FeatureModels {
 		gotOv, ok := got.FeatureModels[k]
-		if !ok || gotOv != wantOv {
+		if !ok || !gotOv.Equal(wantOv) {
 			t.Fatalf("FeatureModels[%q] mismatch: got=%+v (ok=%v) want=%+v", k, gotOv, ok, wantOv)
 		}
 	}
@@ -5914,26 +5919,36 @@ func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
 		t.Fatalf("system_info missing or not an object: %T", rawMap["system_info"])
 	}
 	allowedKeys := map[string]bool{
-		"engines_count":                          true,
-		"projects_count":                         true,
-		"quota_mode":                             true,
-		"auth_enabled":                           true,
-		"archive_attached":                       true,
-		"disallow_models_count":                  true,
-		"default_max_warm_workers":               true,
-		"default_light_concurrency":              true,
-		"default_heavy_concurrency":              true,
-		"effective_max_warm_workers":             true,
-		"effective_light_concurrency":            true,
-		"effective_heavy_concurrency":            true,
-		"default_flow_session_retention_hours":   true,
-		"default_flow_node_retention_hours":      true,
-		"default_flow_node_auto_dismiss_hours":   true,
-		"default_session_auto_archive_hours":     true,
-		"effective_flow_session_retention_hours": true,
-		"effective_flow_node_retention_hours":    true,
-		"effective_flow_node_auto_dismiss_hours": true,
-		"effective_session_auto_archive_hours":   true,
+		"engines_count":                              true,
+		"projects_count":                             true,
+		"quota_mode":                                 true,
+		"auth_enabled":                               true,
+		"archive_attached":                           true,
+		"disallow_models_count":                      true,
+		"default_max_warm_workers":                   true,
+		"default_light_concurrency":                  true,
+		"default_heavy_concurrency":                  true,
+		"effective_max_warm_workers":                 true,
+		"effective_light_concurrency":                true,
+		"effective_heavy_concurrency":                true,
+		"default_flow_session_retention_hours":       true,
+		"default_flow_node_retention_hours":          true,
+		"default_flow_node_auto_dismiss_hours":       true,
+		"default_session_auto_archive_hours":         true,
+		"default_archived_session_retention_hours":   true,
+		"default_swarm_retention_hours":              true,
+		"default_blob_gc_grace_hours":                true,
+		"default_checkpoint_retention_hours":         true,
+		"default_cache_retention_hours":              true,
+		"effective_flow_session_retention_hours":     true,
+		"effective_flow_node_retention_hours":        true,
+		"effective_flow_node_auto_dismiss_hours":     true,
+		"effective_session_auto_archive_hours":       true,
+		"effective_archived_session_retention_hours": true,
+		"effective_swarm_retention_hours":            true,
+		"effective_blob_gc_grace_hours":              true,
+		"effective_checkpoint_retention_hours":       true,
+		"effective_cache_retention_hours":            true,
 	}
 	if len(sysInfoMap) != len(allowedKeys) {
 		t.Fatalf("system_info key count = %d, want %d: %+v", len(sysInfoMap), len(allowedKeys), sysInfoMap)
@@ -6100,15 +6115,21 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 	assertUserSettingsEqual(t, getResp.Defaults, defaults)
 	assertSanitizedSettingsSystemInfo(t, raw, env)
 
-	if len(getResp.FeatureSlots) != 5 {
-		t.Fatalf("feature_slots len = %d, want 5: %+v", len(getResp.FeatureSlots), getResp.FeatureSlots)
+	if len(getResp.FeatureSlots) != len(config.AllFeatureSlots) {
+		t.Fatalf("feature_slots len = %d, want %d: %+v", len(getResp.FeatureSlots), len(config.AllFeatureSlots), getResp.FeatureSlots)
 	}
-	wantSlots := [5][2]string{
+	wantSlots := [][2]string{
 		{config.FeatureSlotChat, string(config.RoleImplementer)},
 		{config.FeatureSlotFlowAgent, string(config.RoleImplementer)},
 		{config.FeatureSlotArchitect, string(config.RoleArchitect)},
 		{config.FeatureSlotReview, string(config.RoleReviewer)},
 		{config.FeatureSlotSwarmLens, string(config.RoleFast)},
+		{config.FeatureSlotSwarmAnchor, string(config.RoleArchitect)},
+		{config.FeatureSlotVisualInspect, string(config.RoleReviewer)},
+		{config.FeatureSlotFlowSelector, string(config.RoleReviewer)},
+		{config.FeatureSlotHandoff, string(config.RoleArchitect)},
+		{config.FeatureSlotAdjudicator, string(config.RoleReviewer)},
+		{config.FeatureSlotReflect, string(config.RoleReviewer)},
 	}
 	for i, ws := range wantSlots {
 		sl := getResp.FeatureSlots[i]
@@ -6130,26 +6151,36 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		}
 	}
 	wantSysInfo := settingsSystemInfoView{
-		EnginesCount:                       2,
-		ProjectsCount:                      2,
-		QuotaMode:                          "unlimited",
-		AuthEnabled:                        false,
-		ArchiveAttached:                    true,
-		DisallowModelsCount:                1,
-		DefaultMaxWarmWorkers:              3,
-		DefaultLightConcurrency:            4,
-		DefaultHeavyConcurrency:            1,
-		EffectiveMaxWarmWorkers:            3,
-		EffectiveLightConcurrency:          4,
-		EffectiveHeavyConcurrency:          1,
-		DefaultFlowSessionRetentionHours:   72,
-		DefaultFlowNodeRetentionHours:      168,
-		DefaultFlowNodeAutoDismissHours:    24,
-		DefaultSessionAutoArchiveHours:     0,
-		EffectiveFlowSessionRetentionHours: 72,
-		EffectiveFlowNodeRetentionHours:    168,
-		EffectiveFlowNodeAutoDismissHours:  24,
-		EffectiveSessionAutoArchiveHours:   0,
+		EnginesCount:                           2,
+		ProjectsCount:                          2,
+		QuotaMode:                              "unlimited",
+		AuthEnabled:                            false,
+		ArchiveAttached:                        true,
+		DisallowModelsCount:                    1,
+		DefaultMaxWarmWorkers:                  3,
+		DefaultLightConcurrency:                4,
+		DefaultHeavyConcurrency:                1,
+		EffectiveMaxWarmWorkers:                3,
+		EffectiveLightConcurrency:              4,
+		EffectiveHeavyConcurrency:              1,
+		DefaultFlowSessionRetentionHours:       72,
+		DefaultFlowNodeRetentionHours:          168,
+		DefaultFlowNodeAutoDismissHours:        24,
+		DefaultSessionAutoArchiveHours:         0,
+		DefaultArchivedSessionRetentionHours:   0,
+		DefaultSwarmRetentionHours:             168,
+		DefaultBlobGCGraceHours:                336,
+		DefaultCheckpointRetentionHours:        168,
+		DefaultCacheRetentionHours:             168,
+		EffectiveFlowSessionRetentionHours:     72,
+		EffectiveFlowNodeRetentionHours:        168,
+		EffectiveFlowNodeAutoDismissHours:      24,
+		EffectiveSessionAutoArchiveHours:       0,
+		EffectiveArchivedSessionRetentionHours: 0,
+		EffectiveSwarmRetentionHours:           168,
+		EffectiveBlobGCGraceHours:              336,
+		EffectiveCheckpointRetentionHours:      168,
+		EffectiveCacheRetentionHours:           168,
 	}
 	if getResp.SystemInfo != wantSysInfo {
 		t.Fatalf("system_info = %+v, want %+v", getResp.SystemInfo, wantSysInfo)
@@ -17252,10 +17283,10 @@ func TestSettingsReviewSlotsAndReviewSwarmToggle(t *testing.T) {
 		return decode(raw)
 	}
 
-	// 1. GET /api/v1/settings: five feature slots, read_only model only in review_available_models.
+	// 1. GET /api/v1/settings: all feature slots, read_only model only in review_available_models.
 	initial := getSettings()
-	if len(initial.FeatureSlots) != 5 {
-		t.Fatalf("feature_slots len = %d, want 5: %+v", len(initial.FeatureSlots), initial.FeatureSlots)
+	if len(initial.FeatureSlots) != len(config.AllFeatureSlots) {
+		t.Fatalf("feature_slots len = %d, want %d: %+v", len(initial.FeatureSlots), len(config.AllFeatureSlots), initial.FeatureSlots)
 	}
 	if initial.Revision < 0 {
 		t.Fatalf("settings revision = %d, want >= 0", initial.Revision)
@@ -18666,4 +18697,365 @@ func TestHTTPBlockingOnlyFlowFailuresAndTurnAutoDismiss(t *testing.T) {
 			t.Fatalf("%s origin_session_attention_state = %q, want errored", errRunID, attn)
 		}
 	})
+}
+
+func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+
+	extraCacheDir := filepath.Join(t.TempDir(), "custom-cache")
+	if err := os.MkdirAll(extraCacheDir, 0o700); err != nil {
+		t.Fatalf("mkdir extraCacheDir: %v", err)
+	}
+	env.server.cfg.CachePruneDirs = []string{extraCacheDir}
+
+	// 1. GET /api/v1/settings returns default storage retention values + sanitized storage telemetry.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status=%d body=%s", st, string(raw))
+	}
+	assertSanitizedSettingsSystemInfo(t, raw, env)
+	var getResp settingsResponse
+	if err := json.Unmarshal(raw, &getResp); err != nil {
+		t.Fatalf("decode GET /api/v1/settings: %v", err)
+	}
+	if getResp.Storage.CachePruneDirsCount != 1 {
+		t.Fatalf("storage.cache_prune_dirs_count = %d, want 1", getResp.Storage.CachePruneDirsCount)
+	}
+	if getResp.SystemInfo.EffectiveBlobGCGraceHours != config.DefaultBlobGCGraceHours ||
+		getResp.SystemInfo.EffectiveCacheRetentionHours != config.DefaultCacheRetentionHours ||
+		getResp.SystemInfo.EffectiveArchivedSessionRetentionHours != 0 {
+		t.Fatalf("unexpected default storage retention system_info: %+v", getResp.SystemInfo)
+	}
+
+	// 2. Invalid out-of-range PATCH returns 422 with zero side effects.
+	for _, badBody := range []map[string]any{
+		{"archived_session_retention_hours": -1},
+		{"archived_session_retention_hours": config.MaxUserArchivedSessionRetentionHours + 1},
+		{"swarm_retention_hours": config.MaxUserSwarmRetentionHours + 1},
+		{"blob_gc_grace_hours": -1},
+		{"checkpoint_retention_hours": config.MaxUserCheckpointRetentionHours + 1},
+		{"cache_retention_hours": config.MaxUserCacheRetentionHours + 1},
+	} {
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", badBody)
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH %v status=%d, want 422; body=%s", badBody, st, string(raw))
+		}
+	}
+	if _, rev := env.server.CurrentSettings(); rev != 0 {
+		t.Fatalf("revision after rejected storage retention patches = %d, want 0", rev)
+	}
+
+	// 3. Valid PATCH persists and updates effective storage retention settings.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"archived_session_retention_hours": 720,
+		"swarm_retention_hours":            48,
+		"blob_gc_grace_hours":              24,
+		"checkpoint_retention_hours":       48,
+		"cache_retention_hours":            24,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH valid storage retention status=%d body=%s", st, string(raw))
+	}
+	var patchResp settingsResponse
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode PATCH settings: %v", err)
+	}
+	if patchResp.Settings.ArchivedSessionRetentionHours != 720 ||
+		patchResp.Settings.SwarmRetentionHours != 48 ||
+		patchResp.Settings.BlobGCGraceHours != 24 ||
+		patchResp.Settings.CheckpointRetentionHours != 48 ||
+		patchResp.Settings.CacheRetentionHours != 24 ||
+		patchResp.SystemInfo.EffectiveBlobGCGraceHours != 24 ||
+		patchResp.SystemInfo.EffectiveCacheRetentionHours != 24 {
+		t.Fatalf("PATCH storage retention mismatch: settings=%+v sys=%+v", patchResp.Settings, patchResp.SystemInfo)
+	}
+
+	// 4. POST /api/v1/ops/gc honors live 24h blob/cache retention and prunes cache, orphan blob, orphan dirs, and orphan git worktrees.
+	now := env.clock.Now()
+	aged := now.Add(-48 * time.Hour) // older than 24h override, newer than 7d/14d baseline!
+	fresh := now.Add(-2 * time.Hour)
+
+	// (a) Configured cache_prune_dirs file.
+	oldCache := filepath.Join(extraCacheDir, "sub", "stale.bin")
+	freshCache := filepath.Join(extraCacheDir, "fresh.bin")
+	if err := os.MkdirAll(filepath.Dir(oldCache), 0o700); err != nil {
+		t.Fatalf("mkdir cache sub: %v", err)
+	}
+	if err := os.WriteFile(oldCache, []byte("stale-cache-bytes"), 0o600); err != nil {
+		t.Fatalf("write oldCache: %v", err)
+	}
+	if err := os.WriteFile(freshCache, []byte("fresh"), 0o600); err != nil {
+		t.Fatalf("write freshCache: %v", err)
+	}
+	if err := os.Chtimes(oldCache, aged, aged); err != nil {
+		t.Fatalf("chtimes oldCache: %v", err)
+	}
+	if err := os.Chtimes(freshCache, fresh, fresh); err != nil {
+		t.Fatalf("chtimes freshCache: %v", err)
+	}
+
+	// (b) Orphan blob file on disk (not in attachments table).
+	orphanBlob, err := env.blobStore.PutBytes(ctx, []byte("orphan-blob-disk-only"), "text/plain")
+	if err != nil {
+		t.Fatalf("blobStore.PutBytes orphan: %v", err)
+	}
+	orphanBlobPath := filepath.Join(env.blobStore.Root(), filepath.FromSlash(orphanBlob.StorageRelPath))
+	if err := os.Chtimes(orphanBlobPath, aged, aged); err != nil {
+		t.Fatalf("chtimes orphanBlob: %v", err)
+	}
+
+	// (c) Orphan scratch dir + orphan managed git worktree vs live managed git worktree.
+	orphanScratch := filepath.Join(env.dataDir, "scratch", "dead-session")
+	if err := os.MkdirAll(orphanScratch, 0o700); err != nil {
+		t.Fatalf("mkdir orphanScratch: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanScratch, "note.txt"), []byte("dead"), 0o600); err != nil {
+		t.Fatalf("write orphanScratch: %v", err)
+	}
+	if err := os.Chtimes(filepath.Join(orphanScratch, "note.txt"), aged, aged); err != nil {
+		t.Fatalf("chtimes orphanScratch file: %v", err)
+	}
+	if err := os.Chtimes(orphanScratch, aged, aged); err != nil {
+		t.Fatalf("chtimes orphanScratch: %v", err)
+	}
+
+	repoDir := filepath.Join(t.TempDir(), "gc-repo")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit(repoDir, "init")
+	if err := os.WriteFile(filepath.Join(repoDir, "f.txt"), []byte("repo\n"), 0o600); err != nil {
+		t.Fatalf("write repo f.txt: %v", err)
+	}
+	runGit(repoDir, "add", "f.txt")
+	runGit(repoDir, "commit", "-m", "init")
+	if _, err := env.store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('proj-gc', 'GC', 'app', 'GC Proj', ?, 'aqua', ?);`, repoDir, now.Unix()); err != nil {
+		t.Fatalf("insert proj-gc: %v", err)
+	}
+	liveWT := filepath.Join(env.dataDir, "worktrees", "proj-gc", "live-wt")
+	orphanWT := filepath.Join(env.dataDir, "worktrees", "proj-gc", "orphan-wt")
+	runGit(repoDir, "worktree", "add", "-b", "ace/live-wt", liveWT, "HEAD")
+	runGit(repoDir, "worktree", "add", "-b", "ace/orphan-wt", orphanWT, "HEAD")
+	gcProjID := "proj-gc"
+	if err := env.store.InsertSession(ctx, db.SessionRecord{
+		ID: "sess-live-wt", Title: "Live WT", Source: "web", PrimaryProjectID: &gcProjID,
+		WorktreePath: liveWT, EngineID: "eng-a", ModelID: "model-a", BehaviorProfileID: "default-prof",
+		AttentionState: "idle", UpdatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatalf("insert sess-live-wt: %v", err)
+	}
+	if err := filepath.Walk(orphanWT, func(p string, _ os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		return os.Chtimes(p, aged, aged)
+	}); err != nil {
+		t.Fatalf("backdate orphanWT: %v", err)
+	}
+
+	t.Setenv("GOCACHE", "off")
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/gc", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/gc status=%d body=%s", st, string(raw))
+	}
+	var gcRep StorageGCReport
+	if err := json.Unmarshal(raw, &gcRep); err != nil {
+		t.Fatalf("decode StorageGCReport: %v", err)
+	}
+	if !gcRep.FTSRebuilt || gcRep.OrphanBlobsDeleted != 1 || gcRep.CachePrunedFiles != 1 || gcRep.OrphanDirsPruned < 2 {
+		t.Fatalf("unexpected StorageGCReport: %+v", gcRep)
+	}
+	if _, serr := os.Stat(oldCache); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected oldCache pruned, err=%v", serr)
+	}
+	if _, serr := os.Stat(freshCache); serr != nil {
+		t.Fatalf("expected freshCache preserved, err=%v", serr)
+	}
+	if _, serr := os.Stat(orphanBlobPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected orphanBlobPath pruned, err=%v", serr)
+	}
+	if _, serr := os.Stat(orphanScratch); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected orphanScratch pruned, err=%v", serr)
+	}
+	if _, serr := os.Stat(orphanWT); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected orphanWT pruned, err=%v", serr)
+	}
+	if _, serr := os.Stat(liveWT); serr != nil {
+		t.Fatalf("expected liveWT preserved, err=%v", serr)
+	}
+
+	// 5. Factory Reset resets all 5 storage retention overrides back to 0.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status=%d body=%s", st, string(raw))
+	}
+	var delResp settingsResponse
+	if err := json.Unmarshal(raw, &delResp); err != nil {
+		t.Fatalf("decode DELETE /api/v1/settings: %v", err)
+	}
+	if delResp.Settings.ArchivedSessionRetentionHours != 0 ||
+		delResp.Settings.SwarmRetentionHours != 0 ||
+		delResp.Settings.BlobGCGraceHours != 0 ||
+		delResp.Settings.CheckpointRetentionHours != 0 ||
+		delResp.Settings.CacheRetentionHours != 0 {
+		t.Fatalf("DELETE /api/v1/settings did not reset storage retention overrides: %+v", delResp.Settings)
+	}
+}
+
+func TestSettingsFeatureSlotFallbacksNoFallbackAndRuntimeWiring(t *testing.T) {
+	visionTrue := true
+	visionFalse := false
+	env := newTestEnv(t, envConfig{
+		disallowModels: []string{"denied-*"},
+		models: []config.ModelCatalogEntry{
+			{Model: "model-a", DisplayName: "Model A", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium", Vision: &visionFalse},
+			{Model: "model-b", DisplayName: "Model B", Engine: "eng-b", BehaviorProfile: "default-prof", Efforts: []string{"low", "high"}, DefaultEffort: "high", Vision: &visionTrue},
+			{Model: "model-c", DisplayName: "Model C", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"medium", "high"}, DefaultEffort: "medium", Vision: &visionTrue},
+		},
+	})
+	// Add a read_only profile + model to test read_only fallback rejection on writable slots.
+	env.server.bundle.Profiles["ro-prof"] = config.ModelBehaviorProfile{
+		ProfileID:    "ro-prof",
+		EditStrategy: config.EditStrategyConfig{Mode: "read_only"},
+	}
+	env.server.bundle.Routing.Models = append(env.server.bundle.Routing.Models, config.ModelCatalogEntry{
+		Model: "model-ro", DisplayName: "Model RO", Engine: "eng-b", BehaviorProfile: "ro-prof", Efforts: []string{"low", "medium"}, DefaultEffort: "low", Vision: &visionFalse,
+	})
+
+	// 1. PATCH valid primary + effort + 2 fallbacks on chat, fallback-only on handoff, no_fallback on flow_agent, vision on visual_inspect, and explicit effort on adjudicator.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: map[string]any{
+				"engine": "eng-a", "model": "model-a", "effort": "high",
+				"fallbacks": []map[string]any{
+					{"engine": "eng-b", "model": "model-b", "effort": "low"},
+					{"engine": "eng-a", "model": "model-c", "effort": "medium"},
+				},
+			},
+			config.FeatureSlotHandoff: map[string]any{
+				"fallbacks": []map[string]any{
+					{"engine": "eng-b", "model": "model-b", "effort": "high"},
+				},
+			},
+			config.FeatureSlotFlowAgent: map[string]any{
+				"no_fallback": true,
+			},
+			config.FeatureSlotVisualInspect: map[string]any{
+				"engine": "eng-b", "model": "model-b", "effort": "low",
+				"fallbacks": []map[string]any{
+					{"engine": "eng-a", "model": "model-c", "effort": "high"},
+				},
+			},
+			config.FeatureSlotAdjudicator: map[string]any{
+				"engine": "eng-b", "model": "model-b", "effort": "low",
+				"fallbacks": []map[string]any{
+					{"engine": "eng-b", "model": "model-ro", "effort": "medium"},
+				},
+			},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH valid feature_models status=%d body=%s", st, string(raw))
+	}
+	var resp settingsResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("decode PATCH settings: %v", err)
+	}
+	chatSlot := findFeatureSlot(t, resp.FeatureSlots, config.FeatureSlotChat)
+	if !chatSlot.Overridden || !chatSlot.PrimaryOverridden || chatSlot.NoFallback || len(chatSlot.Fallbacks) != 2 ||
+		chatSlot.Fallbacks[0].ModelID != "model-b" || chatSlot.Fallbacks[0].Effort != "low" ||
+		chatSlot.Fallbacks[1].ModelID != "model-c" || chatSlot.Fallbacks[1].Effort != "medium" {
+		t.Fatalf("chat featureSlot = %+v", chatSlot)
+	}
+	handoffSlot := findFeatureSlot(t, resp.FeatureSlots, config.FeatureSlotHandoff)
+	if !handoffSlot.Overridden || handoffSlot.PrimaryOverridden || len(handoffSlot.Fallbacks) != 1 || handoffSlot.Fallbacks[0].ModelID != "model-b" {
+		t.Fatalf("handoff featureSlot = %+v, want fallback-only override", handoffSlot)
+	}
+	flowSlot := findFeatureSlot(t, resp.FeatureSlots, config.FeatureSlotFlowAgent)
+	if !flowSlot.Overridden || flowSlot.PrimaryOverridden || !flowSlot.NoFallback || len(flowSlot.Fallbacks) != 0 {
+		t.Fatalf("flow_agent featureSlot = %+v, want NoFallback=true", flowSlot)
+	}
+
+	// 2. Runtime wiring: buildACPSessionConfig attaches chat fallbacks; buildDefaultProposalAdjudicator adopts adjudicator slot + ExplicitEffort + fallbacks.
+	cfg := env.server.buildACPSessionConfig(sessionRow{
+		ID: "s-chat-fb", RoleID: string(config.RoleImplementer), EngineID: "eng-a", ModelID: "model-a", Effort: "high", WorktreePath: env.dataDir,
+	}, env.server.bundle.Engines.Engines["eng-a"], env.server.bundle.Profiles["default-prof"], policy.SessionContext{}, "", "", true)
+	if len(cfg.Fallbacks) != 2 || cfg.Fallbacks[0].ModelID != "model-b" || cfg.Fallbacks[0].Effort != "low" || cfg.Fallbacks[1].ModelID != "model-c" {
+		t.Fatalf("buildACPSessionConfig chat Fallbacks = %+v, want [model-b@low, model-c@medium]", cfg.Fallbacks)
+	}
+	env.server.fixtureMode = false
+	adj := env.server.buildDefaultProposalAdjudicator(config.DefaultLearningConfig())
+	if adj == nil || !adj.ExplicitEffort || adj.BaseCfg.ModelID != "model-b" || adj.BaseCfg.Effort != "low" || len(adj.BaseCfg.Fallbacks) != 1 || adj.BaseCfg.Fallbacks[0].ModelID != "model-ro" {
+		t.Fatalf("buildDefaultProposalAdjudicator = %+v, want model-b@low ExplicitEffort=true + 1 fallback model-ro", adj)
+	}
+
+	// 3. Invalid PATCH requests must fail with 422 and leave revision/settings untouched.
+	revBefore := resp.Revision
+	invalidPatches := []struct {
+		name  string
+		patch map[string]any
+	}{
+		{"too_many_fallbacks", map[string]any{config.FeatureSlotChat: map[string]any{
+			"fallbacks": []map[string]any{
+				{"engine": "eng-b", "model": "model-b"},
+				{"engine": "eng-a", "model": "model-c"},
+				{"engine": "eng-a", "model": "model-a"},
+			},
+		}}},
+		{"no_fallback_with_fallbacks", map[string]any{config.FeatureSlotChat: map[string]any{
+			"no_fallback": true,
+			"fallbacks":   []map[string]any{{"engine": "eng-b", "model": "model-b"}},
+		}}},
+		{"duplicate_fallback_same_as_primary", map[string]any{config.FeatureSlotChat: map[string]any{
+			"engine": "eng-a", "model": "model-a",
+			"fallbacks": []map[string]any{{"engine": "eng-a", "model": "model-a"}},
+		}}},
+		{"duplicate_fallbacks", map[string]any{config.FeatureSlotChat: map[string]any{
+			"fallbacks": []map[string]any{
+				{"engine": "eng-b", "model": "model-b"},
+				{"engine": "eng-b", "model": "model-b"},
+			},
+		}}},
+		{"non_vision_on_visual_inspect", map[string]any{config.FeatureSlotVisualInspect: map[string]any{
+			"engine": "eng-a", "model": "model-a",
+		}}},
+		{"disallowed_fallback_model", map[string]any{config.FeatureSlotReview: map[string]any{
+			"fallbacks": []map[string]any{{"engine": "eng-a", "model": "denied-secret"}},
+		}}},
+		{"readonly_fallback_on_writable_slot", map[string]any{config.FeatureSlotChat: map[string]any{
+			"fallbacks": []map[string]any{{"engine": "eng-b", "model": "model-ro", "behavior_profile": "ro-prof"}},
+		}}},
+	}
+	for _, tc := range invalidPatches {
+		st, body := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"feature_models": tc.patch})
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid patch %s: status=%d want 422 body=%s", tc.name, st, string(body))
+		}
+	}
+	st, rawAfter := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET after rejected patches status=%d", st)
+	}
+	var afterResp settingsResponse
+	if err := json.Unmarshal(rawAfter, &afterResp); err != nil {
+		t.Fatalf("decode GET after rejected patches: %v", err)
+	}
+	if afterResp.Revision != revBefore {
+		t.Fatalf("revision mutated after rejected patches: got %d want %d", afterResp.Revision, revBefore)
+	}
 }

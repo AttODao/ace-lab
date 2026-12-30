@@ -228,6 +228,12 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		clearedTurnEndPermit.release(m)
 	}
 
+	primaryCfg := cfg
+	// activeCfg tracks the candidate config currently in effect so deferred bookkeeping never
+	// depends on the loop-local cfg that is reassigned on every fallback candidate.
+	activeCfg := primaryCfg
+	candidates := buildTurnCandidates(primaryCfg)
+	switchedToFallback := false
 	var activePermit *subprocPermit
 	deltasDispatched := false
 	ms.steerMu.Lock()
@@ -235,10 +241,30 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.attemptSteers = nil
 	ms.steerMu.Unlock()
 	defer func() {
-		if turnCtx.Err() == nil && !cfg.Ephemeral {
-			m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
+		if turnCtx.Err() == nil && !activeCfg.Ephemeral {
+			m.persistTurnToolOutcomes(turnCtx, ms, activeCfg, req.TurnSeq)
 		}
 		turnCancel()
+		if switchedToFallback {
+			// A fallback candidate mutated ms.cfg (engine/model/profile, and Fallbacks=nil).
+			// Always detach the fallback driver and restore the pristine primary config so the
+			// session keeps its primary candidate and remaining fallbacks on the next turn,
+			// including for ephemeral sessions that never had a persisted row.
+			ms.mu.Lock()
+			fbDrv := ms.driver
+			fbSID := ms.acpSessionID
+			ms.mu.Unlock()
+			if fbDrv != nil {
+				if derr := m.detachOrCancelDriver(ms, fbDrv, fbSID); derr != nil {
+					log.Printf("acp: detach fallback driver for %s: %v", primaryCfg.SessionID, derr)
+				}
+			}
+			ms.mu.Lock()
+			ms.cfg = primaryCfg
+			ms.acpSessionID = ""
+			ms.frozenPrefixSHA256 = ""
+			ms.mu.Unlock()
+		}
 		ms.steerMu.Lock()
 		ms.acceptingSteer = false
 		ms.attemptSteers = nil
@@ -278,148 +304,132 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 	}()
 
-	// QuotaGuard check (with optional recovery wait) before spawning any engine driver.
-	if m.quota != nil {
-		if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)); qerr != nil {
-			if turnCtx.Err() != nil {
-				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-			}
-			return TurnResult{SessionID: req.SessionID}, qerr
+	var (
+		promptPrepared     bool
+		userText           string
+		sections           []string
+		stateDeltaAppended bool
+	)
+	prepareTurnPrompt := func() error {
+		if promptPrepared {
+			return nil
 		}
-	}
-	if turnCtx.Err() != nil {
-		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-	}
-
-	// Engine PreTurnCommand fail-closed hook before spawning or prompting the engine driver.
-	if len(cfg.EngineSpec.PreTurnCommand) > 0 {
-		if perr := runEnginePreTurnCommand(turnCtx, cfg.EngineID, cfg.EngineSpec, cfg.WorktreePath, m.clock); perr != nil {
-			if turnCtx.Err() != nil {
-				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-			}
-			return TurnResult{SessionID: req.SessionID}, perr
-		}
-	}
-	if turnCtx.Err() != nil {
-		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-	}
-
-	userText := req.UserPrompt
-	if m.middleware != nil {
-		var merr error
-		userText, merr = m.middleware.RunPrePrompt(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
-			SessionID: cfg.SessionID,
-			TurnSeq:   req.TurnSeq,
-			RoleID:    string(cfg.RoleID),
-			ModelID:   cfg.ModelID,
-		}, userText)
-		if merr != nil {
-			if turnCtx.Err() != nil {
-				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-			}
-			return TurnResult{SessionID: req.SessionID}, merr
-		}
-	}
-	if turnCtx.Err() != nil {
-		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-	}
-
-	// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
-	if !cfg.Ephemeral && !alreadyHasContextPressureDelta(pendingDeltas) && m.store != nil {
-		if m.checkDBContextPressure(turnCtx, ms, cfg.SessionID) {
-			pendingDeltas = append(pendingDeltas, contextPressureAdvisoryDelta)
-		}
-	}
-	var deltaParts []string
-	deltaParts = append(deltaParts, pendingDeltas...)
-	deltaParts = append(deltaParts, req.StateDeltas...)
-
-	mergedTouched := make([]string, 0, len(drainedTouched)+len(req.TouchedPaths))
-	seenTouched := make(map[string]struct{}, len(drainedTouched)+len(req.TouchedPaths))
-	for _, raw := range drainedTouched {
-		if rel, ok := normalizeWorktreeRelPath(cfg.WorktreePath, raw); ok {
-			if _, exists := seenTouched[rel]; !exists {
-				seenTouched[rel] = struct{}{}
-				mergedTouched = append(mergedTouched, rel)
-			}
-		}
-	}
-	for _, raw := range req.TouchedPaths {
-		if rel, ok := normalizeWorktreeRelPath(cfg.WorktreePath, raw); ok {
-			if _, exists := seenTouched[rel]; !exists {
-				seenTouched[rel] = struct{}{}
-				mergedTouched = append(mergedTouched, rel)
-			}
-		}
-	}
-	if len(mergedTouched) > 0 && tracker != nil {
-		newRules, rerr := tracker.MatchNewRules(mergedTouched)
-		if rerr != nil {
-			return TurnResult{SessionID: req.SessionID}, rerr
-		}
-		if ruleBlock := knowledge.FormatRuleStateDelta(newRules); ruleBlock != "" {
-			deltaParts = append(deltaParts, ruleBlock)
-		}
-	}
-
-	var sections []string
-	stateDeltaAppended := false
-	if len(deltaParts) > 0 {
-		stateDeltaAppended = true
-		var plain []string
-		for _, dp := range deltaParts {
-			if strings.HasPrefix(strings.TrimSpace(dp), "<system-state-delta") {
-				sections = append(sections, strings.TrimSpace(dp))
-			} else {
-				plain = append(plain, dp)
-			}
-		}
-		if blk := FormatSystemStateDelta(plain...); blk != "" {
-			sections = append(sections, blk)
-		}
-	}
-	ms.mu.Lock()
-	unattendedPre := ms.cfg.UnattendedMode
-	ms.mu.Unlock()
-	if unattendedPre {
-		stateDeltaAppended = true
-		sections = append(sections, UnattendedDeltaBlock())
-	}
-	if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, resolveReanchorVars(cfg, req)); reanchor != "" {
-		sections = append(sections, reanchor)
-	}
-	if langBlock := formatResponseLanguageBlockWithUI(cfg.AgentLanguage, cfg.UILanguage); langBlock != "" {
-		sections = append(sections, langBlock)
-	}
-	if stateDeltaAppended && m.store != nil && !cfg.Ephemeral {
-		deltaSummary := strings.Join(deltaParts, "; ")
-		if deltaSummary == "" {
-			deltaSummary = "unattended mode active"
-		}
-		deltaSummary = procutil.TruncateUTF8Bytes(deltaSummary, db.MaxEventSummaryBytes)
-		nowUnix := m.clock.Now().Unix()
-		deltaSeq, err := m.store.InsertEvent(turnCtx, db.EventRecord{
-			SessionID:   cfg.SessionID,
-			TurnSeq:     req.TurnSeq,
-			Layer:       1,
-			Kind:        "state_delta",
-			SummaryText: deltaSummary,
-			CreatedAt:   nowUnix,
-		})
-		if err != nil {
-			return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: record state_delta event: %w", err)
-		}
-		if m.bus != nil {
-			m.bus.Publish(notify.Event{
-				Seq:       deltaSeq,
+		userText = req.UserPrompt
+		if m.middleware != nil {
+			var merr error
+			userText, merr = m.middleware.RunPrePrompt(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
 				SessionID: cfg.SessionID,
 				TurnSeq:   req.TurnSeq,
-				Layer:     1,
-				Kind:      "state_delta",
-				Summary:   deltaSummary,
-				CreatedAt: nowUnix,
-			})
+				RoleID:    string(cfg.RoleID),
+				ModelID:   cfg.ModelID,
+			}, userText)
+			if merr != nil {
+				return merr
+			}
 		}
+		if turnCtx.Err() != nil {
+			return turnCtx.Err()
+		}
+
+		// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
+		if !cfg.Ephemeral && !alreadyHasContextPressureDelta(pendingDeltas) && m.store != nil {
+			if m.checkDBContextPressure(turnCtx, ms, cfg.SessionID) {
+				pendingDeltas = append(pendingDeltas, contextPressureAdvisoryDelta)
+			}
+		}
+		var deltaParts []string
+		deltaParts = append(deltaParts, pendingDeltas...)
+		deltaParts = append(deltaParts, req.StateDeltas...)
+
+		mergedTouched := make([]string, 0, len(drainedTouched)+len(req.TouchedPaths))
+		seenTouched := make(map[string]struct{}, len(drainedTouched)+len(req.TouchedPaths))
+		for _, raw := range drainedTouched {
+			if rel, ok := normalizeWorktreeRelPath(cfg.WorktreePath, raw); ok {
+				if _, exists := seenTouched[rel]; !exists {
+					seenTouched[rel] = struct{}{}
+					mergedTouched = append(mergedTouched, rel)
+				}
+			}
+		}
+		for _, raw := range req.TouchedPaths {
+			if rel, ok := normalizeWorktreeRelPath(cfg.WorktreePath, raw); ok {
+				if _, exists := seenTouched[rel]; !exists {
+					seenTouched[rel] = struct{}{}
+					mergedTouched = append(mergedTouched, rel)
+				}
+			}
+		}
+		if len(mergedTouched) > 0 && tracker != nil {
+			newRules, rerr := tracker.MatchNewRules(mergedTouched)
+			if rerr != nil {
+				return rerr
+			}
+			if ruleBlock := knowledge.FormatRuleStateDelta(newRules); ruleBlock != "" {
+				deltaParts = append(deltaParts, ruleBlock)
+			}
+		}
+
+		sections = nil
+		stateDeltaAppended = false
+		if len(deltaParts) > 0 {
+			stateDeltaAppended = true
+			var plain []string
+			for _, dp := range deltaParts {
+				if strings.HasPrefix(strings.TrimSpace(dp), "<system-state-delta") {
+					sections = append(sections, strings.TrimSpace(dp))
+				} else {
+					plain = append(plain, dp)
+				}
+			}
+			if blk := FormatSystemStateDelta(plain...); blk != "" {
+				sections = append(sections, blk)
+			}
+		}
+		ms.mu.Lock()
+		unattendedPre := ms.cfg.UnattendedMode
+		ms.mu.Unlock()
+		if unattendedPre {
+			stateDeltaAppended = true
+			sections = append(sections, UnattendedDeltaBlock())
+		}
+		if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, resolveReanchorVars(cfg, req)); reanchor != "" {
+			sections = append(sections, reanchor)
+		}
+		if langBlock := formatResponseLanguageBlockWithUI(cfg.AgentLanguage, cfg.UILanguage); langBlock != "" {
+			sections = append(sections, langBlock)
+		}
+		if stateDeltaAppended && m.store != nil && !cfg.Ephemeral {
+			deltaSummary := strings.Join(deltaParts, "; ")
+			if deltaSummary == "" {
+				deltaSummary = "unattended mode active"
+			}
+			deltaSummary = procutil.TruncateUTF8Bytes(deltaSummary, db.MaxEventSummaryBytes)
+			nowUnix := m.clock.Now().Unix()
+			deltaSeq, err := m.store.InsertEvent(turnCtx, db.EventRecord{
+				SessionID:   cfg.SessionID,
+				TurnSeq:     req.TurnSeq,
+				Layer:       1,
+				Kind:        "state_delta",
+				SummaryText: deltaSummary,
+				CreatedAt:   nowUnix,
+			})
+			if err != nil {
+				return fmt.Errorf("acp: record state_delta event: %w", err)
+			}
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					Seq:       deltaSeq,
+					SessionID: cfg.SessionID,
+					TurnSeq:   req.TurnSeq,
+					Layer:     1,
+					Kind:      "state_delta",
+					Summary:   deltaSummary,
+					CreatedAt: nowUnix,
+				})
+			}
+		}
+		promptPrepared = true
+		return nil
 	}
 
 	buildPrompt := func(replayPrefix string, carriedSteers []string) string {
@@ -435,11 +445,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		return strings.Join(parts, "\n\n")
 	}
 
-	var lastErr error
+	// lastPromptRes and buildErrResult preserve partial per-turn telemetry (assistant text,
+	// tool calls and finalized trace) on deadline/cancel/error returns after drv.Prompt.
 	var lastPromptRes SessionPromptResult
-	var replayPrefix string
-	// buildErrResult preserves partial per-turn telemetry (assistant text, tool calls and
-	// finalized trace) on deadline/cancel/error returns after drv.Prompt.
 	buildErrResult := func(r SessionPromptResult) TurnResult {
 		out := TurnResult{SessionID: req.SessionID, AssistantText: r.Text, ToolCalls: r.ToolCalls}
 		if r.ToolCalls > 0 || r.Usage != nil {
@@ -447,554 +455,749 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 		return out
 	}
-	retries := 0
-	nonQuotaRetries := 0
-	quotaWaitRetries := 0
-	isSubproc := strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind
-	borrowedAdopted := false
-	if isSubproc {
-		var perr error
-		activePermit, borrowedAdopted, perr = m.takeOrAcquireTurnPermit(turnCtx, ms, cfg.SubprocessDepth)
-		if perr != nil {
+	var (
+		lastErr          error
+		fallbackReason   string
+		prevCandidateCfg SessionConfig
+		traceStarted     bool
+		retries          int
+		nonQuotaRetries  int
+		// noFallbackReplay latches when a candidate already executed side-effecting tool calls,
+		// forbidding any further replay of this turn on another fallback candidate.
+		noFallbackReplay bool
+	)
+	effectiveMaxSteps := primaryCfg.MaxToolSteps
+	if req.MaxToolStepsOverride > 0 {
+		effectiveMaxSteps = req.MaxToolStepsOverride
+	}
+
+	for candIdx, candCfg := range candidates {
+		cfg = candCfg
+		activeCfg = candCfg
+		hasNextFallback := candIdx+1 < len(candidates)
+		if candIdx > 0 {
+			if activePermit != nil {
+				activePermit.release(m)
+				activePermit = nil
+			}
+			ms.mu.Lock()
+			staleDrv := ms.driver
+			staleSID := ms.acpSessionID
+			ms.mu.Unlock()
+			if staleDrv != nil {
+				if derr := m.detachOrCancelDriver(ms, staleDrv, staleSID); derr != nil {
+					log.Printf("acp: detach failed driver for %s: %v", primaryCfg.SessionID, derr)
+				}
+			}
+			ms.mu.Lock()
+			ms.cfg = candCfg
+			ms.acpSessionID = ""
+			ms.frozenPrefixSHA256 = ""
+			ms.mu.Unlock()
+			switchedToFallback = true
+			m.recordFallbackActivation(turnCtx, primaryCfg, req.TurnSeq, prevCandidateCfg, candCfg, candIdx, fallbackReason)
+		}
+		prevCandidateCfg = candCfg
+
+		if m.quota != nil {
+			if hasNextFallback {
+				st, qerr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
+				if qerr != nil || !st.Allowed {
+					if qerr != nil {
+						lastErr = qerr
+					} else {
+						lastErr = fmt.Errorf("%w: %s", quota.ErrQuotaExhausted, strings.TrimSpace(st.Reason))
+					}
+					fallbackReason = lastErr.Error()
+					continue
+				}
+			} else {
+				if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)); qerr != nil {
+					if turnCtx.Err() != nil {
+						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+					}
+					return TurnResult{SessionID: req.SessionID}, qerr
+				}
+			}
+		}
+		if turnCtx.Err() != nil {
+			return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+		}
+
+		if len(cfg.EngineSpec.PreTurnCommand) > 0 {
+			if perr := runEnginePreTurnCommand(turnCtx, cfg.EngineID, cfg.EngineSpec, cfg.WorktreePath, m.clock); perr != nil {
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
+				if hasNextFallback {
+					lastErr = perr
+					fallbackReason = perr.Error()
+					continue
+				}
+				return TurnResult{SessionID: req.SessionID}, perr
+			}
+		}
+		if turnCtx.Err() != nil {
+			return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+		}
+
+		if perr := prepareTurnPrompt(); perr != nil {
 			if turnCtx.Err() != nil {
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
 			return TurnResult{SessionID: req.SessionID}, perr
 		}
-	}
-	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
-	// Reset per-turn live plan detection state whenever a new turn trace is initialized so a
-	// <plan> block is reported at most once per turn.
-	effectiveMaxSteps := cfg.MaxToolSteps
-	if req.MaxToolStepsOverride > 0 {
-		effectiveMaxSteps = req.MaxToolStepsOverride
-	}
-	// Effective soft-deadline wrap-up margin for this turn: the per-turn override wins over
-	// the session config so bounded/swarm workers get a tighter wrap-up window when needed.
-	effectiveWrapUp := cfg.WrapUpMargin
-	if req.WrapUpMarginOverride > 0 {
-		effectiveWrapUp = req.WrapUpMarginOverride
-	}
-	turnDeadline, hasDeadline := turnCtx.Deadline()
-	if !hasDeadline {
-		turnDeadline = time.Time{}
-	}
-	ms.mu.Lock()
-	if ms.activeTurn != nil {
-		ms.activeTurn.planRecorded = false
-	}
-	ms.turnToolSteps = 0
-	ms.turnMaxToolSteps = effectiveMaxSteps
-	ms.turnDeadline = turnDeadline
-	ms.turnWrapUpMargin = effectiveWrapUp
-	ms.mu.Unlock()
-	for iteration := 0; ; iteration++ {
-		// Clear per-attempt prompt telemetry so a later attempt that fails without
-		// reporting usage/tool calls never surfaces stale assistant text from an earlier attempt.
-		lastPromptRes = SessionPromptResult{}
-		var retrySteers []string
-		if iteration > 0 {
-			m.resetTurnTrace(ms, cfg.SessionID)
-			ms.mu.Lock()
-			ms.lastToolFailed = false
-			ms.stopNudgeFiredTurn = 0
-			// A discarded attempt must not starve the retry attempt's tool step budget.
-			ms.turnToolSteps = 0
-			ms.mu.Unlock()
-			ms.steerMu.Lock()
-			if len(ms.attemptSteers) > 0 {
-				retrySteers = append([]string(nil), ms.attemptSteers...)
-			}
-			ms.steerMu.Unlock()
-			if len(retrySteers) > 0 {
-				m.RecordMidTurnSteer(cfg.SessionID, retrySteers...)
-			}
-		}
-		forceNew := iteration > 0
-		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew, req.EffortOverride)
-		if derr != nil {
-			lastErr = derr
-			if turnCtx.Err() != nil {
-				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-			}
-			if nonQuotaRetries == 0 && isRetryableTurnErr(derr) {
-				if isSubproc && activePermit == nil && borrowedAdopted {
-					ms.mu.Lock()
-					staleDrv := ms.driver
-					ms.mu.Unlock()
-					if staleDrv != nil {
-						m.closePoisonedDriver(turnCtx, ms, staleDrv)
-					}
-					reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
-					if aerr != nil {
-						if turnCtx.Err() != nil {
-							return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-						}
-						return TurnResult{SessionID: req.SessionID}, aerr
-					}
-					activePermit = reacq
-					borrowedAdopted = false
-				}
-				nonQuotaRetries++
-				retries++
-				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
-				continue
-			}
-			break
-		}
-		if iteration == 0 && startedFresh && replayPrefix == "" && req.TurnSeq > 1 {
-			hasHistory := len(req.History) > 0
-			if !hasHistory {
-				ms.mu.Lock()
-				hasHistory = len(ms.history) > 0
-				ms.mu.Unlock()
-			}
-			if hasHistory {
-				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
-			}
-		}
-		if turnCtx.Err() != nil {
-			serr := m.detachOrCancelDriver(ms, drv, acpSID)
-			return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
-		}
-		if cfg.Ephemeral {
-			var ephemeralSteers []string
-			ms.mu.Lock()
-			if len(ms.ephemeralSteerQueue) > 0 {
-				ephemeralSteers = ms.ephemeralSteerQueue
-				ms.ephemeralSteerQueue = nil
-			}
-			ms.mu.Unlock()
-			if len(ephemeralSteers) > 0 {
-				retrySteers = append(retrySteers, ephemeralSteers...)
-				ms.steerMu.Lock()
-				ms.attemptSteers = append(ms.attemptSteers, ephemeralSteers...)
-				ms.steerMu.Unlock()
-			}
-		}
-		fullPrompt := buildPrompt(replayPrefix, retrySteers)
-		// Guarantee StaticPrefix delivery on engines that never advertise systemPrompt.append
-		// (for example agy-acp): inject the frozen prefix in-band once per fresh ACP session.
-		// Later turns of the same session skip this so the prefix is never duplicated.
-		if staticPrefix := strings.TrimSpace(cfg.StaticPrefix); startedFresh && staticPrefix != "" {
-			if insp, ok := drv.(SystemPromptAppendInspector); ok && !insp.SystemPromptAppendConfirmed() {
-				fullPrompt = "<ace-system-instructions>\n" + cfg.StaticPrefix + "\n</ace-system-instructions>\n\n" + fullPrompt
-			}
-		}
-		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
-		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
-		blocks = append(blocks, req.Images...)
 
-		deltasDispatched = true
-		ms.steerMu.Lock()
-		ms.acceptingSteer = true
-		ms.turnSeq = req.TurnSeq
-		ms.steerMu.Unlock()
-
-		if tos, ok := drv.(interface {
-			SetTurnOptions(turnSeq, maxToolSteps int, maxCostUSD float64)
-		}); ok {
-			maxSteps := cfg.MaxToolSteps
-			if req.MaxToolStepsOverride > 0 {
-				maxSteps = req.MaxToolStepsOverride
-			}
-			maxCost := cfg.MaxCostUSD
-			if req.MaxCostUSDOverride > 0 {
-				maxCost = req.MaxCostUSDOverride
-			}
-			tos.SetTurnOptions(req.TurnSeq, maxSteps, maxCost)
-		}
-		if twu, ok := drv.(interface{ SetTurnWrapUpMargin(time.Duration) }); ok {
-			twu.SetTurnWrapUpMargin(effectiveWrapUp)
-		}
-
-		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
-		if perr != nil && (res.ToolCalls > 0 || res.Usage != nil) {
-			lastPromptRes = res
-		}
-		// Fallback <plan> detection for drivers that do not stream live updates through
-		// handleDriverUpdate (the in-process openai_http driver records plans itself).
+		var replayPrefix string
+		candNonQuotaRetries := 0
+		quotaWaitRetries := 0
+		isSubproc := strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind
+		borrowedAdopted := false
 		if isSubproc {
-			m.recordPlanBlockFallback(ms, req.SessionID, res.Text)
+			var perr error
+			activePermit, borrowedAdopted, perr = m.takeOrAcquireTurnPermit(turnCtx, ms, cfg.SubprocessDepth)
+			if perr != nil {
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
+				if hasNextFallback {
+					lastErr = perr
+					fallbackReason = perr.Error()
+					continue
+				}
+				return TurnResult{SessionID: req.SessionID}, perr
+			}
 		}
-		if perr == nil {
-			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 && res.StopReason != "max_cost_usd" && res.StopReason != "quota_exceeded" {
-				perr = ErrEmptySuccess
-			} else if res.ToolCalls == 0 {
-				if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
-					perr = fmt.Errorf("%w: matched %q", ErrInlineAPIError, tok)
+		if !traceStarted {
+			m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
+			traceStarted = true
+		} else {
+			m.resetTurnTrace(ms, cfg.SessionID)
+		}
+		// Effective soft-deadline wrap-up margin for this candidate: the per-turn override
+		// wins over the session config so bounded/swarm workers get a tighter wrap-up window
+		// when needed.
+		effectiveWrapUp := cfg.WrapUpMargin
+		if req.WrapUpMarginOverride > 0 {
+			effectiveWrapUp = req.WrapUpMarginOverride
+		}
+		turnDeadline, hasDeadline := turnCtx.Deadline()
+		if !hasDeadline {
+			turnDeadline = time.Time{}
+		}
+		ms.mu.Lock()
+		if ms.activeTurn != nil {
+			ms.activeTurn.planRecorded = false
+		}
+		ms.turnToolSteps = 0
+		ms.turnMaxToolSteps = effectiveMaxSteps
+		ms.turnDeadline = turnDeadline
+		ms.turnWrapUpMargin = effectiveWrapUp
+		ms.mu.Unlock()
+
+		candEffortOverride := req.EffortOverride
+		if candIdx > 0 {
+			candEffortOverride = ""
+			if req.TurnSeq > 1 {
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+			}
+		}
+
+		for iteration := 0; ; iteration++ {
+			// Clear per-attempt prompt telemetry so a later attempt that fails without
+			// reporting usage/tool calls never surfaces stale assistant text from an earlier attempt.
+			lastPromptRes = SessionPromptResult{}
+			var retrySteers []string
+			if iteration > 0 {
+				m.resetTurnTrace(ms, cfg.SessionID)
+				ms.mu.Lock()
+				ms.lastToolFailed = false
+				ms.stopNudgeFiredTurn = 0
+				ms.turnToolSteps = 0
+				ms.mu.Unlock()
+				ms.steerMu.Lock()
+				if len(ms.attemptSteers) > 0 {
+					retrySteers = append([]string(nil), ms.attemptSteers...)
+				}
+				ms.steerMu.Unlock()
+				if len(retrySteers) > 0 {
+					m.RecordMidTurnSteer(cfg.SessionID, retrySteers...)
 				}
 			}
-		}
-		if perr != nil {
-			if turnCtx.Err() != nil {
-				serr := m.detachOrCancelDriver(ms, drv, acpSID)
-				return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
-			}
-
-			if m.quota != nil && quotaWaitRetries < 5 && isRuntimeQuotaOr429Err(perr, res.Text) {
-				midWaitOpts := m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)
-				if midWaitOpts.WaitOnExhaustion {
-					m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
-					m.closePoisonedDriver(turnCtx, ms, drv)
-					if isSubproc {
-						if activePermit != nil {
-							activePermit.release(m)
-							activePermit = nil
-						} else if borrowedAdopted {
-							m.releaseAdoptedPinPermit(ms, drv)
-							borrowedAdopted = false
+			forceNew := iteration > 0 || candIdx > 0
+			drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew, candEffortOverride)
+			if derr != nil {
+				lastErr = derr
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
+				if candNonQuotaRetries == 0 && isRetryableTurnErr(derr) {
+					if isSubproc && activePermit == nil && borrowedAdopted {
+						ms.mu.Lock()
+						staleDrv := ms.driver
+						ms.mu.Unlock()
+						if staleDrv != nil {
+							m.closePoisonedDriver(turnCtx, ms, staleDrv)
 						}
-					}
-
-					if inv, ok := m.quota.(quota.CacheInvalidator); ok {
-						inv.InvalidateCache()
-					}
-					st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
-					if turnCtx.Err() != nil {
-						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-					}
-					if checkErr == nil {
-						bucket := strings.TrimSpace(st.Bucket)
-						if bucket == "" {
-							bucket = cfg.EngineID
-						}
-						m.quota.Record429(bucket)
-					}
-					if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, midWaitOpts); qerr != nil {
-						if turnCtx.Err() != nil {
-							return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-						}
-						return TurnResult{SessionID: req.SessionID}, qerr
-					}
-					if turnCtx.Err() != nil {
-						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-					}
-					if isSubproc {
 						reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
 						if aerr != nil {
 							if turnCtx.Err() != nil {
 								return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 							}
+							if hasNextFallback {
+								lastErr = aerr
+								break
+							}
 							return TurnResult{SessionID: req.SessionID}, aerr
 						}
 						activePermit = reacq
+						borrowedAdopted = false
 					}
-					quotaWaitRetries++
+					candNonQuotaRetries++
+					nonQuotaRetries++
 					retries++
 					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 					continue
 				}
+				break
 			}
-
-			if isRetryableTurnErr(perr) {
-				if nonQuotaRetries == 0 {
-					m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
-				} else {
+			if iteration == 0 && startedFresh && replayPrefix == "" && req.TurnSeq > 1 {
+				hasHistory := len(req.History) > 0
+				if !hasHistory {
+					ms.mu.Lock()
+					hasHistory = len(ms.history) > 0
+					ms.mu.Unlock()
+				}
+				if hasHistory {
+					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+				}
+			}
+			if turnCtx.Err() != nil {
+				serr := m.detachOrCancelDriver(ms, drv, acpSID)
+				return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+			}
+			if cfg.Ephemeral {
+				var ephemeralSteers []string
+				ms.mu.Lock()
+				if len(ms.ephemeralSteerQueue) > 0 {
+					ephemeralSteers = ms.ephemeralSteerQueue
+					ms.ephemeralSteerQueue = nil
+				}
+				ms.mu.Unlock()
+				if len(ephemeralSteers) > 0 {
+					retrySteers = append(retrySteers, ephemeralSteers...)
 					ms.steerMu.Lock()
-					ms.acceptingSteer = false
-					cerr := CleanupSteerQueueOnly(context.WithoutCancel(turnCtx), cfg.RuntimeDir, cfg.SteerDir, acpSID)
+					ms.attemptSteers = append(ms.attemptSteers, ephemeralSteers...)
 					ms.steerMu.Unlock()
-					if cerr != nil && m.bus != nil {
-						m.bus.PublishEphemeral(notify.Event{
-							SessionID: cfg.SessionID,
-							Kind:      "warning",
-							Summary:   cerr.Error(),
-							CreatedAt: m.clock.Now().Unix(),
-						})
-					}
-				}
-				m.closePoisonedDriver(turnCtx, ms, drv)
-			} else {
-				if serr := m.detachOrCancelDriver(ms, drv, acpSID); serr != nil {
-					perr = errors.Join(perr, serr)
 				}
 			}
-
-			lastErr = perr
-			if nonQuotaRetries == 0 && isRetryableTurnErr(perr) {
-				if isSubproc && activePermit == nil && borrowedAdopted {
-					reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
-					if aerr != nil {
-						if turnCtx.Err() != nil {
-							return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-						}
-						return TurnResult{SessionID: req.SessionID}, aerr
-					}
-					activePermit = reacq
-					borrowedAdopted = false
+			fullPrompt := buildPrompt(replayPrefix, retrySteers)
+			// Guarantee StaticPrefix delivery on engines that never advertise systemPrompt.append
+			// (for example agy-acp): inject the frozen prefix in-band once per fresh ACP session.
+			// Later turns of the same session skip this so the prefix is never duplicated.
+			if staticPrefix := strings.TrimSpace(cfg.StaticPrefix); startedFresh && staticPrefix != "" {
+				if insp, ok := drv.(SystemPromptAppendInspector); ok && !insp.SystemPromptAppendConfirmed() {
+					fullPrompt = "<ace-system-instructions>\n" + cfg.StaticPrefix + "\n</ace-system-instructions>\n\n" + fullPrompt
 				}
-				nonQuotaRetries++
-				retries++
-				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
-				continue
 			}
-			break
-		}
+			blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
+			blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
+			blocks = append(blocks, req.Images...)
 
-		ms.mu.Lock()
-		if ms.activeTurn != nil && res.Text != "" && res.Text == ms.activeTurn.rawText.String() && ms.activeTurn.text.Len() > 0 {
-			res.Text = ms.activeTurn.text.String()
-		}
-		ms.mu.Unlock()
+			deltasDispatched = true
+			ms.steerMu.Lock()
+			ms.acceptingSteer = true
+			ms.turnSeq = req.TurnSeq
+			ms.steerMu.Unlock()
 
-		// Post-turn safety net: drain any steer messages that arrived after the last hook
-		// invocation (or on an engine that did not fire PostInvocation/Stop) and deliver them
-		// via an immediate follow-up session/prompt so nothing is stranded on disk.
-		var unconsumedSteers []string
-		const maxSteerFollowups = 5
-		if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" && strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
-			closedSteerWindow := false
-			pendingSep := false
-			for i := 0; i < maxSteerFollowups; i++ {
+			if tos, ok := drv.(interface {
+				SetTurnOptions(turnSeq, maxToolSteps int, maxCostUSD float64)
+			}); ok {
+				maxSteps := cfg.MaxToolSteps
+				if req.MaxToolStepsOverride > 0 {
+					maxSteps = req.MaxToolStepsOverride
+				}
+				maxCost := cfg.MaxCostUSD
+				if req.MaxCostUSDOverride > 0 {
+					maxCost = req.MaxCostUSDOverride
+				}
+				tos.SetTurnOptions(req.TurnSeq, maxSteps, maxCost)
+			}
+			if twu, ok := drv.(interface{ SetTurnWrapUpMargin(time.Duration) }); ok {
+				twu.SetTurnWrapUpMargin(effectiveWrapUp)
+			}
+
+			res, perr := drv.Prompt(turnCtx, acpSID, blocks)
+			if perr != nil && (res.ToolCalls > 0 || res.Usage != nil) {
+				lastPromptRes = res
+			}
+			// Universal no-replay latch: once this candidate already executed side-effecting
+			// tool calls, NO mid-turn error (HTTP 5xx, stream disconnect, tool error, worker
+			// crash, 429 with no quota guard, ...) may advance to a fallback candidate, retry
+			// the turn on a fresh session, or preserve steers for such a replay, because that
+			// would replay the prompt and re-run those side effects. res.ToolCalls is the
+			// driver-reported count; activeTurnHasToolCalls is a belt-and-braces check of the
+			// streamed tool_call notifications for drivers that report a zero-value result.
+			if perr != nil && (res.ToolCalls > 0 || m.activeTurnHasToolCalls(ms)) {
+				noFallbackReplay = true
+			}
+			// Fallback <plan> detection for drivers that do not stream live updates through
+			// handleDriverUpdate (the in-process openai_http driver records plans itself).
+			if isSubproc {
+				m.recordPlanBlockFallback(ms, req.SessionID, res.Text)
+			}
+			if perr == nil {
+				if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 && res.StopReason != "max_cost_usd" && res.StopReason != "quota_exceeded" {
+					perr = ErrEmptySuccess
+				} else if res.ToolCalls == 0 {
+					if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
+						perr = fmt.Errorf("%w: matched %q", ErrInlineAPIError, tok)
+					}
+				}
+			}
+			if perr != nil {
 				if turnCtx.Err() != nil {
 					serr := m.detachOrCancelDriver(ms, drv, acpSID)
-					return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+					return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 				}
-				ms.steerMu.Lock()
-				leftover, derr := DrainSteerQueue(turnCtx, cfg.SteerDir, acpSID)
-				if derr != nil {
-					ms.acceptingSteer = false
-					ms.steerMu.Unlock()
-					closedSteerWindow = true
-					if turnCtx.Err() != nil {
-						serr := m.detachOrCancelDriver(ms, drv, acpSID)
-						return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
-					}
-					if m.bus != nil {
-						m.bus.PublishEphemeral(notify.Event{
-							SessionID: cfg.SessionID,
-							Kind:      "warning",
-							Summary:   derr.Error(),
-							CreatedAt: m.clock.Now().Unix(),
-						})
-					}
-					break
-				}
-				if len(leftover) == 0 {
-					ms.acceptingSteer = false
-					ms.steerMu.Unlock()
-					closedSteerWindow = true
-					break
-				}
-				for _, item := range leftover {
-					if t := strings.TrimSpace(item); t != "" {
-						ms.attemptSteers = append(ms.attemptSteers, t)
-					}
-				}
-				ms.steerMu.Unlock()
 
-				nowMS := m.clock.Now().UnixMilli()
-				needSep := res.Text != "" && !strings.HasSuffix(res.Text, "\n\n")
-				ms.mu.Lock()
-				if ms.activeTurn != nil {
-					if ms.activeTurn.text.Len() == 0 && res.Text != "" {
-						ms.activeTurn.text.WriteString(res.Text)
-					}
-					if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
-						ms.activeTurn.closeThinkingSpan(nowMS)
-						ms.activeTurn.phase = "streaming"
-						stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
-						ms.activeTurn.updateSeq++
-						pendingSep = true
-						m.publishStreamDeltaChecked(cfg.SessionID, ms.activeTurn.turnSeq, cfg.Ephemeral, StreamDeltaPayload{
-							UpdateSeq:  ms.activeTurn.updateSeq,
-							DeltaKind:  "text_delta",
-							Phase:      ms.activeTurn.phase,
-							Text:       "\n\n",
-							ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
-							StepID:     stepID,
-							TextOffset: textOffset,
-							TSMS:       nowMS,
-						})
-					}
-				}
-				ms.mu.Unlock()
-				m.RecordMidTurnSteer(cfg.SessionID, leftover...)
-
-				ms.mu.Lock()
-				preFollowTextLen := 0
-				preFollowRawLen := 0
-				if ms.activeTurn != nil {
-					preFollowTextLen = ms.activeTurn.text.Len()
-					preFollowRawLen = ms.activeTurn.rawText.Len()
-				}
-				ms.mu.Unlock()
-
-				followBlocks := []PromptContentBlock{{
-					Type: "text",
-					Text: "[User mid-turn steer]: " + strings.Join(leftover, "\n"),
-				}}
-				fres, ferr := drv.Prompt(turnCtx, acpSID, followBlocks)
-				if ferr != nil {
-					serr := m.detachOrCancelDriver(ms, drv, acpSID)
-					if turnCtx.Err() != nil {
-						return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
-					}
-					return TurnResult{SessionID: req.SessionID}, errors.Join(ferr, serr)
-				}
-				if strings.TrimSpace(fres.Text) != "" {
-					followText := fres.Text
-					ms.mu.Lock()
-					if ms.activeTurn != nil {
-						curText := ms.activeTurn.text.String()
-						curRaw := ms.activeTurn.rawText.String()
-						if preFollowTextLen <= len(curText) && preFollowRawLen <= len(curRaw) {
-							streamedFollowText := curText[preFollowTextLen:]
-							streamedFollowRaw := curRaw[preFollowRawLen:]
-							if streamedFollowText != "" && fres.Text == streamedFollowRaw {
-								followText = streamedFollowText
+				if m.quota != nil && isRuntimeQuotaOr429Err(perr, res.Text) {
+					// noFallbackReplay is latched right after drv.Prompt whenever this candidate
+					// already executed side-effecting tool calls. In that case we must neither
+					// advance to a fallback candidate nor retry the turn on a fresh session, but
+					// the session is still owed the full runtime-429 cleanup below.
+					if hasNextFallback || noFallbackReplay {
+						if noFallbackReplay {
+							// Queued mid-turn steers must not be replayed on a fresh session.
+							m.discardSteersForTurn(turnCtx, ms, cfg, acpSID)
+						} else {
+							m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
+						}
+						m.closePoisonedDriver(turnCtx, ms, drv)
+						if isSubproc {
+							if activePermit != nil {
+								activePermit.release(m)
+								activePermit = nil
+							} else if borrowedAdopted {
+								m.releaseAdoptedPinPermit(ms, drv)
+								borrowedAdopted = false
 							}
 						}
+						if inv, ok := m.quota.(quota.CacheInvalidator); ok {
+							inv.InvalidateCache()
+						}
+						st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
+						if turnCtx.Err() != nil {
+							return buildErrResult(res), turnCtx.Err()
+						}
+						if checkErr == nil {
+							bucket := strings.TrimSpace(st.Bucket)
+							if bucket == "" {
+								bucket = cfg.EngineID
+							}
+							m.quota.Record429(bucket)
+						}
+						lastErr = perr
+						break
 					}
-					if needSep {
-						res.Text = res.Text + "\n\n" + followText
+					// Belt-and-braces guard: the branch above already returns for any candidate
+					// that executed side-effecting tool calls (noFallbackReplay), so a quota wait
+					// plus fresh-session retry can only happen when replaying is side-effect free.
+					if quotaWaitRetries < 5 && !noFallbackReplay && res.ToolCalls == 0 {
+						midWaitOpts := m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)
+						if midWaitOpts.WaitOnExhaustion {
+							m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
+							m.closePoisonedDriver(turnCtx, ms, drv)
+							if isSubproc {
+								if activePermit != nil {
+									activePermit.release(m)
+									activePermit = nil
+								} else if borrowedAdopted {
+									m.releaseAdoptedPinPermit(ms, drv)
+									borrowedAdopted = false
+								}
+							}
+
+							if inv, ok := m.quota.(quota.CacheInvalidator); ok {
+								inv.InvalidateCache()
+							}
+							st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
+							if turnCtx.Err() != nil {
+								return buildErrResult(res), turnCtx.Err()
+							}
+							if checkErr == nil {
+								bucket := strings.TrimSpace(st.Bucket)
+								if bucket == "" {
+									bucket = cfg.EngineID
+								}
+								m.quota.Record429(bucket)
+							}
+							if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, midWaitOpts); qerr != nil {
+								if turnCtx.Err() != nil {
+									return buildErrResult(res), turnCtx.Err()
+								}
+								return buildErrResult(res), qerr
+							}
+							if turnCtx.Err() != nil {
+								return buildErrResult(res), turnCtx.Err()
+							}
+							if isSubproc {
+								reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
+								if aerr != nil {
+									if turnCtx.Err() != nil {
+										return buildErrResult(res), turnCtx.Err()
+									}
+									if hasNextFallback {
+										lastErr = aerr
+										break
+									}
+									return buildErrResult(res), aerr
+								}
+								activePermit = reacq
+							}
+							quotaWaitRetries++
+							retries++
+							replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+							continue
+						}
+					}
+				}
+
+				if isRetryableTurnErr(perr) {
+					// Steers are only preserved when the turn may be replayed on this candidate
+					// or a fallback one; after side-effecting tool calls (noFallbackReplay) the
+					// queued steers must be discarded instead of being delivered twice.
+					if !noFallbackReplay && (candNonQuotaRetries == 0 || hasNextFallback) {
+						m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
 					} else {
-						res.Text = res.Text + followText
+						m.discardSteersForTurn(turnCtx, ms, cfg, acpSID)
 					}
-					pendingSep = false
+					m.closePoisonedDriver(turnCtx, ms, drv)
+				} else {
+					if serr := m.detachOrCancelDriver(ms, drv, acpSID); serr != nil {
+						perr = errors.Join(perr, serr)
+					}
+				}
+
+				lastErr = perr
+				// Same-candidate retry (ErrWorkerCrashed, RPC -32603, HTTP 5xx/disconnect, 429
+				// without a quota guard) replays the prompt on a fresh session, so it is
+				// forbidden once this turn already executed side-effecting tool calls.
+				if !noFallbackReplay && candNonQuotaRetries == 0 && isRetryableTurnErr(perr) {
+					if isSubproc && activePermit == nil && borrowedAdopted {
+						reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
+						if aerr != nil {
+							if turnCtx.Err() != nil {
+								return buildErrResult(res), turnCtx.Err()
+							}
+							if hasNextFallback {
+								lastErr = aerr
+								break
+							}
+							return buildErrResult(res), aerr
+						}
+						activePermit = reacq
+						borrowedAdopted = false
+					}
+					candNonQuotaRetries++
+					nonQuotaRetries++
+					retries++
+					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+					continue
+				}
+				break
+			}
+
+			ms.mu.Lock()
+			if ms.activeTurn != nil && res.Text != "" && res.Text == ms.activeTurn.rawText.String() && ms.activeTurn.text.Len() > 0 {
+				res.Text = ms.activeTurn.text.String()
+			}
+			ms.mu.Unlock()
+
+			// Post-turn safety net: drain any steer messages that arrived after the last hook
+			// invocation (or on an engine that did not fire PostInvocation/Stop) and deliver them
+			// via an immediate follow-up session/prompt so nothing is stranded on disk.
+			var unconsumedSteers []string
+			const maxSteerFollowups = 5
+			if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" && strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
+				closedSteerWindow := false
+				pendingSep := false
+				for i := 0; i < maxSteerFollowups; i++ {
+					if turnCtx.Err() != nil {
+						serr := m.detachOrCancelDriver(ms, drv, acpSID)
+						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+					}
+					ms.steerMu.Lock()
+					leftover, derr := DrainSteerQueue(turnCtx, cfg.SteerDir, acpSID)
+					if derr != nil {
+						ms.acceptingSteer = false
+						ms.steerMu.Unlock()
+						closedSteerWindow = true
+						if turnCtx.Err() != nil {
+							serr := m.detachOrCancelDriver(ms, drv, acpSID)
+							return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+						}
+						if m.bus != nil {
+							m.bus.PublishEphemeral(notify.Event{
+								SessionID: cfg.SessionID,
+								Kind:      "warning",
+								Summary:   derr.Error(),
+								CreatedAt: m.clock.Now().Unix(),
+							})
+						}
+						break
+					}
+					if len(leftover) == 0 {
+						ms.acceptingSteer = false
+						ms.steerMu.Unlock()
+						closedSteerWindow = true
+						break
+					}
+					for _, item := range leftover {
+						if t := strings.TrimSpace(item); t != "" {
+							ms.attemptSteers = append(ms.attemptSteers, t)
+						}
+					}
+					ms.steerMu.Unlock()
+
+					nowMS := m.clock.Now().UnixMilli()
+					needSep := res.Text != "" && !strings.HasSuffix(res.Text, "\n\n")
+					ms.mu.Lock()
 					if ms.activeTurn != nil {
-						if ms.activeTurn.text.Len() == preFollowTextLen {
-							ms.activeTurn.text.WriteString(followText)
-						} else if ms.activeTurn.text.String() != res.Text {
+						if ms.activeTurn.text.Len() == 0 && res.Text != "" {
+							ms.activeTurn.text.WriteString(res.Text)
+						}
+						if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
+							ms.activeTurn.closeThinkingSpan(nowMS)
+							ms.activeTurn.phase = "streaming"
+							stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
+							ms.activeTurn.updateSeq++
+							pendingSep = true
+							m.publishStreamDeltaChecked(cfg.SessionID, ms.activeTurn.turnSeq, cfg.Ephemeral, StreamDeltaPayload{
+								UpdateSeq:  ms.activeTurn.updateSeq,
+								DeltaKind:  "text_delta",
+								Phase:      ms.activeTurn.phase,
+								Text:       "\n\n",
+								ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
+								StepID:     stepID,
+								TextOffset: textOffset,
+								TSMS:       nowMS,
+							})
+						}
+					}
+					ms.mu.Unlock()
+					m.RecordMidTurnSteer(cfg.SessionID, leftover...)
+
+					ms.mu.Lock()
+					preFollowTextLen := 0
+					preFollowRawLen := 0
+					if ms.activeTurn != nil {
+						preFollowTextLen = ms.activeTurn.text.Len()
+						preFollowRawLen = ms.activeTurn.rawText.Len()
+					}
+					ms.mu.Unlock()
+
+					followBlocks := []PromptContentBlock{{
+						Type: "text",
+						Text: "[User mid-turn steer]: " + strings.Join(leftover, "\n"),
+					}}
+					fres, ferr := drv.Prompt(turnCtx, acpSID, followBlocks)
+					if ferr != nil {
+						serr := m.detachOrCancelDriver(ms, drv, acpSID)
+						if turnCtx.Err() != nil {
+							return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+						}
+						return buildErrResult(res), errors.Join(ferr, serr)
+					}
+					if strings.TrimSpace(fres.Text) != "" {
+						followText := fres.Text
+						ms.mu.Lock()
+						if ms.activeTurn != nil {
+							curText := ms.activeTurn.text.String()
+							curRaw := ms.activeTurn.rawText.String()
+							if preFollowTextLen <= len(curText) && preFollowRawLen <= len(curRaw) {
+								streamedFollowText := curText[preFollowTextLen:]
+								streamedFollowRaw := curRaw[preFollowRawLen:]
+								if streamedFollowText != "" && fres.Text == streamedFollowRaw {
+									followText = streamedFollowText
+								}
+							}
+						}
+						if needSep {
+							res.Text = res.Text + "\n\n" + followText
+						} else {
+							res.Text = res.Text + followText
+						}
+						pendingSep = false
+						if ms.activeTurn != nil {
+							if ms.activeTurn.text.Len() == preFollowTextLen {
+								ms.activeTurn.text.WriteString(followText)
+							} else if ms.activeTurn.text.String() != res.Text {
+								ms.activeTurn.text.Reset()
+								ms.activeTurn.text.WriteString(res.Text)
+							}
+						}
+						ms.mu.Unlock()
+					}
+					res.ToolCalls += fres.ToolCalls
+					if fres.Usage != nil {
+						res.Usage = fres.Usage
+					}
+					if fres.StopReason != "" {
+						res.StopReason = fres.StopReason
+					}
+				}
+				if pendingSep {
+					ms.mu.Lock()
+					if ms.activeTurn != nil {
+						if !ms.activeTurn.rollbackSeparator("\n\n") && ms.activeTurn.text.String() != res.Text {
 							ms.activeTurn.text.Reset()
 							ms.activeTurn.text.WriteString(res.Text)
+							maxOff := utf16Len(res.Text)
+							for si := range ms.activeTurn.steps {
+								if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
+									ms.activeTurn.steps[si].TextOffset = maxOff
+								}
+							}
 						}
 					}
 					ms.mu.Unlock()
 				}
-				res.ToolCalls += fres.ToolCalls
-				if fres.Usage != nil {
-					res.Usage = fres.Usage
-				}
-				if fres.StopReason != "" {
-					res.StopReason = fres.StopReason
-				}
-			}
-			if pendingSep {
-				ms.mu.Lock()
-				if ms.activeTurn != nil {
-					if !ms.activeTurn.rollbackSeparator("\n\n") && ms.activeTurn.text.String() != res.Text {
-						ms.activeTurn.text.Reset()
-						ms.activeTurn.text.WriteString(res.Text)
-						maxOff := utf16Len(res.Text)
-						for si := range ms.activeTurn.steps {
-							if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
-								ms.activeTurn.steps[si].TextOffset = maxOff
-							}
+				if !closedSteerWindow {
+					ms.steerMu.Lock()
+					ms.acceptingSteer = false
+					remaining, derr := DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
+					ms.steerMu.Unlock()
+					if derr != nil {
+						if m.bus != nil {
+							m.bus.PublishEphemeral(notify.Event{
+								SessionID: cfg.SessionID,
+								Kind:      "warning",
+								Summary:   derr.Error(),
+								CreatedAt: m.clock.Now().Unix(),
+							})
 						}
+					} else if len(remaining) > 0 {
+						unconsumedSteers = remaining
 					}
 				}
-				ms.mu.Unlock()
-			}
-			if !closedSteerWindow {
+			} else {
 				ms.steerMu.Lock()
 				ms.acceptingSteer = false
-				remaining, derr := DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
-				ms.steerMu.Unlock()
-				if derr != nil {
-					if m.bus != nil {
-						m.bus.PublishEphemeral(notify.Event{
-							SessionID: cfg.SessionID,
-							Kind:      "warning",
-							Summary:   derr.Error(),
-							CreatedAt: m.clock.Now().Unix(),
-						})
+				if drainer, ok := drv.(pendingSteerDrainer); ok && acpSID != "" {
+					if remaining := drainer.DrainPendingSteers(acpSID); len(remaining) > 0 {
+						unconsumedSteers = remaining
 					}
-				} else if len(remaining) > 0 {
-					unconsumedSteers = remaining
+				}
+				ms.steerMu.Unlock()
+			}
+
+			assistantText := res.Text
+			ms.mu.Lock()
+			if ms.activeTurn != nil && assistantText != "" && assistantText == ms.activeTurn.rawText.String() && ms.activeTurn.text.Len() > 0 {
+				assistantText = ms.activeTurn.text.String()
+			}
+			unattendedNow := ms.cfg.UnattendedMode
+			ms.mu.Unlock()
+			var decisions []AutonomousDecision
+			var decErrs []string
+			if unattendedNow {
+				decisions, decErrs = ParseAutonomousDecisions(assistantText)
+			}
+			preMiddlewareText := assistantText
+			if m.middleware != nil {
+				var merr error
+				assistantText, merr = m.middleware.RunPostResponse(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
+					SessionID: cfg.SessionID,
+					TurnSeq:   req.TurnSeq,
+					RoleID:    string(cfg.RoleID),
+					ModelID:   cfg.ModelID,
+				}, assistantText)
+				if merr != nil {
+					if turnCtx.Err() != nil {
+						return buildErrResult(res), turnCtx.Err()
+					}
+					return buildErrResult(res), merr
 				}
 			}
-		} else {
-			ms.steerMu.Lock()
-			ms.acceptingSteer = false
-			if drainer, ok := drv.(pendingSteerDrainer); ok && acpSID != "" {
-				if remaining := drainer.DrainPendingSteers(acpSID); len(remaining) > 0 {
-					unconsumedSteers = remaining
+			rewritten := assistantText != preMiddlewareText
+			if turnCtx.Err() != nil {
+				return buildErrResult(res), turnCtx.Err()
+			}
+			if m.store != nil && !cfg.Ephemeral && len(decisions) > 0 {
+				decJSON, merr := json.Marshal(decisions)
+				if merr != nil {
+					return buildErrResult(res), fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
+				}
+				if uerr := m.store.UpsertCheckpointAutonomousDecisions(turnCtx, cfg.SessionID, req.TurnSeq, req.UserPrompt, string(decJSON), m.clock.Now().Unix()); uerr != nil && !errors.Is(uerr, db.ErrSessionNotFound) {
+					return buildErrResult(res), fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
 				}
 			}
-			ms.steerMu.Unlock()
+			ms.mu.Lock()
+			ms.history = append(ms.history, TurnRecord{
+				TurnSeq:    req.TurnSeq,
+				UserPrompt: req.UserPrompt,
+				Assistant:  assistantText,
+			})
+			ms.mu.Unlock()
+			ms.replanTracker.Reset()
+			if !cfg.Ephemeral {
+				m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
+			}
+			trace := m.finalizeTurnTrace(ms, assistantText, res.Usage, rewritten)
+			if trace != nil {
+				recordTurnContextPressure(ms, acpSID, trace.ContextPct)
+			}
+			if cfg.PinOnTurnEnd && drv != nil {
+				m.pinTurnEndDriver(ms, drv, activePermit)
+				activePermit = nil
+			}
+			effUsed := cfg.Effort
+			if candEffortOverride != "" {
+				effUsed = candEffortOverride
+			}
+			return TurnResult{
+				SessionID:           cfg.SessionID,
+				EngineID:            cfg.EngineID,
+				ModelID:             cfg.ModelID,
+				Effort:              effUsed,
+				FallbackIndex:       candIdx,
+				FallbackReason:      fallbackReason,
+				ACPSessionID:        acpSID,
+				FrozenPrefixSHA256:  prefixSHA,
+				AssistantText:       assistantText,
+				ToolCalls:           res.ToolCalls,
+				StopReason:          res.StopReason,
+				Retries:             retries,
+				AutonomousDecisions: decisions,
+				DecisionErrors:      decErrs,
+				PromptSent:          fullPrompt,
+				StateDeltaAppended:  stateDeltaAppended,
+				Trace:               trace,
+				UnconsumedSteers:    unconsumedSteers,
+			}, nil
 		}
 
-		assistantText := res.Text
-		ms.mu.Lock()
-		if ms.activeTurn != nil && assistantText != "" && assistantText == ms.activeTurn.rawText.String() && ms.activeTurn.text.Len() > 0 {
-			assistantText = ms.activeTurn.text.String()
-		}
-		unattendedNow := ms.cfg.UnattendedMode
-		ms.mu.Unlock()
-		var decisions []AutonomousDecision
-		var decErrs []string
-		if unattendedNow {
-			decisions, decErrs = ParseAutonomousDecisions(assistantText)
-		}
-		preMiddlewareText := assistantText
-		if m.middleware != nil {
-			var merr error
-			assistantText, merr = m.middleware.RunPostResponse(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
-				SessionID: cfg.SessionID,
-				TurnSeq:   req.TurnSeq,
-				RoleID:    string(cfg.RoleID),
-				ModelID:   cfg.ModelID,
-			}, assistantText)
-			if merr != nil {
-				if turnCtx.Err() != nil {
-					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-				}
-				return TurnResult{SessionID: req.SessionID}, merr
-			}
-		}
-		rewritten := assistantText != preMiddlewareText
-		if turnCtx.Err() != nil {
-			return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
-		}
-		if m.store != nil && !cfg.Ephemeral && len(decisions) > 0 {
-			decJSON, merr := json.Marshal(decisions)
-			if merr != nil {
-				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
-			}
-			if uerr := m.store.UpsertCheckpointAutonomousDecisions(turnCtx, cfg.SessionID, req.TurnSeq, req.UserPrompt, string(decJSON), m.clock.Now().Unix()); uerr != nil && !errors.Is(uerr, db.ErrSessionNotFound) {
-				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
-			}
-		}
-		ms.mu.Lock()
-		ms.history = append(ms.history, TurnRecord{
-			TurnSeq:    req.TurnSeq,
-			UserPrompt: req.UserPrompt,
-			Assistant:  assistantText,
-		})
-		ms.mu.Unlock()
-		ms.replanTracker.Reset()
-		if !cfg.Ephemeral {
-			m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
-		}
-		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage, rewritten)
-		if trace != nil {
-			recordTurnContextPressure(ms, acpSID, trace.ContextPct)
-		}
-		if cfg.PinOnTurnEnd && drv != nil {
-			m.pinTurnEndDriver(ms, drv, activePermit)
+		// Inner candidate loop exited with an error. Release any permit before trying the next fallback.
+		if activePermit != nil {
+			activePermit.release(m)
 			activePermit = nil
 		}
-		return TurnResult{
-			SessionID:           cfg.SessionID,
-			ACPSessionID:        acpSID,
-			FrozenPrefixSHA256:  prefixSHA,
-			AssistantText:       assistantText,
-			ToolCalls:           res.ToolCalls,
-			StopReason:          res.StopReason,
-			Retries:             retries,
-			AutonomousDecisions: decisions,
-			DecisionErrors:      decErrs,
-			PromptSent:          fullPrompt,
-			StateDeltaAppended:  stateDeltaAppended,
-			Trace:               trace,
-			UnconsumedSteers:    unconsumedSteers,
-		}, nil
+		if turnCtx.Err() != nil {
+			return buildErrResult(lastPromptRes), turnCtx.Err()
+		}
+		if hasNextFallback && lastErr != nil && !noFallbackReplay {
+			fallbackReason = lastErr.Error()
+			continue
+		}
+		break
 	}
 
 	if turnCtx.Err() != nil {
-		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+		return buildErrResult(lastPromptRes), turnCtx.Err()
 	}
 	// Transition session to errored only on non-canceled failure while still active.
 	ms.mu.Lock()
@@ -1003,10 +1206,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.frozenPrefixSHA256 = ""
 	}
 	ms.mu.Unlock()
-	if m.store != nil && !cfg.Ephemeral {
+	if m.store != nil && !primaryCfg.Ephemeral {
 		if _, uerr := m.store.Writer().ExecContext(turnCtx,
 			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
-			lastErr.Error(), m.clock.Now().Unix(), cfg.SessionID,
+			lastErr.Error(), m.clock.Now().Unix(), primaryCfg.SessionID,
 		); uerr != nil {
 			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))
 		}
@@ -1015,6 +1218,63 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		return buildErrResult(lastPromptRes), fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
 	}
 	return buildErrResult(lastPromptRes), lastErr
+}
+
+func (m *WorkerManager) recordFallbackActivation(ctx context.Context, primaryCfg SessionConfig, turnSeq int, fromCfg, toCfg SessionConfig, fallbackIdx int, reason string) {
+	if m == nil {
+		return
+	}
+	trimmedReason := strings.TrimSpace(reason)
+	if len(trimmedReason) > 240 {
+		trimmedReason = procutil.TruncateUTF8Bytes(trimmedReason, 240)
+	}
+	target := toCfg.ModelID
+	if toCfg.EngineID != "" {
+		target = toCfg.EngineID + "/" + toCfg.ModelID
+	}
+	if toCfg.Effort != "" {
+		target += " (" + toCfg.Effort + ")"
+	}
+	from := fromCfg.ModelID
+	if fromCfg.EngineID != "" {
+		from = fromCfg.EngineID + "/" + fromCfg.ModelID
+	}
+	summary := fmt.Sprintf("Model fallback #%d: %s -> %s", fallbackIdx, from, target)
+	if trimmedReason != "" {
+		summary += " (" + trimmedReason + ")"
+	}
+	summary = procutil.TruncateUTF8Bytes(summary, db.MaxEventSummaryBytes)
+	nowUnix := time.Now().Unix()
+	if m.clock != nil {
+		nowUnix = m.clock.Now().Unix()
+	}
+	var seq int64
+	if m.store != nil && !primaryCfg.Ephemeral {
+		insertedSeq, err := m.store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   primaryCfg.SessionID,
+			TurnSeq:     turnSeq,
+			Layer:       1,
+			Kind:        "state_delta",
+			SummaryText: summary,
+			CreatedAt:   nowUnix,
+		})
+		if err != nil {
+			log.Printf("acp: record fallback activation event for %s: %v", primaryCfg.SessionID, err)
+		} else {
+			seq = insertedSeq
+		}
+	}
+	if m.bus != nil {
+		m.bus.Publish(notify.Event{
+			Seq:       seq,
+			SessionID: primaryCfg.SessionID,
+			TurnSeq:   turnSeq,
+			Layer:     1,
+			Kind:      "state_delta",
+			Summary:   summary,
+			CreatedAt: nowUnix,
+		})
+	}
 }
 
 func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, engineID, modelID string, ephemeral bool) quota.WaitOptions {
@@ -1073,6 +1333,23 @@ func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, 
 		}
 	}
 	return opts
+}
+
+// discardSteersForTurn closes the mid-turn steer window and drops any queued steers
+// without preserving them for a retry, because the turn must never be replayed.
+func (m *WorkerManager) discardSteersForTurn(turnCtx context.Context, ms *managedSession, cfg SessionConfig, acpSID string) {
+	ms.steerMu.Lock()
+	ms.acceptingSteer = false
+	cerr := CleanupSteerQueueOnly(context.WithoutCancel(turnCtx), cfg.RuntimeDir, cfg.SteerDir, acpSID)
+	ms.steerMu.Unlock()
+	if cerr != nil && m.bus != nil {
+		m.bus.PublishEphemeral(notify.Event{
+			SessionID: cfg.SessionID,
+			Kind:      "warning",
+			Summary:   cerr.Error(),
+			CreatedAt: m.clock.Now().Unix(),
+		})
+	}
 }
 
 func (m *WorkerManager) preserveSteersForRetry(turnCtx context.Context, ms *managedSession, cfg SessionConfig, acpSID string) {
@@ -1316,6 +1593,22 @@ func resolveReanchorVars(cfg SessionConfig, req TurnRequest) map[string]string {
 		}
 	}
 	return vars
+}
+
+// activeTurnHasToolCalls reports whether the live turn state already recorded at least one
+// tool call for the running turn. It backs the no-replay latch as a belt-and-braces signal:
+// a subprocess driver can surface a mid-turn error whose SessionPromptResult carries no
+// ToolCalls even though the streamed tool_call notifications already ran side-effecting tools.
+func (m *WorkerManager) activeTurnHasToolCalls(ms *managedSession) bool {
+	if ms == nil {
+		return false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.activeTurn == nil {
+		return false
+	}
+	return len(ms.activeTurn.tools) > 0
 }
 
 func isRetryableTurnErr(err error) bool {

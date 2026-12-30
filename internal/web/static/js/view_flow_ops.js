@@ -6209,9 +6209,18 @@
         json: {}
       }).then((res) => {
         tasksGCRunning = false;
-        const blobs = Number((res && res.blobs_deleted) || 0);
+        const blobs = Number((res && res.blobs_deleted) || 0) + Number((res && res.orphan_blobs_deleted) || 0);
         const checkpoints = Number((res && res.checkpoints_pruned) || 0);
-        showToast(tr('tasks.gc_done_toast', 'Maintenance complete: {blobs} blobs removed, {checkpoints} checkpoints pruned', 'メンテナンス完了: ブロブ {blobs} 件削除、チェックポイント {checkpoints} 件整理', { blobs, checkpoints }));
+        const reclaimedBytes = Number((res && res.gocache_pruned_bytes) || 0) + Number((res && res.cache_pruned_bytes) || 0) + Number((res && res.orphan_dirs_bytes) || 0) + Number((res && res.orphan_blobs_bytes) || 0);
+        const baseMsg = tr('tasks.gc_done_toast', 'Maintenance complete: {blobs} blobs removed, {checkpoints} checkpoints pruned', 'メンテナンス完了: ブロブ {blobs} 件削除、チェックポイント {checkpoints} 件整理', { blobs, checkpoints });
+        if (reclaimedBytes > 0) {
+          const mb = reclaimedBytes >= 1024 * 1024
+            ? `${(reclaimedBytes / (1024 * 1024)).toFixed(1)} MiB`
+            : `${Math.max(1, Math.round(reclaimedBytes / 1024))} KiB`;
+          showToast(`${baseMsg} (${mb})`);
+        } else {
+          showToast(baseMsg);
+        }
         renderTasksView();
       }).catch((err) => {
         tasksGCRunning = false;

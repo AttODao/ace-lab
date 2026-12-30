@@ -4475,3 +4475,190 @@ func TestSwarmPhase1LateWrapUpSteerNeverLeaksToPhase2Anchor(t *testing.T) {
 		}
 	}
 }
+func TestSwarmSweepExpiredRunsWithTTL(t *testing.T) {
+	ctx := context.Background()
+	h := newTestSwarmHarness(t, nil, nil)
+	nowUnix := h.clock.Now().Unix()
+
+	insertRun := func(id, status string, completedAt *int64) {
+		t.Helper()
+		if _, err := h.dbStore.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_runs (
+				id, kind, preset, title, goal, worktree_path, status,
+				created_at, finished_at
+			) VALUES (?, 'review', 'review', 'TTL Run', 'ttl test', ?, ?, ?, ?);`,
+			id, h.repoDir, status, nowUnix-100000, completedAt,
+		); err != nil {
+			t.Fatalf("insert swarm run %s: %v", id, err)
+		}
+	}
+
+	oldDone := nowUnix - 48*3600  // 48h old
+	freshDone := nowUnix - 6*3600 // 6h old
+	insertRun("sw-old", StatusDone, &oldDone)
+	insertRun("sw-fresh", StatusDone, &freshDone)
+	insertRun("sw-active", StatusRunning, nil)
+
+	// Default config RetentionHours is 168h -> 0 override sweeps nothing.
+	if n, err := h.engine.SweepExpiredRunsWithTTL(ctx, 0); err != nil || n != 0 {
+		t.Fatalf("SweepExpiredRunsWithTTL(0) = (%d, %v), want (0, nil)", n, err)
+	}
+
+	// Custom 24h TTL sweeps only sw-old, keeping sw-fresh and sw-active.
+	if n, err := h.engine.SweepExpiredRunsWithTTL(ctx, 24*3600); err != nil || n != 1 {
+		t.Fatalf("SweepExpiredRunsWithTTL(24h) = (%d, %v), want (1, nil)", n, err)
+	}
+	var ids []string
+	rows, err := h.dbStore.Reader().QueryContext(ctx, `SELECT id FROM swarm_runs ORDER BY id ASC;`)
+	if err != nil {
+		t.Fatalf("query swarm_runs: %v", err)
+	}
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			t.Fatalf("scan swarm_run: %v (close=%v)", serr, rows.Close())
+		}
+		ids = append(ids, id)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		t.Fatalf("iter swarm_runs: %v (close=%v)", rerr, rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close swarm_runs: %v", cerr)
+	}
+	if !slices.Equal(ids, []string{"sw-active", "sw-fresh"}) {
+		t.Fatalf("remaining swarm runs = %v, want [sw-active sw-fresh]", ids)
+	}
+}
+
+func TestSwarmAnchorSlotNoFallbackAndExplicitFallbacks(t *testing.T) {
+	ctx := context.Background()
+	noopHandler := func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "unused"}, nil
+	}
+
+	t.Run("noFallback_suppresses_quota_bucket_fallback", func(t *testing.T) {
+		h := newTestSwarmHarness(t, noopHandler, func(_ *Options, qg *stubQuotaGuard) {
+			qg.checks["eng-primary|model-fast"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "primary-bucket", Reason: "quota exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+				Bucket:         "primary-bucket",
+				FallbackEngine: "eng-fallback",
+				FallbackModel:  "model-fallback",
+			}
+		})
+
+		plans := []resolvedMemberPlan{{
+			memberID:   "lens-nofb",
+			roleKind:   RoleLens,
+			engineID:   "eng-primary",
+			modelID:    "model-fast",
+			effort:     "low",
+			noFallback: true,
+		}}
+		out, _, rerouted, err := h.engine.applyCollapsedQuotaFallback(ctx, plans, nil, 2)
+		if !errors.Is(err, quota.ErrQuotaExhausted) {
+			t.Fatalf("applyCollapsedQuotaFallback err = %v, want quota.ErrQuotaExhausted", err)
+		}
+		if rerouted != 0 || len(out) != 0 {
+			t.Fatalf("noFallback lens was rerouted or kept despite quota block: rerouted=%d out=%+v", rerouted, out)
+		}
+	})
+
+	t.Run("explicit_slot_fallbacks_take_precedence_over_quota_bucket", func(t *testing.T) {
+		h := newTestSwarmHarness(t, noopHandler, func(_ *Options, qg *stubQuotaGuard) {
+			qg.checks["eng-primary|model-fast"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "primary-bucket", Reason: "quota exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.checks["eng-fb1|model-fb1"] = struct {
+				st  quota.Status
+				err error
+			}{
+				st:  quota.Status{Allowed: false, Bucket: "fb1-bucket", Reason: "fb1 exhausted"},
+				err: quota.ErrQuotaExhausted,
+			}
+			qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+				Bucket:         "primary-bucket",
+				FallbackEngine: "eng-fallback",
+				FallbackModel:  "model-fallback",
+			}
+		})
+
+		plans := []resolvedMemberPlan{{
+			memberID: "lens-slotfb",
+			roleKind: RoleLens,
+			engineID: "eng-primary",
+			modelID:  "model-fast",
+			effort:   "high",
+			fallbacks: []acp.FallbackCandidate{
+				{EngineID: "eng-fb1", ModelID: "model-fb1", Effort: "medium", Profile: config.ModelBehaviorProfile{ProfileID: "ro"}},
+				{EngineID: "eng-fb2", ModelID: "model-fb2", Effort: "low", Profile: config.ModelBehaviorProfile{ProfileID: "ro"}},
+			},
+		}}
+		out, _, rerouted, err := h.engine.applyCollapsedQuotaFallback(ctx, plans, nil, 2)
+		if err != nil {
+			t.Fatalf("applyCollapsedQuotaFallback err: %v", err)
+		}
+		if rerouted != 1 || len(out) != 1 {
+			t.Fatalf("rerouted=%d len(out)=%d, want (1, 1)", rerouted, len(out))
+		}
+		if out[0].engineID != "eng-fb2" || out[0].modelID != "model-fb2" || out[0].effort != "low" || len(out[0].fallbacks) != 0 {
+			t.Fatalf("rerouted plan = %+v, want eng-fb2/model-fb2@low with 0 remaining fallbacks", out[0])
+		}
+	})
+
+	t.Run("swarm_anchor_slot_overrides_explore_anchor", func(t *testing.T) {
+		var seenAnchorModel, seenAnchorEffort string
+		var seenAnchorFallbacks int
+		h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.Contains(call.SessionID, "anchor") {
+				seenAnchorModel = call.ModelID
+				seenAnchorEffort = call.Effort
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: `{"summary":"ok","findings":[]}`}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-fallback", Model: "model-fallback", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-primary", Model: "model-fast", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium"}, DefaultEffort: "low"},
+			}
+			opts.SettingsProvider = func() config.UserSettings {
+				s := config.DefaultUserSettings()
+				s.FeatureModels[config.FeatureSlotSwarmAnchor] = config.FeatureModelOverride{
+					Engine: "eng-fallback", Model: "model-fallback", BehaviorProfile: "prof-default", Effort: "low",
+					Fallbacks: []config.FallbackTarget{{Engine: "eng-primary", Model: "model-fast", BehaviorProfile: "prof-default", Effort: "medium"}},
+				}
+				return s
+			}
+		})
+		if got := featureSlotForMember(RoleAnchor, false); got != config.FeatureSlotSwarmAnchor {
+			t.Fatalf("featureSlotForMember(RoleAnchor, isReview=false) = %q, want %q", got, config.FeatureSlotSwarmAnchor)
+		}
+		if got := featureSlotForMember(RoleAnchor, true); got != config.FeatureSlotReview {
+			t.Fatalf("featureSlotForMember(RoleAnchor, isReview=true) = %q, want %q", got, config.FeatureSlotReview)
+		}
+		if got := featureSlotForMember(RoleLens, false); got != config.FeatureSlotSwarmLens {
+			t.Fatalf("featureSlotForMember(RoleLens, isReview=false) = %q, want %q", got, config.FeatureSlotSwarmLens)
+		}
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "anchor-1", Title: "Explore Anchor", Role: string(config.RoleArchitect),
+		}, RoleAnchor, "explore", false, 20, specExplicit{})
+		if err != nil {
+			t.Fatalf("resolveMemberTemplate(explore anchor): %v", err)
+		}
+		seenAnchorModel = plan.modelID
+		seenAnchorEffort = plan.effort
+		seenAnchorFallbacks = len(plan.fallbacks)
+		if seenAnchorModel != "model-fallback" || seenAnchorEffort != "low" || seenAnchorFallbacks != 1 {
+			t.Fatalf("explore anchor resolved = (%s, %s, fallbacks=%d), want (model-fallback, low, 1)", seenAnchorModel, seenAnchorEffort, seenAnchorFallbacks)
+		}
+	})
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/server"
 )
 
 func ctlCommands() []cliCommand {
@@ -460,16 +461,27 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	}
 
 	resolvedData := strings.TrimSpace(*dataDir)
-	if resolvedData == "" && strings.TrimSpace(*configDir) != "" {
-		dcfg, err := config.LoadDaemonConfig(filepath.Join(*configDir, "config.toml"))
+	var dcfg config.DaemonConfig
+	if strings.TrimSpace(*configDir) != "" {
+		loaded, err := config.ResolveDaemonConfigWithPlugins(*configDir, pluginDirs)
 		if err != nil {
-			return fmt.Errorf("ctl gc: %w", err)
+			if resolvedData == "" {
+				return fmt.Errorf("ctl gc: %w", err)
+			}
+		} else {
+			dcfg = loaded
+			if resolvedData == "" {
+				resolvedData = dcfg.DataDir
+			}
 		}
-		resolvedData = dcfg.DataDir
 	}
 	if resolvedData == "" {
 		resolvedData = defaultDataDir()
 	}
+	// Offline GC may target a data dir different from the configured one, so protected
+	// cache-root checks must be evaluated against the effective data dir actually in use.
+	effCfg := dcfg
+	effCfg.DataDir = resolvedData
 	blobStore, err := blobs.NewStore(filepath.Join(resolvedData, "blobs"))
 	if err != nil {
 		return err
@@ -484,29 +496,156 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 			retErr = errors.Join(retErr, cerr)
 		}
 	}()
-	blobsDeleted, err := store.GCUnreferencedBlobs(ctx, time.Now().Unix(), db.DefaultBlobGCGraceSec)
+	userSettings, _, uerr := store.LoadUserSettings(ctx)
+	if uerr != nil {
+		log.Printf("ctl gc: load persisted user settings (using defaults): %v", uerr)
+		userSettings = config.DefaultUserSettings()
+	}
+	now := time.Now()
+	nowUnix := now.Unix()
+	blobGraceSec := config.EffectiveBlobGCGraceSec(userSettings)
+	cacheRetention := time.Duration(config.EffectiveCacheRetentionSec(userSettings)) * time.Second
+
+	blobsDeleted, err := store.GCUnreferencedBlobs(ctx, nowUnix, blobGraceSec)
 	if err != nil {
 		return err
+	}
+	staleUploadsDeleted, serr := blobStore.SweepStaleUploads(blobs.DefaultStaleUploadMaxAge, now)
+	if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+		log.Printf("ctl gc: sweep stale uploads: %v", serr)
+	}
+	orphanBlobsDeleted, orphanBlobsBytes, oerr := store.GCOrphanedBlobFiles(ctx, nowUnix, blobGraceSec)
+	if oerr != nil {
+		log.Printf("ctl gc: gc orphaned blob files: %v", oerr)
 	}
 	if err := store.RebuildFTS(ctx); err != nil {
 		return err
 	}
+	outboxRetentionSec := blobGraceSec
+	if outboxRetentionSec < 7*86400 {
+		outboxRetentionSec = 7 * 86400
+	}
+	outboxPruned, perr := store.PruneResolvedOutbox(ctx, nowUnix-outboxRetentionSec)
+	if perr != nil {
+		log.Printf("ctl gc: prune resolved outbox: %v", perr)
+	}
 	var gocachePrunedFiles int
 	var gocachePrunedBytes int64
-	if cacheDir := goCacheDir(); cacheDir != "" {
-		pf, pb, perr := procutil.PruneGoBuildCache(cacheDir, 7*24*time.Hour, time.Now())
-		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
-			log.Printf("ctl gc: prune go build cache %s: %v", cacheDir, perr)
+	cacheDir := goCacheDir()
+	if cacheDir != "" {
+		pf, pb, gerr := procutil.PruneGoBuildCache(cacheDir, cacheRetention, now)
+		if gerr != nil && !errors.Is(gerr, os.ErrNotExist) {
+			log.Printf("ctl gc: prune go build cache %s: %v", cacheDir, gerr)
 		}
 		gocachePrunedFiles = pf
 		gocachePrunedBytes = pb
 	}
+	var cachePrunedFiles int
+	var cachePrunedBytes int64
+	seenCache := make(map[string]bool)
+	if cacheDir != "" {
+		seenCache[filepath.Clean(cacheDir)] = true
+	}
+	for _, rawDir := range dcfg.CachePruneDirs {
+		expanded := procutil.ExpandHomePath(rawDir)
+		if expanded == "" || seenCache[expanded] || procutil.IsUnsafeCachePruneRoot(expanded) {
+			continue
+		}
+		if isProtected, reason := config.IsProtectedCachePrunePath(&effCfg, expanded); isProtected {
+			log.Printf("ctl gc: skip protected cache prune dir %s (%s)", expanded, reason)
+			continue
+		}
+		seenCache[expanded] = true
+		pf, pb, cerr := procutil.PruneCacheDir(expanded, cacheRetention, now)
+		if cerr != nil && !errors.Is(cerr, os.ErrNotExist) {
+			log.Printf("ctl gc: prune cache dir %s: %v", expanded, cerr)
+		}
+		cachePrunedFiles += pf
+		cachePrunedBytes += pb
+	}
+	var orphanDirsPruned int
+	var orphanDirsBytes int64
+	if liveIDs, lerr := store.ListLiveSessionIDs(ctx); lerr == nil {
+		liveNames := make(map[string]bool, len(liveIDs)*2)
+		for sid := range liveIDs {
+			liveNames[sid] = true
+			liveNames[acp.SanitizeSessionID(sid)] = true
+		}
+		if n, b, rerr := procutil.PruneOrphanSubdirs(filepath.Join(resolvedData, "scratch"), liveNames, cacheRetention, now); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			log.Printf("ctl gc: prune orphan scratch dirs: %v", rerr)
+		} else {
+			orphanDirsPruned += n
+			orphanDirsBytes += b
+		}
+		if rd := strings.TrimSpace(dcfg.RuntimeDir); rd != "" {
+			for _, sub := range []string{"add-dirs", "ephemeral"} {
+				if n, b, rerr := procutil.PruneOrphanSubdirs(filepath.Join(rd, sub), liveNames, cacheRetention, now); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					log.Printf("ctl gc: prune orphan runtime %s dirs: %v", sub, rerr)
+				} else {
+					orphanDirsPruned += n
+					orphanDirsBytes += b
+				}
+			}
+		}
+	}
+	if liveWTs, werr := store.ListLiveWorktreePaths(ctx); werr == nil {
+		flowScratchRoot := filepath.Join(resolvedData, "worktrees", "_scratch")
+		cleanFlowScratch := filepath.Clean(flowScratchRoot)
+		liveFlowScratch := make(map[string]bool)
+		for _, wt := range liveWTs {
+			cleanWT := filepath.Clean(wt)
+			if strings.HasPrefix(cleanWT, cleanFlowScratch+string(filepath.Separator)) {
+				rel, rerr := filepath.Rel(cleanFlowScratch, cleanWT)
+				if rerr == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, "..") {
+					first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+					if first != "" {
+						liveFlowScratch[first] = true
+					}
+				}
+			}
+		}
+		if n, b, rerr := procutil.PruneOrphanSubdirs(flowScratchRoot, liveFlowScratch, cacheRetention, now); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			log.Printf("ctl gc: prune orphan flow scratch dirs: %v", rerr)
+		} else {
+			orphanDirsPruned += n
+			orphanDirsBytes += b
+		}
+		projRoots := make(map[string]string)
+		if rows, qerr := store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`); qerr == nil {
+			for rows.Next() {
+				var pid, rp string
+				if serr := rows.Scan(&pid, &rp); serr == nil && strings.TrimSpace(pid) != "" && strings.TrimSpace(rp) != "" {
+					projRoots[strings.TrimSpace(pid)] = strings.TrimSpace(rp)
+				}
+			}
+			if cerr := rows.Close(); cerr != nil {
+				log.Printf("ctl gc: close project roots rows: %v", cerr)
+			}
+		}
+		if n, b, werr := server.PruneOrphanManagedWorktrees(ctx, filepath.Join(resolvedData, "worktrees"), liveWTs, projRoots, cacheRetention, now); werr != nil && !errors.Is(werr, os.ErrNotExist) {
+			log.Printf("ctl gc: prune orphan managed worktrees: %v", werr)
+		} else {
+			orphanDirsPruned += n
+			orphanDirsBytes += b
+		}
+	}
+	if werr := store.CheckpointWAL(ctx); werr != nil {
+		log.Printf("ctl gc: wal checkpoint: %v", werr)
+	}
 	out, merr := json.Marshal(map[string]any{
-		"blobs_deleted":        blobsDeleted,
-		"checkpoints_pruned":   0,
-		"fts_rebuilt":          true,
-		"gocache_pruned_files": gocachePrunedFiles,
-		"gocache_pruned_bytes": gocachePrunedBytes,
+		"blobs_deleted":         blobsDeleted,
+		"stale_uploads_deleted": staleUploadsDeleted,
+		"orphan_blobs_deleted":  orphanBlobsDeleted,
+		"orphan_blobs_bytes":    orphanBlobsBytes,
+		"checkpoints_pruned":    0,
+		"fts_rebuilt":           true,
+		"outbox_pruned":         outboxPruned,
+		"gocache_pruned_files":  gocachePrunedFiles,
+		"gocache_pruned_bytes":  gocachePrunedBytes,
+		"cache_pruned_files":    cachePrunedFiles,
+		"cache_pruned_bytes":    cachePrunedBytes,
+		"orphan_dirs_pruned":    orphanDirsPruned,
+		"orphan_dirs_bytes":     orphanDirsBytes,
 	})
 	if merr != nil {
 		return merr

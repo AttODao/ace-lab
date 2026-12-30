@@ -573,10 +573,124 @@ func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retention
 	return purged, nil
 }
 
+// sessionAutoArchivedAtKey is the app_settings key holding a JSON map of
+// session ID -> unix timestamp recording when AutoArchiveExpiredSessions flipped the
+// session into attention_state='archived'.
+//
+// Auto-archiving deliberately preserves sessions.updated_at (activity timestamps stay
+// truthful), so the archived-session purge cannot use updated_at alone as the retention
+// anchor: a session that was idle for a long time and archived moments ago would look
+// immediately expired. This ledger supplies the effective archive timestamp.
+const sessionAutoArchivedAtKey = "session_auto_archived_at_v1"
+
+// loadSessionAutoArchivedAtTx reads the auto-archive timestamp ledger inside tx.
+// A missing row or an undecodable payload yields an empty map so a corrupt value can
+// never wedge the auto-archive/purge janitors.
+func loadSessionAutoArchivedAtTx(ctx context.Context, tx *sql.Tx) (map[string]int64, error) {
+	var raw string
+	qerr := tx.QueryRowContext(ctx, `SELECT value_json FROM app_settings WHERE key = ?;`, sessionAutoArchivedAtKey).Scan(&raw)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return map[string]int64{}, nil
+	}
+	if qerr != nil {
+		return nil, fmt.Errorf("db: load %s: %w", sessionAutoArchivedAtKey, qerr)
+	}
+	out := map[string]int64{}
+	if uerr := json.Unmarshal([]byte(raw), &out); uerr != nil || out == nil {
+		return map[string]int64{}, nil
+	}
+	return out, nil
+}
+
+// saveSessionAutoArchivedAtTx persists the auto-archive timestamp ledger inside tx,
+// deleting the row when the ledger is empty.
+func saveSessionAutoArchivedAtTx(ctx context.Context, tx *sql.Tx, nowUnix int64, ledger map[string]int64) error {
+	if len(ledger) == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?;`, sessionAutoArchivedAtKey); err != nil {
+			return fmt.Errorf("db: clear %s: %w", sessionAutoArchivedAtKey, err)
+		}
+		return nil
+	}
+	payload, err := json.Marshal(ledger)
+	if err != nil {
+		return fmt.Errorf("db: marshal %s: %w", sessionAutoArchivedAtKey, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO app_settings(key, value_json, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
+		sessionAutoArchivedAtKey, string(payload), nowUnix,
+	); err != nil {
+		return fmt.Errorf("db: save %s: %w", sessionAutoArchivedAtKey, err)
+	}
+	return nil
+}
+
+// archivedSessionIDSetTx returns the set of session IDs currently in attention_state='archived'.
+func archivedSessionIDSetTx(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM sessions WHERE attention_state = 'archived';`)
+	if err != nil {
+		return nil, fmt.Errorf("db: query archived session ids: %w", err)
+	}
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan archived session id: %w", serr), cerr)
+		}
+		out[id] = true
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate archived session ids: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close archived session id rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// reconcileAutoArchivedTimestampsTx builds the next auto-archive timestamp ledger inside tx:
+// entries survive only for sessions that are still archived (pruning purged, deleted, and
+// unarchived IDs), and every session archived in the current pass is stamped with nowUnix.
+func reconcileAutoArchivedTimestampsTx(ctx context.Context, tx *sql.Tx, prev map[string]int64, archivedNow []string, nowUnix int64) (map[string]int64, error) {
+	stillArchived, err := archivedSessionIDSetTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	next := make(map[string]int64, len(prev))
+	for id, ts := range prev {
+		if stillArchived[id] {
+			next[id] = ts
+		}
+	}
+	for _, id := range archivedNow {
+		next[id] = nowUnix
+	}
+	return next, nil
+}
+
+// autoArchivedTimestampsEqual reports whether two auto-archive ledgers hold identical entries.
+func autoArchivedTimestampsEqual(a, b map[string]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, ts := range a {
+		other, ok := b[id]
+		if !ok || other != ts {
+			return false
+		}
+	}
+	return true
+}
+
 // AutoArchiveExpiredSessions transitions non-flow idle sessions whose updated_at <= nowUnix - retentionSec
 // (without pending prompt_queue items and without an active queued/running flow run via active_flow_run_id
 // or origin_session_id) to attention_state='archived' without overwriting updated_at, resolving any open
-// outbox_notifications for each archived session in the same transaction.
+// outbox_notifications for each archived session in the same transaction. The archive timestamp of every
+// archived session is recorded in the app_settings "session_auto_archived_at_v1" ledger (pruning IDs that
+// are no longer archived) so PurgeExpiredArchivedSessions can measure retention from the archive instant.
 // When retentionSec <= 0, auto-archiving is disabled and it returns (nil, nil) with zero DB mutations.
 func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retentionSec int64) (archived []string, retErr error) {
 	if retentionSec <= 0 {
@@ -589,6 +703,11 @@ func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retenti
 		return nil, fmt.Errorf("db: begin AutoArchiveExpiredSessions tx: %w", err)
 	}
 	defer rollbackInto(tx, &retErr)
+
+	autoArchivedAt, err := loadSessionAutoArchivedAtTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id
@@ -670,10 +789,257 @@ func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retenti
 		archived = append(archived, id)
 	}
 
+	nextAutoArchived, err := reconcileAutoArchivedTimestampsTx(ctx, tx, autoArchivedAt, archived, nowUnix)
+	if err != nil {
+		return nil, err
+	}
+	if !autoArchivedTimestampsEqual(autoArchivedAt, nextAutoArchived) {
+		if serr := saveSessionAutoArchivedAtTx(ctx, tx, nowUnix, nextAutoArchived); serr != nil {
+			return nil, serr
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("db: commit AutoArchiveExpiredSessions tx: %w", err)
 	}
 	return archived, nil
+}
+
+// PurgedArchivedSession identifies a deleted archived session for post-commit worktree,
+// scratch, checkpoint ref, runtime dir, and worker cleanup.
+type PurgedArchivedSession struct {
+	ID               string
+	PrimaryProjectID *string
+	WorktreePath     string
+	GitBranch        *string
+	ACPSessionRef    *string
+}
+
+// archivedPurgeCandidate pairs a purgeable archived session row with its updated_at so the
+// expiry decision can be made against the effective archive timestamp.
+type archivedPurgeCandidate struct {
+	PurgedArchivedSession
+	updatedAt int64
+}
+
+// PurgeExpiredArchivedSessions transactionally deletes archived sessions whose effective
+// archive timestamp (max(updated_at, auto-archived ledger stamp)) <= nowUnix - retentionSec
+// and that have no pending prompt_queue items,
+// no active (queued/running) flow runs (via active_flow_run_id or origin_session_id),
+// and no active (queued/running/adjudicating/synthesizing) swarm runs, resolving open
+// outbox_notifications in the same transaction.
+// Purged, deleted, and unarchived session IDs are pruned from the auto-archived ledger in
+// the same transaction.
+// When retentionSec <= 0, auto-purging is disabled and it returns (nil, nil) with zero DB mutations.
+func (s *Store) PurgeExpiredArchivedSessions(ctx context.Context, nowUnix, retentionSec int64) (purged []PurgedArchivedSession, retErr error) {
+	if retentionSec <= 0 {
+		return nil, nil
+	}
+	cutoff := nowUnix - retentionSec
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("db: begin PurgeExpiredArchivedSessions tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	autoArchivedAt, err := loadSessionAutoArchivedAtTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, primary_project_id, COALESCE(worktree_path, ''), git_branch, acp_session_ref, updated_at
+		FROM sessions
+		WHERE attention_state = 'archived'
+		  AND NOT EXISTS (
+			SELECT 1 FROM prompt_queue pq
+			WHERE pq.session_id = sessions.id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM flow_runs r
+			WHERE (r.id = sessions.active_flow_run_id OR r.origin_session_id = sessions.id)
+			  AND r.status IN ('queued', 'running')
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM flow_nodes fn
+			JOIN flow_runs r ON r.id = fn.run_id
+			WHERE fn.worker_session_id = sessions.id
+			  AND r.status IN ('queued', 'running')
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM swarm_runs sr
+			WHERE sr.origin_session_id = sessions.id
+			  AND sr.status IN ('queued', 'running', 'adjudicating', 'synthesizing')
+			 )
+			ORDER BY id ASC;`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: query expired archived sessions: %w", err)
+	}
+	var candidates []archivedPurgeCandidate
+	for rows.Next() {
+		var cand archivedPurgeCandidate
+		var primaryProj, gitBranch, acpRef sql.NullString
+		if serr := rows.Scan(&cand.ID, &primaryProj, &cand.WorktreePath, &gitBranch, &acpRef, &cand.updatedAt); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan expired archived session: %w", serr), cerr)
+		}
+		// Auto-archiving preserves sessions.updated_at, so retention must be measured from the
+		// later of updated_at and the recorded auto-archive stamp.
+		effectiveArchivedAt := cand.updatedAt
+		if autoTS, ok := autoArchivedAt[cand.ID]; ok && autoTS > effectiveArchivedAt {
+			effectiveArchivedAt = autoTS
+		}
+		if effectiveArchivedAt > cutoff {
+			continue
+		}
+		if primaryProj.Valid && primaryProj.String != "" {
+			v := primaryProj.String
+			cand.PrimaryProjectID = &v
+		}
+		if gitBranch.Valid && gitBranch.String != "" {
+			v := gitBranch.String
+			cand.GitBranch = &v
+		}
+		if acpRef.Valid && acpRef.String != "" {
+			v := acpRef.String
+			cand.ACPSessionRef = &v
+		}
+		candidates = append(candidates, cand)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate expired archived sessions: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close expired archived session rows: %w", cerr)
+	}
+
+	for _, cand := range candidates {
+		res, derr := tx.ExecContext(ctx, `
+			DELETE FROM sessions
+			WHERE id = ?
+			  AND attention_state = 'archived'
+			  AND updated_at <= ?
+			  AND NOT EXISTS (
+				SELECT 1 FROM prompt_queue pq
+				WHERE pq.session_id = sessions.id
+			  )
+			  AND NOT EXISTS (
+				SELECT 1 FROM flow_runs r
+				WHERE (r.id = sessions.active_flow_run_id OR r.origin_session_id = sessions.id)
+				  AND r.status IN ('queued', 'running')
+			  )
+			  AND NOT EXISTS (
+				SELECT 1 FROM flow_nodes fn
+				JOIN flow_runs r ON r.id = fn.run_id
+				WHERE fn.worker_session_id = sessions.id
+				  AND r.status IN ('queued', 'running')
+			  )
+			  AND NOT EXISTS (
+				SELECT 1 FROM swarm_runs sr
+				WHERE sr.origin_session_id = sessions.id
+				  AND sr.status IN ('queued', 'running', 'adjudicating', 'synthesizing')
+			  );`,
+			cand.ID, cutoff,
+		)
+		if derr != nil {
+			return nil, fmt.Errorf("db: delete expired archived session %s: %w", cand.ID, derr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return nil, fmt.Errorf("db: expired archived session rows affected %s: %w", cand.ID, aerr)
+		}
+		if n != 1 {
+			continue
+		}
+		if _, oerr := tx.ExecContext(ctx, `
+			UPDATE outbox_notifications
+			SET resolved_at = ?
+			WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+			nowUnix, "session:"+cand.ID,
+		); oerr != nil {
+			return nil, fmt.Errorf("db: resolve outbox for expired archived session %s: %w", cand.ID, oerr)
+		}
+		purged = append(purged, cand.PurgedArchivedSession)
+	}
+
+	nextAutoArchived, err := reconcileAutoArchivedTimestampsTx(ctx, tx, autoArchivedAt, nil, nowUnix)
+	if err != nil {
+		return nil, err
+	}
+	if !autoArchivedTimestampsEqual(autoArchivedAt, nextAutoArchived) {
+		if serr := saveSessionAutoArchivedAtTx(ctx, tx, nowUnix, nextAutoArchived); serr != nil {
+			return nil, serr
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("db: commit PurgeExpiredArchivedSessions tx: %w", err)
+	}
+	return purged, nil
+}
+
+// ListLiveSessionIDs returns the set of all session IDs currently persisted in core.db.
+func (s *Store) ListLiveSessionIDs(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.reader.QueryContext(ctx, `SELECT id FROM sessions;`)
+	if err != nil {
+		return nil, fmt.Errorf("db: list live session ids: %w", err)
+	}
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan live session id: %w", serr), cerr)
+		}
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			out[trimmed] = true
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate live session ids: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close live session id rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// ListLiveWorktreePaths returns all non-empty worktree_path values currently referenced
+// by sessions, flow_nodes, or swarm_runs.
+func (s *Store) ListLiveWorktreePaths(ctx context.Context) ([]string, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT DISTINCT worktree_path FROM sessions WHERE worktree_path != ''
+		UNION
+		SELECT DISTINCT worktree_path FROM flow_nodes WHERE worktree_path IS NOT NULL AND worktree_path != ''
+		UNION
+		SELECT DISTINCT worktree_path FROM swarm_runs WHERE worktree_path != '';`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: list live worktree paths: %w", err)
+	}
+	var out []string
+	for rows.Next() {
+		var p string
+		if serr := rows.Scan(&p); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan live worktree path: %w", serr), cerr)
+		}
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate live worktree paths: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close live worktree path rows: %w", cerr)
+	}
+	return out, nil
 }
 
 // CountExecutedFlowNodes returns the number of flow_nodes in runID whose status indicates

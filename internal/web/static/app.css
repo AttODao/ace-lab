@@ -4876,10 +4876,55 @@ ol.md-list ol.md-list ol.md-list {
   opacity: 0.55;
   cursor: not-allowed;
 }
+.settings-picker-btn.is-muted {
+  color: var(--ef-fg-dim);
+}
 .settings-picker-btn-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.settings-model-row {
+  gap: 10px;
+}
+.settings-model-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-model-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.settings-model-tier {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.settings-model-tier-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ef-fg-dim);
+  min-width: 88px;
+  flex-shrink: 0;
+}
+.settings-model-tier.is-primary .settings-model-tier-label {
+  color: var(--ef-fg);
+}
+.settings-model-tier-ctrl {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
 }
 
 .num-stepper {
@@ -5171,6 +5216,15 @@ ol.md-list ol.md-list ol.md-list {
 .settings-quota-bar-fill.is-err { background: var(--ef-red); }
 
 /* ===== Multi-Agent Swarm View (#view-swarm) ===== */
+#view-swarm > .page-scroll {
+  scrollbar-gutter: stable;
+}
+.swarm-view-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
 .swarm-run-pills {
   display: flex;
   flex-wrap: wrap;
@@ -5262,6 +5316,9 @@ ol.md-list ol.md-list ol.md-list {
   color: var(--ef-fg-dim);
   font-size: 11.5px;
   line-height: 1.48;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
 }
 .swarm-sev-group {
   display: flex;
@@ -5324,13 +5381,16 @@ ol.md-list ol.md-list ol.md-list {
 .swarm-details[open] > summary {
   border-bottom: 1px solid var(--hairline);
 }
-.swarm-details > .surface-list {
+.swarm-details > .surface-list,
+.swarm-details > .swarm-details-body > .surface-list {
   border-radius: 0;
 }
-.swarm-details > .section-block {
+.swarm-details > .section-block,
+.swarm-details > .swarm-details-body > .section-block {
   padding: 12px 14px;
 }
-.swarm-details > .surface-empty {
+.swarm-details > .surface-empty,
+.swarm-details > .swarm-details-body > .surface-empty {
   padding: 14px;
 }
 

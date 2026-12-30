@@ -378,7 +378,7 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 			return err
 		}
 		if req.RunGC {
-			pruned, gerr := m.gcSessionRefsLocked(ctx, req.WorktreePath, req.SessionID, safeSID, nowUnix)
+			pruned, gerr := m.gcSessionRefsLocked(ctx, req.WorktreePath, req.SessionID, safeSID, nowUnix, 0)
 			if gerr != nil {
 				return gerr
 			}
@@ -400,6 +400,12 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 // GCRefs acquires ace-refs.lock and prunes refs/ace/cp/<session_id>/* exceeding maxTurns
 // or older than retentionDays according to the injectable Clock.
 func (m *CheckpointManager) GCRefs(ctx context.Context, worktreePath, sessionID string) ([]string, error) {
+	return m.GCRefsWithRetention(ctx, worktreePath, sessionID, 0)
+}
+
+// GCRefsWithRetention acquires ace-refs.lock and prunes refs/ace/cp/<session_id>/* exceeding maxTurns
+// or older than retentionSec (falling back to m.retentionDays*86400 when retentionSec <= 0).
+func (m *CheckpointManager) GCRefsWithRetention(ctx context.Context, worktreePath, sessionID string, retentionSec int64) ([]string, error) {
 	gitCommonDir, err := resolveGitCommonDir(ctx, worktreePath)
 	if err != nil {
 		return nil, err
@@ -408,7 +414,7 @@ func (m *CheckpointManager) GCRefs(ctx context.Context, worktreePath, sessionID 
 	var pruned []string
 	err = gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
 		var gerr error
-		pruned, gerr = m.gcSessionRefsLocked(ctx, worktreePath, sessionID, safeSID, m.clock.Now().Unix())
+		pruned, gerr = m.gcSessionRefsLocked(ctx, worktreePath, sessionID, safeSID, m.clock.Now().Unix(), retentionSec)
 		return gerr
 	})
 	return pruned, err
@@ -475,7 +481,7 @@ func (m *CheckpointManager) DeleteSessionRefs(ctx context.Context, worktreePath,
 	return deleted, err
 }
 
-func (m *CheckpointManager) gcSessionRefsLocked(ctx context.Context, worktreePath, sessionID, safeSID string, nowUnix int64) ([]string, error) {
+func (m *CheckpointManager) gcSessionRefsLocked(ctx context.Context, worktreePath, sessionID, safeSID string, nowUnix, retentionSec int64) ([]string, error) {
 	prefix := CheckpointRefPrefix + safeSID + "/"
 	out, err := runGit(ctx, worktreePath, nil, "for-each-ref", "--format=%(refname)", prefix)
 	if err != nil {
@@ -529,12 +535,16 @@ func (m *CheckpointManager) gcSessionRefsLocked(ctx context.Context, worktreePat
 		}
 	}
 
-	retentionCutoff := nowUnix - int64(m.retentionDays)*86400
+	effectiveRetentionSec := retentionSec
+	if effectiveRetentionSec <= 0 && m.retentionDays > 0 {
+		effectiveRetentionSec = int64(m.retentionDays) * 86400
+	}
+	retentionCutoff := nowUnix - effectiveRetentionSec
 	var pruned []string
 	for idx, entry := range entries {
 		overCount := m.maxTurns > 0 && idx >= m.maxTurns
 		overAge := false
-		if ts, ok := createdByTurn[entry.turn]; ok && m.retentionDays > 0 {
+		if ts, ok := createdByTurn[entry.turn]; ok && effectiveRetentionSec > 0 {
 			overAge = ts <= retentionCutoff
 		}
 		if !overCount && !overAge {

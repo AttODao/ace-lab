@@ -2663,7 +2663,7 @@ func assertDBUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 	}
 	for k, wv := range want.FeatureModels {
 		gv, ok := got.FeatureModels[k]
-		if !ok || gv != wv {
+		if !ok || !gv.Equal(wv) {
 			t.Fatalf("FeatureModels[%q] = (%+v, %v), want (%+v, true)", k, gv, ok, wv)
 		}
 	}
@@ -7692,5 +7692,419 @@ func TestMigrationV10PasskeysAndSharedDrafts(t *testing.T) {
 	}
 	if deleted, err := store.DeleteSessionDraftInput(ctx, "sess-1"); err != nil || !deleted {
 		t.Fatalf("DeleteSessionDraftInput = (%v, %v), want (true, nil)", deleted, err)
+	}
+}
+
+func TestStorageRetentionDBHelpers(t *testing.T) {
+	store, blobStore, clk := openTestStore(t)
+	ctx := context.Background()
+	nowUnix := clk.Now().Unix()
+
+	// 1. UserSettings round-trip for the 5 new retention fields.
+	us := config.DefaultUserSettings()
+	us.ArchivedSessionRetentionHours = 720
+	us.SwarmRetentionHours = 48
+	us.BlobGCGraceHours = 96
+	us.CheckpointRetentionHours = 120
+	us.CacheRetentionHours = 24
+	if err := store.SaveUserSettings(ctx, us, nowUnix); err != nil {
+		t.Fatalf("SaveUserSettings: %v", err)
+	}
+	loaded, found, err := store.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings = (found=%v, err=%v)", found, err)
+	}
+	if loaded.ArchivedSessionRetentionHours != 720 ||
+		loaded.SwarmRetentionHours != 48 ||
+		loaded.BlobGCGraceHours != 96 ||
+		loaded.CheckpointRetentionHours != 120 ||
+		loaded.CacheRetentionHours != 24 {
+		t.Fatalf("loaded storage retention fields mismatch: %+v", loaded)
+	}
+
+	// 2. PurgeExpiredArchivedSessions honors TTL and active-work guards.
+	insertSess := func(id, state, wt, branch string, updatedAt int64) {
+		t.Helper()
+		var brPtr *string
+		if branch != "" {
+			b := branch
+			brPtr = &b
+		}
+		if err := store.InsertSession(ctx, SessionRecord{
+			ID: id, Title: id, Source: "web", WorktreePath: wt, GitBranch: brPtr,
+			EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+			AttentionState: state, UpdatedAt: updatedAt,
+		}); err != nil {
+			t.Fatalf("InsertSession %s: %v", id, err)
+		}
+	}
+	oldAt := nowUnix - 100*3600
+	freshAt := nowUnix - 10*3600
+	insertSess("arch-expired", "archived", "/tmp/wt-exp", "ace/arch-expired", oldAt)
+	insertSess("arch-fresh", "archived", "/tmp/wt-fresh", "ace/arch-fresh", freshAt)
+	insertSess("idle-old", "idle", "/tmp/wt-idle", "", oldAt)
+	insertSess("arch-queued", "archived", "/tmp/wt-queued", "", oldAt)
+	insertSess("arch-active-flow", "archived", "/tmp/wt-flow", "", oldAt)
+	insertSess("arch-active-swarm", "archived", "/tmp/wt-swarm", "", oldAt)
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO prompt_queue(id, session_id, mode, content, attachment_hashes, position, created_at)
+		VALUES ('pq-1', 'arch-queued', 'act', 'pending prompt', '[]', 1, ?);`, nowUnix); err != nil {
+		t.Fatalf("insert prompt_queue: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, title, origin_session_id, current_wave, total_waves, status, created_at)
+		VALUES ('fr-active', 'Active Flow', 'arch-active-flow', 1, 1, 'running', ?);`, nowUnix); err != nil {
+		t.Fatalf("insert active flow_run: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO swarm_runs(id, origin_session_id, kind, preset, title, goal, status, created_at)
+		VALUES ('sw-active', 'arch-active-swarm', 'review', 'review', 'Active Swarm', 'goal', 'running', ?);`, nowUnix); err != nil {
+		t.Fatalf("insert active swarm_run: %v", err)
+	}
+
+	// Retention <= 0 is disabled (0 rows purged).
+	if purged, err := store.PurgeExpiredArchivedSessions(ctx, nowUnix, 0); err != nil || len(purged) != 0 {
+		t.Fatalf("PurgeExpiredArchivedSessions(0) = (%+v, %v), want empty", purged, err)
+	}
+	// Retention 72h purges ONLY arch-expired.
+	purged, err := store.PurgeExpiredArchivedSessions(ctx, nowUnix, 72*3600)
+	if err != nil {
+		t.Fatalf("PurgeExpiredArchivedSessions(72h): %v", err)
+	}
+	if len(purged) != 1 || purged[0].ID != "arch-expired" || purged[0].WorktreePath != "/tmp/wt-exp" || purged[0].GitBranch == nil || *purged[0].GitBranch != "ace/arch-expired" {
+		t.Fatalf("PurgeExpiredArchivedSessions(72h) = %+v, want [arch-expired]", purged)
+	}
+
+	// 3. ListLiveSessionIDs and ListLiveWorktreePaths reflect surviving rows.
+	liveIDs, err := store.ListLiveSessionIDs(ctx)
+	if err != nil {
+		t.Fatalf("ListLiveSessionIDs: %v", err)
+	}
+	if liveIDs["arch-expired"] || !liveIDs["arch-fresh"] || !liveIDs["idle-old"] || !liveIDs["arch-queued"] {
+		t.Fatalf("ListLiveSessionIDs = %+v", liveIDs)
+	}
+	liveWTs, err := store.ListLiveWorktreePaths(ctx)
+	if err != nil {
+		t.Fatalf("ListLiveWorktreePaths: %v", err)
+	}
+	if slices.Contains(liveWTs, "/tmp/wt-exp") || !slices.Contains(liveWTs, "/tmp/wt-fresh") || !slices.Contains(liveWTs, "/tmp/wt-idle") {
+		t.Fatalf("ListLiveWorktreePaths = %v", liveWTs)
+	}
+
+	// 4. GCOrphanedBlobFiles deletes only old untracked blob files.
+	trackedBlob, err := blobStore.PutBytes(ctx, []byte("tracked-blob-payload"), "text/plain")
+	if err != nil {
+		t.Fatalf("blobStore.PutBytes tracked: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO attachments(sha256, mime_type, byte_size, compression, storage_rel_path, created_at)
+		VALUES (?, ?, ?, ?, ?, ?);`,
+		trackedBlob.SHA256, trackedBlob.MIMEType, trackedBlob.ByteSize, trackedBlob.Compression, trackedBlob.StorageRelPath, nowUnix-200*3600,
+	); err != nil {
+		t.Fatalf("insert tracked attachment: %v", err)
+	}
+	trackedPath := filepath.Join(blobStore.Root(), filepath.FromSlash(trackedBlob.StorageRelPath))
+	oldTime := time.Unix(nowUnix-100*3600, 0).UTC()
+	freshTime := time.Unix(nowUnix-2*3600, 0).UTC()
+	if err := os.Chtimes(trackedPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes tracked blob: %v", err)
+	}
+	orphanOld, err := blobStore.PutBytes(ctx, []byte("orphan-old-blob-payload"), "text/plain")
+	if err != nil {
+		t.Fatalf("blobStore.PutBytes orphanOld: %v", err)
+	}
+	orphanOldPath := filepath.Join(blobStore.Root(), filepath.FromSlash(orphanOld.StorageRelPath))
+	if err := os.Chtimes(orphanOldPath, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes orphanOld: %v", err)
+	}
+	orphanFresh, err := blobStore.PutBytes(ctx, []byte("orphan-fresh-blob-payload"), "text/plain")
+	if err != nil {
+		t.Fatalf("blobStore.PutBytes orphanFresh: %v", err)
+	}
+	orphanFreshPath := filepath.Join(blobStore.Root(), filepath.FromSlash(orphanFresh.StorageRelPath))
+	if err := os.Chtimes(orphanFreshPath, freshTime, freshTime); err != nil {
+		t.Fatalf("chtimes orphanFresh: %v", err)
+	}
+
+	delCount, delBytes, err := store.GCOrphanedBlobFiles(ctx, nowUnix, 24*3600)
+	if err != nil {
+		t.Fatalf("GCOrphanedBlobFiles: %v", err)
+	}
+	if delCount != 1 || delBytes <= 0 {
+		t.Fatalf("GCOrphanedBlobFiles = (%d, %d), want (1, >0)", delCount, delBytes)
+	}
+	if _, serr := os.Stat(orphanOldPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected orphanOldPath removed, err=%v", serr)
+	}
+	if _, serr := os.Stat(orphanFreshPath); serr != nil {
+		t.Fatalf("expected orphanFreshPath preserved, err=%v", serr)
+	}
+	if _, serr := os.Stat(trackedPath); serr != nil {
+		t.Fatalf("expected trackedBlob preserved, err=%v", serr)
+	}
+
+	// 5. PruneResolvedOutbox deletes only old resolved rows and preserves pending & fresh resolved.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, payload_json, resolved_at) VALUES
+		('k-old-res', 'u1', 1, '{}', ?),
+		('k-fresh-res', 'u2', 1, '{}', ?),
+		('k-old-pend', 'u3', 1, '{}', NULL);`,
+		oldAt, freshAt); err != nil {
+		t.Fatalf("insert outbox fixtures: %v", err)
+	}
+	prunedOutbox, err := store.PruneResolvedOutbox(ctx, nowUnix-48*3600)
+	if err != nil || prunedOutbox != 1 {
+		t.Fatalf("PruneResolvedOutbox = (%d, %v), want (1, nil)", prunedOutbox, err)
+	}
+
+	// 6. CheckpointWAL succeeds cleanly.
+	if err := store.CheckpointWAL(ctx); err != nil {
+		t.Fatalf("CheckpointWAL: %v", err)
+	}
+}
+
+// TestAutoArchivedSessionPurgeHonorsArchiveTimestamp proves that a session auto-archived while
+// archived_session_retention_hours <= session_auto_archive_hours is NOT purged on the next
+// janitor tick (its preserved updated_at is far older than the archive retention window) and is
+// purged only once nowUnix - archivedAt >= archivedRetentionSec.
+func TestAutoArchivedSessionPurgeHonorsArchiveTimestamp(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p1", "P1")
+	baseUnix := clk.Now().Unix()
+
+	const (
+		autoArchiveRetentionSec int64 = 48 * 3600
+		archivedRetentionSec    int64 = 24 * 3600 // <= auto-archive retention: the purge-on-next-tick trap
+	)
+	oldTS := baseUnix - autoArchiveRetentionSec - 3600 // idle far longer than the archive retention window
+
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID:                "sess-auto-archived",
+		PrimaryProjectID:  strPtr("p1"),
+		Title:             "auto archived session",
+		Source:            "web",
+		WorktreePath:      "/tmp/wt-auto-archived",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         oldTS,
+	}); err != nil {
+		t.Fatalf("InsertSession sess-auto-archived: %v", err)
+	}
+
+	archiveAt := baseUnix + 10
+	archived, err := store.AutoArchiveExpiredSessions(ctx, archiveAt, autoArchiveRetentionSec)
+	if err != nil {
+		t.Fatalf("AutoArchiveExpiredSessions: %v", err)
+	}
+	if len(archived) != 1 || archived[0] != "sess-auto-archived" {
+		t.Fatalf("AutoArchiveExpiredSessions = %v, want [sess-auto-archived]", archived)
+	}
+
+	// sessions.updated_at MUST be preserved by auto-archive.
+	var state string
+	var updatedAt int64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, updated_at FROM sessions WHERE id = 'sess-auto-archived';`,
+	).Scan(&state, &updatedAt); err != nil {
+		t.Fatalf("query auto-archived session: %v", err)
+	}
+	if state != "archived" || updatedAt != oldTS {
+		t.Fatalf("auto-archived session = (%q, %d), want ('archived', %d)", state, updatedAt, oldTS)
+	}
+
+	// The auto-archive ledger must stamp the archive instant in the same transaction.
+	ledger := map[string]int64{}
+	found, err := store.LoadAppSettingJSON(ctx, sessionAutoArchivedAtKey, &ledger)
+	if err != nil || !found {
+		t.Fatalf("LoadAppSettingJSON(%s) = (found=%v, err=%v)", sessionAutoArchivedAtKey, found, err)
+	}
+	if ledger["sess-auto-archived"] != archiveAt {
+		t.Fatalf("auto-archive ledger = %+v, want sess-auto-archived=%d", ledger, archiveAt)
+	}
+
+	// Next tick: the archived retention window is much shorter than the stale updated_at age, yet
+	// the session was archived moments ago, so it MUST NOT be purged.
+	for _, now := range []int64{archiveAt + 1, archiveAt + archivedRetentionSec - 1} {
+		purged, perr := store.PurgeExpiredArchivedSessions(ctx, now, archivedRetentionSec)
+		if perr != nil {
+			t.Fatalf("PurgeExpiredArchivedSessions(now=%d): %v", now, perr)
+		}
+		if len(purged) != 0 {
+			t.Fatalf("PurgeExpiredArchivedSessions(now=%d) = %+v, want none", now, purged)
+		}
+		var live int
+		if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = 'sess-auto-archived';`).Scan(&live); qerr != nil {
+			t.Fatalf("count surviving session (now=%d): %v", now, qerr)
+		}
+		if live != 1 {
+			t.Fatalf("session row count (now=%d) = %d, want 1", now, live)
+		}
+	}
+
+	// Only once nowUnix - archivedAt >= archivedRetentionSec may it be purged.
+	purged, err := store.PurgeExpiredArchivedSessions(ctx, archiveAt+archivedRetentionSec, archivedRetentionSec)
+	if err != nil {
+		t.Fatalf("PurgeExpiredArchivedSessions(final): %v", err)
+	}
+	if len(purged) != 1 || purged[0].ID != "sess-auto-archived" {
+		t.Fatalf("PurgeExpiredArchivedSessions(final) = %+v, want [sess-auto-archived]", purged)
+	}
+
+	// The purged session ID must be pruned from the auto-archive ledger.
+	var ledgerRows int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM app_settings WHERE key = ?;`, sessionAutoArchivedAtKey,
+	).Scan(&ledgerRows); err != nil {
+		t.Fatalf("count auto-archive ledger rows: %v", err)
+	}
+	if ledgerRows != 0 {
+		t.Fatalf("auto-archive ledger row count = %d, want 0 after purge", ledgerRows)
+	}
+}
+
+// TestGCOrphanedBlobFilesProtectsCASReferences proves that orphan-file GC never unlinks a CAS
+// blob still referenced by swarm_entries.payload_blob_sha256 or
+// swarm_members.spilled_blob_hashes_json even when the attachments row is missing, while still
+// pruning a genuinely unreferenced aged orphan.
+func TestGCOrphanedBlobFilesProtectsCASReferences(t *testing.T) {
+	store, blobStore, clk := openTestStore(t)
+	ctx := context.Background()
+	nowUnix := clk.Now().Unix()
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO swarm_runs(id, primary_project_id, kind, title, goal, worktree_path, status, created_at)
+		VALUES ('swarm-gc-1', NULL, 'review', 'swarm gc 1', 'goal', '', 'done', ?);`, nowUnix,
+	); err != nil {
+		t.Fatalf("seed swarm_runs: %v", err)
+	}
+
+	putAgedBlob := func(payload string) (blobs.Record, string) {
+		t.Helper()
+		rec, err := blobStore.PutBytes(ctx, []byte(payload), "text/plain")
+		if err != nil {
+			t.Fatalf("blobStore.PutBytes(%q): %v", payload, err)
+		}
+		fullPath := filepath.Join(blobStore.Root(), filepath.FromSlash(rec.StorageRelPath))
+		oldTime := time.Unix(nowUnix-100*3600, 0).UTC()
+		if err := os.Chtimes(fullPath, oldTime, oldTime); err != nil {
+			t.Fatalf("chtimes %s: %v", fullPath, err)
+		}
+		return rec, fullPath
+	}
+
+	// None of these blobs has an attachments row, so all three look like crash orphans to GC.
+	memberBlob, memberPath := putAgedBlob("swarm-member-spilled-payload")
+	entryBlob, entryPath := putAgedBlob("swarm-entry-payload-blob")
+	_, orphanPath := putAgedBlob("true-unreferenced-orphan-payload")
+
+	memberHashes, err := NormalizeHashListJSON([]string{memberBlob.SHA256})
+	if err != nil {
+		t.Fatalf("NormalizeHashListJSON: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO swarm_members(run_id, member_id, title, role_kind, engine_id, model_id, status, spilled_blob_hashes_json)
+		VALUES ('swarm-gc-1', 'm-1', 'Member 1', 'lens', 'eng', 'mod', 'done', ?);`,
+		memberHashes,
+	); err != nil {
+		t.Fatalf("seed swarm_members: %v", err)
+	}
+
+	// swarm_entries.payload_blob_sha256 carries a FK to attachments, so a dangling reference can
+	// only be seeded with foreign_keys=0, mirroring the other orphan fixtures in this suite.
+	orphanDB, err := sql.Open(DriverName, sqliteFileURI(store.dbPath, "_pragma=foreign_keys(0)"))
+	if err != nil {
+		t.Fatalf("sql.Open orphan seed conn: %v", err)
+	}
+	if _, err := orphanDB.ExecContext(ctx, `
+		INSERT INTO swarm_entries(run_id, member_id, entry_kind, payload_blob_sha256, created_at)
+		VALUES ('swarm-gc-1', 'm-1', 'finding', ?, ?);`, entryBlob.SHA256, nowUnix,
+	); err != nil {
+		cerr := orphanDB.Close()
+		t.Fatalf("seed swarm_entries: %v", errors.Join(err, cerr))
+	}
+	if cerr := orphanDB.Close(); cerr != nil {
+		t.Fatalf("close orphan seed conn: %v", cerr)
+	}
+
+	delCount, delBytes, err := store.GCOrphanedBlobFiles(ctx, nowUnix, 24*3600)
+	if err != nil {
+		t.Fatalf("GCOrphanedBlobFiles: %v", err)
+	}
+	if delCount != 1 || delBytes <= 0 {
+		t.Fatalf("GCOrphanedBlobFiles = (%d, %d), want (1, >0) (only the true orphan)", delCount, delBytes)
+	}
+	if _, serr := os.Stat(memberPath); serr != nil {
+		t.Fatalf("expected swarm_members.spilled_blob_hashes_json blob preserved: %v", serr)
+	}
+	if _, serr := os.Stat(entryPath); serr != nil {
+		t.Fatalf("expected swarm_entries.payload_blob_sha256 blob preserved: %v", serr)
+	}
+	if _, serr := os.Stat(orphanPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected unreferenced aged orphan blob removed, err=%v", serr)
+	}
+}
+
+// TestListLiveWorktreePathsIncludesSwarmRuns proves live swarm run worktrees are protected from
+// worktree cleanup alongside session and flow node worktrees.
+func TestListLiveWorktreePathsIncludesSwarmRuns(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	nowUnix := clk.Now().Unix()
+
+	seedProject(t, store, "p1", "P1")
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, title, current_wave, total_waves, status, created_at)
+		VALUES ('run-wt-1', 'p1', 'run wt 1', 1, 1, 'running', ?);`, nowUnix,
+	); err != nil {
+		t.Fatalf("seed flow_runs: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, worktree_path, title, status, updated_at)
+		VALUES ('n-wt-1', 'run-wt-1', 1, 'agent', 'p1', '/tmp/wt-flow-node', 'Node wt', 'done', ?);`, nowUnix,
+	); err != nil {
+		t.Fatalf("seed flow_nodes: %v", err)
+	}
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID:                "sess-wt-1",
+		PrimaryProjectID:  strPtr("p1"),
+		Title:             "session worktree",
+		Source:            "web",
+		WorktreePath:      "/tmp/wt-session",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "running",
+		UpdatedAt:         nowUnix,
+	}); err != nil {
+		t.Fatalf("InsertSession sess-wt-1: %v", err)
+	}
+	for _, sr := range []struct{ id, wt string }{
+		{"swarm-wt-1", "/tmp/wt-swarm-run"},
+		{"swarm-wt-empty", ""},
+	} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO swarm_runs(id, primary_project_id, kind, title, goal, worktree_path, status, created_at)
+			VALUES (?, 'p1', 'review', ?, 'goal', ?, 'running', ?);`, sr.id, sr.id, sr.wt, nowUnix,
+		); err != nil {
+			t.Fatalf("seed swarm_runs %s: %v", sr.id, err)
+		}
+	}
+
+	paths, err := store.ListLiveWorktreePaths(ctx)
+	if err != nil {
+		t.Fatalf("ListLiveWorktreePaths: %v", err)
+	}
+	for _, want := range []string{"/tmp/wt-session", "/tmp/wt-flow-node", "/tmp/wt-swarm-run"} {
+		if !slices.Contains(paths, want) {
+			t.Fatalf("ListLiveWorktreePaths = %v, missing %q", paths, want)
+		}
+	}
+	if slices.Contains(paths, "") {
+		t.Fatalf("ListLiveWorktreePaths = %v, must not contain an empty worktree path", paths)
 	}
 }

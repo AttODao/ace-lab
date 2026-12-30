@@ -30,9 +30,11 @@ import (
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/glob"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/swarm"
@@ -226,6 +228,13 @@ type Server struct {
 	consolidateMu  sync.Mutex
 	consolidateJob *consolidateJobStatus
 
+	// gcSemOnce lazily initialises gcSem; gcSem is a 1-buffered semaphore that
+	// serializes storage GC so the periodic daemon GC and POST /api/v1/ops/gc
+	// never run concurrently. A channel (rather than a sync.Mutex) is used so
+	// waiters can abort as soon as their context is cancelled during shutdown.
+	gcSemOnce sync.Once
+	gcSem     chan struct{}
+
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -233,6 +242,23 @@ type Server struct {
 	mux       *http.ServeMux
 	compatMux *http.ServeMux
 	ipcMux    *http.ServeMux
+}
+
+// acquireGCLock serialises storage GC runs. It returns a release func once the
+// semaphore slot is held, or ctx.Err() if the context is cancelled while waiting
+// so periodic sweep goroutines exit promptly during daemon shutdown instead of
+// blocking bgWG.Wait() behind an in-flight HTTP POST /api/v1/ops/gc.
+func (s *Server) acquireGCLock(ctx context.Context) (func(), error) {
+	s.gcSemOnce.Do(func() {
+		s.gcSem = make(chan struct{}, 1)
+	})
+	sem := s.gcSem
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // New constructs a Server with all routes registered.
@@ -1282,12 +1308,77 @@ func (s *Server) CurrentSettings() (config.UserSettings, int64) {
 	return cur, rev
 }
 
+// EffectiveFeatureSlot resolves the complete feature-slot binding (primary, no_fallback,
+// and up to 2 ordered fallbacks) given current user settings and live profile overrides.
+func (s *Server) EffectiveFeatureSlot(slot string) (config.ResolvedFeatureSlot, bool) {
+	cur, _ := s.CurrentSettings()
+	effBundle := s.effectiveBundle()
+	return config.ResolveFeatureSlot(&effBundle, cur, slot)
+}
+
 // EffectiveFeatureBinding resolves the effective RoleBinding for a feature slot given the
 // current persisted user settings and live profile overrides.
 func (s *Server) EffectiveFeatureBinding(slot string) (effective config.RoleBinding, baseline config.RoleBinding, overridden bool, staleReason string, ok bool) {
 	cur, _ := s.CurrentSettings()
 	effBundle := s.effectiveBundle()
 	return config.ResolveFeatureBinding(&effBundle, cur, slot)
+}
+
+func (s *Server) buildFeatureFallbackCandidates(
+	res config.ResolvedFeatureSlot,
+	primaryEngine, primaryModel, primaryEffort string,
+	loaded knowledge.LoadedKnowledge,
+	interactive bool,
+	forceReadOnly bool,
+	requireVision bool,
+) []acp.FallbackCandidate {
+	if res.NoFallback {
+		return nil
+	}
+	validFBs := res.ValidFallbacks()
+	if len(validFBs) == 0 {
+		return nil
+	}
+	out := make([]acp.FallbackCandidate, 0, len(validFBs))
+	for _, fb := range validFBs {
+		if requireVision && !fb.Vision {
+			continue
+		}
+		eng := strings.TrimSpace(fb.Engine)
+		mod := strings.TrimSpace(fb.Model)
+		eff := strings.TrimSpace(fb.DefaultEffort)
+		if eng == "" || mod == "" {
+			continue
+		}
+		if eng == primaryEngine && mod == primaryModel && eff == primaryEffort {
+			continue
+		}
+		engSpec, eok := s.bundle.Engines.Engines[eng]
+		if !eok {
+			continue
+		}
+		prof, pok := s.EffectiveProfileByID(fb.BehaviorProfile)
+		if !pok {
+			prof = s.EffectiveProfile(fb.BehaviorProfile, eng, mod)
+		}
+		if forceReadOnly {
+			prof.EditStrategy.Mode = "read_only"
+			prof.EditStrategy.MaxSingleEditLines = 0
+			prof.EditStrategy.BlockShellFileMutation = true
+		}
+		out = append(out, acp.FallbackCandidate{
+			EngineID:     eng,
+			EngineSpec:   engSpec,
+			ModelID:      mod,
+			Effort:       eff,
+			Profile:      prof,
+			StaticPrefix: knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
+		})
+		if len(out) >= config.MaxFeatureModelFallbacks {
+			break
+		}
+	}
+	return out
 }
 
 func (s *Server) effectiveBundleWith(profiles map[string]config.ModelBehaviorProfile) config.Bundle {
@@ -1411,50 +1502,79 @@ type featureBindingView struct {
 	Vision            bool   `json:"vision"`
 }
 
+type featureFallbackView struct {
+	EngineID          string `json:"engine_id"`
+	ModelID           string `json:"model_id"`
+	DisplayName       string `json:"display_name"`
+	BehaviorProfileID string `json:"behavior_profile_id"`
+	Effort            string `json:"effort"`
+	Vision            bool   `json:"vision"`
+	StaleReason       string `json:"stale_reason,omitempty"`
+}
+
 type featureSlotView struct {
-	Slot         string             `json:"slot"`
-	BaselineRole string             `json:"baseline_role"`
-	Baseline     featureBindingView `json:"baseline"`
-	Effective    featureBindingView `json:"effective"`
-	Overridden   bool               `json:"overridden"`
-	StaleReason  string             `json:"stale_reason"`
+	Slot              string                `json:"slot"`
+	BaselineRole      string                `json:"baseline_role"`
+	Baseline          featureBindingView    `json:"baseline"`
+	Effective         featureBindingView    `json:"effective"`
+	Overridden        bool                  `json:"overridden"`
+	PrimaryOverridden bool                  `json:"primary_overridden"`
+	StaleReason       string                `json:"stale_reason"`
+	NoFallback        bool                  `json:"no_fallback"`
+	Fallbacks         []featureFallbackView `json:"fallbacks"`
 }
 
 type settingsSystemInfoView struct {
-	EnginesCount                       int    `json:"engines_count"`
-	ProjectsCount                      int    `json:"projects_count"`
-	QuotaMode                          string `json:"quota_mode"`
-	AuthEnabled                        bool   `json:"auth_enabled"`
-	ArchiveAttached                    bool   `json:"archive_attached"`
-	DisallowModelsCount                int    `json:"disallow_models_count"`
-	DefaultMaxWarmWorkers              int    `json:"default_max_warm_workers"`
-	DefaultLightConcurrency            int    `json:"default_light_concurrency"`
-	DefaultHeavyConcurrency            int    `json:"default_heavy_concurrency"`
-	EffectiveMaxWarmWorkers            int    `json:"effective_max_warm_workers"`
-	EffectiveLightConcurrency          int    `json:"effective_light_concurrency"`
-	EffectiveHeavyConcurrency          int    `json:"effective_heavy_concurrency"`
-	DefaultFlowSessionRetentionHours   int    `json:"default_flow_session_retention_hours"`
-	DefaultFlowNodeRetentionHours      int    `json:"default_flow_node_retention_hours"`
-	DefaultFlowNodeAutoDismissHours    int    `json:"default_flow_node_auto_dismiss_hours"`
-	DefaultSessionAutoArchiveHours     int    `json:"default_session_auto_archive_hours"`
-	EffectiveFlowSessionRetentionHours int    `json:"effective_flow_session_retention_hours"`
-	EffectiveFlowNodeRetentionHours    int    `json:"effective_flow_node_retention_hours"`
-	EffectiveFlowNodeAutoDismissHours  int    `json:"effective_flow_node_auto_dismiss_hours"`
-	EffectiveSessionAutoArchiveHours   int    `json:"effective_session_auto_archive_hours"`
+	EnginesCount                           int    `json:"engines_count"`
+	ProjectsCount                          int    `json:"projects_count"`
+	QuotaMode                              string `json:"quota_mode"`
+	AuthEnabled                            bool   `json:"auth_enabled"`
+	ArchiveAttached                        bool   `json:"archive_attached"`
+	DisallowModelsCount                    int    `json:"disallow_models_count"`
+	DefaultMaxWarmWorkers                  int    `json:"default_max_warm_workers"`
+	DefaultLightConcurrency                int    `json:"default_light_concurrency"`
+	DefaultHeavyConcurrency                int    `json:"default_heavy_concurrency"`
+	EffectiveMaxWarmWorkers                int    `json:"effective_max_warm_workers"`
+	EffectiveLightConcurrency              int    `json:"effective_light_concurrency"`
+	EffectiveHeavyConcurrency              int    `json:"effective_heavy_concurrency"`
+	DefaultFlowSessionRetentionHours       int    `json:"default_flow_session_retention_hours"`
+	DefaultFlowNodeRetentionHours          int    `json:"default_flow_node_retention_hours"`
+	DefaultFlowNodeAutoDismissHours        int    `json:"default_flow_node_auto_dismiss_hours"`
+	DefaultSessionAutoArchiveHours         int    `json:"default_session_auto_archive_hours"`
+	DefaultArchivedSessionRetentionHours   int    `json:"default_archived_session_retention_hours"`
+	DefaultSwarmRetentionHours             int    `json:"default_swarm_retention_hours"`
+	DefaultBlobGCGraceHours                int    `json:"default_blob_gc_grace_hours"`
+	DefaultCheckpointRetentionHours        int    `json:"default_checkpoint_retention_hours"`
+	DefaultCacheRetentionHours             int    `json:"default_cache_retention_hours"`
+	EffectiveFlowSessionRetentionHours     int    `json:"effective_flow_session_retention_hours"`
+	EffectiveFlowNodeRetentionHours        int    `json:"effective_flow_node_retention_hours"`
+	EffectiveFlowNodeAutoDismissHours      int    `json:"effective_flow_node_auto_dismiss_hours"`
+	EffectiveSessionAutoArchiveHours       int    `json:"effective_session_auto_archive_hours"`
+	EffectiveArchivedSessionRetentionHours int    `json:"effective_archived_session_retention_hours"`
+	EffectiveSwarmRetentionHours           int    `json:"effective_swarm_retention_hours"`
+	EffectiveBlobGCGraceHours              int    `json:"effective_blob_gc_grace_hours"`
+	EffectiveCheckpointRetentionHours      int    `json:"effective_checkpoint_retention_hours"`
+	EffectiveCacheRetentionHours           int    `json:"effective_cache_retention_hours"`
+}
+
+type settingsStorageInfoView struct {
+	DiskFreeBytes       uint64 `json:"disk_free_bytes"`
+	CachePruneDirsCount int    `json:"cache_prune_dirs_count"`
 }
 
 type settingsResponse struct {
-	Revision                int64                  `json:"revision"`
-	Settings                config.UserSettings    `json:"settings"`
-	Defaults                config.UserSettings    `json:"defaults"`
-	DefaultChatModel        chatModelView          `json:"default_chat_model"`
-	FeatureSlots            []featureSlotView      `json:"feature_slots"`
-	AvailableModels         []modelCatalogItemView `json:"available_models"`
-	ReviewAvailableModels   []modelCatalogItemView `json:"review_available_models"`
-	EngineCredentials       []engineCredentialView `json:"engine_credentials"`
-	Plugins                 []pluginView           `json:"plugins"`
-	PluginBootFallbackError string                 `json:"plugin_boot_fallback_error,omitempty"`
-	SystemInfo              settingsSystemInfoView `json:"system_info"`
+	Revision                int64                   `json:"revision"`
+	Settings                config.UserSettings     `json:"settings"`
+	Defaults                config.UserSettings     `json:"defaults"`
+	DefaultChatModel        chatModelView           `json:"default_chat_model"`
+	FeatureSlots            []featureSlotView       `json:"feature_slots"`
+	AvailableModels         []modelCatalogItemView  `json:"available_models"`
+	ReviewAvailableModels   []modelCatalogItemView  `json:"review_available_models"`
+	EngineCredentials       []engineCredentialView  `json:"engine_credentials"`
+	Plugins                 []pluginView            `json:"plugins"`
+	PluginBootFallbackError string                  `json:"plugin_boot_fallback_error,omitempty"`
+	SystemInfo              settingsSystemInfoView  `json:"system_info"`
+	Storage                 settingsStorageInfoView `json:"storage"`
 }
 
 // pluginView is the settings wire representation of a discovered drop-in plugin.
@@ -1719,14 +1839,30 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	slots := make([]featureSlotView, 0, len(config.AllFeatureSlots))
 	for _, slot := range config.AllFeatureSlots {
 		baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
-		eff, base, overridden, staleReason, _ := config.ResolveFeatureBinding(&effBundle, cleanCur, slot)
+		res, _ := config.ResolveFeatureSlot(&effBundle, cleanCur, slot)
+		fbViews := make([]featureFallbackView, 0, len(res.Fallbacks))
+		for _, fb := range res.Fallbacks {
+			bv := s.toFeatureBindingView(fb.Binding)
+			fbViews = append(fbViews, featureFallbackView{
+				EngineID:          bv.EngineID,
+				ModelID:           bv.ModelID,
+				DisplayName:       bv.DisplayName,
+				BehaviorProfileID: bv.BehaviorProfileID,
+				Effort:            bv.Effort,
+				Vision:            bv.Vision,
+				StaleReason:       fb.StaleReason,
+			})
+		}
 		slots = append(slots, featureSlotView{
-			Slot:         slot,
-			BaselineRole: string(baselineRole),
-			Baseline:     s.toFeatureBindingView(base),
-			Effective:    s.toFeatureBindingView(eff),
-			Overridden:   overridden,
-			StaleReason:  staleReason,
+			Slot:              slot,
+			BaselineRole:      string(baselineRole),
+			Baseline:          s.toFeatureBindingView(res.Baseline),
+			Effective:         s.toFeatureBindingView(res.Effective),
+			Overridden:        res.Overridden,
+			PrimaryOverridden: res.PrimaryOverridden,
+			StaleReason:       res.StaleReason,
+			NoFallback:        res.NoFallback,
+			Fallbacks:         fbViews,
 		})
 	}
 	writableModels := s.writableAvailableModelViews()
@@ -1744,6 +1880,14 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	}
 	defWarm, defLight, defHeavy := s.defaultConcurrency()
 	effWarm, effLight, effHeavy := s.effectiveConcurrencyFor(cleanCur)
+	defSwarmRet := config.DefaultSwarmRetentionHoursFor(s.cfg.Swarm)
+	defCheckpointRet := config.DefaultCheckpointRetentionHoursFor(s.cfg.Ship)
+	var diskFreeBytes uint64
+	if strings.TrimSpace(s.cfg.DataDir) != "" {
+		if pressure, perr := procutil.ReadSystemPressure(s.cfg.DataDir); perr == nil || pressure.DiskFreeBytes > 0 {
+			diskFreeBytes = pressure.DiskFreeBytes
+		}
+	}
 	return settingsResponse{
 		Revision:                rev,
 		Settings:                cleanCur,
@@ -1756,26 +1900,40 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		Plugins:                 s.buildPluginViews(cleanCur),
 		PluginBootFallbackError: s.pluginBootFallbackError,
 		SystemInfo: settingsSystemInfoView{
-			EnginesCount:                       len(s.bundle.Engines.Engines),
-			ProjectsCount:                      projectsCount,
-			QuotaMode:                          quotaMode,
-			AuthEnabled:                        s.authToken != "",
-			ArchiveAttached:                    s.store != nil && s.store.Archive() != nil,
-			DisallowModelsCount:                len(s.bundle.Routing.DisallowModels),
-			DefaultMaxWarmWorkers:              defWarm,
-			DefaultLightConcurrency:            defLight,
-			DefaultHeavyConcurrency:            defHeavy,
-			EffectiveMaxWarmWorkers:            effWarm,
-			EffectiveLightConcurrency:          effLight,
-			EffectiveHeavyConcurrency:          effHeavy,
-			DefaultFlowSessionRetentionHours:   config.DefaultFlowSessionRetentionHours,
-			DefaultFlowNodeRetentionHours:      config.DefaultFlowNodeRetentionHours,
-			DefaultFlowNodeAutoDismissHours:    config.DefaultFlowNodeAutoDismissHours,
-			DefaultSessionAutoArchiveHours:     config.DefaultSessionAutoArchiveHours,
-			EffectiveFlowSessionRetentionHours: int(config.EffectiveFlowSessionRetentionSec(cleanCur) / 3600),
-			EffectiveFlowNodeRetentionHours:    int(config.EffectiveFlowNodeRetentionSec(cleanCur) / 3600),
-			EffectiveFlowNodeAutoDismissHours:  int(config.EffectiveFlowNodeAutoDismissSec(cleanCur) / 3600),
-			EffectiveSessionAutoArchiveHours:   int(config.EffectiveSessionAutoArchiveSec(cleanCur) / 3600),
+			EnginesCount:                           len(s.bundle.Engines.Engines),
+			ProjectsCount:                          projectsCount,
+			QuotaMode:                              quotaMode,
+			AuthEnabled:                            s.authToken != "",
+			ArchiveAttached:                        s.store != nil && s.store.Archive() != nil,
+			DisallowModelsCount:                    len(s.bundle.Routing.DisallowModels),
+			DefaultMaxWarmWorkers:                  defWarm,
+			DefaultLightConcurrency:                defLight,
+			DefaultHeavyConcurrency:                defHeavy,
+			EffectiveMaxWarmWorkers:                effWarm,
+			EffectiveLightConcurrency:              effLight,
+			EffectiveHeavyConcurrency:              effHeavy,
+			DefaultFlowSessionRetentionHours:       config.DefaultFlowSessionRetentionHours,
+			DefaultFlowNodeRetentionHours:          config.DefaultFlowNodeRetentionHours,
+			DefaultFlowNodeAutoDismissHours:        config.DefaultFlowNodeAutoDismissHours,
+			DefaultSessionAutoArchiveHours:         config.DefaultSessionAutoArchiveHours,
+			DefaultArchivedSessionRetentionHours:   config.DefaultArchivedSessionRetentionHours,
+			DefaultSwarmRetentionHours:             defSwarmRet,
+			DefaultBlobGCGraceHours:                config.DefaultBlobGCGraceHours,
+			DefaultCheckpointRetentionHours:        defCheckpointRet,
+			DefaultCacheRetentionHours:             config.DefaultCacheRetentionHours,
+			EffectiveFlowSessionRetentionHours:     int(config.EffectiveFlowSessionRetentionSec(cleanCur) / 3600),
+			EffectiveFlowNodeRetentionHours:        int(config.EffectiveFlowNodeRetentionSec(cleanCur) / 3600),
+			EffectiveFlowNodeAutoDismissHours:      int(config.EffectiveFlowNodeAutoDismissSec(cleanCur) / 3600),
+			EffectiveSessionAutoArchiveHours:       int(config.EffectiveSessionAutoArchiveSec(cleanCur) / 3600),
+			EffectiveArchivedSessionRetentionHours: int(config.EffectiveArchivedSessionRetentionSec(cleanCur) / 3600),
+			EffectiveSwarmRetentionHours:           int(config.EffectiveSwarmRetentionSec(cleanCur, s.cfg.Swarm) / 3600),
+			EffectiveBlobGCGraceHours:              int(config.EffectiveBlobGCGraceSec(cleanCur) / 3600),
+			EffectiveCheckpointRetentionHours:      int(config.EffectiveCheckpointRetentionSec(cleanCur, s.cfg.Ship) / 3600),
+			EffectiveCacheRetentionHours:           int(config.EffectiveCacheRetentionSec(cleanCur) / 3600),
+		},
+		Storage: settingsStorageInfoView{
+			DiskFreeBytes:       diskFreeBytes,
+			CachePruneDirsCount: len(s.cfg.CachePruneDirs),
 		},
 	}
 }
@@ -1837,34 +1995,39 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 type patchSettingsRequest struct {
-	Theme                     *string                                 `json:"theme"`
-	UILanguage                *string                                 `json:"ui_language"`
-	AgentLanguage             *string                                 `json:"agent_language"`
-	DefaultMode               *string                                 `json:"default_mode"`
-	DefaultUnattended         *bool                                   `json:"default_unattended"`
-	SendKey                   *string                                 `json:"send_key"`
-	ThinkingDisplay           *string                                 `json:"thinking_display"`
-	FontScale                 *string                                 `json:"font_scale"`
-	CodeWrap                  *bool                                   `json:"code_wrap"`
-	HideFlowSessions          *bool                                   `json:"hide_flow_sessions"`
-	NotifyBrowser             *bool                                   `json:"notify_browser"`
-	NotifySound               *bool                                   `json:"notify_sound"`
-	NotifyLevel               *string                                 `json:"notify_level"`
-	NotifyDetail              *string                                 `json:"notify_detail"`
-	MaxWarmWorkers            *int                                    `json:"max_warm_workers"`
-	LightConcurrency          *int                                    `json:"light_concurrency"`
-	HeavyConcurrency          *int                                    `json:"heavy_concurrency"`
-	FlowSessionRetentionHours *int                                    `json:"flow_session_retention_hours"`
-	FlowNodeRetentionHours    *int                                    `json:"flow_node_retention_hours"`
-	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours"`
-	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours"`
-	AutoAdjudicate            *bool                                   `json:"auto_adjudicate"`
-	FullAutoConsolidate       *bool                                   `json:"full_auto_consolidate"`
-	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis"`
-	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs"`
-	ReviewSwarmEnabled        *bool                                   `json:"review_swarm_enabled"`
-	PluginEnabled             map[string]*bool                        `json:"plugin_enabled"`
-	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models"`
+	Theme                         *string                                 `json:"theme"`
+	UILanguage                    *string                                 `json:"ui_language"`
+	AgentLanguage                 *string                                 `json:"agent_language"`
+	DefaultMode                   *string                                 `json:"default_mode"`
+	DefaultUnattended             *bool                                   `json:"default_unattended"`
+	SendKey                       *string                                 `json:"send_key"`
+	ThinkingDisplay               *string                                 `json:"thinking_display"`
+	FontScale                     *string                                 `json:"font_scale"`
+	CodeWrap                      *bool                                   `json:"code_wrap"`
+	HideFlowSessions              *bool                                   `json:"hide_flow_sessions"`
+	NotifyBrowser                 *bool                                   `json:"notify_browser"`
+	NotifySound                   *bool                                   `json:"notify_sound"`
+	NotifyLevel                   *string                                 `json:"notify_level"`
+	NotifyDetail                  *string                                 `json:"notify_detail"`
+	MaxWarmWorkers                *int                                    `json:"max_warm_workers"`
+	LightConcurrency              *int                                    `json:"light_concurrency"`
+	HeavyConcurrency              *int                                    `json:"heavy_concurrency"`
+	FlowSessionRetentionHours     *int                                    `json:"flow_session_retention_hours"`
+	FlowNodeRetentionHours        *int                                    `json:"flow_node_retention_hours"`
+	FlowNodeAutoDismissHours      *int                                    `json:"flow_node_auto_dismiss_hours"`
+	SessionAutoArchiveHours       *int                                    `json:"session_auto_archive_hours"`
+	ArchivedSessionRetentionHours *int                                    `json:"archived_session_retention_hours"`
+	SwarmRetentionHours           *int                                    `json:"swarm_retention_hours"`
+	BlobGCGraceHours              *int                                    `json:"blob_gc_grace_hours"`
+	CheckpointRetentionHours      *int                                    `json:"checkpoint_retention_hours"`
+	CacheRetentionHours           *int                                    `json:"cache_retention_hours"`
+	AutoAdjudicate                *bool                                   `json:"auto_adjudicate"`
+	FullAutoConsolidate           *bool                                   `json:"full_auto_consolidate"`
+	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis"`
+	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs"`
+	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled"`
+	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled"`
+	FeatureModels                 map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
 
 func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsRequest) (settingsResponse, int, string, error) {
@@ -1988,6 +2151,36 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 		}
 		next.SessionAutoArchiveHours = *req.SessionAutoArchiveHours
 	}
+	if req.ArchivedSessionRetentionHours != nil {
+		if !config.IsValidArchivedSessionRetentionHours(*req.ArchivedSessionRetentionHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid archived_session_retention_hours %d (must be 0..%d)", *req.ArchivedSessionRetentionHours, config.MaxUserArchivedSessionRetentionHours)
+		}
+		next.ArchivedSessionRetentionHours = *req.ArchivedSessionRetentionHours
+	}
+	if req.SwarmRetentionHours != nil {
+		if !config.IsValidSwarmRetentionHours(*req.SwarmRetentionHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid swarm_retention_hours %d (must be 0..%d)", *req.SwarmRetentionHours, config.MaxUserSwarmRetentionHours)
+		}
+		next.SwarmRetentionHours = *req.SwarmRetentionHours
+	}
+	if req.BlobGCGraceHours != nil {
+		if !config.IsValidBlobGCGraceHours(*req.BlobGCGraceHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid blob_gc_grace_hours %d (must be 0..%d)", *req.BlobGCGraceHours, config.MaxUserBlobGCGraceHours)
+		}
+		next.BlobGCGraceHours = *req.BlobGCGraceHours
+	}
+	if req.CheckpointRetentionHours != nil {
+		if !config.IsValidCheckpointRetentionHours(*req.CheckpointRetentionHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid checkpoint_retention_hours %d (must be 0..%d)", *req.CheckpointRetentionHours, config.MaxUserCheckpointRetentionHours)
+		}
+		next.CheckpointRetentionHours = *req.CheckpointRetentionHours
+	}
+	if req.CacheRetentionHours != nil {
+		if !config.IsValidCacheRetentionHours(*req.CacheRetentionHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid cache_retention_hours %d (must be 0..%d)", *req.CacheRetentionHours, config.MaxUserCacheRetentionHours)
+		}
+		next.CacheRetentionHours = *req.CacheRetentionHours
+	}
 	if req.AutoAdjudicate != nil {
 		next.AutoAdjudicate = *req.AutoAdjudicate
 	}
@@ -2045,30 +2238,20 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 		if next.FeatureModels == nil {
 			next.FeatureModels = make(map[string]config.FeatureModelOverride)
 		}
-		slots := make([]string, 0, len(req.FeatureModels))
-		for slot := range req.FeatureModels {
-			slots = append(slots, slot)
-		}
-		slices.Sort(slots)
-		for _, slot := range slots {
-			if !config.IsValidFeatureSlot(slot) {
-				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_slot", fmt.Errorf("unknown feature slot %q", slot)
+		validateCandidate := func(slot, rawEng, rawModel, rawProf, rawEff string) (eng, model, prof, eff string, status int, code string, err error) {
+			model = strings.TrimSpace(rawModel)
+			if model == "" {
+				return "", "", "", "", http.StatusUnprocessableEntity, "invalid_fallback", fmt.Errorf("empty model for slot %q", slot)
 			}
-			ovPtr := req.FeatureModels[slot]
-			if ovPtr == nil || strings.TrimSpace(ovPtr.Model) == "" {
-				delete(next.FeatureModels, slot)
-				continue
-			}
-			model := strings.TrimSpace(ovPtr.Model)
 			if disallowed, derr := s.isModelDisallowed(model); derr != nil {
-				return settingsResponse{}, http.StatusInternalServerError, "config_error", derr
+				return "", "", "", "", http.StatusInternalServerError, "config_error", derr
 			} else if disallowed {
-				return settingsResponse{}, http.StatusUnprocessableEntity, "disallowed_model", fmt.Errorf("model %q is disallowed by routing policy", model)
+				return "", "", "", "", http.StatusUnprocessableEntity, "disallowed_model", fmt.Errorf("model %q is disallowed by routing policy", model)
 			}
-			reqEng := strings.TrimSpace(ovPtr.Engine)
-			reqProf := strings.TrimSpace(ovPtr.BehaviorProfile)
-			eng := reqEng
-			prof := reqProf
+			reqEng := strings.TrimSpace(rawEng)
+			reqProf := strings.TrimSpace(rawProf)
+			eng = reqEng
+			prof = reqProf
 			var (
 				cat    config.ModelCatalogEntry
 				hasCat bool
@@ -2085,31 +2268,165 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 				prof = strings.TrimSpace(cat.BehaviorProfile)
 			}
 			if _, exists := s.bundle.Engines.Engines[eng]; !exists {
-				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_engine", fmt.Errorf("unknown engine %q for slot %q", eng, slot)
+				return "", "", "", "", http.StatusUnprocessableEntity, "unknown_engine", fmt.Errorf("unknown engine %q for slot %q", eng, slot)
 			}
 			profSpec, exists := s.EffectiveProfileByID(prof)
 			if !exists {
-				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_profile", fmt.Errorf("unknown behavior_profile %q for slot %q", prof, slot)
+				return "", "", "", "", http.StatusUnprocessableEntity, "unknown_profile", fmt.Errorf("unknown behavior_profile %q for slot %q", prof, slot)
 			}
 			if profSpec.EditStrategy.Mode == "read_only" && !config.FeatureSlotAllowsReadOnly(slot) {
-				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_profile", fmt.Errorf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot)
+				return "", "", "", "", http.StatusUnprocessableEntity, "invalid_profile", fmt.Errorf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot)
 			}
-			eff := strings.TrimSpace(ovPtr.Effort)
+			if config.FeatureSlotRequiresVision(slot) {
+				hasVision := false
+				if hasCat && cat.Vision != nil {
+					hasVision = *cat.Vision
+				} else {
+					for _, rb := range effBundle.Routing.Roles {
+						if rb.Engine == eng && rb.Model == model && rb.Vision {
+							hasVision = true
+							break
+						}
+					}
+					if !hasVision {
+						for _, rb := range effBundle.Routing.OptionalProfiles {
+							if rb.Engine == eng && rb.Model == model && rb.Vision {
+								hasVision = true
+								break
+							}
+						}
+					}
+				}
+				if !hasVision {
+					return "", "", "", "", http.StatusUnprocessableEntity, "invalid_model", fmt.Errorf("model %q does not support vision and cannot be assigned to slot %q", model, slot)
+				}
+			}
+			eff = strings.TrimSpace(rawEff)
 			if eff != "" {
 				if !config.IsValidEffortLevel(eff) {
-					return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("invalid effort %q for slot %q", eff, slot)
+					return "", "", "", "", http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("invalid effort %q for slot %q", eff, slot)
 				}
 				if hasCat && (len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, eff)) {
-					return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("effort %q is not supported by model %q", eff, model)
+					return "", "", "", "", http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("effort %q is not supported by model %q", eff, model)
 				}
 			} else if hasCat {
 				eff = strings.TrimSpace(cat.DefaultEffort)
 			}
+			return eng, model, prof, eff, 0, "", nil
+		}
+
+		slots := make([]string, 0, len(req.FeatureModels))
+		for slot := range req.FeatureModels {
+			slots = append(slots, slot)
+		}
+		slices.Sort(slots)
+		for _, slot := range slots {
+			if !config.IsValidFeatureSlot(slot) {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_slot", fmt.Errorf("unknown feature slot %q", slot)
+			}
+			ovPtr := req.FeatureModels[slot]
+			if ovPtr == nil {
+				delete(next.FeatureModels, slot)
+				continue
+			}
+			rawModel := strings.TrimSpace(ovPtr.Model)
+			rawEffort := strings.TrimSpace(ovPtr.Effort)
+			if rawModel == "" && rawEffort == "" && !ovPtr.NoFallback && len(ovPtr.Fallbacks) == 0 {
+				delete(next.FeatureModels, slot)
+				continue
+			}
+			if ovPtr.NoFallback && len(ovPtr.Fallbacks) > 0 {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_fallback", fmt.Errorf("slot %q cannot specify fallbacks when no_fallback is true", slot)
+			}
+			if len(ovPtr.Fallbacks) > config.MaxFeatureModelFallbacks {
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_fallback", fmt.Errorf("slot %q allows at most %d fallbacks, got %d", slot, config.MaxFeatureModelFallbacks, len(ovPtr.Fallbacks))
+			}
+
+			var (
+				eng, model, prof, eff string
+				effPrimaryEng         string
+				effPrimaryMod         string
+				effPrimaryEff         string
+			)
+			if rawModel != "" {
+				var (
+					st   int
+					code string
+					err  error
+				)
+				eng, model, prof, eff, st, code, err = validateCandidate(slot, ovPtr.Engine, rawModel, ovPtr.BehaviorProfile, rawEffort)
+				if err != nil {
+					return settingsResponse{}, st, code, err
+				}
+				effPrimaryEng, effPrimaryMod, effPrimaryEff = eng, model, eff
+			} else {
+				base, hasBase := config.ResolveFeatureSlotBaseline(&effBundle, slot)
+				if hasBase {
+					effPrimaryEng = base.Engine
+					effPrimaryMod = base.Model
+					effPrimaryEff = base.DefaultEffort
+				}
+				if rawEffort != "" {
+					if !config.IsValidEffortLevel(rawEffort) {
+						return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("invalid effort %q for slot %q", rawEffort, slot)
+					}
+					if hasBase {
+						var (
+							cat    config.ModelCatalogEntry
+							hasCat bool
+						)
+						if config.FeatureSlotAllowsReadOnly(slot) {
+							cat, hasCat = findReviewModelCatalogEntry(&effBundle, base.Engine, base.Model)
+						} else {
+							cat, hasCat = effBundle.FindModelCatalogEntry(base.Engine, base.Model)
+						}
+						if hasCat && (len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, rawEffort)) {
+							return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("effort %q is not supported by model %q", rawEffort, base.Model)
+						}
+					}
+					eff = rawEffort
+					effPrimaryEff = rawEffort
+				}
+			}
+
+			var fallbacks []config.FallbackTarget
+			if !ovPtr.NoFallback && len(ovPtr.Fallbacks) > 0 {
+				type candKey struct {
+					engine string
+					model  string
+					effort string
+				}
+				seen := map[candKey]bool{}
+				if effPrimaryMod != "" {
+					seen[candKey{engine: effPrimaryEng, model: effPrimaryMod, effort: effPrimaryEff}] = true
+				}
+				fallbacks = make([]config.FallbackTarget, 0, len(ovPtr.Fallbacks))
+				for idx, fb := range ovPtr.Fallbacks {
+					fbEng, fbMod, fbProf, fbEff, st, code, err := validateCandidate(slot, fb.Engine, fb.Model, fb.BehaviorProfile, fb.Effort)
+					if err != nil {
+						return settingsResponse{}, st, code, fmt.Errorf("slot %q fallback[%d]: %w", slot, idx, err)
+					}
+					k := candKey{engine: fbEng, model: fbMod, effort: fbEff}
+					if seen[k] {
+						return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_fallback", fmt.Errorf("slot %q fallback[%d] duplicates an existing target (%s/%s)", slot, idx, fbEng, fbMod)
+					}
+					seen[k] = true
+					fallbacks = append(fallbacks, config.FallbackTarget{
+						Engine:          fbEng,
+						Model:           fbMod,
+						BehaviorProfile: fbProf,
+						Effort:          fbEff,
+					})
+				}
+			}
+
 			next.FeatureModels[slot] = config.FeatureModelOverride{
 				Engine:          eng,
 				Model:           model,
 				BehaviorProfile: prof,
 				Effort:          eff,
+				NoFallback:      ovPtr.NoFallback,
+				Fallbacks:       fallbacks,
 			}
 		}
 	}

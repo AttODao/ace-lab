@@ -21,9 +21,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -486,8 +488,10 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 						worktreePath = s.reflectEmptyReadRoot()
 					}
 					critic = &gate.ACPReviewer{
-						Manager: s.acp,
-						MCP:     s.mcp,
+						Manager:             s.acp,
+						MCP:                 s.mcp,
+						FeatureSlot:         config.FeatureSlotReflect,
+						FallbackFeatureSlot: config.FeatureSlotReview,
 						BundleProvider: func() *config.Bundle {
 							b := s.effectiveBundle()
 							return &b
@@ -655,7 +659,7 @@ func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, updated)
 }
 
-func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
+func (s *Server) pruneCheckpointsWithRetention(ctx context.Context, retentionSec int64) (int, error) {
 	if s.checkpoints == nil {
 		return 0, nil
 	}
@@ -707,7 +711,7 @@ func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
 		if repoPath == "" {
 			continue
 		}
-		pruned, gerr := s.checkpoints.GCRefs(ctx, repoPath, t.sessionID)
+		pruned, gerr := s.checkpoints.GCRefsWithRetention(ctx, repoPath, t.sessionID, retentionSec)
 		if gerr != nil {
 			s.reportErr(gerr)
 			continue
@@ -733,43 +737,496 @@ func resolveGoBuildCacheDir() string {
 	return ""
 }
 
+// StorageGCReport summarizes reclaimed storage items across blobs, checkpoints, caches,
+// orphaned directories, resolved outbox rows, and FTS5/WAL maintenance.
+type StorageGCReport struct {
+	BlobsDeleted        int   `json:"blobs_deleted"`
+	StaleUploadsDeleted int   `json:"stale_uploads_deleted"`
+	OrphanBlobsDeleted  int   `json:"orphan_blobs_deleted"`
+	OrphanBlobsBytes    int64 `json:"orphan_blobs_bytes"`
+	CheckpointsPruned   int   `json:"checkpoints_pruned"`
+	FTSRebuilt          bool  `json:"fts_rebuilt"`
+	OutboxPruned        int64 `json:"outbox_pruned"`
+	GoCachePrunedFiles  int   `json:"gocache_pruned_files"`
+	GoCachePrunedBytes  int64 `json:"gocache_pruned_bytes"`
+	CachePrunedFiles    int   `json:"cache_pruned_files"`
+	CachePrunedBytes    int64 `json:"cache_pruned_bytes"`
+	OrphanDirsPruned    int   `json:"orphan_dirs_pruned"`
+	OrphanDirsBytes     int64 `json:"orphan_dirs_bytes"`
+}
+
+func (s *Server) pruneConfiguredCacheDirs(goCacheDir string, maxAge time.Duration, now time.Time) (int, int64) {
+	if len(s.cfg.CachePruneDirs) == 0 || maxAge <= 0 {
+		return 0, 0
+	}
+	seen := make(map[string]bool)
+	if goCacheDir != "" {
+		seen[filepath.Clean(goCacheDir)] = true
+	}
+
+	var totalFiles int
+	var totalBytes int64
+	for _, rawDir := range s.cfg.CachePruneDirs {
+		expanded := procutil.ExpandHomePath(rawDir)
+		if expanded == "" || seen[expanded] {
+			continue
+		}
+		if blocked, _ := config.IsProtectedCachePrunePath(&s.cfg, expanded); blocked {
+			continue
+		}
+		if procutil.IsUnsafeCachePruneRoot(expanded) {
+			continue
+		}
+		seen[expanded] = true
+		pf, pb, perr := procutil.PruneCacheDir(expanded, maxAge, now)
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			s.reportErr(fmt.Errorf("server: prune cache dir %s: %w", expanded, perr))
+		}
+		totalFiles += pf
+		totalBytes += pb
+	}
+	return totalFiles, totalBytes
+}
+
+func listProjectRoots(ctx context.Context, store *db.Store) (map[string]string, error) {
+	if store == nil {
+		return nil, nil
+	}
+	rows, err := store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string)
+	for rows.Next() {
+		var id, rootPath string
+		if serr := rows.Scan(&id, &rootPath); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(serr, cerr)
+		}
+		if strings.TrimSpace(id) != "" && strings.TrimSpace(rootPath) != "" {
+			out[strings.TrimSpace(id)] = strings.TrimSpace(rootPath)
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	return out, nil
+}
+
+func resolveGitRepoAndCommonDir(ctx context.Context, repoHint, cand string) (repoDir, commonDir string) {
+	tryDir := func(dir string) (string, string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return "", ""
+		}
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return "", ""
+		}
+		absDir = filepath.Clean(absDir)
+		cmd := exec.CommandContext(ctx, "git", "rev-parse", "--git-common-dir")
+		cmd.Dir = absDir
+		out, err := cmd.Output()
+		if err != nil {
+			return "", ""
+		}
+		common := strings.TrimSpace(string(out))
+		if common == "" {
+			return "", ""
+		}
+		if !filepath.IsAbs(common) {
+			common = filepath.Join(absDir, common)
+		}
+		return absDir, filepath.Clean(common)
+	}
+	if rd, cd := tryDir(repoHint); rd != "" && cd != "" && rd != cand {
+		return rd, cd
+	}
+	if _, cd := tryDir(cand); cd != "" {
+		parent := filepath.Clean(filepath.Dir(cd))
+		if parent != "" && parent != cand {
+			if rd, cd2 := tryDir(parent); rd != "" && cd2 != "" && rd != cand {
+				return rd, cd2
+			}
+		}
+	}
+	return "", ""
+}
+
+// PruneOrphanManagedWorktrees removes expired managed git worktree directories under
+// <worktreesRoot>/<project_id>/<entry> that are not referenced by any live session or
+// flow node in SQLite, using git worktree remove --force under the repository ref lock.
+func PruneOrphanManagedWorktrees(
+	ctx context.Context,
+	worktreesRoot string,
+	liveWorktrees []string,
+	projectRoots map[string]string,
+	maxAge time.Duration,
+	now time.Time,
+) (int, int64, error) {
+	worktreesRoot = strings.TrimSpace(worktreesRoot)
+	if worktreesRoot == "" || maxAge <= 0 {
+		return 0, 0, nil
+	}
+	absRoot, err := filepath.Abs(worktreesRoot)
+	if err != nil {
+		return 0, 0, fmt.Errorf("server: abs worktrees root %s: %w", worktreesRoot, err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	st, err := os.Lstat(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("server: lstat worktrees root %s: %w", absRoot, err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return 0, 0, nil
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("server: eval symlinks worktrees root %s: %w", absRoot, err)
+	}
+	realRoot = filepath.Clean(realRoot)
+
+	liveSet := make(map[string]bool, len(liveWorktrees)*2)
+	liveList := make([]string, 0, len(liveWorktrees)*2)
+	for _, wt := range liveWorktrees {
+		wt = strings.TrimSpace(wt)
+		if wt == "" {
+			continue
+		}
+		if ap, aerr := filepath.Abs(wt); aerr == nil {
+			ap = filepath.Clean(ap)
+			if !liveSet[ap] {
+				liveSet[ap] = true
+				liveList = append(liveList, ap)
+			}
+			if rp, rerr := filepath.EvalSymlinks(ap); rerr == nil {
+				rp = filepath.Clean(rp)
+				if !liveSet[rp] {
+					liveSet[rp] = true
+					liveList = append(liveList, rp)
+				}
+			}
+		}
+	}
+
+	protectedRoots := make(map[string]bool, len(projectRoots)*2)
+	for _, rp := range projectRoots {
+		rp = strings.TrimSpace(rp)
+		if rp == "" {
+			continue
+		}
+		if ap, aerr := filepath.Abs(rp); aerr == nil {
+			ap = filepath.Clean(ap)
+			protectedRoots[ap] = true
+			if eval, eerr := filepath.EvalSymlinks(ap); eerr == nil {
+				protectedRoots[filepath.Clean(eval)] = true
+			}
+		}
+	}
+
+	isLiveOrProtected := func(cand, realCand string) bool {
+		if liveSet[cand] || liveSet[realCand] || protectedRoots[cand] || protectedRoots[realCand] {
+			return true
+		}
+		candPrefix := cand + string(filepath.Separator)
+		realPrefix := realCand + string(filepath.Separator)
+		for _, lw := range liveList {
+			if strings.HasPrefix(lw, candPrefix) || strings.HasPrefix(lw, realPrefix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	projEntries, err := os.ReadDir(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("server: read worktrees root %s: %w", absRoot, err)
+	}
+
+	var pruned int
+	var prunedBytes int64
+	var errs []error
+	for _, projEntry := range projEntries {
+		projName := projEntry.Name()
+		if projName == "" || projName == "_scratch" || strings.HasPrefix(projName, ".") {
+			continue
+		}
+		projDir := filepath.Join(absRoot, projName)
+		pst, pErr := os.Lstat(projDir)
+		if pErr != nil || pst.Mode()&os.ModeSymlink != 0 || !pst.IsDir() {
+			continue
+		}
+		children, cErr := os.ReadDir(projDir)
+		if cErr != nil {
+			if !errors.Is(cErr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("server: read project worktrees dir %s: %w", projDir, cErr))
+			}
+			continue
+		}
+		repoHint := projectRoots[projName]
+		for _, child := range children {
+			childName := child.Name()
+			if childName == "" || strings.HasPrefix(childName, ".") {
+				continue
+			}
+			cand := filepath.Clean(filepath.Join(projDir, childName))
+			if cand == absRoot || !strings.HasPrefix(cand, absRoot+string(filepath.Separator)) {
+				continue
+			}
+			cst, cstErr := os.Lstat(cand)
+			if cstErr != nil {
+				if !errors.Is(cstErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("server: lstat worktree candidate %s: %w", cand, cstErr))
+				}
+				continue
+			}
+			if cst.Mode()&os.ModeSymlink != 0 || !cst.IsDir() {
+				continue
+			}
+			realCand, rcErr := filepath.EvalSymlinks(cand)
+			if rcErr != nil {
+				if !errors.Is(rcErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("server: eval symlinks worktree %s: %w", cand, rcErr))
+				}
+				continue
+			}
+			realCand = filepath.Clean(realCand)
+			if realCand == realRoot || !strings.HasPrefix(realCand, realRoot+string(filepath.Separator)) {
+				continue
+			}
+			if isLiveOrProtected(cand, realCand) {
+				continue
+			}
+			newest, size, ageErr := procutil.SubtreeAgeAndBytes(cand)
+			if ageErr != nil {
+				if !errors.Is(ageErr, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("server: inspect worktree %s: %w", cand, ageErr))
+				}
+				continue
+			}
+			if now.Sub(newest) <= maxAge {
+				continue
+			}
+
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			repoDir, commonDir := resolveGitRepoAndCommonDir(cleanCtx, repoHint, cand)
+			var rmErr error
+			if repoDir != "" && commonDir != "" {
+				rmErr = gitlock.WithRepoRefLock(cleanCtx, commonDir, func() error {
+					rmCmd := exec.CommandContext(cleanCtx, "git", "worktree", "remove", "--force", "--", cand)
+					rmCmd.Dir = repoDir
+					if _, werr := rmCmd.CombinedOutput(); werr != nil {
+						if oerr := procutil.RemoveTreeRelaxingPerms(cand); oerr != nil {
+							return fmt.Errorf("server: remove orphan worktree %s: %w", cand, oerr)
+						}
+						pruneCmd := exec.CommandContext(cleanCtx, "git", "worktree", "prune")
+						pruneCmd.Dir = repoDir
+						if pout, perr := pruneCmd.CombinedOutput(); perr != nil {
+							return fmt.Errorf("server: git worktree prune %s: %w: %s", repoDir, perr, strings.TrimSpace(string(pout)))
+						}
+					}
+					return nil
+				})
+			} else {
+				rmErr = procutil.RemoveTreeRelaxingPerms(cand)
+			}
+			cancel()
+			if rmErr != nil {
+				errs = append(errs, rmErr)
+				continue
+			}
+			pruned++
+			prunedBytes += size
+		}
+		if rem, rerr := os.ReadDir(projDir); rerr == nil && len(rem) == 0 {
+			if rmErr := os.Remove(projDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("server: remove empty project worktrees dir %s: %w", projDir, rmErr))
+			}
+		}
+	}
+	return pruned, prunedBytes, errors.Join(errs...)
+}
+
+func (s *Server) pruneOrphanStorageDirs(ctx context.Context, maxAge time.Duration, now time.Time) (int, int64) {
+	if s.store == nil || maxAge <= 0 {
+		return 0, 0
+	}
+	liveSessionIDs, err := s.store.ListLiveSessionIDs(ctx)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.reportErr(fmt.Errorf("server: list live sessions for orphan prune: %w", err))
+		}
+		return 0, 0
+	}
+	liveSessionNames := make(map[string]bool, len(liveSessionIDs)*2)
+	for sid := range liveSessionIDs {
+		liveSessionNames[sid] = true
+		liveSessionNames[acp.SanitizeSessionID(sid)] = true
+	}
+
+	var totalDirs int
+	var totalBytes int64
+	pruneRoot := func(root string, live map[string]bool) {
+		if strings.TrimSpace(root) == "" {
+			return
+		}
+		n, b, perr := procutil.PruneOrphanSubdirs(root, live, maxAge, now)
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			s.reportErr(fmt.Errorf("server: prune orphan dirs under %s: %w", root, perr))
+		}
+		totalDirs += n
+		totalBytes += b
+	}
+
+	if dd := strings.TrimSpace(s.cfg.DataDir); dd != "" {
+		pruneRoot(filepath.Join(dd, "scratch"), liveSessionNames)
+		flowScratchRoot := filepath.Join(dd, "worktrees", "_scratch")
+		liveWTs, werr := s.store.ListLiveWorktreePaths(ctx)
+		if werr != nil {
+			if !errors.Is(werr, context.Canceled) {
+				s.reportErr(fmt.Errorf("server: list live worktrees for orphan prune: %w", werr))
+			}
+		} else {
+			cleanFlowScratch := filepath.Clean(flowScratchRoot)
+			liveFlowScratch := make(map[string]bool)
+			for _, wt := range liveWTs {
+				cleanWT := filepath.Clean(wt)
+				if strings.HasPrefix(cleanWT, cleanFlowScratch+string(filepath.Separator)) {
+					rel, rerr := filepath.Rel(cleanFlowScratch, cleanWT)
+					if rerr == nil && rel != "" && rel != "." && !strings.HasPrefix(rel, "..") {
+						first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+						if first != "" {
+							liveFlowScratch[first] = true
+						}
+					}
+				}
+			}
+			pruneRoot(flowScratchRoot, liveFlowScratch)
+			projectRoots, prErr := listProjectRoots(ctx, s.store)
+			if prErr != nil && !errors.Is(prErr, context.Canceled) {
+				s.reportErr(fmt.Errorf("server: list project roots for orphan worktree prune: %w", prErr))
+			}
+			wtN, wtB, wtErr := PruneOrphanManagedWorktrees(ctx, filepath.Join(dd, "worktrees"), liveWTs, projectRoots, maxAge, now)
+			if wtErr != nil && !errors.Is(wtErr, os.ErrNotExist) {
+				s.reportErr(fmt.Errorf("server: prune orphan managed worktrees: %w", wtErr))
+			}
+			totalDirs += wtN
+			totalBytes += wtB
+		}
+	}
+	if rd := strings.TrimSpace(s.cfg.RuntimeDir); rd != "" {
+		pruneRoot(filepath.Join(rd, "add-dirs"), liveSessionNames)
+		pruneRoot(filepath.Join(rd, "ephemeral"), liveSessionNames)
+	}
+	return totalDirs, totalBytes
+}
+
+// RunStorageGC executes CAS blob GC, stale upload & orphan blob sweep, checkpoint ref GC,
+// optional FTS5 rebuild, resolved outbox pruning, Go & configured cache directory pruning,
+// orphan scratch/runtime cleanup, and SQLite WAL checkpoint using live UserSettings.
+func (s *Server) RunStorageGC(ctx context.Context, rebuildFTS bool) (StorageGCReport, error) {
+	releaseGC, err := s.acquireGCLock(ctx)
+	if err != nil {
+		return StorageGCReport{}, err
+	}
+	defer releaseGC()
+
+	now := s.clock.Now()
+	nowUnix := now.Unix()
+	curSettings, _ := s.CurrentSettings()
+
+	blobGraceSec := config.EffectiveBlobGCGraceSec(curSettings)
+	cpRetentionSec := config.EffectiveCheckpointRetentionSec(curSettings, s.cfg.Ship)
+	cacheRetention := time.Duration(config.EffectiveCacheRetentionSec(curSettings)) * time.Second
+
+	var rep StorageGCReport
+	blobsDeleted, err := s.store.GCUnreferencedBlobs(ctx, nowUnix, blobGraceSec)
+	if err != nil {
+		return rep, err
+	}
+	rep.BlobsDeleted = blobsDeleted
+
+	if s.blobs != nil {
+		staleDeleted, serr := s.blobs.SweepStaleUploads(blobs.DefaultStaleUploadMaxAge, now)
+		if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+			s.reportErr(fmt.Errorf("server: sweep stale blob uploads: %w", serr))
+		}
+		rep.StaleUploadsDeleted = staleDeleted
+	}
+
+	orphanDeleted, orphanBytes, oerr := s.store.GCOrphanedBlobFiles(ctx, nowUnix, blobGraceSec)
+	if oerr != nil && !errors.Is(oerr, context.Canceled) {
+		s.reportErr(fmt.Errorf("server: gc orphaned blob files: %w", oerr))
+	}
+	rep.OrphanBlobsDeleted = orphanDeleted
+	rep.OrphanBlobsBytes = orphanBytes
+
+	checkpointsPruned, err := s.pruneCheckpointsWithRetention(ctx, cpRetentionSec)
+	if err != nil {
+		return rep, err
+	}
+	rep.CheckpointsPruned = checkpointsPruned
+
+	if rebuildFTS {
+		if err := s.store.RebuildFTS(ctx); err != nil {
+			return rep, err
+		}
+		rep.FTSRebuilt = true
+	}
+
+	outboxRetentionSec := blobGraceSec
+	if outboxRetentionSec < 7*86400 {
+		outboxRetentionSec = 7 * 86400
+	}
+	if outboxPruned, perr := s.store.PruneResolvedOutbox(ctx, nowUnix-outboxRetentionSec); perr != nil && !errors.Is(perr, context.Canceled) {
+		s.reportErr(fmt.Errorf("server: prune resolved outbox: %w", perr))
+	} else {
+		rep.OutboxPruned = outboxPruned
+	}
+
+	goCacheDir := resolveGoBuildCacheDir()
+	if goCacheDir != "" {
+		prunedFiles, prunedBytes, perr := procutil.PruneGoBuildCache(goCacheDir, cacheRetention, now)
+		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			s.reportErr(fmt.Errorf("server: prune go build cache: %w", perr))
+		}
+		rep.GoCachePrunedFiles = prunedFiles
+		rep.GoCachePrunedBytes = prunedBytes
+	}
+
+	rep.CachePrunedFiles, rep.CachePrunedBytes = s.pruneConfiguredCacheDirs(goCacheDir, cacheRetention, now)
+	rep.OrphanDirsPruned, rep.OrphanDirsBytes = s.pruneOrphanStorageDirs(ctx, cacheRetention, now)
+
+	if cerr := s.store.CheckpointWAL(ctx); cerr != nil && !errors.Is(cerr, context.Canceled) {
+		s.reportErr(fmt.Errorf("server: wal checkpoint: %w", cerr))
+	}
+	return rep, nil
+}
+
 func (s *Server) handleOpsGC(w http.ResponseWriter, r *http.Request) {
 	var body struct{}
 	if !decodeStrictJSON(w, r, &body, true) {
 		return
 	}
-	ctx := r.Context()
-	blobsDeleted, err := s.store.GCUnreferencedBlobs(ctx, s.clock.Now().Unix(), db.DefaultBlobGCGraceSec)
+	rep, err := s.RunStorageGC(r.Context(), true)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
 		return
 	}
-	checkpointsPruned, err := s.pruneCheckpoints(ctx)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
-		return
-	}
-	if err := s.store.RebuildFTS(ctx); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
-		return
-	}
-	var gocachePrunedFiles int
-	var gocachePrunedBytes int64
-	if cacheDir := resolveGoBuildCacheDir(); cacheDir != "" {
-		prunedFiles, prunedBytes, perr := procutil.PruneGoBuildCache(cacheDir, 7*24*time.Hour, s.clock.Now())
-		if perr != nil && !errors.Is(perr, os.ErrNotExist) {
-			s.reportErr(fmt.Errorf("server: prune go build cache: %w", perr))
-		}
-		gocachePrunedFiles = prunedFiles
-		gocachePrunedBytes = prunedBytes
-	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"blobs_deleted":        blobsDeleted,
-		"checkpoints_pruned":   checkpointsPruned,
-		"fts_rebuilt":          true,
-		"gocache_pruned_files": gocachePrunedFiles,
-		"gocache_pruned_bytes": gocachePrunedBytes,
-	})
+	s.writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
@@ -2823,90 +3280,130 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 	if !ok {
 		return nil
 	}
+	adjSlot, hasAdjSlot := s.EffectiveFeatureSlot(config.FeatureSlotAdjudicator)
+	revSlot, hasRevSlot := s.EffectiveFeatureSlot(config.FeatureSlotReview)
 	overrideEngine := strings.TrimSpace(lcfg.AdjudicatorEngine)
 	overrideModel := strings.TrimSpace(lcfg.AdjudicatorModel)
-	// With no explicit learning.adjudicator_engine/model override, prefer the dynamic
-	// FeatureSlotReview binding (whose baseline is RoleReviewer) so a user-configured
-	// review feature model also drives proposal adjudication instead of silently falling
-	// back to the static RoleReviewer binding. An empty adjudicator_engine must never crash.
-	if overrideEngine == "" && overrideModel == "" {
-		if eff, _, _, _, fok := s.EffectiveFeatureBinding(config.FeatureSlotReview); fok {
-			if strings.TrimSpace(eff.Engine) != "" && strings.TrimSpace(eff.Model) != "" {
-				revBinding = eff
-			}
-		}
-	}
-	engineID := revBinding.Engine
-	modelID := revBinding.Model
-	profileID := revBinding.BehaviorProfile
-	effort := s.resolveDefaultEffort(engineID, modelID, &revBinding)
 
-	if overrideEngine != "" || overrideModel != "" {
-		if overrideEngine != "" {
-			engineID = overrideEngine
+	var (
+		engineID       string
+		modelID        string
+		profileID      string
+		effort         string
+		explicitEffort bool
+		fallbackSlot   config.ResolvedFeatureSlot
+		hasFBSlot      bool
+	)
+
+	if hasAdjSlot && adjSlot.PrimaryOverridden {
+		revBinding = adjSlot.Effective
+		engineID = revBinding.Engine
+		modelID = revBinding.Model
+		profileID = revBinding.BehaviorProfile
+		effort = strings.TrimSpace(revBinding.DefaultEffort)
+		if effort == "" {
+			effort = s.resolveDefaultEffort(engineID, modelID, &revBinding)
+		} else {
+			explicitEffort = true
 		}
-		if overrideModel != "" {
-			modelID = overrideModel
+		fallbackSlot = adjSlot
+		hasFBSlot = true
+	} else {
+		// With no explicit FeatureSlotAdjudicator override and no learning.adjudicator_engine/model
+		// override, prefer the dynamic FeatureSlotReview binding so a user-configured review model
+		// drives proposal adjudication instead of falling back to static RoleReviewer.
+		if overrideEngine == "" && overrideModel == "" {
+			if hasRevSlot && strings.TrimSpace(revSlot.Effective.Engine) != "" && strings.TrimSpace(revSlot.Effective.Model) != "" {
+				revBinding = revSlot.Effective
+			}
 		}
-		matched := false
-		profileMatched := false
-		var matchedBinding *config.RoleBinding
-		for _, entry := range s.bundle.ResolvedModelCatalog() {
-			if entry.Model != modelID {
-				continue
+		engineID = revBinding.Engine
+		modelID = revBinding.Model
+		profileID = revBinding.BehaviorProfile
+		effort = s.resolveDefaultEffort(engineID, modelID, &revBinding)
+
+		if overrideEngine != "" || overrideModel != "" {
+			if overrideEngine != "" {
+				engineID = overrideEngine
 			}
-			if overrideEngine != "" && entry.Engine != engineID {
-				continue
+			if overrideModel != "" {
+				modelID = overrideModel
 			}
-			if overrideEngine == "" && strings.TrimSpace(entry.Engine) != "" {
-				engineID = strings.TrimSpace(entry.Engine)
-			}
-			if bp := strings.TrimSpace(entry.BehaviorProfile); bp != "" {
-				profileID = bp
-				profileMatched = true
-			}
-			matched = true
-			break
-		}
-		if !matched {
-			optKeys := make([]string, 0, len(s.bundle.Routing.OptionalProfiles))
-			for k := range s.bundle.Routing.OptionalProfiles {
-				optKeys = append(optKeys, k)
-			}
-			slices.Sort(optKeys)
-			for _, k := range optKeys {
-				b := s.bundle.Routing.OptionalProfiles[k]
-				if b.Model != modelID {
+			matched := false
+			profileMatched := false
+			var matchedBinding *config.RoleBinding
+			for _, entry := range s.bundle.ResolvedModelCatalog() {
+				if entry.Model != modelID {
 					continue
 				}
-				if overrideEngine != "" && b.Engine != engineID {
+				if overrideEngine != "" && entry.Engine != engineID {
 					continue
 				}
-				if overrideEngine == "" && strings.TrimSpace(b.Engine) != "" {
-					engineID = strings.TrimSpace(b.Engine)
+				if overrideEngine == "" && strings.TrimSpace(entry.Engine) != "" {
+					engineID = strings.TrimSpace(entry.Engine)
 				}
-				if bp := strings.TrimSpace(b.BehaviorProfile); bp != "" {
+				if bp := strings.TrimSpace(entry.BehaviorProfile); bp != "" {
 					profileID = bp
 					profileMatched = true
 				}
-				bCopy := b
-				bCopy.Engine = strings.TrimSpace(b.Engine)
-				matchedBinding = &bCopy
 				matched = true
 				break
 			}
+			if !matched {
+				optKeys := make([]string, 0, len(s.bundle.Routing.OptionalProfiles))
+				for k := range s.bundle.Routing.OptionalProfiles {
+					optKeys = append(optKeys, k)
+				}
+				slices.Sort(optKeys)
+				for _, k := range optKeys {
+					b := s.bundle.Routing.OptionalProfiles[k]
+					if b.Model != modelID {
+						continue
+					}
+					if overrideEngine != "" && b.Engine != engineID {
+						continue
+					}
+					if overrideEngine == "" && strings.TrimSpace(b.Engine) != "" {
+						engineID = strings.TrimSpace(b.Engine)
+					}
+					if bp := strings.TrimSpace(b.BehaviorProfile); bp != "" {
+						profileID = bp
+						profileMatched = true
+					}
+					bCopy := b
+					bCopy.Engine = strings.TrimSpace(b.Engine)
+					matchedBinding = &bCopy
+					matched = true
+					break
+				}
+			}
+			if (!matched || !profileMatched) && (engineID != revBinding.Engine || modelID != revBinding.Model) {
+				profileID = ""
+			}
+			if matchedBinding == nil && engineID == revBinding.Engine && modelID == revBinding.Model {
+				matchedBinding = &revBinding
+			}
+			effort = s.resolveDefaultEffort(engineID, modelID, matchedBinding)
 		}
-		if (!matched || !profileMatched) && (engineID != revBinding.Engine || modelID != revBinding.Model) {
-			profileID = ""
+		if overrideEffort := strings.TrimSpace(lcfg.AdjudicatorEffort); overrideEffort != "" {
+			effort = strings.ToLower(overrideEffort)
+			lcfg.AdjudicatorEffort = effort
 		}
-		if matchedBinding == nil && engineID == revBinding.Engine && modelID == revBinding.Model {
-			matchedBinding = &revBinding
+		if hasAdjSlot && (adjSlot.NoFallback || len(adjSlot.Fallbacks) > 0) {
+			fallbackSlot = adjSlot
+			hasFBSlot = true
+		} else if overrideEngine == "" && overrideModel == "" && hasRevSlot {
+			fallbackSlot = revSlot
+			hasFBSlot = true
 		}
-		effort = s.resolveDefaultEffort(engineID, modelID, matchedBinding)
 	}
-	if overrideEffort := strings.TrimSpace(lcfg.AdjudicatorEffort); overrideEffort != "" {
-		effort = strings.ToLower(overrideEffort)
-		lcfg.AdjudicatorEffort = effort
+
+	var adjFallbacks []acp.FallbackCandidate
+	if hasFBSlot && !fallbackSlot.NoFallback {
+		adjFallbacks = s.buildFeatureFallbackCandidates(fallbackSlot, engineID, modelID, effort, knowledge.LoadedKnowledge{}, false, true, false)
+		for i := range adjFallbacks {
+			adjFallbacks[i].StaticPrefix = strings.TrimSpace(adjFallbacks[i].Profile.PromptOverlay.StaticPrefixAddendum)
+		}
 	}
 
 	if disallowed, derr := s.isModelDisallowed(modelID); derr != nil || disallowed {
@@ -2968,6 +3465,7 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 				EditStrategyMode:       "read_only",
 				BlockShellFileMutation: true,
 			},
+			Fallbacks: adjFallbacks,
 		},
 		Store:             s.store,
 		KnowledgeDir:      s.cfg.KnowledgeDir,
@@ -2976,6 +3474,7 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 		LearningConfig:    lcfg,
 		Clock:             s.clock,
 		ProjectRootLookup: s.resolveProjectRootForGate,
+		ExplicitEffort:    explicitEffort,
 	}
 }
 

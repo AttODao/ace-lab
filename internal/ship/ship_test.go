@@ -1550,3 +1550,66 @@ func TestShipRewindRejectsGitlessCheckpointRowAndGuardsAutonomousDecisionsFK(t *
 		}
 	}
 }
+
+func TestCheckpointGCRefsWithRetention(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	store := openTestStore(t, base, clock)
+
+	repoDir := filepath.Join(base, "gc-ret-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-gcret"
+	sessID := "sess-gcret"
+	seedProjectAndSession(t, store, projID, "GCR", sessID, repoDir)
+
+	// Default retention is 7 days (168h).
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock), WithRetention(50, 7))
+
+	capture := func(turn int, content string) {
+		t.Helper()
+		pre, err := cm.CapturePreTurn(ctx, PreTurnRequest{
+			SessionID:        sessID,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+		})
+		if err != nil {
+			t.Fatalf("CapturePreTurn %d: %v", turn, err)
+		}
+		writeFile(t, filepath.Join(repoDir, "app.txt"), content, 0o644)
+		if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+			SessionID:        sessID,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+			UserPromptRaw:    fmt.Sprintf("turn %d", turn),
+			PreSnapshot:      &pre,
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint %d: %v", turn, err)
+		}
+	}
+
+	// Turn 1 at t0, Turn 2 at t0+36h, now at t0+50h.
+	capture(1, "v1\n")
+	clock.Advance(36 * time.Hour)
+	capture(2, "v2\n")
+	clock.Advance(14 * time.Hour) // turn 1 age=50h, turn 2 age=14h
+
+	// Baseline retention (7 days) prunes nothing when override <= 0.
+	if pruned, err := cm.GCRefsWithRetention(ctx, repoDir, sessID, 0); err != nil || len(pruned) != 0 {
+		t.Fatalf("GCRefsWithRetention(0) = (%v, %v), want (empty, nil)", pruned, err)
+	}
+
+	// Override retention to 24h prunes turn 1 (50h old) and retains turn 2 (14h old).
+	if pruned, err := cm.GCRefsWithRetention(ctx, repoDir, sessID, 24*3600); err != nil || !slices.Equal(pruned, []string{CheckpointRefPrefix + sessID + "/1"}) {
+		t.Fatalf("GCRefsWithRetention(24h) = (%v, %v), want ([%s1], nil)", pruned, err, CheckpointRefPrefix+sessID+"/")
+	}
+	gotRefs := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+sessID+"/"))
+	wantRefs := []string{CheckpointRefPrefix + sessID + "/2"}
+	if !slices.Equal(gotRefs, wantRefs) {
+		t.Fatalf("remaining checkpoint refs = %v, want %v", gotRefs, wantRefs)
+	}
+}

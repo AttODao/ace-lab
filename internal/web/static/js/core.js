@@ -30,7 +30,12 @@
   const VALID_FONT_SCALES = new Set(['compact', 'default', 'comfortable']);
   const VALID_NOTIFY_LEVELS = new Set(['all', 'attention', 'critical']);
   const VALID_NOTIFY_DETAILS = new Set(['full', 'summary', 'minimal']);
-  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect', 'review', 'swarm_lens']);
+  const VALID_FEATURE_SLOTS = new Set([
+    'chat', 'flow_agent', 'architect',
+    'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
+    'handoff', 'adjudicator', 'reflect'
+  ]);
+  const MAX_FEATURE_FALLBACKS = 2;
   const MAX_USER_WARM_WORKERS = 16;
   const MAX_USER_LIGHT_CONCURRENCY = 16;
   const MAX_USER_HEAVY_CONCURRENCY = 4;
@@ -38,6 +43,11 @@
   const MAX_USER_FLOW_NODE_RETENTION_HOURS = 2160;
   const MAX_USER_FLOW_NODE_AUTO_DISMISS_HOURS = 720;
   const MAX_USER_SESSION_AUTO_ARCHIVE_HOURS = 8760;
+  const MAX_USER_ARCHIVED_SESSION_RETENTION_HOURS = 8760;
+  const MAX_USER_SWARM_RETENTION_HOURS = 2160;
+  const MAX_USER_BLOB_GC_GRACE_HOURS = 2160;
+  const MAX_USER_CHECKPOINT_RETENTION_HOURS = 2160;
+  const MAX_USER_CACHE_RETENTION_HOURS = 2160;
   const MIN_USER_PRUNE_IDLE_EPOCHS = 10;
   const MAX_USER_PRUNE_IDLE_EPOCHS = 1000;
 
@@ -76,6 +86,11 @@
     flow_node_retention_hours: 0,
     flow_node_auto_dismiss_hours: 0,
     session_auto_archive_hours: 0,
+    archived_session_retention_hours: 0,
+    swarm_retention_hours: 0,
+    blob_gc_grace_hours: 0,
+    checkpoint_retention_hours: 0,
+    cache_retention_hours: 0,
     auto_adjudicate: true,
     full_auto_consolidate: false,
     auto_macro_synthesis: true,
@@ -123,6 +138,21 @@
       session_auto_archive_hours: typeof src.session_auto_archive_hours === 'number' && Number.isInteger(src.session_auto_archive_hours)
         ? src.session_auto_archive_hours
         : DEFAULT_USER_SETTINGS.session_auto_archive_hours,
+      archived_session_retention_hours: typeof src.archived_session_retention_hours === 'number' && Number.isInteger(src.archived_session_retention_hours)
+        ? src.archived_session_retention_hours
+        : DEFAULT_USER_SETTINGS.archived_session_retention_hours,
+      swarm_retention_hours: typeof src.swarm_retention_hours === 'number' && Number.isInteger(src.swarm_retention_hours)
+        ? src.swarm_retention_hours
+        : DEFAULT_USER_SETTINGS.swarm_retention_hours,
+      blob_gc_grace_hours: typeof src.blob_gc_grace_hours === 'number' && Number.isInteger(src.blob_gc_grace_hours)
+        ? src.blob_gc_grace_hours
+        : DEFAULT_USER_SETTINGS.blob_gc_grace_hours,
+      checkpoint_retention_hours: typeof src.checkpoint_retention_hours === 'number' && Number.isInteger(src.checkpoint_retention_hours)
+        ? src.checkpoint_retention_hours
+        : DEFAULT_USER_SETTINGS.checkpoint_retention_hours,
+      cache_retention_hours: typeof src.cache_retention_hours === 'number' && Number.isInteger(src.cache_retention_hours)
+        ? src.cache_retention_hours
+        : DEFAULT_USER_SETTINGS.cache_retention_hours,
       auto_adjudicate: typeof src.auto_adjudicate === 'boolean' ? src.auto_adjudicate : DEFAULT_USER_SETTINGS.auto_adjudicate,
       full_auto_consolidate: typeof src.full_auto_consolidate === 'boolean' ? src.full_auto_consolidate : DEFAULT_USER_SETTINGS.full_auto_consolidate,
       auto_macro_synthesis: typeof src.auto_macro_synthesis === 'boolean' ? src.auto_macro_synthesis : DEFAULT_USER_SETTINGS.auto_macro_synthesis,
@@ -139,12 +169,31 @@
       for (const slot of Object.keys(src.feature_models)) {
         const ov = src.feature_models[slot];
         if (!ov || typeof ov !== 'object') continue;
-        out.feature_models[slot] = {
+        const noFallback = Boolean(ov.no_fallback);
+        const fbs = [];
+        if (!noFallback && Array.isArray(ov.fallbacks)) {
+          for (const fb of ov.fallbacks) {
+            if (!fb || typeof fb !== 'object') continue;
+            const fbModel = String(fb.model || '');
+            if (!fbModel.trim()) continue;
+            fbs.push({
+              engine: String(fb.engine || ''),
+              model: fbModel,
+              behavior_profile: String(fb.behavior_profile || ''),
+              effort: String(fb.effort || '')
+            });
+            if (fbs.length >= MAX_FEATURE_FALLBACKS) break;
+          }
+        }
+        const entry = {
           engine: String(ov.engine || ''),
           model: String(ov.model || ''),
           behavior_profile: String(ov.behavior_profile || ''),
           effort: String(ov.effort || '')
         };
+        if (noFallback) entry.no_fallback = true;
+        if (fbs.length > 0) entry.fallbacks = fbs;
+        out.feature_models[slot] = entry;
       }
     }
     if (src.plugin_enabled && typeof src.plugin_enabled === 'object' && !Array.isArray(src.plugin_enabled)) {
@@ -191,6 +240,11 @@
       flow_node_retention_hours: normalizeConcurrencyInt(src.flow_node_retention_hours, MAX_USER_FLOW_NODE_RETENTION_HOURS),
       flow_node_auto_dismiss_hours: normalizeConcurrencyInt(src.flow_node_auto_dismiss_hours, MAX_USER_FLOW_NODE_AUTO_DISMISS_HOURS),
       session_auto_archive_hours: normalizeConcurrencyInt(src.session_auto_archive_hours, MAX_USER_SESSION_AUTO_ARCHIVE_HOURS),
+      archived_session_retention_hours: normalizeConcurrencyInt(src.archived_session_retention_hours, MAX_USER_ARCHIVED_SESSION_RETENTION_HOURS),
+      swarm_retention_hours: normalizeConcurrencyInt(src.swarm_retention_hours, MAX_USER_SWARM_RETENTION_HOURS),
+      blob_gc_grace_hours: normalizeConcurrencyInt(src.blob_gc_grace_hours, MAX_USER_BLOB_GC_GRACE_HOURS),
+      checkpoint_retention_hours: normalizeConcurrencyInt(src.checkpoint_retention_hours, MAX_USER_CHECKPOINT_RETENTION_HOURS),
+      cache_retention_hours: normalizeConcurrencyInt(src.cache_retention_hours, MAX_USER_CACHE_RETENTION_HOURS),
       auto_adjudicate: typeof src.auto_adjudicate === 'boolean' ? src.auto_adjudicate : DEFAULT_USER_SETTINGS.auto_adjudicate,
       full_auto_consolidate: typeof src.full_auto_consolidate === 'boolean' ? src.full_auto_consolidate : DEFAULT_USER_SETTINGS.full_auto_consolidate,
       auto_macro_synthesis: typeof src.auto_macro_synthesis === 'boolean' ? src.auto_macro_synthesis : DEFAULT_USER_SETTINGS.auto_macro_synthesis,
@@ -208,13 +262,33 @@
         const ov = src.feature_models[slot];
         if (!ov || typeof ov !== 'object') continue;
         const model = String(ov.model || '').trim();
-        if (!model) continue;
-        out.feature_models[slot] = {
-          engine: String(ov.engine || '').trim(),
+        const effort = String(ov.effort || '').trim().toLowerCase();
+        const noFallback = Boolean(ov.no_fallback);
+        const fallbacks = [];
+        if (!noFallback && Array.isArray(ov.fallbacks)) {
+          for (const fb of ov.fallbacks) {
+            if (!fb || typeof fb !== 'object') continue;
+            const fbModel = String(fb.model || '').trim();
+            if (!fbModel) continue;
+            fallbacks.push({
+              engine: String(fb.engine || '').trim(),
+              model: fbModel,
+              behavior_profile: String(fb.behavior_profile || '').trim(),
+              effort: String(fb.effort || '').trim().toLowerCase()
+            });
+            if (fallbacks.length >= MAX_FEATURE_FALLBACKS) break;
+          }
+        }
+        if (!model && !effort && !noFallback && fallbacks.length === 0) continue;
+        const entry = {
+          engine: model ? String(ov.engine || '').trim() : '',
           model,
-          behavior_profile: String(ov.behavior_profile || '').trim(),
-          effort: String(ov.effort || '').trim().toLowerCase()
+          behavior_profile: model ? String(ov.behavior_profile || '').trim() : '',
+          effort
         };
+        if (noFallback) entry.no_fallback = true;
+        if (fallbacks.length > 0) entry.fallbacks = fallbacks;
+        out.feature_models[slot] = entry;
       }
     }
     if (src.plugin_enabled && typeof src.plugin_enabled === 'object' && !Array.isArray(src.plugin_enabled)) {
@@ -417,10 +491,31 @@
       'settings.slot.no_models': 'No models available in catalog.',
       'settings.models.group_execution': 'Execution slots',
       'settings.models.group_review': 'Review & analysis slots',
+      'settings.models.group_maintenance': 'Maintenance & learning slots',
       'settings.slot.review.title': 'Review',
-      'settings.slot.review.desc': 'Model used by adversarial review gates and critic passes.',
+      'settings.slot.review.desc': 'Model used by adversarial review gates and review swarm anchors.',
       'settings.slot.swarm_lens.title': 'Swarm Lens',
       'settings.slot.swarm_lens.desc': 'Model used by read-only swarm lens workers.',
+      'settings.slot.swarm_anchor.title': 'Swarm Anchor',
+      'settings.slot.swarm_anchor.desc': 'Model used by explore and non-review swarm anchors.',
+      'settings.slot.visual_inspect.title': 'Visual Inspection (VLM)',
+      'settings.slot.visual_inspect.desc': 'Vision-capable model used for screenshot visual inspection gates.',
+      'settings.slot.flow_selector.title': 'Candidate Selector',
+      'settings.slot.flow_selector.desc': 'Model used by anonymous Flow candidate selection passes.',
+      'settings.slot.handoff.title': 'Session Handoff',
+      'settings.slot.handoff.desc': 'Model used to summarize context during /handoff transitions.',
+      'settings.slot.adjudicator.title': 'Knowledge Adjudicator',
+      'settings.slot.adjudicator.desc': 'Critic model used to adjudicate pending autonomous knowledge proposals.',
+      'settings.slot.reflect.title': 'History Reflection',
+      'settings.slot.reflect.desc': 'Critic model used to mine improvement proposals from past sessions.',
+      'settings.slot.primary_label': 'Primary',
+      'settings.slot.fallback_1_label': 'Fallback 1',
+      'settings.slot.fallback_2_label': 'Fallback 2',
+      'settings.slot.no_fallback': 'Do not fallback',
+      'settings.slot.no_fallback_desc': 'Stay on primary model without falling back to another model.',
+      'settings.slot.no_fallback_badge': 'No fallback',
+      'settings.slot.vision_badge': 'Vision',
+      'settings.slot.no_vision_models': 'No vision-capable models available in catalog.',
       'settings.slot.readonly_badge': 'Read-only',
       'settings.review_swarm_enabled.label': 'Enable review swarm',
       'settings.review_swarm_enabled.desc': 'Allow multi-lens review swarms to run for review gates.',
@@ -600,6 +695,22 @@
       'settings.retention.flow_auto_dismiss.desc': 'Automatically dismiss unresolved failed or skipped flow nodes after this duration (1–720h).',
       'settings.retention.session_auto_archive.label': 'Auto-archive idle chat sessions',
       'settings.retention.session_auto_archive.desc': 'Archive idle interactive chat sessions after this duration (0 disables, 1–8760h).',
+      'settings.retention.archived_session.label': 'Auto-delete archived sessions',
+      'settings.retention.archived_session.desc': 'Permanently delete archived sessions and their worktrees, scratch dirs, and checkpoint refs after this duration (0 disables, 1–8760h).',
+      'settings.retention.swarm.label': 'Auto-delete finished swarms',
+      'settings.retention.swarm.desc': 'Delete terminal swarm runs and board entries older than this duration (1–2160h).',
+      'settings.retention.blob_gc.label': 'CAS blob garbage collection grace period',
+      'settings.retention.blob_gc.desc': 'Delete unreferenced blobs and orphaned blob files older than this duration (1–2160h).',
+      'settings.retention.checkpoint.label': 'Git checkpoint ref retention',
+      'settings.retention.checkpoint.desc': 'Prune shadow-index git checkpoint refs older than this duration (1–2160h).',
+      'settings.retention.cache.label': 'Build & runtime cache retention',
+      'settings.retention.cache.desc': 'Prune Go build cache, configured cache directories, and orphaned scratch/runtime dirs older than this duration (1–2160h).',
+      'settings.retention.run_gc.label': 'Storage cleanup',
+      'settings.retention.run_gc.desc': 'Run CAS blob GC, checkpoint GC, build/runtime cache pruning, and SQLite WAL checkpoint immediately.',
+      'settings.retention.run_gc.btn': 'Run cleanup now',
+      'settings.retention.run_gc.running': 'Cleaning…',
+      'settings.retention.run_gc.done': 'Cleanup complete: {blobs} blobs, {checkpoints} checkpoints, {cache} reclaimed',
+      'settings.system.disk_free': 'Available disk space',
       'settings.retention.off': 'Off',
       'settings.retention.unit_hours': 'h',
       'settings.retention.default_hint': 'Default: {val}',
@@ -1267,10 +1378,31 @@
       'settings.slot.no_models': '利用可能なモデルがカタログにありません。',
       'settings.models.group_execution': '実行スロット',
       'settings.models.group_review': 'レビュー・分析スロット',
+      'settings.models.group_maintenance': 'メンテナンス・学習スロット',
       'settings.slot.review.title': 'レビュー',
-      'settings.slot.review.desc': '敵対的レビューゲートや批評パスで使用するモデル。',
+      'settings.slot.review.desc': '敵対的レビューゲートやレビュースウォームのアンカーで使用するモデル。',
       'settings.slot.swarm_lens.title': 'スウォームレンズ',
       'settings.slot.swarm_lens.desc': '読み取り専用スウォームレンズワーカーが使用するモデル。',
+      'settings.slot.swarm_anchor.title': 'スウォームアンカー',
+      'settings.slot.swarm_anchor.desc': '探索・非レビュースウォームのアンカー統合で使用するモデル。',
+      'settings.slot.visual_inspect.title': 'ビジュアル検査 (VLM)',
+      'settings.slot.visual_inspect.desc': 'スクリーンショットの視覚検査ゲートで使用するビジョン対応モデル。',
+      'settings.slot.flow_selector.title': '候補セレクター',
+      'settings.slot.flow_selector.desc': 'フローの匿名候補選択パスで使用するモデル。',
+      'settings.slot.handoff.title': 'ハンドオフ要約',
+      'settings.slot.handoff.desc': '/handoff 実行時のコンテキスト要約に使用するモデル。',
+      'settings.slot.adjudicator.title': 'ナレッジ審査',
+      'settings.slot.adjudicator.desc': '自律学習で未審査のナレッジ提案を判定する批評モデル。',
+      'settings.slot.reflect.title': '履歴リフレクション',
+      'settings.slot.reflect.desc': '過去セッションから改善提案を抽出する批評モデル。',
+      'settings.slot.primary_label': 'プライマリ',
+      'settings.slot.fallback_1_label': 'フォールバック 1',
+      'settings.slot.fallback_2_label': 'フォールバック 2',
+      'settings.slot.no_fallback': 'フォールバックしない',
+      'settings.slot.no_fallback_desc': '別モデルへフォールバックせずプライマリのみを使用します。',
+      'settings.slot.no_fallback_badge': 'フォールバックなし',
+      'settings.slot.vision_badge': 'ビジョン',
+      'settings.slot.no_vision_models': 'ビジョン対応モデルがカタログにありません。',
       'settings.slot.readonly_badge': '読み取り専用',
       'settings.review_swarm_enabled.label': 'レビュースウォームを有効化',
       'settings.review_swarm_enabled.desc': 'レビューゲートでマルチレンズのレビュースウォームを実行できるようにします。',
@@ -1450,6 +1582,22 @@
       'settings.retention.flow_auto_dismiss.desc': '未解決の失敗・スキップ済みフローノードをこの時間経過後に自動で確認済みにします (1〜720時間)。',
       'settings.retention.session_auto_archive.label': 'アイドル状態のチャットセッションの自動アーカイブ',
       'settings.retention.session_auto_archive.desc': '操作のない対話チャットセッションをこの時間経過後に自動アーカイブします (0で無効、1〜8760時間)。',
+      'settings.retention.archived_session.label': 'アーカイブ済みセッションの自動削除',
+      'settings.retention.archived_session.desc': 'アーカイブ済みセッションとワークツリー・スクラッチ・チェックポイント参照をこの時間経過後に自動削除します (0で無効、1〜8760時間)。',
+      'settings.retention.swarm.label': '完了済みスウォームの自動削除',
+      'settings.retention.swarm.desc': '終了したスウォーム実行とボード履歴をこの時間経過後に自動削除します (1〜2160時間)。',
+      'settings.retention.blob_gc.label': 'CAS ブロブの削除猶予期間',
+      'settings.retention.blob_gc.desc': '未参照の CAS ブロブや孤立ブロブファイルをこの時間経過後に自動削除します (1〜2160時間)。',
+      'settings.retention.checkpoint.label': 'Git チェックポイント参照の保持期間',
+      'settings.retention.checkpoint.desc': 'シャドウインデックスの Git チェックポイント参照をこの時間経過後に整理します (1〜2160時間)。',
+      'settings.retention.cache.label': 'ビルド・ランタイムキャッシュの保持期間',
+      'settings.retention.cache.desc': 'Go ビルドキャッシュ、設定済みキャッシュディレクトリ、孤立したスクラッチ/ランタイムをこの時間経過後に削除します (1〜2160時間)。',
+      'settings.retention.run_gc.label': 'ストレージのクリーンアップ',
+      'settings.retention.run_gc.desc': 'CAS ブロブ GC、チェックポイント整理、キャッシュ削除、SQLite WAL チェックポイントを今すぐ実行します。',
+      'settings.retention.run_gc.btn': '今すぐクリーンアップ',
+      'settings.retention.run_gc.running': 'クリーンアップ中…',
+      'settings.retention.run_gc.done': 'クリーンアップ完了: ブロブ {blobs} 件、チェックポイント {checkpoints} 件、キャッシュ {cache} を解放',
+      'settings.system.disk_free': 'ディスク空き容量',
       'settings.retention.off': 'オフ',
       'settings.retention.unit_hours': '時間',
       'settings.retention.default_hint': '既定: {val}',
@@ -3865,10 +4013,21 @@
           for (const slot of Object.keys(fm)) {
             if (!VALID_FEATURE_SLOTS.has(slot)) continue;
             const ov = fm[slot];
-            if (!ov || typeof ov !== 'object' || !String(ov.model || '').trim()) {
+            if (!ov || typeof ov !== 'object') {
               delete merged.feature_models[slot];
             } else {
-              merged.feature_models[slot] = Object.assign({}, ov);
+              const hasPrimary = Boolean(String(ov.model || '').trim() || String(ov.effort || '').trim());
+              const hasNoFB = Boolean(ov.no_fallback);
+              const hasFBs = !hasNoFB && Array.isArray(ov.fallbacks) && ov.fallbacks.some((fb) => fb && String(fb.model || '').trim());
+              if (!hasPrimary && !hasNoFB && !hasFBs) {
+                delete merged.feature_models[slot];
+              } else {
+                merged.feature_models[slot] = Object.assign({}, ov, {
+                  fallbacks: (!hasNoFB && Array.isArray(ov.fallbacks))
+                    ? ov.fallbacks.map((fb) => Object.assign({}, fb))
+                    : undefined
+                });
+              }
             }
           }
         }

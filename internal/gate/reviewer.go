@@ -617,67 +617,151 @@ type ACPReviewer struct {
 	BaseCfg                  acp.SessionConfig
 	MCP                      *mcp.Server
 	AdaptiveEffortEscalation bool
+	// FeatureSlot selects which user settings feature slot drives this reviewer (default FeatureSlotReview).
+	FeatureSlot string
+	// FallbackFeatureSlot optionally specifies a secondary slot to inherit when FeatureSlot is untouched.
+	FallbackFeatureSlot string
 	// BundleProvider optionally supplies the live config bundle so each review call can
-	// resolve the dynamic FeatureSlotReview model binding.
+	// resolve the dynamic feature slot model binding and fallbacks.
 	BundleProvider func() *config.Bundle
-	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
+	// SettingsProvider optionally supplies the live user settings backing the feature slot.
 	SettingsProvider func() config.UserSettings
-	// StaticPrefixBuilder optionally rebuilds StaticPrefix when FeatureSlotReview
+	// StaticPrefixBuilder optionally rebuilds StaticPrefix when the feature slot
 	// applies a resolved profile/engine/model binding.
 	StaticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string
 }
 
-// applyFeatureSlotReviewBinding resolves the dynamic FeatureSlotReview binding for one
-// review call and applies it to cfg, falling back to the RoleReviewer / BaseCfg values
-// already present when no binding can be resolved. When requireVision is set, a binding
-// that is not vision-capable is rejected so vision inspection keeps a vision model.
-func applyFeatureSlotReviewBinding(
+func resolveSlotFallbackCandidates(
+	bundle *config.Bundle,
+	resolved config.ResolvedFeatureSlot,
+	primaryEngine, primaryModel, primaryEffort string,
+	requireVision bool,
+	forceReadOnly bool,
+	staticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string,
+) []acp.FallbackCandidate {
+	if bundle == nil || resolved.NoFallback {
+		return nil
+	}
+	validFBs := resolved.ValidFallbacks()
+	if len(validFBs) == 0 {
+		return nil
+	}
+	out := make([]acp.FallbackCandidate, 0, len(validFBs))
+	for _, fb := range validFBs {
+		if requireVision && !fb.Vision {
+			continue
+		}
+		eng := strings.TrimSpace(fb.Engine)
+		mod := strings.TrimSpace(fb.Model)
+		profName := strings.TrimSpace(fb.BehaviorProfile)
+		eff := strings.TrimSpace(fb.DefaultEffort)
+		if eng == "" || mod == "" || profName == "" {
+			continue
+		}
+		if eng == primaryEngine && mod == primaryModel && eff == primaryEffort {
+			continue
+		}
+		engSpec, eok := bundle.Engines.Engines[eng]
+		prof, pok := bundle.Profiles[profName]
+		if !eok || !pok {
+			continue
+		}
+		if forceReadOnly {
+			prof.EditStrategy.Mode = "read_only"
+			prof.EditStrategy.MaxSingleEditLines = 0
+		}
+		var sp string
+		if staticPrefixBuilder != nil {
+			sp = staticPrefixBuilder(prof, eng, mod)
+		} else {
+			sp = strings.TrimSpace(prof.PromptOverlay.StaticPrefixAddendum)
+		}
+		out = append(out, acp.FallbackCandidate{
+			EngineID:     eng,
+			EngineSpec:   engSpec,
+			ModelID:      mod,
+			Effort:       eff,
+			Profile:      prof,
+			StaticPrefix: sp,
+		})
+		if len(out) >= config.MaxFeatureModelFallbacks {
+			break
+		}
+	}
+	return out
+}
+
+// applyFeatureSlotBinding resolves the dynamic feature-slot binding (and up to 2 fallback
+// candidates) for one call and applies it to cfg. When primarySlot has no explicit user
+// override and fallbackSlot != "", it falls back to fallbackSlot. When requireVision is set,
+// a non-vision primary binding is rejected so vision inspection keeps a vision model.
+func applyFeatureSlotBinding(
 	cfg *acp.SessionConfig,
 	bundle *config.Bundle,
 	settings config.UserSettings,
+	primarySlot string,
+	fallbackSlot string,
 	requireVision bool,
 	staticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string,
 ) bool {
 	if cfg == nil || bundle == nil {
 		return false
 	}
-	eff, _, _, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview)
+	slot := strings.TrimSpace(primarySlot)
+	if slot == "" {
+		slot = config.FeatureSlotReview
+	}
+	res, ok := config.ResolveFeatureSlot(bundle, settings, slot)
 	if !ok {
 		return false
 	}
-	if requireVision && !eff.Vision {
-		return false
+	// If the primary slot has no explicit override and a secondary fallback slot is provided,
+	// inherit the secondary slot when it is overridden.
+	if !res.Overridden && strings.TrimSpace(fallbackSlot) != "" && fallbackSlot != slot {
+		if secRes, secOK := config.ResolveFeatureSlot(bundle, settings, fallbackSlot); secOK && secRes.Overridden {
+			res = secRes
+		}
 	}
-	engine := strings.TrimSpace(eff.Engine)
-	model := strings.TrimSpace(eff.Model)
-	profileName := strings.TrimSpace(eff.BehaviorProfile)
-	if engine == "" || model == "" || profileName == "" {
-		return false
+
+	eff := res.Effective
+	appliedPrimary := false
+	if !requireVision || eff.Vision {
+		engine := strings.TrimSpace(eff.Engine)
+		model := strings.TrimSpace(eff.Model)
+		profileName := strings.TrimSpace(eff.BehaviorProfile)
+		if engine != "" && model != "" && profileName != "" {
+			if engSpec, specOK := bundle.Engines.Engines[engine]; specOK {
+				if profile, profOK := bundle.Profiles[profileName]; profOK {
+					prevProfile := cfg.Profile
+					changed := cfg.EngineID != engine || cfg.ModelID != model || cfg.Profile.ProfileID != profile.ProfileID
+					cfg.EngineID = engine
+					cfg.EngineSpec = engSpec
+					cfg.ModelID = model
+					cfg.Profile = profile
+					if effort := strings.TrimSpace(eff.DefaultEffort); effort != "" {
+						cfg.Effort = effort
+					}
+					if staticPrefixBuilder != nil {
+						cfg.StaticPrefix = staticPrefixBuilder(cfg.Profile, cfg.EngineID, cfg.ModelID)
+					} else if changed && strings.TrimSpace(cfg.StaticPrefix) == strings.TrimSpace(prevProfile.PromptOverlay.StaticPrefixAddendum) {
+						cfg.StaticPrefix = strings.TrimSpace(cfg.Profile.PromptOverlay.StaticPrefixAddendum)
+					}
+					appliedPrimary = true
+				}
+			}
+		}
 	}
-	engSpec, specOK := bundle.Engines.Engines[engine]
-	profile, profOK := bundle.Profiles[profileName]
-	if !specOK || !profOK {
-		return false
+
+	if res.NoFallback {
+		cfg.Fallbacks = nil
+	} else if fbs := resolveSlotFallbackCandidates(bundle, res, cfg.EngineID, cfg.ModelID, cfg.Effort, requireVision, true, staticPrefixBuilder); len(fbs) > 0 {
+		cfg.Fallbacks = fbs
 	}
-	prevProfile := cfg.Profile
-	changed := cfg.EngineID != engine || cfg.ModelID != model || cfg.Profile.ProfileID != profile.ProfileID
-	cfg.EngineID = engine
-	cfg.EngineSpec = engSpec
-	cfg.ModelID = model
-	cfg.Profile = profile
-	if effort := strings.TrimSpace(eff.DefaultEffort); effort != "" {
-		cfg.Effort = effort
-	}
-	if staticPrefixBuilder != nil {
-		cfg.StaticPrefix = staticPrefixBuilder(cfg.Profile, cfg.EngineID, cfg.ModelID)
-	} else if changed && strings.TrimSpace(cfg.StaticPrefix) == strings.TrimSpace(prevProfile.PromptOverlay.StaticPrefixAddendum) {
-		cfg.StaticPrefix = strings.TrimSpace(cfg.Profile.PromptOverlay.StaticPrefixAddendum)
-	}
-	return true
+	return appliedPrimary
 }
 
-// resolveFeatureSlotReview resolves and applies the FeatureSlotReview binding when a
-// BundleProvider is wired. It is a no-op otherwise, preserving RoleReviewer / BaseCfg.
+// resolveFeatureSlotReview resolves and applies the configured feature slot binding (default
+// FeatureSlotReview) when a BundleProvider is wired.
 func (a *ACPReviewer) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
 	if a.BundleProvider == nil {
 		return false
@@ -686,7 +770,11 @@ func (a *ACPReviewer) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
 	if a.SettingsProvider != nil {
 		settings = a.SettingsProvider()
 	}
-	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, false, a.StaticPrefixBuilder)
+	slot := strings.TrimSpace(a.FeatureSlot)
+	if slot == "" {
+		slot = config.FeatureSlotReview
+	}
+	return applyFeatureSlotBinding(cfg, a.BundleProvider(), settings, slot, a.FallbackFeatureSlot, false, a.StaticPrefixBuilder)
 }
 
 // Review starts a fresh clean-context read_only reviewer session (never session/fork,
@@ -783,9 +871,9 @@ type ACPVLMInspector struct {
 	StaticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string
 }
 
-// resolveFeatureSlotReview resolves the FeatureSlotReview binding for one visual inspection
-// call. It keeps the Vision guard: a binding that is not vision-capable is rejected and the
-// vision-capable RoleReviewer / BaseCfg values are kept instead.
+// resolveFeatureSlotReview resolves the FeatureSlotVisualInspect binding (falling back to
+// FeatureSlotReview when visual_inspect is untouched) for one visual inspection call,
+// enforcing vision capability on both primary and fallback candidates.
 func (a *ACPVLMInspector) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
 	if a.BundleProvider == nil {
 		return false
@@ -794,7 +882,7 @@ func (a *ACPVLMInspector) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool 
 	if a.SettingsProvider != nil {
 		settings = a.SettingsProvider()
 	}
-	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, true, a.StaticPrefixBuilder)
+	return applyFeatureSlotBinding(cfg, a.BundleProvider(), settings, config.FeatureSlotVisualInspect, config.FeatureSlotReview, true, a.StaticPrefixBuilder)
 }
 
 // Inspect starts a fresh clean-context reviewer session/new and submits image blocks.
@@ -899,18 +987,20 @@ type ACPAnonymousSelector struct {
 	BaseCfg acp.SessionConfig
 	MCP     *mcp.Server
 	// BundleProvider optionally supplies the live config bundle so each selection call can
-	// resolve the dynamic FeatureSlotReview model binding.
+	// resolve the dynamic FeatureSlotFlowSelector model binding (falling back to
+	// FeatureSlotReview when flow_selector is untouched).
 	BundleProvider func() *config.Bundle
-	// SettingsProvider optionally supplies the live user settings backing FeatureSlotReview.
+	// SettingsProvider optionally supplies the live user settings backing FeatureSlotFlowSelector.
 	SettingsProvider func() config.UserSettings
-	// StaticPrefixBuilder optionally rebuilds StaticPrefix when FeatureSlotReview
+	// StaticPrefixBuilder optionally rebuilds StaticPrefix when FeatureSlotFlowSelector
 	// applies a resolved profile/engine/model binding.
 	StaticPrefixBuilder func(profile config.ModelBehaviorProfile, engineID, modelID string) string
 }
 
-// resolveFeatureSlotReview resolves and applies the FeatureSlotReview binding when a
-// BundleProvider is wired. It is a no-op otherwise, preserving RoleReviewer / BaseCfg.
-func (a *ACPAnonymousSelector) resolveFeatureSlotReview(cfg *acp.SessionConfig) bool {
+// resolveFeatureSlotSelector resolves and applies the FeatureSlotFlowSelector binding (falling
+// back to FeatureSlotReview when flow_selector is untouched) when a BundleProvider is wired.
+// It is a no-op otherwise, preserving RoleReviewer / BaseCfg.
+func (a *ACPAnonymousSelector) resolveFeatureSlotSelector(cfg *acp.SessionConfig) bool {
 	if a.BundleProvider == nil {
 		return false
 	}
@@ -918,7 +1008,7 @@ func (a *ACPAnonymousSelector) resolveFeatureSlotReview(cfg *acp.SessionConfig) 
 	if a.SettingsProvider != nil {
 		settings = a.SettingsProvider()
 	}
-	return applyFeatureSlotReviewBinding(cfg, a.BundleProvider(), settings, false, a.StaticPrefixBuilder)
+	return applyFeatureSlotBinding(cfg, a.BundleProvider(), settings, config.FeatureSlotFlowSelector, config.FeatureSlotReview, false, a.StaticPrefixBuilder)
 }
 
 var _ Selector = (*ACPAnonymousSelector)(nil)
@@ -1092,7 +1182,7 @@ func (a *ACPAnonymousSelector) Select(ctx context.Context, req SelectionRequest)
 	cfg := a.BaseCfg
 	cfg.SessionID = fmt.Sprintf("sel-%s-%s", hex.EncodeToString(taskHash[:4]), ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
-	a.resolveFeatureSlotReview(&cfg)
+	a.resolveFeatureSlotSelector(&cfg)
 	cfg.UnattendedMode = false
 	cfg.Ephemeral = true
 	cfg.SubprocessDepth = 1
@@ -1267,6 +1357,9 @@ type ProposalAdjudicator struct {
 	Clock              config.Clock
 	MaxAdjudicateBatch int
 	ProjectRootLookup  func(ctx context.Context, projectID string) (string, error)
+	// ExplicitEffort indicates BaseCfg.Effort came from an explicit user setting (FeatureSlotAdjudicator)
+	// and must be passed directly instead of auto-escalating.
+	ExplicitEffort bool
 }
 
 // Adjudicate fetches up to MaxAdjudicateBatch unadjudicated proposals, evaluates them in a
@@ -1346,7 +1439,9 @@ func (a *ProposalAdjudicator) Adjudicate(ctx context.Context, projectID string) 
 
 	prompt := buildAdjudicationPrompt(proposals, activeItems, archivedItems, fullAuto)
 	effortOverride := acp.EscalateEffortLevel(cfg.Effort)
-	if explicitEffort := strings.TrimSpace(a.LearningConfig.AdjudicatorEffort); explicitEffort != "" {
+	if a.ExplicitEffort && strings.TrimSpace(cfg.Effort) != "" {
+		effortOverride = strings.TrimSpace(cfg.Effort)
+	} else if explicitEffort := strings.TrimSpace(a.LearningConfig.AdjudicatorEffort); explicitEffort != "" {
 		effortOverride = explicitEffort
 	}
 	turnRes, err := a.Manager.RunTurn(ctx, acp.TurnRequest{

@@ -350,6 +350,7 @@ type rawDaemonConfig struct {
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
 	OwnerProfileFile          string               `toml:"owner_profile_file"`
 	PluginsDirs               []string             `toml:"plugins_dirs"`
+	CachePruneDirs            []string             `toml:"cache_prune_dirs"`
 	StaleTerms                []string             `toml:"stale_terms"`
 	GrandfatheredSkills       []string             `toml:"grandfathered_skills"`
 	Approvals                 ApprovalsConfig      `toml:"approvals"`
@@ -771,6 +772,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		ForgejoReproCommand:       append([]string(nil), r.ForgejoReproCommand...),
 		OwnerProfileFile:          r.OwnerProfileFile,
 		PluginsDirs:               append([]string(nil), r.PluginsDirs...),
+		CachePruneDirs:            append([]string(nil), r.CachePruneDirs...),
 		StaleTerms:                append([]string(nil), r.StaleTerms...),
 		GrandfatheredSkills:       append([]string(nil), r.GrandfatheredSkills...),
 		Approvals:                 approvals,

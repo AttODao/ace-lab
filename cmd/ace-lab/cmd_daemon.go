@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -429,12 +431,11 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 			case <-sweepCtx.Done():
 				return
 			case <-gcTicker.C:
-				if _, gerr := store.GCUnreferencedBlobs(sweepCtx, time.Now().Unix(), db.DefaultBlobGCGraceSec); gerr != nil && !errors.Is(gerr, context.Canceled) {
-					if _, werr := fmt.Fprintf(stderr, "periodic blob gc: %v\n", gerr); werr != nil {
+				if _, gerr := srv.RunStorageGC(sweepCtx, false); gerr != nil && !errors.Is(gerr, context.Canceled) {
+					if _, werr := fmt.Fprintf(stderr, "periodic storage gc: %v\n", gerr); werr != nil {
 						return
 					}
 				}
-				pruneDaemonCheckpoints(sweepCtx, store, cpMgr, stderr)
 			}
 		}
 	}()
@@ -780,14 +781,54 @@ func isAdjudicatorQuotaHealthyWithSettings(ctx context.Context, bundle *config.B
 		if bundle.Daemon.Quota.Mode == "unlimited" {
 			return true
 		}
-		if engineID, modelID := resolveAdjudicatorQuotaTargetWithSettings(bundle, settings); engineID != "" {
-			if engSpec, engOK := bundle.Engines.Engines[engineID]; engOK && engSpec.UnlimitedQuota {
-				return true
+		type quotaTarget struct {
+			engine string
+			model  string
+		}
+		var targets []quotaTarget
+		if slotRes, ok := config.ResolveFeatureSlot(bundle, settings, config.FeatureSlotAdjudicator); ok && slotRes.Overridden {
+			if slotRes.PrimaryOverridden {
+				targets = append(targets, quotaTarget{engine: slotRes.Effective.Engine, model: slotRes.Effective.Model})
+			} else if engineID, modelID := resolveAdjudicatorQuotaTargetWithSettings(bundle, settings); engineID != "" {
+				targets = append(targets, quotaTarget{engine: engineID, model: modelID})
 			}
-			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			st, err := qg.CheckBeforeTurn(qCtx, engineID, modelID)
-			return err == nil && st.Allowed
+			if !slotRes.NoFallback {
+				for _, fb := range slotRes.ValidFallbacks() {
+					targets = append(targets, quotaTarget{engine: fb.Engine, model: fb.Model})
+				}
+			}
+		} else if engineID, modelID := resolveAdjudicatorQuotaTargetWithSettings(bundle, settings); engineID != "" {
+			targets = append(targets, quotaTarget{engine: engineID, model: modelID})
+			// The adjudicator slot inherits its baseline from FeatureSlotReview only when no
+			// explicit adjudicator engine/model override is configured (matching
+			// ProposalAdjudicator construction in internal/server/routes_ops_incidents.go), so
+			// the inherited review fallbacks join the probe set only in that case; otherwise an
+			// exhausted primary review model would falsely block sleep-time consolidation.
+			if strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorEngine) == "" &&
+				strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorModel) == "" {
+				if reviewRes, rok := config.ResolveFeatureSlot(bundle, settings, config.FeatureSlotReview); rok && !reviewRes.NoFallback {
+					for _, fb := range reviewRes.ValidFallbacks() {
+						targets = append(targets, quotaTarget{engine: fb.Engine, model: fb.Model})
+					}
+				}
+			}
+		}
+		if len(targets) > 0 {
+			for _, tgt := range targets {
+				if tgt.engine == "" {
+					continue
+				}
+				if engSpec, engOK := bundle.Engines.Engines[tgt.engine]; engOK && engSpec.UnlimitedQuota {
+					return true
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				st, err := qg.CheckBeforeTurn(qCtx, tgt.engine, tgt.model)
+				cancel()
+				if err == nil && st.Allowed {
+					return true
+				}
+			}
+			return false
 		}
 	}
 	for _, st := range qg.Snapshot() {
@@ -984,6 +1025,7 @@ func runDaemonFlowSweeps(
 	deps ...daemonSweepDeps,
 ) {
 	flowSessionTTL := config.EffectiveFlowSessionRetentionSec(settings)
+	archivedSessionTTL := config.EffectiveArchivedSessionRetentionSec(settings)
 	sessionAutoArchiveTTL := config.EffectiveSessionAutoArchiveSec(settings)
 	autoDismissTTL := config.EffectiveFlowNodeAutoDismissSec(settings)
 	flowNodeTTL := config.EffectiveFlowNodeRetentionSec(settings)
@@ -992,6 +1034,15 @@ func runDaemonFlowSweeps(
 	if _, serr := sweepExpiredFlowSessionsWithTTL(ctx, store, outbox, dataDir, runtimeDir, nowUnix, flowSessionTTL, deps...); serr != nil && !errors.Is(serr, context.Canceled) {
 		if stderr != nil {
 			if _, werr := fmt.Fprintf(stderr, "flow session sweep: %v\n", serr); werr != nil {
+				return
+			}
+		}
+	}
+	// Purge expired archived sessions BEFORE auto-archiving idle sessions so sessions archived
+	// in this sweep are not deleted during the same tick.
+	if _, serr := sweepExpiredArchivedSessions(ctx, store, outbox, dataDir, runtimeDir, nowUnix, archivedSessionTTL, deps...); serr != nil && !errors.Is(serr, context.Canceled) {
+		if stderr != nil {
+			if _, werr := fmt.Fprintf(stderr, "archived session sweep: %v\n", serr); werr != nil {
 				return
 			}
 		}
@@ -1021,7 +1072,20 @@ func runDaemonFlowSweeps(
 	}
 	mergedDeps := mergeDaemonSweepDeps(deps)
 	if mergedDeps.swarmEngine != nil {
-		if _, serr := mergedDeps.swarmEngine.SweepExpiredRuns(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
+		swarmCfg := config.DefaultSwarmConfig()
+		if mergedDeps.bundle != nil {
+			swarmCfg = mergedDeps.bundle.Daemon.Swarm
+		}
+		swarmTTL := config.EffectiveSwarmRetentionSec(settings, swarmCfg)
+		var serr error
+		if ttlSweeper, ok := mergedDeps.swarmEngine.(interface {
+			SweepExpiredRunsWithTTL(context.Context, int64) (int64, error)
+		}); ok {
+			_, serr = ttlSweeper.SweepExpiredRunsWithTTL(ctx, swarmTTL)
+		} else {
+			_, serr = mergedDeps.swarmEngine.SweepExpiredRuns(ctx)
+		}
+		if serr != nil && !errors.Is(serr, context.Canceled) {
 			reportDaemonSweepError(stderr, "swarm sweep: %v", serr)
 		}
 	}
@@ -1191,6 +1255,319 @@ func newDaemonFlowRunTerminalHook(store *db.Store, stderr io.Writer) func(ctx co
 			reportDaemonSweepError(stderr, "flow run terminal epoch advance %s: %v", rv.ID, err)
 		}
 	}
+}
+
+func sweepExpiredArchivedSessions(
+	ctx context.Context,
+	store *db.Store,
+	outbox *notify.OutboxWorker,
+	dataDir, runtimeDir string,
+	nowUnix, retentionSec int64,
+	deps ...daemonSweepDeps,
+) (int, error) {
+	if store == nil || retentionSec <= 0 {
+		return 0, nil
+	}
+	d := mergeDaemonSweepDeps(deps)
+	purged, err := store.PurgeExpiredArchivedSessions(ctx, nowUnix, retentionSec)
+	if err != nil {
+		return 0, err
+	}
+
+	// Probe the live-reference snapshot AFTER the purge so a shared worktree (or its
+	// branch) is never deleted underneath a live session. The snapshot itself is re-taken
+	// per purged session immediately before removal (see below); this pre-loop lookup only
+	// arms the fail-closed gate, and a lookup failure keeps every worktree and scratch path
+	// instead of risking data loss.
+	_, liveWTErr := liveWorktreePathSet(ctx, store)
+
+	var absScratchRoot string
+	var absWorktreesRoot string
+	if strings.TrimSpace(dataDir) != "" {
+		absDataDir, aerr := filepath.Abs(dataDir)
+		if aerr != nil {
+			return len(purged), fmt.Errorf("daemon: abs dataDir %s: %w", dataDir, aerr)
+		}
+		absScratchRoot = filepath.Clean(filepath.Join(absDataDir, "scratch"))
+		absWorktreesRoot = filepath.Clean(filepath.Join(absDataDir, "worktrees"))
+	}
+
+	projectRoots := make(map[string]string)
+	var errs []error
+	for _, sess := range purged {
+		if d.acpMgr != nil {
+			if deleter, ok := d.acpMgr.(interface {
+				DeleteSession(context.Context, string) error
+			}); ok {
+				if serr := deleter.DeleteSession(ctx, sess.ID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+					errs = append(errs, fmt.Errorf("daemon: evict purged archived session worker %s: %w", sess.ID, serr))
+				}
+			} else if serr := d.acpMgr.StopSession(ctx, sess.ID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+				errs = append(errs, fmt.Errorf("daemon: stop purged archived session worker %s: %w", sess.ID, serr))
+			}
+		}
+
+		repoPath, rerr := resolveSessionRepoPath(ctx, store, projectRoots, db.ExpiredFlowSession{
+			ID:               sess.ID,
+			PrimaryProjectID: sess.PrimaryProjectID,
+			WorktreePath:     sess.WorktreePath,
+		})
+		if rerr != nil {
+			errs = append(errs, rerr)
+		} else if d.cpMgr != nil && repoPath != "" {
+			if _, cerr := d.cpMgr.DeleteSessionRefs(ctx, repoPath, sess.ID); cerr != nil {
+				errs = append(errs, fmt.Errorf("daemon: delete archived session checkpoint refs %s: %w", sess.ID, cerr))
+			}
+		}
+
+		// Re-snapshot the live worktree references once per purged session, immediately
+		// before any managed-worktree or scratch removal, to narrow the TOCTOU window
+		// opened by the pre-loop snapshot. Both removal blocks below consume this snapshot
+		// and fail closed when it (or the pre-loop lookup) is unavailable.
+		recheckLive, rlerr := liveWorktreePathSet(ctx, store)
+		liveRefErr := errors.Join(liveWTErr, rlerr)
+		if liveRefErr != nil {
+			// Fail closed: without a live-reference snapshot we cannot prove the session's
+			// worktree or scratch paths are unreferenced, so keep them rather than risk
+			// data loss.
+			errs = append(errs, fmt.Errorf("daemon: skip archived session worktree and scratch removal %s: list live worktree paths: %w", sess.ID, liveRefErr))
+		} else if absWorktreesRoot != "" && strings.TrimSpace(sess.WorktreePath) != "" {
+			if isLiveWorktreePath(recheckLive, sess.WorktreePath) {
+				log.Printf("daemon: keep worktree %s still referenced by a live session (purged session %s)", sess.WorktreePath, sess.ID)
+			} else {
+				branch := ""
+				if sess.GitBranch != nil {
+					branch = strings.TrimSpace(*sess.GitBranch)
+				}
+				if werr := removeManagedSessionWorktree(ctx, absWorktreesRoot, repoPath, sess.WorktreePath, branch); werr != nil {
+					errs = append(errs, werr)
+				}
+			}
+		}
+
+		// Scratch purge fails closed together with managed worktree removal: when the
+		// per-session live-reference snapshot is unavailable no scratch path may be removed
+		// either.
+		if absScratchRoot != "" && liveRefErr == nil {
+			seen := make(map[string]bool)
+			tryRemove := func(candidate string) {
+				if strings.TrimSpace(candidate) == "" {
+					return
+				}
+				absCand, aerr := filepath.Abs(candidate)
+				if aerr != nil {
+					errs = append(errs, fmt.Errorf("daemon: abs scratch candidate %s: %w", candidate, aerr))
+					return
+				}
+				absCand = filepath.Clean(absCand)
+				if seen[absCand] {
+					return
+				}
+				seen[absCand] = true
+				if isLiveWorktreePath(recheckLive, absCand) {
+					log.Printf("daemon: keep scratch candidate %s still referenced as a live worktree (purged session %s)", absCand, sess.ID)
+					return
+				}
+				if rmErr := removeManagedScratchDir(absScratchRoot, absCand); rmErr != nil {
+					errs = append(errs, rmErr)
+				}
+			}
+			tryRemove(sess.WorktreePath)
+			if strings.TrimSpace(sess.ID) != "" && sess.ID != "." && sess.ID != ".." {
+				tryRemove(filepath.Join(absScratchRoot, safeScratchSegment(sess.ID)))
+				if !strings.ContainsAny(sess.ID, `/\`) {
+					tryRemove(filepath.Join(absScratchRoot, sess.ID))
+				}
+			}
+		}
+
+		if strings.TrimSpace(runtimeDir) != "" {
+			if cerr := knowledge.CleanupTrialSkills(runtimeDir, sess.ID); cerr != nil && !errors.Is(cerr, knowledge.ErrInvalidTrialInput) {
+				errs = append(errs, fmt.Errorf("daemon: cleanup archived trial skills %s: %w", sess.ID, cerr))
+			}
+			if addDir, _ := acp.SessionSkillsAddDir(runtimeDir, sess.ID); addDir != "" {
+				if rmErr := removeReadOnlyDirTree(addDir); rmErr != nil {
+					errs = append(errs, fmt.Errorf("daemon: cleanup archived session skills dir %s: %w", sess.ID, rmErr))
+				}
+			}
+			var acpRef string
+			if sess.ACPSessionRef != nil {
+				acpRef = strings.TrimSpace(*sess.ACPSessionRef)
+			}
+			if cerr := acp.CleanupSessionRuntimeDir(ctx, runtimeDir, "", sess.ID, acpRef); cerr != nil {
+				errs = append(errs, fmt.Errorf("daemon: cleanup archived session runtime dir %s: %w", sess.ID, cerr))
+			}
+		}
+
+		if outbox != nil {
+			if _, oerr := outbox.Resolve(ctx, "session:"+sess.ID); oerr != nil {
+				errs = append(errs, fmt.Errorf("daemon: resolve archived session outbox %s: %w", sess.ID, oerr))
+			}
+		}
+
+		if d.bus != nil {
+			d.bus.Publish(notify.Event{
+				Seq:       0,
+				SessionID: sess.ID,
+				Layer:     1,
+				Kind:      "session_updated",
+				Summary:   "Expired archived session purged.",
+				Payload:   `{"deleted":true,"reason":"archived_session_retention"}`,
+				CreatedAt: nowUnix,
+			})
+		}
+	}
+
+	return len(purged), errors.Join(errs...)
+}
+
+// liveWorktreePathSet snapshots every worktree path still referenced by a surviving session
+// or flow node, normalized via worktreePathKeys so live-reference comparisons match both the
+// cleaned absolute path and its symlink-resolved form.
+func liveWorktreePathSet(ctx context.Context, store *db.Store) (map[string]bool, error) {
+	livePaths, err := store.ListLiveWorktreePaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	live := make(map[string]bool, len(livePaths))
+	for _, lp := range livePaths {
+		for _, key := range worktreePathKeys(lp) {
+			live[key] = true
+		}
+	}
+	return live, nil
+}
+
+// worktreePathKeys returns the normalized forms of a worktree path used for live-reference
+// comparisons: the absolute cleaned path plus, when resolvable, the symlink-resolved real path.
+func worktreePathKeys(p string) []string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return nil
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return []string{filepath.Clean(trimmed)}
+	}
+	clean := filepath.Clean(abs)
+	keys := []string{clean}
+	if real, rerr := filepath.EvalSymlinks(clean); rerr == nil {
+		if realClean := filepath.Clean(real); realClean != clean {
+			keys = append(keys, realClean)
+		}
+	}
+	return keys
+}
+
+// isLiveWorktreePath reports whether candidate still matches any live worktree reference.
+func isLiveWorktreePath(live map[string]bool, candidate string) bool {
+	if len(live) == 0 {
+		return false
+	}
+	for _, key := range worktreePathKeys(candidate) {
+		if live[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// managedEphemeralBranchPrefix restricts purge-time automatic branch deletion to ephemeral
+// branches allocated by ace-lab. User branches (main, master, feat/..., etc.) are never deleted.
+const managedEphemeralBranchPrefix = "ace/"
+
+func removeManagedSessionWorktree(ctx context.Context, absWorktreesRoot, repoPath, worktreePath, branch string) error {
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return fmt.Errorf("daemon: abs session worktree %s: %w", worktreePath, err)
+	}
+	absWT = filepath.Clean(absWT)
+	if absWT == absWorktreesRoot || !strings.HasPrefix(absWT, absWorktreesRoot+string(filepath.Separator)) {
+		return nil
+	}
+	var absRepo string
+	if strings.TrimSpace(repoPath) != "" {
+		if ar, rerr := filepath.Abs(repoPath); rerr == nil {
+			absRepo = filepath.Clean(ar)
+			if absWT == absRepo {
+				return nil
+			}
+		}
+	}
+	wtExisted := false
+	if linfo, lerr := os.Lstat(absWT); lerr == nil {
+		wtExisted = true
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if realRoot, rrErr := filepath.EvalSymlinks(absWorktreesRoot); rrErr == nil {
+			realWT, rwErr := filepath.EvalSymlinks(absWT)
+			if rwErr != nil {
+				return fmt.Errorf("daemon: eval symlinks worktree %s: %w", absWT, rwErr)
+			}
+			realRoot = filepath.Clean(realRoot)
+			realWT = filepath.Clean(realWT)
+			if realWT == realRoot || !strings.HasPrefix(realWT, realRoot+string(filepath.Separator)) {
+				return nil
+			}
+			if absRepo != "" {
+				if realRepo, rpErr := filepath.EvalSymlinks(absRepo); rpErr == nil && realWT == filepath.Clean(realRepo) {
+					return nil
+				}
+			}
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return fmt.Errorf("daemon: lstat worktree %s: %w", absWT, lerr)
+	}
+
+	if absRepo != "" {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		revCmd := exec.CommandContext(cleanCtx, "git", "rev-parse", "--git-common-dir")
+		revCmd.Dir = absRepo
+		if out, rerr := revCmd.Output(); rerr == nil {
+			common := strings.TrimSpace(string(out))
+			if common != "" {
+				if !filepath.IsAbs(common) {
+					common = filepath.Join(absRepo, common)
+				}
+				return gitlock.WithRepoRefLock(cleanCtx, filepath.Clean(common), func() error {
+					var errs []error
+					rmCmd := exec.CommandContext(cleanCtx, "git", "worktree", "remove", "--force", "--", absWT)
+					rmCmd.Dir = absRepo
+					if _, werr := rmCmd.CombinedOutput(); werr != nil {
+						if oerr := os.RemoveAll(absWT); oerr != nil {
+							errs = append(errs, fmt.Errorf("daemon: fallback remove worktree %s: %w", absWT, oerr))
+						}
+						pruneCmd := exec.CommandContext(cleanCtx, "git", "worktree", "prune")
+						pruneCmd.Dir = absRepo
+						if pout, perr := pruneCmd.CombinedOutput(); perr != nil {
+							errs = append(errs, fmt.Errorf("daemon: git worktree prune %s: %w: %s", absRepo, perr, strings.TrimSpace(string(pout))))
+						}
+					}
+					// Automatic branch deletion is restricted to ephemeral ace-managed
+					// branches whose worktree actually existed on disk; a missing worktree
+					// must never lead to deleting an arbitrary branch name.
+					if branch != "" && wtExisted && strings.HasPrefix(branch, managedEphemeralBranchPrefix) {
+						checkCmd := exec.CommandContext(cleanCtx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+						checkCmd.Dir = absRepo
+						if checkCmd.Run() == nil {
+							bcmd := exec.CommandContext(cleanCtx, "git", "branch", "-D", "--", branch)
+							bcmd.Dir = absRepo
+							if bout, berr := bcmd.CombinedOutput(); berr != nil {
+								errs = append(errs, fmt.Errorf("daemon: git branch -D %s: %w: %s", branch, berr, strings.TrimSpace(string(bout))))
+							}
+						}
+					}
+					return errors.Join(errs...)
+				})
+			}
+		}
+	}
+	if err := os.RemoveAll(absWT); err != nil {
+		return fmt.Errorf("daemon: remove worktree %s: %w", absWT, err)
+	}
+	return nil
 }
 
 func sweepAutoArchiveSessions(
@@ -1455,78 +1832,6 @@ func captureActiveSessionCheckpoints(ctx context.Context, store *db.Store, cpMgr
 			VerificationStatus: "pending",
 		}); cerr != nil {
 			if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint %s: %v\n", a.id, cerr); werr != nil {
-				return
-			}
-		}
-	}
-}
-
-func pruneDaemonCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.CheckpointManager, stderr io.Writer) {
-	if store == nil || cpMgr == nil {
-		return
-	}
-	rows, err := store.Reader().QueryContext(ctx, `
-		SELECT DISTINCT c.session_id, COALESCE(s.worktree_path, ''), COALESCE(p.root_path, '')
-		FROM checkpoints c
-		JOIN sessions s ON s.id = c.session_id
-		LEFT JOIN projects p ON p.id = s.primary_project_id
-		WHERE s.worktree_path != '' OR p.root_path != '';`,
-	)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc query: %v\n", err); werr != nil {
-				return
-			}
-		}
-		return
-	}
-	type target struct {
-		sessionID   string
-		worktree    string
-		projectRoot string
-	}
-	var targets []target
-	for rows.Next() {
-		var t target
-		if serr := rows.Scan(&t.sessionID, &t.worktree, &t.projectRoot); serr != nil {
-			cerr := rows.Close()
-			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc scan: %v\n", errors.Join(serr, cerr)); werr != nil {
-				return
-			}
-			return
-		}
-		targets = append(targets, t)
-	}
-	if rerr := rows.Err(); rerr != nil {
-		cerr := rows.Close()
-		if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc rows: %v\n", errors.Join(rerr, cerr)); werr != nil {
-			return
-		}
-		return
-	}
-	if cerr := rows.Close(); cerr != nil {
-		if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc close: %v\n", cerr); werr != nil {
-			return
-		}
-		return
-	}
-	for _, t := range targets {
-		repoPath := ""
-		if t.worktree != "" {
-			if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr == nil {
-				repoPath = t.worktree
-			}
-		}
-		if repoPath == "" && t.projectRoot != "" {
-			if _, stErr := os.Stat(filepath.Join(t.projectRoot, ".git")); stErr == nil {
-				repoPath = t.projectRoot
-			}
-		}
-		if repoPath == "" {
-			continue
-		}
-		if _, gerr := cpMgr.GCRefs(ctx, repoPath, t.sessionID); gerr != nil && !errors.Is(gerr, context.Canceled) {
-			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc %s: %v\n", t.sessionID, gerr); werr != nil {
 				return
 			}
 		}

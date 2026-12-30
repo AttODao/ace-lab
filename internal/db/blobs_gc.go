@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 )
@@ -477,4 +480,224 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 		}
 	}
 	return deleted, nil
+}
+
+// collectProtectedBlobHashes returns every SHA-256 that orphan-file GC must never unlink:
+// rows in attachments plus every hash referenced by a live reference source. It mirrors the
+// reference protection in GCUnreferencedBlobs.
+func (s *Store) collectProtectedBlobHashes(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT sha256 FROM attachments
+		UNION SELECT payload_blob_sha256 FROM events WHERE payload_blob_sha256 IS NOT NULL
+		UNION SELECT visual_manifest_sha256 FROM checkpoints WHERE visual_manifest_sha256 IS NOT NULL
+		UNION SELECT visual_manifest_sha256 FROM flow_nodes WHERE visual_manifest_sha256 IS NOT NULL
+		UNION SELECT payload_blob_sha256 FROM swarm_entries WHERE payload_blob_sha256 IS NOT NULL
+		UNION SELECT j.value
+			FROM checkpoints c,
+				json_each(CASE WHEN c.evidence_blob_hashes_json IS NOT NULL
+				                    AND json_valid(c.evidence_blob_hashes_json)
+				                    AND json_type(c.evidence_blob_hashes_json) = 'array'
+				               THEN c.evidence_blob_hashes_json ELSE '[]' END) j
+		UNION SELECT j.value
+			FROM swarm_members sm,
+				json_each(CASE WHEN sm.spilled_blob_hashes_json IS NOT NULL
+				                    AND json_valid(sm.spilled_blob_hashes_json)
+				                    AND json_type(sm.spilled_blob_hashes_json) = 'array'
+				               THEN sm.spilled_blob_hashes_json ELSE '[]' END) j
+		UNION SELECT j.value
+			FROM prompt_queue pq,
+				json_each(CASE WHEN pq.attachment_hashes IS NOT NULL
+				                    AND json_valid(pq.attachment_hashes)
+				                    AND json_type(pq.attachment_hashes) = 'array'
+				               THEN pq.attachment_hashes ELSE '[]' END) j
+		UNION SELECT j.value
+			FROM events e,
+				json_each(CASE WHEN e.payload_json IS NOT NULL
+				                    AND json_valid(e.payload_json)
+				                    AND json_type(e.payload_json, '$.attachment_hashes') = 'array'
+				               THEN e.payload_json ELSE '{}' END,
+				          '$.attachment_hashes') j;`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: query protected blob hashes: %w", err)
+	}
+	known := make(map[string]bool)
+	for rows.Next() {
+		var sha sql.NullString
+		if serr := rows.Scan(&sha); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan protected blob hash: %w", serr), cerr)
+		}
+		if sha.Valid && sha.String != "" {
+			known[sha.String] = true
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate protected blob hashes: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close protected blob hash rows: %w", cerr)
+	}
+	return known, nil
+}
+
+// isBlobHashReferenced reports whether sha is still referenced by any live CAS reference
+// source covered by collectProtectedBlobHashes (attachments, events payload blob/attachment
+// hashes, checkpoints, flow_nodes, prompt_queue, swarm_entries, swarm_members). It is used as
+// an immediate pre-unlink re-check in GCOrphanedBlobFiles so a reference recorded after the
+// protection snapshot can never lose its blob file.
+func (s *Store) isBlobHashReferenced(ctx context.Context, sha string) (bool, error) {
+	if strings.TrimSpace(sha) == "" {
+		return false, nil
+	}
+	rows, err := s.writer.QueryContext(ctx, `
+		SELECT 1 WHERE EXISTS (SELECT 1 FROM attachments WHERE sha256 = ?1)
+		OR EXISTS (SELECT 1 FROM events WHERE payload_blob_sha256 = ?1)
+		OR EXISTS (SELECT 1 FROM checkpoints WHERE visual_manifest_sha256 = ?1)
+		OR EXISTS (SELECT 1 FROM flow_nodes WHERE visual_manifest_sha256 = ?1)
+		OR EXISTS (SELECT 1 FROM swarm_entries WHERE payload_blob_sha256 = ?1)
+		OR EXISTS (
+			SELECT 1
+			FROM checkpoints c,
+				json_each(CASE WHEN c.evidence_blob_hashes_json IS NOT NULL
+				                    AND json_valid(c.evidence_blob_hashes_json)
+				                    AND json_type(c.evidence_blob_hashes_json) = 'array'
+				               THEN c.evidence_blob_hashes_json ELSE '[]' END) j
+			WHERE j.value = ?1
+		)
+		OR EXISTS (
+			SELECT 1
+			FROM swarm_members sm,
+				json_each(CASE WHEN sm.spilled_blob_hashes_json IS NOT NULL
+				                    AND json_valid(sm.spilled_blob_hashes_json)
+				                    AND json_type(sm.spilled_blob_hashes_json) = 'array'
+				               THEN sm.spilled_blob_hashes_json ELSE '[]' END) j
+			WHERE j.value = ?1
+		)
+		OR EXISTS (
+			SELECT 1
+			FROM prompt_queue pq,
+				json_each(CASE WHEN pq.attachment_hashes IS NOT NULL
+				                    AND json_valid(pq.attachment_hashes)
+				                    AND json_type(pq.attachment_hashes) = 'array'
+				               THEN pq.attachment_hashes ELSE '[]' END) j
+			WHERE j.value = ?1
+		)
+		OR EXISTS (
+			SELECT 1
+			FROM events e,
+				json_each(CASE WHEN e.payload_json IS NOT NULL
+				                    AND json_valid(e.payload_json)
+				                    AND json_type(e.payload_json, '$.attachment_hashes') = 'array'
+				               THEN e.payload_json ELSE '{}' END,
+				          '$.attachment_hashes') j
+			WHERE j.value = ?1
+		)
+		LIMIT 1;`, sha)
+	if err != nil {
+		return false, fmt.Errorf("db: query blob hash reference: %w", err)
+	}
+	found := rows.Next()
+	if rerr := rows.Err(); rerr != nil {
+		return false, errors.Join(fmt.Errorf("db: iterate blob hash reference: %w", rerr), rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return false, fmt.Errorf("db: close blob hash reference rows: %w", cerr)
+	}
+	return found, nil
+}
+
+// GCOrphanedBlobFiles removes regular files under <blobs>/sha256/<xx>/ that are older than
+// graceSec and have no corresponding row in the attachments table (e.g., from a crash
+// between atomic CAS link and SQLite insert). Files whose hash is still referenced by any
+// live reference source (events, checkpoints, flow_nodes, prompt_queue, swarm_entries,
+// swarm_members) are protected even when the attachments row is missing, mirroring
+// GCUnreferencedBlobs so a CAS blob referenced by swarm/events/checkpoints is never deleted
+// as an orphan. Each removal re-checks every live CAS reference source (via
+// isBlobHashReferenced) immediately before unlinking to close the race with a concurrent
+// CAS-deduplicated upload or row insert. Symlinks and non-hex buckets are skipped.
+func (s *Store) GCOrphanedBlobFiles(ctx context.Context, nowUnix, graceSec int64) (int, int64, error) {
+	if s.blobs == nil || graceSec <= 0 {
+		return 0, 0, nil
+	}
+	shaRoot := filepath.Join(s.blobs.Root(), "sha256")
+	buckets, err := os.ReadDir(shaRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("db: read blobs sha256 root: %w", err)
+	}
+
+	known, err := s.collectProtectedBlobHashes(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	cutoff := time.Unix(nowUnix-graceSec, 0)
+	pruned := 0
+	var prunedBytes int64
+	var fsErrs []error
+
+	for _, bucket := range buckets {
+		if err := ctx.Err(); err != nil {
+			return pruned, prunedBytes, err
+		}
+		bName := bucket.Name()
+		if len(bName) != 2 {
+			continue
+		}
+		bPath := filepath.Join(shaRoot, bName)
+		bInfo, bErr := os.Lstat(bPath)
+		if bErr != nil || bInfo.Mode()&os.ModeSymlink != 0 || !bInfo.IsDir() {
+			continue
+		}
+		entries, rErr := os.ReadDir(bPath)
+		if rErr != nil {
+			if !errors.Is(rErr, os.ErrNotExist) {
+				fsErrs = append(fsErrs, fmt.Errorf("db: read blob bucket %s: %w", bName, rErr))
+			}
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			sha, _, _ := strings.Cut(name, ".")
+			if !blobs.IsBareSHA256Hex(sha) || known[sha] {
+				continue
+			}
+			fullPath := filepath.Join(bPath, name)
+			st, stErr := os.Lstat(fullPath)
+			if stErr != nil {
+				if !errors.Is(stErr, os.ErrNotExist) {
+					fsErrs = append(fsErrs, fmt.Errorf("db: lstat orphan blob %s: %w", fullPath, stErr))
+				}
+				continue
+			}
+			if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+				continue
+			}
+			if st.ModTime().Before(cutoff) {
+				// Re-check every live CAS reference source immediately before unlinking so a
+				// concurrent upload or row insert that recorded its reference after the
+				// protection snapshot cannot lose its blob file. A re-check failure fails
+				// closed and keeps the file.
+				referenced, rerr := s.isBlobHashReferenced(ctx, sha)
+				if rerr != nil {
+					fsErrs = append(fsErrs, fmt.Errorf("db: recheck orphan blob %s: %w", fullPath, rerr))
+					continue
+				}
+				if referenced {
+					continue
+				}
+				if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					fsErrs = append(fsErrs, fmt.Errorf("db: remove orphan blob %s: %w", fullPath, rmErr))
+					continue
+				}
+				pruned++
+				prunedBytes += st.Size()
+			}
+		}
+	}
+	return pruned, prunedBytes, errors.Join(fsErrs...)
 }

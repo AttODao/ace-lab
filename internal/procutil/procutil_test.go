@@ -655,3 +655,177 @@ func TestPruneGoBuildCache(t *testing.T) {
 	}
 	assertNotExist(t, ancientFile)
 }
+
+func TestExpandHomePathAndUnsafeCachePruneRoot(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	if got := procutil.ExpandHomePath(""); got != "" {
+		t.Fatalf("ExpandHomePath(\"\") = %q, want empty", got)
+	}
+	if got := procutil.ExpandHomePath("~"); got != filepath.Clean(home) {
+		t.Fatalf("ExpandHomePath(\"~\") = %q, want %q", got, filepath.Clean(home))
+	}
+	if got := procutil.ExpandHomePath("~/.cache/tool"); got != filepath.Join(home, ".cache", "tool") {
+		t.Fatalf("ExpandHomePath(\"~/.cache/tool\") = %q, want %q", got, filepath.Join(home, ".cache", "tool"))
+	}
+	if got := procutil.ExpandHomePath("/var/cache/custom/../x"); got != "/var/cache/x" {
+		t.Fatalf("ExpandHomePath(abs) = %q, want /var/cache/x", got)
+	}
+
+	for _, unsafe := range []string{"", "/", "/etc", "/usr", "/var", "/var/lib", "/home", "/root", "/tmp", home} {
+		if !procutil.IsUnsafeCachePruneRoot(unsafe) {
+			t.Fatalf("IsUnsafeCachePruneRoot(%q) = false, want true", unsafe)
+		}
+	}
+	for _, safe := range []string{filepath.Join(home, ".cache"), filepath.Join(home, ".cache", "uv"), "/var/cache/ace-lab-test"} {
+		if procutil.IsUnsafeCachePruneRoot(safe) {
+			t.Fatalf("IsUnsafeCachePruneRoot(%q) = true, want false", safe)
+		}
+	}
+}
+
+func TestPruneCacheDir(t *testing.T) {
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache-root")
+	outside := filepath.Join(base, "outside")
+
+	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	maxAge := 48 * time.Hour
+	oldTime := now.Add(-maxAge - time.Minute)
+	boundaryTime := now.Add(-maxAge)
+	freshTime := now.Add(-time.Hour)
+
+	expiredTop := filepath.Join(cacheDir, "old.tmp")
+	expiredNested := filepath.Join(cacheDir, "empty-after", "deep", "stale.bin")
+	freshNested := filepath.Join(cacheDir, "keep-dir", "fresh.bin")
+	boundaryFile := filepath.Join(cacheDir, "keep-dir", "boundary.bin")
+	lockFile := filepath.Join(cacheDir, "sub", "active.lock")
+	outsideFile := filepath.Join(outside, "secret.dat")
+
+	writeDatedFile(t, expiredTop, []byte("expired-top"), oldTime)
+	writeDatedFile(t, expiredNested, []byte("expired-nested-body"), oldTime)
+	writeDatedFile(t, freshNested, []byte("fresh"), freshTime)
+	writeDatedFile(t, boundaryFile, []byte("boundary"), boundaryTime)
+	writeDatedFile(t, lockFile, []byte("locked"), oldTime)
+	writeDatedFile(t, outsideFile, []byte("must-survive"), oldTime)
+
+	symFile := filepath.Join(cacheDir, "link-file")
+	if err := os.Symlink(outsideFile, symFile); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	symDir := filepath.Join(cacheDir, "link-dir")
+	if err := os.Symlink(outside, symDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+
+	// Unsafe root is rejected with zero side effects.
+	if f, b, err := procutil.PruneCacheDir("/", maxAge, now); err == nil || f != 0 || b != 0 {
+		t.Fatalf("PruneCacheDir(\"/\") = (%d, %d, %v), want error & (0, 0)", f, b, err)
+	}
+	// Non-positive maxAge is a no-op.
+	if f, b, err := procutil.PruneCacheDir(cacheDir, 0, now); err != nil || f != 0 || b != 0 {
+		t.Fatalf("PruneCacheDir(0) = (%d, %d, %v), want (0, 0, nil)", f, b, err)
+	}
+
+	wantBytes := int64(len("expired-top") + len("expired-nested-body"))
+	gotFiles, gotBytes, err := procutil.PruneCacheDir(cacheDir, maxAge, now)
+	if err != nil {
+		t.Fatalf("PruneCacheDir: %v", err)
+	}
+	if gotFiles != 2 || gotBytes != wantBytes {
+		t.Fatalf("PruneCacheDir = (%d, %d), want (2, %d)", gotFiles, gotBytes, wantBytes)
+	}
+
+	assertNotExist(t, expiredTop)
+	assertNotExist(t, expiredNested)
+	assertNotExist(t, filepath.Join(cacheDir, "empty-after"))
+	// Root directory itself must remain intact.
+	if st, serr := os.Stat(cacheDir); serr != nil || !st.IsDir() {
+		t.Fatalf("cacheDir root missing after prune: err=%v", serr)
+	}
+	assertFileContent(t, freshNested, "fresh")
+	assertFileContent(t, boundaryFile, "boundary")
+	assertFileContent(t, lockFile, "locked")
+	assertFileContent(t, outsideFile, "must-survive")
+	assertSymlinkExists(t, symFile)
+	assertSymlinkExists(t, symDir)
+}
+
+func TestPruneOrphanSubdirs(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "orphan-root")
+	outside := filepath.Join(base, "outside-target")
+
+	now := time.Date(2026, 9, 10, 12, 0, 0, 0, time.UTC)
+	maxAge := 24 * time.Hour
+	oldTime := now.Add(-maxAge - time.Minute)
+	freshTime := now.Add(-time.Hour)
+
+	liveDir := filepath.Join(root, "sess-live")
+	writeDatedFile(t, filepath.Join(liveDir, "a.txt"), []byte("live-data"), oldTime)
+	if err := os.Chtimes(liveDir, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes liveDir: %v", err)
+	}
+
+	expiredOrphan := filepath.Join(root, "sess-expired-ro")
+	roSub := filepath.Join(expiredOrphan, "ro-sub")
+	roFile := filepath.Join(roSub, "skill.md")
+	writeDatedFile(t, roFile, []byte("expired-orphan-bytes"), oldTime)
+	if err := os.Chmod(roFile, 0o444); err != nil {
+		t.Fatalf("chmod roFile: %v", err)
+	}
+	if err := os.Chmod(roSub, 0o555); err != nil {
+		t.Fatalf("chmod roSub: %v", err)
+	}
+	if err := os.Chtimes(roSub, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes roSub: %v", err)
+	}
+	if err := os.Chmod(expiredOrphan, 0o555); err != nil {
+		t.Fatalf("chmod expiredOrphan: %v", err)
+	}
+	if err := os.Chtimes(expiredOrphan, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes expiredOrphan: %v", err)
+	}
+
+	freshOrphan := filepath.Join(root, "sess-fresh-orphan")
+	writeDatedFile(t, filepath.Join(freshOrphan, "inner", "recent.txt"), []byte("recent"), freshTime)
+	if err := os.Chtimes(freshOrphan, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes freshOrphan: %v", err)
+	}
+
+	hiddenDir := filepath.Join(root, ".keep-hidden")
+	writeDatedFile(t, filepath.Join(hiddenDir, "x.txt"), []byte("hidden"), oldTime)
+	if err := os.Chtimes(hiddenDir, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes hiddenDir: %v", err)
+	}
+
+	outsideFile := filepath.Join(outside, "external.txt")
+	writeDatedFile(t, outsideFile, []byte("external-safe"), oldTime)
+	symOrphan := filepath.Join(root, "sess-symlink")
+	if err := os.Symlink(outside, symOrphan); err != nil {
+		t.Fatalf("symlink orphan: %v", err)
+	}
+
+	newest, sz, err := procutil.SubtreeAgeAndBytes(expiredOrphan)
+	if err != nil {
+		t.Fatalf("SubtreeAgeAndBytes: %v", err)
+	}
+	if !newest.Equal(oldTime) || sz != int64(len("expired-orphan-bytes")) {
+		t.Fatalf("SubtreeAgeAndBytes = (%v, %d), want (%v, %d)", newest, sz, oldTime, len("expired-orphan-bytes"))
+	}
+
+	pruned, prunedBytes, err := procutil.PruneOrphanSubdirs(root, map[string]bool{"sess-live": true}, maxAge, now)
+	if err != nil {
+		t.Fatalf("PruneOrphanSubdirs: %v", err)
+	}
+	if pruned != 1 || prunedBytes != int64(len("expired-orphan-bytes")) {
+		t.Fatalf("PruneOrphanSubdirs = (%d, %d), want (1, %d)", pruned, prunedBytes, len("expired-orphan-bytes"))
+	}
+	assertNotExist(t, expiredOrphan)
+	assertFileContent(t, filepath.Join(liveDir, "a.txt"), "live-data")
+	assertFileContent(t, filepath.Join(freshOrphan, "inner", "recent.txt"), "recent")
+	assertFileContent(t, filepath.Join(hiddenDir, "x.txt"), "hidden")
+	assertFileContent(t, outsideFile, "external-safe")
+	assertSymlinkExists(t, symOrphan)
+}
