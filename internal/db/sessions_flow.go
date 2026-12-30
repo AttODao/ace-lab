@@ -81,6 +81,150 @@ func (s *Store) InsertSessionTx(ctx context.Context, tx *sql.Tx, rec SessionReco
 	); err != nil {
 		return fmt.Errorf("db: insert session %s: %w", rec.ID, err)
 	}
+	if err := SyncSessionProjectTokensTx(ctx, tx, rec.ID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ProjectTokensStringForSessionTx renders the space-separated "proj:<MONOGRAM>" token list of a
+// session from session_project_tokens, primary project first. It returns "proj:GENERAL" when the
+// session is projectless, matching the historical events_fts.project_tokens shape.
+func ProjectTokensStringForSessionTx(ctx context.Context, tx *sql.Tx, sessionID string) (string, error) {
+	if tx == nil {
+		return "", errors.New("db: nil tx")
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT 'proj:' || spt.project_mono
+		FROM session_project_tokens spt
+		WHERE spt.session_id = ?
+		ORDER BY spt.project_mono ASC;`, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("db: query session_project_tokens for %s: %w", sessionID, err)
+	}
+	var tokens []string
+	for rows.Next() {
+		var tok string
+		if serr := rows.Scan(&tok); serr != nil {
+			return "", errors.Join(fmt.Errorf("db: scan session_project_token: %w", serr), rows.Close())
+		}
+		tokens = append(tokens, tok)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return "", errors.Join(fmt.Errorf("db: iterate session_project_tokens: %w", rerr), rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return "", fmt.Errorf("db: close session_project_tokens rows: %w", cerr)
+	}
+	if len(tokens) == 0 {
+		return GeneralProjectToken, nil
+	}
+	// Primary project monogram first, remaining linked monograms sorted for determinism.
+	var primaryMono string
+	perr := tx.QueryRowContext(ctx, `
+		SELECT p.monogram
+		FROM sessions s
+		JOIN projects p ON p.id = s.primary_project_id
+		WHERE s.id = ?;`, sessionID).Scan(&primaryMono)
+	if perr != nil && !errors.Is(perr, sql.ErrNoRows) {
+		return "", fmt.Errorf("db: query primary project monogram for %s: %w", sessionID, perr)
+	}
+	primaryTok := "proj:" + primaryMono
+	ordered := make([]string, 0, len(tokens))
+	if primaryMono != "" {
+		for _, tok := range tokens {
+			if tok == primaryTok {
+				ordered = append(ordered, tok)
+				break
+			}
+		}
+	}
+	for _, tok := range tokens {
+		if tok != primaryTok {
+			ordered = append(ordered, tok)
+		}
+	}
+	return strings.Join(ordered, " "), nil
+}
+
+// SyncSessionProjectTokensTx recomputes and replaces the session_project_tokens rows of
+// sessionID from sessions.primary_project_id, sessions.linked_project_ids, and projects.monogram.
+// Project filters therefore never rewrite historical events_fts rows when a session is promoted
+// or its linked projects change.
+func SyncSessionProjectTokensTx(ctx context.Context, tx *sql.Tx, sessionID string) error {
+	if tx == nil {
+		return errors.New("db: nil tx")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return errors.New("db: empty session id for session_project_tokens")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_project_tokens WHERE session_id = ?;`, sessionID); err != nil {
+		return fmt.Errorf("db: clear session_project_tokens for %s: %w", sessionID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+		SELECT s.id, COALESCE((SELECT p.monogram FROM projects p WHERE p.id = s.primary_project_id), 'GENERAL')
+		FROM sessions s
+		WHERE s.id = ?;`, sessionID); err != nil {
+		return fmt.Errorf("db: insert primary session_project_tokens for %s: %w", sessionID, err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+		SELECT s.id, p.monogram
+		FROM sessions s
+		JOIN json_each(CASE WHEN s.linked_project_ids IS NOT NULL
+		                         AND json_valid(s.linked_project_ids)
+		                         AND json_type(s.linked_project_ids) = 'array'
+		                    THEN s.linked_project_ids ELSE '[]' END) j
+		JOIN projects p ON p.id = j.value
+		WHERE s.id = ?;`, sessionID); err != nil {
+		return fmt.Errorf("db: insert linked session_project_tokens for %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// RebuildSessionProjectTokens recomputes every session_project_tokens row in one writer
+// transaction. It is a repair helper for databases whose project links changed outside the
+// regular write paths.
+func (s *Store) RebuildSessionProjectTokens(ctx context.Context) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin RebuildSessionProjectTokens tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if err := rebuildSessionProjectTokensTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit RebuildSessionProjectTokens tx: %w", err)
+	}
+	return nil
+}
+
+// rebuildSessionProjectTokensTx clears and repopulates session_project_tokens from the
+// sessions and projects tables inside tx.
+func rebuildSessionProjectTokensTx(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM session_project_tokens;`); err != nil {
+		return fmt.Errorf("db: clear session_project_tokens: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+		SELECT s.id, COALESCE((SELECT p.monogram FROM projects p WHERE p.id = s.primary_project_id), 'GENERAL')
+		FROM sessions s;`); err != nil {
+		return fmt.Errorf("db: rebuild primary session_project_tokens: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+		SELECT s.id, p.monogram
+		FROM sessions s
+		JOIN json_each(CASE WHEN s.linked_project_ids IS NOT NULL
+		                         AND json_valid(s.linked_project_ids)
+		                         AND json_type(s.linked_project_ids) = 'array'
+		                    THEN s.linked_project_ids ELSE '[]' END) j
+		JOIN projects p ON p.id = j.value;`); err != nil {
+		return fmt.Errorf("db: rebuild linked session_project_tokens: %w", err)
+	}
 	return nil
 }
 
@@ -221,12 +365,10 @@ func (s *Store) PromoteSessionProjectTx(ctx context.Context, p PromoteSessionPar
 		return fmt.Errorf("db: update promoted session: %w", err)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE events_fts SET project_tokens = ?
-		WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`,
-		newTokens, p.SessionID,
-	); err != nil {
-		return fmt.Errorf("db: rewrite events_fts project_tokens: %w", err)
+	// Project ownership lives in session_project_tokens, so historical events_fts rows never
+	// need to be rewritten when a session is promoted or its linked projects change.
+	if err := SyncSessionProjectTokensTx(ctx, tx, p.SessionID); err != nil {
+		return err
 	}
 
 	summary := p.SummaryText

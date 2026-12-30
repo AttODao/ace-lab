@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -978,10 +979,22 @@ func maybeRunIdleConsolidation(
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer saveCancel()
-	if serr := store.SaveAppSettingJSON(saveCtx, consolidationStateSettingKey, sleepTimeConsolidationState{
-		LastGlobalEpoch: nextEpoch,
-		LastRunAt:       nowUnix,
-	}); serr != nil && !errors.Is(serr, context.Canceled) {
+	// Merge into the persisted state inside one immediate transaction so a concurrent writer
+	// (another daemon or a manual consolidation) never loses its epoch watermark.
+	if serr := store.UpdateAppSettingJSON(saveCtx, consolidationStateSettingKey,
+		func(existing []byte, found bool) (any, bool, error) {
+			next := sleepTimeConsolidationState{}
+			if found && len(bytes.TrimSpace(existing)) > 0 {
+				if jerr := json.Unmarshal(existing, &next); jerr != nil {
+					return nil, false, fmt.Errorf("decode %s: %w", consolidationStateSettingKey, jerr)
+				}
+			}
+			if nextEpoch > next.LastGlobalEpoch {
+				next.LastGlobalEpoch = nextEpoch
+			}
+			next.LastRunAt = nowUnix
+			return next, true, nil
+		}); serr != nil && !errors.Is(serr, context.Canceled) {
 		reportDaemonSweepError(stderr, "sleep-time consolidation state save: %v", serr)
 	}
 	log.Printf(

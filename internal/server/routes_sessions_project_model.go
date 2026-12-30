@@ -359,67 +359,43 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 	s.writeJSON(w, http.StatusOK, res)
 }
 
-func resolveSessionTokensInTx(ctx context.Context, tx *sql.Tx, primaryID sql.NullString, linkedIDs []string) (string, error) {
-	var tokens []string
-	seen := make(map[string]bool)
-	addTok := func(tok string) {
-		if !seen[tok] {
-			seen[tok] = true
-			tokens = append(tokens, tok)
+// validateSessionProjectRefsInTx verifies that every referenced project exists, returning
+// db.ErrProjectNotFound for the first unknown id. Project ownership itself is indexed by
+// session_project_tokens, which SyncSessionProjectTokensTx and the sessions_project_tokens_au
+// trigger keep in lockstep, so no events_fts rows are touched here.
+func validateSessionProjectRefsInTx(ctx context.Context, tx *sql.Tx, primaryID sql.NullString, linkedIDs []string) error {
+	if primaryID.Valid && primaryID.String != "" {
+		if err := ensureProjectExistsInTx(ctx, tx, primaryID.String); err != nil {
+			return err
 		}
-	}
-	if !primaryID.Valid || primaryID.String == "" {
-		addTok(db.GeneralProjectToken)
-	} else {
-		var mono string
-		if err := tx.QueryRowContext(ctx, `SELECT monogram FROM projects WHERE id = ?;`, primaryID.String).Scan(&mono); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return "", fmt.Errorf("%w: %s", db.ErrProjectNotFound, primaryID.String)
-			}
-			return "", fmt.Errorf("server: lookup primary project %s: %w", primaryID.String, err)
-		}
-		addTok("proj:" + mono)
 	}
 	for _, lid := range linkedIDs {
-		var mono string
-		if err := tx.QueryRowContext(ctx, `SELECT monogram FROM projects WHERE id = ?;`, lid).Scan(&mono); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return "", fmt.Errorf("%w: %s", db.ErrProjectNotFound, lid)
-			}
-			return "", fmt.Errorf("server: lookup linked project %s: %w", lid, err)
+		if err := ensureProjectExistsInTx(ctx, tx, lid); err != nil {
+			return err
 		}
-		addTok("proj:" + mono)
 	}
-	return strings.Join(tokens, " "), nil
+	return nil
 }
 
-func refreshEventsFTSForSessionsTx(ctx context.Context, tx *sql.Tx, sessionIDs []string) error {
+// ensureProjectExistsInTx returns db.ErrProjectNotFound when projectID is absent from projects.
+func ensureProjectExistsInTx(ctx context.Context, tx *sql.Tx, projectID string) error {
+	var mono string
+	if err := tx.QueryRowContext(ctx, `SELECT monogram FROM projects WHERE id = ?;`, projectID).Scan(&mono); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", db.ErrProjectNotFound, projectID)
+		}
+		return fmt.Errorf("server: lookup project %s: %w", projectID, err)
+	}
+	return nil
+}
+
+// syncSessionProjectTokensForSessionsTx recomputes session_project_tokens for each session so
+// project filtering and search stay correct after a project rename or deletion. Historical
+// events_fts rows are never rewritten: events_fts.project_tokens stays blank and every project
+// filter resolves through session_project_tokens at query time.
+func syncSessionProjectTokensForSessionsTx(ctx context.Context, tx *sql.Tx, sessionIDs []string) error {
 	for _, sid := range sessionIDs {
-		var primaryID sql.NullString
-		var linkedJSON string
-		if err := tx.QueryRowContext(ctx,
-			`SELECT primary_project_id, linked_project_ids FROM sessions WHERE id = ?;`, sid,
-		).Scan(&primaryID, &linkedJSON); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return err
-		}
-		var linked []string
-		if linkedJSON != "" && linkedJSON != "[]" {
-			if jerr := json.Unmarshal([]byte(linkedJSON), &linked); jerr != nil {
-				return jerr
-			}
-		}
-		tokens, err := resolveSessionTokensInTx(ctx, tx, primaryID, linked)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE events_fts SET project_tokens = ?
-			WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`,
-			tokens, sid,
-		); err != nil {
+		if err := db.SyncSessionProjectTokensTx(ctx, tx, sid); err != nil {
 			return err
 		}
 	}
@@ -486,8 +462,7 @@ func (s *Server) updateSessionLinkedProjectsTx(ctx context.Context, id string, c
 		return http.StatusConflict, "session_conflict", errors.New("session primary_project_id changed concurrently")
 	}
 
-	newTokens, tokErr := resolveSessionTokensInTx(ctx, tx, txPrimary, effectiveLinked)
-	if tokErr != nil {
+	if tokErr := validateSessionProjectRefsInTx(ctx, tx, txPrimary, effectiveLinked); tokErr != nil {
 		if errors.Is(tokErr, db.ErrProjectNotFound) {
 			return http.StatusUnprocessableEntity, "unknown_project", tokErr
 		}
@@ -499,12 +474,8 @@ func (s *Server) updateSessionLinkedProjectsTx(ctx context.Context, id string, c
 	); uerr != nil {
 		return http.StatusInternalServerError, "db_error", uerr
 	}
-	if _, ferr := tx.ExecContext(ctx, `
-		UPDATE events_fts SET project_tokens = ?
-		WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`,
-		newTokens, id,
-	); ferr != nil {
-		return http.StatusInternalServerError, "db_error", ferr
+	if serr := db.SyncSessionProjectTokensTx(ctx, tx, id); serr != nil {
+		return http.StatusInternalServerError, "db_error", serr
 	}
 	if cerr := tx.Commit(); cerr != nil {
 		return http.StatusInternalServerError, "db_error", cerr
@@ -1945,7 +1916,7 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", cerr
 		}
 		if prevMono != rec.monogram && len(affectedSessions) > 0 {
-			if ferr := refreshEventsFTSForSessionsTx(ctx, tx, affectedSessions); ferr != nil {
+			if ferr := syncSessionProjectTokensForSessionsTx(ctx, tx, affectedSessions); ferr != nil {
 				return projectView{}, nil, http.StatusInternalServerError, "db_error", ferr
 			}
 		}
@@ -2207,7 +2178,7 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 	}
 
 	if len(ftsSessionIDs) > 0 {
-		if ferr := refreshEventsFTSForSessionsTx(ctx, tx, ftsSessionIDs); ferr != nil {
+		if ferr := syncSessionProjectTokensForSessionsTx(ctx, tx, ftsSessionIDs); ferr != nil {
 			return nil, http.StatusInternalServerError, "db_error", ferr
 		}
 	}

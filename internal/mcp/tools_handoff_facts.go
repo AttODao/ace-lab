@@ -276,6 +276,9 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 		); err != nil {
 			return rollback(fmt.Errorf("insert handoff_card: %w", err))
 		}
+		if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerHandoffCard, cardID, []string{cardJSON}, nowUnix); serr != nil {
+			return rollback(fmt.Errorf("sync handoff_card blob refs: %w", serr))
+		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions
 			SET attention_state = 'handoff', attention_summary = ?, updated_at = ?

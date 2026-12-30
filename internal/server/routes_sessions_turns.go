@@ -880,6 +880,9 @@ func (s *Server) claimSendTurnTx(
 		); ierr != nil {
 			return sendClaimResult{}, ierr
 		}
+		if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerPromptQueue, newQID, []string{hashesJSON}, nowUnix); serr != nil {
+			return sendClaimResult{}, serr
+		}
 		if cerr := tx.Commit(); cerr != nil {
 			return sendClaimResult{}, cerr
 		}
@@ -931,6 +934,9 @@ func (s *Server) claimSendTurnTx(
 			newQID, sessionID, content, hashesJSON, sessionID, nowUnix,
 		); ierr != nil {
 			return sendClaimResult{}, ierr
+		}
+		if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerPromptQueue, newQID, []string{hashesJSON}, nowUnix); serr != nil {
+			return sendClaimResult{}, serr
 		}
 		if _, derr := tx.ExecContext(ctx,
 			`DELETE FROM prompt_queue WHERE id = ? AND session_id = ?;`,

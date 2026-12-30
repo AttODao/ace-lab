@@ -3050,6 +3050,27 @@ func updatePendingAutoRuleProposal(
 		}
 		return fmt.Errorf("%w: proposal %s status=%s expected=pending", db.ErrProposalAlreadyResolved, proposalID, currentStatus)
 	}
+	// knowledge_proposals has no blob_refs write trigger, so the ledger is refreshed from the
+	// row's blob-bearing text columns inside the same transaction.
+	var (
+		createdAt                                                     int64
+		rowTitle, rowCue, rowLesson, rowEvidence, rowProposed         string
+		rowTargetPath, rowLintReport, rowCriticNotes, rowAdjudication string
+	)
+	if qerr := tx.QueryRowContext(ctx, `
+		SELECT created_at, title, cue, lesson, evidence_json, proposed_content,
+		       target_path, lint_report, critic_notes, adjudication_json
+		FROM knowledge_proposals WHERE id = ?;`, proposalID,
+	).Scan(&createdAt, &rowTitle, &rowCue, &rowLesson, &rowEvidence, &rowProposed,
+		&rowTargetPath, &rowLintReport, &rowCriticNotes, &rowAdjudication); qerr != nil {
+		return fmt.Errorf("gate: reload curated rule proposal %s for blob refs: %w", proposalID, qerr)
+	}
+	if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerKnowledgeProposal, proposalID, []string{
+		rowTitle, rowCue, rowLesson, rowEvidence, rowProposed,
+		rowTargetPath, rowLintReport, rowCriticNotes, rowAdjudication,
+	}, createdAt); serr != nil {
+		return serr
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("gate: commit update curated rule proposal %s tx: %w", proposalID, err)
 	}

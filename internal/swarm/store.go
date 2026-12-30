@@ -520,10 +520,11 @@ func (s *Store) AppendMemberSpilledBlob(ctx context.Context, runID, memberID, sh
 	}()
 
 	var rawJSON string
+	var memberStartedAt int64
 	err = tx.QueryRowContext(ctx,
-		`SELECT spilled_blob_hashes_json FROM swarm_members WHERE run_id = ? AND member_id = ?;`,
+		`SELECT spilled_blob_hashes_json, COALESCE(started_at, 0) FROM swarm_members WHERE run_id = ? AND member_id = ?;`,
 		runID, memberID,
-	).Scan(&rawJSON)
+	).Scan(&rawJSON, &memberStartedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: %s/%s", ErrSwarmMemberNotFound, runID, memberID)
 	}
@@ -548,6 +549,11 @@ func (s *Store) AppendMemberSpilledBlob(ctx context.Context, runID, memberID, sh
 			string(encoded), runID, memberID,
 		); uerr != nil {
 			return fmt.Errorf("swarm: update spilled_blob_hashes_json %s/%s: %w", runID, memberID, uerr)
+		}
+		// The swarm_members_blob_refs_au trigger already rewrites the ledger for the JSON array,
+		// and this explicit sync keeps blob_refs authoritative inside the same transaction.
+		if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerSwarmMember, runID+"#"+memberID, []string{string(encoded)}, memberStartedAt); serr != nil {
+			return serr
 		}
 	}
 
