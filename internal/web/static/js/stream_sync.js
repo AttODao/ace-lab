@@ -931,6 +931,13 @@
 
   function maybeNotifyLiveEvent(raw, kind, sessionID, summary, payload) {
     if (typeof AceLab.triggerBrowserNotification !== 'function') return;
+    const isFlowWorkerTarget = Boolean(
+      sessionID && (
+        String(sessionID).trim().startsWith('flow:') ||
+        (typeof AceLab.findSessionByID === 'function' && typeof AceLab.isFlowCreatedSession === 'function' && AceLab.isFlowCreatedSession(AceLab.findSessionByID(sessionID)))
+      )
+    );
+    if (isFlowWorkerTarget && kind !== 'flow_node_done') return;
     const sumText = String(summary || '').trim();
     const sumLower = sumText.toLowerCase();
     let title = '';

@@ -8004,6 +8004,7 @@ let fixtureSettings = {
   session_auto_archive_hours: 0,
   archived_session_retention_hours: 0,
   swarm_retention_hours: 0,
+  swarm_max_retained_runs: 0,
   blob_gc_grace_hours: 0,
   checkpoint_retention_hours: 0,
   cache_retention_hours: 0,
@@ -8022,6 +8023,7 @@ const defaultFlowAutoDismiss = 24;
 const defaultSessionAutoArchive = 0;
 const defaultArchivedSessionRet = 0;
 const defaultSwarmRet = 168;
+const defaultSwarmMaxRuns = 10;
 const defaultBlobGCGrace = 336;
 const defaultCheckpointRet = 168;
 const defaultCacheRet = 168;
@@ -8036,6 +8038,7 @@ function buildSettingsResp() {
   const effSessionAutoArchive = fixtureSettings.session_auto_archive_hours > 0 ? fixtureSettings.session_auto_archive_hours : defaultSessionAutoArchive;
   const effArchivedSessionRet = fixtureSettings.archived_session_retention_hours > 0 ? fixtureSettings.archived_session_retention_hours : defaultArchivedSessionRet;
   const effSwarmRet = fixtureSettings.swarm_retention_hours > 0 ? fixtureSettings.swarm_retention_hours : defaultSwarmRet;
+  const effSwarmMaxRuns = fixtureSettings.swarm_max_retained_runs > 0 ? fixtureSettings.swarm_max_retained_runs : defaultSwarmMaxRuns;
   const effBlobGCGrace = fixtureSettings.blob_gc_grace_hours > 0 ? fixtureSettings.blob_gc_grace_hours : defaultBlobGCGrace;
   const effCheckpointRet = fixtureSettings.checkpoint_retention_hours > 0 ? fixtureSettings.checkpoint_retention_hours : defaultCheckpointRet;
   const effCacheRet = fixtureSettings.cache_retention_hours > 0 ? fixtureSettings.cache_retention_hours : defaultCacheRet;
@@ -8075,6 +8078,7 @@ function buildSettingsResp() {
       default_session_auto_archive_hours: defaultSessionAutoArchive,
       default_archived_session_retention_hours: defaultArchivedSessionRet,
       default_swarm_retention_hours: defaultSwarmRet,
+      default_swarm_max_retained_runs: defaultSwarmMaxRuns,
       default_blob_gc_grace_hours: defaultBlobGCGrace,
       default_checkpoint_retention_hours: defaultCheckpointRet,
       default_cache_retention_hours: defaultCacheRet,
@@ -8084,6 +8088,7 @@ function buildSettingsResp() {
       effective_session_auto_archive_hours: effSessionAutoArchive,
       effective_archived_session_retention_hours: effArchivedSessionRet,
       effective_swarm_retention_hours: effSwarmRet,
+      effective_swarm_max_retained_runs: effSwarmMaxRuns,
       effective_blob_gc_grace_hours: effBlobGCGrace,
       effective_checkpoint_retention_hours: effCheckpointRet,
       effective_cache_retention_hours: effCacheRet
@@ -8514,6 +8519,7 @@ async function flush(ticks = 16) {
     'session_auto_archive_hours',
     'archived_session_retention_hours',
     'swarm_retention_hours',
+    'swarm_max_retained_runs',
     'blob_gc_grace_hours',
     'checkpoint_retention_hours',
     'cache_retention_hours'
@@ -8521,6 +8527,13 @@ async function flush(ticks = 16) {
     assert(enSystemHTML.includes('data-retention-row="' + field + '"'), '#settings-sec-system renders retention row ' + field);
     assert(enSystemHTML.includes('id="settings-retention-' + field + '"'), '#settings-sec-system renders input for ' + field);
   }
+  const extractRetentionRow = (html, field) => {
+    const marker = 'data-retention-row="' + field + '"';
+    const start = html.indexOf(marker);
+    assert(start >= 0, 'rendered settings HTML must contain ' + marker);
+    const next = html.indexOf('data-retention-row="', start + marker.length);
+    return next > start ? html.slice(start, next) : html.slice(start);
+  };
   assert(enSystemHTML.includes('data-action="settings-run-gc"'), '#settings-sec-runtime renders Run cleanup now action button');
   assert(enSystemHTML.includes('Retention &amp; Auto-Cleanup'), 'EN #settings-sec-system includes Retention & Auto-Cleanup group heading');
   assert(enSystemHTML.includes('Default: 72h (3d)'), 'EN flow_session_retention_hours default provenance shows 72h (3d)');
@@ -8528,18 +8541,22 @@ async function flush(ticks = 16) {
   assert(enSystemHTML.includes('Default: 24h (1d)'), 'EN flow_node_auto_dismiss_hours default provenance shows 24h (1d)');
   assert(enSystemHTML.includes('Default: 336h (14d)'), 'EN blob_gc_grace_hours default provenance shows 336h (14d)');
   assert(enSystemHTML.includes('Default: Off'), 'EN session_auto_archive_hours default provenance shows Off');
-  assert(!enSystemHTML.includes('data-action="settings-reset-retention"'), 'no retention reset buttons shown when all 9 fields are at default 0');
+  const enSwarmMaxRunsRow = extractRetentionRow(enSystemHTML, 'swarm_max_retained_runs');
+  assert(enSwarmMaxRunsRow.includes('Default: 10 runs'), 'EN swarm_max_retained_runs default provenance shows Default: 10 runs');
+  assert(enSwarmMaxRunsRow.includes('<span class="settings-unit">runs</span>'), 'EN swarm_max_retained_runs renders unit runs');
+  assert(!enSystemHTML.includes('data-action="settings-reset-retention"'), 'no retention reset buttons shown when all 10 fields are at default 0');
   assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '72', 'default input value for flow_session_retention_hours is 72');
   assert.strictEqual(getEl('settings-retention-flow_node_retention_hours').value, '168', 'default input value for flow_node_retention_hours is 168');
   assert.strictEqual(getEl('settings-retention-flow_node_auto_dismiss_hours').value, '24', 'default input value for flow_node_auto_dismiss_hours is 24');
   assert.strictEqual(getEl('settings-retention-session_auto_archive_hours').value, '0', 'default input value for session_auto_archive_hours is 0');
   assert.strictEqual(getEl('settings-retention-archived_session_retention_hours').value, '0', 'default input value for archived_session_retention_hours is 0');
   assert.strictEqual(getEl('settings-retention-swarm_retention_hours').value, '168', 'default input value for swarm_retention_hours is 168');
+  assert.strictEqual(getEl('settings-retention-swarm_max_retained_runs').value, '10', 'default input value for swarm_max_retained_runs is 10');
   assert.strictEqual(getEl('settings-retention-blob_gc_grace_hours').value, '336', 'default input value for blob_gc_grace_hours is 336');
   assert.strictEqual(getEl('settings-retention-checkpoint_retention_hours').value, '168', 'default input value for checkpoint_retention_hours is 168');
   assert.strictEqual(getEl('settings-retention-cache_retention_hours').value, '168', 'default input value for cache_retention_hours is 168');
 
-  // Verify Japanese (ui_language: 'ja') rendering of all 4 default retention provenance hints.
+  // Verify Japanese (ui_language: 'ja') rendering of default retention provenance hints and units.
   clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'ja' });
   await flush(16);
   const jaSystemHTML = extractSystemSection(settingsHost.innerHTML);
@@ -8548,11 +8565,47 @@ async function flush(ticks = 16) {
   assert(jaSystemHTML.includes('既定: 168時間 (7日)'), 'JA flow_node_retention_hours default provenance shows 168時間 (7日)');
   assert(jaSystemHTML.includes('既定: 24時間 (1日)'), 'JA flow_node_auto_dismiss_hours default provenance shows 24時間 (1日)');
   assert(jaSystemHTML.includes('既定: オフ'), 'JA session_auto_archive_hours default provenance shows オフ');
+  const jaSwarmMaxRunsRow = extractRetentionRow(jaSystemHTML, 'swarm_max_retained_runs');
+  assert(jaSwarmMaxRunsRow.includes('既定: 10件'), 'JA swarm_max_retained_runs default provenance shows 既定: 10件');
+  assert(jaSwarmMaxRunsRow.includes('<span class="settings-unit">件</span>'), 'JA swarm_max_retained_runs renders unit 件');
   assert(!jaSystemHTML.includes('data-action="settings-reset-retention"'), 'JA default retention rows render zero reset buttons');
 
   // Switch back to EN for subsequent exact assertions.
   clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'en' });
   await flush(16);
+
+  // Change swarm_max_retained_runs to '25' -> 1 PATCH { swarm_max_retained_runs: 25 }, then reset to 0.
+  const patchesBeforeSwarmMaxRuns = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  const swarmMaxRunsInp = getEl('settings-retention-swarm_max_retained_runs');
+  swarmMaxRunsInp.value = '25';
+  fireChange(swarmMaxRunsInp);
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeSwarmMaxRuns + 1, 'swarm_max_retained_runs change dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { swarm_max_retained_runs: 25 }, 'swarm_max_retained_runs PATCH sends { swarm_max_retained_runs: 25 }');
+  assert.strictEqual(AceLab.state.settings.swarm_max_retained_runs, 25, 'state.settings.swarm_max_retained_runs updated to 25');
+  const afterSwarmMaxRunsRow = extractRetentionRow(extractSystemSection(settingsHost.innerHTML), 'swarm_max_retained_runs');
+  assert(afterSwarmMaxRunsRow.includes('Overridden: 25 runs · Default: 10 runs'), 'overridden swarm_max_retained_runs displays 25 runs provenance');
+  assert(afterSwarmMaxRunsRow.includes('data-action="settings-reset-retention" data-field="swarm_max_retained_runs"'), 'overridden swarm_max_retained_runs renders reset button');
+  assert.strictEqual(getEl('settings-retention-swarm_max_retained_runs').value, '25', 're-rendered swarm_max_retained_runs input has value 25');
+
+  // Invalid swarm_max_retained_runs value '501' dispatches 0 PATCHes and restores '25'.
+  const patchesBeforeBadSwarmRuns = allPatches.length;
+  const badSwarmRunsInp = getEl('settings-retention-swarm_max_retained_runs');
+  badSwarmRunsInp.value = '501';
+  fireChange(badSwarmRunsInp);
+  await flush(10);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length, patchesBeforeBadSwarmRuns, 'out-of-range swarm_max_retained_runs dispatches 0 PATCHes');
+  assert.strictEqual(getEl('settings-retention-swarm_max_retained_runs').value, '25', 'out-of-range swarm_max_retained_runs restores committed value 25');
+
+  // Reset swarm_max_retained_runs back to default (0 -> 10) before remaining retention tests.
+  clickAction({ action: 'settings-reset-retention', field: 'swarm_max_retained_runs' });
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { swarm_max_retained_runs: 0 }, 'reset swarm_max_retained_runs sends { swarm_max_retained_runs: 0 }');
+  assert.strictEqual(AceLab.state.settings.swarm_max_retained_runs, 0, 'state.settings.swarm_max_retained_runs reset to 0');
+  assert.strictEqual(getEl('settings-retention-swarm_max_retained_runs').value, '10', 'reset swarm_max_retained_runs restores default input value 10');
+  assert(!extractSystemSection(settingsHost.innerHTML).includes('data-action="settings-reset-retention"'), 'reset swarm_max_retained_runs hides reset button');
 
   // Change flow_session_retention_hours to '48' -> 1 PATCH { flow_session_retention_hours: 48 }, shows 48h (2d), renders reset button.
   const patchesBeforeRetFlowSess = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
@@ -19885,4 +19938,892 @@ const clickAction = (dataset, anchor) => (listeners.click || []).forEach(fn => f
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA duplicate-session draft idempotency test failed: %v\n%s", cerr, string(out))
 	}
+}
+
+func runEmbeddedSPAScriptHarness(t *testing.T, name, harness string) {
+	t.Helper()
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+	harnessPath := filepath.Join(tmpDir, name+".js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write %s.js: %v", name, err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA %s failed: %v\n%s", name, cerr, string(out))
+	}
+}
+
+const swarmMiniDOMPrelude = `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+const cloneObj = (v) => JSON.parse(JSON.stringify(v));
+
+function toCamel(s) { return s.replace(/-([a-z])/g, (_, c) => c.toUpperCase()); }
+function toKebab(s) { return s.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()); }
+function decodeEnt(s) {
+  return String(s).replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+function makeClassList(node) {
+  const getSet = () => new Set(String(node._className || '').split(/\s+/).filter(Boolean));
+  const writeSet = (s) => { node._className = Array.from(s).join(' '); };
+  return {
+    add: (...xs) => { const s = getSet(); xs.forEach(x => s.add(x)); writeSet(s); },
+    remove: (...xs) => { const s = getSet(); xs.forEach(x => s.delete(x)); writeSet(s); },
+    toggle: (x, force) => {
+      const s = getSet();
+      if (force === undefined) { if (s.has(x)) { s.delete(x); writeSet(s); return false; } s.add(x); writeSet(s); return true; }
+      if (force) s.add(x); else s.delete(x);
+      writeSet(s);
+      return Boolean(force);
+    },
+    contains: (x) => getSet().has(x)
+  };
+}
+const VOID_TAGS = new Set(['input', 'img', 'br', 'hr']);
+function parseHTMLInto(parent, html) {
+  parent.children = [];
+  const stack = [parent];
+  const re = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)([^>]*?)(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(String(html || ''))) !== null) {
+    const cur = stack[stack.length - 1];
+    if (m[1]) {
+      const closeTag = m[1].toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === closeTag) { stack.length = i; break; }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toLowerCase();
+      const attrStr = m[3] || '';
+      const selfClose = Boolean(m[4]) || VOID_TAGS.has(tag);
+      const child = makeNode(tag);
+      const attrRe = /([a-zA-Z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g;
+      let am;
+      while ((am = attrRe.exec(attrStr)) !== null) {
+        const k = am[1];
+        const v = am[2] !== undefined ? decodeEnt(am[2]) : (am[3] !== undefined ? decodeEnt(am[3]) : '');
+        if (k === 'id') child.id = v;
+        else if (k === 'class') child.className = v;
+        else if (k === 'hidden') child.hidden = true;
+        else if (k === 'open') child.open = true;
+        else if (k === 'value') child.value = v;
+        else if (k === 'placeholder') child.placeholder = v;
+        else if (k.startsWith('data-')) child.dataset[toCamel(k.slice(5))] = v;
+        child._attrs.set(k, v);
+      }
+      cur.appendChild(child);
+      if (!selfClose) stack.push(child);
+    } else if (m[5]) {
+      if (cur.children.length === 0) cur._text = (cur._text || '') + decodeEnt(m[5]);
+    }
+  }
+}
+function matchSel(node, sel) {
+  const s = sel.trim();
+  if (s.startsWith('#')) return node.id === s.slice(1);
+  let rest = s;
+  let matched = false;
+  const tagM = /^([a-zA-Z0-9-]+)/.exec(rest);
+  if (tagM) {
+    matched = true;
+    if (node.tagName !== tagM[1].toUpperCase()) return false;
+    rest = rest.slice(tagM[0].length);
+  }
+  const noAttr = rest.replace(/\[[^\]]*\]/g, '');
+  const clsRe = /\.([a-zA-Z0-9_-]+)/g;
+  let cm;
+  while ((cm = clsRe.exec(noAttr)) !== null) {
+    matched = true;
+    if (!node.classList.contains(cm[1])) return false;
+  }
+  const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+  let m;
+  while ((m = attrRe.exec(rest)) !== null) {
+    matched = true;
+    const attr = m[1];
+    const want = m[2];
+    const val = attr.startsWith('data-') ? node.dataset[toCamel(attr.slice(5))] : node.getAttribute(attr);
+    if (val === undefined || val === null) return false;
+    if (want !== undefined && String(val) !== want) return false;
+  }
+  return matched;
+}
+function walkFind(root, sel, all) {
+  const out = [];
+  const visit = (n) => {
+    for (const c of (n.children || [])) {
+      if (matchSel(c, sel)) {
+        if (!all) return c;
+        out.push(c);
+      }
+      const sub = visit(c);
+      if (!all && sub) return sub;
+    }
+    return null;
+  };
+  const first = visit(root);
+  return all ? out : first;
+}
+function allText(node) {
+  if (!node) return '';
+  if (!node.children || node.children.length === 0) return String(node._text || '');
+  return (node._text || '') + node.children.map(allText).join(' ');
+}
+const byIdMap = new Map();
+function makeNode(tag = 'div', id = '') {
+  const node = {
+    tagName: tag.toUpperCase(), _id: id, _className: '', _html: '', _text: '', _attrs: new Map(),
+    _innerHTMLWrites: 0, _insertBeforeCount: 0,
+    hidden: false, open: false, disabled: false, value: '', placeholder: '',
+    scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 150, clientWidth: 400,
+    style: { setProperty() {} }, children: [], parentNode: null,
+    dataset: new Proxy({}, {
+      set(t, k, v) { t[k] = String(v); node._attrs.set('data-' + toKebab(String(k)), String(v)); return true; },
+      deleteProperty(t, k) { delete t[k]; node._attrs.delete('data-' + toKebab(String(k))); return true; }
+    }),
+    get id() { return this._id; },
+    set id(v) { this._id = String(v || ''); if (this._id) byIdMap.set(this._id, this); },
+    get className() { return this._className; },
+    set className(v) { this._className = String(v || ''); },
+    get firstChild() { return this.children[0] || null; },
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v === null || v === undefined ? '' : v); this.children = []; },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._innerHTMLWrites++; this._html = String(v || ''); this._text = ''; parseHTMLInto(this, this._html); },
+    setAttribute(k, v) {
+      this._attrs.set(k, String(v));
+      if (k === 'placeholder') this.placeholder = String(v);
+      if (k.startsWith('data-')) this.dataset[toCamel(k.slice(5))] = String(v);
+    },
+    getAttribute(k) { return this._attrs.has(k) ? this._attrs.get(k) : null; },
+    hasAttribute(k) { return this._attrs.has(k); },
+    removeAttribute(k) { this._attrs.delete(k); },
+    appendChild(child) {
+      if (child.parentNode && child.parentNode.children) {
+        const idx = child.parentNode.children.indexOf(child);
+        if (idx >= 0) child.parentNode.children.splice(idx, 1);
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      this._insertBeforeCount++;
+      if (child.parentNode && child.parentNode.children) {
+        const oldIdx = child.parentNode.children.indexOf(child);
+        if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+      }
+      child.parentNode = this;
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, child);
+      else this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    querySelector(sel) { return walkFind(this, sel, false); },
+    querySelectorAll(sel) { return walkFind(this, sel, true); },
+    addEventListener() {}, removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; }, closest() { return null; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+  node.classList = makeClassList(node);
+  if (id) byIdMap.set(id, node);
+  return node;
+}
+const getEl = (id) => { if (!byIdMap.has(id)) makeNode('div', id); return byIdMap.get(id); };
+`
+
+func TestWebSPASwarmCollapsibleRunHistory(t *testing.T) {
+	cssBytes, err := fs.ReadFile(StaticFS(), "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+	for _, want := range []string{
+		".swarm-runs-details",
+		".swarm-runs-details[open] > .swarm-runs-summary .swarm-runs-chevron",
+		".swarm-runs-details > .swarm-run-pills",
+	} {
+		if !strings.Contains(cleanCSS, want) {
+			t.Fatalf("app.css missing required collapsible Swarm run history rule %q", want)
+		}
+	}
+
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const viewSwarm = getEl('view-swarm');
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#swarm/run-1' };
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+let swarmsFixture = [
+  { id: 'run-1', origin_session_id: 'sess-1', kind: 'review', preset: 'review', isolation_mode: 'blind', title: 'Auth Race Audit', status: 'running', member_count: 2, done_count: 0, est_cost_usd: 0.01, created_at: 1700000200 },
+  { id: 'run-2', origin_session_id: 'sess-1', kind: 'explore', preset: 'explore', isolation_mode: 'shared_board', title: 'Storage GC Survey', status: 'done', member_count: 3, done_count: 3, est_cost_usd: 0.04, created_at: 1700000100 }
+];
+let detailRun1 = {
+  id: 'run-1', origin_session_id: 'sess-1', kind: 'review', preset: 'review', isolation_mode: 'blind',
+  title: 'Auth Race Audit', goal: 'Audit auth locks', status: 'running', quorum: 2, max_cost_usd: 1.0, est_cost_usd: 0.01,
+  members: [
+    { member_id: 'lens-1', role_kind: 'lens', title: 'Lens 1', status: 'running', phase: 'reading', engine_id: 'eng-1', model_id: 'mod-1', tool_calls: 2, input_tokens: 1000, cached_input_tokens: 400, output_tokens: 100, est_cost_usd: 0.01 },
+    { member_id: 'anchor-1', role_kind: 'anchor', title: 'Anchor', status: 'queued', engine_id: 'eng-2', model_id: 'mod-2', tool_calls: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, est_cost_usd: 0 }
+  ],
+  entries: []
+};
+const detailRun2 = {
+  id: 'run-2', origin_session_id: 'sess-1', kind: 'explore', preset: 'explore', isolation_mode: 'shared_board',
+  title: 'Storage GC Survey', goal: 'Survey GC', status: 'done', quorum: 2, est_cost_usd: 0.04,
+  members: [
+    { member_id: 'lens-a', role_kind: 'lens', title: 'Lens A', status: 'done', engine_id: 'eng-1', model_id: 'mod-1', tool_calls: 3, input_tokens: 500, output_tokens: 120, est_cost_usd: 0.04 }
+  ],
+  entries: []
+};
+const sessObj = { id: 'sess-1', title: 'Primary', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', updated_at: 1700000200 };
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS,
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [], general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 1, active_swarms: 1 },
+        quota: [], quota_buckets: [], swarms: cloneObj(swarmsFixture), offload_leases: [], available_models: [],
+        settings: { ui_language: 'en' }, settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [sessObj] }, active_flows: [], events_delta: [], latest_seq: 10
+      });
+    }
+    if (url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(swarmsFixture) });
+    if (url.startsWith('/api/v1/swarms/run-1')) return makeResp(200, cloneObj(detailRun1));
+    if (url.startsWith('/api/v1/swarms/run-2')) return makeResp(200, cloneObj(detailRun2));
+    if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
+    if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: sessObj, events: [], checkpoints: [], prompt_queue: [] });
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat, viewSwarm] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { winLocation.hash = String(nextHash); } },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const drainRenderTimers = () => {
+  const ready = pendingTimers.filter(t => t.ms === 80);
+  pendingTimers = pendingTimers.filter(t => t.ms !== 80);
+  ready.forEach(t => t.fn());
+};
+
+(async () => {
+  await flush(64);
+  const host = getEl('swarm-host');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'initial Swarm mount writes #swarm-host.innerHTML once');
+
+  // 1. Collapsible Swarm run history switcher collapsed by default with selected run summary and runs count badge.
+  const runsDetails = host.querySelector('details[data-swarm-details="runs"]');
+  assert(runsDetails, 'must render <details data-swarm-details="runs">');
+  assert.strictEqual(runsDetails.open, false, 'run history switcher must be collapsed by default');
+  assert.strictEqual(runsDetails.hidden, false, 'run history switcher must be visible when runs exist');
+  const selTitleEl = host.querySelector('[data-swarm-slot="runs-selected-title"]');
+  const selDotEl = host.querySelector('[data-swarm-slot="runs-selected-dot"]');
+  const selProgEl = host.querySelector('[data-swarm-slot="runs-selected-progress"]');
+  const runsCountEl = host.querySelector('[data-swarm-slot="runs-count"]');
+  const pillsEl = host.querySelector('.swarm-run-pills');
+  const pillRun1 = pillsEl && pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-1"]');
+  const pillRun2 = pillsEl && pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-2"]');
+  assert(selTitleEl && selDotEl && selProgEl && runsCountEl && pillsEl && pillRun1 && pillRun2, 'all run history switcher slots and pills mounted');
+  assert.strictEqual(selTitleEl.textContent, 'Auth Race Audit', 'selected run summary shows active run title');
+  assert.strictEqual(selProgEl.textContent, '0/2', 'selected run summary shows initial 0/2 progress');
+  assert(selDotEl.classList.contains('pulse'), 'running selected run dot pulses');
+  assert.strictEqual(runsCountEl.textContent, '2', 'runs count badge shows 2');
+
+  // Live delta while collapsed must keep runsDetails.open === false and preserve .swarm-run-pills identity.
+  const ws = wsInstances[wsInstances.length - 1];
+  pillsEl._insertBeforeCount = 0;
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-1', member_id: 'lens-1', phase: 'analyzing', status: 'running',
+        tool_calls: 4, text_preview: 'Scanning locks',
+        input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 150, est_cost_usd: 0.02,
+        ts_ms: 1700000201000
+      })
+    })
+  });
+  drainRenderTimers();
+  assert.strictEqual(host._innerHTMLWrites, 1, 'collapsed delta patches in place');
+  assert.strictEqual(runsDetails.open, false, 'collapsed switcher remains collapsed on live patchSwarmDOM');
+  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills identity preserved while collapsed');
+
+  // 2. Expand run history switcher and verify open state + .swarm-run-pills DOM identity survive live patchSwarmDOM updates.
+  runsDetails.open = true;
+  pillsEl._insertBeforeCount = 0;
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-1', member_id: 'lens-1', phase: 'verifying', status: 'running',
+        tool_calls: 6, text_preview: 'Verifying mutex order',
+        input_tokens: 4000, cached_input_tokens: 2000, output_tokens: 200, est_cost_usd: 0.03,
+        ts_ms: 1700000205000
+      })
+    })
+  });
+  drainRenderTimers();
+
+  assert.strictEqual(host._innerHTMLWrites, 1, 'live delta patches in place without rewriting #swarm-host');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]'), runsDetails, 'runs <details> DOM node identity preserved');
+  assert.strictEqual(runsDetails.open, true, 'expanded runs <details> stays open across live delta patchSwarmDOM');
+  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills DOM node identity preserved');
+  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-1"]'), pillRun1, 'run-1 pill DOM identity preserved');
+  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-2"]'), pillRun2, 'run-2 pill DOM identity preserved');
+  assert.strictEqual(pillsEl._insertBeforeCount, 0, 'existing run pills not detached/reinserted when order unchanged');
+
+  // 3. Member completion + new historical run updates summary & count in place while keeping switcher open.
+  detailRun1 = Object.assign(cloneObj(detailRun1), {
+    members: [
+      Object.assign(cloneObj(detailRun1.members[0]), { status: 'done' }),
+      cloneObj(detailRun1.members[1])
+    ]
+  });
+  swarmsFixture = swarmsFixture.concat([
+    { id: 'run-3', origin_session_id: 'sess-1', kind: 'plan', preset: 'plan', isolation_mode: 'blind', title: 'Planner Check', status: 'done', member_count: 1, done_count: 1, est_cost_usd: 0.02, created_at: 1700000050 }
+  ]);
+  await AceLab.loadSwarms();
+  await AceLab.loadSwarmDetail('run-1');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'loadSwarms + loadSwarmDetail patch in place');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]'), runsDetails, 'runs <details> identity preserved after list update');
+  assert.strictEqual(runsDetails.open, true, 'runs <details> stays open after list update');
+  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills identity preserved after appending run-3');
+  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-1"]'), pillRun1, 'run-1 pill identity preserved after appending run-3');
+  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-2"]'), pillRun2, 'run-2 pill identity preserved after appending run-3');
+  assert.strictEqual(runsCountEl.textContent, '3', 'runs count badge updated in place to 3');
+  assert.strictEqual(selProgEl.textContent, '1/2', 'selected run summary progress updated in place to 1/2');
+
+  // 4. Selecting run-2 updates summary text/dot/progress in place while preserving expanded switcher and .swarm-run-pills identity.
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-2' } });
+  await flush(32);
+  assert.strictEqual(host._innerHTMLWrites, 1, 'selecting run-2 patches in place');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]'), runsDetails, 'runs <details> identity preserved on run switch');
+  assert.strictEqual(runsDetails.open, true, 'runs <details> open state preserved on run switch');
+  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills identity preserved on run switch');
+  assert.strictEqual(selTitleEl.textContent, 'Storage GC Survey', 'selected run summary title updated to run-2');
+  assert.strictEqual(selProgEl.textContent, '1/1', 'selected run summary progress reflects run-2 loaded member count');
+  assert.strictEqual(selDotEl.classList.contains('pulse'), false, 'completed run-2 summary dot does not pulse');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "swarm_collapsible_history_harness", harness)
+}
+
+func TestWebSPASwarmAndInlineCardLocalization(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const viewSwarm = getEl('view-swarm');
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#swarm/run-en-ja' };
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const swarmsFixture = [
+  { id: 'run-en-ja', origin_session_id: 'sess-1', kind: 'review', preset: 'review', isolation_mode: 'blind', title: 'Live Review Run', status: 'running', member_count: 2, done_count: 0, est_cost_usd: 0.02, created_at: 1700000300 },
+  { id: 'run-done', origin_session_id: 'sess-2', kind: 'review', preset: 'final_review', isolation_mode: 'shared_board', title: 'Final Audit Run', status: 'done', member_count: 2, done_count: 2, anchor_adjudicated: true, est_cost_usd: 0.05, created_at: 1700000200 },
+  { id: 'run-empty-done', origin_session_id: 'sess-3', kind: 'explore', preset: 'explore', isolation_mode: 'blind', title: 'Clean Explore Run', status: 'done', member_count: 0, done_count: 0, est_cost_usd: 0, created_at: 1700000100 }
+];
+const detailLive = {
+  id: 'run-en-ja', origin_session_id: 'sess-1', kind: 'review', preset: 'review', isolation_mode: 'blind',
+  title: 'Live Review Run', goal: 'Check race safety', status: 'running', quorum: 2, max_cost_usd: 1.5, est_cost_usd: 0.02,
+  members: [
+    { member_id: 'lens-1', role_kind: 'lens', title: 'Lens One', status: 'running', phase: 'reading', engine_id: 'eng-1', model_id: 'mod-1', tool_calls: 2, input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, est_cost_usd: 0.02 },
+    { member_id: 'anchor-1', role_kind: 'anchor', title: 'Anchor One', status: 'queued', engine_id: 'eng-2', model_id: 'mod-2', tool_calls: 0, input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, est_cost_usd: 0 }
+  ],
+  entries: []
+};
+const detailDone = {
+  id: 'run-done', origin_session_id: 'sess-2', kind: 'review', preset: 'final_review', isolation_mode: 'shared_board',
+  title: 'Final Audit Run', goal: 'Final review', status: 'done', quorum: 2, anchor_adjudicated: true, est_cost_usd: 0.05,
+  members: [
+    { member_id: 'lens-1', role_kind: 'lens', title: 'Lens One', status: 'done', engine_id: 'eng-1', model_id: 'mod-1', tool_calls: 4, input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, est_cost_usd: 0.03 },
+    { member_id: 'anchor-1', role_kind: 'anchor', title: 'Anchor One', status: 'done', engine_id: 'eng-2', model_id: 'mod-2', tool_calls: 1, input_tokens: 1000, cached_input_tokens: 500, output_tokens: 100, est_cost_usd: 0.02 }
+  ],
+  digest: {
+    member_count: 2, done_count: 2, quorum: 2, anchor_adjudicated: true, est_cost_usd: 0.05, cache_hit_ratio: 0.5,
+    consensus_findings: [
+      { severity: 'P1', verification_status: 'verified', agreement_count: 2, title: 'Missing lock guard', detail: 'Guard map access', suggested_fix: 'mu.Lock()', member_ids: ['lens-1', 'anchor-1'], file_path: 'auth.go', line_start: 42 }
+    ],
+    rejected_findings: [], notes: [], open_questions: []
+  },
+  entries: [
+    { seq: 1, member_id: 'lens-1', entry_kind: 'finding', severity: 'P1', verification_status: 'verified', title: 'Missing lock guard', detail: 'Guard map access' }
+  ]
+};
+const detailEmptyDone = {
+  id: 'run-empty-done', origin_session_id: 'sess-3', kind: 'explore', preset: 'explore', isolation_mode: 'blind',
+  title: 'Clean Explore Run', status: 'done', quorum: 1, est_cost_usd: 0, members: [], entries: [],
+  digest: { member_count: 0, done_count: 0, quorum: 1, consensus_findings: [], rejected_findings: [], notes: [], open_questions: [] }
+};
+const sessionsMap = {
+  'sess-1': { id: 'sess-1', title: 'Primary', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', updated_at: 1700000300 },
+  'sess-2': { id: 'sess-2', title: 'Audit Chat', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', updated_at: 1700000200 },
+  'sess-3': { id: 'sess-3', title: 'Explore Chat', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', updated_at: 1700000100 }
+};
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [], general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 3, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 1, active_swarms: 1 },
+        quota: [], quota_buckets: [], swarms: cloneObj(swarmsFixture), offload_leases: [], available_models: [],
+        settings: { ui_language: 'en' }, settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: Object.values(sessionsMap) }, active_flows: [], events_delta: [], latest_seq: 10
+      });
+    }
+    if (url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(swarmsFixture) });
+    if (url.startsWith('/api/v1/swarms/run-en-ja')) return makeResp(200, cloneObj(detailLive));
+    if (url.startsWith('/api/v1/swarms/run-done')) return makeResp(200, cloneObj(detailDone));
+    if (url.startsWith('/api/v1/swarms/run-empty-done')) return makeResp(200, cloneObj(detailEmptyDone));
+    for (const sid of Object.keys(sessionsMap)) {
+      if (url.startsWith('/api/v1/sessions/' + sid + '/evidence')) return makeResp(200, { captures: [] });
+      if (url.startsWith('/api/v1/sessions/' + sid)) return makeResp(200, { session: sessionsMap[sid], events: [], checkpoints: [], prompt_queue: [] });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat, viewSwarm] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { winLocation.hash = String(nextHash); } },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const drainRenderTimers = () => {
+  const ready = pendingTimers.filter(t => t.ms === 80);
+  pendingTimers = pendingTimers.filter(t => t.ms !== 80);
+  ready.forEach(t => t.fn());
+};
+
+(async () => {
+  await flush(64);
+  const host = getEl('swarm-host');
+  const inlineCard = getEl('inline-swarm-card');
+  assert.strictEqual(AceLab.state.view, 'swarm', 'booted into swarm view');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'initial EN render writes #swarm-host once');
+  assert.strictEqual(host.dataset.swarmLang, 'en', 'initial swarmLang is en');
+  assert.strictEqual(host.querySelector('.page-title').textContent, 'Swarm', 'EN header title');
+  assert(allText(host.querySelector('[data-action="swarm-refresh"]')).includes('Refresh'), 'EN refresh button');
+  assert(allText(host.querySelector('[data-swarm-btn="origin"]')).includes('Origin Chat'), 'EN origin chat button');
+  assert(allText(host.querySelector('[data-swarm-btn="cancel"]')).includes('Cancel'), 'EN cancel button');
+  assert(allText(host.querySelector('[data-swarm-btn="delete"]')).includes('Delete'), 'EN delete button');
+  assert(allText(host.querySelector('[data-swarm-btn="steer"]')).includes('Steer'), 'EN steer button');
+  assert.strictEqual(host.querySelector('[data-swarm-slot="metric-quorum"]').textContent, '0/2 (quorum 2)', 'EN quorum metric');
+  assert.strictEqual(host.querySelector('[data-member-id="lens-1"]').querySelector('[data-member-slot="role"]').textContent, 'LENS', 'EN LENS badge');
+  assert.strictEqual(host.querySelector('[data-member-id="anchor-1"]').querySelector('[data-member-slot="role"]').textContent, 'ANCHOR', 'EN ANCHOR badge');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="status"]').textContent, 'running', 'EN inline card status');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="meta"]').textContent, '0/2 members', 'EN inline card meta');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="open-label"]').textContent, 'Open Swarm', 'EN inline card button');
+
+  // Expand runs + entries details, keep rejected + notes closed, and set steer draft before live EN->JA switch.
+  host.querySelector('details[data-swarm-details="runs"]').open = true;
+  host.querySelector('details[data-swarm-details="entries"]').open = true;
+  host.querySelector('#swarm-steer-in').value = 'check lock order';
+  const inlineWritesBeforeLangSwitch = inlineCard._innerHTMLWrites;
+
+  const ws = wsInstances[wsInstances.length - 1];
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'settings_updated',
+      payload: JSON.stringify({ revision: 2, settings: { ui_language: 'ja' } })
+    })
+  });
+  await flush(16);
+
+  assert.strictEqual(host._innerHTMLWrites, 2, 'live ui_language en->ja rebuilds Swarm skeleton once');
+  assert.strictEqual(host.dataset.swarmLang, 'ja', 'swarmLang updated to ja');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]').open, true, 'open runs <details> preserved across en->ja rebuild');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="entries"]').open, true, 'open entries <details> preserved across en->ja rebuild');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="rejected"]').open, false, 'closed rejected <details> stays closed across en->ja rebuild');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="notes"]').open, false, 'closed notes <details> stays closed across en->ja rebuild');
+  assert.strictEqual(host.querySelector('#swarm-steer-in').value, 'check lock order', 'steer input draft preserved across en->ja rebuild');
+
+  assert.strictEqual(host.querySelector('.page-title').textContent, 'スウォーム', 'JA header title');
+  assert.strictEqual(host.querySelector('.page-subtitle').textContent, '読み取り専用レンズの並列実行、リアルタイム進捗、検証済み合意指摘を確認します。', 'JA header subtitle');
+  assert(allText(host.querySelector('[data-action="swarm-refresh"]')).includes('更新'), 'JA refresh button');
+  assert(allText(host.querySelector('details[data-swarm-details="runs"]').querySelector('summary')).includes('スウォーム履歴'), 'JA run history switcher label');
+  assert.strictEqual(host.querySelector('.swarm-run-pills').getAttribute('aria-label'), 'スウォーム履歴一覧', 'JA run pills aria-label');
+  assert(allText(host.querySelector('[data-swarm-btn="origin"]')).includes('起動元チャット'), 'JA origin chat button');
+  assert(allText(host.querySelector('[data-swarm-btn="cancel"]')).includes('キャンセル'), 'JA cancel button');
+  assert(allText(host.querySelector('[data-swarm-btn="delete"]')).includes('削除'), 'JA delete button');
+  assert(allText(host.querySelector('[data-swarm-btn="steer"]')).includes('指示を送信'), 'JA steer button');
+  assert.strictEqual(host.querySelector('#swarm-steer-in').placeholder, '実行中のスウォームメンバーへ指示を送信…', 'JA steer placeholder');
+  const jaHostHTML = host.innerHTML;
+  for (const label of [
+    'メンバー / 定足数', '推定コスト', 'キャッシュ率', 'メンバー', '合意指摘',
+    '却下された指摘', 'ボード記録', 'メモと未解決の疑問',
+    '統合が完了すると、合意指摘がここに表示されます。',
+    '却下された指摘はありません。', 'ボード記録はありません。', 'メモや未解決の疑問はありません。'
+  ]) {
+    assert(jaHostHTML.includes(label), 'JA Swarm view missing localized label: ' + label);
+  }
+  assert.strictEqual(host.querySelector('[data-swarm-slot="metric-quorum"]').textContent, '0/2 (定足数 2)', 'JA quorum metric');
+  const titleRowText = allText(host.querySelector('[data-swarm-slot="run-title-row"]'));
+  assert(titleRowText.includes('レビュー') && titleRowText.includes('独立評価') && titleRowText.includes('実行中'), 'JA run title row renders localized kind, blind isolation, and running status pill (got ' + JSON.stringify(titleRowText) + ')');
+  const lens1 = host.querySelector('[data-member-id="lens-1"]');
+  const anchor1 = host.querySelector('[data-member-id="anchor-1"]');
+  assert.strictEqual(lens1.querySelector('[data-member-slot="role"]').textContent, 'レンズ', 'JA LENS role badge');
+  assert.strictEqual(anchor1.querySelector('[data-member-slot="role"]').textContent, 'アンカー', 'JA ANCHOR role badge');
+  assert.strictEqual(lens1.querySelector('[data-member-slot="status"]').textContent, '実行中', 'JA running member status pill');
+  assert.strictEqual(anchor1.querySelector('[data-member-slot="status"]').textContent, '待機中', 'JA queued member status pill');
+  assert.strictEqual(lens1.querySelector('[data-member-slot="metrics"]').textContent, 'ツール 2回 · 入力 1.0k · 出力 100 · キャッシュ 50% · $0.02', 'JA member metrics line');
+  assert.strictEqual(lens1.querySelector('[data-member-slot="cancel-label"]').textContent, 'メンバーを中止', 'JA cancel member button');
+
+  assert.strictEqual(inlineCard._innerHTMLWrites, inlineWritesBeforeLangSwitch, 'inline Swarm card updates language in place');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="status"]').textContent, '実行中', 'JA inline card status');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="meta"]').textContent, 'メンバー 0/2', 'JA inline card meta');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="open-label"]').textContent, 'Swarmを開く', 'JA inline card button');
+
+  // Subsequent live delta in JA patches in place without rebuilding skeleton again.
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
+      payload: JSON.stringify({
+        run_id: 'run-en-ja', member_id: 'lens-1', phase: 'analyzing', status: 'running',
+        tool_calls: 3, text_preview: 'Checking', input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 150, est_cost_usd: 0.03, ts_ms: 1700000305000
+      })
+    })
+  });
+  drainRenderTimers();
+  assert.strictEqual(host._innerHTMLWrites, 2, 'subsequent JA live delta patches in place');
+  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]').open, true, 'runs <details> remains open after JA delta');
+
+  // Switch to completed shared_board final_review run (run-done) and verify JA findings/entries/badges + inline card on sess-2.
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-done' } });
+  await flush(32);
+  const doneTitleText = allText(host.querySelector('[data-swarm-slot="run-title-row"]'));
+  assert(doneTitleText.includes('最終レビュー · レビュー') && doneTitleText.includes('共有ボード') && doneTitleText.includes('完了') && doneTitleText.includes('アンカー裁定済み'), 'JA completed run renders final_review, shared_board, done, and anchor_adjudicated badges (got ' + JSON.stringify(doneTitleText) + ')');
+  const findingsText = allText(host.querySelector('[data-swarm-slot="findings-body"]'));
+  assert(findingsText.includes('検証済') && findingsText.includes('修正案') && findingsText.includes('メンバー: lens-1, anchor-1'), 'JA consensus finding renders localized verify badge, suggested fix, and members (got ' + JSON.stringify(findingsText) + ')');
+  const entriesText = allText(host.querySelector('[data-swarm-slot="entries-body"]'));
+  assert(entriesText.includes('指摘') && entriesText.includes('検証済'), 'JA board entry renders localized entry kind and verify badge (got ' + JSON.stringify(entriesText) + ')');
+  AceLab.state.currentSessionId = 'sess-2';
+  AceLab.state.currentSession = sessionsMap['sess-2'];
+  AceLab.renderInlineSwarmCard();
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="status"]').textContent, '完了', 'JA completed inline card status');
+  assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="meta"]').textContent, 'メンバー 2/2 · 検証済 1/1件 (P0:0 P1:1)', 'JA completed inline card verified ratio');
+
+  // Switch to completed empty run (run-empty-done) and verify JA members-loading and findings-empty states.
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-empty-done' } });
+  await flush(32);
+  assert.strictEqual(host.querySelector('[data-swarm-slot="members-loading"]').hidden, false, 'empty members shows loading slot');
+  assert(allText(host.querySelector('[data-swarm-slot="members-loading"]')).includes('メンバー詳細を読み込み中…'), 'JA members loading empty state');
+  assert(allText(host.querySelector('[data-swarm-slot="findings-body"]')).includes('報告された合意指摘はありません。'), 'JA completed run empty findings state');
+
+  // Verify overall JA empty state when no swarm runs exist.
+  AceLab.state.swarms = [];
+  AceLab.state.swarmsByID = {};
+  AceLab.state.currentSwarmId = null;
+  AceLab.state.currentSwarm = null;
+  AceLab.renderSwarmView();
+  assert.strictEqual(host.querySelector('[data-swarm-slot="empty"]').hidden, false, 'overall empty slot visible when no swarms');
+  assert.strictEqual(host.querySelector('[data-swarm-slot="body"]').hidden, true, 'swarm body hidden when no swarms');
+  assert(allText(host.querySelector('[data-swarm-slot="empty"]')).includes('スウォーム実行はまだありません。チャットから読み取り専用スウォームを開始すると、並列レンズと合意指摘を確認できます。'), 'JA overall empty state text');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "swarm_localization_harness", harness)
+}
+
+func TestWebSPAFlowWorkerNonAttentionSidebarAndNotifications(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const wsInstances = [];
+const notifications = [];
+class FakeNotification {
+  constructor(title, opts) {
+    this.title = title;
+    this.opts = opts || {};
+    notifications.push({ title, body: this.opts.body || '', tag: this.opts.tag || '' });
+  }
+}
+FakeNotification.permission = 'granted';
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+
+const flowErrSess = {
+  id: 'flow:run-1:n-err', primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: 'Flow Worker Errored', mode: 'act', unattended_mode: false,
+  source: 'flow', active_flow_run_id: 'run-1', flow_node_id: null,
+  attention_state: 'errored', turn_count: 2, updated_at: 2000
+};
+const flowBlockedSess = {
+  id: 'sess-flow-n1', primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: 'Flow Node Blocked', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: 'run-1', flow_node_id: 'n1',
+  attention_state: 'blocked', turn_count: 1, updated_at: 1900
+};
+const flowHandoffSess = {
+  id: 'flow:run-1:n-ho', primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: 'Flow Worker Handoff', mode: 'act', unattended_mode: false,
+  source: 'flow', active_flow_run_id: 'run-1', flow_node_id: 'n2',
+  attention_state: 'handoff', turn_count: 1, updated_at: 1800
+};
+const interactiveIdleSess = {
+  id: 'sess-user-idle', primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: 'Interactive Idle', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  attention_state: 'idle', turn_count: 3, updated_at: 1700
+};
+const interactiveErrSess = {
+  id: 'sess-user-err', primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: 'Interactive Errored', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  attention_state: 'errored', turn_count: 2, updated_at: 2100
+};
+const interactiveHandoffSess = {
+  id: 'sess-user-ho', primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: 'Interactive Handoff', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  attention_state: 'handoff', turn_count: 2, updated_at: 2050
+};
+
+let bootNeedsAttention = [flowErrSess, flowBlockedSess, flowHandoffSess];
+let bootRecent = [interactiveIdleSess];
+let bootSettings = { ui_language: 'en', hide_flow_sessions: false, notify_browser: true, notify_sound: false };
+let bootSettingsRev = 1;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Notification: FakeNotification,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 4, needs_attention_count: 0, default_linked_project_ids: [] }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: cloneObj(bootSettings), settings_revision: bootSettingsRev,
+        sessions: { needs_attention: cloneObj(bootNeedsAttention), active_now: [], recent: cloneObj(bootRecent) },
+        active_flows: [], events_delta: [], latest_seq: 10
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/')) {
+      const m = /^\/api\/v1\/sessions\/([^/?]+)/.exec(url);
+      const sid = m ? decodeURIComponent(m[1]) : 'sess-user-idle';
+      if (url.includes('/evidence')) return makeResp(200, { captures: [] });
+      return makeResp(200, { session: { id: sid, title: sid, attention_state: 'idle', turn_count: 1 }, events: [], checkpoints: [], prompt_queue: [] });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, Notification: FakeNotification,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+
+(async () => {
+  await flush(48);
+  assert.strictEqual(AceLab.state.hideFlowSessions, false, 'precondition: hide_flow_sessions is false');
+
+  // 1. Flow worker sessions (source: 'flow' or flow_node_id: 'n1') in errored/blocked/handoff
+  //    NEVER render under NEEDS ATTENTION, NEVER increment badge or reveal rail-chat-dot,
+  //    and NEVER show red/yellow status dots or 'error · action needed'.
+  const desk = getEl('sidebar-sections');
+  const phone = getEl('phone-sessions-host');
+  const badge = getEl('bnav-sessions-badge');
+  const chatDot = getEl('rail-chat-dot');
+  for (const [label, html] of [['desktop sidebar', desk.innerHTML], ['phone sidebar', phone.innerHTML]]) {
+    assert(!html.includes('NEEDS ATTENTION'), label + ' must NOT render NEEDS ATTENTION for flow worker sessions');
+    assert(html.includes('RECENT'), label + ' renders RECENT section');
+    assert(html.includes('Flow Worker Errored') && html.includes('Flow Node Blocked') && html.includes('Flow Worker Handoff'), label + ' renders visible flow worker sessions under RECENT when hide_flow_sessions=false');
+    assert(!html.includes('class="sess-row attn'), label + ' must NOT apply .attn class to flow worker rows');
+    assert(!html.includes('sdot red') && !html.includes('sdot yellow'), label + ' must NOT render red/yellow status dots for flow workers');
+    assert(!html.includes('error · action needed') && !html.includes('handoff waiting') && !html.includes('3-strike locked'), label + ' must NOT render action-needed subtexts for flow workers');
+    assert(html.includes('flow · error') && html.includes('flow · paused'), label + ' renders non-alarming flow · error / flow · paused subtexts');
+  }
+  assert.strictEqual(badge.hidden, true, '#bnav-sessions-badge must remain hidden when only flow workers are in needs_attention');
+  assert.strictEqual(badge.textContent, '0', '#bnav-sessions-badge count must be 0');
+  assert.strictEqual(chatDot.hidden, true, '#rail-chat-dot must remain hidden when only flow workers are in needs_attention');
+
+  // Same guarantee in Japanese locale (要対応 never rendered).
+  bootSettings = Object.assign({}, bootSettings, { ui_language: 'ja' });
+  bootSettingsRev = 2;
+  AceLab.applyResolvedSettings(bootSettings, bootSettingsRev);
+  assert(!desk.innerHTML.includes('要対応'), 'JA desktop sidebar must NOT render 要対応 for flow worker sessions');
+  assert(!phone.innerHTML.includes('要対応'), 'JA phone sidebar must NOT render 要対応 for flow worker sessions');
+  assert(desk.innerHTML.includes('最近'), 'JA desktop sidebar renders 最近 section');
+  assert.strictEqual(badge.hidden, true, 'JA #bnav-sessions-badge remains hidden');
+  assert.strictEqual(chatDot.hidden, true, 'JA #rail-chat-dot remains hidden');
+
+  // 2. Mixed bucket (3 flow workers + 2 interactive attention sessions) counts and elevates ONLY the 2 interactive sessions.
+  bootNeedsAttention = [flowErrSess, flowBlockedSess, flowHandoffSess, interactiveErrSess, interactiveHandoffSess];
+  AceLab.state.sessionsBuckets.needs_attention = cloneObj(bootNeedsAttention);
+  AceLab.renderSidebar();
+  assert(desk.innerHTML.includes('要対応'), 'JA sidebar renders 要対応 for interactive attention sessions');
+  assert.strictEqual(badge.hidden, false, '#bnav-sessions-badge visible for interactive attention sessions');
+  assert.strictEqual(badge.textContent, '2', '#bnav-sessions-badge counts strictly the 2 interactive sessions (excludes 3 flow workers)');
+  assert.strictEqual(chatDot.hidden, false, '#rail-chat-dot revealed for interactive attention sessions');
+  const recentSplit = desk.innerHTML.split('最近');
+  assert.strictEqual(recentSplit.length, 2, 'sidebar splits cleanly into 要対応 and 最近');
+  const attnSecHTML = recentSplit[0];
+  const recentSecHTML = recentSplit[1];
+  assert(attnSecHTML.includes('Interactive Errored') && attnSecHTML.includes('Interactive Handoff'), 'interactive sessions appear in 要対応');
+  assert(attnSecHTML.includes('sdot red') && attnSecHTML.includes('sdot yellow') && attnSecHTML.includes('error · action needed'), 'interactive sessions keep red/yellow dots and error · action needed');
+  assert(!attnSecHTML.includes('Flow Worker Errored') && !attnSecHTML.includes('Flow Node Blocked') && !attnSecHTML.includes('Flow Worker Handoff'), 'flow workers NEVER appear in 要対応');
+  assert(recentSecHTML.includes('Flow Worker Errored') && recentSecHTML.includes('Flow Node Blocked') && recentSecHTML.includes('Flow Worker Handoff'), 'demoted flow workers appear under 最近');
+  assert(!recentSecHTML.includes('sdot red') && !recentSecHTML.includes('sdot yellow') && !recentSecHTML.includes('error · action needed'), 'demoted flow workers in 最近 have zero red/yellow dots or action-needed subtext');
+
+  // Search results mode also never marks flow workers with .attn or red/yellow dots.
+  AceLab.state.searchResults = cloneObj([flowErrSess, flowBlockedSess, interactiveErrSess]);
+  AceLab.renderSidebar();
+  const flowErrBtn = desk.querySelector('[data-sid="flow:run-1:n-err"]');
+  const flowBlkBtn = desk.querySelector('[data-sid="sess-flow-n1"]');
+  const userErrBtn = desk.querySelector('[data-sid="sess-user-err"]');
+  assert(flowErrBtn && flowBlkBtn && userErrBtn, 'search results render all 3 rows');
+  assert.strictEqual(flowErrBtn.classList.contains('attn'), false, 'search mode flow errored row must NOT have .attn');
+  assert.strictEqual(flowBlkBtn.classList.contains('attn'), false, 'search mode flow_node_id=n1 row must NOT have .attn');
+  assert.strictEqual(userErrBtn.classList.contains('attn'), true, 'search mode interactive errored row keeps .attn');
+  AceLab.state.searchResults = null;
+  AceLab.renderSidebar();
+
+  // 3. maybeNotifyLiveEvent suppresses 'error' & 'handoff_card' for flow:* and flow_node_id worker sessions,
+  //    while delivering them for interactive sessions.
+  const ws = wsInstances[wsInstances.length - 1];
+  assert(ws, 'WebSocket connected');
+  notifications.length = 0;
+
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 101, session_id: 'flow:run-1:n-err', kind: 'error', summary: 'flow worker error' }) });
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 102, session_id: 'flow:run-1:n-ho', kind: 'handoff_card', summary: 'flow worker handoff' }) });
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 103, session_id: 'flow:unlisted:n9', kind: 'error', summary: 'unlisted flow prefix error' }) });
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 104, session_id: 'sess-flow-n1', kind: 'error', summary: 'flow_node_id worker error' }) });
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 105, session_id: 'sess-flow-n1', kind: 'handoff_card', summary: 'flow_node_id worker handoff' }) });
+  assert.strictEqual(notifications.length, 0, 'maybeNotifyLiveEvent must suppress error & handoff_card notifications for all flow worker sessions (got ' + JSON.stringify(notifications) + ')');
+
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 106, session_id: 'sess-user-err', kind: 'error', summary: 'interactive turn failed' }) });
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 107, session_id: 'sess-user-ho', kind: 'handoff_card', summary: 'interactive handoff ready' }) });
+  assert.strictEqual(notifications.length, 2, 'interactive sessions must still trigger error & handoff_card notifications');
+  assert.strictEqual(notifications[0].title, 'Ace Lab · Error', 'interactive error notification title');
+  assert.strictEqual(notifications[0].body, 'interactive turn failed', 'interactive error notification body');
+  assert.strictEqual(notifications[1].title, 'Ace Lab · Handoff required', 'interactive handoff_card notification title');
+  assert.strictEqual(notifications[1].body, 'interactive handoff ready', 'interactive handoff_card notification body');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "flow_worker_non_attention_harness", harness)
 }

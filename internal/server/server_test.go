@@ -5854,6 +5854,7 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
 		got.ArchivedSessionRetentionHours != want.ArchivedSessionRetentionHours ||
 		got.SwarmRetentionHours != want.SwarmRetentionHours ||
+		got.SwarmMaxRetainedRuns != want.SwarmMaxRetainedRuns ||
 		got.BlobGCGraceHours != want.BlobGCGraceHours ||
 		got.CheckpointRetentionHours != want.CheckpointRetentionHours ||
 		got.CacheRetentionHours != want.CacheRetentionHours {
@@ -5937,6 +5938,7 @@ func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
 		"default_session_auto_archive_hours":         true,
 		"default_archived_session_retention_hours":   true,
 		"default_swarm_retention_hours":              true,
+		"default_swarm_max_retained_runs":            true,
 		"default_blob_gc_grace_hours":                true,
 		"default_checkpoint_retention_hours":         true,
 		"default_cache_retention_hours":              true,
@@ -5946,6 +5948,7 @@ func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
 		"effective_session_auto_archive_hours":       true,
 		"effective_archived_session_retention_hours": true,
 		"effective_swarm_retention_hours":            true,
+		"effective_swarm_max_retained_runs":          true,
 		"effective_blob_gc_grace_hours":              true,
 		"effective_checkpoint_retention_hours":       true,
 		"effective_cache_retention_hours":            true,
@@ -6169,6 +6172,7 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		DefaultSessionAutoArchiveHours:         0,
 		DefaultArchivedSessionRetentionHours:   0,
 		DefaultSwarmRetentionHours:             168,
+		DefaultSwarmMaxRetainedRuns:            config.DefaultSwarmMaxRetainedRuns,
 		DefaultBlobGCGraceHours:                336,
 		DefaultCheckpointRetentionHours:        168,
 		DefaultCacheRetentionHours:             168,
@@ -6178,6 +6182,7 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		EffectiveSessionAutoArchiveHours:       0,
 		EffectiveArchivedSessionRetentionHours: 0,
 		EffectiveSwarmRetentionHours:           168,
+		EffectiveSwarmMaxRetainedRuns:          config.DefaultSwarmMaxRetainedRuns,
 		EffectiveBlobGCGraceHours:              336,
 		EffectiveCheckpointRetentionHours:      168,
 		EffectiveCacheRetentionHours:           168,
@@ -6438,6 +6443,8 @@ func TestSettingsPatchRejectionsZeroSideEffects(t *testing.T) {
 		{name: "invalid_flow_node_auto_dismiss_over_max", body: `{"flow_node_auto_dismiss_hours":721}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
 		{name: "invalid_session_auto_archive_negative", body: `{"session_auto_archive_hours":-1}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
 		{name: "invalid_session_auto_archive_over_max", body: `{"session_auto_archive_hours":8761}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_swarm_max_retained_runs_negative", body: `{"swarm_max_retained_runs":-1}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_swarm_max_retained_runs_over_max", body: `{"swarm_max_retained_runs":501}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
 		{name: "unknown_feature_slot_fast", body: `{"feature_models":{"fast":{"model":"model-a"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_slot"},
 		{name: "disallowed_model", body: `{"feature_models":{"chat":{"engine":"eng-a","model":"blocked-v1","behavior_profile":"default-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "disallowed_model"},
 		{name: "unknown_engine", body: `{"feature_models":{"chat":{"engine":"eng-missing","model":"model-a","behavior_profile":"default-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "unknown_engine"},
@@ -18722,10 +18729,13 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 	if getResp.Storage.CachePruneDirsCount != 1 {
 		t.Fatalf("storage.cache_prune_dirs_count = %d, want 1", getResp.Storage.CachePruneDirsCount)
 	}
-	if getResp.SystemInfo.EffectiveBlobGCGraceHours != config.DefaultBlobGCGraceHours ||
+	if getResp.Settings.SwarmMaxRetainedRuns != 0 ||
+		getResp.SystemInfo.DefaultSwarmMaxRetainedRuns != config.DefaultSwarmMaxRetainedRuns ||
+		getResp.SystemInfo.EffectiveSwarmMaxRetainedRuns != config.DefaultSwarmMaxRetainedRuns ||
+		getResp.SystemInfo.EffectiveBlobGCGraceHours != config.DefaultBlobGCGraceHours ||
 		getResp.SystemInfo.EffectiveCacheRetentionHours != config.DefaultCacheRetentionHours ||
 		getResp.SystemInfo.EffectiveArchivedSessionRetentionHours != 0 {
-		t.Fatalf("unexpected default storage retention system_info: %+v", getResp.SystemInfo)
+		t.Fatalf("unexpected default storage retention system_info: settings=%+v sys=%+v", getResp.Settings, getResp.SystemInfo)
 	}
 
 	// 2. Invalid out-of-range PATCH returns 422 with zero side effects.
@@ -18733,6 +18743,8 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 		{"archived_session_retention_hours": -1},
 		{"archived_session_retention_hours": config.MaxUserArchivedSessionRetentionHours + 1},
 		{"swarm_retention_hours": config.MaxUserSwarmRetentionHours + 1},
+		{"swarm_max_retained_runs": -1},
+		{"swarm_max_retained_runs": config.MaxUserSwarmMaxRetainedRuns + 1},
 		{"blob_gc_grace_hours": -1},
 		{"checkpoint_retention_hours": config.MaxUserCheckpointRetentionHours + 1},
 		{"cache_retention_hours": config.MaxUserCacheRetentionHours + 1},
@@ -18750,6 +18762,7 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
 		"archived_session_retention_hours": 720,
 		"swarm_retention_hours":            48,
+		"swarm_max_retained_runs":          25,
 		"blob_gc_grace_hours":              24,
 		"checkpoint_retention_hours":       48,
 		"cache_retention_hours":            24,
@@ -18763,9 +18776,12 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 	}
 	if patchResp.Settings.ArchivedSessionRetentionHours != 720 ||
 		patchResp.Settings.SwarmRetentionHours != 48 ||
+		patchResp.Settings.SwarmMaxRetainedRuns != 25 ||
 		patchResp.Settings.BlobGCGraceHours != 24 ||
 		patchResp.Settings.CheckpointRetentionHours != 48 ||
 		patchResp.Settings.CacheRetentionHours != 24 ||
+		patchResp.SystemInfo.DefaultSwarmMaxRetainedRuns != config.DefaultSwarmMaxRetainedRuns ||
+		patchResp.SystemInfo.EffectiveSwarmMaxRetainedRuns != 25 ||
 		patchResp.SystemInfo.EffectiveBlobGCGraceHours != 24 ||
 		patchResp.SystemInfo.EffectiveCacheRetentionHours != 24 {
 		t.Fatalf("PATCH storage retention mismatch: settings=%+v sys=%+v", patchResp.Settings, patchResp.SystemInfo)
@@ -18899,7 +18915,7 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 		t.Fatalf("expected liveWT preserved, err=%v", serr)
 	}
 
-	// 5. Factory Reset resets all 5 storage retention overrides back to 0.
+	// 5. Factory Reset resets all 6 storage retention overrides back to 0.
 	st, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
 	if st != http.StatusOK {
 		t.Fatalf("DELETE /api/v1/settings status=%d body=%s", st, string(raw))
@@ -18910,10 +18926,12 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 	}
 	if delResp.Settings.ArchivedSessionRetentionHours != 0 ||
 		delResp.Settings.SwarmRetentionHours != 0 ||
+		delResp.Settings.SwarmMaxRetainedRuns != 0 ||
 		delResp.Settings.BlobGCGraceHours != 0 ||
 		delResp.Settings.CheckpointRetentionHours != 0 ||
-		delResp.Settings.CacheRetentionHours != 0 {
-		t.Fatalf("DELETE /api/v1/settings did not reset storage retention overrides: %+v", delResp.Settings)
+		delResp.Settings.CacheRetentionHours != 0 ||
+		delResp.SystemInfo.EffectiveSwarmMaxRetainedRuns != config.DefaultSwarmMaxRetainedRuns {
+		t.Fatalf("DELETE /api/v1/settings did not reset storage retention overrides: settings=%+v sys=%+v", delResp.Settings, delResp.SystemInfo)
 	}
 }
 
@@ -19898,4 +19916,288 @@ func TestCreateSessionConcurrentDuplicatesAndActiveRequestHashWindow(t *testing.
 	if countSessions() != 5 || countScratchDirs() != 5 {
 		t.Fatalf("final counts: sessions=%d scratch=%d, want 5/5", countSessions(), countScratchDirs())
 	}
+}
+
+func TestSettingsPatchSwarmMaxRetainedRunsImmediatelyPrunes(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{
+		swarmConfig: &config.SwarmConfig{
+			MaxRetainedRuns: 2,
+			RetentionHours:  168,
+		},
+	})
+	swStore := swarm.NewStore(env.store, env.clock)
+	swEng := swarm.NewSwarmEngine(swarm.Options{
+		DB:       env.store,
+		Store:    swStore,
+		SwarmCfg: env.server.cfg.Swarm,
+		Clock:    env.clock,
+	})
+	env.server.swarm = swEng
+
+	seedRun := func(id, status string, createdAt int64) {
+		t.Helper()
+		var finishedPtr *int64
+		if swarm.IsTerminalRunStatus(status) {
+			f := createdAt + 10
+			finishedPtr = &f
+		}
+		if err := swStore.CreateRun(ctx, swarm.RunRow{
+			ID:            id,
+			Kind:          "explore",
+			IsolationMode: swarm.IsolationSharedBoard,
+			Title:         id,
+			Goal:          "goal-" + id,
+			Status:        status,
+			Quorum:        1,
+			MaxCostUSD:    1.0,
+			CreatedAt:     createdAt,
+			FinishedAt:    finishedPtr,
+		}, []swarm.MemberRow{{
+			MemberID: "lens-1",
+			Title:    "Lens 1",
+			RoleKind: swarm.RoleLens,
+			EngineID: "eng-a",
+			ModelID:  "model-a",
+			Status:   swarm.MemberDone,
+		}}); err != nil {
+			t.Fatalf("CreateRun(%s): %v", id, err)
+		}
+	}
+
+	remainingRunIDs := func() []string {
+		t.Helper()
+		rows, err := env.store.Reader().QueryContext(ctx, `SELECT id FROM swarm_runs ORDER BY created_at DESC, id DESC;`)
+		if err != nil {
+			t.Fatalf("query swarm_runs: %v", err)
+		}
+		defer func() {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close swarm_runs rows: %v", cerr)
+			}
+		}()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan swarm_run id: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("swarm_runs rows err: %v", err)
+		}
+		return ids
+	}
+
+	baseTS := env.clock.Now().Unix()
+	seedRun("swm-active-old", swarm.StatusRunning, baseTS-600)
+	seedRun("swm-term-1", swarm.StatusDone, baseTS-500)
+	seedRun("swm-term-2", swarm.StatusFailed, baseTS-400)
+	seedRun("swm-term-3", swarm.StatusCanceled, baseTS-300)
+	seedRun("swm-term-4", swarm.StatusDone, baseTS-200)
+	seedRun("swm-active-new", swarm.StatusAdjudicating, baseTS-100)
+
+	// 1. Out-of-range PATCH must return 422 with zero pruning side effects.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"swarm_max_retained_runs": config.MaxUserSwarmMaxRetainedRuns + 1,
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid PATCH swarm_max_retained_runs status=%d want 422 body=%s", st, string(raw))
+	}
+	wantAll := []string{"swm-active-new", "swm-term-4", "swm-term-3", "swm-term-2", "swm-term-1", "swm-active-old"}
+	if got := remainingRunIDs(); !slices.Equal(got, wantAll) {
+		t.Fatalf("runs after rejected PATCH = %v, want %v", got, wantAll)
+	}
+
+	// 2. PATCH swarm_max_retained_runs=3 immediately prunes oldest excess terminal runs (active runs do not consume terminal slots).
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"swarm_max_retained_runs": 3,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH swarm_max_retained_runs=3 status=%d body=%s", st, string(raw))
+	}
+	var resp settingsResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("decode PATCH response: %v", err)
+	}
+	if resp.Settings.SwarmMaxRetainedRuns != 3 ||
+		resp.SystemInfo.DefaultSwarmMaxRetainedRuns != 2 ||
+		resp.SystemInfo.EffectiveSwarmMaxRetainedRuns != 3 {
+		t.Fatalf("unexpected settings/system_info after PATCH=3: settings=%+v sys=%+v", resp.Settings, resp.SystemInfo)
+	}
+	wantAfter3 := []string{"swm-active-new", "swm-term-4", "swm-term-3", "swm-term-2", "swm-active-old"}
+	if got := remainingRunIDs(); !slices.Equal(got, wantAfter3) {
+		t.Fatalf("runs after PATCH swarm_max_retained_runs=3 = %v, want %v", got, wantAfter3)
+	}
+	var memberCount int
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM swarm_members;`).Scan(&memberCount); err != nil || memberCount != len(wantAfter3) {
+		t.Fatalf("swarm_members count after cascade prune = (%d, %v), want (%d, nil)", memberCount, err, len(wantAfter3))
+	}
+
+	// 3. DELETE /api/v1/settings resets override to 0 and immediately prunes to baseline MaxRetainedRuns=2 terminal runs (plus both active runs).
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status=%d body=%s", st, string(raw))
+	}
+	var delResp settingsResponse
+	if err := json.Unmarshal(raw, &delResp); err != nil {
+		t.Fatalf("decode DELETE response: %v", err)
+	}
+	if delResp.Settings.SwarmMaxRetainedRuns != 0 || delResp.SystemInfo.EffectiveSwarmMaxRetainedRuns != 2 {
+		t.Fatalf("unexpected settings/system_info after DELETE: settings=%+v sys=%+v", delResp.Settings, delResp.SystemInfo)
+	}
+	wantAfterReset := []string{"swm-active-new", "swm-term-4", "swm-term-3", "swm-active-old"}
+	if got := remainingRunIDs(); !slices.Equal(got, wantAfterReset) {
+		t.Fatalf("runs after DELETE reset to baseline=2 = %v, want %v", got, wantAfterReset)
+	}
+}
+
+func TestBootstrapAndProjectsExcludeFlowWorkerSessionsFromNeedsAttention(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+
+	now := env.clock.Now().Unix()
+	pfID := "pf"
+	seedSession := func(id string, projectID *string, source, flowNodeID, state string, updatedAt int64) {
+		t.Helper()
+		var nodePtr *string
+		if flowNodeID != "" {
+			n := flowNodeID
+			nodePtr = &n
+		}
+		if err := env.store.InsertSession(ctx, db.SessionRecord{
+			ID:                id,
+			PrimaryProjectID:  projectID,
+			FlowNodeID:        nodePtr,
+			Title:             id,
+			Source:            source,
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      env.repoPF,
+			RoleID:            string(config.RoleImplementer),
+			EngineID:          "eng-a",
+			ModelID:           "model-a",
+			BehaviorProfileID: "default-prof",
+			AttentionState:    state,
+			UpdatedAt:         updatedAt,
+		}); err != nil {
+			t.Fatalf("InsertSession(%s): %v", id, err)
+		}
+	}
+
+	// General bucket (primary_project_id = NULL):
+	// 3 source='flow' worker sessions + 3 flow_node_id-linked worker sessions + 3 interactive web sessions.
+	seedSession("gen-flow-handoff", nil, "flow", "", "handoff", now-10)
+	seedSession("gen-flow-blocked", nil, "flow", "", "blocked", now-11)
+	seedSession("gen-flow-errored", nil, "flow", "", "errored", now-12)
+	seedSession("gen-node-handoff", nil, "web", "node-gen-h", "handoff", now-13)
+	seedSession("gen-node-blocked", nil, "web", "node-gen-b", "blocked", now-14)
+	seedSession("gen-node-errored", nil, "web", "node-gen-e", "errored", now-15)
+	seedSession("gen-web-handoff", nil, "web", "", "handoff", now-16)
+	seedSession("gen-web-blocked", nil, "web", "   ", "blocked", now-17)
+	seedSession("gen-web-errored", nil, "web", "", "errored", now-18)
+
+	// Project "pf":
+	// 3 source='flow' worker sessions + 3 flow_node_id-linked worker sessions + 3 interactive web sessions.
+	seedSession("pf-flow-handoff", &pfID, "flow", "", "handoff", now-20)
+	seedSession("pf-flow-blocked", &pfID, "flow", "", "blocked", now-21)
+	seedSession("pf-flow-errored", &pfID, "flow", "", "errored", now-22)
+	seedSession("pf-node-handoff", &pfID, "web", "node-pf-h", "handoff", now-23)
+	seedSession("pf-node-blocked", &pfID, "web", "node-pf-b", "blocked", now-24)
+	seedSession("pf-node-errored", &pfID, "web", "node-pf-e", "errored", now-25)
+	seedSession("pf-web-handoff", &pfID, "web", "", "handoff", now-26)
+	seedSession("pf-web-blocked", &pfID, "web", "   ", "blocked", now-27)
+	seedSession("pf-web-errored", &pfID, "web", "", "errored", now-28)
+
+	// 1. Verify GET /api/v1/bootstrap buckets and counts.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(raw))
+	}
+	var boot struct {
+		Projects      []projectView     `json:"projects"`
+		GeneralBucket generalBucketView `json:"general_bucket"`
+		Sessions      struct {
+			NeedsAttention []sessionView `json:"needs_attention"`
+			ActiveNow      []sessionView `json:"active_now"`
+			Recent         []sessionView `json:"recent"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &boot); err != nil {
+		t.Fatalf("decode GET /api/v1/bootstrap: %v", err)
+	}
+
+	collectIDs := func(list []sessionView) []string {
+		ids := make([]string, 0, len(list))
+		for _, s := range list {
+			ids = append(ids, s.ID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+
+	wantNeedsAttn := []string{
+		"gen-web-blocked", "gen-web-errored", "gen-web-handoff",
+		"pf-web-blocked", "pf-web-errored", "pf-web-handoff",
+	}
+	if got := collectIDs(boot.Sessions.NeedsAttention); !slices.Equal(got, wantNeedsAttn) {
+		t.Fatalf("bootstrap sessions.needs_attention = %v, want %v", got, wantNeedsAttn)
+	}
+
+	wantRecent := []string{
+		"gen-flow-blocked", "gen-flow-errored", "gen-flow-handoff",
+		"gen-node-blocked", "gen-node-errored", "gen-node-handoff",
+		"pf-flow-blocked", "pf-flow-errored", "pf-flow-handoff",
+		"pf-node-blocked", "pf-node-errored", "pf-node-handoff",
+	}
+	if got := collectIDs(boot.Sessions.Recent); !slices.Equal(got, wantRecent) {
+		t.Fatalf("bootstrap sessions.recent = %v, want %v", got, wantRecent)
+	}
+	if len(boot.Sessions.ActiveNow) != 0 {
+		t.Fatalf("bootstrap sessions.active_now = %+v, want empty", boot.Sessions.ActiveNow)
+	}
+
+	if boot.GeneralBucket.SessionCount != 9 || boot.GeneralBucket.NeedsAttentionCount != 3 {
+		t.Fatalf("bootstrap general_bucket = (sessions=%d, needs_attention=%d), want (9, 3)",
+			boot.GeneralBucket.SessionCount, boot.GeneralBucket.NeedsAttentionCount)
+	}
+
+	assertProjectCounts := func(label string, projects []projectView) {
+		t.Helper()
+		byID := make(map[string]projectView, len(projects))
+		for _, p := range projects {
+			byID[p.ID] = p
+		}
+		pf, ok := byID["pf"]
+		if !ok {
+			t.Fatalf("%s: missing project pf in %+v", label, projects)
+		}
+		if pf.SessionCount != 9 || pf.NeedsAttentionCount != 3 {
+			t.Fatalf("%s: project pf = (sessions=%d, needs_attention=%d), want (9, 3)",
+				label, pf.SessionCount, pf.NeedsAttentionCount)
+		}
+		df, ok := byID["df"]
+		if !ok {
+			t.Fatalf("%s: missing project df in %+v", label, projects)
+		}
+		if df.SessionCount != 0 || df.NeedsAttentionCount != 0 {
+			t.Fatalf("%s: project df = (sessions=%d, needs_attention=%d), want (0, 0)",
+				label, df.SessionCount, df.NeedsAttentionCount)
+		}
+	}
+	assertProjectCounts("bootstrap", boot.Projects)
+
+	// 2. Verify GET /api/v1/projects matches the exact same needs_attention exclusion.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/projects", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/projects status=%d body=%s", st, string(raw))
+	}
+	var projResp struct {
+		Projects []projectView `json:"projects"`
+	}
+	if err := json.Unmarshal(raw, &projResp); err != nil {
+		t.Fatalf("decode GET /api/v1/projects: %v", err)
+	}
+	assertProjectCounts("GET /api/v1/projects", projResp.Projects)
 }

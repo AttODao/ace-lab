@@ -219,7 +219,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 				"lease_id":   *r.ExecutionLeaseID,
 			})
 		}
-		isAttn := r.AttentionState == "handoff" || r.AttentionState == "blocked" || r.AttentionState == "errored"
+		isFlowWorker := isFlowWorkerSessionRow(r)
+		isAttn := !isFlowWorker && (r.AttentionState == "handoff" || r.AttentionState == "blocked" || r.AttentionState == "errored")
 		if r.AttentionState == "running" || r.AttentionState == "waiting_exec" {
 			runningCount++
 		}
@@ -238,7 +239,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.AttentionState {
 		case "handoff", "blocked", "errored":
-			needsAttn = append(needsAttn, sv)
+			if isFlowWorker {
+				recent = append(recent, sv)
+			} else {
+				needsAttn = append(needsAttn, sv)
+			}
 		case "running", "waiting_exec":
 			activeNow = append(activeNow, sv)
 		case "archived":

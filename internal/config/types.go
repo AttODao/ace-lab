@@ -286,6 +286,7 @@ type SwarmConfig struct {
 	DefaultMaxToolSteps int                          `toml:"default_max_tool_steps" json:"default_max_tool_steps"`
 	DefaultMaxCostUSD   float64                      `toml:"default_max_cost_usd" json:"default_max_cost_usd"`
 	RetentionHours      int                          `toml:"retention_hours" json:"retention_hours"`
+	MaxRetainedRuns     int                          `toml:"max_retained_runs" json:"max_retained_runs"`
 	Presets             map[string]SwarmPresetConfig `toml:"presets" json:"presets,omitempty"`
 }
 
@@ -328,6 +329,7 @@ func DefaultSwarmConfig() SwarmConfig {
 		DefaultMaxToolSteps: 25,
 		DefaultMaxCostUSD:   2.50,
 		RetentionHours:      168,
+		MaxRetainedRuns:     DefaultSwarmMaxRetainedRuns,
 	}
 }
 
@@ -1312,6 +1314,9 @@ const (
 	DefaultSwarmRetentionHours = 168
 	MaxUserSwarmRetentionHours = 2160
 
+	DefaultSwarmMaxRetainedRuns = 10
+	MaxUserSwarmMaxRetainedRuns = 500
+
 	DefaultBlobGCGraceHours = 336
 	MaxUserBlobGCGraceHours = 2160
 
@@ -1347,6 +1352,7 @@ type UserSettings struct {
 	SessionAutoArchiveHours       int                             `json:"session_auto_archive_hours"`
 	ArchivedSessionRetentionHours int                             `json:"archived_session_retention_hours"`
 	SwarmRetentionHours           int                             `json:"swarm_retention_hours"`
+	SwarmMaxRetainedRuns          int                             `json:"swarm_max_retained_runs"`
 	BlobGCGraceHours              int                             `json:"blob_gc_grace_hours"`
 	CheckpointRetentionHours      int                             `json:"checkpoint_retention_hours"`
 	CacheRetentionHours           int                             `json:"cache_retention_hours"`
@@ -1385,6 +1391,7 @@ func DefaultUserSettings() UserSettings {
 		SessionAutoArchiveHours:       0,
 		ArchivedSessionRetentionHours: 0,
 		SwarmRetentionHours:           0,
+		SwarmMaxRetainedRuns:          0,
 		BlobGCGraceHours:              0,
 		CheckpointRetentionHours:      0,
 		CacheRetentionHours:           0,
@@ -1548,6 +1555,12 @@ func IsValidSwarmRetentionHours(n int) bool {
 	return 0 <= n && n <= MaxUserSwarmRetentionHours
 }
 
+// IsValidSwarmMaxRetainedRuns reports whether n is a valid swarm max retained runs override
+// (0 means inherit config.toml [swarm].max_retained_runs).
+func IsValidSwarmMaxRetainedRuns(n int) bool {
+	return 0 <= n && n <= MaxUserSwarmMaxRetainedRuns
+}
+
 // IsValidBlobGCGraceHours reports whether n is a valid CAS blob GC grace window override in hours
 // (0 means use DefaultBlobGCGraceHours).
 func IsValidBlobGCGraceHours(n int) bool {
@@ -1628,6 +1641,22 @@ func EffectiveSwarmRetentionSec(s UserSettings, cfg SwarmConfig) int64 {
 		return int64(s.SwarmRetentionHours) * 3600
 	}
 	return int64(DefaultSwarmRetentionHoursFor(cfg)) * 3600
+}
+
+// DefaultSwarmMaxRetainedRunsFor returns the baseline max retained swarm runs from cfg (or DefaultSwarmMaxRetainedRuns).
+func DefaultSwarmMaxRetainedRunsFor(cfg SwarmConfig) int {
+	if cfg.MaxRetainedRuns > 0 {
+		return cfg.MaxRetainedRuns
+	}
+	return DefaultSwarmMaxRetainedRuns
+}
+
+// EffectiveSwarmMaxRetainedRuns returns the effective maximum number of terminal swarm runs to retain.
+func EffectiveSwarmMaxRetainedRuns(s UserSettings, cfg SwarmConfig) int {
+	if s.SwarmMaxRetainedRuns > 0 {
+		return s.SwarmMaxRetainedRuns
+	}
+	return DefaultSwarmMaxRetainedRunsFor(cfg)
 }
 
 // EffectiveBlobGCGraceSec returns the effective unreferenced CAS blob GC grace period in seconds.
@@ -1759,6 +1788,9 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidSwarmRetentionHours(out.SwarmRetentionHours) {
 		out.SwarmRetentionHours = 0
+	}
+	if !IsValidSwarmMaxRetainedRuns(out.SwarmMaxRetainedRuns) {
+		out.SwarmMaxRetainedRuns = 0
 	}
 	if !IsValidBlobGCGraceHours(out.BlobGCGraceHours) {
 		out.BlobGCGraceHours = 0

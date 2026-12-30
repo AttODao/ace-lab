@@ -106,6 +106,12 @@ type TurnRequest struct {
 	// WrapUpMarginOverride optionally overrides SessionConfig.WrapUpMargin for this turn
 	// (for example Phase 2 adjudication turns with a tighter soft-deadline margin).
 	WrapUpMarginOverride time.Duration
+	// TurnTimeout optionally bounds execution AFTER quota wait, pre-turn command, and
+	// subprocess permit acquisition so queued turns do not burn their execution timeout while waiting.
+	TurnTimeout time.Duration
+	// OnTurnExecutionStart is optionally invoked once per candidate right after subprocess permit
+	// acquisition and execution deadline setup, receiving the effective deadline (zero if unbounded).
+	OnTurnExecutionStart func(deadline time.Time)
 }
 
 // TurnResult captures the outcome of a completed turn.

@@ -1294,7 +1294,10 @@ func (s *Server) listProjectsWithCounts(ctx context.Context) ([]projectView, err
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT primary_project_id,
 		       COUNT(*),
-		       COALESCE(SUM(CASE WHEN attention_state IN ('handoff', 'blocked', 'errored') THEN 1 ELSE 0 END), 0)
+		       COALESCE(SUM(CASE WHEN attention_state IN ('handoff', 'blocked', 'errored')
+		                          AND source != 'flow'
+		                          AND TRIM(COALESCE(flow_node_id, '')) = ''
+		                     THEN 1 ELSE 0 END), 0)
 		FROM sessions
 		WHERE primary_project_id IS NOT NULL
 		  AND primary_project_id != ''
@@ -3144,6 +3147,7 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		SessionAutoArchiveHours:       req.SessionAutoArchiveHours,
 		ArchivedSessionRetentionHours: req.ArchivedSessionRetentionHours,
 		SwarmRetentionHours:           req.SwarmRetentionHours,
+		SwarmMaxRetainedRuns:          req.SwarmMaxRetainedRuns,
 		BlobGCGraceHours:              req.BlobGCGraceHours,
 		CheckpointRetentionHours:      req.CheckpointRetentionHours,
 		CacheRetentionHours:           req.CacheRetentionHours,

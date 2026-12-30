@@ -35,6 +35,7 @@
     session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 },
     archived_session_retention_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_archived_session_retention_hours', defaultFallback: 0 },
     swarm_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_swarm_retention_hours', defaultFallback: 168 },
+    swarm_max_retained_runs: { min: 1, max: 500, allowZero: false, defaultKey: 'default_swarm_max_retained_runs', defaultFallback: 10, unitKey: 'settings.retention.unit_runs', unitFallback: 'runs' },
     blob_gc_grace_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_blob_gc_grace_hours', defaultFallback: 336 },
     checkpoint_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_checkpoint_retention_hours', defaultFallback: 168 },
     cache_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_cache_retention_hours', defaultFallback: 168 }
@@ -663,7 +664,33 @@
     return tr('settings.retention.duration_days_hours', '{h}h ({d}d {rem}h)', '{h}時間 ({d}日{rem}時間)', { h, d, rem });
   }
 
-  function renderRetentionRow(field, title, desc, rawOverride, defaultVal, minVal, maxVal, allowZero) {
+  function retentionUnitLabel(field, unitOverride) {
+    if (typeof unitOverride === 'string' && unitOverride.trim() !== '') {
+      return unitOverride.trim();
+    }
+    const meta = SETTINGS_RETENTION_META[field];
+    if (meta && meta.unitKey) {
+      const jaFallback = meta.unitJaFallback || (meta.unitKey === 'settings.retention.unit_runs' ? '件' : meta.unitFallback);
+      return tr(meta.unitKey, meta.unitFallback || '', jaFallback);
+    }
+    return tr('settings.retention.unit_hours', 'h', '時間');
+  }
+
+  function formatRetentionValue(field, val, unitOverride) {
+    const meta = SETTINGS_RETENTION_META[field];
+    const hasCustomUnit = (typeof unitOverride === 'string' && unitOverride.trim() !== '') || Boolean(meta && meta.unitKey);
+    if (hasCustomUnit) {
+      const n = Math.trunc(Number(val) || 0);
+      if (n <= 0) {
+        return tr('settings.retention.off', 'Off', 'オフ');
+      }
+      const unit = retentionUnitLabel(field, unitOverride);
+      return tr('settings.retention.count_value', '{n} {unit}', '{n}{unit}', { n, unit });
+    }
+    return formatRetentionDuration(val);
+  }
+
+  function renderRetentionRow(field, title, desc, rawOverride, defaultVal, minVal, maxVal, allowZero, unitOverride) {
     const rawNum = Number(rawOverride);
     const rawVal = Number.isFinite(rawNum) && rawNum > 0 ? Math.trunc(rawNum) : 0;
     const defNum = Number(defaultVal);
@@ -673,12 +700,12 @@
     const eff = rawVal > 0 ? rawVal : defVal;
     const overridden = rawVal > 0;
     const defaultHint = tr('settings.retention.default_hint', 'Default: {val}', '既定: {val}', {
-      val: formatRetentionDuration(defVal)
+      val: formatRetentionValue(field, defVal, unitOverride)
     });
     const provenanceText = overridden
-      ? `${tr('settings.retention.overridden', 'Overridden', '上書き中')}: ${formatRetentionDuration(eff)} · ${defaultHint}`
+      ? `${tr('settings.retention.overridden', 'Overridden', '上書き中')}: ${formatRetentionValue(field, eff, unitOverride)} · ${defaultHint}`
       : defaultHint;
-    const unitLabel = tr('settings.retention.unit_hours', 'h', '時間');
+    const unitLabel = retentionUnitLabel(field, unitOverride);
     const resetBtnHTML = overridden
       ? `<button type="button" class="btn ghost sm" data-action="settings-reset-retention" data-field="${esc(field)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
       : '';
@@ -1694,6 +1721,9 @@
     const defSwarmRet = (sys && typeof sys.default_swarm_retention_hours === 'number' && sys.default_swarm_retention_hours > 0)
       ? Math.trunc(sys.default_swarm_retention_hours)
       : 168;
+    const defSwarmMaxRuns = (sys && typeof sys.default_swarm_max_retained_runs === 'number' && sys.default_swarm_max_retained_runs > 0)
+      ? Math.trunc(sys.default_swarm_max_retained_runs)
+      : 10;
     const defBlobGCGrace = (sys && typeof sys.default_blob_gc_grace_hours === 'number' && sys.default_blob_gc_grace_hours > 0)
       ? Math.trunc(sys.default_blob_gc_grace_hours)
       : 336;
@@ -1762,6 +1792,16 @@
         defSwarmRet,
         1,
         2160,
+        false
+      ),
+      renderRetentionRow(
+        'swarm_max_retained_runs',
+        tr('settings.retention.swarm_max_runs.label', 'Max retained finished swarms', '完了済みスウォームの最大保持件数'),
+        tr('settings.retention.swarm_max_runs.desc', 'Keep at most this many finished swarm runs; older terminal runs are pruned automatically (1–500 runs).', '完了したスウォーム実行の最大保持件数。上限を超えた古い終了済み実行は自動で削除されます (1〜500件)。'),
+        Number(s.swarm_max_retained_runs || 0),
+        defSwarmMaxRuns,
+        1,
+        500,
         false
       ),
       renderRetentionRow(
@@ -3084,7 +3124,14 @@
         const inRange = validInt && Number.isInteger(parsed) && ((meta.allowZero && parsed === 0) || (parsed >= meta.min && parsed <= meta.max));
         if (!inRange) {
           target.value = String(curEff);
-          showToast(tr('settings.retention.invalid_range', 'Enter a whole number between {min} and {max} hours.', '{min}〜{max} 時間の整数を入力してください。', { min: meta.min, max: meta.max }), true);
+          const invalidMsg = meta.unitKey
+            ? tr('settings.retention.invalid_range_unit', 'Enter a whole number between {min} and {max} {unit}.', '{min}〜{max} {unit}の範囲で整数を入力してください。', {
+              min: meta.min,
+              max: meta.max,
+              unit: retentionUnitLabel(field)
+            })
+            : tr('settings.retention.invalid_range', 'Enter a whole number between {min} and {max} hours.', '{min}〜{max} 時間の整数を入力してください。', { min: meta.min, max: meta.max });
+          showToast(invalidMsg, true);
           renderSettingsView();
           return;
         }

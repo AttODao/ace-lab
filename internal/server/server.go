@@ -1543,6 +1543,7 @@ type settingsSystemInfoView struct {
 	DefaultSessionAutoArchiveHours         int    `json:"default_session_auto_archive_hours"`
 	DefaultArchivedSessionRetentionHours   int    `json:"default_archived_session_retention_hours"`
 	DefaultSwarmRetentionHours             int    `json:"default_swarm_retention_hours"`
+	DefaultSwarmMaxRetainedRuns            int    `json:"default_swarm_max_retained_runs"`
 	DefaultBlobGCGraceHours                int    `json:"default_blob_gc_grace_hours"`
 	DefaultCheckpointRetentionHours        int    `json:"default_checkpoint_retention_hours"`
 	DefaultCacheRetentionHours             int    `json:"default_cache_retention_hours"`
@@ -1552,6 +1553,7 @@ type settingsSystemInfoView struct {
 	EffectiveSessionAutoArchiveHours       int    `json:"effective_session_auto_archive_hours"`
 	EffectiveArchivedSessionRetentionHours int    `json:"effective_archived_session_retention_hours"`
 	EffectiveSwarmRetentionHours           int    `json:"effective_swarm_retention_hours"`
+	EffectiveSwarmMaxRetainedRuns          int    `json:"effective_swarm_max_retained_runs"`
 	EffectiveBlobGCGraceHours              int    `json:"effective_blob_gc_grace_hours"`
 	EffectiveCheckpointRetentionHours      int    `json:"effective_checkpoint_retention_hours"`
 	EffectiveCacheRetentionHours           int    `json:"effective_cache_retention_hours"`
@@ -1881,6 +1883,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	defWarm, defLight, defHeavy := s.defaultConcurrency()
 	effWarm, effLight, effHeavy := s.effectiveConcurrencyFor(cleanCur)
 	defSwarmRet := config.DefaultSwarmRetentionHoursFor(s.cfg.Swarm)
+	defSwarmMaxRuns := config.DefaultSwarmMaxRetainedRunsFor(s.cfg.Swarm)
 	defCheckpointRet := config.DefaultCheckpointRetentionHoursFor(s.cfg.Ship)
 	var diskFreeBytes uint64
 	if strings.TrimSpace(s.cfg.DataDir) != "" {
@@ -1918,6 +1921,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			DefaultSessionAutoArchiveHours:         config.DefaultSessionAutoArchiveHours,
 			DefaultArchivedSessionRetentionHours:   config.DefaultArchivedSessionRetentionHours,
 			DefaultSwarmRetentionHours:             defSwarmRet,
+			DefaultSwarmMaxRetainedRuns:            defSwarmMaxRuns,
 			DefaultBlobGCGraceHours:                config.DefaultBlobGCGraceHours,
 			DefaultCheckpointRetentionHours:        defCheckpointRet,
 			DefaultCacheRetentionHours:             config.DefaultCacheRetentionHours,
@@ -1927,6 +1931,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			EffectiveSessionAutoArchiveHours:       int(config.EffectiveSessionAutoArchiveSec(cleanCur) / 3600),
 			EffectiveArchivedSessionRetentionHours: int(config.EffectiveArchivedSessionRetentionSec(cleanCur) / 3600),
 			EffectiveSwarmRetentionHours:           int(config.EffectiveSwarmRetentionSec(cleanCur, s.cfg.Swarm) / 3600),
+			EffectiveSwarmMaxRetainedRuns:          config.EffectiveSwarmMaxRetainedRuns(cleanCur, s.cfg.Swarm),
 			EffectiveBlobGCGraceHours:              int(config.EffectiveBlobGCGraceSec(cleanCur) / 3600),
 			EffectiveCheckpointRetentionHours:      int(config.EffectiveCheckpointRetentionSec(cleanCur, s.cfg.Ship) / 3600),
 			EffectiveCacheRetentionHours:           int(config.EffectiveCacheRetentionSec(cleanCur) / 3600),
@@ -2018,6 +2023,7 @@ type patchSettingsRequest struct {
 	SessionAutoArchiveHours       *int                                    `json:"session_auto_archive_hours"`
 	ArchivedSessionRetentionHours *int                                    `json:"archived_session_retention_hours"`
 	SwarmRetentionHours           *int                                    `json:"swarm_retention_hours"`
+	SwarmMaxRetainedRuns          *int                                    `json:"swarm_max_retained_runs"`
 	BlobGCGraceHours              *int                                    `json:"blob_gc_grace_hours"`
 	CheckpointRetentionHours      *int                                    `json:"checkpoint_retention_hours"`
 	CacheRetentionHours           *int                                    `json:"cache_retention_hours"`
@@ -2162,6 +2168,12 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid swarm_retention_hours %d (must be 0..%d)", *req.SwarmRetentionHours, config.MaxUserSwarmRetentionHours)
 		}
 		next.SwarmRetentionHours = *req.SwarmRetentionHours
+	}
+	if req.SwarmMaxRetainedRuns != nil {
+		if !config.IsValidSwarmMaxRetainedRuns(*req.SwarmMaxRetainedRuns) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid swarm_max_retained_runs %d (must be 0..%d)", *req.SwarmMaxRetainedRuns, config.MaxUserSwarmMaxRetainedRuns)
+		}
+		next.SwarmMaxRetainedRuns = *req.SwarmMaxRetainedRuns
 	}
 	if req.BlobGCGraceHours != nil {
 		if !config.IsValidBlobGCGraceHours(*req.BlobGCGraceHours) {
@@ -2443,8 +2455,31 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	s.settingsMu.Unlock()
 
 	s.applyRuntimeConcurrency(normalized)
+	s.pruneExcessSwarmRuns(ctx)
 	s.publishSettingsUpdated(normalized, rev, nowUnix)
 	return s.buildSettingsResponse(normalized, rev), http.StatusOK, "", nil
+}
+
+func (s *Server) pruneExcessSwarmRuns(ctx context.Context) {
+	if s == nil || s.swarm == nil {
+		return
+	}
+	pruner, ok := s.swarm.(interface {
+		PruneExcessRunsWithLimit(context.Context, int) (int64, error)
+	})
+	if !ok {
+		return
+	}
+	cur, _ := s.CurrentSettings()
+	limit := config.EffectiveSwarmMaxRetainedRuns(cur, s.cfg.Swarm)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if _, err := pruner.PruneExcessRunsWithLimit(pruneCtx, limit); err != nil && !errors.Is(err, context.Canceled) {
+		s.reportErr(fmt.Errorf("server: prune excess swarm runs: %w", err))
+	}
 }
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
@@ -2484,6 +2519,7 @@ func (s *Server) resetUserSettings(ctx context.Context) (settingsResponse, error
 	s.settingsMu.Unlock()
 
 	s.applyRuntimeConcurrency(defaults)
+	s.pruneExcessSwarmRuns(ctx)
 	nowUnix := s.clock.Now().Unix()
 	s.publishSettingsUpdated(defaults, rev, nowUnix)
 	return s.buildSettingsResponse(defaults, rev), nil

@@ -364,7 +364,7 @@ func swarmToolSpecs() []ToolSpec {
 						"type": "object",
 						"properties": map[string]any{
 							"entry_kind":          map[string]any{"type": "string", "enum": []string{"finding", "note", "question", "answer", "claim", "adjudication"}, "description": "Optional entry kind (defaults to \"finding\" when omitted)."},
-							"severity":            map[string]any{"type": "string", "enum": []string{"", "P0", "P1", "P2", "info"}},
+							"severity":            map[string]any{"type": "string", "enum": []string{"P0", "P1", "P2", "info"}, "description": "Optional severity level (P0, P1, P2, or info; omit if not applicable)."},
 							"category":            map[string]any{"type": "string"},
 							"file_path":           map[string]any{"type": "string"},
 							"line_start":          map[string]any{"type": "integer", "minimum": 0},
@@ -374,7 +374,7 @@ func swarmToolSpecs() []ToolSpec {
 							"detail":              map[string]any{"type": "string"},
 							"evidence_snippet":    map[string]any{"type": "string"},
 							"suggested_fix":       map[string]any{"type": "string"},
-							"confidence":          map[string]any{"type": "string", "enum": []string{"", "high", "medium", "low"}},
+							"confidence":          map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}, "description": "Optional confidence level (high, medium, or low; defaults to medium when omitted)."},
 							"payload_blob_sha256": map[string]any{"type": "string"},
 						},
 					},

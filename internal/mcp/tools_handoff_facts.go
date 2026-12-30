@@ -549,6 +549,7 @@ type SettingsPatchRequest struct {
 	SessionAutoArchiveHours       *int                                    `json:"session_auto_archive_hours,omitempty"`
 	ArchivedSessionRetentionHours *int                                    `json:"archived_session_retention_hours,omitempty"`
 	SwarmRetentionHours           *int                                    `json:"swarm_retention_hours,omitempty"`
+	SwarmMaxRetainedRuns          *int                                    `json:"swarm_max_retained_runs,omitempty"`
 	BlobGCGraceHours              *int                                    `json:"blob_gc_grace_hours,omitempty"`
 	CheckpointRetentionHours      *int                                    `json:"checkpoint_retention_hours,omitempty"`
 	CacheRetentionHours           *int                                    `json:"cache_retention_hours,omitempty"`
@@ -856,7 +857,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, swarm_max_retained_runs, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -912,6 +913,12 @@ func workspaceAdminToolSpecs() []ToolSpec {
 								"minimum":     0,
 								"maximum":     config.MaxUserSwarmRetentionHours,
 								"description": "Hours to retain terminal swarm runs before purging (0 = inherit config.toml [swarm].retention_hours, default 168h).",
+							},
+							"swarm_max_retained_runs": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     config.MaxUserSwarmMaxRetainedRuns,
+								"description": "Maximum number of newest swarm runs to retain (0 inherits config.toml [swarm].max_retained_runs default 10; 1..500 deletes older finished runs).",
 							},
 							"blob_gc_grace_hours": map[string]any{
 								"type":        "integer",
@@ -969,7 +976,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 										"engine":           map[string]any{"type": "string"},
 										"model":            map[string]any{"type": "string"},
 										"behavior_profile": map[string]any{"type": "string"},
-										"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
+										"effort":           map[string]any{"type": "string", "description": "Effort level (low, medium, high, xhigh, max; empty string clears override)."},
 										"no_fallback":      map[string]any{"type": "boolean", "description": "Explicitly disable all model fallbacks for this slot."},
 										"fallbacks": map[string]any{
 											"type":        "array",
@@ -981,7 +988,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 													"engine":           map[string]any{"type": "string"},
 													"model":            map[string]any{"type": "string"},
 													"behavior_profile": map[string]any{"type": "string"},
-													"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
+													"effort":           map[string]any{"type": "string", "description": "Effort level (low, medium, high, xhigh, max; empty string clears override)."},
 												},
 											},
 										},

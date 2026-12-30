@@ -5064,12 +5064,19 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	def := DefaultUserSettings()
 	if def.ArchivedSessionRetentionHours != 0 ||
 		def.SwarmRetentionHours != 0 ||
+		def.SwarmMaxRetainedRuns != 0 ||
 		def.BlobGCGraceHours != 0 ||
 		def.CheckpointRetentionHours != 0 ||
 		def.CacheRetentionHours != 0 {
-		t.Fatalf("DefaultUserSettings storage retention = (%d, %d, %d, %d, %d), want all 0",
-			def.ArchivedSessionRetentionHours, def.SwarmRetentionHours, def.BlobGCGraceHours,
-			def.CheckpointRetentionHours, def.CacheRetentionHours)
+		t.Fatalf("DefaultUserSettings storage retention = (%d, %d, %d, %d, %d, %d), want all 0",
+			def.ArchivedSessionRetentionHours, def.SwarmRetentionHours, def.SwarmMaxRetainedRuns,
+			def.BlobGCGraceHours, def.CheckpointRetentionHours, def.CacheRetentionHours)
+	}
+	if defSwarm := DefaultSwarmConfig(); defSwarm.MaxRetainedRuns != DefaultSwarmMaxRetainedRuns || DefaultSwarmMaxRetainedRuns != 10 {
+		t.Fatalf("DefaultSwarmConfig().MaxRetainedRuns = %d (const %d), want 10", defSwarm.MaxRetainedRuns, DefaultSwarmMaxRetainedRuns)
+	}
+	if MaxUserSwarmMaxRetainedRuns != 500 {
+		t.Fatalf("MaxUserSwarmMaxRetainedRuns = %d, want 500", MaxUserSwarmMaxRetainedRuns)
 	}
 
 	validators := []struct {
@@ -5079,6 +5086,7 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	}{
 		{"ArchivedSession", IsValidArchivedSessionRetentionHours, MaxUserArchivedSessionRetentionHours},
 		{"Swarm", IsValidSwarmRetentionHours, MaxUserSwarmRetentionHours},
+		{"SwarmMaxRetainedRuns", IsValidSwarmMaxRetainedRuns, MaxUserSwarmMaxRetainedRuns},
 		{"BlobGC", IsValidBlobGCGraceHours, MaxUserBlobGCGraceHours},
 		{"Checkpoint", IsValidCheckpointRetentionHours, MaxUserCheckpointRetentionHours},
 		{"Cache", IsValidCacheRetentionHours, MaxUserCacheRetentionHours},
@@ -5093,20 +5101,32 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	in := DefaultUserSettings()
 	in.ArchivedSessionRetentionHours = -5
 	in.SwarmRetentionHours = 48
+	in.SwarmMaxRetainedRuns = 25
 	in.BlobGCGraceHours = MaxUserBlobGCGraceHours + 1
 	in.CheckpointRetentionHours = 72
 	in.CacheRetentionHours = -1
 	norm := NormalizeUserSettings(in)
 	if norm.ArchivedSessionRetentionHours != 0 || norm.SwarmRetentionHours != 48 ||
+		norm.SwarmMaxRetainedRuns != 25 ||
 		norm.BlobGCGraceHours != 0 || norm.CheckpointRetentionHours != 72 || norm.CacheRetentionHours != 0 {
 		t.Fatalf("NormalizeUserSettings storage retention = %+v", norm)
 	}
+	for _, invalidRuns := range []int{-1, MaxUserSwarmMaxRetainedRuns + 1} {
+		bad := DefaultUserSettings()
+		bad.SwarmMaxRetainedRuns = invalidRuns
+		if got := NormalizeUserSettings(bad).SwarmMaxRetainedRuns; got != 0 {
+			t.Fatalf("NormalizeUserSettings(SwarmMaxRetainedRuns=%d) = %d, want 0", invalidRuns, got)
+		}
+	}
 
-	// Effective TTL calculations with config baselines vs explicit overrides.
-	swarmCfg := SwarmConfig{RetentionHours: 96}
+	// Effective TTL and retained-run count calculations with config baselines vs explicit overrides.
+	swarmCfg := SwarmConfig{RetentionHours: 96, MaxRetainedRuns: 20}
 	shipCfg := ShipConfig{CheckpointRetentionDays: 10}
 	if DefaultSwarmRetentionHoursFor(SwarmConfig{}) != DefaultSwarmRetentionHours || DefaultSwarmRetentionHoursFor(swarmCfg) != 96 {
 		t.Fatalf("DefaultSwarmRetentionHoursFor mismatch")
+	}
+	if DefaultSwarmMaxRetainedRunsFor(SwarmConfig{}) != DefaultSwarmMaxRetainedRuns || DefaultSwarmMaxRetainedRunsFor(swarmCfg) != 20 {
+		t.Fatalf("DefaultSwarmMaxRetainedRunsFor mismatch")
 	}
 	if DefaultCheckpointRetentionHoursFor(ShipConfig{}) != DefaultCheckpointRetentionHours || DefaultCheckpointRetentionHoursFor(shipCfg) != 240 {
 		t.Fatalf("DefaultCheckpointRetentionHoursFor mismatch")
@@ -5115,23 +5135,92 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	base := DefaultUserSettings()
 	if EffectiveArchivedSessionRetentionSec(base) != 0 ||
 		EffectiveSwarmRetentionSec(base, swarmCfg) != 96*3600 ||
+		EffectiveSwarmMaxRetainedRuns(base, SwarmConfig{}) != DefaultSwarmMaxRetainedRuns ||
+		EffectiveSwarmMaxRetainedRuns(base, swarmCfg) != 20 ||
 		EffectiveBlobGCGraceSec(base) != int64(DefaultBlobGCGraceHours)*3600 ||
 		EffectiveCheckpointRetentionSec(base, shipCfg) != 240*3600 ||
 		EffectiveCacheRetentionSec(base) != int64(DefaultCacheRetentionHours)*3600 {
-		t.Fatalf("baseline Effective*Sec mismatch")
+		t.Fatalf("baseline Effective*Sec / EffectiveSwarmMaxRetainedRuns mismatch")
 	}
 	ovr := DefaultUserSettings()
 	ovr.ArchivedSessionRetentionHours = 720
 	ovr.SwarmRetentionHours = 24
+	ovr.SwarmMaxRetainedRuns = 25
 	ovr.BlobGCGraceHours = 48
 	ovr.CheckpointRetentionHours = 36
 	ovr.CacheRetentionHours = 12
 	if EffectiveArchivedSessionRetentionSec(ovr) != 720*3600 ||
 		EffectiveSwarmRetentionSec(ovr, swarmCfg) != 24*3600 ||
+		EffectiveSwarmMaxRetainedRuns(ovr, swarmCfg) != 25 ||
 		EffectiveBlobGCGraceSec(ovr) != 48*3600 ||
 		EffectiveCheckpointRetentionSec(ovr, shipCfg) != 36*3600 ||
 		EffectiveCacheRetentionSec(ovr) != 12*3600 {
-		t.Fatalf("override Effective*Sec mismatch")
+		t.Fatalf("override Effective*Sec / EffectiveSwarmMaxRetainedRuns mismatch")
+	}
+}
+
+func TestSwarmMaxRetainedRunsLoadAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	runDir := filepath.Join(dir, "run")
+	knowDir := filepath.Join(dir, "knowledge")
+	baseHeader := fmt.Sprintf("data_dir = %q\nruntime_dir = %q\nknowledge_dir = %q\n", dataDir, runDir, knowDir)
+
+	// Omitted [swarm].max_retained_runs uses DefaultSwarmMaxRetainedRuns (10).
+	omittedPath := writeTempFile(t, dir, "omitted.toml", baseHeader)
+	cfgOmitted, err := LoadDaemonConfig(omittedPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(omitted): %v", err)
+	}
+	if cfgOmitted.Swarm.MaxRetainedRuns != DefaultSwarmMaxRetainedRuns {
+		t.Fatalf("omitted max_retained_runs = %d, want %d", cfgOmitted.Swarm.MaxRetainedRuns, DefaultSwarmMaxRetainedRuns)
+	}
+
+	// Explicit valid boundary and mid-range values load and validate cleanly.
+	for _, tc := range []struct {
+		name string
+		val  int
+	}{
+		{"zero", 0},
+		{"one", 1},
+		{"mid", 25},
+		{"max", MaxUserSwarmMaxRetainedRuns},
+	} {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p := writeTempFile(t, dir, "valid-"+tc.name+".toml", fmt.Sprintf("%s\n[swarm]\nmax_retained_runs = %d\n", baseHeader, tc.val))
+			cfg, lerr := LoadDaemonConfig(p)
+			if lerr != nil {
+				t.Fatalf("LoadDaemonConfig(%d): %v", tc.val, lerr)
+			}
+			if cfg.Swarm.MaxRetainedRuns != tc.val {
+				t.Fatalf("LoadDaemonConfig(%d).Swarm.MaxRetainedRuns = %d, want %d", tc.val, cfg.Swarm.MaxRetainedRuns, tc.val)
+			}
+			if verr := ValidateDaemonConfig(&cfg); verr != nil {
+				t.Fatalf("ValidateDaemonConfig(%d): %v", tc.val, verr)
+			}
+		})
+	}
+
+	// Out-of-range values are rejected by both LoadDaemonConfig and ValidateDaemonConfig.
+	for _, tc := range []struct {
+		name string
+		val  int
+	}{
+		{"negative", -1},
+		{"above_max", MaxUserSwarmMaxRetainedRuns + 1},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p := writeTempFile(t, dir, "invalid-"+tc.name+".toml", fmt.Sprintf("%s\n[swarm]\nmax_retained_runs = %d\n", baseHeader, tc.val))
+			if _, lerr := LoadDaemonConfig(p); !errors.Is(lerr, ErrInvalidConfig) || !strings.Contains(lerr.Error(), "swarm.max_retained_runs") {
+				t.Fatalf("LoadDaemonConfig(%d) err = %v, want ErrInvalidConfig mentioning swarm.max_retained_runs", tc.val, lerr)
+			}
+			dc, _, _ := minimalValidBundle(t)
+			dc.Swarm = DefaultSwarmConfig()
+			dc.Swarm.MaxRetainedRuns = tc.val
+			if verr := ValidateDaemonConfig(&dc); !errors.Is(verr, ErrInvalidConfig) || !strings.Contains(verr.Error(), "swarm.max_retained_runs") {
+				t.Fatalf("ValidateDaemonConfig(%d) err = %v, want ErrInvalidConfig mentioning swarm.max_retained_runs", tc.val, verr)
+			}
+		})
 	}
 }
 

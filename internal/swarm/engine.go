@@ -185,6 +185,7 @@ type activeRun struct {
 	isolationMode       string
 	title               string
 	goal                string
+	lang                string
 	worktreePath        string
 	diffRef             string
 	anchorAdjudicates   bool
@@ -259,6 +260,9 @@ func NewSwarmEngine(opts Options) *SwarmEngine {
 	}
 	if scfg.RetentionHours <= 0 {
 		scfg.RetentionHours = defCfg.RetentionHours
+	}
+	if scfg.MaxRetainedRuns <= 0 {
+		scfg.MaxRetainedRuns = defCfg.MaxRetainedRuns
 	}
 	if opts.SwarmCfg.Presets != nil {
 		scfg.Presets = make(map[string]config.SwarmPresetConfig, len(opts.SwarmCfg.Presets))
@@ -512,8 +516,18 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		}
 	}
 
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = procutil.TruncateUTF8Bytes(goal, 120)
+	}
+	var userSettings config.UserSettings
+	if e.settingsProvider != nil {
+		userSettings = e.settingsProvider()
+	}
+	lang := resolveSwarmLanguage(userSettings, title, goal)
+
 	lensPlans, anchorPlan, err := e.resolveMemberPlans(
-		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps,
+		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps, lang,
 	)
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
@@ -563,10 +577,6 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 
 	runID := ulid.Make().String()
 	nowUnix := e.clock.Now().Unix()
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = procutil.TruncateUTF8Bytes(goal, 120)
-	}
 	originSID := strings.TrimSpace(req.OriginSessionID)
 	var originPtr *string
 	if originSID != "" {
@@ -613,6 +623,11 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	if err := e.store.CreateRun(ctx, runRow, memberRows); err != nil {
 		return mcp.SwarmRunInfo{}, err
 	}
+	pruneCtx, pruneCancel := e.newTeardownDBCtx()
+	if _, perr := e.PruneExcessRuns(pruneCtx); perr != nil {
+		log.Printf("swarm: prune excess runs on start %s: %v", runID, perr)
+	}
+	pruneCancel()
 
 	runCtx, runCancel := context.WithCancel(context.Background())
 	ar := &activeRun{
@@ -624,6 +639,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		isolationMode:         isolationMode,
 		title:                 title,
 		goal:                  goal,
+		lang:                  lang,
 		worktreePath:          worktreePath,
 		diffRef:               diffRef,
 		anchorAdjudicates:     anchorAdjudicates,
@@ -781,6 +797,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 	reqAnchor *mcp.SwarmLensSpec,
 	effectiveMaxCap int,
 	defaultMaxSteps int,
+	lang string,
 ) ([]resolvedMemberPlan, *resolvedMemberPlan, error) {
 	anchorCount := 0
 	if includeAnchor {
@@ -882,6 +899,19 @@ func (e *SwarmEngine) resolveMemberPlans(
 		if i < len(reqLenses) {
 			explicit.engine = strings.TrimSpace(reqLenses[i].Engine) != ""
 			explicit.model = strings.TrimSpace(reqLenses[i].Model) != ""
+			if hasPreset && len(presetCfg.Lenses) > 0 &&
+				!explicit.engine && !explicit.model && strings.TrimSpace(reqLenses[i].Role) == "" {
+				tmpl := templateToLensSpec(presetCfg.Lenses[i%len(presetCfg.Lenses)])
+				spec.Role = tmpl.Role
+				spec.Engine = tmpl.Engine
+				spec.Model = tmpl.Model
+				if strings.TrimSpace(spec.BehaviorProfile) == "" {
+					spec.BehaviorProfile = tmpl.BehaviorProfile
+				}
+				if strings.TrimSpace(spec.Effort) == "" {
+					spec.Effort = tmpl.Effort
+				}
+			}
 		}
 		plan, err := e.resolveSingleMember(spec, RoleLens, kind, isReview, defaultMaxSteps, explicit)
 		if err != nil {
@@ -897,10 +927,12 @@ func (e *SwarmEngine) resolveMemberPlans(
 			aSpec = templateToLensSpec(*presetCfg.Anchor)
 		}
 		var anchorExplicit specExplicit
+		reqAnchorTitleExplicit := false
 		if reqAnchor != nil {
 			aSpec = overlayLensSpec(aSpec, *reqAnchor)
 			anchorExplicit.engine = strings.TrimSpace(reqAnchor.Engine) != ""
 			anchorExplicit.model = strings.TrimSpace(reqAnchor.Model) != ""
+			reqAnchorTitleExplicit = strings.TrimSpace(reqAnchor.Title) != ""
 		}
 		id := strings.TrimSpace(aSpec.ID)
 		if id == "" {
@@ -915,6 +947,9 @@ func (e *SwarmEngine) resolveMemberPlans(
 		aSpec.ID = id
 		if strings.TrimSpace(aSpec.Title) == "" {
 			aSpec.Title = "Anchor"
+		}
+		if lang == "ja" && !reqAnchorTitleExplicit && strings.TrimSpace(aSpec.Title) == "Anchor" {
+			aSpec.Title = "アンカー"
 		}
 		plan, err := e.resolveSingleMember(aSpec, RoleAnchor, kind, isReview, defaultMaxSteps, anchorExplicit)
 		if err != nil {
@@ -1045,12 +1080,25 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 		case config.FeatureSlotSwarmLens, config.FeatureSlotSwarmAnchor:
 			applied := false
 			if !explicit.any() {
-				if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, slot); ok && overridden {
-					engineID = eff.Engine
-					modelID = eff.Model
-					profileID = eff.BehaviorProfile
-					effort = resolveSlotEffort(bundle, slot, effort, eff, settings)
-					applied = true
+				if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, slot); ok {
+					useLensBaseline := !overridden &&
+						slot == config.FeatureSlotSwarmLens &&
+						strings.TrimSpace(spec.Engine) == "" &&
+						strings.TrimSpace(spec.Model) == "" &&
+						strings.TrimSpace(spec.Role) == "" &&
+						strings.TrimSpace(eff.Engine) != "" &&
+						strings.TrimSpace(eff.Model) != ""
+					if overridden || useLensBaseline {
+						engineID = eff.Engine
+						modelID = eff.Model
+						profileID = eff.BehaviorProfile
+						baseEffort := effort
+						if useLensBaseline {
+							baseEffort = strings.TrimSpace(spec.Effort)
+						}
+						effort = resolveSlotEffort(bundle, slot, baseEffort, eff, settings)
+						applied = true
+					}
 				}
 				noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, slot, engineID, modelID, effort)
 			}
@@ -1755,6 +1803,12 @@ waitPhase1Done:
 		log.Printf("swarm: update run final for %s: %v", ar.id, err)
 	}
 
+	pruneCtx, pruneCancel := e.newTeardownDBCtx()
+	if _, perr := e.pruneExcessRunsExcluding(pruneCtx, ar.id); perr != nil {
+		log.Printf("swarm: prune excess runs after %s: %v", ar.id, perr)
+	}
+	pruneCancel()
+
 	e.mu.Lock()
 	ar.mu.Lock()
 	ar.phase = phaseTerminal
@@ -1824,6 +1878,9 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 	am.turnStreamedOutputTokens = 0
 	am.turnStreamedCostUSD = 0
 	preToolCalls := am.toolCalls
+	preInputTokens := am.inputTokens
+	preCachedTokens := am.cachedInputTokens
+	preOutputTokens := am.outputTokens
 	rowStart := am.toRowLocked(ar.id)
 	am.mu.Unlock()
 	// A dedicated fresh teardown context for the pre-turn progress write: reusing a context
@@ -1848,22 +1905,31 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 		if !e.mcp.SetSessionToolStepLimit(anchorSID, anchorPhase2MaxToolSteps) {
 			log.Printf("swarm: set anchor mcp tool step limit failed: session %s not registered", anchorSID)
 		}
-		if p2WrapUpMargin > 0 && !e.mcp.SetSessionTurnDeadline(anchorSID, e.clock.Now().Add(p2Timeout), p2WarnMargin, p2WrapUpMargin) {
-			log.Printf("swarm: set anchor mcp turn deadline failed: session %s not registered", anchorSID)
-		}
 	}
 
-	p2Ctx, p2Cancel, _ := contextWithClockTimeout(ar.runCtx, e.clock, p2Timeout)
+	p2Ctx, p2Cancel := context.WithCancel(ar.runCtx)
 	defer p2Cancel()
 
 	am.mu.Lock()
 	am.cancel = p2Cancel
 	am.mu.Unlock()
 
-	adjPrompt := BuildAdjudicationPrompt(findings)
-	// Soft-deadline wrap-up: one mid-turn steer shortly before the Phase 2 deadline so the
-	// anchor posts its remaining adjudications and concludes instead of being cut off.
-	stopWrapUpSteer := e.startSoftDeadlineSteer(am.plan.engineSpec, p2Ctx, anchorSID, 2, p2Timeout, p2WrapUpMargin)
+	adjPrompt := BuildAdjudicationPromptWithLanguage(findings, ar.lang)
+	// Soft-deadline wrap-up: install the MCP deadline and one mid-turn wrap-up steer
+	// only after RunTurn acquires its subprocess permit and starts execution.
+	var (
+		p2SteerMu       sync.Mutex
+		stopWrapUpSteer func()
+	)
+	stopP2Steer := func() {
+		p2SteerMu.Lock()
+		fn := stopWrapUpSteer
+		stopWrapUpSteer = nil
+		p2SteerMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
 
 	res, err := e.acp.RunTurn(p2Ctx, acp.TurnRequest{
 		SessionID:            anchorSID,
@@ -1871,8 +1937,21 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 		UserPrompt:           adjPrompt,
 		MaxToolStepsOverride: anchorPhase2MaxToolSteps,
 		WrapUpMarginOverride: p2WrapUpMargin,
+		TurnTimeout:          p2Timeout,
+		OnTurnExecutionStart: func(deadline time.Time) {
+			if p2WrapUpMargin > 0 && !deadline.IsZero() && e.mcp != nil {
+				if !e.mcp.SetSessionTurnDeadline(anchorSID, deadline, p2WarnMargin, p2WrapUpMargin) {
+					log.Printf("swarm: set anchor mcp turn deadline failed: session %s not registered", anchorSID)
+				}
+			}
+			stopP2Steer()
+			nextStop := e.startSoftDeadlineSteer(am.plan.engineSpec, p2Ctx, anchorSID, 2, p2Timeout, p2WrapUpMargin)
+			p2SteerMu.Lock()
+			stopWrapUpSteer = nextStop
+			p2SteerMu.Unlock()
+		},
 	})
-	stopWrapUpSteer()
+	stopP2Steer()
 
 	nowUnix := e.clock.Now().Unix()
 	am.mu.Lock()
@@ -1898,8 +1977,16 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 			am.estCostUSD += remCost
 		}
 	}
+	inlineEngineErr := ""
+	if err == nil && res.ToolCalls == 0 && am.toolCalls == preToolCalls &&
+		am.inputTokens == preInputTokens && am.cachedInputTokens == preCachedTokens && am.outputTokens == preOutputTokens {
+		if trimmed := strings.TrimSpace(res.AssistantText); isInlineEngineErrorText(trimmed) {
+			inlineEngineErr = trimmed
+		}
+	}
 	am.status = MemberDone
-	if err == nil {
+	adjudicated := err == nil && inlineEngineErr == ""
+	if adjudicated {
 		am.phase = "done"
 		if txt := strings.TrimSpace(res.AssistantText); txt != "" {
 			am.summaryText = procutil.TruncateUTF8Bytes(txt, maxMemberSummaryBytes)
@@ -1908,11 +1995,16 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 		// Keep the anchor's Phase 1 findings intact (status stays done, phase1_only) but
 		// record why Phase 2 did not complete instead of silently masking the failure.
 		am.phase = "phase1_only"
-		scrubbed := procutil.ScrubSecrets(err.Error())
-		if p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
-			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication timed out: "+scrubbed, maxMemberErrBytes)
-		} else {
+		if inlineEngineErr != "" {
+			scrubbed := procutil.ScrubSecrets(inlineEngineErr)
 			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
+		} else {
+			scrubbed := procutil.ScrubSecrets(err.Error())
+			if p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+				am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication timed out: "+scrubbed, maxMemberErrBytes)
+			} else {
+				am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
+			}
 		}
 	}
 	am.finishedAt = &nowUnix
@@ -1932,7 +2024,7 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 	}
 	postCancel()
 	e.publishMemberDelta(ar, am, true)
-	return err == nil
+	return adjudicated
 }
 
 // startSoftDeadlineSteer launches a single cancellable goroutine that sends exactly one
@@ -2019,15 +2111,53 @@ func (e *SwarmEngine) releaseAnchorSession(ar *activeRun) {
 	}
 }
 
+// resolveSwarmLanguage selects the human-facing output language ("ja", "en", or "")
+// from configured AgentLanguage, UILanguage, or Hiragana/Katakana presence in title/goal.
+func resolveSwarmLanguage(settings config.UserSettings, title, goal string) string {
+	switch lang := strings.ToLower(strings.TrimSpace(settings.AgentLanguage)); lang {
+	case "ja", "en":
+		return lang
+	}
+	switch lang := strings.ToLower(strings.TrimSpace(settings.UILanguage)); lang {
+	case "ja", "en":
+		return lang
+	}
+	if containsJapaneseKana(title) || containsJapaneseKana(goal) {
+		return "ja"
+	}
+	return ""
+}
+
+func containsJapaneseKana(s string) bool {
+	for _, r := range s {
+		if r >= 0x3040 && r <= 0x30FF {
+			return true
+		}
+	}
+	return false
+}
+
 // BuildAdjudicationPrompt renders the concise Phase 2 adjudication prompt for a warm Anchor
 // containing neutralized candidate findings from Phase 1.
 func BuildAdjudicationPrompt(findings []mcp.SwarmBoardEntry) string {
+	return BuildAdjudicationPromptWithLanguage(findings, "")
+}
+
+// BuildAdjudicationPromptWithLanguage renders the Phase 2 adjudication prompt for a warm Anchor
+// with an optional human-facing output language ("ja", "en", or "" for unspecified).
+func BuildAdjudicationPromptWithLanguage(findings []mcp.SwarmBoardEntry, lang string) string {
 	var b strings.Builder
 	b.WriteString(swarmDataBoundaryPrompt)
 	b.WriteString("\n\n<adjudication-task>\n")
 	b.WriteString("You are the Anchor performing Phase 2 adjudication over Phase 1 candidate findings.\n")
 	b.WriteString("For each candidate finding below, verify whether it is a genuine defect or a false positive.\n")
 	b.WriteString("Post one ace_swarm_post call per adjudicated finding with entry_kind=\"adjudication\", citing its seq:<N> in title/detail, and clearly stating Confirmed or Refuted (false positive) with brief evidence.\n")
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "ja":
+		b.WriteString("Language: keep seq:<N> and the verdict marker (Confirmed or Refuted) verbatim for mechanical synthesis, while writing the explanation and evidence commentary in natural Japanese.\n")
+	case "en":
+		b.WriteString("Language: keep seq:<N> and the verdict marker (Confirmed or Refuted) verbatim, and write the explanation and evidence commentary in clear, concise English.\n")
+	}
 	b.WriteString("</adjudication-task>\n\n<candidate-findings>\n")
 	for _, f := range findings {
 		fmt.Fprintf(&b, "- seq:%d member=%s severity=%s category=%s verification=%s file=%s:%d-%d symbol=%s\n",
@@ -2250,39 +2380,28 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	if am.plan.roleKind == RoleAnchor {
 		memberTimeout = ar.anchorTimeout
 	}
-	memberCtx, memberCancel, timedOut := contextWithClockTimeout(ar.runCtx, e.clock, memberTimeout)
+	memberCtx, memberCancel := context.WithCancel(ar.runCtx)
 	defer memberCancel()
 
-	// Soft-deadline wiring: the MCP layer warns shortly before the deadline and fails closed
-	// inside the wrap-up margin, while the steer goroutine nudges the worker to conclude.
+	// Soft-deadline wiring: warn/wrap-up margins are installed inside OnTurnExecutionStart
+	// once RunTurn acquires its subprocess permit so queued turns never burn their timeout.
 	warnMargin, wrapUpMargin := swarmDeadlineMargins(memberTimeout)
-	memberDeadline := e.clock.Now().Add(memberTimeout)
 
 	memberSID := am.sessionID
-	nowUnix := e.clock.Now().Unix()
 
 	am.mu.Lock()
-	am.status = MemberRunning
+	am.status = MemberQueued
 	am.phase = "phase1"
 	am.turnStreamedInputTokens = 0
 	am.turnStreamedCachedTokens = 0
 	am.turnStreamedOutputTokens = 0
 	am.turnStreamedCostUSD = 0
-	am.startedAt = &nowUnix
 	am.cancel = memberCancel
 	alreadyCanceled := am.canceled
-	startRow := am.toRowLocked(ar.id)
 	am.mu.Unlock()
 	if alreadyCanceled {
 		memberCancel()
 	}
-
-	dbStartCtx, dbStartCancel := context.WithTimeout(context.Background(), teardownDBTimeout)
-	if uerr := e.store.UpdateMemberProgress(dbStartCtx, ar.id, am.plan.memberID, startRow); uerr != nil {
-		log.Printf("swarm: update member start %s/%s: %v", ar.id, am.plan.memberID, uerr)
-	}
-	dbStartCancel()
-	e.publishMemberDelta(ar, am, true)
 
 	e.mu.Lock()
 	e.memberSessions[memberSID] = &activeMemberRef{
@@ -2370,10 +2489,6 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 				setupErr = fmt.Errorf("swarm: register mcp session %s: %w", memberSID, rerr)
 			} else if !e.mcp.AdvanceTurn(memberSID, 1) {
 				setupErr = fmt.Errorf("swarm: advance mcp turn for %s failed", memberSID)
-			} else if wrapUpMargin > 0 && !e.mcp.SetSessionTurnDeadline(memberSID, memberDeadline, warnMargin, wrapUpMargin) {
-				// AdvanceTurn(1) resets the per-turn soft deadline fields, so the Phase 1
-				// time budget must be installed AFTER it succeeds or it is silently wiped.
-				setupErr = fmt.Errorf("swarm: set mcp turn deadline for %s failed", memberSID)
 			}
 		}
 	}
@@ -2446,26 +2561,60 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	if setupErr != nil {
 		turnErr = setupErr
 	} else {
-		prompt := BuildMemberAssignmentPromptWithTimeout(am.plan.spec, am.plan.roleKind, ar.isolationMode, am.plan.maxSteps, memberTimeout)
-		// Soft-deadline wrap-up: one mid-turn steer shortly before the member deadline so the
-		// worker posts its confirmed findings and concludes instead of being cut off.
-		stopWrapUpSteer := e.startSoftDeadlineSteer(am.plan.engineSpec, memberCtx, memberSID, 1, memberTimeout, wrapUpMargin)
-		res, turnErr = e.acp.RunTurn(memberCtx, acp.TurnRequest{
-			SessionID:  memberSID,
-			TurnSeq:    1,
-			UserPrompt: prompt,
-		})
-		stopWrapUpSteer()
-	}
-
-	if turnErr == nil && anchorWarmPhase2 {
-		if unpin, ok := e.acp.PinSessionDriver(memberSID); ok && unpin != nil {
-			anchorUnpin = unpin
+		prompt := BuildMemberAssignmentPromptWithOptions(am.plan.spec, am.plan.roleKind, ar.isolationMode, am.plan.maxSteps, memberTimeout, ar.lang)
+		var (
+			startOnce       sync.Once
+			steerMu         sync.Mutex
+			stopWrapUpSteer func()
+		)
+		stopSteer := func() {
+			steerMu.Lock()
+			fn := stopWrapUpSteer
+			stopWrapUpSteer = nil
+			steerMu.Unlock()
+			if fn != nil {
+				fn()
+			}
 		}
+		res, turnErr = e.acp.RunTurn(memberCtx, acp.TurnRequest{
+			SessionID:   memberSID,
+			TurnSeq:     1,
+			UserPrompt:  prompt,
+			TurnTimeout: memberTimeout,
+			OnTurnExecutionStart: func(deadline time.Time) {
+				startOnce.Do(func() {
+					nowUnix := e.clock.Now().Unix()
+					am.mu.Lock()
+					am.status = MemberRunning
+					am.startedAt = &nowUnix
+					startRow := am.toRowLocked(ar.id)
+					am.mu.Unlock()
+
+					dbStartCtx, dbStartCancel := context.WithTimeout(context.Background(), teardownDBTimeout)
+					if uerr := e.store.UpdateMemberProgress(dbStartCtx, ar.id, am.plan.memberID, startRow); uerr != nil {
+						log.Printf("swarm: update member start %s/%s: %v", ar.id, am.plan.memberID, uerr)
+					}
+					dbStartCancel()
+					e.publishMemberDelta(ar, am, true)
+				})
+				if wrapUpMargin > 0 && !deadline.IsZero() && e.mcp != nil {
+					if !e.mcp.SetSessionTurnDeadline(memberSID, deadline, warnMargin, wrapUpMargin) {
+						log.Printf("swarm: set mcp turn deadline for %s failed", memberSID)
+					}
+				}
+				stopSteer()
+				nextStop := e.startSoftDeadlineSteer(am.plan.engineSpec, memberCtx, memberSID, 1, memberTimeout, wrapUpMargin)
+				steerMu.Lock()
+				stopWrapUpSteer = nextStop
+				steerMu.Unlock()
+			},
+		})
+		stopSteer()
 	}
 
 	finUnix := e.clock.Now().Unix()
 	var remCost float64
+	inlineEngineErr := ""
 	am.mu.Lock()
 	am.cancel = nil
 	if res.ToolCalls > am.toolCalls {
@@ -2488,7 +2637,12 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 			am.estCostUSD += remCost
 		}
 	}
-	if turnErr == nil {
+	if turnErr == nil && am.toolCalls == 0 && am.inputTokens == 0 && am.outputTokens == 0 {
+		if trimmed := strings.TrimSpace(res.AssistantText); isInlineEngineErrorText(trimmed) {
+			inlineEngineErr = trimmed
+		}
+	}
+	if turnErr == nil && inlineEngineErr == "" {
 		am.status = MemberDone
 		if anchorWarmPhase2 {
 			am.phase = "phase1_done"
@@ -2497,9 +2651,13 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		}
 		am.summaryText = procutil.TruncateUTF8Bytes(strings.TrimSpace(res.AssistantText), maxMemberSummaryBytes)
 		am.finishedAt = &finUnix
+	} else if inlineEngineErr != "" {
+		am.status = MemberFailed
+		am.errorSummary = procutil.TruncateUTF8Bytes(procutil.ScrubSecrets(inlineEngineErr), maxMemberErrBytes)
+		am.finishedAt = &finUnix
 	} else {
 		switch {
-		case timedOut.Load() || errors.Is(turnErr, context.DeadlineExceeded):
+		case errors.Is(turnErr, context.DeadlineExceeded):
 			am.status = MemberTimedOut
 		case am.canceled || ar.isCanceled() || errors.Is(turnErr, context.Canceled):
 			am.status = MemberCanceled
@@ -2518,7 +2676,10 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		}
 	}
 
-	if turnErr == nil && anchorWarmPhase2 && ar.runCtx.Err() == nil && !ar.isCanceled() && !ar.isCostExceeded() {
+	if turnErr == nil && inlineEngineErr == "" && anchorWarmPhase2 && ar.runCtx.Err() == nil && !ar.isCanceled() && !ar.isCostExceeded() {
+		if unpin, ok := e.acp.PinSessionDriver(memberSID); ok && unpin != nil {
+			anchorUnpin = unpin
+		}
 		ar.mu.Lock()
 		if ar.phase == phaseRunningMembers && !ar.canceled && !ar.costExceeded {
 			ar.anchorSucceeded = true
@@ -3246,6 +3407,45 @@ func (e *SwarmEngine) SweepExpiredRunsWithTTL(ctx context.Context, retentionSec 
 	}
 	cutoffUnix := e.clock.Now().Unix() - retentionSec
 	return e.store.PruneExpiredRuns(ctx, cutoffUnix)
+}
+
+// PruneExcessRuns deletes terminal swarm runs beyond the effective configured retention count.
+func (e *SwarmEngine) PruneExcessRuns(ctx context.Context) (int64, error) {
+	return e.PruneExcessRunsWithLimit(ctx, 0)
+}
+
+func (e *SwarmEngine) pruneExcessRunsExcluding(ctx context.Context, excludeRunID string) (int64, error) {
+	return e.pruneExcessRunsWithLimitAndExclude(ctx, 0, excludeRunID)
+}
+
+// PruneExcessRunsWithLimit deletes terminal swarm runs beyond maxRuns (falling back to
+// EffectiveSwarmMaxRetainedRuns or DefaultSwarmMaxRetainedRunsFor when maxRuns <= 0).
+func (e *SwarmEngine) PruneExcessRunsWithLimit(ctx context.Context, maxRuns int) (int64, error) {
+	return e.pruneExcessRunsWithLimitAndExclude(ctx, maxRuns, "")
+}
+
+func (e *SwarmEngine) pruneExcessRunsWithLimitAndExclude(ctx context.Context, maxRuns int, excludeRunID string) (int64, error) {
+	if e == nil || e.store == nil {
+		return 0, errors.New("swarm: engine store not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if maxRuns <= 0 {
+		if e.settingsProvider != nil {
+			maxRuns = config.EffectiveSwarmMaxRetainedRuns(e.settingsProvider(), e.swarmCfg)
+		} else {
+			maxRuns = config.DefaultSwarmMaxRetainedRunsFor(e.swarmCfg)
+		}
+	}
+	return e.store.PruneExcessRunsExcluding(ctx, maxRuns, excludeRunID)
+}
+
+// isInlineEngineErrorText reports whether raw starts with an inline engine warning prefix
+// ("⚠ " U+26A0 or "⚠️ " U+26A0 U+FE0F) after trimming surrounding whitespace.
+func isInlineEngineErrorText(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return strings.HasPrefix(trimmed, "\u26a0 ") || strings.HasPrefix(trimmed, "\u26a0\ufe0f ")
 }
 
 // DeleteRun cancels runID if active, waits for it to settle, and deletes it from SQLite.

@@ -273,6 +273,13 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if _, serr := swarmEngine.RecoverInterrupted(ctx); serr != nil {
 		return fmt.Errorf("daemon: recover interrupted swarm runs: %w", serr)
 	}
+	if swarmEngine != nil {
+		startupSettings := userSettings
+		if uerr != nil {
+			startupSettings = config.DefaultUserSettings()
+		}
+		pruneStartupExcessSwarmRuns(ctx, swarmEngine, startupSettings, bundle.Daemon.Swarm, stderr)
+	}
 
 	srv, err := server.New(server.Options{
 		Bundle:                  bundle,
@@ -612,7 +619,34 @@ func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix in
 		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, execution_lease_id = NULL, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
 		nowUnix,
 	)
+	if err != nil {
+		return err
+	}
+	_, err = store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE (source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '') AND attention_state IN ('handoff', 'blocked', 'errored');`,
+		nowUnix,
+	)
 	return err
+}
+
+func pruneStartupExcessSwarmRuns(
+	ctx context.Context,
+	swarmEngine swarmSweeper,
+	settings config.UserSettings,
+	swarmCfg config.SwarmConfig,
+	stderr io.Writer,
+) {
+	if swarmEngine == nil {
+		return
+	}
+	swarmMaxRuns := config.EffectiveSwarmMaxRetainedRuns(settings, swarmCfg)
+	if maxRunsPruner, ok := swarmEngine.(interface {
+		PruneExcessRunsWithLimit(context.Context, int) (int64, error)
+	}); ok {
+		if _, perr := maxRunsPruner.PruneExcessRunsWithLimit(ctx, swarmMaxRuns); perr != nil && !errors.Is(perr, context.Canceled) {
+			reportDaemonSweepError(stderr, "swarm max-runs prune: %v", perr)
+		}
+	}
 }
 
 type workerStopper interface {
@@ -1087,6 +1121,14 @@ func runDaemonFlowSweeps(
 		}
 		if serr != nil && !errors.Is(serr, context.Canceled) {
 			reportDaemonSweepError(stderr, "swarm sweep: %v", serr)
+		}
+		swarmMaxRuns := config.EffectiveSwarmMaxRetainedRuns(settings, swarmCfg)
+		if maxRunsPruner, ok := mergedDeps.swarmEngine.(interface {
+			PruneExcessRunsWithLimit(context.Context, int) (int64, error)
+		}); ok {
+			if _, perr := maxRunsPruner.PruneExcessRunsWithLimit(ctx, swarmMaxRuns); perr != nil && !errors.Is(perr, context.Canceled) {
+				reportDaemonSweepError(stderr, "swarm max-runs prune: %v", perr)
+			}
 		}
 	}
 	if store != nil {

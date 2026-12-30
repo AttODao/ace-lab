@@ -4719,3 +4719,369 @@ func TestPopulatePersistedACPRefModelMismatchAndRegisterSessionLocked(t *testing
 			gotSID, gotFrozen, gotModel)
 	}
 }
+
+func TestRunTurnNeverMarksFlowWorkerSessionErrored(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC))
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		id         string
+		source     string
+		flowNodeID *string
+		wantState  string
+		wantErrSum bool
+	}{
+		{id: "s-flow-both", source: "flow", flowNodeID: strPtr("n1"), wantState: "running", wantErrSum: false},
+		{id: "s-flow-src-only", source: "flow", flowNodeID: nil, wantState: "running", wantErrSum: false},
+		{id: "s-flow-node-only", source: "web", flowNodeID: strPtr("n2"), wantState: "running", wantErrSum: false},
+		{id: "s-web-normal", source: "web", flowNodeID: nil, wantState: "errored", wantErrSum: true},
+		{id: "s-web-blank-node", source: "web", flowNodeID: strPtr("   "), wantState: "errored", wantErrSum: true},
+	}
+	for _, tc := range cases {
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID:                tc.id,
+			FlowNodeID:        tc.flowNodeID,
+			Title:             tc.id,
+			Source:            tc.source,
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      tmp,
+			RoleID:            "implementer",
+			EngineID:          "eng-stub",
+			ModelID:           "m1",
+			BehaviorProfileID: "default",
+			AttentionState:    "running",
+			UpdatedAt:         fc.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("InsertSession(%s): %v", tc.id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ? WHERE id = ?;`,
+			"seeded-acp-ref-"+tc.id, "seeded-frozen-sha-"+tc.id, tc.id,
+		); err != nil {
+			t.Fatalf("seed acp_session_ref/frozen_prefix_sha256(%s): %v", tc.id, err)
+		}
+	}
+
+	const failMsg = "non-retryable transport failure"
+	drv := &stubInlineDriver{
+		promptErr: errors.New(failMsg),
+		clock:     fc,
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	for _, tc := range cases {
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    tc.id,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub"},
+			ModelID:      "m1",
+			WorktreePath: tmp,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", tc.id, err)
+		}
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: tc.id, TurnSeq: 1, UserPrompt: "go"}); err == nil {
+			t.Fatalf("expected RunTurn(%s) to fail", tc.id)
+		}
+	}
+
+	for _, tc := range cases {
+		var (
+			gotState     string
+			gotSummary   sql.NullString
+			gotACPRef    sql.NullString
+			gotFrozenSHA sql.NullString
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, attention_summary, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`,
+			tc.id,
+		).Scan(&gotState, &gotSummary, &gotACPRef, &gotFrozenSHA); err != nil {
+			t.Fatalf("query session %s: %v", tc.id, err)
+		}
+		if gotState != tc.wantState {
+			t.Errorf("session %s (source=%q flow_node_id=%v): attention_state = %q, want %q",
+				tc.id, tc.source, tc.flowNodeID, gotState, tc.wantState)
+		}
+		if tc.wantErrSum {
+			if !gotSummary.Valid || !strings.Contains(gotSummary.String, failMsg) {
+				t.Errorf("session %s: attention_summary = %+v, want non-null substring %q", tc.id, gotSummary, failMsg)
+			}
+		} else if gotSummary.Valid {
+			t.Errorf("session %s: attention_summary = %q, want NULL", tc.id, gotSummary.String)
+		}
+		if gotACPRef.Valid {
+			t.Errorf("session %s: acp_session_ref = %q, want NULL after failed turn", tc.id, gotACPRef.String)
+		}
+		if gotFrozenSHA.Valid {
+			t.Errorf("session %s: frozen_prefix_sha256 = %q, want NULL after failed turn", tc.id, gotFrozenSHA.String)
+		}
+	}
+}
+
+func TestRunTurnTimeoutStartsAfterSubprocessPermitAcquisition(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+	const turnTimeout = 30 * time.Second
+
+	hold0Entered, releaseHold0 := make(chan struct{}), make(chan struct{})
+	hold1Entered, releaseHold1 := make(chan struct{}), make(chan struct{})
+	queuedEntered, releaseQueued := make(chan struct{}), make(chan struct{})
+	timeoutEntered := make(chan struct{})
+	var queuedPromptDL, queuedErrBefore, queuedErrAfter atomic.Value
+	var mgr *WorkerManager
+
+	drivers := map[string]*funcDriver{
+		"s-hold-0": {
+			clock: fc,
+			onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				close(hold0Entered)
+				<-releaseHold0
+				return SessionPromptResult{Text: "hold0-ok", StopReason: "end_turn"}, nil
+			},
+		},
+		"s-hold-1": {
+			clock: fc,
+			onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				close(hold1Entered)
+				<-releaseHold1
+				return SessionPromptResult{Text: "hold1-ok", StopReason: "end_turn"}, nil
+			},
+		},
+		"s-queued": {
+			clock: fc,
+			onPrompt: func(pctx context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				if pctx.Err() != nil {
+					queuedErrBefore.Store(pctx.Err().Error())
+				} else {
+					queuedErrBefore.Store("")
+				}
+				if ms, err := mgr.getSession("s-queued"); err == nil {
+					ms.mu.Lock()
+					queuedPromptDL.Store(ms.turnDeadline)
+					ms.mu.Unlock()
+				}
+				close(queuedEntered)
+				<-releaseQueued
+				if pctx.Err() != nil {
+					queuedErrAfter.Store(pctx.Err().Error())
+				} else {
+					queuedErrAfter.Store("")
+				}
+				return SessionPromptResult{Text: "queued-ok", StopReason: "end_turn"}, nil
+			},
+		},
+		"s-timeout": {
+			clock: fc,
+			onPrompt: func(pctx context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				close(timeoutEntered)
+				<-pctx.Done()
+				return SessionPromptResult{}, pctx.Err()
+			},
+		},
+	}
+
+	mgr = NewWorkerManager(
+		WithClock(fc),
+		WithMaxConcurrentSubprocesses(2),
+		WithDriverFactory("stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			d, ok := drivers[cfg.SessionID]
+			if !ok {
+				return nil, fmt.Errorf("unexpected session %s", cfg.SessionID)
+			}
+			return d, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	for _, s := range []struct {
+		sid, eng string
+		depth    int
+	}{
+		{"s-hold-0", "eng-hold-0", 0},
+		{"s-hold-1", "eng-hold-1", 1},
+		{"s-queued", "eng-queued", 1},
+		{"s-timeout", "eng-timeout", 1},
+	} {
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID: s.sid, EngineID: s.eng, EngineSpec: config.EngineSpec{Kind: "stub"},
+			ModelID: "m1", Profile: defaultProfile(), WorktreePath: worktree,
+			RuntimeDir: runtimeDir, SubprocessDepth: s.depth,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", s.sid, err)
+		}
+	}
+
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	waitSignal := func(ch <-chan struct{}, label string) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+	waitWaiters := func(want int) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		tk := time.NewTicker(time.Millisecond)
+		defer tk.Stop()
+		for {
+			mgr.subprocSem.mu.Lock()
+			n := len(mgr.subprocSem.waiters)
+			mgr.subprocSem.mu.Unlock()
+			if n == want {
+				return
+			}
+			select {
+			case <-tk.C:
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %d subprocess waiter(s), got %d", want, n)
+			}
+		}
+	}
+
+	hold0Done := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-hold-0", TurnSeq: 1, UserPrompt: "hold 0"})
+		hold0Done <- turnOut{res: res, err: err}
+	}()
+	waitSignal(hold0Entered, "hold0Entered")
+
+	hold1Done := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-hold-1", TurnSeq: 1, UserPrompt: "hold 1"})
+		hold1Done <- turnOut{res: res, err: err}
+	}()
+	waitSignal(hold1Entered, "hold1Entered")
+
+	// Semaphore saturated (2/2 permits in use); queue depth=1 turn with TurnTimeout=30s.
+	var queuedStartCalls atomic.Int32
+	queuedStartCh := make(chan time.Time, 2)
+	queuedDone := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID: "s-queued", TurnSeq: 1, UserPrompt: "queued task", TurnTimeout: turnTimeout,
+			OnTurnExecutionStart: func(dl time.Time) {
+				queuedStartCalls.Add(1)
+				queuedStartCh <- dl
+			},
+		})
+		queuedDone <- turnOut{res: res, err: err}
+	}()
+	waitWaiters(1)
+
+	// Advance clock by 3x TurnTimeout while queued; must NOT time out or fire OnTurnExecutionStart.
+	fc.Advance(3 * turnTimeout)
+	select {
+	case out := <-queuedDone:
+		t.Fatalf("queued turn returned prematurely while waiting for permit: res=%+v err=%v", out.res, out.err)
+	case dl := <-queuedStartCh:
+		t.Fatalf("OnTurnExecutionStart fired prematurely while queued with deadline=%v", dl)
+	default:
+	}
+	if got := queuedStartCalls.Load(); got != 0 {
+		t.Fatalf("OnTurnExecutionStart called %d time(s) while queued, want 0", got)
+	}
+	mgr.subprocSem.mu.Lock()
+	stillWaiting := len(mgr.subprocSem.waiters)
+	mgr.subprocSem.mu.Unlock()
+	if stillWaiting != 1 {
+		t.Fatalf("subprocess waiters after queued clock advance = %d, want 1", stillWaiting)
+	}
+
+	// Release holder 1; s-queued acquires permit, fires OnTurnExecutionStart, and completes cleanly.
+	wantQueuedDL := fc.Now().Add(turnTimeout)
+	close(releaseHold1)
+	if out := <-hold1Done; out.err != nil {
+		t.Fatalf("s-hold-1 RunTurn failed: %v", out.err)
+	}
+	startTimer := time.NewTimer(5 * time.Second)
+	var gotQueuedDL time.Time
+	select {
+	case gotQueuedDL = <-queuedStartCh:
+		startTimer.Stop()
+	case <-startTimer.C:
+		t.Fatal("timed out waiting for s-queued OnTurnExecutionStart after permit release")
+	}
+	if queuedStartCalls.Load() != 1 || gotQueuedDL.IsZero() || !gotQueuedDL.Equal(wantQueuedDL) {
+		t.Fatalf("OnTurnExecutionStart = (calls=%d dl=%v), want (1, %v)", queuedStartCalls.Load(), gotQueuedDL, wantQueuedDL)
+	}
+	waitSignal(queuedEntered, "queuedEntered")
+	if storedDL, _ := queuedPromptDL.Load().(time.Time); !storedDL.Equal(wantQueuedDL) {
+		t.Fatalf("ms.turnDeadline during execution = %v, want %v", storedDL, wantQueuedDL)
+	}
+
+	fc.Advance(20 * time.Second)
+	close(releaseQueued)
+	if out := <-queuedDone; out.err != nil || out.res.AssistantText != "queued-ok" {
+		t.Fatalf("s-queued RunTurn = (%q, %v), want (\"queued-ok\", nil)", out.res.AssistantText, out.err)
+	}
+	if e, _ := queuedErrBefore.Load().(string); e != "" {
+		t.Fatalf("s-queued prompt ctx err on entry = %q, want empty", e)
+	}
+	if e, _ := queuedErrAfter.Load().(string); e != "" {
+		t.Fatalf("s-queued prompt ctx err after 20s = %q, want empty", e)
+	}
+
+	close(releaseHold0)
+	if out := <-hold0Done; out.err != nil {
+		t.Fatalf("s-hold-0 RunTurn failed: %v", out.err)
+	}
+
+	// Exceeding TurnTimeout AFTER acquiring a permit must return context.DeadlineExceeded.
+	timeoutStartCh := make(chan time.Time, 1)
+	timeoutDone := make(chan turnOut, 1)
+	wantTimeoutDL := fc.Now().Add(turnTimeout)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID: "s-timeout", TurnSeq: 1, UserPrompt: "exceed post-permit timeout", TurnTimeout: turnTimeout,
+			OnTurnExecutionStart: func(dl time.Time) { timeoutStartCh <- dl },
+		})
+		timeoutDone <- turnOut{res: res, err: err}
+	}()
+	waitSignal(timeoutEntered, "timeoutEntered")
+	if gotDL := <-timeoutStartCh; gotDL.IsZero() || !gotDL.Equal(wantTimeoutDL) {
+		t.Fatalf("s-timeout OnTurnExecutionStart deadline = %v, want %v", gotDL, wantTimeoutDL)
+	}
+	fc.Advance(turnTimeout)
+	timeoutTimer := time.NewTimer(5 * time.Second)
+	defer timeoutTimer.Stop()
+	var timeoutOut turnOut
+	select {
+	case timeoutOut = <-timeoutDone:
+	case <-timeoutTimer.C:
+		t.Fatal("timed out waiting for s-timeout RunTurn to return DeadlineExceeded")
+	}
+	if !errors.Is(timeoutOut.err, context.DeadlineExceeded) || errors.Is(timeoutOut.err, context.Canceled) {
+		t.Fatalf("s-timeout RunTurn err = %v, want context.DeadlineExceeded (not Canceled)", timeoutOut.err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent ctx unexpectedly done: %v", ctx.Err())
+	}
+}

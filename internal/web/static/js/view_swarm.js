@@ -124,6 +124,74 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  function currentUILang() {
+    if (typeof AceLab.resolveEffectiveLocale === 'function') {
+      const s = getState();
+      return AceLab.resolveEffectiveLocale(s.settings && s.settings.ui_language);
+    }
+    return 'en';
+  }
+
+  function tr(key, fallback, vars) {
+    const fn = typeof AceLab.t === 'function' ? AceLab.t : null;
+    const val = fn ? fn(key, vars) : key;
+    if (val && val !== key) return val;
+    const base = fallback !== undefined ? String(fallback) : String(key);
+    if (vars && typeof vars === 'object') {
+      return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : match
+      ));
+    }
+    return base;
+  }
+
+  function localizedStatus(st) {
+    const raw = String(st || 'queued').trim();
+    const norm = raw.toLowerCase();
+    return tr(`swarm.status.${norm}`, raw || 'queued');
+  }
+
+  function localizedVerify(v) {
+    const raw = String(v || 'unverified').trim();
+    const norm = raw.toLowerCase();
+    return tr(`swarm.verify.${norm}`, raw || 'unverified');
+  }
+
+  function localizedEntryKind(k) {
+    const raw = String(k || 'note').trim();
+    const norm = raw.toLowerCase();
+    return tr(`swarm.entry_kind.${norm}`, raw || 'note');
+  }
+
+  function localizedRole(isAnchor) {
+    return isAnchor
+      ? tr('swarm.role_anchor', 'ANCHOR')
+      : tr('swarm.role_lens', 'LENS');
+  }
+
+  function localizedIsolation(mode) {
+    const raw = String(mode || 'blind').trim();
+    const norm = raw.toLowerCase();
+    if (norm === 'shared_board') return tr('swarm.iso_shared_board', 'shared_board');
+    if (norm === 'blind') return tr('swarm.iso_blind', 'blind');
+    return raw;
+  }
+
+  function localizedPresetKind(preset, kind) {
+    const presetRaw = String(preset || '').trim();
+    const kindRaw = String(kind || 'custom').trim();
+    const presetNorm = presetRaw.toLowerCase();
+    const kindNorm = kindRaw.toLowerCase();
+    const presetDisp = presetRaw ? tr(`swarm.preset.${presetNorm}`, presetRaw) : '';
+    const kindDisp = kindRaw ? tr(`swarm.kind.${kindNorm}`, kindRaw) : '';
+    if (presetRaw && presetNorm !== kindNorm) {
+      return `${presetDisp} · ${kindDisp}`;
+    }
+    return presetDisp || kindDisp;
+  }
+
   function parseJSONObj(raw) {
     if (!raw) return null;
     if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
@@ -583,16 +651,16 @@
         upsertSwarmSummary(run);
       }
       const action = String(body.action || '').trim().toLowerCase();
-      if (action === 'cancel') toast('Swarm run canceled');
-      else if (action === 'cancel_member') toast('Swarm member canceled');
-      else if (action === 'steer') toast('Steer sent to swarm');
-      else toast('Swarm updated');
+      if (action === 'cancel') toast(tr('swarm.toast.canceled', 'Swarm run canceled'));
+      else if (action === 'cancel_member') toast(tr('swarm.toast.member_canceled', 'Swarm member canceled'));
+      else if (action === 'steer') toast(tr('swarm.toast.steered', 'Steer sent to swarm'));
+      else toast(tr('swarm.toast.updated', 'Swarm updated'));
       renderSwarmView();
       notifyIndicatorsAndInline();
       loadSwarms().catch(() => {});
       return run || res;
     } catch (err) {
-      toast((err && err.message) || 'Swarm control failed', true);
+      toast((err && err.message) || tr('swarm.toast.control_failed', 'Swarm control failed'), true);
       return null;
     }
   }
@@ -612,13 +680,13 @@
         s.currentSwarm = (s.currentSwarmId && s.swarmsByID[s.currentSwarmId]) ? s.swarmsByID[s.currentSwarmId] : null;
         syncSwarmViewHash();
       }
-      toast('Swarm run deleted');
+      toast(tr('swarm.toast.deleted', 'Swarm run deleted'));
       renderSwarmView();
       notifyIndicatorsAndInline();
       loadSwarms().catch(() => {});
       return true;
     } catch (err) {
-      toast((err && err.message) || 'Failed to delete swarm run', true);
+      toast((err && err.message) || tr('swarm.toast.delete_failed', 'Failed to delete swarm run'), true);
       return false;
     }
   }
@@ -640,7 +708,7 @@
     const runDeltas = s.swarmMemberDeltas[run.id] || {};
     const liveDelta = runDeltas[member.member_id] || null;
     const isAnchor = String(member.role_kind || '').toLowerCase() === 'anchor';
-    const roleLabel = isAnchor ? 'ANCHOR' : 'LENS';
+    const roleLabel = localizedRole(isAnchor);
     const roleCls = isAnchor ? 'ops-badge ops-badge-purple' : 'ops-badge ops-badge-aqua';
 
     const effStatus = String((liveDelta && liveDelta.status && (!member.status || isActiveMemberStatus(member.status))) ? liveDelta.status : (member.status || 'queued'));
@@ -673,17 +741,18 @@
     const liveText = liveDelta && liveDelta.text_preview ? String(liveDelta.text_preview) : '';
     const liveReason = liveDelta && liveDelta.reasoning_preview ? String(liveDelta.reasoning_preview) : '';
     const summaryText = member.summary_text ? String(member.summary_text) : '';
-    const previewText = liveText || (isActiveMemberStatus(effStatus) && liveReason ? `[thinking] ${liveReason}` : summaryText);
+    const thinkingPrefix = tr('swarm.thinking_prefix', '[thinking]');
+    const previewText = liveText || (isActiveMemberStatus(effStatus) && liveReason ? `${thinkingPrefix} ${liveReason}` : summaryText);
     const errorText = member.error_summary ? String(member.error_summary) : '';
     const showPhase = Boolean(effPhase && effPhase.toLowerCase() !== effStatus.toLowerCase());
     const showCancel = Boolean(runActive && isActiveMemberStatus(effStatus));
 
     const tokenParts = [
-      `${toolCalls} tools`,
-      `in ${formatCompactTokens(inTok)} · out ${formatCompactTokens(outTok)}`
+      tr('swarm.member_tools', '{n} tools', { n: toolCalls }),
+      tr('swarm.member_tokens', 'in {in} · out {out}', { in: formatCompactTokens(inTok), out: formatCompactTokens(outTok) })
     ];
     if (cachePct !== null) {
-      tokenParts.push(`cache ${cachePct}%`);
+      tokenParts.push(tr('swarm.member_cache', 'cache {pct}%', { pct: cachePct }));
     }
     tokenParts.push(formatCostUSD(estCost));
 
@@ -698,14 +767,17 @@
       roleCls,
       title: String(member.title || memberId),
       effStatus,
+      statusLabel: localizedStatus(effStatus),
       statusCls: `status-pill ${statusPillTone(effStatus)}`,
       effPhase,
+      phaseLabel: showPhase ? localizedStatus(effPhase) : '',
       showPhase,
       modelLine,
       metricsLine: tokenParts.join(' · '),
       previewText,
       errorText,
-      showCancel
+      showCancel,
+      cancelLabel: tr('swarm.cancel_member', 'Cancel Member')
     };
   }
 
@@ -718,8 +790,8 @@
           <span data-member-slot="title">${esc(vm.title)}</span>
         </div>
         <div class="ops-proposal-badges">
-          <span class="${esc(vm.statusCls)}" data-member-slot="status">${esc(vm.effStatus)}</span>
-          <span class="ops-badge ops-badge-neutral" data-member-slot="phase"${vm.showPhase ? '' : ' hidden'}>${vm.showPhase ? esc(vm.effPhase) : ''}</span>
+          <span class="${esc(vm.statusCls)}" data-member-slot="status">${esc(vm.statusLabel)}</span>
+          <span class="ops-badge ops-badge-neutral" data-member-slot="phase"${vm.showPhase ? '' : ' hidden'}>${vm.showPhase ? esc(vm.phaseLabel) : ''}</span>
         </div>
       </div>
       <div class="meta-mono" data-member-slot="model">${esc(vm.modelLine)}</div>
@@ -727,7 +799,7 @@
       <pre class="task-log-pre swarm-member-preview" data-member-slot="preview"${vm.previewText ? '' : ' hidden'}>${vm.previewText ? esc(vm.previewText) : ''}</pre>
       <div class="lint-callout err" data-member-slot="error"${vm.errorText ? '' : ' hidden'}>${vm.errorText ? esc(vm.errorText) : ''}</div>
       <div class="btn-row" data-member-slot="actions"${vm.showCancel ? '' : ' hidden'}>
-        <button type="button" class="btn soft-red sm" data-action="swarm-cancel-member" data-member-slot="cancel-btn" data-run-id="${esc(vm.runId)}" data-member-id="${esc(vm.memberId)}">${ico('stop', 12)}<span>Cancel Member</span></button>
+        <button type="button" class="btn soft-red sm" data-action="swarm-cancel-member" data-member-slot="cancel-btn" data-run-id="${esc(vm.runId)}" data-member-id="${esc(vm.memberId)}">${ico('stop', 12)}<span data-member-slot="cancel-label">${esc(vm.cancelLabel)}</span></button>
       </div>
     </div>`;
   }
@@ -759,12 +831,12 @@
     const statusSpan = document.createElement('span');
     statusSpan.className = vm.statusCls;
     statusSpan.dataset.memberSlot = 'status';
-    statusSpan.textContent = vm.effStatus;
+    statusSpan.textContent = vm.statusLabel;
     const phaseSpan = document.createElement('span');
     phaseSpan.className = 'ops-badge ops-badge-neutral';
     phaseSpan.dataset.memberSlot = 'phase';
     phaseSpan.hidden = !vm.showPhase;
-    phaseSpan.textContent = vm.showPhase ? vm.effPhase : '';
+    phaseSpan.textContent = vm.showPhase ? vm.phaseLabel : '';
     badgesWrap.appendChild(statusSpan);
     badgesWrap.appendChild(phaseSpan);
 
@@ -804,7 +876,7 @@
     cancelBtn.dataset.memberSlot = 'cancel-btn';
     cancelBtn.dataset.runId = vm.runId;
     cancelBtn.dataset.memberId = vm.memberId;
-    cancelBtn.innerHTML = `${ico('stop', 12)}<span>Cancel Member</span>`;
+    cancelBtn.innerHTML = `${ico('stop', 12)}<span data-member-slot="cancel-label">${esc(vm.cancelLabel)}</span>`;
     actionsDiv.appendChild(cancelBtn);
 
     card.appendChild(top);
@@ -827,10 +899,10 @@
     setTextIfChanged(card.querySelector('[data-member-slot="title"]'), vm.title);
     const statusEl = card.querySelector('[data-member-slot="status"]');
     setClassIfChanged(statusEl, vm.statusCls);
-    setTextIfChanged(statusEl, vm.effStatus);
+    setTextIfChanged(statusEl, vm.statusLabel);
     const phaseEl = card.querySelector('[data-member-slot="phase"]');
     setHiddenIfChanged(phaseEl, !vm.showPhase);
-    setTextIfChanged(phaseEl, vm.showPhase ? vm.effPhase : '');
+    setTextIfChanged(phaseEl, vm.showPhase ? vm.phaseLabel : '');
     setTextIfChanged(card.querySelector('[data-member-slot="model"]'), vm.modelLine);
     setTextIfChanged(card.querySelector('[data-member-slot="metrics"]'), vm.metricsLine);
 
@@ -866,6 +938,7 @@
     if (cancelBtn) {
       setDataIfChanged(cancelBtn, 'runId', vm.runId);
       setDataIfChanged(cancelBtn, 'memberId', vm.memberId);
+      setTextIfChanged(cancelBtn.querySelector('[data-member-slot="cancel-label"]'), vm.cancelLabel);
     }
   }
 
@@ -917,7 +990,7 @@
       btnCls: `filter-pill swarm-run-pill${isSel ? ' active' : ''}`,
       dotCls: `sdot ${statusDotTone(r.status)}${active ? ' pulse' : ''}`,
       title: String(r.title || r.id || ''),
-      progress: total > 0 ? `${done}/${total}` : String(r.status || 'queued')
+      progress: total > 0 ? `${done}/${total}` : localizedStatus(r.status)
     };
   }
 
@@ -1014,29 +1087,29 @@
     if (loc) locParts.push(loc);
     if (sym) locParts.push(sym);
     const anchorBadge = finding.anchor_verdict
-      ? `<span class="ops-badge ops-badge-purple">${esc(finding.anchor_verdict)}</span>`
+      ? `<span class="ops-badge ops-badge-purple">${esc(localizedVerify(finding.anchor_verdict))}</span>`
       : '';
     const catBadge = finding.category
       ? `<span class="ops-badge ops-badge-neutral">${esc(finding.category)}</span>`
       : '';
     const membersLine = Array.isArray(finding.member_ids) && finding.member_ids.length > 0
-      ? `<div class="meta-line mono">Members: ${esc(finding.member_ids.join(', '))}</div>`
+      ? `<div class="meta-line mono">${esc(tr('swarm.finding_members', 'Members: {list}', { list: finding.member_ids.join(', ') }))}</div>`
       : '';
     const fixHTML = finding.suggested_fix
-      ? `<div class="swarm-finding-fix"><div class="field-label">Suggested fix</div><pre class="task-log-pre">${esc(finding.suggested_fix)}</pre></div>`
+      ? `<div class="swarm-finding-fix"><div class="field-label">${esc(tr('swarm.finding_suggested_fix', 'Suggested fix'))}</div><pre class="task-log-pre">${esc(finding.suggested_fix)}</pre></div>`
       : '';
     return `<div class="surface-row swarm-finding-row" data-severity="${esc(sev)}">
       <div class="surface-row-top">
         <div class="ops-proposal-badges">
           <span class="ops-badge ${severityBadgeClass(sev)}">${esc(sev)}</span>
-          <span class="ops-badge ${verificationBadgeClass(ver)}">${esc(ver)}</span>
+          <span class="ops-badge ${verificationBadgeClass(ver)}">${esc(localizedVerify(ver))}</span>
           <span class="ops-badge ops-badge-neutral tabular">${esc(`${agree}x`)}</span>
           ${anchorBadge}
           ${catBadge}
         </div>
         ${locParts.length ? `<span class="meta-mono">${esc(locParts.join(' · '))}</span>` : ''}
       </div>
-      <div class="surface-row-title">${esc(finding.title || '(untitled finding)')}</div>
+      <div class="surface-row-title">${esc(finding.title || tr('swarm.finding_untitled', '(untitled finding)'))}</div>
       ${finding.detail ? `<div class="surface-row-desc">${esc(finding.detail)}</div>` : ''}
       ${fixHTML}
       ${membersLine}
@@ -1095,7 +1168,7 @@
 
     const bodyHTML = blocks.length > 0
       ? blocks.join('')
-      : `<div class="surface-list"><div class="surface-empty">${esc(runActive ? 'Consensus findings will appear here once synthesized.' : 'No consensus findings reported.')}</div></div>`;
+      : `<div class="surface-list"><div class="surface-empty">${esc(runActive ? tr('swarm.findings_pending', 'Consensus findings will appear here once synthesized.') : tr('swarm.findings_empty', 'No consensus findings reported.'))}</div></div>`;
 
     return { count: raw.length, bodyHTML };
   }
@@ -1108,7 +1181,7 @@
 
     const rejectedBody = rejected.length > 0
       ? `<div class="surface-list">${rejected.map((f) => renderFindingRow(f, f.severity || 'info')).join('')}</div>`
-      : `<div class="surface-empty">No rejected findings.</div>`;
+      : `<div class="surface-empty">${esc(tr('swarm.rejected_empty', 'No rejected findings.'))}</div>`;
 
     const entriesBody = entries.length > 0
       ? `<div class="surface-list">${entries.map((e) => {
@@ -1120,7 +1193,7 @@
           ? `<span class="ops-badge ${severityBadgeClass(e.severity)}">${esc(e.severity)}</span>`
           : '';
         const verBadge = e.verification_status
-          ? `<span class="ops-badge ${verificationBadgeClass(e.verification_status)}">${esc(e.verification_status)}</span>`
+          ? `<span class="ops-badge ${verificationBadgeClass(e.verification_status)}">${esc(localizedVerify(e.verification_status))}</span>`
           : '';
         const fixBlock = e.suggested_fix
           ? `<pre class="task-log-pre">${esc(e.suggested_fix)}</pre>`
@@ -1130,7 +1203,7 @@
             <div class="ops-proposal-badges">
               <span class="meta-mono tabular">#${esc(String(e.seq || 0))}</span>
               <span class="ops-badge ops-badge-neutral">${esc(e.member_id || 'member')}</span>
-              <span class="ops-badge ops-badge-blue">${esc(e.entry_kind || 'note')}</span>
+              <span class="ops-badge ops-badge-blue">${esc(localizedEntryKind(e.entry_kind || 'note'))}</span>
               ${sevBadge}
               ${verBadge}
             </div>
@@ -1141,24 +1214,24 @@
           ${fixBlock}
         </div>`;
       }).filter(Boolean).join('')}</div>`
-      : `<div class="surface-empty">No board entries recorded.</div>`;
+      : `<div class="surface-empty">${esc(tr('swarm.entries_empty', 'No board entries recorded.'))}</div>`;
 
     const notesParts = [];
     if (notes.length > 0) {
       notesParts.push(`<div class="section-block">
-        <div class="field-label">Notes</div>
+        <div class="field-label">${esc(tr('swarm.notes_sub', 'Notes'))}</div>
         <div class="surface-list">${notes.map((n) => `<div class="surface-row"><div class="surface-row-desc">${esc(n)}</div></div>`).join('')}</div>
       </div>`);
     }
     if (openQuestions.length > 0) {
       notesParts.push(`<div class="section-block">
-        <div class="field-label">Open Questions</div>
+        <div class="field-label">${esc(tr('swarm.open_questions_sub', 'Open Questions'))}</div>
         <div class="surface-list">${openQuestions.map((q) => `<div class="surface-row"><div class="surface-row-desc">${esc(q)}</div></div>`).join('')}</div>
       </div>`);
     }
     const notesBody = notesParts.length > 0
       ? notesParts.join('')
-      : `<div class="surface-empty">No notes or open questions.</div>`;
+      : `<div class="surface-empty">${esc(tr('swarm.notes_empty', 'No notes or open questions.'))}</div>`;
 
     return {
       rejectedCount: rejected.length,
@@ -1228,22 +1301,24 @@
       if (pct !== null) cacheHitText = `${pct}%`;
     }
 
-    const presetStr = String(selectedRun.preset || '').trim();
-    const kindStr = String(selectedRun.kind || 'custom').trim();
-    const presetKind = (presetStr && presetStr !== kindStr) ? `${presetStr} · ${kindStr}` : (presetStr || kindStr);
+    const presetKind = localizedPresetKind(selectedRun.preset, selectedRun.kind);
     const isoMode = String(selectedRun.isolation_mode || 'blind').trim();
     const isoCls = isoMode === 'shared_board' ? 'ops-badge-blue' : 'ops-badge-purple';
     const anchorAdj = Boolean(selectedRun.anchor_adjudicated || (digest && digest.anchor_adjudicated));
 
     const titleRowHTML = `<span class="swarm-run-title">${esc(selectedRun.title || selectedRun.id)}</span>
       <span class="ops-badge ops-badge-neutral">${esc(presetKind)}</span>
-      <span class="ops-badge ${isoCls}">${esc(isoMode)}</span>
-      <span class="status-pill ${statusPillTone(selectedRun.status)}">${esc(selectedRun.status || 'queued')}</span>
-      ${anchorAdj ? '<span class="ops-badge ops-badge-green">anchor adjudicated</span>' : ''}`;
+      <span class="ops-badge ${isoCls}">${esc(localizedIsolation(isoMode))}</span>
+      <span class="status-pill ${statusPillTone(selectedRun.status)}">${esc(localizedStatus(selectedRun.status))}</span>
+      ${anchorAdj ? `<span class="ops-badge ops-badge-green">${esc(tr('swarm.anchor_adjudicated', 'anchor adjudicated'))}</span>` : ''}`;
 
     const driftVisible = Boolean(digest && digest.workspace_drifted);
-    const driftText = driftVisible ? String(digest.drift_warning || 'Workspace drifted during swarm run.') : '';
+    const driftText = driftVisible ? String(digest.drift_warning || tr('swarm.drift_default', 'Workspace drifted during swarm run.')) : '';
     const driftInnerHTML = driftVisible ? `${ico('alert', 14)}<span>${esc(driftText)}</span>` : '';
+
+    const selDotCls = `sdot ${statusDotTone(selectedRun.status)}${runActive ? ' pulse' : ''}`;
+    const selTitle = String(selectedRun.title || selectedRun.id || '');
+    const selProgress = memberCount > 0 ? `${doneCount}/${memberCount}` : localizedStatus(selectedRun.status);
 
     return {
       runs,
@@ -1251,7 +1326,12 @@
       digest,
       runActive,
       rawMembers,
-      quorumVal: quorum > 0 ? `${doneCount}/${memberCount} (quorum ${quorum})` : `${doneCount}/${memberCount}`,
+      selDotCls,
+      selTitle,
+      selProgress,
+      quorumVal: quorum > 0
+        ? tr('swarm.quorum_fmt', '{done}/{total} (quorum {quorum})', { done: doneCount, total: memberCount, quorum })
+        : `${doneCount}/${memberCount}`,
       costVal: maxCost > 0 ? `${formatCostUSD(estCost)} / ${formatCostUSD(maxCost)}` : formatCostUSD(estCost),
       cacheHitText,
       titleRowHTML,
@@ -1268,11 +1348,11 @@
   function renderSwarmSkeletonHTML(vm, openDetails) {
     const selectedRun = vm.selectedRun;
     const runId = selectedRun ? String(selectedRun.id || '') : '';
-    const runs = vm.runs || [];
+    const validRuns = (vm.runs || []).filter((r) => r && r.id);
     const pillsInnerHTML = selectedRun
-      ? runs.filter((r) => r && r.id).map((r) => renderRunPillHTML(r, selectedRun.id)).join('')
+      ? validRuns.map((r) => renderRunPillHTML(r, selectedRun.id)).join('')
       : '';
-    const hasPills = Boolean(selectedRun && runs.some((r) => r && r.id));
+    const hasPills = Boolean(selectedRun && validRuns.length > 0);
     const hasMembers = Boolean(selectedRun && vm.rawMembers.length > 0);
     const membersCardsHTML = hasMembers
       ? vm.rawMembers.map((m) => renderMemberCard(selectedRun, m, vm.runActive)).join('')
@@ -1285,64 +1365,78 @@
 
     return `<div class="page-head" data-swarm-slot="header">
         <div class="page-head-main">
-          <div class="page-title">Swarm</div>
-          <div class="page-subtitle">Parallel read-only lens execution, live progress, and verified consensus findings.</div>
+          <div class="page-title">${esc(tr('swarm.title', 'Swarm'))}</div>
+          <div class="page-subtitle">${esc(tr('swarm.subtitle', 'Parallel read-only lens execution, live progress, and verified consensus findings.'))}</div>
         </div>
         <div class="page-head-actions">
-          <button type="button" class="btn ghost sm" data-action="swarm-refresh">${ico('refresh', 14)}<span>Refresh</span></button>
+          <button type="button" class="btn ghost sm" data-action="swarm-refresh">${ico('refresh', 14)}<span>${esc(tr('swarm.refresh', 'Refresh'))}</span></button>
         </div>
       </div>
-      <div class="surface-list" data-swarm-slot="empty"${selectedRun ? ' hidden' : ''}><div class="surface-empty">No swarm runs yet. Start a read-only swarm from Chat to inspect parallel lenses and consensus findings.</div></div>
+      <div class="surface-list" data-swarm-slot="empty"${selectedRun ? ' hidden' : ''}><div class="surface-empty">${esc(tr('swarm.empty', 'No swarm runs yet. Start a read-only swarm from Chat to inspect parallel lenses and consensus findings.'))}</div></div>
       <div class="swarm-view-body" data-swarm-slot="body"${selectedRun ? '' : ' hidden'}>
-        <div class="filter-pills swarm-run-pills" role="list" aria-label="Swarm runs" data-swarm-slot="run-pills"${hasPills ? '' : ' hidden'}>${pillsInnerHTML}</div>
+        <details class="swarm-details swarm-runs-details inline-form-card" data-swarm-details="runs" data-swarm-slot="runs-details"${openDetails && openDetails.has('runs') ? ' open' : ''}${hasPills ? '' : ' hidden'}>
+          <summary class="section-head swarm-runs-summary">
+            <span class="swarm-runs-summary-left">
+              <span class="swarm-runs-chevron" aria-hidden="true">${ico('chevron-right', 14)}</span>
+              <span>${esc(tr('swarm.runs_list_title', 'Swarm Runs'))}</span>
+              <span class="swarm-runs-selected" data-swarm-slot="runs-selected"${selectedRun ? '' : ' hidden'}>
+                <i class="${esc(selectedRun ? vm.selDotCls : 'sdot muted')}" data-swarm-slot="runs-selected-dot"></i>
+                <span class="swarm-runs-selected-title" data-swarm-slot="runs-selected-title">${esc(selectedRun ? vm.selTitle : '')}</span>
+                <span class="meta-mono tabular" data-swarm-slot="runs-selected-progress">${esc(selectedRun ? vm.selProgress : '')}</span>
+              </span>
+            </span>
+            <span class="section-meta tabular" data-swarm-slot="runs-count">${validRuns.length}</span>
+          </summary>
+          <div class="filter-pills swarm-run-pills" role="list" aria-label="${esc(tr('swarm.runs_aria', 'Swarm runs'))}" data-swarm-slot="run-pills"${hasPills ? '' : ' hidden'}>${pillsInnerHTML}</div>
+        </details>
         <div class="swarm-run-header inline-form-card" data-swarm-slot="run-header" data-run-id="${esc(runId)}">
           <div class="surface-row-top">
             <div class="surface-row-title" data-swarm-slot="run-title-row">${selectedRun ? vm.titleRowHTML : ''}</div>
             <div class="btn-row" data-swarm-slot="run-actions">
-              <button type="button" class="btn ghost sm" data-action="swarm-open-session" data-swarm-btn="origin" data-sid="${esc(selectedRun ? vm.originSessionId : '')}"${selectedRun && vm.originSessionId ? '' : ' hidden'}>${ico('chat', 13)}<span>Origin Chat</span></button>
-              <button type="button" class="btn soft-red sm" data-action="swarm-cancel-run" data-swarm-btn="cancel" data-run-id="${esc(runId)}"${selectedRun && vm.runActive ? '' : ' hidden'}>${ico('stop', 12)}<span>Cancel</span></button>
-              <button type="button" class="btn ghost sm" data-action="swarm-delete-run" data-swarm-btn="delete" data-run-id="${esc(runId)}">${ico('trash', 13)}<span>Delete</span></button>
+              <button type="button" class="btn ghost sm" data-action="swarm-open-session" data-swarm-btn="origin" data-sid="${esc(selectedRun ? vm.originSessionId : '')}"${selectedRun && vm.originSessionId ? '' : ' hidden'}>${ico('chat', 13)}<span>${esc(tr('swarm.origin_chat', 'Origin Chat'))}</span></button>
+              <button type="button" class="btn soft-red sm" data-action="swarm-cancel-run" data-swarm-btn="cancel" data-run-id="${esc(runId)}"${selectedRun && vm.runActive ? '' : ' hidden'}>${ico('stop', 12)}<span>${esc(tr('swarm.cancel', 'Cancel'))}</span></button>
+              <button type="button" class="btn ghost sm" data-action="swarm-delete-run" data-swarm-btn="delete" data-run-id="${esc(runId)}">${ico('trash', 13)}<span>${esc(tr('swarm.delete', 'Delete'))}</span></button>
             </div>
           </div>
           <div class="surface-row-desc" data-swarm-slot="run-goal"${selectedRun && vm.goalText ? '' : ' hidden'}>${selectedRun && vm.goalText ? esc(vm.goalText) : ''}</div>
           <div class="metric-strip swarm-metrics">
-            <div class="metric-item"><span class="metric-label">Members / Quorum</span><span class="metric-val tabular" data-swarm-slot="metric-quorum">${selectedRun ? esc(vm.quorumVal) : ''}</span></div>
-            <div class="metric-item"><span class="metric-label">Est. Cost</span><span class="metric-val tabular" data-swarm-slot="metric-cost">${selectedRun ? esc(vm.costVal) : ''}</span></div>
-            <div class="metric-item"><span class="metric-label">Cache Hit</span><span class="metric-val tabular" data-swarm-slot="metric-cache">${selectedRun ? esc(vm.cacheHitText) : '—'}</span></div>
+            <div class="metric-item"><span class="metric-label">${esc(tr('swarm.metric_members_quorum', 'Members / Quorum'))}</span><span class="metric-val tabular" data-swarm-slot="metric-quorum">${selectedRun ? esc(vm.quorumVal) : ''}</span></div>
+            <div class="metric-item"><span class="metric-label">${esc(tr('swarm.metric_est_cost', 'Est. Cost'))}</span><span class="metric-val tabular" data-swarm-slot="metric-cost">${selectedRun ? esc(vm.costVal) : ''}</span></div>
+            <div class="metric-item"><span class="metric-label">${esc(tr('swarm.metric_cache_hit', 'Cache Hit'))}</span><span class="metric-val tabular" data-swarm-slot="metric-cache">${selectedRun ? esc(vm.cacheHitText) : '—'}</span></div>
           </div>
           <div class="lint-callout err" role="alert" data-swarm-slot="run-error"${selectedRun && vm.errorText ? '' : ' hidden'}>${selectedRun && vm.errorText ? esc(vm.errorText) : ''}</div>
           <div class="swarm-steer-bar" data-swarm-slot="steer-bar"${selectedRun && vm.runActive ? '' : ' hidden'}>
-            <input type="text" class="field-input" id="swarm-steer-in" data-run-id="${esc(runId)}" placeholder="Steer active swarm members…" aria-label="Steer active swarm members" />
-            <button type="button" class="btn soft-aqua sm" data-action="swarm-steer-run" data-swarm-btn="steer" data-run-id="${esc(runId)}">${ico('zap', 13)}<span>Steer</span></button>
+            <input type="text" class="field-input" id="swarm-steer-in" data-run-id="${esc(runId)}" placeholder="${esc(tr('swarm.steer_placeholder', 'Steer active swarm members…'))}" aria-label="${esc(tr('swarm.steer_aria', 'Steer active swarm members'))}" />
+            <button type="button" class="btn soft-aqua sm" data-action="swarm-steer-run" data-swarm-btn="steer" data-run-id="${esc(runId)}">${ico('zap', 13)}<span>${esc(tr('swarm.steer', 'Steer'))}</span></button>
           </div>
         </div>
         <div class="swarm-drift-banner lint-callout" role="alert" data-swarm-slot="drift-banner"${selectedRun && vm.driftVisible ? '' : ' hidden'}>${selectedRun ? vm.driftInnerHTML : ''}</div>
         <div class="section-block" data-swarm-slot="members-section">
           <div class="section-head">
-            <span class="section-head-left"><span>Members</span></span>
+            <span class="section-head-left"><span>${esc(tr('swarm.members_heading', 'Members'))}</span></span>
             <span class="section-meta tabular" data-swarm-slot="members-count">${selectedRun ? vm.rawMembers.length : 0}</span>
           </div>
-          <div class="surface-list" data-swarm-slot="members-loading"${hasMembers ? ' hidden' : ''}><div class="surface-empty">Loading member details…</div></div>
+          <div class="surface-list" data-swarm-slot="members-loading"${hasMembers ? ' hidden' : ''}><div class="surface-empty">${esc(tr('swarm.members_loading', 'Loading member details…'))}</div></div>
           <div class="swarm-members-grid" data-swarm-slot="members-grid"${hasMembers ? '' : ' hidden'}>${membersCardsHTML}</div>
         </div>
         <div class="section-block" data-swarm-slot="findings-section">
           <div class="section-head">
-            <span class="section-head-left"><span>Consensus Findings</span></span>
+            <span class="section-head-left"><span>${esc(tr('swarm.findings_heading', 'Consensus Findings'))}</span></span>
             <span class="section-meta tabular" data-swarm-slot="findings-count">${findingsCount}</span>
           </div>
           <div data-swarm-slot="findings-body">${findingsBodyHTML}</div>
         </div>
         <div class="section-block swarm-details-group" data-swarm-slot="details-group">
           <details class="swarm-details inline-form-card" data-swarm-details="rejected"${openDetails && openDetails.has('rejected') ? ' open' : ''}>
-            <summary class="section-head"><span>Rejected Findings</span><span class="section-meta tabular" data-swarm-slot="rejected-count">${detailsData.rejectedCount}</span></summary>
+            <summary class="section-head"><span>${esc(tr('swarm.rejected_heading', 'Rejected Findings'))}</span><span class="section-meta tabular" data-swarm-slot="rejected-count">${detailsData.rejectedCount}</span></summary>
             <div class="swarm-details-body" data-swarm-slot="rejected-body">${detailsData.rejectedBody}</div>
           </details>
           <details class="swarm-details inline-form-card" data-swarm-details="entries"${openDetails && openDetails.has('entries') ? ' open' : ''}>
-            <summary class="section-head"><span>Board Entries</span><span class="section-meta tabular" data-swarm-slot="entries-count">${detailsData.entriesCount}</span></summary>
+            <summary class="section-head"><span>${esc(tr('swarm.entries_heading', 'Board Entries'))}</span><span class="section-meta tabular" data-swarm-slot="entries-count">${detailsData.entriesCount}</span></summary>
             <div class="swarm-details-body" data-swarm-slot="entries-body">${detailsData.entriesBody}</div>
           </details>
           <details class="swarm-details inline-form-card" data-swarm-details="notes"${openDetails && openDetails.has('notes') ? ' open' : ''}>
-            <summary class="section-head"><span>Notes &amp; Open Questions</span><span class="section-meta tabular" data-swarm-slot="notes-count">${detailsData.notesCount}</span></summary>
+            <summary class="section-head"><span>${esc(tr('swarm.notes_heading', 'Notes & Open Questions'))}</span><span class="section-meta tabular" data-swarm-slot="notes-count">${detailsData.notesCount}</span></summary>
             <div class="swarm-details-body" data-swarm-slot="notes-body">${detailsData.notesBody}</div>
           </details>
         </div>
@@ -1361,6 +1455,13 @@
     setHiddenIfChanged(bodyEl, false);
 
     const run = vm.selectedRun;
+    const validRunsCount = (vm.runs || []).filter((r) => r && r.id).length;
+    setHiddenIfChanged(host.querySelector('[data-swarm-slot="runs-details"]'), validRunsCount === 0);
+    setHiddenIfChanged(host.querySelector('[data-swarm-slot="runs-selected"]'), false);
+    setClassIfChanged(host.querySelector('[data-swarm-slot="runs-selected-dot"]'), vm.selDotCls);
+    setTextIfChanged(host.querySelector('[data-swarm-slot="runs-selected-title"]'), vm.selTitle);
+    setTextIfChanged(host.querySelector('[data-swarm-slot="runs-selected-progress"]'), vm.selProgress);
+    setTextIfChanged(host.querySelector('[data-swarm-slot="runs-count"]'), String(validRunsCount));
     reconcileRunPills(host.querySelector('[data-swarm-slot="run-pills"]'), vm.runs, run.id);
 
     const headerEl = host.querySelector('[data-swarm-slot="run-header"]');
@@ -1431,13 +1532,15 @@
     if (!host) return;
     const s = getState();
     const vm = buildSwarmViewModel(s);
+    const currentLang = currentUILang();
 
     const hasDOMPatching = Boolean(
       typeof document !== 'undefined' &&
       document &&
       typeof document.createElement === 'function' &&
       typeof host.querySelector === 'function' &&
-      host.querySelector('[data-swarm-slot="body"]')
+      host.querySelector('[data-swarm-slot="body"]') &&
+      (!host.dataset || host.dataset.swarmLang === currentLang)
     );
 
     if (hasDOMPatching) {
@@ -1470,6 +1573,9 @@
     }
 
     setHTML(host, renderSwarmSkeletonHTML(vm, openDetails));
+    if (host.dataset) {
+      host.dataset.swarmLang = currentLang;
+    }
 
     if (vm.selectedRun && typeof host.querySelector === 'function') {
       const primeSlotHTML = (sel, html) => {
@@ -1588,22 +1694,24 @@
       card.classList.toggle('has-fail', isBlockingFailed);
     }
 
-    const metaParts = [`${doneMembers}/${totalMembers} members`];
+    const metaParts = [tr('swarm.inline_members', '{done}/{total} members', { done: doneMembers, total: totalMembers })];
     if (digest) {
-      let verText = `${verifiedCount} verified`;
+      let verText = tr('swarm.inline_verified', '{n} verified', { n: verifiedCount });
       if (findings.length > 0) {
-        verText = `${verifiedCount}/${findings.length} verified`;
+        verText = tr('swarm.inline_verified_ratio', '{verified}/{total} verified', { verified: verifiedCount, total: findings.length });
         if (p0Count > 0 || p1Count > 0) {
           verText += ` (P0:${p0Count} P1:${p1Count})`;
         }
       }
       metaParts.push(verText);
     } else if (typeof run.verified_findings_count === 'number' && Number.isFinite(run.verified_findings_count)) {
-      metaParts.push(`${run.verified_findings_count} verified`);
+      metaParts.push(tr('swarm.inline_verified', '{n} verified', { n: run.verified_findings_count }));
     }
 
     const titleText = String(run.title || run.id);
     const statusCls = `status-pill ${statusTone}`;
+    const statusLabel = localizedStatus(status);
+    const openLabel = tr('swarm.open_swarm', 'Open Swarm');
     const metaText = metaParts.join(' · ');
 
     if (typeof card.querySelector === 'function') {
@@ -1614,9 +1722,10 @@
       if (titleEl && statusEl && metaEl && openBtn) {
         setTextIfChanged(titleEl, titleText);
         setClassIfChanged(statusEl, statusCls);
-        setTextIfChanged(statusEl, status);
+        setTextIfChanged(statusEl, statusLabel);
         setTextIfChanged(metaEl, metaText);
         setDataIfChanged(openBtn, 'swarmId', run.id);
+        setTextIfChanged(openBtn.querySelector('[data-inline-swarm-slot="open-label"]'), openLabel);
         return;
       }
     }
@@ -1625,11 +1734,11 @@
       <span class="inline-flow-title">
         ${ico('grid', 14)}
         <span data-inline-swarm-slot="title">${esc(titleText)}</span>
-        <span class="${esc(statusCls)}" data-inline-swarm-slot="status">${esc(status)}</span>
+        <span class="${esc(statusCls)}" data-inline-swarm-slot="status">${esc(statusLabel)}</span>
       </span>
       <div class="btn-row">
         <span class="meta-mono tabular" data-inline-swarm-slot="meta">${esc(metaText)}</span>
-        <button type="button" class="btn ghost sm" data-action="open-swarm-view" data-inline-swarm-slot="open-btn" data-swarm-id="${esc(run.id)}">${ico('external', 13)}<span>Open Swarm</span></button>
+        <button type="button" class="btn ghost sm" data-action="open-swarm-view" data-inline-swarm-slot="open-btn" data-swarm-id="${esc(run.id)}">${ico('external', 13)}<span data-inline-swarm-slot="open-label">${esc(openLabel)}</span></button>
       </div>
     </div>`);
   }
@@ -1666,7 +1775,7 @@
     const text = inp ? String(inp.value || '').trim() : '';
     if (!id) return;
     if (!text) {
-      toast('Enter steer guidance first', true);
+      toast(tr('swarm.toast.enter_steer', 'Enter steer guidance first'), true);
       return;
     }
     controlSwarmRun(id, { action: 'steer', text }).then((res) => {
@@ -1682,7 +1791,7 @@
       render: renderSwarmView,
       onActivate: () => {
         renderSwarmView();
-        loadSwarms().catch((err) => toast((err && err.message) || 'Failed to load swarms', true));
+        loadSwarms().catch((err) => toast((err && err.message) || tr('swarm.toast.load_failed', 'Failed to load swarms'), true));
       }
     });
   }
@@ -1707,11 +1816,11 @@
           renderSwarmView();
         }
         if (runId) {
-          loadSwarmDetail(runId).catch((err) => toast((err && err.message) || 'Failed to load swarm detail', true));
+          loadSwarmDetail(runId).catch((err) => toast((err && err.message) || tr('swarm.toast.detail_failed', 'Failed to load swarm detail'), true));
         }
       },
       'swarm-refresh': () => {
-        loadSwarms().catch((err) => toast((err && err.message) || 'Failed to refresh swarms', true));
+        loadSwarms().catch((err) => toast((err && err.message) || tr('swarm.toast.refresh_failed', 'Failed to refresh swarms'), true));
       },
       'swarm-select-run': (target) => {
         const ds = (target && target.dataset) || {};
@@ -1722,7 +1831,7 @@
         s.currentSwarm = s.swarmsByID[runId] || null;
         syncSwarmViewHash();
         renderSwarmView();
-        loadSwarmDetail(runId).catch((err) => toast((err && err.message) || 'Failed to load swarm detail', true));
+        loadSwarmDetail(runId).catch((err) => toast((err && err.message) || tr('swarm.toast.detail_failed', 'Failed to load swarm detail'), true));
       },
       'swarm-cancel-run': (target) => {
         const runId = String((target && target.dataset && target.dataset.runId) || getState().currentSwarmId || '').trim();
@@ -1749,7 +1858,7 @@
         if (!sid) return;
         if (typeof AceLab.switchView === 'function') AceLab.switchView('chat');
         if (typeof AceLab.selectSession === 'function') {
-          AceLab.selectSession(sid).catch((err) => toast((err && err.message) || 'Failed to open session', true));
+          AceLab.selectSession(sid).catch((err) => toast((err && err.message) || tr('swarm.toast.open_session_failed', 'Failed to open session'), true));
         }
       }
     });

@@ -7533,3 +7533,250 @@ func TestDaemonFlowAgentRunnerClearsACPSessionRefOnBindingChange(t *testing.T) {
 		t.Fatalf("final sessions[%s] binding = (%q, %q), want (eng-b, model-b)", sid, dbEngine, dbModel)
 	}
 }
+
+func TestRecoverInterruptedSessionsClearsFlowAttentionPreservesWeb(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	const (
+		seedTS    = int64(1000)
+		recoverTS = int64(9000)
+	)
+	seed := func(id, source, flowNodeID, state, summary, leaseID string) {
+		t.Helper()
+		var nodePtr *string
+		if flowNodeID != "" {
+			n := flowNodeID
+			nodePtr = &n
+		}
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID:                id,
+			FlowNodeID:        nodePtr,
+			Title:             id,
+			Source:            source,
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      tmp,
+			RoleID:            string(config.RoleImplementer),
+			EngineID:          "eng-a",
+			ModelID:           "model-a",
+			BehaviorProfileID: "default-prof",
+			AttentionState:    state,
+			UpdatedAt:         seedTS,
+		}); err != nil {
+			t.Fatalf("InsertSession(%s): %v", id, err)
+		}
+		if summary != "" || leaseID != "" {
+			var sumArg any
+			if summary != "" {
+				sumArg = summary
+			}
+			var leaseArg any
+			if leaseID != "" {
+				leaseArg = leaseID
+			}
+			if _, err := store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET attention_summary = ?, execution_lease_id = ? WHERE id = ?;`,
+				sumArg, leaseArg, id,
+			); err != nil {
+				t.Fatalf("seed summary/lease(%s): %v", id, err)
+			}
+		}
+	}
+
+	// Historical flow worker sessions (source='flow' or non-empty flow_node_id).
+	seed("flow-handoff", "flow", "", "handoff", "stale flow handoff", "")
+	seed("flow-blocked", "flow", "", "blocked", "stale flow blocked", "")
+	seed("flow-errored", "flow", "", "errored", "stale flow error", "")
+	seed("flow-running", "flow", "", "running", "in flight", "lease-flow-1")
+	seed("flow-archived", "flow", "", "archived", "", "")
+	seed("node-handoff", "web", "n-1", "handoff", "node handoff", "")
+	seed("node-blocked", "web", "n-2", "blocked", "node blocked", "")
+	seed("node-errored", "web", "n-3", "errored", "node error", "")
+
+	// Interactive web sessions (source='web' with NULL or whitespace-only flow_node_id).
+	seed("web-handoff", "web", "", "handoff", "keep web handoff", "")
+	seed("web-blocked", "web", "   ", "blocked", "keep web blocked", "")
+	seed("web-errored", "web", "", "errored", "keep web errored", "")
+	seed("web-waiting", "web", "", "waiting_exec", "running cmd", "lease-web-1")
+
+	if err := recoverInterruptedSessions(ctx, store, recoverTS); err != nil {
+		t.Fatalf("recoverInterruptedSessions: %v", err)
+	}
+
+	assertRow := func(id, wantState string, wantSummary sql.NullString, wantLeaseValid bool, wantUpdatedAt int64) {
+		t.Helper()
+		var gotState string
+		var gotSummary, gotLease sql.NullString
+		var gotUpdatedAt int64
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, attention_summary, execution_lease_id, updated_at FROM sessions WHERE id = ?;`, id,
+		).Scan(&gotState, &gotSummary, &gotLease, &gotUpdatedAt); err != nil {
+			t.Fatalf("query session %s: %v", id, err)
+		}
+		if gotState != wantState || gotSummary != wantSummary || gotLease.Valid != wantLeaseValid || gotUpdatedAt != wantUpdatedAt {
+			t.Fatalf("session %s = (state=%q, summary=%+v, leaseValid=%v, updated_at=%d), want (%q, %+v, %v, %d)",
+				id, gotState, gotSummary, gotLease.Valid, gotUpdatedAt, wantState, wantSummary, wantLeaseValid, wantUpdatedAt)
+		}
+	}
+
+	nullStr := sql.NullString{}
+	assertRow("flow-handoff", "idle", nullStr, false, recoverTS)
+	assertRow("flow-blocked", "idle", nullStr, false, recoverTS)
+	assertRow("flow-errored", "idle", nullStr, false, recoverTS)
+	assertRow("flow-running", "idle", nullStr, false, recoverTS)
+	assertRow("flow-archived", "archived", nullStr, false, seedTS)
+	assertRow("node-handoff", "idle", nullStr, false, recoverTS)
+	assertRow("node-blocked", "idle", nullStr, false, recoverTS)
+	assertRow("node-errored", "idle", nullStr, false, recoverTS)
+
+	assertRow("web-handoff", "handoff", sql.NullString{String: "keep web handoff", Valid: true}, false, seedTS)
+	assertRow("web-blocked", "blocked", sql.NullString{String: "keep web blocked", Valid: true}, false, seedTS)
+	assertRow("web-errored", "errored", sql.NullString{String: "keep web errored", Valid: true}, false, seedTS)
+	assertRow("web-waiting", "idle", nullStr, false, recoverTS)
+}
+
+func TestRunDaemonFlowSweepsPrunesExcessSwarmRunsWithEffectiveLimit(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	nowUnix := int64(1_750_000_000)
+	clock := config.NewFakeClock(time.Unix(nowUnix, 0).UTC())
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			Swarm: config.SwarmConfig{
+				RetentionHours:  168,
+				MaxRetainedRuns: 3,
+			},
+		},
+	}
+	swStore := swarm.NewStore(store, clock)
+	swEng := swarm.NewSwarmEngine(swarm.Options{
+		DB:       store,
+		Store:    swStore,
+		SwarmCfg: bundle.Daemon.Swarm,
+		Clock:    clock,
+	})
+
+	seedRun := func(id, status string, createdAt int64) {
+		t.Helper()
+		var finPtr *int64
+		if swarm.IsTerminalRunStatus(status) {
+			f := createdAt + 5
+			finPtr = &f
+		}
+		if err := swStore.CreateRun(ctx, swarm.RunRow{
+			ID:            id,
+			Kind:          "explore",
+			IsolationMode: swarm.IsolationSharedBoard,
+			Title:         id,
+			Goal:          "goal-" + id,
+			Status:        status,
+			Quorum:        1,
+			MaxCostUSD:    1.0,
+			CreatedAt:     createdAt,
+			FinishedAt:    finPtr,
+		}, []swarm.MemberRow{{
+			MemberID: "lens-1",
+			Title:    "Lens 1",
+			RoleKind: swarm.RoleLens,
+			EngineID: "eng-a",
+			ModelID:  "model-a",
+			Status:   swarm.MemberDone,
+		}}); err != nil {
+			t.Fatalf("CreateRun(%s): %v", id, err)
+		}
+	}
+
+	remainingRunIDs := func() []string {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(ctx, `SELECT id FROM swarm_runs ORDER BY created_at DESC, id DESC;`)
+		if err != nil {
+			t.Fatalf("query swarm_runs: %v", err)
+		}
+		defer func() {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close swarm_runs rows: %v", cerr)
+			}
+		}()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan swarm_run id: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("swarm_runs rows err: %v", err)
+		}
+		return ids
+	}
+
+	// All runs are well inside the 168h TTL so only PruneExcessRunsWithLimit removes runs.
+	seedRun("swm-active-old", swarm.StatusRunning, nowUnix-500)
+	seedRun("swm-term-1", swarm.StatusDone, nowUnix-400)
+	seedRun("swm-term-2", swarm.StatusCanceled, nowUnix-300)
+	seedRun("swm-term-3", swarm.StatusFailed, nowUnix-200)
+	seedRun("swm-term-4", swarm.StatusDone, nowUnix-100)
+
+	// 1. User settings override = 0 -> falls back to bundle.Daemon.Swarm.MaxRetainedRuns (3).
+	var stderrBuf bytes.Buffer
+	defaultSettings := config.DefaultUserSettings()
+	runDaemonFlowSweeps(ctx, store, nil, nil, defaultSettings, tmp, tmp, nowUnix, &stderrBuf, daemonSweepDeps{
+		bundle:      &bundle,
+		swarmEngine: swEng,
+	})
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr on baseline sweep: %q", stderrBuf.String())
+	}
+	wantAfterBaseline := []string{"swm-term-4", "swm-term-3", "swm-term-2", "swm-active-old"}
+	if got := remainingRunIDs(); !slices.Equal(got, wantAfterBaseline) {
+		t.Fatalf("remaining runs after baseline limit=3 = %v, want %v", got, wantAfterBaseline)
+	}
+
+	// 2. User settings override = 2 takes precedence over bundle baseline (3).
+	overrideSettings := config.DefaultUserSettings()
+	overrideSettings.SwarmMaxRetainedRuns = 2
+	runDaemonFlowSweeps(ctx, store, nil, nil, overrideSettings, tmp, tmp, nowUnix+10, &stderrBuf, daemonSweepDeps{
+		bundle:      &bundle,
+		swarmEngine: swEng,
+	})
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr on override sweep: %q", stderrBuf.String())
+	}
+	wantAfterOverride := []string{"swm-term-4", "swm-term-3", "swm-active-old"}
+	if got := remainingRunIDs(); !slices.Equal(got, wantAfterOverride) {
+		t.Fatalf("remaining runs after override limit=2 = %v, want %v", got, wantAfterOverride)
+	}
+
+	// 3. Re-running sweep with the same limit is idempotent (no further deletions, no errors).
+	runDaemonFlowSweeps(ctx, store, nil, nil, overrideSettings, tmp, tmp, nowUnix+20, &stderrBuf, daemonSweepDeps{
+		bundle:      &bundle,
+		swarmEngine: swEng,
+	})
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr on idempotent re-sweep: %q", stderrBuf.String())
+	}
+	if got := remainingRunIDs(); !slices.Equal(got, wantAfterOverride) {
+		t.Fatalf("remaining runs after idempotent re-sweep = %v, want %v", got, wantAfterOverride)
+	}
+}

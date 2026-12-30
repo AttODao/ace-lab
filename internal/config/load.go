@@ -427,6 +427,7 @@ type rawSwarmConfig struct {
 	DefaultMaxToolSteps *int                            `toml:"default_max_tool_steps"`
 	DefaultMaxCostUSD   *float64                        `toml:"default_max_cost_usd"`
 	RetentionHours      *int                            `toml:"retention_hours"`
+	MaxRetainedRuns     *int                            `toml:"max_retained_runs"`
 	Presets             map[string]rawSwarmPresetConfig `toml:"presets"`
 }
 
@@ -746,6 +747,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		swarm.DefaultMaxToolSteps = intOr(r.Swarm.DefaultMaxToolSteps, swarm.DefaultMaxToolSteps)
 		swarm.DefaultMaxCostUSD = floatOr(r.Swarm.DefaultMaxCostUSD, swarm.DefaultMaxCostUSD)
 		swarm.RetentionHours = intOr(r.Swarm.RetentionHours, swarm.RetentionHours)
+		swarm.MaxRetainedRuns = intOr(r.Swarm.MaxRetainedRuns, swarm.MaxRetainedRuns)
 		if r.Swarm.Presets != nil {
 			swarm.Presets = make(map[string]SwarmPresetConfig, len(r.Swarm.Presets))
 			for name, rp := range r.Swarm.Presets {
