@@ -401,36 +401,49 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		return out, context.Canceled
 	}
 	if !sem.TryAcquire() {
-		qTimer := e.clock.After(time.Duration(e.cfg.QueueWaitTimeoutS) * time.Second)
-		if e.hooks.OnQueued != nil {
-			e.hooks.OnQueued(jobID, lockClass)
-		}
-		switch sem.acquireOrTimeout(jobCtx, qTimer) {
-		case semAcquired:
-			// Semaphore acquired.
-		case semCanceled:
-			out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
-			finishJob(out)
-			return out, context.Canceled
-		case semTimedOut:
-			tj.detached.Store(true)
-			stopBridge()
-			e.markSessionWaitingExec(req.SessionID, jobID)
-			markDetachedReady()
-			if e.hooks.OnDetached != nil {
-				e.hooks.OnDetached(jobID, ExecStatusDetachedQueued)
+		if req.NoDetach {
+			// Blocking callers wait for a slot instead of arming queue_wait_timeout_s and
+			// detaching, so the returned outcome always reflects the real command result.
+			if e.hooks.OnQueued != nil {
+				e.hooks.OnQueued(jobID, lockClass)
 			}
-			go func() {
-				var out ExecOutcome
-				if err := sem.Acquire(jobCtx); err != nil {
-					out = ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
-				} else {
-					out = e.runWithSemaphore(jobCtx, req, sem)
-				}
-				<-detachedReady
+			if err := sem.Acquire(jobCtx); err != nil {
+				out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
 				finishJob(out)
-			}()
-			return ExecOutcome{JobID: jobID, Status: ExecStatusDetachedQueued}, nil
+				return out, context.Canceled
+			}
+		} else {
+			qTimer := e.clock.After(time.Duration(e.cfg.QueueWaitTimeoutS) * time.Second)
+			if e.hooks.OnQueued != nil {
+				e.hooks.OnQueued(jobID, lockClass)
+			}
+			switch sem.acquireOrTimeout(jobCtx, qTimer) {
+			case semAcquired:
+				// Semaphore acquired.
+			case semCanceled:
+				out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
+				finishJob(out)
+				return out, context.Canceled
+			case semTimedOut:
+				tj.detached.Store(true)
+				stopBridge()
+				e.markSessionWaitingExec(req.SessionID, jobID)
+				markDetachedReady()
+				if e.hooks.OnDetached != nil {
+					e.hooks.OnDetached(jobID, ExecStatusDetachedQueued)
+				}
+				go func() {
+					var out ExecOutcome
+					if err := sem.Acquire(jobCtx); err != nil {
+						out = ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
+					} else {
+						out = e.runWithSemaphore(jobCtx, req, sem)
+					}
+					<-detachedReady
+					finishJob(out)
+				}()
+				return ExecOutcome{JobID: jobID, Status: ExecStatusDetachedQueued}, nil
+			}
 		}
 	}
 
@@ -461,6 +474,15 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 			finishJob(out)
 		}
 	}()
+
+	// Blocking callers never detach: wait for the child to finish without arming
+	// sync_exec_timeout_s. Caller ctx cancellation (via stopBridge) and activity_timeout_s
+	// inside runShellProcessWithEnv still apply normally.
+	if req.NoDetach {
+		out := <-resultCh
+		finishJob(out)
+		return out, out.Err
+	}
 
 	// Wait until the process either completes early or fork+exec has started before arming
 	// the sync_exec_timeout_s timer so tests observing OnStarted can advance FakeClock deterministically.

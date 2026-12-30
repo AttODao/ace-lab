@@ -19,12 +19,19 @@ import (
 // mid-turn steers with a non-empty provider session ID and the driver accepts mid-turn
 // steering; otherwise falls back to inserting mode='queue' into prompt_queue.
 func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (DeliveryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return DeliveryResult{}, err
+	}
 	ms, err := m.getSession(sessionID)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
 
 	ms.steerMu.Lock()
+	if err := ctx.Err(); err != nil {
+		ms.steerMu.Unlock()
+		return DeliveryResult{}, err
+	}
 	accepting := ms.acceptingSteer
 	turnSeq := ms.turnSeq
 	var drv EngineDriver
@@ -93,6 +100,14 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 	return DeliveryResult{Mode: "queue", QueueID: qid}, nil
 }
 
+// ephemeralSteerDriver is an optional EngineDriver capability that queues a steer marked
+// NoContinueOnStop: an active worker still receives the injected SystemMessage, but a
+// stopping worker is never forced to continue the finished turn. Drivers that do not
+// implement it fall back to the plain Steer path.
+type ephemeralSteerDriver interface {
+	SteerEphemeral(ctx context.Context, providerSID, text string) (bool, error)
+}
+
 // SteerActiveTurn delivers text directly to the active turn's EngineDriver only when
 // the session is currently accepting mid-turn steers and (if expectedTurnSeq > 0) its
 // active turn sequence matches expectedTurnSeq. Unlike Steer, it never falls back to
@@ -133,22 +148,23 @@ func (m *WorkerManager) SteerActiveTurn(ctx context.Context, sessionID string, e
 		return false, nil
 	}
 
-	delivered, serr := drv.Steer(ctx, acpSID, text)
+	var delivered bool
+	var serr error
+	if ed, ok := drv.(ephemeralSteerDriver); ok {
+		delivered, serr = ed.SteerEphemeral(ctx, acpSID, text)
+	} else {
+		delivered, serr = drv.Steer(ctx, acpSID, text)
+	}
 	if serr != nil {
 		ms.steerMu.Unlock()
 		return false, serr
 	}
 	if delivered {
-		_, isStdio := drv.(*acpStdioDriver)
-		if !isStdio {
-			if trimmed := strings.TrimSpace(text); trimmed != "" {
-				ms.attemptSteers = append(ms.attemptSteers, trimmed)
-			}
-		}
+		// This path delivers ephemeral soft-deadline wrap-up steers only. They must never
+		// leak into the attempt's steer history (ms.attemptSteers is replayed by
+		// preserveSteersForRetry and retry replay), so unlike Steer we deliberately skip
+		// both ms.attemptSteers and RecordMidTurnSteer here.
 		ms.steerMu.Unlock()
-		if !isStdio {
-			m.RecordMidTurnSteer(sessionID, text)
-		}
 		return true, nil
 	}
 	ms.steerMu.Unlock()

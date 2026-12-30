@@ -178,6 +178,7 @@ type Digest struct {
 	FailedCount       int                `json:"failed_count"`
 	Quorum            int                `json:"quorum"`
 	AnchorAdjudicated bool               `json:"anchor_adjudicated"`
+	AnchorSkipReason  string             `json:"anchor_skip_reason,omitempty"`
 	WorkspaceDrifted  bool               `json:"workspace_drifted"`
 	DriftWarning      string             `json:"drift_warning,omitempty"`
 	CacheHitRatio     float64            `json:"cache_hit_ratio"`

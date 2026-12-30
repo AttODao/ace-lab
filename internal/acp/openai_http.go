@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -48,6 +50,9 @@ const (
 
 var (
 	errSSELineTooLong = errors.New("acp: openai_http SSE line exceeds 4 MiB limit")
+	// errOpenAIPreHeaderTimeout marks a retryable transport timeout raised before the
+	// provider sent any response headers (for example Transport.ResponseHeaderTimeout).
+	errOpenAIPreHeaderTimeout = errors.New("acp: openai_http response header timeout")
 
 	openAIReservedSessionIDHeaders = map[string]bool{
 		"authorization":     true,
@@ -346,6 +351,9 @@ func (m *WorkerManager) getOpenAIHTTPResources(engineID string, spec config.Engi
 				IdleConnTimeout:       90 * time.Second,
 				TLSHandshakeTimeout:   15 * time.Second,
 				ExpectContinueTimeout: 1 * time.Second,
+				// Bound the wait for response headers so a silent proxy/provider hang fails
+				// fast and gets retried instead of burning the whole turn timeout.
+				ResponseHeaderTimeout: 60 * time.Second,
 			}
 			client = &http.Client{Transport: tr}
 			m.openAIHTTPClients[key] = client
@@ -642,7 +650,7 @@ type openAIHTTPSession struct {
 	callbacks     WorkerCallbacks
 	activeTurn    bool
 	activeCancel  context.CancelFunc
-	pendingSteers []string
+	pendingSteers []SteerEntry
 }
 
 type openAIEffortFallbackKey struct {
@@ -722,14 +730,15 @@ func (d *openAIHTTPDriver) effectiveAPIKeyFile() string {
 }
 
 var (
-	_ EngineDriver        = (*openAIHTTPDriver)(nil)
-	_ inProcessHTTPDriver = (*openAIHTTPDriver)(nil)
-	_ driverHealthChecker = (*openAIHTTPDriver)(nil)
-	_ UnattendedSetter    = (*openAIHTTPDriver)(nil)
-	_ EffortUpdater       = (*openAIHTTPDriver)(nil)
-	_ EffortInspector     = (*openAIHTTPDriver)(nil)
-	_ activityNotifier    = (*openAIHTTPDriver)(nil)
-	_ pendingSteerDrainer = (*openAIHTTPDriver)(nil)
+	_ EngineDriver         = (*openAIHTTPDriver)(nil)
+	_ inProcessHTTPDriver  = (*openAIHTTPDriver)(nil)
+	_ driverHealthChecker  = (*openAIHTTPDriver)(nil)
+	_ UnattendedSetter     = (*openAIHTTPDriver)(nil)
+	_ EffortUpdater        = (*openAIHTTPDriver)(nil)
+	_ EffortInspector      = (*openAIHTTPDriver)(nil)
+	_ activityNotifier     = (*openAIHTTPDriver)(nil)
+	_ pendingSteerDrainer  = (*openAIHTTPDriver)(nil)
+	_ ephemeralSteerDriver = (*openAIHTTPDriver)(nil)
 )
 
 func (d *openAIHTTPDriver) PID() int              { return 0 }
@@ -964,7 +973,12 @@ func (d *openAIHTTPDriver) ForkSession(_ context.Context, _ DriverSessionParams)
 	return "", ErrForkUnsupported
 }
 
-func (d *openAIHTTPDriver) Steer(_ context.Context, providerSID, text string) (bool, error) {
+func (d *openAIHTTPDriver) enqueueSteer(ctx context.Context, providerSID, text string, noContinueOnStop bool) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
 	if d == nil {
 		return false, nil
 	}
@@ -982,8 +996,22 @@ func (d *openAIHTTPDriver) Steer(_ context.Context, providerSID, text string) (b
 	if sess == nil || !sess.activeTurn {
 		return false, nil
 	}
-	sess.pendingSteers = append(sess.pendingSteers, trimmed)
+	sess.pendingSteers = append(sess.pendingSteers, SteerEntry{
+		Text:             trimmed,
+		NoContinueOnStop: noContinueOnStop,
+	})
 	return true, nil
+}
+
+func (d *openAIHTTPDriver) Steer(ctx context.Context, providerSID, text string) (bool, error) {
+	return d.enqueueSteer(ctx, providerSID, text, false)
+}
+
+// SteerEphemeral mirrors Steer but queues the steer entry with NoContinueOnStop=true so an
+// active worker receives the wrap-up nudge between tool steps while a finished turn
+// (len(stepRes.ToolCalls) == 0) is never forced into a follow-up completion.
+func (d *openAIHTTPDriver) SteerEphemeral(ctx context.Context, providerSID, text string) (bool, error) {
+	return d.enqueueSteer(ctx, providerSID, text, true)
 }
 
 func (d *openAIHTTPDriver) DrainPendingSteers(providerSID string) []string {
@@ -997,7 +1025,12 @@ func (d *openAIHTTPDriver) DrainPendingSteers(providerSID string) []string {
 	if sess == nil || len(sess.pendingSteers) == 0 {
 		return nil
 	}
-	drained := append([]string(nil), sess.pendingSteers...)
+	var drained []string
+	for _, entry := range sess.pendingSteers {
+		if !entry.NoContinueOnStop {
+			drained = append(drained, entry.Text)
+		}
+	}
 	sess.pendingSteers = nil
 	return drained
 }
@@ -1463,9 +1496,15 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 			var steers []string
 			d.mu.Lock()
 			if steerFollowups < openAIMaxSteerFollowups && len(sess.pendingSteers) > 0 {
-				steers = append([]string(nil), sess.pendingSteers...)
+				for _, entry := range sess.pendingSteers {
+					if !entry.NoContinueOnStop {
+						steers = append(steers, entry.Text)
+					}
+				}
 				sess.pendingSteers = nil
-				steerFollowups++
+				if len(steers) > 0 {
+					steerFollowups++
+				}
 			}
 			d.mu.Unlock()
 			if len(steers) > 0 {
@@ -1493,16 +1532,22 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 			}
 			d.mu.Lock()
 			if steerFollowups < openAIMaxSteerFollowups && len(sess.pendingSteers) > 0 {
-				steers = append([]string(nil), sess.pendingSteers...)
+				for _, entry := range sess.pendingSteers {
+					if !entry.NoContinueOnStop {
+						steers = append(steers, entry.Text)
+					}
+				}
 				sess.pendingSteers = nil
-				steerFollowups++
-				d.mu.Unlock()
-				sess.messages = append(sess.messages, openAIMessage{
-					Role:        "user",
-					ContentText: "[User mid-turn steer]: " + strings.Join(steers, "\n"),
-					HasContent:  true,
-				})
-				continue
+				if len(steers) > 0 {
+					steerFollowups++
+					d.mu.Unlock()
+					sess.messages = append(sess.messages, openAIMessage{
+						Role:        "user",
+						ContentText: "[User mid-turn steer]: " + strings.Join(steers, "\n"),
+						HasContent:  true,
+					})
+					continue
+				}
 			}
 			sess.activeTurn = false
 			d.mu.Unlock()
@@ -1573,6 +1618,19 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		}
 
 		var notices []string
+		var midSteers []string
+		d.mu.Lock()
+		if len(sess.pendingSteers) > 0 {
+			midSteers = make([]string, 0, len(sess.pendingSteers))
+			for _, entry := range sess.pendingSteers {
+				midSteers = append(midSteers, entry.Text)
+			}
+			sess.pendingSteers = nil
+		}
+		d.mu.Unlock()
+		if len(midSteers) > 0 {
+			notices = append(notices, "[User mid-turn steer]: "+strings.Join(midSteers, "\n"))
+		}
 		if hasDeadline && wrapUpMargin > 0 && !deadlineWarnSent {
 			rem := turnDeadline.Sub(d.clock.Now())
 			if rem <= 2*wrapUpMargin && rem > wrapUpMargin {
@@ -1857,15 +1915,29 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		if attempt < openAIMaxRetries {
 			delay := time.Second << uint(attempt+1)
 			if isRetryHTTP && retryErr.hasRetryAfter {
+				// An explicit Retry-After header is honored verbatim: no jitter is applied.
 				delay = retryErr.retryAfter
+			} else if openAIRetryJitterEnabled(d.clock) {
+				// Bounded 0.75..1.0 jitter only on the real wall clock; FakeClock unit
+				// tests keep exact 2s/4s/8s backoff so they stay fully deterministic.
+				delay = applyOpenAIRetryJitter(delay)
 			}
-			timerCh := d.clock.After(delay)
-			select {
-			case <-ctx.Done():
-				return openAIStepResult{}, ctx.Err()
-			case <-timerCh:
-				continue
+			// Only wait when the retry still fits inside the remaining turn budget.
+			// ctx.Deadline() is always derived from the real wall clock (never from
+			// d.clock), so compare with time.Until instead of d.clock.Now(); mixing a
+			// FakeClock timestamp with a real deadline would misclassify every retry.
+			if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > delay {
+				timerCh := d.clock.After(delay)
+				select {
+				case <-ctx.Done():
+					return openAIStepResult{}, ctx.Err()
+				case <-timerCh:
+					continue
+				}
 			}
+			// Waiting would sleep past the context deadline, so skip the sleep and fall through to
+			// the terminal error handling below: the underlying HTTP/stream error is surfaced (and
+			// 429 quota accounting still runs) instead of context.DeadlineExceeded masking it.
 		}
 		if isRetryStream {
 			return openAIStepResult{}, herr
@@ -1884,23 +1956,53 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		}
 		if retryErr.excerpt != "" {
 			return openAIStepResult{}, errors.Join(
-				fmt.Errorf("acp: openai_http HTTP %d after %d retries: %s", retryErr.statusCode, openAIMaxRetries, retryErr.excerpt),
+				fmt.Errorf("acp: openai_http HTTP %d after %d retries: %s", retryErr.statusCode, attempt, retryErr.excerpt),
 				retryErr.ioErr,
 			)
 		}
 		return openAIStepResult{}, errors.Join(
-			fmt.Errorf("acp: openai_http HTTP %d after %d retries", retryErr.statusCode, openAIMaxRetries),
+			fmt.Errorf("acp: openai_http HTTP %d after %d retries", retryErr.statusCode, attempt),
 			retryErr.ioErr,
 		)
 	}
 	return openAIStepResult{}, errors.New("acp: openai_http retry loop terminated unexpectedly")
 }
 
+// isRetryableOpenAIStatus reports whether an HTTP status returned by an
+// OpenAI-compatible endpoint is transient and worth retrying. The set matches the
+// retry policies of openai-go and anthropic-sdk-go: 408, 409, 429, 500, 502, 503,
+// 504 and 529 (Anthropic-style "overloaded").
 func isRetryableOpenAIStatus(code int) bool {
-	return code == http.StatusTooManyRequests ||
-		code == http.StatusBadGateway ||
-		code == http.StatusServiceUnavailable ||
-		code == http.StatusGatewayTimeout
+	switch code {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests,
+		http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout, 529:
+		return true
+	default:
+		return false
+	}
+}
+
+// transientOpenAIPreHeaderSentinel returns the canonical sentinel describing a
+// transient transport error raised before any response headers arrived: the peer
+// closed or reset the connection, a broken pipe occurred, or the error is a
+// net.Error timeout (for example Transport.ResponseHeaderTimeout). Returning the
+// sentinel keeps the wrapped retryable error message scrubbed while still matching
+// errors.Is on the original cause. A nil result means the error is not retryable.
+func transientOpenAIPreHeaderSentinel(err error) error {
+	if err == nil {
+		return nil
+	}
+	for _, target := range []error{io.EOF, io.ErrUnexpectedEOF, syscall.ECONNRESET, syscall.ECONNABORTED, syscall.EPIPE} {
+		if errors.Is(err, target) {
+			return target
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return errOpenAIPreHeaderTimeout
+	}
+	return nil
 }
 
 func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
@@ -1997,9 +2099,9 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 			return openAIStepResult{}, cerr
 		}
 		scrubbed := scrubOpenAIErrorText(err.Error(), apiKey)
-		if errors.Is(err, io.ErrUnexpectedEOF) {
+		if sentinel := transientOpenAIPreHeaderSentinel(err); sentinel != nil {
 			return openAIStepResult{}, &openAIRetryableStreamError{
-				err: fmt.Errorf("acp: openai_http request failed: %s: %w", scrubbed, io.ErrUnexpectedEOF),
+				err: fmt.Errorf("acp: openai_http request failed: %s: %w", scrubbed, sentinel),
 			}
 		}
 		return openAIStepResult{}, fmt.Errorf("acp: openai_http request failed: %s", scrubbed)
@@ -2667,6 +2769,29 @@ func containsPlanBlock(s string) bool {
 		return false
 	}
 	return strings.Contains(low[openIdx+len("<plan>"):], "</plan>")
+}
+
+// applyOpenAIRetryJitter applies bounded 0.75..1.0 multiplicative jitter to an
+// exponential backoff delay, mirroring openai-go's retry policy so concurrent
+// workers do not retry in lockstep. Explicit Retry-After delays must stay exact
+// and never pass through this helper.
+func applyOpenAIRetryJitter(delay time.Duration) time.Duration {
+	if delay <= 0 {
+		return delay
+	}
+	return time.Duration(float64(delay) * (0.75 + 0.25*rand.Float64()))
+}
+
+// openAIRetryJitterEnabled reports whether exponential backoff delays should be
+// jittered. Jitter mirrors openai-go so concurrent production workers do not retry
+// in lockstep, but it must never touch a FakeClock driver: deterministic unit tests
+// rely on exact 2s/4s/8s backoff steps. A nil clock means the real clock.
+func openAIRetryJitterEnabled(clock config.Clock) bool {
+	if clock == nil {
+		return true
+	}
+	_, isReal := clock.(config.RealClock)
+	return isReal
 }
 
 func clampRetryAfter(d time.Duration) time.Duration {

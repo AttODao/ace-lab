@@ -70,6 +70,13 @@ type ExecRequest struct {
 	// NoWake requests non-waking offload lease acquisition (wake=false) that fails fast
 	// on offline/HTTP 503 without WoL polling.
 	NoWake bool
+	// NoDetach disables clock-driven auto-detach for blocking callers (such as Flow exec
+	// nodes) that must observe the final outcome of the command in the same call instead of
+	// receiving ExecStatusDetachedQueued/ExecStatusDetachedRunning. When true, queue waits
+	// block on semaphore acquisition rather than arming queue_wait_timeout_s, and the
+	// synchronous wait blocks on command completion rather than arming sync_exec_timeout_s.
+	// Caller ctx cancellation and activity_timeout_s still apply normally.
+	NoDetach bool
 }
 
 // ExecOutcome captures the result of an ExecutionBackend invocation.

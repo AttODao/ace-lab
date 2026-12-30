@@ -521,6 +521,7 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			Backend:      spec.Backend,
 			LockClass:    spec.LockClass,
 			Kind:         "flow",
+			NoDetach:     true,
 		})
 		if berr != nil && out.Status == "" {
 			return NodeOutcome{Status: "infra_error", ErrSummary: berr.Error(), OutputExcerpt: berr.Error(), Err: berr}
@@ -541,6 +542,17 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			return NodeOutcome{Status: "infra_error", ErrSummary: out.InfraReason, ExitCode: &ec, OutputExcerpt: combined, Err: baseErr}
 		case gate.ExecStatusCanceled:
 			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", ExitCode: &ec, OutputExcerpt: combined, Err: context.Canceled}
+		case gate.ExecStatusDetachedQueued, gate.ExecStatusDetachedRunning:
+			// Exec nodes request NoDetach, so a detached job means the backend ignored it.
+			// Never fall through to default ("exit 0") and spawn a concurrent repair agent
+			// in the same worktree while the detached job is still running.
+			return NodeOutcome{
+				Status:        "infra_error",
+				ErrSummary:    fmt.Sprintf("exec backend detached unexpectedly (%s)", out.Status),
+				ExitCode:      &ec,
+				OutputExcerpt: combined,
+				Err:           fmt.Errorf("flow: exec node %s detached unexpectedly (%s)", spec.ID, out.Status),
+			}
 		default:
 			hadFailure = true
 			msg := strings.TrimSpace(out.Stderr + "\n" + out.Output)

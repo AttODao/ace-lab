@@ -1690,6 +1690,13 @@ waitPhase1Done:
 	}
 	e.releaseAnchorSession(ar)
 
+	// Expose why the anchor's Phase 2 adjudication did not run (or did not complete) instead
+	// of silently dropping the diagnostic when Phase 1 still produced findings.
+	anchorSkipReason := ""
+	if ar.anchorAdjudicates && len(phase1Findings) > 0 && !anchorAdjudicated {
+		anchorSkipReason = e.anchorAdjudicationSkipReason(ar)
+	}
+
 	ar.mu.Lock()
 	ar.phase = phaseSynthesizing
 	ar.mu.Unlock()
@@ -1732,6 +1739,7 @@ waitPhase1Done:
 	digest, finalVerMap := SynthesizeDigestWithPolicy(finalCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx, allowRead)
 	digest.Status = finalStatus
 	digest.AnchorAdjudicated = anchorAdjudicated
+	digest.AnchorSkipReason = anchorSkipReason
 	digest.Summary = buildDigestSummary(digest)
 	e.persistEntryVerifications(finalCtx, allEntries, finalVerMap)
 
@@ -1756,6 +1764,47 @@ waitPhase1Done:
 
 	close(ar.doneCh)
 	e.publishRunUpdated(ar, finalStatus, anchorAdjudicated, digest.EstCostUSD)
+}
+
+// anchorAdjudicationSkipReason derives a concise, scrubbed reason explaining why the anchor's
+// Phase 2 adjudication was skipped even though Phase 1 produced findings. It returns "" when
+// no specific cause is known (for example when adjudication was never applicable).
+func (e *SwarmEngine) anchorAdjudicationSkipReason(ar *activeRun) string {
+	ar.mu.Lock()
+	am := ar.members[ar.anchorID]
+	anchorSID := ar.anchorSessionID
+	canceled := ar.canceled
+	costExceeded := ar.costExceeded
+	ar.mu.Unlock()
+	runCtxErr := ar.runCtx.Err()
+	if am == nil {
+		return ""
+	}
+	am.mu.Lock()
+	status := am.status
+	phase := am.phase
+	errSummary := strings.TrimSpace(am.errorSummary)
+	am.mu.Unlock()
+	switch {
+	case status == MemberTimedOut:
+		return "anchor timed out in phase1; adjudication skipped"
+	case status == MemberFailed:
+		return "anchor failed in phase1; adjudication skipped"
+	case phase == "phase1_only" && errSummary != "":
+		if strings.HasPrefix(errSummary, "phase2 adjudication timed out") {
+			return "phase2 adjudication timed out"
+		}
+		return "phase2 adjudication failed"
+	case canceled || status == MemberCanceled:
+		return "swarm canceled; adjudication skipped"
+	case costExceeded:
+		return "swarm cost cap reached; adjudication skipped"
+	case runCtxErr != nil:
+		return "swarm run context ended; adjudication skipped"
+	case anchorSID == "":
+		return "anchor session unavailable; adjudication skipped"
+	}
+	return ""
 }
 
 func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmBoardEntry) bool {
@@ -1856,7 +1905,15 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 			am.summaryText = procutil.TruncateUTF8Bytes(txt, maxMemberSummaryBytes)
 		}
 	} else {
+		// Keep the anchor's Phase 1 findings intact (status stays done, phase1_only) but
+		// record why Phase 2 did not complete instead of silently masking the failure.
 		am.phase = "phase1_only"
+		scrubbed := procutil.ScrubSecrets(err.Error())
+		if p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication timed out: "+scrubbed, maxMemberErrBytes)
+		} else {
+			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
+		}
 	}
 	am.finishedAt = &nowUnix
 	rowEnd := am.toRowLocked(ar.id)

@@ -4662,3 +4662,200 @@ func TestSwarmAnchorSlotNoFallbackAndExplicitFallbacks(t *testing.T) {
 		}
 	})
 }
+
+// TestSwarmAnchorPhase1AndPhase2FailureDiagnostics pins the anchor failure/timeout
+// diagnostics surfaced when the anchor cannot complete adjudication: a Phase 2
+// failure keeps the Phase 1 findings (status done, phase "phase1_only") while
+// recording an ErrorSummary prefix, and a Phase 1 anchor timeout marks the row
+// timed_out and skips Phase 2 entirely. In both cases the run digest must expose a
+// non-empty AnchorSkipReason that is echoed into the digest Summary.
+func TestSwarmAnchorPhase1AndPhase2FailureDiagnostics(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		phase2TimeoutPrefix = "phase2 adjudication timed out:"
+		phase2FailedPrefix  = "phase2 adjudication failed:"
+		phase2TimeoutSkip   = "phase2 adjudication timed out"
+		phase2FailedSkip    = "phase2 adjudication failed"
+		phase1SkipReason    = "anchor timed out in phase1; adjudication skipped"
+		phase2SecretToken   = "sk-secret1234567890abcdef"
+	)
+
+	findMember := func(rows []mcp.SwarmMemberInfo, memberID string) (mcp.SwarmMemberInfo, bool) {
+		for _, row := range rows {
+			if row.MemberID == memberID {
+				return row, true
+			}
+		}
+		return mcp.SwarmMemberInfo{}, false
+	}
+
+	postLensFinding := func(pctx context.Context, h *testSwarmHarness, sessionID string) error {
+		_, perr := h.engine.PostEntry(pctx, sessionID, mcp.SwarmEntryInput{
+			EntryKind:       EntryFinding,
+			Severity:        "P1",
+			Category:        "security",
+			FilePath:        "pkg/auth.go",
+			LineStart:       9,
+			Title:           "Literal token compare",
+			EvidenceSnippet: `return tok == "secret"`,
+		})
+		return perr
+	}
+
+	// Phase 2 failure diagnostics: the anchor completes Phase 1, lens-a posts a
+	// finding, and the anchor's Phase 2 adjudication turn fails with phase2Err.
+	// wantSkipReason must match digest.AnchorSkipReason exactly (no stuttering or
+	// duplicated diagnostic text); extraCheck may add scenario-specific assertions.
+	runPhase2Failure := func(t *testing.T, phase2Err error, wantErrPrefix, wantSkipReason string, extraCheck func(t *testing.T, anchorRow mcp.SwarmMemberInfo)) {
+		t.Helper()
+		var (
+			h           *testSwarmHarness
+			anchorTurn2 atomic.Int64
+		)
+		h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2 {
+				anchorTurn2.Add(1)
+				return acp.SessionPromptResult{}, phase2Err
+			}
+			if strings.HasSuffix(call.SessionID, "-lens-a") {
+				if perr := postLensFinding(pctx, h, call.SessionID); perr != nil {
+					return acp.SessionPromptResult{}, perr
+				}
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, nil)
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "review",
+			Goal:         "Check anchor phase2 failure diagnostics",
+			WorktreePath: h.repoDir,
+			WorkerCount:  intPtr(1),
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if got := anchorTurn2.Load(); got != 1 {
+			t.Fatalf("anchor phase2 turn count = %d, want 1", got)
+		}
+
+		persisted, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		if gerr != nil {
+			t.Fatalf("GetRun: %v", gerr)
+		}
+		anchorRow, ok := findMember(persisted.Members, "anchor")
+		if !ok {
+			t.Fatalf("anchor member row missing from %+v", persisted.Members)
+		}
+		if anchorRow.Status != MemberDone || anchorRow.Phase != "phase1_only" {
+			t.Fatalf("anchor row = (status=%q phase=%q), want (%q, %q)",
+				anchorRow.Status, anchorRow.Phase, MemberDone, "phase1_only")
+		}
+		if !strings.HasPrefix(anchorRow.ErrorSummary, wantErrPrefix) {
+			t.Fatalf("anchor ErrorSummary = %q, want prefix %q", anchorRow.ErrorSummary, wantErrPrefix)
+		}
+		if extraCheck != nil {
+			extraCheck(t, anchorRow)
+		}
+		var digest Digest
+		if derr := json.Unmarshal(persisted.Digest, &digest); derr != nil {
+			t.Fatalf("unmarshal digest: %v", derr)
+		}
+		if digest.AnchorAdjudicated {
+			t.Fatal("digest.AnchorAdjudicated = true, want false when Phase 2 failed")
+		}
+		if digest.AnchorSkipReason != wantSkipReason {
+			t.Fatalf("digest.AnchorSkipReason = %q, want exactly %q", digest.AnchorSkipReason, wantSkipReason)
+		}
+		if !strings.Contains(digest.Summary, digest.AnchorSkipReason) {
+			t.Fatalf("digest.Summary = %q, want it to contain AnchorSkipReason %q", digest.Summary, digest.AnchorSkipReason)
+		}
+	}
+
+	t.Run("phase2_anchor_timeout_diagnostics", func(t *testing.T) {
+		runPhase2Failure(t, context.DeadlineExceeded, phase2TimeoutPrefix, phase2TimeoutSkip, nil)
+	})
+
+	t.Run("phase2_anchor_non_timeout_error_diagnostics", func(t *testing.T) {
+		runPhase2Failure(t, errors.New("simulated phase2 failure"), phase2FailedPrefix, phase2FailedSkip, nil)
+	})
+
+	t.Run("phase2_anchor_error_summary_scrubs_secrets", func(t *testing.T) {
+		secretErr := errors.New("provider request failed with api key " + phase2SecretToken + " rejected")
+		runPhase2Failure(t, secretErr, phase2FailedPrefix, phase2FailedSkip, func(t *testing.T, anchorRow mcp.SwarmMemberInfo) {
+			if strings.Contains(anchorRow.ErrorSummary, phase2SecretToken) {
+				t.Fatalf("anchor ErrorSummary = %q, want the secret token scrubbed", anchorRow.ErrorSummary)
+			}
+			if !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
+				t.Fatalf("anchor ErrorSummary = %q, want a [REDACTED] marker in place of the secret", anchorRow.ErrorSummary)
+			}
+		})
+	})
+
+	t.Run("phase1_anchor_timeout_skips_adjudication", func(t *testing.T) {
+		var (
+			h            *testSwarmHarness
+			anchorPhase1 atomic.Int64
+			anchorTurn2  atomic.Int64
+		)
+		h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-anchor") {
+				if call.TurnSeq == 2 {
+					anchorTurn2.Add(1)
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+				}
+				anchorPhase1.Add(1)
+				return acp.SessionPromptResult{}, context.DeadlineExceeded
+			}
+			if strings.HasSuffix(call.SessionID, "-lens-a") {
+				if perr := postLensFinding(pctx, h, call.SessionID); perr != nil {
+					return acp.SessionPromptResult{}, perr
+				}
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, nil)
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "review",
+			Goal:         "Check anchor phase1 timeout diagnostics",
+			WorktreePath: h.repoDir,
+			WorkerCount:  intPtr(1),
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if got := anchorPhase1.Load(); got != 1 {
+			t.Fatalf("anchor phase1 turn count = %d, want 1", got)
+		}
+		if got := anchorTurn2.Load(); got != 0 {
+			t.Fatalf("anchor phase2 turn count = %d, want 0 (Phase 2 must be skipped)", got)
+		}
+
+		persisted, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		if gerr != nil {
+			t.Fatalf("GetRun: %v", gerr)
+		}
+		anchorRow, ok := findMember(persisted.Members, "anchor")
+		if !ok {
+			t.Fatalf("anchor member row missing from %+v", persisted.Members)
+		}
+		if anchorRow.Status != MemberTimedOut {
+			t.Fatalf("anchor row status = %q, want %q", anchorRow.Status, MemberTimedOut)
+		}
+		var digest Digest
+		if derr := json.Unmarshal(persisted.Digest, &digest); derr != nil {
+			t.Fatalf("unmarshal digest: %v", derr)
+		}
+		if digest.AnchorAdjudicated {
+			t.Fatal("digest.AnchorAdjudicated = true, want false when the anchor timed out in Phase 1")
+		}
+		if digest.AnchorSkipReason != phase1SkipReason {
+			t.Fatalf("digest.AnchorSkipReason = %q, want %q", digest.AnchorSkipReason, phase1SkipReason)
+		}
+		if !strings.Contains(digest.Summary, phase1SkipReason) {
+			t.Fatalf("digest.Summary = %q, want it to contain %q", digest.Summary, phase1SkipReason)
+		}
+	})
+}

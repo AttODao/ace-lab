@@ -48,11 +48,11 @@ func (s *Server) BroadcastReconnectHint(retryMS int) {
 		go func(conn *websocket.Conn) {
 			defer wg.Done()
 			wctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			if werr := conn.Write(wctx, websocket.MessageText, payload); werr != nil {
+			if werr := conn.Write(wctx, websocket.MessageText, payload); werr != nil && !isBenignDisconnectErr(werr) {
 				s.reportErr(werr)
 			}
 			cancel()
-			if cerr := conn.Close(websocket.StatusGoingAway, "server shutting down"); cerr != nil {
+			if cerr := conn.Close(websocket.StatusGoingAway, "server shutting down"); cerr != nil && !isBenignDisconnectErr(cerr) {
 				s.reportErr(cerr)
 			}
 		}(c)
@@ -118,7 +118,7 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	s.trackWS(conn)
 	defer func() {
 		s.untrackWS(conn)
-		if cerr := conn.CloseNow(); cerr != nil {
+		if cerr := conn.CloseNow(); cerr != nil && !isBenignDisconnectErr(cerr) {
 			s.reportErr(cerr)
 		}
 	}()
@@ -132,7 +132,7 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		batch, qerr := s.queryEventsAfter(ctx, cursor, replayPageSize)
 		if qerr != nil {
-			if cerr := conn.Close(websocket.StatusInternalError, "snapshot query failed"); cerr != nil {
+			if cerr := conn.Close(websocket.StatusInternalError, "snapshot query failed"); cerr != nil && !isBenignDisconnectErr(cerr) {
 				s.reportErr(cerr)
 			}
 			return
@@ -167,7 +167,7 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 			CreatedAt: ev.CreatedAt,
 		}); werr != nil {
 			if ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
-				if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil {
+				if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil && !isBenignDisconnectErr(cerr) {
 					s.reportErr(cerr)
 				}
 			}
@@ -193,7 +193,7 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 					status = websocket.StatusPolicyViolation
 					reason = "slow consumer evicted"
 				}
-				if cerr := conn.Close(status, reason); cerr != nil {
+				if cerr := conn.Close(status, reason); cerr != nil && !isBenignDisconnectErr(cerr) {
 					s.reportErr(cerr)
 				}
 				return
@@ -223,7 +223,7 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 				CreatedAt: ev.CreatedAt,
 			}); werr != nil {
 				if ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
-					if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil {
+					if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil && !isBenignDisconnectErr(cerr) {
 						s.reportErr(cerr)
 					}
 				}

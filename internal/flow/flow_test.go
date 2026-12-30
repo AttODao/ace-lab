@@ -6752,3 +6752,127 @@ func TestFlowEngineAutoDismissSessionFailedNodes(t *testing.T) {
 		t.Fatal("timed out waiting for r-inmem-active to finish")
 	}
 }
+
+// execDetachStubBackend records every gate.ExecRequest submitted by exec nodes and returns one
+// fixed ExecStatus, so NoDetach propagation and unexpected-detach handling are deterministic.
+type execDetachStubBackend struct {
+	status gate.ExecStatus
+
+	mu       sync.Mutex
+	requests []gate.ExecRequest
+}
+
+func (b *execDetachStubBackend) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	b.mu.Lock()
+	b.requests = append(b.requests, req)
+	b.mu.Unlock()
+	// ExitCode 0 with empty output/stderr mirrors a backend that accepted the command but
+	// returned a detached status instead of a final outcome.
+	return gate.ExecOutcome{JobID: req.JobID, Status: b.status, ExitCode: 0}, nil
+}
+
+func (b *execDetachStubBackend) StopSession(context.Context, string) error { return nil }
+
+func (b *execDetachStubBackend) snapshot() []gate.ExecRequest {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]gate.ExecRequest, len(b.requests))
+	copy(out, b.requests)
+	return out
+}
+
+// TestFlowExecNodeNoDetachAndUnexpectedDetachInfraError verifies that Flow exec nodes always
+// request NoDetach, and that a backend which detaches anyway (detached_queued / detached_running
+// with exit code 0) finishes as infra_error with zero strikes and zero repair agent calls instead
+// of falling through to "failed"/"exit 0" while the detached job still runs.
+func TestFlowExecNodeNoDetachAndUnexpectedDetachInfraError(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name   string
+		status gate.ExecStatus
+	}{
+		{name: "detached_queued", status: gate.ExecStatusDetachedQueued},
+		{name: "detached_running", status: gate.ExecStatusDetachedRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := config.NewFakeClock(time.Date(2027, 2, 1, 12, 0, 0, 0, time.UTC))
+			_, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+			backend := &execDetachStubBackend{status: tc.status}
+			var repairCalls atomic.Int32
+			repAgent := &barrierAgentRunner{
+				fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+					repairCalls.Add(1)
+					return AgentNodeResult{SessionID: req.SessionID, Summary: "repaired"}, nil
+				},
+			}
+
+			eng, err := NewFlowEngine(store,
+				WithClock(clock),
+				WithBackend(backend),
+				WithAgentRunner(repAgent),
+				WithAutoRepair(true),
+				WithEventBus(bus),
+				WithOutbox(ob),
+			)
+			if err != nil {
+				t.Fatalf("NewFlowEngine: %v", err)
+			}
+
+			const runID = "run-exec-nodetach"
+			const nodeID = "ex-exec-nodetach"
+			if _, err := eng.CreateRun(ctx, RunSpec{
+				ID:    runID,
+				Title: "exec node no-detach",
+				Nodes: []NodeSpec{{ID: nodeID, Kind: NodeKindExec, PromptSpec: "echo hi"}},
+			}); err != nil {
+				t.Fatalf("CreateRun: %v", err)
+			}
+
+			rv, execErr := eng.ExecuteRun(ctx, runID)
+
+			// (a) The exec node must submit with NoDetach: true.
+			reqs := backend.snapshot()
+			if len(reqs) != 1 {
+				t.Fatalf("exec backend SubmitOrRun calls = %d, want 1", len(reqs))
+			}
+			if !reqs[0].NoDetach {
+				t.Fatalf("exec node gate.ExecRequest.NoDetach = false, want true")
+			}
+
+			// (b) A detached status must surface as infra_error, never as "failed"/"exit 0".
+			if execErr == nil {
+				t.Fatalf("ExecuteRun err = nil, want unexpected-detach infra_error")
+			}
+			if rv.Status != "failed" {
+				t.Fatalf("run status = %q, want failed (infra_error node)", rv.Status)
+			}
+			nv := assertNodeStatus(t, rv, nodeID, "infra_error")
+			if nv.ConsecutiveGateFailures != 0 {
+				t.Fatalf("node consecutive_gate_failures = %d, want 0", nv.ConsecutiveGateFailures)
+			}
+			if !strings.Contains(nv.ErrorSummary, "detached unexpectedly") || !strings.Contains(nv.ErrorSummary, string(tc.status)) {
+				t.Fatalf("node error_summary = %q, want unexpected-detach detail for %s", nv.ErrorSummary, tc.status)
+			}
+			if nv.ExitCode == nil || *nv.ExitCode != 0 {
+				t.Fatalf("node exit_code = %v, want 0 (backend exit 0 must not be treated as passed)", nv.ExitCode)
+			}
+			if got := repairCalls.Load(); got != 0 {
+				t.Fatalf("repair agent calls = %d, want 0", got)
+			}
+			if got := repAgent.calls.Load(); got != 0 {
+				t.Fatalf("agent runner invocations = %d, want 0", got)
+			}
+			var dbStrikes int
+			if err := store.Reader().QueryRowContext(ctx,
+				`SELECT consecutive_gate_failures FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+			).Scan(&dbStrikes); err != nil {
+				t.Fatalf("query consecutive_gate_failures: %v", err)
+			}
+			if dbStrikes != 0 {
+				t.Fatalf("flow_nodes.consecutive_gate_failures = %d, want 0", dbStrikes)
+			}
+		})
+	}
+}

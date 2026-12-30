@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -7284,5 +7285,238 @@ func TestOfflineCtlGCSkipsProtectedCachePruneSubtrees(t *testing.T) {
 		if b, rerr := os.ReadFile(f); rerr != nil || string(b) != "protected-aged-data" {
 			t.Fatalf("expected aged protected file %s untouched, content=%q err=%v", f, string(b), rerr)
 		}
+	}
+}
+
+// TestDaemonFlowAgentRunnerClearsACPSessionRefOnBindingChange is the S1-S9 regression guard for
+// cross-engine acp_session_ref invalidation in daemonFlowAgentRunner.RunAgentNode.
+//
+// The flow session upsert (INSERT ... ON CONFLICT(id) DO UPDATE) must preserve a persisted
+// acp_session_ref / frozen_prefix_sha256 while the (engine_id, model_id, worktree_path) binding is
+// unchanged, and must clear both to NULL whenever any one of those columns changes, so a foreign
+// engine's provider session reference is never hydrated (and session/load is never attempted)
+// against the new engine, model, or worktree.
+func TestDaemonFlowAgentRunnerClearsACPSessionRefOnBindingChange(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fakeBin := buildFakeACPBinary(t, tmp)
+
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := makeShortRunDir(t)
+	dataDir := filepath.Join(dataHome, "ace-lab")
+	workDir := filepath.Join(tmp, "work")
+	workDirAlt := filepath.Join(tmp, "work-alt")
+	for _, d := range []string{
+		homeDir, cfgHome, dataDir, workDir, workDirAlt,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"), filepath.Join(dataDir, "knowledge"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      dataDir,
+			RuntimeDir:   runDir,
+			KnowledgeDir: filepath.Join(dataDir, "knowledge"),
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", DefaultEffort: "medium", BehaviorProfile: "prof-impl"},
+				config.RoleArchitect:   {Engine: "eng-b", Model: "model-b", DefaultEffort: "xhigh", BehaviorProfile: "prof-arch"},
+			},
+			Models: []config.ModelCatalogEntry{
+				{Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-impl", DefaultEffort: "medium"},
+				{Engine: "eng-a", Model: "model-a2", BehaviorProfile: "prof-impl", DefaultEffort: "medium"},
+				{Engine: "eng-b", Model: "model-b", BehaviorProfile: "prof-arch", DefaultEffort: "xhigh"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-a": {Command: fakeBin, UnlimitedQuota: true},
+				"eng-b": {Command: fakeBin, UnlimitedQuota: true},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"prof-impl": {ProfileID: "prof-impl", EditStrategy: config.EditStrategyConfig{Mode: "search_replace"}},
+			"prof-arch": {ProfileID: "prof-arch", EditStrategy: config.EditStrategyConfig{Mode: "unified_diff"}},
+		},
+	}
+
+	mcpSrv := mcp.NewServer(store, blobStore, policy.NewBroker(&bundle.Daemon))
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, "", filepath.Join(runDir, "ipc.sock"), "ace-lab")
+
+	const (
+		flowRunID  = "run-ref"
+		flowNodeID = "n1-repair"
+		sid        = "flow:run-ref:n1-repair"
+		seedRef    = "seed-provider-ref-a"
+		seedPrefix = "seed-frozen-prefix-sha-a"
+	)
+
+	// Observe the persisted session columns at the exact moment inner.RunAgentNode starts, i.e.
+	// right after the flow session upsert and before any ACP register/turn work happens.
+	type innerStartBinding struct {
+		engineID string
+		modelID  string
+		ref      sql.NullString
+		prefix   sql.NullString
+	}
+	var (
+		obsMu    sync.Mutex
+		observed []innerStartBinding
+	)
+	baseBuild := runner.inner.Build
+	if baseBuild == nil {
+		t.Fatal("daemonFlowAgentRunner.inner.Build is nil")
+	}
+	runner.inner.Build = func(req flow.AgentNodeRequest) acp.SessionConfig {
+		var obs innerStartBinding
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COALESCE(engine_id, ''), COALESCE(model_id, ''), acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, req.SessionID,
+		).Scan(&obs.engineID, &obs.modelID, &obs.ref, &obs.prefix); qerr != nil {
+			t.Errorf("observe sessions[%s] at inner.RunAgentNode start: %v", req.SessionID, qerr)
+		}
+		obsMu.Lock()
+		observed = append(observed, obs)
+		obsMu.Unlock()
+		return baseBuild(req)
+	}
+	lastInnerStart := func(t *testing.T) innerStartBinding {
+		t.Helper()
+		obsMu.Lock()
+		defer obsMu.Unlock()
+		if len(observed) == 0 {
+			t.Fatal("inner.RunAgentNode was never reached")
+		}
+		return observed[len(observed)-1]
+	}
+	seedPersistedRefs := func(t *testing.T) {
+		t.Helper()
+		res, eerr := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ? WHERE id = ?;`, seedRef, seedPrefix, sid,
+		)
+		if eerr != nil {
+			t.Fatalf("seed acp_session_ref/frozen_prefix_sha256 on %s: %v", sid, eerr)
+		}
+		if n, aerr := res.RowsAffected(); aerr != nil || n != 1 {
+			t.Fatalf("seed acp_session_ref rows affected = %d (err=%v), want 1", n, aerr)
+		}
+	}
+	runNode := func(t *testing.T, req flow.AgentNodeRequest) {
+		t.Helper()
+		req.RunID = flowRunID
+		req.NodeID = flowNodeID
+		req.SessionID = sid
+		res, rerr := runner.RunAgentNode(ctx, req)
+		if rerr != nil || res.Failed {
+			t.Fatalf("RunAgentNode(%s strikes=%d) = (%+v, %v), want success", req.Prompt, req.Strikes, res, rerr)
+		}
+	}
+	expectBinding := func(t *testing.T, wantEngine, wantModel string) innerStartBinding {
+		t.Helper()
+		got := lastInnerStart(t)
+		if got.engineID != wantEngine || got.modelID != wantModel {
+			t.Fatalf("inner.RunAgentNode start binding = (%q, %q), want (%q, %q)", got.engineID, got.modelID, wantEngine, wantModel)
+		}
+		return got
+	}
+	expectRefsPreserved := func(t *testing.T, wantEngine, wantModel string) {
+		t.Helper()
+		got := expectBinding(t, wantEngine, wantModel)
+		if !got.ref.Valid || got.ref.String != seedRef || !got.prefix.Valid || got.prefix.String != seedPrefix {
+			t.Fatalf("persisted refs at inner.RunAgentNode start = (ref=%+v, prefix=%+v), want preserved (%q, %q) for unchanged binding",
+				got.ref, got.prefix, seedRef, seedPrefix)
+		}
+	}
+	expectRefsCleared := func(t *testing.T, wantEngine, wantModel string) {
+		t.Helper()
+		got := expectBinding(t, wantEngine, wantModel)
+		if got.ref.Valid || got.prefix.Valid {
+			t.Fatalf("persisted refs at inner.RunAgentNode start = (ref=%+v, prefix=%+v), want NULL/NULL after binding change to (%q, %q)",
+				got.ref, got.prefix, wantEngine, wantModel)
+		}
+	}
+
+	// 1. Strike-1 repair turn on engine A / model A creates the flow session row.
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDir, Prompt: "strike 1 baseline", Strikes: 1})
+	expectBinding(t, "eng-a", "model-a")
+
+	// 2. Same SessionID with the SAME (engine_id, model_id, worktree_path): the ON CONFLICT(id) DO
+	// UPDATE upsert must NOT wipe the persisted provider session ref or frozen prefix hash.
+	seedPersistedRefs(t)
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDir, Prompt: "same binding turn", Strikes: 1})
+	expectRefsPreserved(t, "eng-a", "model-a")
+
+	// 3. Model-only change (same engine, same worktree) must clear both columns before inner runs.
+	seedPersistedRefs(t)
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDir, Prompt: "model switch turn", Strikes: 1, ModelID: "model-a2"})
+	expectRefsCleared(t, "eng-a", "model-a2")
+
+	// 4. A steady turn on the new model binding must preserve refs again (no repeated clearing).
+	seedPersistedRefs(t)
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDir, Prompt: "steady turn on new model", Strikes: 1, ModelID: "model-a2"})
+	expectRefsPreserved(t, "eng-a", "model-a2")
+
+	// 5. Worktree-only change (same engine, same model) must clear both columns before inner runs.
+	seedPersistedRefs(t)
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDirAlt, Prompt: "worktree switch turn", Strikes: 1, ModelID: "model-a2"})
+	expectRefsCleared(t, "eng-a", "model-a2")
+
+	// 6. Cross-engine change (strike-2 escalation to engine B) must clear both columns so engine A's
+	// provider session ref can never be replayed through session/load on engine B.
+	seedPersistedRefs(t)
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDirAlt, Prompt: "strike 2 escalation turn", Strikes: 2, ModelID: "model-a2"})
+	expectRefsCleared(t, "eng-b", "model-b")
+
+	// 7. Repeating the escalated binding preserves the refs persisted by the new engine.
+	seedPersistedRefs(t)
+	runNode(t, flow.AgentNodeRequest{WorktreePath: workDirAlt, Prompt: "steady turn on engine B", Strikes: 2, ModelID: "model-a2"})
+	expectRefsPreserved(t, "eng-b", "model-b")
+
+	// Every observed inner start must have come from exactly one flow turn for this session.
+	obsMu.Lock()
+	turnsObserved := len(observed)
+	obsMu.Unlock()
+	if turnsObserved != 7 {
+		t.Fatalf("inner.RunAgentNode observed %d times, want 7", turnsObserved)
+	}
+	var dbEngine, dbModel string
+	var dbRef, dbPrefix sql.NullString
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COALESCE(engine_id, ''), COALESCE(model_id, ''), acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sid,
+	).Scan(&dbEngine, &dbModel, &dbRef, &dbPrefix); err != nil {
+		t.Fatalf("query final sessions[%s]: %v", sid, err)
+	}
+	if dbEngine != "eng-b" || dbModel != "model-b" {
+		t.Fatalf("final sessions[%s] binding = (%q, %q), want (eng-b, model-b)", sid, dbEngine, dbModel)
 	}
 }

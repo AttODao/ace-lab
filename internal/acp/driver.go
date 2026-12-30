@@ -890,6 +890,42 @@ func (d *acpStdioDriver) Steer(ctx context.Context, providerSID, text string) (b
 	return true, nil
 }
 
+// SteerEphemeral mirrors Steer but queues the steer message with
+// SteerOptions{NoContinueOnStop: true} so a worker that stops mid-turn does not
+// get re-continued solely to consume an ephemeral (repair/escalation) steer.
+func (d *acpStdioDriver) SteerEphemeral(ctx context.Context, providerSID, text string) (bool, error) {
+	if d == nil || !d.cfg.EngineSpec.SupportsMidTurnSteer {
+		return false, nil
+	}
+	sid := strings.TrimSpace(providerSID)
+	if sid == "" && d.worker != nil {
+		sid = strings.TrimSpace(d.worker.ACPSessionID())
+	}
+	if sid == "" {
+		return false, nil
+	}
+	steerDir := strings.TrimSpace(d.cfg.SteerDir)
+	if steerDir == "" && strings.TrimSpace(d.cfg.RuntimeDir) != "" {
+		steerDir = filepath.Join(d.cfg.RuntimeDir, "steer")
+	}
+	if steerDir == "" {
+		return false, nil
+	}
+	if d.worker != nil {
+		if d.worker.isClosed() {
+			return false, nil
+		}
+		if err := EnqueueSteerWithOptions(ctx, steerDir, sid, text, SteerOptions{NoContinueOnStop: true}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err := EnqueueSteerWithOptions(ctx, steerDir, sid, text, SteerOptions{NoContinueOnStop: true}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (d *acpStdioDriver) CancelSession(providerSID string) error {
 	return d.worker.SendCancelNotification(providerSID)
 }

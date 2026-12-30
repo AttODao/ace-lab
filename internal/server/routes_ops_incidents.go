@@ -3860,7 +3860,62 @@ func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rep, err := s.RunConsolidation(r.Context(), req)
+	// Dry-run consolidation is read-only and fast, so it stays bound to the request context.
+	if body.DryRun {
+		rep, err := s.RunConsolidation(r.Context(), req)
+		s.writeConsolidateSyncResult(w, projectID, rep, err)
+		return
+	}
+
+	// Synchronous consolidation is detached from the HTTP request context so an early
+	// client disconnect cannot cancel an in-flight pass or log a spurious "context canceled".
+	type consolidateOutcome struct {
+		rep gate.ConsolidationReport
+		err error
+	}
+	outcomeCh := make(chan consolidateOutcome, 1)
+	handledCh := make(chan struct{})
+	clientGoneCh := make(chan struct{})
+	// The draining re-check and bgWG.Add(1) must be atomic with respect to Shutdown, which
+	// holds s.consolidateMu while flipping draining/cancelling bgCtx and only then calls
+	// s.bgWG.Wait(). An Add(1) outside the lock can race with that Wait (WaitGroup misuse).
+	s.consolidateMu.Lock()
+	if s.IsDraining() || s.bgCtx.Err() != nil {
+		s.consolidateMu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining")
+		return
+	}
+	s.bgWG.Add(1)
+	s.consolidateMu.Unlock()
+	go func() {
+		defer s.bgWG.Done()
+		rep, err := s.RunConsolidation(s.bgCtx, req)
+		outcomeCh <- consolidateOutcome{rep: rep, err: err}
+		select {
+		case <-handledCh:
+			// The handler still owns error reporting and the HTTP response.
+		case <-clientGoneCh:
+			// Nobody is waiting on the response anymore: report every real backend failure.
+			// RunConsolidation(s.bgCtx, req) never touches the HTTP client socket, so a
+			// disconnect artifact can never be mistaken for a consolidation failure.
+			if s.shouldReportConsolidationErr(err) {
+				s.reportErr(fmt.Errorf("ops consolidate: %w", err))
+			}
+		}
+	}()
+
+	select {
+	case outcome := <-outcomeCh:
+		close(handledCh)
+		s.writeConsolidateSyncResult(w, projectID, outcome.rep, outcome.err)
+	case <-r.Context().Done():
+		close(clientGoneCh)
+	}
+}
+
+// writeConsolidateSyncResult preserves the synchronous /api/v1/ops/consolidate HTTP
+// contract (503 draining, 409 in progress, 500 error, 200 report).
+func (s *Server) writeConsolidateSyncResult(w http.ResponseWriter, projectID string, rep gate.ConsolidationReport, err error) {
 	if err != nil {
 		if errors.Is(err, ErrServerDraining) {
 			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining")
@@ -3870,11 +3925,32 @@ func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "consolidate_in_progress", err.Error())
 			return
 		}
-		s.reportErr(fmt.Errorf("ops consolidate: %w", err))
+		if s.shouldReportConsolidationErr(err) {
+			s.reportErr(fmt.Errorf("ops consolidate: %w", err))
+		}
 		writeJSONError(w, http.StatusInternalServerError, "consolidate_error", procutil.ScrubSecrets(err.Error()))
 		return
 	}
 	s.writeJSON(w, http.StatusOK, buildConsolidateResponse(projectID, rep))
+}
+
+// shouldReportConsolidationErr reports whether a RunConsolidation backend error must be
+// surfaced through s.reportErr. RunConsolidation(s.bgCtx, req) never writes to the HTTP
+// client socket, so a benign client-disconnect artifact can never be the cause of its
+// error: every real backend failure (including a bare io.EOF from a backend or store)
+// must be reported. Only the shutdown sentinels, and context.Canceled caused by server
+// shutdown, are expected noise.
+func (s *Server) shouldReportConsolidationErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrServerDraining) || errors.Is(err, gate.ErrConsolidationInProgress) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) && (s.IsDraining() || s.bgCtx.Err() != nil) {
+		return false
+	}
+	return true
 }
 
 func sha256Hex16(s string) string {

@@ -1347,6 +1347,9 @@ func buildDigestSummary(d Digest) string {
 	if d.AnchorAdjudicated {
 		parts = append(parts, "anchor adjudicated")
 	}
+	if skip := strings.TrimSpace(d.AnchorSkipReason); skip != "" {
+		parts = append(parts, skip)
+	}
 	if d.WorkspaceDrifted {
 		parts = append(parts, "workspace drift detected")
 	}

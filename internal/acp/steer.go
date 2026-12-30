@@ -128,9 +128,24 @@ func steerPaths(steerDir, acpSessionID string) (queuePath, lockPath string) {
 	return queuePath, lockPath
 }
 
-// EnqueueSteer appends {"text":"..."}\n to <steerDir>/<safe_acp_sid>.queue while holding
-// syscall.Flock(LOCK_EX) on the separate persistent sidecar lockfile <queue>.lock.
-func EnqueueSteer(ctx context.Context, steerDir, acpSessionID, text string) error {
+// SteerOptions controls optional per-entry behavior of a queued mid-turn steer.
+type SteerOptions struct {
+	// NoContinueOnStop marks the entry as ephemeral: an active worker still receives the
+	// injected SystemMessage, but a stopping worker is not forced to continue the turn and
+	// the Stop hook discards the entry instead of reopening a finished turn.
+	NoContinueOnStop bool
+}
+
+// SteerEntry is one JSONL line in <steerDir>/<safe_acp_sid>.queue. Legacy lines written as
+// {"text":"..."} decode with NoContinueOnStop=false.
+type SteerEntry struct {
+	Text             string `json:"text"`
+	NoContinueOnStop bool   `json:"no_continue_on_stop,omitempty"`
+}
+
+// EnqueueSteerWithOptions appends one SteerEntry JSONL line to <steerDir>/<safe_acp_sid>.queue
+// while holding syscall.Flock(LOCK_EX) on the separate persistent sidecar lockfile <queue>.lock.
+func EnqueueSteerWithOptions(ctx context.Context, steerDir, acpSessionID, text string, opts SteerOptions) error {
 	if strings.TrimSpace(steerDir) == "" || strings.TrimSpace(acpSessionID) == "" {
 		return errors.New("acp: steerDir and acpSessionID are required")
 	}
@@ -138,9 +153,7 @@ func EnqueueSteer(ctx context.Context, steerDir, acpSessionID, text string) erro
 		return errors.New("acp: steer text must not be empty")
 	}
 	queuePath, lockPath := steerPaths(steerDir, acpSessionID)
-	line, err := json.Marshal(struct {
-		Text string `json:"text"`
-	}{Text: text})
+	line, err := json.Marshal(SteerEntry{Text: text, NoContinueOnStop: opts.NoContinueOnStop})
 	if err != nil {
 		return fmt.Errorf("acp: marshal steer entry: %w", err)
 	}
@@ -166,16 +179,22 @@ func EnqueueSteer(ctx context.Context, steerDir, acpSessionID, text string) erro
 	})
 }
 
-// DrainSteerQueue acquires the persistent sidecar lock <queue>.lock, reads all non-empty
-// JSONL {"text":...} entries from <steerDir>/<safe_acp_sid>.queue, unlinks <queue> while
-// holding LOCK_EX, and returns the drained texts (returning nil, nil when the queue file
-// does not exist).
-func DrainSteerQueue(ctx context.Context, steerDir, acpSessionID string) ([]string, error) {
+// EnqueueSteer appends {"text":"..."}\n to <steerDir>/<safe_acp_sid>.queue while holding
+// syscall.Flock(LOCK_EX) on the separate persistent sidecar lockfile <queue>.lock.
+func EnqueueSteer(ctx context.Context, steerDir, acpSessionID, text string) error {
+	return EnqueueSteerWithOptions(ctx, steerDir, acpSessionID, text, SteerOptions{})
+}
+
+// DrainSteerQueueEntries acquires the persistent sidecar lock <queue>.lock, reads all non-empty
+// JSONL SteerEntry lines from <steerDir>/<safe_acp_sid>.queue, unlinks <queue> while
+// holding LOCK_EX, and returns the drained entries (returning nil, nil when the queue file
+// does not exist). Legacy {"text":"..."} lines decode with NoContinueOnStop=false.
+func DrainSteerQueueEntries(ctx context.Context, steerDir, acpSessionID string) ([]SteerEntry, error) {
 	if strings.TrimSpace(steerDir) == "" || strings.TrimSpace(acpSessionID) == "" {
 		return nil, nil
 	}
 	queuePath, lockPath := steerPaths(steerDir, acpSessionID)
-	var texts []string
+	var entries []SteerEntry
 	err := gitlock.WithFileLock(ctx, lockPath, func() error {
 		qf, oerr := os.Open(queuePath)
 		if errors.Is(oerr, os.ErrNotExist) {
@@ -191,15 +210,13 @@ func DrainSteerQueue(ctx context.Context, steerDir, acpSessionID string) ([]stri
 			if len(line) == 0 {
 				continue
 			}
-			var item struct {
-				Text string `json:"text"`
-			}
+			var item SteerEntry
 			if jerr := json.Unmarshal(line, &item); jerr != nil {
 				cerr := qf.Close()
 				return errors.Join(fmt.Errorf("acp: decode steer line: %w", jerr), cerr)
 			}
 			if item.Text != "" {
-				texts = append(texts, item.Text)
+				entries = append(entries, item)
 			}
 		}
 		scanErr := scanner.Err()
@@ -218,6 +235,42 @@ func DrainSteerQueue(ctx context.Context, steerDir, acpSessionID string) ([]stri
 	})
 	if err != nil {
 		return nil, err
+	}
+	return entries, nil
+}
+
+// DrainSteerQueue drains and unlinks the session queue and returns every drained entry text.
+func DrainSteerQueue(ctx context.Context, steerDir, acpSessionID string) ([]string, error) {
+	entries, err := DrainSteerQueueEntries(ctx, steerDir, acpSessionID)
+	if err != nil {
+		return nil, err
+	}
+	var texts []string
+	for _, entry := range entries {
+		if entry.Text != "" {
+			texts = append(texts, entry.Text)
+		}
+	}
+	return texts, nil
+}
+
+// DrainSteerQueueForContinuation drains and unlinks the session queue but returns only the
+// entries allowed to force a continuation (!NoContinueOnStop). Ephemeral wrap-up steers
+// (NoContinueOnStop=true) are discarded so they can never reopen a finished turn or trigger
+// a phantom follow-up session/prompt.
+func DrainSteerQueueForContinuation(ctx context.Context, steerDir, acpSessionID string) ([]string, error) {
+	entries, err := DrainSteerQueueEntries(ctx, steerDir, acpSessionID)
+	if err != nil {
+		return nil, err
+	}
+	var texts []string
+	for _, entry := range entries {
+		if entry.NoContinueOnStop {
+			continue
+		}
+		if entry.Text != "" {
+			texts = append(texts, entry.Text)
+		}
 	}
 	return texts, nil
 }
@@ -346,22 +399,52 @@ func runInvocationSteerHook(ctx context.Context, stdin io.Reader, stdout io.Writ
 		return werr
 	}
 
-	texts, err := DrainSteerQueue(ctx, steerDir, convID)
+	entries, err := DrainSteerQueueEntries(ctx, steerDir, convID)
 	if err != nil {
 		return err
+	}
+	if len(entries) == 0 {
+		_, werr := io.WriteString(stdout, "{}\n")
+		return werr
+	}
+	texts := make([]string, 0, len(entries))
+	continuationTexts := make([]string, 0, len(entries))
+	forceContinue := false
+	for _, entry := range entries {
+		if entry.Text != "" {
+			texts = append(texts, entry.Text)
+			if !entry.NoContinueOnStop {
+				continuationTexts = append(continuationTexts, entry.Text)
+			}
+		}
+		if !entry.NoContinueOnStop {
+			forceContinue = true
+		}
 	}
 	if len(texts) == 0 {
 		_, werr := io.WriteString(stdout, "{}\n")
 		return werr
 	}
-	notifySteerDrainedIPC(ctx, convID, texts)
+	// Report only non-ephemeral steers to the daemon: ephemeral wrap-up steers
+	// (NoContinueOnStop) must never leak into ms.attemptSteers via RecordSteerDrained.
+	if len(continuationTexts) > 0 {
+		notifySteerDrainedIPC(ctx, convID, continuationTexts)
+	}
+
+	// Ephemeral wrap-up steers (NoContinueOnStop) are still injected so an active worker
+	// sees them, but when every drained entry is ephemeral we omit terminationBehavior so a
+	// stopping worker is never forced to continue the finished turn.
+	effectiveTermination := terminationBehavior
+	if !forceContinue {
+		effectiveTermination = ""
+	}
 
 	msg := "[User mid-turn steer]: " + strings.Join(texts, "\n")
 	resp := steerInvocationResponse{
 		InjectSteps: []steerInjectStep{{
 			SystemMessage: steerInjectSystemMessage{SystemMessage: msg},
 		}},
-		TerminationBehavior: terminationBehavior,
+		TerminationBehavior: effectiveTermination,
 	}
 	out, merr := json.Marshal(resp)
 	if merr != nil {
@@ -526,8 +609,10 @@ func RunStopHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDi
 	termReason := strings.TrimSpace(in.TerminationReason)
 
 	// Step 1: Unless the user canceled, drain any file-backed mid-turn steers first.
+	// Only entries allowed to force a continuation are returned; unconsumed ephemeral
+	// wrap-up steers (NoContinueOnStop) are discarded instead of reopening the turn.
 	if termReason != "USER_CANCELED" && strings.TrimSpace(steerDir) != "" && convID != "" {
-		texts, derr := DrainSteerQueue(ctx, steerDir, convID)
+		texts, derr := DrainSteerQueueForContinuation(ctx, steerDir, convID)
 		if derr != nil {
 			return derr
 		}

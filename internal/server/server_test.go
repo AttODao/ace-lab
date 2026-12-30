@@ -19059,3 +19059,305 @@ func TestSettingsFeatureSlotFallbacksNoFallbackAndRuntimeWiring(t *testing.T) {
 		t.Fatalf("revision mutated after rejected patches: got %d want %d", afterResp.Revision, revBefore)
 	}
 }
+
+// benignFailResponseWriter is an http.ResponseWriter whose Write always fails with a
+// fixed error, used to exercise Server.writeJSON against a hung-up client.
+type benignFailResponseWriter struct {
+	header http.Header
+	err    error
+}
+
+func (w *benignFailResponseWriter) Header() http.Header { return w.header }
+
+func (w *benignFailResponseWriter) WriteHeader(int) {}
+
+func (w *benignFailResponseWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// TestServerBenignDisconnectErrorSuppression pins the benign client-disconnect
+// classifier and the Server.writeJSON error-reporting contract: peer-disconnect
+// artifacts must never reach s.onError, while genuine encode failures still do.
+func TestServerBenignDisconnectErrorSuppression(t *testing.T) {
+	benignCases := []struct {
+		name string
+		err  error
+	}{
+		{"net_op_eof", &net.OpError{Op: "write", Err: io.EOF}},
+		{"net_err_closed", net.ErrClosed},
+		{"syscall_epipe", syscall.EPIPE},
+		{"syscall_econnreset", syscall.ECONNRESET},
+		{"ws_normal_closure", websocket.CloseError{Code: websocket.StatusNormalClosure}},
+		{"ws_going_away", websocket.CloseError{Code: websocket.StatusGoingAway}},
+	}
+	for _, tc := range benignCases {
+		if !isBenignDisconnectErr(tc.err) {
+			t.Fatalf("isBenignDisconnectErr(%s) = false, want true", tc.name)
+		}
+	}
+	if isBenignDisconnectErr(nil) {
+		t.Fatalf("isBenignDisconnectErr(nil) = true, want false")
+	}
+	if isBenignDisconnectErr(io.EOF) {
+		t.Fatalf("isBenignDisconnectErr(io.EOF) = true, want false")
+	}
+	if isBenignDisconnectErr(errors.New("real server error")) {
+		t.Fatalf("isBenignDisconnectErr(real server error) = true, want false")
+	}
+
+	var (
+		errMu    sync.Mutex
+		reported []error
+	)
+	srv := &Server{
+		bgCtx: context.Background(),
+		onError: func(err error) {
+			errMu.Lock()
+			reported = append(reported, err)
+			errMu.Unlock()
+		},
+	}
+	reportedCount := func() int {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return len(reported)
+	}
+
+	// Consolidation errors: bare io.EOF must be reported, while expected shutdown/busy sentinels are suppressed.
+	if !srv.shouldReportConsolidationErr(io.EOF) {
+		t.Fatalf("shouldReportConsolidationErr(io.EOF) = false, want true")
+	}
+	if srv.shouldReportConsolidationErr(ErrServerDraining) {
+		t.Fatalf("shouldReportConsolidationErr(ErrServerDraining) = true, want false")
+	}
+	if srv.shouldReportConsolidationErr(gate.ErrConsolidationInProgress) {
+		t.Fatalf("shouldReportConsolidationErr(gate.ErrConsolidationInProgress) = true, want false")
+	}
+
+	// 1. A peer that hung up mid-response (EPIPE) must not be reported.
+	srv.writeJSON(&benignFailResponseWriter{header: http.Header{}, err: syscall.EPIPE}, http.StatusOK, map[string]any{"ok": true})
+	if got := reportedCount(); got != 0 {
+		t.Fatalf("OnError calls after EPIPE writeJSON = %d, want 0: %v", got, reported)
+	}
+
+	// 2. A genuine encode failure (unmarshalable payload) is still reported exactly once.
+	srv.writeJSON(httptest.NewRecorder(), http.StatusOK, make(chan int))
+	if got := reportedCount(); got != 1 {
+		t.Fatalf("OnError calls after unmarshalable writeJSON = %d, want 1: %v", got, reported)
+	}
+	errMu.Lock()
+	firstErr := reported[0]
+	errMu.Unlock()
+	if !strings.Contains(firstErr.Error(), "server: encode json response") {
+		t.Fatalf("reported encode error = %v, want 'server: encode json response' prefix", firstErr)
+	}
+}
+
+// TestServerSyncOpsConsolidateDetachesFromClientDisconnect pins the contract that a
+// synchronous non-dry-run POST /api/v1/ops/consolidate keeps running under s.bgCtx
+// after the HTTP client hangs up, while dry_run stays bound to r.Context().
+func TestServerSyncOpsConsolidateDetachesFromClientDisconnect(t *testing.T) {
+	ctx := context.Background()
+	var (
+		errMu        sync.Mutex
+		reportedErrs []error
+	)
+	reportedSnapshot := func() []error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return append([]error(nil), reportedErrs...)
+	}
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	env := newTestEnv(t, envConfig{
+		learning: &lcfg,
+		onError: func(err error) {
+			errMu.Lock()
+			reportedErrs = append(reportedErrs, err)
+			errMu.Unlock()
+		},
+	})
+	now := env.clock.Now().Unix()
+
+	ins, propID, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "sync-detach-prop-01",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Sync Detach Proposal",
+		Lesson:          "Verify sqlite pool invariant survives a client disconnect.",
+		Confidence:      "high",
+		ProposedContent: "Verify sqlite pool invariant survives a client disconnect.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       now,
+	})
+	if err != nil || !ins || propID == "" {
+		t.Fatalf("InsertKnowledgeProposal: ins=%v id=%q err=%v", ins, propID, err)
+	}
+
+	payload, err := json.Marshal(map[string]any{"decisions": []gate.AdjudicationDecision{{
+		ProposalID:      propID,
+		Verdict:         "approve",
+		ConfidenceScore: 92,
+		TargetScope:     "global",
+		PathGlobs:       []string{"internal/db/*.go"},
+		AnchorTokens:    []string{"sqlite", "foreign_keys"},
+		Rationale:       "verified durable invariant",
+	}}})
+	if err != nil {
+		t.Fatalf("marshal adjudication payload: %v", err)
+	}
+	mockAdj := setupBlockingMockAdjudicator(t, env.tmp, "```json\n"+string(payload)+"\n```")
+	env.server.SetProposalAdjudicator(&gate.ProposalAdjudicator{
+		Manager: env.acpMgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID:     "mock-sync-adj",
+			EngineSpec:   config.EngineSpec{Command: mockAdj.binPath, UnlimitedQuota: true},
+			ModelID:      "model-a",
+			Effort:       "medium",
+			WorktreePath: env.dataDir,
+			RuntimeDir:   env.runDir,
+			SteerDir:     filepath.Join(env.runDir, "steer"),
+		},
+	})
+
+	// 1. Start the synchronous non-dry-run consolidation with a cancelable client context.
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+	reqBody, err := json.Marshal(map[string]any{"async": false, "dry_run": false, "max_batches": 1})
+	if err != nil {
+		t.Fatalf("marshal sync consolidate request: %v", err)
+	}
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, env.ts.URL+"/api/v1/ops/consolidate", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("new sync consolidate request: %v", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	clientDoneCh := make(chan error, 1)
+	go func() {
+		resp, derr := env.ts.Client().Do(httpReq)
+		if derr != nil {
+			clientDoneCh <- derr
+			return
+		}
+		_, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		clientDoneCh <- errors.Join(rerr, cerr)
+	}()
+
+	select {
+	case <-mockAdj.enteredCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for the synchronous consolidation to enter the adjudicator")
+	}
+	if berr := env.server.bgCtx.Err(); berr != nil {
+		t.Fatalf("server bgCtx already done before the client disconnected: %v", berr)
+	}
+
+	// 2. Client disconnects while the adjudicator turn is still in flight.
+	reqCancel()
+	var clientErr error
+	select {
+	case clientErr = <-clientDoneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for the HTTP client to observe its own disconnect")
+	}
+	if !errors.Is(clientErr, context.Canceled) {
+		t.Fatalf("HTTP client disconnect error = %v, want context.Canceled", clientErr)
+	}
+
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	var runningSt consolidateJobStatus
+	if uerr := json.Unmarshal(raw, &runningSt); st != http.StatusOK || uerr != nil ||
+		runningSt.Status != "running" || runningSt.JobID == "" {
+		t.Fatalf("status after client disconnect = (%d, %+v, err=%v), want running", st, runningSt, uerr)
+	}
+
+	// 3. Unblock the adjudicator: the detached run must still finish cleanly under s.bgCtx.
+	mockAdj.release(t)
+	bgDoneCh := make(chan struct{})
+	go func() {
+		env.server.bgWG.Wait()
+		close(bgDoneCh)
+	}()
+	select {
+	case <-bgDoneCh:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for the detached consolidation to finish under s.bgCtx")
+	}
+	if berr := env.server.bgCtx.Err(); berr != nil {
+		t.Fatalf("server bgCtx done after the detached consolidation: %v", berr)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	var finalSt consolidateJobStatus
+	if uerr := json.Unmarshal(raw, &finalSt); st != http.StatusOK || uerr != nil {
+		t.Fatalf("final status = (%d, err=%v, raw=%s)", st, uerr, string(raw))
+	}
+	if finalSt.JobID != runningSt.JobID || finalSt.Status != "completed" || finalSt.FinishedAt == 0 ||
+		finalSt.Error != "" || finalSt.Result == nil {
+		t.Fatalf("final status after client disconnect = %+v, want completed job %s without error", finalSt, runningSt.JobID)
+	}
+	if finalSt.Result.Adjudication.Inspected != 1 || finalSt.Result.Approved != 1 {
+		t.Fatalf("final adjudication = %+v, want inspected=1 approved=1 (adjudicator turn ran under a live context)", finalSt.Result.Adjudication)
+	}
+	capRaw, cerr := os.ReadFile(mockAdj.capturePath)
+	if cerr != nil {
+		t.Fatalf("read mock adjudicator capture: %v", cerr)
+	}
+	if calls := strings.Count(string(capRaw), `"method":"session/prompt"`); calls != 1 {
+		t.Fatalf("adjudicator prompt calls = %d, want exactly 1", calls)
+	}
+	detachedErrs := reportedSnapshot()
+	for _, rerr := range detachedErrs {
+		if strings.Contains(rerr.Error(), "context canceled") {
+			t.Fatalf("detached sync consolidation reported a context-canceled error: %v", rerr)
+		}
+	}
+	if len(detachedErrs) != 0 {
+		t.Fatalf("OnError calls after detached sync consolidation = %d, want 0: %v", len(detachedErrs), detachedErrs)
+	}
+
+	// 4. dry_run stays bound to r.Context(): a canceled request context aborts the run
+	//    instead of detaching, and no tracked job is registered.
+	dryCtx, dryCancel := context.WithCancel(ctx)
+	dryCancel()
+	dryReq := httptest.NewRequest(http.MethodPost, "/api/v1/ops/consolidate", strings.NewReader(`{"async": false, "dry_run": true}`))
+	dryReq.Header.Set("Content-Type", "application/json")
+	dryReq = dryReq.WithContext(dryCtx)
+	dryRec := httptest.NewRecorder()
+	env.server.Handler().ServeHTTP(dryRec, dryReq)
+	if dryRec.Code != http.StatusInternalServerError {
+		t.Fatalf("dry_run POST with canceled request context status = %d, want 500; body=%s", dryRec.Code, dryRec.Body.String())
+	}
+	assertAPIErrorEnvelope(t, dryRec.Body.Bytes(), "consolidate_error")
+	dryErrs := reportedSnapshot()
+	if len(dryErrs) != len(detachedErrs)+1 {
+		t.Fatalf("OnError calls after canceled dry_run = %d, want %d: %v", len(dryErrs), len(detachedErrs)+1, dryErrs)
+	}
+	if last := dryErrs[len(dryErrs)-1]; !strings.Contains(last.Error(), "context canceled") {
+		t.Fatalf("canceled dry_run reported error = %v, want context canceled", last)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	var afterDrySt consolidateJobStatus
+	if uerr := json.Unmarshal(raw, &afterDrySt); st != http.StatusOK || uerr != nil ||
+		afterDrySt.JobID != finalSt.JobID || afterDrySt.Status != "completed" {
+		t.Fatalf("status after canceled dry_run = (%d, %+v, err=%v), want unchanged completed job %s", st, afterDrySt, uerr, finalSt.JobID)
+	}
+
+	// 5. A dry_run on a live request context still succeeds with the dry_run report.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": false, "dry_run": true})
+	if st != http.StatusOK {
+		t.Fatalf("dry_run POST status = %d, want 200; body=%s", st, string(raw))
+	}
+	var dryResp consolidateResponse
+	if uerr := json.Unmarshal(raw, &dryResp); uerr != nil || !dryResp.DryRun {
+		t.Fatalf("dry_run response = (%+v, err=%v), want dry_run=true", dryResp, uerr)
+	}
+	if liveErrs := reportedSnapshot(); len(liveErrs) != len(dryErrs) {
+		t.Fatalf("OnError calls after live dry_run = %d, want %d: %v", len(liveErrs), len(dryErrs), liveErrs)
+	}
+}

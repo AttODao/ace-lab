@@ -8947,3 +8947,254 @@ func TestProposalAdjudicatorFullAutoRejectsRuleApplyFailure(t *testing.T) {
 		t.Fatalf("adjudication_json = %s, must not defer to human in full-auto", got.AdjudicationJSON)
 	}
 }
+
+// TestLocalExecutorNoDetachBlocksWithoutDetaching locks in the ExecRequest.NoDetach contract used
+// by blocking callers (Flow exec nodes): queue_wait_timeout_s and sync_exec_timeout_s must never
+// detach the job, so SubmitOrRun always returns the real command outcome, while caller ctx
+// cancellation still cancels cleanly.
+func TestLocalExecutorNoDetachBlocksWithoutDetaching(t *testing.T) {
+	ctx := context.Background()
+
+	type jobResult struct {
+		out ExecOutcome
+		err error
+	}
+	awaitStr := func(t *testing.T, label string, ch <-chan string) string {
+		t.Helper()
+		select {
+		case v := <-ch:
+			return v
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return ""
+		}
+	}
+	launch := func(ex *LocalExecutor, runCtx context.Context, req ExecRequest) chan jobResult {
+		done := make(chan jobResult, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(runCtx, req)
+			done <- jobResult{out: out, err: err}
+		}()
+		return done
+	}
+	awaitJob := func(t *testing.T, label string, ch <-chan jobResult) jobResult {
+		t.Helper()
+		select {
+		case res := <-ch:
+			return res
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return jobResult{}
+		}
+	}
+
+	// (a) A held lock-class semaphore beyond QueueWaitTimeoutS must block a NoDetach caller
+	// instead of returning ExecStatusDetachedQueued.
+	t.Run("queue_wait_timeout_blocks_without_detaching", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2027, 1, 5, 12, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+
+		startedCh := make(chan string, 16)
+		queuedCh := make(chan string, 16)
+		var detachedCount atomic.Int32
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  1,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 1,
+			SyncExecTimeoutS:  600,
+			ActivityTimeoutS:  600,
+		},
+			WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{
+				OnQueued:   func(jobID, _ string) { queuedCh <- jobID },
+				OnStarted:  func(jobID, _ string, _ int) { startedCh <- jobID },
+				OnDetached: func(_ string, _ ExecStatus) { detachedCount.Add(1) },
+			}),
+		)
+		t.Cleanup(func() {
+			if serr := ex.Shutdown(context.Background()); serr != nil {
+				t.Errorf("ex.Shutdown: %v", serr)
+			}
+		})
+
+		fifo := filepath.Join(base, "nodetach-queue.fifo")
+		makeFIFO(t, fifo)
+		holderDone := launch(ex, ctx, ExecRequest{JobID: "ndq-holder", SessionID: "s-nd-q", Cmd: "cat " + fifo, LockClass: "light"})
+		if got := awaitStr(t, "ndq-holder started", startedCh); got != "ndq-holder" {
+			t.Fatalf("started = %q, want ndq-holder", got)
+		}
+
+		blockedDone := launch(ex, ctx, ExecRequest{
+			JobID:     "ndq-blocked",
+			SessionID: "s-nd-q",
+			Cmd:       "echo ndq-ok",
+			LockClass: "light",
+			NoDetach:  true,
+		})
+		if got := awaitStr(t, "ndq-blocked queued", queuedCh); got != "ndq-blocked" {
+			t.Fatalf("queued = %q, want ndq-blocked", got)
+		}
+
+		// Advance far past queue_wait_timeout_s: a detaching executor would have returned
+		// ExecStatusDetachedQueued by now.
+		clock.Advance(30 * time.Second)
+		select {
+		case res := <-blockedDone:
+			t.Fatalf("NoDetach job returned early across queue_wait_timeout_s: (%+v, %v)", res.out, res.err)
+		default:
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count after queue_wait_timeout_s = %d, want 0", got)
+		}
+
+		releaseFIFO(t, fifo)
+		if hc := awaitJob(t, "ndq-holder completion", holderDone); hc.err != nil || hc.out.Status != ExecStatusPassed {
+			t.Fatalf("ndq-holder outcome = (%+v, %v), want passed", hc.out, hc.err)
+		}
+		bc := awaitJob(t, "ndq-blocked completion", blockedDone)
+		if bc.err != nil || bc.out.Status != ExecStatusPassed || strings.TrimSpace(bc.out.Output) != "ndq-ok" {
+			t.Fatalf("ndq-blocked outcome = (%+v, %v), want passed with output ndq-ok", bc.out, bc.err)
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count after NoDetach job completion = %d, want 0", got)
+		}
+	})
+
+	// (b) A command outliving SyncExecTimeoutS must keep the NoDetach caller blocked until it
+	// really exits instead of returning ExecStatusDetachedRunning.
+	t.Run("sync_exec_timeout_blocks_without_detaching", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2027, 1, 5, 13, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+
+		startedCh := make(chan string, 16)
+		var detachedCount atomic.Int32
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  1,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 600,
+			SyncExecTimeoutS:  1,
+			ActivityTimeoutS:  600,
+		},
+			WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{
+				OnStarted:  func(jobID, _ string, _ int) { startedCh <- jobID },
+				OnDetached: func(_ string, _ ExecStatus) { detachedCount.Add(1) },
+			}),
+		)
+		t.Cleanup(func() {
+			if serr := ex.Shutdown(context.Background()); serr != nil {
+				t.Errorf("ex.Shutdown: %v", serr)
+			}
+		})
+
+		fifo := filepath.Join(base, "nodetach-sync.fifo")
+		makeFIFO(t, fifo)
+		longDone := launch(ex, ctx, ExecRequest{
+			JobID:     "nds-long",
+			SessionID: "s-nd-sync",
+			Cmd:       "cat " + fifo,
+			LockClass: "light",
+			NoDetach:  true,
+		})
+		if got := awaitStr(t, "nds-long started", startedCh); got != "nds-long" {
+			t.Fatalf("started = %q, want nds-long", got)
+		}
+
+		clock.Advance(30 * time.Second)
+		select {
+		case res := <-longDone:
+			t.Fatalf("NoDetach job returned early across sync_exec_timeout_s: (%+v, %v)", res.out, res.err)
+		default:
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count after sync_exec_timeout_s = %d, want 0", got)
+		}
+
+		releaseFIFO(t, fifo)
+		lc := awaitJob(t, "nds-long completion", longDone)
+		if lc.err != nil || lc.out.Status != ExecStatusPassed || strings.TrimSpace(lc.out.Output) != "go" {
+			t.Fatalf("nds-long outcome = (%+v, %v), want passed with output go", lc.out, lc.err)
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count after NoDetach job completion = %d, want 0", got)
+		}
+	})
+
+	// (c) Caller ctx cancellation must cancel a NoDetach job cleanly whether it is queued or running.
+	t.Run("caller_cancel_returns_canceled", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2027, 1, 5, 14, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+
+		startedCh := make(chan string, 16)
+		queuedCh := make(chan string, 16)
+		var detachedCount atomic.Int32
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  1,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 600,
+			SyncExecTimeoutS:  600,
+			ActivityTimeoutS:  600,
+		},
+			WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{
+				OnQueued:   func(jobID, _ string) { queuedCh <- jobID },
+				OnStarted:  func(jobID, _ string, _ int) { startedCh <- jobID },
+				OnDetached: func(_ string, _ ExecStatus) { detachedCount.Add(1) },
+			}),
+		)
+		t.Cleanup(func() {
+			if serr := ex.Shutdown(context.Background()); serr != nil {
+				t.Errorf("ex.Shutdown: %v", serr)
+			}
+		})
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		runningDone := launch(ex, runCtx, ExecRequest{
+			JobID:     "ndc-running",
+			SessionID: "s-nd-can",
+			Cmd:       "exec sleep 60",
+			LockClass: "light",
+			NoDetach:  true,
+		})
+		if got := awaitStr(t, "ndc-running started", startedCh); got != "ndc-running" {
+			t.Fatalf("started = %q, want ndc-running", got)
+		}
+		cancelRun()
+		rc := awaitJob(t, "ndc-running completion", runningDone)
+		if !errors.Is(rc.err, context.Canceled) || rc.out.Status != ExecStatusCanceled {
+			t.Fatalf("ndc-running outcome = (%+v, %v), want canceled/context.Canceled", rc.out, rc.err)
+		}
+
+		fifo := filepath.Join(base, "nodetach-cancel-queue.fifo")
+		makeFIFO(t, fifo)
+		holderDone := launch(ex, ctx, ExecRequest{JobID: "ndc-holder", SessionID: "s-nd-can", Cmd: "cat " + fifo, LockClass: "light"})
+		if got := awaitStr(t, "ndc-holder started", startedCh); got != "ndc-holder" {
+			t.Fatalf("started = %q, want ndc-holder", got)
+		}
+		qCtx, cancelQ := context.WithCancel(ctx)
+		defer cancelQ()
+		queuedDone := launch(ex, qCtx, ExecRequest{
+			JobID:     "ndc-queued",
+			SessionID: "s-nd-can",
+			Cmd:       "echo never-runs",
+			LockClass: "light",
+			NoDetach:  true,
+		})
+		if got := awaitStr(t, "ndc-queued queued", queuedCh); got != "ndc-queued" {
+			t.Fatalf("queued = %q, want ndc-queued", got)
+		}
+		cancelQ()
+		qc := awaitJob(t, "ndc-queued completion", queuedDone)
+		if !errors.Is(qc.err, context.Canceled) || qc.out.Status != ExecStatusCanceled {
+			t.Fatalf("ndc-queued outcome = (%+v, %v), want canceled/context.Canceled", qc.out, qc.err)
+		}
+		releaseFIFO(t, fifo)
+		if hc := awaitJob(t, "ndc-holder completion", holderDone); hc.err != nil || hc.out.Status != ExecStatusPassed {
+			t.Fatalf("ndc-holder outcome = (%+v, %v), want passed", hc.out, hc.err)
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count = %d, want 0", got)
+		}
+	})
+}

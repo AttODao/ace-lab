@@ -2244,6 +2244,12 @@ func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
 	if m == nil || m.store == nil || cfg == nil || cfg.Ephemeral || strings.TrimSpace(cfg.ACPSessionRef) != "" {
 		return
 	}
+	// Never hydrate a persisted provider session ref for an engine that cannot
+	// resume via session/load: loading a foreign provider session id surfaces as
+	// a repeated "session/load -32002" (session not found) error loop.
+	if !cfg.EngineSpec.SupportsSessionLoad {
+		return
+	}
 	m.mu.Lock()
 	existing, alreadyTracked := m.sessions[cfg.SessionID]
 	if alreadyTracked && existing != nil {
@@ -2255,11 +2261,18 @@ func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
 	if alreadyTracked {
 		return
 	}
+	var dbEngineID string
 	var ref sql.NullString
 	if err := m.store.Reader().QueryRowContext(context.Background(),
-		`SELECT acp_session_ref FROM sessions WHERE id = ?;`, cfg.SessionID,
-	).Scan(&ref); err == nil && ref.Valid && strings.TrimSpace(ref.String) != "" {
-		cfg.ACPSessionRef = strings.TrimSpace(ref.String)
+		`SELECT COALESCE(engine_id, ''), acp_session_ref FROM sessions WHERE id = ?;`, cfg.SessionID,
+	).Scan(&dbEngineID, &ref); err == nil && ref.Valid && strings.TrimSpace(ref.String) != "" {
+		// Only reuse the persisted provider session ref when the stored session
+		// belongs to the same engine; an engine switch/escalation (for example
+		// switching from an HTTP driver to an acp_stdio driver) must start from a
+		// fresh provider session.
+		if strings.TrimSpace(dbEngineID) != "" && strings.TrimSpace(dbEngineID) == strings.TrimSpace(cfg.EngineID) {
+			cfg.ACPSessionRef = strings.TrimSpace(ref.String)
+		}
 	}
 }
 

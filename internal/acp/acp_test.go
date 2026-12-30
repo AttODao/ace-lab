@@ -3263,7 +3263,10 @@ func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
 	// Subtest 1: New WorkerManager (simulated daemon restart) restores persisted acp_session_ref and calls LoadSession.
 	sid1 := "s-restore-ok"
 	seedSessionRow(t, store, sid1, worktree, fc.Now().Unix())
-	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET acp_session_ref = 'persisted-acp-42' WHERE id = ?;`, sid1); err != nil {
+	// The persisted row must carry the same engine_id as the registering config:
+	// populatePersistedACPRef deliberately refuses to hydrate a provider session
+	// ref that belongs to a different engine.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET engine_id = 'eng', acp_session_ref = 'persisted-acp-42' WHERE id = ?;`, sid1); err != nil {
 		t.Fatalf("seed acp_session_ref: %v", err)
 	}
 	drv1 := &loadFallbackDriver{}
@@ -3338,6 +3341,61 @@ func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
 	}
 	if !strings.Contains(res2.PromptSent, "prior question") || !strings.Contains(res2.PromptSent, "prior answer") {
 		t.Fatalf("fallback prompt missing Stage 1 replay history:\n%s", res2.PromptSent)
+	}
+
+	// Subtest 3: a persisted acp_session_ref must never be hydrated for a foreign engine
+	// (sessions.engine_id != cfg.EngineID, for example an engine switch routerplus ->
+	// agy-acp) nor for an engine that cannot resume via session/load. Both cases must
+	// start from a fresh NewSession with 0 LoadSession calls.
+	for _, tc := range []struct {
+		name                string
+		storedEngineID      string
+		cfgEngineID         string
+		supportsSessionLoad bool
+	}{
+		{name: "foreign_engine_switch", storedEngineID: "routerplus", cfgEngineID: "agy-acp", supportsSessionLoad: true},
+		{name: "engine_without_session_load", storedEngineID: "eng", cfgEngineID: "eng", supportsSessionLoad: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sid := "s-foreign-" + tc.name
+			seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+			if _, err := store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET engine_id = ?, acp_session_ref = 'foreign-acp-7' WHERE id = ?;`,
+				tc.storedEngineID, sid); err != nil {
+				t.Fatalf("seed foreign acp_session_ref: %v", err)
+			}
+			drv := &loadFallbackDriver{}
+			kind := "stub_foreign_" + tc.name
+			mgr := NewWorkerManager(
+				WithStore(store),
+				WithBlobStore(bs),
+				WithClock(fc),
+				WithDriverFactory(kind, func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+					return drv, nil
+				}),
+			)
+			defer mgr.Shutdown(ctx)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:    sid,
+				EngineID:     tc.cfgEngineID,
+				EngineSpec:   config.EngineSpec{Kind: kind, SupportsSessionLoad: tc.supportsSessionLoad},
+				ModelID:      "m1",
+				RoleID:       config.RoleImplementer,
+				Profile:      defaultProfile(),
+				WorktreePath: worktree,
+				RuntimeDir:   runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", sid, err)
+			}
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "engine switched"})
+			if err != nil {
+				t.Fatalf("RunTurn %s: %v", sid, err)
+			}
+			if len(drv.loadCalls) != 0 || drv.newCalls != 1 || res.ACPSessionID != "fresh-sid-1" {
+				t.Fatalf("foreign acp_session_ref must not hydrate: sid=%q new=%d loads=%v, want fresh-sid-1 with 0 loads",
+					res.ACPSessionID, drv.newCalls, drv.loadCalls)
+			}
+		})
 	}
 }
 
@@ -16984,6 +17042,145 @@ func TestP1NoSameCandidateRetryAfterSideEffectingToolCalls(t *testing.T) {
 // that streams tool_call + assistant-text notifications and then fails session/prompt with
 // JSON-RPC -32603. Worker.SessionPrompt must return the error AND still report the partial
 // ToolCalls/Text accumulated from the stream.
+// TestS1OpenAIHTTPDefaultTransportResponseHeaderTimeout verifies the default
+// openai_http transport bounds the response-header wait so a silent proxy/provider hang
+// fails fast and is retried instead of burning the whole turn timeout.
+func TestS1OpenAIHTTPDefaultTransportResponseHeaderTimeout(t *testing.T) {
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2027, 3, 4, 5, 6, 7, 0, time.UTC))
+	mgr := NewWorkerManager(WithClock(fc))
+	defer mgr.Shutdown(ctx)
+
+	spec := config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: "https://example.invalid/v1"}
+	client, lim := mgr.getOpenAIHTTPResources("openai-hdr-timeout", spec, fc)
+	if client == nil || lim == nil {
+		t.Fatalf("getOpenAIHTTPResources = (%v, %v), want non-nil client and limiter", client, lim)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("default transport type = %T, want *http.Transport", client.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 60*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %s, want 60s", tr.ResponseHeaderTimeout)
+	}
+
+	// A second call for the same engine must reuse the cached client (same transport).
+	client2, lim2 := mgr.getOpenAIHTTPResources("openai-hdr-timeout", spec, fc)
+	if client2 != client || lim2 != lim {
+		t.Fatalf("getOpenAIHTTPResources did not reuse cached resources for the same engine")
+	}
+}
+
+// TestS2IsRetryableOpenAIStatusMatrix pins the retryable HTTP status set to the
+// openai-go / anthropic-sdk-go policy: transient statuses retry, client errors do not.
+func TestS2IsRetryableOpenAIStatusMatrix(t *testing.T) {
+	for _, code := range []int{408, 409, 429, 500, 502, 503, 504, 529} {
+		if !isRetryableOpenAIStatus(code) {
+			t.Errorf("isRetryableOpenAIStatus(%d) = false, want true", code)
+		}
+	}
+	for _, code := range []int{400, 401, 403, 404} {
+		if isRetryableOpenAIStatus(code) {
+			t.Errorf("isRetryableOpenAIStatus(%d) = true, want false", code)
+		}
+	}
+}
+
+// TestS5ApplyOpenAIRetryJitterBounds verifies the bounded 0.75..1.0 multiplicative jitter
+// stays inside [base*3/4, base] for positive delays and never touches non-positive input.
+func TestS5ApplyOpenAIRetryJitterBounds(t *testing.T) {
+	if got := applyOpenAIRetryJitter(0); got != 0 {
+		t.Fatalf("applyOpenAIRetryJitter(0) = %s, want 0", got)
+	}
+	if neg := -5 * time.Second; applyOpenAIRetryJitter(neg) != neg {
+		t.Fatalf("applyOpenAIRetryJitter(%s) = %s, want unchanged", neg, applyOpenAIRetryJitter(neg))
+	}
+	for _, base := range []time.Duration{4 * time.Millisecond, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
+		low := base * 3 / 4
+		for i := 0; i < 2000; i++ {
+			got := applyOpenAIRetryJitter(base)
+			if got < low || got > base {
+				t.Fatalf("applyOpenAIRetryJitter(%s) = %s, want within [%s, %s]", base, got, low, base)
+			}
+		}
+	}
+}
+
+// TestS6EphemeralWrapUpSteerHooksOmitForceContinue verifies that steers enqueued with
+// SteerOptions{NoContinueOnStop: true} (the ephemeral wrap-up path) are still injected into
+// an active worker but never emit terminationBehavior=force_continue and are discarded by
+// the Stop hook instead of reopening a finished turn, while normal user steers keep
+// forcing continuation.
+func TestS6EphemeralWrapUpSteerHooksOmitForceContinue(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, _ := newIsolatedEnv(t)
+	t.Setenv("ACE_LAB_IPC_SOCK", "")
+	steerDir := filepath.Join(runtimeDir, "steer")
+	const acpSID = "acp-s6-ephemeral"
+	stdin := `{"conversationId":"` + acpSID + `"}`
+
+	// 1. Ephemeral steer: PostInvocation hook injects the message with no terminationBehavior.
+	if err := EnqueueSteerWithOptions(ctx, steerDir, acpSID, "wrap up now", SteerOptions{NoContinueOnStop: true}); err != nil {
+		t.Fatalf("EnqueueSteerWithOptions(ephemeral post): %v", err)
+	}
+	var postOut bytes.Buffer
+	if err := RunPostInvocationHook(ctx, strings.NewReader(stdin), &postOut, steerDir); err != nil {
+		t.Fatalf("RunPostInvocationHook(ephemeral): %v", err)
+	}
+	wantPost := `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: wrap up now"}}]}` + "\n"
+	if postOut.String() != wantPost {
+		t.Fatalf("RunPostInvocationHook(ephemeral) = %q, want %q", postOut.String(), wantPost)
+	}
+	if strings.Contains(postOut.String(), "force_continue") {
+		t.Fatalf("ephemeral wrap-up steer must not force_continue, got: %s", postOut.String())
+	}
+
+	// 2. Ephemeral steer: Stop hook discards it and emits "{}" (never "continue").
+	if err := EnqueueSteerWithOptions(ctx, steerDir, acpSID, "wrap up again", SteerOptions{NoContinueOnStop: true}); err != nil {
+		t.Fatalf("EnqueueSteerWithOptions(ephemeral stop): %v", err)
+	}
+	var stopOut bytes.Buffer
+	if err := RunStopHook(ctx, strings.NewReader(stdin), &stopOut, steerDir); err != nil {
+		t.Fatalf("RunStopHook(ephemeral): %v", err)
+	}
+	if stopOut.String() != "{}\n" {
+		t.Fatalf("RunStopHook(ephemeral) = %q, want %q", stopOut.String(), "{}\n")
+	}
+	if strings.Contains(stopOut.String(), "continue") {
+		t.Fatalf("ephemeral wrap-up steer must not reopen the turn, got: %s", stopOut.String())
+	}
+	qPath, _ := steerPaths(steerDir, acpSID)
+	if _, err := os.Stat(qPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ephemeral queue %s must be discarded and unlinked, stat err=%v", qPath, err)
+	}
+
+	// 3. Normal user steer: PostInvocation hook still emits force_continue.
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "normal steer"); err != nil {
+		t.Fatalf("EnqueueSteer(normal post): %v", err)
+	}
+	var normalPost bytes.Buffer
+	if err := RunPostInvocationHook(ctx, strings.NewReader(stdin), &normalPost, steerDir); err != nil {
+		t.Fatalf("RunPostInvocationHook(normal): %v", err)
+	}
+	wantNormalPost := `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: normal steer"}}],"terminationBehavior":"force_continue"}` + "\n"
+	if normalPost.String() != wantNormalPost {
+		t.Fatalf("RunPostInvocationHook(normal) = %q, want %q", normalPost.String(), wantNormalPost)
+	}
+
+	// 4. Normal user steer: Stop hook still emits decision=continue.
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "normal stop steer"); err != nil {
+		t.Fatalf("EnqueueSteer(normal stop): %v", err)
+	}
+	var normalStop bytes.Buffer
+	if err := RunStopHook(ctx, strings.NewReader(stdin), &normalStop, steerDir); err != nil {
+		t.Fatalf("RunStopHook(normal): %v", err)
+	}
+	wantNormalStop := `{"decision":"continue","reason":"[User mid-turn steer]: normal stop steer"}` + "\n"
+	if normalStop.String() != wantNormalStop {
+		t.Fatalf("RunStopHook(normal) = %q, want %q", normalStop.String(), wantNormalStop)
+	}
+}
+
 func TestWorkerSessionPromptPreservesPartialOutputOnRPCError(t *testing.T) {
 	_, _, worktree := newIsolatedEnv(t)
 	ctx := context.Background()
@@ -17025,4 +17222,367 @@ func TestWorkerSessionPromptPreservesPartialOutputOnRPCError(t *testing.T) {
 	if !strings.Contains(res.Text, "partial assistant text") {
 		t.Fatalf("SessionPrompt Text = %q, want it to contain the streamed delta", res.Text)
 	}
+}
+
+func TestReviewP1P2OpenAISteerEphemeralAndRefGuard(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ephemeral_steer_injected_into_next_tool_loop_step", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+		call1Ready := make(chan struct{})
+		steerSent := make(chan struct{})
+		var reqMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callIdx atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqMu.Lock()
+			reqs = append(reqs, creq)
+			reqMu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if callIdx.Add(1) == 1 {
+				close(call1Ready)
+				select {
+				case <-steerSent:
+				case <-r.Context().Done():
+					return
+				}
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+						"tool_calls": []any{map[string]any{"index": 0, "id": "call_eph_1", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": `{"path":"a.go"}`}}},
+					}, "finish_reason": "tool_calls"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "wrapped-up"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, _ string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "file-a"}}}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-review-ephemeral-tool"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-ephemeral-1",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, SupportsMidTurnSteer: true},
+			ModelID:      "m-ephemeral-1",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "inspect file"})
+			doneCh <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case <-call1Ready:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for HTTP call 1")
+		}
+
+		delivered, serr := mgr.SteerActiveTurn(ctx, sid, 1, "wrap up after this read")
+		if serr != nil || !delivered {
+			close(steerSent)
+			t.Fatalf("SteerActiveTurn = (%v, %v), want (true, nil)", delivered, serr)
+		}
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			close(steerSent)
+			t.Fatalf("getSession: %v", gerr)
+		}
+		ms.steerMu.Lock()
+		leaked := append([]string(nil), ms.attemptSteers...)
+		ms.steerMu.Unlock()
+		if len(leaked) != 0 {
+			close(steerSent)
+			t.Fatalf("ms.attemptSteers after SteerActiveTurn = %v, want empty", leaked)
+		}
+		close(steerSent)
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for tool-loop turn completion")
+		}
+		if out.err != nil {
+			t.Fatalf("RunTurn failed: %v", out.err)
+		}
+		if out.res.StopReason != "end_turn" || out.res.AssistantText != "wrapped-up" || len(out.res.UnconsumedSteers) != 0 {
+			t.Fatalf("TurnResult = (stop=%q text=%q unconsumed=%v), want (end_turn, wrapped-up, [])",
+				out.res.StopReason, out.res.AssistantText, out.res.UnconsumedSteers)
+		}
+
+		reqMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqMu.Unlock()
+		if len(gotReqs) != 2 {
+			t.Fatalf("HTTP calls = %d, want 2", len(gotReqs))
+		}
+		lastMsg := mustUnmarshalJSONString(t, gotReqs[1].Messages[len(gotReqs[1].Messages)-1]["content"])
+		if lastMsg != "[User mid-turn steer]: wrap up after this read" {
+			t.Fatalf("req[1] last message = %q, want %q", lastMsg, "[User mid-turn steer]: wrap up after this read")
+		}
+	})
+
+	t.Run("ephemeral_steer_on_finishing_step_no_phantom_followup_or_leak", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 5, 0, 0, time.UTC))
+		call1Ready := make(chan struct{})
+		steerSent := make(chan struct{})
+		var reqCount atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if reqCount.Add(1) == 1 {
+				close(call1Ready)
+				select {
+				case <-steerSent:
+				case <-r.Context().Done():
+					return
+				}
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "final-answer"}, "finish_reason": "stop"}},
+				})
+				writeOpenAISSEDone(t, w, flusher)
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "phantom-followup"}, "finish_reason": "stop"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(WithClock(fc), WithOpenAIHTTPClient(srv.Client()))
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-review-ephemeral-stop"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-ephemeral-2",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, SupportsMidTurnSteer: true},
+			ModelID:      "m-ephemeral-2",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			r, e := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "conclude now"})
+			doneCh <- turnOut{res: r, err: e}
+		}()
+
+		waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelWait()
+		select {
+		case <-call1Ready:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for HTTP call 1")
+		}
+
+		delivered, serr := mgr.SteerActiveTurn(ctx, sid, 1, "ephemeral wrap-up nudge")
+		if serr != nil || !delivered {
+			close(steerSent)
+			t.Fatalf("SteerActiveTurn = (%v, %v), want (true, nil)", delivered, serr)
+		}
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			close(steerSent)
+			t.Fatalf("getSession: %v", gerr)
+		}
+		ms.steerMu.Lock()
+		leaked := append([]string(nil), ms.attemptSteers...)
+		ms.steerMu.Unlock()
+		if len(leaked) != 0 {
+			close(steerSent)
+			t.Fatalf("ms.attemptSteers after SteerActiveTurn = %v, want empty (0 retry leakage)", leaked)
+		}
+		close(steerSent)
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for finishing turn completion")
+		}
+		if out.err != nil {
+			t.Fatalf("RunTurn failed: %v", out.err)
+		}
+		if got := reqCount.Load(); got != 1 {
+			t.Fatalf("HTTP requests = %d, want 1 (ephemeral steer must not trigger phantom follow-up)", got)
+		}
+		if out.res.StopReason != "end_turn" || out.res.AssistantText != "final-answer" {
+			t.Fatalf("TurnResult = (stop=%q text=%q), want (end_turn, final-answer)", out.res.StopReason, out.res.AssistantText)
+		}
+		if len(out.res.UnconsumedSteers) != 0 {
+			t.Fatalf("UnconsumedSteers = %v, want empty (ephemeral steer must not drain)", out.res.UnconsumedSteers)
+		}
+
+		// Direct check: DrainPendingSteers drops NoContinueOnStop entries.
+		ms.mu.Lock()
+		drv, ok := ms.driver.(*openAIHTTPDriver)
+		provSID := ms.acpSessionID
+		ms.mu.Unlock()
+		if !ok || drv == nil || provSID == "" {
+			t.Fatalf("expected active openAIHTTPDriver with provider SID, got ok=%v sid=%q", ok, provSID)
+		}
+		drv.mu.Lock()
+		drv.sessions[provSID].activeTurn = true
+		drv.mu.Unlock()
+		if okEph, err := drv.SteerEphemeral(ctx, provSID, "discard-me"); err != nil || !okEph {
+			t.Fatalf("SteerEphemeral = (%v, %v), want (true, nil)", okEph, err)
+		}
+		if drained := drv.DrainPendingSteers(provSID); len(drained) != 0 {
+			t.Fatalf("DrainPendingSteers(ephemeral-only) = %v, want empty", drained)
+		}
+		drv.mu.Lock()
+		drv.sessions[provSID].activeTurn = false
+		drv.mu.Unlock()
+	})
+
+	t.Run("populatePersistedACPRef_refuses_empty_engine_id", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 10, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+
+		const sid = "s-review-empty-engine-id"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET engine_id = '', acp_session_ref = 'orphan-acp-ref-1' WHERE id = ?;`, sid,
+		); err != nil {
+			t.Fatalf("seed empty engine_id row: %v", err)
+		}
+
+		drv := &loadFallbackDriver{}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub_load_empty_eng", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-generic",
+			EngineSpec:   config.EngineSpec{Kind: "stub_load_empty_eng", SupportsSessionLoad: true},
+			ModelID:      "m-generic",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "resume check"})
+		if err != nil {
+			t.Fatalf("RunTurn %s: %v", sid, err)
+		}
+		if len(drv.loadCalls) != 0 || drv.newCalls != 1 || res.ACPSessionID != "fresh-sid-1" {
+			t.Fatalf("empty engine_id row must refuse LoadSession and call NewSession once; got sid=%q new=%d loads=%v",
+				res.ACPSessionID, drv.newCalls, drv.loadCalls)
+		}
+	})
+
+	t.Run("doStreamingStep_deadline_guard_short_circuit_attempt_zero", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 15, 0, 0, time.UTC))
+		var attempts atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			if _, err := w.Write([]byte("rate limited")); err != nil {
+				t.Errorf("write 429 body: %v", err)
+			}
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(WithClock(fc), WithOpenAIHTTPClient(srv.Client()))
+		defer mgr.Shutdown(ctx)
+
+		sessCfg := SessionConfig{
+			SessionID:    "s-review-deadline-guard",
+			EngineID:     "openai-deadline-guard",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-deadline-guard",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}
+		drv, err := mgr.newOpenAIHTTPDriver(ctx, sessCfg, DriverLimits{Clock: fc, ActivityTimeout: 30 * time.Second})
+		if err != nil {
+			t.Fatalf("newOpenAIHTTPDriver: %v", err)
+		}
+		defer drv.Close()
+
+		providerSID, err := drv.NewSession(ctx, DriverSessionParams{
+			SessionID:    sessCfg.SessionID,
+			WorktreePath: worktree,
+			ModelID:      "m-deadline-guard",
+			Mode:         "act",
+			Profile:      defaultProfile(),
+		})
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+
+		shortCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_, perr := drv.Prompt(shortCtx, providerSID, []PromptContentBlock{{Type: "text", Text: "trigger 429"}})
+		if perr == nil {
+			t.Fatal("Prompt err = nil, want HTTP 429 terminal error")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("HTTP attempts = %d, want 1 (attempt 0 short-circuit)", got)
+		}
+		if !strings.Contains(perr.Error(), "HTTP 429") || !strings.Contains(perr.Error(), "after 0 retries") {
+			t.Fatalf("Prompt err = %q, want substring %q and %q", perr.Error(), "HTTP 429", "after 0 retries")
+		}
+		if strings.Contains(perr.Error(), "after 3 retries") {
+			t.Fatalf("Prompt err = %q, must not report %q", perr.Error(), "after 3 retries")
+		}
+	})
 }

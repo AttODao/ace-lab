@@ -1757,6 +1757,8 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				model_id = excluded.model_id,
 				effort = excluded.effort,
 				behavior_profile_id = excluded.behavior_profile_id,
+				acp_session_ref = CASE WHEN sessions.engine_id != excluded.engine_id OR sessions.model_id != excluded.model_id OR COALESCE(sessions.worktree_path, '') != COALESCE(excluded.worktree_path, '') THEN NULL ELSE sessions.acp_session_ref END,
+				frozen_prefix_sha256 = CASE WHEN sessions.engine_id != excluded.engine_id OR sessions.model_id != excluded.model_id OR COALESCE(sessions.worktree_path, '') != COALESCE(excluded.worktree_path, '') THEN NULL ELSE sessions.frozen_prefix_sha256 END,
 				attention_state = 'running',
 				attention_summary = NULL,
 				turn_count = excluded.turn_count,

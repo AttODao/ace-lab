@@ -11,15 +11,18 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/coder/websocket"
 )
 
 func normalizeOrigin(raw string) (string, string, bool) {
@@ -246,8 +249,47 @@ func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		if isBenignDisconnectErr(err) {
+			// Client hung up mid-response; not a server fault worth logging.
+			return
+		}
 		s.reportErr(fmt.Errorf("server: encode json response: %w", err))
 	}
+}
+
+// isBenignDisconnectErr reports whether err is a benign client-disconnect artifact
+// (peer closed the socket, broken pipe, normal WebSocket teardown) that must not be
+// surfaced through reportErr. Genuine encode/marshal, bare io.EOF, or protocol errors
+// return false.
+func isBenignDisconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && errors.Is(opErr.Err, io.EOF) {
+		return true
+	}
+	if status := websocket.CloseStatus(err); status == websocket.StatusNormalClosure ||
+		status == websocket.StatusGoingAway {
+		return true
+	}
+	// Fallback for third-party net errors that do not wrap the sentinels above.
+	msg := err.Error()
+	for _, needle := range []string{
+		"use of closed network connection",
+		"broken pipe",
+		"connection reset by peer",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) reportErr(err error) {

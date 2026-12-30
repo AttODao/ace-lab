@@ -931,7 +931,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 					}
 					ms.steerMu.Lock()
-					leftover, derr := DrainSteerQueue(turnCtx, cfg.SteerDir, acpSID)
+					leftover, derr := DrainSteerQueueForContinuation(turnCtx, cfg.SteerDir, acpSID)
 					if derr != nil {
 						ms.acceptingSteer = false
 						ms.steerMu.Unlock()
@@ -1069,7 +1069,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				if !closedSteerWindow {
 					ms.steerMu.Lock()
 					ms.acceptingSteer = false
-					remaining, derr := DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
+					// Only continuation-eligible steers may surface as unconsumed: ephemeral
+					// wrap-up steers (NoContinueOnStop) are discarded here instead of leaking
+					// into UnconsumedSteers.
+					remaining, derr := DrainSteerQueueForContinuation(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
 					ms.steerMu.Unlock()
 					if derr != nil {
 						if m.bus != nil {
@@ -1385,7 +1388,7 @@ func (m *WorkerManager) preserveSteersForRetry(turnCtx context.Context, ms *mana
 	var drainErr error
 	if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" && strings.TrimSpace(cfg.EngineSpec.Kind) != OpenAIHTTPDriverKind {
 		var undrained []string
-		undrained, drainErr = DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
+		undrained, drainErr = DrainSteerQueueForContinuation(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
 		for _, item := range undrained {
 			if t := strings.TrimSpace(item); t != "" {
 				ms.attemptSteers = append(ms.attemptSteers, t)
