@@ -13980,12 +13980,119 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   AceLab.renderTimeline();
   const malHTML = getEl('timeline-host').innerHTML;
   assert.strictEqual(hasLoneSurrogate(malHTML), false, 'malformed trace offsets produce zero lone surrogates');
-  assert(malHTML.includes('Alpha valid.'), 'malformed trace offsets preserve valid first prose segment');
-  assert(malHTML.includes('Beta tail.'), 'malformed trace offsets preserve trailing prose segment via tail fallback');
-  assert.strictEqual(malHTML.split('Alpha valid.').length - 1, 1, 'reversed text_offset produces zero duplicate prose');
+  assert(malHTML.includes('Beta tail.'), 'malformed trace offsets keep the trailing prose segment visible while collapsed');
   assert.strictEqual(malHTML.split('Beta tail.').length - 1, 1, 'out-of-bounds text_offset produces zero duplicate tail prose');
+  assert(malHTML.includes('data-trace-key="ev-65" aria-expanded="false"'), 'malformed trace unified block starts collapsed under collapse_on_reply');
+  assert(!malHTML.includes('Alpha valid.'), 'valid mid-turn prose folds inside the collapsed unified trace block (hidden while collapsed)');
   assert.strictEqual(JSON.stringify(AceLab.state.settings), prevSettingsSnapshot, 'malformed trace causes zero settings state mutation');
   assert.strictEqual(JSON.stringify(AceLab.state.workersSummary), prevWorkersSnapshot, 'malformed trace causes zero workersSummary state mutation');
+
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-65' } });
+  const malExpandedHTML = getEl('timeline-host').innerHTML;
+  assert.strictEqual(hasLoneSurrogate(malExpandedHTML), false, 'expanded malformed trace produces zero lone surrogates');
+  assert(malExpandedHTML.includes('data-trace-key="ev-65" aria-expanded="true"'), 'clicking the collapsed malformed trace expands it');
+  assert.strictEqual(malExpandedHTML.split('Alpha valid.').length - 1, 1, 'expanded malformed trace reveals the folded prose exactly once');
+  assert.strictEqual(malExpandedHTML.split('Beta tail.').length - 1, 1, 'expanded malformed trace keeps zero duplicate tail prose');
+  assert.strictEqual(JSON.stringify(AceLab.state.settings), prevSettingsSnapshot, 'expanding malformed trace causes zero settings state mutation');
+  assert.strictEqual(JSON.stringify(AceLab.state.workersSummary), prevWorkersSnapshot, 'expanding malformed trace causes zero workersSummary state mutation');
+
+  // 4e. Mid-inference folding + individual intermediate output folding (live trace user pin never clobbered)
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+  AceLab.state.currentSession.attention_state = 'running';
+  AceLab.state.settings.thinking_display = 'collapse_on_reply';
+  const midFoldText = 'Interim step output line';
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 2, step_id: 'th-1', text: 'Mid-inference fold thought.' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 3, tool: { id: 'mf-tool-1', kind: 'execute', name: 'ace_exec', title: 'mid_fold_tool_1', status: 'completed' } }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, step_id: 'tx-1', text: midFoldText }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 5, tool: { id: 'mf-tool-2', kind: 'execute', name: 'ace_exec', title: 'mid_fold_tool_2', status: 'in_progress' } }) });
+  AceLab.patchLiveTurnNode();
+  const live8 = AceLab.state.liveTurns['s-1'];
+  const live8OutKey = live8.id + '-out-tx-1';
+  const midFoldTrace = liveSlots.trace.innerHTML;
+  assert(midFoldTrace.includes('trace-summary-btn is-live'), 'live mid-inference trace renders a .trace-summary-btn.is-live disclosure');
+  assert(midFoldTrace.includes('data-live-trace-key="' + live8.id + '" aria-expanded="true"'), 'live trace disclosure is expanded under collapse_on_reply');
+  assert(midFoldTrace.includes('data-output-key="' + live8OutKey + '" data-live="1" aria-expanded="true"'), 'intermediate output block starts expanded under collapse_on_reply');
+  assert(midFoldTrace.includes('trace-output-body'), 'intermediate output body is rendered while expanded');
+
+  AceLab.actions['toggle-trace-output']({ dataset: { outputKey: live8OutKey, live: '1' } });
+  const midFoldOutCollapsed = liveSlots.trace.innerHTML;
+  assert(midFoldOutCollapsed.includes('data-output-key="' + live8OutKey + '" data-live="1" aria-expanded="false"'), 'toggle-trace-output collapses the individual intermediate output block');
+  assert(midFoldOutCollapsed.includes('trace-output-preview'), 'collapsed intermediate output renders .trace-output-preview');
+  assert(!midFoldOutCollapsed.includes('trace-output-body'), 'collapsed intermediate output hides its body');
+  assert(midFoldOutCollapsed.includes('data-live-trace-key="' + live8.id + '" aria-expanded="true"'), 'collapsing one output block keeps the live trace expanded');
+
+  AceLab.actions['toggle-trace-output']({ dataset: { outputKey: live8OutKey, live: '1' } });
+  const midFoldOutReopened = liveSlots.trace.innerHTML;
+  assert(midFoldOutReopened.includes('data-output-key="' + live8OutKey + '" data-live="1" aria-expanded="true"'), 'second toggle-trace-output re-expands the intermediate output block');
+  assert(midFoldOutReopened.includes('trace-output-body'), 're-expanded intermediate output restores its body');
+
+  AceLab.actions['toggle-live-trace']({ dataset: { liveTraceKey: live8.id } });
+  const midFoldTraceCollapsed = liveSlots.trace.innerHTML;
+  assert(midFoldTraceCollapsed.includes('data-live-trace-key="' + live8.id + '" aria-expanded="false"'), 'toggle-live-trace collapses the live trace');
+  assert(!midFoldTraceCollapsed.includes('think-row'), 'collapsed live trace hides .think-row');
+  assert(!midFoldTraceCollapsed.includes('tool-row'), 'collapsed live trace hides .tool-row');
+  assert(!midFoldTraceCollapsed.includes('trace-output-block'), 'collapsed live trace hides .trace-output-block');
+  assert(midFoldTraceCollapsed.includes('trace-live-preview'), 'collapsed live trace renders .trace-live-preview');
+  assert.strictEqual(live8.traceUserPinned, true, 'toggle-live-trace pins the live trace disclosure to the user');
+  assert.strictEqual(live8.traceCollapsed, true, 'toggle-live-trace records traceCollapsed=true on the live turn');
+
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 6, step_id: 'th-1', text: ' More mid-inference thought.' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 8, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 7, tool: { id: 'mf-tool-3', kind: 'execute', name: 'ace_exec', title: 'mid_fold_tool_3', status: 'in_progress' } }) });
+  AceLab.patchLiveTurnNode();
+  AceLab.hydrateActiveTurn('s-1', {
+    turn_seq: 8, update_seq: 8, phase: 'streaming', started_at_ms: 1700000000000,
+    thinking: 'Mid-inference fold thought.', thinking_duration_sec: 0.8,
+    text: midFoldText,
+    steps: [
+      { kind: 'thinking', id: 'th-1', text: 'Mid-inference fold thought.', duration_sec: 0.8 },
+      { kind: 'tool', id: 'mf-tool-1' },
+      { kind: 'text', id: 'tx-1', text_offset: 0, text_len: midFoldText.length },
+      { kind: 'tool', id: 'mf-tool-3' }
+    ],
+    tool_calls: [
+      { id: 'mf-tool-1', kind: 'execute', name: 'ace_exec', title: 'mid_fold_tool_1', status: 'completed' },
+      { id: 'mf-tool-3', kind: 'execute', name: 'ace_exec', title: 'mid_fold_tool_3', status: 'in_progress' }
+    ]
+  });
+  AceLab.patchLiveTurnNode();
+  const live8Hydrated = AceLab.state.liveTurns['s-1'];
+  const midFoldHydrated = liveSlots.trace.innerHTML;
+  assert(midFoldHydrated.includes('data-live-trace-key="' + live8.id + '" aria-expanded="false"'), 'mid-turn hydration NEVER clobbers the user-pinned collapsed live trace');
+  assert(!midFoldHydrated.includes('think-row') && !midFoldHydrated.includes('trace-output-block'), 'user-pinned collapsed live trace stays folded after mid-turn hydration');
+  assert.strictEqual(live8Hydrated.traceUserPinned, true, 'hydrateActiveTurn preserves traceUserPinned=true for the same turn');
+  assert.strictEqual(live8Hydrated.traceCollapsed, true, 'hydrateActiveTurn preserves traceCollapsed=true for the same turn');
+
+  AceLab.actions['toggle-live-trace']({ dataset: { liveTraceKey: live8Hydrated.id } });
+  const midFoldRestored = liveSlots.trace.innerHTML;
+  assert(midFoldRestored.includes('data-live-trace-key="' + live8.id + '" aria-expanded="true"'), 'second toggle-live-trace re-expands the live trace');
+  assert(midFoldRestored.includes('think-row') && midFoldRestored.includes('tool-row'), 're-expanded live trace restores .think-row and .tool-row');
+
+  // always_collapsed: live trace starts folded, and a user pin keeps it open across later tool_upsert deltas.
+  AceLab.state.settings.thinking_display = 'always_collapsed';
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 2, step_id: 'th-1', text: 'Always-collapsed thought.' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 3, tool: { id: 'ac-tool-1', kind: 'execute', name: 'ace_exec', title: 'always_collapsed_tool_1', status: 'in_progress' } }) });
+  AceLab.patchLiveTurnNode();
+  const live9 = AceLab.state.liveTurns['s-1'];
+  assert.strictEqual(live9.id, 'live-s-1-9', 'sanity: always_collapsed live turn id');
+  const acCollapsed = liveSlots.trace.innerHTML;
+  assert(acCollapsed.includes('data-live-trace-key="' + live9.id + '" aria-expanded="false"'), 'always_collapsed live trace starts collapsed');
+
+  AceLab.actions['toggle-live-trace']({ dataset: { liveTraceKey: live9.id } });
+  const acOpened = liveSlots.trace.innerHTML;
+  assert(acOpened.includes('data-live-trace-key="' + live9.id + '" aria-expanded="true"'), 'toggle-live-trace opens the always_collapsed live trace');
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 4, tool: { id: 'ac-tool-2', kind: 'execute', name: 'ace_exec', title: 'always_collapsed_tool_2', status: 'in_progress' } }) });
+  AceLab.patchLiveTurnNode();
+  const acPinned = liveSlots.trace.innerHTML;
+  assert(acPinned.includes('data-live-trace-key="' + live9.id + '" aria-expanded="true"'), 'user-pinned open live trace survives a subsequent tool_upsert under always_collapsed');
+  assert(acPinned.includes('think-row') && acPinned.includes('tool-row'), 'pinned open live trace keeps its body rendered after tool_upsert');
+
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.state.settings.thinking_display = 'collapse_on_reply';
+  AceLab.state.currentSession.attention_state = 'idle';
+  AceLab.patchLiveTurnNode();
 
   // 5. WS workers_updated updates #top-workers-label & open popover in-place WITHOUT bootstrap, preserving armed Stop All label
   AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 0 };
