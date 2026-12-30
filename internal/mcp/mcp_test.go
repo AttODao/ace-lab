@@ -205,10 +205,10 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 	roStdProf.ToolPreset.Preset = "standard"
 	roStdProf.EditStrategy.Mode = edit.ModeReadOnly
 
-	wantMin := []string{"ace_edit", "ace_exec", "ace_read", "ace_request_handoff", "ace_shell"}
-	wantStd := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}
-	wantROMin := []string{"ace_exec", "ace_read", "ace_request_handoff", "ace_shell"}
-	wantROStd := []string{"ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}
+	wantMin := []string{"ace_edit", "ace_exec", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"}
+	wantStd := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"}
+	wantROMin := []string{"ace_exec", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"}
+	wantROStd := []string{"ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"}
 
 	if got := toolNames(minProf); !reflect.DeepEqual(got, wantMin) {
 		t.Fatalf("minimal tools = %v, want %v", got, wantMin)
@@ -1053,8 +1053,8 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 	}
 
 	srvTools := srv.ListTools(prof)
-	if len(srvTools) != 9 {
-		t.Fatalf("expected 9 tools (7 built-in + 2 custom), got %d", len(srvTools))
+	if len(srvTools) != 10 {
+		t.Fatalf("expected 10 tools (8 built-in + 2 custom), got %d", len(srvTools))
 	}
 	for i := 1; i < len(srvTools); i++ {
 		if srvTools[i-1].Name >= srvTools[i].Name {
@@ -1067,8 +1067,8 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 
 	// Package-level mcp.ListTools must remain isolated from server-local registrations.
 	pkgTools := mcp.ListTools(prof)
-	if len(pkgTools) != 7 {
-		t.Fatalf("expected package-level ListTools to stay at 7 built-ins, got %d", len(pkgTools))
+	if len(pkgTools) != 8 {
+		t.Fatalf("expected package-level ListTools to stay at 8 built-ins, got %d", len(pkgTools))
 	}
 
 	tok, err := mcp.GenerateIPCToken()
@@ -1121,8 +1121,8 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 		t.Fatalf("unexpected tools/list result type: %T", listResp.Result)
 	}
 	rpcTools, ok := listMap["tools"].([]mcp.ToolDefinition)
-	if !ok || len(rpcTools) != 9 {
-		t.Fatalf("expected 9 RPC tools, got %T len=%d", listMap["tools"], len(rpcTools))
+	if !ok || len(rpcTools) != 10 {
+		t.Fatalf("expected 10 RPC tools, got %T len=%d", listMap["tools"], len(rpcTools))
 	}
 }
 
@@ -2929,9 +2929,9 @@ func TestMCPSwarmVisibilityAndToolBlocking(t *testing.T) {
 	}
 
 	// 1. Built-in tool visibility via both ListToolsForSession and RPC tools/list.
-	wantSwarmBuiltin := []string{"ace_macro", "ace_read", "ace_shell"}
-	wantStdBuiltin := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}
-	wantROBuiltin := []string{"ace_exec", "ace_macro", "ace_read", "ace_shell"}
+	wantSwarmBuiltin := []string{"ace_macro", "ace_read", "ace_search", "ace_shell"}
+	wantStdBuiltin := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"}
+	wantROBuiltin := []string{"ace_exec", "ace_macro", "ace_read", "ace_search", "ace_shell"}
 	for _, tc := range []struct {
 		name string
 		sid  string
@@ -2983,10 +2983,10 @@ func TestMCPSwarmVisibilityAndToolBlocking(t *testing.T) {
 		sid  string
 		want []string
 	}{
-		{"blind_with_swarm_tools", "sw-blind", []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_post"}},
-		{"shared_board_with_swarm_tools", "sw-shared", []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_board", "ace_swarm_post"}},
-		{"non_swarm_with_swarm_tools", nonSwarmSID, []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell", "ace_swarm_start"}},
-		{"flow_worker_with_swarm_tools", "flow-worker", []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}},
+		{"blind_with_swarm_tools", "sw-blind", []string{"ace_macro", "ace_read", "ace_search", "ace_shell", "ace_swarm_post"}},
+		{"shared_board_with_swarm_tools", "sw-shared", []string{"ace_macro", "ace_read", "ace_search", "ace_shell", "ace_swarm_board", "ace_swarm_post"}},
+		{"non_swarm_with_swarm_tools", nonSwarmSID, []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_search", "ace_shell", "ace_swarm_start"}},
+		{"flow_worker_with_swarm_tools", "flow-worker", []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"}},
 	} {
 		if got := toolDefNames(swarmSrv.ListToolsForSession(tc.sid)); !slices.Equal(got, tc.want) {
 			t.Fatalf("%s ListToolsForSession = %v, want %v", tc.name, got, tc.want)
@@ -4254,12 +4254,13 @@ func TestMCPSideSessionScopingAndParentContext(t *testing.T) {
 		t.Fatalf("RegisterSession(side): %v", err)
 	}
 
-	// 1. tools/list for side session exposes ONLY the strict 7-tool read-only allowlist.
+	// 1. tools/list for side session exposes ONLY the strict 8-tool read-only allowlist.
 	wantSideTools := []string{
 		"ace_flow_get",
 		"ace_flow_list",
 		"ace_parent_context",
 		"ace_read",
+		"ace_search",
 		"ace_shell",
 		"ace_swarm_get",
 		"ace_swarm_list",

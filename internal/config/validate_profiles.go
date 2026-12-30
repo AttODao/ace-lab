@@ -789,7 +789,7 @@ func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) err
 		return fmt.Errorf("%w: profile %q edit_strategy.max_single_edit_lines must be >= 0", ErrInvalidConfig, p.ProfileID)
 	}
 	switch p.ToolPreset.Preset {
-	case "minimal", "standard":
+	case "minimal", "coding", "standard":
 	default:
 		return fmt.Errorf("%w: profile %q tool_preset.preset %q invalid", ErrInvalidConfig, p.ProfileID, p.ToolPreset.Preset)
 	}

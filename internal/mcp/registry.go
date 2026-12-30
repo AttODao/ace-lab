@@ -144,10 +144,21 @@ func isSideSessionOnlyTool(name string) bool {
 	return name == "ace_parent_context"
 }
 
+// isCoreCodingPreset reports whether profile's preset exposes the core coding toolset.
+// "standard" keeps the full interactive set; "coding" is the same core minus flow, swarm and
+// workspace-admin tools (which are gated on isStandardPreset); "minimal" stays smaller still.
+func isCoreCodingPreset(profile config.ModelBehaviorProfile) bool {
+	preset := profile.ToolPreset.Preset
+	if preset == "" {
+		preset = "standard"
+	}
+	return preset == "standard" || preset == "coding"
+}
+
 func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, string) {
 	if vctx.IsSwarmWorker {
 		switch name {
-		case "ace_read", "ace_shell", "ace_macro", "ace_swarm_post":
+		case "ace_read", "ace_search", "ace_shell", "ace_macro", "ace_swarm_post":
 			return true, ""
 		case "ace_swarm_board":
 			if vctx.SwarmIsolationMode == "shared_board" || vctx.SwarmBoardReadable {
@@ -160,7 +171,7 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 	}
 	if vctx.IsSideSession {
 		switch name {
-		case "ace_read", "ace_shell", "ace_parent_context", "ace_flow_list", "ace_flow_get", "ace_swarm_list", "ace_swarm_get":
+		case "ace_read", "ace_search", "ace_shell", "ace_parent_context", "ace_flow_list", "ace_flow_get", "ace_swarm_list", "ace_swarm_get":
 			return true, ""
 		default:
 			return false, fmt.Sprintf("tool %q is disabled for read-only side session", name)
@@ -274,7 +285,7 @@ func (r *ToolRegistry) ListTools(profile config.ModelBehaviorProfile) []ToolDefi
 	return tools
 }
 
-// DefaultRegistry returns a fresh ToolRegistry populated with the 7 built-in ace_* tools.
+// DefaultRegistry returns a fresh ToolRegistry populated with the 8 built-in ace_* tools.
 func DefaultRegistry() *ToolRegistry {
 	reg := NewToolRegistry()
 	for _, spec := range builtinToolSpecs() {
@@ -331,12 +342,26 @@ func builtinToolSpecs() []ToolSpec {
 			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
 				return ToolDefinition{
 					Name:        "ace_read",
-					Description: "Read a file authorized by Policy Broker (optionally formatted with line:hash4 prefixes).",
+					Description: "Read a Policy-Broker-authorized file: raw text, hashline refs, or a compact structural outline.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{"type": "string"},
-							"mode": map[string]any{"type": "string", "enum": []string{"raw", "hashline"}},
+							"mode": map[string]any{
+								"type":        "string",
+								"enum":        []string{"raw", "hashline", "outline"},
+								"description": "Optional mode: 'raw', 'hashline' (line:hash4| text), or 'outline' (structural index).",
+							},
+							"start_line": map[string]any{
+								"type":        "integer",
+								"minimum":     1,
+								"description": "Optional 1-based first line of the returned window (raw/hashline).",
+							},
+							"end_line": map[string]any{
+								"type":        "integer",
+								"minimum":     1,
+								"description": "Optional 1-based inclusive last line of the returned window.",
+							},
 						},
 						"required": []string{"path"},
 					},
@@ -344,6 +369,55 @@ func builtinToolSpecs() []ToolSpec {
 			},
 			Handler: func(_ context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 				return s.toolRead(state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_search",
+			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				return ToolDefinition{
+					Name:        "ace_search",
+					Description: "Search worktree files: relpath:line: text per pattern match, or matching relative paths when only glob is set.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"pattern": map[string]any{
+								"type":        "string",
+								"description": "Text or regexp matched per line (optional when glob is set).",
+							},
+							"path": map[string]any{
+								"type":        "string",
+								"description": "Optional subdirectory within the worktree (default '.').",
+							},
+							"glob": map[string]any{
+								"type":        "string",
+								"description": "Optional file path glob matched against worktree-relative paths.",
+							},
+							"regexp": map[string]any{
+								"type":        "boolean",
+								"description": "Treat pattern as a regular expression (default false = literal).",
+							},
+							"case_sensitive": map[string]any{
+								"type":        "boolean",
+								"description": "Case-sensitive matching (default true).",
+							},
+							"context_lines": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     maxSearchContextLines,
+								"description": "Lines of context around each match (default 0, max 3).",
+							},
+							"max_results": map[string]any{
+								"type":        "integer",
+								"minimum":     1,
+								"maximum":     maxSearchMaxResults,
+								"description": "Maximum emitted result lines (default 50, max 200).",
+							},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSearch(ctx, state, rawArgs)
 			},
 		},
 		{
@@ -394,7 +468,7 @@ func builtinToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_edit",
-					Description: "Edit, create, or delete file(s) using the profile's configured edit strategy with atomic writes and Policy Broker checks. Pass action=\"create\" with content to create a new file, or action=\"delete\" to remove a regular file.",
+					Description: "Edit, create, or delete a file via the profile's edit strategy (atomic writes, Policy Broker checks); action='create' uses content, action='delete' removes the file.",
 					InputSchema: schema,
 				}, true
 			},
@@ -405,11 +479,7 @@ func builtinToolSpecs() []ToolSpec {
 		{
 			Name: "ace_fact_append",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				preset := profile.ToolPreset.Preset
-				if preset == "" {
-					preset = "standard"
-				}
-				if preset != "standard" {
+				if !isCoreCodingPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -456,11 +526,7 @@ func builtinToolSpecs() []ToolSpec {
 			spec := MacroToolSpec()
 			baseBuild := spec.BuildDefinition
 			spec.BuildDefinition = func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				preset := profile.ToolPreset.Preset
-				if preset == "" {
-					preset = "standard"
-				}
-				if preset != "standard" {
+				if !isCoreCodingPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return baseBuild(profile)

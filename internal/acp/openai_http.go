@@ -2613,9 +2613,15 @@ func (d *openAIHTTPDriver) applyOpenAIUsage(ctx context.Context, u *openAIUsageW
 	*turnCostUSD += costUSD
 }
 
+// isParallelSafeOpenAITool reports whether name may run concurrently with sibling
+// tool calls from the same model step. Read/search and swarm reporting tools never
+// mutate the worktree, so they stay parallel-safe in Act mode (strictReadOnly=false).
+// ace_shell is only parallel-safe under strictReadOnly, and every mutating tool
+// (ace_edit, ace_exec, ace_macro, Act-mode ace_shell, ...) returns false so it acts
+// as a strict ordering barrier inside a mixed batch.
 func isParallelSafeOpenAITool(name string, strictReadOnly bool) bool {
 	switch strings.TrimSpace(name) {
-	case "ace_read", "ace_swarm_post":
+	case "ace_read", "ace_search", "ace_swarm_post", "ace_swarm_board":
 		return true
 	case "ace_shell":
 		return strictReadOnly
@@ -2724,44 +2730,61 @@ func (d *openAIHTTPDriver) recordToolTelemetry(ctx context.Context, r openAITool
 	}
 }
 
-func (d *openAIHTTPDriver) runToolCalls(ctx context.Context, toolCalls []openAIToolCall, strictReadOnly bool) ([]openAIMessage, error) {
-	allParallelSafe := len(toolCalls) > 1
-	for _, tc := range toolCalls {
-		if !isParallelSafeOpenAITool(tc.Function.Name, strictReadOnly) {
-			allParallelSafe = false
-			break
-		}
+// runToolCallGroup executes one contiguous run of parallel-safe tool calls
+// concurrently, bounded by openAIMaxParallelTools, writing every result back into
+// its original slot so call order and telemetry ordering stay deterministic.
+func (d *openAIHTTPDriver) runToolCallGroup(ctx context.Context, group []openAIToolCall, results []openAIToolExecResult) {
+	sem := make(chan struct{}, openAIMaxParallelTools)
+	var wg sync.WaitGroup
+	for i, tc := range group {
+		wg.Add(1)
+		go func(idx int, call openAIToolCall) {
+			defer wg.Done()
+			select {
+			case <-ctx.Done():
+				results[idx] = openAIToolExecResult{call: call, err: ctx.Err()}
+				return
+			case sem <- struct{}{}:
+			}
+			defer func() { <-sem }()
+			results[idx] = d.execSingleToolCall(ctx, call)
+		}(i, tc)
 	}
+	wg.Wait()
+}
 
+// runToolCalls partitions a model step's tool calls into contiguous parallel-safe
+// runs and ordering barriers. Any run of >= 2 parallel-safe calls executes
+// concurrently (bounded by openAIMaxParallelTools); every other call - a lone
+// parallel-safe call or any non-parallel-safe tool such as ace_edit, ace_exec, or
+// Act-mode ace_shell - runs strictly sequentially, so it observes all preceding
+// results and completes before any later call starts. Result slots, tool messages
+// and telemetry are always emitted in the model's original call order.
+func (d *openAIHTTPDriver) runToolCalls(ctx context.Context, toolCalls []openAIToolCall, strictReadOnly bool) ([]openAIMessage, error) {
 	results := make([]openAIToolExecResult, len(toolCalls))
-	if allParallelSafe {
-		sem := make(chan struct{}, openAIMaxParallelTools)
-		var wg sync.WaitGroup
-		for i, tc := range toolCalls {
-			wg.Add(1)
-			go func(idx int, call openAIToolCall) {
-				defer wg.Done()
-				select {
-				case <-ctx.Done():
-					results[idx] = openAIToolExecResult{call: call, err: ctx.Err()}
-					return
-				case sem <- struct{}{}:
+	for i := 0; i < len(toolCalls); {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := i
+		for end < len(toolCalls) && isParallelSafeOpenAITool(toolCalls[end].Function.Name, strictReadOnly) {
+			end++
+		}
+		if end-i >= 2 {
+			d.runToolCallGroup(ctx, toolCalls[i:end], results[i:end])
+			for k := i; k < end; k++ {
+				if results[k].err != nil {
+					return nil, results[k].err
 				}
-				defer func() { <-sem }()
-				results[idx] = d.execSingleToolCall(ctx, call)
-			}(i, tc)
-		}
-		wg.Wait()
-	} else {
-		for i, tc := range toolCalls {
-			if err := ctx.Err(); err != nil {
-				return nil, err
 			}
-			results[i] = d.execSingleToolCall(ctx, tc)
-			if results[i].err != nil {
-				return nil, results[i].err
-			}
+			i = end
+			continue
 		}
+		results[i] = d.execSingleToolCall(ctx, toolCalls[i])
+		if results[i].err != nil {
+			return nil, results[i].err
+		}
+		i++
 	}
 
 	for i := range results {

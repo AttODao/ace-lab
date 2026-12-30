@@ -99,7 +99,7 @@ func TestHashlineHash4FormatExactApplyAndStaleHashRejection(t *testing.T) {
 	}
 
 	// Insert 1 line at line 2 and retry stale refs: must fail with ErrStaleHashline,
-	// leave disk untouched, and include refreshed +/-3 context lines.
+	// leave disk untouched, and include refreshed +/-8 context lines.
 	shiftedLines := append([]string{lines[0], "inserted-at-2"}, lines[1:]...)
 	shifted := strings.Join(shiftedLines, "\n") + "\n"
 	if err := os.WriteFile(target, []byte(shifted), 0o644); err != nil {
@@ -113,12 +113,21 @@ func TestHashlineHash4FormatExactApplyAndStaleHashRejection(t *testing.T) {
 	if !errors.As(err, &staleErr) {
 		t.Fatalf("expected *StaleHashlineError, got %T", err)
 	}
-	// Context must include +/-3 around 11..19 => lines 8..21.
-	for _, ln := range []int{8, 11, 19, 21} {
-		wantCtxLine := fmt.Sprintf("%d:%s| %s", ln, edit.Hash4(shiftedLines[ln-1]), shiftedLines[ln-1])
-		if !strings.Contains(staleErr.Context, wantCtxLine) {
-			t.Fatalf("stale context missing %q:\n%s", wantCtxLine, staleErr.Context)
-		}
+	// Context must include exactly +/-8 around 11..19 => lines 3..21 of the 21-line shifted doc.
+	var ctxLines []string
+	for ln := 3; ln <= 21; ln++ {
+		ctxLines = append(ctxLines, fmt.Sprintf("%d:%s| %s", ln, edit.Hash4(shiftedLines[ln-1]), shiftedLines[ln-1]))
+	}
+	wantContext := strings.Join(ctxLines, "\n")
+	if staleErr.Context != wantContext {
+		t.Fatalf("stale context mismatch:\ngot:\n%s\nwant:\n%s", staleErr.Context, wantContext)
+	}
+	// The refreshed window must never leak lines outside +/-8.
+	if strings.HasPrefix(staleErr.Context, "2:") || strings.Contains(staleErr.Context, "\n2:") {
+		t.Fatalf("stale context leaked line 2 outside the +/-8 window:\n%s", staleErr.Context)
+	}
+	if strings.Contains(staleErr.Context, "\n22:") {
+		t.Fatalf("stale context leaked line 22 outside the +/-8 window:\n%s", staleErr.Context)
 	}
 	diskAfter, err := os.ReadFile(target)
 	if err != nil {
@@ -815,4 +824,522 @@ func TestCreateFileAndDeleteFile(t *testing.T) {
 	if _, err := os.Lstat(blocker); err != nil {
 		t.Fatalf("denied delete removed file: %v", err)
 	}
+}
+
+// hunkRef renders a "<line>:<hash4>" reference for the given 1-based line text.
+func hunkRef(line int, text string) string {
+	return fmt.Sprintf("%d:%s", line, edit.Hash4(text))
+}
+
+// wrongHash4 returns a hash4 that is guaranteed not to match text.
+func wrongHash4(text string) string {
+	if edit.Hash4(text) == "0000" {
+		return "ffff"
+	}
+	return "0000"
+}
+
+// splitReplLines mirrors the package contract for turning a replacement into lines.
+func splitReplLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	norm = strings.TrimSuffix(norm, "\n")
+	return strings.Split(norm, "\n")
+}
+
+func TestHashlineMultiHunkBottomUpOrderAndSequentialEquivalence(t *testing.T) {
+	lines := []string{
+		"L01 alpha", "L02 beta", "L03 gamma", "L04 delta", "L05 epsilon",
+		"L06 zeta", "L07 eta", "L08 theta", "L09 iota", "L10 kappa",
+	}
+	orig := strings.Join(lines, "\n") + "\n"
+
+	// Deliberately out of order: 9..9, 2..3, 6..7.
+	hunks := []edit.HashlineHunk{
+		{StartRef: hunkRef(9, lines[8]), EndRef: hunkRef(9, lines[8]), Replacement: "NINE-1\nNINE-2"},
+		{StartRef: hunkRef(2, lines[1]), EndRef: hunkRef(3, lines[2]), Replacement: "TWO-THREE"},
+		{StartRef: hunkRef(6, lines[5]), EndRef: hunkRef(7, lines[6]), Replacement: ""},
+	}
+	got, err := edit.ApplyHashlineMultiHunk(orig, hunks, 50, 0)
+	if err != nil {
+		t.Fatalf("ApplyHashlineMultiHunk failed: %v", err)
+	}
+	wantLines := []string{"L01 alpha", "TWO-THREE", "L04 delta", "L05 epsilon", "L08 theta", "NINE-1", "NINE-2", "L10 kappa"}
+	want := strings.Join(wantLines, "\n") + "\n"
+	if got != want {
+		t.Fatalf("multi-hunk output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Ascending input order must yield the identical result (order independence).
+	asc := []edit.HashlineHunk{hunks[1], hunks[2], hunks[0]}
+	gotAsc, err := edit.ApplyHashlineMultiHunk(orig, asc, 50, 0)
+	if err != nil {
+		t.Fatalf("ApplyHashlineMultiHunk ascending failed: %v", err)
+	}
+	if gotAsc != want {
+		t.Fatalf("ascending-order output mismatch:\ngot:\n%s\nwant:\n%s", gotAsc, want)
+	}
+
+	// Sequential top-to-bottom edits with running offset must match the bottom-up result.
+	cur := append([]string(nil), lines...)
+	seq := orig
+	off := 0
+	for _, h := range asc {
+		sLine, _, perr := edit.ParseHashRef(h.StartRef)
+		if perr != nil {
+			t.Fatalf("parse start ref: %v", perr)
+		}
+		eLine, _, perr := edit.ParseHashRef(h.EndRef)
+		if perr != nil {
+			t.Fatalf("parse end ref: %v", perr)
+		}
+		cs := sLine + off
+		ce := eLine + off
+		next, aerr := edit.ApplyHashline(seq, hunkRef(cs, cur[cs-1]), hunkRef(ce, cur[ce-1]), h.Replacement, 50)
+		if aerr != nil {
+			t.Fatalf("sequential ApplyHashline %d..%d failed: %v", cs, ce, aerr)
+		}
+		seq = next
+		repl := splitReplLines(h.Replacement)
+		updated := make([]string, 0, len(cur)-(ce-cs+1)+len(repl))
+		updated = append(updated, cur[:cs-1]...)
+		updated = append(updated, repl...)
+		updated = append(updated, cur[ce:]...)
+		cur = updated
+		off += len(repl) - (eLine - sLine + 1)
+	}
+	if seq != got {
+		t.Fatalf("sequential offset-adjusted result diverged:\nseq:\n%s\nmulti:\n%s", seq, got)
+	}
+}
+
+func TestHashlineMultiHunkOverlapAndStaleRollbackZeroDiskWrites(t *testing.T) {
+	lines := []string{"a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"}
+	orig := strings.Join(lines, "\n") + "\n"
+	dir := t.TempDir()
+	target := filepath.Join(dir, "multi.txt")
+	if err := os.WriteFile(target, []byte(orig), 0o600); err != nil {
+		t.Fatalf("write multi: %v", err)
+	}
+	// Pin a distinctive mode so permission preservation is observable under any umask.
+	if err := os.Chmod(target, 0o640); err != nil {
+		t.Fatalf("chmod multi: %v", err)
+	}
+	hunk := func(s, e int, repl string) edit.HashlineHunk {
+		return edit.HashlineHunk{
+			StartRef:    hunkRef(s, lines[s-1]),
+			EndRef:      hunkRef(e, lines[e-1]),
+			Replacement: repl,
+		}
+	}
+
+	// An empty hunk list is rejected.
+	if _, err := edit.ApplyHashlineMultiHunk(orig, nil, 50, 0); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("empty hunks err=%v, want ErrInvalidEdit", err)
+	}
+
+	// Partially overlapping ranges (2..4 and 4..5) are rejected.
+	overlap := []edit.HashlineHunk{hunk(2, 4, "X"), hunk(4, 5, "Y")}
+	if _, err := edit.ApplyHashlineMultiHunkFile(target, overlap, 50, 0, nil); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("overlapping hunks err=%v, want ErrInvalidEdit", err)
+	}
+	// Duplicate identical ranges are rejected.
+	dup := []edit.HashlineHunk{hunk(3, 3, "X"), hunk(3, 3, "Y")}
+	if _, err := edit.ApplyHashlineMultiHunkFile(target, dup, 50, 0, nil); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("duplicate hunks err=%v, want ErrInvalidEdit", err)
+	}
+
+	// A stale second hunk must roll back the entire call.
+	stale := []edit.HashlineHunk{
+		hunk(1, 1, "A1-NEW"),
+		{
+			StartRef:    hunkRef(7, lines[6]),
+			EndRef:      fmt.Sprintf("8:%s", wrongHash4(lines[7])),
+			Replacement: "G7-NEW",
+		},
+	}
+	_, err := edit.ApplyHashlineMultiHunkFile(target, stale, 50, 0, nil)
+	if !errors.Is(err, edit.ErrStaleHashline) {
+		t.Fatalf("stale second hunk err=%v, want ErrStaleHashline", err)
+	}
+	var staleErr *edit.StaleHashlineError
+	if !errors.As(err, &staleErr) {
+		t.Fatalf("expected *StaleHashlineError, got %T", err)
+	}
+	// +/-8 around 7..8 clamps to the full 8-line document.
+	var ctxLines []string
+	for ln := 1; ln <= len(lines); ln++ {
+		ctxLines = append(ctxLines, fmt.Sprintf("%d:%s| %s", ln, edit.Hash4(lines[ln-1]), lines[ln-1]))
+	}
+	if staleErr.Context != strings.Join(ctxLines, "\n") {
+		t.Fatalf("stale context mismatch:\ngot:\n%s\nwant:\n%s", staleErr.Context, strings.Join(ctxLines, "\n"))
+	}
+
+	// Zero bytes mutated on disk after every rejection above.
+	disk, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read after rejections: %v", err)
+	}
+	if string(disk) != orig {
+		t.Fatalf("rejected multi-hunk calls mutated the file on disk: %q", string(disk))
+	}
+
+	// Success path applies both hunks and preserves file permissions.
+	updated, err := edit.ApplyHashlineMultiHunkFile(target, []edit.HashlineHunk{hunk(1, 1, "A1-NEW"), hunk(7, 8, "GH-NEW")}, 50, 0, nil)
+	if err != nil {
+		t.Fatalf("valid multi-hunk file edit failed: %v", err)
+	}
+	want := "A1-NEW\nb2\nc3\nd4\ne5\nf6\nGH-NEW\n"
+	if updated != want {
+		t.Fatalf("file edit mismatch:\ngot:\n%s\nwant:\n%s", updated, want)
+	}
+	disk, err = os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read after success: %v", err)
+	}
+	if string(disk) != want {
+		t.Fatalf("disk content mismatch after success: %q", string(disk))
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		t.Fatalf("lstat after success: %v", err)
+	}
+	if info.Mode().Perm() != 0o640 {
+		t.Fatalf("permissions changed: got %o want 640", info.Mode().Perm())
+	}
+	assertNoTmpFiles(t, dir)
+}
+
+func TestHashlineMultiHunkPerHunkAndAggregateLineLimits(t *testing.T) {
+	lines := []string{"r01", "r02", "r03", "r04", "r05", "r06", "r07", "r08", "r09", "r10"}
+	orig := strings.Join(lines, "\n") + "\n"
+	hunk := func(s, e int, repl string) edit.HashlineHunk {
+		return edit.HashlineHunk{
+			StartRef:    hunkRef(s, lines[s-1]),
+			EndRef:      hunkRef(e, lines[e-1]),
+			Replacement: repl,
+		}
+	}
+	// Each hunk changes 2 lines, so the aggregate changed-line count is 4.
+	hunks := []edit.HashlineHunk{hunk(1, 2, "A\nB"), hunk(5, 6, "C\nD")}
+
+	if _, err := edit.ApplyHashlineMultiHunk(orig, hunks, 2, 4); err != nil {
+		t.Fatalf("edit at exact per-hunk and aggregate limits failed: %v", err)
+	}
+	// Aggregate budget of 3 rejects the 4 changed lines.
+	if _, err := edit.ApplyHashlineMultiHunk(orig, hunks, 2, 3); !errors.Is(err, edit.ErrEditExceedsLineLimit) {
+		t.Fatalf("aggregate limit err=%v, want ErrEditExceedsLineLimit", err)
+	}
+	// Per-hunk limit is enforced independently of a generous aggregate budget.
+	if _, err := edit.ApplyHashlineMultiHunk(orig, hunks, 1, 100); !errors.Is(err, edit.ErrEditExceedsLineLimit) {
+		t.Fatalf("per-hunk limit err=%v, want ErrEditExceedsLineLimit", err)
+	}
+	// A zero aggregate limit disables the aggregate cap only.
+	if _, err := edit.ApplyHashlineMultiHunk(orig, hunks, 2, 0); err != nil {
+		t.Fatalf("disabled aggregate cap still rejected: %v", err)
+	}
+	// Aggregate counts max(deleted, inserted) per hunk, so growth is counted too.
+	grow := []edit.HashlineHunk{hunk(1, 1, "A\nB\nC"), hunk(9, 9, "X\nY")}
+	if _, err := edit.ApplyHashlineMultiHunk(orig, grow, 3, 4); !errors.Is(err, edit.ErrEditExceedsLineLimit) {
+		t.Fatalf("aggregate growth err=%v, want ErrEditExceedsLineLimit", err)
+	}
+	if _, err := edit.ApplyHashlineMultiHunk(orig, grow, 3, 5); err != nil {
+		t.Fatalf("aggregate growth at exact limit failed: %v", err)
+	}
+}
+
+func TestHashlineAnchorRefCatchesBoilerplateBraceShift(t *testing.T) {
+	// The caller read this document and targeted lines 1..3 (start "}", end "}").
+	orig := "}\nbody-a\n}\n}\nbody-b\n}\n"
+	// The file later swapped the two blocks, so the start and end hashes still match at
+	// 1..3 while the interior line is now "body-b": a classic boilerplate "}" collision.
+	shifted := "}\nbody-b\n}\n}\nbody-a\n}\n"
+	if orig == shifted {
+		t.Fatal("fixture documents must differ")
+	}
+
+	startRef := hunkRef(1, "}")
+	endRef := hunkRef(3, "}")
+	anchorRef := hunkRef(2, "body-a")
+
+	// Without an anchor the shifted document silently accepts the edit at the wrong block.
+	if _, err := edit.ApplyHashline(shifted, startRef, endRef, "REPLACED", 50); err != nil {
+		t.Fatalf("unanchored edit err=%v, want nil", err)
+	}
+
+	// With an anchor the boilerplate collision is reported as a stale hashline.
+	hunks := []edit.HashlineHunk{{StartRef: startRef, EndRef: endRef, Replacement: "REPLACED", AnchorRef: anchorRef}}
+	_, err := edit.ApplyHashlineMultiHunk(shifted, hunks, 50, 0)
+	if !errors.Is(err, edit.ErrStaleHashline) {
+		t.Fatalf("anchored edit err=%v, want ErrStaleHashline", err)
+	}
+	var staleErr *edit.StaleHashlineError
+	if !errors.As(err, &staleErr) {
+		t.Fatalf("expected *StaleHashlineError, got %T", err)
+	}
+	if !strings.Contains(staleErr.Message, "anchor mismatch") {
+		t.Fatalf("stale message %q does not mention anchor mismatch", staleErr.Message)
+	}
+	// +/-8 over a 6-line document yields the whole document.
+	if !strings.HasPrefix(staleErr.Context, "1:") || !strings.HasSuffix(staleErr.Context, "| }") {
+		t.Fatalf("stale context bounds unexpected:\n%s", staleErr.Context)
+	}
+
+	// An anchor matching the true interior succeeds and keeps the neighbouring blocks intact.
+	okHunks := []edit.HashlineHunk{{StartRef: startRef, EndRef: endRef, Replacement: "REPLACED", AnchorRef: hunkRef(2, "body-b")}}
+	got, err := edit.ApplyHashlineMultiHunk(shifted, okHunks, 50, 0)
+	if err != nil {
+		t.Fatalf("matching anchor rejected: %v", err)
+	}
+	if got != "REPLACED\n}\nbody-a\n}\n" {
+		t.Fatalf("anchored apply mismatch: %q", got)
+	}
+
+	// An anchor outside start..end, or a malformed anchor, is an invalid edit.
+	outside := []edit.HashlineHunk{{StartRef: startRef, EndRef: endRef, Replacement: "x", AnchorRef: hunkRef(4, "}")}}
+	if _, err := edit.ApplyHashlineMultiHunk(shifted, outside, 50, 0); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("anchor outside range err=%v, want ErrInvalidEdit", err)
+	}
+	malformed := []edit.HashlineHunk{{StartRef: startRef, EndRef: endRef, Replacement: "x", AnchorRef: "2:zz"}}
+	if _, err := edit.ApplyHashlineMultiHunk(shifted, malformed, 50, 0); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("malformed anchor err=%v, want ErrInvalidEdit", err)
+	}
+}
+
+func TestFormatHashlinesRangeAndFormatRawRange(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 10; i++ {
+		lines = append(lines, fmt.Sprintf("row-%02d", i))
+	}
+	doc := strings.Join(lines, "\n") + "\n"
+
+	// A mid-document slice keeps authoritative global 1-based line numbers and has no
+	// trailing newline because it does not reach the final line.
+	got, err := edit.FormatHashlinesRange(doc, 4, 7)
+	if err != nil {
+		t.Fatalf("FormatHashlinesRange 4..7 failed: %v", err)
+	}
+	want := strings.Join([]string{
+		fmt.Sprintf("4:%s| row-04", edit.Hash4("row-04")),
+		fmt.Sprintf("5:%s| row-05", edit.Hash4("row-05")),
+		fmt.Sprintf("6:%s| row-06", edit.Hash4("row-06")),
+		fmt.Sprintf("7:%s| row-07", edit.Hash4("row-07")),
+	}, "\n")
+	if got != want {
+		t.Fatalf("range hashline mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.HasSuffix(got, "\n") {
+		t.Fatalf("mid-document range unexpectedly kept a trailing newline: %q", got)
+	}
+
+	// A full-range request must equal FormatHashlines byte for byte.
+	full, err := edit.FormatHashlinesRange(doc, 1, len(lines))
+	if err != nil {
+		t.Fatalf("FormatHashlinesRange 1..10 failed: %v", err)
+	}
+	if full != edit.FormatHashlines(doc) {
+		t.Fatalf("full range mismatch:\ngot:\n%s\nwant:\n%s", full, edit.FormatHashlines(doc))
+	}
+
+	// endLine is clamped to the document length and keeps the trailing newline.
+	clamped, err := edit.FormatHashlinesRange(doc, 8, 99)
+	if err != nil {
+		t.Fatalf("FormatHashlinesRange 8..99 failed: %v", err)
+	}
+	wantClamped := fmt.Sprintf("8:%s| row-08\n9:%s| row-09\n10:%s| row-10\n",
+		edit.Hash4("row-08"), edit.Hash4("row-09"), edit.Hash4("row-10"))
+	if clamped != wantClamped {
+		t.Fatalf("clamped range mismatch:\ngot:\n%q\nwant:\n%q", clamped, wantClamped)
+	}
+
+	// CRLF documents keep their own line ending.
+	crlf := "a\r\nb\r\n"
+	crlfGot, err := edit.FormatHashlinesRange(crlf, 1, 2)
+	if err != nil {
+		t.Fatalf("FormatHashlinesRange CRLF failed: %v", err)
+	}
+	if crlfGot != edit.FormatHashlines(crlf) {
+		t.Fatalf("CRLF range mismatch: got %q want %q", crlfGot, edit.FormatHashlines(crlf))
+	}
+
+	// Invalid bounds are rejected.
+	for _, tc := range []struct {
+		name       string
+		content    string
+		start, end int
+	}{
+		{"zero start", doc, 0, 3},
+		{"start past end of doc", doc, 11, 12},
+		{"end before start", doc, 5, 4},
+		{"empty document", "", 1, 1},
+		{"invalid UTF-8", "a\xff\n", 1, 1},
+	} {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if _, err := edit.FormatHashlinesRange(tc.content, tc.start, tc.end); !errors.Is(err, edit.ErrInvalidEdit) {
+				t.Fatalf("FormatHashlinesRange err=%v, want ErrInvalidEdit", err)
+			}
+			if _, err := edit.FormatRawRange(tc.content, tc.start, tc.end); !errors.Is(err, edit.ErrInvalidEdit) {
+				t.Fatalf("FormatRawRange err=%v, want ErrInvalidEdit", err)
+			}
+		})
+	}
+
+	// Raw ranges round-trip the whole document and slice by line.
+	rawFull, err := edit.FormatRawRange(doc, 1, len(lines))
+	if err != nil {
+		t.Fatalf("FormatRawRange 1..10 failed: %v", err)
+	}
+	if rawFull != doc {
+		t.Fatalf("raw full range mismatch:\ngot:\n%q\nwant:\n%q", rawFull, doc)
+	}
+	rawMid, err := edit.FormatRawRange(doc, 3, 5)
+	if err != nil {
+		t.Fatalf("FormatRawRange 3..5 failed: %v", err)
+	}
+	if rawMid != "row-03\nrow-04\nrow-05" {
+		t.Fatalf("raw mid range = %q", rawMid)
+	}
+	rawCRLF, err := edit.FormatRawRange(crlf, 2, 2)
+	if err != nil {
+		t.Fatalf("FormatRawRange CRLF failed: %v", err)
+	}
+	if rawCRLF != "b\r\n" {
+		t.Fatalf("raw CRLF range = %q, want %q", rawCRLF, "b\r\n")
+	}
+}
+
+func TestHashlineStrategyEditsSchemaAndApply(t *testing.T) {
+	strat, ok := edit.LookupStrategy(edit.ModeHashline)
+	if !ok {
+		t.Fatal("hashline strategy is not registered")
+	}
+	props, ok := strat.InputSchema()["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("hashline InputSchema has no properties map")
+	}
+	if _, ok := props["anchor_ref"]; !ok {
+		t.Fatal("hashline InputSchema missing anchor_ref")
+	}
+	editsProp, ok := props["edits"].(map[string]any)
+	if !ok {
+		t.Fatal("hashline InputSchema missing edits array")
+	}
+	if editsProp["type"] != "array" {
+		t.Fatalf("edits schema type = %v, want array", editsProp["type"])
+	}
+	items, ok := editsProp["items"].(map[string]any)
+	if !ok {
+		t.Fatal("edits schema missing items")
+	}
+	itemProps, ok := items["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("edits items schema missing properties")
+	}
+	for _, key := range []string{"start_ref", "end_ref", "replacement", "anchor_ref"} {
+		if _, ok := itemProps[key]; !ok {
+			t.Fatalf("edits item schema missing %q", key)
+		}
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "strat.txt")
+	lines := []string{"s1", "s2", "s3", "s4", "s5", "s6"}
+	orig := strings.Join(lines, "\n") + "\n"
+	if err := os.WriteFile(target, []byte(orig), 0o644); err != nil {
+		t.Fatalf("write strat: %v", err)
+	}
+
+	req := edit.EditRequest{
+		ResolvedPath: target,
+		DisplayPath:  "strat.txt",
+		Edits: []edit.HashlineHunk{
+			{StartRef: hunkRef(5, lines[4]), EndRef: hunkRef(6, lines[5]), Replacement: "S5-S6"},
+			{StartRef: hunkRef(1, lines[0]), EndRef: hunkRef(2, lines[1]), Replacement: "S1-S2"},
+		},
+		MaxSingleEditLines:    50,
+		MaxAggregateEditLines: 4,
+	}
+	res, err := strat.Apply(req)
+	if err != nil {
+		t.Fatalf("strategy multi-hunk apply failed: %v", err)
+	}
+	if res.Summary != "edited strat.txt (hashline 2 hunks)" {
+		t.Fatalf("summary = %q", res.Summary)
+	}
+	if len(res.TouchedPaths) != 1 || res.TouchedPaths[0] != "strat.txt" {
+		t.Fatalf("touched paths = %v", res.TouchedPaths)
+	}
+	disk, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read strat: %v", err)
+	}
+	if string(disk) != "S1-S2\ns3\ns4\nS5-S6\n" {
+		t.Fatalf("strategy multi-hunk result = %q", string(disk))
+	}
+
+	// Aggregate budget is enforced through the strategy as well.
+	if err := os.WriteFile(target, []byte(orig), 0o644); err != nil {
+		t.Fatalf("rewrite strat for aggregate limit: %v", err)
+	}
+	req.MaxAggregateEditLines = 3
+	if _, err := strat.Apply(req); !errors.Is(err, edit.ErrEditExceedsLineLimit) {
+		t.Fatalf("strategy aggregate limit err=%v, want ErrEditExceedsLineLimit", err)
+	}
+
+	// Single-hunk start_ref/end_ref/replacement stays fully backward compatible.
+	if err := os.WriteFile(target, []byte(orig), 0o644); err != nil {
+		t.Fatalf("rewrite strat: %v", err)
+	}
+	single := edit.EditRequest{
+		ResolvedPath:       target,
+		DisplayPath:        "strat.txt",
+		StartRef:           hunkRef(3, lines[2]),
+		EndRef:             hunkRef(3, lines[2]),
+		AnchorRef:          hunkRef(3, lines[2]),
+		Replacement:        "S3-NEW",
+		MaxSingleEditLines: 50,
+	}
+	res, err = strat.Apply(single)
+	if err != nil {
+		t.Fatalf("strategy single-hunk apply failed: %v", err)
+	}
+	if res.Summary != fmt.Sprintf("edited strat.txt (hashline %s..%s)", single.StartRef, single.EndRef) {
+		t.Fatalf("single summary = %q", res.Summary)
+	}
+	disk, err = os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read strat after single: %v", err)
+	}
+	if string(disk) != "s1\ns2\nS3-NEW\ns4\ns5\ns6\n" {
+		t.Fatalf("strategy single-hunk result = %q", string(disk))
+	}
+
+	// A stale anchor through the strategy leaves the file untouched.
+	stale := edit.EditRequest{
+		ResolvedPath:       target,
+		DisplayPath:        "strat.txt",
+		StartRef:           hunkRef(1, lines[0]),
+		EndRef:             hunkRef(2, lines[1]),
+		AnchorRef:          hunkRef(1, "not-s1"),
+		Replacement:        "NOPE",
+		MaxSingleEditLines: 50,
+	}
+	if _, err := strat.Apply(stale); !errors.Is(err, edit.ErrStaleHashline) {
+		t.Fatalf("strategy stale anchor err=%v, want ErrStaleHashline", err)
+	}
+	disk, err = os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read strat after stale: %v", err)
+	}
+	if string(disk) != "s1\ns2\nS3-NEW\ns4\ns5\ns6\n" {
+		t.Fatalf("stale strategy apply mutated the file: %q", string(disk))
+	}
+
+	// Missing refs are still rejected.
+	if _, err := strat.Apply(edit.EditRequest{ResolvedPath: target, DisplayPath: "strat.txt"}); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("empty refs err=%v, want ErrInvalidEdit", err)
+	}
+	assertNoTmpFiles(t, dir)
 }

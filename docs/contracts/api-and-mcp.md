@@ -150,7 +150,7 @@ resolves a failed node (`resolution_state: "acked"`).
 
 ## Part B — MCP Tool Registry
 
-Exactly **30** MCP tools are registered. Names are listed in strict lexicographical order.
+Exactly **31** MCP tools are registered. Names are listed in strict lexicographical order.
 
 Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` = filtered out;
 `cond` = conditionally available (see the notes below the table).
@@ -176,6 +176,7 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 | `ace_project_upsert` | no | yes | no | yes | no | yes | no |
 | `ace_read` | yes | yes | yes | yes | yes | yes | no |
 | `ace_request_handoff` | yes | yes | no | yes | no | no | no |
+| `ace_search` | yes | yes | yes | yes | yes | yes | no |
 | `ace_session_projects_set` | no | yes | no | yes | no | yes | no |
 | `ace_settings_get` | no | yes | no | yes | no | yes | no |
 | `ace_settings_update` | no | yes | no | yes | no | yes | no |
@@ -191,27 +192,69 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 ### Column Semantics
 
 - **minimal** — interactive session with `ToolPreset.Preset = "minimal"`, writable edit strategy.
-  Only the five core tools plus `ace_request_handoff` are listed; every `isStandardPreset`-gated
-  tool is absent.
+  Only the six core tools (`ace_edit`, `ace_exec`, `ace_read`, `ace_request_handoff`,
+  `ace_search`, `ace_shell`) are listed; every `isStandardPreset`-gated tool is absent.
 - **standard** — interactive session with `ToolPreset.Preset = "standard"`, writable edit
   strategy. `ace_swarm_post` / `ace_swarm_board` stay absent because they are swarm-member-only,
   and `ace_parent_context` stays absent because it is side-session-only.
 - **side_session** — `effectiveProfileForContext` forces preset `standard` and forces
   `EditStrategy.Mode = read_only` with `BlockShellFileMutation = true`. The allowlist is exactly
-  `ace_read`, `ace_shell`, `ace_parent_context`, `ace_flow_list`, `ace_flow_get`,
+  `ace_read`, `ace_search`, `ace_shell`, `ace_parent_context`, `ace_flow_list`, `ace_flow_get`,
   `ace_swarm_list`, `ace_swarm_get`.
 - **flow_worker** — the node profile preset is inherited (normally `standard`). The visibility
   guard removes `ace_swarm_start`, `ace_swarm_wait`, `ace_swarm_get`, `ace_swarm_list`, and
   `ace_swarm_control`; all other standard tools remain.
 - **swarm_worker** — `effectiveProfileForContext` forces preset `standard`, and the allowlist is
-  exactly `ace_read`, `ace_shell`, `ace_macro`, `ace_swarm_post`, plus `ace_swarm_board` only
-  when `SwarmIsolationMode == "shared_board"` or `SwarmBoardReadable` is true (hence `cond`).
-  `blind` isolation hides the board entirely.
+  exactly `ace_read`, `ace_search`, `ace_shell`, `ace_macro`, `ace_swarm_post`, plus
+  `ace_swarm_board` only when `SwarmIsolationMode == "shared_board"` or `SwarmBoardReadable` is
+  true (hence `cond`). `blind` isolation hides the board entirely while `ace_read` / `ace_search`
+  stay available in both isolation modes.
 - **ephemeral** — a session with `EphemeralNoSessionRow = true` (for example a clean-room
   verification session). It loses the five `ace_swarm_*` control tools plus `ace_fact_append`
   and `ace_request_handoff`, which require a real session row.
 - **critic** — `DisableAllTools = true` (adjudicator/reviewer configuration): no MCP server is
   exposed to the engine at all, so the tool list is empty.
+
+### Preset Profiles (`minimal` / `coding` / `standard`)
+
+`ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or
+empty preset value falls back to `standard`:
+
+- **`minimal`** — 6 core tools (see above), used by the smallest local models.
+- **`coding`** — exactly 8 tools for coding-focused turns that never orchestrate flows, swarms, or
+  workspace administration: `ace_read`, `ace_search`, `ace_edit`, `ace_shell`, `ace_exec`,
+  `ace_macro`, `ace_fact_append`, and `ace_request_handoff`. It is the MCP schema token diet
+  profile: it keeps every file/search/shell/macro/fact/handoff capability of `standard` while
+  dropping the 7 flow tools, the 5 coordinator swarm tools, and the 8 workspace admin tools, so the
+  frozen Layer A schema block stays small enough for tight context budgets.
+- **`standard`** — the full daemon surface: 8 core tools plus 7 flow tools, 5 coordinator swarm
+  tools, and 8 workspace admin tools, minus the member-only and side-session-only entries.
+
+### `ace_read`, `ace_search` and Multi-Hunk `ace_edit` Contract (Wave 3)
+
+- **`ace_read`** — arguments `path`, optional `mode` (`raw` \| `hashline` \| `outline`), optional
+  `start_line` / `end_line` (1-based, inclusive). The range pair narrows the returned window to
+  that slice (`hashline` mode keeps the document's original 1-based line numbers in each
+  `<line>:<hash4>| ` prefix so refs remain valid for `ace_edit`); `mode="outline"` returns a
+  structural skeleton instead of the full body — `go/parser`-derived package, imports, type, func,
+  and method declarations for `.go` files, and headings plus top-level declarations (class, func,
+  def, struct, enum, interface, and similar) for text formats. `ace_read` always enforces
+  `policy.Broker` `AccessRead` on the canonical path and still rejects binary/NUL/invalid-UTF-8
+  files.
+- **`ace_search`** — pure-Go, read-only, bounded UTF-8 search: glob + literal/regex matching over
+  the worktree with a hard result cap, returning `path:line: text` hits. It never shells out to an
+  external searcher, and every candidate file is filtered through the per-file `policy.Broker`
+  path check before it is read, so denied paths are never even opened.
+- **Multi-hunk `ace_edit`** — `edits[]` (each `{start_ref, end_ref, replacement, anchor_ref?}`)
+  applies an atomic multi-hunk edit: every hunk is validated against the *original* document before
+  any byte is written, hunks are applied **bottom-up** (descending start line) so earlier line
+  numbers never shift mid-call, and overlapping hunks, any stale ref, or any line-limit violation
+  reject the whole call with zero bytes written. Per-hunk changed lines stay bounded by
+  `max_single_edit_lines`, while the aggregate across hunks is capped at
+  `3 * max_single_edit_lines` only when a `<plan>` has been recorded for the turn. `anchor_ref`
+  adds an optional interior `<line>:<hash4>` guard inside `start_ref..end_ref`. Any stale
+  start/end/anchor hash returns `ErrStaleHashline` with a refreshed `+/- 8` line `line:hash4| `
+  window around the requested range and without touching disk.
 
 ### Additional Visibility Rules
 

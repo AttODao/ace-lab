@@ -5561,3 +5561,440 @@ func TestWave2ConcurrentStopSessionVsSteerAtomicity(t *testing.T) {
 		}
 	})
 }
+
+// TestOpenAIHTTPActModeOrderedParallelGroupBatching proves that in Act mode a mixed
+// batch [ace_search, ace_read, ace_search, ace_edit] executes the three read/search
+// calls genuinely concurrently (barrier-synchronized, zero sleeps) while ace_edit acts
+// as a strict ordering barrier that only starts after all three finished, and that the
+// tool messages sent back to the model keep the exact original call order.
+func TestOpenAIHTTPActModeOrderedParallelGroupBatching(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var reqMu sync.Mutex
+	var reqs []capturedOpenAIReq
+	var callIdx atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqMu.Lock()
+		reqs = append(reqs, creq)
+		reqMu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if callIdx.Add(1) == 1 {
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"tool_calls": []any{
+						map[string]any{"index": 0, "id": "call_act_0", "type": "function", "function": map[string]any{"name": "ace_search", "arguments": "{\"query\":\"foo\"}"}},
+						map[string]any{"index": 1, "id": "call_act_1", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": "{\"path\":\"a.go\"}"}},
+						map[string]any{"index": 2, "id": "call_act_2", "type": "function", "function": map[string]any{"name": "ace_search", "arguments": "{\"query\":\"bar\"}"}},
+						map[string]any{"index": 3, "id": "call_act_3", "type": "function", "function": map[string]any{"name": "ace_edit", "arguments": "{\"path\":\"a.go\"}"}},
+					},
+				}, "finish_reason": "tool_calls"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+			return
+		}
+		writeOpenAISSEChunk(t, w, flusher, map[string]any{
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "act-batch-done"}, "finish_reason": "stop"}},
+		})
+		writeOpenAISSEDone(t, w, flusher)
+	}))
+	defer srv.Close()
+
+	// The three read/search calls rendezvous on a closed-channel barrier: none of them can
+	// return until all three are simultaneously in flight, so any serialization deadlocks
+	// into the turn context deadline instead of passing silently.
+	readRelease := make(chan struct{})
+	var startedReads atomic.Int32
+	var finishedReads atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var editSawReadsInFlight atomic.Int32
+	var editStartedEarly atomic.Bool
+	var orderMu sync.Mutex
+	var order []string
+
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(tctx context.Context, _, _, toolName string, rawArgs json.RawMessage) (mcp.CallToolResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if toolName == "ace_edit" {
+				if finishedReads.Load() != 3 {
+					editStartedEarly.Store(true)
+				}
+				editSawReadsInFlight.Store(inFlight.Load() - 1)
+				inFlight.Add(-1)
+				orderMu.Lock()
+				order = append(order, "start:ace_edit", "end:ace_edit")
+				orderMu.Unlock()
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result:ace_edit"}}}, nil
+			}
+			orderMu.Lock()
+			order = append(order, "start:"+toolName)
+			orderMu.Unlock()
+			if startedReads.Add(1) == 3 {
+				close(readRelease)
+			}
+			select {
+			case <-readRelease:
+			case <-tctx.Done():
+				inFlight.Add(-1)
+				return mcp.CallToolResult{}, tctx.Err()
+			}
+			inFlight.Add(-1)
+			finishedReads.Add(1)
+			orderMu.Lock()
+			order = append(order, "end:"+toolName)
+			orderMu.Unlock()
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result:" + toolName + ":" + string(rawArgs)}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "s-openai-act-batch",
+		EngineID:     "openai-act-batch",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+		ModelID:      "m-act-batch",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-act-batch", TurnSeq: 1, UserPrompt: "search then edit"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.AssistantText != "act-batch-done" || res.ToolCalls != 4 {
+		t.Fatalf("TurnResult = (%q, tools=%d), want (act-batch-done, 4)", res.AssistantText, res.ToolCalls)
+	}
+	if got := maxInFlight.Load(); got != 3 {
+		t.Fatalf("max concurrent read/search tools = %d, want 3 (proves the 3-call group ran concurrently)", got)
+	}
+	if editStartedEarly.Load() {
+		t.Fatalf("ace_edit started before all 3 read/search calls finished (finished=%d)", finishedReads.Load())
+	}
+	if got := editSawReadsInFlight.Load(); got != 0 {
+		t.Fatalf("read/search calls still in flight when ace_edit started = %d, want 0", got)
+	}
+	orderMu.Lock()
+	gotOrder := append([]string(nil), order...)
+	orderMu.Unlock()
+	if len(gotOrder) != 8 {
+		t.Fatalf("execution order length = %d, want 8 (%v)", len(gotOrder), gotOrder)
+	}
+	wantTail := []string{"start:ace_edit", "end:ace_edit"}
+	if !reflect.DeepEqual(gotOrder[6:], wantTail) {
+		t.Fatalf("ace_edit did not run strictly last: order = %v, want tail %v", gotOrder, wantTail)
+	}
+	readStarts, readEnds := 0, 0
+	for _, ev := range gotOrder[:6] {
+		switch {
+		case strings.HasPrefix(ev, "start:"):
+			readStarts++
+		case strings.HasPrefix(ev, "end:"):
+			readEnds++
+		}
+	}
+	if readStarts != 3 || readEnds != 3 {
+		t.Fatalf("read/search start/end counts = (%d, %d), want (3, 3) from %v", readStarts, readEnds, gotOrder)
+	}
+
+	reqMu.Lock()
+	gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+	reqMu.Unlock()
+	if len(gotReqs) != 2 {
+		t.Fatalf("HTTP calls = %d, want 2", len(gotReqs))
+	}
+	var toolIDs, toolContents []string
+	for _, m := range gotReqs[1].Messages {
+		if mustUnmarshalJSONString(t, m["role"]) == "tool" {
+			toolIDs = append(toolIDs, mustUnmarshalJSONString(t, m["tool_call_id"]))
+			toolContents = append(toolContents, mustUnmarshalJSONString(t, m["content"]))
+		}
+	}
+	wantIDs := []string{"call_act_0", "call_act_1", "call_act_2", "call_act_3"}
+	if !reflect.DeepEqual(toolIDs, wantIDs) {
+		t.Fatalf("tool message order = %v, want %v", toolIDs, wantIDs)
+	}
+	wantContents := []string{
+		"result:ace_search:{\"query\":\"foo\"}",
+		"result:ace_read:{\"path\":\"a.go\"}",
+		"result:ace_search:{\"query\":\"bar\"}",
+		"result:ace_edit",
+	}
+	if !reflect.DeepEqual(toolContents, wantContents) {
+		t.Fatalf("tool message contents = %v, want %v", toolContents, wantContents)
+	}
+}
+
+// TestIsParallelSafeOpenAIToolMatrix pins the parallel-safety classification that drives
+// ordered parallel-group batching in both Ask/Plan and Act modes.
+func TestIsParallelSafeOpenAIToolMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		strictReadOnly bool
+		want           bool
+	}{
+		{"ace_read", false, true},
+		{"ace_read", true, true},
+		{"ace_search", false, true},
+		{"ace_search", true, true},
+		{"ace_swarm_post", false, true},
+		{"ace_swarm_post", true, true},
+		{"ace_swarm_board", false, true},
+		{"ace_swarm_board", true, true},
+		{"ace_shell", false, false},
+		{"ace_shell", true, true},
+		{"ace_edit", false, false},
+		{"ace_edit", true, false},
+		{"ace_exec", false, false},
+		{"ace_exec", true, false},
+		{"ace_macro", false, false},
+		{"ace_macro", true, false},
+		{"  ace_search  ", false, true},
+		{"", false, false},
+	}
+	for _, tc := range cases {
+		if got := isParallelSafeOpenAITool(tc.name, tc.strictReadOnly); got != tc.want {
+			t.Fatalf("isParallelSafeOpenAITool(%q, %v) = %v, want %v", tc.name, tc.strictReadOnly, got, tc.want)
+		}
+	}
+}
+
+// TestCompactTailSystemStateDeltasCoalescesSupersededOlderBlocks verifies that older
+// turns have superseded mode toggles dropped, duplicate rule/fact delta entries
+// deduplicated to their latest occurrence, emptied delta wrappers stripped cleanly, and
+// the verbatim recent window left byte-for-byte intact.
+func TestCompactTailSystemStateDeltasCoalescesSupersededOlderBlocks(t *testing.T) {
+	ruleBlock := "<system-state-delta>\n## Rule: alpha\nDo the alpha thing.\n</system-state-delta>"
+	history := []HistoryTurn{
+		{TurnSeq: 1, Content: "<system-state-delta>\nmode=ask\n</system-state-delta>\n\nhello one"},
+		{TurnSeq: 2, Content: "<system-state-delta>\nmode=act\n</system-state-delta>\n\n" + ruleBlock + "\n\nhello two"},
+		{TurnSeq: 3, Content: ruleBlock + "\n\nhello three"},
+		{TurnSeq: 4, Content: ruleBlock + "\n\nhello four"},
+		{TurnSeq: 5, Content: "hello five"},
+	}
+	original := make([]HistoryTurn, len(history))
+	copy(original, history)
+
+	out := CompactTailSystemStateDeltas(history, 2)
+
+	// The input slice must never be mutated.
+	if !reflect.DeepEqual(history, original) {
+		t.Fatalf("CompactTailSystemStateDeltas mutated its input:\n got=%+v\nwant=%+v", history, original)
+	}
+	if len(out) != len(history) {
+		t.Fatalf("history length = %d, want %d", len(out), len(history))
+	}
+	// Turn 1: the superseded mode=ask toggle is dropped and the emptied wrapper is stripped.
+	if out[0].Content != "hello one" {
+		t.Fatalf("turn 1 content = %q, want %q", out[0].Content, "hello one")
+	}
+	// Turn 2: mode=act is the latest older mode toggle and survives; the duplicate rule
+	// block (kept at turn 3) is stripped together with its blank-line separator.
+	wantTurn2 := "<system-state-delta>\nmode=act\n</system-state-delta>\n\nhello two"
+	if out[1].Content != wantTurn2 {
+		t.Fatalf("turn 2 content = %q, want %q", out[1].Content, wantTurn2)
+	}
+	// Turn 3: the latest occurrence of the duplicated rule block is retained verbatim.
+	if out[2].Content != history[2].Content {
+		t.Fatalf("turn 3 content = %q, want %q", out[2].Content, history[2].Content)
+	}
+	// Turns 4 and 5 are inside the 2-turn verbatim window and must be untouched even though
+	// turn 4 repeats the very same rule block.
+	for _, i := range []int{3, 4} {
+		if out[i].Content != history[i].Content {
+			t.Fatalf("verbatim turn %d content = %q, want %q", i+1, out[i].Content, history[i].Content)
+		}
+	}
+
+	// Idempotency: compacting the already compacted history changes nothing.
+	again := CompactTailSystemStateDeltas(out, 2)
+	if !reflect.DeepEqual(again, out) {
+		t.Fatalf("second compaction pass changed the history:\nfirst=%+v\nsecond=%+v", out, again)
+	}
+
+	// A zero verbatim window compacts every turn, so the duplicated rule block survives only
+	// at its latest occurrence (turn 4) and turn 3 loses it.
+	all := CompactTailSystemStateDeltas(history, 0)
+	if all[2].Content != "hello three" {
+		t.Fatalf("zero-window turn 3 content = %q, want %q", all[2].Content, "hello three")
+	}
+	if all[3].Content != history[3].Content {
+		t.Fatalf("zero-window turn 4 content = %q, want %q", all[3].Content, history[3].Content)
+	}
+	if strings.Contains(all[0].Content, "mode=ask") || strings.Contains(all[1].Content, "## Rule: alpha") {
+		t.Fatalf("zero-window older turns still carry superseded entries: %q / %q", all[0].Content, all[1].Content)
+	}
+
+	// A verbatim window wider than the history leaves every turn untouched.
+	untouched := CompactTailSystemStateDeltas(history, 9)
+	if !reflect.DeepEqual(untouched, history) {
+		t.Fatalf("oversized verbatim window rewrote history:\n got=%+v\nwant=%+v", untouched, history)
+	}
+}
+
+// TestCompactTailSystemStateDeltasPreservesMultiLineBodiesUnattendedAndReplay verifies that
+// multi-line rule bodies stay glued to their heading entry, repeated unattended-mode blocks
+// deduplicate while keeping their attributes, and opaque kind="replay" snapshots are never
+// rewritten.
+func TestCompactTailSystemStateDeltasPreservesMultiLineBodiesUnattendedAndReplay(t *testing.T) {
+	unattended := `<system-state-delta mode="unattended">
+For reversible, non-destructive ambiguities, proceed without halting.
+</system-state-delta>`
+	replay := "<system-state-delta kind=\"replay\">\n[Turn 1 User]: mode=ask\n[Turn 1 User]: mode=act\n</system-state-delta>"
+	multiLineRule := "<system-state-delta>\n## Rule: beta\nline one of body\nline two of body\n## Rule: gamma\ngamma body\n</system-state-delta>"
+	history := []HistoryTurn{
+		{TurnSeq: 1, Content: unattended + "\n\n" + replay},
+		{TurnSeq: 2, Content: unattended + "\n\n" + multiLineRule + "\n\nask one"},
+		{TurnSeq: 3, Content: "recent turn"},
+	}
+	out := CompactTailSystemStateDeltas(history, 1)
+
+	// Turn 1: the duplicated unattended block is dropped (kept at turn 2), the replay
+	// snapshot survives byte-for-byte, and the emptied wrapper leaves no stray newlines.
+	if out[0].Content != replay {
+		t.Fatalf("turn 1 content = %q, want %q", out[0].Content, replay)
+	}
+	// Turn 2: the latest unattended block keeps its opening-tag attributes and both
+	// multi-line rule entries survive intact.
+	wantTurn2 := unattended + "\n\n" + multiLineRule + "\n\nask one"
+	if out[1].Content != wantTurn2 {
+		t.Fatalf("turn 2 content = %q, want %q", out[1].Content, wantTurn2)
+	}
+	if out[2].Content != history[2].Content {
+		t.Fatalf("verbatim turn 3 content = %q, want %q", out[2].Content, history[2].Content)
+	}
+}
+
+// TestFrozenPrefixSHA256StableAcrossAskActSwitchesAndCompaction proves that the frozen
+// prefix digest stays byte-for-byte identical while a session alternates Ask <-> Act mode
+// toggles and tail <system-state-delta> compaction rewrites older turns.
+func TestFrozenPrefixSHA256StableAcrossAskActSwitchesAndCompaction(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	sid := "s-prefix-stable"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+	drv := &stubInlineDriver{
+		promptResult: SessionPromptResult{Text: "ok", StopReason: "end_turn"},
+		clock:        fc,
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	staticPrefix := "FROZEN-STATIC-PREFIX-V1"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		StaticPrefix: staticPrefix,
+		Mode:         "ask_plan",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	var shas []string
+	var history []HistoryTurn
+	for turn := 1; turn <= 4; turn++ {
+		switch turn {
+		case 2:
+			if err := mgr.SetSessionMode(sid, "act"); err != nil {
+				t.Fatalf("SetSessionMode(act): %v", err)
+			}
+		case 3:
+			if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+				t.Fatalf("SetSessionMode(ask_plan): %v", err)
+			}
+		case 4:
+			if err := mgr.SetSessionMode(sid, "act"); err != nil {
+				t.Fatalf("SetSessionMode(act) #2: %v", err)
+			}
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:    sid,
+			TurnSeq:      turn,
+			UserPrompt:   fmt.Sprintf("turn %d prompt", turn),
+			TouchedPaths: []string{"internal/acp/context.go"},
+		})
+		if err != nil {
+			t.Fatalf("RunTurn(%d): %v", turn, err)
+		}
+		if len(res.FrozenPrefixSHA256) != 64 {
+			t.Fatalf("turn %d frozen_prefix_sha256 = %q, want 64 hex chars", turn, res.FrozenPrefixSHA256)
+		}
+		shas = append(shas, res.FrozenPrefixSHA256)
+		history = append(history, HistoryTurn{TurnSeq: turn, Content: res.PromptSent})
+	}
+	for i, sha := range shas {
+		if sha != shas[0] {
+			t.Fatalf("frozen_prefix_sha256 changed at turn %d: %s -> %s", i+1, shas[0], sha)
+		}
+	}
+	var dbSHA string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sid).Scan(&dbSHA); err != nil {
+		t.Fatalf("query frozen_prefix_sha256: %v", err)
+	}
+	if dbSHA != shas[0] {
+		t.Fatalf("db frozen_prefix_sha256 = %q, want %q", dbSHA, shas[0])
+	}
+
+	// The prompts really did accumulate mode-toggle deltas across the Ask <-> Act switches.
+	if !strings.Contains(history[1].Content, "Mode switched to act") ||
+		!strings.Contains(history[2].Content, "Mode switched to ask_plan") {
+		t.Fatalf("prompts did not carry mode-toggle deltas: %q / %q", history[1].Content, history[2].Content)
+	}
+	compacted := CompactTailSystemStateDeltas(history, 1)
+	if strings.Contains(compacted[1].Content, "Mode switched to act") {
+		t.Fatalf("older superseded act toggle survived compaction: %q", compacted[1].Content)
+	}
+	if !strings.Contains(compacted[2].Content, "Mode switched to ask_plan") {
+		t.Fatalf("latest older mode toggle was dropped: %q", compacted[2].Content)
+	}
+	if compacted[3].Content != history[3].Content {
+		t.Fatalf("verbatim recent turn was rewritten by compaction")
+	}
+
+	// Recomputing the frozen prefix digest from the unchanged static prefix must stay stable
+	// and must depend on the session tool/server metadata, never on the tail history.
+	recomputed, err := ComputeFrozenPrefixSHA256(staticPrefix, nil, nil)
+	if err != nil {
+		t.Fatalf("ComputeFrozenPrefixSHA256: %v", err)
+	}
+	recomputedAgain, err := ComputeFrozenPrefixSHA256(staticPrefix, nil, nil)
+	if err != nil {
+		t.Fatalf("ComputeFrozenPrefixSHA256(second): %v", err)
+	}
+	if recomputed != recomputedAgain || len(recomputed) != 64 {
+		t.Fatalf("ComputeFrozenPrefixSHA256 unstable: %q vs %q", recomputed, recomputedAgain)
+	}
+	if recomputed == shas[0] {
+		t.Fatalf("frozen prefix digest %q unexpectedly ignores the session tool/server metadata", recomputed)
+	}
+}

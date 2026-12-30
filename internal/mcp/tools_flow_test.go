@@ -152,7 +152,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 		return out
 	}
 
-	// 1. Preset & read_only gating (and package-level ListTools remains isolated at 7 built-ins).
+	// 1. Preset & read_only gating (and package-level ListTools remains isolated at 8 built-ins including ace_search).
 	minProf := config.ModelBehaviorProfile{
 		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
 		EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"},
@@ -196,8 +196,8 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 			t.Fatalf("%s nodes.items.required = %v, want [id title]", def.Name, nodeReq)
 		}
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
-		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 8 {
+		t.Fatalf("package-level mcp.ListTools must remain 8 built-ins, got %d", pkgCount)
 	}
 
 	// Helper to invoke MCP tool via HandleRPC.
@@ -928,10 +928,10 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 	if !strings.Contains(settingsUpdateDef.Description, "full_auto_consolidate") {
 		t.Fatalf("ace_settings_update description missing full_auto_consolidate: %q", settingsUpdateDef.Description)
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
-		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 8 {
+		t.Fatalf("package-level mcp.ListTools must remain 8 built-ins, got %d", pkgCount)
 	}
-	// Full daemon tool stack (7 core built-ins including ace_macro + 7 flow + 8 workspace admin = 22).
+	// Full daemon tool stack (8 core built-ins including ace_macro + 7 flow + 8 workspace admin = 23).
 	fullSrv := mcp.NewServer(nil, nil, broker,
 		mcp.WithFlowController(&stubFlowController{}),
 		mcp.WithWorkspaceAdminController(stub),
@@ -956,6 +956,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		"ace_project_upsert",
 		"ace_read",
 		"ace_request_handoff",
+		"ace_search",
 		"ace_session_projects_set",
 		"ace_settings_get",
 		"ace_settings_update",
@@ -976,6 +977,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		"ace_project_list",
 		"ace_read",
 		"ace_request_handoff",
+		"ace_search",
 		"ace_settings_get",
 		"ace_shell",
 	}
@@ -1824,8 +1826,8 @@ func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
 	if names := toolNames(nilOptSrv.ListTools(stdProf)); slices.Contains(names, "ace_swarm_start") {
 		t.Fatalf("WithSwarmController(nil) unexpectedly registered swarm tools: %v", names)
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
-		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 8 {
+		t.Fatalf("package-level mcp.ListTools must remain 8 built-ins, got %d", pkgCount)
 	}
 
 	srv := mcp.NewServer(nil, nil, broker,
@@ -1917,8 +1919,8 @@ func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
 		}
 	}
 
-	// 1c. Blind swarm worker: exposes ONLY ace_macro, ace_read, ace_shell, ace_swarm_post; refuses everything else.
-	wantBlind := []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_post"}
+	// 1c. Blind swarm worker: exposes ONLY ace_macro, ace_read, ace_search, ace_shell, ace_swarm_post; refuses everything else.
+	wantBlind := []string{"ace_macro", "ace_read", "ace_search", "ace_shell", "ace_swarm_post"}
 	if got := listMCPToolNamesRPC(t, srv, "s-swarm-blind"); !slices.Equal(got, wantBlind) {
 		t.Fatalf("blind swarm worker tools = %v, want %v", got, wantBlind)
 	}
@@ -1948,7 +1950,7 @@ func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
 	}
 
 	// 1d. Shared-board swarm worker: additionally exposes and allows ace_swarm_board with delta cursor.
-	wantShared := []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_board", "ace_swarm_post"}
+	wantShared := []string{"ace_macro", "ace_read", "ace_search", "ace_shell", "ace_swarm_board", "ace_swarm_post"}
 	if got := listMCPToolNamesRPC(t, srv, "s-swarm-shared"); !slices.Equal(got, wantShared) {
 		t.Fatalf("shared_board swarm worker tools = %v, want %v", got, wantShared)
 	}
