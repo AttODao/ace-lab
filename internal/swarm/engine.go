@@ -3307,21 +3307,26 @@ func (e *SwarmEngine) newTeardownDBCtx() (context.Context, context.CancelFunc) {
 // timeout d. Very short timeouts (under 10s) get no soft margins because the whole turn is
 // already inside any meaningful margin. Mid-length timeouts scale proportionally, while
 // long timeouts clamp to absolute windows so warnings neither fire too early nor too late.
-// The warning margin is always strictly greater than the wrap-up margin.
+// Long-reasoning turns (d >= 360s, such as xhigh anchors) receive wider wrap-up and warning
+// margins for adequate wrap-up headroom. The warning margin is always strictly greater than
+// the wrap-up margin.
 func swarmDeadlineMargins(d time.Duration) (warnMargin, wrapUpMargin time.Duration) {
 	switch {
 	case d < 10*time.Second:
 		return 0, 0
 	case d < 60*time.Second:
 		return d / 2, d / 4
-	default:
+	case d < 360*time.Second:
 		wrapUpMargin = clampDuration(d/5, 30*time.Second, 60*time.Second)
 		warnMargin = clampDuration(d/3, 50*time.Second, 100*time.Second)
-		if warnMargin <= wrapUpMargin {
-			warnMargin = wrapUpMargin + wrapUpMargin/2
-		}
-		return warnMargin, wrapUpMargin
+	default:
+		wrapUpMargin = clampDuration(d/5, 60*time.Second, 90*time.Second)
+		warnMargin = clampDuration(d/3, 100*time.Second, 150*time.Second)
 	}
+	if warnMargin <= wrapUpMargin {
+		warnMargin = wrapUpMargin + wrapUpMargin/2
+	}
+	return warnMargin, wrapUpMargin
 }
 
 func clampDuration(v, lo, hi time.Duration) time.Duration {

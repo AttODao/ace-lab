@@ -3511,3 +3511,82 @@ func TestSwarmStartLinkedProjectRelativeWorktreeAndFailClosed(t *testing.T) {
 		t.Fatalf("controller calls = %d, want 1 (rejected starts must have no side effects)", got)
 	}
 }
+
+func TestSwarmPostOmittedEntryKindDefaultsToFinding(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	proj := "demo-proj"
+	const sid = "s-blind-default-kind"
+	if err := srv.RegisterSession(sid, "tok-"+sid, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        sid,
+			PrimaryProjectID: &proj,
+			WorktreePath:     t.TempDir(),
+			Mode:             "act",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:            stdProf,
+		TurnSeq:            1,
+		IsSwarmWorker:      true,
+		SwarmIsolationMode: "blind",
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+
+	// Explicit empty or invalid entry_kind must be rejected with 0 controller side effects.
+	for _, badKind := range []string{"", "bogus"} {
+		res := callMCPToolRPC(t, srv, sid, "ace_swarm_post", map[string]any{
+			"entry_kind": badKind,
+			"title":      "Invalid kind test",
+		})
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "invalid entry_kind") {
+			t.Fatalf("ace_swarm_post(entry_kind=%q) = %+v, want error containing %q", badKind, res, "invalid entry_kind")
+		}
+	}
+	if got := sc.postCalls.Load(); got != 0 {
+		t.Fatalf("rejected ace_swarm_post made %d PostEntry calls, want 0", got)
+	}
+	if got := sc.totalCalls(); got != 0 {
+		t.Fatalf("rejected ace_swarm_post made %d total controller calls, want 0", got)
+	}
+
+	// Omitting entry_kind in JSON defaults cleanly to "finding".
+	res := callMCPToolRPC(t, srv, sid, "ace_swarm_post", map[string]any{
+		"severity":   "P1",
+		"title":      "Omitted entry_kind finding",
+		"detail":     "Defaults to finding when entry_kind is absent from JSON.",
+		"confidence": "high",
+	})
+	if res.IsError || len(res.Content) == 0 {
+		t.Fatalf("ace_swarm_post with omitted entry_kind failed: %+v", res)
+	}
+	if got := sc.postCalls.Load(); got != 1 {
+		t.Fatalf("PostEntry calls = %d, want 1", got)
+	}
+	if sc.lastPostSessionID != sid {
+		t.Fatalf("PostEntry sessionID = %q, want %q", sc.lastPostSessionID, sid)
+	}
+	if sc.lastPostEntry.EntryKind != "finding" {
+		t.Fatalf("recorded EntryKind = %q, want %q", sc.lastPostEntry.EntryKind, "finding")
+	}
+	if sc.lastPostEntry.Severity != "P1" || sc.lastPostEntry.Confidence != "high" || sc.lastPostEntry.Title != "Omitted entry_kind finding" {
+		t.Fatalf("unexpected recorded PostEntry input: %+v", sc.lastPostEntry)
+	}
+
+	var posted mcp.SwarmBoardEntry
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &posted); err != nil {
+		t.Fatalf("unmarshal ace_swarm_post response: %v", err)
+	}
+	if posted.EntryKind != "finding" || posted.Title != "Omitted entry_kind finding" || posted.Severity != "P1" {
+		t.Fatalf("returned SwarmBoardEntry = %+v, want EntryKind=finding Title=%q Severity=P1", posted, "Omitted entry_kind finding")
+	}
+}

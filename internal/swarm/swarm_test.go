@@ -4859,3 +4859,33 @@ func TestSwarmAnchorPhase1AndPhase2FailureDiagnostics(t *testing.T) {
 		}
 	})
 }
+
+func TestSwarmDeadlineMarginsLongReasoningAnchors(t *testing.T) {
+	cases := []struct {
+		name       string
+		budget     time.Duration
+		wantWarn   time.Duration
+		wantWrapUp time.Duration
+	}{
+		{name: "short_120s", budget: 120 * time.Second, wantWarn: 50 * time.Second, wantWrapUp: 30 * time.Second},
+		{name: "short_240s", budget: 240 * time.Second, wantWarn: 80 * time.Second, wantWrapUp: 48 * time.Second},
+		{name: "short_300s", budget: 300 * time.Second, wantWarn: 100 * time.Second, wantWrapUp: 60 * time.Second},
+		{name: "long_360s", budget: 360 * time.Second, wantWarn: 120 * time.Second, wantWrapUp: 72 * time.Second},
+		{name: "long_480s", budget: 480 * time.Second, wantWarn: 150 * time.Second, wantWrapUp: 90 * time.Second},
+		{name: "long_600s", budget: 600 * time.Second, wantWarn: 150 * time.Second, wantWrapUp: 90 * time.Second},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotWarn, gotWrapUp := swarmDeadlineMargins(tc.budget)
+			if gotWarn != tc.wantWarn || gotWrapUp != tc.wantWrapUp {
+				t.Fatalf("swarmDeadlineMargins(%s) = (warn=%s, wrapUp=%s), want (warn=%s, wrapUp=%s)",
+					tc.budget, gotWarn, gotWrapUp, tc.wantWarn, tc.wantWrapUp)
+			}
+			if gotWarn <= gotWrapUp {
+				t.Fatalf("swarmDeadlineMargins(%s): warn (%s) must be strictly greater than wrapUp (%s)",
+					tc.budget, gotWarn, gotWrapUp)
+			}
+		})
+	}
+}

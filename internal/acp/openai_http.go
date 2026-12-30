@@ -38,7 +38,7 @@ const (
 	defaultOpenAIMaxConcurrent = 8
 	defaultOpenAIMaxTokens     = 32768
 	defaultOpenAIReadOnlyToks  = 16384
-	defaultOpenAIMaxToolSteps  = 40
+	defaultOpenAIMaxToolSteps  = 100
 	defaultOpenAIReadOnlySteps = 25
 	openAIMaxSSELineBytes      = 4 << 20
 	openAIMaxRetries           = 3
@@ -1701,7 +1701,8 @@ func (e *openAIHTTPStatusError) Error() string {
 func (e *openAIHTTPStatusError) Unwrap() error { return e.ioErr }
 
 type openAIRetryableStreamError struct {
-	err error
+	err         error
+	onExhausted func()
 }
 
 func (e *openAIRetryableStreamError) Error() string { return e.err.Error() }
@@ -1913,11 +1914,15 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			return openAIStepResult{}, herr
 		}
 		if attempt < openAIMaxRetries {
+			clk := d.clock
+			if clk == nil {
+				clk = config.RealClock{}
+			}
 			delay := time.Second << uint(attempt+1)
 			if isRetryHTTP && retryErr.hasRetryAfter {
 				// An explicit Retry-After header is honored verbatim: no jitter is applied.
 				delay = retryErr.retryAfter
-			} else if openAIRetryJitterEnabled(d.clock) {
+			} else if openAIRetryJitterEnabled(clk) {
 				// Bounded 0.75..1.0 jitter only on the real wall clock; FakeClock unit
 				// tests keep exact 2s/4s/8s backoff so they stay fully deterministic.
 				delay = applyOpenAIRetryJitter(delay)
@@ -1927,9 +1932,15 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			// d.clock), so compare with time.Until instead of d.clock.Now(); mixing a
 			// FakeClock timestamp with a real deadline would misclassify every retry.
 			if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > delay {
-				timerCh := d.clock.After(delay)
+				timerCh := clk.After(delay)
 				select {
 				case <-ctx.Done():
+					if isRetryStream && retryStreamErr.onExhausted != nil {
+						retryStreamErr.onExhausted()
+					}
+					if isRetryHTTP {
+						d.record429Cooldown(retryErr)
+					}
 					return openAIStepResult{}, ctx.Err()
 				case <-timerCh:
 					continue
@@ -1940,20 +1951,12 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			// 429 quota accounting still runs) instead of context.DeadlineExceeded masking it.
 		}
 		if isRetryStream {
+			if retryStreamErr.onExhausted != nil {
+				retryStreamErr.onExhausted()
+			}
 			return openAIStepResult{}, herr
 		}
-		if retryErr.statusCode == http.StatusTooManyRequests && d.manager != nil && d.manager.quota != nil {
-			bucket, _, _, _ := d.resolveQuotaBucketAndPricing()
-			var ttl time.Duration
-			if retryErr.hasRetryAfter {
-				ttl = retryErr.retryAfter
-			}
-			if rec, ok := d.manager.quota.(quota.TTLRatelimitRecorder); ok {
-				rec.Record429WithTTL(bucket, ttl)
-			} else {
-				d.manager.quota.Record429(bucket)
-			}
-		}
+		d.record429Cooldown(retryErr)
 		if retryErr.excerpt != "" {
 			return openAIStepResult{}, errors.Join(
 				fmt.Errorf("acp: openai_http HTTP %d after %d retries: %s", retryErr.statusCode, attempt, retryErr.excerpt),
@@ -1966,6 +1969,22 @@ func (d *openAIHTTPDriver) doStreamingStep(
 		)
 	}
 	return openAIStepResult{}, errors.New("acp: openai_http retry loop terminated unexpectedly")
+}
+
+func (d *openAIHTTPDriver) record429Cooldown(retryErr *openAIRetryableHTTPError) {
+	if retryErr == nil || retryErr.statusCode != http.StatusTooManyRequests || d.manager == nil || d.manager.quota == nil {
+		return
+	}
+	bucket, _, _, _ := d.resolveQuotaBucketAndPricing()
+	var ttl time.Duration
+	if retryErr.hasRetryAfter {
+		ttl = retryErr.retryAfter
+	}
+	if rec, ok := d.manager.quota.(quota.TTLRatelimitRecorder); ok {
+		rec.Record429WithTTL(bucket, ttl)
+	} else {
+		d.manager.quota.Record429(bucket)
+	}
 }
 
 // isRetryableOpenAIStatus reports whether an HTTP status returned by an
@@ -2016,10 +2035,11 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 	turnUsage *SessionPromptUsage,
 	turnCostUSD *float64,
 ) (openAIStepResult, error) {
-	actTimeout := d.limits.ActivityTimeout
-	if actTimeout <= 0 {
-		actTimeout = DefaultActivityTimeout
+	clk := d.clock
+	if clk == nil {
+		clk = config.RealClock{}
 	}
+	actTimeout := effectiveActivityTimeout(d.limits.ActivityTimeout, ctx, clk)
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	var timedOut atomic.Bool
 	activityCh := make(chan struct{}, 1)
@@ -2034,7 +2054,7 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		defer close(wdDone)
 		armed := false
 		for {
-			timerCh := d.clock.After(actTimeout)
+			timerCh := clk.After(actTimeout)
 			if !armed {
 				armed = true
 				if callbacks.OnWatchdogArmed != nil {
@@ -2090,7 +2110,9 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 	resp, err := d.client.Do(req)
 	if err != nil {
 		if timedOut.Load() {
-			return openAIStepResult{}, fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout)
+			return openAIStepResult{}, &openAIRetryableStreamError{
+				err: fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout),
+			}
 		}
 		if cerr := ctx.Err(); cerr != nil {
 			return openAIStepResult{}, cerr
@@ -2112,7 +2134,7 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		rawErr, readErr := io.ReadAll(io.LimitReader(resp.Body, openAIErrorBodyMaxBytes))
 		_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		closeErr := resp.Body.Close()
-		retryDur, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), d.clock.Now())
+		retryDur, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), clk.Now())
 		scrubbedBody := scrubOpenAIErrorText(strings.TrimSpace(string(rawErr)), apiKey)
 		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(scrubbedBody, 512))
 		return openAIStepResult{}, &openAIRetryableHTTPError{
@@ -2332,6 +2354,9 @@ func (d *openAIHTTPDriver) readSSEStream(
 							}
 						}
 						for _, tcd := range ch.Delta.ToolCalls {
+							if tcd.ID != "" || tcd.Function.Name != "" || tcd.Function.Arguments != "" {
+								emittedDelta = true
+							}
 							acc := toolMap[tcd.Index]
 							if acc == nil {
 								acc = &openAIToolCallAcc{}
@@ -2406,18 +2431,27 @@ func (d *openAIHTTPDriver) readSSEStream(
 			if errors.Is(rerr, io.EOF) {
 				break
 			}
-			recordAbortEstimate()
 			if timedOut.Load() {
+				if !emittedDelta {
+					return openAIStepResult{}, &openAIRetryableStreamError{
+						err:         fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout),
+						onExhausted: recordAbortEstimate,
+					}
+				}
+				recordAbortEstimate()
 				return openAIStepResult{}, fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout)
 			}
 			if cerr := attemptCtx.Err(); cerr != nil {
+				recordAbortEstimate()
 				return openAIStepResult{}, cerr
 			}
 			if errors.Is(rerr, io.ErrUnexpectedEOF) && !emittedDelta {
 				return openAIStepResult{}, &openAIRetryableStreamError{
-					err: fmt.Errorf("acp: read openai_http SSE stream: %w", rerr),
+					err:         fmt.Errorf("acp: read openai_http SSE stream: %w", rerr),
+					onExhausted: recordAbortEstimate,
 				}
 			}
+			recordAbortEstimate()
 			if errors.Is(rerr, io.ErrUnexpectedEOF) {
 				return openAIStepResult{}, fmt.Errorf("acp: read openai_http SSE stream: %w", rerr)
 			}
@@ -2427,6 +2461,12 @@ func (d *openAIHTTPDriver) readSSEStream(
 
 	if !sawDone {
 		if timedOut.Load() {
+			if !emittedDelta {
+				return openAIStepResult{}, &openAIRetryableStreamError{
+					err:         fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout),
+					onExhausted: recordAbortEstimate,
+				}
+			}
 			recordAbortEstimate()
 			return openAIStepResult{}, fmt.Errorf("%w: openai_http stream silent for %s", ErrActivityTimeout, actTimeout)
 		}
@@ -2435,6 +2475,12 @@ func (d *openAIHTTPDriver) readSSEStream(
 			return openAIStepResult{}, cerr
 		}
 		if finishReason == "" {
+			if !emittedDelta {
+				return openAIStepResult{}, &openAIRetryableStreamError{
+					err:         fmt.Errorf("acp: openai_http SSE stream ended before [DONE]: %w", io.ErrUnexpectedEOF),
+					onExhausted: recordAbortEstimate,
+				}
+			}
 			recordAbortEstimate()
 			return openAIStepResult{}, &openAIRetryableStreamError{
 				err: fmt.Errorf("acp: openai_http SSE stream ended before [DONE]: %w", io.ErrUnexpectedEOF),

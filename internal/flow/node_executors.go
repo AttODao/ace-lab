@@ -473,6 +473,51 @@ func (a *agentNodeExecutor) Stop(ctx context.Context, runID string, nv NodeView)
 	return errors.Join(errs...)
 }
 
+func isExecFailureAutoRepairable(spec NodeSpec, exitCode int, msg string) (bool, string) {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.LockClass)), "device:") {
+		return false, "device-locked remote exec failure is not auto-repairable"
+	}
+	if exitCode == 126 || exitCode == 127 {
+		return false, fmt.Sprintf("exit %d (command not found or not executable) is not auto-repairable", exitCode)
+	}
+	low := strings.ToLower(msg)
+	if strings.HasPrefix(low, "fail\t") {
+		return true, ""
+	}
+	for _, codeMarker := range []string{
+		"--- fail:",
+		"\nfail\t",
+		"panic:",
+		"[build failed]",
+		"syntax error",
+	} {
+		if strings.Contains(low, codeMarker) {
+			return true, ""
+		}
+	}
+	for _, opMarker := range []string{
+		"nothing to commit, working tree clean",
+		"nothing added to commit",
+		"rebase-merge",
+		"middle of another rebase",
+		"you are currently rebasing",
+		"permission denied (publickey)",
+		"fatal: authentication failed",
+		"fatal: could not read from remote repository",
+		"! [rejected]",
+		"non-fast-forward",
+		"error: failed to push some refs",
+		"not_found: branch",
+		"not found on remote",
+		"remote rejected",
+	} {
+		if strings.Contains(low, opMarker) {
+			return false, "operational/remote git failure is not auto-repairable"
+		}
+	}
+	return true, ""
+}
+
 type execNodeExecutor struct {
 	e *FlowEngine
 }
@@ -506,6 +551,7 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
 		}
 	}
+	execSID := flowExecSessionID(runID, spec.ID)
 	hadFailure := false
 	var lastFailMsg string
 	var lastStrikes int
@@ -513,7 +559,7 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 	for {
 		out, berr := e.backend.SubmitOrRun(ctx, gate.ExecRequest{
 			JobID:        ulid.Make().String(),
-			SessionID:    flowExecSessionID(runID, spec.ID),
+			SessionID:    execSID,
 			Cmd:          spec.PromptSpec,
 			Argv:         spec.Argv,
 			Env:          spec.Env,
@@ -544,14 +590,21 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", ExitCode: &ec, OutputExcerpt: combined, Err: context.Canceled}
 		case gate.ExecStatusDetachedQueued, gate.ExecStatusDetachedRunning:
 			// Exec nodes request NoDetach, so a detached job means the backend ignored it.
-			// Never fall through to default ("exit 0") and spawn a concurrent repair agent
-			// in the same worktree while the detached job is still running.
+			// Stop the detached session before returning infra_error and never fall through
+			// to default ("exit 0") and spawn a concurrent repair agent in the same worktree.
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopErr := e.backend.StopSession(stopCtx, execSID)
+			stopCancel()
+			retErr := fmt.Errorf("flow: exec node %s detached unexpectedly (%s)", spec.ID, out.Status)
+			if stopErr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: stop detached exec session %s: %w", execSID, stopErr))
+			}
 			return NodeOutcome{
 				Status:        "infra_error",
 				ErrSummary:    fmt.Sprintf("exec backend detached unexpectedly (%s)", out.Status),
 				ExitCode:      &ec,
 				OutputExcerpt: combined,
-				Err:           fmt.Errorf("flow: exec node %s detached unexpectedly (%s)", spec.ID, out.Status),
+				Err:           retErr,
 			}
 		default:
 			hadFailure = true
@@ -565,6 +618,16 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			}
 			lastFailMsg = msg
 			lastStrikes = strikes
+			if repairable, skipReason := isExecFailureAutoRepairable(spec, ec, msg); !repairable {
+				return NodeOutcome{
+					Status:          "failed",
+					ErrSummary:      msg,
+					ExitCode:        &ec,
+					OutputExcerpt:   combined,
+					Err:             fmt.Errorf("flow: exec node %s failed (%s): %s", spec.ID, skipReason, msg),
+					AlreadyRecorded: true,
+				}
+			}
 			if !e.autoRepair || strikes >= 3 || e.agents == nil || ctx.Err() != nil {
 				return NodeOutcome{
 					Status:          "failed",

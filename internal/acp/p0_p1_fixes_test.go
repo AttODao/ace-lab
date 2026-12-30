@@ -24,6 +24,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/quota"
 )
 
 type stubInlineDriver struct {
@@ -4034,5 +4035,687 @@ func TestInFlightMCPCallPreventsLRUEvictionIdleReapAndPinnedPreemption(t *testin
 	}
 	if got := drv.closed.Load(); got != 1 {
 		t.Fatalf("driver closed %d times after MCP call completed, want 1", got)
+	}
+}
+
+type fakeDeadlineCtx struct {
+	context.Context
+	dl time.Time
+}
+
+func (c fakeDeadlineCtx) Deadline() (time.Time, bool) {
+	return c.dl, !c.dl.IsZero()
+}
+
+func TestEffectiveActivityTimeoutClamping(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+
+	if got := effectiveActivityTimeout(0, context.Background(), fc); got != DefaultActivityTimeout {
+		t.Fatalf("base=0 no deadline = %s, want %s", got, DefaultActivityTimeout)
+	}
+	if got := effectiveActivityTimeout(-5*time.Second, context.Background(), fc); got != DefaultActivityTimeout {
+		t.Fatalf("base=-5s no deadline = %s, want %s", got, DefaultActivityTimeout)
+	}
+
+	cases := []struct {
+		name string
+		base time.Duration
+		rem  time.Duration
+		want time.Duration
+	}{
+		{name: "base_under_clamped_budget", base: 60 * time.Second, rem: 240 * time.Second, want: 60 * time.Second},
+		{name: "base_300s_rem_240s", base: 300 * time.Second, rem: 240 * time.Second, want: 180 * time.Second},
+		{name: "base_900s_rem_360s", base: 900 * time.Second, rem: 360 * time.Second, want: 270 * time.Second},
+		{name: "no_cliff_120s_120s", base: 120 * time.Second, rem: 120 * time.Second, want: 90 * time.Second},
+		{name: "no_cliff_120s_121s", base: 120 * time.Second, rem: 121 * time.Second, want: 90750 * time.Millisecond},
+		{name: "no_cliff_120s_160s", base: 120 * time.Second, rem: 160 * time.Second, want: 120 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dctx := fakeDeadlineCtx{Context: context.Background(), dl: t0.Add(tc.rem)}
+			if got := effectiveActivityTimeout(tc.base, dctx, fc); got != tc.want {
+				t.Fatalf("effectiveActivityTimeout(%s, rem=%s) = %s, want %s", tc.base, tc.rem, got, tc.want)
+			}
+		})
+	}
+}
+
+type stubTTLRatelimitGuard struct {
+	mu         sync.Mutex
+	ttlCalls   int
+	lastBucket string
+	lastTTL    time.Duration
+	plainCalls int
+}
+
+var (
+	_ quota.Guard                = (*stubTTLRatelimitGuard)(nil)
+	_ quota.TTLRatelimitRecorder = (*stubTTLRatelimitGuard)(nil)
+)
+
+func (g *stubTTLRatelimitGuard) CheckBeforeTurn(_ context.Context, engineID, _ string) (quota.Status, error) {
+	return quota.Status{Allowed: true, Bucket: engineID, RemainingRatio: 1.0}, nil
+}
+
+func (g *stubTTLRatelimitGuard) RecordUsage(_ string, _ int64, _ float64) {}
+
+func (g *stubTTLRatelimitGuard) Record429(_ string) {
+	g.mu.Lock()
+	g.plainCalls++
+	g.mu.Unlock()
+}
+
+func (g *stubTTLRatelimitGuard) Record429WithTTL(bucket string, ttl time.Duration) {
+	g.mu.Lock()
+	g.ttlCalls++
+	g.lastBucket = bucket
+	g.lastTTL = ttl
+	g.mu.Unlock()
+}
+
+func (g *stubTTLRatelimitGuard) Snapshot() []quota.Status { return nil }
+
+func (g *stubTTLRatelimitGuard) snapshot429() (ttlCalls int, lastBucket string, lastTTL time.Duration, plainCalls int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.ttlCalls, g.lastBucket, g.lastTTL, g.plainCalls
+}
+
+func TestOpenAIHTTPStreamStallAndReviewRegressions(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+
+	t.Run("pre_output_stall_retries_without_double_charging", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 10, 0, 0, time.UTC))
+		var attempts atomic.Int32
+		attempt1Stalled := make(chan struct{})
+		attempt2Entered := make(chan struct{})
+		var a1Once, a2Once sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if n == 1 {
+				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+					t.Errorf("write SSE keepalive comment: %v", err)
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+				a1Once.Do(func() { close(attempt1Stalled) })
+				<-r.Context().Done()
+				return
+			}
+			a2Once.Do(func() { close(attempt2Entered) })
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "recovered"}, "finish_reason": "stop"}},
+				"usage": map[string]any{
+					"prompt_tokens":     50,
+					"completion_tokens": 10,
+					"total_tokens":      60,
+				},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(3, 600*time.Second, 5*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+		)
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-pre-output-stall-retry"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-stall-retry",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-stall",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello"})
+			doneCh <- turnOut{res: res, err: err}
+		}()
+
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case <-attempt1Stalled:
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for attempt 1 pre-output stall")
+		}
+
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		tickCh := ticker.C
+		a2Ch := attempt2Entered
+		var out turnOut
+	waitPreOutput:
+		for {
+			select {
+			case out = <-doneCh:
+				break waitPreOutput
+			case <-a2Ch:
+				a2Ch = nil
+				tickCh = nil
+			case <-tickCh:
+				fc.Advance(500 * time.Millisecond)
+			case <-waitTimer.C:
+				t.Fatal("timed out waiting for pre_output_stall_retries_without_double_charging")
+			}
+		}
+
+		if out.err != nil {
+			t.Fatalf("RunTurn failed: %v", out.err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if out.res.AssistantText != "recovered" {
+			t.Fatalf("AssistantText = %q, want %q", out.res.AssistantText, "recovered")
+		}
+		if out.res.Trace == nil || out.res.Trace.Usage == nil {
+			t.Fatalf("res.Trace.Usage = nil, want exact usage from attempt 2 (trace=%+v)", out.res.Trace)
+		}
+		u := out.res.Trace.Usage
+		if u.InputTokens != 50 || u.OutputTokens != 10 || u.TotalTokens != 60 {
+			t.Fatalf("res.Trace.Usage = (in=%d out=%d total=%d), want (50, 10, 60)", u.InputTokens, u.OutputTokens, u.TotalTokens)
+		}
+	})
+
+	t.Run("mid_stream_tool_call_stall_does_not_retry", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 20, 0, 0, time.UTC))
+		var attempts atomic.Int32
+		stalled := make(chan struct{})
+		var stallOnce sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{
+							map[string]any{
+								"index": 0,
+								"id":    "call_1",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "ace_read",
+									"arguments": "{\"path\":",
+								},
+							},
+						},
+					},
+				}},
+			})
+			stallOnce.Do(func() { close(stalled) })
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(3, 600*time.Second, 10*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+		)
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-mid-tool-stall"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-tool-stall",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-stall",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "read file"})
+			doneCh <- turnOut{res: res, err: err}
+		}()
+
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case <-stalled:
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for tool_calls stall")
+		}
+
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		var out turnOut
+	waitToolStall:
+		for {
+			select {
+			case out = <-doneCh:
+				break waitToolStall
+			case <-ticker.C:
+				fc.Advance(500 * time.Millisecond)
+			case <-waitTimer.C:
+				t.Fatal("timed out waiting for mid_stream_tool_call_stall_does_not_retry")
+			}
+		}
+
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
+		}
+		if !errors.Is(out.err, ErrActivityTimeout) {
+			t.Fatalf("RunTurn err = %v, want ErrActivityTimeout", out.err)
+		}
+	})
+
+	t.Run("pre_output_clean_eof_before_done_retries_without_double_charging", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 30, 0, 0, time.UTC))
+		retryDelayCh := make(chan time.Duration, 4)
+		hookClock := &testOpenAIHookClock{
+			FakeClock: fc,
+			onAfter: func(d time.Duration) {
+				if d == 2*time.Second {
+					select {
+					case retryDelayCh <- d:
+					default:
+					}
+				}
+			},
+		}
+		var attempts atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			if n == 1 {
+				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+					t.Errorf("write SSE keepalive comment: %v", err)
+					return
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "recovered-after-clean-eof"}, "finish_reason": "stop"}},
+				"usage": map[string]any{
+					"prompt_tokens":     40,
+					"completion_tokens": 8,
+					"total_tokens":      48,
+				},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(hookClock),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(3, 600*time.Second, 30*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+		)
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-pre-output-clean-eof"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-clean-eof",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-eof",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "stream clean eof"})
+			doneCh <- turnOut{res: res, err: err}
+		}()
+
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case d := <-retryDelayCh:
+			if d != 2*time.Second {
+				t.Fatalf("retry backoff delay = %s, want 2s", d)
+			}
+			fc.Advance(d)
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for pre-output clean EOF retry backoff")
+		}
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for pre_output_clean_eof_before_done_retries_without_double_charging")
+		}
+
+		if out.err != nil {
+			t.Fatalf("RunTurn failed: %v", out.err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if out.res.AssistantText != "recovered-after-clean-eof" {
+			t.Fatalf("AssistantText = %q, want %q", out.res.AssistantText, "recovered-after-clean-eof")
+		}
+		if out.res.Trace == nil || out.res.Trace.Usage == nil {
+			t.Fatalf("res.Trace.Usage = nil, want exact usage from attempt 2 (trace=%+v)", out.res.Trace)
+		}
+		u := out.res.Trace.Usage
+		if u.InputTokens != 40 || u.OutputTokens != 8 || u.TotalTokens != 48 {
+			t.Fatalf("res.Trace.Usage = (in=%d out=%d total=%d), want (40, 8, 48)", u.InputTokens, u.OutputTokens, u.TotalTokens)
+		}
+	})
+
+	t.Run("ctx_canceled_during_429_backoff_still_records_cooldown", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 40, 0, 0, time.UTC))
+		backoffEntered := make(chan time.Duration, 1)
+		hookClock := &testOpenAIHookClock{
+			FakeClock: fc,
+			onAfter: func(d time.Duration) {
+				if d == 30*time.Second {
+					select {
+					case backoffEntered <- d:
+					default:
+					}
+				}
+			},
+		}
+
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			attempts.Add(1)
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			if _, werr := w.Write([]byte(`{"error":"rate limited"}`)); werr != nil {
+				t.Errorf("write 429 body: %v", werr)
+			}
+		}))
+		defer srv.Close()
+
+		stubGuard := &stubTTLRatelimitGuard{}
+		mgr := NewWorkerManager(
+			WithClock(hookClock),
+			WithQuotaGuard(stubGuard),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(3, 600*time.Second, 60*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+		)
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-429-cancel-cooldown"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-429-cancel",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL, QuotaBucket: "openai-429-cancel"},
+			ModelID:      "m-429",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		turnCtx, cancelTurn := context.WithCancel(ctx)
+		defer cancelTurn()
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			res, err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "rate limited"})
+			doneCh <- turnOut{res: res, err: err}
+		}()
+
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case gotDelay := <-backoffEntered:
+			if gotDelay != 30*time.Second {
+				t.Fatalf("backoff delay = %s, want 30s", gotDelay)
+			}
+			cancelTurn()
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for 429 backoff sleep")
+		}
+
+		var out turnOut
+		select {
+		case out = <-doneCh:
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for canceled RunTurn result")
+		}
+
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
+		}
+		if !errors.Is(out.err, context.Canceled) {
+			t.Fatalf("RunTurn err = %v, want context.Canceled", out.err)
+		}
+		ttlCalls, lastBucket, lastTTL, plainCalls := stubGuard.snapshot429()
+		if ttlCalls != 1 || lastTTL != 30*time.Second || lastBucket != "openai-429-cancel" || plainCalls != 0 {
+			t.Fatalf("Record429WithTTL = (calls=%d bucket=%q ttl=%s plainCalls=%d), want (1, %q, 30s, 0)",
+				ttlCalls, lastBucket, lastTTL, plainCalls, "openai-429-cancel")
+		}
+	})
+
+	t.Run("pre_header_activity_timeout_retries", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 15, 0, 0, time.UTC))
+		var attempts atomic.Int32
+		attempt1Entered := make(chan struct{})
+		attempt2Entered := make(chan struct{})
+		var a1Once, a2Once sync.Once
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decodeCapturedOpenAIReq(t, r)
+			n := attempts.Add(1)
+			if n == 1 {
+				a1Once.Do(func() { close(attempt1Entered) })
+				<-r.Context().Done()
+				return
+			}
+			a2Once.Do(func() { close(attempt2Entered) })
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "recovered-preheader"}, "finish_reason": "stop"}},
+				"usage": map[string]any{
+					"prompt_tokens":     30,
+					"completion_tokens": 5,
+					"total_tokens":      35,
+				},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithManagerLimits(3, 600*time.Second, 10*time.Second, DefaultCancelGrace, DefaultSIGTERMGrace),
+		)
+		defer mgr.Shutdown(ctx)
+
+		const sid = "s-pre-header-activity-timeout-retry"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "openai-preheader-retry",
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "m-preheader",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		doneCh := make(chan turnOut, 1)
+		go func() {
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello"})
+			doneCh <- turnOut{res: res, err: err}
+		}()
+
+		waitTimer := time.NewTimer(10 * time.Second)
+		defer waitTimer.Stop()
+		select {
+		case <-attempt1Entered:
+		case <-waitTimer.C:
+			t.Fatal("timed out waiting for attempt 1 pre-header hang")
+		}
+
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		tickCh := ticker.C
+		a2Ch := attempt2Entered
+		var out turnOut
+	waitPreHeader:
+		for {
+			select {
+			case out = <-doneCh:
+				break waitPreHeader
+			case <-a2Ch:
+				a2Ch = nil
+				tickCh = nil
+			case <-tickCh:
+				fc.Advance(500 * time.Millisecond)
+			case <-waitTimer.C:
+				t.Fatal("timed out waiting for pre_header_activity_timeout_retries")
+			}
+		}
+
+		if out.err != nil {
+			t.Fatalf("RunTurn failed: %v", out.err)
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if out.res.AssistantText != "recovered-preheader" {
+			t.Fatalf("AssistantText = %q, want %q", out.res.AssistantText, "recovered-preheader")
+		}
+		if out.res.Trace == nil || out.res.Trace.Usage == nil {
+			t.Fatalf("res.Trace.Usage = nil, want exact usage from attempt 2 (trace=%+v)", out.res.Trace)
+		}
+		u := out.res.Trace.Usage
+		if u.InputTokens != 30 || u.OutputTokens != 5 || u.TotalTokens != 35 {
+			t.Fatalf("res.Trace.Usage = (in=%d out=%d total=%d), want (30, 5, 35)", u.InputTokens, u.OutputTokens, u.TotalTokens)
+		}
+	})
+}
+
+func TestPopulatePersistedACPRefModelMismatchAndRegisterSessionLocked(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 50, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithClock(fc))
+	defer mgr.Shutdown(ctx)
+
+	// 1. populatePersistedACPRef refuses hydration on model_id mismatch and hydrates on match.
+	const sidDB = "s-populate-model-guard"
+	seedSessionRow(t, store, sidDB, worktree, fc.Now().Unix())
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET engine_id = 'eng-model-guard', model_id = 'model-a', acp_session_ref = 'persisted-acp-ref-1' WHERE id = ?;`,
+		sidDB,
+	); err != nil {
+		t.Fatalf("seed sessions row: %v", err)
+	}
+
+	cfgMismatch := SessionConfig{
+		SessionID:  sidDB,
+		EngineID:   "eng-model-guard",
+		EngineSpec: config.EngineSpec{Kind: DefaultDriverKind, SupportsSessionLoad: true},
+		ModelID:    "model-b",
+	}
+	mgr.populatePersistedACPRef(&cfgMismatch)
+	if cfgMismatch.ACPSessionRef != "" {
+		t.Fatalf("populatePersistedACPRef hydrated %q on model mismatch (db=model-a cfg=model-b), want empty", cfgMismatch.ACPSessionRef)
+	}
+
+	cfgMatch := SessionConfig{
+		SessionID:  sidDB,
+		EngineID:   "eng-model-guard",
+		EngineSpec: config.EngineSpec{Kind: DefaultDriverKind, SupportsSessionLoad: true},
+		ModelID:    "model-a",
+	}
+	mgr.populatePersistedACPRef(&cfgMatch)
+	if cfgMatch.ACPSessionRef != "persisted-acp-ref-1" {
+		t.Fatalf("populatePersistedACPRef = %q on matching engine+model, want %q", cfgMatch.ACPSessionRef, "persisted-acp-ref-1")
+	}
+
+	// 2. RegisterSession on a detached session (driver == nil) with a different ModelID
+	// clears prior acpSessionID and frozenPrefixSHA256.
+	const sidDetached = "s-detached-model-switch"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sidDetached,
+		EngineID:      "eng-model-guard",
+		EngineSpec:    config.EngineSpec{Kind: DefaultDriverKind, SupportsSessionLoad: true},
+		ModelID:       "model-a",
+		ACPSessionRef: "prior-acp-sid-99",
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("initial RegisterSession(%s): %v", sidDetached, err)
+	}
+	ms, err := mgr.getSession(sidDetached)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sidDetached, err)
+	}
+	ms.mu.Lock()
+	if ms.driver != nil || ms.acpSessionID != "prior-acp-sid-99" {
+		ms.mu.Unlock()
+		t.Fatalf("precondition failed: driver=%v acpSessionID=%q, want (nil, prior-acp-sid-99)", ms.driver, ms.acpSessionID)
+	}
+	ms.frozenPrefixSHA256 = "sha256-prior-frozen-prefix"
+	ms.mu.Unlock()
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sidDetached,
+		EngineID:      "eng-model-guard",
+		EngineSpec:    config.EngineSpec{Kind: DefaultDriverKind, SupportsSessionLoad: true},
+		ModelID:       "model-b",
+		ACPSessionRef: "prior-acp-sid-99",
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("re-RegisterSession(%s) with different model: %v", sidDetached, err)
+	}
+	ms.mu.Lock()
+	gotSID := ms.acpSessionID
+	gotFrozen := ms.frozenPrefixSHA256
+	gotModel := ms.cfg.ModelID
+	ms.mu.Unlock()
+	if gotSID != "" || gotFrozen != "" || gotModel != "model-b" {
+		t.Fatalf("after detached ModelID switch: acpSessionID=%q frozenPrefixSHA256=%q model=%q, want (\"\", \"\", \"model-b\")",
+			gotSID, gotFrozen, gotModel)
 	}
 }

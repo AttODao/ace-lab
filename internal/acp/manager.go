@@ -2261,16 +2261,20 @@ func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
 	if alreadyTracked {
 		return
 	}
-	var dbEngineID string
+	var dbEngineID, dbModelID string
 	var ref sql.NullString
 	if err := m.store.Reader().QueryRowContext(context.Background(),
-		`SELECT COALESCE(engine_id, ''), acp_session_ref FROM sessions WHERE id = ?;`, cfg.SessionID,
-	).Scan(&dbEngineID, &ref); err == nil && ref.Valid && strings.TrimSpace(ref.String) != "" {
+		`SELECT COALESCE(engine_id, ''), COALESCE(model_id, ''), acp_session_ref FROM sessions WHERE id = ?;`, cfg.SessionID,
+	).Scan(&dbEngineID, &dbModelID, &ref); err == nil && ref.Valid && strings.TrimSpace(ref.String) != "" {
 		// Only reuse the persisted provider session ref when the stored session
-		// belongs to the same engine; an engine switch/escalation (for example
-		// switching from an HTTP driver to an acp_stdio driver) must start from a
-		// fresh provider session.
-		if strings.TrimSpace(dbEngineID) != "" && strings.TrimSpace(dbEngineID) == strings.TrimSpace(cfg.EngineID) {
+		// belongs to the same engine and model; an engine or model switch/escalation
+		// (for example switching from an HTTP driver to an acp_stdio driver or
+		// changing models on the same engine) must start from a fresh provider session.
+		sameEngine := strings.TrimSpace(dbEngineID) != "" && strings.TrimSpace(dbEngineID) == strings.TrimSpace(cfg.EngineID)
+		dbModel := strings.TrimSpace(dbModelID)
+		cfgModel := strings.TrimSpace(cfg.ModelID)
+		modelMismatch := dbModel != "" && cfgModel != "" && dbModel != cfgModel
+		if sameEngine && !modelMismatch {
 			cfg.ACPSessionRef = strings.TrimSpace(ref.String)
 		}
 	}
@@ -2768,11 +2772,12 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		existing.regGen = m.nextRegGen
 		if existing.driver == nil {
 			engineChanged := existing.cfg.EngineID != "" && cfg.EngineID != "" && existing.cfg.EngineID != cfg.EngineID
-			if engineChanged {
+			modelChanged := existing.cfg.ModelID != "" && cfg.ModelID != "" && existing.cfg.ModelID != cfg.ModelID
+			if engineChanged || modelChanged {
 				existing.acpSessionID = ""
 				existing.frozenPrefixSHA256 = ""
 			}
-			if !engineChanged && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
+			if !engineChanged && !modelChanged && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
 				existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
 			}
 		}

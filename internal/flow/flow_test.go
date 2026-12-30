@@ -6876,3 +6876,414 @@ func TestFlowExecNodeNoDetachAndUnexpectedDetachInfraError(t *testing.T) {
 		})
 	}
 }
+
+func TestExecAutoRepairSkipsNonRepairableFailures(t *testing.T) {
+	ctx := context.Background()
+
+	newEnv := func(t *testing.T, onRepair func(req AgentNodeRequest) (AgentNodeResult, error)) (
+		string, *db.Store, *FlowEngine, *atomic.Int32, *barrierAgentRunner, string, string,
+	) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2027, 2, 2, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+		wt := filepath.Join(base, "wt")
+		if err := os.MkdirAll(wt, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", wt, err)
+		}
+		projID := "proj-autorepair"
+		sessID := "sess-autorepair"
+		seedProjectAndSession(t, store, projID, sessID, wt, clock.Now().Unix())
+
+		local := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		var repairCalls atomic.Int32
+		repAgent := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				repairCalls.Add(1)
+				if onRepair != nil {
+					return onRepair(req)
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "repaired"}, nil
+			},
+		}
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithBackend(local),
+			WithAgentRunner(repAgent),
+			WithAutoRepair(true),
+			WithEventBus(bus),
+			WithOutbox(ob),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		return wt, store, eng, &repairCalls, repAgent, projID, sessID
+	}
+
+	assertSkipFast := func(t *testing.T, store *db.Store, rv RunView, execErr error, runID, nodeID, sessID, wantErrSubstr string, wantExit int, repairCalls *atomic.Int32, repAgent *barrierAgentRunner) {
+		t.Helper()
+		if execErr == nil {
+			t.Fatalf("ExecuteRun(%s) err = nil, want failure containing %q", runID, wantErrSubstr)
+		}
+		if !strings.Contains(execErr.Error(), wantErrSubstr) {
+			t.Fatalf("ExecuteRun(%s) err = %q, want substring %q", runID, execErr.Error(), wantErrSubstr)
+		}
+		if rv.Status != "failed" {
+			t.Fatalf("run %s status = %q, want failed", runID, rv.Status)
+		}
+		nv := assertNodeStatus(t, rv, nodeID, "failed")
+		if nv.ConsecutiveGateFailures != 1 {
+			t.Fatalf("node %s consecutive_gate_failures = %d, want 1", nodeID, nv.ConsecutiveGateFailures)
+		}
+		if nv.ExitCode == nil || *nv.ExitCode != wantExit {
+			t.Fatalf("node %s exit_code = %v, want %d", nodeID, nv.ExitCode, wantExit)
+		}
+		if got := repairCalls.Load(); got != 0 {
+			t.Fatalf("repairCalls = %d, want 0", got)
+		}
+		if got := repAgent.calls.Load(); got != 0 {
+			t.Fatalf("agent runner calls = %d, want 0", got)
+		}
+		var dbStatus string
+		var dbStrikes int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT status, consecutive_gate_failures FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+		).Scan(&dbStatus, &dbStrikes); err != nil {
+			t.Fatalf("query flow_nodes(%s, %s): %v", runID, nodeID, err)
+		}
+		if dbStatus != "failed" || dbStrikes != 1 {
+			t.Fatalf("flow_nodes(%s, %s) = (status=%q strikes=%d), want (failed, 1)", runID, nodeID, dbStatus, dbStrikes)
+		}
+		var repairEvents int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'flow_repair';`, sessID,
+		).Scan(&repairEvents); err != nil {
+			t.Fatalf("count flow_repair events: %v", err)
+		}
+		if repairEvents != 0 {
+			t.Fatalf("flow_repair event count = %d, want 0", repairEvents)
+		}
+	}
+
+	t.Run("device_lock_class", func(t *testing.T) {
+		wt, store, eng, repairCalls, repAgent, projID, sessID := newEnv(t, nil)
+		const runID = "run-skip-device"
+		const nodeID = "ex-device"
+		const cmd = "echo 'adb deploy failed' >&2; exit 1"
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:              runID,
+			OriginSessionID: &sessID,
+			Title:           "device lock fail-fast",
+			Nodes: []NodeSpec{{
+				ID:         nodeID,
+				Kind:       NodeKindExec,
+				ProjectID:  projID,
+				RepoPath:   wt,
+				LockClass:  "device:phone",
+				PromptSpec: cmd,
+				Argv:       []string{"sh", "-c", cmd},
+			}},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		rv, execErr := eng.ExecuteRun(ctx, runID)
+		assertSkipFast(t, store, rv, execErr, runID, nodeID, sessID, "device-locked remote exec failure is not auto-repairable", 1, repairCalls, repAgent)
+	})
+
+	t.Run("exit_127_not_found", func(t *testing.T) {
+		wt, store, eng, repairCalls, repAgent, projID, sessID := newEnv(t, nil)
+		const runID = "run-skip-127"
+		const nodeID = "ex-127"
+		const cmd = "exit 127"
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:              runID,
+			OriginSessionID: &sessID,
+			Title:           "exit 127 fail-fast",
+			Nodes: []NodeSpec{{
+				ID:         nodeID,
+				Kind:       NodeKindExec,
+				ProjectID:  projID,
+				RepoPath:   wt,
+				PromptSpec: cmd,
+				Argv:       []string{"sh", "-c", cmd},
+			}},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		rv, execErr := eng.ExecuteRun(ctx, runID)
+		assertSkipFast(t, store, rv, execErr, runID, nodeID, sessID, "exit 127", 127, repairCalls, repAgent)
+	})
+
+	t.Run("operational_git_remote_errors", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  string
+		}{
+			{name: "nothing_to_commit", msg: "nothing to commit, working tree clean"},
+			{name: "rebase_merge", msg: "fatal: rebase-merge: cannot read rebase state"},
+			{name: "not_found_remote", msg: "NOT_FOUND: branch not found on remote"},
+			{name: "permission_denied_publickey", msg: "Permission denied (publickey)"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				wt, store, eng, repairCalls, repAgent, projID, sessID := newEnv(t, nil)
+				runID := "run-skip-" + tc.name
+				nodeID := "ex-" + tc.name
+				const cmd = `printf '%s\n' "$ACE_TEST_ERR" >&2; exit 1`
+				if _, err := eng.CreateRun(ctx, RunSpec{
+					ID:              runID,
+					OriginSessionID: &sessID,
+					Title:           "operational git error fail-fast",
+					Nodes: []NodeSpec{{
+						ID:         nodeID,
+						Kind:       NodeKindExec,
+						ProjectID:  projID,
+						RepoPath:   wt,
+						Env:        map[string]string{"ACE_TEST_ERR": tc.msg},
+						PromptSpec: cmd,
+						Argv:       []string{"sh", "-c", cmd},
+					}},
+				}); err != nil {
+					t.Fatalf("CreateRun: %v", err)
+				}
+				rv, execErr := eng.ExecuteRun(ctx, runID)
+				assertSkipFast(t, store, rv, execErr, runID, nodeID, sessID, "operational/remote git failure is not auto-repairable", 1, repairCalls, repAgent)
+				nv := assertNodeStatus(t, rv, nodeID, "failed")
+				if nv.ErrorSummary != tc.msg {
+					t.Fatalf("node %s error_summary = %q, want %q", nodeID, nv.ErrorSummary, tc.msg)
+				}
+			})
+		}
+	})
+
+	t.Run("test_failures_mentioning_auth_or_git_still_repair", func(t *testing.T) {
+		cases := []struct {
+			name string
+			msg  string
+		}{
+			{name: "dash_fail_auth", msg: "--- FAIL: TestAuth (0.01s): authentication failed"},
+			{name: "line1_tab_fail_git", msg: "FAIL\tmy/mod/auth\tnothing to commit, working tree clean"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var fixFlag string
+				var seenExcerpt string
+				var seenStrikes int
+				wt, store, eng, repairCalls, repAgent, projID, sessID := newEnv(t, func(req AgentNodeRequest) (AgentNodeResult, error) {
+					seenExcerpt = req.ErrorExcerpt
+					seenStrikes = req.Strikes
+					if err := os.WriteFile(fixFlag, []byte("fixed"), 0o644); err != nil {
+						return AgentNodeResult{}, err
+					}
+					return AgentNodeResult{SessionID: req.SessionID, Summary: "fixed"}, nil
+				})
+				fixFlag = filepath.Join(wt, "repaired-"+tc.name+".flag")
+				runID := "run-repair-" + tc.name
+				nodeID := "ex-" + tc.name
+				const cmd = `test -f "$ACE_FIX_FLAG" || { printf '%s\n' "$ACE_TEST_ERR" >&2; exit 1; }`
+				if _, err := eng.CreateRun(ctx, RunSpec{
+					ID:              runID,
+					OriginSessionID: &sessID,
+					Title:           "test failure still repairs",
+					Nodes: []NodeSpec{{
+						ID:        nodeID,
+						Kind:      NodeKindExec,
+						ProjectID: projID,
+						RepoPath:  wt,
+						Env: map[string]string{
+							"ACE_TEST_ERR": tc.msg,
+							"ACE_FIX_FLAG": fixFlag,
+						},
+						PromptSpec: cmd,
+						Argv:       []string{"sh", "-c", cmd},
+					}},
+				}); err != nil {
+					t.Fatalf("CreateRun: %v", err)
+				}
+				rv, execErr := eng.ExecuteRun(ctx, runID)
+				if execErr != nil {
+					t.Fatalf("ExecuteRun(%s) unexpected error: %v", runID, execErr)
+				}
+				if rv.Status != "completed" {
+					t.Fatalf("run %s status = %q, want completed", runID, rv.Status)
+				}
+				nv := assertNodeStatus(t, rv, nodeID, "done")
+				if nv.ResolutionState != ResolutionSuperseded {
+					t.Fatalf("node %s resolution_state = %q, want %q", nodeID, nv.ResolutionState, ResolutionSuperseded)
+				}
+				if nv.ConsecutiveGateFailures != 1 {
+					t.Fatalf("node %s consecutive_gate_failures = %d, want 1", nodeID, nv.ConsecutiveGateFailures)
+				}
+				if nv.ExitCode == nil || *nv.ExitCode != 0 {
+					t.Fatalf("node %s exit_code = %v, want 0", nodeID, nv.ExitCode)
+				}
+				if got := repairCalls.Load(); got != 1 {
+					t.Fatalf("repairCalls = %d, want 1", got)
+				}
+				if got := repAgent.calls.Load(); got != 1 {
+					t.Fatalf("agent runner calls = %d, want 1", got)
+				}
+				if seenStrikes != 1 || seenExcerpt != tc.msg {
+					t.Fatalf("repair request = (strikes=%d excerpt=%q), want (1, %q)", seenStrikes, seenExcerpt, tc.msg)
+				}
+				assertNodeResolutionDB(t, store, nodeID, ResolutionSuperseded)
+				var repairEvents int
+				if err := store.Reader().QueryRowContext(ctx,
+					`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'flow_repair';`, sessID,
+				).Scan(&repairEvents); err != nil {
+					t.Fatalf("count flow_repair events: %v", err)
+				}
+				if repairEvents != 1 {
+					t.Fatalf("flow_repair event count = %d, want 1", repairEvents)
+				}
+			})
+		}
+	})
+}
+
+type execDetachStopRecordingBackend struct {
+	status gate.ExecStatus
+
+	mu              sync.Mutex
+	requests        []gate.ExecRequest
+	stoppedSessions []string
+}
+
+func (b *execDetachStopRecordingBackend) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	b.mu.Lock()
+	b.requests = append(b.requests, req)
+	b.mu.Unlock()
+	return gate.ExecOutcome{JobID: req.JobID, Status: b.status, ExitCode: 0}, nil
+}
+
+func (b *execDetachStopRecordingBackend) StopSession(_ context.Context, sessionID string) error {
+	b.mu.Lock()
+	b.stoppedSessions = append(b.stoppedSessions, sessionID)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *execDetachStopRecordingBackend) snapshotRequests() []gate.ExecRequest {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]gate.ExecRequest, len(b.requests))
+	copy(out, b.requests)
+	return out
+}
+
+func (b *execDetachStopRecordingBackend) snapshotStopped() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]string, len(b.stoppedSessions))
+	copy(out, b.stoppedSessions)
+	return out
+}
+
+func TestFlowExecUnexpectedDetachCallsStopSession(t *testing.T) {
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name   string
+		status gate.ExecStatus
+	}{
+		{name: "detached_queued", status: gate.ExecStatusDetachedQueued},
+		{name: "detached_running", status: gate.ExecStatusDetachedRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := config.NewFakeClock(time.Date(2027, 2, 3, 12, 0, 0, 0, time.UTC))
+			base, store, bus, ob, _ := setupFlowEnv(t, clock)
+			wt := filepath.Join(base, "wt")
+			if err := os.MkdirAll(wt, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", wt, err)
+			}
+			const (
+				projID = "proj-detach-stop"
+				sessID = "sess-detach-stop"
+				runID  = "run-detach-stop"
+				nodeID = "ex-detach-stop"
+			)
+			seedProjectAndSession(t, store, projID, sessID, wt, clock.Now().Unix())
+
+			backend := &execDetachStopRecordingBackend{status: tc.status}
+			var repairCalls atomic.Int32
+			repAgent := &barrierAgentRunner{
+				fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+					repairCalls.Add(1)
+					return AgentNodeResult{SessionID: req.SessionID, Summary: "repaired"}, nil
+				},
+			}
+
+			eng, err := NewFlowEngine(store,
+				WithClock(clock),
+				WithBackend(backend),
+				WithAgentRunner(repAgent),
+				WithAutoRepair(true),
+				WithEventBus(bus),
+				WithOutbox(ob),
+			)
+			if err != nil {
+				t.Fatalf("NewFlowEngine: %v", err)
+			}
+
+			originSID := sessID
+			if _, err := eng.CreateRun(ctx, RunSpec{
+				ID:              runID,
+				OriginSessionID: &originSID,
+				Title:           "unexpected detach calls StopSession",
+				Nodes: []NodeSpec{{
+					ID:         nodeID,
+					Kind:       NodeKindExec,
+					ProjectID:  projID,
+					RepoPath:   wt,
+					PromptSpec: "echo hi",
+				}},
+			}); err != nil {
+				t.Fatalf("CreateRun: %v", err)
+			}
+
+			rv, execErr := eng.ExecuteRun(ctx, runID)
+			if execErr == nil {
+				t.Fatalf("ExecuteRun(%s) err = nil, want non-nil error for %s", runID, tc.status)
+			}
+			if !strings.Contains(execErr.Error(), string(tc.status)) {
+				t.Fatalf("ExecuteRun(%s) err = %q, want substring %q", runID, execErr.Error(), tc.status)
+			}
+			if rv.Status != "failed" {
+				t.Fatalf("run %s status = %q, want failed", runID, rv.Status)
+			}
+			nv := assertNodeStatus(t, rv, nodeID, "infra_error")
+			if nv.ConsecutiveGateFailures != 0 {
+				t.Fatalf("node %s consecutive_gate_failures = %d, want 0", nodeID, nv.ConsecutiveGateFailures)
+			}
+			if got := repairCalls.Load(); got != 0 {
+				t.Fatalf("repairCalls = %d, want 0", got)
+			}
+			if got := repAgent.calls.Load(); got != 0 {
+				t.Fatalf("agent runner calls = %d, want 0", got)
+			}
+
+			wantSID := flowExecSessionID(runID, nodeID)
+			reqs := backend.snapshotRequests()
+			if len(reqs) != 1 {
+				t.Fatalf("SubmitOrRun calls = %d, want 1", len(reqs))
+			}
+			if !reqs[0].NoDetach || reqs[0].SessionID != wantSID {
+				t.Fatalf("SubmitOrRun req = (NoDetach=%v SessionID=%q), want (true, %q)", reqs[0].NoDetach, reqs[0].SessionID, wantSID)
+			}
+			stopped := backend.snapshotStopped()
+			if !slices.Equal(stopped, []string{wantSID}) {
+				t.Fatalf("StopSession calls = %v, want [%s]", stopped, wantSID)
+			}
+
+			var dbStatus string
+			var dbStrikes int
+			if err := store.Reader().QueryRowContext(ctx,
+				`SELECT status, consecutive_gate_failures FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+			).Scan(&dbStatus, &dbStrikes); err != nil {
+				t.Fatalf("query flow_nodes(%s, %s): %v", runID, nodeID, err)
+			}
+			if dbStatus != "infra_error" || dbStrikes != 0 {
+				t.Fatalf("flow_nodes(%s, %s) = (status=%q strikes=%d), want (infra_error, 0)", runID, nodeID, dbStatus, dbStrikes)
+			}
+		})
+	}
+}

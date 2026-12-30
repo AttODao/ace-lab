@@ -9,6 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
 )
 
 func (w *Worker) handleIncoming(msg WireMessage) {
@@ -534,6 +537,44 @@ func (w *Worker) accumulateUpdate(ev UpdateEvent) {
 			}
 		}
 	}
+}
+
+func effectiveActivityTimeout(base time.Duration, ctx context.Context, clock config.Clock) time.Duration {
+	if base <= 0 {
+		base = DefaultActivityTimeout
+	}
+	if ctx == nil {
+		return base
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		return base
+	}
+	var rem time.Duration
+	if clock == nil {
+		rem = time.Until(dl)
+	} else if _, isReal := clock.(config.RealClock); isReal {
+		rem = time.Until(dl)
+	} else {
+		rem = dl.Sub(clock.Now())
+	}
+	if rem > 2*time.Second {
+		margin := rem / 4
+		if margin < 15*time.Second {
+			margin = 15 * time.Second
+		}
+		eff := rem - margin
+		if eff < rem/2 {
+			eff = rem / 2
+		}
+		if eff >= rem {
+			eff = rem - time.Second
+		}
+		if eff > 0 && base > eff {
+			return eff
+		}
+	}
+	return base
 }
 
 // SessionPrompt executes a single session/prompt turn guarded by a per-Worker turn semaphore

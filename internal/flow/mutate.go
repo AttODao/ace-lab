@@ -66,34 +66,30 @@ func (e *FlowEngine) markNodeSupersededDone(ctx context.Context, runID, nodeID s
 
 func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, status, errMsg string, addStrike bool) (int, error) {
 	nowUnix := e.clock.Now().Unix()
+	var strikes int
 	if addStrike {
-		if _, err := e.store.Writer().ExecContext(ctx, `
+		if err := e.store.Writer().QueryRowContext(ctx, `
 			UPDATE flow_nodes
 			SET status = ?, resolution_state = ?, completed_order = NULL,
 			    consecutive_gate_failures = consecutive_gate_failures + 1,
 			    error_summary = ?, updated_at = ?
-			WHERE id = ? AND run_id = ?;`,
+			WHERE id = ? AND run_id = ?
+			RETURNING consecutive_gate_failures;`,
 			status, ResolutionUnresolved, errMsg, nowUnix, nodeID, runID,
-		); err != nil {
+		).Scan(&strikes); err != nil {
 			return 0, fmt.Errorf("flow: record node %s failure: %w", nodeID, err)
 		}
 	} else {
-		if _, err := e.store.Writer().ExecContext(ctx, `
+		if err := e.store.Writer().QueryRowContext(ctx, `
 			UPDATE flow_nodes
 			SET status = ?, resolution_state = ?, completed_order = NULL,
 			    error_summary = ?, updated_at = ?
-			WHERE id = ? AND run_id = ?;`,
+			WHERE id = ? AND run_id = ?
+			RETURNING consecutive_gate_failures;`,
 			status, ResolutionUnresolved, errMsg, nowUnix, nodeID, runID,
-		); err != nil {
+		).Scan(&strikes); err != nil {
 			return 0, fmt.Errorf("flow: record node %s status %s: %w", nodeID, status, err)
 		}
-	}
-	var strikes int
-	if err := e.store.Reader().QueryRowContext(ctx,
-		`SELECT consecutive_gate_failures FROM flow_nodes WHERE id = ? AND run_id = ?;`,
-		nodeID, runID,
-	).Scan(&strikes); err != nil {
-		return 0, fmt.Errorf("flow: read strikes for node %s: %w", nodeID, err)
 	}
 	if e.outbox != nil && (status == "failed" || status == "infra_error") {
 		fc, ferr := e.loadFlowFailureContext(ctx, runID, nodeID)

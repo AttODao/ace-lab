@@ -3263,10 +3263,10 @@ func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
 	// Subtest 1: New WorkerManager (simulated daemon restart) restores persisted acp_session_ref and calls LoadSession.
 	sid1 := "s-restore-ok"
 	seedSessionRow(t, store, sid1, worktree, fc.Now().Unix())
-	// The persisted row must carry the same engine_id as the registering config:
-	// populatePersistedACPRef deliberately refuses to hydrate a provider session
-	// ref that belongs to a different engine.
-	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET engine_id = 'eng', acp_session_ref = 'persisted-acp-42' WHERE id = ?;`, sid1); err != nil {
+	// The persisted row must carry the same engine_id and model_id as the registering
+	// config: populatePersistedACPRef deliberately refuses to hydrate a provider session
+	// ref that belongs to a different engine or model.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET engine_id = 'eng', model_id = 'm1', acp_session_ref = 'persisted-acp-42' WHERE id = ?;`, sid1); err != nil {
 		t.Fatalf("seed acp_session_ref: %v", err)
 	}
 	drv1 := &loadFallbackDriver{}

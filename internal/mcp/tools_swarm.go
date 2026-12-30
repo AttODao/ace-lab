@@ -359,11 +359,11 @@ func swarmToolSpecs() []ToolSpec {
 			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
 				return ToolDefinition{
 					Name:        "ace_swarm_post",
-					Description: "Post a structured finding, note, question, answer, claim, or adjudication to the current swarm run board (swarm workers only).",
+					Description: "Post a structured finding, note, question, answer, claim, or adjudication to the current swarm run board (swarm workers only; entry_kind defaults to \"finding\" when omitted).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"entry_kind":          map[string]any{"type": "string", "enum": []string{"finding", "note", "question", "answer", "claim", "adjudication"}},
+							"entry_kind":          map[string]any{"type": "string", "enum": []string{"finding", "note", "question", "answer", "claim", "adjudication"}, "description": "Optional entry kind (defaults to \"finding\" when omitted)."},
 							"severity":            map[string]any{"type": "string", "enum": []string{"", "P0", "P1", "P2", "info"}},
 							"category":            map[string]any{"type": "string"},
 							"file_path":           map[string]any{"type": "string"},
@@ -377,7 +377,6 @@ func swarmToolSpecs() []ToolSpec {
 							"confidence":          map[string]any{"type": "string", "enum": []string{"", "high", "medium", "low"}},
 							"payload_blob_sha256": map[string]any{"type": "string"},
 						},
-						"required": []string{"entry_kind"},
 					},
 				}, true
 			},
@@ -997,25 +996,28 @@ func (s *Server) toolSwarmPost(ctx context.Context, state *SessionState, rawArgs
 	}
 
 	var args struct {
-		EntryKind         string `json:"entry_kind"`
-		Severity          string `json:"severity"`
-		Category          string `json:"category"`
-		FilePath          string `json:"file_path"`
-		LineStart         int    `json:"line_start"`
-		LineEnd           int    `json:"line_end"`
-		Symbol            string `json:"symbol"`
-		Title             string `json:"title"`
-		Detail            string `json:"detail"`
-		EvidenceSnippet   string `json:"evidence_snippet"`
-		SuggestedFix      string `json:"suggested_fix"`
-		Confidence        string `json:"confidence"`
-		PayloadBlobSHA256 string `json:"payload_blob_sha256"`
+		EntryKind         *string `json:"entry_kind"`
+		Severity          string  `json:"severity"`
+		Category          string  `json:"category"`
+		FilePath          string  `json:"file_path"`
+		LineStart         int     `json:"line_start"`
+		LineEnd           int     `json:"line_end"`
+		Symbol            string  `json:"symbol"`
+		Title             string  `json:"title"`
+		Detail            string  `json:"detail"`
+		EvidenceSnippet   string  `json:"evidence_snippet"`
+		SuggestedFix      string  `json:"suggested_fix"`
+		Confidence        string  `json:"confidence"`
+		PayloadBlobSHA256 string  `json:"payload_blob_sha256"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return "ace_swarm_post: " + err.Error(), true
 	}
 
-	entryKind := strings.TrimSpace(args.EntryKind)
+	entryKind := "finding"
+	if args.EntryKind != nil {
+		entryKind = strings.TrimSpace(*args.EntryKind)
+	}
 	switch entryKind {
 	case "finding", "note", "question", "answer", "claim", "adjudication":
 	default:
