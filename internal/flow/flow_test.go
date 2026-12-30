@@ -6535,3 +6535,220 @@ func TestCompositeFlowNodesPKCrossRunSameID(t *testing.T) {
 		t.Fatalf("PRAGMA foreign_key_check returned %d row(s), want 0", violations)
 	}
 }
+
+func TestFlowEngineAutoDismissSessionFailedNodes(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	base, store, bus, ob, sink := setupFlowEnv(t, clock)
+	ctx := context.Background()
+
+	niEntered := make(chan struct{})
+	niRelease := make(chan struct{})
+	var niEnterOnce sync.Once
+	runner := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			if req.NodeID == "ni-fail" {
+				niEnterOnce.Do(func() { close(niEntered) })
+				<-niRelease
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+	eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithAgentRunner(runner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	// 1. Empty/whitespace sessionID is a no-op with zero side effects.
+	for _, sid := range []string{"", "   ", "\t\n"} {
+		got, derr := eng.AutoDismissSessionFailedNodes(ctx, sid)
+		if derr != nil || len(got) != 0 {
+			t.Fatalf("AutoDismissSessionFailedNodes(%q) = (%v, %v), want (empty, nil)", sid, got, derr)
+		}
+	}
+	assertTableCount(t, store, "flow_runs", 0)
+	assertTableCount(t, store, "flow_nodes", 0)
+	assertTableCount(t, store, "outbox_notifications", 0)
+
+	// 2. Seed sessions and flow runs/nodes/outbox rows.
+	now := clock.Now().Unix()
+	projID := "proj-autodismiss"
+	seedProjectAndSession(t, store, projID, "s-target", filepath.Join(base, "wt-target"), now)
+	seedProjectAndSession(t, store, projID, "s-other", filepath.Join(base, "wt-other"), now)
+
+	insertRun := func(id string, originSessionID any, status string) {
+		t.Helper()
+		var finishedAt any
+		if status != "running" {
+			finishedAt = now
+		}
+		if _, ierr := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at)
+			VALUES (?, ?, ?, 1, 1, ?, ?, ?);`,
+			id, originSessionID, id, status, now, finishedAt,
+		); ierr != nil {
+			t.Fatalf("insert flow_run %s: %v", id, ierr)
+		}
+	}
+	insertNode := func(id, runID, status string, updatedAt int64) {
+		t.Helper()
+		if _, ierr := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, prompt_spec, status, resolution_state, consecutive_gate_failures, updated_at)
+			VALUES (?, ?, 1, 'exec', ?, 'echo ok', ?, ?, 0, ?);`,
+			id, runID, id, status, ResolutionUnresolved, updatedAt,
+		); ierr != nil {
+			t.Fatalf("insert flow_node %s: %v", id, ierr)
+		}
+	}
+	enqueueOutbox := func(nodeID string) {
+		t.Helper()
+		if _, _, eerr := ob.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey:     "evt:flow_node:" + nodeID,
+			ExternalUpsertKey: "flow_node:" + nodeID,
+			Tier:              1,
+			PayloadJSON:       fmt.Sprintf(`{"node_id":%q}`, nodeID),
+		}); eerr != nil {
+			t.Fatalf("enqueue outbox %s: %v", nodeID, eerr)
+		}
+	}
+
+	insertRun("r-target-fail", "s-target", "failed")
+	insertNode("nt-fail", "r-target-fail", "failed", 1000)
+	insertNode("nt-infra", "r-target-fail", "infra_error", 1001)
+	insertNode("nt-skip", "r-target-fail", "skipped", 1002)
+	insertNode("nt-done", "r-target-fail", "done", 1003)
+	enqueueOutbox("nt-fail")
+	enqueueOutbox("nt-infra")
+	enqueueOutbox("nt-skip")
+
+	insertRun("r-target-active", "s-target", "running")
+	insertNode("nt-run-fail", "r-target-active", "failed", 1004)
+	enqueueOutbox("nt-run-fail")
+
+	insertRun("r-other-fail", "s-other", "failed")
+	insertNode("no-fail", "r-other-fail", "failed", 1005)
+	enqueueOutbox("no-fail")
+
+	insertRun("r-standalone-fail", nil, "failed")
+	insertNode("ns-fail", "r-standalone-fail", "failed", 1006)
+	enqueueOutbox("ns-fail")
+
+	// 3. First call dismisses exactly the unresolved failed/infra_error/skipped nodes of
+	// the failed run originated by s-target, in lexicographical order.
+	dismissed, err := eng.AutoDismissSessionFailedNodes(ctx, "s-target")
+	if err != nil {
+		t.Fatalf("AutoDismissSessionFailedNodes(s-target): %v", err)
+	}
+	wantDismissed := []string{"nt-fail", "nt-infra", "nt-skip"}
+	if !slices.Equal(dismissed, wantDismissed) {
+		t.Fatalf("AutoDismissSessionFailedNodes(s-target) = %v, want %v", dismissed, wantDismissed)
+	}
+	for _, tc := range []struct {
+		id        string
+		updatedAt int64
+	}{
+		{"nt-fail", 1000},
+		{"nt-infra", 1001},
+		{"nt-skip", 1002},
+	} {
+		assertNodeResolutionDB(t, store, tc.id, ResolutionAutoDismissed)
+		var gotUpdated int64
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT updated_at FROM flow_nodes WHERE id = ?;`, tc.id,
+		).Scan(&gotUpdated); qerr != nil {
+			t.Fatalf("query updated_at for %s: %v", tc.id, qerr)
+		}
+		if gotUpdated != tc.updatedAt {
+			t.Fatalf("node %s updated_at = %d, want %d (must be preserved)", tc.id, gotUpdated, tc.updatedAt)
+		}
+		assertOutboxResolved(t, store, "flow_node:"+tc.id, true)
+		if n := sink.count("flow_node:" + tc.id); n != 1 {
+			t.Fatalf("sink.count(flow_node:%s) = %d, want 1", tc.id, n)
+		}
+	}
+	// nt-done must be left untouched.
+	var ntDoneStatus string
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT status FROM flow_nodes WHERE id = 'nt-done';`,
+	).Scan(&ntDoneStatus); qerr != nil {
+		t.Fatalf("query nt-done status: %v", qerr)
+	}
+	if ntDoneStatus != "done" {
+		t.Fatalf("nt-done status = %q, want done", ntDoneStatus)
+	}
+	assertNodeResolutionDB(t, store, "nt-done", ResolutionUnresolved)
+	// Nodes of the still-running run, another session's failed run, and the origin-less
+	// failed run must all stay unresolved with untouched outbox rows.
+	for _, id := range []string{"nt-run-fail", "no-fail", "ns-fail"} {
+		assertNodeResolutionDB(t, store, id, ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:"+id, false)
+		if n := sink.count("flow_node:" + id); n != 0 {
+			t.Fatalf("sink.count(flow_node:%s) = %d, want 0", id, n)
+		}
+	}
+
+	// 4. Second call is idempotent: nothing new is dismissed and sink counts stay at 1.
+	again, err := eng.AutoDismissSessionFailedNodes(ctx, "s-target")
+	if err != nil {
+		t.Fatalf("second AutoDismissSessionFailedNodes(s-target): %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second AutoDismissSessionFailedNodes(s-target) = %v, want empty", again)
+	}
+	for _, id := range wantDismissed {
+		assertNodeResolutionDB(t, store, id, ResolutionAutoDismissed)
+		if n := sink.count("flow_node:" + id); n != 1 {
+			t.Fatalf("sink.count(flow_node:%s) after second call = %d, want 1", id, n)
+		}
+	}
+
+	// 5. A run actively executing in this process is skipped even when its persisted rows
+	// look like a perfect candidate (status='failed', unresolved failed node).
+	sTarget := "s-target"
+	if _, cerr := eng.CreateRun(ctx, RunSpec{
+		ID:              "r-inmem-active",
+		OriginSessionID: &sTarget,
+		Title:           "in-memory active run",
+		Nodes:           []NodeSpec{{ID: "ni-fail", Kind: NodeKindAgent, Title: "active node", PromptSpec: "do work"}},
+	}); cerr != nil {
+		t.Fatalf("CreateRun r-inmem-active: %v", cerr)
+	}
+	runDone := make(chan error, 1)
+	go func() {
+		_, xerr := eng.ExecuteRun(ctx, "r-inmem-active")
+		runDone <- xerr
+	}()
+	select {
+	case <-niEntered:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for r-inmem-active agent node to start")
+	}
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'r-inmem-active';`, now,
+	); uerr != nil {
+		t.Fatalf("force r-inmem-active failed: %v", uerr)
+	}
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE flow_nodes SET status = 'failed', resolution_state = ? WHERE run_id = 'r-inmem-active' AND id = 'ni-fail';`,
+		ResolutionUnresolved,
+	); uerr != nil {
+		t.Fatalf("force ni-fail failed: %v", uerr)
+	}
+	activeDismissed, err := eng.AutoDismissSessionFailedNodes(ctx, "s-target")
+	if err != nil {
+		t.Fatalf("AutoDismissSessionFailedNodes during active run: %v", err)
+	}
+	if len(activeDismissed) != 0 {
+		t.Fatalf("AutoDismissSessionFailedNodes dismissed in-memory active run nodes %v, want none", activeDismissed)
+	}
+	assertNodeResolutionDB(t, store, "ni-fail", ResolutionUnresolved)
+	close(niRelease)
+	select {
+	case xerr := <-runDone:
+		if xerr != nil {
+			t.Fatalf("ExecuteRun r-inmem-active: %v", xerr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for r-inmem-active to finish")
+	}
+}

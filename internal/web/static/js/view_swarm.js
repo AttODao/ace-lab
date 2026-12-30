@@ -1102,10 +1102,23 @@
     const p1Count = findings.filter((f) => f && String(f.severity || '').toUpperCase() === 'P1').length;
 
     const status = String(run.status || 'queued');
-    const isFailed = status.toLowerCase() === 'failed';
+    const lowerStatus = status.toLowerCase();
+    const sess = typeof AceLab.activeSessionObj === 'function'
+      ? AceLab.activeSessionObj()
+      : (s.currentSession || null);
+    const sessionStuck = Boolean(sess && typeof AceLab.isSessionUnableToContinue === 'function'
+      ? AceLab.isSessionUnableToContinue(sess)
+      : (sess && (
+        String(sess.attention_state || '').toLowerCase() === 'blocked' ||
+        String(sess.attention_state || '').toLowerCase() === 'errored'
+      )));
+    const isBlockingFailed = lowerStatus === 'failed' && sessionStuck;
+    const isNonBlockingTerminal = !sessionStuck &&
+      (lowerStatus === 'failed' || lowerStatus === 'partial_done' || lowerStatus === 'timed_out');
+    const statusCls = isNonBlockingTerminal ? 'muted' : statusPillTone(status);
     card.hidden = false;
     if (card.classList && typeof card.classList.toggle === 'function') {
-      card.classList.toggle('has-fail', isFailed);
+      card.classList.toggle('has-fail', isBlockingFailed);
     }
 
     const metaParts = [`${doneMembers}/${totalMembers} members`];
@@ -1126,7 +1139,7 @@
       <span class="inline-flow-title">
         ${ico('grid', 14)}
         <span>${esc(run.title || run.id)}</span>
-        <span class="status-pill ${statusPillTone(status)}">${esc(status)}</span>
+        <span class="status-pill ${statusCls}">${esc(status)}</span>
       </span>
       <div class="btn-row">
         <span class="meta-mono tabular">${esc(metaParts.join(' · '))}</span>

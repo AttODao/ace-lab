@@ -1420,7 +1420,145 @@ async function flush(ticks = 12) {
   assert(dagHTML.includes('data-run-id="f-1"') && dagHTML.includes('data-run-id="f-2"') && dagHTML.includes('data-run-id="f-3"'), 'focusing f-2 keeps sibling flows f-1 and f-3 visible');
   assert(dagHTML.includes('dag-node failed') && dagHTML.includes('INFRA ERROR'), 'infra_error node styled as failed with INFRA ERROR label');
   assert(dagHTML.includes('dag-node resolved') && dagHTML.includes('CANCELED'), 'canceled node styled as resolved with CANCELED label');
-  assert(getEl('rail-flow-dot').className.includes('red') && !getEl('rail-flow-dot').hidden, 'unresolved infra_error highlights rail-flow-dot red');
+  // Blocking-only warning contract: a cancelled flow keeps its unresolved infra_error node in the graph,
+  // but a cancelled run must NEVER turn the rail dot red while other flows are still running.
+  assert.strictEqual(getEl('rail-flow-dot').hidden, false, 'rail-flow-dot stays visible while flows are running');
+  assert(getEl('rail-flow-dot').className.includes('purple') && !getEl('rail-flow-dot').className.includes('red'), 'cancelled flow with unresolved infra_error must NOT highlight rail-flow-dot red');
+
+  // Blocking-only regression matrix for #rail-flow-dot (standalone vs session-owned failed flows).
+  {
+    const A = ctx.window.AceLab;
+    const savedAllFlows = A.state.allFlows;
+    const savedActiveFlows = A.state.activeFlows;
+    const savedCurrentFlow = A.state.currentFlow;
+    const savedFlowsByID = A.state.flowsByID;
+    const savedRecent = A.state.sessionsBuckets.recent;
+    const savedCurrentSession = A.state.currentSession;
+    const railFailedNode = { id: 'rf-n1', kind: 'exec', project_id: 'proj-a', wave_index: 1, title: 'RailFail', status: 'infra_error', resolution_state: 'unresolved' };
+    const makeFailedFlow = (id, originSID) => ({
+      id, title: 'Rail ' + id, primary_project_id: 'proj-a', origin_session_id: originSID || null,
+      current_wave: 1, total_waves: 1, status: 'failed', created_at: 900, nodes: [railFailedNode], edges: []
+    });
+    const setFlows = (flows) => {
+      A.state.allFlows = flows;
+      A.state.activeFlows = [];
+      A.state.currentFlow = null;
+      A.state.flowsByID = {};
+      A.renderTopStatus();
+    };
+
+    // (a) Standalone failed flow with an unresolved infra_error node turns the dot red.
+    setFlows([makeFailedFlow('rf-standalone', null)]);
+    assert(getEl('rail-flow-dot').className.includes('red'), 'standalone failed flow with unresolved infra_error turns rail-flow-dot red');
+    assert.strictEqual(getEl('rail-flow-dot').hidden, false, 'standalone blocking failure keeps rail-flow-dot visible');
+
+    // (b) Session-owned failed flow stays non-red while the origin session can still continue.
+    for (const attn of ['idle', 'running']) {
+      A.state.sessionsBuckets.recent = [Object.assign({}, sessionOrigin, { id: 's-rail-' + attn, attention_state: attn })];
+      setFlows([makeFailedFlow('rf-owned-' + attn, 's-rail-' + attn)]);
+      assert(!getEl('rail-flow-dot').className.includes('red'), 'session-owned failed flow with origin attention_state=' + attn + ' must not turn rail-flow-dot red');
+    }
+
+    // (c) Session-owned failed flow turns the dot red once the origin session is blocked.
+    A.state.sessionsBuckets.recent = [Object.assign({}, sessionOrigin, { id: 's-rail-blocked', attention_state: 'blocked' })];
+    setFlows([makeFailedFlow('rf-owned-blocked', 's-rail-blocked')]);
+    assert(getEl('rail-flow-dot').className.includes('red'), 'session-owned failed flow with blocked origin session turns rail-flow-dot red');
+
+    // [P1-1] Live findSessionByID(originSID) attention_state always wins over a stale cached
+    // origin_session_attention_state snapshot carried on the failed flow.
+    A.state.sessionsBuckets.recent = [Object.assign({}, sessionOrigin, { id: 's-rail-live-blocked', attention_state: 'blocked' })];
+    setFlows([Object.assign(makeFailedFlow('rf-stale-running', 's-rail-live-blocked'), { origin_session_attention_state: 'running' })]);
+    assert(getEl('rail-flow-dot').className.includes('red'), 'P1-1: stale origin_session_attention_state=running must NOT hide a red rail-flow-dot when the live session is blocked');
+    assert.strictEqual(getEl('rail-flow-dot').hidden, false, 'P1-1: live blocked origin session keeps rail-flow-dot visible');
+
+    A.state.sessionsBuckets.recent = [Object.assign({}, sessionOrigin, { id: 's-rail-live-idle', attention_state: 'idle' })];
+    setFlows([Object.assign(makeFailedFlow('rf-stale-blocked', 's-rail-live-idle'), { origin_session_attention_state: 'blocked' })]);
+    assert(!getEl('rail-flow-dot').className.includes('red'), 'P1-1: stale origin_session_attention_state=blocked must NOT turn rail-flow-dot red when the live session is idle');
+    assert.strictEqual(getEl('rail-flow-dot').hidden, true, 'P1-1: live idle origin session hides rail-flow-dot');
+
+    // [P1-2] Fresh activeFlows summaries always win over a stale flowsByID graph cache.
+    A.state.sessionsBuckets.recent = [sessionOrigin];
+    A.state.allFlows = [];
+    A.state.currentFlow = null;
+    A.state.flowsByID = { 'f-stale': makeFailedFlow('f-stale', null) };
+    A.state.activeFlows = [{ id: 'f-stale', title: 'Rail f-stale', primary_project_id: 'proj-a', current_wave: 1, total_waves: 1, status: 'running', has_unresolved_failed: false, created_at: 900 }];
+    A.renderTopStatus();
+    assert(getEl('rail-flow-dot').className.includes('purple'), 'P1-2: fresh activeFlows running summary overrides stale failed flowsByID cache (purple)');
+    assert(!getEl('rail-flow-dot').className.includes('red'), 'P1-2: stale failed flowsByID cache must NOT turn rail-flow-dot red while the run is still running');
+    assert.strictEqual(getEl('rail-flow-dot').hidden, false, 'P1-2: running active flow keeps rail-flow-dot visible');
+
+    A.state.flowsByID = { 'f-stale-resolved': makeFailedFlow('f-stale-resolved', null) };
+    A.state.activeFlows = [{ id: 'f-stale-resolved', title: 'Rail f-stale-resolved', primary_project_id: 'proj-a', current_wave: 1, total_waves: 1, status: 'failed', has_unresolved_failed: false, created_at: 900 }];
+    A.renderTopStatus();
+    assert(!getEl('rail-flow-dot').className.includes('red'), 'P1-2: fresh activeFlows failed summary with has_unresolved_failed=false must NOT turn rail-flow-dot red');
+    assert.strictEqual(getEl('rail-flow-dot').hidden, true, 'P1-2: resolved failure hides rail-flow-dot despite a stale unresolved node in the flowsByID cache');
+
+    // [P1-4] AceLab.renderTimeline must re-render the flow_progress chip (clearing is-fail) when the
+    // session attention_state changes or when flowsByID[runID] hydrates asynchronously.
+    {
+      const savedEvents = A.state.events;
+      const savedDraft = A.state.draft;
+      const savedChipSession = A.state.currentSession;
+      const savedChipSessionID = A.state.currentSessionId;
+      const savedChipFlowsByID = A.state.flowsByID;
+      const savedChipActiveFlows = A.state.activeFlows;
+      const savedChipAllFlows = A.state.allFlows;
+      const savedChipCurrentFlow = A.state.currentFlow;
+      const savedOptimistic = A.state.optimisticMessages;
+      const timelineHost = getEl('timeline-host');
+
+      A.state.draft = null;
+      A.state.optimisticMessages = [];
+      A.state.eventsHasMore = false;
+      A.state.events = [{
+        seq: 31, kind: 'flow_progress', summary_text: 'Flow run failed on wave 1',
+        payload_json: JSON.stringify({ run_id: 'fp-run' })
+      }];
+      A.state.currentSessionId = 's-chip';
+      A.state.currentSession = Object.assign({}, sessionOrigin, { id: 's-chip', attention_state: 'blocked' });
+      A.state.allFlows = [];
+      A.state.activeFlows = [];
+      A.state.currentFlow = null;
+      A.state.flowsByID = { 'fp-run': makeFailedFlow('fp-run', 's-chip') };
+
+      A.renderTimeline();
+      assert(timelineHost.innerHTML.includes('event-flow-chip is-fail'), 'P1-4: blocked session with unresolved failed run renders flow_progress chip with is-fail');
+
+      // (a) blocked -> idle attention_state transition clears is-fail on re-render.
+      A.state.currentSession = Object.assign({}, A.state.currentSession, { attention_state: 'idle' });
+      A.renderTimeline();
+      assert(!timelineHost.innerHTML.includes('is-fail'), 'P1-4: blocked -> idle attention_state transition clears flow_progress chip is-fail');
+
+      // (b) async flowsByID hydration to status completed clears is-fail on re-render.
+      A.state.currentSession = Object.assign({}, A.state.currentSession, { attention_state: 'blocked' });
+      A.renderTimeline();
+      assert(timelineHost.innerHTML.includes('event-flow-chip is-fail'), 'P1-4: re-blocked session re-applies flow_progress chip is-fail');
+      A.state.flowsByID = { 'fp-run': Object.assign(makeFailedFlow('fp-run', 's-chip'), { status: 'completed', nodes: [] }) };
+      A.renderTimeline();
+      assert(!timelineHost.innerHTML.includes('is-fail'), 'P1-4: async flowsByID hydration to status=completed clears flow_progress chip is-fail');
+
+      A.state.events = savedEvents;
+      A.state.draft = savedDraft;
+      A.state.currentSession = savedChipSession;
+      A.state.currentSessionId = savedChipSessionID;
+      A.state.flowsByID = savedChipFlowsByID;
+      A.state.activeFlows = savedChipActiveFlows;
+      A.state.allFlows = savedChipAllFlows;
+      A.state.currentFlow = savedChipCurrentFlow;
+      A.state.optimisticMessages = savedOptimistic;
+      A.renderTimeline();
+    }
+
+    // Restore the original flow/session state so later assertions in this smoke test are unaffected.
+    A.state.allFlows = savedAllFlows;
+    A.state.activeFlows = savedActiveFlows;
+    A.state.currentFlow = savedCurrentFlow;
+    A.state.flowsByID = savedFlowsByID;
+    A.state.sessionsBuckets.recent = savedRecent;
+    A.state.currentSession = savedCurrentSession;
+    A.renderTopStatus();
+    assert(getEl('rail-flow-dot').className.includes('purple') && !getEl('rail-flow-dot').className.includes('red'), 'rail-flow-dot restored to purple after blocking-only matrix');
+  }
 
   // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Desktop (flat 2-zone tracks, strict L -> R)
   const geoLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: false, viewportWidth: 1280 });
@@ -2966,45 +3104,74 @@ async function flush(ticks = 12) {
   await flush(8);
   assert(getEl('timeline-host').innerHTML.includes('[Steer] Extra unembedded steer'), '1-for-1 budget preserves extra unmatched user_steer');
 
-  // 14. Wave 2b: #inline-flow-card auto-hides on completed/cancelled (even with earlier failed node) and shows on running/queued/unresolved-failed.
+  // 14. Wave 2b + blocking-only warning contract: #inline-flow-card for non-stuck (idle/running) and stuck (blocked/errored) sessions.
   AceLab.state.currentSession.active_flow_run_id = 'f-card';
   const cardEl = getEl('inline-flow-card');
   const failedUnresolvedNode = { id: 'fn1', title: 'StepFail', status: 'failed', resolution_state: 'unresolved' };
   const doneNode = { id: 'fn2', title: 'StepDone', status: 'done', resolution_state: 'unresolved' };
+  const savedCardAttn = AceLab.state.currentSession.attention_state;
+  const setCardRun = (run) => {
+    AceLab.state.flowsByID['f-card'] = Object.assign({ id: 'f-card', current_wave: 1, total_waves: 2 }, run);
+    AceLab.renderInlineFlowCard();
+  };
 
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'running', current_wave: 1, total_waves: 2, nodes: [doneNode] };
-  AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible when run.status=running');
+  // 14a. Non-stuck sessions (idle/running) never surface a flow failure on the inline card.
+  for (const attn of ['idle', 'running']) {
+    AceLab.state.currentSession.attention_state = attn;
 
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'queued', current_wave: 1, total_waves: 2, nodes: [doneNode] };
-  AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible when run.status=queued');
+    setCardRun({ status: 'running', nodes: [doneNode] });
+    assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible when run.status=running (session ' + attn + ')');
+    assert(!cardEl.classList.contains('has-fail'), '#inline-flow-card has no .has-fail for running run (session ' + attn + ')');
 
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'failed', current_wave: 1, total_waves: 2, nodes: [failedUnresolvedNode] };
-  AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible when run has unresolved failed node');
-  assert(cardEl.classList.contains('has-fail'), '#inline-flow-card marks has-fail on unresolved failed node');
+    setCardRun({ status: 'queued', nodes: [doneNode] });
+    assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible when run.status=queued (session ' + attn + ')');
+    assert(!cardEl.classList.contains('has-fail'), '#inline-flow-card has no .has-fail for queued run (session ' + attn + ')');
 
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'completed', current_wave: 2, total_waves: 2, nodes: [failedUnresolvedNode, doneNode] };
-  AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=completed even with earlier failed node');
-  assert.strictEqual(cardEl.innerHTML, '', '#inline-flow-card clears innerHTML on completed');
+    // Active runs stay calm even when an earlier node is failed + unresolved.
+    for (const activeStatus of ['running', 'queued']) {
+      setCardRun({ status: activeStatus, nodes: [failedUnresolvedNode, doneNode] });
+      assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible for ' + activeStatus + ' run with earlier failed node (session ' + attn + ')');
+      assert(!cardEl.classList.contains('has-fail'), '#inline-flow-card must not set .has-fail for ' + activeStatus + ' run with earlier failed node (session ' + attn + ')');
+      assert(!cardEl.innerHTML.includes('FAILED') && !cardEl.innerHTML.includes('INFRA ERROR'), '#inline-flow-card omits FAILED label for ' + activeStatus + ' run (session ' + attn + ')');
+      assert(!cardEl.innerHTML.includes('flow-inline-retry') && !cardEl.innerHTML.includes('flow-inline-ack'), '#inline-flow-card omits Retry/Ack buttons for ' + activeStatus + ' run (session ' + attn + ')');
+      assert(cardEl.innerHTML.includes('StepDone'), '#inline-flow-card still renders step list for ' + activeStatus + ' run (session ' + attn + ')');
+    }
 
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'cancelled', current_wave: 1, total_waves: 2, nodes: [failedUnresolvedNode] };
-  AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=cancelled even with earlier failed node');
-  assert.strictEqual(cardEl.innerHTML, '', '#inline-flow-card clears innerHTML on cancelled');
+    // Stopped failed run stays hidden while the session can still continue.
+    setCardRun({ status: 'failed', nodes: [failedUnresolvedNode] });
+    assert.strictEqual(cardEl.hidden, true, '#inline-flow-card hidden for failed run with unresolved failed node when session is ' + attn);
+    assert.strictEqual(cardEl.innerHTML, '', '#inline-flow-card clears innerHTML for failed run when session is ' + attn);
+  }
 
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'canceled', current_wave: 1, total_waves: 2, nodes: [failedUnresolvedNode] };
-  AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=canceled');
-  assert.strictEqual(cardEl._renderedHTML, '', '#inline-flow-card updates _renderedHTML via setHTMLIfChanged on hide');
+  // 14b. Stuck sessions (blocked/errored) surface blocking failures with .has-fail.
+  for (const attn of ['blocked', 'errored']) {
+    AceLab.state.currentSession.attention_state = attn;
 
-  // Re-rendering the exact same failed flow card after hide must restore innerHTML (no stale _renderedHTML skip).
-  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'failed', current_wave: 1, total_waves: 2, nodes: [failedUnresolvedNode] };
+    setCardRun({ status: 'failed', nodes: [failedUnresolvedNode] });
+    assert.strictEqual(cardEl.hidden, false, '#inline-flow-card visible when run has unresolved failed node (session ' + attn + ')');
+    assert(cardEl.classList.contains('has-fail'), '#inline-flow-card marks has-fail on unresolved failed node (session ' + attn + ')');
+    assert(cardEl.innerHTML.includes('FAILED') && cardEl.innerHTML.includes('flow-inline-retry') && cardEl.innerHTML.includes('flow-inline-ack'), '#inline-flow-card renders FAILED label + Retry/Ack for blocking failure (session ' + attn + ')');
+
+    setCardRun({ status: 'completed', current_wave: 2, nodes: [failedUnresolvedNode, doneNode] });
+    assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=completed even with earlier failed node (session ' + attn + ')');
+    assert.strictEqual(cardEl.innerHTML, '', '#inline-flow-card clears innerHTML on completed (session ' + attn + ')');
+
+    setCardRun({ status: 'cancelled', nodes: [failedUnresolvedNode] });
+    assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=cancelled even with earlier failed node (session ' + attn + ')');
+    assert.strictEqual(cardEl.innerHTML, '', '#inline-flow-card clears innerHTML on cancelled (session ' + attn + ')');
+
+    setCardRun({ status: 'canceled', nodes: [failedUnresolvedNode] });
+    assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=canceled (session ' + attn + ')');
+    assert.strictEqual(cardEl._renderedHTML, '', '#inline-flow-card updates _renderedHTML via setHTMLIfChanged on hide (session ' + attn + ')');
+
+    // Re-rendering the exact same failed flow card after hide must restore innerHTML (no stale _renderedHTML skip).
+    setCardRun({ status: 'failed', nodes: [failedUnresolvedNode] });
+    assert.strictEqual(cardEl.hidden, false, '#inline-flow-card re-shows after hide (session ' + attn + ')');
+    assert(cardEl.innerHTML.includes('StepFail'), '#inline-flow-card restores HTML when re-shown after hide (session ' + attn + ')');
+  }
+  AceLab.state.currentSession.attention_state = savedCardAttn;
   AceLab.renderInlineFlowCard();
-  assert.strictEqual(cardEl.hidden, false, '#inline-flow-card re-shows after hide');
-  assert(cardEl.innerHTML.includes('StepFail'), '#inline-flow-card restores HTML when re-shown after hide');
+  assert.strictEqual(cardEl.hidden, true, '#inline-flow-card restored to hidden for idle session after blocking-only matrix');
 
   // 15. Wave 2b: Ephemeral seq=0 flow_progress WS frame triggers live refresh without mutating seq state; persisted flow_progress renders .event-flow-chip.
   const flowsFetchBefore = calls.filter(c => c.url === '/api/v1/flows?include_graph=true').length;
@@ -3030,7 +3197,48 @@ async function flush(ticks = 12) {
   ws1.emit('message', { data: JSON.stringify({ type: 'event', seq: 41, session_id: 's-1', turn_seq: 9, layer: 1, kind: 'flow_progress', summary: 'Flow Wave 3 failed', payload: JSON.stringify({ run_id: 'f-json-3' }), created_at: 1401 }) });
   const tlWithFlowChips = getEl('timeline-host').innerHTML;
   assert(tlWithFlowChips.includes('class="event-flow-chip is-done"') && tlWithFlowChips.includes('Flow Wave 2 completed') && tlWithFlowChips.includes('data-action="open-flow" data-run-id="f-1"') && tlWithFlowChips.includes('<span>Canvas</span>'), 'persisted flow_progress renders .event-flow-chip with Canvas button');
-  assert(tlWithFlowChips.includes('class="event-flow-chip is-fail"') && tlWithFlowChips.includes('data-action="open-flow" data-run-id="f-json-3"'), 'JSON flow_progress payload extracts run_id for Canvas button');
+  // Blocking-only warning contract for persisted flow_progress chips.
+  const flowChipSlice = (needle) => {
+    const tl = getEl('timeline-host').innerHTML;
+    const idx = tl.indexOf(needle);
+    if (idx < 0) return '';
+    const start = tl.lastIndexOf('<div class="event-flow-chip', idx);
+    if (start < 0) return '';
+    const next = tl.indexOf('<div class="event-flow-chip', start + 10);
+    return tl.slice(start, next < 0 ? tl.length : next);
+  };
+  const savedChipAttn = AceLab.state.currentSession.attention_state;
+  for (const attn of ['idle', 'running']) {
+    AceLab.state.currentSession.attention_state = attn;
+    AceLab.renderTimeline();
+    const chip = flowChipSlice('Flow Wave 3 failed');
+    assert(chip.includes('class="event-flow-chip"') && !chip.includes('is-fail'), 'persisted failed flow_progress chip renders neutral class for ' + attn + ' session');
+    assert(!chip.includes(AceLab.ICON_PATHS['alert']), 'persisted failed flow_progress chip renders no alert icon for ' + attn + ' session');
+    assert(chip.includes('data-action="open-flow" data-run-id="f-json-3"') && chip.includes('<span>Canvas</span>'), 'persisted failed flow_progress chip keeps Canvas button for ' + attn + ' session');
+  }
+  for (const attn of ['blocked', 'errored']) {
+    AceLab.state.currentSession.attention_state = attn;
+    AceLab.state.flowsByID['f-json-3'] = {
+      id: 'f-json-3', status: 'failed', current_wave: 3, total_waves: 3,
+      nodes: [{ id: 'fj-1', title: 'JSONFail', status: 'failed', resolution_state: 'unresolved' }]
+    };
+    AceLab.renderTimeline();
+    const stuckChip = flowChipSlice('Flow Wave 3 failed');
+    assert(stuckChip.includes('class="event-flow-chip is-fail"'), 'persisted failed flow_progress chip sets is-fail for ' + attn + ' session while flow is blocking-failed');
+    assert(stuckChip.includes(AceLab.ICON_PATHS['alert']), 'persisted failed flow_progress chip renders alert icon for ' + attn + ' session');
+    assert(stuckChip.includes('data-action="open-flow" data-run-id="f-json-3"') && stuckChip.includes('<span>Canvas</span>'), 'persisted failed flow_progress chip keeps Canvas button for ' + attn + ' session');
+
+    AceLab.state.flowsByID['f-json-3'] = {
+      id: 'f-json-3', status: 'completed', current_wave: 3, total_waves: 3,
+      nodes: [{ id: 'fj-1', title: 'JSONFail', status: 'failed', resolution_state: 'unresolved' }]
+    };
+    AceLab.renderTimeline();
+    const doneChip = flowChipSlice('Flow Wave 3 failed');
+    assert(!doneChip.includes('is-fail'), 'persisted failed flow_progress chip drops is-fail once the flow is loaded as completed (' + attn + ' session)');
+  }
+  delete AceLab.state.flowsByID['f-json-3'];
+  AceLab.state.currentSession.attention_state = savedChipAttn;
+  AceLab.renderTimeline();
   await flush(8);
 
   // 16. Wave 2b / 3c: Knowledge facts sub-tab renders global:01MAS... cleanly with Global badge (never global:0) & 7-day undo window copy.
@@ -17014,6 +17222,81 @@ const drainTimers = async () => {
 
   AceLab.handleSwarmUpdated = origHandleSwarmUpdated;
   AceLab.handleSwarmEntry = origHandleSwarmEntry;
+  await drainTimers();
+
+  // 1c. Regression: #inline-swarm-card only applies blocking failure warning styling when the session is stuck.
+  const inlineCard = getEl('inline-swarm-card');
+  assert(AceLab.state.currentSession && AceLab.state.currentSession.id === 's1', 'currentSession is s1 before inline swarm card warning assertions');
+  const setRunR1Status = (st) => {
+    if (AceLab.state.swarmsByID['run-r1']) AceLab.state.swarmsByID['run-r1'].status = st;
+    const listRun = AceLab.state.swarms.find(r => r && r.id === 'run-r1');
+    if (listRun) listRun.status = st;
+  };
+  const setS1Attention = (st) => {
+    AceLab.state.currentSession.attention_state = st;
+    const found = typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID('s1') : null;
+    if (found && found !== AceLab.state.currentSession) found.attention_state = st;
+  };
+
+  for (const attn of ['idle', 'running']) {
+    setS1Attention(attn);
+    setRunR1Status('failed');
+    AceLab.renderInlineSwarmCard();
+    assert.strictEqual(inlineCard.hidden, false, '#inline-swarm-card stays visible for a failed run while session is ' + attn);
+    assert.strictEqual(inlineCard.classList.contains('has-fail'), false, '#inline-swarm-card omits has-fail for a non-blocking failed run while session is ' + attn);
+    assert(inlineCard.innerHTML.includes('status-pill muted'), '#inline-swarm-card renders a muted status pill for a non-blocking failed run while session is ' + attn + '; got: ' + inlineCard.innerHTML);
+    assert(!inlineCard.innerHTML.includes('status-pill err'), '#inline-swarm-card omits the err status pill for a non-blocking failed run while session is ' + attn + '; got: ' + inlineCard.innerHTML);
+
+    setRunR1Status('partial_done');
+    AceLab.renderInlineSwarmCard();
+    assert.strictEqual(inlineCard.classList.contains('has-fail'), false, '#inline-swarm-card omits has-fail for a partial_done run while session is ' + attn);
+    assert(inlineCard.innerHTML.includes('status-pill muted'), '#inline-swarm-card renders a muted status pill for a partial_done run while session is ' + attn + '; got: ' + inlineCard.innerHTML);
+    assert(!inlineCard.innerHTML.includes('status-pill warn'), '#inline-swarm-card omits the warn status pill for a partial_done run while session is ' + attn + '; got: ' + inlineCard.innerHTML);
+  }
+
+  for (const attn of ['blocked', 'errored']) {
+    setS1Attention(attn);
+    setRunR1Status('failed');
+    AceLab.renderInlineSwarmCard();
+    assert.strictEqual(inlineCard.classList.contains('has-fail'), true, '#inline-swarm-card flags has-fail for a failed run while session is ' + attn);
+    assert(inlineCard.innerHTML.includes('status-pill err'), '#inline-swarm-card renders the err status pill for a failed run while session is ' + attn + '; got: ' + inlineCard.innerHTML);
+  }
+
+  setRunR1Status('done');
+  setS1Attention('idle');
+  AceLab.renderInlineSwarmCard();
+  assert(inlineCard.innerHTML.includes('>done<'), '#inline-swarm-card restored to done after warning suppression assertions; got: ' + inlineCard.innerHTML);
+
+  // 1d. Regression: flow_node_done browser notifications are suppressed unless the origin session is blocked.
+  const origTriggerBrowserNotification = AceLab.triggerBrowserNotification;
+  let browserNotifCalls = 0;
+  AceLab.triggerBrowserNotification = function () { browserNotifCalls++; return true; };
+  try {
+    let notifSeq = AceLab.state.wsSnapshotFloorSeq + 1;
+    const sendFlowNodeDone = (sessionID) => {
+      const before = browserNotifCalls;
+      const ok = AceLab.ingestEvent({
+        type: 'event', seq: notifSeq++, session_id: sessionID,
+        kind: 'flow_node_done', summary: 'flow r1 node n1 failed', payload: 'n1'
+      }, true);
+      assert.strictEqual(ok, true, 'ingestEvent accepts flow_node_done with seq above wsSnapshotFloorSeq for session ' + JSON.stringify(sessionID));
+      return browserNotifCalls - before;
+    };
+
+    for (const attn of ['idle', 'running']) {
+      setS1Attention(attn);
+      assert.strictEqual(sendFlowNodeDone('s1'), 0, 'flow_node_done on a ' + attn + ' session s1 does not trigger a browser notification');
+    }
+    for (const attn of ['blocked', 'errored']) {
+      setS1Attention(attn);
+      assert.strictEqual(sendFlowNodeDone('s1'), 1, 'flow_node_done on a ' + attn + ' session s1 triggers exactly one browser notification');
+    }
+    assert.strictEqual(sendFlowNodeDone(''), 1, 'flow_node_done without a session_id (standalone flow) triggers exactly one browser notification');
+  } finally {
+    AceLab.triggerBrowserNotification = origTriggerBrowserNotification;
+    setS1Attention('idle');
+  }
+  await flush(32);
   await drainTimers();
 
   // 2. Swarm P1-12: #swarm/<id> hash routing syncs on swarm-select-run and active run deletion.

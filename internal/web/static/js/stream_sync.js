@@ -187,6 +187,31 @@
     return typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(sid) : null;
   }
 
+  function refreshCurrentSessionCardsAndStatus() {
+    if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+    if (typeof AceLab.renderInlineFlowCard === 'function') AceLab.renderInlineFlowCard();
+    if (typeof AceLab.renderInlineSwarmCard === 'function') AceLab.renderInlineSwarmCard();
+    if (typeof AceLab.renderTimeline === 'function' && Array.isArray(state.events) && state.events.some((e) => e && e.kind === 'flow_progress')) {
+      AceLab.renderTimeline();
+    }
+  }
+
+  function syncCurrentSessionStateAndRefresh(sid, kind) {
+    if (!sid) return Promise.resolve();
+    if (typeof AceLab.syncCurrentSessionState === 'function') {
+      return Promise.resolve(AceLab.syncCurrentSessionState(sid, kind))
+        .then(() => {
+          if (state.currentSessionId !== sid || state.draft) return;
+          refreshCurrentSessionCardsAndStatus();
+        })
+        .catch(() => {});
+    }
+    if (typeof AceLab.selectSession === 'function') {
+      return Promise.resolve(AceLab.selectSession(sid)).catch(() => {});
+    }
+    return Promise.resolve();
+  }
+
   function parseEventPayloadObj(payload) {
     if (!payload) return null;
     if (typeof payload === 'object') return payload;
@@ -727,8 +752,8 @@
       }
     }
     if (sameTurn && existing && existing.pendingDeltasOverflowed) {
-      if (sessionID === state.currentSessionId && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
-        AceLab.syncCurrentSessionState(sessionID, 'state_delta').catch(() => {});
+      if (sessionID === state.currentSessionId && !state.draft) {
+        syncCurrentSessionStateAndRefresh(sessionID, 'state_delta');
       }
     }
   }
@@ -830,11 +855,7 @@
       Promise.resolve(AceLab.hydrateSelectedFlowNode({ silent: true })).catch(() => {});
     }
     if (state.currentSessionId && sessionID === state.currentSessionId) {
-      if (typeof AceLab.syncCurrentSessionState === 'function') {
-        AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
-      } else {
-        AceLab.selectSession(state.currentSessionId).catch(() => {});
-      }
+      syncCurrentSessionStateAndRefresh(state.currentSessionId, kind);
     }
   }
 
@@ -890,6 +911,37 @@
       body = sumText || 'Editing is locked after consecutive gate failures.';
     } else if (kind === 'flow_node_done') {
       if (!isFlowFailureEvent(summary, payload)) return;
+      // Resolve the flow run and skip when the run is still continuing or already finished.
+      let runID = '';
+      const runMatch = /\bflow\s+(\S+)\s+node\b/i.exec(sumText);
+      if (runMatch) runID = String(runMatch[1] || '').trim();
+      if (!runID && payload && (typeof payload === 'object' || String(payload).trim().startsWith('{'))) {
+        runID = extractFlowRunID(payload);
+      }
+      const run = runID && state.flowsByID ? state.flowsByID[runID] : null;
+      if (run) {
+        const runStatus = String(run.status || '').trim().toLowerCase();
+        if (runStatus && runStatus !== 'failed') return;
+      }
+      const sid = String(
+        sessionID || (run && run.origin_session_id ? run.origin_session_id : '') || ''
+      ).trim();
+      if (sid) {
+        let attn = '';
+        const sess = typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(sid) : null;
+        if (sess && sess.attention_state) {
+          attn = String(sess.attention_state).trim().toLowerCase();
+        }
+        if (!attn && run && run.origin_session_attention_state) {
+          attn = String(run.origin_session_attention_state).trim().toLowerCase();
+        }
+        if (attn) {
+          const unable = typeof AceLab.isSessionUnableToContinue === 'function'
+            ? Boolean(AceLab.isSessionUnableToContinue(attn))
+            : (attn === 'blocked' || attn === 'errored');
+          if (!unable) return;
+        }
+      }
       severity = 'attention';
       title = 'Ace Lab · Flow node failed';
       body = sumText || 'A flow node failed.';
@@ -1081,11 +1133,7 @@
       loadBootstrap(true).catch(() => {});
     }
     if (state.currentSessionId && !state.draft && (!sessionID || sessionID === state.currentSessionId)) {
-      if (typeof AceLab.syncCurrentSessionState === 'function') {
-        AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
-      } else if (typeof AceLab.selectSession === 'function') {
-        AceLab.selectSession(state.currentSessionId).catch(() => {});
-      }
+      syncCurrentSessionStateAndRefresh(state.currentSessionId, kind);
     }
   }
 
@@ -1182,6 +1230,14 @@
           AceLab.renderComposerActions();
         }
       }
+      if (
+        kind === 'assistant_message' &&
+        sessionID === state.currentSessionId &&
+        !isStaleTurnEvent &&
+        !state.draft
+      ) {
+        refreshCurrentSessionCardsAndStatus();
+      }
     } else if (kind === 'state_delta' && isStopStateDelta(summary, payload)) {
       if (!isStaleTurnEvent) {
         if (live) {
@@ -1249,11 +1305,7 @@
         }
       }
       if (triggerSideEffects && (kind === 'handoff_card' || kind === 'visual_evidence' || kind === 'probe_result' || kind === 'state_delta' || kind === 'error' || kind === 'queue_updated' || kind === 'session_updated')) {
-        if (typeof AceLab.syncCurrentSessionState === 'function') {
-          AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
-        } else {
-          AceLab.selectSession(state.currentSessionId).catch(() => {});
-        }
+        syncCurrentSessionStateAndRefresh(state.currentSessionId, kind);
       }
     }
     if (triggerSideEffects && (kind === 'flow_progress' || kind === 'flow_node_done')) {
@@ -1472,8 +1524,9 @@
     } else if (existingSelected && !state.draft) {
       state.currentSession = existingSelected;
       AceLab.renderChatView();
-      if (needSessionSync && typeof AceLab.syncCurrentSessionState === 'function') {
-        AceLab.syncCurrentSessionState(state.currentSessionId, needSessionSyncKind).catch(() => {});
+      if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+      if (needSessionSync) {
+        syncCurrentSessionStateAndRefresh(state.currentSessionId, needSessionSyncKind);
       }
     }
 
@@ -1878,11 +1931,7 @@
         loadBootstrap(true).catch(() => {});
         const sid = state.currentSessionId;
         if (sid && !state.draft) {
-          if (typeof AceLab.syncCurrentSessionState === 'function') {
-            AceLab.syncCurrentSessionState(sid, 'state_delta').catch(() => {});
-          } else if (typeof AceLab.selectSession === 'function') {
-            AceLab.selectSession(sid).catch(() => {});
-          }
+          syncCurrentSessionStateAndRefresh(sid, 'state_delta');
         }
         if (
           (state.consolidationStatus && state.consolidationStatus.status === 'running') ||

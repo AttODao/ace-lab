@@ -30,17 +30,18 @@ func (s *Server) registerFlowRoutes() {
 }
 
 type flowSummaryView struct {
-	ID                  string  `json:"id"`
-	PrimaryProjectID    *string `json:"primary_project_id"`
-	OriginSessionID     *string `json:"origin_session_id,omitempty"`
-	OriginSessionTitle  string  `json:"origin_session_title,omitempty"`
-	Title               string  `json:"title"`
-	CurrentWave         int     `json:"current_wave"`
-	TotalWaves          int     `json:"total_waves"`
-	Status              string  `json:"status"`
-	HasUnresolvedFailed bool    `json:"has_unresolved_failed,omitempty"`
-	CreatedAt           int64   `json:"created_at"`
-	FinishedAt          *int64  `json:"finished_at,omitempty"`
+	ID                          string  `json:"id"`
+	PrimaryProjectID            *string `json:"primary_project_id"`
+	OriginSessionID             *string `json:"origin_session_id,omitempty"`
+	OriginSessionTitle          string  `json:"origin_session_title,omitempty"`
+	OriginSessionAttentionState string  `json:"origin_session_attention_state,omitempty"`
+	Title                       string  `json:"title"`
+	CurrentWave                 int     `json:"current_wave"`
+	TotalWaves                  int     `json:"total_waves"`
+	Status                      string  `json:"status"`
+	HasUnresolvedFailed         bool    `json:"has_unresolved_failed,omitempty"`
+	CreatedAt                   int64   `json:"created_at"`
+	FinishedAt                  *int64  `json:"finished_at,omitempty"`
 }
 
 // listFlowSummaries lists recent flow runs without an origin-session filter.
@@ -48,19 +49,30 @@ func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flow
 	return s.listFlowSummariesByOriginSession(ctx, activeOnly, "")
 }
 
-func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnly bool, originSessionID string) ([]flowSummaryView, error) {
-	originSessionID = strings.TrimSpace(originSessionID)
-	q := `SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
-		COALESCE(s.title, ''), flow_runs.title, flow_runs.current_wave, flow_runs.total_waves, flow_runs.status,
-		EXISTS (
+// flowRunBlockingUnresolvedFailedSQL is the single source of truth for "blocking-only"
+// flow failure semantics: a run is attention-worthy only when the run itself failed, its
+// origin session is absent or itself blocked/errored, and at least one failed/infra_error
+// node is still unresolved.
+const flowRunBlockingUnresolvedFailedSQL = `(flow_runs.status = 'failed'
+		AND (flow_runs.origin_session_id IS NULL
+		     OR TRIM(flow_runs.origin_session_id) = ''
+		     OR s.id IS NULL
+		     OR s.attention_state IN ('blocked', 'errored'))
+		AND EXISTS (
 			SELECT 1 FROM flow_nodes fn
 			WHERE fn.run_id = flow_runs.id
 			  AND fn.status IN ('failed', 'infra_error')
 			  AND fn.resolution_state = 'unresolved'
-		),
+		))`
+
+func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnly bool, originSessionID string) ([]flowSummaryView, error) {
+	originSessionID = strings.TrimSpace(originSessionID)
+	q := `SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
+		COALESCE(s.title, ''), COALESCE(s.attention_state, ''), flow_runs.title, flow_runs.current_wave, flow_runs.total_waves, flow_runs.status,
+		` + flowRunBlockingUnresolvedFailedSQL + `,
 		flow_runs.created_at, flow_runs.finished_at
 	FROM flow_runs
-	LEFT JOIN sessions s ON s.id = flow_runs.origin_session_id`
+	LEFT JOIN sessions s ON s.id = TRIM(flow_runs.origin_session_id)`
 	var conds []string
 	var args []any
 	if originSessionID != "" {
@@ -68,13 +80,7 @@ func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnl
 		args = append(args, originSessionID)
 	}
 	if activeOnly {
-		conds = append(conds, `(flow_runs.status IN ('queued', 'running')
-		   OR (flow_runs.status = 'failed' AND EXISTS (
-		       SELECT 1 FROM flow_nodes fn
-		       WHERE fn.run_id = flow_runs.id
-		         AND fn.status IN ('failed', 'infra_error')
-		         AND fn.resolution_state = 'unresolved'
-		   )))`)
+		conds = append(conds, `(flow_runs.status IN ('queued', 'running') OR `+flowRunBlockingUnresolvedFailedSQL+`)`)
 	}
 	if len(conds) > 0 {
 		q += ` WHERE ` + strings.Join(conds, ` AND `)
@@ -88,10 +94,10 @@ func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnl
 	for rows.Next() {
 		var fv flowSummaryView
 		var proj, originSID sql.NullString
-		var originSessionTitle string
+		var originSessionTitle, originAttentionState string
 		var hasUnresolved int
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fv.ID, &proj, &originSID, &originSessionTitle, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fv.ID, &proj, &originSID, &originSessionTitle, &originAttentionState, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
@@ -99,6 +105,7 @@ func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnl
 		fv.PrimaryProjectID = nullStrPtr(proj)
 		fv.OriginSessionID = nullStrPtr(originSID)
 		fv.OriginSessionTitle = originSessionTitle
+		fv.OriginSessionAttentionState = originAttentionState
 		if fin.Valid {
 			v := fin.Int64
 			fv.FinishedAt = &v
@@ -119,10 +126,12 @@ func (s *Server) listFlowsWithGraph(ctx context.Context, originSessionID string)
 	originSessionID = strings.TrimSpace(originSessionID)
 	q := `
 		SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
-		       COALESCE(s.title, ''), flow_runs.title, flow_runs.current_wave, flow_runs.total_waves,
+		       COALESCE(s.title, ''), COALESCE(s.attention_state, ''),
+		       CASE WHEN s.id IS NULL THEN 0 ELSE 1 END,
+		       flow_runs.title, flow_runs.current_wave, flow_runs.total_waves,
 		       flow_runs.status, flow_runs.created_at, flow_runs.finished_at
 		FROM flow_runs
-		LEFT JOIN sessions s ON s.id = flow_runs.origin_session_id`
+		LEFT JOIN sessions s ON s.id = TRIM(flow_runs.origin_session_id)`
 	var queryArgs []any
 	if originSessionID != "" {
 		q += ` WHERE flow_runs.origin_session_id = ?`
@@ -141,15 +150,18 @@ func (s *Server) listFlowsWithGraph(ctx context.Context, originSessionID string)
 	for rows.Next() {
 		var fr flowRunJSON
 		var proj, originSID sql.NullString
-		var originSessionTitle string
+		var originSessionTitle, originAttentionState string
+		var originSessionExists int
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fr.ID, &proj, &originSID, &originSessionTitle, &fr.Title, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fr.ID, &proj, &originSID, &originSessionTitle, &originAttentionState, &originSessionExists, &fr.Title, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
 		fr.PrimaryProjectID = nullStrPtr(proj)
 		fr.OriginSessionID = nullStrPtr(originSID)
 		fr.OriginSessionTitle = originSessionTitle
+		fr.OriginSessionAttentionState = originAttentionState
+		fr.originSessionExists = originSessionExists != 0
 		if fin.Valid {
 			v := fin.Int64
 			fr.FinishedAt = &v
@@ -267,6 +279,11 @@ func (s *Server) listFlowsWithGraph(ctx context.Context, originSessionID string)
 	if cerr := nrows.Close(); cerr != nil {
 		return nil, cerr
 	}
+	for i := range runs {
+		runs[i].HasUnresolvedFailed = flowRunHasBlockingUnresolvedFailure(
+			runs[i].Status, runs[i].OriginSessionID, runs[i].originSessionExists, runs[i].OriginSessionAttentionState, runs[i].Nodes,
+		)
+	}
 
 	edgeSQL := `
 		SELECT run_id, from_node_id, to_node_id
@@ -370,18 +387,48 @@ type flowNodeJSON struct {
 }
 
 type flowRunJSON struct {
-	ID                 string         `json:"id"`
-	PrimaryProjectID   *string        `json:"primary_project_id"`
-	OriginSessionID    *string        `json:"origin_session_id,omitempty"`
-	OriginSessionTitle string         `json:"origin_session_title,omitempty"`
-	Title              string         `json:"title"`
-	CurrentWave        int            `json:"current_wave"`
-	TotalWaves         int            `json:"total_waves"`
-	Status             string         `json:"status"`
-	CreatedAt          int64          `json:"created_at"`
-	FinishedAt         *int64         `json:"finished_at,omitempty"`
-	Nodes              []flowNodeJSON `json:"nodes"`
-	Edges              []flowEdgeJSON `json:"edges"`
+	ID                          string         `json:"id"`
+	PrimaryProjectID            *string        `json:"primary_project_id"`
+	OriginSessionID             *string        `json:"origin_session_id,omitempty"`
+	OriginSessionTitle          string         `json:"origin_session_title,omitempty"`
+	OriginSessionAttentionState string         `json:"origin_session_attention_state,omitempty"`
+	Title                       string         `json:"title"`
+	CurrentWave                 int            `json:"current_wave"`
+	TotalWaves                  int            `json:"total_waves"`
+	Status                      string         `json:"status"`
+	HasUnresolvedFailed         bool           `json:"has_unresolved_failed,omitempty"`
+	CreatedAt                   int64          `json:"created_at"`
+	FinishedAt                  *int64         `json:"finished_at,omitempty"`
+	Nodes                       []flowNodeJSON `json:"nodes"`
+	Edges                       []flowEdgeJSON `json:"edges"`
+
+	// originSessionExists records whether the JOINed origin session row actually exists.
+	// It is intentionally unexported so it never leaks into the JSON API while still
+	// letting flowRunHasBlockingUnresolvedFailure mirror the SQL predicate exactly.
+	originSessionExists bool
+}
+
+// flowRunHasBlockingUnresolvedFailure mirrors flowRunBlockingUnresolvedFailedSQL in pure Go:
+// a flow run blocks its origin session only when the run itself failed, the origin session row
+// is absent or itself blocked/errored, and at least one failed/infra_error node is unresolved.
+// originSessionExists must report whether the origin session row actually exists (SQL `s.id IS
+// NULL` is false), because a dangling origin_session_id counts as "absent" in SQL too.
+func flowRunHasBlockingUnresolvedFailure(status string, originSessionID *string, originSessionExists bool, originAttentionState string, nodes []flowNodeJSON) bool {
+	if strings.ToLower(strings.TrimSpace(status)) != "failed" {
+		return false
+	}
+	if originSessionID != nil && strings.TrimSpace(*originSessionID) != "" && originSessionExists {
+		att := strings.ToLower(strings.TrimSpace(originAttentionState))
+		if att != "blocked" && att != "errored" {
+			return false
+		}
+	}
+	for _, n := range nodes {
+		if (n.Status == "failed" || n.Status == "infra_error") && n.ResolutionState == flow.ResolutionUnresolved {
+			return true
+		}
+	}
+	return false
 }
 
 var flowNodeSafeEnvKeys = map[string]bool{
@@ -531,26 +578,35 @@ func toFlowRunJSON(rv flow.RunView) flowRunJSON {
 	}
 }
 
-// enrichFlowRunOriginTitle fills OriginSessionTitle from the origin session row when available.
+// enrichFlowRunOriginTitle fills OriginSessionTitle and OriginSessionAttentionState from the
+// origin session row when available, and always recomputes HasUnresolvedFailed so standalone
+// flows (no origin session) are reported correctly too.
 func (s *Server) enrichFlowRunOriginTitle(ctx context.Context, fr *flowRunJSON) {
-	if fr == nil || fr.OriginSessionID == nil || s.store == nil {
+	if fr == nil {
 		return
 	}
-	sid := strings.TrimSpace(*fr.OriginSessionID)
-	if sid == "" {
-		return
+	if fr.OriginSessionID != nil && s.store != nil {
+		sid := strings.TrimSpace(*fr.OriginSessionID)
+		if sid != "" {
+			var sessTitle, sessAttentionState string
+			qerr := s.store.Reader().QueryRowContext(ctx,
+				`SELECT COALESCE(title, ''), COALESCE(attention_state, '') FROM sessions WHERE id = ?`, sid).Scan(&sessTitle, &sessAttentionState)
+			switch {
+			case qerr == nil:
+				fr.OriginSessionTitle = sessTitle
+				fr.OriginSessionAttentionState = sessAttentionState
+				fr.originSessionExists = true
+			case errors.Is(qerr, sql.ErrNoRows):
+				// best effort: session row may have been pruned; treated as absent in SQL too
+				fr.originSessionExists = false
+			default:
+				s.reportErr(qerr)
+			}
+		}
 	}
-	var sessTitle string
-	qerr := s.store.Reader().QueryRowContext(ctx,
-		`SELECT COALESCE(title, '') FROM sessions WHERE id = ?`, sid).Scan(&sessTitle)
-	switch {
-	case qerr == nil:
-		fr.OriginSessionTitle = sessTitle
-	case errors.Is(qerr, sql.ErrNoRows):
-		// best effort: session row may have been pruned
-	default:
-		s.reportErr(qerr)
-	}
+	fr.HasUnresolvedFailed = flowRunHasBlockingUnresolvedFailure(
+		fr.Status, fr.OriginSessionID, fr.originSessionExists, fr.OriginSessionAttentionState, fr.Nodes,
+	)
 }
 
 func (s *Server) isAllowedRepoPath(repoPath string) bool {

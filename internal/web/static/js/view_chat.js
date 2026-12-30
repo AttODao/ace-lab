@@ -171,11 +171,19 @@
       return;
     }
     const nodes = Array.isArray(run.nodes) ? run.nodes : [];
-    const failedNode = nodes.find((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved');
     const status = String(run.status || '').toLowerCase();
     const isCanceled = status === 'cancelled' || status === 'canceled';
     const isCompleted = status === 'completed' || status === 'done';
     const isActive = status === 'running' || status === 'queued';
+    const flowCheck = Object.assign({}, run, sess && sess.attention_state
+      ? { origin_session_id: run.origin_session_id || sess.id || '', origin_session_attention_state: sess.attention_state }
+      : {});
+    const isBlockingFail = !isActive && typeof AceLab.isFlowBlockingFailure === 'function'
+      ? AceLab.isFlowBlockingFailure(flowCheck)
+      : false;
+    const failedNode = isBlockingFail
+      ? nodes.find((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
+      : null;
     if (isCanceled || isCompleted || (!isActive && !failedNode)) {
       card.hidden = true;
       setHTMLIfChanged(card, '');
@@ -1334,8 +1342,20 @@
         let chipMod = '';
         let chipIco = ico('flow', 13);
         if (lowerSum.includes('failed') || lowerSum.includes('error')) {
-          chipMod = ' is-fail';
-          chipIco = ico('alert', 13);
+          const sess = activeSessionObj();
+          const sessionStuck = !sess || (typeof AceLab.isSessionUnableToContinue === 'function' && AceLab.isSessionUnableToContinue(sess));
+          const run = runID
+            ? (state.flowsByID[runID] || (state.currentFlow && state.currentFlow.id === runID ? state.currentFlow : null))
+            : null;
+          const flowStillBlocking = !run || (typeof AceLab.isFlowBlockingFailure === 'function'
+            ? AceLab.isFlowBlockingFailure(Object.assign({}, run, sess && sess.attention_state
+              ? { origin_session_id: run.origin_session_id || sess.id || '', origin_session_attention_state: sess.attention_state }
+              : {}))
+            : false);
+          if (sessionStuck && flowStillBlocking) {
+            chipMod = ' is-fail';
+            chipIco = ico('alert', 13);
+          }
         } else if (lowerSum.includes('completed') || lowerSum.includes('done') || lowerSum.includes('passed')) {
           chipMod = ' is-done';
           chipIco = ico('check', 13);

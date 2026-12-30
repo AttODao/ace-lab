@@ -2080,6 +2080,11 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				if affected > 0 && !wasCanceledBeforeFinish && !s.fixtureMode && s.acp != nil && !s.IsDraining() {
 					s.tryDrainPromptQueue(s.bgCtx, row.ID, false)
 				}
+				if affected > 0 {
+					// Fallback running -> idle completion: the turn finished normally, so any
+					// flow failures it was responsible for are handled and must be dismissed.
+					s.autoDismissHandledSessionFlows(row.ID)
+				}
 				return
 			}
 			resetRunningCanceled(s.clock.Now().Unix())
@@ -2280,11 +2285,18 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			turnCompletedNormally = true
 			if s.IsDraining() || turnCtx.Err() != nil {
 				if s.IsDraining() && s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() {
-					if _, uerr := s.store.Writer().ExecContext(context.Background(),
+					idleRes, uerr := s.store.Writer().ExecContext(context.Background(),
 						`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
 						s.clock.Now().Unix(), row.ID, curTurn,
-					); uerr != nil {
+					)
+					if uerr != nil {
 						s.reportErr(uerr)
+					} else if idleAffected, aerr := idleRes.RowsAffected(); aerr != nil {
+						s.reportErr(aerr)
+					} else if idleAffected > 0 {
+						// Draining normal completion: the turn finished cleanly, so dismiss any
+						// flow failures it was responsible for before notifying the UI.
+						s.autoDismissHandledSessionFlows(row.ID)
 					}
 				}
 				publishAssistant()
@@ -2300,6 +2312,29 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			curHashes = nextHashes
 		}
 	}()
+}
+
+// autoDismissHandledSessionFlows dismisses unresolved failed nodes of failed flow runs
+// originated by sessionID. It is only invoked on normal running -> idle transitions, so
+// blocked/errored sessions keep their flow failures visible.
+func (s *Server) autoDismissHandledSessionFlows(sessionID string) {
+	if s.flow == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	baseCtx := s.bgCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	// Bound the dismissal so a stuck DB can never wedge the turn goroutine.
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
+	defer cancel()
+	if _, err := s.flow.AutoDismissSessionFailedNodes(ctx, sessionID); err != nil {
+		// Clean shutdown cancellation is expected and must not be reported as a failure.
+		if s.IsDraining() && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return
+		}
+		s.reportErr(err)
+	}
 }
 
 func (s *Server) finishOrDequeueNextTurn(
@@ -2332,6 +2367,9 @@ func (s *Server) finishOrDequeueNextTurn(
 			return 0, "", nil, false
 		}
 		if idleAffected > 0 {
+			// A normal turn just transitioned running -> idle: flow failures it was
+			// responsible for are handled, so dismiss them before notifying the UI.
+			s.autoDismissHandledSessionFlows(sessionID)
 			// B5: Publish assistant_message AFTER atomic running -> idle commit.
 			publishAssistant()
 			return 0, "", nil, false

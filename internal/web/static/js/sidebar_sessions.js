@@ -323,15 +323,49 @@
 
     const flowDot = el('rail-flow-dot');
     if (flowDot) {
-      const flowsToCheck = [];
-      if (Array.isArray(state.allFlows)) flowsToCheck.push(...state.allFlows);
-      if (state.currentFlow) flowsToCheck.push(state.currentFlow);
-      const hasFailed = (state.activeFlows || []).some((f) => Boolean(f && f.has_unresolved_failed)) ||
-        flowsToCheck.some((f) =>
-          f && Array.isArray(f.nodes) && f.nodes.some((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
-        );
-      const hasActive = (state.activeFlows || []).some((f) => f && (f.status === 'queued' || f.status === 'running')) ||
-        (state.allFlows || []).some((f) => f && (f.status === 'queued' || f.status === 'running'));
+      const activeById = new Map();
+      if (Array.isArray(state.activeFlows)) {
+        for (const f of state.activeFlows) {
+          if (f && f.id) activeById.set(String(f.id), f);
+        }
+      }
+      const graphById = new Map();
+      if (Array.isArray(state.allFlows)) {
+        for (const f of state.allFlows) {
+          if (f && f.id) graphById.set(String(f.id), f);
+        }
+      }
+      if (state.currentFlow && state.currentFlow.id) {
+        graphById.set(String(state.currentFlow.id), state.currentFlow);
+      }
+      const cachedByID = (state.flowsByID && typeof state.flowsByID === 'object') ? state.flowsByID : null;
+      const mergedFlows = [];
+      for (const [id, summary] of activeById.entries()) {
+        const graph = graphById.get(id) || (cachedByID ? cachedByID[id] : null) || null;
+        const summaryStatus = String((summary && summary.status) || '').toLowerCase();
+        const graphStatus = graph ? String(graph.status || '').toLowerCase() : '';
+        if (graph && graphStatus === summaryStatus && Array.isArray(graph.nodes)) {
+          // Fresher summary fields (status, origin_session_attention_state,
+          // has_unresolved_failed) always win over the cached graph.
+          const merged = Object.assign({}, graph, summary);
+          if (typeof summary.has_unresolved_failed === 'boolean') {
+            // Do not let stale graph.nodes re-trigger (or hide) a red dot.
+            merged.nodes = undefined;
+          }
+          mergedFlows.push(merged);
+        } else {
+          // Status changed or no graph loaded yet: trust the fresh summary.
+          mergedFlows.push(summary);
+        }
+      }
+      for (const [id, graph] of graphById.entries()) {
+        if (activeById.has(id)) continue;
+        mergedFlows.push(graph);
+      }
+      const hasFailed = mergedFlows.some((f) => typeof AceLab.isFlowBlockingFailure === 'function'
+        ? AceLab.isFlowBlockingFailure(f)
+        : Boolean(f && f.status === 'failed' && f.has_unresolved_failed));
+      const hasActive = mergedFlows.some((f) => f && (f.status === 'queued' || f.status === 'running'));
       flowDot.hidden = !hasFailed && !hasActive;
       flowDot.className = 'rail-dot ' + (hasFailed ? 'red' : 'purple');
     }
@@ -605,6 +639,9 @@
         if (seq === state.sessionLoadSeq && !state.draft && state.currentSessionId === sid) {
           AceLab.renderInlineFlowCard();
           renderTopStatus();
+          if (typeof AceLab.renderTimeline === 'function' && Array.isArray(state.events) && state.events.some((e) => e && e.kind === 'flow_progress')) {
+            AceLab.renderTimeline();
+          }
         }
       }).catch(() => {});
     }
@@ -721,6 +758,9 @@
         if (loadSeq === state.sessionLoadSeq && state.currentSessionId === sid && !state.draft) {
           AceLab.renderInlineFlowCard();
           renderTopStatus();
+          if (typeof AceLab.renderTimeline === 'function' && Array.isArray(state.events) && state.events.some((e) => e && e.kind === 'flow_progress')) {
+            AceLab.renderTimeline();
+          }
         }
       }).catch(() => {});
     }

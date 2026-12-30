@@ -18284,3 +18284,386 @@ func TestPasskeyWebAuthnRegistrationLoginAndSecurity(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTPBlockingOnlyFlowFailuresAndTurnAutoDismiss(t *testing.T) {
+	ctx := context.Background()
+
+	// flowSummaryProbe decodes only the fields this test asserts on. HasUnresolvedFailed is a
+	// pointer so that an omitted JSON key (nil) is distinguishable from an explicit false.
+	type flowSummaryProbe struct {
+		ID                          string `json:"id"`
+		Status                      string `json:"status"`
+		OriginSessionAttentionState string `json:"origin_session_attention_state"`
+		HasUnresolvedFailed         *bool  `json:"has_unresolved_failed"`
+	}
+
+	t.Run("blocking_only_bootstrap_and_flow_endpoints", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		now := env.clock.Now().Unix()
+
+		seedSession := func(id, attentionState string) {
+			t.Helper()
+			if _, err := env.store.Writer().ExecContext(ctx, `
+				INSERT INTO sessions(
+					id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id,
+					title, source, task_kind, mode, unattended_mode, worktree_path,
+					role_id, engine_id, model_id, behavior_profile_id, attention_state, updated_at
+				) VALUES (?, 'pf', '[]', NULL, NULL, ?, 'web', 'general', 'act', 0, ?,
+					'implementer', 'eng-a', 'model-a', 'default-prof', ?, ?);`,
+				id, "Session "+id, env.repoPF, attentionState, now,
+			); err != nil {
+				t.Fatalf("seed session %s: %v", id, err)
+			}
+		}
+		seedRun := func(id, status string, originSessionID *string, createdAt int64, finishedAt *int64) {
+			t.Helper()
+			if _, err := env.store.Writer().ExecContext(ctx, `
+				INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at)
+				VALUES (?, NULL, ?, ?, 1, 1, ?, ?, ?);`,
+				id, originSessionID, "Run "+id, status, createdAt, finishedAt,
+			); err != nil {
+				t.Fatalf("seed flow_run %s: %v", id, err)
+			}
+		}
+		seedNode := func(nodeID, runID, status, resState string, updatedAt int64) {
+			t.Helper()
+			if _, err := env.store.Writer().ExecContext(ctx, `
+				INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, prompt_spec, status, resolution_state, updated_at)
+				VALUES (?, ?, 1, 'exec', ?, 'true', ?, ?, ?);`,
+				nodeID, runID, "Node "+nodeID, status, resState, updatedAt,
+			); err != nil {
+				t.Fatalf("seed flow_node %s: %v", nodeID, err)
+			}
+		}
+
+		fin := now - 10
+
+		// 1. Standalone failed run (origin_session_id IS NULL) with an unresolved failed node.
+		seedRun("run-standalone-fail", "failed", nil, now-70, &fin)
+		seedNode("n-standalone-fail", "run-standalone-fail", "failed", flow.ResolutionUnresolved, now)
+
+		// 2. Running run carrying an unresolved failed node: active by status, never blocking-flagged.
+		seedRun("run-running-with-fail", "running", nil, now-65, nil)
+		seedNode("n-running-with-fail", "run-running-with-fail", "failed", flow.ResolutionUnresolved, now)
+
+		// 3. Session-owned failed runs covering every attention_state; only blocked/errored block.
+		sessionStates := []string{"idle", "running", "waiting_exec", "archived", "handoff", "blocked", "errored"}
+		for _, attn := range sessionStates {
+			sid := "sess-" + attn
+			runID := "run-sess-" + attn
+			seedSession(sid, attn)
+			seedRun(runID, "failed", &sid, now-60, &fin)
+			seedNode("n-"+runID+"-fail", runID, "failed", flow.ResolutionUnresolved, now)
+		}
+
+		fetchBootstrap := func() (map[string]flowSummaryProbe, map[string]map[string]any) {
+			t.Helper()
+			st, body := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+			if st != http.StatusOK {
+				t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(body))
+			}
+			var parsed struct {
+				ActiveFlows []flowSummaryProbe `json:"active_flows"`
+			}
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				t.Fatalf("decode bootstrap active_flows: %v; body=%s", err, string(body))
+			}
+			var raw struct {
+				ActiveFlows []map[string]any `json:"active_flows"`
+			}
+			if err := json.Unmarshal(body, &raw); err != nil {
+				t.Fatalf("decode raw bootstrap active_flows: %v", err)
+			}
+			if len(parsed.ActiveFlows) != len(raw.ActiveFlows) {
+				t.Fatalf("parsed/raw active_flows len mismatch: %d vs %d", len(parsed.ActiveFlows), len(raw.ActiveFlows))
+			}
+			byID := make(map[string]flowSummaryProbe, len(parsed.ActiveFlows))
+			rawByID := make(map[string]map[string]any, len(parsed.ActiveFlows))
+			for i, fv := range parsed.ActiveFlows {
+				byID[fv.ID] = fv
+				rawByID[fv.ID] = raw.ActiveFlows[i]
+			}
+			return byID, rawByID
+		}
+
+		flows, rawFlows := fetchBootstrap()
+		gotIDs := make([]string, 0, len(flows))
+		for id := range flows {
+			gotIDs = append(gotIDs, id)
+		}
+		slices.Sort(gotIDs)
+		wantIDs := []string{"run-running-with-fail", "run-sess-blocked", "run-sess-errored", "run-standalone-fail"}
+		slices.Sort(wantIDs)
+		if !slices.Equal(gotIDs, wantIDs) {
+			t.Fatalf("bootstrap active_flows IDs = %v, want %v", gotIDs, wantIDs)
+		}
+
+		// Running run: present by status, has_unresolved_failed omitted.
+		if flows["run-running-with-fail"].Status != "running" {
+			t.Fatalf("run-running-with-fail status = %q, want running", flows["run-running-with-fail"].Status)
+		}
+		if flows["run-running-with-fail"].HasUnresolvedFailed != nil {
+			t.Fatalf("run-running-with-fail has_unresolved_failed = %v, want omitted", *flows["run-running-with-fail"].HasUnresolvedFailed)
+		}
+		if _, present := rawFlows["run-running-with-fail"]["has_unresolved_failed"]; present {
+			t.Fatalf("run-running-with-fail JSON unexpectedly included has_unresolved_failed: %+v", rawFlows["run-running-with-fail"])
+		}
+
+		// Standalone failed run: blocking, no origin session.
+		if v := flows["run-standalone-fail"].HasUnresolvedFailed; v == nil || !*v {
+			t.Fatalf("run-standalone-fail has_unresolved_failed = %v, want true", v)
+		}
+		if flows["run-standalone-fail"].OriginSessionAttentionState != "" {
+			t.Fatalf("run-standalone-fail origin_session_attention_state = %q, want empty", flows["run-standalone-fail"].OriginSessionAttentionState)
+		}
+		if rv, ok := rawFlows["run-standalone-fail"]["has_unresolved_failed"].(bool); !ok || !rv {
+			t.Fatalf("run-standalone-fail raw has_unresolved_failed = %#v, want true", rawFlows["run-standalone-fail"]["has_unresolved_failed"])
+		}
+
+		// Session-owned failed runs whose origin session is blocked/errored stay blocking.
+		for _, attn := range []string{"blocked", "errored"} {
+			runID := "run-sess-" + attn
+			got := flows[runID]
+			if got.Status != "failed" || got.HasUnresolvedFailed == nil || !*got.HasUnresolvedFailed {
+				t.Fatalf("%s summary = %+v, want status=failed has_unresolved_failed=true", runID, got)
+			}
+			if got.OriginSessionAttentionState != attn {
+				t.Fatalf("%s origin_session_attention_state = %q, want %q", runID, got.OriginSessionAttentionState, attn)
+			}
+			if rv, ok := rawFlows[runID]["has_unresolved_failed"].(bool); !ok || !rv {
+				t.Fatalf("%s raw has_unresolved_failed = %#v, want true", runID, rawFlows[runID]["has_unresolved_failed"])
+			}
+		}
+
+		// Session-owned failed runs with non-blocking attention states are excluded entirely.
+		for _, attn := range []string{"idle", "running", "waiting_exec", "archived", "handoff"} {
+			runID := "run-sess-" + attn
+			if _, present := flows[runID]; present {
+				t.Fatalf("bootstrap active_flows unexpectedly included %s (attention_state=%s): %+v", runID, attn, flows[runID])
+			}
+		}
+
+		// GET /api/v1/flows?include_graph=true and GET /api/v1/flows/{run_id} share the same
+		// blocking-only semantics and expose origin_session_attention_state verbatim.
+		st, body := env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=true", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/flows?include_graph=true status=%d body=%s", st, string(body))
+		}
+		var listGraph struct {
+			Flows []flowSummaryProbe `json:"flows"`
+		}
+		if err := json.Unmarshal(body, &listGraph); err != nil {
+			t.Fatalf("decode GET /api/v1/flows?include_graph=true: %v; body=%s", err, string(body))
+		}
+		graphByID := make(map[string]flowSummaryProbe, len(listGraph.Flows))
+		for _, fv := range listGraph.Flows {
+			graphByID[fv.ID] = fv
+		}
+		type endpointCase struct {
+			runID            string
+			wantAttention    string
+			wantUnresolvedOK bool
+		}
+		for _, tc := range []endpointCase{
+			{runID: "run-standalone-fail", wantAttention: "", wantUnresolvedOK: true},
+			{runID: "run-sess-idle", wantAttention: "idle", wantUnresolvedOK: false},
+			{runID: "run-sess-blocked", wantAttention: "blocked", wantUnresolvedOK: true},
+		} {
+			fromList, ok := graphByID[tc.runID]
+			if !ok {
+				t.Fatalf("GET /api/v1/flows?include_graph=true missing %s", tc.runID)
+			}
+			st, detailBody := env.doJSON(http.MethodGet, "/api/v1/flows/"+tc.runID, nil)
+			if st != http.StatusOK {
+				t.Fatalf("GET /api/v1/flows/%s status=%d body=%s", tc.runID, st, string(detailBody))
+			}
+			var fromDetail flowSummaryProbe
+			if err := json.Unmarshal(detailBody, &fromDetail); err != nil {
+				t.Fatalf("decode GET /api/v1/flows/%s: %v; body=%s", tc.runID, err, string(detailBody))
+			}
+			for label, probe := range map[string]flowSummaryProbe{"list": fromList, "detail": fromDetail} {
+				if probe.OriginSessionAttentionState != tc.wantAttention {
+					t.Fatalf("%s %s origin_session_attention_state = %q, want %q", tc.runID, label, probe.OriginSessionAttentionState, tc.wantAttention)
+				}
+				if tc.wantUnresolvedOK {
+					if probe.HasUnresolvedFailed == nil || !*probe.HasUnresolvedFailed {
+						t.Fatalf("%s %s has_unresolved_failed = %v, want true", tc.runID, label, probe.HasUnresolvedFailed)
+					}
+				} else if probe.HasUnresolvedFailed != nil {
+					t.Fatalf("%s %s has_unresolved_failed = %v, want omitted", tc.runID, label, *probe.HasUnresolvedFailed)
+				}
+			}
+		}
+	})
+
+	t.Run("turn_completion_auto_dismisses_vs_error_preserves", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{withFakeACP: true})
+		now := env.clock.Now().Unix()
+
+		createSession := func(title string) string {
+			t.Helper()
+			st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": title})
+			if st != http.StatusCreated {
+				t.Fatalf("POST /api/v1/sessions status=%d body=%s", st, string(raw))
+			}
+			var sv sessionView
+			if err := json.Unmarshal(raw, &sv); err != nil {
+				t.Fatalf("decode created session: %v; body=%s", err, string(raw))
+			}
+			return sv.ID
+		}
+		// seedFailedOwnedRun seeds a failed run owned by originSessionID with one unresolved
+		// failed node plus its unresolved flow_node:<nodeID> outbox notification.
+		seedFailedOwnedRun := func(runID, nodeID, originSessionID string, createdAt int64) {
+			t.Helper()
+			finishedAt := createdAt + 5
+			if _, err := env.store.Writer().ExecContext(ctx, `
+				INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at)
+				VALUES (?, NULL, ?, ?, 1, 1, 'failed', ?, ?);`,
+				runID, originSessionID, "Run "+runID, createdAt, finishedAt,
+			); err != nil {
+				t.Fatalf("seed flow_run %s: %v", runID, err)
+			}
+			if _, err := env.store.Writer().ExecContext(ctx, `
+				INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, prompt_spec, status, resolution_state, updated_at)
+				VALUES (?, ?, 1, 'exec', ?, 'true', 'failed', ?, ?);`,
+				nodeID, runID, "Node "+nodeID, flow.ResolutionUnresolved, createdAt,
+			); err != nil {
+				t.Fatalf("seed flow_node %s: %v", nodeID, err)
+			}
+			if _, err := env.store.Writer().ExecContext(ctx, `
+				INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, payload_json, delivered_mask, resolved_at)
+				VALUES (?, ?, 1, '{}', 0, NULL);`,
+				"dedup-"+nodeID, "flow_node:"+nodeID,
+			); err != nil {
+				t.Fatalf("seed outbox for %s: %v", nodeID, err)
+			}
+		}
+		nodeResolution := func(nodeID string) string {
+			t.Helper()
+			var resState string
+			if err := env.store.Reader().QueryRowContext(ctx,
+				`SELECT resolution_state FROM flow_nodes WHERE id = ?;`, nodeID).Scan(&resState); err != nil {
+				t.Fatalf("query resolution_state of %s: %v", nodeID, err)
+			}
+			return resState
+		}
+		outboxResolved := func(nodeID string) bool {
+			t.Helper()
+			var resolvedAt sql.NullInt64
+			if err := env.store.Reader().QueryRowContext(ctx,
+				`SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = ?;`, "flow_node:"+nodeID).Scan(&resolvedAt); err != nil {
+				t.Fatalf("query outbox of %s: %v", nodeID, err)
+			}
+			return resolvedAt.Valid
+		}
+		bootstrapActiveFlows := func() map[string]map[string]any {
+			t.Helper()
+			st, body := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+			if st != http.StatusOK {
+				t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(body))
+			}
+			var parsed struct {
+				ActiveFlows []map[string]any `json:"active_flows"`
+			}
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				t.Fatalf("decode bootstrap active_flows: %v; body=%s", err, string(body))
+			}
+			out := make(map[string]map[string]any, len(parsed.ActiveFlows))
+			for _, f := range parsed.ActiveFlows {
+				id, _ := f["id"].(string)
+				out[id] = f
+			}
+			return out
+		}
+
+		// 1. A normal turn that finishes running -> idle auto-dismisses the session's flow failures.
+		const (
+			okRunID    = "run-turn-autodismiss"
+			okNodeID   = "n-turn-autodismiss-fail"
+			okPrompt   = "normal turn that completes"
+			okSessName = "Auto dismiss on turn completion"
+		)
+		okSessionID := createSession(okSessName)
+		seedFailedOwnedRun(okRunID, okNodeID, okSessionID, now-30)
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+okSessionID+"/messages", map[string]any{
+			"content":  okPrompt,
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST /sessions/%s/messages status=%d want 202 body=%s", okSessionID, st, string(raw))
+		}
+		requireEventually(t, 15*time.Second, "auto-dismiss after normal turn completion", func() bool {
+			var attn string
+			var turns int
+			if qerr := env.store.Reader().QueryRowContext(ctx,
+				`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, okSessionID,
+			).Scan(&attn, &turns); qerr != nil {
+				return false
+			}
+			if attn == "errored" {
+				t.Fatalf("auto-dismiss session unexpectedly entered errored state")
+			}
+			if attn != "idle" || turns != 1 {
+				return false
+			}
+			var resState string
+			if qerr := env.store.Reader().QueryRowContext(ctx,
+				`SELECT resolution_state FROM flow_nodes WHERE id = ?;`, okNodeID).Scan(&resState); qerr != nil {
+				return false
+			}
+			return resState == flow.ResolutionAutoDismissed
+		})
+		if got := nodeResolution(okNodeID); got != flow.ResolutionAutoDismissed {
+			t.Fatalf("%s resolution_state = %q, want %q", okNodeID, got, flow.ResolutionAutoDismissed)
+		}
+		if !outboxResolved(okNodeID) {
+			t.Fatalf("outbox flow_node:%s still unresolved after normal turn completion", okNodeID)
+		}
+		if f, present := bootstrapActiveFlows()[okRunID]; present {
+			t.Fatalf("bootstrap active_flows still includes auto-dismissed %s: %+v", okRunID, f)
+		}
+
+		// 2. A turn that fails into attention_state=errored keeps the flow failures visible.
+		const (
+			errRunID  = "run-turn-errored"
+			errNodeID = "n-turn-errored-fail"
+		)
+		errSessionID := createSession("Errored turn keeps flow failures")
+		seedFailedOwnedRun(errRunID, errNodeID, errSessionID, now-20)
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+errSessionID+"/messages", map[string]any{
+			"content":  "[FAKE:MID_JSON_EXIT_137_ALWAYS] turn that fails",
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST /sessions/%s/messages status=%d want 202 body=%s", errSessionID, st, string(raw))
+		}
+		requireEventually(t, 20*time.Second, "errored turn failure", func() bool {
+			var attn string
+			if qerr := env.store.Reader().QueryRowContext(ctx,
+				`SELECT attention_state FROM sessions WHERE id = ?;`, errSessionID).Scan(&attn); qerr != nil {
+				return false
+			}
+			return attn == "errored"
+		})
+		if got := nodeResolution(errNodeID); got != flow.ResolutionUnresolved {
+			t.Fatalf("%s resolution_state = %q, want %q after an errored turn", errNodeID, got, flow.ResolutionUnresolved)
+		}
+		if outboxResolved(errNodeID) {
+			t.Fatalf("outbox flow_node:%s resolved although the turn errored", errNodeID)
+		}
+		activeAfterError := bootstrapActiveFlows()
+		errFlowRaw, present := activeAfterError[errRunID]
+		if !present {
+			t.Fatalf("bootstrap active_flows missing errored-session run %s: %+v", errRunID, activeAfterError)
+		}
+		if v, ok := errFlowRaw["has_unresolved_failed"].(bool); !ok || !v {
+			t.Fatalf("%s has_unresolved_failed = %#v, want true", errRunID, errFlowRaw["has_unresolved_failed"])
+		}
+		if attn, _ := errFlowRaw["origin_session_attention_state"].(string); attn != "errored" {
+			t.Fatalf("%s origin_session_attention_state = %q, want errored", errRunID, attn)
+		}
+	})
+}

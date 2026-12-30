@@ -2480,6 +2480,39 @@
     return !TERMINAL_LIVE_PHASES.has(phase);
   }
 
+  function isSessionUnableToContinue(sessOrState) {
+    const raw = typeof sessOrState === 'string'
+      ? sessOrState
+      : (sessOrState && sessOrState.attention_state);
+    const st = String(raw || '').trim().toLowerCase();
+    return st === 'blocked' || st === 'errored';
+  }
+
+  function isFlowBlockingFailure(flow) {
+    if (!flow) return false;
+    if (String(flow.status || '').toLowerCase() !== 'failed') return false;
+    const originSID = flow.origin_session_id ? String(flow.origin_session_id).trim() : '';
+    if (originSID) {
+      // Resolve live session state FIRST so stale flow.origin_session_attention_state
+      // snapshots can never keep (or clear) a blocking failure incorrectly.
+      let attn = '';
+      const sess = findSessionByID(originSID);
+      if (sess && sess.attention_state) {
+        attn = String(sess.attention_state).trim().toLowerCase();
+      }
+      if (!attn && flow.origin_session_attention_state) {
+        attn = String(flow.origin_session_attention_state).trim().toLowerCase();
+      }
+      if (attn && !isSessionUnableToContinue(attn)) return false;
+    }
+    if (Array.isArray(flow.nodes)) {
+      return flow.nodes.some((n) => n && (typeof AceLab.isFlowNodeFailed === 'function'
+        ? AceLab.isFlowNodeFailed(n)
+        : (n.status === 'failed' || n.status === 'infra_error')) && n.resolution_state === 'unresolved');
+    }
+    return Boolean(flow.has_unresolved_failed);
+  }
+
   function activeMode() {
     const s = activeSessionObj();
     return s ? s.mode : state.draftMode;
@@ -4283,6 +4316,8 @@
     markDequeuedQueueId,
     isDraftCreating,
     isSessionBusy,
+    isSessionUnableToContinue,
+    isFlowBlockingFailure,
     activeMode,
     activeUnattended,
     activeModelID,

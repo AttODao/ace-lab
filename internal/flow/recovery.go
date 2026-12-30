@@ -311,6 +311,117 @@ func (e *FlowEngine) autoDismissPriorFailedRunNodes(ctx context.Context, runID s
 	return nil
 }
 
+// isRunActive reports whether runID is currently executing in this process.
+func (e *FlowEngine) isRunActive(runID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_, active := e.activeRuns[runID]
+	return active
+}
+
+// AutoDismissSessionFailedNodes marks unresolved failed/infra_error/skipped nodes of
+// failed flow runs originated by sessionID as "auto_dismissed", resolves their
+// outbox_notifications, and publishes flow_progress for affected runs. Runs that are
+// still active in this process are never touched, and updated_at is preserved so that
+// retention expiry stays consistent with sibling nodes.
+func (e *FlowEngine) AutoDismissSessionFailedNodes(ctx context.Context, sessionID string) ([]string, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, nil
+	}
+
+	e.mu.Lock()
+	activeSet := make(map[string]bool, len(e.activeRuns))
+	for id := range e.activeRuns {
+		activeSet[id] = true
+	}
+	e.mu.Unlock()
+
+	rows, err := e.store.Reader().QueryContext(ctx, `
+		SELECT fn.id, fn.run_id
+		FROM flow_nodes fn
+		JOIN flow_runs fr ON fr.id = fn.run_id
+		WHERE fr.origin_session_id = ?
+		  AND fr.status = 'failed'
+		  AND fn.resolution_state = ?
+		  AND fn.status IN ('failed', 'infra_error', 'skipped')
+		ORDER BY fn.id ASC;`,
+		sessionID, ResolutionUnresolved,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("flow: query session unresolved nodes: %w", err)
+	}
+	type dismissCandidate struct {
+		id    string
+		runID string
+	}
+	var candidates []dismissCandidate
+	for rows.Next() {
+		var c dismissCandidate
+		if serr := rows.Scan(&c.id, &c.runID); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("flow: scan session unresolved node: %w", serr), cerr)
+		}
+		candidates = append(candidates, c)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("flow: iterate session unresolved nodes: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("flow: close session unresolved node rows: %w", cerr)
+	}
+
+	nowUnix := e.clock.Now().Unix()
+	var dismissed []string
+	affectedRuns := make(map[string]bool)
+	// Publish flow_progress for every run we touched even when an intermediate
+	// UPDATE or outbox resolution returns an error, so the UI never keeps a stale
+	// unresolved badge for already-dismissed nodes.
+	defer func() {
+		if len(affectedRuns) == 0 {
+			return
+		}
+		rids := make([]string, 0, len(affectedRuns))
+		for rid := range affectedRuns {
+			rids = append(rids, rid)
+		}
+		sort.Strings(rids)
+		for _, rid := range rids {
+			e.publishFlowProgress(ctx, rid, fmt.Sprintf("flow %s auto-dismissed handled nodes", rid))
+		}
+	}()
+	for _, c := range candidates {
+		if activeSet[c.runID] || e.isRunActive(c.runID) {
+			continue
+		}
+		res, uerr := e.store.Writer().ExecContext(ctx, `
+			UPDATE flow_nodes SET resolution_state = ?
+			WHERE id = ? AND run_id = ?
+			  AND resolution_state = ?
+			  AND status IN ('failed', 'infra_error', 'skipped')
+			  AND EXISTS (SELECT 1 FROM flow_runs fr WHERE fr.id = flow_nodes.run_id AND fr.status = 'failed');`,
+			ResolutionAutoDismissed, c.id, c.runID, ResolutionUnresolved,
+		)
+		if uerr != nil {
+			return dismissed, fmt.Errorf("flow: auto-dismiss session node %s: %w", c.id, uerr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return dismissed, fmt.Errorf("flow: auto-dismiss session node rows affected %s: %w", c.id, aerr)
+		}
+		if n != 1 {
+			continue
+		}
+		if rerr := e.resolveNodeOutbox(ctx, c.id, nowUnix); rerr != nil {
+			return dismissed, rerr
+		}
+		dismissed = append(dismissed, c.id)
+		affectedRuns[c.runID] = true
+	}
+	return dismissed, nil
+}
+
 // PurgeExpiredNodes deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= FlowNodeRetentionSec
 // (7 days) when neither the node nor its parent flow_run is running or active in-memory, prunes resulting 0-node
 // ghost flow_runs, resolves outbox notifications, and removes orphaned managed git worktrees and branches.
