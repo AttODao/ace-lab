@@ -5704,7 +5704,7 @@ unlimited_quota = true
 `)
 }
 
-func TestDaemonTwoPhasePluginBootFailOpenAndCLIOverrides(t *testing.T) {
+func TestDaemonTwoPhasePluginBootQuarantineAndCLIOverrides(t *testing.T) {
 	tmp := t.TempDir()
 	cfgDir := filepath.Join(tmp, "cfg")
 	writeTestCoreConfigBundle(t, cfgDir, "")
@@ -5730,7 +5730,7 @@ unlimited_quota = true
 		return states
 	}
 
-	// (b) Disabling an optional plugin must load cleanly with no fail-open fallback.
+	// (b) Disabling an optional plugin must load cleanly with no quarantine diagnostic.
 	var optStderr bytes.Buffer
 	optBundle, optFallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"opt-plugin": false}, &optStderr)
 	if err != nil {
@@ -5741,6 +5741,9 @@ unlimited_quota = true
 	}
 	if optStderr.Len() != 0 {
 		t.Fatalf("opt-plugin disabled wrote unexpected stderr: %q", optStderr.String())
+	}
+	if len(optBundle.QuarantinedSlots) != 0 {
+		t.Fatalf("opt-plugin disabled QuarantinedSlots = %+v, want empty", optBundle.QuarantinedSlots)
 	}
 	optStates := pluginStates(optBundle)
 	if enabled, present := optStates["opt-plugin"]; !present || enabled {
@@ -5756,33 +5759,49 @@ unlimited_quota = true
 		t.Fatalf("overridden bundle still exposes opt-acp although opt-plugin is disabled")
 	}
 
-	// (c) Disabling a plugin that core routing depends on must fail open, never error.
-	var fallbackStderr bytes.Buffer
-	fallbackBundle, fallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"req-plugin": false}, &fallbackStderr)
+	// (c) Disabling a plugin that core routing depends on must apply Fail-Isolated Quarantine:
+	// the disabled plugin stays strictly off, only the affected slots are isolated, and the
+	// diagnostic is surfaced instead of fail-open re-enabling the plugin.
+	var quarantineStderr bytes.Buffer
+	quarantineBundle, quarantineErr, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"req-plugin": false}, &quarantineStderr)
 	if err != nil {
-		t.Fatalf("loadDaemonBundleWithPluginOverrides(req-plugin disabled) = %v, want nil (fail-open)", err)
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(req-plugin disabled) = %v, want nil (fail-isolated quarantine)", err)
 	}
-	if fallbackErr == "" {
-		t.Fatalf("fallbackErr = empty, want the original plugin override load error")
+	if quarantineErr == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the original load error plus quarantined slots")
 	}
-	if !strings.Contains(fallbackErr, "req-acp") {
-		t.Fatalf("fallbackErr = %q, want it to mention the undefined req-acp engine", fallbackErr)
+	if !strings.Contains(quarantineErr, "req-acp") {
+		t.Fatalf("quarantine diagnostic = %q, want it to mention the undefined req-acp engine", quarantineErr)
 	}
-	if !strings.Contains(fallbackStderr.String(), "falling back") {
-		t.Fatalf("stderr = %q, want a fail-open diagnostic", fallbackStderr.String())
+	for _, slot := range []string{"roles.architect", "roles.implementer", "roles.reviewer", "roles.fast"} {
+		if !strings.Contains(quarantineErr, slot) {
+			t.Fatalf("quarantine diagnostic = %q, want it to list quarantined slot %q", quarantineErr, slot)
+		}
+		if _, ok := quarantineBundle.QuarantinedSlots[slot]; !ok {
+			t.Fatalf("QuarantinedSlots[%q] missing: %+v", slot, quarantineBundle.QuarantinedSlots)
+		}
 	}
-	fallbackStates := pluginStates(fallbackBundle)
-	if !fallbackStates["req-plugin"] {
-		t.Fatalf("fallback bundle req-plugin state = %v, want enabled via default plugin load", fallbackStates["req-plugin"])
+	if !strings.Contains(quarantineStderr.String(), "plugin boot quarantine active") {
+		t.Fatalf("stderr = %q, want a quarantine diagnostic", quarantineStderr.String())
 	}
-	if _, ok := fallbackBundle.Engines.Engines["req-acp"]; !ok {
-		t.Fatalf("fallback bundle is missing the req-acp engine")
+	quarantineStates := pluginStates(quarantineBundle)
+	if enabled, present := quarantineStates["req-plugin"]; !present || enabled {
+		t.Fatalf("quarantine bundle req-plugin state = (present=%v, enabled=%v), want present and disabled", present, enabled)
 	}
-	if _, ok := fallbackBundle.Engines.Engines["opt-acp"]; !ok {
-		t.Fatalf("fallback bundle is missing the opt-acp engine")
+	if _, ok := quarantineBundle.Engines.Engines["req-acp"]; ok {
+		t.Fatalf("quarantine bundle exposes req-acp although req-plugin is disabled")
+	}
+	if _, ok := quarantineBundle.Engines.Engines["opt-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the independent opt-acp engine")
+	}
+	if _, ok := quarantineBundle.Engines.Engines["core-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the core-acp engine")
+	}
+	if len(quarantineBundle.Routing.Roles) != 0 {
+		t.Fatalf("quarantine bundle still binds %d routing roles, want all four isolated", len(quarantineBundle.Routing.Roles))
 	}
 
-	// (d) CLI overrides must be re-applied on both the normal and the fallback bundle.
+	// (d) CLI overrides must be re-applied on both the strict and the quarantined bundle.
 	overrideDataDir := filepath.Join(tmp, "override-data")
 	overrideRuntimeDir := filepath.Join(tmp, "override-run")
 	overrideListen := "127.0.0.1:8891"
@@ -5798,7 +5817,7 @@ unlimited_quota = true
 		bundle *config.Bundle
 	}{
 		{"normal", &optBundle},
-		{"fallback", &fallbackBundle},
+		{"quarantine", &quarantineBundle},
 	} {
 		applyCLIOverrides(&tc.bundle.Daemon)
 		dcfg := tc.bundle.Daemon
@@ -5817,6 +5836,151 @@ unlimited_quota = true
 		if dcfg.AuthTokenFile != overrideAuthTokenFile {
 			t.Fatalf("%s bundle auth_token_file = %q, want %q", tc.name, dcfg.AuthTokenFile, overrideAuthTokenFile)
 		}
+	}
+}
+
+// writeTestCanaryScript writes an executable script that touches marker when invoked and prints a
+// minimal valid quota probe payload so a control run completes without a parse failure.
+func writeTestCanaryScript(t *testing.T, path, marker string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	script := "#!/bin/sh\ntouch " + marker + "\nprintf '%s\\n' '{\"buckets\":{\"canary\":1.0}}'\nexit 0\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write canary script %s: %v", path, err)
+	}
+}
+
+// TestDaemonPluginQuarantineNeverExecutesDisabledPluginBinaries proves Fail-Isolated Quarantine boot
+// never invokes a disabled plugin's probe or engine binary, even when routing.toml still references
+// the engine that plugin provided. The control phase first executes the canary while the plugin is
+// enabled, so the "marker absent" assertions after quarantine are meaningful.
+func TestDaemonPluginQuarantineNeverExecutesDisabledPluginBinaries(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeTestCoreConfigBundle(t, cfgDir, "")
+
+	marker := filepath.Join(tmp, "canary-invoked.marker")
+	plugDir := filepath.Join(cfgDir, "plugins", "req-plugin")
+	canaryEngine := filepath.Join(plugDir, "canary-engine.sh")
+	canaryProbe := filepath.Join(plugDir, "canary-probe.sh")
+	writeTestCanaryScript(t, canaryEngine, marker)
+	writeTestCanaryScript(t, canaryProbe, marker)
+	writeTestConfigFile(t, filepath.Join(plugDir, "plugin.toml"), `id = "req-plugin"
+version = "1.0.0"
+description = "Provides the engine referenced by core routing.toml plus a canary quota probe"
+
+[engines.req-acp]
+command = "${PLUGIN_DIR}/canary-engine.sh"
+args = ["acp"]
+unlimited_quota = true
+
+[quota_override]
+probe_command = ["${PLUGIN_DIR}/canary-probe.sh"]
+probe_timeout_s = 5
+`)
+
+	ctx := context.Background()
+	markerExists := func() bool {
+		_, serr := os.Stat(marker)
+		if serr == nil {
+			return true
+		}
+		if !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("stat canary marker: %v", serr)
+		}
+		return false
+	}
+	bf := bundleFlags{configDir: cfgDir}
+
+	// (a) Control: while req-plugin is enabled the canary probe really executes and writes the marker.
+	var enabledStderr bytes.Buffer
+	enabledBundle, enabledDiag, err := loadDaemonBundleWithPluginOverrides(&bf, nil, &enabledStderr)
+	if err != nil {
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(no overrides) = %v", err)
+	}
+	if enabledDiag != "" {
+		t.Fatalf("no-override diagnostic = %q, want empty", enabledDiag)
+	}
+	if enabledStderr.Len() != 0 {
+		t.Fatalf("no-override stderr = %q, want empty", enabledStderr.String())
+	}
+	enabledSpec, ok := enabledBundle.Engines.Engines["req-acp"]
+	if !ok {
+		t.Fatalf("enabled bundle is missing req-acp")
+	}
+	if enabledSpec.Command != canaryEngine {
+		t.Fatalf("enabled req-acp command = %q, want %q", enabledSpec.Command, canaryEngine)
+	}
+	if markerExists() {
+		t.Fatalf("canary marker exists before any probe ran")
+	}
+	enabledProbe := quota.NewCommandProbeAdapter(enabledBundle.Daemon.Quota, nil)
+	ratios, perr := enabledProbe.FetchBuckets(ctx)
+	if perr != nil {
+		t.Fatalf("control probe FetchBuckets: %v", perr)
+	}
+	if got := ratios["canary"]; got != 1.0 {
+		t.Fatalf("control probe ratios = %+v, want canary=1.0", ratios)
+	}
+	if !markerExists() {
+		t.Fatalf("control probe did not execute the canary binary; marker %s absent", marker)
+	}
+	if rerr := os.Remove(marker); rerr != nil {
+		t.Fatalf("remove canary marker: %v", rerr)
+	}
+
+	// (b) Phase B quarantine: disabling the plugin keeps its engine, probe, and allowlist rules out of
+	// the bundle although routing.toml still references req-acp.
+	var quarantineStderr bytes.Buffer
+	quarantineBundle, quarantineDiag, err := loadDaemonBundleWithPluginOverrides(&bf, map[string]bool{"req-plugin": false}, &quarantineStderr)
+	if err != nil {
+		t.Fatalf("loadDaemonBundleWithPluginOverrides(req-plugin disabled) = %v", err)
+	}
+	if quarantineDiag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the strict failure plus quarantined slots")
+	}
+	if _, present := quarantineBundle.Engines.Engines["req-acp"]; present {
+		t.Fatalf("quarantine bundle registered req-acp from a disabled plugin")
+	}
+	if len(quarantineBundle.Daemon.Quota.ProbeCommand) != 0 {
+		t.Fatalf("quarantine bundle leaked disabled plugin probe_command %v", quarantineBundle.Daemon.Quota.ProbeCommand)
+	}
+	for _, rule := range quarantineBundle.Daemon.Approvals.AllowProbeCommands {
+		if strings.Contains(rule.Binary, plugDir) {
+			t.Fatalf("quarantine bundle leaked disabled plugin probe allowlist entry %q", rule.Binary)
+		}
+	}
+	for id, spec := range quarantineBundle.Engines.Engines {
+		if strings.Contains(spec.Command, plugDir) {
+			t.Fatalf("quarantine bundle leaked disabled plugin engine %q command %q", id, spec.Command)
+		}
+	}
+	quarantineProbe := quota.NewCommandProbeAdapter(quarantineBundle.Daemon.Quota, nil)
+	if _, qerr := quarantineProbe.FetchBuckets(ctx); !errors.Is(qerr, quota.ErrQuotaProbeFailed) {
+		t.Fatalf("quarantine probe FetchBuckets = %v, want ErrQuotaProbeFailed (no probe_command)", qerr)
+	}
+	if markerExists() {
+		t.Fatalf("quarantine bundle executed the disabled plugin canary probe binary")
+	}
+	if hasDaemonReviewerBinding(quarantineBundle) {
+		t.Fatalf("quarantine bundle still reports a reviewer binding")
+	}
+	if _, berr := newDaemonReviewerBaseConfigForProject(quarantineBundle, cfgDir, filepath.Join(tmp, "ipc.sock"), "ace-lab", tmp, "", nil); !errors.Is(berr, errMissingReviewerBinding) {
+		t.Fatalf("reviewer base config = %v, want errMissingReviewerBinding", berr)
+	}
+	if catalog := quarantineBundle.ResolvedModelCatalog(); len(catalog) != 0 {
+		t.Fatalf("quarantine model catalog = %+v, want empty", catalog)
+	}
+	// The daemon still boots a full execution stack from the quarantined bundle without touching the canary.
+	stack, serr := buildExecutionStack(quarantineBundle, cfgDir, nil, nil, nil)
+	if serr != nil {
+		t.Fatalf("buildExecutionStack(quarantine): %v", serr)
+	}
+	defer stack.acpMgr.Shutdown(ctx)
+	if markerExists() {
+		t.Fatalf("building the execution stack executed the disabled plugin canary binary")
 	}
 }
 

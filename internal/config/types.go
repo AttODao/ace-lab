@@ -712,12 +712,29 @@ type PluginManifest struct {
 }
 
 // Bundle contains a fully loaded, resolved, and cross-validated configuration set.
+// QuarantinedSlots maps the name of a routing role, optional profile, model catalog entry,
+// or auxiliary engine reference that Fail-Isolated Quarantine had to isolate during boot to
+// the diagnostic reason it could not resolve. It is empty for a strictly valid bundle.
 type Bundle struct {
-	Daemon   DaemonConfig
-	Engines  EnginesConfig
-	Routing  RoutingConfig
-	Profiles map[string]ModelBehaviorProfile
-	Plugins  []LoadedPlugin
+	Daemon           DaemonConfig
+	Engines          EnginesConfig
+	Routing          RoutingConfig
+	Profiles         map[string]ModelBehaviorProfile
+	Plugins          []LoadedPlugin
+	QuarantinedSlots map[string]string
+}
+
+// QuarantinedSlotNames returns the sorted names of every quarantined slot in b.
+func (b *Bundle) QuarantinedSlotNames() []string {
+	if b == nil || len(b.QuarantinedSlots) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(b.QuarantinedSlots))
+	for name := range b.QuarantinedSlots {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 type engineModelKey struct {

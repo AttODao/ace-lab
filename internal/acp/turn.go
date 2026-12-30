@@ -314,6 +314,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.turnToolSteps = 0
 		ms.turnDeadline = time.Time{}
 		ms.turnWrapUpMargin = 0
+		ms.turnCtl = nil
 		hasHeldPinPermit := ms.turnEndPermit != nil || ms.adoptedPinPermit != nil
 		ms.mu.Unlock()
 		if hasHeldPinPermit {
@@ -651,6 +652,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.turnMaxToolSteps = effectiveMaxSteps
 		ms.turnDeadline = turnDeadline
 		ms.turnWrapUpMargin = effectiveWrapUp
+		// One shared TurnController per turn candidate: the PreToolUse hook path and the
+		// in-process openai_http loop both delegate their step budget, soft-deadline
+		// wrap-up gate, and usage accounting to it.
+		ms.turnCtl = NewTurnController(TurnBudget{
+			MaxToolSteps:  effectiveMaxSteps,
+			Deadline:      turnDeadline,
+			WrapUpMargin:  effectiveWrapUp,
+			IsSwarmWorker: cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker,
+			Now:           m.clock.Now,
+		})
 		ms.mu.Unlock()
 
 		if req.OnTurnExecutionStart != nil {
@@ -676,6 +687,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				ms.lastToolFailed = false
 				ms.stopNudgeFiredTurn = 0
 				ms.turnToolSteps = 0
+				if ms.turnCtl != nil {
+					// A retried attempt starts from a clean step budget while keeping the
+					// turn's usage totals and absolute deadline.
+					ms.turnCtl.ResetSteps()
+				}
 				ms.mu.Unlock()
 				ms.steerMu.Lock()
 				if len(ms.attemptSteers) > 0 {

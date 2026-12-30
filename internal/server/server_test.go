@@ -18661,7 +18661,18 @@ func TestHTTPBlockingOnlyFlowFailuresAndTurnAutoDismiss(t *testing.T) {
 				`SELECT resolution_state FROM flow_nodes WHERE id = ?;`, okNodeID).Scan(&resState); qerr != nil {
 				return false
 			}
-			return resState == flow.ResolutionAutoDismissed
+			if resState != flow.ResolutionAutoDismissed {
+				return false
+			}
+			// The node resolution and its outbox resolution are two separate writes, so wait
+			// for both before asserting below.
+			var resolvedAt sql.NullInt64
+			if qerr := env.store.Reader().QueryRowContext(ctx,
+				`SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = ?;`, "flow_node:"+okNodeID,
+			).Scan(&resolvedAt); qerr != nil {
+				return false
+			}
+			return resolvedAt.Valid
 		})
 		if got := nodeResolution(okNodeID); got != flow.ResolutionAutoDismissed {
 			t.Fatalf("%s resolution_state = %q, want %q", okNodeID, got, flow.ResolutionAutoDismissed)

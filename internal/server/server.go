@@ -188,10 +188,9 @@ type Server struct {
 	mcpStates        map[string]*mcp.SessionState
 	stagedSkillsDirs map[string]string
 
-	dispatchMu       sync.Mutex
-	dispatchGen      uint64
-	activeDispatches map[string]*activeDispatch
-	stoppingSessions map[string]int
+	// coord owns every per-session state guard: the ref-counted state-transition mutex
+	// (level 1) and the lock-free stop / active-dispatch plane (level 2).
+	coord SessionCoordinator
 
 	incidentMu sync.Mutex
 
@@ -350,8 +349,6 @@ func New(opts Options) (*Server, error) {
 		ipcTokens:             make(map[string]string),
 		mcpStates:             make(map[string]*mcp.SessionState),
 		stagedSkillsDirs:      make(map[string]string),
-		activeDispatches:      make(map[string]*activeDispatch),
-		stoppingSessions:      make(map[string]int),
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
 		staticCache:           make(map[string]cachedStaticAsset),
@@ -372,6 +369,7 @@ func New(opts Options) (*Server, error) {
 	s.extraPluginDirs = slices.Clone(opts.ExtraPluginDirs)
 	s.pluginBootFallbackError = opts.PluginBootFallbackError
 	s.credentialProbeClient = opts.CredentialProbeClient
+	s.coord = *newSessionCoordinator()
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
 	} else {
@@ -545,29 +543,22 @@ func (s *Server) applyRuntimeConcurrency(settings config.UserSettings) {
 }
 
 func (s *Server) hasActiveDispatch(sessionID string) bool {
-	s.dispatchMu.Lock()
-	active := s.activeDispatches[sessionID] != nil
-	s.dispatchMu.Unlock()
-	return active
+	return s.coord.ActiveDispatch(sessionID) != nil
 }
 
 func (s *Server) beginStoppingSession(sessionID string) {
-	s.dispatchMu.Lock()
-	if s.stoppingSessions == nil {
-		s.stoppingSessions = make(map[string]int)
-	}
-	s.stoppingSessions[sessionID]++
-	s.dispatchMu.Unlock()
+	s.coord.BeginStopping(sessionID)
 }
 
 func (s *Server) endStoppingSession(sessionID string) {
-	s.dispatchMu.Lock()
-	if n := s.stoppingSessions[sessionID]; n <= 1 {
-		delete(s.stoppingSessions, sessionID)
-	} else {
-		s.stoppingSessions[sessionID] = n - 1
-	}
-	s.dispatchMu.Unlock()
+	s.coord.EndStopping(sessionID)
+}
+
+// acquireSessionTransition takes the level-1 per-session state-transition mutex and returns
+// its release func. It is used for the short validate-and-apply critical section of an
+// attention_state transition and must never span an in-flight LLM turn.
+func (s *Server) acquireSessionTransition(sessionID string) func() {
+	return s.coord.AcquireTransition(sessionID)
 }
 
 func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
@@ -621,10 +612,7 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 	if s.bgCtx.Err() != nil {
 		return
 	}
-	s.dispatchMu.Lock()
-	skip := s.stoppingSessions[sessionID] > 0 || s.activeDispatches[sessionID] != nil
-	s.dispatchMu.Unlock()
-	if skip {
+	if s.coord.ShouldSkipWaitingExecClear(sessionID) {
 		return
 	}
 	row, err := s.loadSessionRow(s.bgCtx, sessionID)
@@ -661,49 +649,15 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 }
 
 func (s *Server) registerActiveDispatch(sessionID string) (context.Context, *activeDispatch) {
-	turnCtx, cancel := context.WithCancel(s.bgCtx)
-	s.dispatchMu.Lock()
-	if s.activeDispatches == nil {
-		s.activeDispatches = make(map[string]*activeDispatch)
-	}
-	prev := s.activeDispatches[sessionID]
-	s.dispatchGen++
-	d := &activeDispatch{
-		cancel: cancel,
-		done:   make(chan struct{}),
-		gen:    s.dispatchGen,
-	}
-	s.activeDispatches[sessionID] = d
-	s.dispatchMu.Unlock()
-	if prev != nil {
-		prev.cancel()
-	}
-	return turnCtx, d
+	return s.coord.RegisterActiveDispatch(sessionID, s.bgCtx)
 }
 
 func (s *Server) finishActiveDispatch(sessionID string, d *activeDispatch) {
-	if d == nil {
-		return
-	}
-	d.cancel()
-	s.dispatchMu.Lock()
-	if cur, ok := s.activeDispatches[sessionID]; ok && cur == d && cur.gen == d.gen {
-		delete(s.activeDispatches, sessionID)
-	}
-	s.dispatchMu.Unlock()
-	close(d.done)
+	s.coord.FinishActiveDispatch(sessionID, d)
 }
 
 func (s *Server) cancelActiveDispatchForStop(sessionID string) *activeDispatch {
-	s.dispatchMu.Lock()
-	d := s.activeDispatches[sessionID]
-	s.dispatchMu.Unlock()
-	if d == nil {
-		return nil
-	}
-	d.stoppedByCaller.Store(true)
-	d.cancel()
-	return d
+	return s.coord.CancelActiveDispatchForStop(sessionID)
 }
 
 // Handler returns the main HTTP/WS handler for /api/v1/* and optional embedded SPA assets,

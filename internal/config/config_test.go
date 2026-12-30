@@ -5898,3 +5898,277 @@ func TestUserSettingsAutoTitleIntervalAndTriggerSchedule(t *testing.T) {
 		}
 	})
 }
+
+// writeQuarantineCoreBundle writes a self-contained core config dir whose four routing roles resolve
+// against the core "core-acp" engine, plus optional slots that reference a plugin-provided engine.
+func writeQuarantineCoreBundle(t *testing.T, dir string, withPluginRefs bool) {
+	t.Helper()
+	extraDaemon := ""
+	optProfile := ""
+	modelEntry := ""
+	if withPluginRefs {
+		extraDaemon = `[learning]
+adjudicator_engine = "opt-acp"
+adjudicator_model = "opt-model"
+
+[quota.buckets.opt-bucket]
+monthly_token_limit = 1000
+fallback_engine = "opt-acp"
+`
+		optProfile = `
+[optional_profiles.opt_peer]
+engine = "opt-acp"
+model = "opt-model"
+behavior_profile = "base-prof"
+`
+		modelEntry = `
+[[models]]
+engine = "opt-acp"
+model = "opt-model"
+behavior_profile = "base-prof"
+`
+	}
+	writeMinimalCoreConfig(t, dir, extraDaemon)
+	// Append plugin-referencing routing sections after the minimal core routing.toml.
+	if withPluginRefs {
+		base, err := os.ReadFile(filepath.Join(dir, "routing.toml"))
+		if err != nil {
+			t.Fatalf("read routing.toml: %v", err)
+		}
+		writeFileStrict(t, filepath.Join(dir, "routing.toml"), string(base)+optProfile+modelEntry)
+	}
+}
+
+func writeQuarantineOptPlugin(t *testing.T, cfgDir string) {
+	t.Helper()
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "opt-plugin", "plugin.toml"), `id = "opt-plugin"
+version = "1.0.0"
+description = "Provides the opt-acp engine referenced by optional core slots"
+
+[engines.opt-acp]
+command = "${PLUGIN_DIR}/bin/opt-acp"
+args = ["acp"]
+unlimited_quota = true
+`)
+}
+
+func TestLoadConfigBundleWithPluginQuarantineKeepsDisabledPluginOff(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, true)
+	writeQuarantineOptPlugin(t, cfgDir)
+
+	overrides := map[string]bool{"opt-plugin": false}
+
+	// The strict loader must reject the bundle: routing still references the disabled plugin's engine.
+	if _, err := LoadConfigBundleWithPluginOverrides(cfgDir, nil, nil, overrides); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("strict load with opt-plugin disabled = %v, want ErrInvalidConfig", err)
+	}
+
+	bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, overrides)
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+	}
+	if diag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the strict failure plus quarantined slots")
+	}
+	if !strings.Contains(diag, "opt-acp") {
+		t.Fatalf("quarantine diagnostic = %q, want it to mention opt-acp", diag)
+	}
+
+	// The operator-disabled plugin stays off and contributes no engine.
+	if _, present := bundle.Engines.Engines["opt-acp"]; present {
+		t.Fatalf("quarantine bundle registered opt-acp from a disabled plugin")
+	}
+	var optState *LoadedPlugin
+	for i := range bundle.Plugins {
+		if bundle.Plugins[i].ID == "opt-plugin" {
+			optState = &bundle.Plugins[i]
+		}
+	}
+	if optState == nil {
+		t.Fatalf("quarantine bundle dropped opt-plugin metadata: %+v", bundle.Plugins)
+	}
+	if optState.Enabled {
+		t.Fatalf("quarantine bundle re-enabled opt-plugin (Enabled=true, want false)")
+	}
+	if optState.ProvidedEngines != nil && !slices.Contains(optState.ProvidedEngines, "opt-acp") {
+		t.Fatalf("opt-plugin ProvidedEngines = %v, want it to still advertise opt-acp", optState.ProvidedEngines)
+	}
+
+	// Only the slots that reference the disabled engine are isolated; every other slot keeps working.
+	wantSlots := []string{
+		"learning.adjudicator_engine",
+		"models.opt-acp/opt-model",
+		"optional_profiles.opt_peer",
+		"quota.buckets.opt-bucket.fallback_engine",
+	}
+	gotSlots := bundle.QuarantinedSlotNames()
+	if !slices.Equal(gotSlots, wantSlots) {
+		t.Fatalf("QuarantinedSlotNames() = %v, want %v", gotSlots, wantSlots)
+	}
+	for _, slot := range wantSlots {
+		if !strings.Contains(diag, slot) {
+			t.Fatalf("quarantine diagnostic = %q, want it to list quarantined slot %q", diag, slot)
+		}
+		if strings.TrimSpace(bundle.QuarantinedSlots[slot]) == "" {
+			t.Fatalf("QuarantinedSlots[%q] = empty, want a diagnostic reason", slot)
+		}
+	}
+	if _, ok := bundle.Engines.Engines["core-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the core-acp engine")
+	}
+	if len(bundle.Routing.Roles) != len(AllRequiredRoles) {
+		t.Fatalf("quarantine bundle role count = %d, want %d (roles resolve to core-acp and must stay intact)", len(bundle.Routing.Roles), len(AllRequiredRoles))
+	}
+	if _, ok := bundle.Routing.OptionalProfiles["opt_peer"]; ok {
+		t.Fatalf("quarantine bundle kept optional_profiles.opt_peer bound to a disabled plugin engine")
+	}
+	if len(bundle.Routing.Models) != 0 {
+		t.Fatalf("quarantine bundle kept %d model catalog entries bound to a disabled plugin engine", len(bundle.Routing.Models))
+	}
+	if bundle.Daemon.Learning.AdjudicatorEngine != "" {
+		t.Fatalf("quarantine bundle kept learning.adjudicator_engine = %q, want cleared", bundle.Daemon.Learning.AdjudicatorEngine)
+	}
+	if got := bundle.Daemon.Quota.Buckets["opt-bucket"].FallbackEngine; got != "" {
+		t.Fatalf("quarantine bundle kept quota.buckets.opt-bucket.fallback_engine = %q, want cleared", got)
+	}
+	if got := bundle.Daemon.Quota.Buckets["opt-bucket"].MonthlyTokenLimit; got != 1000 {
+		t.Fatalf("quarantine bundle dropped the quota bucket itself (monthly_token_limit = %d, want 1000)", got)
+	}
+}
+
+func TestLoadConfigBundleWithPluginQuarantineIsolatesEveryAffectedRole(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, false)
+	// req-plugin provides the engine every core routing role binds to.
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "req-plugin", "plugin.toml"), `id = "req-plugin"
+version = "1.0.0"
+description = "Provides the engine every core routing role binds to"
+
+[engines.req-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+	writeQuarantineOptPlugin(t, cfgDir)
+	base, err := os.ReadFile(filepath.Join(cfgDir, "routing.toml"))
+	if err != nil {
+		t.Fatalf("read routing.toml: %v", err)
+	}
+	writeFileStrict(t, filepath.Join(cfgDir, "routing.toml"), strings.ReplaceAll(string(base), `engine = "core-acp"`, `engine = "req-acp"`))
+
+	bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, map[string]bool{"req-plugin": false})
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+	}
+	if diag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the strict failure plus quarantined roles")
+	}
+	wantSlots := []string{"roles.architect", "roles.fast", "roles.implementer", "roles.reviewer"}
+	if got := bundle.QuarantinedSlotNames(); !slices.Equal(got, wantSlots) {
+		t.Fatalf("QuarantinedSlotNames() = %v, want %v", got, wantSlots)
+	}
+	if len(bundle.Routing.Roles) != 0 {
+		t.Fatalf("quarantine bundle kept %d roles bound to a disabled plugin engine", len(bundle.Routing.Roles))
+	}
+	if _, present := bundle.Engines.Engines["req-acp"]; present {
+		t.Fatalf("quarantine bundle registered req-acp from a disabled plugin")
+	}
+	// The independently enabled plugin still works.
+	if _, ok := bundle.Engines.Engines["opt-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the independently enabled opt-acp engine")
+	}
+	if catalog := bundle.ResolvedModelCatalog(); len(catalog) != 0 {
+		t.Fatalf("quarantine model catalog = %+v, want empty when every role is isolated", catalog)
+	}
+}
+
+func TestLoadConfigBundleWithPluginQuarantineStrictPathAndNoOverride(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, true)
+	writeQuarantineOptPlugin(t, cfgDir)
+
+	t.Run("clean bundle returns no diagnostic", func(t *testing.T) {
+		bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, map[string]bool{"opt-plugin": true})
+		if err != nil {
+			t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+		}
+		if diag != "" {
+			t.Fatalf("diagnostic = %q, want empty on a strictly valid bundle", diag)
+		}
+		if len(bundle.QuarantinedSlots) != 0 {
+			t.Fatalf("QuarantinedSlots = %+v, want empty", bundle.QuarantinedSlots)
+		}
+		if _, ok := bundle.Engines.Engines["opt-acp"]; !ok {
+			t.Fatalf("strict bundle is missing opt-acp")
+		}
+	})
+
+	t.Run("no operator override never quarantines", func(t *testing.T) {
+		// Break routing by dropping a required role, then verify quarantine is not applied without overrides.
+		base, rerr := os.ReadFile(filepath.Join(cfgDir, "routing.toml"))
+		if rerr != nil {
+			t.Fatalf("read routing.toml: %v", rerr)
+		}
+		broken := strings.Replace(string(base), "[roles.fast]", "[roles.fast-disabled]", 1)
+		writeFileStrict(t, filepath.Join(cfgDir, "routing.toml"), broken)
+		bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, nil)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("quarantine without overrides = %v, want ErrInvalidConfig", err)
+		}
+		if diag != "" {
+			t.Fatalf("diagnostic = %q, want empty on failure", diag)
+		}
+		if len(bundle.QuarantinedSlots) != 0 {
+			t.Fatalf("QuarantinedSlots = %+v, want empty on failure", bundle.QuarantinedSlots)
+		}
+	})
+}
+
+func TestLoadConfigBundleWithPluginQuarantineIsolatesBrokenEnabledPlugin(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, false)
+	writeQuarantineOptPlugin(t, cfgDir)
+	// broken-plugin is toggled on by the operator but its manifest is not valid TOML.
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "broken-plugin", "plugin.toml"), "id = \"broken-plugin\"\nthis is not toml [[[\n")
+
+	overrides := map[string]bool{"broken-plugin": true, "opt-plugin": false}
+	if _, err := LoadConfigBundleWithPluginOverrides(cfgDir, nil, nil, overrides); err == nil {
+		t.Fatalf("strict load with a broken plugin manifest = nil, want error")
+	}
+
+	bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, overrides)
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+	}
+	if diag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the broken plugin manifest failure")
+	}
+	brokenDir := filepath.Join(cfgDir, "plugins", "broken-plugin")
+	if _, ok := bundle.QuarantinedSlots["plugins."+brokenDir]; !ok {
+		t.Fatalf("QuarantinedSlots = %+v, want an entry for the broken plugin dir %s", bundle.QuarantinedSlots, brokenDir)
+	}
+	// The explicitly disabled plugin is still never re-enabled.
+	if _, present := bundle.Engines.Engines["opt-acp"]; present {
+		t.Fatalf("quarantine bundle registered opt-acp although opt-plugin is disabled")
+	}
+	for _, p := range bundle.Plugins {
+		if p.ID == "opt-plugin" && p.Enabled {
+			t.Fatalf("quarantine bundle re-enabled opt-plugin")
+		}
+		if p.ID == "broken-plugin" {
+			t.Fatalf("quarantine bundle registered broken-plugin although its manifest failed to parse")
+		}
+	}
+	// Core roles bound to the core engine still resolve.
+	if len(bundle.Routing.Roles) != len(AllRequiredRoles) {
+		t.Fatalf("quarantine bundle role count = %d, want %d", len(bundle.Routing.Roles), len(AllRequiredRoles))
+	}
+	if _, ok := bundle.Engines.Engines["core-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the core-acp engine")
+	}
+}

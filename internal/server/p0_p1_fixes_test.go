@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/quota"
@@ -2172,5 +2174,480 @@ func TestGetBlobStreamsLargeZstdAndSandboxedSVG(t *testing.T) {
 	}
 	if !bytes.Equal(gotSVG, svgPayload) {
 		t.Fatalf("svg body mismatch: got=%q want=%q", string(gotSVG), string(svgPayload))
+	}
+}
+
+// stormMutation describes one HTTP mutation of the Wave 2 concurrency storm together with
+// the only HTTP statuses that handler may answer while other mutations race on the same
+// session ID. Any 5xx or unlisted status is a concurrency defect.
+type stormMutation struct {
+	name   string
+	method string
+	path   string
+	body   map[string]any
+	allow  []int
+}
+
+type stormOutcome struct {
+	name     string
+	status   int
+	body     string
+	duration time.Duration
+	err      error
+}
+
+// stormRequest issues one HTTP request without touching testing.T so it is safe to call
+// from a worker goroutine, returning the status, raw body, and elapsed time.
+func stormRequest(client *http.Client, method, url string, body map[string]any) (int, string, time.Duration, error) {
+	var reader io.Reader
+	if body != nil {
+		raw, merr := json.Marshal(body)
+		if merr != nil {
+			return 0, "", 0, fmt.Errorf("marshal %s %s body: %w", method, url, merr)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, rerr := http.NewRequest(method, url, reader)
+	if rerr != nil {
+		return 0, "", 0, fmt.Errorf("new request %s %s: %w", method, url, rerr)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	start := time.Now()
+	resp, derr := client.Do(req)
+	elapsed := time.Since(start)
+	if derr != nil {
+		return 0, "", elapsed, fmt.Errorf("do %s %s: %w", method, url, derr)
+	}
+	data, readErr := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		return 0, "", elapsed, fmt.Errorf("read %s %s: %w", method, url, readErr)
+	}
+	if closeErr != nil {
+		return 0, "", elapsed, fmt.Errorf("close %s %s: %w", method, url, closeErr)
+	}
+	return resp.StatusCode, string(data), elapsed, nil
+}
+
+// steerQueueOrphans lists every *.queue file left in the runtime steer directory. A missing
+// directory means no worker ever materialised a steer queue, which is equally clean.
+func steerQueueOrphans(t *testing.T, steerDir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(steerDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatalf("read steer dir %s: %v", steerDir, err)
+	}
+	var orphans []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".queue") {
+			orphans = append(orphans, e.Name())
+		}
+	}
+	return orphans
+}
+
+// TestSessionCoordinatorConcurrentMutationsAndStopSLA proves the Wave 2 SessionCoordinator
+// invariants: the level-1 per-session transition mutex serialises state transitions and
+// reclaims its ref-counted guards, the level-2 fast path answers Stop inside the documented
+// 2.5s SLA even while the level-1 mutex is held, and a storm of concurrent HTTP mutations
+// against a single session ID yields only deterministic statuses with no 500s, no panics,
+// no deadlocks, no orphaned steer queue files, and no goroutine leak.
+func TestSessionCoordinatorConcurrentMutationsAndStopSLA(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": "Concurrency Storm"})
+	if st != http.StatusCreated {
+		t.Fatalf("create storm session status=%d body=%s", st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode storm session: %v body=%s", err, string(raw))
+	}
+	base := "/api/v1/sessions/" + sess.ID
+
+	// 1. Level-1 transition mutex: holders must never overlap and the guard map must drain
+	// back to zero once the last reference is released.
+	const guardWorkers = 12
+	var (
+		inCritical atomic.Int32
+		overlap    atomic.Bool
+		completed  atomic.Int32
+		guardWG    sync.WaitGroup
+	)
+	guardWG.Add(guardWorkers)
+	for i := 0; i < guardWorkers; i++ {
+		go func() {
+			defer guardWG.Done()
+			werr := env.server.coord.WithTransition(context.Background(), sess.ID, func(context.Context) error {
+				if inCritical.Add(1) != 1 {
+					overlap.Store(true)
+				}
+				// runtime.Gosched widens the critical section so an unserialised
+				// implementation reliably trips the overlap detector under -race.
+				for spin := 0; spin < 64; spin++ {
+					runtime.Gosched()
+				}
+				inCritical.Add(-1)
+				return nil
+			})
+			if werr != nil {
+				t.Errorf("WithTransition: %v", werr)
+				return
+			}
+			completed.Add(1)
+		}()
+	}
+	guardWG.Wait()
+	if overlap.Load() {
+		t.Fatalf("level-1 transition mutex overlapped: two holders entered the critical section concurrently")
+	}
+	if got := completed.Load(); got != guardWorkers {
+		t.Fatalf("completed transition holders = %d, want %d", got, guardWorkers)
+	}
+	requireEventually(t, 2*time.Second, "level-1 transition guards reclaimed", func() bool {
+		return env.server.coord.TransitionGuardCount() == 0
+	})
+
+	// 2. A waiter whose context is cancelled while the guard is held must return ctx.Err()
+	// without running fn and without leaking its guard reference.
+	heldRelease := env.server.coord.AcquireTransition(sess.ID)
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ranWhileHeld := false
+	waitErr := env.server.coord.WithTransition(cancelledCtx, sess.ID, func(context.Context) error {
+		ranWhileHeld = true
+		return nil
+	})
+	heldRelease()
+	if !errors.Is(waitErr, context.Canceled) {
+		t.Fatalf("WithTransition with cancelled context = %v, want context.Canceled", waitErr)
+	}
+	if ranWhileHeld {
+		t.Fatalf("WithTransition executed fn despite a cancelled context while the guard was held")
+	}
+	requireEventually(t, 2*time.Second, "guard reclaimed after cancelled waiter", func() bool {
+		return env.server.coord.TransitionGuardCount() == 0
+	})
+
+	// 3. Level-2 fast path: POST /stop must answer inside the 2.5s SLA even while the
+	// level-1 transition mutex is held by another caller.
+	client := &http.Client{Timeout: 20 * time.Second}
+	heldRelease = env.server.coord.AcquireTransition(sess.ID)
+	stopStatus, stopBody, stopElapsed, stopErr := stormRequest(client, http.MethodPost, env.ts.URL+base+"/stop", map[string]any{})
+	heldRelease()
+	if stopErr != nil {
+		t.Fatalf("POST /stop with held transition guard: %v", stopErr)
+	}
+	if stopStatus != http.StatusOK {
+		t.Fatalf("POST /stop with held transition guard status=%d body=%s", stopStatus, stopBody)
+	}
+	if stopElapsed >= stopSessionSLATimeout {
+		t.Fatalf("POST /stop took %s with the level-1 transition guard held, want < %s", stopElapsed, stopSessionSLATimeout)
+	}
+
+	// 4. Concurrent mutation storm against the same session ID.
+	mutationsFor := func(cardID string) []stormMutation {
+		return []stormMutation{
+			{name: "send", method: http.MethodPost, path: base + "/messages", body: map[string]any{"content": "storm send", "delivery": "send"}, allow: []int{http.StatusAccepted, http.StatusConflict}},
+			{name: "steer", method: http.MethodPost, path: base + "/messages", body: map[string]any{"content": "storm steer", "delivery": "steer"}, allow: []int{http.StatusOK, http.StatusAccepted, http.StatusConflict}},
+			{name: "queue", method: http.MethodPost, path: base + "/messages", body: map[string]any{"content": "storm queue", "delivery": "queue"}, allow: []int{http.StatusAccepted, http.StatusConflict}},
+			{name: "model", method: http.MethodPatch, path: base + "/model", body: map[string]any{"model_id": "model-a"}, allow: []int{http.StatusOK, http.StatusConflict}},
+			{name: "project", method: http.MethodPatch, path: base + "/project", body: map[string]any{"linked_project_ids": []string{"pf"}}, allow: []int{http.StatusOK, http.StatusConflict, http.StatusUnprocessableEntity}},
+			{name: "rewind_preview", method: http.MethodPost, path: base + "/rewind", body: map[string]any{"turn_seq": 1, "mode": "preview"}, allow: []int{http.StatusOK, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity}},
+			{name: "rewind_invalid_mode", method: http.MethodPost, path: base + "/rewind", body: map[string]any{"turn_seq": 1, "mode": "bogus"}, allow: []int{http.StatusBadRequest, http.StatusConflict}},
+			{name: "handoff_reply", method: http.MethodPost, path: base + "/handoff-reply", body: map[string]any{"card_id": cardID, "reply_id": "err"}, allow: []int{http.StatusOK, http.StatusConflict}},
+			{name: "stop", method: http.MethodPost, path: base + "/stop", body: map[string]any{}, allow: []int{http.StatusOK}},
+		}
+	}
+
+	runRound := func(cardID string) {
+		mutations := mutationsFor(cardID)
+		outcomes := make([]stormOutcome, len(mutations))
+		var roundWG sync.WaitGroup
+		roundWG.Add(len(mutations))
+		for i, m := range mutations {
+			go func(idx int, m stormMutation) {
+				defer roundWG.Done()
+				status, body, dur, err := stormRequest(client, m.method, env.ts.URL+m.path, m.body)
+				outcomes[idx] = stormOutcome{name: m.name, status: status, body: body, duration: dur, err: err}
+			}(i, m)
+		}
+		roundWG.Wait()
+		handoffWins := 0
+		for i, m := range mutations {
+			got := outcomes[i]
+			if got.err != nil {
+				t.Fatalf("round %s %s failed: %v", cardID, m.name, got.err)
+			}
+			if got.status >= http.StatusInternalServerError {
+				t.Fatalf("round %s %s returned %d; concurrent mutations must never surface 5xx: %s", cardID, m.name, got.status, got.body)
+			}
+			if !slices.Contains(m.allow, got.status) {
+				t.Fatalf("round %s %s returned %d, want one of %v: %s", cardID, m.name, got.status, m.allow, got.body)
+			}
+			if m.name == "handoff_reply" && got.status == http.StatusOK {
+				handoffWins++
+			}
+			if m.name == "stop" && got.duration >= stopSessionSLATimeout {
+				t.Fatalf("round %s POST /stop took %s, want < %s", cardID, got.duration, stopSessionSLATimeout)
+			}
+		}
+		if handoffWins != 1 {
+			t.Fatalf("round %s handoff-reply CAS wins = %d, want exactly 1 (losers must answer 409)", cardID, handoffWins)
+		}
+	}
+
+	// Warm-up round establishes lazily started goroutines before the leak baseline is taken.
+	seedHandoffTestCard(t, env, sess.ID, "card-storm-warm", "testprobe ok")
+	runRound("card-storm-warm")
+	client.CloseIdleConnections()
+	requireEventually(t, 2*time.Second, "warm-up round settled", func() bool {
+		return env.server.coord.TransitionGuardCount() == 0
+	})
+	baselineGoroutines := runtime.NumGoroutine()
+
+	const stormRounds = 3
+	for r := 0; r < stormRounds; r++ {
+		cardID := fmt.Sprintf("card-storm-%d", r)
+		seedHandoffTestCard(t, env, sess.ID, cardID, "testprobe ok")
+		runRound(cardID)
+	}
+
+	// 5. Post-settle invariants: guards reclaimed, stop markers drained, steer dir clean,
+	// session idle without an execution lease, and no goroutine leak.
+	requireEventually(t, 5*time.Second, "transition guards reclaimed after storm", func() bool {
+		return env.server.coord.TransitionGuardCount() == 0
+	})
+	if env.server.coord.IsStopping(sess.ID) {
+		t.Fatalf("stop marker still active for %s after the storm settled", sess.ID)
+	}
+	if orphans := steerQueueOrphans(t, filepath.Join(env.runDir, "steer")); len(orphans) != 0 {
+		t.Fatalf("orphaned steer queue files after stop: %v", orphans)
+	}
+	var state, lease string
+	if err := env.store.Reader().QueryRow(
+		`SELECT attention_state, COALESCE(execution_lease_id, '') FROM sessions WHERE id = ?;`, sess.ID,
+	).Scan(&state, &lease); err != nil {
+		t.Fatalf("load post-storm session state: %v", err)
+	}
+	if state != "idle" || lease != "" {
+		t.Fatalf("post-storm session state = %q lease=%q, want idle with no execution lease", state, lease)
+	}
+	client.CloseIdleConnections()
+	requireEventually(t, 5*time.Second, "no goroutine leak after storm", func() bool {
+		return runtime.NumGoroutine() <= baselineGoroutines+8
+	})
+}
+
+// unifiedSteerExecutor is a deterministic NodeExecutor registered under a custom flow node kind
+// so unified node-action dispatch can be asserted end-to-end without touching real ACP workers,
+// git worktrees, or the exec backend.
+type unifiedSteerExecutor struct {
+	kind   string
+	mu     sync.Mutex
+	steers []string
+	execs  int
+}
+
+func (u *unifiedSteerExecutor) Kind() string { return u.kind }
+
+func (u *unifiedSteerExecutor) Execute(_ context.Context, _ flow.NodeExecContext) flow.NodeOutcome {
+	u.mu.Lock()
+	u.execs++
+	u.mu.Unlock()
+	return flow.NodeOutcome{Status: "done", OutputExcerpt: "ok"}
+}
+
+func (u *unifiedSteerExecutor) Steer(_ context.Context, _ string, _ flow.NodeView, text string) (acp.DeliveryResult, error) {
+	u.mu.Lock()
+	u.steers = append(u.steers, text)
+	u.mu.Unlock()
+	return acp.DeliveryResult{Mode: "steer", QueueID: "q-unified"}, nil
+}
+
+func (u *unifiedSteerExecutor) Stop(_ context.Context, _ string, _ flow.NodeView) error { return nil }
+
+func (u *unifiedSteerExecutor) capturedSteers() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return slices.Clone(u.steers)
+}
+
+func (u *unifiedSteerExecutor) execCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.execs
+}
+
+// TestUnifiedFlowNodeActionRoutes verifies that POST .../nodes/{node_id}/action and the
+// per-action sub-routes (/steer, /ack, /retry, /skip, /cancel) all funnel through the single
+// ExecuteNodeAction dispatch, so shared input validation, the strict action allowlist, and
+// secret scrubbing of steer text exist in exactly one place.
+func TestUnifiedFlowNodeActionRoutes(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	steerExec := &unifiedSteerExecutor{kind: "unified-steer"}
+	eng, err := flow.NewFlowEngine(env.store,
+		flow.WithClock(env.clock),
+		flow.WithWorktreesRoot(filepath.Join(env.dataDir, "worktrees")),
+		flow.WithNodeExecutor(steerExec),
+	)
+	if err != nil {
+		t.Fatalf("new flow engine: %v", err)
+	}
+	env.server.flow = eng
+
+	// Each mutating run below holds exactly one node, so a skip/retry never leaves a queued
+	// sibling behind that would trigger an async resume while later assertions run.
+	createRun := func(runID string, nodeIDs ...string) {
+		t.Helper()
+		nodes := make([]map[string]any, 0, len(nodeIDs))
+		for _, id := range nodeIDs {
+			nodes = append(nodes, map[string]any{"id": id, "kind": steerExec.kind, "title": id})
+		}
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+			"id":    runID,
+			"title": "Unified " + runID,
+			"nodes": nodes,
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create %s status=%d body=%s", runID, st, string(raw))
+		}
+	}
+	createRun("flow-unified-steer", "n-steer", "n-steer2")
+	createRun("flow-unified-ack", "n-ack")
+	createRun("flow-unified-ack-sub", "n-ack-sub")
+	createRun("flow-unified-retry", "n-retry")
+	createRun("flow-unified-retry-sub", "n-retry-sub")
+	createRun("flow-unified-legacy-skip", "n-legacy")
+
+	nodeAction := func(runID, nodeID, suffix string) string {
+		return "/api/v1/flows/" + runID + "/nodes/" + nodeID + "/" + suffix
+	}
+
+	// 1. Unified /action steer scrubs credentials before the engine ever sees the text.
+	st, raw := env.doJSON(http.MethodPost, nodeAction("flow-unified-steer", "n-steer", "action"), map[string]any{
+		"action": "steer",
+		"text":   "deploy with Authorization: Bearer sk-unified-secret-123 now",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("/action steer status=%d body=%s", st, string(raw))
+	}
+	if !strings.Contains(string(raw), `"action":"steer"`) || !strings.Contains(string(raw), `"delivery":"steer"`) ||
+		!strings.Contains(string(raw), `"queue_id":"q-unified"`) {
+		t.Fatalf("/action steer payload mismatch: %s", string(raw))
+	}
+
+	// 2. Legacy /steer sub-route defaults to the steer action and shares the same scrubbing.
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-steer", "n-steer2", "steer"), map[string]any{
+		"text": "sub route steer ghp_unifiedsecret1234567890",
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"delivery":"steer"`) {
+		t.Fatalf("/steer sub-route status=%d body=%s", st, string(raw))
+	}
+	steers := steerExec.capturedSteers()
+	if len(steers) != 2 {
+		t.Fatalf("captured steers = %d, want 2 (%v)", len(steers), steers)
+	}
+	if steers[0] != "deploy with Authorization: Bearer [REDACTED] now" {
+		t.Fatalf("unified steer text not scrubbed: %q", steers[0])
+	}
+	if strings.Contains(steers[1], "ghp_unifiedsecret1234567890") || !strings.Contains(steers[1], "[REDACTED]") {
+		t.Fatalf("sub-route steer text not scrubbed: %q", steers[1])
+	}
+
+	// 3. /action skip -> /action ack, then /action skip -> legacy bodyless /ack.
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-ack", "n-ack", "action"), map[string]any{"action": "skip"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"skipped":true`) {
+		t.Fatalf("/action skip status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-ack", "n-ack", "action"), map[string]any{"action": "ack"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"acked":true`) ||
+		!strings.Contains(string(raw), `"resolution_state":"acked"`) ||
+		!strings.Contains(string(raw), `"run_id":"flow-unified-ack"`) || !strings.Contains(string(raw), `"node_id":"n-ack"`) {
+		t.Fatalf("/action ack status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-ack-sub", "n-ack-sub", "action"), map[string]any{"action": "skip"})
+	if st != http.StatusOK {
+		t.Fatalf("/action skip (ack-sub run) status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-ack-sub", "n-ack-sub", "ack"), map[string]any{})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"resolution_state":"acked"`) {
+		t.Fatalf("/ack sub-route status=%d body=%s", st, string(raw))
+	}
+	// Legacy /ack must still reject a non-object body with 400.
+	st, raw = env.doRawJSON(http.MethodPost, nodeAction("flow-unified-ack-sub", "n-ack-sub", "ack"), "null", nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("legacy /ack literal null status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+
+	// 4. /action cancel -> /action retry, then retry on the completed node is a 409.
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-retry", "n-retry", "action"), map[string]any{"action": "cancel"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"canceled":true`) {
+		t.Fatalf("/action cancel status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-retry", "n-retry", "action"), map[string]any{"action": "retry"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"action":"retry"`) || !strings.Contains(string(raw), `"node":`) {
+		t.Fatalf("/action retry status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-retry", "n-retry", "action"), map[string]any{"action": "retry"})
+	if st != http.StatusConflict {
+		t.Fatalf("retry on done node status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_node_state")
+
+	// 5. /cancel and /retry sub-routes route through the same dispatch.
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-retry-sub", "n-retry-sub", "cancel"), map[string]any{})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"canceled":true`) {
+		t.Fatalf("/cancel sub-route status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-retry-sub", "n-retry-sub", "retry"), map[string]any{})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"action":"retry"`) {
+		t.Fatalf("/retry sub-route status=%d body=%s", st, string(raw))
+	}
+	// Both retries (unified /action and the /retry sub-route) executed exactly once each.
+	if got := steerExec.execCount(); got != 2 {
+		t.Fatalf("retried node executions = %d, want 2", got)
+	}
+
+	// 6. Legacy /steer body action override still selects skip (backwards compatible).
+	st, raw = env.doJSON(http.MethodPost, nodeAction("flow-unified-legacy-skip", "n-legacy", "steer"), map[string]any{"action": "skip"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"skipped":true`) {
+		t.Fatalf("legacy /steer action override status=%d body=%s", st, string(raw))
+	}
+
+	// 7. Shared validation: unknown action, missing action, missing steer text, blank body.
+	invalidCases := []struct {
+		name   string
+		path   string
+		raw    string
+		status int
+		code   string
+	}{
+		{"action unknown", nodeAction("flow-unified-steer", "n-steer", "action"), `{"action":"explode"}`, http.StatusBadRequest, "bad_request"},
+		{"action missing", nodeAction("flow-unified-steer", "n-steer", "action"), `{"text":"hi"}`, http.StatusBadRequest, "bad_request"},
+		{"steer text missing", nodeAction("flow-unified-steer", "n-steer", "action"), `{"action":"steer"}`, http.StatusBadRequest, "bad_request"},
+		{"steer text blank", nodeAction("flow-unified-steer", "n-steer", "steer"), `{"text":"   "}`, http.StatusBadRequest, "bad_request"},
+		{"steer sub-route bogus action", nodeAction("flow-unified-steer", "n-steer", "steer"), `{"action":"bogus"}`, http.StatusBadRequest, "bad_request"},
+		{"action body empty", nodeAction("flow-unified-steer", "n-steer", "action"), ``, http.StatusBadRequest, "bad_request"},
+		{"unknown node", nodeAction("flow-unified-steer", "n-missing", "action"), `{"action":"skip"}`, http.StatusNotFound, "not_found"},
+		{"unknown run", nodeAction("flow-unified-missing", "n-steer", "action"), `{"action":"ack"}`, http.StatusNotFound, "not_found"},
+		{"ack on queued node", nodeAction("flow-unified-steer", "n-steer", "action"), `{"action":"ack"}`, http.StatusConflict, "invalid_node_state"},
+	}
+	for _, tc := range invalidCases {
+		st, raw = env.doRawJSON(http.MethodPost, tc.path, tc.raw, nil)
+		if st != tc.status {
+			t.Fatalf("%s: status=%d want %d body=%s", tc.name, st, tc.status, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, tc.code)
+	}
+	if got := len(steerExec.capturedSteers()); got != 2 {
+		t.Fatalf("invalid requests delivered %d extra steers, want 0 (total 2)", got-2)
 	}
 }

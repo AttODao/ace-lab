@@ -5085,3 +5085,479 @@ func TestRunTurnTimeoutStartsAfterSubprocessPermitAcquisition(t *testing.T) {
 		t.Fatalf("parent ctx unexpectedly done: %v", ctx.Err())
 	}
 }
+
+// countSteerQueueFiles returns how many unconsumed <acpSessionID>.queue artifacts remain
+// under steerDir. It is the leak assertion for the StopSession / Steer atomicity tests.
+func countSteerQueueFiles(t *testing.T, steerDir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(steerDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		t.Fatalf("read steer dir %s: %v", steerDir, err)
+	}
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".queue") {
+			n++
+		}
+	}
+	return n
+}
+
+// Wave 2: the SIGTERM grace must stay strictly below the StopSession SLA so a worker that
+// ignores SIGTERM is still escalated to SIGKILL and reaped inside the documented 2.5s budget.
+func TestWave2SIGTERMGraceStrictlyBelowStopSLA(t *testing.T) {
+	if DefaultSIGTERMGrace <= 0 {
+		t.Fatalf("DefaultSIGTERMGrace = %v, want > 0", DefaultSIGTERMGrace)
+	}
+	if DefaultStopSLA <= 0 {
+		t.Fatalf("DefaultStopSLA = %v, want > 0", DefaultStopSLA)
+	}
+	if !(DefaultSIGTERMGrace < DefaultStopSLA) {
+		t.Fatalf("DefaultSIGTERMGrace = %v, want strictly less than DefaultStopSLA = %v", DefaultSIGTERMGrace, DefaultStopSLA)
+	}
+	// The remaining budget has to cover SIGKILL escalation plus reap, not just the grace.
+	if slack := DefaultStopSLA - DefaultSIGTERMGrace; slack < 200*time.Millisecond {
+		t.Fatalf("StopSession slack after SIGTERM grace = %v, want >= 200ms for SIGKILL escalation and reap", slack)
+	}
+}
+
+// Wave 2: TurnController step budget, one-shot 80% advisory, fail-closed exhaustion,
+// exempt swarm board tools, soft-deadline pre-warning plus wrap-up gate, and monotonic
+// high-water usage accounting must all agree.
+func TestWave2TurnControllerBudgetWarnExhaustExemptWrapUpAndUsage(t *testing.T) {
+	base := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+	now := base
+	ctl := NewTurnController(TurnBudget{
+		MaxToolSteps:  5,
+		Deadline:      base.Add(100 * time.Second),
+		WrapUpMargin:  20 * time.Second,
+		IsSwarmWorker: true,
+		Now:           func() time.Time { return now },
+	})
+
+	// BudgetActive is gated on IsSwarmWorker; a non-worker turn must never be gated.
+	idle := NewTurnController(TurnBudget{MaxToolSteps: 5, Deadline: base.Add(100 * time.Second), WrapUpMargin: 20 * time.Second})
+	if idle.BudgetActive() {
+		t.Fatal("BudgetActive() = true for a non-swarm-worker turn, want false")
+	}
+	if !ctl.BudgetActive() {
+		t.Fatal("BudgetActive() = false for a swarm worker with a step budget, want true")
+	}
+	if got := ctl.EffectiveMaxSteps(false); got != 5 {
+		t.Fatalf("EffectiveMaxSteps(false) = %d, want 5", got)
+	}
+
+	// Steps 1..3 charge silently: 3 of 5 is below the 4/5 (80%) advisory threshold and is
+	// not the final step.
+	for i := 1; i <= 3; i++ {
+		allowed, reason := ctl.CheckToolStep("ace_shell")
+		if !allowed {
+			t.Fatalf("CheckToolStep step %d denied: %s", i, reason)
+		}
+		if got := ctl.ToolSteps(); got != i {
+			t.Fatalf("ToolSteps after step %d = %d, want %d", i, got, i)
+		}
+		if notices := ctl.TakeNotices(); len(notices) != 0 {
+			t.Fatalf("unexpected notices after step %d: %v", i, notices)
+		}
+	}
+
+	// Step 4 crosses the 80% threshold AND is the final step: both advisories fire exactly once.
+	if allowed, reason := ctl.CheckToolStep("ace_shell"); !allowed {
+		t.Fatalf("CheckToolStep step 4 denied: %s", reason)
+	}
+	notices := ctl.TakeNotices()
+	if len(notices) != 2 {
+		t.Fatalf("notices after step 4 = %v, want 2 (80%% advisory + final-step advisory)", notices)
+	}
+	if !strings.Contains(notices[0], "4 of 5 tool steps used") {
+		t.Fatalf("80%% advisory = %q, want it to report 4 of 5 tool steps", notices[0])
+	}
+	if !strings.Contains(notices[1], "1 final step remaining") {
+		t.Fatalf("final-step advisory = %q, want it to report one remaining step", notices[1])
+	}
+	if again := ctl.TakeNotices(); len(again) != 0 {
+		t.Fatalf("TakeNotices is not one-shot: second drain returned %v", again)
+	}
+
+	// Step 5 is the last permitted step.
+	if allowed, reason := ctl.CheckToolStep("ace_shell"); !allowed {
+		t.Fatalf("CheckToolStep step 5 denied: %s", reason)
+	}
+	// Step 6 is fail-closed: the budget is spent and no further charge is recorded.
+	allowed, reason := ctl.CheckToolStep("ace_shell")
+	if allowed {
+		t.Fatal("CheckToolStep past budget allowed, want fail-closed denial")
+	}
+	if !strings.Contains(reason, "max_tool_steps (5) reached") {
+		t.Fatalf("exhaustion reason = %q, want it to report max_tool_steps (5) reached", reason)
+	}
+	if got := ctl.ToolSteps(); got != 5 {
+		t.Fatalf("ToolSteps after denial = %d, want 5 (denied calls must not be charged)", got)
+	}
+
+	// Exempt swarm board tools stay allowed after exhaustion, are never charged, and match
+	// both the bare and MCP-namespaced spellings.
+	for _, tool := range []string{"ace_swarm_post", "ace_swarm_board", "mcp__swarm__ace_swarm_post", "MCP__SWARM__ACE_SWARM_BOARD"} {
+		ok, why := ctl.CheckToolStep(tool)
+		if !ok {
+			t.Fatalf("exempt tool %q denied after exhaustion: %s", tool, why)
+		}
+	}
+	if got := ctl.ToolSteps(); got != 5 {
+		t.Fatalf("ToolSteps after exempt tools = %d, want 5 (exempt tools are never charged)", got)
+	}
+
+	// Soft deadline: 55s of the 100s budget consumed leaves 45s, still outside the 2x
+	// pre-warning window (40s), so nothing fires yet.
+	now = base.Add(55 * time.Second)
+	if triggered, rem := ctl.CheckSoftDeadline(now); triggered || rem != 0 {
+		t.Fatalf("CheckSoftDeadline at 45s remaining = (%v, %d), want (false, 0)", triggered, rem)
+	}
+	if ctl.InWrapUp() {
+		t.Fatal("InWrapUp() = true at 45s remaining, want false")
+	}
+	if n := ctl.TakeNotices(); len(n) != 0 {
+		t.Fatalf("unexpected notices at 45s remaining: %v", n)
+	}
+
+	// 65s consumed leaves 35s: inside the 2x pre-warning window but above the wrap-up
+	// margin, so a one-shot pre-warning is queued and wrap-up has NOT opened.
+	now = base.Add(65 * time.Second)
+	if triggered, rem := ctl.CheckSoftDeadline(now); triggered || rem != 0 {
+		t.Fatalf("CheckSoftDeadline at 35s remaining = (%v, %d), want (false, 0)", triggered, rem)
+	}
+	if ctl.InWrapUp() {
+		t.Fatal("InWrapUp() = true at 35s remaining, want false")
+	}
+	preWarn := ctl.TakeNotices()
+	if len(preWarn) != 1 || !strings.Contains(preWarn[0], "~35s remaining") {
+		t.Fatalf("soft-deadline pre-warning = %v, want one notice reporting ~35s remaining", preWarn)
+	}
+	if again := ctl.TakeNotices(); len(again) != 0 {
+		t.Fatalf("soft-deadline pre-warning is not one-shot: second drain returned %v", again)
+	}
+
+	// 85s consumed leaves 15s: the wrap-up window is open and every non-exempt tool is
+	// denied with the wrap-up reason, while ace_swarm_post remains allowed.
+	now = base.Add(85 * time.Second)
+	triggered, rem := ctl.CheckSoftDeadline(now)
+	if !triggered || rem != 15 {
+		t.Fatalf("CheckSoftDeadline at 15s remaining = (%v, %d), want (true, 15)", triggered, rem)
+	}
+	if !ctl.InWrapUp() {
+		t.Fatal("InWrapUp() = false after the wrap-up gate fired")
+	}
+	if allowed, why := ctl.CheckToolStep("ace_edit"); allowed {
+		t.Fatalf("CheckToolStep in wrap-up allowed ace_edit (reason %q), want denial", why)
+	} else if !strings.Contains(why, "time budget wrap-up (15s remaining)") {
+		t.Fatalf("wrap-up denial reason = %q, want it to report the wrap-up window", why)
+	}
+	if allowed, why := ctl.CheckToolStep("ace_swarm_post"); !allowed {
+		t.Fatalf("ace_swarm_post denied during wrap-up: %s", why)
+	}
+	if !ctl.IsWrapUpAllowedTool("ace_swarm_post") || !ctl.IsWrapUpAllowedTool("mcp__swarm__ace_swarm_post") {
+		t.Fatal("IsWrapUpAllowedTool rejected ace_swarm_post (bare or namespaced), want allowed")
+	}
+	if ctl.IsWrapUpAllowedTool("ace_swarm_board") {
+		t.Fatal("IsWrapUpAllowedTool accepted ace_swarm_board during wrap-up, want denied")
+	}
+
+	// Monotonic high-water usage: additive reports accumulate, and zero, negative,
+	// duplicated, or out-of-order reports can never move the totals backwards.
+	tot := ctl.RecordUsage(100, 40, 10, 0.5)
+	want := TurnUsageTotals{InputTokens: 100, OutputTokens: 40, CachedReadTokens: 10, TotalTokens: 140, CostUSD: 0.5}
+	if tot != want {
+		t.Fatalf("RecordUsage after first report = %+v, want %+v", tot, want)
+	}
+	tot = ctl.RecordUsage(50, 10, 5, 0.25)
+	want = TurnUsageTotals{InputTokens: 150, OutputTokens: 50, CachedReadTokens: 15, TotalTokens: 200, CostUSD: 0.75}
+	if tot != want {
+		t.Fatalf("RecordUsage after second report = %+v, want %+v", tot, want)
+	}
+	if tot.TotalTokens != tot.InputTokens+tot.OutputTokens {
+		t.Fatalf("TotalTokens = %d, want InputTokens+OutputTokens = %d", tot.TotalTokens, tot.InputTokens+tot.OutputTokens)
+	}
+	tot = ctl.RecordUsage(-500, -500, -500, -9.0)
+	if tot != want {
+		t.Fatalf("RecordUsage with negative deltas regressed to %+v, want %+v", tot, want)
+	}
+	tot = ctl.RecordUsage(0, 0, 0, 0)
+	if tot != want {
+		t.Fatalf("RecordUsage with zero deltas changed totals to %+v, want %+v", tot, want)
+	}
+	if snap := ctl.Usage(); snap != want {
+		t.Fatalf("Usage() = %+v, want %+v (must match the last reconciled totals)", snap, want)
+	}
+
+	// ResetSteps clears the step budget and its one-shot advisories for a retried attempt
+	// while preserving the turn's usage totals.
+	ctl.ResetSteps()
+	if got := ctl.ToolSteps(); got != 0 {
+		t.Fatalf("ToolSteps after ResetSteps = %d, want 0", got)
+	}
+	if got := ctl.Usage(); got != want {
+		t.Fatalf("Usage() after ResetSteps = %+v, want %+v (usage must survive a retry)", got, want)
+	}
+	if allowed, reason := ctl.CheckToolStep("ace_shell"); allowed {
+		t.Fatal("CheckToolStep allowed a step while the wrap-up window is still open, want denial")
+	} else if !strings.Contains(reason, "time budget wrap-up") {
+		t.Fatalf("post-reset denial reason = %q, want the wrap-up window to still gate the turn", reason)
+	}
+}
+
+// Wave 2: StopSession and Steer are serialized by ms.steerMu, so once the stop window is
+// open a concurrent Steer aborts with ErrSessionStopping instead of inserting a rogue
+// prompt_queue row or writing an orphaned .queue file after the driver was detached.
+func TestWave2ConcurrentStopSessionVsSteerAtomicity(t *testing.T) {
+	ctx := context.Background()
+	prof := defaultProfile()
+
+	t.Run("steer-during-open-stop-window", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 2, 3, 0, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+		steerDir := filepath.Join(runtimeDir, "steer")
+		sid := "s-w2-stop-window"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		promptEntered := make(chan struct{})
+		releasePrompt := make(chan struct{})
+		driverTouched := make(chan struct{})
+		var promptOnce, touchOnce sync.Once
+		drv := &funcDriver{
+			clock: fc,
+			onSteer: func(sctx context.Context, acpSID, text string) (bool, error) {
+				if err := EnqueueSteer(sctx, steerDir, acpSID, text); err != nil {
+					return false, err
+				}
+				return true, nil
+			},
+			onCancel: func(string) error {
+				touchOnce.Do(func() { close(driverTouched) })
+				return nil
+			},
+			onClose: func() { touchOnce.Do(func() { close(driverTouched) }) },
+			onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				promptOnce.Do(func() { close(promptEntered) })
+				<-releasePrompt
+				return SessionPromptResult{Text: "canceled", StopReason: "cancelled"}, nil
+			},
+		}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+			ModelID:      "m1",
+			Profile:      prof,
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			SteerDir:     steerDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		turnDone := make(chan error, 1)
+		go func() {
+			_, terr := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "work"})
+			turnDone <- terr
+		}()
+		select {
+		case <-promptEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("turn never reached the prompt")
+		}
+
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- mgr.StopSession(ctx, sid) }()
+
+		// StopSession opens the stop window and detaches the driver BEFORE it touches the
+		// driver, so observing the driver teardown proves the window is already open.
+		select {
+		case <-driverTouched:
+		case <-time.After(10 * time.Second):
+			t.Fatal("StopSession never reached driver teardown")
+		}
+
+		dr, serr := mgr.Steer(ctx, sid, "steer during stop")
+		if !errors.Is(serr, ErrSessionStopping) {
+			t.Fatalf("Steer during the stop window = (%+v, %v), want ErrSessionStopping", dr, serr)
+		}
+		if dr.Mode != "" || dr.QueueID != "" {
+			t.Fatalf("Steer during the stop window returned a delivery result %+v, want the zero value", dr)
+		}
+
+		var rows int
+		if err := store.Reader().QueryRow(`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sid).Scan(&rows); err != nil {
+			t.Fatalf("count prompt_queue rows: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("prompt_queue rows during the stop window = %d, want 0 (rogue insert)", rows)
+		}
+		if leaked := countSteerQueueFiles(t, steerDir); leaked != 0 {
+			t.Fatalf("leaked .queue files during the stop window = %d, want 0", leaked)
+		}
+
+		close(releasePrompt)
+		select {
+		case serr := <-stopDone:
+			if serr != nil {
+				t.Fatalf("StopSession returned %v, want nil", serr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("StopSession never returned after the turn unwound")
+		}
+		select {
+		case terr := <-turnDone:
+			// StopSession cancels the turn context, so context.Canceled is the expected outcome.
+			if terr != nil && !errors.Is(terr, context.Canceled) {
+				t.Fatalf("RunTurn returned %v after the stop, want nil or context.Canceled", terr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("RunTurn never returned after the stop")
+		}
+		if leaked := countSteerQueueFiles(t, steerDir); leaked != 0 {
+			t.Fatalf("leaked .queue files after StopSession = %d, want 0", leaked)
+		}
+	})
+
+	t.Run("concurrent-stop-and-steer-storm", func(t *testing.T) {
+		const iterations = 4
+		const steerers = 8
+
+		for iter := 0; iter < iterations; iter++ {
+			base, runtimeDir, worktree := newIsolatedEnv(t)
+			fc := config.NewFakeClock(time.Date(2026, 12, 2, 4, iter, 0, 0, time.UTC))
+			store, bs := openACPStore(t, base, fc)
+			steerDir := filepath.Join(runtimeDir, "steer")
+			sid := fmt.Sprintf("s-w2-storm-%d", iter)
+			seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+			promptEntered := make(chan struct{})
+			var promptOnce sync.Once
+			drv := &funcDriver{
+				clock: fc,
+				onSteer: func(sctx context.Context, acpSID, text string) (bool, error) {
+					if err := EnqueueSteer(sctx, steerDir, acpSID, text); err != nil {
+						return false, err
+					}
+					return true, nil
+				},
+				onPrompt: func(pctx context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+					promptOnce.Do(func() { close(promptEntered) })
+					<-pctx.Done()
+					return SessionPromptResult{Text: "cancelled", StopReason: "cancelled"}, nil
+				},
+			}
+			mgr := NewWorkerManager(
+				WithStore(store),
+				WithBlobStore(bs),
+				WithClock(fc),
+				WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+					return drv, nil
+				}),
+			)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:    sid,
+				EngineID:     "eng-stub",
+				EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+				ModelID:      "m1",
+				Profile:      prof,
+				WorktreePath: worktree,
+				RuntimeDir:   runtimeDir,
+				SteerDir:     steerDir,
+			}); err != nil {
+				t.Fatalf("iter %d: RegisterSession(%s): %v", iter, sid, err)
+			}
+
+			turnDone := make(chan error, 1)
+			go func() {
+				_, terr := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "work"})
+				turnDone <- terr
+			}()
+			select {
+			case <-promptEntered:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iter %d: turn never reached the prompt", iter)
+			}
+
+			var (
+				ledgerMu     sync.Mutex
+				stopFinished bool
+				queueResults int
+				rogueQueue   int
+				badErrors    []error
+			)
+			var wg sync.WaitGroup
+			for i := 0; i < steerers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					dr, serr := mgr.Steer(ctx, sid, "concurrent steer")
+					ledgerMu.Lock()
+					defer ledgerMu.Unlock()
+					switch {
+					case serr == nil && dr.Mode == "queue":
+						// A queue insert is only legitimate once the stop window has closed.
+						if !stopFinished {
+							rogueQueue++
+						}
+						queueResults++
+					case serr != nil && !errors.Is(serr, ErrSessionStopping):
+						badErrors = append(badErrors, serr)
+					}
+				}()
+			}
+
+			if serr := mgr.StopSession(ctx, sid); serr != nil {
+				t.Fatalf("iter %d: StopSession returned %v, want nil", iter, serr)
+			}
+			ledgerMu.Lock()
+			stopFinished = true
+			ledgerMu.Unlock()
+
+			wg.Wait()
+			select {
+			case terr := <-turnDone:
+				// StopSession cancels the turn context, so context.Canceled is the expected outcome.
+				if terr != nil && !errors.Is(terr, context.Canceled) {
+					t.Fatalf("iter %d: RunTurn returned %v after the stop, want nil or context.Canceled", iter, terr)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iter %d: RunTurn never returned after the stop", iter)
+			}
+
+			if len(badErrors) > 0 {
+				t.Fatalf("iter %d: unexpected Steer errors during the storm: %v", iter, badErrors)
+			}
+			if rogueQueue != 0 {
+				t.Fatalf("iter %d: %d rogue prompt_queue inserts while the stop window was open, want 0", iter, rogueQueue)
+			}
+
+			var rows int
+			if err := store.Reader().QueryRow(`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sid).Scan(&rows); err != nil {
+				t.Fatalf("iter %d: count prompt_queue rows: %v", iter, err)
+			}
+			if rows != queueResults {
+				t.Fatalf("iter %d: prompt_queue rows = %d, want %d (exactly the queue-mode Steer results)", iter, rows, queueResults)
+			}
+			if leaked := countSteerQueueFiles(t, steerDir); leaked != 0 {
+				t.Fatalf("iter %d: leaked .queue files after StopSession = %d, want 0", iter, leaked)
+			}
+		}
+	})
+}

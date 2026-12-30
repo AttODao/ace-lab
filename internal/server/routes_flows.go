@@ -25,8 +25,12 @@ func (s *Server) registerFlowRoutes() {
 	s.mux.HandleFunc("GET /api/v1/flows/{run_id}/nodes/{node_id}", s.handleGetFlowNodeDetail)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/cancel", s.handleCancelFlow)
 	s.mux.HandleFunc("DELETE /api/v1/flows/{run_id}", s.handleDeleteFlow)
+	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/action", s.handleFlowNodeAction)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/steer", s.handleSteerFlowNode)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/ack", s.handleAckFlowNode)
+	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/retry", s.handleRetryFlowNode)
+	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/skip", s.handleSkipFlowNode)
+	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/cancel", s.handleCancelFlowNode)
 }
 
 type flowSummaryView struct {
@@ -1618,120 +1622,208 @@ func (s *Server) launchResumeFlowAsync(runID string) {
 	}()
 }
 
+const (
+	flowNodeActionSteer  = "steer"
+	flowNodeActionAck    = "ack"
+	flowNodeActionRetry  = "retry"
+	flowNodeActionSkip   = "skip"
+	flowNodeActionCancel = "cancel"
+)
+
+// flowNodeActionError carries an explicit HTTP status, envelope code, and message for node
+// action validation and lifecycle refusals, so ExecuteNodeAction can stay transport-agnostic
+// while handlers keep their exact status codes and error envelopes.
+type flowNodeActionError struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (e *flowNodeActionError) Error() string { return e.msg }
+
+func newNodeActionError(status int, code, msg string) *flowNodeActionError {
+	return &flowNodeActionError{status: status, code: code, msg: msg}
+}
+
+// ExecuteNodeAction is the single dispatch point for every flow node action (steer, ack,
+// retry, skip, cancel). It owns the shared input validation, the strict allowed action set,
+// and secret scrubbing of steer text so the unified /action route and the per-action
+// sub-routes share one implementation with zero duplicated checks.
+func (s *Server) ExecuteNodeAction(ctx context.Context, runID, nodeID, action, text string) (map[string]any, error) {
+	if s.flow == nil {
+		return nil, newNodeActionError(http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
+	}
+	runID = strings.TrimSpace(runID)
+	nodeID = strings.TrimSpace(nodeID)
+	action = strings.TrimSpace(action)
+	if runID == "" {
+		return nil, newNodeActionError(http.StatusBadRequest, "bad_request", "run_id is required")
+	}
+	if nodeID == "" {
+		return nil, newNodeActionError(http.StatusBadRequest, "bad_request", "node_id is required")
+	}
+	switch action {
+	case flowNodeActionSteer, flowNodeActionAck, flowNodeActionRetry, flowNodeActionSkip, flowNodeActionCancel:
+	default:
+		return nil, newNodeActionError(http.StatusBadRequest, "bad_request",
+			"action must be one of steer, ack, retry, skip, or cancel")
+	}
+	// Steer text is free-form user input persisted into the ACP steer queue, so scrub
+	// credentials once here, before any engine call or persistence.
+	text = strings.TrimSpace(procutil.ScrubSecrets(text))
+	if action == flowNodeActionSteer && text == "" {
+		return nil, newNodeActionError(http.StatusBadRequest, "bad_request", "text is required for steer action")
+	}
+
+	switch action {
+	case flowNodeActionSteer:
+		dr, err := s.flow.SteerNode(ctx, runID, nodeID, text)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"action":   flowNodeActionSteer,
+			"delivery": dr.Mode,
+			"queue_id": dr.QueueID,
+		}, nil
+	case flowNodeActionAck:
+		if err := s.flow.AckNode(ctx, runID, nodeID); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"acked":            true,
+			"run_id":           runID,
+			"node_id":          nodeID,
+			"resolution_state": flow.ResolutionAcked,
+		}, nil
+	case flowNodeActionRetry:
+		return s.executeFlowNodeRetry(ctx, runID, nodeID)
+	case flowNodeActionSkip:
+		if err := s.flow.SkipNode(ctx, runID, nodeID); err != nil {
+			return nil, err
+		}
+		s.launchResumeFlowAsync(runID)
+		return map[string]any{
+			"action":  flowNodeActionSkip,
+			"skipped": true,
+			"node_id": nodeID,
+		}, nil
+	default: // flowNodeActionCancel
+		if err := s.flow.StopNode(ctx, runID, nodeID); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"action":   flowNodeActionCancel,
+			"canceled": true,
+			"node_id":  nodeID,
+		}, nil
+	}
+}
+
+// executeFlowNodeRetry runs RetryNode on the background context so a client disconnect cannot
+// abandon a half-applied retry, while still letting the caller bail out on ctx cancellation.
+func (s *Server) executeFlowNodeRetry(ctx context.Context, runID, nodeID string) (map[string]any, error) {
+	if s.IsDraining() {
+		return nil, newNodeActionError(http.StatusServiceUnavailable, "draining", "server is draining; refusing flow node retry")
+	}
+	type retryResult struct {
+		nv  flow.NodeView
+		err error
+	}
+	resCh := make(chan retryResult, 1)
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		nv, rerr := s.flow.RetryNode(s.bgCtx, runID, nodeID)
+		if rerr == nil && nv.Status == "done" {
+			s.launchResumeFlowAsync(runID)
+		}
+		resCh <- retryResult{nv: nv, err: rerr}
+	}()
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return map[string]any{
+			"action": flowNodeActionRetry,
+			"node":   toFlowNodeJSON(res.nv),
+		}, nil
+	case <-ctx.Done():
+		return nil, context.Canceled
+	}
+}
+
+// handleFlowNodeAction serves POST /api/v1/flows/{run_id}/nodes/{node_id}/action and requires
+// an explicit "action" in the JSON body.
+func (s *Server) handleFlowNodeAction(w http.ResponseWriter, r *http.Request) {
+	s.dispatchFlowNodeAction(w, r, "", false)
+}
+
+// handleSteerFlowNode keeps the legacy /steer entrypoint semantics: an omitted body action
+// defaults to "steer", and an explicit body action may still select retry, skip, or cancel.
 func (s *Server) handleSteerFlowNode(w http.ResponseWriter, r *http.Request) {
+	s.dispatchFlowNodeAction(w, r, flowNodeActionSteer, false)
+}
+
+// handleAckFlowNode keeps the legacy bodyless /ack call working (empty body allowed, while a
+// non-object body such as literal null is still rejected with 400).
+func (s *Server) handleAckFlowNode(w http.ResponseWriter, r *http.Request) {
+	s.dispatchFlowNodeAction(w, r, flowNodeActionAck, true)
+}
+
+func (s *Server) handleRetryFlowNode(w http.ResponseWriter, r *http.Request) {
+	s.dispatchFlowNodeAction(w, r, flowNodeActionRetry, true)
+}
+
+func (s *Server) handleSkipFlowNode(w http.ResponseWriter, r *http.Request) {
+	s.dispatchFlowNodeAction(w, r, flowNodeActionSkip, true)
+}
+
+func (s *Server) handleCancelFlowNode(w http.ResponseWriter, r *http.Request) {
+	s.dispatchFlowNodeAction(w, r, flowNodeActionCancel, true)
+}
+
+// dispatchFlowNodeAction decodes the shared {action, text} body exactly once and hands the
+// request to ExecuteNodeAction. defaultAction applies when the body omits "action"; allowEmpty
+// keeps bodyless sub-route calls working while still rejecting non-object bodies with 400.
+func (s *Server) dispatchFlowNodeAction(w http.ResponseWriter, r *http.Request, defaultAction string, allowEmpty bool) {
 	if s.flow == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
 		return
 	}
-	ctx := r.Context()
-	runID := r.PathValue("run_id")
-	nodeID := r.PathValue("node_id")
 	var req struct {
 		Action string `json:"action"`
 		Text   string `json:"text"`
 	}
-	if !decodeStrictJSON(w, r, &req, false) {
+	if !decodeStrictJSON(w, r, &req, allowEmpty) {
 		return
 	}
 	action := strings.TrimSpace(req.Action)
 	if action == "" {
-		action = "steer"
+		action = defaultAction
 	}
-	switch action {
-	case "steer":
-		if strings.TrimSpace(req.Text) == "" {
-			writeJSONError(w, http.StatusBadRequest, "bad_request", "text is required for steer action")
+	body, err := s.ExecuteNodeAction(r.Context(), r.PathValue("run_id"), r.PathValue("node_id"), action, req.Text)
+	if err != nil {
+		// A cancelled request context means the client is already gone; write nothing.
+		if errors.Is(err, context.Canceled) {
 			return
 		}
-		dr, err := s.flow.SteerNode(ctx, runID, nodeID, req.Text)
-		if err != nil {
-			s.writeFlowNodeErr(w, err)
-			return
-		}
-		s.writeJSON(w, http.StatusOK, map[string]any{
-			"action":   "steer",
-			"delivery": dr.Mode,
-			"queue_id": dr.QueueID,
-		})
-	case "retry":
-		if s.IsDraining() {
-			writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing flow node retry")
-			return
-		}
-		type retryResult struct {
-			nv  flow.NodeView
-			err error
-		}
-		resCh := make(chan retryResult, 1)
-		s.bgWG.Add(1)
-		go func() {
-			defer s.bgWG.Done()
-			nv, rerr := s.flow.RetryNode(s.bgCtx, runID, nodeID)
-			if rerr == nil && nv.Status == "done" {
-				s.launchResumeFlowAsync(runID)
-			}
-			resCh <- retryResult{nv: nv, err: rerr}
-		}()
-		select {
-		case res := <-resCh:
-			if res.err != nil {
-				s.writeFlowNodeErr(w, res.err)
-				return
-			}
-			s.writeJSON(w, http.StatusOK, map[string]any{
-				"action": "retry",
-				"node":   toFlowNodeJSON(res.nv),
-			})
-		case <-ctx.Done():
-			return
-		}
-	case "skip":
-		if err := s.flow.SkipNode(ctx, runID, nodeID); err != nil {
-			s.writeFlowNodeErr(w, err)
-			return
-		}
-		s.launchResumeFlowAsync(runID)
-		s.writeJSON(w, http.StatusOK, map[string]any{
-			"action":  "skip",
-			"skipped": true,
-			"node_id": nodeID,
-		})
-	case "cancel":
-		if err := s.flow.StopNode(ctx, runID, nodeID); err != nil {
-			s.writeFlowNodeErr(w, err)
-			return
-		}
-		s.writeJSON(w, http.StatusOK, map[string]any{
-			"action":   "cancel",
-			"canceled": true,
-			"node_id":  nodeID,
-		})
-	default:
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "action must be steer, retry, skip, or cancel")
+		s.writeFlowNodeActionErr(w, err)
+		return
 	}
+	s.writeJSON(w, http.StatusOK, body)
 }
 
-func (s *Server) handleAckFlowNode(w http.ResponseWriter, r *http.Request) {
-	if s.flow == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
+// writeFlowNodeActionErr renders node action failures, preferring the explicit status/code of
+// flowNodeActionError and falling back to the shared flow engine error mapping.
+func (s *Server) writeFlowNodeActionErr(w http.ResponseWriter, err error) {
+	var ae *flowNodeActionError
+	if errors.As(err, &ae) {
+		writeJSONError(w, ae.status, ae.code, procutil.ScrubSecrets(ae.msg))
 		return
 	}
-	var req struct{}
-	if !decodeStrictJSON(w, r, &req, true) {
-		return
-	}
-	runID := r.PathValue("run_id")
-	nodeID := r.PathValue("node_id")
-	if err := s.flow.AckNode(r.Context(), runID, nodeID); err != nil {
-		s.writeFlowNodeErr(w, err)
-		return
-	}
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"acked":            true,
-		"run_id":           runID,
-		"node_id":          nodeID,
-		"resolution_state": flow.ResolutionAcked,
-	})
+	s.writeFlowNodeErr(w, err)
 }
 
 func (s *Server) writeFlowNodeErr(w http.ResponseWriter, err error) {

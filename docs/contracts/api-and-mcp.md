@@ -6,7 +6,7 @@ Status: normative single source of truth (SSOT). Machine-verified against
 ## Part A — REST API Surface
 
 All domain routes are registered on the primary `http.ServeMux` with Go 1.22 method+pattern
-syntax (`"<METHOD> /api/v1/..."`). Exactly **102** `/api/v1/...` routes exist. Unknown `/api/`
+syntax (`"<METHOD> /api/v1/..."`). Exactly **106** `/api/v1/...` routes exist. Unknown `/api/`
 paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 
 | Method | Path | Handler / Area |
@@ -37,8 +37,12 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | POST | `/api/v1/flows/{run_id}/cancel` | `handleCancelFlow` (Flow DAG) |
 | POST | `/api/v1/flows/{run_id}/nodes` | `handleAddFlowNodes` (Flow DAG) |
 | GET | `/api/v1/flows/{run_id}/nodes/{node_id}` | `handleGetFlowNodeDetail` (Flow DAG) |
-| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/ack` | `handleAckFlowNode` (Flow DAG) |
-| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/steer` | `handleSteerFlowNode` (Flow DAG) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/ack` | `handleAckFlowNode` (Flow DAG, delegates to `ExecuteNodeAction`) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/action` | `ExecuteNodeAction` (Flow DAG, unified node action: `steer` / `ack` / `retry` / `skip` / `cancel`) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/cancel` | `ExecuteNodeAction` (Flow DAG, legacy alias for action `cancel`) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/retry` | `ExecuteNodeAction` (Flow DAG, legacy alias for action `retry`) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/skip` | `ExecuteNodeAction` (Flow DAG, legacy alias for action `skip`) |
+| POST | `/api/v1/flows/{run_id}/nodes/{node_id}/steer` | `handleSteerFlowNode` (Flow DAG, delegates to `ExecuteNodeAction`) |
 | POST | `/api/v1/incidents/ingest` | `handleIngestIncident` (Incidents) |
 | POST | `/api/v1/incidents/{job_id}/resolve` | `handleResolveIncident` (Incidents) |
 | GET | `/api/v1/knowledge` | `handleGetKnowledge` (Knowledge) |
@@ -113,6 +117,22 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | POST | `/api/v1/tasks/{id}/run` | `handleRunTask` (Scheduled tasks) |
 | POST | `/api/v1/webhooks/{provider}` | `handleWebhook` (Webhooks) |
 | POST | `/api/v1/workers/stop-all` | `handleStopAllWorkers` (Workers) |
+
+### Unified Flow Node Action Contract
+
+`POST /api/v1/flows/{run_id}/nodes/{node_id}/action` accepts
+`{"action": "steer" | "ack" | "retry" | "skip" | "cancel", "text": "..."}` (`text` is required for
+`steer`; `ack` accepts an empty body) and dispatches through the single server-side
+`ExecuteNodeAction` entry point, which owns all validation, secret redaction, and error mapping
+(`404 not_found` for an unknown run/node, `409 invalid_node_state` / `flow_already_running` for
+illegal node states, `503 draining` when retrying while the server drains, `503 unavailable` when no
+Flow engine is configured, `400 bad_request` for an unknown or incomplete action). The legacy
+sub-routes `/steer` (carrying `action` + `text`, defaulting to `steer` when `action` is empty),
+`/ack`, `/retry`, `/skip`, and `/cancel` are thin adapters that delegate to the same
+`ExecuteNodeAction` implementation, so all six paths share identical side effects: `steer` enqueues
+or injects mid-turn text, `retry` re-queues a node (and resumes the run when it completes),
+`skip` marks the node skipped and resumes the run, `cancel` stops the node worker, and `ack`
+resolves a failed node (`resolution_state: "acked"`).
 
 ### Non-`/api/v1` Surface
 

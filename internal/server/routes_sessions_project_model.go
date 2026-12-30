@@ -49,6 +49,30 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "model_id or effort is required")
 		return
 	}
+
+	// The level-1 per-session state-transition mutex serialises the model switch against
+	// concurrent send / rewind / delete / project promotion so exactly one transition wins
+	// and a rejected switch leaves zero partial mutations. The critical section ends before
+	// stopSessionResources because tearing down a live worker is long-running work.
+	stopResources := false
+	terr := s.coord.WithTransition(ctx, id, func(tctx context.Context) error {
+		s.applySessionModelPatch(tctx, w, id, req, reqModel, &stopResources)
+		return nil
+	})
+	if terr != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "request_canceled", "request canceled while waiting for the session state transition lock")
+		return
+	}
+	if stopResources {
+		s.stopSessionResources(ctx, id)
+	}
+}
+
+// applySessionModelPatch validates and applies a PATCH /api/v1/sessions/{id}/model request
+// while the caller holds the per-session state-transition mutex. It writes the HTTP response
+// itself and sets *stopResources when the caller must tear down the session's live worker
+// resources after the mutex has been released.
+func (s *Server) applySessionModelPatch(ctx context.Context, w http.ResponseWriter, id string, req patchModelRequest, reqModel string, stopResources *bool) {
 	row, ok := s.requireSession(ctx, w, id)
 	if !ok {
 		return
@@ -254,7 +278,8 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusConflict, "session_busy", "cannot switch model while session is "+cur.AttentionState)
 			return
 		}
-		s.stopSessionResources(ctx, id)
+		// Tear down the live worker only after the caller releases the transition mutex.
+		*stopResources = true
 		summary := fmt.Sprintf("Model switched to %s (%s); prefix rebuilt.", modelID, engineID)
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:   id,
@@ -345,18 +370,28 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	res, status, code, err := s.updateSessionProjects(ctx, id, primaryPtr, req.PrimaryProjectID.Set, linked, req.LinkedProjectIDs.Set)
-	if err != nil {
-		if status == 0 {
-			status = http.StatusInternalServerError
+	// The level-1 per-session state-transition mutex serialises the project transition
+	// against concurrent send / rewind / delete / model switching so exactly one transition
+	// wins and a rejected update leaves zero partial mutations.
+	terr := s.coord.WithTransition(ctx, id, func(tctx context.Context) error {
+		res, status, code, uerr := s.updateSessionProjects(tctx, id, primaryPtr, req.PrimaryProjectID.Set, linked, req.LinkedProjectIDs.Set)
+		if uerr != nil {
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			if code == "" {
+				code = "internal_error"
+			}
+			writeJSONError(w, status, code, uerr.Error())
+			return nil
 		}
-		if code == "" {
-			code = "internal_error"
-		}
-		writeJSONError(w, status, code, err.Error())
+		s.writeJSON(w, http.StatusOK, res)
+		return nil
+	})
+	if terr != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "request_canceled", "request canceled while waiting for the session state transition lock")
 		return
 	}
-	s.writeJSON(w, http.StatusOK, res)
 }
 
 // validateSessionProjectRefsInTx verifies that every referenced project exists, returning

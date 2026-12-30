@@ -32,8 +32,6 @@ var (
 )
 
 func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := r.PathValue("id")
 	var req struct {
 		TurnSeq int    `json:"turn_seq"`
 		Mode    string `json:"mode"`
@@ -41,83 +39,10 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
-	row, ok := s.requireSession(ctx, w, id)
-	if !ok {
+	res, aerr := s.rewindSessionService(r.Context(), r.PathValue("id"), req.TurnSeq, ship.RewindMode(req.Mode))
+	if aerr != nil {
+		writeJSONError(w, aerr.Status, aerr.Code, aerr.Msg)
 		return
-	}
-	if isSideSessionRow(row) {
-		writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", "side sessions are read-only and cannot be rewound")
-		return
-	}
-	if row.AttentionState == "archived" {
-		writeJSONError(w, http.StatusConflict, "session_archived", "cannot rewind an archived session")
-		return
-	}
-	if ship.RewindMode(req.Mode) != ship.RewindPreview && (row.AttentionState == "running" || row.AttentionState == "waiting_exec") {
-		writeJSONError(w, http.StatusConflict, "session_busy", "cannot rewind while session is "+row.AttentionState)
-		return
-	}
-	cpMgr := s.checkpoints
-	if cpMgr == nil {
-		cpMgr = ship.NewCheckpointManager(
-			s.store,
-			s.cfg.RuntimeDir,
-			ship.WithClock(s.clock),
-			ship.WithWorkerController(s.NewRewindWorkerController()),
-			ship.WithContextHandoffRunner(s.NewRewindHandoffRunner()),
-		)
-	}
-	beforeSeq := s.latestEventSeq(ctx, id)
-	res, rerr := cpMgr.Rewind(ctx, ship.RewindRequest{
-		SessionID:        id,
-		PrimaryProjectID: row.PrimaryProjectID,
-		WorktreePath:     row.WorktreePath,
-		TurnSeq:          req.TurnSeq,
-		Mode:             ship.RewindMode(req.Mode),
-	})
-	if rerr != nil {
-		switch {
-		case errors.Is(rerr, ship.ErrInvalidRewindMode):
-			writeJSONError(w, http.StatusBadRequest, "invalid_rewind_mode", rerr.Error())
-		case errors.Is(rerr, ship.ErrCheckpointNotFound), errors.Is(rerr, db.ErrSessionNotFound):
-			writeJSONError(w, http.StatusNotFound, "not_found", rerr.Error())
-		case errors.Is(rerr, errSessionArchived):
-			writeJSONError(w, http.StatusConflict, "session_archived", rerr.Error())
-		case errors.Is(rerr, errSessionBusy):
-			writeJSONError(w, http.StatusConflict, "session_busy", rerr.Error())
-		default:
-			writeJSONError(w, http.StatusInternalServerError, "rewind_error", rerr.Error())
-		}
-		return
-	}
-	if ship.RewindMode(req.Mode) == ship.RewindCodeOnly && s.acp != nil && strings.TrimSpace(res.StateDelta) != "" {
-		s.acp.QueueStateDelta(id, res.StateDelta)
-	}
-	s.publishEventsAfter(ctx, id, beforeSeq)
-	if ship.RewindMode(req.Mode) == ship.RewindBoth {
-		uptoTurn := req.TurnSeq - 1
-		if uptoTurn < 0 {
-			uptoTurn = 0
-		}
-		payloadBytes, merr := json.Marshal(map[string]any{
-			"reason":   "rewind_both",
-			"turn_seq": req.TurnSeq,
-			"upto":     uptoTurn,
-		})
-		if merr != nil {
-			s.reportErr(merr)
-		} else {
-			s.bus.Publish(notifyEventFromRecord(
-				0,
-				id,
-				uptoTurn,
-				1,
-				"session_updated",
-				fmt.Sprintf("Session rewound to turn %d", req.TurnSeq),
-				string(payloadBytes),
-				s.clock.Now().Unix(),
-			))
-		}
 	}
 	s.writeJSON(w, http.StatusOK, res)
 }

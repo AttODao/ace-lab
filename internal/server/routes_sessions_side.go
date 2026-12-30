@@ -73,7 +73,7 @@ func (s *Server) deleteSideSessionsForParent(ctx context.Context, parentID strin
 	}
 	deleted := 0
 	for _, side := range sides {
-		stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		stopCtx, cancel := context.WithTimeout(ctx, stopSessionSLATimeout)
 		s.stopSessionResources(stopCtx, side.ID)
 		cancel()
 
@@ -241,7 +241,7 @@ func (s *Server) syncSideSessionFromParentAndSlot(ctx context.Context, side, par
 		return side, aerr
 	}
 	if resetACP && affected > 0 {
-		stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		stopCtx, cancel := context.WithTimeout(ctx, stopSessionSLATimeout)
 		s.stopSessionResources(stopCtx, side.ID)
 		cancel()
 	}

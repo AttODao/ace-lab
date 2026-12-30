@@ -40,29 +40,31 @@ import (
 
 // loadDaemonBundleWithPluginOverrides performs Phase B of the two-phase daemon bootstrap: it
 // loads the full configuration bundle while honoring the persisted plugin_enabled overrides
-// from user settings. If that load fails (for example a plugin toggled on that no longer
-// resolves), the failure is reported and the daemon falls back to the default plugin
-// resolution instead of crash-looping. The returned string is empty unless the fail-open
-// fallback was taken, in which case it carries the original error for surfacing in the UI.
+// from user settings. When a persisted override leaves a routing role, model catalog entry, or
+// auxiliary engine reference unresolvable, the daemon applies Fail-Isolated Quarantine instead of
+// fail-open re-enabling: every plugin that plugin_enabled disables stays strictly off (no engines,
+// models, hooks, probes, or commands are loaded from it), only the affected slots are isolated and
+// recorded on Bundle.QuarantinedSlots, and the returned diagnostic string carries the original
+// failure plus the quarantined slot names for surfacing in the UI.
 func loadDaemonBundleWithPluginOverrides(bf *bundleFlags, pluginEnabled map[string]bool, stderr io.Writer) (config.Bundle, string, error) {
 	if len(pluginEnabled) == 0 {
 		bundle, err := bf.load()
 		return bundle, "", err
 	}
-	overridden, err := config.LoadConfigBundleWithPluginOverrides(bf.configDir, bf.baseModelsDirs, bf.pluginDirs, pluginEnabled)
-	if err == nil {
-		return *overridden, "", nil
+	bundle, quarantineErr, err := config.LoadConfigBundleWithPluginQuarantine(bf.configDir, bf.baseModelsDirs, bf.pluginDirs, pluginEnabled)
+	if err != nil {
+		return config.Bundle{}, "", err
 	}
-	// Fail open: a plugin that cannot load must never crash-loop ace-labd.
-	if _, werr := fmt.Fprintf(stderr, "daemon: plugin override load failed, falling back to default plugin load: %v\n", err); werr != nil {
+	if quarantineErr == "" {
+		return bundle, "", nil
+	}
+	// Fail isolated: the bundle booted with the affected slots quarantined and every disabled
+	// plugin still off; report the degraded state instead of crash-looping ace-labd.
+	if _, werr := fmt.Fprintf(stderr, "daemon: plugin boot quarantine active (disabled plugins stay off): %s\n", quarantineErr); werr != nil {
 		return config.Bundle{}, "", werr
 	}
-	log.Printf("daemon: plugin override load failed, retrying without persisted plugin overrides: %v", err)
-	bundle, ferr := config.LoadConfigBundleWithPlugins(bf.configDir, bf.baseModelsDirs, bf.pluginDirs)
-	if ferr != nil {
-		return config.Bundle{}, "", ferr
-	}
-	return bundle, err.Error(), nil
+	log.Printf("daemon: plugin boot quarantine active: %s", quarantineErr)
+	return bundle, quarantineErr, nil
 }
 
 func cmdDaemon(args []string, stdout, stderr io.Writer) error {
@@ -144,7 +146,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	// --- Phase B: full bundle honoring persisted plugin overrides (fail-open) ---
+	// --- Phase B: full bundle honoring persisted plugin overrides (fail-isolated quarantine) ---
 	bundle, pluginBootFallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, userSettings.PluginEnabled, stderr)
 	if err != nil {
 		return err

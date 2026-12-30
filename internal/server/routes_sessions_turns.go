@@ -2839,7 +2839,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(ctx, stopSessionSLATimeout)
 	defer cancel()
 	s.stopSessionResources(stopCtx, id)
 
@@ -2996,7 +2996,7 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(ctx, stopSessionSLATimeout)
 	defer cancel()
 	swarmsCanceled := 0
 	if s.swarm != nil {

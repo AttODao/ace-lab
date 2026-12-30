@@ -1286,7 +1286,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(ctx, stopSessionSLATimeout)
 	defer cancel()
 	s.stopSessionResources(stopCtx, id)
 
