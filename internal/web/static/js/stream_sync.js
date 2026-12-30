@@ -148,6 +148,7 @@
 
   function createLiveTurnState(sessionID, turnSeq, startedAtMs, updateSeq, opts) {
     const hydratedBase = (opts && typeof opts.hydratedBase === 'boolean') ? opts.hydratedBase : true;
+    const defaultCollapsed = currentThinkingDisplay() === 'always_collapsed';
     return {
       id: `live-${sessionID}-${turnSeq || Date.now()}`,
       sessionID,
@@ -170,6 +171,10 @@
       text: '',
       usage: null,
       traceVer: 1,
+      traceCollapsed: defaultCollapsed,
+      traceUserPinned: false,
+      traceCollapsedByKey: {},
+      traceUserPinnedByKey: {},
       proseVer: 1
     };
   }
@@ -276,6 +281,10 @@
       live.tools = [];
       live.text = '';
       live.usage = null;
+      live.traceCollapsed = currentThinkingDisplay() === 'always_collapsed';
+      live.traceUserPinned = false;
+      live.traceCollapsedByKey = {};
+      live.traceUserPinnedByKey = {};
       live.traceVer = (live.traceVer || 0) + 1;
       live.proseVer = (live.proseVer || 0) + 1;
     } else if (kind === 'thought_delta' || kind === 'thinking_delta' || kind === 'reasoning_delta') {
@@ -717,6 +726,17 @@
     const thinkingPinned = Boolean(prevThinking && prevThinking.userPinned);
     const thinkingExpanded = thinkingPinned ? Boolean(prevThinking.expanded) : hydratedExpanded;
 
+    const hydratedTraceCollapsed = (sameTurn && existing && typeof existing.traceCollapsed === 'boolean')
+      ? existing.traceCollapsed
+      : (thinkDisp === 'always_collapsed');
+    const hydratedTracePinned = (sameTurn && existing) ? Boolean(existing.traceUserPinned) : false;
+    const hydratedTraceCollapsedByKey = (sameTurn && existing && existing.traceCollapsedByKey && typeof existing.traceCollapsedByKey === 'object')
+      ? Object.assign({}, existing.traceCollapsedByKey)
+      : {};
+    const hydratedTracePinnedByKey = (sameTurn && existing && existing.traceUserPinnedByKey && typeof existing.traceUserPinnedByKey === 'object')
+      ? Object.assign({}, existing.traceUserPinnedByKey)
+      : {};
+
     const live = {
       id: `live-${sessionID}-${snapTurnSeq}`,
       sessionID,
@@ -739,6 +759,10 @@
       text,
       usage: snap.usage || null,
       traceVer: 1,
+      traceCollapsed: hydratedTraceCollapsed,
+      traceUserPinned: hydratedTracePinned,
+      traceCollapsedByKey: hydratedTraceCollapsedByKey,
+      traceUserPinnedByKey: hydratedTracePinnedByKey,
       proseVer: 1
     };
     state.liveTurns[sessionID] = live;
@@ -2081,8 +2105,21 @@
             } else if (typeof AceLab.renderSettingsView === 'function') {
               AceLab.renderSettingsView();
             }
-          } else if (state.view === 'chat' && currentThinkingDisplay() !== prevThinking && typeof AceLab.renderTimeline === 'function') {
-            AceLab.renderTimeline();
+          } else if (state.view === 'chat' && currentThinkingDisplay() !== prevThinking) {
+            const nextCollapsed = currentThinkingDisplay() === 'always_collapsed';
+            const liveTurnsMap = state.liveTurns || {};
+            for (const liveSid of Object.keys(liveTurnsMap)) {
+              const liveTurn = liveTurnsMap[liveSid];
+              if (!liveTurn || liveTurn.traceUserPinned) continue;
+              liveTurn.traceCollapsed = nextCollapsed;
+              liveTurn.traceVer = (liveTurn.traceVer || 0) + 1;
+            }
+            if (typeof AceLab.patchLiveTurnNode === 'function') {
+              AceLab.patchLiveTurnNode();
+            }
+            if (typeof AceLab.renderTimeline === 'function') {
+              AceLab.renderTimeline();
+            }
           } else if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
             if (!editorBusy) AceLab.renderTasksView();
           } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
