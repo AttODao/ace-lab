@@ -716,7 +716,7 @@
     }
     return `<div class="trace-output-block${open ? ' is-open' : ''}" data-output-key="${esc(key)}">
       <button type="button" class="trace-output-toggle" data-action="toggle-trace-output" data-output-key="${esc(key)}" data-live="${isLive ? '1' : '0'}" aria-expanded="${open ? 'true' : 'false'}">
-        <span class="trace-output-left">${ico('chat', 13)}<span>${esc(label)}</span>${preview ? `<span class="trace-output-preview">${esc(preview)}</span>` : ''}</span>
+        <span class="trace-output-left"><span class="trace-output-ico">${ico('chat', 13)}</span><span class="trace-output-label">${esc(label)}</span>${preview ? `<span class="trace-output-preview">${esc(preview)}</span>` : ''}</span>
         <span class="trace-output-right">${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
       </button>${bodyHTML}
     </div>`;
@@ -762,7 +762,7 @@
       if (t.status === 'failed') failCount++;
       if (t.status === 'in_progress') runningTool = t;
     }
-    const totalThinkSec = (thinkingOpt && typeof thinkingOpt.durationSec === 'number' && thinkingOpt.durationSec > 0)
+    const totalThinkSec = (thinkCount > 0 && thinkingOpt && typeof thinkingOpt.durationSec === 'number' && thinkingOpt.durationSec > 0)
       ? thinkingOpt.durationSec
       : stepsThinkSec;
     const durText = totalThinkSec > 0 ? formatDurationSec(totalThinkSec) : '';
@@ -859,7 +859,9 @@
       thinking: trace.thinking || null
     });
     if (summary.thinkCount === 0 && summary.toolCount === 0 && summary.outputCount === 0) return '';
-    const renderProse = typeof options.renderProse === 'function' ? options.renderProse : null;
+    const renderProse = typeof options.renderProse === 'function'
+      ? options.renderProse
+      : (typeof trace.renderProse === 'function' ? trace.renderProse : null);
 
     const autoExpandThinking = Boolean(options.autoExpandThinking && currentThinkingDisplay() === 'always_expanded' && summary.thinkCount > 0);
     const open = state.expandedTraces.has(turnKey) || (autoExpandThinking && !getCollapsedTracesSet().has(turnKey));
@@ -907,7 +909,7 @@
     }
     return `<div class="trace-summary-block${open ? ' is-open' : ''}">
       <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}" data-auto-open="${autoExpandThinking ? '1' : '0'}">
-        <span class="trace-summary-left">${ico('sparkles', 13)}<span>${summary.labelHTML}</span></span>
+        <span class="trace-summary-left">${ico('sparkles', 13)}<span class="trace-summary-label">${summary.labelHTML}</span></span>
         <span class="trace-summary-right"><span class="trace-toggle-hint">${esc(open ? tr('chat.trace_hide', 'Collapse') : tr('chat.trace_show', 'Expand'))}</span>${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
       </button>
       ${open ? `<div class="trace-summary-body">${bodyHTML}</div>` : ''}
@@ -996,7 +998,7 @@
       if (preBlocks.length > 0 || preTools.length > 0) {
         const preHTML = renderCollapsedCompletedTraceHTML({
           blocks: preBlocks,
-          thinking: i === 0 ? (trace ? trace.thinking : null) : null,
+          thinking: (!split && postBlocks.length === 0 && i === 0) ? (trace ? trace.thinking : null) : null,
           steps: [],
           tools: preTools,
           durationSec: 0,
@@ -1193,7 +1195,7 @@
     const liveCollapsedKeys = [];
     for (const ok of getCollapsedOutputsSet()) {
       const s = String(ok);
-      if (s.startsWith(`${live.id}`)) liveCollapsedKeys.push(s);
+      if (s.startsWith(`${live.id}-`)) liveCollapsedKeys.push(s);
     }
     liveCollapsedKeys.sort();
     const liveCollapsedSig = `${liveSegTraceKeys.map((k) => `${k}:${isLiveTraceCollapsed(live, k) ? '1' : '0'}`).join(';')}|${liveCollapsedKeys.join(',')}`;

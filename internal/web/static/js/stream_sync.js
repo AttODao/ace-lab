@@ -2110,8 +2110,8 @@
             const liveTurnsMap = state.liveTurns || {};
             for (const liveSid of Object.keys(liveTurnsMap)) {
               const liveTurn = liveTurnsMap[liveSid];
-              if (!liveTurn || liveTurn.traceUserPinned) continue;
-              liveTurn.traceCollapsed = nextCollapsed;
+              if (!liveTurn) continue;
+              if (!liveTurn.traceUserPinned) liveTurn.traceCollapsed = nextCollapsed;
               liveTurn.traceVer = (liveTurn.traceVer || 0) + 1;
             }
             if (typeof AceLab.patchLiveTurnNode === 'function') {
