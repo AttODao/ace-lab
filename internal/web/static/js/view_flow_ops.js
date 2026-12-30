@@ -10,6 +10,12 @@
   if (typeof state.pendingConsolidationRefresh !== 'boolean') {
     state.pendingConsolidationRefresh = false;
   }
+  if (!Object.prototype.hasOwnProperty.call(state, 'flowCanvasResizeObserver')) {
+    state.flowCanvasResizeObserver = null;
+  }
+  if (!Object.prototype.hasOwnProperty.call(state, 'flowCanvasObservedEl')) {
+    state.flowCanvasObservedEl = null;
+  }
 
   const NODE_W = 228;
   const NODE_H = 96;
@@ -2050,6 +2056,10 @@
           headerH,
           headerMaxW,
           headerBox,
+          headerLaneX: minX,
+          headerLaneY: headerY,
+          headerLaneW: Math.max(spanW, headerMaxW),
+          headerLaneH: roundCoord(Math.max(headerH, nodesBottom - headerY)),
           bandX,
           bandY,
           bandW,
@@ -2065,6 +2075,10 @@
       boardW = Math.max(Math.round(contentW + boardPadX * 2), Math.round(viewportWidth || 600));
       if (hasAnyZ0 && !hasAnyZ1) {
         boardW = Math.max(boardW, Math.round(nowX + nowClearance + boardPadX));
+      }
+      for (const tObj of tracks) {
+        const laneRight = Math.ceil(tObj.headerLaneX + tObj.headerLaneW + 16);
+        if (laneRight > boardW) boardW = laneRight;
       }
       boardH = Math.max(Math.round(contentH + boardPadY * 2), Math.round(viewportHeight || 240));
 
@@ -2083,6 +2097,7 @@
             tObj.contentTop = roundCoord(tObj.contentTop + opticalShift);
             tObj.contentBottom = roundCoord(tObj.contentBottom + opticalShift);
             tObj.headerY = roundCoord(tObj.headerY + opticalShift);
+            tObj.headerLaneY = roundCoord(tObj.headerLaneY + opticalShift);
             tObj.headerBox.y = roundCoord(tObj.headerBox.y + opticalShift);
             tObj.headerBox.bottom = roundCoord(tObj.headerBox.bottom + opticalShift);
             tObj.bandY = roundCoord(tObj.bandY + opticalShift);
@@ -2190,12 +2205,14 @@
         if (!Number.isFinite(maxB)) maxB = minY + nodeH;
         const headerX = accX;
         const headerY = boardPadY;
+        const headerMaxW = trackW;
         const headerBox = {
           x: headerX,
           y: headerY,
           right: roundCoord(headerX + trackW),
           bottom: roundCoord(headerY + headerH)
         };
+        const headerLaneBottom = Math.max(maxB, topBaseY + nodeH, headerY + headerH);
         const bandX = roundCoord(Math.max(4, accX - 8));
         const bandY = roundCoord(Math.max(4, headerY - 6));
         const bandW = roundCoord(trackW + 16);
@@ -2236,8 +2253,12 @@
           headerX,
           headerY,
           headerH,
-          headerMaxW: trackW,
+          headerMaxW,
           headerBox,
+          headerLaneX: headerX,
+          headerLaneY: headerY,
+          headerLaneW: Math.max(trackW, headerMaxW),
+          headerLaneH: roundCoord(Math.max(headerH, headerLaneBottom - headerY)),
           bandX,
           bandY,
           bandW,
@@ -2601,6 +2622,7 @@
       panel.hidden = true;
       panel.innerHTML = '';
       if (resizer) resizer.hidden = true;
+      syncFlowViewportMetrics();
       return;
     }
 
@@ -2846,6 +2868,7 @@
     } else {
       panel.scrollTop = 0;
     }
+    syncFlowViewportMetrics();
   }
 
   function startSmoothFlowScroll(startLeft, startTop, targetLeft, targetTop) {
@@ -3127,12 +3150,52 @@
     updateNowButtonState();
   }
 
+  function syncFlowViewportMetrics() {
+    const canvas = el('dag-canvas');
+    if (!canvas || typeof canvas.querySelector !== 'function') return;
+    const cw = Number(canvas.clientWidth) || 0;
+    if (cw <= 0) return;
+    const board = canvas.querySelector('.flow-board');
+    if (board && board.style && typeof board.style.setProperty === 'function') {
+      board.style.setProperty('--flow-vp-w', `${Math.round(cw)}px`);
+    }
+  }
+
+  function ensureFlowCanvasResizeObserver() {
+    if (typeof ResizeObserver !== 'function') return;
+    const canvas = el('dag-canvas');
+    if (!canvas) {
+      if (state.flowCanvasResizeObserver && typeof state.flowCanvasResizeObserver.disconnect === 'function') {
+        state.flowCanvasResizeObserver.disconnect();
+      }
+      state.flowCanvasResizeObserver = null;
+      state.flowCanvasObservedEl = null;
+      return;
+    }
+    if (state.flowCanvasResizeObserver && state.flowCanvasObservedEl === canvas) {
+      return;
+    }
+    if (state.flowCanvasResizeObserver && typeof state.flowCanvasResizeObserver.disconnect === 'function') {
+      state.flowCanvasResizeObserver.disconnect();
+    }
+    const ro = new ResizeObserver(() => {
+      syncFlowViewportMetrics();
+      updateNowButtonState();
+    });
+    if (typeof ro.observe === 'function') {
+      ro.observe(canvas);
+    }
+    state.flowCanvasResizeObserver = ro;
+    state.flowCanvasObservedEl = canvas;
+  }
+
   function handleFlowViewportResize() {
     if (state.view !== 'flow') return;
     const compact = isPhoneViewport();
     if (state.flowCompactMode !== null && state.flowCompactMode !== compact) {
       renderFlowView({ recenterNow: true });
     } else {
+      syncFlowViewportMetrics();
       updateNowButtonState();
     }
   }
@@ -3252,12 +3315,22 @@
     const originBtn = tObj.originSessionId
       ? `<button type="button" class="btn ghost sm flow-track-origin-btn" data-action="flow-open-session" data-sid="${esc(tObj.originSessionId)}" title="${esc(originLabel)}" aria-label="${esc(originLabel)}">${ico('chat', 12)}<span>${esc(originLabel)}</span></button>`
       : '';
-    return `<div class="flow-track-header${compactCls}" style="left:${tObj.headerX}px;top:${tObj.headerY}px;max-width:${tObj.headerMaxW}px;" data-track-id="${esc(tObj.id)}">
-      ${monogramHTML(mono, tone)}
-      <span class="flow-track-title" title="${esc(tObj.title)}">${esc(tObj.title)}</span>
-      <span class="flow-track-meta tabular">${esc(tr('flow.track_progress', '{done}/{total} done', '{done}/{total} 完了', { done: tObj.doneCount, total: tObj.totalCount }))}</span>
-      ${runsBadge}
-      ${originBtn}
+    const laneX = Number.isFinite(tObj.headerLaneX) ? tObj.headerLaneX : (Number(tObj.headerX) || 0);
+    const laneY = Number.isFinite(tObj.headerLaneY) ? tObj.headerLaneY : (Number(tObj.headerY) || 0);
+    const laneW = Number.isFinite(tObj.headerLaneW)
+      ? tObj.headerLaneW
+      : Math.max(Number(tObj.w) || 0, Number(tObj.headerMaxW) || 0);
+    const laneH = Number.isFinite(tObj.headerLaneH)
+      ? tObj.headerLaneH
+      : Math.max(Number(tObj.headerH) || 0, Number(tObj.h) || 0);
+    return `<div class="flow-track-header-lane${compactCls}" style="left:${laneX}px;top:${laneY}px;width:${laneW}px;height:${laneH}px;" data-track-id="${esc(tObj.id)}">
+      <div class="flow-track-header${compactCls}" data-track-id="${esc(tObj.id)}">
+        ${monogramHTML(mono, tone)}
+        <span class="flow-track-title" title="${esc(tObj.title)}">${esc(tObj.title)}</span>
+        <span class="flow-track-meta tabular">${esc(tr('flow.track_progress', '{done}/{total} done', '{done}/{total} 完了', { done: tObj.doneCount, total: tObj.totalCount }))}</span>
+        ${runsBadge}
+        ${originBtn}
+      </div>
     </div>`;
   }
 
@@ -3389,7 +3462,7 @@
             nowHTML = `<div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
           }
 
-          canvas.innerHTML = `<div class="flow-board" style="width:${layout.boardW}px;height:${layout.boardH}px;">
+          canvas.innerHTML = `<div class="flow-board" style="width:${layout.boardW}px;height:${layout.boardH}px;--flow-vp-w:${Math.round(vpW)}px;">
             ${bandsHTML}
             ${svgHTML}
             ${headersHTML}
@@ -3467,6 +3540,8 @@
     }
 
     renderNodeInspector();
+    ensureFlowCanvasResizeObserver();
+    syncFlowViewportMetrics();
     updateNowButtonState();
   }
 
@@ -7476,6 +7551,7 @@
     panToFlowRun,
     panToNode,
     syncFlowQuickBar,
+    syncFlowViewportMetrics,
     scrollToNow,
     updateNowButtonState,
     handleFlowViewportResize,

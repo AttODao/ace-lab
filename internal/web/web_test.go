@@ -11240,6 +11240,773 @@ async function flush(ticks = 12) {
 	}
 }
 
+func TestEmbeddedSPAFlowStickyTrackHeaders(t *testing.T) {
+	staticFS := StaticFS()
+
+	// =========================================================================
+	// 1. CSS Structural Assertions on Embedded static/app.css
+	// =========================================================================
+	cssBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+
+	collectCSSRuleBodies := func(src, wantSel string) []string {
+		var bodies []string
+		i := 0
+		n := len(src)
+		for i < n {
+			for i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			start := i
+			for i < n && src[i] != '{' && src[i] != ';' {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if src[i] == ';' {
+				i++
+				continue
+			}
+			prelude := strings.TrimSpace(src[start:i])
+			i++ // consume '{'
+			bodyStart := i
+			depth := 1
+			for i < n && depth > 0 {
+				switch src[i] {
+				case '{':
+					depth++
+				case '}':
+					depth--
+				}
+				i++
+			}
+			if depth != 0 {
+				t.Fatalf("unterminated CSS block for prelude %q", prelude)
+			}
+			body := src[bodyStart : i-1]
+			if strings.HasPrefix(prelude, "@") {
+				continue
+			}
+			for _, rawSel := range strings.Split(prelude, ",") {
+				if strings.Join(strings.Fields(rawSel), " ") == wantSel {
+					bodies = append(bodies, body)
+					break
+				}
+			}
+		}
+		return bodies
+	}
+
+	type cssDecl struct {
+		prop string
+		val  string
+	}
+	parseDecls := func(body string) []cssDecl {
+		var out []cssDecl
+		for _, raw := range strings.Split(body, ";") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			colon := strings.IndexByte(raw, ':')
+			if colon <= 0 {
+				continue
+			}
+			prop := strings.ToLower(strings.TrimSpace(raw[:colon]))
+			val := strings.Join(strings.Fields(raw[colon+1:]), " ")
+			out = append(out, cssDecl{prop: prop, val: val})
+		}
+		return out
+	}
+	declVal := func(decls []cssDecl, prop string) (string, bool) {
+		var val string
+		found := false
+		for _, d := range decls {
+			if d.prop == prop {
+				val = d.val
+				found = true
+			}
+		}
+		return val, found
+	}
+
+	const (
+		wantDesktopMaxWidth = "min(100%, 480px, calc(var(--flow-vp-w, 100vw) - 24px))"
+		wantCompactMaxWidth = "min(100%, 260px, calc(var(--flow-vp-w, 100vw) - 16px))"
+	)
+	desktopMaxWidthRe := regexp.MustCompile(`(?i)^min\(\s*100%\s*,\s*480px\s*,\s*calc\(\s*var\(\s*--flow-vp-w\s*,\s*100vw\s*\)\s+-\s+24px\s*\)\s*\)$`)
+	compactMaxWidthRe := regexp.MustCompile(`(?i)^min\(\s*100%\s*,\s*260px\s*,\s*calc\(\s*var\(\s*--flow-vp-w\s*,\s*100vw\s*\)\s+-\s+16px\s*\)\s*\)$`)
+	opaqueBgSubRe := regexp.MustCompile(`(?i)^var\(\s*--ef-bg-sub\s*\)$`)
+	forbiddenOverflowRe := regexp.MustCompile(`(?i)\b(?:hidden|auto|scroll|clip)\b`)
+
+	// 1a. .flow-track-header-lane base rule + zero sticky-breaking overflow declarations anywhere.
+	laneBodies := collectCSSRuleBodies(cleanCSS, ".flow-track-header-lane")
+	if len(laneBodies) == 0 {
+		t.Fatal("app.css missing .flow-track-header-lane rule")
+	}
+	laneDecls := parseDecls(strings.Join(laneBodies, ";"))
+	if got, ok := declVal(laneDecls, "position"); !ok || !strings.EqualFold(got, "absolute") {
+		t.Fatalf("app.css .flow-track-header-lane position = %q (present=%v), want \"absolute\"", got, ok)
+	}
+	if got, ok := declVal(laneDecls, "z-index"); !ok || got != "5" {
+		t.Fatalf("app.css .flow-track-header-lane z-index = %q (present=%v), want \"5\"", got, ok)
+	}
+	if got, ok := declVal(laneDecls, "pointer-events"); !ok || !strings.EqualFold(got, "none") {
+		t.Fatalf("app.css .flow-track-header-lane pointer-events = %q (present=%v), want \"none\"", got, ok)
+	}
+
+	phoneMediaBlocks := extractMediaBlocks(cleanCSS, "(max-width: 640px)")
+	if len(phoneMediaBlocks) == 0 {
+		t.Fatal("app.css missing @media (max-width: 640px) block")
+	}
+	phoneCSS := strings.Join(phoneMediaBlocks, "\n")
+
+	allLaneBodies := append([]string{}, laneBodies...)
+	allLaneBodies = append(allLaneBodies, collectCSSRuleBodies(cleanCSS, ".flow-track-header-lane.compact")...)
+	allLaneBodies = append(allLaneBodies, collectCSSRuleBodies(phoneCSS, ".flow-track-header-lane")...)
+	allLaneBodies = append(allLaneBodies, collectCSSRuleBodies(phoneCSS, ".flow-track-header-lane.compact")...)
+	for _, d := range parseDecls(strings.Join(allLaneBodies, ";")) {
+		if d.prop == "overflow" || d.prop == "overflow-x" || d.prop == "overflow-y" {
+			if forbiddenOverflowRe.MatchString(d.val) {
+				t.Fatalf("app.css .flow-track-header-lane must not set %s: %s (breaks position: sticky)", d.prop, d.val)
+			}
+		}
+	}
+
+	// 1b. .flow-track-header sticky pill rule.
+	headerBodies := collectCSSRuleBodies(cleanCSS, ".flow-track-header")
+	if len(headerBodies) == 0 {
+		t.Fatal("app.css missing .flow-track-header rule")
+	}
+	headerDecls := parseDecls(strings.Join(headerBodies, ";"))
+	if got, ok := declVal(headerDecls, "position"); !ok || !strings.EqualFold(got, "sticky") {
+		t.Fatalf("app.css .flow-track-header position = %q (present=%v), want \"sticky\"", got, ok)
+	}
+	if got, ok := declVal(headerDecls, "top"); !ok || !strings.EqualFold(got, "8px") {
+		t.Fatalf("app.css .flow-track-header top = %q (present=%v), want \"8px\"", got, ok)
+	}
+	if got, ok := declVal(headerDecls, "left"); !ok || !strings.EqualFold(got, "12px") {
+		t.Fatalf("app.css .flow-track-header left = %q (present=%v), want \"12px\"", got, ok)
+	}
+	if got, ok := declVal(headerDecls, "width"); !ok || !strings.EqualFold(got, "fit-content") {
+		t.Fatalf("app.css .flow-track-header width = %q (present=%v), want \"fit-content\"", got, ok)
+	}
+	if got, ok := declVal(headerDecls, "max-width"); !ok || !desktopMaxWidthRe.MatchString(got) {
+		t.Fatalf("app.css .flow-track-header max-width = %q (present=%v), want %q", got, ok, wantDesktopMaxWidth)
+	}
+	if got, ok := declVal(headerDecls, "pointer-events"); !ok || !strings.EqualFold(got, "auto") {
+		t.Fatalf("app.css .flow-track-header pointer-events = %q (present=%v), want \"auto\"", got, ok)
+	}
+	bgVal, hasBG := declVal(headerDecls, "background")
+	bgColorVal, hasBGColor := declVal(headerDecls, "background-color")
+	if (!hasBG || !opaqueBgSubRe.MatchString(bgVal)) && (!hasBGColor || !opaqueBgSubRe.MatchString(bgColorVal)) {
+		t.Fatalf("app.css .flow-track-header must set opaque background: var(--ef-bg-sub), got background=%q background-color=%q", bgVal, bgColorVal)
+	}
+	if hasBG && hasBGColor && !opaqueBgSubRe.MatchString(bgColorVal) {
+		t.Fatalf("app.css .flow-track-header background-color=%q overrides opaque var(--ef-bg-sub)", bgColorVal)
+	}
+
+	// 1c. .flow-track-header.compact sticky offsets + @media (max-width: 640px) 44px touch targets.
+	compactHeaderBodies := collectCSSRuleBodies(cleanCSS, ".flow-track-header.compact")
+	if len(compactHeaderBodies) == 0 {
+		t.Fatal("app.css missing .flow-track-header.compact rule")
+	}
+	compactHeaderDecls := parseDecls(strings.Join(compactHeaderBodies, ";"))
+	if got, ok := declVal(compactHeaderDecls, "top"); !ok || !strings.EqualFold(got, "8px") {
+		t.Fatalf("app.css .flow-track-header.compact top = %q (present=%v), want \"8px\"", got, ok)
+	}
+	if got, ok := declVal(compactHeaderDecls, "left"); !ok || !strings.EqualFold(got, "8px") {
+		t.Fatalf("app.css .flow-track-header.compact left = %q (present=%v), want \"8px\"", got, ok)
+	}
+	if got, ok := declVal(compactHeaderDecls, "max-width"); !ok || !compactMaxWidthRe.MatchString(got) {
+		t.Fatalf("app.css .flow-track-header.compact max-width = %q (present=%v), want %q", got, ok, wantCompactMaxWidth)
+	}
+
+	phoneCompactBodies := collectCSSRuleBodies(phoneCSS, ".flow-track-header.compact")
+	if len(phoneCompactBodies) == 0 {
+		t.Fatal("app.css @media (max-width: 640px) missing .flow-track-header.compact rule")
+	}
+	if got, ok := declVal(parseDecls(strings.Join(phoneCompactBodies, ";")), "height"); !ok || !strings.EqualFold(got, "44px") {
+		t.Fatalf("app.css @media (max-width: 640px) .flow-track-header.compact height = %q (present=%v), want \"44px\"", got, ok)
+	}
+	for _, originSel := range []string{".flow-track-origin-btn", ".flow-track-header.compact .flow-track-origin-btn"} {
+		originBodies := collectCSSRuleBodies(phoneCSS, originSel)
+		if len(originBodies) == 0 {
+			t.Fatalf("app.css @media (max-width: 640px) missing %s rule", originSel)
+		}
+		originDecls := parseDecls(strings.Join(originBodies, ";"))
+		if got, ok := declVal(originDecls, "min-width"); !ok || !strings.EqualFold(got, "44px") {
+			t.Fatalf("app.css @media (max-width: 640px) %s min-width = %q (present=%v), want \"44px\"", originSel, got, ok)
+		}
+		if got, ok := declVal(originDecls, "min-height"); !ok || !strings.EqualFold(got, "44px") {
+			t.Fatalf("app.css @media (max-width: 640px) %s min-height = %q (present=%v), want \"44px\"", originSel, got, ok)
+		}
+	}
+
+	// 1d. Light-theme elevation/surface overrides for explicit light and system light themes.
+	hasLightSurfaceDecl := func(decls []cssDecl) bool {
+		for _, d := range decls {
+			if (d.prop == "box-shadow" || d.prop == "background" || d.prop == "background-color") && strings.TrimSpace(d.val) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	lightExplicitBodies := collectCSSRuleBodies(cleanCSS, `html[data-theme="everforest-light"] .flow-track-header`)
+	if len(lightExplicitBodies) == 0 || !hasLightSurfaceDecl(parseDecls(strings.Join(lightExplicitBodies, ";"))) {
+		t.Fatal(`app.css missing light-theme override for html[data-theme="everforest-light"] .flow-track-header`)
+	}
+	lightMediaBlocks := extractMediaBlocks(cleanCSS, "(prefers-color-scheme: light)")
+	if len(lightMediaBlocks) == 0 {
+		t.Fatal("app.css missing @media (prefers-color-scheme: light) block")
+	}
+	lightSystemBodies := collectCSSRuleBodies(strings.Join(lightMediaBlocks, "\n"), `html[data-theme="system"] .flow-track-header`)
+	if len(lightSystemBodies) == 0 || !hasLightSurfaceDecl(parseDecls(strings.Join(lightSystemBodies, ";"))) {
+		t.Fatal(`app.css @media (prefers-color-scheme: light) missing light-theme override for html[data-theme="system"] .flow-track-header`)
+	}
+
+	// =========================================================================
+	// 2. Node.js VM Harness Assertions (Desktop + Mobile Sticky Header Lanes)
+	// =========================================================================
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, err := fs.ReadFile(staticFS, scriptRel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, err)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, err)
+		}
+		if err := os.WriteFile(dst, jsBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", scriptRel, err)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeStyleObj(inlineStyleText = '') {
+  const props = new Map();
+  for (const part of String(inlineStyleText || '').split(';')) {
+    const idx = part.indexOf(':');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) props.set(k, v);
+  }
+  return {
+    get width() { return props.get('width') || ''; },
+    set width(v) { props.set('width', String(v ?? '')); },
+    get height() { return props.get('height') || ''; },
+    set height(v) { props.set('height', String(v ?? '')); },
+    setProperty(k, v) { props.set(String(k), String(v ?? '')); },
+    getPropertyValue(k) { return props.has(String(k)) ? props.get(String(k)) : ''; },
+    removeProperty(k) { props.delete(String(k)); },
+    get cssText() {
+      return Array.from(props.entries()).map(([k, v]) => k + ':' + v).join(';');
+    }
+  };
+}
+
+const elements = new Map();
+let currentFlowBoard = null;
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  let rawHTML = '';
+  return {
+    id, tagName: tag.toUpperCase(), value: '', textContent: '', placeholder: '', hidden: false,
+    disabled: false, style: makeStyleObj(''), dataset: {},
+    scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 500, clientWidth: 1000,
+    classList: makeClassList(), className: '',
+    get innerHTML() { return rawHTML; },
+    set innerHTML(v) {
+      rawHTML = String(v ?? '');
+      if (this._onInnerHTML) this._onInnerHTML(rawHTML);
+    },
+    scrollTo(opts) {
+      if (opts && typeof opts === 'object') {
+        if (typeof opts.left === 'number') this.scrollLeft = opts.left;
+        if (typeof opts.top === 'number') this.scrollTop = opts.top;
+      }
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: this.clientWidth || 360, top: 0, bottom: this.clientHeight || 280, width: this.clientWidth || 360, height: this.clientHeight || 280 }; },
+    scrollIntoView() {}
+  };
+}
+
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+const dagCanvas = getEl('dag-canvas');
+dagCanvas._onInnerHTML = (html) => {
+  const m = /<div\b[^>]*\bclass="[^"]*\bflow-board\b[^"]*"[^>]*>/.exec(html);
+  if (!m) {
+    currentFlowBoard = null;
+    return;
+  }
+  const styleM = /\bstyle="([^"]*)"/.exec(m[0]);
+  const board = makeEl('', 'div');
+  board.className = 'flow-board';
+  board.classList.add('flow-board');
+  board.style = makeStyleObj(styleM ? styleM[1] : '');
+  currentFlowBoard = board;
+};
+dagCanvas.querySelector = (sel) => (sel && String(sel).includes('flow-board') ? currentFlowBoard : null);
+Object.defineProperty(dagCanvas, 'firstElementChild', {
+  configurable: true,
+  get() { return currentFlowBoard; }
+});
+Object.defineProperty(dagCanvas, 'children', {
+  configurable: true,
+  get() { return currentFlowBoard ? [currentFlowBoard] : []; }
+});
+
+const storageMap = new Map();
+let flowsFixture = [];
+const fixtureProjects = [
+  { id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 },
+  { id: 'proj-b', monogram: 'BET', display_name: 'beta', accent_token: 'blue', pinned_rank: 2, session_count: 0, needs_attention_count: 0 }
+];
+class FakeRO { observe() {} unobserve() {} disconnect() {} }
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error, Promise,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); }
+  },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; }
+    addEventListener() {}
+    close() { this.readyState = 3; }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  ResizeObserver: FakeRO,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url) => {
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: fixtureProjects,
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 3, running: 1 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [],
+        events_delta: [], latest_seq: 1
+      });
+    }
+    if (url === '/api/v1/ops') {
+      return makeResp(200, { incidents: [], reversible_facts: [], knowledge_flags: {}, engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} } });
+    }
+    if (url === '/api/v1/flows?include_graph=true') {
+      return makeResp(200, { flows: flowsFixture });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: (id) => getEl(id),
+    querySelector: (sel) => (sel && String(sel).includes('flow-board') ? currentFlowBoard : null),
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    visualViewport: { height: 800, addEventListener() {} },
+    ResizeObserver: FakeRO,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 12) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+function parseStyleAttr(attrs) {
+  const map = new Map();
+  const m = /\bstyle="([^"]*)"/.exec(String(attrs || ''));
+  if (!m) return map;
+  for (const part of m[1].split(';')) {
+    const idx = part.indexOf(':');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim().toLowerCase();
+    const v = part.slice(idx + 1).trim();
+    if (k) map.set(k, v);
+  }
+  return map;
+}
+
+function extractDivBlocksByClass(html, clsToken) {
+  const blocks = [];
+  const openRe = /<div\b([^>]*)>/g;
+  let m;
+  while ((m = openRe.exec(html)) !== null) {
+    const attrs = m[1];
+    const clsM = /\bclass="([^"]*)"/.exec(attrs);
+    const classes = clsM ? clsM[1].trim().split(/\s+/) : [];
+    if (!classes.includes(clsToken)) continue;
+    let depth = 1;
+    const pos = openRe.lastIndex;
+    const tagRe = /<\/?div\b[^>]*>/g;
+    tagRe.lastIndex = pos;
+    let tm;
+    while ((tm = tagRe.exec(html)) !== null) {
+      if (tm[0].startsWith('</')) depth--;
+      else depth++;
+      if (depth === 0) {
+        blocks.push({
+          attrs,
+          classes,
+          innerHTML: html.slice(pos, tm.index),
+          outerHTML: html.slice(m.index, tagRe.lastIndex)
+        });
+        break;
+      }
+    }
+    assert.strictEqual(depth, 0, 'unclosed <div class="' + clsToken + '"> in rendered Flow HTML');
+  }
+  return blocks;
+}
+
+(async () => {
+  await flush(12);
+  const AceLab = ctx.window.AceLab;
+  assert.strictEqual(typeof AceLab.syncFlowViewportMetrics, 'function', 'AceLab.syncFlowViewportMetrics must be exported');
+  assert.strictEqual(typeof AceLab.handleFlowViewportResize, 'function', 'AceLab.handleFlowViewportResize must be exported');
+
+  // =========================================================================
+  // A. Desktop (!compact): Wide Multi-Wave Track + Single-Node Zone-1 Track at Far Right
+  // =========================================================================
+  const wideRun1 = {
+    id: 'f-desk-wide-1', title: 'Wave 1 History', primary_project_id: 'proj-a',
+    origin_session_id: 's-sticky-desk', origin_session_title: 'Wide Sticky Workflow',
+    status: 'done', created_at: 100, finished_at: 120,
+    nodes: [
+      { id: 'd1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'D1 Plan', status: 'done', started_at: 100, finished_at: 105 },
+      { id: 'd2a', kind: 'agent', project_id: 'proj-a', wave_index: 2, title: 'D2A Backend', status: 'done', started_at: 106, finished_at: 111 },
+      { id: 'd2b', kind: 'exec', project_id: 'proj-a', wave_index: 2, title: 'D2B Frontend', status: 'done', started_at: 106, finished_at: 112 },
+      { id: 'd3', kind: 'exec', project_id: 'proj-a', wave_index: 3, title: 'D3 Gate', status: 'done', started_at: 113, finished_at: 120 }
+    ],
+    edges: [
+      { from: 'd1', to: 'd2a' },
+      { from: 'd1', to: 'd2b' },
+      { from: 'd2a', to: 'd3' },
+      { from: 'd2b', to: 'd3' }
+    ]
+  };
+  const wideRun2 = {
+    id: 'f-desk-wide-2', title: 'Wave 2 Active', primary_project_id: 'proj-a',
+    origin_session_id: 's-sticky-desk', origin_session_title: 'Wide Sticky Workflow',
+    status: 'running', created_at: 125,
+    nodes: [
+      { id: 'a1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'A1 Ship', status: 'running', started_at: 125 }
+    ],
+    edges: []
+  };
+  const farRightSoloRun = {
+    id: 'f-desk-solo', title: 'Far Right Solo', primary_project_id: 'proj-b',
+    origin_session_id: null, status: 'running', created_at: 120,
+    nodes: [
+      { id: 'sr1', kind: 'agent', project_id: 'proj-b', wave_index: 1, title: 'SoloRight', status: 'running', started_at: 120 }
+    ],
+    edges: []
+  };
+
+  const deskRuns = [wideRun1, wideRun2, farRightSoloRun];
+  const deskLayout = AceLab.computeUnifiedFlowLayout(deskRuns, { compact: false, viewportWidth: 900, viewportHeight: 500 });
+  assert.strictEqual(deskLayout.tracks.length, 2, 'desktop fixture produces 2 tracks (wide multi-wave + far-right solo)');
+  const wideTrack = deskLayout.tracks.find(t => t.id === 'session:s-sticky-desk');
+  const soloTrack = deskLayout.tracks.find(t => t.id === 'run:f-desk-solo');
+  assert(wideTrack && soloTrack, 'both wide multi-wave track and far-right solo track exist');
+  assert(wideTrack.w > 900, 'wide multi-wave track exceeds 900px viewport width (got ' + wideTrack.w + ')');
+  assert.strictEqual(soloTrack.right, wideTrack.right, 'single-node Zone-1 track sits flush at far-right node edge');
+  assert(soloTrack.w < soloTrack.headerMaxW, 'narrow single-node track has headerMaxW (' + soloTrack.headerMaxW + ') > node span w (' + soloTrack.w + ')');
+  assert(soloTrack.headerX + Math.max(soloTrack.w, soloTrack.headerMaxW) + 16 > soloTrack.right + 28, 'non-vacuous precondition: solo track sticky header lane extends past standard node contentRight + boardPadX');
+
+  for (const t of deskLayout.tracks) {
+    assert.strictEqual(typeof t.headerLaneX, 'number', 'desktop track ' + t.id + ' headerLaneX is numeric');
+    assert.strictEqual(typeof t.headerLaneY, 'number', 'desktop track ' + t.id + ' headerLaneY is numeric');
+    assert.strictEqual(typeof t.headerLaneW, 'number', 'desktop track ' + t.id + ' headerLaneW is numeric');
+    assert.strictEqual(typeof t.headerLaneH, 'number', 'desktop track ' + t.id + ' headerLaneH is numeric');
+    assert.strictEqual(t.headerLaneX, t.headerX, 'desktop track ' + t.id + ' headerLaneX === headerX');
+    assert.strictEqual(t.headerLaneY, t.headerY, 'desktop track ' + t.id + ' headerLaneY === headerY');
+    assert.strictEqual(t.headerLaneW, Math.max(t.w, t.headerMaxW), 'desktop track ' + t.id + ' headerLaneW === Math.max(w, headerMaxW)');
+    assert.strictEqual(t.headerLaneH, Math.max(t.headerH, t.contentBottom - t.headerY), 'desktop track ' + t.id + ' headerLaneH === Math.max(headerH, contentBottom - headerY)');
+    assert(deskLayout.boardW >= t.headerLaneX + t.headerLaneW + 16, 'desktop boardW (' + deskLayout.boardW + ') >= headerLaneX + headerLaneW + 16 (' + (t.headerLaneX + t.headerLaneW + 16) + ') for ' + t.id);
+  }
+  assert.strictEqual(soloTrack.headerLaneW, 280, 'solo track headerLaneW expands to headerMaxW=280');
+  assert.strictEqual(soloTrack.headerLaneH, 132, 'solo track headerLaneH spans 26px header + 10px gap + 96px node = 132px');
+  assert.strictEqual(wideTrack.headerLaneW, wideTrack.w, 'wide track headerLaneW matches full track span w');
+  assert.strictEqual(wideTrack.headerLaneH, 250, 'wide 2-row track headerLaneH spans 26px header + 10px gap + 214px rows = 250px');
+
+  // =========================================================================
+  // B. Desktop Optical Shift Keeps headerLaneY Synchronized with headerY and bandY
+  // =========================================================================
+  const unshifted = AceLab.computeUnifiedFlowLayout([farRightSoloRun], { compact: false, viewportWidth: 900, viewportHeight: 200 });
+  const shifted = AceLab.computeUnifiedFlowLayout([farRightSoloRun], { compact: false, viewportWidth: 900, viewportHeight: 900 });
+  assert.strictEqual(unshifted.boardH, 208, 'unshifted solo track boardH === 132 + 38*2 = 208');
+  assert.strictEqual(shifted.boardH, 900, 'tall viewport solo track boardH expands to 900');
+  const tUn = unshifted.tracks[0];
+  const tSh = shifted.tracks[0];
+  const expectedOpticalShift = Math.round((900 - 132) * 0.42) - 38;
+  assert.strictEqual(expectedOpticalShift, 285, 'expected optical shift is 285px');
+  assert.strictEqual(tSh.headerY - tUn.headerY, expectedOpticalShift, 'optical shift translates headerY by +285px');
+  assert.strictEqual(tSh.bandY - tUn.bandY, expectedOpticalShift, 'optical shift translates bandY by +285px');
+  assert.strictEqual(tSh.headerLaneY - tUn.headerLaneY, expectedOpticalShift, 'optical shift translates headerLaneY by exact same +285px offset');
+  assert.strictEqual(tSh.headerLaneY, tSh.headerY, 'post-shift headerLaneY === headerY');
+  assert.strictEqual(tSh.headerLaneH, tUn.headerLaneH, 'optical shift preserves headerLaneH');
+  assert.strictEqual(tSh.headerLaneH, Math.max(tSh.headerH, tSh.contentBottom - tSh.headerY), 'post-shift headerLaneH === Math.max(headerH, contentBottom - headerY)');
+
+  // =========================================================================
+  // C. Desktop renderFlowView() Markup + syncFlowViewportMetrics() / handleFlowViewportResize()
+  // =========================================================================
+  AceLab.state.view = 'flow';
+  AceLab.state.flowStatusFilter = 'all';
+  AceLab.state.selectedRunId = null;
+  AceLab.state.selectedNodeId = null;
+  AceLab.state.settings.ui_language = 'en';
+  ctx.window.innerWidth = 1280;
+  dagCanvas.clientWidth = 900;
+  dagCanvas.clientHeight = 500;
+  flowsFixture = deskRuns;
+  AceLab.state.allFlows = deskRuns;
+  AceLab.state.flowsByID = Object.fromEntries(deskRuns.map(r => [r.id, r]));
+  AceLab.renderFlowView();
+
+  const deskHTML = dagCanvas.innerHTML;
+  const deskBoardBlocks = extractDivBlocksByClass(deskHTML, 'flow-board');
+  assert.strictEqual(deskBoardBlocks.length, 1, 'desktop renderFlowView emits exactly one .flow-board');
+  const deskBoardStyle = parseStyleAttr(deskBoardBlocks[0].attrs);
+  assert.strictEqual(deskBoardStyle.get('--flow-vp-w'), '900px', 'desktop .flow-board emits --flow-vp-w:900px');
+  assert.strictEqual(deskBoardStyle.get('width'), deskLayout.boardW + 'px', 'desktop .flow-board width matches deskLayout.boardW');
+  assert.strictEqual(deskBoardStyle.get('height'), deskLayout.boardH + 'px', 'desktop .flow-board height matches deskLayout.boardH');
+
+  const deskLanes = extractDivBlocksByClass(deskHTML, 'flow-track-header-lane');
+  const deskAllHeaders = extractDivBlocksByClass(deskHTML, 'flow-track-header');
+  assert.strictEqual(deskLanes.length, 2, 'desktop renderFlowView emits 2 .flow-track-header-lane wrappers');
+  assert.strictEqual(deskAllHeaders.length, 2, 'desktop renderFlowView emits exactly 2 .flow-track-header pills');
+
+  for (const tObj of deskLayout.tracks) {
+    const lane = deskLanes.find(b => b.outerHTML.includes('data-track-id="' + tObj.id + '"'));
+    assert(lane, 'desktop .flow-track-header-lane rendered for track ' + tObj.id);
+    assert.strictEqual(lane.classes.includes('compact'), false, 'desktop lane omits .compact');
+    const laneStyle = parseStyleAttr(lane.attrs);
+    assert.strictEqual(laneStyle.get('left'), tObj.headerLaneX + 'px', 'desktop lane left matches headerLaneX for ' + tObj.id);
+    assert.strictEqual(laneStyle.get('top'), tObj.headerLaneY + 'px', 'desktop lane top matches headerLaneY for ' + tObj.id);
+    assert.strictEqual(laneStyle.get('width'), tObj.headerLaneW + 'px', 'desktop lane width matches headerLaneW for ' + tObj.id);
+    assert.strictEqual(laneStyle.get('height'), tObj.headerLaneH + 'px', 'desktop lane height matches headerLaneH for ' + tObj.id);
+
+    const innerHeaders = extractDivBlocksByClass(lane.innerHTML, 'flow-track-header');
+    assert.strictEqual(innerHeaders.length, 1, 'desktop lane wraps exactly one .flow-track-header for ' + tObj.id);
+    assert.strictEqual(innerHeaders[0].classes.includes('flow-track-header'), true, 'inner element keeps flow-track-header class');
+    assert.strictEqual(innerHeaders[0].classes.includes('compact'), false, 'desktop inner header omits .compact');
+    const hdrStyle = parseStyleAttr(innerHeaders[0].attrs);
+    assert.strictEqual(hdrStyle.has('left'), false, 'sticky .flow-track-header must not carry inline left override');
+    assert.strictEqual(hdrStyle.has('top'), false, 'sticky .flow-track-header must not carry inline top override');
+    assert(innerHeaders[0].innerHTML.includes(tObj.title), 'inner header renders track title ' + tObj.title);
+  }
+
+  const wideLane = deskLanes.find(b => b.outerHTML.includes('data-track-id="session:s-sticky-desk"'));
+  const wideHeaderHTML = extractDivBlocksByClass(wideLane.innerHTML, 'flow-track-header')[0].innerHTML;
+  assert(wideHeaderHTML.includes('class="flow-track-title"') && wideHeaderHTML.includes('Wide Sticky Workflow'), 'wide track header preserves title');
+  assert(wideHeaderHTML.includes('>4/5 done<'), 'wide track header preserves exact progress 4/5 done');
+  assert(wideHeaderHTML.includes('flow-track-runs-badge') && wideHeaderHTML.includes('>2 runs<'), 'wide track header preserves 2 runs badge');
+  assert(wideHeaderHTML.includes('data-action="flow-open-session"') && wideHeaderHTML.includes('data-sid="s-sticky-desk"') && wideHeaderHTML.includes('Origin Chat'), 'wide track header preserves Origin Chat button');
+
+  // Verify live --flow-vp-w updates via syncFlowViewportMetrics() and handleFlowViewportResize().
+  const liveBoard = dagCanvas.querySelector('.flow-board');
+  assert(liveBoard !== null, 'live .flow-board mounted in #dag-canvas');
+  assert.strictEqual(liveBoard.style.getPropertyValue('--flow-vp-w'), '900px', 'initial live .flow-board has --flow-vp-w: 900px');
+
+  dagCanvas.clientWidth = 742.6;
+  AceLab.syncFlowViewportMetrics();
+  assert.strictEqual(liveBoard.style.getPropertyValue('--flow-vp-w'), '743px', 'syncFlowViewportMetrics() rounds clientWidth 742.6 -> 743px on .flow-board');
+
+  dagCanvas.clientWidth = 860.4;
+  AceLab.handleFlowViewportResize();
+  const boardAfterResize = dagCanvas.querySelector('.flow-board');
+  assert(boardAfterResize !== null, '.flow-board remains mounted after desktop handleFlowViewportResize()');
+  assert.strictEqual(boardAfterResize.style.getPropertyValue('--flow-vp-w'), '860px', 'handleFlowViewportResize() rounds clientWidth 860.4 -> 860px on .flow-board');
+
+  // =========================================================================
+  // D. Mobile (compact, innerWidth = 390): Zone-1+Zone-0 Track + Zone-0-Only Track Below NOW
+  // =========================================================================
+  const mobMixedRun = {
+    id: 'f-mob-mixed', title: 'Mobile Mixed Workflow', primary_project_id: 'proj-a',
+    origin_session_id: 's-mob-mixed', origin_session_title: 'Mobile Mixed Workflow',
+    status: 'running', created_at: 200,
+    nodes: [
+      { id: 'mm0', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'MM0 Done', status: 'done' },
+      { id: 'mm1a', kind: 'agent', project_id: 'proj-a', wave_index: 2, title: 'MM1A Run', status: 'running' },
+      { id: 'mm1b', kind: 'exec', project_id: 'proj-a', wave_index: 2, title: 'MM1B Run', status: 'running' },
+      { id: 'mm2', kind: 'select', project_id: 'proj-a', wave_index: 3, title: 'MM2 Queue', status: 'queued' }
+    ],
+    edges: [
+      { from: 'mm0', to: 'mm1a' },
+      { from: 'mm0', to: 'mm1b' },
+      { from: 'mm1a', to: 'mm2' },
+      { from: 'mm1b', to: 'mm2' }
+    ]
+  };
+  const mobZ0OnlyRun = {
+    id: 'f-mob-z0', title: 'Mobile Completed History', primary_project_id: 'proj-b',
+    origin_session_id: null, status: 'done', created_at: 190,
+    nodes: [
+      { id: 'mz1', kind: 'agent', project_id: 'proj-b', wave_index: 1, title: 'MZ1 Old', status: 'done' },
+      { id: 'mz2', kind: 'exec', project_id: 'proj-b', wave_index: 2, title: 'MZ2 Done', status: 'done' }
+    ],
+    edges: [{ from: 'mz1', to: 'mz2' }]
+  };
+
+  const mobRuns = [mobMixedRun, mobZ0OnlyRun];
+  const mobLayout = AceLab.computeUnifiedFlowLayout(mobRuns, { compact: true, viewportWidth: 390, viewportHeight: 700 });
+  assert.strictEqual(mobLayout.tracks.length, 2, 'mobile fixture produces 2 tracks (mixed + Zone-0-only)');
+  assert(mobLayout.nowAnchor && mobLayout.nowAnchor.orientation === 'horizontal', 'mobile layout produces horizontal NOW divider');
+  const mobMixedTrack = mobLayout.tracks.find(t => t.id === 'session:s-mob-mixed');
+  const mobZ0Track = mobLayout.tracks.find(t => t.id === 'run:f-mob-z0');
+  assert(mobMixedTrack && mobZ0Track, 'both mobile mixed track and Zone-0-only track exist');
+  assert.strictEqual(mobMixedTrack.hasZone1, true, 'mixed mobile track has Zone 1 nodes');
+  assert.strictEqual(mobMixedTrack.hasZone0, true, 'mixed mobile track has Zone 0 nodes');
+  assert.strictEqual(mobZ0Track.hasZone1, false, 'Zone-0-only mobile track has no Zone 1 nodes');
+  assert.strictEqual(mobZ0Track.hasZone0, true, 'Zone-0-only mobile track has Zone 0 nodes');
+  assert(mobZ0Track.contentTop > mobLayout.nowAnchor.y, 'Zone-0-only track nodes sit strictly below horizontal NOW (contentTop=' + mobZ0Track.contentTop + ' > nowY=' + mobLayout.nowAnchor.y + ')');
+  assert(mobZ0Track.headerLaneY < mobLayout.nowAnchor.y, 'Zone-0-only track sticky header lane starts above horizontal NOW');
+
+  for (const t of mobLayout.tracks) {
+    assert.strictEqual(t.headerLaneX, t.headerX, 'mobile track ' + t.id + ' headerLaneX === headerX');
+    assert.strictEqual(t.headerLaneY, t.headerY, 'mobile track ' + t.id + ' headerLaneY === headerY');
+    assert.strictEqual(t.headerLaneW, t.headerMaxW, 'mobile track ' + t.id + ' headerLaneW === headerMaxW');
+    assert(t.headerLaneH >= t.headerH, 'mobile track ' + t.id + ' headerLaneH >= headerH');
+    assert(t.headerLaneY + t.headerLaneH >= t.contentBottom, 'mobile track ' + t.id + ' sticky lane spans vertically down to bottommost node (' + (t.headerLaneY + t.headerLaneH) + ' >= ' + t.contentBottom + ')');
+    assert(mobLayout.boardW >= t.headerLaneX + t.headerLaneW, 'mobile boardW accommodates lane right edge for ' + t.id);
+  }
+
+  ctx.window.innerWidth = 390;
+  dagCanvas.clientWidth = 390;
+  dagCanvas.clientHeight = 700;
+  flowsFixture = mobRuns;
+  AceLab.state.allFlows = mobRuns;
+  AceLab.state.flowsByID = Object.fromEntries(mobRuns.map(r => [r.id, r]));
+  AceLab.renderFlowView();
+
+  const mobHTML = dagCanvas.innerHTML;
+  const mobBoardBlocks = extractDivBlocksByClass(mobHTML, 'flow-board');
+  assert.strictEqual(mobBoardBlocks.length, 1, 'mobile renderFlowView emits exactly one .flow-board');
+  assert.strictEqual(parseStyleAttr(mobBoardBlocks[0].attrs).get('--flow-vp-w'), '390px', 'mobile .flow-board emits --flow-vp-w:390px');
+
+  const mobLanes = extractDivBlocksByClass(mobHTML, 'flow-track-header-lane');
+  const mobAllHeaders = extractDivBlocksByClass(mobHTML, 'flow-track-header');
+  assert.strictEqual(mobLanes.length, 2, 'mobile renderFlowView emits 2 .flow-track-header-lane wrappers');
+  assert.strictEqual(mobAllHeaders.length, 2, 'mobile renderFlowView emits 2 .flow-track-header pills');
+
+  for (const tObj of mobLayout.tracks) {
+    const lane = mobLanes.find(b => b.outerHTML.includes('data-track-id="' + tObj.id + '"'));
+    assert(lane, 'mobile .flow-track-header-lane rendered for track ' + tObj.id);
+    assert.strictEqual(lane.classes.includes('compact'), true, 'mobile lane emits .flow-track-header-lane.compact for ' + tObj.id);
+    const laneStyle = parseStyleAttr(lane.attrs);
+    assert.strictEqual(laneStyle.get('left'), tObj.headerLaneX + 'px', 'mobile lane left matches headerLaneX for ' + tObj.id);
+    assert.strictEqual(laneStyle.get('top'), tObj.headerLaneY + 'px', 'mobile lane top matches headerLaneY for ' + tObj.id);
+    assert.strictEqual(laneStyle.get('width'), tObj.headerLaneW + 'px', 'mobile lane width matches headerLaneW for ' + tObj.id);
+    assert.strictEqual(laneStyle.get('height'), tObj.headerLaneH + 'px', 'mobile lane height matches headerLaneH for ' + tObj.id);
+
+    const innerHeaders = extractDivBlocksByClass(lane.innerHTML, 'flow-track-header');
+    assert.strictEqual(innerHeaders.length, 1, 'mobile lane wraps exactly one .flow-track-header for ' + tObj.id);
+    assert.strictEqual(innerHeaders[0].classes.includes('compact'), true, 'mobile inner header emits .flow-track-header.compact for ' + tObj.id);
+    const hdrStyle = parseStyleAttr(innerHeaders[0].attrs);
+    assert.strictEqual(hdrStyle.has('left'), false, 'mobile sticky .flow-track-header.compact must not carry inline left override');
+    assert.strictEqual(hdrStyle.has('top'), false, 'mobile sticky .flow-track-header.compact must not carry inline top override');
+    assert(innerHeaders[0].innerHTML.includes(tObj.title), 'mobile inner header renders title ' + tObj.title);
+  }
+
+  dagCanvas.clientWidth = 360.4;
+  AceLab.syncFlowViewportMetrics();
+  assert.strictEqual(dagCanvas.querySelector('.flow-board').style.getPropertyValue('--flow-vp-w'), '360px', 'mobile syncFlowViewportMetrics() rounds clientWidth 360.4 -> 360px');
+
+  // Empty-state safety: syncFlowViewportMetrics() cleanly no-ops when .flow-board is unmounted.
+  AceLab.state.allFlows = [];
+  AceLab.state.flowsByID = {};
+  AceLab.state.currentFlow = null;
+  AceLab.renderFlowView();
+  assert.strictEqual(dagCanvas.querySelector('.flow-board'), null, 'empty flow view unmounts .flow-board');
+  AceLab.syncFlowViewportMetrics();
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+
+	harnessPath := filepath.Join(tmpDir, "flow_sticky_track_headers_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write flow_sticky_track_headers_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Flow sticky track headers test failed: %v\n%s", cerr, string(out))
+	}
+}
+
 func TestEmbeddedSPAFlowComposerModal(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
