@@ -4594,3 +4594,69 @@ func TestMCPSideSessionFlowSwarmIDORAndAutoTitleInterval(t *testing.T) {
 		t.Fatalf("updateSettingsCalls incremented on invalid auto_title_interval: got %d, want %d", adminCtrl.updateSettingsCalls.Load(), beforeUpdates)
 	}
 }
+
+// TestMCPToolSearchCancelledContextReturnsZeroResults proves ace_search aborts immediately
+// when the request context is already cancelled: it must return a clean cancellation error
+// instead of walking the worktree and leaking result lines.
+func TestMCPToolSearchCancelledContextReturnsZeroResults(t *testing.T) {
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeHashline
+	stdProf.EditStrategy.MaxSingleEditLines = 50
+	stdProf.WorkflowPolicy.RequirePlanAboveFiles = 3
+
+	srv, _, _, sid, _, wt := setupMCPFixture(t, stdProf, false, &stubExec{})
+	needlePath := filepath.Join(wt, "alpha.txt")
+	if err := os.WriteFile(needlePath, []byte("cancellation needle line\nsecond line\n"), 0o600); err != nil {
+		t.Fatalf("write alpha.txt: %v", err)
+	}
+	searchArgs := map[string]any{"pattern": "needle"}
+
+	// Control run on a live context: the fixture is genuinely searchable, so a later
+	// cancellation result cannot be explained by a broken or empty worktree.
+	live := callMCPTool(t, srv, sid, "ace_search", searchArgs)
+	if live.IsError {
+		t.Fatalf("ace_search with live context failed: %s", live.Content[0].Text)
+	}
+	if !strings.Contains(live.Content[0].Text, "alpha.txt:1:") {
+		t.Fatalf("ace_search live context missing expected hit: %q", live.Content[0].Text)
+	}
+
+	// Cancelled context: the tool must return a clean cancellation error with zero results.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rawArgs, err := json.Marshal(searchArgs)
+	if err != nil {
+		t.Fatalf("marshal search args: %v", err)
+	}
+	params, err := json.Marshal(map[string]any{
+		"name":      "ace_search",
+		"arguments": json.RawMessage(rawArgs),
+	})
+	if err != nil {
+		t.Fatalf("marshal tools/call params: %v", err)
+	}
+	resp := srv.HandleRPC(ctx, sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("2"),
+		Method:  "tools/call",
+		Params:  params,
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error on cancelled ace_search: %+v", resp.Error)
+	}
+	res, ok := resp.Result.(mcp.CallToolResult)
+	if !ok {
+		t.Fatalf("unexpected result type %T", resp.Result)
+	}
+	if !res.IsError {
+		t.Fatalf("cancelled ace_search must be reported as an error, got: %q", res.Content[0].Text)
+	}
+	out := res.Content[0].Text
+	if !strings.Contains(out, "ace_search: cancelled:") || !strings.Contains(out, context.Canceled.Error()) {
+		t.Fatalf("cancelled ace_search output = %q, want clean cancellation error", out)
+	}
+	if strings.Contains(out, "alpha.txt") || strings.Contains(out, "needle") {
+		t.Fatalf("cancelled ace_search leaked result content: %q", out)
+	}
+}

@@ -1,6 +1,6 @@
 # `ace-lab` Adversarial Go Test Architecture (`test-plan.md`)
 
-- **Revision**: v3 (Synchronized with `spec.md` & `design.md` v6 — SQLite `v1..v11` migrations including the v7 learning loop, 30-tool MCP server with `ace_macro`, ACP reasoning quality upgrades, and v8+ borderless EN/JA SPA)
+- **Revision**: v3 (Synchronized with `spec.md` & `design.md` v6 — SQLite `v1..v12` migrations including the v7 learning loop, 31-tool MCP server with `ace_macro`, ACP reasoning quality upgrades, and v8+ borderless EN/JA SPA)
 - **Tier-1 Contracts (single sources of truth)**: [docs/contracts/architecture-layers.md](contracts/architecture-layers.md), [docs/contracts/schema-ledger.md](contracts/schema-ledger.md), [docs/contracts/api-and-mcp.md](contracts/api-and-mcp.md), [docs/contracts/ui-tokens-and-views.md](contracts/ui-tokens-and-views.md)
 - **Role**: Binding **Verification, Security & Anti-Slop Contract** across Waves 1–7 (`1, 2, 3, 4, 5A, 5B, 6, 7`) plus the v7 learning loop / ACP reasoning quality matrix (§2.9) and for every post-wave clean-context adversarial audit. Any wave that violates Section 1 or omits/weakens any test or assertion in Section 2 is **automatically rejected**.
 

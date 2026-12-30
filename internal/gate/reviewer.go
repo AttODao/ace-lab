@@ -363,12 +363,19 @@ func (g *round2SwarmGuard) shouldSkipSwarm(ctx context.Context, req GateRunReque
 // snapshot supplies the changed path set while the round-1 line baselines supply the per-file
 // line delta; outside a git worktree the caller-supplied request delta is the only available
 // measure. ok=false means the delta could not be measured, so the swarm must not be skipped.
+//
+// A round-1 file that is no longer part of the fresh snapshot was reverted to HEAD or deleted
+// during the repair round. Such a revert is itself repair work, so every round-1 baseline path
+// missing from the snapshot is measured against its current content (or, when the file is gone
+// or unreadable, counted as at least round2SwarmSkipMaxDeltaLines) instead of being dropped.
 func (g *round2SwarmGuard) incrementalDelta(ctx context.Context, req GateRunRequest, worktreePath string) ([]string, int, bool) {
 	wt := strings.TrimSpace(worktreePath)
 	if g.gitRepo && wt != "" {
 		if snap, err := ship.CaptureWorktreeDeltaSnapshot(ctx, wt, ""); err == nil && snap != nil {
 			lines := 0
+			seen := make(map[string]bool, len(snap.ChangedPaths))
 			for _, rel := range snap.ChangedPaths {
+				seen[rel] = true
 				base, known := g.baseline[rel]
 				if !known {
 					// A path without a readable round-1 baseline (new file, or a file that was
@@ -381,7 +388,29 @@ func (g *round2SwarmGuard) incrementalDelta(ctx context.Context, req GateRunRequ
 				}
 				lines += changedLineSpan(base, cur)
 			}
-			return snap.ChangedPaths, lines, true
+			reverted := make([]string, 0, len(g.baseline))
+			for rel := range g.baseline {
+				if seen[rel] {
+					continue
+				}
+				reverted = append(reverted, rel)
+			}
+			sort.Strings(reverted)
+			paths := make([]string, 0, len(snap.ChangedPaths)+len(reverted))
+			paths = append(paths, snap.ChangedPaths...)
+			for _, rel := range reverted {
+				paths = append(paths, rel)
+				base := g.baseline[rel]
+				cur, curOK := readRoundBaselineLines(filepath.Join(wt, filepath.FromSlash(rel)))
+				if !curOK {
+					// The file is gone or unreadable now: the whole round-1 content was undone.
+					// Never let a deletion count for less than the skip threshold.
+					lines += max(len(base), round2SwarmSkipMaxDeltaLines)
+					continue
+				}
+				lines += changedLineSpan(base, cur)
+			}
+			return paths, lines, true
 		}
 	}
 	if len(req.ChangedFiles) == 0 && req.ChangedLines == 0 {

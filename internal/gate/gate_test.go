@@ -9908,3 +9908,344 @@ func TestTwoStageReviewIncrementalRound2SwarmSkip(t *testing.T) {
 		assertRound2Outcome(t, gr, req, swarm, autoReturnCalls, 2)
 	})
 }
+
+// TestTwoStageReviewRound2SwarmSpawnsOnLargeRevertedRound1File is a regression test for the
+// round-2 incremental delta measurement. A round-1 file whose large round-1 change is undone
+// during the repair round (reverted to HEAD or deleted outright) is itself repair work, so the
+// guard must never drop it from the delta: round2SwarmGuard.incrementalDelta has to report it
+// and the round-2 Review Swarm must still launch (swarmCalls == 2) even when the only other
+// round-2 edit is a 2-line change to a second round-1 file.
+func TestTwoStageReviewRound2SwarmSpawnsOnLargeRevertedRound1File(t *testing.T) {
+	ctx := context.Background()
+
+	bigHead := "package sample\n"
+	// bigRound1 adds 60 lines, well above round2SwarmSkipMaxDeltaLines (30).
+	bigRound1 := bigHead + strings.Repeat("// round1 bulk line\n", 60)
+	otherHead := "package sample\n\nfunc Other() bool {\n\treturn true\n}\n"
+	otherRound1 := otherHead + "// round1\n"
+	// Exactly 2 changed lines (1 removed + 1 added) on the second round-1 file.
+	otherRound2 := strings.Replace(otherRound1, "\treturn true", "\treturn false", 1)
+
+	splitLines := func(s string) []string {
+		return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	}
+	if got := changedLineSpan(splitLines(otherRound1), splitLines(otherRound2)); got != 2 {
+		t.Fatalf("round-2 edit to other.go = %d changed lines, want 2", got)
+	}
+
+	seedRound1 := func(t *testing.T, repoDir string) {
+		t.Helper()
+		initGateGitRepo(t, repoDir)
+		wave4WriteFile(t, repoDir, "internal/gate/big.go", bigHead)
+		wave4WriteFile(t, repoDir, "internal/gate/other.go", otherHead)
+		wave4Git(t, repoDir, "add", "internal/gate/big.go", "internal/gate/other.go")
+		wave4Git(t, repoDir, "commit", "-m", "add round1 targets")
+		// Round-1 worktree state: both files carry the round-1 edits.
+		wave4WriteFile(t, repoDir, "internal/gate/big.go", bigRound1)
+		wave4WriteFile(t, repoDir, "internal/gate/other.go", otherRound1)
+	}
+
+	// Part 1: the guard must report the reverted round-1 file as round-2 delta.
+	t.Run("incremental_delta_counts_reverted_round1_file", func(t *testing.T) {
+		repoDir := filepath.Join(t.TempDir(), "reverted-unit")
+		seedRound1(t, repoDir)
+		req := GateRunRequest{
+			SessionID: "s-r2-reverted-unit", TurnSeq: 1, WorktreePath: repoDir,
+			ChangedFiles: []string{"internal/gate/big.go", "internal/gate/other.go"}, ChangedLines: 200,
+		}
+		guard := newRound2SwarmGuard(req, repoDir)
+		if !guard.gitRepo {
+			t.Fatalf("guard.gitRepo = false, want true for a real git worktree")
+		}
+
+		// Round-2 repair: big.go is reverted to HEAD (so it leaves the dirty snapshot) while
+		// other.go receives a 2-line edit.
+		wave4WriteFile(t, repoDir, "internal/gate/big.go", bigHead)
+		wave4WriteFile(t, repoDir, "internal/gate/other.go", otherRound2)
+
+		paths, changedLines, ok := guard.incrementalDelta(ctx, req, repoDir)
+		if !ok {
+			t.Fatalf("incrementalDelta ok = false, want a measurable delta")
+		}
+		if changedLines < round2SwarmSkipMaxDeltaLines {
+			t.Fatalf("incrementalDelta changedLines = %d, want >= %d (the reverted round-1 file must count)",
+				changedLines, round2SwarmSkipMaxDeltaLines)
+		}
+		foundReverted := false
+		for _, p := range paths {
+			if normalizeRoundPath(p) == "internal/gate/big.go" {
+				foundReverted = true
+				break
+			}
+		}
+		if !foundReverted {
+			t.Fatalf("incrementalDelta paths = %v, want the reverted round-1 file internal/gate/big.go", paths)
+		}
+		if guard.shouldSkipSwarm(ctx, req, repoDir) {
+			t.Fatalf("shouldSkipSwarm = true, want false: a reverted large round-1 file must keep the round-2 swarm")
+		}
+	})
+
+	// Part 2: end to end, the round-2 Review Swarm still launches for both shapes.
+	cases := []struct {
+		name   string
+		round2 func(t *testing.T, repoDir string)
+	}{
+		{"reverted_round1_file_spawns_round2_swarm", func(t *testing.T, repoDir string) {
+			wave4WriteFile(t, repoDir, "internal/gate/big.go", bigHead)
+			wave4WriteFile(t, repoDir, "internal/gate/other.go", otherRound2)
+		}},
+		{"deleted_round1_file_spawns_round2_swarm", func(t *testing.T, repoDir string) {
+			if err := os.Remove(filepath.Join(repoDir, "internal", "gate", "big.go")); err != nil {
+				t.Fatalf("remove internal/gate/big.go: %v", err)
+			}
+			wave4WriteFile(t, repoDir, "internal/gate/other.go", otherRound2)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := config.NewFakeClock(time.Date(2027, 2, 3, 9, 0, 0, 0, time.UTC))
+			repoDir := filepath.Join(t.TempDir(), tc.name)
+			seedRound1(t, repoDir)
+
+			swarm := &swarmReviewScript{fn: func(_ context.Context, _ SwarmReviewRequest, _ int) (SwarmReviewResult, error) {
+				return SwarmReviewResult{
+					RunID: "swarm-run", Status: "completed", Summary: "1 verified candidate",
+					Findings: []SwarmReviewFinding{{
+						Severity: "P0", FilePath: "internal/gate/other.go", LineStart: 4,
+						Title: "Other returns true unconditionally", Detail: "worktree guard is a no-op",
+						VerificationStatus: "verified",
+					}},
+				}, nil
+			}}
+			rev := &scriptedReviewer{handler: func(rr ReviewerRequest) (ReviewerResponse, error) {
+				if rr.Stage == 2 && rr.Round == 0 {
+					return ReviewerResponse{
+						Verdict:  "fail",
+						Findings: []string{"P1: Other must reject an empty worktree path"},
+					}, nil
+				}
+				return ReviewerResponse{Verdict: "pass"}, nil
+			}}
+			gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
+				WithGateReviewer(rev), WithSwarmReviewer(swarm), WithGateClock(clock))
+
+			var autoReturnCalls atomic.Int32
+			req := GateRunRequest{
+				SessionID: "s-r2-" + tc.name, TurnSeq: 1, WorktreePath: repoDir,
+				ChangedFiles: []string{"internal/gate/big.go", "internal/gate/other.go"}, ChangedLines: 200,
+				AutoReturnFn: func(_ context.Context, source string, round int, findings []string) error {
+					autoReturnCalls.Add(1)
+					if source != "reviewer" || round != 1 || len(findings) != 1 {
+						t.Errorf("AutoReturnFn = (source=%q, round=%d, findings=%v), want reviewer/1/1 finding",
+							source, round, findings)
+					}
+					tc.round2(t, repoDir)
+					return nil
+				},
+			}
+			rv, blocked, err := gr.runTwoStageReview(ctx, req)
+			if err != nil || blocked || rv.Verdict != "pass" || rv.Rounds != 1 {
+				t.Fatalf("runTwoStageReview = (verdict=%q, rounds=%d, blocked=%v, err=%v), want pass/1",
+					rv.Verdict, rv.Rounds, blocked, err)
+			}
+			if got := autoReturnCalls.Load(); got != 1 {
+				t.Fatalf("AutoReturnFn calls = %d, want 1", got)
+			}
+			if got := swarm.callCount(); got != 2 {
+				t.Fatalf("swarm launches = %d, want 2 (round 0 plus round 1 after the large round-1 revert)", got)
+			}
+		})
+	}
+}
+
+// TestHttpOffloadBrokerCorruptedGitProbeFailsClosed is a regression test for the
+// dirty_worktree_policy fail-closed rule: when the worktree carries a `.git` marker but the
+// `git status --porcelain` probe fails (corrupted .git), the worktree state is unknown, so
+// neither "reject" nor "fallback_local" may consume a remote broker lease
+// (brokerLeaseCalls == 0).
+func TestHttpOffloadBrokerCorruptedGitProbeFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 2, 2, 11, 0, 0, 0, time.UTC))
+	base := t.TempDir()
+
+	// A `.git` directory with a junk HEAD is a git worktree marker whose probe cannot succeed.
+	corruptDir := filepath.Join(base, "corrupt-repo")
+	wave4WriteFile(t, corruptDir, ".git/HEAD", "not-a-valid-head\n")
+	wave4WriteFile(t, corruptDir, "marker.txt", "content\n")
+	if dirty, known := isDirtyGitWorktree(ctx, corruptDir); known {
+		t.Fatalf("isDirtyGitWorktree(corrupted .git) = (dirty=%v, known=%v), want known=false", dirty, known)
+	}
+
+	var brokerLeaseCalls, brokerDeleteCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write([]byte(`{"state":"ready"}`)); err != nil {
+				return
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
+			brokerLeaseCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write([]byte(`{"ok":true,"lease_id":"lease-corrupt-1"}`)); err != nil {
+				return
+			}
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+			brokerDeleteCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// The offload command would record its environment if it ever ran; it must never run.
+	envCapture := filepath.Join(base, "offload-env.txt")
+	fakeOffload := filepath.Join(base, "fake-offload-corrupt")
+	script := fmt.Sprintf("#!/bin/sh\nprintf 'ran' > %q\nprintf 'OFFLOAD:ok'\nexit 0\n", envCapture)
+	if err := os.WriteFile(fakeOffload, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake offload script: %v", err)
+	}
+	assertOffloadCommandNeverRan := func(t *testing.T) {
+		t.Helper()
+		if _, serr := os.Stat(envCapture); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("offload command must not run on this path (stat %s err = %v)", envCapture, serr)
+		}
+	}
+
+	// (1) dirty_worktree_policy = "reject": the inconclusive probe fails closed with
+	// ErrDirtyWorktreeOffloadRejected and never POSTs a broker lease.
+	t.Run("reject_fails_closed_on_corrupted_git_probe", func(t *testing.T) {
+		before := brokerLeaseCalls.Load()
+		broker := NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:           srv.URL,
+			OffloadCommand:             fakeOffload,
+			OffloadLeaseTTLSec:         120,
+			OffloadWoLGraceSec:         600,
+			ActivityTimeoutS:           60,
+			OffloadDirtyWorktreePolicy: config.OffloadDirtyWorktreePolicyReject,
+		}, WithOffloadClock(clock))
+
+		out, oerr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID:        "corrupt-reject",
+			SessionID:    "s-corrupt-rej",
+			WorktreePath: corruptDir,
+			Cmd:          "cat marker.txt",
+			Backend:      "offload",
+		})
+		if !errors.Is(oerr, ErrDirtyWorktreeOffloadRejected) {
+			t.Fatalf("reject err = %v, want ErrDirtyWorktreeOffloadRejected", oerr)
+		}
+		if out.Status != ExecStatusInfraError || !out.InfraError {
+			t.Fatalf("reject outcome = (%+v), want status=infra_error with InfraError=true", out)
+		}
+		if out.ExitCode != 0 {
+			t.Fatalf("reject ExitCode = %d, want 0 (no command ever ran)", out.ExitCode)
+		}
+		if got := brokerLeaseCalls.Load() - before; got != 0 {
+			t.Fatalf("broker lease POSTs = %d, want 0", got)
+		}
+		if got := brokerDeleteCalls.Load(); got != 0 {
+			t.Fatalf("broker lease DELETEs = %d, want 0", got)
+		}
+		assertOffloadCommandNeverRan(t)
+	})
+
+	// (2) dirty_worktree_policy = "fallback_local": the inconclusive probe falls back to the
+	// local executor with zero broker lease POSTs.
+	t.Run("fallback_local_on_corrupted_git_probe", func(t *testing.T) {
+		before := brokerLeaseCalls.Load()
+		var localStarted atomic.Int32
+		local := NewLocalExecutor(config.ExecutionConfig{}, WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{OnStarted: func(_, _ string, _ int) { localStarted.Add(1) }}))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+		broker := NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:           srv.URL,
+			OffloadCommand:             fakeOffload,
+			OffloadLeaseTTLSec:         120,
+			OffloadWoLGraceSec:         600,
+			ActivityTimeoutS:           60,
+			OffloadDirtyWorktreePolicy: config.OffloadDirtyWorktreePolicyFallbackLocal,
+		}, WithOffloadClock(clock), WithOffloadLocalFallback(local))
+
+		out, oerr := broker.SubmitOrRun(ctx, ExecRequest{
+			JobID:        "corrupt-fallback-local",
+			SessionID:    "s-corrupt-fb",
+			WorktreePath: corruptDir,
+			Cmd:          "cat marker.txt",
+			Backend:      "offload",
+		})
+		if oerr != nil || out.Status != ExecStatusPassed || out.Output != "content\n" {
+			t.Fatalf("fallback_local = (%+v, %v), want passed with the local file content", out, oerr)
+		}
+		if got := brokerLeaseCalls.Load() - before; got != 0 {
+			t.Fatalf("broker lease POSTs = %d, want 0", got)
+		}
+		if got := brokerDeleteCalls.Load(); got != 0 {
+			t.Fatalf("broker lease DELETEs = %d, want 0", got)
+		}
+		if got := localStarted.Load(); got != 1 {
+			t.Fatalf("local fallback executions = %d, want 1", got)
+		}
+		assertOffloadCommandNeverRan(t)
+	})
+}
+
+// TestGateRunnerCorruptedWorktreeDeltaFailsClosedWithInfraError proves the fail-closed path of
+// resolveGateDelta: a worktree that carries a `.git` marker but cannot be measured, combined
+// with a request that supplied neither ChangedFiles nor ChangedLines, makes GateRunner.Run
+// return ErrWorktreeDeltaUnavailable, report verification_status "infra_error", and leave the
+// session's strike counter untouched.
+func TestGateRunnerCorruptedWorktreeDeltaFailsClosedWithInfraError(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 2, 3, 9, 0, 0, 0, time.UTC))
+	base, store, bs, _, _ := setupGateEnv(t, clock)
+
+	// A `.git` directory with a junk HEAD satisfies hasGitWorktreeMarker while breaking every
+	// git plumbing command CaptureWorktreeDeltaSnapshot relies on.
+	corruptDir := filepath.Join(base, "corrupt-worktree")
+	wave4WriteFile(t, corruptDir, ".git/HEAD", "not-a-valid-head\n")
+	wave4WriteFile(t, corruptDir, "marker.txt", "content\n")
+
+	const sid = "s-gate-corrupt-delta"
+	seedSession(t, store, sid, corruptDir, clock.Now().Unix())
+	pctx := &policy.SessionContext{SessionID: sid, WorktreePath: corruptDir}
+	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
+		WithGateStore(store), WithGateBlobs(bs), WithGatePolicy(policy.NewBroker(nil)), WithGateClock(clock))
+
+	res, err := gr.Run(ctx, GateRunRequest{
+		SessionID:     sid,
+		TurnSeq:       1,
+		WorktreePath:  corruptDir,
+		PolicyContext: pctx,
+	})
+	if !errors.Is(err, ErrWorktreeDeltaUnavailable) {
+		t.Fatalf("Run err = %v, want ErrWorktreeDeltaUnavailable", err)
+	}
+	if res.VerificationStatus != "infra_error" {
+		t.Fatalf("VerificationStatus = %q, want infra_error", res.VerificationStatus)
+	}
+	if !errors.Is(res.Err, ErrWorktreeDeltaUnavailable) {
+		t.Fatalf("res.Err = %v, want ErrWorktreeDeltaUnavailable", res.Err)
+	}
+	if pctx.ConsecutiveGateFailures != 0 {
+		t.Fatalf("strikes added = %d, want 0", pctx.ConsecutiveGateFailures)
+	}
+	var strikes int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT consecutive_gate_failures FROM sessions WHERE id = ?;`, sid).Scan(&strikes); qerr != nil {
+		t.Fatalf("query consecutive_gate_failures: %v", qerr)
+	}
+	if strikes != 0 {
+		t.Fatalf("persisted consecutive_gate_failures = %d, want 0", strikes)
+	}
+}

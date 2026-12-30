@@ -1345,7 +1345,13 @@
       'rewind.mode_both_desc': 'Stop the active worker, restore files, and replay pruned turns into a fresh session.',
       'rewind.mode_context_only': 'Context Only',
       'rewind.mode_context_only_desc': 'Rewind conversation context only; workspace files are untouched.',
-      'rewind.run_btn': 'Run Rewind'
+      'rewind.run_btn': 'Run Rewind',
+      'rewind.close': 'Close',
+      'rewind.target_turn': 'Target checkpoint turn',
+      'rewind.turn_option': 'Turn #{turn}',
+      'rewind.turn_option_title': 'Preview rewind to turn #{turn}',
+      'rewind.modes_aria': 'Rewind mode',
+      'rewind.both_hint': 'Restore Code and Context stops the active ACP worker and replays pruned turns into a fresh session.'
     },
     ja: {
       'nav.chat': 'チャット',
@@ -2371,7 +2377,13 @@
       'rewind.mode_both_desc': '実行中のワーカーを停止し、ファイルを復元して、切り詰めたターンを新しいセッションへ再生します。',
       'rewind.mode_context_only': 'コンテキストのみ',
       'rewind.mode_context_only_desc': '会話コンテキストだけを巻き戻し、ワークスペースのファイルは変更しません。',
-      'rewind.run_btn': '巻き戻しを実行'
+      'rewind.run_btn': '巻き戻しを実行',
+      'rewind.close': '閉じる',
+      'rewind.target_turn': '対象のチェックポイントターン',
+      'rewind.turn_option': 'ターン #{turn}',
+      'rewind.turn_option_title': 'ターン #{turn} への巻き戻しをプレビュー',
+      'rewind.modes_aria': '巻き戻しモード',
+      'rewind.both_hint': 'コードとコンテキストを復元すると、実行中の ACP ワーカーを停止し、切り詰めたターンを新しいセッションへ再生します。'
     }
   };
 
@@ -2645,6 +2657,11 @@
   // ASCII control characters plus invisible Unicode spacing/format characters that
   // browsers strip or ignore when parsing a URL scheme ("java\tscript:", "java\u200Bscript:").
   const HREF_STRIP_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]+/g;
+  // Non-global copies used for stateless rejection probes.
+  const HREF_UNSAFE_CHAR_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]/;
+  const HREF_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+  // Final allowlist re-validation applied to the normalized, entity-decoded value.
+  const SAFE_HREF_FINAL_RE = /^(?:https?:\/\/|mailto:|#|\/api\/v1\/blobs\/[0-9a-f]{64}$)/i;
 
   const HREF_NAMED_ENTITIES = {
     colon: ':', tab: '\t', newline: '\n', amp: '&', lt: '<', gt: '>',
@@ -2684,8 +2701,14 @@
   function sanitizeHref(rawURL, opts) {
     const options = opts && typeof opts === 'object' ? opts : {};
     const rawStr = String(rawURL === null || rawURL === undefined ? '' : rawURL);
+    // Entity decoding happens BEFORE stripping so entity-smuggled control characters
+    // ("https&#x09;://host", "java&#x09;script:alert(1)") are rejected outright instead
+    // of being silently normalized into an accepted URL.
+    const decoded = decodeHrefEntitiesOnce(decodeHrefEntitiesOnce(rawStr));
+    if (HREF_CONTROL_CHAR_RE.test(rawStr) || HREF_UNSAFE_CHAR_RE.test(decoded)) return '';
     const cleaned = normalizeHrefCandidate(rawStr);
     if (!cleaned) return '';
+    if (HREF_UNSAFE_CHAR_RE.test(cleaned)) return '';
 
     // Percent-decoded probe: catches "%6Aavascript:" style obfuscation.
     let probe = cleaned;
@@ -2700,23 +2723,20 @@
     const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(probe);
     if (scheme) {
       const proto = scheme[1].toLowerCase();
-      if (proto === 'https' || proto === 'http' || proto === 'mailto') {
-        // Reject control characters smuggled into an otherwise allowed scheme.
-        if (/[\u0000-\u001F\u007F]/.test(rawStr)) return '';
-        return cleaned;
-      }
       if (proto === 'data') {
         if (options.allowDataImage && /^data:image\/png;base64,[a-zA-Z0-9+/=]+$/i.test(probe)) {
           return probe;
         }
         return '';
       }
-      return '';
+      if (proto !== 'https' && proto !== 'http' && proto !== 'mailto') return '';
     }
 
-    if (cleaned.startsWith('#')) return cleaned;
-    if (/^\/api\/v1\/blobs\/[0-9a-f]{64}$/i.test(cleaned)) return cleaned;
-    return '';
+    // Final re-validation on the normalized, entity-decoded value: only the allowlisted
+    // shapes (http(s)://, mailto:, "#" anchor, internal /api/v1/blobs/<sha256> URL) may
+    // leave this function.
+    if (!SAFE_HREF_FINAL_RE.test(cleaned)) return '';
+    return cleaned;
   }
 
   const HTML_TAG_NAMES = new Set([
@@ -2785,6 +2805,8 @@
     const raw = String(name);
     const lname = raw.toLowerCase();
     if (lname.startsWith('on')) return;
+    // Raw-markup sinks are never written as attributes either.
+    if (lname === 'srcdoc') return;
     let out = value;
     if (URL_ATTR_NAMES.has(lname)) {
       const safe = sanitizeHref(value, lname === 'src' ? { allowDataImage: true } : undefined);
@@ -2820,10 +2842,18 @@
     if (typeof node.appendChild === 'function') node.appendChild(child);
   }
 
+  // Property names that can inject raw markup or execute strings. AceLab.el never
+  // assigns these, so the builder is XSS-safe by construction: children become text
+  // nodes and event listeners must be functions bound through addEventListener.
+  const BLOCKED_EL_PROPS = new Set([
+    'innerhtml', 'outerhtml', 'srcdoc', 'insertadjacenthtml', 'insertadjacentelement', 'insertadjacenttext'
+  ]);
+
   function applyElProps(node, props, doc) {
     for (const key of Object.keys(props)) {
       const value = props[key];
       if (value === null || value === undefined || value === false) continue;
+      if (BLOCKED_EL_PROPS.has(String(key).toLowerCase())) continue;
       if (key === 'className' || key === 'class') {
         if (typeof value === 'string') node.className = value;
         continue;
@@ -2886,7 +2916,8 @@
 
   // Zero-build safe DOM builder. String and number children always become text nodes
   // (auto-escaped, never parsed as HTML). Event handlers must be functions passed as
-  // on* props; inline handler strings are ignored. href/src values pass through
+  // on* props; inline handler strings are ignored. innerHTML/outerHTML/srcdoc/
+  // insertAdjacentHTML props are rejected outright. href/src values pass through
   // sanitizeHref and are dropped when unsafe.
   //
   // Legacy compatibility: a single non-tag string argument resolves an element by id

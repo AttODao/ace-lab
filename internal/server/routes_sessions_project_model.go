@@ -55,7 +55,7 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 	// and a rejected switch leaves zero partial mutations. The critical section ends before
 	// stopSessionResources because tearing down a live worker is long-running work.
 	stopResources := false
-	terr := s.coord.WithTransition(ctx, id, func(tctx context.Context) error {
+	terr := s.coordinator().WithTransition(ctx, id, func(tctx context.Context) error {
 		s.applySessionModelPatch(tctx, w, id, req, reqModel, &stopResources)
 		return nil
 	})
@@ -373,7 +373,7 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 	// The level-1 per-session state-transition mutex serialises the project transition
 	// against concurrent send / rewind / delete / model switching so exactly one transition
 	// wins and a rejected update leaves zero partial mutations.
-	terr := s.coord.WithTransition(ctx, id, func(tctx context.Context) error {
+	terr := s.coordinator().WithTransition(ctx, id, func(tctx context.Context) error {
 		res, status, code, uerr := s.updateSessionProjects(tctx, id, primaryPtr, req.PrimaryProjectID.Set, linked, req.LinkedProjectIDs.Set)
 		if uerr != nil {
 			if status == 0 {

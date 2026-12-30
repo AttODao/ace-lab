@@ -531,6 +531,37 @@ func TestSchemaLedgerContractParity(t *testing.T) {
 		t.Errorf("CurrentSchemaVersion mismatch: contract says %d, internal/db says %d", docVersion, db.CurrentSchemaVersion)
 	}
 
+	// AGENTS.md is the Tier-0 router and documents the same schema version twice (the SQLite
+	// invariant bullet and the routing table); both must track db.CurrentSchemaVersion so the
+	// entry point can never drift behind an applied migration again.
+	agentsDoc := readContractDoc(t, root, "AGENTS.md")
+	agentsVersionMatch := versionRe.FindStringSubmatch(agentsDoc)
+	if agentsVersionMatch == nil {
+		t.Fatal("AGENTS.md: CurrentSchemaVersion line not found")
+	}
+	agentsVersion, aerr := strconv.Atoi(agentsVersionMatch[1])
+	if aerr != nil {
+		t.Fatalf("AGENTS.md: parse CurrentSchemaVersion %q: %v", agentsVersionMatch[1], aerr)
+	}
+	if agentsVersion != db.CurrentSchemaVersion {
+		t.Errorf("AGENTS.md CurrentSchemaVersion = %d, internal/db says %d", agentsVersion, db.CurrentSchemaVersion)
+	}
+	migrationsRangeRe := regexp.MustCompile("migrations\\s+`v1\\.\\.v(\\d+)`")
+	rangeMatches := migrationsRangeRe.FindAllStringSubmatch(agentsDoc, -1)
+	if len(rangeMatches) == 0 {
+		t.Fatal("AGENTS.md: migrations `v1..v<N>` range not found")
+	}
+	for _, match := range rangeMatches {
+		rangeVersion, rerr := strconv.Atoi(match[1])
+		if rerr != nil {
+			t.Fatalf("AGENTS.md: parse migrations range v1..v%s: %v", match[1], rerr)
+		}
+		if rangeVersion != db.CurrentSchemaVersion {
+			t.Errorf("AGENTS.md documents migrations v1..v%d, internal/db is at v1..v%d",
+				rangeVersion, db.CurrentSchemaVersion)
+		}
+	}
+
 	migRows := markdownTableRows(doc, "Migration Ledger")
 	if len(migRows) == 0 {
 		t.Fatal("schema-ledger.md: Migration Ledger rows not found")

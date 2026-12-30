@@ -9212,3 +9212,203 @@ func TestSchemaV12FTS5DecouplingAndShortTokenSearchParity(t *testing.T) {
 		t.Fatalf("s-v12-side source = %q, want side_session", sideSource)
 	}
 }
+
+// TestSchemaV12ProjectMonogramRenameUpdatesSessionProjectTokens proves that renaming a project
+// monogram through raw SQL (no Go helper involved) immediately rewrites session_project_tokens
+// for every session bound to that project, primary or linked, so project-filtered search flips
+// from the old monogram to the new one without touching events_fts.
+func TestSchemaV12ProjectMonogramRenameUpdatesSessionProjectTokens(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "p1", "AAA")
+	seedProject(t, store, "p2", "CCC")
+	seedSession(t, store, "s-mono-primary", strPtr("p1"), "主要セッション", "idle")
+	seedSession(t, store, "s-mono-linked", strPtr("p2"), "関連セッション", "idle")
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET linked_project_ids = '["p1"]' WHERE id = 's-mono-linked';`); err != nil {
+		t.Fatalf("link p1 to s-mono-linked: %v", err)
+	}
+
+	insertEvent := func(sessionID string, turnSeq int, summary string, ts int64) int64 {
+		t.Helper()
+		seq, ierr := store.InsertEvent(ctx, EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     turnSeq,
+			Layer:       1,
+			Kind:        "user_message",
+			SummaryText: summary,
+			CreatedAt:   ts,
+		})
+		if ierr != nil {
+			t.Fatalf("InsertEvent(%s, %q): %v", sessionID, summary, ierr)
+		}
+		return seq
+	}
+	seqPrimary := insertEvent("s-mono-primary", 1, "認証ログの監査", now)
+	seqLinked := insertEvent("s-mono-linked", 1, "認証の関連調査", now+1)
+
+	searchSeqs := func(project, query string) []int64 {
+		t.Helper()
+		hits, serr := store.SearchEvents(ctx, project, query)
+		if serr != nil {
+			t.Fatalf("SearchEvents(%s, %q): %v", project, query, serr)
+		}
+		out := make([]int64, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, h.Seq)
+		}
+		slices.Sort(out)
+		return out
+	}
+	projectMonos := func(sessionID string) []string {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT project_mono FROM session_project_tokens WHERE session_id = ? ORDER BY project_mono;`, sessionID)
+		if qerr != nil {
+			t.Fatalf("query session_project_tokens for %s: %v", sessionID, qerr)
+		}
+		var monos []string
+		for rows.Next() {
+			var mono string
+			if serr := rows.Scan(&mono); serr != nil {
+				t.Fatalf("scan session_project_tokens for %s: %v", sessionID, serr)
+			}
+			monos = append(monos, mono)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iterate session_project_tokens for %s: %v", sessionID, rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close session_project_tokens for %s: %v", sessionID, cerr)
+		}
+		return monos
+	}
+
+	// --- 1. Before the rename both sessions resolve to AAA, and the linked session keeps the
+	//        unrelated CCC token of its primary project. ---
+	if monos := projectMonos("s-mono-primary"); !slices.Equal(monos, []string{"AAA"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-mono-primary) = %v, want [AAA]", monos)
+	}
+	if monos := projectMonos("s-mono-linked"); !slices.Equal(monos, []string{"AAA", "CCC"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-mono-linked) = %v, want [AAA CCC]", monos)
+	}
+	if got := searchSeqs("AAA", "認証"); !slices.Equal(got, []int64{seqPrimary, seqLinked}) {
+		t.Fatalf("pre-rename SearchEvents(AAA, 認証) seqs = %v, want %v", got, []int64{seqPrimary, seqLinked})
+	}
+	if got := searchSeqs("BBB", "認証"); len(got) != 0 {
+		t.Fatalf("pre-rename SearchEvents(BBB, 認証) seqs = %v, want none", got)
+	}
+	if got := searchSeqs("CCC", "認証"); !slices.Equal(got, []int64{seqLinked}) {
+		t.Fatalf("pre-rename SearchEvents(CCC, 認証) seqs = %v, want %v", got, []int64{seqLinked})
+	}
+
+	// --- 2. A raw-SQL monogram rename rewrites session_project_tokens atomically. ---
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE projects SET monogram = 'BBB' WHERE id = 'p1';`); err != nil {
+		t.Fatalf("raw-SQL UPDATE projects SET monogram: %v", err)
+	}
+	if monos := projectMonos("s-mono-primary"); !slices.Equal(monos, []string{"BBB"}) {
+		t.Fatalf("post-rename session_project_tokens(s-mono-primary) = %v, want [BBB]", monos)
+	}
+	if monos := projectMonos("s-mono-linked"); !slices.Equal(monos, []string{"BBB", "CCC"}) {
+		t.Fatalf("post-rename session_project_tokens(s-mono-linked) = %v, want [BBB CCC]", monos)
+	}
+	var staleRows int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM session_project_tokens WHERE project_mono = 'AAA';`).Scan(&staleRows); qerr != nil {
+		t.Fatalf("count stale session_project_tokens rows: %v", qerr)
+	}
+	if staleRows != 0 {
+		t.Fatalf("session_project_tokens still holds %d AAA rows after the rename, want 0", staleRows)
+	}
+
+	// --- 3. Search flips immediately: BBB hits both sessions, AAA hits nothing, CCC is intact. ---
+	if got := searchSeqs("BBB", "認証"); !slices.Equal(got, []int64{seqPrimary, seqLinked}) {
+		t.Fatalf("post-rename SearchEvents(BBB, 認証) seqs = %v, want %v", got, []int64{seqPrimary, seqLinked})
+	}
+	if got := searchSeqs("AAA", "認証"); len(got) != 0 {
+		t.Fatalf("post-rename SearchEvents(AAA, 認証) seqs = %v, want none", got)
+	}
+	if got := searchSeqs("CCC", "認証"); !slices.Equal(got, []int64{seqLinked}) {
+		t.Fatalf("post-rename SearchEvents(CCC, 認証) seqs = %v, want %v", got, []int64{seqLinked})
+	}
+	hits, err := store.SearchEvents(ctx, "BBB", "認証ログ")
+	if err != nil {
+		t.Fatalf("post-rename SearchEvents(BBB, 認証ログ): %v", err)
+	}
+	if len(hits) != 1 || hits[0].Seq != seqPrimary {
+		t.Fatalf("post-rename SearchEvents(BBB, 認証ログ) = %+v, want 1 hit seq=%d", hits, seqPrimary)
+	}
+	if hits[0].ProjectTokens != "proj:BBB" {
+		t.Fatalf("post-rename hit ProjectTokens = %q, want proj:BBB", hits[0].ProjectTokens)
+	}
+
+	// --- 4. events_fts keeps carrying no project metadata across the rename. ---
+	for _, seq := range []int64{seqPrimary, seqLinked} {
+		var title, tokens string
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT title, project_tokens FROM events_fts WHERE rowid = ?;`, seq).Scan(&title, &tokens); qerr != nil {
+			t.Fatalf("query events_fts row %d: %v", seq, qerr)
+		}
+		if title != "" || tokens != "" {
+			t.Fatalf("events_fts(rowid=%d) title=%q project_tokens=%q, want both blank", seq, title, tokens)
+		}
+	}
+}
+
+// TestSchemaV12ProjectMonogramRenamePreservesGeneralTokens proves the rename trigger is
+// symmetric with the project-delete trigger: renaming a project whose monogram happens to be
+// the reserved GENERAL must not strip the GENERAL tokens of unassigned sessions.
+func TestSchemaV12ProjectMonogramRenamePreservesGeneralTokens(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p-gen", "GENERAL")
+	seedSession(t, store, "s-unassigned", nil, "未割当セッション", "idle")
+	seedSession(t, store, "s-gen-owned", strPtr("p-gen"), "GENERAL 所有セッション", "idle")
+
+	sessionTokens := func(sessionID string) []string {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT project_mono FROM session_project_tokens WHERE session_id = ? ORDER BY project_mono;`, sessionID)
+		if qerr != nil {
+			t.Fatalf("query session_project_tokens for %s: %v", sessionID, qerr)
+		}
+		var monos []string
+		for rows.Next() {
+			var mono string
+			if serr := rows.Scan(&mono); serr != nil {
+				t.Fatalf("scan session_project_tokens for %s: %v", sessionID, serr)
+			}
+			monos = append(monos, mono)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iterate session_project_tokens for %s: %v", sessionID, rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close session_project_tokens for %s: %v", sessionID, cerr)
+		}
+		return monos
+	}
+
+	if got := sessionTokens("s-unassigned"); !slices.Equal(got, []string{"GENERAL"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-unassigned) = %v, want [GENERAL]", got)
+	}
+	if got := sessionTokens("s-gen-owned"); !slices.Equal(got, []string{"GENERAL"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-gen-owned) = %v, want [GENERAL]", got)
+	}
+
+	// A raw-SQL rename away from GENERAL rewrites only the owning session's token.
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE projects SET monogram = 'REN' WHERE id = 'p-gen';`); err != nil {
+		t.Fatalf("raw-SQL UPDATE projects SET monogram: %v", err)
+	}
+	if got := sessionTokens("s-unassigned"); !slices.Equal(got, []string{"GENERAL"}) {
+		t.Fatalf("post-rename session_project_tokens(s-unassigned) = %v, want [GENERAL]", got)
+	}
+	if got := sessionTokens("s-gen-owned"); !slices.Equal(got, []string{"REN"}) {
+		t.Fatalf("post-rename session_project_tokens(s-gen-owned) = %v, want [REN]", got)
+	}
+}

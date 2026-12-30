@@ -39,15 +39,16 @@ const (
 
 // Sentinel errors returned by GateRunner.
 var (
-	ErrTooManySubsystems       = errors.New("gate: diff spans more than max_subsystems_per_wave")
-	ErrMissingReproProof       = errors.New("gate: bugfix missing repro_evidence_ref")
-	ErrUnsafePreApplyRef       = errors.New("gate: unsafe pre_apply_ref rejected before rollback execution")
-	ErrGateFailed              = errors.New("gate: mechanical gate failed")
-	ErrReviewerBlocked         = errors.New("gate: reviewer findings unresolved after 2 rounds")
-	ErrVisualCheckBlocked      = errors.New("gate: visual inspection blocked after 2 rounds")
-	ErrProposalLintFailed      = errors.New("gate: cannot apply proposal with failed lint status")
-	ErrProposalApplyNotAllowed = errors.New("gate: proposal target cannot be applied by this actor")
-	ErrConsolidationInProgress = errors.New("gate: consolidation already in progress")
+	ErrTooManySubsystems        = errors.New("gate: diff spans more than max_subsystems_per_wave")
+	ErrMissingReproProof        = errors.New("gate: bugfix missing repro_evidence_ref")
+	ErrWorktreeDeltaUnavailable = errors.New("gate: worktree delta snapshot unavailable")
+	ErrUnsafePreApplyRef        = errors.New("gate: unsafe pre_apply_ref rejected before rollback execution")
+	ErrGateFailed               = errors.New("gate: mechanical gate failed")
+	ErrReviewerBlocked          = errors.New("gate: reviewer findings unresolved after 2 rounds")
+	ErrVisualCheckBlocked       = errors.New("gate: visual inspection blocked after 2 rounds")
+	ErrProposalLintFailed       = errors.New("gate: cannot apply proposal with failed lint status")
+	ErrProposalApplyNotAllowed  = errors.New("gate: proposal target cannot be applied by this actor")
+	ErrConsolidationInProgress  = errors.New("gate: consolidation already in progress")
 )
 
 // GateRunRequest defines one Tier 4 GateRunner evaluation pass.
@@ -279,17 +280,28 @@ func EvaluatePrePolicy(repoCfg config.ProjectRepoConfig, taskKind, reproEvidence
 // caller supplied neither changed files nor changed lines and WorktreePath is a usable git
 // worktree, exactly one ship.CaptureWorktreeDeltaSnapshot is captured and shared by every
 // downstream check (150-line review threshold, sensitive_globs, visual trigger_globs, and the
-// 2-stage reviewer). Caller-supplied values always win, and a failed capture (for example a
-// non-git worktree) leaves the request untouched instead of failing the gate closed.
-func resolveGateDelta(ctx context.Context, req GateRunRequest) (GateRunRequest, *ship.WorktreeDeltaSnapshot) {
+// 2-stage reviewer). Caller-supplied values always win.
+//
+// A failed capture inside a real git worktree is returned as an error so the gate fails closed
+// instead of silently grading an empty delta. A worktree without a `.git` marker (the plain
+// temp directories used by unit tests) keeps the previous lenient behaviour and leaves the
+// request untouched.
+func resolveGateDelta(ctx context.Context, req GateRunRequest) (GateRunRequest, *ship.WorktreeDeltaSnapshot, error) {
 	snap := req.DeltaSnapshot
-	if snap == nil && len(req.ChangedFiles) == 0 && req.ChangedLines == 0 && strings.TrimSpace(req.WorktreePath) != "" {
-		if captured, cerr := ship.CaptureWorktreeDeltaSnapshot(ctx, req.WorktreePath, req.BaseSHA); cerr == nil {
+	worktreePath := strings.TrimSpace(req.WorktreePath)
+	if snap == nil && len(req.ChangedFiles) == 0 && req.ChangedLines == 0 && worktreePath != "" {
+		captured, cerr := ship.CaptureWorktreeDeltaSnapshot(ctx, worktreePath, req.BaseSHA)
+		if cerr != nil {
+			if hasGitWorktreeMarker(worktreePath) {
+				return req, nil, fmt.Errorf("%w: capture worktree delta for %s: %w",
+					ErrWorktreeDeltaUnavailable, worktreePath, cerr)
+			}
+		} else {
 			snap = captured
 		}
 	}
 	if snap == nil {
-		return req, nil
+		return req, nil, nil
 	}
 	req.DeltaSnapshot = snap
 	if len(req.ChangedFiles) == 0 && len(snap.ChangedPaths) > 0 {
@@ -298,7 +310,7 @@ func resolveGateDelta(ctx context.Context, req GateRunRequest) (GateRunRequest, 
 	if req.ChangedLines == 0 && snap.DiffTotalLines > 0 {
 		req.ChangedLines = snap.DiffTotalLines
 	}
-	return req, snap
+	return req, snap, nil
 }
 
 // Run executes the full Tier 4 gate sequence.
@@ -308,7 +320,15 @@ func (g *GateRunner) Run(ctx context.Context, req GateRunRequest) (GateRunResult
 		ReviewVerdict:      ReviewVerdictRecord{Verdict: "skipped"},
 	}
 
-	req, _ = resolveGateDelta(ctx, req)
+	req, _, deltaErr := resolveGateDelta(ctx, req)
+	if deltaErr != nil {
+		// Fail closed: grading an empty delta would silently pass gates, the reviewer
+		// threshold, and sensitive_globs checks against a worktree we could not measure.
+		res.VerificationStatus = "infra_error"
+		res.Err = deltaErr
+		g.applyStrikeAndReplan(ctx, req, policy.GateInfraError, "", &res)
+		return res, deltaErr
+	}
 
 	if g.middleware != nil && req.MiddlewareText != "" {
 		pre, merr := g.middleware.RunPrePrompt(ctx, req.Profile.WorkflowPolicy.Middleware, acp.MiddlewareContext{

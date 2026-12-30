@@ -6175,3 +6175,117 @@ func TestFrozenPrefixSHA256StableAcrossAskActSwitchesAndCompaction(t *testing.T)
 		t.Fatalf("frozen prefix digest %q unexpectedly ignores the session tool/server metadata", recomputed)
 	}
 }
+
+// TestOpenAIHTTPPromptHonorsSessionConfigMaxToolSteps is a regression test for the step-budget
+// precedence bug where openAIHTTPDriver.Prompt ignored SessionConfig.MaxToolSteps whenever no
+// per-turn override was armed (turnMaxSteps == 0) and silently fell back to the driver default
+// of 100 tool steps. The fake server always answers with a tool call, so an uncapped driver
+// would issue 101 HTTP requests instead of stopping after 3 tool steps plus one forced
+// final synthesis call.
+func TestOpenAIHTTPPromptHonorsSessionConfigMaxToolSteps(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2027, 1, 5, 10, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var reqMu sync.Mutex
+	var reqs []capturedOpenAIReq
+	var callIdx atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqMu.Lock()
+		reqs = append(reqs, creq)
+		reqMu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n := callIdx.Add(1); n <= 3 {
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"tool_calls": []any{map[string]any{
+						"index":    0,
+						"id":       fmt.Sprintf("call_step_%d", n),
+						"type":     "function",
+						"function": map[string]any{"name": "ace_read", "arguments": `{"path":"a.go"}`},
+					}},
+				}, "finish_reason": "tool_calls"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+			return
+		}
+		writeOpenAISSEChunk(t, w, flusher, map[string]any{
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "capped-final-synthesis"}, "finish_reason": "stop"}},
+		})
+		writeOpenAISSEDone(t, w, flusher)
+	}))
+	defer srv.Close()
+
+	var executedTools atomic.Int32
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+			if toolName != "ace_read" {
+				return mcp.CallToolResult{}, fmt.Errorf("unexpected tool call %q", toolName)
+			}
+			executedTools.Add(1)
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "stub-read-body"}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	sessCfg := SessionConfig{
+		SessionID:    "s-openai-max-steps",
+		EngineID:     "openai-max-steps",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+		ModelID:      "m-max-steps",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		StaticPrefix: "SYS-MAX-STEPS",
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		MaxToolSteps: 3,
+	}
+	if err := mgr.RegisterSession(sessCfg); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	drv, err := mgr.newOpenAIHTTPDriver(ctx, sessCfg, DriverLimits{Clock: fc, ActivityTimeout: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("newOpenAIHTTPDriver: %v", err)
+	}
+	defer drv.Close()
+	oaDrv, ok := drv.(*openAIHTTPDriver)
+	if !ok {
+		t.Fatalf("driver type = %T, want *openAIHTTPDriver", drv)
+	}
+	if oaDrv.turnMaxSteps != 0 {
+		t.Fatalf("driver turnMaxSteps = %d, want 0 so only SessionConfig.MaxToolSteps can cap the turn", oaDrv.turnMaxSteps)
+	}
+
+	providerSID, err := drv.NewSession(ctx, DriverSessionParams{
+		SessionID:    sessCfg.SessionID,
+		StaticPrefix: sessCfg.StaticPrefix,
+		ModelID:      sessCfg.ModelID,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	res, err := drv.Prompt(ctx, providerSID, []PromptContentBlock{{Type: "text", Text: "keep calling tools until the budget stops you"}})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if res.StopReason != "max_tool_steps" {
+		t.Fatalf("StopReason = %q, want %q (SessionConfig.MaxToolSteps=3 must cap the turn)", res.StopReason, "max_tool_steps")
+	}
+	if res.ToolCalls != 3 || executedTools.Load() != 3 {
+		t.Fatalf("tool steps = (result=%d executed=%d), want 3", res.ToolCalls, executedTools.Load())
+	}
+	if res.Text != "capped-final-synthesis" {
+		t.Fatalf("final synthesis text = %q, want %q", res.Text, "capped-final-synthesis")
+	}
+	reqMu.Lock()
+	gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+	reqMu.Unlock()
+	if len(gotReqs) != 4 {
+		t.Fatalf("HTTP calls = %d, want 4 (3 tool steps + 1 forced final synthesis), not the 100-step driver default", len(gotReqs))
+	}
+}

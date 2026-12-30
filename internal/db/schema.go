@@ -632,9 +632,9 @@ CREATE INDEX IF NOT EXISTS idx_event_short_tokens_event_seq ON event_short_token
 `
 
 // schemaV12SessionProjectTokenTriggersSQL keeps session_project_tokens in lockstep with
-// sessions.primary_project_id and sessions.linked_project_ids for every insert, update, and
-// project deletion, so raw-SQL session writers and ON DELETE SET NULL foreign key actions can
-// never leave stale project ownership behind.
+// sessions.primary_project_id, sessions.linked_project_ids, projects.monogram, and project
+// deletion for every insert, update, and delete, so raw-SQL session or project writers and
+// ON DELETE SET NULL foreign key actions can never leave stale project ownership behind.
 const schemaV12SessionProjectTokenTriggersSQL = `
 CREATE TRIGGER IF NOT EXISTS sessions_project_tokens_ai AFTER INSERT ON sessions
 BEGIN
@@ -663,6 +663,29 @@ BEGIN
                              AND json_type(NEW.linked_project_ids) = 'array'
                         THEN NEW.linked_project_ids ELSE '[]' END) j
     JOIN projects p ON p.id = j.value;
+END;
+
+CREATE TRIGGER IF NOT EXISTS projects_project_tokens_au AFTER UPDATE OF monogram ON projects
+WHEN NEW.monogram IS NOT OLD.monogram
+BEGIN
+    DELETE FROM session_project_tokens WHERE project_mono = OLD.monogram;
+    -- A project renamed away from the reserved GENERAL monogram would otherwise strip the
+    -- GENERAL tokens of unassigned sessions, so re-seed them exactly like
+    -- projects_project_tokens_ad does before writing the renamed project's own tokens.
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT id, 'GENERAL' FROM sessions WHERE primary_project_id IS NULL;
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT s.id, NEW.monogram
+    FROM sessions s
+    WHERE s.primary_project_id = NEW.id
+       OR EXISTS (
+           SELECT 1
+           FROM json_each(CASE WHEN s.linked_project_ids IS NOT NULL
+                                    AND json_valid(s.linked_project_ids)
+                                    AND json_type(s.linked_project_ids) = 'array'
+                               THEN s.linked_project_ids ELSE '[]' END) j
+           WHERE j.value = NEW.id
+       );
 END;
 
 CREATE TRIGGER IF NOT EXISTS projects_project_tokens_ad AFTER DELETE ON projects

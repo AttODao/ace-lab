@@ -189,8 +189,12 @@ type Server struct {
 	stagedSkillsDirs map[string]string
 
 	// coord owns every per-session state guard: the ref-counted state-transition mutex
-	// (level 1) and the lock-free stop / active-dispatch plane (level 2).
-	coord SessionCoordinator
+	// (level 1) and the lock-free stop / active-dispatch plane (level 2). It is a pointer
+	// because SessionCoordinator embeds mutexes and must never be copied by value.
+	coord *SessionCoordinator
+	// coordOnce guards the lazy construction in coordinator() so concurrent first calls on a
+	// zero-value Server{} literal stay race-free; a coordinator installed by NewServer wins.
+	coordOnce sync.Once
 
 	incidentMu sync.Mutex
 
@@ -369,7 +373,7 @@ func New(opts Options) (*Server, error) {
 	s.extraPluginDirs = slices.Clone(opts.ExtraPluginDirs)
 	s.pluginBootFallbackError = opts.PluginBootFallbackError
 	s.credentialProbeClient = opts.CredentialProbeClient
-	s.coord = *newSessionCoordinator()
+	s.coord = newSessionCoordinator()
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
 	} else {
@@ -542,23 +546,36 @@ func (s *Server) applyRuntimeConcurrency(settings config.UserSettings) {
 	}
 }
 
+// coordinator returns the per-session coordinator, constructing one on demand so a bare
+// Server{} literal that never went through NewServer still cannot nil-panic. Construction is
+// guarded by coordOnce so concurrent first calls on a zero-value Server{} are race-free, and a
+// coordinator already installed by NewServer is returned unchanged.
+func (s *Server) coordinator() *SessionCoordinator {
+	s.coordOnce.Do(func() {
+		if s.coord == nil {
+			s.coord = newSessionCoordinator()
+		}
+	})
+	return s.coord
+}
+
 func (s *Server) hasActiveDispatch(sessionID string) bool {
-	return s.coord.ActiveDispatch(sessionID) != nil
+	return s.coordinator().ActiveDispatch(sessionID) != nil
 }
 
 func (s *Server) beginStoppingSession(sessionID string) {
-	s.coord.BeginStopping(sessionID)
+	s.coordinator().BeginStopping(sessionID)
 }
 
 func (s *Server) endStoppingSession(sessionID string) {
-	s.coord.EndStopping(sessionID)
+	s.coordinator().EndStopping(sessionID)
 }
 
 // acquireSessionTransition takes the level-1 per-session state-transition mutex and returns
 // its release func. It is used for the short validate-and-apply critical section of an
 // attention_state transition and must never span an in-flight LLM turn.
 func (s *Server) acquireSessionTransition(sessionID string) func() {
-	return s.coord.AcquireTransition(sessionID)
+	return s.coordinator().AcquireTransition(sessionID)
 }
 
 func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
@@ -612,7 +629,7 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 	if s.bgCtx.Err() != nil {
 		return
 	}
-	if s.coord.ShouldSkipWaitingExecClear(sessionID) {
+	if s.coordinator().ShouldSkipWaitingExecClear(sessionID) {
 		return
 	}
 	row, err := s.loadSessionRow(s.bgCtx, sessionID)
@@ -649,15 +666,15 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 }
 
 func (s *Server) registerActiveDispatch(sessionID string) (context.Context, *activeDispatch) {
-	return s.coord.RegisterActiveDispatch(sessionID, s.bgCtx)
+	return s.coordinator().RegisterActiveDispatch(sessionID, s.bgCtx)
 }
 
 func (s *Server) finishActiveDispatch(sessionID string, d *activeDispatch) {
-	s.coord.FinishActiveDispatch(sessionID, d)
+	s.coordinator().FinishActiveDispatch(sessionID, d)
 }
 
 func (s *Server) cancelActiveDispatchForStop(sessionID string) *activeDispatch {
-	return s.coord.CancelActiveDispatchForStop(sessionID)
+	return s.coordinator().CancelActiveDispatchForStop(sessionID)
 }
 
 // Handler returns the main HTTP/WS handler for /api/v1/* and optional embedded SPA assets,

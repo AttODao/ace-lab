@@ -22485,6 +22485,70 @@ func TestEmbeddedSPAWave5DOMSafetyI18nAnd4ModeRewind(t *testing.T) {
 		t.Fatalf("node --check covered %d of %d embedded .js assets", checkedJS, jsAssetCount)
 	}
 
+	// 3. Static i18n parity: EVERY tr('rewind.*') key referenced by the Rewind modal in
+	// js/modals.js (plus the REWIND_MODES titleKey/descKey literals) must exist in BOTH
+	// I18N.en and I18N.ja of js/core.js. Missing keys silently fall back to the English
+	// hardcoded default, which breaks Japanese localization.
+	modalsJS, coreJS := "", ""
+	for _, a := range assets {
+		switch a.relPath {
+		case "js/modals.js":
+			modalsJS = a.content
+		case "js/core.js":
+			coreJS = a.content
+		}
+	}
+	if modalsJS == "" || coreJS == "" {
+		t.Fatalf("js/modals.js or js/core.js missing from StaticFS (modals=%d bytes, core=%d bytes)", len(modalsJS), len(coreJS))
+	}
+	extractLocaleBlock := func(locale string) string {
+		marker := "\n    " + locale + ": {"
+		start := strings.Index(coreJS, marker)
+		if start < 0 {
+			t.Fatalf("core.js: I18N.%s block marker %q not found", locale, marker)
+		}
+		rest := coreJS[start+len(marker):]
+		end := strings.Index(rest, "\n    }")
+		if end < 0 {
+			t.Fatalf("core.js: I18N.%s block terminator not found", locale)
+		}
+		return rest[:end]
+	}
+	extractKeys := func(block string) map[string]bool {
+		out := map[string]bool{}
+		for _, m := range regexp.MustCompile(`(?m)^\s*'([^']+)':`).FindAllStringSubmatch(block, -1) {
+			out[m[1]] = true
+		}
+		return out
+	}
+	enKeysStatic := extractKeys(extractLocaleBlock("en"))
+	jaKeysStatic := extractKeys(extractLocaleBlock("ja"))
+	if len(enKeysStatic) < 100 || len(jaKeysStatic) < 100 {
+		t.Fatalf("static I18N extraction regressed: en=%d ja=%d keys", len(enKeysStatic), len(jaKeysStatic))
+	}
+	rewindKeyRe := regexp.MustCompile(`(?:tr\(\s*'|(?:titleKey|descKey)\s*:\s*')(rewind\.[a-z0-9_]+)'`)
+	usedRewindKeys := map[string]bool{}
+	for _, m := range rewindKeyRe.FindAllStringSubmatch(modalsJS, -1) {
+		usedRewindKeys[m[1]] = true
+	}
+	for _, mustUse := range []string{
+		"rewind.turn_option_title", "rewind.turn_option", "rewind.target_turn",
+		"rewind.both_hint", "rewind.modes_aria", "rewind.close",
+		"rewind.mode_code_only", "rewind.mode_both", "rewind.mode_context_only",
+	} {
+		if !usedRewindKeys[mustUse] {
+			t.Fatalf("expected the Rewind modal to reference %q (extraction regressed)", mustUse)
+		}
+	}
+	for key := range usedRewindKeys {
+		if !enKeysStatic[key] {
+			t.Fatalf("js/modals.js uses tr(%q, ...) but I18N.en has no such key", key)
+		}
+		if !jaKeysStatic[key] {
+			t.Fatalf("js/modals.js uses tr(%q, ...) but I18N.ja has no such key", key)
+		}
+	}
+
 	harness := swarmMiniDOMPrelude + `
 const viewChat = getEl('view-chat'); viewChat.classList.add('active');
 class FakeNotification { constructor(title, opts) { this.title = title; this.opts = opts || {}; } }
@@ -22671,6 +22735,27 @@ function assertNoUnsafeMarkup(label, html) {
   assert.strictEqual(inlineStrBtn.hasAttribute('onmouseover'), false, 'inline onmouseover string must be dropped');
   assert.strictEqual(inlineStrBtn._listeners.length, 0, 'inline handler strings must never be attached as listeners');
 
+  // HTML-injection sinks must be rejected outright: neither assigned as properties nor
+  // written as attributes, so AceLab.el stays XSS-safe by construction.
+  const sinkProbe = AceLab.el('div', {
+    innerHTML: '<script>alert(1)</script>',
+    outerHTML: '<b>x</b>',
+    srcdoc: '<script>alert(2)</script>',
+    insertAdjacentHTML: 'beforeend'
+  }, 'safe');
+  assert.strictEqual(sinkProbe._innerHTMLWrites, 0, 'AceLab.el must never assign innerHTML from props');
+  assert.strictEqual(sinkProbe.innerHTML, '', 'innerHTML prop must be ignored by AceLab.el');
+  assert.strictEqual(sinkProbe.hasAttribute('innerHTML'), false, 'innerHTML must not be written as an attribute');
+  assert.strictEqual(sinkProbe.hasAttribute('outerHTML'), false, 'outerHTML must not be written as an attribute');
+  assert.strictEqual(sinkProbe.hasAttribute('srcdoc'), false, 'srcdoc must not be written as an attribute');
+  assert.strictEqual(sinkProbe.hasAttribute('insertAdjacentHTML'), false, 'insertAdjacentHTML must not be written as an attribute');
+  assert.strictEqual(sinkProbe.children.length, 1, 'sink probe must only carry the safe text child');
+  assert.strictEqual(sinkProbe.children[0].nodeType, 3, 'sink probe child must be a text node, never parsed markup');
+  assert.strictEqual(sinkProbe.children[0].textContent, 'safe', 'sink probe must render only the escaped text child');
+  const attrSinkProbe = AceLab.el('iframe', { attrs: { srcdoc: '<script>alert(1)</script>', onload: 'alert(2)' } });
+  assert.strictEqual(attrSinkProbe.hasAttribute('srcdoc'), false, 'srcdoc attribute must be dropped by setSafeAttr');
+  assert.strictEqual(attrSinkProbe.hasAttribute('onload'), false, 'onload attribute must be dropped by setSafeAttr');
+
   const badAnchor = AceLab.el('a', { href: 'javascript:alert(1)' }, 'x');
   assert.strictEqual(badAnchor.getAttribute('href'), null, 'unsafe href must be dropped by the builder');
   const goodAnchor = AceLab.el('a', { href: 'https://example.com/ok' }, 'x');
@@ -22686,6 +22771,23 @@ function assertNoUnsafeMarkup(label, html) {
   for (const raw of safeHrefs) {
     assert.strictEqual(AceLab.sanitizeHref(raw), raw, 'sanitizeHref must allow ' + raw);
   }
+
+  // Entity-decoded control characters and schemes revealed only after entity decoding
+  // must be rejected outright instead of being normalized into an accepted URL.
+  const smuggledHrefs = [
+    'https&#x09;://example.com/x', 'https&#9;://example.com/x', 'https&#x0A;://example.com/x',
+    'java&#x09;script:alert(1)', 'java&#x0D;script:alert(1)', '&#106;ava&#x09;script:alert(1)',
+    'javascript&#x3A;alert(1)', 'data&#x3A;text/html,<script>alert(1)</script>',
+    'https://example.com/\u0009x', 'HTTP\t://example.com', '%6Aavascript:alert(1)'
+  ];
+  for (const raw of smuggledHrefs) {
+    assert.strictEqual(AceLab.sanitizeHref(raw), '', 'sanitizeHref must reject entity/control-char smuggled URL ' + raw);
+    assert.strictEqual(AceLab.sanitizeExternalHref(raw), '', 'sanitizeExternalHref must reject entity/control-char smuggled URL ' + raw);
+  }
+  assert.strictEqual(AceLab.sanitizeExternalHref('https://example.com/x'), 'https://example.com/x', 'sanitizeExternalHref must still allow plain https URLs');
+  const mdCtrlHTML = AceLab.renderMarkdown('[x](https&#x09;://evil.example/y) and [ok](https://example.com/x)');
+  assert(mdCtrlHTML.indexOf('evil.example') === -1, 'markdown must drop entity-control-char hrefs entirely');
+  assert(mdCtrlHTML.indexOf('<a href="https://example.com/x"') !== -1, 'safe markdown links must still render beside rejected ones');
 
     // ---------- C. Adversarial XSS payloads across rendered views ----------
     // C1. Markdown renderer.
@@ -22797,6 +22899,10 @@ function assertNoUnsafeMarkup(label, html) {
     assert.strictEqual((previewHTML.match(/data-action="rewind-select-turn"/g) || []).length, 2, 'turn picker must render one button per checkpoint');
     assert.strictEqual((previewHTML.match(/data-action="do-rewind"/g) || []).length, 3, 'rewind modal must render exactly 3 mode buttons');
     assert.strictEqual(previewHTML.indexOf('<select'), -1, 'rewind modal must not contain any native <select>');
+    assert(previewHTML.indexOf(AceLab.I18N.en['rewind.target_turn']) !== -1, 'rewind modal must render the localized turn picker label');
+    assert(previewHTML.indexOf(AceLab.I18N.en['rewind.turn_option'].replace('{turn}', '2')) !== -1, 'rewind modal must render localized turn option labels');
+    assert(previewHTML.indexOf(AceLab.I18N.en['rewind.both_hint']) !== -1, 'rewind modal must render the localized both-mode hint');
+    assert(previewHTML.indexOf('aria-label="' + AceLab.I18N.en['rewind.modes_aria'] + '"') !== -1, 'rewind mode group must carry the localized aria-label');
 
       // D2. Switching the checkpoint turn via the borderless picker re-runs a fresh preview.
       rewindCalls.length = 0;

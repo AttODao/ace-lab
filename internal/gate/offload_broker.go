@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -338,8 +340,9 @@ func offloadWorkspaceEnv(req ExecRequest) map[string]string {
 // WorktreePath is a git worktree with uncommitted changes. handled=false means the caller
 // must continue with the normal remote lease and offload execution path.
 //
-// Neither the "fallback_local" nor the "reject" branch performs any broker HTTP call, so a
-// dirty worktree never consumes a remote lease.
+// A dirty worktree AND an inconclusive probe (broken .git, git failure, timeout) are both
+// treated as "not safe to offload", so a remote lease is never consumed for a worktree whose
+// state is unknown. Neither branch performs any broker HTTP call.
 func (b *HttpOffloadBroker) applyDirtyWorktreePolicy(ctx context.Context, req ExecRequest) (ExecOutcome, bool, error) {
 	switch b.cfg.EffectiveOffloadDirtyWorktreePolicy() {
 	case config.OffloadDirtyWorktreePolicyFallbackLocal, config.OffloadDirtyWorktreePolicyReject:
@@ -347,7 +350,11 @@ func (b *HttpOffloadBroker) applyDirtyWorktreePolicy(ctx context.Context, req Ex
 		return ExecOutcome{}, false, nil
 	}
 	worktreePath := strings.TrimSpace(req.WorktreePath)
-	if worktreePath == "" || !isDirtyGitWorktree(ctx, worktreePath) {
+	if worktreePath == "" {
+		return ExecOutcome{}, false, nil
+	}
+	dirty, known := isDirtyGitWorktree(ctx, worktreePath)
+	if known && !dirty {
 		return ExecOutcome{}, false, nil
 	}
 	if b.cfg.EffectiveOffloadDirtyWorktreePolicy() == config.OffloadDirtyWorktreePolicyFallbackLocal {
@@ -376,10 +383,17 @@ func (b *HttpOffloadBroker) localFallbackBackend() ExecutionBackend {
 }
 
 // isDirtyGitWorktree reports whether worktreePath is a git worktree with uncommitted changes.
-// Non-git directories and git failures report false so the default remote offload path is kept.
-func isDirtyGitWorktree(ctx context.Context, worktreePath string) bool {
+// known=false means the probe could not determine the state: a `.git` marker exists (so the
+// directory is meant to be a git worktree) but `git status` failed or timed out. Callers fail
+// closed on an unknown probe instead of silently offloading a worktree whose state is unknown.
+// A directory with no `.git` marker in its ancestor chain is not a git worktree at all and is
+// reported as clean-and-known.
+func isDirtyGitWorktree(ctx context.Context, worktreePath string) (dirty bool, known bool) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if !hasGitWorktreeMarker(worktreePath) {
+		return false, true
 	}
 	gctx, cancel := context.WithTimeout(ctx, dirtyWorktreeProbeTimeout)
 	defer cancel()
@@ -387,9 +401,25 @@ func isDirtyGitWorktree(ctx context.Context, worktreePath string) bool {
 	cmd.Dir = worktreePath
 	out, err := cmd.Output()
 	if err != nil {
-		return false
+		return false, false
 	}
-	return strings.TrimSpace(string(out)) != ""
+	return strings.TrimSpace(string(out)) != "", true
+}
+
+// hasGitWorktreeMarker reports whether worktreePath or one of its ancestors carries a `.git`
+// entry, which is a directory in a primary checkout and a file in a linked worktree.
+func hasGitWorktreeMarker(worktreePath string) bool {
+	dir := filepath.Clean(worktreePath)
+	for {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
 }
 
 func (b *HttpOffloadBroker) acquireLeaseWithWoL(

@@ -68,8 +68,8 @@ tables (`events_fts_data`, `events_fts_idx`, `events_fts_content`, `events_fts_d
 | `prompt_drafts` | v10 | Cross-browser shared composer drafts; index `idx_prompt_drafts_created`. |
 | `session_draft_inputs` | v10 | Unsent reply buffer per session (`PRIMARY KEY (session_id)`). |
 | `session_create_idempotency` | v11 | Idempotency ledger mapping client keys (including synthetic `session:<id>` / `draft:<id>`) to the created session; two indexes. |
-| `blob_refs` | v12 | Normalized CAS reference ledger, `PRIMARY KEY (owner_kind, owner_id, sha256)` with `sha256` referencing `attachments(sha256) ON DELETE CASCADE` and `idx_blob_refs_sha256`. `owner_kind` is one of `event`, `checkpoint`, `flow_node`, `prompt_queue`, `swarm_entry`, `swarm_member`, `prompt_draft`, `handoff_card`, `knowledge_proposal`; maintained by per-table insert/update/delete triggers plus `db.SyncBlobRefsTx`. |
-| `session_project_tokens` | v12 | Relational project-ownership index, `PRIMARY KEY (project_mono, session_id)` with `session_id` referencing `sessions(id) ON DELETE CASCADE` and `idx_session_project_tokens_session`. Mirrors `sessions.primary_project_id` (falling back to `GENERAL`) plus `sessions.linked_project_ids`, kept in lockstep by the `sessions_project_tokens_ai`/`_au` and `projects_project_tokens_ad` triggers. |
+| `blob_refs` | v12 | Normalized CAS reference ledger, `PRIMARY KEY (owner_kind, owner_id, sha256)` with `sha256` referencing `attachments(sha256) ON DELETE CASCADE` and `idx_blob_refs_sha256`. `owner_kind` is one of `event`, `checkpoint`, `flow_node`, `prompt_queue`, `swarm_entry`, `swarm_member`, `prompt_draft`, `handoff_card`, `knowledge_proposal`. Eight of the nine owner kinds are maintained by full per-table `*_blob_refs_ai`/`_au`/`_ad` trigger sets; `knowledge_proposals` has only an `AFTER DELETE` trigger (`knowledge_proposals_blob_refs_ad`) because its inserts and updates are registered transactionally from Go by `db.SyncBlobRefsTx`. |
+| `session_project_tokens` | v12 | Relational project-ownership index, `PRIMARY KEY (project_mono, session_id)` with `session_id` referencing `sessions(id) ON DELETE CASCADE` and `idx_session_project_tokens_session`. Mirrors `sessions.primary_project_id` (falling back to `GENERAL`) plus `sessions.linked_project_ids`, kept in lockstep by the `sessions_project_tokens_ai`/`_au`, `projects_project_tokens_au`, and `projects_project_tokens_ad` triggers. |
 | `event_short_tokens` | v12 | Indexed 1-2 rune search tokens, `PRIMARY KEY (token, event_seq)` with `event_seq` referencing `events(seq) ON DELETE CASCADE` and `idx_event_short_tokens_event_seq`. Populated by `InsertEventTx`/`RebuildFTS` from `summary_text`, `error_or_cmd_excerpt`, and `checkpoints.changed_files_text`. |
 | `flow_node_meta` | lazy (not a migration) | Execution metadata per node (`PRIMARY KEY (run_id, node_id)`). Created on demand by `internal/flow` when a Flow engine is initialized, so FlowEngine-less databases legitimately lack it. Rebuilt by v9 only if already present. |
 
@@ -171,7 +171,7 @@ single source of truth: `attachments` rows older than the grace window with no m
 | 6 | `swarm_member` | `swarm_members` | `spilled_blob_hashes_json[]`. |
 | 7 | `prompt_draft` | `prompt_drafts` | `payload_json` document walked by `json_tree`. |
 | 8 | `handoff_card` | `handoff_cards` | `card_json` document walked by `json_tree`. |
-| 9 | `knowledge_proposal` | `knowledge_proposals` | `title`, `cue`, `lesson`, `evidence_json`, `proposed_content`, `target_path`, `lint_report`, `critic_notes`, `adjudication_json` (registered by `SyncBlobRefsTx` on the proposal write paths). |
+| 9 | `knowledge_proposal` | `knowledge_proposals` | `title`, `cue`, `lesson`, `evidence_json`, `proposed_content`, `target_path`, `lint_report`, `critic_notes`, `adjudication_json` (registered by `SyncBlobRefsTx` on the proposal write paths; row deletes are covered by the `knowledge_proposals_blob_refs_ad` `AFTER DELETE` trigger). |
 
 Reference extraction (`db.ExtractNormalizedSHA256Refs`, and the equivalent SQL prefix stripping in
 the triggers) accepts bare 64-hex digests plus `sha256:<hex>` and `cas:sha256:<hex>` forms and
@@ -181,9 +181,14 @@ keeps the `blob_refs.sha256` foreign key satisfiable.
 
 Maintenance: per-table `*_blob_refs_ai`/`_au`/`_ad` triggers keep `blob_refs` in lockstep with
 each row's current references (an update clears the owner's rows before re-inserting them, and
-row deletion — direct or via `ON DELETE CASCADE` — clears them), while `db.SyncBlobRefsTx`
-performs the same replacement from Go for tables whose references are not fully covered by
-triggers.
+row deletion — direct or via `ON DELETE CASCADE` — clears them) for the eight owner kinds whose
+references are fully trigger-covered (`event`, `checkpoint`, `flow_node`, `prompt_queue`,
+`swarm_entry`, `swarm_member`, `prompt_draft`, `handoff_card`). `knowledge_proposals` is the one
+exception: it carries only the `knowledge_proposals_blob_refs_ad` `AFTER DELETE` trigger, while
+its insert and update reference registration is performed transactionally from Go by
+`db.SyncBlobRefsTx` on every proposal write path. New blob-bearing tables should prefer the
+trigger-covered shape; when a table's references are only reachable from Go, it must still ship
+an `AFTER DELETE` trigger so cascade deletes never leave stale rows.
 
 GC invariants:
 

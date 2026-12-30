@@ -40,6 +40,11 @@ func searchTerms(userQuery string) (longTerms, shortTerms []string) {
 
 // BuildFTS5MatchQuery returns an injection-safe FTS5 MATCH expression and any <3-rune
 // terms requiring parameterized instr(lower(...), lower(?)) > 0 filtering.
+//
+// The project_tokens:"proj:<mono>" clause exists for archived_events_fts in archive.db, whose
+// frozen rows still carry the denormalized project_tokens column. Live core.db search never
+// uses this expression: Store.SearchEvents filters project ownership relationally through
+// session_project_tokens because events_fts.project_tokens is blank since schema v12.
 func BuildFTS5MatchQuery(projectMono, userQuery string) (ftsExpr string, shortTerms []string) {
 	var clauses []string
 	if projectMono != "" && projectMono != "ALL" {
@@ -68,9 +73,12 @@ func isIndexableShortTerm(term string) bool {
 
 // ExtractShortSearchTokens returns lowercased 1-rune and 2-rune tokens for every maximal
 // letter/digit run found in inputs, deduplicated in first-seen order and capped at
-// maxEventShortTokensPerEvent. A 1-2 rune alphanumeric query term is exactly one of these
-// tokens when and only when it occurs as a substring of the input text, so indexed short-term
-// search keeps full instr() substring parity.
+// maxEventShortTokensPerEvent (512) distinct tokens per event. Within that cap a 1-2 rune
+// alphanumeric query term is exactly one of these tokens when and only when it occurs as a
+// substring of the input text, so indexed short-term search keeps full instr() substring parity.
+// Beyond the cap the index is truncated on purpose to bound event_short_tokens growth: an event
+// with more than 512 distinct short tokens is only matched through the live sessions.title
+// fallback predicate in Store.SearchEvents, not through event_short_tokens.
 func ExtractShortSearchTokens(inputs ...string) []string {
 	seen := make(map[string]bool)
 	out := make([]string, 0, 64)

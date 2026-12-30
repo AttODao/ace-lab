@@ -1234,8 +1234,15 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 	if wrapUpMargin <= 0 {
 		wrapUpMargin = d.cfg.WrapUpMargin
 	}
+	// Step-budget precedence mirrors the acp_stdio path (turnControllerFor): the per-turn
+	// override wins, then the session-configured cfg.MaxToolSteps, and only then does the
+	// driver default apply.
+	maxToolSteps := turnMaxSteps
+	if maxToolSteps <= 0 {
+		maxToolSteps = d.cfg.MaxToolSteps
+	}
 	turnCtl := NewTurnController(TurnBudget{
-		MaxToolSteps:    turnMaxSteps,
+		MaxToolSteps:    maxToolSteps,
 		StepCap:         defaultOpenAIMaxToolSteps,
 		ReadOnlyStepCap: defaultOpenAIReadOnlySteps,
 		Deadline:        turnDeadline,

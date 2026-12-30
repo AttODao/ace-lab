@@ -13,6 +13,10 @@
   // ASCII control chars plus invisible Unicode spacing/format chars that browsers
   // ignore while parsing a URL scheme ("java\tscript:", "java\u200Bscript:").
   const HREF_STRIP_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]+/g;
+  // Non-global copy used for stateless rejection probes.
+  const HREF_UNSAFE_CHAR_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]/;
+  // Final allowlist re-validation applied to the normalized, entity-decoded value.
+  const SAFE_EXT_HREF_FINAL_RE = /^(?:https?:\/\/|mailto:|#|\/api\/v1\/blobs\/[0-9a-f]{64}$)/i;
 
   const HREF_NAMED_ENTITIES = {
     colon: ':', tab: '\t', newline: '\n', amp: '&', lt: '<', gt: '>',
@@ -112,8 +116,15 @@
   // "java&#x09;script:alert(1)", "&#106;avascript:alert(1)", "vbscript:..." and
   // "data:text/html,..." always return ''.
   function sanitizeExternalHref(rawURL) {
-    const cleaned = decodeHrefEntities(rawURL).replace(HREF_STRIP_RE, '').trim();
+    const rawStr = String(rawURL === null || rawURL === undefined ? '' : rawURL);
+    // Entity decoding happens BEFORE stripping so entity-smuggled control characters
+    // ("https&#x09;://host", "java&#x09;script:alert(1)") are rejected outright instead
+    // of being silently normalized into an accepted URL.
+    const decoded = decodeHrefEntities(rawStr);
+    if (HREF_UNSAFE_CHAR_RE.test(decoded)) return '';
+    const cleaned = decoded.replace(HREF_STRIP_RE, '').trim();
     if (!cleaned) return '';
+    if (HREF_UNSAFE_CHAR_RE.test(cleaned)) return '';
 
     // Percent-decoded probe: catches "%6Aavascript:" style obfuscation.
     let probe = cleaned;
@@ -131,13 +142,13 @@
     if (scheme) {
       const proto = scheme[1].toLowerCase();
       if (proto !== 'http' && proto !== 'https' && proto !== 'mailto') return '';
-      if (/[\u0000-\u001F\u007F]/.test(String(rawURL === null || rawURL === undefined ? '' : rawURL))) return '';
-      return cleaned;
     }
 
-    if (cleaned.startsWith('#')) return cleaned;
-    if (/^\/api\/v1\/blobs\/[0-9a-f]{64}$/i.test(cleaned)) return cleaned;
-    return '';
+    // Final re-validation on the normalized, entity-decoded value: only the allowlisted
+    // shapes (http(s)://, mailto:, "#" anchor, internal /api/v1/blobs/<sha256> URL) may
+    // leave this function.
+    if (!SAFE_EXT_HREF_FINAL_RE.test(cleaned)) return '';
+    return cleaned;
   }
 
   function renderCodeLines(lang, codeText) {

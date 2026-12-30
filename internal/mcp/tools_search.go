@@ -26,6 +26,9 @@ const (
 	maxSearchMaxResults = 200
 	// maxSearchContextLines caps the caller-supplied context_lines parameter.
 	maxSearchContextLines = 3
+	// maxSearchScannedFiles bounds how many candidate files a single ace_search call
+	// visits so an unbounded worktree can never pin the request goroutine.
+	maxSearchScannedFiles = 20000
 )
 
 // searchSkipDirs are directory names ace_search never descends into.
@@ -48,8 +51,13 @@ type searchArgs struct {
 
 // toolSearch implements the built-in read-only ace_search tool: a pure-Go, zero-dependency
 // worktree scanner that never follows symlinks and authorizes every candidate file through
-// Policy Broker before reading it or including its path in the output.
-func (s *Server) toolSearch(_ context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+// Policy Broker before reading it or including its path in the output. It honors ctx
+// cancellation (checked before any work and at the top of every walked entry) and caps the
+// number of visited files at maxSearchScannedFiles.
+func (s *Server) toolSearch(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	if cerr := searchContextErr(ctx); cerr != nil {
+		return fmt.Sprintf("ace_search: cancelled: %v", cerr), true
+	}
 	var args searchArgs
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
@@ -119,6 +127,9 @@ func (s *Server) toolSearch(_ context.Context, state *SessionState, rawArgs json
 
 	results := make([]string, 0, maxResults)
 	truncated := false
+	scanned := 0
+	scanCapped := false
+	var cancelErr error
 	appendResult := func(line string) bool {
 		if len(results) >= maxResults {
 			return false
@@ -128,6 +139,10 @@ func (s *Server) toolSearch(_ context.Context, state *SessionState, rawArgs json
 	}
 
 	walkErr := filepath.WalkDir(canonRoot, func(p string, d fs.DirEntry, werr error) error {
+		if cerr := searchContextErr(ctx); cerr != nil {
+			cancelErr = cerr
+			return fs.SkipAll
+		}
 		if werr != nil {
 			return nil
 		}
@@ -148,6 +163,11 @@ func (s *Server) toolSearch(_ context.Context, state *SessionState, rawArgs json
 		relSlash := filepath.ToSlash(relPath)
 		if relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") {
 			return nil
+		}
+		scanned++
+		if scanned > maxSearchScannedFiles {
+			scanCapped = true
+			return fs.SkipAll
 		}
 		if s.policy.CheckPathAccess(pctx, relSlash, policy.AccessRead) != nil {
 			return nil
@@ -190,14 +210,31 @@ func (s *Server) toolSearch(_ context.Context, state *SessionState, rawArgs json
 	if walkErr != nil {
 		return fmt.Sprintf("ace_search: %v", walkErr), true
 	}
+	if cancelErr != nil {
+		return fmt.Sprintf("ace_search: cancelled: %v", cancelErr), true
+	}
 
 	if len(results) == 0 {
+		if scanCapped {
+			return fmt.Sprintf("ace_search: 0 results (scanned file cap %d reached)", maxSearchScannedFiles), false
+		}
 		return "ace_search: 0 results", false
 	}
 	if truncated {
 		results = append(results, fmt.Sprintf("[truncated: reached max_results=%d]", maxResults))
 	}
+	if scanCapped {
+		results = append(results, fmt.Sprintf("[truncated: reached scanned file cap %d]", maxSearchScannedFiles))
+	}
 	return strings.Join(results, "\n"), false
+}
+
+// searchContextErr reports the cancellation state of ctx without dereferencing a nil context.
+func searchContextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
 }
 
 // emitSearchHits appends "relpath:line: text" rows for every hit plus its deduplicated
