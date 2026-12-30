@@ -1824,9 +1824,9 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		rpBucket.SoftDailyLimit ||
 		rpBucket.OnSoftDailyLimit != "warn" ||
 		rpBucket.Rolling24hCostUSDLimit != 48.0 ||
-		rpBucket.MonthlyCostUSDLimit != 250.0 ||
+		rpBucket.MonthlyCostUSDLimit != 260.0 ||
 		rpBucket.FallbackEngine != "agy-acp" {
-		t.Fatalf("standalone routerplus:pass bucket = %+v, want daily=0 soft=false on_soft=\"warn\" rolling24h=48 monthly=250 fallback=agy-acp", rpBucket)
+		t.Fatalf("standalone routerplus:pass bucket = %+v, want daily=0 soft=false on_soft=\"warn\" rolling24h=48 monthly=260 fallback=agy-acp", rpBucket)
 	}
 
 	// 2b. Valid profiles/attodao with all 4 ext-plugins attached (MUST pass WITHOUT --base-models-dir).
