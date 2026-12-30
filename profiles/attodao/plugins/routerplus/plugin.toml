@@ -66,7 +66,7 @@ default_worker_count = 4
 max_workers = 6
 quorum = 2
 fallback_max_workers = 2
-timeout_s = 180
+timeout_s = 240
 max_cost_usd = 2.00
 
 [swarm_presets.explore.anchor]
@@ -75,7 +75,8 @@ title = "Exploration Anchor (Neon)"
 role = "architect"
 engine = "agy-acp"
 model = "gemini-4-neon"
-effort = "xhigh"
+effort = "high"
+max_tool_steps = 18
 behavior_profile = "gemini-neon"
 prompt_focus = "Synthesize verified architectural findings across lenses, resolve open questions directly against workspace files, and highlight key invariants and risks."
 
@@ -127,7 +128,7 @@ default_worker_count = 4
 max_workers = 5
 quorum = 2
 fallback_max_workers = 2
-timeout_s = 240
+timeout_s = 300
 max_cost_usd = 2.50
 
 [swarm_presets.review.anchor]
@@ -136,7 +137,8 @@ title = "Review Anchor"
 role = "reviewer"
 engine = "agy-acp"
 model = "gemini-4-neon"
-effort = "xhigh"
+effort = "high"
+max_tool_steps = 18
 behavior_profile = "gemini-neon"
 prompt_focus = "Independently verify candidate review findings against workspace files, eliminate false positives, deduplicate overlapping issues, and adjudicate final P0/P1/P2 severity."
 
@@ -188,7 +190,7 @@ default_worker_count = 4
 max_workers = 5
 quorum = 2
 fallback_max_workers = 2
-timeout_s = 240
+timeout_s = 300
 max_cost_usd = 3.00
 
 [swarm_presets.final_review.anchor]
@@ -198,6 +200,7 @@ role = "reviewer"
 engine = "agy-acp"
 model = "gemini-4-carbon"
 effort = "high"
+max_tool_steps = 18
 behavior_profile = "gemini-carbon"
 prompt_focus = "Perform strict adversarial cross-model adjudication: verify every P0/P1 candidate directly in workspace files, reject false positives, and confirm ship readiness (0 P0, 0 P1)."
 
@@ -207,7 +210,7 @@ title = "Adversarial Defect Hunt"
 role = "reviewer"
 engine = "routerplus"
 model = "deepseek/deepseek-v4.1-flash-1214"
-effort = "max"
+effort = "high"
 behavior_profile = "deepseek-v4"
 prompt_focus = "Try to break the implementation with hostile inputs, boundary values, silent data corruption, subtle logic regressions, and unhandled states."
 
@@ -217,7 +220,7 @@ title = "Races & Resource Lifecycle"
 role = "reviewer"
 engine = "routerplus"
 model = "deepseek/deepseek-v4.1-flash-1214"
-effort = "max"
+effort = "high"
 behavior_profile = "deepseek-v4"
 prompt_focus = "Audit concurrent access, shutdown and cancellation ordering, retry/timeout loops, lock contention, and resource cleanup across failure modes."
 

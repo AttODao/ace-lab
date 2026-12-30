@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -66,11 +67,15 @@ type SessionConfig struct {
 	Visibility      *mcp.ToolVisibilityContext
 	SubprocessDepth int
 	MaxToolSteps    int
-	MaxCostUSD      float64
-	PolicyContext   policy.SessionContext
-	KnowledgeRules  []knowledge.RuleDoc
-	ExtraEnv        []EnvPair
-	Callbacks       WorkerCallbacks
+	// WrapUpMargin is the optional soft-deadline wrap-up margin for bounded/swarm workers:
+	// once the remaining turn time budget drops to or below this margin, PreToolUse denies
+	// further tool calls so the worker can post verified findings and conclude.
+	WrapUpMargin   time.Duration
+	MaxCostUSD     float64
+	PolicyContext  policy.SessionContext
+	KnowledgeRules []knowledge.RuleDoc
+	ExtraEnv       []EnvPair
+	Callbacks      WorkerCallbacks
 }
 
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
@@ -86,6 +91,9 @@ type TurnRequest struct {
 	EffortOverride       string
 	MaxToolStepsOverride int
 	MaxCostUSDOverride   float64
+	// WrapUpMarginOverride optionally overrides SessionConfig.WrapUpMargin for this turn
+	// (for example Phase 2 adjudication turns with a tighter soft-deadline margin).
+	WrapUpMarginOverride time.Duration
 }
 
 // TurnResult captures the outcome of a completed turn.
@@ -161,6 +169,10 @@ type managedSession struct {
 	// turnMaxToolSteps is the effective per-turn tool step budget for the running turn
 	// (MaxToolStepsOverride when set, otherwise cfg.MaxToolSteps); 0 when no turn is active.
 	turnMaxToolSteps int
+	// turnDeadline is the absolute soft deadline of the running turn (zero when unbounded);
+	// turnWrapUpMargin is the per-turn wrap-up margin override (0 falls back to cfg.WrapUpMargin).
+	turnDeadline     time.Time
+	turnWrapUpMargin time.Duration
 }
 
 func (ms *managedSession) getBaselineEffort() string {
@@ -2742,7 +2754,14 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 	ms.mu.Lock()
 	cfg := ms.cfg
 	turnMaxToolSteps := ms.turnMaxToolSteps
+	turnDeadline := ms.turnDeadline
+	turnWrapUpMargin := ms.turnWrapUpMargin
 	ms.mu.Unlock()
+	// The per-turn wrap-up margin override wins over the session-configured margin.
+	wrapUpMargin := turnWrapUpMargin
+	if wrapUpMargin <= 0 {
+		wrapUpMargin = cfg.WrapUpMargin
+	}
 
 	toolNames := m.toolNamesForConfig(cfg)
 	allowedNames := make(map[string]bool, len(toolNames))
@@ -2783,12 +2802,15 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 	// Swarm worker sessions get a per-turn tool step budget that always exempts the
 	// board-posting tools so a member can still publish verified findings and conclude.
 	// The per-turn override (TurnRequest.MaxToolStepsOverride) wins over cfg.MaxToolSteps.
+	// The same hook also enforces the soft-deadline wrap-up gate: once the remaining turn
+	// time budget drops to or below the wrap-up margin, further tool calls are denied so
+	// the worker posts its verified findings and concludes.
 	var checkBudget func(toolName string) (bool, string)
 	maxSteps := turnMaxToolSteps
 	if maxSteps <= 0 {
 		maxSteps = cfg.MaxToolSteps
 	}
-	if maxSteps > 0 && cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker {
+	if cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker && (maxSteps > 0 || (!turnDeadline.IsZero() && wrapUpMargin > 0)) {
 		checkBudget = func(toolName string) (bool, string) {
 			low := strings.ToLower(strings.TrimSpace(toolName))
 			if low == "ace_swarm_post" || low == "ace_swarm_board" ||
@@ -2797,7 +2819,22 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 			}
 			ms.mu.Lock()
 			defer ms.mu.Unlock()
-			if ms.turnToolSteps >= maxSteps {
+			dl := ms.turnDeadline
+			margin := ms.turnWrapUpMargin
+			if margin <= 0 {
+				margin = cfg.WrapUpMargin
+			}
+			if !dl.IsZero() && margin > 0 {
+				rem := dl.Sub(m.clock.Now())
+				if rem <= margin {
+					remSec := int(math.Ceil(rem.Seconds()))
+					if remSec < 0 {
+						remSec = 0
+					}
+					return false, fmt.Sprintf("time budget wrap-up (%ds remaining); post verified findings via ace_swarm_post and conclude now.", remSec)
+				}
+			}
+			if maxSteps > 0 && ms.turnToolSteps >= maxSteps {
 				return false, fmt.Sprintf("max_tool_steps (%d) reached; post verified findings via ace_swarm_post and conclude now.", maxSteps)
 			}
 			ms.turnToolSteps++

@@ -116,9 +116,15 @@ type SessionState struct {
 	ToolStepsUsed int
 	// SwarmPostCount counts ace_swarm_post calls made in the current turn.
 	SwarmPostCount int
-	toolFailCounts map[string]int
-	failedTools    map[string]bool
-	recoveredTools map[string]bool
+	// TurnDeadline is the soft wall-clock deadline for the current turn; the zero value disables time-budget enforcement.
+	TurnDeadline time.Time
+	// TurnWarnMargin is how far before TurnDeadline a non-exempt tool call appends a wrap-up warning.
+	TurnWarnMargin time.Duration
+	// TurnWrapUpMargin is how far before TurnDeadline non-exempt tools are denied fail-closed.
+	TurnWrapUpMargin time.Duration
+	toolFailCounts   map[string]int
+	failedTools      map[string]bool
+	recoveredTools   map[string]bool
 }
 
 func (st *SessionState) visibilityContext() ToolVisibilityContext {
@@ -559,6 +565,9 @@ func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	rs.state.PlanRecorded = false
 	rs.state.ToolStepsUsed = 0
 	rs.state.SwarmPostCount = 0
+	rs.state.TurnDeadline = time.Time{}
+	rs.state.TurnWarnMargin = 0
+	rs.state.TurnWrapUpMargin = 0
 	rs.state.EditedFiles = make(map[string]bool)
 	rs.state.toolFailCounts = make(map[string]int)
 	rs.state.recoveredTools = make(map[string]bool)
@@ -575,6 +584,21 @@ func (s *Server) SetSessionToolStepLimit(sessionID string, maxSteps int) bool {
 	rs.state.mu.Lock()
 	defer rs.state.mu.Unlock()
 	rs.state.MaxToolSteps = maxSteps
+	return true
+}
+
+// SetSessionTurnDeadline installs the per-turn soft wall-clock deadline and its warning /
+// wrap-up margins for a registered session. A zero deadline disables time-budget enforcement.
+func (s *Server) SetSessionTurnDeadline(sessionID string, deadline time.Time, warnMargin, wrapUpMargin time.Duration) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil || rs.state == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	rs.state.TurnDeadline = deadline
+	rs.state.TurnWarnMargin = warnMargin
+	rs.state.TurnWrapUpMargin = wrapUpMargin
 	return true
 }
 

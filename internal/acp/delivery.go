@@ -61,6 +61,10 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 	}
 	ms.steerMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return DeliveryResult{}, err
+	}
+
 	qid := ulid.Make().String()
 	ms.mu.Lock()
 	ephemeral := ms.cfg.Ephemeral
@@ -85,6 +89,68 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 		}
 	}
 	return DeliveryResult{Mode: "queue", QueueID: qid}, nil
+}
+
+// SteerActiveTurn delivers text directly to the active turn's EngineDriver only when
+// the session is currently accepting mid-turn steers and (if expectedTurnSeq > 0) its
+// active turn sequence matches expectedTurnSeq. Unlike Steer, it never falls back to
+// ephemeralSteerQueue or prompt_queue, so a stale turn's steer can never leak into a
+// subsequent turn on the same warm session.
+func (m *WorkerManager) SteerActiveTurn(ctx context.Context, sessionID string, expectedTurnSeq int, text string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return false, err
+	}
+
+	ms.steerMu.Lock()
+	if err := ctx.Err(); err != nil {
+		ms.steerMu.Unlock()
+		return false, err
+	}
+	accepting := ms.acceptingSteer && (expectedTurnSeq <= 0 || ms.turnSeq == expectedTurnSeq)
+	if !accepting {
+		ms.steerMu.Unlock()
+		return false, nil
+	}
+
+	ms.mu.Lock()
+	acpSID := ms.acpSessionID
+	drv := ms.driver
+	if acpSID == "" && drv != nil {
+		if sd, ok := drv.(*acpStdioDriver); ok && sd.worker != nil {
+			acpSID = sd.worker.ACPSessionID()
+		}
+	}
+	ms.mu.Unlock()
+
+	if drv == nil || acpSID == "" {
+		ms.steerMu.Unlock()
+		return false, nil
+	}
+
+	delivered, serr := drv.Steer(ctx, acpSID, text)
+	if serr != nil {
+		ms.steerMu.Unlock()
+		return false, serr
+	}
+	if delivered {
+		_, isStdio := drv.(*acpStdioDriver)
+		if !isStdio {
+			if trimmed := strings.TrimSpace(text); trimmed != "" {
+				ms.attemptSteers = append(ms.attemptSteers, trimmed)
+			}
+		}
+		ms.steerMu.Unlock()
+		if !isStdio {
+			m.RecordMidTurnSteer(sessionID, text)
+		}
+		return true, nil
+	}
+	ms.steerMu.Unlock()
+	return false, nil
 }
 
 // RecordSteerDrained records mid-turn steer texts drained via IPC hooks into the active

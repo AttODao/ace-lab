@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -480,7 +482,7 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	var rawOutput string
 	var isErr bool
 
-	denyMsg, stepCounted, stepsUsed, maxSteps := s.enforceToolStepBudget(state, name)
+	denyMsg, stepCounted, snap := s.enforceToolStepBudget(state, name)
 
 	if denyMsg != "" {
 		rawOutput, isErr = denyMsg, true
@@ -501,7 +503,17 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	}
 
 	if stepCounted {
-		if warn := toolStepBudgetWarning(stepsUsed, maxSteps); warn != "" {
+		if warn := toolStepBudgetWarning(snap.stepsUsed, snap.maxSteps); warn != "" {
+			if strings.TrimSpace(rawOutput) == "" {
+				rawOutput = warn
+			} else {
+				rawOutput = rawOutput + "\n" + warn
+			}
+		}
+	}
+	// Time-budget wrap-up warning: only for non-exempt tools that actually executed.
+	if snap.warnTime && denyMsg == "" {
+		if warn := toolTimeBudgetWarning(snap.rem, snap.warnMargin, snap.wrapUpMargin); warn != "" {
 			if strings.TrimSpace(rawOutput) == "" {
 				rawOutput = warn
 			} else {
@@ -525,35 +537,83 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	}
 }
 
-// enforceToolStepBudget applies the per-turn MCP tool-step budget for sessions with
-// EnforceMaxToolSteps enabled. It returns a non-empty denial message when the call must
-// fail closed, whether the step was counted against MaxToolSteps, and the budget snapshot
-// used for post-execution wrap-up warnings. All state access happens under state.mu.
-func (s *Server) enforceToolStepBudget(state *SessionState, name string) (denyMsg string, counted bool, stepsUsed, maxSteps int) {
+// toolBudgetSnapshot captures the post-decision per-turn budget state used for wrap-up warnings.
+type toolBudgetSnapshot struct {
+	stepsUsed    int
+	maxSteps     int
+	rem          time.Duration
+	warnMargin   time.Duration
+	wrapUpMargin time.Duration
+	// warnTime reports that the tool was non-exempt, so a time-budget warning may be appended.
+	warnTime bool
+}
+
+// enforceToolStepBudget applies the per-turn MCP tool-step and soft time budgets for sessions
+// with EnforceMaxToolSteps enabled. It returns a non-empty denial message when the call must
+// fail closed, whether the step was counted against MaxToolSteps, and the budget snapshot used
+// for post-execution wrap-up warnings. All state access happens under state.mu.
+func (s *Server) enforceToolStepBudget(state *SessionState, name string) (denyMsg string, counted bool, snap toolBudgetSnapshot) {
 	if state == nil {
-		return "", false, 0, 0
+		return "", false, toolBudgetSnapshot{}
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if !state.EnforceMaxToolSteps || state.MaxToolSteps <= 0 {
-		return "", false, 0, 0
+	if !state.EnforceMaxToolSteps {
+		return "", false, toolBudgetSnapshot{}
 	}
+
+	snap = toolBudgetSnapshot{stepsUsed: state.ToolStepsUsed, maxSteps: state.MaxToolSteps}
+	if !state.TurnDeadline.IsZero() {
+		snap.rem = state.TurnDeadline.Sub(s.clock.Now())
+		snap.warnMargin = state.TurnWarnMargin
+		snap.wrapUpMargin = state.TurnWrapUpMargin
+	}
+
 	switch name {
 	case swarmBoardToolName:
-		// ace_swarm_board is exempt from MaxToolSteps and never increments the counter.
+		// ace_swarm_board is exempt from MaxToolSteps and the time-budget wrap-up, and never increments counters.
+		return "", false, snap
 	case swarmPostToolName:
+		// ace_swarm_post is exempt from MaxToolSteps and the time-budget wrap-up, but keeps the runaway post cap.
 		if state.SwarmPostCount >= maxSwarmPostsPerTurn {
-			return fmt.Sprintf("ace_swarm_post: runaway post cap reached (%d posts this turn); stop posting and output your concise final summary immediately", maxSwarmPostsPerTurn), false, state.ToolStepsUsed, state.MaxToolSteps
+			return fmt.Sprintf("ace_swarm_post: runaway post cap reached (%d posts this turn); stop posting and output your concise final summary immediately", maxSwarmPostsPerTurn), false, snap
 		}
 		state.SwarmPostCount++
-	default:
+		return "", false, snap
+	}
+
+	snap.warnTime = true
+	// Time-budget wrap-up is checked FIRST, before any step-budget increment, and applies even
+	// when MaxToolSteps <= 0 as long as EnforceMaxToolSteps is enabled.
+	if !state.TurnDeadline.IsZero() && state.TurnWrapUpMargin > 0 && snap.rem <= state.TurnWrapUpMargin {
+		remSec := int(math.Ceil(snap.rem.Seconds()))
+		if remSec < 0 {
+			remSec = 0
+		}
+		return fmt.Sprintf("time budget wrap-up (%ds remaining before deadline): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately", remSec), false, snap
+	}
+	if state.MaxToolSteps > 0 {
 		if state.ToolStepsUsed >= state.MaxToolSteps {
-			return fmt.Sprintf("tool step budget exhausted (%d/%d steps used this turn): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately", state.ToolStepsUsed, state.MaxToolSteps), false, state.ToolStepsUsed, state.MaxToolSteps
+			return fmt.Sprintf("tool step budget exhausted (%d/%d steps used this turn): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately", state.ToolStepsUsed, state.MaxToolSteps), false, snap
 		}
 		state.ToolStepsUsed++
 		counted = true
 	}
-	return "", counted, state.ToolStepsUsed, state.MaxToolSteps
+	snap.stepsUsed = state.ToolStepsUsed
+	return "", counted, snap
+}
+
+// toolTimeBudgetWarning returns a single concise wrap-up hint when the turn is inside its
+// warning margin but not yet inside the hard wrap-up margin, and "" otherwise.
+func toolTimeBudgetWarning(rem, warnMargin, wrapUpMargin time.Duration) string {
+	if warnMargin <= 0 || rem > warnMargin || rem <= wrapUpMargin {
+		return ""
+	}
+	remSec := int(math.Ceil(rem.Seconds()))
+	if remSec < 0 {
+		remSec = 0
+	}
+	return fmt.Sprintf("[time budget: %ds remaining before deadline; finish reads soon and post verified findings via ace_swarm_post]", remSec)
 }
 
 // toolStepBudgetWarning returns a single concise wrap-up warning once a session crosses

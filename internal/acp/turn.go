@@ -262,6 +262,8 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		// Clear the per-turn tool step budget so the next turn starts from a clean slate.
 		ms.turnMaxToolSteps = 0
 		ms.turnToolSteps = 0
+		ms.turnDeadline = time.Time{}
+		ms.turnWrapUpMargin = 0
 		hasHeldPinPermit := ms.turnEndPermit != nil || ms.adoptedPinPermit != nil
 		ms.mu.Unlock()
 		if hasHeldPinPermit {
@@ -434,7 +436,17 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	}
 
 	var lastErr error
+	var lastPromptRes SessionPromptResult
 	var replayPrefix string
+	// buildErrResult preserves partial per-turn telemetry (assistant text, tool calls and
+	// finalized trace) on deadline/cancel/error returns after drv.Prompt.
+	buildErrResult := func(r SessionPromptResult) TurnResult {
+		out := TurnResult{SessionID: req.SessionID, AssistantText: r.Text, ToolCalls: r.ToolCalls}
+		if r.ToolCalls > 0 || r.Usage != nil {
+			out.Trace = m.finalizeTurnTrace(ms, r.Text, r.Usage)
+		}
+		return out
+	}
 	retries := 0
 	nonQuotaRetries := 0
 	quotaWaitRetries := 0
@@ -457,14 +469,29 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if req.MaxToolStepsOverride > 0 {
 		effectiveMaxSteps = req.MaxToolStepsOverride
 	}
+	// Effective soft-deadline wrap-up margin for this turn: the per-turn override wins over
+	// the session config so bounded/swarm workers get a tighter wrap-up window when needed.
+	effectiveWrapUp := cfg.WrapUpMargin
+	if req.WrapUpMarginOverride > 0 {
+		effectiveWrapUp = req.WrapUpMarginOverride
+	}
+	turnDeadline, hasDeadline := turnCtx.Deadline()
+	if !hasDeadline {
+		turnDeadline = time.Time{}
+	}
 	ms.mu.Lock()
 	if ms.activeTurn != nil {
 		ms.activeTurn.planRecorded = false
 	}
 	ms.turnToolSteps = 0
 	ms.turnMaxToolSteps = effectiveMaxSteps
+	ms.turnDeadline = turnDeadline
+	ms.turnWrapUpMargin = effectiveWrapUp
 	ms.mu.Unlock()
 	for iteration := 0; ; iteration++ {
+		// Clear per-attempt prompt telemetry so a later attempt that fails without
+		// reporting usage/tool calls never surfaces stale assistant text from an earlier attempt.
+		lastPromptRes = SessionPromptResult{}
 		var retrySteers []string
 		if iteration > 0 {
 			m.resetTurnTrace(ms, cfg.SessionID)
@@ -577,8 +604,14 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 			tos.SetTurnOptions(req.TurnSeq, maxSteps, maxCost)
 		}
+		if twu, ok := drv.(interface{ SetTurnWrapUpMargin(time.Duration) }); ok {
+			twu.SetTurnWrapUpMargin(effectiveWrapUp)
+		}
 
 		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
+		if perr != nil && (res.ToolCalls > 0 || res.Usage != nil) {
+			lastPromptRes = res
+		}
 		// Fallback <plan> detection for drivers that do not stream live updates through
 		// handleDriverUpdate (the in-process openai_http driver records plans itself).
 		if isSubproc {
@@ -596,7 +629,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if perr != nil {
 			if turnCtx.Err() != nil {
 				serr := m.detachOrCancelDriver(ms, drv, acpSID)
-				return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+				return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 			}
 
 			if m.quota != nil && quotaWaitRetries < 5 && isRuntimeQuotaOr429Err(perr, res.Text) {
@@ -979,9 +1012,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 	}
 	if nonQuotaRetries > 0 {
-		return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
+		return buildErrResult(lastPromptRes), fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
 	}
-	return TurnResult{SessionID: req.SessionID}, lastErr
+	return buildErrResult(lastPromptRes), lastErr
 }
 
 func (m *WorkerManager) buildQuotaWaitOptionsFor(sessionID string, turnSeq int, engineID, modelID string, ephemeral bool) quota.WaitOptions {

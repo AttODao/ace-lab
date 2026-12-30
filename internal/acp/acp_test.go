@@ -15415,3 +15415,617 @@ func TestStaticPrefixInjectedInPromptWhenSystemPromptAppendNotAdvertised(t *test
 		t.Fatalf("Turn 2 prompt re-sent StaticPrefix:\n%s", t2.PromptSent)
 	}
 }
+
+// deterministicDeadlineContext fires a genuine context.DeadlineExceeded at the exact point a
+// test chooses, so deadline regression tests never depend on wall-clock timers or sleeps.
+type deterministicDeadlineContext struct {
+	parent context.Context
+	done   chan struct{}
+	once   sync.Once
+	fired  atomic.Bool
+}
+
+func newDeterministicDeadlineContext(parent context.Context) *deterministicDeadlineContext {
+	return &deterministicDeadlineContext{parent: parent, done: make(chan struct{})}
+}
+
+func (c *deterministicDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c *deterministicDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *deterministicDeadlineContext) Err() error {
+	if c.fired.Load() {
+		return context.DeadlineExceeded
+	}
+	return c.parent.Err()
+}
+
+func (c *deterministicDeadlineContext) Value(key any) any { return c.parent.Value(key) }
+
+// fire marks the context as deadline-exceeded before releasing every derived context.
+func (c *deterministicDeadlineContext) fire() {
+	c.once.Do(func() {
+		c.fired.Store(true)
+		close(c.done)
+	})
+}
+
+// swarmToolVisibilityLister exposes the built-in swarm tool surface for swarm worker sessions.
+func swarmToolVisibilityLister(v mcp.ToolVisibilityContext) []mcp.ToolDefinition {
+	if v.IsSwarmWorker {
+		return []mcp.ToolDefinition{
+			{Name: "ace_read"},
+			{Name: "ace_shell"},
+			{Name: "ace_swarm_post"},
+			{Name: "ace_swarm_board"},
+		}
+	}
+	return mcp.DefaultRegistry().ListToolsForContext(v)
+}
+
+func openAIRequestToolNames(tools []openAIToolDef) []string {
+	names := make([]string, len(tools))
+	for i, tool := range tools {
+		names[i] = tool.Function.Name
+	}
+	return names
+}
+
+// fixedDeadlineContext advertises a deterministic Deadline() driven by FakeClock without
+// scheduling any wall-clock timer.
+type fixedDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c fixedDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestOpenAIHTTPSwarmPartialUsageAndLiveCallbacksOnDeadline(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+	dctx := newDeterministicDeadlineContext(context.Background())
+	defer dctx.fire()
+
+	var callNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		decodeCapturedOpenAIReq(t, r)
+		n := callNum.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n == 1 {
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{map[string]any{
+							"index": 0,
+							"id":    "call_dl_1",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "ace_read",
+								"arguments": `{"path":"README.md"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{},
+				"usage": map[string]any{
+					"prompt_tokens": 1000,
+					"prompt_tokens_details": map[string]any{
+						"cached_tokens": 800,
+					},
+					"completion_tokens": 50,
+					"total_tokens":      1050,
+				},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+			return
+		}
+		writeOpenAISSEChunk(t, w, flusher, map[string]any{
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"content": "partial-before-deadline"},
+			}},
+		})
+		dctx.fire()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	var updMu sync.Mutex
+	var updates []UpdateEvent
+	var toolRuns atomic.Int32
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithToolVisibilityLister(swarmToolVisibilityLister),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+			toolRuns.Add(1)
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "ok:" + toolName}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	sid := "s-openai-swarm-deadline-usage"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-swarm-dl",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+		ModelID:      "mod-swarm-dl",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+		Callbacks: WorkerCallbacks{
+			OnUpdate: func(ev UpdateEvent) {
+				updMu.Lock()
+				updates = append(updates, ev)
+				updMu.Unlock()
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res, err := mgr.RunTurn(dctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "inspect repo",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RunTurn err = %v, want context.DeadlineExceeded", err)
+	}
+	if res.ToolCalls != 1 || toolRuns.Load() != 1 {
+		t.Fatalf("ToolCalls=%d toolRuns=%d, want 1 and 1", res.ToolCalls, toolRuns.Load())
+	}
+	if res.Trace == nil || res.Trace.Usage == nil {
+		t.Fatalf("res.Trace or res.Trace.Usage is nil: trace=%+v", res.Trace)
+	}
+	if res.Trace.Usage.InputTokens < 1000 || res.Trace.Usage.CachedReadTokens != 800 || res.Trace.Usage.OutputTokens < 50 {
+		t.Fatalf("res.Trace.Usage = %+v, want InputTokens>=1000 CachedReadTokens==800 OutputTokens>=50", *res.Trace.Usage)
+	}
+	if len(res.Trace.ToolCalls) != 1 || res.Trace.ToolCalls[0].Name != "ace_read" {
+		t.Fatalf("res.Trace.ToolCalls = %+v, want single ace_read entry without duplication", res.Trace.ToolCalls)
+	}
+
+	updMu.Lock()
+	gotUpdates := append([]UpdateEvent(nil), updates...)
+	updMu.Unlock()
+	var usageUpdates int
+	var toolCallUpdates int
+	for _, ev := range gotUpdates {
+		if ev.Kind == "usage_update" && ev.Usage != nil && ev.Usage.InputTokens >= 1000 {
+			usageUpdates++
+		}
+		if ev.Kind == "tool_call" && ev.ToolName == "ace_read" {
+			toolCallUpdates++
+		}
+	}
+	if usageUpdates == 0 {
+		t.Fatalf("OnUpdate observed 0 usage_update events with Usage!=nil; all=%+v", gotUpdates)
+	}
+	if toolCallUpdates != 1 {
+		t.Fatalf("OnUpdate observed %d ace_read tool_call events, want 1; all=%+v", toolCallUpdates, gotUpdates)
+	}
+}
+
+func TestOpenAIHTTPSwarmSoftDeadlineWrapUpPreservesSwarmPost(t *testing.T) {
+	runSubcase := func(t *testing.T, name string, step2Tool string, step2Args string, finalText string, wantToolCalls int, wantCallerRuns int32) ([]capturedOpenAIReq, []string, TurnResult) {
+		t.Helper()
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC))
+		turnCtx := fixedDeadlineContext{
+			Context:  context.Background(),
+			deadline: fc.Now().Add(120 * time.Second),
+		}
+
+		var reqsMu sync.Mutex
+		var reqs []capturedOpenAIReq
+		var callNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			creq := decodeCapturedOpenAIReq(t, r)
+			reqsMu.Lock()
+			reqs = append(reqs, creq)
+			reqsMu.Unlock()
+			n := callNum.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			switch n {
+			case 1:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{
+						"index": 0,
+						"delta": map[string]any{
+							"tool_calls": []any{map[string]any{
+								"index": 0,
+								"id":    "call_wrap_1",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      "ace_read",
+									"arguments": `{"path":"a.go"}`,
+								},
+							}},
+						},
+						"finish_reason": "tool_calls",
+					}},
+				})
+			case 2:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{
+						"index": 0,
+						"delta": map[string]any{
+							"tool_calls": []any{map[string]any{
+								"index": 0,
+								"id":    "call_wrap_2",
+								"type":  "function",
+								"function": map[string]any{
+									"name":      step2Tool,
+									"arguments": step2Args,
+								},
+							}},
+						},
+						"finish_reason": "tool_calls",
+					}},
+				})
+			default:
+				writeOpenAISSEChunk(t, w, flusher, map[string]any{
+					"choices": []any{map[string]any{
+						"index":         0,
+						"delta":         map[string]any{"content": finalText},
+						"finish_reason": "stop",
+					}},
+				})
+			}
+			writeOpenAISSEDone(t, w, flusher)
+		}))
+		defer srv.Close()
+
+		var callerMu sync.Mutex
+		var calledTools []string
+		var callerRuns atomic.Int32
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithToolVisibilityLister(swarmToolVisibilityLister),
+			WithOpenAIHTTPClient(srv.Client()),
+			WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+				runIdx := callerRuns.Add(1)
+				callerMu.Lock()
+				calledTools = append(calledTools, toolName)
+				callerMu.Unlock()
+				if runIdx == 1 {
+					// Leave 25s remaining (<= 30s WrapUpMargin) to trigger soft-deadline wrap-up.
+					fc.Advance(95 * time.Second)
+				}
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "ok:" + toolName}}}, nil
+			}),
+		)
+		defer mgr.Shutdown(context.Background())
+
+		sid := "s-openai-swarm-wrapup-" + name
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-swarm-wrap-" + name,
+			EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+			ModelID:      "mod-swarm-wrap",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+			WrapUpMargin: 30 * time.Second,
+			Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", name, err)
+		}
+
+		res, err := mgr.RunTurn(turnCtx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "audit module",
+		})
+		if err != nil {
+			t.Fatalf("RunTurn(%s): %v", name, err)
+		}
+		if res.StopReason != "deadline_wrapup" || res.AssistantText != finalText || res.ToolCalls != wantToolCalls {
+			t.Fatalf("%s outcome = (stop=%q text=%q tools=%d), want (deadline_wrapup, %q, %d)",
+				name, res.StopReason, res.AssistantText, res.ToolCalls, finalText, wantToolCalls)
+		}
+		if gotRuns := callerRuns.Load(); gotRuns != wantCallerRuns {
+			t.Fatalf("%s inProcessToolCaller runs = %d, want %d (called=%v)", name, gotRuns, wantCallerRuns, calledTools)
+		}
+
+		reqsMu.Lock()
+		gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+		reqsMu.Unlock()
+		if len(gotReqs) != 3 {
+			t.Fatalf("%s HTTP call count = %d, want 3", name, len(gotReqs))
+		}
+		if gotTools := openAIRequestToolNames(gotReqs[1].Tools); !reflect.DeepEqual(gotTools, []string{"ace_swarm_post"}) {
+			t.Fatalf("%s call 2 tools = %v, want [ace_swarm_post]", name, gotTools)
+		}
+		if len(gotReqs[2].Tools) != 0 {
+			t.Fatalf("%s call 3 tools = %v, want zero tools", name, openAIRequestToolNames(gotReqs[2].Tools))
+		}
+		callerMu.Lock()
+		gotCalled := append([]string(nil), calledTools...)
+		callerMu.Unlock()
+		return gotReqs, gotCalled, res
+	}
+
+	t.Run("wrapup_executes_swarm_post", func(t *testing.T) {
+		_, called, _ := runSubcase(t, "post", "ace_swarm_post", `{"body":"finding"}`, "wrapup-posted-summary", 2, 2)
+		if !reflect.DeepEqual(called, []string{"ace_read", "ace_swarm_post"}) {
+			t.Fatalf("called tools = %v, want [ace_read ace_swarm_post]", called)
+		}
+	})
+
+	t.Run("wrapup_rejects_read_tool", func(t *testing.T) {
+		reqs, called, _ := runSubcase(t, "reject-read", "ace_read", `{"path":"b.go"}`, "wrapup-rejected-read-summary", 1, 1)
+		if !reflect.DeepEqual(called, []string{"ace_read"}) {
+			t.Fatalf("called tools = %v, want [ace_read] only", called)
+		}
+		var sawDisabledMsg bool
+		for _, m := range reqs[2].Messages {
+			if string(m["role"]) == `"tool"` {
+				content := mustUnmarshalJSONString(t, m["content"])
+				if strings.Contains(content, "Reading tools are disabled during wrap-up") {
+					sawDisabledMsg = true
+				}
+			}
+		}
+		if !sawDisabledMsg {
+			t.Fatalf("call 3 tool messages missing disabled-reading notice: %+v", reqs[2].Messages)
+		}
+	})
+}
+
+func TestOpenAIHTTPSwarmMaxToolStepsAllowsFinalSwarmPost(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC))
+
+	var reqsMu sync.Mutex
+	var reqs []capturedOpenAIReq
+	var callNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqsMu.Lock()
+		reqs = append(reqs, creq)
+		reqsMu.Unlock()
+		n := callNum.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		switch n {
+		case 1:
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{map[string]any{
+							"index": 0,
+							"id":    "call_ms_1",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "ace_read",
+								"arguments": `{"path":"main.go"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		case 2:
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{
+						"tool_calls": []any{map[string]any{
+							"index": 0,
+							"id":    "call_ms_2",
+							"type":  "function",
+							"function": map[string]any{
+								"name":      "ace_swarm_post",
+								"arguments": `{"body":"final verified finding"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+		default:
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{
+					"index":         0,
+					"delta":         map[string]any{"content": "max-steps-swarm-summary"},
+					"finish_reason": "stop",
+				}},
+			})
+		}
+		writeOpenAISSEDone(t, w, flusher)
+	}))
+	defer srv.Close()
+
+	var callerMu sync.Mutex
+	var calledTools []string
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithToolVisibilityLister(swarmToolVisibilityLister),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+			callerMu.Lock()
+			calledTools = append(calledTools, toolName)
+			callerMu.Unlock()
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "ok:" + toolName}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	sid := "s-openai-swarm-max-steps"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-swarm-ms",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+		ModelID:      "mod-swarm-ms",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		MaxToolSteps: 1,
+		RuntimeDir:   runtimeDir,
+		Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res, err := mgr.RunTurn(context.Background(), TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "check step budget",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.StopReason != "max_tool_steps" || res.AssistantText != "max-steps-swarm-summary" || res.ToolCalls != 2 {
+		t.Fatalf("outcome = (stop=%q text=%q tools=%d), want (max_tool_steps, max-steps-swarm-summary, 2)",
+			res.StopReason, res.AssistantText, res.ToolCalls)
+	}
+	callerMu.Lock()
+	gotCalled := append([]string(nil), calledTools...)
+	callerMu.Unlock()
+	if !reflect.DeepEqual(gotCalled, []string{"ace_read", "ace_swarm_post"}) {
+		t.Fatalf("called tools = %v, want [ace_read ace_swarm_post]", gotCalled)
+	}
+	reqsMu.Lock()
+	gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+	reqsMu.Unlock()
+	if len(gotReqs) != 3 {
+		t.Fatalf("HTTP call count = %d, want 3", len(gotReqs))
+	}
+	if gotTools := openAIRequestToolNames(gotReqs[1].Tools); !reflect.DeepEqual(gotTools, []string{"ace_swarm_post"}) {
+		t.Fatalf("call 2 tools = %v, want [ace_swarm_post]", gotTools)
+	}
+	if len(gotReqs[2].Tools) != 0 {
+		t.Fatalf("call 3 tools = %v, want zero tools", openAIRequestToolNames(gotReqs[2].Tools))
+	}
+}
+
+func TestPreToolUseSoftDeadlineWrapUpDeniesReadAllowsSwarmPost(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 13, 0, 0, 0, time.UTC))
+	sid := "s-pretool-soft-deadline"
+
+	type softObs struct {
+		earlyRead  PreToolUseDecision
+		earlySteps int
+		lateRead   PreToolUseDecision
+		lateSteps  int
+		latePost   PreToolUseDecision
+		lateBoard  PreToolUseDecision
+		finalSteps int
+	}
+	var obs softObs
+	var obsSet bool
+	var mgr *WorkerManager
+	mgr = NewWorkerManager(
+		WithClock(fc),
+		WithToolVisibilityLister(swarmToolVisibilityLister),
+		WithDriverFactory("soft_deadline_stub", func(_ context.Context, _ SessionConfig, limits DriverLimits) (EngineDriver, error) {
+			return &stubControlledSubprocDriver{
+				pid:      4601,
+				clock:    limits.Clock,
+				lastUsed: limits.Clock.Now(),
+				onPrompt: func(_ context.Context, _ string) (SessionPromptResult, error) {
+					pol, ok := mgr.PreToolUsePolicyLookup(sid)
+					if !ok {
+						return SessionPromptResult{}, fmt.Errorf("PreToolUsePolicyLookup(%s) returned ok=false", sid)
+					}
+					ms, merr := mgr.getSession(sid)
+					if merr != nil {
+						return SessionPromptResult{}, fmt.Errorf("getSession(%s): %w", sid, merr)
+					}
+					readSteps := func() int {
+						ms.mu.Lock()
+						defer ms.mu.Unlock()
+						return ms.turnToolSteps
+					}
+
+					// At T+50s (50s left > 30s WrapUpMargin): ace_read is allowed and increments turnToolSteps.
+					fc.Advance(50 * time.Second)
+					obs.earlyRead = EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, pol)
+					obs.earlySteps = readSteps()
+
+					// At T+75s (25s left <= 30s WrapUpMargin): ace_read is denied without incrementing turnToolSteps,
+					// while ace_swarm_post and ace_swarm_board remain allowed.
+					fc.Advance(25 * time.Second)
+					obs.lateRead = EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, pol)
+					obs.lateSteps = readSteps()
+					obs.latePost = EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_swarm_post"}, pol)
+					obs.lateBoard = EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_swarm_board"}, pol)
+					obs.finalSteps = readSteps()
+					obsSet = true
+					return SessionPromptResult{Text: "soft-deadline-ok", StopReason: "end_turn"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-pretool-sd",
+		EngineSpec:   config.EngineSpec{Kind: "soft_deadline_stub"},
+		ModelID:      "mod-pretool-sd",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		MaxToolSteps: 5,
+		WrapUpMargin: 30 * time.Second,
+		RuntimeDir:   runtimeDir,
+		Visibility:   &mcp.ToolVisibilityContext{IsSwarmWorker: true},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	turnCtx := fixedDeadlineContext{
+		Context:  context.Background(),
+		deadline: fc.Now().Add(100 * time.Second),
+	}
+	res, err := mgr.RunTurn(turnCtx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "check pre-tool soft deadline",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.AssistantText != "soft-deadline-ok" || !obsSet {
+		t.Fatalf("unexpected RunTurn result: text=%q obsSet=%v", res.AssistantText, obsSet)
+	}
+	if obs.earlyRead.Decision != "allow" || obs.earlySteps != 1 {
+		t.Fatalf("T+50s ace_read = (%+v, steps=%d), want (allow, 1)", obs.earlyRead, obs.earlySteps)
+	}
+	if obs.lateRead.Decision != "deny" || !strings.Contains(obs.lateRead.Reason, "time budget wrap-up") || obs.lateSteps != 1 {
+		t.Fatalf("T+75s ace_read = (%+v, steps=%d), want (deny with 'time budget wrap-up', steps=1)", obs.lateRead, obs.lateSteps)
+	}
+	if obs.latePost.Decision != "allow" {
+		t.Fatalf("T+75s ace_swarm_post = %+v, want allow", obs.latePost)
+	}
+	if obs.lateBoard.Decision != "allow" {
+		t.Fatalf("T+75s ace_swarm_board = %+v, want allow", obs.lateBoard)
+	}
+	if obs.finalSteps != 1 {
+		t.Fatalf("final turnToolSteps = %d, want 1 (unchanged by deny and swarm board/post)", obs.finalSteps)
+	}
+
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession after RunTurn: %v", err)
+	}
+	ms.mu.Lock()
+	afterDeadline, afterMargin, afterSteps := ms.turnDeadline, ms.turnWrapUpMargin, ms.turnToolSteps
+	ms.mu.Unlock()
+	if !afterDeadline.IsZero() || afterMargin != 0 || afterSteps != 0 {
+		t.Fatalf("post-turn state = (deadline=%v margin=%v steps=%d), want zero values", afterDeadline, afterMargin, afterSteps)
+	}
+}

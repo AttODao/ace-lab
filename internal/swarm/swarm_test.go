@@ -639,8 +639,8 @@ func TestSwarmBlindThenAdjudicateWarmAnchor(t *testing.T) {
 	if anchorTurn1Drv.newSessions.Load() != 1 {
 		t.Fatalf("anchor NewSession count = %d, want 1", anchorTurn1Drv.newSessions.Load())
 	}
-	if anchorTurn2Seq != 2 || anchorTurn2Cap != 2 {
-		t.Fatalf("anchor Turn 2 options = (seq=%d, cap=%d), want (2, 2)", anchorTurn2Seq, anchorTurn2Cap)
+	if anchorTurn2Seq != 2 || anchorTurn2Cap != anchorPhase2MaxToolSteps {
+		t.Fatalf("anchor Turn 2 options = (seq=%d, cap=%d), want (2, %d)", anchorTurn2Seq, anchorTurn2Cap, anchorPhase2MaxToolSteps)
 	}
 	if !strings.Contains(anchorTurn2Txt, "<candidate-findings>") {
 		t.Fatalf("anchor Turn 2 prompt missing <candidate-findings>: %q", anchorTurn2Txt)
@@ -2661,7 +2661,7 @@ func TestSwarmHeterogeneousProfilesAndFallbackAddMemberCap(t *testing.T) {
 // MCP-only tooling (DisableNativeTools), that subprocess (acp_stdio) members enforce the
 // per-turn MCP tool-step budget while openai_http members stay exempt, and that phase-2
 // adjudication applies swarm.phase2_timeout_s (5s here, not the 120s default) plus
-// SetSessionToolStepLimit(2).
+// SetSessionToolStepLimit(anchorPhase2MaxToolSteps).
 func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
 	ctx := context.Background()
 
@@ -2703,8 +2703,9 @@ func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
 		memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
 		callCount := phase1MaxSteps + 1
 		if memberKey == "anchor" && call.TurnSeq == 2 {
-			// Phase 2 caps the anchor at 2 counted MCP steps via SetSessionToolStepLimit(2).
-			callCount = 3
+			// Phase 2 caps the anchor at anchorPhase2MaxToolSteps counted MCP steps
+			// via SetSessionToolStepLimit(anchorPhase2MaxToolSteps).
+			callCount = anchorPhase2MaxToolSteps + 1
 		}
 		obs := turnObs{
 			engineID:           call.EngineID,
@@ -2853,18 +2854,18 @@ func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
 		t.Fatalf("openai_http lens step texts = %q, want %d allowed reads and zero budget denials", lensT1.stepTexts, phase1MaxSteps+1)
 	}
 
-	// (c) anchor phase 2: phase2_timeout_s deadline plus SetSessionToolStepLimit(2).
+	// (c) anchor phase 2: phase2_timeout_s deadline plus SetSessionToolStepLimit(anchorPhase2MaxToolSteps).
 	if !anchorT2.hasDeadline {
 		t.Fatal("anchor phase-2 context has no deadline; phase2_timeout_s was not applied")
 	}
 	if anchorT2.remaining <= 0 || anchorT2.remaining > 10*time.Second {
 		t.Fatalf("anchor phase-2 context remaining = %v, want >0 and <=10s for phase2_timeout_s=%d (not the 120s default)", anchorT2.remaining, phase2TimeoutSec)
 	}
-	if anchorT2.maxToolSteps != 2 {
-		t.Fatalf("anchor phase-2 MaxToolSteps = %d, want 2", anchorT2.maxToolSteps)
+	if anchorT2.maxToolSteps != anchorPhase2MaxToolSteps {
+		t.Fatalf("anchor phase-2 MaxToolSteps = %d, want %d", anchorT2.maxToolSteps, anchorPhase2MaxToolSteps)
 	}
-	if len(anchorT2.stepTexts) != 3 || denialCount(anchorT2.stepTexts) != 1 || !strings.Contains(anchorT2.stepTexts[2], stepDenialText) {
-		t.Fatalf("anchor phase-2 step texts = %q, want 2 allowed reads then one budget denial from SetSessionToolStepLimit(2)", anchorT2.stepTexts)
+	if len(anchorT2.stepTexts) != anchorPhase2MaxToolSteps+1 || denialCount(anchorT2.stepTexts) != 1 || !strings.Contains(anchorT2.stepTexts[anchorPhase2MaxToolSteps], stepDenialText) {
+		t.Fatalf("anchor phase-2 step texts = %q, want %d allowed reads then one budget denial from SetSessionToolStepLimit(%d)", anchorT2.stepTexts, anchorPhase2MaxToolSteps, anchorPhase2MaxToolSteps)
 	}
 }
 
@@ -3639,5 +3640,838 @@ const HeadDeniedToken = "head-secret"
 	}
 	if unsafeVerMap[5] != VerifyFileMissing {
 		t.Fatalf("unsafe diff_ref status for seq5 (denied head-only file) = %q, want %q", unsafeVerMap[5], VerifyFileMissing)
+	}
+}
+
+// swarmTerminalStatus reports whether a persisted swarm run status is terminal.
+func swarmTerminalStatus(status string) bool {
+	switch status {
+	case StatusDone, StatusPartialDone, StatusFailed, StatusCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+// waitForSwarmCond waits until cond holds, polling with a short real-time tick (never
+// time.Sleep) so asynchronous background goroutines that have no channel hook in the fake
+// driver (for example the soft-deadline wrap-up steer) can still be observed deterministically.
+func waitForSwarmCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after 15s waiting for %s", what)
+		}
+		<-time.After(time.Millisecond)
+	}
+}
+
+// singleExploreWorkerOpts pins the explore preset to exactly one member so the tests below
+// observe a single member lifecycle, and registers quota pricing for the routed member
+// engine/model bucket ("eng-primary|model-fast").
+func singleExploreWorkerOpts(inPerM, cachedPerM, outPerM float64) func(*Options, *stubQuotaGuard) {
+	return func(opts *Options, qg *stubQuotaGuard) {
+		preset := opts.SwarmCfg.Presets["explore"]
+		preset.DefaultWorkerCount = 1
+		preset.MaxWorkers = 2
+		opts.SwarmCfg.Presets["explore"] = preset
+		qg.policies["eng-primary|model-fast"] = quota.BucketPolicy{
+			Bucket:                 "eng-primary|model-fast",
+			PricingInputPerM:       inPerM,
+			PricingCachedInputPerM: cachedPerM,
+			PricingOutputPerM:      outPerM,
+		}
+	}
+}
+
+func TestSwarmPromptIncludesTimeoutAndBlindAnchorGuidance(t *testing.T) {
+	anchor := mcp.SwarmLensSpec{ID: "anchor", Title: "Review Anchor", PromptFocus: "Audit the highest-risk changes"}
+	withTimeout := BuildMemberAssignmentPromptWithTimeout(anchor, RoleAnchor, IsolationBlind, 12, 240*time.Second)
+	for _, want := range []string{
+		"timeout_sec: 240",
+		"max_tool_steps: 12",
+		"Post each verified finding via ace_swarm_post immediately upon confirmation",
+		"Phase 1 is a focused independent audit of the highest-risk changes",
+		"finish with headroom left for the Phase 2 adjudication turn",
+	} {
+		if !strings.Contains(withTimeout, want) {
+			t.Fatalf("BuildMemberAssignmentPromptWithTimeout missing %q:\n%s", want, withTimeout)
+		}
+	}
+	without := BuildMemberAssignmentPrompt(anchor, RoleAnchor, IsolationBlind, 12)
+	if strings.Contains(without, "timeout_sec:") {
+		t.Fatalf("BuildMemberAssignmentPrompt must omit timeout_sec when timeout is 0:\n%s", without)
+	}
+	if !strings.Contains(without, "Post each verified finding via ace_swarm_post immediately upon confirmation") {
+		t.Fatalf("BuildMemberAssignmentPrompt missing incremental posting guidance:\n%s", without)
+	}
+	lens := BuildMemberAssignmentPromptWithTimeout(
+		mcp.SwarmLensSpec{ID: "lens-a", Title: "Correctness Lens", PromptFocus: "Check correctness"},
+		RoleLens, IsolationBlind, 12, 240*time.Second,
+	)
+	if !strings.Contains(lens, "timeout_sec: 240") {
+		t.Fatalf("lens prompt missing timeout_sec: 240:\n%s", lens)
+	}
+	if strings.Contains(lens, "Phase 2 adjudication turn") {
+		t.Fatalf("lens prompt must not carry the anchor-only blind Phase 1 guidance:\n%s", lens)
+	}
+}
+
+// TestSwarmPhase2LongAdjudicationPersistsFinalStatePastTeardownTimeout pins the regression
+// where a single teardown context was shared across every post-turn persistence stage: a
+// Phase 2 adjudication turn longer than teardownDBTimeout (15s) expired that context and
+// silently dropped the final run/member state. Here the fake clock jumps 30s inside the
+// Phase 2 turn, and the final state must still be persisted in SQLite.
+func TestSwarmPhase2LongAdjudicationPersistsFinalStatePastTeardownTimeout(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu           sync.Mutex
+		findingSeq   int64
+		phase2Clock  int
+		phase2TurnAt int
+	)
+
+	var h *testSwarmHarness
+	h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		switch {
+		case strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2:
+			// Long adjudication turn: advance the fake clock past teardownDBTimeout (15s)
+			// while Phase 2 is still running, so any teardown context captured before the
+			// turn is already expired when the final persistence writes happen.
+			h.clock.Advance(30 * time.Second)
+			mu.Lock()
+			phase2Clock++
+			phase2TurnAt = call.TurnSeq
+			seq := findingSeq
+			mu.Unlock()
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryAdjudication,
+				Title:     fmt.Sprintf("Confirmed seq:%d", seq),
+				Detail:    "Verified the hardcoded token comparison in ValidateToken.",
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "anchor phase 2 adjudication complete",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 400, CachedReadTokens: 300, OutputTokens: 80},
+			}, nil
+
+		case strings.HasSuffix(call.SessionID, "-anchor"):
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "anchor phase 1 complete",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 500, CachedReadTokens: 400, OutputTokens: 60},
+			}, nil
+
+		case strings.HasSuffix(call.SessionID, "-lens-a"):
+			posted, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind:       EntryFinding,
+				Severity:        "P1",
+				Category:        "security",
+				FilePath:        "pkg/auth.go",
+				LineStart:       9,
+				LineEnd:         9,
+				Title:           "Non-constant-time token comparison",
+				Detail:          "ValidateToken compares the secret token with == directly.",
+				EvidenceSnippet: `return tok == "secret"`,
+				SuggestedFix:    "Use subtle.ConstantTimeCompare.",
+				Confidence:      "high",
+			})
+			if perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			mu.Lock()
+			findingSeq = posted.Seq
+			mu.Unlock()
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "lens-a posted one finding",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 700, CachedReadTokens: 500, OutputTokens: 90},
+			}, nil
+
+		default:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "lens-b found nothing further",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 600, CachedReadTokens: 400, OutputTokens: 50},
+			}, nil
+		}
+	}, nil)
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:       "review",
+		Goal:         "Audit auth token validation",
+		WorktreePath: h.repoDir,
+		Wait:         true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	mu.Lock()
+	gotClock, gotSeq := phase2Clock, phase2TurnAt
+	mu.Unlock()
+	if gotClock != 1 || gotSeq != 2 {
+		t.Fatalf("phase 2 turn observations = (advances=%d, turnSeq=%d), want (1, 2)", gotClock, gotSeq)
+	}
+
+	persisted, gerr := h.engine.GetRun(ctx, info.ID, true, 0, 50)
+	if gerr != nil {
+		t.Fatalf("GetRun: %v", gerr)
+	}
+	if persisted.Status != StatusDone {
+		t.Fatalf("persisted run status = %q, want %q (err=%q)", persisted.Status, StatusDone, persisted.ErrorSummary)
+	}
+	if !persisted.AnchorAdjudicated {
+		t.Fatal("persisted run AnchorAdjudicated = false, want true")
+	}
+	if len(persisted.Digest) == 0 {
+		t.Fatal("persisted run digest is empty, want anchor-adjudicated digest")
+	}
+	var digest Digest
+	if uerr := json.Unmarshal(persisted.Digest, &digest); uerr != nil {
+		t.Fatalf("unmarshal persisted digest: %v", uerr)
+	}
+	if !digest.AnchorAdjudicated {
+		t.Fatalf("persisted digest AnchorAdjudicated = false, want true: %s", string(persisted.Digest))
+	}
+	if len(digest.ConsensusFindings) != 1 {
+		t.Fatalf("persisted digest ConsensusFindings = %d, want 1: %+v", len(digest.ConsensusFindings), digest.ConsensusFindings)
+	}
+
+	var anchor *mcp.SwarmMemberInfo
+	for i := range persisted.Members {
+		if persisted.Members[i].MemberID == "anchor" {
+			anchor = &persisted.Members[i]
+		}
+	}
+	if anchor == nil {
+		t.Fatalf("persisted members missing anchor: %+v", persisted.Members)
+	}
+	if anchor.Status != MemberDone || anchor.Phase != "done" {
+		t.Fatalf("persisted anchor = (status=%q phase=%q), want (%q, %q)", anchor.Status, anchor.Phase, MemberDone, "done")
+	}
+	if h.engine.ActiveRunCount() != 0 {
+		t.Fatalf("ActiveRunCount = %d, want 0", h.engine.ActiveRunCount())
+	}
+}
+
+func TestSwarmSoftDeadlineWrapUpSteerAndCancellation(t *testing.T) {
+	t.Run("fires_once_at_wrap_up_window", func(t *testing.T) {
+		ctx := context.Background()
+		turnStarted := make(chan *fakeSwarmDriver, 1)
+		releaseTurn := make(chan struct{})
+
+		h := newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			select {
+			case turnStarted <- call.Driver:
+			default:
+			}
+			select {
+			case <-releaseTurn:
+				return acp.SessionPromptResult{
+					StopReason: "end_turn",
+					Text:       "wrapped up cleanly",
+					ToolCalls:  1,
+					Usage:      &acp.SessionPromptUsage{InputTokens: 1000, CachedReadTokens: 800, OutputTokens: 100},
+				}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		}, singleExploreWorkerOpts(0.30, 0.006, 1.20))
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "explore",
+			Goal:         "Verify soft-deadline wrap-up steer",
+			WorktreePath: h.repoDir,
+			TimeoutSec:   120,
+			Wait:         false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+
+		var drv *fakeSwarmDriver
+		select {
+		case drv = <-turnStarted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for Turn 1 to start")
+		}
+
+		if drv.cfg.WrapUpMargin != 30*time.Second {
+			t.Fatalf("SessionConfig.WrapUpMargin = %v, want %v", drv.cfg.WrapUpMargin, 30*time.Second)
+		}
+
+		// Member timeout is 120s with 30s wrap-up margin; advancing 90s opens the wrap-up window.
+		h.clock.Advance(90 * time.Second)
+
+		waitForSwarmCond(t, "soft-deadline wrap-up steer", func() bool {
+			return len(drv.Steers()) >= 1
+		})
+
+		steers := drv.Steers()
+		if len(steers) != 1 {
+			t.Fatalf("steer count = %d, want 1 (%v)", len(steers), steers)
+		}
+		if !strings.Contains(steers[0], "Time budget wrap-up") {
+			t.Fatalf("steer text = %q, want substring %q", steers[0], "Time budget wrap-up")
+		}
+
+		close(releaseTurn)
+
+		var persisted mcp.SwarmRunInfo
+		waitForSwarmCond(t, "run terminal state", func() bool {
+			got, gerr := h.engine.GetRun(ctx, info.ID, true, 0, 50)
+			if gerr != nil {
+				return false
+			}
+			persisted = got
+			return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		if persisted.Status != StatusDone {
+			t.Fatalf("persisted run status = %q, want %q (err=%q)", persisted.Status, StatusDone, persisted.ErrorSummary)
+		}
+		if len(persisted.Members) != 1 || persisted.Members[0].Status != MemberDone {
+			t.Fatalf("persisted members = %+v, want 1 %q member", persisted.Members, MemberDone)
+		}
+		if gotSteers := drv.Steers(); len(gotSteers) != 1 {
+			t.Fatalf("final steer count = %d, want 1 (%v)", len(gotSteers), gotSteers)
+		}
+	})
+
+	t.Run("cancels_cleanly_when_turn_finishes_early", func(t *testing.T) {
+		ctx := context.Background()
+		var (
+			drvMu sync.Mutex
+			drv   *fakeSwarmDriver
+		)
+
+		h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			drvMu.Lock()
+			drv = call.Driver
+			drvMu.Unlock()
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "completed early",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 500, CachedReadTokens: 400, OutputTokens: 50},
+			}, nil
+		}, singleExploreWorkerOpts(0.30, 0.006, 1.20))
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "explore",
+			Goal:         "Verify wrap-up steer timer cancellation",
+			WorktreePath: h.repoDir,
+			TimeoutSec:   120,
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if info.Status != StatusDone {
+			t.Fatalf("run status = %q, want %q (err=%q)", info.Status, StatusDone, info.ErrorSummary)
+		}
+
+		drvMu.Lock()
+		gotDrv := drv
+		drvMu.Unlock()
+		if gotDrv == nil {
+			t.Fatal("expected member driver to be recorded")
+		}
+		if gotDrv.cfg.WrapUpMargin != 30*time.Second {
+			t.Fatalf("SessionConfig.WrapUpMargin = %v, want %v", gotDrv.cfg.WrapUpMargin, 30*time.Second)
+		}
+
+		// Advance fake clock past the 90s wrap-up threshold after Turn 1 already finished;
+		// the stopped goroutine must not fire any steer.
+		h.clock.Advance(100 * time.Second)
+
+		if gotSteers := gotDrv.Steers(); len(gotSteers) != 0 {
+			t.Fatalf("steer count after early turn completion = %d, want 0 (%v)", len(gotSteers), gotSteers)
+		}
+		if h.engine.ActiveRunCount() != 0 {
+			t.Fatalf("ActiveRunCount = %d, want 0", h.engine.ActiveRunCount())
+		}
+	})
+}
+
+func TestSwarmTimedOutMemberPersistsPartialUsageAndCost(t *testing.T) {
+	ctx := context.Background()
+	const (
+		inPerM     = 0.30
+		cachedPerM = 0.006
+		outPerM    = 1.20
+	)
+
+	h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		return acp.SessionPromptResult{
+			ToolCalls: 7,
+			Usage: &acp.SessionPromptUsage{
+				InputTokens:      100000,
+				CachedReadTokens: 80000,
+				OutputTokens:     2000,
+			},
+		}, context.DeadlineExceeded
+	}, singleExploreWorkerOpts(inPerM, cachedPerM, outPerM))
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:       "explore",
+		Goal:         "Verify timed-out member persists partial usage and cost",
+		WorktreePath: h.repoDir,
+		Wait:         true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	persisted, gerr := h.engine.GetRun(ctx, info.ID, true, 0, 50)
+	if gerr != nil {
+		t.Fatalf("GetRun: %v", gerr)
+	}
+	if len(persisted.Members) != 1 {
+		t.Fatalf("persisted members len = %d, want 1: %+v", len(persisted.Members), persisted.Members)
+	}
+	m := persisted.Members[0]
+	if m.Status != MemberTimedOut {
+		t.Fatalf("member status = %q, want %q", m.Status, MemberTimedOut)
+	}
+	if m.ToolCalls != 7 {
+		t.Fatalf("member ToolCalls = %d, want 7", m.ToolCalls)
+	}
+	if m.InputTokens != 100000 || m.CachedInputTokens != 80000 || m.OutputTokens != 2000 {
+		t.Fatalf("member tokens = (in=%d cached=%d out=%d), want (100000, 80000, 2000)",
+			m.InputTokens, m.CachedInputTokens, m.OutputTokens)
+	}
+	_, wantCost := quota.EstimateCostUSD(100000, 80000, 2000, 0, inPerM, cachedPerM, outPerM)
+	if wantCost <= 0 {
+		t.Fatalf("wantCost = %.12f, want > 0", wantCost)
+	}
+	if math.Abs(m.EstCostUSD-wantCost) > 1e-9 {
+		t.Fatalf("member EstCostUSD = %.12f, want %.12f (diff=%.12f)", m.EstCostUSD, wantCost, math.Abs(m.EstCostUSD-wantCost))
+	}
+	if h.engine.ActiveRunCount() != 0 {
+		t.Fatalf("ActiveRunCount = %d, want 0", h.engine.ActiveRunCount())
+	}
+}
+
+func TestSwarmStreamingDetailedUsagePricingAndNoDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	const (
+		inPerM     = 0.30
+		cachedPerM = 0.006
+		outPerM    = 1.20
+	)
+
+	h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		if call.Callbacks.OnUpdate != nil {
+			call.Callbacks.OnUpdate(acp.UpdateEvent{
+				SessionID: call.ProviderSID,
+				Kind:      "usage_update",
+				UsageUsed: 100000,
+				Usage: &acp.SessionPromptUsage{
+					InputTokens:      100000,
+					CachedReadTokens: 90000,
+					OutputTokens:     1000,
+				},
+			})
+		}
+		return acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       "detailed streaming usage complete",
+			ToolCalls:  2,
+			Usage: &acp.SessionPromptUsage{
+				InputTokens:      150000,
+				CachedReadTokens: 130000,
+				OutputTokens:     2500,
+				TotalTokens:      152500,
+			},
+		}, nil
+	}, singleExploreWorkerOpts(inPerM, cachedPerM, outPerM))
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:       "explore",
+		Goal:         "Verify streaming detailed usage pricing without double-counting",
+		WorktreePath: h.repoDir,
+		Wait:         true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	persisted, gerr := h.engine.GetRun(ctx, info.ID, true, 0, 50)
+	if gerr != nil {
+		t.Fatalf("GetRun: %v", gerr)
+	}
+	if persisted.Status != StatusDone {
+		t.Fatalf("persisted run status = %q, want %q (err=%q)", persisted.Status, StatusDone, persisted.ErrorSummary)
+	}
+	if len(persisted.Members) != 1 {
+		t.Fatalf("persisted members len = %d, want 1: %+v", len(persisted.Members), persisted.Members)
+	}
+	m := persisted.Members[0]
+	if m.InputTokens != 150000 || m.CachedInputTokens != 130000 || m.OutputTokens != 2500 {
+		t.Fatalf("member tokens = (in=%d cached=%d out=%d), want (150000, 130000, 2500)",
+			m.InputTokens, m.CachedInputTokens, m.OutputTokens)
+	}
+	_, wantCost := quota.EstimateCostUSD(150000, 130000, 2500, 152500, inPerM, cachedPerM, outPerM)
+	if wantCost <= 0 {
+		t.Fatalf("wantCost = %.12f, want > 0", wantCost)
+	}
+	if math.Abs(m.EstCostUSD-wantCost) > 1e-9 {
+		t.Fatalf("member EstCostUSD = %.12f, want %.12f (diff=%.12f)", m.EstCostUSD, wantCost, math.Abs(m.EstCostUSD-wantCost))
+	}
+	if h.engine.ActiveRunCount() != 0 {
+		t.Fatalf("ActiveRunCount = %d, want 0", h.engine.ActiveRunCount())
+	}
+}
+
+// TestSwarmPhase1MCPSoftDeadlineActiveAfterAdvanceTurn pins the P1 regression where the
+// Phase 1 soft-deadline fields installed on the MCP SessionState were wiped immediately by
+// AdvanceTurn(memberSID, 1), leaving the MCP time budget inactive for the entire first turn.
+// With TimeoutSec=120 the margins are warnMargin=50s / wrapUpMargin=30s, so T+80s (40s left)
+// must warn while T+95s (25s left) must fail closed for ace_read but stay open for the
+// exempt ace_swarm_post. Deterministic: FakeClock only, zero time.Sleep.
+func TestSwarmPhase1MCPSoftDeadlineActiveAfterAdvanceTurn(t *testing.T) {
+	ctx := context.Background()
+	const (
+		readArgs = `{"path":"pkg/auth.go"}`
+		postArgs = `{"entry_kind":"note","title":"phase1 soft-deadline wrap-up post"}`
+	)
+	var (
+		mu        sync.Mutex
+		warnIsErr bool
+		warnText  string
+		denyIsErr bool
+		denyText  string
+		postIsErr bool
+		postText  string
+		probed    bool
+	)
+	var h *testSwarmHarness
+	handler := func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		cfg := call.Driver.cfg
+		// (a) T+80s: 40s remaining -> inside warnMargin (50s) but above wrapUpMargin (30s).
+		h.clock.Advance(80 * time.Second)
+		warnRes, cerr := h.mcpSrv.CallToolInProcess(pctx, cfg.SessionID, cfg.IPCToken, "ace_read", json.RawMessage(readArgs))
+		if cerr != nil {
+			return acp.SessionPromptResult{}, cerr
+		}
+		// (b) T+95s: 25s remaining -> inside wrapUpMargin (30s), ace_read must fail closed.
+		h.clock.Advance(15 * time.Second)
+		denyRes, cerr := h.mcpSrv.CallToolInProcess(pctx, cfg.SessionID, cfg.IPCToken, "ace_read", json.RawMessage(readArgs))
+		if cerr != nil {
+			return acp.SessionPromptResult{}, cerr
+		}
+		// (c) Still at T+95s: ace_swarm_post is exempt from the wrap-up denial.
+		postRes, cerr := h.mcpSrv.CallToolInProcess(pctx, cfg.SessionID, cfg.IPCToken, "ace_swarm_post", json.RawMessage(postArgs))
+		if cerr != nil {
+			return acp.SessionPromptResult{}, cerr
+		}
+
+		text := func(r mcp.CallToolResult) string {
+			if len(r.Content) == 0 {
+				return ""
+			}
+			return r.Content[0].Text
+		}
+		mu.Lock()
+		warnIsErr, warnText = warnRes.IsError, text(warnRes)
+		denyIsErr, denyText = denyRes.IsError, text(denyRes)
+		postIsErr, postText = postRes.IsError, text(postRes)
+		probed = true
+		mu.Unlock()
+
+		return acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       "phase1 wrap-up probes done",
+			ToolCalls:  3,
+			Usage:      &acp.SessionPromptUsage{InputTokens: 1000, CachedReadTokens: 800, OutputTokens: 100},
+		}, nil
+	}
+
+	h = newTestSwarmHarness(t, handler, singleExploreWorkerOpts(0.30, 0.006, 1.20))
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:       "explore",
+		Goal:         "Verify Phase 1 MCP soft deadline stays active after AdvanceTurn",
+		WorktreePath: h.repoDir,
+		TimeoutSec:   120,
+		Wait:         true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	mu.Lock()
+	gotProbed := probed
+	gotWarnIsErr, gotWarnText := warnIsErr, warnText
+	gotDenyIsErr, gotDenyText := denyIsErr, denyText
+	gotPostIsErr, gotPostText := postIsErr, postText
+	mu.Unlock()
+	if !gotProbed {
+		t.Fatal("Turn 1 handler never ran")
+	}
+
+	// S1/S2: T+80s (40s remaining) succeeds and carries the soft-deadline warning.
+	if gotWarnIsErr {
+		t.Fatalf("S1 ace_read at T+80s: IsError=true text=%q, want success with time-budget warning", gotWarnText)
+	}
+	if !strings.Contains(gotWarnText, "[time budget:") {
+		t.Fatalf("S1 ace_read at T+80s: text=%q, want substring %q (Phase 1 soft deadline inactive?)", gotWarnText, "[time budget:")
+	}
+	if !strings.Contains(gotWarnText, "40s remaining before deadline") {
+		t.Fatalf("S1 ace_read at T+80s: text=%q, want substring %q", gotWarnText, "40s remaining before deadline")
+	}
+
+	// S3/S4: T+95s (25s remaining) fails closed inside the wrap-up margin.
+	if !gotDenyIsErr {
+		t.Fatalf("S3 ace_read at T+95s: IsError=false text=%q, want fail-closed wrap-up denial", gotDenyText)
+	}
+	if !strings.Contains(gotDenyText, "time budget wrap-up") {
+		t.Fatalf("S3 ace_read at T+95s: text=%q, want substring %q", gotDenyText, "time budget wrap-up")
+	}
+
+	// S5/S6: ace_swarm_post stays exempt during the wrap-up window.
+	if gotPostIsErr {
+		t.Fatalf("S5 ace_swarm_post at T+95s: IsError=true text=%q, want exempt success", gotPostText)
+	}
+
+	// S7-S9: the run still finishes cleanly after the probes.
+	if info.Status != StatusDone {
+		t.Fatalf("run status = %q, want %q (err=%q)", info.Status, StatusDone, info.ErrorSummary)
+	}
+	persisted, gerr := h.engine.GetRun(ctx, info.ID, true, 0, 50)
+	if gerr != nil {
+		t.Fatalf("GetRun: %v", gerr)
+	}
+	if persisted.Status != StatusDone {
+		t.Fatalf("persisted run status = %q, want %q (err=%q)", persisted.Status, StatusDone, persisted.ErrorSummary)
+	}
+	if len(persisted.Members) != 1 || persisted.Members[0].Status != MemberDone {
+		t.Fatalf("persisted members = %+v, want 1 %q member", persisted.Members, MemberDone)
+	}
+	if h.engine.ActiveRunCount() != 0 {
+		t.Fatalf("ActiveRunCount = %d, want 0", h.engine.ActiveRunCount())
+	}
+}
+
+func TestSwarmPhase1LateWrapUpSteerNeverLeaksToPhase2Anchor(t *testing.T) {
+	ctx := context.Background()
+	releaseLensB := make(chan struct{})
+
+	var (
+		mu                  sync.Mutex
+		anchorSID           string
+		anchorP1Drv         *fakeSwarmDriver
+		anchorP2Drv         *fakeSwarmDriver
+		anchorP1ProviderSID string
+		anchorP2ProviderSID string
+		anchorP2Prompt      string
+		findingSeq          int64
+		p2StaleDelivered    bool
+		p2StaleErr          error
+		p2Ran               bool
+	)
+
+	var h *testSwarmHarness
+	h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		switch {
+		case strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 1:
+			mu.Lock()
+			anchorSID = call.SessionID
+			anchorP1Drv = call.Driver
+			anchorP1ProviderSID = call.ProviderSID
+			mu.Unlock()
+
+			// Cross Phase 1's soft-deadline wrap-up threshold (120s - 30s = 90s) right before
+			// Phase 1 returns so any racing wrap-up steer must never fall back to queueing into Phase 2.
+			h.clock.Advance(90 * time.Second)
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "anchor phase 1 complete",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 1000, CachedReadTokens: 800, OutputTokens: 100},
+			}, nil
+
+		case strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2:
+			staleDelivered, staleErr := h.acpMgr.SteerActiveTurn(pctx, call.SessionID, 1, "stale phase1 wrapup")
+			mu.Lock()
+			anchorP2Drv = call.Driver
+			anchorP2ProviderSID = call.ProviderSID
+			anchorP2Prompt = call.PromptText
+			p2StaleDelivered = staleDelivered
+			p2StaleErr = staleErr
+			p2Ran = true
+			seq := findingSeq
+			mu.Unlock()
+
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryAdjudication,
+				Title:     fmt.Sprintf("Confirmed seq:%d", seq),
+				Detail:    "Verified plaintext secret comparison in ValidateToken.",
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "anchor phase 2 adjudication complete",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 400, CachedReadTokens: 300, OutputTokens: 80},
+			}, nil
+
+		case strings.HasSuffix(call.SessionID, "-lens-a"):
+			posted, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind:       EntryFinding,
+				Severity:        "P1",
+				Category:        "security",
+				FilePath:        "pkg/auth.go",
+				LineStart:       9,
+				LineEnd:         9,
+				Title:           "Non-constant-time token comparison",
+				Detail:          "ValidateToken uses == directly on secret token.",
+				EvidenceSnippet: `return tok == "secret"`,
+				Confidence:      "high",
+			})
+			if perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			mu.Lock()
+			findingSeq = posted.Seq
+			mu.Unlock()
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "lens-a done",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 800, CachedReadTokens: 600, OutputTokens: 80},
+			}, nil
+
+		default:
+			select {
+			case <-releaseLensB:
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "lens-b done",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 600, CachedReadTokens: 400, OutputTokens: 50},
+			}, nil
+		}
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		opts.SwarmCfg.DefaultTimeoutS = 120
+		opts.SwarmCfg.AnchorTimeoutS = 120
+		opts.SwarmCfg.Phase2TimeoutSec = 120
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:       "review",
+		Goal:         "Verify late Phase 1 wrap-up steer never leaks to Phase 2 warm Anchor",
+		WorktreePath: h.repoDir,
+		TimeoutSec:   120,
+		Wait:         false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	// Wait until Anchor Phase 1 has completed and pinned its warm session while lens-b
+	// holds Phase 1 open so Anchor is inactive between Turn 1 and Turn 2.
+	waitForSwarmCond(t, "anchor phase1_done", func() bool {
+		got, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		if gerr != nil {
+			return false
+		}
+		for _, m := range got.Members {
+			if m.MemberID == "anchor" && m.Phase == "phase1_done" {
+				return true
+			}
+		}
+		return false
+	})
+
+	mu.Lock()
+	gotAnchorSID := anchorSID
+	mu.Unlock()
+	if gotAnchorSID == "" {
+		t.Fatal("expected anchor session ID to be recorded after Phase 1")
+	}
+
+	// (a) Calling SteerActiveTurn while the warm session is inactive must return (false, nil)
+	// without enqueuing into ephemeralSteerQueue.
+	inactiveDelivered, inactiveErr := h.acpMgr.SteerActiveTurn(ctx, gotAnchorSID, 1, "stale phase1 wrapup")
+	if inactiveErr != nil {
+		t.Fatalf("SteerActiveTurn(inactive): err = %v, want nil", inactiveErr)
+	}
+	if inactiveDelivered {
+		t.Fatal("SteerActiveTurn(inactive): delivered = true, want false")
+	}
+
+	// (c) Calling Steer with a canceled context must return context.Canceled without queuing.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, serr := h.acpMgr.Steer(canceledCtx, gotAnchorSID, "canceled steer"); !errors.Is(serr, context.Canceled) {
+		t.Fatalf("Steer(canceledCtx): err = %v, want context.Canceled", serr)
+	}
+
+	// Release lens-b so Phase 1 completes and Phase 2 adjudication runs on the warm Anchor.
+	close(releaseLensB)
+
+	var persisted mcp.SwarmRunInfo
+	waitForSwarmCond(t, "run terminal state", func() bool {
+		got, gerr := h.engine.GetRun(ctx, info.ID, true, 0, 50)
+		if gerr != nil {
+			return false
+		}
+		persisted = got
+		return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+
+	if persisted.Status != StatusDone {
+		t.Fatalf("persisted run status = %q, want %q (err=%q)", persisted.Status, StatusDone, persisted.ErrorSummary)
+	}
+	if !persisted.AnchorAdjudicated {
+		t.Fatal("expected AnchorAdjudicated == true")
+	}
+	if h.engine.ActiveRunCount() != 0 {
+		t.Fatalf("ActiveRunCount = %d, want 0", h.engine.ActiveRunCount())
+	}
+
+	mu.Lock()
+	gotP2Ran := p2Ran
+	gotP1Drv, gotP2Drv := anchorP1Drv, anchorP2Drv
+	gotP1PID, gotP2PID := anchorP1ProviderSID, anchorP2ProviderSID
+	gotP2Prompt := anchorP2Prompt
+	gotP2StaleDelivered, gotP2StaleErr := p2StaleDelivered, p2StaleErr
+	mu.Unlock()
+
+	if !gotP2Ran {
+		t.Fatal("expected Anchor Phase 2 (Turn 2) to run")
+	}
+	if gotP1Drv == nil || gotP2Drv != gotP1Drv || gotP1PID == "" || gotP1PID != gotP2PID {
+		t.Fatalf("expected warm Anchor reuse: drv=(%p,%p) providerSID=(%q,%q)", gotP1Drv, gotP2Drv, gotP1PID, gotP2PID)
+	}
+	if gotP2StaleErr != nil {
+		t.Fatalf("SteerActiveTurn(turn2, expectedTurnSeq=1): err = %v, want nil", gotP2StaleErr)
+	}
+	if gotP2StaleDelivered {
+		t.Fatal("SteerActiveTurn(turn2, expectedTurnSeq=1): delivered = true, want false")
+	}
+	if !strings.Contains(gotP2Prompt, "<candidate-findings>") {
+		t.Fatalf("Phase 2 prompt missing <candidate-findings>: %q", gotP2Prompt)
+	}
+	for _, forbidden := range []string{"Time budget wrap-up", "[User mid-turn steer]", "stale phase1 wrapup", "canceled steer"} {
+		if strings.Contains(gotP2Prompt, forbidden) {
+			t.Fatalf("Phase 2 prompt leaked %q: %q", forbidden, gotP2Prompt)
+		}
 	}
 }

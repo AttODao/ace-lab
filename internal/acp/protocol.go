@@ -477,7 +477,9 @@ type UpdateEvent struct {
 	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 	UsageUsed     int64                 `json:"used,omitempty"`
 	UsageSize     int64                 `json:"size,omitempty"`
-	Raw           json.RawMessage       `json:"-"`
+	// Usage carries structured token usage streamed live by session/update usage_update frames.
+	Usage *SessionPromptUsage `json:"usage,omitempty"`
+	Raw   json.RawMessage     `json:"-"`
 }
 
 type updateContentWire struct {

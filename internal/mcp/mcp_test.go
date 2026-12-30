@@ -3900,3 +3900,202 @@ func TestMCPEditActionCreateAndDelete(t *testing.T) {
 		t.Fatalf("create after RecordPlan failed: %s", r.Content[0].Text)
 	}
 }
+
+// TestMCPTurnSoftDeadlineWrapUpAndWarning verifies per-turn soft deadline wrap-up and
+// warnings on the MCP tool step budget path with a deterministic fake clock (no sleeps).
+func TestMCPTurnSoftDeadlineWrapUpAndWarning(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	clk := config.NewFakeClock(time.Unix(1700050000, 0).UTC())
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc), mcp.WithClock(clk))
+
+	prof := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeReadOnly},
+	}
+	wt := t.TempDir()
+	const noteBody = "deadline note\n"
+	if err := os.WriteFile(filepath.Join(wt, "note.txt"), []byte(noteBody), 0o600); err != nil {
+		t.Fatalf("write note.txt: %v", err)
+	}
+	proj := "turn-deadline-proj"
+	const sid = "td-main"
+	st := &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:              sid,
+			PrimaryProjectID:       &proj,
+			WorktreePath:           wt,
+			Mode:                   "act",
+			EditStrategyMode:       edit.ModeReadOnly,
+			BlockShellFileMutation: true,
+		},
+		Profile:             prof,
+		TurnSeq:             1,
+		IsSwarmWorker:       true,
+		SwarmIsolationMode:  "shared_board",
+		EnforceMaxToolSteps: true,
+		MaxToolSteps:        5,
+	}
+	if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+
+	readArgs := map[string]any{"path": "note.txt"}
+	postArgs := map[string]any{"entry_kind": "note", "title": "progress"}
+	const warnPrefix = "[time budget: "
+	const warnSuffix = " remaining before deadline; finish reads soon and post verified findings via ace_swarm_post]"
+
+	// S1. SetSessionTurnDeadline rejects unknown sessions and accepts registered ones.
+	if srv.SetSessionTurnDeadline("td-unknown", clk.Now().Add(time.Minute), time.Second, time.Second) {
+		t.Fatal("SetSessionTurnDeadline(td-unknown) = true, want false for unknown session")
+	}
+	t0 := clk.Now()
+	if !srv.SetSessionTurnDeadline(sid, t0.Add(10*time.Minute), 2*time.Minute, 30*time.Second) {
+		t.Fatal("SetSessionTurnDeadline(td-main) = false, want true for registered session")
+	}
+
+	// S2. Before warnMargin: ace_read succeeds with no time budget warning and counts a step.
+	s2 := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	if s2.IsError || s2.Content[0].Text != noteBody {
+		t.Fatalf("S2 ace_read: isErr=%v text=%q, want clean %q", s2.IsError, s2.Content[0].Text, noteBody)
+	}
+	if strings.Contains(s2.Content[0].Text, warnPrefix) {
+		t.Fatalf("S2 ace_read: unexpected time budget warning in %q", s2.Content[0].Text)
+	}
+	if st.ToolStepsUsed != 1 {
+		t.Fatalf("S2 ToolStepsUsed=%d, want 1", st.ToolStepsUsed)
+	}
+
+	// S3. Within warnMargin (rem=120s > wrapUpMargin=30s): succeeds and carries the warning.
+	clk.Advance(8 * time.Minute)
+	s3 := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	wantWarn120 := warnPrefix + "120s" + warnSuffix
+	if s3.IsError || s3.Content[0].Text != noteBody+"\n"+wantWarn120 {
+		t.Fatalf("S3 ace_read: isErr=%v text=%q, want %q", s3.IsError, s3.Content[0].Text, noteBody+"\n"+wantWarn120)
+	}
+	if st.ToolStepsUsed != 2 {
+		t.Fatalf("S3 ToolStepsUsed=%d, want 2", st.ToolStepsUsed)
+	}
+
+	// S4. Fractional remaining time is rounded up: rem=30.5s -> 31s warning, still > wrapUpMargin.
+	clk.Advance(89*time.Second + 500*time.Millisecond)
+	s4 := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	wantWarn31 := warnPrefix + "31s" + warnSuffix
+	if s4.IsError || s4.Content[0].Text != noteBody+"\n"+wantWarn31 {
+		t.Fatalf("S4 ace_read: isErr=%v text=%q, want %q", s4.IsError, s4.Content[0].Text, noteBody+"\n"+wantWarn31)
+	}
+	if st.ToolStepsUsed != 3 {
+		t.Fatalf("S4 ToolStepsUsed=%d, want 3", st.ToolStepsUsed)
+	}
+
+	// S5. At wrapUpMargin (rem=30s == wrapUpMargin): ace_read is denied without consuming a step.
+	clk.Advance(500 * time.Millisecond)
+	s5 := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	wantDeny30 := "time budget wrap-up (30s remaining before deadline): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately"
+	if !s5.IsError || s5.Content[0].Text != wantDeny30 {
+		t.Fatalf("S5 ace_read: isErr=%v text=%q, want %q", s5.IsError, s5.Content[0].Text, wantDeny30)
+	}
+	if st.ToolStepsUsed != 3 {
+		t.Fatalf("S5 denied call changed ToolStepsUsed=%d, want 3", st.ToolStepsUsed)
+	}
+
+	// S6. ace_swarm_post and ace_swarm_board stay exempt during wrap-up; the post cap still applies.
+	if res := callMCPTool(t, srv, sid, "ace_swarm_board", map[string]any{}); res.IsError {
+		t.Fatalf("S6 ace_swarm_board during wrap-up failed: %+v", res)
+	}
+	for i := 1; i <= 32; i++ {
+		if res := callMCPTool(t, srv, sid, "ace_swarm_post", postArgs); res.IsError {
+			t.Fatalf("S6 post %d ace_swarm_post during wrap-up failed: %+v", i, res)
+		}
+	}
+	if st.ToolStepsUsed != 3 || st.SwarmPostCount != 32 {
+		t.Fatalf("S6 counters: ToolStepsUsed=%d SwarmPostCount=%d, want 3/32", st.ToolStepsUsed, st.SwarmPostCount)
+	}
+	s6post33 := callMCPTool(t, srv, sid, "ace_swarm_post", postArgs)
+	if !s6post33.IsError || !strings.Contains(s6post33.Content[0].Text, "runaway post cap reached (32 posts this turn)") {
+		t.Fatalf("S6 33rd ace_swarm_post: isErr=%v text=%q, want runaway post cap denial", s6post33.IsError, s6post33.Content[0].Text)
+	}
+
+	// S7. Past the deadline the remaining seconds clamp to 0 and reads stay denied.
+	clk.Advance(10 * time.Minute)
+	s7 := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	wantDeny0 := "time budget wrap-up (0s remaining before deadline): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately"
+	if !s7.IsError || s7.Content[0].Text != wantDeny0 {
+		t.Fatalf("S7 ace_read: isErr=%v text=%q, want %q", s7.IsError, s7.Content[0].Text, wantDeny0)
+	}
+	if st.ToolStepsUsed != 3 {
+		t.Fatalf("S7 denied call changed ToolStepsUsed=%d, want 3", st.ToolStepsUsed)
+	}
+
+	// S8. Time-budget wrap-up applies even when MaxToolSteps <= 0, while step counting stays off.
+	if !srv.SetSessionToolStepLimit(sid, 0) {
+		t.Fatal("SetSessionToolStepLimit(td-main, 0) = false, want true")
+	}
+	if !srv.SetSessionTurnDeadline(sid, clk.Now().Add(10*time.Minute), 2*time.Minute, 30*time.Second) {
+		t.Fatal("SetSessionTurnDeadline(td-main, far) = false, want true")
+	}
+	s8ok := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	if s8ok.IsError || s8ok.Content[0].Text != noteBody {
+		t.Fatalf("S8 far-deadline ace_read: isErr=%v text=%q, want clean %q", s8ok.IsError, s8ok.Content[0].Text, noteBody)
+	}
+	if st.ToolStepsUsed != 3 {
+		t.Fatalf("S8 uncapped session counted a step: ToolStepsUsed=%d, want 3", st.ToolStepsUsed)
+	}
+	if !srv.SetSessionTurnDeadline(sid, clk.Now().Add(10*time.Second), 2*time.Minute, 30*time.Second) {
+		t.Fatal("SetSessionTurnDeadline(td-main, near) = false, want true")
+	}
+	s8deny := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	wantDeny10 := "time budget wrap-up (10s remaining before deadline): stop reading files now, post any remaining findings via ace_swarm_post, and output your concise final summary immediately"
+	if !s8deny.IsError || s8deny.Content[0].Text != wantDeny10 {
+		t.Fatalf("S8 near-deadline ace_read: isErr=%v text=%q, want %q", s8deny.IsError, s8deny.Content[0].Text, wantDeny10)
+	}
+	if st.ToolStepsUsed != 3 {
+		t.Fatalf("S8 denied uncapped call changed ToolStepsUsed=%d, want 3", st.ToolStepsUsed)
+	}
+
+	// S9. AdvanceTurn clears the deadline and margins so the next turn is unrestricted again.
+	if !srv.AdvanceTurn(sid, 2) {
+		t.Fatal("AdvanceTurn(td-main, 2) = false, want true")
+	}
+	if !st.TurnDeadline.IsZero() || st.TurnWarnMargin != 0 || st.TurnWrapUpMargin != 0 {
+		t.Fatalf("AdvanceTurn left deadline state: deadline=%v warn=%v wrapUp=%v, want zero/0/0",
+			st.TurnDeadline, st.TurnWarnMargin, st.TurnWrapUpMargin)
+	}
+	if !srv.SetSessionToolStepLimit(sid, 5) {
+		t.Fatal("SetSessionToolStepLimit(td-main, 5) = false, want true")
+	}
+	s9 := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	if s9.IsError || s9.Content[0].Text != noteBody {
+		t.Fatalf("S9 turn-2 ace_read: isErr=%v text=%q, want clean %q", s9.IsError, s9.Content[0].Text, noteBody)
+	}
+	if st.ToolStepsUsed != 1 {
+		t.Fatalf("S9 ToolStepsUsed=%d, want 1", st.ToolStepsUsed)
+	}
+
+	// S9 (cont.). Step-budget and time-budget warnings coexist cleanly on the same call.
+	if !srv.AdvanceTurn(sid, 3) {
+		t.Fatal("AdvanceTurn(td-main, 3) = false, want true")
+	}
+	if !srv.SetSessionTurnDeadline(sid, clk.Now().Add(90*time.Second), 2*time.Minute, 30*time.Second) {
+		t.Fatal("SetSessionTurnDeadline(td-main, 90s) = false, want true")
+	}
+	for i := 1; i <= 3; i++ {
+		res := callMCPTool(t, srv, sid, "ace_read", readArgs)
+		if res.IsError || !strings.Contains(res.Content[0].Text, warnPrefix+"90s"+warnSuffix) {
+			t.Fatalf("S9 step %d ace_read: isErr=%v text=%q, want time warning", i, res.IsError, res.Content[0].Text)
+		}
+		if strings.Contains(res.Content[0].Text, "[tool-step budget:") {
+			t.Fatalf("S9 step %d ace_read: unexpected step warning in %q", i, res.Content[0].Text)
+		}
+	}
+	s9both := callMCPTool(t, srv, sid, "ace_read", readArgs)
+	wantStepWarn := "[tool-step budget: 4/5 used; 1 read step remaining before wrap-up]"
+	wantTimeWarn := warnPrefix + "90s" + warnSuffix
+	wantBoth := noteBody + "\n" + wantStepWarn + "\n" + wantTimeWarn
+	if s9both.IsError || s9both.Content[0].Text != wantBoth {
+		t.Fatalf("S9 combined-warning ace_read: isErr=%v text=%q, want %q", s9both.IsError, s9both.Content[0].Text, wantBoth)
+	}
+	if st.ToolStepsUsed != 4 {
+		t.Fatalf("S9 combined-warning ToolStepsUsed=%d, want 4", st.ToolStepsUsed)
+	}
+}

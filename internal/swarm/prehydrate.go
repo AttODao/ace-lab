@@ -261,7 +261,15 @@ func BuildSharedStaticPrefix(baseStaticPrefix, goal string, sctx SharedContext) 
 
 // BuildMemberAssignmentPrompt renders the member-specific tail prompt placed strictly
 // after the shared static prefix so KV cache prefix sharing is preserved across members.
+// It delegates with timeout = 0, which omits the time budget from the prompt.
 func BuildMemberAssignmentPrompt(member mcp.SwarmLensSpec, roleKind, isolationMode string, maxToolSteps int) string {
+	return BuildMemberAssignmentPromptWithTimeout(member, roleKind, isolationMode, maxToolSteps, 0)
+}
+
+// BuildMemberAssignmentPromptWithTimeout renders the member-specific tail prompt and, when
+// timeout > 0, advertises the member's wall-clock budget so the worker can pace itself and
+// post findings before the soft deadline fires.
+func BuildMemberAssignmentPromptWithTimeout(member mcp.SwarmLensSpec, roleKind, isolationMode string, maxToolSteps int, timeout time.Duration) string {
 	role := strings.TrimSpace(roleKind)
 	if role == "" {
 		role = RoleLens
@@ -284,6 +292,9 @@ func BuildMemberAssignmentPrompt(member mcp.SwarmLensSpec, roleKind, isolationMo
 	if maxToolSteps > 0 {
 		fmt.Fprintf(&b, "max_tool_steps: %d\n", maxToolSteps)
 	}
+	if timeout > 0 {
+		fmt.Fprintf(&b, "timeout_sec: %d\n", int(timeout.Seconds()))
+	}
 	if focus := strings.TrimSpace(member.PromptFocus); focus != "" {
 		b.WriteString("lens_focus:\n")
 		b.WriteString(neutralizeClosingTag(focus, "</member-assignment>"))
@@ -299,7 +310,12 @@ func BuildMemberAssignmentPrompt(member mcp.SwarmLensSpec, roleKind, isolationMo
 	}
 	if role == RoleAnchor {
 		b.WriteString("- Role is anchor: verify candidate findings against real workspace files, separate confirmed defects from false positives, and post structured adjudications (entry_kind=\"adjudication\") citing exact file/line evidence.\n")
+		if iso == IsolationBlind {
+			b.WriteString("- Isolation mode is blind: Phase 1 is a focused independent audit of the highest-risk changes, so finish with headroom left for the Phase 2 adjudication turn while still posting every confirmed finding with exact file/line evidence.\n")
+		}
 	}
+	b.WriteString("- Batch related reads and commands into fewer, denser tool calls so you stay well within max_tool_steps and timeout_sec instead of burning steps on one-at-a-time inspection.\n")
+	b.WriteString("- Post each verified finding via ace_swarm_post immediately upon confirmation rather than holding all posts until the end; a confirmed finding that is never posted is lost.\n")
 	b.WriteString("- Publish structured findings, notes, questions, answers, claims, or adjudications using ace_swarm_post with fields: entry_kind, severity (P0/P1/P2/info), category, file_path, line_start, line_end, symbol, title, detail, evidence_snippet (verbatim excerpt from the file for mechanical verification), suggested_fix, and confidence (high/medium/low).\n")
 	b.WriteString("- Conclude with a concise summary of your verified conclusions.\n")
 	b.WriteString("</member-assignment>")

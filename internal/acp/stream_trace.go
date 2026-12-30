@@ -819,6 +819,13 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 			}
 			s.usage.CachedReadTokens = cachedRead
 		}
+		if ev.Usage != nil {
+			u := *ev.Usage
+			if u.CachedReadTokens == 0 && s.usage != nil && s.usage.CachedReadTokens > 0 {
+				u.CachedReadTokens = s.usage.CachedReadTokens
+			}
+			s.usage = &u
+		}
 		var cachedReadOut int64
 		if s.usage != nil {
 			cachedReadOut = s.usage.CachedReadTokens
@@ -1094,6 +1101,8 @@ func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, out
 	}
 
 	ms.mu.Lock()
+	onUpdate := ms.cfg.Callbacks.OnUpdate
+	isOpenAI := strings.TrimSpace(ms.cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind
 	st := ms.activeTurn
 	if st == nil {
 		ms.mu.Unlock()
@@ -1131,6 +1140,19 @@ func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, out
 	turnSeq := st.turnSeq
 	m.publishStreamDeltaChecked(sessionID, turnSeq, ms.cfg.Ephemeral, delta)
 	ms.mu.Unlock()
+
+	// openai_http workers do not emit native ACP tool_call frames, so mirror the recorded
+	// built-in MCP invocation into the live UpdateEvent stream (counts only; the canonical
+	// trace entry lives in activeTurn.tools) to keep tool_call counts streaming live.
+	if isOpenAI && onUpdate != nil {
+		onUpdate(UpdateEvent{
+			SessionID:  sessionID,
+			Kind:       "tool_call",
+			ToolCallID: id,
+			ToolName:   toolName,
+			Status:     status,
+		})
+	}
 }
 
 // RecordMidTurnSteer records one or more drained mid-turn steer messages onto the

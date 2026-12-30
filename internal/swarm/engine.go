@@ -35,6 +35,10 @@ const (
 	maxMemberSummaryBytes  = 4096
 	maxMemberErrBytes      = 1024
 	teardownDBTimeout      = 15 * time.Second
+	// anchorPhase2MaxToolSteps is the MCP read/tool budget for the Anchor Phase 2
+	// adjudication turn. Phase 2 must re-read the cited evidence for every candidate
+	// finding, so it needs more headroom than a single Phase 1 glance.
+	anchorPhase2MaxToolSteps = 6
 )
 
 var _ mcp.SwarmController = (*SwarmEngine)(nil)
@@ -144,28 +148,30 @@ type activeMemberRef struct {
 }
 
 type activeMember struct {
-	mu                      sync.Mutex
-	plan                    resolvedMemberPlan
-	sessionID               string
-	cancel                  context.CancelFunc
-	canceled                bool
-	status                  string
-	phase                   string
-	toolCalls               int
-	seenToolIDs             map[string]struct{}
-	textPreview             string
-	reasoningPreview        string
-	inputTokens             int64
-	cachedInputTokens       int64
-	outputTokens            int64
-	estCostUSD              float64
-	turnStreamedInputTokens int64
-	turnStreamedCostUSD     float64
-	summaryText             string
-	errorSummary            string
-	startedAt               *int64
-	finishedAt              *int64
-	lastDeltaSentAt         time.Time
+	mu                       sync.Mutex
+	plan                     resolvedMemberPlan
+	sessionID                string
+	cancel                   context.CancelFunc
+	canceled                 bool
+	status                   string
+	phase                    string
+	toolCalls                int
+	seenToolIDs              map[string]struct{}
+	textPreview              string
+	reasoningPreview         string
+	inputTokens              int64
+	cachedInputTokens        int64
+	outputTokens             int64
+	estCostUSD               float64
+	turnStreamedInputTokens  int64
+	turnStreamedCachedTokens int64
+	turnStreamedOutputTokens int64
+	turnStreamedCostUSD      float64
+	summaryText              string
+	errorSummary             string
+	startedAt                *int64
+	finishedAt               *int64
+	lastDeltaSentAt          time.Time
 }
 
 type activeRun struct {
@@ -1519,23 +1525,26 @@ func (e *SwarmEngine) runCoordinator(ar *activeRun) {
 waitPhase1Done:
 	ar.memberWG.Wait()
 
-	dbCtx, dbCancel := context.WithTimeout(context.Background(), teardownDBTimeout)
-	defer dbCancel()
+	// Stage (a): pre-Phase-2 status update plus Phase 1 entry listing and verification
+	// persistence. Each teardown stage allocates its own fresh context so an already-expired
+	// context from an earlier stage can never fail later persistence.
+	stageCtx, stageCancel := e.newTeardownDBCtx()
 
-	if err := e.store.UpdateRunStatus(dbCtx, ar.id, StatusAdjudicating, "", nil, nil); err != nil {
+	if err := e.store.UpdateRunStatus(stageCtx, ar.id, StatusAdjudicating, "", nil, nil); err != nil {
 		log.Printf("swarm: update run %s to adjudicating: %v", ar.id, err)
 	}
 	e.publishRunUpdated(ar, StatusAdjudicating, false, ar.currentTotalCost())
 
 	allowRead := e.synthesisAllowRead(ar)
 
-	phase1Entries, err := e.listAllEntries(dbCtx, ar.id)
+	phase1Entries, err := e.listAllEntries(stageCtx, ar.id)
 	if err != nil {
 		log.Printf("swarm: list phase1 entries for %s: %v", ar.id, err)
 	}
 	runSnap, memberRows := ar.snapshotRows(StatusAdjudicating, false)
-	_, p1VerMap := SynthesizeDigestWithPolicy(dbCtx, runSnap, memberRows, phase1Entries, ar.preSctx, allowRead)
-	e.persistEntryVerifications(dbCtx, phase1Entries, p1VerMap)
+	_, p1VerMap := SynthesizeDigestWithPolicy(stageCtx, runSnap, memberRows, phase1Entries, ar.preSctx, allowRead)
+	e.persistEntryVerifications(stageCtx, phase1Entries, p1VerMap)
+	stageCancel()
 
 	phase1Findings := make([]mcp.SwarmBoardEntry, 0)
 	for _, entry := range phase1Entries {
@@ -1556,19 +1565,25 @@ waitPhase1Done:
 
 	anchorAdjudicated := false
 	if anchorReady && len(phase1Findings) > 0 && ar.runCtx.Err() == nil && !canceled && !costExceeded {
-		anchorAdjudicated = e.runAnchorAdjudication(dbCtx, ar, phase1Findings)
+		anchorAdjudicated = e.runAnchorAdjudication(ar, phase1Findings)
 	}
 	e.releaseAnchorSession(ar)
 
 	ar.mu.Lock()
 	ar.phase = phaseSynthesizing
 	ar.mu.Unlock()
-	if err := e.store.UpdateRunStatus(dbCtx, ar.id, StatusSynthesizing, "", nil, nil); err != nil {
+
+	// Stage (c): post-Phase-2 synthesizing status update, digest synthesis, entry verification
+	// persistence, and the final run update, each on its own fresh teardown context.
+	finalCtx, finalCancel := e.newTeardownDBCtx()
+	defer finalCancel()
+
+	if err := e.store.UpdateRunStatus(finalCtx, ar.id, StatusSynthesizing, "", nil, nil); err != nil {
 		log.Printf("swarm: update run %s to synthesizing: %v", ar.id, err)
 	}
 	e.publishRunUpdated(ar, StatusSynthesizing, anchorAdjudicated, ar.currentTotalCost())
 
-	allEntries, err := e.listAllEntries(dbCtx, ar.id)
+	allEntries, err := e.listAllEntries(finalCtx, ar.id)
 	if err != nil {
 		log.Printf("swarm: list final entries for %s: %v", ar.id, err)
 	}
@@ -1593,11 +1608,11 @@ waitPhase1Done:
 	}
 
 	finalRunSnap.Status = finalStatus
-	digest, finalVerMap := SynthesizeDigestWithPolicy(dbCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx, allowRead)
+	digest, finalVerMap := SynthesizeDigestWithPolicy(finalCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx, allowRead)
 	digest.Status = finalStatus
 	digest.AnchorAdjudicated = anchorAdjudicated
 	digest.Summary = buildDigestSummary(digest)
-	e.persistEntryVerifications(dbCtx, allEntries, finalVerMap)
+	e.persistEntryVerifications(finalCtx, allEntries, finalVerMap)
 
 	digestJSON := "{}"
 	if b, merr := json.Marshal(digest); merr != nil {
@@ -1607,7 +1622,7 @@ waitPhase1Done:
 	}
 
 	errSummary := buildRunErrorSummary(ar, finalStatus, finalMembers)
-	if err := e.store.UpdateRunFinal(dbCtx, ar.id, finalStatus, digest.EstCostUSD, anchorAdjudicated, digestJSON, errSummary, e.clock.Now().Unix()); err != nil {
+	if err := e.store.UpdateRunFinal(finalCtx, ar.id, finalStatus, digest.EstCostUSD, anchorAdjudicated, digestJSON, errSummary, e.clock.Now().Unix()); err != nil {
 		log.Printf("swarm: update run final for %s: %v", ar.id, err)
 	}
 
@@ -1622,7 +1637,7 @@ waitPhase1Done:
 	e.publishRunUpdated(ar, finalStatus, anchorAdjudicated, digest.EstCostUSD)
 }
 
-func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun, findings []mcp.SwarmBoardEntry) bool {
+func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmBoardEntry) bool {
 	ar.mu.Lock()
 	am := ar.members[ar.anchorID]
 	anchorSID := ar.anchorSessionID
@@ -1635,28 +1650,39 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 	am.status = MemberAdjudicating
 	am.phase = "adjudicating"
 	am.turnStreamedInputTokens = 0
+	am.turnStreamedCachedTokens = 0
+	am.turnStreamedOutputTokens = 0
 	am.turnStreamedCostUSD = 0
 	preToolCalls := am.toolCalls
 	rowStart := am.toRowLocked(ar.id)
 	am.mu.Unlock()
-	if err := e.store.UpdateMemberProgress(dbCtx, ar.id, am.plan.memberID, rowStart); err != nil {
+	// A dedicated fresh teardown context for the pre-turn progress write: reusing a context
+	// that may already be expired would silently drop the adjudicating state.
+	preCtx, preCancel := e.newTeardownDBCtx()
+	if err := e.store.UpdateMemberProgress(preCtx, ar.id, am.plan.memberID, rowStart); err != nil {
 		log.Printf("swarm: update anchor adjudicating %s/%s: %v", ar.id, am.plan.memberID, err)
 	}
+	preCancel()
 	e.publishMemberDelta(ar, am, true)
-
-	if e.mcp != nil {
-		if !e.mcp.AdvanceTurn(anchorSID, 2) {
-			log.Printf("swarm: advance anchor mcp turn 2 failed: session %s not registered", anchorSID)
-		}
-		if !e.mcp.SetSessionToolStepLimit(anchorSID, 2) {
-			log.Printf("swarm: set anchor mcp tool step limit failed: session %s not registered", anchorSID)
-		}
-	}
 
 	p2Timeout := time.Duration(e.swarmCfg.Phase2TimeoutSec) * time.Second
 	if p2Timeout <= 0 {
 		p2Timeout = defaultPhase2Timeout
 	}
+	p2WarnMargin, p2WrapUpMargin := swarmDeadlineMargins(p2Timeout)
+
+	if e.mcp != nil {
+		if !e.mcp.AdvanceTurn(anchorSID, 2) {
+			log.Printf("swarm: advance anchor mcp turn 2 failed: session %s not registered", anchorSID)
+		}
+		if !e.mcp.SetSessionToolStepLimit(anchorSID, anchorPhase2MaxToolSteps) {
+			log.Printf("swarm: set anchor mcp tool step limit failed: session %s not registered", anchorSID)
+		}
+		if p2WrapUpMargin > 0 && !e.mcp.SetSessionTurnDeadline(anchorSID, e.clock.Now().Add(p2Timeout), p2WarnMargin, p2WrapUpMargin) {
+			log.Printf("swarm: set anchor mcp turn deadline failed: session %s not registered", anchorSID)
+		}
+	}
+
 	p2Ctx, p2Cancel, _ := contextWithClockTimeout(ar.runCtx, e.clock, p2Timeout)
 	defer p2Cancel()
 
@@ -1665,12 +1691,18 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 	am.mu.Unlock()
 
 	adjPrompt := BuildAdjudicationPrompt(findings)
+	// Soft-deadline wrap-up: one mid-turn steer shortly before the Phase 2 deadline so the
+	// anchor posts its remaining adjudications and concludes instead of being cut off.
+	stopWrapUpSteer := e.startSoftDeadlineSteer(am.plan.engineSpec, p2Ctx, anchorSID, 2, p2Timeout, p2WrapUpMargin)
+
 	res, err := e.acp.RunTurn(p2Ctx, acp.TurnRequest{
 		SessionID:            anchorSID,
 		TurnSeq:              2,
 		UserPrompt:           adjPrompt,
-		MaxToolStepsOverride: 2,
+		MaxToolStepsOverride: anchorPhase2MaxToolSteps,
+		WrapUpMarginOverride: p2WrapUpMargin,
 	})
+	stopWrapUpSteer()
 
 	nowUnix := e.clock.Now().Unix()
 	am.mu.Lock()
@@ -1684,8 +1716,12 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 		if remIn := u.InputTokens - am.turnStreamedInputTokens; remIn > 0 {
 			am.inputTokens += remIn
 		}
-		am.cachedInputTokens += u.CachedReadTokens
-		am.outputTokens += u.OutputTokens
+		if remCached := u.CachedReadTokens - am.turnStreamedCachedTokens; remCached > 0 {
+			am.cachedInputTokens += remCached
+		}
+		if remOut := u.OutputTokens - am.turnStreamedOutputTokens; remOut > 0 {
+			am.outputTokens += remOut
+		}
 		turnCost := e.estimateUsageCost(am.plan.engineID, am.plan.modelID, u)
 		if rem := turnCost - am.turnStreamedCostUSD; rem > 0 {
 			remCost = rem
@@ -1710,11 +1746,83 @@ func (e *SwarmEngine) runAnchorAdjudication(dbCtx context.Context, ar *activeRun
 			ar.runCancel()
 		}
 	}
-	if uerr := e.store.UpdateMemberProgress(dbCtx, ar.id, am.plan.memberID, rowEnd); uerr != nil {
+	// Separate fresh teardown context AFTER the turn returns so a long Phase 2 turn (which can
+	// outlive any earlier teardown context) still persists the final anchor state.
+	postCtx, postCancel := e.newTeardownDBCtx()
+	if uerr := e.store.UpdateMemberProgress(postCtx, ar.id, am.plan.memberID, rowEnd); uerr != nil {
 		log.Printf("swarm: update anchor post-phase2 %s/%s: %v", ar.id, am.plan.memberID, uerr)
 	}
+	postCancel()
 	e.publishMemberDelta(ar, am, true)
 	return err == nil
+}
+
+// startSoftDeadlineSteer launches a single cancellable goroutine that sends exactly one
+// mid-turn wrap-up steer once the soft-deadline wrap-up window opens. The returned stop
+// function must be called when the turn returns; it marks the steer as ended, cancels the
+// steer context, closes the done channel and joins the goroutine so neither goroutines nor
+// timers leak. Engines without mid-turn steering support (and openai_http engines) are
+// skipped and get a no-op stop function.
+func (e *SwarmEngine) startSoftDeadlineSteer(engineSpec config.EngineSpec, turnCtx context.Context, sessionID string, expectedTurnSeq int, turnTimeout, wrapUpMargin time.Duration) func() {
+	if e.acp == nil || sessionID == "" || wrapUpMargin <= 0 || turnTimeout <= wrapUpMargin {
+		return func() {}
+	}
+	if !engineSpec.SupportsMidTurnSteer || engineSpec.Kind == acp.OpenAIHTTPDriverKind {
+		return func() {}
+	}
+	// Register the timer before the turn starts so the wrap-up window is measured from turn start.
+	// A FakeClock timer must be registered eagerly so fake-clock tests stay deterministic, while
+	// RealClock gets an owned *time.Timer that the goroutine stops on cleanup instead of leaking
+	// a runtime timer until it fires.
+	var (
+		timerC    <-chan time.Time
+		realTimer *time.Timer
+	)
+	if _, isReal := e.clock.(config.RealClock); isReal || e.clock == nil {
+		realTimer = time.NewTimer(turnTimeout - wrapUpMargin)
+		timerC = realTimer.C
+	} else {
+		timerC = e.clock.After(turnTimeout - wrapUpMargin)
+	}
+	done := make(chan struct{})
+	// steerCtx lets the stop function abort an in-flight steer so a stale Phase 1 wrap-up steer
+	// cannot race into the Phase 2 anchor turn.
+	steerCtx, steerCancel := context.WithCancel(turnCtx)
+	var ended atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	steerText := fmt.Sprintf(
+		"Time budget wrap-up (%ds remaining before deadline): stop reading additional files, immediately post all remaining verified findings via ace_swarm_post, and output your concise final summary now.",
+		int(wrapUpMargin.Seconds()),
+	)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			if realTimer != nil {
+				realTimer.Stop()
+			}
+		}()
+		select {
+		case <-timerC:
+			if ended.Load() || steerCtx.Err() != nil {
+				return
+			}
+			if _, serr := e.acp.SteerActiveTurn(steerCtx, sessionID, expectedTurnSeq, steerText); serr != nil &&
+				!errors.Is(serr, acp.ErrSessionNotFound) &&
+				!errors.Is(serr, context.Canceled) &&
+				!errors.Is(serr, context.DeadlineExceeded) {
+				log.Printf("swarm: soft-deadline wrap-up steer %s: %v", sessionID, serr)
+			}
+		case <-done:
+		case <-steerCtx.Done():
+		}
+	}()
+	return func() {
+		ended.Store(true)
+		steerCancel()
+		close(done)
+		wg.Wait()
+	}
 }
 
 func (e *SwarmEngine) releaseAnchorSession(ar *activeRun) {
@@ -1967,6 +2075,11 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	memberCtx, memberCancel, timedOut := contextWithClockTimeout(ar.runCtx, e.clock, memberTimeout)
 	defer memberCancel()
 
+	// Soft-deadline wiring: the MCP layer warns shortly before the deadline and fails closed
+	// inside the wrap-up margin, while the steer goroutine nudges the worker to conclude.
+	warnMargin, wrapUpMargin := swarmDeadlineMargins(memberTimeout)
+	memberDeadline := e.clock.Now().Add(memberTimeout)
+
 	memberSID := am.sessionID
 	nowUnix := e.clock.Now().Unix()
 
@@ -1974,6 +2087,8 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	am.status = MemberRunning
 	am.phase = "phase1"
 	am.turnStreamedInputTokens = 0
+	am.turnStreamedCachedTokens = 0
+	am.turnStreamedOutputTokens = 0
 	am.turnStreamedCostUSD = 0
 	am.startedAt = &nowUnix
 	am.cancel = memberCancel
@@ -2077,6 +2192,10 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 				setupErr = fmt.Errorf("swarm: register mcp session %s: %w", memberSID, rerr)
 			} else if !e.mcp.AdvanceTurn(memberSID, 1) {
 				setupErr = fmt.Errorf("swarm: advance mcp turn for %s failed", memberSID)
+			} else if wrapUpMargin > 0 && !e.mcp.SetSessionTurnDeadline(memberSID, memberDeadline, warnMargin, wrapUpMargin) {
+				// AdvanceTurn(1) resets the per-turn soft deadline fields, so the Phase 1
+				// time budget must be installed AFTER it succeeds or it is silently wiped.
+				setupErr = fmt.Errorf("swarm: set mcp turn deadline for %s failed", memberSID)
 			}
 		}
 	}
@@ -2106,6 +2225,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 			PinOnTurnEnd:    anchorWarmPhase2,
 			SubprocessDepth: 1,
 			MaxToolSteps:    am.plan.maxSteps,
+			WrapUpMargin:    wrapUpMargin,
 			MaxCostUSD:      ar.maxCostUSD,
 			PolicyContext:   polCtx,
 			Visibility: &mcp.ToolVisibilityContext{
@@ -2133,12 +2253,16 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	if setupErr != nil {
 		turnErr = setupErr
 	} else {
-		prompt := BuildMemberAssignmentPrompt(am.plan.spec, am.plan.roleKind, ar.isolationMode, am.plan.maxSteps)
+		prompt := BuildMemberAssignmentPromptWithTimeout(am.plan.spec, am.plan.roleKind, ar.isolationMode, am.plan.maxSteps, memberTimeout)
+		// Soft-deadline wrap-up: one mid-turn steer shortly before the member deadline so the
+		// worker posts its confirmed findings and concludes instead of being cut off.
+		stopWrapUpSteer := e.startSoftDeadlineSteer(am.plan.engineSpec, memberCtx, memberSID, 1, memberTimeout, wrapUpMargin)
 		res, turnErr = e.acp.RunTurn(memberCtx, acp.TurnRequest{
 			SessionID:  memberSID,
 			TurnSeq:    1,
 			UserPrompt: prompt,
 		})
+		stopWrapUpSteer()
 	}
 
 	if turnErr == nil && anchorWarmPhase2 {
@@ -2159,8 +2283,12 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 		if remIn := u.InputTokens - am.turnStreamedInputTokens; remIn > 0 {
 			am.inputTokens += remIn
 		}
-		am.cachedInputTokens += u.CachedReadTokens
-		am.outputTokens += u.OutputTokens
+		if remCached := u.CachedReadTokens - am.turnStreamedCachedTokens; remCached > 0 {
+			am.cachedInputTokens += remCached
+		}
+		if remOut := u.OutputTokens - am.turnStreamedOutputTokens; remOut > 0 {
+			am.outputTokens += remOut
+		}
 		turnCost := e.estimateUsageCost(am.plan.engineID, am.plan.modelID, u)
 		if rem := turnCost - am.turnStreamedCostUSD; rem > 0 {
 			remCost = rem
@@ -2243,7 +2371,31 @@ func (e *SwarmEngine) handleMemberUpdate(ar *activeRun, am *activeMember, ev acp
 			am.reasoningPreview = procutil.TruncateUTF8Bytes(am.reasoningPreview+ev.Reasoning, maxMemberPreviewBytes)
 		}
 	case "usage_update":
-		if ev.UsageUsed > am.turnStreamedInputTokens {
+		if ev.Usage != nil {
+			// Live cumulative usage frames: track per-turn high-water marks so each streamed
+			// delta is added exactly once and never double-counted at turn end.
+			if ev.Usage.InputTokens > am.turnStreamedInputTokens {
+				deltaIn := ev.Usage.InputTokens - am.turnStreamedInputTokens
+				am.turnStreamedInputTokens = ev.Usage.InputTokens
+				am.inputTokens += deltaIn
+			}
+			if ev.Usage.CachedReadTokens > am.turnStreamedCachedTokens {
+				deltaCached := ev.Usage.CachedReadTokens - am.turnStreamedCachedTokens
+				am.turnStreamedCachedTokens = ev.Usage.CachedReadTokens
+				am.cachedInputTokens += deltaCached
+			}
+			if ev.Usage.OutputTokens > am.turnStreamedOutputTokens {
+				deltaOut := ev.Usage.OutputTokens - am.turnStreamedOutputTokens
+				am.turnStreamedOutputTokens = ev.Usage.OutputTokens
+				am.outputTokens += deltaOut
+			}
+			cumCost := e.estimateUsageCost(am.plan.engineID, am.plan.modelID, ev.Usage)
+			if rem := cumCost - am.turnStreamedCostUSD; rem > 0 {
+				deltaCost = rem
+				am.turnStreamedCostUSD = cumCost
+				am.estCostUSD += rem
+			}
+		} else if ev.UsageUsed > am.turnStreamedInputTokens {
 			deltaIn := ev.UsageUsed - am.turnStreamedInputTokens
 			am.turnStreamedInputTokens = ev.UsageUsed
 			am.inputTokens += deltaIn
@@ -2937,6 +3089,47 @@ func contextWithClockTimeout(parent context.Context, clock config.Clock, d time.
 		}
 	}()
 	return ctx, cancel, timedOut
+}
+
+// newTeardownDBCtx returns a brand-new context bounded by teardownDBTimeout for a single short
+// persistence stage. Callers must always defer or invoke the returned cancel. Every teardown
+// stage (pre-Phase-2, anchor adjudication pre/post turn, and the final synthesis writes) must
+// allocate its own context: sharing one context across stages lets a slow earlier stage (for
+// example a long Phase 2 turn) expire it, silently failing every later persistence write.
+func (e *SwarmEngine) newTeardownDBCtx() (context.Context, context.CancelFunc) {
+	ctx, cancel, _ := contextWithClockTimeout(context.Background(), e.clock, teardownDBTimeout)
+	return ctx, cancel
+}
+
+// swarmDeadlineMargins derives the soft-deadline warning and wrap-up margins for a turn
+// timeout d. Very short timeouts (under 10s) get no soft margins because the whole turn is
+// already inside any meaningful margin. Mid-length timeouts scale proportionally, while
+// long timeouts clamp to absolute windows so warnings neither fire too early nor too late.
+// The warning margin is always strictly greater than the wrap-up margin.
+func swarmDeadlineMargins(d time.Duration) (warnMargin, wrapUpMargin time.Duration) {
+	switch {
+	case d < 10*time.Second:
+		return 0, 0
+	case d < 60*time.Second:
+		return d / 2, d / 4
+	default:
+		wrapUpMargin = clampDuration(d/5, 30*time.Second, 60*time.Second)
+		warnMargin = clampDuration(d/3, 50*time.Second, 100*time.Second)
+		if warnMargin <= wrapUpMargin {
+			warnMargin = wrapUpMargin + wrapUpMargin/2
+		}
+		return warnMargin, wrapUpMargin
+	}
+}
+
+func clampDuration(v, lo, hi time.Duration) time.Duration {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func cloneProfile(p config.ModelBehaviorProfile) config.ModelBehaviorProfile {
