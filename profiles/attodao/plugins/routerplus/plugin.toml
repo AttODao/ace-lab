@@ -42,11 +42,11 @@ default_effort = "high"
 
 [quota_buckets."routerplus:pass"]
 mode = "budget_rate"
-daily_cost_usd_limit = 0.0
+daily_cost_usd_limit = 20.0
 rolling_24h_cost_usd_limit = 48.0
-monthly_cost_usd_limit = 260.0
-soft_daily_limit = false
-on_soft_daily_limit = ""
+monthly_cost_usd_limit = 250.0
+soft_daily_limit = true
+on_soft_daily_limit = "fallback"
 wait_on_exhaustion = false
 warn_remaining_ratio = 0.25
 billing_cycle_day = 29

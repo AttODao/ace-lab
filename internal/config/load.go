@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -220,147 +219,71 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 // optional <configDir>/plugins, DaemonConfig.PluginsDirs, and extraPluginDirs with optional
 // per-plugin enabled overrides, then runs full inheritance resolution and post-merge cross-config validation.
 func LoadConfigBundleWithPluginOverrides(configDir string, baseModelsDirs []string, extraPluginDirs []string, pluginOverrides map[string]bool) (*Bundle, error) {
-	a, err := assembleBundle(configDir, baseModelsDirs, extraPluginDirs, pluginOverrides, nil)
-	if err != nil {
-		return nil, err
-	}
-	profiles, err := ResolveAndValidateAll(&a.daemon, &a.engines, &a.routing, a.rawProfiles)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateLearningConfig(a.daemon.Learning); err != nil {
-		return nil, fmt.Errorf("%s: %w", a.cfgPath, err)
-	}
-	if err := validateLearningBundleRefs(a.daemon.Learning, a.engines, a.routing); err != nil {
-		return nil, fmt.Errorf("%s: %w", a.cfgPath, err)
-	}
-	bundle := a.bundle(profiles, nil)
-	return &bundle, nil
-}
-
-// LoadConfigBundleWithPluginQuarantine implements Fail-Isolated Quarantine boot. It first attempts the
-// strict LoadConfigBundleWithPluginOverrides load. If that fails while operator plugin overrides are
-// present, it reloads the bundle with every plugin that pluginOverrides disables strictly excluded and
-// isolates only the slots that cannot resolve (routing roles, optional profiles, model catalog entries,
-// behavior profiles, learning/quota/swarm engine references, and broken plugin manifests). A plugin
-// that pluginOverrides disables is NEVER re-enabled, so none of its engines, models, hooks, probes, or
-// commands are ever loaded. The returned diagnostic is empty when the strict load succeeded and
-// otherwise lists every quarantined slot; the error is non-nil only when the configuration cannot be
-// loaded even in quarantined form.
-func LoadConfigBundleWithPluginQuarantine(
-	configDir string,
-	baseModelsDirs []string,
-	extraPluginDirs []string,
-	pluginOverrides map[string]bool,
-) (Bundle, string, error) {
-	strict, strictErr := LoadConfigBundleWithPluginOverrides(configDir, baseModelsDirs, extraPluginDirs, pluginOverrides)
-	if strictErr == nil {
-		return *strict, "", nil
-	}
-	if len(pluginOverrides) == 0 {
-		// No operator plugin override exists, so nothing may be isolated on an operator's behalf.
-		return Bundle{}, "", strictErr
-	}
-	quarantined := make(map[string]string)
-	assembled, aerr := assembleBundle(configDir, baseModelsDirs, extraPluginDirs, pluginOverrides, quarantined)
-	if aerr != nil {
-		return Bundle{}, "", errors.Join(strictErr, aerr)
-	}
-	bundle, rerr := resolveBundleWithQuarantine(assembled, quarantined)
-	if rerr != nil {
-		return Bundle{}, "", errors.Join(strictErr, rerr)
-	}
-	return bundle, quarantineDiagnostic(strictErr, bundle.QuarantinedSlots), nil
-}
-
-// bundleAssembly holds the decoded and plugin-merged configuration parts of a bundle before
-// behavior-profile resolution and cross-config validation.
-type bundleAssembly struct {
-	cfgPath     string
-	daemon      DaemonConfig
-	engines     EnginesConfig
-	routing     RoutingConfig
-	rawProfiles []RawModelBehaviorProfile
-	plugins     []LoadedPlugin
-}
-
-// bundle finalizes the assembly into a Bundle.
-func (a bundleAssembly) bundle(profiles map[string]ModelBehaviorProfile, quarantined map[string]string) Bundle {
-	return Bundle{
-		Daemon:           a.daemon,
-		Engines:          a.engines,
-		Routing:          a.routing,
-		Profiles:         profiles,
-		Plugins:          a.plugins,
-		QuarantinedSlots: quarantined,
-	}
-}
-
-// assembleBundle decodes config.toml, engines.toml, routing.toml, and models/*.toml and merges drop-in
-// plugins honoring pluginOverrides. When quarantine is non-nil, broken plugin manifests are skipped and
-// recorded in quarantine instead of failing the load.
-func assembleBundle(
-	configDir string,
-	baseModelsDirs []string,
-	extraPluginDirs []string,
-	pluginOverrides map[string]bool,
-	quarantine map[string]string,
-) (bundleAssembly, error) {
 	cfgPath := filepath.Join(configDir, "config.toml")
 	var rawDaemon rawDaemonConfig
 	meta, err := DecodeStrictTOML(cfgPath, &rawDaemon)
 	if err != nil {
-		return bundleAssembly{}, err
+		return nil, err
 	}
 	daemon := rawDaemon.toDaemonConfig(meta, false)
 	daemon.OwnerProfileFile = anchorOwnerProfileFile(daemon.OwnerProfileFile, configDir)
 
 	engPath := filepath.Join(configDir, "engines.toml")
 	var engines EnginesConfig
-	if _, derr := DecodeStrictTOML(engPath, &engines); derr != nil {
-		return bundleAssembly{}, derr
+	if _, err := DecodeStrictTOML(engPath, &engines); err != nil {
+		return nil, err
 	}
 	normalizeEnginesConfig(&engines)
 
 	routePath := filepath.Join(configDir, "routing.toml")
 	var routing RoutingConfig
-	if _, rerr := DecodeStrictTOML(routePath, &routing); rerr != nil {
-		return bundleAssembly{}, rerr
+	if _, err := DecodeStrictTOML(routePath, &routing); err != nil {
+		return nil, err
 	}
 
 	var rawProfiles []RawModelBehaviorProfile
 	seenDirs := make(map[string]bool)
 	modelDirs := append(append([]string{}, baseModelsDirs...), filepath.Join(configDir, "models"))
 	for _, dir := range modelDirs {
-		absDir, perr := filepath.Abs(dir)
-		if perr != nil {
-			return bundleAssembly{}, fmt.Errorf("config: abs models dir %s: %w", dir, perr)
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, fmt.Errorf("config: abs models dir %s: %w", dir, err)
 		}
 		if seenDirs[absDir] {
 			continue
 		}
 		seenDirs[absDir] = true
-		loaded, lerr := loadRawProfilesFromDir(absDir)
-		if lerr != nil {
-			return bundleAssembly{}, lerr
+		loaded, err := loadRawProfilesFromDir(absDir)
+		if err != nil {
+			return nil, err
 		}
 		rawProfiles = append(rawProfiles, loaded...)
 	}
 
-	plugins, pluginDefinedGroupMap, perr := loadAndMergePluginsWithOverrides(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs, pluginOverrides, quarantine)
-	if perr != nil {
-		return bundleAssembly{}, perr
+	plugins, pluginDefinedGroupMap, err := loadAndMergePluginsWithOverrides(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs, pluginOverrides)
+	if err != nil {
+		return nil, err
 	}
 	if !meta.IsDefined("quota", "group_map") && !pluginDefinedGroupMap {
 		daemon.Quota.GroupMap = defaultQuotaGroupMap()
 	}
-	return bundleAssembly{
-		cfgPath:     cfgPath,
-		daemon:      daemon,
-		engines:     engines,
-		routing:     routing,
-		rawProfiles: rawProfiles,
-		plugins:     plugins,
+
+	profiles, err := ResolveAndValidateAll(&daemon, &engines, &routing, rawProfiles)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateLearningConfig(daemon.Learning); err != nil {
+		return nil, fmt.Errorf("%s: %w", cfgPath, err)
+	}
+	if err := validateLearningBundleRefs(daemon.Learning, engines, routing); err != nil {
+		return nil, fmt.Errorf("%s: %w", cfgPath, err)
+	}
+	return &Bundle{
+		Daemon:   daemon,
+		Engines:  engines,
+		Routing:  routing,
+		Profiles: profiles,
+		Plugins:  plugins,
 	}, nil
 }
 
@@ -443,16 +366,15 @@ type rawDaemonConfig struct {
 }
 
 type rawExecutionConfig struct {
-	LightConcurrency           *int    `toml:"light_concurrency"`
-	HeavyConcurrency           *int    `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS          *int    `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS           *int    `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS           *int    `toml:"activity_timeout_s"`
-	OffloadBrokerURL           string  `toml:"offload_broker_url"`
-	OffloadCommand             *string `toml:"offload_command"`
-	OffloadLeaseTTLSec         *int    `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec         *int    `toml:"offload_wol_grace_s"`
-	OffloadDirtyWorktreePolicy string  `toml:"dirty_worktree_policy"`
+	LightConcurrency   *int    `toml:"light_concurrency"`
+	HeavyConcurrency   *int    `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS  *int    `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS   *int    `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS   *int    `toml:"activity_timeout_s"`
+	OffloadBrokerURL   string  `toml:"offload_broker_url"`
+	OffloadCommand     *string `toml:"offload_command"`
+	OffloadLeaseTTLSec *int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec *int    `toml:"offload_wol_grace_s"`
 }
 
 type rawQuotaConfig struct {
@@ -505,7 +427,6 @@ type rawSwarmConfig struct {
 	DefaultMaxToolSteps *int                            `toml:"default_max_tool_steps"`
 	DefaultMaxCostUSD   *float64                        `toml:"default_max_cost_usd"`
 	RetentionHours      *int                            `toml:"retention_hours"`
-	MaxRetainedRuns     *int                            `toml:"max_retained_runs"`
 	Presets             map[string]rawSwarmPresetConfig `toml:"presets"`
 }
 
@@ -825,7 +746,6 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		swarm.DefaultMaxToolSteps = intOr(r.Swarm.DefaultMaxToolSteps, swarm.DefaultMaxToolSteps)
 		swarm.DefaultMaxCostUSD = floatOr(r.Swarm.DefaultMaxCostUSD, swarm.DefaultMaxCostUSD)
 		swarm.RetentionHours = intOr(r.Swarm.RetentionHours, swarm.RetentionHours)
-		swarm.MaxRetainedRuns = intOr(r.Swarm.MaxRetainedRuns, swarm.MaxRetainedRuns)
 		if r.Swarm.Presets != nil {
 			swarm.Presets = make(map[string]SwarmPresetConfig, len(r.Swarm.Presets))
 			for name, rp := range r.Swarm.Presets {
@@ -857,16 +777,15 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		GrandfatheredSkills:       append([]string(nil), r.GrandfatheredSkills...),
 		Approvals:                 approvals,
 		Execution: ExecutionConfig{
-			LightConcurrency:           intOr(r.Execution.LightConcurrency, 4),
-			HeavyConcurrency:           intOr(r.Execution.HeavyConcurrency, 1),
-			QueueWaitTimeoutS:          intOr(r.Execution.QueueWaitTimeoutS, 60),
-			SyncExecTimeoutS:           intOr(r.Execution.SyncExecTimeoutS, 180),
-			ActivityTimeoutS:           intOr(r.Execution.ActivityTimeoutS, 180),
-			OffloadBrokerURL:           r.Execution.OffloadBrokerURL,
-			OffloadCommand:             strOr(r.Execution.OffloadCommand, "offload run"),
-			OffloadLeaseTTLSec:         intOr(r.Execution.OffloadLeaseTTLSec, 120),
-			OffloadWoLGraceSec:         intOr(r.Execution.OffloadWoLGraceSec, 600),
-			OffloadDirtyWorktreePolicy: r.Execution.OffloadDirtyWorktreePolicy,
+			LightConcurrency:   intOr(r.Execution.LightConcurrency, 4),
+			HeavyConcurrency:   intOr(r.Execution.HeavyConcurrency, 1),
+			QueueWaitTimeoutS:  intOr(r.Execution.QueueWaitTimeoutS, 60),
+			SyncExecTimeoutS:   intOr(r.Execution.SyncExecTimeoutS, 180),
+			ActivityTimeoutS:   intOr(r.Execution.ActivityTimeoutS, 180),
+			OffloadBrokerURL:   r.Execution.OffloadBrokerURL,
+			OffloadCommand:     strOr(r.Execution.OffloadCommand, "offload run"),
+			OffloadLeaseTTLSec: intOr(r.Execution.OffloadLeaseTTLSec, 120),
+			OffloadWoLGraceSec: intOr(r.Execution.OffloadWoLGraceSec, 600),
 		},
 		Quota: QuotaConfig{
 			Mode:                quotaMode,

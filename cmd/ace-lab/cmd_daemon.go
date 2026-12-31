@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -40,31 +39,29 @@ import (
 
 // loadDaemonBundleWithPluginOverrides performs Phase B of the two-phase daemon bootstrap: it
 // loads the full configuration bundle while honoring the persisted plugin_enabled overrides
-// from user settings. When a persisted override leaves a routing role, model catalog entry, or
-// auxiliary engine reference unresolvable, the daemon applies Fail-Isolated Quarantine instead of
-// fail-open re-enabling: every plugin that plugin_enabled disables stays strictly off (no engines,
-// models, hooks, probes, or commands are loaded from it), only the affected slots are isolated and
-// recorded on Bundle.QuarantinedSlots, and the returned diagnostic string carries the original
-// failure plus the quarantined slot names for surfacing in the UI.
+// from user settings. If that load fails (for example a plugin toggled on that no longer
+// resolves), the failure is reported and the daemon falls back to the default plugin
+// resolution instead of crash-looping. The returned string is empty unless the fail-open
+// fallback was taken, in which case it carries the original error for surfacing in the UI.
 func loadDaemonBundleWithPluginOverrides(bf *bundleFlags, pluginEnabled map[string]bool, stderr io.Writer) (config.Bundle, string, error) {
 	if len(pluginEnabled) == 0 {
 		bundle, err := bf.load()
 		return bundle, "", err
 	}
-	bundle, quarantineErr, err := config.LoadConfigBundleWithPluginQuarantine(bf.configDir, bf.baseModelsDirs, bf.pluginDirs, pluginEnabled)
-	if err != nil {
-		return config.Bundle{}, "", err
+	overridden, err := config.LoadConfigBundleWithPluginOverrides(bf.configDir, bf.baseModelsDirs, bf.pluginDirs, pluginEnabled)
+	if err == nil {
+		return *overridden, "", nil
 	}
-	if quarantineErr == "" {
-		return bundle, "", nil
-	}
-	// Fail isolated: the bundle booted with the affected slots quarantined and every disabled
-	// plugin still off; report the degraded state instead of crash-looping ace-labd.
-	if _, werr := fmt.Fprintf(stderr, "daemon: plugin boot quarantine active (disabled plugins stay off): %s\n", quarantineErr); werr != nil {
+	// Fail open: a plugin that cannot load must never crash-loop ace-labd.
+	if _, werr := fmt.Fprintf(stderr, "daemon: plugin override load failed, falling back to default plugin load: %v\n", err); werr != nil {
 		return config.Bundle{}, "", werr
 	}
-	log.Printf("daemon: plugin boot quarantine active: %s", quarantineErr)
-	return bundle, quarantineErr, nil
+	log.Printf("daemon: plugin override load failed, retrying without persisted plugin overrides: %v", err)
+	bundle, ferr := config.LoadConfigBundleWithPlugins(bf.configDir, bf.baseModelsDirs, bf.pluginDirs)
+	if ferr != nil {
+		return config.Bundle{}, "", ferr
+	}
+	return bundle, err.Error(), nil
 }
 
 func cmdDaemon(args []string, stdout, stderr io.Writer) error {
@@ -146,7 +143,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	// --- Phase B: full bundle honoring persisted plugin overrides (fail-isolated quarantine) ---
+	// --- Phase B: full bundle honoring persisted plugin overrides (fail-open) ---
 	bundle, pluginBootFallbackErr, err := loadDaemonBundleWithPluginOverrides(&bf, userSettings.PluginEnabled, stderr)
 	if err != nil {
 		return err
@@ -275,13 +272,6 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	if _, serr := swarmEngine.RecoverInterrupted(ctx); serr != nil {
 		return fmt.Errorf("daemon: recover interrupted swarm runs: %w", serr)
-	}
-	if swarmEngine != nil {
-		startupSettings := userSettings
-		if uerr != nil {
-			startupSettings = config.DefaultUserSettings()
-		}
-		pruneStartupExcessSwarmRuns(ctx, swarmEngine, startupSettings, bundle.Daemon.Swarm, stderr)
 	}
 
 	srv, err := server.New(server.Options{
@@ -622,34 +612,7 @@ func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix in
 		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, execution_lease_id = NULL, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
 		nowUnix,
 	)
-	if err != nil {
-		return err
-	}
-	_, err = store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE (source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '') AND attention_state IN ('handoff', 'blocked', 'errored');`,
-		nowUnix,
-	)
 	return err
-}
-
-func pruneStartupExcessSwarmRuns(
-	ctx context.Context,
-	swarmEngine swarmSweeper,
-	settings config.UserSettings,
-	swarmCfg config.SwarmConfig,
-	stderr io.Writer,
-) {
-	if swarmEngine == nil {
-		return
-	}
-	swarmMaxRuns := config.EffectiveSwarmMaxRetainedRuns(settings, swarmCfg)
-	if maxRunsPruner, ok := swarmEngine.(interface {
-		PruneExcessRunsWithLimit(context.Context, int) (int64, error)
-	}); ok {
-		if _, perr := maxRunsPruner.PruneExcessRunsWithLimit(ctx, swarmMaxRuns); perr != nil && !errors.Is(perr, context.Canceled) {
-			reportDaemonSweepError(stderr, "swarm max-runs prune: %v", perr)
-		}
-	}
 }
 
 type workerStopper interface {
@@ -981,22 +944,10 @@ func maybeRunIdleConsolidation(
 	}
 	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer saveCancel()
-	// Merge into the persisted state inside one immediate transaction so a concurrent writer
-	// (another daemon or a manual consolidation) never loses its epoch watermark.
-	if serr := store.UpdateAppSettingJSON(saveCtx, consolidationStateSettingKey,
-		func(existing []byte, found bool) (any, bool, error) {
-			next := sleepTimeConsolidationState{}
-			if found && len(bytes.TrimSpace(existing)) > 0 {
-				if jerr := json.Unmarshal(existing, &next); jerr != nil {
-					return nil, false, fmt.Errorf("decode %s: %w", consolidationStateSettingKey, jerr)
-				}
-			}
-			if nextEpoch > next.LastGlobalEpoch {
-				next.LastGlobalEpoch = nextEpoch
-			}
-			next.LastRunAt = nowUnix
-			return next, true, nil
-		}); serr != nil && !errors.Is(serr, context.Canceled) {
+	if serr := store.SaveAppSettingJSON(saveCtx, consolidationStateSettingKey, sleepTimeConsolidationState{
+		LastGlobalEpoch: nextEpoch,
+		LastRunAt:       nowUnix,
+	}); serr != nil && !errors.Is(serr, context.Canceled) {
 		reportDaemonSweepError(stderr, "sleep-time consolidation state save: %v", serr)
 	}
 	log.Printf(
@@ -1136,14 +1087,6 @@ func runDaemonFlowSweeps(
 		}
 		if serr != nil && !errors.Is(serr, context.Canceled) {
 			reportDaemonSweepError(stderr, "swarm sweep: %v", serr)
-		}
-		swarmMaxRuns := config.EffectiveSwarmMaxRetainedRuns(settings, swarmCfg)
-		if maxRunsPruner, ok := mergedDeps.swarmEngine.(interface {
-			PruneExcessRunsWithLimit(context.Context, int) (int64, error)
-		}); ok {
-			if _, perr := maxRunsPruner.PruneExcessRunsWithLimit(ctx, swarmMaxRuns); perr != nil && !errors.Is(perr, context.Canceled) {
-				reportDaemonSweepError(stderr, "swarm max-runs prune: %v", perr)
-			}
 		}
 	}
 	if store != nil {

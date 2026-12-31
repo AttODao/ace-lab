@@ -128,7 +128,7 @@ type NodeView struct {
 type RunView struct {
 	ID               string
 	PrimaryProjectID *string
-	OriginSessionID  *string `json:"origin_session_id,omitempty"`
+	OriginSessionID  *string
 	Title            string
 	CurrentWave      int
 	TotalWaves       int

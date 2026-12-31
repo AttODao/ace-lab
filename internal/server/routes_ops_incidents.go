@@ -2164,16 +2164,25 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	overridden := !profilesEqual(cand, base)
+	nextOverrides := make(map[string]config.ModelBehaviorProfile, len(s.profileOverrides)+1)
+	for k, v := range s.profileOverrides {
+		nextOverrides[k] = cloneModelBehaviorProfile(v)
+	}
+	overridden := false
+	if profilesEqual(cand, base) {
+		delete(nextOverrides, id)
+	} else {
+		nextOverrides[id] = cloneModelBehaviorProfile(cand)
+		overridden = true
+	}
 
 	ctx := r.Context()
-	nextOverrides, persistErr := updateAppSettingMap(ctx, s.store, profileOverridesSettingKey, func(cur map[string]config.ModelBehaviorProfile) {
-		if overridden {
-			cur[id] = cloneModelBehaviorProfile(cand)
-			return
-		}
-		delete(cur, id)
-	})
+	var persistErr error
+	if len(nextOverrides) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, profileOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, profileOverridesSettingKey, nextOverrides)
+	}
 	if persistErr != nil {
 		s.profilesMu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
@@ -2218,10 +2227,20 @@ func (s *Server) handleDeleteProfileOverride(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
+	nextOverrides := make(map[string]config.ModelBehaviorProfile, len(s.profileOverrides))
+	for k, v := range s.profileOverrides {
+		if k == id {
+			continue
+		}
+		nextOverrides[k] = cloneModelBehaviorProfile(v)
+	}
 	ctx := r.Context()
-	nextOverrides, persistErr := updateAppSettingMap(ctx, s.store, profileOverridesSettingKey, func(cur map[string]config.ModelBehaviorProfile) {
-		delete(cur, id)
-	})
+	var persistErr error
+	if len(nextOverrides) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, profileOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, profileOverridesSettingKey, nextOverrides)
+	}
 	if persistErr != nil {
 		s.profilesMu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
@@ -2233,32 +2252,6 @@ func (s *Server) handleDeleteProfileOverride(w http.ResponseWriter, r *http.Requ
 	effBundle := s.effectiveBundle()
 	view := s.buildProfileView(&effBundle, id, base, base, false, curSettings, s.availableModelViews(&effBundle))
 	s.writeJSON(w, http.StatusOK, view)
-}
-
-// updateAppSettingMap applies mutate to the persisted JSON object stored under key inside one
-// immediate app_settings transaction, deleting the key when the map becomes empty, and returns
-// the merged map so in-memory caches converge with SQLite instead of clobbering concurrent
-// writers with a stale whole-map overwrite.
-func updateAppSettingMap[V any](ctx context.Context, store *db.Store, key string, mutate func(map[string]V)) (map[string]V, error) {
-	merged := map[string]V{}
-	err := store.UpdateAppSettingJSON(ctx, key, func(existing []byte, found bool) (any, bool, error) {
-		if found && len(bytes.TrimSpace(existing)) > 0 {
-			decoded := map[string]V{}
-			if jerr := json.Unmarshal(existing, &decoded); jerr != nil {
-				return nil, false, fmt.Errorf("decode %s: %w", key, jerr)
-			}
-			merged = decoded
-		}
-		mutate(merged)
-		if len(merged) == 0 {
-			return nil, true, nil
-		}
-		return merged, true, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return merged, nil
 }
 
 type scheduledJobView struct {
@@ -2454,16 +2447,23 @@ func (s *Server) handlePatchTask(w http.ResponseWriter, r *http.Request) {
 		nextOv.Description = nil
 	}
 
-	clearOverride := nextOv.Enabled == nil && nextOv.Schedule == nil && nextOv.Description == nil
+	nextMap := make(map[string]config.ScheduledJobOverride, len(s.taskOverrides)+1)
+	for k, v := range s.taskOverrides {
+		nextMap[k] = cloneScheduledJobOverride(v)
+	}
+	if nextOv.Enabled == nil && nextOv.Schedule == nil && nextOv.Description == nil {
+		delete(nextMap, id)
+	} else {
+		nextMap[id] = nextOv
+	}
 
 	ctx := r.Context()
-	nextMap, persistErr := updateAppSettingMap(ctx, s.store, scheduledJobOverridesSettingKey, func(cur map[string]config.ScheduledJobOverride) {
-		if clearOverride {
-			delete(cur, id)
-			return
-		}
-		cur[id] = cloneScheduledJobOverride(nextOv)
-	})
+	var persistErr error
+	if len(nextMap) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, scheduledJobOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, scheduledJobOverridesSettingKey, nextMap)
+	}
 	if persistErr != nil {
 		s.taskMu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
@@ -2485,10 +2485,20 @@ func (s *Server) handleDeleteTaskOverride(w http.ResponseWriter, r *http.Request
 	}
 
 	s.taskMu.Lock()
+	nextMap := make(map[string]config.ScheduledJobOverride, len(s.taskOverrides))
+	for k, v := range s.taskOverrides {
+		if k == id {
+			continue
+		}
+		nextMap[k] = cloneScheduledJobOverride(v)
+	}
 	ctx := r.Context()
-	nextMap, persistErr := updateAppSettingMap(ctx, s.store, scheduledJobOverridesSettingKey, func(cur map[string]config.ScheduledJobOverride) {
-		delete(cur, id)
-	})
+	var persistErr error
+	if len(nextMap) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, scheduledJobOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, scheduledJobOverridesSettingKey, nextMap)
+	}
 	if persistErr != nil {
 		s.taskMu.Unlock()
 		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
@@ -2660,12 +2670,14 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 	defer persistCancel()
 
 	s.taskMu.Lock()
-	nextRuns, persistErr := updateAppSettingMap(persistCtx, s.store, scheduledJobRunsSettingKey, func(cur map[string]config.ScheduledJobRunRecord) {
-		cur[id] = rec
-	})
-	if persistErr != nil {
+	nextRuns := make(map[string]config.ScheduledJobRunRecord, len(s.taskRuns)+1)
+	for k, v := range s.taskRuns {
+		nextRuns[k] = v
+	}
+	nextRuns[id] = rec
+	if err := s.store.SaveAppSettingJSON(persistCtx, scheduledJobRunsSettingKey, nextRuns); err != nil {
 		s.taskMu.Unlock()
-		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
 	s.taskRuns = nextRuns

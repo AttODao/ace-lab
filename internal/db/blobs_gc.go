@@ -8,109 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 )
-
-// Blob reference owner kinds stored in blob_refs.owner_kind. They mirror the SQLite trigger
-// definitions in schemaV12BlobRefsDeleteTriggersSQL and friends, so owner ids must stay
-// byte-identical to the trigger expressions.
-const (
-	BlobRefOwnerEvent             = "event"
-	BlobRefOwnerCheckpoint        = "checkpoint"
-	BlobRefOwnerFlowNode          = "flow_node"
-	BlobRefOwnerPromptQueue       = "prompt_queue"
-	BlobRefOwnerSwarmEntry        = "swarm_entry"
-	BlobRefOwnerSwarmMember       = "swarm_member"
-	BlobRefOwnerPromptDraft       = "prompt_draft"
-	BlobRefOwnerHandoffCard       = "handoff_card"
-	BlobRefOwnerKnowledgeProposal = "knowledge_proposal"
-)
-
-// eventBlobRefOwnerID renders the blob_refs.owner_id of an events row.
-func eventBlobRefOwnerID(seq int64) string { return strconv.FormatInt(seq, 10) }
-
-// checkpointBlobRefOwnerID renders the blob_refs.owner_id of a checkpoints row.
-func checkpointBlobRefOwnerID(sessionID string, turnSeq int) string {
-	return sessionID + "#" + strconv.Itoa(turnSeq)
-}
-
-// flowNodeBlobRefOwnerID renders the blob_refs.owner_id of a flow_nodes row.
-func flowNodeBlobRefOwnerID(runID, nodeID string) string { return runID + "#" + nodeID }
-
-// swarmMemberBlobRefOwnerID renders the blob_refs.owner_id of a swarm_members row.
-func swarmMemberBlobRefOwnerID(runID, memberID string) string { return runID + "#" + memberID }
-
-// ExtractNormalizedSHA256Refs scans inputs for bare 64-hex digests plus "sha256:<hex>" and
-// "cas:sha256:<hex>" references and returns normalized bare lowercase digests in first-seen
-// order. It works on arbitrary scalar columns, JSON arrays, and free-form text columns, which
-// is what the blob_refs ledger backfill and per-write synchronization require.
-func ExtractNormalizedSHA256Refs(inputs ...string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	for _, input := range inputs {
-		if input == "" {
-			continue
-		}
-		runStart := -1
-		for i := 0; i <= len(input); i++ {
-			isHex := false
-			if i < len(input) {
-				c := input[i]
-				isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-			}
-			if isHex {
-				if runStart < 0 {
-					runStart = i
-				}
-				continue
-			}
-			if runStart >= 0 {
-				if i-runStart == 64 {
-					norm, err := blobs.NormalizeSHA256Hex(strings.ToLower(input[runStart:i]))
-					if err == nil && !seen[norm] {
-						seen[norm] = true
-						out = append(out, norm)
-					}
-				}
-				runStart = -1
-			}
-		}
-	}
-	return out
-}
-
-// SyncBlobRefsTx replaces every blob_refs row owned by (ownerKind, ownerID) with the normalized
-// digests extracted from rawRefs that exist in attachments. It is idempotent and safe to call
-// alongside the schema triggers, which maintain the same rows for table-local blob columns.
-func SyncBlobRefsTx(ctx context.Context, tx *sql.Tx, ownerKind, ownerID string, rawRefs []string, createdAt int64) error {
-	if tx == nil {
-		return errors.New("db: nil tx")
-	}
-	if ownerKind == "" || ownerID == "" {
-		return errors.New("db: empty blob_refs owner")
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM blob_refs WHERE owner_kind = ? AND owner_id = ?;`,
-		ownerKind, ownerID,
-	); err != nil {
-		return fmt.Errorf("db: clear blob_refs for %s/%s: %w", ownerKind, ownerID, err)
-	}
-	for _, sha := range ExtractNormalizedSHA256Refs(rawRefs...) {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
-			SELECT ?, ?, ?, ?
-			WHERE EXISTS (SELECT 1 FROM attachments WHERE sha256 = ?);`,
-			sha, ownerKind, ownerID, createdAt, sha,
-		); err != nil {
-			return fmt.Errorf("db: insert blob_refs %s for %s/%s: %w", sha, ownerKind, ownerID, err)
-		}
-	}
-	return nil
-}
 
 // NormalizeHashListJSON normalizes each SHA-256 reference to bare 64-char lowercase hex
 // and encodes the result as a JSON string array.
@@ -190,9 +92,6 @@ func (s *Store) UpdateCheckpointChangedFiles(ctx context.Context, sessionID stri
 	); err != nil {
 		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
 	}
-	if err := resyncEventShortTokensForTurnTx(ctx, tx, sessionID, turnSeq, changedFilesText); err != nil {
-		return err
-	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit UpdateCheckpointChangedFiles tx: %w", err)
 	}
@@ -262,17 +161,6 @@ func (s *Store) UpsertCheckpointAutonomousDecisions(
 	); err != nil {
 		return fmt.Errorf("db: upsert checkpoint autonomous decisions: %w", err)
 	}
-	var manifest, evidence sql.NullString
-	if err := tx.QueryRowContext(ctx,
-		`SELECT visual_manifest_sha256, evidence_blob_hashes_json FROM checkpoints WHERE session_id = ? AND turn_seq = ?;`,
-		sessionID, turnSeq,
-	).Scan(&manifest, &evidence); err != nil {
-		return fmt.Errorf("db: reload checkpoint blob refs: %w", err)
-	}
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerCheckpoint, checkpointBlobRefOwnerID(sessionID, turnSeq),
-		[]string{manifest.String, evidence.String, trimmed}, createdAt); err != nil {
-		return err
-	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit UpsertCheckpointAutonomousDecisions tx: %w", err)
 	}
@@ -334,13 +222,6 @@ func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) (retE
 		cp.ChangedFilesText, cp.SessionID, cp.TurnSeq,
 	); err != nil {
 		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
-	}
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerCheckpoint, checkpointBlobRefOwnerID(cp.SessionID, cp.TurnSeq),
-		[]string{visualSHA.String, evidenceJSON}, cp.CreatedAt); err != nil {
-		return err
-	}
-	if err := resyncEventShortTokensForTurnTx(ctx, tx, cp.SessionID, cp.TurnSeq, cp.ChangedFilesText); err != nil {
-		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit UpsertCheckpoint tx: %w", err)
@@ -428,13 +309,6 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 	); err != nil {
 		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
 	}
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerCheckpoint, checkpointBlobRefOwnerID(cp.SessionID, cp.TurnSeq),
-		[]string{visualSHA.String, evidenceJSON}, cp.CreatedAt); err != nil {
-		return err
-	}
-	if err := resyncEventShortTokensForTurnTx(ctx, tx, cp.SessionID, cp.TurnSeq, cp.ChangedFilesText); err != nil {
-		return err
-	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit UpsertTurnCheckpoint tx: %w", err)
 	}
@@ -442,8 +316,7 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 }
 
 // UpdateCheckpointVisualEvidence updates checkpoints.visual_manifest_sha256,
-// evidence_blob_hashes_json, and verification_status with canonical bare 64-hex digests and
-// re-synchronizes the checkpoint's blob_refs rows in the same transaction.
+// evidence_blob_hashes_json, and verification_status with canonical bare 64-hex digests.
 func (s *Store) UpdateCheckpointVisualEvidence(
 	ctx context.Context,
 	sessionID string,
@@ -451,7 +324,7 @@ func (s *Store) UpdateCheckpointVisualEvidence(
 	manifestSHA256 *string,
 	evidenceBlobHashes []string,
 	verificationStatus string,
-) (retErr error) {
+) error {
 	var manifestPtr *string
 	if manifestSHA256 != nil && *manifestSHA256 != "" {
 		norm, err := blobs.NormalizeSHA256Hex(*manifestSHA256)
@@ -464,37 +337,13 @@ func (s *Store) UpdateCheckpointVisualEvidence(
 	if err != nil {
 		return err
 	}
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("db: begin UpdateCheckpointVisualEvidence tx: %w", err)
-	}
-	defer rollbackInto(tx, &retErr)
-
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := s.writer.ExecContext(ctx, `
 		UPDATE checkpoints
 		SET visual_manifest_sha256 = ?, evidence_blob_hashes_json = ?, verification_status = ?
 		WHERE session_id = ? AND turn_seq = ?;`,
 		manifestPtr, hashesJSON, verificationStatus, sessionID, turnSeq,
 	); err != nil {
 		return fmt.Errorf("db: update checkpoint visual evidence: %w", err)
-	}
-	var createdAt int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT created_at FROM checkpoints WHERE session_id = ? AND turn_seq = ?;`,
-		sessionID, turnSeq,
-	).Scan(&createdAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("db: query checkpoint created_at: %w", err)
-	}
-	manifest := ""
-	if manifestPtr != nil {
-		manifest = *manifestPtr
-	}
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerCheckpoint, checkpointBlobRefOwnerID(sessionID, turnSeq),
-		[]string{manifest, hashesJSON}, createdAt); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("db: commit UpdateCheckpointVisualEvidence tx: %w", err)
 	}
 	return nil
 }
@@ -510,39 +359,27 @@ type PromptQueueRecord struct {
 	CreatedAt        int64
 }
 
-// InsertPromptQueueItem inserts a prompt_queue row normalizing attachment_hashes to bare 64-hex,
-// computing position atomically inside the writer SQL statement as COALESCE(MAX(position), 0) + 1,
-// and registering the attachment digests in blob_refs within the same transaction.
-func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecord) (retErr error) {
+// InsertPromptQueueItem inserts a prompt_queue row normalizing attachment_hashes to bare 64-hex
+// and computing position atomically inside the writer SQL statement as COALESCE(MAX(position), 0) + 1.
+func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecord) error {
 	hashesJSON, err := NormalizeHashListJSON(item.AttachmentHashes)
 	if err != nil {
 		return err
 	}
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("db: begin InsertPromptQueueItem tx: %w", err)
-	}
-	defer rollbackInto(tx, &retErr)
-
-	if _, err := tx.ExecContext(ctx, `
+	if _, err := s.writer.ExecContext(ctx, `
 		INSERT INTO prompt_queue(id, session_id, mode, content, attachment_hashes, position, created_at)
 		VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM prompt_queue WHERE session_id = ?), ?);`,
 		item.ID, item.SessionID, item.Mode, item.Content, hashesJSON, item.SessionID, item.CreatedAt,
 	); err != nil {
 		return fmt.Errorf("db: insert prompt_queue: %w", err)
 	}
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerPromptQueue, item.ID, []string{hashesJSON}, item.CreatedAt); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("db: commit InsertPromptQueueItem tx: %w", err)
-	}
 	return nil
 }
 
-// GCUnreferencedBlobs deletes attachments older than graceSec that are absent from the
-// normalized blob_refs ledger (which every blob-bearing table maintains through triggers and
-// SyncBlobRefsTx) and removes their CAS files.
+// GCUnreferencedBlobs deletes attachments older than graceSec that are absent from all
+// live reference sources (including events.payload_json attachment_hashes, flow_nodes.visual_manifest_sha256,
+// swarm_entries.payload_blob_sha256, and swarm_members.spilled_blob_hashes_json)
+// and removes their files.
 func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64) (deleted int, retErr error) {
 	cutoff := nowUnix - graceSec
 	tx, err := s.writer.BeginTx(ctx, nil)
@@ -557,7 +394,37 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 	}
 	const unrefCond = `
 		a.created_at < ?
-		AND NOT EXISTS (SELECT 1 FROM blob_refs br WHERE br.sha256 = a.sha256)`
+		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.payload_blob_sha256 = a.sha256)
+		AND NOT EXISTS (
+			SELECT 1 FROM events e
+			WHERE e.payload_json IS NOT NULL
+			  AND json_valid(e.payload_json)
+			  AND json_type(e.payload_json, '$.attachment_hashes') = 'array'
+			  AND EXISTS (
+				SELECT 1 FROM json_each(
+					CASE WHEN json_valid(e.payload_json) AND json_type(e.payload_json, '$.attachment_hashes') = 'array'
+					     THEN e.payload_json ELSE '{}' END,
+					'$.attachment_hashes'
+				) j WHERE j.value = a.sha256
+			  )
+		)
+		AND NOT EXISTS (SELECT 1 FROM checkpoints c WHERE c.visual_manifest_sha256 = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM checkpoints c, json_each(c.evidence_blob_hashes_json) j WHERE j.value = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM flow_nodes fn WHERE fn.visual_manifest_sha256 = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM prompt_queue pq, json_each(pq.attachment_hashes) j WHERE j.value = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM swarm_entries se WHERE se.payload_blob_sha256 = a.sha256)
+		AND NOT EXISTS (
+			SELECT 1 FROM swarm_members sm
+			WHERE sm.spilled_blob_hashes_json IS NOT NULL
+			  AND json_valid(sm.spilled_blob_hashes_json)
+			  AND json_type(sm.spilled_blob_hashes_json) = 'array'
+			  AND EXISTS (
+				SELECT 1 FROM json_each(
+					CASE WHEN json_valid(sm.spilled_blob_hashes_json) AND json_type(sm.spilled_blob_hashes_json) = 'array'
+					     THEN sm.spilled_blob_hashes_json ELSE '[]' END
+				) j WHERE j.value = a.sha256
+			  )
+		)`
 
 	rows, err := tx.QueryContext(ctx,
 		`SELECT a.sha256, a.storage_rel_path FROM attachments a WHERE `+unrefCond+`;`,
@@ -616,13 +483,11 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 }
 
 // collectProtectedBlobHashes returns every SHA-256 that orphan-file GC must never unlink:
-// rows in attachments, every digest in the blob_refs ledger, every hash referenced by a live
-// reference source column, and every digest embedded in the free-form prompt_drafts,
-// handoff_cards, and knowledge_proposals text columns.
+// rows in attachments plus every hash referenced by a live reference source. It mirrors the
+// reference protection in GCUnreferencedBlobs.
 func (s *Store) collectProtectedBlobHashes(ctx context.Context) (map[string]bool, error) {
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT sha256 FROM attachments
-		UNION SELECT sha256 FROM blob_refs
 		UNION SELECT payload_blob_sha256 FROM events WHERE payload_blob_sha256 IS NOT NULL
 		UNION SELECT visual_manifest_sha256 FROM checkpoints WHERE visual_manifest_sha256 IS NOT NULL
 		UNION SELECT visual_manifest_sha256 FROM flow_nodes WHERE visual_manifest_sha256 IS NOT NULL
@@ -674,46 +539,13 @@ func (s *Store) collectProtectedBlobHashes(ctx context.Context) (map[string]bool
 	if cerr := rows.Close(); cerr != nil {
 		return nil, fmt.Errorf("db: close protected blob hash rows: %w", cerr)
 	}
-	// prompt_drafts.payload_json, handoff_cards.card_json, and the knowledge_proposals text
-	// columns may embed bare or prefixed digests anywhere, so scan them in Go.
-	textRows, err := s.reader.QueryContext(ctx, `
-		SELECT payload_json FROM prompt_drafts
-		UNION ALL SELECT card_json FROM handoff_cards
-		UNION ALL SELECT title || ' ' || cue || ' ' || lesson || ' ' || evidence_json || ' ' ||
-		                 proposed_content || ' ' || target_path || ' ' || lint_report || ' ' ||
-		                 critic_notes || ' ' || adjudication_json
-		         FROM knowledge_proposals;`)
-	if err != nil {
-		return nil, fmt.Errorf("db: query protected blob text refs: %w", err)
-	}
-	for textRows.Next() {
-		var text sql.NullString
-		if serr := textRows.Scan(&text); serr != nil {
-			cerr := textRows.Close()
-			return nil, errors.Join(fmt.Errorf("db: scan protected blob text ref: %w", serr), cerr)
-		}
-		if !text.Valid || text.String == "" {
-			continue
-		}
-		for _, sha := range ExtractNormalizedSHA256Refs(text.String) {
-			known[sha] = true
-		}
-	}
-	if rerr := textRows.Err(); rerr != nil {
-		cerr := textRows.Close()
-		return nil, errors.Join(fmt.Errorf("db: iterate protected blob text refs: %w", rerr), cerr)
-	}
-	if cerr := textRows.Close(); cerr != nil {
-		return nil, fmt.Errorf("db: close protected blob text ref rows: %w", cerr)
-	}
 	return known, nil
 }
 
 // isBlobHashReferenced reports whether sha is still referenced by any live CAS reference
-// source covered by collectProtectedBlobHashes (attachments, blob_refs, events payload
-// blob/attachment hashes, checkpoints, flow_nodes, prompt_queue, swarm_entries, swarm_members,
-// and the prompt_drafts/handoff_cards/knowledge_proposals text columns). It is used as an
-// immediate pre-unlink re-check in GCOrphanedBlobFiles so a reference recorded after the
+// source covered by collectProtectedBlobHashes (attachments, events payload blob/attachment
+// hashes, checkpoints, flow_nodes, prompt_queue, swarm_entries, swarm_members). It is used as
+// an immediate pre-unlink re-check in GCOrphanedBlobFiles so a reference recorded after the
 // protection snapshot can never lose its blob file.
 func (s *Store) isBlobHashReferenced(ctx context.Context, sha string) (bool, error) {
 	if strings.TrimSpace(sha) == "" {
@@ -721,16 +553,7 @@ func (s *Store) isBlobHashReferenced(ctx context.Context, sha string) (bool, err
 	}
 	rows, err := s.writer.QueryContext(ctx, `
 		SELECT 1 WHERE EXISTS (SELECT 1 FROM attachments WHERE sha256 = ?1)
-		OR EXISTS (SELECT 1 FROM blob_refs WHERE sha256 = ?1)
 		OR EXISTS (SELECT 1 FROM events WHERE payload_blob_sha256 = ?1)
-		OR EXISTS (SELECT 1 FROM prompt_drafts WHERE instr(lower(payload_json), ?1) > 0)
-		OR EXISTS (SELECT 1 FROM handoff_cards WHERE instr(lower(card_json), ?1) > 0)
-		OR EXISTS (
-			SELECT 1 FROM knowledge_proposals
-			WHERE instr(lower(title || ' ' || cue || ' ' || lesson || ' ' || evidence_json || ' ' ||
-			                 proposed_content || ' ' || target_path || ' ' || lint_report || ' ' ||
-			                 critic_notes || ' ' || adjudication_json), ?1) > 0
-		)
 		OR EXISTS (SELECT 1 FROM checkpoints WHERE visual_manifest_sha256 = ?1)
 		OR EXISTS (SELECT 1 FROM flow_nodes WHERE visual_manifest_sha256 = ?1)
 		OR EXISTS (SELECT 1 FROM swarm_entries WHERE payload_blob_sha256 = ?1)

@@ -2,7 +2,6 @@ package gate
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -214,34 +213,6 @@ type probeHandoffCardPayload struct {
 	QuickReplies []probeQuickReply `json:"quick_replies"`
 }
 
-// insertHandoffCardWithBlobRefsTx inserts a pending handoff card and synchronizes its blob_refs
-// ledger rows from the free-form card_json payload inside the same writer transaction, so CAS
-// blobs referenced anywhere in the card payload are never garbage collected.
-func insertHandoffCardWithBlobRefsTx(ctx context.Context, store *db.Store, cardID, sessionID, cardJSON string, createdAt int64) (retErr error) {
-	tx, err := store.Writer().BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("gate: begin handoff card tx: %w", err)
-	}
-	defer func() {
-		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-			retErr = errors.Join(retErr, fmt.Errorf("gate: rollback handoff card tx: %w", rerr))
-		}
-	}()
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO handoff_cards(id, session_id, status, card_json, created_at) VALUES (?, ?, 'pending', ?, ?);`,
-		cardID, sessionID, cardJSON, createdAt,
-	); err != nil {
-		return fmt.Errorf("gate: insert handoff card %s: %w", cardID, err)
-	}
-	if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerHandoffCard, cardID, []string{cardJSON}, createdAt); serr != nil {
-		return serr
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("gate: commit handoff card tx: %w", err)
-	}
-	return nil
-}
-
 func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID string, turnSeq int, probeName, preApplyRef, reason string) string {
 	cardID := ulid.Make().String()
 	nowUnix := g.clock.Now().Unix()
@@ -274,7 +245,10 @@ func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID string,
 		return ""
 	}
 	if g.store != nil && sessionID != "" {
-		if err := insertHandoffCardWithBlobRefsTx(ctx, g.store, cardID, sessionID, string(raw), nowUnix); err != nil {
+		if _, err := g.store.Writer().ExecContext(ctx,
+			`INSERT INTO handoff_cards(id, session_id, status, card_json, created_at) VALUES (?, ?, 'pending', ?, ?);`,
+			cardID, sessionID, string(raw), nowUnix,
+		); err != nil {
 			return ""
 		}
 		payloadStr := string(raw)

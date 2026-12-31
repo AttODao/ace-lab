@@ -8,9 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,14 +15,6 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/oklog/ulid/v2"
 )
-
-// ErrDirtyWorktreeOffloadRejected is returned when execution.dirty_worktree_policy is
-// "reject" and the offload request targets a git worktree with uncommitted changes.
-var ErrDirtyWorktreeOffloadRejected = errors.New("gate: dirty worktree rejected for remote offload")
-
-// dirtyWorktreeProbeTimeout bounds the read-only `git status --porcelain` probe used by the
-// dirty-worktree offload safety contract.
-const dirtyWorktreeProbeTimeout = 10 * time.Second
 
 // HttpOffloadBroker implements the HTTP offload lease broker API (GET /v1/status, POST /v1/leases,
 // ttl_sec/3 POST /v1/leases/{id}/heartbeat, DELETE /v1/leases/{id}) and offload CLI execution.
@@ -39,9 +28,6 @@ type HttpOffloadBroker struct {
 
 	mu   sync.Mutex
 	jobs map[string]*trackedJob
-	// localFallback serves dirty-worktree_policy = "fallback_local" requests without ever
-	// contacting the broker. It is built lazily from cfg when no explicit fallback is wired.
-	localFallback ExecutionBackend
 }
 
 // OffloadOption configures HttpOffloadBroker.
@@ -86,13 +72,6 @@ func WithOffloadSIGTERMGrace(d time.Duration) OffloadOption {
 			b.sigtermGrace = d
 		}
 	}
-}
-
-// WithOffloadLocalFallback injects the local executor used when
-// execution.dirty_worktree_policy is "fallback_local" and the request targets a dirty git
-// worktree. A nil fallback lazily constructs a NewLocalExecutor from the broker config.
-func WithOffloadLocalFallback(local ExecutionBackend) OffloadOption {
-	return func(b *HttpOffloadBroker) { b.localFallback = local }
 }
 
 // NewHttpOffloadBroker constructs an HttpOffloadBroker from cfg.
@@ -176,17 +155,10 @@ func (b *HttpOffloadBroker) Shutdown(ctx context.Context) error {
 // SubmitOrRun acquires an HTTP offload lease (handling 423/503/WoL), heartbeats at ttl_sec/3,
 // executes offload_command -- sh -lc <cmd>, classifies exit codes 75/78/255 as infra_error,
 // and synchronously releases the lease before returning.
-//
-// Before any broker HTTP call it enforces execution.dirty_worktree_policy: a dirty git
-// worktree either falls back to the local executor or is rejected outright, in both cases
-// with zero lease acquisitions.
 func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {
 	if strings.TrimSpace(req.Cmd) == "" {
 		err := errors.New("gate: empty offload command")
 		return ExecOutcome{Status: ExecStatusFailed, Err: err}, err
-	}
-	if out, handled, derr := b.applyDirtyWorktreePolicy(ctx, req); handled {
-		return out, derr
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(b.cfg.OffloadBrokerURL), "/")
 	if baseURL == "" {
@@ -300,7 +272,7 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 		jobID,
 		req.WorktreePath,
 		argv,
-		offloadWorkspaceEnv(req),
+		req.Env,
 		b.clock,
 		time.Duration(b.cfg.ActivityTimeoutS)*time.Second,
 		0,
@@ -321,105 +293,6 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 		return out, context.Canceled
 	}
 	return out, nil
-}
-
-// offloadWorkspaceEnv returns the environment handed to the remote offload command. It always
-// carries explicit workspace metadata (ACE_WORKTREE_PATH, ACE_SESSION_ID) so the remote side
-// never has to infer the workspace from the command line.
-func offloadWorkspaceEnv(req ExecRequest) map[string]string {
-	env := make(map[string]string, len(req.Env)+2)
-	for k, v := range req.Env {
-		env[k] = v
-	}
-	env["ACE_WORKTREE_PATH"] = strings.TrimSpace(req.WorktreePath)
-	env["ACE_SESSION_ID"] = strings.TrimSpace(req.SessionID)
-	return env
-}
-
-// applyDirtyWorktreePolicy enforces execution.dirty_worktree_policy for a request whose
-// WorktreePath is a git worktree with uncommitted changes. handled=false means the caller
-// must continue with the normal remote lease and offload execution path.
-//
-// A dirty worktree AND an inconclusive probe (broken .git, git failure, timeout) are both
-// treated as "not safe to offload", so a remote lease is never consumed for a worktree whose
-// state is unknown. Neither branch performs any broker HTTP call.
-func (b *HttpOffloadBroker) applyDirtyWorktreePolicy(ctx context.Context, req ExecRequest) (ExecOutcome, bool, error) {
-	switch b.cfg.EffectiveOffloadDirtyWorktreePolicy() {
-	case config.OffloadDirtyWorktreePolicyFallbackLocal, config.OffloadDirtyWorktreePolicyReject:
-	default:
-		return ExecOutcome{}, false, nil
-	}
-	worktreePath := strings.TrimSpace(req.WorktreePath)
-	if worktreePath == "" {
-		return ExecOutcome{}, false, nil
-	}
-	dirty, known := isDirtyGitWorktree(ctx, worktreePath)
-	if known && !dirty {
-		return ExecOutcome{}, false, nil
-	}
-	if b.cfg.EffectiveOffloadDirtyWorktreePolicy() == config.OffloadDirtyWorktreePolicyFallbackLocal {
-		out, err := b.localFallbackBackend().SubmitOrRun(ctx, req)
-		return out, true, err
-	}
-	return ExecOutcome{
-		JobID:       req.JobID,
-		Status:      ExecStatusInfraError,
-		InfraReason: ErrDirtyWorktreeOffloadRejected.Error(),
-		InfraError:  true,
-		ErrSummary:  ErrDirtyWorktreeOffloadRejected.Error() + ": " + worktreePath,
-		Err:         ErrDirtyWorktreeOffloadRejected,
-	}, true, ErrDirtyWorktreeOffloadRejected
-}
-
-// localFallbackBackend returns the injected local fallback executor, lazily constructing a
-// NewLocalExecutor from the broker configuration when none was wired.
-func (b *HttpOffloadBroker) localFallbackBackend() ExecutionBackend {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.localFallback == nil {
-		b.localFallback = NewLocalExecutor(b.cfg)
-	}
-	return b.localFallback
-}
-
-// isDirtyGitWorktree reports whether worktreePath is a git worktree with uncommitted changes.
-// known=false means the probe could not determine the state: a `.git` marker exists (so the
-// directory is meant to be a git worktree) but `git status` failed or timed out. Callers fail
-// closed on an unknown probe instead of silently offloading a worktree whose state is unknown.
-// A directory with no `.git` marker in its ancestor chain is not a git worktree at all and is
-// reported as clean-and-known.
-func isDirtyGitWorktree(ctx context.Context, worktreePath string) (dirty bool, known bool) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if !hasGitWorktreeMarker(worktreePath) {
-		return false, true
-	}
-	gctx, cancel := context.WithTimeout(ctx, dirtyWorktreeProbeTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(gctx, "git", "status", "--porcelain")
-	cmd.Dir = worktreePath
-	out, err := cmd.Output()
-	if err != nil {
-		return false, false
-	}
-	return strings.TrimSpace(string(out)) != "", true
-}
-
-// hasGitWorktreeMarker reports whether worktreePath or one of its ancestors carries a `.git`
-// entry, which is a directory in a primary checkout and a file in a linked worktree.
-func hasGitWorktreeMarker(worktreePath string) bool {
-	dir := filepath.Clean(worktreePath)
-	for {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return true
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false
-		}
-		dir = parent
-	}
 }
 
 func (b *HttpOffloadBroker) acquireLeaseWithWoL(

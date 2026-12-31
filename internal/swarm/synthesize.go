@@ -18,7 +18,6 @@ import (
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/mcp"
-	"github.com/AttODao/ace-lab/internal/ship"
 )
 
 const (
@@ -99,44 +98,13 @@ func SynthesizeDigestWithPolicy(
 	preSctx SharedContext,
 	allowRead func(absPath string) bool,
 ) (Digest, map[int64]string) {
-	return SynthesizeDigestWithOptions(ctx, run, members, entries, preSctx, SynthesizeOptions{AllowRead: allowRead})
-}
-
-// SynthesizeOptions carries optional zero-cost accelerators for SynthesizeDigestWithOptions.
-type SynthesizeOptions struct {
-	// AllowRead, when non-nil, gates every workspace file open.
-	AllowRead func(absPath string) bool
-	// DeltaSnapshot optionally supplies a pre-captured ship.WorktreeDeltaSnapshot so Go
-	// enclosing-symbol lookup reuses its bounded AST symbol cache instead of re-parsing each
-	// .go file, and drift detection reuses its HEAD SHA instead of re-running git rev-parse.
-	DeltaSnapshot *ship.WorktreeDeltaSnapshot
-	// PreSnapshotFingerprint is the DeltaSnapshot.WorkspaceFingerprint captured before the
-	// swarm run. When set, drift detection compares it against the current snapshot fingerprint
-	// with zero git subprocesses.
-	PreSnapshotFingerprint string
-}
-
-// SynthesizeDigestWithOptions behaves like SynthesizeDigestWithPolicy while optionally reusing
-// a shared ship.WorktreeDeltaSnapshot for Go AST symbol lookup and workspace drift detection.
-// Without a snapshot the behavior is identical to SynthesizeDigestWithPolicy.
-func SynthesizeDigestWithOptions(
-	ctx context.Context,
-	run RunRow,
-	members []MemberRow,
-	entries []mcp.SwarmBoardEntry,
-	preSctx SharedContext,
-	opts SynthesizeOptions,
-) (Digest, map[int64]string) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	allowRead := opts.AllowRead
 	worktreePath := strings.TrimSpace(run.WorktreePath)
 	if worktreePath == "" {
 		worktreePath = strings.TrimSpace(preSctx.WorktreePath)
 	}
-	// symbolSource resolves Go enclosing symbols, preferring the shared snapshot AST cache.
-	symbolSource := newGoSymbolSource(opts.DeltaSnapshot, worktreePath)
 
 	anchorMembers := make(map[string]bool)
 	var (
@@ -190,7 +158,7 @@ func SynthesizeDigestWithOptions(
 	for _, e := range entries {
 		switch e.EntryKind {
 		case EntryFinding:
-			vf := verifyFindingEntry(worktreePath, e, run.DiffRef, fileCache, allowRead, symbolSource)
+			vf := verifyFindingEntry(worktreePath, e, run.DiffRef, fileCache, allowRead)
 			findings = append(findings, vf)
 			findingBySeq[e.Seq] = vf
 			verStatuses[e.Seq] = vf.verifyStatus
@@ -199,7 +167,7 @@ func SynthesizeDigestWithOptions(
 		}
 	}
 
-	sawAnchorAdj := applyAdjudications(worktreePath, adjudications, anchorMembers, findings, findingBySeq, fileCache, allowRead, symbolSource)
+	sawAnchorAdj := applyAdjudications(worktreePath, adjudications, anchorMembers, findings, findingBySeq, fileCache, allowRead)
 	for _, vf := range findings {
 		verStatuses[vf.entry.Seq] = vf.verifyStatus
 	}
@@ -210,7 +178,7 @@ func SynthesizeDigestWithOptions(
 	var drifted bool
 	var driftWarning string
 	if worktreePath != "" && (strings.TrimSpace(preSctx.BaseHeadSHA) != "" || strings.TrimSpace(preSctx.DirtyFingerprint) != "") {
-		curHead, curDirty := currentWorkspaceFingerprint(ctx, worktreePath, preSctx, opts)
+		curHead, curDirty := ComputeWorkspaceFingerprint(ctx, worktreePath)
 		headChanged := strings.TrimSpace(preSctx.BaseHeadSHA) != "" && curHead != strings.TrimSpace(preSctx.BaseHeadSHA)
 		dirtyChanged := strings.TrimSpace(preSctx.DirtyFingerprint) != "" && curDirty != strings.TrimSpace(preSctx.DirtyFingerprint)
 		if headChanged || dirtyChanged {
@@ -401,19 +369,19 @@ func loadGitShowFile(
 
 // applyCachedFileVerification derives verification status and enclosing-symbol bucket from a
 // loaded file snapshot (working tree or git history).
-func applyCachedFileVerification(vf *verifiedFinding, cf *cachedDiskFile, entry mcp.SwarmBoardEntry, symbols *goSymbolSource) {
+func applyCachedFileVerification(vf *verifiedFinding, cf *cachedDiskFile, entry mcp.SwarmBoardEntry) {
 	if cf.truncated && max(entry.LineStart, entry.LineEnd) > len(cf.lines) {
 		vf.verifyStatus = VerifyUnverified
 	} else {
 		vf.verifyStatus = verifySnippetAndLines(cf, entry.LineStart, entry.LineEnd, entry.EvidenceSnippet)
 	}
-	goSym := symbols.enclosingSymbol(cf, vf.normPath, entry.LineStart)
+	goSym := extractGoEnclosingSymbol(cf, vf.normPath, entry.LineStart)
 	if goSym != "" {
 		vf.displaySym = goSym
 		vf.symbolBucket = goSym
 	} else {
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(symbols, vf.normPath, cf, entry.LineStart, entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, cf, entry.LineStart, entry.Symbol)
 	}
 }
 
@@ -426,7 +394,6 @@ func verifyFindingViaGitShow(
 	cache map[string]*cachedDiskFile,
 	allowRead func(absPath string) bool,
 	entry mcp.SwarmBoardEntry,
-	symbols *goSymbolSource,
 ) {
 	diskStatus := vf.verifyStatus
 	if diskStatus != VerifyFileMissing && diskStatus != VerifySnippetMismatch {
@@ -450,7 +417,7 @@ func verifyFindingViaGitShow(
 		normCat:      vf.normCat,
 		verifyStatus: VerifyUnverified,
 	}
-	applyCachedFileVerification(probe, gitCF, entry, symbols)
+	applyCachedFileVerification(probe, gitCF, entry)
 	switch {
 	case probe.verifyStatus == VerifyVerified:
 		vf.verifyStatus = VerifyVerified
@@ -464,7 +431,7 @@ func verifyFindingViaGitShow(
 	}
 }
 
-func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef string, cache map[string]*cachedDiskFile, allowRead func(absPath string) bool, symbols *goSymbolSource) *verifiedFinding {
+func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef string, cache map[string]*cachedDiskFile, allowRead func(absPath string) bool) *verifiedFinding {
 	rawPath := strings.TrimSpace(entry.FilePath)
 	vf := &verifiedFinding{
 		entry:        entry,
@@ -473,14 +440,14 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef 
 	}
 	if rawPath == "" {
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(symbols, "", nil, entry.LineStart, entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket("", nil, entry.LineStart, entry.Symbol)
 		return vf
 	}
 	if strings.TrimSpace(worktreePath) == "" {
 		vf.normPath = normalizeFallbackPath(rawPath)
 		vf.verifyStatus = VerifyUnverified
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(symbols, vf.normPath, nil, entry.LineStart, entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
 		return vf
 	}
 
@@ -489,8 +456,8 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef 
 		vf.normPath = normalizeFallbackPath(rawPath)
 		vf.verifyStatus = VerifyFileMissing
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(symbols, vf.normPath, nil, entry.LineStart, entry.Symbol)
-		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, "", "", "", cache, allowRead, entry, symbols)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, "", "", "", cache, allowRead, entry)
 		return vf
 	}
 	vf.normPath = normRel
@@ -498,7 +465,7 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef 
 	if !isReadAllowed(allowRead, absPath, logicalPath) {
 		vf.verifyStatus = VerifyUnverified
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(symbols, vf.normPath, nil, entry.LineStart, entry.Symbol)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
 		return vf
 	}
 
@@ -506,14 +473,14 @@ func verifyFindingEntry(worktreePath string, entry mcp.SwarmBoardEntry, diffRef 
 	if err != nil {
 		vf.verifyStatus = VerifyFileMissing
 		vf.displaySym = strings.TrimSpace(entry.Symbol)
-		vf.symbolBucket = resolveSymbolBucket(symbols, vf.normPath, nil, entry.LineStart, entry.Symbol)
-		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, absPath, logicalPath, normRel, cache, allowRead, entry, symbols)
+		vf.symbolBucket = resolveSymbolBucket(vf.normPath, nil, entry.LineStart, entry.Symbol)
+		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, absPath, logicalPath, normRel, cache, allowRead, entry)
 		return vf
 	}
 
-	applyCachedFileVerification(vf, cf, entry, symbols)
+	applyCachedFileVerification(vf, cf, entry)
 	if vf.verifyStatus == VerifySnippetMismatch {
-		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, absPath, logicalPath, normRel, cache, allowRead, entry, symbols)
+		verifyFindingViaGitShow(vf, worktreePath, diffRef, rawPath, absPath, logicalPath, normRel, cache, allowRead, entry)
 	}
 	return vf
 }
@@ -718,9 +685,9 @@ func normalizeTitleKey(title string) string {
 	return strings.ToLower(normalizeWS(title))
 }
 
-func resolveSymbolBucket(symbols *goSymbolSource, normPath string, cf *cachedDiskFile, lineStart int, rawSymbol string) string {
+func resolveSymbolBucket(normPath string, cf *cachedDiskFile, lineStart int, rawSymbol string) string {
 	if cf != nil && normPath != "" {
-		if goSym := symbols.enclosingSymbol(cf, normPath, lineStart); goSym != "" {
+		if goSym := extractGoEnclosingSymbol(cf, normPath, lineStart); goSym != "" {
 			return goSym
 		}
 	}
@@ -731,107 +698,6 @@ func resolveSymbolBucket(symbols *goSymbolSource, normPath string, cf *cachedDis
 		lineStart = 0
 	}
 	return fmt.Sprintf("L%d", (lineStart/10)*10)
-}
-
-// goSymbolSource resolves the enclosing Go declaration name for a line. When a
-// ship.WorktreeDeltaSnapshot is supplied its bounded, per-file cached AST symbol table answers
-// the lookup so repeated synthesis passes never re-parse the same .go file; when the snapshot
-// is absent, was captured for a different root, or does not cover the file, the historical
-// go/parser lookup runs unchanged.
-type goSymbolSource struct {
-	snap *ship.WorktreeDeltaSnapshot
-	root string
-}
-
-// newGoSymbolSource builds a snapshot-backed symbol source. It returns nil (which degrades to
-// the go/parser path) when no snapshot is supplied, no worktree path is known, or the snapshot
-// was captured for a different worktree root.
-func newGoSymbolSource(snap *ship.WorktreeDeltaSnapshot, worktreePath string) *goSymbolSource {
-	if snap == nil {
-		return nil
-	}
-	snapRoot := strings.TrimSpace(snap.WorktreePath)
-	wt := strings.TrimSpace(worktreePath)
-	if snapRoot == "" || wt == "" {
-		return nil
-	}
-	if filepath.Clean(snapRoot) != filepath.Clean(wt) {
-		return nil
-	}
-	return &goSymbolSource{snap: snap, root: filepath.Clean(wt)}
-}
-
-// enclosingSymbol returns the enclosing Go declaration name for lineStart in normPath,
-// preferring the snapshot symbol cache and falling back to go/parser parsing.
-func (s *goSymbolSource) enclosingSymbol(cf *cachedDiskFile, normPath string, lineStart int) string {
-	if s != nil && s.snap != nil && cf != nil && lineStart > 0 {
-		if sym := s.snapshotSymbol(normPath, lineStart); sym != "" {
-			return sym
-		}
-	}
-	return extractGoEnclosingSymbol(cf, normPath, lineStart)
-}
-
-// snapshotSymbol maps normPath onto a snapshot-relative path and returns the name of the Go
-// declaration covering lineStart. Any snapshot rejection (unsafe path, non-Go file, missing or
-// oversized file, parse failure) returns "" so the caller falls back to go/parser.
-func (s *goSymbolSource) snapshotSymbol(normPath string, lineStart int) string {
-	rel, ok := s.relativePath(normPath)
-	if !ok {
-		return ""
-	}
-	syms, err := s.snap.SymbolsForGoFile(rel)
-	if err != nil {
-		return ""
-	}
-	for _, sym := range syms {
-		if lineStart >= sym.StartLine && lineStart <= sym.EndLine {
-			return sym.Name
-		}
-	}
-	return ""
-}
-
-// relativePath converts a workspace-relative (or worktree-absolute) path into the slash path
-// the snapshot expects. Paths escaping the worktree root are rejected.
-func (s *goSymbolSource) relativePath(normPath string) (string, bool) {
-	p := strings.TrimSpace(normPath)
-	if p == "" {
-		return "", false
-	}
-	if filepath.IsAbs(p) {
-		rel, err := filepath.Rel(s.root, p)
-		if err != nil {
-			return "", false
-		}
-		p = rel
-	}
-	p = filepath.ToSlash(filepath.Clean(filepath.FromSlash(p)))
-	p = strings.TrimPrefix(p, "./")
-	if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") {
-		return "", false
-	}
-	return p, true
-}
-
-// currentWorkspaceFingerprint returns the HEAD SHA and dirty fingerprint used for post-run
-// drift detection. With a DeltaSnapshot the snapshot HEAD replaces the git rev-parse
-// subprocess, and a pre-run snapshot fingerprint replaces the legacy status/diff digest with
-// zero git calls; every other combination falls back to ComputeWorkspaceFingerprint so drift
-// detection stays byte-identical to the legacy behavior.
-func currentWorkspaceFingerprint(ctx context.Context, worktreePath string, preSctx SharedContext, opts SynthesizeOptions) (string, string) {
-	if opts.DeltaSnapshot != nil {
-		head := strings.TrimSpace(opts.DeltaSnapshot.HeadSHA)
-		if strings.TrimSpace(opts.PreSnapshotFingerprint) != "" {
-			return head, strings.TrimSpace(opts.DeltaSnapshot.WorkspaceFingerprint)
-		}
-		if strings.TrimSpace(preSctx.DirtyFingerprint) == "" {
-			return head, ""
-		}
-		_, dirty := ComputeWorkspaceFingerprint(ctx, worktreePath)
-		return head, dirty
-	}
-	return ComputeWorkspaceFingerprint(ctx, worktreePath)
 }
 
 func extractGoEnclosingSymbol(cf *cachedDiskFile, normPath string, lineStart int) string {
@@ -933,7 +799,6 @@ func applyAdjudications(
 	findingBySeq map[int64]*verifiedFinding,
 	fileCache map[string]*cachedDiskFile,
 	allowRead func(absPath string) bool,
-	symbols *goSymbolSource,
 ) bool {
 	if len(adjudications) == 0 {
 		return false
@@ -986,7 +851,7 @@ func applyAdjudications(
 					}
 				}
 			}
-			adjSym := resolveSymbolBucket(symbols, adjNormPath, cf, adj.LineStart, adj.Symbol)
+			adjSym := resolveSymbolBucket(adjNormPath, cf, adj.LineStart, adj.Symbol)
 			adjCat := normalizeCategory(adj.Category)
 
 			for _, vf := range findings {

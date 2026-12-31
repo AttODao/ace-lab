@@ -438,15 +438,9 @@ func loadAndMergePlugins(
 	rawProfiles *[]RawModelBehaviorProfile,
 	extraPluginDirs []string,
 ) ([]LoadedPlugin, bool, error) {
-	return loadAndMergePluginsWithOverrides(configDir, daemon, engines, routing, rawProfiles, extraPluginDirs, nil, nil)
+	return loadAndMergePluginsWithOverrides(configDir, daemon, engines, routing, rawProfiles, extraPluginDirs, nil)
 }
 
-// loadAndMergePluginsWithOverrides discovers drop-in plugins and merges every enabled plugin into
-// the in-memory configuration. Plugins that are disabled by their manifest or by pluginOverrides
-// are recorded in the returned LoadedPlugin list but never merged, so none of their engines, models,
-// hooks, probes, or commands are registered. When quarantine is non-nil, a plugin whose manifest
-// cannot be parsed or whose id collides with an already discovered plugin is skipped and recorded
-// in quarantine instead of failing the whole load; an explicitly disabled plugin is never re-enabled.
 func loadAndMergePluginsWithOverrides(
 	configDir string,
 	daemon *DaemonConfig,
@@ -455,7 +449,6 @@ func loadAndMergePluginsWithOverrides(
 	rawProfiles *[]RawModelBehaviorProfile,
 	extraPluginDirs []string,
 	pluginOverrides map[string]bool,
-	quarantine map[string]string,
 ) ([]LoadedPlugin, bool, error) {
 	pluginDirs, err := discoverPluginDirs(configDir, daemon.PluginsDirs, extraPluginDirs)
 	if err != nil {
@@ -537,17 +530,9 @@ func loadAndMergePluginsWithOverrides(
 	for _, pdir := range pluginDirs {
 		m, err := LoadPluginManifest(pdir)
 		if err != nil {
-			if quarantine == nil {
-				return nil, false, err
-			}
-			quarantine["plugins."+pdir] = err.Error()
-			continue
+			return nil, false, err
 		}
 		if prevDir, dup := seenPluginIDs[m.ID]; dup {
-			if quarantine != nil {
-				quarantine["plugins."+pdir] = fmt.Sprintf("duplicate plugin id %q (%s and %s)", m.ID, prevDir, pdir)
-				continue
-			}
 			return nil, false, fmt.Errorf("%w: duplicate plugin id %q (%s and %s)", ErrInvalidConfig, m.ID, prevDir, pdir)
 		}
 		seenPluginIDs[m.ID] = pdir

@@ -241,15 +241,6 @@
     <div class="fv-body fv-list" id="fv-list-body">${buildFileListRowsHTML()}</div>`;
   }
 
-  function closeSideSessionIfOpen() {
-    if (state.sideSessionOpen) {
-      state.sideSessionOpen = false;
-      if (typeof AceLab.renderSideSessionDrawer === 'function') {
-        AceLab.renderSideSessionDrawer();
-      }
-    }
-  }
-
   async function browseSessionDir(relPath, rootID) {
     const sess = activeSessionObj();
     if (!sess) {
@@ -257,7 +248,6 @@
       return;
     }
     const seq = ++state.fileLoadSeq;
-    closeSideSessionIfOpen();
     state.filePanelOpen = true;
     state.fileViewMode = 'tree';
     state.fileError = '';
@@ -293,7 +283,6 @@
       return;
     }
     const seq = ++state.fileLoadSeq;
-    closeSideSessionIfOpen();
     state.filePanelOpen = true;
     state.fileViewMode = 'file';
     state.fileError = '';
@@ -329,7 +318,6 @@
   function toggleFileDrawer() {
     state.filePanelOpen = !state.filePanelOpen;
     if (state.filePanelOpen) {
-      closeSideSessionIfOpen();
       if (state.fileViewMode === 'file' && state.fileCurrent) {
         renderFileDrawer();
       } else {
@@ -354,9 +342,6 @@
       browseSessionDir('', 'worktree');
     } else {
       renderFileDrawer();
-    }
-    if (typeof AceLab.syncSideSessionOnParentChange === 'function') {
-      AceLab.syncSideSessionOnParentChange(state.draft ? null : state.currentSessionId);
     }
   }
 

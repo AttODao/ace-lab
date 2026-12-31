@@ -325,11 +325,6 @@ var dbMigrations = []dbMigration{
 			return nil
 		},
 	},
-	{
-		version: 12,
-		name:    "0012_blob_refs_ops_runs_and_fts_norm",
-		apply:   applyMigrationV12BlobRefsOpsRunsAndFTSNorm,
-	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -723,365 +718,6 @@ func foreignKeyViolationsTx(ctx context.Context, tx *sql.Tx, tables ...string) (
 	return violations, nil
 }
 
-// insertBlobRefsV12Tx registers every digest extracted from rawRefs that exists in attachments
-// as a blob_refs row for (ownerKind, ownerID).
-func insertBlobRefsV12Tx(ctx context.Context, tx *sql.Tx, ownerKind, ownerID string, rawRefs []string, createdAt int64) error {
-	for _, sha := range ExtractNormalizedSHA256Refs(rawRefs...) {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
-			SELECT ?, ?, ?, ?
-			WHERE EXISTS (SELECT 1 FROM attachments WHERE sha256 = ?);`,
-			sha, ownerKind, ownerID, createdAt, sha,
-		); err != nil {
-			return fmt.Errorf("db: backfill blob_refs %s for %s/%s: %w", sha, ownerKind, ownerID, err)
-		}
-	}
-	return nil
-}
-
-// applyMigrationV12BlobRefsOpsRunsAndFTSNorm installs the v12 ledger tables and triggers, then
-// backfills blob_refs, session_project_tokens, and event_short_tokens while blanking the
-// denormalized events_fts title and project_tokens columns. It is idempotent on replay and
-// lossless when upgrading a populated v11 database.
-func applyMigrationV12BlobRefsOpsRunsAndFTSNorm(ctx context.Context, tx *sql.Tx) error {
-	for _, stmt := range []string{
-		schemaV12TablesSQL,
-		schemaV12SessionProjectTokenTriggersSQL,
-		schemaV12BlobRefsDeleteTriggersSQL,
-		schemaV12BlobRefsScalarTriggersSQL,
-		schemaV12BlobRefsJSONTriggersSQL,
-	} {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("db: apply migration v12 DDL: %w", err)
-		}
-	}
-	if err := backfillBlobRefsV12Tx(ctx, tx); err != nil {
-		return err
-	}
-	if err := rebuildSessionProjectTokensTx(ctx, tx); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE events_fts SET title = '', project_tokens = '' WHERE rowid > 0;`); err != nil {
-		return fmt.Errorf("db: blank events_fts title and project_tokens: %w", err)
-	}
-	return rebuildEventShortTokensTx(ctx, tx)
-}
-
-// backfillBlobRefsV12Tx populates blob_refs from all nine blob-bearing tables in bounded pages
-// so the migration never holds a full result set while writing inside the same transaction.
-func backfillBlobRefsV12Tx(ctx context.Context, tx *sql.Tx) error {
-	if err := backfillBlobRefsV12CoreTx(ctx, tx); err != nil {
-		return err
-	}
-	return backfillBlobRefsV12RemainingTx(ctx, tx)
-}
-
-// backfillBlobRefsV12CoreTx backfills blob_refs for events, checkpoints, flow_nodes, and
-// prompt_queue.
-func backfillBlobRefsV12CoreTx(ctx context.Context, tx *sql.Tx) error {
-	type refRow struct {
-		keyA, keyB, doc string
-		keySeq          int64
-		createdAt       int64
-	}
-	collect := func(rows *sql.Rows, scan func(*sql.Rows, *refRow) error) ([]refRow, error) {
-		var batch []refRow
-		for rows.Next() {
-			var r refRow
-			if serr := scan(rows, &r); serr != nil {
-				return nil, errors.Join(serr, rows.Close())
-			}
-			batch = append(batch, r)
-		}
-		if rerr := rows.Err(); rerr != nil {
-			return nil, errors.Join(rerr, rows.Close())
-		}
-		if cerr := rows.Close(); cerr != nil {
-			return nil, cerr
-		}
-		return batch, nil
-	}
-	scanEvents := func(rows *sql.Rows, r *refRow) error {
-		return rows.Scan(&r.keySeq, &r.keyA, &r.doc, &r.createdAt)
-	}
-	scanCheckpoints := func(rows *sql.Rows, r *refRow) error {
-		return rows.Scan(&r.keyA, &r.keySeq, &r.keyB, &r.doc, &r.createdAt)
-	}
-	scanFlowNodes := func(rows *sql.Rows, r *refRow) error {
-		return rows.Scan(&r.keyA, &r.keyB, &r.doc, &r.createdAt)
-	}
-	scanPromptQueue := func(rows *sql.Rows, r *refRow) error {
-		return rows.Scan(&r.keyA, &r.doc, &r.createdAt)
-	}
-
-	var lastSeq int64
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT seq, COALESCE(payload_blob_sha256, ''), COALESCE(payload_json, ''), created_at
-			FROM events WHERE seq > ? ORDER BY seq ASC LIMIT 500;`, lastSeq)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query events: %w", err)
-		}
-		batch, cerr := collect(rows, scanEvents)
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read events: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerEvent, eventBlobRefOwnerID(r.keySeq),
-				[]string{r.keyA, r.doc}, r.createdAt); err != nil {
-				return err
-			}
-			lastSeq = r.keySeq
-		}
-	}
-
-	lastA := ""
-	var lastTurn int64
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT session_id, turn_seq, COALESCE(visual_manifest_sha256, ''), evidence_blob_hashes_json, created_at
-			FROM checkpoints
-			WHERE session_id > ? OR (session_id = ? AND turn_seq > ?)
-			ORDER BY session_id ASC, turn_seq ASC LIMIT 500;`, lastA, lastA, lastTurn)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query checkpoints: %w", err)
-		}
-		batch, cerr := collect(rows, scanCheckpoints)
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read checkpoints: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerCheckpoint,
-				checkpointBlobRefOwnerID(r.keyA, int(r.keySeq)), []string{r.keyB, r.doc}, r.createdAt); err != nil {
-				return err
-			}
-			lastA, lastTurn = r.keyA, r.keySeq
-		}
-	}
-
-	lastA, lastB := "", ""
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT run_id, id, COALESCE(visual_manifest_sha256, ''), updated_at
-			FROM flow_nodes
-			WHERE run_id > ? OR (run_id = ? AND id > ?)
-			ORDER BY run_id ASC, id ASC LIMIT 500;`, lastA, lastA, lastB)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query flow_nodes: %w", err)
-		}
-		batch, cerr := collect(rows, scanFlowNodes)
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read flow_nodes: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerFlowNode,
-				flowNodeBlobRefOwnerID(r.keyA, r.keyB), []string{r.doc}, r.createdAt); err != nil {
-				return err
-			}
-			lastA, lastB = r.keyA, r.keyB
-		}
-	}
-
-	lastA = ""
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT id, attachment_hashes, created_at
-			FROM prompt_queue WHERE id > ? ORDER BY id ASC LIMIT 500;`, lastA)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query prompt_queue: %w", err)
-		}
-		batch, cerr := collect(rows, scanPromptQueue)
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read prompt_queue: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerPromptQueue, r.keyA, []string{r.doc}, r.createdAt); err != nil {
-				return err
-			}
-			lastA = r.keyA
-		}
-	}
-	return nil
-}
-
-// backfillBlobRefsV12RemainingTx backfills blob_refs for swarm_entries, swarm_members,
-// prompt_drafts, handoff_cards, and knowledge_proposals.
-func backfillBlobRefsV12RemainingTx(ctx context.Context, tx *sql.Tx) error {
-	type refRow struct {
-		keyA, keyB string
-		refs       []string
-		keySeq     int64
-		createdAt  int64
-	}
-	collect := func(rows *sql.Rows, scan func(*sql.Rows, *refRow) error) ([]refRow, error) {
-		var batch []refRow
-		for rows.Next() {
-			var r refRow
-			if serr := scan(rows, &r); serr != nil {
-				return nil, errors.Join(serr, rows.Close())
-			}
-			batch = append(batch, r)
-		}
-		if rerr := rows.Err(); rerr != nil {
-			return nil, errors.Join(rerr, rows.Close())
-		}
-		if cerr := rows.Close(); cerr != nil {
-			return nil, cerr
-		}
-		return batch, nil
-	}
-
-	var lastSeq int64
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT seq, COALESCE(payload_blob_sha256, ''), created_at
-			FROM swarm_entries WHERE seq > ? ORDER BY seq ASC LIMIT 500;`, lastSeq)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query swarm_entries: %w", err)
-		}
-		batch, cerr := collect(rows, func(r *sql.Rows, row *refRow) error {
-			var scalar string
-			if serr := r.Scan(&row.keySeq, &scalar, &row.createdAt); serr != nil {
-				return serr
-			}
-			row.refs = []string{scalar}
-			return nil
-		})
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read swarm_entries: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerSwarmEntry, eventBlobRefOwnerID(r.keySeq),
-				r.refs, r.createdAt); err != nil {
-				return err
-			}
-			lastSeq = r.keySeq
-		}
-	}
-
-	lastA, lastB := "", ""
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT run_id, member_id, spilled_blob_hashes_json, COALESCE(started_at, 0)
-			FROM swarm_members
-			WHERE run_id > ? OR (run_id = ? AND member_id > ?)
-			ORDER BY run_id ASC, member_id ASC LIMIT 500;`, lastA, lastA, lastB)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query swarm_members: %w", err)
-		}
-		batch, cerr := collect(rows, func(r *sql.Rows, row *refRow) error {
-			var doc string
-			if serr := r.Scan(&row.keyA, &row.keyB, &doc, &row.createdAt); serr != nil {
-				return serr
-			}
-			row.refs = []string{doc}
-			return nil
-		})
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read swarm_members: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerSwarmMember,
-				swarmMemberBlobRefOwnerID(r.keyA, r.keyB), r.refs, r.createdAt); err != nil {
-				return err
-			}
-			lastA, lastB = r.keyA, r.keyB
-		}
-	}
-
-	for _, table := range []struct {
-		ownerKind string
-		query     string
-	}{
-		{BlobRefOwnerPromptDraft, `SELECT id, payload_json, created_at FROM prompt_drafts WHERE id > ? ORDER BY id ASC LIMIT 500;`},
-		{BlobRefOwnerHandoffCard, `SELECT id, card_json, created_at FROM handoff_cards WHERE id > ? ORDER BY id ASC LIMIT 500;`},
-	} {
-		lastA = ""
-		for {
-			rows, err := tx.QueryContext(ctx, table.query, lastA)
-			if err != nil {
-				return fmt.Errorf("db: v12 backfill query %s: %w", table.ownerKind, err)
-			}
-			batch, cerr := collect(rows, func(r *sql.Rows, row *refRow) error {
-				var doc string
-				if serr := r.Scan(&row.keyA, &doc, &row.createdAt); serr != nil {
-					return serr
-				}
-				row.refs = []string{doc}
-				return nil
-			})
-			if cerr != nil {
-				return fmt.Errorf("db: v12 backfill read %s: %w", table.ownerKind, cerr)
-			}
-			if len(batch) == 0 {
-				break
-			}
-			for _, r := range batch {
-				if err := insertBlobRefsV12Tx(ctx, tx, table.ownerKind, r.keyA, r.refs, r.createdAt); err != nil {
-					return err
-				}
-				lastA = r.keyA
-			}
-		}
-	}
-
-	lastA = ""
-	for {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT id, title, cue, lesson, evidence_json, proposed_content, target_path,
-			       lint_report, critic_notes, adjudication_json, created_at
-			FROM knowledge_proposals WHERE id > ? ORDER BY id ASC LIMIT 500;`, lastA)
-		if err != nil {
-			return fmt.Errorf("db: v12 backfill query knowledge_proposals: %w", err)
-		}
-		batch, cerr := collect(rows, func(r *sql.Rows, row *refRow) error {
-			cols := make([]string, 9)
-			ptrs := make([]any, 0, 11)
-			ptrs = append(ptrs, &row.keyA)
-			for i := range cols {
-				ptrs = append(ptrs, &cols[i])
-			}
-			ptrs = append(ptrs, &row.createdAt)
-			if serr := r.Scan(ptrs...); serr != nil {
-				return serr
-			}
-			row.refs = cols
-			return nil
-		})
-		if cerr != nil {
-			return fmt.Errorf("db: v12 backfill read knowledge_proposals: %w", cerr)
-		}
-		if len(batch) == 0 {
-			break
-		}
-		for _, r := range batch {
-			if err := insertBlobRefsV12Tx(ctx, tx, BlobRefOwnerKnowledgeProposal, r.keyA, r.refs, r.createdAt); err != nil {
-				return err
-			}
-			lastA = r.keyA
-		}
-	}
-	return nil
-}
-
 func applyMigrations(ctx context.Context, writer *sql.DB, nowUnix int64) (retErr error) {
 	tx, err := writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -1466,13 +1102,6 @@ func (s *Store) InsertKnowledgeProposal(ctx context.Context, p KnowledgeProposal
 		return false, existingID, nil
 	}
 
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerKnowledgeProposal, proposalID, []string{
-		p.Title, p.Cue, p.Lesson, evidenceJSON, p.ProposedContent,
-		p.TargetPath, p.LintReport, p.CriticNotes, adjudicationJSON,
-	}, createdAt); err != nil {
-		return false, "", err
-	}
-
 	if err := tx.Commit(); err != nil {
 		return false, "", fmt.Errorf("db: commit InsertKnowledgeProposal tx: %w", err)
 	}
@@ -1552,29 +1181,6 @@ func (s *Store) ListKnowledgeProposals(ctx context.Context, statusFilter string,
 	return out, nil
 }
 
-// syncKnowledgeProposalBlobRefsTx reloads the blob-bearing text columns of a knowledge_proposals
-// row and refreshes its blob_refs ledger rows inside tx. knowledge_proposals has no blob_refs
-// write trigger, so every UPDATE of those columns must call this helper.
-func syncKnowledgeProposalBlobRefsTx(ctx context.Context, tx *sql.Tx, id string) error {
-	var (
-		createdAt                                             int64
-		title, cue, lesson, evidenceJSON, proposedContent     string
-		targetPath, lintReport, criticNotes, adjudicationJSON string
-	)
-	if err := tx.QueryRowContext(ctx, `
-		SELECT created_at, title, cue, lesson, evidence_json, proposed_content,
-		       target_path, lint_report, critic_notes, adjudication_json
-		FROM knowledge_proposals WHERE id = ?;`, id,
-	).Scan(&createdAt, &title, &cue, &lesson, &evidenceJSON, &proposedContent,
-		&targetPath, &lintReport, &criticNotes, &adjudicationJSON); err != nil {
-		return fmt.Errorf("db: reload knowledge_proposal %s for blob refs: %w", id, err)
-	}
-	return SyncBlobRefsTx(ctx, tx, BlobRefOwnerKnowledgeProposal, id, []string{
-		title, cue, lesson, evidenceJSON, proposedContent,
-		targetPath, lintReport, criticNotes, adjudicationJSON,
-	}, createdAt)
-}
-
 // UpdateKnowledgeProposalReview updates lint and critic review columns for an existing proposal.
 func (s *Store) UpdateKnowledgeProposalReview(ctx context.Context, id, lintStatus, lintReport, criticVerdict, criticNotes string) (retErr error) {
 	if !isValidProposalLintStatus(lintStatus) {
@@ -1605,9 +1211,6 @@ func (s *Store) UpdateKnowledgeProposalReview(ctx context.Context, id, lintStatu
 	}
 	if n == 0 {
 		return fmt.Errorf("%w: %s", ErrProposalNotFound, id)
-	}
-	if serr := syncKnowledgeProposalBlobRefsTx(ctx, tx, id); serr != nil {
-		return serr
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -1749,12 +1352,6 @@ func (s *Store) UpdatePendingKnowledgeProposal(ctx context.Context, id string, u
 	updated, err = scanKnowledgeProposal(row)
 	if err != nil {
 		return KnowledgeProposal{}, fmt.Errorf("db: reload knowledge_proposal %s: %w", id, err)
-	}
-	if err := SyncBlobRefsTx(ctx, tx, BlobRefOwnerKnowledgeProposal, updated.ID, []string{
-		updated.Title, updated.Cue, updated.Lesson, updated.EvidenceJSON, updated.ProposedContent,
-		updated.TargetPath, updated.LintReport, updated.CriticNotes, updated.AdjudicationJSON,
-	}, updated.CreatedAt); err != nil {
-		return KnowledgeProposal{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -2012,73 +1609,6 @@ func (s *Store) SaveAppSettingJSON(ctx context.Context, key string, val any) (re
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit SaveAppSettingJSON tx: %w", err)
-	}
-	return nil
-}
-
-// UpdateAppSettingJSON performs an atomic read-modify-write of one app_settings key inside a
-// single immediate writer transaction (the writer pool opens with _txlock=immediate and
-// SetMaxOpenConns(1), so concurrent goroutines never lose an update). mutate receives the stored
-// JSON bytes and whether a row exists, and returns the next value plus whether anything changed;
-// returning next == nil deletes the key. Unchanged mutations commit without touching the row.
-func (s *Store) UpdateAppSettingJSON(
-	ctx context.Context,
-	key string,
-	mutate func(existing []byte, found bool) (next any, changed bool, err error),
-) (retErr error) {
-	k := strings.TrimSpace(key)
-	if k == "" {
-		return errors.New("db: empty app_settings key")
-	}
-	if mutate == nil {
-		return errors.New("db: nil app_settings mutate function")
-	}
-	var nowUnix int64
-	if s.clock != nil {
-		nowUnix = s.clock.Now().Unix()
-	}
-
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("db: begin UpdateAppSettingJSON tx: %w", err)
-	}
-	defer rollbackInto(tx, &retErr)
-
-	var existing string
-	found := true
-	qerr := tx.QueryRowContext(ctx, `SELECT value_json FROM app_settings WHERE key = ?;`, k).Scan(&existing)
-	if errors.Is(qerr, sql.ErrNoRows) {
-		found = false
-	} else if qerr != nil {
-		return fmt.Errorf("db: load app_settings %q for update: %w", k, qerr)
-	}
-
-	next, changed, merr := mutate([]byte(existing), found)
-	if merr != nil {
-		return fmt.Errorf("db: mutate app_settings %q: %w", k, merr)
-	}
-	if changed {
-		if next == nil {
-			if _, derr := tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?;`, k); derr != nil {
-				return fmt.Errorf("db: delete app_settings %q: %w", k, derr)
-			}
-		} else {
-			payload, jerr := json.Marshal(next)
-			if jerr != nil {
-				return fmt.Errorf("db: marshal app_settings %q: %w", k, jerr)
-			}
-			if _, uerr := tx.ExecContext(ctx, `
-				INSERT INTO app_settings(key, value_json, updated_at)
-				VALUES (?, ?, ?)
-				ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
-				k, string(payload), nowUnix,
-			); uerr != nil {
-				return fmt.Errorf("db: save app_settings %q: %w", k, uerr)
-			}
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("db: commit UpdateAppSettingJSON tx: %w", err)
 	}
 	return nil
 }
@@ -2365,9 +1895,6 @@ func (s *Store) RecordProposalAdjudication(ctx context.Context, id, status, crit
 			return fmt.Errorf("db: inspect knowledge_proposal status %s: %w", propID, qerr)
 		}
 		return fmt.Errorf("%w: status=%s expected=pending", ErrProposalAlreadyResolved, currentStatus)
-	}
-	if serr := syncKnowledgeProposalBlobRefsTx(ctx, tx, propID); serr != nil {
-		return serr
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -3901,9 +3428,6 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 		rec.ID, proj, rec.PayloadJSON, rec.CreatedAt, rec.UpdatedAt,
 	); xerr != nil {
 		return "", fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, xerr)
-	}
-	if serr := SyncBlobRefsTx(ctx, tx, BlobRefOwnerPromptDraft, rec.ID, []string{rec.PayloadJSON}, rec.UpdatedAt); serr != nil {
-		return "", serr
 	}
 	if cerr := tx.Commit(); cerr != nil {
 		return "", fmt.Errorf("db: commit UpsertPromptDraftIfNotConsumed tx: %w", cerr)

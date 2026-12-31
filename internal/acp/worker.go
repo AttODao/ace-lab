@@ -27,10 +27,6 @@ const (
 	DefaultCancelGrace = 200 * time.Millisecond
 	// DefaultSIGTERMGrace is the 1.8s SIGTERM grace before SIGKILL escalation (2.0s total <= 2.5s SLA).
 	DefaultSIGTERMGrace = 1800 * time.Millisecond
-	// DefaultStopSLA is the wall-clock budget one StopSession may spend cancelling,
-	// signalling, and reaping a worker. Invariant: DefaultSIGTERMGrace < DefaultStopSLA,
-	// so the SIGTERM grace and the SIGKILL reap always fit inside a single stop.
-	DefaultStopSLA = 2500 * time.Millisecond
 	// DefaultActivityTimeout is the default 180s inactivity watchdog threshold.
 	DefaultActivityTimeout = 180 * time.Second
 )

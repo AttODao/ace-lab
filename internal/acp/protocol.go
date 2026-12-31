@@ -50,11 +50,6 @@ var (
 	ErrLeaderLockHeld    = errors.New("acp: leader.lock already held by another daemon")
 	ErrProtocolError     = errors.New("acp: JSON-RPC protocol error")
 	ErrRetryLimitReached = errors.New("acp: turn failed after maximum 1 retry")
-
-	// ErrSessionStopping is returned by Steer while StopSession holds the session inside
-	// its stop window, so a racing steer aborts instead of inserting a rogue prompt_queue
-	// row or writing an orphaned .queue file after the driver has been detached.
-	ErrSessionStopping = errors.New("acp: session is stopping")
 )
 
 // RPCError represents a JSON-RPC 2.0 error object.

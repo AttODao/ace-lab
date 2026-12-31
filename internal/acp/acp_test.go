@@ -14609,16 +14609,11 @@ func TestPreToolUseSwarmMaxToolStepsAndDenySubagent(t *testing.T) {
 		t.Fatalf("post-exhaustion ace_swarm_board = %+v, want allow", dec)
 	}
 
-	// Next turn resets turnToolSteps to 0. The PreToolUse policy is re-resolved per tool
-	// call in production, so a fresh lookup is required to observe the new turn's budget.
+	// Next turn resets turnToolSteps to 0.
 	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: swarmSID, TurnSeq: 1, UserPrompt: "next turn"}); err != nil {
 		t.Fatalf("RunTurn reset: %v", err)
 	}
-	nextTurnPol, ok := mgr.PreToolUsePolicyLookup(swarmSID)
-	if !ok {
-		t.Fatalf("PreToolUsePolicyLookup(swarm) after RunTurn = ok=false, want true")
-	}
-	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, nextTurnPol); dec.Decision != "allow" {
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "ace_read"}, swarmPol); dec.Decision != "allow" {
 		t.Fatalf("after next turn reset ace_read = %+v, want allow", dec)
 	}
 

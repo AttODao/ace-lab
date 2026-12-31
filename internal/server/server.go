@@ -188,13 +188,10 @@ type Server struct {
 	mcpStates        map[string]*mcp.SessionState
 	stagedSkillsDirs map[string]string
 
-	// coord owns every per-session state guard: the ref-counted state-transition mutex
-	// (level 1) and the lock-free stop / active-dispatch plane (level 2). It is a pointer
-	// because SessionCoordinator embeds mutexes and must never be copied by value.
-	coord *SessionCoordinator
-	// coordOnce guards the lazy construction in coordinator() so concurrent first calls on a
-	// zero-value Server{} literal stay race-free; a coordinator installed by NewServer wins.
-	coordOnce sync.Once
+	dispatchMu       sync.Mutex
+	dispatchGen      uint64
+	activeDispatches map[string]*activeDispatch
+	stoppingSessions map[string]int
 
 	incidentMu sync.Mutex
 
@@ -230,11 +227,6 @@ type Server struct {
 
 	consolidateMu  sync.Mutex
 	consolidateJob *consolidateJobStatus
-
-	sideSessionMu sync.Mutex
-
-	autoTitleMu  sync.Mutex
-	autoTitleGen map[string]uint64
 
 	// gcSemOnce lazily initialises gcSem; gcSem is a 1-buffered semaphore that
 	// serializes storage GC so the periodic daemon GC and POST /api/v1/ops/gc
@@ -353,6 +345,8 @@ func New(opts Options) (*Server, error) {
 		ipcTokens:             make(map[string]string),
 		mcpStates:             make(map[string]*mcp.SessionState),
 		stagedSkillsDirs:      make(map[string]string),
+		activeDispatches:      make(map[string]*activeDispatch),
+		stoppingSessions:      make(map[string]int),
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
 		staticCache:           make(map[string]cachedStaticAsset),
@@ -362,7 +356,6 @@ func New(opts Options) (*Server, error) {
 		taskRuns:              make(map[string]config.ScheduledJobRunRecord),
 		activeTaskRuns:        make(map[string]bool),
 		taskRunner:            opts.TaskRunner,
-		autoTitleGen:          make(map[string]uint64),
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		mux:                   http.NewServeMux(),
@@ -373,7 +366,6 @@ func New(opts Options) (*Server, error) {
 	s.extraPluginDirs = slices.Clone(opts.ExtraPluginDirs)
 	s.pluginBootFallbackError = opts.PluginBootFallbackError
 	s.credentialProbeClient = opts.CredentialProbeClient
-	s.coord = newSessionCoordinator()
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
 	} else {
@@ -427,11 +419,6 @@ func New(opts Options) (*Server, error) {
 	}
 
 	s.wireWaitingExecCallback(s.backend)
-	if s.mcp != nil {
-		if err := s.mcp.SetParentContextProvider(s); err != nil {
-			s.reportErr(err)
-		}
-	}
 	s.registerRoutes()
 	s.registerCompatRoutes()
 	s.registerIPCRoutes()
@@ -546,36 +533,30 @@ func (s *Server) applyRuntimeConcurrency(settings config.UserSettings) {
 	}
 }
 
-// coordinator returns the per-session coordinator, constructing one on demand so a bare
-// Server{} literal that never went through NewServer still cannot nil-panic. Construction is
-// guarded by coordOnce so concurrent first calls on a zero-value Server{} are race-free, and a
-// coordinator already installed by NewServer is returned unchanged.
-func (s *Server) coordinator() *SessionCoordinator {
-	s.coordOnce.Do(func() {
-		if s.coord == nil {
-			s.coord = newSessionCoordinator()
-		}
-	})
-	return s.coord
-}
-
 func (s *Server) hasActiveDispatch(sessionID string) bool {
-	return s.coordinator().ActiveDispatch(sessionID) != nil
+	s.dispatchMu.Lock()
+	active := s.activeDispatches[sessionID] != nil
+	s.dispatchMu.Unlock()
+	return active
 }
 
 func (s *Server) beginStoppingSession(sessionID string) {
-	s.coordinator().BeginStopping(sessionID)
+	s.dispatchMu.Lock()
+	if s.stoppingSessions == nil {
+		s.stoppingSessions = make(map[string]int)
+	}
+	s.stoppingSessions[sessionID]++
+	s.dispatchMu.Unlock()
 }
 
 func (s *Server) endStoppingSession(sessionID string) {
-	s.coordinator().EndStopping(sessionID)
-}
-
-// acquireSessionTransition takes the level-1 per-session state-transition mutex and returns
-// its release func. It is used for the short validate-and-apply critical section of an
-// attention_state transition and must never span an in-flight LLM turn.
-func (s *Server) acquireSessionTransition(sessionID string) func() {
-	return s.coordinator().AcquireTransition(sessionID)
+	s.dispatchMu.Lock()
+	if n := s.stoppingSessions[sessionID]; n <= 1 {
+		delete(s.stoppingSessions, sessionID)
+	} else {
+		s.stoppingSessions[sessionID] = n - 1
+	}
+	s.dispatchMu.Unlock()
 }
 
 func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
@@ -629,7 +610,10 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 	if s.bgCtx.Err() != nil {
 		return
 	}
-	if s.coordinator().ShouldSkipWaitingExecClear(sessionID) {
+	s.dispatchMu.Lock()
+	skip := s.stoppingSessions[sessionID] > 0 || s.activeDispatches[sessionID] != nil
+	s.dispatchMu.Unlock()
+	if skip {
 		return
 	}
 	row, err := s.loadSessionRow(s.bgCtx, sessionID)
@@ -666,15 +650,49 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 }
 
 func (s *Server) registerActiveDispatch(sessionID string) (context.Context, *activeDispatch) {
-	return s.coordinator().RegisterActiveDispatch(sessionID, s.bgCtx)
+	turnCtx, cancel := context.WithCancel(s.bgCtx)
+	s.dispatchMu.Lock()
+	if s.activeDispatches == nil {
+		s.activeDispatches = make(map[string]*activeDispatch)
+	}
+	prev := s.activeDispatches[sessionID]
+	s.dispatchGen++
+	d := &activeDispatch{
+		cancel: cancel,
+		done:   make(chan struct{}),
+		gen:    s.dispatchGen,
+	}
+	s.activeDispatches[sessionID] = d
+	s.dispatchMu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
+	return turnCtx, d
 }
 
 func (s *Server) finishActiveDispatch(sessionID string, d *activeDispatch) {
-	s.coordinator().FinishActiveDispatch(sessionID, d)
+	if d == nil {
+		return
+	}
+	d.cancel()
+	s.dispatchMu.Lock()
+	if cur, ok := s.activeDispatches[sessionID]; ok && cur == d && cur.gen == d.gen {
+		delete(s.activeDispatches, sessionID)
+	}
+	s.dispatchMu.Unlock()
+	close(d.done)
 }
 
 func (s *Server) cancelActiveDispatchForStop(sessionID string) *activeDispatch {
-	return s.coordinator().CancelActiveDispatchForStop(sessionID)
+	s.dispatchMu.Lock()
+	d := s.activeDispatches[sessionID]
+	s.dispatchMu.Unlock()
+	if d == nil {
+		return nil
+	}
+	d.stoppedByCaller.Store(true)
+	d.cancel()
+	return d
 }
 
 // Handler returns the main HTTP/WS handler for /api/v1/* and optional embedded SPA assets,
@@ -1525,7 +1543,6 @@ type settingsSystemInfoView struct {
 	DefaultSessionAutoArchiveHours         int    `json:"default_session_auto_archive_hours"`
 	DefaultArchivedSessionRetentionHours   int    `json:"default_archived_session_retention_hours"`
 	DefaultSwarmRetentionHours             int    `json:"default_swarm_retention_hours"`
-	DefaultSwarmMaxRetainedRuns            int    `json:"default_swarm_max_retained_runs"`
 	DefaultBlobGCGraceHours                int    `json:"default_blob_gc_grace_hours"`
 	DefaultCheckpointRetentionHours        int    `json:"default_checkpoint_retention_hours"`
 	DefaultCacheRetentionHours             int    `json:"default_cache_retention_hours"`
@@ -1535,7 +1552,6 @@ type settingsSystemInfoView struct {
 	EffectiveSessionAutoArchiveHours       int    `json:"effective_session_auto_archive_hours"`
 	EffectiveArchivedSessionRetentionHours int    `json:"effective_archived_session_retention_hours"`
 	EffectiveSwarmRetentionHours           int    `json:"effective_swarm_retention_hours"`
-	EffectiveSwarmMaxRetainedRuns          int    `json:"effective_swarm_max_retained_runs"`
 	EffectiveBlobGCGraceHours              int    `json:"effective_blob_gc_grace_hours"`
 	EffectiveCheckpointRetentionHours      int    `json:"effective_checkpoint_retention_hours"`
 	EffectiveCacheRetentionHours           int    `json:"effective_cache_retention_hours"`
@@ -1817,46 +1833,37 @@ func (s *Server) writableAvailableModelViews() []modelCatalogItemView {
 	return writableModels
 }
 
-func (s *Server) buildFeatureSlotViewWithBundle(effBundle *config.Bundle, cur config.UserSettings, slot string) featureSlotView {
-	baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
-	res, _ := config.ResolveFeatureSlot(effBundle, cur, slot)
-	fbViews := make([]featureFallbackView, 0, len(res.Fallbacks))
-	for _, fb := range res.Fallbacks {
-		bv := s.toFeatureBindingView(fb.Binding)
-		fbViews = append(fbViews, featureFallbackView{
-			EngineID:          bv.EngineID,
-			ModelID:           bv.ModelID,
-			DisplayName:       bv.DisplayName,
-			BehaviorProfileID: bv.BehaviorProfileID,
-			Effort:            bv.Effort,
-			Vision:            bv.Vision,
-			StaleReason:       fb.StaleReason,
-		})
-	}
-	return featureSlotView{
-		Slot:              slot,
-		BaselineRole:      string(baselineRole),
-		Baseline:          s.toFeatureBindingView(res.Baseline),
-		Effective:         s.toFeatureBindingView(res.Effective),
-		Overridden:        res.Overridden,
-		PrimaryOverridden: res.PrimaryOverridden,
-		StaleReason:       res.StaleReason,
-		NoFallback:        res.NoFallback,
-		Fallbacks:         fbViews,
-	}
-}
-
-func (s *Server) buildFeatureSlotView(cur config.UserSettings, slot string) featureSlotView {
-	effBundle := s.effectiveBundle()
-	return s.buildFeatureSlotViewWithBundle(&effBundle, config.CloneUserSettings(cur), slot)
-}
-
 func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) settingsResponse {
 	cleanCur := config.CloneUserSettings(cur)
 	effBundle := s.effectiveBundle()
 	slots := make([]featureSlotView, 0, len(config.AllFeatureSlots))
 	for _, slot := range config.AllFeatureSlots {
-		slots = append(slots, s.buildFeatureSlotViewWithBundle(&effBundle, cleanCur, slot))
+		baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
+		res, _ := config.ResolveFeatureSlot(&effBundle, cleanCur, slot)
+		fbViews := make([]featureFallbackView, 0, len(res.Fallbacks))
+		for _, fb := range res.Fallbacks {
+			bv := s.toFeatureBindingView(fb.Binding)
+			fbViews = append(fbViews, featureFallbackView{
+				EngineID:          bv.EngineID,
+				ModelID:           bv.ModelID,
+				DisplayName:       bv.DisplayName,
+				BehaviorProfileID: bv.BehaviorProfileID,
+				Effort:            bv.Effort,
+				Vision:            bv.Vision,
+				StaleReason:       fb.StaleReason,
+			})
+		}
+		slots = append(slots, featureSlotView{
+			Slot:              slot,
+			BaselineRole:      string(baselineRole),
+			Baseline:          s.toFeatureBindingView(res.Baseline),
+			Effective:         s.toFeatureBindingView(res.Effective),
+			Overridden:        res.Overridden,
+			PrimaryOverridden: res.PrimaryOverridden,
+			StaleReason:       res.StaleReason,
+			NoFallback:        res.NoFallback,
+			Fallbacks:         fbViews,
+		})
 	}
 	writableModels := s.writableAvailableModelViews()
 	reviewModels := s.buildReviewAvailableModelViews(&effBundle)
@@ -1874,7 +1881,6 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	defWarm, defLight, defHeavy := s.defaultConcurrency()
 	effWarm, effLight, effHeavy := s.effectiveConcurrencyFor(cleanCur)
 	defSwarmRet := config.DefaultSwarmRetentionHoursFor(s.cfg.Swarm)
-	defSwarmMaxRuns := config.DefaultSwarmMaxRetainedRunsFor(s.cfg.Swarm)
 	defCheckpointRet := config.DefaultCheckpointRetentionHoursFor(s.cfg.Ship)
 	var diskFreeBytes uint64
 	if strings.TrimSpace(s.cfg.DataDir) != "" {
@@ -1912,7 +1918,6 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			DefaultSessionAutoArchiveHours:         config.DefaultSessionAutoArchiveHours,
 			DefaultArchivedSessionRetentionHours:   config.DefaultArchivedSessionRetentionHours,
 			DefaultSwarmRetentionHours:             defSwarmRet,
-			DefaultSwarmMaxRetainedRuns:            defSwarmMaxRuns,
 			DefaultBlobGCGraceHours:                config.DefaultBlobGCGraceHours,
 			DefaultCheckpointRetentionHours:        defCheckpointRet,
 			DefaultCacheRetentionHours:             config.DefaultCacheRetentionHours,
@@ -1922,7 +1927,6 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			EffectiveSessionAutoArchiveHours:       int(config.EffectiveSessionAutoArchiveSec(cleanCur) / 3600),
 			EffectiveArchivedSessionRetentionHours: int(config.EffectiveArchivedSessionRetentionSec(cleanCur) / 3600),
 			EffectiveSwarmRetentionHours:           int(config.EffectiveSwarmRetentionSec(cleanCur, s.cfg.Swarm) / 3600),
-			EffectiveSwarmMaxRetainedRuns:          config.EffectiveSwarmMaxRetainedRuns(cleanCur, s.cfg.Swarm),
 			EffectiveBlobGCGraceHours:              int(config.EffectiveBlobGCGraceSec(cleanCur) / 3600),
 			EffectiveCheckpointRetentionHours:      int(config.EffectiveCheckpointRetentionSec(cleanCur, s.cfg.Ship) / 3600),
 			EffectiveCacheRetentionHours:           int(config.EffectiveCacheRetentionSec(cleanCur) / 3600),
@@ -2014,7 +2018,6 @@ type patchSettingsRequest struct {
 	SessionAutoArchiveHours       *int                                    `json:"session_auto_archive_hours"`
 	ArchivedSessionRetentionHours *int                                    `json:"archived_session_retention_hours"`
 	SwarmRetentionHours           *int                                    `json:"swarm_retention_hours"`
-	SwarmMaxRetainedRuns          *int                                    `json:"swarm_max_retained_runs"`
 	BlobGCGraceHours              *int                                    `json:"blob_gc_grace_hours"`
 	CheckpointRetentionHours      *int                                    `json:"checkpoint_retention_hours"`
 	CacheRetentionHours           *int                                    `json:"cache_retention_hours"`
@@ -2023,7 +2026,6 @@ type patchSettingsRequest struct {
 	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis"`
 	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled"`
-	AutoTitleInterval             *int                                    `json:"auto_title_interval"`
 	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled"`
 	FeatureModels                 map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
@@ -2161,12 +2163,6 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 		}
 		next.SwarmRetentionHours = *req.SwarmRetentionHours
 	}
-	if req.SwarmMaxRetainedRuns != nil {
-		if !config.IsValidSwarmMaxRetainedRuns(*req.SwarmMaxRetainedRuns) {
-			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid swarm_max_retained_runs %d (must be 0..%d)", *req.SwarmMaxRetainedRuns, config.MaxUserSwarmMaxRetainedRuns)
-		}
-		next.SwarmMaxRetainedRuns = *req.SwarmMaxRetainedRuns
-	}
 	if req.BlobGCGraceHours != nil {
 		if !config.IsValidBlobGCGraceHours(*req.BlobGCGraceHours) {
 			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid blob_gc_grace_hours %d (must be 0..%d)", *req.BlobGCGraceHours, config.MaxUserBlobGCGraceHours)
@@ -2202,12 +2198,6 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	}
 	if req.ReviewSwarmEnabled != nil {
 		next.ReviewSwarmEnabled = *req.ReviewSwarmEnabled
-	}
-	if req.AutoTitleInterval != nil {
-		if !config.IsValidAutoTitleInterval(*req.AutoTitleInterval) {
-			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_auto_title_interval", fmt.Errorf("invalid auto_title_interval %d (must be 0..%d)", *req.AutoTitleInterval, config.MaxUserAutoTitleInterval)
-		}
-		next.AutoTitleInterval = *req.AutoTitleInterval
 	}
 
 	if len(req.PluginEnabled) > 0 {
@@ -2453,31 +2443,8 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	s.settingsMu.Unlock()
 
 	s.applyRuntimeConcurrency(normalized)
-	s.pruneExcessSwarmRuns(ctx)
 	s.publishSettingsUpdated(normalized, rev, nowUnix)
 	return s.buildSettingsResponse(normalized, rev), http.StatusOK, "", nil
-}
-
-func (s *Server) pruneExcessSwarmRuns(ctx context.Context) {
-	if s == nil || s.swarm == nil {
-		return
-	}
-	pruner, ok := s.swarm.(interface {
-		PruneExcessRunsWithLimit(context.Context, int) (int64, error)
-	})
-	if !ok {
-		return
-	}
-	cur, _ := s.CurrentSettings()
-	limit := config.EffectiveSwarmMaxRetainedRuns(cur, s.cfg.Swarm)
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if _, err := pruner.PruneExcessRunsWithLimit(pruneCtx, limit); err != nil && !errors.Is(err, context.Canceled) {
-		s.reportErr(fmt.Errorf("server: prune excess swarm runs: %w", err))
-	}
 }
 
 func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
@@ -2517,7 +2484,6 @@ func (s *Server) resetUserSettings(ctx context.Context) (settingsResponse, error
 	s.settingsMu.Unlock()
 
 	s.applyRuntimeConcurrency(defaults)
-	s.pruneExcessSwarmRuns(ctx)
 	nowUnix := s.clock.Now().Unix()
 	s.publishSettingsUpdated(defaults, rev, nowUnix)
 	return s.buildSettingsResponse(defaults, rev), nil

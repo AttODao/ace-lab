@@ -600,7 +600,6 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 		if excludeFlow {
 			where = append(where, "COALESCE(a.source, '') != 'flow'")
 		}
-		where = append(where, "COALESCE(a.source, '') != 'side_session'")
 		sqlText = `
 			SELECT DISTINCT a.id, a.source, a.model, a.title, a.project_tokens, a.updated_at
 			FROM archived_sessions a
@@ -609,9 +608,9 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 			ORDER BY a.updated_at DESC
 			LIMIT 200;`
 	} else {
-		whereClause := "WHERE COALESCE(source, '') != 'side_session'"
+		whereClause := ""
 		if excludeFlow {
-			whereClause = "WHERE COALESCE(source, '') NOT IN ('flow', 'side_session')"
+			whereClause = "WHERE COALESCE(source, '') != 'flow'"
 		}
 		sqlText = `
 			SELECT id, source, model, title, project_tokens, updated_at

@@ -10,20 +10,14 @@
   const VALID_FEATURE_SLOTS = new Set([
     'chat', 'flow_agent', 'architect',
     'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
-    'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'
+    'handoff', 'adjudicator', 'reflect'
   ]);
   const READONLY_ALLOWED_SLOTS = new Set([
     'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
-    'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'
+    'handoff', 'adjudicator', 'reflect'
   ]);
   const VISION_REQUIRED_SLOTS = new Set(['visual_inspect']);
   const MAX_FEATURE_FALLBACKS = 2;
-  const DEFAULT_AUTO_TITLE_INTERVAL = typeof AceLab.DEFAULT_AUTO_TITLE_INTERVAL === 'number'
-    ? AceLab.DEFAULT_AUTO_TITLE_INTERVAL
-    : 2;
-  const MAX_AUTO_TITLE_INTERVAL = typeof AceLab.MAX_USER_AUTO_TITLE_INTERVAL === 'number'
-    ? AceLab.MAX_USER_AUTO_TITLE_INTERVAL
-    : 50;
   const SETTINGS_ENUM_FIELDS = new Set([
     'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display',
     'notify_level', 'notify_detail'
@@ -41,7 +35,6 @@
     session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 },
     archived_session_retention_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_archived_session_retention_hours', defaultFallback: 0 },
     swarm_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_swarm_retention_hours', defaultFallback: 168 },
-    swarm_max_retained_runs: { min: 1, max: 500, allowZero: false, defaultKey: 'default_swarm_max_retained_runs', defaultFallback: 10, unitKey: 'settings.retention.unit_runs', unitFallback: 'runs' },
     blob_gc_grace_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_blob_gc_grace_hours', defaultFallback: 336 },
     checkpoint_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_checkpoint_retention_hours', defaultFallback: 168 },
     cache_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_cache_retention_hours', defaultFallback: 168 }
@@ -50,7 +43,7 @@
   const FEATURE_SLOT_ORDER = [
     'chat', 'flow_agent', 'architect',
     'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
-    'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'
+    'handoff', 'adjudicator', 'reflect'
   ];
   const SETTINGS_SECTIONS = [
     { id: 'models', icon: 'cpu', labelKey: 'settings.section.models' },
@@ -190,16 +183,6 @@
     return false;
   }
 
-  function resolveAutoTitleIntervalValue(raw) {
-    if (typeof AceLab.normalizeAutoTitleInterval === 'function') {
-      return AceLab.normalizeAutoTitleInterval(raw);
-    }
-    if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > MAX_AUTO_TITLE_INTERVAL) {
-      return DEFAULT_AUTO_TITLE_INTERVAL;
-    }
-    return raw;
-  }
-
   function hasActiveSettingsEditor() {
     if (typeof document === 'undefined' || !document || !document.activeElement) return false;
     const active = document.activeElement;
@@ -210,8 +193,7 @@
     if (readSettingsFocusAttr(active, 'data-settings-cred-input', 'settingsCredInput')) return true;
     const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
     const learningField = readSettingsFocusAttr(active, 'data-settings-learning-field', 'settingsLearningField');
-    const behaviorField = readSettingsFocusAttr(active, 'data-settings-behavior-field', 'settingsBehaviorField');
-    if (retentionField || learningField || behaviorField) {
+    if (retentionField || learningField) {
       const committedVal = readSettingsFocusAttr(active, 'data-committed-value', 'committedValue');
       return committedVal === '' || String(active.value ?? '') !== committedVal;
     }
@@ -473,7 +455,6 @@
     if (typeof host.contains !== 'function' || !host.contains(active)) return null;
     const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
     const learningField = readSettingsFocusAttr(active, 'data-settings-learning-field', 'settingsLearningField');
-    const behaviorField = readSettingsFocusAttr(active, 'data-settings-behavior-field', 'settingsBehaviorField');
     const credEngine = readSettingsFocusAttr(active, 'data-settings-cred-input', 'settingsCredInput');
     const spec = {
       id: active.id ? String(active.id) : '',
@@ -486,10 +467,9 @@
       section: readSettingsFocusAttr(active, 'data-section', 'section'),
       dir: readSettingsFocusAttr(active, 'data-dir', 'dir')
     };
-    if (retentionField || learningField || behaviorField) {
+    if (retentionField || learningField) {
       if (retentionField) spec.retentionField = retentionField;
       if (learningField) spec.learningField = learningField;
-      if (behaviorField) spec.behaviorField = behaviorField;
       const curVal = String(active.value ?? '');
       const committedVal = readSettingsFocusAttr(active, 'data-committed-value', 'committedValue');
       if (committedVal !== '' && curVal !== committedVal) {
@@ -513,7 +493,7 @@
         spec.selectionEnd = active.selectionEnd;
       }
     }
-    if (!spec.id && !spec.action && !spec.retentionField && !spec.learningField && !spec.behaviorField && !spec.credEngine) return null;
+    if (!spec.id && !spec.action && !spec.retentionField && !spec.learningField && !spec.credEngine) return null;
     return spec;
   }
 
@@ -535,9 +515,6 @@
     if (!nextFocus && spec.learningField) {
       nextFocus = host.querySelector(`[data-settings-learning-field="${cssAttrEscape(spec.learningField)}"]`);
     }
-    if (!nextFocus && spec.behaviorField) {
-      nextFocus = host.querySelector(`[data-settings-behavior-field="${cssAttrEscape(spec.behaviorField)}"]`);
-    }
     if (!nextFocus && spec.credEngine) {
       nextFocus = host.querySelector(`[data-settings-cred-input="${cssAttrEscape(spec.credEngine)}"]`);
     }
@@ -556,12 +533,10 @@
     if (nextFocus) {
       const nextRetentionField = readSettingsFocusAttr(nextFocus, 'data-settings-retention-field', 'settingsRetentionField');
       const nextLearningField = readSettingsFocusAttr(nextFocus, 'data-settings-learning-field', 'settingsLearningField');
-      const nextBehaviorField = readSettingsFocusAttr(nextFocus, 'data-settings-behavior-field', 'settingsBehaviorField');
       const nextCredEngine = readSettingsFocusAttr(nextFocus, 'data-settings-cred-input', 'settingsCredInput');
       const matchesNumericField = Boolean(
         (nextRetentionField && (!spec.retentionField || nextRetentionField === spec.retentionField)) ||
-        (nextLearningField && (!spec.learningField || nextLearningField === spec.learningField)) ||
-        (nextBehaviorField && (!spec.behaviorField || nextBehaviorField === spec.behaviorField))
+        (nextLearningField && (!spec.learningField || nextLearningField === spec.learningField))
       );
       if (
         spec.retentionValue !== undefined &&
@@ -688,33 +663,7 @@
     return tr('settings.retention.duration_days_hours', '{h}h ({d}d {rem}h)', '{h}時間 ({d}日{rem}時間)', { h, d, rem });
   }
 
-  function retentionUnitLabel(field, unitOverride) {
-    if (typeof unitOverride === 'string' && unitOverride.trim() !== '') {
-      return unitOverride.trim();
-    }
-    const meta = SETTINGS_RETENTION_META[field];
-    if (meta && meta.unitKey) {
-      const jaFallback = meta.unitJaFallback || (meta.unitKey === 'settings.retention.unit_runs' ? '件' : meta.unitFallback);
-      return tr(meta.unitKey, meta.unitFallback || '', jaFallback);
-    }
-    return tr('settings.retention.unit_hours', 'h', '時間');
-  }
-
-  function formatRetentionValue(field, val, unitOverride) {
-    const meta = SETTINGS_RETENTION_META[field];
-    const hasCustomUnit = (typeof unitOverride === 'string' && unitOverride.trim() !== '') || Boolean(meta && meta.unitKey);
-    if (hasCustomUnit) {
-      const n = Math.trunc(Number(val) || 0);
-      if (n <= 0) {
-        return tr('settings.retention.off', 'Off', 'オフ');
-      }
-      const unit = retentionUnitLabel(field, unitOverride);
-      return tr('settings.retention.count_value', '{n} {unit}', '{n}{unit}', { n, unit });
-    }
-    return formatRetentionDuration(val);
-  }
-
-  function renderRetentionRow(field, title, desc, rawOverride, defaultVal, minVal, maxVal, allowZero, unitOverride) {
+  function renderRetentionRow(field, title, desc, rawOverride, defaultVal, minVal, maxVal, allowZero) {
     const rawNum = Number(rawOverride);
     const rawVal = Number.isFinite(rawNum) && rawNum > 0 ? Math.trunc(rawNum) : 0;
     const defNum = Number(defaultVal);
@@ -724,12 +673,12 @@
     const eff = rawVal > 0 ? rawVal : defVal;
     const overridden = rawVal > 0;
     const defaultHint = tr('settings.retention.default_hint', 'Default: {val}', '既定: {val}', {
-      val: formatRetentionValue(field, defVal, unitOverride)
+      val: formatRetentionDuration(defVal)
     });
     const provenanceText = overridden
-      ? `${tr('settings.retention.overridden', 'Overridden', '上書き中')}: ${formatRetentionValue(field, eff, unitOverride)} · ${defaultHint}`
+      ? `${tr('settings.retention.overridden', 'Overridden', '上書き中')}: ${formatRetentionDuration(eff)} · ${defaultHint}`
       : defaultHint;
-    const unitLabel = retentionUnitLabel(field, unitOverride);
+    const unitLabel = tr('settings.retention.unit_hours', 'h', '時間');
     const resetBtnHTML = overridden
       ? `<button type="button" class="btn ghost sm" data-action="settings-reset-retention" data-field="${esc(field)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
       : '';
@@ -1005,15 +954,7 @@
 
   function renderSettingsModelRow(slotName, slotObj) {
     const titleKey = `settings.slot.${slotName}.title`;
-    const labelKey = `settings.slot.${slotName}.label`;
     const descKey = `settings.slot.${slotName}.desc`;
-    const slotTitleText = (() => {
-      const byTitle = tr(titleKey, '', '');
-      if (byTitle && byTitle !== titleKey) return byTitle;
-      const byLabel = tr(labelKey, '', '');
-      if (byLabel && byLabel !== labelKey) return byLabel;
-      return slotName;
-    })();
     const s = state.settings || {};
     const localOv = (s.feature_models && s.feature_models[slotName]) || null;
 
@@ -1139,7 +1080,7 @@
     return `<div class="setting-row is-stacked settings-model-row" data-slot-row="${esc(slotName)}">
       <div class="settings-model-head">
         <div class="setting-meta">
-          <div class="setting-title"><span>${esc(slotTitleText)}</span>${stalePillHTML}${readOnlyBadgeHTML}${visionBadgeHTML}${noFallbackBadgeHTML}</div>
+          <div class="setting-title"><span>${esc(tr(titleKey, slotName, slotName))}</span>${stalePillHTML}${readOnlyBadgeHTML}${visionBadgeHTML}${noFallbackBadgeHTML}</div>
           <div class="setting-desc">${esc(tr(descKey, '', ''))}</div>
           <div class="setting-provenance">${esc(provenanceText)}</div>
         </div>
@@ -1197,23 +1138,6 @@
       : (notifPerm === 'denied' ? 'red' : (notifPerm === 'unavailable' ? 'yellow' : 'neutral'));
     const notifBrowserOn = Boolean(s.notify_browser) && notifPerm === 'granted';
 
-    const autoTitleInterval = resolveAutoTitleIntervalValue(s.auto_title_interval);
-    const autoTitleOverridden = autoTitleInterval !== DEFAULT_AUTO_TITLE_INTERVAL;
-    const autoTitleLabel = tr('settings.behavior.auto_title_interval.label', 'Auto-title update interval', '自動タイトル更新間隔');
-    const autoTitleDesc = tr('settings.behavior.auto_title_interval.desc', 'Update session title on the 1st chat send and every N sends thereafter (0 disables auto-titling).', '初回と以降N回ごとのチャット送信時にタイトルを自動更新します（0で無効）。');
-    const autoTitleUnit = tr('settings.behavior.auto_title_interval.unit', 'sends', '回');
-    const autoTitleOff = tr('settings.behavior.auto_title_interval.off', 'Off', 'オフ');
-    const autoTitleStatus = autoTitleInterval === 0
-      ? autoTitleOff
-      : tr('settings.behavior.auto_title_interval.summary', '1st + every {val} sends', '初回 + {val}回ごと', { val: autoTitleInterval });
-    const autoTitleDefaultHint = tr('settings.behavior.auto_title_interval.default_hint', 'Default: {val}', '既定: {val}', { val: DEFAULT_AUTO_TITLE_INTERVAL });
-    const autoTitleProvenance = `${autoTitleStatus} · ${autoTitleDefaultHint}`;
-    const autoTitleDecLabel = `${tr('settings.concurrency.decrease', 'Decrease', '減らす')} ${autoTitleLabel}`;
-    const autoTitleIncLabel = `${tr('settings.concurrency.increase', 'Increase', '増やす')} ${autoTitleLabel}`;
-    const autoTitleResetBtnHTML = autoTitleOverridden
-      ? `<button type="button" class="btn ghost sm" data-action="settings-reset-auto-title-interval" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
-      : '';
-
     return `<section class="settings-section" id="settings-sec-behavior" aria-labelledby="settings-sec-behavior-heading">
       <div class="settings-section-head">
         <span class="settings-section-head-left">${ico('sliders', 14)}<span id="settings-sec-behavior-heading">${esc(tr('settings.section.behavior_title', 'Behavior & Notifications', 'チャットと動作'))}</span></span>
@@ -1256,22 +1180,6 @@
           </div>
           <div class="setting-ctrl">
             <button type="button" class="switch-btn${s.hide_flow_sessions ? ' is-on' : ''}" role="switch" aria-checked="${s.hide_flow_sessions ? 'true' : 'false'}" aria-label="${esc(tr('settings.hide_flow_sessions.label', 'Hide flow worker sessions', 'フローワーカーセッションを非表示'))}" data-action="settings-toggle-field" data-field="hide_flow_sessions"><span class="switch-thumb"></span></button>
-          </div>
-        </div>
-        <div class="setting-row" data-auto-title-interval-row="1">
-          <div class="setting-meta">
-            <div class="setting-title">${esc(autoTitleLabel)}</div>
-            <div class="setting-desc">${esc(autoTitleDesc)}</div>
-            <div class="setting-provenance">${esc(autoTitleProvenance)}</div>
-          </div>
-          <div class="setting-ctrl settings-retention-ctrl">
-            <div class="num-stepper" role="group" aria-label="${esc(autoTitleLabel)}">
-              <button type="button" class="num-stepper-btn" data-action="settings-step-auto-title-interval" data-dir="-1" data-cur="${autoTitleInterval}" aria-label="${esc(autoTitleDecLabel)}"${autoTitleInterval <= 0 ? ' disabled' : ''}>−</button>
-              <input type="number" id="settings-behavior-auto-title-interval" class="field-input tabular settings-hours-input" min="0" max="${MAX_AUTO_TITLE_INTERVAL}" step="1" inputmode="numeric" data-settings-behavior-field="auto_title_interval" data-committed-value="${autoTitleInterval}" value="${autoTitleInterval}" aria-label="${esc(autoTitleLabel)}" />
-              <button type="button" class="num-stepper-btn" data-action="settings-step-auto-title-interval" data-dir="1" data-cur="${autoTitleInterval}" aria-label="${esc(autoTitleIncLabel)}"${autoTitleInterval >= MAX_AUTO_TITLE_INTERVAL ? ' disabled' : ''}>+</button>
-            </div>
-            <span class="settings-unit">${esc(autoTitleInterval === 0 ? autoTitleOff : autoTitleUnit)}</span>
-            ${autoTitleResetBtnHTML}
           </div>
         </div>
         <div class="setting-row">
@@ -1694,7 +1602,7 @@
     const reviewModelRowsHTML = ['review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector'].map((slotName) =>
       renderSettingsModelRow(slotName, slotMap[slotName] || null)
     ).join('');
-    const maintenanceModelRowsHTML = ['handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'].map((slotName) =>
+    const maintenanceModelRowsHTML = ['handoff', 'adjudicator', 'reflect'].map((slotName) =>
       renderSettingsModelRow(slotName, slotMap[slotName] || null)
     ).join('');
     const reviewSwarmOn = s.review_swarm_enabled !== false;
@@ -1786,9 +1694,6 @@
     const defSwarmRet = (sys && typeof sys.default_swarm_retention_hours === 'number' && sys.default_swarm_retention_hours > 0)
       ? Math.trunc(sys.default_swarm_retention_hours)
       : 168;
-    const defSwarmMaxRuns = (sys && typeof sys.default_swarm_max_retained_runs === 'number' && sys.default_swarm_max_retained_runs > 0)
-      ? Math.trunc(sys.default_swarm_max_retained_runs)
-      : 10;
     const defBlobGCGrace = (sys && typeof sys.default_blob_gc_grace_hours === 'number' && sys.default_blob_gc_grace_hours > 0)
       ? Math.trunc(sys.default_blob_gc_grace_hours)
       : 336;
@@ -1857,16 +1762,6 @@
         defSwarmRet,
         1,
         2160,
-        false
-      ),
-      renderRetentionRow(
-        'swarm_max_retained_runs',
-        tr('settings.retention.swarm_max_runs.label', 'Max retained finished swarms', '完了済みスウォームの最大保持件数'),
-        tr('settings.retention.swarm_max_runs.desc', 'Keep at most this many finished swarm runs; older terminal runs are pruned automatically (1–500 runs).', '完了したスウォーム実行の最大保持件数。上限を超えた古い終了済み実行は自動で削除されます (1〜500件)。'),
-        Number(s.swarm_max_retained_runs || 0),
-        defSwarmMaxRuns,
-        1,
-        500,
         false
       ),
       renderRetentionRow(
@@ -3014,23 +2909,6 @@
     'settings-reset-prune-epochs': () => {
       Promise.resolve(dispatchSettingsPatch({ prune_idle_epochs: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
     },
-    'settings-step-auto-title-interval': (target) => {
-      const ds = (target && target.dataset) || {};
-      const dir = Number(ds.dir || 0);
-      if (!Number.isFinite(dir) || dir === 0) return;
-      const curSource = (state.settings && typeof state.settings.auto_title_interval === 'number')
-        ? state.settings.auto_title_interval
-        : (ds.cur !== undefined && ds.cur !== '' ? Number(ds.cur) : DEFAULT_AUTO_TITLE_INTERVAL);
-      const cur = resolveAutoTitleIntervalValue(curSource);
-      const step = dir > 0 ? 1 : -1;
-      const next = Math.max(0, Math.min(MAX_AUTO_TITLE_INTERVAL, cur + step));
-      if (next !== cur) {
-        Promise.resolve(dispatchSettingsPatch({ auto_title_interval: next })).catch((err) => showToast((err && err.message) || String(err), true));
-      }
-    },
-    'settings-reset-auto-title-interval': () => {
-      Promise.resolve(dispatchSettingsPatch({ auto_title_interval: DEFAULT_AUTO_TITLE_INTERVAL })).catch((err) => showToast((err && err.message) || String(err), true));
-    },
     'settings-cred-toggle-reveal': (target) => {
       const eid = String((target && target.dataset && target.dataset.engineId) || '').trim();
       if (!eid) return;
@@ -3176,24 +3054,6 @@
     document.addEventListener('change', (evt) => {
       const target = evt && evt.target;
       if (!target || !target.dataset) return;
-      if (target.dataset.settingsBehaviorField === 'auto_title_interval') {
-        const curVal = resolveAutoTitleIntervalValue(state.settings && state.settings.auto_title_interval);
-        const rawText = String(target.value !== undefined ? target.value : '').trim();
-        const validInt = /^\d+$/.test(rawText);
-        const parsed = validInt ? Number(rawText) : Number.NaN;
-        const inRange = validInt && Number.isInteger(parsed) && parsed >= 0 && parsed <= MAX_AUTO_TITLE_INTERVAL;
-        if (!inRange) {
-          target.value = String(curVal);
-          showToast(tr('settings.behavior.auto_title_interval.invalid', 'Enter a whole number between 0 and 50 sends (0 disables auto-titling).', '0〜50 の整数を入力してください（0で無効）。'), true);
-          renderSettingsView();
-          return;
-        }
-        target.value = String(parsed);
-        if (parsed !== curVal) {
-          Promise.resolve(dispatchSettingsPatch({ auto_title_interval: parsed })).catch((err) => showToast((err && err.message) || String(err), true));
-        }
-        return;
-      }
       if (target.dataset.settingsLearningField === 'prune_idle_epochs') {
         const curRaw = Number((state.settings && state.settings.prune_idle_epochs) || 0);
         const curVal = Number.isInteger(curRaw) && (curRaw === 0 || (curRaw >= 10 && curRaw <= 1000)) ? curRaw : 0;
@@ -3224,14 +3084,7 @@
         const inRange = validInt && Number.isInteger(parsed) && ((meta.allowZero && parsed === 0) || (parsed >= meta.min && parsed <= meta.max));
         if (!inRange) {
           target.value = String(curEff);
-          const invalidMsg = meta.unitKey
-            ? tr('settings.retention.invalid_range_unit', 'Enter a whole number between {min} and {max} {unit}.', '{min}〜{max} {unit}の範囲で整数を入力してください。', {
-              min: meta.min,
-              max: meta.max,
-              unit: retentionUnitLabel(field)
-            })
-            : tr('settings.retention.invalid_range', 'Enter a whole number between {min} and {max} hours.', '{min}〜{max} 時間の整数を入力してください。', { min: meta.min, max: meta.max });
-          showToast(invalidMsg, true);
+          showToast(tr('settings.retention.invalid_range', 'Enter a whole number between {min} and {max} hours.', '{min}〜{max} 時間の整数を入力してください。', { min: meta.min, max: meta.max }), true);
           renderSettingsView();
           return;
         }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -761,15 +762,6 @@ func (d *openAIHTTPDriver) LastUsed() time.Time {
 	return d.lastUsed
 }
 
-// now returns the driver clock's current time, falling back to the wall clock when no
-// injectable clock is configured. It is the time source for the per-turn TurnController.
-func (d *openAIHTTPDriver) now() time.Time {
-	if d != nil && d.clock != nil {
-		return d.clock.Now()
-	}
-	return time.Now()
-}
-
 func (d *openAIHTTPDriver) Touch() {
 	if d == nil {
 		return
@@ -1225,39 +1217,32 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		maxTokens = defaultOpenAIMaxTokens
 	}
 
-	// Soft-deadline wrap-up: once the remaining turn time budget drops to or below the
-	// wrap-up margin, reading tools are disabled and the worker is steered to post its
-	// verified findings and conclude. The step budget, wrap-up gate, and usage accounting
-	// all live in one TurnController shared with the acp_stdio hook path.
-	turnDeadline, _ := turnCtx.Deadline()
-	wrapUpMargin := turnWrapUp
-	if wrapUpMargin <= 0 {
-		wrapUpMargin = d.cfg.WrapUpMargin
+	effectiveMaxSteps := turnMaxSteps
+	if effectiveMaxSteps <= 0 {
+		effectiveMaxSteps = d.cfg.MaxToolSteps
 	}
-	// Step-budget precedence mirrors the acp_stdio path (turnControllerFor): the per-turn
-	// override wins, then the session-configured cfg.MaxToolSteps, and only then does the
-	// driver default apply.
-	maxToolSteps := turnMaxSteps
-	if maxToolSteps <= 0 {
-		maxToolSteps = d.cfg.MaxToolSteps
+	if effectiveMaxSteps <= 0 {
+		if strictReadOnly {
+			effectiveMaxSteps = defaultOpenAIReadOnlySteps
+		} else {
+			effectiveMaxSteps = defaultOpenAIMaxToolSteps
+		}
 	}
-	turnCtl := NewTurnController(TurnBudget{
-		MaxToolSteps:    maxToolSteps,
-		StepCap:         defaultOpenAIMaxToolSteps,
-		ReadOnlyStepCap: defaultOpenAIReadOnlySteps,
-		Deadline:        turnDeadline,
-		WrapUpMargin:    wrapUpMargin,
-		IsSwarmWorker:   d.cfg.Visibility != nil && d.cfg.Visibility.IsSwarmWorker,
-		StrictReadOnly:  strictReadOnly,
-		Now:             d.now,
-	})
-
-	effectiveMaxSteps := turnCtl.EffectiveMaxSteps(strictReadOnly)
 
 	effectiveMaxCostUSD := turnMaxCost
 	if effectiveMaxCostUSD <= 0 {
 		effectiveMaxCostUSD = d.cfg.MaxCostUSD
 	}
+
+	// Soft-deadline wrap-up: once the remaining turn time budget drops to or below the
+	// wrap-up margin, reading tools are disabled and the worker is steered to post its
+	// verified findings and conclude.
+	turnDeadline, hasDeadline := turnCtx.Deadline()
+	wrapUpMargin := turnWrapUp
+	if wrapUpMargin <= 0 {
+		wrapUpMargin = d.cfg.WrapUpMargin
+	}
+	deadlineWarnSent := false
 
 	var turnTextBuf strings.Builder
 	var turnUsage SessionPromptUsage
@@ -1341,7 +1326,7 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 			}, nil
 		}
 		effort := d.CurrentEffort(sid)
-		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, true, nil, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD, turnCtl)
+		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, true, nil, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD)
 		httpCallIdx++
 		if serr != nil {
 			return partialResult(""), serr
@@ -1377,7 +1362,7 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 				if stopReason != "" {
 					return partialResult(stopReason), nil
 				}
-				stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, d.CurrentEffort(sid), false, postTools, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD, turnCtl)
+				stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, d.CurrentEffort(sid), false, postTools, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD)
 				httpCallIdx++
 				if serr != nil {
 					return partialResult(""), serr
@@ -1402,7 +1387,7 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 				}
 				allowedPostCalls := make([]openAIToolCall, 0, len(stepRes.ToolCalls))
 				for _, tc := range stepRes.ToolCalls {
-					if turnCtl.IsWrapUpAllowedTool(tc.Function.Name) {
+					if strings.TrimSpace(tc.Function.Name) == "ace_swarm_post" {
 						allowedPostCalls = append(allowedPostCalls, tc)
 					}
 				}
@@ -1419,7 +1404,7 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 				// calls get an explanatory tool message so the assistant turn stays valid.
 				postIdx := 0
 				for _, tc := range stepRes.ToolCalls {
-					if turnCtl.IsWrapUpAllowedTool(tc.Function.Name) {
+					if strings.TrimSpace(tc.Function.Name) == "ace_swarm_post" {
 						if postIdx < len(postMsgs) {
 							sess.messages = append(sess.messages, postMsgs[postIdx])
 						}
@@ -1450,9 +1435,16 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 	}
 
 	checkSoftDeadline := func() (SessionPromptResult, bool, error) {
-		triggered, remSec := turnCtl.CheckSoftDeadline(d.now())
-		if !triggered {
+		if !hasDeadline || wrapUpMargin <= 0 {
 			return SessionPromptResult{}, false, nil
+		}
+		rem := turnDeadline.Sub(d.clock.Now())
+		if rem > wrapUpMargin {
+			return SessionPromptResult{}, false, nil
+		}
+		remSec := int(math.Ceil(rem.Seconds()))
+		if remSec < 0 {
+			remSec = 0
 		}
 		msg := fmt.Sprintf("Time budget wrap-up (%ds remaining before deadline). Reading tools are now disabled. Post any remaining verified findings via ace_swarm_post now, then output your concise final summary.", remSec)
 		res, err := runSwarmWrapUp("deadline_wrapup", msg)
@@ -1482,7 +1474,7 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		}
 
 		effort := d.CurrentEffort(sid)
-		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, false, nil, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD, turnCtl)
+		stepRes, serr := d.doStreamingStep(turnCtx, sess, callbacks, maxTokens, effort, false, nil, httpCallIdx, effectiveMaxCostUSD, &turnUsage, &turnCostUSD)
 		httpCallIdx++
 		if serr != nil {
 			return partialResult(""), serr
@@ -1608,7 +1600,7 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		sess.messages = append(sess.messages, toolMsgs...)
 		totalToolCalls += len(stepRes.ToolCalls)
 
-		toolStep = turnCtl.CountToolStep()
+		toolStep++
 		if toolStep >= effectiveMaxSteps {
 			if d.cfg.Visibility != nil && d.cfg.Visibility.IsSwarmWorker && len(swarmPostOnlyTools(sess.tools)) > 0 {
 				return runSwarmWrapUp("max_tool_steps", "Tool step budget reached. Reading tools are now disabled. Post any remaining verified findings via ace_swarm_post now, then output your concise final summary.")
@@ -1639,10 +1631,22 @@ func (d *openAIHTTPDriver) Prompt(ctx context.Context, providerSID string, block
 		if len(midSteers) > 0 {
 			notices = append(notices, "[User mid-turn steer]: "+strings.Join(midSteers, "\n"))
 		}
-		// The TurnController owns the one-shot step-budget and soft-deadline advisories.
-		notices = append(notices, turnCtl.TakeNotices()...)
+		if hasDeadline && wrapUpMargin > 0 && !deadlineWarnSent {
+			rem := turnDeadline.Sub(d.clock.Now())
+			if rem <= 2*wrapUpMargin && rem > wrapUpMargin {
+				deadlineWarnSent = true
+				remSec := int(math.Ceil(rem.Seconds()))
+				if remSec < 0 {
+					remSec = 0
+				}
+				notices = append(notices, fmt.Sprintf("Time budget notice: ~%ds remaining before deadline. Stop broad exploration, post verified findings via ace_swarm_post, and prepare your concise final summary.", remSec))
+			}
+		}
 		if maxRepeat >= 3 {
 			notices = append(notices, "Loop guard warning: an identical tool call has repeated 3 times. Change strategy or wrap up and synthesize your final answer without repeating the same tool call.")
+		}
+		if toolStep == effectiveMaxSteps-1 {
+			notices = append(notices, "Tool step budget notice: you have 1 final step remaining. Synthesize your final answer.")
 		}
 		if len(notices) > 0 {
 			sess.messages = append(sess.messages, openAIMessage{
@@ -1828,7 +1832,6 @@ func (d *openAIHTTPDriver) doStreamingStep(
 	effectiveMaxCostUSD float64,
 	turnUsage *SessionPromptUsage,
 	turnCostUSD *float64,
-	ctl *TurnController,
 ) (openAIStepResult, error) {
 	url, err := openAIChatCompletionsURL(d.cfg.EngineSpec.Endpoint)
 	if err != nil {
@@ -1875,7 +1878,7 @@ func (d *openAIHTTPDriver) doStreamingStep(
 			if rerr := d.limiter.waitRPM(ctx); rerr != nil {
 				return openAIStepResult{}, rerr
 			}
-			stepRes, stepErr := d.executeSingleHTTPAttempt(ctx, url, bodyBytes, apiKey, sess.providerSID, callbacks, stepIdx, effectiveMaxCostUSD, turnUsage, turnCostUSD, ctl)
+			stepRes, stepErr := d.executeSingleHTTPAttempt(ctx, url, bodyBytes, apiKey, sess.providerSID, callbacks, stepIdx, effectiveMaxCostUSD, turnUsage, turnCostUSD)
 			safeRelease()
 			return stepRes, stepErr
 		}()
@@ -2031,7 +2034,6 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 	effectiveMaxCostUSD float64,
 	turnUsage *SessionPromptUsage,
 	turnCostUSD *float64,
-	ctl *TurnController,
 ) (openAIStepResult, error) {
 	clk := d.clock
 	if clk == nil {
@@ -2157,7 +2159,7 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		}
 	}
 
-	stepRes, serr := d.readSSEStream(attemptCtx, attemptCancel, resp.Body, apiKey, providerSID, callbacks, stepIdx, int64(len(bodyBytes)), effectiveMaxCostUSD, pokeActivity, &timedOut, actTimeout, turnUsage, turnCostUSD, ctl)
+	stepRes, serr := d.readSSEStream(attemptCtx, attemptCancel, resp.Body, apiKey, providerSID, callbacks, stepIdx, int64(len(bodyBytes)), effectiveMaxCostUSD, pokeActivity, &timedOut, actTimeout, turnUsage, turnCostUSD)
 	var drainErr error
 	if serr == nil && !stepRes.BudgetAbort {
 		_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -2217,7 +2219,6 @@ func (d *openAIHTTPDriver) readSSEStream(
 	actTimeout time.Duration,
 	turnUsage *SessionPromptUsage,
 	turnCostUSD *float64,
-	ctl *TurnController,
 ) (openAIStepResult, error) {
 	lr := &sseLineCapReader{
 		r:         body,
@@ -2620,15 +2621,9 @@ func (d *openAIHTTPDriver) applyOpenAIUsage(ctx context.Context, u *openAIUsageW
 	*turnCostUSD += costUSD
 }
 
-// isParallelSafeOpenAITool reports whether name may run concurrently with sibling
-// tool calls from the same model step. Read/search and swarm reporting tools never
-// mutate the worktree, so they stay parallel-safe in Act mode (strictReadOnly=false).
-// ace_shell is only parallel-safe under strictReadOnly, and every mutating tool
-// (ace_edit, ace_exec, ace_macro, Act-mode ace_shell, ...) returns false so it acts
-// as a strict ordering barrier inside a mixed batch.
 func isParallelSafeOpenAITool(name string, strictReadOnly bool) bool {
 	switch strings.TrimSpace(name) {
-	case "ace_read", "ace_search", "ace_swarm_post", "ace_swarm_board":
+	case "ace_read", "ace_swarm_post":
 		return true
 	case "ace_shell":
 		return strictReadOnly
@@ -2737,61 +2732,44 @@ func (d *openAIHTTPDriver) recordToolTelemetry(ctx context.Context, r openAITool
 	}
 }
 
-// runToolCallGroup executes one contiguous run of parallel-safe tool calls
-// concurrently, bounded by openAIMaxParallelTools, writing every result back into
-// its original slot so call order and telemetry ordering stay deterministic.
-func (d *openAIHTTPDriver) runToolCallGroup(ctx context.Context, group []openAIToolCall, results []openAIToolExecResult) {
-	sem := make(chan struct{}, openAIMaxParallelTools)
-	var wg sync.WaitGroup
-	for i, tc := range group {
-		wg.Add(1)
-		go func(idx int, call openAIToolCall) {
-			defer wg.Done()
-			select {
-			case <-ctx.Done():
-				results[idx] = openAIToolExecResult{call: call, err: ctx.Err()}
-				return
-			case sem <- struct{}{}:
-			}
-			defer func() { <-sem }()
-			results[idx] = d.execSingleToolCall(ctx, call)
-		}(i, tc)
-	}
-	wg.Wait()
-}
-
-// runToolCalls partitions a model step's tool calls into contiguous parallel-safe
-// runs and ordering barriers. Any run of >= 2 parallel-safe calls executes
-// concurrently (bounded by openAIMaxParallelTools); every other call - a lone
-// parallel-safe call or any non-parallel-safe tool such as ace_edit, ace_exec, or
-// Act-mode ace_shell - runs strictly sequentially, so it observes all preceding
-// results and completes before any later call starts. Result slots, tool messages
-// and telemetry are always emitted in the model's original call order.
 func (d *openAIHTTPDriver) runToolCalls(ctx context.Context, toolCalls []openAIToolCall, strictReadOnly bool) ([]openAIMessage, error) {
+	allParallelSafe := len(toolCalls) > 1
+	for _, tc := range toolCalls {
+		if !isParallelSafeOpenAITool(tc.Function.Name, strictReadOnly) {
+			allParallelSafe = false
+			break
+		}
+	}
+
 	results := make([]openAIToolExecResult, len(toolCalls))
-	for i := 0; i < len(toolCalls); {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		end := i
-		for end < len(toolCalls) && isParallelSafeOpenAITool(toolCalls[end].Function.Name, strictReadOnly) {
-			end++
-		}
-		if end-i >= 2 {
-			d.runToolCallGroup(ctx, toolCalls[i:end], results[i:end])
-			for k := i; k < end; k++ {
-				if results[k].err != nil {
-					return nil, results[k].err
+	if allParallelSafe {
+		sem := make(chan struct{}, openAIMaxParallelTools)
+		var wg sync.WaitGroup
+		for i, tc := range toolCalls {
+			wg.Add(1)
+			go func(idx int, call openAIToolCall) {
+				defer wg.Done()
+				select {
+				case <-ctx.Done():
+					results[idx] = openAIToolExecResult{call: call, err: ctx.Err()}
+					return
+				case sem <- struct{}{}:
 				}
+				defer func() { <-sem }()
+				results[idx] = d.execSingleToolCall(ctx, call)
+			}(i, tc)
+		}
+		wg.Wait()
+	} else {
+		for i, tc := range toolCalls {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			i = end
-			continue
+			results[i] = d.execSingleToolCall(ctx, tc)
+			if results[i].err != nil {
+				return nil, results[i].err
+			}
 		}
-		results[i] = d.execSingleToolCall(ctx, toolCalls[i])
-		if results[i].err != nil {
-			return nil, results[i].err
-		}
-		i++
 	}
 
 	for i := range results {

@@ -1784,7 +1784,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			ures, uerr := d.store.Writer().ExecContext(uCtx,
-				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec', 'errored', 'blocked', 'handoff');`,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
 				ts, req.SessionID,
 			)
 			if uerr != nil {
@@ -2781,23 +2781,16 @@ func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunVie
 	for i, e := range rv.Edges {
 		edges[i] = mcp.FlowEdgeSpec{From: e.From, To: e.To}
 	}
-	var originSessionID *string
-	if rv.OriginSessionID != nil {
-		if trimmed := strings.TrimSpace(*rv.OriginSessionID); trimmed != "" {
-			originSessionID = &trimmed
-		}
-	}
 	return mcp.FlowRunInfo{
-		ID:              rv.ID,
-		OriginSessionID: originSessionID,
-		Title:           rv.Title,
-		CurrentWave:     rv.CurrentWave,
-		TotalWaves:      rv.TotalWaves,
-		Status:          rv.Status,
-		CreatedAt:       rv.CreatedAt,
-		FinishedAt:      rv.FinishedAt,
-		Nodes:           nodes,
-		Edges:           edges,
+		ID:          rv.ID,
+		Title:       rv.Title,
+		CurrentWave: rv.CurrentWave,
+		TotalWaves:  rv.TotalWaves,
+		Status:      rv.Status,
+		CreatedAt:   rv.CreatedAt,
+		FinishedAt:  rv.FinishedAt,
+		Nodes:       nodes,
+		Edges:       edges,
 	}
 }
 

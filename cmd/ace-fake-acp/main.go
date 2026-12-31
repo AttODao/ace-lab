@@ -699,7 +699,6 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		}
 	}
 	fullText := strings.Join(textParts, "\n")
-	directiveText := stripUntrustedHistoryBlocks(fullText)
 
 	if strings.HasPrefix(fullText, "Produce a concise structured /handoff summary") {
 		s.mu.Lock()
@@ -710,7 +709,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "handoff summary: preserved context"})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:MID_JSON_EXIT_137_ALWAYS]") {
+	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137_ALWAYS]") {
 		s.dirtyWorktreeFile(params.SessionID, "dirty.txt", "partial crash work\n")
 		s.outMu.Lock()
 		_, werr := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`)
@@ -721,7 +720,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		os.Exit(137)
 	}
 
-	if strings.Contains(directiveText, "[FAKE:MID_JSON_EXIT_137]") {
+	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137]") {
 		if !s.onceTriggered("mid_json_exit_137") {
 			s.dirtyWorktreeFile(params.SessionID, "dirty.txt", "surviving edit\n")
 			s.outMu.Lock()
@@ -735,21 +734,21 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after mid-json crash"})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:ERROR_-32603_ONCE]") {
+	if strings.Contains(fullText, "[FAKE:ERROR_-32603_ONCE]") {
 		if !s.onceTriggered("error_32603_once") {
 			return s.replyError(id, -32603, "simulated internal error")
 		}
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after -32603"})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:EMPTY_SUCCESS_ONCE]") {
+	if strings.Contains(fullText, "[FAKE:EMPTY_SUCCESS_ONCE]") {
 		if !s.onceTriggered("empty_success_once") {
 			return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn"})
 		}
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after empty success"})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:INLINE_API_ERROR_ONCE]") {
+	if strings.Contains(fullText, "[FAKE:INLINE_API_ERROR_ONCE]") {
 		if !s.onceTriggered("inline_api_error_once") {
 			return s.replyResult(id, acp.SessionPromptResult{
 				StopReason: "end_turn",
@@ -759,7 +758,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after inline api error"})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:STDERR_FLOOD_256K]") {
+	if strings.Contains(fullText, "[FAKE:STDERR_FLOOD_256K]") {
 		const total = 262144
 		buf := make([]byte, total)
 		for i := range buf {
@@ -771,7 +770,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "stderr flood complete"})
 	}
 
-	if pidFile, ok := extractDirectiveArg(directiveText, "SPAWN_GRANDCHILD_SLEEP"); ok {
+	if pidFile, ok := extractDirectiveArg(fullText, "SPAWN_GRANDCHILD_SLEEP"); ok {
 		exe, err := os.Executable()
 		if err != nil {
 			return err
@@ -792,7 +791,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		select {}
 	}
 
-	if pidFile, ok := extractDirectiveArg(directiveText, "SPAWN_SIGIGN_GRANDCHILD"); ok {
+	if pidFile, ok := extractDirectiveArg(fullText, "SPAWN_SIGIGN_GRANDCHILD"); ok {
 		if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
 			return err
 		}
@@ -829,7 +828,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		select {}
 	}
 
-	if pidFile, ok := extractDirectiveArg(directiveText, "HANG_STDOUT"); ok {
+	if pidFile, ok := extractDirectiveArg(fullText, "HANG_STDOUT"); ok {
 		if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
 			return err
 		}
@@ -839,23 +838,23 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		select {}
 	}
 
-	if ctrlSock, ok := extractDirectiveArg(directiveText, "HEARTBEAT_STREAM"); ok {
+	if ctrlSock, ok := extractDirectiveArg(fullText, "HEARTBEAT_STREAM"); ok {
 		return s.runHeartbeatStream(id, params.SessionID, ctrlSock)
 	}
 
-	if releasePath, ok := extractDirectiveArg(directiveText, "WAIT_RELEASE"); ok {
+	if releasePath, ok := extractDirectiveArg(fullText, "WAIT_RELEASE"); ok {
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "wait_release", ""); err != nil {
 			return err
 		}
 		if err := waitForFile(releasePath); err != nil {
 			return err
 		}
-		if !strings.Contains(directiveText, "[FAKE:STOP_HOOK") && !strings.Contains(directiveText, "[FAKE:EMIT_UPDATES:") {
+		if !strings.Contains(fullText, "[FAKE:STOP_HOOK") && !strings.Contains(fullText, "[FAKE:EMIT_UPDATES:") {
 			return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "released: " + fullText})
 		}
 	}
 
-	if rawUpdates, ok := extractDirectiveJSON(directiveText, "EMIT_UPDATES", '[', ']'); ok {
+	if rawUpdates, ok := extractDirectiveJSON(fullText, "EMIT_UPDATES", '[', ']'); ok {
 		var items []map[string]any
 		if err := json.Unmarshal([]byte(rawUpdates), &items); err != nil {
 			return s.replyError(id, -32602, "invalid EMIT_UPDATES JSON: "+err.Error())
@@ -879,12 +878,12 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 				return serr
 			}
 		}
-		if !strings.Contains(directiveText, "[FAKE:STOP_HOOK") {
+		if !strings.Contains(fullText, "[FAKE:STOP_HOOK") {
 			return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "updates emitted"})
 		}
 	}
 
-	if rawStop, ok := extractDirectiveJSON(directiveText, "STOP_HOOK_TWICE", '{', '}'); ok {
+	if rawStop, ok := extractDirectiveJSON(fullText, "STOP_HOOK_TWICE", '{', '}'); ok {
 		payload, perr := buildFakeStopHookPayload(params.SessionID, rawStop)
 		if perr != nil {
 			return s.replyError(id, -32602, "invalid STOP_HOOK_TWICE JSON: "+perr.Error())
@@ -903,7 +902,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if rawStop, ok := extractDirectiveJSON(directiveText, "STOP_HOOK", '{', '}'); ok {
+	if rawStop, ok := extractDirectiveJSON(fullText, "STOP_HOOK", '{', '}'); ok {
 		payload, perr := buildFakeStopHookPayload(params.SessionID, rawStop)
 		if perr != nil {
 			return s.replyError(id, -32602, "invalid STOP_HOOK JSON: "+perr.Error())
@@ -918,7 +917,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:STOP_HOOK]") {
+	if strings.Contains(fullText, "[FAKE:STOP_HOOK]") {
 		payload, perr := buildFakeStopHookPayload(params.SessionID, "")
 		if perr != nil {
 			return s.replyError(id, -32602, "invalid STOP_HOOK payload: "+perr.Error())
@@ -933,14 +932,14 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:HOLD_SIBLING]") {
+	if strings.Contains(fullText, "[FAKE:HOLD_SIBLING]") {
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "sibling_alive", ""); err != nil {
 			return err
 		}
 		select {}
 	}
 
-	if strings.Contains(directiveText, "[FAKE:WAIT_STEER]") {
+	if strings.Contains(fullText, "[FAKE:WAIT_STEER]") {
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "wait_steer", ""); err != nil {
 			return err
 		}
@@ -954,7 +953,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "steered: " + steered})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:PRE_TOOL_NATIVE_SHELL]") {
+	if strings.Contains(fullText, "[FAKE:PRE_TOOL_NATIVE_SHELL]") {
 		dec, err := s.runHook("PreToolUse", map[string]any{"tool": "bash", "input": map[string]string{"cmd": "ls"}})
 		if err != nil {
 			return s.replyError(id, -32603, "PreToolUse hook failed: "+err.Error())
@@ -980,7 +979,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if rest, ok := extractCallMCPDirective(directiveText); ok {
+	if rest, ok := extractCallMCPDirective(fullText); ok {
 		toolName, rawArgs, found := strings.Cut(rest, ":")
 		if !found {
 			return s.replyError(id, -32602, "CALL_MCP requires tool:json_args")
@@ -996,7 +995,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: out, ToolCalls: 1})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:REQUEST_PERMISSION]") {
+	if strings.Contains(fullText, "[FAKE:REQUEST_PERMISSION]") {
 		raw, err := s.callClient("session/request_permission", acp.PermissionRequest{
 			SessionID: params.SessionID,
 			ToolName:  "ace_shell",
@@ -1018,7 +1017,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:ASK_QUESTIONS]") {
+	if strings.Contains(fullText, "[FAKE:ASK_QUESTIONS]") {
 		raw, err := s.callClient("session/questions", acp.QuestionsRequest{
 			SessionID: params.SessionID,
 			Questions: []acp.QuestionItem{
@@ -1042,7 +1041,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if strings.Contains(directiveText, "[FAKE:AUTONOMOUS_DECISION]") {
+	if strings.Contains(fullText, "[FAKE:AUTONOMOUS_DECISION]") {
 		reply := "Proceeding unattended.\n" +
 			`<autonomous-decision>{"topic":"logging","decision":"preserve structured json","rationale":"matches existing daemon format","impact":"low"}</autonomous-decision>`
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: reply})
@@ -1435,69 +1434,6 @@ func (s *fakeServer) callMCPTool(sid, toolName string, args any) (string, error)
 		return "", fmt.Errorf("MCP tool %s error: %s", toolName, out)
 	}
 	return out, nil
-}
-
-func stripUntrustedHistoryBlocks(s string) string {
-	const (
-		openTag  = "<untrusted-history>"
-		closeTag = "</untrusted-history>"
-	)
-	if indexFoldASCII(s, openTag) < 0 {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	pos := 0
-	for {
-		openRel := indexFoldASCII(s[pos:], openTag)
-		if openRel < 0 {
-			b.WriteString(s[pos:])
-			break
-		}
-		openIdx := pos + openRel
-		b.WriteString(s[pos:openIdx])
-		afterOpen := openIdx + len(openTag)
-		closeRel := indexFoldASCII(s[afterOpen:], closeTag)
-		if closeRel < 0 {
-			break
-		}
-		pos = afterOpen + closeRel + len(closeTag)
-	}
-	return b.String()
-}
-
-func indexFoldASCII(s, substr string) int {
-	n := len(substr)
-	if n == 0 {
-		return 0
-	}
-	if n > len(s) {
-		return -1
-	}
-	firstLower := toLowerASCII(substr[0])
-	for i := 0; i <= len(s)-n; i++ {
-		if toLowerASCII(s[i]) != firstLower {
-			continue
-		}
-		match := true
-		for j := 1; j < n; j++ {
-			if toLowerASCII(s[i+j]) != toLowerASCII(substr[j]) {
-				match = false
-				break
-			}
-		}
-		if match {
-			return i
-		}
-	}
-	return -1
-}
-
-func toLowerASCII(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
 }
 
 func extractCallMCPDirective(text string) (string, bool) {

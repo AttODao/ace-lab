@@ -87,12 +87,7 @@ type ExecOutcome struct {
 	Output      string
 	Stderr      string
 	InfraReason string
-	// InfraError marks an infrastructure-level refusal that must never be counted as a
-	// code strike (for example a dirty-worktree offload rejection).
-	InfraError bool
-	// ErrSummary is a concise human-readable failure summary for logs and handoff cards.
-	ErrSummary string
-	Err        error
+	Err         error
 }
 
 // ExecutionBackend submits commands without occupying ACP worker slots on detach/exec.

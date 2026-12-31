@@ -276,9 +276,6 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 		); err != nil {
 			return rollback(fmt.Errorf("insert handoff_card: %w", err))
 		}
-		if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerHandoffCard, cardID, []string{cardJSON}, nowUnix); serr != nil {
-			return rollback(fmt.Errorf("sync handoff_card blob refs: %w", serr))
-		}
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE sessions
 			SET attention_state = 'handoff', attention_summary = ?, updated_at = ?
@@ -552,7 +549,6 @@ type SettingsPatchRequest struct {
 	SessionAutoArchiveHours       *int                                    `json:"session_auto_archive_hours,omitempty"`
 	ArchivedSessionRetentionHours *int                                    `json:"archived_session_retention_hours,omitempty"`
 	SwarmRetentionHours           *int                                    `json:"swarm_retention_hours,omitempty"`
-	SwarmMaxRetainedRuns          *int                                    `json:"swarm_max_retained_runs,omitempty"`
 	BlobGCGraceHours              *int                                    `json:"blob_gc_grace_hours,omitempty"`
 	CheckpointRetentionHours      *int                                    `json:"checkpoint_retention_hours,omitempty"`
 	CacheRetentionHours           *int                                    `json:"cache_retention_hours,omitempty"`
@@ -561,7 +557,6 @@ type SettingsPatchRequest struct {
 	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis,omitempty"`
 	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs,omitempty"`
 	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled,omitempty"`
-	AutoTitleInterval             *int                                    `json:"auto_title_interval,omitempty"`
 	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled,omitempty"`
 	FeatureModels                 map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
 	Reset                         bool                                    `json:"reset,omitempty"`
@@ -861,7 +856,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, swarm_max_retained_runs, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, auto_title_interval, plugin_enabled, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -918,12 +913,6 @@ func workspaceAdminToolSpecs() []ToolSpec {
 								"maximum":     config.MaxUserSwarmRetentionHours,
 								"description": "Hours to retain terminal swarm runs before purging (0 = inherit config.toml [swarm].retention_hours, default 168h).",
 							},
-							"swarm_max_retained_runs": map[string]any{
-								"type":        "integer",
-								"minimum":     0,
-								"maximum":     config.MaxUserSwarmMaxRetainedRuns,
-								"description": "Maximum number of newest swarm runs to retain (0 inherits config.toml [swarm].max_retained_runs default 10; 1..500 deletes older finished runs).",
-							},
 							"blob_gc_grace_hours": map[string]any{
 								"type":        "integer",
 								"minimum":     0,
@@ -964,12 +953,6 @@ func workspaceAdminToolSpecs() []ToolSpec {
 								"type":        "boolean",
 								"description": "Enable multi-lens review swarms for review gates.",
 							},
-							"auto_title_interval": map[string]any{
-								"type":        "integer",
-								"minimum":     0,
-								"maximum":     50,
-								"description": "Interval of chat sends between automatic session title updates (0 disables auto-titling; N >= 1 updates the title on the 1st chat send and every N sends thereafter).",
-							},
 							"plugin_enabled": map[string]any{
 								"type":        "object",
 								"description": "Per-plugin enabled overrides keyed by plugin ID; pass true/false to override or null to clear.",
@@ -979,14 +962,14 @@ func workspaceAdminToolSpecs() []ToolSpec {
 							},
 							"feature_models": map[string]any{
 								"type":        "object",
-								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect', 'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector', 'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'); pass null to reset a slot. Each slot supports primary model/effort, no_fallback (disable fallback), and up to 2 ordered fallbacks.",
+								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect', 'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector', 'handoff', 'adjudicator', 'reflect'); pass null to reset a slot. Each slot supports primary model/effort, no_fallback (disable fallback), and up to 2 ordered fallbacks.",
 								"additionalProperties": map[string]any{
 									"type": []string{"object", "null"},
 									"properties": map[string]any{
 										"engine":           map[string]any{"type": "string"},
 										"model":            map[string]any{"type": "string"},
 										"behavior_profile": map[string]any{"type": "string"},
-										"effort":           map[string]any{"type": "string", "description": "Effort level (low, medium, high, xhigh, max; empty string clears override)."},
+										"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
 										"no_fallback":      map[string]any{"type": "boolean", "description": "Explicitly disable all model fallbacks for this slot."},
 										"fallbacks": map[string]any{
 											"type":        "array",
@@ -998,7 +981,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 													"engine":           map[string]any{"type": "string"},
 													"model":            map[string]any{"type": "string"},
 													"behavior_profile": map[string]any{"type": "string"},
-													"effort":           map[string]any{"type": "string", "description": "Effort level (low, medium, high, xhigh, max; empty string clears override)."},
+													"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max", ""}},
 												},
 											},
 										},
@@ -1244,9 +1227,6 @@ func (s *Server) toolSettingsUpdate(ctx context.Context, state *SessionState, ra
 	}
 	if req.PruneIdleEpochs != nil && !config.IsValidPruneIdleEpochs(*req.PruneIdleEpochs) {
 		return fmt.Sprintf("ace_settings_update: invalid prune_idle_epochs %d (must be 0 or 10..1000)", *req.PruneIdleEpochs), true
-	}
-	if req.AutoTitleInterval != nil && (*req.AutoTitleInterval < 0 || *req.AutoTitleInterval > 50) {
-		return fmt.Sprintf("ace_settings_update: invalid auto_title_interval %d (must be 0..50)", *req.AutoTitleInterval), true
 	}
 	res, err := admin.UpdateSettings(ctx, req)
 	if err != nil {

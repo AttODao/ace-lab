@@ -32,13 +32,6 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 		ms.steerMu.Unlock()
 		return DeliveryResult{}, err
 	}
-	// A steer that arrives after StopSession opened its stop window must never fall back
-	// to a prompt_queue insert or an orphaned .queue file, because the driver is already
-	// detached and the stop owns the teardown of the session's runtime artifacts.
-	if ms.stopping {
-		ms.steerMu.Unlock()
-		return DeliveryResult{}, fmt.Errorf("%w: %s", ErrSessionStopping, sessionID)
-	}
 	accepting := ms.acceptingSteer
 	turnSeq := ms.turnSeq
 	var drv EngineDriver
@@ -75,16 +68,10 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 			return DeliveryResult{Mode: "steer", TurnSeq: turnSeq}, nil
 		}
 	}
-	// Queue fallback. steerMu stays held across the fallback decision and the insert so a
-	// concurrent StopSession cannot set stopping=true and run CleanupSteerQueueOnly between
-	// our acceptingSteer/driver snapshot and our own queue mutation.
+	ms.steerMu.Unlock()
+
 	if err := ctx.Err(); err != nil {
-		ms.steerMu.Unlock()
 		return DeliveryResult{}, err
-	}
-	if ms.stopping {
-		ms.steerMu.Unlock()
-		return DeliveryResult{}, fmt.Errorf("%w: %s", ErrSessionStopping, sessionID)
 	}
 
 	qid := ulid.Make().String()
@@ -97,7 +84,6 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 	}
 	ms.mu.Unlock()
 	if ephemeral {
-		ms.steerMu.Unlock()
 		return DeliveryResult{Mode: "queue", QueueID: qid}, nil
 	}
 	if m.store != nil {
@@ -108,11 +94,9 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 			Content:   text,
 			CreatedAt: m.clock.Now().Unix(),
 		}); ierr != nil {
-			ms.steerMu.Unlock()
 			return DeliveryResult{}, ierr
 		}
 	}
-	ms.steerMu.Unlock()
 	return DeliveryResult{Mode: "queue", QueueID: qid}, nil
 }
 
@@ -296,20 +280,6 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 		m.mu.Unlock()
 		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
-	m.mu.Unlock()
-
-	// Open the stop window before the driver is detached. Taking steerMu here (never
-	// holding m.mu or ms.mu across it, and never holding it across the driver teardown or
-	// the doneCh wait below) guarantees two things at once: an in-flight Steer that still
-	// holds steerMu completes its insert before stopping flips, and every later Steer sees
-	// stopping=true and aborts with ErrSessionStopping instead of inserting a rogue
-	// prompt_queue row or writing an orphaned .queue file after ms.driver became nil.
-	ms.steerMu.Lock()
-	ms.stopping = true
-	ms.acceptingSteer = false
-	ms.steerMu.Unlock()
-
-	m.mu.Lock()
 	ms.mu.Lock()
 	cancel := ms.turnCancel
 	doneCh := ms.turnDone
@@ -342,6 +312,10 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	capVal := m.subprocessCapLocked()
 	m.mu.Unlock()
 
+	ms.steerMu.Lock()
+	ms.acceptingSteer = false
+	ms.steerMu.Unlock()
+
 	if cancel != nil {
 		cancel()
 	}
@@ -371,9 +345,6 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	}
 	ms.steerMu.Lock()
 	cleanupErr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
-	// The stop window closes only after the steer queue artifact cleanup has run, so a
-	// Steer that resumes after the window reopens cannot race a late cleanup.
-	ms.stopping = false
 	ms.steerMu.Unlock()
 	return errors.Join(cancelErr, waitErr, cleanupErr)
 }

@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"weak"
 
@@ -178,29 +177,6 @@ func (m *WorkerManager) WaitTurnDone(ctx context.Context, sessionID string) erro
 	}
 }
 
-func contextWithClockTimeout(parent context.Context, clk config.Clock, d time.Duration) (context.Context, context.CancelFunc, *atomic.Bool) {
-	timedOut := &atomic.Bool{}
-	if d <= 0 {
-		ctx, cancel := context.WithCancel(parent)
-		return ctx, cancel, timedOut
-	}
-	if _, isReal := clk.(config.RealClock); isReal || clk == nil {
-		ctx, cancel := context.WithTimeout(parent, d)
-		return ctx, cancel, timedOut
-	}
-	ctx, cancel := context.WithCancel(parent)
-	ch := clk.After(d)
-	go func() {
-		select {
-		case <-ch:
-			timedOut.Store(true)
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, cancel, timedOut
-}
-
 // RunTurn checks QuotaGuard, runs Middleware PrePrompt, appends <system-state-delta> / <reanchor>,
 // executes session/prompt with at most 1 retry on crash/empty-SUCCESS/inline-poison/-32603,
 // parses <autonomous-decision> blocks, and runs Middleware PostResponse.
@@ -314,7 +290,6 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.turnToolSteps = 0
 		ms.turnDeadline = time.Time{}
 		ms.turnWrapUpMargin = 0
-		ms.turnCtl = nil
 		hasHeldPinPermit := ms.turnEndPermit != nil || ms.adoptedPinPermit != nil
 		ms.mu.Unlock()
 		if hasHeldPinPermit {
@@ -328,14 +303,6 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			activePermit = nil
 		}
 	}()
-	var activeExecCancel context.CancelFunc
-	clearExecCancel := func() {
-		if activeExecCancel != nil {
-			activeExecCancel()
-			activeExecCancel = nil
-		}
-	}
-	defer clearExecCancel()
 
 	var (
 		promptPrepared     bool
@@ -604,33 +571,6 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				return TurnResult{SessionID: req.SessionID}, perr
 			}
 		}
-		clearExecCancel()
-		execCtx := turnCtx
-		var execTimedOut *atomic.Bool
-		var turnDeadline time.Time
-		if req.TurnTimeout > 0 {
-			var execCancel context.CancelFunc
-			execCtx, execCancel, execTimedOut = contextWithClockTimeout(turnCtx, m.clock, req.TurnTimeout)
-			activeExecCancel = execCancel
-			if _, isReal := m.clock.(config.RealClock); isReal || m.clock == nil {
-				if dl, ok := execCtx.Deadline(); ok {
-					turnDeadline = dl
-				}
-			} else {
-				turnDeadline = m.clock.Now().Add(req.TurnTimeout)
-			}
-		} else if dl, ok := execCtx.Deadline(); ok {
-			turnDeadline = dl
-		}
-		execCtxErr := func() error {
-			if execTimedOut != nil && execTimedOut.Load() {
-				return context.DeadlineExceeded
-			}
-			if err := execCtx.Err(); err != nil {
-				return err
-			}
-			return turnCtx.Err()
-		}
 		if !traceStarted {
 			m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
 			traceStarted = true
@@ -644,6 +584,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if req.WrapUpMarginOverride > 0 {
 			effectiveWrapUp = req.WrapUpMarginOverride
 		}
+		turnDeadline, hasDeadline := turnCtx.Deadline()
+		if !hasDeadline {
+			turnDeadline = time.Time{}
+		}
 		ms.mu.Lock()
 		if ms.activeTurn != nil {
 			ms.activeTurn.planRecorded = false
@@ -652,27 +596,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.turnMaxToolSteps = effectiveMaxSteps
 		ms.turnDeadline = turnDeadline
 		ms.turnWrapUpMargin = effectiveWrapUp
-		// One shared TurnController per turn candidate: the PreToolUse hook path and the
-		// in-process openai_http loop both delegate their step budget, soft-deadline
-		// wrap-up gate, and usage accounting to it.
-		ms.turnCtl = NewTurnController(TurnBudget{
-			MaxToolSteps:  effectiveMaxSteps,
-			Deadline:      turnDeadline,
-			WrapUpMargin:  effectiveWrapUp,
-			IsSwarmWorker: cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker,
-			Now:           m.clock.Now,
-		})
 		ms.mu.Unlock()
-
-		if req.OnTurnExecutionStart != nil {
-			req.OnTurnExecutionStart(turnDeadline)
-		}
 
 		candEffortOverride := req.EffortOverride
 		if candIdx > 0 {
 			candEffortOverride = ""
 			if req.TurnSeq > 1 {
-				replayPrefix = m.prepareReplay(execCtx, ms, cfg, req)
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 			}
 		}
 
@@ -687,11 +617,6 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				ms.lastToolFailed = false
 				ms.stopNudgeFiredTurn = 0
 				ms.turnToolSteps = 0
-				if ms.turnCtl != nil {
-					// A retried attempt starts from a clean step budget while keeping the
-					// turn's usage totals and absolute deadline.
-					ms.turnCtl.ResetSteps()
-				}
 				ms.mu.Unlock()
 				ms.steerMu.Lock()
 				if len(ms.attemptSteers) > 0 {
@@ -703,11 +628,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				}
 			}
 			forceNew := iteration > 0 || candIdx > 0
-			drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(execCtx, ms, forceNew, candEffortOverride)
+			drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew, candEffortOverride)
 			if derr != nil {
 				lastErr = derr
-				if eerr := execCtxErr(); eerr != nil {
-					return TurnResult{SessionID: req.SessionID}, eerr
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 				}
 				if candNonQuotaRetries == 0 && isRetryableTurnErr(derr) {
 					if isSubproc && activePermit == nil && borrowedAdopted {
@@ -715,12 +640,12 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						staleDrv := ms.driver
 						ms.mu.Unlock()
 						if staleDrv != nil {
-							m.closePoisonedDriver(execCtx, ms, staleDrv)
+							m.closePoisonedDriver(turnCtx, ms, staleDrv)
 						}
-						reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth)
+						reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
 						if aerr != nil {
-							if eerr := execCtxErr(); eerr != nil {
-								return TurnResult{SessionID: req.SessionID}, eerr
+							if turnCtx.Err() != nil {
+								return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 							}
 							if hasNextFallback {
 								lastErr = aerr
@@ -734,7 +659,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					candNonQuotaRetries++
 					nonQuotaRetries++
 					retries++
-					replayPrefix = m.prepareReplay(execCtx, ms, cfg, req)
+					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 					continue
 				}
 				break
@@ -747,12 +672,12 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					ms.mu.Unlock()
 				}
 				if hasHistory {
-					replayPrefix = m.prepareReplay(execCtx, ms, cfg, req)
+					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 				}
 			}
-			if eerr := execCtxErr(); eerr != nil {
+			if turnCtx.Err() != nil {
 				serr := m.detachOrCancelDriver(ms, drv, acpSID)
-				return TurnResult{SessionID: req.SessionID}, errors.Join(eerr, serr)
+				return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 			}
 			if cfg.Ephemeral {
 				var ephemeralSteers []string
@@ -805,7 +730,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				twu.SetTurnWrapUpMargin(effectiveWrapUp)
 			}
 
-			res, perr := drv.Prompt(execCtx, acpSID, blocks)
+			res, perr := drv.Prompt(turnCtx, acpSID, blocks)
 			if perr != nil && (res.ToolCalls > 0 || res.Usage != nil) {
 				lastPromptRes = res
 			}
@@ -834,9 +759,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				}
 			}
 			if perr != nil {
-				if eerr := execCtxErr(); eerr != nil {
+				if turnCtx.Err() != nil {
 					serr := m.detachOrCancelDriver(ms, drv, acpSID)
-					return buildErrResult(res), errors.Join(eerr, serr)
+					return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 				}
 
 				if m.quota != nil && isRuntimeQuotaOr429Err(perr, res.Text) {
@@ -847,11 +772,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					if hasNextFallback || noFallbackReplay {
 						if noFallbackReplay {
 							// Queued mid-turn steers must not be replayed on a fresh session.
-							m.discardSteersForTurn(execCtx, ms, cfg, acpSID)
+							m.discardSteersForTurn(turnCtx, ms, cfg, acpSID)
 						} else {
-							m.preserveSteersForRetry(execCtx, ms, cfg, acpSID)
+							m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
 						}
-						m.closePoisonedDriver(execCtx, ms, drv)
+						m.closePoisonedDriver(turnCtx, ms, drv)
 						if isSubproc {
 							if activePermit != nil {
 								activePermit.release(m)
@@ -864,9 +789,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						if inv, ok := m.quota.(quota.CacheInvalidator); ok {
 							inv.InvalidateCache()
 						}
-						st, checkErr := m.quota.CheckBeforeTurn(execCtx, cfg.EngineID, cfg.ModelID)
-						if eerr := execCtxErr(); eerr != nil {
-							return buildErrResult(res), eerr
+						st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
+						if turnCtx.Err() != nil {
+							return buildErrResult(res), turnCtx.Err()
 						}
 						if checkErr == nil {
 							bucket := strings.TrimSpace(st.Bucket)
@@ -884,8 +809,8 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					if quotaWaitRetries < 5 && !noFallbackReplay && res.ToolCalls == 0 {
 						midWaitOpts := m.buildQuotaWaitOptionsFor(cfg.SessionID, req.TurnSeq, cfg.EngineID, cfg.ModelID, cfg.Ephemeral)
 						if midWaitOpts.WaitOnExhaustion {
-							m.preserveSteersForRetry(execCtx, ms, cfg, acpSID)
-							m.closePoisonedDriver(execCtx, ms, drv)
+							m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
+							m.closePoisonedDriver(turnCtx, ms, drv)
 							if isSubproc {
 								if activePermit != nil {
 									activePermit.release(m)
@@ -899,9 +824,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 							if inv, ok := m.quota.(quota.CacheInvalidator); ok {
 								inv.InvalidateCache()
 							}
-							st, checkErr := m.quota.CheckBeforeTurn(execCtx, cfg.EngineID, cfg.ModelID)
-							if eerr := execCtxErr(); eerr != nil {
-								return buildErrResult(res), eerr
+							st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
+							if turnCtx.Err() != nil {
+								return buildErrResult(res), turnCtx.Err()
 							}
 							if checkErr == nil {
 								bucket := strings.TrimSpace(st.Bucket)
@@ -910,20 +835,20 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 								}
 								m.quota.Record429(bucket)
 							}
-							if _, qerr := quota.WaitUntilAvailable(execCtx, m.quota, cfg.EngineID, cfg.ModelID, midWaitOpts); qerr != nil {
-								if eerr := execCtxErr(); eerr != nil {
-									return buildErrResult(res), eerr
+							if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, midWaitOpts); qerr != nil {
+								if turnCtx.Err() != nil {
+									return buildErrResult(res), turnCtx.Err()
 								}
 								return buildErrResult(res), qerr
 							}
-							if eerr := execCtxErr(); eerr != nil {
-								return buildErrResult(res), eerr
+							if turnCtx.Err() != nil {
+								return buildErrResult(res), turnCtx.Err()
 							}
 							if isSubproc {
-								reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth)
+								reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
 								if aerr != nil {
-									if eerr := execCtxErr(); eerr != nil {
-										return buildErrResult(res), eerr
+									if turnCtx.Err() != nil {
+										return buildErrResult(res), turnCtx.Err()
 									}
 									if hasNextFallback {
 										lastErr = aerr
@@ -935,7 +860,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 							}
 							quotaWaitRetries++
 							retries++
-							replayPrefix = m.prepareReplay(execCtx, ms, cfg, req)
+							replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 							continue
 						}
 					}
@@ -946,11 +871,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					// or a fallback one; after side-effecting tool calls (noFallbackReplay) the
 					// queued steers must be discarded instead of being delivered twice.
 					if !noFallbackReplay && (candNonQuotaRetries == 0 || hasNextFallback) {
-						m.preserveSteersForRetry(execCtx, ms, cfg, acpSID)
+						m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
 					} else {
-						m.discardSteersForTurn(execCtx, ms, cfg, acpSID)
+						m.discardSteersForTurn(turnCtx, ms, cfg, acpSID)
 					}
-					m.closePoisonedDriver(execCtx, ms, drv)
+					m.closePoisonedDriver(turnCtx, ms, drv)
 				} else {
 					if serr := m.detachOrCancelDriver(ms, drv, acpSID); serr != nil {
 						perr = errors.Join(perr, serr)
@@ -963,10 +888,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				// forbidden once this turn already executed side-effecting tool calls.
 				if !noFallbackReplay && candNonQuotaRetries == 0 && isRetryableTurnErr(perr) {
 					if isSubproc && activePermit == nil && borrowedAdopted {
-						reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth)
+						reacq, aerr := m.acquireSubprocessPermitHandle(turnCtx, cfg.SubprocessDepth)
 						if aerr != nil {
-							if eerr := execCtxErr(); eerr != nil {
-								return buildErrResult(res), eerr
+							if turnCtx.Err() != nil {
+								return buildErrResult(res), turnCtx.Err()
 							}
 							if hasNextFallback {
 								lastErr = aerr
@@ -980,7 +905,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					candNonQuotaRetries++
 					nonQuotaRetries++
 					retries++
-					replayPrefix = m.prepareReplay(execCtx, ms, cfg, req)
+					replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 					continue
 				}
 				break
@@ -1001,19 +926,19 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				closedSteerWindow := false
 				pendingSep := false
 				for i := 0; i < maxSteerFollowups; i++ {
-					if eerr := execCtxErr(); eerr != nil {
+					if turnCtx.Err() != nil {
 						serr := m.detachOrCancelDriver(ms, drv, acpSID)
-						return buildErrResult(res), errors.Join(eerr, serr)
+						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 					}
 					ms.steerMu.Lock()
-					leftover, derr := DrainSteerQueueForContinuation(execCtx, cfg.SteerDir, acpSID)
+					leftover, derr := DrainSteerQueueForContinuation(turnCtx, cfg.SteerDir, acpSID)
 					if derr != nil {
 						ms.acceptingSteer = false
 						ms.steerMu.Unlock()
 						closedSteerWindow = true
-						if eerr := execCtxErr(); eerr != nil {
+						if turnCtx.Err() != nil {
 							serr := m.detachOrCancelDriver(ms, drv, acpSID)
-							return buildErrResult(res), errors.Join(eerr, serr)
+							return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 						}
 						if m.bus != nil {
 							m.bus.PublishEphemeral(notify.Event{
@@ -1079,11 +1004,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						Type: "text",
 						Text: "[User mid-turn steer]: " + strings.Join(leftover, "\n"),
 					}}
-					fres, ferr := drv.Prompt(execCtx, acpSID, followBlocks)
+					fres, ferr := drv.Prompt(turnCtx, acpSID, followBlocks)
 					if ferr != nil {
 						serr := m.detachOrCancelDriver(ms, drv, acpSID)
-						if eerr := execCtxErr(); eerr != nil {
-							return buildErrResult(res), errors.Join(eerr, serr)
+						if turnCtx.Err() != nil {
+							return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
 						}
 						return buildErrResult(res), errors.Join(ferr, serr)
 					}
@@ -1188,22 +1113,22 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			preMiddlewareText := assistantText
 			if m.middleware != nil {
 				var merr error
-				assistantText, merr = m.middleware.RunPostResponse(execCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
+				assistantText, merr = m.middleware.RunPostResponse(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
 					SessionID: cfg.SessionID,
 					TurnSeq:   req.TurnSeq,
 					RoleID:    string(cfg.RoleID),
 					ModelID:   cfg.ModelID,
 				}, assistantText)
 				if merr != nil {
-					if eerr := execCtxErr(); eerr != nil {
-						return buildErrResult(res), eerr
+					if turnCtx.Err() != nil {
+						return buildErrResult(res), turnCtx.Err()
 					}
 					return buildErrResult(res), merr
 				}
 			}
 			rewritten := assistantText != preMiddlewareText
-			if eerr := execCtxErr(); eerr != nil {
-				return buildErrResult(res), eerr
+			if turnCtx.Err() != nil {
+				return buildErrResult(res), turnCtx.Err()
 			}
 			if m.store != nil && !cfg.Ephemeral && len(decisions) > 0 {
 				decJSON, merr := json.Marshal(decisions)
@@ -1259,21 +1184,15 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}, nil
 		}
 
-		// Inner candidate loop exited with an error. Release any permit and execution timer
-		// before trying the next fallback.
-		eerr := execCtxErr()
-		clearExecCancel()
+		// Inner candidate loop exited with an error. Release any permit before trying the next fallback.
 		if activePermit != nil {
 			activePermit.release(m)
 			activePermit = nil
 		}
-		if eerr != nil {
-			return buildErrResult(lastPromptRes), eerr
+		if turnCtx.Err() != nil {
+			return buildErrResult(lastPromptRes), turnCtx.Err()
 		}
 		if hasNextFallback && lastErr != nil && !noFallbackReplay {
-			ms.mu.Lock()
-			ms.turnDeadline = time.Time{}
-			ms.mu.Unlock()
 			fallbackReason = lastErr.Error()
 			continue
 		}
@@ -1292,13 +1211,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.mu.Unlock()
 	if m.store != nil && !primaryCfg.Ephemeral {
 		if _, uerr := m.store.Writer().ExecContext(turnCtx,
-			`UPDATE sessions
-			SET attention_state = CASE WHEN source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '' THEN attention_state ELSE 'errored' END,
-			    attention_summary = CASE WHEN source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '' THEN attention_summary ELSE ? END,
-			    acp_session_ref = NULL,
-			    frozen_prefix_sha256 = NULL,
-			    updated_at = ?
-			WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
+			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
 			lastErr.Error(), m.clock.Now().Unix(), primaryCfg.SessionID,
 		); uerr != nil {
 			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))
