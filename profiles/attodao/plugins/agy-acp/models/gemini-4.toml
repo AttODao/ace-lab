@@ -37,6 +37,7 @@ native_shell_deny_fatal = true
 [profiles.context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 65
+context_window_tokens = 250000
 max_active_skills = 4
 subtask_prefix_sharing = true
 
@@ -91,6 +92,7 @@ native_shell_deny_fatal = true
 [profiles.context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 65
+context_window_tokens = 250000
 max_active_skills = 4
 subtask_prefix_sharing = true
 
@@ -145,6 +147,7 @@ native_shell_deny_fatal = true
 [profiles.context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 65
+context_window_tokens = 250000
 max_active_skills = 4
 subtask_prefix_sharing = true
 

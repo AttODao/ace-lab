@@ -305,7 +305,11 @@
         </button>`
       : '';
     const handoffRow = sess
-      ? `<button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sess.id)}">
+      ? `<button type="button" class="menu-item" data-action="run-compact" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('session.compact', 'Compact context', 'コンテキストを圧縮'))}</span></span>
+          <span class="menu-item-meta">/compact</span>
+        </button>
+        <button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sess.id)}">
           <span class="menu-item-left">${ico('sparkles', 15)}<span>Compact &amp; handoff</span></span>
           <span class="menu-item-meta">/handoff</span>
         </button>`
@@ -780,6 +784,10 @@
       </button>
       <button type="button" class="menu-item" data-action="ctx-project-link" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('link', 15)}<span>${s.primary_project_id ? 'Linked repos…' : 'Promote to project…'}</span></span>
+      </button>
+      <button type="button" class="menu-item" data-action="run-compact" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('session.compact', 'Compact context', 'コンテキストを圧縮'))}</span></span>
+        <span class="menu-item-meta">/compact</span>
       </button>
       <button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('sparkles', 15)}<span>Compact &amp; handoff</span></span>

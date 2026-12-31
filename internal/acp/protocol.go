@@ -51,6 +51,10 @@ var (
 	ErrProtocolError     = errors.New("acp: JSON-RPC protocol error")
 	ErrRetryLimitReached = errors.New("acp: turn failed after maximum 1 retry")
 
+	// ErrContextLengthExceeded reports that the upstream provider rejected a prompt because
+	// the model context window was exceeded, so RunTurn can recover via a fresh-session replay.
+	ErrContextLengthExceeded = errors.New("acp: context length exceeded")
+
 	// ErrSessionStopping is returned by Steer while StopSession holds the session inside
 	// its stop window, so a racing steer aborts instead of inserting a rogue prompt_queue
 	// row or writing an orphaned .queue file after the driver has been detached.

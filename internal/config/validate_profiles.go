@@ -691,6 +691,9 @@ func mergeProfileChain(chain []RawModelBehaviorProfile) ModelBehaviorProfile {
 		if rp.ContextPolicy.HandoffThresholdPct != nil {
 			out.ContextPolicy.HandoffThresholdPct = *rp.ContextPolicy.HandoffThresholdPct
 		}
+		if rp.ContextPolicy.ContextWindowTokens != nil {
+			out.ContextPolicy.ContextWindowTokens = *rp.ContextPolicy.ContextWindowTokens
+		}
 		if rp.ContextPolicy.MaxActiveSkills != nil {
 			out.ContextPolicy.MaxActiveSkills = *rp.ContextPolicy.MaxActiveSkills
 		}
@@ -804,6 +807,9 @@ func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) err
 	}
 	if p.ContextPolicy.HandoffThresholdPct < 1 || p.ContextPolicy.HandoffThresholdPct > 99 {
 		return fmt.Errorf("%w: profile %q context_policy.handoff_threshold_pct must be in 1..99, got %d", ErrInvalidConfig, p.ProfileID, p.ContextPolicy.HandoffThresholdPct)
+	}
+	if p.ContextPolicy.ContextWindowTokens < 0 {
+		return fmt.Errorf("%w: profile %q context_policy.context_window_tokens must be >= 0, got %d", ErrInvalidConfig, p.ProfileID, p.ContextPolicy.ContextWindowTokens)
 	}
 	if p.ContextPolicy.MaxActiveSkills < 0 {
 		return fmt.Errorf("%w: profile %q context_policy.max_active_skills must be >= 0", ErrInvalidConfig, p.ProfileID)

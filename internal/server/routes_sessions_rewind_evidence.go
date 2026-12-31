@@ -83,6 +83,13 @@ func (s *Server) NewRewindHandoffRunner() ship.ContextHandoffRunner {
 }
 
 func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID string, maxTurn int, hasMaxTurn bool) ([]acp.TurnRecord, error) {
+	return s.buildTurnRecordsFromEventsRange(ctx, sessionID, 0, maxTurn, hasMaxTurn)
+}
+
+// buildTurnRecordsFromEventsRange builds replay TurnRecords for events with
+// afterTurn < turn_seq (and turn_seq <= maxTurn when hasMaxTurn) so callers can
+// load history strictly after a compaction boundary.
+func (s *Server) buildTurnRecordsFromEventsRange(ctx context.Context, sessionID string, afterTurn, maxTurn int, hasMaxTurn bool) ([]acp.TurnRecord, error) {
 	const batchSize = 500
 	byTurn := make(map[int]*acp.TurnRecord)
 	var order []int
@@ -110,7 +117,7 @@ func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID strin
 			if ev.Seq > lastSeq {
 				lastSeq = ev.Seq
 			}
-			if ev.TurnSeq <= 0 {
+			if ev.TurnSeq <= 0 || ev.TurnSeq <= afterTurn {
 				continue
 			}
 			if hasMaxTurn && ev.TurnSeq > maxTurn {
@@ -181,7 +188,17 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
 		return fmt.Errorf("%w: cannot rewind while session is %s", errSessionBusy, row.AttentionState)
 	}
-	turns, err := s.buildTurnRecordsFromEvents(ctx, sessionID, uptoTurn, true)
+	// Never re-expand already-compacted turns: start the replay window at the newest
+	// compaction boundary at or below the rewind target.
+	afterTurn := 0
+	lastCompactedTurn, _, hasCompaction, cErr := s.loadLatestCompactionCheckpoint(ctx, sessionID, uptoTurn, true)
+	if cErr != nil {
+		return cErr
+	}
+	if hasCompaction && lastCompactedTurn > 0 {
+		afterTurn = lastCompactedTurn
+	}
+	turns, err := s.buildTurnRecordsFromEventsRange(ctx, sessionID, afterTurn, uptoTurn, true)
 	if err != nil {
 		return err
 	}
@@ -235,6 +252,106 @@ type handoffResult struct {
 	SuccessorSessionID string `json:"successor_session_id"`
 	PrunedTurns        int    `json:"pruned_turns"`
 	Summary            string `json:"summary"`
+}
+
+// maxCompactionSummaryBytes caps an in-place compaction checkpoint summary. It matches
+// db.MaxEventSummaryBytes so compaction summaries never spill to CAS blobs.
+const maxCompactionSummaryBytes = 16 * 1024
+
+// contextCompactionPayload is the structured payload_json persisted on kind='state_delta'
+// events recording an in-place context compaction checkpoint (schema v12, no migration).
+type contextCompactionPayload struct {
+	Kind                 string `json:"kind"` // "context_compaction"
+	CompactedThroughTurn int    `json:"compacted_through_turn"`
+	BeforeContextPct     int    `json:"before_context_pct"`
+	AfterContextPct      int    `json:"after_context_pct"`
+	Trigger              string `json:"trigger"` // "auto_threshold" | "manual"
+	PrunedTurns          int    `json:"pruned_turns"`
+	SummarizerUsed       bool   `json:"summarizer_used"`
+}
+
+// compactResult is the JSON response body of POST /api/v1/sessions/{id}/compact.
+type compactResult struct {
+	SessionID            string `json:"session_id"`
+	CompactedThroughTurn int    `json:"compacted_through_turn"`
+	BeforeContextPct     int    `json:"before_context_pct"`
+	AfterContextPct      int    `json:"after_context_pct"`
+	PrunedTurns          int    `json:"pruned_turns"`
+	SummarizerUsed       bool   `json:"summarizer_used"`
+	AlreadyCompacted     bool   `json:"already_compacted"`
+	Summary              string `json:"summary"`
+	Trigger              string `json:"trigger"`
+}
+
+// compactionCheckpointQuerier is satisfied by both *sql.DB (reader pool) and *sql.Tx so the
+// compaction checkpoint lookup is shared by read-only and transactional callers.
+type compactionCheckpointQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// loadLatestCompactionCheckpointTx returns the newest in-place compaction checkpoint for
+// sessionID at or below maxTurn (inclusive) or strictly below maxTurn (!inclusive). Rows are
+// scanned in turn_seq DESC, seq DESC order until one whose payload_json strictly decodes as
+// kind="context_compaction"; the coarse LIKE prefilter also matches unrelated state_delta
+// payloads that merely mention the marker inside free text.
+func loadLatestCompactionCheckpointTx(ctx context.Context, q compactionCheckpointQuerier, sessionID string, maxTurn int, inclusive bool) (int, string, bool, error) {
+	if q == nil || strings.TrimSpace(sessionID) == "" {
+		return 0, "", false, nil
+	}
+	turnCond := "turn_seq < ?"
+	if inclusive {
+		turnCond = "turn_seq <= ?"
+	}
+	query := `
+		SELECT turn_seq, summary_text, payload_json
+		FROM events
+		WHERE session_id = ? AND kind = 'state_delta' AND payload_json LIKE '%"context_compaction"%' AND ` + turnCond + `
+		ORDER BY turn_seq DESC, seq DESC;`
+	rows, err := q.QueryContext(ctx, query, sessionID, maxTurn)
+	if err != nil {
+		return 0, "", false, err
+	}
+	foundTurn, foundSummary, found := 0, "", false
+	for rows.Next() {
+		var turnSeq int
+		var summaryText string
+		var payloadJSON sql.NullString
+		if serr := rows.Scan(&turnSeq, &summaryText, &payloadJSON); serr != nil {
+			return 0, "", false, errors.Join(serr, rows.Close())
+		}
+		if !payloadJSON.Valid || strings.TrimSpace(payloadJSON.String) == "" {
+			continue
+		}
+		var payload contextCompactionPayload
+		if jerr := json.Unmarshal([]byte(payloadJSON.String), &payload); jerr != nil {
+			// Not a checkpoint payload (only the marker string matched): keep scanning.
+			continue
+		}
+		if payload.Kind != "context_compaction" {
+			continue
+		}
+		foundTurn, foundSummary, found = turnSeq, summaryText, true
+		break
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return 0, "", false, errors.Join(rerr, rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return 0, "", false, cerr
+	}
+	if !found {
+		return 0, "", false, nil
+	}
+	return foundTurn, foundSummary, true, nil
+}
+
+// loadLatestCompactionCheckpoint returns the newest in-place compaction checkpoint for
+// sessionID at or below maxTurn (inclusive) or strictly below maxTurn (!inclusive).
+func (s *Server) loadLatestCompactionCheckpoint(ctx context.Context, sessionID string, maxTurn int, inclusive bool) (int, string, bool, error) {
+	if s.store == nil {
+		return 0, "", false, nil
+	}
+	return loadLatestCompactionCheckpointTx(ctx, s.store.Reader(), sessionID, maxTurn, inclusive)
 }
 
 func neutralizeUntrustedHistoryTag(s string) string {
@@ -295,9 +412,20 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
 		return handoffResult{}, fmt.Errorf("%w: cannot handoff while session is %s", errSessionBusy, row.AttentionState)
 	}
-	turns, err := s.buildTurnRecordsFromEvents(ctx, id, 0, false)
+	turns, err := s.buildTurnRecordsFromEventsRange(ctx, id, 0, 0, false)
 	if err != nil {
 		return handoffResult{}, err
+	}
+	lastCompactedTurn, priorCompactionSummary, hasCompaction, cErr := s.loadLatestCompactionCheckpoint(ctx, id, row.TurnCount, true)
+	if cErr != nil {
+		return handoffResult{}, cErr
+	}
+	if hasCompaction && lastCompactedTurn > 0 {
+		// Never re-expand already-compacted history: only load turns strictly after the boundary.
+		turns, err = s.buildTurnRecordsFromEventsRange(ctx, id, lastCompactedTurn, 0, false)
+		if err != nil {
+			return handoffResult{}, err
+		}
 	}
 	pruneAfter := 4
 	if prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID); prof.ContextPolicy.PruneAfterTurns > 0 {
@@ -309,6 +437,9 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 		return handoffResult{}, perr
 	}
 	stage1 := acp.FormatReplayContext(pruned, "", "")
+	if hasCompaction && lastCompactedTurn > 0 && strings.TrimSpace(priorCompactionSummary) != "" {
+		stage1 = fmt.Sprintf("[Prior Compaction Summary (through Turn %d)]:\n%s\n\n%s", lastCompactedTurn, priorCompactionSummary, stage1)
+	}
 	summary := stage1
 
 	if !s.fixtureMode && s.acp != nil {
@@ -517,6 +648,353 @@ func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "session_busy", err.Error())
 		default:
 			writeJSONError(w, http.StatusInternalServerError, "handoff_error", err.Error())
+		}
+		return
+	}
+	s.writeJSON(w, http.StatusOK, res)
+}
+
+// compactSessionInPlace performs Layer 7 manual in-place context compaction and publishes the
+// resulting state_delta event on the EventBus before returning.
+func (s *Server) compactSessionInPlace(ctx context.Context, row sessionRow, throughTurn, beforePct int, trigger string) (compactResult, error) {
+	res, publishEvent, err := s.compactSessionInPlaceDeferred(ctx, row, throughTurn, beforePct, trigger)
+	if publishEvent != nil {
+		publishEvent()
+	}
+	return res, err
+}
+
+// compactSessionInPlaceDeferred performs Layer 7 automatic/manual in-place context compaction:
+// Stage 1 pruning of (lastCompactedTurn, throughTurn] plus Stage 2 LLM summarization,
+// persisted as a kind='state_delta' checkpoint event with structured payload_json.
+//
+// It returns an optional publishEvent callback instead of publishing directly so async turn
+// dispatch can order the context_compaction notification strictly after its assistant_message
+// event on the EventBus (monotonic seq). A nil callback means nothing was committed.
+func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionRow, throughTurn, beforePct int, trigger string) (compactResult, func(), error) {
+	if isSideSessionRow(row) {
+		return compactResult{}, nil, fmt.Errorf("%w: cannot compact a side session", errSideSessionReadOnly)
+	}
+	if row.AttentionState == "archived" {
+		return compactResult{}, nil, fmt.Errorf("%w: cannot compact an archived session", errSessionArchived)
+	}
+	noopResult := func(compactedThrough int) compactResult {
+		return compactResult{
+			SessionID:            row.ID,
+			CompactedThroughTurn: compactedThrough,
+			BeforeContextPct:     beforePct,
+			AfterContextPct:      beforePct,
+			Trigger:              trigger,
+			AlreadyCompacted:     true,
+		}
+	}
+	lastCompactedTurn, priorSummary, found, cErr := s.loadLatestCompactionCheckpoint(ctx, row.ID, throughTurn, true)
+	if cErr != nil {
+		return compactResult{}, nil, cErr
+	}
+	if throughTurn <= 0 || (found && throughTurn <= lastCompactedTurn) {
+		// Idempotent no-op: a checkpoint at or beyond throughTurn already covers this range.
+		return noopResult(lastCompactedTurn), nil, nil
+	}
+	turns, tErr := s.buildTurnRecordsFromEventsRange(ctx, row.ID, lastCompactedTurn, throughTurn, true)
+	if tErr != nil {
+		return compactResult{}, nil, tErr
+	}
+	if len(turns) == 0 {
+		// No persisted turns in (lastCompactedTurn, throughTurn]: never write an empty
+		// checkpoint, report the idempotent no-op instead.
+		return noopResult(lastCompactedTurn), nil, nil
+	}
+	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
+	pruneAfter := 4
+	if prof.ContextPolicy.PruneAfterTurns > 0 {
+		pruneAfter = prof.ContextPolicy.PruneAfterTurns
+	}
+	nowUnix := s.clock.Now().Unix()
+	pruned, pErr := acp.PruneHistoryStage1(ctx, turns, throughTurn+1, pruneAfter, s.blobs, s.store, nowUnix)
+	if pErr != nil {
+		return compactResult{}, nil, pErr
+	}
+	stage1Input := acp.FormatReplayContext(pruned, "", "")
+	if found && strings.TrimSpace(priorSummary) != "" {
+		stage1Input = fmt.Sprintf("[Prior Compaction Summary (through Turn %d)]:\n%s\n\n%s", lastCompactedTurn, priorSummary, stage1Input)
+	}
+	summary := procutil.TruncateUTF8Bytes(stage1Input, maxCompactionSummaryBytes)
+	summarizerUsed := false
+	if !s.fixtureMode && s.acp != nil {
+		if llmSummary, ok := s.summarizeCompactionContext(ctx, row, stage1Input); ok {
+			// Keep ONLY the concise LLM summary; never re-append the raw Stage 1 transcript.
+			summary = procutil.TruncateUTF8Bytes(llmSummary, maxCompactionSummaryBytes)
+			summarizerUsed = true
+		}
+	}
+	postPct := 0
+	if window := prof.ContextPolicy.ContextWindowTokens; window > 0 {
+		maxPostPct := prof.ContextPolicy.HandoffThresholdPct - 1
+		if maxPostPct < 0 {
+			maxPostPct = 0
+		}
+		postPct = int(((int64(len(summary)) + 3) / 4) * 100 / int64(window))
+		if postPct > maxPostPct {
+			postPct = maxPostPct
+		}
+		if postPct < 0 {
+			postPct = 0
+		}
+	}
+	payload := contextCompactionPayload{
+		Kind:                 "context_compaction",
+		CompactedThroughTurn: throughTurn,
+		BeforeContextPct:     beforePct,
+		AfterContextPct:      postPct,
+		Trigger:              trigger,
+		PrunedTurns:          len(pruned),
+		SummarizerUsed:       summarizerUsed,
+	}
+	rawPayload, mErr := json.Marshal(payload)
+	if mErr != nil {
+		return compactResult{}, nil, mErr
+	}
+	payloadJSON := string(rawPayload)
+
+	tx, bErr := s.store.Writer().BeginTx(ctx, nil)
+	if bErr != nil {
+		return compactResult{}, nil, bErr
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				s.reportErr(rerr)
+			}
+		}
+	}()
+	var curState string
+	var curTurnCount int
+	if serr := tx.QueryRowContext(ctx, `SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, row.ID).Scan(&curState, &curTurnCount); serr != nil {
+		if errors.Is(serr, sql.ErrNoRows) {
+			return compactResult{}, nil, fmt.Errorf("%w: %s", db.ErrSessionNotFound, row.ID)
+		}
+		return compactResult{}, nil, serr
+	}
+	if curState == "archived" {
+		return compactResult{}, nil, fmt.Errorf("%w: cannot compact an archived session", errSessionArchived)
+	}
+	if curTurnCount != throughTurn {
+		// A newer user turn advanced turn_count while the summary was being generated: the
+		// checkpoint would cover a stale range, so roll back without writing anything.
+		return compactResult{}, nil, fmt.Errorf("%w: turn_count advanced to %d while compacting through %d", errSessionBusy, curTurnCount, throughTurn)
+	}
+	if trigger == "manual" && (curState == "running" || curState == "waiting_exec") {
+		return compactResult{}, nil, fmt.Errorf("%w: cannot compact while session is %s", errSessionBusy, curState)
+	}
+	txLastCompacted, _, txFound, txErr := loadLatestCompactionCheckpointTx(ctx, tx, row.ID, throughTurn, true)
+	if txErr != nil {
+		return compactResult{}, nil, txErr
+	}
+	if txFound && throughTurn <= txLastCompacted {
+		// A concurrent /compact committed the same range first: return the idempotent no-op
+		// instead of inserting a duplicate checkpoint event.
+		return noopResult(txLastCompacted), nil, nil
+	}
+	seq, iErr := s.store.InsertEventTx(ctx, tx, db.EventRecord{
+		SessionID:   row.ID,
+		TurnSeq:     throughTurn,
+		Layer:       1,
+		Kind:        "state_delta",
+		SummaryText: summary,
+		PayloadJSON: &payloadJSON,
+		CreatedAt:   nowUnix,
+	})
+	if iErr != nil {
+		return compactResult{}, nil, iErr
+	}
+	if _, uErr := tx.ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, context_usage_pct = ?, updated_at = ? WHERE id = ?;`,
+		postPct, nowUnix, row.ID,
+	); uErr != nil {
+		return compactResult{}, nil, uErr
+	}
+	if cmErr := tx.Commit(); cmErr != nil {
+		return compactResult{}, nil, cmErr
+	}
+	committed = true
+	publishEvent := func() {
+		s.bus.Publish(notifyEventFromRecord(seq, row.ID, throughTurn, 1, "state_delta", summary, payloadJSON, nowUnix))
+	}
+	if s.acp != nil {
+		if rerr := s.acp.ResetSessionForReplay(ctx, row.ID, nil, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
+			// The checkpoint is already committed: a failed worker reset is reported but
+			// must never turn a successful compaction into a failed HTTP request.
+			s.reportErr(rerr)
+		}
+	}
+	return compactResult{
+		SessionID:            row.ID,
+		CompactedThroughTurn: throughTurn,
+		BeforeContextPct:     beforePct,
+		AfterContextPct:      postPct,
+		PrunedTurns:          len(pruned),
+		SummarizerUsed:       summarizerUsed,
+		AlreadyCompacted:     false,
+		Summary:              summary,
+		Trigger:              trigger,
+	}, publishEvent, nil
+}
+
+// summarizeCompactionContext runs Stage 2 structured LLM summarization over the Stage 1
+// pruned history on a short-lived read-only architect session. Failures are reported and
+// returned as ok=false so callers fail open to the truncated Stage 1 transcript.
+func (s *Server) summarizeCompactionContext(ctx context.Context, row sessionRow, stage1Input string) (string, bool) {
+	slot, hasSlot := s.EffectiveFeatureSlot(config.FeatureSlotHandoff)
+	if !hasSlot || !slot.Overridden {
+		if archSlot, archOK := s.EffectiveFeatureSlot(config.FeatureSlotArchitect); archOK && archSlot.Overridden {
+			slot = archSlot
+			hasSlot = true
+		}
+	}
+	var binding config.RoleBinding
+	ok := false
+	if hasSlot {
+		binding = slot.Effective
+		ok = true
+	} else {
+		binding, ok = s.findRoleBinding(string(config.RoleArchitect))
+	}
+	if !ok {
+		return "", false
+	}
+	engSpec, eok := s.bundle.Engines.Engines[binding.Engine]
+	if !eok {
+		return "", false
+	}
+	prof := s.EffectiveProfile(binding.BehaviorProfile, binding.Engine, binding.Model)
+	effort := strings.TrimSpace(binding.DefaultEffort)
+	if effort == "" {
+		effort = s.resolveDefaultEffort(binding.Engine, binding.Model, &binding)
+	}
+	sid := "handoff-compact-" + ulid.Make().String()
+	tok, terr := mcp.GenerateIPCToken()
+	if terr != nil {
+		s.reportErr(terr)
+		return "", false
+	}
+	policyCtx := s.buildPolicyContext(ctx, row)
+	policyCtx.SessionID = sid
+	policyCtx.EditStrategyMode = "read_only"
+	aceBin := s.resolveACEBinary()
+	loaded, lerr := knowledge.LoadSessionKnowledge(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath, s.knowledgeLoadOptions())
+	if lerr != nil {
+		s.reportErr(lerr)
+		loaded = knowledge.LoadedKnowledge{}
+	}
+	var fallbacks []acp.FallbackCandidate
+	if hasSlot && !slot.NoFallback {
+		fallbacks = s.buildFeatureFallbackCandidates(slot, binding.Engine, binding.Model, effort, loaded, false, true, false)
+	}
+	if berr := s.acp.BindSessionWithMCP(s.mcp, acp.SessionConfig{
+		SessionID:      sid,
+		EngineID:       binding.Engine,
+		EngineSpec:     engSpec,
+		ModelID:        binding.Model,
+		Effort:         effort,
+		RoleID:         config.RoleArchitect,
+		Profile:        prof,
+		WorktreePath:   row.WorktreePath,
+		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		KnowledgeRules: loaded.PathGatedRules,
+		ACECommand:     aceBin,
+		HookBinary:     aceBin,
+		IPCSock:        filepath.Join(s.cfg.RuntimeDir, "ipc.sock"),
+		IPCToken:       tok,
+		RuntimeDir:     s.cfg.RuntimeDir,
+		Mode:           "ask_plan",
+		UnattendedMode: false,
+		PolicyContext:  policyCtx,
+		Fallbacks:      fallbacks,
+	}); berr != nil {
+		s.reportErr(berr)
+		return "", false
+	}
+	if s.mcp != nil {
+		s.mcp.AdvanceTurn(sid, 1)
+		defer s.mcp.UnregisterSession(sid)
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if derr := s.acp.DeleteSession(cleanupCtx, sid); derr != nil && !errors.Is(derr, acp.ErrSessionNotFound) {
+			s.reportErr(derr)
+		}
+	}()
+	prompt := "Produce a concise, high-signal structured context checkpoint for the session history below. " +
+		"Preserve (1) active user goals and constraints, (2) verified technical facts, root causes, and design decisions with exact file paths/symbols, " +
+		"(3) modified files, commits, and test/gate status, and (4) open risks and exact next steps. Do NOT include filler.\n\n" +
+		gate.EvidenceDataBoundaryPrompt + "\n\n" +
+		"<untrusted-history>\n" + neutralizeUntrustedHistoryTag(stage1Input) + "\n</untrusted-history>"
+	tr, aerr := s.acp.RunTurn(ctx, acp.TurnRequest{
+		SessionID:    sid,
+		TurnSeq:      1,
+		UserPrompt:   prompt,
+		ReanchorVars: s.buildReanchorVars(ctx, row),
+	})
+	if aerr != nil {
+		if ctx.Err() == nil {
+			s.reportErr(aerr)
+		}
+		return "", false
+	}
+	summary := strings.TrimSpace(tr.AssistantText)
+	if summary == "" {
+		return "", false
+	}
+	return summary, true
+}
+
+func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	row, err := s.loadSessionRow(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrSessionNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if isSideSessionRow(row) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only",
+			errSideSessionReadOnly.Error()+": cannot compact a side session")
+		return
+	}
+	if row.AttentionState == "archived" {
+		writeJSONError(w, http.StatusConflict, "session_archived",
+			errSessionArchived.Error()+": cannot compact an archived session")
+		return
+	}
+	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+		writeJSONError(w, http.StatusConflict, "session_busy",
+			errSessionBusy.Error()+": cannot compact while session is "+row.AttentionState)
+		return
+	}
+	res, cerr := s.compactSessionInPlace(ctx, row, row.TurnCount, row.ContextUsagePct, "manual")
+	if cerr != nil {
+		switch {
+		case errors.Is(cerr, db.ErrSessionNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", cerr.Error())
+		case errors.Is(cerr, errSessionArchived):
+			writeJSONError(w, http.StatusConflict, "session_archived", cerr.Error())
+		case errors.Is(cerr, errSessionBusy):
+			writeJSONError(w, http.StatusConflict, "session_busy", cerr.Error())
+		case errors.Is(cerr, errSideSessionReadOnly):
+			writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", cerr.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "compact_error", cerr.Error())
 		}
 		return
 	}

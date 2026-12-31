@@ -1999,6 +1999,17 @@ func isRetryableOpenAIStatus(code int) bool {
 	}
 }
 
+// isOpenAIContextOverflowStatus reports whether an HTTP status code can carry a provider
+// context-window overflow rejection.
+func isOpenAIContextOverflowStatus(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return true
+	default:
+		return false
+	}
+}
+
 // transientOpenAIPreHeaderSentinel returns the canonical sentinel describing a
 // transient transport error raised before any response headers arrived: the peer
 // closed or reset the connection, a broken pipe occurred, or the error is a
@@ -2150,11 +2161,15 @@ func (d *openAIHTTPDriver) executeSingleHTTPAttempt(
 		closeErr := resp.Body.Close()
 		scrubbedBody := scrubOpenAIErrorText(strings.TrimSpace(string(rawErr)), apiKey)
 		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(scrubbedBody, 512))
-		return openAIStepResult{}, &openAIHTTPStatusError{
+		statusErr := &openAIHTTPStatusError{
 			statusCode: resp.StatusCode,
 			excerpt:    excerpt,
 			ioErr:      errors.Join(readErr, drainErr, closeErr),
 		}
+		if isOpenAIContextOverflowStatus(resp.StatusCode) && IsContextLengthExceededMessage(scrubbedBody) {
+			return openAIStepResult{}, fmt.Errorf("%w: %w", ErrContextLengthExceeded, statusErr)
+		}
+		return openAIStepResult{}, statusErr
 	}
 
 	stepRes, serr := d.readSSEStream(attemptCtx, attemptCancel, resp.Body, apiKey, providerSID, callbacks, stepIdx, int64(len(bodyBytes)), effectiveMaxCostUSD, pokeActivity, &timedOut, actTimeout, turnUsage, turnCostUSD, ctl)
@@ -2242,6 +2257,10 @@ func (d *openAIHTTPDriver) readSSEStream(
 	var outputBytes int64
 	var rawSSEDataBytes int64
 	recordedUsage := false
+	// lastContextTokens is the prompt size reported for the latest usage frame of this
+	// step (or the abort estimate). It measures context occupancy for the live
+	// usage_update stream while turnUsage.InputTokens stays cumulative for billing.
+	var lastContextTokens int64
 
 	estimateOutputTokens := func() int64 {
 		estBytes := outputBytes
@@ -2268,12 +2287,20 @@ func (d *openAIHTTPDriver) readSSEStream(
 			return
 		}
 		uCopy := *turnUsage
-		callbacks.OnUpdate(UpdateEvent{
+		used := lastContextTokens
+		if used <= 0 {
+			used = uCopy.InputTokens
+		}
+		ev := UpdateEvent{
 			SessionID: providerSID,
 			Kind:      "usage_update",
-			UsageUsed: uCopy.InputTokens,
+			UsageUsed: used,
 			Usage:     &uCopy,
-		})
+		}
+		if window := int64(d.cfg.Profile.ContextPolicy.ContextWindowTokens); window > 0 {
+			ev.UsageSize = window
+		}
+		callbacks.OnUpdate(ev)
 	}
 
 	recordAbortEstimate := func() {
@@ -2292,6 +2319,7 @@ func (d *openAIHTTPDriver) readSSEStream(
 		turnUsage.OutputTokens += estOut
 		turnUsage.TotalTokens += totalEst
 		*turnCostUSD += costUSD
+		lastContextTokens = estPromptTokens
 		emitLiveUsage()
 	}
 
@@ -2325,7 +2353,16 @@ func (d *openAIHTTPDriver) readSSEStream(
 					}
 					if chunk.Error != nil && strings.TrimSpace(chunk.Error.Message) != "" {
 						recordAbortEstimate()
-						return openAIStepResult{}, fmt.Errorf("acp: openai_http stream error: %s", scrubOpenAIErrorText(strings.TrimSpace(chunk.Error.Message), apiKey))
+						rawMsg := strings.TrimSpace(chunk.Error.Message)
+						msg := scrubOpenAIErrorText(rawMsg, apiKey)
+						streamErr := fmt.Errorf("acp: openai_http stream error: %s", msg)
+						if IsContextLengthExceededMessage(rawMsg) || IsContextLengthExceededMessage(msg) {
+							// In-stream error chunks surface context overflow without an HTTP
+							// status, so wrap the sentinel here to keep isRetryableTurnErr's
+							// single fresh-session recovery retry consistent.
+							return openAIStepResult{}, fmt.Errorf("%w: %w", ErrContextLengthExceeded, streamErr)
+						}
+						return openAIStepResult{}, streamErr
 					}
 					for _, ch := range chunk.Choices {
 						if ch.Delta.ReasoningContent != "" {
@@ -2384,6 +2421,9 @@ func (d *openAIHTTPDriver) readSSEStream(
 						u := *chunk.Usage
 						lastUsage = &u
 						sawUsage = true
+						if u.PromptTokens > 0 {
+							lastContextTokens = u.PromptTokens
+						}
 					}
 					if effectiveMaxCostUSD > 0 {
 						var estRunningUSD float64

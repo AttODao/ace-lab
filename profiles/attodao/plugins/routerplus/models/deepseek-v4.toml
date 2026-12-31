@@ -31,6 +31,7 @@ native_shell_deny_fatal = false
 [context_policy]
 prune_after_turns = 5
 handoff_threshold_pct = 50
+context_window_tokens = 128000
 max_active_skills = 3
 subtask_prefix_sharing = true
 

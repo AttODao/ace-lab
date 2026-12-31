@@ -1793,6 +1793,7 @@ type patchToolPreset struct {
 type patchContextPolicy struct {
 	PruneAfterTurns      *int  `json:"prune_after_turns"`
 	HandoffThresholdPct  *int  `json:"handoff_threshold_pct"`
+	ContextWindowTokens  *int  `json:"context_window_tokens"`
 	MaxActiveSkills      *int  `json:"max_active_skills"`
 	SubtaskPrefixSharing *bool `json:"subtask_prefix_sharing"`
 }
@@ -2101,6 +2102,9 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ContextPolicy.HandoffThresholdPct != nil {
 			cand.ContextPolicy.HandoffThresholdPct = *req.ContextPolicy.HandoffThresholdPct
+		}
+		if req.ContextPolicy.ContextWindowTokens != nil {
+			cand.ContextPolicy.ContextWindowTokens = *req.ContextPolicy.ContextWindowTokens
 		}
 		if req.ContextPolicy.MaxActiveSkills != nil {
 			cand.ContextPolicy.MaxActiveSkills = *req.ContextPolicy.MaxActiveSkills

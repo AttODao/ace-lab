@@ -26,6 +26,7 @@ shell_rtk_compress = true
 [profiles.context_policy]
 prune_after_turns = 2
 handoff_threshold_pct = 55
+context_window_tokens = 65536
 max_active_skills = 1
 subtask_prefix_sharing = false
 
@@ -69,6 +70,7 @@ shell_rtk_compress = true
 [profiles.context_policy]
 prune_after_turns = 2
 handoff_threshold_pct = 50
+context_window_tokens = 32768
 max_active_skills = 1
 subtask_prefix_sharing = false
 

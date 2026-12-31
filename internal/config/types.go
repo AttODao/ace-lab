@@ -543,6 +543,7 @@ type ToolPresetConfig struct {
 type ContextPolicyConfig struct {
 	PruneAfterTurns      int  `toml:"prune_after_turns" json:"prune_after_turns"`
 	HandoffThresholdPct  int  `toml:"handoff_threshold_pct" json:"handoff_threshold_pct"`
+	ContextWindowTokens  int  `toml:"context_window_tokens" json:"context_window_tokens,omitempty"`
 	MaxActiveSkills      int  `toml:"max_active_skills" json:"max_active_skills"`
 	SubtaskPrefixSharing bool `toml:"subtask_prefix_sharing" json:"subtask_prefix_sharing"`
 }
@@ -612,6 +613,7 @@ type rawToolPresetConfig struct {
 type rawContextPolicyConfig struct {
 	PruneAfterTurns      *int  `toml:"prune_after_turns"`
 	HandoffThresholdPct  *int  `toml:"handoff_threshold_pct"`
+	ContextWindowTokens  *int  `toml:"context_window_tokens"`
 	MaxActiveSkills      *int  `toml:"max_active_skills"`
 	SubtaskPrefixSharing *bool `toml:"subtask_prefix_sharing"`
 }

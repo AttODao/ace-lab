@@ -769,3 +769,53 @@ func FormatReplayContext(turns []TurnRecord, gitStatus, gitDiffStat string) stri
 	b.WriteString("</system-state-delta>")
 	return b.String()
 }
+
+// neutralizeSystemStateDeltaCloseTag rewrites every embedded `</system-state-delta>` closing
+// tag (case-insensitive) so untrusted summary text can never break out of its
+// `<system-state-delta>` wrapper and spoof additional system-state instructions.
+func neutralizeSystemStateDeltaCloseTag(s string) string {
+	if len(s) < len(stateDeltaCloseTag) {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i <= len(s)-len(stateDeltaCloseTag); {
+		if s[i] == '<' && strings.EqualFold(s[i:i+len(stateDeltaCloseTag)], stateDeltaCloseTag) {
+			if b.Len() == 0 {
+				b.Grow(len(s) + 8)
+			}
+			b.WriteString(s[last:i])
+			b.WriteString(`<\/system-state-delta>`)
+			i += len(stateDeltaCloseTag)
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// FormatCompactionContext renders a post-compaction summary block for fresh-session replay
+// together with the current git status/diff summary. It returns "" when summary is blank.
+func FormatCompactionContext(summary, gitStatus, gitDiffStat string) string {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("<system-state-delta kind=\"compaction\">\n")
+	b.WriteString(neutralizeSystemStateDeltaCloseTag(trimmed))
+	b.WriteString("\n")
+	if strings.TrimSpace(gitStatus) != "" {
+		fmt.Fprintf(&b, "[git status --short]:\n%s\n", strings.TrimSpace(gitStatus))
+	}
+	if strings.TrimSpace(gitDiffStat) != "" {
+		fmt.Fprintf(&b, "[git diff --stat]:\n%s\n", strings.TrimSpace(gitDiffStat))
+	}
+	b.WriteString("</system-state-delta>")
+	return b.String()
+}

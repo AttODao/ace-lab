@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -25,6 +26,9 @@ const (
 	// EngineFailureEmptyCompletion covers turns that end with no assistant output, no
 	// output tokens, and no posted findings.
 	EngineFailureEmptyCompletion EngineFailureKind = "empty_completion"
+	// EngineFailureContextOverflow covers turns rejected because the provider context
+	// window was exceeded (`ErrContextLengthExceeded` or a provider overflow signature).
+	EngineFailureContextOverflow EngineFailureKind = "context_overflow"
 )
 
 const (
@@ -86,6 +90,9 @@ func ClassifyEngineTurnFailure(in EngineFailureInput) EngineTurnFailure {
 		kind := EngineFailureTransport
 		if matchesRateLimitSignature(raw) || matchesRateLimitSignature(in.ResponseText) {
 			kind = EngineFailureRateLimit
+		}
+		if errors.Is(in.Err, ErrContextLengthExceeded) || IsContextLengthExceededMessage(raw) {
+			kind = EngineFailureContextOverflow
 		}
 		reason := scrubEngineFailureReason(raw)
 		if reason == "" {
@@ -151,6 +158,36 @@ func matchesRateLimitSignature(s string) bool {
 	}
 	low := strings.ToLower(s)
 	for _, needle := range engineRateLimitNeedles {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// engineContextOverflowNeedles are standard provider context-window overflow error
+// signatures. They are multi-word or underscored so ordinary prose that merely mentions
+// "context" or "token" never matches.
+var engineContextOverflowNeedles = []string{
+	"context_length_exceeded",
+	"maximum context length",
+	"context window exceeded",
+	"prompt is too long",
+	"input is too long",
+	"exceeds the maximum number of tokens",
+	"token limit exceeded",
+	"too many tokens for model",
+	"request exceeds the maximum size",
+}
+
+// IsContextLengthExceededMessage reports whether raw carries a standard provider
+// context-overflow error signature.
+func IsContextLengthExceededMessage(raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	low := strings.ToLower(raw)
+	for _, needle := range engineContextOverflowNeedles {
 		if strings.Contains(low, needle) {
 			return true
 		}

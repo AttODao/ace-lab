@@ -239,6 +239,7 @@ native_shell_deny_fatal = false
 [context_policy]
 prune_after_turns = 8
 handoff_threshold_pct = 75
+context_window_tokens = 200000
 max_active_skills = 3
 subtask_prefix_sharing = true
 
@@ -282,6 +283,7 @@ native_shell_deny_fatal = false
 [context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 70
+context_window_tokens = 128000
 max_active_skills = 3
 subtask_prefix_sharing = true
 
@@ -325,6 +327,7 @@ native_shell_deny_fatal = false
 [context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 70
+context_window_tokens = 200000
 max_active_skills = 3
 subtask_prefix_sharing = true
 
@@ -368,6 +371,7 @@ native_shell_deny_fatal = false
 [context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 70
+context_window_tokens = 200000
 max_active_skills = 3
 subtask_prefix_sharing = true
 
@@ -408,6 +412,7 @@ native_shell_deny_fatal = false
 [context_policy]
 prune_after_turns = 3
 handoff_threshold_pct = 60
+context_window_tokens = 32768
 max_active_skills = 1
 subtask_prefix_sharing = false
 

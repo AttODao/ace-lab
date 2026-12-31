@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	contextPressureThresholdPct  = 85
-	contextPressureAdvisoryDelta = "<system-state-delta>context_pressure: 85% window used — prefer ace_macro/targeted ace_read and prepare clean checkpoint or /handoff summary</system-state-delta>"
+	contextPressureThresholdPct   = 85
+	contextPressureAdvisoryPrefix = "<system-state-delta>context_pressure:"
 )
 
 type contextPressureState struct {
@@ -50,6 +50,34 @@ func cleanupContextPressureState(wp weak.Pointer[managedSession]) {
 	contextPressureMu.Unlock()
 }
 
+// clearContextPressureState drops the per-session context pressure notification state so a
+// replayed session re-evaluates pressure from scratch.
+func clearContextPressureState(ms *managedSession) {
+	if ms == nil {
+		return
+	}
+	wp := weak.Make(ms)
+	contextPressureMu.Lock()
+	delete(contextPressureStates, wp)
+	contextPressureMu.Unlock()
+}
+
+// effectiveContextPressureThresholdPct returns the profile-configured handoff threshold
+// when it is in 1..99, otherwise the default 85% pressure threshold.
+func effectiveContextPressureThresholdPct(cfg SessionConfig) int {
+	if pct := cfg.Profile.ContextPolicy.HandoffThresholdPct; pct >= 1 && pct <= 99 {
+		return pct
+	}
+	return contextPressureThresholdPct
+}
+
+// formatContextPressureDelta renders the advisory delta for the effective threshold.
+func formatContextPressureDelta(thresholdPct int) string {
+	return fmt.Sprintf(
+		"<system-state-delta>context_pressure: %d%% window used — prefer ace_macro/targeted ace_read and prepare clean checkpoint or /handoff summary</system-state-delta>",
+		thresholdPct)
+}
+
 func getOrCreateContextPressureStateLocked(ms *managedSession) *contextPressureState {
 	wp := weak.Make(ms)
 	st, ok := contextPressureStates[wp]
@@ -63,7 +91,7 @@ func getOrCreateContextPressureStateLocked(ms *managedSession) *contextPressureS
 
 func alreadyHasContextPressureDelta(deltas []string) bool {
 	for _, d := range deltas {
-		if strings.TrimSpace(d) == contextPressureAdvisoryDelta {
+		if strings.HasPrefix(strings.TrimSpace(d), contextPressureAdvisoryPrefix) {
 			return true
 		}
 	}
@@ -74,6 +102,9 @@ func recordTurnContextPressure(ms *managedSession, acpSID string, contextPct int
 	if ms == nil {
 		return
 	}
+	ms.mu.Lock()
+	thresholdPct := effectiveContextPressureThresholdPct(ms.cfg)
+	ms.mu.Unlock()
 	sid := strings.TrimSpace(acpSID)
 	shouldQueue := false
 	contextPressureMu.Lock()
@@ -84,9 +115,9 @@ func recordTurnContextPressure(ms *managedSession, acpSID string, contextPct int
 	if sid != "" {
 		st.acpSessionID = sid
 	}
-	if contextPct > 0 && contextPct < contextPressureThresholdPct {
+	if contextPct > 0 && contextPct < thresholdPct {
 		st.notified = false
-	} else if contextPct >= contextPressureThresholdPct && !st.notified {
+	} else if contextPct >= thresholdPct && !st.notified {
 		st.notified = true
 		shouldQueue = true
 	}
@@ -97,7 +128,7 @@ func recordTurnContextPressure(ms *managedSession, acpSID string, contextPct int
 	}
 	ms.mu.Lock()
 	if !alreadyHasContextPressureDelta(ms.pendingDeltas) {
-		ms.pendingDeltas = append(ms.pendingDeltas, contextPressureAdvisoryDelta)
+		ms.pendingDeltas = append(ms.pendingDeltas, formatContextPressureDelta(thresholdPct))
 	}
 	ms.mu.Unlock()
 }
@@ -108,6 +139,7 @@ func (m *WorkerManager) checkDBContextPressure(ctx context.Context, ms *managedS
 	}
 	ms.mu.Lock()
 	ephemeral := ms.cfg.Ephemeral
+	thresholdPct := effectiveContextPressureThresholdPct(ms.cfg)
 	curACPSID := strings.TrimSpace(ms.acpSessionID)
 	ms.mu.Unlock()
 	if ephemeral {
@@ -134,7 +166,7 @@ func (m *WorkerManager) checkDBContextPressure(ctx context.Context, ms *managedS
 		}
 		return false
 	}
-	if pct < contextPressureThresholdPct {
+	if pct < thresholdPct {
 		return false
 	}
 
@@ -367,7 +399,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
 		if !cfg.Ephemeral && !alreadyHasContextPressureDelta(pendingDeltas) && m.store != nil {
 			if m.checkDBContextPressure(turnCtx, ms, cfg.SessionID) {
-				pendingDeltas = append(pendingDeltas, contextPressureAdvisoryDelta)
+				pendingDeltas = append(pendingDeltas, formatContextPressureDelta(effectiveContextPressureThresholdPct(cfg)))
 			}
 		}
 		var deltaParts []string
@@ -740,13 +772,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				break
 			}
 			if iteration == 0 && startedFresh && replayPrefix == "" && req.TurnSeq > 1 {
-				hasHistory := len(req.History) > 0
-				if !hasHistory {
+				hasReplayInput := len(req.History) > 0 || strings.TrimSpace(req.CompactionSummary) != ""
+				if !hasReplayInput {
 					ms.mu.Lock()
-					hasHistory = len(ms.history) > 0
+					hasReplayInput = len(ms.history) > 0
 					ms.mu.Unlock()
 				}
-				if hasHistory {
+				if hasReplayInput {
 					replayPrefix = m.prepareReplay(execCtx, ms, cfg, req)
 				}
 			}
@@ -2075,7 +2107,7 @@ func (m *WorkerManager) activeTurnPostToolText(ms *managedSession) (string, int,
 }
 
 func isRetryableTurnErr(err error) bool {
-	if errors.Is(err, ErrWorkerCrashed) || errors.Is(err, ErrEmptySuccess) || errors.Is(err, ErrInlineAPIError) {
+	if errors.Is(err, ErrWorkerCrashed) || errors.Is(err, ErrEmptySuccess) || errors.Is(err, ErrInlineAPIError) || errors.Is(err, ErrContextLengthExceeded) {
 		return true
 	}
 	var rpcErr *RPCError
@@ -2344,8 +2376,13 @@ func (m *WorkerManager) rollbackContinuationBanner(ms *managedSession, resText s
 }
 
 func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, cfg SessionConfig, req TurnRequest) string {
+	compactionSummary := strings.TrimSpace(req.CompactionSummary)
 	history := req.History
-	if len(history) == 0 {
+	if len(history) == 0 && compactionSummary == "" {
+		// Only fall back to the in-memory history when the caller supplied neither
+		// post-boundary turns nor an explicit compaction boundary. `len(req.History) == 0`
+		// next to a non-empty CompactionSummary means zero turns happened since the
+		// boundary and must never re-expand stale cached history.
 		ms.mu.Lock()
 		history = append([]TurnRecord(nil), ms.history...)
 		ms.mu.Unlock()
@@ -2356,6 +2393,7 @@ func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, c
 		if err == nil {
 			pruned = p
 		} else {
+			log.Printf("acp: prepareReplay stage 1 prune failed, falling back to raw history: %v", err)
 			pruned = history
 		}
 	}
@@ -2364,7 +2402,26 @@ func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, c
 		gitStatus = runQuietGit(ctx, cfg.WorktreePath, "status", "--short")
 		gitDiffStat = runQuietGit(ctx, cfg.WorktreePath, "diff", "--stat")
 	}
-	return FormatReplayContext(pruned, gitStatus, gitDiffStat)
+	var compaction, replay string
+	if len(pruned) > 0 {
+		// Post-boundary turns are replayed below, so the git snapshot is injected exactly
+		// once inside the replay block and the compaction block stays summary-only.
+		compaction = FormatCompactionContext(compactionSummary, "", "")
+		replay = FormatReplayContext(pruned, gitStatus, gitDiffStat)
+	} else {
+		compaction = FormatCompactionContext(compactionSummary, gitStatus, gitDiffStat)
+		if compaction == "" {
+			replay = FormatReplayContext(nil, gitStatus, gitDiffStat)
+		}
+	}
+	switch {
+	case compaction == "":
+		return replay
+	case replay == "":
+		return compaction
+	default:
+		return compaction + "\n" + replay
+	}
 }
 
 func runQuietGit(ctx context.Context, dir string, args ...string) string {

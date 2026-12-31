@@ -5427,6 +5427,7 @@
       context_policy: {
         prune_after_turns: Number(cp.prune_after_turns || 0),
         handoff_threshold_pct: (cp.handoff_threshold_pct !== undefined && cp.handoff_threshold_pct !== null && Number.isFinite(Number(cp.handoff_threshold_pct))) ? Number(cp.handoff_threshold_pct) : 75,
+        context_window_tokens: (cp.context_window_tokens !== undefined && cp.context_window_tokens !== null && Number.isFinite(Number(cp.context_window_tokens))) ? Number(cp.context_window_tokens) : 0,
         max_active_skills: Number(cp.max_active_skills || 0),
         subtask_prefix_sharing: Boolean(cp.subtask_prefix_sharing)
       },
@@ -5744,6 +5745,15 @@
           </div>
           <div class="setting-ctrl">
             <input type="number" min="1" max="99" class="field-input tabular" data-profile-field="context_policy.handoff_threshold_pct" value="${esc(String(cp.handoff_threshold_pct ?? 75))}" aria-label="${esc(tr('profiles.field.handoff_pct.title', 'Context handoff threshold (%)', '引き継ぎ開始しきい値 (%)'))}"${disAttr} />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.context_window_tokens.title', 'Context window budget (tokens)', 'コンテキスト上限 (トークン)'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.context_window_tokens.hint', '0 = engine default', '0 = エンジン既定値'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" step="1000" class="field-input tabular" data-profile-field="context_policy.context_window_tokens" value="${esc(String(cp.context_window_tokens ?? 0))}" aria-label="${esc(tr('profiles.field.context_window_tokens.title', 'Context window budget (tokens)', 'コンテキスト上限 (トークン)'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -7244,6 +7254,28 @@
         renderProfilesView({ force: true });
         return;
       }
+      const rawWindow = state.profileDraft.context_policy
+        ? state.profileDraft.context_policy.context_window_tokens
+        : undefined;
+      const windowTokens = Number(rawWindow);
+      if (
+        rawWindow === '' ||
+        rawWindow === null ||
+        rawWindow === undefined ||
+        !Number.isInteger(windowTokens) ||
+        windowTokens < 0
+      ) {
+        const msg = tr(
+          'profiles.field.context_window_tokens.invalid',
+          'Context window budget must be 0 or a positive integer number of tokens.',
+          'コンテキスト上限は 0 以上の整数（トークン数）で指定してください。'
+        );
+        state.profileSaveState = 'error';
+        state.profileSaveError = msg;
+        showToast(msg, true);
+        renderProfilesView({ force: true });
+        return;
+      }
       const payload = cloneProfileEffective(state.profileDraft);
       pendingProfileOps.add(pid);
       state.profileSaveState = 'saving';
@@ -7497,6 +7529,10 @@
     } else if (target.type === 'number') {
       const rawStr = String(target.value ?? '').trim();
       if (sec === 'context_policy' && key === 'handoff_threshold_pct') {
+        const num = rawStr === '' ? 0 : Number(rawStr);
+        state.profileDraft[sec][key] = Number.isFinite(num) ? num : 0;
+      } else if (sec === 'context_policy' && key === 'context_window_tokens') {
+        // Preserve the explicit numeric value (including negatives) so profile-save can reject it instead of coercing to 0.
         const num = rawStr === '' ? 0 : Number(rawStr);
         state.profileDraft[sec][key] = Number.isFinite(num) ? num : 0;
       } else {

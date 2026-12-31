@@ -7082,3 +7082,103 @@ prompt_focus = "Challenge unnecessary complexity and propose minimal high-levera
 		t.Fatalf("ValidateDaemonConfig(plan preset bundle): %v", err)
 	}
 }
+
+func TestProfileContextWindowTokens(t *testing.T) {
+	dir := t.TempDir()
+	d, e, r := minimalValidBundle(t)
+
+	basePath := writeTempFile(t, dir, "cwt_base.toml", `
+profile_id = "base"
+match_patterns = ["*parent*"]
+
+[prompt_overlay]
+static_prefix_addendum = "Base prefix."
+dynamic_tail_reanchor = "<reanchor>{worktree_path}</reanchor>"
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 70
+context_window_tokens = 200000
+max_active_skills = 3
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = []
+`)
+	inheritPath := writeTempFile(t, dir, "cwt_inherit.toml", `
+profile_id = "inherit"
+inherits = "base"
+
+[context_policy]
+handoff_threshold_pct = 65
+`)
+	overridePath := writeTempFile(t, dir, "cwt_override.toml", `
+profile_id = "override"
+inherits = "base"
+
+[context_policy]
+context_window_tokens = 128000
+`)
+	zeroPath := writeTempFile(t, dir, "cwt_zero.toml", `
+profile_id = "zero"
+inherits = "base"
+
+[context_policy]
+context_window_tokens = 0
+`)
+
+	raws := make([]RawModelBehaviorProfile, 0, 4)
+	for _, p := range []string{basePath, inheritPath, overridePath, zeroPath} {
+		raw, err := LoadRawProfile(p)
+		if err != nil {
+			t.Fatalf("LoadRawProfile %s: %v", p, err)
+		}
+		raws = append(raws, raw)
+	}
+	resolved, err := ResolveAndValidateAll(&d, &e, &r, raws)
+	if err != nil {
+		t.Fatalf("ResolveAndValidateAll: %v", err)
+	}
+	if got := resolved["base"].ContextPolicy.ContextWindowTokens; got != 200000 {
+		t.Fatalf("base context_window_tokens = %d, want 200000", got)
+	}
+	if got := resolved["inherit"].ContextPolicy.ContextWindowTokens; got != 200000 {
+		t.Fatalf("inherit context_window_tokens = %d, want inherited 200000", got)
+	}
+	if got := resolved["override"].ContextPolicy.ContextWindowTokens; got != 128000 {
+		t.Fatalf("override context_window_tokens = %d, want 128000", got)
+	}
+	if got := resolved["zero"].ContextPolicy.ContextWindowTokens; got != 0 {
+		t.Fatalf("zero context_window_tokens = %d, want explicit 0 override", got)
+	}
+
+	// Direct validation boundaries: 0 (unset) and positive are accepted, negative rejected.
+	mwIDs := map[string]bool{"bridge-mw": true}
+	for _, tokens := range []int{0, 1, 200000} {
+		p := validResolvedProfile("cwt-valid")
+		p.ContextPolicy.ContextWindowTokens = tokens
+		if err := ValidateProfile(&p, mwIDs); err != nil {
+			t.Fatalf("ValidateProfile context_window_tokens=%d err = %v, want nil", tokens, err)
+		}
+	}
+	neg := validResolvedProfile("cwt-negative")
+	neg.ContextPolicy.ContextWindowTokens = -1
+	if err := ValidateProfile(&neg, mwIDs); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("ValidateProfile context_window_tokens=-1 err = %v, want ErrInvalidConfig", err)
+	}
+}

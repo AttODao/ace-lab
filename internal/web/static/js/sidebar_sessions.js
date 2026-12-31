@@ -1329,6 +1329,20 @@
         return AceLab.loadBootstrap(true).then(() => selectSession(nextID));
       }).catch((err) => showToast(err.message, true));
     },
+    'run-compact': (target) => {
+      const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId;
+      if (!sid) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/compact`, { method: 'POST', json: {} })
+        .then((res) => {
+          const already = Boolean(res && res.already_compacted === true);
+          showToast(already
+            ? tr('toast.compact_already', 'Context already compacted', 'コンテキストは既に圧縮されています')
+            : tr('toast.compact_done', 'Context compacted', 'コンテキストを圧縮しました'));
+          return AceLab.loadBootstrap(true).then(() => selectSession(sid));
+        })
+        .catch((err) => showToast(err.message, true));
+    },
     'run-handoff': (target) => {
       const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId;
       if (!sid) return;

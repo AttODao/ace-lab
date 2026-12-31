@@ -81,6 +81,7 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | DELETE | `/api/v1/sessions/{id}` | `handleDeleteSession` (Sessions) |
 | GET | `/api/v1/sessions/{id}` | `handleGetSession` (Sessions) |
 | PATCH | `/api/v1/sessions/{id}` | `handlePatchSession` (Sessions) |
+| POST | `/api/v1/sessions/{id}/compact` | `handleCompactSession` (Sessions / compaction) |
 | GET | `/api/v1/sessions/{id}/evidence` | `handleGetEvidence` (Sessions / evidence) |
 | GET | `/api/v1/sessions/{id}/file` | `handleGetSessionFile` (Sessions / workspace files) |
 | GET | `/api/v1/sessions/{id}/file/raw` | `handleGetSessionFileRaw` (Sessions / workspace files) |
@@ -117,6 +118,35 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | POST | `/api/v1/tasks/{id}/run` | `handleRunTask` (Scheduled tasks) |
 | POST | `/api/v1/webhooks/{provider}` | `handleWebhook` (Webhooks) |
 | POST | `/api/v1/workers/stop-all` | `handleStopAllWorkers` (Workers) |
+
+### Session Compaction Contract
+
+`POST /api/v1/sessions/{id}/compact` (`handleCompactSession`) runs **in-place Stage 2 context
+compaction** on the existing session rather than creating a successor session (contrast
+`POST /api/v1/sessions/{id}/handoff`, which summarizes into a new `source = 'handoff'` session).
+An empty JSON body `{}` is required. The response body is
+`{session_id, compacted_through_turn, before_context_pct, after_context_pct, pruned_turns,
+summarizer_used, already_compacted, summary, trigger}` (`trigger` is `manual` for this endpoint,
+`auto_threshold` for automatic compaction).
+
+Status codes:
+
+- **`200`** — compaction committed, persisted as an `events` row with `kind = 'state_delta'` whose
+  `payload_json` contains `"kind":"context_compaction"` (the summary lives in `summary_text`,
+  capped at `<= 16 KiB`), clearing `acp_session_ref` / `frozen_prefix_sha256` and resetting
+  `context_usage_pct` to `after_context_pct`.
+  - **`already_compacted: true`** is the idempotent no-op (still `200`): a checkpoint already
+    covers `compacted_through_turn`, or the session has no uncompacted turn events at all. No
+    event is written on this path.
+  - **Stage 1 fail-open**: when the resolved `handoff` feature-slot model is unavailable or the
+    summarizer errors, the endpoint still returns `200` with `summarizer_used: false` and the
+    truncated Stage 1 digest as the summary.
+- **`404` `not_found`** — unknown session id.
+- **`409` `session_busy`** — the session has an active turn (`running` / `waiting_exec`), or
+  `turn_count` advanced while the summary was being generated (the transaction rolls back with
+  zero compaction events).
+- **`409` `session_archived`** — the session is archived.
+- **`422` `side_session_read_only`** — side sessions are strictly read-only.
 
 ### Unified Flow Node Action Contract
 

@@ -1543,16 +1543,40 @@ func loadRepoGateNames(repoRoot string) string {
 	return strings.Join(names, ", ")
 }
 
+// loadReplayContext returns the latest compaction checkpoint summary plus the replay
+// history strictly after that boundary and before beforeTurn. Callers that only need the
+// turn records delegate to this via loadReplayHistory.
+func (s *Server) loadReplayContext(ctx context.Context, sessionID string, beforeTurn int) (string, []acp.TurnRecord) {
+	if beforeTurn <= 1 || s.store == nil {
+		return "", nil
+	}
+	lastCompactedTurn, summary, found, cErr := s.loadLatestCompactionCheckpoint(ctx, sessionID, beforeTurn, false)
+	if cErr != nil {
+		s.reportErr(cErr)
+		return "", s.loadReplayHistoryFromEvents(ctx, sessionID, 0, beforeTurn)
+	}
+	if !found {
+		summary = ""
+		lastCompactedTurn = 0
+	}
+	return summary, s.loadReplayHistoryFromEvents(ctx, sessionID, lastCompactedTurn, beforeTurn)
+}
+
 func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, beforeTurn int) []acp.TurnRecord {
+	_, history := s.loadReplayContext(ctx, sessionID, beforeTurn)
+	return history
+}
+
+func (s *Server) loadReplayHistoryFromEvents(ctx context.Context, sessionID string, afterTurn, beforeTurn int) []acp.TurnRecord {
 	if beforeTurn <= 1 || s.store == nil {
 		return nil
 	}
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT turn_seq, kind, summary_text, payload_json, payload_blob_sha256
 		FROM events
-		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message')
+		WHERE session_id = ? AND turn_seq > ? AND turn_seq < ? AND kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message')
 		ORDER BY turn_seq ASC, seq ASC;`,
-		sessionID, beforeTurn,
+		sessionID, afterTurn, beforeTurn,
 	)
 	if err != nil {
 		s.reportErr(err)
@@ -1615,6 +1639,39 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 		}
 	}
 	return records
+}
+
+// estimateContextPctFromEventBytes estimates context occupancy for engines that never
+// report token usage: persisted event bytes strictly after lastCompactedTurn (plus the
+// latest compaction summary) divided by 4 tokens per byte against the profile window.
+// It returns 0 when the profile declares no context_window_tokens.
+func (s *Server) estimateContextPctFromEventBytes(ctx context.Context, sessionID string, lastCompactedTurn, windowTokens int, compactionSummary string) int {
+	if windowTokens <= 0 || s.store == nil {
+		return 0
+	}
+	var eventBytes int64
+	if qerr := s.store.Reader().QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(LENGTH(summary_text)), 0)
+		FROM events
+		WHERE session_id = ? AND turn_seq > ?
+		  AND kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message', 'tool_group', 'tool_result', 'tool_output');`,
+		sessionID, lastCompactedTurn,
+	).Scan(&eventBytes); qerr != nil {
+		s.reportErr(qerr)
+		return 0
+	}
+	totalBytes := eventBytes + int64(len(compactionSummary))
+	if totalBytes <= 0 {
+		return 0
+	}
+	pct := int(((totalBytes+3)/4)*100) / windowTokens
+	if pct < 1 {
+		return 1
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 func (s *Server) loadHandoffInitialDeltas(ctx context.Context, sessionID string) []string {
@@ -2326,8 +2383,9 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			reanchorVars := s.buildReanchorVars(turnCtx, curRow)
 			var replayHistory []acp.TurnRecord
+			compactionSummary := ""
 			if curTurn > 1 {
-				replayHistory = s.loadReplayHistory(turnCtx, row.ID, curTurn)
+				compactionSummary, replayHistory = s.loadReplayContext(turnCtx, row.ID, curTurn)
 			}
 			var stateDeltas []string
 			if curTurn == 1 && curRow.Source == "handoff" {
@@ -2354,13 +2412,14 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				return
 			}
 			turnReq := acp.TurnRequest{
-				SessionID:    row.ID,
-				TurnSeq:      curTurn,
-				UserPrompt:   effectivePrompt,
-				Images:       images,
-				StateDeltas:  stateDeltas,
-				ReanchorVars: reanchorVars,
-				History:      replayHistory,
+				SessionID:         row.ID,
+				TurnSeq:           curTurn,
+				UserPrompt:        effectivePrompt,
+				Images:            images,
+				StateDeltas:       stateDeltas,
+				ReanchorVars:      reanchorVars,
+				History:           replayHistory,
+				CompactionSummary: compactionSummary,
 			}
 			if s.shouldEscalateTurnEffort(curRow) {
 				effectiveEffort := strings.TrimSpace(curRow.Effort)
@@ -2403,14 +2462,10 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				} else {
 					tracePayloadJSON = pj
 				}
-				if res.Trace.ContextPct > 0 {
-					if _, uerr := s.store.Writer().ExecContext(context.Background(),
-						`UPDATE sessions SET context_usage_pct = ?, updated_at = ? WHERE id = ?;`,
-						res.Trace.ContextPct, nowUnix, row.ID,
-					); uerr != nil {
-						s.reportErr(uerr)
-					}
-				}
+			}
+			effectiveContextPct := 0
+			if res.Trace != nil && res.Trace.ContextPct > 0 {
+				effectiveContextPct = res.Trace.ContextPct
 			}
 
 			// B9 & B5: Persist assistant_message to SQLite FIRST (spilling >16 KiB prose to CAS
@@ -2441,6 +2496,28 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				assistantSeq = 0
 			}
 
+			// Fallback context estimation for engines that never report token usage:
+			// measure persisted event bytes strictly after the last compaction boundary.
+			if effectiveContextPct == 0 && isInteractiveSession(curRow) && !isEphemeralSessionID(curRow.ID) {
+				prof := s.EffectiveProfile(curRow.BehaviorProfileID, curRow.EngineID, curRow.ModelID)
+				if prof.ContextPolicy.ContextWindowTokens > 0 {
+					lastTurn, compSummary, _, lerr := s.loadLatestCompactionCheckpoint(turnCtx, row.ID, curTurn, true)
+					if lerr != nil {
+						s.reportErr(lerr)
+					} else {
+						effectiveContextPct = s.estimateContextPctFromEventBytes(turnCtx, row.ID, lastTurn, prof.ContextPolicy.ContextWindowTokens, compSummary)
+					}
+				}
+			}
+			if effectiveContextPct > 0 {
+				if _, uerr := s.store.Writer().ExecContext(context.Background(),
+					`UPDATE sessions SET context_usage_pct = ?, updated_at = ? WHERE id = ?;`,
+					effectiveContextPct, nowUnix, row.ID,
+				); uerr != nil {
+					s.reportErr(uerr)
+				}
+			}
+
 			if res.ToolCalls > 0 && isInteractiveSession(curRow) && !isEphemeralSessionID(curRow.ID) {
 				s.recordInteractiveTurnActivityEpoch(curRow, curTurn, res, nowUnix)
 			}
@@ -2453,6 +2530,27 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 				if _, qerr := s.enqueuePrompt(context.Background(), row.ID, "queue", trimmed, nil, s.clock.Now().Unix()); qerr != nil {
 					s.reportErr(qerr)
+				}
+			}
+
+			// Layer 7 auto-compaction: compact in place once the just-finished turn crossed the
+			// profile handoff threshold. Fail-open: a compaction error must never drop the
+			// already-persisted assistant message, so it is reported and the turn completes.
+			if isInteractiveSession(curRow) && !isEphemeralSessionID(curRow.ID) && !isSideSessionRow(curRow) &&
+				!s.IsDraining() && turnCtx.Err() == nil {
+				prof := s.EffectiveProfile(curRow.BehaviorProfileID, curRow.EngineID, curRow.ModelID)
+				threshold := prof.ContextPolicy.HandoffThresholdPct
+				if threshold > 0 && effectiveContextPct >= threshold {
+					publishCompact := s.autoCompactTurn(turnCtx, curRow, curTurn, effectiveContextPct)
+					if publishCompact != nil {
+						// Publish the context_compaction state_delta strictly AFTER the
+						// assistant_message event so EventBus seq order stays monotonic.
+						publishAssistantFirst := publishAssistant
+						publishAssistant = func() {
+							publishAssistantFirst()
+							publishCompact()
+						}
+					}
 				}
 			}
 
@@ -2487,6 +2585,22 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			curHashes = nextHashes
 		}
 	}()
+}
+
+// autoCompactTurn runs Layer 7 automatic in-place compaction under a bounded 60s budget so a
+// stalled summarizer or permit wait can never hold the session in 'running' indefinitely. It
+// returns the deferred EventBus publish callback (nil when nothing was committed).
+func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTurn, effectiveContextPct int) func() {
+	compactCtx, compactCancel := context.WithTimeout(turnCtx, 60*time.Second)
+	defer compactCancel()
+	_, publishCompact, cerr := s.compactSessionInPlaceDeferred(compactCtx, row, curTurn, effectiveContextPct, "auto_threshold")
+	if cerr != nil {
+		if turnCtx.Err() == nil {
+			s.reportErr(cerr)
+		}
+		return nil
+	}
+	return publishCompact
 }
 
 // autoDismissHandledSessionFlows dismisses unresolved failed nodes of failed flow runs

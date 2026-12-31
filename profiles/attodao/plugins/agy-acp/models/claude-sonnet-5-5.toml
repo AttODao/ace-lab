@@ -31,6 +31,7 @@ shell_rtk_compress = true
 [profiles.context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 65
+context_window_tokens = 200000
 max_active_skills = 3
 subtask_prefix_sharing = true
 

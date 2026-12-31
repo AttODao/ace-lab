@@ -127,14 +127,17 @@ type SessionConfig struct {
 
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
 type TurnRequest struct {
-	SessionID            string
-	TurnSeq              int
-	UserPrompt           string
-	Images               []PromptContentBlock
-	StateDeltas          []string
-	TouchedPaths         []string
-	ReanchorVars         map[string]string
-	History              []TurnRecord
+	SessionID    string
+	TurnSeq      int
+	UserPrompt   string
+	Images       []PromptContentBlock
+	StateDeltas  []string
+	TouchedPaths []string
+	ReanchorVars map[string]string
+	History      []TurnRecord
+	// CompactionSummary optionally carries a compacted summary of earlier turns; it is
+	// injected as a <system-state-delta kind="compaction"> block on a fresh-session replay.
+	CompactionSummary    string
 	EffortOverride       string
 	MaxToolStepsOverride int
 	MaxCostUSDOverride   float64
@@ -3305,6 +3308,7 @@ func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID str
 	ms.stopNudgeFiredTurn = 0
 	ms.dirtyEditedPaths = make(map[string]struct{})
 	ms.mu.Unlock()
+	clearContextPressureState(ms)
 	return nil
 }
 

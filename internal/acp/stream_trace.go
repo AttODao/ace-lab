@@ -228,8 +228,14 @@ type liveTurnState struct {
 	activeThoughtStartMS int64
 	usage                *SessionPromptUsage
 	contextPct           int
-	thinkCalls           int
-	thinkToolIDs         map[string]struct{}
+	contextWindowTokens  int64
+	// sawContextUsage records that the engine reported a live context-occupancy frame
+	// (usage_update with a positive numerator/denominator) during this turn, even when the
+	// rounded percentage is 0. It suppresses the cumulative-usage finalize fallback, which
+	// would otherwise overwrite a truthful 0% with a multi-step cumulative token count.
+	sawContextUsage bool
+	thinkCalls      int
+	thinkToolIDs    map[string]struct{}
 	// planRecorded marks that a live <plan>...</plan> block was already observed and
 	// reported to WorkerManager.planRecorder during this turn.
 	planRecorded bool
@@ -268,6 +274,7 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.activeThoughtStartMS = 0
 	s.usage = nil
 	s.contextPct = 0
+	s.sawContextUsage = false
 	s.thinkCalls = 0
 	s.thinkToolIDs = make(map[string]struct{})
 	// Reset the plan marker so a mid-turn retry attempt can record a fresh <plan> block.
@@ -947,16 +954,27 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 		}, true
 
 	case "usage_update":
-		if ev.UsageSize > 0 {
+		used := ev.UsageUsed
+		if used <= 0 && ev.Usage != nil && ev.Usage.InputTokens > 0 {
+			used = ev.Usage.InputTokens
+		}
+		denom := ev.UsageSize
+		if s.contextWindowTokens > 0 && (denom <= 0 || s.contextWindowTokens < denom) {
+			denom = s.contextWindowTokens
+		}
+		if denom > 0 {
 			pct := 0
-			if ev.UsageUsed > 0 {
-				pct = int((ev.UsageUsed*100 + ev.UsageSize/2) / ev.UsageSize)
+			if used > 0 {
+				pct = int((used*100 + denom/2) / denom)
 				if pct > 100 {
 					pct = 100
 				}
 				if pct < 0 {
 					pct = 0
 				}
+				// Mark observed occupancy even when the rounded percentage is 0 so the
+				// finalize fallback never overwrites it with cumulative input tokens.
+				s.sawContextUsage = true
 			}
 			s.contextPct = pct
 		}
@@ -1030,6 +1048,7 @@ func (m *WorkerManager) beginTurnTrace(ms *managedSession, sessionID string, tur
 	nowMS := m.clock.Now().UnixMilli()
 	ms.mu.Lock()
 	ms.activeTurn = newLiveTurnState(turnSeq, nowMS)
+	ms.activeTurn.contextWindowTokens = int64(ms.cfg.Profile.ContextPolicy.ContextWindowTokens)
 	updateSeq := ms.activeTurn.updateSeq
 	m.publishStreamDeltaChecked(sessionID, turnSeq, ms.cfg.Ephemeral, StreamDeltaPayload{
 		UpdateSeq: updateSeq,
@@ -1088,6 +1107,21 @@ func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText stri
 			u.CachedReadTokens = st.usage.CachedReadTokens
 		}
 		st.usage = &u
+	}
+	if !st.sawContextUsage && st.contextPct == 0 && st.contextWindowTokens > 0 &&
+		st.usage != nil && st.usage.InputTokens > 0 && len(st.tools) == 0 {
+		// Single-step fallback only: without live usage frames and without any tool call the
+		// turn's input tokens are exactly one prompt. Multi-step turns (len(st.tools) > 0)
+		// accumulate per-step input tokens, so a cumulative value would overcount wildly —
+		// they keep ContextPct == 0 and let Layer 7's event-byte estimator measure it.
+		pct := int((st.usage.InputTokens*100 + st.contextWindowTokens/2) / st.contextWindowTokens)
+		if pct > 100 {
+			pct = 100
+		}
+		if pct < 0 {
+			pct = 0
+		}
+		st.contextPct = pct
 	}
 	isRewritten := len(rewritten) > 0 && rewritten[0]
 	rawStreamText := st.rawText.String()

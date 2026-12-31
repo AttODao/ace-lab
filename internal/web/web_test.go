@@ -13742,6 +13742,7 @@ function createHarnessEnv(initialHash) {
     taskPatchOverride: null,
     proposalPatchOverride: null,
     profilePatchDefer: null,
+    compactResponse: { session_id: 'sess-compact-1', compacted_through_turn: 1, before_context_pct: 80, after_context_pct: 10, pruned_turns: 1, summarizer_used: true, already_compacted: false, summary: 'compacted summary' },
     lint: {
       errors: [{ path: 'rules/bad.md', rule: 'stale_term', message: 'Forbidden term found' }],
       warnings: [{ path: 'skills/legacy-helper.md', rule: 'trigger_cue', message: 'Missing trigger description' }]
@@ -13911,6 +13912,15 @@ function createHarnessEnv(initialHash) {
         const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
         backend.rules = backend.rules.filter((r) => r.name !== name);
         return makeResp(200, { name, deleted: true, reverted_to_config: false });
+      }
+      if (url.startsWith('/api/v1/sessions/sess-compact-1?') && method === 'GET') {
+        return makeResp(200, {
+          session: { id: 'sess-compact-1', title: 'Compact Target', primary_project_id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', accent_token: 'aqua', attention_state: 'idle', turn_count: 3 },
+          events: [], checkpoints: [], prompt_queue: [], handoff_card: null
+        });
+      }
+      if (url.startsWith('/api/v1/sessions/') && url.endsWith('/compact') && method === 'POST') {
+        return makeResp(200, cloneObj(backend.compactResponse || { session_id: 'sess-compact-1', compacted_through_turn: 1, before_context_pct: 80, after_context_pct: 10, pruned_turns: 1, summarizer_used: true, already_compacted: false, summary: 'compacted summary' }));
       }
       if (url.startsWith('/api/v1/sessions') && method === 'GET') {
         return makeResp(200, { sessions: [] });
@@ -14354,6 +14364,36 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 75, 'profile-reset restores baseline handoff_threshold_pct');
   assert(!getEl('profiles-host').innerHTML.includes('data-action="profile-reset"'), 'Reset button hides after override reset');
 
+  // context_window_tokens: rendered input, valid PATCH submission, and negative value rejection (0 PATCH requests).
+  const windowTokensHTML = getEl('profiles-host').innerHTML;
+  assert(windowTokensHTML.includes('data-profile-field="context_policy.context_window_tokens"'), 'profile editor renders context_window_tokens input');
+  assert(/<input type="number" min="0" step="1000"[^>]*data-profile-field="context_policy\.context_window_tokens"[^>]*value="0"/.test(windowTokensHTML), 'context_window_tokens renders numeric input with min=0 step=1000 and default value 0');
+  assert(windowTokensHTML.includes('Context window budget (tokens)') && windowTokensHTML.includes('0 = engine default'), 'context_window_tokens renders title and hint strings');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.context_window_tokens, 0, 'profileDraft defaults context_window_tokens to 0');
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.context_window_tokens' }, type: 'number', value: '128000' } }));
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.context_window_tokens, 128000, 'context_window_tokens=128000 stored in profileDraft');
+  assert.strictEqual(AceLab.state.profileDirty, true, 'context_window_tokens edit marks profileDirty=true');
+  clickAction({ action: 'profile-save' });
+  await flush(14);
+  const windowPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/profiles/prof-primary');
+  const windowPatch = windowPatches[windowPatches.length - 1];
+  assert(windowPatch && windowPatch.body.context_policy.context_window_tokens === 128000, 'profile-save PATCHes context_policy.context_window_tokens=128000');
+  assert.strictEqual(AceLab.state.profileSaveState, 'saved', 'valid context_window_tokens save transitions profileSaveState to saved');
+
+  const windowPatchesBeforeNegative = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length;
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.context_window_tokens' }, type: 'number', value: '-1000' } }));
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.context_window_tokens, -1000, 'negative context_window_tokens preserved in profileDraft instead of being coerced to 0');
+  clickAction({ action: 'profile-save' });
+  await flush(14);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length, windowPatchesBeforeNegative, 'profile-save with negative context_window_tokens fires 0 PATCH requests');
+  assert.strictEqual(AceLab.state.profileSaveState, 'error', 'negative context_window_tokens sets profileSaveState=error');
+  assert(typeof AceLab.state.profileSaveError === 'string' && AceLab.state.profileSaveError.includes('0 or a positive integer'), 'negative context_window_tokens sets state.profileSaveError');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Context window budget'), 'negative context_window_tokens shows error toast');
+  const negativeWindowHTML = getEl('profiles-host').innerHTML;
+  assert(negativeWindowHTML.includes('class="profile-note err" role="alert"') && negativeWindowHTML.includes('data-profile-field="context_policy.context_window_tokens" value="-1000"'), 'rendered profile editor shows inline validation error and preserves negative context_window_tokens value');
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.context_window_tokens' }, type: 'number', value: '0' } }));
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.context_window_tokens, 0, 'context_window_tokens restored to 0 after validation check');
+
   // P2-1: in-flight profile save preserves saving state across mutations and profile switches.
   let releaseProfilePatch = null;
   env.backend.profilePatchDefer = () => new Promise((resolve) => { releaseProfilePatch = resolve; });
@@ -14603,6 +14643,35 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   await flush(10);
   assert(paletteCmdBtns.every(b => b.hidden === false), 'clearing #palette-search restores visibility of all palette-cmd buttons');
   assert.strictEqual(getEl('palette-commands-label').hidden, false, 'clearing #palette-search restores COMMANDS section label');
+
+  // 5. CONTEXT COMPACTION: popover menu entry above handoff + run-compact POST + in-place session refresh.
+  AceLab.state.modalKind = null;
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 'sess-compact-1';
+  AceLab.state.currentSession = { id: 'sess-compact-1', title: 'Compact Target', primary_project_id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', accent_token: 'aqua', attention_state: 'idle', turn_count: 3 };
+  AceLab.state.checkpoints = [];
+  AceLab.openSessionMenuDropdown(getEl('session-menu-btn'));
+  const sessMenuHTML = getEl('popover-host').innerHTML;
+  assert(sessMenuHTML.includes('data-action="run-compact" data-sid="sess-compact-1"'), 'session popover menu renders Compact context action');
+  assert(sessMenuHTML.includes('コンテキストを圧縮') && sessMenuHTML.includes('/compact'), 'Compact context row renders localized label and /compact meta');
+  assert(sessMenuHTML.indexOf('data-action="run-compact"') < sessMenuHTML.indexOf('data-action="run-handoff"'), 'Compact context row renders right above Compact & handoff');
+  const compactPostsBefore = calls.filter(c => c.method === 'POST' && c.url.endsWith('/compact')).length;
+  const sessionGetsBefore = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions/sess-compact-1?')).length;
+  clickAction({ action: 'run-compact', sid: 'sess-compact-1' });
+  await flush(18);
+  const compactPosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/sess-compact-1/compact');
+  assert.strictEqual(compactPosts.length, compactPostsBefore + 1, 'run-compact POSTs /api/v1/sessions/{id}/compact');
+  assert.deepStrictEqual(compactPosts[compactPosts.length - 1].body, {}, 'run-compact POST sends an empty JSON body');
+  assert(getEl('toast').innerHTML.includes('コンテキストを圧縮しました') && !getEl('toast').classList.contains('err'), 'run-compact shows compacted toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions/sess-compact-1?')).length, sessionGetsBefore + 1, 'run-compact refreshes the current session in place');
+  assert(AceLab.state.currentSession && AceLab.state.currentSession.id === 'sess-compact-1' && AceLab.state.currentSession.title === 'Compact Target', 'run-compact reloads the same session instead of switching sessions');
+
+  env.backend.compactResponse = { already_compacted: true };
+  clickAction({ action: 'run-compact', sid: 'sess-compact-1' });
+  await flush(18);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/sess-compact-1/compact').length, compactPostsBefore + 2, 'second run-compact POSTs /api/v1/sessions/{id}/compact again');
+  assert(getEl('toast').innerHTML.includes('既に圧縮されています') && !getEl('toast').classList.contains('err'), 'run-compact shows already-compacted toast when the server reports no compaction was needed');
+  env.backend.compactResponse = { session_id: 'sess-compact-1', compacted_through_turn: 1, before_context_pct: 80, after_context_pct: 10, pruned_turns: 1, summarizer_used: true, already_compacted: false, summary: 'compacted summary' };
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
