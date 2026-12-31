@@ -17714,3 +17714,262 @@ func TestIsParallelSafeOpenAIToolWebToolsBatchable(t *testing.T) {
 		t.Fatal("isParallelSafeOpenAITool(\"ace_edit\", false) = true, want false")
 	}
 }
+
+// TestEngineStepSpillOutputRecoveryUnderDisableNativeTools pins the Swarm worker deadlock fix:
+// under DisableNativeTools=true only read_file/view_file on engine step spill outputs
+// (/.system_generated/steps/<digits>/output.txt) are allowed, still subject to the tool step
+// budget, while every other path and native read tool stays denied with zero side effects.
+func TestEngineStepSpillOutputRecoveryUnderDisableNativeTools(t *testing.T) {
+	// Real on-disk layout: the helper now requires an existing regular file reachable
+	// through a canonical spill path, so every case uses real temp files.
+	base := t.TempDir()
+	base, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("eval temp dir: %v", err)
+	}
+	brainDir := filepath.Join(base, "brain", "abc-123")
+	spillPath := filepath.Join(brainDir, ".system_generated", "steps", "42", "output.txt")
+	secondSpillPath := filepath.Join(base, "brain", "x", ".system_generated", "steps", "7", "output.txt")
+	worktree := filepath.Join(base, "worktree")
+	mustWriteRegular := func(p, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	mustWriteRegular(spillPath, "spill output")
+	mustWriteRegular(secondSpillPath, "second spill output")
+	if err := os.MkdirAll(worktree, 0o755); err != nil {
+		t.Fatalf("mkdir worktree: %v", err)
+	}
+
+	// S1: helper accepts canonical absolute spill paths outside the worktree; whitespace
+	// padding and non-existent files are rejected verbatim (no TrimSpace normalization).
+	if !isEngineStepSpillOutputPath(spillPath, "") {
+		t.Fatalf("isEngineStepSpillOutputPath(%q) = false, want true", spillPath)
+	}
+	if !isEngineStepSpillOutputPath(secondSpillPath, worktree) {
+		t.Fatalf("isEngineStepSpillOutputPath(second spill) = false, want true")
+	}
+	for _, padded := range []string{
+		"  " + spillPath + "  ", " " + spillPath, spillPath + " ",
+		"\n" + spillPath, spillPath + "\n",
+		"\r" + spillPath, spillPath + "\r",
+		"\t" + spillPath, spillPath + "\t",
+	} {
+		if isEngineStepSpillOutputPath(padded, "") {
+			t.Fatalf("isEngineStepSpillOutputPath(padded=%q) = true, want false", padded)
+		}
+	}
+	missingTop := filepath.Join(base, "brain-missing-top", ".system_generated", "steps", "42", "output.txt")
+	if isEngineStepSpillOutputPath(missingTop, "") {
+		t.Fatalf("isEngineStepSpillOutputPath(non-existent %q) = true, want false", missingTop)
+	}
+
+	// S2: read_file and view_file allowlisted spill paths under DisableNativeTools=true.
+	for _, tool := range []string{"read_file", "view_file"} {
+		for _, key := range []string{"Path", "path", "file_path", "FilePath", "AbsolutePath", "absolute_path"} {
+			args, err := json.Marshal(map[string]string{key: spillPath})
+			if err != nil {
+				t.Fatalf("marshal args: %v", err)
+			}
+			req := PreToolUseRequest{ToolName: tool, ToolInput: args}
+			pol := PreToolUsePolicy{DisableNativeTools: true, Session: policy.SessionContext{WorktreePath: worktree}}
+			if dec := EvaluatePreToolUseRequestWithPolicy(req, pol); dec.Decision != "allow" {
+				t.Fatalf("%s {%s:spill} = %+v, want allow", tool, key, dec)
+			}
+		}
+	}
+
+	// S3: spill recovery still obeys the MaxToolSteps budget (allowWithBudget path).
+	var budgetCalls []string
+	budgetDeny := PreToolUsePolicy{
+		DisableNativeTools: true,
+		CheckToolStepBudget: func(name string) (bool, string) {
+			budgetCalls = append(budgetCalls, name)
+			return false, "max_tool_steps (3) reached"
+		},
+	}
+	spillReq := PreToolUseRequest{
+		ToolName:  "read_file",
+		ToolInput: json.RawMessage(fmt.Sprintf(`{"Path":%q}`, spillPath)),
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(spillReq, budgetDeny); dec.Decision != "deny" || dec.Reason != "max_tool_steps (3) reached" {
+		t.Fatalf("budget-denied spill read_file = %+v, want deny max_tool_steps (3) reached", dec)
+	}
+	if len(budgetCalls) != 1 || budgetCalls[0] != "read_file" {
+		t.Fatalf("budget calls = %v, want [read_file]", budgetCalls)
+	}
+
+	// S4: spill recovery never fires skill-hit notification side effects.
+	var hits []string
+	skillPol := PreToolUsePolicy{
+		DisableNativeTools: true,
+		SkillsMountDir:     brainDir,
+		OnSkillRead:        func(slug string) { hits = append(hits, slug) },
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(spillReq, skillPol); dec.Decision != "allow" {
+		t.Fatalf("spill read_file with skills mount = %+v, want allow", dec)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("OnSkillRead hits for spill path = %v, want none", hits)
+	}
+
+	// S5-S8: traversal, malformed, relative, workspace, secret, empty and control-char paths deny.
+	stepDir := filepath.Dir(spillPath)
+	badPaths := map[string]string{
+		"traversal_out":      stepDir + "/../../etc/passwd",
+		"traversal_inner":    stepDir + "/../../steps/42/output.txt",
+		"traversal_prefix":   brainDir + "/../../../etc/.system_generated/steps/42/output.txt",
+		"unnormalized_multi": base + "/brain//abc-123/.system_generated/steps/42/output.txt",
+		"non_numeric_step":   filepath.Join(brainDir, ".system_generated", "steps", "abc", "output.txt"),
+		"negative_step":      filepath.Join(brainDir, ".system_generated", "steps", "-1", "output.txt"),
+		"wrong_filename":     filepath.Join(brainDir, ".system_generated", "steps", "42", "secret.txt"),
+		"filename_suffix":    spillPath + ".bak",
+		"relative_path":      ".system_generated/steps/42/output.txt",
+		"workspace_file":     filepath.Join(worktree, "main.go"),
+		"secret_file":        "/etc/passwd",
+		"empty_path":         "",
+		"blank_path":         "   ",
+		"nul_byte":           strings.Replace(spillPath, "abc-123", "abc\x00-123", 1),
+		"control_char":       strings.Replace(spillPath, "abc-123", "abc\n-123", 1),
+		"wrong_dir":          spillPath + "/extra",
+	}
+	var sideEffects int
+	strictPol := PreToolUsePolicy{
+		DisableNativeTools: true,
+		OnSkillRead:        func(string) { sideEffects++ },
+		CheckToolStepBudget: func(string) (bool, string) {
+			sideEffects++
+			return true, ""
+		},
+	}
+	for label, bad := range badPaths {
+		if isEngineStepSpillOutputPath(bad, worktree) {
+			t.Fatalf("isEngineStepSpillOutputPath(%s=%q) = true, want false", label, bad)
+		}
+		for _, tool := range []string{"read_file", "view_file"} {
+			for _, key := range []string{"Path", "file_path", "AbsolutePath"} {
+				args, err := json.Marshal(map[string]string{key: bad})
+				if err != nil {
+					t.Fatalf("marshal args: %v", err)
+				}
+				req := PreToolUseRequest{ToolName: tool, ToolInput: args}
+				if dec := EvaluatePreToolUseRequestWithPolicy(req, strictPol); dec.Decision != "deny" {
+					t.Fatalf("%s {%s:%s} = %+v, want deny", tool, key, label, dec)
+				}
+			}
+		}
+	}
+
+	// S5b: P1 #1715 multi-key bypass — a spill path must be the ONLY path-like key and
+	// must be a string; extra path-like keys, non-string values, and zero path keys deny.
+	multiKeyArgs := map[string]any{"Path": spillPath, "AbsolutePath": "/etc/passwd"}
+	if _, ok := extractSingleStrictSpillPath(multiKeyArgs); ok {
+		t.Fatalf("extractSingleStrictSpillPath(multi-key) = ok, want deny")
+	}
+	for _, argsJSON := range []string{
+		fmt.Sprintf(`{"Path":%q,"AbsolutePath":"/etc/passwd"}`, spillPath),
+		fmt.Sprintf(`{"Path":%q,"file_path":%q}`, spillPath, spillPath),
+		fmt.Sprintf(`{"Path":%q,"Uri":"file:///etc/passwd"}`, spillPath),
+		`{"Path":123}`,
+		`{"Path":["` + spillPath + `"]}`,
+		`{"Path":null}`,
+		`{"Offset":0}`,
+	} {
+		for _, tool := range []string{"read_file", "view_file"} {
+			req := PreToolUseRequest{ToolName: tool, ToolInput: json.RawMessage(argsJSON)}
+			pol := PreToolUsePolicy{DisableNativeTools: true, Session: policy.SessionContext{WorktreePath: worktree}}
+			if dec := EvaluatePreToolUseRequestWithPolicy(req, pol); dec.Decision != "deny" {
+				t.Fatalf("%s with args %s = %+v, want deny", tool, argsJSON, dec)
+			}
+		}
+	}
+
+	// S5c: P1 #1716 on-disk hardening — symlinked spill paths, worktree spill paths, and
+	// missing spill files all deny.
+	secretFile := filepath.Join(base, "secret.txt")
+	mustWriteRegular(secretFile, "top secret")
+	directLinkDir := filepath.Join(base, "brain-link", ".system_generated", "steps", "42")
+	if err := os.MkdirAll(directLinkDir, 0o755); err != nil {
+		t.Fatalf("mkdir direct symlink dir: %v", err)
+	}
+	directLink := filepath.Join(directLinkDir, "output.txt")
+	if err := os.Symlink(secretFile, directLink); err != nil {
+		t.Fatalf("symlink direct file: %v", err)
+	}
+	// Ancestor directory symlink resolving to a non-spill canonical path.
+	secretDir := filepath.Join(base, "secret-dir")
+	mustWriteRegular(filepath.Join(secretDir, "output.txt"), "top secret")
+	stepLinkParent := filepath.Join(base, "brain-link-anc", ".system_generated", "steps")
+	if err := os.MkdirAll(stepLinkParent, 0o755); err != nil {
+		t.Fatalf("mkdir ancestor symlink parent: %v", err)
+	}
+	if err := os.Symlink(secretDir, filepath.Join(stepLinkParent, "9")); err != nil {
+		t.Fatalf("symlink ancestor dir: %v", err)
+	}
+	ancestorLink := filepath.Join(stepLinkParent, "9", "output.txt")
+	// Ancestor directory symlink resolving into the session worktree.
+	wtSpill := filepath.Join(worktree, ".system_generated", "steps", "42", "output.txt")
+	mustWriteRegular(wtSpill, "worktree spill")
+	wtLinkParent := filepath.Join(base, "brain-link-wt")
+	if err := os.MkdirAll(wtLinkParent, 0o755); err != nil {
+		t.Fatalf("mkdir wt symlink parent: %v", err)
+	}
+	if err := os.Symlink(worktree, filepath.Join(wtLinkParent, "wt")); err != nil {
+		t.Fatalf("symlink ancestor to worktree: %v", err)
+	}
+	wtAncestorLink := filepath.Join(wtLinkParent, "wt", ".system_generated", "steps", "42", "output.txt")
+	// Missing spill file whose parent directories exist (fail closed).
+	missingSpill := filepath.Join(base, "brain-nofile", ".system_generated", "steps", "42", "output.txt")
+	if err := os.MkdirAll(filepath.Dir(missingSpill), 0o755); err != nil {
+		t.Fatalf("mkdir missing spill dir: %v", err)
+	}
+	hardenedBad := map[string]string{
+		"direct_file_symlink":    directLink,
+		"ancestor_dir_symlink":   ancestorLink,
+		"ancestor_into_worktree": wtAncestorLink,
+		"file_inside_worktree":   wtSpill,
+		"missing_spill_file":     missingSpill,
+	}
+	for label, bad := range hardenedBad {
+		if isEngineStepSpillOutputPath(bad, worktree) {
+			t.Fatalf("isEngineStepSpillOutputPath(%s=%q, worktree) = true, want false", label, bad)
+		}
+		for _, tool := range []string{"read_file", "view_file"} {
+			args, err := json.Marshal(map[string]string{"Path": bad})
+			if err != nil {
+				t.Fatalf("marshal args: %v", err)
+			}
+			req := PreToolUseRequest{ToolName: tool, ToolInput: args}
+			pol := PreToolUsePolicy{DisableNativeTools: true, Session: policy.SessionContext{WorktreePath: worktree}}
+			if dec := EvaluatePreToolUseRequestWithPolicy(req, pol); dec.Decision != "deny" {
+				t.Fatalf("%s {%s} = %+v, want deny", tool, label, dec)
+			}
+		}
+	}
+
+	// S9: missing/invalid args and non-readlist native read tools still deny for spill paths.
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "read_file"}, strictPol); dec.Decision != "deny" {
+		t.Fatalf("read_file without args = %+v, want deny", dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "view_file", ToolInput: json.RawMessage(`{}`)}, strictPol); dec.Decision != "deny" {
+		t.Fatalf("view_file with empty args = %+v, want deny", dec)
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "read_file", ToolInput: json.RawMessage(`not-json`)}, strictPol); dec.Decision != "deny" {
+		t.Fatalf("read_file with invalid args JSON = %+v, want deny", dec)
+	}
+	spillArgs := json.RawMessage(fmt.Sprintf(`{"Path":%q,"path":%q}`, spillPath, spillPath))
+	for _, tool := range []string{"list_dir", "grep_search", "view_file_outline", "find_by_name"} {
+		req := PreToolUseRequest{ToolName: tool, ToolInput: spillArgs}
+		if dec := EvaluatePreToolUseRequestWithPolicy(req, strictPol); dec.Decision != "deny" {
+			t.Fatalf("%s with spill path = %+v, want deny", tool, dec)
+		}
+	}
+	if sideEffects != 0 {
+		t.Fatalf("denied native calls produced %d budget/skill side effects, want 0", sideEffects)
+	}
+}

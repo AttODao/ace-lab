@@ -16423,6 +16423,7 @@ func TestServerSwarmsPathValidationPresetReviewCapAndCompatStatus(t *testing.T) 
 		"custom_adjudicate": {
 			Kind:              "explore",
 			IsolationMode:     swarm.IsolationSharedBoard,
+			Anchor:            &config.SwarmMemberTemplate{ID: "anc-1"},
 			AnchorAdjudicates: true,
 		},
 	}

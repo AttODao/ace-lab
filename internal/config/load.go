@@ -514,6 +514,7 @@ type rawSwarmPresetConfig struct {
 	Kind               string                `toml:"kind"`
 	IsolationMode      string                `toml:"isolation_mode"`
 	AnchorAdjudicates  *bool                 `toml:"anchor_adjudicates"`
+	IncludeAnchor      *bool                 `toml:"include_anchor"`
 	DefaultWorkerCount int                   `toml:"default_worker_count"`
 	MaxWorkers         int                   `toml:"max_workers"`
 	Quorum             int                   `toml:"quorum"`
@@ -701,10 +702,24 @@ func (rp rawSwarmPresetConfig) toSwarmPresetConfig() SwarmPresetConfig {
 		lenses = make([]SwarmMemberTemplate, len(rp.Lenses))
 		copy(lenses, rp.Lenses)
 	}
+	// Clone the optional tri-state flag so callers cannot mutate the decoded raw value.
+	var includeAnchor *bool
+	if rp.IncludeAnchor != nil {
+		copied := *rp.IncludeAnchor
+		includeAnchor = &copied
+	}
+	// Legacy default: review presets with an anchor template adjudicate through it.
+	// An explicit include_anchor=false opts into lens-only execution, so the implicit
+	// anchor adjudication default must not resurrect the anchor.
+	anchorAdjudicatesDefault := rp.Kind == "review" && rp.Anchor != nil
+	if includeAnchor != nil && !*includeAnchor {
+		anchorAdjudicatesDefault = false
+	}
 	return SwarmPresetConfig{
 		Kind:               rp.Kind,
 		IsolationMode:      isolationMode,
-		AnchorAdjudicates:  boolOr(rp.AnchorAdjudicates, rp.Kind == "review" && rp.Anchor != nil),
+		AnchorAdjudicates:  boolOr(rp.AnchorAdjudicates, anchorAdjudicatesDefault),
+		IncludeAnchor:      includeAnchor,
 		DefaultWorkerCount: rp.DefaultWorkerCount,
 		MaxWorkers:         rp.MaxWorkers,
 		Quorum:             rp.Quorum,

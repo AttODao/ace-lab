@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -703,6 +704,20 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 	// Case G: Safe read-only native tools.
 	if isSafeReadOnlyNativeTool(name) {
 		if pol.DisableNativeTools {
+			// Deadlock fix: engines like agy-acp spill large MCP tool outputs to
+			// <brain-dir>/.system_generated/steps/<N>/output.txt, and Swarm workers
+			// with native tools disabled can only recover them through the native
+			// read_file/view_file tools. Allow strictly that spill shape through the
+			// step budget; every other path and tool stays denied.
+			if name == "read_file" || name == "view_file" {
+				if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+					targetPath, single := extractSingleStrictSpillPath(preToolUseAnyArgs(obj))
+					if single && isEngineStepSpillOutputPath(targetPath, pol.Session.WorktreePath) {
+						// Budget guards still apply; skill-hit side effects stay off (not a skill file).
+						return allowWithBudget(pol, name)
+					}
+				}
+			}
 			return PreToolUseDecision{
 				Decision: "deny",
 				Reason:   "Native tools disabled; use MCP ace_read.",
@@ -776,6 +791,153 @@ func isSafeOrchestrationNativeTool(name string) bool {
 	default:
 		return false
 	}
+}
+
+// engineStepSpillOutputRe strictly matches engine step spill output files
+// (<brain-dir>/.system_generated/steps/<digits>/output.txt) at the end of an absolute path.
+var engineStepSpillOutputRe = regexp.MustCompile(`^/[^\x00-\x1f\x7f]+/\.system_generated/steps/[0-9]+/output\.txt$`)
+
+// spillPathLikeArgKeys lists the lowercased tool-argument key names that carry a
+// filesystem path. Case G accepts a spill path only when exactly one such key is
+// present so an attacker cannot pair a valid spill path with a second key that the
+// engine (or a different resolver) might prefer.
+var spillPathLikeArgKeys = map[string]struct{}{
+	"path":          {},
+	"file_path":     {},
+	"filepath":      {},
+	"absolute_path": {},
+	"absolutepath":  {},
+	"target_file":   {},
+	"targetfile":    {},
+	"file":          {},
+	"filename":      {},
+	"uri":           {},
+	"target_path":   {},
+	"targetpath":    {},
+	"source_path":   {},
+	"sourcepath":    {},
+}
+
+// preToolUseAnyArgs converts raw JSON tool arguments into a plain value map so path
+// extraction can reject non-string values instead of silently skipping them.
+func preToolUseAnyArgs(obj map[string]json.RawMessage) map[string]any {
+	out := make(map[string]any, len(obj))
+	for k, raw := range obj {
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			v = nil
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// extractSingleStrictSpillPath returns the single path-like argument value of obj.
+// It fails closed unless exactly one key has a path-like lowercased name and its
+// value is a non-empty string: 0 keys, 2+ keys, and non-string values all deny.
+func extractSingleStrictSpillPath(obj map[string]any) (string, bool) {
+	count := 0
+	value := ""
+	for k, v := range obj {
+		if _, ok := spillPathLikeArgKeys[strings.ToLower(k)]; !ok {
+			continue
+		}
+		count++
+		if count > 1 {
+			return "", false
+		}
+		s, ok := v.(string)
+		if !ok {
+			return "", false
+		}
+		value = s
+	}
+	if count != 1 || value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+// pathWithinRoot reports whether target is root itself or lexically nested under root.
+func pathWithinRoot(target, root string) bool {
+	if strings.TrimSpace(root) == "" || target == "" {
+		return false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if filepath.IsAbs(cleanRoot) != filepath.IsAbs(cleanTarget) {
+		return false
+	}
+	if cleanTarget == cleanRoot {
+		return true
+	}
+	_, ok := relWithinRoot(cleanRoot, cleanTarget)
+	return ok
+}
+
+// isEngineStepSpillOutputPath reports whether rawPath is a real engine step spill
+// output file: an absolute, normalized, traversal-free, whitespace- and control-char-free
+// path matching /.system_generated/steps/<digits>/output.txt that exists on disk as a
+// regular file outside worktreePath, whose symlink-resolved canonical path also matches
+// the spill shape and stays outside worktreePath.
+func isEngineStepSpillOutputPath(rawPath, worktreePath string) bool {
+	// Whitespace and control characters are rejected verbatim; never TrimSpace first,
+	// because trimming would silently accept "\n<valid path>\t".
+	if rawPath == "" || !strings.HasPrefix(rawPath, "/") || !filepath.IsAbs(rawPath) {
+		return false
+	}
+	for i := 0; i < len(rawPath); i++ {
+		c := rawPath[i]
+		if c == 0 || c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	if strings.TrimLeft(rawPath, " \t\r\n") != rawPath || strings.TrimRight(rawPath, " \t\r\n") != rawPath {
+		return false
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	if filepath.ToSlash(filepath.Clean(rawPath)) != filepath.ToSlash(rawPath) {
+		return false
+	}
+	if !engineStepSpillOutputRe.MatchString(filepath.ToSlash(rawPath)) {
+		return false
+	}
+	if worktreePath != "" && pathWithinRoot(rawPath, worktreePath) {
+		return false
+	}
+	// The file must exist on disk as a regular file: this rejects missing files,
+	// directories, FIFOs, and any symlink at the spill path itself.
+	fi, err := os.Lstat(rawPath)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	// Symlinks elsewhere in the path (e.g. an ancestor directory pointing at a secret
+	// directory) must still resolve to a canonical spill output path outside the worktree.
+	resolved, err := filepath.EvalSymlinks(rawPath)
+	if err != nil {
+		return false
+	}
+	resolved = filepath.ToSlash(resolved)
+	if !engineStepSpillOutputRe.MatchString(resolved) {
+		return false
+	}
+	if worktreePath != "" {
+		if pathWithinRoot(resolved, worktreePath) {
+			return false
+		}
+		if evalWorktree, werr := filepath.EvalSymlinks(filepath.Clean(worktreePath)); werr == nil {
+			if pathWithinRoot(resolved, evalWorktree) {
+				return false
+			}
+		} else if pathWithinRoot(resolved, filepath.Clean(worktreePath)) {
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeReadOnlyNativeTool(name string) bool {

@@ -480,6 +480,9 @@ func isExecFailureAutoRepairable(spec NodeSpec, exitCode int, msg string) (bool,
 	if exitCode == 126 || exitCode == 127 {
 		return false, fmt.Sprintf("exit %d (command not found or not executable) is not auto-repairable", exitCode)
 	}
+	if exitCode < 0 || exitCode == 255 {
+		return false, fmt.Sprintf("exit %d (signal, timeout, or remote transport failure) is not auto-repairable", exitCode)
+	}
 	low := strings.ToLower(msg)
 	if strings.HasPrefix(low, "fail\t") {
 		return true, ""
@@ -494,6 +497,9 @@ func isExecFailureAutoRepairable(spec NodeSpec, exitCode int, msg string) (bool,
 		if strings.Contains(low, codeMarker) {
 			return true, ""
 		}
+	}
+	if strings.Contains(low, "cd:") && (strings.Contains(low, "no such file or directory") || strings.Contains(low, "can't cd to")) {
+		return false, "missing working directory in exec script is not auto-repairable"
 	}
 	for _, opMarker := range []string{
 		"nothing to commit, working tree clean",
@@ -510,6 +516,24 @@ func isExecFailureAutoRepairable(spec NodeSpec, exitCode int, msg string) (bool,
 		"not_found: branch",
 		"not found on remote",
 		"remote rejected",
+		"offload: remote connection lost",
+		"connection refused",
+		"connection timed out",
+		"connection reset by peer",
+		"could not resolve hostname",
+		"no route to host",
+		"broken pipe",
+		"context deadline exceeded",
+		"error: patch failed:",
+		"patch does not apply",
+		"with conflicts",
+		"cannot rebase:",
+		"you have unstaged changes",
+		"not a git repository",
+		"already checked out at",
+		"invalid reference:",
+		"merge conflict",
+		"error: no valid patches in input",
 	} {
 		if strings.Contains(low, opMarker) {
 			return false, "operational/remote git failure is not auto-repairable"
@@ -1339,7 +1363,8 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 				continue
 			}
 			sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
-				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID)
+				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID) ||
+				nv.ProjectID == nil
 			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath
 			if sameProj && sameRepo {
 				if wt := lookupWT(cur, nv); wt != "" {

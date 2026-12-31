@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,8 +39,9 @@ const (
 	teardownDBTimeout      = 15 * time.Second
 	// anchorPhase2MaxToolSteps is the MCP read/tool budget for the Anchor Phase 2
 	// adjudication turn. Phase 2 must re-read the cited evidence for every candidate
-	// finding, so it needs more headroom than a single Phase 1 glance.
-	anchorPhase2MaxToolSteps = 6
+	// finding and post one adjudication per finding, so 8 steps leave headroom for
+	// verification plus posting instead of timing out mid-adjudication.
+	anchorPhase2MaxToolSteps = 8
 )
 
 var _ mcp.SwarmController = (*SwarmEngine)(nil)
@@ -418,9 +421,14 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		includeAnchor = *req.IncludeAnchor
 	case req.Anchor != nil:
 		includeAnchor = true
-	case hasPreset && presetCfg.Anchor != nil:
-		includeAnchor = true
 	case req.AnchorAdjudicates != nil && *req.AnchorAdjudicates:
+		includeAnchor = true
+	case hasPreset && presetCfg.IncludeAnchor != nil:
+		// An explicit preset include_anchor decides whether the preset anchor runs
+		// next to the lenses, even when the preset declares an anchor template.
+		includeAnchor = *presetCfg.IncludeAnchor
+	case hasPreset && presetCfg.Anchor != nil:
+		// Legacy presets without include_anchor keep shipping their anchor.
 		includeAnchor = true
 	}
 
@@ -430,11 +438,13 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	} else if hasPreset {
 		anchorAdjudicates = presetCfg.AnchorAdjudicates
 	}
-
-	isReview := IsReviewSwarm(presetName, kind, diffRef, isolationMode, anchorAdjudicates)
+	// A disabled anchor cannot adjudicate, so drop the adjudication flag before it
+	// can widen the run into a review swarm.
 	if !includeAnchor {
 		anchorAdjudicates = false
 	}
+
+	isReview := IsReviewSwarm(presetName, kind, diffRef, isolationMode, anchorAdjudicates)
 
 	effectiveMaxCap := e.swarmCfg.MaxWorkersPerSwarm
 	if effectiveMaxCap <= 0 {
@@ -1946,6 +1956,64 @@ waitPhase1Done:
 	e.publishRunUpdated(ar, finalStatus, anchorAdjudicated, digest.EstCostUSD)
 }
 
+// explicitSeqRefRe matches ONLY explicit "seq:<N>" board-entry references (seq:12, SEQ: 12).
+// It is a strict subset of synthesize.go's seqRefRe: it never matches seq1/seq2 identifiers,
+// seq=12/seq 12 forms that synthesize.go ignores, or bare "#12" prose, so PR, issue, or line
+// numbers mentioned in adjudication detail text are not mistaken for finding seq citations.
+var explicitSeqRefRe = regexp.MustCompile(`(?i)(?:^|[^a-zA-Z0-9_])seq\s*:\s*(\d+)\b`)
+
+// extractExplicitSeqRefsOnly parses explicit "seq:<N>" references from text.
+func extractExplicitSeqRefsOnly(text string) []int64 {
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	matches := explicitSeqRefRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil || v <= 0 {
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+// countAdjudicatedPhase1Findings returns how many distinct Phase 1 finding seqs are cited by
+// Phase 2 adjudication entries the anchor posted after the Phase 1 candidate findings. It is
+// used to recover adjudication work already posted before a Phase 2 deadline fired.
+// Callers must NOT hold am.mu while calling this function: it queries SQLite.
+func (e *SwarmEngine) countAdjudicatedPhase1Findings(ar *activeRun, maxPhase1Seq int64, memberID string, findingSeqSet map[int64]bool) int {
+	if e.store == nil || len(findingSeqSet) == 0 {
+		return 0
+	}
+	qctx, qcancel := e.newTeardownDBCtx()
+	entries, lerr := e.listAllEntries(qctx, ar.id)
+	qcancel()
+	if lerr != nil {
+		log.Printf("swarm: list entries for phase2 partial adjudication %s/%s: %v", ar.id, memberID, lerr)
+		return 0
+	}
+	covered := make(map[int64]bool, len(findingSeqSet))
+	for _, entry := range entries {
+		if entry.EntryKind != EntryAdjudication || entry.Seq <= maxPhase1Seq || entry.MemberID != memberID {
+			continue
+		}
+		for _, ref := range extractExplicitSeqRefsOnly(entry.Title + " " + entry.Detail) {
+			if findingSeqSet[ref] {
+				covered[ref] = true
+			}
+		}
+	}
+	return len(covered)
+}
+
 // anchorAdjudicationSkipReason derives a concise, scrubbed reason explaining why the anchor's
 // Phase 2 adjudication was skipped even though Phase 1 produced findings. It returns "" when
 // no specific cause is known (for example when adjudication was never applicable).
@@ -1972,6 +2040,13 @@ func (e *SwarmEngine) anchorAdjudicationSkipReason(ar *activeRun) string {
 		return "anchor failed in phase1; adjudication skipped"
 	case phase == "phase1_only" && errSummary != "":
 		if strings.HasPrefix(errSummary, "phase2 adjudication timed out") {
+			// Preserve concise partial-progress detail while keeping the plain
+			// "phase2 adjudication timed out" reason when nothing was adjudicated.
+			if strings.HasPrefix(errSummary, "phase2 adjudication timed out (partial:") {
+				if idx := strings.Index(errSummary, "): "); idx > 0 {
+					return strings.TrimSpace(errSummary[:idx+1])
+				}
+			}
 			return "phase2 adjudication timed out"
 		}
 		return "phase2 adjudication failed"
@@ -1994,6 +2069,17 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 	ar.mu.Unlock()
 	if am == nil || anchorSID == "" {
 		return false
+	}
+
+	// maxPhase1Seq bounds the seq range of the Phase 1 candidate findings so Phase 2
+	// adjudications posted after the deadline can be matched back to those findings.
+	var maxPhase1Seq int64
+	findingSeqSet := make(map[int64]bool, len(findings))
+	for _, f := range findings {
+		findingSeqSet[f.Seq] = true
+		if f.Seq > maxPhase1Seq {
+			maxPhase1Seq = f.Seq
+		}
 	}
 
 	am.mu.Lock()
@@ -2123,9 +2209,36 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 		// record why Phase 2 did not complete instead of silently masking the failure.
 		am.phase = "phase1_only"
 		scrubbed := turnFailure.Summary()
-		if p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+		timedOut := p2Ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded)
+		// A Phase 2 deadline often fires during the wrap-up summary AFTER the anchor already
+		// posted its adjudications. Recover the posted work from the board instead of
+		// discarding a completed adjudication.
+		covered := 0
+		if timedOut && am.postedEntries > prePostedEntries {
+			// countAdjudicatedPhase1Findings performs a SQLite query, so release am.mu
+			// around it to keep the anchor member lock free of database I/O.
+			memberID := am.plan.memberID
+			am.mu.Unlock()
+			covered = e.countAdjudicatedPhase1Findings(ar, maxPhase1Seq, memberID, findingSeqSet)
+			am.mu.Lock()
+		}
+		switch {
+		case timedOut && len(findingSeqSet) > 0 && covered >= len(findingSeqSet):
+			// Every Phase 1 finding was adjudicated, so Phase 2 is effectively complete.
+			adjudicated = true
+			am.phase = "done"
+			am.errorSummary = ""
+			if strings.TrimSpace(am.summaryText) == "" {
+				am.summaryText = "Phase 2 adjudicated all findings before final summary wrap-up."
+			}
+		case timedOut && covered > 0:
+			am.errorSummary = procutil.TruncateUTF8Bytes(
+				fmt.Sprintf("phase2 adjudication timed out (partial: %d/%d findings adjudicated): %s", covered, len(findingSeqSet), scrubbed),
+				maxMemberErrBytes,
+			)
+		case timedOut:
 			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication timed out: "+scrubbed, maxMemberErrBytes)
-		} else {
+		default:
 			am.errorSummary = procutil.TruncateUTF8Bytes("phase2 adjudication failed: "+scrubbed, maxMemberErrBytes)
 		}
 	}
@@ -2274,6 +2387,7 @@ func BuildAdjudicationPromptWithLanguage(findings []mcp.SwarmBoardEntry, lang st
 	b.WriteString("You are the Anchor performing Phase 2 adjudication over Phase 1 candidate findings.\n")
 	b.WriteString("For each candidate finding below, verify whether it is a genuine defect or a false positive.\n")
 	b.WriteString("Post one ace_swarm_post call per adjudicated finding with entry_kind=\"adjudication\", citing its seq:<N> in title/detail, and clearly stating Confirmed or Refuted (false positive) with brief evidence.\n")
+	b.WriteString("Pace the turn to finish reliably within phase2_timeout_s: batch the verification reads for several findings into minimal tool calls instead of one read per finding, prioritize P0/P1 findings first so the highest-severity verdicts are posted even if a deadline nears, and keep each adjudication concise (1-3 sentences per finding).\n")
 	switch strings.ToLower(strings.TrimSpace(lang)) {
 	case "ja":
 		b.WriteString("Language: keep seq:<N> and the verdict marker (Confirmed or Refuted) verbatim for mechanical synthesis, while writing the explanation and evidence commentary in natural Japanese.\n")
@@ -2687,7 +2801,7 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	if setupErr != nil {
 		turnErr = setupErr
 	} else {
-		prompt := BuildMemberAssignmentPromptWithOptions(am.plan.spec, am.plan.roleKind, ar.isolationMode, am.plan.maxSteps, memberTimeout, ar.lang)
+		prompt := BuildMemberAssignmentPromptWithDetails(am.plan.spec, am.plan.roleKind, ar.isolationMode, am.plan.maxSteps, memberTimeout, ar.lang, ar.anchorAdjudicates)
 		var (
 			startOnce       sync.Once
 			steerMu         sync.Mutex

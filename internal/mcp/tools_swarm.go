@@ -27,6 +27,10 @@ const (
 	DefaultSwarmBoardLimit = 50
 	// MaxSwarmBoardLimit caps page size for ace_swarm_board.
 	MaxSwarmBoardLimit = 200
+	// DefaultSwarmBoardMaxBytes bounds the serialized ace_swarm_board JSON payload so
+	// responses stay well below ACP client inline thresholds (~8 KiB on agy-acp, which
+	// otherwise spills oversized tool results into unreadable files).
+	DefaultSwarmBoardMaxBytes = 6144
 
 	defaultSwarmWaitCallTimeoutSec = 120
 )
@@ -105,6 +109,14 @@ type SwarmBoardEntry struct {
 	Confidence         string `json:"confidence,omitempty"`
 	VerificationStatus string `json:"verification_status,omitempty"`
 	CreatedAt          int64  `json:"created_at"`
+}
+
+// SwarmBoardResponse is the serialized ace_swarm_board payload.
+// HasMore is emitted only when byte-bounded pagination dropped fetched entries.
+type SwarmBoardResponse struct {
+	Entries []SwarmBoardEntry `json:"entries"`
+	NextSeq int64             `json:"next_seq"`
+	HasMore bool              `json:"has_more,omitempty"`
 }
 
 // SwarmMemberInfo is a normalized member snapshot returned inside SwarmRunInfo.
@@ -389,7 +401,7 @@ func swarmToolSpecs() []ToolSpec {
 			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
 				return ToolDefinition{
 					Name:        "ace_swarm_board",
-					Description: "Read board entries posted by swarm members after since_seq (swarm workers in shared_board mode or adjudicating anchor).",
+					Description: "Read board entries posted by swarm members after since_seq (swarm workers in shared_board mode or adjudicating anchor). Responses are byte-bounded to ~6 KiB per page; when the payload would exceed that, only a leading prefix of entries is returned with has_more=true and next_seq set to the last included entry so calling again with since_seq: next_seq continues with no gaps or duplicates.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -1138,10 +1150,35 @@ func (s *Server) toolSwarmBoard(ctx context.Context, state *SessionState, rawArg
 	if entries == nil {
 		entries = []SwarmBoardEntry{}
 	}
-	out, merr := json.Marshal(map[string]any{
-		"entries":  entries,
-		"next_seq": nextSeq,
-	})
+	// Byte-bounded pagination: keep a leading prefix of the fetched entries whose
+	// serialized payload fits DefaultSwarmBoardMaxBytes, always retaining at least one
+	// entry so since_seq=next_seq makes forward progress even for a single oversized entry.
+	page := make([]SwarmBoardEntry, 0, len(entries))
+	truncated := false
+	for i := range entries {
+		trial := make([]SwarmBoardEntry, i+1)
+		copy(trial, entries[:i+1])
+		probe, perr := json.Marshal(SwarmBoardResponse{
+			Entries: trial,
+			NextSeq: nextSeq,
+			HasMore: i < len(entries)-1,
+		})
+		if perr != nil {
+			return fmt.Sprintf("ace_swarm_board: marshal result: %v", perr), true
+		}
+		if len(probe) > DefaultSwarmBoardMaxBytes && len(page) > 0 {
+			truncated = true
+			break
+		}
+		page = trial
+	}
+	resp := SwarmBoardResponse{Entries: page, NextSeq: nextSeq}
+	if truncated {
+		// Resume at the exact next entry: since_seq must equal the last included entry's seq.
+		resp.NextSeq = page[len(page)-1].Seq
+		resp.HasMore = true
+	}
+	out, merr := json.Marshal(resp)
 	if merr != nil {
 		return fmt.Sprintf("ace_swarm_board: marshal result: %v", merr), true
 	}

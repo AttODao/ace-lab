@@ -62,7 +62,8 @@ pricing_output_per_m = 1.20
 kind = "explore"
 isolation_mode = "shared_board"
 anchor_adjudicates = false
-default_worker_count = 4
+include_anchor = false
+default_worker_count = 3
 max_workers = 6
 quorum = 2
 fallback_max_workers = 2
@@ -78,7 +79,7 @@ model = "gemini-4-neon"
 effort = "high"
 max_tool_steps = 18
 behavior_profile = "gemini-neon"
-prompt_focus = "Synthesize verified architectural findings across lenses, resolve open questions directly against workspace files, and highlight key invariants and risks."
+prompt_focus = "Independently verify cross-cutting invariants and highest-risk architecture directly in workspace files, and use ace_swarm_board(since_seq, limit) to corroborate or challenge peer findings."
 
 [[swarm_presets.explore.lenses]]
 id = "arch-map"

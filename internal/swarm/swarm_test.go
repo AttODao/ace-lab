@@ -3694,7 +3694,7 @@ func TestSwarmPromptIncludesTimeoutAndBlindAnchorGuidance(t *testing.T) {
 		"timeout_sec: 240",
 		"max_tool_steps: 12",
 		"Post each verified finding via ace_swarm_post immediately upon confirmation",
-		"Phase 1 is a focused independent audit of the highest-risk changes",
+		"perform a focused independent audit of the highest-risk changes",
 		"finish with headroom left for the Phase 2 adjudication turn",
 	} {
 		if !strings.Contains(withTimeout, want) {
@@ -7304,4 +7304,572 @@ func TestSwarmLanguageResolutionAndPrompts(t *testing.T) {
 			t.Fatalf("en anchor Phase 1 prompt missing English directive:\n%s", p1EN)
 		}
 	})
+}
+
+// TestSwarmBlindPhase1AnchorPromptHasNoAdjudicationContradiction pins the fix for the
+// self-contradictory blind Phase 1 anchor prompt: a blind anchor cannot read peer posts in
+// Phase 1, so it must never be told to verify candidate findings or to post adjudications
+// there. Cross-member adjudication happens only in the Phase 2 turn.
+func TestSwarmBlindPhase1AnchorPromptHasNoAdjudicationContradiction(t *testing.T) {
+	anchor := mcp.SwarmLensSpec{ID: "anchor", Title: "Review Anchor", PromptFocus: "Audit the highest-risk changes"}
+
+	blindAdjudicating := BuildMemberAssignmentPromptWithDetails(anchor, RoleAnchor, IsolationBlind, 12, 240*time.Second, "", true)
+	for _, banned := range []string{
+		"verify candidate findings",
+		"separate confirmed defects from false positives",
+		`post structured adjudications (entry_kind="adjudication")`,
+	} {
+		if strings.Contains(blindAdjudicating, banned) {
+			t.Fatalf("blind Phase 1 anchor prompt must not contain %q:\n%s", banned, blindAdjudicating)
+		}
+	}
+	for _, want := range []string{
+		"Role is anchor (Phase 1 blind audit)",
+		`post your own confirmed defects as entry_kind="finding"`,
+		"Do NOT attempt to read peer posts",
+		"cross-member adjudication runs in Phase 2",
+		"finish with headroom left for the Phase 2 adjudication turn",
+	} {
+		if !strings.Contains(blindAdjudicating, want) {
+			t.Fatalf("blind Phase 1 anchor prompt missing %q:\n%s", want, blindAdjudicating)
+		}
+	}
+
+	// A blind anchor that never adjudicates (lens-only presets) gets audit-only guidance and
+	// no adjudication vocabulary at all.
+	blindAuditOnly := BuildMemberAssignmentPromptWithDetails(anchor, RoleAnchor, IsolationBlind, 12, 240*time.Second, "", false)
+	if strings.Contains(blindAuditOnly, `entry_kind="adjudication"`) || strings.Contains(blindAuditOnly, "Phase 2") {
+		t.Fatalf("non-adjudicating blind anchor prompt must not mention adjudication:\n%s", blindAuditOnly)
+	}
+	if !strings.Contains(blindAuditOnly, `post every confirmed defect as entry_kind="finding"`) {
+		t.Fatalf("non-adjudicating blind anchor prompt missing finding guidance:\n%s", blindAuditOnly)
+	}
+
+	// A shared_board anchor keeps the board-verification and adjudication guidance.
+	sharedAnchor := BuildMemberAssignmentPromptWithDetails(anchor, RoleAnchor, IsolationSharedBoard, 12, 240*time.Second, "", false)
+	for _, want := range []string{
+		"verify candidate claims against real workspace files",
+		`structured adjudications (entry_kind="adjudication")`,
+		"ace_swarm_board(since_seq, limit)",
+	} {
+		if !strings.Contains(sharedAnchor, want) {
+			t.Fatalf("shared_board anchor prompt missing %q:\n%s", want, sharedAnchor)
+		}
+	}
+}
+
+// TestSwarmSharedBoardPromptDocumentsBoardPagination pins that shared_board members are told
+// how to page through peer posts with since_seq/next_seq instead of silently reading only the
+// first page.
+func TestSwarmSharedBoardPromptDocumentsBoardPagination(t *testing.T) {
+	lens := mcp.SwarmLensSpec{ID: "lens-a", Title: "Correctness Lens", PromptFocus: "Check correctness"}
+	sharedLens := BuildMemberAssignmentPromptWithDetails(lens, RoleLens, IsolationSharedBoard, 12, 240*time.Second, "", false)
+	for _, want := range []string{"ace_swarm_board(since_seq, limit)", "has_more", "since_seq: next_seq"} {
+		if !strings.Contains(sharedLens, want) {
+			t.Fatalf("shared_board lens prompt missing %q:\n%s", want, sharedLens)
+		}
+	}
+	if strings.Contains(sharedLens, "Role is anchor") || strings.Contains(sharedLens, `entry_kind="adjudication"`) {
+		t.Fatalf("shared_board lens prompt must not carry anchor-only adjudication guidance:\n%s", sharedLens)
+	}
+
+	blindLens := BuildMemberAssignmentPromptWithDetails(lens, RoleLens, IsolationBlind, 12, 240*time.Second, "", false)
+	for _, want := range []string{"Isolation mode is blind", "ace_swarm_board is disabled"} {
+		if !strings.Contains(blindLens, want) {
+			t.Fatalf("blind lens prompt missing %q:\n%s", want, blindLens)
+		}
+	}
+	if strings.Contains(blindLens, "since_seq: next_seq") {
+		t.Fatalf("blind lens prompt must not advertise board pagination:\n%s", blindLens)
+	}
+}
+
+// TestSwarmAdjudicationPromptPacingGuidance pins the concise Phase 2 pacing rules that keep
+// adjudication turns inside phase2_timeout_s.
+func TestSwarmAdjudicationPromptPacingGuidance(t *testing.T) {
+	findings := []mcp.SwarmBoardEntry{{
+		Seq: 7, MemberID: "lens-a", EntryKind: EntryFinding, Severity: "P1",
+		Category: "security", FilePath: "pkg/auth.go", LineStart: 9, LineEnd: 9,
+		Title: "Non-constant-time token check", EvidenceSnippet: `return tok == "secret"`,
+	}}
+	for _, lang := range []string{"", "en", "ja"} {
+		prompt := BuildAdjudicationPromptWithLanguage(findings, lang)
+		for _, want := range []string{
+			"phase2_timeout_s",
+			"batch the verification reads",
+			"prioritize P0/P1 findings first",
+			"1-3 sentences per finding",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("adjudication prompt (lang=%q) missing %q:\n%s", lang, want, prompt)
+			}
+		}
+	}
+}
+
+// TestSwarmPhase2TimeoutPreservesPostedAdjudications pins the Phase 2 timeout recovery: when
+// the deadline fires after the anchor already posted adjudications, the posted work is
+// preserved instead of discarded — a full set of adjudications completes the adjudication,
+// while a partial or empty set keeps phase1_only with a descriptive diagnostic.
+func TestSwarmPhase2TimeoutPreservesPostedAdjudications(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name            string
+		adjudicate      int
+		wantAdjudicated bool
+		wantPhase       string
+		wantErrPrefix   string
+		wantSkipReason  string
+	}{
+		{
+			name:            "all_findings_adjudicated_before_deadline",
+			adjudicate:      2,
+			wantAdjudicated: true,
+			wantPhase:       "done",
+		},
+		{
+			name:            "no_findings_adjudicated",
+			adjudicate:      0,
+			wantAdjudicated: false,
+			wantPhase:       "phase1_only",
+			wantErrPrefix:   "phase2 adjudication timed out:",
+			wantSkipReason:  "phase2 adjudication timed out",
+		},
+		{
+			name:            "partial_findings_adjudicated",
+			adjudicate:      1,
+			wantAdjudicated: false,
+			wantPhase:       "phase1_only",
+			wantErrPrefix:   "phase2 adjudication timed out (partial: 1/2 findings adjudicated):",
+			wantSkipReason:  "phase2 adjudication timed out (partial: 1/2 findings adjudicated)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var h *testSwarmHarness
+			h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+				switch {
+				case strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2:
+					entries, _, berr := h.engine.ReadBoard(pctx, call.SessionID, 0, 100)
+					if berr != nil {
+						return acp.SessionPromptResult{}, berr
+					}
+					var findingSeqs []int64
+					for _, en := range entries {
+						if en.EntryKind == EntryFinding {
+							findingSeqs = append(findingSeqs, en.Seq)
+						}
+					}
+					for i := 0; i < tc.adjudicate && i < len(findingSeqs); i++ {
+						if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+							EntryKind: EntryAdjudication,
+							Title:     fmt.Sprintf("Confirmed seq:%d", findingSeqs[i]),
+							Detail:    "Verified against the workspace file.",
+						}); perr != nil {
+							return acp.SessionPromptResult{}, perr
+						}
+					}
+					return acp.SessionPromptResult{}, context.DeadlineExceeded
+
+				case strings.HasSuffix(call.SessionID, "-lens-a"):
+					for _, title := range []string{"Literal token compare", "Missing bounds check"} {
+						if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+							EntryKind:       EntryFinding,
+							Severity:        "P1",
+							Category:        "security",
+							FilePath:        "pkg/auth.go",
+							LineStart:       9,
+							Title:           title,
+							EvidenceSnippet: `return tok == "secret"`,
+						}); perr != nil {
+							return acp.SessionPromptResult{}, perr
+						}
+					}
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+			}, nil)
+
+			info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+				Preset:       "review",
+				Goal:         "Check anchor phase2 timeout recovery",
+				WorktreePath: h.repoDir,
+				WorkerCount:  intPtr(1),
+				Wait:         true,
+			})
+			if err != nil {
+				t.Fatalf("StartRun: %v", err)
+			}
+
+			persisted, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+			if gerr != nil {
+				t.Fatalf("GetRun: %v", gerr)
+			}
+			var anchorRow mcp.SwarmMemberInfo
+			found := false
+			for _, row := range persisted.Members {
+				if row.MemberID == "anchor" {
+					anchorRow, found = row, true
+				}
+			}
+			if !found {
+				t.Fatalf("anchor member row missing from %+v", persisted.Members)
+			}
+			if anchorRow.Status != MemberDone || anchorRow.Phase != tc.wantPhase {
+				t.Fatalf("anchor row = (status=%q phase=%q), want (%q, %q)",
+					anchorRow.Status, anchorRow.Phase, MemberDone, tc.wantPhase)
+			}
+			if tc.wantErrPrefix == "" {
+				if anchorRow.ErrorSummary != "" {
+					t.Fatalf("anchor ErrorSummary = %q, want empty when every finding was adjudicated", anchorRow.ErrorSummary)
+				}
+				if strings.TrimSpace(anchorRow.SummaryText) == "" {
+					t.Fatal("anchor SummaryText is empty, want a non-empty completion summary")
+				}
+				if strings.Contains(anchorRow.SummaryText, "phase2 adjudication timed out") {
+					t.Fatalf("anchor SummaryText = %q, want no timeout wording", anchorRow.SummaryText)
+				}
+			} else if !strings.HasPrefix(anchorRow.ErrorSummary, tc.wantErrPrefix) {
+				t.Fatalf("anchor ErrorSummary = %q, want prefix %q", anchorRow.ErrorSummary, tc.wantErrPrefix)
+			}
+
+			var digest Digest
+			if derr := json.Unmarshal(persisted.Digest, &digest); derr != nil {
+				t.Fatalf("unmarshal digest: %v", derr)
+			}
+			if digest.AnchorAdjudicated != tc.wantAdjudicated {
+				t.Fatalf("digest.AnchorAdjudicated = %v, want %v", digest.AnchorAdjudicated, tc.wantAdjudicated)
+			}
+			if digest.AnchorSkipReason != tc.wantSkipReason {
+				t.Fatalf("digest.AnchorSkipReason = %q, want exactly %q", digest.AnchorSkipReason, tc.wantSkipReason)
+			}
+		})
+	}
+}
+
+// TestSwarmPresetIncludeAnchor verifies that a preset declaring include_anchor = false runs
+// lens-only even though it still carries an anchor template, while explicit caller opt-ins
+// (include_anchor / anchor / anchor_adjudicates) and legacy presets that omit
+// include_anchor keep shipping the preset anchor. It also pins the effective
+// anchor_adjudicates value that IsReviewSwarm and the run itself observe.
+func TestSwarmPresetIncludeAnchor(t *testing.T) {
+	ctx := context.Background()
+
+	anchorTmpl := &config.SwarmMemberTemplate{
+		ID:     "anchor",
+		Title:  "Explore Anchor",
+		Role:   config.RoleReviewer,
+		Engine: "eng-anchor",
+		Model:  "model-anchor",
+	}
+	lensTmpls := []config.SwarmMemberTemplate{
+		{ID: "lens-a", Title: "Lens A", Role: config.RoleFast, PromptFocus: "focus a"},
+		{ID: "lens-b", Title: "Lens B", Role: config.RoleFast, PromptFocus: "focus b"},
+	}
+
+	newHarness := func(t *testing.T) *testSwarmHarness {
+		t.Helper()
+		return newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			base := func() config.SwarmPresetConfig {
+				return config.SwarmPresetConfig{
+					Kind:               "explore",
+					IsolationMode:      IsolationSharedBoard,
+					DefaultWorkerCount: 2,
+					MaxWorkers:         6,
+					Anchor:             anchorTmpl,
+					Lenses:             lensTmpls,
+				}
+			}
+			lensOnly := base()
+			lensOnly.IncludeAnchor = boolPtr(false)
+			opts.SwarmCfg.Presets["lens_only"] = lensOnly
+
+			lensOnlyAdjudicating := base()
+			lensOnlyAdjudicating.IncludeAnchor = boolPtr(false)
+			lensOnlyAdjudicating.AnchorAdjudicates = true
+			opts.SwarmCfg.Presets["lens_only_adjudicating"] = lensOnlyAdjudicating
+
+			opts.SwarmCfg.Presets["legacy_nil"] = base()
+
+			adjudicatingLegacyNil := base()
+			adjudicatingLegacyNil.AnchorAdjudicates = true
+			opts.SwarmCfg.Presets["adjudicating_legacy_nil"] = adjudicatingLegacyNil
+
+			includeTrue := base()
+			includeTrue.IncludeAnchor = boolPtr(true)
+			opts.SwarmCfg.Presets["include_anchor_true"] = includeTrue
+		})
+	}
+
+	roleCounts := func(members []mcp.SwarmMemberInfo) (lens, anchor int) {
+		for _, m := range members {
+			switch m.RoleKind {
+			case RoleLens:
+				lens++
+			case RoleAnchor:
+				anchor++
+			}
+		}
+		return lens, anchor
+	}
+	memberIDs := func(members []mcp.SwarmMemberInfo) []string {
+		ids := make([]string, 0, len(members))
+		for _, m := range members {
+			ids = append(ids, m.MemberID)
+		}
+		return ids
+	}
+
+	// S1: include_anchor = false wins over the declared anchor template by default.
+	t.Run("S1_preset_include_anchor_false_spawns_lenses_only", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "lens_only",
+			Goal:         "lens-only default run",
+			WorktreePath: h.repoDir,
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if info.Status != StatusDone {
+			t.Fatalf("status = %q, want done (err=%q)", info.Status, info.ErrorSummary)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 2 || anchors != 0 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (2, 0)", lenses, anchors, memberIDs(info.Members))
+		}
+		if info.AnchorAdjudicated {
+			t.Fatal("AnchorAdjudicated = true, want false on a lens-only run")
+		}
+	})
+
+	// S2: explicit req.IncludeAnchor = true still spawns the preset anchor template.
+	t.Run("S2_explicit_include_anchor_true_spawns_preset_anchor", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "lens_only",
+			Goal:          "explicit anchor opt-in on lens-only preset",
+			WorktreePath:  h.repoDir,
+			IncludeAnchor: boolPtr(true),
+			Wait:          true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if info.Status != StatusDone {
+			t.Fatalf("status = %q, want done (err=%q)", info.Status, info.ErrorSummary)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 2 || anchors != 1 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (2, 1)", lenses, anchors, memberIDs(info.Members))
+		}
+		var anchorRow *mcp.SwarmMemberInfo
+		for i := range info.Members {
+			if info.Members[i].RoleKind == RoleAnchor {
+				anchorRow = &info.Members[i]
+			}
+		}
+		if anchorRow == nil {
+			t.Fatalf("anchor member missing from %v", memberIDs(info.Members))
+		}
+		if anchorRow.MemberID != "anchor" || anchorRow.Title != "Explore Anchor" {
+			t.Fatalf("anchor = (id=%q title=%q), want preset template (anchor, Explore Anchor)", anchorRow.MemberID, anchorRow.Title)
+		}
+		if anchorRow.EngineID != "eng-anchor" || anchorRow.ModelID != "model-anchor" {
+			t.Fatalf("anchor = (engine=%q model=%q), want preset template (eng-anchor, model-anchor)", anchorRow.EngineID, anchorRow.ModelID)
+		}
+	})
+
+	// S3: an explicit anchor spec also opts the lens-only preset back into an anchor.
+	t.Run("S3_explicit_anchor_spec_spawns_anchor", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "lens_only",
+			Goal:         "explicit anchor spec on lens-only preset",
+			WorktreePath: h.repoDir,
+			Anchor:       &mcp.SwarmLensSpec{ID: "custom-anchor", Title: "Custom Anchor"},
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 2 || anchors != 1 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (2, 1)", lenses, anchors, memberIDs(info.Members))
+		}
+		found := false
+		for _, m := range info.Members {
+			if m.MemberID == "custom-anchor" && m.RoleKind == RoleAnchor {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("caller anchor custom-anchor missing from %v", memberIDs(info.Members))
+		}
+	})
+
+	// S4: omitted include_anchor keeps legacy behavior (Anchor != nil ships the anchor).
+	t.Run("S4_nil_include_anchor_keeps_legacy_anchor", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "legacy_nil",
+			Goal:         "legacy preset with omitted include_anchor",
+			WorktreePath: h.repoDir,
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 2 || anchors != 1 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (2, 1)", lenses, anchors, memberIDs(info.Members))
+		}
+		if info.AnchorAdjudicated {
+			t.Fatal("AnchorAdjudicated = true, want false when the preset anchor does not adjudicate")
+		}
+	})
+
+	// S5: include_anchor = true parses to the same anchor-included behavior.
+	t.Run("S5_preset_include_anchor_true_spawns_anchor", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "include_anchor_true",
+			Goal:         "preset with include_anchor=true",
+			WorktreePath: h.repoDir,
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 2 || anchors != 1 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (2, 1)", lenses, anchors, memberIDs(info.Members))
+		}
+	})
+
+	// S6: req.AnchorAdjudicates = true is evaluated before the preset include_anchor=false,
+	// so an explicit adjudication request still spawns the preset anchor.
+	t.Run("S6_explicit_anchor_adjudicates_re_enables_anchor", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:            "lens_only_adjudicating",
+			Goal:              "explicit anchor_adjudicates on lens-only preset",
+			WorktreePath:      h.repoDir,
+			AnchorAdjudicates: boolPtr(true),
+			Wait:              true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 2 || anchors != 1 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (2, 1)", lenses, anchors, memberIDs(info.Members))
+		}
+	})
+
+	// S7: with the anchor disabled, the preset's anchor_adjudicates must not reach
+	// IsReviewSwarm, so the review hard cap (5) never applies and 6 lenses are allowed.
+	t.Run("S7_disabled_anchor_drops_adjudication_from_review_cap", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "lens_only_adjudicating",
+			Goal:         "six lenses on a non-review lens-only preset",
+			WorktreePath: h.repoDir,
+			WorkerCount:  intPtr(6),
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun worker_count=6: %v", err)
+		}
+		if info.Status != StatusDone {
+			t.Fatalf("status = %q, want done (err=%q)", info.Status, info.ErrorSummary)
+		}
+		lenses, anchors := roleCounts(info.Members)
+		if lenses != 6 || anchors != 0 {
+			t.Fatalf("members = (lenses=%d anchors=%d) ids=%v, want (6, 0)", lenses, anchors, memberIDs(info.Members))
+		}
+	})
+
+	// S8: control for S7 — the same anchor_adjudicates preset with include_anchor omitted
+	// still ships its anchor and therefore stays under the review hard cap.
+	t.Run("S8_nil_include_anchor_adjudicating_preset_still_hits_review_cap", func(t *testing.T) {
+		h := newHarness(t)
+		if _, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "adjudicating_legacy_nil",
+			Goal:         "six lenses on an adjudicating legacy preset",
+			WorktreePath: h.repoDir,
+			WorkerCount:  intPtr(6),
+		}); !errors.Is(err, ErrSwarmCapExceeded) {
+			t.Fatalf("err = %v, want ErrSwarmCapExceeded from the review hard cap", err)
+		}
+	})
+
+	// S9: the cleared anchor_adjudicates is plumbed into the run itself, so a lens-only
+	// run persists no anchor row and reports no anchor adjudication or skip reason.
+	t.Run("S9_lens_only_run_persists_no_anchor_adjudication", func(t *testing.T) {
+		h := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:       "lens_only_adjudicating",
+			Goal:         "lens-only adjudicating preset default run",
+			WorktreePath: h.repoDir,
+			Wait:         true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		persisted, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		if gerr != nil {
+			t.Fatalf("GetRun: %v", gerr)
+		}
+		for _, row := range persisted.Members {
+			if row.RoleKind == RoleAnchor || row.MemberID == "anchor" {
+				t.Fatalf("persisted anchor row %+v, want lens-only members", row)
+			}
+		}
+		if persisted.AnchorAdjudicated {
+			t.Fatal("persisted AnchorAdjudicated = true, want false")
+		}
+		var digest Digest
+		if derr := json.Unmarshal(persisted.Digest, &digest); derr != nil {
+			t.Fatalf("unmarshal digest: %v", derr)
+		}
+		if digest.AnchorAdjudicated {
+			t.Fatal("digest.AnchorAdjudicated = true, want false")
+		}
+		if digest.AnchorSkipReason != "" {
+			t.Fatalf("digest.AnchorSkipReason = %q, want empty for a disabled anchor", digest.AnchorSkipReason)
+		}
+	})
+}
+
+func TestExtractExplicitSeqRefsOnly(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []int64
+	}{
+		{name: "explicit_seq_ref", text: "Confirmed seq:12 in pkg/auth.go", want: []int64{12}},
+		{name: "uppercase_spaced_seq_ref", text: "Duplicate SEQ: 12", want: []int64{12}},
+		{name: "bare_hash_ref_ignored", text: "See #12 for the PR", want: nil},
+		{name: "seq_identifier_ignored", text: "seq12 and seq2 are identifiers", want: nil},
+		{name: "seq_equals_form_ignored", text: "seq=12 is not a citation", want: nil},
+		{name: "identifier_suffix_ignored", text: "foo_seq:12 is a field name", want: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractExplicitSeqRefsOnly(tc.text)
+			if len(got) != len(tc.want) {
+				t.Fatalf("extractExplicitSeqRefsOnly(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("extractExplicitSeqRefsOnly(%q) = %v, want %v", tc.text, got, tc.want)
+				}
+			}
+		})
+	}
 }

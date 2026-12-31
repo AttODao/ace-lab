@@ -275,15 +275,32 @@ func BuildMemberAssignmentPromptWithTimeout(member mcp.SwarmLensSpec, roleKind, 
 
 // BuildMemberAssignmentPromptWithOptions renders the member-specific tail prompt with optional
 // wall-clock timeout and human-facing output language ("ja", "en", or "" for unspecified).
+// A blind anchor defaults to Phase-1-only audit guidance because Phase 2 cross-member
+// adjudication happens in a dedicated later turn.
 func BuildMemberAssignmentPromptWithOptions(member mcp.SwarmLensSpec, roleKind, isolationMode string, maxToolSteps int, timeout time.Duration, lang string) string {
+	anchorAdjudicates := strings.TrimSpace(roleKind) == RoleAnchor && normalizeIsolationMode(isolationMode) == IsolationBlind
+	return BuildMemberAssignmentPromptWithDetails(member, roleKind, isolationMode, maxToolSteps, timeout, lang, anchorAdjudicates)
+}
+
+// normalizeIsolationMode applies the same defaulting as the prompt body: an empty
+// isolationMode is treated as blind.
+func normalizeIsolationMode(isolationMode string) string {
+	iso := strings.TrimSpace(isolationMode)
+	if iso == "" {
+		return IsolationBlind
+	}
+	return iso
+}
+
+// BuildMemberAssignmentPromptWithDetails renders the member-specific tail prompt. When
+// anchorAdjudicates is true a blind anchor is told that cross-member adjudication happens in
+// the Phase 2 turn so the Phase 1 prompt never asks it to verify peer findings it cannot see.
+func BuildMemberAssignmentPromptWithDetails(member mcp.SwarmLensSpec, roleKind, isolationMode string, maxToolSteps int, timeout time.Duration, lang string, anchorAdjudicates bool) string {
 	role := strings.TrimSpace(roleKind)
 	if role == "" {
 		role = RoleLens
 	}
-	iso := strings.TrimSpace(isolationMode)
-	if iso == "" {
-		iso = IsolationBlind
-	}
+	iso := normalizeIsolationMode(isolationMode)
 
 	var b strings.Builder
 	b.WriteString("<member-assignment>\n")
@@ -310,14 +327,18 @@ func BuildMemberAssignmentPromptWithOptions(member mcp.SwarmLensSpec, roleKind, 
 	b.WriteString("\nrules:\n")
 	b.WriteString("- Operate strictly read-only: inspect files with read-only tools only; never modify workspace files.\n")
 	if iso == IsolationSharedBoard {
-		b.WriteString("- Isolation mode is shared_board: you may call ace_swarm_board (with since_seq) to read peer posts, avoid duplicating work, corroborate or challenge claims, and answer peer questions. Always verify claims directly in workspace files before endorsing them.\n")
+		b.WriteString("- Isolation mode is shared_board: you may call ace_swarm_board(since_seq, limit) to read peer posts, avoid duplicating work, corroborate or challenge claims, and answer peer questions; when the response reports has_more, continue with since_seq: next_seq until every post is seen. Always verify claims directly in workspace files before endorsing them.\n")
 	} else {
 		b.WriteString("- Isolation mode is blind: work completely independently without seeing peer posts (ace_swarm_board is disabled). Report every genuine issue you verify directly.\n")
 	}
 	if role == RoleAnchor {
-		b.WriteString("- Role is anchor: verify candidate findings against real workspace files, separate confirmed defects from false positives, and post structured adjudications (entry_kind=\"adjudication\") citing exact file/line evidence.\n")
-		if iso == IsolationBlind {
-			b.WriteString("- Isolation mode is blind: Phase 1 is a focused independent audit of the highest-risk changes, so finish with headroom left for the Phase 2 adjudication turn while still posting every confirmed finding with exact file/line evidence.\n")
+		switch {
+		case iso == IsolationBlind && anchorAdjudicates:
+			b.WriteString("- Role is anchor (Phase 1 blind audit): perform a focused independent audit of the highest-risk changes and post your own confirmed defects as entry_kind=\"finding\" with exact file/line evidence. Do NOT attempt to read peer posts or post entry_kind=\"adjudication\" in Phase 1; cross-member adjudication runs in Phase 2, so finish with headroom left for the Phase 2 adjudication turn.\n")
+		case iso == IsolationBlind:
+			b.WriteString("- Role is anchor: perform a focused independent audit of the highest-risk changes and post every confirmed defect as entry_kind=\"finding\" with exact file/line evidence.\n")
+		default:
+			b.WriteString("- Role is anchor: inspect the highest-risk areas directly, use ace_swarm_board(since_seq, limit) to review peer posts, verify candidate claims against real workspace files, separate confirmed defects from false positives, and post verified findings or structured adjudications (entry_kind=\"adjudication\") citing exact file/line evidence.\n")
 		}
 	}
 	b.WriteString("- Batch related reads and commands into fewer, denser tool calls so you stay well within max_tool_steps and timeout_sec instead of burning steps on one-at-a-time inspection.\n")

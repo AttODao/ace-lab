@@ -659,3 +659,211 @@ func TestAudit8DSuccessorCompletedRunAutoDismissesPriorFailedRunNodes(t *testing
 		}
 	}
 }
+
+// audit8dFailExecBackend replays one scripted exec failure so the auto-repair classification
+// gate can be exercised through the real exec node executor instead of a direct unit call.
+type audit8dFailExecBackend struct {
+	exitCode int
+	stderr   string
+}
+
+func (b *audit8dFailExecBackend) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	return gate.ExecOutcome{
+		JobID:    req.JobID,
+		Status:   gate.ExecStatusFailed,
+		ExitCode: b.exitCode,
+		Stderr:   b.stderr,
+	}, nil
+}
+
+func (b *audit8dFailExecBackend) StopSession(context.Context, string) error { return nil }
+
+// audit8dCountingAgentRunner counts RunAgentNode invocations so tests can assert that
+// non-repairable exec failures spend zero escalated ACP repair turns.
+type audit8dCountingAgentRunner struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *audit8dCountingAgentRunner) RunAgentNode(context.Context, flow.AgentNodeRequest) (flow.AgentNodeResult, error) {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+	return flow.AgentNodeResult{Summary: "repair turn"}, nil
+}
+
+func (r *audit8dCountingAgentRunner) SteerAgentNode(context.Context, string, string) (acp.DeliveryResult, error) {
+	return acp.DeliveryResult{}, nil
+}
+func (r *audit8dCountingAgentRunner) StopAgentNode(context.Context, string) error { return nil }
+func (r *audit8dCountingAgentRunner) ActiveWorkerCount() int                      { return 0 }
+
+func (r *audit8dCountingAgentRunner) Calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func TestAudit8DExecFailureAutoRepairGateSkipsOperationalPlumbing(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	cases := []struct {
+		name       string
+		exitCode   int
+		msg        string
+		repairable bool
+	}{
+		// Genuine test/build failures must still escalate to a repair agent.
+		{"S1 go test --- FAIL", 1, "--- FAIL: TestFoo (0.01s)", true},
+		{"S2 go test FAIL pkg", 1, "FAIL\tgithub.com/AttODao/ace-lab/internal/flow\t0.5s", true},
+		{"S3 panic", 1, "panic: runtime error: index out of range [3]", true},
+		{"S4 build failed", 1, "# github.com/AttODao/ace-lab/internal/flow\n[build failed]", true},
+		{"S5 syntax error", 1, "internal/flow/x.go:12:1: syntax error: unexpected EOF", true},
+		// Operational, transport, missing-directory, and git plumbing failures must not escalate.
+		{"S6 exit -1 signal or timeout", -1, "", false},
+		{"S7 exit 255 remote transport", 255, "", false},
+		{"S8 offload connection lost", 1, "offload: remote connection lost", false},
+		{"S9 patch failed", 1, "error: patch failed: docs/design.md:1148", false},
+		{"S10 patch applied with conflicts", 1, "Applied patch to 'foo' with conflicts.", false},
+		{"S11 cannot rebase unstaged", 1, "error: cannot rebase: You have unstaged changes.", false},
+		{"S12 cd missing dir (en)", 1, "sh: 2: cd: /missing/dir: No such file or directory", false},
+		{"S13 cd missing dir (dash can't cd to)", 1, "sh: 2: cd: /missing/dir: can't cd to /missing/dir", false},
+		{"S14 no valid patches in input", 1, "error: No valid patches in input (allow with \"--allow-empty\")", false},
+		{"S15 patch does not apply", 1, "error: foo.patch: patch does not apply", false},
+		{"S16 ssh host unreachable", 1, "ssh: connect to host attodesk port 22: No route to host", false},
+		{"S17 not a git repository", 1, "fatal: not a git repository (or any of the parent directories): .git", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &audit8dFailExecBackend{exitCode: tc.exitCode, stderr: tc.msg}
+			agents := &audit8dCountingAgentRunner{}
+			eng, nerr := flow.NewFlowEngine(store,
+				flow.WithBackend(backend),
+				flow.WithAgentRunner(agents),
+				flow.WithAutoRepair(true),
+			)
+			if nerr != nil {
+				t.Fatalf("NewFlowEngine: %v", nerr)
+			}
+			rv, cerr := eng.CreateRun(ctx, flow.RunSpec{
+				Title: "Exec AutoRepair Gate " + tc.name,
+				Nodes: []flow.NodeSpec{
+					{ID: "n-exec", Kind: flow.NodeKindExec, Title: "Run Gate", PromptSpec: "echo gate"},
+				},
+			})
+			if cerr != nil {
+				t.Fatalf("CreateRun: %v", cerr)
+			}
+			_, execErr := eng.ExecuteRun(ctx, rv.ID)
+			if execErr == nil {
+				t.Fatal("ExecuteRun: expected failure, got nil error")
+			}
+			calls := agents.Calls()
+			if tc.repairable {
+				if calls < 1 {
+					t.Fatalf("repair agent calls = %d, want >= 1 for repairable failure %q", calls, tc.msg)
+				}
+				if strings.Contains(execErr.Error(), "not auto-repairable") {
+					t.Fatalf("repairable failure %q was skipped as not auto-repairable: %v", tc.msg, execErr)
+				}
+				return
+			}
+			if calls != 0 {
+				t.Fatalf("repair agent calls = %d, want 0 for non-repairable failure %q", calls, tc.msg)
+			}
+			if !strings.Contains(execErr.Error(), "not auto-repairable") {
+				t.Fatalf("error %v does not report a non-repairable skip reason", execErr)
+			}
+		})
+	}
+}
+
+// TestAudit8DResolveExecWorktreeInheritsNilProjectAncestor locks the parity between the
+// NodeKindSelect ancestor branch and the regular ancestor branch of resolveExecWorktree:
+// an ancestor node with a nil project_id (legacy/session-scoped nodes) still hands its
+// worktree down to a downstream exec node that names an explicit project.
+func TestAudit8DResolveExecWorktreeInheritsNilProjectAncestor(t *testing.T) {
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	wantWT := filepath.Join(t.TempDir(), "legacy-wt")
+	now := time.Now().Unix()
+	audit8dSeedProjectAndSession(t, store, "alpha", "sess-alpha", now)
+	audit8dSeedProjectAndSession(t, store, "beta", "sess-beta", now)
+	be := &recordingExecBackend{}
+	eng, err := flow.NewFlowEngine(store,
+		flow.WithBackend(be),
+		flow.WithAgentRunner(&recordingAgentRunner{}),
+		flow.WithNodeExecutor(&customWTExecutor{wt: wantWT}),
+	)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+	rv, err := eng.CreateRun(ctx, flow.RunSpec{
+		Title: "Nil Project Ancestor WT Flow",
+		Nodes: []flow.NodeSpec{
+			{ID: "n-legacy", Kind: "custom_wt", Title: "Legacy Worktree Node"},
+			{ID: "n-exec", Kind: flow.NodeKindExec, ProjectID: "alpha", Title: "Run Tests", PromptSpec: "echo ok", DependsOn: []string{"n-legacy"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, rv.ID); err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	be.mu.Lock()
+	gotWT := be.seenWT
+	be.mu.Unlock()
+	if gotWT != wantWT {
+		t.Fatalf("exec node worktree = %q, want inherited nil-project ancestor worktree %q", gotWT, wantWT)
+	}
+
+	// A genuinely different project must still block inheritance so the relaxation stays scoped.
+	be2 := &recordingExecBackend{}
+	eng2, err := flow.NewFlowEngine(store,
+		flow.WithBackend(be2),
+		flow.WithAgentRunner(&recordingAgentRunner{}),
+		flow.WithNodeExecutor(&customWTExecutor{wt: wantWT}),
+	)
+	if err != nil {
+		t.Fatalf("NewFlowEngine2: %v", err)
+	}
+	rv2, err := eng2.CreateRun(ctx, flow.RunSpec{
+		Title: "Mismatched Project WT Flow",
+		Nodes: []flow.NodeSpec{
+			{ID: "n-other", Kind: "custom_wt", ProjectID: "beta", Title: "Other Project Worktree Node"},
+			{ID: "n-exec-2", Kind: flow.NodeKindExec, ProjectID: "alpha", Title: "Run Tests", PromptSpec: "echo ok", DependsOn: []string{"n-other"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun2: %v", err)
+	}
+	if _, err := eng2.ExecuteRun(ctx, rv2.ID); err != nil {
+		t.Fatalf("ExecuteRun2: %v", err)
+	}
+	be2.mu.Lock()
+	gotWT2 := be2.seenWT
+	be2.mu.Unlock()
+	if gotWT2 != "" {
+		t.Fatalf("exec node worktree = %q, want empty for mismatched project ancestor", gotWT2)
+	}
+}

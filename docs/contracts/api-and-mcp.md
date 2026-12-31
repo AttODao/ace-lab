@@ -247,6 +247,25 @@ operator configures a backend:
   overridable via `[web_search].deny_native_search = false`) makes the ACP `PreToolUse` hook deny the
   engine-native `search_web` tool with a redirect to `ace_web_search` / `ace_web_fetch`.
 
+- **`DisableNativeTools = true` step-spill read exception** — with native tools disabled (Swarm workers and
+  other strictly MCP-routed sessions), the `PreToolUse` hook denies every native tool except one narrow read:
+  `read_file` / `view_file` whose arguments carry **exactly one** path-like key among the 14 recognized
+  names (`path`, `file_path`, `filepath`, `absolute_path`, `absolutepath`, `target_file`, `targetfile`,
+  `file`, `filename`, `uri`, `target_path`, `targetpath`, `source_path`, `sourcepath`, matched
+  case-insensitively per `extractSingleStrictSpillPath` in `internal/acp/hooks.go`) with a string value —
+  objects with 0 or >= 2 path-like keys, or a non-string path value, are rejected so a second key can never
+  smuggle a different path, while non-path read options (`StartLine`, `EndLine`, `ByteOffset`) are
+  permitted — and whose raw value is rejected when it contains a control character or leading/trailing
+  whitespace (no `TrimSpace` normalization) and which
+  satisfies `isEngineStepSpillOutputPath` — an absolute, traversal-free, `filepath.Clean`-normalized path
+  matching `^/<dir>/.system_generated/steps/<digits>/output.txt$`. The candidate must additionally be
+  verified as a regular file via `os.Lstat` (symlinks and missing files rejected), re-validated after
+  `filepath.EvalSymlinks` against the same spill pattern, and be rejected when it lies inside the session
+  `WorktreePath`. Engines that spill oversized MCP tool output into
+  `<brain-dir>/.system_generated/steps/<N>/output.txt` can therefore read it back instead of deadlocking.
+  The exception still passes through `allowWithBudget` (per-turn step/time budgets apply), records no
+  skill-hit side effect, and leaves every other path and tool denied.
+
 ### Preset Profiles (`minimal` / `coding` / `standard`)
 
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or
@@ -313,7 +332,7 @@ empty preset value falls back to `standard`:
    the ephemeral rule above.
 3. `ListTools(profile)` (no context) always excludes `ace_swarm_post`, `ace_swarm_board`, and
    `ace_parent_context`.
-4. `ace_swarm_board` and `ace_swarm_post` are exempt from the per-turn `MaxToolSteps` budget.
+4. `ace_swarm_board` and `ace_swarm_post` are exempt from the per-turn `MaxToolSteps` budget. `ace_swarm_board` responses are additionally byte-bounded: multi-entry pages of `SwarmBoardResponse{entries, next_seq, has_more?}` are capped at **`DefaultSwarmBoardMaxBytes = 6144`** serialized JSON bytes, so a large board returns only a leading prefix with `has_more: true` and `next_seq` set to the last included entry's `seq`, and calling again with `since_seq: next_seq` continues with no gaps or duplicates. Pagination always returns at least **1** entry for forward progress, so a single entry whose serialized form exceeds 6144 bytes is still returned in full as a one-entry page.
 5. Per-turn `ace_swarm_post` calls are capped at 32.
 6. Registration is idempotent: `ace_parent_context` and `ace_macro` are only registered when a
    provider/controller is attached and are skipped if already present.

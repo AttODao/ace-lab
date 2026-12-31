@@ -312,12 +312,22 @@ func (s *Server) handleStartSwarm(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case req.IncludeAnchor != nil:
 		effectiveIncludeAnchor = *req.IncludeAnchor
-	case anchor != nil:
-		effectiveIncludeAnchor = true
-	case hasPreset && presetCfg.Anchor != nil:
+	case req.Anchor != nil:
 		effectiveIncludeAnchor = true
 	case req.AnchorAdjudicates != nil && *req.AnchorAdjudicates:
 		effectiveIncludeAnchor = true
+	case hasPreset && presetCfg.IncludeAnchor != nil:
+		// An explicit preset include_anchor decides whether the preset anchor runs
+		// next to the lenses, even when the preset declares an anchor template.
+		effectiveIncludeAnchor = *presetCfg.IncludeAnchor
+	case hasPreset && presetCfg.Anchor != nil:
+		// Legacy presets without include_anchor keep shipping their anchor.
+		effectiveIncludeAnchor = true
+	}
+	// A disabled anchor cannot adjudicate, so drop the adjudication flag before it
+	// can widen the run into a review swarm.
+	if !effectiveIncludeAnchor {
+		effectiveAnchorAdj = false
 	}
 	anchorCount := 0
 	if effectiveIncludeAnchor {

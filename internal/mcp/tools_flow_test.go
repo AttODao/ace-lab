@@ -3826,3 +3826,274 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 		t.Fatalf("rejected ace_swarm_post caused side effects: post=%d total=%d", sc.postCalls.Load(), sc.totalCalls())
 	}
 }
+
+// TestSwarmMCPBoardByteBoundedPagination covers S1-S9: deterministic byte-bounded
+// pagination of ace_swarm_board responses below DefaultSwarmBoardMaxBytes.
+func TestSwarmMCPBoardByteBoundedPagination(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	wt := t.TempDir()
+	proj := "demo-proj"
+	sid := "s-shared-page"
+	st := &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        sid,
+			PrimaryProjectID: &proj,
+			WorktreePath:     wt,
+			Mode:             "act",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:            stdProf,
+		TurnSeq:            1,
+		Interactive:        false,
+		IsSwarmWorker:      true,
+		SwarmIsolationMode: "shared_board",
+	}
+	if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
+		t.Fatalf("RegisterSession %s: %v", sid, err)
+	}
+
+	type boardPayload struct {
+		Entries []mcp.SwarmBoardEntry `json:"entries"`
+		NextSeq int64                 `json:"next_seq"`
+		HasMore bool                  `json:"has_more"`
+	}
+	decodeBoard := func(raw string) (boardPayload, map[string]json.RawMessage) {
+		t.Helper()
+		var bp boardPayload
+		if err := json.Unmarshal([]byte(raw), &bp); err != nil {
+			t.Fatalf("decode ace_swarm_board payload: %v (%s)", err, raw)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+			t.Fatalf("decode ace_swarm_board object: %v", err)
+		}
+		return bp, obj
+	}
+	mkEntry := func(seq int64, detailBytes int) mcp.SwarmBoardEntry {
+		return mcp.SwarmBoardEntry{
+			Seq: seq, RunID: "sw-1", MemberID: "lens-1", EntryKind: "finding",
+			Severity: "P1", Title: fmt.Sprintf("Entry %d", seq),
+			Detail: strings.Repeat("d", detailBytes), CreatedAt: 1700002000 + seq,
+		}
+	}
+
+	// S9: budget constant and schema description advertise the byte-bounded contract.
+	if mcp.DefaultSwarmBoardMaxBytes != 6144 {
+		t.Fatalf("DefaultSwarmBoardMaxBytes = %d, want 6144", mcp.DefaultSwarmBoardMaxBytes)
+	}
+	listResp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0", ID: json.RawMessage("1"), Method: "tools/list",
+	})
+	if listResp.Error != nil {
+		t.Fatalf("tools/list error: %+v", listResp.Error)
+	}
+	listRes, listOK := listResp.Result.(map[string]any)
+	if !listOK {
+		t.Fatalf("unexpected tools/list result type %T", listResp.Result)
+	}
+	defs, defsOK := listRes["tools"].([]mcp.ToolDefinition)
+	if !defsOK {
+		t.Fatalf("unexpected tools/list tools field type %T", listRes["tools"])
+	}
+	boardDesc := ""
+	for _, d := range defs {
+		if d.Name == "ace_swarm_board" {
+			boardDesc = d.Description
+		}
+	}
+	for _, wantText := range []string{"byte-bounded", "has_more", "next_seq", "since_seq"} {
+		if !strings.Contains(boardDesc, wantText) {
+			t.Fatalf("ace_swarm_board description missing %q: %q", wantText, boardDesc)
+		}
+	}
+
+	// S1/S2/S8: multi-entry board whose combined JSON far exceeds the byte budget.
+	all := make([]mcp.SwarmBoardEntry, 0, 8)
+	for i := 1; i <= 8; i++ {
+		all = append(all, mkEntry(int64(i), 1200))
+	}
+	sc.boardEntries = all
+	sc.boardNextSeq = 8
+	res1 := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{"since_seq": 0, "limit": 8})
+	if res1.IsError {
+		t.Fatalf("page1 ace_swarm_board failed: %+v", res1)
+	}
+	raw1 := res1.Content[0].Text
+	if len(raw1) > mcp.DefaultSwarmBoardMaxBytes {
+		t.Fatalf("page1 payload %d bytes exceeds budget %d", len(raw1), mcp.DefaultSwarmBoardMaxBytes)
+	}
+	p1, obj1 := decodeBoard(raw1)
+	if string(obj1["has_more"]) != "true" || !p1.HasMore {
+		t.Fatalf("page1 must emit has_more=true: %s", raw1)
+	}
+	if len(p1.Entries) == 0 || len(p1.Entries) >= len(all) {
+		t.Fatalf("page1 must be a strict non-empty prefix, got %d of %d entries", len(p1.Entries), len(all))
+	}
+	for i, e := range p1.Entries {
+		if e.Seq != all[i].Seq {
+			t.Fatalf("page1 prefix mismatch at %d: seq=%d want %d", i, e.Seq, all[i].Seq)
+		}
+	}
+	lastIncluded := p1.Entries[len(p1.Entries)-1]
+	if p1.NextSeq != lastIncluded.Seq {
+		t.Fatalf("page1 next_seq=%d want last included seq=%d", p1.NextSeq, lastIncluded.Seq)
+	}
+
+	// Drain remaining pages via since_seq=next_seq and check for gaps/duplicates.
+	got := append([]mcp.SwarmBoardEntry{}, p1.Entries...)
+	cursor := p1.NextSeq
+	pages := 1
+	for {
+		remaining := make([]mcp.SwarmBoardEntry, 0, len(all))
+		for _, e := range all {
+			if e.Seq > cursor {
+				remaining = append(remaining, e)
+			}
+		}
+		if len(remaining) == 0 {
+			t.Fatalf("drain stalled: has_more was set but cursor=%d has no remaining entries", cursor)
+		}
+		sc.boardEntries = remaining
+		sc.boardNextSeq = remaining[len(remaining)-1].Seq
+		res := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{"since_seq": cursor, "limit": 8})
+		if res.IsError {
+			t.Fatalf("page %d ace_swarm_board failed: %+v", pages+1, res)
+		}
+		if sc.lastReadBoardSinceSeq != cursor {
+			t.Fatalf("page %d ReadBoard since_seq=%d, want %d", pages+1, sc.lastReadBoardSinceSeq, cursor)
+		}
+		raw := res.Content[0].Text
+		if len(raw) > mcp.DefaultSwarmBoardMaxBytes {
+			t.Fatalf("page %d payload %d bytes exceeds budget %d", pages+1, len(raw), mcp.DefaultSwarmBoardMaxBytes)
+		}
+		p, obj := decodeBoard(raw)
+		if len(p.Entries) == 0 {
+			t.Fatalf("page %d returned no entries", pages+1)
+		}
+		got = append(got, p.Entries...)
+		pages++
+		if !p.HasMore {
+			if _, present := obj["has_more"]; present {
+				t.Fatalf("final page must omit has_more: %s", raw)
+			}
+			if p.NextSeq != remaining[len(remaining)-1].Seq {
+				t.Fatalf("final page next_seq=%d want %d", p.NextSeq, remaining[len(remaining)-1].Seq)
+			}
+			break
+		}
+		if p.NextSeq != p.Entries[len(p.Entries)-1].Seq {
+			t.Fatalf("page %d next_seq=%d want last included seq=%d", pages, p.NextSeq, p.Entries[len(p.Entries)-1].Seq)
+		}
+		cursor = p.NextSeq
+		if pages > 16 {
+			t.Fatalf("pagination did not converge after %d pages", pages)
+		}
+	}
+	if pages < 2 {
+		t.Fatalf("expected multi-page pagination, got %d page(s)", pages)
+	}
+	if len(got) != len(all) {
+		t.Fatalf("collected %d entries across %d pages, want %d", len(got), pages, len(all))
+	}
+	for i, e := range got {
+		if e.Seq != all[i].Seq {
+			t.Fatalf("resumed entry %d seq=%d want %d (gap or duplicate)", i, e.Seq, all[i].Seq)
+		}
+	}
+	// S3: a single entry larger than the budget is still returned (progress guarantee)
+	// with next_seq equal to its own seq and has_more=true while more entries follow.
+	bigEntry := mkEntry(100, mcp.DefaultSwarmBoardMaxBytes+200)
+	sc.boardEntries = []mcp.SwarmBoardEntry{bigEntry, mkEntry(101, 10)}
+	sc.boardNextSeq = 101
+	resBig := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{"limit": 8})
+	if resBig.IsError {
+		t.Fatalf("oversized single entry failed: %+v", resBig)
+	}
+	bigP, bigObj := decodeBoard(resBig.Content[0].Text)
+	if len(bigP.Entries) != 1 || bigP.Entries[0].Seq != 100 || bigP.NextSeq != 100 || !bigP.HasMore {
+		t.Fatalf("oversized entry page = %+v, want single seq=100 next_seq=100 has_more=true", bigP)
+	}
+	if string(bigObj["has_more"]) != "true" {
+		t.Fatalf("oversized entry page must emit has_more=true: %s", resBig.Content[0].Text)
+	}
+
+	// S4: an oversized entry that is the last entry is returned with has_more omitted.
+	sc.boardEntries = []mcp.SwarmBoardEntry{bigEntry}
+	sc.boardNextSeq = 100
+	resLast := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{"limit": 8})
+	if resLast.IsError {
+		t.Fatalf("oversized last entry failed: %+v", resLast)
+	}
+	lastP, lastObj := decodeBoard(resLast.Content[0].Text)
+	if len(lastP.Entries) != 1 || lastP.Entries[0].Seq != 100 || lastP.NextSeq != 100 || lastP.HasMore {
+		t.Fatalf("oversized last entry page = %+v, want single seq=100 next_seq=100", lastP)
+	}
+	if _, present := lastObj["has_more"]; present {
+		t.Fatalf("oversized last entry must omit has_more: %s", resLast.Content[0].Text)
+	}
+
+	// S5: an entry whose serialized payload exactly equals the budget is not truncated.
+	exact := mkEntry(7, 64)
+	for {
+		blob, merr := json.Marshal(mcp.SwarmBoardResponse{Entries: []mcp.SwarmBoardEntry{exact}, NextSeq: 7})
+		if merr != nil {
+			t.Fatalf("marshal probe entry: %v", merr)
+		}
+		if len(blob) == mcp.DefaultSwarmBoardMaxBytes {
+			break
+		}
+		if len(blob) > mcp.DefaultSwarmBoardMaxBytes {
+			t.Fatalf("probe entry overshot budget: %d > %d", len(blob), mcp.DefaultSwarmBoardMaxBytes)
+		}
+		// Detail is a run of plain 'd' bytes, so each added byte grows the payload by one.
+		exact.Detail += strings.Repeat("d", mcp.DefaultSwarmBoardMaxBytes-len(blob))
+	}
+	sc.boardEntries = []mcp.SwarmBoardEntry{exact}
+	sc.boardNextSeq = 7
+	resExact := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{"limit": 8})
+	if resExact.IsError {
+		t.Fatalf("exact-budget entry failed: %+v", resExact)
+	}
+	exactP, exactObj := decodeBoard(resExact.Content[0].Text)
+	if len(exactP.Entries) != 1 || exactP.Entries[0].Seq != 7 || exactP.NextSeq != 7 || exactP.HasMore {
+		t.Fatalf("exact-budget page = %+v, want single seq=7 next_seq=7 without has_more", exactP)
+	}
+	if _, present := exactObj["has_more"]; present {
+		t.Fatalf("exact-budget response must omit has_more: %s", resExact.Content[0].Text)
+	}
+	if len(resExact.Content[0].Text) != mcp.DefaultSwarmBoardMaxBytes {
+		t.Fatalf("exact-budget payload = %d bytes, want %d", len(resExact.Content[0].Text), mcp.DefaultSwarmBoardMaxBytes)
+	}
+
+	// S6: small boards keep ReadBoard's next_seq and never emit has_more.
+	sc.boardEntries = []mcp.SwarmBoardEntry{mkEntry(2, 10), mkEntry(5, 10)}
+	sc.boardNextSeq = 5
+	resSmall := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{"since_seq": 1, "limit": 10})
+	if resSmall.IsError {
+		t.Fatalf("small board failed: %+v", resSmall)
+	}
+	smallP, smallObj := decodeBoard(resSmall.Content[0].Text)
+	if len(smallP.Entries) != 2 || smallP.NextSeq != 5 || smallP.HasMore {
+		t.Fatalf("small board = %+v, want 2 entries next_seq=5 without has_more", smallP)
+	}
+	if _, present := smallObj["has_more"]; present {
+		t.Fatalf("small board must omit has_more: %s", resSmall.Content[0].Text)
+	}
+	if sc.lastReadBoardSinceSeq != 1 || sc.lastReadBoardLimit != 10 {
+		t.Fatalf("small board ReadBoard cursor: since=%d limit=%d", sc.lastReadBoardSinceSeq, sc.lastReadBoardLimit)
+	}
+
+	// S7: the empty-board payload stays byte-identical for existing callers/tests.
+	sc.boardEntries = nil
+	sc.boardNextSeq = 0
+	resEmpty := callMCPToolRPC(t, srv, sid, "ace_swarm_board", map[string]any{})
+	if resEmpty.IsError || resEmpty.Content[0].Text != `{"entries":[],"next_seq":0}` {
+		t.Fatalf("empty ace_swarm_board = %+v, want {\"entries\":[],\"next_seq\":0}", resEmpty)
+	}
+}

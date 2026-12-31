@@ -6686,3 +6686,255 @@ middleware = ["bridge-mw"]
 		t.Fatalf("tool_preset JSON = %s, want shell_rtk_compress:true", body)
 	}
 }
+
+func TestSwarmPresetIncludeAnchor(t *testing.T) {
+	dir := t.TempDir()
+	baseHeader := fmt.Sprintf("data_dir = %q\nruntime_dir = %q\nknowledge_dir = %q\n",
+		filepath.Join(dir, "data"), filepath.Join(dir, "run"), filepath.Join(dir, "knowledge"))
+
+	// explorePresetTOML renders a [swarm.presets.explore] block plus an optional
+	// include_anchor line, always declaring lenses and an anchor template.
+	explorePresetTOML := func(includeAnchorLine string) string {
+		return baseHeader + "\n[swarm.presets.explore]\nkind = \"explore\"\n" + includeAnchorLine + `
+[[swarm.presets.explore.lenses]]
+id = "lens-a"
+title = "Lens A"
+
+[swarm.presets.explore.anchor]
+id = "anchor"
+title = "Anchor"
+`
+	}
+	// loadExplorePreset loads a daemon config whose [swarm.presets.explore] uses the
+	// given include_anchor line (empty = key omitted) and returns that preset.
+	loadExplorePreset := func(t *testing.T, file, includeAnchorLine string) SwarmPresetConfig {
+		t.Helper()
+		path := writeTempFile(t, dir, file, explorePresetTOML(includeAnchorLine))
+		cfg, err := LoadDaemonConfig(path)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig(%s): %v", file, err)
+		}
+		preset, ok := cfg.Swarm.Presets["explore"]
+		if !ok {
+			t.Fatalf("LoadDaemonConfig(%s): preset explore missing", file)
+		}
+		if preset.Anchor == nil || preset.Anchor.ID != "anchor" {
+			t.Fatalf("LoadDaemonConfig(%s): anchor = %+v, want preserved anchor template", file, preset.Anchor)
+		}
+		if len(preset.Lenses) != 1 {
+			t.Fatalf("LoadDaemonConfig(%s): lenses = %d, want 1", file, len(preset.Lenses))
+		}
+		return preset
+	}
+
+	// S1: explicit include_anchor = false parses into a non-nil false pointer.
+	t.Run("S1_daemon_include_anchor_false", func(t *testing.T) {
+		preset := loadExplorePreset(t, "explore-false.toml", "include_anchor = false\n")
+		if preset.IncludeAnchor == nil || *preset.IncludeAnchor {
+			t.Fatalf("IncludeAnchor = %v, want explicit false", preset.IncludeAnchor)
+		}
+		if preset.AnchorAdjudicates {
+			t.Fatalf("AnchorAdjudicates = true, want false for explore preset")
+		}
+	})
+
+	// S2: explicit include_anchor = true parses into a non-nil true pointer.
+	t.Run("S2_daemon_include_anchor_true", func(t *testing.T) {
+		preset := loadExplorePreset(t, "explore-true.toml", "include_anchor = true\n")
+		if preset.IncludeAnchor == nil || !*preset.IncludeAnchor {
+			t.Fatalf("IncludeAnchor = %v, want explicit true", preset.IncludeAnchor)
+		}
+	})
+
+	// S3: omitted key stays nil so presets keep legacy behavior (Anchor != nil decides).
+	t.Run("S3_daemon_include_anchor_omitted", func(t *testing.T) {
+		preset := loadExplorePreset(t, "explore-omitted.toml", "")
+		if preset.IncludeAnchor != nil {
+			t.Fatalf("IncludeAnchor = %v, want nil when key omitted", *preset.IncludeAnchor)
+		}
+		if preset.Anchor == nil {
+			t.Fatalf("Anchor = nil, want preserved anchor template for legacy behavior")
+		}
+	})
+
+	// S4: conversion clones the *bool so callers cannot mutate shared state.
+	t.Run("S4_raw_to_config_pointer_isolation", func(t *testing.T) {
+		raw := rawSwarmPresetConfig{
+			Kind:          "explore",
+			IncludeAnchor: boolPtr(false),
+			Anchor:        &SwarmMemberTemplate{ID: "anchor"},
+			Lenses:        []SwarmMemberTemplate{{ID: "lens-a"}},
+		}
+		cfg := raw.toSwarmPresetConfig()
+		if cfg.IncludeAnchor == nil || *cfg.IncludeAnchor {
+			t.Fatalf("IncludeAnchor = %v, want false", cfg.IncludeAnchor)
+		}
+		if cfg.IncludeAnchor == raw.IncludeAnchor {
+			t.Fatalf("IncludeAnchor aliases the raw pointer, want cloned copy")
+		}
+		*raw.IncludeAnchor = true
+		if *cfg.IncludeAnchor {
+			t.Fatalf("mutating raw IncludeAnchor mutated the converted config")
+		}
+		other := (rawSwarmPresetConfig{Kind: "explore", IncludeAnchor: boolPtr(false)}).toSwarmPresetConfig()
+		if other.IncludeAnchor == nil || *other.IncludeAnchor {
+			t.Fatalf("second conversion IncludeAnchor = %v, want false", other.IncludeAnchor)
+		}
+	})
+
+	// S5: implicit review anchor adjudication must not resurrect a disabled anchor.
+	t.Run("S5_anchor_adjudicates_default_with_include_anchor", func(t *testing.T) {
+		convert := func(includeAnchor, anchorAdjudicates *bool) SwarmPresetConfig {
+			return rawSwarmPresetConfig{
+				Kind:              "review",
+				IncludeAnchor:     includeAnchor,
+				AnchorAdjudicates: anchorAdjudicates,
+				Anchor:            &SwarmMemberTemplate{ID: "anchor"},
+				Lenses:            []SwarmMemberTemplate{{ID: "lens-a"}},
+			}.toSwarmPresetConfig()
+		}
+		if got := convert(nil, nil).AnchorAdjudicates; !got {
+			t.Fatalf("omitted include_anchor review+anchor AnchorAdjudicates = false, want legacy true")
+		}
+		if got := convert(boolPtr(true), nil).AnchorAdjudicates; !got {
+			t.Fatalf("include_anchor=true review+anchor AnchorAdjudicates = false, want true")
+		}
+		if got := convert(boolPtr(false), nil).AnchorAdjudicates; got {
+			t.Fatalf("include_anchor=false review+anchor AnchorAdjudicates = true, want false")
+		}
+		if got := convert(boolPtr(false), boolPtr(true)).AnchorAdjudicates; !got {
+			t.Fatalf("explicit anchor_adjudicates=true was lost under include_anchor=false")
+		}
+		if got := convert(boolPtr(false), boolPtr(false)).AnchorAdjudicates; got {
+			t.Fatalf("explicit anchor_adjudicates=false became true")
+		}
+	})
+
+	// writePresetPlugin writes a plugin manifest declaring swarm_presets blocks.
+	writePresetPlugin := func(t *testing.T, pluginDir, presetsTOML string) string {
+		t.Helper()
+		writeFileStrict(t, filepath.Join(pluginDir, "plugin.toml"), `id = "preset-plugin"
+version = "1.0.0"
+description = "Declares swarm presets for include_anchor tests"
+`+presetsTOML)
+		return pluginDir
+	}
+	explorePresetBlock := func(includeAnchorLine string) string {
+		return `[swarm_presets.explore]
+kind = "explore"
+` + includeAnchorLine + `
+[[swarm_presets.explore.lenses]]
+id = "lens-a"
+title = "Lens A"
+
+[swarm_presets.explore.anchor]
+id = "anchor"
+title = "Anchor"
+`
+	}
+
+	// S6: plugin manifest swarm_presets honour include_anchor = false.
+	t.Run("S6_plugin_manifest_include_anchor_false", func(t *testing.T) {
+		pluginDir := writePresetPlugin(t, filepath.Join(dir, "plugin-false", "preset-plugin"), explorePresetBlock("include_anchor = false\n"))
+		m, err := LoadPluginManifest(pluginDir)
+		if err != nil {
+			t.Fatalf("LoadPluginManifest: %v", err)
+		}
+		preset, ok := m.SwarmPresets["explore"]
+		if !ok {
+			t.Fatalf("plugin manifest swarm_presets explore missing")
+		}
+		if preset.IncludeAnchor == nil || *preset.IncludeAnchor {
+			t.Fatalf("plugin IncludeAnchor = %v, want explicit false", preset.IncludeAnchor)
+		}
+		if preset.Anchor == nil || preset.Anchor.ID != "anchor" {
+			t.Fatalf("plugin Anchor = %+v, want preserved anchor template", preset.Anchor)
+		}
+	})
+
+	// S7: plugin manifest parses include_anchor = true and keeps omitted keys nil.
+	t.Run("S7_plugin_manifest_include_anchor_true_and_omitted", func(t *testing.T) {
+		presets := explorePresetBlock("include_anchor = true\n") + `
+[swarm_presets.plan]
+kind = "plan"
+
+[[swarm_presets.plan.lenses]]
+id = "plan-lens"
+title = "Plan Lens"
+`
+		pluginDir := writePresetPlugin(t, filepath.Join(dir, "plugin-mixed", "preset-plugin"), presets)
+		m, err := LoadPluginManifest(pluginDir)
+		if err != nil {
+			t.Fatalf("LoadPluginManifest: %v", err)
+		}
+		explore, ok := m.SwarmPresets["explore"]
+		if !ok {
+			t.Fatalf("plugin manifest swarm_presets explore missing")
+		}
+		if explore.IncludeAnchor == nil || !*explore.IncludeAnchor {
+			t.Fatalf("plugin explore IncludeAnchor = %v, want explicit true", explore.IncludeAnchor)
+		}
+		plan, ok := m.SwarmPresets["plan"]
+		if !ok {
+			t.Fatalf("plugin manifest swarm_presets plan missing")
+		}
+		if plan.IncludeAnchor != nil {
+			t.Fatalf("plugin plan IncludeAnchor = %v, want nil when key omitted", *plan.IncludeAnchor)
+		}
+	})
+
+	// S8: plugin swarm_presets merged into the bundle keep IncludeAnchor intact.
+	t.Run("S8_bundle_merge_preserves_plugin_include_anchor", func(t *testing.T) {
+		isolateXDGEnv(t)
+		cfgDir := filepath.Join(t.TempDir(), "cfg")
+		writeMinimalCoreConfig(t, cfgDir, "")
+		writePresetPlugin(t, filepath.Join(cfgDir, "plugins", "preset-plugin"), explorePresetBlock("include_anchor = false\n"))
+		bundle, err := LoadConfigBundle(cfgDir)
+		if err != nil {
+			t.Fatalf("LoadConfigBundle: %v", err)
+		}
+		preset, ok := bundle.Daemon.Swarm.Presets["explore"]
+		if !ok {
+			t.Fatalf("bundle swarm.presets explore missing")
+		}
+		if preset.IncludeAnchor == nil || *preset.IncludeAnchor {
+			t.Fatalf("bundle IncludeAnchor = %v, want explicit false", preset.IncludeAnchor)
+		}
+		if preset.Anchor == nil {
+			t.Fatalf("bundle anchor template dropped")
+		}
+	})
+
+	// S9: JSON shape stays backward compatible and lens-only presets still validate.
+	t.Run("S9_json_shape_and_backward_compat", func(t *testing.T) {
+		omitted := loadExplorePreset(t, "explore-json-omitted.toml", "")
+		omittedBody, err := json.Marshal(omitted)
+		if err != nil {
+			t.Fatalf("json.Marshal omitted preset: %v", err)
+		}
+		if strings.Contains(string(omittedBody), "include_anchor") {
+			t.Fatalf("omitted preset JSON = %s, want no include_anchor key", omittedBody)
+		}
+		explicit := loadExplorePreset(t, "explore-json-false.toml", "include_anchor = false\n")
+		explicitBody, err := json.Marshal(explicit)
+		if err != nil {
+			t.Fatalf("json.Marshal explicit preset: %v", err)
+		}
+		if !strings.Contains(string(explicitBody), `"include_anchor":false`) {
+			t.Fatalf("explicit false preset JSON = %s, want include_anchor:false", explicitBody)
+		}
+		d, _, _ := minimalValidBundle(t)
+		d.Swarm = DefaultSwarmConfig()
+		d.Swarm.Presets = map[string]SwarmPresetConfig{
+			"explore": {
+				Kind:          "explore",
+				IncludeAnchor: boolPtr(false),
+				Anchor:        &SwarmMemberTemplate{ID: "anchor"},
+				Lenses:        []SwarmMemberTemplate{{ID: "lens-a"}},
+			},
+		}
+		if err := ValidateDaemonConfig(&d); err != nil {
+			t.Fatalf("ValidateDaemonConfig(include_anchor=false preset): %v", err)
+		}
+	})
+}

@@ -353,9 +353,16 @@ type SwarmConfig struct {
 
 // SwarmPresetConfig defines a named swarm preset template in config.toml.
 type SwarmPresetConfig struct {
-	Kind               string                `toml:"kind" json:"kind"`
-	IsolationMode      string                `toml:"isolation_mode" json:"isolation_mode"`
-	AnchorAdjudicates  bool                  `toml:"anchor_adjudicates" json:"anchor_adjudicates"`
+	Kind              string `toml:"kind" json:"kind"`
+	IsolationMode     string `toml:"isolation_mode" json:"isolation_mode"`
+	AnchorAdjudicates bool   `toml:"anchor_adjudicates" json:"anchor_adjudicates"`
+	// IncludeAnchor controls whether the preset's anchor template runs as a swarm
+	// member next to the lenses. Nil (key omitted) preserves legacy behavior and
+	// includes the anchor whenever Anchor != nil. An explicit false makes the preset
+	// run lens-only even when Anchor is declared; the anchor template stays available
+	// for swarm_anchor baseline resolution and explicit opt-in (a caller setting
+	// include_anchor=true or supplying an anchor spec still gets an anchor).
+	IncludeAnchor      *bool                 `toml:"include_anchor" json:"include_anchor,omitempty"`
 	DefaultWorkerCount int                   `toml:"default_worker_count" json:"default_worker_count"`
 	MaxWorkers         int                   `toml:"max_workers" json:"max_workers"`
 	Quorum             int                   `toml:"quorum" json:"quorum"`
