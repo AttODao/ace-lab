@@ -809,14 +809,19 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			if perr != nil && (res.ToolCalls > 0 || res.Usage != nil) {
 				lastPromptRes = res
 			}
+			// hasExecutedTools records whether this candidate already executed side-effecting
+			// tool calls: res.ToolCalls is the driver-reported count and activeTurnHasToolCalls
+			// is a belt-and-braces check of the streamed tool_call notifications for drivers
+			// that report a zero-value result. It gates BOTH the no-replay latch below and the
+			// empty-success / inline-API-error promotion further down: a turn that already ran
+			// tools must never be replayed through a fallback candidate or a fresh-session
+			// retry, because that would re-run those side effects.
+			hasExecutedTools := res.ToolCalls > 0 || m.activeTurnHasToolCalls(ms)
 			// Universal no-replay latch: once this candidate already executed side-effecting
 			// tool calls, NO mid-turn error (HTTP 5xx, stream disconnect, tool error, worker
 			// crash, 429 with no quota guard, ...) may advance to a fallback candidate, retry
-			// the turn on a fresh session, or preserve steers for such a replay, because that
-			// would replay the prompt and re-run those side effects. res.ToolCalls is the
-			// driver-reported count; activeTurnHasToolCalls is a belt-and-braces check of the
-			// streamed tool_call notifications for drivers that report a zero-value result.
-			if perr != nil && (res.ToolCalls > 0 || m.activeTurnHasToolCalls(ms)) {
+			// the turn on a fresh session, or preserve steers for such a replay.
+			if perr != nil && hasExecutedTools {
 				noFallbackReplay = true
 			}
 			// Fallback <plan> detection for drivers that do not stream live updates through
@@ -825,9 +830,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				m.recordPlanBlockFallback(ms, req.SessionID, res.Text)
 			}
 			if perr == nil {
-				if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 && res.StopReason != "max_cost_usd" && res.StopReason != "quota_exceeded" {
+				// Both promotions are gated on !hasExecutedTools: promoting a turn that already
+				// streamed tool calls into ErrEmptySuccess / ErrInlineAPIError would replay the
+				// original prompt and re-run those side effects. Such turns are handled by the
+				// in-place post-tool continuation below instead.
+				if !hasExecutedTools && strings.TrimSpace(res.Text) == "" && res.StopReason != "max_cost_usd" && res.StopReason != "quota_exceeded" {
 					perr = ErrEmptySuccess
-				} else if res.ToolCalls == 0 {
+				} else if !hasExecutedTools {
 					if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
 						perr = fmt.Errorf("%w: matched %q", ErrInlineAPIError, tok)
 					}
@@ -993,80 +1002,197 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			ms.mu.Unlock()
 
 			// Bounded in-place auto-continuation: a live subprocess ACP engine (for example
-			// agy-acp aborting on a transient HTTP 404 NOT_FOUND in the middle of a tool loop)
-			// can end a turn with perr == nil after executing tool calls while producing no
-			// final assistant text. Instead of returning a silent empty success, issue exactly
-			// one recovery prompt on the SAME live session. The original user prompt is never
-			// replayed and the driver is never closed before the continuation.
-			if turnCtx.Err() == nil && needsEmptyPostToolContinuation(cfg, acpSID, res) {
-				log.Printf("acp: session %s ended after %d tool calls without final text (stop_reason=%q); issuing in-place continuation", cfg.SessionID, res.ToolCalls, res.StopReason)
-				if m.bus != nil {
-					m.bus.PublishEphemeral(notify.Event{
-						SessionID: cfg.SessionID,
-						Kind:      "warning",
-						Summary:   fmt.Sprintf("engine ended after %d tool calls without a final response; issuing one in-place recovery continuation", res.ToolCalls),
-						CreatedAt: m.clock.Now().Unix(),
-					})
+			// agy-acp aborting on a transient HTTP 404 NOT_FOUND in the middle of a tool loop,
+			// or rendering "Agent execution terminated due to error." as an assistant message
+			// chunk after tool calls) can end a turn with perr == nil after executing tool
+			// calls. Instead of returning a silent empty success or surfacing a transient
+			// banner as the final answer, issue a bounded set of recovery prompts on the SAME
+			// live session. The original user prompt is never replayed and the driver is never
+			// closed before the continuation.
+			contFailed := false
+			if execCtxErr() == nil {
+				activeToolCount := m.activeTurnToolCallCount(ms)
+				postToolText, postToolByteStart, hasPostToolBoundary := m.activeTurnPostToolText(ms)
+				decision := evaluatePostToolContinuation(cfg, acpSID, res, activeToolCount, postToolText, postToolByteStart, hasPostToolBoundary)
+				// Error-recovery state is sticky across continuation attempts: an attempt that
+				// returns empty text or another transient banner must never downgrade the
+				// bounded error-recovery budget to the single empty-text continuation, and must
+				// never clear the error-recovery flag that decides the exhaustion failure.
+				inErrorRecovery := decision.IsErrorRecovery
+				maxAttempts := decision.MaxAttempts
+				if inErrorRecovery && maxAttempts < maxErrorPostToolContinuations {
+					maxAttempts = maxErrorPostToolContinuations
 				}
-				skipBackoff := false
-				if dl, ok := turnCtx.Deadline(); ok && time.Until(dl) <= 5*time.Second {
-					skipBackoff = true
-				}
-				if !skipBackoff {
-					select {
-					case <-m.clock.After(emptyPostToolContinuationBackoff):
-					case <-turnCtx.Done():
+				lastErrorReason := decision.Reason
+				recovered := false
+				// pendingErrorContinuation marks a synthetic error-recovery decision that the
+				// continuation tail set explicitly (a transient banner, an explicit error stop
+				// reason, or empty text inside error recovery). Pre-tool prose that survives a
+				// banner rollback must never let a stale re-evaluation short-circuit attempt 2.
+				pendingErrorContinuation := false
+				for attempt := 0; attempt < maxAttempts; attempt++ {
+					if !decision.Continue {
+						break
+					}
+					if eerr := execCtxErr(); eerr != nil {
 						serr := m.detachOrCancelDriver(ms, drv, acpSID)
-						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+						return buildErrResult(res), errors.Join(eerr, serr)
 					}
-				}
-				nowMS := m.clock.Now().UnixMilli()
-				needSep := res.Text != "" && !strings.HasSuffix(res.Text, "\n\n")
-				pendingSep := false
-				ms.mu.Lock()
-				if ms.activeTurn != nil {
-					if ms.activeTurn.text.Len() == 0 && res.Text != "" {
-						ms.activeTurn.text.WriteString(res.Text)
+					waitDur := emptyPostToolContinuationBackoff * time.Duration(attempt+1)
+					skipBackoff := false
+					if dl, ok := execCtx.Deadline(); ok && time.Until(dl) <= 5*time.Second {
+						skipBackoff = true
 					}
-					if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
-						ms.activeTurn.closeThinkingSpan(nowMS)
-						ms.activeTurn.phase = "streaming"
-						stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
-						ms.activeTurn.updateSeq++
-						pendingSep = true
-						m.publishStreamDeltaChecked(cfg.SessionID, ms.activeTurn.turnSeq, cfg.Ephemeral, StreamDeltaPayload{
-							UpdateSeq:  ms.activeTurn.updateSeq,
-							DeltaKind:  "text_delta",
-							Phase:      ms.activeTurn.phase,
-							Text:       "\n\n",
-							ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
-							StepID:     stepID,
-							TextOffset: textOffset,
-							TSMS:       nowMS,
+					if !skipBackoff {
+						select {
+						case <-m.clock.After(waitDur):
+						case <-execCtx.Done():
+						}
+					}
+					// Re-check the execution context immediately after the wait: a turn that
+					// timed out or was canceled must abort without logging a spurious recovery
+					// warning or issuing a prompt.
+					if eerr := execCtxErr(); eerr != nil {
+						serr := m.detachOrCancelDriver(ms, drv, acpSID)
+						return buildErrResult(res), errors.Join(eerr, serr)
+					}
+					// Re-snapshot assistant text that streamed while waiting: the driver-reported
+					// snapshot is stale, and a delayed stream is exactly the natural recovery that
+					// must never be continued (or failed) on a stale verdict.
+					ms.mu.Lock()
+					if ms.activeTurn != nil && ms.activeTurn.text.Len() > len(res.Text) {
+						res.Text = ms.activeTurn.text.String()
+					}
+					ms.mu.Unlock()
+					// Re-snapshot the live post-tool boundary and re-evaluate the decision after
+					// the backoff wait: assistant text that streamed while waiting must neither
+					// be truncated nor continued on a stale boundary, and a recovery class that
+					// became visible during the wait must be honoured.
+					activeToolCount = m.activeTurnToolCallCount(ms)
+					postToolText, postToolByteStart, hasPostToolBoundary = m.activeTurnPostToolText(ms)
+					freshDecision := evaluatePostToolContinuation(cfg, acpSID, res, activeToolCount, postToolText, postToolByteStart, hasPostToolBoundary)
+					if freshDecision.Continue {
+						decision = freshDecision
+					} else if !pendingErrorContinuation {
+						// A decision re-evaluated on the fresh boundary may no longer need a
+						// continuation (delayed streamed text proved the turn recovered): never
+						// issue a prompt on a stale verdict, and never let a natural recovery fall
+						// into an exhausted failure.
+						recovered = true
+						break
+					}
+					if decision.IsErrorRecovery {
+						inErrorRecovery = true
+						lastErrorReason = decision.Reason
+						if maxAttempts < maxErrorPostToolContinuations {
+							maxAttempts = maxErrorPostToolContinuations
+						}
+					}
+					effectiveTools := res.ToolCalls
+					if effectiveTools <= 0 {
+						effectiveTools = activeToolCount
+					}
+					log.Printf("acp: session %s ended after %d tool calls (stop_reason=%q, reason=%s); issuing in-place recovery continuation %d/%d",
+						cfg.SessionID, effectiveTools, res.StopReason, decision.Reason, attempt+1, maxAttempts)
+					if m.bus != nil {
+						m.bus.PublishEphemeral(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary: fmt.Sprintf("engine ended after %d tool calls (stop_reason=%q, reason=%s); issuing in-place recovery continuation %d/%d",
+								effectiveTools, res.StopReason, decision.Reason, attempt+1, maxAttempts),
+							CreatedAt: m.clock.Now().Unix(),
 						})
 					}
-				}
-				preFollowTextLen := 0
-				preFollowRawLen := 0
-				if ms.activeTurn != nil {
-					preFollowTextLen = ms.activeTurn.text.Len()
-					preFollowRawLen = ms.activeTurn.rawText.Len()
-				}
-				ms.mu.Unlock()
-
-				contBlocks := []PromptContentBlock{{
-					Type: "text",
-					Text: emptyPostToolContinuationPrompt,
-				}}
-				cres, cerr := drv.Prompt(turnCtx, acpSID, contBlocks)
-				if cerr != nil {
-					serr := m.detachOrCancelDriver(ms, drv, acpSID)
-					if turnCtx.Err() != nil {
-						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+					nowMS := m.clock.Now().UnixMilli()
+					needSep := false
+					pendingSep := false
+					preFollowTextLen := 0
+					preFollowRawLen := 0
+					preFollowToolCount := 0
+					ms.mu.Lock()
+					if decision.StripBanner {
+						// Drop the transient error banner before continuing so it can never be
+						// merged into the final answer or re-injected by the rawText comparison.
+						// The rolled-back active turn text is the authoritative clean prefix: it
+						// still carries any pre-tool streamed prose even when the driver-reported
+						// text was purely the banner or drifted from the stream.
+						cleanActiveText := ""
+						if ms.activeTurn != nil {
+							if hasPostToolBoundary && ms.activeTurn.rollbackPostToolText(postToolByteStart) {
+								cleanActiveText = ms.activeTurn.text.String()
+							} else if !hasPostToolBoundary {
+								ms.activeTurn.text.Reset()
+								ms.activeTurn.rawText.Reset()
+							}
+						}
+						res.Text = cleanPostToolBannerPrefix(res.Text, postToolText, cleanActiveText, hasPostToolBoundary)
 					}
-					return buildErrResult(res), errors.Join(cerr, serr)
-				}
-				if strings.TrimSpace(cres.Text) != "" {
+					needSep = res.Text != "" && !strings.HasSuffix(res.Text, "\n\n")
+					if ms.activeTurn != nil {
+						if ms.activeTurn.text.Len() == 0 && res.Text != "" {
+							ms.activeTurn.text.WriteString(res.Text)
+						}
+						if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
+							ms.activeTurn.closeThinkingSpan(nowMS)
+							ms.activeTurn.phase = "streaming"
+							stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
+							ms.activeTurn.updateSeq++
+							pendingSep = true
+							m.publishStreamDeltaChecked(cfg.SessionID, ms.activeTurn.turnSeq, cfg.Ephemeral, StreamDeltaPayload{
+								UpdateSeq:  ms.activeTurn.updateSeq,
+								DeltaKind:  "text_delta",
+								Phase:      ms.activeTurn.phase,
+								Text:       "\n\n",
+								ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
+								StepID:     stepID,
+								TextOffset: textOffset,
+								TSMS:       nowMS,
+							})
+						}
+						preFollowTextLen = ms.activeTurn.text.Len()
+						preFollowRawLen = ms.activeTurn.rawText.Len()
+						preFollowToolCount = len(ms.activeTurn.tools)
+					}
+					ms.mu.Unlock()
+
+					contBlocks := []PromptContentBlock{{
+						Type: "text",
+						Text: emptyPostToolContinuationPrompt,
+					}}
+					cres, cerr := drv.Prompt(execCtx, acpSID, contBlocks)
+					if cerr != nil {
+						// A failed continuation must surface as a real turn failure: keep the
+						// partial telemetry, undo the speculative separator, and route through the
+						// candidate-loop error exit so the session is marked errored instead of
+						// silently reporting an empty success.
+						res.ToolCalls += cres.ToolCalls
+						if cres.Usage != nil {
+							res.Usage = cres.Usage
+						}
+						m.rollbackPendingSep(ms, pendingSep, res.Text)
+						serr := m.detachOrCancelDriver(ms, drv, acpSID)
+						if eerr := execCtxErr(); eerr != nil {
+							return buildErrResult(res), errors.Join(eerr, serr)
+						}
+						noFallbackReplay = true
+						lastPromptRes = res
+						lastErr = errors.Join(cerr, serr)
+						contFailed = true
+						break
+					}
+					// Account for the continuation first: its tool calls, its usage, and always
+					// its stop reason (even when empty) so a stale error stop reason never
+					// lingers on a turn the continuation recovered.
+					res.ToolCalls += cres.ToolCalls
+					if cres.Usage != nil {
+						res.Usage = cres.Usage
+					}
+					res.StopReason = cres.StopReason
+					if isSubproc {
+						m.recordPlanBlockFallback(ms, req.SessionID, cres.Text)
+					}
+					// Isolate this continuation's OWN output: the newly streamed slice when the
+					// driver echoed the raw streamed text, otherwise the driver-reported text.
 					contText := cres.Text
 					ms.mu.Lock()
 					if ms.activeTurn != nil {
@@ -1080,48 +1206,144 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 							}
 						}
 					}
-					if needSep {
-						res.Text = res.Text + "\n\n" + contText
-					} else {
-						res.Text = res.Text + contText
-					}
-					pendingSep = false
-					if ms.activeTurn != nil {
-						if ms.activeTurn.text.Len() == preFollowTextLen {
-							ms.activeTurn.text.WriteString(contText)
-						} else if ms.activeTurn.text.String() != res.Text {
-							ms.activeTurn.text.Reset()
-							ms.activeTurn.text.WriteString(res.Text)
-						}
-					}
 					ms.mu.Unlock()
-				}
-				res.ToolCalls += cres.ToolCalls
-				if cres.Usage != nil {
-					res.Usage = cres.Usage
-				}
-				if cres.StopReason != "" {
-					res.StopReason = cres.StopReason
-				}
-				if pendingSep {
-					ms.mu.Lock()
-					if ms.activeTurn != nil {
-						if !ms.activeTurn.rollbackSeparator("\n\n") && ms.activeTurn.text.String() != res.Text {
-							ms.activeTurn.text.Reset()
-							ms.activeTurn.text.WriteString(res.Text)
-							maxOff := utf16Len(res.Text)
-							for si := range ms.activeTurn.steps {
-								if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
-									ms.activeTurn.steps[si].TextOffset = maxOff
-								}
+					// A continuation that ran its own tool call can only emit a banner after that
+					// tool step: its pre-tool prose is legitimate answer text. Without a new tool
+					// step the whole continuation output is the banner candidate. The decision is
+					// made on the tool-call count delta (not on the post-tool boundary alone) so
+					// that a continuation which streamed NO new tool keeps contText as its banner
+					// candidate even when preFollowTextLen == 0 or needSep == false, and so that a
+					// continuation which DID stream a new tool but reported its text only through
+					// the non-streamed cres.Text is never clobbered to an empty candidate.
+					afterPostToolText, afterPostToolByteStart, _ := m.activeTurnPostToolText(ms)
+					afterToolCount := m.activeTurnToolCallCount(ms)
+					contRanTools := afterToolCount > preFollowToolCount
+					contBannerCandidate := contText
+					if contRanTools && (afterPostToolText != "" || afterPostToolByteStart > preFollowTextLen) {
+						contBannerCandidate = afterPostToolText
+					}
+					if isTerminalNonRecoverableStopReason(cres.StopReason) {
+						// A deliberate terminal stop (cost cap, quota, cancel, tool-step cap,
+						// loop guard, deadline wrap-up, refusal) during recovery is the engine's
+						// final word: keep whatever usable text it produced and stop cleanly
+						// instead of failing the turn as exhausted.
+						if strings.TrimSpace(contText) != "" {
+							ms.mu.Lock()
+							res.Text = mergeContinuationTextInto(ms, res.Text, contText, needSep, preFollowTextLen, nowMS)
+							ms.mu.Unlock()
+						} else {
+							m.rollbackPendingSep(ms, pendingSep, res.Text)
+						}
+						pendingSep = false
+						recovered = true
+						break
+					}
+					if isPermanentInlinePostToolBanner(contBannerCandidate) {
+						// A permanent banner (quota/credits, authentication, permission, or a
+						// 400/401/403/429/CANCELLED/FAILED_PRECONDITION client error) surfaced on
+						// the continuation: retrying can never help, so strip it and fail the turn.
+						// This holds even when the continuation was originally triggered by an
+						// empty_text decision (not an error recovery): otherwise the turn would
+						// return err == nil with empty text and hide a real authentication/quota
+						// failure behind a silent success.
+						res.Text = m.rollbackContinuationBanner(ms, res.Text, needSep, pendingSep, preFollowTextLen, contRanTools, afterPostToolByteStart, nowMS)
+						pendingSep = false
+						inErrorRecovery = true
+						recovered = false
+						lastErrorReason = scrubEngineFailureReason(contBannerCandidate)
+						break
+					}
+					if contBannerReason, contHasBanner := isRecoverableInlinePostToolBanner(contBannerCandidate); contHasBanner {
+						// The continuation emitted another transient banner. Strip it so it is
+						// never merged into the final answer, keep the error-recovery budget, and
+						// spend another attempt (the loop bound stops us once it is exhausted).
+						res.Text = m.rollbackContinuationBanner(ms, res.Text, needSep, pendingSep, preFollowTextLen, contRanTools, afterPostToolByteStart, nowMS)
+						pendingSep = false
+						inErrorRecovery = true
+						lastErrorReason = contBannerReason
+						if maxAttempts < maxErrorPostToolContinuations {
+							maxAttempts = maxErrorPostToolContinuations
+						}
+						pendingErrorContinuation = true
+						decision = postToolContinuationDecision{
+							Continue:        true,
+							MaxAttempts:     maxErrorPostToolContinuations,
+							IsErrorRecovery: true,
+							StripBanner:     false,
+							Reason:          contBannerReason,
+						}
+						continue
+					}
+					if isExplicitErrorStopReason(cres.StopReason) {
+						// The continuation itself ended with an explicit error stop reason: keep
+						// any usable non-banner text and spend another recovery attempt.
+						if strings.TrimSpace(contText) != "" {
+							ms.mu.Lock()
+							res.Text = mergeContinuationTextInto(ms, res.Text, contText, needSep, preFollowTextLen, nowMS)
+							ms.mu.Unlock()
+						} else {
+							m.rollbackPendingSep(ms, pendingSep, res.Text)
+						}
+						pendingSep = false
+						inErrorRecovery = true
+						lastErrorReason = "stop_reason=" + cres.StopReason
+						if maxAttempts < maxErrorPostToolContinuations {
+							maxAttempts = maxErrorPostToolContinuations
+						}
+						pendingErrorContinuation = true
+						decision = postToolContinuationDecision{
+							Continue:        true,
+							MaxAttempts:     maxErrorPostToolContinuations,
+							IsErrorRecovery: true,
+							StripBanner:     false,
+							Reason:          lastErrorReason,
+						}
+						continue
+					}
+					if strings.TrimSpace(contText) == "" {
+						m.rollbackPendingSep(ms, pendingSep, res.Text)
+						pendingSep = false
+						if inErrorRecovery {
+							// Empty text on a recovery attempt keeps the error-recovery loop
+							// alive: pre-tool prose in res.Text must never short-circuit attempt 2.
+							pendingErrorContinuation = true
+							decision = postToolContinuationDecision{
+								Continue:        true,
+								MaxAttempts:     maxErrorPostToolContinuations,
+								IsErrorRecovery: true,
+								StripBanner:     false,
+								Reason:          lastErrorReason,
 							}
+							continue
 						}
+						// Initial silent empty completion stays bounded to a single attempt.
+						break
 					}
+					// Usable non-banner text with a non-error stop reason: the engine recovered.
+					ms.mu.Lock()
+					res.Text = mergeContinuationTextInto(ms, res.Text, contText, needSep, preFollowTextLen, nowMS)
 					ms.mu.Unlock()
+					pendingSep = false
+					recovered = true
+					break
 				}
-				if isSubproc {
-					m.recordPlanBlockFallback(ms, req.SessionID, cres.Text)
+				if !contFailed && inErrorRecovery && !recovered {
+					// The recovery budget is exhausted while the turn still ends in an explicit
+					// error stop reason, a transient inline error banner, or empty continuation
+					// text. Never return that as a silent success: fail the turn through the
+					// errored session cleanup path.
+					serr := m.detachOrCancelDriver(ms, drv, acpSID)
+					noFallbackReplay = true
+					lastPromptRes = res
+					lastErr = fmt.Errorf("acp: post-tool recovery continuation exhausted (%s)", lastErrorReason)
+					if serr != nil {
+						lastErr = errors.Join(lastErr, serr)
+					}
+					contFailed = true
 				}
+			}
+			if contFailed {
+				break
 			}
 
 			// Post-turn safety net: drain any steer messages that arrived after the last hook
@@ -1822,15 +2044,34 @@ func resolveReanchorVars(cfg SessionConfig, req TurnRequest) map[string]string {
 // a subprocess driver can surface a mid-turn error whose SessionPromptResult carries no
 // ToolCalls even though the streamed tool_call notifications already ran side-effecting tools.
 func (m *WorkerManager) activeTurnHasToolCalls(ms *managedSession) bool {
+	return m.activeTurnToolCallCount(ms) > 0
+}
+
+// activeTurnToolCallCount reports how many tool calls the live turn trace already recorded.
+func (m *WorkerManager) activeTurnToolCallCount(ms *managedSession) int {
 	if ms == nil {
-		return false
+		return 0
 	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	if ms.activeTurn == nil {
-		return false
+		return 0
 	}
-	return len(ms.activeTurn.tools) > 0
+	return len(ms.activeTurn.tools)
+}
+
+// activeTurnPostToolText reports the assistant text produced after the last streamed tool
+// step of the running turn, its byte offset, and whether a tool step exists at all.
+func (m *WorkerManager) activeTurnPostToolText(ms *managedSession) (string, int, bool) {
+	if ms == nil {
+		return "", 0, false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.activeTurn == nil {
+		return "", 0, false
+	}
+	return ms.activeTurn.postToolTextSuffix()
 }
 
 func isRetryableTurnErr(err error) bool {
@@ -1844,10 +2085,21 @@ func isRetryableTurnErr(err error) bool {
 	return false
 }
 
-// emptyPostToolContinuationBackoff bounds the wait before the single in-place recovery
+// emptyPostToolContinuationBackoff bounds the wait before the first in-place recovery
 // continuation issued when a live subprocess ACP engine ends a turn right after a tool
-// loop without producing final assistant text.
+// loop without producing final assistant text. Attempt N waits backoff * (N+1).
 const emptyPostToolContinuationBackoff = 1 * time.Second
+
+// maxEmptyPostToolContinuations bounds the number of in-place continuations issued for a
+// silent empty post-tool completion with a normal stop reason (end_turn): exactly one, so a
+// permanently mute engine can never loop.
+const maxEmptyPostToolContinuations = 1
+
+// maxErrorPostToolContinuations bounds the number of in-place continuations issued when the
+// turn ended with an explicit error stop reason or a transient inline provider/transport
+// error banner (for example agy-acp rendering "⚠ NOT_FOUND (code 404)" or "Agent execution
+// terminated due to error." as assistant text after tool calls).
+const maxErrorPostToolContinuations = 2
 
 // emptyPostToolContinuationPrompt is the recovery prompt for that in-place continuation.
 // The original user prompt is never replayed: the engine resumes from the last completed
@@ -1877,22 +2129,218 @@ func isExplicitErrorStopReason(reason string) bool {
 	}
 }
 
-// needsEmptyPostToolContinuation reports whether the just-finished turn must be continued
-// in place on the same live ACP session. It applies only to live non-openai_http drivers
-// with a real ACP session id, after at least one executed tool call, when the engine
-// produced no final text (or declared an explicit error stop reason) and the stop reason
-// is not terminal/non-recoverable.
-func needsEmptyPostToolContinuation(cfg SessionConfig, acpSID string, res SessionPromptResult) bool {
-	if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind {
-		return false
+// postToolContinuationDecision is the verdict for one bounded in-place post-tool
+// continuation decision on the same live ACP session.
+type postToolContinuationDecision struct {
+	// Continue reports whether another in-place recovery prompt must be issued.
+	Continue bool
+	// MaxAttempts bounds the continuation budget for this recovery class.
+	MaxAttempts int
+	// IsErrorRecovery marks a turn that ended with an explicit error stop reason or a
+	// recoverable inline error banner. Exhausting that budget must surface an error instead
+	// of a silent success.
+	IsErrorRecovery bool
+	// StripBanner reports that the trailing inline error banner must be rolled back from the
+	// live turn trace and trimmed from the accumulated assistant text before continuing.
+	StripBanner bool
+	// Reason is the human-readable trigger ("empty_text", the scrubbed banner, or
+	// "stop_reason=<value>") recorded in logs, warning events, and the exhaustion error.
+	Reason string
+}
+
+// evaluatePostToolContinuation decides whether a just-finished turn must be continued in
+// place on the same live ACP session. It applies only to live non-openai_http drivers with
+// a real ACP session id, after at least one executed tool call, when the engine produced no
+// final text, declared an explicit error stop reason, or emitted a transient inline
+// provider/transport error banner after the last tool step. Terminal/non-recoverable stop
+// reasons and permanent error banners (quota/credits/auth/400/401/403/429) never continue.
+func evaluatePostToolContinuation(cfg SessionConfig, acpSID string, res SessionPromptResult, activeToolCount int, postToolText string, postToolByteStart int, hasPostToolBoundary bool) postToolContinuationDecision {
+	if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind || acpSID == "" {
+		return postToolContinuationDecision{}
 	}
-	if acpSID == "" || res.ToolCalls <= 0 {
-		return false
+	effectiveTools := res.ToolCalls
+	if effectiveTools <= 0 {
+		effectiveTools = activeToolCount
+	}
+	if effectiveTools <= 0 {
+		return postToolContinuationDecision{}
 	}
 	if isTerminalNonRecoverableStopReason(res.StopReason) {
-		return false
+		return postToolContinuationDecision{}
 	}
-	return strings.TrimSpace(res.Text) == "" || isExplicitErrorStopReason(res.StopReason)
+	candidateBannerText := res.Text
+	if hasPostToolBoundary {
+		// The driver streamed a tool step, so the post-tool suffix of the live turn trace is
+		// the banner candidate. Only when the driver delivered no streamed text at all
+		// (tool_call updates with zero text chunks, text supplied solely through the
+		// non-streamed res.Text snapshot) must res.Text be inspected: otherwise a permanent
+		// banner carried only in res.Text would escape the rejection below and be
+		// auto-continued.
+		if postToolText != "" || postToolByteStart > 0 {
+			candidateBannerText = postToolText
+		} else if strings.TrimSpace(res.Text) != "" {
+			candidateBannerText = res.Text
+		} else {
+			candidateBannerText = postToolText
+		}
+	}
+	if isPermanentInlinePostToolBanner(candidateBannerText) {
+		// A permanent inline banner (quota/credits, authentication, permission, or a
+		// 400/401/403/429/CANCELLED/FAILED_PRECONDITION client error) must never be
+		// auto-continued, not even when the driver also reported an explicit error stop
+		// reason.
+		return postToolContinuationDecision{}
+	}
+	bannerReason, hasRecoverableBanner := isRecoverableInlinePostToolBanner(candidateBannerText)
+	if hasRecoverableBanner && !hasPostToolBoundary {
+		// No tool step was streamed for this turn, so candidateBannerText is the whole
+		// driver-reported assistant text rather than a banner that arrived after a tool
+		// loop. Such turns keep the pre-existing contract (never auto-continued and never
+		// replayed): a stub or in-process driver that reports
+		// "API Error: upstream overloaded_error (529)" with ToolCalls > 0 must stay a
+		// successful turn instead of being revived or failed here.
+		hasRecoverableBanner = false
+		bannerReason = ""
+	}
+	explicitErrStop := isExplicitErrorStopReason(res.StopReason)
+	if explicitErrStop || hasRecoverableBanner {
+		reason := bannerReason
+		if reason == "" {
+			reason = "stop_reason=" + res.StopReason
+		}
+		return postToolContinuationDecision{
+			Continue:        true,
+			MaxAttempts:     maxErrorPostToolContinuations,
+			IsErrorRecovery: true,
+			StripBanner:     hasRecoverableBanner,
+			Reason:          reason,
+		}
+	}
+	if strings.TrimSpace(res.Text) == "" {
+		return postToolContinuationDecision{
+			Continue:    true,
+			MaxAttempts: maxEmptyPostToolContinuations,
+			Reason:      "empty_text",
+		}
+	}
+	return postToolContinuationDecision{}
+}
+
+// cleanPostToolBannerPrefix returns the assistant text with the trailing inline error
+// banner removed. The streamed post-tool suffix is cut when the driver-reported text still
+// carries it, but the rolled-back active-turn text (cleanActiveText) is authoritative
+// whenever the driver text drifted from the stream or was purely the banner: byteStart is a
+// byte offset into the ACTIVE TURN text and is never applied to resText, so pre-tool prose
+// survives and a mismatched boundary can never leak the banner into the final answer.
+func cleanPostToolBannerPrefix(resText, postToolText, cleanActiveText string, hasPostToolBoundary bool) string {
+	if !hasPostToolBoundary {
+		return ""
+	}
+	if postToolText != "" {
+		if strings.HasSuffix(resText, postToolText) {
+			prefix := resText[:len(resText)-len(postToolText)]
+			if prefix == "" && cleanActiveText != "" {
+				// resText was purely the banner: fall back to the rolled-back active turn text,
+				// which still holds any pre-tool streamed prose.
+				return cleanActiveText
+			}
+			return prefix
+		}
+		if trimmedBanner := strings.TrimSpace(postToolText); trimmedBanner != "" {
+			if idx := strings.LastIndex(resText, trimmedBanner); idx >= 0 {
+				if prefix := resText[:idx]; prefix != "" || cleanActiveText == "" {
+					return prefix
+				}
+				return cleanActiveText
+			}
+		}
+	}
+	return cleanActiveText
+}
+
+// rollbackPendingSep undoes the "\n\n" separator appended before an in-place follow-up
+// prompt when that follow-up produced no text, restoring the live turn text to resText and
+// keeping the text steps, sequence counters, and steer offsets in sync with it.
+func (m *WorkerManager) rollbackPendingSep(ms *managedSession, pendingSep bool, resText string) {
+	if !pendingSep || ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.activeTurn == nil {
+		return
+	}
+	if ms.activeTurn.rollbackSeparator("\n\n") || ms.activeTurn.text.String() == resText {
+		return
+	}
+	ms.activeTurn.truncateTextTo(resText)
+}
+
+// mergeContinuationTextInto merges one in-place continuation's usable text into the
+// accumulated assistant answer and keeps the live turn trace in sync. needSep appends the
+// "\n\n" separator that was pre-rendered into the trace before the follow-up prompt, and
+// preFollowTextLen is the trace text length captured at that point: when the continuation was
+// not streamed, the text is appended through appendText so the UTF-16 text steps, the steer
+// offsets, and textStepSeq stay aligned; when the trace drifted from the merged answer it is
+// reconciled with truncateTextTo so later byte offsets never drift. The caller must hold ms.mu.
+func mergeContinuationTextInto(ms *managedSession, resText, contText string, needSep bool, preFollowTextLen int, nowMS int64) string {
+	merged := resText
+	if contText != "" {
+		if needSep {
+			merged = merged + "\n\n" + contText
+		} else {
+			merged = merged + contText
+		}
+	}
+	if ms == nil || ms.activeTurn == nil {
+		return merged
+	}
+	if ms.activeTurn.text.Len() == preFollowTextLen {
+		// Non-streamed continuation text: append it through the trace helper so the text
+		// step, its UTF-16 offsets, and textStepSeq stay in sync with the accumulated text.
+		// The separator decision was already made above, so no extra steer separator may be
+		// injected here.
+		ms.activeTurn.needSteerTextSep = false
+		if contText != "" {
+			ms.activeTurn.appendText(contText, nowMS)
+		}
+		if ms.activeTurn.text.String() != merged {
+			ms.activeTurn.truncateTextTo(merged)
+		}
+		return merged
+	}
+	if ms.activeTurn.text.String() != merged {
+		ms.activeTurn.truncateTextTo(merged)
+	}
+	return merged
+}
+
+// rollbackContinuationBanner drops an error banner that a follow-up continuation streamed as
+// its own output, undoing the speculative "\n\n" separator when nothing usable survives. When
+// the continuation itself ran a new tool call only its post-tool suffix is dropped (genuine
+// pre-tool prose is kept and merged); otherwise the live trace is rolled back to
+// preFollowTextLen. It returns the new accumulated answer text.
+func (m *WorkerManager) rollbackContinuationBanner(ms *managedSession, resText string, needSep, pendingSep bool, preFollowTextLen int, contRanTools bool, byteStart int, nowMS int64) string {
+	kept := ""
+	ms.mu.Lock()
+	if ms.activeTurn != nil && ms.activeTurn.text.Len() > preFollowTextLen {
+		if contRanTools && byteStart >= preFollowTextLen && byteStart <= ms.activeTurn.text.Len() {
+			if ms.activeTurn.rollbackPostToolText(byteStart) {
+				kept = ms.activeTurn.text.String()[preFollowTextLen:]
+			}
+		} else if ms.activeTurn.rollbackPostToolText(preFollowTextLen) {
+			kept = ""
+		}
+	}
+	if kept != "" {
+		resText = mergeContinuationTextInto(ms, resText, kept, needSep, preFollowTextLen, nowMS)
+	}
+	ms.mu.Unlock()
+	if kept != "" {
+		return resText
+	}
+	m.rollbackPendingSep(ms, pendingSep, resText)
+	return resText
 }
 
 func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, cfg SessionConfig, req TurnRequest) string {

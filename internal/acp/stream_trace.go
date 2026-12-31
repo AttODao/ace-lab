@@ -98,6 +98,27 @@ func utf16Len(s string) int {
 	return n
 }
 
+// utf16OffsetToByteOffset converts a UTF-16 code unit offset (the unit carried by
+// TurnStepTrace.TextOffset) into a valid UTF-8 byte index in s, clamped to [0, len(s)].
+// An offset that lands inside a surrogate pair rounds up to the next rune boundary.
+func utf16OffsetToByteOffset(s string, utf16Off int) int {
+	if utf16Off <= 0 {
+		return 0
+	}
+	units := 0
+	for i, r := range s {
+		if units >= utf16Off {
+			return i
+		}
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return len(s)
+}
+
 func isSteerWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
@@ -615,6 +636,132 @@ func (s *liveTurnState) rollbackSeparator(sep string) bool {
 		}
 	}
 	return true
+}
+
+// postToolTextSuffix returns the assistant text produced strictly after the last tool step
+// of the active turn, the byte offset where that suffix starts, and whether the turn
+// recorded any tool step at all. When the last tool step is the final step of the turn the
+// suffix is empty and byteStart is the current end of the accumulated assistant text.
+func (s *liveTurnState) postToolTextSuffix() (suffix string, byteStart int, hasTool bool) {
+	if s == nil {
+		return "", 0, false
+	}
+	fullText := s.text.String()
+	lastToolIdx := -1
+	for i, st := range s.steps {
+		if st.Kind == "tool" {
+			lastToolIdx = i
+		}
+	}
+	if lastToolIdx < 0 {
+		return "", 0, false
+	}
+	for i := lastToolIdx + 1; i < len(s.steps); i++ {
+		if s.steps[i].Kind != "text" {
+			continue
+		}
+		off := utf16OffsetToByteOffset(fullText, s.steps[i].TextOffset)
+		if off < 0 {
+			off = 0
+		}
+		if off > len(fullText) {
+			off = len(fullText)
+		}
+		return fullText[off:], off, true
+	}
+	return "", len(fullText), true
+}
+
+// rollbackPostToolText truncates the active turn's accumulated assistant text back to
+// byteStart, dropping every text step that starts at or after that boundary and trimming a
+// partially overlapping one. Tool, thinking, and pre-boundary text steps are preserved.
+// rawText is reset to the truncated text so the later rawText/text comparison in turn.go
+// cannot re-inject the stripped banner.
+func (s *liveTurnState) rollbackPostToolText(byteStart int) bool {
+	if s == nil {
+		return false
+	}
+	fullText := s.text.String()
+	if byteStart < 0 || byteStart > len(fullText) {
+		return false
+	}
+	truncated := fullText[:byteStart]
+	newLenUTF16 := utf16Len(truncated)
+	s.text.Reset()
+	s.text.WriteString(truncated)
+	s.rawText.Reset()
+	s.rawText.WriteString(truncated)
+	s.trimTextStepsTo(newLenUTF16)
+	return true
+}
+
+// truncateTextTo rolls the active turn's accumulated assistant text back to target and
+// keeps rawText, the text steps, textStepSeq, activeThoughtIdx, and the steer offsets in
+// sync. When target is a prefix of the current accumulated text the generic rollback path is
+// reused; otherwise the text is replaced outright (the streamed text drifted from the
+// driver-reported text) and the step bookkeeping is trimmed to the same boundary.
+func (s *liveTurnState) truncateTextTo(target string) bool {
+	if s == nil {
+		return false
+	}
+	full := s.text.String()
+	if full == target {
+		return true
+	}
+	if strings.HasPrefix(full, target) {
+		return s.rollbackPostToolText(len(target))
+	}
+	s.text.Reset()
+	s.text.WriteString(target)
+	s.rawText.Reset()
+	s.rawText.WriteString(target)
+	s.trimTextStepsTo(utf16Len(target))
+	return true
+}
+
+// trimTextStepsTo drops or trims every text step that no longer fits inside newLenUTF16
+// UTF-16 code units, clamps steer offsets to the same boundary, remaps activeThoughtIdx onto
+// the surviving step list, and returns the popped trailing tx-N ids to textStepSeq.
+func (s *liveTurnState) trimTextStepsTo(newLenUTF16 int) {
+	kept := make([]TurnStepTrace, 0, len(s.steps))
+	activeThoughtIdx := -1
+	for i, st := range s.steps {
+		switch st.Kind {
+		case "text":
+			if st.TextOffset >= newLenUTF16 {
+				continue
+			}
+			if st.TextOffset+st.TextLen > newLenUTF16 {
+				st.TextLen = newLenUTF16 - st.TextOffset
+			}
+			if st.TextLen <= 0 {
+				continue
+			}
+		case "steer":
+			if st.TextOffset > newLenUTF16 {
+				st.TextOffset = newLenUTF16
+			}
+		}
+		if i == s.activeThoughtIdx {
+			activeThoughtIdx = len(kept)
+		}
+		kept = append(kept, st)
+	}
+	removed := len(s.steps) - len(kept)
+	s.steps = kept
+	if s.activeThoughtIdx >= 0 {
+		if activeThoughtIdx >= 0 {
+			s.activeThoughtIdx = activeThoughtIdx
+		} else {
+			s.activeThoughtIdx = -1
+			s.activeThoughtStartMS = 0
+		}
+	}
+	// Only text steps can be popped here (steer and thinking steps always survive), so the
+	// popped count matches the trailing tx-N ids that must be returned to the sequence.
+	for i := 0; i < removed && s.textStepSeq > 0; i++ {
+		s.textStepSeq--
+	}
 }
 
 func (s *liveTurnState) recordThinkToolCall(toolID string) {

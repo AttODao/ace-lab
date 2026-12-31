@@ -6300,6 +6300,10 @@ type instantBackoffClock struct {
 	mu          sync.Mutex
 	blocking    bool
 	waitStarted chan struct{}
+	// onAfter, when set, runs inside After just before the ready channel is returned, so a
+	// test can replay session/update frames that stream while the caller is parked in the
+	// bounded recovery backoff wait without any wall-clock sleep.
+	onAfter func()
 }
 
 func newInstantBackoffClock(start time.Time) *instantBackoffClock {
@@ -6315,9 +6319,16 @@ func (c *instantBackoffClock) setBlocking(blocking bool) {
 	c.mu.Unlock()
 }
 
+func (c *instantBackoffClock) setOnAfter(fn func()) {
+	c.mu.Lock()
+	c.onAfter = fn
+	c.mu.Unlock()
+}
+
 func (c *instantBackoffClock) After(_ time.Duration) <-chan time.Time {
 	c.mu.Lock()
 	blocking := c.blocking
+	hook := c.onAfter
 	c.mu.Unlock()
 	if blocking {
 		select {
@@ -6325,6 +6336,11 @@ func (c *instantBackoffClock) After(_ time.Duration) <-chan time.Time {
 		default:
 		}
 		return make(chan time.Time)
+	}
+	// The hook runs outside c.mu: it replays stream updates through WorkerManager (which takes
+	// manager/session locks) and may install the hook for a later wait.
+	if hook != nil {
+		hook()
 	}
 	ch := make(chan time.Time, 1)
 	ch <- c.Now()
@@ -6346,6 +6362,10 @@ type scriptedContinuationDriver struct {
 	providerSIDs []string
 	closeCount   int
 	lastUsed     time.Time
+	// onPrompt, when set, runs with the zero-based prompt index just before the scripted
+	// result for that call is returned, so a test can replay realistic session/update
+	// frames through WorkerManager.handleDriverUpdate for this prompt call.
+	onPrompt func(idx int)
 }
 
 func (d *scriptedContinuationDriver) PID() int { return 0 }
@@ -6375,15 +6395,23 @@ func (d *scriptedContinuationDriver) ForkSession(_ context.Context, p DriverSess
 }
 
 func (d *scriptedContinuationDriver) Prompt(_ context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	idx := len(d.promptTexts)
 	text := ""
 	if len(blocks) > 0 {
 		text = blocks[0].Text
 	}
+	d.mu.Lock()
+	idx := len(d.promptTexts)
 	d.promptTexts = append(d.promptTexts, text)
 	d.providerSIDs = append(d.providerSIDs, providerSID)
+	hook := d.onPrompt
+	d.mu.Unlock()
+	// The stream hook runs outside d.mu: handleDriverUpdate takes manager/session locks and
+	// must never be reached while the driver mutex is held.
+	if hook != nil {
+		hook(idx)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if idx < len(d.steps) {
 		return d.steps[idx].res, d.steps[idx].err
 	}
@@ -6659,6 +6687,1579 @@ func TestRunTurnAutoContinuesEmptyPostToolSubprocessTurn(t *testing.T) {
 		texts, _, _ := drv.snapshot()
 		if len(texts) != 1 {
 			t.Fatalf("prompt calls = %d, want 1 (no continuation may be issued after cancellation)", len(texts))
+		}
+	})
+}
+
+// TestRunTurnPostToolInlineBannerRecovery is the deterministic S1-S16 regression suite for
+// bounded in-place continuation recovery of transient inline provider/transport error
+// banners that a live subprocess ACP engine renders as assistant text after a tool loop
+// (the agy-acp "⚠ NOT_FOUND (code 404): Requested entity was not found." regression).
+// Every subtest drives the real SQLite store, uses instantBackoffClock so nothing ever
+// sleeps, and asserts prompt-call counters so a non-continuing path provably issues exactly
+// one session/prompt.
+func TestRunTurnPostToolInlineBannerRecovery(t *testing.T) {
+	ctx := context.Background()
+	const kind = "scripted_banner"
+
+	const (
+		notFoundBanner = "\u26a0 NOT_FOUND (code 404): Requested entity was not found."
+		cleanAnswer    = "Recovered and finished the task."
+	)
+
+	type bannerRunOpts struct {
+		steps   []scriptedContinuationStep
+		stream  func(mgr *WorkerManager, sid string, idx int)
+		withBus bool
+	}
+
+	// newBannerRun wires a live scripted driver, the real SQLite store, and an optional
+	// EventBus for one subtest. The stream hook replays realistic session/update frames
+	// through WorkerManager.handleDriverUpdate so the live turn trace matches production.
+	newBannerRun := func(t *testing.T, clock *instantBackoffClock, opts bannerRunOpts) (*WorkerManager, *scriptedContinuationDriver, *db.Store, *notify.EventBus, string) {
+		t.Helper()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		store, bs := openACPStore(t, base, clock)
+		const sid = "s-banner-recovery"
+		seedSessionRow(t, store, sid, worktree, clock.Now().Unix())
+		drv := &scriptedContinuationDriver{steps: opts.steps, lastUsed: clock.Now()}
+		managerOpts := []ManagerOption{
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(clock),
+			WithDriverFactory(kind, func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		}
+		var bus *notify.EventBus
+		if opts.withBus {
+			bus = notify.NewEventBus(64)
+			managerOpts = append(managerOpts, WithEventBus(bus))
+		}
+		mgr := NewWorkerManager(managerOpts...)
+		t.Cleanup(func() { mgr.Shutdown(ctx) })
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-scripted-banner",
+			EngineSpec:   config.EngineSpec{Kind: kind},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		if opts.stream != nil {
+			stream := opts.stream
+			drv.onPrompt = func(idx int) { stream(mgr, sid, idx) }
+		}
+		return mgr, drv, store, bus, sid
+	}
+
+	// streamToolCall emits the tool_call + tool_call_update pair a live engine streams for
+	// one executed tool step.
+	streamToolCall := func(mgr *WorkerManager, sid, id string) {
+		mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "tool_call", ToolCallID: id, ToolName: "ace_read", ToolKind: "read", Status: "in_progress"})
+		mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "tool_call_update", ToolCallID: id, Status: "completed"})
+	}
+	streamText := func(mgr *WorkerManager, sid, text string) {
+		mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: text})
+	}
+
+	// assertSessionErrored proves the errored cleanup path ran: attention_state flips to
+	// 'errored' and the stale ACP session ref is cleared so the next turn starts clean.
+	assertSessionErrored := func(t *testing.T, store *db.Store, sid string) {
+		t.Helper()
+		var state string
+		var ref sql.NullString
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, acp_session_ref FROM sessions WHERE id = ?;`, sid).Scan(&state, &ref); err != nil {
+			t.Fatalf("query sessions row %s: %v", sid, err)
+		}
+		if state != "errored" {
+			t.Fatalf("attention_state = %q, want errored", state)
+		}
+		if ref.Valid {
+			t.Fatalf("acp_session_ref = %q, want NULL after the errored cleanup", ref.String)
+		}
+	}
+
+	// S1: the exact agy-acp 15:17:59 regression — three streamed tool calls followed only by
+	// a transient inline 404 banner (and its common siblings). Recovery must continue in
+	// place on the same live session and the banner must never reach the final answer.
+	t.Run("S1_PureInline404BannerAfterToolCallsRecoversInPlace", func(t *testing.T) {
+		banners := []string{
+			notFoundBanner,
+			"\u26a0\ufe0f NOT_FOUND (code 404): Requested entity was not found.",
+			"Agent execution terminated due to error.",
+			"NOT_FOUND (code 404): Requested entity was not found.",
+		}
+		for i, raw := range banners {
+			banner := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 14, i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: banner, ToolCalls: 3, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: cleanAnswer, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						streamText(mgr, sid, cleanAnswer)
+						return
+					}
+					streamToolCall(mgr, sid, "tc-1")
+					streamToolCall(mgr, sid, "tc-2")
+					streamToolCall(mgr, sid, "tc-3")
+					streamText(mgr, sid, banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q: RunTurn: %v", banner, err)
+			}
+			if out.AssistantText != cleanAnswer {
+				t.Fatalf("banner %q: AssistantText = %q, want only the clean continuation answer %q", banner, out.AssistantText, cleanAnswer)
+			}
+			if out.Trace == nil {
+				t.Fatalf("banner %q: Trace = nil, want the finalized turn trace", banner)
+			}
+			if len(out.Trace.ToolCalls) != 3 {
+				t.Fatalf("banner %q: trace tool calls = %d, want 3", banner, len(out.Trace.ToolCalls))
+			}
+			if strings.Contains(out.Trace.Text, "NOT_FOUND") || strings.Contains(out.Trace.Text, "terminated due to error") {
+				t.Fatalf("banner %q: Trace.Text = %q, want the rolled-back banner to be absent", banner, out.Trace.Text)
+			}
+			if out.ToolCalls != 3 {
+				t.Fatalf("banner %q: ToolCalls = %d, want 3", banner, out.ToolCalls)
+			}
+			texts, sids, closes := drv.snapshot()
+			if len(texts) != 2 {
+				t.Fatalf("banner %q: prompt calls = %d, want 2 (initial + one in-place continuation)", banner, len(texts))
+			}
+			if sids[0] == "" || sids[0] != sids[1] {
+				t.Fatalf("banner %q: provider session ids = %v, want the same non-empty acpSessionID on both calls", banner, sids)
+			}
+			if closes != 0 {
+				t.Fatalf("banner %q: driver closeCount = %d, want 0 (the live driver must stay open across the continuation)", banner, closes)
+			}
+			if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+				t.Fatalf("banner %q: call 2 prompt = %q, want it to contain the recovery continuation prompt", banner, texts[1])
+			}
+			if strings.Contains(texts[1], "original user prompt") {
+				t.Fatalf("banner %q: call 2 prompt = %q, must not replay the original user prompt", banner, texts[1])
+			}
+		}
+	})
+
+	// S2: streamed pre-tool interim prose + tool calls + trailing post-tool banner. Only the
+	// trailing banner is rolled back; the interim prose, the "\n\n" separator, and every tool
+	// step survive into the final answer.
+	t.Run("S2_StreamedInterimProseWithTrailingBannerKeepsProseAndToolTrace", func(t *testing.T) {
+		const interim = "Checking logs..."
+		const finalAnswer = "The log rotation job is healthy."
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC))
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: interim + notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: finalAnswer, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				if idx > 0 {
+					streamText(mgr, sid, finalAnswer)
+					return
+				}
+				streamText(mgr, sid, interim)
+				streamToolCall(mgr, sid, "tc-1")
+				streamText(mgr, sid, notFoundBanner)
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		const wantText = interim + "\n\n" + finalAnswer
+		if out.AssistantText != wantText {
+			t.Fatalf("AssistantText = %q, want %q (interim prose + separator + clean continuation)", out.AssistantText, wantText)
+		}
+		if strings.Contains(out.AssistantText, "NOT_FOUND") {
+			t.Fatalf("AssistantText = %q, want no leaked 404 banner", out.AssistantText)
+		}
+		if out.Trace == nil {
+			t.Fatal("Trace = nil, want the finalized turn trace")
+		}
+		if out.Trace.Text != wantText {
+			t.Fatalf("Trace.Text = %q, want %q", out.Trace.Text, wantText)
+		}
+		if strings.Contains(out.Trace.Text, "NOT_FOUND") {
+			t.Fatalf("Trace.Text = %q, want no leaked 404 banner", out.Trace.Text)
+		}
+		if len(out.Trace.ToolCalls) != 1 || out.Trace.ToolCalls[0].ID != "tc-1" {
+			t.Fatalf("Trace.ToolCalls = %+v, want the single streamed tool step tc-1", out.Trace.ToolCalls)
+		}
+		if out.ToolCalls != 1 {
+			t.Fatalf("ToolCalls = %d, want 1", out.ToolCalls)
+		}
+		texts, sids, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + one in-place continuation)", len(texts))
+		}
+		if sids[0] == "" || sids[0] != sids[1] {
+			t.Fatalf("provider session ids = %v, want the same non-empty acpSessionID on both calls", sids)
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want it to contain the recovery continuation prompt", texts[1])
+		}
+	})
+
+	// S3: the driver reports ToolCalls == 0 but streamed the tool_call frames itself, so the
+	// active turn trace is the only evidence that side-effecting tools already ran.
+	t.Run("S3_ActiveTurnOnlyToolCallsStillContinue", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 1, 0, 0, time.UTC))
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 0, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: cleanAnswer, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				if idx > 0 {
+					streamText(mgr, sid, cleanAnswer)
+					return
+				}
+				streamToolCall(mgr, sid, "tc-1")
+				streamText(mgr, sid, notFoundBanner)
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if out.AssistantText != cleanAnswer {
+			t.Fatalf("AssistantText = %q, want %q", out.AssistantText, cleanAnswer)
+		}
+		if out.Trace == nil || len(out.Trace.ToolCalls) != 1 {
+			t.Fatalf("Trace.ToolCalls = %+v, want the single streamed active-turn tool call", out.Trace)
+		}
+		texts, _, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + one in-place continuation)", len(texts))
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want it to contain the recovery continuation prompt", texts[1])
+		}
+	})
+
+	// S4: the same inline banner repeated on every attempt exhausts the bounded error-recovery
+	// budget (initial + 2 continuations) and must fail the turn instead of returning the
+	// banner as a silent success.
+	t.Run("S4_RepeatedInlineBannerExhaustsBudgetAndMarksSessionErrored", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 2, 0, 0, time.UTC))
+		mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				streamToolCall(mgr, sid, fmt.Sprintf("tc-%d", idx+1))
+				streamText(mgr, sid, notFoundBanner)
+			},
+		})
+
+		_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err == nil {
+			t.Fatal("RunTurn err = nil, want the exhausted recovery budget to surface instead of a silent success carrying the error banner")
+		}
+		if !strings.Contains(err.Error(), "post-tool recovery continuation exhausted") {
+			t.Fatalf("RunTurn err = %v, want an exhausted recovery budget error", err)
+		}
+		if !strings.Contains(err.Error(), "NOT_FOUND") {
+			t.Fatalf("RunTurn err = %v, want the scrubbed banner reason recorded on the exhaustion error", err)
+		}
+		texts, sids, _ := drv.snapshot()
+		if len(texts) != 3 {
+			t.Fatalf("prompt calls = %d, want 3 (initial + 2 bounded continuations)", len(texts))
+		}
+		for i := 1; i < len(texts); i++ {
+			if !strings.Contains(texts[i], emptyPostToolContinuationPrompt) {
+				t.Fatalf("call %d prompt = %q, want it to contain the recovery continuation prompt", i+1, texts[i])
+			}
+			if texts[i] != texts[1] {
+				t.Fatalf("call %d prompt = %q, want the identical bounded continuation prompt", i+1, texts[i])
+			}
+			if strings.Contains(texts[i], "original user prompt") {
+				t.Fatalf("call %d prompt = %q, must not replay the original user prompt", i+1, texts[i])
+			}
+			if sids[i] == "" || sids[i] != sids[0] {
+				t.Fatalf("provider session ids = %v, want the same live acpSessionID across every recovery prompt", sids)
+			}
+		}
+		assertSessionErrored(t, store, sid)
+	})
+
+	// S5: an exhausted explicit error StopReason behaves the same way: three prompts, then a
+	// real error plus the errored session cleanup.
+	t.Run("S5_ExhaustedExplicitErrorStopReasonSurfacesAndMarksSessionErrored", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 3, 0, 0, time.UTC))
+		mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: "partial progress", ToolCalls: 2, StopReason: "error"}},
+				{res: SessionPromptResult{Text: "partial progress", ToolCalls: 1, StopReason: "error"}},
+				{res: SessionPromptResult{Text: "partial progress", ToolCalls: 1, StopReason: "error"}},
+			},
+		})
+
+		_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err == nil {
+			t.Fatal("RunTurn err = nil, want the exhausted error stop-reason recovery to surface")
+		}
+		if !strings.Contains(err.Error(), "post-tool recovery continuation exhausted") {
+			t.Fatalf("RunTurn err = %v, want an exhausted recovery budget error", err)
+		}
+		if !strings.Contains(err.Error(), "stop_reason=error") {
+			t.Fatalf("RunTurn err = %v, want the stop_reason trigger recorded on the exhaustion error", err)
+		}
+		texts, _, _ := drv.snapshot()
+		if len(texts) != 3 {
+			t.Fatalf("prompt calls = %d, want 3 (initial + 2 bounded continuations)", len(texts))
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want it to contain the recovery continuation prompt", texts[1])
+		}
+		if !strings.Contains(texts[2], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 3 prompt = %q, want it to contain the recovery continuation prompt", texts[2])
+		}
+		assertSessionErrored(t, store, sid)
+	})
+
+	// S6: permanent inline banners (quota, credits, auth, permission, HTTP 400) must never be
+	// auto-continued: exactly one session/prompt, no continuation, no driver recycling.
+	t.Run("S6_NonRecoverableInlineBannersNeverAutoContinue", func(t *testing.T) {
+		banners := []string{
+			"\u26a0 RESOURCE_EXHAUSTED (code 429): quota exceeded",
+			"\u26a0 Your AI credits balance is too low to continue.",
+			"\u26a0 UNAUTHENTICATED: invalid api key",
+			"\u26a0 PERMISSION_DENIED: access denied",
+			"\u26a0 HTTP 400 Bad Request",
+		}
+		for i, raw := range banners {
+			banner := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 10+i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: banner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q: RunTurn: %v", banner, err)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("banner %q: prompt calls = %d, want 1 (a permanent banner must never be auto-continued)", banner, len(texts))
+			}
+			if out.AssistantText != banner {
+				t.Fatalf("banner %q: AssistantText = %q, want the non-recoverable banner preserved verbatim", banner, out.AssistantText)
+			}
+			if out.ToolCalls != 1 {
+				t.Fatalf("banner %q: ToolCalls = %d, want 1", banner, out.ToolCalls)
+			}
+		}
+	})
+
+	// S7: false-positive guard. Substantive prose — including an emoji warning line and a
+	// technical explanation that literally quotes "NOT_FOUND (code 404)" — is never treated as
+	// a banner, so the turn ends after exactly one prompt with its text preserved verbatim.
+	t.Run("S7_SubstantiveProseAndEmojiWarningsDoNotAutoContinue", func(t *testing.T) {
+		cases := []struct {
+			name string
+			text string
+		}{
+			{
+				name: "emoji_warning_prose",
+				text: "\u26a0 Warning: confirmed token comparison defect",
+			},
+			{
+				name: "technical_prose_mentioning_404",
+				text: "The retry helper surfaces NOT_FOUND (code 404) when the upstream record is missing, " +
+					"and the caller already handles that case by returning an empty page instead of failing the turn.",
+			},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 20+i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: tc.text, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, tc.text)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("%s: RunTurn: %v", tc.name, err)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("%s: prompt calls = %d, want 1 (prose must never be auto-continued)", tc.name, len(texts))
+			}
+			if out.AssistantText != tc.text {
+				t.Fatalf("%s: AssistantText = %q, want it preserved verbatim as %q", tc.name, out.AssistantText, tc.text)
+			}
+		}
+	})
+
+	// S8: a turn canceled during the bounded backoff wait must abort without publishing a
+	// spurious recovery warning on the EventBus and without issuing the continuation prompt.
+	t.Run("S8_CancelDuringBackoffEmitsNoRecoveryWarningEvent", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 30, 0, 0, time.UTC))
+		clock.setBlocking(true)
+		mgr, drv, _, bus, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+			},
+			withBus: true,
+		})
+		if bus == nil {
+			t.Fatal("EventBus = nil, want a subscribed bus for the warning-event assertion")
+		}
+		sub := bus.Subscribe(64)
+		defer sub.Close()
+
+		turnCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		done := make(chan turnOut, 1)
+		go func() {
+			out, err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			done <- turnOut{res: out, err: err}
+		}()
+
+		select {
+		case <-clock.waitStarted:
+		case out := <-done:
+			t.Fatalf("RunTurn returned (%+v, %v) before the bounded backoff wait started", out.res, out.err)
+		}
+		cancel()
+		select {
+		case out := <-done:
+			if !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("RunTurn err = %v, want context.Canceled", out.err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("RunTurn did not return after the turn context was canceled during the backoff wait")
+		}
+
+		texts, _, _ := drv.snapshot()
+		if len(texts) != 1 {
+			t.Fatalf("prompt calls = %d, want 1 (no continuation may be issued after cancellation)", len(texts))
+		}
+		var warnings []string
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind == "warning" {
+					warnings = append(warnings, ev.Summary)
+				}
+				continue
+			default:
+			}
+			break
+		}
+		if len(warnings) != 0 {
+			t.Fatalf("warning events published after the canceled backoff = %v, want 0", warnings)
+		}
+	})
+
+	// S9: a continuation whose session/prompt RPC fails must merge the partial telemetry it
+	// still reported, surface the error, and run the errored session cleanup.
+	t.Run("S9_ContinuationRPCErrorMergesPartialTelemetryAndMarksSessionErrored", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 15, 40, 0, 0, time.UTC))
+		rpcErr := &RPCError{Code: -32603, Message: "still failing"}
+		partialUsage := &SessionPromptUsage{InputTokens: 1200, OutputTokens: 34, TotalTokens: 1234}
+		mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{
+					Text:       "",
+					ToolCalls:  2,
+					StopReason: "end_turn",
+					Usage:      &SessionPromptUsage{InputTokens: 500, OutputTokens: 10},
+				}},
+				{res: SessionPromptResult{ToolCalls: 2, Usage: partialUsage}, err: rpcErr},
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err == nil {
+			t.Fatal("RunTurn err = nil, want the failed continuation to surface instead of a silent empty success")
+		}
+		if !errors.Is(err, error(rpcErr)) {
+			t.Fatalf("RunTurn err = %v, want it to wrap %v", err, rpcErr)
+		}
+		if out.ToolCalls != 4 {
+			t.Fatalf("ToolCalls = %d, want 4 (2 initial + 2 partial continuation tool calls)", out.ToolCalls)
+		}
+		if out.Trace == nil || out.Trace.Usage == nil {
+			t.Fatalf("Trace = %+v, want the partial continuation usage preserved", out.Trace)
+		}
+		if out.Trace.Usage.InputTokens != 1200 || out.Trace.Usage.OutputTokens != 34 || out.Trace.Usage.TotalTokens != 1234 {
+			t.Fatalf("Trace.Usage = %+v, want the partial continuation usage %+v", out.Trace.Usage, partialUsage)
+		}
+		texts, _, _ := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + the single failed continuation)", len(texts))
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want it to contain the recovery continuation prompt", texts[1])
+		}
+		assertSessionErrored(t, store, sid)
+	})
+
+	// S10: a subprocess driver that streamed its tool_call frames but reported ToolCalls == 0
+	// must never be promoted into ErrEmptySuccess or ErrInlineAPIError: both promotions are
+	// gated on !hasExecutedTools, so the turn recovers in place instead of replaying the
+	// original prompt on a fresh session and re-running those side effects.
+	t.Run("S10_ZeroReportedToolCallsNeverPromotesEmptySuccessOrInlineAPIError", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			firstText string
+		}{
+			{name: "empty_text", firstText: ""},
+			{name: "inline_banner", firstText: notFoundBanner},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 16, i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: tc.firstText, ToolCalls: 0, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: cleanAnswer, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						streamText(mgr, sid, cleanAnswer)
+						return
+					}
+					streamToolCall(mgr, sid, "tc-1")
+					if tc.firstText != "" {
+						streamText(mgr, sid, tc.firstText)
+					}
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("%s: RunTurn: %v, want an in-place recovery instead of ErrEmptySuccess/ErrInlineAPIError", tc.name, err)
+			}
+			if out.AssistantText != cleanAnswer {
+				t.Fatalf("%s: AssistantText = %q, want %q (the clean continuation answer)", tc.name, out.AssistantText, cleanAnswer)
+			}
+			if out.Trace == nil || len(out.Trace.ToolCalls) != 1 || out.Trace.ToolCalls[0].ID != "tc-1" {
+				// One prompt-0 tool step, never a second one from a replayed prompt.
+				t.Fatalf("%s: Trace.ToolCalls = %+v, want the single streamed tool step tc-1", tc.name, out.Trace)
+			}
+			texts, sids, closes := drv.snapshot()
+			if len(texts) != 2 {
+				t.Fatalf("%s: prompt calls = %d, want 2 (initial + one in-place continuation)", tc.name, len(texts))
+			}
+			if sids[0] == "" || sids[0] != sids[1] {
+				t.Fatalf("%s: provider session ids = %v, want the same live acpSessionID on both calls", tc.name, sids)
+			}
+			if closes != 0 {
+				t.Fatalf("%s: driver closeCount = %d, want 0", tc.name, closes)
+			}
+			if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+				t.Fatalf("%s: call 2 prompt = %q, want the recovery continuation prompt", tc.name, texts[1])
+			}
+			if strings.Contains(texts[1], "original user prompt") {
+				t.Fatalf("%s: call 2 prompt = %q, must not replay the original user prompt", tc.name, texts[1])
+			}
+		}
+	})
+
+	// S11: once the banner is stripped, an empty continuation response with a normal end_turn
+	// stop reason must never end the turn as a silent success. The sticky error-recovery state
+	// keeps the bounded continuation loop alive (the second continuation still runs while the
+	// accumulated text is empty) and, when the budget is spent, fails the turn through the
+	// errored session cleanup — with or without surviving pre-tool prose.
+	t.Run("S11_StrippedBannerThenEmptyContinuationsExhaustAndMarkSessionErrored", func(t *testing.T) {
+		const interim = "Checking logs..."
+		cases := []struct {
+			name        string
+			driverText  string
+			streamProse bool
+			wantPrompts int
+		}{
+			{
+				name:        "without_pre_tool_prose",
+				driverText:  notFoundBanner,
+				streamProse: false,
+				// Accumulated text stays empty after the banner rollback, so the empty
+				// continuation response keeps the loop on the untrimmed budget: initial + 2.
+				wantPrompts: 3,
+			},
+			{
+				name:        "with_pre_tool_prose",
+				driverText:  interim + notFoundBanner,
+				streamProse: true,
+				// Surviving pre-tool prose must never short-circuit the second recovery
+				// attempt: the sticky error-recovery state keeps the loop on the untrimmed
+				// budget (initial + 2) and, once it is spent, fails the turn.
+				wantPrompts: 3,
+			},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 16, 2+i, 0, 0, time.UTC))
+			mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: tc.driverText, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						return
+					}
+					if tc.streamProse {
+						streamText(mgr, sid, interim)
+					}
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, notFoundBanner)
+				},
+			})
+
+			_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err == nil {
+				t.Fatalf("%s: RunTurn err = nil, want the exhausted error-recovery budget to fail the turn", tc.name)
+			}
+			if !strings.Contains(err.Error(), "post-tool recovery continuation exhausted") {
+				t.Fatalf("%s: RunTurn err = %v, want an exhausted recovery budget error", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), "NOT_FOUND") {
+				t.Fatalf("%s: RunTurn err = %v, want the scrubbed banner reason recorded on the exhaustion error", tc.name, err)
+			}
+			texts, sids, _ := drv.snapshot()
+			if len(texts) != tc.wantPrompts {
+				t.Fatalf("%s: prompt calls = %d, want %d", tc.name, len(texts), tc.wantPrompts)
+			}
+			for j := 1; j < len(texts); j++ {
+				if !strings.Contains(texts[j], emptyPostToolContinuationPrompt) {
+					t.Fatalf("%s: call %d prompt = %q, want the recovery continuation prompt", tc.name, j+1, texts[j])
+				}
+				if strings.Contains(texts[j], "original user prompt") {
+					t.Fatalf("%s: call %d prompt = %q, must not replay the original user prompt", tc.name, j+1, texts[j])
+				}
+				if sids[j] == "" || sids[j] != sids[0] {
+					t.Fatalf("%s: provider session ids = %v, want the same live acpSessionID across every recovery prompt", tc.name, sids)
+				}
+			}
+			assertSessionErrored(t, store, sid)
+		}
+	})
+
+	// S12: the continuation's stop reason is authoritative even when it is empty. A stale
+	// "error" stop reason from the first response must never linger on a turn the in-place
+	// continuation recovered.
+	t.Run("S12_EmptyContinuationStopReasonClearsStaleErrorStopReason", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 16, 10, 0, 0, time.UTC))
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: "partial progress", ToolCalls: 2, StopReason: "error"}},
+				{res: SessionPromptResult{Text: cleanAnswer, ToolCalls: 0, StopReason: ""}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				if idx > 0 {
+					streamText(mgr, sid, cleanAnswer)
+					return
+				}
+				streamToolCall(mgr, sid, "tc-1")
+				streamToolCall(mgr, sid, "tc-2")
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v, want the recovered turn to succeed once the continuation produced text", err)
+		}
+		if out.StopReason == "error" {
+			t.Fatalf("StopReason = %q, want the stale first-response error stop reason cleared by the empty continuation stop reason", out.StopReason)
+		}
+		if out.StopReason != "" {
+			t.Fatalf("StopReason = %q, want the empty continuation stop reason recorded verbatim", out.StopReason)
+		}
+		const wantText = "partial progress\n\n" + cleanAnswer
+		if out.AssistantText != wantText {
+			t.Fatalf("AssistantText = %q, want %q", out.AssistantText, wantText)
+		}
+		texts, sids, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + one in-place continuation)", len(texts))
+		}
+		if sids[0] == "" || sids[0] != sids[1] {
+			t.Fatalf("provider session ids = %v, want the same live acpSessionID on both calls", sids)
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want the recovery continuation prompt", texts[1])
+		}
+	})
+
+	// S13: permanent client-error envelopes and permanent gRPC status-code banners are never
+	// auto-continued: exactly one session/prompt and the banner preserved verbatim. Only the
+	// transient 404/5xx/transport classes are recoverable.
+	t.Run("S13_PermanentClientErrorAndGRPCCodeBannersNeverAutoContinue", func(t *testing.T) {
+		banners := []string{
+			`{"error":{"code":400,"message":"Bad Request"}}`,
+			`{"error":{"code":401,"message":"Invalid token"}}`,
+			`{"error":{"code":403,"message":"Forbidden"}}`,
+			"API Error (403): Forbidden",
+			"Error: HTTP/1.1 403 Forbidden",
+			"CANCELLED: request canceled",
+			"FAILED_PRECONDITION: missing index",
+			"UNIMPLEMENTED: method unsupported",
+			"OUT_OF_RANGE: offset",
+			"ALREADY_EXISTS: duplicate",
+		}
+		for i, raw := range banners {
+			banner := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 17, i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: banner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q: RunTurn: %v", banner, err)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("banner %q: prompt calls = %d, want 1 (a permanent banner must never be auto-continued)", banner, len(texts))
+			}
+			if out.AssistantText != banner {
+				t.Fatalf("banner %q: AssistantText = %q, want the permanent banner preserved verbatim", banner, out.AssistantText)
+			}
+		}
+	})
+
+	// S14: a transient 404/503 banner that merely contains "429" inside a trace id or a
+	// duration is still recovered. The permanent-rate matcher needs a keyword-prefixed,
+	// word-boundary-terminated status code, so "0x4291abc" and "4291ms" never trip it.
+	t.Run("S14_Transient404And503BannersWith429InTraceIDOrDurationStillRecover", func(t *testing.T) {
+		banners := []string{
+			"\u26a0 NOT_FOUND (code 404): trace 0x4291abc took 4291ms",
+			"\u26a0 UNAVAILABLE (code 503): request 0x4291f30a failed after 4291ms",
+		}
+		for i, raw := range banners {
+			banner := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 18, i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: banner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: cleanAnswer, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						streamText(mgr, sid, cleanAnswer)
+						return
+					}
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q: RunTurn: %v", banner, err)
+			}
+			if out.AssistantText != cleanAnswer {
+				t.Fatalf("banner %q: AssistantText = %q, want only the clean continuation answer %q", banner, out.AssistantText, cleanAnswer)
+			}
+			if strings.Contains(out.AssistantText, "4291") || strings.Contains(out.AssistantText, "NOT_FOUND") || strings.Contains(out.AssistantText, "UNAVAILABLE") {
+				t.Fatalf("banner %q: AssistantText = %q, want the rolled-back banner absent", banner, out.AssistantText)
+			}
+			if out.Trace == nil || out.Trace.Text != cleanAnswer {
+				t.Fatalf("banner %q: Trace.Text = %+v, want %q", banner, out.Trace, cleanAnswer)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 2 {
+				t.Fatalf("banner %q: prompt calls = %d, want 2 (initial + one in-place continuation)", banner, len(texts))
+			}
+			if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+				t.Fatalf("banner %q: call 2 prompt = %q, want the recovery continuation prompt", banner, texts[1])
+			}
+		}
+	})
+
+	// S15: concise, valid post-tool answers that merely start with "Failed:"/"Error:"/
+	// "Execution error:" — or carry an emoji warning marker — are never mistaken for banners,
+	// so the turn ends after exactly one prompt with the text preserved verbatim.
+	t.Run("S15_ConcisePostToolAnswersAreNotMistakenForBanners", func(t *testing.T) {
+		answers := []string{
+			"Failed: 2 unit tests failed in package config.",
+			"Error: port 8080 is already bound by nginx.",
+			"\u26a0 Failed: migration check detected drift.",
+			"Execution error: removed in commit abc123; all tests pass.",
+		}
+		for i, raw := range answers {
+			answer := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 19, i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: answer, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, answer)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("answer %q: RunTurn: %v", answer, err)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("answer %q: prompt calls = %d, want 1 (a valid answer must never be auto-continued)", answer, len(texts))
+			}
+			if out.AssistantText != answer {
+				t.Fatalf("answer %q: AssistantText = %q, want it preserved verbatim", answer, out.AssistantText)
+			}
+		}
+	})
+
+	// S16: the rolled-back live turn state is authoritative. When the driver-reported text is
+	// only the banner, the pre-tool streamed prose still survives into the final
+	// assistant_message and TurnTrace (which exclude the banner), and every TurnTrace text
+	// step keeps UTF-16 offsets that still map back onto the finalized trace text.
+	t.Run("S16_BannerRollbackKeepsPreToolProseAndValidTraceStepOffsets", func(t *testing.T) {
+		// The non-ASCII ellipsis makes UTF-16 code-unit offsets differ from byte offsets, so
+		// the step assertions below genuinely pin the offset unit.
+		const interim = "Checking logs\u2026 done"
+		const finalAnswer = "The log rotation job is healthy."
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 20, 0, 0, 0, time.UTC))
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				// Driver-reported text carries the banner only: the pre-tool prose exists
+				// solely on the live turn state, which is the authoritative clean prefix.
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: finalAnswer, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				if idx > 0 {
+					streamText(mgr, sid, finalAnswer)
+					return
+				}
+				streamText(mgr, sid, interim)
+				streamToolCall(mgr, sid, "tc-1")
+				streamText(mgr, sid, notFoundBanner)
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		const wantText = interim + "\n\n" + finalAnswer
+		if out.AssistantText != wantText {
+			t.Fatalf("AssistantText = %q, want %q (pre-tool streamed prose + separator + clean continuation)", out.AssistantText, wantText)
+		}
+		if out.Trace == nil {
+			t.Fatal("Trace = nil, want the finalized turn trace")
+		}
+		if out.Trace.Text != wantText {
+			t.Fatalf("Trace.Text = %q, want %q", out.Trace.Text, wantText)
+		}
+		if strings.Contains(out.Trace.Text, "NOT_FOUND") {
+			t.Fatalf("Trace.Text = %q, want the rolled-back banner absent", out.Trace.Text)
+		}
+		if len(out.Trace.ToolCalls) != 1 || out.Trace.ToolCalls[0].ID != "tc-1" {
+			t.Fatalf("Trace.ToolCalls = %+v, want the single streamed tool step tc-1", out.Trace.ToolCalls)
+		}
+		totalUnits := utf16Len(out.Trace.Text)
+		var rebuilt strings.Builder
+		sawToolStep := false
+		for _, st := range out.Trace.Steps {
+			if st.Kind == "tool" {
+				sawToolStep = true
+				continue
+			}
+			if st.Kind != "text" {
+				continue
+			}
+			if st.TextLen <= 0 || st.TextOffset < 0 {
+				t.Fatalf("text step %s has invalid range offset=%d len=%d", st.ID, st.TextOffset, st.TextLen)
+			}
+			if st.TextOffset+st.TextLen > totalUnits {
+				t.Fatalf("text step %s range [%d,%d) exceeds the %d UTF-16 code units of Trace.Text %q",
+					st.ID, st.TextOffset, st.TextOffset+st.TextLen, totalUnits, out.Trace.Text)
+			}
+			start := utf16OffsetToByteOffset(out.Trace.Text, st.TextOffset)
+			end := utf16OffsetToByteOffset(out.Trace.Text, st.TextOffset+st.TextLen)
+			if start < 0 || end < start || end > len(out.Trace.Text) {
+				t.Fatalf("text step %s range [%d,%d) does not map into Trace.Text (%d bytes)",
+					st.ID, st.TextOffset, st.TextOffset+st.TextLen, len(out.Trace.Text))
+			}
+			rebuilt.WriteString(out.Trace.Text[start:end])
+		}
+		if !sawToolStep {
+			t.Fatalf("Trace.Steps = %+v, want the streamed tool step preserved", out.Trace.Steps)
+		}
+		if rebuilt.String() != out.Trace.Text {
+			t.Fatalf("text steps rebuild %q, want the exact Trace.Text %q (offsets must stay valid and contiguous)", rebuilt.String(), out.Trace.Text)
+		}
+		texts, sids, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + one in-place continuation)", len(texts))
+		}
+		if sids[0] == "" || sids[0] != sids[1] {
+			t.Fatalf("provider session ids = %v, want the same live acpSessionID on both calls", sids)
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+	})
+
+	// S17: a delayed stream that lands while the turn is parked in the bounded recovery
+	// backoff is the natural recovery. Immediately after the wait the live turn text is
+	// re-snapshotted and the decision re-evaluated on that fresh state, so a stale verdict (a
+	// transient inline banner, or an empty post-tool completion) must never issue a
+	// continuation prompt and must never fall through to an exhausted failure: exactly one
+	// session/prompt, the live driver stays attached, and the turn returns the streamed text
+	// (review seq:1488/1494).
+	t.Run("S17_DelayedStreamedRecoveryDuringBackoffRecoversWithoutContinuation", func(t *testing.T) {
+		// The delayed text is longer than the stale driver snapshot, so the post-wait
+		// re-snapshot is authoritative for the finalized answer.
+		const delayed = "Recovered on its own: the log rotation timer is active, the last two runs exited 0, and the rotated archives are still inside the retention window."
+		never := SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}
+		cases := []struct {
+			name string
+			// first is the stale driver-reported result whose recovery decision is still
+			// pending when the backoff wait starts.
+			first SessionPromptResult
+			// stream replays the frames the engine emitted for the initial prompt.
+			stream func(mgr *WorkerManager, sid string)
+			// delayedChunk is what streams while the turn sleeps in the backoff wait.
+			delayedChunk string
+			// wantText is the finalized assistant text of the recovered turn.
+			wantText string
+		}{
+			{
+				name:  "transient_banner_then_delayed_text",
+				first: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"},
+				stream: func(mgr *WorkerManager, sid string) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, notFoundBanner)
+				},
+				// The delayed block arrives as its own paragraph, which is exactly what breaks
+				// the tight banner envelope: nothing is rolled back on a natural recovery, so
+				// the streamed banner stays in the accumulated text.
+				delayedChunk: "\n\n" + delayed,
+				wantText:     notFoundBanner + "\n\n" + delayed,
+			},
+			{
+				name:  "empty_completion_then_delayed_text",
+				first: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"},
+				stream: func(mgr *WorkerManager, sid string) {
+					streamToolCall(mgr, sid, "tc-1")
+				},
+				delayedChunk: delayed,
+				wantText:     delayed,
+			},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: tc.first},
+					{res: never},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 || tc.stream == nil {
+						return
+					}
+					tc.stream(mgr, sid)
+				},
+			})
+			// The delayed text streams from inside the bounded backoff wait, exactly like a live
+			// engine flushing buffered session/update frames while ace-lab is parked.
+			fired := false
+			clock.setOnAfter(func() {
+				if fired {
+					return
+				}
+				fired = true
+				streamText(mgr, sid, tc.delayedChunk)
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("%s: RunTurn: %v, want the delayed streamed text to recover the turn without an exhausted recovery failure", tc.name, err)
+			}
+			if out.AssistantText != tc.wantText {
+				t.Fatalf("%s: AssistantText = %q, want the streamed text %q", tc.name, out.AssistantText, tc.wantText)
+			}
+			texts, _, closes := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("%s: prompt calls = %d, want 1 (a natural recovery must never issue a continuation prompt)", tc.name, len(texts))
+			}
+			if closes != 0 {
+				t.Fatalf("%s: driver closeCount = %d, want 0 (the recovered live driver must stay attached)", tc.name, closes)
+			}
+		}
+	})
+
+	// S18: an explicit error stop reason must never override the permanent-banner verdict. A
+	// permanent inline banner (authentication, quota/rate limit) rendered after a tool loop
+	// ends the turn after exactly one session/prompt even when the driver also reported
+	// stop_reason "error" (review seq:1489).
+	t.Run("S18_ExplicitErrorStopReasonWithPermanentBannerNeverAutoContinues", func(t *testing.T) {
+		banners := []string{
+			"UNAUTHENTICATED (code 401): invalid api key",
+			"RESOURCE_EXHAUSTED (code 429): quota exceeded",
+		}
+		for i, raw := range banners {
+			banner := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, 10+i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: banner, ToolCalls: 1, StopReason: "error"}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q: RunTurn: %v", banner, err)
+			}
+			texts, _, closes := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("banner %q: prompt calls = %d, want 1 (a permanent banner must never be auto-continued, not even behind an explicit error stop reason)", banner, len(texts))
+			}
+			if closes != 0 {
+				t.Fatalf("banner %q: driver closeCount = %d, want 0", banner, closes)
+			}
+			if out.AssistantText != banner {
+				t.Fatalf("banner %q: AssistantText = %q, want the non-recoverable banner preserved verbatim", banner, out.AssistantText)
+			}
+		}
+	})
+
+	// S19: pre-tool prose that survives a banner rollback must never short-circuit the second
+	// error-recovery attempt. An empty continuation keeps the sticky error-recovery state
+	// alive, so the full 2-attempt budget is always spent: continuation 2 either recovers on
+	// top of the surviving prose ("<prose>\n\n<recovered>") or, when it is also empty,
+	// exhausts the budget and fails through the errored-session cleanup path (review
+	// seq:1495).
+	t.Run("S19_PreToolProseWithEmptyContinuationKeepsFullErrorRecoveryBudget", func(t *testing.T) {
+		const interim = "Checking logs..."
+		const finalAnswer = "The log rotation job is healthy."
+		cases := []struct {
+			name     string
+			steps    []scriptedContinuationStep
+			wantErr  bool
+			wantText string
+		}{
+			{
+				name: "second_continuation_recovers",
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: interim + notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: finalAnswer, ToolCalls: 0, StopReason: "end_turn"}},
+				},
+				wantText: interim + "\n\n" + finalAnswer,
+			},
+			{
+				name: "second_continuation_also_empty_exhausts",
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: interim + notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}},
+				},
+				wantErr: true,
+			},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, 20+i, 0, 0, time.UTC))
+			mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: tc.steps,
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						return
+					}
+					streamText(mgr, sid, interim)
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, notFoundBanner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			texts, sids, closes := drv.snapshot()
+			if len(texts) != 3 {
+				t.Fatalf("%s: prompt calls = %d, want 3 (initial + the full 2-attempt error-recovery budget)", tc.name, len(texts))
+			}
+			for j := 1; j < len(texts); j++ {
+				if !strings.Contains(texts[j], emptyPostToolContinuationPrompt) {
+					t.Fatalf("%s: call %d prompt = %q, want the recovery continuation prompt", tc.name, j+1, texts[j])
+				}
+				if sids[j] == "" || sids[j] != sids[0] {
+					t.Fatalf("%s: provider session ids = %v, want the same live acpSessionID across every recovery prompt", tc.name, sids)
+				}
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("%s: RunTurn err = nil, want the exhausted error-recovery budget to fail the turn", tc.name)
+				}
+				if !strings.Contains(err.Error(), "post-tool recovery continuation exhausted") {
+					t.Fatalf("%s: RunTurn err = %v, want an exhausted recovery budget error", tc.name, err)
+				}
+				if !strings.Contains(err.Error(), "NOT_FOUND") {
+					t.Fatalf("%s: RunTurn err = %v, want the scrubbed banner reason recorded on the exhaustion error", tc.name, err)
+				}
+				assertSessionErrored(t, store, sid)
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s: RunTurn: %v, want continuation 2 to recover the turn", tc.name, err)
+			}
+			if out.AssistantText != tc.wantText {
+				t.Fatalf("%s: AssistantText = %q, want the surviving pre-tool prose plus the recovered continuation %q", tc.name, out.AssistantText, tc.wantText)
+			}
+			if strings.Contains(out.AssistantText, "NOT_FOUND") {
+				t.Fatalf("%s: AssistantText = %q, want the rolled-back banner absent", tc.name, out.AssistantText)
+			}
+			if closes != 0 {
+				t.Fatalf("%s: driver closeCount = %d, want 0 (the live driver must stay open across both continuations)", tc.name, closes)
+			}
+		}
+	})
+
+	// S20: an explicit error stop reason on a turn that already streamed partial post-tool
+	// prose, followed by a transient banner on continuation 1, must strip that banner (it may
+	// never leak into the answer) and still spend continuation 2, which recovers cleanly on
+	// top of the surviving prose (review seq:1496 & seq:1492).
+	t.Run("S20_PartialPostToolProseThenContinuationBannerRecoversOnSecondContinuation", func(t *testing.T) {
+		const interim = "Checking logs..."
+		const partial = "Running the rotation dry-run next..."
+		const finalAnswer = "The log rotation job is healthy."
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, 30, 0, 0, time.UTC))
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: interim + "\n\n" + partial, ToolCalls: 2, StopReason: "error"}},
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: finalAnswer, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				switch idx {
+				case 0:
+					streamText(mgr, sid, interim)
+					streamToolCall(mgr, sid, "tc-1")
+					streamToolCall(mgr, sid, "tc-2")
+					streamText(mgr, sid, partial)
+				case 1:
+					// The recovery continuation runs a fresh tool step and then renders the
+					// transient 404 banner after it.
+					streamToolCall(mgr, sid, "tc-3")
+					streamText(mgr, sid, notFoundBanner)
+				default:
+					streamText(mgr, sid, finalAnswer)
+				}
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v, want the second continuation to recover the turn", err)
+		}
+		const wantText = interim + "\n\n" + partial + "\n\n" + finalAnswer
+		if out.AssistantText != wantText {
+			t.Fatalf("AssistantText = %q, want %q (surviving partial post-tool prose + separator + clean continuation)", out.AssistantText, wantText)
+		}
+		if strings.Contains(out.AssistantText, "NOT_FOUND") {
+			t.Fatalf("AssistantText = %q, want the continuation's 404 banner stripped and never leaked", out.AssistantText)
+		}
+		if out.Trace == nil {
+			t.Fatal("Trace = nil, want the finalized turn trace")
+		}
+		if strings.Contains(out.Trace.Text, "NOT_FOUND") {
+			t.Fatalf("Trace.Text = %q, want the continuation's 404 banner stripped and never leaked", out.Trace.Text)
+		}
+		texts, sids, closes := drv.snapshot()
+		if len(texts) != 3 {
+			t.Fatalf("prompt calls = %d, want 3 (initial + 2 bounded error-recovery continuations)", len(texts))
+		}
+		for j := 1; j < len(texts); j++ {
+			if !strings.Contains(texts[j], emptyPostToolContinuationPrompt) {
+				t.Fatalf("call %d prompt = %q, want it to contain the recovery continuation prompt", j+1, texts[j])
+			}
+			if sids[j] == "" || sids[j] != sids[0] {
+				t.Fatalf("provider session ids = %v, want the same live acpSessionID across every recovery prompt", sids)
+			}
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0 (the live driver must stay open across the recovered continuation)", closes)
+		}
+	})
+
+	// S21: a recovery continuation that ends with a deliberate terminal stop reason
+	// (max_cost_usd / cancelled) and no text is the engine's final word: the turn ends
+	// cleanly with the already-rolled-back text, no exhausted-budget error, and the live
+	// driver is never detached or errored (review seq:1493).
+	t.Run("S21_TerminalStopReasonOnRecoveryContinuationEndsCleanly", func(t *testing.T) {
+		for i, reason := range []string{"max_cost_usd", "cancelled"} {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, 40+i, 0, 0, time.UTC))
+			mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: reason}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						return
+					}
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, notFoundBanner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("stop_reason %q: RunTurn: %v, want a terminal stop reason on the recovery continuation to end the turn cleanly", reason, err)
+			}
+			if out.StopReason != reason {
+				t.Fatalf("stop_reason %q: StopReason = %q, want the terminal continuation stop reason recorded verbatim", reason, out.StopReason)
+			}
+			if out.AssistantText != "" {
+				t.Fatalf("stop_reason %q: AssistantText = %q, want the rolled-back banner absent from the finalized answer", reason, out.AssistantText)
+			}
+			texts, _, closes := drv.snapshot()
+			if len(texts) != 2 {
+				t.Fatalf("stop_reason %q: prompt calls = %d, want 2 (initial + the single recovery continuation that hit the terminal stop)", reason, len(texts))
+			}
+			if closes != 0 {
+				t.Fatalf("stop_reason %q: driver closeCount = %d, want 0 (a terminal stop must never detach the live driver)", reason, closes)
+			}
+			var state string
+			if qerr := store.Reader().QueryRowContext(ctx, `SELECT attention_state FROM sessions WHERE id = ?;`, sid).Scan(&state); qerr != nil {
+				t.Fatalf("stop_reason %q: query sessions row %s: %v", reason, sid, qerr)
+			}
+			if state == "errored" {
+				t.Fatalf("stop_reason %q: attention_state = %q, want the terminal stop to end the turn without the errored cleanup", reason, state)
+			}
+		}
+	})
+
+	// S22: permanent-status-code banners wrapped in a leading provider envelope — and JSON
+	// error objects keyed by error_code / status_code — are still permanent failures, so they
+	// are never auto-continued: exactly one session/prompt and the banner preserved verbatim
+	// (review seq:1497).
+	t.Run("S22_WrappedPermanentBannersNeverAutoContinue", func(t *testing.T) {
+		banners := []string{
+			"Error: CANCELLED: request canceled",
+			"API Error: FAILED_PRECONDITION: missing index",
+			`{"error_code":400,"message":"bad"}`,
+			`{"status_code":403,"message":"denied"}`,
+		}
+		for i, raw := range banners {
+			banner := raw
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, 45+2*i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: banner, ToolCalls: 1, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q: RunTurn: %v", banner, err)
+			}
+			texts, _, closes := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("banner %q: prompt calls = %d, want 1 (a wrapped permanent banner must never be auto-continued)", banner, len(texts))
+			}
+			if closes != 0 {
+				t.Fatalf("banner %q: driver closeCount = %d, want 0", banner, closes)
+			}
+			if out.AssistantText != banner {
+				t.Fatalf("banner %q: AssistantText = %q, want the non-recoverable banner preserved verbatim", banner, out.AssistantText)
+			}
+		}
+	})
+
+	// S23: a cancellation that lands during the backoff of the second recovery attempt must
+	// abort the turn with context.Canceled instead of spending the attempt or surfacing the
+	// exhausted-budget error: the context is re-checked immediately after every wait
+	// (review seq:1498).
+	t.Run("S23_CancelBeforeSecondRecoveryAttemptReturnsContextCanceled", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 21, 50, 0, 0, time.UTC))
+		turnCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 1, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}},
+				{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				if idx > 0 {
+					return
+				}
+				streamToolCall(mgr, sid, "tc-1")
+				streamText(mgr, sid, notFoundBanner)
+			},
+		})
+		// The empty first continuation keeps the error-recovery loop alive, so the second
+		// backoff wait is the checkpoint right before attempt 2.
+		waits := 0
+		clock.setOnAfter(func() {
+			waits++
+			if waits == 2 {
+				cancel()
+			}
+		})
+
+		_, err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err == nil {
+			t.Fatal("RunTurn err = nil, want context.Canceled")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("RunTurn err = %v, want context.Canceled", err)
+		}
+		if strings.Contains(err.Error(), "post-tool recovery continuation exhausted") {
+			t.Fatalf("RunTurn err = %v, want cancellation, not the exhausted recovery budget", err)
+		}
+		texts, _, _ := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + the single recovery continuation issued before the cancel)", len(texts))
+		}
+	})
+
+	// S24: a continuation that surfaces a PERMANENT banner (401 UNAUTHENTICATED, 429
+	// RESOURCE_EXHAUSTED quota) must fail the turn even when the continuation was triggered by
+	// an empty_text decision rather than an error recovery: returning err == nil with empty
+	// text would hide a real authentication/quota failure behind a silent success
+	// (review seq:1513/1518/1520).
+	t.Run("S24_PermanentBannerOnEmptyTextContinuationFailsTurnAndMarksSessionErrored", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			banner     string
+			stopReason string
+			streamed   bool
+		}{
+			{name: "streamed_401_end_turn", banner: "\u26a0 UNAUTHENTICATED (code 401): invalid api key", stopReason: "end_turn", streamed: true},
+			{name: "non_streamed_429_error_stop", banner: "\u26a0 RESOURCE_EXHAUSTED (code 429): quota exceeded", stopReason: "error", streamed: false},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 22, i*3, 0, 0, time.UTC))
+			mgr, drv, store, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					// Initial turn: two streamed tool calls and zero text -> empty_text decision.
+					{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: tc.banner, ToolCalls: 2, StopReason: tc.stopReason}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 2, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					switch idx {
+					case 0:
+						streamToolCall(mgr, sid, "tc-1")
+						streamToolCall(mgr, sid, "tc-2")
+					case 1:
+						if tc.streamed {
+							streamText(mgr, sid, tc.banner)
+						}
+					}
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err == nil {
+				t.Fatalf("%s: RunTurn err = nil, want an explicit failure error for the permanent banner %q", tc.name, tc.banner)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 2 {
+				t.Fatalf("%s: prompt calls = %d, want 2 (initial + exactly one continuation, never a retry of a permanent failure)", tc.name, len(texts))
+			}
+			if strings.Contains(out.AssistantText, "UNAUTHENTICATED") || strings.Contains(out.AssistantText, "RESOURCE_EXHAUSTED") {
+				t.Fatalf("%s: AssistantText = %q, want the permanent banner absent", tc.name, out.AssistantText)
+			}
+			assertSessionErrored(t, store, sid)
+		}
+	})
+
+	// S25: the continuation banner candidate must be derived from the tool-call count delta,
+	// not from the post-tool boundary alone. Both a continuation that streams no new tool
+	// (preFollowTextLen == 0 and needSep == false) and one that streams a new tool but reports
+	// its banner only through the non-streamed cres.Text must still be detected and rolled
+	// back instead of being clobbered to an empty candidate (review seq:1519).
+	t.Run("S25_NonStreamedContinuationBannerCandidateIsNeverClobbered", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			streamNewTool bool
+		}{
+			{name: "no_new_tool", streamNewTool: false},
+			{name: "new_tool_no_streamed_text", streamNewTool: true},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 22, 30+i*3, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 2, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: notFoundBanner, ToolCalls: 2, StopReason: "end_turn"}},
+					{res: SessionPromptResult{Text: cleanAnswer, ToolCalls: 2, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					switch idx {
+					case 0:
+						streamToolCall(mgr, sid, "tc-1")
+						streamToolCall(mgr, sid, "tc-2")
+						streamText(mgr, sid, notFoundBanner)
+					case 1:
+						if tc.streamNewTool {
+							streamToolCall(mgr, sid, "tc-3")
+						}
+					case 2:
+						streamText(mgr, sid, cleanAnswer)
+					}
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("%s: RunTurn: %v", tc.name, err)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 3 {
+				t.Fatalf("%s: prompt calls = %d, want 3 (initial + the banner continuation + the final recovery)", tc.name, len(texts))
+			}
+			if strings.Contains(out.AssistantText, "NOT_FOUND") || strings.Contains(out.AssistantText, "404") {
+				t.Fatalf("%s: AssistantText = %q, want the transient 404 banner rolled back", tc.name, out.AssistantText)
+			}
+			if out.AssistantText != cleanAnswer {
+				t.Fatalf("%s: AssistantText = %q, want only the clean recovered answer %q", tc.name, out.AssistantText, cleanAnswer)
+			}
+		}
+	})
+
+	// S26: a driver that streams tool_call updates with ZERO streamed text and delivers a
+	// permanent banner only through the non-streamed res.Text snapshot must not be
+	// auto-continued, not even with an explicit error stop reason (review seq:1514).
+	t.Run("S26_NonStreamedPermanentBannerInResTextBlocksExplicitErrorContinuation", func(t *testing.T) {
+		const banner = "\u26a0 UNAUTHENTICATED (code 401): invalid api key"
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 23, 10, 0, 0, time.UTC))
+		mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+			steps: []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: banner, ToolCalls: 1, StopReason: "error"}},
+				{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+			},
+			stream: func(mgr *WorkerManager, sid string, idx int) {
+				if idx > 0 {
+					return
+				}
+				// Tool step streamed, zero agent_message_chunk frames: the whole assistant
+				// text arrives only through the non-streamed res.Text snapshot.
+				streamToolCall(mgr, sid, "tc-1")
+			},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		texts, _, closes := drv.snapshot()
+		if len(texts) != 1 {
+			t.Fatalf("prompt calls = %d, want 1 (a non-streamed permanent banner must block the explicit-error continuation)", len(texts))
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+		if out.AssistantText != banner {
+			t.Fatalf("AssistantText = %q, want the non-recoverable banner preserved verbatim", out.AssistantText)
+		}
+	})
+
+	// S27: the JSON status-field matcher must also recognize the "status_code" key, so JSON
+	// banners such as {"error":{"status_code":"CANCELLED",...}} are classified as permanent
+	// and never auto-continued (review seq:1521).
+	t.Run("S27_JSONStatusCodeKeyPermanentBannersNeverAutoContinue", func(t *testing.T) {
+		cases := []struct {
+			banner     string
+			stopReason string
+		}{
+			{banner: `{"error":{"status_code":"CANCELLED","message":"canceled"}}`, stopReason: "end_turn"},
+			{banner: `{"error":{"status_code":"CANCELLED","message":"canceled"}}`, stopReason: "error"},
+			{banner: `{"error":{"status_code":"CANCELED","message":"canceled"}}`, stopReason: "end_turn"},
+			{banner: `{"error":{"status_code":"UNAUTHENTICATED","message":"invalid api key"}}`, stopReason: "end_turn"},
+		}
+		for i, tc := range cases {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 23, 20+i, 0, 0, time.UTC))
+			mgr, drv, _, _, sid := newBannerRun(t, clock, bannerRunOpts{
+				steps: []scriptedContinuationStep{
+					{res: SessionPromptResult{Text: tc.banner, ToolCalls: 1, StopReason: tc.stopReason}},
+					{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+				},
+				stream: func(mgr *WorkerManager, sid string, idx int) {
+					if idx > 0 {
+						return
+					}
+					streamToolCall(mgr, sid, "tc-1")
+					streamText(mgr, sid, tc.banner)
+				},
+			})
+
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("banner %q (%s): RunTurn: %v", tc.banner, tc.stopReason, err)
+			}
+			texts, _, closes := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("banner %q (%s): prompt calls = %d, want 1 (a status_code JSON permanent banner must never be auto-continued)", tc.banner, tc.stopReason, len(texts))
+			}
+			if closes != 0 {
+				t.Fatalf("banner %q (%s): driver closeCount = %d, want 0", tc.banner, tc.stopReason, closes)
+			}
+			if out.AssistantText != tc.banner {
+				t.Fatalf("banner %q (%s): AssistantText = %q, want the non-recoverable banner preserved verbatim", tc.banner, tc.stopReason, out.AssistantText)
+			}
 		}
 	})
 }

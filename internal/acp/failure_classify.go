@@ -239,6 +239,10 @@ var engineErrorBannerPrefixes = []string{
 	"subprocess exited",
 	"worker crashed",
 	"engine crashed",
+	// agy-acp renders mid-turn executor failures as assistant text instead of surfacing
+	// them as a transport error.
+	"agent execution terminated due to error",
+	"agent stopped with an error",
 }
 
 // detectInlineFatalBanner reports whether the assistant text is purely a fatal provider
@@ -322,6 +326,92 @@ func hasEngineStatusCodePrefix(firstUpper string) bool {
 	return false
 }
 
+// recoverablePostToolErrorPrefixes are the provider/transport/executor prefixes that mark a
+// standalone transient error banner emitted as assistant text after a tool loop. The
+// generic "error:"/"failed:"/"failure:" wording is deliberately absent: a concise valid
+// post-tool answer such as "Failed: 2 unit tests failed in package config." or
+// "Error: port 8080 is already bound by nginx." must never be mistaken for a banner.
+var recoverablePostToolErrorPrefixes = []string{
+	"agent execution terminated due to error",
+	"agent stopped with an error",
+	"transport error",
+	"api error",
+	"api_error",
+	"upstream api error",
+	"provider error",
+	"rpc error",
+	"stream disconnected",
+	"stream closed",
+	"stream error",
+	"stream interrupted",
+	"unexpected eof",
+	"eof:",
+	"connection reset",
+	"connection refused",
+	"connection closed",
+	"connection aborted",
+	"broken pipe",
+	"internal server error",
+	"service unavailable",
+	"bad gateway",
+	"gateway timeout",
+	"overloaded_error",
+	"overloaded:",
+	"process exited",
+	"subprocess exited",
+	"worker crashed",
+	"engine crashed",
+}
+
+// postToolHTTPEnvelopeRE matches an HTTP status envelope on the first line, including
+// versioned envelopes such as "HTTP/1.1 503 Service Unavailable" or "HTTP/2 502".
+var postToolHTTPEnvelopeRE = regexp.MustCompile(
+	`^(?:error|err|http(?:/\d+(?:\.\d+)?)?|status|code)\s*[:=]?\s*(?:4\d\d|5\d\d)\b`)
+
+// looksLikeRecoverablePostToolErrorBanner reports whether text is a standalone transient
+// provider/transport/executor error banner that an in-place post-tool continuation may
+// recover from. Unlike looksLikeEngineErrorBanner it never accepts the generic
+// "error:"/"failed:"/"failure:" prefixes directly; a leading "error:" is only honoured when
+// the remainder is itself a strict banner, so "Error: transport error (NotFound, HTTP 404)"
+// and "Error: HTTP/1.1 503 Service Unavailable" match while
+// "Error: port 8080 is already bound by nginx." does not.
+func looksLikeRecoverablePostToolErrorBanner(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if isJSONErrorEnvelope(trimmed) {
+		return true
+	}
+	first := trimmed
+	if idx := strings.IndexByte(trimmed, '\n'); idx >= 0 {
+		first = trimmed[:idx]
+	}
+	first = strings.TrimSpace(first)
+	if first == "" || len(first) > maxInlineErrorBannerFirstLineBytes {
+		return false
+	}
+	if hasEngineStatusCodePrefix(strings.ToUpper(first)) {
+		return true
+	}
+	lower := strings.ToLower(first)
+	if postToolHTTPEnvelopeRE.MatchString(lower) || engineStatusPhraseRE.MatchString(lower) {
+		return true
+	}
+	for _, p := range recoverablePostToolErrorPrefixes {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "error:") {
+		rest := strings.TrimSpace(first[len("error:"):])
+		if rest != "" && looksLikeRecoverablePostToolErrorBanner(rest) {
+			return true
+		}
+	}
+	return false
+}
+
 // isJSONErrorEnvelope reports whether trimmed is a JSON error envelope object.
 func isJSONErrorEnvelope(trimmed string) bool {
 	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
@@ -374,4 +464,247 @@ func scrubEngineFailureReason(raw string) string {
 	scrubbed := procutil.ScrubSecrets(strings.TrimSpace(raw))
 	scrubbed = strings.Join(strings.Fields(scrubbed), " ")
 	return procutil.TruncateUTF8Bytes(scrubbed, maxEngineFailureReasonBytes)
+}
+
+// engineNonRecoverableBannerNeedles identify permanent failure signatures (quota/credits,
+// authentication, permission, client error) that must never be auto-continued. Transient
+// mid-flight failures (HTTP 404/NOT_FOUND, UNAVAILABLE, INTERNAL, ABORTED, UNKNOWN,
+// DEADLINE_EXCEEDED, DATA_LOSS, 5xx, transport errors, stream disconnects) are deliberately
+// absent: those are the cases an in-place continuation is meant to recover from.
+var engineNonRecoverableBannerNeedles = []string{
+	"ai credits",
+	"credits balance",
+	"unauthenticated",
+	"permission_denied",
+	"permission denied",
+	"invalid_argument",
+	"authentication_error",
+	"invalid_request_error",
+	"invalid api key",
+	"authentication failed",
+	"unauthorized",
+	"not logged in",
+	"forbidden",
+	"bad request",
+	"failed_precondition",
+	"unimplemented",
+	"out_of_range",
+	"already_exists",
+}
+
+// engineNonRecoverableRateNeedles identify explicit rate-limit/quota wording in an inline
+// banner. A bare "429" substring is deliberately absent: it false-positives on trace ids
+// ("0x4291abc") and durations ("4291ms").
+var engineNonRecoverableRateNeedles = []string{
+	"rate limit",
+	"rate_limit",
+	"ratelimit",
+	"too many requests",
+	"resource_exhausted",
+	"quota exceeded",
+	"quota_exhausted",
+	"quota exhausted",
+	"insufficient_quota",
+}
+
+// enginePermanentStatusCodeWords are the canonical gRPC/provider status code words that
+// describe a permanent failure and must never be auto-continued.
+var enginePermanentStatusCodeWords = []string{
+	"CANCELLED",
+	"CANCELED",
+	"FAILED_PRECONDITION",
+	"UNIMPLEMENTED",
+	"OUT_OF_RANGE",
+	"ALREADY_EXISTS",
+	"INVALID_ARGUMENT",
+	"PERMISSION_DENIED",
+	"UNAUTHENTICATED",
+	"RESOURCE_EXHAUSTED",
+	"AUTHENTICATION_ERROR",
+	"INVALID_REQUEST_ERROR",
+	"RATE_LIMIT_ERROR",
+}
+
+// enginePermanentJSONStatusRE matches a JSON status field carrying a permanent status word,
+// for example {"status": "PERMISSION_DENIED"}, {"status_code": "CANCELLED"}, or
+// {"code": "INVALID_ARGUMENT"}.
+var enginePermanentJSONStatusRE = regexp.MustCompile(
+	`(?i)"(?:status|status_code|code|error_code|error_type|type)"\s*:\s*"(?:cancelled|canceled|` +
+		`failed_precondition|unimplemented|out_of_range|already_exists|invalid_argument|` +
+		`permission_denied|unauthenticated|resource_exhausted|authentication_error|` +
+		`invalid_request_error|rate_limit_error)"`)
+
+// engineNonRecoverableCodeRE matches a leading or inline HTTP/status envelope carrying a
+// permanent client error code (400/401/403/429), including versioned envelopes
+// ("HTTP/1.1 403 Forbidden") and JSON fields (`"code": 429`). 404 and 5xx codes are
+// excluded on purpose, and a bare 429 inside a trace id or duration never matches because
+// the code must be both keyword-prefixed and word-boundary terminated.
+var engineNonRecoverableCodeRE = regexp.MustCompile(
+	`(?i)(?:^|[\s({\["'_])(?:http(?:/\d+(?:\.\d+)?)?|error|err|status|code)"?\s*[:=]?\s*"?\s*(?:400|401|403|429)\b`)
+
+// engineNonRecoverableParenCodeRE matches a parenthesised permanent client error code such
+// as "(400)", "(401)", "error (403)", or "(429)".
+var engineNonRecoverableParenCodeRE = regexp.MustCompile(
+	`(?i)\(\s*(?:400|401|403|429)\s*\)`)
+
+// engineNonRecoverablePhraseRE matches "<code> <reason phrase>" word-boundary phrases for
+// the same permanent client error codes.
+var engineNonRecoverablePhraseRE = regexp.MustCompile(
+	`(?i)\b(?:400\s+bad\s+request|401\s+unauthorized|403\s+forbidden|429\s+too\s+many\s+requests)\b`)
+
+// hasPermanentStatusCodePrefix reports whether an upper-cased first line starts with a
+// permanent gRPC/provider status code word followed by an envelope delimiter.
+func hasPermanentStatusCodePrefix(firstUpper string) bool {
+	for _, code := range enginePermanentStatusCodeWords {
+		if !strings.HasPrefix(firstUpper, code) {
+			continue
+		}
+		rest := strings.TrimSpace(firstUpper[len(code):])
+		if rest == "" || strings.HasPrefix(rest, "(") || strings.HasPrefix(rest, ":") {
+			return true
+		}
+	}
+	return false
+}
+
+// permanentStatusCodeWrapperPrefixes are the leading wrapper envelopes that may wrap a
+// permanent status code word, for example "Error: CANCELLED: request canceled" or
+// "API Error: FAILED_PRECONDITION: ...". They are stripped recursively before the
+// permanent-status-code-prefix check so a wrapped permanent banner is still detected.
+var permanentStatusCodeWrapperPrefixes = []string{
+	"upstream api error:",
+	"provider error:",
+	"api error:",
+	"rpc error:",
+	"error:",
+}
+
+// stripPermanentStatusCodeWrappers recursively strips leading wrapper prefixes such as
+// "error:" or "api error:" from an already lower-cased banner first line.
+func stripPermanentStatusCodeWrappers(firstLower string) string {
+	for {
+		stripped := false
+		for _, p := range permanentStatusCodeWrapperPrefixes {
+			if strings.HasPrefix(firstLower, p) {
+				firstLower = strings.TrimSpace(firstLower[len(p):])
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			return firstLower
+		}
+	}
+}
+
+// isNonRecoverableInlineBanner reports whether an inline banner body describes a permanent
+// failure (rate limit, quota/credits, authentication, permission, or a 400/401/403/429
+// client error) that must never be auto-continued.
+func isNonRecoverableInlineBanner(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, needle := range engineNonRecoverableRateNeedles {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	for _, needle := range engineNonRecoverableBannerNeedles {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	first := low
+	if idx := strings.IndexByte(low, '\n'); idx >= 0 {
+		first = strings.TrimSpace(low[:idx])
+	}
+	if hasPermanentStatusCodePrefix(strings.ToUpper(stripPermanentStatusCodeWrappers(first))) {
+		return true
+	}
+	if enginePermanentJSONStatusRE.MatchString(low) {
+		return true
+	}
+	if engineNonRecoverableCodeRE.MatchString(trimmed) {
+		return true
+	}
+	if engineNonRecoverableParenCodeRE.MatchString(trimmed) {
+		return true
+	}
+	return engineNonRecoverablePhraseRE.MatchString(low)
+}
+
+// isRecoverableInlinePostToolBanner reports whether text is a standalone transient inline
+// engine/provider error banner emitted as assistant text (for example agy-acp rendering
+// "⚠ NOT_FOUND (code 404): Requested entity was not found." or "Agent execution terminated
+// due to error." after a tool loop) that an in-place continuation may recover from. It
+// returns the scrubbed banner reason when it matches. Substantive prose, multi-paragraph
+// reports, and permanent/quota/auth banners are always rejected.
+func isRecoverableInlinePostToolBanner(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return "", false
+	}
+	body := trimmed
+	if inner, ok := trimEmojiBannerPrefix(trimmed); ok {
+		// An emoji warning marker is not enough on its own: the body must still be a tight
+		// error envelope carrying a known transient engine/provider error signature, so prose
+		// such as "⚠ Warning: confirmed token comparison defect" is never treated as a banner.
+		if inner == "" || !isTightErrorEnvelope(inner) || !looksLikeRecoverablePostToolErrorBanner(inner) {
+			return "", false
+		}
+		body = inner
+	} else {
+		if !isTightErrorEnvelope(trimmed) {
+			return "", false
+		}
+		// The strict helper (never looksLikeEngineErrorBanner) keeps generic "error:"/"failed:"
+		// prefixes out of the decision: a concise valid post-tool answer such as
+		// "Failed: 2 unit tests failed in package config." is not a banner.
+		if _, poison := DetectInlineAPIError(trimmed); !poison && !looksLikeRecoverablePostToolErrorBanner(trimmed) {
+			return "", false
+		}
+	}
+	if isNonRecoverableInlineBanner(body) {
+		return "", false
+	}
+	return scrubEngineFailureReason(trimmed), true
+}
+
+// looksLikePermanentPostToolErrorBanner reports whether trimmed (or its emoji-stripped
+// inner body) carries any recognized error banner signature: a transient post-tool banner, a
+// generic engine error banner, or an inline API error token.
+func looksLikePermanentPostToolErrorBanner(trimmed string) bool {
+	if looksLikeRecoverablePostToolErrorBanner(trimmed) || looksLikeEngineErrorBanner(trimmed) {
+		return true
+	}
+	_, poison := DetectInlineAPIError(trimmed)
+	return poison
+}
+
+// isPermanentInlinePostToolBanner reports whether text is a standalone permanent inline
+// error banner (quota/credits, authentication, permission, or a 400/401/403/429/CANCELLED/
+// FAILED_PRECONDITION client error) rendered as assistant text. The tight-envelope and
+// recognized-banner-signature gates mirror isRecoverableInlinePostToolBanner, so prose that
+// merely mentions an error never matches, while the permanent verdict comes from
+// isNonRecoverableInlineBanner. An explicit error stop reason must never auto-continue one
+// of these banners.
+func isPermanentInlinePostToolBanner(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	body := trimmed
+	if inner, ok := trimEmojiBannerPrefix(trimmed); ok {
+		if inner == "" || !isTightErrorEnvelope(inner) || !looksLikePermanentPostToolErrorBanner(inner) {
+			return false
+		}
+		body = inner
+	} else {
+		if !isTightErrorEnvelope(trimmed) || !looksLikePermanentPostToolErrorBanner(trimmed) {
+			return false
+		}
+	}
+	return isNonRecoverableInlineBanner(body)
 }
