@@ -103,19 +103,27 @@
   }
 
   function positionPopover(host, opts) {
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
+    const vv = window.visualViewport;
+    // Only trust the visual viewport when it is non-degenerate and not pinch-zoomed:
+    // a zoomed vv.offsetLeft/offsetTop pairing would drag popovers off-screen.
+    const useVV = Boolean(vv && vv.width > 0 && vv.height > 0 && !(Number(vv.scale || 1) > 1.05));
+    const pad = 8;
+    const minX = useVV ? Math.round(Number(vv.offsetLeft || 0)) + pad : pad;
+    const minY = useVV ? Math.round(Number(vv.offsetTop || 0)) + pad : pad;
+    const vw = useVV ? vv.width : (window.innerWidth || 1280);
+    const vh = useVV ? vv.height : (window.innerHeight || 800);
+    const maxRight = (useVV ? Math.round(Number(vv.offsetLeft || 0) + vw) : vw) - pad;
+    const maxBottom = (useVV ? Math.round(Number(vv.offsetTop || 0) + vh) : vh) - pad;
     host.hidden = false;
     host.style.left = '0px';
     host.style.top = '0px';
     const hr = typeof host.getBoundingClientRect === 'function'
       ? host.getBoundingClientRect()
       : { width: opts.width || 240, height: 220 };
-    const pad = 8;
     const hW = hr.width || opts.width || 240;
     const hH = hr.height || 220;
-    let x = pad;
-    let y = pad;
+    let x = minX;
+    let y = minY;
 
     if (opts.point) {
       x = opts.point.x;
@@ -127,15 +135,15 @@
       const preferTop = placement.startsWith('top');
       x = alignEnd ? (ar.right - hW) : ar.left;
       y = preferTop ? (ar.top - hH - 6) : (ar.bottom + 6);
-      if (!preferTop && y + hH > vh - pad) {
+      if (!preferTop && y + hH > maxBottom) {
         y = ar.top - hH - 6;
-      } else if (preferTop && y < pad) {
+      } else if (preferTop && y < minY) {
         y = ar.bottom + 6;
       }
     }
 
-    x = Math.max(pad, Math.min(x, vw - hW - pad));
-    y = Math.max(pad, Math.min(y, vh - hH - pad));
+    x = Math.max(minX, Math.min(x, Math.max(minX, maxRight - hW)));
+    y = Math.max(minY, Math.min(y, Math.max(minY, maxBottom - hH)));
     host.style.left = `${Math.round(x)}px`;
     host.style.top = `${Math.round(y)}px`;
   }

@@ -23502,3 +23502,522 @@ function assertNoUnsafeMarkup(label, html) {
 `
 	runEmbeddedSPAScriptHarness(t, "wave5_dom_safety_i18n_rewind_harness", harness)
 }
+
+func TestWebSPAMobileResponsiveFixes(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	cssBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+	indexHTMLBytes, err := fs.ReadFile(staticFS, "index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	indexHTML := string(indexHTMLBytes)
+
+	// mediaBlock returns the full text of the @media block whose header matches
+	// (including nested braces), failing when the header is missing.
+	mediaBlock := func(header string) string {
+		t.Helper()
+		idx := strings.Index(cleanCSS, header)
+		if idx < 0 {
+			t.Fatalf("app.css missing %q block", header)
+		}
+		depth := 0
+		opened := false
+		for i := idx; i < len(cleanCSS); i++ {
+			switch cleanCSS[i] {
+			case '{':
+				depth++
+				opened = true
+			case '}':
+				depth--
+				if opened && depth == 0 {
+					return cleanCSS[idx : i+1]
+				}
+			}
+		}
+		t.Fatalf("app.css %q block is unterminated", header)
+		return ""
+	}
+
+	// ruleHeaderPattern matches selector only as a complete rule header: the
+	// selector must sit on a rule boundary (start of scope, or directly after a
+	// '{', '}' or ';') and be followed by the opening brace. Loose substring
+	// matching would let '#file-resizer' match '#file-drawer-resizer' and let
+	// '.modal-title' match '.modal-title .close-btn', silently passing on stale
+	// or unrelated rules.
+	ruleHeaderPattern := func(selector string) string {
+		return `(?:^|[{;}])\s*` + regexp.QuoteMeta(selector) + `\s*\{`
+	}
+
+	// ruleIndex returns the byte offset of the first exact rule header for
+	// selector inside scope, or -1 when the rule is absent.
+	ruleIndex := func(scope, selector string) int {
+		t.Helper()
+		loc := regexp.MustCompile(ruleHeaderPattern(selector)).FindStringIndex(scope)
+		if loc == nil {
+			return -1
+		}
+		return loc[0]
+	}
+
+	// ruleBody returns the declaration block of the first exact rule for selector in scope.
+	ruleBody := func(scope, selector string) string {
+		t.Helper()
+		re := regexp.MustCompile(`(?s)` + ruleHeaderPattern(selector) + `([^}]*)\}`)
+		m := re.FindStringSubmatch(scope)
+		if m == nil {
+			t.Fatalf("app.css missing declaration block for %q", selector)
+		}
+		return m[1]
+	}
+
+	requireDecl := func(scope, selector, decl, why string) {
+		t.Helper()
+		body := ruleBody(scope, selector)
+		if !strings.Contains(body, decl) {
+			t.Fatalf("app.css %q must declare %q (%s); got %q", selector, decl, why, body)
+		}
+	}
+
+	block760 := mediaBlock("@media (max-width: 760px)")
+	block640 := mediaBlock("@media (max-width: 640px)")
+	blockTablet := mediaBlock("@media (max-width: 1024px) and (min-width: 641px)")
+
+	// Shell height tracks the visual viewport instead of a static 100dvh.
+	requireDecl(cleanCSS, ".app-shell", "var(--app-h, 100dvh)", "phone shell height follows the visual viewport")
+	// Header project name truncates, header actions keep their intrinsic width.
+	requireDecl(cleanCSS, ".hdr-proj-name", "text-overflow: ellipsis", "long project names truncate in the header")
+	requireDecl(cleanCSS, ".hdr-right", "flex-shrink: 0", "header actions must not be squeezed by a long project name")
+	// Swarm run pills clip, truncate their title, and keep progress intact.
+	requireDecl(cleanCSS, ".swarm-run-pill", "overflow: hidden", "run pills must clip overflowing content")
+	requireDecl(cleanCSS, `.swarm-run-pill [data-pill-slot="title"]`, "text-overflow: ellipsis", "run pill titles truncate")
+	requireDecl(cleanCSS, `.swarm-run-pill [data-pill-slot="progress"]`, "flex-shrink: 0", "run pill progress never collapses")
+	requireDecl(cleanCSS, `.swarm-run-pill [data-pill-slot="progress"]`, "white-space: nowrap", "run pill progress stays on one line")
+	// Inline swarm card meta wraps at whitespace boundaries instead of forcing a
+	// nowrap row; overflow-wrap: normal keeps intact numeric tokens unbroken.
+	inlineSwarmMeta := ruleBody(cleanCSS, `.inline-swarm-card [data-inline-swarm-slot="meta"]`)
+	if regexp.MustCompile(`white-space:\s*nowrap`).MatchString(inlineSwarmMeta) {
+		t.Fatalf(`app.css .inline-swarm-card [data-inline-swarm-slot="meta"] must not use white-space: nowrap; got %q`, inlineSwarmMeta)
+	}
+	requireDecl(cleanCSS, `.inline-swarm-card [data-inline-swarm-slot="meta"]`, "white-space: normal", "inline swarm meta wraps at space boundaries")
+	requireDecl(cleanCSS, `.inline-swarm-card [data-inline-swarm-slot="meta"]`, "overflow-wrap: normal", "inline swarm meta keeps numeric tokens intact")
+	requireDecl(block760, ".swarm-run-pill", "flex: 0 0 auto", "run pills scroll horizontally on narrow viewports")
+	requireDecl(block760, ".swarm-run-pill", "max-width:", "run pills are width-capped on narrow viewports")
+	// Long mono tokens wrap, and drop to their own row on phones.
+	requireDecl(cleanCSS, ".meta-mono", "overflow-wrap: anywhere", "long mono tokens wrap instead of overflowing")
+	requireDecl(block640, ".surface-row-top > .meta-mono", "flex: 1 1 100%", "meta line drops to its own row on phones")
+	// Swarm disclosure keeps a real 44px touch target and an ::after indicator.
+	requireDecl(cleanCSS, ".swarm-details", "display: block", "swarm disclosure stays a block <details>")
+	requireDecl(cleanCSS, ".swarm-details > summary", "min-height: 44px", "swarm disclosure keeps a 44px touch target")
+	requireDecl(cleanCSS, ".swarm-details > summary::after", "content:", "swarm disclosure renders an ::after indicator")
+	// Inline flow titles wrap and break long tokens.
+	requireDecl(cleanCSS, ".inline-flow-title", "flex-wrap: wrap", "inline flow titles wrap")
+	requireDecl(cleanCSS, ".inline-flow-title", "overflow-wrap: anywhere", "inline flow titles break long tokens")
+	// File viewer header grows when its contents wrap instead of pinning 46px.
+	requireDecl(cleanCSS, ".fv-head", "min-height: 46px", "file viewer header keeps its minimum touch height")
+	requireDecl(cleanCSS, ".fv-head", "height: auto", "file viewer header grows when wrapping")
+	requireDecl(cleanCSS, ".fv-head", "flex-wrap: wrap", "file viewer header wraps instead of clipping")
+	if fvHead := ruleBody(cleanCSS, ".fv-head"); regexp.MustCompile(`(?:^|[^-])height:\s*46px`).MatchString(fvHead) {
+		t.Fatalf("app.css .fv-head must not pin a fixed height: 46px; got %q", fvHead)
+	}
+	// Modal titles wrap and stack their action row on phones.
+	requireDecl(cleanCSS, ".modal-title", "flex-wrap: wrap", "modal titles wrap on narrow viewports")
+	requireDecl(block640, ".modal-title .btn-row", "width: 100%", "modal title actions stack on phones")
+	requireDecl(block640, ".modal-title .btn-row", "justify-content: flex-end", "stacked modal title actions stay right-aligned")
+	// The close button keeps its intentional desktop negative right margin for
+	// optical alignment, but the tablet and phone blocks must clear it: a
+	// negative right margin widens scrollWidth beyond clientWidth and makes
+	// .modal-box (overflow-y: auto) scroll horizontally on narrow viewports.
+	if closeBtn := ruleBody(cleanCSS, ".modal-title .close-btn"); !regexp.MustCompile(`margin-right:\s*-\d`).MatchString(closeBtn) {
+		t.Fatalf("app.css .modal-title .close-btn must keep its desktop negative right margin; got %q", closeBtn)
+	}
+	requireDecl(blockTablet, ".modal-title .close-btn", "margin-right: 0", "tablet modal titles clear the negative close-button margin")
+	requireDecl(block640, ".modal-title .close-btn", "margin-right: 0", "phone modal titles clear the negative close-button margin")
+	if closeIdx, tabletStart := ruleIndex(cleanCSS, ".modal-title .close-btn"), strings.Index(cleanCSS, "@media (max-width: 1024px) and (min-width: 641px)"); closeIdx < 0 || tabletStart < 0 || closeIdx >= tabletStart {
+		t.Fatalf("app.css base .modal-title .close-btn rule (offset %d) must precede the tablet media block (offset %d) so the margin-right: 0 override wins the cascade", closeIdx, tabletStart)
+	}
+	// Settings rows stack on phones.
+	requireDecl(block640, ".settings-model-tier", "flex-direction: column", "model tier rows stack on phones")
+	requireDecl(block640, ".settings-plugin-card", "flex-direction: column", "plugin cards stack on phones")
+	// The base passkey input rule must precede the phone media block, otherwise
+	// the later base declaration (flex: 1 1 200px; min-width: 160px) shadows the
+	// phone override and the passkey rows overflow.
+	phoneBlockIdx := strings.Index(cleanCSS, "@media (max-width: 640px)")
+	if phoneBlockIdx < 0 {
+		t.Fatalf("app.css missing the phone @media (max-width: 640px) block")
+	}
+	passkeyBaseIdx := ruleIndex(cleanCSS, ".settings-passkey-input")
+	if passkeyBaseIdx < 0 {
+		t.Fatalf("app.css missing the base .settings-passkey-input rule")
+	}
+	if passkeyBaseIdx >= phoneBlockIdx {
+		t.Fatalf("app.css base .settings-passkey-input rule (offset %d) must precede the phone @media (max-width: 640px) block (offset %d) so the phone override is not shadowed", passkeyBaseIdx, phoneBlockIdx)
+	}
+	requireDecl(block640, ".settings-passkey-input", "min-width: 0", "phone passkey inputs may shrink inside their row")
+	requireDecl(block640, ".settings-passkey-input", "flex: 1 1 100%", "phone passkey inputs take the full row")
+	// Phone swarm view drops the stable scrollbar gutter that caused jitter.
+	requireDecl(block640, "#view-swarm > .page-scroll", "scrollbar-gutter: auto", "phone swarm view drops the stable gutter")
+	// Tablet file drawer overlays the workspace instead of squeezing it, and the
+	// hidden splitter must be the real markup id (#file-drawer-resizer), not the
+	// stale #file-resizer id that never matched any element.
+	requireDecl(blockTablet, ".file-drawer", "position: absolute", "tablet file drawer overlays the workspace")
+	requireDecl(blockTablet, "#file-drawer-resizer", "display: none !important", "tablet overlay hides the file drawer resizer")
+	if stale := ruleIndex(cleanCSS, "#file-resizer"); stale >= 0 {
+		t.Fatalf("app.css still targets the stale #file-resizer id (offset %d); the markup id is #file-drawer-resizer", stale)
+	}
+	if !strings.Contains(indexHTML, `id="file-drawer-resizer"`) {
+		t.Fatalf(`index.html must keep the workspace file drawer splitter markup id="file-drawer-resizer"`)
+	}
+	// Popover height is capped to the visible viewport, not the layout viewport.
+	requireDecl(cleanCSS, ".popover-menu", "var(--app-h, 100dvh)", "popovers are capped to the visible viewport height")
+
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList(onToggle) {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (typeof onToggle === 'function') onToggle(x);
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x);
+      return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeStyle() {
+  return { setProperty() {}, removeProperty() {}, getPropertyValue() { return ''; } };
+}
+
+// Write counters so the test can prove updateOSKState() caches its last DOM
+// writes instead of thrashing --app-h / osk-open on every visualViewport event.
+let appHWriteCount = 0;
+let appHRemoveCount = 0;
+let oskToggleCount = 0;
+
+const rootStyleProps = new Map();
+const rootStyle = {
+  setProperty(name, val) {
+    if (String(name) === '--app-h') appHWriteCount++;
+    rootStyleProps.set(String(name), String(val));
+  },
+  removeProperty(name) {
+    if (String(name) === '--app-h') appHRemoveCount++;
+    rootStyleProps.delete(String(name));
+  },
+  getPropertyValue(name) { return rootStyleProps.has(String(name)) ? rootStyleProps.get(String(name)) : ''; }
+};
+
+const bodyNode = {
+  classList: makeClassList((cls) => { if (cls === 'osk-open') oskToggleCount++; }),
+  style: makeStyle()
+};
+const documentElementNode = { style: rootStyle, classList: makeClassList(), dataset: {} };
+
+function makeEl(id, tag = 'div') {
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: makeStyle(), dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 150, clientWidth: 400,
+    _rect: { left: 0, right: 100, top: 0, bottom: 100, width: 100, height: 100 },
+    classList: makeClassList(), className: '', isConnected: true,
+    addEventListener() {}, removeEventListener() {}, focus() {}, click() {}, blur() {},
+    setAttribute() {}, removeAttribute() {}, getAttribute() { return null; }, hasAttribute() { return false; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return this._rect; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj,
+  text: async () => JSON.stringify(obj)
+});
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} send() {} },
+  IntersectionObserver: class FakeIO { observe() {} unobserve() {} disconnect() {} },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0, active_swarms: 0 },
+        quota: [], offload_leases: [], swarms: [],
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 3
+      });
+    }
+    if (url === '/api/v1/ops') {
+      return makeResp(200, { incidents: [], reversible_facts: [], scheduled_jobs: [], engine_inspector: {}, knowledge_flags: {} });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: documentElementNode,
+    body: bodyNode,
+    activeElement: null,
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {}
+  },
+  window: {
+    innerWidth: 390, innerHeight: 844,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {}, pushState() {} },
+    visualViewport: { width: 390, height: 844, offsetLeft: 0, offsetTop: 0, scale: 1, addEventListener() {} },
+    addEventListener() {},
+    removeEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const sp of scriptFiles) {
+  vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+}
+
+const AceLab = ctx.window.AceLab;
+const flush = async (ticks = 12) => {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+};
+const appH = () => (rootStyleProps.has('--app-h') ? rootStyleProps.get('--app-h') : undefined);
+const oskOpen = () => bodyNode.classList.contains('osk-open');
+
+(async () => {
+  await flush(12);
+  assert.strictEqual(typeof AceLab.updateOSKState, 'function', 'updateOSKState must be exported on AceLab');
+  assert.strictEqual(AceLab.isPhoneViewport(), true, '390px wide viewport must count as a phone viewport');
+
+  // Phone resting viewport: --app-h mirrors visualViewport.height and no keyboard is detected.
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '844px', '--app-h must mirror the resting visualViewport height in px');
+  assert.strictEqual(oskOpen(), false, 'osk-open must stay false at the resting phone viewport');
+
+  // iOS Safari: visualViewport shrinks while window.innerHeight stays at 844.
+  ctx.window.visualViewport.height = 500;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '500px', '--app-h must follow a visualViewport-only shrink (iOS keyboard)');
+  assert.strictEqual(oskOpen(), true, 'osk-open must turn on when only visualViewport shrinks');
+
+  // Keyboard hidden again: both values return to the resting baseline.
+  ctx.window.visualViewport.height = 844;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '844px', '--app-h must return to the resting height once the keyboard hides');
+  assert.strictEqual(oskOpen(), false, 'osk-open must clear once the keyboard hides');
+
+  // updateOSKState() runs on every scroll/resize frame, so repeated events with
+  // unchanged metrics must not re-write --app-h or re-toggle osk-open.
+  const appHWritesBefore = appHWriteCount;
+  const oskTogglesBefore = oskToggleCount;
+  AceLab.updateOSKState();
+  AceLab.updateOSKState();
+  assert.strictEqual(appHWriteCount, appHWritesBefore, 'updateOSKState must skip redundant --app-h writes when the height is unchanged');
+  assert.strictEqual(oskToggleCount, oskTogglesBefore, 'updateOSKState must skip redundant osk-open toggles when the state is unchanged');
+
+  // Pinch-zoom (WCAG 1.4.4): a zoomed visualViewport reports a smaller height and
+  // an offset, which must never be rendered as an on-screen keyboard.
+  ctx.window.innerWidth = 390;
+  ctx.window.innerHeight = 844;
+  ctx.window.visualViewport.width = 390;
+  ctx.window.visualViewport.height = 422;
+  ctx.window.visualViewport.scale = 2;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), undefined, '--app-h must be removed while pinch-zoomed (visualViewport.scale > 1.05)');
+  assert.strictEqual(oskOpen(), false, 'osk-open must stay false while pinch-zoomed');
+
+  // Zoom released: the resting metrics are restored.
+  ctx.window.visualViewport.scale = 1;
+  ctx.window.visualViewport.height = 844;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '844px', '--app-h must resync to the visual viewport once pinch-zoom ends');
+  assert.strictEqual(oskOpen(), false, 'osk-open must stay false once pinch-zoom ends');
+
+  // Android Chrome with the composer focused: both innerHeight and
+  // visualViewport shrink from the resting 844 baseline, which is a real OSK.
+  const fakeTextarea = makeEl('chat-in', 'textarea');
+  ctx.document.activeElement = fakeTextarea;
+  ctx.window.innerHeight = 520;
+  ctx.window.visualViewport.height = 520;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '520px', '--app-h must follow the shrunken visualViewport height');
+  assert.strictEqual(oskOpen(), true, 'osk-open must turn on when innerHeight and visualViewport both shrink under a focused editable');
+
+  // The same shrink with no focused editable element is a browser-chrome resize,
+  // not an OSK: it must not open the composer offset and must re-sync the baseline.
+  ctx.document.activeElement = null;
+  ctx.window.innerHeight = 844;
+  ctx.window.visualViewport.height = 844;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '844px', '--app-h must return to the resting height before the baseline re-sync check');
+  assert.strictEqual(oskOpen(), false, 'osk-open must clear once the keyboard closes');
+
+  ctx.window.innerHeight = 600;
+  ctx.window.visualViewport.height = 600;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), '600px', '--app-h must follow a non-OSK window resize');
+  assert.strictEqual(oskOpen(), false, 'a 844->600 shrink without a focused editable must not trigger osk-open');
+
+  // The baseline was re-synced down to 600, so a later 600->520 shrink with a
+  // focused textarea (delta 80, below the 140px OSK threshold) must not fake an
+  // OSK; a stuck 844px baseline would report osk-open here.
+  ctx.document.activeElement = fakeTextarea;
+  ctx.window.innerHeight = 520;
+  ctx.window.visualViewport.height = 520;
+  AceLab.updateOSKState();
+  assert.strictEqual(oskOpen(), false, 'the re-synced 600px baseline must not fake an OSK on a smaller shrink');
+  ctx.document.activeElement = null;
+  ctx.window.innerHeight = 844;
+  ctx.window.visualViewport.height = 844;
+  AceLab.updateOSKState();
+  assert.strictEqual(oskOpen(), false, 'osk-open must stay false after restoring the resting viewport');
+
+  // Desktop resize removes the custom property and clears the OSK class.
+  ctx.window.innerWidth = 1280;
+  ctx.window.innerHeight = 800;
+  ctx.window.visualViewport.width = 1280;
+  ctx.window.visualViewport.height = 800;
+  AceLab.updateOSKState();
+  assert.strictEqual(appH(), undefined, '--app-h must be removed on desktop viewports');
+  assert.strictEqual(oskOpen(), false, 'osk-open must be cleared on desktop viewports');
+
+  // positionPopover must clamp to the visual viewport even when innerHeight is stale.
+  ctx.window.innerWidth = 390;
+  ctx.window.innerHeight = 800;
+  ctx.window.visualViewport.width = 390;
+  ctx.window.visualViewport.height = 480;
+  const popoverHost = getEl('popover-host');
+  popoverHost._rect = { left: 0, right: 344, top: 0, bottom: 220, width: 344, height: 220 };
+  const anchor = {
+    id: 'phone-workers-btn', hidden: false, isConnected: true,
+    getBoundingClientRect: () => ({ left: 320, right: 380, top: 700, bottom: 740, width: 60, height: 40 }),
+    setAttribute() {}, getAttribute() { return null; }, hasAttribute() { return false; }, focus() {}
+  };
+  AceLab.openWorkersPopover(anchor);
+  assert.strictEqual(popoverHost.hidden, false, 'workers popover host must be visible after opening');
+  assert.strictEqual(popoverHost.style.left, '36px', 'popover left must clamp inside the visual viewport width');
+  assert.strictEqual(popoverHost.style.top, '252px', 'popover top must clamp inside the visual viewport height');
+  const topPx = Number(String(popoverHost.style.top).replace('px', ''));
+  const leftPx = Number(String(popoverHost.style.left).replace('px', ''));
+  const popoverBottom = topPx + popoverHost._rect.height;
+  const popoverRight = leftPx + popoverHost._rect.width;
+  assert(popoverBottom <= 480 - 8, 'popover bottom must never exceed visualViewport.height - 8, got ' + popoverBottom);
+  assert(popoverRight <= 390 - 8, 'popover right must never exceed visualViewport.width - 8, got ' + popoverRight);
+  assert(leftPx >= 8 && topPx >= 8, 'popover must keep the 8px visual viewport padding, got left=' + leftPx + ' top=' + topPx);
+
+  // Fresh anchor identity per open: openPopover() toggles closed when the same
+  // kind + anchor element is re-opened, which would skip positionPopover().
+  const makeAnchor = (id) => ({
+    id, hidden: false, isConnected: true,
+    getBoundingClientRect: () => ({ left: 320, right: 380, top: 700, bottom: 740, width: 60, height: 40 }),
+    setAttribute() {}, getAttribute() { return null; }, hasAttribute() { return false; }, focus() {}
+  });
+  const openPopoverAt = (id) => {
+    popoverHost._rect = { left: 0, right: 344, top: 0, bottom: 220, width: 344, height: 220 };
+    AceLab.openWorkersPopover(makeAnchor(id));
+    assert.strictEqual(popoverHost.hidden, false, 'workers popover host must be visible after opening for ' + id);
+    return {
+      left: Number(String(popoverHost.style.left).replace('px', '')),
+      top: Number(String(popoverHost.style.top).replace('px', '')),
+      w: popoverHost._rect.width,
+      h: popoverHost._rect.height,
+      vv: ctx.window.visualViewport
+    };
+  };
+
+  // Unzoomed visual viewport with offsetLeft/offsetTop: the popover must clamp
+  // inside the visual viewport rectangle shifted by those offsets.
+  ctx.window.innerWidth = 390;
+  ctx.window.innerHeight = 800;
+  ctx.window.visualViewport.width = 360;
+  ctx.window.visualViewport.height = 460;
+  ctx.window.visualViewport.offsetLeft = 12;
+  ctx.window.visualViewport.offsetTop = 48;
+  ctx.window.visualViewport.scale = 1;
+  const offsetPop = openPopoverAt('phone-offset-btn');
+  assert(offsetPop.left >= 8 + 12 && offsetPop.left <= 12 + 360 - offsetPop.w - 8,
+    'unzoomed popover left must clamp inside [8 + offsetLeft, offsetLeft + vv.width - w - 8], got ' + offsetPop.left);
+  assert(offsetPop.top >= 8 + 48 && offsetPop.top <= 48 + 460 - offsetPop.h - 8,
+    'unzoomed popover top must clamp inside [8 + offsetTop, offsetTop + vv.height - h - 8], got ' + offsetPop.top);
+
+  // Pinch-zoom: the visual viewport is scaled, so positionPopover() must fall
+  // back to the layout viewport (window.innerWidth / window.innerHeight).
+  ctx.window.innerWidth = 390;
+  ctx.window.innerHeight = 844;
+  ctx.window.visualViewport.width = 195;
+  ctx.window.visualViewport.height = 422;
+  ctx.window.visualViewport.offsetLeft = 0;
+  ctx.window.visualViewport.offsetTop = 0;
+  ctx.window.visualViewport.scale = 2;
+  const zoomedPop = openPopoverAt('phone-zoom-btn');
+  assert(zoomedPop.left >= 8 && zoomedPop.left <= 390 - zoomedPop.w - 8,
+    'pinch-zoomed popover left must clamp inside the layout viewport, got ' + zoomedPop.left);
+  assert(zoomedPop.top >= 8 && zoomedPop.top <= 844 - zoomedPop.h - 8,
+    'pinch-zoomed popover top must clamp inside the layout viewport, got ' + zoomedPop.top);
+  assert(zoomedPop.top > 422 - zoomedPop.h - 8,
+    'pinch-zoomed popover top must use the layout viewport height, not the scaled visual viewport, got ' + zoomedPop.top);
+  ctx.window.visualViewport.scale = 1;
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "mobile_responsive_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write mobile_responsive_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA mobile responsive regression test failed: %v\n%s", cerr, string(out))
+	}
+}

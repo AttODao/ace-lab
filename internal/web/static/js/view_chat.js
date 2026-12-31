@@ -12,6 +12,23 @@
 
   const ALWAYS_EXPANDED_RECENT_TURNS = 20;
 
+  // Resting phone-viewport metrics used by updateOSKState() to tell an on-screen
+  // keyboard from a browser-chrome collapse. Reset when leaving phone viewports.
+  let oskBaseHeight = 0;
+  let oskBaseWidth = 0;
+  // Last values written to the DOM so updateOSKState() skips redundant style
+  // writes / class toggles that would thrash layout on every viewport event.
+  let lastAppH = "";
+  let lastOskOpen = null;
+
+  // True for elements that summon the on-screen keyboard when focused.
+  function isEditableElement(node) {
+    if (!node) return false;
+    const tag = node.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    return node.isContentEditable === true;
+  }
+
   // Programmatic auto-scroll helper: marks the timestamp so the capture-phase
   // document scroll listener (app.js) can distinguish streaming auto-scroll from
   // user-initiated scrolling and avoid closing open popovers.
@@ -2780,9 +2797,64 @@
   }
 
   function updateOSKState() {
+    const rootStyle = document.documentElement && document.documentElement.style;
+    const canSet = rootStyle && typeof rootStyle.setProperty === 'function';
+    const canRemove = rootStyle && typeof rootStyle.removeProperty === 'function';
+    if (!isPhoneViewport()) {
+      if (canRemove && lastAppH !== '') rootStyle.removeProperty('--app-h');
+      lastAppH = '';
+      oskBaseHeight = 0;
+      oskBaseWidth = 0;
+      if (lastOskOpen !== false) {
+        if (document.body && document.body.classList) document.body.classList.toggle('osk-open', false);
+        lastOskOpen = false;
+      }
+      return;
+    }
     if (!window.visualViewport) return;
-    const open = isPhoneViewport() && window.visualViewport.height < window.innerHeight * 0.75;
-    document.body.classList.toggle('osk-open', open);
+    // Pinch-zoom (WCAG 1.4.4): never shrink --app-h or fake an OSK while the user
+    // is zoomed in, otherwise zooming would collapse the layout under their fingers.
+    const scale = Number(window.visualViewport.scale || 1);
+    if (Number.isFinite(scale) && scale > 1.05) {
+      if (canRemove && lastAppH !== '') rootStyle.removeProperty('--app-h');
+      lastAppH = '';
+      if (lastOskOpen !== false) {
+        if (document.body && document.body.classList) document.body.classList.toggle('osk-open', false);
+        lastOskOpen = false;
+      }
+      return;
+    }
+    const vvH = Math.round(window.visualViewport.height || 0);
+    const vvW = Math.round(window.visualViewport.width || window.innerWidth || 0);
+    const winH = Math.round(window.innerHeight || vvH);
+    if (vvH > 0 && canSet) {
+      const nextAppH = `${vvH}px`;
+      if (nextAppH !== lastAppH) {
+        rootStyle.setProperty('--app-h', nextAppH);
+        lastAppH = nextAppH;
+      }
+    }
+    const editableFocused = isEditableElement(typeof document !== 'undefined' ? document.activeElement : null);
+    if (!oskBaseHeight || Math.abs(vvW - oskBaseWidth) > 40) {
+      oskBaseWidth = vvW;
+      oskBaseHeight = Math.max(winH, vvH);
+    } else if (vvH > oskBaseHeight || winH > oskBaseHeight) {
+      oskBaseHeight = Math.max(oskBaseHeight, winH, vvH);
+    } else if (!editableFocused && Math.abs(winH - vvH) <= 20) {
+      // Non-OSK vertical window resize or post-rotation settle: re-sync the baseline
+      // downward so oskBaseHeight never sticks permanently high and causes a forever
+      // "osk-open" state.
+      oskBaseHeight = Math.max(winH, vvH);
+    }
+    const open = (vvH > 0) && (
+      (winH - vvH > 120) ||
+      (vvH < winH * 0.75) ||
+      (editableFocused && (oskBaseHeight - vvH > 140))
+    );
+    if (open !== lastOskOpen) {
+      if (document.body && document.body.classList) document.body.classList.toggle('osk-open', open);
+      lastOskOpen = open;
+    }
     if (open && document.activeElement && document.activeElement.tagName === 'TEXTAREA') {
       if (typeof document.activeElement.scrollIntoView === 'function') {
         document.activeElement.scrollIntoView({ block: 'nearest' });

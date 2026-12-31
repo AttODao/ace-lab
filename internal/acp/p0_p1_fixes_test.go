@@ -6289,3 +6289,375 @@ func TestOpenAIHTTPPromptHonorsSessionConfigMaxToolSteps(t *testing.T) {
 		t.Fatalf("HTTP calls = %d, want 4 (3 tool steps + 1 forced final synthesis), not the 100-step driver default", len(gotReqs))
 	}
 }
+
+// instantBackoffClock is a deterministic test Clock whose After resolves immediately so
+// bounded backoff waits never sleep for real. With blocking enabled, After returns a
+// channel that never fires and signals waitStarted, which lets a test cancel the turn
+// inside the backoff wait.
+type instantBackoffClock struct {
+	*config.FakeClock
+	mu          sync.Mutex
+	blocking    bool
+	waitStarted chan struct{}
+}
+
+func newInstantBackoffClock(start time.Time) *instantBackoffClock {
+	return &instantBackoffClock{
+		FakeClock:   config.NewFakeClock(start),
+		waitStarted: make(chan struct{}, 8),
+	}
+}
+
+func (c *instantBackoffClock) setBlocking(blocking bool) {
+	c.mu.Lock()
+	c.blocking = blocking
+	c.mu.Unlock()
+}
+
+func (c *instantBackoffClock) After(_ time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	blocking := c.blocking
+	c.mu.Unlock()
+	if blocking {
+		select {
+		case c.waitStarted <- struct{}{}:
+		default:
+		}
+		return make(chan time.Time)
+	}
+	ch := make(chan time.Time, 1)
+	ch <- c.Now()
+	return ch
+}
+
+type scriptedContinuationStep struct {
+	res SessionPromptResult
+	err error
+}
+
+// scriptedContinuationDriver replays a scripted list of Prompt responses, recording every
+// prompt text and provider session id it was called with. Calls beyond the script repeat
+// the final step so unbounded loops surface as extra prompt calls.
+type scriptedContinuationDriver struct {
+	mu           sync.Mutex
+	steps        []scriptedContinuationStep
+	promptTexts  []string
+	providerSIDs []string
+	closeCount   int
+	lastUsed     time.Time
+}
+
+func (d *scriptedContinuationDriver) PID() int { return 0 }
+
+func (d *scriptedContinuationDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+
+func (d *scriptedContinuationDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = time.Now()
+	d.mu.Unlock()
+}
+
+func (d *scriptedContinuationDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "scripted-cont-" + p.SessionID, nil
+}
+
+func (d *scriptedContinuationDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+
+func (d *scriptedContinuationDriver) ForkSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "scripted-cont-fork-" + p.SessionID, nil
+}
+
+func (d *scriptedContinuationDriver) Prompt(_ context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	idx := len(d.promptTexts)
+	text := ""
+	if len(blocks) > 0 {
+		text = blocks[0].Text
+	}
+	d.promptTexts = append(d.promptTexts, text)
+	d.providerSIDs = append(d.providerSIDs, providerSID)
+	if idx < len(d.steps) {
+		return d.steps[idx].res, d.steps[idx].err
+	}
+	if len(d.steps) == 0 {
+		return SessionPromptResult{}, nil
+	}
+	last := d.steps[len(d.steps)-1]
+	return last.res, last.err
+}
+
+func (d *scriptedContinuationDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return true, nil
+}
+
+func (d *scriptedContinuationDriver) CancelSession(_ string) error { return nil }
+
+func (d *scriptedContinuationDriver) Close() {
+	d.mu.Lock()
+	d.closeCount++
+	d.mu.Unlock()
+}
+
+func (d *scriptedContinuationDriver) snapshot() (promptTexts, providerSIDs []string, closeCount int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.promptTexts...), append([]string(nil), d.providerSIDs...), d.closeCount
+}
+
+// TestRunTurnAutoContinuesEmptyPostToolSubprocessTurn pins the bounded in-place
+// auto-continuation for live non-openai_http ACP drivers that end a turn with perr == nil
+// after executing tool calls while producing no final assistant text.
+func TestRunTurnAutoContinuesEmptyPostToolSubprocessTurn(t *testing.T) {
+	ctx := context.Background()
+	const kind = "scripted_continuation"
+
+	newRun := func(t *testing.T, clock *instantBackoffClock, steps []scriptedContinuationStep) (*WorkerManager, *scriptedContinuationDriver, string) {
+		t.Helper()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		store, bs := openACPStore(t, base, clock)
+		const sid = "s-auto-continue"
+		seedSessionRow(t, store, sid, worktree, clock.Now().Unix())
+		drv := &scriptedContinuationDriver{steps: steps, lastUsed: clock.Now()}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(clock),
+			WithDriverFactory(kind, func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		t.Cleanup(func() { mgr.Shutdown(ctx) })
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-scripted-continuation",
+			EngineSpec:   config.EngineSpec{Kind: kind},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		return mgr, drv, sid
+	}
+
+	t.Run("EmptyTextAfterToolCallsAutoContinuesInPlace", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 13, 0, 0, 0, time.UTC))
+		mgr, drv, sid := newRun(t, clock, []scriptedContinuationStep{
+			{res: SessionPromptResult{Text: "", ToolCalls: 3, StopReason: "end_turn"}},
+			{res: SessionPromptResult{
+				Text:       "resumed and finished",
+				ToolCalls:  1,
+				StopReason: "end_turn",
+				Usage:      &SessionPromptUsage{InputTokens: 11, OutputTokens: 7, TotalTokens: 18},
+			}},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if out.AssistantText != "resumed and finished" {
+			t.Fatalf("AssistantText = %q, want %q", out.AssistantText, "resumed and finished")
+		}
+		if out.ToolCalls != 4 {
+			t.Fatalf("ToolCalls = %d, want 4 (3 + 1)", out.ToolCalls)
+		}
+		if out.StopReason != "end_turn" {
+			t.Fatalf("StopReason = %q, want %q", out.StopReason, "end_turn")
+		}
+		texts, sids, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + one in-place continuation)", len(texts))
+		}
+		if sids[0] == "" || sids[0] != sids[1] {
+			t.Fatalf("provider session ids = %v, want the same non-empty acpSessionID on both calls", sids)
+		}
+		if out.ACPSessionID != sids[0] {
+			t.Fatalf("ACPSessionID = %q, want %q", out.ACPSessionID, sids[0])
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0 (the live driver must not be closed before the continuation)", closes)
+		}
+		if !strings.Contains(texts[0], "original user prompt") {
+			t.Fatalf("call 1 prompt = %q, want it to carry the original user prompt", texts[0])
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want it to contain the recovery continuation prompt", texts[1])
+		}
+		if strings.Contains(texts[1], "original user prompt") {
+			t.Fatalf("call 2 prompt = %q, must not replay the original user prompt", texts[1])
+		}
+	})
+
+	t.Run("ExplicitErrorStopReasonAfterToolCallsAutoContinues", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 13, 1, 0, 0, time.UTC))
+		mgr, drv, sid := newRun(t, clock, []scriptedContinuationStep{
+			{res: SessionPromptResult{Text: "partial progress", ToolCalls: 2, StopReason: "error"}},
+			{res: SessionPromptResult{Text: "completed cleanly", ToolCalls: 1, StopReason: "end_turn"}},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		const wantText = "partial progress\n\ncompleted cleanly"
+		if out.AssistantText != wantText {
+			t.Fatalf("AssistantText = %q, want %q", out.AssistantText, wantText)
+		}
+		if strings.Contains(out.AssistantText, "\n\n\n\n") {
+			t.Fatalf("AssistantText = %q, want a single clean separator between the two segments", out.AssistantText)
+		}
+		if out.ToolCalls != 3 {
+			t.Fatalf("ToolCalls = %d, want 3 (2 + 1)", out.ToolCalls)
+		}
+		if out.StopReason != "end_turn" {
+			t.Fatalf("StopReason = %q, want %q", out.StopReason, "end_turn")
+		}
+		texts, sids, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + one in-place continuation)", len(texts))
+		}
+		if sids[0] == "" || sids[0] != sids[1] {
+			t.Fatalf("provider session ids = %v, want the same non-empty acpSessionID on both calls", sids)
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+		if !strings.Contains(texts[1], emptyPostToolContinuationPrompt) {
+			t.Fatalf("call 2 prompt = %q, want it to contain the recovery continuation prompt", texts[1])
+		}
+	})
+
+	t.Run("BoundedToSingleAttemptWhenStillEmpty", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 13, 2, 0, 0, time.UTC))
+		mgr, drv, sid := newRun(t, clock, []scriptedContinuationStep{
+			{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"}},
+			{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"}},
+		})
+
+		out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		texts, _, closes := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want exactly 2 (initial + one bounded continuation, never a loop)", len(texts))
+		}
+		if out.AssistantText != "" {
+			t.Fatalf("AssistantText = %q, want empty (both attempts produced no text)", out.AssistantText)
+		}
+		if out.ToolCalls != 4 {
+			t.Fatalf("ToolCalls = %d, want 4 (2 + 2)", out.ToolCalls)
+		}
+		if closes != 0 {
+			t.Fatalf("driver closeCount = %d, want 0", closes)
+		}
+	})
+
+	t.Run("NonRecoverableStopReasonsDoNotContinue", func(t *testing.T) {
+		reasons := []string{
+			"max_cost_usd",
+			"quota_exceeded",
+			"cancelled",
+			"max_tool_steps",
+			"loop_guard",
+			"deadline_wrapup",
+			"refusal",
+		}
+		for i, reason := range reasons {
+			clock := newInstantBackoffClock(time.Date(2026, 12, 30, 13, 3+i, 0, 0, time.UTC))
+			mgr, drv, sid := newRun(t, clock, []scriptedContinuationStep{
+				{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: reason}},
+				{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+			})
+			out, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			if err != nil {
+				t.Fatalf("stop reason %q: RunTurn: %v", reason, err)
+			}
+			texts, _, _ := drv.snapshot()
+			if len(texts) != 1 {
+				t.Fatalf("stop reason %q: prompt calls = %d, want 1 (no continuation for a non-recoverable stop reason)", reason, len(texts))
+			}
+			if out.AssistantText != "" {
+				t.Fatalf("stop reason %q: AssistantText = %q, want empty", reason, out.AssistantText)
+			}
+			if out.ToolCalls != 2 {
+				t.Fatalf("stop reason %q: ToolCalls = %d, want 2", reason, out.ToolCalls)
+			}
+		}
+	})
+
+	t.Run("ContinuationErrorSurfacesExplicitly", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 13, 20, 0, 0, time.UTC))
+		rpcErr := &RPCError{Code: -32603, Message: "still failing"}
+		mgr, drv, sid := newRun(t, clock, []scriptedContinuationStep{
+			{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"}},
+			{res: SessionPromptResult{}, err: rpcErr},
+		})
+
+		_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+		if err == nil {
+			t.Fatal("RunTurn err = nil, want the failed continuation to surface instead of a silent empty success")
+		}
+		if !errors.Is(err, error(rpcErr)) {
+			t.Fatalf("RunTurn err = %v, want it to wrap %v", err, rpcErr)
+		}
+		var gotRPC *RPCError
+		if !errors.As(err, &gotRPC) || gotRPC.Code != -32603 {
+			t.Fatalf("RunTurn err = %v, want a wrapped *RPCError with code -32603", err)
+		}
+		texts, _, _ := drv.snapshot()
+		if len(texts) != 2 {
+			t.Fatalf("prompt calls = %d, want 2 (initial + the single failed continuation)", len(texts))
+		}
+	})
+
+	t.Run("ContextCancelDuringBackoffAbortsCleanly", func(t *testing.T) {
+		clock := newInstantBackoffClock(time.Date(2026, 12, 30, 13, 21, 0, 0, time.UTC))
+		clock.setBlocking(true)
+		mgr, drv, sid := newRun(t, clock, []scriptedContinuationStep{
+			{res: SessionPromptResult{Text: "", ToolCalls: 2, StopReason: "end_turn"}},
+			{res: SessionPromptResult{Text: "must never be reached", ToolCalls: 1, StopReason: "end_turn"}},
+		})
+
+		turnCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		type turnOut struct {
+			res TurnResult
+			err error
+		}
+		done := make(chan turnOut, 1)
+		go func() {
+			out, err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "original user prompt"})
+			done <- turnOut{res: out, err: err}
+		}()
+
+		select {
+		case <-clock.waitStarted:
+		case out := <-done:
+			t.Fatalf("RunTurn returned (%+v, %v) before the bounded backoff wait started", out.res, out.err)
+		}
+		cancel()
+		select {
+		case out := <-done:
+			if !errors.Is(out.err, context.Canceled) {
+				t.Fatalf("RunTurn err = %v, want context.Canceled", out.err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("RunTurn did not return after the turn context was canceled during the backoff wait")
+		}
+		texts, _, _ := drv.snapshot()
+		if len(texts) != 1 {
+			t.Fatalf("prompt calls = %d, want 1 (no continuation may be issued after cancellation)", len(texts))
+		}
+	})
+}

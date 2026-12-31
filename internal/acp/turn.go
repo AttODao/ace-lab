@@ -992,6 +992,138 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 			ms.mu.Unlock()
 
+			// Bounded in-place auto-continuation: a live subprocess ACP engine (for example
+			// agy-acp aborting on a transient HTTP 404 NOT_FOUND in the middle of a tool loop)
+			// can end a turn with perr == nil after executing tool calls while producing no
+			// final assistant text. Instead of returning a silent empty success, issue exactly
+			// one recovery prompt on the SAME live session. The original user prompt is never
+			// replayed and the driver is never closed before the continuation.
+			if turnCtx.Err() == nil && needsEmptyPostToolContinuation(cfg, acpSID, res) {
+				log.Printf("acp: session %s ended after %d tool calls without final text (stop_reason=%q); issuing in-place continuation", cfg.SessionID, res.ToolCalls, res.StopReason)
+				if m.bus != nil {
+					m.bus.PublishEphemeral(notify.Event{
+						SessionID: cfg.SessionID,
+						Kind:      "warning",
+						Summary:   fmt.Sprintf("engine ended after %d tool calls without a final response; issuing one in-place recovery continuation", res.ToolCalls),
+						CreatedAt: m.clock.Now().Unix(),
+					})
+				}
+				skipBackoff := false
+				if dl, ok := turnCtx.Deadline(); ok && time.Until(dl) <= 5*time.Second {
+					skipBackoff = true
+				}
+				if !skipBackoff {
+					select {
+					case <-m.clock.After(emptyPostToolContinuationBackoff):
+					case <-turnCtx.Done():
+						serr := m.detachOrCancelDriver(ms, drv, acpSID)
+						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+					}
+				}
+				nowMS := m.clock.Now().UnixMilli()
+				needSep := res.Text != "" && !strings.HasSuffix(res.Text, "\n\n")
+				pendingSep := false
+				ms.mu.Lock()
+				if ms.activeTurn != nil {
+					if ms.activeTurn.text.Len() == 0 && res.Text != "" {
+						ms.activeTurn.text.WriteString(res.Text)
+					}
+					if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
+						ms.activeTurn.closeThinkingSpan(nowMS)
+						ms.activeTurn.phase = "streaming"
+						stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
+						ms.activeTurn.updateSeq++
+						pendingSep = true
+						m.publishStreamDeltaChecked(cfg.SessionID, ms.activeTurn.turnSeq, cfg.Ephemeral, StreamDeltaPayload{
+							UpdateSeq:  ms.activeTurn.updateSeq,
+							DeltaKind:  "text_delta",
+							Phase:      ms.activeTurn.phase,
+							Text:       "\n\n",
+							ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
+							StepID:     stepID,
+							TextOffset: textOffset,
+							TSMS:       nowMS,
+						})
+					}
+				}
+				preFollowTextLen := 0
+				preFollowRawLen := 0
+				if ms.activeTurn != nil {
+					preFollowTextLen = ms.activeTurn.text.Len()
+					preFollowRawLen = ms.activeTurn.rawText.Len()
+				}
+				ms.mu.Unlock()
+
+				contBlocks := []PromptContentBlock{{
+					Type: "text",
+					Text: emptyPostToolContinuationPrompt,
+				}}
+				cres, cerr := drv.Prompt(turnCtx, acpSID, contBlocks)
+				if cerr != nil {
+					serr := m.detachOrCancelDriver(ms, drv, acpSID)
+					if turnCtx.Err() != nil {
+						return buildErrResult(res), errors.Join(turnCtx.Err(), serr)
+					}
+					return buildErrResult(res), errors.Join(cerr, serr)
+				}
+				if strings.TrimSpace(cres.Text) != "" {
+					contText := cres.Text
+					ms.mu.Lock()
+					if ms.activeTurn != nil {
+						curText := ms.activeTurn.text.String()
+						curRaw := ms.activeTurn.rawText.String()
+						if preFollowTextLen <= len(curText) && preFollowRawLen <= len(curRaw) {
+							streamedText := curText[preFollowTextLen:]
+							streamedRaw := curRaw[preFollowRawLen:]
+							if streamedText != "" && cres.Text == streamedRaw {
+								contText = streamedText
+							}
+						}
+					}
+					if needSep {
+						res.Text = res.Text + "\n\n" + contText
+					} else {
+						res.Text = res.Text + contText
+					}
+					pendingSep = false
+					if ms.activeTurn != nil {
+						if ms.activeTurn.text.Len() == preFollowTextLen {
+							ms.activeTurn.text.WriteString(contText)
+						} else if ms.activeTurn.text.String() != res.Text {
+							ms.activeTurn.text.Reset()
+							ms.activeTurn.text.WriteString(res.Text)
+						}
+					}
+					ms.mu.Unlock()
+				}
+				res.ToolCalls += cres.ToolCalls
+				if cres.Usage != nil {
+					res.Usage = cres.Usage
+				}
+				if cres.StopReason != "" {
+					res.StopReason = cres.StopReason
+				}
+				if pendingSep {
+					ms.mu.Lock()
+					if ms.activeTurn != nil {
+						if !ms.activeTurn.rollbackSeparator("\n\n") && ms.activeTurn.text.String() != res.Text {
+							ms.activeTurn.text.Reset()
+							ms.activeTurn.text.WriteString(res.Text)
+							maxOff := utf16Len(res.Text)
+							for si := range ms.activeTurn.steps {
+								if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
+									ms.activeTurn.steps[si].TextOffset = maxOff
+								}
+							}
+						}
+					}
+					ms.mu.Unlock()
+				}
+				if isSubproc {
+					m.recordPlanBlockFallback(ms, req.SessionID, cres.Text)
+				}
+			}
+
 			// Post-turn safety net: drain any steer messages that arrived after the last hook
 			// invocation (or on an engine that did not fire PostInvocation/Stop) and deliver them
 			// via an immediate follow-up session/prompt so nothing is stranded on disk.
@@ -1710,6 +1842,57 @@ func isRetryableTurnErr(err error) bool {
 		return true
 	}
 	return false
+}
+
+// emptyPostToolContinuationBackoff bounds the wait before the single in-place recovery
+// continuation issued when a live subprocess ACP engine ends a turn right after a tool
+// loop without producing final assistant text.
+const emptyPostToolContinuationBackoff = 1 * time.Second
+
+// emptyPostToolContinuationPrompt is the recovery prompt for that in-place continuation.
+// The original user prompt is never replayed: the engine resumes from the last completed
+// tool step on the same live session.
+const emptyPostToolContinuationPrompt = "[System recovery]: The previous step ended after tool execution without producing a final response (likely a transient upstream error). Continue from your last completed step without repeating already-executed tool calls, and complete the task or provide your final answer."
+
+// isTerminalNonRecoverableStopReason reports whether a driver stop reason means the turn
+// ended deliberately (cost cap, quota, cancel, tool-step cap, loop guard, deadline
+// wrap-up, refusal) and therefore must never be revived by an in-place continuation.
+func isTerminalNonRecoverableStopReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "max_cost_usd", "quota_exceeded", "cancelled", "canceled", "max_tool_steps", "loop_guard", "deadline_wrapup", "refusal":
+		return true
+	default:
+		return false
+	}
+}
+
+// isExplicitErrorStopReason reports whether the driver stop reason itself declares an
+// abnormal end (transient upstream/transport failure) even when text was streamed.
+func isExplicitErrorStopReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "error", "failed", "aborted", "internal_error", "transport_error":
+		return true
+	default:
+		return false
+	}
+}
+
+// needsEmptyPostToolContinuation reports whether the just-finished turn must be continued
+// in place on the same live ACP session. It applies only to live non-openai_http drivers
+// with a real ACP session id, after at least one executed tool call, when the engine
+// produced no final text (or declared an explicit error stop reason) and the stop reason
+// is not terminal/non-recoverable.
+func needsEmptyPostToolContinuation(cfg SessionConfig, acpSID string, res SessionPromptResult) bool {
+	if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind {
+		return false
+	}
+	if acpSID == "" || res.ToolCalls <= 0 {
+		return false
+	}
+	if isTerminalNonRecoverableStopReason(res.StopReason) {
+		return false
+	}
+	return strings.TrimSpace(res.Text) == "" || isExplicitErrorStopReason(res.StopReason)
 }
 
 func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, cfg SessionConfig, req TurnRequest) string {
