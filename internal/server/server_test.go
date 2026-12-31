@@ -3875,6 +3875,12 @@ func TestModelCatalogAndEffortLifecycle(t *testing.T) {
 		engAEnv:       map[string]string{"ACE_FAKE_CAPTURE_FILE": captureFile},
 	})
 
+	// Disable auto-title so the asynchronous title goroutine cannot bump
+	// sessions.updated_at while this test asserts rejected-PATCH DB silence.
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
+
 	// 1. GET /api/v1/bootstrap returns available_models with efforts, default_effort, non-null empty efforts [], and display_name fallback.
 	st, raw := env.doJSON(http.MethodGet, "/api/v1/bootstrap?after_seq=0", nil)
 	if st != http.StatusOK {
