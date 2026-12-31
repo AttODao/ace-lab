@@ -437,7 +437,9 @@ func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes 
 }
 
 // recordFlowAgentCredit consumes the current turn's plan/review swarm credit once a flow
-// launch containing at least one kind="agent" node succeeded.
+// launch containing at least one kind="agent" node succeeded. Every consumed run ID is also
+// burned in CreditedSwarmRunIDs so a wait=false ("running"/"queued") swarm already spent by
+// a Flow can never be re-credited by a later ace_swarm_wait("done").
 func recordFlowAgentCredit(state *SessionState, nodes []FlowNodeSpec, isAddNodes bool) {
 	if state == nil || !flowNodesHaveAgent(nodes) {
 		return
@@ -446,10 +448,25 @@ func recordFlowAgentCredit(state *SessionState, nodes []FlowNodeSpec, isAddNodes
 	defer state.mu.Unlock()
 	turnGen := state.ensureTurnGenLocked()
 	state.AgentFlowGen = turnGen
+	burnSwarmRunIDLocked(state, state.PlanSwarmRunID)
 	state.PlanSwarmConsumed = true
 	if isAddNodes && state.ReviewSwarmGen == turnGen {
+		burnSwarmRunIDLocked(state, state.ReviewSwarmRunID)
 		state.ReviewSwarmConsumed = true
 	}
+}
+
+// burnSwarmRunIDLocked marks a consumed/rejected swarm run ID as permanently spent so it can
+// never grant a second plan or review credit. Callers must hold state.mu.
+func burnSwarmRunIDLocked(state *SessionState, runID string) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	if state.CreditedSwarmRunIDs == nil {
+		state.CreditedSwarmRunIDs = make(map[string]bool)
+	}
+	state.CreditedSwarmRunIDs[runID] = true
 }
 
 func decodeOptionalStrictArgs(raw json.RawMessage, dst any) error {

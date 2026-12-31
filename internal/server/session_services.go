@@ -432,6 +432,22 @@ func (s *Server) rewindSessionService(ctx context.Context, id string, turnSeq in
 		s.acp.QueueStateDelta(id, res.StateDelta)
 	}
 	s.publishEventsAfter(ctx, id, beforeSeq)
+	if mode == ship.RewindCodeOnly || mode == ship.RewindContextOnly {
+		// code_only and context_only never run replaySessionForRewind, so the in-memory per-turn
+		// guard state must be re-seated here: otherwise a pre-rewind plan/review Swarm credit
+		// stays live after the rewind and ace_flow_create could still spend it. Both modes leave
+		// sessions.turn_count untouched (code_only only restores the tree and appends a
+		// state_delta; context_only only runs the stage-2 handoff into a successor session), so
+		// the post-rewind row turn_count is re-seated as LastTurnSeq while TurnGen advances to
+		// clear every stale credit.
+		if s.mcp != nil {
+			turnCount := row.TurnCount
+			if cur, lerr := s.loadSessionRow(ctx, id); lerr == nil {
+				turnCount = cur.TurnCount
+			}
+			s.mcp.ResetSessionAfterRewind(id, turnCount)
+		}
+	}
 	if mode == ship.RewindBoth {
 		uptoTurn := turnSeq - 1
 		if uptoTurn < 0 {

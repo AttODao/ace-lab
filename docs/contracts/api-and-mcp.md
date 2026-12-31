@@ -355,26 +355,40 @@ the visibility matrix above are unchanged**.
     `queued`**, while `ace_swarm_wait` grants credit only for the terminal **`done` /
     `partial_done`** pair. Any other status (`failed`, `canceled`, `adjudicating`, `synthesizing`,
     or an unknown value) grants **exactly `0` credit** — a crashed, canceled, or still-adjudicating
-    swarm can never unlock a flow launch.
-  - **`ace_swarm_wait` origin verification and deduplication** — a wait snapshot grants credit only
-    when **all three** hold: its **`OriginSessionID` verifies as the calling session**, its
-    `Status` is the allowlisted **`done` / `partial_done`** pair, and its run ID is **not already
-    present in the session's `CreditedSwarmRunIDs` ledger**; the first crediting wait records the
-    run ID, so a **replayed** wait for an already-credited run — and a wait aimed at a run owned by
-    a different session — adds no credit and can never unlock a flow launch.
+    swarm can never unlock a flow launch. A `running` / `queued` start credit is **provisional**:
+    it is *not* burned in the run-ID ledger until the run reaches a terminal status, is consumed by
+    a Flow, or is revoked, so a `wait=false` swarm that finishes later can still promote once.
+  - **`ace_swarm_wait` fail-closed verification** — a wait snapshot grants credit only when **all
+    four** hold: it reports a **non-empty `run_id`**, the calling session has a **non-empty
+    `SessionID`**, the snapshot's `OriginSessionID` is **non-nil and exactly equal** to that calling
+    session's `SessionID`, and its `Status` is the allowlisted **`done` / `partial_done`** pair.
+    Verification is fail-closed: a snapshot with a `nil` `OriginSessionID` (for example a standalone
+    REST-launched run that carries no session provenance) and any empty run ID or empty caller
+    session ID grants **`0` credit** instead of being treated as a match.
+  - **Run-ID burn (`CreditedSwarmRunIDs`)** — a run ID is recorded as **spent** so it can never
+    credit again in exactly three situations: **terminal completion** (a `done` / `partial_done`
+    snapshot credits the run), **Flow agent consumption** (an `agent`-bearing `ace_flow_create` /
+    `ace_flow_add_nodes` that spends the credit), and **revocation** (below). A non-terminal
+    `running` / `queued` start credit is therefore never burned prematurely: a `wait=false` swarm
+    started in one turn stays unburned while it runs, **promotes exactly once** when a later
+    `ace_swarm_wait` observes `done` / `partial_done` for it (even in a later turn), and can never
+    be replayed afterwards — neither a replayed wait for a terminal-burned run, nor a wait for a
+    run whose credit was consumed by a Flow, nor one for a revoked run adds credit again.
   - **Credit revocation** — credit already issued by a run is **revoked** when a later
     `ace_swarm_wait` reports that run **`failed` or `canceled`**, and when the model cancels it via
     `ace_swarm_control(action="cancel")`: the generation credit held by that run is cleared and the
     run ID is marked spent, so a replayed wait can never re-grant the credit.
-  - **Rewind reset (`ResetSessionAfterRewind`)** — rewinding a session advances `TurnGen`, re-seats
-    `TurnSeq` / `LastTurnSeq` at the rewind target (so a later advance to a turn number used before
-    the rewind is not swallowed as a duplicate), and clears the **active** credit ledger: the
-    plan/explore and review generations, run IDs, consumption and carry flags, and `AgentFlowGen`,
-    together with the per-turn counters. It **preserves `CreditedSwarmRunIDs`**, so a pre-rewind
-    `run_id` stays spent and a replayed `ace_swarm_wait` for it can never re-grant credit; with no
-    active credit the rewound session is fail-closed and must satisfy the gate with a fresh swarm
-    instead of inheriting pre-rewind credit. (`TurnDeadline` is cleared by `AdvanceTurnWithMode`,
-    not by `ResetSessionAfterRewind`.)
+  - **Rewind reset (`ResetSessionAfterRewind`)** — every **non-preview** rewind
+    (`mode = "both"`, `"code_only"`, and `"context_only"`) resets the in-memory guard state through
+    `ResetSessionAfterRewind`: it advances `TurnGen`, re-seats `TurnSeq` / `LastTurnSeq` at the
+    rewind target (so a later advance to a turn number used before the rewind is not swallowed as a
+    duplicate), and clears the **active** credit ledger: the plan/explore and review generations,
+    run IDs, consumption and carry flags, and `AgentFlowGen`, together with the per-turn counters
+    and the per-turn soft-deadline state (`TurnDeadline` / `TurnWarnMargin` / `TurnWrapUpMargin`,
+    exactly as `AdvanceTurnWithMode` clears them). It **preserves `CreditedSwarmRunIDs`**, so a
+    pre-rewind `run_id` stays spent and a replayed `ace_swarm_wait` for it can never re-grant
+    credit; with no active credit the rewound session is fail-closed and must satisfy the gate with
+    a fresh swarm instead of inheriting pre-rewind credit.
   - `explore` / `plan` credit authorizes **both** `ace_flow_create` and `ace_flow_add_nodes`;
     `review` / `final_review` credit authorizes **only** `ace_flow_add_nodes` (fix waves) and never
     authorizes `ace_flow_create`.

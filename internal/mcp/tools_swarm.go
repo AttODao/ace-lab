@@ -523,9 +523,18 @@ func swarmRunOriginSessionID(info SwarmRunInfo) string {
 // turn generation so the flow launch gate can credit implementation work in this turn.
 // Classification is strict: only an explicit plan/explore preset or kind grants an
 // implementation credit, and only review/final_review grants a review-fix credit.
-// Cross-session snapshots are rejected, only terminal/in-flight statuses are accepted
-// (ace_swarm_wait must observe "done" or "partial_done"), and a run ID that already
-// granted credit is never replayed for a second credit.
+// Cross-session snapshots are rejected, only terminal statuses are accepted from
+// ace_swarm_wait ("done" or "partial_done"), and a run ID that already granted a terminal
+// credit is never replayed for a second credit.
+//
+// Fail-closed provenance: an ace_swarm_wait snapshot must carry both a run ID and an origin
+// session ID equal to the caller's session ID, so an anonymous or foreign snapshot can never
+// grant credit.
+//
+// Burn-on-terminal: CreditedSwarmRunIDs burns a run ID only once that run reached a terminal
+// status ("done"/"partial_done"). An in-flight ("running"/"queued") run stays unburned so its
+// eventual ace_swarm_wait("done"|"partial_done") promotes the credit exactly once into that
+// turn's generation and burns the run ID from then on; replaying it is impossible.
 func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool) {
 	if state == nil {
 		return
@@ -535,24 +544,29 @@ func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool
 	status := strings.ToLower(strings.TrimSpace(info.Status))
 	kind := strings.ToLower(strings.TrimSpace(info.Kind))
 	preset := strings.ToLower(strings.TrimSpace(info.Preset))
+	terminal := status == "done" || status == "partial_done"
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if originSessionID != "" && state.Policy.SessionID != "" && originSessionID != state.Policy.SessionID {
-		return
-	}
+	callerSID := strings.TrimSpace(state.Policy.SessionID)
 	if fromWait {
-		if status != "done" && status != "partial_done" {
+		if runID == "" || callerSID == "" || originSessionID == "" || originSessionID != callerSID {
 			return
 		}
-		if runID != "" && state.CreditedSwarmRunIDs[runID] {
+		if !terminal {
 			return
 		}
 	} else {
+		if originSessionID != "" && callerSID != "" && originSessionID != callerSID {
+			return
+		}
 		switch status {
 		case "done", "partial_done", "running", "queued":
 		default:
 			return
 		}
+	}
+	if terminal && runID != "" && state.CreditedSwarmRunIDs[runID] {
+		return
 	}
 	turnGen := state.ensureTurnGenLocked()
 	switch {
@@ -578,7 +592,7 @@ func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool
 	default:
 		return
 	}
-	if runID != "" {
+	if terminal && runID != "" {
 		if state.CreditedSwarmRunIDs == nil {
 			state.CreditedSwarmRunIDs = make(map[string]bool)
 		}
@@ -587,8 +601,9 @@ func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool
 }
 
 // revokeSwarmPlanCredit drops a plan/review credit that the named run issued after the run
-// was observed failed or canceled. The run ID stays in CreditedSwarmRunIDs so it can never
-// be replayed for a fresh credit.
+// was observed failed or canceled. The run ID is always burned in CreditedSwarmRunIDs, even
+// when it no longer matches the booked PlanSwarmRunID/ReviewSwarmRunID, so a failed or
+// canceled run can never be replayed for a fresh credit.
 func revokeSwarmPlanCredit(state *SessionState, runID string) {
 	if state == nil {
 		return
@@ -599,6 +614,7 @@ func revokeSwarmPlanCredit(state *SessionState, runID string) {
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	burnSwarmRunIDLocked(state, runID)
 	if state.PlanSwarmRunID != "" && state.PlanSwarmRunID == runID {
 		state.PlanSwarmGen = 0
 		state.PlanSwarmRunID = ""

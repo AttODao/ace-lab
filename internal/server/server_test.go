@@ -20669,3 +20669,171 @@ func TestRewindReplayClearsPlanSwarmCreditAndReseatsTurnSeq(t *testing.T) {
 		t.Fatalf("FlowController.CreateAndStart calls after post-rewind plan swarm = %d, want 1", got)
 	}
 }
+
+// TestRewindNonPreviewModesClearPlanSwarmCredit covers the two non-preview rewind modes that
+// never replay the session (code_only and context_only). Both leave sessions.turn_count
+// untouched and never call replaySessionForRewind, so rewindSessionService must reset the
+// in-memory MCP guard state itself: the plan Swarm credit booked before the rewind must be
+// gone (ace_flow_create denied fail-closed with 0 FlowController create calls) until a fresh
+// plan Swarm is started, which then unblocks the same agent-bearing flow.
+func TestRewindNonPreviewModesClearPlanSwarmCredit(t *testing.T) {
+	for _, mode := range []ship.RewindMode{ship.RewindCodeOnly, ship.RewindContextOnly} {
+		t.Run(string(mode), func(t *testing.T) {
+			env := newTestEnv(t, envConfig{})
+			// The rewind service falls back to a freshly built CheckpointManager with a stage-2
+			// handoff runner; wiring one without a handoff runner keeps context_only free of LLM
+			// work while still exercising the real rewindSessionService path.
+			env.server.checkpoints = ship.NewCheckpointManager(env.store, env.server.cfg.RuntimeDir, ship.WithClock(env.server.clock))
+
+			fc := &planSwarmCarryFlowControllerStub{}
+			sc := &planSwarmCarrySwarmControllerStub{}
+			if err := env.mcpSrv.SetFlowController(fc); err != nil {
+				t.Fatalf("SetFlowController: %v", err)
+			}
+			if err := env.mcpSrv.SetSwarmController(sc); err != nil {
+				t.Fatalf("SetSwarmController: %v", err)
+			}
+
+			// A projectless session keeps the rewind off the worktree disk entirely.
+			status, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+				"title": "非preview rewind後の計画credit検証",
+				"mode":  "act",
+			})
+			if status != http.StatusCreated {
+				t.Fatalf("POST /api/v1/sessions status=%d body=%s", status, string(raw))
+			}
+			var created sessionView
+			if err := json.Unmarshal(raw, &created); err != nil {
+				t.Fatalf("decode created session: %v", err)
+			}
+			sid := created.ID
+
+			// Model the pre-rewind state: turn 1 ran, turn 2 is in flight.
+			if _, xerr := env.store.Writer().ExecContext(context.Background(),
+				`UPDATE sessions SET turn_count = 2 WHERE id = ?;`, sid); xerr != nil {
+				t.Fatalf("set turn_count=2: %v", xerr)
+			}
+			if _, xerr := env.store.Writer().ExecContext(context.Background(),
+				`INSERT INTO checkpoints (session_id, turn_seq, user_prompt_raw, agent_created_untracked_json, skipped_paths_json, created_at)
+				 VALUES (?, 1, 'rewind back to turn 1', '[]', '[]', 1000);`, sid); xerr != nil {
+				t.Fatalf("insert checkpoint: %v", xerr)
+			}
+
+			profile := env.server.EffectiveProfile(created.BehaviorProfileID, created.EngineID, created.ModelID)
+			tok, err := mcp.GenerateIPCToken()
+			if err != nil {
+				t.Fatalf("GenerateIPCToken: %v", err)
+			}
+			primaryPID := "pf"
+			state := &mcp.SessionState{
+				Policy: policy.SessionContext{
+					SessionID:        sid,
+					PrimaryProjectID: &primaryPID,
+					WorktreePath:     env.repoPF,
+					Mode:             "act",
+					EditStrategyMode: profile.EditStrategy.Mode,
+				},
+				Profile:     profile,
+				TurnSeq:     2,
+				Interactive: true,
+			}
+			if err := env.mcpSrv.RegisterSession(sid, tok, state); err != nil {
+				t.Fatalf("RegisterSession(%s): %v", sid, err)
+			}
+			t.Cleanup(func() { env.mcpSrv.UnregisterSession(sid) })
+
+			callTool := func(name string, args map[string]any) (string, bool) {
+				t.Helper()
+				rawArgs, merr := json.Marshal(args)
+				if merr != nil {
+					t.Fatalf("marshal %s args: %v", name, merr)
+				}
+				params, perr := json.Marshal(map[string]any{
+					"name":      name,
+					"arguments": json.RawMessage(rawArgs),
+				})
+				if perr != nil {
+					t.Fatalf("marshal %s params: %v", name, perr)
+				}
+				resp := env.mcpSrv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+					JSONRPC: "2.0",
+					ID:      json.RawMessage("1"),
+					Method:  "tools/call",
+					Params:  params,
+				})
+				if resp.Error != nil {
+					t.Fatalf("%s RPC error: %+v", name, resp.Error)
+				}
+				res, ok := resp.Result.(mcp.CallToolResult)
+				if !ok || len(res.Content) == 0 {
+					t.Fatalf("%s unexpected result: %#v", name, resp.Result)
+				}
+				return res.Content[0].Text, res.IsError
+			}
+
+			agentFlowCreate := map[string]any{
+				"title": "計画に沿った実装フロー",
+				"nodes": []map[string]any{
+					{"id": "impl", "kind": "agent", "title": "実装", "prompt_spec": "implement the planned change"},
+				},
+			}
+
+			// Turn 1 books the plan credit; turn 2 carries it forward so it is live pre-rewind.
+			if !env.mcpSrv.AdvanceTurnWithMode(sid, 1, "act") {
+				t.Fatalf("AdvanceTurnWithMode(sid, 1, act) returned false")
+			}
+			if txt, isErr := callTool("ace_swarm_start", map[string]any{
+				"preset": "plan",
+				"kind":   "plan",
+				"goal":   "plan the change before implementation",
+			}); isErr {
+				t.Fatalf("ace_swarm_start(plan) on turn 1 failed: %s", txt)
+			}
+			if got := sc.startCalls.Load(); got != 1 {
+				t.Fatalf("swarm StartRun calls after turn 1 plan swarm = %d, want 1", got)
+			}
+			if !env.mcpSrv.AdvanceTurnWithMode(sid, 2, "act") {
+				t.Fatalf("AdvanceTurnWithMode(sid, 2, act) returned false")
+			}
+
+			// Non-preview rewind to turn 1 in this mode.
+			if _, aerr := env.server.rewindSessionService(context.Background(), sid, 1, mode); aerr != nil {
+				t.Fatalf("rewindSessionService(%s, 1, %s): %+v", sid, mode, aerr)
+			}
+			var turnCount int
+			if qerr := env.store.Reader().QueryRowContext(context.Background(),
+				`SELECT turn_count FROM sessions WHERE id = ?;`, sid).Scan(&turnCount); qerr != nil {
+				t.Fatalf("query turn_count after %s rewind: %v", mode, qerr)
+			}
+			if turnCount != 2 {
+				t.Fatalf("turn_count after %s rewind = %d, want 2 (neither mode rewinds turn_count)", mode, turnCount)
+			}
+
+			// The pre-rewind plan credit must be gone immediately after the rewind.
+			if txt, isErr := callTool("ace_flow_create", agentFlowCreate); !isErr || !strings.Contains(txt, "ace_swarm_start") {
+				t.Fatalf("post-%s-rewind ace_flow_create = (isError=%v text=%q), want fail-closed denial naming ace_swarm_start", mode, isErr, txt)
+			}
+			if got := fc.createCalls.Load(); got != 0 {
+				t.Fatalf("post-%s-rewind ace_flow_create reached FlowController: calls = %d, want 0", mode, got)
+			}
+
+			// A fresh plan swarm in the re-seated session re-grants credit and unblocks the flow.
+			if txt, isErr := callTool("ace_swarm_start", map[string]any{
+				"preset": "plan",
+				"kind":   "plan",
+				"goal":   "re-plan after the non-preview rewind",
+			}); isErr {
+				t.Fatalf("fresh ace_swarm_start(plan) after %s rewind failed: %s", mode, txt)
+			}
+			if got := sc.startCalls.Load(); got != 2 {
+				t.Fatalf("swarm StartRun calls after post-rewind plan swarm = %d, want 2", got)
+			}
+			if txt, isErr := callTool("ace_flow_create", agentFlowCreate); isErr {
+				t.Fatalf("ace_flow_create after post-%s-rewind plan swarm failed: %s", mode, txt)
+			}
+			if got := fc.createCalls.Load(); got != 1 {
+				t.Fatalf("FlowController.CreateAndStart calls after post-%s-rewind plan swarm = %d, want 1", mode, got)
+			}
+		})
+	}
+}
