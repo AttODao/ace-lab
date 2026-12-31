@@ -266,6 +266,60 @@ operator configures a backend:
   The exception still passes through `allowWithBudget` (per-turn step/time budgets apply), records no
   skill-hit side effect, and leaves every other path and tool denied.
 
+### Swarm Coordinator Tool Contract (`ace_swarm_start`) & Interactive Native Subagent Policy
+
+- **`ace_swarm_start` presets** — the coordinator starts a strictly read-only Swarm run (listed and
+  dispatchable in `ask_plan` and `act`, refused for Flow/Swarm workers, side sessions, and
+  ephemeral sessions) and resolves named presets from `[swarm.presets.<name>]` (core daemon config
+  or plugin `swarm_presets`):
+  - `preset="explore"` and `preset="plan"` — pre-plan investigation and validation; **lens-only by
+    default** (`include_anchor = false`, `anchor_adjudicates = false`), so no anchor member runs
+    unless the caller opts in with `include_anchor=true` or an explicit `anchor` spec.
+  - `preset="review"` and `preset="final_review"` — adversarial review before commit/ship; the
+    preset anchor runs and adjudicates lens findings by default (workers still capped at `<= 5`
+    total including the anchor, i.e. at most 4 lenses alongside an enabled anchor).
+  - Omitting `engine` / `model` / `effort` on `lenses` and the review `anchor` lets the configured
+    feature slots apply; the `ace_swarm_start` schema description advertises the explore/plan
+    (lens-only, pre-plan) and review/final_review (adversarial review before commit/ship) preset
+    intents.
+- **Interactive native `invoke_subagent` denial (`PreToolUse` Case E)** — in interactive sessions
+  the ACP `PreToolUse` hook denies the engine-native `invoke_subagent` fail-closed: every
+  non-`image-generator` call — `research`, `self`, an empty/missing `TypeName`, or malformed/absent
+  arguments — is denied with the Swarm/Flow redirect reason and **zero budget side effects** (the
+  deny returns before `allowWithBudget`, consuming no per-turn tool-step/time budget and firing no
+  skill-hit callback). Only `image-generator` is permitted, and only in `act` sessions whose edit
+  strategy is not `read_only`; `image-generator` is denied in `ask_plan` and `read_only` sessions
+  (as are `Workspace = "branch"` / `"share"`). Flow and Swarm worker sessions keep the
+  unconditional `DenySubagent` denial, evaluated before the interactive type rules. Read-only
+  parallel investigation and review therefore route through `ace_swarm_start`
+  (`preset="explore"` / `"plan"` before planning, `preset="review"` / `"final_review"` before
+  commit/ship) and mutating implementation through `ace_flow_create`.
+  - **Strict single-key argument token scanning (Wave 2 hardening)** — Case E does not resolve the
+    arguments through a lenient key lookup; it scans the raw `tool_input` JSON token stream with a
+    strict single-key, duplicate-key-rejecting scanner. A call parses successfully only when the
+    logical `TypeName` argument — matched case-insensitively across the aliases `typename` /
+    `type_name` / `type-name` — appears **exactly once** and the optional `Workspace` argument —
+    matched across the aliases `workspace` / `workspace_mode` / `workspacemode` — appears **0 or 1
+    times**; any **duplicate top-level JSON key** (exact or differing only in case, for any key, not
+    just the subagent arguments) is rejected outright. The call is denied when the raw object repeats
+    a key, when more than one spelling of the same logical argument is present (multi-alias
+    collisions across `TypeName` / `typeName` / `type_name` / `type-name`, or `Workspace` /
+    `workspace` / `workspace_mode` / `workspacemode`), when the value is not a JSON string, or when
+    the decoded string contains a control character or leading/trailing whitespace (no `TrimSpace`
+    normalization, so a padded value can never normalize into the allowlisted type). Unknown
+    non-subagent keys are ignored. Every rejection is fail-closed and returns the
+    deny reason with zero budget side effects, exactly like a non-`image-generator` type.
+- **`define_subagent` denied by default (Wave 2 hardening)** — the engine-native `define_subagent`
+  tool is no longer part of the safe orchestration allowlist; it is denied by default with the
+  native-tool redirect reason, so an interactive session cannot register a custom subagent
+  definition that shadows the built-in `image-generator` type or otherwise widens the subagent
+  surface beyond the single allowlisted type.
+- **`AllowedToolPrefixes` never bypasses native denied tools (Wave 2 hardening)** — the prefix
+  allowlist applies only to non-native custom/plugin MCP tool names: the denied native tools
+  (`shell` and the native shell family, `write` and the native write family, `invoke_subagent`,
+  `define_subagent`, `swarm`, `schedule`, and `run_workflow`) are gated **before** prefix matching,
+  so no configured prefix can re-enable them.
+
 ### Preset Profiles (`minimal` / `coding` / `standard`)
 
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or

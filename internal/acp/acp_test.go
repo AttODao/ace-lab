@@ -5087,7 +5087,11 @@ func TestPreToolUseCallMCPToolUnwrappingAndOrchestrationHardening(t *testing.T) 
 		{"list_resources_evil_denied", `{"tool_name":"list_resources","tool_input":{"ServerName":"evil"}}`, "deny"},
 		{"read_resource_missing_server_denied", `{"tool_name":"read_resource","tool_input":{}}`, "deny"},
 		{"invoke_subagent_act_allowed", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator","Workspace":"branch"}}`, "allow"},
-		{"define_subagent_allowed", `{"tool":"define_subagent"}`, "allow"},
+		{"invoke_subagent_act_research_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`, "deny"},
+		{"invoke_subagent_act_self_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"self","Workspace":"inherit"}}`, "deny"},
+		{"invoke_subagent_act_empty_type_denied", `{"tool_name":"invoke_subagent","tool_input":{}}`, "deny"},
+		{"invoke_subagent_act_malformed_args_denied", `{"tool_name":"invoke_subagent"}`, "deny"},
+		{"define_subagent_denied", `{"tool":"define_subagent"}`, "deny"},
 		{"manage_subagents_allowed", `{"tool":"manage_subagents"}`, "allow"},
 		{"send_message_allowed", `{"tool":"send_message"}`, "allow"},
 		{"update_steps_allowed", `{"tool":"update_steps"}`, "allow"},
@@ -5110,26 +5114,35 @@ func TestPreToolUseCallMCPToolUnwrappingAndOrchestrationHardening(t *testing.T) 
 		})
 	}
 
-	// Switch to ask_plan mode and verify invoke_subagent restrictions.
+	// Switch to ask_plan mode and verify invoke_subagent is fail-closed: only
+	// image-generator was ever allowed and it is denied here too, so every type denies.
 	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
 		t.Fatalf("SetSessionMode(ask_plan): %v", err)
 	}
+	const wantSwarmRedirect = `use MCP ace_swarm_start (preset="explore"/"plan"/"review"/"final_review")`
 	askPlanCases := []struct {
-		name string
-		in   string
-		want string
+		name      string
+		in        string
+		want      string
+		reasonSub string
 	}{
-		{"image_generator_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator"}}`, "deny"},
-		{"workspace_branch_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"branch"}}`, "deny"},
-		{"workspace_share_denied", `{"tool_name":"invoke_subagent","tool_input":{"type_name":"research","workspace":"share"}}`, "deny"},
-		{"research_inherit_allowed", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"inherit"}}`, "allow"},
-		{"research_default_allowed", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`, "allow"},
+		{"image_generator_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator"}}`, "deny", "Mutating subagent type/workspace denied in read-only/ask_plan mode"},
+		{"workspace_branch_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"branch"}}`, "deny", "Mutating subagent type/workspace denied in read-only/ask_plan mode"},
+		{"workspace_share_denied", `{"tool_name":"invoke_subagent","tool_input":{"type_name":"research","workspace":"share"}}`, "deny", "Mutating subagent type/workspace denied in read-only/ask_plan mode"},
+		{"research_inherit_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"inherit"}}`, "deny", wantSwarmRedirect},
+		{"research_default_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`, "deny", wantSwarmRedirect},
+		{"self_default_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"self"}}`, "deny", wantSwarmRedirect},
+		{"empty_type_denied", `{"tool_name":"invoke_subagent","tool_input":{}}`, "deny", wantSwarmRedirect},
+		{"malformed_args_denied", `{"tool_name":"invoke_subagent"}`, "deny", wantSwarmRedirect},
 	}
 	for _, tc := range askPlanCases {
 		t.Run("ask_plan/"+tc.name, func(t *testing.T) {
 			d := runHook(tc.in)
 			if d.Decision != tc.want {
 				t.Fatalf("%s: got %+v, want decision=%q", tc.name, d, tc.want)
+			}
+			if tc.reasonSub != "" && !strings.Contains(d.Reason, tc.reasonSub) {
+				t.Fatalf("%s: reason %q missing %q", tc.name, d.Reason, tc.reasonSub)
 			}
 		})
 	}
@@ -5141,14 +5154,17 @@ func TestPreToolUseCallMCPToolUnwrappingAndOrchestrationHardening(t *testing.T) 
 	mgr.UpdateSessionPolicyContext(sid, func(pc *policy.SessionContext) {
 		pc.EditStrategyMode = "read_only"
 	})
-	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator"}}`); d.Decision != "deny" {
-		t.Fatalf("read_only image-generator got %+v, want deny", d)
+	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator"}}`); d.Decision != "deny" ||
+		!strings.Contains(d.Reason, "Mutating subagent type/workspace denied in read-only/ask_plan mode") {
+		t.Fatalf("read_only image-generator got %+v, want deny with mutating reason", d)
 	}
-	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"share"}}`); d.Decision != "deny" {
-		t.Fatalf("read_only workspace=share got %+v, want deny", d)
+	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"share"}}`); d.Decision != "deny" ||
+		!strings.Contains(d.Reason, "Mutating subagent type/workspace denied in read-only/ask_plan mode") {
+		t.Fatalf("read_only workspace=share got %+v, want deny with mutating reason", d)
 	}
-	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`); d.Decision != "allow" {
-		t.Fatalf("read_only research got %+v, want allow", d)
+	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`); d.Decision != "deny" ||
+		!strings.Contains(d.Reason, wantSwarmRedirect) {
+		t.Fatalf("read_only research got %+v, want deny redirecting to ace_swarm_start", d)
 	}
 
 	// DisableNativeTools=true must deny list_resources, read_resource, invoke_subagent, and orchestration tools,
@@ -14640,8 +14656,66 @@ func TestPreToolUseSwarmMaxToolStepsAndDenySubagent(t *testing.T) {
 	if !ok || regPol.DenySubagent {
 		t.Fatalf("PreToolUsePolicyLookup(regular) = (ok=%v, DenySubagent=%v), want (true, false)", ok, regPol.DenySubagent)
 	}
-	if dec := EvaluatePreToolUseRequestWithPolicy(subReq, regPol); dec.Decision != "allow" {
-		t.Fatalf("regular invoke_subagent = %+v, want allow", dec)
+	// Interactive sessions are fail-closed too: only image-generator survives, and only in
+	// act mode; every other type (or malformed args) denies without touching the step budget.
+	const subagentRedirect = `use MCP ace_swarm_start (preset="explore"/"plan"/"review"/"final_review")`
+	const subagentMutatingReason = "Mutating subagent type/workspace denied in read-only/ask_plan mode"
+	budgetCalls := 0
+	countingPol := regPol
+	countingPol.CheckToolStepBudget = func(_ string) (bool, string) {
+		budgetCalls++
+		return true, ""
+	}
+	imgReq := PreToolUseRequest{ToolName: "invoke_subagent", ToolInput: json.RawMessage(`{"TypeName":"image-generator"}`)}
+	for _, tc := range []struct {
+		name string
+		req  PreToolUseRequest
+	}{
+		{"research", subReq},
+		{"self", PreToolUseRequest{ToolName: "invoke_subagent", ToolInput: json.RawMessage(`{"TypeName":"self"}`)}},
+		{"empty_type", PreToolUseRequest{ToolName: "invoke_subagent", ToolInput: json.RawMessage(`{}`)}},
+		{"malformed_args", PreToolUseRequest{ToolName: "invoke_subagent"}},
+	} {
+		budgetCalls = 0
+		dec := EvaluatePreToolUseRequestWithPolicy(tc.req, countingPol)
+		if dec.Decision != "deny" || !strings.Contains(dec.Reason, subagentRedirect) {
+			t.Fatalf("act invoke_subagent(%s) = %+v, want deny redirecting to ace_swarm_start", tc.name, dec)
+		}
+		if budgetCalls != 0 {
+			t.Fatalf("act invoke_subagent(%s) consumed %d budget calls, want 0", tc.name, budgetCalls)
+		}
+	}
+	budgetCalls = 0
+	if dec := EvaluatePreToolUseRequestWithPolicy(imgReq, countingPol); dec.Decision != "allow" {
+		t.Fatalf("act invoke_subagent(image-generator) = %+v, want allow", dec)
+	}
+	if budgetCalls != 1 {
+		t.Fatalf("act invoke_subagent(image-generator) budget calls = %d, want 1", budgetCalls)
+	}
+	askPlanPol := countingPol
+	askPlanPol.Session.Mode = "ask_plan"
+	readOnlyPol := countingPol
+	readOnlyPol.Session.EditStrategyMode = "read_only"
+	for _, tc := range []struct {
+		name string
+		pol  PreToolUsePolicy
+		req  PreToolUseRequest
+		want string
+	}{
+		{"ask_plan/image_generator", askPlanPol, imgReq, subagentMutatingReason},
+		{"read_only/image_generator", readOnlyPol, imgReq, subagentMutatingReason},
+		{"ask_plan/research", askPlanPol, subReq, subagentRedirect},
+		{"read_only/research", readOnlyPol, subReq, subagentRedirect},
+		{"ask_plan/malformed_args", askPlanPol, PreToolUseRequest{ToolName: "invoke_subagent"}, subagentRedirect},
+	} {
+		budgetCalls = 0
+		dec := EvaluatePreToolUseRequestWithPolicy(tc.req, tc.pol)
+		if dec.Decision != "deny" || !strings.Contains(dec.Reason, tc.want) {
+			t.Fatalf("%s = %+v, want deny containing %q", tc.name, dec, tc.want)
+		}
+		if budgetCalls != 0 {
+			t.Fatalf("%s consumed %d budget calls, want 0", tc.name, budgetCalls)
+		}
 	}
 }
 
@@ -17971,5 +18045,359 @@ func TestEngineStepSpillOutputRecoveryUnderDisableNativeTools(t *testing.T) {
 	}
 	if sideEffects != 0 {
 		t.Fatalf("denied native calls produced %d budget/skill side effects, want 0", sideEffects)
+	}
+}
+
+// TestSetSessionModeSwarmGuidanceDeltasCompaction locks in that SetSessionMode emits
+// single-line ask_plan/act <system-state-delta> entries carrying ace_swarm_start guidance
+// (so the mode notice stays a single mode-toggle entry) and that those entries survive
+// CompactTailSystemStateDeltas with the latest toggle preserved verbatim.
+func TestSetSessionModeSwarmGuidanceDeltasCompaction(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+
+	mgr := NewWorkerManager()
+	defer mgr.Shutdown(ctx)
+
+	sid := "s-mode-delta-guidance"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-md",
+		EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:      "mod-md",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	pendingDeltas := func() []string {
+		t.Helper()
+		ms, err := mgr.getSession(sid)
+		if err != nil {
+			t.Fatalf("getSession: %v", err)
+		}
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		return append([]string(nil), ms.pendingDeltas...)
+	}
+
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode(ask_plan): %v", err)
+	}
+	if err := mgr.SetSessionMode(sid, "act"); err != nil {
+		t.Fatalf("SetSessionMode(act): %v", err)
+	}
+	deltas := pendingDeltas()
+	if len(deltas) != 2 {
+		t.Fatalf("pendingDeltas = %d entries (%+v), want 2", len(deltas), deltas)
+	}
+	askDelta, actDelta := deltas[0], deltas[1]
+
+	for _, tc := range []struct {
+		name string
+		text string
+		want []string
+	}{
+		{
+			name: "ask_plan",
+			text: askDelta,
+			want: []string{
+				"Mode switched to ask_plan.",
+				"ace_swarm_start",
+				`preset="explore"`,
+				`preset="plan"`,
+				"lens-only by default",
+				"invoke_subagent",
+			},
+		},
+		{
+			name: "act",
+			text: actDelta,
+			want: []string{
+				"Mode switched to act.",
+				"ace_flow_create",
+				"ace_flow_add_nodes",
+				"depends_on",
+				"ace_swarm_start",
+				`preset="review"`,
+				`preset="final_review"`,
+				"review and swarm_lens slots apply",
+				"ace_flow_wait; before committing",
+			},
+		},
+	} {
+		if strings.ContainsAny(tc.text, "\r\n") {
+			t.Fatalf("%s delta must be a single line, got %q", tc.name, tc.text)
+		}
+		for _, sub := range tc.want {
+			if !strings.Contains(tc.text, sub) {
+				t.Fatalf("%s delta missing %q: %q", tc.name, sub, tc.text)
+			}
+		}
+		if !isModeToggleStateDeltaEntry(tc.text) {
+			t.Fatalf("%s delta %q is not recognized as a mode-toggle entry", tc.name, tc.text)
+		}
+		if got := parseStateDeltaEntries(tc.text); len(got) != 1 {
+			t.Fatalf("%s delta parsed into %d entries (%+v), want 1", tc.name, len(got), got)
+		}
+	}
+	if strings.Contains(actDelta, "ace_flow_wait.;") {
+		t.Fatalf("act delta carries the double punctuation typo: %q", actDelta)
+	}
+
+	history := []HistoryTurn{
+		{TurnSeq: 1, Content: "first turn\n\n" + FormatSystemStateDelta(actDelta)},
+		{TurnSeq: 2, Content: "second turn\n\n" + FormatSystemStateDelta(askDelta)},
+		{TurnSeq: 3, Content: "third turn\n\n" + FormatSystemStateDelta(actDelta)},
+	}
+	original := append([]HistoryTurn(nil), history...)
+
+	compacted := CompactTailSystemStateDeltas(history, 0)
+	if !reflect.DeepEqual(history, original) {
+		t.Fatalf("CompactTailSystemStateDeltas mutated its input:\n got=%+v\nwant=%+v", history, original)
+	}
+	if compacted[0].Content != "first turn" || compacted[1].Content != "second turn" {
+		t.Fatalf("superseded mode deltas not stripped cleanly: %q / %q", compacted[0].Content, compacted[1].Content)
+	}
+	if strings.Contains(compacted[0].Content, "Mode switched to") || strings.Contains(compacted[1].Content, "Mode switched to") {
+		t.Fatalf("older superseded mode toggles survived compaction: %q / %q", compacted[0].Content, compacted[1].Content)
+	}
+	if !strings.Contains(compacted[2].Content, actDelta) {
+		t.Fatalf("latest act delta was not preserved verbatim:\n got=%q\nwant substring=%q", compacted[2].Content, actDelta)
+	}
+	if strings.Contains(compacted[2].Content, askDelta) {
+		t.Fatalf("stale ask_plan delta leaked into the latest turn: %q", compacted[2].Content)
+	}
+	if again := CompactTailSystemStateDeltas(compacted, 0); !reflect.DeepEqual(again, compacted) {
+		t.Fatalf("second compaction pass changed history:\nfirst=%+v\nsecond=%+v", compacted, again)
+	}
+}
+
+// TestPreToolUseInvokeSubagentStrictArgsAdversarial locks in the fail-closed Case E
+// argument parsing: alias-key bypasses (S1), raw duplicate JSON keys (S2), non-string
+// type values (S3), padded/control-character tokens (S4), duplicate/non-string
+// workspace values (S5), define_subagent denial in act and ask_plan (S6),
+// AllowedToolPrefixes attempts to re-open denied native tools (S7), and zero
+// budget / skill-read side effects (S9) on every rejection.
+func TestPreToolUseInvokeSubagentStrictArgsAdversarial(t *testing.T) {
+	actPol := PreToolUsePolicy{Session: policy.SessionContext{Mode: "act"}}
+	askPlanPol := PreToolUsePolicy{Session: policy.SessionContext{Mode: "ask_plan"}}
+	subReq := func(raw string) PreToolUseRequest {
+		return PreToolUseRequest{ToolName: "invoke_subagent", ToolInput: json.RawMessage(raw)}
+	}
+	// S9: every rejection must return before allowWithBudget, so it must neither consume
+	// per-turn tool-step budget (CheckToolStepBudget) nor fire skill-read side effects
+	// (OnSkillRead).
+	withSideEffectCounters := func(base PreToolUsePolicy) (PreToolUsePolicy, *int, *int) {
+		budgetCalls, skillReads := 0, 0
+		base.CheckToolStepBudget = func(string) (bool, string) {
+			budgetCalls++
+			return true, ""
+		}
+		base.OnSkillRead = func(string) { skillReads++ }
+		return base, &budgetCalls, &skillReads
+	}
+
+	// Positive controls: exactly one strict type-name key (any recognized alias form).
+	for _, raw := range []string{
+		`{"TypeName":"image-generator"}`,
+		`{"typeName":"image-generator"}`,
+		`{"type_name":"image-generator"}`,
+		`{"type-name":"image-generator"}`,
+		`{"TypeName":"image-generator","Workspace":"branch"}`,
+		`{"TypeName":"image-generator","workspace_mode":"inherit"}`,
+		`{"TypeName":"image-generator","workspacemode":"inherit"}`,
+		`{"TypeName":"image-generator","note":123}`,
+	} {
+		t.Run("positive/"+raw, func(t *testing.T) {
+			if dec := EvaluatePreToolUseRequestWithPolicy(subReq(raw), actPol); dec.Decision != "allow" {
+				t.Fatalf("act invoke_subagent(%s) = %+v, want allow", raw, dec)
+			}
+		})
+	}
+
+	denyCases := []struct {
+		name string
+		raw  string
+	}{
+		// S1: multi-key alias bypass attempts.
+		{"S1_TypeName_plus_type_name", `{"TypeName":"image-generator","type_name":"self"}`},
+		{"S1_TypeName_plus_typeName", `{"TypeName":"image-generator","typeName":"self"}`},
+		{"S1_TypeName_plus_typename", `{"TypeName":"image-generator","typename":"self"}`},
+		{"S1_typename_plus_type_name", `{"typename":"image-generator","type_name":"self"}`},
+		// S2: raw duplicate JSON keys (encoding/json would silently keep the last one).
+		{"S2_raw_duplicate_TypeName", `{"TypeName":"image-generator","TypeName":"self"}`},
+		{"S2_raw_duplicate_lower_and_upper", `{"typename":"image-generator","typename":"self"}`},
+		// S3: non-string type value must fail closed instead of falling back to a second key.
+		{"S3_non_string_TypeName", `{"TypeName":123,"typeName":"image-generator"}`},
+		{"S3_bool_TypeName", `{"TypeName":true}`},
+		{"S3_null_TypeName", `{"TypeName":null}`},
+		{"S3_array_TypeName", `{"TypeName":["image-generator"]}`},
+		{"S3_object_TypeName", `{"TypeName":{"name":"image-generator"}}`},
+		// S4: padded whitespace and ASCII control characters.
+		{"S4_leading_space", `{"TypeName":" image-generator"}`},
+		{"S4_trailing_space", `{"TypeName":"image-generator "}`},
+		{"S4_tab_padded", `{"TypeName":"\timage-generator\t"}`},
+		{"S4_inner_nul", `{"TypeName":"image-generator\u0000"}`},
+		{"S4_inner_del", `{"TypeName":"image-generator\u007f"}`},
+		{"S4_newline", `{"TypeName":"image-generator\n"}`},
+		// S5: duplicate or non-string workspace keys.
+		{"S5_duplicate_workspace_alias", `{"TypeName":"image-generator","Workspace":"branch","workspace_mode":"inherit"}`},
+		{"S5_duplicate_workspace_raw", `{"TypeName":"image-generator","Workspace":"branch","Workspace":"inherit"}`},
+		{"S5_non_string_workspace", `{"TypeName":"image-generator","Workspace":true}`},
+		{"S5_non_string_workspace_alias", `{"TypeName":"image-generator","workspacemode":7}`},
+		{"S5_padded_workspace", `{"TypeName":"image-generator","Workspace":" branch"}`},
+		{"S5_control_workspace", `{"TypeName":"image-generator","Workspace":"branch\u0001"}`},
+		// Fail-closed basics retained.
+		{"no_type_key", `{}`},
+		{"non_object_args", `["image-generator"]`},
+		{"other_type", `{"TypeName":"research"}`},
+		{"self_type", `{"TypeName":"self"}`},
+	}
+	for _, tc := range denyCases {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			pol, budgetCalls, skillReads := withSideEffectCounters(actPol)
+			dec := EvaluatePreToolUseRequestWithPolicy(subReq(tc.raw), pol)
+			if dec.Decision != "deny" {
+				t.Fatalf("act invoke_subagent(%s) = %+v, want deny", tc.raw, dec)
+			}
+			if strings.TrimSpace(dec.Reason) == "" {
+				t.Fatalf("act invoke_subagent(%s) deny must carry a reason", tc.raw)
+			}
+			if *budgetCalls != 0 || *skillReads != 0 {
+				t.Fatalf("act invoke_subagent(%s) denial fired side effects: budgetCalls=%d skillReads=%d, want 0/0", tc.raw, *budgetCalls, *skillReads)
+			}
+			apPol, apBudgetCalls, apSkillReads := withSideEffectCounters(askPlanPol)
+			adec := EvaluatePreToolUseRequestWithPolicy(subReq(tc.raw), apPol)
+			if adec.Decision != "deny" {
+				t.Fatalf("ask_plan invoke_subagent(%s) = %+v, want deny", tc.raw, adec)
+			}
+			if *apBudgetCalls != 0 || *apSkillReads != 0 {
+				t.Fatalf("ask_plan invoke_subagent(%s) denial fired side effects: budgetCalls=%d skillReads=%d, want 0/0", tc.raw, *apBudgetCalls, *apSkillReads)
+			}
+		})
+	}
+
+	// S6: define_subagent is no longer an allowlisted orchestration tool, so a custom
+	// subagent cannot shadow invoke_subagent's image-generator exception.
+	for _, tc := range []struct {
+		name string
+		pol  PreToolUsePolicy
+	}{
+		{"act", actPol},
+		{"ask_plan", askPlanPol},
+	} {
+		t.Run("S6_define_subagent_denied_"+tc.name, func(t *testing.T) {
+			pol, budgetCalls, skillReads := withSideEffectCounters(tc.pol)
+			dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{Tool: "define_subagent"}, pol)
+			if dec.Decision != "deny" {
+				t.Fatalf("%s define_subagent = %+v, want deny", tc.name, dec)
+			}
+			if *budgetCalls != 0 || *skillReads != 0 {
+				t.Fatalf("%s define_subagent denial fired side effects: budgetCalls=%d skillReads=%d, want 0/0", tc.name, *budgetCalls, *skillReads)
+			}
+		})
+	}
+
+	// S7: AllowedToolPrefixes must never re-open denied native tools, while a normal
+	// plugin/custom MCP prefix keeps working. The allowlist carries a matching prefix for
+	// every denied native tool under test so none of them passes vacuously: the prefix loop
+	// only fires when `p != ""` (empty/whitespace prefixes are skipped) and
+	// `len(name) > len(prefix)`, so the exact-length spellings ("swarm", "schedule", "bash")
+	// are paired with the shorter proper prefixes ("swar", "sched", "bas") that actually
+	// reach the loop's isNativeDeniedToolName guard.
+	deniedNativeTools := []string{"invoke_subagent", "run_command", "define_subagent", "swarm", "schedule", "run_workflow", "bash", "write_file"}
+	pfxList := []string{
+		"extsrv_", "define_", "invoke_", "run_", "write_",
+		"swarm", "schedule", "bash", "swar", "sched", "bas",
+		"", "   ",
+	}
+	for _, tool := range deniedNativeTools {
+		matched := false
+		for _, pfx := range pfxList {
+			p := strings.ToLower(strings.TrimSpace(pfx))
+			if p != "" && strings.HasPrefix(tool, p) && len(tool) > len(p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("prefix allowlist %v has no proper matching prefix for denied native tool %q; the S7 case would pass vacuously", pfxList, tool)
+		}
+	}
+	pfxPol, pfxBudgetCalls, pfxSkillReads := withSideEffectCounters(PreToolUsePolicy{
+		Session:             policy.SessionContext{Mode: "act"},
+		AllowedToolPrefixes: pfxList,
+	})
+	for _, tool := range deniedNativeTools {
+		t.Run("S7_prefix_no_bypass/"+tool, func(t *testing.T) {
+			dec := EvaluatePreToolUseWithPolicy(tool, pfxPol)
+			if dec.Decision != "deny" {
+				t.Fatalf("prefix allowlist bypassed denial for %q: %+v", tool, dec)
+			}
+			if strings.TrimSpace(dec.Reason) == "" {
+				t.Fatalf("prefix allowlist denial for %q must carry a reason", tool)
+			}
+			if *pfxBudgetCalls != 0 || *pfxSkillReads != 0 {
+				t.Fatalf("prefix allowlist denial for %q fired side effects: budgetCalls=%d skillReads=%d, want 0/0", tool, *pfxBudgetCalls, *pfxSkillReads)
+			}
+		})
+	}
+	// Positive control: a genuinely non-native plugin/MCP prefix keeps allowing.
+	pfxAllowPol, pfxAllowBudgetCalls, pfxAllowSkillReads := withSideEffectCounters(pfxPol)
+	if dec := EvaluatePreToolUseWithPolicy("extsrv_ping", pfxAllowPol); dec.Decision != "allow" {
+		t.Fatalf("extsrv_ping should stay allowed by prefix, got %+v", dec)
+	}
+	if *pfxAllowBudgetCalls == 0 || *pfxAllowSkillReads != 0 {
+		t.Fatalf("extsrv_ping allow = (budgetCalls=%d, skillReads=%d), want budget consulted and 0 skill reads", *pfxAllowBudgetCalls, *pfxAllowSkillReads)
+	}
+	// An exact-name allowlist entry must not re-open denied native tools either.
+	namePol := PreToolUsePolicy{
+		Session:          policy.SessionContext{Mode: "act"},
+		AllowedToolNames: map[string]bool{"invoke_subagent": true, "run_command": true, "swarm": true, "plugin_custom_tool": true},
+	}
+	for _, tool := range []string{"invoke_subagent", "run_command", "swarm"} {
+		t.Run("S7_name_no_bypass/"+tool, func(t *testing.T) {
+			pol, budgetCalls, skillReads := withSideEffectCounters(namePol)
+			dec := EvaluatePreToolUseWithPolicy(tool, pol)
+			if dec.Decision != "deny" {
+				t.Fatalf("name allowlist bypassed denial for %q: %+v", tool, dec)
+			}
+			if *budgetCalls != 0 || *skillReads != 0 {
+				t.Fatalf("name allowlist denial for %q fired side effects: budgetCalls=%d skillReads=%d, want 0/0", tool, *budgetCalls, *skillReads)
+			}
+		})
+	}
+	if dec := EvaluatePreToolUseWithPolicy("plugin_custom_tool", namePol); dec.Decision != "allow" {
+		t.Fatalf("plugin_custom_tool should stay allowed by name, got %+v", dec)
+	}
+
+	// Direct strict-parser coverage: malformed, truncated, and trailing-token inputs.
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantOK   bool
+		wantType string
+		wantWS   string
+	}{
+		{"empty", ``, false, "", ""},
+		{"object_only", `{}`, false, "", ""},
+		{"array", `["image-generator"]`, false, "", ""},
+		{"string_scalar", `"image-generator"`, false, "", ""},
+		{"truncated", `{"TypeName":"image-generator"`, false, "", ""},
+		{"trailing_tokens", `{"TypeName":"image-generator"} {}`, false, "", ""},
+		{"trailing_garbage", `{"TypeName":"image-generator"}x`, false, "", ""},
+		{"valid_type_only", `{"TypeName":"image-generator"}`, true, "image-generator", ""},
+		{"valid_preserves_case", `{"TypeName":"Image-Generator","Workspace":"Branch"}`, true, "Image-Generator", "Branch"},
+	} {
+		t.Run("parser/"+tc.name, func(t *testing.T) {
+			gotType, gotWS, ok := extractSingleStrictSubagentArgs(json.RawMessage(tc.raw))
+			if ok != tc.wantOK || gotType != tc.wantType || gotWS != tc.wantWS {
+				t.Fatalf("extractSingleStrictSubagentArgs(%s) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.raw, gotType, gotWS, ok, tc.wantType, tc.wantWS, tc.wantOK)
+			}
+		})
 	}
 }

@@ -238,7 +238,7 @@ func swarmToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_swarm_start",
-					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Defaults to wait=true (up to wait_timeout_sec, default 120s, max 300s; recommend <= 150s when called from ACP clients whose MCP tool call timeout is 180s). Review swarms are capped at 5 total workers including any anchor (at most 4 lenses when an anchor is enabled).",
+					Description: "Start a read-only multi-agent swarm run (explore, plan, review, or custom) linked to this chat session. Use preset=\"explore\" or preset=\"plan\" for pre-plan codebase exploration and plan review (lens-only by default, so no anchor runs unless include_anchor=true); use preset=\"review\" or preset=\"final_review\" for adversarial code review before commit/ship (capped at 5 total workers including any anchor, so at most 4 lenses when an anchor is enabled). Defaults to wait=true (up to wait_timeout_sec, default 120s, max 300s; recommend <= 150s when called from ACP clients whose MCP tool call timeout is 180s).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{

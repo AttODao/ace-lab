@@ -121,6 +121,69 @@ effort = "low"
 behavior_profile = "deepseek-v4"
 prompt_focus = "Inventory existing test harnesses, mocks, fixtures, verification gates, and external dependency or schema constraints."
 
+[swarm_presets.plan]
+kind = "plan"
+isolation_mode = "shared_board"
+anchor_adjudicates = false
+include_anchor = false
+default_worker_count = 3
+max_workers = 5
+quorum = 2
+fallback_max_workers = 2
+timeout_s = 240
+max_cost_usd = 2.00
+
+[swarm_presets.plan.anchor]
+id = "anchor-plan"
+title = "Planning Anchor (Neon)"
+role = "architect"
+engine = "agy-acp"
+model = "gemini-4-neon"
+effort = "high"
+max_tool_steps = 18
+behavior_profile = "gemini-neon"
+prompt_focus = "Verify cross-cutting architecture invariants, layer boundaries, and design trade-offs directly in workspace files and corroborate or challenge peer planning lenses via ace_swarm_board(since_seq, limit)."
+
+[[swarm_presets.plan.lenses]]
+id = "scope-architecture"
+title = "Scope & Architecture Map"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "low"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Map impacted modules, layer DAG L0..L8, config/plugin wiring, and Part I/II boundaries."
+
+[[swarm_presets.plan.lenses]]
+id = "risks-invariants"
+title = "Risks & Invariants"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "high"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Identify breaking assertions, concurrency/locking risks, fail-closed security edges, and migration or compatibility invariants."
+
+[[swarm_presets.plan.lenses]]
+id = "test-spec-impact"
+title = "Tests & Spec Impact"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "medium"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Audit affected unit/integration tests, docs/spec/design/contracts/test-plan sync surfaces, and verification gates."
+
+[[swarm_presets.plan.lenses]]
+id = "alternatives-scope"
+title = "Alternatives & Scope Challenge"
+role = "fast"
+engine = "routerplus"
+model = "deepseek/deepseek-v4.1-flash-1214"
+effort = "low"
+behavior_profile = "deepseek-v4"
+prompt_focus = "Challenge unnecessary complexity, flag over-engineering or false-positive hooks, and propose minimal high-leverage alternatives."
+
 [swarm_presets.review]
 kind = "review"
 isolation_mode = "blind"

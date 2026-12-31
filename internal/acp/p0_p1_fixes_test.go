@@ -1700,9 +1700,9 @@ func TestA8QueueStateDeltaAndSharedDriverIPCRouting(t *testing.T) {
 	mux := http.NewServeMux()
 	RegisterIPCRoutes(mux, mcpSrv, mgr)
 
-	callPreToolUse := func(convID string) PreToolUseDecision {
+	callPreToolUseType := func(convID, typeName string) PreToolUseDecision {
 		t.Helper()
-		body := fmt.Sprintf(`{"tool_name":"invoke_subagent","conversationId":%q,"arguments":{"TypeName":"self","Workspace":"branch"}}`, convID)
+		body := fmt.Sprintf(`{"tool_name":"invoke_subagent","conversationId":%q,"arguments":{"TypeName":%q,"Workspace":"branch"}}`, convID, typeName)
 		req := httptest.NewRequest(http.MethodPost, PreToolUseIPCPath, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+parentToken)
@@ -1710,7 +1710,7 @@ func TestA8QueueStateDeltaAndSharedDriverIPCRouting(t *testing.T) {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("PreToolUse(%s) status = %d, body = %s", convID, rec.Code, rec.Body.String())
+			t.Fatalf("PreToolUse(%s, %s) status = %d, body = %s", convID, typeName, rec.Code, rec.Body.String())
 		}
 		var dec PreToolUseDecision
 		if jerr := json.NewDecoder(rec.Body).Decode(&dec); jerr != nil {
@@ -1718,11 +1718,23 @@ func TestA8QueueStateDeltaAndSharedDriverIPCRouting(t *testing.T) {
 		}
 		return dec
 	}
+	// image-generator stays the only subagent type allowed in act mode, so it keeps
+	// exercising the conversationId resolution allow path below.
+	callPreToolUse := func(convID string) PreToolUseDecision {
+		t.Helper()
+		return callPreToolUseType(convID, "image-generator")
+	}
 	if decParent := callPreToolUse("acp-shared-parent"); decParent.Decision != "allow" {
 		t.Fatalf("PreToolUse(parent) = %+v, want allow", decParent)
 	}
 	if decChild := callPreToolUse("acp-shared-child"); decChild.Decision != "deny" {
 		t.Fatalf("PreToolUse(child) = %+v, want deny (read_only subtask resolved via ResolveACPSessionID)", decChild)
+	}
+	// Non image-generator subagent types are denied even in act mode for interactive sessions.
+	for _, typeName := range []string{"research", "self"} {
+		if decDenied := callPreToolUseType("acp-shared-parent", typeName); decDenied.Decision != "deny" {
+			t.Fatalf("PreToolUse(parent, %s) = %+v, want deny (non image-generator subagent denied in interactive session)", typeName, decDenied)
+		}
 	}
 
 	parentMS, err := mgr.getSession(parentSID)

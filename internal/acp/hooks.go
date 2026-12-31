@@ -34,6 +34,10 @@ const StopCheckIPCPath = "/internal/ipc/stop-check"
 // maxHookBodyBytes caps incoming IPC hook JSON request bodies (1 MiB).
 const maxHookBodyBytes = 1 << 20
 
+// subagentRedirectReason is the single redirect notice emitted for every denied
+// invoke_subagent call so engines fall back to MCP ace_swarm_start / ace_flow_create.
+const subagentRedirectReason = `Native invoke_subagent is denied; use MCP ace_swarm_start (preset="explore"/"plan"/"review"/"final_review") for read-only parallel exploration/planning/review or ace_flow_create for implementation (only image-generator is allowed in act mode).`
+
 func shellQuoteArg(s string) string {
 	if s == "" {
 		return "''"
@@ -469,6 +473,110 @@ func extractPreToolUseStringArg(obj map[string]json.RawMessage, keys ...string) 
 	return ""
 }
 
+// isStrictSubagentToken reports whether s is a non-empty token carrying no
+// leading/trailing whitespace and no ASCII control characters (0x00-0x1f, 0x7f).
+func isStrictSubagentToken(s string) bool {
+	if s == "" || strings.TrimSpace(s) != s {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c <= 0x1f || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// strictJSONStringArg reports whether raw is a JSON string scalar and returns its value.
+func strictJSONStringArg(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// extractSingleStrictSubagentArgs token-scans the top-level JSON object of raw and
+// returns the single subagent type-name and optional workspace values. It fails closed
+// on malformed input, non-objects, trailing tokens, ANY duplicate JSON key (exact or
+// case-insensitive), non-string or blank/control-character values, and on 0 or 2+
+// type-name keys (case-insensitive typename/type_name/type-name) or 2+ workspace keys
+// (workspace/workspace_mode/workspacemode). Callers lowercase only after success.
+func extractSingleStrictSubagentArgs(raw json.RawMessage) (typeName, workspace string, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", "", false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return "", "", false
+	}
+	if d, isDelim := tok.(json.Delim); !isDelim || d != '{' {
+		return "", "", false
+	}
+	seenKeys := make(map[string]struct{})
+	typeNameCount, workspaceCount := 0, 0
+	for dec.More() {
+		keyTok, kerr := dec.Token()
+		if kerr != nil {
+			return "", "", false
+		}
+		key, isStr := keyTok.(string)
+		if !isStr {
+			return "", "", false
+		}
+		lowerKey := strings.ToLower(key)
+		if _, dup := seenKeys[lowerKey]; dup {
+			return "", "", false
+		}
+		seenKeys[lowerKey] = struct{}{}
+		var valRaw json.RawMessage
+		if derr := dec.Decode(&valRaw); derr != nil {
+			return "", "", false
+		}
+		kind := ""
+		switch lowerKey {
+		case "typename", "type_name", "type-name":
+			kind = "type"
+		case "workspace", "workspace_mode", "workspacemode":
+			kind = "workspace"
+		}
+		if kind == "" {
+			continue
+		}
+		s, isString := strictJSONStringArg(valRaw)
+		if !isString || !isStrictSubagentToken(s) {
+			return "", "", false
+		}
+		if kind == "type" {
+			typeNameCount++
+			typeName = s
+			continue
+		}
+		workspaceCount++
+		workspace = s
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		return "", "", false
+	}
+	if d, isDelim := tok.(json.Delim); !isDelim || d != '}' {
+		return "", "", false
+	}
+	if _, terr := dec.Token(); terr != io.EOF {
+		return "", "", false
+	}
+	if typeNameCount != 1 || workspaceCount > 1 {
+		return "", "", false
+	}
+	return typeName, workspace, true
+}
+
 // allowWithBudget routes every would-be-allowed tool call through the optional
 // per-session tool step budget before returning an allow decision.
 func allowWithBudget(pol PreToolUsePolicy, effectiveToolName string) PreToolUseDecision {
@@ -584,7 +692,7 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 		}
 	}
 	if len(pol.AllowedToolNames) > 0 {
-		if name != "" && pol.AllowedToolNames[name] {
+		if name != "" && pol.AllowedToolNames[name] && !isNativeDeniedToolName(name) {
 			dec := allowWithBudget(pol, name)
 			// Skill-hit side effects must never fire for a call the step budget already denied.
 			if dec.Decision == "allow" && name == "ace_read" {
@@ -606,6 +714,11 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 	for _, pfx := range pol.AllowedToolPrefixes {
 		p := strings.ToLower(strings.TrimSpace(pfx))
 		if p != "" && strings.HasPrefix(name, p) && len(name) > len(p) {
+			// Prefix allowlists (plugin/custom MCP tool prefixes) must never re-open
+			// native denied tools such as invoke_subagent, run_command, or swarm.
+			if isNativeDeniedToolName(name) {
+				break
+			}
 			return allowWithBudget(pol, name)
 		}
 	}
@@ -655,7 +768,8 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 		return allowWithBudget(pol, name)
 	}
 
-	// Case E: invoke_subagent blocks mutating types/workspaces in ask_plan or read_only mode.
+	// Case E: invoke_subagent is fail-closed; only image-generator is allowed, and only
+	// outside read-only/ask_plan sessions. Every other type redirects to swarm/flow MCP tools.
 	if name == "invoke_subagent" {
 		if pol.DisableNativeTools {
 			return PreToolUseDecision{
@@ -669,19 +783,34 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 				Reason:   "invoke_subagent denied inside Flow/Swarm worker.",
 			}
 		}
-		if pol.Session.Mode == "ask_plan" || pol.Session.EditStrategyMode == "read_only" {
-			if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
-				typeName := strings.ToLower(extractPreToolUseStringArg(obj, "TypeName", "typeName", "type_name"))
-				workspace := strings.ToLower(extractPreToolUseStringArg(obj, "Workspace", "workspace"))
-				if typeName == "image-generator" || workspace == "branch" || workspace == "share" {
-					return PreToolUseDecision{
-						Decision: "deny",
-						Reason:   "Mutating subagent type/workspace denied in read-only/ask_plan mode",
-					}
-				}
+		typeNameRaw, workspaceRaw, strict := extractSingleStrictSubagentArgs(req.effectiveToolArgs())
+		if !strict {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "invoke_subagent requires a strict single type-name JSON object argument; " + subagentRedirectReason,
 			}
 		}
-		return allowWithBudget(pol, name)
+		typeName := strings.ToLower(typeNameRaw)
+		workspace := strings.ToLower(workspaceRaw)
+		if pol.Session.Mode == "ask_plan" || pol.Session.EditStrategyMode == "read_only" {
+			if typeName == "image-generator" || workspace == "branch" || workspace == "share" {
+				return PreToolUseDecision{
+					Decision: "deny",
+					Reason:   "Mutating subagent type/workspace denied in read-only/ask_plan mode",
+				}
+			}
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   subagentRedirectReason,
+			}
+		}
+		if typeName == "image-generator" {
+			return allowWithBudget(pol, name)
+		}
+		return PreToolUseDecision{
+			Decision: "deny",
+			Reason:   subagentRedirectReason,
+		}
 	}
 
 	// Case F: Safe orchestration native tools (explicitly excluding swarm, schedule, run_workflow).
@@ -785,8 +914,23 @@ func isNativeWriteTool(name string) bool {
 
 func isSafeOrchestrationNativeTool(name string) bool {
 	switch name {
-	case "define_subagent", "manage_subagents", "send_message",
+	case "manage_subagents", "send_message",
 		"update_steps", "ask_question", "manage_task", "search_web":
+		return true
+	default:
+		return false
+	}
+}
+
+// isNativeDeniedToolName reports whether name is a native tool that PreToolUse always
+// denies (native shell/write, nested subagent invocation/definition, and the engine's
+// own swarm/schedule/workflow orchestration tools). No allowlist or prefix may re-open it.
+func isNativeDeniedToolName(name string) bool {
+	if isNativeShellTool(name) || isNativeWriteTool(name) {
+		return true
+	}
+	switch name {
+	case "invoke_subagent", "define_subagent", "swarm", "schedule", "run_workflow":
 		return true
 	default:
 		return false

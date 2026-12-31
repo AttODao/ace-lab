@@ -6938,3 +6938,147 @@ title = "Plan Lens"
 		}
 	})
 }
+
+// TestSwarmPresetPlanManifest verifies the shipped-shape [swarm_presets.plan] block
+// declared by a plugin manifest parses into a lens-only planning preset with 4 lenses,
+// its anchor template preserved, and that the merged bundle passes validation.
+func TestSwarmPresetPlanManifest(t *testing.T) {
+	isolateXDGEnv(t)
+	planPresetTOML := `id = "plan-preset-plugin"
+version = "1.0.0"
+description = "Declares the plan swarm preset"
+
+[swarm_presets.plan]
+kind = "plan"
+isolation_mode = "shared_board"
+anchor_adjudicates = false
+include_anchor = false
+default_worker_count = 3
+max_workers = 5
+quorum = 2
+fallback_max_workers = 2
+timeout_s = 240
+max_cost_usd = 2.00
+
+[swarm_presets.plan.anchor]
+id = "anchor-plan"
+title = "Planning Anchor"
+role = "architect"
+engine = "core-acp"
+model = "base-model"
+effort = "high"
+max_tool_steps = 18
+behavior_profile = "base-prof"
+prompt_focus = "Verify cross-cutting architecture invariants and design trade-offs in workspace files."
+
+[[swarm_presets.plan.lenses]]
+id = "scope-architecture"
+title = "Scope & Architecture Map"
+role = "fast"
+engine = "core-acp"
+model = "base-model"
+effort = "low"
+behavior_profile = "base-prof"
+prompt_focus = "Map impacted modules, layer DAG, config/plugin wiring, and Part I/II boundaries."
+
+[[swarm_presets.plan.lenses]]
+id = "risks-invariants"
+title = "Risks & Invariants"
+role = "fast"
+engine = "core-acp"
+model = "base-model"
+effort = "high"
+behavior_profile = "base-prof"
+prompt_focus = "Identify breaking assertions, concurrency risks, fail-closed edges, and migration invariants."
+
+[[swarm_presets.plan.lenses]]
+id = "test-spec-impact"
+title = "Tests & Spec Impact"
+role = "fast"
+engine = "core-acp"
+model = "base-model"
+effort = "medium"
+behavior_profile = "base-prof"
+prompt_focus = "Audit affected tests, docs/spec/design sync surfaces, and verification gates."
+
+[[swarm_presets.plan.lenses]]
+id = "alternatives-scope"
+title = "Alternatives & Scope Challenge"
+role = "fast"
+engine = "core-acp"
+model = "base-model"
+effort = "low"
+behavior_profile = "base-prof"
+prompt_focus = "Challenge unnecessary complexity and propose minimal high-leverage alternatives."
+`
+	pluginDir := filepath.Join(t.TempDir(), "plan-preset-plugin")
+	writeFileStrict(t, filepath.Join(pluginDir, "plugin.toml"), planPresetTOML)
+
+	// (1) Manifest parsing keeps the preset tri-state and worker limits.
+	m, err := LoadPluginManifest(pluginDir)
+	if err != nil {
+		t.Fatalf("LoadPluginManifest: %v", err)
+	}
+	preset, ok := m.SwarmPresets["plan"]
+	if !ok {
+		t.Fatalf("plugin manifest swarm_presets.plan missing")
+	}
+	if preset.Kind != "plan" {
+		t.Fatalf("plan kind = %q, want plan", preset.Kind)
+	}
+	if preset.IncludeAnchor == nil || *preset.IncludeAnchor {
+		t.Fatalf("plan IncludeAnchor = %v, want explicit false", preset.IncludeAnchor)
+	}
+	if preset.AnchorAdjudicates {
+		t.Fatalf("plan AnchorAdjudicates = true, want false")
+	}
+	if preset.DefaultWorkerCount != 3 {
+		t.Fatalf("plan default_worker_count = %d, want 3", preset.DefaultWorkerCount)
+	}
+	if preset.MaxWorkers != 5 {
+		t.Fatalf("plan max_workers = %d, want 5", preset.MaxWorkers)
+	}
+	if len(preset.Lenses) != 4 {
+		t.Fatalf("plan lenses = %d, want 4", len(preset.Lenses))
+	}
+	if preset.Anchor == nil || preset.Anchor.ID != "anchor-plan" {
+		t.Fatalf("plan Anchor = %+v, want preserved anchor-plan template", preset.Anchor)
+	}
+
+	// (2) Bundle merge keeps the parsed values and validates as lens-only.
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeMinimalCoreConfig(t, cfgDir, "")
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "plan-preset-plugin", "plugin.toml"), planPresetTOML)
+	bundle, err := LoadConfigBundle(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadConfigBundle: %v", err)
+	}
+	merged, ok := bundle.Daemon.Swarm.Presets["plan"]
+	if !ok {
+		t.Fatalf("bundle swarm.presets.plan missing")
+	}
+	if merged.Kind != "plan" {
+		t.Fatalf("bundle plan kind = %q, want plan", merged.Kind)
+	}
+	if merged.IsolationMode != "shared_board" {
+		t.Fatalf("bundle plan isolation_mode = %q, want shared_board", merged.IsolationMode)
+	}
+	if merged.AnchorAdjudicates {
+		t.Fatalf("bundle plan AnchorAdjudicates = true, want false")
+	}
+	if merged.IncludeAnchor == nil || *merged.IncludeAnchor {
+		t.Fatalf("bundle plan IncludeAnchor = %v, want explicit false", merged.IncludeAnchor)
+	}
+	if merged.DefaultWorkerCount != 3 || merged.MaxWorkers != 5 {
+		t.Fatalf("bundle plan counts = (%d, %d), want (3, 5)", merged.DefaultWorkerCount, merged.MaxWorkers)
+	}
+	if len(merged.Lenses) != 4 {
+		t.Fatalf("bundle plan lenses = %d, want 4", len(merged.Lenses))
+	}
+	if merged.Anchor == nil {
+		t.Fatalf("bundle plan anchor template dropped")
+	}
+	if err := ValidateDaemonConfig(&bundle.Daemon); err != nil {
+		t.Fatalf("ValidateDaemonConfig(plan preset bundle): %v", err)
+	}
+}
