@@ -5378,7 +5378,7 @@ func TestSwarmCustomLensInheritsPresetAndSwarmLensBaseline(t *testing.T) {
 				Usage:      &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
 			}, nil
 		}, func(opts *Options, _ *stubQuotaGuard) {
-			for _, id := range []string{"eng-fast", "eng-reviewer", "eng-preset-rev0", "eng-preset-rev1", "eng-slot-override"} {
+			for _, id := range []string{"eng-fast", "eng-reviewer", "eng-preset-rev0", "eng-preset-rev1", "eng-slot-override", "eng-opt"} {
 				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
 			}
 			opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
@@ -5386,6 +5386,11 @@ func TestSwarmCustomLensInheritsPresetAndSwarmLensBaseline(t *testing.T) {
 			}
 			opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
 				Engine: "eng-reviewer", Model: "model-reviewer", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			// Named optional profile: a role key outside Routing.Roles keeps its own
+			// explicit engine/model instead of following the swarm_lens baseline.
+			opts.Routing.OptionalProfiles = map[string]config.RoleBinding{
+				"opt-deep": {Engine: "eng-opt", Model: "model-opt", BehaviorProfile: "prof-default", DefaultEffort: "high"},
 			}
 			opts.Routing.Models = []config.ModelCatalogEntry{
 				{Engine: "eng-preset-rev0", Model: "model-preset-rev0", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
@@ -5494,18 +5499,27 @@ func TestSwarmCustomLensInheritsPresetAndSwarmLensBaseline(t *testing.T) {
 		assertBinding(t, revInfo, observed, "custom-rev", "eng-preset-rev0", "model-preset-rev0", "medium")
 
 		expInfo, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
-			Kind: "explore", Goal: "Non-preset explore custom lens uses swarm_lens baseline",
+			Kind: "explore", Goal: "Non-preset explore custom lenses use swarm_lens baseline",
 			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
 			Lenses: []mcp.SwarmLensSpec{
 				{ID: "custom-exp", Title: "Custom Explore Lens", PromptFocus: "Map architecture"},
-				{ID: "custom-role", Title: "Explicit Role Lens", Role: string(config.RoleFast), PromptFocus: "Honor explicit role"},
+				{ID: "custom-fast", Title: "Generic Fast Role Lens", Role: string(config.RoleFast), PromptFocus: "Generic capability roles follow swarm_lens"},
+				{ID: "custom-reviewer", Title: "Generic Reviewer Role Lens", Role: string(config.RoleReviewer), PromptFocus: "Generic capability roles follow swarm_lens"},
+				{ID: "custom-architect", Title: "Generic Architect Role Lens", Role: string(config.RoleArchitect), PromptFocus: "Generic capability roles follow swarm_lens"},
+				{ID: "custom-opt", Title: "Named Optional Profile Lens", Role: "opt-deep", PromptFocus: "Named optional profiles keep their own binding"},
 			},
 		})
 		if err != nil || expInfo.Status != StatusDone {
 			t.Fatalf("StartRun(explore) = (%q, %v), want (done, nil)", expInfo.Status, err)
 		}
+		// Role-less and generic capability-role lenses resolve to the swarm_lens baseline
+		// instead of falling through to raw role bindings (eng-fast/model-fast, ...).
 		assertBinding(t, expInfo, observed, "custom-exp", "eng-preset-rev0", "model-preset-rev0", "medium")
-		assertBinding(t, expInfo, observed, "custom-role", "eng-fast", "model-fast", "low")
+		assertBinding(t, expInfo, observed, "custom-fast", "eng-preset-rev0", "model-preset-rev0", "medium")
+		assertBinding(t, expInfo, observed, "custom-reviewer", "eng-preset-rev0", "model-preset-rev0", "medium")
+		assertBinding(t, expInfo, observed, "custom-architect", "eng-preset-rev0", "model-preset-rev0", "medium")
+		// A named optional profile keeps its explicit engine/model/effort.
+		assertBinding(t, expInfo, observed, "custom-opt", "eng-opt", "model-opt", "high")
 	})
 
 	t.Run("preset_custom_lenses_inherit_preset_role_binding", func(t *testing.T) {
@@ -5581,6 +5595,750 @@ func TestSwarmCustomLensInheritsPresetAndSwarmLensBaseline(t *testing.T) {
 		overriddenInfo, overriddenObs := runWithRolePreset(t, true)
 		assertBinding(t, overriddenInfo, overriddenObs, "custom-0", "eng-slot-override", "model-slot-override", "low")
 		assertBinding(t, overriddenInfo, overriddenObs, "custom-1", "eng-slot-override", "model-slot-override", "low")
+	})
+}
+
+// findSwarmMember returns the member row with the given id or fails the test.
+func findSwarmMember(t *testing.T, rows []mcp.SwarmMemberInfo, id string) mcp.SwarmMemberInfo {
+	t.Helper()
+	for i := range rows {
+		if rows[i].MemberID == id {
+			return rows[i]
+		}
+	}
+	t.Fatalf("member %q missing from %+v", id, rows)
+	return mcp.SwarmMemberInfo{}
+}
+
+// TestSwarmCustomLensRoleIgnoresGenericCapabilityRoles pins the custom-lens role
+// resolution fix: a lens that omits engine and model must follow the configured
+// swarm_lens / swarm_anchor / review feature slot even when it names a generic
+// capability role such as reviewer, architect, or fast. Only a named optional
+// profile keeps an explicit binding of its own.
+func TestSwarmCustomLensRoleIgnoresGenericCapabilityRoles(t *testing.T) {
+	ctx := context.Background()
+
+	// Generic capability roles point at eng-carbon/model-carbon and
+	// eng-helium/model-helium so any leak of a role binding is unmistakable, while
+	// the swarm_lens baseline resolves to eng-http/model-deepseek.
+	newHarness := func(t *testing.T) (*testSwarmHarness, *atomic.Int64) {
+		t.Helper()
+		var turns atomic.Int64
+		h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			turns.Add(1)
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens ok", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+			}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{"eng-http", "eng-carbon", "eng-helium"} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+				Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "low",
+			}
+			opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+				Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			opts.Routing.Roles[config.RoleArchitect] = config.RoleBinding{
+				Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+			}
+			presets := opts.SwarmCfg.Presets
+			review := presets["review"]
+			review.Lenses = []config.SwarmMemberTemplate{{
+				ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+				BehaviorProfile: "prof-default", Effort: "medium",
+			}}
+			presets["review"] = review
+			explore := presets["explore"]
+			explore.Lenses = nil
+			presets["explore"] = explore
+			opts.SwarmCfg.Presets = presets
+
+			// swarm_lens carries only a fallback chain, so PrimaryOverridden stays false
+			// and the slot baseline (explore/review lens template) must still apply.
+			settings := config.DefaultUserSettings()
+			settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+				Fallbacks: []config.FallbackTarget{{
+					Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", Effort: "high",
+				}},
+			}
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+		return h, &turns
+	}
+
+	t.Run("generic_capability_roles_follow_swarm_lens_baseline", func(t *testing.T) {
+		h, turns := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "Custom lenses with generic capability roles follow swarm_lens",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-role-empty", Title: "No Role Lens", PromptFocus: "Check layering"},
+				{ID: "lens-role-reviewer", Title: "Reviewer Role Lens", Role: string(config.RoleReviewer), PromptFocus: "Check correctness"},
+				{ID: "lens-role-architect", Title: "Architect Role Lens", Role: string(config.RoleArchitect), PromptFocus: "Check boundaries"},
+			},
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		if turns.Load() != 3 {
+			t.Fatalf("member turn count = %d, want 3", turns.Load())
+		}
+		for _, id := range []string{"lens-role-empty", "lens-role-reviewer", "lens-role-architect"} {
+			m := findSwarmMember(t, info.Members, id)
+			if m.EngineID != "eng-http" || m.ModelID != "model-deepseek" || m.Effort != "medium" {
+				t.Fatalf("member %s = (%q, %q, %q), want (eng-http, model-deepseek, medium) — generic capability roles must not bypass the swarm_lens baseline",
+					id, m.EngineID, m.ModelID, m.Effort)
+			}
+		}
+	})
+
+	t.Run("baseline_members_keep_the_swarm_lens_fallback_chain", func(t *testing.T) {
+		h, _ := newHarness(t)
+		for _, role := range []string{"", string(config.RoleReviewer), string(config.RoleArchitect)} {
+			plan, perr := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+				ID: "lens-fb", Title: "Fallback Lens", Role: role,
+			}, RoleLens, "explore", false, 20, specExplicit{})
+			if perr != nil {
+				t.Fatalf("resolveSingleMember(role=%q): %v", role, perr)
+			}
+			if plan.engineID != "eng-http" || plan.modelID != "model-deepseek" || plan.effort != "medium" {
+				t.Fatalf("role %q resolved = (%s, %s, %s), want (eng-http, model-deepseek, medium)", role, plan.engineID, plan.modelID, plan.effort)
+			}
+			if plan.noFallback || len(plan.fallbacks) != 1 ||
+				plan.fallbacks[0].EngineID != "eng-helium" || plan.fallbacks[0].ModelID != "model-helium" {
+				t.Fatalf("role %q fallbacks = (noFallback=%v, %+v), want a single eng-helium/model-helium candidate", role, plan.noFallback, plan.fallbacks)
+			}
+		}
+	})
+
+	t.Run("unknown_role_is_rejected_before_any_turn", func(t *testing.T) {
+		h, turns := newHarness(t)
+		if _, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "Unknown role must be rejected",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-bad", Title: "Unknown Role Lens", Role: "no-such-role", PromptFocus: "Never runs"},
+			},
+		}); !errors.Is(err, ErrSwarmInvalidSpec) {
+			t.Fatalf("StartRun err = %v, want ErrSwarmInvalidSpec", err)
+		}
+		if got := turns.Load(); got != 0 {
+			t.Fatalf("turn count = %d, want 0 (rejected specs must never execute a turn)", got)
+		}
+	})
+}
+
+// TestSwarmReviewPresetCustomLensesKeepSwarmLensBaseline verifies that custom lenses
+// on the review preset stay on the swarm_lens baseline (eng-http/model-deepseek) even
+// when the review slot is overridden, while the review anchor takes the review override.
+func TestSwarmReviewPresetCustomLensesKeepSwarmLensBaseline(t *testing.T) {
+	ctx := context.Background()
+
+	type callBinding struct {
+		engine string
+		model  string
+		effort string
+	}
+	var (
+		mu   sync.Mutex
+		seen = make(map[string]callBinding)
+	)
+	h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+		mu.Lock()
+		seen[memberKey] = callBinding{engine: call.EngineID, model: call.ModelID, effort: call.Effort}
+		mu.Unlock()
+		return acp.SessionPromptResult{
+			StopReason: "end_turn", Text: `{"summary":"ok","findings":[]}`, ToolCalls: 1,
+			Usage: &acp.SessionPromptUsage{InputTokens: 120, OutputTokens: 30},
+		}, nil
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		for _, id := range []string{"eng-http", "eng-carbon", "eng-neon"} {
+			opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+		}
+		opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+			Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "low",
+		}
+		opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+			Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+		}
+		opts.Routing.Roles[config.RoleArchitect] = config.RoleBinding{
+			Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+		}
+		opts.Routing.Models = []config.ModelCatalogEntry{
+			{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+			{Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+		}
+		presets := opts.SwarmCfg.Presets
+		review := presets["review"]
+		review.Anchor = &config.SwarmMemberTemplate{
+			ID: "anchor", Title: "Review Anchor", Role: config.RoleReviewer,
+			Engine: "eng-carbon", Model: "model-carbon",
+		}
+		// The swarm_lens baseline for the review preset is the first lens template.
+		review.Lenses = []config.SwarmMemberTemplate{{
+			ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+			BehaviorProfile: "prof-default", Effort: "medium",
+		}}
+		presets["review"] = review
+		opts.SwarmCfg.Presets = presets
+
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", Effort: "xhigh",
+		}
+		opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "Custom lenses keep the swarm_lens baseline while the anchor follows review",
+		WorktreePath: h.repoDir, IncludeAnchor: boolPtr(true), Wait: true,
+		Lenses: []mcp.SwarmLensSpec{
+			{ID: "lens-role-reviewer", Title: "Reviewer Role Lens", Role: string(config.RoleReviewer), PromptFocus: "Check correctness"},
+			{ID: "lens-role-empty", Title: "No Role Lens", PromptFocus: "Check security"},
+		},
+	})
+	if err != nil || info.Status != StatusDone {
+		t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+	}
+
+	assertBinding := func(id, wantEng, wantMod, wantEff string) {
+		t.Helper()
+		m := findSwarmMember(t, info.Members, id)
+		if m.EngineID != wantEng || m.ModelID != wantMod || m.Effort != wantEff {
+			t.Fatalf("member %s = (%q, %q, %q), want (%q, %q, %q)", id, m.EngineID, m.ModelID, m.Effort, wantEng, wantMod, wantEff)
+		}
+		mu.Lock()
+		obs, ok := seen[id]
+		mu.Unlock()
+		if !ok {
+			t.Fatalf("member %s never executed a turn", id)
+		}
+		if obs.engine != wantEng || obs.model != wantMod || obs.effort != wantEff {
+			t.Fatalf("observed %s = (%q, %q, %q), want (%q, %q, %q)", id, obs.engine, obs.model, obs.effort, wantEng, wantMod, wantEff)
+		}
+	}
+	assertBinding("lens-role-reviewer", "eng-http", "model-deepseek", "medium")
+	assertBinding("lens-role-empty", "eng-http", "model-deepseek", "medium")
+	assertBinding("anchor", "eng-neon", "model-neon", "xhigh")
+}
+
+// TestSwarmNonReviewAnchorResolvesSwarmAnchorBaseline pins that a non-review anchor with
+// no preset anchor and no explicit engine/model follows the FeatureSlotSwarmAnchor
+// baseline (presets["explore"].anchor) instead of the RoleArchitect routing binding.
+func TestSwarmNonReviewAnchorResolvesSwarmAnchorBaseline(t *testing.T) {
+	ctx := context.Background()
+
+	h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		return acp.SessionPromptResult{
+			StopReason: "end_turn", Text: "anchor ok", ToolCalls: 1,
+			Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+		}, nil
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		for _, id := range []string{"eng-http", "eng-helium"} {
+			opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+		}
+		opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+			Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "low",
+		}
+		opts.Routing.Roles[config.RoleArchitect] = config.RoleBinding{
+			Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "high",
+		}
+		opts.Routing.Models = []config.ModelCatalogEntry{
+			{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+		}
+		presets := opts.SwarmCfg.Presets
+		explore := presets["explore"]
+		explore.Anchor = &config.SwarmMemberTemplate{
+			ID: "anchor", Title: "Explore Anchor", Role: config.RoleArchitect,
+			Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "medium",
+		}
+		explore.DefaultWorkerCount = 1
+		explore.MaxWorkers = 3
+		presets["explore"] = explore
+		opts.SwarmCfg.Presets = presets
+
+		settings := config.DefaultUserSettings()
+		opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Kind: "explore", Goal: "Non-review anchor follows the swarm_anchor baseline",
+		WorktreePath: h.repoDir, IncludeAnchor: boolPtr(true), Wait: true,
+		Lenses: []mcp.SwarmLensSpec{
+			{ID: "lens-a", Title: "Explore Lens", PromptFocus: "Map architecture"},
+		},
+	})
+	if err != nil || info.Status != StatusDone {
+		t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+	}
+	anchor := findSwarmMember(t, info.Members, "anchor")
+	if anchor.EngineID != "eng-http" || anchor.ModelID != "model-deepseek" || anchor.Effort != "medium" {
+		t.Fatalf("anchor = (%q, %q, %q), want (eng-http, model-deepseek, medium) — the swarm_anchor baseline must win over RoleArchitect (eng-helium/model-helium)",
+			anchor.EngineID, anchor.ModelID, anchor.Effort)
+	}
+}
+
+// TestSwarmMemberBindingIsolationAndPrecedence covers the member binding guard rails:
+// cross-provider profile isolation, review-slot effort precedence, fallback preservation
+// for explicit anchors and remapped review lenses, stale rejected effort non-leak on the
+// baseline, and preset template inheritance rules.
+func TestSwarmMemberBindingIsolationAndPrecedence(t *testing.T) {
+	newHarness := func(t *testing.T, handler fakePromptHandler, settings config.UserSettings) *testSwarmHarness {
+		t.Helper()
+		if handler == nil {
+			handler = func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "ok", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+				}, nil
+			}
+		}
+		return newTestSwarmHarness(t, handler, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{"eng-http", "eng-helium", "eng-neon", "eng-carbon"} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			// RoleFast carries a provider-specific profile and effort so cross-provider
+			// leaks are directly observable.
+			opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+				Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-role-carbon", DefaultEffort: "max",
+			}
+			opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+				Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			opts.Routing.OptionalProfiles = map[string]config.RoleBinding{
+				"opt-deep": {Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", DefaultEffort: "high"},
+			}
+			opts.Profiles["prof-role-carbon"] = config.ModelBehaviorProfile{
+				ProfileID:     "prof-role-carbon",
+				MatchPatterns: []string{"*"},
+				EditStrategy:  config.EditStrategyConfig{Mode: "fuzzy_4stage", MaxSingleEditLines: 80},
+				ToolPreset:    config.ToolPresetConfig{Preset: "standard", ToolOutputMaxLines: 200},
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+			}
+			presets := opts.SwarmCfg.Presets
+			review := presets["review"]
+			// swarm_lens baseline = first review lens template (eng-http/model-deepseek).
+			review.Lenses = []config.SwarmMemberTemplate{{
+				ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+				BehaviorProfile: "prof-default", Effort: "medium",
+			}}
+			presets["review"] = review
+			opts.SwarmCfg.Presets = presets
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+	}
+
+	t.Run("cross_provider_profile_and_effort_do_not_leak", func(t *testing.T) {
+		h := newHarness(t, nil, config.DefaultUserSettings())
+		// Explicit eng-http/model-deepseek differs from the RoleFast binding, so neither
+		// prof-role-carbon nor the binding's max effort may be inherited.
+		cross, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-cross", Title: "Cross Provider Lens", Role: string(config.RoleFast),
+			Engine: "eng-http", Model: "model-deepseek",
+		}, RoleLens, "explore", false, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(cross provider): %v", err)
+		}
+		if cross.profileID != "prof-default" || cross.effort != "medium" {
+			t.Fatalf("cross-provider binding = (profile=%q effort=%q), want (prof-default, medium)", cross.profileID, cross.effort)
+		}
+
+		// Same provider as the binding keeps the binding's profile and effort.
+		same, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-same", Title: "Same Provider Lens", Role: string(config.RoleFast),
+			Engine: "eng-helium", Model: "model-helium",
+		}, RoleLens, "explore", false, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(same provider): %v", err)
+		}
+		if same.profileID != "prof-role-carbon" || same.effort != "max" {
+			t.Fatalf("same-provider binding = (profile=%q effort=%q), want (prof-role-carbon, max)", same.profileID, same.effort)
+		}
+	})
+
+	t.Run("review_override_effort_ignores_caller_anchor_effort", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default",
+		}
+		h := newHarness(t, nil, settings)
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "anchor", Title: "Review Anchor", Role: string(config.RoleReviewer),
+			Engine: "eng-carbon", Model: "model-carbon", Effort: "max",
+		}, RoleAnchor, "review", true, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(review anchor): %v", err)
+		}
+		if plan.engineID != "eng-neon" || plan.modelID != "model-neon" {
+			t.Fatalf("review anchor = (%s, %s), want (eng-neon, model-neon)", plan.engineID, plan.modelID)
+		}
+		if plan.effort != "medium" {
+			t.Fatalf("review anchor effort = %q, want %q (the caller's max effort must not survive the review remap)", plan.effort, "medium")
+		}
+	})
+
+	t.Run("explicit_anchor_keeps_binding_without_review_fallbacks", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Fallbacks: []config.FallbackTarget{{
+				Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "high",
+			}},
+		}
+		h := newHarness(t, nil, settings)
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "anchor", Title: "Explicit Review Anchor", Role: string(config.RoleReviewer),
+			Engine: "eng-helium", Model: "model-helium", Effort: "high",
+		}, RoleAnchor, "review", true, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(explicit review anchor): %v", err)
+		}
+		if plan.engineID != "eng-helium" || plan.modelID != "model-helium" || plan.effort != "high" {
+			t.Fatalf("explicit anchor = (%s, %s, %s), want (eng-helium, model-helium, high)", plan.engineID, plan.modelID, plan.effort)
+		}
+		if plan.noFallback || len(plan.fallbacks) != 0 {
+			t.Fatalf("explicit anchor fallbacks = (noFallback=%v, %+v), want none when the review slot is not overridden", plan.noFallback, plan.fallbacks)
+		}
+	})
+
+	t.Run("remapped_review_lens_attaches_review_fallbacks", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default",
+			Fallbacks: []config.FallbackTarget{{
+				Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "high",
+			}},
+		}
+		h := newHarness(t, nil, settings)
+		// Explicitly targeting the review baseline model (eng-carbon/model-carbon) remaps
+		// to the review override, so the review fallback chain applies despite being explicit.
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-baseline-explicit", Title: "Baseline Reviewer Lens", Role: string(config.RoleReviewer),
+			Engine: "eng-carbon", Model: "model-carbon",
+		}, RoleLens, "review", true, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(baseline review lens): %v", err)
+		}
+		if plan.engineID != "eng-neon" || plan.modelID != "model-neon" {
+			t.Fatalf("remapped lens = (%s, %s), want (eng-neon, model-neon)", plan.engineID, plan.modelID)
+		}
+		if len(plan.fallbacks) != 1 || plan.fallbacks[0].EngineID != "eng-http" || plan.fallbacks[0].ModelID != "model-deepseek" {
+			t.Fatalf("remapped lens fallbacks = %+v, want one eng-http/model-deepseek candidate", plan.fallbacks)
+		}
+	})
+
+	t.Run("stale_rejected_slot_effort_does_not_leak_onto_baseline", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		// model-deepseek only supports low/medium/high, so xhigh is rejected as stale.
+		settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{Effort: "xhigh"}
+		h := newHarness(t, nil, settings)
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-stale", Title: "Stale Effort Lens",
+		}, RoleLens, "explore", false, 20, specExplicit{})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(stale effort lens): %v", err)
+		}
+		if plan.engineID != "eng-http" || plan.modelID != "model-deepseek" {
+			t.Fatalf("baseline lens = (%s, %s), want (eng-http, model-deepseek)", plan.engineID, plan.modelID)
+		}
+		if plan.effort != "medium" {
+			t.Fatalf("baseline lens effort = %q, want %q (the stale xhigh override must not leak)", plan.effort, "medium")
+		}
+	})
+
+	t.Run("preset_template_inheritance_rules", func(t *testing.T) {
+		h := newHarness(t, nil, config.DefaultUserSettings())
+
+		// Engine-only templates are never partially inherited.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-1", Title: "Engine Only Target"},
+			config.SwarmMemberTemplate{ID: "tmpl", Engine: "eng-http"},
+		); got.Engine != "" || got.Model != "" || fromTmpl {
+			t.Fatalf("engine-only template inheritance = (%+v, %v), want unchanged and false", got, fromTmpl)
+		}
+
+		// Role-bound templates never override a lens that names a standard capability role.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-2", Role: string(config.RoleReviewer)},
+			config.SwarmMemberTemplate{ID: "tmpl", Role: config.RoleImplementer},
+		); got.Role != string(config.RoleReviewer) || fromTmpl {
+			t.Fatalf("role-bound template over standard role = (%q, %v), want (reviewer, false)", got.Role, fromTmpl)
+		}
+
+		// Role-bound templates do apply to unbound lenses and mark them preset-derived.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-3"},
+			config.SwarmMemberTemplate{ID: "tmpl", Role: config.RoleImplementer},
+		); got.Role != string(config.RoleImplementer) || !fromTmpl {
+			t.Fatalf("role-bound template over unbound lens = (%q, %v), want (implementer, true)", got.Role, fromTmpl)
+		}
+
+		// Named optional profiles are explicit requests and are never overwritten.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-4", Role: "opt-deep"},
+			config.SwarmMemberTemplate{ID: "tmpl", Engine: "eng-http", Model: "model-deepseek"},
+		); got.Engine != "" || got.Model != "" || fromTmpl {
+			t.Fatalf("optional profile template inheritance = (%+v, %v), want unchanged and false", got, fromTmpl)
+		}
+
+		// A full engine+model template is inherited even over a standard capability role.
+		got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-5", Role: string(config.RoleReviewer)},
+			config.SwarmMemberTemplate{ID: "tmpl", Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "medium"},
+		)
+		if got.Engine != "eng-http" || got.Model != "model-deepseek" || got.Role != string(config.RoleReviewer) ||
+			got.BehaviorProfile != "prof-default" || got.Effort != "medium" || fromTmpl {
+			t.Fatalf("full template inheritance = (%+v, fromPresetTmpl=%v), want eng-http/model-deepseek over role reviewer with fromPresetTmpl=false", got, fromTmpl)
+		}
+	})
+}
+
+// TestSwarmAddMemberInheritsPresetLensTemplate verifies that a member added mid-run via
+// the add_member control action inherits the run preset's lens template the same way the
+// initial wave does, while an added member with an explicit binding keeps its own.
+func TestSwarmAddMemberInheritsPresetLensTemplate(t *testing.T) {
+	ctx := context.Background()
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 8)
+	h := newTestSwarmHarness(t, func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "ok", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+			}, nil
+		case <-pctx.Done():
+			return acp.SessionPromptResult{}, pctx.Err()
+		}
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		for _, id := range []string{"eng-http", "eng-helium"} {
+			opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+		}
+		opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+			Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "low",
+		}
+		opts.Routing.Models = []config.ModelCatalogEntry{
+			{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+		}
+		presets := opts.SwarmCfg.Presets
+		review := presets["review"]
+		review.DefaultWorkerCount = 1
+		review.MaxWorkers = 4
+		review.Lenses = []config.SwarmMemberTemplate{{
+			ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+			BehaviorProfile: "prof-default", Effort: "medium",
+		}}
+		presets["review"] = review
+		opts.SwarmCfg.Presets = presets
+		settings := config.DefaultUserSettings()
+		opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "Added members inherit the preset lens template",
+		WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), WorkerCount: intPtr(1), Wait: false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the first lens to start a turn")
+	}
+
+	added, err := h.engine.ControlRun(ctx, mcp.SwarmControlRequest{
+		RunID:  info.ID,
+		Action: "add_member",
+		Member: &mcp.SwarmLensSpec{ID: "lens-added", Title: "Added Lens", PromptFocus: "Inherit the preset lens template"},
+	})
+	if err != nil {
+		t.Fatalf("ControlRun add_member: %v", err)
+	}
+	inherited := findSwarmMember(t, added.Members, "lens-added")
+	if inherited.EngineID != "eng-http" || inherited.ModelID != "model-deepseek" || inherited.Effort != "medium" {
+		t.Fatalf("added member = (%q, %q, %q), want (eng-http, model-deepseek, medium) from the preset lens template",
+			inherited.EngineID, inherited.ModelID, inherited.Effort)
+	}
+
+	addedExplicit, err := h.engine.ControlRun(ctx, mcp.SwarmControlRequest{
+		RunID:  info.ID,
+		Action: "add_member",
+		Member: &mcp.SwarmLensSpec{
+			ID: "lens-added-explicit", Title: "Explicit Lens", Role: string(config.RoleFast),
+			Engine: "eng-helium", Model: "model-helium", Effort: "low", PromptFocus: "Keep the explicit binding",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ControlRun add_member (explicit): %v", err)
+	}
+	explicit := findSwarmMember(t, addedExplicit.Members, "lens-added-explicit")
+	if explicit.EngineID != "eng-helium" || explicit.ModelID != "model-helium" || explicit.Effort != "low" {
+		t.Fatalf("explicit added member = (%q, %q, %q), want (eng-helium, model-helium, low)",
+			explicit.EngineID, explicit.ModelID, explicit.Effort)
+	}
+
+	close(release)
+	waitForSwarmCond(t, "added member run completion", func() bool {
+		got, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+}
+
+// TestSwarmACPStdioLensInheritsAnchorTimeout pins the acp_stdio lens timeout upgrade:
+// when the caller does not pin timeout_sec, an acp_stdio lens inherits the anchor budget
+// instead of the shorter default member budget; an explicit timeout_sec still wins.
+func TestSwarmACPStdioLensInheritsAnchorTimeout(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		defaultMemberBudget = 180 * time.Second // swarmCfg.DefaultTimeoutS
+		anchorBudget        = 300 * time.Second // swarmCfg.AnchorTimeoutS
+	)
+
+	newHarness := func(t *testing.T, entered chan struct{}) *testSwarmHarness {
+		t.Helper()
+		var once sync.Once
+		handler := func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			once.Do(func() { close(entered) })
+			<-pctx.Done()
+			return acp.SessionPromptResult{}, pctx.Err()
+		}
+		return newTestSwarmHarness(t, handler, func(opts *Options, _ *stubQuotaGuard) {
+			opts.Engines.Engines["eng-stdio"] = config.EngineSpec{Kind: acp.DefaultDriverKind}
+			for _, role := range []config.RoleID{config.RoleFast, config.RoleReviewer, config.RoleArchitect, config.RoleImplementer} {
+				opts.Routing.Roles[role] = config.RoleBinding{
+					Engine: "eng-stdio", Model: "model-stdio", BehaviorProfile: "prof-default", DefaultEffort: "low",
+				}
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-stdio", Model: "model-stdio", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "low"},
+			}
+			presets := opts.SwarmCfg.Presets
+			explore := presets["explore"]
+			explore.DefaultWorkerCount = 1
+			explore.MaxWorkers = 2
+			presets["explore"] = explore
+			opts.SwarmCfg.Presets = presets
+
+			// Register the blocking fake driver under the real acp_stdio driver kind.
+			stdioACP := acp.NewWorkerManager(
+				acp.WithStore(opts.DB),
+				acp.WithEventBus(opts.Bus),
+				acp.WithQuotaGuard(opts.Quota),
+				acp.WithClock(opts.Clock),
+				acp.WithManagerLimits(4, 60*time.Minute, 60*time.Minute, 200*time.Millisecond, 500*time.Millisecond),
+				acp.WithMaxConcurrentSubprocesses(4),
+				acp.WithInProcessToolCaller(opts.MCP.CallToolInProcess),
+				acp.WithToolVisibilityLister(opts.MCP.ListToolsForContext),
+				acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+					return &fakeSwarmDriver{cfg: cfg, clock: opts.Clock, handler: handler, lastUsed: opts.Clock.Now()}, nil
+				}),
+			)
+			t.Cleanup(func() { stdioACP.Shutdown(context.Background()) })
+			opts.ACP = stdioACP
+			settings := config.DefaultUserSettings()
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+	}
+
+	waitEntered := func(t *testing.T, entered <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for the acp_stdio lens turn to start")
+		}
+	}
+
+	t.Run("timeout_sec_zero_inherits_anchor_budget", func(t *testing.T) {
+		entered := make(chan struct{})
+		h := newHarness(t, entered)
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "acp_stdio lens inherits the anchor budget",
+			WorktreePath: h.repoDir, Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		waitEntered(t, entered)
+
+		// The plain default member budget would already be exhausted here; the inherited
+		// anchor budget keeps the lens turn alive.
+		h.clock.Advance(defaultMemberBudget + 20*time.Second)
+		snap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if snap.Status != StatusRunning || len(snap.Members) != 1 || snap.Members[0].Status != MemberRunning {
+			t.Fatalf("snapshot after %s = (status=%q members=%+v), want a running member (anchor budget %s)",
+				defaultMemberBudget+20*time.Second, snap.Status, snap.Members, anchorBudget)
+		}
+
+		// Crossing the inherited anchor budget times the member out.
+		h.clock.Advance(anchorBudget)
+		waitForSwarmCond(t, "acp_stdio lens timeout", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		final, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if final.Status != StatusFailed || len(final.Members) != 1 || final.Members[0].Status != MemberTimedOut {
+			t.Fatalf("final run = (status=%q members=%+v), want failed with a timed_out member", final.Status, final.Members)
+		}
+	})
+
+	t.Run("explicit_timeout_sec_is_not_widened", func(t *testing.T) {
+		const explicitBudget = 60 * time.Second
+		entered := make(chan struct{})
+		h := newHarness(t, entered)
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "explicit timeout_sec is never widened to the anchor budget",
+			WorktreePath: h.repoDir, TimeoutSec: int(explicitBudget.Seconds()), Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		waitEntered(t, entered)
+
+		h.clock.Advance(explicitBudget - 15*time.Second)
+		snap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if snap.Status != StatusRunning || len(snap.Members) != 1 || snap.Members[0].Status != MemberRunning {
+			t.Fatalf("snapshot after %s = (status=%q members=%+v), want a running member", explicitBudget-15*time.Second, snap.Status, snap.Members)
+		}
+
+		h.clock.Advance(30 * time.Second)
+		waitForSwarmCond(t, "explicit timeout enforcement", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		final, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if final.Status != StatusFailed || len(final.Members) != 1 || final.Members[0].Status != MemberTimedOut {
+			t.Fatalf("final run = (status=%q members=%+v), want failed with a timed_out member", final.Status, final.Members)
+		}
 	})
 }
 

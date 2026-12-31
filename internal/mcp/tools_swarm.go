@@ -201,7 +201,7 @@ func swarmLensInputSchema(description string) map[string]any {
 		"properties": map[string]any{
 			"id":               map[string]any{"type": "string", "description": "Optional unique member identifier within the swarm."},
 			"title":            map[string]any{"type": "string", "description": "Optional human-readable member title written in the user's configured or conversation language (e.g. concise Japanese for Japanese users)."},
-			"role":             map[string]any{"type": "string", "description": "Optional capability role (architect, implementer, reviewer, fast)."},
+			"role":             map[string]any{"type": "string", "description": "Optional capability role (architect, implementer, reviewer, fast) or a configured optional profile name. Omitting engine and model lets the configured swarm_lens / swarm_anchor / review feature slot and preset lens defaults apply even over a generic capability role; a named optional profile still applies its own engine and model when requested."},
 			"engine":           map[string]any{"type": "string", "description": "Optional engine override."},
 			"model":            map[string]any{"type": "string", "description": "Optional model override."},
 			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "Optional reasoning effort level."},

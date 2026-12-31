@@ -198,6 +198,7 @@ type activeRun struct {
 	fallbackMaxWorkers  int
 	memberTimeout       time.Duration
 	anchorTimeout       time.Duration
+	explicitTimeout     bool
 	preSctx             SharedContext
 	runCtx              context.Context
 	runCancel           context.CancelFunc
@@ -652,6 +653,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		fallbackMaxWorkers:    fallbackMax,
 		memberTimeout:         memberTimeout,
 		anchorTimeout:         anchorTimeout,
+		explicitTimeout:       req.TimeoutSec > 0,
 		preSctx:               sctx,
 		runCtx:                runCtx,
 		runCancel:             runCancel,
@@ -810,24 +812,35 @@ func (e *SwarmEngine) resolveMemberPlans(
 	maxLenses := effectiveMaxCap - anchorCount
 
 	rawLenses := make([]mcp.SwarmLensSpec, 0)
+	// rawFromPreset records, per raw lens entry, whether it was built from a preset
+	// member template (presetCfg.Lenses) rather than supplied by the caller or
+	// synthesized as a default.
+	rawFromPreset := make([]bool, 0, len(reqLenses))
+	addRawLens := func(spec mcp.SwarmLensSpec, fromPreset bool) {
+		rawLenses = append(rawLenses, spec)
+		rawFromPreset = append(rawFromPreset, fromPreset)
+	}
 	if len(reqLenses) > 0 {
 		if len(reqLenses) > maxLenses {
 			return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(reqLenses)+anchorCount, len(reqLenses), anchorCount, effectiveMaxCap)
 		}
-		rawLenses = append(rawLenses, reqLenses...)
+		for _, s := range reqLenses {
+			addRawLens(s, false)
+		}
 		if workerCount != nil {
 			if *workerCount > maxLenses {
 				return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, *workerCount+anchorCount, *workerCount, anchorCount, effectiveMaxCap)
 			}
 			if *workerCount < len(rawLenses) {
 				rawLenses = rawLenses[:*workerCount]
+				rawFromPreset = rawFromPreset[:*workerCount]
 			} else if *workerCount > len(rawLenses) {
 				for len(rawLenses) < *workerCount {
 					idx := len(rawLenses)
 					if hasPreset && idx < len(presetCfg.Lenses) {
-						rawLenses = append(rawLenses, templateToLensSpec(presetCfg.Lenses[idx]))
+						addRawLens(templateToLensSpec(presetCfg.Lenses[idx]), true)
 					} else {
-						rawLenses = append(rawLenses, mcp.SwarmLensSpec{Role: defaultLensRole(kind)})
+						addRawLens(mcp.SwarmLensSpec{Role: defaultLensRole(kind)}, false)
 					}
 				}
 			}
@@ -855,14 +868,14 @@ func (e *SwarmEngine) resolveMemberPlans(
 		}
 		for i := 0; i < targetCount; i++ {
 			if hasPreset && i < len(presetCfg.Lenses) {
-				rawLenses = append(rawLenses, templateToLensSpec(presetCfg.Lenses[i]))
+				addRawLens(templateToLensSpec(presetCfg.Lenses[i]), true)
 			} else if hasPreset && len(presetCfg.Lenses) > 0 {
 				cp := templateToLensSpec(presetCfg.Lenses[i%len(presetCfg.Lenses)])
 				cp.ID = ""
 				cp.Title = ""
-				rawLenses = append(rawLenses, cp)
+				addRawLens(cp, true)
 			} else {
-				rawLenses = append(rawLenses, mcp.SwarmLensSpec{Role: defaultLensRole(kind)})
+				addRawLens(mcp.SwarmLensSpec{Role: defaultLensRole(kind)}, false)
 			}
 		}
 	}
@@ -900,18 +913,13 @@ func (e *SwarmEngine) resolveMemberPlans(
 		if i < len(reqLenses) {
 			explicit.engine = strings.TrimSpace(reqLenses[i].Engine) != ""
 			explicit.model = strings.TrimSpace(reqLenses[i].Model) != ""
-			if hasPreset && len(presetCfg.Lenses) > 0 &&
-				!explicit.engine && !explicit.model && strings.TrimSpace(reqLenses[i].Role) == "" {
-				tmpl := templateToLensSpec(presetCfg.Lenses[i%len(presetCfg.Lenses)])
-				spec.Role = tmpl.Role
-				spec.Engine = tmpl.Engine
-				spec.Model = tmpl.Model
-				if strings.TrimSpace(spec.BehaviorProfile) == "" {
-					spec.BehaviorProfile = tmpl.BehaviorProfile
-				}
-				if strings.TrimSpace(spec.Effort) == "" {
-					spec.Effort = tmpl.Effort
-				}
+		}
+		explicit.fromPresetTmpl = i < len(rawFromPreset) && rawFromPreset[i]
+		if i < len(reqLenses) && !explicit.any() && hasPreset && len(presetCfg.Lenses) > 0 {
+			var inheritedRoleTmpl bool
+			spec, inheritedRoleTmpl = e.inheritPresetLensDefaults(spec, presetCfg.Lenses[i%len(presetCfg.Lenses)])
+			if inheritedRoleTmpl {
+				explicit.fromPresetTmpl = true
 			}
 		}
 		plan, err := e.resolveSingleMember(spec, RoleLens, kind, isReview, defaultMaxSteps, explicit)
@@ -928,6 +936,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 			aSpec = templateToLensSpec(*presetCfg.Anchor)
 		}
 		var anchorExplicit specExplicit
+		anchorExplicit.fromPresetTmpl = hasPreset && presetCfg.Anchor != nil
 		reqAnchorTitleExplicit := false
 		if reqAnchor != nil {
 			aSpec = overlayLensSpec(aSpec, *reqAnchor)
@@ -1035,15 +1044,89 @@ func (e *SwarmEngine) lookupRoleBinding(roleName, roleKind, kind string) (config
 }
 
 // specExplicit records whether the caller supplied Engine/Model directly in the
-// request (StartRunRequest/AddMember) instead of inheriting preset template defaults.
-// Feature-slot overrides only apply when neither field was explicitly requested.
+// request (StartRunRequest/AddMember) instead of inheriting preset template defaults,
+// and whether the spec came from a preset member template. Feature-slot overrides only
+// apply when neither field was explicitly requested.
 type specExplicit struct {
 	engine bool
 	model  bool
+	// fromPresetTmpl marks a member whose binding already came from a preset member
+	// template (either a preset lens/anchor template or a role-bound custom template),
+	// which must not be replaced by the slot baseline a second time.
+	fromPresetTmpl bool
 }
 
 func (s specExplicit) any() bool {
 	return s.engine || s.model
+}
+
+// isEmptyOrStandardRole reports whether roleName is empty or names a standard routing
+// role. Members using one of these roles carry no provider binding of their own, so
+// preset lens defaults and feature-slot baselines may still apply to them.
+func (e *SwarmEngine) isEmptyOrStandardRole(roleName string) bool {
+	trimmed := strings.TrimSpace(roleName)
+	if trimmed == "" {
+		return true
+	}
+	_, ok := e.routing.Roles[config.RoleID(trimmed)]
+	return ok
+}
+
+// isExplicitOptionalProfile reports whether roleName names a configured optional
+// profile (a non-standard, named profile). Such a role is a deliberate request for
+// that profile's own engine/model and must be honored verbatim.
+func (e *SwarmEngine) isExplicitOptionalProfile(roleName string) bool {
+	trimmed := strings.TrimSpace(roleName)
+	if trimmed == "" {
+		return false
+	}
+	if _, ok := e.routing.Roles[config.RoleID(trimmed)]; ok {
+		return false
+	}
+	_, ok := e.routing.OptionalProfiles[trimmed]
+	return ok
+}
+
+// inheritPresetLensDefaults fills unset engine/model/role/profile/effort on a custom
+// lens from a preset member template. It only runs for lenses that carry no explicit
+// optional profile role, so callers can pin a standard capability role and still
+// inherit preset engine/model defaults.
+//
+// Templates carrying an engine and a model are inherited wholesale (a template with
+// only one of the two is never partially inherited). Role-bound templates (no engine
+// and no model) are inherited only when the lens is also unbound; the returned bool
+// reports that case so the caller can record specExplicit.fromPresetTmpl.
+func (e *SwarmEngine) inheritPresetLensDefaults(spec mcp.SwarmLensSpec, tmpl config.SwarmMemberTemplate) (mcp.SwarmLensSpec, bool) {
+	if !e.isEmptyOrStandardRole(spec.Role) {
+		return spec, false
+	}
+	tmplEngine := strings.TrimSpace(tmpl.Engine)
+	tmplModel := strings.TrimSpace(tmpl.Model)
+	switch {
+	case tmplEngine != "" && tmplModel != "":
+		spec.Engine = tmplEngine
+		spec.Model = tmplModel
+		if strings.TrimSpace(spec.Role) == "" {
+			spec.Role = string(tmpl.Role)
+		}
+		if strings.TrimSpace(spec.BehaviorProfile) == "" {
+			spec.BehaviorProfile = strings.TrimSpace(tmpl.BehaviorProfile)
+		}
+		if strings.TrimSpace(spec.Effort) == "" {
+			spec.Effort = strings.TrimSpace(tmpl.Effort)
+		}
+		return spec, false
+	case tmplEngine == "" && tmplModel == "" && strings.TrimSpace(spec.Role) == "" && tmpl.Role != "":
+		spec.Role = string(tmpl.Role)
+		if strings.TrimSpace(spec.BehaviorProfile) == "" {
+			spec.BehaviorProfile = strings.TrimSpace(tmpl.BehaviorProfile)
+		}
+		if strings.TrimSpace(spec.Effort) == "" {
+			spec.Effort = strings.TrimSpace(tmpl.Effort)
+		}
+		return spec, true
+	}
+	return spec, false
 }
 
 func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind string, isReview bool, defaultMaxSteps int, explicit specExplicit) (resolvedMemberPlan, error) {
@@ -1052,10 +1135,27 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 		return resolvedMemberPlan{}, fmt.Errorf("%w: unknown role %q", ErrSwarmInvalidSpec, spec.Role)
 	}
 
+	specEngine := strings.TrimSpace(spec.Engine)
+	specModel := strings.TrimSpace(spec.Model)
+	rbEngine := strings.TrimSpace(rb.Engine)
+	rbModel := strings.TrimSpace(rb.Model)
+	// A named optional profile carries its own engine/model and must not fall back to
+	// the swarm_lens/swarm_anchor baselines when the caller requested it by name.
+	fromOptionalProfile := e.isExplicitOptionalProfile(spec.Role)
+
 	engineID := firstNonEmptyStr(spec.Engine, rb.Engine)
 	modelID := firstNonEmptyStr(spec.Model, rb.Model)
-	profileID := firstNonEmptyStr(spec.BehaviorProfile, rb.BehaviorProfile)
-	effort := firstNonEmptyStr(spec.Effort, rb.DefaultEffort)
+	var profileID, effort string
+	if (specEngine != "" || specModel != "") && (engineID != rbEngine || modelID != rbModel) {
+		// The member targets a different engine/model than its role binding: the
+		// binding's behavior profile and default effort belong to another provider
+		// and must never leak across.
+		profileID = spec.BehaviorProfile
+		effort = spec.Effort
+	} else {
+		profileID = firstNonEmptyStr(spec.BehaviorProfile, rb.BehaviorProfile)
+		effort = firstNonEmptyStr(spec.Effort, rb.DefaultEffort)
+	}
 
 	var (
 		noFallback bool
@@ -1069,36 +1169,45 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 			// A review anchor always honors the user's review feature slot, taking
 			// precedence over preset anchor defaults and caller-supplied
 			// engine/model/effort so the configured review model always adjudicates.
+			reviewOverridden := false
 			if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, config.FeatureSlotReview); ok && overridden {
+				reviewOverridden = true
 				engineID = eff.Engine
 				modelID = eff.Model
 				profileID = eff.BehaviorProfile
-				effort = resolveSlotEffort(bundle, config.FeatureSlotReview, effort, eff, settings)
+				// The review override owns the effort: neither the caller's nor the
+				// role binding's effort may survive the remap.
+				effort = resolveSlotEffort(bundle, config.FeatureSlotReview, "", eff, settings)
 			}
-			if !explicit.any() {
+			if reviewOverridden || !explicit.any() {
 				noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, config.FeatureSlotReview, engineID, modelID, effort)
 			}
 		case config.FeatureSlotSwarmLens, config.FeatureSlotSwarmAnchor:
 			applied := false
 			if !explicit.any() {
 				if eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, settings, slot); ok {
-					useLensBaseline := !overridden &&
-						slot == config.FeatureSlotSwarmLens &&
-						strings.TrimSpace(spec.Engine) == "" &&
-						strings.TrimSpace(spec.Model) == "" &&
-						strings.TrimSpace(spec.Role) == "" &&
-						strings.TrimSpace(eff.Engine) != "" &&
-						strings.TrimSpace(eff.Model) != ""
-					if overridden || useLensBaseline {
+					// Baseline resolution applies to any member that carries no
+					// engine/model of its own, whether its role is empty or a generic
+					// capability role like reviewer/architect/fast, as long as the
+					// binding was not already derived from a preset template and the
+					// member is not a named optional profile.
+					useBaseline := !explicit.fromPresetTmpl && !fromOptionalProfile &&
+						specEngine == "" && specModel == "" &&
+						strings.TrimSpace(eff.Engine) != "" && strings.TrimSpace(eff.Model) != ""
+					if overridden {
 						engineID = eff.Engine
 						modelID = eff.Model
 						profileID = eff.BehaviorProfile
-						baseEffort := effort
-						if useLensBaseline {
-							baseEffort = strings.TrimSpace(spec.Effort)
-						}
-						effort = resolveSlotEffort(bundle, slot, baseEffort, eff, settings)
+						effort = resolveSlotEffort(bundle, slot, strings.TrimSpace(spec.Effort), eff, settings)
 						applied = true
+					} else if useBaseline {
+						engineID = eff.Engine
+						modelID = eff.Model
+						profileID = eff.BehaviorProfile
+						// Empty settings keep any stale or rejected
+						// FeatureModels[slot].Effort from leaking onto the baseline.
+						effort = resolveSlotEffort(bundle, slot, strings.TrimSpace(spec.Effort), eff, config.UserSettings{})
+						// Left unapplied so review-lens remapping below can still run.
 					}
 				}
 				noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, slot, engineID, modelID, effort)
@@ -1112,17 +1221,18 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 						engineID = eff.Engine
 						modelID = eff.Model
 						profileID = eff.BehaviorProfile
-						effort = resolveSlotEffort(bundle, config.FeatureSlotReview, effort, eff, settings)
-						if !explicit.any() {
-							noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, config.FeatureSlotReview, engineID, modelID, effort)
-						}
+						effort = resolveSlotEffort(bundle, config.FeatureSlotReview, strings.TrimSpace(spec.Effort), eff, settings)
+						// The binding was just remapped to the review slot, so the review
+						// slot's fallback chain applies regardless of explicit flags.
+						noFallback, fallbacks = e.resolveSlotFallbacks(bundle, settings, config.FeatureSlotReview, engineID, modelID, effort)
 					}
 				}
 			}
 		}
 	}
 
-	if (engineID == "" || profileID == "") && modelID != "" {
+	if (engineID == "" || profileID == "" || effort == "") && modelID != "" {
+		matched := false
 		for _, cat := range e.routing.Models {
 			if cat.Model == modelID && (engineID == "" || cat.Engine == engineID) {
 				if engineID == "" {
@@ -1134,7 +1244,22 @@ func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind
 				if effort == "" {
 					effort = strings.TrimSpace(cat.DefaultEffort)
 				}
+				matched = true
 				break
+			}
+		}
+		if !matched {
+			// Read-only review models live in a wider catalog than routing.Models.
+			if cat, ok := e.featureBundle().FindReviewModelCatalogEntry(modelID, engineID); ok {
+				if engineID == "" {
+					engineID = strings.TrimSpace(cat.Engine)
+				}
+				if profileID == "" {
+					profileID = strings.TrimSpace(cat.BehaviorProfile)
+				}
+				if effort == "" {
+					effort = strings.TrimSpace(cat.DefaultEffort)
+				}
 			}
 		}
 	}
@@ -2376,6 +2501,10 @@ func (e *SwarmEngine) executeMember(ar *activeRun, am *activeMember) {
 	memberTimeout := ar.memberTimeout
 	if am.plan.roleKind == RoleAnchor {
 		memberTimeout = ar.anchorTimeout
+	} else if !ar.explicitTimeout && isACPStdioEngine(am.plan.engineSpec) && ar.anchorTimeout > memberTimeout {
+		// Lenses on the built-in acp_stdio driver run long analysis turns; when the
+		// caller did not pin an explicit timeout, inherit the anchor budget.
+		memberTimeout = ar.anchorTimeout
 	}
 	memberCtx, memberCancel := context.WithCancel(ar.runCtx)
 	defer memberCancel()
@@ -3003,10 +3132,22 @@ func (e *SwarmEngine) controlAddMember(ctx context.Context, ar *activeRun, rawSp
 	if tempSpec.ID == "" {
 		tempSpec.ID = "lens-pending"
 	}
-	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, ar.isReview, ar.defaultMaxToolSteps, specExplicit{
+	explicit := specExplicit{
 		engine: strings.TrimSpace(spec.Engine) != "",
 		model:  strings.TrimSpace(spec.Model) != "",
-	})
+	}
+	if !explicit.any() && ar.preset != "" {
+		// Members added mid-run resolve the run's preset lens template the same way
+		// the initial wave does.
+		if presetCfg, ok := e.swarmCfg.Presets[ar.preset]; ok && len(presetCfg.Lenses) > 0 {
+			var inheritedRoleTmpl bool
+			tempSpec, inheritedRoleTmpl = e.inheritPresetLensDefaults(tempSpec, presetCfg.Lenses[0])
+			if inheritedRoleTmpl {
+				explicit.fromPresetTmpl = true
+			}
+		}
+	}
+	plan, err := e.resolveSingleMember(tempSpec, RoleLens, ar.kind, ar.isReview, ar.defaultMaxToolSteps, explicit)
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
 	}
@@ -3519,6 +3660,13 @@ func (e *SwarmEngine) newTeardownDBCtx() (context.Context, context.CancelFunc) {
 // Long-reasoning turns (d >= 360s, such as xhigh anchors) receive wider wrap-up and warning
 // margins for adequate wrap-up headroom. The warning margin is always strictly greater than
 // the wrap-up margin.
+// isACPStdioEngine reports whether an engine speaks the built-in acp_stdio driver
+// (an empty Kind defaults to that driver).
+func isACPStdioEngine(spec config.EngineSpec) bool {
+	k := strings.TrimSpace(spec.Kind)
+	return k == "" || k == acp.DefaultDriverKind
+}
+
 func swarmDeadlineMargins(d time.Duration) (warnMargin, wrapUpMargin time.Duration) {
 	switch {
 	case d < 10*time.Second:
