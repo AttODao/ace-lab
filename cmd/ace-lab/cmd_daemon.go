@@ -261,15 +261,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 			CreatedAt: time.Now().Unix(),
 		})
 	}
-	// Wire the same publisher into the local executor when it exposes the hook, so
-	// detached job completions that clear waiting_exec also notify listeners. The
-	// interface assertion keeps this wiring independent of the concrete executor type.
+	// Wire the same publisher into every execution backend behind the router (including the
+	// LocalExecutor), so detached job completions that clear waiting_exec also notify listeners.
 	if stack.execRouter != nil {
-		if hook, ok := any(stack.execRouter.backends["local"]).(interface {
-			SetOnSessionAttentionChanged(fn func(sessionID, attentionState string))
-		}); ok {
-			hook.SetOnSessionAttentionChanged(publishAttentionState)
-		}
+		stack.execRouter.SetOnSessionAttentionChanged(publishAttentionState)
 	}
 	gateOpts := []gate.GateOption{
 		gate.WithGateStore(store),

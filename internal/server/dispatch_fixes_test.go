@@ -5738,3 +5738,353 @@ func TestRemainingP12WaitingExecIsTurnActiveTOCTOUAndNormalCompletion(t *testing
 		}
 	})
 }
+
+// unwrappingTestBackend is a custom ExecutionBackend wrapper that is NOT *gate.ExecutionRouter:
+// it exposes its child backends only through UnwrapBackends, so server.New must recurse through
+// that interface to wire SetIsTurnActive/SetOnWaitingExecCleared, concurrency limits, and StopAll.
+type unwrappingTestBackend struct {
+	children []gate.ExecutionBackend
+}
+
+func (u *unwrappingTestBackend) UnwrapBackends() []gate.ExecutionBackend {
+	if u == nil {
+		return nil
+	}
+	return u.children
+}
+
+func (u *unwrappingTestBackend) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	for _, child := range u.children {
+		if child != nil {
+			return child.SubmitOrRun(ctx, req)
+		}
+	}
+	return gate.ExecOutcome{
+		JobID:       req.JobID,
+		Status:      gate.ExecStatusInfraError,
+		InfraReason: "unwrappingTestBackend: no child backend",
+	}, nil
+}
+
+func (u *unwrappingTestBackend) StopSession(ctx context.Context, sessionID string) error {
+	var errs []error
+	for _, child := range u.children {
+		if child == nil {
+			continue
+		}
+		if err := child.StopSession(ctx, sessionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// TestWaitingExecWiredThroughCustomBackendUnwrapperAndACPActiveTurn pins the generic
+// backend-unwrapper wiring: server.New receives a custom wrapper implementing only
+// UnwrapBackends (never *gate.ExecutionRouter), yet the wrapped LocalExecutor must still
+// receive SetIsTurnActive and SetOnWaitingExecCleared. It also pins the ACP half of
+// hasActiveDispatch (WorkerManager.HasActiveTurn).
+func TestWaitingExecWiredThroughCustomBackendUnwrapperAndACPActiveTurn(t *testing.T) {
+	t.Run("UnwrapperWiredCallbacksKeepInFlightTurnRunning", func(t *testing.T) {
+		fakeClock := config.NewFakeClock(time.Unix(1_700_000_900, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn1Entered := make(chan struct{})
+		turn1Release := make(chan struct{})
+		var releaseTurn1Once sync.Once
+		releaseTurn1 := func() { releaseTurn1Once.Do(func() { close(turn1Release) }) }
+		defer releaseTurn1()
+
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				if callNum == 1 {
+					close(turn1Entered)
+					<-turn1Release
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-completed-unwrapped"}, nil
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("unexpected-%d", callNum)}, nil
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver: drv,
+			clock:  fakeClock,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(fakeClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &unwrappingTestBackend{children: []gate.ExecutionBackend{localExec}}
+			},
+		})
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Waiting exec unwrapped backend in-flight turn", "act", false)
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 originating prompt", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("send Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 1 never entered driver.Prompt")
+		}
+		if !h.srv.hasActiveDispatch(sess.ID) {
+			t.Fatal("expected hasActiveDispatch == true while Turn 1 is in-flight")
+		}
+		if h.srv.acp == nil || !h.srv.acp.HasActiveTurn(sess.ID) {
+			t.Fatal("expected WorkerManager.HasActiveTurn == true while Turn 1 is in-flight")
+		}
+
+		fifoPath := detachLocalExecFIFO(t, h, localExec, fakeClock, syncArmedCh, detachedCh, sess.ID, "unwrapped-active-turn.fifo")
+
+		// Complete the detached job while Turn 1 is still in-flight: the unwrapper-wired
+		// isTurnActive callback must restore attention_state='running' (never 'idle').
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed")
+		}
+
+		if state := h.queryAttentionState(sess.ID); state != "running" {
+			t.Fatalf("attention_state after detached job completed during active Turn 1 = %q, want running", state)
+		}
+		var leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID); err != nil {
+			t.Fatalf("query execution_lease_id: %v", err)
+		}
+		if leaseID.Valid {
+			t.Fatalf("execution_lease_id = %q, want NULL", leaseID.String)
+		}
+		var bgDoneEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count background completed events: %v", err)
+		}
+		if bgDoneEvs != 0 {
+			t.Fatalf("expected 0 'Background execution completed.' events while Turn 1 active, got %d", bgDoneEvs)
+		}
+
+		releaseTurn1()
+		h.srv.bgWG.Wait()
+		if got := drv.promptCount(); got != 1 {
+			t.Fatalf("promptCount after Turn 1 completed = %d, want 1", got)
+		}
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("final attention_state = %q, want idle", state)
+		}
+	})
+
+	t.Run("UnwrapperWiredCallbacksClearWaitingExecAndDrainQueue", func(t *testing.T) {
+		fakeClock := config.NewFakeClock(time.Unix(1_700_000_950, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn1Entered := make(chan struct{})
+		turn1Release := make(chan struct{})
+		turn2PromptCh := make(chan string, 1)
+		var releaseTurn1Once sync.Once
+		releaseTurn1 := func() { releaseTurn1Once.Do(func() { close(turn1Release) }) }
+		defer releaseTurn1()
+
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				switch callNum {
+				case 1:
+					close(turn1Entered)
+					<-turn1Release
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-completed-unwrapped"}, nil
+				case 2:
+					turn2PromptCh <- blocks[0].Text
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-2-from-drained-queue"}, nil
+				default:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("unexpected-%d", callNum)}, nil
+				}
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver: drv,
+			clock:  fakeClock,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(fakeClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &unwrappingTestBackend{children: []gate.ExecutionBackend{localExec}}
+			},
+		})
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Waiting exec unwrapped backend idle clear", "act", false)
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 active during detach", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("send Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 1 never entered driver.Prompt")
+		}
+
+		fifoPath := detachLocalExecFIFO(t, h, localExec, fakeClock, syncArmedCh, detachedCh, sess.ID, "unwrapped-idle-clear.fifo")
+		var jobID string
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COALESCE(execution_lease_id, '') FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&jobID); err != nil {
+			t.Fatalf("query execution_lease_id in waiting_exec: %v", err)
+		}
+		if jobID == "" {
+			t.Fatal("expected non-empty execution_lease_id while waiting_exec")
+		}
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Q1_DRAINED_AFTER_UNWRAPPED_WAITING_EXEC", "delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("queue Q1 status=%d body=%s", st, string(raw))
+		}
+
+		// Let Turn 1 exit first so no turn is active when the detached job completes.
+		releaseTurn1()
+		h.srv.bgWG.Wait()
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state after Turn 1 exited before job completion = %q, want waiting_exec", state)
+		}
+		if h.srv.hasActiveDispatch(sess.ID) {
+			t.Fatal("expected hasActiveDispatch == false after Turn 1 exited")
+		}
+		if h.srv.acp != nil && h.srv.acp.HasActiveTurn(sess.ID) {
+			t.Fatal("expected WorkerManager.HasActiveTurn == false after Turn 1 exited")
+		}
+
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed")
+		}
+
+		// The unwrapper-wired onWaitingExecCleared only fires after the waiting_exec -> idle
+		// UPDATE succeeded, so the persisted state_delta pins both transition and event.
+		deltaEv := waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "state_delta" && ev.Summary == "Background execution completed."
+		})
+		var deltaPayload struct {
+			LeaseID string `json:"lease_id"`
+		}
+		if err := json.Unmarshal([]byte(deltaEv.Payload), &deltaPayload); err != nil {
+			t.Fatalf("decode state_delta payload %q: %v", deltaEv.Payload, err)
+		}
+		if deltaPayload.LeaseID != jobID {
+			t.Fatalf("state_delta lease_id = %q, want %q", deltaPayload.LeaseID, jobID)
+		}
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, "waiting_exec_cleared")
+		})
+
+		select {
+		case promptText := <-turn2PromptCh:
+			if !strings.Contains(promptText, "Q1_DRAINED_AFTER_UNWRAPPED_WAITING_EXEC") {
+				t.Fatalf("drained Turn 2 prompt missing Q1 content:\n%s", promptText)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("queued Q1 was never drained after waiting_exec -> idle")
+		}
+		h.srv.bgWG.Wait()
+
+		var leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID); err != nil {
+			t.Fatalf("query execution_lease_id after completion: %v", err)
+		}
+		if leaseID.Valid {
+			t.Fatalf("execution_lease_id = %q, want NULL", leaseID.String)
+		}
+		var bgDoneEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count background completed events: %v", err)
+		}
+		if bgDoneEvs != 1 {
+			t.Fatalf("'Background execution completed.' events = %d, want 1", bgDoneEvs)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 0 {
+			t.Fatalf("prompt_queue after drain = %v, want empty", q)
+		}
+		if got := drv.promptCount(); got != 2 {
+			t.Fatalf("final promptCount = %d, want 2", got)
+		}
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("final attention_state = %q, want idle", state)
+		}
+	})
+}

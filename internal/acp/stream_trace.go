@@ -1223,6 +1223,24 @@ func (m *WorkerManager) ActiveTurnSnapshot(sessionID string) (*TurnTrace, bool) 
 	return ms.activeTurn.snapshot(nowMS, true), true
 }
 
+// HasActiveTurn reports whether sessionID currently has an in-flight ACP turn
+// (including interactive sessions and flow worker sessions).
+func (m *WorkerManager) HasActiveTurn(sessionID string) bool {
+	if m == nil || sessionID == "" {
+		return false
+	}
+	m.mu.Lock()
+	ms := m.sessions[sessionID]
+	m.mu.Unlock()
+	if ms == nil {
+		return false
+	}
+	ms.mu.Lock()
+	active := ms.activeTurn != nil
+	ms.mu.Unlock()
+	return active
+}
+
 // RecordMCPToolCall records a built-in MCP tool invocation onto the active turn trace
 // and broadcasts an ephemeral tool_upsert stream_delta frame.
 func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, outputPreview string, isErr bool, startedAtMS, durationMS int64) {

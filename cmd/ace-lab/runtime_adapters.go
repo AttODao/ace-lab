@@ -750,6 +750,60 @@ func (r *backendRouter) SetConcurrencyLimits(light, heavy int) {
 	}
 }
 
+// UnwrapBackends exposes the non-nil child backends in orderedBackendNames() order so daemon
+// wiring (server.New) can reach the LocalExecutor hidden behind the router.
+func (r *backendRouter) UnwrapBackends() []gate.ExecutionBackend {
+	if r == nil {
+		return nil
+	}
+	out := make([]gate.ExecutionBackend, 0, len(r.backends))
+	for _, name := range r.orderedBackendNames() {
+		if b := r.backends[name]; b != nil {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// SetOnWaitingExecCleared forwards the detached-exec waiting_exec clearing hook to every child
+// backend that accepts it, so a routed executor announces queue drains like an unwrapped one.
+func (r *backendRouter) SetOnWaitingExecCleared(fn func(sessionID, leaseID string)) {
+	if r == nil {
+		return
+	}
+	for _, name := range r.orderedBackendNames() {
+		if hook, ok := r.backends[name].(interface{ SetOnWaitingExecCleared(func(string, string)) }); ok {
+			hook.SetOnWaitingExecCleared(fn)
+		}
+	}
+}
+
+// SetIsTurnActive forwards the active-turn predicate to every child backend that accepts it, so
+// detached exec completions re-park a still-running session in 'running' instead of 'idle'.
+func (r *backendRouter) SetIsTurnActive(fn func(sessionID string) bool) {
+	if r == nil {
+		return
+	}
+	for _, name := range r.orderedBackendNames() {
+		if hook, ok := r.backends[name].(interface{ SetIsTurnActive(func(string) bool) }); ok {
+			hook.SetIsTurnActive(fn)
+		}
+	}
+}
+
+// SetOnSessionAttentionChanged forwards the attention_state observer to every child backend
+// that accepts it so routed executors publish the same layer-1 notifications.
+func (r *backendRouter) SetOnSessionAttentionChanged(fn func(sessionID, attentionState string)) {
+	if r == nil {
+		return
+	}
+	for _, name := range r.orderedBackendNames() {
+		if hook, ok := r.backends[name].(interface{ SetOnSessionAttentionChanged(func(string, string)) }); ok {
+			hook.SetOnSessionAttentionChanged(fn)
+		}
+	}
+}
+
 type lazyRewindController struct {
 	srv atomic.Pointer[server.Server]
 }

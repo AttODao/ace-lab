@@ -588,7 +588,12 @@
       (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec') &&
       typeof AceLab.reconcileRunningSessionBuckets === 'function'
     ) {
-      AceLab.reconcileRunningSessionBuckets(sid, state.currentSession);
+      AceLab.reconcileRunningSessionBuckets(
+        sid,
+        Object.assign({}, state.currentSession, {
+          forceRunning: state.currentSession.attention_state === 'running',
+        })
+      );
     }
     const fetchedEvents = Array.isArray(data.events) ? data.events.slice() : [];
     const fetchedSeqs = new Set(fetchedEvents.map((e) => e && e.seq));
@@ -713,7 +718,12 @@
         (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec') &&
         typeof AceLab.reconcileRunningSessionBuckets === 'function'
       ) {
-        AceLab.reconcileRunningSessionBuckets(sid, state.currentSession);
+        AceLab.reconcileRunningSessionBuckets(
+          sid,
+          Object.assign({}, state.currentSession, {
+            forceRunning: state.currentSession.attention_state === 'running',
+          })
+        );
       }
     }
     if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;

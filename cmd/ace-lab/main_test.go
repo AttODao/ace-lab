@@ -7944,3 +7944,539 @@ func TestRunDaemonFlowSweepsPrunesExcessSwarmRunsWithEffectiveLimit(t *testing.T
 		t.Fatalf("remaining runs after idempotent re-sweep = %v, want %v", got, wantAfterOverride)
 	}
 }
+
+// backendRouterWiringEngineKind is the engine kind of the parked-prompt stub driver used by
+// TestBackendRouterWiresWaitingExecCallbacksThroughServerNew.
+const backendRouterWiringEngineKind = "router_wiring_stub"
+
+// backendRouterWiringDriver parks every Prompt call until the test closes the release gate, so a
+// web session holds a real active dispatch inside server.Server for as long as the test needs.
+type backendRouterWiringDriver struct {
+	sessionID string
+	entered   chan<- string
+	release   <-chan struct{}
+}
+
+func (d *backendRouterWiringDriver) PID() int            { return 0 }
+func (d *backendRouterWiringDriver) LastUsed() time.Time { return time.Now() }
+func (d *backendRouterWiringDriver) Touch()              {}
+func (d *backendRouterWiringDriver) Close()              {}
+func (d *backendRouterWiringDriver) NewSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "acp-router-wiring-" + d.sessionID, nil
+}
+func (d *backendRouterWiringDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	if p.ProviderSessionID != "" {
+		return p.ProviderSessionID, nil
+	}
+	return "acp-router-wiring-" + d.sessionID, nil
+}
+func (d *backendRouterWiringDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "acp-router-wiring-fork-" + d.sessionID, nil
+}
+func (d *backendRouterWiringDriver) Prompt(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	select {
+	case d.entered <- d.sessionID:
+	case <-ctx.Done():
+		return acp.SessionPromptResult{}, ctx.Err()
+	}
+	select {
+	case <-d.release:
+	case <-ctx.Done():
+		return acp.SessionPromptResult{}, ctx.Err()
+	}
+	return acp.SessionPromptResult{StopReason: "end_turn", Text: "router wiring turn complete"}, nil
+}
+func (d *backendRouterWiringDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *backendRouterWiringDriver) CancelSession(string) error { return nil }
+
+// backendRouterWiringEnv is a real-SQLite daemon fixture whose Options.Backend is a
+// *backendRouter wrapping a real gate.LocalExecutor, mirroring cmdDaemon.
+type backendRouterWiringEnv struct {
+	store         *db.Store
+	bus           *notify.EventBus
+	router        *backendRouter
+	localExec     *gate.LocalExecutor
+	clock         *config.FakeClock
+	syncTimeout   time.Duration
+	client        *http.Client
+	baseURL       string
+	repoDir       string
+	syncArmed     chan string
+	completed     chan gate.ExecOutcome
+	turnEntered   chan string
+	releaseTurn   chan struct{}
+	releaseTurner sync.Once
+
+	mu        sync.Mutex
+	attention map[string][]string
+}
+
+func (e *backendRouterWiringEnv) doJSON(t *testing.T, method, path string, body any) (int, []byte) {
+	t.Helper()
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal %s %s: %v", method, path, err)
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.baseURL+path, rdr)
+	if err != nil {
+		t.Fatalf("new req %s %s: %v", method, path, err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("do %s %s: %v", method, path, err)
+	}
+	raw, rerr := io.ReadAll(resp.Body)
+	if rerr != nil {
+		t.Fatalf("read resp %s %s: %v", method, path, rerr)
+	}
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatalf("close resp %s %s: %v", method, path, cerr)
+	}
+	return resp.StatusCode, raw
+}
+
+func (e *backendRouterWiringEnv) createSession(t *testing.T, title string) string {
+	t.Helper()
+	st, raw := e.doJSON(t, http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "router-wiring-proj",
+		"title":              title,
+		"mode":               "act",
+		"unattended_mode":    false,
+		"role_id":            "implementer",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions status=%d body=%s", st, string(raw))
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("decode created session: %v (raw=%s)", err, string(raw))
+	}
+	if out.ID == "" {
+		t.Fatalf("created session id empty (raw=%s)", string(raw))
+	}
+	return out.ID
+}
+
+func (e *backendRouterWiringEnv) attentionCalls(sessionID string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.attention[sessionID]...)
+}
+
+func (e *backendRouterWiringEnv) readState(t *testing.T, sessionID string) (string, sql.NullString) {
+	t.Helper()
+	var state string
+	var lease sql.NullString
+	if err := e.store.Reader().QueryRowContext(context.Background(),
+		`SELECT attention_state, execution_lease_id FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&state, &lease); err != nil {
+		t.Fatalf("query session %s: %v", sessionID, err)
+	}
+	return state, lease
+}
+
+func (e *backendRouterWiringEnv) backgroundCompletionEvents(t *testing.T, sessionID string) int {
+	t.Helper()
+	var n int
+	if err := e.store.Reader().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+		sessionID,
+	).Scan(&n); err != nil {
+		t.Fatalf("count background completion events for %s: %v", sessionID, err)
+	}
+	return n
+}
+
+func (e *backendRouterWiringEnv) releaseTurnGate() {
+	e.releaseTurner.Do(func() { close(e.releaseTurn) })
+}
+
+// detachHeavyJob submits a heavy job that parks on a FIFO and advances the FakeClock past
+// sync_exec_timeout_s so the LocalExecutor auto-detaches it as detached_running.
+func (e *backendRouterWiringEnv) detachHeavyJob(t *testing.T, sessionID, jobID, fifoName string) string {
+	t.Helper()
+	fifo := filepath.Join(filepath.Dir(e.repoDir), fifoName)
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatalf("mkfifo %s: %v", fifo, err)
+	}
+	outCh := make(chan gate.ExecOutcome, 1)
+	go func() {
+		out, err := e.localExec.SubmitOrRun(context.Background(), gate.ExecRequest{
+			JobID:        jobID,
+			SessionID:    sessionID,
+			Cmd:          "cat " + fifo,
+			WorktreePath: e.repoDir,
+			LockClass:    "heavy",
+		})
+		if err != nil {
+			t.Errorf("SubmitOrRun %s: %v", jobID, err)
+		}
+		outCh <- out
+	}()
+	select {
+	case got := <-e.syncArmed:
+		if got != jobID {
+			t.Fatalf("OnSyncTimerArmed = %q, want %q", got, jobID)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for OnSyncTimerArmed(%s)", jobID)
+	}
+	e.clock.Advance(e.syncTimeout)
+	select {
+	case out := <-outCh:
+		if out.Status != gate.ExecStatusDetachedRunning {
+			t.Fatalf("%s status = %s, want detached_running", jobID, out.Status)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s to auto-detach", jobID)
+	}
+	return fifo
+}
+
+func (e *backendRouterWiringEnv) waitJobCompleted(t *testing.T, jobID string) gate.ExecOutcome {
+	t.Helper()
+	select {
+	case out := <-e.completed:
+		if out.JobID != jobID {
+			t.Fatalf("OnCompleted job = %q, want %q", out.JobID, jobID)
+		}
+		return out
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for OnCompleted(%s)", jobID)
+		return gate.ExecOutcome{}
+	}
+}
+
+func releaseBackendRouterWiringFIFO(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open fifo for write %s: %v", path, err)
+	}
+	if _, werr := f.WriteString("go\n"); werr != nil {
+		cerr := f.Close()
+		t.Fatalf("write fifo %s: %v (close: %v)", path, werr, cerr)
+	}
+	if cerr := f.Close(); cerr != nil {
+		t.Fatalf("close fifo %s: %v", path, cerr)
+	}
+}
+
+func waitBackendRouterWiringBusEvent(t *testing.T, sub *notify.Subscription, timeout time.Duration, pred func(notify.Event) bool) notify.Event {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case ev, ok := <-sub.C():
+			if !ok {
+				t.Fatal("event bus subscriber closed unexpectedly")
+			}
+			if pred(ev) {
+				return ev
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for matching EventBus event")
+			return notify.Event{}
+		}
+	}
+}
+
+// newBackendRouterWiringEnv builds a real-SQLite daemon fixture whose server.Options.Backend is
+// the *backendRouter wrapping a real LocalExecutor, exactly like cmdDaemon wires it.
+func newBackendRouterWiringEnv(t *testing.T) *backendRouterWiringEnv {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(tmp, "run")
+	repoDir := filepath.Join(tmp, "repo")
+	for _, dir := range []string{homeDir, dataDir, runDir, repoDir, filepath.Join(repoDir, ".ace")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".ace", "project.toml"),
+		[]byte("[[gates]]\nname = \"unit-tests\"\ncmd = \"true\"\n"), 0o600); err != nil {
+		t.Fatalf("write project.toml: %v", err)
+	}
+	t.Setenv("HOME", homeDir)
+
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+	noAutoTitle := config.DefaultUserSettings()
+	noAutoTitle.AutoTitleInterval = 0
+	if err := store.SaveUserSettings(ctx, noAutoTitle, 1); err != nil {
+		t.Fatalf("SaveUserSettings(auto_title_interval=0): %v", err)
+	}
+
+	clk := config.NewFakeClock(time.Date(2026, 9, 12, 8, 0, 0, 0, time.UTC))
+	bus := notify.NewEventBus(256)
+	env := &backendRouterWiringEnv{
+		store:       store,
+		bus:         bus,
+		clock:       clk,
+		syncTimeout: 30 * time.Second,
+		repoDir:     repoDir,
+		syncArmed:   make(chan string, 4),
+		completed:   make(chan gate.ExecOutcome, 4),
+		turnEntered: make(chan string, 8),
+		releaseTurn: make(chan struct{}),
+		attention:   make(map[string][]string),
+	}
+	env.localExec = gate.NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  2,
+		HeavyConcurrency:  1,
+		QueueWaitTimeoutS: 60,
+		SyncExecTimeoutS:  int(env.syncTimeout / time.Second),
+		ActivityTimeoutS:  600,
+	},
+		gate.WithLocalClock(clk),
+		gate.WithLocalStore(store),
+		gate.WithLocalEventBus(bus),
+		gate.WithLocalHooks(gate.ExecutorHooks{
+			OnSyncTimerArmed: func(jobID string) { env.syncArmed <- jobID },
+			OnCompleted:      func(_ string, out gate.ExecOutcome) { env.completed <- out },
+		}),
+	)
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := env.localExec.Shutdown(shutCtx); serr != nil {
+			t.Errorf("localExec.Shutdown: %v", serr)
+		}
+	})
+
+	// cmdDaemon wiring order: publish attention transitions, wrap the LocalExecutor in the
+	// backendRouter, then hand the *backendRouter itself to server.New as Options.Backend.
+	env.router = newBackendRouter(map[string]gate.ExecutionBackend{"local": env.localExec})
+	env.router.SetOnSessionAttentionChanged(func(sessionID, attentionState string) {
+		env.mu.Lock()
+		env.attention[sessionID] = append(env.attention[sessionID], attentionState)
+		env.mu.Unlock()
+	})
+
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+		acp.WithEventBus(bus),
+		acp.WithDriverFactory(backendRouterWiringEngineKind, func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+			return &backendRouterWiringDriver{
+				sessionID: cfg.SessionID,
+				entered:   env.turnEntered,
+				release:   env.releaseTurn,
+			}, nil
+		}),
+	)
+	t.Cleanup(func() { acpMgr.Shutdown(context.Background()) })
+
+	prof := config.ModelBehaviorProfile{
+		ProfileID:    "router-wiring-prof",
+		EditStrategy: config.EditStrategyConfig{Mode: "acp_native", MaxSingleEditLines: 200},
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard", ToolOutputMaxLines: 200},
+		ContextPolicy: config.ContextPolicyConfig{
+			PruneAfterTurns:     6,
+			HandoffThresholdPct: 75,
+			MaxActiveSkills:     3,
+		},
+		EnginePassthrough: config.EnginePassthroughConfig{
+			ReasoningTraceMode: "preserve_all",
+			CacheHintMode:      "implicit_prefix",
+		},
+		WorkflowPolicy: config.WorkflowPolicyConfig{
+			RequirePlanAboveFiles:    3,
+			MaxSameErrorBeforeReplan: 2,
+			ReviewStrictness:         "strict",
+		},
+	}
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:        dataDir,
+			RuntimeDir:     runDir,
+			MaxWarmWorkers: 4,
+			Projects: []config.ProjectConfig{
+				{
+					ID:            "router-wiring-proj",
+					Monogram:      "RW",
+					CategoryGlyph: "app",
+					DisplayName:   "Router Wiring Project",
+					RootPath:      repoDir,
+					AccentToken:   "aqua",
+				},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"router-eng": {Kind: backendRouterWiringEngineKind, UnlimitedQuota: true},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "router-eng", Model: "m-arch", BehaviorProfile: "router-wiring-prof"},
+				config.RoleImplementer: {Engine: "router-eng", Model: "m-impl", BehaviorProfile: "router-wiring-prof"},
+				config.RoleReviewer:    {Engine: "router-eng", Model: "m-rev", BehaviorProfile: "router-wiring-prof"},
+				config.RoleFast:        {Engine: "router-eng", Model: "m-fast", BehaviorProfile: "router-wiring-prof"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{"router-wiring-prof": prof},
+	}
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithHomeDir(homeDir))
+	srv, err := server.New(server.Options{
+		Bundle:  bundle,
+		Store:   store,
+		Blobs:   blobStore,
+		Policy:  broker,
+		Bus:     bus,
+		ACP:     acpMgr,
+		Backend: env.router,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("srv.Shutdown: %v", serr)
+		}
+	})
+	if err := srv.SyncProjects(ctx); err != nil {
+		t.Fatalf("srv.SyncProjects: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	t.Cleanup(env.releaseTurnGate)
+	env.baseURL = ts.URL
+	env.client = ts.Client()
+	return env
+}
+
+// TestBackendRouterWiresWaitingExecCallbacksThroughServerNew pins the production wiring contract
+// that cmdDaemon relies on: server.New must reach the LocalExecutor hidden behind
+// *backendRouter, so a detached ace_exec job that completes while the originating turn is still
+// active re-parks the session in 'running' instead of demoting it to 'idle' in SQLite (S1/S2/S3).
+func TestBackendRouterWiresWaitingExecCallbacksThroughServerNew(t *testing.T) {
+	env := newBackendRouterWiringEnv(t)
+
+	// UnwrapBackends exposes the wrapped children in name order and never panics on a nil router.
+	if got := env.router.UnwrapBackends(); len(got) != 1 || got[0] != gate.ExecutionBackend(env.localExec) {
+		t.Fatalf("UnwrapBackends() = %v, want [localExec]", got)
+	}
+	var nilRouter *backendRouter
+	if got := nilRouter.UnwrapBackends(); len(got) != 0 {
+		t.Fatalf("nil backendRouter.UnwrapBackends() = %v, want empty", got)
+	}
+	nilRouter.SetOnWaitingExecCleared(func(string, string) {})
+	nilRouter.SetIsTurnActive(func(string) bool { return true })
+	nilRouter.SetOnSessionAttentionChanged(func(string, string) {})
+
+	t.Run("detached_job_completion_keeps_active_turn_running", func(t *testing.T) {
+		sessionID := env.createSession(t, "router wiring active turn")
+		st, raw := env.doJSON(t, http.MethodPost, "/api/v1/sessions/"+sessionID+"/messages", map[string]any{
+			"content":  "Hold this turn active while a detached exec completes",
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST messages status=%d body=%s", st, string(raw))
+		}
+		select {
+		case got := <-env.turnEntered:
+			if got != sessionID {
+				t.Fatalf("parked turn session = %q, want %q", got, sessionID)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("turn never reached the parked stub driver")
+		}
+		if state, lease := env.readState(t, sessionID); state != "running" || lease.Valid {
+			t.Fatalf("session before detach = (%q, %v), want (running, NULL)", state, lease)
+		}
+
+		fifo := env.detachHeavyJob(t, sessionID, "job-router-active", "router-active-turn.fifo")
+		if got := env.attentionCalls(sessionID); !slices.Equal(got, []string{"waiting_exec"}) {
+			t.Fatalf("attention callbacks after detach = %v, want [waiting_exec]", got)
+		}
+		state, lease := env.readState(t, sessionID)
+		if state != "waiting_exec" || !lease.Valid || lease.String != "job-router-active" {
+			t.Fatalf("session after detach = (%q, %v), want (waiting_exec, job-router-active)", state, lease)
+		}
+
+		releaseBackendRouterWiringFIFO(t, fifo)
+		if out := env.waitJobCompleted(t, "job-router-active"); out.Status != gate.ExecStatusPassed {
+			t.Fatalf("detached job completion status = %s, want passed", out.Status)
+		}
+		// The turn is still parked, so the completion must re-park the session in running:
+		// without the router forwarding SetIsTurnActive the LocalExecutor would write 'idle'.
+		if got := env.attentionCalls(sessionID); !slices.Equal(got, []string{"waiting_exec", "running"}) {
+			t.Fatalf("attention callbacks after completion with active turn = %v, want [waiting_exec running]", got)
+		}
+		state, lease = env.readState(t, sessionID)
+		if state != "running" || lease.Valid {
+			t.Fatalf("session after active-turn completion = (%q, %v), want (running, NULL)", state, lease)
+		}
+		if n := env.backgroundCompletionEvents(t, sessionID); n != 0 {
+			t.Fatalf("'Background execution completed.' events = %d, want 0 while the turn is active", n)
+		}
+		env.releaseTurnGate()
+	})
+
+	t.Run("detached_job_completion_clears_inactive_turn_to_idle", func(t *testing.T) {
+		sessionID := env.createSession(t, "router wiring idle completion")
+		if _, err := env.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, sessionID); err != nil {
+			t.Fatalf("seed running session %s: %v", sessionID, err)
+		}
+		sub := env.bus.Subscribe(256)
+		defer sub.Close()
+
+		fifo := env.detachHeavyJob(t, sessionID, "job-router-idle", "router-inactive-turn.fifo")
+		state, lease := env.readState(t, sessionID)
+		if state != "waiting_exec" || !lease.Valid || lease.String != "job-router-idle" {
+			t.Fatalf("session after detach = (%q, %v), want (waiting_exec, job-router-idle)", state, lease)
+		}
+
+		releaseBackendRouterWiringFIFO(t, fifo)
+		if out := env.waitJobCompleted(t, "job-router-idle"); out.Status != gate.ExecStatusPassed {
+			t.Fatalf("detached job completion status = %s, want passed", out.Status)
+		}
+		if got := env.attentionCalls(sessionID); !slices.Equal(got, []string{"waiting_exec", "idle"}) {
+			t.Fatalf("attention callbacks after completion with inactive turn = %v, want [waiting_exec idle]", got)
+		}
+		state, lease = env.readState(t, sessionID)
+		if state != "idle" || lease.Valid {
+			t.Fatalf("session after inactive-turn completion = (%q, %v), want (idle, NULL)", state, lease)
+		}
+		if n := env.backgroundCompletionEvents(t, sessionID); n != 1 {
+			t.Fatalf("'Background execution completed.' events = %d, want 1", n)
+		}
+		// The cleared notification is only reachable when server.New could register
+		// onWaitingExecCleared through the router.
+		waitBackendRouterWiringBusEvent(t, sub, 15*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sessionID && ev.Kind == "session_updated" &&
+				strings.Contains(ev.Payload, `"reason":"waiting_exec_cleared"`)
+		})
+	})
+}

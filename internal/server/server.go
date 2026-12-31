@@ -453,6 +453,14 @@ type waitingExecTurnActiveChecker interface {
 	SetIsTurnActive(fn func(string) bool)
 }
 
+// backendUnwrapper is implemented by custom ExecutionBackend wrappers that front other
+// backends (for example the daemon's backendRouter). The server recurses through
+// UnwrapBackends so inner executors still receive SetIsTurnActive/SetOnWaitingExecCleared,
+// concurrency limits, and StopAll.
+type backendUnwrapper interface {
+	UnwrapBackends() []gate.ExecutionBackend
+}
+
 type concurrencyLimiter interface {
 	SetConcurrencyLimits(light, heavy int)
 }
@@ -527,11 +535,20 @@ func applyBackendConcurrency(b gate.ExecutionBackend, light, heavy int) {
 		cl.SetConcurrencyLimits(light, heavy)
 		return
 	}
-	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
+	if router, ok := b.(*gate.ExecutionRouter); ok {
+		if router == nil {
+			return
+		}
 		applyBackendConcurrency(router.Local, light, heavy)
 		applyBackendConcurrency(router.Offload, light, heavy)
 		for _, extra := range router.Extra {
 			applyBackendConcurrency(extra, light, heavy)
+		}
+		return
+	}
+	if u, ok := b.(backendUnwrapper); ok && u != nil {
+		for _, child := range u.UnwrapBackends() {
+			applyBackendConcurrency(child, light, heavy)
 		}
 	}
 }
@@ -560,7 +577,10 @@ func (s *Server) coordinator() *SessionCoordinator {
 }
 
 func (s *Server) hasActiveDispatch(sessionID string) bool {
-	return s.coordinator().ActiveDispatch(sessionID) != nil
+	if s.coordinator().ActiveDispatch(sessionID) != nil {
+		return true
+	}
+	return s.acp != nil && s.acp.HasActiveTurn(sessionID)
 }
 
 func (s *Server) beginStoppingSession(sessionID string) {
@@ -582,17 +602,31 @@ func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
 	if b == nil {
 		return
 	}
+	wiredClear, wiredTurnActive := false, false
 	if n, ok := b.(waitingExecClearNotifier); ok {
 		n.SetOnWaitingExecCleared(s.onWaitingExecCleared)
+		wiredClear = true
 	}
 	if t, ok := b.(waitingExecTurnActiveChecker); ok {
 		t.SetIsTurnActive(s.hasActiveDispatch)
+		wiredTurnActive = true
 	}
-	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
+	if router, ok := b.(*gate.ExecutionRouter); ok {
+		if router == nil {
+			return
+		}
 		s.wireWaitingExecCallback(router.Local)
 		s.wireWaitingExecCallback(router.Offload)
 		for _, extra := range router.Extra {
 			s.wireWaitingExecCallback(extra)
+		}
+		return
+	}
+	// Custom wrappers (for example the daemon's backendRouter) are not *ExecutionRouter,
+	// so recurse through UnwrapBackends whenever either callback was not wired directly.
+	if u, ok := b.(backendUnwrapper); ok && u != nil && !(wiredClear && wiredTurnActive) {
+		for _, child := range u.UnwrapBackends() {
+			s.wireWaitingExecCallback(child)
 		}
 	}
 }
@@ -604,7 +638,10 @@ func stopAllBackend(ctx context.Context, b gate.ExecutionBackend) error {
 	if sa, ok := b.(interface{ StopAll(context.Context) error }); ok {
 		return sa.StopAll(ctx)
 	}
-	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
+	if router, ok := b.(*gate.ExecutionRouter); ok {
+		if router == nil {
+			return nil
+		}
 		var errs []error
 		if err := stopAllBackend(ctx, router.Local); err != nil {
 			errs = append(errs, err)
@@ -614,6 +651,20 @@ func stopAllBackend(ctx context.Context, b gate.ExecutionBackend) error {
 		}
 		for _, extra := range router.Extra {
 			if err := stopAllBackend(ctx, extra); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+	if u, ok := b.(backendUnwrapper); ok && u != nil {
+		var errs []error
+		for _, child := range u.UnwrapBackends() {
+			if err := stopAllBackend(ctx, child); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if sd, sok := b.(interface{ Shutdown(context.Context) error }); sok {
+			if err := sd.Shutdown(ctx); err != nil {
 				errs = append(errs, err)
 			}
 		}
