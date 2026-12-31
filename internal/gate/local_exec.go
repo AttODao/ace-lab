@@ -144,13 +144,14 @@ type LocalExecutor struct {
 	hooks        ExecutorHooks
 	sigtermGrace time.Duration
 
-	lightSem             *dynamicSem
-	heavySem             *dynamicSem
-	mu                   sync.Mutex
-	deviceSems           map[string]*dynamicSem
-	jobs                 map[string]*localTrackedJob
-	onWaitingExecCleared func(sessionID, leaseID string)
-	isTurnActive         func(sessionID string) bool
+	lightSem                  *dynamicSem
+	heavySem                  *dynamicSem
+	mu                        sync.Mutex
+	deviceSems                map[string]*dynamicSem
+	jobs                      map[string]*localTrackedJob
+	onWaitingExecCleared      func(sessionID, leaseID string)
+	isTurnActive              func(sessionID string) bool
+	onSessionAttentionChanged func(sessionID, attentionState string)
 }
 
 // LocalOption configures LocalExecutor.
@@ -573,15 +574,44 @@ func (e *LocalExecutor) SetIsTurnActive(fn func(sessionID string) bool) {
 	e.mu.Unlock()
 }
 
+// SetOnSessionAttentionChanged registers a thread-safe callback invoked outside the executor
+// lock whenever the executor commits a session attention_state transition (waiting_exec,
+// running, idle) on a session row.
+func (e *LocalExecutor) SetOnSessionAttentionChanged(fn func(sessionID, attentionState string)) {
+	e.mu.Lock()
+	e.onSessionAttentionChanged = fn
+	e.mu.Unlock()
+}
+
+// sessionAttentionChanged reads the attention callback under the executor lock so callers can
+// invoke it outside e.mu.
+func (e *LocalExecutor) sessionAttentionChanged() func(sessionID, attentionState string) {
+	e.mu.Lock()
+	fn := e.onSessionAttentionChanged
+	e.mu.Unlock()
+	return fn
+}
+
 func (e *LocalExecutor) markSessionWaitingExec(sessionID, jobID string) {
 	if e.store == nil || sessionID == "" {
 		return
 	}
-	if _, err := e.store.Writer().ExecContext(context.Background(),
+	res, err := e.store.Writer().ExecContext(context.Background(),
 		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
 		jobID, e.clock.Now().Unix(), sessionID,
-	); err != nil {
+	)
+	if err != nil {
 		return
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		return
+	}
+	if affected == 0 {
+		return
+	}
+	if onAttention := e.sessionAttentionChanged(); onAttention != nil {
+		onAttention(sessionID, "waiting_exec")
 	}
 }
 
@@ -606,6 +636,7 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 	e.mu.Lock()
 	isTurnActive := e.isTurnActive
 	onCleared := e.onWaitingExecCleared
+	onAttention := e.onSessionAttentionChanged
 	e.mu.Unlock()
 
 	if isTurnActive != nil && isTurnActive(sessionID) {
@@ -624,9 +655,24 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 					return
 				}
 				idleAffected, irerr := idleRes.RowsAffected()
-				if irerr == nil && idleAffected > 0 && onCleared != nil {
-					onCleared(sessionID, jobID)
+				if irerr != nil {
+					return
 				}
+				if idleAffected > 0 {
+					// Emit attention idle before onCleared so a synchronous prompt
+					// drain inside onCleared can never emit turn_running first.
+					if onAttention != nil {
+						onAttention(sessionID, "idle")
+					}
+					if onCleared != nil {
+						onCleared(sessionID, jobID)
+					}
+				}
+				return
+			}
+			// waiting_exec -> running succeeded while the originating turn is still active.
+			if onAttention != nil {
+				onAttention(sessionID, "running")
 			}
 			return
 		}
@@ -654,6 +700,11 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 		return
 	}
 	if affected > 0 {
+		// Emit attention idle before onCleared so a synchronous prompt drain
+		// inside onCleared can never emit turn_running before idle.
+		if onAttention != nil {
+			onAttention(sessionID, "idle")
+		}
 		if onCleared != nil {
 			onCleared(sessionID, jobID)
 		}

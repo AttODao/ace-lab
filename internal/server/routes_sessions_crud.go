@@ -194,11 +194,78 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	rows, err := s.queryAllSessions(ctx)
+	// One read-only SQLite transaction pins a single MVCC snapshot so sessions,
+	// events_delta and latest_seq are always mutually consistent.
+	tx, err := s.store.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	txOpen := true
+	closeSnapshot := func() error {
+		if !txOpen {
+			return nil
+		}
+		txOpen = false
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			return fmt.Errorf("server: rollback bootstrap snapshot: %w", rerr)
+		}
+		return nil
+	}
+	defer func() {
+		if cerr := closeSnapshot(); cerr != nil {
+			s.reportErr(cerr)
+		}
+	}()
+
+	rows, err := s.queryAllSessionsWith(ctx, tx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	queryLatestSeq := func() (int64, error) {
+		var seq int64
+		if qerr := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&seq); qerr != nil {
+			// Report the detailed SQLite error internally but return a sanitized
+			// message so internal errors are not leaked in the HTTP response.
+			s.reportErr(fmt.Errorf("server: query latest seq: %w", qerr))
+			return 0, errors.New("failed to query latest seq")
+		}
+		return seq, nil
+	}
+	hasMore := false
+	var eventsDelta []eventView
+	var latestSeq int64
+	if afterSeq > 0 {
+		eventsDelta, err = s.queryEventsAfterWith(ctx, tx, afterSeq, 501)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		if len(eventsDelta) > 500 {
+			hasMore = true
+			eventsDelta = eventsDelta[:500]
+			latestSeq = eventsDelta[len(eventsDelta)-1].Seq
+		} else if latestSeq, err = queryLatestSeq(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	} else {
+		if latestSeq, err = queryLatestSeq(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+	// Release the snapshot before hydrating payload text or loading unrelated
+	// bootstrap payloads, so the reader pool is never held across extra reads.
+	if cerr := closeSnapshot(); cerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+		return
+	}
+	if eventsDelta == nil {
+		eventsDelta = []eventView{}
+	}
+	s.hydrateEventViews(ctx, eventsDelta)
 
 	general := generalBucketView{
 		ID:          nil,
@@ -264,36 +331,6 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	if projList == nil {
 		projList = []projectView{}
-	}
-
-	hasMore := false
-	var eventsDelta []eventView
-	var latestSeq int64
-	if afterSeq > 0 {
-		eventsDelta, err = s.queryEventsAfter(ctx, afterSeq, 501)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-			return
-		}
-		if len(eventsDelta) > 500 {
-			hasMore = true
-			eventsDelta = eventsDelta[:500]
-			latestSeq = eventsDelta[len(eventsDelta)-1].Seq
-		} else {
-			if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&latestSeq); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to query latest seq")
-				return
-			}
-		}
-	} else {
-		eventsDelta = []eventView{}
-		if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&latestSeq); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to query latest seq")
-			return
-		}
-	}
-	if eventsDelta == nil {
-		eventsDelta = []eventView{}
 	}
 
 	flows, err := s.listFlowSummaries(ctx, true)
@@ -1035,6 +1072,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, evPayloadStr, nowUnix))
+	// Only a session created into the running state announces a state change;
+	// idle sessions created without an initial message must stay silent.
+	if hasInitMsg && attnState == "running" {
+		s.publishSessionUpdated(sessionID, "turn_running", nowUnix)
+	}
 	if draftID != "" {
 		s.publishDraftsUpdated(map[string]any{
 			"scope":              "prompt",

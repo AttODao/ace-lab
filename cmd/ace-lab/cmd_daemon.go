@@ -236,6 +236,41 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	daemonReviewer := newDaemonReviewer(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
 	swarmEngine := newDaemonSwarmEngineWithProviders(bundle, store, stack, stack.broker, bus, stack.configDir, sockPath, aceBin, liveSettings, liveProfiles)
+	// publishAttentionState publishes a layer-1 session_updated event whenever a
+	// daemon-side component commits an attention_state transition, so SSE/UI clients
+	// observe state changes that did not originate from the HTTP session handler.
+	publishAttentionState := func(sessionID, attentionState string) {
+		if bus == nil || sessionID == "" {
+			return
+		}
+		payload, merr := json.Marshal(map[string]string{
+			"reason":          "attention_state",
+			"attention_state": attentionState,
+		})
+		if merr != nil {
+			log.Printf("daemon: marshal attention_state event payload for session %s: %v", sessionID, merr)
+			return
+		}
+		bus.Publish(notify.Event{
+			Seq:       0,
+			SessionID: sessionID,
+			Layer:     1,
+			Kind:      "session_updated",
+			Summary:   "Session attention state updated.",
+			Payload:   string(payload),
+			CreatedAt: time.Now().Unix(),
+		})
+	}
+	// Wire the same publisher into the local executor when it exposes the hook, so
+	// detached job completions that clear waiting_exec also notify listeners. The
+	// interface assertion keeps this wiring independent of the concrete executor type.
+	if stack.execRouter != nil {
+		if hook, ok := any(stack.execRouter.backends["local"]).(interface {
+			SetOnSessionAttentionChanged(fn func(sessionID, attentionState string))
+		}); ok {
+			hook.SetOnSessionAttentionChanged(publishAttentionState)
+		}
+	}
 	gateOpts := []gate.GateOption{
 		gate.WithGateStore(store),
 		gate.WithGateBlobs(blobStore),
@@ -245,6 +280,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		gate.WithGateKnowledgeDir(bundle.Daemon.KnowledgeDir),
 		gate.WithGateLinterOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
 		gate.WithGateLearningConfig(bundle.Daemon.Learning),
+		gate.WithOnAttentionChanged(publishAttentionState),
 	}
 	if daemonReviewer != nil {
 		gateOpts = append(gateOpts, gate.WithGateReviewer(daemonReviewer))

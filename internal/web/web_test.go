@@ -24021,3 +24021,580 @@ const oskOpen = () => bodyNode.classList.contains('osk-open');
 		t.Fatalf("Node SPA mobile responsive regression test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+// TestWebSPAActiveNowPromotionAndStaleBootstrapRegressions pins the frontend
+// active_now / liveTurns reconciliation edge cases:
+//
+//	(a) reconcileRunningSessionBuckets promotion, dedupe, waiting_exec and
+//	    side_session / stoppingSessions guards,
+//	(b) a stale bootstrap must not demote a confirmed running turn out of
+//	    active_now while a fresh post-completion bootstrap must clear it,
+//	(c) a historical stop state_delta replayed from a bootstrap events_delta must
+//	    not evict a session the same payload reports as running,
+//	(d) a late WS stop state_delta with turn_seq below turn_count (or 0) is stale,
+//	(e) turn_start / session-sync promotion and the assistant_message idle
+//	    fallback (waiting_exec and queued prompts keep the session active),
+//	(f) S9 negative check: a failed send leaves zero phantom active_now entries,
+//	(g) P1(a): a background session receiving assistant_message stays in active_now,
+//	(h) P1(b): a stale assistant_message (turn_seq < turn_count or 0) never demotes,
+//	(i) P2: reconcileRunningSessionBuckets preserves waiting_exec on same-turn patches
+//	    and only clears it on a strictly newer turn or an explicit forceRunning.
+func TestWebSPAActiveNowPromotionAndStaleBootstrapRegressions(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const wsInstances = [];
+class FakeNotification {
+  constructor(title, opts) { this.title = title; this.opts = opts || {}; }
+}
+FakeNotification.permission = 'denied';
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+
+const mkSess = (id, over) => Object.assign({
+  id, primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: id, mode: 'act', unattended_mode: false, source: 'web',
+  active_flow_run_id: null, flow_node_id: null,
+  attention_state: 'idle', turn_count: 0, updated_at: 1000
+}, over || {});
+
+const mkBootstrap = () => ({
+  projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [] }],
+  general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+  workers_summary: { warm: 0, max_warm: 4, running: 0 },
+  quota: [], offload_leases: [], available_models: [],
+  settings: { ui_language: 'en', hide_flow_sessions: false, notify_browser: false, notify_sound: false },
+  settings_revision: 1,
+  sessions: { needs_attention: [], active_now: [], recent: [] },
+  active_flows: [], events_delta: [], latest_seq: 10
+});
+
+let bootstrapProvider = () => {
+  const b = mkBootstrap();
+  b.sessions = {
+    needs_attention: [], active_now: [],
+    recent: [mkSess('s-main', { attention_state: 'idle', turn_count: 2, updated_at: 1500 })]
+  };
+  return b;
+};
+let sessionGetProvider = null;
+let messagesProvider = null;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Notification: FakeNotification,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (url.startsWith('/api/v1/bootstrap')) return makeResp(200, bootstrapProvider());
+    if (url.includes('/messages') && method === 'POST') {
+      if (messagesProvider) return messagesProvider(url, opts);
+      return makeResp(202, { delivery: 'send', status: 'accepted', event_seq: 500 });
+    }
+    if (url.startsWith('/api/v1/sessions/')) {
+      const m = /^\/api\/v1\/sessions\/([^/?]+)/.exec(url);
+      const sid = m ? decodeURIComponent(m[1]) : '';
+      if (url.includes('/evidence')) return makeResp(200, { captures: [] });
+      if (sessionGetProvider) {
+        const payload = sessionGetProvider(sid, url);
+        if (payload) return makeResp(200, payload);
+      }
+      return makeResp(200, {
+        session: mkSess(sid, { attention_state: 'idle', turn_count: 2 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, Notification: FakeNotification,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+
+(async () => {
+  await flush(48);
+  const ws = wsInstances[wsInstances.length - 1];
+  assert(ws, 'WebSocket connected');
+  assert(AceLab.state.sessionsBuckets && Array.isArray(AceLab.state.sessionsBuckets.recent), 'bootstrap hydrated sessionsBuckets');
+  // (a) reconcileRunningSessionBuckets promotes from recent into active_now, updates
+  //     workersSummary.running and never leaves duplicate copies behind.
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.currentSessionId = null;
+  AceLab.state.currentSession = null;
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [], active_now: [],
+    recent: [mkSess('s-a', { attention_state: 'idle', turn_count: 2, updated_at: 1000 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 0 };
+  assert.strictEqual(
+    AceLab.reconcileRunningSessionBuckets('s-a', { attention_state: 'running', turn_count: 3 }),
+    true,
+    '(a) promoting a recent session into active_now must report a change'
+  );
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(a) active_now holds exactly the promoted session');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].id, 's-a', '(a) promoted session id');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(a) promoted session attention_state is running');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].turn_count, 3, '(a) promoted session turn_count raised to 3');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-a').length, 0, '(a) promoted session removed from recent');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(a) workersSummary.running follows active_now length');
+
+  // (a) Promotion from needs_attention with pre-existing duplicates must collapse to one entry.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [mkSess('s-a', { attention_state: 'blocked', turn_count: 2, updated_at: 1010 })],
+    active_now: [
+      mkSess('s-a', { attention_state: 'idle', turn_count: 2, updated_at: 1000 }),
+      mkSess('s-other', { attention_state: 'running', turn_count: 1, updated_at: 900 }),
+      mkSess('s-a', { attention_state: 'idle', turn_count: 2, updated_at: 1000 })
+    ],
+    recent: [mkSess('s-a', { attention_state: 'idle', turn_count: 2, updated_at: 1000 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.reconcileRunningSessionBuckets('s-a', { attention_state: 'running', turn_count: 4 });
+  const aActiveIds = AceLab.state.sessionsBuckets.active_now.map(s => (s && s.id) || '').sort();
+  assert.strictEqual(JSON.stringify(aActiveIds), JSON.stringify(['s-a', 's-other']), '(a) active_now dedupes s-a and keeps s-other, got ' + JSON.stringify(aActiveIds));
+  assert.strictEqual(AceLab.state.sessionsBuckets.needs_attention.filter(s => s && s.id === 's-a').length, 0, '(a) s-a removed from needs_attention');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-a').length, 0, '(a) s-a removed from recent');
+  assert.strictEqual(AceLab.state.workersSummary.running, 2, '(a) workersSummary.running updated to 2 after dedupe');
+
+  // (a) waiting_exec is preserved when the reconcile patch carries no attention_state.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [], recent: [],
+    active_now: [mkSess('s-we', { attention_state: 'waiting_exec', turn_count: 1, updated_at: 1200 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.reconcileRunningSessionBuckets('s-we', { turn_count: 5 });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(a) waiting_exec session stays the single active entry');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'waiting_exec', '(a) waiting_exec preserved across reconcile');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].turn_count, 5, '(a) waiting_exec turn_count raised to 5');
+
+  // (a) side_session copies and stopping sessions are never promoted.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [], active_now: [],
+    recent: [mkSess('s-side', { source: 'side_session', attention_state: 'idle', turn_count: 1, updated_at: 1300 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 0 };
+  assert.strictEqual(AceLab.reconcileRunningSessionBuckets('s-side', { attention_state: 'running', turn_count: 2 }), false, '(a) side_session is never promoted');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(a) side_session leaves active_now empty');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(a) side_session leaves workersSummary.running at 0');
+
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [], active_now: [],
+    recent: [mkSess('s-stop', { attention_state: 'idle', turn_count: 1, updated_at: 1400 })]
+  };
+  AceLab.state.stoppingSessions = new Set(['s-stop']);
+  assert.strictEqual(AceLab.reconcileRunningSessionBuckets('s-stop', { attention_state: 'running', turn_count: 2 }), false, '(a) stopping sessions are never promoted');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(a) stopping session leaves active_now empty');
+  AceLab.state.stoppingSessions = new Set();
+
+  // (b) Stale bootstrap (turn_count = N while confirmed turn N+1 is live) must NOT demote
+  //     the session: it stays in active_now with its live turn preserved.
+  const bLiveSess = mkSess('s-b', { attention_state: 'idle', turn_count: 3, updated_at: 2000 });
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.liveTurns = {};
+  AceLab.state.optimisticMessages = [];
+  AceLab.state.promptQueue = [];
+  AceLab.state.draft = null;
+  const bLive = AceLab.createLiveTurnState('s-b', 4, Date.now(), 0, { hydratedBase: true });
+  bLive._confirmedSend = true;
+  AceLab.state.liveTurns['s-b'] = bLive;
+  AceLab.state.currentSessionId = 's-b';
+  AceLab.state.currentSession = bLiveSess;
+  sessionGetProvider = (sid) => (sid === 's-b'
+    ? { session: cloneObj(bLiveSess), events: [], checkpoints: [], prompt_queue: [], active_turn: null }
+    : null);
+  bootstrapProvider = () => {
+    const b = mkBootstrap();
+    b.sessions = { needs_attention: [], active_now: [], recent: [cloneObj(bLiveSess)] };
+    b.latest_seq = 30;
+    return b;
+  };
+  await AceLab.loadBootstrap(true);
+  await flush(16);
+  assert(AceLab.state.liveTurns['s-b'], '(b) stale bootstrap keeps liveTurns[s-b]');
+  assert.strictEqual(AceLab.state.liveTurns['s-b'].turnSeq, 4, '(b) stale bootstrap keeps the live turn seq at 4');
+  const bActive = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-b');
+  assert.strictEqual(bActive.length, 1, '(b) stale bootstrap keeps s-b in active_now exactly once');
+  assert.strictEqual(bActive[0].attention_state, 'running', '(b) stale bootstrap keeps s-b attention_state running');
+  assert.strictEqual(bActive[0].turn_count, 4, '(b) stale bootstrap raises s-b turn_count to the live turn seq');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-b').length, 0, '(b) stale bootstrap leaves no stale recent copy of s-b');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b) stale bootstrap reports 1 running worker');
+
+  // (b) Same guard for a hydrated turn_start live turn without _confirmedSend.
+  const b2LiveSess = mkSess('s-b2', { attention_state: 'idle', turn_count: 6, updated_at: 2100 });
+  AceLab.state.liveTurns = {};
+  AceLab.state.liveTurns['s-b2'] = AceLab.createLiveTurnState('s-b2', 7, Date.now(), 1, { hydratedBase: true });
+  AceLab.state.currentSessionId = 's-b2';
+  AceLab.state.currentSession = b2LiveSess;
+  sessionGetProvider = (sid) => (sid === 's-b2'
+    ? { session: cloneObj(b2LiveSess), events: [], checkpoints: [], prompt_queue: [], active_turn: null }
+    : null);
+  bootstrapProvider = () => {
+    const b = mkBootstrap();
+    b.sessions = { needs_attention: [], active_now: [], recent: [cloneObj(b2LiveSess)] };
+    b.latest_seq = 31;
+    return b;
+  };
+  await AceLab.loadBootstrap(true);
+  await flush(16);
+  assert(AceLab.state.liveTurns['s-b2'], '(b) stale bootstrap keeps a hydratedBase live turn without _confirmedSend');
+  const b2Active = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-b2');
+  assert.strictEqual(b2Active.length, 1, '(b) stale bootstrap keeps s-b2 in active_now exactly once');
+  assert.strictEqual(b2Active[0].attention_state, 'running', '(b) stale bootstrap keeps s-b2 running');
+  assert.strictEqual(b2Active[0].turn_count, 7, '(b) stale bootstrap raises s-b2 turn_count to 7');
+
+  // (b) Boundary: a FRESH post-completion bootstrap (turn_count === live turn seq, idle) must
+  //     clear liveTurns and move the session out of active_now.
+  bootstrapProvider = () => {
+    const b = mkBootstrap();
+    b.sessions = { needs_attention: [], active_now: [], recent: [mkSess('s-b2', { attention_state: 'idle', turn_count: 7, updated_at: 2500 })] };
+    b.latest_seq = 32;
+    return b;
+  };
+  await AceLab.loadBootstrap(true);
+  await flush(16);
+  assert.strictEqual(AceLab.state.liveTurns['s-b2'], undefined, '(b boundary) fresh idle bootstrap clears liveTurns[s-b2]');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-b2').length, 0, '(b boundary) fresh idle bootstrap moves s-b2 out of active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-b2').length, 1, '(b boundary) s-b2 is back in recent');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(b boundary) workersSummary.running drops to 0');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-b2'], undefined, '(b boundary) no stoppedTurnSeqs recorded for the completed turn');
+  // (c) A bootstrap events_delta replaying a historical stop state_delta for a session the
+  //     same payload reports as running must NOT evict it from active_now.
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stopEpoch = 0;
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 's-main';
+  AceLab.state.currentSession = null;
+  AceLab.state.hydrated = true;
+  const cRunning = mkSess('s-c', { attention_state: 'running', turn_count: 5, updated_at: 3000 });
+  sessionGetProvider = null;
+  bootstrapProvider = () => {
+    const b = mkBootstrap();
+    b.sessions = {
+      needs_attention: [],
+      active_now: [cloneObj(cRunning)],
+      recent: [mkSess('s-main', { attention_state: 'idle', turn_count: 2, updated_at: 2900 })]
+    };
+    b.events_delta = [{
+      seq: 900, session_id: 's-c', turn_seq: 4, layer: 1, kind: 'state_delta',
+      summary_text: 'Turn stopped', payload_json: JSON.stringify({ stopped: true, attention_state: 'idle' }), created_at: 1
+    }];
+    b.latest_seq = 900;
+    return b;
+  };
+  await AceLab.loadBootstrap(true);
+  await flush(16);
+  const cActive = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-c');
+  assert.strictEqual(cActive.length, 1, '(c) historical stop delta replay must not evict s-c from active_now');
+  assert.strictEqual(cActive[0].attention_state, 'running', '(c) s-c stays running after the stale stop delta replay');
+  assert.strictEqual(Number(AceLab.state.stoppedTurnSeqs['s-c'] || 0), 0, '(c) stale stop delta replay records no stoppedTurnSeqs');
+  assert.strictEqual(AceLab.state.stopEpoch, 0, '(c) stale stop delta replay does not bump stopEpoch');
+
+  // (d) A late WS stop state_delta on a background running session without a live turn is
+  //     stale whenever turn_seq === 0 or turn_seq < the known turn_count.
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 's-main';
+  AceLab.state.currentSession = null;
+  const dSess1 = mkSess('s-d1', { attention_state: 'running', turn_count: 5, updated_at: 3100 });
+  const dSess2 = mkSess('s-d2', { attention_state: 'running', turn_count: 7, updated_at: 3200 });
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [dSess1, dSess2],
+    recent: [mkSess('s-main', { attention_state: 'idle', turn_count: 2, updated_at: 2900 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 2 };
+  assert.strictEqual(AceLab.state.liveTurns['s-d1'], undefined, '(d) precondition: s-d1 has no live turn');
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 901, session_id: 's-d1', turn_seq: 4, kind: 'state_delta',
+    summary: 'Turn stopped', payload: JSON.stringify({ stopped: true, attention_state: 'idle' })
+  }) });
+  const dActive1 = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-d1');
+  assert.strictEqual(dActive1.length, 1, '(d) turn_seq < known turn_count stop delta must not evict s-d1');
+  assert.strictEqual(dActive1[0].attention_state, 'running', '(d) s-d1 stays running');
+  assert.strictEqual(Number(AceLab.state.stoppedTurnSeqs['s-d1'] || 0), 0, '(d) stale stop delta records no stoppedTurnSeqs for s-d1');
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 902, session_id: 's-d2', turn_seq: 0, kind: 'state_delta',
+    summary: 'Turn stopped', payload: JSON.stringify({ stopped: true, attention_state: 'idle' })
+  }) });
+  const dActive2 = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-d2');
+  assert.strictEqual(dActive2.length, 1, '(d) turn_seq === 0 stop delta must not evict s-d2');
+  assert.strictEqual(dActive2[0].attention_state, 'running', '(d) s-d2 stays running');
+  assert.strictEqual(Number(AceLab.state.stoppedTurnSeqs['s-d2'] || 0), 0, '(d) turn_seq === 0 stop delta records no stoppedTurnSeqs for s-d2');
+  assert.strictEqual(AceLab.state.workersSummary.running, 2, '(d) workersSummary.running stays at 2');
+  await flush(24);
+
+  // (e) A turn_start stream_delta promotes the current session into active_now as running.
+  const e1Sess = mkSess('s-e1', { attention_state: 'idle', turn_count: 0, updated_at: 3300 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [], recent: [cloneObj(e1Sess)] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 0 };
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.draft = null;
+  AceLab.state.promptQueue = [];
+  AceLab.state.currentSessionId = 's-e1';
+  AceLab.state.currentSession = AceLab.state.sessionsBuckets.recent[0];
+  sessionGetProvider = null;
+  ws.emit('message', { data: JSON.stringify({
+    type: 'stream_delta', session_id: 's-e1', turn_seq: 1,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }) });
+  assert(AceLab.state.liveTurns['s-e1'] && AceLab.state.liveTurns['s-e1'].turnSeq === 1, '(e) turn_start creates liveTurns[s-e1] with turnSeq 1');
+  const e1Active = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-e1');
+  assert.strictEqual(e1Active.length, 1, '(e) turn_start promotes s-e1 into active_now');
+  assert.strictEqual(e1Active[0].attention_state, 'running', '(e) turn_start promotes s-e1 as running');
+  assert.strictEqual(e1Active[0].turn_count, 1, '(e) turn_start promotes s-e1 with turn_count 1');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-e1').length, 0, '(e) turn_start removes s-e1 from recent');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(e) turn_start sets workersSummary.running to 1');
+
+  // (e) syncCurrentSessionState reporting running promotes the session into active_now.
+  const e2Sess = mkSess('s-e2', { attention_state: 'idle', turn_count: 5, updated_at: 3400 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [], recent: [cloneObj(e2Sess)] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 0 };
+  AceLab.state.liveTurns = {};
+  AceLab.state.currentSessionId = 's-e2';
+  AceLab.state.currentSession = AceLab.state.sessionsBuckets.recent[0];
+  AceLab.state.draft = null;
+  sessionGetProvider = (sid) => (sid === 's-e2'
+    ? { session: mkSess('s-e2', { attention_state: 'running', turn_count: 6, updated_at: 3500 }), events: [], checkpoints: [], prompt_queue: [], active_turn: null }
+    : null);
+  await AceLab.syncCurrentSessionState('s-e2', 'state_delta');
+  await flush(16);
+  const e2Active = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-e2');
+  assert.strictEqual(e2Active.length, 1, '(e) syncCurrentSessionState(running) promotes s-e2 into active_now');
+  assert.strictEqual(e2Active[0].attention_state, 'running', '(e) syncCurrentSessionState(running) keeps s-e2 running in active_now');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(e) syncCurrentSessionState(running) updates workersSummary.running');
+
+  // (e) syncCurrentSessionState reporting waiting_exec promotes it, and a later
+  //     assistant_message must NOT demote a waiting_exec session (detached exec job).
+  const e3Sess = mkSess('s-e3', { attention_state: 'idle', turn_count: 2, updated_at: 3600 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [], recent: [cloneObj(e3Sess)] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 0 };
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.promptQueue = [];
+  AceLab.state.currentSessionId = 's-e3';
+  AceLab.state.currentSession = AceLab.state.sessionsBuckets.recent[0];
+  AceLab.state.draft = null;
+  const e3Waiting = mkSess('s-e3', { attention_state: 'waiting_exec', turn_count: 3, updated_at: 3700 });
+  sessionGetProvider = (sid) => (sid === 's-e3'
+    ? { session: cloneObj(e3Waiting), events: [], checkpoints: [], prompt_queue: [], active_turn: null }
+    : null);
+  await AceLab.syncCurrentSessionState('s-e3', 'state_delta');
+  await flush(16);
+  const e3Active = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-e3');
+  assert.strictEqual(e3Active.length, 1, '(e) syncCurrentSessionState(waiting_exec) promotes s-e3 into active_now');
+  assert.strictEqual(e3Active[0].attention_state, 'waiting_exec', '(e) syncCurrentSessionState(waiting_exec) keeps s-e3 as waiting_exec');
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 903, session_id: 's-e3', turn_seq: 3, kind: 'assistant_message', summary: 'reply'
+  }) });
+  const e3After = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-e3');
+  assert.strictEqual(e3After.length, 1, '(e) assistant_message must keep a waiting_exec session in active_now');
+  assert.strictEqual(e3After[0].attention_state, 'waiting_exec', '(e) waiting_exec attention_state preserved across assistant_message');
+  assert.strictEqual(Number(AceLab.state.stoppedTurnSeqs['s-e3'] || 0), 0, '(e) waiting_exec assistant_message records no stoppedTurnSeqs');
+  await flush(24);
+
+  // (e) assistant_message moves a non-queued *selected* running session back to idle without
+  //     recording stoppedTurnSeqs / stoppedTurnEpoch.
+  const e4Running = mkSess('s-e4', { attention_state: 'running', turn_count: 2, updated_at: 3800 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [cloneObj(e4Running)], recent: [] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.draft = null;
+  AceLab.state.promptQueue = [];
+  AceLab.state.currentSessionId = 's-e4';
+  AceLab.state.currentSession = AceLab.state.sessionsBuckets.active_now[0];
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 904, session_id: 's-e4', turn_seq: 2, kind: 'assistant_message', summary: 'final reply'
+  }) });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-e4').length, 0, '(e) assistant_message moves a non-queued running session out of active_now');
+  const e4Recent = AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-e4');
+  assert.strictEqual(e4Recent.length, 1, '(e) the demoted session lands in recent');
+  assert.strictEqual(e4Recent[0].attention_state, 'idle', '(e) the demoted session is idle');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(e) workersSummary.running drops to 0 after the demotion');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-e4'], undefined, '(e) assistant_message records NOTHING in stoppedTurnSeqs');
+  assert.strictEqual(AceLab.state.stoppedTurnEpoch ? AceLab.state.stoppedTurnEpoch['s-e4'] : undefined, undefined, '(e) assistant_message records NOTHING in stoppedTurnEpoch');
+  await flush(24);
+
+  // (e) A queued current session (promptQueue non-empty) stays running after assistant_message.
+  const e5Running = mkSess('s-e5', { attention_state: 'running', turn_count: 4, updated_at: 3900 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [cloneObj(e5Running)], recent: [] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 's-e5';
+  AceLab.state.currentSession = AceLab.state.sessionsBuckets.active_now[0];
+  AceLab.state.promptQueue = [{ id: 'q-e5-1', content: 'next prompt' }];
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 905, session_id: 's-e5', turn_seq: 4, kind: 'assistant_message', summary: 'reply while queued'
+  }) });
+  const e5Active = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-e5');
+  assert.strictEqual(e5Active.length, 1, '(e) a queued current session stays in active_now after assistant_message');
+  assert.strictEqual(e5Active[0].attention_state, 'running', '(e) a queued current session keeps attention_state running');
+  assert.strictEqual(Number(AceLab.state.stoppedTurnSeqs['s-e5'] || 0), 0, '(e) a queued current session records no stoppedTurnSeqs');
+  AceLab.state.promptQueue = [];
+  await flush(24);
+
+  // (f) S9 negative check: a failed send (POST /messages HTTP 500) leaves active_now empty.
+  AceLab.state.liveTurns = {};
+  AceLab.state.promptQueue = [];
+  AceLab.state.optimisticMessages = [];
+  AceLab.state.attachments = [];
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.draft = null;
+  const fIdle = mkSess('s-f', { attention_state: 'idle', turn_count: 0, updated_at: 4000 });
+  bootstrapProvider = () => {
+    const b = mkBootstrap();
+    b.sessions = { needs_attention: [], active_now: [], recent: [cloneObj(fIdle)] };
+    b.latest_seq = 400;
+    return b;
+  };
+  sessionGetProvider = (sid) => (sid === 's-f'
+    ? { session: cloneObj(fIdle), events: [], checkpoints: [], prompt_queue: [], active_turn: null }
+    : null);
+  await AceLab.loadBootstrap(true);
+  await flush(24);
+  await AceLab.selectSession('s-f');
+  await flush(24);
+  assert.strictEqual(AceLab.state.currentSessionId, 's-f', '(f) precondition: s-f selected');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(f) precondition: active_now empty before the send');
+  messagesProvider = () => makeResp(500, { error: { code: 'internal', message: 'boom' } });
+  getEl('chat-in').value = 'phantom send';
+  await AceLab.sendComposerMessage('send');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(f) S9 failed send leaves active_now empty (0 phantom entries)');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(f) S9 failed send leaves workersSummary.running at 0');
+  assert.strictEqual(AceLab.state.liveTurns['s-f'], undefined, '(f) S9 failed send deletes the optimistic live turn');
+  assert.strictEqual(AceLab.state.optimisticMessages.filter(m => m && m.status === 'failed').length, 1, '(f) S9 failed send marks exactly 1 optimistic message as failed');
+  assert(getEl('toast').classList.contains('err'), '(f) S9 failed send surfaces an error toast');
+
+  // (g) P1(a): a background session (not the selected one) must NOT be evicted from
+  //     active_now by its own assistant_message: promptQueue is only known for the
+  //     selected session, so background sessions wait for the server's authoritative
+  //     session_updated(reason:"turn_idle").
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.optimisticMessages = [];
+  AceLab.state.draft = null;
+  AceLab.state.promptQueue = [];
+  const gBg = mkSess('s-bg', { attention_state: 'running', turn_count: 3, updated_at: 5000 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [cloneObj(gBg)], recent: [] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.state.currentSessionId = 's-foreground';
+  AceLab.state.currentSession = mkSess('s-foreground', { attention_state: 'idle', turn_count: 1, updated_at: 4900 });
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 906, session_id: 's-bg', turn_seq: 3, kind: 'assistant_message', summary: 'background reply'
+  }) });
+  const gActive = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-bg');
+  assert.strictEqual(gActive.length, 1, '(g) P1(a) background assistant_message keeps the session in active_now');
+  assert.strictEqual(gActive[0].attention_state, 'running', '(g) P1(a) background session keeps attention_state running');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(g) P1(a) workersSummary.running stays 1 for the background session');
+  assert.strictEqual(Number(AceLab.state.stoppedTurnSeqs['s-bg'] || 0), 0, '(g) P1(a) background assistant_message records no stoppedTurnSeqs');
+  await flush(24);
+
+  // (h) P1(b): the selected running session with NO tracked live turn must not be demoted
+  //     by a stale assistant_message whose turn_seq is below turn_count (or missing).
+  AceLab.state.liveTurns = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.promptQueue = [];
+  AceLab.state.draft = null;
+  const hRunning = mkSess('s-h', { attention_state: 'running', turn_count: 5, updated_at: 5200 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [cloneObj(hRunning)], recent: [] };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.state.currentSessionId = 's-h';
+  AceLab.state.currentSession = AceLab.state.sessionsBuckets.active_now[0];
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 907, session_id: 's-h', turn_seq: 4, kind: 'assistant_message', summary: 'stale reply'
+  }) });
+  const hActive1 = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-h');
+  assert.strictEqual(hActive1.length, 1, '(h) P1(b) assistant_message with turn_seq < turn_count keeps the session in active_now');
+  assert.strictEqual(hActive1[0].attention_state, 'running', '(h) P1(b) stale assistant_message keeps attention_state running');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(h) P1(b) workersSummary.running stays 1 for a stale assistant_message');
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 908, session_id: 's-h', turn_seq: 0, kind: 'assistant_message', summary: 'seq-less reply'
+  }) });
+  const hActive2 = AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-h');
+  assert.strictEqual(hActive2.length, 1, '(h) P1(b) assistant_message without turn_seq keeps the session in active_now');
+  assert.strictEqual(hActive2[0].attention_state, 'running', '(h) P1(b) seq-less assistant_message keeps attention_state running');
+  // Control: an up-to-date assistant_message (turn_seq === turn_count) still demotes.
+  ws.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 909, session_id: 's-h', turn_seq: 5, kind: 'assistant_message', summary: 'final reply'
+  }) });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.filter(s => s && s.id === 's-h').length, 0, '(h) control: an up-to-date assistant_message still demotes the selected session');
+  const hRecent = AceLab.state.sessionsBuckets.recent.filter(s => s && s.id === 's-h');
+  assert.strictEqual(hRecent.length, 1, '(h) control: the demoted session lands in recent');
+  assert.strictEqual(hRecent[0].attention_state, 'idle', '(h) control: the demoted session is idle');
+  await flush(24);
+
+  // (i) P2: reconcileRunningSessionBuckets must not downgrade 'waiting_exec' on a same-turn
+  //     patch (turn_start / stale bootstrap), but a strictly newer turn transitions to running.
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.currentSessionId = null;
+  AceLab.state.currentSession = null;
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [], recent: [],
+    active_now: [mkSess('s-w', { attention_state: 'waiting_exec', turn_count: 5, updated_at: 6000 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.reconcileRunningSessionBuckets('s-w', { attention_state: 'running', turn_count: 5 });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'waiting_exec', '(i) P2 same-turn running patch preserves waiting_exec');
+  AceLab.reconcileRunningSessionBuckets('s-w', { attention_state: 'running' });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'waiting_exec', '(i) P2 running patch without turn_count preserves waiting_exec');
+  AceLab.reconcileRunningSessionBuckets('s-w', { attention_state: 'running', turn_count: 6 });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(i) P2 a strictly newer turn transitions waiting_exec to running');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].turn_count, 6, '(i) P2 the newer turn is recorded on the session');
+
+  // (i) forceRunning lets the server-synced path clear waiting_exec on the same turn.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [], recent: [],
+    active_now: [mkSess('s-w2', { attention_state: 'waiting_exec', turn_count: 7, updated_at: 6100 })]
+  };
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 1 };
+  AceLab.reconcileRunningSessionBuckets('s-w2', { attention_state: 'running', turn_count: 7, forceRunning: true });
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(i) P2 forceRunning overrides waiting_exec on the same turn');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "active_now_promotion_stale_bootstrap_harness", harness)
+}

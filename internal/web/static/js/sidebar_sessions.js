@@ -583,6 +583,13 @@
         if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sid];
       }
     }
+    if (
+      state.currentSession &&
+      (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec') &&
+      typeof AceLab.reconcileRunningSessionBuckets === 'function'
+    ) {
+      AceLab.reconcileRunningSessionBuckets(sid, state.currentSession);
+    }
     const fetchedEvents = Array.isArray(data.events) ? data.events.slice() : [];
     const fetchedSeqs = new Set(fetchedEvents.map((e) => e && e.seq));
     const maxFetchedSeq = fetchedEvents.reduce(
@@ -702,6 +709,12 @@
         data.session.attention_state = 'idle';
       }
       state.currentSession = data.session;
+      if (
+        (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec') &&
+        typeof AceLab.reconcileRunningSessionBuckets === 'function'
+      ) {
+        AceLab.reconcileRunningSessionBuckets(sid, state.currentSession);
+      }
     }
     if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
     if (Array.isArray(data.prompt_queue)) state.promptQueue = data.prompt_queue;

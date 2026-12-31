@@ -71,13 +71,30 @@ func (s *Server) dispatchHandoffReplyTurn(
 		}
 	}
 
+	// execTransition applies an attention_state transition UPDATE and reports
+	// whether a row actually changed, so session_updated is only published when
+	// the guarded UPDATE genuinely moved the session out of its old state.
+	execTransition := func(updateSQL string, args ...any) (bool, error) {
+		res, uerr := s.store.Writer().ExecContext(ctx, updateSQL, args...)
+		if uerr != nil {
+			return false, uerr
+		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return false, aerr
+		}
+		return affected > 0, nil
+	}
+
 	if s.acp == nil || s.fixtureMode {
 		updateSQL := `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff' AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`
 		if probeRan {
 			updateSQL = `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`
 		}
-		if _, uerr := s.store.Writer().ExecContext(ctx, updateSQL, nowUnix, row.ID); uerr != nil {
+		if changed, uerr := execTransition(updateSQL, nowUnix, row.ID); uerr != nil {
 			s.reportErr(uerr)
+		} else if changed {
+			s.publishSessionUpdated(row.ID, "handoff_resolved", nowUnix)
 		}
 		recordReplyEvents(row.TurnCount)
 		resp["dispatched"] = false
@@ -89,8 +106,10 @@ func (s *Server) dispatchHandoffReplyTurn(
 		if probeRan {
 			updateSQL = `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`
 		}
-		if _, uerr := s.store.Writer().ExecContext(ctx, updateSQL, nowUnix, row.ID); uerr != nil {
+		if changed, uerr := execTransition(updateSQL, nowUnix, row.ID); uerr != nil {
 			s.reportErr(uerr)
+		} else if changed {
+			s.publishSessionUpdated(row.ID, "handoff_resolved", nowUnix)
 		}
 		recordReplyEvents(row.TurnCount)
 		resp["dispatched"] = false
@@ -102,11 +121,14 @@ func (s *Server) dispatchHandoffReplyTurn(
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, row.EngineID, row.ModelID); qerr != nil {
 			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
 				// B5 ordering: persist attention_state='errored' BEFORE publishing the error event.
-				if _, uerr := s.store.Writer().ExecContext(ctx,
+				changed, uerr := execTransition(
 					`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`,
 					procutil.TruncateUTF8Bytes(qerr.Error(), 512), nowUnix, row.ID,
-				); uerr != nil {
+				)
+				if uerr != nil {
 					s.reportErr(uerr)
+				} else if changed {
+					s.publishSessionUpdated(row.ID, "turn_errored", nowUnix)
 				}
 				recordReplyEvents(row.TurnCount)
 				if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
@@ -149,6 +171,7 @@ func (s *Server) dispatchHandoffReplyTurn(
 		row.TurnCount++
 		row.AttentionState = "running"
 		row.AttentionSummary = nil
+		s.publishSessionUpdated(row.ID, "turn_running", nowUnix)
 		recordReplyEvents(row.TurnCount)
 		if s.mcp != nil {
 			s.mcp.AdvanceTurn(row.ID, row.TurnCount)

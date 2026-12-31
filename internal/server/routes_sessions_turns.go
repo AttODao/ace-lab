@@ -663,6 +663,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 					s.publishQueueUpdated(id, "enqueued", claimRes.newQueueID, nowUnix)
 				}
 				s.bus.Publish(notifyEventFromRecord(claimRes.eventSeq, id, claimRes.turnSeq, 1, "user_message", claimRes.eventSummary, claimRes.eventPayload, nowUnix))
+				s.publishSessionUpdated(id, "turn_running", nowUnix)
 				row.TurnCount = claimRes.turnSeq
 				row.AttentionState = "running"
 				row.AttentionSummary = nil
@@ -1073,11 +1074,16 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 				}
 				nowUnix := s.clock.Now().Unix()
 				summary := procutil.TruncateUTF8Bytes(qerr.Error(), 512)
-				if _, uerr := s.store.Writer().ExecContext(context.Background(),
+				updRes, uerr := s.store.Writer().ExecContext(context.Background(),
 					`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state IN ('idle', 'errored', 'handoff');`,
 					summary, nowUnix, sessionID,
-				); uerr != nil {
+				)
+				if uerr != nil {
 					s.reportErr(uerr)
+				} else if updated, aerr := updRes.RowsAffected(); aerr != nil {
+					s.reportErr(aerr)
+				} else if updated > 0 {
+					s.publishSessionUpdated(sessionID, "turn_errored", nowUnix)
 				}
 				if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
 					SessionID:   sessionID,
@@ -1236,11 +1242,16 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 	}()
 	if readOnlyBlockErr != nil {
 		summary := procutil.TruncateUTF8Bytes(readOnlyBlockErr.Error(), 512)
-		if _, uerr := s.store.Writer().ExecContext(context.Background(),
+		updRes, uerr := s.store.Writer().ExecContext(context.Background(),
 			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state IN ('idle', 'errored', 'handoff');`,
 			summary, nowUnix, sessionID,
-		); uerr != nil {
+		)
+		if uerr != nil {
 			s.reportErr(uerr)
+		} else if updated, aerr := updRes.RowsAffected(); aerr != nil {
+			s.reportErr(aerr)
+		} else if updated > 0 {
+			s.publishSessionUpdated(sessionID, "turn_errored", nowUnix)
 		}
 		if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
 			SessionID:   sessionID,
@@ -1258,6 +1269,7 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 		return
 	}
 	s.bus.Publish(notifyEventFromRecord(evSeq, sessionID, newTurn, 1, "user_message", evSummary, payloadStr, nowUnix))
+	s.publishSessionUpdated(sessionID, "turn_running", nowUnix)
 	if prevState == "handoff" {
 		if _, rerr := s.resolveOutbox(ctx, "session:"+sessionID); rerr != nil {
 			s.reportErr(rerr)
@@ -1364,11 +1376,22 @@ func (s *Server) peekNextPromptItem(ctx context.Context, sessionID string) (id s
 
 func (s *Server) markSessionErrored(sessionID, summary string) {
 	summary = procutil.TruncateUTF8Bytes(summary, 512)
-	if _, uerr := s.store.Writer().ExecContext(context.Background(),
+	nowUnix := s.clock.Now().Unix()
+	updRes, uerr := s.store.Writer().ExecContext(context.Background(),
 		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec', 'errored');`,
-		summary, s.clock.Now().Unix(), sessionID,
-	); uerr != nil {
+		summary, nowUnix, sessionID,
+	)
+	if uerr != nil {
 		s.reportErr(uerr)
+		return
+	}
+	updated, aerr := updRes.RowsAffected()
+	if aerr != nil {
+		s.reportErr(aerr)
+		return
+	}
+	if updated > 0 {
+		s.publishSessionUpdated(sessionID, "turn_errored", nowUnix)
 	}
 }
 
@@ -2197,6 +2220,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}); eerr != nil {
 					s.reportErr(eerr)
 				}
+				s.publishSessionUpdated(row.ID, "turn_idle", nowUnix)
 				return true
 			}
 			return false
@@ -2221,6 +2245,11 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				if aerr != nil {
 					s.reportErr(aerr)
 					return
+				}
+				if affected > 0 {
+					// Fallback running -> idle completion: notify clients before any queued-turn
+					// drain can re-enter 'running'.
+					s.publishSessionUpdated(row.ID, "turn_idle", s.clock.Now().Unix())
 				}
 				if affected > 0 && !wasCanceledBeforeFinish && !s.fixtureMode && s.acp != nil && !s.IsDraining() {
 					s.tryDrainPromptQueue(s.bgCtx, row.ID, false)
@@ -2442,6 +2471,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 						// Draining normal completion: the turn finished cleanly, so dismiss any
 						// flow failures it was responsible for before notifying the UI.
 						s.autoDismissHandledSessionFlows(row.ID)
+						s.publishSessionUpdated(row.ID, "turn_idle", s.clock.Now().Unix())
 					}
 				}
 				publishAssistant()
@@ -2517,6 +2547,7 @@ func (s *Server) finishOrDequeueNextTurn(
 			s.autoDismissHandledSessionFlows(sessionID)
 			// B5: Publish assistant_message AFTER atomic running -> idle commit.
 			publishAssistant()
+			s.publishSessionUpdated(sessionID, "turn_idle", s.clock.Now().Unix())
 			return 0, "", nil, false
 		}
 
@@ -2602,6 +2633,10 @@ func (s *Server) finishOrDequeueNextTurn(
 				payloadStr = *nextPayloadJSON
 			}
 			s.bus.Publish(notifyEventFromRecord(evSeq, sessionID, candidateTurn, 1, "user_message", nextSummary, payloadStr, nextNow))
+			// A queued follow-up turn that starts seamlessly out of the previous turn's
+			// completion never returns to idle, so announce the new running turn here to
+			// let every client synchronize the incremented turn_count immediately.
+			s.publishSessionUpdated(sessionID, "turn_running", nextNow)
 			isSide := isSideSessionRow(freshRow)
 			var parentID string
 			if isSide && freshRow.ParentSessionID != nil {

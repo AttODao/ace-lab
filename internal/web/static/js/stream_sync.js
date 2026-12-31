@@ -573,6 +573,16 @@
       if (isSide && typeof AceLab.renderSideSessionLiveTurn === 'function') {
         AceLab.renderSideSessionLiveTurn();
       }
+      if (!isSide) {
+        const reconciled = reconcileRunningSessionBuckets(sid, {
+          attention_state: 'running',
+          turn_count: turnSeq
+        });
+        if (reconciled) {
+          if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+          if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+        }
+      }
       return true;
     }
 
@@ -1174,6 +1184,120 @@
     return changed;
   }
 
+  function reconcileRunningSessionBuckets(sid, patch) {
+    if (!sid || !state.sessionsBuckets || typeof state.sessionsBuckets !== 'object') return false;
+    if (state.stoppingSessions && state.stoppingSessions.has(sid)) return false;
+    const buckets = state.sessionsBuckets;
+    const activeList = Array.isArray(buckets.active_now) ? buckets.active_now : [];
+    const recentList = Array.isArray(buckets.recent) ? buckets.recent : [];
+    const attnList = Array.isArray(buckets.needs_attention) ? buckets.needs_attention : [];
+    let existing = null;
+    for (const list of [activeList, recentList, attnList]) {
+      for (const s of list) {
+        if (s && s.id === sid) {
+          existing = s;
+          break;
+        }
+      }
+      if (existing) break;
+    }
+    if (!existing && state.currentSession && state.currentSession.id === sid) {
+      existing = state.currentSession;
+    }
+    if (!existing) return false;
+    if (existing.source === 'side_session') return false;
+
+    const patchObj = patch && typeof patch === 'object' ? patch : null;
+    const patchTurnCount = Number((patchObj && patchObj.turn_count) || 0);
+    const existingTurnCount = Number(existing.turn_count || 0);
+    let targetState = 'running';
+    if (patchObj && (patchObj.attention_state === 'running' || patchObj.attention_state === 'waiting_exec')) {
+      targetState = patchObj.attention_state;
+    } else if (existing.attention_state === 'waiting_exec') {
+      targetState = 'waiting_exec';
+    }
+    // A session waiting on a detached exec job must never be downgraded back to 'running'
+    // by a same-turn turn_start or a stale bootstrap patch. Only a strictly newer turn or
+    // an explicitly forced server-synced state (forceRunning) clears waiting_exec.
+    if (
+      existing.attention_state === 'waiting_exec' &&
+      targetState === 'running' &&
+      !(patchObj && patchObj.forceRunning === true) &&
+      !(patchTurnCount > existingTurnCount)
+    ) {
+      targetState = 'waiting_exec';
+    }
+
+    const sigOf = (list) => (Array.isArray(list) ? list : [])
+      .map((s) => (s ? `${s.id || ''}:${s.attention_state || ''}:${Number(s.turn_count || 0)}:${Number(s.updated_at || 0)}` : ''))
+      .join(',');
+    const signature = () => [
+      sigOf(buckets.active_now),
+      sigOf(buckets.recent),
+      sigOf(buckets.needs_attention),
+      String(Number((state.workersSummary && state.workersSummary.running) || 0)),
+      state.currentSession && state.currentSession.id === sid
+        ? `${state.currentSession.attention_state || ''}:${Number(state.currentSession.turn_count || 0)}`
+        : ''
+    ].join('|');
+    const sigBefore = signature();
+
+    const merged = Object.assign({}, existing, patchObj || {});
+    // forceRunning is a reconcile directive only; never persist it on the session object.
+    if (merged.forceRunning !== undefined) delete merged.forceRunning;
+    merged.turn_count = Math.max(
+      Number(existing.turn_count || 0),
+      Number((patchObj && patchObj.turn_count) || 0)
+    );
+    merged.updated_at = Math.max(
+      Number(existing.updated_at || 0),
+      Number((patchObj && patchObj.updated_at) || 0)
+    );
+    merged.attention_state = targetState;
+
+    // A running session must never stay duplicated in needs_attention / recent.
+    if (attnList.some((s) => s && s.id === sid)) {
+      buckets.needs_attention = attnList.filter((s) => !(s && s.id === sid));
+    }
+    if (recentList.some((s) => s && s.id === sid)) {
+      buckets.recent = recentList.filter((s) => !(s && s.id === sid));
+    }
+
+    const nextActive = [];
+    let placed = false;
+    for (const s of activeList) {
+      if (!s) continue;
+      if (s.id === sid) {
+        if (placed) continue;
+        placed = true;
+        nextActive.push(merged);
+      } else {
+        nextActive.push(s);
+      }
+    }
+    if (!placed) nextActive.push(merged);
+    nextActive.sort((a, b) => Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0));
+    buckets.active_now = nextActive;
+
+    const activeLen = Array.isArray(buckets.active_now) ? buckets.active_now.length : 0;
+    if (state.workersSummary && typeof state.workersSummary === 'object') {
+      if (state.workersSummary.running !== activeLen) {
+        state.workersSummary = Object.assign({}, state.workersSummary, { running: activeLen });
+      }
+    } else {
+      state.workersSummary = { warm: 0, max_warm: 0, running: activeLen };
+    }
+
+    if (state.currentSession && state.currentSession.id === sid) {
+      state.currentSession.attention_state = targetState;
+      state.currentSession.turn_count = Math.max(
+        Number(state.currentSession.turn_count || 0),
+        Number(merged.turn_count || 0)
+      );
+    }
+    return signature() !== sigBefore;
+  }
+
   function parseNonNegNumber(val) {
     if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
     if (typeof val === 'string' && val.trim() !== '') {
@@ -1222,8 +1346,9 @@
     }
   }
 
-  function ingestEvent(raw, triggerSideEffects) {
+  function ingestEvent(raw, triggerSideEffects, opts) {
     if (!raw || typeof raw.seq !== 'number') return false;
+    const fromBootstrapDelta = Boolean(opts && opts.fromBootstrapDelta);
     const sessionID = raw.session_id || '';
     const kind = raw.kind || '';
     const summary = raw.summary !== undefined ? raw.summary : (raw.summary_text || '');
@@ -1324,8 +1449,74 @@
       ) {
         refreshCurrentSessionCardsAndStatus();
       }
+      // A final assistant_message while the session is still flagged 'running' means the
+      // ACP turn already finished and no further stop state_delta is coming: move the
+      // session to 'idle' without recording stoppedTurnSeqs (a new turn may start at once).
+      // Sessions in 'waiting_exec' are left alone because a detached exec job can outlive
+      // the turn, and queued prompts keep the session running.
+      // state.promptQueue is only known for the currently selected session, so the eager
+      // running -> idle reconciliation is restricted to it: a background session with
+      // queued follow-up turns must never be evicted from active_now here, it relies on
+      // the server's authoritative session_updated(reason:"turn_idle"), which only fires
+      // when prompt_queue is empty.
+      // The knownTurnCount guard mirrors the state_delta path: a late or replayed
+      // assistant_message carrying an older (or missing) turn_seq must not demote a
+      // session whose turn_count has already advanced.
+      if (
+        kind === 'assistant_message' &&
+        sessionID &&
+        sessionID === state.currentSessionId &&
+        !isStaleTurnEvent &&
+        !fromBootstrapDelta
+      ) {
+        const knownSess = findSessionForSync(sessionID);
+        const knownTurnCount = Number((knownSess && knownSess.turn_count) || 0);
+        const isStaleAssistantTurn = knownTurnCount > 0 && (evTurnSeq === 0 || evTurnSeq < knownTurnCount);
+        const queuedForSession = Array.isArray(state.promptQueue) && state.promptQueue.length > 0;
+        if (!queuedForSession && !isStaleAssistantTurn) {
+          const copies = [];
+          const buckets = state.sessionsBuckets && typeof state.sessionsBuckets === 'object' ? state.sessionsBuckets : null;
+          if (buckets) {
+            for (const bucketKey of ['active_now', 'recent', 'needs_attention']) {
+              const list = Array.isArray(buckets[bucketKey]) ? buckets[bucketKey] : [];
+              for (const s of list) {
+                if (s && s.id === sessionID) copies.push(s);
+              }
+            }
+          }
+          if (state.currentSession && state.currentSession.id === sessionID) {
+            copies.push(state.currentSession);
+          }
+          const hasWaitingExec = copies.some((s) => s && s.attention_state === 'waiting_exec');
+          const hasRunning = copies.some((s) => s && s.attention_state === 'running');
+          if (!hasWaitingExec && hasRunning) {
+            for (const s of copies) {
+              if (s && s.attention_state === 'running') s.attention_state = 'idle';
+            }
+            if (state.currentSession && state.currentSession.id === sessionID) {
+              state.currentSession.attention_state = 'idle';
+            }
+            for (const s of allSessionsFlat()) {
+              if (s && s.id === sessionID && s.attention_state === 'running') {
+                s.attention_state = 'idle';
+              }
+            }
+            reconcileStoppedSessionBuckets(sessionID);
+            if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+            if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+          }
+        }
+      }
     } else if (kind === 'state_delta' && isStopStateDelta(summary, payload)) {
-      if (!isStaleTurnEvent) {
+      const knownSess = findSessionForSync(sessionID);
+      const knownTurnCount = Number((knownSess && knownSess.turn_count) || 0);
+      const knownRunning = Boolean(
+        knownSess && (knownSess.attention_state === 'running' || knownSess.attention_state === 'waiting_exec')
+      );
+      const isStaleStopDelta = isStaleTurnEvent
+        || (knownRunning && knownTurnCount > 0 && (evTurnSeq === 0 || evTurnSeq < knownTurnCount))
+        || (fromBootstrapDelta && knownRunning);
+      if (!isStaleStopDelta) {
         if (live) {
           pruneLiveCollapsedOutputs(live.id);
           delete state.liveTurns[sessionID];
@@ -1512,7 +1703,7 @@
       state.hydrated = true;
     } else if (Array.isArray(data.events_delta)) {
       for (const ev of data.events_delta) {
-        if (ingestEvent(ev, false)) {
+        if (ingestEvent(ev, false, { fromBootstrapDelta: true })) {
           const evKind = ev.kind || '';
           const evSid = ev.session_id || '';
           if (
@@ -1541,7 +1732,7 @@
       AceLab.mergeServerDrafts(data.prompt_drafts, data.session_inputs);
     }
 
-    const all = allSessionsFlat();
+    let all = allSessionsFlat();
     let clearedCurrentLive = false;
     for (const s of all) {
       if (!s || !s.id) continue;
@@ -1572,13 +1763,32 @@
         if (hasInFlightOptimisticLiveTurn(live) && s.attention_state !== 'waiting_exec') {
           continue;
         }
-        const hasConfirmedProgress = Number(live.lastUpdateSeq || 0) > 0 || (
-          !live._optimisticClientId &&
-          state.currentSession &&
-          state.currentSession.id === s.id &&
-          state.currentSession.attention_state === 'running' &&
-          Number(state.currentSession.turn_count || 0) >= live.turnSeq
-        );
+        const hasConfirmedProgress = Number(live.lastUpdateSeq || 0) > 0
+          || Boolean(live._confirmedSend)
+          || Boolean(!live._optimisticClientId && live.hydratedBase)
+          || (
+            !live._optimisticClientId &&
+            state.currentSession &&
+            state.currentSession.id === s.id &&
+            state.currentSession.attention_state === 'running' &&
+            Number(state.currentSession.turn_count || 0) >= live.turnSeq
+          );
+        if (
+          s.attention_state !== 'running' &&
+          s.attention_state !== 'waiting_exec' &&
+          (!live._optimisticClientId || Boolean(live._confirmedSend)) &&
+          hasConfirmedProgress &&
+          live.turnSeq > 0 &&
+          typeof s.turn_count === 'number' &&
+          live.turnSeq > s.turn_count
+        ) {
+          // A stale bootstrap payload must never demote a confirmed running session out of active_now.
+          reconcileRunningSessionBuckets(s.id, {
+            attention_state: 'running',
+            turn_count: Math.max(Number(s.turn_count || 0), Number(live.turnSeq || 0))
+          });
+          continue;
+        }
         if (
           s.attention_state !== 'waiting_exec' &&
           hasConfirmedProgress &&
@@ -1599,6 +1809,9 @@
     if (typeof AceLab.installInlineSwarmHooks === 'function') {
       AceLab.installInlineSwarmHooks();
     }
+    // Buckets may have been rewritten by the reconciliation loop above (for example
+    // reconcileRunningSessionBuckets), so refresh the flat list before selection.
+    all = allSessionsFlat();
     AceLab.renderSidebar();
     AceLab.renderTopStatus();
     updateNavIndicators();
@@ -2255,6 +2468,7 @@
     hydrateLiveTurnFromSnapshot: hydrateActiveTurn,
     reconcileOptimisticUserEvent,
     reconcileStoppedSessionBuckets,
+    reconcileRunningSessionBuckets,
     extractFlowRunID,
     ingestEvent,
     loadBootstrap,

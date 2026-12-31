@@ -10249,3 +10249,414 @@ func TestGateRunnerCorruptedWorktreeDeltaFailsClosedWithInfraError(t *testing.T)
 		t.Fatalf("persisted consecutive_gate_failures = %d, want 0", strikes)
 	}
 }
+
+// attentionCallbackCall records one (session_id, attention_state) notification emitted by a
+// gate or executor attention hook so tests can assert the exact ordered callback sequence.
+type attentionCallbackCall struct {
+	sessionID string
+	state     string
+}
+
+// attentionExecHarness wires a LocalExecutor over real SQLite (FK pragmas enforced) plus a FIFO
+// command that parks until the fake clock's sync_exec_timeout_s timer detaches it, so detached
+// exec transitions can be driven without time.Sleep polling.
+type attentionExecHarness struct {
+	base      string
+	clock     *config.FakeClock
+	store     *db.Store
+	ex        *LocalExecutor
+	syncArmed chan string
+	completed chan ExecOutcome
+	mu        sync.Mutex
+	attn      []attentionCallbackCall
+	// events records one ordered log shared by both executor hooks so tests can pin
+	// the relative order of the attention_state notification against the
+	// waiting_exec-cleared notification.
+	events []string
+}
+
+func newAttentionExecHarness(t *testing.T, sessionID, state, seedLease string, isTurnActive func(string) bool) *attentionExecHarness {
+	t.Helper()
+	clock := config.NewFakeClock(time.Date(2026, 7, 4, 9, 0, 0, 0, time.UTC))
+	base, store, _, bus, _ := setupGateEnv(t, clock)
+	var fk int
+	if err := store.Reader().QueryRowContext(context.Background(), `PRAGMA foreign_keys;`).Scan(&fk); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d, want 1 (real SQLite with FK enforcement)", fk)
+	}
+	seedSession(t, store, sessionID, base, clock.Now().Unix())
+	if state != "running" || seedLease != "" {
+		var lease any
+		if seedLease != "" {
+			lease = seedLease
+		}
+		if _, err := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = ?, execution_lease_id = ? WHERE id = ?;`,
+			state, lease, sessionID,
+		); err != nil {
+			t.Fatalf("seed session %s attention_state=%s lease=%q: %v", sessionID, state, seedLease, err)
+		}
+	}
+	h := &attentionExecHarness{
+		base:      base,
+		clock:     clock,
+		store:     store,
+		syncArmed: make(chan string, 4),
+		completed: make(chan ExecOutcome, 4),
+	}
+	h.ex = NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  2,
+		HeavyConcurrency:  1,
+		QueueWaitTimeoutS: 60,
+		SyncExecTimeoutS:  30,
+		ActivityTimeoutS:  600,
+	},
+		WithLocalClock(clock),
+		WithLocalStore(store),
+		WithLocalEventBus(bus),
+		WithLocalHooks(ExecutorHooks{
+			OnSyncTimerArmed: func(jobID string) { h.syncArmed <- jobID },
+			OnCompleted:      func(_ string, out ExecOutcome) { h.completed <- out },
+		}),
+	)
+	h.ex.SetOnSessionAttentionChanged(func(sessionID, attentionState string) {
+		h.mu.Lock()
+		h.attn = append(h.attn, attentionCallbackCall{sessionID: sessionID, state: attentionState})
+		h.events = append(h.events, "attention:"+attentionState)
+		h.mu.Unlock()
+	})
+	h.ex.SetOnWaitingExecCleared(func(_, _ string) {
+		h.mu.Lock()
+		h.events = append(h.events, "cleared")
+		h.mu.Unlock()
+	})
+	if isTurnActive != nil {
+		h.ex.SetIsTurnActive(isTurnActive)
+	}
+	return h
+}
+
+// calls returns a copy of the ordered OnSessionAttentionChanged call log.
+func (h *attentionExecHarness) calls() []attentionCallbackCall {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]attentionCallbackCall, len(h.attn))
+	copy(out, h.attn)
+	return out
+}
+
+// eventOrder returns a copy of the interleaved hook log recorded across
+// SetOnSessionAttentionChanged ("attention:<state>") and SetOnWaitingExecCleared ("cleared").
+func (h *attentionExecHarness) eventOrder() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, len(h.events))
+	copy(out, h.events)
+	return out
+}
+
+// assertEventOrder fails unless the interleaved hook log matches want exactly.
+func (h *attentionExecHarness) assertEventOrder(t *testing.T, label string, want ...string) {
+	t.Helper()
+	got := h.eventOrder()
+	if len(got) != len(want) {
+		t.Fatalf("%s: hook order = %v, want %v", label, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s: hook order = %v, want %v", label, got, want)
+		}
+	}
+}
+
+func (h *attentionExecHarness) assertCalls(t *testing.T, label string, want ...attentionCallbackCall) {
+	t.Helper()
+	got := h.calls()
+	if len(got) != len(want) {
+		t.Fatalf("%s: OnSessionAttentionChanged calls = %+v, want %+v", label, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s: OnSessionAttentionChanged calls = %+v, want %+v", label, got, want)
+		}
+	}
+}
+
+func (h *attentionExecHarness) readState(t *testing.T, sessionID string) (string, *string) {
+	t.Helper()
+	var state string
+	var lease *string
+	if err := h.store.Reader().QueryRowContext(context.Background(),
+		`SELECT attention_state, execution_lease_id FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&state, &lease); err != nil {
+		t.Fatalf("query session %s: %v", sessionID, err)
+	}
+	return state, lease
+}
+
+// detachFIFOJob submits a heavy FIFO job and advances the fake clock past sync_exec_timeout_s so
+// the executor auto-detaches it, returning the FIFO path the caller must released afterwards.
+func (h *attentionExecHarness) detachFIFOJob(t *testing.T, name, jobID, sessionID string) string {
+	t.Helper()
+	fifo := filepath.Join(h.base, name)
+	makeFIFO(t, fifo)
+	outCh := make(chan ExecOutcome, 1)
+	go func() {
+		out, err := h.ex.SubmitOrRun(context.Background(), ExecRequest{
+			JobID:     jobID,
+			SessionID: sessionID,
+			Cmd:       "cat " + fifo,
+			LockClass: "heavy",
+		})
+		if err != nil {
+			t.Errorf("SubmitOrRun %s: %v", jobID, err)
+		}
+		outCh <- out
+	}()
+	select {
+	case got := <-h.syncArmed:
+		if got != jobID {
+			t.Fatalf("OnSyncTimerArmed = %q, want %q", got, jobID)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for OnSyncTimerArmed(%s)", jobID)
+	}
+	h.clock.Advance(time.Duration(h.ex.cfg.SyncExecTimeoutS) * time.Second)
+	select {
+	case out := <-outCh:
+		if out.Status != ExecStatusDetachedRunning {
+			t.Fatalf("%s status = %s, want detached_running", jobID, out.Status)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for %s to auto-detach", jobID)
+	}
+	return fifo
+}
+
+func (h *attentionExecHarness) waitCompleted(t *testing.T, jobID string) ExecOutcome {
+	t.Helper()
+	select {
+	case out := <-h.completed:
+		if out.JobID != jobID {
+			t.Fatalf("OnCompleted job = %q, want %q", out.JobID, jobID)
+		}
+		return out
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for OnCompleted(%s)", jobID)
+		return ExecOutcome{}
+	}
+}
+
+// TestLocalExecutorSessionAttentionChangedNoSleepAndZeroRowNoOp pins the LocalExecutor
+// attention_state notification contract on real SQLite: a detached exec announces waiting_exec,
+// then running while the originating ACP turn is still active, or idle when it is not, and every
+// guarded UPDATE that matches zero rows announces nothing at all (S9).
+func TestLocalExecutorSessionAttentionChangedNoSleepAndZeroRowNoOp(t *testing.T) {
+	t.Run("detached_exec_announces_waiting_exec_then_running_while_turn_active", func(t *testing.T) {
+		h := newAttentionExecHarness(t, "s-attn-active", "running", "", func(string) bool { return true })
+
+		fifo := h.detachFIFOJob(t, "turn-active.fifo", "job-attn-active", "s-attn-active")
+		h.assertCalls(t, "after auto-detach",
+			attentionCallbackCall{sessionID: "s-attn-active", state: "waiting_exec"})
+		state, lease := h.readState(t, "s-attn-active")
+		if state != "waiting_exec" || lease == nil || *lease != "job-attn-active" {
+			t.Fatalf("session after detach = (%q, %v), want (waiting_exec, job-attn-active)", state, lease)
+		}
+
+		releaseFIFO(t, fifo)
+		if out := h.waitCompleted(t, "job-attn-active"); out.Status != ExecStatusPassed {
+			t.Fatalf("detached job completion status = %s, want passed", out.Status)
+		}
+		h.assertCalls(t, "after completion with active turn",
+			attentionCallbackCall{sessionID: "s-attn-active", state: "waiting_exec"},
+			attentionCallbackCall{sessionID: "s-attn-active", state: "running"})
+		// An active turn re-parks the session in running, so no waiting_exec-cleared
+		// notification may fire.
+		h.assertEventOrder(t, "active-turn completion",
+			"attention:waiting_exec", "attention:running")
+		state, lease = h.readState(t, "s-attn-active")
+		if state != "running" || lease != nil {
+			t.Fatalf("session after active-turn completion = (%q, %v), want (running, nil)", state, lease)
+		}
+	})
+
+	t.Run("detached_exec_announces_waiting_exec_then_idle_when_turn_inactive", func(t *testing.T) {
+		h := newAttentionExecHarness(t, "s-attn-idle", "running", "", func(string) bool { return false })
+
+		fifo := h.detachFIFOJob(t, "turn-inactive.fifo", "job-attn-idle", "s-attn-idle")
+		h.assertCalls(t, "after auto-detach",
+			attentionCallbackCall{sessionID: "s-attn-idle", state: "waiting_exec"})
+
+		releaseFIFO(t, fifo)
+		if out := h.waitCompleted(t, "job-attn-idle"); out.Status != ExecStatusPassed {
+			t.Fatalf("detached job completion status = %s, want passed", out.Status)
+		}
+		h.assertCalls(t, "after completion with inactive turn",
+			attentionCallbackCall{sessionID: "s-attn-idle", state: "waiting_exec"},
+			attentionCallbackCall{sessionID: "s-attn-idle", state: "idle"})
+		// attention:idle must be announced strictly before the waiting_exec-cleared
+		// notification: the daemon wires onWaitingExecCleared straight into
+		// tryDrainPromptQueue, so an inverted order would publish idle after the drained
+		// turn's turn_running and wrongly demote the freshly started turn.
+		h.assertEventOrder(t, "inactive-turn completion",
+			"attention:waiting_exec", "attention:idle", "cleared")
+		state, lease := h.readState(t, "s-attn-idle")
+		if state != "idle" || lease != nil {
+			t.Fatalf("session after inactive-turn completion = (%q, %v), want (idle, nil)", state, lease)
+		}
+	})
+
+	t.Run("zero_row_transitions_announce_nothing", func(t *testing.T) {
+		h := newAttentionExecHarness(t, "s-attn-already-idle", "idle", "", nil)
+		// A second session parked in waiting_exec with a different lease exercises the
+		// lease-guarded clear path that matches zero rows.
+		if _, err := h.store.Writer().ExecContext(context.Background(), `
+			INSERT INTO sessions(id, title, source, worktree_path, engine_id, model_id, behavior_profile_id, attention_state, execution_lease_id, updated_at)
+			VALUES ('s-attn-other-lease', 'gate session', 'web', ?, 'e', 'm', 'p', 'waiting_exec', 'lease-other', ?);`,
+			h.base, h.clock.Now().Unix(),
+		); err != nil {
+			t.Fatalf("seed s-attn-other-lease: %v", err)
+		}
+		h.clock.Advance(30 * time.Second)
+
+		// running -> waiting_exec on a session that is already idle matches zero rows.
+		h.ex.markSessionWaitingExec("s-attn-already-idle", "lease-idle-1")
+		// waiting_exec -> idle with a non-matching lease matches zero rows.
+		h.ex.clearSessionWaitingExec("s-attn-other-lease", "lease-mismatch")
+		// waiting_exec -> running for a session that never owned the lease matches zero rows.
+		h.ex.SetIsTurnActive(func(string) bool { return true })
+		h.ex.clearSessionWaitingExec("s-attn-other-lease", "lease-mismatch")
+
+		if got := h.calls(); len(got) != 0 {
+			t.Fatalf("OnSessionAttentionChanged fired %d times on zero-row transitions, want 0: %+v", len(got), got)
+		}
+		if got := h.eventOrder(); len(got) != 0 {
+			t.Fatalf("executor hooks fired on zero-row transitions: %v, want none", got)
+		}
+		state, lease := h.readState(t, "s-attn-already-idle")
+		if state != "idle" || lease != nil {
+			t.Fatalf("s-attn-already-idle = (%q, %v), want unchanged (idle, nil)", state, lease)
+		}
+		state, lease = h.readState(t, "s-attn-other-lease")
+		if state != "waiting_exec" || lease == nil || *lease != "lease-other" {
+			t.Fatalf("s-attn-other-lease = (%q, %v), want unchanged (waiting_exec, lease-other)", state, lease)
+		}
+	})
+}
+
+// TestGateRunnerSetSessionAttentionNotifiesWebAndSkipsFlowWorkers pins the gate-side
+// attention_state contract on real SQLite: a user-facing session is transitioned and the
+// WithOnAttentionChanged hook fires exactly once per committed transition, while flow worker
+// sessions (source='flow' or a non-empty flow_node_id) keep their own attention_state and
+// produce zero callbacks (S9).
+func TestGateRunnerSetSessionAttentionNotifiesWebAndSkipsFlowWorkers(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 4, 10, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+
+	var fk int
+	if err := store.Reader().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&fk); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("PRAGMA foreign_keys = %d, want 1 (real SQLite with FK enforcement)", fk)
+	}
+
+	seedTS := clock.Now().Unix()
+	seedSession(t, store, "s-gate-web", base, seedTS)
+	seedSession(t, store, "s-gate-flow-source", base, seedTS)
+	seedSession(t, store, "s-gate-flow-node", base, seedTS)
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET source = 'flow' WHERE id = 's-gate-flow-source';`); err != nil {
+		t.Fatalf("mark s-gate-flow-source as flow worker: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET flow_node_id = 'node-anti-slop-1' WHERE id = 's-gate-flow-node';`); err != nil {
+		t.Fatalf("mark s-gate-flow-node as flow worker: %v", err)
+	}
+
+	var (
+		mu    sync.Mutex
+		calls []attentionCallbackCall
+	)
+	g := NewGateRunner(nil,
+		WithGateStore(store),
+		WithGateClock(clock),
+		WithOnAttentionChanged(func(sessionID, attentionState string) {
+			mu.Lock()
+			calls = append(calls, attentionCallbackCall{sessionID: sessionID, state: attentionState})
+			mu.Unlock()
+		}),
+	)
+	snapshotCalls := func() []attentionCallbackCall {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]attentionCallbackCall, len(calls))
+		copy(out, calls)
+		return out
+	}
+	readAttention := func(t *testing.T, sessionID string) (string, string, int64) {
+		t.Helper()
+		var state string
+		var summary *string
+		var updatedAt int64
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, attention_summary, updated_at FROM sessions WHERE id = ?;`, sessionID,
+		).Scan(&state, &summary, &updatedAt); err != nil {
+			t.Fatalf("query session %s: %v", sessionID, err)
+		}
+		got := ""
+		if summary != nil {
+			got = *summary
+		}
+		return state, got, updatedAt
+	}
+
+	// 1. A user-facing web session is transitioned blocked -> handoff, one callback each.
+	clock.Advance(45 * time.Second)
+	blockedTS := clock.Now().Unix()
+	const blockedSummary = "visual inspection unresolved after 2 rounds"
+	g.setSessionAttention(ctx, "s-gate-web", "blocked", blockedSummary)
+	state, summary, updatedAt := readAttention(t, "s-gate-web")
+	if state != "blocked" || summary != blockedSummary || updatedAt != blockedTS {
+		t.Fatalf("s-gate-web after blocked = (%q, %q, %d), want (%q, %q, %d)",
+			state, summary, updatedAt, "blocked", blockedSummary, blockedTS)
+	}
+	if got := snapshotCalls(); len(got) != 1 || got[0] != (attentionCallbackCall{sessionID: "s-gate-web", state: "blocked"}) {
+		t.Fatalf("onAttentionChanged after blocked = %+v, want exactly [{s-gate-web blocked}]", got)
+	}
+
+	clock.Advance(45 * time.Second)
+	handoffTS := clock.Now().Unix()
+	const handoffSummary = "operator approval needed"
+	g.setSessionAttention(ctx, "s-gate-web", "handoff", handoffSummary)
+	state, summary, updatedAt = readAttention(t, "s-gate-web")
+	if state != "handoff" || summary != handoffSummary || updatedAt != handoffTS {
+		t.Fatalf("s-gate-web after handoff = (%q, %q, %d), want (%q, %q, %d)",
+			state, summary, updatedAt, "handoff", handoffSummary, handoffTS)
+	}
+	wantCalls := []attentionCallbackCall{
+		{sessionID: "s-gate-web", state: "blocked"},
+		{sessionID: "s-gate-web", state: "handoff"},
+	}
+	if got := snapshotCalls(); len(got) != len(wantCalls) || got[0] != wantCalls[0] || got[1] != wantCalls[1] {
+		t.Fatalf("onAttentionChanged after handoff = %+v, want %+v", got, wantCalls)
+	}
+
+	// 2. Flow worker sessions are never overwritten and never notify the hook.
+	clock.Advance(45 * time.Second)
+	g.setSessionAttention(ctx, "s-gate-flow-source", "blocked", "must not clobber flow worker")
+	g.setSessionAttention(ctx, "s-gate-flow-node", "handoff", "must not clobber flow worker")
+	for _, sid := range []string{"s-gate-flow-source", "s-gate-flow-node"} {
+		state, summary, updatedAt := readAttention(t, sid)
+		if state != "running" || summary != "" || updatedAt != seedTS {
+			t.Fatalf("%s after gate attention write = (%q, %q, %d), want unchanged (running, \"\", %d)",
+				sid, state, summary, updatedAt, seedTS)
+		}
+	}
+	if got := snapshotCalls(); len(got) != len(wantCalls) {
+		t.Fatalf("onAttentionChanged fired for flow worker sessions: %+v, want only %+v", got, wantCalls)
+	}
+}

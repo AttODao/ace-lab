@@ -170,6 +170,15 @@ func WithSettingsProvider(fn func() config.UserSettings) GateOption {
 	return func(g *GateRunner) { g.settingsProvider = fn }
 }
 
+// WithOnAttentionChanged registers a callback invoked after the gate successfully
+// commits an attention_state transition for a non-flow-worker session. It is called
+// with the session ID and the new attention_state value, and is never invoked when
+// the UPDATE affected zero rows (for example a flow worker session the gate is not
+// allowed to overwrite).
+func WithOnAttentionChanged(fn func(sessionID, attentionState string)) GateOption {
+	return func(g *GateRunner) { g.onAttentionChanged = fn }
+}
+
 type replanEntry struct {
 	maxSame int
 	tracker *acp.ReplanTracker
@@ -195,6 +204,8 @@ type GateRunner struct {
 	swarmReviewer SwarmReviewRunner
 	// settingsProvider optionally supplies live user settings (for review_swarm_enabled).
 	settingsProvider func() config.UserSettings
+	// onAttentionChanged is optionally invoked after an attention_state transition is committed.
+	onAttentionChanged func(sessionID, attentionState string)
 
 	mu      sync.Mutex
 	replans map[string]replanEntry
@@ -588,11 +599,24 @@ func (g *GateRunner) setSessionAttention(ctx context.Context, sessionID, state, 
 	if g.store == nil || sessionID == "" {
 		return
 	}
-	if _, err := g.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = ?, attention_summary = ?, updated_at = ? WHERE id = ?;`,
+	// Flow worker sessions own their attention_state inside the flow engine, so the
+	// WHERE clause narrows the write to user-facing sessions and leaves flow workers
+	// untouched instead of clobbering them from the gate path.
+	res, err := g.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = ?, attention_summary = ?, updated_at = ? WHERE id = ? AND COALESCE(source, '') != 'flow' AND TRIM(COALESCE(flow_node_id, '')) = '';`,
 		state, summary, g.clock.Now().Unix(), sessionID,
-	); err != nil {
+	)
+	if err != nil {
+		log.Printf("gate: setSessionAttention session=%s state=%s: %v", sessionID, state, err)
 		return
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		log.Printf("gate: setSessionAttention session=%s rows affected: %v", sessionID, aerr)
+		return
+	}
+	if affected > 0 && g.onAttentionChanged != nil {
+		g.onAttentionChanged(sessionID, state)
 	}
 }
 

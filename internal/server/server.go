@@ -660,6 +660,7 @@ func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 	}); eerr != nil && !errors.Is(eerr, context.Canceled) {
 		s.reportErr(eerr)
 	}
+	s.publishSessionUpdated(sessionID, "waiting_exec_cleared", nowUnix)
 	if !s.fixtureMode && s.acp != nil && !s.IsDraining() {
 		s.tryDrainPromptQueue(s.bgCtx, sessionID, false)
 	}

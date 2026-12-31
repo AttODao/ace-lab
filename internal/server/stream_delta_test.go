@@ -1824,7 +1824,14 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 		var errEvents []notify.Event
 		for _, ev := range collectBusEvents(sub1) {
 			if ev.SessionID == sess1.ID && ev.Kind == "session_updated" {
-				t.Fatalf("unexpected fallback session_updated when error event persisted: %+v", ev)
+				// Interactive turn transitions emit session_updated (turn_running on dispatch,
+				// turn_errored when the error UPDATE affected the row); the "errored" fallback
+				// must still NOT fire because the error event persisted.
+				switch decodeSessionUpdatedReason(t, ev.Payload) {
+				case "turn_running", "turn_errored":
+				default:
+					t.Fatalf("unexpected fallback session_updated when error event persisted: %+v", ev)
+				}
 			}
 			if ev.SessionID == sess1.ID && ev.Kind == "error" {
 				errEvents = append(errEvents, ev)
@@ -1905,7 +1912,11 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 				t.Fatalf("unexpected error event when insert failed: %+v", ev)
 			}
 			if ev.SessionID == sess2.ID && ev.Kind == "session_updated" {
-				updatedEvents = append(updatedEvents, ev)
+				// Turn-transition notifications (turn_running / turn_errored) are expected;
+				// the "errored" fallback below must appear exactly once.
+				if decodeSessionUpdatedReason(t, ev.Payload) == "errored" {
+					updatedEvents = append(updatedEvents, ev)
+				}
 			}
 		}
 		if len(updatedEvents) != 1 {
@@ -1931,4 +1942,693 @@ func (b *raceToIdleBackend) StopSession(ctx context.Context, sessionID string) e
 		return b.onStopSession(ctx, sessionID)
 	}
 	return nil
+}
+
+// stubPromptGateDriver parks an ACP turn inside Prompt until the test releases the gate, so a
+// regression test can inspect a quiescent in-flight turn (attention_state='running' with exactly
+// one committed user_message event) without any time.Sleep polling.
+type stubPromptGateDriver struct {
+	mu       sync.Mutex
+	clock    config.Clock
+	lastUsed time.Time
+	entered  chan<- struct{}
+	release  <-chan struct{}
+}
+
+func (d *stubPromptGateDriver) PID() int { return 0 }
+func (d *stubPromptGateDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *stubPromptGateDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = d.clock.Now()
+	d.mu.Unlock()
+}
+func (d *stubPromptGateDriver) NewSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "gated-acp-sess", nil
+}
+func (d *stubPromptGateDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *stubPromptGateDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *stubPromptGateDriver) Prompt(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	select {
+	case d.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-d.release:
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "gated answer"}, nil
+	case <-ctx.Done():
+		return acp.SessionPromptResult{}, ctx.Err()
+	}
+}
+func (d *stubPromptGateDriver) Steer(_ context.Context, _, _ string) (bool, error) { return false, nil }
+func (d *stubPromptGateDriver) CancelSession(_ string) error                       { return nil }
+func (d *stubPromptGateDriver) Close()                                             {}
+
+// attachStubGateACP installs a non-fixture ACP manager whose Prompt parks until release() is
+// called; entered receives one token as soon as a Prompt actually starts.
+func attachStubGateACP(t *testing.T, env *testEnv) (entered <-chan struct{}, release func()) {
+	t.Helper()
+	enteredCh := make(chan struct{}, 4)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(env.store),
+		acp.WithBlobStore(env.blobStore),
+		acp.WithEventBus(env.bus),
+		acp.WithClock(env.clock),
+		acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, _ acp.SessionConfig, limits acp.DriverLimits) (acp.EngineDriver, error) {
+			return &stubPromptGateDriver{
+				clock:    limits.Clock,
+				lastUsed: limits.Clock.Now(),
+				entered:  enteredCh,
+				release:  releaseCh,
+			}, nil
+		}),
+	)
+	t.Cleanup(func() {
+		// Always unblock the parked turn before shutting the manager down.
+		releaseFn()
+		mgr.Shutdown(context.Background())
+	})
+	env.acpMgr = mgr
+	env.server.acp = mgr
+	env.server.fixtureMode = false
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
+	return enteredCh, releaseFn
+}
+
+// sessionUpdatedReason decodes the reason field of a session_updated payload without touching
+// *testing.T so callers can decide how to report malformed payloads.
+func sessionUpdatedReason(payload string) (string, error) {
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(payload), &body); err != nil {
+		return "", fmt.Errorf("unmarshal session_updated payload %q: %w", payload, err)
+	}
+	return body.Reason, nil
+}
+
+// sessionUpdatedReasonsFor returns the ordered session_updated reasons emitted for sessionID.
+func sessionUpdatedReasonsFor(t *testing.T, events []notify.Event, sessionID string) []string {
+	t.Helper()
+	reasons := []string{}
+	for _, ev := range events {
+		if ev.Kind != "session_updated" || ev.SessionID != sessionID {
+			continue
+		}
+		reason, err := sessionUpdatedReason(ev.Payload)
+		if err != nil {
+			t.Fatalf("event %+v: %v", ev, err)
+		}
+		reasons = append(reasons, reason)
+	}
+	return reasons
+}
+
+// awaitSessionUpdatedReason consumes sub until sessionID emits session_updated with reason==want
+// and returns every session_updated reason observed for that session up to and including it.
+func awaitSessionUpdatedReason(t *testing.T, sub *notify.Subscription, sessionID, want string, timeout time.Duration) []string {
+	t.Helper()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	reasons := []string{}
+	for {
+		select {
+		case ev, ok := <-sub.C():
+			if !ok {
+				t.Fatalf("bus subscription closed while awaiting session_updated reason=%q on %s", want, sessionID)
+			}
+			if ev.Kind != "session_updated" || ev.SessionID != sessionID {
+				continue
+			}
+			reason, err := sessionUpdatedReason(ev.Payload)
+			if err != nil {
+				t.Fatalf("event %+v: %v", ev, err)
+			}
+			reasons = append(reasons, reason)
+			if reason == want {
+				return reasons
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out awaiting session_updated reason=%q on %s (saw %v)", want, sessionID, reasons)
+		}
+	}
+}
+
+func assertSessionUpdatedReasonsEqual(t *testing.T, label string, got, want []string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: session_updated reasons = %v, want %v", label, got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s: session_updated reasons = %v, want %v", label, got, want)
+		}
+	}
+}
+
+// createIdleSessionViaHTTP creates a session without initial_message and asserts it stays idle.
+func createIdleSessionViaHTTP(t *testing.T, env *testEnv, title string) sessionView {
+	t.Helper()
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              title,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create session %q status=%d body=%s", title, st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode session %q: %v", title, err)
+	}
+	if sess.AttentionState != "idle" {
+		t.Fatalf("session %q created without initial_message has attention_state=%q, want idle", title, sess.AttentionState)
+	}
+	return sess
+}
+
+func countSessionEventsOfKind(t *testing.T, env *testEnv, sessionID, kind string) int {
+	t.Helper()
+	var n int
+	if err := env.store.Reader().QueryRow(
+		`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = ?;`, sessionID, kind,
+	).Scan(&n); err != nil {
+		t.Fatalf("count %s events for %s: %v", kind, sessionID, err)
+	}
+	return n
+}
+
+func sessionAttentionState(t *testing.T, env *testEnv, sessionID string) string {
+	t.Helper()
+	var state string
+	if err := env.store.Reader().QueryRow(
+		`SELECT attention_state FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&state); err != nil {
+		t.Fatalf("query attention_state for %s: %v", sessionID, err)
+	}
+	return state
+}
+
+// TestActiveSessionsCreateWithInitialMessageEmitsTurnRunning pins the session_updated contract of
+// POST /api/v1/sessions: only a create that both carries initial_message and genuinely enters the
+// running state announces turn_running, and an idle create stays completely silent.
+func TestActiveSessionsCreateWithInitialMessageEmitsTurnRunning(t *testing.T) {
+	t.Run("non_fixture_initial_message_emits_turn_running", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "Create With Initial Message",
+			"initial_message":    "kick off the first turn",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("POST /api/v1/sessions status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode created session: %v", err)
+		}
+		if sess.AttentionState != "running" {
+			t.Fatalf("created session attention_state = %q, want running", sess.AttentionState)
+		}
+
+		reasons := awaitSessionUpdatedReason(t, sub, sess.ID, "turn_idle", 15*time.Second)
+		assertSessionUpdatedReasonsEqual(t, "create with initial_message", reasons, []string{"turn_running", "turn_idle"})
+
+		env.server.bgWG.Wait()
+		if extra := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(extra) != 0 {
+			t.Fatalf("unexpected trailing session_updated after the first turn: %v", extra)
+		}
+		if got := sessionAttentionState(t, env, sess.ID); got != "idle" {
+			t.Fatalf("attention_state after the first turn = %q, want idle", got)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+			t.Fatalf("error events recorded for a clean first turn = %d, want 0", n)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "user_message"); n != 1 {
+			t.Fatalf("user_message events recorded for the first turn = %d, want 1", n)
+		}
+	})
+
+	t.Run("fixture_mode_initial_message_stays_silent", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "Fixture Initial Message Silent",
+			"initial_message":    "fixture mode turn",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("POST /api/v1/sessions status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode created session: %v", err)
+		}
+		if sess.AttentionState != "idle" {
+			t.Fatalf("fixture-mode session with initial_message attention_state = %q, want idle", sess.AttentionState)
+		}
+		if reasons := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(reasons) != 0 {
+			t.Fatalf("fixture-mode create emitted session_updated %v, want none", reasons)
+		}
+	})
+
+	t.Run("idle_create_without_initial_message_emits_zero", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			stubACP bool
+		}{
+			{name: "fixture", stubACP: false},
+			{name: "non_fixture_stub_acp", stubACP: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newTestEnv(t, envConfig{})
+				if tc.stubACP {
+					attachStubWarmACP(t, env)
+				}
+				sub := env.bus.Subscribe(64)
+				defer sub.Close()
+
+				sess := createIdleSessionViaHTTP(t, env, "Idle Create Silent")
+				var sessionUpdated []notify.Event
+				for _, ev := range collectBusEvents(sub) {
+					if ev.Kind == "session_updated" {
+						sessionUpdated = append(sessionUpdated, ev)
+					}
+				}
+				if len(sessionUpdated) != 0 {
+					t.Fatalf("idle create emitted session_updated %+v, want 0", sessionUpdated)
+				}
+				if got := sessionAttentionState(t, env, sess.ID); got != "idle" {
+					t.Fatalf("idle create attention_state = %q, want idle", got)
+				}
+				if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+					t.Fatalf("idle create recorded %d error events, want 0", n)
+				}
+			})
+		}
+	})
+}
+
+// TestActiveSessionsMessageTurnLifecycleEmitsSessionUpdated pins the turn-lifecycle
+// session_updated contract: dispatching a turn (directly or via tryDrainPromptQueue) announces
+// turn_running and a normal completion announces turn_idle exactly once.
+func TestActiveSessionsMessageTurnLifecycleEmitsSessionUpdated(t *testing.T) {
+	t.Run("send_emits_turn_running_then_turn_idle", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+		sess := createIdleSessionViaHTTP(t, env, "Send Turn Lifecycle")
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content":  "run one interactive turn",
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST /messages status=%d body=%s", st, string(raw))
+		}
+
+		reasons := awaitSessionUpdatedReason(t, sub, sess.ID, "turn_idle", 15*time.Second)
+		assertSessionUpdatedReasonsEqual(t, "send turn lifecycle", reasons, []string{"turn_running", "turn_idle"})
+
+		env.server.bgWG.Wait()
+		if extra := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(extra) != 0 {
+			t.Fatalf("unexpected trailing session_updated after the turn: %v", extra)
+		}
+		if got := sessionAttentionState(t, env, sess.ID); got != "idle" {
+			t.Fatalf("attention_state after the turn = %q, want idle", got)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+			t.Fatalf("error events recorded for a clean turn = %d, want 0", n)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "user_message"); n != 1 {
+			t.Fatalf("user_message events recorded = %d, want 1", n)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "assistant_message"); n != 1 {
+			t.Fatalf("assistant_message events recorded = %d, want 1", n)
+		}
+	})
+
+	t.Run("queue_drain_emits_turn_running", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+		sess := createIdleSessionViaHTTP(t, env, "Queue Drain Turn Running")
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content":  "queued prompt drained by tryDrainPromptQueue",
+			"delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST /messages delivery=queue status=%d body=%s", st, string(raw))
+		}
+
+		reasons := awaitSessionUpdatedReason(t, sub, sess.ID, "turn_idle", 15*time.Second)
+		assertSessionUpdatedReasonsEqual(t, "queue drain", reasons, []string{"turn_running", "turn_idle"})
+
+		env.server.bgWG.Wait()
+		if extra := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(extra) != 0 {
+			t.Fatalf("unexpected trailing session_updated after the drained turn: %v", extra)
+		}
+		// The drained queue item was consumed, so no prompt_queue side effect remains.
+		var pending int
+		if err := env.store.Reader().QueryRow(
+			`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sess.ID,
+		).Scan(&pending); err != nil {
+			t.Fatalf("count prompt_queue rows: %v", err)
+		}
+		if pending != 0 {
+			t.Fatalf("prompt_queue rows left after drain = %d, want 0", pending)
+		}
+		if got := sessionAttentionState(t, env, sess.ID); got != "idle" {
+			t.Fatalf("attention_state after the drained turn = %q, want idle", got)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+			t.Fatalf("error events recorded for a drained turn = %d, want 0", n)
+		}
+	})
+}
+
+// TestActiveSessionsHandoffReplyAndWaitingExecClearedEmitSessionUpdated pins the remaining
+// attention_state transition notifications: a handoff -> running handoff-reply announces
+// turn_running, onWaitingExecCleared announces waiting_exec_cleared, and a clear that must be
+// skipped for an active dispatch produces zero side effects (S9).
+func TestActiveSessionsHandoffReplyAndWaitingExecClearedEmitSessionUpdated(t *testing.T) {
+	t.Run("handoff_reply_transition_emits_turn_running", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+		sess := createIdleSessionViaHTTP(t, env, "Handoff Reply Turn Running")
+		seedHandoffTestCard(t, env, sess.ID, "card-anti-slop-handoff", "testprobe ok")
+		if _, err := env.store.Writer().Exec(
+			`UPDATE sessions SET attention_state = 'handoff', attention_summary = 'waiting on operator' WHERE id = ?;`,
+			sess.ID,
+		); err != nil {
+			t.Fatalf("set handoff state: %v", err)
+		}
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/handoff-reply", map[string]any{
+			"card_id":   "card-anti-slop-handoff",
+			"free_text": "operator supplied the missing detail",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("handoff-reply status=%d body=%s", st, string(raw))
+		}
+		var resp struct {
+			Dispatched bool   `json:"dispatched"`
+			Delivery   string `json:"delivery"`
+			TurnSeq    int    `json:"turn_seq"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode handoff-reply response: %v", err)
+		}
+		if !resp.Dispatched || resp.Delivery != "send" || resp.TurnSeq != 1 {
+			t.Fatalf("handoff-reply response = %+v, want dispatched send turn 1 (body=%s)", resp, string(raw))
+		}
+
+		reasons := awaitSessionUpdatedReason(t, sub, sess.ID, "turn_idle", 15*time.Second)
+		assertSessionUpdatedReasonsEqual(t, "handoff-reply", reasons, []string{"turn_running", "turn_idle"})
+
+		env.server.bgWG.Wait()
+		if extra := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(extra) != 0 {
+			t.Fatalf("unexpected trailing session_updated after the handoff-reply turn: %v", extra)
+		}
+		if got := sessionAttentionState(t, env, sess.ID); got != "idle" {
+			t.Fatalf("attention_state after the handoff-reply turn = %q, want idle", got)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+			t.Fatalf("error events recorded for the handoff-reply turn = %d, want 0", n)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "handoff_reply"); n != 1 {
+			t.Fatalf("handoff_reply events recorded = %d, want 1", n)
+		}
+	})
+
+	t.Run("waiting_exec_cleared_emits_session_updated", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+		sess := createIdleSessionViaHTTP(t, env, "Waiting Exec Cleared")
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		env.server.onWaitingExecCleared(sess.ID, "lease-anti-slop-1")
+
+		reasons := awaitSessionUpdatedReason(t, sub, sess.ID, "waiting_exec_cleared", 10*time.Second)
+		assertSessionUpdatedReasonsEqual(t, "onWaitingExecCleared", reasons, []string{"waiting_exec_cleared"})
+
+		var summaryText, payload string
+		if err := env.store.Reader().QueryRow(
+			`SELECT summary_text, COALESCE(payload_json, '') FROM events WHERE session_id = ? ORDER BY seq DESC LIMIT 1;`,
+			sess.ID,
+		).Scan(&summaryText, &payload); err != nil {
+			t.Fatalf("query waiting_exec_cleared event: %v", err)
+		}
+		if summaryText != "Background execution completed." || !strings.Contains(payload, "lease-anti-slop-1") {
+			t.Fatalf("waiting_exec_cleared event = (%q, %q), want the background completion with lease payload", summaryText, payload)
+		}
+
+		env.server.bgWG.Wait()
+		if extra := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(extra) != 0 {
+			t.Fatalf("unexpected trailing session_updated after waiting_exec_cleared: %v", extra)
+		}
+		if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+			t.Fatalf("error events recorded for waiting_exec_cleared = %d, want 0", n)
+		}
+	})
+
+	t.Run("waiting_exec_cleared_skipped_during_active_dispatch", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+		sess := createIdleSessionViaHTTP(t, env, "Waiting Exec Cleared Skipped")
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+
+		_, dispatch := env.server.registerActiveDispatch(sess.ID)
+		env.server.onWaitingExecCleared(sess.ID, "lease-anti-slop-2")
+		env.server.finishActiveDispatch(sess.ID, dispatch)
+
+		if reasons := sessionUpdatedReasonsFor(t, collectBusEvents(sub), sess.ID); len(reasons) != 0 {
+			t.Fatalf("skipped onWaitingExecCleared emitted session_updated %v, want none", reasons)
+		}
+		var backgroundEvents int
+		if err := env.store.Reader().QueryRow(
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&backgroundEvents); err != nil {
+			t.Fatalf("count background completion events: %v", err)
+		}
+		if backgroundEvents != 0 {
+			t.Fatalf("skipped onWaitingExecCleared recorded %d background completion events, want 0", backgroundEvents)
+		}
+	})
+}
+
+// TestBootstrapAtomicSnapshotRunningTurnMatchesActiveNow pins the bootstrap snapshot contract:
+// sessions.active_now, workers_summary.running, events_delta and latest_seq must all come from
+// the same SQLite read transaction, so a live running turn is reported consistently everywhere.
+func TestBootstrapAtomicSnapshotRunningTurnMatchesActiveNow(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	entered, release := attachStubGateACP(t, env)
+	sess := createIdleSessionViaHTTP(t, env, "Bootstrap Atomic Snapshot")
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content":  "park the turn mid-flight",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST /messages status=%d body=%s", st, string(raw))
+	}
+	select {
+	case <-entered:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for the gated ACP Prompt to start")
+	}
+
+	var userSeq, maxSeq int64
+	if err := env.store.Reader().QueryRow(
+		`SELECT seq FROM events WHERE session_id = ? AND kind = 'user_message' ORDER BY seq DESC LIMIT 1;`, sess.ID,
+	).Scan(&userSeq); err != nil {
+		t.Fatalf("query user_message seq: %v", err)
+	}
+	if err := env.store.Reader().QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&maxSeq); err != nil {
+		t.Fatalf("query max event seq: %v", err)
+	}
+	if maxSeq < userSeq {
+		t.Fatalf("max event seq = %d does not cover the turn's user_message seq %d", maxSeq, userSeq)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/bootstrap?after_seq=%d", userSeq-1), nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(raw))
+	}
+	var boot struct {
+		WorkersSummary struct {
+			Running int `json:"running"`
+		} `json:"workers_summary"`
+		Sessions struct {
+			ActiveNow      []sessionView `json:"active_now"`
+			NeedsAttention []sessionView `json:"needs_attention"`
+			Recent         []sessionView `json:"recent"`
+		} `json:"sessions"`
+		EventsDelta []eventView `json:"events_delta"`
+		HasMore     bool        `json:"has_more"`
+		LatestSeq   int64       `json:"latest_seq"`
+	}
+	if err := json.Unmarshal(raw, &boot); err != nil {
+		t.Fatalf("decode GET /api/v1/bootstrap: %v", err)
+	}
+	if boot.HasMore {
+		t.Fatalf("bootstrap has_more = true for a bounded delta window: %s", string(raw))
+	}
+	if boot.LatestSeq != maxSeq {
+		t.Fatalf("bootstrap latest_seq = %d, want the quiescent max event seq %d", boot.LatestSeq, maxSeq)
+	}
+	wantDelta := int(boot.LatestSeq - userSeq + 1)
+	if len(boot.EventsDelta) != wantDelta {
+		t.Fatalf("bootstrap events_delta has %d events (%+v), want the contiguous window %d..%d",
+			len(boot.EventsDelta), boot.EventsDelta, userSeq, boot.LatestSeq)
+	}
+	coveredTurnEvent := false
+	for i, ev := range boot.EventsDelta {
+		if ev.Seq != userSeq+int64(i) {
+			t.Fatalf("bootstrap events_delta[%d].seq = %d, want %d (events_delta must be contiguous)", i, ev.Seq, userSeq+int64(i))
+		}
+		if ev.Seq == userSeq {
+			coveredTurnEvent = true
+			if ev.Kind != "user_message" || ev.SessionID != sess.ID {
+				t.Fatalf("bootstrap user_message event = %+v, want kind=user_message session=%s", ev, sess.ID)
+			}
+		}
+	}
+	if !coveredTurnEvent {
+		t.Fatalf("bootstrap events_delta %+v does not cover the turn's user_message seq %d", boot.EventsDelta, userSeq)
+	}
+	if len(boot.Sessions.ActiveNow) != 1 || boot.Sessions.ActiveNow[0].ID != sess.ID || boot.Sessions.ActiveNow[0].AttentionState != "running" {
+		t.Fatalf("bootstrap sessions.active_now = %+v, want the single running session %s", boot.Sessions.ActiveNow, sess.ID)
+	}
+	if boot.WorkersSummary.Running != len(boot.Sessions.ActiveNow) {
+		t.Fatalf("bootstrap workers_summary.running = %d, want %d to match sessions.active_now",
+			boot.WorkersSummary.Running, len(boot.Sessions.ActiveNow))
+	}
+	if len(boot.Sessions.NeedsAttention) != 0 {
+		t.Fatalf("bootstrap sessions.needs_attention = %+v, want empty for a clean running turn", boot.Sessions.NeedsAttention)
+	}
+
+	release()
+	env.server.bgWG.Wait()
+	if got := sessionAttentionState(t, env, sess.ID); got != "idle" {
+		t.Fatalf("attention_state after releasing the gated turn = %q, want idle", got)
+	}
+	if n := countSessionEventsOfKind(t, env, sess.ID, "error"); n != 0 {
+		t.Fatalf("error events recorded for the gated turn = %d, want 0", n)
+	}
+}
+
+// TestBootstrapEventsDeltaStaysConsistentUnderConcurrentWrites hammers GET /api/v1/bootstrap
+// while a second writer connection appends events, asserting every response is an atomic
+// snapshot: events_delta is exactly the contiguous seq window (after_seq, latest_seq].
+func TestBootstrapEventsDeltaStaysConsistentUnderConcurrentWrites(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sess := createIdleSessionViaHTTP(t, env, "Bootstrap Concurrent Snapshot")
+
+	var afterSeq int64
+	if err := env.store.Reader().QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&afterSeq); err != nil {
+		t.Fatalf("query baseline seq: %v", err)
+	}
+
+	const writes = 40
+	writerDone := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		defer close(writerDone)
+		for i := range writes {
+			if _, err := env.store.Writer().Exec(
+				`INSERT INTO events(session_id, turn_seq, layer, kind, summary_text, created_at) VALUES (?, 1, 1, 'state_delta', ?, ?);`,
+				sess.ID, fmt.Sprintf("concurrent write %d", i), env.clock.Now().Unix(),
+			); err != nil {
+				select {
+				case writerErr <- err:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	type bootstrapSnapshot struct {
+		EventsDelta []eventView `json:"events_delta"`
+		HasMore     bool        `json:"has_more"`
+		LatestSeq   int64       `json:"latest_seq"`
+	}
+	readSnapshot := func(t *testing.T) bootstrapSnapshot {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/bootstrap?after_seq=%d", afterSeq), nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(raw))
+		}
+		var snap bootstrapSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatalf("decode GET /api/v1/bootstrap: %v", err)
+		}
+		if snap.HasMore {
+			t.Fatalf("bootstrap has_more = true for at most %d events: %s", writes+1, string(raw))
+		}
+		if snap.LatestSeq < afterSeq {
+			t.Fatalf("bootstrap latest_seq = %d, want >= after_seq %d", snap.LatestSeq, afterSeq)
+		}
+		wantLen := int(snap.LatestSeq - afterSeq)
+		if len(snap.EventsDelta) != wantLen {
+			t.Fatalf("bootstrap snapshot mismatch: after_seq=%d latest_seq=%d events_delta=%d, want %d",
+				afterSeq, snap.LatestSeq, len(snap.EventsDelta), wantLen)
+		}
+		for i, ev := range snap.EventsDelta {
+			if ev.Seq != afterSeq+int64(i)+1 {
+				t.Fatalf("bootstrap events_delta not contiguous: index %d seq=%d, want %d (after_seq=%d latest_seq=%d)",
+					i, ev.Seq, afterSeq+int64(i)+1, afterSeq, snap.LatestSeq)
+			}
+		}
+		return snap
+	}
+
+	checks := 0
+	for {
+		readSnapshot(t)
+		checks++
+		select {
+		case <-writerDone:
+			select {
+			case werr := <-writerErr:
+				t.Fatalf("concurrent event writer failed: %v", werr)
+			default:
+			}
+			final := readSnapshot(t)
+			if want := afterSeq + int64(writes); final.LatestSeq != want {
+				t.Fatalf("final bootstrap latest_seq = %d, want %d after %d writes", final.LatestSeq, want, writes)
+			}
+			return
+		default:
+		}
+		if checks > 20000 {
+			t.Fatalf("concurrent bootstrap sweep did not converge after %d snapshots", checks)
+		}
+	}
 }

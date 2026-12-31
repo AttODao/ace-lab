@@ -2414,6 +2414,24 @@
     }
     renderTimeline();
     renderComposerActions();
+    if (res && res.delivery === 'send') {
+      if (curLive) {
+        curLive._confirmedSend = true;
+        if (Number(res.turn_seq || 0) > 0) {
+          curLive.turnSeq = Number(res.turn_seq);
+        }
+      }
+      if (typeof AceLab.reconcileRunningSessionBuckets === 'function') {
+        const reconciled = AceLab.reconcileRunningSessionBuckets(targetSid, {
+          attention_state: 'running',
+          turn_count: Number((res && res.turn_seq) || (curLive && curLive.turnSeq) || 0)
+        });
+        if (reconciled) {
+          if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+          if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+        }
+      }
+    }
     AceLab.loadBootstrap(true).catch(() => {});
   }
 

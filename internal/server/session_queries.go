@@ -328,8 +328,19 @@ func toSessionView(r sessionRow, projects map[string]projectView) sessionView {
 	}
 }
 
+// queryRunner is the read surface shared by *sql.DB (s.store.Reader()) and
+// *sql.Tx so the session and event queries below can run either standalone or
+// inside one read-only snapshot transaction.
+type queryRunner interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 func (s *Server) queryAllSessions(ctx context.Context) ([]sessionRow, error) {
-	rows, err := s.store.Reader().QueryContext(ctx,
+	return s.queryAllSessionsWith(ctx, s.store.Reader())
+}
+
+func (s *Server) queryAllSessionsWith(ctx context.Context, q queryRunner) ([]sessionRow, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT `+sessionSelectCols+` FROM sessions ORDER BY updated_at DESC, id ASC;`,
 	)
 	if err != nil {
@@ -423,10 +434,23 @@ func (s *Server) hydrateEventViews(ctx context.Context, events []eventView) {
 }
 
 func (s *Server) queryEventsAfter(ctx context.Context, afterSeq int64, limit int) ([]eventView, error) {
+	events, err := s.queryEventsAfterWith(ctx, s.store.Reader(), afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	s.hydrateEventViews(ctx, events)
+	return events, nil
+}
+
+// queryEventsAfterWith runs the events delta query against q without hydrating
+// assistant payload text. Hydration touches the reader pool for attachment
+// lookups, so callers that hold a read-only snapshot transaction hydrate after
+// that transaction is finished rather than borrowing a second connection.
+func (s *Server) queryEventsAfterWith(ctx context.Context, q queryRunner, afterSeq int64, limit int) ([]eventView, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.store.Reader().QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 		SELECT seq, session_id, turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, payload_json, payload_blob_sha256, created_at
 		FROM events
 		WHERE seq > ?
@@ -441,7 +465,6 @@ func (s *Server) queryEventsAfter(ctx context.Context, afterSeq int64, limit int
 	if err != nil {
 		return nil, err
 	}
-	s.hydrateEventViews(ctx, events)
 	return events, nil
 }
 

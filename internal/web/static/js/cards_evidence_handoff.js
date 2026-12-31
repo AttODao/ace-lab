@@ -434,11 +434,23 @@
                 proseVer: 1
               };
         }
+        if (state.liveTurns && state.liveTurns[sid]) {
+          state.liveTurns[sid]._confirmedSend = true;
+        }
         if (state.currentSession && state.currentSession.id === sid) {
           state.currentSession.attention_state = 'running';
           if (nextTurnSeq > Number(state.currentSession.turn_count || 0)) {
             state.currentSession.turn_count = nextTurnSeq;
           }
+        }
+        if (typeof AceLab.reconcileRunningSessionBuckets === 'function') {
+          AceLab.reconcileRunningSessionBuckets(sid, { attention_state: 'running', turn_count: nextTurnSeq });
+        }
+        if (typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
+        if (typeof AceLab.renderTopStatus === 'function') {
+          AceLab.renderTopStatus();
         }
         state.pinnedToBottom = true;
         if (typeof AceLab.patchLiveTurnNode === 'function') {
