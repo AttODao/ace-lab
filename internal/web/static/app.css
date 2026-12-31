@@ -869,19 +869,29 @@ body.is-resizing-row {
 /* 2-Line Calm Session Row */
 .sess-row {
   width: 100%;
+  padding: 0;
+  border-radius: 8px;
+  border-left: 3px solid transparent;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  position: relative;
+  transition: background 0.12s;
+  color: var(--ef-fg);
+  font-family: var(--font-ui);
+}
+.sess-row-main {
+  flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
   text-align: left;
-  padding: 8px 9px 8px 10px;
-  border-radius: 8px;
-  border-left: 3px solid transparent;
+  padding: 8px 4px 8px 10px;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 4px;
-  position: relative;
-  transition: background 0.12s;
-  color: var(--ef-fg);
+  color: inherit;
   font-family: var(--font-ui);
 }
 .sess-row[data-accent="aqua"]    { border-left-color: var(--ef-aqua); }
@@ -905,6 +915,53 @@ body.is-resizing-row {
 .sess-row.attn { background: var(--ef-tint-yellow); }
 .sess-row.attn:hover { filter: brightness(1.06); }
 .sess-row.archived { opacity: 0.72; }
+.sess-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  margin-right: 4px;
+  align-self: center;
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--ef-fg-mute);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, color 0.12s, background 0.12s;
+}
+.sess-row:hover .sess-pin-btn,
+.sess-row:focus-within .sess-pin-btn,
+.sess-pin-btn:focus-visible { opacity: 1; }
+.sess-pin-btn:hover { background: var(--ef-bg2); color: var(--ef-fg); }
+.sess-pin-btn.is-pinned { opacity: 1; color: var(--ef-yellow); }
+.sess-pin-btn.is-pinned:hover { color: var(--ef-orange); }
+@media (hover: none), (pointer: coarse) {
+  .sess-pin-btn {
+    opacity: 0.65;
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+.sess-draft-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--ef-tint-aqua);
+  color: var(--ef-aqua);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
 
 /* Saved Initial-Prompt Draft Rows */
 .draft-session-item {

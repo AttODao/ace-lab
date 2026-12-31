@@ -498,11 +498,30 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		results = append(results, archViews...)
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].UpdatedAt != results[j].UpdatedAt {
-			return results[i].UpdatedAt > results[j].UpdatedAt
+	// Non-archived rows always sort before archived rows; pinned non-archived sessions float to
+	// the top (newest pin first), then the historical updated_at DESC, id ASC ordering — identical
+	// to the SQL ordering in queryAllSessions. Archived rows are never treated as pinned.
+	pinnedTS := func(v sessionView) int64 {
+		if !v.Pinned || v.PinnedAt == nil {
+			return 0
 		}
-		return results[i].ID < results[j].ID
+		return *v.PinnedAt
+	}
+	sort.Slice(results, func(i, j int) bool {
+		a, b := results[i], results[j]
+		if a.Archived != b.Archived {
+			return b.Archived
+		}
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
+		if ap, bp := pinnedTS(a), pinnedTS(b); ap != bp {
+			return ap > bp
+		}
+		if a.UpdatedAt != b.UpdatedAt {
+			return a.UpdatedAt > b.UpdatedAt
+		}
+		return a.ID < b.ID
 	})
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"sessions": results,
@@ -1181,6 +1200,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		UnattendedMode   *bool   `json:"unattended_mode"`
 		ReproEvidenceRef *string `json:"repro_evidence_ref"`
 		AttentionState   *string `json:"attention_state"`
+		Pinned           *bool   `json:"pinned"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
@@ -1227,9 +1247,31 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "session_locked", "blocked session requires POST /api/v1/sessions/{id}/unlock")
 			return
 		}
+	}
+	// Pin authorization is decided from the effective post-request archived state before any
+	// DB mutation runs, so rejected requests stay side-effect free.
+	if req.Pinned != nil && *req.Pinned {
+		if isSideSessionRow(row) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "side_session_not_pinnable", "side sessions cannot be pinned")
+			return
+		}
+		targetArchived := (req.AttentionState != nil && *req.AttentionState == "archived") || (req.AttentionState == nil && row.AttentionState == "archived")
+		if targetArchived {
+			writeJSONError(w, http.StatusUnprocessableEntity, "archived_session_not_pinnable", "archived sessions cannot be pinned")
+			return
+		}
+	}
+	archiving := false
+	// wasPinned mirrors the post-archive view of the pre-mutation row so a no-op pin request
+	// never publishes a redundant session_updated frame.
+	wasPinned := row.AttentionState != "archived" && row.PinnedAt != nil && *row.PinnedAt > 0
+	if req.AttentionState != nil {
 		updateSQL := `UPDATE sessions SET attention_state = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`
 		if *req.AttentionState == "idle" {
 			updateSQL = `UPDATE sessions SET attention_state = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked');`
+		} else {
+			// Archiving always drops any pin so archived sessions are never left pinned.
+			updateSQL = `UPDATE sessions SET attention_state = ?, pinned_at = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`
 		}
 		res, err := s.store.Writer().ExecContext(ctx, updateSQL, *req.AttentionState, nowUnix, id)
 		if err != nil {
@@ -1256,6 +1298,24 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSONError(w, http.StatusConflict, "session_busy", "cannot change attention_state while session is "+cur.AttentionState)
+			return
+		}
+		archiving = *req.AttentionState == "archived"
+	}
+	if req.Pinned != nil && !archiving {
+		if perr := s.store.SetSessionPinned(ctx, id, *req.Pinned, nowUnix); perr != nil {
+			// The atomic SET guard in SetSessionPinned can reject under concurrency even though
+			// the pre-mutation validation above already passed.
+			switch {
+			case errors.Is(perr, db.ErrSessionNotFound):
+				writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
+			case errors.Is(perr, db.ErrSideSessionNotPinnable):
+				writeJSONError(w, http.StatusUnprocessableEntity, "side_session_not_pinnable", "side sessions cannot be pinned")
+			case errors.Is(perr, db.ErrSessionArchivedNotPinnable):
+				writeJSONError(w, http.StatusUnprocessableEntity, "archived_session_not_pinnable", "archived sessions cannot be pinned")
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "db_error", perr.Error())
+			}
 			return
 		}
 	}
@@ -1312,6 +1372,12 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Title != nil {
 		s.publishSessionUpdated(id, "title", nowUnix)
+	}
+	// Only publish when the effective pinned state actually changed, so re-pin / re-unpin no-ops
+	// never trigger a client-side bootstrap resync.
+	nowPinned := updated.AttentionState != "archived" && updated.PinnedAt != nil && *updated.PinnedAt > 0
+	if wasPinned != nowPinned {
+		s.publishSessionUpdated(id, "pinned", nowUnix)
 	}
 	projMap, _, err := s.loadProjectMap(ctx)
 	if err != nil {

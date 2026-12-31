@@ -1,6 +1,6 @@
 # `ace-lab` Adversarial Go Test Architecture (`test-plan.md`)
 
-- **Revision**: v4 (Synchronized with `spec.md` & `design.md` v6 — SQLite `v1..v12` migrations including the v7 learning loop, 31-tool MCP server with `ace_macro`, ACP reasoning quality upgrades, and v8+ borderless EN/JA SPA; adds the §2.10 Wave 1–2 regression hardening matrix)
+- **Revision**: v4 (Synchronized with `spec.md` & `design.md` v6 — SQLite `v1..v13` migrations including the v7 learning loop and v13 `0013_session_pin`, 31-tool MCP server with `ace_macro`, ACP reasoning quality upgrades, session pinning and draft-reply sidebar prioritization, and v8+ borderless EN/JA SPA; adds the §2.10 Wave 1–2 regression hardening matrix)
 - **Tier-1 Contracts (single sources of truth)**: [docs/contracts/architecture-layers.md](contracts/architecture-layers.md), [docs/contracts/schema-ledger.md](contracts/schema-ledger.md), [docs/contracts/api-and-mcp.md](contracts/api-and-mcp.md), [docs/contracts/ui-tokens-and-views.md](contracts/ui-tokens-and-views.md)
 - **Role**: Binding **Verification, Security & Anti-Slop Contract** across Waves 1–7 (`1, 2, 3, 4, 5A, 5B, 6, 7`) plus the v7 learning loop / ACP reasoning quality matrix (§2.9), the Wave 1–2 regression hardening matrix (§2.10), and for every post-wave clean-context adversarial audit. Any wave that violates Section 1 or omits/weakens any test or assertion in Section 2 is **automatically rejected**.
 
@@ -159,6 +159,10 @@ go test -fuzz='^FuzzV4APatch$' -fuzztime=5s ./internal/edit
     6. Blob 6: unreferenced, 15 days old
     7. Blob 7: unreferenced, 2 days old (`< 14d` grace window)
   - Runs `GCUnreferencedBlobs(ctx, now, 14*86400)`: asserts **`0` FK errors**, **ONLY Blob 6** is removed from `attachments` and disk, and **Blobs 1, 2, 3, 4, 5, and 7** remain intact in `attachments` and readable from disk.
+
+- **`TestSchemaV13SessionPinMigrationAndStore`**:
+  - Migrates a real v12 `core.db` to `CurrentSchemaVersion = 13` (`0013_session_pin`) and re-opens it: asserts `sessions` gains the nullable `pinned_at INTEGER` column while every pre-existing row keeps `pinned_at IS NULL`, that a second `db.Open` over the same file is a no-op replay (`schema_migrations` still holds exactly one `13` row), and that `PRAGMA table_info(sessions)` reports `pinned_at` as nullable with no default. `PRAGMA foreign_key_check` must return `0` rows after the upgrade.
+  - Exercises the pin/unpin SQL contract directly: `pinned_at = COALESCE(pinned_at, now)` preserves the first pin timestamp, unpinning writes `NULL`, neither statement mutates `updated_at`, and archiving clears `pinned_at` to `NULL`.
 
 ---
 
@@ -511,6 +515,16 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
     2. **Dedicated Lane Isolation**: while the main pool stays saturated, `runAutoTitle` (`SubprocessLaneAutoTitle`) and an HTTP-dispatched side-session turn (`POST /api/v1/sessions/{id}/messages`, `SubprocessLaneSideSession`) both enter `Prompt` and finish (title `Lane Title Alpha` persisted), with main-lane peak concurrency still `2`, proving neither dedicated lane took a main permit.
     3. **Per-Lane Cap = 1 Serialization**: a second parent's side-session turn queues behind the running one (`entryCount(side) == 2`, `activeCount(side) == 1`) and enters `Prompt` only after it releases; two queued auto-title runs serialize the same way (`maxConcurrency(auto_title) == 1`) and persist `Lane Title Beta` / `Lane Title Gamma`.
     4. **Clean Shutdown**: after reopening the main gates, all lanes drain to `0` in-flight prompts, zero `error` events are recorded, the server reports zero errors, `bgWG.Wait()` returns, and the goroutine count returns to the pre-test baseline.
+- **`TestSessionPinPatchIdleRePinUnpinHTTPDBWS`**, **`TestSessionPinAllowedForEveryActiveAttentionState`**, **`TestSessionPinOrdersBeforeNewerUnpinnedInListAndBootstrap`**, **`TestSessionPinArchiveClearsPinAndPublishes`**, **`TestSessionPinNegativeAndBoundaryCases`**:
+  - Real `server.Handler` + `core.db` + connected WS client. `PATCH /api/v1/sessions/{id}` with `{"pinned": true}` returns `200` with `pinned: true` and a non-null `pinned_at`, leaves `updated_at` unchanged, and emits an ephemeral `seq == 0` WS `session_updated` frame (`reason: "pinned"`); a second `pinned: true` keeps the original `pinned_at` (`COALESCE`), and `{"pinned": false}` clears it to `NULL`.
+  - Asserts `pinned` / `pinned_at` appear in `GET /api/v1/bootstrap` (`sessions` buckets), `GET /api/v1/sessions`, and `GET /api/v1/sessions/{id}` payloads.
+  - Tri-modal rejection coverage: pinning an `archived` session returns `422`, pinning a `source = "side_session"` session returns `422`, and `PATCH` with `attention_state: "archived"` clears an existing `pinned_at` to `NULL` (while an unknown JSON field still returns `400`).
+- **`TestSessionPinNoopRepinDoesNotPublishWS`**:
+  - Real `server.Handler` + connected WS client: a first `{"pinned": true}` emits the `reason: "pinned"` frame, and an immediately following no-op re-pin publishes **no** `session_updated` frame (read deadline elapses with zero matching frames).
+- **`TestSessionPinArchivedPinRaceNeverLeavesArchivedPinnedRow`**:
+  - Races `PATCH {"attention_state":"archived"}` against `PATCH {"pinned":true}` over multiple sessions and rounds under `-race` (half of the sessions pre-pinned so both directions of the race are exercised): after every round `SELECT COUNT(*) FROM sessions WHERE attention_state = 'archived' AND pinned_at IS NOT NULL` is **`0`**, every rejected pin answers **`422`** with the `archived_session_not_pinnable` envelope, and no request may leave get a `5xx`.
+- **`TestSharedDraftsNotificationLevelsAndFaviconManifest`** & **`TestCreateSessionIdempotencyDraftHeaderClientAndConsumedDraft`**:
+  - Verifies `GET /api/v1/drafts` plus WS `drafts_updated` drive the unsent-draft set used for sidebar prioritization, and that a draft with blank trimmed text and no attachments counts as empty.
 - **`TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit`**:
   - Enforces strict server sequence **(Lookup $\rightarrow$ Server `quick_replies` Auth $\rightarrow$ Policy Check #2 BEFORE CAS $\rightarrow$ Atomic SQLite CAS $\rightarrow$ Direct Non-Shell `exec`)**:
     1. **Cross-Session IDOR**: posting Session B's `card_id` to `/api/v1/sessions/{sA}/handoff-reply` $\rightarrow$ **`404 Not Found`**, Session B's card stays **`"pending"`**, **`probeRuns.Load() == 0`**.
@@ -580,6 +594,12 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
       7. **`--border-ctrl` (`#75857d`) on `--ef-bg0` (`>= 3.7`) and `--ef-bg1` (`>= 3.15`, `>= 3.0` UI control pass)**.
       8. **`:focus-visible`** rule uses `1.5px solid var(--ef-aqua)` (`0` pure-white `#fff`/`#ffffff` focus outlines).
   - **Zero Part II Leakage in Embedded Assets**: scans `index.html`, `app.css`, and `app.js` asserting **`0` occurrences** of `attos`, `attopad`, `attodesk`, `attofort`, `attodao`, `pale-flint`, `HyperMonitor`, `hermes`, `1600x1068`, `gemini-4-`, `claude-opus-`.
+
+- **`TestEmbeddedSPASessionPinningAndDraftReplyPriority`**:
+  - Static/asset assertions over the embedded `js/sidebar_sessions.js`, `js/menus.js`, and `core.js` i18n tables: the `PINNED` section renders above `NEEDS ATTENTION` / `ACTIVE NOW` / `RECENT`, non-archived rows include the inline `data-action="toggle-pin-session"` button, both `openSessionContextMenu` and `openSessionMenuDropdown` expose pin/unpin entries, and the `Draft` / `書きかけ` badge keys exist 1:1 in `AceLab.I18N.en` and `AceLab.I18N.ja`.
+  - Behavioral assertions in the headless JS harness: sessions with `pinned_at != null` land in `PINNED`; sessions with non-empty `state.sessionInputs` (trimmed text or attachments) sort above non-draft peers in every section and in search results ordered by draft `updated_at DESC`, and a whitespace-only draft input renders no badge.
+  - Robustness assertions in the same harness: a `loadBootstrap(true)` rejection after a committed `PATCH /api/v1/sessions/{id}` keeps the pin (no rollback, no error toast); `compareSessionsForSidebar` stays a strict weak ordering with stale `state.sessionInputs` on archived rows (archived rows ignore drafts) and breaks ties on binary codepoints (`'A'` before `'a'`); and toggling the pin while its `.sess-pin-btn` holds focus restores focus to the re-rendered button.
+  - Preserves the section 11 invariants: rows are still produced only by `buildSessionRowHTML`, zero `cloneNode` calls, and zero inline `onclick=`/`on*` attributes in the embedded asset tree.
 
 ---
 

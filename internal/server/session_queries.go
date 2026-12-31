@@ -69,6 +69,7 @@ type sessionRow struct {
 	ContextUsagePct         int
 	LastEventSeq            int64
 	UpdatedAt               int64
+	PinnedAt                *int64
 }
 
 type sessionView struct {
@@ -104,6 +105,8 @@ type sessionView struct {
 	ContextUsagePct         int      `json:"context_usage_pct"`
 	LastEventSeq            int64    `json:"last_event_seq"`
 	UpdatedAt               int64    `json:"updated_at"`
+	Pinned                  bool     `json:"pinned"`
+	PinnedAt                *int64   `json:"pinned_at,omitempty"`
 	Archived                bool     `json:"archived,omitempty"`
 }
 
@@ -160,13 +163,14 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 	var r sessionRow
 	var primary, parent, activeRun, flowNode, gitBranch, acpRef, frozenSHA, attnSum, leaseID, reproRef sql.NullString
 	var unattended int
+	var pinnedAt sql.NullInt64
 	err := scanner.Scan(
 		&r.ID, &primary, &r.LinkedProjectIDs, &parent, &activeRun, &flowNode,
 		&r.Title, &r.Source, &r.TaskKind, &r.Mode, &unattended,
 		&r.WorktreePath, &gitBranch, &r.RoleID, &r.EngineID, &r.ModelID, &r.Effort, &r.BehaviorProfileID,
 		&acpRef, &frozenSHA, &r.UserTurnEpoch, &r.PrunedUpToTurn,
 		&r.AttentionState, &attnSum, &leaseID, &r.ConsecutiveGateFailures, &reproRef,
-		&r.TurnCount, &r.ContextUsagePct, &r.LastEventSeq, &r.UpdatedAt,
+		&r.TurnCount, &r.ContextUsagePct, &r.LastEventSeq, &r.UpdatedAt, &pinnedAt,
 	)
 	if err != nil {
 		return sessionRow{}, err
@@ -182,6 +186,10 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 	r.ExecutionLeaseID = nullStrPtr(leaseID)
 	r.ReproEvidenceRef = nullStrPtr(reproRef)
 	r.UnattendedMode = unattended != 0
+	if pinnedAt.Valid && pinnedAt.Int64 > 0 {
+		v := pinnedAt.Int64
+		r.PinnedAt = &v
+	}
 	return r, nil
 }
 
@@ -191,7 +199,7 @@ const sessionSelectCols = `
 	worktree_path, git_branch, role_id, engine_id, model_id, effort, behavior_profile_id,
 	acp_session_ref, frozen_prefix_sha256, user_turn_epoch, pruned_up_to_turn,
 	attention_state, attention_summary, execution_lease_id, consecutive_gate_failures, repro_evidence_ref,
-	turn_count, context_usage_pct, last_event_seq, updated_at`
+	turn_count, context_usage_pct, last_event_seq, updated_at, pinned_at`
 
 func (s *Server) loadSessionRow(ctx context.Context, sessionID string) (sessionRow, error) {
 	row := s.store.Reader().QueryRowContext(ctx,
@@ -291,6 +299,11 @@ func toSessionView(r sessionRow, projects map[string]projectView) sessionView {
 			displayName = *r.PrimaryProjectID
 		}
 	}
+	isPinned := r.AttentionState != "archived" && r.PinnedAt != nil && *r.PinnedAt > 0
+	var pinnedAt *int64
+	if isPinned {
+		pinnedAt = r.PinnedAt
+	}
 	return sessionView{
 		ID:                      r.ID,
 		PrimaryProjectID:        r.PrimaryProjectID,
@@ -324,9 +337,19 @@ func toSessionView(r sessionRow, projects map[string]projectView) sessionView {
 		ContextUsagePct:         r.ContextUsagePct,
 		LastEventSeq:            r.LastEventSeq,
 		UpdatedAt:               r.UpdatedAt,
+		Pinned:                  isPinned,
+		PinnedAt:                pinnedAt,
 		Archived:                r.AttentionState == "archived",
 	}
 }
+
+// sessionOrderByClause mirrors the sidebar/list total order: non-archived rows first, then
+// pinned rows (newest pin first), then updated_at DESC, id ASC. Archived rows are never treated
+// as pinned even if a stale pinned_at ever survived, and they always sort last.
+const sessionOrderByClause = `ORDER BY CASE WHEN attention_state != 'archived' THEN 0 ELSE 1 END ASC, ` +
+	`CASE WHEN attention_state != 'archived' AND pinned_at IS NOT NULL AND pinned_at > 0 THEN 0 ELSE 1 END ASC, ` +
+	`CASE WHEN attention_state != 'archived' AND pinned_at IS NOT NULL AND pinned_at > 0 THEN pinned_at ELSE 0 END DESC, ` +
+	`updated_at DESC, id ASC;`
 
 // queryRunner is the read surface shared by *sql.DB (s.store.Reader()) and
 // *sql.Tx so the session and event queries below can run either standalone or
@@ -341,7 +364,7 @@ func (s *Server) queryAllSessions(ctx context.Context) ([]sessionRow, error) {
 
 func (s *Server) queryAllSessionsWith(ctx context.Context, q queryRunner) ([]sessionRow, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT `+sessionSelectCols+` FROM sessions ORDER BY updated_at DESC, id ASC;`,
+		`SELECT `+sessionSelectCols+` FROM sessions `+sessionOrderByClause,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("server: query sessions: %w", err)

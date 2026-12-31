@@ -56,6 +56,12 @@ var (
 	ErrInvalidToolCommandLog    = errors.New("db: invalid tool command log")
 )
 
+// Pin-specific sentinel errors returned by SetSessionPinned.
+var (
+	ErrSessionArchivedNotPinnable = errors.New("db: archived session cannot be pinned")
+	ErrSideSessionNotPinnable     = errors.New("db: side session cannot be pinned")
+)
+
 // Option configures Store opening behavior.
 type Option func(*openOptions)
 
@@ -329,6 +335,11 @@ var dbMigrations = []dbMigration{
 		version: 12,
 		name:    "0012_blob_refs_ops_runs_and_fts_norm",
 		apply:   applyMigrationV12BlobRefsOpsRunsAndFTSNorm,
+	},
+	{
+		version: 13,
+		name:    "0013_session_pin",
+		apply:   applyMigrationV13SessionPin,
 	},
 }
 
@@ -1080,6 +1091,89 @@ func backfillBlobRefsV12RemainingTx(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// applyMigrationV13SessionPin adds the nullable sessions.pinned_at Unix timestamp
+// (NULL = unpinned, non-NULL = pinned). Existing rows keep NULL and no other column is touched.
+func applyMigrationV13SessionPin(ctx context.Context, tx *sql.Tx) error {
+	hasPinned, err := hasTableColumnTx(ctx, tx, "sessions", "pinned_at")
+	if err != nil {
+		return err
+	}
+	if hasPinned {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN pinned_at INTEGER;`); err != nil {
+		return fmt.Errorf("db: add sessions.pinned_at column: %w", err)
+	}
+	return nil
+}
+
+// SetSessionPinned pins or unpins a session without touching updated_at. Pinning is idempotent:
+// a re-pin preserves the original pinned_at timestamp instead of refreshing it.
+//
+// The pin UPDATE and the 0-row classification SELECT run inside a single serialized writer
+// transaction, so a concurrent PATCH {"attention_state":"archived"} / DELETE can neither slip
+// between the two statements nor be diagnosed from a stale read, and the archive / side-session
+// guard in the UPDATE's WHERE clause keeps an archived+pinned row from ever arising.
+func (s *Store) SetSessionPinned(ctx context.Context, sessionID string, pinned bool, nowUnix int64) (retErr error) {
+	if !pinned {
+		res, err := s.Writer().ExecContext(ctx,
+			`UPDATE sessions SET pinned_at = NULL WHERE id = ?;`, sessionID)
+		if err != nil {
+			return fmt.Errorf("db: set session %s pinned=false: %w", sessionID, err)
+		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return fmt.Errorf("db: set session %s pinned=false rows affected: %w", sessionID, aerr)
+		}
+		if affected == 0 {
+			return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
+		return nil
+	}
+
+	tx, err := s.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin set session %s pinned=true: %w", sessionID, err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET pinned_at = COALESCE(pinned_at, ?) WHERE id = ? AND attention_state != 'archived' AND COALESCE(source, '') != 'side_session';`,
+		nowUnix, sessionID)
+	if err != nil {
+		return fmt.Errorf("db: set session %s pinned=true: %w", sessionID, err)
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		return fmt.Errorf("db: set session %s pinned=true rows affected: %w", sessionID, aerr)
+	}
+	if affected > 0 {
+		if cerr := tx.Commit(); cerr != nil {
+			return fmt.Errorf("db: commit set session %s pinned=true: %w", sessionID, cerr)
+		}
+		return nil
+	}
+
+	var attentionState, source string
+	qerr := tx.QueryRowContext(ctx,
+		`SELECT attention_state, COALESCE(source, '') FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&attentionState, &source)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+	}
+	if qerr != nil {
+		return fmt.Errorf("db: set session %s pinned=%t: classify rejected pin: %w", sessionID, pinned, qerr)
+	}
+	if source == "side_session" {
+		return fmt.Errorf("%w: %s", ErrSideSessionNotPinnable, sessionID)
+	}
+	if attentionState == "archived" {
+		return fmt.Errorf("%w: %s", ErrSessionArchivedNotPinnable, sessionID)
+	}
+	return fmt.Errorf("db: set session %s pinned=%t: pin update affected 0 rows (attention_state=%q source=%q)",
+		sessionID, pinned, attentionState, source)
 }
 
 func applyMigrations(ctx context.Context, writer *sql.DB, nowUnix int64) (retErr error) {

@@ -285,3 +285,28 @@ through primitives exported on `window.AceLab` from `js/core.js`.
   `#phone-sessions-host` (through `setHTMLIfChanged` for idempotent writes). The asset tree
   contains **zero** `cloneNode` calls: no code path duplicates a live DOM subtree to render a
   second surface.
+
+## 12. Sidebar Session Sections, Pinning & Draft-Reply Prioritization
+
+- **Section order**: `js/sidebar_sessions.js` renders the sidebar sections in a fixed order —
+  `PINNED` (above everything else), then `NEEDS ATTENTION`, `ACTIVE NOW`, and `RECENT`. The
+  `PINNED` section is rendered only when at least one listed session is pinned
+  (`sessions.pinned_at != null`), and pinned sessions move out of their attention/active/recent
+  bucket into it.
+- **Inline pin toggle**: every non-archived session row carries an inline pin/unpin button
+  (`data-action="toggle-pin-session"`, `data-sid`) rendered by the single-source
+  `buildSessionRowHTML` builder. Pin/unpin is also reachable from both the session context menu
+  (`openSessionContextMenu`) and the chat header session menu (`openSessionMenuDropdown`) in
+  `js/menus.js`; all three entry points call `PATCH /api/v1/sessions/{id}` with `{"pinned": bool}`.
+  Archived rows omit the inline pin control.
+- **Unsent draft-reply prioritization**: sessions whose composer holds unsent text or attachments
+  (`state.sessionInputs`, hydrated from `GET /api/v1/drafts` / `/api/v1/bootstrap`
+  `session_inputs` and kept live by WS `drafts_updated`) sort to the top of their sidebar section
+  — ahead of non-draft peers in `PINNED`, `NEEDS ATTENTION`, `ACTIVE NOW`, `RECENT`, and search
+  results — ordered by draft `updated_at DESC`, and render a subtle `Draft` / `書きかけ` badge
+  rendered from the `en`/`ja` i18n tables. A draft is non-empty when its trimmed text or
+  attachment list is non-empty.
+- The two invariants of section 11 are preserved: rows still come from the single
+  `buildSessionRowHTML(s, isAttnSection)` builder written to both `#sidebar-sections` and
+  `#phone-sessions-host`, and every new control is `data-action="..."` markup with zero inline
+  `onclick=` handlers.

@@ -24667,3 +24667,386 @@ const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.reso
 `
 	runEmbeddedSPAScriptHarness(t, "active_now_promotion_stale_bootstrap_harness", harness)
 }
+
+// TestEmbeddedSPASessionPinningAndDraftReplyPriority pins the L0 session pinning UI and
+// draft-reply prioritization guarantees: pin icons, en/ja sidebar keys, pin/unpin via
+// PATCH, PINNED section extraction, draft badge + draft-first ordering, click delegation
+// isolation, zero redundant sidebar writes while typing, and remote/server draft sync.
+func TestEmbeddedSPASessionPinningAndDraftReplyPriority(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+let failBootstrap = false;
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const pinnedState = {};
+const mkSess = (id, title, updatedAt, extra) => Object.assign({
+  id, primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title, mode: 'act', unattended_mode: false, source: 'web',
+  attention_state: 'idle', archived: false, turn_count: 1, updated_at: updatedAt
+}, extra || {});
+const baseSessions = {
+  needs_attention: [mkSess('s-attn', 'Attention Handoff', 2500, { attention_state: 'handoff' })],
+  active_now: [mkSess('s-active', 'Active Running', 2600, { attention_state: 'running' })],
+  recent: [
+    mkSess('s-new', 'Recent Newest', 3000),
+    mkSess('s-old', 'Recent Oldest', 500),
+    mkSess('s-pin', 'Recent Middle', 1000)
+  ]
+};
+const buildBuckets = () => {
+  const out = {};
+  for (const key of Object.keys(baseSessions)) {
+    out[key] = cloneObj(baseSessions[key]).map((s) => {
+      if (Object.prototype.hasOwnProperty.call(pinnedState, s.id)) {
+        s.pinned = pinnedState[s.id];
+        s.pinned_at = pinnedState[s.id] ? 4242 : 0;
+      }
+      return s;
+    });
+  }
+  return out;
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body ? String(opts.body) : '';
+    calls.push({ method, url, body });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      if (failBootstrap) return makeResp(500, { error: { code: 'db_error', message: 'bootstrap unavailable' } });
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 4, needs_attention_count: 1, default_linked_project_ids: [] }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 1 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', hide_flow_sessions: false }, settings_revision: 1,
+        sessions: buildBuckets(), active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    const sessMatch = /^\/api\/v1\/sessions\/([^/?]+)$/.exec(url);
+    if (sessMatch && method === 'PATCH') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      const parsed = JSON.parse(body || '{}');
+      if (Object.prototype.hasOwnProperty.call(parsed, 'pinned')) {
+        pinnedState[sid] = Boolean(parsed.pinned);
+        return makeResp(200, { id: sid, title: sid, pinned: pinnedState[sid], pinned_at: pinnedState[sid] ? 4242 : 0, attention_state: 'idle', turn_count: 1 });
+      }
+      return makeResp(200, { id: sid, title: sid, attention_state: 'idle', turn_count: 1 });
+    }
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      return makeResp(200, { session: { id: sid, title: sid, attention_state: 'idle', turn_count: 1 }, events: [], checkpoints: [], prompt_queue: [] });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 60) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const desk = getEl('sidebar-sections');
+const sectionBody = (html, head) => {
+  const parts = html.split('<span>' + head + '</span>');
+  return parts.length > 1 ? parts[1] : '';
+};
+const clicks = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
+  target: { closest: (sel) => sel === '[data-action]' ? Object.assign(anchor || makeNode('button'), { dataset }) : null }
+}));
+
+(async () => {
+  await flush(60);
+
+  // 1. Pin icons exist and render as safe inline SVG (no inline handlers).
+  assert(typeof AceLab.ICON_PATHS.pin === 'string' && AceLab.ICON_PATHS.pin.includes('<path'), 'pin icon path registered');
+  assert(typeof AceLab.ICON_PATHS['pin-filled'] === 'string' && AceLab.ICON_PATHS['pin-filled'].includes('fill="currentColor"'), 'pin-filled icon path registered');
+  const pinSvg = AceLab.icon('pin', 13);
+  assert(pinSvg.includes('<svg') && pinSvg.includes('viewBox="0 0 16 16"') && !/\son[a-z]+=/i.test(pinSvg), 'pin icon renders clean SVG with zero inline handlers');
+
+  // 2. en/ja parity for the new sidebar + toast keys.
+  const en = AceLab.I18N.en, ja = AceLab.I18N.ja;
+  const newKeys = ['sidebar.pinned', 'sidebar.pin_session', 'sidebar.unpin_session', 'sidebar.draft_reply_badge', 'session.pinned_toast', 'session.unpinned_toast'];
+  for (const k of newKeys) {
+    assert(typeof en[k] === 'string' && en[k].length > 0, 'I18N.en has ' + k);
+    assert(typeof ja[k] === 'string' && ja[k].length > 0, 'I18N.ja has ' + k);
+  }
+  assert.strictEqual(en['sidebar.pinned'], 'PINNED', 'en sidebar.pinned label');
+  assert.strictEqual(ja['sidebar.pinned'], 'ピン留め', 'ja sidebar.pinned label');
+  assert.strictEqual(en['sidebar.draft_reply_badge'], 'Draft', 'en draft badge label');
+
+  // 3. Helper purity: whitespace-only draft is NOT a draft reply; attachment-only IS.
+  AceLab.state.sessionInputs = { 's-old': { text: '   \n\t ', attachments: [], updated_at: 9999 } };
+  assert.strictEqual(AceLab.hasSessionDraftReply('s-old'), false, 'whitespace-only session input is not a draft reply');
+  assert.strictEqual(AceLab.sessionDraftUpdatedAt('s-old'), 0, 'whitespace-only draft reports updated_at 0');
+  AceLab.state.sessionInputs = { 's-old': { text: '', attachments: [{ sha256: 'abc', label: 'shot.png' }], updated_at: 4321 } };
+  assert.strictEqual(AceLab.hasSessionDraftReply('s-old'), true, 'attachment-only session input counts as a draft reply');
+  assert.strictEqual(AceLab.sessionDraftUpdatedAt('s-old'), 4321, 'attachment-only draft reports its updated_at');
+  AceLab.state.sessionInputs = {};
+  AceLab.renderSidebar();
+
+  // 4. Baseline chronological RECENT order (updated_at DESC).
+  let html = desk.innerHTML;
+  let recent = sectionBody(html, 'RECENT');
+  assert(recent.indexOf('Recent Newest') >= 0 && recent.indexOf('Recent Newest') < recent.indexOf('Recent Middle')
+    && recent.indexOf('Recent Middle') < recent.indexOf('Recent Oldest'), 'baseline RECENT ordered by updated_at DESC');
+  assert(!html.includes('PINNED'), 'no PINNED section before any pin exists');
+
+  // 5. Draft-reply prioritization: oldest idle session with a draft jumps to the top of RECENT with the Draft badge.
+  AceLab.setSessionComposerInput('s-old', { text: 'unsent draft', attachments: [], updated_at: 6000 });
+  html = desk.innerHTML;
+  recent = sectionBody(html, 'RECENT');
+  assert(recent.indexOf('Recent Oldest') < recent.indexOf('Recent Newest'), 'draft reply session sorts above newer idle sessions');
+  assert(recent.includes('sess-draft-badge'), 'draft reply row renders the Draft badge');
+  assert(recent.includes('>Draft<'), 'draft badge carries the localized Draft label');
+
+  // 6. Zero redundant #sidebar-sections DOM writes while typing further characters into an existing draft.
+  const writesAfterFirstDraft = desk._innerHTMLWrites;
+  for (const text of ['unsent draft!', 'unsent draft!!', 'unsent draft!!!', 'unsent draft!!!!']) {
+    AceLab.setSessionComposerInput('s-old', { text, attachments: [], updated_at: 6000 });
+  }
+  assert.strictEqual(desk._innerHTMLWrites, writesAfterFirstDraft, 'typing into an already non-empty draft triggers zero #sidebar-sections DOM writes');
+
+  // 7. Clearing the draft restores chronological order and removes the badge.
+  AceLab.setSessionComposerInput('s-old', { text: '', attachments: [] });
+  html = desk.innerHTML;
+  recent = sectionBody(html, 'RECENT');
+  assert(recent.indexOf('Recent Newest') < recent.indexOf('Recent Oldest'), 'clearing the draft restores chronological order');
+  assert(!recent.includes('sess-draft-badge'), 'clearing the draft removes the Draft badge');
+
+  // 8. Whitespace-only / attachment-only composer transitions mirror the helper semantics.
+  AceLab.setSessionComposerInput('s-new', { text: '   ', attachments: [] });
+  assert(!sectionBody(desk.innerHTML, 'RECENT').includes('sess-draft-badge'), 'whitespace-only input never badges a row');
+  AceLab.setSessionComposerInput('s-old', { text: '', attachments: [{ sha256: 'att-1', label: 'a.png' }], updated_at: 7000 });
+  assert(sectionBody(desk.innerHTML, 'RECENT').includes('>Draft<'), 'attachment-only input badges the row');
+  assert(sectionBody(desk.innerHTML, 'RECENT').indexOf('Recent Oldest') < sectionBody(desk.innerHTML, 'RECENT').indexOf('Recent Newest'), 'attachment-only draft promotes the row');
+  AceLab.clearSessionComposerInput('s-old');
+  assert(!sectionBody(desk.innerHTML, 'RECENT').includes('sess-draft-badge'), 'clearSessionComposerInput removes the badge');
+
+  // 9. Draft ordering among drafts: most recently edited draft first.
+  AceLab.setSessionComposerInput('s-new', { text: 'newer draft', attachments: [], updated_at: 8000 });
+  AceLab.setSessionComposerInput('s-old', { text: 'older draft', attachments: [], updated_at: 8100 });
+  recent = sectionBody(desk.innerHTML, 'RECENT');
+  assert(recent.indexOf('Recent Oldest') < recent.indexOf('Recent Newest'), 'draft ordering uses draft updated_at DESC');
+  AceLab.clearSessionComposerInput('s-new');
+  AceLab.clearSessionComposerInput('s-old');
+
+  // 10. Pinning via the delegated data-action issues PATCH {pinned:true} and lifts the session into PINNED.
+  const beforePatch = calls.length;
+  clicks({ action: 'toggle-pin-session', sid: 's-new' });
+  await flush(90);
+  const patchCall = calls.slice(beforePatch).find(c => c.method === 'PATCH' && c.url === '/api/v1/sessions/s-new');
+  assert(patchCall, 'toggle-pin-session issues PATCH /api/v1/sessions/s-new');
+  assert.strictEqual(patchCall.body, JSON.stringify({ pinned: true }), 'pin PATCH body is {pinned:true}');
+  html = desk.innerHTML;
+  assert(html.includes('PINNED'), 'PINNED section header renders once a session is pinned');
+  assert(html.indexOf('PINNED') < html.indexOf('RECENT'), 'PINNED section renders above RECENT');
+  assert(sectionBody(html, 'PINNED').includes('Recent Newest'), 'pinned session appears in the PINNED section');
+  assert(!sectionBody(html, 'RECENT').includes('Recent Newest'), 'pinned session is removed from RECENT');
+  const pinBtn = desk.querySelector('[data-action="toggle-pin-session"][data-sid="s-new"]');
+  assert(pinBtn, 'pin button rendered for the pinned session');
+  assert.strictEqual(pinBtn.getAttribute('aria-pressed'), 'true', 'pinned pin button is aria-pressed=true');
+  assert(pinBtn.classList.contains('is-pinned'), 'pinned pin button carries is-pinned');
+  assert(getEl('toast').innerHTML.includes('Session pinned'), 'pin success shows the localized pinned toast');
+
+  // 11. Unpinning restores the session to its original bucket.
+  clicks({ action: 'toggle-pin-session', sid: 's-new' });
+  await flush(90);
+  assert(calls.some(c => c.method === 'PATCH' && c.url === '/api/v1/sessions/s-new' && c.body === JSON.stringify({ pinned: false })), 'unpin issues PATCH {pinned:false}');
+  html = desk.innerHTML;
+  assert(!html.includes('PINNED'), 'PINNED section disappears once no sessions are pinned');
+  assert(sectionBody(html, 'RECENT').includes('Recent Newest'), 'unpinned session returns to RECENT');
+  assert(getEl('toast').innerHTML.includes('Session unpinned'), 'unpin success shows the localized unpinned toast');
+
+  // 12. Pinned needs_attention sessions move into PINNED but still count toward the attention badge.
+  pinnedState['s-attn'] = true;
+  await AceLab.loadBootstrap(true);
+  await flush(60);
+  html = desk.innerHTML;
+  assert(html.includes('PINNED'), 'PINNED section renders for the pinned attention session');
+  assert(!html.includes('NEEDS ATTENTION'), 'empty NEEDS ATTENTION section is hidden once its only session is pinned');
+  assert(html.indexOf('PINNED') < html.indexOf('RECENT'), 'PINNED section renders above RECENT');
+  assert(sectionBody(html, 'PINNED').includes('Attention Handoff'), 'pinned attention session appears in PINNED');
+  assert(!sectionBody(html, 'NEEDS ATTENTION').includes('Attention Handoff'), 'pinned attention session leaves NEEDS ATTENTION');
+  assert.strictEqual(getEl('bnav-sessions-badge').hidden, false, '#bnav-sessions-badge still counts pinned attention sessions');
+  assert.strictEqual(getEl('bnav-sessions-badge').textContent, '1', '#bnav-sessions-badge count includes pinned attention sessions');
+  pinnedState['s-attn'] = false;
+  await AceLab.loadBootstrap(true);
+  await flush(60);
+
+  // 13. Clicking the pin button never triggers selectSession (delegation stops at [data-action]).
+  let selectCalls = 0;
+  const realSelect = AceLab.selectSession;
+  AceLab.selectSession = function () { selectCalls++; return Promise.resolve(); };
+  const rowEl = { dataset: { sid: 's-pin' }, classList: { contains: () => false } };
+  const pinEl = makeNode('button');
+  pinEl.dataset.action = 'toggle-pin-session';
+  pinEl.dataset.sid = 's-pin';
+  (listeners.click || []).forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? pinEl : (sel === '.sess-row' ? rowEl : null) }
+  }));
+  await flush(80);
+  assert.strictEqual(selectCalls, 0, 'pin button click must not trigger selectSession');
+  AceLab.selectSession = realSelect;
+  pinnedState['s-pin'] = false;
+  await AceLab.loadBootstrap(true);
+  await flush(60);
+
+  // 14. compareSessionsForSidebar + combined searchResults ordering.
+  const sr = [
+    mkSess('sr-idle', 'SR Idle Fresh', 9000),
+    mkSess('sr-pin', 'SR Pinned Idle', 1000, { pinned: true, pinned_at: 100 }),
+    mkSess('sr-draft', 'SR Draft Unpinned', 800),
+    mkSess('sr-draft-pin', 'SR Draft Pinned', 700, { pinned: true, pinned_at: 50 }),
+    mkSess('sr-arch', 'SR Archived Pinned', 500, { pinned: true, pinned_at: 999, archived: true, attention_state: 'archived' })
+  ];
+  assert.strictEqual(AceLab.isSessionPinned(sr[4]), false, 'archived sessions are never reported as pinned');
+  assert(AceLab.compareSessionsForSidebar(sr[0], sr[1]) < 0, 'unprioritized compare keeps the newer unpinned session first');
+  assert(AceLab.compareSessionsForSidebar(sr[0], sr[1], { prioritizePinned: true }) > 0, 'prioritizePinned lifts pinned sessions above newer unpinned ones');
+  assert(AceLab.compareSessionsForSidebar(sr[0], sr[4]) < 0, 'archived sessions sort last');
+
+  AceLab.setSessionComposerInput('sr-draft', { text: 'sr draft', attachments: [], updated_at: 5000 });
+  AceLab.setSessionComposerInput('sr-draft-pin', { text: 'sr draft pinned', attachments: [], updated_at: 7000 });
+  AceLab.state.searchResults = cloneObj(sr);
+  AceLab.renderSidebar();
+  const resHTML = sectionBody(desk.innerHTML, 'RESULTS');
+  const order = ['SR Draft Pinned', 'SR Pinned Idle', 'SR Draft Unpinned', 'SR Idle Fresh', 'SR Archived Pinned'].map((t) => resHTML.indexOf(t));
+  assert(order.every((i) => i >= 0), 'search results render every session: ' + JSON.stringify(order));
+  assert(order[0] < order[1] && order[1] < order[2] && order[2] < order[3] && order[3] < order[4], 'search results order is pinned drafts by draft updated_at DESC, pinned idle, unpinned draft, idle, archived: ' + JSON.stringify(order));
+  AceLab.state.searchResults = null;
+  AceLab.clearSessionComposerInput('sr-draft');
+  AceLab.clearSessionComposerInput('sr-draft-pin');
+  AceLab.renderSidebar();
+
+  // 15. Remote drafts_updated (scope session_input) immediately re-sorts and badges the sidebar.
+  AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-old', op: 'upsert', input: { text: 'remote draft', attachments: [], updated_at: 9100 } });
+  recent = sectionBody(desk.innerHTML, 'RECENT');
+  assert(recent.includes('sess-draft-badge'), 'remote session_input upsert badges the row immediately');
+  assert(recent.indexOf('Recent Oldest') < recent.indexOf('Recent Newest'), 'remote session_input upsert re-sorts the row to the top');
+  AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-old', op: 'delete', updated_at: 9200 });
+  recent = sectionBody(desk.innerHTML, 'RECENT');
+  assert(!recent.includes('sess-draft-badge'), 'remote session_input delete removes the badge immediately');
+  assert(recent.indexOf('Recent Newest') < recent.indexOf('Recent Oldest'), 'remote session_input delete restores chronological order');
+
+  // 16. mergeServerDrafts immediately sorts and badges server-synced draft replies.
+  AceLab.state.sessionInputs = {};
+  AceLab.renderSidebar();
+  AceLab.mergeServerDrafts([], { 's-old': { text: 'server draft', attachments: [], updated_at: 9300 } });
+  recent = sectionBody(desk.innerHTML, 'RECENT');
+  assert(recent.includes('sess-draft-badge'), 'mergeServerDrafts badges server-synced draft replies');
+  assert(recent.indexOf('Recent Oldest') < recent.indexOf('Recent Newest'), 'mergeServerDrafts re-sorts server-synced draft replies');
+
+  // 17. A failing loadBootstrap(true) AFTER the pin PATCH commits must never roll the pin back.
+  pinnedState['s-pin'] = false;
+  await AceLab.loadBootstrap(true);
+  await flush(60);
+  assert.strictEqual(AceLab.isSessionPinned(AceLab.findSessionByID('s-pin')), false, 's-pin starts unpinned');
+  const toastEl = getEl('toast');
+  toastEl.classList.remove('err');
+  failBootstrap = true;
+  await AceLab.togglePinSession('s-pin');
+  await flush(160);
+  failBootstrap = false;
+  assert.strictEqual(pinnedState['s-pin'], true, 'server accepted the pin PATCH before the refresh failed');
+  const pinnedSess = AceLab.findSessionByID('s-pin');
+  assert(pinnedSess && pinnedSess.pinned === true, 'pin survives a failed bootstrap refresh: ' + JSON.stringify(pinnedSess && pinnedSess.pinned));
+  assert.strictEqual(Number(pinnedSess.pinned_at), 4242, 'server pinned_at survives a failed bootstrap refresh');
+  assert.strictEqual(toastEl.classList.contains('err'), false, 'no error toast when only the refresh failed');
+  assert(allText(toastEl).indexOf(AceLab.t('session.pinned_toast')) >= 0, 'success toast shown for the committed pin: ' + allText(toastEl));
+
+  // 18. Archived rows with stale sessionInputs keep a strict weak ordering and ignore their drafts.
+  const ordSet = [
+    mkSess('zz-arch', 'Arch Stale Draft', 1000, { archived: true, attention_state: 'archived' }),
+    mkSess('aa-arch', 'Arch Plain', 1000, { archived: true, attention_state: 'archived' }),
+    mkSess('mm-live', 'Live Draft', 100, {}),
+    mkSess('nn-live', 'Live Plain', 200, {})
+  ];
+  AceLab.setSessionComposerInput('zz-arch', { text: 'stale archived draft', attachments: [], updated_at: 999999 });
+  AceLab.setSessionComposerInput('mm-live', { text: 'live draft', attachments: [], updated_at: 5 });
+  const cmp = (a, b) => AceLab.compareSessionsForSidebar(a, b);
+  assert(cmp(ordSet[0], ordSet[1]) > 0, 'archived rows ignore stale drafts and fall back to the codepoint id tiebreak');
+  assert(cmp(ordSet[0], ordSet[3]) > 0, 'archived rows sort after non-archived rows even with a stale draft');
+  for (const x of ordSet) {
+    assert.strictEqual(Math.sign(cmp(x, x)), 0, 'compare is reflexive for ' + x.id);
+    for (const y of ordSet) {
+      assert.strictEqual(Math.sign(cmp(x, y)) + Math.sign(cmp(y, x)), 0, 'compare is antisymmetric for ' + x.id + '/' + y.id);
+    }
+  }
+  for (const x of ordSet) for (const y of ordSet) for (const z of ordSet) {
+    if (cmp(x, y) < 0 && cmp(y, z) < 0) {
+      assert(cmp(x, z) < 0, 'compare is transitive for ' + x.id + ',' + y.id + ',' + z.id);
+    }
+  }
+  AceLab.clearSessionComposerInput('zz-arch');
+  AceLab.clearSessionComposerInput('mm-live');
+
+  // 19. ID tiebreak is a binary codepoint comparison (matches SQLite id ASC).
+  const tieUpperA = mkSess('A', 'Tie Upper A', 500);
+  const tieLowerA = mkSess('a', 'Tie Lower a', 500);
+  const tieUpperZ = mkSess('Z', 'Tie Upper Z', 500);
+  assert(cmp(tieUpperA, tieLowerA) < 0, "codepoint tiebreak puts 'A' (0x41) before 'a' (0x61)");
+  assert(cmp(tieUpperZ, tieLowerA) < 0, "codepoint tiebreak puts 'Z' (0x5A) before 'a' (0x61)");
+  assert(cmp(tieLowerA, tieUpperA) > 0, 'codepoint tiebreak is antisymmetric');
+
+  // 20. Keyboard focus on a .sess-pin-btn is restored after the sidebar re-render, inside the host
+  // that owned the focused button (never the hidden phone-host duplicate).
+  pinnedState['s-pin'] = false;
+  await AceLab.loadBootstrap(true);
+  await flush(60);
+  const deskHost = getEl('sidebar-sections');
+  const phoneHost = getEl('phone-sessions-host');
+  const realDeskQuery = deskHost.querySelector;
+  const realPhoneQuery = phoneHost.querySelector;
+  const realActiveElement = ctx.document.activeElement;
+  const realQuerySelector = ctx.document.querySelector;
+  ctx.document.activeElement = { classList: { contains: (c) => c === 'sess-pin-btn' }, dataset: { sid: 's-pin' } };
+  let queriedSel = null;
+  let phoneQueriedSel = null;
+  let focusCalls = 0;
+  ctx.document.querySelector = (sel) => { queriedSel = sel; return { focus: () => { focusCalls++; } }; };
+  deskHost.querySelector = (sel) => { queriedSel = sel; return { focus: () => { focusCalls++; } }; };
+  phoneHost.querySelector = (sel) => { phoneQueriedSel = sel; return { focus: () => { focusCalls++; } }; };
+  await AceLab.togglePinSession('s-pin');
+  await flush(160);
+  assert.strictEqual(queriedSel, '.sess-pin-btn[data-sid="s-pin"]', 'focus restoration targets the matching pin button: ' + queriedSel);
+  assert.strictEqual(phoneQueriedSel, null, 'desktop focus restoration never searches the hidden phone host: ' + phoneQueriedSel);
+  assert(focusCalls > 0, 'focus is restored on the re-rendered pin button');
+  deskHost.querySelector = realDeskQuery;
+  phoneHost.querySelector = realPhoneQuery;
+  ctx.document.querySelector = realQuerySelector;
+  ctx.document.activeElement = realActiveElement;
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "session_pin_draft_priority_harness", harness)
+}

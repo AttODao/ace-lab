@@ -6,7 +6,7 @@
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
     lowestQuota, isPhoneViewport, isFlowCreatedSession, isSessionVisibleInList,
-    flowCreatedSessionCount, t
+    flowCreatedSessionCount, hasSessionDraftReply, sessionDraftUpdatedAt, isSessionPinned, t
   } = AceLab;
 
   function ico(name, size) {
@@ -114,18 +114,63 @@
     const active = !state.draft && s.id === state.currentSessionId;
     const tone = safeTone(s.accent_token);
     const isArch = Boolean(s.archived || s.attention_state === 'archived');
+    const pinned = isSessionPinned(s);
+    const hasDraft = !isArch && hasSessionDraftReply(s.id);
     const linkedCount = Array.isArray(s.linked_project_ids) ? s.linked_project_ids.length : 0;
     const extra = linkedCount > 0 ? ` +${linkedCount}` : '';
     const dot = sessionStatusDotHTML(s);
     const unattIco = s.unattended_mode ? `<span class="sess-unatt-ico" title="Unattended Auto">${ico('moon', 12)}</span>` : '';
-    const titlePart = state.renamingSid === s.id
+    const draftBadge = hasDraft ? `<span class="sess-draft-badge">${esc(t('sidebar.draft_reply_badge'))}</span>` : '';
+    const renaming = state.renamingSid === s.id;
+    const titlePart = renaming
       ? `<input type="text" class="sess-rename-in" id="inline-rename-in" value="${esc(s.title)}" aria-label="Rename session" />`
       : `<span class="sess-title">${esc(s.title)}</span>`;
+    const line1 = `<div class="sess-line1">${monogramHTML(s.monogram, tone)}${titlePart}${draftBadge}${unattIco}${dot}</div>`;
+    const line2 = `<div class="sess-line2"><span>${esc(s.display_name)}${esc(extra)}</span><span>·</span><span>${esc(sessionSubText(s))}</span></div>`;
+    const mainHTML = renaming
+      ? `<div class="sess-row-main">${line1}${line2}</div>`
+      : `<button type="button" class="sess-row-main">${line1}${line2}</button>`;
+    const pinLabel = pinned ? t('sidebar.unpin_session') : t('sidebar.pin_session');
+    const pinHTML = isArch
+      ? ''
+      : `<button type="button" class="sess-pin-btn${pinned ? ' is-pinned' : ''}" data-action="toggle-pin-session" data-sid="${esc(s.id)}" aria-pressed="${pinned ? 'true' : 'false'}" aria-label="${esc(pinLabel)}" title="${esc(pinLabel)}">${ico(pinned ? 'pin-filled' : 'pin', 13)}</button>`;
 
-    return `<button type="button" class="sess-row${isAttnSection ? ' attn' : ''}${active ? ' active' : ''}${isArch ? ' archived' : ''}" data-sid="${esc(s.id)}" data-accent="${tone}" data-ctx="session">
-      <div class="sess-line1">${monogramHTML(s.monogram, tone)}${titlePart}${unattIco}${dot}</div>
-      <div class="sess-line2"><span>${esc(s.display_name)}${esc(extra)}</span><span>·</span><span>${esc(sessionSubText(s))}</span></div>
-    </button>`;
+    return `<div class="sess-row${isAttnSection ? ' attn' : ''}${active ? ' active' : ''}${isArch ? ' archived' : ''}${pinned ? ' pinned' : ''}${hasDraft ? ' has-draft' : ''}" data-sid="${esc(s.id)}" data-accent="${tone}" data-ctx="session">${mainHTML}${pinHTML}</div>`;
+  }
+
+  function compareSessionsForSidebar(a, b, opts) {
+    if (!a && !b) return 0;
+    if (!a) return 1;
+    if (!b) return -1;
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const archA = Boolean(a.archived || a.attention_state === 'archived');
+    const archB = Boolean(b.archived || b.attention_state === 'archived');
+    if (archA !== archB) return archA ? 1 : -1;
+    const pinA = isSessionPinned(a);
+    const pinB = isSessionPinned(b);
+    // Both pin tiebreaks are gated on prioritizePinned so the comparator stays a strict weak
+    // ordering: without the gate a pinned pair would compare by pinned_at while a pinned/unpinned
+    // pair compares by recency, which yields a cycle (B < A < C < B) in mixed lists.
+    const prioritizePinned = Boolean(o.prioritizePinned);
+    if (prioritizePinned && pinA !== pinB) return pinA ? -1 : 1;
+    const draftA = !archA && hasSessionDraftReply(a && a.id);
+    const draftB = !archB && hasSessionDraftReply(b && b.id);
+    if (draftA !== draftB) return draftA ? -1 : 1;
+    if (draftA && draftB) {
+      const draftDelta = sessionDraftUpdatedAt(b.id) - sessionDraftUpdatedAt(a.id);
+      if (draftDelta !== 0) return draftDelta;
+    }
+    if (prioritizePinned && pinA && pinB) {
+      const pinDelta = Number(b.pinned_at || 0) - Number(a.pinned_at || 0);
+      if (pinDelta !== 0) return pinDelta;
+    }
+    const updatedDelta = Number(b.updated_at || 0) - Number(a.updated_at || 0);
+    if (updatedDelta !== 0) return updatedDelta;
+    // Binary codepoint tiebreak matching SQLite's `id ASC` (localeCompare is locale-dependent and
+    // would disagree with the server order).
+    const idA = String((a && a.id) || '');
+    const idB = String((b && b.id) || '');
+    return idA < idB ? -1 : idA > idB ? 1 : 0;
   }
 
   function filteredNewDrafts() {
@@ -173,7 +218,9 @@
       : '';
 
     if (state.searchResults !== null) {
-      const rows = state.searchResults.filter(isSessionVisibleInList);
+      const rows = state.searchResults.filter(isSessionVisibleInList)
+        .slice()
+        .sort((a, b) => compareSessionsForSidebar(a, b, { prioritizePinned: true }));
       const body = rows.length
         ? rows.map((s) => buildSessionRowHTML(s, !isFlowCreatedSession(s) && (s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored'))).join('')
         : `<div class="sb-empty">${esc(t('sidebar.no_matches'))}</div>`;
@@ -193,16 +240,49 @@
     };
 
     const rawAttn = (state.sessionsBuckets.needs_attention || []).filter(filterFn);
-    const attn = rawAttn.filter((s) => !isFlowCreatedSession(s));
+    const attnRaw = rawAttn.filter((s) => !isFlowCreatedSession(s));
     const demotedFlowAttn = rawAttn.filter(isFlowCreatedSession);
-    const active = (state.sessionsBuckets.active_now || []).filter(filterFn);
+    const activeRaw = (state.sessionsBuckets.active_now || []).filter(filterFn);
     const baseRecent = (state.sessionsBuckets.recent || []).filter(filterFn);
     const seenRecentIDs = new Set(baseRecent.map((s) => s && s.id));
-    const recent = baseRecent.concat(demotedFlowAttn.filter((s) => !seenRecentIDs.has(s && s.id)));
+    const recentRaw = baseRecent.concat(demotedFlowAttn.filter((s) => !seenRecentIDs.has(s && s.id)));
+
+    // Pinned sessions are lifted out of their original buckets into a dedicated PINNED section.
+    const pinnedIds = new Set();
+    const pinnedList = [];
+    const splitPinned = (list) => {
+      const out = [];
+      for (const s of list) {
+        if (!s) continue;
+        if (isSessionPinned(s)) {
+          if (!pinnedIds.has(s.id)) {
+            pinnedIds.add(s.id);
+            pinnedList.push(s);
+          }
+          continue;
+        }
+        out.push(s);
+      }
+      return out;
+    };
+    const attn = splitPinned(attnRaw);
+    const active = splitPinned(activeRaw);
+    const recent = splitPinned(recentRaw);
+
+    pinnedList.sort((a, b) => compareSessionsForSidebar(a, b, { prioritizePinned: true }));
+    attn.sort((a, b) => compareSessionsForSidebar(a, b));
+    active.sort((a, b) => compareSessionsForSidebar(a, b));
+    recent.sort((a, b) => compareSessionsForSidebar(a, b));
 
     const parts = [];
     if (draftsSecHTML) {
       parts.push(draftsSecHTML);
+    }
+    if (pinnedList.length > 0) {
+      const pinnedRows = pinnedList
+        .map((s) => buildSessionRowHTML(s, !isFlowCreatedSession(s) && (s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')))
+        .join('');
+      parts.push(`<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.pinned'))}</span><span class="tabular">${pinnedList.length}</span></div>${pinnedRows}</div>`);
     }
     if (attn.length) {
       parts.push(`<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.needs_attention'))}</span><span class="sb-head-attn tabular">${attn.length}</span></div>${attn.map((s) => buildSessionRowHTML(s, true)).join('')}</div>`);
@@ -967,6 +1047,158 @@
     }
   }
 
+  // Per-session pin request generation + the pre-flight server snapshot. Rapid clicks increment
+  // the generation so only the newest request may mutate/render, and the original server state is
+  // preserved until the newest request settles so a rollback never reverts to a stale optimistic value.
+  const pinReqGen = new Map();
+  const pinReqBase = new Map();
+
+  // Both the desktop sidebar and the phone host render the same rows, so two pin buttons share
+  // one data-sid. Remember which host owned the focused button and restore inside that host first
+  // so desktop keyboard focus never lands on the hidden phone-host duplicate.
+  const PIN_BTN_HOST_IDS = ['sidebar-sections', 'phone-sessions-host'];
+
+  function pinBtnHostOf(node) {
+    for (const hostId of PIN_BTN_HOST_IDS) {
+      const host = typeof el === 'function' ? el(hostId) : null;
+      if (host && node && host !== node && typeof host.contains === 'function' && host.contains(node)) {
+        return hostId;
+      }
+    }
+    return null;
+  }
+
+  // Returns { host } (host is null when the owning container is unknown, e.g. a mock DOM) when the
+  // focused element is this session's pin button, otherwise null.
+  function pinBtnFocusedFor(sid) {
+    const doc = typeof document !== 'undefined' ? document : null;
+    const active = doc && doc.activeElement ? doc.activeElement : null;
+    if (!active) return null;
+    const cls = active.classList && typeof active.classList.contains === 'function';
+    if (!cls || !active.classList.contains('sess-pin-btn')) return null;
+    const ds = active.dataset || {};
+    if (String(ds.sid || '') !== String(sid || '')) return null;
+    return { host: pinBtnHostOf(active) };
+  }
+
+  function restorePinBtnFocus(sid, hostId) {
+    const doc = typeof document !== 'undefined' ? document : null;
+    if (!doc || typeof doc.querySelector !== 'function') return;
+    const sel = `.sess-pin-btn[data-sid="${String(sid || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`;
+    const scopes = [];
+    if (hostId) scopes.push(hostId);
+    const fallbackHost = isPhoneViewport() ? 'phone-sessions-host' : 'sidebar-sections';
+    if (fallbackHost && scopes.indexOf(fallbackHost) === -1) scopes.push(fallbackHost);
+    for (const scopeId of scopes) {
+      const host = typeof el === 'function' ? el(scopeId) : null;
+      const scoped = host && typeof host.querySelector === 'function' ? host.querySelector(sel) : null;
+      if (scoped && typeof scoped.focus === 'function') {
+        scoped.focus();
+        return;
+      }
+    }
+    const target = doc.querySelector(sel);
+    if (target && typeof target.focus === 'function') target.focus();
+  }
+
+  async function togglePinSession(sid) {
+    const targetSid = sid ? String(sid) : '';
+    if (!targetSid) return;
+    const sess = findSessionByID(targetSid);
+    if (!sess) return;
+    if (sess.archived || sess.attention_state === 'archived') return;
+    const nextPinned = !isSessionPinned(sess);
+    const gen = (pinReqGen.get(targetSid) || 0) + 1;
+    pinReqGen.set(targetSid, gen);
+    if (!pinReqBase.has(targetSid)) {
+      pinReqBase.set(targetSid, { pinned: Boolean(sess.pinned), pinned_at: Number(sess.pinned_at || 0) });
+    }
+    const isLatest = () => pinReqGen.get(targetSid) === gen;
+    const optimisticAt = nextPinned ? Math.floor(Date.now() / 1000) : 0;
+
+    const applyPinned = (value, at) => {
+      const patched = new Set();
+      const patch = (s) => {
+        if (!s || s.id !== targetSid || patched.has(s)) return;
+        patched.add(s);
+        s.pinned = value;
+        s.pinned_at = at;
+      };
+      patch(state.currentSession);
+      patch(sess);
+      const buckets = state.sessionsBuckets || {};
+      for (const key of Object.keys(buckets)) {
+        const list = buckets[key];
+        if (Array.isArray(list)) list.forEach(patch);
+      }
+      if (Array.isArray(state.searchResults)) state.searchResults.forEach(patch);
+    };
+
+    const rerender = () => {
+      const wasFocused = pinBtnFocusedFor(targetSid);
+      renderSidebar();
+      if (wasFocused) restorePinBtnFocus(targetSid, wasFocused.host);
+    };
+
+    applyPinned(nextPinned, optimisticAt);
+    rerender();
+
+    let updated = null;
+    try {
+      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}`, {
+        method: 'PATCH',
+        json: { pinned: nextPinned }
+      });
+      updated = res && res.session ? res.session : res;
+    } catch (err) {
+      // Only the PATCH rejection may roll back, and only while this request still owns the state.
+      if (!isLatest()) return;
+      const base = pinReqBase.get(targetSid);
+      pinReqBase.delete(targetSid);
+      if (base) applyPinned(Boolean(base.pinned), Number(base.pinned_at || 0));
+      rerender();
+      showToast((err && err.message) || 'Pin update failed', true);
+      // Best-effort self-heal: the rollback target is a pre-flight snapshot, so re-sync against the
+      // committed server state in case another client moved the pin in the meantime.
+      try {
+        AceLab.loadBootstrap(true).catch(() => {});
+      } catch (_err) {
+        // Self-heal is best-effort; the optimistic rollback already ran.
+      }
+      return;
+    }
+
+    const hasUpdated = Boolean(updated && typeof updated === 'object');
+    const mergedPinned = hasUpdated && typeof updated.pinned === 'boolean' ? updated.pinned : nextPinned;
+    const returnedAt = hasUpdated ? Number(updated.pinned_at || 0) : 0;
+    const mergedPinnedAt = returnedAt > 0 ? returnedAt : (mergedPinned ? optimisticAt : 0);
+
+    if (!isLatest()) {
+      // A newer request owns the rendered state, but the server has committed THIS response: record
+      // it as the rollback base so a later failure of the newer request reverts to the true committed
+      // state instead of the stale pre-flight snapshot. Only while a newer request is still in flight
+      // (it is the sole holder of pinReqBase), so no stale base leaks after it settles.
+      if (pinReqBase.has(targetSid)) {
+        pinReqBase.set(targetSid, { pinned: mergedPinned, pinned_at: mergedPinnedAt });
+      }
+      return;
+    }
+    pinReqBase.delete(targetSid);
+    if (hasUpdated) {
+      applyPinned(mergedPinned, mergedPinnedAt);
+      rerender();
+      showToast(t(mergedPinned ? 'session.pinned_toast' : 'session.unpinned_toast'));
+    } else {
+      showToast(t(nextPinned ? 'session.pinned_toast' : 'session.unpinned_toast'));
+    }
+
+    try {
+      await AceLab.loadBootstrap(true);
+    } catch (_err) {
+      // The pin is already committed server-side: a failed refresh must never roll it back.
+    }
+  }
+
   function isInFlightOptimisticLiveTurn(live) {
     if (!live || !live._optimisticClientId) return false;
     const opt = (state.optimisticMessages || []).find((m) => m && m.clientId === live._optimisticClientId);
@@ -1381,8 +1613,10 @@
     filteredNewDrafts,
     buildDraftRowHTML,
     buildSessionRowHTML,
+    compareSessionsForSidebar,
     renderSidebarSectionsHTML,
     renderSidebar,
+    togglePinSession,
     renderSessionLists: renderSidebar,
     renderTopStatus,
     startLazyDraft,

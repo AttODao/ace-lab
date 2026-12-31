@@ -358,6 +358,12 @@
       'sidebar.right_click_hint': 'Right-click items for menu',
       'sidebar.no_recent': 'No recent sessions.',
       'sidebar.no_matches': 'No matching sessions.',
+      'sidebar.pinned': 'PINNED',
+      'sidebar.pin_session': 'Pin session',
+      'sidebar.unpin_session': 'Unpin session',
+      'sidebar.draft_reply_badge': 'Draft',
+      'session.pinned_toast': 'Session pinned',
+      'session.unpinned_toast': 'Session unpinned',
       'chat.files': 'Files',
       'chat.workspace_files': 'Workspace files',
       'chat.ask': 'Ask',
@@ -1395,6 +1401,12 @@
       'sidebar.right_click_hint': '右クリックでメニュー表示',
       'sidebar.no_recent': '最近のセッションはありません。',
       'sidebar.no_matches': '一致するセッションがありません。',
+      'sidebar.pinned': 'ピン留め',
+      'sidebar.pin_session': 'セッションをピン留め',
+      'sidebar.unpin_session': 'ピン留めを解除',
+      'sidebar.draft_reply_badge': '書きかけ',
+      'session.pinned_toast': 'セッションをピン留めしました',
+      'session.unpinned_toast': 'ピン留めを解除しました',
       'chat.files': 'ファイル',
       'chat.workspace_files': 'ワークスペースファイル',
       'chat.ask': 'Ask',
@@ -3721,6 +3733,7 @@
     const text = String((payload && payload.text) || '');
     const attachments = cloneAttachments(payload && payload.attachments);
     const prev = state.sessionInputs[sid] || null;
+    const hadPrev = Boolean(prev && (String(prev.text || '').trim().length > 0 || (Array.isArray(prev.attachments) && prev.attachments.length > 0)));
     if (!text.trim() && attachments.length === 0) {
       if (!prev) return;
       delete state.sessionInputs[sid];
@@ -3728,6 +3741,7 @@
       if (!o.skipRemote) {
         scheduleSessionInputSync(sid, null, Boolean(o.immediate));
       }
+      if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
       return;
     }
     if (prev && sessionInputEquals(prev, { text, attachments })) {
@@ -3743,6 +3757,9 @@
     if (!o.skipRemote) {
       scheduleSessionInputSync(sid, state.sessionInputs[sid], Boolean(o.immediate));
     }
+    if (!hadPrev && typeof AceLab.renderSidebar === 'function') {
+      AceLab.renderSidebar();
+    }
   }
 
   function clearSessionComposerInput(sid, opts) {
@@ -3754,7 +3771,29 @@
       if (!o.skipRemote) {
         scheduleSessionInputSync(sid, null, true);
       }
+      if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
     }
+  }
+
+  function hasSessionDraftReply(sid) {
+    if (!sid || !state.sessionInputs) return false;
+    const entry = state.sessionInputs[sid];
+    if (!entry || typeof entry !== 'object') return false;
+    if (String(entry.text || '').trim().length > 0) return true;
+    return Array.isArray(entry.attachments) && entry.attachments.length > 0;
+  }
+
+  function sessionDraftUpdatedAt(sid) {
+    if (!hasSessionDraftReply(sid)) return 0;
+    const entry = state.sessionInputs[sid];
+    return Number((entry && entry.updated_at) || 0);
+  }
+
+  function isSessionPinned(s) {
+    return Boolean(
+      s && !s.archived && s.attention_state !== 'archived'
+        && (s.pinned === true || Number(s.pinned_at || 0) > 0)
+    );
   }
 
   function hasDraftContent(draft) {
@@ -4271,6 +4310,7 @@
         const local = nextInputs[sid];
         if (!local || updatedAt >= Number(local.updated_at || 0)) {
           nextInputs[sid] = { text, attachments, updated_at: updatedAt };
+          sidebarChanged = true;
           if (state.currentSessionId === sid && !state.draft && (!local || updatedAt > Number(local.updated_at || 0))) {
             const inp = el('chat-in');
             if (inp && inp.value !== text) {
@@ -4375,6 +4415,9 @@
           if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
         }
+        if (typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
         return true;
       }
       if (payload.op === 'upsert' && payload.input && typeof payload.input === 'object') {
@@ -4392,6 +4435,9 @@
           if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
           if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
+        if (typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
         }
         return true;
       }
@@ -5254,6 +5300,9 @@
     getSessionComposerInput,
     setSessionComposerInput,
     clearSessionComposerInput,
+    hasSessionDraftReply,
+    sessionDraftUpdatedAt,
+    isSessionPinned,
     hasDraftContent,
     deriveDraftTitle,
     loadNewDraftsFromStorage,

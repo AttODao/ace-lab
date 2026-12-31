@@ -827,13 +827,15 @@ func autoArchivedTimestampsEqual(a, b map[string]int64) bool {
 	return true
 }
 
-// AutoArchiveExpiredSessions transitions non-flow idle sessions whose updated_at <= nowUnix - retentionSec
+// AutoArchiveExpiredSessions transitions non-flow, non-pinned idle sessions whose updated_at <= nowUnix - retentionSec
 // (without pending prompt_queue items and without an active queued/running flow run via active_flow_run_id
 // or origin_session_id) to attention_state='archived' without overwriting updated_at, resolving any open
 // outbox_notifications for each archived session in the same transaction. The archive timestamp of every
 // archived session is recorded in the app_settings "session_auto_archived_at_v1" ledger (pruning IDs that
 // are no longer archived) so PurgeExpiredArchivedSessions can measure retention from the archive instant.
 // When retentionSec <= 0, auto-archiving is disabled and it returns (nil, nil) with zero DB mutations.
+// Pinned sessions (pinned_at IS NULL OR pinned_at <= 0 required) are always skipped so a pinned session
+// is never silently archived and an archived+pinned row can never arise from automatic expiry.
 func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retentionSec int64) (archived []string, retErr error) {
 	if retentionSec <= 0 {
 		return nil, nil
@@ -857,6 +859,7 @@ func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retenti
 		WHERE source != 'flow'
 		  AND (flow_node_id IS NULL OR trim(flow_node_id) = '')
 		  AND attention_state = 'idle'
+		  AND (pinned_at IS NULL OR pinned_at <= 0)
 		  AND updated_at <= ?
 		  AND NOT EXISTS (
 			SELECT 1 FROM prompt_queue pq
@@ -898,6 +901,7 @@ func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retenti
 			  AND source != 'flow'
 			  AND (flow_node_id IS NULL OR trim(flow_node_id) = '')
 			  AND attention_state = 'idle'
+			  AND (pinned_at IS NULL OR pinned_at <= 0)
 			  AND updated_at <= ?
 			  AND NOT EXISTS (
 				SELECT 1 FROM prompt_queue pq

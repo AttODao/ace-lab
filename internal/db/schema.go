@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 12
+const CurrentSchemaVersion = 13
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -46,6 +46,7 @@ CREATE TABLE sessions (
     execution_lease_id        TEXT,
     consecutive_gate_failures INTEGER NOT NULL DEFAULT 0,
     repro_evidence_ref        TEXT,
+    pinned_at                 INTEGER,
     turn_count                INTEGER NOT NULL DEFAULT 0,
     context_usage_pct         INTEGER NOT NULL DEFAULT 0,
     last_event_seq            INTEGER NOT NULL DEFAULT 0,

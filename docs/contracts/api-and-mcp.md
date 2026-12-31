@@ -164,6 +164,29 @@ or injects mid-turn text, `retry` re-queues a node (and resumes the run when it 
 `skip` marks the node skipped and resumes the run, `cancel` stops the node worker, and `ack`
 resolves a failed node (`resolution_state: "acked"`).
 
+### Session Pinning Contract (`PATCH /api/v1/sessions/{id}`)
+
+`PATCH /api/v1/sessions/{id}` accepts an optional `pinned` boolean alongside the existing
+`title` / `mode` / `unattended_mode` / `repro_evidence_ref` / `attention_state` fields:
+
+- `pinned: true` sets `pinned_at = COALESCE(pinned_at, now)` (an already pinned session keeps its
+  original timestamp), `pinned: false` clears `pinned_at = NULL`, and neither path modifies
+  `updated_at`. Omitting `pinned` leaves `pinned_at` untouched.
+- Archiving a session (`attention_state = "archived"`) clears `pinned_at`; pinning an archived
+  session or a side session (`source = "side_session"`) returns `422`. Automatic expiry archiving
+  (`AutoArchiveExpiredSessions`) skips pinned sessions (`pinned_at IS NULL OR pinned_at <= 0`), so a
+  pinned session is never silently archived while manual/API archiving still clears `pinned_at`.
+- Every session payload — `GET /api/v1/bootstrap` (`sessions` buckets), `GET /api/v1/sessions`,
+  `GET /api/v1/sessions/{id}`, and `PATCH /api/v1/sessions/{id}` — carries `pinned` (bool) and
+  `pinned_at` (optional `int64` Unix seconds, omitted or `null` when unpinned).
+- When the effective pin state actually changes (pin, unpin, or archiving a pinned session), the
+  server broadcasts an ephemeral `seq == 0` WS `session_updated` event with `reason: "pinned"`; a
+  no-op re-pin or re-unpin publishes nothing. The frame carries no session payload, so receiving
+  clients re-synchronize through `loadBootstrap(true)` rather than trusting the frame.
+- The pin `UPDATE` carries the archive / side-session guard in its `WHERE` clause, so a concurrent
+  `PATCH {"attention_state":"archived"}` and `PATCH {"pinned":true}` can never leave a row that is
+  both archived and pinned; the losing request still answers `422`.
+
 ### Non-`/api/v1` Surface
 
 | Mux | Pattern | Behavior |

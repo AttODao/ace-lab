@@ -8129,8 +8129,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	ctx := context.Background()
 
 	// --- 1. Fresh open reaches the current schema version and materializes the table plus both indexes. ---
-	if CurrentSchemaVersion != 12 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 12", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 13 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 13", CurrentSchemaVersion)
 	}
 	var (
 		maxVer   int
@@ -8140,8 +8140,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		`SELECT COALESCE(MAX(version), 0), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if maxVer != 12 || migCount != 12 {
-		t.Fatalf("schema_migrations = (max=%d, count=%d), want (12, 12)", maxVer, migCount)
+	if maxVer != 13 || migCount != 13 {
+		t.Fatalf("schema_migrations = (max=%d, count=%d), want (13, 13)", maxVer, migCount)
 	}
 	var tableSQL string
 	if err := store.Reader().QueryRowContext(ctx,
@@ -8771,8 +8771,8 @@ func TestSchemaV12BlobRefsNineTableBackfillAnd14DayGC(t *testing.T) {
 		`SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); qerr != nil {
 		t.Fatalf("query schema_migrations after upgrade: %v", qerr)
 	}
-	if maxVer != 12 || migCount != 12 {
-		t.Fatalf("schema_migrations after upgrade = (max=%d, count=%d), want (12, 12)", maxVer, migCount)
+	if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+		t.Fatalf("schema_migrations after upgrade = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 	}
 
 	blobRefsFor := func(ownerKind string) int {
@@ -9210,6 +9210,296 @@ func TestSchemaV12FTS5DecouplingAndShortTokenSearchParity(t *testing.T) {
 	}
 	if sideSource != "side_session" {
 		t.Fatalf("s-v12-side source = %q, want side_session", sideSource)
+	}
+}
+
+// v13SessionPinnedColumn inspects PRAGMA table_info(sessions) for the pinned_at column.
+func v13SessionPinnedColumn(t *testing.T, q v9Queryer, label string) (present bool, notNull int, colType string) {
+	t.Helper()
+	rows, err := q.QueryContext(context.Background(), `PRAGMA table_info(sessions);`)
+	if err != nil {
+		t.Fatalf("%s: pragma table_info(sessions): %v", label, err)
+	}
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			nn         int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if serr := rows.Scan(&cid, &name, &typ, &nn, &defaultVal, &pk); serr != nil {
+			cerr := rows.Close()
+			t.Fatalf("%s: scan pragma table_info(sessions): %v (close=%v)", label, serr, cerr)
+		}
+		if name == "pinned_at" {
+			present, notNull, colType = true, nn, typ
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		t.Fatalf("%s: iterate pragma table_info(sessions): %v (close=%v)", label, rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("%s: close pragma table_info(sessions): %v", label, cerr)
+	}
+	return present, notNull, colType
+}
+
+// TestSchemaV13SessionPinMigrationAndStore upgrades a genuine v12 database through db.Open so
+// migration 0013_session_pin is the only writer of sessions.pinned_at, then proves the column is
+// nullable and backward compatible, the reopen is idempotent, and SetSessionPinned toggles pins
+// without touching updated_at (a later re-pin keeps the original pinned_at).
+func TestSchemaV13SessionPinMigrationAndStore(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v12.db")
+	oldTS := int64(1700000000)
+
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+
+	// --- 1. Materialize a genuine v12 database (migrations v1..v12 only). ---
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v12 fixture: %v", err)
+	}
+	fixtureClosed := false
+	t.Cleanup(func() {
+		if fixtureClosed {
+			return
+		}
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close v12 fixture: %v", cerr)
+		}
+	})
+	applyMigrationsUpToForTest(t, rawDB, 12)
+	// Migration v1 replays the current sessions DDL, so drop the v13 column again to reconstruct
+	// the genuine historical v12 state (a sessions table without pinned_at) before db.Open.
+	if _, derr := rawDB.ExecContext(ctx, `ALTER TABLE sessions DROP COLUMN pinned_at;`); derr != nil {
+		t.Fatalf("drop pinned_at to reconstruct historical v12 fixture: %v", derr)
+	}
+
+	if present, _, _ := v13SessionPinnedColumn(t, rawDB, "v12 fixture"); present {
+		t.Fatal("v12 fixture sessions already has pinned_at; fixture must predate migration 0013")
+	}
+	if _, eerr := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+		VALUES ('s-v13-pin', NULL, '[]', 'V13 Pin Fixture', 'web', '/tmp/v13', 'eng', 'mod', 'prof', 'idle', ?);`,
+		oldTS); eerr != nil {
+		t.Fatalf("seed v12 session: %v", eerr)
+	}
+	if cerr := rawDB.Close(); cerr != nil {
+		t.Fatalf("close v12 fixture: %v", cerr)
+	}
+	fixtureClosed = true
+
+	// --- 2. Reopen through db.Open so migration v13 adds sessions.pinned_at. ---
+	clk := config.NewFakeClock(time.Unix(oldTS+100, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open v12 fixture: %v", err)
+	}
+	storeClosed := false
+	t.Cleanup(func() {
+		if storeClosed {
+			return
+		}
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close migrated store: %v", cerr)
+		}
+	})
+
+	var maxVer, migCount, v13Count int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); qerr != nil {
+		t.Fatalf("query schema_migrations after upgrade: %v", qerr)
+	}
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = 13;`).Scan(&v13Count); qerr != nil {
+		t.Fatalf("count migration v13 marker: %v", qerr)
+	}
+	if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion || v13Count != 1 {
+		t.Fatalf("schema_migrations after upgrade = (max=%d, count=%d, v13=%d), want (%d, %d, 1)",
+			maxVer, migCount, v13Count, CurrentSchemaVersion, CurrentSchemaVersion)
+	}
+	present, notNull, colType := v13SessionPinnedColumn(t, store.Reader(), "post-v13")
+	if !present || notNull != 0 || !strings.EqualFold(colType, "INTEGER") {
+		t.Fatalf("post-v13 sessions.pinned_at = (present=%v, notnull=%d, type=%q), want (true, 0, INTEGER)",
+			present, notNull, colType)
+	}
+	if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+		t.Fatalf("post-v13 PRAGMA foreign_key_check returned %d row(s), want 0", got)
+	}
+
+	var prePinned sql.NullInt64
+	var preUpdated int64
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT pinned_at, updated_at FROM sessions WHERE id = 's-v13-pin';`).Scan(&prePinned, &preUpdated); qerr != nil {
+		t.Fatalf("query pre-existing session after upgrade: %v", qerr)
+	}
+	if prePinned.Valid {
+		t.Fatalf("pre-existing session pinned_at = %d, want NULL", prePinned.Int64)
+	}
+	if preUpdated != oldTS {
+		t.Fatalf("pre-existing session updated_at = %d, want %d (migration must not touch rows)", preUpdated, oldTS)
+	}
+
+	readSession := func(label string) (sql.NullInt64, int64) {
+		t.Helper()
+		var pinned sql.NullInt64
+		var updated int64
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT pinned_at, updated_at FROM sessions WHERE id = 's-v13-pin';`).Scan(&pinned, &updated); qerr != nil {
+			t.Fatalf("%s: query session pin state: %v", label, qerr)
+		}
+		return pinned, updated
+	}
+
+	// --- 3. SetSessionPinned: pin, idempotent re-pin, unpin, unknown session. ---
+	pinTS := oldTS + 500
+	if perr := store.SetSessionPinned(ctx, "s-v13-pin", true, pinTS); perr != nil {
+		t.Fatalf("SetSessionPinned(pin): %v", perr)
+	}
+	pinned, updated := readSession("after pin")
+	if !pinned.Valid || pinned.Int64 != pinTS {
+		t.Fatalf("pinned_at after pin = %v, want %d", pinned, pinTS)
+	}
+	if updated != oldTS {
+		t.Fatalf("updated_at after pin = %d, want %d (pin must not touch updated_at)", updated, oldTS)
+	}
+
+	if perr := store.SetSessionPinned(ctx, "s-v13-pin", true, pinTS+250); perr != nil {
+		t.Fatalf("SetSessionPinned(re-pin): %v", perr)
+	}
+	pinned, updated = readSession("after re-pin")
+	if !pinned.Valid || pinned.Int64 != pinTS {
+		t.Fatalf("pinned_at after re-pin = %v, want original %d (re-pin must be idempotent)", pinned, pinTS)
+	}
+	if updated != oldTS {
+		t.Fatalf("updated_at after re-pin = %d, want %d", updated, oldTS)
+	}
+
+	if perr := store.SetSessionPinned(ctx, "s-v13-pin", false, pinTS+500); perr != nil {
+		t.Fatalf("SetSessionPinned(unpin): %v", perr)
+	}
+	pinned, updated = readSession("after unpin")
+	if pinned.Valid {
+		t.Fatalf("pinned_at after unpin = %d, want NULL", pinned.Int64)
+	}
+	if updated != oldTS {
+		t.Fatalf("updated_at after unpin = %d, want %d (unpin must not touch updated_at)", updated, oldTS)
+	}
+	// Unpinning an already unpinned session stays idempotent.
+	if perr := store.SetSessionPinned(ctx, "s-v13-pin", false, pinTS+900); perr != nil {
+		t.Fatalf("SetSessionPinned(unpin twice): %v", perr)
+	}
+	if pinned, _ := readSession("after double unpin"); pinned.Valid {
+		t.Fatalf("pinned_at after double unpin = %d, want NULL", pinned.Int64)
+	}
+
+	for _, pinFlag := range []bool{true, false} {
+		uerr := store.SetSessionPinned(ctx, "s-v13-unknown", pinFlag, pinTS)
+		if uerr == nil {
+			t.Fatalf("SetSessionPinned(unknown, pinned=%v) returned nil, want ErrSessionNotFound", pinFlag)
+		}
+		if !errors.Is(uerr, ErrSessionNotFound) {
+			t.Fatalf("SetSessionPinned(unknown, pinned=%v) err = %v, want ErrSessionNotFound", pinFlag, uerr)
+		}
+		if !strings.Contains(uerr.Error(), "s-v13-unknown") {
+			t.Fatalf("SetSessionPinned(unknown, pinned=%v) err = %v, want session id in message", pinFlag, uerr)
+		}
+	}
+
+	// --- 4. Reopen idempotently: v13 is recorded once, the column stays, and pins survive. ---
+	if perr := store.SetSessionPinned(ctx, "s-v13-pin", true, pinTS+1000); perr != nil {
+		t.Fatalf("SetSessionPinned(pin before reopen): %v", perr)
+	}
+	if cerr := store.Close(); cerr != nil {
+		t.Fatalf("close migrated store before reopen: %v", cerr)
+	}
+	storeClosed = true
+
+	reopened, err := Open(ctx, dbPath, blobStore, WithClock(config.NewFakeClock(time.Unix(oldTS+9100, 0))))
+	if err != nil {
+		t.Fatalf("db.Open v13 reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := reopened.Close(); cerr != nil {
+			t.Errorf("close reopened store: %v", cerr)
+		}
+	})
+
+	var reopenMaxVer, reopenMigCount, reopenV13Count int
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&reopenMaxVer, &reopenMigCount); qerr != nil {
+		t.Fatalf("query schema_migrations after reopen: %v", qerr)
+	}
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = 13;`).Scan(&reopenV13Count); qerr != nil {
+		t.Fatalf("count v13 marker after reopen: %v", qerr)
+	}
+	if reopenMaxVer != CurrentSchemaVersion || reopenMigCount != CurrentSchemaVersion || reopenV13Count != 1 {
+		t.Fatalf("reopen schema_migrations = (max=%d, count=%d, v13=%d), want (%d, %d, 1)",
+			reopenMaxVer, reopenMigCount, reopenV13Count, CurrentSchemaVersion, CurrentSchemaVersion)
+	}
+	if present, notNull, _ := v13SessionPinnedColumn(t, reopened.Reader(), "post-reopen"); !present || notNull != 0 {
+		t.Fatalf("post-reopen sessions.pinned_at = (present=%v, notnull=%d), want (true, 0)", present, notNull)
+	}
+	if got := v9ForeignKeyCheckRows(t, reopened.Reader()); got != 0 {
+		t.Fatalf("post-reopen PRAGMA foreign_key_check returned %d row(s), want 0", got)
+	}
+	var reopenPinned sql.NullInt64
+	var reopenUpdated int64
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT pinned_at, updated_at FROM sessions WHERE id = 's-v13-pin';`).Scan(&reopenPinned, &reopenUpdated); qerr != nil {
+		t.Fatalf("query pin state after reopen: %v", qerr)
+	}
+	if !reopenPinned.Valid || reopenPinned.Int64 != pinTS+1000 {
+		t.Fatalf("pinned_at after reopen = %v, want %d", reopenPinned, pinTS+1000)
+	}
+	if reopenUpdated != oldTS {
+		t.Fatalf("updated_at after reopen = %d, want %d", reopenUpdated, oldTS)
+	}
+
+	// --- 5. Auto-archiving skips pinned sessions while still archiving expired idle peers. ---
+	if _, ierr := reopened.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+		VALUES ('s-v13-unpinned-idle', NULL, '[]', 'V13 Unpinned Idle Fixture', 'web', '/tmp/v13-unpinned', 'eng', 'mod', 'prof', 'idle', ?);`,
+		oldTS); ierr != nil {
+		t.Fatalf("seed unpinned idle session: %v", ierr)
+	}
+	archivedIDs, aerr := reopened.AutoArchiveExpiredSessions(ctx, oldTS+9100, 100)
+	if aerr != nil {
+		t.Fatalf("AutoArchiveExpiredSessions: %v", aerr)
+	}
+	if !slices.Equal(archivedIDs, []string{"s-v13-unpinned-idle"}) {
+		t.Fatalf("AutoArchiveExpiredSessions = %v, want [s-v13-unpinned-idle] (pinned sessions must be skipped)", archivedIDs)
+	}
+	var pinnedState string
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT attention_state FROM sessions WHERE id = 's-v13-pin';`).Scan(&pinnedState); qerr != nil {
+		t.Fatalf("query pinned session attention_state after auto-archive: %v", qerr)
+	}
+	if pinnedState != "idle" {
+		t.Fatalf("pinned expired session attention_state = %q, want %q (auto-archive must skip pinned sessions)", pinnedState, "idle")
+	}
+	var peerState string
+	var peerPinned sql.NullInt64
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, pinned_at FROM sessions WHERE id = 's-v13-unpinned-idle';`).Scan(&peerState, &peerPinned); qerr != nil {
+		t.Fatalf("query unpinned peer after auto-archive: %v", qerr)
+	}
+	if peerState != "archived" {
+		t.Fatalf("unpinned expired session attention_state = %q, want %q", peerState, "archived")
+	}
+	if peerPinned.Valid {
+		t.Fatalf("auto-archived unpinned session pinned_at = %d, want NULL", peerPinned.Int64)
 	}
 }
 

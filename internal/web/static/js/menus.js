@@ -7,7 +7,8 @@
     orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
     activeMode, activeUnattended, activeModelID, activeEngineID, activeEffort,
     formatEffortLabel, findModelChoice, availableModelChoices, deriveDraftTitle,
-    lowestQuota, isPhoneViewport, visibleProjectSessionCount, findFlowNode
+    lowestQuota, isPhoneViewport, visibleProjectSessionCount, findFlowNode,
+    isSessionPinned
   } = AceLab;
 
   const SIDEBAR_W_KEY = 'ace_lab_sidebar_w_v1';
@@ -298,6 +299,12 @@
           <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
         </button>`
       : '';
+    const pinnedNow = sess ? isSessionPinned(sess) : false;
+    const pinRow = sess && !isArch
+      ? `<button type="button" class="menu-item" data-action="toggle-pin-session" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico(pinnedNow ? 'pin-filled' : 'pin', 15)}<span>${esc(pinnedNow ? tr('sidebar.unpin_session', 'Unpin session', 'ピン留めを解除') : tr('sidebar.pin_session', 'Pin session', 'セッションをピン留め'))}</span></span>
+        </button>`
+      : '';
     const rewindRow = sess && state.checkpoints && state.checkpoints.length > 0
       ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${latestTurn}">
           <span class="menu-item-left">${ico('rewind', 15)}<span>Rewind checkpoint…</span></span>
@@ -332,6 +339,7 @@
     const html = `
       ${renameRow}
       ${copyIdRow}
+      ${pinRow}
       <button type="button" class="menu-item" data-action="toggle-unattended">
         <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
         <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
@@ -768,6 +776,12 @@
     if (!s) return;
     const isArch = Boolean(s.archived || s.attention_state === 'archived');
     const busy = isSessionBusy(s);
+    const pinnedCtx = isSessionPinned(s);
+    const pinCtxItem = isArch
+      ? ''
+      : `<button type="button" class="menu-item" data-action="toggle-pin-session" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico(pinnedCtx ? 'pin-filled' : 'pin', 15)}<span>${esc(pinnedCtx ? tr('sidebar.unpin_session', 'Unpin session', 'ピン留めを解除') : tr('sidebar.pin_session', 'Pin session', 'セッションをピン留め'))}</span></span>
+      </button>`;
     const html = `
       <button type="button" class="menu-item" data-action="ctx-open-session" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('chat', 15)}<span>Open session</span></span>
@@ -778,6 +792,7 @@
       <button type="button" class="menu-item" data-action="ctx-copy-session-id" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
       </button>
+      ${pinCtxItem}
       <button type="button" class="menu-item" data-action="ctx-toggle-unatt" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('moon', 15)}<span>Toggle Unattended</span></span>
         <span class="${s.unattended_mode ? 'menu-badge-purple' : 'menu-item-meta'}">${s.unattended_mode ? 'ON' : 'OFF'}</span>
@@ -1198,6 +1213,14 @@
       if (!sid) return;
       closePopover(false);
       copyTextToClipboard(sid, tr('session.copied_id', 'Copied session ID', 'セッションIDをコピーしました'));
+    },
+    'toggle-pin-session': (target) => {
+      const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId;
+      if (!sid) return;
+      if (state.popover) closePopover(false);
+      if (typeof AceLab.togglePinSession === 'function') {
+        Promise.resolve(AceLab.togglePinSession(sid)).catch((err) => showToast((err && err.message) || 'Pin update failed', true));
+      }
     },
     'ctx-toggle-unatt': (target) => {
       const sid = target.dataset.sid;
