@@ -352,7 +352,11 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 		} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 			cancelErr = serr
 		}
-		m.publishWorkersUpdated()
+		// The detached driver only affects the published warm-pool counters when it is a
+		// main-lane non-HTTP driver; dedicated-lane and in-process HTTP drivers are excluded.
+		if !isInProcessHTTP(drv, cfg) && normalizeSubprocessLane(cfg.SubprocessLane) == SubprocessLaneMain {
+			m.publishWorkersUpdated()
+		}
 	}
 	for _, p := range toRelease {
 		p.releaseWithCap(capVal)
@@ -440,6 +444,7 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 	var cancels []context.CancelFunc
 	var dones []chan struct{}
 	var detached []detachedSession
+	detachedMainLaneNonHTTP := false
 	for _, ms := range m.sessions {
 		sessions = append(sessions, ms)
 		ms.mu.Lock()
@@ -457,6 +462,10 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 					drivers = append(drivers, ms.driver)
 				}
 				delete(m.driverRefs, ms.driver)
+				// Only main-lane non-HTTP detachments change the published warm-pool counters.
+				if !isInProcessHTTP(ms.driver, ms.cfg) && normalizeSubprocessLane(ms.cfg.SubprocessLane) == SubprocessLaneMain {
+					detachedMainLaneNonHTTP = true
+				}
 			}
 			detached = append(detached, detachedSession{
 				runtimeDir:   ms.cfg.RuntimeDir,
@@ -495,7 +504,7 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 	for _, p := range permitsToRelease {
 		p.releaseWithCap(capVal)
 	}
-	if !markShutdown && len(drivers) > 0 {
+	if !markShutdown && len(drivers) > 0 && detachedMainLaneNonHTTP {
 		m.publishWorkersUpdated()
 	}
 	for _, d := range dones {
@@ -571,6 +580,15 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	// Forked subtasks always run one level below their parent so they may use the
 	// reserved child subprocess slots instead of competing with root-level turns.
 	childCfg.SubprocessDepth = max(1, pcfg.SubprocessDepth+1)
+	// A forked child runs on the shared main lane: inheriting a 1-slot dedicated lane
+	// (auto_title / side_session) from the parent would deadlock the child behind its own
+	// parent's slot. Copy Visibility so the parent's context is never mutated.
+	childCfg.SubprocessLane = SubprocessLaneMain
+	if childCfg.Visibility != nil {
+		v := *childCfg.Visibility
+		v.IsSideSession = false
+		childCfg.Visibility = &v
+	}
 	childCfg = normalizeSessionConfig(childCfg)
 
 	servers := m.buildCanonicalMCPServers(childCfg)
@@ -681,6 +699,9 @@ func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionCon
 	if cfg.SubprocessDepth <= 0 {
 		cfg.SubprocessDepth = 1
 	}
+	// Reviewers never run in a 1-slot dedicated lane: a reviewer spawned from an
+	// auto_title or side_session parent would otherwise deadlock on its own parent's slot.
+	cfg.SubprocessLane = SubprocessLaneMain
 	cfg = normalizeSessionConfig(cfg)
 
 	fallbacks := append([]FallbackCandidate(nil), cfg.Fallbacks...)
@@ -720,6 +741,7 @@ func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionCon
 			}
 			candCfg = applyFallbackCandidate(cfg, fallbacks[idx-1], remaining)
 		}
+		candCfg.SubprocessLane = SubprocessLaneMain
 		candCfg.Profile.EditStrategy.Mode = "read_only"
 		candCfg.Profile.EditStrategy.MaxSingleEditLines = 0
 		candCfg.PolicyContext.EditStrategyMode = "read_only"

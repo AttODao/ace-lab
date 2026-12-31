@@ -373,6 +373,23 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
     - **Subtest C (`/proc/self/fd` Zero-FD-Leak Proof)**: snapshots open descriptor count in `/proc/self/fd` after warmup, runs **5 back-to-back `spawn -> prompt -> StopSession` cycles** (including mid-JSON crash and `SIGKILL` escalation), and asserts post-teardown `/proc/self/fd` count equals pre-run count (**delta `== 0`**).
 - **`TestACPLRUAndIdleTTLWorkerReaper`**:
   - With `MaxWarmWorkers = 2` and injectable `Clock`: spawns `s1`, `s2`, touches `s1`, spawns `s3` $\rightarrow$ LRU `s2` PGID is deterministically reaped (`ESRCH`); advancing fake `Clock` past `IdleTTLSec` (`600s`) reaps `s1` and `s3` (`ActiveWarmWorkers() == 0`, all PIDs `ESRCH`).
+- **`TestDedicatedSubprocessLanesIsolationAndCap`** (`internal/acp/p0_p1_fixes_test.go`):
+  - `MaxConcurrentSubprocesses = 2`, injectable `Clock`, deterministic `lane_stub` driver registry with barrier gates (`0` `time.Sleep`):
+    1. **Main Pool Saturation Baseline**: a depth-0 root turn plus a depth-1 child turn hold both main permits (`subprocessCapLocked() == 2`, main lane `inUse == 2, waiters == 0`).
+    2. **Dedicated Lane Concurrency**: while the main pool stays 100% saturated, a `SubprocessLaneAutoTitle` turn and a `SubprocessLaneSideSession` turn **both** enter `Prompt` concurrently on their own independent dedicated semaphores, and the main lane remains `(inUse=2, waiters=0)`.
+    3. **Cap = 1 Serialization**: a 2nd turn per dedicated lane parks on that lane's own semaphore (`inUse == 1, waiters == 1`) and spawns **no** driver before its permit is granted.
+    4. **Canceled Waiter Cleanup**: a 3rd queued turn per lane is canceled (`context.Canceled`), removed cleanly from that lane's waiter queue (`waiters` drops back to `1`), and never spawns a driver.
+    5. **Full Drain**: releasing the holders lets every queued lane turn acquire its permit and complete (`AssistantText == "lane-ok"`), returning all three lanes (`main`, `auto_title`, `side_session`) to `(inUse=0, waiters=0)`.
+- **`TestDedicatedSubprocessLanePermitReleaseIgnoresMainCap`** (`internal/acp/p0_p1_fixes_test.go`):
+  - With `MaxConcurrentSubprocesses = 6`, each dedicated lane (`auto_title`, `side_session`) resolves to a dedicated 1-slot semaphore whose release capacity is pinned to `dedicatedLaneWarmLimit` (`1`), so releasing a dedicated permit with a large main-lane cap wakes **at most** that lane's own single slot and never grants both queued waiters at once.
+- **`TestDedicatedSubprocessLaneWarmLRUIsolationAndReapIdle`** (`internal/acp/p0_p1_fixes_test.go`):
+  - `MaxWarmWorkers = 1`, `IdleTTLSec = 60s`, injectable `Clock`:
+    1. **Cross-Lane Warm Safety**: a `side_session` turn and an `auto_title` turn each leave the main-lane warm driver alive, attached, and unclosed, while `ActiveWarmWorkers()` stays `1` (dedicated-lane drivers never inflate the main count).
+    2. **Per-Lane Warm LRU (`== 1`)**: a 2nd `side_session` turn evicts that lane's own idle driver (`closeCalls == 1`, detached) and never the main-lane warm driver.
+    3. **Cross-Lane `ReapIdle()`**: advancing the fake `Clock` past `IdleTTLSec` reaps **all** idle drivers (`ReapIdle() == 3` across main, `auto_title`, and `side_session`) leaving `ActiveWarmWorkers() == 0`.
+- **`TestDedicatedSubprocessLaneNormalizeAndFallback`** (`internal/acp/p0_p1_fixes_test.go`):
+  1. **Lane Normalization Contract**: `normalizeSessionConfig` infers `SubprocessLaneSideSession` from `Visibility.IsSideSession` (cloning the caller's `Visibility` struct), trims/case-folds explicit lane values (`"  AUTO_TITLE "` $\to$ `auto_title`, `"Side_Session"` $\to$ `side_session`), maps unknown lane values (`"warm_pool"`) back to `SubprocessLaneMain`, and never rewrites an explicitly requested dedicated lane.
+  2. **Fallback Lane Preservation**: an `openai_http` primary failing over to an `acp_stdio` fallback keeps its dedicated lane (`1` permit held in that lane, `0` touched on the saturated main pool), completes the fallback turn (`FallbackIndex == 1`), releases the dedicated permit, and restores the pristine primary config (lane, engine, fallbacks).
 
 ---
 
@@ -473,6 +490,12 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
   - Full `server.Handler` via `httptest.NewServer` + real `core.db` + `ace-fake-acp`.
   - `POST /api/v1/sessions` (`primary_project_id: null`) -> `201` (`monogram: "GN"`), `GET /api/v1/sessions/{id}` -> `200`, `PATCH /api/v1/sessions/{id}` renames title & syncs FTS5, `PATCH /api/v1/sessions/{id}/project` promotes to `"PF"` (importing regular scratch files into `<worktree>/.ace-scratch-imported/` while skipping symlinks, removing old `scratch/<id>`, rewriting `events_fts` atomically; `409` while `running`/`waiting_exec`, `422` on `PF -> null` / `PF -> DF`), `DELETE /api/v1/sessions/{id}` cascades cleanly AND removes `<dataDir>/scratch/<id>` on disk.
   - Verifies `?include_archive=true` queries a separate Read-Only `*sql.DB` pool (`file:<archive_db_path>?mode=ro&immutable=1&_pragma=query_only(1)`) safely across 20 concurrent requests (`-race`) with zero cross-connection `ATTACH` leaks.
+- **`TestSideSessionAndAutoTitleDedicatedSubprocessLanes`** (`internal/server/side_session_autotitle_test.go`):
+  - Real `core.db` + `MaxConcurrentSubprocesses = 2` (1 top-level depth-0 slot + 1 child-reserved slot) with an instrumented driver recording per-lane prompt entries/in-flight concurrency and gate-ordered milestones, asserting server wiring rather than manager internals:
+    1. **Main Pool Saturation**: an interactive depth-0 turn (`SubprocessLaneMain`) plus a depth-1 child turn hold both main slots (`activeCount(main) == 2`, peak main concurrency `2`).
+    2. **Dedicated Lane Isolation**: while the main pool stays saturated, `runAutoTitle` (`SubprocessLaneAutoTitle`) and an HTTP-dispatched side-session turn (`POST /api/v1/sessions/{id}/messages`, `SubprocessLaneSideSession`) both enter `Prompt` and finish (title `Lane Title Alpha` persisted), with main-lane peak concurrency still `2`, proving neither dedicated lane took a main permit.
+    3. **Per-Lane Cap = 1 Serialization**: a second parent's side-session turn queues behind the running one (`entryCount(side) == 2`, `activeCount(side) == 1`) and enters `Prompt` only after it releases; two queued auto-title runs serialize the same way (`maxConcurrency(auto_title) == 1`) and persist `Lane Title Beta` / `Lane Title Gamma`.
+    4. **Clean Shutdown**: after reopening the main gates, all lanes drain to `0` in-flight prompts, zero `error` events are recorded, the server reports zero errors, `bgWG.Wait()` returns, and the goroutine count returns to the pre-test baseline.
 - **`TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit`**:
   - Enforces strict server sequence **(Lookup $\rightarrow$ Server `quick_replies` Auth $\rightarrow$ Policy Check #2 BEFORE CAS $\rightarrow$ Atomic SQLite CAS $\rightarrow$ Direct Non-Shell `exec`)**:
     1. **Cross-Session IDOR**: posting Session B's `card_id` to `/api/v1/sessions/{sA}/handoff-reply` $\rightarrow$ **`404 Not Found`**, Session B's card stays **`"pending"`**, **`probeRuns.Load() == 0`**.

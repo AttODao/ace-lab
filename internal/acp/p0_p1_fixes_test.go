@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -6658,6 +6659,792 @@ func TestRunTurnAutoContinuesEmptyPostToolSubprocessTurn(t *testing.T) {
 		texts, _, _ := drv.snapshot()
 		if len(texts) != 1 {
 			t.Fatalf("prompt calls = %d, want 1 (no continuation may be issued after cancellation)", len(texts))
+		}
+	})
+}
+
+// laneTestDriver is a deterministic EngineDriver used by the dedicated subprocess lane
+// regression tests. Prompt signals that it started and then parks until the test releases
+// it or the turn context is canceled, so concurrency accounting is asserted with channels
+// and atomics only (zero sleeps, no wall-clock dependence).
+type laneTestDriver struct {
+	mu          sync.Mutex
+	clock       config.Clock
+	lastUsed    time.Time
+	alive       atomic.Bool
+	acpSID      string
+	prompts     atomic.Int32
+	closes      atomic.Int32
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	releaseOnce sync.Once
+}
+
+var _ driverHealthChecker = (*laneTestDriver)(nil)
+
+func newLaneTestDriver(clock config.Clock, sid string) *laneTestDriver {
+	d := &laneTestDriver{
+		clock:   clock,
+		acpSID:  sid,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	if clock != nil {
+		d.lastUsed = clock.Now()
+	}
+	d.alive.Store(true)
+	return d
+}
+
+func (d *laneTestDriver) PID() int            { return 0 }
+func (d *laneTestDriver) Alive() bool         { return d.alive.Load() }
+func (d *laneTestDriver) LastUsed() time.Time { d.mu.Lock(); defer d.mu.Unlock(); return d.lastUsed }
+func (d *laneTestDriver) Touch() {
+	d.mu.Lock()
+	if d.clock != nil {
+		d.lastUsed = d.clock.Now()
+	}
+	d.mu.Unlock()
+}
+func (d *laneTestDriver) NewSession(_ context.Context, _ DriverSessionParams) (string, error) {
+	return d.acpSID, nil
+}
+func (d *laneTestDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *laneTestDriver) ForkSession(_ context.Context, _ DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *laneTestDriver) Prompt(ctx context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+	d.prompts.Add(1)
+	d.startOnce.Do(func() { close(d.started) })
+	select {
+	case <-d.release:
+	case <-ctx.Done():
+		return SessionPromptResult{}, ctx.Err()
+	}
+	return SessionPromptResult{Text: "lane-ok", StopReason: "end_turn"}, nil
+}
+func (d *laneTestDriver) Steer(_ context.Context, _, _ string) (bool, error) { return false, nil }
+func (d *laneTestDriver) CancelSession(_ string) error                       { return nil }
+func (d *laneTestDriver) Close() {
+	d.alive.Store(false)
+	d.closes.Add(1)
+}
+
+// promptStarted reports whether Prompt has been entered at least once.
+func (d *laneTestDriver) promptStarted() bool {
+	if d == nil {
+		return false
+	}
+	select {
+	case <-d.started:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseTurn unblocks a parked Prompt call exactly once.
+func (d *laneTestDriver) releaseTurn() {
+	if d == nil {
+		return
+	}
+	d.releaseOnce.Do(func() { close(d.release) })
+}
+
+// laneDriverRegistry hands out laneTestDriver instances keyed by session ID and records the
+// lane each session spawned with, so tests can assert that queued turns never spawn drivers.
+type laneDriverRegistry struct {
+	mu      sync.Mutex
+	byID    map[string]*laneTestDriver
+	lanes   map[string]SubprocessLane
+	spawns  []string
+	onSpawn func(cfg SessionConfig)
+}
+
+func newLaneDriverRegistry() *laneDriverRegistry {
+	return &laneDriverRegistry{
+		byID:  make(map[string]*laneTestDriver),
+		lanes: make(map[string]SubprocessLane),
+	}
+}
+
+func (r *laneDriverRegistry) factory(clock config.Clock) DriverFactory {
+	return func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+		d := newLaneTestDriver(clock, cfg.SessionID+"-acp")
+		r.mu.Lock()
+		r.byID[cfg.SessionID] = d
+		r.lanes[cfg.SessionID] = cfg.SubprocessLane
+		r.spawns = append(r.spawns, cfg.SessionID)
+		hook := r.onSpawn
+		r.mu.Unlock()
+		if hook != nil {
+			hook(cfg)
+		}
+		return d, nil
+	}
+}
+
+func (r *laneDriverRegistry) get(sid string) *laneTestDriver {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.byID[sid]
+}
+
+func (r *laneDriverRegistry) spawned(sid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.byID[sid]
+	return ok
+}
+
+func (r *laneDriverRegistry) laneOf(sid string) (SubprocessLane, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	lane, ok := r.lanes[sid]
+	return lane, ok
+}
+
+func (r *laneDriverRegistry) setOnSpawn(fn func(cfg SessionConfig)) {
+	r.mu.Lock()
+	r.onSpawn = fn
+	r.mu.Unlock()
+}
+
+func (r *laneDriverRegistry) releaseTurn(sid string) { r.get(sid).releaseTurn() }
+
+// laneSemState returns the semaphore backing lane plus its live in-use and waiter counts.
+func laneSemState(mgr *WorkerManager, lane SubprocessLane) (sem *subprocessSemaphore, inUse, waiters int) {
+	mgr.mu.Lock()
+	switch normalizeSubprocessLane(lane) {
+	case SubprocessLaneAutoTitle:
+		sem = mgr.autoTitleSem
+	case SubprocessLaneSideSession:
+		sem = mgr.sideSessionSem
+	default:
+		sem = mgr.subprocSem
+	}
+	mgr.mu.Unlock()
+	if sem == nil {
+		return nil, 0, 0
+	}
+	sem.mu.Lock()
+	defer sem.mu.Unlock()
+	return sem, sem.inUse, len(sem.waiters)
+}
+
+// waitForLaneState polls cond, yielding to runnable goroutines between checks. It never
+// sleeps, so the fake clock stays the only time source for the code under test.
+func waitForLaneState(t *testing.T, label string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", label)
+		}
+		runtime.Gosched()
+	}
+}
+
+type laneTurnResult struct {
+	sid string
+	res TurnResult
+	err error
+}
+
+func awaitLaneTurn(t *testing.T, ch <-chan laneTurnResult, label string) laneTurnResult {
+	t.Helper()
+	select {
+	case out := <-ch:
+		return out
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+		return laneTurnResult{}
+	}
+}
+
+// laneSemExpect asserts the live in-use and waiter counts of lane's semaphore.
+func laneSemExpect(t *testing.T, mgr *WorkerManager, lane SubprocessLane, wantInUse, wantWaiters int) {
+	t.Helper()
+	sem, inUse, waiters := laneSemState(mgr, lane)
+	if sem == nil {
+		t.Fatalf("lane %q semaphore was never created", lane)
+	}
+	if inUse != wantInUse || waiters != wantWaiters {
+		t.Fatalf("lane %q semaphore = (inUse=%d, waiters=%d), want (%d, %d)", lane, inUse, waiters, wantInUse, wantWaiters)
+	}
+}
+
+// TestDedicatedSubprocessLanesIsolationAndCap proves that the dedicated auto_title and
+// side_session lanes run independently of a fully saturated shared main pool, enforce their
+// own 1-slot cap, drop canceled waiters cleanly, and drain back to zero when released.
+func TestDedicatedSubprocessLanesIsolationAndCap(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC))
+	reg := newLaneDriverRegistry()
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithMaxConcurrentSubprocesses(2),
+		WithManagerLimits(4, 5*time.Minute, 60*time.Second, time.Second, time.Second),
+		WithDriverFactory("lane_stub", reg.factory(fc)),
+	)
+	defer mgr.Shutdown(ctx)
+
+	register := func(sid string, depth int, lane SubprocessLane) {
+		t.Helper()
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:       sid,
+			EngineID:        "eng-lane",
+			EngineSpec:      config.EngineSpec{Kind: "lane_stub"},
+			ModelID:         "m-lane",
+			RoleID:          config.RoleImplementer,
+			Profile:         defaultProfile(),
+			WorktreePath:    worktree,
+			RuntimeDir:      runtimeDir,
+			SubprocessDepth: depth,
+			SubprocessLane:  lane,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+	}
+	startTurn := func(turnCtx context.Context, sid string) <-chan laneTurnResult {
+		ch := make(chan laneTurnResult, 1)
+		go func() {
+			res, err := mgr.RunTurn(turnCtx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "lane " + sid})
+			ch <- laneTurnResult{sid: sid, res: res, err: err}
+		}()
+		return ch
+	}
+	waitStarted := func(sid string) {
+		t.Helper()
+		waitForLaneState(t, "Prompt start for "+sid, func() bool { return reg.get(sid).promptStarted() })
+	}
+
+	const (
+		mainRoot  = "s-lane-main-root"
+		mainChild = "s-lane-main-child"
+		at1       = "s-lane-auto-title-1"
+		at2       = "s-lane-auto-title-2"
+		at3       = "s-lane-auto-title-3"
+		side1     = "s-lane-side-session-1"
+		side2     = "s-lane-side-session-2"
+		side3     = "s-lane-side-session-3"
+	)
+
+	// 1. Saturate the shared main pool: one depth-0 root turn plus one depth-1 child turn.
+	register(mainRoot, 0, SubprocessLaneMain)
+	register(mainChild, 1, SubprocessLaneMain)
+	rootDone := startTurn(ctx, mainRoot)
+	waitStarted(mainRoot)
+	childDone := startTurn(ctx, mainChild)
+	waitStarted(mainChild)
+	laneSemExpect(t, mgr, SubprocessLaneMain, 2, 0)
+	mgr.mu.Lock()
+	mainCap := mgr.subprocessCapLocked()
+	mgr.mu.Unlock()
+	if mainCap != 2 {
+		t.Fatalf("main subprocess cap = %d, want 2", mainCap)
+	}
+
+	// 2. Both dedicated lanes start and enter Prompt while the main pool is 100% saturated.
+	register(at1, 0, SubprocessLaneAutoTitle)
+	register(side1, 0, SubprocessLaneSideSession)
+	at1Done := startTurn(ctx, at1)
+	side1Done := startTurn(ctx, side1)
+	waitStarted(at1)
+	waitStarted(side1)
+	laneSemExpect(t, mgr, SubprocessLaneAutoTitle, 1, 0)
+	laneSemExpect(t, mgr, SubprocessLaneSideSession, 1, 0)
+	laneSemExpect(t, mgr, SubprocessLaneMain, 2, 0)
+
+	// 3. A 2nd turn per dedicated lane parks on that lane's own semaphore (cap == 1) and must
+	// not spawn a driver before its permit is granted.
+	register(at2, 0, SubprocessLaneAutoTitle)
+	register(side2, 0, SubprocessLaneSideSession)
+	at2Done := startTurn(ctx, at2)
+	side2Done := startTurn(ctx, side2)
+	waitForLaneState(t, "auto_title waiter registration", func() bool {
+		_, inUse, waiters := laneSemState(mgr, SubprocessLaneAutoTitle)
+		return inUse == 1 && waiters == 1
+	})
+	waitForLaneState(t, "side_session waiter registration", func() bool {
+		_, inUse, waiters := laneSemState(mgr, SubprocessLaneSideSession)
+		return inUse == 1 && waiters == 1
+	})
+	if reg.spawned(at2) || reg.spawned(side2) {
+		t.Fatal("queued dedicated-lane turns spawned a driver before their permit was granted")
+	}
+
+	// 4. A 3rd queue slot per dedicated lane is canceled and must be removed cleanly.
+	register(at3, 0, SubprocessLaneAutoTitle)
+	register(side3, 0, SubprocessLaneSideSession)
+	at3Ctx, at3Cancel := context.WithCancel(ctx)
+	side3Ctx, side3Cancel := context.WithCancel(ctx)
+	defer at3Cancel()
+	defer side3Cancel()
+	at3Done := startTurn(at3Ctx, at3)
+	side3Done := startTurn(side3Ctx, side3)
+	waitForLaneState(t, "second auto_title waiter", func() bool {
+		_, _, waiters := laneSemState(mgr, SubprocessLaneAutoTitle)
+		return waiters == 2
+	})
+	waitForLaneState(t, "second side_session waiter", func() bool {
+		_, _, waiters := laneSemState(mgr, SubprocessLaneSideSession)
+		return waiters == 2
+	})
+	at3Cancel()
+	side3Cancel()
+	for _, tc := range []struct {
+		ch  <-chan laneTurnResult
+		lbl string
+	}{{at3Done, "canceled auto_title waiter"}, {side3Done, "canceled side_session waiter"}} {
+		out := awaitLaneTurn(t, tc.ch, tc.lbl)
+		if !errors.Is(out.err, context.Canceled) {
+			t.Fatalf("%s RunTurn err = %v, want context.Canceled", tc.lbl, out.err)
+		}
+	}
+	laneSemExpect(t, mgr, SubprocessLaneAutoTitle, 1, 1)
+	laneSemExpect(t, mgr, SubprocessLaneSideSession, 1, 1)
+	if reg.spawned(at3) || reg.spawned(side3) {
+		t.Fatal("canceled dedicated-lane waiters spawned a driver")
+	}
+
+	// 5. Releasing the holders lets every queued turn acquire its permit and complete.
+	for _, sid := range []string{mainRoot, mainChild, at1, side1} {
+		reg.releaseTurn(sid)
+	}
+	waitStarted(at2)
+	waitStarted(side2)
+	reg.releaseTurn(at2)
+	reg.releaseTurn(side2)
+	for _, tc := range []struct {
+		ch  <-chan laneTurnResult
+		lbl string
+	}{
+		{rootDone, mainRoot}, {childDone, mainChild}, {at1Done, at1},
+		{side1Done, side1}, {at2Done, at2}, {side2Done, side2},
+	} {
+		out := awaitLaneTurn(t, tc.ch, tc.lbl+" turn completion")
+		if out.err != nil {
+			t.Fatalf("%s RunTurn err = %v, want nil", tc.lbl, out.err)
+		}
+		if out.res.AssistantText != "lane-ok" {
+			t.Fatalf("%s AssistantText = %q, want lane-ok", tc.lbl, out.res.AssistantText)
+		}
+	}
+	for _, lane := range []SubprocessLane{SubprocessLaneMain, SubprocessLaneAutoTitle, SubprocessLaneSideSession} {
+		laneSemExpect(t, mgr, lane, 0, 0)
+	}
+}
+
+// TestDedicatedSubprocessLanePermitReleaseIgnoresMainCap proves that releasing a dedicated
+// lane permit wakes at most the lane's own single slot even when the caller passes a large
+// main-lane capacity, so both queued waiters are never granted at once.
+func TestDedicatedSubprocessLanePermitReleaseIgnoresMainCap(t *testing.T) {
+	const mainCap = 6
+	for _, lane := range []SubprocessLane{SubprocessLaneAutoTitle, SubprocessLaneSideSession} {
+		t.Run(string(lane), func(t *testing.T) {
+			ctx := context.Background()
+			mgr := NewWorkerManager(WithMaxConcurrentSubprocesses(mainCap))
+			defer mgr.Shutdown(ctx)
+
+			sem, laneCap := mgr.subprocessSemAndCapForLane(lane)
+			if laneCap != dedicatedLaneWarmLimit {
+				t.Fatalf("lane %q release cap = %d, want %d", lane, laneCap, dedicatedLaneWarmLimit)
+			}
+			if sem == nil || !sem.dedicated || sem.maxTotal != 1 {
+				t.Fatalf("lane %q semaphore = %+v, want a dedicated 1-slot semaphore", lane, sem)
+			}
+
+			holder, err := mgr.acquireSubprocessPermitHandle(ctx, 0, lane)
+			if err != nil {
+				t.Fatalf("holder acquire: %v", err)
+			}
+			laneSemExpect(t, mgr, lane, 1, 0)
+
+			type laneAcquire struct {
+				permit *subprocPermit
+				err    error
+			}
+			results := make(chan laneAcquire, 2)
+			waitCtx, cancelWaiters := context.WithCancel(ctx)
+			defer cancelWaiters()
+			for i := 0; i < 2; i++ {
+				go func() {
+					p, aerr := mgr.acquireSubprocessPermitHandle(waitCtx, 0, lane)
+					results <- laneAcquire{permit: p, err: aerr}
+				}()
+			}
+			waitForLaneState(t, "two queued waiters", func() bool {
+				_, inUse, waiters := laneSemState(mgr, lane)
+				return inUse == 1 && waiters == 2
+			})
+
+			// Releasing with the main-lane cap must still grant only one waiter.
+			if !holder.releaseWithCap(mainCap) {
+				t.Fatal("holder.releaseWithCap = false, want true")
+			}
+			if holder.releaseWithCap(mainCap) {
+				t.Fatal("second holder.releaseWithCap = true, want false")
+			}
+			laneSemExpect(t, mgr, lane, 1, 1)
+
+			var first laneAcquire
+			select {
+			case first = <-results:
+			case <-time.After(15 * time.Second):
+				t.Fatal("timed out waiting for the single woken waiter")
+			}
+			if first.err != nil || first.permit == nil {
+				t.Fatalf("woken waiter = (permit=%v, err=%v), want a granted permit", first.permit, first.err)
+			}
+			laneSemExpect(t, mgr, lane, 1, 1)
+
+			// The remaining waiter is serviced only after the granted permit is released.
+			if !first.permit.releaseWithCap(mainCap) {
+				t.Fatal("first waiter releaseWithCap = false, want true")
+			}
+			var second laneAcquire
+			select {
+			case second = <-results:
+			case <-time.After(15 * time.Second):
+				t.Fatal("timed out waiting for the second waiter after the granted permit was released")
+			}
+			if second.err != nil || second.permit == nil {
+				t.Fatalf("second waiter = (permit=%v, err=%v), want a granted permit", second.permit, second.err)
+			}
+			laneSemExpect(t, mgr, lane, 1, 0)
+			if !second.permit.releaseWithCap(mainCap) {
+				t.Fatal("second waiter releaseWithCap = false, want true")
+			}
+			laneSemExpect(t, mgr, lane, 0, 0)
+		})
+	}
+}
+
+// TestDedicatedSubprocessLaneWarmLRUIsolationAndReapIdle proves that each dedicated lane
+// owns an isolated warm-driver budget of dedicatedLaneWarmLimit (== 1), that evicting an
+// idle dedicated driver never touches the main warm driver, and that ReapIdle reclaims all
+// idle drivers across every lane once idleTTL elapses on the fake clock.
+func TestDedicatedSubprocessLaneWarmLRUIsolationAndReapIdle(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	const idleTTL = 60 * time.Second
+	fc := config.NewFakeClock(time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC))
+
+	var spawnMu sync.Mutex
+	bySID := make(map[string]*healthFakeDriver)
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithManagerLimits(1, idleTTL, 60*time.Second, time.Second, time.Second),
+		WithDriverFactory("lane_stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			d := newHealthFakeDriver(fc, cfg, cfg.SessionID+"-acp")
+			spawnMu.Lock()
+			bySID[cfg.SessionID] = d
+			spawnMu.Unlock()
+			return d, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	driverFor := func(sid string) *healthFakeDriver {
+		spawnMu.Lock()
+		defer spawnMu.Unlock()
+		return bySID[sid]
+	}
+	register := func(sid string, lane SubprocessLane) {
+		t.Helper()
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:      sid,
+			EngineID:       "eng-lane",
+			EngineSpec:     config.EngineSpec{Kind: "lane_stub"},
+			ModelID:        "m-lane",
+			RoleID:         config.RoleImplementer,
+			Profile:        defaultProfile(),
+			WorktreePath:   worktree,
+			RuntimeDir:     runtimeDir,
+			SubprocessLane: lane,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+	}
+	runTurn := func(sid string) {
+		t.Helper()
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm " + sid}); err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+	}
+	attached := func(sid string) EngineDriver {
+		t.Helper()
+		ms, err := mgr.getSession(sid)
+		if err != nil {
+			t.Fatalf("getSession(%s): %v", sid, err)
+		}
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		return ms.driver
+	}
+	closeCalls := func(d *healthFakeDriver) int {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.closeCalls
+	}
+
+	const (
+		mainSID = "s-warm-main"
+		sideOne = "s-warm-side-1"
+		sideTwo = "s-warm-side-2"
+		atSID   = "s-warm-auto-title"
+	)
+
+	// 1. Warm one main-lane driver.
+	register(mainSID, SubprocessLaneMain)
+	runTurn(mainSID)
+	mainDrv := driverFor(mainSID)
+	if mainDrv == nil || mgr.ActiveWarmWorkers() != 1 {
+		t.Fatalf("after main turn: driver=%v ActiveWarmWorkers=%d, want a driver and 1", mainDrv, mgr.ActiveWarmWorkers())
+	}
+
+	// 2. A side_session turn leaves the main warm driver untouched.
+	fc.Advance(time.Second)
+	register(sideOne, SubprocessLaneSideSession)
+	runTurn(sideOne)
+	sideOneDrv := driverFor(sideOne)
+	if !mainDrv.Alive() || closeCalls(mainDrv) != 0 || attached(mainSID) != EngineDriver(mainDrv) {
+		t.Fatalf("main driver disturbed by side_session turn: alive=%v closes=%d", mainDrv.Alive(), closeCalls(mainDrv))
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers after side_session turn = %d, want 1 (dedicated drivers excluded)", got)
+	}
+
+	// 3. An auto_title turn keeps both the main and the side_session driver alive.
+	fc.Advance(time.Second)
+	register(atSID, SubprocessLaneAutoTitle)
+	runTurn(atSID)
+	atDrv := driverFor(atSID)
+	if !mainDrv.Alive() || !sideOneDrv.Alive() {
+		t.Fatalf("warm drivers after auto_title turn: mainAlive=%v sideOneAlive=%v, want both true", mainDrv.Alive(), sideOneDrv.Alive())
+	}
+	if attached(mainSID) != EngineDriver(mainDrv) || attached(sideOne) != EngineDriver(sideOneDrv) || attached(atSID) != EngineDriver(atDrv) {
+		t.Fatal("auto_title turn changed driver attachment of another lane")
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers after auto_title turn = %d, want 1", got)
+	}
+
+	// 4. A 2nd side_session turn evicts the idle 1st side_session driver (lane budget == 1)
+	// while the main warm driver stays alive and attached.
+	fc.Advance(time.Second)
+	register(sideTwo, SubprocessLaneSideSession)
+	runTurn(sideTwo)
+	sideTwoDrv := driverFor(sideTwo)
+	if sideTwoDrv == nil {
+		t.Fatal("second side_session turn spawned no driver")
+	}
+	if sideOneDrv.Alive() || closeCalls(sideOneDrv) != 1 {
+		t.Fatalf("idle side_session driver = (alive=%v, closes=%d), want (false, 1)", sideOneDrv.Alive(), closeCalls(sideOneDrv))
+	}
+	if attached(sideOne) != nil {
+		t.Fatal("evicted side_session driver stayed attached to its session")
+	}
+	if !mainDrv.Alive() || closeCalls(mainDrv) != 0 || attached(mainSID) != EngineDriver(mainDrv) {
+		t.Fatalf("main warm driver disturbed by dedicated-lane LRU eviction: alive=%v closes=%d", mainDrv.Alive(), closeCalls(mainDrv))
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers after dedicated-lane eviction = %d, want 1", got)
+	}
+
+	// 5. ReapIdle reclaims every idle driver across main and dedicated lanes.
+	fc.Advance(idleTTL + time.Second)
+	if reaped := mgr.ReapIdle(); reaped != 3 {
+		t.Fatalf("ReapIdle = %d, want 3 (main, auto_title and side_session drivers)", reaped)
+	}
+	for _, sid := range []string{mainSID, atSID, sideTwo} {
+		if d := attached(sid); d != nil {
+			t.Fatalf("session %s still has an attached driver after ReapIdle", sid)
+		}
+	}
+	if mainDrv.Alive() || atDrv.Alive() || sideTwoDrv.Alive() {
+		t.Fatalf("reaped drivers still alive: main=%v auto_title=%v side_session=%v", mainDrv.Alive(), atDrv.Alive(), sideTwoDrv.Alive())
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers after ReapIdle = %d, want 0", got)
+	}
+}
+
+// TestDedicatedSubprocessLaneNormalizeAndFallback pins the lane normalization contract and
+// proves that an openai_http primary failing over to an acp_stdio fallback keeps the
+// dedicated lane, so the fallback turn still succeeds while the main pool is saturated.
+func TestDedicatedSubprocessLaneNormalizeAndFallback(t *testing.T) {
+	t.Run("normalizeSessionConfig infers and clamps lanes", func(t *testing.T) {
+		vis := &mcp.ToolVisibilityContext{IsSideSession: true}
+		side := normalizeSessionConfig(SessionConfig{SessionID: "s-norm-side", Visibility: vis})
+		if side.SubprocessLane != SubprocessLaneSideSession {
+			t.Fatalf("side-session inference lane = %q, want %q", side.SubprocessLane, SubprocessLaneSideSession)
+		}
+		if side.Visibility == vis {
+			t.Fatal("normalizeSessionConfig must clone the caller's Visibility struct")
+		}
+		if got := normalizeSessionConfig(SessionConfig{SessionID: "s-norm-trim", SubprocessLane: SubprocessLane("  AUTO_TITLE ")}).SubprocessLane; got != SubprocessLaneAutoTitle {
+			t.Fatalf("trimmed auto_title lane = %q, want %q", got, SubprocessLaneAutoTitle)
+		}
+		if got := normalizeSessionConfig(SessionConfig{SessionID: "s-norm-side-explicit", SubprocessLane: SubprocessLane("Side_Session")}).SubprocessLane; got != SubprocessLaneSideSession {
+			t.Fatalf("explicit side_session lane = %q, want %q", got, SubprocessLaneSideSession)
+		}
+		if got := normalizeSessionConfig(SessionConfig{SessionID: "s-norm-unknown", SubprocessLane: SubprocessLane("warm_pool")}).SubprocessLane; got != SubprocessLaneMain {
+			t.Fatalf("unknown lane = %q, want %q (main)", got, SubprocessLaneMain)
+		}
+		// An explicitly requested dedicated lane is never rewritten by the side-session inference.
+		keep := normalizeSessionConfig(SessionConfig{
+			SessionID:      "s-norm-keep",
+			SubprocessLane: SubprocessLaneAutoTitle,
+			Visibility:     &mcp.ToolVisibilityContext{IsSideSession: true},
+		})
+		if keep.SubprocessLane != SubprocessLaneAutoTitle {
+			t.Fatalf("explicit auto_title lane with side-session visibility = %q, want %q", keep.SubprocessLane, SubprocessLaneAutoTitle)
+		}
+	})
+
+	t.Run("openai_http primary falls back to acp_stdio on a dedicated lane", func(t *testing.T) {
+		for _, lane := range []SubprocessLane{SubprocessLaneAutoTitle, SubprocessLaneSideSession} {
+			t.Run(string(lane), func(t *testing.T) {
+				ctx := context.Background()
+				_, runtimeDir, worktree := newIsolatedEnv(t)
+				fc := config.NewFakeClock(time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC))
+
+				var primaryHits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					primaryHits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					if _, err := w.Write([]byte(`{"error":{"message":"primary endpoint rejected the request","type":"invalid_request_error"}}`)); err != nil {
+						t.Errorf("write primary error body: %v", err)
+					}
+				}))
+				defer srv.Close()
+
+				reg := newLaneDriverRegistry()
+				mgr := NewWorkerManager(
+					WithClock(fc),
+					WithOpenAIHTTPClient(srv.Client()),
+					WithMaxConcurrentSubprocesses(2),
+					WithManagerLimits(4, 5*time.Minute, 60*time.Second, time.Second, time.Second),
+					WithDriverFactory("lane_stub", reg.factory(fc)),
+				)
+				defer mgr.Shutdown(ctx)
+
+				// Saturate the shared main pool with a depth-0 root and a depth-1 child turn.
+				holdMain := func(sid string, depth int) <-chan laneTurnResult {
+					t.Helper()
+					if err := mgr.RegisterSession(SessionConfig{
+						SessionID:       sid,
+						EngineID:        "eng-lane",
+						EngineSpec:      config.EngineSpec{Kind: "lane_stub"},
+						ModelID:         "m-lane",
+						RoleID:          config.RoleImplementer,
+						Profile:         defaultProfile(),
+						WorktreePath:    worktree,
+						RuntimeDir:      runtimeDir,
+						SubprocessDepth: depth,
+					}); err != nil {
+						t.Fatalf("RegisterSession(%s): %v", sid, err)
+					}
+					ch := make(chan laneTurnResult, 1)
+					go func() {
+						res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hold main " + sid})
+						ch <- laneTurnResult{sid: sid, res: res, err: err}
+					}()
+					waitForLaneState(t, "Prompt start for "+sid, func() bool { return reg.get(sid).promptStarted() })
+					return ch
+				}
+				rootDone := holdMain("s-fb-main-root", 0)
+				childDone := holdMain("s-fb-main-child", 1)
+				laneSemExpect(t, mgr, SubprocessLaneMain, 2, 0)
+
+				const fbSID = "s-fb-dedicated-lane"
+				if err := mgr.RegisterSession(SessionConfig{
+					SessionID:      fbSID,
+					EngineID:       "eng-openai",
+					EngineSpec:     config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+					ModelID:        "m-primary",
+					RoleID:         config.RoleImplementer,
+					Profile:        defaultProfile(),
+					WorktreePath:   worktree,
+					RuntimeDir:     runtimeDir,
+					SubprocessLane: lane,
+					Fallbacks: []FallbackCandidate{{
+						EngineID:   "eng-fallback",
+						EngineSpec: config.EngineSpec{Kind: "lane_stub"},
+						ModelID:    "m-fallback",
+						Profile:    defaultProfile(),
+					}},
+				}); err != nil {
+					t.Fatalf("RegisterSession(%s): %v", fbSID, err)
+				}
+				fbDone := make(chan laneTurnResult, 1)
+				go func() {
+					res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: fbSID, TurnSeq: 1, UserPrompt: "fallback on dedicated lane"})
+					fbDone <- laneTurnResult{sid: fbSID, res: res, err: err}
+				}()
+				waitForLaneState(t, "fallback Prompt start", func() bool { return reg.get(fbSID).promptStarted() })
+
+				// The fallback candidate kept the dedicated lane, holds that lane's permit, and
+				// never touched the fully saturated shared main pool.
+				if got, ok := reg.laneOf(fbSID); !ok || got != lane {
+					t.Fatalf("fallback candidate lane = %q (spawned=%v), want %q", got, ok, lane)
+				}
+				laneSemExpect(t, mgr, lane, 1, 0)
+				laneSemExpect(t, mgr, SubprocessLaneMain, 2, 0)
+				reg.releaseTurn(fbSID)
+
+				out := awaitLaneTurn(t, fbDone, "fallback turn completion")
+				if out.err != nil {
+					t.Fatalf("RunTurn err = %v, want nil after the openai_http primary failed", out.err)
+				}
+				if out.res.FallbackIndex != 1 || out.res.EngineID != "eng-fallback" || out.res.ModelID != "m-fallback" {
+					t.Fatalf("fallback result = (index=%d engine=%q model=%q), want (1, eng-fallback, m-fallback)",
+						out.res.FallbackIndex, out.res.EngineID, out.res.ModelID)
+				}
+				if out.res.AssistantText != "lane-ok" {
+					t.Fatalf("fallback AssistantText = %q, want lane-ok", out.res.AssistantText)
+				}
+				if primaryHits.Load() == 0 {
+					t.Fatal("openai_http primary was never attempted")
+				}
+
+				// The dedicated permit is released and the pristine primary config (lane included)
+				// is restored after the fallback turn.
+				laneSemExpect(t, mgr, lane, 0, 0)
+				ms, gerr := mgr.getSession(fbSID)
+				if gerr != nil {
+					t.Fatalf("getSession(%s): %v", fbSID, gerr)
+				}
+				ms.mu.Lock()
+				restoredLane, restoredEngine := ms.cfg.SubprocessLane, ms.cfg.EngineID
+				restoredFallbacks := len(ms.cfg.Fallbacks)
+				ms.mu.Unlock()
+				if restoredLane != lane || restoredEngine != "eng-openai" || restoredFallbacks != 1 {
+					t.Fatalf("post-fallback session cfg = (lane=%q engine=%q fallbacks=%d), want (%q, eng-openai, 1)",
+						restoredLane, restoredEngine, restoredFallbacks, lane)
+				}
+
+				// Release the main holders so the manager drains cleanly.
+				reg.releaseTurn("s-fb-main-root")
+				reg.releaseTurn("s-fb-main-child")
+				for _, tc := range []struct {
+					ch  <-chan laneTurnResult
+					lbl string
+				}{{rootDone, "main root"}, {childDone, "main child"}} {
+					held := awaitLaneTurn(t, tc.ch, tc.lbl+" turn completion")
+					if held.err != nil {
+						t.Fatalf("%s RunTurn err = %v, want nil", tc.lbl, held.err)
+					}
+				}
+				laneSemExpect(t, mgr, SubprocessLaneMain, 0, 0)
+			})
 		}
 	})
 }

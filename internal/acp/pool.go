@@ -87,14 +87,23 @@ func hasSessionScopedNotFoundPhrase(msg string) bool {
 	return strings.Contains(msg, "openai_http session") && strings.Contains(msg, "not found")
 }
 
+// dedicatedLaneWarmLimit is the warm-driver budget of an isolated dedicated lane
+// (auto_title, side_session): exactly one warm driver per lane. It is a pure alias of
+// dedicatedLaneSubprocessCap so the lane's concurrency cap and its warm budget can never
+// drift apart.
+const dedicatedLaneWarmLimit = dedicatedLaneSubprocessCap
+
 // ActiveWarmWorkers returns the number of unique currently live warm engine drivers.
+// Only main-lane non-HTTP drivers count toward the warm pool budget; dedicated lane
+// drivers (auto_title, side_session) own isolated slots and are excluded.
 func (m *WorkerManager) ActiveWarmWorkers() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	seen := make(map[EngineDriver]struct{}, len(m.sessions))
 	for _, ms := range m.sessions {
 		ms.mu.Lock()
-		if isDriverAlive(ms.driver) && !isInProcessHTTP(ms.driver, ms.cfg) {
+		if isDriverAlive(ms.driver) && !isInProcessHTTP(ms.driver, ms.cfg) &&
+			normalizeSubprocessLane(ms.cfg.SubprocessLane) == SubprocessLaneMain {
 			seen[ms.driver] = struct{}{}
 		}
 		ms.mu.Unlock()
@@ -165,7 +174,9 @@ func (m *WorkerManager) handleDriverExit(drv EngineDriver) {
 		}
 		ms.mu.Lock()
 		if ms.driver == drv {
-			if !isInProcessHTTP(drv, ms.cfg) {
+			// Only main-lane non-HTTP drivers are counted by ActiveWarmWorkers, so only
+			// their exit can change the published warm-worker counters.
+			if !isInProcessHTTP(drv, ms.cfg) && normalizeSubprocessLane(ms.cfg.SubprocessLane) == SubprocessLaneMain {
 				anyNonHTTP = true
 			}
 			if !ms.running {
@@ -216,15 +227,22 @@ func (m *WorkerManager) driverRefsLocked(d EngineDriver) (refs int, anyRunning b
 }
 
 // collectDriverSlotsLocked groups live drivers with their attached sessions. Caller must hold m.mu.
-func (m *WorkerManager) collectDriverSlotsLocked(excludeID string) map[EngineDriver]*workerSlot {
+// When filterLane is true, sessions whose normalized subprocess lane differs from lane are skipped
+// so dedicated-lane eviction only ever considers drivers belonging to that lane.
+func (m *WorkerManager) collectDriverSlotsLocked(excludeID string, lane SubprocessLane, filterLane bool) map[EngineDriver]*workerSlot {
 	slots := make(map[EngineDriver]*workerSlot)
+	wantLane := normalizeSubprocessLane(lane)
 	for id, ms := range m.sessions {
 		ms.mu.Lock()
 		d := ms.driver
 		busy := ms.running || ms.activeMCPCalls > 0
 		httpDriver := isInProcessHTTP(d, ms.cfg)
+		sessionLane := normalizeSubprocessLane(ms.cfg.SubprocessLane)
 		ms.mu.Unlock()
 		if d == nil || httpDriver {
+			continue
+		}
+		if filterLane && sessionLane != wantLane {
 			continue
 		}
 		slot, ok := slots[d]
@@ -364,21 +382,33 @@ func (m *WorkerManager) evictLRUIfNeeded(excludeID string) {
 }
 
 func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) int {
+	return m.evictLRUForLaneWithReserve(SubprocessLaneMain, excludeID, reserve)
+}
+
+// evictLRUForLaneWithReserve evicts idle unpinned drivers belonging to lane until the
+// lane's warm budget (m.maxWarm for the main lane, dedicatedLaneSubprocessCap for
+// dedicated lanes) minus reserve is satisfied. Only main-lane evictions broadcast
+// workers_updated.
+func (m *WorkerManager) evictLRUForLaneWithReserve(lane SubprocessLane, excludeID string, reserve int) int {
+	lane = normalizeSubprocessLane(lane)
 	if reserve < 0 {
 		reserve = 0
 	}
 	var toClose []EngineDriver
 	var detached []detachedSession
 	m.mu.Lock()
-	limit := m.maxWarm
-	if limit < 1 {
-		limit = 3
+	limit := dedicatedLaneSubprocessCap
+	if lane == SubprocessLaneMain {
+		limit = m.maxWarm
+		if limit < 1 {
+			limit = 3
+		}
 	}
 	maxAllowed := limit - reserve
 	if maxAllowed < 0 {
 		maxAllowed = 0
 	}
-	slots := m.collectDriverSlotsLocked(excludeID)
+	slots := m.collectDriverSlotsLocked(excludeID, lane, true)
 	for len(slots) > maxAllowed {
 		var oldest *workerSlot
 		for _, slot := range slots {
@@ -415,7 +445,7 @@ func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) int {
 		d.Close()
 	}
 	m.cleanupDetached(context.Background(), detached)
-	if len(toClose) > 0 {
+	if lane == SubprocessLaneMain && len(toClose) > 0 {
 		m.publishWorkersUpdated()
 	}
 	return len(toClose)
@@ -426,8 +456,9 @@ func (m *WorkerManager) ReapIdle() int {
 	now := m.clock.Now()
 	var toClose []EngineDriver
 	var detached []detachedSession
+	reapedMainLane := false
 	m.mu.Lock()
-	slots := m.collectDriverSlotsLocked("")
+	slots := m.collectDriverSlotsLocked("", SubprocessLaneMain, false)
 	for _, slot := range slots {
 		if slot.anyRunning || slot.pinned || now.Sub(slot.lastUsed) < m.idleTTL {
 			continue
@@ -442,6 +473,9 @@ func (m *WorkerManager) ReapIdle() int {
 					acpSessionID: ms.acpSessionID,
 				})
 				ms.driver = nil
+				if normalizeSubprocessLane(ms.cfg.SubprocessLane) == SubprocessLaneMain {
+					reapedMainLane = true
+				}
 			}
 			ms.mu.Unlock()
 		}
@@ -462,7 +496,7 @@ func (m *WorkerManager) ReapIdle() int {
 		d.Close()
 	}
 	m.cleanupDetached(context.Background(), detached)
-	if len(toClose) > 0 {
+	if reapedMainLane && len(toClose) > 0 {
 		m.publishWorkersUpdated()
 	}
 	return len(toClose)
@@ -506,6 +540,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	ms.mu.Unlock()
 
 	isHTTP := strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind
+	lane := normalizeSubprocessLane(cfg.SubprocessLane)
 
 	if existing != nil && !forceNew {
 		if isDriverAlive(existing) {
@@ -556,7 +591,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			existing.Close()
 		}
 		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID)
-		if !isInProcessHTTP(existing, cfg) {
+		if !isInProcessHTTP(existing, cfg) && lane == SubprocessLaneMain {
 			m.publishWorkersUpdated()
 		}
 		if cerr != nil {
@@ -579,7 +614,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 
 		if shouldClose {
 			existing.Close()
-			if !isInProcessHTTP(existing, cfg) {
+			if !isInProcessHTTP(existing, cfg) && lane == SubprocessLaneMain {
 				m.publishWorkersUpdated()
 			}
 		} else if serr := existing.CancelSession(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
@@ -598,7 +633,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	}
 
 	if !isHTTP {
-		m.evictLRUIfNeeded(cfg.SessionID)
+		m.evictLRUForLaneWithReserve(lane, cfg.SessionID, 1)
 	}
 
 	servers := m.buildCanonicalMCPServers(cfg)
@@ -786,8 +821,10 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		us.SetUnattended(liveUnattended)
 	}
 	if !isHTTP && !isInProcessHTTP(drv, cfg) {
-		m.evictLRUWithReserve(cfg.SessionID, 0)
-		m.publishWorkersUpdated()
+		m.evictLRUForLaneWithReserve(lane, cfg.SessionID, 0)
+		if lane == SubprocessLaneMain {
+			m.publishWorkersUpdated()
+		}
 	}
 
 	if m.store != nil && !cfg.Ephemeral {
@@ -832,7 +869,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			if shouldClose {
 				drv.Close()
 			}
-			if detached && !isHTTP && !isInProcessHTTP(drv, cfg) {
+			if detached && !isHTTP && !isInProcessHTTP(drv, cfg) && lane == SubprocessLaneMain {
 				m.publishWorkersUpdated()
 			}
 			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1306,5 +1308,596 @@ func TestSideSessionDeleteAtomicityAndAutoTitleCAS(t *testing.T) {
 				t.Fatalf("rejected auto-title published spurious session_updated title event: %+v", ev)
 			}
 		}
+	})
+}
+
+// lanePromptGate is a channel barrier that holds one ACP Prompt in flight and signals its
+// deterministic entry, so the dedicated-lane integration test never needs time.Sleep.
+type lanePromptGate struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newLanePromptGate() *lanePromptGate {
+	return &lanePromptGate{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *lanePromptGate) waitEntered(t *testing.T, desc string) {
+	t.Helper()
+	select {
+	case <-g.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func (g *lanePromptGate) open() { close(g.release) }
+
+// lanePromptTracker records, for every ACP Prompt call, the subprocess lane and depth the
+// WorkerManager resolved for the session, tracks per-lane concurrency peaks, and keeps an
+// ordered milestone log used to assert strict cap=1 serialization per dedicated lane.
+type lanePromptTracker struct {
+	mu             sync.Mutex
+	events         []string
+	active         map[acp.SubprocessLane]int
+	maxActive      map[acp.SubprocessLane]int
+	entries        map[acp.SubprocessLane]int
+	entriesBySID   map[string]int
+	laneBySID      map[string]acp.SubprocessLane
+	depthBySID     map[string]int
+	roles          map[string]string
+	gates          map[string]*lanePromptGate
+	autoTitleTexts []string
+}
+
+func newLanePromptTracker() *lanePromptTracker {
+	return &lanePromptTracker{
+		active:       map[acp.SubprocessLane]int{},
+		maxActive:    map[acp.SubprocessLane]int{},
+		entries:      map[acp.SubprocessLane]int{},
+		entriesBySID: map[string]int{},
+		laneBySID:    map[string]acp.SubprocessLane{},
+		depthBySID:   map[string]int{},
+		roles:        map[string]string{},
+		gates:        map[string]*lanePromptGate{},
+	}
+}
+
+func (t *lanePromptTracker) setRole(sessionID, role string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.roles[sessionID] = role
+}
+
+func (t *lanePromptTracker) setGate(key string, gate *lanePromptGate) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.gates[key] = gate
+}
+
+func (t *lanePromptTracker) mark(label string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.events = append(t.events, label)
+}
+
+// prompt runs one stubbed Prompt turn: it records entry/concurrency milestones, optionally
+// blocks on the session's release gate, and records the exit milestone on completion.
+func (t *lanePromptTracker) prompt(ctx context.Context, sessionID string, lane acp.SubprocessLane, depth int) (string, error) {
+	t.mu.Lock()
+	t.laneBySID[sessionID] = lane
+	t.depthBySID[sessionID] = depth
+	laneEntry := t.entries[lane] + 1
+	t.entries[lane] = laneEntry
+	t.entriesBySID[sessionID]++
+	role := t.roles[sessionID]
+	if role == "" {
+		label := string(lane)
+		if label == "" {
+			label = "main"
+		}
+		role = label + "#" + strconv.Itoa(laneEntry)
+	}
+	t.active[lane]++
+	if t.active[lane] > t.maxActive[lane] {
+		t.maxActive[lane] = t.active[lane]
+	}
+	t.events = append(t.events, "enter:"+role)
+	gate := t.gates[sessionID]
+	if gate == nil {
+		gate = t.gates[role]
+	}
+	reply := "lane reply ok (" + role + ")"
+	if lane == acp.SubprocessLaneAutoTitle {
+		reply = "Lane Title"
+		if laneEntry-1 < len(t.autoTitleTexts) {
+			reply = t.autoTitleTexts[laneEntry-1]
+		}
+	}
+	t.mu.Unlock()
+
+	if gate != nil {
+		gate.once.Do(func() { close(gate.entered) })
+		select {
+		case <-gate.release:
+		case <-ctx.Done():
+			t.finishPrompt(lane, "cancel:"+role)
+			return "", ctx.Err()
+		}
+	}
+	t.finishPrompt(lane, "exit:"+role)
+	return reply, nil
+}
+
+func (t *lanePromptTracker) finishPrompt(lane acp.SubprocessLane, event string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active[lane] > 0 {
+		t.active[lane]--
+	}
+	t.events = append(t.events, event)
+}
+
+func (t *lanePromptTracker) maxConcurrency(lane acp.SubprocessLane) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.maxActive[lane]
+}
+
+func (t *lanePromptTracker) activeCount(lane acp.SubprocessLane) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active[lane]
+}
+
+func (t *lanePromptTracker) entryCount(lane acp.SubprocessLane) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.entries[lane]
+}
+
+func (t *lanePromptTracker) sessionEntries(sessionID string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.entriesBySID[sessionID]
+}
+
+func (t *lanePromptTracker) sessionLane(sessionID string) acp.SubprocessLane {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.laneBySID[sessionID]
+}
+
+func (t *lanePromptTracker) sessionDepth(sessionID string) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.depthBySID[sessionID]
+}
+
+func (t *lanePromptTracker) eventLog() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]string(nil), t.events...)
+}
+
+// lanePromptDriver is a controllable non-HTTP acp_stdio stub (IsInProcessHTTP false) whose
+// Prompt delegates to the shared tracker so every lane entry/exit is deterministically
+// observable by the test.
+type lanePromptDriver struct {
+	sessionID string
+	lane      acp.SubprocessLane
+	depth     int
+	tracker   *lanePromptTracker
+}
+
+func (d *lanePromptDriver) PID() int            { return 0 }
+func (d *lanePromptDriver) LastUsed() time.Time { return time.Now() }
+func (d *lanePromptDriver) Touch()              {}
+func (d *lanePromptDriver) Close()              {}
+func (d *lanePromptDriver) NewSession(context.Context, acp.DriverSessionParams) (string, error) {
+	return "acp-" + d.sessionID, nil
+}
+func (d *lanePromptDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *lanePromptDriver) ForkSession(context.Context, acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *lanePromptDriver) Steer(context.Context, string, string) (bool, error) { return false, nil }
+func (d *lanePromptDriver) CancelSession(string) error                          { return nil }
+func (d *lanePromptDriver) Prompt(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	reply, err := d.tracker.prompt(ctx, d.sessionID, d.lane, d.depth)
+	if err != nil {
+		return acp.SessionPromptResult{}, err
+	}
+	return acp.SessionPromptResult{StopReason: "end_turn", Text: reply}, nil
+}
+
+// requireLaneEventOrder asserts each milestone exists in the lane event log and that the
+// log indexes are strictly increasing, proving serialized (never overlapping) lane entry.
+func requireLaneEventOrder(t *testing.T, tracker *lanePromptTracker, want ...string) {
+	t.Helper()
+	events := tracker.eventLog()
+	prev := -1
+	for _, label := range want {
+		idx := -1
+		for i, ev := range events {
+			if ev == label {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			t.Fatalf("lane milestone %q missing from event log %v", label, events)
+		}
+		if idx <= prev {
+			t.Fatalf("lane milestone %q at index %d did not follow previous milestone at index %d (log=%v)", label, idx, prev, events)
+		}
+		prev = idx
+	}
+}
+
+// TestSideSessionAndAutoTitleDedicatedSubprocessLanes is the end-to-end server proof that
+// the side_session and auto_title lanes never wait on the shared main subprocess pool and
+// stay strictly serialized inside their own dedicated 1-slot lanes.
+func TestSideSessionAndAutoTitleDedicatedSubprocessLanes(t *testing.T) {
+	ctx := context.Background()
+
+	var errMu sync.Mutex
+	var serverErrs []string
+	env := newTestEnv(t, envConfig{
+		onError: func(err error) {
+			if err == nil {
+				return
+			}
+			errMu.Lock()
+			serverErrs = append(serverErrs, err.Error())
+			errMu.Unlock()
+		},
+	})
+	baselineGoroutines := runtime.NumGoroutine()
+
+	// Drive auto-title explicitly through runAutoTitle so the test owns the lane timing.
+	if sst, sraw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); sst != http.StatusOK {
+		t.Fatalf("PATCH auto_title_interval=0 status=%d body=%s", sst, string(sraw))
+	}
+
+	tracker := newLanePromptTracker()
+	tracker.autoTitleTexts = []string{"Lane Title Alpha", "Lane Title Beta", "Lane Title Gamma"}
+
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(env.store),
+		acp.WithBlobStore(env.blobStore),
+		acp.WithEventBus(env.bus),
+		acp.WithClock(env.clock),
+		// 1 top-level (depth 0) slot + 1 child-reserved (depth >= 1) slot.
+		acp.WithMaxConcurrentSubprocesses(2),
+		acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+			return &lanePromptDriver{
+				sessionID: cfg.SessionID,
+				lane:      cfg.SubprocessLane,
+				depth:     cfg.SubprocessDepth,
+				tracker:   tracker,
+			}, nil
+		}),
+	)
+	env.acpMgr = acpMgr
+	env.server.acp = acpMgr
+	env.server.fixtureMode = false
+
+	createSession := func(title string) sessionView {
+		t.Helper()
+		sst, sraw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": title})
+		if sst != http.StatusCreated {
+			t.Fatalf("create session %q status=%d body=%s", title, sst, string(sraw))
+		}
+		var sv sessionView
+		if err := json.Unmarshal(sraw, &sv); err != nil {
+			t.Fatalf("decode session %q: %v", title, err)
+		}
+		return sv
+	}
+	createSideSession := func(parentID string) string {
+		t.Helper()
+		sst, sraw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+parentID+"/side-session", map[string]any{})
+		if sst != http.StatusCreated {
+			t.Fatalf("create side session for %s status=%d body=%s", parentID, sst, string(sraw))
+		}
+		var resp struct {
+			Session sessionView `json:"session"`
+		}
+		if err := json.Unmarshal(sraw, &resp); err != nil {
+			t.Fatalf("decode side session for %s: %v", parentID, err)
+		}
+		return resp.Session.ID
+	}
+	insertUserEvent := func(sessionID, text string) {
+		t.Helper()
+		if _, ierr := env.store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     1,
+			Layer:       1,
+			Kind:        "user_message",
+			SummaryText: text,
+			CreatedAt:   env.clock.Now().Unix(),
+		}); ierr != nil {
+			t.Fatalf("InsertEvent %s: %v", sessionID, ierr)
+		}
+	}
+	postMessage := func(sessionID, content string) {
+		t.Helper()
+		mst, mraw := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sessionID+"/messages", map[string]any{
+			"content":  content,
+			"delivery": "send",
+		})
+		if mst != http.StatusAccepted {
+			t.Fatalf("POST message to %s status=%d body=%s", sessionID, mst, string(mraw))
+		}
+	}
+	waitIdleTurnOne := func(desc, sessionID string) {
+		t.Helper()
+		requireEventually(t, 5*time.Second, desc, func() bool {
+			r, lerr := env.server.loadSessionRow(ctx, sessionID)
+			return lerr == nil && r.AttentionState == "idle" && r.TurnCount == 1
+		})
+	}
+
+	mainParent := createSession("Main Pool Parent")
+	sideParentWarm := createSession("Side Warm Parent")
+	sideParentA := createSession("Side Lane Parent A")
+	sideParentB := createSession("Side Lane Parent B")
+	sideWarmID := createSideSession(sideParentWarm.ID)
+	sideAID := createSideSession(sideParentA.ID)
+	sideBID := createSideSession(sideParentB.ID)
+
+	// ---------------------------------------------------------------------
+	// 1. Saturate the shared main pool completely: one depth-0 interactive
+	//    session turn plus one depth-1 child session turn in flight.
+	// ---------------------------------------------------------------------
+	mainGate := newLanePromptGate()
+	tracker.setRole(mainParent.ID, "mainParent")
+	tracker.setGate(mainParent.ID, mainGate)
+	postMessage(mainParent.ID, "occupy the single top-level main subprocess slot")
+	mainGate.waitEntered(t, "depth-0 interactive session Prompt entry")
+
+	const childSessionID = "child-depth-1-main-slot"
+	childGate := newLanePromptGate()
+	tracker.setRole(childSessionID, "mainChild")
+	tracker.setGate(childSessionID, childGate)
+	mainParentRow, rerr := env.server.loadSessionRow(ctx, mainParent.ID)
+	if rerr != nil {
+		t.Fatalf("load main parent row: %v", rerr)
+	}
+	if berr := acpMgr.BindSessionWithMCP(nil, acp.SessionConfig{
+		SessionID:       childSessionID,
+		EngineID:        mainParentRow.EngineID,
+		EngineSpec:      config.EngineSpec{Kind: acp.DefaultDriverKind},
+		ModelID:         mainParentRow.ModelID,
+		Profile:         env.server.bundle.Profiles["default-prof"],
+		WorktreePath:    mainParentRow.WorktreePath,
+		SubprocessDepth: 1,
+		RuntimeDir:      env.runDir,
+		Mode:            "ask_plan",
+		DisableAllTools: true,
+		Ephemeral:       true,
+	}); berr != nil {
+		t.Fatalf("bind depth-1 child session: %v", berr)
+	}
+	childDone := make(chan error, 1)
+	go func() {
+		_, terr := acpMgr.RunTurn(ctx, acp.TurnRequest{
+			SessionID:  childSessionID,
+			TurnSeq:    1,
+			UserPrompt: "occupy the child-reserved main subprocess slot",
+		})
+		childDone <- terr
+	}()
+	childGate.waitEntered(t, "depth-1 child session Prompt entry")
+
+	if got := tracker.sessionLane(mainParent.ID); got != acp.SubprocessLaneMain {
+		t.Fatalf("interactive session lane = %q, want main", got)
+	}
+	if got := tracker.sessionDepth(childSessionID); got != 1 {
+		t.Fatalf("child session SubprocessDepth = %d, want 1", got)
+	}
+	if got := tracker.activeCount(acp.SubprocessLaneMain); got != 2 {
+		t.Fatalf("main-lane in-flight prompts = %d, want 2 (pool fully saturated)", got)
+	}
+	if got := tracker.maxConcurrency(acp.SubprocessLaneMain); got != 2 {
+		t.Fatalf("main-lane peak concurrency = %d, want 2", got)
+	}
+	tracker.mark("mainPoolSaturated")
+
+	// ---------------------------------------------------------------------
+	// 2. With both main slots still held, a side-session turn and an
+	//    auto-title turn must both enter Prompt immediately in their own
+	//    dedicated lanes and succeed.
+	// ---------------------------------------------------------------------
+	insertUserEvent(sideParentWarm.ID, "explain the dedicated subprocess lane isolation")
+	tracker.setRole(sideWarmID, "sideWarm")
+	warmAutoGate := newLanePromptGate()
+	tracker.setGate("auto_title#1", warmAutoGate)
+	warmGen := env.server.bumpAutoTitleGen(sideParentWarm.ID)
+	warmAutoDone := make(chan struct{})
+	go func() {
+		defer close(warmAutoDone)
+		env.server.runAutoTitle(sideParentWarm.ID, warmGen)
+	}()
+	warmAutoGate.waitEntered(t, "auto-title Prompt entry on a saturated main pool")
+	tracker.mark("dispatch:autoTitleWarm")
+
+	postMessage(sideWarmID, "summarize what the parent session is doing")
+	requireEventually(t, 5*time.Second, "side-session turn completes without a main-lane slot", func() bool {
+		return tracker.sessionEntries(sideWarmID) == 1 && tracker.activeCount(acp.SubprocessLaneSideSession) == 0
+	})
+	waitIdleTurnOne("side session warm turn idle", sideWarmID)
+	if got := tracker.sessionLane(sideWarmID); got != acp.SubprocessLaneSideSession {
+		t.Fatalf("side session lane = %q, want %q", got, acp.SubprocessLaneSideSession)
+	}
+	requireLaneEventOrder(t, tracker, "mainPoolSaturated", "enter:auto_title#1", "enter:sideWarm", "exit:sideWarm")
+	if got := tracker.maxConcurrency(acp.SubprocessLaneMain); got != 2 {
+		t.Fatalf("main-lane peak concurrency after side turn = %d, want 2 (side lane never took a main permit)", got)
+	}
+
+	warmAutoGate.open()
+	select {
+	case <-warmAutoDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for the auto-title turn to finish")
+	}
+	warmRow, werr := env.server.loadSessionRow(ctx, sideParentWarm.ID)
+	if werr != nil {
+		t.Fatalf("load warm parent row: %v", werr)
+	}
+	if warmRow.Title != "Lane Title Alpha" {
+		t.Fatalf("auto-title during saturated main pool wrote title %q, want %q", warmRow.Title, "Lane Title Alpha")
+	}
+
+	// ---------------------------------------------------------------------
+	// 3a. Side-session lane serializes at cap=1: side B on a second parent
+	//     queues behind side A and only enters Prompt after A releases.
+	// ---------------------------------------------------------------------
+	sideAGate := newLanePromptGate()
+	tracker.setRole(sideAID, "sideA")
+	tracker.setGate(sideAID, sideAGate)
+	sideBGate := newLanePromptGate()
+	tracker.setRole(sideBID, "sideB")
+	tracker.setGate(sideBID, sideBGate)
+
+	postMessage(sideAID, "hold the single side-session lane slot")
+	sideAGate.waitEntered(t, "side session A Prompt entry")
+
+	postMessage(sideBID, "queue behind side session A on the second parent")
+	// Deterministic queue evidence: B's turn is accepted and dispatched while A still
+	// holds the only side-session slot, yet B has not entered Prompt.
+	tracker.mark("dispatch:sideB")
+	if got := tracker.sessionEntries(sideBID); got != 0 {
+		t.Fatalf("side session B entered Prompt %d times while side session A held the 1-slot lane", got)
+	}
+	if got := tracker.entryCount(acp.SubprocessLaneSideSession); got != 2 {
+		t.Fatalf("side-session lane prompt entries while A held = %d, want 2 (warm + A only)", got)
+	}
+	if got := tracker.activeCount(acp.SubprocessLaneSideSession); got != 1 {
+		t.Fatalf("side-session lane in-flight prompts while B queued = %d, want 1", got)
+	}
+
+	sideAGate.open()
+	sideBGate.waitEntered(t, "side session B Prompt entry after side session A released")
+	sideBGate.open()
+	waitIdleTurnOne("side session A turn idle after release", sideAID)
+	waitIdleTurnOne("side session B turn idle after dequeue", sideBID)
+	if got := tracker.maxConcurrency(acp.SubprocessLaneSideSession); got != 1 {
+		t.Fatalf("side-session lane peak concurrency = %d, want 1", got)
+	}
+	requireLaneEventOrder(t, tracker,
+		"enter:sideA",
+		"dispatch:sideB",
+		"exit:sideA",
+		"enter:sideB",
+		"exit:sideB",
+	)
+
+	// ---------------------------------------------------------------------
+	// 3b. Auto-title lane serializes at cap=1 the same way.
+	// ---------------------------------------------------------------------
+	insertUserEvent(sideParentA.ID, "auto-title lane A turns one excerpt")
+	insertUserEvent(sideParentB.ID, "auto-title lane B turns two excerpt")
+	autoAGate := newLanePromptGate()
+	tracker.setGate("auto_title#2", autoAGate)
+	autoBGate := newLanePromptGate()
+	tracker.setGate("auto_title#3", autoBGate)
+
+	genA := env.server.bumpAutoTitleGen(sideParentA.ID)
+	autoADone := make(chan struct{})
+	go func() {
+		defer close(autoADone)
+		env.server.runAutoTitle(sideParentA.ID, genA)
+	}()
+	autoAGate.waitEntered(t, "auto-title A Prompt entry")
+
+	genB := env.server.bumpAutoTitleGen(sideParentB.ID)
+	autoBDone := make(chan struct{})
+	go func() {
+		defer close(autoBDone)
+		env.server.runAutoTitle(sideParentB.ID, genB)
+	}()
+	tracker.mark("dispatch:autoTitleB")
+	if got := tracker.entryCount(acp.SubprocessLaneAutoTitle); got != 2 {
+		t.Fatalf("auto-title lane prompt entries while A held = %d, want 2 (warm + A only)", got)
+	}
+	if got := tracker.activeCount(acp.SubprocessLaneAutoTitle); got != 1 {
+		t.Fatalf("auto-title lane in-flight prompts while B queued = %d, want 1", got)
+	}
+
+	autoAGate.open()
+	select {
+	case <-autoADone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for auto-title A to finish")
+	}
+	autoBGate.waitEntered(t, "auto-title B Prompt entry after auto-title A released")
+	autoBGate.open()
+	select {
+	case <-autoBDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for auto-title B to finish")
+	}
+	requireEventually(t, 5*time.Second, "auto-title wrote Lane Title Beta/Gamma", func() bool {
+		ra, lerrA := env.server.loadSessionRow(ctx, sideParentA.ID)
+		rb, lerrB := env.server.loadSessionRow(ctx, sideParentB.ID)
+		return lerrA == nil && lerrB == nil && ra.Title == "Lane Title Beta" && rb.Title == "Lane Title Gamma"
+	})
+	if got := tracker.maxConcurrency(acp.SubprocessLaneAutoTitle); got != 1 {
+		t.Fatalf("auto-title lane peak concurrency = %d, want 1", got)
+	}
+	requireLaneEventOrder(t, tracker,
+		"enter:auto_title#2",
+		"dispatch:autoTitleB",
+		"exit:auto_title#2",
+		"enter:auto_title#3",
+		"exit:auto_title#3",
+	)
+
+	// ---------------------------------------------------------------------
+	// 4. Release the saturated main turns and verify a clean shutdown.
+	// ---------------------------------------------------------------------
+	mainGate.open()
+	childGate.open()
+	waitIdleTurnOne("main-lane parent turn idle after release", mainParent.ID)
+	select {
+	case cerr := <-childDone:
+		if cerr != nil {
+			t.Fatalf("depth-1 child turn returned error: %v", cerr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for the depth-1 child turn to finish")
+	}
+	requireEventually(t, 5*time.Second, "all lane prompts drained", func() bool {
+		return tracker.activeCount(acp.SubprocessLaneMain) == 0 &&
+			tracker.activeCount(acp.SubprocessLaneSideSession) == 0 &&
+			tracker.activeCount(acp.SubprocessLaneAutoTitle) == 0
+	})
+	env.server.bgWG.Wait()
+
+	if got := tracker.maxConcurrency(acp.SubprocessLaneMain); got != 2 {
+		t.Fatalf("main-lane peak concurrency = %d, want 2", got)
+	}
+	var errEvents int
+	if qerr := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE kind = 'error';`).Scan(&errEvents); qerr != nil {
+		t.Fatalf("count error events: %v", qerr)
+	}
+	if errEvents != 0 {
+		t.Fatalf("recorded %d error events during the lane test, want 0", errEvents)
+	}
+	errMu.Lock()
+	errs := append([]string(nil), serverErrs...)
+	errMu.Unlock()
+	if len(errs) != 0 {
+		t.Fatalf("server reported %d errors during the lane test: %v", len(errs), errs)
+	}
+	env.ts.Client().CloseIdleConnections()
+	requireEventually(t, 5*time.Second, "no leaked goroutines after all lane turns completed", func() bool {
+		return runtime.NumGoroutine() <= baselineGoroutines+8
 	})
 }
