@@ -154,7 +154,9 @@
       removed,
       diff,
       input,
-      output
+      output,
+      startedAtMs: Number(raw.started_at_ms || raw.startedAtMs || 0),
+      durationMs: Number(raw.duration_ms || raw.durationMs || 0)
     };
   }
 
@@ -286,11 +288,13 @@
     if (updateSeq > live.lastUpdateSeq) {
       live.lastUpdateSeq = updateSeq;
     }
+    const deltaTsMs = Number(delta.ts_ms);
+    const stepTsMs = (Number.isFinite(deltaTsMs) && deltaTsMs > 0) ? deltaTsMs : Date.now();
 
     if (kind === 'turn_reset') {
       pruneLiveCollapsedOutputs(live.id);
       live.phase = 'starting';
-      live.startedAtMs = Number(delta.ts_ms) || Date.now();
+      live.startedAtMs = stepTsMs;
       live.thinking = { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false };
       live.steps = [];
       live.tools = [];
@@ -331,7 +335,7 @@
           kind: 'thinking',
           id: reqStepID || `th-${thCount + 1}`,
           text: '',
-          startedAtMs: Date.now(),
+          startedAtMs: stepTsMs,
           durationSec: 0,
           expanded: defaultExpanded,
           userPinned: false
@@ -384,7 +388,8 @@
               kind: 'text',
               id: reqStepID,
               text_offset: stepOff,
-              text_len: chunk.length
+              text_len: chunk.length,
+              startedAtMs: stepTsMs
             });
           }
         } else if (live.steps.length > 0 && live.steps[live.steps.length - 1] && live.steps[live.steps.length - 1].kind === 'text') {
@@ -395,7 +400,8 @@
             kind: 'text',
             id: `tx-${txCount + 1}`,
             text_offset: startOff,
-            text_len: chunk.length
+            text_len: chunk.length,
+            startedAtMs: stepTsMs
           });
         }
       }
@@ -417,7 +423,8 @@
           kind: 'steer',
           id: stepId,
           text: String(delta.text || ''),
-          text_offset: Number(delta.text_offset || 0)
+          text_offset: Number(delta.text_offset || 0),
+          startedAtMs: stepTsMs
         });
       }
       live.traceVer = (live.traceVer || 0) + 1;
@@ -500,7 +507,9 @@
         removed: norm.removed || prev.removed,
         diff: norm.diff || prev.diff,
         input: norm.input || prev.input,
-        output: norm.output || prev.output
+        output: norm.output || prev.output,
+        startedAtMs: norm.startedAtMs || prev.startedAtMs || 0,
+        durationMs: norm.durationMs || prev.durationMs || 0
       };
     }
     return norm;
@@ -688,7 +697,7 @@
     const thinkDisp = currentThinkingDisplay();
     const hydratedExpanded = thinkDisp === 'always_expanded';
 
-    const buildThinkingStep = (id, stepText, durationSec) => {
+    const buildThinkingStep = (id, stepText, durationSec, stepStartMs) => {
       const prevSt = prevThinkStepsById.get(id);
       const userPinned = Boolean(prevSt && prevSt.userPinned);
       const expanded = prevSt ? Boolean(prevSt.expanded) : hydratedExpanded;
@@ -696,7 +705,7 @@
         kind: 'thinking',
         id,
         text: stepText,
-        startedAtMs,
+        startedAtMs: Number(stepStartMs || 0) || (id === 'th-1' ? startedAtMs : 0),
         durationSec,
         expanded: userPinned ? expanded : hydratedExpanded,
         userPinned
@@ -716,16 +725,26 @@
           const stSec = typeof rawSt.duration_sec === 'number'
             ? rawSt.duration_sec
             : (stMs > 0 ? stMs / 1000 : 0);
-          steps.push(buildThinkingStep(String(rawSt.id || `th-${thIdx}`), String(rawSt.text || ''), stSec));
+          steps.push(buildThinkingStep(
+            String(rawSt.id || `th-${thIdx}`),
+            String(rawSt.text || ''),
+            stSec,
+            Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
+          ));
         } else if (rawSt.kind === 'tool' && rawSt.id) {
-          steps.push({ kind: 'tool', id: String(rawSt.id) });
+          steps.push({
+            kind: 'tool',
+            id: String(rawSt.id),
+            startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
+          });
         } else if (rawSt.kind === 'steer') {
           stIdx++;
           steps.push({
             kind: 'steer',
             id: String(rawSt.id || `st-${stIdx}`),
             text: String(rawSt.text || ''),
-            text_offset: Number(rawSt.text_offset || 0)
+            text_offset: Number(rawSt.text_offset || 0),
+            startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
           });
         } else if (rawSt.kind === 'text') {
           txIdx++;
@@ -733,7 +752,8 @@
             kind: 'text',
             id: String(rawSt.id || `tx-${txIdx}`),
             text_offset: Number(rawSt.text_offset || 0),
-            text_len: Number(rawSt.text_len || 0)
+            text_len: Number(rawSt.text_len || 0),
+            startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
           });
         }
       }

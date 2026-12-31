@@ -1854,6 +1854,45 @@ ol.md-list ol.md-list ol.md-list {
 }
 .event-flow-chip.is-fail .event-flow-chip-ico { color: var(--ef-red); }
 .event-flow-chip.is-cancel .event-flow-chip-ico { color: var(--ef-fg-mute); }
+.event-flow-chip.is-in-trace {
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.trace-event-row {
+  background: var(--ef-bg-dim);
+  border: none;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ef-fg-dim);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.trace-event-row.is-probe-ok {
+  background: var(--ef-tint-green);
+  color: var(--ef-green);
+}
+.trace-event-row.is-probe-fail {
+  background: var(--ef-tint-red);
+  color: var(--ef-red);
+}
+.trace-event-ico {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--ef-fg-mute);
+}
+.trace-event-row.is-probe-ok .trace-event-ico { color: var(--ef-green); }
+.trace-event-row.is-probe-fail .trace-event-ico { color: var(--ef-red); }
+.trace-event-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  min-width: 0;
+  flex: 1;
+}
 
 /* ===== Workspace File Browser & File Viewer Drawer ===== */
 .file-drawer {

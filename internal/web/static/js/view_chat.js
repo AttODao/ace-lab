@@ -288,6 +288,118 @@
     </div><div class="flow-steps">${stepsHTML}</div>`);
   }
 
+  const SUPPRESSED_TIMELINE_KINDS = new Set([
+    'tool_failure',
+    'tool_recovery',
+    'flow_repair',
+    'tool_group',
+    'tool_result',
+    'tool_output'
+  ]);
+
+  const FOLDABLE_MID_TURN_KINDS = new Set([
+    'flow_progress',
+    'state_delta',
+    'probe_result',
+    'visual_evidence',
+    'handoff_card'
+  ]);
+
+  // Layer-2 CAS blob spill telemetry (tool_group / tool_result / tool_output) plus generic
+  // failure/recovery notices are fully redundant with TurnTrace.ToolCalls and must never render.
+  function isSuppressedTimelineEvent(ev) {
+    if (!ev || typeof ev !== 'object') return false;
+    const kind = String(ev.kind || '');
+    if (SUPPRESSED_TIMELINE_KINDS.has(kind)) return true;
+    if (kind === 'handoff_card' && state.handoffCard) return true;
+    return false;
+  }
+
+  // A flow_progress entry reporting a failure while the session is unable to continue
+  // AND the flow is still in a blocking-failure state must stay visible at top level.
+  // Shared by chip styling and folding eligibility so the two can never diverge.
+  function isFlowProgressBlockingFailEvent(ev) {
+    if (!ev || ev.kind !== 'flow_progress') return false;
+    const lowerSum = String(ev.summary_text || '').toLowerCase();
+    if (!(lowerSum.includes('failed') || lowerSum.includes('error'))) return false;
+    const sess = activeSessionObj();
+    const sessionStuck = !sess || (typeof AceLab.isSessionUnableToContinue === 'function' && AceLab.isSessionUnableToContinue(sess));
+    const runID = typeof AceLab.extractFlowRunID === 'function'
+      ? AceLab.extractFlowRunID(ev.payload_json)
+      : String(ev.payload_json || '').trim();
+    const run = runID
+      ? (state.flowsByID[runID] || (state.currentFlow && state.currentFlow.id === runID ? state.currentFlow : null))
+      : null;
+    const flowStillBlocking = !run || (typeof AceLab.isFlowBlockingFailure === 'function'
+      ? AceLab.isFlowBlockingFailure(Object.assign({}, run, sess && sess.attention_state
+        ? { origin_session_id: run.origin_session_id || sess.id || '', origin_session_attention_state: sess.attention_state }
+        : {}))
+      : false);
+    return Boolean(sessionStuck && flowStillBlocking);
+  }
+
+  // Mid-turn progress events that belong chronologically inside their owning turn's trace.
+  // user_message / user_steer / handoff_reply / assistant_message / error are never folded.
+  function isFoldableMidTurnEvent(ev) {
+    if (!ev || typeof ev !== 'object') return false;
+    if (isSuppressedTimelineEvent(ev)) return false;
+    const kind = String(ev.kind || '');
+    // Blocking-failed flow_progress keeps its top-level .event-flow-chip.is-fail even when an
+    // assistant_message exists for the same turn_seq; it folds only after the flow resolves
+    // or the session recovers to idle.
+    if (kind === 'flow_progress' && isFlowProgressBlockingFailEvent(ev)) return false;
+    return FOLDABLE_MID_TURN_KINDS.has(kind);
+  }
+
+  function collectTurnEventAssignments(events, live) {
+    const list = Array.isArray(events) ? events.slice() : [];
+    list.sort((a, b) => Number((a && a.seq) || 0) - Number((b && b.seq) || 0));
+
+    const byAssistantSeq = new Map();
+    const liveEvents = [];
+    const foldedSeqs = new Set();
+
+    const assistantSeqsByTurn = new Map();
+    for (const ev of list) {
+      if (!ev || ev.kind !== 'assistant_message') continue;
+      const tSeq = Number(ev.turn_seq || 0);
+      if (!(tSeq > 0)) continue;
+      if (!assistantSeqsByTurn.has(tSeq)) assistantSeqsByTurn.set(tSeq, []);
+      assistantSeqsByTurn.get(tSeq).push(Number(ev.seq) || 0);
+    }
+
+    const liveTurnSeq = live ? Number(live.turnSeq || 0) : 0;
+
+    for (const ev of list) {
+      if (!isFoldableMidTurnEvent(ev)) continue;
+      const tSeq = Number(ev.turn_seq || 0);
+      if (!(tSeq > 0)) continue;
+      const evSeq = Number(ev.seq) || 0;
+      if (!(evSeq > 0)) continue;
+      const turnAssistants = assistantSeqsByTurn.get(tSeq) || [];
+
+      let ownerSeq = 0;
+      for (const aSeq of turnAssistants) {
+        if (aSeq > evSeq) {
+          ownerSeq = aSeq;
+          break;
+        }
+      }
+      if (ownerSeq > 0) {
+        if (!byAssistantSeq.has(ownerSeq)) byAssistantSeq.set(ownerSeq, []);
+        byAssistantSeq.get(ownerSeq).push(ev);
+        foldedSeqs.add(evSeq);
+        continue;
+      }
+      if (liveTurnSeq > 0 && liveTurnSeq === tSeq && turnAssistants.length === 0) {
+        liveEvents.push(ev);
+        foldedSeqs.add(evSeq);
+      }
+    }
+
+    return { byAssistantSeq, liveEvents, foldedSeqs };
+  }
+
   function parseTurnTrace(payloadJSON) {
     if (!payloadJSON || typeof payloadJSON !== 'string') return null;
     try {
@@ -320,17 +432,23 @@
               kind: 'thinking',
               id: String(rawSt.id || `th-${thIdx}`),
               text: String(rawSt.text || ''),
-              durationSec: stSec
+              durationSec: stSec,
+              startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
             });
           } else if (rawSt.kind === 'tool' && rawSt.id) {
-            steps.push({ kind: 'tool', id: String(rawSt.id) });
+            steps.push({
+              kind: 'tool',
+              id: String(rawSt.id),
+              startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
+            });
           } else if (rawSt.kind === 'steer') {
             stIdx++;
             steps.push({
               kind: 'steer',
               id: String(rawSt.id || `st-${stIdx}`),
               text: String(rawSt.text || ''),
-              text_offset: Number(rawSt.text_offset || 0)
+              text_offset: Number(rawSt.text_offset || 0),
+              startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
             });
           } else if (rawSt.kind === 'text') {
             txIdx++;
@@ -338,7 +456,8 @@
               kind: 'text',
               id: String(rawSt.id || `tx-${txIdx}`),
               text_offset: Number(rawSt.text_offset || 0),
-              text_len: Number(rawSt.text_len || 0)
+              text_len: Number(rawSt.text_len || 0),
+              startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
             });
           }
         }
@@ -356,7 +475,9 @@
         thinking: thoughtText ? { text: thoughtText, durationSec: thinkSec } : null,
         tools,
         steps,
-        durationSec: durSec
+        durationSec: durSec,
+        startedAtMs: Number(src.started_at_ms || 0),
+        durationMs: Number(src.duration_ms || 0)
       };
     } catch (err) {
       return null;
@@ -413,6 +534,135 @@
     return { segments, steers };
   }
 
+  function splitTurnEventsBySteers(turnEvents, segCount, turnSteerEvs) {
+    const evs = Array.isArray(turnEvents) ? turnEvents.slice() : [];
+    const count = Number(segCount || 0);
+    if (count <= 1 || evs.length === 0) return [evs];
+    const steers = Array.isArray(turnSteerEvs)
+      ? turnSteerEvs.filter((s) => s && Number(s.seq || 0) > 0)
+      : [];
+    const out = [];
+    for (let i = 0; i < count; i++) out.push([]);
+    if (steers.length === 0) {
+      out[count - 1] = evs;
+      return out;
+    }
+    for (const ev of evs) {
+      const evSeq = Number((ev && ev.seq) || 0);
+      let seg = 0;
+      for (let i = 0; i < steers.length && i < count - 1; i++) {
+        if (evSeq >= Number(steers[i].seq)) seg = i + 1;
+      }
+      out[seg].push(ev);
+    }
+    return out;
+  }
+
+  function mergeTurnEventsIntoSteps(steps, tools, turnEvents, traceStartedAtMs, opts) {
+    const baseSteps = Array.isArray(steps) ? steps.filter((st) => st && typeof st === 'object') : [];
+    const evs = Array.isArray(turnEvents)
+      ? turnEvents
+          .filter((ev) => ev && typeof ev === 'object')
+          .slice()
+          .sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0))
+      : [];
+    if (evs.length === 0) return baseSteps;
+
+    const toolById = new Map();
+    for (const t of (Array.isArray(tools) ? tools : [])) {
+      if (t && t.id) toolById.set(t.id, t);
+    }
+
+    const startBase = Number(traceStartedAtMs || 0) > 0 ? Number(traceStartedAtMs) : 0;
+    let cursorMs = startBase;
+    const stepStartMs = [];
+    for (const st of baseSteps) {
+      let ts = 0;
+      if (st.kind === 'tool') {
+        const t = toolById.get(st.id);
+        const toolStartMs = (t && Number(t.startedAtMs || 0) > 0)
+          ? Number(t.startedAtMs)
+          : Number(st.startedAtMs || 0);
+        if (toolStartMs > 0) {
+          ts = Math.max(cursorMs, toolStartMs);
+          cursorMs = Math.max(cursorMs, ts + Math.max(0, Number((t && t.durationMs) || 0)));
+        } else {
+          ts = cursorMs;
+        }
+      } else {
+        const stMs = Number(st.startedAtMs || 0);
+        const stDurMs = (st.kind === 'thinking' && Number(st.durationSec || 0) > 0)
+          ? Math.round(Number(st.durationSec) * 1000)
+          : 0;
+        if (stMs > 0) {
+          ts = Math.max(cursorMs, stMs);
+          cursorMs = Math.max(cursorMs, ts + stDurMs);
+        } else {
+          ts = cursorMs;
+          if (stDurMs > 0 && cursorMs > 0) cursorMs += stDurMs;
+        }
+      }
+      stepStartMs.push(ts);
+    }
+    const hasTimestamps = stepStartMs.some((ts) => ts > 0);
+
+    const clampBeforeFinalText = Boolean(opts && opts.clampBeforeFinalText);
+    let lastTextIdx = -1;
+    for (let k = 0; k < baseSteps.length; k++) {
+      if (baseSteps[k].kind === 'text') lastTextIdx = k;
+    }
+    let hasPostSteps = false;
+    let firstPostTs = 0;
+    if (lastTextIdx >= 0) {
+      for (let j = lastTextIdx + 1; j < baseSteps.length; j++) {
+        if (baseSteps[j].kind !== 'text') {
+          hasPostSteps = true;
+          break;
+        }
+      }
+      for (let j = lastTextIdx + 1; j < baseSteps.length; j++) {
+        if (stepStartMs[j] > 0) {
+          firstPostTs = stepStartMs[j];
+          break;
+        }
+      }
+    }
+
+    const slots = [];
+    for (let k = 0; k <= baseSteps.length; k++) slots.push([]);
+
+    for (const ev of evs) {
+      const evCreated = Number(ev.created_at || 0);
+      const evEndWindowMs = evCreated > 0 ? (evCreated * 1000 + 999) : 0;
+      let maxIdx;
+      if (clampBeforeFinalText && lastTextIdx >= 0 && (!hasPostSteps || (firstPostTs > 0 && evEndWindowMs > 0 && evEndWindowMs < firstPostTs))) {
+        maxIdx = lastTextIdx;
+      } else {
+        maxIdx = baseSteps.length;
+      }
+      let pos = 0;
+      if (!hasTimestamps || evEndWindowMs <= 0) {
+        pos = maxIdx;
+      } else {
+        pos = 0;
+        while (pos < maxIdx && (stepStartMs[pos] === 0 || stepStartMs[pos] <= evEndWindowMs)) pos++;
+      }
+      slots[pos].push({
+        kind: 'event',
+        id: `ev-${ev.seq}`,
+        ev,
+        startedAtMs: evCreated > 0 ? evCreated * 1000 : 0
+      });
+    }
+
+    const merged = [];
+    for (let k = 0; k <= baseSteps.length; k++) {
+      for (const s of slots[k]) merged.push(s);
+      if (k < baseSteps.length) merged.push(baseSteps[k]);
+    }
+    return merged;
+  }
+
   function resolveInterleavedBlocks(steps, fullText, baseOffset) {
     const textStr = String(fullText || '');
     const base = Number.isFinite(Number(baseOffset)) ? Math.max(0, Math.floor(Number(baseOffset))) : 0;
@@ -448,7 +698,7 @@
     };
 
     for (const st of stepList) {
-      if (st.kind === 'thinking' || st.kind === 'tool') {
+      if (st.kind === 'thinking' || st.kind === 'tool' || st.kind === 'event') {
         curTraceSteps.push(st);
       } else if (st.kind === 'text') {
         const rawOff = Number.isFinite(Number(st.text_offset)) ? Math.floor(Number(st.text_offset)) : (base + cursor);
@@ -669,6 +919,51 @@
     }).join('')}</div>`;
   }
 
+  function renderFlowProgressChipHTML(ev, opts) {
+    const options = opts || {};
+    const runID = typeof AceLab.extractFlowRunID === 'function'
+      ? AceLab.extractFlowRunID(ev.payload_json)
+      : String(ev.payload_json || '').trim();
+    const lowerSum = String(ev.summary_text || '').toLowerCase();
+    let chipMod = '';
+    let chipIco = ico('flow', 13);
+    if (lowerSum.includes('failed') || lowerSum.includes('error')) {
+      if (isFlowProgressBlockingFailEvent(ev)) {
+        chipMod = ' is-fail';
+        chipIco = ico('alert', 13);
+      }
+    } else if (lowerSum.includes('completed') || lowerSum.includes('done') || lowerSum.includes('passed')) {
+      chipMod = ' is-done';
+      chipIco = ico('check', 13);
+    } else if (lowerSum.includes('cancelled') || lowerSum.includes('canceled')) {
+      chipMod = ' is-cancel';
+      chipIco = ico('close-sm', 13);
+    }
+    const openBtn = runID
+      ? `<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(runID)}">${ico('external', 13)}<span>Canvas</span></button>`
+      : '';
+    const inTrace = Boolean(options.inTrace);
+    const traceAttrs = inTrace
+      ? ` data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="flow_progress"`
+      : '';
+    return `<div class="event-flow-chip${chipMod}${inTrace ? ' is-in-trace' : ''}"${traceAttrs}>
+      <span class="event-flow-chip-main"><span class="event-flow-chip-ico">${chipIco}</span><span class="event-flow-chip-text">${esc(ev.summary_text || 'Flow progress updated')}</span></span>
+      ${openBtn}
+    </div>`;
+  }
+
+  function renderTraceEventHTML(ev) {
+    if (!ev || typeof ev !== 'object') return '';
+    if (ev.kind === 'flow_progress') {
+      return renderFlowProgressChipHTML(ev, { inTrace: true });
+    }
+    if (ev.kind === 'probe_result') {
+      const ok = String(ev.summary_text || '').toLowerCase().includes('passed');
+      return `<div class="trace-event-row ${ok ? 'is-probe-ok' : 'is-probe-fail'}" data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="probe_result"><span class="trace-event-ico">${ico(ok ? 'check' : 'alert', 13)}</span><span class="trace-event-text">${esc(ev.summary_text || '')}</span></div>`;
+    }
+    return `<div class="trace-event-row is-delta" data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="${esc(ev.kind || 'event')}"><span class="trace-event-ico">${ico('zap', 13)}</span><span class="trace-event-text">${esc(ev.summary_text || '')}</span></div>`;
+  }
+
   function renderInterleavedTraceHTML(steps, tools, turnKey, opts) {
     const options = opts || {};
     const isLive = Boolean(options.isLive);
@@ -708,6 +1003,10 @@
         flushBatch();
         const stepKey = `${turnKey}-${st.id || 'th'}`;
         blocks.push(renderThinkingBlockHTML(st, stepKey, isStepActive, isLive, st.id || '', Boolean(options.autoExpandThinking)));
+      } else if (st.kind === 'event' && st.ev) {
+        flushBatch();
+        const evHTML = renderTraceEventHTML(st.ev);
+        if (evHTML) blocks.push(evHTML);
       }
     }
     flushBatch();
@@ -751,8 +1050,10 @@
     let thinkCount = 0;
     let stepsThinkSec = 0;
     let outputCount = 0;
+    let eventCount = 0;
     let latestThinkingText = '';
     let latestProseText = '';
+    let latestEventText = '';
 
     for (const blk of blockList) {
       if (!blk) continue;
@@ -763,6 +1064,9 @@
             thinkCount++;
             if (typeof st.durationSec === 'number' && st.durationSec > 0) stepsThinkSec += st.durationSec;
             latestThinkingText = String(st.text || '');
+          } else if (st && st.kind === 'event' && st.ev) {
+            eventCount++;
+            latestEventText = String(st.ev.summary_text || '');
           }
         }
       } else if (blk.kind === 'prose') {
@@ -788,16 +1092,19 @@
     const durText = totalThinkSec > 0 ? formatDurationSec(totalThinkSec) : '';
     const toolPart = `${toolCount} tool call${toolCount === 1 ? '' : 's'}`;
     const outputPart = `${outputCount} output${outputCount === 1 ? '' : 's'}`;
+    const eventPart = `${eventCount} event${eventCount === 1 ? '' : 's'}`;
 
     let labelHTML = '';
     if (options.isLive && options.isThinking) {
       labelHTML = `Thinking…${totalThinkSec > 0 ? ` <span class="tabular">${esc(durText)}</span>` : ''}`;
       if (toolCount > 0) labelHTML += ` · ${esc(toolPart)}`;
       if (outputCount > 0) labelHTML += ` · ${esc(outputPart)}`;
+      if (eventCount > 0) labelHTML += ` · ${esc(eventPart)}`;
     } else if (options.isLive && runningTool) {
       labelHTML = `Running ${esc(runningTool.name || '')}`;
       if (toolCount > 1) labelHTML += ` · ${esc(toolPart)}`;
       if (outputCount > 0) labelHTML += ` · ${esc(outputPart)}`;
+      if (eventCount > 0) labelHTML += ` · ${esc(eventPart)}`;
     } else {
       if (thinkCount > 0 && toolCount > 0) {
         labelHTML = totalThinkSec > 0
@@ -811,9 +1118,14 @@
         labelHTML = esc(toolPart);
       } else if (outputCount > 0) {
         labelHTML = esc(outputPart);
+      } else if (eventCount > 0) {
+        labelHTML = esc(eventPart);
       }
       if (outputCount > 0 && (thinkCount > 0 || toolCount > 0)) {
         labelHTML += ` · ${esc(outputPart)}`;
+      }
+      if (eventCount > 0 && (thinkCount > 0 || toolCount > 0 || outputCount > 0)) {
+        labelHTML += ` · ${esc(eventPart)}`;
       }
       if (!labelHTML && options.isLive) {
         labelHTML = esc(tr('chat.trace_working', 'Working…'));
@@ -839,6 +1151,9 @@
       if (!preview && latestProseText) {
         preview = extractPreviewLine(latestProseText, 96);
       }
+      if (!preview && latestEventText) {
+        preview = extractPreviewLine(latestEventText, 96);
+      }
       if (!preview && toolList.length > 0) {
         const lastTool = toolList[toolList.length - 1];
         const lt = lastTool ? String(lastTool.target || lastTool.name || '').trim() : '';
@@ -853,6 +1168,7 @@
       toolCount,
       failCount,
       outputCount,
+      eventCount,
       totalThinkSec,
       runningTool
     };
@@ -878,7 +1194,7 @@
       isLive: false,
       thinking: trace.thinking || null
     });
-    if (summary.thinkCount === 0 && summary.toolCount === 0 && summary.outputCount === 0) return '';
+    if (summary.thinkCount === 0 && summary.toolCount === 0 && summary.outputCount === 0 && summary.eventCount === 0) return '';
     const renderProse = typeof options.renderProse === 'function'
       ? options.renderProse
       : (typeof trace.renderProse === 'function' ? trace.renderProse : null);
@@ -947,6 +1263,7 @@
     const renderCachedProseBlock = ctx.renderCachedProseBlock;
     const split = ctx.split || null;
     const allTools = (trace && Array.isArray(trace.tools)) ? trace.tools : [];
+    const turnEvents = Array.isArray(ctx.turnEvents) ? ctx.turnEvents : [];
 
     const segments = split
       ? split.segments
@@ -961,6 +1278,7 @@
     const turnSteerEvs = evTurnSeq > 0
       ? (state.events || []).filter((e) => e && e.kind === 'user_steer' && Number(e.turn_seq) === evTurnSeq)
       : [];
+    const segTurnEvents = splitTurnEventsBySteers(turnEvents, segments.length, turnSteerEvs);
     const headHTML = `<div class="meta-line">
         <span class="meta-left"><i class="sdot aqua"></i><span>${esc(meta)}</span></span>
         <span class="meta-right tabular"><span>turn ${ev.turn_seq || 0}${esc(durStr)}</span>${hoverActions}</span>
@@ -970,7 +1288,15 @@
     const outParts = [];
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
-      const segBlocks = resolveInterleavedBlocks(seg.steps, seg.text, seg.baseOffset);
+      const segEvents = segTurnEvents[i] || [];
+      const mergedSteps = mergeTurnEventsIntoSteps(
+        seg.steps,
+        allTools,
+        segEvents,
+        trace ? trace.startedAtMs : 0,
+        { clampBeforeFinalText: true }
+      );
+      const segBlocks = resolveInterleavedBlocks(mergedSteps, seg.text, seg.baseOffset);
       const segBaseKey = i === 0 ? `ev-${ev.seq}` : `ev-${ev.seq}-seg-${i}`;
 
       let lastProseIdx = -1;
@@ -1191,7 +1517,31 @@
       ? split.segments
       : [{ steps: effectiveSteps, text: live.text || '', baseOffset: 0 }];
     const lastIdx = segments.length - 1;
-    const segBlocksList = segments.map((seg) => resolveInterleavedBlocks(seg.steps, seg.text, seg.baseOffset));
+    const liveTurnEvents = collectTurnEventAssignments(state.events || [], live).liveEvents;
+    const liveTurnEventsSig = `${JSON.stringify(liveTurnEvents.map((e) => [
+      Number(e.seq) || 0,
+      e.kind || '',
+      e.summary_text || '',
+      e.payload_json || '',
+      Number(e.created_at || 0),
+      e.kind === 'flow_progress' ? (isFlowProgressBlockingFailEvent(e) ? 1 : 0) : 0
+    ]))}|${sess.attention_state || ''}`;
+    const liveTurnSeqForEvents = Number(live.turnSeq || (sess.turn_count || 0));
+    const liveSteerEvsForEvents = (split && liveTurnSeqForEvents > 0)
+      ? (state.events || []).filter((e) => e && e.kind === 'user_steer' && Number(e.turn_seq) === liveTurnSeqForEvents)
+      : [];
+    const segLiveTurnEvents = splitTurnEventsBySteers(liveTurnEvents, segments.length, liveSteerEvsForEvents);
+    const segBlocksList = segments.map((seg, segIdx) => {
+      const segEvents = segLiveTurnEvents[segIdx] || [];
+      const mergedSteps = mergeTurnEventsIntoSteps(
+        seg.steps,
+        live.tools,
+        segEvents,
+        live.startedAtMs || 0,
+        { clampBeforeFinalText: segIdx === lastIdx }
+      );
+      return resolveInterleavedBlocks(mergedSteps, seg.text, seg.baseOffset);
+    });
     const lastSegBlocks = segBlocksList[lastIdx];
     let trailingProseBlock = null;
     if (lastSegBlocks.length > 0 && lastSegBlocks[lastSegBlocks.length - 1].kind === 'prose') {
@@ -1237,7 +1587,8 @@
       live._renderedToolsLen === toolsLen &&
       live._renderedNonTrailingStepCount === nonTrailingStepCount &&
       live._renderedPreTrailingTextLen === preTrailingTextLen &&
-      live._renderedLiveCollapsedSig === liveCollapsedSig
+      live._renderedLiveCollapsedSig === liveCollapsedSig &&
+      live._renderedTurnEventsSig === liveTurnEventsSig
     );
     const canReuseProse = Boolean(
       prevSlots &&
@@ -1433,6 +1784,7 @@
     live._renderedNonTrailingStepCount = nonTrailingStepCount;
     live._renderedPreTrailingTextLen = preTrailingTextLen;
     live._renderedLiveCollapsedSig = liveCollapsedSig;
+    live._renderedTurnEventsSig = liveTurnEventsSig;
     live._renderedProseVer = live.proseVer;
     live._renderedStreaming = isStreaming;
     live._renderedTextLen = textLen;
@@ -1556,11 +1908,15 @@
       }
     }
 
+    const eventAssignments = collectTurnEventAssignments(state.events || [], live);
+    const turnEventsByAssistantSeq = eventAssignments.byAssistantSeq;
+    const foldedEventSeqs = eventAssignments.foldedSeqs;
+
     for (const ev of state.events) {
-      if (ev.kind === 'tool_failure' || ev.kind === 'tool_recovery' || ev.kind === 'flow_repair') {
+      if (isSuppressedTimelineEvent(ev)) {
         continue;
       }
-      if (ev.kind === 'handoff_card' && state.handoffCard) {
+      if (foldedEventSeqs.has(Number(ev.seq) || 0)) {
         continue;
       }
       if (isActiveLiveSteerEvent(ev, live)) {
@@ -1621,44 +1977,11 @@
           hoverActions,
           autoExpandThinking,
           renderCachedProseBlock,
-          split
+          split,
+          turnEvents: turnEventsByAssistantSeq.get(Number(ev.seq) || 0) || []
         }));
       } else if (ev.kind === 'flow_progress') {
-        const runID = typeof AceLab.extractFlowRunID === 'function'
-          ? AceLab.extractFlowRunID(ev.payload_json)
-          : String(ev.payload_json || '').trim();
-        const lowerSum = String(ev.summary_text || '').toLowerCase();
-        let chipMod = '';
-        let chipIco = ico('flow', 13);
-        if (lowerSum.includes('failed') || lowerSum.includes('error')) {
-          const sess = activeSessionObj();
-          const sessionStuck = !sess || (typeof AceLab.isSessionUnableToContinue === 'function' && AceLab.isSessionUnableToContinue(sess));
-          const run = runID
-            ? (state.flowsByID[runID] || (state.currentFlow && state.currentFlow.id === runID ? state.currentFlow : null))
-            : null;
-          const flowStillBlocking = !run || (typeof AceLab.isFlowBlockingFailure === 'function'
-            ? AceLab.isFlowBlockingFailure(Object.assign({}, run, sess && sess.attention_state
-              ? { origin_session_id: run.origin_session_id || sess.id || '', origin_session_attention_state: sess.attention_state }
-              : {}))
-            : false);
-          if (sessionStuck && flowStillBlocking) {
-            chipMod = ' is-fail';
-            chipIco = ico('alert', 13);
-          }
-        } else if (lowerSum.includes('completed') || lowerSum.includes('done') || lowerSum.includes('passed')) {
-          chipMod = ' is-done';
-          chipIco = ico('check', 13);
-        } else if (lowerSum.includes('cancelled') || lowerSum.includes('canceled')) {
-          chipMod = ' is-cancel';
-          chipIco = ico('close-sm', 13);
-        }
-        const openBtn = runID
-          ? `<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(runID)}">${ico('external', 13)}<span>Canvas</span></button>`
-          : '';
-        parts.push(`<div class="event-flow-chip${chipMod}">
-          <span class="event-flow-chip-main"><span class="event-flow-chip-ico">${chipIco}</span><span class="event-flow-chip-text">${esc(ev.summary_text || 'Flow progress updated')}</span></span>
-          ${openBtn}
-        </div>`);
+        parts.push(renderFlowProgressChipHTML(ev));
       } else if (ev.kind === 'error') {
         parts.push(`<div class="event-error">${esc(ev.summary_text)}</div>`);
       } else if (ev.kind === 'probe_result') {

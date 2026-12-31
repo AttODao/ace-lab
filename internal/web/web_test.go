@@ -7396,7 +7396,7 @@ const ctx = {
         workers_summary: { warm: 0, max_warm: 2, running: 0 },
         quota: [], offload_leases: [], available_models: [],
         sessions: { needs_attention: [], active_now: [], recent: [sessionFixture] },
-        active_flows: [], events_delta: [], latest_seq: 15
+        active_flows: [], events_delta: [], latest_seq: 18
       });
     }
     if (url.startsWith('/api/v1/sessions/s-tel') && method === 'GET') {
@@ -7407,8 +7407,11 @@ const ctx = {
           { seq: 11, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_failure', summary_text: 'SUPPRESS_TF_HYDRATED' },
           { seq: 12, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_recovery', summary_text: 'SUPPRESS_TR_HYDRATED' },
           { seq: 13, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'flow_repair', summary_text: 'SUPPRESS_FR_HYDRATED' },
-          { seq: 14, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'VISIBLE_STATE_DELTA_1' },
-          { seq: 15, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Verification complete.' }
+          { seq: 14, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_group', summary_text: 'ace_flow_wait output (105546 bytes)' },
+          { seq: 15, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_result', summary_text: 'SUPPRESS_TRES_HYDRATED' },
+          { seq: 16, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_output', summary_text: 'SUPPRESS_TOUT_HYDRATED' },
+          { seq: 17, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'VISIBLE_STATE_DELTA_1' },
+          { seq: 18, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Verification complete.' }
         ],
         has_more: false, oldest_seq: 10, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
       });
@@ -7440,44 +7443,96 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   await flush(14);
   const AceLab = ctx.window.AceLab;
   const extractDeltas = (html) => html.match(/<div class="event-delta">[\s\S]*?<\/div>/g) || [];
+  const countOcc = (hay, needle) => {
+    if (!needle) return 0;
+    let n = 0;
+    let idx = 0;
+    for (;;) {
+      const at = hay.indexOf(needle, idx);
+      if (at < 0) break;
+      n++;
+      idx = at + needle.length;
+    }
+    return n;
+  };
+  const suppressedHydrated = [
+    'SUPPRESS_TF_HYDRATED',
+    'SUPPRESS_TR_HYDRATED',
+    'SUPPRESS_FR_HYDRATED',
+    'ace_flow_wait output (105546 bytes)',
+    'SUPPRESS_TRES_HYDRATED',
+    'SUPPRESS_TOUT_HYDRATED'
+  ];
 
-  // 1. Hydrated session events suppress tool_failure, tool_recovery, flow_repair while rendering state_delta.
+  // 1. Hydrated session: redundant Layer-2 spill telemetry never renders, and the mid-turn state_delta
+  //    (seq 17 < assistant seq 18) folds into turn 1's trace instead of rendering as a top-level banner.
   await AceLab.selectSession('s-tel');
   await flush(10);
   const hydratedHTML = getEl('timeline-host').innerHTML;
-  const hydratedDeltas = extractDeltas(hydratedHTML);
-  assert.strictEqual(hydratedDeltas.length, 1, 'hydrated timeline must render exactly 1 .event-delta banner (state_delta only), got: ' + JSON.stringify(hydratedDeltas));
-  assert.strictEqual(hydratedDeltas[0], '<div class="event-delta">VISIBLE_STATE_DELTA_1</div>', 'hydrated state_delta banner must render verbatim');
-  assert(!hydratedHTML.includes('SUPPRESS_TF_HYDRATED'), 'tool_failure must not render in chat timeline');
-  assert(!hydratedHTML.includes('SUPPRESS_TR_HYDRATED'), 'tool_recovery must not render in chat timeline');
-  assert(!hydratedHTML.includes('SUPPRESS_FR_HYDRATED'), 'flow_repair must not render in chat timeline');
+  assert.strictEqual(extractDeltas(hydratedHTML).length, 0, 'hydrated collapsed timeline must render 0 .event-delta banners (mid-turn state_delta folds into the trace), got: ' + JSON.stringify(extractDeltas(hydratedHTML)));
+  assert(!hydratedHTML.includes('VISIBLE_STATE_DELTA_1'), 'mid-turn state_delta must not render as a top-level .event-delta banner above turn-ai');
+  assert(hydratedHTML.includes('data-trace-key="ev-18"'), 'turn 1 trace-summary-block must exist for folded mid-turn events');
+  assert(hydratedHTML.includes('1 event'), 'collapsed trace summary label must report the single folded event');
+  for (const marker of suppressedHydrated) {
+    assert.strictEqual(countOcc(hydratedHTML, marker), 0, 'suppressed hydrated telemetry must never render (collapsed): ' + marker);
+  }
   assert(hydratedHTML.includes('Run verification') && hydratedHTML.includes('Verification complete.'), 'normal user/assistant messages remain visible');
 
-  // 2. Live ingested telemetry events are also suppressed while live state_delta renders.
-  AceLab.ingestEvent({ seq: 16, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_failure', summary: 'SUPPRESS_TF_LIVE' }, false);
-  AceLab.ingestEvent({ seq: 17, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_recovery', summary: 'SUPPRESS_TR_LIVE' }, false);
-  AceLab.ingestEvent({ seq: 18, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'flow_repair', summary: 'SUPPRESS_FR_LIVE' }, false);
-  AceLab.ingestEvent({ seq: 19, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'VISIBLE_STATE_DELTA_2' }, false);
+  // 1b. Expanding the folded trace exposes the mid-turn state_delta as a .trace-event-row.is-delta row
+  //     while suppressed telemetry stays absent in both collapsed and expanded DOM.
+  AceLab.state.expandedTraces.add('ev-18');
+  AceLab.renderTimeline();
+  const expandedHydratedHTML = getEl('timeline-host').innerHTML;
+  assert(expandedHydratedHTML.includes('class="trace-event-row is-delta"'), 'expanded trace must render .trace-event-row.is-delta for the folded state_delta');
+  assert(expandedHydratedHTML.includes('>VISIBLE_STATE_DELTA_1<'), 'expanded trace must render the folded state_delta text');
+  assert.strictEqual(extractDeltas(expandedHydratedHTML).length, 0, 'expanding the trace must not introduce top-level .event-delta banners');
+  for (const marker of suppressedHydrated) {
+    assert.strictEqual(countOcc(expandedHydratedHTML, marker), 0, 'suppressed hydrated telemetry must never render (expanded): ' + marker);
+  }
+
+  // 2. Live ingested telemetry stays suppressed; the post-turn state_delta (seq 25 > assistant seq 18)
+  //    still renders as a top-level .event-delta banner.
+  const suppressedLive = [
+    'SUPPRESS_TF_LIVE',
+    'SUPPRESS_TR_LIVE',
+    'SUPPRESS_FR_LIVE',
+    'ace_flow_wait output (222222 bytes)',
+    'SUPPRESS_TRES_LIVE',
+    'SUPPRESS_TOUT_LIVE'
+  ];
+  AceLab.ingestEvent({ seq: 19, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_failure', summary: 'SUPPRESS_TF_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 20, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_recovery', summary: 'SUPPRESS_TR_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 21, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'flow_repair', summary: 'SUPPRESS_FR_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 22, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_group', summary: 'ace_flow_wait output (222222 bytes)' }, false);
+  AceLab.ingestEvent({ seq: 23, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_result', summary: 'SUPPRESS_TRES_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 24, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_output', summary: 'SUPPRESS_TOUT_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 25, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'VISIBLE_STATE_DELTA_2' }, false);
   await flush(6);
   const liveHTML = getEl('timeline-host').innerHTML;
   const liveDeltas = extractDeltas(liveHTML);
-  assert.strictEqual(liveDeltas.length, 2, 'live timeline must render exactly 2 .event-delta banners (both state_delta only), got: ' + JSON.stringify(liveDeltas));
-  assert.strictEqual(liveDeltas[0], '<div class="event-delta">VISIBLE_STATE_DELTA_1</div>');
-  assert.strictEqual(liveDeltas[1], '<div class="event-delta">VISIBLE_STATE_DELTA_2</div>');
-  assert(!liveHTML.includes('SUPPRESS_TF_LIVE'), 'live tool_failure must not render in chat timeline');
-  assert(!liveHTML.includes('SUPPRESS_TR_LIVE'), 'live tool_recovery must not render in chat timeline');
-  assert(!liveHTML.includes('SUPPRESS_FR_LIVE'), 'live flow_repair must not render in chat timeline');
+  assert.strictEqual(liveDeltas.length, 1, 'live timeline must render exactly 1 .event-delta banner (post-turn state_delta only), got: ' + JSON.stringify(liveDeltas));
+  assert.strictEqual(liveDeltas[0], '<div class="event-delta">VISIBLE_STATE_DELTA_2</div>', 'post-turn state_delta must render as a top-level banner');
+  for (const marker of suppressedLive) {
+    assert.strictEqual(countOcc(liveHTML, marker), 0, 'suppressed live telemetry must never render: ' + marker);
+  }
+  for (const marker of suppressedHydrated) {
+    assert.strictEqual(countOcc(liveHTML, marker), 0, 'suppressed hydrated telemetry must never render (live): ' + marker);
+  }
 
-  // 3. Session containing only suppressed telemetry kinds renders 0 .event-delta banners.
+  // 3. Session containing only suppressed telemetry kinds renders 0 banners and 0 trace blocks.
   AceLab.state.events = [
-    { seq: 20, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_failure', summary_text: 'ONLY_TF' },
-    { seq: 21, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_recovery', summary_text: 'ONLY_TR' },
-    { seq: 22, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'flow_repair', summary_text: 'ONLY_FR' }
+    { seq: 26, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_failure', summary_text: 'ONLY_TF' },
+    { seq: 27, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_recovery', summary_text: 'ONLY_TR' },
+    { seq: 28, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'flow_repair', summary_text: 'ONLY_FR' },
+    { seq: 29, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_group', summary_text: 'ONLY_TG' },
+    { seq: 30, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_result', summary_text: 'ONLY_TRES' },
+    { seq: 31, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_output', summary_text: 'ONLY_TOUT' }
   ];
   AceLab.renderTimeline();
   const onlyTelHTML = getEl('timeline-host').innerHTML;
   assert.strictEqual(extractDeltas(onlyTelHTML).length, 0, 'telemetry-only events must render 0 .event-delta banners');
-  assert(!onlyTelHTML.includes('ONLY_TF') && !onlyTelHTML.includes('ONLY_TR') && !onlyTelHTML.includes('ONLY_FR'), 'telemetry-only summaries must not appear in timeline DOM');
+  assert.strictEqual(countOcc(onlyTelHTML, 'class="trace-summary-block'), 0, 'telemetry-only events must render 0 .trace-summary-block elements');
+  assert(!onlyTelHTML.includes('ONLY_TF') && !onlyTelHTML.includes('ONLY_TR') && !onlyTelHTML.includes('ONLY_FR') && !onlyTelHTML.includes('ONLY_TG') && !onlyTelHTML.includes('ONLY_TRES') && !onlyTelHTML.includes('ONLY_TOUT'), 'telemetry-only summaries must not appear in timeline DOM');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
@@ -7489,6 +7544,472 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA chat timeline telemetry suppression test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPAChatTraceMidTurnEventChronologicalFolding(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 1200, top: 0, bottom: 100, width: 1200, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+
+function makeSession(id, title) {
+  return {
+    id, primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title, mode: 'act', unattended_mode: false,
+    source: 'web', active_flow_run_id: null, flow_node_id: null,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+    attention_state: 'idle', turn_count: 1, updated_at: 1000
+  };
+}
+
+const chronoTrace = JSON.stringify({
+  started_at_ms: 1000000,
+  duration_sec: 126,
+  steps: [
+    { kind: 'thinking', id: 'th-1', text: 'TH_ONE_REASONING', duration_sec: 2 },
+    { kind: 'tool', id: 'tc-1' },
+    { kind: 'tool', id: 'tc-2' },
+    { kind: 'thinking', id: 'th-2', text: 'TH_TWO_REASONING', duration_sec: 2 },
+    { kind: 'tool', id: 'tc-3' },
+    { kind: 'text', id: 'tx-1', text_offset: 0, text_len: 18 }
+  ],
+  tool_calls: [
+    { id: 'tc-1', kind: 'execute', name: 'ace_flow_create', status: 'completed', started_at_ms: 1002100, duration_ms: 200 },
+    { id: 'tc-2', kind: 'execute', name: 'ace_flow_wait', status: 'completed', started_at_ms: 1005000, duration_ms: 120000 },
+    { id: 'tc-3', kind: 'execute', name: 'ace_flow_add_nodes', status: 'completed', started_at_ms: 1130000, duration_ms: 300 }
+  ]
+});
+
+const steerTrace = JSON.stringify({
+  started_at_ms: 3000000,
+  steps: [
+    { kind: 'thinking', id: 'th-1', text: 'SEG0_THINKING', duration_sec: 1 },
+    { kind: 'steer', id: 'st-1', text: 'STEER_TEXT_PLEASE', text_offset: 11 },
+    { kind: 'thinking', id: 'th-2', text: 'SEG1_THINKING', duration_sec: 1 }
+  ],
+  tool_calls: []
+});
+
+// Trace for assistant event seq 13 of s-block: thinking + final prose, so the turn owns exactly
+// one collapsed trace block (key ev-13).
+const blockTrace = JSON.stringify({
+  started_at_ms: 6000000,
+  duration_sec: 3,
+  steps: [
+    { kind: 'thinking', id: 'th-1', text: 'BLOCK_TURN_THINKING', duration_sec: 1, started_at_ms: 6000100 },
+    { kind: 'text', id: 'tx-1', text_offset: 0, text_len: 19 }
+  ],
+  tool_calls: []
+});
+
+// Assistant event seq 23 of s-post: thinking, intermediate prose, then a trailing tool step. Every
+// step and the enclosing trace carry NO timestamps, so hasPostSteps === true with
+// hasTimestamps === false.
+const postTrace = JSON.stringify({
+  steps: [
+    { kind: 'thinking', id: 'th-1', text: 'POST_THINKING' },
+    { kind: 'text', id: 'tx-1', text_offset: 0, text_len: 18 },
+    { kind: 'tool', id: 'tc-post' }
+  ],
+  tool_calls: [
+    { id: 'tc-post', kind: 'execute', name: 'ace_shell', status: 'completed' }
+  ]
+});
+
+const eventsBySession = {
+  's-chrono': [
+    { seq: 1, session_id: 's-chrono', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'Mode switched to ask_plan', created_at: 900 },
+    { seq: 2, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'user_message', summary_text: 'Ship the waves', created_at: 950 },
+    { seq: 3, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'flow_progress', summary_text: 'created (4 nodes)', payload_json: 'f-chrono', created_at: 1002 },
+    { seq: 4, session_id: 's-chrono', turn_seq: 1, layer: 2, kind: 'tool_group', summary_text: 'ace_flow_wait output (105546 bytes)', created_at: 1050 },
+    { seq: 5, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'flow_progress', summary_text: 'flow f-chrono completed', payload_json: 'f-chrono', created_at: 1124 },
+    { seq: 6, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'Model fallback #1: a -> b', created_at: 1128 },
+    { seq: 7, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'probe_result', summary_text: 'post_apply_probe web passed', created_at: 1131 },
+    { seq: 8, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'All waves shipped.', payload_json: chronoTrace, created_at: 1150 },
+    { seq: 9, session_id: 's-chrono', turn_seq: 1, layer: 1, kind: 'flow_progress', summary_text: 'flow f-async completed', payload_json: 'f-async', created_at: 1200 }
+  ],
+  's-live': [],
+  's-steer': [
+    { seq: 1, session_id: 's-steer', turn_seq: 1, layer: 1, kind: 'user_message', summary_text: 'Go work', created_at: 2999000 },
+    { seq: 2, session_id: 's-steer', turn_seq: 1, layer: 1, kind: 'flow_progress', summary_text: 'SEG0_FLOW_PROGRESS', payload_json: 'f-seg0', created_at: 3001 },
+    { seq: 3, session_id: 's-steer', turn_seq: 1, layer: 1, kind: 'user_steer', summary_text: 'STEER_TEXT_PLEASE', created_at: 3002 },
+    { seq: 4, session_id: 's-steer', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'SEG1_STATE_DELTA', created_at: 3003 },
+    { seq: 5, session_id: 's-steer', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Seg0 text. Seg1 text.', payload_json: steerTrace, created_at: 3010 }
+  ],
+  's-err': [
+    { seq: 1, session_id: 's-err', turn_seq: 3, layer: 1, kind: 'flow_progress', summary_text: 'flow f-broken failed', payload_json: 'f-broken', created_at: 4001 },
+    { seq: 2, session_id: 's-err', turn_seq: 3, layer: 1, kind: 'error', summary_text: 'ERROR_BANNER_TEXT', created_at: 4002 }
+  ],
+  's-block': [
+    { seq: 11, session_id: 's-block', turn_seq: 1, layer: 1, kind: 'user_message', summary_text: 'Run the blocked flow', created_at: 6000 },
+    { seq: 12, session_id: 's-block', turn_seq: 1, layer: 1, kind: 'flow_progress', summary_text: 'flow f-block-mid failed', payload_json: 'f-block-mid', created_at: 6001 },
+    { seq: 13, session_id: 's-block', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Blocked turn prose.', payload_json: blockTrace, created_at: 6002 }
+  ],
+  's-post': [
+    { seq: 21, session_id: 's-post', turn_seq: 4, layer: 1, kind: 'user_message', summary_text: 'Post step turn', created_at: 500 },
+    { seq: 22, session_id: 's-post', turn_seq: 4, layer: 1, kind: 'state_delta', summary_text: 'POST_STEP_DELTA', created_at: 0 },
+    { seq: 23, session_id: 's-post', turn_seq: 4, layer: 1, kind: 'assistant_message', summary_text: 'Intermediate prose', payload_json: postTrace, created_at: 0 }
+  ]
+};
+
+const sessionsByID = {
+  's-chrono': makeSession('s-chrono', 'Chrono Chat'),
+  's-live': makeSession('s-live', 'Live Chat'),
+  's-steer': makeSession('s-steer', 'Steer Chat'),
+  's-err': makeSession('s-err', 'Error Chat'),
+  's-block': Object.assign(makeSession('s-block', 'Blocked Chat'), { attention_state: 'blocked' }),
+  's-post': makeSession('s-post', 'Post Step Chat')
+};
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300, status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj, text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 4, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionsByID['s-chrono'], sessionsByID['s-live'], sessionsByID['s-steer'], sessionsByID['s-err'], sessionsByID['s-block'], sessionsByID['s-post']] },
+        active_flows: [], events_delta: [], latest_seq: 15
+      });
+    }
+    const sessMatch = url.match(/^\/api\/v1\/sessions\/([^\/?]+)/);
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      if (sessionsByID[sid]) {
+        return makeResp(200, {
+          session: sessionsByID[sid],
+          events: eventsBySession[sid] || [],
+          has_more: false, oldest_seq: 1, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+        });
+      }
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+function countOcc(hay, needle) {
+  if (!needle) return 0;
+  let n = 0, idx = 0;
+  for (;;) {
+    const at = hay.indexOf(needle, idx);
+    if (at < 0) break;
+    n++;
+    idx = at + needle.length;
+  }
+  return n;
+}
+
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+  const host = () => getEl('timeline-host').innerHTML;
+
+  // 1. Completed turn: mid-turn progress events fold chronologically into the turn trace,
+  //    Layer-2 tool_group spills never render, and the trailing prose keeps no trailing trace block.
+  await AceLab.selectSession('s-chrono');
+  await flush(12);
+  const collapsed = host();
+  assert.strictEqual(countOcc(collapsed, 'ace_flow_wait output (105546 bytes)'), 0, 'tool_group spill must never render (collapsed)');
+  assert(!collapsed.includes('created (4 nodes)'), 'mid-turn flow_progress must not render top-level');
+  assert(!collapsed.includes('flow f-chrono completed'), 'mid-turn flow_progress completion must not render top-level');
+  assert(!collapsed.includes('Model fallback #1'), 'mid-turn state_delta must not render above turn-ai');
+  assert(!collapsed.includes('post_apply_probe web passed'), 'mid-turn probe_result must not render top-level');
+  assert(collapsed.includes('All waves shipped.'), 'final prose must remain visible');
+  assert.strictEqual(countOcc(collapsed, 'class="trace-summary-block'), 1, 'exactly one collapsed trace-summary-block expected');
+  assert(collapsed.indexOf('class="trace-summary-block') < collapsed.indexOf('All waves shipped.'), 'trace block must precede the final prose (no trailing trace block)');
+  const labelMatch = collapsed.match(/<span class="trace-summary-label">([\s\S]*?)<\/span>\s*<\/span>/);
+  assert(labelMatch, 'trace summary label must exist');
+  assert(labelMatch[1].includes('4 events'), 'trace summary label must include "4 events", got: ' + labelMatch[1]);
+  assert(!labelMatch[1].includes('tool_group'), 'trace summary label must exclude tool_group');
+  assert(collapsed.includes('class="event-flow-chip is-done"'), 'post-turn flow_progress chip must render top-level is-done');
+  assert(collapsed.includes('data-action="open-flow" data-run-id="f-async"'), 'post-turn flow chip must keep its Canvas link');
+  assert(collapsed.includes('<div class="event-delta">Mode switched to ask_plan</div>'), 'turn-0 state_delta must render top-level');
+
+  AceLab.state.expandedTraces.add('ev-8');
+  AceLab.renderTimeline();
+  const expanded = host();
+  assert.strictEqual(countOcc(expanded, 'ace_flow_wait output (105546 bytes)'), 0, 'tool_group spill must never render (expanded)');
+  const bodyStart = expanded.indexOf('class="trace-summary-body"');
+  assert(bodyStart >= 0, 'expanded trace body must render');
+  const body = expanded.slice(bodyStart);
+  const needles = [
+    ['th-1', 'data-step-id="th-1"'],
+    ['ace_flow_create', 'class="tool-label">ace_flow_create<'],
+    ['created (4 nodes)', '>created (4 nodes)<'],
+    ['ace_flow_wait', 'class="tool-label">ace_flow_wait<'],
+    ['flow f-chrono completed', '>flow f-chrono completed<'],
+    ['th-2', 'data-step-id="th-2"'],
+    ['Model fallback #1', 'Model fallback #1'],
+    ['ace_flow_add_nodes', 'class="tool-label">ace_flow_add_nodes<'],
+    ['post_apply_probe web passed', 'post_apply_probe web passed']
+  ];
+  let prevPos = -1;
+  let prevLabel = '';
+  for (const [label, needle] of needles) {
+    const pos = body.indexOf(needle);
+    assert(pos >= 0, 'expanded trace body must contain ' + label);
+    assert(pos > prevPos, 'chronological order violated: ' + label + ' (' + pos + ') must come after ' + prevLabel + ' (' + prevPos + ')');
+    prevPos = pos;
+    prevLabel = label;
+  }
+  assert(expanded.includes('class="event-flow-chip is-done is-in-trace"'), 'in-trace flow_progress chip must carry the is-in-trace modifier');
+  assert(expanded.includes('class="event-flow-chip is-in-trace"'), 'in-trace created chip must carry the is-in-trace modifier');
+  assert.strictEqual(countOcc(expanded, 'data-action="open-flow" data-run-id="f-chrono"'), 2, 'both in-trace f-chrono chips must keep clickable Canvas buttons');
+
+  // 2. Live streaming turn: mid-turn progress events fold into the live trace block while the
+  //    streaming prose stays clamped in the prose slot (never swallowed as an intermediate output).
+  await AceLab.selectSession('s-live');
+  await flush(12);
+  AceLab.state.liveTurns['s-live'] = AceLab.createLiveTurnState('s-live', 2, 2000000, 0);
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-live', turn_seq: 2, payload: JSON.stringify({ delta_kind: 'thought_delta', phase: 'thinking', update_seq: 2, step_id: 'th-1', text: 'LIVE_THOUGHT', step_thinking_ms: 1000, ts_ms: 2000000 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-live', turn_seq: 2, payload: JSON.stringify({ delta_kind: 'tool_upsert', phase: 'tool', update_seq: 3, tool: { id: 'lt-1', kind: 'execute', name: 'ace_flow_wait', target: 'flow f-live', status: 'completed', started_at_ms: 2001000, duration_ms: 120000 } }) });
+  AceLab.ingestEvent({ seq: 30, session_id: 's-live', turn_seq: 2, layer: 1, kind: 'flow_progress', summary: 'LIVE_FLOW_PROGRESS_2', payload_json: 'f-live', created_at: 2002 }, false);
+  AceLab.ingestEvent({ seq: 31, session_id: 's-live', turn_seq: 2, layer: 2, kind: 'tool_group', summary: 'ace_flow_wait output (99999 bytes)', created_at: 2002 }, false);
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-live', turn_seq: 2, payload: JSON.stringify({ delta_kind: 'text_delta', phase: 'streaming', update_seq: 5, text: 'Streaming reply...', ts_ms: 2005000 }) });
+  AceLab.ingestEvent({ seq: 32, session_id: 's-live', turn_seq: 2, layer: 1, kind: 'state_delta', summary: 'LIVE_STATE_DELTA_2', created_at: 2005 }, false);
+  await flush(8);
+  const liveTimeline = host();
+  assert(!liveTimeline.includes('LIVE_FLOW_PROGRESS_2'), 'live mid-turn flow_progress must not render as a timeline row above the live turn node');
+  assert(!liveTimeline.includes('LIVE_STATE_DELTA_2'), 'live mid-turn state_delta must not render as a timeline row above the live turn node');
+  assert.strictEqual(countOcc(liveTimeline, 'ace_flow_wait output (99999 bytes)'), 0, 'live tool_group spill must never render');
+  assert(!liveTimeline.includes('Streaming reply...'), 'live prose must not leak into timeline-host');
+  const liveHTML = getEl('live-turn-node').innerHTML;
+  assert(liveHTML.includes('class="trace-summary-block is-live'), 'live trace-summary-block must render');
+  assert(liveHTML.includes('LIVE_FLOW_PROGRESS_2'), 'live trace block must fold the mid-turn flow_progress');
+  assert(liveHTML.includes('LIVE_STATE_DELTA_2'), 'live trace block must fold the same-second state_delta');
+  assert.strictEqual(countOcc(liveHTML, 'ace_flow_wait output (99999 bytes)'), 0, 'live tool_group spill must never render inside the live trace');
+  assert(liveHTML.includes('data-live-slot="prose"'), 'live prose slot must exist');
+  const proseSlotStart = liveHTML.indexOf('data-live-slot="prose"');
+  assert(liveHTML.slice(proseSlotStart).includes('Streaming reply...'), 'live prose slot must preserve the streaming text');
+  assert(liveHTML.indexOf('LIVE_FLOW_PROGRESS_2') < proseSlotStart, 'folded live events must render before the prose slot');
+
+  // 3. Steer-split turn: mid-turn events fold into the segment that owns their sequence number.
+  await AceLab.selectSession('s-steer');
+  await flush(12);
+  AceLab.state.expandedTraces.add('ev-5');
+  AceLab.state.expandedTraces.add('ev-5-seg-1');
+  AceLab.renderTimeline();
+  const steerHTML = host();
+  const seg1At = steerHTML.indexOf('data-trace-key="ev-5-seg-1"');
+  assert(seg1At > 0, 'steer-split second segment trace block must render');
+  assert(steerHTML.includes('data-trace-key="ev-5"'), 'steer-split first segment trace block must render');
+  const firstBlock = steerHTML.slice(0, seg1At);
+  const secondBlock = steerHTML.slice(seg1At);
+  assert(firstBlock.includes('SEG0_FLOW_PROGRESS'), 'segment 0 trace block must own the pre-steer flow_progress');
+  assert(!firstBlock.includes('SEG1_STATE_DELTA'), 'segment 0 trace block must not own the post-steer state_delta');
+  assert(secondBlock.includes('SEG1_STATE_DELTA'), 'segment 1 trace block must own the post-steer state_delta');
+  assert(!secondBlock.includes('SEG0_FLOW_PROGRESS'), 'segment 1 trace block must not own the pre-steer flow_progress');
+
+  // 4. Out-of-turn events: error banners and blocking-failed flow_progress on a turn without an
+  //    assistant_message stay visible at top-level.
+  await AceLab.selectSession('s-err');
+  await flush(12);
+  const errHTML = host();
+  assert(errHTML.includes('<div class="event-error">ERROR_BANNER_TEXT</div>'), 'error event must stay top-level');
+  assert(errHTML.includes('>flow f-broken failed<'), 'blocking-failed flow_progress without an assistant_message must stay top-level');
+
+  // 5. Blocking-failed flow_progress WITH an enclosing assistant_message: it keeps its top-level
+  //    .event-flow-chip.is-fail while the session is blocked and the run is unresolved, then folds
+  //    into the owning turn trace once the run resolves.
+  await AceLab.selectSession('s-block');
+  await flush(12);
+  AceLab.state.flowsByID['f-block-mid'] = {
+    id: 'f-block-mid', title: 'Blocked Mid Flow', primary_project_id: 'proj-a',
+    origin_session_id: 's-block', current_wave: 1, total_waves: 1, status: 'failed',
+    has_unresolved_failed: true, created_at: 6000, edges: []
+  };
+  AceLab.renderTimeline();
+  const blockCollapsed = host();
+  assert(blockCollapsed.includes('<div class="event-flow-chip is-fail">'), 'blocking-failed flow_progress with an enclosing assistant_message must keep its top-level is-fail chip');
+  assert.strictEqual(countOcc(blockCollapsed, 'flow f-block-mid failed'), 1, 'blocking-failed flow_progress must render exactly once at top level while blocked');
+  assert.strictEqual(countOcc(blockCollapsed, 'class="trace-summary-block'), 1, 'ev-13 must own exactly one collapsed trace-summary-block while blocked');
+
+  AceLab.state.expandedTraces.add('ev-13');
+  AceLab.renderTimeline();
+  const blockExpanded = host();
+  assert.strictEqual(countOcc(blockExpanded, 'flow f-block-mid failed'), 1, 'blocking-failed flow_progress must NOT be folded into the expanded turn trace while blocked');
+  assert(!blockExpanded.includes('event-flow-chip is-in-trace'), 'blocking-failed flow_progress must never render as an in-trace chip while blocked');
+  assert(blockExpanded.includes('<div class="event-flow-chip is-fail">'), 'expanded turn must keep the top-level is-fail chip while blocked');
+
+  // Run resolves -> the same event folds into ev-13's trace on the next render.
+  AceLab.state.flowsByID['f-block-mid'].status = 'completed';
+  AceLab.state.expandedTraces.delete('ev-13');
+  AceLab.renderTimeline();
+  const resolvedCollapsed = host();
+  assert.strictEqual(countOcc(resolvedCollapsed, 'event-flow-chip'), 0, 'resolved flow_progress must fold into the turn trace with no chip left at top level');
+  assert(!resolvedCollapsed.includes('flow f-block-mid failed'), 'folded flow_progress text must not render top-level');
+  assert.strictEqual(countOcc(resolvedCollapsed, 'class="trace-summary-block'), 1, 'the folded event must not create an extra trace-summary-block');
+
+  AceLab.state.expandedTraces.add('ev-13');
+  AceLab.renderTimeline();
+  const resolvedExpanded = host();
+  assert(resolvedExpanded.includes('class="event-flow-chip is-in-trace"'), 'folded flow_progress must render as an in-trace chip');
+  assert(!resolvedExpanded.includes('event-flow-chip is-fail'), 'folded flow_progress chip must not carry is-fail after the run resolves');
+  const resolvedTraceBody = resolvedExpanded.slice(resolvedExpanded.indexOf('class="trace-summary-body"'));
+  assert(resolvedTraceBody.includes('flow f-block-mid failed'), 'expanded turn trace must own the folded flow_progress chip');
+  assert(resolvedTraceBody.includes('data-trace-event-kind="flow_progress"'), 'in-trace flow_progress chip must carry its trace-event attributes');
+
+  // 6. hasPostSteps === true without timestamps: a mid-turn event must never be clamped ahead of
+  //    the intermediate prose; it belongs to the post-text trace tail block.
+  await AceLab.selectSession('s-post');
+  await flush(12);
+  AceLab.state.expandedTraces.add('ev-23');
+  AceLab.state.expandedTraces.add('ev-23-tail');
+  AceLab.renderTimeline();
+  const postHTML = host();
+  const postTailAt = postHTML.indexOf('data-trace-key="ev-23-tail"');
+  assert(postTailAt > 0, 'post-text trace tail block must render for a turn whose trailing tool step carries no timestamp');
+  const postProseAt = postHTML.indexOf('Intermediate prose');
+  assert(postProseAt >= 0, 'intermediate prose must render as its own prose block');
+  const postDeltaAt = postHTML.indexOf('POST_STEP_DELTA');
+  assert(postDeltaAt >= 0, 'mid-turn state_delta must render inside the expanded trace');
+  assert(postDeltaAt > postProseAt, 'POST_STEP_DELTA must not be clamped ahead of the intermediate prose (delta ' + postDeltaAt + ' vs prose ' + postProseAt + ')');
+  assert(postDeltaAt > postTailAt, 'POST_STEP_DELTA must land in the post-text trace block ev-23-tail (delta ' + postDeltaAt + ' vs tail ' + postTailAt + ')');
+  const postPreBlock = postHTML.slice(postHTML.indexOf('data-trace-key="ev-23"'), postProseAt);
+  assert(!postPreBlock.includes('POST_STEP_DELTA'), 'pre-prose trace block must not own the post-text mid-turn event');
+  const postPreLabel = (postPreBlock.match(/class="trace-summary-label">([\s\S]*?)<\/span>\s*<\/span>/) || [])[1] || '';
+  assert(postPreLabel.includes('Thought') && !postPreLabel.includes('event'), 'pre-prose trace summary must count only the thinking step, got: ' + postPreLabel);
+  assert(postHTML.slice(postTailAt).includes('class="trace-event-row is-delta"'), 'folded state_delta must render as an in-trace is-delta row');
+
+  // 7. seq === 0 guard: a stray unsequenced foldable event must never enter the folded-seq set and
+  //    therefore must never suppress sibling seq 0 events in renderTimeline().
+  {
+    const savedEvents = AceLab.state.events;
+    const savedEventsHasMore = AceLab.state.eventsHasMore;
+    const savedDraft = AceLab.state.draft;
+    const savedOptimistic = AceLab.state.optimisticMessages;
+    const savedCurrentSession = AceLab.state.currentSession;
+    const savedCurrentSessionId = AceLab.state.currentSessionId;
+    const savedPromptQueue = AceLab.state.promptQueue;
+
+    AceLab.state.draft = null;
+    AceLab.state.eventsHasMore = false;
+    AceLab.state.optimisticMessages = [];
+    AceLab.state.promptQueue = [];
+    AceLab.state.currentSessionId = 's-zero';
+    AceLab.state.currentSession = makeSession('s-zero', 'Zero Seq Chat');
+    AceLab.state.events = [
+      { seq: 0, session_id: 's-zero', turn_seq: 4, layer: 1, kind: 'state_delta', summary_text: 'SEQ0_FOLDABLE_DELTA', created_at: 7000 },
+      { seq: 0, session_id: 's-zero', turn_seq: 4, layer: 1, kind: 'error', summary_text: 'SEQ0_SIBLING_ERROR', created_at: 7001 },
+      { seq: 9, session_id: 's-zero', turn_seq: 4, layer: 1, kind: 'assistant_message', summary_text: 'Seq0 turn prose.', created_at: 7010 }
+    ];
+    AceLab.renderTimeline();
+    const zeroHTML = host();
+    assert(zeroHTML.includes('<div class="event-delta">SEQ0_FOLDABLE_DELTA</div>'), 'seq 0 foldable event must render top-level instead of being treated as folded');
+    assert(zeroHTML.includes('<div class="event-error">SEQ0_SIBLING_ERROR</div>'), 'seq 0 foldable event must not suppress sibling seq 0 events');
+
+    AceLab.state.events = savedEvents;
+    AceLab.state.eventsHasMore = savedEventsHasMore;
+    AceLab.state.draft = savedDraft;
+    AceLab.state.optimisticMessages = savedOptimistic;
+    AceLab.state.currentSession = savedCurrentSession;
+    AceLab.state.currentSessionId = savedCurrentSessionId;
+    AceLab.state.promptQueue = savedPromptQueue;
+    AceLab.renderTimeline();
+  }
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "chat_trace_midturn_event_folding_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write chat_trace_midturn_event_folding_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA chat trace mid-turn event folding test failed: %v\n%s", cerr, string(out))
 	}
 }
 
