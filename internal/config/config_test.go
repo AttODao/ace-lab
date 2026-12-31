@@ -6327,3 +6327,362 @@ func TestExecutionOffloadDirtyWorktreePolicyValidation(t *testing.T) {
 		t.Fatalf("LoadDaemonConfig dirty_worktree_policy=nope err = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func TestWebSearchConfigTriModal(t *testing.T) {
+	const validEndpoint = "http://127.0.0.1:8081/"
+
+	// ---- Positive: empty endpoint stays inert so the daemon exposes no web search tooling. ----
+	t.Run("empty endpoint stays disabled", func(t *testing.T) {
+		cfg, _, _ := minimalValidBundle(t)
+		if err := ValidateDaemonConfig(&cfg); err != nil {
+			t.Fatalf("ValidateDaemonConfig(default) err = %v, want nil", err)
+		}
+		if cfg.WebSearch != (WebSearchConfig{}) {
+			t.Fatalf("default web_search = %+v, want zero value", cfg.WebSearch)
+		}
+		if cfg.WebSearch.Endpoint != "" {
+			t.Fatalf("default endpoint = %q, want empty", cfg.WebSearch.Endpoint)
+		}
+		if cfg.WebSearch.EffectiveDenyNativeSearch() {
+			t.Fatalf("EffectiveDenyNativeSearch() = true without endpoint, want false")
+		}
+
+		// deny_native_search=true must stay inert while no endpoint is configured.
+		cfgDeny, _, _ := minimalValidBundle(t)
+		cfgDeny.WebSearch = WebSearchConfig{DenyNativeSearch: boolPtr(true)}
+		if err := ValidateDaemonConfig(&cfgDeny); err != nil {
+			t.Fatalf("ValidateDaemonConfig(deny_native_search only) err = %v, want nil", err)
+		}
+		if cfgDeny.WebSearch.EffectiveDenyNativeSearch() {
+			t.Fatalf("EffectiveDenyNativeSearch() = true without endpoint, want false")
+		}
+	})
+
+	// ---- Positive: valid endpoint is normalized and omitted fields take their defaults. ----
+	t.Run("valid endpoint strips trailing slash and populates defaults", func(t *testing.T) {
+		cfg, _, _ := minimalValidBundle(t)
+		cfg.WebSearch = WebSearchConfig{Endpoint: validEndpoint}
+		if err := ValidateDaemonConfig(&cfg); err != nil {
+			t.Fatalf("ValidateDaemonConfig(valid endpoint) err = %v, want nil", err)
+		}
+		ws := cfg.WebSearch
+		if ws.Endpoint != "http://127.0.0.1:8081" {
+			t.Fatalf("endpoint = %q, want trailing slash stripped", ws.Endpoint)
+		}
+		if ws.TimeoutS != 20 {
+			t.Fatalf("timeout_s = %d, want 20", ws.TimeoutS)
+		}
+		if ws.DefaultMaxResults != 5 {
+			t.Fatalf("default_max_results = %d, want 5", ws.DefaultMaxResults)
+		}
+		if ws.MaxResultsCap != 20 {
+			t.Fatalf("max_results_cap = %d, want 20", ws.MaxResultsCap)
+		}
+		if ws.DefaultFetchChars != 8000 {
+			t.Fatalf("default_fetch_chars = %d, want 8000", ws.DefaultFetchChars)
+		}
+		if ws.MaxFetchChars != 24000 {
+			t.Fatalf("max_fetch_chars = %d, want 24000", ws.MaxFetchChars)
+		}
+		want := DefaultWebSearchConfig()
+		want.Endpoint = "http://127.0.0.1:8081"
+		if ws != want {
+			t.Fatalf("web_search = %+v, want %+v", ws, want)
+		}
+		// deny_native_search omitted resolves to deny (default-on).
+		if !ws.EffectiveDenyNativeSearch() {
+			t.Fatalf("EffectiveDenyNativeSearch() = false with omitted deny_native_search, want true")
+		}
+
+		// Explicit true stays true.
+		cfgTrue, _, _ := minimalValidBundle(t)
+		cfgTrue.WebSearch = WebSearchConfig{Endpoint: validEndpoint, DenyNativeSearch: boolPtr(true)}
+		if err := ValidateDaemonConfig(&cfgTrue); err != nil {
+			t.Fatalf("ValidateDaemonConfig(deny_native_search=true) err = %v, want nil", err)
+		}
+		if !cfgTrue.WebSearch.EffectiveDenyNativeSearch() {
+			t.Fatalf("EffectiveDenyNativeSearch() = false with deny_native_search=true, want true")
+		}
+
+		// Explicit false lets engine-native search survive.
+		cfgFalse, _, _ := minimalValidBundle(t)
+		cfgFalse.WebSearch = WebSearchConfig{Endpoint: validEndpoint, DenyNativeSearch: boolPtr(false)}
+		if err := ValidateDaemonConfig(&cfgFalse); err != nil {
+			t.Fatalf("ValidateDaemonConfig(deny_native_search=false) err = %v, want nil", err)
+		}
+		if cfgFalse.WebSearch.EffectiveDenyNativeSearch() {
+			t.Fatalf("EffectiveDenyNativeSearch() = true with deny_native_search=false, want false")
+		}
+	})
+
+	// ---- Positive: explicit in-range values survive while Endpoint/Language get trimmed. ----
+	t.Run("explicit in-range values are preserved", func(t *testing.T) {
+		cfg, _, _ := minimalValidBundle(t)
+		cfg.WebSearch = WebSearchConfig{
+			Endpoint:          " https://search.local:8443/api/ ",
+			TimeoutS:          45,
+			DefaultMaxResults: 8,
+			MaxResultsCap:     30,
+			DefaultFetchChars: 4096,
+			MaxFetchChars:     32000,
+			DefaultLanguage:   "  ja  ",
+		}
+		if err := ValidateDaemonConfig(&cfg); err != nil {
+			t.Fatalf("ValidateDaemonConfig(explicit values) err = %v, want nil", err)
+		}
+		ws := cfg.WebSearch
+		if ws.Endpoint != "https://search.local:8443/api" {
+			t.Fatalf("endpoint = %q, want trimmed without trailing slash", ws.Endpoint)
+		}
+		if ws.DefaultLanguage != "ja" {
+			t.Fatalf("default_language = %q, want ja", ws.DefaultLanguage)
+		}
+		if ws.TimeoutS != 45 || ws.DefaultMaxResults != 8 || ws.MaxResultsCap != 30 {
+			t.Fatalf("results fields = (%d,%d,%d), want (45,8,30)", ws.TimeoutS, ws.DefaultMaxResults, ws.MaxResultsCap)
+		}
+		if ws.DefaultFetchChars != 4096 || ws.MaxFetchChars != 32000 {
+			t.Fatalf("fetch fields = (%d,%d), want (4096,32000)", ws.DefaultFetchChars, ws.MaxFetchChars)
+		}
+	})
+
+	// ---- Negative: negative numbers are rejected even while the endpoint is empty. ----
+	t.Run("negative numeric fields rejected with empty endpoint", func(t *testing.T) {
+		cases := []struct {
+			field string
+			set   func(w *WebSearchConfig)
+		}{
+			{"timeout_s", func(w *WebSearchConfig) { w.TimeoutS = -1 }},
+			{"default_max_results", func(w *WebSearchConfig) { w.DefaultMaxResults = -1 }},
+			{"max_results_cap", func(w *WebSearchConfig) { w.MaxResultsCap = -1 }},
+			{"default_fetch_chars", func(w *WebSearchConfig) { w.DefaultFetchChars = -1 }},
+			{"max_fetch_chars", func(w *WebSearchConfig) { w.MaxFetchChars = -1 }},
+		}
+		for _, tc := range cases {
+			cfg, _, _ := minimalValidBundle(t)
+			tc.set(&cfg.WebSearch)
+			if cfg.WebSearch.Endpoint != "" {
+				t.Fatalf("%s: setup endpoint must stay empty", tc.field)
+			}
+			err := ValidateDaemonConfig(&cfg)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("web_search.%s=-1 err = %v, want ErrInvalidConfig", tc.field, err)
+			}
+			if !strings.Contains(err.Error(), "web_search."+tc.field) || !strings.Contains(err.Error(), "negative") {
+				t.Fatalf("web_search.%s=-1 err = %q, want web_search.%s negative mention", tc.field, err.Error(), tc.field)
+			}
+		}
+	})
+
+	// ---- Negative: bad endpoint shapes are rejected once an endpoint is set. ----
+	t.Run("invalid endpoints are rejected", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			endpoint string
+			want     string
+		}{
+			{"ftp scheme", "ftp://127.0.0.1:8081", "must use http or https scheme"},
+			{"missing host", "http:///search", "must include a host"},
+			{"userinfo", "http://user:pass@127.0.0.1:8081", "must not contain userinfo"},
+			{"fragment", "http://127.0.0.1:8081/search#frag", "must not contain a fragment"},
+		}
+		for _, tc := range cases {
+			cfg, _, _ := minimalValidBundle(t)
+			cfg.WebSearch = WebSearchConfig{Endpoint: tc.endpoint}
+			err := ValidateDaemonConfig(&cfg)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("%s: err = %v, want ErrInvalidConfig", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err = %q, want mention of %q", tc.name, err.Error(), tc.want)
+			}
+		}
+	})
+
+	// ---- Boundary: inclusive limits accept the edges and reject one step beyond. ----
+	t.Run("numeric range boundaries", func(t *testing.T) {
+		allowed := []struct {
+			name string
+			ws   WebSearchConfig
+		}{
+			{"timeout_s lower bound 1", WebSearchConfig{Endpoint: validEndpoint, TimeoutS: 1}},
+			{"timeout_s upper bound 120", WebSearchConfig{Endpoint: validEndpoint, TimeoutS: 120}},
+			{"default_max_results lower bound 1", WebSearchConfig{Endpoint: validEndpoint, DefaultMaxResults: 1, MaxResultsCap: 1}},
+			{"default_max_results upper bound 50", WebSearchConfig{Endpoint: validEndpoint, DefaultMaxResults: 50, MaxResultsCap: 50}},
+			{"default_max_results equal to cap", WebSearchConfig{Endpoint: validEndpoint, DefaultMaxResults: 20, MaxResultsCap: 20}},
+			{"default_fetch_chars lower bound 256", WebSearchConfig{Endpoint: validEndpoint, DefaultFetchChars: 256, MaxFetchChars: 256}},
+			{"default_fetch_chars upper bound 64000", WebSearchConfig{Endpoint: validEndpoint, DefaultFetchChars: 64000, MaxFetchChars: 64000}},
+			{"default_fetch_chars equal to max", WebSearchConfig{Endpoint: validEndpoint, DefaultFetchChars: 8000, MaxFetchChars: 8000}},
+		}
+		for _, tc := range allowed {
+			cfg, _, _ := minimalValidBundle(t)
+			cfg.WebSearch = tc.ws
+			if err := ValidateDaemonConfig(&cfg); err != nil {
+				t.Fatalf("%s: err = %v, want nil", tc.name, err)
+			}
+		}
+
+		rejected := []struct {
+			name string
+			ws   WebSearchConfig
+			want string
+		}{
+			{"timeout_s above 120", WebSearchConfig{Endpoint: validEndpoint, TimeoutS: 121}, "web_search.timeout_s must be in 1..120"},
+			{"default_max_results above 50", WebSearchConfig{Endpoint: validEndpoint, DefaultMaxResults: 51, MaxResultsCap: 50}, "web_search.default_max_results must be in 1..50"},
+			{"max_results_cap above 50", WebSearchConfig{Endpoint: validEndpoint, MaxResultsCap: 51, DefaultMaxResults: 5}, "web_search.max_results_cap must be in 1..50"},
+			{"default_max_results exceeds cap", WebSearchConfig{Endpoint: validEndpoint, DefaultMaxResults: 10, MaxResultsCap: 5}, "must not exceed max_results_cap"},
+			{"default_fetch_chars below 256", WebSearchConfig{Endpoint: validEndpoint, DefaultFetchChars: 255}, "web_search.default_fetch_chars must be in 256..64000"},
+			{"max_fetch_chars above 64000", WebSearchConfig{Endpoint: validEndpoint, MaxFetchChars: 64001, DefaultFetchChars: 8000}, "web_search.max_fetch_chars must be in 256..64000"},
+			{"default_fetch_chars exceeds max", WebSearchConfig{Endpoint: validEndpoint, DefaultFetchChars: 9000, MaxFetchChars: 8000}, "must not exceed max_fetch_chars"},
+		}
+		for _, tc := range rejected {
+			cfg, _, _ := minimalValidBundle(t)
+			cfg.WebSearch = tc.ws
+			err := ValidateDaemonConfig(&cfg)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("%s: err = %v, want ErrInvalidConfig", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err = %q, want mention of %q", tc.name, err.Error(), tc.want)
+			}
+		}
+	})
+}
+
+func TestToolPresetShellRTKCompressTOMLAndInheritance(t *testing.T) {
+	d, e, r := minimalValidBundle(t)
+	dir := t.TempDir()
+
+	basePath := writeTempFile(t, dir, "base.toml", `
+profile_id = "base"
+match_patterns = ["*parent*"]
+
+[prompt_overlay]
+static_prefix_addendum = "Line base."
+dynamic_tail_reanchor = "Reanchor {worktree_path}"
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = true
+shell_rtk_compress = true
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 3
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = ["bridge-mw"]
+`)
+	inheritPath := writeTempFile(t, dir, "inherit.toml", `
+profile_id = "rtk-inherit"
+inherits = "base"
+`)
+	overridePath := writeTempFile(t, dir, "override.toml", `
+profile_id = "rtk-override"
+inherits = "base"
+
+[tool_preset]
+shell_rtk_compress = false
+`)
+	// Standalone profile whose [tool_preset] omits shell_rtk_compress entirely.
+	omittedPath := writeTempFile(t, dir, "omitted.toml", `
+profile_id = "rtk-omitted"
+match_patterns = ["*omitted*"]
+
+[prompt_overlay]
+static_prefix_addendum = "Line omitted."
+dynamic_tail_reanchor = "Reanchor {worktree_path}"
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 3
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = ["bridge-mw"]
+`)
+
+	loadRaw := func(name, path string) RawModelBehaviorProfile {
+		t.Helper()
+		raw, err := LoadRawProfile(path)
+		if err != nil {
+			t.Fatalf("LoadRawProfile %s: %v", name, err)
+		}
+		return raw
+	}
+	rawBase := loadRaw("base", basePath)
+	rawInherit := loadRaw("rtk-inherit", inheritPath)
+	rawOverride := loadRaw("rtk-override", overridePath)
+	rawOmitted := loadRaw("rtk-omitted", omittedPath)
+
+	// (1) TOML decoding records key presence through the raw pointer.
+	if rawBase.ToolPreset.ShellRTKCompress == nil || !*rawBase.ToolPreset.ShellRTKCompress {
+		t.Fatalf("raw base shell_rtk_compress = %v, want true", rawBase.ToolPreset.ShellRTKCompress)
+	}
+	if rawOmitted.ToolPreset.ShellRTKCompress != nil {
+		t.Fatalf("raw omitted shell_rtk_compress = %v, want nil (key absent)", *rawOmitted.ToolPreset.ShellRTKCompress)
+	}
+	if rawOverride.ToolPreset.ShellRTKCompress == nil || *rawOverride.ToolPreset.ShellRTKCompress {
+		t.Fatalf("raw override shell_rtk_compress = %v, want false", rawOverride.ToolPreset.ShellRTKCompress)
+	}
+
+	resolved, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{rawBase, rawInherit, rawOverride, rawOmitted})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateAll: %v", err)
+	}
+
+	// (2) The parent's shell_rtk_compress=true loads into the resolved profile.
+	if !resolved["base"].ToolPreset.ShellRTKCompress {
+		t.Fatalf("resolved base shell_rtk_compress = false, want true")
+	}
+	// (3) A child that omits the key inherits the parent's true.
+	if !resolved["rtk-inherit"].ToolPreset.ShellRTKCompress {
+		t.Fatalf("resolved rtk-inherit shell_rtk_compress = false, want inherited true")
+	}
+	// (4) A child that sets false overrides the parent's true.
+	if resolved["rtk-override"].ToolPreset.ShellRTKCompress {
+		t.Fatalf("resolved rtk-override shell_rtk_compress = true, want explicit false override")
+	}
+	// (5) A standalone profile omitting the key keeps the zero value (false).
+	if resolved["rtk-omitted"].ToolPreset.ShellRTKCompress {
+		t.Fatalf("resolved rtk-omitted shell_rtk_compress = true, want false")
+	}
+
+	// (6) The resolved value survives the JSON shape used by the profile override PATCH API.
+	body, merr := json.Marshal(resolved["rtk-inherit"].ToolPreset)
+	if merr != nil {
+		t.Fatalf("json.Marshal tool_preset: %v", merr)
+	}
+	if !strings.Contains(string(body), `"shell_rtk_compress":true`) {
+		t.Fatalf("tool_preset JSON = %s, want shell_rtk_compress:true", body)
+	}
+}

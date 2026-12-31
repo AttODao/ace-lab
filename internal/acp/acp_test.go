@@ -17591,3 +17591,126 @@ func TestReviewP1P2OpenAISteerEphemeralAndRefGuard(t *testing.T) {
 		}
 	})
 }
+
+// TestEvaluatePreToolUseDeniesNativeWebSearch pins the PreToolUse gate for the engine-native
+// search_web tool. While a configured web_search backend is active (DenyNativeWebSearch=true)
+// the native tool must be denied with a reason that points at the MCP web tools, and the MCP
+// web tools themselves must stay callable so the redirect actually works.
+func TestEvaluatePreToolUseDeniesNativeWebSearch(t *testing.T) {
+	nativeReq := PreToolUseRequest{ToolName: "search_web"}
+
+	denyPol := PreToolUsePolicy{DenyNativeWebSearch: true}
+	dec := EvaluatePreToolUseRequestWithPolicy(nativeReq, denyPol)
+	if dec.Decision != "deny" {
+		t.Fatalf("search_web with DenyNativeWebSearch=true = %+v, want deny", dec)
+	}
+	if !strings.Contains(dec.Reason, "ace_web_search") || !strings.Contains(dec.Reason, "ace_web_fetch") {
+		t.Fatalf("search_web deny reason = %q, want redirect mention of ace_web_search / ace_web_fetch", dec.Reason)
+	}
+
+	// Default policy (DenyNativeWebSearch=false) keeps the native tool available.
+	allowPol := PreToolUsePolicy{}
+	dec = EvaluatePreToolUseRequestWithPolicy(nativeReq, allowPol)
+	if dec.Decision != "allow" {
+		t.Fatalf("search_web with DenyNativeWebSearch=false = %+v, want allow", dec)
+	}
+
+	// The deny is scoped to search_web: sibling orchestration native tools stay allowed.
+	if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "update_steps"}, denyPol); dec.Decision != "allow" {
+		t.Fatalf("update_steps with DenyNativeWebSearch=true = %+v, want allow", dec)
+	}
+
+	// The redirect target must remain callable through the built-in ace MCP server.
+	redirect := PreToolUseRequest{
+		ToolName:  "call_mcp_tool",
+		ToolInput: json.RawMessage(`{"ServerName":"ace","ToolName":"ace_web_search"}`),
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(redirect, denyPol); dec.Decision != "allow" {
+		t.Fatalf("call_mcp_tool ace/ace_web_search with DenyNativeWebSearch=true = %+v, want allow", dec)
+	}
+	redirectFetch := PreToolUseRequest{
+		ToolName:  "call_mcp_tool",
+		ToolInput: json.RawMessage(`{"ServerName":"ace","ToolName":"ace_web_fetch"}`),
+	}
+	if dec := EvaluatePreToolUseRequestWithPolicy(redirectFetch, denyPol); dec.Decision != "allow" {
+		t.Fatalf("call_mcp_tool ace/ace_web_fetch with DenyNativeWebSearch=true = %+v, want allow", dec)
+	}
+}
+
+// TestWorkerManagerWithDenyNativeWebSearchWiresPreToolUsePolicy verifies the daemon-level
+// ManagerOption surfaces through PreToolUsePolicyLookup for every registered session, and
+// that omitting the option keeps native search alive (the unconfigured default).
+func TestWorkerManagerWithDenyNativeWebSearchWiresPreToolUsePolicy(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 12, 40, 0, 0, time.UTC))
+
+	prof := defaultProfile()
+	prof.EnginePassthrough.DisableNativeTools = false
+
+	newMgr := func(opts ...ManagerOption) *WorkerManager {
+		base := []ManagerOption{WithClock(fc)}
+		mgr := NewWorkerManager(append(base, opts...)...)
+		t.Cleanup(func() { mgr.Shutdown(ctx) })
+		return mgr
+	}
+	register := func(t *testing.T, mgr *WorkerManager, sid string) PreToolUsePolicy {
+		t.Helper()
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-web-deny",
+			EngineSpec:   config.EngineSpec{Kind: "web_deny_stub"},
+			ModelID:      "mod-web-deny",
+			Profile:      prof,
+			WorktreePath: worktree,
+			Mode:         "act",
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+		pol, ok := mgr.PreToolUsePolicyLookup(sid)
+		if !ok {
+			t.Fatalf("PreToolUsePolicyLookup(%s) returned ok=false", sid)
+		}
+		return pol
+	}
+
+	t.Run("deny_enabled", func(t *testing.T) {
+		mgr := newMgr(WithDenyNativeWebSearch(true))
+		pol := register(t, mgr, "s-web-deny-on")
+		if !pol.DenyNativeWebSearch {
+			t.Fatalf("PreToolUsePolicyLookup DenyNativeWebSearch = false, want true")
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "search_web"}, pol); dec.Decision != "deny" {
+			t.Fatalf("search_web = %+v, want deny", dec)
+		}
+	})
+
+	t.Run("deny_disabled_by_default", func(t *testing.T) {
+		mgr := newMgr()
+		pol := register(t, mgr, "s-web-deny-off")
+		if pol.DenyNativeWebSearch {
+			t.Fatalf("PreToolUsePolicyLookup DenyNativeWebSearch = true, want false by default")
+		}
+		if dec := EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{ToolName: "search_web"}, pol); dec.Decision != "allow" {
+			t.Fatalf("search_web = %+v, want allow", dec)
+		}
+	})
+}
+
+// TestIsParallelSafeOpenAIToolWebToolsBatchable pins that the optional MCP web tools join the
+// parallel read-only batch group in openai_http, so sibling ace_web_search / ace_web_fetch
+// calls from one model step run concurrently in both Act and strict read-only modes.
+func TestIsParallelSafeOpenAIToolWebToolsBatchable(t *testing.T) {
+	for _, name := range []string{"ace_web_search", "ace_web_fetch", "  ace_web_search  ", "  ace_web_fetch  "} {
+		for _, strictReadOnly := range []bool{false, true} {
+			if !isParallelSafeOpenAITool(name, strictReadOnly) {
+				t.Fatalf("isParallelSafeOpenAITool(%q, %v) = false, want true", name, strictReadOnly)
+			}
+		}
+	}
+	// A mixed batch keeps the mutating barrier intact: web tools batch, ace_edit does not.
+	if isParallelSafeOpenAITool("ace_edit", false) {
+		t.Fatal("isParallelSafeOpenAITool(\"ace_edit\", false) = true, want false")
+	}
+}

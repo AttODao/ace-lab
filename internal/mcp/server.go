@@ -295,6 +295,76 @@ func WithShellTimeout(d time.Duration) Option {
 	}
 }
 
+// WithWebSearchConfig configures the optional web search / page fetch backend. The web tools
+// (ace_web_search, ace_web_fetch) are only listed and dispatchable while Endpoint is non-empty.
+func WithWebSearchConfig(cfg config.WebSearchConfig) Option {
+	return func(s *Server) {
+		s.webSearch = cfg
+	}
+}
+
+// WithWebHTTPClient overrides the HTTP client used by ace_web_search and ace_web_fetch.
+func WithWebHTTPClient(client *http.Client) Option {
+	return func(s *Server) {
+		if client != nil {
+			s.webHTTPClient = client
+		}
+	}
+}
+
+// WithRGPath pins the ripgrep binary used for fast search. An empty bin explicitly forces the
+// pure-Go ace_search fallback, which keeps tests hermetic on hosts that do have rg installed.
+func WithRGPath(bin string) Option {
+	return func(s *Server) {
+		s.rgBin = bin
+		s.rgBinSet = true
+	}
+}
+
+// WithRTKPath pins the rtk binary used for ace_shell output compression. An empty bin explicitly
+// disables rtk so tests observe uncompressed shell output.
+func WithRTKPath(bin string) Option {
+	return func(s *Server) {
+		s.rtkBin = bin
+		s.rtkBinSet = true
+	}
+}
+
+// webSearchEnabled reports whether a web search endpoint is configured on this server.
+func (s *Server) webSearchEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	ep := s.webSearch.Endpoint
+	s.mu.RUnlock()
+	return strings.TrimSpace(ep) != ""
+}
+
+// webSearchConfig returns a copy of the configured web search backend settings.
+func (s *Server) webSearchConfig() config.WebSearchConfig {
+	if s == nil {
+		return config.WebSearchConfig{}
+	}
+	s.mu.RLock()
+	cfg := s.webSearch
+	s.mu.RUnlock()
+	return cfg
+}
+
+// webHTTPClientOrDefault returns the injected web HTTP client, falling back to a shared default.
+func (s *Server) webHTTPClientOrDefault() *http.Client {
+	if s != nil {
+		s.mu.RLock()
+		c := s.webHTTPClient
+		s.mu.RUnlock()
+		if c != nil {
+			return c
+		}
+	}
+	return defaultWebHTTPClient
+}
+
 // WithExtraTools registers additional MCP tools onto the server's cloned ToolRegistry.
 func WithExtraTools(specs ...ToolSpec) Option {
 	return func(s *Server) {
@@ -346,6 +416,12 @@ type Server struct {
 	handoffOutbox      HandoffOutboxEnqueuer
 	registry           *ToolRegistry
 	extraToolErrs      []error
+	webSearch          config.WebSearchConfig
+	webHTTPClient      *http.Client
+	rgBin              string
+	rgBinSet           bool
+	rtkBin             string
+	rtkBinSet          bool
 
 	mu       sync.RWMutex
 	sessions map[string]*registeredSession
@@ -616,9 +692,13 @@ func (s *Server) ExtraToolErrors() []error {
 }
 
 // ListTools returns the lexicographically sorted tool schemas registered on this Server
-// for the given profile.
+// for the given profile. ace_web_search / ace_web_fetch are included only when a web search
+// endpoint is configured.
 func (s *Server) ListTools(prof config.ModelBehaviorProfile) []ToolDefinition {
-	return s.registry.ListTools(prof)
+	if s == nil {
+		return nil
+	}
+	return s.registry.listToolsForProfile(prof, s.webSearchEnabled())
 }
 
 // ListToolsForContext returns the lexicographically sorted tool schemas registered
@@ -627,6 +707,7 @@ func (s *Server) ListToolsForContext(vctx ToolVisibilityContext) []ToolDefinitio
 	if s == nil {
 		return nil
 	}
+	vctx.WebSearchEnabled = s.webSearchEnabled()
 	return s.registry.ListToolsForContext(vctx)
 }
 
@@ -639,7 +720,9 @@ func (s *Server) SessionVisibilityContext(sessionID string) (ToolVisibilityConte
 	if rs == nil || rs.state == nil {
 		return ToolVisibilityContext{}, false
 	}
-	return rs.state.visibilityContext(), true
+	vctx := rs.state.visibilityContext()
+	vctx.WebSearchEnabled = s.webSearchEnabled()
+	return vctx, true
 }
 
 // ListToolsForSession returns the lexicographically sorted tool schemas visible to sessionID,

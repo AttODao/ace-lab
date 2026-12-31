@@ -150,7 +150,11 @@ resolves a failed node (`resolution_state: "acked"`).
 
 ## Part B — MCP Tool Registry
 
-Exactly **31** MCP tools are registered. Names are listed in strict lexicographical order.
+Exactly **31** MCP tools are registered unconditionally, and names are listed in strict
+lexicographical order below. Two further tools (`ace_web_search`, `ace_web_fetch`) are registered in
+the default registry but stay `cond` — neither listed nor dispatchable until
+`[web_search].endpoint` is configured — so the registry holds **33** tools in total; see
+[Conditional Web Tools](#conditional-web-tools-cond) below the main table.
 
 Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` = filtered out;
 `cond` = conditionally available (see the notes below the table).
@@ -215,6 +219,34 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 - **critic** — `DisableAllTools = true` (adjudicator/reviewer configuration): no MCP server is
   exposed to the engine at all, so the tool list is empty.
 
+### Conditional Web Tools (`cond`)
+
+`ace_web_search` and `ace_web_fetch` are registered in `mcp.DefaultRegistry()` but gated by
+`ToolVisibilityContext.WebSearchEnabled`, which `mcp.Server` derives from its own
+`[web_search].endpoint` configuration. They are therefore **absent** from the table above (which is
+verified against visibility contexts with no web backend configured) and appear only after an
+operator configures a backend:
+
+| Tool Name | minimal | standard | side_session | flow_worker | swarm_worker | ephemeral | critic |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `ace_web_fetch` | cond | cond | cond | cond | cond | cond | no |
+| `ace_web_search` | cond | cond | cond | cond | cond | cond | no |
+
+- **`cond`** — listed and dispatchable only while `[web_search].endpoint` is non-empty
+  (`mcp.Server.webSearchEnabled()`); otherwise `tools/list` omits both tools and a direct call fails
+  with `tool "ace_web_search" is disabled because web search is not configured`. Both tools are
+  additionally in the Swarm-worker and Side-session read-only allowlists, so enabling the backend
+  exposes them in those contexts too.
+- **`no`** for `critic` — `DisableAllTools = true` exposes no MCP server at all, so no tool is
+  listed regardless of web configuration.
+- Both tools are read-only and parallel-safe, prefix every result with the
+  `[untrusted external web content]` banner, scrub ANSI escapes and credential-shaped tokens, and
+  cap the backend response at `4 MiB`; `ace_web_fetch` rejects loopback, private, and link-local
+  destinations.
+- When a backend is configured, `WebSearchConfig.EffectiveDenyNativeSearch()` (default `true`,
+  overridable via `[web_search].deny_native_search = false`) makes the ACP `PreToolUse` hook deny the
+  engine-native `search_web` tool with a redirect to `ace_web_search` / `ace_web_fetch`.
+
 ### Preset Profiles (`minimal` / `coding` / `standard`)
 
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or
@@ -230,7 +262,7 @@ empty preset value falls back to `standard`:
 - **`standard`** — the full daemon surface: 8 core tools plus 7 flow tools, 5 coordinator swarm
   tools, and 8 workspace admin tools, minus the member-only and side-session-only entries.
 
-### `ace_read`, `ace_search` and Multi-Hunk `ace_edit` Contract (Wave 3)
+### `ace_read`, `ace_search`, `ace_shell` and Multi-Hunk `ace_edit` Contract (Wave 3)
 
 - **`ace_read`** — arguments `path`, optional `mode` (`raw` \| `hashline` \| `outline`), optional
   `start_line` / `end_line` (1-based, inclusive). The range pair narrows the returned window to
@@ -241,10 +273,27 @@ empty preset value falls back to `standard`:
   def, struct, enum, interface, and similar) for text formats. `ace_read` always enforces
   `policy.Broker` `AccessRead` on the canonical path and still rejects binary/NUL/invalid-UTF-8
   files.
-- **`ace_search`** — pure-Go, read-only, bounded UTF-8 search: glob + literal/regex matching over
-  the worktree with a hard result cap, returning `path:line: text` hits. It never shells out to an
-  external searcher, and every candidate file is filtered through the per-file `policy.Broker`
-  path check before it is read, so denied paths are never even opened.
+- **`ace_search`** — read-only, bounded UTF-8 search backed by **ripgrep** when an `rg` binary
+  resolves (pure-Go fallback otherwise): glob + literal/regex matching over the worktree with a hard
+  result cap, returning `path:line: text` hits. `mode` (`matches` default \| `files` \| `count`),
+  `file_type` (validated `rg --type` name such as `go` / `nix` / `rust` / `md`), and
+  `include_ignored` (default `false`, so `.gitignore` rules are respected via `--no-require-git`)
+  drive the `rg` invocation (`--no-follow --no-config --color never --max-filesize 2M --sort path`,
+  `--files` for glob-only listing, `--fixed-strings` for literal patterns, `--json` for
+  `matches`). Every emitted path is `Lstat`-verified as a regular file (never a symlink) and
+  authorized through the per-file `policy.Broker` path check before any line or count is printed, so
+  denied paths are never opened; hitting `max_results` cancels the run context and kills the `rg`
+  process group immediately.
+- **`ace_shell`** — `cmd` plus optional `raw` (`false` default). While the session profile sets
+  `ToolPreset.shell_rtk_compress = true`, `rtk` is resolved from `PATH` and a **single simple
+  command** (no pipes, redirections, chaining, subshells, expansions, env assignments, or `bin`
+  containing `/`) from a strict allowlist — `git status|log|diff`, `ls`, `tree`, `go test`,
+  `cargo test|clippy`, `golangci-lint run`, `pytest` — is executed directly as
+  `rtk <argv...>` with no extra shell re-parsing, so verbose output reaches the model compressed.
+  Output is never wrapped when `raw=true`, when compression is disabled, when the command requests
+  machine-readable or security-sensitive output (`--porcelain`, `-z`, `--format`/`--pretty`,
+  `--binary`/`--patch`/`--numstat`/`--shortstat`, `-1`/`-0`, `-json`, `--message-format`,
+  `--out-format`, `--json-report`, `-q`, `--tb=no`, …), or when `rtk` is absent.
 - **Multi-hunk `ace_edit`** — `edits[]` (each `{start_ref, end_ref, replacement, anchor_ref?}`)
   applies an atomic multi-hunk edit: every hunk is validated against the *original* document before
   any byte is written, hunks are applied **bottom-up** (descending start line) so earlier line
@@ -268,6 +317,9 @@ empty preset value falls back to `standard`:
 5. Per-turn `ace_swarm_post` calls are capped at 32.
 6. Registration is idempotent: `ace_parent_context` and `ace_macro` are only registered when a
    provider/controller is attached and are skipped if already present.
+7. `ace_web_search` and `ace_web_fetch` are dropped from every listing and refused on dispatch
+   whenever `[web_search].endpoint` is empty, regardless of preset or session class (see
+   [Conditional Web Tools](#conditional-web-tools-cond)).
 
 ### Names That Must Never Appear as Registered Tools
 

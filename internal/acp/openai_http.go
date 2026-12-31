@@ -2621,14 +2621,15 @@ func (d *openAIHTTPDriver) applyOpenAIUsage(ctx context.Context, u *openAIUsageW
 }
 
 // isParallelSafeOpenAITool reports whether name may run concurrently with sibling
-// tool calls from the same model step. Read/search and swarm reporting tools never
-// mutate the worktree, so they stay parallel-safe in Act mode (strictReadOnly=false).
-// ace_shell is only parallel-safe under strictReadOnly, and every mutating tool
-// (ace_edit, ace_exec, ace_macro, Act-mode ace_shell, ...) returns false so it acts
-// as a strict ordering barrier inside a mixed batch.
+// tool calls from the same model step. Read/search, web search/fetch, and swarm
+// reporting tools never mutate the worktree, so they stay parallel-safe in Act mode
+// (strictReadOnly=false). ace_shell is only parallel-safe under strictReadOnly, and
+// every mutating tool (ace_edit, ace_exec, ace_macro, Act-mode ace_shell, ...) returns
+// false so it acts as a strict ordering barrier inside a mixed batch.
 func isParallelSafeOpenAITool(name string, strictReadOnly bool) bool {
 	switch strings.TrimSpace(name) {
-	case "ace_read", "ace_search", "ace_swarm_post", "ace_swarm_board":
+	case "ace_read", "ace_search", "ace_swarm_post", "ace_swarm_board",
+		"ace_web_search", "ace_web_fetch":
 		return true
 	case "ace_shell":
 		return strictReadOnly

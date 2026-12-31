@@ -311,6 +311,9 @@ type PreToolUsePolicy struct {
 	// DenySubagent blocks invoke_subagent inside Flow/Swarm worker sessions, where
 	// nested engine subagents bypass the parent orchestration and tool budget.
 	DenySubagent bool
+	// DenyNativeWebSearch blocks the native search_web tool when a configured
+	// web_search backend is active, steering traffic to MCP ace_web_search / ace_web_fetch.
+	DenyNativeWebSearch bool
 	// CheckToolStepBudget, when non-nil, is consulted for every would-be-allowed
 	// tool call so a worker can be stopped once its per-turn tool step budget is spent.
 	CheckToolStepBudget func(toolName string) (allowed bool, reason string)
@@ -682,6 +685,12 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 
 	// Case F: Safe orchestration native tools (explicitly excluding swarm, schedule, run_workflow).
 	if isSafeOrchestrationNativeTool(name) {
+		if name == "search_web" && pol.DenyNativeWebSearch {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "Native search_web denied (configured web_search backend active); use MCP ace_web_search / ace_web_fetch.",
+			}
+		}
 		if pol.DisableNativeTools {
 			return PreToolUseDecision{
 				Decision: "deny",

@@ -318,7 +318,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		hasHeldPinPermit := ms.turnEndPermit != nil || ms.adoptedPinPermit != nil
 		ms.mu.Unlock()
 		if hasHeldPinPermit {
-			m.preemptIdlePinnedForWaitersForLane(activeCfg.SubprocessLane)
+			m.preemptIdlePinnedForWaiters()
 		}
 		close(doneCh)
 	}()
@@ -591,7 +591,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		borrowedAdopted := false
 		if isSubproc {
 			var perr error
-			activePermit, borrowedAdopted, perr = m.takeOrAcquireTurnPermit(turnCtx, ms, cfg.SubprocessDepth, cfg.SubprocessLane)
+			activePermit, borrowedAdopted, perr = m.takeOrAcquireTurnPermit(turnCtx, ms, cfg.SubprocessDepth)
 			if perr != nil {
 				if turnCtx.Err() != nil {
 					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
@@ -717,7 +717,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						if staleDrv != nil {
 							m.closePoisonedDriver(execCtx, ms, staleDrv)
 						}
-						reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth, cfg.SubprocessLane)
+						reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth)
 						if aerr != nil {
 							if eerr := execCtxErr(); eerr != nil {
 								return TurnResult{SessionID: req.SessionID}, eerr
@@ -920,7 +920,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 								return buildErrResult(res), eerr
 							}
 							if isSubproc {
-								reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth, cfg.SubprocessLane)
+								reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth)
 								if aerr != nil {
 									if eerr := execCtxErr(); eerr != nil {
 										return buildErrResult(res), eerr
@@ -963,7 +963,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				// forbidden once this turn already executed side-effecting tool calls.
 				if !noFallbackReplay && candNonQuotaRetries == 0 && isRetryableTurnErr(perr) {
 					if isSubproc && activePermit == nil && borrowedAdopted {
-						reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth, cfg.SubprocessLane)
+						reacq, aerr := m.acquireSubprocessPermitHandle(execCtx, cfg.SubprocessDepth)
 						if aerr != nil {
 							if eerr := execCtxErr(); eerr != nil {
 								return buildErrResult(res), eerr

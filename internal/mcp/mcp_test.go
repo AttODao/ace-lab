@@ -4660,3 +4660,1039 @@ func TestMCPToolSearchCancelledContextReturnsZeroResults(t *testing.T) {
 		t.Fatalf("cancelled ace_search leaked result content: %q", out)
 	}
 }
+
+// callMCPToolCtx is the context-aware variant of callMCPTool: it threads ctx through
+// Server.HandleRPC so tests can exercise cancellation and deadline behaviour.
+func callMCPToolCtx(t *testing.T, ctx context.Context, srv *mcp.Server, sid, name string, args any) mcp.CallToolResult {
+	t.Helper()
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		t.Fatalf("marshal %s args: %v", name, err)
+	}
+	params, err := json.Marshal(map[string]any{
+		"name":      name,
+		"arguments": json.RawMessage(rawArgs),
+	})
+	if err != nil {
+		t.Fatalf("marshal %s tools/call params: %v", name, err)
+	}
+	resp := srv.HandleRPC(ctx, sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  params,
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error on %s: %+v", name, resp.Error)
+	}
+	res, ok := resp.Result.(mcp.CallToolResult)
+	if !ok {
+		t.Fatalf("%s returned unexpected result type %T", name, resp.Result)
+	}
+	return res
+}
+
+// resultText extracts the single text content block of a tool call result.
+func resultText(t *testing.T, res mcp.CallToolResult) string {
+	t.Helper()
+	if len(res.Content) == 0 {
+		t.Fatalf("tool result carries no content block: %+v", res)
+	}
+	return res.Content[0].Text
+}
+
+// writeTreeFiles materialises relPath->content files under root, creating parents as needed.
+func writeTreeFiles(t *testing.T, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir parent of %s: %v", rel, err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+}
+
+// searchBackendCase names one ace_search backend under test together with the server options
+// that pin it.
+type searchBackendCase struct {
+	name string
+	opts []mcp.Option
+}
+
+// searchBackendCases returns the rg-backed search backend (only when ripgrep is on PATH)
+// followed by the forced pure-Go fallback (WithRGPath("")), so every search assertion is
+// proven on both code paths whenever ripgrep is available.
+func searchBackendCases(t *testing.T) []searchBackendCase {
+	t.Helper()
+	cases := []searchBackendCase{
+		{name: "pure_go_fallback", opts: []mcp.Option{mcp.WithRGPath("")}},
+	}
+	if rgPath, err := exec.LookPath("rg"); err == nil {
+		cases = append([]searchBackendCase{{name: "rg", opts: []mcp.Option{mcp.WithRGPath(rgPath)}}}, cases...)
+	} else {
+		t.Logf("rg not found on PATH: rg-backed ace_search subtests skipped")
+	}
+	return cases
+}
+
+// rtkProfile builds a session profile carrying the shell rtk compression and shell mutation
+// guard flags under test.
+func rtkProfile(compress, blockMutation bool) config.ModelBehaviorProfile {
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ShellRTKCompress = compress
+	prof.EditStrategy.Mode = edit.ModeHashline
+	prof.EditStrategy.BlockShellFileMutation = blockMutation
+	return prof
+}
+
+// writeFakeRTK writes a hermetic fake rtk executable: every invocation appends its joined argv
+// to counterPath and prints an RTKSTUB marker line, so tests can assert the exact invocation
+// count, the exact argv, and that the fake (never the real command) produced the output.
+// exitCode lets callers assert exit-code propagation through ace_shell.
+func writeFakeRTK(t *testing.T, dir, counterPath string, exitCode int) string {
+	t.Helper()
+	script := fmt.Sprintf(
+		"#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %s\nprintf 'RTKSTUB argv=%%s\\n' \"$*\"\nexit %d\n",
+		counterPath, exitCode)
+	path := filepath.Join(dir, fmt.Sprintf("fake-rtk-%d", exitCode))
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake rtk script: %v", err)
+	}
+	return path
+}
+
+// rtkInvocations returns how many times the fake rtk recorded an invocation, treating a missing
+// counter file as zero invocations.
+func rtkInvocations(t *testing.T, counterPath string) int {
+	t.Helper()
+	data, err := os.ReadFile(counterPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		t.Fatalf("read rtk invocation counter: %v", err)
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" {
+		return 0
+	}
+	return len(strings.Split(trimmed, "\n"))
+}
+
+// TestMCPShellRTKRoutesEligibleCommands proves that eligible single-segment commands route
+// through the configured rtk binary while ShellRTKCompress is enabled, that the tool returns
+// the fake rtk stdout verbatim, and that the original argv is handed to rtk unchanged.
+func TestMCPShellRTKRoutesEligibleCommands(t *testing.T) {
+	cases := []struct{ name, cmd string }{
+		{name: "git_status", cmd: "git status"},
+		{name: "ls", cmd: "ls"},
+		{name: "go_test", cmd: "go test ./..."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			counter := filepath.Join(dir, "rtk-counter.log")
+			fakeRTK := writeFakeRTK(t, dir, counter, 0)
+			srv, _, _, sid, _, _ := setupMCPFixture(t, rtkProfile(true, false), false, &stubExec{}, mcp.WithRTKPath(fakeRTK))
+
+			res := callMCPTool(t, srv, sid, "ace_shell", map[string]any{"cmd": tc.cmd})
+			out := resultText(t, res)
+			if res.IsError {
+				t.Fatalf("ace_shell %q failed: %s", tc.cmd, out)
+			}
+			if want := "RTKSTUB argv=" + tc.cmd + "\n"; out != want {
+				t.Fatalf("ace_shell %q output = %q, want fake rtk stdout %q", tc.cmd, out, want)
+			}
+			if n := rtkInvocations(t, counter); n != 1 {
+				t.Fatalf("fake rtk invocations for %q = %d, want 1", tc.cmd, n)
+			}
+			recorded, err := os.ReadFile(counter)
+			if err != nil {
+				t.Fatalf("read rtk counter: %v", err)
+			}
+			if got := strings.TrimSpace(string(recorded)); got != tc.cmd {
+				t.Fatalf("fake rtk argv = %q, want %q", got, tc.cmd)
+			}
+		})
+	}
+}
+
+// TestMCPShellRTKPreservesNonZeroExitCode proves a failing rtk run is reported as an ace_shell
+// error with the exit code and rtk stdout preserved rather than swallowed or re-run as a shell.
+func TestMCPShellRTKPreservesNonZeroExitCode(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "rtk-counter.log")
+	fakeRTK := writeFakeRTK(t, dir, counter, 3)
+	srv, _, _, sid, _, _ := setupMCPFixture(t, rtkProfile(true, false), false, &stubExec{}, mcp.WithRTKPath(fakeRTK))
+
+	res := callMCPTool(t, srv, sid, "ace_shell", map[string]any{"cmd": "git status"})
+	out := resultText(t, res)
+	if !res.IsError {
+		t.Fatalf("ace_shell must report a failing rtk exit as an error, got %q", out)
+	}
+	if !strings.HasPrefix(out, "[exit 3]\n") {
+		t.Fatalf("ace_shell output = %q, want [exit 3] prefix", out)
+	}
+	if !strings.Contains(out, "RTKSTUB argv=git status") {
+		t.Fatalf("ace_shell output = %q, want fake rtk stdout preserved", out)
+	}
+	if n := rtkInvocations(t, counter); n != 1 {
+		t.Fatalf("fake rtk invocations = %d, want 1", n)
+	}
+}
+
+// TestMCPShellRTKBypassCases proves every non-eligible invocation never reaches rtk: pipes,
+// chains, machine-readable git diff flags, raw: true, ShellRTKCompress: false, and a pinned
+// empty rtk path must all leave the fake rtk invocation counter at zero.
+func TestMCPShellRTKBypassCases(t *testing.T) {
+	cases := []struct {
+		name     string
+		cmd      string
+		raw      bool
+		compress bool
+		pinEmpty bool
+	}{
+		{name: "pipe", cmd: "git status | head", compress: true},
+		{name: "chain", cmd: "git status && ls", compress: true},
+		{name: "git_diff_binary", cmd: "git diff --binary", compress: true},
+		{name: "git_diff_name_only", cmd: "git diff --name-only", compress: true},
+		{name: "raw_arg", cmd: "git status", raw: true, compress: true},
+		{name: "compress_disabled", cmd: "git status", compress: false},
+		{name: "empty_rtk_path", cmd: "git status", compress: true, pinEmpty: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			counter := filepath.Join(dir, "rtk-counter.log")
+			fakeRTK := writeFakeRTK(t, dir, counter, 0)
+			opts := []mcp.Option{mcp.WithRTKPath(fakeRTK)}
+			if tc.pinEmpty {
+				opts = []mcp.Option{mcp.WithRTKPath("")}
+			}
+			srv, _, _, sid, _, _ := setupMCPFixture(t, rtkProfile(tc.compress, false), false, &stubExec{}, opts...)
+
+			args := map[string]any{"cmd": tc.cmd}
+			if tc.raw {
+				args["raw"] = true
+			}
+			// The real shell may fail in a non-repo worktree; the assertion is that rtk never ran.
+			out := resultText(t, callMCPTool(t, srv, sid, "ace_shell", args))
+			if n := rtkInvocations(t, counter); n != 0 {
+				t.Fatalf("fake rtk invocations for %q = %d, want 0 (rtk must be bypassed)", tc.cmd, n)
+			}
+			if strings.Contains(out, "RTKSTUB") {
+				t.Fatalf("ace_shell %q leaked fake rtk output %q", tc.cmd, out)
+			}
+		})
+	}
+}
+
+// TestMCPShellRTKPolicyDeniedBeforeWrapping proves the Policy Broker rejects denied commands
+// before any rtk wrapping happens: the fake rtk invocation counter stays at zero and no rtk
+// output is produced even though rtk compression is enabled.
+func TestMCPShellRTKPolicyDeniedBeforeWrapping(t *testing.T) {
+	readOnlyProf := rtkProfile(true, true)
+	readOnlyProf.EditStrategy.Mode = edit.ModeReadOnly
+	cases := []struct {
+		name string
+		cmd  string
+		prof config.ModelBehaviorProfile
+	}{
+		// rm is a shellMutationBins entry: denied whenever shell file mutation is blocked.
+		{name: "rm_rf", cmd: "rm -rf foo", prof: rtkProfile(true, true)},
+		// git commit is only denied under strict read-only (read_only / ask_plan) mode.
+		{name: "git_commit", cmd: "git commit -m x", prof: readOnlyProf},
+		// fd -x executes arbitrary commands, so it is denied regardless of mode.
+		{name: "fd_exec", cmd: "fd -x sh", prof: rtkProfile(true, true)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			counter := filepath.Join(dir, "rtk-counter.log")
+			fakeRTK := writeFakeRTK(t, dir, counter, 0)
+			srv, _, _, sid, _, _ := setupMCPFixture(t, tc.prof, false, &stubExec{}, mcp.WithRTKPath(fakeRTK))
+
+			res := callMCPTool(t, srv, sid, "ace_shell", map[string]any{"cmd": tc.cmd})
+			out := resultText(t, res)
+			if !res.IsError {
+				t.Fatalf("ace_shell %q must be denied by the Policy Broker, got %q", tc.cmd, out)
+			}
+			if !strings.Contains(out, "denied") {
+				t.Fatalf("ace_shell %q denial text = %q, want a policy denial", tc.cmd, out)
+			}
+			if strings.Contains(out, "RTKSTUB") {
+				t.Fatalf("ace_shell %q leaked fake rtk output %q", tc.cmd, out)
+			}
+			if n := rtkInvocations(t, counter); n != 0 {
+				t.Fatalf("fake rtk invocations for %q = %d, want 0 (policy denial must precede rtk)", tc.cmd, n)
+			}
+		})
+	}
+}
+
+// TestMCPShellRTKShellExpansionAndBundledFlagBypass proves ace_shell hands the command back
+// to a real shell whenever rtk would lose shell semantics: unquoted glob words, leading
+// tildes, bundled short flags (`ls -la1`, `git diff -pq`, `git status -uz`, `pytest -vq`) and
+// colon-form machine-readable git format flags (`--format:%H`, `--pretty:oneline`). Every case
+// must leave the fake rtk invocation counter at zero.
+func TestMCPShellRTKShellExpansionAndBundledFlagBypass(t *testing.T) {
+	cases := []struct{ name, cmd string }{
+		{name: "ls_glob", cmd: "ls *.go"},
+		{name: "git_diff_glob", cmd: "git diff internal/mcp/*.go"},
+		{name: "pytest_glob", cmd: "pytest tests/test_*.py"},
+		{name: "ls_tilde", cmd: "ls ~/tmp"},
+		{name: "ls_bundle_la1", cmd: "ls -la1"},
+		{name: "ls_bundle_1a", cmd: "ls -1a"},
+		{name: "ls_long_zero", cmd: "ls --zero"},
+		{name: "tree_bundle_L1", cmd: "tree -L1"},
+		{name: "git_diff_bundle_pq", cmd: "git diff -pq"},
+		{name: "git_diff_bundle_pz", cmd: "git diff -pz"},
+		{name: "git_diff_colon_format", cmd: "git diff --format:%H"},
+		{name: "git_status_bundle_uz", cmd: "git status -uz"},
+		{name: "git_status_colon_porcelain", cmd: "git status --porcelain=v2"},
+		{name: "git_log_bundle_z", cmd: "git log -5z"},
+		{name: "git_log_colon_format", cmd: "git log --format:%H"},
+		{name: "git_log_colon_pretty", cmd: "git log --pretty:oneline"},
+		{name: "pytest_bundle_vq", cmd: "pytest -vq"},
+		{name: "pytest_bundle_qq", cmd: "pytest -qq"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			counter := filepath.Join(dir, "rtk-counter.log")
+			fakeRTK := writeFakeRTK(t, dir, counter, 0)
+			srv, _, _, sid, _, _ := setupMCPFixture(t, rtkProfile(true, false), false, &stubExec{}, mcp.WithRTKPath(fakeRTK))
+
+			out := resultText(t, callMCPTool(t, srv, sid, "ace_shell", map[string]any{"cmd": tc.cmd}))
+			if n := rtkInvocations(t, counter); n != 0 {
+				t.Fatalf("fake rtk invocations for %q = %d, want 0 (rtk must be bypassed)", tc.cmd, n)
+			}
+			if strings.Contains(out, "RTKSTUB") {
+				t.Fatalf("ace_shell %q leaked fake rtk output %q", tc.cmd, out)
+			}
+		})
+	}
+}
+
+// TestMCPShellRTKGlobReachesShellExpansion proves the glob bypass actually restores shell
+// filename expansion: `ls *.go` must list the real worktree files instead of the literal
+// pattern, which only happens when the command falls back to sh -c.
+func TestMCPShellRTKGlobReachesShellExpansion(t *testing.T) {
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "rtk-counter.log")
+	fakeRTK := writeFakeRTK(t, dir, counter, 0)
+	srv, _, _, sid, _, wt := setupMCPFixture(t, rtkProfile(true, false), false, &stubExec{}, mcp.WithRTKPath(fakeRTK))
+	writeTreeFiles(t, wt, map[string]string{"alpha.go": "package alpha\n", "beta.go": "package beta\n"})
+
+	out := resultText(t, callMCPTool(t, srv, sid, "ace_shell", map[string]any{"cmd": "ls *.go"}))
+	if n := rtkInvocations(t, counter); n != 0 {
+		t.Fatalf("fake rtk invocations = %d, want 0 (glob must bypass rtk)", n)
+	}
+	for _, want := range []string{"alpha.go", "beta.go"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("ace_shell `ls *.go` output = %q, want it to include %q", out, want)
+		}
+	}
+	if strings.Contains(out, "*.go") {
+		t.Fatalf("ace_shell `ls *.go` output = %q, want the glob expanded by the shell", out)
+	}
+}
+
+// searchProfile is the standard session profile used by the ace_search anti-slop tests.
+func searchProfile() config.ModelBehaviorProfile {
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.EditStrategy.Mode = edit.ModeHashline
+	prof.EditStrategy.MaxSingleEditLines = 50
+	prof.WorkflowPolicy.RequirePlanAboveFiles = 3
+	return prof
+}
+
+// searchFixtureFiles is the shared ace_search corpus: a.txt holds three matches over two lines
+// (proving count-matches parity), b.txt holds none, and the remaining files have one match each
+// across a nested directory, a Go file, and a Markdown file.
+var searchFixtureFiles = map[string]string{
+	"a.txt":     "needle one\nsecond line\nneedle needle\n",
+	"b.txt":     "no hits here\n",
+	"main.go":   "package main\n\n// needle\n",
+	"notes.md":  "needle in markdown\n",
+	"sub/c.txt": "needle in sub\n",
+}
+
+// TestMCPSearchModeAndFileTypeParity proves mode=matches/files/count and file_type=go produce
+// byte-identical, exactly expected output on the rg backend and on the forced pure-Go fallback.
+func TestMCPSearchModeAndFileTypeParity(t *testing.T) {
+	cases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "matches",
+			args: map[string]any{"pattern": "needle"},
+			want: "a.txt:1: needle one\na.txt:3: needle needle\nmain.go:3: // needle\nnotes.md:1: needle in markdown\nsub/c.txt:1: needle in sub",
+		},
+		{
+			name: "files",
+			args: map[string]any{"pattern": "needle", "mode": "files"},
+			want: "a.txt\nmain.go\nnotes.md\nsub/c.txt",
+		},
+		{
+			name: "count",
+			args: map[string]any{"pattern": "needle", "mode": "count"},
+			want: "a.txt:3\nmain.go:1\nnotes.md:1\nsub/c.txt:1",
+		},
+		{
+			name: "file_type_go_matches",
+			args: map[string]any{"pattern": "needle", "file_type": "go"},
+			want: "main.go:3: // needle",
+		},
+		{
+			name: "file_type_go_files",
+			args: map[string]any{"pattern": "needle", "mode": "files", "file_type": "go"},
+			want: "main.go",
+		},
+	}
+	backends := searchBackendCases(t)
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					srv, _, _, sid, _, wt := setupMCPFixture(t, searchProfile(), false, &stubExec{}, backend.opts...)
+					writeTreeFiles(t, wt, searchFixtureFiles)
+
+					res := callMCPTool(t, srv, sid, "ace_search", tc.args)
+					out := resultText(t, res)
+					if res.IsError {
+						t.Fatalf("ace_search %s failed: %s", tc.name, out)
+					}
+					if out != tc.want {
+						t.Fatalf("ace_search %s output =\n%q\nwant\n%q", tc.name, out, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMCPSearchGitignoreRespectedByRG proves the rg backend honors .gitignore by default and
+// yields the ignored file only when include_ignored=true is requested.
+func TestMCPSearchGitignoreRespectedByRG(t *testing.T) {
+	rgPath, err := exec.LookPath("rg")
+	if err != nil {
+		t.Skipf("rg not available on PATH: %v", err)
+	}
+	files := map[string]string{
+		".gitignore":  "ignored.txt\n",
+		"tracked.txt": "needle tracked\n",
+		"ignored.txt": "needle ignored\n",
+	}
+	srv, _, _, sid, _, wt := setupMCPFixture(t, searchProfile(), false, &stubExec{}, mcp.WithRGPath(rgPath))
+	writeTreeFiles(t, wt, files)
+
+	def := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle"}))
+	if want := "tracked.txt:1: needle tracked"; def != want {
+		t.Fatalf("default ace_search output = %q, want %q (ignored.txt must be excluded)", def, want)
+	}
+	withIgnored := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{
+		"pattern":         "needle",
+		"include_ignored": true,
+	}))
+	if want := "ignored.txt:1: needle ignored\ntracked.txt:1: needle tracked"; withIgnored != want {
+		t.Fatalf("include_ignored ace_search output = %q, want %q", withIgnored, want)
+	}
+	// mode=files must apply the same ignore semantics.
+	filesOut := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle", "mode": "files"}))
+	if filesOut != "tracked.txt" {
+		t.Fatalf("mode=files ace_search output = %q, want %q", filesOut, "tracked.txt")
+	}
+}
+
+// TestMCPSearchHiddenFilesAndSubdirGlobParity proves both backends agree on hidden files and
+// worktree-relative globs: hidden worktree files (.ace/facts.md, .github/**) are found, .git
+// internals are never searched, and a subdirectory `path` still evaluates `glob` patterns
+// relative to the worktree root.
+func TestMCPSearchHiddenFilesAndSubdirGlobParity(t *testing.T) {
+	files := map[string]string{
+		".ace/facts.md":      "needle in hidden facts\n",
+		".github/ci.yml":     "needle in workflow\n",
+		".git/config":        "needle in git config\n",
+		".git/hooks/fake.md": "needle in git hook\n",
+		"root.go":            "// needle root\n",
+		"sub/keep.go":        "// needle keep\n",
+		"sub/skip.txt":       "needle skip\n",
+	}
+	backends := searchBackendCases(t)
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			srv, _, _, sid, _, wt := setupMCPFixture(t, searchProfile(), false, &stubExec{}, backend.opts...)
+			writeTreeFiles(t, wt, files)
+
+			out := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle"}))
+			for _, want := range []string{
+				".ace/facts.md:1: needle in hidden facts",
+				".github/ci.yml:1: needle in workflow",
+			} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("ace_search output = %q, want it to include %q", out, want)
+				}
+			}
+			if strings.Contains(out, ".git/") || strings.Contains(out, "needle in git") {
+				t.Fatalf("ace_search searched .git internals: %q", out)
+			}
+
+			// The listing form (pattern omitted) must apply the same hidden/.git rules.
+			listed := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"glob": ".ace/*.md"}))
+			if want := ".ace/facts.md"; listed != want {
+				t.Fatalf("ace_search listing glob=.ace/*.md output = %q, want %q", listed, want)
+			}
+
+			subOut := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{
+				"pattern": "needle",
+				"path":    "sub",
+				"glob":    "sub/*.go",
+			}))
+			if want := "sub/keep.go:1: // needle keep"; subOut != want {
+				t.Fatalf("ace_search path=sub glob=sub/*.go output = %q, want %q", subOut, want)
+			}
+			subAll := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{
+				"pattern": "needle",
+				"path":    "sub",
+			}))
+			if want := "sub/keep.go:1: // needle keep\nsub/skip.txt:1: needle skip"; subAll != want {
+				t.Fatalf("ace_search path=sub output = %q, want %q", subAll, want)
+			}
+		})
+	}
+}
+
+// TestMCPSearchDeniedPathsAndSymlinkEscapeNeverLeak proves S9 hardening on both search
+// backends: approvals.deny paths and symlinks escaping the worktree are never reported, never
+// contribute matches, and cannot be probed through the path argument.
+func TestMCPSearchDeniedPathsAndSymlinkEscapeNeverLeak(t *testing.T) {
+	backends := searchBackendCases(t)
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			outsideDir := t.TempDir()
+			outsideFile := filepath.Join(outsideDir, "leak.txt")
+			if err := os.WriteFile(outsideFile, []byte("needle leak\n"), 0o600); err != nil {
+				t.Fatalf("write outside file: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(outsideDir, "leakdir.txt"), []byte("needle leakdir\n"), 0o600); err != nil {
+				t.Fatalf("write outside dir file: %v", err)
+			}
+
+			srv, _, _, sid, _, wt := setupMCPFixture(t, searchProfile(), false, &stubExec{}, backend.opts...)
+			writeTreeFiles(t, wt, map[string]string{
+				"ok.txt":          "needle ok\n",
+				"secret.age":      "needle secret\n",
+				"nested/deep.age": "needle deepsecret\n",
+			})
+			if err := os.Symlink(outsideFile, filepath.Join(wt, "escape.txt")); err != nil {
+				t.Fatalf("symlink escape.txt: %v", err)
+			}
+			if err := os.Symlink(outsideDir, filepath.Join(wt, "linkdir")); err != nil {
+				t.Fatalf("symlink linkdir: %v", err)
+			}
+
+			res := callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle", "max_results": 50})
+			out := resultText(t, res)
+			if res.IsError {
+				t.Fatalf("ace_search failed: %s", out)
+			}
+			for _, leak := range []string{
+				"secret.age", "deep.age", "needle secret", "needle deepsecret",
+				"escape.txt", "linkdir", "needle leak", "needle leakdir",
+			} {
+				if strings.Contains(out, leak) {
+					t.Fatalf("ace_search leaked forbidden content %q in output %q", leak, out)
+				}
+			}
+			if want := "ok.txt:1: needle ok"; out != want {
+				t.Fatalf("ace_search output = %q, want only the authorized hit %q", out, want)
+			}
+			countOut := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle", "mode": "count"}))
+			if countOut != "ok.txt:1" {
+				t.Fatalf("mode=count output = %q, want %q", countOut, "ok.txt:1")
+			}
+
+			// Content-level probing of the denied and escaping files must find nothing.
+			for _, pattern := range []string{"needle secret", "needle deepsecret", "needle leak", "needle leakdir"} {
+				probe := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": pattern}))
+				if probe != "ace_search: 0 results" {
+					t.Fatalf("ace_search %q output = %q, want 0 results", pattern, probe)
+				}
+			}
+			// Searching the directory that only holds a denied file must also find nothing.
+			nested := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle", "path": "nested"}))
+			if nested != "ace_search: 0 results" {
+				t.Fatalf("ace_search path=nested output = %q, want 0 results", nested)
+			}
+			// The deny glob must reject the path argument outright instead of walking it.
+			denied := callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle", "path": "secret.age"})
+			deniedOut := resultText(t, denied)
+			if !denied.IsError || !strings.Contains(deniedOut, "deny glob") {
+				t.Fatalf("ace_search path=secret.age = %q (isError=%v), want a deny glob rejection", deniedOut, denied.IsError)
+			}
+		})
+	}
+}
+
+// TestMCPSearchCancelledContextAbortsBothBackends proves an already-cancelled context aborts
+// ace_search immediately on both backends with a clean cancellation error and zero results.
+func TestMCPSearchCancelledContextAbortsBothBackends(t *testing.T) {
+	backends := searchBackendCases(t)
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			srv, _, _, sid, _, wt := setupMCPFixture(t, searchProfile(), false, &stubExec{}, backend.opts...)
+			writeTreeFiles(t, wt, map[string]string{"alpha.txt": "cancellation needle line\n"})
+
+			// Control run: the fixture is genuinely searchable on a live context.
+			live := resultText(t, callMCPTool(t, srv, sid, "ace_search", map[string]any{"pattern": "needle"}))
+			if want := "alpha.txt:1: cancellation needle line"; live != want {
+				t.Fatalf("live ace_search output = %q, want %q", live, want)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			res := callMCPToolCtx(t, ctx, srv, sid, "ace_search", map[string]any{"pattern": "needle"})
+			out := resultText(t, res)
+			if !res.IsError {
+				t.Fatalf("cancelled ace_search must be reported as an error, got %q", out)
+			}
+			if !strings.Contains(out, "ace_search: cancelled:") || !strings.Contains(out, context.Canceled.Error()) {
+				t.Fatalf("cancelled ace_search output = %q, want clean cancellation error", out)
+			}
+			if strings.Contains(out, "alpha.txt") || strings.Contains(out, "needle") {
+				t.Fatalf("cancelled ace_search leaked result content: %q", out)
+			}
+		})
+	}
+}
+
+// webTestBackendCall captures one request received by a fake RustXNG backend.
+type webTestBackendCall struct {
+	path   string
+	params map[string]string
+}
+
+// recordWebRequest snapshots the fake backend request path and its single-valued query params.
+func recordWebRequest(mu *sync.Mutex, calls *[]webTestBackendCall, r *http.Request) {
+	q := r.URL.Query()
+	params := make(map[string]string, len(q))
+	for k := range q {
+		params[k] = q.Get(k)
+	}
+	mu.Lock()
+	*calls = append(*calls, webTestBackendCall{path: r.URL.Path, params: params})
+	mu.Unlock()
+}
+
+// webVisibilityContexts returns the five MCP tool-visibility contexts the web tools must be
+// gated in, keyed by the context name.
+func webVisibilityContexts() []struct {
+	name string
+	vctx mcp.ToolVisibilityContext
+} {
+	stdProf := searchProfile()
+	var minProf config.ModelBehaviorProfile
+	minProf.ToolPreset.Preset = "minimal"
+	minProf.EditStrategy.Mode = edit.ModeHashline
+	return []struct {
+		name string
+		vctx mcp.ToolVisibilityContext
+	}{
+		{name: "minimal", vctx: mcp.ToolVisibilityContext{Profile: minProf}},
+		{name: "standard", vctx: mcp.ToolVisibilityContext{Profile: stdProf}},
+		{name: "side_session", vctx: mcp.ToolVisibilityContext{Profile: stdProf, IsSideSession: true}},
+		{name: "flow_worker", vctx: mcp.ToolVisibilityContext{Profile: stdProf, IsFlowWorker: true}},
+		{name: "swarm_worker", vctx: mcp.ToolVisibilityContext{Profile: stdProf, IsSwarmWorker: true, SwarmIsolationMode: "blind"}},
+	}
+}
+
+// TestMCPWebToolsOmittedAndDeniedWithoutEndpoint proves that with WebSearchConfig.Endpoint
+// empty both web tools are absent from every tool-visibility context and are rejected on a
+// direct tools/call instead of silently degrading.
+func TestMCPWebToolsOmittedAndDeniedWithoutEndpoint(t *testing.T) {
+	srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{})
+	ctxs := webVisibilityContexts()
+	for _, tc := range ctxs {
+		t.Run(tc.name, func(t *testing.T) {
+			names := toolDefNames(srv.ListToolsForContext(tc.vctx))
+			for _, banned := range []string{"ace_web_search", "ace_web_fetch"} {
+				if slices.Contains(names, banned) {
+					t.Fatalf("%s context lists %q while no web search endpoint is configured: %v", tc.name, banned, names)
+				}
+			}
+		})
+	}
+	sessionNames := toolDefNames(srv.ListToolsForSession(sid))
+	for _, banned := range []string{"ace_web_search", "ace_web_fetch"} {
+		if slices.Contains(sessionNames, banned) {
+			t.Fatalf("session tool listing includes %q without a configured endpoint: %v", banned, sessionNames)
+		}
+	}
+
+	denied := []struct{ name, tool string }{
+		{name: "web_search", tool: "ace_web_search"},
+		{name: "web_fetch", tool: "ace_web_fetch"},
+	}
+	for _, tc := range denied {
+		t.Run("denied/"+tc.name, func(t *testing.T) {
+			args := map[string]any{"query": "gopher"}
+			if tc.tool == "ace_web_fetch" {
+				args = map[string]any{"url": "https://example.com/"}
+			}
+			res := callMCPTool(t, srv, sid, tc.tool, args)
+			out := resultText(t, res)
+			if !res.IsError {
+				t.Fatalf("%s must be denied without a configured endpoint, got %q", tc.tool, out)
+			}
+			if !strings.Contains(out, "disabled because web search is not configured") {
+				t.Fatalf("%s denial text = %q, want the not-configured denial", tc.tool, out)
+			}
+		})
+	}
+}
+
+// TestMCPWebToolsListedInAllContextsWhenConfigured proves both web tools appear in the
+// minimal, standard, side-session, flow-worker, and swarm-worker tool listings once a web
+// search endpoint is configured.
+func TestMCPWebToolsListedInAllContextsWhenConfigured(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unused", http.StatusNotFound)
+	}))
+	defer backend.Close()
+	srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
+		mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+
+	ctxs := webVisibilityContexts()
+	for _, tc := range ctxs {
+		t.Run(tc.name, func(t *testing.T) {
+			names := toolDefNames(srv.ListToolsForContext(tc.vctx))
+			for _, want := range []string{"ace_web_search", "ace_web_fetch"} {
+				if !slices.Contains(names, want) {
+					t.Fatalf("%s context is missing %q: %v", tc.name, want, names)
+				}
+			}
+		})
+	}
+	sessionNames := toolDefNames(srv.ListToolsForSession(sid))
+	for _, want := range []string{"ace_web_search", "ace_web_fetch"} {
+		if !slices.Contains(sessionNames, want) {
+			t.Fatalf("session tool listing is missing %q: %v", want, sessionNames)
+		}
+	}
+}
+
+// TestMCPWebSearchAgainstRustxngStub drives ace_web_search against an ephemeral httptest
+// server speaking the RustXNG /search?format=json contract: request parameter forwarding,
+// untrusted banner, result rendering, empty-result reporting, and backend error surfacing.
+func TestMCPWebSearchAgainstRustxngStub(t *testing.T) {
+	serve := func(t *testing.T, status int, payload string) (*mcp.Server, string, *sync.Mutex, *[]webTestBackendCall) {
+		t.Helper()
+		mu := &sync.Mutex{}
+		calls := &[]webTestBackendCall{}
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			recordWebRequest(mu, calls, r)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			if _, err := w.Write([]byte(payload)); err != nil {
+				t.Errorf("write stub payload: %v", err)
+			}
+		}))
+		t.Cleanup(backend.Close)
+		srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+		return srv, sid, mu, calls
+	}
+
+	t.Run("valid_results", func(t *testing.T) {
+		payload := `{"results":[{"title":"Example Domain","url":"https://example.com/gopher","content":"Example content about gophers","engines":["duckduckgo","brave"],"score":1.5,"raw_content":"RAW BODY TEXT extracted from the page","raw_content_truncated":false}],"unresponsive_engines":[["brave","timeout"]]}`
+		srv, sid, mu, calls := serve(t, http.StatusOK, payload)
+
+		res := callMCPTool(t, srv, sid, "ace_web_search", map[string]any{
+			"query":               "gopher concurrency",
+			"max_results":         3,
+			"language":            "ja",
+			"time_range":          "week",
+			"categories":          "news",
+			"include_domains":     []string{"example.com", "docs.example.com"},
+			"exclude_domains":     []string{"spam.example.com"},
+			"include_raw_content": true,
+		})
+		out := resultText(t, res)
+		if res.IsError {
+			t.Fatalf("ace_web_search failed: %s", out)
+		}
+		if !strings.HasPrefix(out, "[untrusted external web content]\n") {
+			t.Fatalf("ace_web_search output missing untrusted banner: %q", out)
+		}
+		wantHeader := `ace_web_search: "gopher concurrency" — 1 result(s), max_results=3, language=ja, time_range=week`
+		if got := strings.Split(out, "\n")[1]; got != wantHeader {
+			t.Fatalf("ace_web_search header = %q, want %q", got, wantHeader)
+		}
+		for _, frag := range []string{
+			"\n1. Example Domain\n",
+			"   URL: https://example.com/gopher\n",
+			"   Engines: duckduckgo, brave\n",
+			"   Example content about gophers\n",
+			"   Raw: RAW BODY TEXT extracted from the page\n",
+			"\nUnresponsive engines: brave (timeout)\n",
+		} {
+			if !strings.Contains(out, frag) {
+				t.Fatalf("ace_web_search output missing %q:\n%s", frag, out)
+			}
+		}
+		if strings.Contains(out, `"results"`) || strings.Contains(out, `"unresponsive_engines"`) {
+			t.Fatalf("ace_web_search echoed the raw backend JSON envelope:\n%s", out)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*calls) != 1 {
+			t.Fatalf("backend received %d requests, want 1", len(*calls))
+		}
+		if (*calls)[0].path != "/search" {
+			t.Fatalf("backend path = %q, want /search", (*calls)[0].path)
+		}
+		wantParams := map[string]string{
+			"format":              "json",
+			"q":                   "gopher concurrency",
+			"max_results":         "3",
+			"language":            "ja",
+			"time_range":          "week",
+			"categories":          "news",
+			"include_domains":     "example.com,docs.example.com",
+			"exclude_domains":     "spam.example.com",
+			"include_raw_content": "1",
+		}
+		for k, want := range wantParams {
+			if got := (*calls)[0].params[k]; got != want {
+				t.Fatalf("backend query param %s = %q, want %q (all params: %v)", k, got, want, (*calls)[0].params)
+			}
+		}
+		if len((*calls)[0].params) != len(wantParams) {
+			t.Fatalf("backend query params = %v, want exactly %d params", (*calls)[0].params, len(wantParams))
+		}
+	})
+
+	t.Run("empty_results_reports_unresponsive_engines", func(t *testing.T) {
+		payload := `{"results":[],"unresponsive_engines":[["startpage","connection refused"],["mojeek","rate limited"]]}`
+		srv, sid, mu, calls := serve(t, http.StatusOK, payload)
+
+		res := callMCPTool(t, srv, sid, "ace_web_search", map[string]any{"query": "obscure query"})
+		out := resultText(t, res)
+		if res.IsError {
+			t.Fatalf("ace_web_search empty results must not be an error: %s", out)
+		}
+		want := "[untrusted external web content]\n" +
+			"ace_web_search: \"obscure query\" — 0 result(s), max_results=5, language=(default)\n" +
+			"No results were returned. Unresponsive engines: startpage (connection refused); mojeek (rate limited)\n"
+		if out != want {
+			t.Fatalf("ace_web_search empty output =\n%q\nwant\n%q", out, want)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*calls) != 1 || (*calls)[0].params["format"] != "json" || (*calls)[0].params["max_results"] != "5" {
+			t.Fatalf("unexpected backend calls for defaulted search: %+v", *calls)
+		}
+		if _, ok := (*calls)[0].params["include_raw_content"]; ok {
+			t.Fatalf("include_raw_content must be omitted unless requested: %v", (*calls)[0].params)
+		}
+	})
+
+	t.Run("http_500_returns_error", func(t *testing.T) {
+		srv, sid, _, _ := serve(t, http.StatusInternalServerError, `{"error":"index unavailable"}`)
+
+		res := callMCPTool(t, srv, sid, "ace_web_search", map[string]any{"query": "gopher"})
+		out := resultText(t, res)
+		if !res.IsError {
+			t.Fatalf("ace_web_search HTTP 500 must be an error, got %q", out)
+		}
+		if !strings.HasPrefix(out, "ace_web_search: backend returned HTTP 500: index unavailable") {
+			t.Fatalf("ace_web_search HTTP 500 output = %q", out)
+		}
+	})
+}
+
+// TestMCPWebFetchAgainstRustxngStub drives ace_web_fetch against an ephemeral httptest server
+// speaking the RustXNG /scrape contract: request forwarding, untrusted banner, markdown/links/
+// records/raw rendering, early loopback/private rejection with zero backend hits, and a >16 KiB
+// response spilling cleanly into the CAS blob store.
+func TestMCPWebFetchAgainstRustxngStub(t *testing.T) {
+	t.Run("valid_scrape", func(t *testing.T) {
+		mu := &sync.Mutex{}
+		calls := &[]webTestBackendCall{}
+		payload := `{"url":"https://example.com/page","final_url":"https://example.com/page/final","title":"Example Page",` +
+			`"markdown":"# Heading\n\nBody paragraph.\n","raw":"RAW HTML BODY\n",` +
+			`"links":["https://plain-link.example/",{"url":"https://docs.example/","text":"Docs link"}],` +
+			`"records":[{"k":"v"}],"truncated":false}`
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			recordWebRequest(mu, calls, r)
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(payload)); err != nil {
+				t.Errorf("write scrape response: %v", err)
+			}
+		}))
+		t.Cleanup(backend.Close)
+		srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+
+		res := callMCPTool(t, srv, sid, "ace_web_fetch", map[string]any{
+			"url":             "https://example.com/page",
+			"formats":         []string{"markdown", "links", "records", "raw"},
+			"max_chars":       4000,
+			"accept_language": "ja",
+		})
+		out := resultText(t, res)
+		if res.IsError {
+			t.Fatalf("ace_web_fetch failed: %s", out)
+		}
+		if !strings.HasPrefix(out, "[untrusted external web content]\n") {
+			t.Fatalf("ace_web_fetch output missing untrusted banner: %q", out)
+		}
+		lines := strings.Split(out, "\n")
+		for i, want := range []string{
+			"ace_web_fetch: https://example.com/page",
+			"title: Example Page",
+			"final_url: https://example.com/page/final",
+			"formats: markdown, links, records, raw | max_chars: 4000 | truncated: false",
+		} {
+			if lines[i+1] != want {
+				t.Fatalf("ace_web_fetch header line %d = %q, want %q", i+2, lines[i+1], want)
+			}
+		}
+		for _, frag := range []string{
+			"\n--- markdown ---\n# Heading\n\nBody paragraph.\n",
+			"\n--- links ---\n- https://plain-link.example/\n- Docs link <https://docs.example/>\n",
+			"\n--- records ---\n- record 1: {\"k\":\"v\"}\n",
+			"\n--- raw ---\nRAW HTML BODY\n",
+		} {
+			if !strings.Contains(out, frag) {
+				t.Fatalf("ace_web_fetch output missing %q:\n%s", frag, out)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(*calls) != 1 {
+			t.Fatalf("backend received %d requests, want 1", len(*calls))
+		}
+		if (*calls)[0].path != "/scrape" {
+			t.Fatalf("backend path = %q, want /scrape", (*calls)[0].path)
+		}
+		wantParams := map[string]string{
+			"url":             "https://example.com/page",
+			"formats":         "markdown,links,records,raw",
+			"max_chars":       "4000",
+			"accept_language": "ja",
+		}
+		for k, want := range wantParams {
+			if got := (*calls)[0].params[k]; got != want {
+				t.Fatalf("backend query param %s = %q, want %q (all params: %v)", k, got, want, (*calls)[0].params)
+			}
+		}
+	})
+
+	t.Run("loopback_and_private_urls_rejected_before_dispatch", func(t *testing.T) {
+		var hits atomic.Int64
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			if _, err := w.Write([]byte(`{"markdown":"must never be requested"}`)); err != nil {
+				t.Errorf("write stub response: %v", err)
+			}
+		}))
+		t.Cleanup(backend.Close)
+		srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+
+		cases := []struct{ url, wantSubstr string }{
+			{url: "http://127.0.0.1/secret", wantSubstr: "targets non-public IP address 127.0.0.1"},
+			{url: "http://localhost:8080", wantSubstr: `targets loopback host "localhost"`},
+			{url: "http://10.0.0.1/x", wantSubstr: "targets non-public IP address 10.0.0.1"},
+			{url: "http://169.254.169.254/", wantSubstr: "targets non-public IP address 169.254.169.254"},
+		}
+		for _, tc := range cases {
+			res := callMCPTool(t, srv, sid, "ace_web_fetch", map[string]any{"url": tc.url})
+			out := resultText(t, res)
+			if !res.IsError {
+				t.Fatalf("ace_web_fetch %q must be rejected, got %q", tc.url, out)
+			}
+			if !strings.HasPrefix(out, "ace_web_fetch: ") || !strings.Contains(out, tc.wantSubstr) {
+				t.Fatalf("ace_web_fetch %q output = %q, want %q", tc.url, out, tc.wantSubstr)
+			}
+		}
+		if got := hits.Load(); got != 0 {
+			t.Fatalf("backend received %d requests for rejected URLs, want 0", got)
+		}
+	})
+
+	t.Run("large_response_spills_to_cas", func(t *testing.T) {
+		lines := make([]string, 0, 200)
+		for i := 0; i < 200; i++ {
+			lines = append(lines, fmt.Sprintf("PARA-%03d %s", i, strings.Repeat("M", 100)))
+		}
+		bigMarkdown := strings.Join(lines, "\n") + "\n"
+		if len(bigMarkdown) <= blobs.ZstdThresholdBytes {
+			t.Fatalf("fixture markdown %d bytes must exceed the %d byte spill threshold", len(bigMarkdown), blobs.ZstdThresholdBytes)
+		}
+		payload, err := json.Marshal(map[string]any{
+			"url":      "https://example.com/huge",
+			"title":    "Huge Page",
+			"markdown": bigMarkdown,
+		})
+		if err != nil {
+			t.Fatalf("marshal stub payload: %v", err)
+		}
+		backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write(payload); err != nil {
+				t.Errorf("write huge response: %v", err)
+			}
+		}))
+		t.Cleanup(backend.Close)
+		srv, store, blobStore, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+
+		res := callMCPTool(t, srv, sid, "ace_web_fetch", map[string]any{"url": "https://example.com/huge"})
+		out := resultText(t, res)
+		if res.IsError {
+			t.Fatalf("ace_web_fetch huge page failed: %s", out)
+		}
+		if len(out) > blobs.ZstdThresholdBytes {
+			t.Fatalf("inline ace_web_fetch output = %d bytes, want <= %d", len(out), blobs.ZstdThresholdBytes)
+		}
+		if !strings.Contains(out, "[Truncated output (") || !strings.Contains(out, "cas:sha256:") {
+			t.Fatalf("ace_web_fetch huge output missing CAS spill banner: %q", out)
+		}
+
+		var storedSHA, relPath, comp string
+		if err := store.Reader().QueryRowContext(context.Background(), `
+			SELECT e.payload_blob_sha256, a.storage_rel_path, a.compression
+			FROM events e
+			JOIN attachments a ON a.sha256 = e.payload_blob_sha256
+			WHERE e.session_id = ? AND e.kind = 'tool_group'
+			ORDER BY e.seq DESC LIMIT 1;`, sid).Scan(&storedSHA, &relPath, &comp); err != nil {
+			t.Fatalf("query spilled ace_web_fetch blob: %v", err)
+		}
+		if !strings.Contains(out, "cas:sha256:"+storedSHA) {
+			t.Fatalf("ace_web_fetch banner %q does not reference stored sha256 %q", out, storedSHA)
+		}
+		gotBlob, err := blobStore.Get(relPath, comp)
+		if err != nil {
+			t.Fatalf("blobs.Get: %v", err)
+		}
+		if !strings.HasPrefix(string(gotBlob), "[untrusted external web content]\n") {
+			t.Fatalf("spilled ace_web_fetch blob does not start with the untrusted banner")
+		}
+		if !strings.Contains(string(gotBlob), bigMarkdown) {
+			t.Fatalf("spilled ace_web_fetch blob (%d bytes) does not carry the full markdown payload", len(gotBlob))
+		}
+	})
+}

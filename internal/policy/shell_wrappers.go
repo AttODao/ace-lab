@@ -10,7 +10,25 @@ var shellWrappers = map[string]bool{
 	"env": true, "command": true, "builtin": true, "exec": true,
 	"nice": true, "ionice": true, "nohup": true, "stdbuf": true,
 	"setsid": true, "timeout": true, "time": true, "xargs": true,
-	"chrt": true, "taskset": true,
+	"chrt": true, "taskset": true, "rtk": true,
+}
+
+// rtk (token-killer style CLI proxy) subcommands are split by the risk they carry.
+//
+// rtkAlwaysForbiddenSubcommands execute or rewrite opaque shell command strings, so they are
+// rejected in every tier (even when shell file mutation is allowed): otherwise `rtk run "sudo id"`
+// or `rtk bypass sudo id` would smuggle a privileged binary past alwaysBannedPrivBins.
+var rtkAlwaysForbiddenSubcommands = map[string]bool{
+	"run": true, "bypass": true, "err": true, "summary": true,
+	"test": true, "pipe": true, "llm-proxy": true, "hook": true,
+}
+
+// rtkMutationForbiddenSubcommands mutate files or configuration, install hooks/plugins, or read
+// back session state. They are rejected while shell file mutation is blocked instead of being
+// peeled as a passthrough binary.
+var rtkMutationForbiddenSubcommands = map[string]bool{
+	"init": true, "config": true, "trust": true, "untrust": true, "plugins": true,
+	"telemetry": true, "env": true, "recall": true,
 }
 
 type wrapperSpec struct {
@@ -66,6 +84,9 @@ var wrapperOptionSpecs = map[string]wrapperSpec{
 		shortValFlags: "fo",
 		longValFlags:  []string{"--format", "--output"},
 	},
+	// rtk 1.3.0 global options before the subcommand are boolean only
+	// (-v/--verbose, --skip-env, -h/--help, -V/--version): no value-consuming global flags.
+	"rtk": {},
 }
 
 // peelShellWrappers advances idx past leading command wrappers (env, xargs, timeout, nice, etc.),
@@ -81,6 +102,50 @@ func peelShellWrappers(seg []ShellToken, idx int, blockMutation bool, envAssigns
 		bin := filepath.Base(seg[idx].Value)
 		if !shellWrappers[bin] {
 			break
+		}
+		if bin == "rtk" {
+			// rtk proxies LLM-optimized CLI tools: only boolean global flags precede the
+			// subcommand, which may itself be a real shell binary (git, rg, fd, find, rm, cat,
+			// ...). Reject mutating/opaque rtk subcommands, and otherwise stop peeling AT the
+			// subcommand so the caller classifies and validates the inner binary (and every path
+			// argument) instead of treating rtk as an opaque read-only wrapper. Read-only rtk
+			// diagnostic subcommands (gain, verify, methods, pipeline, tasks, discover, session,
+			// hook-audit, rewrite, help, cc-economics, learn, read, smart, json, deps, log, wc)
+			// then simply become the inspected command name.
+			//
+			// The global-flag scan must not run past "--", and peeling must continue into the
+			// subcommand when it is itself a wrapper (nice, timeout, command, time, rtk, ...) so
+			// nested wrappers cannot hide a mutating or privileged inner binary.
+			next := end
+			for next < len(seg) {
+				nend, nhasExp := nextJoinedSpan(seg, next)
+				if nhasExp {
+					return next, "", fmt.Errorf("%w: shell expansion in wrapper command position forbidden", ErrPolicyDenied)
+				}
+				cur := seg[next].Value
+				if cur == "--" {
+					next = nend
+					break
+				}
+				if strings.HasPrefix(cur, "-") && cur != "-" {
+					next = nend
+					continue
+				}
+				break
+			}
+			if next >= len(seg) {
+				return next, "", nil
+			}
+			sub := seg[next].Value
+			subBase := filepath.Base(sub)
+			if rtkAlwaysForbiddenSubcommands[subBase] {
+				return next, "", fmt.Errorf("%w: rtk opaque execution subcommand %q forbidden", ErrPolicyDenied, sub)
+			}
+			if blockMutation && rtkMutationForbiddenSubcommands[subBase] {
+				return next, fmt.Sprintf("rtk subcommand %q forbidden", sub), nil
+			}
+			idx = next
+			continue
 		}
 		spec := wrapperOptionSpecs[bin]
 		consumedPositional := false
@@ -249,7 +314,8 @@ func isShellInspectedCmd(bin string) bool {
 	switch bin {
 	case "git", "sed", "perl", "awk", "gawk", "mawk", "nawk", "find",
 		"node", "nodejs", "deno", "bun", "ruby", "php", "lua",
-		"rg", "ripgrep", "grep", "curl", "wget":
+		"rg", "ripgrep", "grep", "curl", "wget",
+		"fd", "fdfind", "ast-grep", "sg", "yq", "difft", "rtk":
 		return true
 	}
 	return false

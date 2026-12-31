@@ -1787,6 +1787,7 @@ type patchToolPreset struct {
 	Preset               *string `json:"preset"`
 	ToolOutputMaxLines   *int    `json:"tool_output_max_lines"`
 	NativeShellDenyFatal *bool   `json:"native_shell_deny_fatal"`
+	ShellRTKCompress     *bool   `json:"shell_rtk_compress"`
 }
 
 type patchContextPolicy struct {
@@ -2089,6 +2090,9 @@ func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ToolPreset.NativeShellDenyFatal != nil {
 			cand.ToolPreset.NativeShellDenyFatal = *req.ToolPreset.NativeShellDenyFatal
+		}
+		if req.ToolPreset.ShellRTKCompress != nil {
+			cand.ToolPreset.ShellRTKCompress = *req.ToolPreset.ShellRTKCompress
 		}
 	}
 	if req.ContextPolicy != nil {

@@ -9,6 +9,7 @@ Enforce strict scope lock: modify only requested files and functions; forbid unr
 For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
 Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave.
 Write user-facing Flow/Swarm run titles and Flow node titles in the user's configured language (Japanese for this owner).
+Prefer token-efficient tooling: use ace_search for repo scans before shelling out, ace_read(mode="outline", start_line, end_line) to window large files, rg/fd/ast-grep/jq/yq/difft for structured queries, ace_shell(raw=true) only when exact uncompressed stdout is required, and ace_web_search/ace_web_fetch for external lookups.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -23,6 +24,7 @@ block_shell_file_mutation = true
 preset = "standard"
 tool_output_max_lines = 200
 native_shell_deny_fatal = true
+shell_rtk_compress = true
 
 [profiles.context_policy]
 prune_after_turns = 6

@@ -146,6 +146,8 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
 		mcp.WithKnowledgeDir(bundle.Daemon.KnowledgeDir),
 		mcp.WithVendorSkillsDir(bundle.Daemon.VendorSkillsDir),
+		// ace_web_search / ace_web_fetch stay unlisted until web_search.endpoint is set.
+		mcp.WithWebSearchConfig(bundle.Daemon.WebSearch),
 	}
 	if skillHitHook != nil {
 		mcpOpts = append(mcpOpts, mcp.WithSkillHitHook(skillHitHook))
@@ -177,6 +179,8 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithKnowledgeDirs(bundle.Daemon.KnowledgeDir, bundle.Daemon.VendorSkillsDir),
 		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
 		acp.WithStopVerifyNudgeEnabled(bundle.Daemon.Learning.StopVerifyNudgeEnabled),
+		// A configured web_search backend steers native search_web to MCP ace_web_search.
+		acp.WithDenyNativeWebSearch(bundle.Daemon.WebSearch.EffectiveDenyNativeSearch()),
 		acp.WithManagerLimits(
 			bundle.Daemon.MaxWarmWorkers,
 			time.Duration(bundle.Daemon.IdleTTLSec)*time.Second,

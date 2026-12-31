@@ -1314,6 +1314,10 @@ func (b *Broker) checkCommandSegment(
 		return err
 	}
 
+	if err := b.checkAlwaysDeniedToolFlags(sessionCtx, bin, args); err != nil {
+		return err
+	}
+
 	if !blockMutation {
 		return nil
 	}
@@ -1364,7 +1368,7 @@ func (b *Broker) checkRecursiveSharedRootRead(
 	homeDir string,
 ) error {
 	switch bin {
-	case "rg", "ripgrep", "grep", "egrep", "fgrep", "find", "fd", "fdfind", "ag", "tree", "ls", "du", "tar", "gtar", "cp":
+	case "rg", "ripgrep", "grep", "egrep", "fgrep", "find", "fd", "fdfind", "ag", "ast-grep", "sg", "tree", "ls", "du", "tar", "gtar", "cp":
 	default:
 		return nil
 	}
@@ -1421,6 +1425,36 @@ func shortFlagBundleConsumesNext(arg, shortValFlags string) bool {
 	return false
 }
 
+// findDeniedShortFlagLetter scans args (stopping at "--") for a short flag bundle containing any
+// letter in deniedLetters and returns the offending argument. Letters listed in shortValFlags are
+// treated as value-consuming, so an attached or following flag value is never misread as further
+// option letters (e.g. "fd -e x" or "yq -o json" are not denied).
+func findDeniedShortFlagLetter(args []string, shortValFlags, deniedLetters string) (string, byte) {
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if afterDoubleDash || !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") || len(a) < 2 {
+			continue
+		}
+		for k := 1; k < len(a); k++ {
+			if strings.IndexByte(deniedLetters, a[k]) >= 0 {
+				return a, a[k]
+			}
+			if strings.IndexByte(shortValFlags, a[k]) >= 0 {
+				if k == len(a)-1 {
+					i++
+				}
+				break
+			}
+		}
+	}
+	return "", 0
+}
+
 func collectRecursiveReadPathCandidates(bin string, args []expandedShellArg) (bool, []string) {
 	switch bin {
 	case "rg", "ripgrep", "ag":
@@ -1431,6 +1465,8 @@ func collectRecursiveReadPathCandidates(bin string, args []expandedShellArg) (bo
 		return true, collectFindStartPaths(args)
 	case "fd", "fdfind":
 		return true, collectFdPaths(args)
+	case "ast-grep", "sg":
+		return true, collectAstGrepPaths(args)
 	case "tree":
 		return true, collectPositionalPaths(args, "LPIoHT", []string{"--charset", "--filelimit", "--timefmt", "--sort", "--fromfile"}, true)
 	case "du":
@@ -1471,7 +1507,17 @@ var (
 		"--changed-before", "--ignore-file", "--exec", "--exec-batch", "--format",
 		"--path-separator", "--strip-cwd-prefix", "--max-results", "--max-buffer-time",
 	}
+	// ast-grep / sg is always recursive; these long flags consume a value so the
+	// following token is not mistaken for a search root. "--json" is intentionally absent: it
+	// takes an OPTIONAL value, so `ast-grep -p foo --json /` must still treat / as a search root.
+	astGrepLongValFlags = []string{
+		"--pattern", "--lang", "--rewrite", "--config", "--format", "--globs",
+		"--selector", "--context", "--before", "--after", "--threads", "--color",
+		"--rule", "--filter", "--inspect",
+	}
 )
+
+const astGrepShortValFlags = "plrcfABC"
 
 func collectSearchToolPaths(bin string, args []expandedShellArg, alwaysRecursive bool) (bool, []string) {
 	recursive := alwaysRecursive
@@ -1647,6 +1693,91 @@ func collectFdPaths(args []expandedShellArg) []string {
 		out = append(out, ".")
 	}
 	return out
+}
+
+// collectAstGrepPaths returns candidate search roots for ast-grep/sg, which is always recursive.
+// A leading positional subcommand ("run", "scan", "test") is skipped so it is not treated as a path.
+func collectAstGrepPaths(args []expandedShellArg) []string {
+	afterDoubleDash := false
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i].primary
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if !hasEq && longFlagTakesValue(flag, astGrepLongValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if shortFlagBundleConsumesNext(a, astGrepShortValFlags) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if len(out) == 0 && isAstGrepPositionalSubcommand(a) {
+			continue
+		}
+		out = appendExpandedArgCands(out, args[i])
+	}
+	if len(out) == 0 {
+		out = append(out, ".")
+	}
+	return out
+}
+
+func isAstGrepPositionalSubcommand(a string) bool {
+	switch a {
+	case "run", "scan", "test":
+		return true
+	}
+	return false
+}
+
+// astGrepFirstPositional returns the first non-flag positional argument of an ast-grep/sg
+// invocation, skipping values of value-consuming short and long flags, or "" when the invocation
+// only carries flags. It is used to detect filesystem-scaffolding subcommands such as "new".
+func astGrepFirstPositional(args []string) string {
+	afterDoubleDash := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !afterDoubleDash && a == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !afterDoubleDash && strings.HasPrefix(a, "-") && a != "-" {
+			if strings.HasPrefix(a, "--") {
+				flag, _, hasEq := strings.Cut(a, "=")
+				if !hasEq && longFlagTakesValue(flag, astGrepLongValFlags) && i+1 < len(args) {
+					i++
+				}
+				continue
+			}
+			if shortFlagBundleConsumesNext(a, astGrepShortValFlags) && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+// checkAlwaysDeniedToolFlags rejects tool invocations that are dangerous in every tier, even when
+// shell file mutation is allowed. Linux shadow sg(1) shares its name with the ast-grep "sg" alias
+// but executes an arbitrary command string via `sg <group> -c '<cmd>'`.
+func (b *Broker) checkAlwaysDeniedToolFlags(sessionCtx SessionContext, bin string, args []string) error {
+	if bin != "sg" {
+		return nil
+	}
+	if arg, _ := findDeniedShortFlagLetter(args, astGrepShortValFlags, "c"); arg != "" {
+		return fmt.Errorf("%w: sg command execution flag %q forbidden", ErrPolicyDenied, arg)
+	}
+	return nil
 }
 
 func collectPositionalPaths(args []expandedShellArg, shortValFlags string, longValFlags []string, defaultDot bool) []string {
@@ -1972,6 +2103,63 @@ func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, a
 				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("find mutating/exec flag %q forbidden", a))
 			}
 		}
+	case "fd", "fdfind":
+		// fd -x/--exec and -X/--exec-batch execute arbitrary commands for each match.
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			flag, _, _ := strings.Cut(a, "=")
+			if flag == "--exec" || flag == "--exec-batch" {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("%s exec flag %q forbidden", bin, a))
+			}
+		}
+		if arg, _ := findDeniedShortFlagLetter(args, "dteEcjSxX", "xX"); arg != "" {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("%s exec flag %q forbidden", bin, arg))
+		}
+	case "ast-grep", "sg":
+		// ast-grep -r/--rewrite, -U/--update-all, and -i/--interactive rewrite files in place,
+		// and the "new" subcommand scaffolds files on disk.
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			flag, _, _ := strings.Cut(a, "=")
+			switch flag {
+			case "--rewrite", "--update-all", "--interactive":
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("%s mutating flag %q forbidden", bin, a))
+			}
+		}
+		if arg, _ := findDeniedShortFlagLetter(args, astGrepShortValFlags, "rUi"); arg != "" {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("%s mutating flag %q forbidden", bin, arg))
+		}
+		if astGrepFirstPositional(args) == "new" {
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("%s mutating subcommand %q forbidden", bin, "new"))
+		}
+	case "yq":
+		// yq -i/--inplace rewrites the input document in place, and -s/--split-exp/--split-exp-file
+		// write one output file per split document.
+		for _, a := range args {
+			if a == "--" {
+				break
+			}
+			flag, _, _ := strings.Cut(a, "=")
+			switch flag {
+			case "--inplace":
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("yq in-place flag %q forbidden", a))
+			case "--split-exp", "--split-exp-file":
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("yq split flag %q forbidden", a))
+			}
+		}
+		if arg, letter := findDeniedShortFlagLetter(args, "oIps", "is"); arg != "" {
+			kind := "in-place"
+			if letter == 's' {
+				kind = "split"
+			}
+			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("yq %s flag %q forbidden", kind, arg))
+		}
+	case "difft":
+		// difftastic is read-only; nothing to deny beyond the shared recursive/path checks.
 	default:
 		if strings.HasPrefix(bin, "python") || bin == "node" || bin == "deno" || bin == "bun" ||
 			bin == "ruby" || bin == "php" || bin == "lua" {

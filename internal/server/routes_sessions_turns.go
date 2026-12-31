@@ -1831,15 +1831,8 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 			sessionFallbacks = s.buildFeatureFallbackCandidates(slotRes, row.EngineID, row.ModelID, row.Effort, loaded, interactive, false, false)
 		}
 	}
-	// Side sessions get their own dedicated acp_stdio subprocess lane; interactive
-	// sessions keep the zero value (default lane).
-	subprocessLane := acp.SubprocessLaneSideSession
-	if !isSide {
-		subprocessLane = ""
-	}
 	return acp.SessionConfig{
 		SessionID:       row.ID,
-		SubprocessLane:  subprocessLane,
 		EngineID:        row.EngineID,
 		EngineSpec:      engSpec,
 		ModelID:         row.ModelID,

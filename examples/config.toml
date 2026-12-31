@@ -51,6 +51,16 @@ checkpoint_retention_days = 7
 desktop_enabled = false
 desktop_command = "notify-send"
 
+[web_search]
+# Endpoint stays empty in this generic example: every web_search field is inert
+# until an operator points it at a search/fetch backend, keeping web tooling opt-in.
+endpoint = ""
+timeout_s = 20
+default_max_results = 5
+max_results_cap = 20
+default_fetch_chars = 8000
+max_fetch_chars = 24000
+
 [[projects]]
 id = "core-api"
 monogram = "API"

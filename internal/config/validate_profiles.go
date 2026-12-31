@@ -681,6 +681,9 @@ func mergeProfileChain(chain []RawModelBehaviorProfile) ModelBehaviorProfile {
 		if rp.ToolPreset.NativeShellDenyFatal != nil {
 			out.ToolPreset.NativeShellDenyFatal = *rp.ToolPreset.NativeShellDenyFatal
 		}
+		if rp.ToolPreset.ShellRTKCompress != nil {
+			out.ToolPreset.ShellRTKCompress = *rp.ToolPreset.ShellRTKCompress
+		}
 
 		if rp.ContextPolicy.PruneAfterTurns != nil {
 			out.ContextPolicy.PruneAfterTurns = *rp.ContextPolicy.PruneAfterTurns

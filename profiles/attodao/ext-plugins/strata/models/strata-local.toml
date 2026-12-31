@@ -6,6 +6,7 @@ match_patterns = ["qwen3.8-flash-next-iq3_s"]
 [profiles.prompt_overlay]
 static_prefix_addendum = """
 Emit a <plan> of at most 5 lines before any edit. Never claim completion without fresh gate verification output.
+Prefer ace_search (rg), ace_read(outline/range), rg/fd/sg/jq/yq, and ace_web_search/ace_web_fetch.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -20,6 +21,7 @@ block_shell_file_mutation = true
 preset = "minimal"
 tool_output_max_lines = 40
 native_shell_deny_fatal = false
+shell_rtk_compress = true
 
 [profiles.context_policy]
 prune_after_turns = 2
@@ -47,6 +49,7 @@ match_patterns = ["qwen3.8-flash-next-iq3_xxs"]
 [profiles.prompt_overlay]
 static_prefix_addendum = """
 Emit a <plan> of at most 5 lines before any edit. Never claim completion without fresh gate verification output.
+Prefer ace_search (rg), ace_read(outline/range), rg/fd/sg/jq/yq, and ace_web_search/ace_web_fetch.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -61,6 +64,7 @@ block_shell_file_mutation = true
 preset = "minimal"
 tool_output_max_lines = 30
 native_shell_deny_fatal = false
+shell_rtk_compress = true
 
 [profiles.context_policy]
 prune_after_turns = 2

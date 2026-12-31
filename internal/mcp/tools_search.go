@@ -1,20 +1,25 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 const (
@@ -40,13 +45,41 @@ var searchSkipDirs = map[string]bool{
 }
 
 type searchArgs struct {
-	Pattern       string `json:"pattern"`
-	Path          string `json:"path"`
-	Glob          string `json:"glob"`
-	Regexp        bool   `json:"regexp"`
-	CaseSensitive *bool  `json:"case_sensitive"`
-	ContextLines  int    `json:"context_lines"`
-	MaxResults    int    `json:"max_results"`
+	Pattern        string `json:"pattern"`
+	Path           string `json:"path"`
+	Glob           string `json:"glob"`
+	Regexp         bool   `json:"regexp"`
+	CaseSensitive  *bool  `json:"case_sensitive"`
+	ContextLines   int    `json:"context_lines"`
+	MaxResults     int    `json:"max_results"`
+	Mode           string `json:"mode"`
+	FileType       string `json:"file_type"`
+	IncludeIgnored bool   `json:"include_ignored"`
+}
+
+// searchFileTypeRe validates caller-supplied ripgrep --type names before they reach argv.
+var searchFileTypeRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,32}$`)
+
+// searchFileTypeExts maps common rg file types to extensions for the pure-Go fallback.
+var searchFileTypeExts = map[string][]string{
+	"go":   {".go"},
+	"nix":  {".nix"},
+	"rust": {".rs"},
+	"rs":   {".rs"},
+	"js":   {".js", ".jsx", ".mjs", ".cjs"},
+	"ts":   {".ts", ".tsx", ".mts", ".cts"},
+	"py":   {".py"},
+	"md":   {".md", ".markdown"},
+	"json": {".json"},
+	"toml": {".toml"},
+	"yaml": {".yaml", ".yml"},
+	"sh":   {".sh", ".bash", ".zsh"},
+	"html": {".html", ".htm"},
+	"css":  {".css"},
+	"java": {".java"},
+	"c":    {".c", ".h"},
+	"cpp":  {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"},
+	"sql":  {".sql"},
 }
 
 // toolSearch implements the built-in read-only ace_search tool: a pure-Go, zero-dependency
@@ -61,6 +94,18 @@ func (s *Server) toolSearch(ctx context.Context, state *SessionState, rawArgs js
 	var args searchArgs
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
+	}
+	mode := args.Mode
+	switch mode {
+	case "":
+		mode = "matches"
+	case "matches", "files", "count":
+	default:
+		return fmt.Sprintf("ace_search: invalid mode %q (want matches, files, or count)", args.Mode), true
+	}
+	fileType := strings.TrimSpace(args.FileType)
+	if fileType != "" && !searchFileTypeRe.MatchString(fileType) {
+		return fmt.Sprintf("ace_search: invalid file_type %q", args.FileType), true
 	}
 	pattern := args.Pattern
 	globPat := strings.TrimSpace(args.Glob)
@@ -125,6 +170,31 @@ func (s *Server) toolSearch(ctx context.Context, state *SessionState, rawArgs js
 		return fmt.Sprintf("ace_search: %q is not a directory", relRoot), true
 	}
 
+	if rgBin := s.resolveRGBin(); rgBin != "" {
+		return s.searchWithRG(ctx, pctx, rgBin, searchRGRequest{
+			pattern:        pattern,
+			mode:           mode,
+			fileType:       fileType,
+			globPat:        globPat,
+			useRegexp:      args.Regexp,
+			caseSensitive:  caseSensitive,
+			contextLines:   args.ContextLines,
+			maxResults:     maxResults,
+			includeIgnored: args.IncludeIgnored,
+			canonWT:        canonWT,
+			relToWT:        filepath.ToSlash(relToWT),
+		})
+	}
+
+	var allowedExts []string
+	if fileType != "" {
+		exts, ok := searchFileTypeExts[fileType]
+		if !ok {
+			return fmt.Sprintf("ace_search: unsupported file_type %q", fileType), true
+		}
+		allowedExts = exts
+	}
+
 	results := make([]string, 0, maxResults)
 	truncated := false
 	scanned := 0
@@ -178,6 +248,9 @@ func (s *Server) toolSearch(ctx context.Context, state *SessionState, rawArgs js
 				return nil
 			}
 		}
+		if len(allowedExts) > 0 && !hasSearchExt(relSlash, allowedExts) {
+			return nil
+		}
 		if pattern == "" {
 			if !appendResult(relSlash) {
 				truncated = true
@@ -199,6 +272,24 @@ func (s *Server) toolSearch(ctx context.Context, state *SessionState, rawArgs js
 		lines := splitSearchLines(string(data))
 		hits := matcher.matchLines(lines)
 		if len(hits) == 0 {
+			return nil
+		}
+		if mode == "files" {
+			if !appendResult(relSlash) {
+				truncated = true
+				return fs.SkipAll
+			}
+			return nil
+		}
+		if mode == "count" {
+			cnt := matcher.countMatches(lines)
+			if cnt <= 0 {
+				return nil
+			}
+			if !appendResult(fmt.Sprintf("%s:%d", relSlash, cnt)) {
+				truncated = true
+				return fs.SkipAll
+			}
 			return nil
 		}
 		if emitSearchHits(appendResult, relSlash, lines, hits, args.ContextLines) {
@@ -235,6 +326,17 @@ func searchContextErr(ctx context.Context) error {
 		return nil
 	}
 	return ctx.Err()
+}
+
+// hasSearchExt reports whether relSlash ends with one of the mapped file-type extensions.
+func hasSearchExt(relSlash string, exts []string) bool {
+	lower := strings.ToLower(relSlash)
+	for _, ext := range exts {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // emitSearchHits appends "relpath:line: text" rows for every hit plus its deduplicated
@@ -339,4 +441,303 @@ func (m *searchMatcher) matchLines(lines []string) []int {
 		}
 	}
 	return hits
+}
+
+// countInLine counts every individual match on a single line (parity with rg --count-matches).
+func (m *searchMatcher) countInLine(line string) int {
+	if m == nil {
+		return 0
+	}
+	if m.re != nil {
+		return len(m.re.FindAllStringIndex(line, -1))
+	}
+	if m.pattern == "" {
+		return 0
+	}
+	if !m.caseSensitive {
+		return strings.Count(strings.ToLower(line), m.lowerPattern)
+	}
+	return strings.Count(line, m.pattern)
+}
+
+// countMatches totals individual matches across all lines of a file.
+func (m *searchMatcher) countMatches(lines []string) int {
+	total := 0
+	for _, line := range lines {
+		total += m.countInLine(line)
+	}
+	return total
+}
+
+// resolveRGBin returns the ripgrep binary to use for ace_search. A pinned path (even an
+// empty one) always wins so tests stay hermetic; otherwise rg is discovered on PATH and
+// an empty result forces the pure-Go fallback.
+func (s *Server) resolveRGBin() string {
+	if s.rgBinSet {
+		return s.rgBin
+	}
+	bin, err := exec.LookPath("rg")
+	if err != nil {
+		return ""
+	}
+	return bin
+}
+
+// searchRGRequest carries the validated ace_search parameters handed to the rg backend.
+type searchRGRequest struct {
+	pattern        string
+	mode           string
+	fileType       string
+	globPat        string
+	useRegexp      bool
+	caseSensitive  bool
+	contextLines   int
+	maxResults     int
+	includeIgnored bool
+	// canonWT is the canonical session worktree root. rg always runs with this as its
+	// working directory so relative globs and emitted paths are worktree-relative, matching
+	// the pure-Go fallback exactly even when the search path is a subdirectory.
+	canonWT string
+	// relToWT is the worktree-relative search target ("." for the worktree root).
+	relToWT string
+}
+
+// rgJSONEvent is the subset of a ripgrep --json message ace_search consumes.
+type rgJSONEvent struct {
+	Type string `json:"type"`
+	Data struct {
+		Path struct {
+			Text string `json:"text"`
+		} `json:"path"`
+		Lines struct {
+			Text string `json:"text"`
+		} `json:"lines"`
+		LineNumber int `json:"line_number"`
+	} `json:"data"`
+}
+
+// searchWithRG runs ripgrep under the same policy envelope as the pure-Go fallback:
+// every emitted path is Lstat-verified as a regular file (never a symlink) and authorized
+// through Policy Broker before any line or count is emitted. Hitting max_results cancels
+// the run context so the rg process group is killed immediately.
+func (s *Server) searchWithRG(ctx context.Context, pctx policy.SessionContext, rgBin string, req searchRGRequest) (string, bool) {
+	// --no-require-git makes .gitignore rules apply even in worktrees without a .git marker
+	// so ignore semantics do not silently depend on whether the directory is a repo.
+	// --hidden keeps hidden files (.ace/facts.md, .github/**) visible just like the pure-Go
+	// fallback, while the trailing --glob exclusions keep .git internals out of every search.
+	args := []string{"--no-follow", "--no-config", "--color", "never", "--max-filesize", "2M", "--sort", "path", "--no-require-git", "--hidden"}
+	if req.includeIgnored {
+		args = append(args, "--no-ignore")
+	}
+	if req.fileType != "" {
+		args = append(args, "--type", req.fileType)
+	}
+	if req.globPat != "" {
+		args = append(args, "--glob", req.globPat)
+	}
+	// .git exclusions are appended after any caller glob so they always take precedence.
+	args = append(args, "--glob", "!.git", "--glob", "!.git/**")
+	// rg runs from the worktree root, so the target must be given worktree-relative; globs
+	// are therefore always evaluated against worktree-relative paths.
+	searchPath := req.relToWT
+	if searchPath == "" {
+		searchPath = "."
+	}
+	listing := req.pattern == ""
+	if listing {
+		args = append(args, "--files")
+	} else {
+		if !req.useRegexp {
+			args = append(args, "--fixed-strings")
+		}
+		if req.caseSensitive {
+			args = append(args, "--case-sensitive")
+		} else {
+			args = append(args, "--ignore-case")
+		}
+		switch req.mode {
+		case "files":
+			args = append(args, "--files-with-matches")
+		case "count":
+			args = append(args, "--count-matches")
+		default:
+			args = append(args, "--json")
+			if req.contextLines > 0 {
+				args = append(args, "-C", fmt.Sprintf("%d", req.contextLines))
+			}
+		}
+		args = append(args, "--", req.pattern, searchPath)
+	}
+	if listing {
+		args = append(args, "--", searchPath)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, rgBin, args...)
+	cmd.Dir = req.canonWT
+	procutil.ConfigureCmdPGID(cmd, 500*time.Millisecond)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Sprintf("ace_search: %v", err), true
+	}
+	stderrBuf := procutil.NewCappedBuffer(4096)
+	cmd.Stderr = stderrBuf
+	if err := cmd.Start(); err != nil {
+		return fmt.Sprintf("ace_search: %v", err), true
+	}
+
+	authCache := make(map[string]string)
+	authorize := func(rgPath string) (string, bool) {
+		if v, ok := authCache[rgPath]; ok {
+			return v, v != ""
+		}
+		relSlash, ok := authorizeRGFile(s.policy, pctx, req.canonWT, rgPath)
+		if ok {
+			authCache[rgPath] = relSlash
+		} else {
+			authCache[rgPath] = ""
+		}
+		return relSlash, ok
+	}
+
+	results := make([]string, 0, req.maxResults)
+	truncated := false
+	addResult := func(line string) bool {
+		if len(results) >= req.maxResults {
+			truncated = true
+			cancel()
+			return false
+		}
+		results = append(results, line)
+		return true
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+
+	stop := false
+	curFile := ""
+	prevLine := 0
+	for scanner.Scan() {
+		if cerr := searchContextErr(ctx); cerr != nil {
+			stop = true
+			cancel()
+			break
+		}
+		line := scanner.Text()
+		switch {
+		case listing || req.mode == "files":
+			relSlash, ok := authorize(line)
+			if !ok {
+				continue
+			}
+			if !addResult(relSlash) {
+				stop = true
+			}
+		case req.mode == "count":
+			idx := strings.LastIndex(line, ":")
+			if idx <= 0 || idx == len(line)-1 {
+				continue
+			}
+			relSlash, ok := authorize(line[:idx])
+			if !ok {
+				continue
+			}
+			if !addResult(fmt.Sprintf("%s:%s", relSlash, line[idx+1:])) {
+				stop = true
+			}
+		default:
+			var ev rgJSONEvent
+			if jerr := json.Unmarshal([]byte(line), &ev); jerr != nil {
+				continue
+			}
+			if ev.Type != "match" && ev.Type != "context" {
+				continue
+			}
+			if ev.Data.Path.Text == "" {
+				continue
+			}
+			relSlash, ok := authorize(ev.Data.Path.Text)
+			if !ok {
+				continue
+			}
+			if relSlash != curFile {
+				curFile = relSlash
+				prevLine = 0
+			}
+			ln := ev.Data.LineNumber
+			if req.contextLines > 0 && prevLine != 0 && ln != prevLine+1 {
+				if !addResult("--") {
+					stop = true
+				}
+			}
+			if !stop {
+				text := strings.TrimRight(ev.Data.Lines.Text, "\r\n")
+				if addResult(fmt.Sprintf("%s:%d: %s", relSlash, ln, text)) {
+					prevLine = ln
+				} else {
+					stop = true
+				}
+			}
+		}
+		if stop {
+			break
+		}
+	}
+	scanErr := scanner.Err()
+	if stop || scanErr != nil {
+		cancel()
+	}
+	waitErr := cmd.Wait()
+
+	if ctxErr := searchContextErr(ctx); ctxErr != nil {
+		return fmt.Sprintf("ace_search: cancelled: %v", ctxErr), true
+	}
+	if scanErr != nil && !truncated {
+		return fmt.Sprintf("ace_search: %v", scanErr), true
+	}
+	if waitErr != nil && !truncated {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			return fmt.Sprintf("ace_search: %v", waitErr), true
+		}
+		if code := exitErr.ExitCode(); code != 0 && code != 1 {
+			if len(results) == 0 {
+				if msg := strings.TrimSpace(stderrBuf.String()); msg != "" {
+					return fmt.Sprintf("ace_search: %s", msg), true
+				}
+				return fmt.Sprintf("ace_search: %v", waitErr), true
+			}
+		}
+	}
+
+	if len(results) == 0 {
+		return "ace_search: 0 results", false
+	}
+	if truncated {
+		results = append(results, fmt.Sprintf("[truncated: reached max_results=%d]", req.maxResults))
+	}
+	return strings.Join(results, "\n"), false
+}
+
+// authorizeRGFile converts a ripgrep-emitted path into a worktree-relative slash path and
+// authorizes it. rg always runs from the worktree root, so its emitted paths are already
+// worktree-relative. It refuses symlinks, non-regular files, traversal, and policy-denied paths.
+func authorizeRGFile(broker *policy.Broker, pctx policy.SessionContext, canonWT, rgPath string) (string, bool) {
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rgPath)))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", false
+	}
+	abs := filepath.Join(canonWT, filepath.FromSlash(clean))
+	info, err := os.Lstat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	relSlash := clean
+	if broker.CheckPathAccess(pctx, relSlash, policy.AccessRead) != nil {
+		return "", false
+	}
+	return relSlash, true
 }

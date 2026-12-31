@@ -437,6 +437,7 @@ type rawDaemonConfig struct {
 	Notifications             rawNotifConfig       `toml:"notifications"`
 	Learning                  *rawLearningConfig   `toml:"learning"`
 	Swarm                     *rawSwarmConfig      `toml:"swarm"`
+	WebSearch                 WebSearchConfig      `toml:"web_search"`
 	Middleware                []rawMiddlewareSpec  `toml:"middleware"`
 	Projects                  []ProjectConfig      `toml:"projects"`
 	ScheduledJobs             []ScheduledJobConfig `toml:"scheduled_jobs"`
@@ -906,6 +907,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		},
 		Learning:      learning,
 		Swarm:         swarm,
+		WebSearch:     r.WebSearch,
 		Middleware:    middlewares,
 		Projects:      append([]ProjectConfig(nil), r.Projects...),
 		ScheduledJobs: append([]ScheduledJobConfig(nil), r.ScheduledJobs...),

@@ -3480,3 +3480,345 @@ func TestOverlongShellArgPathResolvesSymlinksAndPathMaxOverflow(t *testing.T) {
 		}
 	}
 }
+
+// TestLLMOptimizedCLIToolHardening covers Policy Broker hardening for newly introduced
+// LLM-optimized CLI tools: fd/fdfind, ast-grep/sg, yq, difft, and rtk.
+func TestLLMOptimizedCLIToolHardening(t *testing.T) {
+	base := t.TempDir()
+	fakeHome := filepath.Join(base, "home")
+	wt := filepath.Join(base, "wt")
+	srcDir := filepath.Join(wt, "internal")
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	for _, d := range []string{fakeHome, sshDir, srcDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	files := map[string]string{
+		filepath.Join(wt, "config.yaml"):    "foo: bar\n",
+		filepath.Join(srcDir, "main.go"):    "package main\n",
+		filepath.Join(sshDir, "id_ed25519"): "PRIVATE\n",
+	}
+	for p, content := range files {
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	// Production-like daemon layout so /var/lib and /run are exempt shared-root ancestors of
+	// the protected credential/db paths (and ~/.ssh/** is denied by the default deny globs).
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:       "/var/lib/ace-lab",
+			AuthTokenFile: "/run/ace-secrets/auth_token",
+			Approvals:     config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir("/etc/ace-lab"),
+		policy.WithHomeDir(fakeHome),
+		policy.WithProtectedPaths("/run/ace-secrets"),
+	)
+
+	projID := "demo"
+	freeCtx := policy.SessionContext{
+		SessionID:              "s-llm-cli-free",
+		PrimaryProjectID:       &projID,
+		WorktreePath:           wt,
+		Mode:                   "act",
+		EditStrategyMode:       "fuzzy_4stage",
+		BlockShellFileMutation: false,
+	}
+	mutCtx := freeCtx
+	mutCtx.SessionID = "s-llm-cli-mut"
+	mutCtx.BlockShellFileMutation = true
+	strictCtx := policy.SessionContext{
+		SessionID:        "s-llm-cli-strict",
+		PrimaryProjectID: &projID,
+		WorktreePath:     wt,
+		Mode:             "ask_plan",
+		EditStrategyMode: "fuzzy_4stage",
+	}
+	mutContexts := []struct {
+		name string
+		sctx policy.SessionContext
+	}{{"mut", mutCtx}, {"strict_ask_plan", strictCtx}}
+
+	allowedAll := []string{
+		// fd / fdfind read-only searches.
+		"fd . internal/",
+		"fd --type f . internal/",
+		"fdfind . internal/",
+		// ast-grep / sg read-only pattern searches.
+		"sg -p 'foo($A)' internal/",
+		"ast-grep run -l go -p 'fmt.Println($X)' .",
+		"ast-grep run -p foo internal/",
+		// yq read-only queries.
+		"yq '.foo' config.yaml",
+		// difft read-only diffs.
+		"difft config.yaml config.yaml",
+		// rtk passthrough of read-only commands and diagnostic subcommands.
+		"rtk git status",
+		"rtk ls",
+		"rtk rg foo internal/",
+		"rtk gain",
+	}
+	for _, c := range mutContexts {
+		for _, cmd := range allowedAll {
+			if err := broker.CheckShellCommand(c.sctx, cmd); err != nil {
+				t.Fatalf("CheckShellCommand(%s, %q) unexpectedly denied: %v", c.name, cmd, err)
+			}
+		}
+	}
+	for _, cmd := range allowedAll {
+		if err := broker.CheckShellCommand(freeCtx, cmd); err != nil {
+			t.Fatalf("CheckShellCommand(free, %q) unexpectedly denied: %v", cmd, err)
+		}
+	}
+
+	// Value-taking short/long flags, attached values, "--" terminators, and boolean rtk global
+	// flags must not be misread as exec/mutating flags or as path roots.
+	boundaryAllowed := []string{
+		"fd -e x internal/",
+		"fd . -e x -t x internal/",
+		"fd . -- -x",
+		"yq -o json '.foo' config.yaml",
+		"yq -I 2 '.foo' config.yaml",
+		"yq -ojson '.foo' config.yaml",
+		"sg -pfoo internal/",
+		"sg --pattern foo --lang go internal/",
+		"rtk -v --skip-env gain",
+		"rtk --verbose ls",
+	}
+	for _, c := range mutContexts {
+		for _, cmd := range boundaryAllowed {
+			if err := broker.CheckShellCommand(c.sctx, cmd); err != nil {
+				t.Fatalf("CheckShellCommand(%s, %q) unexpectedly denied: %v", c.name, cmd, err)
+			}
+		}
+	}
+	for _, cmd := range boundaryAllowed {
+		if err := broker.CheckShellCommand(freeCtx, cmd); err != nil {
+			t.Fatalf("CheckShellCommand(free, %q) unexpectedly denied: %v", cmd, err)
+		}
+	}
+
+	// Exec/rewrite/in-place flags and mutating or opaque rtk subcommands are denied while shell
+	// file mutation is blocked (act+blockMutation and read-only tiers).
+	mutDenied := []string{
+		// fd exec family.
+		"fd -x sh .",
+		"fd --exec sh .",
+		"fd --exec=sh .",
+		"fd -X .",
+		"fd --exec-batch sh .",
+		"fd --exec-batch=sh .",
+		"fd -Hx sh .",
+		"fdfind -x sh .",
+		// ast-grep rewrite/update/interactive.
+		"sg -r foo .",
+		"sg --rewrite foo .",
+		"sg --rewrite=foo .",
+		"sg -U -p foo .",
+		"sg --update-all -p foo .",
+		"sg -i -p foo .",
+		"sg --interactive -p foo .",
+		"ast-grep -r bar -p foo .",
+		"ast-grep -U -p foo .",
+		// ast-grep "new" scaffolds files on disk.
+		"ast-grep new project",
+		"sg new project",
+		// ast-grep --json takes an optional value, so / stays a search root.
+		"ast-grep -p foo --json /",
+		// yq in-place edits.
+		"yq -i '.foo = 1' config.yaml",
+		"yq --inplace '.foo = 1' config.yaml",
+		"yq --inplace='.foo = 1' config.yaml",
+		"yq -ri '.foo' config.yaml",
+		// yq split output writes one file per split document.
+		"yq -s '.foo' config.yaml",
+		"yq --split-exp '.foo' config.yaml",
+		"yq --split-exp-file exp.txt '.foo' config.yaml",
+		"yq -rs '.foo' config.yaml",
+		// rtk passthrough must not hide mutating inner binaries or opaque subcommands.
+		"rtk rm -rf a",
+		"rtk fd -x sh",
+		"rtk ast-grep -U -p a -r b .",
+		"rtk rg --pre sh foo",
+		"rtk run 'rm -rf a'",
+		"rtk init",
+		"rtk bypass rm a",
+		// Nested wrappers behind rtk must keep peeling to the real inner binary.
+		"rtk nice rm -rf a",
+		"rtk timeout 5 rm -rf a",
+		"rtk command sh -c 'rm -rf a'",
+		"rtk time -o out.txt ls",
+		"rtk rtk init",
+		"rtk nice sudo id",
+		"rtk -- rm -rf a",
+		"rtk -- nice rm -rf a",
+	}
+	for _, c := range mutContexts {
+		for _, cmd := range mutDenied {
+			if err := broker.CheckShellCommand(c.sctx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+			}
+		}
+	}
+
+	// The intended rule (not an unrelated denial) must fire for each new detector.
+	deniedReasons := []struct {
+		cmd  string
+		want string
+	}{
+		{"fd -x sh .", `exec flag "-x" forbidden`},
+		{"fd --exec=sh .", `exec flag "--exec=sh" forbidden`},
+		{"fd -Hx sh .", `exec flag "-Hx" forbidden`},
+		{"sg -U -p foo .", `mutating flag "-U" forbidden`},
+		{"sg -i -p foo .", `mutating flag "-i" forbidden`},
+		{"sg --rewrite=foo .", "mutating flag"},
+		{"ast-grep new project", `ast-grep mutating subcommand "new" forbidden`},
+		{"sg new project", `sg mutating subcommand "new" forbidden`},
+		{"yq -i '.foo = 1' config.yaml", "in-place"},
+		{"yq -ri '.foo' config.yaml", `in-place flag "-ri" forbidden`},
+		{"yq -s '.foo' config.yaml", `yq split flag "-s" forbidden`},
+		{"yq --split-exp '.foo' config.yaml", `yq split flag "--split-exp" forbidden`},
+		{"yq --split-exp-file exp.txt '.foo' config.yaml", `yq split flag "--split-exp-file" forbidden`},
+		{"yq -rs '.foo' config.yaml", `yq split flag "-rs" forbidden`},
+		{`rtk init`, `rtk subcommand "init" forbidden`},
+		{`rtk rtk init`, `rtk subcommand "init" forbidden`},
+		{`rtk bypass rm a`, `rtk opaque execution subcommand "bypass" forbidden`},
+		{`rtk run 'rm -rf a'`, `rtk opaque execution subcommand "run" forbidden`},
+		{"rtk rm -rf a", `mutating command "rm" forbidden`},
+		{"rtk nice rm -rf a", `mutating command "rm" forbidden`},
+		{"rtk timeout 5 rm -rf a", `mutating command "rm" forbidden`},
+		{"rtk command sh -c 'rm -rf a'", `mutating command "rm" forbidden`},
+		{"rtk time -o out.txt ls", `time output flag "-o" forbidden`},
+		{"rtk -- rm -rf a", `mutating command "rm" forbidden`},
+		{"rtk -- nice rm -rf a", `mutating command "rm" forbidden`},
+		{"rtk nice sudo id", `command "sudo" forbidden`},
+		{"ast-grep -p foo --json /", `recursive command "ast-grep" on shared root ancestor "/"`},
+		{"rtk rg --pre sh foo", `rg flag "--pre" forbidden`},
+		{"rtk fd -x sh", `fd exec flag "-x" forbidden`},
+		{"rtk ast-grep -U -p a -r b .", `ast-grep mutating flag "-U" forbidden`},
+		{"fd . /var/lib", `recursive command "fd" on shared root ancestor "/var/lib"`},
+		{"sg -p foo /var/lib", `recursive command "sg" on shared root ancestor "/var/lib"`},
+		{"ast-grep run -p foo /", `recursive command "ast-grep" on shared root ancestor "/"`},
+		{"rtk find /var/lib", `recursive command "find" on shared root ancestor "/var/lib"`},
+		{"rtk cat ~/.ssh/id_ed25519", "matches deny glob"},
+	}
+	allContexts := append([]struct {
+		name string
+		sctx policy.SessionContext
+	}{{"free", freeCtx}}, mutContexts...)
+	for _, c := range mutContexts {
+		for _, tc := range deniedReasons {
+			err := broker.CheckShellCommand(c.sctx, tc.cmd)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("CheckShellCommand(%s, %q) = %v, want error containing %q", c.name, tc.cmd, err, tc.want)
+			}
+		}
+	}
+
+	// Recursive traversal of exempt shared roots and protected credential reads stay denied in
+	// every tier, including through the rtk proxy.
+	allTierDenied := []string{
+		"fd . /var/lib",
+		"fd --search-path /var/lib",
+		"sg -p foo /var/lib",
+		"ast-grep run -p foo /",
+		"rtk find /var/lib",
+		"rtk fd . /run",
+		"rtk cat ~/.ssh/id_ed25519",
+		"rtk sg -p foo /var/lib",
+	}
+	for _, c := range allContexts {
+		for _, cmd := range allTierDenied {
+			if err := broker.CheckShellCommand(c.sctx, cmd); !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, cmd, err)
+			}
+		}
+	}
+
+	// git mutations stay blocked in read-only tiers even when proxied through rtk.
+	if err := broker.CheckShellCommand(strictCtx, "rtk git commit -m x"); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("CheckShellCommand(strict, %q) = %v, want ErrPolicyDenied", "rtk git commit -m x", err)
+	}
+
+	// rtk must be a transparent proxy: the decision for "rtk <inner>" matches "<inner>" itself.
+	parity := []string{
+		"git status",
+		"git commit -m x",
+		"rm -rf a",
+		"ls",
+		"rg foo internal/",
+		"rg --pre sh foo",
+		"rg -uu . /var/lib",
+		"fd -x sh .",
+		"fd . /var/lib",
+		"ast-grep -U -p a .",
+		"find /var/lib",
+		"cat ~/.ssh/id_ed25519",
+	}
+	for _, c := range allContexts {
+		for _, inner := range parity {
+			directErr := broker.CheckShellCommand(c.sctx, inner)
+			proxiedErr := broker.CheckShellCommand(c.sctx, "rtk "+inner)
+			if (directErr == nil) != (proxiedErr == nil) {
+				t.Fatalf("%s: rtk parity broken for %q: direct=%v proxied=%v", c.name, inner, directErr, proxiedErr)
+			}
+		}
+	}
+
+	// Nested wrappers behind rtk keep peeling, so the decision for "rtk <wrapper> <inner>" matches
+	// "<wrapper> <inner>" in every tier (including when shell file mutation is allowed).
+	nestedParity := []string{
+		"nice rm -rf a",
+		"timeout 5 rm -rf a",
+		"command sh -c 'rm -rf a'",
+		"time -o out.txt ls",
+		"rtk init",
+		"nice sudo id",
+	}
+	for _, c := range allContexts {
+		for _, inner := range nestedParity {
+			directErr := broker.CheckShellCommand(c.sctx, inner)
+			proxiedErr := broker.CheckShellCommand(c.sctx, "rtk "+inner)
+			if (directErr == nil) != (proxiedErr == nil) {
+				t.Fatalf("%s: nested rtk parity broken for %q: direct=%v proxied=%v", c.name, inner, directErr, proxiedErr)
+			}
+			if directErr != nil && !errors.Is(proxiedErr, policy.ErrPolicyDenied) {
+				t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied", c.name, "rtk "+inner, proxiedErr)
+			}
+		}
+	}
+
+	// "--" terminates rtk global-flag scanning, so the next token is the inner command name.
+	if err := broker.CheckShellCommand(freeCtx, "rtk -- -v"); err != nil {
+		t.Fatalf("CheckShellCommand(free, %q) unexpectedly denied: %v", "rtk -- -v", err)
+	}
+	if err := broker.CheckShellCommand(freeCtx, "rtk -- rm -rf a"); err != nil {
+		t.Fatalf("CheckShellCommand(free, %q) unexpectedly denied: %v", "rtk -- rm -rf a", err)
+	}
+
+	// rtk opaque execution subcommands and Linux shadow sg(1) command execution stay denied in
+	// every tier, including when shell file mutation is allowed.
+	alwaysDenied := []struct {
+		cmd  string
+		want string
+	}{
+		{`rtk run "sudo id"`, `rtk opaque execution subcommand "run" forbidden`},
+		{"rtk bypass sudo id", `rtk opaque execution subcommand "bypass" forbidden`},
+		{"rtk pipe sh", `rtk opaque execution subcommand "pipe" forbidden`},
+		{"rtk llm-proxy --help", `rtk opaque execution subcommand "llm-proxy" forbidden`},
+		{"rtk nice sudo id", `command "sudo" forbidden`},
+		{"sg wheel -c 'id'", `sg command execution flag "-c" forbidden`},
+		{"sg -c 'id'", `sg command execution flag "-c" forbidden`},
+	}
+	for _, c := range allContexts {
+		for _, tc := range alwaysDenied {
+			err := broker.CheckShellCommand(c.sctx, tc.cmd)
+			if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("CheckShellCommand(%s, %q) = %v, want ErrPolicyDenied containing %q", c.name, tc.cmd, err, tc.want)
+			}
+		}
+	}
+}

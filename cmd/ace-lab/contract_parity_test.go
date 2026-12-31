@@ -1040,6 +1040,40 @@ func TestMCPRegistryContractParity(t *testing.T) {
 		}
 	}
 
+	// ace_web_search / ace_web_fetch are registered in DefaultRegistry but only exposed while
+	// web_search.endpoint is configured (mcp.Server.ListToolsForContext derives that flag from
+	// its own web_search config, so the visibility contexts above stay unconfigured here). Pin
+	// the exact delta a web-enabled visibility context adds, computed from the registry itself
+	// so this stays valid no matter how the parity server above is configured: consumers of
+	// api-and-mcp.md must treat exactly these two tools as conditional.
+	registryUnion := func(webEnabled bool) map[string]bool {
+		names := make(map[string]bool)
+		for _, def := range mcp.DefaultRegistry().ListToolsForContext(mcp.ToolVisibilityContext{
+			Profile:          stdProf,
+			Interactive:      true,
+			WebSearchEnabled: webEnabled,
+		}) {
+			names[def.Name] = true
+		}
+		return names
+	}
+	webDisabled := registryUnion(false)
+	webEnabled := registryUnion(true)
+	var conditionalWebTools []string
+	for _, name := range sortedStringKeys(webEnabled) {
+		if !webDisabled[name] {
+			conditionalWebTools = append(conditionalWebTools, name)
+		}
+	}
+	if strings.Join(conditionalWebTools, ",") != "ace_web_fetch,ace_web_search" {
+		t.Errorf("web-enabled visibility context adds %v, want exactly [ace_web_fetch ace_web_search]", conditionalWebTools)
+	}
+	for _, want := range []string{"ace_web_search", "ace_web_fetch"} {
+		if webDisabled[want] {
+			t.Errorf("conditional web tool %q must not be exposed while WebSearchEnabled is false", want)
+		}
+	}
+
 	agentsDoc := readContractDoc(t, root, "AGENTS.md")
 	agentsLines := len(strings.Split(strings.TrimRight(agentsDoc, "\n"), "\n"))
 	if agentsLines > contractAgentsMaxLines {

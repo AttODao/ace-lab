@@ -457,6 +457,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if err := validateSwarmConfig(&cfg.Swarm); err != nil {
 		return err
 	}
+	if err := validateWebSearchConfig(&cfg.WebSearch); err != nil {
+		return err
+	}
 
 	mwSeen := make(map[string]bool, len(cfg.Middleware))
 	for i, mw := range cfg.Middleware {
@@ -819,6 +822,90 @@ func validateLearningConfig(l LearningConfig) error {
 		default:
 			return fmt.Errorf("%w: learning.adjudicator_effort %q must be one of low, medium, high, xhigh", ErrInvalidConfig, l.AdjudicatorEffort)
 		}
+	}
+	return nil
+}
+
+// validateWebSearchConfig normalizes and validates the optional web search backend. Negative
+// numeric values are rejected even while Endpoint is empty so an obvious typo cannot hide behind
+// the disabled feature. Defaults and strict URL/range rules apply only once Endpoint is set.
+func validateWebSearchConfig(w *WebSearchConfig) error {
+	negatives := []struct {
+		name string
+		val  int
+	}{
+		{"timeout_s", w.TimeoutS},
+		{"default_max_results", w.DefaultMaxResults},
+		{"max_results_cap", w.MaxResultsCap},
+		{"default_fetch_chars", w.DefaultFetchChars},
+		{"max_fetch_chars", w.MaxFetchChars},
+	}
+	for _, n := range negatives {
+		if n.val < 0 {
+			return fmt.Errorf("%w: web_search.%s must not be negative, got %d", ErrInvalidConfig, n.name, n.val)
+		}
+	}
+
+	w.Endpoint = strings.TrimRight(strings.TrimSpace(w.Endpoint), "/")
+	w.DefaultLanguage = strings.TrimSpace(w.DefaultLanguage)
+	if w.Endpoint == "" {
+		return nil
+	}
+
+	def := DefaultWebSearchConfig()
+	if w.TimeoutS == 0 {
+		w.TimeoutS = def.TimeoutS
+	}
+	if w.DefaultMaxResults == 0 {
+		w.DefaultMaxResults = def.DefaultMaxResults
+	}
+	if w.MaxResultsCap == 0 {
+		w.MaxResultsCap = def.MaxResultsCap
+	}
+	if w.DefaultFetchChars == 0 {
+		w.DefaultFetchChars = def.DefaultFetchChars
+	}
+	if w.MaxFetchChars == 0 {
+		w.MaxFetchChars = def.MaxFetchChars
+	}
+
+	u, err := url.Parse(w.Endpoint)
+	if err != nil {
+		return fmt.Errorf("%w: web_search.endpoint %q is not a valid URL: %v", ErrInvalidConfig, w.Endpoint, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%w: web_search.endpoint %q must use http or https scheme", ErrInvalidConfig, w.Endpoint)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%w: web_search.endpoint %q must include a host", ErrInvalidConfig, w.Endpoint)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: web_search.endpoint %q must not contain userinfo", ErrInvalidConfig, w.Endpoint)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%w: web_search.endpoint %q must not contain a fragment", ErrInvalidConfig, w.Endpoint)
+	}
+
+	if w.TimeoutS < 1 || w.TimeoutS > 120 {
+		return fmt.Errorf("%w: web_search.timeout_s must be in 1..120, got %d", ErrInvalidConfig, w.TimeoutS)
+	}
+	if w.DefaultMaxResults < 1 || w.DefaultMaxResults > 50 {
+		return fmt.Errorf("%w: web_search.default_max_results must be in 1..50, got %d", ErrInvalidConfig, w.DefaultMaxResults)
+	}
+	if w.MaxResultsCap < 1 || w.MaxResultsCap > 50 {
+		return fmt.Errorf("%w: web_search.max_results_cap must be in 1..50, got %d", ErrInvalidConfig, w.MaxResultsCap)
+	}
+	if w.DefaultMaxResults > w.MaxResultsCap {
+		return fmt.Errorf("%w: web_search.default_max_results (%d) must not exceed max_results_cap (%d)", ErrInvalidConfig, w.DefaultMaxResults, w.MaxResultsCap)
+	}
+	if w.DefaultFetchChars < 256 || w.DefaultFetchChars > 64000 {
+		return fmt.Errorf("%w: web_search.default_fetch_chars must be in 256..64000, got %d", ErrInvalidConfig, w.DefaultFetchChars)
+	}
+	if w.MaxFetchChars < 256 || w.MaxFetchChars > 64000 {
+		return fmt.Errorf("%w: web_search.max_fetch_chars must be in 256..64000, got %d", ErrInvalidConfig, w.MaxFetchChars)
+	}
+	if w.DefaultFetchChars > w.MaxFetchChars {
+		return fmt.Errorf("%w: web_search.default_fetch_chars (%d) must not exceed max_fetch_chars (%d)", ErrInvalidConfig, w.DefaultFetchChars, w.MaxFetchChars)
 	}
 	return nil
 }

@@ -431,22 +431,52 @@ func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) 
 	return combined.String(), runErr
 }
 
+func (s *Server) runDirectCommand(ctx context.Context, worktreePath, bin string, argv []string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, s.shellTimeout)
+	defer cancel()
+
+	proc := exec.CommandContext(runCtx, bin, argv...)
+	proc.Dir = worktreePath
+	procutil.ConfigureCmdPGID(proc, 500*time.Millisecond)
+
+	var combined bytes.Buffer
+	proc.Stdout = &combined
+	proc.Stderr = &combined
+	runErr := proc.Run()
+	return combined.String(), runErr
+}
+
 func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Cmd string `json:"cmd"`
+		Raw bool   `json:"raw"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
 	}
 	state.mu.Lock()
 	pctx := state.Policy
+	shellRTKCompress := state.Profile.ToolPreset.ShellRTKCompress
 	state.mu.Unlock()
 
 	if err := s.policy.CheckShellCommand(pctx, args.Cmd); err != nil {
 		return err.Error(), true
 	}
 
-	out, runErr := s.runShellCommand(ctx, pctx.WorktreePath, args.Cmd)
+	var out string
+	var runErr error
+	wrapped := false
+	if !args.Raw && shellRTKCompress {
+		if rtkPath := s.resolveRTKBin(); rtkPath != "" {
+			if rtkArgv, ok := maybeBuildRTKArgv(args.Cmd); ok {
+				out, runErr = s.runDirectCommand(ctx, pctx.WorktreePath, rtkPath, rtkArgv)
+				wrapped = true
+			}
+		}
+	}
+	if !wrapped {
+		out, runErr = s.runShellCommand(ctx, pctx.WorktreePath, args.Cmd)
+	}
 	s.recordToolCommandLog(ctx, state, "shell", args.Cmd, runErr != nil)
 	if runErr != nil {
 		var exitErr *exec.ExitError

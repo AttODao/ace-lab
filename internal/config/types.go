@@ -95,9 +95,45 @@ type DaemonConfig struct {
 	Notifications             NotificationsConfig  `toml:"notifications"`
 	Learning                  LearningConfig       `toml:"learning"`
 	Swarm                     SwarmConfig          `toml:"swarm"`
+	WebSearch                 WebSearchConfig      `toml:"web_search" json:"web_search,omitempty"`
 	Middleware                []MiddlewareSpec     `toml:"middleware"`
 	Projects                  []ProjectConfig      `toml:"projects"`
 	ScheduledJobs             []ScheduledJobConfig `toml:"scheduled_jobs"`
+}
+
+// WebSearchConfig configures the optional web search and page fetch backend. Every field stays
+// inert while Endpoint is empty, which leaves the daemon without web search tooling.
+type WebSearchConfig struct {
+	Endpoint          string `toml:"endpoint" json:"endpoint,omitempty"`
+	TimeoutS          int    `toml:"timeout_s" json:"timeout_s,omitempty"`
+	DefaultMaxResults int    `toml:"default_max_results" json:"default_max_results,omitempty"`
+	MaxResultsCap     int    `toml:"max_results_cap" json:"max_results_cap,omitempty"`
+	DefaultFetchChars int    `toml:"default_fetch_chars" json:"default_fetch_chars,omitempty"`
+	MaxFetchChars     int    `toml:"max_fetch_chars" json:"max_fetch_chars,omitempty"`
+	DefaultLanguage   string `toml:"default_language" json:"default_language,omitempty"`
+	DenyNativeSearch  *bool  `toml:"deny_native_search" json:"deny_native_search,omitempty"`
+}
+
+// DefaultWebSearchConfig returns the baseline numeric defaults applied to any omitted field once
+// an endpoint is configured. Endpoint intentionally stays empty so web search is opt-in.
+func DefaultWebSearchConfig() WebSearchConfig {
+	return WebSearchConfig{
+		TimeoutS:          20,
+		DefaultMaxResults: 5,
+		MaxResultsCap:     20,
+		DefaultFetchChars: 8000,
+		MaxFetchChars:     24000,
+	}
+}
+
+// EffectiveDenyNativeSearch reports whether engine-native web search tools must be suppressed.
+// Native search is denied only when a web search endpoint is configured and deny_native_search is
+// unset (default-on) or explicitly true.
+func (c WebSearchConfig) EffectiveDenyNativeSearch() bool {
+	if c.Endpoint == "" {
+		return false
+	}
+	return c.DenyNativeSearch == nil || *c.DenyNativeSearch
 }
 
 // ScheduledJobConfig declares an optional scheduled or event-triggered job in config.toml.
@@ -493,6 +529,7 @@ type ToolPresetConfig struct {
 	Preset               string `toml:"preset" json:"preset"`
 	ToolOutputMaxLines   int    `toml:"tool_output_max_lines" json:"tool_output_max_lines"`
 	NativeShellDenyFatal bool   `toml:"native_shell_deny_fatal" json:"native_shell_deny_fatal"`
+	ShellRTKCompress     bool   `toml:"shell_rtk_compress" json:"shell_rtk_compress,omitempty"`
 }
 
 // ContextPolicyConfig configures context pruning, handoff thresholds, and fork sharing.
@@ -562,6 +599,7 @@ type rawToolPresetConfig struct {
 	Preset               *string `toml:"preset"`
 	ToolOutputMaxLines   *int    `toml:"tool_output_max_lines"`
 	NativeShellDenyFatal *bool   `toml:"native_shell_deny_fatal"`
+	ShellRTKCompress     *bool   `toml:"shell_rtk_compress"`
 }
 
 type rawContextPolicyConfig struct {
