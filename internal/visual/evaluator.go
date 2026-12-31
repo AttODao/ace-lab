@@ -50,21 +50,54 @@ func (e *Evaluator) RegisterBackend(backends ...CaptureBackend) {
 	}
 }
 
-// MatchesTriggerGlobs reports whether any changed file matches any trigger glob.
-// An empty trigger_globs slice matches unconditionally.
-func MatchesTriggerGlobs(triggerGlobs, changedFiles []string) (bool, error) {
-	if len(triggerGlobs) == 0 {
+// MatchesTriggerGlobs reports whether spec triggers a visual check for changedFiles.
+//
+// Changed paths matching any spec.ExcludeGlobs pattern never trigger the check; when every
+// changed path is excluded the check does not trigger at all. An empty trigger_globs slice
+// matches unconditionally once at least one non-excluded changed path remains.
+func MatchesTriggerGlobs(spec config.VisualCheckSpec, changedFiles []string) (bool, error) {
+	remaining := changedFiles
+	if len(spec.ExcludeGlobs) > 0 {
+		kept := make([]string, 0, len(changedFiles))
+		for _, file := range changedFiles {
+			ok, err := matchAnyGlob(spec.ExcludeGlobs, file)
+			if err != nil {
+				return false, fmt.Errorf("visual: invalid exclude glob: %w", err)
+			}
+			if !ok {
+				kept = append(kept, file)
+			}
+		}
+		if len(kept) == 0 && len(changedFiles) > 0 {
+			// Every changed path is excluded, so nothing can trigger the check.
+			return false, nil
+		}
+		remaining = kept
+	}
+	if len(spec.TriggerGlobs) == 0 {
 		return true, nil
 	}
-	for _, file := range changedFiles {
-		for _, pat := range triggerGlobs {
-			ok, err := glob.MatchGlobstar(pat, file)
-			if err != nil {
-				return false, fmt.Errorf("visual: invalid trigger glob %q: %w", pat, err)
-			}
-			if ok {
-				return true, nil
-			}
+	for _, file := range remaining {
+		ok, err := matchAnyGlob(spec.TriggerGlobs, file)
+		if err != nil {
+			return false, fmt.Errorf("visual: invalid trigger glob: %w", err)
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// matchAnyGlob reports whether file matches at least one pattern in patterns.
+func matchAnyGlob(patterns []string, file string) (bool, error) {
+	for _, pat := range patterns {
+		ok, err := glob.MatchGlobstar(pat, file)
+		if err != nil {
+			return false, fmt.Errorf("pattern %q: %w", pat, err)
+		}
+		if ok {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -209,7 +242,7 @@ func (e *Evaluator) evaluateCheck(ctx context.Context, baseSHA, headSHA string, 
 	if presMode == "" {
 		presMode = "before_after"
 	}
-	matched, err := MatchesTriggerGlobs(inp.Spec.TriggerGlobs, inp.ChangedFiles)
+	matched, err := MatchesTriggerGlobs(inp.Spec, inp.ChangedFiles)
 	if err != nil {
 		return CheckEvidence{}, nil, 0, false, err
 	}
@@ -262,6 +295,12 @@ func (e *Evaluator) evaluateCheck(ctx context.Context, baseSHA, headSHA string, 
 		// Hard rule: Stage B1 or B2 failure short-circuits Stage B3 (0 VLM calls).
 		ev.Status = StatusFailed
 		ev.ShouldStrike = true
+		return ev, hashes, 0, false, nil
+	}
+	if ev.BaselineStatus == BaselineUnchangedVerified {
+		// zero_diff_policy == "allow_if_b2_passes" accepted an all-viewport 0.0 diff because
+		// every Stage B2 DOM/WCAG invariant passed: pass with 0 strikes and 0 Stage B3 VLM calls.
+		ev.Status = StatusPassed
 		return ev, hashes, 0, false, nil
 	}
 

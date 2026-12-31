@@ -19,6 +19,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/policy"
 )
@@ -36,6 +37,10 @@ const (
 	MaxQuickReplyLabelRunes = 18
 	// MaxUnixSocketPathLen bounds IPC Unix socket path length for portable SUN_LEN safety.
 	MaxUnixSocketPathLen = 104
+	// DefaultParentContextLimit is the default item limit for ace_parent_context.
+	DefaultParentContextLimit = 40
+	// MaxParentContextLimit caps item limit for ace_parent_context.
+	MaxParentContextLimit = 200
 )
 
 // ExecRequest describes an ace_exec command dispatched to ExecSubmitter.
@@ -89,6 +94,20 @@ type ProjectGatesLoader func(projectID string) []config.GateSpec
 // internal/mcp never imports internal/notify.
 type HandoffOutboxEnqueuer func(ctx context.Context, sessionID, cardID, projectID string, card HandoffCardPayload) error
 
+// ParentContextRequest carries a validated ace_parent_context inspection request to ParentContextProvider.
+type ParentContextRequest struct {
+	ParentSessionID string
+	Section         string // "overview" | "events" | "checkpoints" | "projects" | "flows" | "swarms"
+	AfterSeq        int64
+	Limit           int
+}
+
+// ParentContextProvider is the consumer-defined interface allowing internal/mcp to inspect
+// a side session's parent session context without importing internal/server.
+type ParentContextProvider interface {
+	InspectParentContext(ctx context.Context, req ParentContextRequest) (any, error)
+}
+
 // SessionState holds mutable per-session MCP runtime state guarded by a mutex.
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
 // without holding mu across disk I/O or git locks.
@@ -103,6 +122,8 @@ type SessionState struct {
 	EditedFiles           map[string]bool
 	IsFlowWorker          bool
 	IsSwarmWorker         bool
+	IsSideSession         bool
+	ParentSessionID       string
 	SwarmIsolationMode    string
 	SwarmBoardReadable    bool
 	Interactive           bool
@@ -137,6 +158,8 @@ func (st *SessionState) visibilityContext() ToolVisibilityContext {
 		Profile:               rsProfileCopy(st.Profile),
 		IsFlowWorker:          st.IsFlowWorker,
 		IsSwarmWorker:         st.IsSwarmWorker,
+		IsSideSession:         st.IsSideSession,
+		ParentSessionID:       st.ParentSessionID,
 		SwarmIsolationMode:    st.SwarmIsolationMode,
 		SwarmBoardReadable:    st.SwarmBoardReadable,
 		Interactive:           st.Interactive,
@@ -192,6 +215,20 @@ func WithWorkspaceAdminController(c WorkspaceAdminController) Option {
 		}
 		s.admin = c
 		if err := s.registerWorkspaceAdminTools(); err != nil {
+			s.extraToolErrs = append(s.extraToolErrs, err)
+		}
+	}
+}
+
+// WithParentContextProvider wires the ParentContextProvider implementation and
+// registers the ace_parent_context MCP tool for read-only side sessions.
+func WithParentContextProvider(p ParentContextProvider) Option {
+	return func(s *Server) {
+		if p == nil {
+			return
+		}
+		s.parentContext = p
+		if err := s.registerParentContextTool(); err != nil {
 			s.extraToolErrs = append(s.extraToolErrs, err)
 		}
 	}
@@ -295,6 +332,7 @@ type Server struct {
 	flow               FlowController
 	swarm              SwarmController
 	admin              WorkspaceAdminController
+	parentContext      ParentContextProvider
 	events             EventPublisher
 	knowledgeOpts      knowledge.LinterOptions
 	knowledgeDir       string
@@ -439,6 +477,136 @@ func (s *Server) SetWorkspaceAdminController(c WorkspaceAdminController) error {
 	return s.registerWorkspaceAdminTools()
 }
 
+// SetParentContextProvider attaches a ParentContextProvider after Server construction
+// and registers ace_parent_context idempotently.
+func (s *Server) SetParentContextProvider(p ParentContextProvider) error {
+	if s == nil {
+		return errors.New("mcp: nil server")
+	}
+	if p == nil {
+		return errors.New("mcp: parent context provider is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.parentContext = p
+	return s.registerParentContextTool()
+}
+
+func (s *Server) parentContextProvider() ParentContextProvider {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	p := s.parentContext
+	s.mu.RUnlock()
+	return p
+}
+
+func (s *Server) registerParentContextTool() error {
+	if _, exists := s.registry.Lookup("ace_parent_context"); exists {
+		return nil
+	}
+	return s.registry.Register(ToolSpec{
+		Name: "ace_parent_context",
+		BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
+			return ToolDefinition{
+				Name:        "ace_parent_context",
+				Description: "Inspect read-only context from the parent session of this side session (overview, events, checkpoints, projects, flows, or swarms).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"section": map[string]any{
+							"type":        "string",
+							"enum":        []string{"overview", "events", "checkpoints", "projects", "flows", "swarms"},
+							"description": "Parent context section to inspect (default \"overview\").",
+						},
+						"after_seq": map[string]any{
+							"type":        "integer",
+							"minimum":     0,
+							"description": "Optional event sequence cursor for section=\"events\" (return events with seq > after_seq, default 0).",
+						},
+						"limit": map[string]any{
+							"type":        "integer",
+							"minimum":     1,
+							"maximum":     MaxParentContextLimit,
+							"description": "Maximum items to return (default 40, bounded 1..200).",
+						},
+					},
+				},
+			}, true
+		},
+		Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+			return s.toolParentContext(ctx, state, rawArgs)
+		},
+	})
+}
+
+func (s *Server) toolParentContext(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	p := s.parentContextProvider()
+	if p == nil {
+		return "ace_parent_context: parent context provider not configured", true
+	}
+	if state == nil {
+		return "ace_parent_context: missing session state", true
+	}
+	state.mu.Lock()
+	isSide := state.IsSideSession
+	parentSessionID := strings.TrimSpace(state.ParentSessionID)
+	state.mu.Unlock()
+	if !isSide || parentSessionID == "" {
+		return "ace_parent_context: only available to side sessions with a parent session", true
+	}
+
+	var args struct {
+		Section  string `json:"section"`
+		AfterSeq int64  `json:"after_seq"`
+		Limit    *int   `json:"limit"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_parent_context: " + err.Error(), true
+	}
+	section := strings.TrimSpace(args.Section)
+	if section == "" {
+		section = "overview"
+	}
+	switch section {
+	case "overview", "events", "checkpoints", "projects", "flows", "swarms":
+	default:
+		return fmt.Sprintf("ace_parent_context: invalid section %q (must be overview, events, checkpoints, projects, flows, or swarms)", section), true
+	}
+	if args.AfterSeq < 0 {
+		return "ace_parent_context: after_seq must be >= 0", true
+	}
+	limit := DefaultParentContextLimit
+	if args.Limit != nil {
+		limit = *args.Limit
+		if limit < 1 {
+			limit = 1
+		}
+		if limit > MaxParentContextLimit {
+			limit = MaxParentContextLimit
+		}
+	}
+
+	res, err := p.InspectParentContext(ctx, ParentContextRequest{
+		ParentSessionID: parentSessionID,
+		Section:         section,
+		AfterSeq:        args.AfterSeq,
+		Limit:           limit,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_parent_context: %v", err), true
+	}
+	if res == nil {
+		return "{}", false
+	}
+	out, merr := json.Marshal(res)
+	if merr != nil {
+		return fmt.Sprintf("ace_parent_context: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
 // ExtraToolErrors returns a copy of any registration errors accumulated by WithExtraTools.
 func (s *Server) ExtraToolErrors() []error {
 	if s == nil || len(s.extraToolErrs) == 0 {
@@ -513,6 +681,14 @@ func (s *Server) RegisterSession(sessionID, token string, state *SessionState) e
 	if state.recoveredTools == nil {
 		state.recoveredTools = make(map[string]bool)
 	}
+	if state.IsSideSession {
+		state.Profile.ToolPreset.Preset = "standard"
+		state.Profile.EditStrategy.Mode = edit.ModeReadOnly
+		state.Profile.EditStrategy.BlockShellFileMutation = true
+		state.Policy.Mode = "ask_plan"
+		state.Policy.EditStrategyMode = edit.ModeReadOnly
+		state.Policy.BlockShellFileMutation = true
+	}
 	state.mu.Unlock()
 	s.sessions[sessionID] = &registeredSession{token: token, state: state}
 	return nil
@@ -549,6 +725,11 @@ func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionCo
 	defer rs.state.mu.Unlock()
 	if fn != nil {
 		fn(&rs.state.Policy)
+	}
+	if rs.state.IsSideSession {
+		rs.state.Policy.Mode = "ask_plan"
+		rs.state.Policy.EditStrategyMode = edit.ModeReadOnly
+		rs.state.Policy.BlockShellFileMutation = true
 	}
 	return true
 }

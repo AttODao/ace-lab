@@ -1485,6 +1485,7 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.FullAutoConsolidate != want.FullAutoConsolidate ||
 		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
 		got.ReviewSwarmEnabled != want.ReviewSwarmEnabled ||
+		got.AutoTitleInterval != want.AutoTitleInterval ||
 		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
@@ -1536,6 +1537,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			AutoMacroSynthesis: true,
 			PruneIdleEpochs:    0,
 			ReviewSwarmEnabled: true,
+			AutoTitleInterval:  DefaultAutoTitleInterval,
 			FeatureModels:      map[string]FeatureModelOverride{},
 			PluginEnabled:      map[string]bool{},
 		}
@@ -1546,6 +1548,9 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		if !got.ReviewSwarmEnabled {
 			t.Fatal("DefaultUserSettings().ReviewSwarmEnabled = false, want true")
 		}
+		if got.AutoTitleInterval != 2 {
+			t.Fatalf("DefaultUserSettings().AutoTitleInterval = %d, want 2", got.AutoTitleInterval)
+		}
 		if got.PluginEnabled == nil || len(got.PluginEnabled) != 0 {
 			t.Fatalf("DefaultUserSettings().PluginEnabled = %#v, want non-nil empty map", got.PluginEnabled)
 		}
@@ -1554,9 +1559,10 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			FeatureSlotReview, FeatureSlotSwarmLens, FeatureSlotSwarmAnchor,
 			FeatureSlotVisualInspect, FeatureSlotFlowSelector,
 			FeatureSlotHandoff, FeatureSlotAdjudicator, FeatureSlotReflect,
+			FeatureSlotSideSession, FeatureSlotAutoTitle,
 		}
-		if !slices.Equal(AllFeatureSlots, wantAllSlots) {
-			t.Fatalf("AllFeatureSlots = %v, want %v", AllFeatureSlots, wantAllSlots)
+		if len(AllFeatureSlots) != 13 || !slices.Equal(AllFeatureSlots, wantAllSlots) {
+			t.Fatalf("AllFeatureSlots = %v (len=%d), want %v (len=13)", AllFeatureSlots, len(AllFeatureSlots), wantAllSlots)
 		}
 	})
 
@@ -1574,7 +1580,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{"IsValidSendKey", IsValidSendKey, []string{"enter", "ctrl_enter"}, []string{"", "cmd_enter", "shift_enter", "Enter"}},
 			{"IsValidThinkingDisplay", IsValidThinkingDisplay, []string{"collapse_on_reply", "always_expanded", "always_collapsed"}, []string{"", "hidden", "expanded", "collapse"}},
 			{"IsValidFontScale", IsValidFontScale, []string{"compact", "default", "comfortable"}, []string{"", "small", "large", "DEFAULT"}},
-			{"IsValidFeatureSlot", IsValidFeatureSlot, AllFeatureSlots, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens"}},
+			{"IsValidFeatureSlot", IsValidFeatureSlot, AllFeatureSlots, []string{"", "reviewer", "fast", "implementer", "CHAT", "review ", "SwarmLens", "side-session", "auto-title"}},
 		}
 		for _, tc := range boolCases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -1607,6 +1613,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			{FeatureSlotHandoff, RoleArchitect, true},
 			{FeatureSlotAdjudicator, RoleReviewer, true},
 			{FeatureSlotReflect, RoleReviewer, true},
+			{FeatureSlotSideSession, RoleImplementer, true},
+			{FeatureSlotAutoTitle, RoleFast, true},
 			{"", "", false},
 			{"reviewer", "", false},
 			{"fast", "", false},
@@ -1635,6 +1643,7 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 			HideFlowSessions:  false,
 			NotifyBrowser:     true,
 			NotifySound:       true,
+			AutoTitleInterval: -1,
 			FeatureModels:     nil,
 		}
 		gotInvalid := NormalizeUserSettings(inInvalid)
@@ -3922,6 +3931,7 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 			AutoAdjudicate:            true,
 			AutoMacroSynthesis:        true,
 			ReviewSwarmEnabled:        true,
+			AutoTitleInterval:         DefaultAutoTitleInterval,
 			PruneIdleEpochs:           0,
 			FeatureModels: map[string]FeatureModelOverride{
 				FeatureSlotChat: {Engine: "eng", Model: "m1", BehaviorProfile: "base", Effort: "medium"},
@@ -4900,15 +4910,31 @@ monthly_token_limit = 1000000
 
 func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 	t.Run("FeatureSlotAllowsReadOnly", func(t *testing.T) {
-		for _, slot := range []string{FeatureSlotReview, FeatureSlotSwarmLens} {
+		readOnlySlots := []string{
+			FeatureSlotReview,
+			FeatureSlotSwarmLens,
+			FeatureSlotSwarmAnchor,
+			FeatureSlotVisualInspect,
+			FeatureSlotFlowSelector,
+			FeatureSlotHandoff,
+			FeatureSlotAdjudicator,
+			FeatureSlotReflect,
+			FeatureSlotSideSession,
+			FeatureSlotAutoTitle,
+		}
+		for _, slot := range readOnlySlots {
 			if !FeatureSlotAllowsReadOnly(slot) {
 				t.Fatalf("FeatureSlotAllowsReadOnly(%q) = false, want true", slot)
 			}
 		}
-		for _, slot := range []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect, "", "unknown_slot"} {
+		nonReadOnlySlots := []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect}
+		for _, slot := range append(append([]string(nil), nonReadOnlySlots...), "", "unknown_slot") {
 			if FeatureSlotAllowsReadOnly(slot) {
 				t.Fatalf("FeatureSlotAllowsReadOnly(%q) = true, want false", slot)
 			}
+		}
+		if len(readOnlySlots)+len(nonReadOnlySlots) != len(AllFeatureSlots) {
+			t.Fatalf("readOnly (%d) + nonReadOnly (%d) != len(AllFeatureSlots) (%d)", len(readOnlySlots), len(nonReadOnlySlots), len(AllFeatureSlots))
 		}
 	})
 
@@ -4928,6 +4954,11 @@ func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 			{FeatureSlotFlowAgent, RoleImplementer},
 			{FeatureSlotArchitect, RoleArchitect},
 			{FeatureSlotReview, RoleReviewer},
+			{FeatureSlotFlowSelector, RoleReviewer},
+			{FeatureSlotHandoff, RoleArchitect},
+			{FeatureSlotReflect, RoleReviewer},
+			{FeatureSlotSideSession, RoleImplementer},
+			{FeatureSlotAutoTitle, RoleFast},
 		}
 		for _, tc := range cases {
 			got, ok := ResolveFeatureSlotBaseline(b, tc.slot)
@@ -4977,7 +5008,7 @@ func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 		}
 	})
 
-	t.Run("ResolveFeatureBinding read_only profile allowed only on review slots", func(t *testing.T) {
+	t.Run("ResolveFeatureBinding read_only profile allowed only on read-only slots", func(t *testing.T) {
 		b := newFeatureBindingTestBundle(t)
 		readOnlyOverride := FeatureModelOverride{Engine: "eng", Model: "m-impl", BehaviorProfile: "ro"}
 		wantEff := RoleBinding{Engine: "eng", Model: "m-impl", DefaultEffort: "medium", BehaviorProfile: "ro"}
@@ -4987,6 +5018,13 @@ func TestFeatureSlotReadOnlyBaselineResolution(t *testing.T) {
 		}{
 			{FeatureSlotReview, b.Routing.Roles[RoleReviewer]},
 			{FeatureSlotSwarmLens, b.Routing.Roles[RoleFast]},
+			{FeatureSlotSwarmAnchor, b.Routing.Roles[RoleArchitect]},
+			{FeatureSlotFlowSelector, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotHandoff, b.Routing.Roles[RoleArchitect]},
+			{FeatureSlotAdjudicator, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotReflect, b.Routing.Roles[RoleReviewer]},
+			{FeatureSlotSideSession, b.Routing.Roles[RoleImplementer]},
+			{FeatureSlotAutoTitle, b.Routing.Roles[RoleFast]},
 		}
 		for _, tc := range allowed {
 			settings := DefaultUserSettings()
@@ -5064,12 +5102,19 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	def := DefaultUserSettings()
 	if def.ArchivedSessionRetentionHours != 0 ||
 		def.SwarmRetentionHours != 0 ||
+		def.SwarmMaxRetainedRuns != 0 ||
 		def.BlobGCGraceHours != 0 ||
 		def.CheckpointRetentionHours != 0 ||
 		def.CacheRetentionHours != 0 {
-		t.Fatalf("DefaultUserSettings storage retention = (%d, %d, %d, %d, %d), want all 0",
-			def.ArchivedSessionRetentionHours, def.SwarmRetentionHours, def.BlobGCGraceHours,
-			def.CheckpointRetentionHours, def.CacheRetentionHours)
+		t.Fatalf("DefaultUserSettings storage retention = (%d, %d, %d, %d, %d, %d), want all 0",
+			def.ArchivedSessionRetentionHours, def.SwarmRetentionHours, def.SwarmMaxRetainedRuns,
+			def.BlobGCGraceHours, def.CheckpointRetentionHours, def.CacheRetentionHours)
+	}
+	if defSwarm := DefaultSwarmConfig(); defSwarm.MaxRetainedRuns != DefaultSwarmMaxRetainedRuns || DefaultSwarmMaxRetainedRuns != 10 {
+		t.Fatalf("DefaultSwarmConfig().MaxRetainedRuns = %d (const %d), want 10", defSwarm.MaxRetainedRuns, DefaultSwarmMaxRetainedRuns)
+	}
+	if MaxUserSwarmMaxRetainedRuns != 500 {
+		t.Fatalf("MaxUserSwarmMaxRetainedRuns = %d, want 500", MaxUserSwarmMaxRetainedRuns)
 	}
 
 	validators := []struct {
@@ -5079,6 +5124,7 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	}{
 		{"ArchivedSession", IsValidArchivedSessionRetentionHours, MaxUserArchivedSessionRetentionHours},
 		{"Swarm", IsValidSwarmRetentionHours, MaxUserSwarmRetentionHours},
+		{"SwarmMaxRetainedRuns", IsValidSwarmMaxRetainedRuns, MaxUserSwarmMaxRetainedRuns},
 		{"BlobGC", IsValidBlobGCGraceHours, MaxUserBlobGCGraceHours},
 		{"Checkpoint", IsValidCheckpointRetentionHours, MaxUserCheckpointRetentionHours},
 		{"Cache", IsValidCacheRetentionHours, MaxUserCacheRetentionHours},
@@ -5093,20 +5139,32 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	in := DefaultUserSettings()
 	in.ArchivedSessionRetentionHours = -5
 	in.SwarmRetentionHours = 48
+	in.SwarmMaxRetainedRuns = 25
 	in.BlobGCGraceHours = MaxUserBlobGCGraceHours + 1
 	in.CheckpointRetentionHours = 72
 	in.CacheRetentionHours = -1
 	norm := NormalizeUserSettings(in)
 	if norm.ArchivedSessionRetentionHours != 0 || norm.SwarmRetentionHours != 48 ||
+		norm.SwarmMaxRetainedRuns != 25 ||
 		norm.BlobGCGraceHours != 0 || norm.CheckpointRetentionHours != 72 || norm.CacheRetentionHours != 0 {
 		t.Fatalf("NormalizeUserSettings storage retention = %+v", norm)
 	}
+	for _, invalidRuns := range []int{-1, MaxUserSwarmMaxRetainedRuns + 1} {
+		bad := DefaultUserSettings()
+		bad.SwarmMaxRetainedRuns = invalidRuns
+		if got := NormalizeUserSettings(bad).SwarmMaxRetainedRuns; got != 0 {
+			t.Fatalf("NormalizeUserSettings(SwarmMaxRetainedRuns=%d) = %d, want 0", invalidRuns, got)
+		}
+	}
 
-	// Effective TTL calculations with config baselines vs explicit overrides.
-	swarmCfg := SwarmConfig{RetentionHours: 96}
+	// Effective TTL and retained-run count calculations with config baselines vs explicit overrides.
+	swarmCfg := SwarmConfig{RetentionHours: 96, MaxRetainedRuns: 20}
 	shipCfg := ShipConfig{CheckpointRetentionDays: 10}
 	if DefaultSwarmRetentionHoursFor(SwarmConfig{}) != DefaultSwarmRetentionHours || DefaultSwarmRetentionHoursFor(swarmCfg) != 96 {
 		t.Fatalf("DefaultSwarmRetentionHoursFor mismatch")
+	}
+	if DefaultSwarmMaxRetainedRunsFor(SwarmConfig{}) != DefaultSwarmMaxRetainedRuns || DefaultSwarmMaxRetainedRunsFor(swarmCfg) != 20 {
+		t.Fatalf("DefaultSwarmMaxRetainedRunsFor mismatch")
 	}
 	if DefaultCheckpointRetentionHoursFor(ShipConfig{}) != DefaultCheckpointRetentionHours || DefaultCheckpointRetentionHoursFor(shipCfg) != 240 {
 		t.Fatalf("DefaultCheckpointRetentionHoursFor mismatch")
@@ -5115,23 +5173,92 @@ func TestUserSettingsStorageRetentionValidationAndEffectiveTTL(t *testing.T) {
 	base := DefaultUserSettings()
 	if EffectiveArchivedSessionRetentionSec(base) != 0 ||
 		EffectiveSwarmRetentionSec(base, swarmCfg) != 96*3600 ||
+		EffectiveSwarmMaxRetainedRuns(base, SwarmConfig{}) != DefaultSwarmMaxRetainedRuns ||
+		EffectiveSwarmMaxRetainedRuns(base, swarmCfg) != 20 ||
 		EffectiveBlobGCGraceSec(base) != int64(DefaultBlobGCGraceHours)*3600 ||
 		EffectiveCheckpointRetentionSec(base, shipCfg) != 240*3600 ||
 		EffectiveCacheRetentionSec(base) != int64(DefaultCacheRetentionHours)*3600 {
-		t.Fatalf("baseline Effective*Sec mismatch")
+		t.Fatalf("baseline Effective*Sec / EffectiveSwarmMaxRetainedRuns mismatch")
 	}
 	ovr := DefaultUserSettings()
 	ovr.ArchivedSessionRetentionHours = 720
 	ovr.SwarmRetentionHours = 24
+	ovr.SwarmMaxRetainedRuns = 25
 	ovr.BlobGCGraceHours = 48
 	ovr.CheckpointRetentionHours = 36
 	ovr.CacheRetentionHours = 12
 	if EffectiveArchivedSessionRetentionSec(ovr) != 720*3600 ||
 		EffectiveSwarmRetentionSec(ovr, swarmCfg) != 24*3600 ||
+		EffectiveSwarmMaxRetainedRuns(ovr, swarmCfg) != 25 ||
 		EffectiveBlobGCGraceSec(ovr) != 48*3600 ||
 		EffectiveCheckpointRetentionSec(ovr, shipCfg) != 36*3600 ||
 		EffectiveCacheRetentionSec(ovr) != 12*3600 {
-		t.Fatalf("override Effective*Sec mismatch")
+		t.Fatalf("override Effective*Sec / EffectiveSwarmMaxRetainedRuns mismatch")
+	}
+}
+
+func TestSwarmMaxRetainedRunsLoadAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	runDir := filepath.Join(dir, "run")
+	knowDir := filepath.Join(dir, "knowledge")
+	baseHeader := fmt.Sprintf("data_dir = %q\nruntime_dir = %q\nknowledge_dir = %q\n", dataDir, runDir, knowDir)
+
+	// Omitted [swarm].max_retained_runs uses DefaultSwarmMaxRetainedRuns (10).
+	omittedPath := writeTempFile(t, dir, "omitted.toml", baseHeader)
+	cfgOmitted, err := LoadDaemonConfig(omittedPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig(omitted): %v", err)
+	}
+	if cfgOmitted.Swarm.MaxRetainedRuns != DefaultSwarmMaxRetainedRuns {
+		t.Fatalf("omitted max_retained_runs = %d, want %d", cfgOmitted.Swarm.MaxRetainedRuns, DefaultSwarmMaxRetainedRuns)
+	}
+
+	// Explicit valid boundary and mid-range values load and validate cleanly.
+	for _, tc := range []struct {
+		name string
+		val  int
+	}{
+		{"zero", 0},
+		{"one", 1},
+		{"mid", 25},
+		{"max", MaxUserSwarmMaxRetainedRuns},
+	} {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p := writeTempFile(t, dir, "valid-"+tc.name+".toml", fmt.Sprintf("%s\n[swarm]\nmax_retained_runs = %d\n", baseHeader, tc.val))
+			cfg, lerr := LoadDaemonConfig(p)
+			if lerr != nil {
+				t.Fatalf("LoadDaemonConfig(%d): %v", tc.val, lerr)
+			}
+			if cfg.Swarm.MaxRetainedRuns != tc.val {
+				t.Fatalf("LoadDaemonConfig(%d).Swarm.MaxRetainedRuns = %d, want %d", tc.val, cfg.Swarm.MaxRetainedRuns, tc.val)
+			}
+			if verr := ValidateDaemonConfig(&cfg); verr != nil {
+				t.Fatalf("ValidateDaemonConfig(%d): %v", tc.val, verr)
+			}
+		})
+	}
+
+	// Out-of-range values are rejected by both LoadDaemonConfig and ValidateDaemonConfig.
+	for _, tc := range []struct {
+		name string
+		val  int
+	}{
+		{"negative", -1},
+		{"above_max", MaxUserSwarmMaxRetainedRuns + 1},
+	} {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p := writeTempFile(t, dir, "invalid-"+tc.name+".toml", fmt.Sprintf("%s\n[swarm]\nmax_retained_runs = %d\n", baseHeader, tc.val))
+			if _, lerr := LoadDaemonConfig(p); !errors.Is(lerr, ErrInvalidConfig) || !strings.Contains(lerr.Error(), "swarm.max_retained_runs") {
+				t.Fatalf("LoadDaemonConfig(%d) err = %v, want ErrInvalidConfig mentioning swarm.max_retained_runs", tc.val, lerr)
+			}
+			dc, _, _ := minimalValidBundle(t)
+			dc.Swarm = DefaultSwarmConfig()
+			dc.Swarm.MaxRetainedRuns = tc.val
+			if verr := ValidateDaemonConfig(&dc); !errors.Is(verr, ErrInvalidConfig) || !strings.Contains(verr.Error(), "swarm.max_retained_runs") {
+				t.Fatalf("ValidateDaemonConfig(%d) err = %v, want ErrInvalidConfig mentioning swarm.max_retained_runs", tc.val, verr)
+			}
+		})
 	}
 }
 
@@ -5246,7 +5373,7 @@ cache_prune_dirs = ["~/.cache", %q]
 	}
 }
 
-func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
+func TestResolveFeatureSlotFallbacksAndAll13Slots(t *testing.T) {
 	visionTrue := true
 	visionFalse := false
 	bundle := &Bundle{
@@ -5292,9 +5419,22 @@ func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
 		},
 	}
 
-	// Verify specialized baselines across the expanded 11 slots.
-	if !FeatureSlotRequiresVision(FeatureSlotVisualInspect) || FeatureSlotRequiresVision(FeatureSlotReview) {
-		t.Fatal("FeatureSlotRequiresVision must be true only for visual_inspect")
+	// Verify all 13 feature slots resolve cleanly and check specialized baselines.
+	if len(AllFeatureSlots) != 13 {
+		t.Fatalf("len(AllFeatureSlots) = %d, want 13", len(AllFeatureSlots))
+	}
+	for _, slot := range AllFeatureSlots {
+		r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), slot)
+		if !ok {
+			t.Fatalf("ResolveFeatureSlot(%q) = false, want true", slot)
+		}
+		wantVision := slot == FeatureSlotVisualInspect
+		if FeatureSlotRequiresVision(slot) != wantVision {
+			t.Fatalf("FeatureSlotRequiresVision(%q) = %v, want %v", slot, FeatureSlotRequiresVision(slot), wantVision)
+		}
+		if r.Effective != r.Baseline || r.Overridden || r.PrimaryOverridden || r.StaleReason != "" {
+			t.Fatalf("default ResolveFeatureSlot(%q) = %+v, want un-overridden baseline", slot, r)
+		}
 	}
 	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotSwarmAnchor); !ok || r.Baseline.Engine != "eng-b" || r.Baseline.Model != "m-adj" || r.Baseline.DefaultEffort != "medium" {
 		t.Fatalf("swarm_anchor baseline = (ok=%v, %+v), want explore preset anchor eng-b/m-adj@medium", ok, r.Baseline)
@@ -5304,6 +5444,33 @@ func TestResolveFeatureSlotFallbacksAndAll11Slots(t *testing.T) {
 	}
 	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotVisualInspect); !ok || r.Baseline.Model != "m-vision-1" {
 		t.Fatalf("visual_inspect baseline = (ok=%v, %+v), want first vision catalog model m-vision-1 when reviewer lacks vision", ok, r.Baseline)
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotSideSession); !ok || r.BaselineRole != RoleImplementer || r.Baseline != bundle.Routing.Roles[RoleImplementer] {
+		t.Fatalf("side_session baseline = (ok=%v, %+v), want RoleImplementer %+v", ok, r, bundle.Routing.Roles[RoleImplementer])
+	}
+	if r, ok := ResolveFeatureSlot(bundle, DefaultUserSettings(), FeatureSlotAutoTitle); !ok || r.BaselineRole != RoleFast || r.Baseline != bundle.Routing.Roles[RoleFast] {
+		t.Fatalf("auto_title baseline = (ok=%v, %+v), want RoleFast %+v", ok, r, bundle.Routing.Roles[RoleFast])
+	}
+
+	// Side session and auto_title both permit read_only primary and fallback bindings.
+	roSlotSettings := DefaultUserSettings()
+	roSlotSettings.FeatureModels[FeatureSlotSideSession] = FeatureModelOverride{
+		Engine: "eng-a", Model: "m-rev", Effort: "low",
+		Fallbacks: []FallbackTarget{{Engine: "eng-b", Model: "m-fast", Effort: "low"}},
+	}
+	roSlotSettings.FeatureModels[FeatureSlotAutoTitle] = FeatureModelOverride{
+		Engine: "eng-b", Model: "m-adj", Effort: "medium",
+		Fallbacks: []FallbackTarget{{Engine: "eng-a", Model: "m-rev", Effort: "low"}},
+	}
+	if sr, ok := ResolveFeatureSlot(bundle, roSlotSettings, FeatureSlotSideSession); !ok || !sr.PrimaryOverridden || sr.StaleReason != "" ||
+		sr.Effective.Model != "m-rev" || sr.Effective.BehaviorProfile != "ro" || sr.Effective.DefaultEffort != "low" ||
+		len(sr.ValidFallbacks()) != 1 || sr.ValidFallbacks()[0].Model != "m-fast" {
+		t.Fatalf("side_session read_only override = (ok=%v, %+v), want m-rev@low + fallback m-fast", ok, sr)
+	}
+	if tr, ok := ResolveFeatureSlot(bundle, roSlotSettings, FeatureSlotAutoTitle); !ok || !tr.PrimaryOverridden || tr.StaleReason != "" ||
+		tr.Effective.Model != "m-adj" || tr.Effective.BehaviorProfile != "ro" || tr.Effective.DefaultEffort != "medium" ||
+		len(tr.ValidFallbacks()) != 1 || tr.ValidFallbacks()[0].Model != "m-rev" {
+		t.Fatalf("auto_title read_only override = (ok=%v, %+v), want m-adj@medium + fallback m-rev", ok, tr)
 	}
 
 	// Primary untouched + 2 valid fallbacks + custom efforts must preserve baseline primary while resolving fallbacks.
@@ -5555,5 +5722,608 @@ func TestIsProtectedCachePrunePathAllowsCacheUnderDataDirAndHome(t *testing.T) {
 		filepath.Join(dataDir, "blobs", "sha256"),
 	} {
 		assertCachePrunePathBlocked(t, cfg, path)
+	}
+}
+
+func TestUserSettingsAutoTitleIntervalAndTriggerSchedule(t *testing.T) {
+	t.Run("defaults and constants", func(t *testing.T) {
+		if DefaultAutoTitleInterval != 2 {
+			t.Fatalf("DefaultAutoTitleInterval = %d, want 2", DefaultAutoTitleInterval)
+		}
+		if MaxUserAutoTitleInterval != 50 {
+			t.Fatalf("MaxUserAutoTitleInterval = %d, want 50", MaxUserAutoTitleInterval)
+		}
+		def := DefaultUserSettings()
+		if def.AutoTitleInterval != 2 {
+			t.Fatalf("DefaultUserSettings().AutoTitleInterval = %d, want 2", def.AutoTitleInterval)
+		}
+	})
+
+	t.Run("IsValidAutoTitleInterval bounds", func(t *testing.T) {
+		cases := []struct {
+			in   int
+			want bool
+		}{
+			{-100, false},
+			{-1, false},
+			{0, true},
+			{1, true},
+			{2, true},
+			{25, true},
+			{50, true},
+			{51, false},
+			{100, false},
+		}
+		for _, tc := range cases {
+			if got := IsValidAutoTitleInterval(tc.in); got != tc.want {
+				t.Fatalf("IsValidAutoTitleInterval(%d) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("legacy partial JSON preserves default and explicit values round-trip", func(t *testing.T) {
+		emptyTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{}`), &emptyTarget); err != nil {
+			t.Fatalf("json.Unmarshal empty: %v", err)
+		}
+		if emptyTarget.AutoTitleInterval != 2 {
+			t.Fatalf("empty JSON AutoTitleInterval = %d, want 2", emptyTarget.AutoTitleInterval)
+		}
+
+		partialTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{"theme":"tokyo-night","send_key":"ctrl_enter"}`), &partialTarget); err != nil {
+			t.Fatalf("json.Unmarshal partial: %v", err)
+		}
+		if partialTarget.AutoTitleInterval != 2 {
+			t.Fatalf("partial JSON without auto_title_interval = %d, want 2", partialTarget.AutoTitleInterval)
+		}
+		if norm := NormalizeUserSettings(partialTarget); norm.AutoTitleInterval != 2 {
+			t.Fatalf("NormalizeUserSettings(partial).AutoTitleInterval = %d, want 2", norm.AutoTitleInterval)
+		}
+
+		disabledTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{"auto_title_interval":0}`), &disabledTarget); err != nil {
+			t.Fatalf("json.Unmarshal zero: %v", err)
+		}
+		if disabledTarget.AutoTitleInterval != 0 {
+			t.Fatalf("explicit 0 AutoTitleInterval = %d, want 0", disabledTarget.AutoTitleInterval)
+		}
+		if norm := NormalizeUserSettings(disabledTarget); norm.AutoTitleInterval != 0 {
+			t.Fatalf("NormalizeUserSettings(0).AutoTitleInterval = %d, want 0", norm.AutoTitleInterval)
+		}
+
+		orig := DefaultUserSettings()
+		orig.AutoTitleInterval = 7
+		raw, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		roundTrip := DefaultUserSettings()
+		if err := json.Unmarshal(raw, &roundTrip); err != nil {
+			t.Fatalf("json.Unmarshal round-trip: %v", err)
+		}
+		assertUserSettingsEqual(t, roundTrip, orig)
+	})
+
+	t.Run("NormalizeUserSettings and CloneUserSettings bounds", func(t *testing.T) {
+		cases := []struct {
+			in   int
+			want int
+		}{
+			{-100, DefaultAutoTitleInterval},
+			{-1, DefaultAutoTitleInterval},
+			{0, 0},
+			{1, 1},
+			{2, 2},
+			{15, 15},
+			{50, 50},
+			{51, DefaultAutoTitleInterval},
+			{1000, DefaultAutoTitleInterval},
+		}
+		for _, tc := range cases {
+			in := DefaultUserSettings()
+			in.AutoTitleInterval = tc.in
+			got := NormalizeUserSettings(in)
+			if got.AutoTitleInterval != tc.want {
+				t.Fatalf("NormalizeUserSettings(AutoTitleInterval=%d) = %d, want %d", tc.in, got.AutoTitleInterval, tc.want)
+			}
+			want := DefaultUserSettings()
+			want.AutoTitleInterval = tc.want
+			assertUserSettingsEqual(t, got, want)
+		}
+
+		orig := DefaultUserSettings()
+		orig.AutoTitleInterval = 12
+		cloned := CloneUserSettings(orig)
+		assertUserSettingsEqual(t, cloned, orig)
+		cloned.AutoTitleInterval = 0
+		if orig.AutoTitleInterval != 12 {
+			t.Fatalf("mutating clone changed orig.AutoTitleInterval to %d, want 12", orig.AutoTitleInterval)
+		}
+	})
+
+	t.Run("ShouldAutoTitleOnSendCount exact truth table", func(t *testing.T) {
+		cases := []struct {
+			interval  int
+			sendCount int
+			want      bool
+		}{
+			// Disabled (interval <= 0) never triggers.
+			{0, -1, false},
+			{0, 0, false},
+			{0, 1, false},
+			{0, 2, false},
+			{0, 3, false},
+			{-1, 1, false},
+			{-2, 3, false},
+			// Non-positive send counts never trigger.
+			{1, -1, false},
+			{1, 0, false},
+			{2, -1, false},
+			{2, 0, false},
+			// interval=1 triggers on every send >= 1.
+			{1, 1, true},
+			{1, 2, true},
+			{1, 3, true},
+			{1, 4, true},
+			// interval=2 triggers on 1, 3, 5, 7...
+			{2, 1, true},
+			{2, 2, false},
+			{2, 3, true},
+			{2, 4, false},
+			{2, 5, true},
+			{2, 6, false},
+			{2, 7, true},
+			// interval=3 triggers on 1, 4, 7, 10...
+			{3, 1, true},
+			{3, 2, false},
+			{3, 3, false},
+			{3, 4, true},
+			{3, 5, false},
+			{3, 6, false},
+			{3, 7, true},
+			{3, 10, true},
+			// interval=50 triggers on 1, 51, 101...
+			{50, 1, true},
+			{50, 2, false},
+			{50, 50, false},
+			{50, 51, true},
+			{50, 52, false},
+			{50, 101, true},
+		}
+		for _, tc := range cases {
+			if got := ShouldAutoTitleOnSendCount(tc.interval, tc.sendCount); got != tc.want {
+				t.Fatalf("ShouldAutoTitleOnSendCount(%d, %d) = %v, want %v", tc.interval, tc.sendCount, got, tc.want)
+			}
+		}
+	})
+}
+
+// writeQuarantineCoreBundle writes a self-contained core config dir whose four routing roles resolve
+// against the core "core-acp" engine, plus optional slots that reference a plugin-provided engine.
+func writeQuarantineCoreBundle(t *testing.T, dir string, withPluginRefs bool) {
+	t.Helper()
+	extraDaemon := ""
+	optProfile := ""
+	modelEntry := ""
+	if withPluginRefs {
+		extraDaemon = `[learning]
+adjudicator_engine = "opt-acp"
+adjudicator_model = "opt-model"
+
+[quota.buckets.opt-bucket]
+monthly_token_limit = 1000
+fallback_engine = "opt-acp"
+`
+		optProfile = `
+[optional_profiles.opt_peer]
+engine = "opt-acp"
+model = "opt-model"
+behavior_profile = "base-prof"
+`
+		modelEntry = `
+[[models]]
+engine = "opt-acp"
+model = "opt-model"
+behavior_profile = "base-prof"
+`
+	}
+	writeMinimalCoreConfig(t, dir, extraDaemon)
+	// Append plugin-referencing routing sections after the minimal core routing.toml.
+	if withPluginRefs {
+		base, err := os.ReadFile(filepath.Join(dir, "routing.toml"))
+		if err != nil {
+			t.Fatalf("read routing.toml: %v", err)
+		}
+		writeFileStrict(t, filepath.Join(dir, "routing.toml"), string(base)+optProfile+modelEntry)
+	}
+}
+
+func writeQuarantineOptPlugin(t *testing.T, cfgDir string) {
+	t.Helper()
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "opt-plugin", "plugin.toml"), `id = "opt-plugin"
+version = "1.0.0"
+description = "Provides the opt-acp engine referenced by optional core slots"
+
+[engines.opt-acp]
+command = "${PLUGIN_DIR}/bin/opt-acp"
+args = ["acp"]
+unlimited_quota = true
+`)
+}
+
+func TestLoadConfigBundleWithPluginQuarantineKeepsDisabledPluginOff(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, true)
+	writeQuarantineOptPlugin(t, cfgDir)
+
+	overrides := map[string]bool{"opt-plugin": false}
+
+	// The strict loader must reject the bundle: routing still references the disabled plugin's engine.
+	if _, err := LoadConfigBundleWithPluginOverrides(cfgDir, nil, nil, overrides); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("strict load with opt-plugin disabled = %v, want ErrInvalidConfig", err)
+	}
+
+	bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, overrides)
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+	}
+	if diag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the strict failure plus quarantined slots")
+	}
+	if !strings.Contains(diag, "opt-acp") {
+		t.Fatalf("quarantine diagnostic = %q, want it to mention opt-acp", diag)
+	}
+
+	// The operator-disabled plugin stays off and contributes no engine.
+	if _, present := bundle.Engines.Engines["opt-acp"]; present {
+		t.Fatalf("quarantine bundle registered opt-acp from a disabled plugin")
+	}
+	var optState *LoadedPlugin
+	for i := range bundle.Plugins {
+		if bundle.Plugins[i].ID == "opt-plugin" {
+			optState = &bundle.Plugins[i]
+		}
+	}
+	if optState == nil {
+		t.Fatalf("quarantine bundle dropped opt-plugin metadata: %+v", bundle.Plugins)
+	}
+	if optState.Enabled {
+		t.Fatalf("quarantine bundle re-enabled opt-plugin (Enabled=true, want false)")
+	}
+	if optState.ProvidedEngines != nil && !slices.Contains(optState.ProvidedEngines, "opt-acp") {
+		t.Fatalf("opt-plugin ProvidedEngines = %v, want it to still advertise opt-acp", optState.ProvidedEngines)
+	}
+
+	// Only the slots that reference the disabled engine are isolated; every other slot keeps working.
+	wantSlots := []string{
+		"learning.adjudicator_engine",
+		"models.opt-acp/opt-model",
+		"optional_profiles.opt_peer",
+		"quota.buckets.opt-bucket.fallback_engine",
+	}
+	gotSlots := bundle.QuarantinedSlotNames()
+	if !slices.Equal(gotSlots, wantSlots) {
+		t.Fatalf("QuarantinedSlotNames() = %v, want %v", gotSlots, wantSlots)
+	}
+	for _, slot := range wantSlots {
+		if !strings.Contains(diag, slot) {
+			t.Fatalf("quarantine diagnostic = %q, want it to list quarantined slot %q", diag, slot)
+		}
+		if strings.TrimSpace(bundle.QuarantinedSlots[slot]) == "" {
+			t.Fatalf("QuarantinedSlots[%q] = empty, want a diagnostic reason", slot)
+		}
+	}
+	if _, ok := bundle.Engines.Engines["core-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the core-acp engine")
+	}
+	if len(bundle.Routing.Roles) != len(AllRequiredRoles) {
+		t.Fatalf("quarantine bundle role count = %d, want %d (roles resolve to core-acp and must stay intact)", len(bundle.Routing.Roles), len(AllRequiredRoles))
+	}
+	if _, ok := bundle.Routing.OptionalProfiles["opt_peer"]; ok {
+		t.Fatalf("quarantine bundle kept optional_profiles.opt_peer bound to a disabled plugin engine")
+	}
+	if len(bundle.Routing.Models) != 0 {
+		t.Fatalf("quarantine bundle kept %d model catalog entries bound to a disabled plugin engine", len(bundle.Routing.Models))
+	}
+	if bundle.Daemon.Learning.AdjudicatorEngine != "" {
+		t.Fatalf("quarantine bundle kept learning.adjudicator_engine = %q, want cleared", bundle.Daemon.Learning.AdjudicatorEngine)
+	}
+	if got := bundle.Daemon.Quota.Buckets["opt-bucket"].FallbackEngine; got != "" {
+		t.Fatalf("quarantine bundle kept quota.buckets.opt-bucket.fallback_engine = %q, want cleared", got)
+	}
+	if got := bundle.Daemon.Quota.Buckets["opt-bucket"].MonthlyTokenLimit; got != 1000 {
+		t.Fatalf("quarantine bundle dropped the quota bucket itself (monthly_token_limit = %d, want 1000)", got)
+	}
+}
+
+func TestLoadConfigBundleWithPluginQuarantineIsolatesEveryAffectedRole(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, false)
+	// req-plugin provides the engine every core routing role binds to.
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "req-plugin", "plugin.toml"), `id = "req-plugin"
+version = "1.0.0"
+description = "Provides the engine every core routing role binds to"
+
+[engines.req-acp]
+command = "true"
+args = ["acp"]
+unlimited_quota = true
+`)
+	writeQuarantineOptPlugin(t, cfgDir)
+	base, err := os.ReadFile(filepath.Join(cfgDir, "routing.toml"))
+	if err != nil {
+		t.Fatalf("read routing.toml: %v", err)
+	}
+	writeFileStrict(t, filepath.Join(cfgDir, "routing.toml"), strings.ReplaceAll(string(base), `engine = "core-acp"`, `engine = "req-acp"`))
+
+	bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, map[string]bool{"req-plugin": false})
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+	}
+	if diag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the strict failure plus quarantined roles")
+	}
+	wantSlots := []string{"roles.architect", "roles.fast", "roles.implementer", "roles.reviewer"}
+	if got := bundle.QuarantinedSlotNames(); !slices.Equal(got, wantSlots) {
+		t.Fatalf("QuarantinedSlotNames() = %v, want %v", got, wantSlots)
+	}
+	if len(bundle.Routing.Roles) != 0 {
+		t.Fatalf("quarantine bundle kept %d roles bound to a disabled plugin engine", len(bundle.Routing.Roles))
+	}
+	if _, present := bundle.Engines.Engines["req-acp"]; present {
+		t.Fatalf("quarantine bundle registered req-acp from a disabled plugin")
+	}
+	// The independently enabled plugin still works.
+	if _, ok := bundle.Engines.Engines["opt-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the independently enabled opt-acp engine")
+	}
+	if catalog := bundle.ResolvedModelCatalog(); len(catalog) != 0 {
+		t.Fatalf("quarantine model catalog = %+v, want empty when every role is isolated", catalog)
+	}
+}
+
+func TestLoadConfigBundleWithPluginQuarantineStrictPathAndNoOverride(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, true)
+	writeQuarantineOptPlugin(t, cfgDir)
+
+	t.Run("clean bundle returns no diagnostic", func(t *testing.T) {
+		bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, map[string]bool{"opt-plugin": true})
+		if err != nil {
+			t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+		}
+		if diag != "" {
+			t.Fatalf("diagnostic = %q, want empty on a strictly valid bundle", diag)
+		}
+		if len(bundle.QuarantinedSlots) != 0 {
+			t.Fatalf("QuarantinedSlots = %+v, want empty", bundle.QuarantinedSlots)
+		}
+		if _, ok := bundle.Engines.Engines["opt-acp"]; !ok {
+			t.Fatalf("strict bundle is missing opt-acp")
+		}
+	})
+
+	t.Run("no operator override never quarantines", func(t *testing.T) {
+		// Break routing by dropping a required role, then verify quarantine is not applied without overrides.
+		base, rerr := os.ReadFile(filepath.Join(cfgDir, "routing.toml"))
+		if rerr != nil {
+			t.Fatalf("read routing.toml: %v", rerr)
+		}
+		broken := strings.Replace(string(base), "[roles.fast]", "[roles.fast-disabled]", 1)
+		writeFileStrict(t, filepath.Join(cfgDir, "routing.toml"), broken)
+		bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, nil)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("quarantine without overrides = %v, want ErrInvalidConfig", err)
+		}
+		if diag != "" {
+			t.Fatalf("diagnostic = %q, want empty on failure", diag)
+		}
+		if len(bundle.QuarantinedSlots) != 0 {
+			t.Fatalf("QuarantinedSlots = %+v, want empty on failure", bundle.QuarantinedSlots)
+		}
+	})
+}
+
+func TestLoadConfigBundleWithPluginQuarantineIsolatesBrokenEnabledPlugin(t *testing.T) {
+	isolateXDGEnv(t)
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	writeQuarantineCoreBundle(t, cfgDir, false)
+	writeQuarantineOptPlugin(t, cfgDir)
+	// broken-plugin is toggled on by the operator but its manifest is not valid TOML.
+	writeFileStrict(t, filepath.Join(cfgDir, "plugins", "broken-plugin", "plugin.toml"), "id = \"broken-plugin\"\nthis is not toml [[[\n")
+
+	overrides := map[string]bool{"broken-plugin": true, "opt-plugin": false}
+	if _, err := LoadConfigBundleWithPluginOverrides(cfgDir, nil, nil, overrides); err == nil {
+		t.Fatalf("strict load with a broken plugin manifest = nil, want error")
+	}
+
+	bundle, diag, err := LoadConfigBundleWithPluginQuarantine(cfgDir, nil, nil, overrides)
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPluginQuarantine = %v, want nil", err)
+	}
+	if diag == "" {
+		t.Fatalf("quarantine diagnostic = empty, want the broken plugin manifest failure")
+	}
+	brokenDir := filepath.Join(cfgDir, "plugins", "broken-plugin")
+	if _, ok := bundle.QuarantinedSlots["plugins."+brokenDir]; !ok {
+		t.Fatalf("QuarantinedSlots = %+v, want an entry for the broken plugin dir %s", bundle.QuarantinedSlots, brokenDir)
+	}
+	// The explicitly disabled plugin is still never re-enabled.
+	if _, present := bundle.Engines.Engines["opt-acp"]; present {
+		t.Fatalf("quarantine bundle registered opt-acp although opt-plugin is disabled")
+	}
+	for _, p := range bundle.Plugins {
+		if p.ID == "opt-plugin" && p.Enabled {
+			t.Fatalf("quarantine bundle re-enabled opt-plugin")
+		}
+		if p.ID == "broken-plugin" {
+			t.Fatalf("quarantine bundle registered broken-plugin although its manifest failed to parse")
+		}
+	}
+	// Core roles bound to the core engine still resolve.
+	if len(bundle.Routing.Roles) != len(AllRequiredRoles) {
+		t.Fatalf("quarantine bundle role count = %d, want %d", len(bundle.Routing.Roles), len(AllRequiredRoles))
+	}
+	if _, ok := bundle.Engines.Engines["core-acp"]; !ok {
+		t.Fatalf("quarantine bundle lost the core-acp engine")
+	}
+}
+
+func TestVisualCheckZeroDiffPolicyAndExcludeGlobsValidation(t *testing.T) {
+	dir := t.TempDir()
+	baseTOML := `
+[[visual_checks]]
+name = "shell-ui"
+capture_kind = "playwright"
+target = "http://127.0.0.1:4173"
+trigger_globs = ["web/**"]
+viewports = ["1280x800"]
+presentation_mode = "before_after"
+baseline_policy = "base_sha_or_last_green"
+max_pixel_diff_ratio = 0.02
+on_infra_error = "block_no_strike"
+`
+
+	// (1) Omitted keys: zero_diff_policy stays "" and resolves to backward-compatible
+	// "require_diff"; exclude_globs stays empty.
+	defCfg, err := LoadProjectRepoConfig(writeTempFile(t, dir, "default.toml", baseTOML))
+	if err != nil {
+		t.Fatalf("LoadProjectRepoConfig default: %v", err)
+	}
+	if len(defCfg.VisualChecks) != 1 {
+		t.Fatalf("default visual_checks len = %d, want 1", len(defCfg.VisualChecks))
+	}
+	if defCfg.VisualChecks[0].ZeroDiffPolicy != "" {
+		t.Fatalf("default zero_diff_policy = %q, want empty", defCfg.VisualChecks[0].ZeroDiffPolicy)
+	}
+	if got := defCfg.VisualChecks[0].EffectiveZeroDiffPolicy(); got != ZeroDiffPolicyRequireDiff {
+		t.Fatalf("default EffectiveZeroDiffPolicy = %q, want %q", got, ZeroDiffPolicyRequireDiff)
+	}
+	if len(defCfg.VisualChecks[0].ExcludeGlobs) != 0 {
+		t.Fatalf("default exclude_globs = %v, want empty", defCfg.VisualChecks[0].ExcludeGlobs)
+	}
+
+	// (2) Both new keys round-trip through strict TOML decoding.
+	allowedTOML := baseTOML + `zero_diff_policy = "allow_if_b2_passes"
+exclude_globs = ["web/**/*.test.js", "web/internal/**"]
+`
+	allowedCfg, err := LoadProjectRepoConfig(writeTempFile(t, dir, "allowed.toml", allowedTOML))
+	if err != nil {
+		t.Fatalf("LoadProjectRepoConfig allowed: %v", err)
+	}
+	vc := allowedCfg.VisualChecks[0]
+	if vc.ZeroDiffPolicy != ZeroDiffPolicyAllowIfB2Passes {
+		t.Fatalf("zero_diff_policy = %q, want %q", vc.ZeroDiffPolicy, ZeroDiffPolicyAllowIfB2Passes)
+	}
+	if got := vc.EffectiveZeroDiffPolicy(); got != ZeroDiffPolicyAllowIfB2Passes {
+		t.Fatalf("EffectiveZeroDiffPolicy = %q, want %q", got, ZeroDiffPolicyAllowIfB2Passes)
+	}
+	wantExcludes := []string{"web/**/*.test.js", "web/internal/**"}
+	if !slices.Equal(vc.ExcludeGlobs, wantExcludes) {
+		t.Fatalf("exclude_globs = %v, want %v", vc.ExcludeGlobs, wantExcludes)
+	}
+
+	// (3) Every allowed zero_diff_policy value passes validation (positive controls).
+	for _, policy := range []string{"", ZeroDiffPolicyRequireDiff, ZeroDiffPolicyAllowIfB2Passes} {
+		cfg := allowedCfg
+		cfg.VisualChecks = append([]VisualCheckSpec{}, allowedCfg.VisualChecks...)
+		cfg.VisualChecks[0].ZeroDiffPolicy = policy
+		if err := ValidateProjectRepoConfig(&cfg); err != nil {
+			t.Fatalf("zero_diff_policy=%q err = %v, want nil", policy, err)
+		}
+	}
+
+	// (4) Unknown zero_diff_policy values are rejected with ErrInvalidConfig.
+	for _, policy := range []string{"allow", "ALLOW_IF_B2_PASSES", "require_diff ", "zero_diff", "b2"} {
+		cfg := allowedCfg
+		cfg.VisualChecks = append([]VisualCheckSpec{}, allowedCfg.VisualChecks...)
+		cfg.VisualChecks[0].ZeroDiffPolicy = policy
+		perr := ValidateProjectRepoConfig(&cfg)
+		if !errors.Is(perr, ErrInvalidConfig) {
+			t.Fatalf("zero_diff_policy=%q err = %v, want ErrInvalidConfig", policy, perr)
+		}
+		if !strings.Contains(perr.Error(), "zero_diff_policy") {
+			t.Fatalf("zero_diff_policy=%q err = %q, want zero_diff_policy mention", policy, perr.Error())
+		}
+	}
+
+	// (5) Malformed exclude_globs patterns are rejected by the same glob rules as trigger_globs.
+	for _, pattern := range []string{"", "web/[abc", "web/[]", "web/[z-a]", "web/\\"} {
+		cfg := allowedCfg
+		cfg.VisualChecks = append([]VisualCheckSpec{}, allowedCfg.VisualChecks...)
+		cfg.VisualChecks[0].ExcludeGlobs = []string{pattern}
+		perr := ValidateProjectRepoConfig(&cfg)
+		if !errors.Is(perr, ErrInvalidConfig) {
+			t.Fatalf("exclude_globs %q err = %v, want ErrInvalidConfig", pattern, perr)
+		}
+		if !strings.Contains(perr.Error(), "exclude_globs") {
+			t.Fatalf("exclude_globs %q err = %q, want exclude_globs mention", pattern, perr.Error())
+		}
+	}
+}
+
+func TestExecutionOffloadDirtyWorktreePolicyValidation(t *testing.T) {
+	isolateXDGEnv(t)
+	dir := t.TempDir()
+
+	// (1) Default: empty value resolves to "external_sync".
+	d, _, _ := minimalValidBundle(t)
+	if d.Execution.OffloadDirtyWorktreePolicy != "" {
+		t.Fatalf("default dirty_worktree_policy = %q, want empty", d.Execution.OffloadDirtyWorktreePolicy)
+	}
+	if got := d.Execution.EffectiveOffloadDirtyWorktreePolicy(); got != OffloadDirtyWorktreePolicyExternalSync {
+		t.Fatalf("default EffectiveOffloadDirtyWorktreePolicy = %q, want %q", got, OffloadDirtyWorktreePolicyExternalSync)
+	}
+	if err := ValidateDaemonConfig(&d); err != nil {
+		t.Fatalf("ValidateDaemonConfig default dirty_worktree_policy err = %v, want nil", err)
+	}
+
+	// (2) Every allowed value passes validation and resolves through Effective*.
+	for _, policy := range []string{
+		OffloadDirtyWorktreePolicyExternalSync,
+		OffloadDirtyWorktreePolicyFallbackLocal,
+		OffloadDirtyWorktreePolicyReject,
+	} {
+		dc, _, _ := minimalValidBundle(t)
+		dc.Execution.OffloadDirtyWorktreePolicy = policy
+		if err := ValidateDaemonConfig(&dc); err != nil {
+			t.Fatalf("dirty_worktree_policy=%q err = %v, want nil", policy, err)
+		}
+		if got := dc.Execution.EffectiveOffloadDirtyWorktreePolicy(); got != policy {
+			t.Fatalf("EffectiveOffloadDirtyWorktreePolicy = %q, want %q", got, policy)
+		}
+	}
+
+	// (3) Unknown values are rejected with ErrInvalidConfig.
+	for _, policy := range []string{"sync", "EXTERNAL_SYNC", "fallback_local ", "local", "skip"} {
+		dc, _, _ := minimalValidBundle(t)
+		dc.Execution.OffloadDirtyWorktreePolicy = policy
+		err := ValidateDaemonConfig(&dc)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("dirty_worktree_policy=%q err = %v, want ErrInvalidConfig", policy, err)
+		}
+		if !strings.Contains(err.Error(), "dirty_worktree_policy") {
+			t.Fatalf("dirty_worktree_policy=%q err = %q, want dirty_worktree_policy mention", policy, err.Error())
+		}
+	}
+
+	// (4) Strict TOML round-trip through [execution].
+	cfgPath := writeTempFile(t, dir, "config.toml", "[execution]\ndirty_worktree_policy = \"reject\"\n")
+	loaded, err := LoadDaemonConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig dirty_worktree_policy: %v", err)
+	}
+	if loaded.Execution.OffloadDirtyWorktreePolicy != OffloadDirtyWorktreePolicyReject {
+		t.Fatalf("loaded dirty_worktree_policy = %q, want %q", loaded.Execution.OffloadDirtyWorktreePolicy, OffloadDirtyWorktreePolicyReject)
+	}
+
+	// (5) An unknown value fails strict loading too.
+	badPath := writeTempFile(t, dir, "bad-config.toml", "[execution]\ndirty_worktree_policy = \"nope\"\n")
+	if _, err := LoadDaemonConfig(badPath); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("LoadDaemonConfig dirty_worktree_policy=nope err = %v, want ErrInvalidConfig", err)
 	}
 }

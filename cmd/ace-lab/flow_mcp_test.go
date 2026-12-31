@@ -3085,7 +3085,7 @@ func TestDaemonFlowCreateAndStartScrubbingAndRunAgentNodeSessionUpsert(t *testin
 			return out, midState, midTurns, midWT
 		}
 
-		// Attempt 1 (Attempt=0 -> turn_count=1): fails -> leaves attention_state='errored'.
+		// Attempt 1 (Attempt=0 -> turn_count=1): fails -> still finalizes attention_state='idle' (never needs-attention).
 		out1, midState1, midTurns1, midWT1 := runAttempt(0, wt1, "attempt 1 prompt", errors.New("attempt-1-failure"), "")
 		if out1.err == nil {
 			t.Fatalf("attempt 1 expected error, got nil (res=%+v)", out1.res)
@@ -3094,11 +3094,18 @@ func TestDaemonFlowCreateAndStartScrubbingAndRunAgentNodeSessionUpsert(t *testin
 			t.Fatalf("attempt 1 mid-turn = (%q, %d, %q), want (running, 1, %q)", midState1, midTurns1, midWT1, wt1)
 		}
 		postState1, postTurns1, postWT1, _, _ := querySession()
-		if postState1 != "errored" || postTurns1 != 1 || postWT1 != wt1 {
-			t.Fatalf("attempt 1 post-failure = (%q, %d, %q), want (errored, 1, %q)", postState1, postTurns1, postWT1, wt1)
+		if postState1 != "idle" || postTurns1 != 1 || postWT1 != wt1 {
+			t.Fatalf("attempt 1 post-failure = (%q, %d, %q), want (idle, 1, %q)", postState1, postTurns1, postWT1, wt1)
+		}
+		var postSummary1 sql.NullString
+		if qerr := h.store.Reader().QueryRowContext(h.ctx, `SELECT attention_summary FROM sessions WHERE id = ?;`, workerSID).Scan(&postSummary1); qerr != nil {
+			t.Fatalf("query attention_summary after attempt 1: %v", qerr)
+		}
+		if postSummary1.Valid {
+			t.Fatalf("attempt 1 post-failure attention_summary = %q, want NULL", postSummary1.String)
 		}
 
-		// Attempt 2 (Attempt=1 -> turn_count=2): ON CONFLICT(id) DO UPDATE flips errored -> running, updates turn_count=2 and worktree_path=wt2.
+		// Attempt 2 (Attempt=1 -> turn_count=2): ON CONFLICT(id) DO UPDATE flips idle -> running -> idle, updates turn_count=2 and worktree_path=wt2.
 		out2, midState2, midTurns2, midWT2 := runAttempt(1, wt2, "attempt 2 prompt", nil, "attempt 2 succeeded")
 		if out2.err != nil || out2.res.Summary != "attempt 2 succeeded" {
 			t.Fatalf("attempt 2 unexpected outcome: res=%+v err=%v", out2.res, out2.err)
@@ -3139,4 +3146,392 @@ func TestDaemonFlowCreateAndStartScrubbingAndRunAgentNodeSessionUpsert(t *testin
 			t.Fatalf("max events.turn_seq for %s = %d, want 3", workerSID, maxTurnSeq)
 		}
 	})
+}
+
+func TestDaemonFlowControllerOriginSessionIDAndSideSessionOwnership(t *testing.T) {
+	h := newFlowMCPTestHarness(t, nil)
+
+	t.Run("toFlowRunInfo_deep_copies_and_normalizes_origin_session_id", func(t *testing.T) {
+		orig := "  sess-parent-copy  "
+		rv := flow.RunView{
+			ID:              "run-copy-1",
+			OriginSessionID: &orig,
+			Title:           "Origin copy test",
+			Status:          "queued",
+		}
+		info := h.flowCtrl.toFlowRunInfo(h.ctx, rv)
+		orig = "mutated-origin"
+		if info.OriginSessionID == nil || *info.OriginSessionID != "sess-parent-copy" {
+			t.Fatalf("toFlowRunInfo OriginSessionID = %v, want %q", info.OriginSessionID, "sess-parent-copy")
+		}
+
+		blank := "   "
+		blankInfo := h.flowCtrl.toFlowRunInfo(h.ctx, flow.RunView{
+			ID:              "run-copy-blank",
+			OriginSessionID: &blank,
+			Title:           "Blank origin test",
+			Status:          "queued",
+		})
+		if blankInfo.OriginSessionID != nil {
+			t.Fatalf("toFlowRunInfo blank OriginSessionID = %q, want nil", *blankInfo.OriginSessionID)
+		}
+
+		nilInfo := h.flowCtrl.toFlowRunInfo(h.ctx, flow.RunView{
+			ID:     "run-copy-nil",
+			Title:  "Nil origin test",
+			Status: "queued",
+		})
+		if nilInfo.OriginSessionID != nil {
+			t.Fatalf("toFlowRunInfo nil OriginSessionID = %q, want nil", *nilInfo.OriginSessionID)
+		}
+	})
+
+	t.Run("get_run_propagates_origin_session_id_for_mcp_side_session_idor", func(t *testing.T) {
+		otherSID := "chat-other-2"
+		if err := h.store.InsertSession(h.ctx, db.SessionRecord{
+			ID:                otherSID,
+			PrimaryProjectID:  &h.projID,
+			Title:             "Other Chat",
+			Source:            "web",
+			TaskKind:          "feature",
+			Mode:              "act",
+			WorktreePath:      h.repoDir,
+			RoleID:            "implementer",
+			EngineID:          "stub",
+			ModelID:           "m1",
+			BehaviorProfileID: "std-prof",
+			AttentionState:    "idle",
+			UpdatedAt:         time.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("InsertSession other: %v", err)
+		}
+
+		ownedRun, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			ID:               "run-owned-by-parent",
+			PrimaryProjectID: &h.projID,
+			OriginSessionID:  &h.chatSID,
+			Title:            "Parent Owned Run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "n1",
+				Kind:       flow.NodeKindExec,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Step 1",
+				PromptSpec: "echo owned",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun owned: %v", err)
+		}
+		otherRun, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			ID:               "run-owned-by-other",
+			PrimaryProjectID: &h.projID,
+			OriginSessionID:  &otherSID,
+			Title:            "Other Session Run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "n1",
+				Kind:       flow.NodeKindExec,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Step 1",
+				PromptSpec: "echo other",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun other: %v", err)
+		}
+		standaloneRun, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			ID:               "run-standalone-no-origin",
+			PrimaryProjectID: &h.projID,
+			Title:            "Standalone Run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "n1",
+				Kind:       flow.NodeKindExec,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Step 1",
+				PromptSpec: "echo standalone",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun standalone: %v", err)
+		}
+
+		gotOwned, err := h.flowCtrl.GetRun(h.ctx, ownedRun.ID)
+		if err != nil {
+			t.Fatalf("flowCtrl.GetRun(%s): %v", ownedRun.ID, err)
+		}
+		if gotOwned.OriginSessionID == nil || *gotOwned.OriginSessionID != h.chatSID {
+			t.Fatalf("flowCtrl.GetRun(%s) OriginSessionID = %v, want %q", ownedRun.ID, gotOwned.OriginSessionID, h.chatSID)
+		}
+
+		sideSID := "side-session-of-parent"
+		sideProf := h.prof
+		sideProf.EditStrategy.Mode = edit.ModeReadOnly
+		if err := h.mcpSrv.RegisterSession(sideSID, "tok-side", &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sideSID,
+				PrimaryProjectID: &h.projID,
+				WorktreePath:     h.repoDir,
+				Mode:             "ask_plan",
+				EditStrategyMode: edit.ModeReadOnly,
+			},
+			Profile:         sideProf,
+			TurnSeq:         1,
+			Interactive:     true,
+			IsSideSession:   true,
+			ParentSessionID: h.chatSID,
+		}); err != nil {
+			t.Fatalf("RegisterSession side: %v", err)
+		}
+
+		// 1. Implicit lookup via parent_session_id active_flow_run_id succeeds.
+		implicitRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{})
+		if implicitRes.IsError {
+			t.Fatalf("side session implicit ace_flow_get failed: %s", implicitRes.Content[0].Text)
+		}
+		var implicitInfo mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(implicitRes.Content[0].Text), &implicitInfo); err != nil {
+			t.Fatalf("decode implicit ace_flow_get: %v", err)
+		}
+		if implicitInfo.ID != ownedRun.ID || implicitInfo.OriginSessionID == nil || *implicitInfo.OriginSessionID != h.chatSID {
+			t.Fatalf("implicit ace_flow_get = (id=%q origin=%v), want (id=%q origin=%q)", implicitInfo.ID, implicitInfo.OriginSessionID, ownedRun.ID, h.chatSID)
+		}
+
+		// 2. Explicit lookup of parent-owned run succeeds.
+		explicitRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{"run_id": ownedRun.ID})
+		if explicitRes.IsError {
+			t.Fatalf("side session explicit ace_flow_get(owned) failed: %s", explicitRes.Content[0].Text)
+		}
+
+		// 3. Explicit lookup of another session's run is rejected.
+		otherRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{"run_id": otherRun.ID})
+		if !otherRes.IsError || !strings.Contains(otherRes.Content[0].Text, "not accessible from this side session") {
+			t.Fatalf("side session ace_flow_get(other) = (isErr=%v text=%q), want IDOR rejection", otherRes.IsError, otherRes.Content[0].Text)
+		}
+
+		// 4. Explicit lookup of a standalone run (nil origin_session_id) is rejected.
+		standaloneRes := h.callMCPAs(sideSID, "ace_flow_get", map[string]any{"run_id": standaloneRun.ID})
+		if !standaloneRes.IsError || !strings.Contains(standaloneRes.Content[0].Text, "not accessible from this side session") {
+			t.Fatalf("side session ace_flow_get(standalone) = (isErr=%v text=%q), want IDOR rejection", standaloneRes.IsError, standaloneRes.Content[0].Text)
+		}
+	})
+}
+
+func TestFlowWorkerRecoverInterruptedClearsFlowAttentionStates(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	seed := func(id, source, flowNodeID, state, summary string) {
+		t.Helper()
+		var nodePtr *string
+		if flowNodeID != "" {
+			n := flowNodeID
+			nodePtr = &n
+		}
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID:                id,
+			FlowNodeID:        nodePtr,
+			Title:             id,
+			Source:            source,
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      tmp,
+			RoleID:            "implementer",
+			EngineID:          "eng",
+			ModelID:           "mod",
+			BehaviorProfileID: "default",
+			AttentionState:    state,
+			UpdatedAt:         100,
+		}); err != nil {
+			t.Fatalf("InsertSession(%s): %v", id, err)
+		}
+		if summary != "" {
+			if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_summary = ? WHERE id = ?;`, summary, id); err != nil {
+				t.Fatalf("set attention_summary(%s): %v", id, err)
+			}
+		}
+	}
+
+	seed("flow-handoff", "flow", "", "handoff", "human needed")
+	seed("flow-blocked", "flow", "", "blocked", "blocked")
+	seed("flow-errored", "flow", "", "errored", "failed")
+	seed("node-errored", "web", "n-1", "errored", "node failed")
+	seed("web-handoff", "web", "", "handoff", "keep web handoff")
+	seed("web-blocked", "web", "   ", "blocked", "keep web blocked")
+	seed("web-errored", "web", "", "errored", "keep web errored")
+
+	if err := recoverInterruptedSessions(ctx, store, 500); err != nil {
+		t.Fatalf("recoverInterruptedSessions: %v", err)
+	}
+
+	check := func(id, wantState string, wantSummaryValid bool, wantUpdatedAt int64) {
+		t.Helper()
+		var st string
+		var sum sql.NullString
+		var upd int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state, attention_summary, updated_at FROM sessions WHERE id = ?;`, id).Scan(&st, &sum, &upd); err != nil {
+			t.Fatalf("query %s: %v", id, err)
+		}
+		if st != wantState || sum.Valid != wantSummaryValid || upd != wantUpdatedAt {
+			t.Fatalf("session %s = (state=%q, summaryValid=%v, updated_at=%d), want (%q, %v, %d)", id, st, sum.Valid, upd, wantState, wantSummaryValid, wantUpdatedAt)
+		}
+	}
+	check("flow-handoff", "idle", false, 500)
+	check("flow-blocked", "idle", false, 500)
+	check("flow-errored", "idle", false, 500)
+	check("node-errored", "idle", false, 500)
+	check("web-handoff", "handoff", true, 100)
+	check("web-blocked", "blocked", true, 100)
+	check("web-errored", "errored", true, 100)
+}
+
+func TestFlowWorkerFinalizeAlwaysReturnsToIdle(t *testing.T) {
+	h := newFlowMCPTestHarness(t, nil)
+	rv, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+		PrimaryProjectID: &h.projID,
+		OriginSessionID:  &h.chatSID,
+		Title:            "Finalize idle run",
+		Nodes: []flow.NodeSpec{{
+			ID:         "fin-node",
+			Kind:       flow.NodeKindAgent,
+			ProjectID:  h.projID,
+			RepoPath:   h.repoDir,
+			Title:      "Finalize node",
+			PromptSpec: "Check finalization",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	wt := filepath.Join(h.tmp, "wt-fin")
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", wt, err)
+	}
+	workerSID := "flow:" + rv.ID + ":fin-node"
+
+	for idx, midAttention := range []string{"waiting_exec", "errored", "blocked", "handoff"} {
+		stateToSet := midAttention
+		h.driver.setPromptFn(func(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+			if _, uerr := h.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET attention_state = ?, attention_summary = ? WHERE id = ?;`,
+				stateToSet, "transient-"+stateToSet, workerSID,
+			); uerr != nil {
+				return acp.SessionPromptResult{}, uerr
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "done-" + stateToSet}, nil
+		})
+		res, rerr := h.flowRunner.RunAgentNode(h.ctx, flow.AgentNodeRequest{
+			RunID:        rv.ID,
+			NodeID:       "fin-node",
+			ProjectID:    h.projID,
+			WorktreePath: wt,
+			SessionID:    workerSID,
+			Prompt:       "turn " + stateToSet,
+			Attempt:      idx,
+		})
+		if rerr != nil || res.Summary != "done-"+stateToSet {
+			t.Fatalf("midAttention=%s RunAgentNode = (%+v, %v), want summary done-%s", stateToSet, res, rerr, stateToSet)
+		}
+		var gotState string
+		var gotSummary sql.NullString
+		if qerr := h.store.Reader().QueryRowContext(h.ctx, `SELECT attention_state, attention_summary FROM sessions WHERE id = ?;`, workerSID).Scan(&gotState, &gotSummary); qerr != nil {
+			t.Fatalf("query session after %s: %v", stateToSet, qerr)
+		}
+		if gotState != "idle" || gotSummary.Valid {
+			t.Fatalf("midAttention=%s post-turn = (state=%q, summaryValid=%v), want (idle, false)", stateToSet, gotState, gotSummary.Valid)
+		}
+	}
+}
+
+type stubSwarmMaxRunsPruner struct {
+	ttlCalls   []int64
+	pruneCalls []int
+	pruneErr   error
+}
+
+func (s *stubSwarmMaxRunsPruner) ActiveRunCount() int { return 0 }
+func (s *stubSwarmMaxRunsPruner) SweepExpiredRuns(_ context.Context) (int64, error) {
+	return 0, nil
+}
+func (s *stubSwarmMaxRunsPruner) SweepExpiredRunsWithTTL(_ context.Context, ttl int64) (int64, error) {
+	s.ttlCalls = append(s.ttlCalls, ttl)
+	return 0, nil
+}
+func (s *stubSwarmMaxRunsPruner) PruneExcessRunsWithLimit(_ context.Context, limit int) (int64, error) {
+	s.pruneCalls = append(s.pruneCalls, limit)
+	if s.pruneErr != nil {
+		return 0, s.pruneErr
+	}
+	return 1, nil
+}
+
+func TestDaemonSweepPrunesExcessSwarmRuns(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	stub := &stubSwarmMaxRunsPruner{}
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			Swarm: config.SwarmConfig{
+				RetentionHours:  24,
+				MaxRetainedRuns: 17,
+			},
+		},
+	}
+
+	var errBuf strings.Builder
+	runDaemonFlowSweeps(ctx, store, nil, nil, config.DefaultUserSettings(), tmp, tmp, 1_700_000_000, &errBuf, daemonSweepDeps{
+		bundle:      &bundle,
+		swarmEngine: stub,
+	})
+	if len(stub.pruneCalls) != 1 || stub.pruneCalls[0] != 17 {
+		t.Fatalf("sweep pruneCalls (bundle fallback) = %v, want [17]", stub.pruneCalls)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("unexpected stderr on clean sweep: %q", errBuf.String())
+	}
+
+	customSettings := config.DefaultUserSettings()
+	customSettings.SwarmMaxRetainedRuns = 9
+	stub.pruneErr = errors.New("prune boom")
+	runDaemonFlowSweeps(ctx, store, nil, nil, customSettings, tmp, tmp, 1_700_000_100, &errBuf, daemonSweepDeps{
+		bundle:      &bundle,
+		swarmEngine: stub,
+	})
+	if len(stub.pruneCalls) != 2 || stub.pruneCalls[1] != 9 {
+		t.Fatalf("sweep pruneCalls (settings override) = %v, want [17 9]", stub.pruneCalls)
+	}
+	if !strings.Contains(errBuf.String(), "swarm max-runs prune: prune boom") {
+		t.Fatalf("stderr = %q, want swarm max-runs prune error", errBuf.String())
+	}
+
+	errBuf.Reset()
+	stub.pruneErr = context.Canceled
+	pruneStartupExcessSwarmRuns(ctx, stub, customSettings, bundle.Daemon.Swarm, &errBuf)
+	if len(stub.pruneCalls) != 3 || stub.pruneCalls[2] != 9 {
+		t.Fatalf("startup pruneCalls = %v, want [17 9 9]", stub.pruneCalls)
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("context.Canceled should not write stderr, got %q", errBuf.String())
+	}
 }

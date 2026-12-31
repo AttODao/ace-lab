@@ -1551,6 +1551,302 @@ func TestShipRewindRejectsGitlessCheckpointRowAndGuardsAutonomousDecisionsFK(t *
 	}
 }
 
+const deltaNewPkgGoSrc = `package newpkg
+
+type Widget struct {
+	Name string
+}
+
+func (w *Widget) Label() string {
+	return w.Name
+}
+
+func Build() int {
+	return 1
+}
+`
+
+const deltaCalcGoSrc = `package pkg
+
+type Calc struct {
+	Base int
+}
+
+type Small interface {
+	Get() int
+}
+
+func NewCalc(base int) *Calc {
+	return &Calc{Base: base}
+}
+
+func (c *Calc) Get() int {
+	return c.Base
+}
+
+func (c *Calc) Add(n int) int {
+	return c.Base + n
+}
+
+func (c *Calc) Reset() {
+	c.Base = 0
+}
+`
+
+func TestCaptureWorktreeDeltaSnapshotTrackedUntrackedDeletionsAndFingerprint(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	repoDir := filepath.Join(base, "delta-repo")
+	initTestRepo(t, repoDir)
+
+	writeFile(t, filepath.Join(repoDir, "remove_me.txt"), "one\ntwo\n", 0o644)
+	runTestGit(t, repoDir, "add", "remove_me.txt")
+	runTestGit(t, repoDir, "commit", "-m", "add removable")
+	headSHA := runTestGit(t, repoDir, "rev-parse", "HEAD")
+
+	// Tracked edit: 1 line -> 3 lines, so 2 added lines.
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "initial line\nsecond line\nthird line\n", 0o644)
+	// Tracked deletion: 2 removed lines.
+	if err := os.Remove(filepath.Join(repoDir, "remove_me.txt")); err != nil {
+		t.Fatalf("remove remove_me.txt: %v", err)
+	}
+	// New untracked Go file: exactly 13 lines.
+	writeFile(t, filepath.Join(repoDir, "internal", "newpkg", "new.go"), deltaNewPkgGoSrc, 0o644)
+	// Untracked artifact under a skipped directory must never be reported.
+	writeFile(t, filepath.Join(repoDir, "node_modules", "dep", "index.js"), "module.exports = 1;\n", 0o644)
+
+	snap, err := CaptureWorktreeDeltaSnapshot(ctx, repoDir, headSHA)
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot: %v", err)
+	}
+	if snap.WorktreePath != repoDir {
+		t.Fatalf("WorktreePath = %q, want %q", snap.WorktreePath, repoDir)
+	}
+	if snap.HeadSHA != headSHA {
+		t.Fatalf("HeadSHA = %q, want %q", snap.HeadSHA, headSHA)
+	}
+	if snap.PreTreeSHA != headSHA {
+		t.Fatalf("PreTreeSHA = %q, want %q", snap.PreTreeSHA, headSHA)
+	}
+	if snap.PostTreeSHA != "" {
+		t.Fatalf("PostTreeSHA = %q, want empty", snap.PostTreeSHA)
+	}
+	wantPaths := []string{"app.txt", "internal/newpkg/new.go", "remove_me.txt"}
+	if !slices.Equal(snap.ChangedPaths, wantPaths) {
+		t.Fatalf("ChangedPaths = %v, want %v", snap.ChangedPaths, wantPaths)
+	}
+	if snap.DiffAddedLines != 15 || snap.DiffDeletedLines != 2 || snap.DiffTotalLines != 17 {
+		t.Fatalf("diff lines = (+%d, -%d, total %d), want (+15, -2, total 17)",
+			snap.DiffAddedLines, snap.DiffDeletedLines, snap.DiffTotalLines)
+	}
+	if len(snap.WorkspaceFingerprint) != 64 {
+		t.Fatalf("WorkspaceFingerprint length = %d, want 64", len(snap.WorkspaceFingerprint))
+	}
+	if _, derr := hex.DecodeString(snap.WorkspaceFingerprint); derr != nil {
+		t.Fatalf("WorkspaceFingerprint is not hex: %v", derr)
+	}
+
+	// The fingerprint is deterministic when the worktree is unchanged.
+	stable, err := CaptureWorktreeDeltaSnapshot(ctx, repoDir, headSHA)
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot(stable): %v", err)
+	}
+	if stable.WorkspaceFingerprint != snap.WorkspaceFingerprint {
+		t.Fatalf("fingerprint drifted without edits: %q vs %q", stable.WorkspaceFingerprint, snap.WorkspaceFingerprint)
+	}
+	if !slices.Equal(stable.ChangedPaths, wantPaths) {
+		t.Fatalf("stable ChangedPaths = %v, want %v", stable.ChangedPaths, wantPaths)
+	}
+
+	// Mutating a changed file must change the fingerprint.
+	writeFile(t, filepath.Join(repoDir, "internal", "newpkg", "new.go"), deltaNewPkgGoSrc+"\nfunc Extra() {}\n", 0o644)
+	drifted, err := CaptureWorktreeDeltaSnapshot(ctx, repoDir, headSHA)
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot(drifted): %v", err)
+	}
+	if drifted.WorkspaceFingerprint == snap.WorkspaceFingerprint {
+		t.Fatalf("fingerprint unchanged after mutating a changed file: %q", drifted.WorkspaceFingerprint)
+	}
+	if !slices.Equal(drifted.ChangedPaths, wantPaths) {
+		t.Fatalf("drifted ChangedPaths = %v, want %v", drifted.ChangedPaths, wantPaths)
+	}
+
+	// CloneChangedPaths is a defensive copy; the snapshot stays immutable.
+	clone := snap.CloneChangedPaths()
+	clone[0] = "mutated"
+	if snap.ChangedPaths[0] != "app.txt" {
+		t.Fatalf("snapshot ChangedPaths mutated through clone: %v", snap.ChangedPaths)
+	}
+}
+
+func TestWorktreeDeltaSnapshotSymbolsForGoFileCacheAndTraversalGuard(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	repoDir := filepath.Join(base, "symbols-repo")
+	initTestRepo(t, repoDir)
+	calcPath := filepath.Join(repoDir, "pkg", "calc.go")
+	writeFile(t, calcPath, deltaCalcGoSrc, 0o644)
+
+	snap, err := CaptureWorktreeDeltaSnapshot(ctx, repoDir, "")
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot: %v", err)
+	}
+	want := []GoSymbolRange{
+		{Name: "Calc", Kind: "type", StartLine: 3, EndLine: 5},
+		{Name: "Small", Kind: "type", StartLine: 7, EndLine: 9},
+		{Name: "NewCalc", Kind: "func", StartLine: 11, EndLine: 13},
+		{Name: "Calc.Get", Kind: "method", StartLine: 15, EndLine: 17},
+		{Name: "Calc.Add", Kind: "method", StartLine: 19, EndLine: 21},
+		{Name: "Calc.Reset", Kind: "method", StartLine: 23, EndLine: 25},
+	}
+	got, err := snap.SymbolsForGoFile("pkg/calc.go")
+	if err != nil {
+		t.Fatalf("SymbolsForGoFile(pkg/calc.go): %v", err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("SymbolsForGoFile = %+v, want %+v", got, want)
+	}
+
+	// Returned ranges are defensive copies.
+	got[0].Name = "Mutated"
+	again, err := snap.SymbolsForGoFile("pkg/calc.go")
+	if err != nil {
+		t.Fatalf("SymbolsForGoFile(second): %v", err)
+	}
+	if !slices.Equal(again, want) {
+		t.Fatalf("SymbolsForGoFile(second) = %+v, want %+v", again, want)
+	}
+
+	// Cached: replacing the file with unparseable Go must not trigger a re-parse.
+	writeFile(t, calcPath, "package pkg\nfunc Broken(\n", 0o644)
+	cached, err := snap.SymbolsForGoFile("pkg/calc.go")
+	if err != nil {
+		t.Fatalf("cached SymbolsForGoFile: %v", err)
+	}
+	if !slices.Equal(cached, want) {
+		t.Fatalf("cached SymbolsForGoFile = %+v, want %+v", cached, want)
+	}
+
+	// A cold snapshot must surface the parse failure instead of returning stale symbols.
+	fresh, err := CaptureWorktreeDeltaSnapshot(ctx, repoDir, "")
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot(fresh): %v", err)
+	}
+	if _, perr := fresh.SymbolsForGoFile("pkg/calc.go"); perr == nil {
+		t.Fatal("SymbolsForGoFile(broken Go source) = nil error, want parse failure")
+	}
+
+	for _, bad := range []string{"../escape.go", "pkg/../../escape.go", "/etc/passwd.go", ""} {
+		if _, berr := snap.SymbolsForGoFile(bad); !errors.Is(berr, ErrUnsafePath) {
+			t.Fatalf("SymbolsForGoFile(%q) error = %v, want ErrUnsafePath", bad, berr)
+		}
+	}
+	if _, nerr := snap.SymbolsForGoFile("app.txt"); nerr == nil {
+		t.Fatal("SymbolsForGoFile(app.txt) = nil error, want non-Go rejection")
+	}
+	if _, merr := snap.SymbolsForGoFile("pkg/missing.go"); !errors.Is(merr, os.ErrNotExist) {
+		t.Fatalf("SymbolsForGoFile(pkg/missing.go) error = %v, want os.ErrNotExist", merr)
+	}
+	outside := filepath.Join(base, "outside.go")
+	writeFile(t, outside, "package outside\n", 0o644)
+	if serr := os.Symlink(outside, filepath.Join(repoDir, "pkg", "escape.go")); serr != nil {
+		t.Fatalf("symlink escape.go: %v", serr)
+	}
+	if _, eerr := snap.SymbolsForGoFile("pkg/escape.go"); !errors.Is(eerr, ErrUnsafePath) {
+		t.Fatalf("SymbolsForGoFile(pkg/escape.go) error = %v, want ErrUnsafePath", eerr)
+	}
+}
+
+func TestCaptureWorktreeDeltaSnapshotUnbornRepoAndCheckpointWiring(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2026, 9, 2, 0, 0, 0, 0, time.UTC))
+	store := openTestStore(t, base, clock)
+
+	unborn := filepath.Join(base, "unborn-repo")
+	if err := os.MkdirAll(unborn, 0o755); err != nil {
+		t.Fatalf("mkdir unborn repo: %v", err)
+	}
+	runTestGit(t, unborn, "init", "-b", "main")
+	writeFile(t, filepath.Join(unborn, "new.txt"), "alpha\nbeta\n", 0o644)
+
+	unbornSnap, err := CaptureWorktreeDeltaSnapshot(ctx, unborn, "")
+	if err != nil {
+		t.Fatalf("CaptureWorktreeDeltaSnapshot(unborn): %v", err)
+	}
+	if unbornSnap.HeadSHA != "" {
+		t.Fatalf("unborn HeadSHA = %q, want empty", unbornSnap.HeadSHA)
+	}
+	if unbornSnap.PreTreeSHA != EmptyTreeSHA {
+		t.Fatalf("unborn PreTreeSHA = %q, want %q", unbornSnap.PreTreeSHA, EmptyTreeSHA)
+	}
+	if !slices.Equal(unbornSnap.ChangedPaths, []string{"new.txt"}) {
+		t.Fatalf("unborn ChangedPaths = %v, want [new.txt]", unbornSnap.ChangedPaths)
+	}
+	if unbornSnap.DiffAddedLines != 2 || unbornSnap.DiffDeletedLines != 0 || unbornSnap.DiffTotalLines != 2 {
+		t.Fatalf("unborn diff lines = (+%d, -%d, total %d), want (+2, -0, total 2)",
+			unbornSnap.DiffAddedLines, unbornSnap.DiffDeletedLines, unbornSnap.DiffTotalLines)
+	}
+
+	repoDir := filepath.Join(base, "wired-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-delta"
+	sessID := "sess-delta"
+	seedProjectAndSession(t, store, projID, "DLT", sessID, repoDir)
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock))
+
+	pre, err := cm.CapturePreTurn(ctx, PreTurnRequest{
+		SessionID:        sessID,
+		PrimaryProjectID: &projID,
+		WorktreePath:     repoDir,
+		TurnSeq:          1,
+	})
+	if err != nil {
+		t.Fatalf("CapturePreTurn: %v", err)
+	}
+	if pre.PreTreeSHA == nil {
+		t.Fatal("CapturePreTurn PreTreeSHA = nil, want tree SHA")
+	}
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "initial line\nchanged line\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "extra.go"), "package extra\n", 0o644)
+
+	info, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID:        sessID,
+		PrimaryProjectID: &projID,
+		WorktreePath:     repoDir,
+		TurnSeq:          1,
+		UserPromptRaw:    "turn 1",
+		PreSnapshot:      &pre,
+	})
+	if err != nil {
+		t.Fatalf("CaptureCheckpoint: %v", err)
+	}
+	if info.Delta == nil {
+		t.Fatal("CaptureCheckpoint Delta = nil, want populated snapshot")
+	}
+	if info.Delta.PreTreeSHA != *pre.PreTreeSHA {
+		t.Fatalf("Delta.PreTreeSHA = %q, want %q", info.Delta.PreTreeSHA, *pre.PreTreeSHA)
+	}
+	if info.Delta.HeadSHA == "" {
+		t.Fatal("Delta.HeadSHA = empty, want HEAD commit SHA")
+	}
+	if info.PostTreeSHA == nil || info.Delta.PostTreeSHA != *info.PostTreeSHA {
+		t.Fatalf("Delta.PostTreeSHA = %q, want %v", info.Delta.PostTreeSHA, info.PostTreeSHA)
+	}
+	wantPaths := []string{"app.txt", "extra.go"}
+	if !slices.Equal(info.Delta.ChangedPaths, wantPaths) {
+		t.Fatalf("Delta.ChangedPaths = %v, want %v", info.Delta.ChangedPaths, wantPaths)
+	}
+	if info.Delta.DiffAddedLines != 2 || info.Delta.DiffDeletedLines != 0 || info.Delta.DiffTotalLines != 2 {
+		t.Fatalf("Delta diff lines = (+%d, -%d, total %d), want (+2, -0, total 2)",
+			info.Delta.DiffAddedLines, info.Delta.DiffDeletedLines, info.Delta.DiffTotalLines)
+	}
+	if len(info.Delta.WorkspaceFingerprint) != 64 {
+		t.Fatalf("Delta.WorkspaceFingerprint length = %d, want 64", len(info.Delta.WorkspaceFingerprint))
+	}
+}
+
 func TestCheckpointGCRefsWithRetention(t *testing.T) {
 	base := isolateEnv(t)
 	ctx := context.Background()

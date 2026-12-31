@@ -213,6 +213,13 @@ func validateACPDialect(engineID string, d *ACPDialectConfig) error {
 
 // ValidateRoutingStandalone validates routing.toml invariants without requiring engines/profiles maps.
 func ValidateRoutingStandalone(cfg *RoutingConfig) error {
+	return validateRoutingStandalone(cfg, nil)
+}
+
+// validateRoutingStandalone validates routing.toml invariants. When quarantinedRoles is non-nil,
+// a required role absent from cfg.Roles is tolerated as long as it was explicitly quarantined;
+// every other rule still applies verbatim.
+func validateRoutingStandalone(cfg *RoutingConfig, quarantinedRoles map[RoleID]bool) error {
 	for _, pat := range cfg.DisallowModels {
 		if err := glob.ValidateGlob(pat); err != nil {
 			return fmt.Errorf("%w: disallow_models %q: %v", ErrInvalidConfig, pat, err)
@@ -220,6 +227,9 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 	}
 	for _, role := range AllRequiredRoles {
 		if _, ok := cfg.Roles[role]; !ok {
+			if quarantinedRoles[role] {
+				continue
+			}
 			return fmt.Errorf("%w: routing.roles missing required role %q", ErrInvalidConfig, role)
 		}
 	}
@@ -370,24 +380,15 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 	return nil
 }
 
-// ResolveAndValidateAll resolves ModelBehaviorProfile inheritance (max depth 2, cycle/missing rejection,
-// explicit "" clear, explicit [] override, read_only line-cap clamp) and cross-validates all configs.
-func ResolveAndValidateAll(
-	daemon *DaemonConfig,
-	engines *EnginesConfig,
-	routing *RoutingConfig,
+// resolveBehaviorProfiles resolves model behavior profile inheritance (max depth 2, cycle/missing
+// rejection, explicit "" clear, explicit [] override, read_only line-cap clamp). When quarantined is
+// non-nil, a profile that cannot resolve is isolated and recorded as "profiles.<id>" instead of
+// failing the whole profile set; structural errors (missing or duplicate profile_id) always fail.
+func resolveBehaviorProfiles(
 	rawProfiles []RawModelBehaviorProfile,
+	middleware []MiddlewareSpec,
+	quarantined map[string]string,
 ) (map[string]ModelBehaviorProfile, error) {
-	if err := ValidateDaemonConfig(daemon); err != nil {
-		return nil, err
-	}
-	if err := ValidateEnginesConfig(engines); err != nil {
-		return nil, err
-	}
-	if err := ValidateRoutingStandalone(routing); err != nil {
-		return nil, err
-	}
-
 	rawByID := make(map[string]RawModelBehaviorProfile, len(rawProfiles))
 	for _, rp := range rawProfiles {
 		if rp.ProfileID == nil || strings.TrimSpace(*rp.ProfileID) == "" {
@@ -410,22 +411,61 @@ func ResolveAndValidateAll(
 		rawByID[id] = rp
 	}
 
-	mwIDs := make(map[string]bool, len(daemon.Middleware))
-	for _, mw := range daemon.Middleware {
+	mwIDs := make(map[string]bool, len(middleware))
+	for _, mw := range middleware {
 		mwIDs[mw.ID] = true
 	}
 
-	resolved := make(map[string]ModelBehaviorProfile, len(rawByID))
+	ids := make([]string, 0, len(rawByID))
 	for id := range rawByID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	resolved := make(map[string]ModelBehaviorProfile, len(rawByID))
+	for _, id := range ids {
 		chain, err := buildInheritanceChain(id, rawByID)
 		if err != nil {
-			return nil, err
+			if quarantined == nil {
+				return nil, err
+			}
+			quarantined["profiles."+id] = err.Error()
+			continue
 		}
 		prof := mergeProfileChain(chain)
 		if err := validateResolvedProfile(&prof, mwIDs); err != nil {
-			return nil, err
+			if quarantined == nil {
+				return nil, err
+			}
+			quarantined["profiles."+id] = err.Error()
+			continue
 		}
 		resolved[id] = prof
+	}
+	return resolved, nil
+}
+
+// ResolveAndValidateAll resolves ModelBehaviorProfile inheritance (max depth 2, cycle/missing rejection,
+// explicit "" clear, explicit [] override, read_only line-cap clamp) and cross-validates all configs.
+func ResolveAndValidateAll(
+	daemon *DaemonConfig,
+	engines *EnginesConfig,
+	routing *RoutingConfig,
+	rawProfiles []RawModelBehaviorProfile,
+) (map[string]ModelBehaviorProfile, error) {
+	if err := ValidateDaemonConfig(daemon); err != nil {
+		return nil, err
+	}
+	if err := ValidateEnginesConfig(engines); err != nil {
+		return nil, err
+	}
+	if err := ValidateRoutingStandalone(routing); err != nil {
+		return nil, err
+	}
+
+	resolved, err := resolveBehaviorProfiles(rawProfiles, daemon.Middleware, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	checkRefs := func(scope string, b RoleBinding) error {
@@ -749,7 +789,7 @@ func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) err
 		return fmt.Errorf("%w: profile %q edit_strategy.max_single_edit_lines must be >= 0", ErrInvalidConfig, p.ProfileID)
 	}
 	switch p.ToolPreset.Preset {
-	case "minimal", "standard":
+	case "minimal", "coding", "standard":
 	default:
 		return fmt.Errorf("%w: profile %q tool_preset.preset %q invalid", ErrInvalidConfig, p.ProfileID, p.ToolPreset.Preset)
 	}

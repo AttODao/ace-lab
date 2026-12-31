@@ -1098,14 +1098,20 @@ func TestDaemonFlowAgentRunnerSessionSyncAndB5Ordering(t *testing.T) {
 		if len(got) != 2 {
 			t.Fatalf("expected 2 lifecycle events [flow_running, error], got %+v", got)
 		}
-		if got[0].ev.Seq != 0 || got[0].ev.Kind != "session_updated" || decodeFlowReason(t, got[0].ev.Payload) != "flow_running" || got[0].dbState != "running" {
+		if got[0].ev.Seq != 0 || got[0].ev.Kind != "session_updated" || decodeFlowReason(t, got[0].ev.Payload) != "flow_running" || got[0].dbState != "running" || got[0].dbSummary.Valid {
 			t.Fatalf("unexpected start event: %+v", got[0])
 		}
-		if got[1].ev.Kind != "error" || got[1].ev.Seq <= 0 || got[1].dbState != "errored" {
-			t.Fatalf("expected errored DB state preserved when driver fails, got %+v", got[1])
+		if got[1].ev.Kind != "error" || got[1].ev.Seq <= 0 || !strings.Contains(got[1].ev.Summary, wantErr.Error()) || got[1].dbState != "idle" || got[1].dbSummary.Valid {
+			t.Fatalf("expected flow session finalized to idle with NULL attention_summary when driver error event arrives, got %+v", got[1])
 		}
-		if finalState := querySessionAttentionState(t, store, sid); finalState != "errored" {
-			t.Fatalf("final attention_state = %q, want \"errored\"", finalState)
+		finalState, finalSummary := querySessionAttentionStateAndSummary(t, store, sid)
+		if finalState != "idle" || finalSummary.Valid {
+			t.Fatalf("final DB row = (attention_state=%q, attention_summary.Valid=%v, %q), want (\"idle\", false, \"\")",
+				finalState, finalSummary.Valid, finalSummary.String)
+		}
+		var errEventCount int
+		if err := store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'error';`, sid).Scan(&errEventCount); err != nil || errEventCount != 1 {
+			t.Fatalf("persisted error events for %s = (%d, %v), want (1, nil)", sid, errEventCount, err)
 		}
 	})
 
@@ -1132,19 +1138,24 @@ func TestDaemonFlowAgentRunnerSessionSyncAndB5Ordering(t *testing.T) {
 			t.Fatalf("initial RunAgentNode err = %v, want wrapping %v", err, wantErr)
 		}
 		gotFail := finishFail()
-		if len(gotFail) != 2 || gotFail[1].ev.Kind != "error" || gotFail[1].dbState != "errored" {
+		if len(gotFail) != 2 ||
+			gotFail[0].ev.Kind != "session_updated" || decodeFlowReason(t, gotFail[0].ev.Payload) != "flow_running" || gotFail[0].dbState != "running" ||
+			gotFail[1].ev.Kind != "error" || gotFail[1].ev.Seq <= 0 || !strings.Contains(gotFail[1].ev.Summary, wantErr.Error()) ||
+			gotFail[1].dbState != "idle" || gotFail[1].dbSummary.Valid {
 			t.Fatalf("unexpected initial failure lifecycle events: %+v", gotFail)
 		}
 
-		erroredState, erroredSummary := querySessionAttentionStateAndSummary(t, store, sid)
-		if erroredState != "errored" {
-			t.Fatalf("post-failure attention_state = %q, want \"errored\"", erroredState)
+		postFailState, postFailSummary := querySessionAttentionStateAndSummary(t, store, sid)
+		if postFailState != "idle" || postFailSummary.Valid {
+			t.Fatalf("post-failure DB row = (attention_state=%q, attention_summary.Valid=%v, %q), want (\"idle\", false, \"\")",
+				postFailState, postFailSummary.Valid, postFailSummary.String)
 		}
-		if !erroredSummary.Valid || !strings.Contains(erroredSummary.String, wantErr.Error()) {
-			t.Fatalf("post-failure attention_summary = (%v, %q), want non-empty containing %q", erroredSummary.Valid, erroredSummary.String, wantErr.Error())
+		var errEventCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'error';`, sid).Scan(&errEventCount); err != nil || errEventCount != 1 {
+			t.Fatalf("persisted error events for %s = (%d, %v), want (1, nil)", sid, errEventCount, err)
 		}
 
-		// Subsequent successful RunAgentNode must clear attention_summary to NULL and transition to idle.
+		// Subsequent successful RunAgentNode transitions idle -> running -> idle cleanly with NULL attention_summary.
 		proceedOK := make(chan struct{})
 		driver.promptErr = nil
 		driver.promptText = "Flow node recovered cleanly."
@@ -1172,7 +1183,7 @@ func TestDaemonFlowAgentRunnerSessionSyncAndB5Ordering(t *testing.T) {
 		}
 		if gotOK[0].ev.Kind != "session_updated" || decodeFlowReason(t, gotOK[0].ev.Payload) != "flow_running" ||
 			gotOK[0].dbState != "running" || gotOK[0].dbSummary.Valid {
-			t.Fatalf("flow_running did not clear prior attention_summary to NULL: %+v", gotOK[0])
+			t.Fatalf("flow_running did not transition idle -> running with NULL attention_summary: %+v", gotOK[0])
 		}
 		if gotOK[1].ev.Kind != "assistant_message" || gotOK[1].dbState != "idle" || gotOK[1].dbSummary.Valid {
 			t.Fatalf("assistant_message did not preserve idle + NULL attention_summary: %+v", gotOK[1])

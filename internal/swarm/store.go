@@ -520,10 +520,11 @@ func (s *Store) AppendMemberSpilledBlob(ctx context.Context, runID, memberID, sh
 	}()
 
 	var rawJSON string
+	var memberStartedAt int64
 	err = tx.QueryRowContext(ctx,
-		`SELECT spilled_blob_hashes_json FROM swarm_members WHERE run_id = ? AND member_id = ?;`,
+		`SELECT spilled_blob_hashes_json, COALESCE(started_at, 0) FROM swarm_members WHERE run_id = ? AND member_id = ?;`,
 		runID, memberID,
-	).Scan(&rawJSON)
+	).Scan(&rawJSON, &memberStartedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%w: %s/%s", ErrSwarmMemberNotFound, runID, memberID)
 	}
@@ -548,6 +549,11 @@ func (s *Store) AppendMemberSpilledBlob(ctx context.Context, runID, memberID, sh
 			string(encoded), runID, memberID,
 		); uerr != nil {
 			return fmt.Errorf("swarm: update spilled_blob_hashes_json %s/%s: %w", runID, memberID, uerr)
+		}
+		// The swarm_members_blob_refs_au trigger already rewrites the ledger for the JSON array,
+		// and this explicit sync keeps blob_refs authoritative inside the same transaction.
+		if serr := db.SyncBlobRefsTx(ctx, tx, db.BlobRefOwnerSwarmMember, runID+"#"+memberID, []string{string(encoded)}, memberStartedAt); serr != nil {
+			return serr
 		}
 	}
 
@@ -799,6 +805,68 @@ func (s *Store) PruneExpiredRuns(ctx context.Context, cutoffUnix int64) (int64, 
 	n, err := res.RowsAffected()
 	if err != nil {
 		return 0, fmt.Errorf("swarm: prune expired runs affected: %w", err)
+	}
+	return n, nil
+}
+
+// PruneExcessRuns deletes terminal swarm_runs beyond the newest keepCount terminal runs
+// (ordered by COALESCE(finished_at, created_at) DESC, created_at DESC, id DESC).
+// Active runs are never deleted and do not consume slots in keepCount; foreign-key
+// ON DELETE CASCADE cleans up swarm_members and swarm_entries for removed runs.
+func (s *Store) PruneExcessRuns(ctx context.Context, keepCount int) (int64, error) {
+	return s.PruneExcessRunsExcluding(ctx, keepCount, "")
+}
+
+// PruneExcessRunsExcluding deletes terminal swarm_runs beyond the newest keepCount terminal runs
+// (ordered by COALESCE(finished_at, created_at) DESC, created_at DESC, id DESC), while
+// unconditionally preserving active runs and excludeRunID (when non-empty).
+func (s *Store) PruneExcessRunsExcluding(ctx context.Context, keepCount int, excludeRunID string) (int64, error) {
+	if err := s.ensureDB(); err != nil {
+		return 0, err
+	}
+	if keepCount <= 0 {
+		return 0, nil
+	}
+	excludeID := strings.TrimSpace(excludeRunID)
+	var (
+		res sql.Result
+		err error
+	)
+	if excludeID != "" {
+		res, err = s.db.Writer().ExecContext(ctx, `
+			DELETE FROM swarm_runs
+			WHERE status IN (?, ?, ?, ?)
+			  AND id <> ?
+			  AND id NOT IN (
+			    SELECT id FROM swarm_runs
+			    WHERE status IN (?, ?, ?, ?)
+			    ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC, id DESC
+			    LIMIT ?
+			  );`,
+			StatusDone, StatusPartialDone, StatusFailed, StatusCanceled,
+			excludeID,
+			StatusDone, StatusPartialDone, StatusFailed, StatusCanceled, keepCount,
+		)
+	} else {
+		res, err = s.db.Writer().ExecContext(ctx, `
+			DELETE FROM swarm_runs
+			WHERE status IN (?, ?, ?, ?)
+			  AND id NOT IN (
+			    SELECT id FROM swarm_runs
+			    WHERE status IN (?, ?, ?, ?)
+			    ORDER BY COALESCE(finished_at, created_at) DESC, created_at DESC, id DESC
+			    LIMIT ?
+			  );`,
+			StatusDone, StatusPartialDone, StatusFailed, StatusCanceled,
+			StatusDone, StatusPartialDone, StatusFailed, StatusCanceled, keepCount,
+		)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("swarm: prune excess runs: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("swarm: prune excess runs affected: %w", err)
 	}
 	return n, nil
 }

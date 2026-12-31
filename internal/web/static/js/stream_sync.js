@@ -154,9 +154,7 @@
       removed,
       diff,
       input,
-      output,
-      startedAtMs: Number(raw.started_at_ms || raw.startedAtMs || 0),
-      durationMs: Number(raw.duration_ms || raw.durationMs || 0)
+      output
     };
   }
 
@@ -288,13 +286,11 @@
     if (updateSeq > live.lastUpdateSeq) {
       live.lastUpdateSeq = updateSeq;
     }
-    const deltaTsMs = Number(delta.ts_ms);
-    const stepTsMs = (Number.isFinite(deltaTsMs) && deltaTsMs > 0) ? deltaTsMs : Date.now();
 
     if (kind === 'turn_reset') {
       pruneLiveCollapsedOutputs(live.id);
       live.phase = 'starting';
-      live.startedAtMs = stepTsMs;
+      live.startedAtMs = Number(delta.ts_ms) || Date.now();
       live.thinking = { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false };
       live.steps = [];
       live.tools = [];
@@ -335,7 +331,7 @@
           kind: 'thinking',
           id: reqStepID || `th-${thCount + 1}`,
           text: '',
-          startedAtMs: stepTsMs,
+          startedAtMs: Date.now(),
           durationSec: 0,
           expanded: defaultExpanded,
           userPinned: false
@@ -388,8 +384,7 @@
               kind: 'text',
               id: reqStepID,
               text_offset: stepOff,
-              text_len: chunk.length,
-              startedAtMs: stepTsMs
+              text_len: chunk.length
             });
           }
         } else if (live.steps.length > 0 && live.steps[live.steps.length - 1] && live.steps[live.steps.length - 1].kind === 'text') {
@@ -400,8 +395,7 @@
             kind: 'text',
             id: `tx-${txCount + 1}`,
             text_offset: startOff,
-            text_len: chunk.length,
-            startedAtMs: stepTsMs
+            text_len: chunk.length
           });
         }
       }
@@ -423,8 +417,7 @@
           kind: 'steer',
           id: stepId,
           text: String(delta.text || ''),
-          text_offset: Number(delta.text_offset || 0),
-          startedAtMs: stepTsMs
+          text_offset: Number(delta.text_offset || 0)
         });
       }
       live.traceVer = (live.traceVer || 0) + 1;
@@ -507,9 +500,7 @@
         removed: norm.removed || prev.removed,
         diff: norm.diff || prev.diff,
         input: norm.input || prev.input,
-        output: norm.output || prev.output,
-        startedAtMs: norm.startedAtMs || prev.startedAtMs || 0,
-        durationMs: norm.durationMs || prev.durationMs || 0
+        output: norm.output || prev.output
       };
     }
     return norm;
@@ -518,7 +509,9 @@
   function ingestStreamDelta(frame) {
     if (!frame || !frame.session_id) return false;
     const sid = frame.session_id;
-    if (state.draft || sid !== state.currentSessionId) return false;
+    const isMain = !state.draft && sid === state.currentSessionId;
+    const isSide = Boolean(state.sideSessionId && sid === state.sideSessionId);
+    if (!isMain && !isSide) return false;
     if (state.stoppingSessions && state.stoppingSessions.has(sid)) return false;
 
     const { delta, kind, turnSeq, updateSeq } = parseStreamDeltaFrame(frame);
@@ -534,7 +527,7 @@
       }
     }
 
-    const sess = findSessionForSync(sid);
+    const sess = isSide ? state.sideSession : findSessionForSync(sid);
     if (!state.liveTurns[sid] && kind !== 'turn_start' && sess && sess.attention_state !== 'running') {
       return false;
     }
@@ -543,7 +536,7 @@
     const prevTurnSeq = prevLive ? prevLive.turnSeq : -1;
 
     const syncTimelineIfMoved = (liveObj) => {
-      if (sid !== state.currentSessionId || state.draft) return;
+      if (!isMain) return;
       if (prevLive && prevTurnSeq === liveObj.turnSeq) return;
       const hasPost = (state.promptQueue && state.promptQueue.length > 0) ||
         (state.optimisticMessages || []).some((m) => m.sessionId === sid && (m.delivery === 'steer' || m.delivery === 'queue')) ||
@@ -567,7 +560,10 @@
       state.liveTurns[sid] = live;
       if (prevLive && prevLive.id !== live.id) pruneLiveCollapsedOutputs(prevLive.id);
       syncTimelineIfMoved(live);
-      if (sid === state.currentSessionId) scheduleLivePatch();
+      if (isMain) scheduleLivePatch();
+      if (isSide && typeof AceLab.renderSideSessionLiveTurn === 'function') {
+        AceLab.renderSideSessionLiveTurn();
+      }
       return true;
     }
 
@@ -608,8 +604,11 @@
       }
     }
 
-    if (sid === state.currentSessionId) {
+    if (isMain) {
       scheduleLivePatch();
+    }
+    if (isSide && typeof AceLab.renderSideSessionLiveTurn === 'function') {
+      AceLab.renderSideSessionLiveTurn();
     }
     return true;
   }
@@ -627,6 +626,9 @@
         if (sessionID === state.currentSessionId) {
           if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
+        if (state.sideSessionId && sessionID === state.sideSessionId && typeof AceLab.renderSideSessionLiveTurn === 'function') {
+          AceLab.renderSideSessionLiveTurn();
         }
       }
       return;
@@ -686,7 +688,7 @@
     const thinkDisp = currentThinkingDisplay();
     const hydratedExpanded = thinkDisp === 'always_expanded';
 
-    const buildThinkingStep = (id, stepText, durationSec, stepStartMs) => {
+    const buildThinkingStep = (id, stepText, durationSec) => {
       const prevSt = prevThinkStepsById.get(id);
       const userPinned = Boolean(prevSt && prevSt.userPinned);
       const expanded = prevSt ? Boolean(prevSt.expanded) : hydratedExpanded;
@@ -694,7 +696,7 @@
         kind: 'thinking',
         id,
         text: stepText,
-        startedAtMs: Number(stepStartMs || 0) || (id === 'th-1' ? startedAtMs : 0),
+        startedAtMs,
         durationSec,
         expanded: userPinned ? expanded : hydratedExpanded,
         userPinned
@@ -714,26 +716,16 @@
           const stSec = typeof rawSt.duration_sec === 'number'
             ? rawSt.duration_sec
             : (stMs > 0 ? stMs / 1000 : 0);
-          steps.push(buildThinkingStep(
-            String(rawSt.id || `th-${thIdx}`),
-            String(rawSt.text || ''),
-            stSec,
-            Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
-          ));
+          steps.push(buildThinkingStep(String(rawSt.id || `th-${thIdx}`), String(rawSt.text || ''), stSec));
         } else if (rawSt.kind === 'tool' && rawSt.id) {
-          steps.push({
-            kind: 'tool',
-            id: String(rawSt.id),
-            startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
-          });
+          steps.push({ kind: 'tool', id: String(rawSt.id) });
         } else if (rawSt.kind === 'steer') {
           stIdx++;
           steps.push({
             kind: 'steer',
             id: String(rawSt.id || `st-${stIdx}`),
             text: String(rawSt.text || ''),
-            text_offset: Number(rawSt.text_offset || 0),
-            startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
+            text_offset: Number(rawSt.text_offset || 0)
           });
         } else if (rawSt.kind === 'text') {
           txIdx++;
@@ -741,8 +733,7 @@
             kind: 'text',
             id: String(rawSt.id || `tx-${txIdx}`),
             text_offset: Number(rawSt.text_offset || 0),
-            text_len: Number(rawSt.text_len || 0),
-            startedAtMs: Number(rawSt.started_at_ms || rawSt.ts_ms || 0)
+            text_len: Number(rawSt.text_len || 0)
           });
         }
       }
@@ -951,6 +942,13 @@
 
   function maybeNotifyLiveEvent(raw, kind, sessionID, summary, payload) {
     if (typeof AceLab.triggerBrowserNotification !== 'function') return;
+    const isFlowWorkerTarget = Boolean(
+      sessionID && (
+        String(sessionID).trim().startsWith('flow:') ||
+        (typeof AceLab.findSessionByID === 'function' && typeof AceLab.isFlowCreatedSession === 'function' && AceLab.isFlowCreatedSession(AceLab.findSessionByID(sessionID)))
+      )
+    );
+    if (isFlowWorkerTarget && kind !== 'flow_node_done') return;
     const sumText = String(summary || '').trim();
     const sumLower = sumText.toLowerCase();
     let title = '';
@@ -1197,6 +1195,11 @@
     if (state.currentSessionId && !state.draft && (!sessionID || sessionID === state.currentSessionId)) {
       syncCurrentSessionStateAndRefresh(state.currentSessionId, kind);
     }
+    if (state.sideSessionId && sessionID && sessionID === state.sideSessionId) {
+      if (typeof AceLab.refreshSideSession === 'function') {
+        AceLab.refreshSideSession();
+      }
+    }
   }
 
   function ingestEvent(raw, triggerSideEffects) {
@@ -1370,6 +1373,11 @@
       }
       if (triggerSideEffects && (kind === 'handoff_card' || kind === 'visual_evidence' || kind === 'probe_result' || kind === 'state_delta' || kind === 'error' || kind === 'queue_updated' || kind === 'session_updated')) {
         syncCurrentSessionStateAndRefresh(state.currentSessionId, kind);
+      }
+    }
+    if (state.sideSessionId && sessionID === state.sideSessionId) {
+      if (typeof AceLab.handleSideSessionEvent === 'function') {
+        AceLab.handleSideSessionEvent(raw);
       }
     }
     if (triggerSideEffects && (kind === 'flow_progress' || kind === 'flow_node_done')) {
@@ -1998,6 +2006,9 @@
         if (sid && !state.draft) {
           syncCurrentSessionStateAndRefresh(sid, 'state_delta');
         }
+        if (state.sideSessionOpen && typeof AceLab.refreshSideSession === 'function') {
+          AceLab.refreshSideSession();
+        }
         if (
           (state.consolidationStatus && state.consolidationStatus.status === 'running') ||
           state.view === 'knowledge' ||
@@ -2020,10 +2031,13 @@
       const rawData = evt && evt.data;
       if (
         typeof rawData === 'string' &&
-        rawData.includes('"type":"stream_delta"') &&
-        (state.draft || !state.currentSessionId || !rawData.includes(state.currentSessionId))
+        rawData.includes('"type":"stream_delta"')
       ) {
-        return;
+        const matchesMain = !state.draft && state.currentSessionId && rawData.includes(state.currentSessionId);
+        const matchesSide = Boolean(state.sideSessionId && rawData.includes(state.sideSessionId));
+        if (!matchesMain && !matchesSide) {
+          return;
+        }
       }
       let frame;
       try {
@@ -2134,6 +2148,9 @@
               state.settingsPayload.system_info.effective_max_warm_workers = parsed.max_warm_workers;
             }
             if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+          }
+          if (state.sideSessionOpen && typeof AceLab.refreshSideSession === 'function') {
+            AceLab.refreshSideSession();
           }
           const editorBusy = state.view === 'settings' && typeof AceLab.hasActiveSettingsEditor === 'function'
             ? Boolean(AceLab.hasActiveSettingsEditor())

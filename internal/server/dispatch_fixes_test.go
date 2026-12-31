@@ -110,6 +110,11 @@ cmd = "true"
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
+	noAutoTitle := config.DefaultUserSettings()
+	noAutoTitle.AutoTitleInterval = 0
+	if err := store.SaveUserSettings(context.Background(), noAutoTitle, 1); err != nil {
+		t.Fatalf("SaveUserSettings(auto_title_interval=0): %v", err)
+	}
 	defer func() {
 		if cerr := store.Close(); cerr != nil {
 			t.Errorf("store.Close: %v", cerr)
@@ -648,6 +653,14 @@ cmd = "true"
 	store, err := db.Open(context.Background(), filepath.Join(dataDir, "core.db"), blobStore)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
+	}
+	noAutoTitle := config.DefaultUserSettings()
+	noAutoTitle.AutoTitleInterval = 0
+	if err := store.SaveUserSettings(context.Background(), noAutoTitle, 1); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store.Close: %v", cerr)
+		}
+		t.Fatalf("SaveUserSettings(auto_title_interval=0): %v", err)
 	}
 
 	drv := opts.driver

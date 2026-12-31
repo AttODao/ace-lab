@@ -39,6 +39,9 @@ func (s *Server) registerSessionRoutes() {
 	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.handlePatchSession)
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleDeleteSession)
 
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/side-session", s.handleGetSideSession)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/side-session", s.handleCreateOrGetSideSession)
+	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}/side-session", s.handleDeleteSideSession)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.handlePostMessage)
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}/queue/{queue_id}", s.handleDeletePromptQueueItem)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/handoff-reply", s.handleHandoffReply)
@@ -212,6 +215,9 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	projCounts := make(map[string]int)
 	projAttn := make(map[string]int)
 	for _, r := range rows {
+		if isSideSessionRow(r) {
+			continue
+		}
 		sv := toSessionView(r, projMap)
 		if r.ExecutionLeaseID != nil && *r.ExecutionLeaseID != "" {
 			offloadLeases = append(offloadLeases, map[string]string{
@@ -219,7 +225,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 				"lease_id":   *r.ExecutionLeaseID,
 			})
 		}
-		isAttn := r.AttentionState == "handoff" || r.AttentionState == "blocked" || r.AttentionState == "errored"
+		isFlowWorker := isFlowWorkerSessionRow(r)
+		isAttn := !isFlowWorker && (r.AttentionState == "handoff" || r.AttentionState == "blocked" || r.AttentionState == "errored")
 		if r.AttentionState == "running" || r.AttentionState == "waiting_exec" {
 			runningCount++
 		}
@@ -238,7 +245,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 		switch r.AttentionState {
 		case "handoff", "blocked", "errored":
-			needsAttn = append(needsAttn, sv)
+			if isFlowWorker {
+				recent = append(recent, sv)
+			} else {
+				needsAttn = append(needsAttn, sv)
+			}
 		case "running", "waiting_exec":
 			activeNow = append(activeNow, sv)
 		case "archived":
@@ -413,6 +424,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 	results := []sessionView{}
 	for _, row := range allRows {
+		if isSideSessionRow(row) {
+			continue
+		}
 		if !includeArchive && row.AttentionState == "archived" {
 			continue
 		}
@@ -1033,6 +1047,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	if hasInitMsg && !s.fixtureMode && s.acp != nil {
 		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage), normHashes)
+		s.maybeScheduleAutoTitle(row, 1)
 	}
 
 	s.writeJSON(w, http.StatusCreated, toSessionView(row, projMap))
@@ -1133,6 +1148,10 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowUnix := s.clock.Now().Unix()
+	if isSideSessionRow(row) && req.Mode != nil && *req.Mode == "act" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", "side sessions are strictly read-only and cannot switch to act mode")
+		return
+	}
 	if req.Mode != nil && *req.Mode != "act" && *req.Mode != "ask_plan" {
 		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be act or ask_plan")
 		return
@@ -1199,7 +1218,14 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Title != nil {
 		title := strings.TrimSpace(*req.Title)
-		if err := s.store.UpdateSessionTitle(ctx, id, title, nowUnix); err != nil {
+		s.autoTitleMu.Lock()
+		if s.autoTitleGen == nil {
+			s.autoTitleGen = make(map[string]uint64)
+		}
+		s.autoTitleGen[id]++
+		err := s.store.UpdateSessionTitle(ctx, id, title, nowUnix)
+		s.autoTitleMu.Unlock()
+		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
 		}
@@ -1241,6 +1267,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	if req.AttentionState != nil {
 		s.publishSessionUpdated(id, "attention_state", nowUnix)
 	}
+	if req.Title != nil {
+		s.publishSessionUpdated(id, "title", nowUnix)
+	}
 	projMap, _, err := s.loadProjectMap(ctx)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
@@ -1257,17 +1286,30 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(ctx, stopSessionSLATimeout)
 	defer cancel()
 	s.stopSessionResources(stopCtx, id)
-	if err := s.store.DeleteSession(ctx, id); err != nil {
+
+	s.sideSessionMu.Lock()
+	if !isSideSessionRow(row) {
+		if _, serr := s.deleteSideSessionsForParent(ctx, id); serr != nil {
+			s.sideSessionMu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, "db_error", serr.Error())
+			return
+		}
+	}
+	err := s.store.DeleteSession(ctx, id)
+	s.sideSessionMu.Unlock()
+	if err != nil {
 		if errors.Is(err, db.ErrSessionNotFound) {
+			s.deleteAutoTitleGen(id)
 			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	s.deleteAutoTitleGen(id)
 	if s.acp != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		if derr := s.acp.DeleteSession(cleanupCtx, id); derr != nil && !errors.Is(derr, acp.ErrSessionNotFound) {
@@ -1277,8 +1319,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publishSessionUpdated(id, "deleted", s.clock.Now().Unix())
 
-	if err := s.removeSessionScratchDir(id); err != nil {
-		s.reportErr(err)
+	if !isSideSessionRow(row) {
+		if err := s.removeSessionScratchDir(id); err != nil {
+			s.reportErr(err)
+		}
 	}
 	if strings.TrimSpace(s.cfg.RuntimeDir) != "" {
 		if addDir, _ := acp.SessionSkillsAddDir(s.cfg.RuntimeDir, id); addDir != "" {
@@ -1301,7 +1345,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if row.PrimaryProjectID != nil && row.WorktreePath != "" {
+	if !isSideSessionRow(row) && row.PrimaryProjectID != nil && row.WorktreePath != "" {
 		wtRoot := s.worktreesRoot()
 		cleanWT := filepath.Clean(row.WorktreePath)
 		cleanRoot := filepath.Clean(wtRoot)

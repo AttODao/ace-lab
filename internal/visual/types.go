@@ -36,6 +36,10 @@ const (
 
 	BaselineMatched    = "matched"
 	BaselineNewSurface = "new_surface"
+	// BaselineUnchangedVerified records an all-viewport pixel_diff_ratio == 0.0 run that was
+	// accepted because zero_diff_policy == "allow_if_b2_passes" and every Stage B2 DOM/WCAG
+	// invariant passed.
+	BaselineUnchangedVerified = "unchanged_verified"
 
 	VerdictPass            = "pass"
 	VerdictFail            = "fail"

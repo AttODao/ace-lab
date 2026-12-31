@@ -77,6 +77,11 @@ func ValidateProjectRepoConfig(cfg *ProjectRepoConfig) error {
 				return fmt.Errorf("%w: visual_checks[%d].trigger_globs %q: %v", ErrInvalidConfig, i, tg, err)
 			}
 		}
+		for _, eg := range vc.ExcludeGlobs {
+			if err := glob.ValidateGlob(eg); err != nil {
+				return fmt.Errorf("%w: visual_checks[%d].exclude_globs %q: %v", ErrInvalidConfig, i, eg, err)
+			}
+		}
 		for _, vp := range vc.Viewports {
 			if err := validateViewport(vp); err != nil {
 				return fmt.Errorf("%w: visual_checks[%d]: %v", ErrInvalidConfig, i, err)
@@ -94,6 +99,11 @@ func ValidateProjectRepoConfig(cfg *ProjectRepoConfig) error {
 		}
 		if math.IsNaN(vc.MaxPixelDiffRatio) || math.IsInf(vc.MaxPixelDiffRatio, 0) || vc.MaxPixelDiffRatio < 0.0 || vc.MaxPixelDiffRatio > 1.0 {
 			return fmt.Errorf("%w: visual_checks[%d].max_pixel_diff_ratio must be in [0.0, 1.0], got %v", ErrInvalidConfig, i, vc.MaxPixelDiffRatio)
+		}
+		switch vc.ZeroDiffPolicy {
+		case "", ZeroDiffPolicyRequireDiff, ZeroDiffPolicyAllowIfB2Passes:
+		default:
+			return fmt.Errorf("%w: visual_checks[%d].zero_diff_policy %q invalid", ErrInvalidConfig, i, vc.ZeroDiffPolicy)
 		}
 		switch vc.OnInfraError {
 		case "block_no_strike", "fail_with_strike":

@@ -29,20 +29,21 @@
   }
 
   function sessionSubText(s) {
+    const isFlow = isFlowCreatedSession(s);
     let base;
     if (s.archived || s.attention_state === 'archived') {
       base = 'archived';
     } else {
       switch (s.attention_state) {
-        case 'handoff': base = 'handoff waiting'; break;
-        case 'blocked': base = '3-strike locked'; break;
-        case 'errored': base = 'error · action needed'; break;
+        case 'handoff': base = isFlow ? 'paused' : 'handoff waiting'; break;
+        case 'blocked': base = isFlow ? 'paused' : '3-strike locked'; break;
+        case 'errored': base = isFlow ? 'error' : 'error · action needed'; break;
         case 'running': base = 'running'; break;
         case 'waiting_exec': base = 'exec waiting · 0 ACP'; break;
         default: base = `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'}`; break;
       }
     }
-    return isFlowCreatedSession(s) ? `flow · ${base}` : base;
+    return isFlow ? `flow · ${base}` : base;
   }
 
   function flowToggleLabel() {
@@ -61,9 +62,9 @@
     switch (s.attention_state) {
       case 'running': return '<i class="sdot purple pulse"></i>';
       case 'waiting_exec': return '<i class="sdot orange pulse"></i>';
-      case 'handoff': return '<i class="sdot yellow"></i>';
+      case 'handoff': return isFlowCreatedSession(s) ? '' : '<i class="sdot yellow"></i>';
       case 'blocked':
-      case 'errored': return '<i class="sdot red"></i>';
+      case 'errored': return isFlowCreatedSession(s) ? '' : '<i class="sdot red"></i>';
       default: return '';
     }
   }
@@ -174,7 +175,7 @@
     if (state.searchResults !== null) {
       const rows = state.searchResults.filter(isSessionVisibleInList);
       const body = rows.length
-        ? rows.map((s) => buildSessionRowHTML(s, s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')).join('')
+        ? rows.map((s) => buildSessionRowHTML(s, !isFlowCreatedSession(s) && (s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored'))).join('')
         : `<div class="sb-empty">${esc(t('sidebar.no_matches'))}</div>`;
       return `${draftsSecHTML}<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.results'))}</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
     }
@@ -191,9 +192,13 @@
       });
     };
 
-    const attn = (state.sessionsBuckets.needs_attention || []).filter(filterFn);
+    const rawAttn = (state.sessionsBuckets.needs_attention || []).filter(filterFn);
+    const attn = rawAttn.filter((s) => !isFlowCreatedSession(s));
+    const demotedFlowAttn = rawAttn.filter(isFlowCreatedSession);
     const active = (state.sessionsBuckets.active_now || []).filter(filterFn);
-    const recent = (state.sessionsBuckets.recent || []).filter(filterFn);
+    const baseRecent = (state.sessionsBuckets.recent || []).filter(filterFn);
+    const seenRecentIDs = new Set(baseRecent.map((s) => s && s.id));
+    const recent = baseRecent.concat(demotedFlowAttn.filter((s) => !seenRecentIDs.has(s && s.id)));
 
     const parts = [];
     if (draftsSecHTML) {
@@ -248,7 +253,7 @@
       setHTMLIfChanged(phoneHost, phoneHTML);
     }
 
-    const attnCount = (state.sessionsBuckets.needs_attention || []).filter(isSessionVisibleInList).length;
+    const attnCount = (state.sessionsBuckets.needs_attention || []).filter((s) => isSessionVisibleInList(s) && !isFlowCreatedSession(s)).length;
     const bnavLabel = el('bnav-sessions-label');
     if (bnavLabel) bnavLabel.textContent = t('nav.sessions');
     const bnavBadge = el('bnav-sessions-badge');

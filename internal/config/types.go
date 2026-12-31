@@ -157,16 +157,41 @@ type ProbeCommandRule struct {
 }
 
 // ExecutionConfig configures local semaphores and optional offload broker behavior.
+//
+// OffloadDirtyWorktreePolicy governs how the offload/ship path reacts to a worktree that still
+// carries uncommitted changes at offload time. It is strictly distinct from the knowledge and
+// adjudication clean-worktree guard (knowledge.ErrDirtyWorktreeForAutoFact), which always refuses
+// unattended fact mutations on a dirty worktree regardless of this setting.
 type ExecutionConfig struct {
-	LightConcurrency   int    `toml:"light_concurrency"`
-	HeavyConcurrency   int    `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS  int    `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS   int    `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS   int    `toml:"activity_timeout_s"`
-	OffloadBrokerURL   string `toml:"offload_broker_url"`
-	OffloadCommand     string `toml:"offload_command"`
-	OffloadLeaseTTLSec int    `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec int    `toml:"offload_wol_grace_s"`
+	LightConcurrency           int    `toml:"light_concurrency"`
+	HeavyConcurrency           int    `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          int    `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           int    `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           int    `toml:"activity_timeout_s"`
+	OffloadBrokerURL           string `toml:"offload_broker_url"`
+	OffloadCommand             string `toml:"offload_command"`
+	OffloadLeaseTTLSec         int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         int    `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string `toml:"dirty_worktree_policy" json:"dirty_worktree_policy,omitempty"`
+}
+
+// OffloadDirtyWorktreePolicy values accepted by ExecutionConfig.OffloadDirtyWorktreePolicy.
+const (
+	// OffloadDirtyWorktreePolicyExternalSync is the default ("") behavior: sync the dirty
+	// worktree state outward before offloading and continue.
+	OffloadDirtyWorktreePolicyExternalSync = "external_sync"
+	// OffloadDirtyWorktreePolicyFallbackLocal runs the workload locally when the worktree is dirty.
+	OffloadDirtyWorktreePolicyFallbackLocal = "fallback_local"
+	// OffloadDirtyWorktreePolicyReject refuses the offload outright when the worktree is dirty.
+	OffloadDirtyWorktreePolicyReject = "reject"
+)
+
+// EffectiveOffloadDirtyWorktreePolicy resolves the empty default to "external_sync".
+func (e ExecutionConfig) EffectiveOffloadDirtyWorktreePolicy() string {
+	if e.OffloadDirtyWorktreePolicy == "" {
+		return OffloadDirtyWorktreePolicyExternalSync
+	}
+	return e.OffloadDirtyWorktreePolicy
 }
 
 // QuotaConfig configures QuotaGuard enforcement.
@@ -286,6 +311,7 @@ type SwarmConfig struct {
 	DefaultMaxToolSteps int                          `toml:"default_max_tool_steps" json:"default_max_tool_steps"`
 	DefaultMaxCostUSD   float64                      `toml:"default_max_cost_usd" json:"default_max_cost_usd"`
 	RetentionHours      int                          `toml:"retention_hours" json:"retention_hours"`
+	MaxRetainedRuns     int                          `toml:"max_retained_runs" json:"max_retained_runs"`
 	Presets             map[string]SwarmPresetConfig `toml:"presets" json:"presets,omitempty"`
 }
 
@@ -328,6 +354,7 @@ func DefaultSwarmConfig() SwarmConfig {
 		DefaultMaxToolSteps: 25,
 		DefaultMaxCostUSD:   2.50,
 		RetentionHours:      168,
+		MaxRetainedRuns:     DefaultSwarmMaxRetainedRuns,
 	}
 }
 
@@ -590,15 +617,35 @@ type VisualCheckSpec struct {
 	LockClass         string            `toml:"lock_class"`
 	Target            string            `toml:"target"`
 	TriggerGlobs      []string          `toml:"trigger_globs"`
+	ExcludeGlobs      []string          `toml:"exclude_globs" json:"exclude_globs,omitempty"`
 	Viewports         []string          `toml:"viewports"`
 	PresentationMode  string            `toml:"presentation_mode"`
 	BaselinePolicy    string            `toml:"baseline_policy"`
 	MaxPixelDiffRatio float64           `toml:"max_pixel_diff_ratio"`
+	ZeroDiffPolicy    string            `toml:"zero_diff_policy" json:"zero_diff_policy,omitempty"`
 	OnInfraError      string            `toml:"on_infra_error"`
 	DOMInvariants     DOMInvariantsSpec `toml:"dom_invariants"`
 	VLMSelfInspect    bool              `toml:"vlm_self_inspect"`
 	MaxVLMImages      int               `toml:"max_vlm_images"`
 	VLMMaxDimensionPx int               `toml:"vlm_max_dimension_px"`
+}
+
+// ZeroDiffPolicy values accepted by VisualCheckSpec.ZeroDiffPolicy.
+const (
+	// ZeroDiffPolicyRequireDiff is the backward-compatible default (""): an all-viewport
+	// pixel_diff_ratio == 0.0 is treated as a zero_visual_change Stage B1 strike.
+	ZeroDiffPolicyRequireDiff = "require_diff"
+	// ZeroDiffPolicyAllowIfB2Passes accepts an all-viewport pixel_diff_ratio == 0.0 as
+	// baseline_status "unchanged_verified" when every Stage B2 DOM/WCAG invariant passes.
+	ZeroDiffPolicyAllowIfB2Passes = "allow_if_b2_passes"
+)
+
+// EffectiveZeroDiffPolicy resolves the empty default to "require_diff".
+func (v VisualCheckSpec) EffectiveZeroDiffPolicy() string {
+	if v.ZeroDiffPolicy == "" {
+		return ZeroDiffPolicyRequireDiff
+	}
+	return v.ZeroDiffPolicy
 }
 
 // DOMInvariantsSpec defines Stage B2 DOM and contrast invariant checks.
@@ -710,12 +757,29 @@ type PluginManifest struct {
 }
 
 // Bundle contains a fully loaded, resolved, and cross-validated configuration set.
+// QuarantinedSlots maps the name of a routing role, optional profile, model catalog entry,
+// or auxiliary engine reference that Fail-Isolated Quarantine had to isolate during boot to
+// the diagnostic reason it could not resolve. It is empty for a strictly valid bundle.
 type Bundle struct {
-	Daemon   DaemonConfig
-	Engines  EnginesConfig
-	Routing  RoutingConfig
-	Profiles map[string]ModelBehaviorProfile
-	Plugins  []LoadedPlugin
+	Daemon           DaemonConfig
+	Engines          EnginesConfig
+	Routing          RoutingConfig
+	Profiles         map[string]ModelBehaviorProfile
+	Plugins          []LoadedPlugin
+	QuarantinedSlots map[string]string
+}
+
+// QuarantinedSlotNames returns the sorted names of every quarantined slot in b.
+func (b *Bundle) QuarantinedSlotNames() []string {
+	if b == nil || len(b.QuarantinedSlots) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(b.QuarantinedSlots))
+	for name := range b.QuarantinedSlots {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 type engineModelKey struct {
@@ -991,6 +1055,8 @@ const (
 	FeatureSlotHandoff       = "handoff"
 	FeatureSlotAdjudicator   = "adjudicator"
 	FeatureSlotReflect       = "reflect"
+	FeatureSlotSideSession   = "side_session"
+	FeatureSlotAutoTitle     = "auto_title"
 )
 
 // AllFeatureSlots lists all canonical feature slots in deterministic display order.
@@ -1006,18 +1072,20 @@ var AllFeatureSlots = []string{
 	FeatureSlotHandoff,
 	FeatureSlotAdjudicator,
 	FeatureSlotReflect,
+	FeatureSlotSideSession,
+	FeatureSlotAutoTitle,
 }
 
 // BaselineRoleForFeatureSlot maps a feature slot to its baseline routing RoleID.
 func BaselineRoleForFeatureSlot(slot string) (RoleID, bool) {
 	switch slot {
-	case FeatureSlotChat, FeatureSlotFlowAgent:
+	case FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotSideSession:
 		return RoleImplementer, true
 	case FeatureSlotArchitect, FeatureSlotSwarmAnchor, FeatureSlotHandoff:
 		return RoleArchitect, true
 	case FeatureSlotReview, FeatureSlotVisualInspect, FeatureSlotFlowSelector, FeatureSlotAdjudicator, FeatureSlotReflect:
 		return RoleReviewer, true
-	case FeatureSlotSwarmLens:
+	case FeatureSlotSwarmLens, FeatureSlotAutoTitle:
 		return RoleFast, true
 	default:
 		return "", false
@@ -1034,7 +1102,9 @@ func FeatureSlotAllowsReadOnly(slot string) bool {
 		FeatureSlotFlowSelector,
 		FeatureSlotHandoff,
 		FeatureSlotAdjudicator,
-		FeatureSlotReflect:
+		FeatureSlotReflect,
+		FeatureSlotSideSession,
+		FeatureSlotAutoTitle:
 		return true
 	default:
 		return false
@@ -1312,6 +1382,9 @@ const (
 	DefaultSwarmRetentionHours = 168
 	MaxUserSwarmRetentionHours = 2160
 
+	DefaultSwarmMaxRetainedRuns = 10
+	MaxUserSwarmMaxRetainedRuns = 500
+
 	DefaultBlobGCGraceHours = 336
 	MaxUserBlobGCGraceHours = 2160
 
@@ -1320,6 +1393,13 @@ const (
 
 	DefaultCacheRetentionHours = 168
 	MaxUserCacheRetentionHours = 2160
+)
+
+// Defaults and upper bounds for automatic session titling interval in UserSettings
+// (0 disables auto-titling; 1..MaxUserAutoTitleInterval updates on the 1st send and every N sends thereafter).
+const (
+	DefaultAutoTitleInterval = 2
+	MaxUserAutoTitleInterval = 50
 )
 
 // UserSettings stores persisted user interface and agent preference settings.
@@ -1347,6 +1427,7 @@ type UserSettings struct {
 	SessionAutoArchiveHours       int                             `json:"session_auto_archive_hours"`
 	ArchivedSessionRetentionHours int                             `json:"archived_session_retention_hours"`
 	SwarmRetentionHours           int                             `json:"swarm_retention_hours"`
+	SwarmMaxRetainedRuns          int                             `json:"swarm_max_retained_runs"`
 	BlobGCGraceHours              int                             `json:"blob_gc_grace_hours"`
 	CheckpointRetentionHours      int                             `json:"checkpoint_retention_hours"`
 	CacheRetentionHours           int                             `json:"cache_retention_hours"`
@@ -1355,6 +1436,7 @@ type UserSettings struct {
 	AutoMacroSynthesis            bool                            `json:"auto_macro_synthesis"`
 	PruneIdleEpochs               int                             `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled            bool                            `json:"review_swarm_enabled"`
+	AutoTitleInterval             int                             `json:"auto_title_interval"`
 	FeatureModels                 map[string]FeatureModelOverride `json:"feature_models"`
 	PluginEnabled                 map[string]bool                 `json:"plugin_enabled"`
 }
@@ -1385,6 +1467,7 @@ func DefaultUserSettings() UserSettings {
 		SessionAutoArchiveHours:       0,
 		ArchivedSessionRetentionHours: 0,
 		SwarmRetentionHours:           0,
+		SwarmMaxRetainedRuns:          0,
 		BlobGCGraceHours:              0,
 		CheckpointRetentionHours:      0,
 		CacheRetentionHours:           0,
@@ -1393,6 +1476,7 @@ func DefaultUserSettings() UserSettings {
 		AutoMacroSynthesis:            true,
 		PruneIdleEpochs:               0,
 		ReviewSwarmEnabled:            true,
+		AutoTitleInterval:             DefaultAutoTitleInterval,
 		FeatureModels:                 map[string]FeatureModelOverride{},
 		PluginEnabled:                 map[string]bool{},
 	}
@@ -1548,6 +1632,12 @@ func IsValidSwarmRetentionHours(n int) bool {
 	return 0 <= n && n <= MaxUserSwarmRetentionHours
 }
 
+// IsValidSwarmMaxRetainedRuns reports whether n is a valid swarm max retained runs override
+// (0 means inherit config.toml [swarm].max_retained_runs).
+func IsValidSwarmMaxRetainedRuns(n int) bool {
+	return 0 <= n && n <= MaxUserSwarmMaxRetainedRuns
+}
+
 // IsValidBlobGCGraceHours reports whether n is a valid CAS blob GC grace window override in hours
 // (0 means use DefaultBlobGCGraceHours).
 func IsValidBlobGCGraceHours(n int) bool {
@@ -1570,6 +1660,19 @@ func IsValidCacheRetentionHours(n int) bool {
 // (0 means inherit DaemonConfig.Learning.PruneIdleEpochs; otherwise 10..1000).
 func IsValidPruneIdleEpochs(n int) bool {
 	return n == 0 || (10 <= n && n <= 1000)
+}
+
+// IsValidAutoTitleInterval reports whether n is a valid automatic session titling interval
+// (0 disables auto-titling; 1..MaxUserAutoTitleInterval updates on the 1st send and every N sends thereafter).
+func IsValidAutoTitleInterval(n int) bool {
+	return 0 <= n && n <= MaxUserAutoTitleInterval
+}
+
+// ShouldAutoTitleOnSendCount reports whether automatic session titling should trigger on
+// the 1-based chat sendCount for the given interval (0 disables auto-titling; interval=N
+// triggers on send counts 1, 1+N, 1+2N, ...).
+func ShouldAutoTitleOnSendCount(interval, sendCount int) bool {
+	return interval > 0 && sendCount >= 1 && (sendCount-1)%interval == 0
 }
 
 // EffectiveFlowSessionRetentionSec returns the effective flow session retention TTL in seconds.
@@ -1628,6 +1731,22 @@ func EffectiveSwarmRetentionSec(s UserSettings, cfg SwarmConfig) int64 {
 		return int64(s.SwarmRetentionHours) * 3600
 	}
 	return int64(DefaultSwarmRetentionHoursFor(cfg)) * 3600
+}
+
+// DefaultSwarmMaxRetainedRunsFor returns the baseline max retained swarm runs from cfg (or DefaultSwarmMaxRetainedRuns).
+func DefaultSwarmMaxRetainedRunsFor(cfg SwarmConfig) int {
+	if cfg.MaxRetainedRuns > 0 {
+		return cfg.MaxRetainedRuns
+	}
+	return DefaultSwarmMaxRetainedRuns
+}
+
+// EffectiveSwarmMaxRetainedRuns returns the effective maximum number of terminal swarm runs to retain.
+func EffectiveSwarmMaxRetainedRuns(s UserSettings, cfg SwarmConfig) int {
+	if s.SwarmMaxRetainedRuns > 0 {
+		return s.SwarmMaxRetainedRuns
+	}
+	return DefaultSwarmMaxRetainedRunsFor(cfg)
 }
 
 // EffectiveBlobGCGraceSec returns the effective unreferenced CAS blob GC grace period in seconds.
@@ -1760,6 +1879,9 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	if !IsValidSwarmRetentionHours(out.SwarmRetentionHours) {
 		out.SwarmRetentionHours = 0
 	}
+	if !IsValidSwarmMaxRetainedRuns(out.SwarmMaxRetainedRuns) {
+		out.SwarmMaxRetainedRuns = 0
+	}
 	if !IsValidBlobGCGraceHours(out.BlobGCGraceHours) {
 		out.BlobGCGraceHours = 0
 	}
@@ -1771,6 +1893,9 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidPruneIdleEpochs(out.PruneIdleEpochs) {
 		out.PruneIdleEpochs = 0
+	}
+	if !IsValidAutoTitleInterval(out.AutoTitleInterval) {
+		out.AutoTitleInterval = def.AutoTitleInterval
 	}
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for slot, ov := range s.FeatureModels {

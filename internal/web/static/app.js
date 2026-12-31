@@ -416,6 +416,15 @@
           if (typeof AceLab.renderFileDrawer === 'function') {
             AceLab.renderFileDrawer();
           }
+          return;
+        }
+        if (state.sideSessionOpen) {
+          if (typeof AceLab.closeSideSession === 'function') {
+            AceLab.closeSideSession();
+          } else {
+            state.sideSessionOpen = false;
+          }
+          return;
         }
         return;
       }
@@ -873,6 +882,9 @@
     }
     if (typeof AceLab.initResizableSidebars === 'function') {
       AceLab.initResizableSidebars();
+    }
+    if (typeof AceLab.initSideSessionResizer === 'function') {
+      AceLab.initSideSessionResizer();
     }
     wireEvents();
     AceLab.renderComposerActions();

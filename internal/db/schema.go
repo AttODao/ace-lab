@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 11
+const CurrentSchemaVersion = 12
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -601,4 +601,464 @@ CREATE TABLE IF NOT EXISTS session_create_idempotency (
 );
 CREATE INDEX IF NOT EXISTS idx_session_create_idempotency_session ON session_create_idempotency(session_id);
 CREATE INDEX IF NOT EXISTS idx_session_create_idempotency_hash_created ON session_create_idempotency(request_hash, created_at DESC);
+`
+
+// schemaV12TablesSQL creates the three v12 tables: the normalized CAS blob reference ledger
+// (blob_refs), the relational project-ownership index for sessions (session_project_tokens),
+// and the indexed auxiliary lookup for 1-2 rune search terms (event_short_tokens).
+const schemaV12TablesSQL = `
+CREATE TABLE IF NOT EXISTS blob_refs (
+    sha256     TEXT NOT NULL REFERENCES attachments(sha256) ON DELETE CASCADE,
+    owner_kind TEXT NOT NULL,
+    owner_id   TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (owner_kind, owner_id, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_blob_refs_sha256 ON blob_refs(sha256);
+
+CREATE TABLE IF NOT EXISTS session_project_tokens (
+    session_id   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    project_mono TEXT NOT NULL,
+    PRIMARY KEY (project_mono, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_project_tokens_session ON session_project_tokens(session_id);
+
+CREATE TABLE IF NOT EXISTS event_short_tokens (
+    token     TEXT NOT NULL,
+    event_seq INTEGER NOT NULL REFERENCES events(seq) ON DELETE CASCADE,
+    PRIMARY KEY (token, event_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_event_short_tokens_event_seq ON event_short_tokens(event_seq);
+`
+
+// schemaV12SessionProjectTokenTriggersSQL keeps session_project_tokens in lockstep with
+// sessions.primary_project_id, sessions.linked_project_ids, projects.monogram, and project
+// deletion for every insert, update, and delete, so raw-SQL session or project writers and
+// ON DELETE SET NULL foreign key actions can never leave stale project ownership behind.
+const schemaV12SessionProjectTokenTriggersSQL = `
+CREATE TRIGGER IF NOT EXISTS sessions_project_tokens_ai AFTER INSERT ON sessions
+BEGIN
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT NEW.id, COALESCE((SELECT p.monogram FROM projects p WHERE p.id = NEW.primary_project_id), 'GENERAL');
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT NEW.id, p.monogram
+    FROM json_each(CASE WHEN NEW.linked_project_ids IS NOT NULL
+                             AND json_valid(NEW.linked_project_ids)
+                             AND json_type(NEW.linked_project_ids) = 'array'
+                        THEN NEW.linked_project_ids ELSE '[]' END) j
+    JOIN projects p ON p.id = j.value;
+END;
+
+CREATE TRIGGER IF NOT EXISTS sessions_project_tokens_au AFTER UPDATE OF primary_project_id, linked_project_ids ON sessions
+WHEN NEW.primary_project_id IS NOT OLD.primary_project_id
+  OR NEW.linked_project_ids IS NOT OLD.linked_project_ids
+BEGIN
+    DELETE FROM session_project_tokens WHERE session_id = NEW.id;
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT NEW.id, COALESCE((SELECT p.monogram FROM projects p WHERE p.id = NEW.primary_project_id), 'GENERAL');
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT NEW.id, p.monogram
+    FROM json_each(CASE WHEN NEW.linked_project_ids IS NOT NULL
+                             AND json_valid(NEW.linked_project_ids)
+                             AND json_type(NEW.linked_project_ids) = 'array'
+                        THEN NEW.linked_project_ids ELSE '[]' END) j
+    JOIN projects p ON p.id = j.value;
+END;
+
+CREATE TRIGGER IF NOT EXISTS projects_project_tokens_au AFTER UPDATE OF monogram ON projects
+WHEN NEW.monogram IS NOT OLD.monogram
+BEGIN
+    DELETE FROM session_project_tokens WHERE project_mono = OLD.monogram;
+    -- A project renamed away from the reserved GENERAL monogram would otherwise strip the
+    -- GENERAL tokens of unassigned sessions, so re-seed them exactly like
+    -- projects_project_tokens_ad does before writing the renamed project's own tokens.
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT id, 'GENERAL' FROM sessions WHERE primary_project_id IS NULL;
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT s.id, NEW.monogram
+    FROM sessions s
+    WHERE s.primary_project_id = NEW.id
+       OR EXISTS (
+           SELECT 1
+           FROM json_each(CASE WHEN s.linked_project_ids IS NOT NULL
+                                    AND json_valid(s.linked_project_ids)
+                                    AND json_type(s.linked_project_ids) = 'array'
+                               THEN s.linked_project_ids ELSE '[]' END) j
+           WHERE j.value = NEW.id
+       );
+END;
+
+CREATE TRIGGER IF NOT EXISTS projects_project_tokens_ad AFTER DELETE ON projects
+BEGIN
+    DELETE FROM session_project_tokens WHERE project_mono = OLD.monogram;
+    INSERT OR IGNORE INTO session_project_tokens(session_id, project_mono)
+    SELECT id, 'GENERAL' FROM sessions WHERE primary_project_id IS NULL;
+END;
+`
+
+// schemaV12BlobRefsDeleteTriggersSQL keeps blob_refs free of stale rows for every blob-bearing
+// table, covering explicit row deletes as well as ON DELETE CASCADE session/run/event removals.
+const schemaV12BlobRefsDeleteTriggersSQL = `
+CREATE TRIGGER IF NOT EXISTS events_blob_refs_ad AFTER DELETE ON events
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'event' AND owner_id = CAST(OLD.seq AS TEXT);
+END;
+
+CREATE TRIGGER IF NOT EXISTS checkpoints_blob_refs_ad AFTER DELETE ON checkpoints
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'checkpoint' AND owner_id = OLD.session_id || '#' || OLD.turn_seq;
+END;
+
+CREATE TRIGGER IF NOT EXISTS flow_nodes_blob_refs_ad AFTER DELETE ON flow_nodes
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'flow_node' AND owner_id = OLD.run_id || '#' || OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompt_queue_blob_refs_ad AFTER DELETE ON prompt_queue
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'prompt_queue' AND owner_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS swarm_entries_blob_refs_ad AFTER DELETE ON swarm_entries
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'swarm_entry' AND owner_id = CAST(OLD.seq AS TEXT);
+END;
+
+CREATE TRIGGER IF NOT EXISTS swarm_members_blob_refs_ad AFTER DELETE ON swarm_members
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'swarm_member' AND owner_id = OLD.run_id || '#' || OLD.member_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompt_drafts_blob_refs_ad AFTER DELETE ON prompt_drafts
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'prompt_draft' AND owner_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS handoff_cards_blob_refs_ad AFTER DELETE ON handoff_cards
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'handoff_card' AND owner_id = OLD.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS knowledge_proposals_blob_refs_ad AFTER DELETE ON knowledge_proposals
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'knowledge_proposal' AND owner_id = OLD.id;
+END;
+`
+
+// schemaV12BlobRefsScalarTriggersSQL maintains blob_refs for tables whose blob references live
+// in scalar columns plus optional JSON payloads. Every inserted digest is prefix-normalized and
+// guarded by an attachments existence check so PRAGMA foreign_keys = ON never fails on dangling
+// references written by legacy fixtures or partially applied writes.
+const schemaV12BlobRefsScalarTriggersSQL = `
+CREATE TRIGGER IF NOT EXISTS events_blob_refs_ai AFTER INSERT ON events
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT h, 'event', CAST(NEW.seq AS TEXT), NEW.created_at
+    FROM (
+        SELECT lower(CASE WHEN NEW.payload_blob_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.payload_blob_sha256, 12)
+                          WHEN NEW.payload_blob_sha256 LIKE 'sha256:%' THEN substr(NEW.payload_blob_sha256, 8)
+                          ELSE NEW.payload_blob_sha256 END) AS h
+        WHERE NEW.payload_blob_sha256 IS NOT NULL
+        UNION
+        SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                          WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                          ELSE j.value END) AS h
+        FROM json_tree(CASE WHEN NEW.payload_json IS NOT NULL AND json_valid(NEW.payload_json)
+                            THEN NEW.payload_json ELSE '{}' END) j
+        WHERE j.type = 'text'
+    )
+    WHERE h IS NOT NULL AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = h);
+END;
+
+CREATE TRIGGER IF NOT EXISTS events_blob_refs_au AFTER UPDATE OF payload_blob_sha256, payload_json ON events
+WHEN NEW.payload_blob_sha256 IS NOT OLD.payload_blob_sha256 OR NEW.payload_json IS NOT OLD.payload_json
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'event' AND owner_id = CAST(NEW.seq AS TEXT);
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT h, 'event', CAST(NEW.seq AS TEXT), NEW.created_at
+    FROM (
+        SELECT lower(CASE WHEN NEW.payload_blob_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.payload_blob_sha256, 12)
+                          WHEN NEW.payload_blob_sha256 LIKE 'sha256:%' THEN substr(NEW.payload_blob_sha256, 8)
+                          ELSE NEW.payload_blob_sha256 END) AS h
+        WHERE NEW.payload_blob_sha256 IS NOT NULL
+        UNION
+        SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                          WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                          ELSE j.value END) AS h
+        FROM json_tree(CASE WHEN NEW.payload_json IS NOT NULL AND json_valid(NEW.payload_json)
+                            THEN NEW.payload_json ELSE '{}' END) j
+        WHERE j.type = 'text'
+    )
+    WHERE h IS NOT NULL AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = h);
+END;
+
+CREATE TRIGGER IF NOT EXISTS checkpoints_blob_refs_ai AFTER INSERT ON checkpoints
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT h, 'checkpoint', NEW.session_id || '#' || NEW.turn_seq, NEW.created_at
+    FROM (
+        SELECT lower(CASE WHEN NEW.visual_manifest_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.visual_manifest_sha256, 12)
+                          WHEN NEW.visual_manifest_sha256 LIKE 'sha256:%' THEN substr(NEW.visual_manifest_sha256, 8)
+                          ELSE NEW.visual_manifest_sha256 END) AS h
+        WHERE NEW.visual_manifest_sha256 IS NOT NULL
+        UNION
+        SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                          WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                          ELSE j.value END) AS h
+        FROM json_tree(CASE WHEN NEW.evidence_blob_hashes_json IS NOT NULL AND json_valid(NEW.evidence_blob_hashes_json)
+                            THEN NEW.evidence_blob_hashes_json ELSE '[]' END) j
+        WHERE j.type = 'text'
+    )
+    WHERE h IS NOT NULL AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = h);
+END;
+
+CREATE TRIGGER IF NOT EXISTS checkpoints_blob_refs_au AFTER UPDATE OF visual_manifest_sha256, evidence_blob_hashes_json ON checkpoints
+WHEN NEW.visual_manifest_sha256 IS NOT OLD.visual_manifest_sha256
+  OR NEW.evidence_blob_hashes_json IS NOT OLD.evidence_blob_hashes_json
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'checkpoint' AND owner_id = NEW.session_id || '#' || NEW.turn_seq;
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT h, 'checkpoint', NEW.session_id || '#' || NEW.turn_seq, NEW.created_at
+    FROM (
+        SELECT lower(CASE WHEN NEW.visual_manifest_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.visual_manifest_sha256, 12)
+                          WHEN NEW.visual_manifest_sha256 LIKE 'sha256:%' THEN substr(NEW.visual_manifest_sha256, 8)
+                          ELSE NEW.visual_manifest_sha256 END) AS h
+        WHERE NEW.visual_manifest_sha256 IS NOT NULL
+        UNION
+        SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                          WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                          ELSE j.value END) AS h
+        FROM json_tree(CASE WHEN NEW.evidence_blob_hashes_json IS NOT NULL AND json_valid(NEW.evidence_blob_hashes_json)
+                            THEN NEW.evidence_blob_hashes_json ELSE '[]' END) j
+        WHERE j.type = 'text'
+    )
+    WHERE h IS NOT NULL AND EXISTS (SELECT 1 FROM attachments a WHERE a.sha256 = h);
+END;
+
+CREATE TRIGGER IF NOT EXISTS flow_nodes_blob_refs_ai AFTER INSERT ON flow_nodes
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN NEW.visual_manifest_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.visual_manifest_sha256, 12)
+                      WHEN NEW.visual_manifest_sha256 LIKE 'sha256:%' THEN substr(NEW.visual_manifest_sha256, 8)
+                      ELSE NEW.visual_manifest_sha256 END),
+           'flow_node', NEW.run_id || '#' || NEW.id, NEW.updated_at
+    WHERE NEW.visual_manifest_sha256 IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN NEW.visual_manifest_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.visual_manifest_sha256, 12)
+                                      WHEN NEW.visual_manifest_sha256 LIKE 'sha256:%' THEN substr(NEW.visual_manifest_sha256, 8)
+                                      ELSE NEW.visual_manifest_sha256 END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS flow_nodes_blob_refs_au AFTER UPDATE OF visual_manifest_sha256 ON flow_nodes
+WHEN NEW.visual_manifest_sha256 IS NOT OLD.visual_manifest_sha256
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'flow_node' AND owner_id = NEW.run_id || '#' || NEW.id;
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN NEW.visual_manifest_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.visual_manifest_sha256, 12)
+                      WHEN NEW.visual_manifest_sha256 LIKE 'sha256:%' THEN substr(NEW.visual_manifest_sha256, 8)
+                      ELSE NEW.visual_manifest_sha256 END),
+           'flow_node', NEW.run_id || '#' || NEW.id, NEW.updated_at
+    WHERE NEW.visual_manifest_sha256 IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN NEW.visual_manifest_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.visual_manifest_sha256, 12)
+                                      WHEN NEW.visual_manifest_sha256 LIKE 'sha256:%' THEN substr(NEW.visual_manifest_sha256, 8)
+                                      ELSE NEW.visual_manifest_sha256 END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS swarm_entries_blob_refs_ai AFTER INSERT ON swarm_entries
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN NEW.payload_blob_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.payload_blob_sha256, 12)
+                      WHEN NEW.payload_blob_sha256 LIKE 'sha256:%' THEN substr(NEW.payload_blob_sha256, 8)
+                      ELSE NEW.payload_blob_sha256 END),
+           'swarm_entry', CAST(NEW.seq AS TEXT), NEW.created_at
+    WHERE NEW.payload_blob_sha256 IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN NEW.payload_blob_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.payload_blob_sha256, 12)
+                                      WHEN NEW.payload_blob_sha256 LIKE 'sha256:%' THEN substr(NEW.payload_blob_sha256, 8)
+                                      ELSE NEW.payload_blob_sha256 END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS swarm_entries_blob_refs_au AFTER UPDATE OF payload_blob_sha256 ON swarm_entries
+WHEN NEW.payload_blob_sha256 IS NOT OLD.payload_blob_sha256
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'swarm_entry' AND owner_id = CAST(NEW.seq AS TEXT);
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN NEW.payload_blob_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.payload_blob_sha256, 12)
+                      WHEN NEW.payload_blob_sha256 LIKE 'sha256:%' THEN substr(NEW.payload_blob_sha256, 8)
+                      ELSE NEW.payload_blob_sha256 END),
+           'swarm_entry', CAST(NEW.seq AS TEXT), NEW.created_at
+    WHERE NEW.payload_blob_sha256 IS NOT NULL
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN NEW.payload_blob_sha256 LIKE 'cas:sha256:%' THEN substr(NEW.payload_blob_sha256, 12)
+                                      WHEN NEW.payload_blob_sha256 LIKE 'sha256:%' THEN substr(NEW.payload_blob_sha256, 8)
+                                      ELSE NEW.payload_blob_sha256 END)
+      );
+END;
+`
+
+// schemaV12BlobRefsJSONTriggersSQL maintains blob_refs for tables whose blob references live
+// inside JSON documents. json_tree walks every nested text value, so array payloads
+// (attachment_hashes, spilled_blob_hashes_json) and object payloads (prompt_drafts,
+// handoff_cards) share one extraction shape; the attachments existence check keeps the ledger
+// foreign-key safe.
+const schemaV12BlobRefsJSONTriggersSQL = `
+CREATE TRIGGER IF NOT EXISTS prompt_queue_blob_refs_ai AFTER INSERT ON prompt_queue
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'prompt_queue', NEW.id, NEW.created_at
+    FROM json_tree(CASE WHEN NEW.attachment_hashes IS NOT NULL AND json_valid(NEW.attachment_hashes)
+                        THEN NEW.attachment_hashes ELSE '[]' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompt_queue_blob_refs_au AFTER UPDATE OF attachment_hashes ON prompt_queue
+WHEN NEW.attachment_hashes IS NOT OLD.attachment_hashes
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'prompt_queue' AND owner_id = NEW.id;
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'prompt_queue', NEW.id, NEW.created_at
+    FROM json_tree(CASE WHEN NEW.attachment_hashes IS NOT NULL AND json_valid(NEW.attachment_hashes)
+                        THEN NEW.attachment_hashes ELSE '[]' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS swarm_members_blob_refs_ai AFTER INSERT ON swarm_members
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'swarm_member', NEW.run_id || '#' || NEW.member_id, COALESCE(NEW.started_at, 0)
+    FROM json_tree(CASE WHEN NEW.spilled_blob_hashes_json IS NOT NULL AND json_valid(NEW.spilled_blob_hashes_json)
+                        THEN NEW.spilled_blob_hashes_json ELSE '[]' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS swarm_members_blob_refs_au AFTER UPDATE OF spilled_blob_hashes_json ON swarm_members
+WHEN NEW.spilled_blob_hashes_json IS NOT OLD.spilled_blob_hashes_json
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'swarm_member' AND owner_id = NEW.run_id || '#' || NEW.member_id;
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'swarm_member', NEW.run_id || '#' || NEW.member_id, COALESCE(NEW.started_at, 0)
+    FROM json_tree(CASE WHEN NEW.spilled_blob_hashes_json IS NOT NULL AND json_valid(NEW.spilled_blob_hashes_json)
+                        THEN NEW.spilled_blob_hashes_json ELSE '[]' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompt_drafts_blob_refs_ai AFTER INSERT ON prompt_drafts
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'prompt_draft', NEW.id, NEW.created_at
+    FROM json_tree(CASE WHEN NEW.payload_json IS NOT NULL AND json_valid(NEW.payload_json)
+                        THEN NEW.payload_json ELSE '{}' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS prompt_drafts_blob_refs_au AFTER UPDATE OF payload_json ON prompt_drafts
+WHEN NEW.payload_json IS NOT OLD.payload_json
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'prompt_draft' AND owner_id = NEW.id;
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'prompt_draft', NEW.id, NEW.created_at
+    FROM json_tree(CASE WHEN NEW.payload_json IS NOT NULL AND json_valid(NEW.payload_json)
+                        THEN NEW.payload_json ELSE '{}' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS handoff_cards_blob_refs_ai AFTER INSERT ON handoff_cards
+BEGIN
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'handoff_card', NEW.id, NEW.created_at
+    FROM json_tree(CASE WHEN NEW.card_json IS NOT NULL AND json_valid(NEW.card_json)
+                        THEN NEW.card_json ELSE '{}' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS handoff_cards_blob_refs_au AFTER UPDATE OF card_json ON handoff_cards
+WHEN NEW.card_json IS NOT OLD.card_json
+BEGIN
+    DELETE FROM blob_refs WHERE owner_kind = 'handoff_card' AND owner_id = NEW.id;
+    INSERT OR IGNORE INTO blob_refs(sha256, owner_kind, owner_id, created_at)
+    SELECT lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                      ELSE j.value END),
+           'handoff_card', NEW.id, NEW.created_at
+    FROM json_tree(CASE WHEN NEW.card_json IS NOT NULL AND json_valid(NEW.card_json)
+                        THEN NEW.card_json ELSE '{}' END) j
+    WHERE j.type = 'text'
+      AND EXISTS (
+          SELECT 1 FROM attachments a
+          WHERE a.sha256 = lower(CASE WHEN j.value LIKE 'cas:sha256:%' THEN substr(j.value, 12)
+                                      WHEN j.value LIKE 'sha256:%' THEN substr(j.value, 8)
+                                      ELSE j.value END)
+      );
+END;
 `

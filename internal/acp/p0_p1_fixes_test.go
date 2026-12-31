@@ -4719,3 +4719,1573 @@ func TestPopulatePersistedACPRefModelMismatchAndRegisterSessionLocked(t *testing
 			gotSID, gotFrozen, gotModel)
 	}
 }
+
+func TestRunTurnNeverMarksFlowWorkerSessionErrored(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 11, 0, 0, 0, time.UTC))
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		id         string
+		source     string
+		flowNodeID *string
+		wantState  string
+		wantErrSum bool
+	}{
+		{id: "s-flow-both", source: "flow", flowNodeID: strPtr("n1"), wantState: "running", wantErrSum: false},
+		{id: "s-flow-src-only", source: "flow", flowNodeID: nil, wantState: "running", wantErrSum: false},
+		{id: "s-flow-node-only", source: "web", flowNodeID: strPtr("n2"), wantState: "running", wantErrSum: false},
+		{id: "s-web-normal", source: "web", flowNodeID: nil, wantState: "errored", wantErrSum: true},
+		{id: "s-web-blank-node", source: "web", flowNodeID: strPtr("   "), wantState: "errored", wantErrSum: true},
+	}
+	for _, tc := range cases {
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID:                tc.id,
+			FlowNodeID:        tc.flowNodeID,
+			Title:             tc.id,
+			Source:            tc.source,
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      tmp,
+			RoleID:            "implementer",
+			EngineID:          "eng-stub",
+			ModelID:           "m1",
+			BehaviorProfileID: "default",
+			AttentionState:    "running",
+			UpdatedAt:         fc.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("InsertSession(%s): %v", tc.id, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ? WHERE id = ?;`,
+			"seeded-acp-ref-"+tc.id, "seeded-frozen-sha-"+tc.id, tc.id,
+		); err != nil {
+			t.Fatalf("seed acp_session_ref/frozen_prefix_sha256(%s): %v", tc.id, err)
+		}
+	}
+
+	const failMsg = "non-retryable transport failure"
+	drv := &stubInlineDriver{
+		promptErr: errors.New(failMsg),
+		clock:     fc,
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	for _, tc := range cases {
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    tc.id,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub"},
+			ModelID:      "m1",
+			WorktreePath: tmp,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", tc.id, err)
+		}
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: tc.id, TurnSeq: 1, UserPrompt: "go"}); err == nil {
+			t.Fatalf("expected RunTurn(%s) to fail", tc.id)
+		}
+	}
+
+	for _, tc := range cases {
+		var (
+			gotState     string
+			gotSummary   sql.NullString
+			gotACPRef    sql.NullString
+			gotFrozenSHA sql.NullString
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, attention_summary, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`,
+			tc.id,
+		).Scan(&gotState, &gotSummary, &gotACPRef, &gotFrozenSHA); err != nil {
+			t.Fatalf("query session %s: %v", tc.id, err)
+		}
+		if gotState != tc.wantState {
+			t.Errorf("session %s (source=%q flow_node_id=%v): attention_state = %q, want %q",
+				tc.id, tc.source, tc.flowNodeID, gotState, tc.wantState)
+		}
+		if tc.wantErrSum {
+			if !gotSummary.Valid || !strings.Contains(gotSummary.String, failMsg) {
+				t.Errorf("session %s: attention_summary = %+v, want non-null substring %q", tc.id, gotSummary, failMsg)
+			}
+		} else if gotSummary.Valid {
+			t.Errorf("session %s: attention_summary = %q, want NULL", tc.id, gotSummary.String)
+		}
+		if gotACPRef.Valid {
+			t.Errorf("session %s: acp_session_ref = %q, want NULL after failed turn", tc.id, gotACPRef.String)
+		}
+		if gotFrozenSHA.Valid {
+			t.Errorf("session %s: frozen_prefix_sha256 = %q, want NULL after failed turn", tc.id, gotFrozenSHA.String)
+		}
+	}
+}
+
+func TestRunTurnTimeoutStartsAfterSubprocessPermitAcquisition(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+	const turnTimeout = 30 * time.Second
+
+	hold0Entered, releaseHold0 := make(chan struct{}), make(chan struct{})
+	hold1Entered, releaseHold1 := make(chan struct{}), make(chan struct{})
+	queuedEntered, releaseQueued := make(chan struct{}), make(chan struct{})
+	timeoutEntered := make(chan struct{})
+	var queuedPromptDL, queuedErrBefore, queuedErrAfter atomic.Value
+	var mgr *WorkerManager
+
+	drivers := map[string]*funcDriver{
+		"s-hold-0": {
+			clock: fc,
+			onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				close(hold0Entered)
+				<-releaseHold0
+				return SessionPromptResult{Text: "hold0-ok", StopReason: "end_turn"}, nil
+			},
+		},
+		"s-hold-1": {
+			clock: fc,
+			onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				close(hold1Entered)
+				<-releaseHold1
+				return SessionPromptResult{Text: "hold1-ok", StopReason: "end_turn"}, nil
+			},
+		},
+		"s-queued": {
+			clock: fc,
+			onPrompt: func(pctx context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				if pctx.Err() != nil {
+					queuedErrBefore.Store(pctx.Err().Error())
+				} else {
+					queuedErrBefore.Store("")
+				}
+				if ms, err := mgr.getSession("s-queued"); err == nil {
+					ms.mu.Lock()
+					queuedPromptDL.Store(ms.turnDeadline)
+					ms.mu.Unlock()
+				}
+				close(queuedEntered)
+				<-releaseQueued
+				if pctx.Err() != nil {
+					queuedErrAfter.Store(pctx.Err().Error())
+				} else {
+					queuedErrAfter.Store("")
+				}
+				return SessionPromptResult{Text: "queued-ok", StopReason: "end_turn"}, nil
+			},
+		},
+		"s-timeout": {
+			clock: fc,
+			onPrompt: func(pctx context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				close(timeoutEntered)
+				<-pctx.Done()
+				return SessionPromptResult{}, pctx.Err()
+			},
+		},
+	}
+
+	mgr = NewWorkerManager(
+		WithClock(fc),
+		WithMaxConcurrentSubprocesses(2),
+		WithDriverFactory("stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			d, ok := drivers[cfg.SessionID]
+			if !ok {
+				return nil, fmt.Errorf("unexpected session %s", cfg.SessionID)
+			}
+			return d, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	for _, s := range []struct {
+		sid, eng string
+		depth    int
+	}{
+		{"s-hold-0", "eng-hold-0", 0},
+		{"s-hold-1", "eng-hold-1", 1},
+		{"s-queued", "eng-queued", 1},
+		{"s-timeout", "eng-timeout", 1},
+	} {
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID: s.sid, EngineID: s.eng, EngineSpec: config.EngineSpec{Kind: "stub"},
+			ModelID: "m1", Profile: defaultProfile(), WorktreePath: worktree,
+			RuntimeDir: runtimeDir, SubprocessDepth: s.depth,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", s.sid, err)
+		}
+	}
+
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	waitSignal := func(ch <-chan struct{}, label string) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+	waitWaiters := func(want int) {
+		t.Helper()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		tk := time.NewTicker(time.Millisecond)
+		defer tk.Stop()
+		for {
+			mgr.subprocSem.mu.Lock()
+			n := len(mgr.subprocSem.waiters)
+			mgr.subprocSem.mu.Unlock()
+			if n == want {
+				return
+			}
+			select {
+			case <-tk.C:
+			case <-timer.C:
+				t.Fatalf("timed out waiting for %d subprocess waiter(s), got %d", want, n)
+			}
+		}
+	}
+
+	hold0Done := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-hold-0", TurnSeq: 1, UserPrompt: "hold 0"})
+		hold0Done <- turnOut{res: res, err: err}
+	}()
+	waitSignal(hold0Entered, "hold0Entered")
+
+	hold1Done := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-hold-1", TurnSeq: 1, UserPrompt: "hold 1"})
+		hold1Done <- turnOut{res: res, err: err}
+	}()
+	waitSignal(hold1Entered, "hold1Entered")
+
+	// Semaphore saturated (2/2 permits in use); queue depth=1 turn with TurnTimeout=30s.
+	var queuedStartCalls atomic.Int32
+	queuedStartCh := make(chan time.Time, 2)
+	queuedDone := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID: "s-queued", TurnSeq: 1, UserPrompt: "queued task", TurnTimeout: turnTimeout,
+			OnTurnExecutionStart: func(dl time.Time) {
+				queuedStartCalls.Add(1)
+				queuedStartCh <- dl
+			},
+		})
+		queuedDone <- turnOut{res: res, err: err}
+	}()
+	waitWaiters(1)
+
+	// Advance clock by 3x TurnTimeout while queued; must NOT time out or fire OnTurnExecutionStart.
+	fc.Advance(3 * turnTimeout)
+	select {
+	case out := <-queuedDone:
+		t.Fatalf("queued turn returned prematurely while waiting for permit: res=%+v err=%v", out.res, out.err)
+	case dl := <-queuedStartCh:
+		t.Fatalf("OnTurnExecutionStart fired prematurely while queued with deadline=%v", dl)
+	default:
+	}
+	if got := queuedStartCalls.Load(); got != 0 {
+		t.Fatalf("OnTurnExecutionStart called %d time(s) while queued, want 0", got)
+	}
+	mgr.subprocSem.mu.Lock()
+	stillWaiting := len(mgr.subprocSem.waiters)
+	mgr.subprocSem.mu.Unlock()
+	if stillWaiting != 1 {
+		t.Fatalf("subprocess waiters after queued clock advance = %d, want 1", stillWaiting)
+	}
+
+	// Release holder 1; s-queued acquires permit, fires OnTurnExecutionStart, and completes cleanly.
+	wantQueuedDL := fc.Now().Add(turnTimeout)
+	close(releaseHold1)
+	if out := <-hold1Done; out.err != nil {
+		t.Fatalf("s-hold-1 RunTurn failed: %v", out.err)
+	}
+	startTimer := time.NewTimer(5 * time.Second)
+	var gotQueuedDL time.Time
+	select {
+	case gotQueuedDL = <-queuedStartCh:
+		startTimer.Stop()
+	case <-startTimer.C:
+		t.Fatal("timed out waiting for s-queued OnTurnExecutionStart after permit release")
+	}
+	if queuedStartCalls.Load() != 1 || gotQueuedDL.IsZero() || !gotQueuedDL.Equal(wantQueuedDL) {
+		t.Fatalf("OnTurnExecutionStart = (calls=%d dl=%v), want (1, %v)", queuedStartCalls.Load(), gotQueuedDL, wantQueuedDL)
+	}
+	waitSignal(queuedEntered, "queuedEntered")
+	if storedDL, _ := queuedPromptDL.Load().(time.Time); !storedDL.Equal(wantQueuedDL) {
+		t.Fatalf("ms.turnDeadline during execution = %v, want %v", storedDL, wantQueuedDL)
+	}
+
+	fc.Advance(20 * time.Second)
+	close(releaseQueued)
+	if out := <-queuedDone; out.err != nil || out.res.AssistantText != "queued-ok" {
+		t.Fatalf("s-queued RunTurn = (%q, %v), want (\"queued-ok\", nil)", out.res.AssistantText, out.err)
+	}
+	if e, _ := queuedErrBefore.Load().(string); e != "" {
+		t.Fatalf("s-queued prompt ctx err on entry = %q, want empty", e)
+	}
+	if e, _ := queuedErrAfter.Load().(string); e != "" {
+		t.Fatalf("s-queued prompt ctx err after 20s = %q, want empty", e)
+	}
+
+	close(releaseHold0)
+	if out := <-hold0Done; out.err != nil {
+		t.Fatalf("s-hold-0 RunTurn failed: %v", out.err)
+	}
+
+	// Exceeding TurnTimeout AFTER acquiring a permit must return context.DeadlineExceeded.
+	timeoutStartCh := make(chan time.Time, 1)
+	timeoutDone := make(chan turnOut, 1)
+	wantTimeoutDL := fc.Now().Add(turnTimeout)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID: "s-timeout", TurnSeq: 1, UserPrompt: "exceed post-permit timeout", TurnTimeout: turnTimeout,
+			OnTurnExecutionStart: func(dl time.Time) { timeoutStartCh <- dl },
+		})
+		timeoutDone <- turnOut{res: res, err: err}
+	}()
+	waitSignal(timeoutEntered, "timeoutEntered")
+	if gotDL := <-timeoutStartCh; gotDL.IsZero() || !gotDL.Equal(wantTimeoutDL) {
+		t.Fatalf("s-timeout OnTurnExecutionStart deadline = %v, want %v", gotDL, wantTimeoutDL)
+	}
+	fc.Advance(turnTimeout)
+	timeoutTimer := time.NewTimer(5 * time.Second)
+	defer timeoutTimer.Stop()
+	var timeoutOut turnOut
+	select {
+	case timeoutOut = <-timeoutDone:
+	case <-timeoutTimer.C:
+		t.Fatal("timed out waiting for s-timeout RunTurn to return DeadlineExceeded")
+	}
+	if !errors.Is(timeoutOut.err, context.DeadlineExceeded) || errors.Is(timeoutOut.err, context.Canceled) {
+		t.Fatalf("s-timeout RunTurn err = %v, want context.DeadlineExceeded (not Canceled)", timeoutOut.err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("parent ctx unexpectedly done: %v", ctx.Err())
+	}
+}
+
+// countSteerQueueFiles returns how many unconsumed <acpSessionID>.queue artifacts remain
+// under steerDir. It is the leak assertion for the StopSession / Steer atomicity tests.
+func countSteerQueueFiles(t *testing.T, steerDir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(steerDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		t.Fatalf("read steer dir %s: %v", steerDir, err)
+	}
+	n := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".queue") {
+			n++
+		}
+	}
+	return n
+}
+
+// Wave 2: the SIGTERM grace must stay strictly below the StopSession SLA so a worker that
+// ignores SIGTERM is still escalated to SIGKILL and reaped inside the documented 2.5s budget.
+func TestWave2SIGTERMGraceStrictlyBelowStopSLA(t *testing.T) {
+	if DefaultSIGTERMGrace <= 0 {
+		t.Fatalf("DefaultSIGTERMGrace = %v, want > 0", DefaultSIGTERMGrace)
+	}
+	if DefaultStopSLA <= 0 {
+		t.Fatalf("DefaultStopSLA = %v, want > 0", DefaultStopSLA)
+	}
+	if !(DefaultSIGTERMGrace < DefaultStopSLA) {
+		t.Fatalf("DefaultSIGTERMGrace = %v, want strictly less than DefaultStopSLA = %v", DefaultSIGTERMGrace, DefaultStopSLA)
+	}
+	// The remaining budget has to cover SIGKILL escalation plus reap, not just the grace.
+	if slack := DefaultStopSLA - DefaultSIGTERMGrace; slack < 200*time.Millisecond {
+		t.Fatalf("StopSession slack after SIGTERM grace = %v, want >= 200ms for SIGKILL escalation and reap", slack)
+	}
+}
+
+// Wave 2: TurnController step budget, one-shot 80% advisory, fail-closed exhaustion,
+// exempt swarm board tools, soft-deadline pre-warning plus wrap-up gate, and monotonic
+// high-water usage accounting must all agree.
+func TestWave2TurnControllerBudgetWarnExhaustExemptWrapUpAndUsage(t *testing.T) {
+	base := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+	now := base
+	ctl := NewTurnController(TurnBudget{
+		MaxToolSteps:  5,
+		Deadline:      base.Add(100 * time.Second),
+		WrapUpMargin:  20 * time.Second,
+		IsSwarmWorker: true,
+		Now:           func() time.Time { return now },
+	})
+
+	// BudgetActive is gated on IsSwarmWorker; a non-worker turn must never be gated.
+	idle := NewTurnController(TurnBudget{MaxToolSteps: 5, Deadline: base.Add(100 * time.Second), WrapUpMargin: 20 * time.Second})
+	if idle.BudgetActive() {
+		t.Fatal("BudgetActive() = true for a non-swarm-worker turn, want false")
+	}
+	if !ctl.BudgetActive() {
+		t.Fatal("BudgetActive() = false for a swarm worker with a step budget, want true")
+	}
+	if got := ctl.EffectiveMaxSteps(false); got != 5 {
+		t.Fatalf("EffectiveMaxSteps(false) = %d, want 5", got)
+	}
+
+	// Steps 1..3 charge silently: 3 of 5 is below the 4/5 (80%) advisory threshold and is
+	// not the final step.
+	for i := 1; i <= 3; i++ {
+		allowed, reason := ctl.CheckToolStep("ace_shell")
+		if !allowed {
+			t.Fatalf("CheckToolStep step %d denied: %s", i, reason)
+		}
+		if got := ctl.ToolSteps(); got != i {
+			t.Fatalf("ToolSteps after step %d = %d, want %d", i, got, i)
+		}
+		if notices := ctl.TakeNotices(); len(notices) != 0 {
+			t.Fatalf("unexpected notices after step %d: %v", i, notices)
+		}
+	}
+
+	// Step 4 crosses the 80% threshold AND is the final step: both advisories fire exactly once.
+	if allowed, reason := ctl.CheckToolStep("ace_shell"); !allowed {
+		t.Fatalf("CheckToolStep step 4 denied: %s", reason)
+	}
+	notices := ctl.TakeNotices()
+	if len(notices) != 2 {
+		t.Fatalf("notices after step 4 = %v, want 2 (80%% advisory + final-step advisory)", notices)
+	}
+	if !strings.Contains(notices[0], "4 of 5 tool steps used") {
+		t.Fatalf("80%% advisory = %q, want it to report 4 of 5 tool steps", notices[0])
+	}
+	if !strings.Contains(notices[1], "1 final step remaining") {
+		t.Fatalf("final-step advisory = %q, want it to report one remaining step", notices[1])
+	}
+	if again := ctl.TakeNotices(); len(again) != 0 {
+		t.Fatalf("TakeNotices is not one-shot: second drain returned %v", again)
+	}
+
+	// Step 5 is the last permitted step.
+	if allowed, reason := ctl.CheckToolStep("ace_shell"); !allowed {
+		t.Fatalf("CheckToolStep step 5 denied: %s", reason)
+	}
+	// Step 6 is fail-closed: the budget is spent and no further charge is recorded.
+	allowed, reason := ctl.CheckToolStep("ace_shell")
+	if allowed {
+		t.Fatal("CheckToolStep past budget allowed, want fail-closed denial")
+	}
+	if !strings.Contains(reason, "max_tool_steps (5) reached") {
+		t.Fatalf("exhaustion reason = %q, want it to report max_tool_steps (5) reached", reason)
+	}
+	if got := ctl.ToolSteps(); got != 5 {
+		t.Fatalf("ToolSteps after denial = %d, want 5 (denied calls must not be charged)", got)
+	}
+
+	// Exempt swarm board tools stay allowed after exhaustion, are never charged, and match
+	// both the bare and MCP-namespaced spellings.
+	for _, tool := range []string{"ace_swarm_post", "ace_swarm_board", "mcp__swarm__ace_swarm_post", "MCP__SWARM__ACE_SWARM_BOARD"} {
+		ok, why := ctl.CheckToolStep(tool)
+		if !ok {
+			t.Fatalf("exempt tool %q denied after exhaustion: %s", tool, why)
+		}
+	}
+	if got := ctl.ToolSteps(); got != 5 {
+		t.Fatalf("ToolSteps after exempt tools = %d, want 5 (exempt tools are never charged)", got)
+	}
+
+	// Soft deadline: 55s of the 100s budget consumed leaves 45s, still outside the 2x
+	// pre-warning window (40s), so nothing fires yet.
+	now = base.Add(55 * time.Second)
+	if triggered, rem := ctl.CheckSoftDeadline(now); triggered || rem != 0 {
+		t.Fatalf("CheckSoftDeadline at 45s remaining = (%v, %d), want (false, 0)", triggered, rem)
+	}
+	if ctl.InWrapUp() {
+		t.Fatal("InWrapUp() = true at 45s remaining, want false")
+	}
+	if n := ctl.TakeNotices(); len(n) != 0 {
+		t.Fatalf("unexpected notices at 45s remaining: %v", n)
+	}
+
+	// 65s consumed leaves 35s: inside the 2x pre-warning window but above the wrap-up
+	// margin, so a one-shot pre-warning is queued and wrap-up has NOT opened.
+	now = base.Add(65 * time.Second)
+	if triggered, rem := ctl.CheckSoftDeadline(now); triggered || rem != 0 {
+		t.Fatalf("CheckSoftDeadline at 35s remaining = (%v, %d), want (false, 0)", triggered, rem)
+	}
+	if ctl.InWrapUp() {
+		t.Fatal("InWrapUp() = true at 35s remaining, want false")
+	}
+	preWarn := ctl.TakeNotices()
+	if len(preWarn) != 1 || !strings.Contains(preWarn[0], "~35s remaining") {
+		t.Fatalf("soft-deadline pre-warning = %v, want one notice reporting ~35s remaining", preWarn)
+	}
+	if again := ctl.TakeNotices(); len(again) != 0 {
+		t.Fatalf("soft-deadline pre-warning is not one-shot: second drain returned %v", again)
+	}
+
+	// 85s consumed leaves 15s: the wrap-up window is open and every non-exempt tool is
+	// denied with the wrap-up reason, while ace_swarm_post remains allowed.
+	now = base.Add(85 * time.Second)
+	triggered, rem := ctl.CheckSoftDeadline(now)
+	if !triggered || rem != 15 {
+		t.Fatalf("CheckSoftDeadline at 15s remaining = (%v, %d), want (true, 15)", triggered, rem)
+	}
+	if !ctl.InWrapUp() {
+		t.Fatal("InWrapUp() = false after the wrap-up gate fired")
+	}
+	if allowed, why := ctl.CheckToolStep("ace_edit"); allowed {
+		t.Fatalf("CheckToolStep in wrap-up allowed ace_edit (reason %q), want denial", why)
+	} else if !strings.Contains(why, "time budget wrap-up (15s remaining)") {
+		t.Fatalf("wrap-up denial reason = %q, want it to report the wrap-up window", why)
+	}
+	if allowed, why := ctl.CheckToolStep("ace_swarm_post"); !allowed {
+		t.Fatalf("ace_swarm_post denied during wrap-up: %s", why)
+	}
+	if !ctl.IsWrapUpAllowedTool("ace_swarm_post") || !ctl.IsWrapUpAllowedTool("mcp__swarm__ace_swarm_post") {
+		t.Fatal("IsWrapUpAllowedTool rejected ace_swarm_post (bare or namespaced), want allowed")
+	}
+	if ctl.IsWrapUpAllowedTool("ace_swarm_board") {
+		t.Fatal("IsWrapUpAllowedTool accepted ace_swarm_board during wrap-up, want denied")
+	}
+
+	// Monotonic high-water usage: additive reports accumulate, and zero, negative,
+	// duplicated, or out-of-order reports can never move the totals backwards.
+	tot := ctl.RecordUsage(100, 40, 10, 0.5)
+	want := TurnUsageTotals{InputTokens: 100, OutputTokens: 40, CachedReadTokens: 10, TotalTokens: 140, CostUSD: 0.5}
+	if tot != want {
+		t.Fatalf("RecordUsage after first report = %+v, want %+v", tot, want)
+	}
+	tot = ctl.RecordUsage(50, 10, 5, 0.25)
+	want = TurnUsageTotals{InputTokens: 150, OutputTokens: 50, CachedReadTokens: 15, TotalTokens: 200, CostUSD: 0.75}
+	if tot != want {
+		t.Fatalf("RecordUsage after second report = %+v, want %+v", tot, want)
+	}
+	if tot.TotalTokens != tot.InputTokens+tot.OutputTokens {
+		t.Fatalf("TotalTokens = %d, want InputTokens+OutputTokens = %d", tot.TotalTokens, tot.InputTokens+tot.OutputTokens)
+	}
+	tot = ctl.RecordUsage(-500, -500, -500, -9.0)
+	if tot != want {
+		t.Fatalf("RecordUsage with negative deltas regressed to %+v, want %+v", tot, want)
+	}
+	tot = ctl.RecordUsage(0, 0, 0, 0)
+	if tot != want {
+		t.Fatalf("RecordUsage with zero deltas changed totals to %+v, want %+v", tot, want)
+	}
+	if snap := ctl.Usage(); snap != want {
+		t.Fatalf("Usage() = %+v, want %+v (must match the last reconciled totals)", snap, want)
+	}
+
+	// ResetSteps clears the step budget and its one-shot advisories for a retried attempt
+	// while preserving the turn's usage totals.
+	ctl.ResetSteps()
+	if got := ctl.ToolSteps(); got != 0 {
+		t.Fatalf("ToolSteps after ResetSteps = %d, want 0", got)
+	}
+	if got := ctl.Usage(); got != want {
+		t.Fatalf("Usage() after ResetSteps = %+v, want %+v (usage must survive a retry)", got, want)
+	}
+	if allowed, reason := ctl.CheckToolStep("ace_shell"); allowed {
+		t.Fatal("CheckToolStep allowed a step while the wrap-up window is still open, want denial")
+	} else if !strings.Contains(reason, "time budget wrap-up") {
+		t.Fatalf("post-reset denial reason = %q, want the wrap-up window to still gate the turn", reason)
+	}
+}
+
+// Wave 2: StopSession and Steer are serialized by ms.steerMu, so once the stop window is
+// open a concurrent Steer aborts with ErrSessionStopping instead of inserting a rogue
+// prompt_queue row or writing an orphaned .queue file after the driver was detached.
+func TestWave2ConcurrentStopSessionVsSteerAtomicity(t *testing.T) {
+	ctx := context.Background()
+	prof := defaultProfile()
+
+	t.Run("steer-during-open-stop-window", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 2, 3, 0, 0, 0, time.UTC))
+		store, bs := openACPStore(t, base, fc)
+		steerDir := filepath.Join(runtimeDir, "steer")
+		sid := "s-w2-stop-window"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		promptEntered := make(chan struct{})
+		releasePrompt := make(chan struct{})
+		driverTouched := make(chan struct{})
+		var promptOnce, touchOnce sync.Once
+		drv := &funcDriver{
+			clock: fc,
+			onSteer: func(sctx context.Context, acpSID, text string) (bool, error) {
+				if err := EnqueueSteer(sctx, steerDir, acpSID, text); err != nil {
+					return false, err
+				}
+				return true, nil
+			},
+			onCancel: func(string) error {
+				touchOnce.Do(func() { close(driverTouched) })
+				return nil
+			},
+			onClose: func() { touchOnce.Do(func() { close(driverTouched) }) },
+			onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				promptOnce.Do(func() { close(promptEntered) })
+				<-releasePrompt
+				return SessionPromptResult{Text: "canceled", StopReason: "cancelled"}, nil
+			},
+		}
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+			ModelID:      "m1",
+			Profile:      prof,
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			SteerDir:     steerDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		turnDone := make(chan error, 1)
+		go func() {
+			_, terr := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "work"})
+			turnDone <- terr
+		}()
+		select {
+		case <-promptEntered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("turn never reached the prompt")
+		}
+
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- mgr.StopSession(ctx, sid) }()
+
+		// StopSession opens the stop window and detaches the driver BEFORE it touches the
+		// driver, so observing the driver teardown proves the window is already open.
+		select {
+		case <-driverTouched:
+		case <-time.After(10 * time.Second):
+			t.Fatal("StopSession never reached driver teardown")
+		}
+
+		dr, serr := mgr.Steer(ctx, sid, "steer during stop")
+		if !errors.Is(serr, ErrSessionStopping) {
+			t.Fatalf("Steer during the stop window = (%+v, %v), want ErrSessionStopping", dr, serr)
+		}
+		if dr.Mode != "" || dr.QueueID != "" {
+			t.Fatalf("Steer during the stop window returned a delivery result %+v, want the zero value", dr)
+		}
+
+		var rows int
+		if err := store.Reader().QueryRow(`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sid).Scan(&rows); err != nil {
+			t.Fatalf("count prompt_queue rows: %v", err)
+		}
+		if rows != 0 {
+			t.Fatalf("prompt_queue rows during the stop window = %d, want 0 (rogue insert)", rows)
+		}
+		if leaked := countSteerQueueFiles(t, steerDir); leaked != 0 {
+			t.Fatalf("leaked .queue files during the stop window = %d, want 0", leaked)
+		}
+
+		close(releasePrompt)
+		select {
+		case serr := <-stopDone:
+			if serr != nil {
+				t.Fatalf("StopSession returned %v, want nil", serr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("StopSession never returned after the turn unwound")
+		}
+		select {
+		case terr := <-turnDone:
+			// StopSession cancels the turn context, so context.Canceled is the expected outcome.
+			if terr != nil && !errors.Is(terr, context.Canceled) {
+				t.Fatalf("RunTurn returned %v after the stop, want nil or context.Canceled", terr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("RunTurn never returned after the stop")
+		}
+		if leaked := countSteerQueueFiles(t, steerDir); leaked != 0 {
+			t.Fatalf("leaked .queue files after StopSession = %d, want 0", leaked)
+		}
+	})
+
+	t.Run("concurrent-stop-and-steer-storm", func(t *testing.T) {
+		const iterations = 4
+		const steerers = 8
+
+		for iter := 0; iter < iterations; iter++ {
+			base, runtimeDir, worktree := newIsolatedEnv(t)
+			fc := config.NewFakeClock(time.Date(2026, 12, 2, 4, iter, 0, 0, time.UTC))
+			store, bs := openACPStore(t, base, fc)
+			steerDir := filepath.Join(runtimeDir, "steer")
+			sid := fmt.Sprintf("s-w2-storm-%d", iter)
+			seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+			promptEntered := make(chan struct{})
+			var promptOnce sync.Once
+			drv := &funcDriver{
+				clock: fc,
+				onSteer: func(sctx context.Context, acpSID, text string) (bool, error) {
+					if err := EnqueueSteer(sctx, steerDir, acpSID, text); err != nil {
+						return false, err
+					}
+					return true, nil
+				},
+				onPrompt: func(pctx context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+					promptOnce.Do(func() { close(promptEntered) })
+					<-pctx.Done()
+					return SessionPromptResult{Text: "cancelled", StopReason: "cancelled"}, nil
+				},
+			}
+			mgr := NewWorkerManager(
+				WithStore(store),
+				WithBlobStore(bs),
+				WithClock(fc),
+				WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+					return drv, nil
+				}),
+			)
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID:    sid,
+				EngineID:     "eng-stub",
+				EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+				ModelID:      "m1",
+				Profile:      prof,
+				WorktreePath: worktree,
+				RuntimeDir:   runtimeDir,
+				SteerDir:     steerDir,
+			}); err != nil {
+				t.Fatalf("iter %d: RegisterSession(%s): %v", iter, sid, err)
+			}
+
+			turnDone := make(chan error, 1)
+			go func() {
+				_, terr := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "work"})
+				turnDone <- terr
+			}()
+			select {
+			case <-promptEntered:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iter %d: turn never reached the prompt", iter)
+			}
+
+			var (
+				ledgerMu     sync.Mutex
+				stopFinished bool
+				queueResults int
+				rogueQueue   int
+				badErrors    []error
+			)
+			var wg sync.WaitGroup
+			for i := 0; i < steerers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					dr, serr := mgr.Steer(ctx, sid, "concurrent steer")
+					ledgerMu.Lock()
+					defer ledgerMu.Unlock()
+					switch {
+					case serr == nil && dr.Mode == "queue":
+						// A queue insert is only legitimate once the stop window has closed.
+						if !stopFinished {
+							rogueQueue++
+						}
+						queueResults++
+					case serr != nil && !errors.Is(serr, ErrSessionStopping):
+						badErrors = append(badErrors, serr)
+					}
+				}()
+			}
+
+			if serr := mgr.StopSession(ctx, sid); serr != nil {
+				t.Fatalf("iter %d: StopSession returned %v, want nil", iter, serr)
+			}
+			ledgerMu.Lock()
+			stopFinished = true
+			ledgerMu.Unlock()
+
+			wg.Wait()
+			select {
+			case terr := <-turnDone:
+				// StopSession cancels the turn context, so context.Canceled is the expected outcome.
+				if terr != nil && !errors.Is(terr, context.Canceled) {
+					t.Fatalf("iter %d: RunTurn returned %v after the stop, want nil or context.Canceled", iter, terr)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("iter %d: RunTurn never returned after the stop", iter)
+			}
+
+			if len(badErrors) > 0 {
+				t.Fatalf("iter %d: unexpected Steer errors during the storm: %v", iter, badErrors)
+			}
+			if rogueQueue != 0 {
+				t.Fatalf("iter %d: %d rogue prompt_queue inserts while the stop window was open, want 0", iter, rogueQueue)
+			}
+
+			var rows int
+			if err := store.Reader().QueryRow(`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sid).Scan(&rows); err != nil {
+				t.Fatalf("iter %d: count prompt_queue rows: %v", iter, err)
+			}
+			if rows != queueResults {
+				t.Fatalf("iter %d: prompt_queue rows = %d, want %d (exactly the queue-mode Steer results)", iter, rows, queueResults)
+			}
+			if leaked := countSteerQueueFiles(t, steerDir); leaked != 0 {
+				t.Fatalf("iter %d: leaked .queue files after StopSession = %d, want 0", iter, leaked)
+			}
+		}
+	})
+}
+
+// TestOpenAIHTTPActModeOrderedParallelGroupBatching proves that in Act mode a mixed
+// batch [ace_search, ace_read, ace_search, ace_edit] executes the three read/search
+// calls genuinely concurrently (barrier-synchronized, zero sleeps) while ace_edit acts
+// as a strict ordering barrier that only starts after all three finished, and that the
+// tool messages sent back to the model keep the exact original call order.
+func TestOpenAIHTTPActModeOrderedParallelGroupBatching(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 9, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var reqMu sync.Mutex
+	var reqs []capturedOpenAIReq
+	var callIdx atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqMu.Lock()
+		reqs = append(reqs, creq)
+		reqMu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if callIdx.Add(1) == 1 {
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"tool_calls": []any{
+						map[string]any{"index": 0, "id": "call_act_0", "type": "function", "function": map[string]any{"name": "ace_search", "arguments": "{\"query\":\"foo\"}"}},
+						map[string]any{"index": 1, "id": "call_act_1", "type": "function", "function": map[string]any{"name": "ace_read", "arguments": "{\"path\":\"a.go\"}"}},
+						map[string]any{"index": 2, "id": "call_act_2", "type": "function", "function": map[string]any{"name": "ace_search", "arguments": "{\"query\":\"bar\"}"}},
+						map[string]any{"index": 3, "id": "call_act_3", "type": "function", "function": map[string]any{"name": "ace_edit", "arguments": "{\"path\":\"a.go\"}"}},
+					},
+				}, "finish_reason": "tool_calls"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+			return
+		}
+		writeOpenAISSEChunk(t, w, flusher, map[string]any{
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "act-batch-done"}, "finish_reason": "stop"}},
+		})
+		writeOpenAISSEDone(t, w, flusher)
+	}))
+	defer srv.Close()
+
+	// The three read/search calls rendezvous on a closed-channel barrier: none of them can
+	// return until all three are simultaneously in flight, so any serialization deadlocks
+	// into the turn context deadline instead of passing silently.
+	readRelease := make(chan struct{})
+	var startedReads atomic.Int32
+	var finishedReads atomic.Int32
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var editSawReadsInFlight atomic.Int32
+	var editStartedEarly atomic.Bool
+	var orderMu sync.Mutex
+	var order []string
+
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(tctx context.Context, _, _, toolName string, rawArgs json.RawMessage) (mcp.CallToolResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if toolName == "ace_edit" {
+				if finishedReads.Load() != 3 {
+					editStartedEarly.Store(true)
+				}
+				editSawReadsInFlight.Store(inFlight.Load() - 1)
+				inFlight.Add(-1)
+				orderMu.Lock()
+				order = append(order, "start:ace_edit", "end:ace_edit")
+				orderMu.Unlock()
+				return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result:ace_edit"}}}, nil
+			}
+			orderMu.Lock()
+			order = append(order, "start:"+toolName)
+			orderMu.Unlock()
+			if startedReads.Add(1) == 3 {
+				close(readRelease)
+			}
+			select {
+			case <-readRelease:
+			case <-tctx.Done():
+				inFlight.Add(-1)
+				return mcp.CallToolResult{}, tctx.Err()
+			}
+			inFlight.Add(-1)
+			finishedReads.Add(1)
+			orderMu.Lock()
+			order = append(order, "end:"+toolName)
+			orderMu.Unlock()
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "result:" + toolName + ":" + string(rawArgs)}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "s-openai-act-batch",
+		EngineID:     "openai-act-batch",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+		ModelID:      "m-act-batch",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-openai-act-batch", TurnSeq: 1, UserPrompt: "search then edit"})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.AssistantText != "act-batch-done" || res.ToolCalls != 4 {
+		t.Fatalf("TurnResult = (%q, tools=%d), want (act-batch-done, 4)", res.AssistantText, res.ToolCalls)
+	}
+	if got := maxInFlight.Load(); got != 3 {
+		t.Fatalf("max concurrent read/search tools = %d, want 3 (proves the 3-call group ran concurrently)", got)
+	}
+	if editStartedEarly.Load() {
+		t.Fatalf("ace_edit started before all 3 read/search calls finished (finished=%d)", finishedReads.Load())
+	}
+	if got := editSawReadsInFlight.Load(); got != 0 {
+		t.Fatalf("read/search calls still in flight when ace_edit started = %d, want 0", got)
+	}
+	orderMu.Lock()
+	gotOrder := append([]string(nil), order...)
+	orderMu.Unlock()
+	if len(gotOrder) != 8 {
+		t.Fatalf("execution order length = %d, want 8 (%v)", len(gotOrder), gotOrder)
+	}
+	wantTail := []string{"start:ace_edit", "end:ace_edit"}
+	if !reflect.DeepEqual(gotOrder[6:], wantTail) {
+		t.Fatalf("ace_edit did not run strictly last: order = %v, want tail %v", gotOrder, wantTail)
+	}
+	readStarts, readEnds := 0, 0
+	for _, ev := range gotOrder[:6] {
+		switch {
+		case strings.HasPrefix(ev, "start:"):
+			readStarts++
+		case strings.HasPrefix(ev, "end:"):
+			readEnds++
+		}
+	}
+	if readStarts != 3 || readEnds != 3 {
+		t.Fatalf("read/search start/end counts = (%d, %d), want (3, 3) from %v", readStarts, readEnds, gotOrder)
+	}
+
+	reqMu.Lock()
+	gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+	reqMu.Unlock()
+	if len(gotReqs) != 2 {
+		t.Fatalf("HTTP calls = %d, want 2", len(gotReqs))
+	}
+	var toolIDs, toolContents []string
+	for _, m := range gotReqs[1].Messages {
+		if mustUnmarshalJSONString(t, m["role"]) == "tool" {
+			toolIDs = append(toolIDs, mustUnmarshalJSONString(t, m["tool_call_id"]))
+			toolContents = append(toolContents, mustUnmarshalJSONString(t, m["content"]))
+		}
+	}
+	wantIDs := []string{"call_act_0", "call_act_1", "call_act_2", "call_act_3"}
+	if !reflect.DeepEqual(toolIDs, wantIDs) {
+		t.Fatalf("tool message order = %v, want %v", toolIDs, wantIDs)
+	}
+	wantContents := []string{
+		"result:ace_search:{\"query\":\"foo\"}",
+		"result:ace_read:{\"path\":\"a.go\"}",
+		"result:ace_search:{\"query\":\"bar\"}",
+		"result:ace_edit",
+	}
+	if !reflect.DeepEqual(toolContents, wantContents) {
+		t.Fatalf("tool message contents = %v, want %v", toolContents, wantContents)
+	}
+}
+
+// TestIsParallelSafeOpenAIToolMatrix pins the parallel-safety classification that drives
+// ordered parallel-group batching in both Ask/Plan and Act modes.
+func TestIsParallelSafeOpenAIToolMatrix(t *testing.T) {
+	cases := []struct {
+		name           string
+		strictReadOnly bool
+		want           bool
+	}{
+		{"ace_read", false, true},
+		{"ace_read", true, true},
+		{"ace_search", false, true},
+		{"ace_search", true, true},
+		{"ace_swarm_post", false, true},
+		{"ace_swarm_post", true, true},
+		{"ace_swarm_board", false, true},
+		{"ace_swarm_board", true, true},
+		{"ace_shell", false, false},
+		{"ace_shell", true, true},
+		{"ace_edit", false, false},
+		{"ace_edit", true, false},
+		{"ace_exec", false, false},
+		{"ace_exec", true, false},
+		{"ace_macro", false, false},
+		{"ace_macro", true, false},
+		{"  ace_search  ", false, true},
+		{"", false, false},
+	}
+	for _, tc := range cases {
+		if got := isParallelSafeOpenAITool(tc.name, tc.strictReadOnly); got != tc.want {
+			t.Fatalf("isParallelSafeOpenAITool(%q, %v) = %v, want %v", tc.name, tc.strictReadOnly, got, tc.want)
+		}
+	}
+}
+
+// TestCompactTailSystemStateDeltasCoalescesSupersededOlderBlocks verifies that older
+// turns have superseded mode toggles dropped, duplicate rule/fact delta entries
+// deduplicated to their latest occurrence, emptied delta wrappers stripped cleanly, and
+// the verbatim recent window left byte-for-byte intact.
+func TestCompactTailSystemStateDeltasCoalescesSupersededOlderBlocks(t *testing.T) {
+	ruleBlock := "<system-state-delta>\n## Rule: alpha\nDo the alpha thing.\n</system-state-delta>"
+	history := []HistoryTurn{
+		{TurnSeq: 1, Content: "<system-state-delta>\nmode=ask\n</system-state-delta>\n\nhello one"},
+		{TurnSeq: 2, Content: "<system-state-delta>\nmode=act\n</system-state-delta>\n\n" + ruleBlock + "\n\nhello two"},
+		{TurnSeq: 3, Content: ruleBlock + "\n\nhello three"},
+		{TurnSeq: 4, Content: ruleBlock + "\n\nhello four"},
+		{TurnSeq: 5, Content: "hello five"},
+	}
+	original := make([]HistoryTurn, len(history))
+	copy(original, history)
+
+	out := CompactTailSystemStateDeltas(history, 2)
+
+	// The input slice must never be mutated.
+	if !reflect.DeepEqual(history, original) {
+		t.Fatalf("CompactTailSystemStateDeltas mutated its input:\n got=%+v\nwant=%+v", history, original)
+	}
+	if len(out) != len(history) {
+		t.Fatalf("history length = %d, want %d", len(out), len(history))
+	}
+	// Turn 1: the superseded mode=ask toggle is dropped and the emptied wrapper is stripped.
+	if out[0].Content != "hello one" {
+		t.Fatalf("turn 1 content = %q, want %q", out[0].Content, "hello one")
+	}
+	// Turn 2: mode=act is the latest older mode toggle and survives; the duplicate rule
+	// block (kept at turn 3) is stripped together with its blank-line separator.
+	wantTurn2 := "<system-state-delta>\nmode=act\n</system-state-delta>\n\nhello two"
+	if out[1].Content != wantTurn2 {
+		t.Fatalf("turn 2 content = %q, want %q", out[1].Content, wantTurn2)
+	}
+	// Turn 3: the latest occurrence of the duplicated rule block is retained verbatim.
+	if out[2].Content != history[2].Content {
+		t.Fatalf("turn 3 content = %q, want %q", out[2].Content, history[2].Content)
+	}
+	// Turns 4 and 5 are inside the 2-turn verbatim window and must be untouched even though
+	// turn 4 repeats the very same rule block.
+	for _, i := range []int{3, 4} {
+		if out[i].Content != history[i].Content {
+			t.Fatalf("verbatim turn %d content = %q, want %q", i+1, out[i].Content, history[i].Content)
+		}
+	}
+
+	// Idempotency: compacting the already compacted history changes nothing.
+	again := CompactTailSystemStateDeltas(out, 2)
+	if !reflect.DeepEqual(again, out) {
+		t.Fatalf("second compaction pass changed the history:\nfirst=%+v\nsecond=%+v", out, again)
+	}
+
+	// A zero verbatim window compacts every turn, so the duplicated rule block survives only
+	// at its latest occurrence (turn 4) and turn 3 loses it.
+	all := CompactTailSystemStateDeltas(history, 0)
+	if all[2].Content != "hello three" {
+		t.Fatalf("zero-window turn 3 content = %q, want %q", all[2].Content, "hello three")
+	}
+	if all[3].Content != history[3].Content {
+		t.Fatalf("zero-window turn 4 content = %q, want %q", all[3].Content, history[3].Content)
+	}
+	if strings.Contains(all[0].Content, "mode=ask") || strings.Contains(all[1].Content, "## Rule: alpha") {
+		t.Fatalf("zero-window older turns still carry superseded entries: %q / %q", all[0].Content, all[1].Content)
+	}
+
+	// A verbatim window wider than the history leaves every turn untouched.
+	untouched := CompactTailSystemStateDeltas(history, 9)
+	if !reflect.DeepEqual(untouched, history) {
+		t.Fatalf("oversized verbatim window rewrote history:\n got=%+v\nwant=%+v", untouched, history)
+	}
+}
+
+// TestCompactTailSystemStateDeltasPreservesMultiLineBodiesUnattendedAndReplay verifies that
+// multi-line rule bodies stay glued to their heading entry, repeated unattended-mode blocks
+// deduplicate while keeping their attributes, and opaque kind="replay" snapshots are never
+// rewritten.
+func TestCompactTailSystemStateDeltasPreservesMultiLineBodiesUnattendedAndReplay(t *testing.T) {
+	unattended := `<system-state-delta mode="unattended">
+For reversible, non-destructive ambiguities, proceed without halting.
+</system-state-delta>`
+	replay := "<system-state-delta kind=\"replay\">\n[Turn 1 User]: mode=ask\n[Turn 1 User]: mode=act\n</system-state-delta>"
+	multiLineRule := "<system-state-delta>\n## Rule: beta\nline one of body\nline two of body\n## Rule: gamma\ngamma body\n</system-state-delta>"
+	history := []HistoryTurn{
+		{TurnSeq: 1, Content: unattended + "\n\n" + replay},
+		{TurnSeq: 2, Content: unattended + "\n\n" + multiLineRule + "\n\nask one"},
+		{TurnSeq: 3, Content: "recent turn"},
+	}
+	out := CompactTailSystemStateDeltas(history, 1)
+
+	// Turn 1: the duplicated unattended block is dropped (kept at turn 2), the replay
+	// snapshot survives byte-for-byte, and the emptied wrapper leaves no stray newlines.
+	if out[0].Content != replay {
+		t.Fatalf("turn 1 content = %q, want %q", out[0].Content, replay)
+	}
+	// Turn 2: the latest unattended block keeps its opening-tag attributes and both
+	// multi-line rule entries survive intact.
+	wantTurn2 := unattended + "\n\n" + multiLineRule + "\n\nask one"
+	if out[1].Content != wantTurn2 {
+		t.Fatalf("turn 2 content = %q, want %q", out[1].Content, wantTurn2)
+	}
+	if out[2].Content != history[2].Content {
+		t.Fatalf("verbatim turn 3 content = %q, want %q", out[2].Content, history[2].Content)
+	}
+}
+
+// TestClassifyEngineTurnFailureBannersAndEmptyCompletions proves that a member which ran
+// tool calls before the upstream provider died mid-turn is still classified as failed, and
+// that inline provider banners keep their legacy emoji compatibility.
+func TestClassifyEngineTurnFailureBannersAndEmptyCompletions(t *testing.T) {
+	t.Run("emoji_banner_with_zero_activity_is_provider_banner", func(t *testing.T) {
+		for _, text := range []string{
+			"⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded",
+			"\u26a0\ufe0f UNAVAILABLE (code 503): backend overloaded",
+			"  ⚠ Warning: inline engine banner with unknown wording  ",
+		} {
+			got := ClassifyEngineTurnFailure(EngineFailureInput{ResponseText: text})
+			if !got.Failed || got.Kind != EngineFailureProviderBanner {
+				t.Fatalf("ClassifyEngineTurnFailure(%q) = (%v, %q), want (true, %q)",
+					text, got.Failed, got.Kind, EngineFailureProviderBanner)
+			}
+			if strings.TrimSpace(got.Reason) == "" {
+				t.Fatalf("ClassifyEngineTurnFailure(%q) produced an empty reason", text)
+			}
+		}
+	})
+
+	t.Run("non_emoji_banners_after_tool_call_are_provider_banner", func(t *testing.T) {
+		cases := []struct {
+			name string
+			text string
+		}{
+			{name: "resource_exhausted", text: "RESOURCE_EXHAUSTED: quota exceeded for model gemini-x"},
+			{name: "http_status_error", text: "Error 503: service unavailable"},
+			{name: "stream_disconnect", text: "stream disconnected: unexpected EOF"},
+			{name: "grpc_not_found", text: "NOT_FOUND (code 404): model not available"},
+			{name: "json_error_envelope", text: `{"error":{"code":503,"message":"service unavailable"}}`},
+			{name: "status_phrase", text: "429 too many requests: retry later"},
+		}
+		for _, tc := range cases {
+			// The regression this guards: the member already ran one read tool call and had
+			// token accounting, so the legacy 0-tool/0-token heuristic silently reported the
+			// crashed turn as a success.
+			got := ClassifyEngineTurnFailure(EngineFailureInput{
+				ResponseText: tc.text,
+				ToolCalls:    1,
+				InputTokens:  4200,
+				OutputTokens: 0,
+			})
+			if !got.Failed || got.Kind != EngineFailureProviderBanner {
+				t.Fatalf("%s: ClassifyEngineTurnFailure(%q) = (%v, %q), want (true, %q)",
+					tc.name, tc.text, got.Failed, got.Kind, EngineFailureProviderBanner)
+			}
+		}
+	})
+
+	t.Run("empty_completion_after_tool_call_is_empty_completion", func(t *testing.T) {
+		got := ClassifyEngineTurnFailure(EngineFailureInput{
+			ResponseText: "   \n\t ",
+			ToolCalls:    1,
+			InputTokens:  1200,
+			OutputTokens: 0,
+		})
+		if !got.Failed || got.Kind != EngineFailureEmptyCompletion {
+			t.Fatalf("empty completion = (%v, %q), want (true, %q)", got.Failed, got.Kind, EngineFailureEmptyCompletion)
+		}
+		if !strings.Contains(got.Reason, "1 tool call") {
+			t.Fatalf("empty completion reason = %q, want it to mention the tool call count", got.Reason)
+		}
+
+		posted := ClassifyEngineTurnFailure(EngineFailureInput{ResponseText: "", HasBoardPosts: true})
+		if posted.Failed {
+			t.Fatalf("empty text with board posts = (%v, %q), want no failure", posted.Failed, posted.Kind)
+		}
+	})
+}
+
+// TestClassifyEngineTurnFailureNoFalsePositivesAndScrubbing proves that technical reports
+// quoting error wording are never mistaken for provider banners, that transport/rate-limit
+// errors outrank tool-call activity, and that stored reasons are scrubbed.
+func TestClassifyEngineTurnFailureNoFalsePositivesAndScrubbing(t *testing.T) {
+	t.Run("substantive_report_mentioning_errors_is_not_a_failure", func(t *testing.T) {
+		markdownReport := "## Review of retry handling\n\n" +
+			"The retry loop swallows **API error** responses:\n" +
+			"- `handleResponse` drops HTTP 429 without backoff\n" +
+			"- transport errors are logged then discarded\n\n" +
+			"Overall the error handling is unsound.\n"
+		plainProse := "Reviewed internal/acp/turn.go: the API error path double-records 429 quota events " +
+			"before returning to the caller, which inflates the cooldown window."
+		quotedBanner := "The engine emitted `⚠ RESOURCE_EXHAUSTED (code 429)` during the last soak run, " +
+			"so the retry budget never engaged."
+
+		for _, tc := range []struct {
+			name string
+			in   EngineFailureInput
+		}{
+			{name: "markdown_report", in: EngineFailureInput{
+				ResponseText: markdownReport, ToolCalls: 3, InputTokens: 9000, OutputTokens: 420,
+			}},
+			{name: "plain_prose", in: EngineFailureInput{
+				ResponseText: plainProse, ToolCalls: 2, InputTokens: 800, OutputTokens: 120,
+			}},
+			{name: "quoted_banner_prose", in: EngineFailureInput{
+				ResponseText: quotedBanner, ToolCalls: 1, InputTokens: 700, OutputTokens: 90,
+			}},
+			{name: "emoji_prose_warning_with_activity", in: EngineFailureInput{
+				ResponseText: "⚠ Warning: confirmed token comparison defect",
+				ToolCalls:    1, InputTokens: 200, OutputTokens: 30,
+			}},
+		} {
+			got := ClassifyEngineTurnFailure(tc.in)
+			if got.Failed {
+				t.Fatalf("%s: false positive (kind=%q reason=%q) for %q", tc.name, got.Kind, got.Reason, tc.in.ResponseText)
+			}
+			if got.Summary() != "" {
+				t.Fatalf("%s: Summary() = %q, want empty for a successful turn", tc.name, got.Summary())
+			}
+		}
+	})
+
+	t.Run("transport_and_rate_limit_errors_win_over_tool_calls", func(t *testing.T) {
+		transport := ClassifyEngineTurnFailure(EngineFailureInput{
+			Err:          errors.New("rpc error: EOF"),
+			ResponseText: "partial output",
+			ToolCalls:    3,
+			InputTokens:  500,
+			OutputTokens: 40,
+		})
+		if !transport.Failed || transport.Kind != EngineFailureTransport {
+			t.Fatalf("transport = (%v, %q), want (true, %q)", transport.Failed, transport.Kind, EngineFailureTransport)
+		}
+
+		for _, err := range []error{
+			errors.New("HTTP 429 Too Many Requests"),
+			errors.New("RESOURCE_EXHAUSTED: quota exceeded"),
+			errors.New("rate_limit_error: slow down"),
+		} {
+			got := ClassifyEngineTurnFailure(EngineFailureInput{Err: err, ToolCalls: 2})
+			if !got.Failed || got.Kind != EngineFailureRateLimit {
+				t.Fatalf("ClassifyEngineTurnFailure(%v) = (%v, %q), want (true, %q)",
+					err, got.Failed, got.Kind, EngineFailureRateLimit)
+			}
+		}
+	})
+
+	t.Run("secrets_are_scrubbed_from_reason", func(t *testing.T) {
+		const secret = "sk-classify1234567890abcdef"
+		for _, in := range []EngineFailureInput{
+			{Err: errors.New("provider request failed with api key " + secret + " rejected"), ToolCalls: 1},
+			{ResponseText: "⚠ UNAVAILABLE (code 503): token " + secret + " denied", ToolCalls: 1},
+			{ResponseText: "Error 503: service unavailable for key " + secret, ToolCalls: 1},
+		} {
+			got := ClassifyEngineTurnFailure(in)
+			if !got.Failed {
+				t.Fatalf("input %+v was not classified as a failure", in)
+			}
+			if strings.Contains(got.Reason, secret) {
+				t.Fatalf("reason %q leaked the secret token", got.Reason)
+			}
+			if !strings.Contains(got.Reason, "[REDACTED]") {
+				t.Fatalf("reason %q missing [REDACTED] marker", got.Reason)
+			}
+			if strings.ContainsAny(got.Reason, "\n\r") {
+				t.Fatalf("reason %q must be a single line", got.Reason)
+			}
+		}
+	})
+
+	t.Run("summary_formats_kind_and_reason", func(t *testing.T) {
+		if got := (EngineTurnFailure{}).Summary(); got != "" {
+			t.Fatalf("zero verdict Summary() = %q, want empty", got)
+		}
+		got := EngineTurnFailure{Failed: true, Kind: EngineFailureTransport, Reason: "rpc error: EOF"}.Summary()
+		if got != "[transport_error] rpc error: EOF" {
+			t.Fatalf("Summary() = %q, want %q", got, "[transport_error] rpc error: EOF")
+		}
+		empty := EngineTurnFailure{Failed: true, Kind: EngineFailureProviderBanner}.Summary()
+		if empty != "[provider_banner] engine turn failed" {
+			t.Fatalf("empty-reason Summary() = %q, want %q", empty, "[provider_banner] engine turn failed")
+		}
+	})
+}
+
+// TestFrozenPrefixSHA256StableAcrossAskActSwitchesAndCompaction proves that the frozen
+// prefix digest stays byte-for-byte identical while a session alternates Ask <-> Act mode
+// toggles and tail <system-state-delta> compaction rewrites older turns.
+func TestFrozenPrefixSHA256StableAcrossAskActSwitchesAndCompaction(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	sid := "s-prefix-stable"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	fc := config.NewFakeClock(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC))
+	drv := &stubInlineDriver{
+		promptResult: SessionPromptResult{Text: "ok", StopReason: "end_turn"},
+		clock:        fc,
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	staticPrefix := "FROZEN-STATIC-PREFIX-V1"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		StaticPrefix: staticPrefix,
+		Mode:         "ask_plan",
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	var shas []string
+	var history []HistoryTurn
+	for turn := 1; turn <= 4; turn++ {
+		switch turn {
+		case 2:
+			if err := mgr.SetSessionMode(sid, "act"); err != nil {
+				t.Fatalf("SetSessionMode(act): %v", err)
+			}
+		case 3:
+			if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+				t.Fatalf("SetSessionMode(ask_plan): %v", err)
+			}
+		case 4:
+			if err := mgr.SetSessionMode(sid, "act"); err != nil {
+				t.Fatalf("SetSessionMode(act) #2: %v", err)
+			}
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:    sid,
+			TurnSeq:      turn,
+			UserPrompt:   fmt.Sprintf("turn %d prompt", turn),
+			TouchedPaths: []string{"internal/acp/context.go"},
+		})
+		if err != nil {
+			t.Fatalf("RunTurn(%d): %v", turn, err)
+		}
+		if len(res.FrozenPrefixSHA256) != 64 {
+			t.Fatalf("turn %d frozen_prefix_sha256 = %q, want 64 hex chars", turn, res.FrozenPrefixSHA256)
+		}
+		shas = append(shas, res.FrozenPrefixSHA256)
+		history = append(history, HistoryTurn{TurnSeq: turn, Content: res.PromptSent})
+	}
+	for i, sha := range shas {
+		if sha != shas[0] {
+			t.Fatalf("frozen_prefix_sha256 changed at turn %d: %s -> %s", i+1, shas[0], sha)
+		}
+	}
+	var dbSHA string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sid).Scan(&dbSHA); err != nil {
+		t.Fatalf("query frozen_prefix_sha256: %v", err)
+	}
+	if dbSHA != shas[0] {
+		t.Fatalf("db frozen_prefix_sha256 = %q, want %q", dbSHA, shas[0])
+	}
+
+	// The prompts really did accumulate mode-toggle deltas across the Ask <-> Act switches.
+	if !strings.Contains(history[1].Content, "Mode switched to act") ||
+		!strings.Contains(history[2].Content, "Mode switched to ask_plan") {
+		t.Fatalf("prompts did not carry mode-toggle deltas: %q / %q", history[1].Content, history[2].Content)
+	}
+	compacted := CompactTailSystemStateDeltas(history, 1)
+	if strings.Contains(compacted[1].Content, "Mode switched to act") {
+		t.Fatalf("older superseded act toggle survived compaction: %q", compacted[1].Content)
+	}
+	if !strings.Contains(compacted[2].Content, "Mode switched to ask_plan") {
+		t.Fatalf("latest older mode toggle was dropped: %q", compacted[2].Content)
+	}
+	if compacted[3].Content != history[3].Content {
+		t.Fatalf("verbatim recent turn was rewritten by compaction")
+	}
+
+	// Recomputing the frozen prefix digest from the unchanged static prefix must stay stable
+	// and must depend on the session tool/server metadata, never on the tail history.
+	recomputed, err := ComputeFrozenPrefixSHA256(staticPrefix, nil, nil)
+	if err != nil {
+		t.Fatalf("ComputeFrozenPrefixSHA256: %v", err)
+	}
+	recomputedAgain, err := ComputeFrozenPrefixSHA256(staticPrefix, nil, nil)
+	if err != nil {
+		t.Fatalf("ComputeFrozenPrefixSHA256(second): %v", err)
+	}
+	if recomputed != recomputedAgain || len(recomputed) != 64 {
+		t.Fatalf("ComputeFrozenPrefixSHA256 unstable: %q vs %q", recomputed, recomputedAgain)
+	}
+	if recomputed == shas[0] {
+		t.Fatalf("frozen prefix digest %q unexpectedly ignores the session tool/server metadata", recomputed)
+	}
+}
+
+// TestOpenAIHTTPPromptHonorsSessionConfigMaxToolSteps is a regression test for the step-budget
+// precedence bug where openAIHTTPDriver.Prompt ignored SessionConfig.MaxToolSteps whenever no
+// per-turn override was armed (turnMaxSteps == 0) and silently fell back to the driver default
+// of 100 tool steps. The fake server always answers with a tool call, so an uncapped driver
+// would issue 101 HTTP requests instead of stopping after 3 tool steps plus one forced
+// final synthesis call.
+func TestOpenAIHTTPPromptHonorsSessionConfigMaxToolSteps(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2027, 1, 5, 10, 0, 0, 0, time.UTC))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	var reqMu sync.Mutex
+	var reqs []capturedOpenAIReq
+	var callIdx atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creq := decodeCapturedOpenAIReq(t, r)
+		reqMu.Lock()
+		reqs = append(reqs, creq)
+		reqMu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		if n := callIdx.Add(1); n <= 3 {
+			writeOpenAISSEChunk(t, w, flusher, map[string]any{
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{
+					"tool_calls": []any{map[string]any{
+						"index":    0,
+						"id":       fmt.Sprintf("call_step_%d", n),
+						"type":     "function",
+						"function": map[string]any{"name": "ace_read", "arguments": `{"path":"a.go"}`},
+					}},
+				}, "finish_reason": "tool_calls"}},
+			})
+			writeOpenAISSEDone(t, w, flusher)
+			return
+		}
+		writeOpenAISSEChunk(t, w, flusher, map[string]any{
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "capped-final-synthesis"}, "finish_reason": "stop"}},
+		})
+		writeOpenAISSEDone(t, w, flusher)
+	}))
+	defer srv.Close()
+
+	var executedTools atomic.Int32
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithOpenAIHTTPClient(srv.Client()),
+		WithInProcessToolCaller(func(_ context.Context, _, _, toolName string, _ json.RawMessage) (mcp.CallToolResult, error) {
+			if toolName != "ace_read" {
+				return mcp.CallToolResult{}, fmt.Errorf("unexpected tool call %q", toolName)
+			}
+			executedTools.Add(1)
+			return mcp.CallToolResult{Content: []mcp.ContentBlock{{Type: "text", Text: "stub-read-body"}}}, nil
+		}),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	sessCfg := SessionConfig{
+		SessionID:    "s-openai-max-steps",
+		EngineID:     "openai-max-steps",
+		EngineSpec:   config.EngineSpec{Kind: OpenAIHTTPDriverKind, Endpoint: srv.URL},
+		ModelID:      "m-max-steps",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		StaticPrefix: "SYS-MAX-STEPS",
+		Mode:         "act",
+		RuntimeDir:   runtimeDir,
+		MaxToolSteps: 3,
+	}
+	if err := mgr.RegisterSession(sessCfg); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	drv, err := mgr.newOpenAIHTTPDriver(ctx, sessCfg, DriverLimits{Clock: fc, ActivityTimeout: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("newOpenAIHTTPDriver: %v", err)
+	}
+	defer drv.Close()
+	oaDrv, ok := drv.(*openAIHTTPDriver)
+	if !ok {
+		t.Fatalf("driver type = %T, want *openAIHTTPDriver", drv)
+	}
+	if oaDrv.turnMaxSteps != 0 {
+		t.Fatalf("driver turnMaxSteps = %d, want 0 so only SessionConfig.MaxToolSteps can cap the turn", oaDrv.turnMaxSteps)
+	}
+
+	providerSID, err := drv.NewSession(ctx, DriverSessionParams{
+		SessionID:    sessCfg.SessionID,
+		StaticPrefix: sessCfg.StaticPrefix,
+		ModelID:      sessCfg.ModelID,
+	})
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	res, err := drv.Prompt(ctx, providerSID, []PromptContentBlock{{Type: "text", Text: "keep calling tools until the budget stops you"}})
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if res.StopReason != "max_tool_steps" {
+		t.Fatalf("StopReason = %q, want %q (SessionConfig.MaxToolSteps=3 must cap the turn)", res.StopReason, "max_tool_steps")
+	}
+	if res.ToolCalls != 3 || executedTools.Load() != 3 {
+		t.Fatalf("tool steps = (result=%d executed=%d), want 3", res.ToolCalls, executedTools.Load())
+	}
+	if res.Text != "capped-final-synthesis" {
+		t.Fatalf("final synthesis text = %q, want %q", res.Text, "capped-final-synthesis")
+	}
+	reqMu.Lock()
+	gotReqs := append([]capturedOpenAIReq(nil), reqs...)
+	reqMu.Unlock()
+	if len(gotReqs) != 4 {
+		t.Fatalf("HTTP calls = %d, want 4 (3 tool steps + 1 forced final synthesis), not the 100-step driver default", len(gotReqs))
+	}
+}

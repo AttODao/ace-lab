@@ -8128,9 +8128,9 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	store, _, _ := openTestStore(t)
 	ctx := context.Background()
 
-	// --- 1. Fresh open reaches schema v11 and materializes the table plus both indexes. ---
-	if CurrentSchemaVersion != 11 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 11", CurrentSchemaVersion)
+	// --- 1. Fresh open reaches the current schema version and materializes the table plus both indexes. ---
+	if CurrentSchemaVersion != 12 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 12", CurrentSchemaVersion)
 	}
 	var (
 		maxVer   int
@@ -8140,8 +8140,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		`SELECT COALESCE(MAX(version), 0), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if maxVer != 11 || migCount != 11 {
-		t.Fatalf("schema_migrations = (max=%d, count=%d), want (11, 11)", maxVer, migCount)
+	if maxVer != 12 || migCount != 12 {
+		t.Fatalf("schema_migrations = (max=%d, count=%d), want (12, 12)", maxVer, migCount)
 	}
 	var tableSQL string
 	if err := store.Reader().QueryRowContext(ctx,
@@ -8472,5 +8472,943 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		UpdatedAt:   1700003000,
 	}); uerr != nil || consumed != "" {
 		t.Fatalf("UpsertPromptDraftIfNotConsumed after cascade = (%q, %v), want (\"\", nil)", consumed, uerr)
+	}
+}
+
+func TestUpdateSessionTitleIfMatch(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedSession(t, store, "s-cas", nil, "Original CAS Title", "idle")
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s-cas",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "user_message",
+		SummaryText: "cas title event payload",
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("InsertEvent: %v", err)
+	}
+
+	// Mismatched expectedTitle -> 0-row no-op, returns (false, nil), no FTS change.
+	updated, err := store.UpdateSessionTitleIfMatch(ctx, "s-cas", "Wrong Expected Title", "Should Not Apply", now+1)
+	if err != nil || updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(mismatch) = (%v, %v), want (false, nil)", updated, err)
+	}
+	var curTitle string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-cas';`).Scan(&curTitle); err != nil {
+		t.Fatalf("query title after mismatch: %v", err)
+	}
+	if curTitle != "Original CAS Title" {
+		t.Fatalf("title after mismatch = %q, want %q", curTitle, "Original CAS Title")
+	}
+	hits, err := store.SearchEvents(ctx, "GENERAL", "Should Not Apply")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("events_fts updated on mismatch: hits=%+v err=%v", hits, err)
+	}
+
+	// Matching expectedTitle on non-archived session -> updates sessions.title and events_fts.title, returns (true, nil).
+	updated, err = store.UpdateSessionTitleIfMatch(ctx, "s-cas", "Original CAS Title", "Matched CAS Title", now+2)
+	if err != nil || !updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(match) = (%v, %v), want (true, nil)", updated, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-cas';`).Scan(&curTitle); err != nil {
+		t.Fatalf("query title after match: %v", err)
+	}
+	if curTitle != "Matched CAS Title" {
+		t.Fatalf("title after match = %q, want %q", curTitle, "Matched CAS Title")
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "Matched CAS Title")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-cas" {
+		t.Fatalf("events_fts missing updated title: hits=%+v err=%v", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "Original CAS Title")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("events_fts kept stale title: hits=%+v err=%v", hits, err)
+	}
+
+	// Archived session -> 0-row no-op, returns (false, nil), no FTS change.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'archived' WHERE id = 's-cas';`); err != nil {
+		t.Fatalf("archive session: %v", err)
+	}
+	updated, err = store.UpdateSessionTitleIfMatch(ctx, "s-cas", "Matched CAS Title", "Archived Clobber Title", now+3)
+	if err != nil || updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(archived) = (%v, %v), want (false, nil)", updated, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-cas';`).Scan(&curTitle); err != nil {
+		t.Fatalf("query title after archived attempt: %v", err)
+	}
+	if curTitle != "Matched CAS Title" {
+		t.Fatalf("title after archived attempt = %q, want %q", curTitle, "Matched CAS Title")
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "Archived Clobber Title")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("events_fts updated for archived session: hits=%+v err=%v", hits, err)
+	}
+
+	// Non-existent session -> 0-row no-op, returns (false, nil).
+	updated, err = store.UpdateSessionTitleIfMatch(ctx, "no-such-session", "Any", "Other", now+4)
+	if err != nil || updated {
+		t.Fatalf("UpdateSessionTitleIfMatch(missing) = (%v, %v), want (false, nil)", updated, err)
+	}
+}
+
+// v12FixtureBlob writes one CAS blob file for a legacy-schema fixture and returns its record.
+// The matching attachments row is inserted separately with raw SQL so the fixture database keeps
+// the exact historical schema (attachments exists, blob_refs does not).
+func v12FixtureBlob(t *testing.T, blobStore *blobs.Store, content string) blobs.Record {
+	t.Helper()
+	rec, err := blobStore.PutBytes(context.Background(), []byte(content), "image/png")
+	if err != nil {
+		t.Fatalf("PutBytes(%s): %v", content, err)
+	}
+	return rec
+}
+
+// applyMigrationsUpToForTest replays dbMigrations up to and including maxVersion against rawDB,
+// recording every version in schema_migrations exactly like applyMigrations does, so a test can
+// materialize a genuine historical schema state and then prove db.Open migrates it forward.
+func applyMigrationsUpToForTest(t *testing.T, rawDB *sql.DB, maxVersion int) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    INTEGER PRIMARY KEY,
+		applied_at INTEGER NOT NULL
+	);`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	applied := 0
+	for _, m := range dbMigrations {
+		if m.version > maxVersion {
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatalf("begin migration v%d: %v", m.version, err)
+		}
+		if aerr := m.apply(ctx, tx); aerr != nil {
+			if rerr := tx.Rollback(); rerr != nil {
+				t.Fatalf("migration v%d apply: %v (rollback: %v)", m.version, aerr, rerr)
+			}
+			t.Fatalf("migration v%d apply: %v", m.version, aerr)
+		}
+		if _, ierr := tx.ExecContext(ctx,
+			`INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?);`,
+			m.version, int64(1700000000+m.version),
+		); ierr != nil {
+			if rerr := tx.Rollback(); rerr != nil {
+				t.Fatalf("record migration v%d: %v (rollback: %v)", m.version, ierr, rerr)
+			}
+			t.Fatalf("record migration v%d: %v", m.version, ierr)
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			t.Fatalf("commit migration v%d: %v", m.version, cerr)
+		}
+		applied++
+	}
+	if applied != maxVersion {
+		t.Fatalf("applied %d migrations up to v%d, want %d", applied, maxVersion, maxVersion)
+	}
+}
+
+func TestSchemaV12BlobRefsNineTableBackfillAnd14DayGC(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v11.db")
+	oldTS := int64(1700000000)
+
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+
+	// --- 1. Materialize a genuine v11 database (migrations v1..v11 only). ---
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v11 fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close v11 fixture: %v", cerr)
+		}
+	})
+	applyMigrationsUpToForTest(t, rawDB, 11)
+
+	var preMaxVer, preV12Tables int
+	if qerr := rawDB.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations;`).Scan(&preMaxVer); qerr != nil {
+		t.Fatalf("query fixture MAX(version): %v", qerr)
+	}
+	if preMaxVer != 11 {
+		t.Fatalf("v11 fixture MAX(version) = %d, want 11", preMaxVer)
+	}
+	if qerr := rawDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sqlite_master
+		WHERE type = 'table' AND name IN ('blob_refs', 'session_project_tokens', 'event_short_tokens');`,
+	).Scan(&preV12Tables); qerr != nil {
+		t.Fatalf("check pre-v12 tables: %v", qerr)
+	}
+	if preV12Tables != 0 {
+		t.Fatalf("v11 fixture already has %d v12 table(s), want 0", preV12Tables)
+	}
+	// --- 2. Seed blob files plus one row per blob-referencing table in the v11 shape. ---
+	recEvent := v12FixtureBlob(t, blobStore, "v12-event-scalar")
+	recEventJSON := v12FixtureBlob(t, blobStore, "v12-event-payload-json")
+	recCkptScalar := v12FixtureBlob(t, blobStore, "v12-checkpoint-scalar")
+	recCkptJSON := v12FixtureBlob(t, blobStore, "v12-checkpoint-evidence-json")
+	recNode := v12FixtureBlob(t, blobStore, "v12-flow-node")
+	recQueue := v12FixtureBlob(t, blobStore, "v12-prompt-queue")
+	recEntry := v12FixtureBlob(t, blobStore, "v12-swarm-entry")
+	recMember := v12FixtureBlob(t, blobStore, "v12-swarm-member")
+	recDraftBare := v12FixtureBlob(t, blobStore, "v12-draft-bare")
+	recDraftSha := v12FixtureBlob(t, blobStore, "v12-draft-sha256-prefix")
+	recDraftCas := v12FixtureBlob(t, blobStore, "v12-draft-cas-prefix")
+	recCardBare := v12FixtureBlob(t, blobStore, "v12-card-bare")
+	recCardSha := v12FixtureBlob(t, blobStore, "v12-card-sha256-prefix")
+	recCardCas := v12FixtureBlob(t, blobStore, "v12-card-cas-prefix")
+	recPropBare := v12FixtureBlob(t, blobStore, "v12-proposal-bare")
+	recPropSha := v12FixtureBlob(t, blobStore, "v12-proposal-sha256-prefix")
+	recPropCas := v12FixtureBlob(t, blobStore, "v12-proposal-cas-prefix")
+	recOrphan := v12FixtureBlob(t, blobStore, "v12-unreferenced-orphan")
+
+	referenced := []blobs.Record{
+		recEvent, recEventJSON, recCkptScalar, recCkptJSON, recNode, recQueue,
+		recEntry, recMember, recDraftBare, recDraftSha, recDraftCas,
+		recCardBare, recCardSha, recCardCas, recPropBare, recPropSha, recPropCas,
+	}
+
+	seedExec := func(label, query string, args ...any) {
+		t.Helper()
+		if _, eerr := rawDB.ExecContext(ctx, query, args...); eerr != nil {
+			t.Fatalf("seed v11 %s: %v", label, eerr)
+		}
+	}
+	for i, rec := range append([]blobs.Record{recOrphan}, referenced...) {
+		seedExec(fmt.Sprintf("attachment-%d", i), `
+			INSERT INTO attachments(sha256, mime_type, byte_size, compression, storage_rel_path, created_at)
+			VALUES (?, ?, ?, ?, ?, ?);`,
+			rec.SHA256, rec.MIMEType, rec.ByteSize, rec.Compression, rec.StorageRelPath, oldTS)
+	}
+	seedExec("project", `INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p-v12', 'PV12', 'app', 'V12 Fixture', '/tmp/v12', 'blue', ?);`, oldTS)
+	seedExec("session", `INSERT INTO sessions(id, primary_project_id, linked_project_ids, title, source, worktree_path,
+		engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+		VALUES ('s-v12', 'p-v12', '[]', 'V12 Fixture Session', 'interactive', '/tmp/v12', 'eng', 'mod', 'prof', 'idle', ?);`, oldTS)
+	seedExec("event", `
+		INSERT INTO events(session_id, turn_seq, layer, kind, summary_text, payload_json, payload_blob_sha256, created_at)
+		VALUES ('s-v12', 1, 1, 'user_message', 'v12 fixture event', ?, ?, ?);`,
+		fmt.Sprintf(`{"attachment_hashes":["sha256:%s"]}`, recEventJSON.SHA256), recEvent.SHA256, oldTS)
+	seedExec("events_fts", `
+		INSERT INTO events_fts(rowid, session_id, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text)
+		SELECT seq, session_id, 'proj:PV12', 'V12 Fixture Session', summary_text, error_or_cmd_excerpt, '' FROM events;`)
+	seedExec("checkpoint", `
+		INSERT INTO checkpoints(session_id, turn_seq, user_prompt_raw, visual_manifest_sha256, evidence_blob_hashes_json, created_at)
+		VALUES ('s-v12', 1, 'v12 prompt', ?, ?, ?);`,
+		recCkptScalar.SHA256, fmt.Sprintf(`["cas:sha256:%s"]`, recCkptJSON.SHA256), oldTS)
+	seedExec("flow_run", `INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, status, created_at)
+		VALUES ('run-v12', 'p-v12', 's-v12', 'V12 Flow', 'running', ?);`, oldTS)
+	seedExec("flow_node", `
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status,
+			resolution_state, consecutive_gate_failures, visual_manifest_sha256, updated_at)
+		VALUES ('node-v12', 'run-v12', 1, 'agent', 'p-v12', 'V12 Node', 'done', 'unresolved', 0, ?, ?);`,
+		recNode.SHA256, oldTS)
+	seedExec("prompt_queue", `
+		INSERT INTO prompt_queue(id, session_id, mode, content, attachment_hashes, position, created_at)
+		VALUES ('pq-v12', 's-v12', 'queue', 'v12 queued prompt', ?, 1, ?);`,
+		fmt.Sprintf(`["%s"]`, recQueue.SHA256), oldTS)
+	seedExec("swarm_run", `INSERT INTO swarm_runs(id, origin_session_id, primary_project_id, kind, title, goal, status, created_at)
+		VALUES ('sw-v12', 's-v12', 'p-v12', 'review', 'V12 Swarm', 'goal', 'done', ?);`, oldTS)
+	seedExec("swarm_member", `
+		INSERT INTO swarm_members(run_id, member_id, title, role_kind, engine_id, model_id, status,
+			spilled_blob_hashes_json, started_at)
+		VALUES ('sw-v12', 'lens-1', 'Lens 1', 'lens', 'eng', 'mod', 'done', ?, ?);`,
+		fmt.Sprintf(`["sha256:%s"]`, recMember.SHA256), oldTS)
+	seedExec("swarm_entry", `
+		INSERT INTO swarm_entries(run_id, member_id, entry_kind, severity, title, detail, payload_blob_sha256, created_at)
+		VALUES ('sw-v12', 'lens-1', 'finding', 'P1', 'Finding', 'detail', ?, ?);`,
+		recEntry.SHA256, oldTS)
+	seedExec("prompt_draft", `
+		INSERT INTO prompt_drafts(id, primary_project_id, payload_json, created_at, updated_at)
+		VALUES ('draft-v12', 'p-v12', ?, ?, ?);`,
+		fmt.Sprintf(`{"text":"draft","attachments":["%s","sha256:%s","cas:sha256:%s"]}`,
+			recDraftBare.SHA256, recDraftSha.SHA256, recDraftCas.SHA256), oldTS, oldTS)
+	seedExec("handoff_card", `
+		INSERT INTO handoff_cards(id, session_id, status, card_json, created_at)
+		VALUES ('card-v12', 's-v12', 'pending', ?, ?);`,
+		fmt.Sprintf(`{"evidence":["%s","sha256:%s","cas:sha256:%s"]}`,
+			recCardBare.SHA256, recCardSha.SHA256, recCardCas.SHA256), oldTS)
+	seedExec("knowledge_proposal", `
+		INSERT INTO knowledge_proposals(id, project_id, session_id, source_kind, source_dedup_key, dimension,
+			target_kind, target_path, title, cue, lesson, evidence_json, proposed_content, created_at)
+		VALUES ('kp-v12', 'p-v12', 's-v12', 'manual_reflect', 'dedup-v12', 'INV', 'fact', 'docs/spec.md',
+			'V12 Proposal', 'v12 cue', 'v12 lesson', ?, 'v12 content', ?);`,
+		fmt.Sprintf(`{"blobs":["%s","sha256:%s","cas:sha256:%s"]}`,
+			recPropBare.SHA256, recPropSha.SHA256, recPropCas.SHA256), oldTS)
+
+	var eventSeq int64
+	if qerr := rawDB.QueryRowContext(ctx, `SELECT seq FROM events WHERE session_id = 's-v12';`).Scan(&eventSeq); qerr != nil {
+		t.Fatalf("query fixture event seq: %v", qerr)
+	}
+	if cerr := rawDB.Close(); cerr != nil {
+		t.Fatalf("close v11 fixture: %v", cerr)
+	}
+	// --- 3. Reopen through db.Open so migration v12 runs and backfills blob_refs. ---
+	now := oldTS + DefaultBlobGCGraceSec + 3600
+	clk := config.NewFakeClock(time.Unix(now, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open v11 fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close migrated store: %v", cerr)
+		}
+	})
+
+	var maxVer, migCount int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); qerr != nil {
+		t.Fatalf("query schema_migrations after upgrade: %v", qerr)
+	}
+	if maxVer != 12 || migCount != 12 {
+		t.Fatalf("schema_migrations after upgrade = (max=%d, count=%d), want (12, 12)", maxVer, migCount)
+	}
+
+	blobRefsFor := func(ownerKind string) int {
+		t.Helper()
+		var n int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM blob_refs WHERE owner_kind = ?;`, ownerKind).Scan(&n); qerr != nil {
+			t.Fatalf("count blob_refs for %s: %v", ownerKind, qerr)
+		}
+		return n
+	}
+	for kind, want := range map[string]int{
+		BlobRefOwnerEvent:             2,
+		BlobRefOwnerCheckpoint:        2,
+		BlobRefOwnerFlowNode:          1,
+		BlobRefOwnerPromptQueue:       1,
+		BlobRefOwnerSwarmEntry:        1,
+		BlobRefOwnerSwarmMember:       1,
+		BlobRefOwnerPromptDraft:       3,
+		BlobRefOwnerHandoffCard:       3,
+		BlobRefOwnerKnowledgeProposal: 3,
+	} {
+		if got := blobRefsFor(kind); got != want {
+			t.Fatalf("blob_refs rows for %s = %d, want %d", kind, got, want)
+		}
+	}
+	var totalRefs int
+	if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM blob_refs;`).Scan(&totalRefs); qerr != nil {
+		t.Fatalf("count blob_refs: %v", qerr)
+	}
+	if totalRefs != len(referenced) {
+		t.Fatalf("blob_refs total = %d, want %d", totalRefs, len(referenced))
+	}
+	for _, rec := range referenced {
+		var n int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM blob_refs WHERE sha256 = ?;`, rec.SHA256).Scan(&n); qerr != nil {
+			t.Fatalf("count blob_refs for %s: %v", rec.SHA256, qerr)
+		}
+		if n == 0 {
+			t.Fatalf("blob_refs missing normalized digest %s", rec.SHA256)
+		}
+	}
+	var ftsTitle, ftsTokens string
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT title, project_tokens FROM events_fts WHERE rowid = ?;`, eventSeq).Scan(&ftsTitle, &ftsTokens); qerr != nil {
+		t.Fatalf("query events_fts row %d: %v", eventSeq, qerr)
+	}
+	if ftsTitle != "" || ftsTokens != "" {
+		t.Fatalf("events_fts(rowid=%d) title=%q project_tokens=%q after v12 migration, want both blank",
+			eventSeq, ftsTitle, ftsTokens)
+	}
+
+	// --- 4. GC after the 14-day grace window reclaims only the unreferenced orphan. ---
+	deleted, err := store.GCUnreferencedBlobs(ctx, now, DefaultBlobGCGraceSec)
+	if err != nil {
+		t.Fatalf("first GCUnreferencedBlobs: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("first GC deleted = %d, want 1 (only the unreferenced orphan)", deleted)
+	}
+	for _, rec := range referenced {
+		var n int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, rec.SHA256).Scan(&n); qerr != nil || n != 1 {
+			t.Fatalf("referenced attachment %s count=%d err=%v, want 1", rec.SHA256, n, qerr)
+		}
+		if _, gerr := blobStore.Get(rec.StorageRelPath, rec.Compression); gerr != nil {
+			t.Fatalf("referenced blob %s unreadable on disk after GC: %v", rec.SHA256, gerr)
+		}
+	}
+	var orphanRows int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, recOrphan.SHA256).Scan(&orphanRows); qerr != nil || orphanRows != 0 {
+		t.Fatalf("orphan attachment rows = %d err=%v, want 0", orphanRows, qerr)
+	}
+	if _, gerr := blobStore.Get(recOrphan.StorageRelPath, recOrphan.Compression); gerr == nil {
+		t.Fatalf("orphan blob %s still readable on disk after GC", recOrphan.SHA256)
+	}
+	// --- 5. Deleting owner rows cascades cleanly out of blob_refs so a later GC reclaims the blobs. ---
+	storeExec := func(label, query string) {
+		t.Helper()
+		if _, eerr := store.Writer().ExecContext(ctx, query); eerr != nil {
+			t.Fatalf("delete %s: %v", label, eerr)
+		}
+	}
+	storeExec("prompt_drafts", `DELETE FROM prompt_drafts WHERE id = 'draft-v12';`)
+	if got := blobRefsFor(BlobRefOwnerPromptDraft); got != 0 {
+		t.Fatalf("blob_refs for %s = %d after deleting its owner row, want 0", BlobRefOwnerPromptDraft, got)
+	}
+	storeExec("handoff_cards", `DELETE FROM handoff_cards WHERE id = 'card-v12';`)
+	if got := blobRefsFor(BlobRefOwnerHandoffCard); got != 0 {
+		t.Fatalf("blob_refs for %s = %d after deleting its owner row, want 0", BlobRefOwnerHandoffCard, got)
+	}
+	storeExec("knowledge_proposals", `DELETE FROM knowledge_proposals WHERE id = 'kp-v12';`)
+	if got := blobRefsFor(BlobRefOwnerKnowledgeProposal); got != 0 {
+		t.Fatalf("blob_refs for %s = %d after deleting its owner row, want 0", BlobRefOwnerKnowledgeProposal, got)
+	}
+	storeExec("sessions", `DELETE FROM sessions WHERE id = 's-v12';`)
+	for _, kind := range []string{BlobRefOwnerEvent, BlobRefOwnerCheckpoint, BlobRefOwnerPromptQueue} {
+		if got := blobRefsFor(kind); got != 0 {
+			t.Fatalf("blob_refs for %s = %d after sessions cascade, want 0", kind, got)
+		}
+	}
+	storeExec("flow_runs", `DELETE FROM flow_runs WHERE id = 'run-v12';`)
+	if got := blobRefsFor(BlobRefOwnerFlowNode); got != 0 {
+		t.Fatalf("blob_refs for %s = %d after flow_runs cascade, want 0", BlobRefOwnerFlowNode, got)
+	}
+	storeExec("swarm_runs", `DELETE FROM swarm_runs WHERE id = 'sw-v12';`)
+	for _, kind := range []string{BlobRefOwnerSwarmEntry, BlobRefOwnerSwarmMember} {
+		if got := blobRefsFor(kind); got != 0 {
+			t.Fatalf("blob_refs for %s = %d after swarm_runs cascade, want 0", kind, got)
+		}
+	}
+	var remainingRefs int
+	if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM blob_refs;`).Scan(&remainingRefs); qerr != nil {
+		t.Fatalf("count remaining blob_refs: %v", qerr)
+	}
+	if remainingRefs != 0 {
+		t.Fatalf("blob_refs remaining after owner deletions = %d, want 0", remainingRefs)
+	}
+
+	deleted, err = store.GCUnreferencedBlobs(ctx, now, DefaultBlobGCGraceSec)
+	if err != nil {
+		t.Fatalf("second GCUnreferencedBlobs: %v", err)
+	}
+	if deleted != len(referenced) {
+		t.Fatalf("second GC deleted = %d, want %d", deleted, len(referenced))
+	}
+	for _, rec := range referenced {
+		var n int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, rec.SHA256).Scan(&n); qerr != nil || n != 0 {
+			t.Fatalf("reclaimed attachment %s count=%d err=%v, want 0", rec.SHA256, n, qerr)
+		}
+		if _, gerr := blobStore.Get(rec.StorageRelPath, rec.Compression); gerr == nil {
+			t.Fatalf("reclaimed blob %s still readable on disk", rec.SHA256)
+		}
+	}
+}
+
+func TestUpdateAppSettingJSONConcurrent20GoroutinesZeroLostUpdates(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	const (
+		key     = "v12_concurrent_map_v1"
+		workers = 20
+	)
+
+	if err := store.SaveAppSettingJSON(ctx, key, map[string]string{}); err != nil {
+		t.Fatalf("SaveAppSettingJSON seed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			field := fmt.Sprintf("k-%02d", idx)
+			value := fmt.Sprintf("v-%02d", idx)
+			errCh <- store.UpdateAppSettingJSON(ctx, key, func(existing []byte, found bool) (any, bool, error) {
+				cur := map[string]string{}
+				if found {
+					if jerr := json.Unmarshal(existing, &cur); jerr != nil {
+						return nil, false, jerr
+					}
+				}
+				cur[field] = value
+				return cur, true, nil
+			})
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for ierr := range errCh {
+		if ierr != nil {
+			t.Fatalf("concurrent UpdateAppSettingJSON: %v", ierr)
+		}
+	}
+
+	var got map[string]string
+	found, err := store.LoadAppSettingJSON(ctx, key, &got)
+	if err != nil || !found {
+		t.Fatalf("LoadAppSettingJSON = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	if len(got) != workers {
+		t.Fatalf("map size = %d, want %d (lost updates): %v", len(got), workers, got)
+	}
+	for i := 0; i < workers; i++ {
+		field := fmt.Sprintf("k-%02d", i)
+		want := fmt.Sprintf("v-%02d", i)
+		if got[field] != want {
+			t.Fatalf("map[%q] = %q, want %q", field, got[field], want)
+		}
+	}
+	var updatedAt int64
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT updated_at FROM app_settings WHERE key = ?;`, key).Scan(&updatedAt); qerr != nil {
+		t.Fatalf("query app_settings updated_at: %v", qerr)
+	}
+	if updatedAt != clk.Now().Unix() {
+		t.Fatalf("app_settings.updated_at = %d, want %d", updatedAt, clk.Now().Unix())
+	}
+
+	// Returning next == nil removes the key, and a missing key reports found == false.
+	if err := store.UpdateAppSettingJSON(ctx, key, func([]byte, bool) (any, bool, error) {
+		return nil, true, nil
+	}); err != nil {
+		t.Fatalf("UpdateAppSettingJSON delete: %v", err)
+	}
+	var afterDelete map[string]string
+	found, err = store.LoadAppSettingJSON(ctx, key, &afterDelete)
+	if err != nil || found {
+		t.Fatalf("LoadAppSettingJSON after delete = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if err := store.UpdateAppSettingJSON(ctx, key, func(existing []byte, hasRow bool) (any, bool, error) {
+		if hasRow {
+			return nil, false, fmt.Errorf("unexpected existing row %q", string(existing))
+		}
+		return map[string]string{"fresh": "1"}, true, nil
+	}); err != nil {
+		t.Fatalf("UpdateAppSettingJSON recreate: %v", err)
+	}
+	var recreated map[string]string
+	found, err = store.LoadAppSettingJSON(ctx, key, &recreated)
+	if err != nil || !found || recreated["fresh"] != "1" || len(recreated) != 1 {
+		t.Fatalf("LoadAppSettingJSON after recreate = (%v, found=%v, err=%v), want map[fresh:1]",
+			recreated, found, err)
+	}
+}
+
+func TestSchemaV12FTS5DecouplingAndShortTokenSearchParity(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "pv12", "PV12")
+	seedSession(t, store, "s-v12-main", strPtr("pv12"), "初期タイトル", "idle")
+	seedSession(t, store, "s-v12-gen", nil, "一般セッション", "idle")
+	seedSession(t, store, "s-v12-arch", strPtr("pv12"), "アーカイブ済み", "archived")
+	seedSession(t, store, "s-v12-side", strPtr("pv12"), "サイド調査", "idle")
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET source = 'side_session', parent_session_id = 's-v12-main'
+		WHERE id = 's-v12-side';`); err != nil {
+		t.Fatalf("mark side session: %v", err)
+	}
+
+	insertEvent := func(sessionID string, turnSeq int, summary string, ts int64) int64 {
+		t.Helper()
+		seq, ierr := store.InsertEvent(ctx, EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     turnSeq,
+			Layer:       1,
+			Kind:        "user_message",
+			SummaryText: summary,
+			CreatedAt:   ts,
+		})
+		if ierr != nil {
+			t.Fatalf("InsertEvent(%s, %q): %v", sessionID, summary, ierr)
+		}
+		return seq
+	}
+	seqMain1 := insertEvent("s-v12-main", 1, "認証 timeout の調査", now)
+	seqMain2 := insertEvent("s-v12-main", 2, "設定 DB UI の更新", now+1)
+	seqGen := insertEvent("s-v12-gen", 1, "認証設定の整理", now+2)
+	seqArch := insertEvent("s-v12-arch", 1, "認証の履歴", now+3)
+	seqSide := insertEvent("s-v12-side", 1, "認証のサイド確認", now+4)
+	allSeqs := []int64{seqMain1, seqMain2, seqGen, seqArch, seqSide}
+
+	// --- 1. events_fts carries no denormalized title or project_tokens. ---
+	assertFTSMetadataBlank := func(stage string) {
+		t.Helper()
+		for _, seq := range allSeqs {
+			var title, tokens string
+			if qerr := store.Reader().QueryRowContext(ctx,
+				`SELECT title, project_tokens FROM events_fts WHERE rowid = ?;`, seq).Scan(&title, &tokens); qerr != nil {
+				t.Fatalf("%s: query events_fts row %d: %v", stage, seq, qerr)
+			}
+			if title != "" || tokens != "" {
+				t.Fatalf("%s: events_fts(rowid=%d) title=%q project_tokens=%q, want both blank",
+					stage, seq, title, tokens)
+			}
+		}
+	}
+	assertFTSMetadataBlank("after inserts")
+
+	// --- 2. event_short_tokens indexes every 1-2 rune token of the event text. ---
+	for _, tc := range []struct {
+		token string
+		seq   int64
+	}{
+		{"認", seqMain1}, {"認証", seqMain1}, {"設", seqMain2}, {"設定", seqMain2},
+		{"db", seqMain2}, {"ui", seqMain2}, {"設定", seqGen}, {"認証", seqArch}, {"認証", seqSide},
+	} {
+		var n int
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM event_short_tokens WHERE token = ? AND event_seq = ?;`,
+			tc.token, tc.seq).Scan(&n); qerr != nil {
+			t.Fatalf("query event_short_tokens(%q, %d): %v", tc.token, tc.seq, qerr)
+		}
+		if n != 1 {
+			t.Fatalf("event_short_tokens(%q, %d) rows = %d, want 1", tc.token, tc.seq, n)
+		}
+	}
+	var totalShortTokens int
+	if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM event_short_tokens;`).Scan(&totalShortTokens); qerr != nil {
+		t.Fatalf("count event_short_tokens: %v", qerr)
+	}
+	if totalShortTokens == 0 {
+		t.Fatal("event_short_tokens is empty after InsertEvent")
+	}
+
+	searchSeqs := func(project, query string) []int64 {
+		t.Helper()
+		hits, serr := store.SearchEvents(ctx, project, query)
+		if serr != nil {
+			t.Fatalf("SearchEvents(%s, %q): %v", project, query, serr)
+		}
+		out := make([]int64, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, h.Seq)
+		}
+		slices.Sort(out)
+		return out
+	}
+	// --- 3. Exact hit sets for 1-rune, 2-rune CJK, 2-letter acronyms, and mixed short+long queries. ---
+	for _, tc := range []struct {
+		query string
+		want  []int64
+	}{
+		{"認", []int64{seqMain1, seqGen, seqArch, seqSide}},
+		{"認証", []int64{seqMain1, seqGen, seqArch, seqSide}},
+		{"設定", []int64{seqMain2, seqGen}},
+		{"DB", []int64{seqMain2}},
+		{"UI", []int64{seqMain2}},
+		{"認証 timeout", []int64{seqMain1}},
+		{"設定 UI", []int64{seqMain2}},
+	} {
+		got := searchSeqs("ALL", tc.query)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("SearchEvents(ALL, %q) seqs = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+	if got := searchSeqs("PV12", "認証"); !slices.Equal(got, []int64{seqMain1, seqArch, seqSide}) {
+		t.Fatalf("SearchEvents(PV12, 認証) seqs = %v, want %v", got, []int64{seqMain1, seqArch, seqSide})
+	}
+	// Projectless sessions are reachable through the relational session_project_tokens index.
+	if got := searchSeqs("GENERAL", "認証設定"); !slices.Equal(got, []int64{seqGen}) {
+		t.Fatalf("pre-promotion SearchEvents(GENERAL, 認証設定) seqs = %v, want %v", got, []int64{seqGen})
+	}
+
+	// --- 4. UpdateSessionTitle never rewrites events_fts; title search reads live sessions.title. ---
+	if err := store.UpdateSessionTitle(ctx, "s-v12-main", "改題後のタイトル", now+10); err != nil {
+		t.Fatalf("UpdateSessionTitle: %v", err)
+	}
+	assertFTSMetadataBlank("after UpdateSessionTitle")
+	if got := searchSeqs("PV12", "改題後"); !slices.Equal(got, []int64{seqMain1, seqMain2}) {
+		t.Fatalf("post-rename SearchEvents(PV12, 改題後) seqs = %v, want %v",
+			got, []int64{seqMain1, seqMain2})
+	}
+	if got := searchSeqs("PV12", "初期タイトル"); len(got) != 0 {
+		t.Fatalf("post-rename SearchEvents(PV12, 初期タイトル) seqs = %v, want none", got)
+	}
+
+	// --- 5. PromoteSessionProjectTx switches GENERAL -> 0 hits and PV12 -> exact hits without
+	//        rewriting events_fts. ---
+	if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{
+		SessionID:        "s-v12-gen",
+		PrimaryProjectID: strPtr("pv12"),
+		WorktreePath:     "/wt/pv12/s-v12-gen",
+		GitBranch:        strPtr("ace/s-v12-gen"),
+		NowUnix:          now + 20,
+	}); err != nil {
+		t.Fatalf("PromoteSessionProjectTx: %v", err)
+	}
+	assertFTSMetadataBlank("after PromoteSessionProjectTx")
+	tokRows, err := store.Reader().QueryContext(ctx,
+		`SELECT project_mono FROM session_project_tokens WHERE session_id = 's-v12-gen' ORDER BY project_mono;`)
+	if err != nil {
+		t.Fatalf("query session_project_tokens: %v", err)
+	}
+	var monos []string
+	for tokRows.Next() {
+		var mono string
+		if serr := tokRows.Scan(&mono); serr != nil {
+			t.Fatalf("scan session_project_tokens: %v", serr)
+		}
+		monos = append(monos, mono)
+	}
+	if rerr := tokRows.Err(); rerr != nil {
+		t.Fatalf("iterate session_project_tokens: %v", rerr)
+	}
+	if cerr := tokRows.Close(); cerr != nil {
+		t.Fatalf("close session_project_tokens rows: %v", cerr)
+	}
+	if !slices.Equal(monos, []string{"PV12"}) {
+		t.Fatalf("session_project_tokens for s-v12-gen = %v, want [PV12]", monos)
+	}
+	if got := searchSeqs("GENERAL", "認証設定"); len(got) != 0 {
+		t.Fatalf("post-promotion SearchEvents(GENERAL, 認証設定) seqs = %v, want none", got)
+	}
+	hits, err := store.SearchEvents(ctx, "PV12", "認証設定")
+	if err != nil {
+		t.Fatalf("post-promotion SearchEvents(PV12, 認証設定): %v", err)
+	}
+	if len(hits) != 1 || hits[0].Seq != seqGen {
+		t.Fatalf("post-promotion SearchEvents(PV12, 認証設定) = %+v, want 1 hit seq=%d", hits, seqGen)
+	}
+	if hits[0].ProjectTokens != "proj:PV12" {
+		t.Fatalf("post-promotion hit ProjectTokens = %q, want proj:PV12", hits[0].ProjectTokens)
+	}
+	if got := searchSeqs("PV12", "認証"); !slices.Equal(got, []int64{seqMain1, seqGen, seqArch, seqSide}) {
+		t.Fatalf("post-promotion SearchEvents(PV12, 認証) seqs = %v, want %v",
+			got, []int64{seqMain1, seqGen, seqArch, seqSide})
+	}
+
+	// --- 6. Side-session exclusion and include_archive isolation stay server-side: the db layer
+	//        keeps returning archived and side-session hits with their row state untouched. ---
+	if got := searchSeqs("ALL", "認証"); !slices.Equal(got, []int64{seqMain1, seqGen, seqArch, seqSide}) {
+		t.Fatalf("SearchEvents(ALL, 認証) seqs = %v, want %v",
+			got, []int64{seqMain1, seqGen, seqArch, seqSide})
+	}
+	var archState, sideSource string
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state FROM sessions WHERE id = 's-v12-arch';`).Scan(&archState); qerr != nil {
+		t.Fatalf("query archived session state: %v", qerr)
+	}
+	if archState != "archived" {
+		t.Fatalf("s-v12-arch attention_state = %q, want archived", archState)
+	}
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT source FROM sessions WHERE id = 's-v12-side';`).Scan(&sideSource); qerr != nil {
+		t.Fatalf("query side session source: %v", qerr)
+	}
+	if sideSource != "side_session" {
+		t.Fatalf("s-v12-side source = %q, want side_session", sideSource)
+	}
+}
+
+// TestSchemaV12ProjectMonogramRenameUpdatesSessionProjectTokens proves that renaming a project
+// monogram through raw SQL (no Go helper involved) immediately rewrites session_project_tokens
+// for every session bound to that project, primary or linked, so project-filtered search flips
+// from the old monogram to the new one without touching events_fts.
+func TestSchemaV12ProjectMonogramRenameUpdatesSessionProjectTokens(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "p1", "AAA")
+	seedProject(t, store, "p2", "CCC")
+	seedSession(t, store, "s-mono-primary", strPtr("p1"), "主要セッション", "idle")
+	seedSession(t, store, "s-mono-linked", strPtr("p2"), "関連セッション", "idle")
+	if _, err := store.Writer().ExecContext(ctx, `
+		UPDATE sessions SET linked_project_ids = '["p1"]' WHERE id = 's-mono-linked';`); err != nil {
+		t.Fatalf("link p1 to s-mono-linked: %v", err)
+	}
+
+	insertEvent := func(sessionID string, turnSeq int, summary string, ts int64) int64 {
+		t.Helper()
+		seq, ierr := store.InsertEvent(ctx, EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     turnSeq,
+			Layer:       1,
+			Kind:        "user_message",
+			SummaryText: summary,
+			CreatedAt:   ts,
+		})
+		if ierr != nil {
+			t.Fatalf("InsertEvent(%s, %q): %v", sessionID, summary, ierr)
+		}
+		return seq
+	}
+	seqPrimary := insertEvent("s-mono-primary", 1, "認証ログの監査", now)
+	seqLinked := insertEvent("s-mono-linked", 1, "認証の関連調査", now+1)
+
+	searchSeqs := func(project, query string) []int64 {
+		t.Helper()
+		hits, serr := store.SearchEvents(ctx, project, query)
+		if serr != nil {
+			t.Fatalf("SearchEvents(%s, %q): %v", project, query, serr)
+		}
+		out := make([]int64, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, h.Seq)
+		}
+		slices.Sort(out)
+		return out
+	}
+	projectMonos := func(sessionID string) []string {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT project_mono FROM session_project_tokens WHERE session_id = ? ORDER BY project_mono;`, sessionID)
+		if qerr != nil {
+			t.Fatalf("query session_project_tokens for %s: %v", sessionID, qerr)
+		}
+		var monos []string
+		for rows.Next() {
+			var mono string
+			if serr := rows.Scan(&mono); serr != nil {
+				t.Fatalf("scan session_project_tokens for %s: %v", sessionID, serr)
+			}
+			monos = append(monos, mono)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iterate session_project_tokens for %s: %v", sessionID, rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close session_project_tokens for %s: %v", sessionID, cerr)
+		}
+		return monos
+	}
+
+	// --- 1. Before the rename both sessions resolve to AAA, and the linked session keeps the
+	//        unrelated CCC token of its primary project. ---
+	if monos := projectMonos("s-mono-primary"); !slices.Equal(monos, []string{"AAA"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-mono-primary) = %v, want [AAA]", monos)
+	}
+	if monos := projectMonos("s-mono-linked"); !slices.Equal(monos, []string{"AAA", "CCC"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-mono-linked) = %v, want [AAA CCC]", monos)
+	}
+	if got := searchSeqs("AAA", "認証"); !slices.Equal(got, []int64{seqPrimary, seqLinked}) {
+		t.Fatalf("pre-rename SearchEvents(AAA, 認証) seqs = %v, want %v", got, []int64{seqPrimary, seqLinked})
+	}
+	if got := searchSeqs("BBB", "認証"); len(got) != 0 {
+		t.Fatalf("pre-rename SearchEvents(BBB, 認証) seqs = %v, want none", got)
+	}
+	if got := searchSeqs("CCC", "認証"); !slices.Equal(got, []int64{seqLinked}) {
+		t.Fatalf("pre-rename SearchEvents(CCC, 認証) seqs = %v, want %v", got, []int64{seqLinked})
+	}
+
+	// --- 2. A raw-SQL monogram rename rewrites session_project_tokens atomically. ---
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE projects SET monogram = 'BBB' WHERE id = 'p1';`); err != nil {
+		t.Fatalf("raw-SQL UPDATE projects SET monogram: %v", err)
+	}
+	if monos := projectMonos("s-mono-primary"); !slices.Equal(monos, []string{"BBB"}) {
+		t.Fatalf("post-rename session_project_tokens(s-mono-primary) = %v, want [BBB]", monos)
+	}
+	if monos := projectMonos("s-mono-linked"); !slices.Equal(monos, []string{"BBB", "CCC"}) {
+		t.Fatalf("post-rename session_project_tokens(s-mono-linked) = %v, want [BBB CCC]", monos)
+	}
+	var staleRows int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM session_project_tokens WHERE project_mono = 'AAA';`).Scan(&staleRows); qerr != nil {
+		t.Fatalf("count stale session_project_tokens rows: %v", qerr)
+	}
+	if staleRows != 0 {
+		t.Fatalf("session_project_tokens still holds %d AAA rows after the rename, want 0", staleRows)
+	}
+
+	// --- 3. Search flips immediately: BBB hits both sessions, AAA hits nothing, CCC is intact. ---
+	if got := searchSeqs("BBB", "認証"); !slices.Equal(got, []int64{seqPrimary, seqLinked}) {
+		t.Fatalf("post-rename SearchEvents(BBB, 認証) seqs = %v, want %v", got, []int64{seqPrimary, seqLinked})
+	}
+	if got := searchSeqs("AAA", "認証"); len(got) != 0 {
+		t.Fatalf("post-rename SearchEvents(AAA, 認証) seqs = %v, want none", got)
+	}
+	if got := searchSeqs("CCC", "認証"); !slices.Equal(got, []int64{seqLinked}) {
+		t.Fatalf("post-rename SearchEvents(CCC, 認証) seqs = %v, want %v", got, []int64{seqLinked})
+	}
+	hits, err := store.SearchEvents(ctx, "BBB", "認証ログ")
+	if err != nil {
+		t.Fatalf("post-rename SearchEvents(BBB, 認証ログ): %v", err)
+	}
+	if len(hits) != 1 || hits[0].Seq != seqPrimary {
+		t.Fatalf("post-rename SearchEvents(BBB, 認証ログ) = %+v, want 1 hit seq=%d", hits, seqPrimary)
+	}
+	if hits[0].ProjectTokens != "proj:BBB" {
+		t.Fatalf("post-rename hit ProjectTokens = %q, want proj:BBB", hits[0].ProjectTokens)
+	}
+
+	// --- 4. events_fts keeps carrying no project metadata across the rename. ---
+	for _, seq := range []int64{seqPrimary, seqLinked} {
+		var title, tokens string
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT title, project_tokens FROM events_fts WHERE rowid = ?;`, seq).Scan(&title, &tokens); qerr != nil {
+			t.Fatalf("query events_fts row %d: %v", seq, qerr)
+		}
+		if title != "" || tokens != "" {
+			t.Fatalf("events_fts(rowid=%d) title=%q project_tokens=%q, want both blank", seq, title, tokens)
+		}
+	}
+}
+
+// TestSchemaV12ProjectMonogramRenamePreservesGeneralTokens proves the rename trigger is
+// symmetric with the project-delete trigger: renaming a project whose monogram happens to be
+// the reserved GENERAL must not strip the GENERAL tokens of unassigned sessions.
+func TestSchemaV12ProjectMonogramRenamePreservesGeneralTokens(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p-gen", "GENERAL")
+	seedSession(t, store, "s-unassigned", nil, "未割当セッション", "idle")
+	seedSession(t, store, "s-gen-owned", strPtr("p-gen"), "GENERAL 所有セッション", "idle")
+
+	sessionTokens := func(sessionID string) []string {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT project_mono FROM session_project_tokens WHERE session_id = ? ORDER BY project_mono;`, sessionID)
+		if qerr != nil {
+			t.Fatalf("query session_project_tokens for %s: %v", sessionID, qerr)
+		}
+		var monos []string
+		for rows.Next() {
+			var mono string
+			if serr := rows.Scan(&mono); serr != nil {
+				t.Fatalf("scan session_project_tokens for %s: %v", sessionID, serr)
+			}
+			monos = append(monos, mono)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iterate session_project_tokens for %s: %v", sessionID, rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close session_project_tokens for %s: %v", sessionID, cerr)
+		}
+		return monos
+	}
+
+	if got := sessionTokens("s-unassigned"); !slices.Equal(got, []string{"GENERAL"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-unassigned) = %v, want [GENERAL]", got)
+	}
+	if got := sessionTokens("s-gen-owned"); !slices.Equal(got, []string{"GENERAL"}) {
+		t.Fatalf("pre-rename session_project_tokens(s-gen-owned) = %v, want [GENERAL]", got)
+	}
+
+	// A raw-SQL rename away from GENERAL rewrites only the owning session's token.
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE projects SET monogram = 'REN' WHERE id = 'p-gen';`); err != nil {
+		t.Fatalf("raw-SQL UPDATE projects SET monogram: %v", err)
+	}
+	if got := sessionTokens("s-unassigned"); !slices.Equal(got, []string{"GENERAL"}) {
+		t.Fatalf("post-rename session_project_tokens(s-unassigned) = %v, want [GENERAL]", got)
+	}
+	if got := sessionTokens("s-gen-owned"); !slices.Equal(got, []string{"REN"}) {
+		t.Fatalf("post-rename session_project_tokens(s-gen-owned) = %v, want [REN]", got)
 	}
 }

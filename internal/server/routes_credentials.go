@@ -939,18 +939,28 @@ func (s *Server) resolveWebAuthnRPAndOrigin(r *http.Request) (rpID, expectedOrig
 }
 
 func (s *Server) ensureWebAuthnUserID(ctx context.Context) (string, error) {
-	var stored string
-	if found, err := s.store.LoadAppSettingJSON(ctx, webAuthnUserIDKey, &stored); err != nil {
-		return "", err
-	} else if found && strings.TrimSpace(stored) != "" {
-		return stored, nil
-	}
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	id := base64.RawURLEncoding.EncodeToString(raw)
-	if err := s.store.SaveAppSettingJSON(ctx, webAuthnUserIDKey, id); err != nil {
+	var id string
+	// Atomic read-modify-write so two concurrent first requests cannot mint different WebAuthn
+	// user handles and overwrite each other in app_settings.
+	err := s.store.UpdateAppSettingJSON(ctx, webAuthnUserIDKey, func(existing []byte, found bool) (any, bool, error) {
+		if found {
+			var stored string
+			if jerr := json.Unmarshal(existing, &stored); jerr != nil {
+				return nil, false, fmt.Errorf("decode %s: %w", webAuthnUserIDKey, jerr)
+			}
+			if strings.TrimSpace(stored) != "" {
+				id = stored
+				return nil, false, nil
+			}
+		}
+		raw := make([]byte, 32)
+		if _, rerr := rand.Read(raw); rerr != nil {
+			return nil, false, rerr
+		}
+		id = base64.RawURLEncoding.EncodeToString(raw)
+		return id, true, nil
+	})
+	if err != nil {
 		return "", err
 	}
 	return id, nil

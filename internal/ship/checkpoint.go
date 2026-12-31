@@ -144,6 +144,9 @@ type CheckpointInfo struct {
 	ChangedFiles          []string
 	PrunedRefs            []string
 	CreatedAt             int64
+	// Delta is the immutable post-turn worktree delta snapshot captured under the
+	// same worktree lock as the shadow tree (nil for projectless sessions).
+	Delta *WorktreeDeltaSnapshot
 }
 
 func isProjectless(primaryProjectID *string) bool {
@@ -316,10 +319,17 @@ func (m *CheckpointManager) captureWorktreeTreesLocked(
 	if err != nil {
 		return "", "", err
 	}
+	// Capture the shared post-turn delta snapshot under the worktree lock already held by
+	// the caller so downstream consumers never re-walk or re-diff the worktree.
+	delta, err := captureWorktreeDeltaSnapshotLocked(ctx, req.WorktreePath, preTreeSHA, postTreeSHA)
+	if err != nil {
+		return "", "", err
+	}
 	info.PostTreeSHA = &postTreeSHA
 	info.AgentCreatedUntracked = agentCreated
 	info.SkippedPaths = skipped
 	info.ChangedFiles = changed
+	info.Delta = delta
 	return postTreeSHA, gitCommonDir, nil
 }
 

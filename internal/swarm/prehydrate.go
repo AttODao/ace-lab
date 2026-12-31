@@ -270,6 +270,12 @@ func BuildMemberAssignmentPrompt(member mcp.SwarmLensSpec, roleKind, isolationMo
 // timeout > 0, advertises the member's wall-clock budget so the worker can pace itself and
 // post findings before the soft deadline fires.
 func BuildMemberAssignmentPromptWithTimeout(member mcp.SwarmLensSpec, roleKind, isolationMode string, maxToolSteps int, timeout time.Duration) string {
+	return BuildMemberAssignmentPromptWithOptions(member, roleKind, isolationMode, maxToolSteps, timeout, "")
+}
+
+// BuildMemberAssignmentPromptWithOptions renders the member-specific tail prompt with optional
+// wall-clock timeout and human-facing output language ("ja", "en", or "" for unspecified).
+func BuildMemberAssignmentPromptWithOptions(member mcp.SwarmLensSpec, roleKind, isolationMode string, maxToolSteps int, timeout time.Duration, lang string) string {
 	role := strings.TrimSpace(roleKind)
 	if role == "" {
 		role = RoleLens
@@ -318,6 +324,12 @@ func BuildMemberAssignmentPromptWithTimeout(member mcp.SwarmLensSpec, roleKind, 
 	b.WriteString("- Post each verified finding via ace_swarm_post immediately upon confirmation rather than holding all posts until the end; a confirmed finding that is never posted is lost.\n")
 	b.WriteString("- Publish structured findings, notes, questions, answers, claims, or adjudications using ace_swarm_post with fields: entry_kind, severity (P0/P1/P2/info), category, file_path, line_start, line_end, symbol, title, detail, evidence_snippet (verbatim excerpt from the file for mechanical verification), suggested_fix, and confidence (high/medium/low).\n")
 	b.WriteString("- Conclude with a concise summary of your verified conclusions.\n")
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "ja":
+		b.WriteString("- Language: write all human-facing output (ace_swarm_post title, detail, suggested_fix, and the final summary) in natural Japanese while keeping code, file_path, symbol names, evidence_snippet (verbatim from the workspace file for mechanical verification), entry_kind, severity, confidence, and category values in their canonical form.\n")
+	case "en":
+		b.WriteString("- Language: write all human-facing output (ace_swarm_post title, detail, suggested_fix, and the final summary) in clear, concise English.\n")
+	}
 	b.WriteString("</member-assignment>")
 	return b.String()
 }

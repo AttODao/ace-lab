@@ -33,7 +33,7 @@
   const VALID_FEATURE_SLOTS = new Set([
     'chat', 'flow_agent', 'architect',
     'review', 'swarm_lens', 'swarm_anchor', 'visual_inspect', 'flow_selector',
-    'handoff', 'adjudicator', 'reflect'
+    'handoff', 'adjudicator', 'reflect', 'side_session', 'auto_title'
   ]);
   const MAX_FEATURE_FALLBACKS = 2;
   const MAX_USER_WARM_WORKERS = 16;
@@ -45,11 +45,14 @@
   const MAX_USER_SESSION_AUTO_ARCHIVE_HOURS = 8760;
   const MAX_USER_ARCHIVED_SESSION_RETENTION_HOURS = 8760;
   const MAX_USER_SWARM_RETENTION_HOURS = 2160;
+  const MAX_USER_SWARM_MAX_RETAINED_RUNS = 500;
   const MAX_USER_BLOB_GC_GRACE_HOURS = 2160;
   const MAX_USER_CHECKPOINT_RETENTION_HOURS = 2160;
   const MAX_USER_CACHE_RETENTION_HOURS = 2160;
   const MIN_USER_PRUNE_IDLE_EPOCHS = 10;
   const MAX_USER_PRUNE_IDLE_EPOCHS = 1000;
+  const DEFAULT_AUTO_TITLE_INTERVAL = 2;
+  const MAX_USER_AUTO_TITLE_INTERVAL = 50;
 
   function normalizeConcurrencyInt(val, maxVal) {
     if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
@@ -61,6 +64,12 @@
     if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
     if (val === 0) return 0;
     if (val < MIN_USER_PRUNE_IDLE_EPOCHS || val > MAX_USER_PRUNE_IDLE_EPOCHS) return 0;
+    return val;
+  }
+
+  function normalizeAutoTitleInterval(val) {
+    if (typeof val !== 'number' || !Number.isInteger(val)) return DEFAULT_AUTO_TITLE_INTERVAL;
+    if (val < 0 || val > MAX_USER_AUTO_TITLE_INTERVAL) return DEFAULT_AUTO_TITLE_INTERVAL;
     return val;
   }
 
@@ -88,6 +97,7 @@
     session_auto_archive_hours: 0,
     archived_session_retention_hours: 0,
     swarm_retention_hours: 0,
+    swarm_max_retained_runs: 0,
     blob_gc_grace_hours: 0,
     checkpoint_retention_hours: 0,
     cache_retention_hours: 0,
@@ -96,6 +106,7 @@
     auto_macro_synthesis: true,
     prune_idle_epochs: 0,
     review_swarm_enabled: true,
+    auto_title_interval: DEFAULT_AUTO_TITLE_INTERVAL,
     feature_models: {},
     plugin_enabled: {}
   };
@@ -144,6 +155,9 @@
       swarm_retention_hours: typeof src.swarm_retention_hours === 'number' && Number.isInteger(src.swarm_retention_hours)
         ? src.swarm_retention_hours
         : DEFAULT_USER_SETTINGS.swarm_retention_hours,
+      swarm_max_retained_runs: typeof src.swarm_max_retained_runs === 'number' && Number.isInteger(src.swarm_max_retained_runs)
+        ? src.swarm_max_retained_runs
+        : DEFAULT_USER_SETTINGS.swarm_max_retained_runs,
       blob_gc_grace_hours: typeof src.blob_gc_grace_hours === 'number' && Number.isInteger(src.blob_gc_grace_hours)
         ? src.blob_gc_grace_hours
         : DEFAULT_USER_SETTINGS.blob_gc_grace_hours,
@@ -162,6 +176,9 @@
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
         ? src.review_swarm_enabled
         : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      auto_title_interval: typeof src.auto_title_interval === 'number' && Number.isInteger(src.auto_title_interval)
+        ? src.auto_title_interval
+        : DEFAULT_USER_SETTINGS.auto_title_interval,
       feature_models: {},
       plugin_enabled: {}
     };
@@ -242,6 +259,7 @@
       session_auto_archive_hours: normalizeConcurrencyInt(src.session_auto_archive_hours, MAX_USER_SESSION_AUTO_ARCHIVE_HOURS),
       archived_session_retention_hours: normalizeConcurrencyInt(src.archived_session_retention_hours, MAX_USER_ARCHIVED_SESSION_RETENTION_HOURS),
       swarm_retention_hours: normalizeConcurrencyInt(src.swarm_retention_hours, MAX_USER_SWARM_RETENTION_HOURS),
+      swarm_max_retained_runs: normalizeConcurrencyInt(src.swarm_max_retained_runs, MAX_USER_SWARM_MAX_RETAINED_RUNS),
       blob_gc_grace_hours: normalizeConcurrencyInt(src.blob_gc_grace_hours, MAX_USER_BLOB_GC_GRACE_HOURS),
       checkpoint_retention_hours: normalizeConcurrencyInt(src.checkpoint_retention_hours, MAX_USER_CHECKPOINT_RETENTION_HOURS),
       cache_retention_hours: normalizeConcurrencyInt(src.cache_retention_hours, MAX_USER_CACHE_RETENTION_HOURS),
@@ -252,6 +270,7 @@
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
         ? src.review_swarm_enabled
         : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      auto_title_interval: normalizeAutoTitleInterval(src.auto_title_interval),
       feature_models: {},
       plugin_enabled: {}
     };
@@ -354,6 +373,19 @@
       'chat.trace_show': 'Expand',
       'chat.new_draft': 'New draft',
       'chat.select_session': 'Select or create a session',
+      'chat.side_session': 'Side',
+      'chat.side_session_aria': 'Side session',
+      'chat.side_session_title': 'SIDE SESSION',
+      'chat.side_session_readonly': 'READ-ONLY',
+      'chat.side_session_empty': 'Ask about this session, its projects, flows, or swarms. Read-only — cannot edit files or run work.',
+      'chat.side_session_no_session': 'Select or start a session to open its read-only side session.',
+      'chat.side_session_placeholder': 'Ask about this session…',
+      'chat.side_session_reset': 'Reset',
+      'chat.side_session_quote_main': 'Copy to main composer',
+      'chat.side_session_quoted_toast': 'Copied to main composer',
+      'chat.side_session_close': 'Close side session',
+      'session.copy_id': 'Copy session ID',
+      'session.copied_id': 'Copied session ID',
       'composer.aria': 'Message input',
       'composer.attach': 'Attach file',
       'flow.new_flow': 'New Flow',
@@ -508,6 +540,19 @@
       'settings.slot.adjudicator.desc': 'Critic model used to adjudicate pending autonomous knowledge proposals.',
       'settings.slot.reflect.title': 'History Reflection',
       'settings.slot.reflect.desc': 'Critic model used to mine improvement proposals from past sessions.',
+      'settings.slot.side_session.title': 'Side Session',
+      'settings.slot.side_session.label': 'Side Session',
+      'settings.slot.side_session.desc': 'Read-only companion chat attached to a session to inspect its work, projects, flows, and swarms.',
+      'settings.slot.auto_title.title': 'Auto Session Title',
+      'settings.slot.auto_title.label': 'Auto Session Title',
+      'settings.slot.auto_title.desc': 'Lightweight model used to automatically generate and refresh session titles.',
+      'settings.behavior.auto_title_interval.label': 'Auto-title update interval',
+      'settings.behavior.auto_title_interval.desc': 'Update session title on the 1st chat send and every N sends thereafter (0 disables auto-titling).',
+      'settings.behavior.auto_title_interval.unit': 'sends',
+      'settings.behavior.auto_title_interval.off': 'Off',
+      'settings.behavior.auto_title_interval.summary': '1st + every {val} sends',
+      'settings.behavior.auto_title_interval.default_hint': 'Default: {val}',
+      'settings.behavior.auto_title_interval.invalid': 'Enter a whole number between 0 and 50 sends (0 disables auto-titling).',
       'settings.slot.primary_label': 'Primary',
       'settings.slot.fallback_1_label': 'Fallback 1',
       'settings.slot.fallback_2_label': 'Fallback 2',
@@ -699,6 +744,8 @@
       'settings.retention.archived_session.desc': 'Permanently delete archived sessions and their worktrees, scratch dirs, and checkpoint refs after this duration (0 disables, 1–8760h).',
       'settings.retention.swarm.label': 'Auto-delete finished swarms',
       'settings.retention.swarm.desc': 'Delete terminal swarm runs and board entries older than this duration (1–2160h).',
+      'settings.retention.swarm_max_runs.label': 'Max retained swarm runs',
+      'settings.retention.swarm_max_runs.desc': 'Keep only the latest N swarm runs and delete older finished runs automatically (1–500).',
       'settings.retention.blob_gc.label': 'CAS blob garbage collection grace period',
       'settings.retention.blob_gc.desc': 'Delete unreferenced blobs and orphaned blob files older than this duration (1–2160h).',
       'settings.retention.checkpoint.label': 'Git checkpoint ref retention',
@@ -713,6 +760,7 @@
       'settings.system.disk_free': 'Available disk space',
       'settings.retention.off': 'Off',
       'settings.retention.unit_hours': 'h',
+      'settings.retention.unit_runs': 'runs',
       'settings.retention.default_hint': 'Default: {val}',
       'settings.retention.overridden': 'Overridden',
       'settings.retention.invalid_range': 'Enter a whole number between {min} and {max} hours.',
@@ -1187,7 +1235,123 @@
       'settings.learning.prune_idle_epochs.inherit': 'Daemon default (inherit)',
       'settings.learning.prune_idle_epochs.overridden': 'Overridden: {val} epochs · 0 = inherit daemon default',
       'settings.learning.prune_idle_epochs.unit': 'epochs',
-      'settings.learning.prune_idle_epochs.invalid': 'Enter 0 (inherit daemon default) or an integer between 10 and 1000 epochs.'
+      'settings.learning.prune_idle_epochs.invalid': 'Enter 0 (inherit daemon default) or an integer between 10 and 1000 epochs.',
+      'swarm.title': 'Swarm',
+      'swarm.subtitle': 'Parallel read-only lens execution, live progress, and verified consensus findings.',
+      'swarm.refresh': 'Refresh',
+      'swarm.empty': 'No swarm runs yet. Start a read-only swarm from Chat to inspect parallel lenses and consensus findings.',
+      'swarm.runs_list_title': 'Swarm Runs',
+      'swarm.runs_aria': 'Swarm runs',
+      'swarm.origin_chat': 'Origin Chat',
+      'swarm.cancel': 'Cancel',
+      'swarm.delete': 'Delete',
+      'swarm.steer': 'Steer',
+      'swarm.steer_placeholder': 'Steer active swarm members…',
+      'swarm.steer_aria': 'Steer active swarm members',
+      'swarm.metric_members_quorum': 'Members / Quorum',
+      'swarm.metric_est_cost': 'Est. Cost',
+      'swarm.metric_cache_hit': 'Cache Hit',
+      'swarm.quorum_fmt': '{done}/{total} (quorum {quorum})',
+      'swarm.members_heading': 'Members',
+      'swarm.members_loading': 'Loading member details…',
+      'swarm.cancel_member': 'Cancel Member',
+      'swarm.role_anchor': 'ANCHOR',
+      'swarm.role_lens': 'LENS',
+      'swarm.iso_blind': 'blind',
+      'swarm.iso_shared_board': 'shared_board',
+      'swarm.anchor_adjudicated': 'anchor adjudicated',
+      'swarm.drift_default': 'Workspace drifted during swarm run.',
+      'swarm.findings_heading': 'Consensus Findings',
+      'swarm.findings_pending': 'Consensus findings will appear here once synthesized.',
+      'swarm.findings_empty': 'No consensus findings reported.',
+      'swarm.finding_untitled': '(untitled finding)',
+      'swarm.finding_members': 'Members: {list}',
+      'swarm.finding_suggested_fix': 'Suggested fix',
+      'swarm.rejected_heading': 'Rejected Findings',
+      'swarm.rejected_empty': 'No rejected findings.',
+      'swarm.entries_heading': 'Board Entries',
+      'swarm.entries_empty': 'No board entries recorded.',
+      'swarm.notes_heading': 'Notes & Open Questions',
+      'swarm.notes_sub': 'Notes',
+      'swarm.open_questions_sub': 'Open Questions',
+      'swarm.notes_empty': 'No notes or open questions.',
+      'swarm.member_tools': '{n} tools',
+      'swarm.member_tokens': 'in {in} · out {out}',
+      'swarm.member_cache': 'cache {pct}%',
+      'swarm.thinking_prefix': '[thinking]',
+      'swarm.inline_members': '{done}/{total} members',
+      'swarm.inline_verified': '{n} verified',
+      'swarm.inline_verified_ratio': '{verified}/{total} verified',
+      'swarm.open_swarm': 'Open Swarm',
+      'swarm.status.queued': 'queued',
+      'swarm.status.running': 'running',
+      'swarm.status.adjudicating': 'adjudicating',
+      'swarm.status.synthesizing': 'synthesizing',
+      'swarm.status.done': 'done',
+      'swarm.status.partial_done': 'partial_done',
+      'swarm.status.failed': 'failed',
+      'swarm.status.timed_out': 'timed_out',
+      'swarm.status.canceled': 'canceled',
+      'swarm.verify.confirmed': 'confirmed',
+      'swarm.verify.verified': 'verified',
+      'swarm.verify.unverified': 'unverified',
+      'swarm.verify.refuted': 'refuted',
+      'swarm.verify.snippet_mismatch': 'snippet_mismatch',
+      'swarm.verify.file_missing': 'file_missing',
+      'swarm.entry_kind.finding': 'finding',
+      'swarm.entry_kind.note': 'note',
+      'swarm.entry_kind.question': 'question',
+      'swarm.entry_kind.answer': 'answer',
+      'swarm.entry_kind.claim': 'claim',
+      'swarm.entry_kind.adjudication': 'adjudication',
+      'swarm.kind.explore': 'explore',
+      'swarm.kind.plan': 'plan',
+      'swarm.kind.review': 'review',
+      'swarm.kind.custom': 'custom',
+      'swarm.preset.explore': 'explore',
+      'swarm.preset.plan': 'plan',
+      'swarm.preset.review': 'review',
+      'swarm.preset.final_review': 'final_review',
+      'swarm.toast.canceled': 'Swarm run canceled',
+      'swarm.toast.member_canceled': 'Swarm member canceled',
+      'swarm.toast.steered': 'Steer sent to swarm',
+      'swarm.toast.updated': 'Swarm updated',
+      'swarm.toast.control_failed': 'Swarm control failed',
+      'swarm.toast.deleted': 'Swarm run deleted',
+      'swarm.toast.delete_failed': 'Failed to delete swarm run',
+      'swarm.toast.enter_steer': 'Enter steer guidance first',
+      'swarm.toast.load_failed': 'Failed to load swarms',
+      'swarm.toast.refresh_failed': 'Failed to refresh swarms',
+      'swarm.toast.detail_failed': 'Failed to load swarm detail',
+      'swarm.toast.open_session_failed': 'Failed to open session',
+      'rewind.title': 'Rewind',
+      'rewind.title_turn': 'Rewind to Turn #{turn}',
+      'rewind.no_checkpoints': 'No checkpoints recorded for this session.',
+      'rewind.side_session_disabled': 'Rewind is unavailable for side sessions.',
+      'rewind.turn_label': 'Checkpoint turn',
+      'rewind.turn_item': 'Turn #{turn}',
+      'rewind.preview_heading': 'Preview (dry run)',
+      'rewind.preview_loading': 'Running preview…',
+      'rewind.preview_error': 'Preview failed: {message}',
+      'rewind.affected_files': 'Affected files',
+      'rewind.agent_untracked': 'Agent-created untracked files',
+      'rewind.preserved_untracked': 'Preserved untracked files',
+      'rewind.skipped_paths': 'Skipped paths (not restored)',
+      'rewind.none': 'None',
+      'rewind.mode_heading': 'Rewind mode',
+      'rewind.mode_code_only': 'Code Only',
+      'rewind.mode_code_only_desc': 'Restore workspace files from the checkpoint only; conversation context is untouched.',
+      'rewind.mode_both': 'Restore Both',
+      'rewind.mode_both_desc': 'Stop the active worker, restore files, and replay pruned turns into a fresh session.',
+      'rewind.mode_context_only': 'Context Only',
+      'rewind.mode_context_only_desc': 'Rewind conversation context only; workspace files are untouched.',
+      'rewind.run_btn': 'Run Rewind',
+      'rewind.close': 'Close',
+      'rewind.target_turn': 'Target checkpoint turn',
+      'rewind.turn_option': 'Turn #{turn}',
+      'rewind.turn_option_title': 'Preview rewind to turn #{turn}',
+      'rewind.modes_aria': 'Rewind mode',
+      'rewind.both_hint': 'Restore Code and Context stops the active ACP worker and replays pruned turns into a fresh session.'
     },
     ja: {
       'nav.chat': 'チャット',
@@ -1241,6 +1405,19 @@
       'chat.trace_show': '展開',
       'chat.new_draft': '新しい下書き',
       'chat.select_session': 'セッションを選択または作成',
+      'chat.side_session': 'サイド',
+      'chat.side_session_aria': 'サイドセッション',
+      'chat.side_session_title': 'サイドセッション',
+      'chat.side_session_readonly': '参照専用',
+      'chat.side_session_empty': 'このセッションやプロジェクト・Flow・Swarmの内容について質問できます。参照専用のため編集や作業は行いません。',
+      'chat.side_session_no_session': 'セッションを選択または開始すると参照専用のサイドセッションを開けます。',
+      'chat.side_session_placeholder': 'このセッションについて質問…',
+      'chat.side_session_reset': 'リセット',
+      'chat.side_session_quote_main': 'メイン入力欄へ転記',
+      'chat.side_session_quoted_toast': 'メイン入力欄に転記しました',
+      'chat.side_session_close': 'サイドセッションを閉じる',
+      'session.copy_id': 'セッションIDをコピー',
+      'session.copied_id': 'セッションIDをコピーしました',
       'composer.aria': 'メッセージ入力',
       'composer.attach': 'ファイルを添付',
       'flow.new_flow': '新規フロー',
@@ -1395,6 +1572,19 @@
       'settings.slot.adjudicator.desc': '自律学習で未審査のナレッジ提案を判定する批評モデル。',
       'settings.slot.reflect.title': '履歴リフレクション',
       'settings.slot.reflect.desc': '過去セッションから改善提案を抽出する批評モデル。',
+      'settings.slot.side_session.title': 'サイドセッション',
+      'settings.slot.side_session.label': 'サイドセッション',
+      'settings.slot.side_session.desc': 'セッションに紐づく参照専用のサイドセッションで使用するモデル。',
+      'settings.slot.auto_title.title': '自動タイトル生成',
+      'settings.slot.auto_title.label': '自動タイトル生成',
+      'settings.slot.auto_title.desc': 'セッションタイトルを自動生成・更新する軽量モデル。',
+      'settings.behavior.auto_title_interval.label': '自動タイトル更新間隔',
+      'settings.behavior.auto_title_interval.desc': '初回と以降N回ごとのチャット送信時にタイトルを自動更新します（0で無効）。',
+      'settings.behavior.auto_title_interval.unit': '回',
+      'settings.behavior.auto_title_interval.off': 'オフ',
+      'settings.behavior.auto_title_interval.summary': '初回 + {val}回ごと',
+      'settings.behavior.auto_title_interval.default_hint': '既定: {val}',
+      'settings.behavior.auto_title_interval.invalid': '0〜50 の整数を入力してください（0で無効）。',
       'settings.slot.primary_label': 'プライマリ',
       'settings.slot.fallback_1_label': 'フォールバック 1',
       'settings.slot.fallback_2_label': 'フォールバック 2',
@@ -1586,6 +1776,8 @@
       'settings.retention.archived_session.desc': 'アーカイブ済みセッションとワークツリー・スクラッチ・チェックポイント参照をこの時間経過後に自動削除します (0で無効、1〜8760時間)。',
       'settings.retention.swarm.label': '完了済みスウォームの自動削除',
       'settings.retention.swarm.desc': '終了したスウォーム実行とボード履歴をこの時間経過後に自動削除します (1〜2160時間)。',
+      'settings.retention.swarm_max_runs.label': '保持するスウォーム履歴の最大件数',
+      'settings.retention.swarm_max_runs.desc': '最新 N 件のスウォームのみを保持し、それより古い終了済みスウォームを自動削除します (1〜500件)。',
       'settings.retention.blob_gc.label': 'CAS ブロブの削除猶予期間',
       'settings.retention.blob_gc.desc': '未参照の CAS ブロブや孤立ブロブファイルをこの時間経過後に自動削除します (1〜2160時間)。',
       'settings.retention.checkpoint.label': 'Git チェックポイント参照の保持期間',
@@ -1600,6 +1792,7 @@
       'settings.system.disk_free': 'ディスク空き容量',
       'settings.retention.off': 'オフ',
       'settings.retention.unit_hours': '時間',
+      'settings.retention.unit_runs': '件',
       'settings.retention.default_hint': '既定: {val}',
       'settings.retention.overridden': '上書き中',
       'settings.retention.invalid_range': '{min}〜{max}時間の範囲で整数を入力してください。',
@@ -2074,7 +2267,123 @@
       'settings.learning.prune_idle_epochs.inherit': 'デーモン既定値を継承',
       'settings.learning.prune_idle_epochs.overridden': '上書き中: {val} エポック · 0 = デーモン既定値を継承',
       'settings.learning.prune_idle_epochs.unit': 'エポック',
-      'settings.learning.prune_idle_epochs.invalid': '0（デーモン既定値を継承）または 10〜1000 の整数を入力してください。'
+      'settings.learning.prune_idle_epochs.invalid': '0（デーモン既定値を継承）または 10〜1000 の整数を入力してください。',
+      'swarm.title': 'スウォーム',
+      'swarm.subtitle': '読み取り専用レンズの並列実行、リアルタイム進捗、検証済み合意指摘を確認します。',
+      'swarm.refresh': '更新',
+      'swarm.empty': 'スウォーム実行はまだありません。チャットから読み取り専用スウォームを開始すると、並列レンズと合意指摘を確認できます。',
+      'swarm.runs_list_title': 'スウォーム履歴',
+      'swarm.runs_aria': 'スウォーム履歴一覧',
+      'swarm.origin_chat': '起動元チャット',
+      'swarm.cancel': 'キャンセル',
+      'swarm.delete': '削除',
+      'swarm.steer': '指示を送信',
+      'swarm.steer_placeholder': '実行中のスウォームメンバーへ指示を送信…',
+      'swarm.steer_aria': '実行中のスウォームメンバーへ指示を送信',
+      'swarm.metric_members_quorum': 'メンバー / 定足数',
+      'swarm.metric_est_cost': '推定コスト',
+      'swarm.metric_cache_hit': 'キャッシュ率',
+      'swarm.quorum_fmt': '{done}/{total} (定足数 {quorum})',
+      'swarm.members_heading': 'メンバー',
+      'swarm.members_loading': 'メンバー詳細を読み込み中…',
+      'swarm.cancel_member': 'メンバーを中止',
+      'swarm.role_anchor': 'アンカー',
+      'swarm.role_lens': 'レンズ',
+      'swarm.iso_blind': '独立評価',
+      'swarm.iso_shared_board': '共有ボード',
+      'swarm.anchor_adjudicated': 'アンカー裁定済み',
+      'swarm.drift_default': 'スウォーム実行中にワークスペースが変更されました。',
+      'swarm.findings_heading': '合意指摘',
+      'swarm.findings_pending': '統合が完了すると、合意指摘がここに表示されます。',
+      'swarm.findings_empty': '報告された合意指摘はありません。',
+      'swarm.finding_untitled': '（無題の指摘）',
+      'swarm.finding_members': 'メンバー: {list}',
+      'swarm.finding_suggested_fix': '修正案',
+      'swarm.rejected_heading': '却下された指摘',
+      'swarm.rejected_empty': '却下された指摘はありません。',
+      'swarm.entries_heading': 'ボード記録',
+      'swarm.entries_empty': 'ボード記録はありません。',
+      'swarm.notes_heading': 'メモと未解決の疑問',
+      'swarm.notes_sub': 'メモ',
+      'swarm.open_questions_sub': '未解決の疑問',
+      'swarm.notes_empty': 'メモや未解決の疑問はありません。',
+      'swarm.member_tools': 'ツール {n}回',
+      'swarm.member_tokens': '入力 {in} · 出力 {out}',
+      'swarm.member_cache': 'キャッシュ {pct}%',
+      'swarm.thinking_prefix': '[思考中]',
+      'swarm.inline_members': 'メンバー {done}/{total}',
+      'swarm.inline_verified': '検証済 {n}件',
+      'swarm.inline_verified_ratio': '検証済 {verified}/{total}件',
+      'swarm.open_swarm': 'Swarmを開く',
+      'swarm.status.queued': '待機中',
+      'swarm.status.running': '実行中',
+      'swarm.status.adjudicating': '裁定中',
+      'swarm.status.synthesizing': '統合中',
+      'swarm.status.done': '完了',
+      'swarm.status.partial_done': '一部完了',
+      'swarm.status.failed': '失敗',
+      'swarm.status.timed_out': 'タイムアウト',
+      'swarm.status.canceled': 'キャンセル済',
+      'swarm.verify.confirmed': '確定',
+      'swarm.verify.verified': '検証済',
+      'swarm.verify.unverified': '未検証',
+      'swarm.verify.refuted': '棄却',
+      'swarm.verify.snippet_mismatch': 'スニペット不一致',
+      'swarm.verify.file_missing': 'ファイル不在',
+      'swarm.entry_kind.finding': '指摘',
+      'swarm.entry_kind.note': 'メモ',
+      'swarm.entry_kind.question': '質問',
+      'swarm.entry_kind.answer': '回答',
+      'swarm.entry_kind.claim': '主張',
+      'swarm.entry_kind.adjudication': '裁定',
+      'swarm.kind.explore': '探索',
+      'swarm.kind.plan': '計画',
+      'swarm.kind.review': 'レビュー',
+      'swarm.kind.custom': 'カスタム',
+      'swarm.preset.explore': '探索',
+      'swarm.preset.plan': '計画',
+      'swarm.preset.review': 'レビュー',
+      'swarm.preset.final_review': '最終レビュー',
+      'swarm.toast.canceled': 'スウォーム実行をキャンセルしました',
+      'swarm.toast.member_canceled': 'スウォームメンバーを中止しました',
+      'swarm.toast.steered': 'スウォームへ指示を送信しました',
+      'swarm.toast.updated': 'スウォームを更新しました',
+      'swarm.toast.control_failed': 'スウォーム操作に失敗しました',
+      'swarm.toast.deleted': 'スウォーム実行を削除しました',
+      'swarm.toast.delete_failed': 'スウォーム実行の削除に失敗しました',
+      'swarm.toast.enter_steer': '先に指示内容を入力してください',
+      'swarm.toast.load_failed': 'スウォーム一覧の読み込みに失敗しました',
+      'swarm.toast.refresh_failed': 'スウォーム一覧の更新に失敗しました',
+      'swarm.toast.detail_failed': 'スウォーム詳細の読み込みに失敗しました',
+      'swarm.toast.open_session_failed': 'セッションを開けませんでした',
+      'rewind.title': '巻き戻し',
+      'rewind.title_turn': 'ターン #{turn} へ巻き戻し',
+      'rewind.no_checkpoints': 'このセッションにはチェックポイントが記録されていません。',
+      'rewind.side_session_disabled': 'サイドセッションでは巻き戻しを利用できません。',
+      'rewind.turn_label': 'チェックポイントのターン',
+      'rewind.turn_item': 'ターン #{turn}',
+      'rewind.preview_heading': 'プレビュー（ドライラン）',
+      'rewind.preview_loading': 'プレビューを実行中…',
+      'rewind.preview_error': 'プレビューに失敗しました: {message}',
+      'rewind.affected_files': '影響を受けるファイル',
+      'rewind.agent_untracked': 'エージェントが作成した未追跡ファイル',
+      'rewind.preserved_untracked': '保持される未追跡ファイル',
+      'rewind.skipped_paths': 'スキップされたパス（復元されません）',
+      'rewind.none': 'なし',
+      'rewind.mode_heading': '巻き戻しモード',
+      'rewind.mode_code_only': 'コードのみ',
+      'rewind.mode_code_only_desc': 'チェックポイントのワークスペースファイルだけを復元し、会話コンテキストは変更しません。',
+      'rewind.mode_both': 'コードとコンテキストを復元',
+      'rewind.mode_both_desc': '実行中のワーカーを停止し、ファイルを復元して、切り詰めたターンを新しいセッションへ再生します。',
+      'rewind.mode_context_only': 'コンテキストのみ',
+      'rewind.mode_context_only_desc': '会話コンテキストだけを巻き戻し、ワークスペースのファイルは変更しません。',
+      'rewind.run_btn': '巻き戻しを実行',
+      'rewind.close': '閉じる',
+      'rewind.target_turn': '対象のチェックポイントターン',
+      'rewind.turn_option': 'ターン #{turn}',
+      'rewind.turn_option_title': 'ターン #{turn} への巻き戻しをプレビュー',
+      'rewind.modes_aria': '巻き戻しモード',
+      'rewind.both_hint': 'コードとコンテキストを復元すると、実行中の ACP ワーカーを停止し、切り詰めたターンを新しいセッションへ再生します。'
     }
   };
 
@@ -2262,6 +2571,16 @@
     fileError: '',
     fileLoading: false,
     fileLoadSeq: 0,
+    sideSessionOpen: false,
+    sideSessionParentId: null,
+    sideSessionId: null,
+    sideSession: null,
+    sideSessionEvents: [],
+    sideSessionLoading: false,
+    sideSessionError: '',
+    sideSessionConfiguredSlot: null,
+    sideSessionDrafts: {},
+    sideSessionSending: false,
     clientMsgSeq: 0,
     settings: cloneSettings(DEFAULT_USER_SETTINGS),
     settingsRevision: 0,
@@ -2331,6 +2650,314 @@
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  /* ===== Safe URL sanitization, safe DOM builder, and safe event delegation ===== */
+
+  // ASCII control characters plus invisible Unicode spacing/format characters that
+  // browsers strip or ignore when parsing a URL scheme ("java\tscript:", "java\u200Bscript:").
+  const HREF_STRIP_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]+/g;
+  // Non-global copies used for stateless rejection probes.
+  const HREF_UNSAFE_CHAR_RE = /[\u0000-\u001F\u007F-\u00A0\u1680\u2000-\u200F\u2028-\u202F\u205F\u3000\uFEFF]/;
+  const HREF_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+  // Final allowlist re-validation applied to the normalized, entity-decoded value.
+  const SAFE_HREF_FINAL_RE = /^(?:https?:\/\/|mailto:|#|\/api\/v1\/blobs\/[0-9a-f]{64}$)/i;
+
+  const HREF_NAMED_ENTITIES = {
+    colon: ':', tab: '\t', newline: '\n', amp: '&', lt: '<', gt: '>',
+    quot: '"', apos: "'", sol: '/', bsol: '\\', period: '.', percnt: '%',
+    num: '#', quest: '?', equals: '=', semi: ';', nbsp: ' '
+  };
+
+  function decodeHrefEntitiesOnce(str) {
+    return String(str).replace(/&(#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z]{2,10});?/g, (match, body) => {
+      if (body.charCodeAt(0) === 35 /* # */) {
+        const isHex = body.charCodeAt(1) === 120 || body.charCodeAt(1) === 88;
+        const code = Number.parseInt(isHex ? body.slice(2) : body.slice(1), isHex ? 16 : 10);
+        if (!Number.isFinite(code) || code < 0 || code > 0x10FFFF) return match;
+        try {
+          return String.fromCodePoint(code);
+        } catch (err) {
+          return match;
+        }
+      }
+      const named = HREF_NAMED_ENTITIES[body.toLowerCase()];
+      return named === undefined ? match : named;
+    });
+  }
+
+  // Decode HTML entities (twice, so double-encoded payloads are caught) and strip
+  // control / invisible characters before any scheme inspection.
+  function normalizeHrefCandidate(rawURL) {
+    let s = String(rawURL === null || rawURL === undefined ? '' : rawURL);
+    s = decodeHrefEntitiesOnce(decodeHrefEntitiesOnce(s));
+    return s.replace(HREF_STRIP_RE, '').trim();
+  }
+
+  // Allows only https://, http://, mailto:, in-page "#" anchors, and internal
+  // /api/v1/blobs/<64 hex> URLs. Every other scheme (javascript:, vbscript:, data:,
+  // file:, blob:, protocol-relative //host, relative paths) returns ''.
+  // Pass { allowDataImage: true } to additionally allow inline PNG data URLs (img src).
+  function sanitizeHref(rawURL, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    const rawStr = String(rawURL === null || rawURL === undefined ? '' : rawURL);
+    // Entity decoding happens BEFORE stripping so entity-smuggled control characters
+    // ("https&#x09;://host", "java&#x09;script:alert(1)") are rejected outright instead
+    // of being silently normalized into an accepted URL.
+    const decoded = decodeHrefEntitiesOnce(decodeHrefEntitiesOnce(rawStr));
+    if (HREF_CONTROL_CHAR_RE.test(rawStr) || HREF_UNSAFE_CHAR_RE.test(decoded)) return '';
+    const cleaned = normalizeHrefCandidate(rawStr);
+    if (!cleaned) return '';
+    if (HREF_UNSAFE_CHAR_RE.test(cleaned)) return '';
+
+    // Percent-decoded probe: catches "%6Aavascript:" style obfuscation.
+    let probe = cleaned;
+    try {
+      probe = decodeURIComponent(cleaned);
+    } catch (err) {
+      // Keep the raw probe when percent-decoding fails.
+    }
+    probe = probe.replace(HREF_STRIP_RE, '').trim();
+    if (!probe) return '';
+
+    const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(probe);
+    if (scheme) {
+      const proto = scheme[1].toLowerCase();
+      if (proto === 'data') {
+        if (options.allowDataImage && /^data:image\/png;base64,[a-zA-Z0-9+/=]+$/i.test(probe)) {
+          return probe;
+        }
+        return '';
+      }
+      if (proto !== 'https' && proto !== 'http' && proto !== 'mailto') return '';
+    }
+
+    // Final re-validation on the normalized, entity-decoded value: only the allowlisted
+    // shapes (http(s)://, mailto:, "#" anchor, internal /api/v1/blobs/<sha256> URL) may
+    // leave this function.
+    if (!SAFE_HREF_FINAL_RE.test(cleaned)) return '';
+    return cleaned;
+  }
+
+  const HTML_TAG_NAMES = new Set([
+    'a', 'abbr', 'address', 'area', 'article', 'aside', 'audio', 'b', 'base', 'bdi', 'bdo',
+    'blockquote', 'body', 'br', 'button', 'canvas', 'caption', 'cite', 'code', 'col', 'colgroup',
+    'data', 'datalist', 'dd', 'del', 'details', 'dfn', 'dialog', 'div', 'dl', 'dt', 'em',
+    'embed', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+    'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'i', 'iframe', 'img', 'input',
+    'ins', 'kbd', 'label', 'legend', 'li', 'link', 'main', 'map', 'mark', 'menu', 'meta',
+    'meter', 'nav', 'noscript', 'object', 'ol', 'optgroup', 'option', 'output', 'p', 'param',
+    'picture', 'pre', 'progress', 'q', 'rp', 'rt', 'ruby', 's', 'samp', 'script', 'section',
+    'select', 'slot', 'small', 'source', 'span', 'strong', 'style', 'sub', 'summary', 'sup',
+    'table', 'tbody', 'td', 'template', 'textarea', 'tfoot', 'th', 'thead', 'time', 'title',
+    'tr', 'track', 'u', 'ul', 'var', 'video', 'wbr'
+  ]);
+
+  const URL_ATTR_NAMES = new Set(['href', 'src', 'action', 'formaction', 'poster', 'xlink:href', 'data']);
+
+  function camelToKebab(name) {
+    return String(name).replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`);
+  }
+
+  function createShimNode(tag) {
+    const upper = String(tag || 'div').toUpperCase();
+    return {
+      tagName: upper,
+      nodeName: upper,
+      nodeType: 1,
+      className: '',
+      id: '',
+      textContent: '',
+      children: [],
+      attributes: Object.create(null),
+      dataset: {},
+      style: {},
+      listeners: Object.create(null),
+      setAttribute(k, v) { this.attributes[String(k)] = String(v); },
+      getAttribute(k) {
+        const key = String(k);
+        return Object.prototype.hasOwnProperty.call(this.attributes, key) ? this.attributes[key] : null;
+      },
+      removeAttribute(k) { delete this.attributes[String(k)]; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(type, fn) {
+        const arr = this.listeners[type] || (this.listeners[type] = []);
+        arr.push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = this.listeners[type];
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      },
+      classList: {
+        add() {},
+        remove() {},
+        toggle() {},
+        contains() { return false; }
+      }
+    };
+  }
+
+  // Writes an attribute, blocking inline event handlers and unsafe URL values.
+  function setSafeAttr(node, name, value) {
+    if (!node || typeof node.setAttribute !== 'function') return;
+    const raw = String(name);
+    const lname = raw.toLowerCase();
+    if (lname.startsWith('on')) return;
+    // Raw-markup sinks are never written as attributes either.
+    if (lname === 'srcdoc') return;
+    let out = value;
+    if (URL_ATTR_NAMES.has(lname)) {
+      const safe = sanitizeHref(value, lname === 'src' ? { allowDataImage: true } : undefined);
+      if (!safe) {
+        if (typeof node.removeAttribute === 'function') node.removeAttribute(raw);
+        return;
+      }
+      out = safe;
+    } else if (lname === 'style') {
+      const styleStr = String(value);
+      if (/javascript:|expression\s*\(/i.test(styleStr)) return;
+      out = styleStr;
+    }
+    node.setAttribute(raw, String(out));
+  }
+
+  function appendSafeChild(node, child, doc) {
+    if (child === null || child === undefined || child === false || child === true) return;
+    if (Array.isArray(child)) {
+      for (const item of child) appendSafeChild(node, item, doc);
+      return;
+    }
+    if (typeof child === 'string' || typeof child === 'number') {
+      const text = String(child);
+      if (doc && typeof doc.createTextNode === 'function' && typeof node.appendChild === 'function') {
+        node.appendChild(doc.createTextNode(text));
+      } else if (typeof node.appendChild === 'function') {
+        node.appendChild(text);
+        node.textContent = String(node.textContent || '') + text;
+      }
+      return;
+    }
+    if (typeof node.appendChild === 'function') node.appendChild(child);
+  }
+
+  // Property names that can inject raw markup or execute strings. AceLab.el never
+  // assigns these, so the builder is XSS-safe by construction: children become text
+  // nodes and event listeners must be functions bound through addEventListener.
+  const BLOCKED_EL_PROPS = new Set([
+    'innerhtml', 'outerhtml', 'srcdoc', 'insertadjacenthtml', 'insertadjacentelement', 'insertadjacenttext'
+  ]);
+
+  function applyElProps(node, props, doc) {
+    for (const key of Object.keys(props)) {
+      const value = props[key];
+      if (value === null || value === undefined || value === false) continue;
+      if (BLOCKED_EL_PROPS.has(String(key).toLowerCase())) continue;
+      if (key === 'className' || key === 'class') {
+        if (typeof value === 'string') node.className = value;
+        continue;
+      }
+      if (key === 'text' || key === 'textContent') {
+        node.textContent = String(value);
+        continue;
+      }
+      if (key === 'dataset' && typeof value === 'object') {
+        for (const dk of Object.keys(value)) {
+          const dv = value[dk];
+          if (dv === null || dv === undefined) continue;
+          if (node.dataset) node.dataset[dk] = String(dv);
+          setSafeAttr(node, `data-${camelToKebab(dk)}`, dv);
+        }
+        continue;
+      }
+      if (key === 'attrs' && typeof value === 'object') {
+        for (const ak of Object.keys(value)) {
+          const av = value[ak];
+          if (av === null || av === undefined || av === false) continue;
+          setSafeAttr(node, ak, av);
+        }
+        continue;
+      }
+      if (key === 'style' && typeof value === 'object') {
+        for (const sk of Object.keys(value)) {
+          const sv = value[sk];
+          if (sv === null || sv === undefined) continue;
+          if (node.style && typeof node.style.setProperty === 'function') {
+            node.style.setProperty(sk, String(sv));
+          } else if (node.style) {
+            node.style[sk] = String(sv);
+          }
+        }
+        continue;
+      }
+      if (/^on[A-Za-z]/.test(key)) {
+        // Listeners attach programmatically; inline handler strings are dropped.
+        if (typeof value === 'function' && typeof node.addEventListener === 'function') {
+          node.addEventListener(key.slice(2).toLowerCase(), value);
+        }
+        continue;
+      }
+      if (URL_ATTR_NAMES.has(String(key).toLowerCase())) {
+        setSafeAttr(node, key, value);
+        continue;
+      }
+      if (key in node && typeof node[key] !== 'function') {
+        try {
+          node[key] = value;
+        } catch (err) {
+          setSafeAttr(node, key, value);
+        }
+        continue;
+      }
+      setSafeAttr(node, key, value);
+    }
+  }
+
+  // Zero-build safe DOM builder. String and number children always become text nodes
+  // (auto-escaped, never parsed as HTML). Event handlers must be functions passed as
+  // on* props; inline handler strings are ignored. innerHTML/outerHTML/srcdoc/
+  // insertAdjacentHTML props are rejected outright. href/src values pass through
+  // sanitizeHref and are dropped when unsafe.
+  //
+  // Legacy compatibility: a single non-tag string argument resolves an element by id
+  // (el('modal-box')), the historical AceLab.el(id) contract used across the SPA
+  // modules. Passing props or children always selects the builder form.
+  function buildEl(tag, props, ...children) {
+    const tagName = typeof tag === 'string' ? tag.trim() : '';
+    if (!tagName) return null;
+    const isKnownTag = HTML_TAG_NAMES.has(tagName.toLowerCase());
+    if (!isKnownTag && props === undefined && children.length === 0) {
+      return (typeof document !== 'undefined' && document && typeof document.getElementById === 'function')
+        ? document.getElementById(tagName)
+        : null;
+    }
+    const doc = (typeof document !== 'undefined' && document) ? document : null;
+    const node = (doc && typeof doc.createElement === 'function')
+      ? doc.createElement(tagName)
+      : createShimNode(tagName);
+    if (props && typeof props === 'object') applyElProps(node, props, doc);
+    for (const child of children) appendSafeChild(node, child, doc);
+    return node;
+  }
+
+  // Safe event delegation: resolves ev.target.closest(selector), verifies the match
+  // lives inside root, then invokes handler(ev, matchedElement). Returns an unsubscribe fn.
+  function delegateEvent(root, eventType, selector, handler) {
+    const noop = () => {};
+    if (!root || typeof root.addEventListener !== 'function' || typeof handler !== 'function') return noop;
+    const listener = (ev) => {
+      const target = ev && ev.target ? ev.target : null;
+      if (!target || typeof target.closest !== 'function') return;
+      const matched = target.closest(selector);
+      if (!matched) return;
+      if (matched !== root && typeof root.contains === 'function' && !root.contains(matched)) return;
+      handler(ev, matched);
+    };
+    root.addEventListener(eventType, listener);
+    return () => {
+      if (typeof root.removeEventListener === 'function') root.removeEventListener(eventType, listener);
+    };
   }
 
   function safeTone(tone) {
@@ -4069,10 +4696,13 @@
     if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
     if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
     if (state.flowCanvasHydrated && typeof AceLab.renderFlowView === 'function') AceLab.renderFlowView();
+    if (typeof AceLab.renderInlineSwarmCard === 'function') AceLab.renderInlineSwarmCard();
     const editorBusy = state.view === 'settings' && typeof AceLab.hasActiveSettingsEditor === 'function'
       ? Boolean(AceLab.hasActiveSettingsEditor())
       : (typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view));
-    if (state.view === 'tasks') {
+    if (state.view === 'swarm') {
+      if (typeof AceLab.renderSwarmView === 'function') AceLab.renderSwarmView();
+    } else if (state.view === 'tasks') {
       if (!editorBusy && typeof AceLab.renderTasksView === 'function') AceLab.renderTasksView();
     } else if (state.view === 'knowledge') {
       if (!editorBusy && typeof AceLab.renderKnowledgeView === 'function') AceLab.renderKnowledgeView();
@@ -4543,6 +5173,9 @@
     HIDE_FLOW_SESSIONS_KEY,
     INSPECTOR_DOCK_KEY,
     UI_PREFS_STORAGE_KEY,
+    DEFAULT_AUTO_TITLE_INTERVAL,
+    MAX_USER_AUTO_TITLE_INTERVAL,
+    VALID_FEATURE_SLOTS,
     DEFAULT_USER_SETTINGS,
     I18N,
     SESSION_INPUTS_KEY,
@@ -4556,9 +5189,11 @@
     registerView,
     registerModal,
     registerActions,
-    el,
+    el: buildEl,
     setHTMLIfChanged,
     esc,
+    sanitizeHref,
+    delegateEvent,
     safeTone,
     normalizeSHA256,
     blobURL,
@@ -4632,6 +5267,7 @@
     formatTime,
     cloneSettings,
     normalizeUserSettings,
+    normalizeAutoTitleInterval,
     currentThinkingDisplay,
     resolveEffectiveLocale,
     resolveEffectiveTheme,

@@ -592,6 +592,11 @@ func validateExecutionConfig(ex ExecutionConfig) error {
 	if ex.OffloadWoLGraceSec < 5 {
 		return fmt.Errorf("%w: execution.offload_wol_grace_s must be >= 5, got %d", ErrInvalidConfig, ex.OffloadWoLGraceSec)
 	}
+	switch ex.OffloadDirtyWorktreePolicy {
+	case "", OffloadDirtyWorktreePolicyExternalSync, OffloadDirtyWorktreePolicyFallbackLocal, OffloadDirtyWorktreePolicyReject:
+	default:
+		return fmt.Errorf("%w: execution.dirty_worktree_policy %q invalid", ErrInvalidConfig, ex.OffloadDirtyWorktreePolicy)
+	}
 	return nil
 }
 
@@ -842,6 +847,9 @@ func validateSwarmConfig(s *SwarmConfig) error {
 	}
 	if s.RetentionHours < 0 {
 		return fmt.Errorf("%w: swarm.retention_hours must be >= 0, got %d", ErrInvalidConfig, s.RetentionHours)
+	}
+	if s.MaxRetainedRuns < 0 || s.MaxRetainedRuns > MaxUserSwarmMaxRetainedRuns {
+		return fmt.Errorf("%w: swarm.max_retained_runs must be in 0..%d, got %d", ErrInvalidConfig, MaxUserSwarmMaxRetainedRuns, s.MaxRetainedRuns)
 	}
 	if !isFiniteNonNeg(s.DefaultMaxCostUSD) {
 		return fmt.Errorf("%w: swarm.default_max_cost_usd must be finite and >= 0, got %v", ErrInvalidConfig, s.DefaultMaxCostUSD)

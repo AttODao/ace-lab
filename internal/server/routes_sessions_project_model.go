@@ -49,6 +49,30 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "model_id or effort is required")
 		return
 	}
+
+	// The level-1 per-session state-transition mutex serialises the model switch against
+	// concurrent send / rewind / delete / project promotion so exactly one transition wins
+	// and a rejected switch leaves zero partial mutations. The critical section ends before
+	// stopSessionResources because tearing down a live worker is long-running work.
+	stopResources := false
+	terr := s.coordinator().WithTransition(ctx, id, func(tctx context.Context) error {
+		s.applySessionModelPatch(tctx, w, id, req, reqModel, &stopResources)
+		return nil
+	})
+	if terr != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "request_canceled", "request canceled while waiting for the session state transition lock")
+		return
+	}
+	if stopResources {
+		s.stopSessionResources(ctx, id)
+	}
+}
+
+// applySessionModelPatch validates and applies a PATCH /api/v1/sessions/{id}/model request
+// while the caller holds the per-session state-transition mutex. It writes the HTTP response
+// itself and sets *stopResources when the caller must tear down the session's live worker
+// resources after the mutex has been released.
+func (s *Server) applySessionModelPatch(ctx context.Context, w http.ResponseWriter, id string, req patchModelRequest, reqModel string, stopResources *bool) {
 	row, ok := s.requireSession(ctx, w, id)
 	if !ok {
 		return
@@ -254,7 +278,8 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 			writeJSONError(w, http.StatusConflict, "session_busy", "cannot switch model while session is "+cur.AttentionState)
 			return
 		}
-		s.stopSessionResources(ctx, id)
+		// Tear down the live worker only after the caller releases the transition mutex.
+		*stopResources = true
 		summary := fmt.Sprintf("Model switched to %s (%s); prefix rebuilt.", modelID, engineID)
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:   id,
@@ -345,81 +370,67 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
-	res, status, code, err := s.updateSessionProjects(ctx, id, primaryPtr, req.PrimaryProjectID.Set, linked, req.LinkedProjectIDs.Set)
-	if err != nil {
-		if status == 0 {
-			status = http.StatusInternalServerError
+	// The level-1 per-session state-transition mutex serialises the project transition
+	// against concurrent send / rewind / delete / model switching so exactly one transition
+	// wins and a rejected update leaves zero partial mutations.
+	terr := s.coordinator().WithTransition(ctx, id, func(tctx context.Context) error {
+		res, status, code, uerr := s.updateSessionProjects(tctx, id, primaryPtr, req.PrimaryProjectID.Set, linked, req.LinkedProjectIDs.Set)
+		if uerr != nil {
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			if code == "" {
+				code = "internal_error"
+			}
+			writeJSONError(w, status, code, uerr.Error())
+			return nil
 		}
-		if code == "" {
-			code = "internal_error"
-		}
-		writeJSONError(w, status, code, err.Error())
+		s.writeJSON(w, http.StatusOK, res)
+		return nil
+	})
+	if terr != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "request_canceled", "request canceled while waiting for the session state transition lock")
 		return
 	}
-	s.writeJSON(w, http.StatusOK, res)
 }
 
-func resolveSessionTokensInTx(ctx context.Context, tx *sql.Tx, primaryID sql.NullString, linkedIDs []string) (string, error) {
-	var tokens []string
-	seen := make(map[string]bool)
-	addTok := func(tok string) {
-		if !seen[tok] {
-			seen[tok] = true
-			tokens = append(tokens, tok)
+// validateSessionProjectRefsInTx verifies that every referenced project exists, returning
+// db.ErrProjectNotFound for the first unknown id. Project ownership itself is indexed by
+// session_project_tokens, which SyncSessionProjectTokensTx and the sessions_project_tokens_au
+// trigger keep in lockstep, so no events_fts rows are touched here.
+func validateSessionProjectRefsInTx(ctx context.Context, tx *sql.Tx, primaryID sql.NullString, linkedIDs []string) error {
+	if primaryID.Valid && primaryID.String != "" {
+		if err := ensureProjectExistsInTx(ctx, tx, primaryID.String); err != nil {
+			return err
 		}
-	}
-	if !primaryID.Valid || primaryID.String == "" {
-		addTok(db.GeneralProjectToken)
-	} else {
-		var mono string
-		if err := tx.QueryRowContext(ctx, `SELECT monogram FROM projects WHERE id = ?;`, primaryID.String).Scan(&mono); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return "", fmt.Errorf("%w: %s", db.ErrProjectNotFound, primaryID.String)
-			}
-			return "", fmt.Errorf("server: lookup primary project %s: %w", primaryID.String, err)
-		}
-		addTok("proj:" + mono)
 	}
 	for _, lid := range linkedIDs {
-		var mono string
-		if err := tx.QueryRowContext(ctx, `SELECT monogram FROM projects WHERE id = ?;`, lid).Scan(&mono); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return "", fmt.Errorf("%w: %s", db.ErrProjectNotFound, lid)
-			}
-			return "", fmt.Errorf("server: lookup linked project %s: %w", lid, err)
+		if err := ensureProjectExistsInTx(ctx, tx, lid); err != nil {
+			return err
 		}
-		addTok("proj:" + mono)
 	}
-	return strings.Join(tokens, " "), nil
+	return nil
 }
 
-func refreshEventsFTSForSessionsTx(ctx context.Context, tx *sql.Tx, sessionIDs []string) error {
+// ensureProjectExistsInTx returns db.ErrProjectNotFound when projectID is absent from projects.
+func ensureProjectExistsInTx(ctx context.Context, tx *sql.Tx, projectID string) error {
+	var mono string
+	if err := tx.QueryRowContext(ctx, `SELECT monogram FROM projects WHERE id = ?;`, projectID).Scan(&mono); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", db.ErrProjectNotFound, projectID)
+		}
+		return fmt.Errorf("server: lookup project %s: %w", projectID, err)
+	}
+	return nil
+}
+
+// syncSessionProjectTokensForSessionsTx recomputes session_project_tokens for each session so
+// project filtering and search stay correct after a project rename or deletion. Historical
+// events_fts rows are never rewritten: events_fts.project_tokens stays blank and every project
+// filter resolves through session_project_tokens at query time.
+func syncSessionProjectTokensForSessionsTx(ctx context.Context, tx *sql.Tx, sessionIDs []string) error {
 	for _, sid := range sessionIDs {
-		var primaryID sql.NullString
-		var linkedJSON string
-		if err := tx.QueryRowContext(ctx,
-			`SELECT primary_project_id, linked_project_ids FROM sessions WHERE id = ?;`, sid,
-		).Scan(&primaryID, &linkedJSON); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return err
-		}
-		var linked []string
-		if linkedJSON != "" && linkedJSON != "[]" {
-			if jerr := json.Unmarshal([]byte(linkedJSON), &linked); jerr != nil {
-				return jerr
-			}
-		}
-		tokens, err := resolveSessionTokensInTx(ctx, tx, primaryID, linked)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE events_fts SET project_tokens = ?
-			WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`,
-			tokens, sid,
-		); err != nil {
+		if err := db.SyncSessionProjectTokensTx(ctx, tx, sid); err != nil {
 			return err
 		}
 	}
@@ -486,8 +497,7 @@ func (s *Server) updateSessionLinkedProjectsTx(ctx context.Context, id string, c
 		return http.StatusConflict, "session_conflict", errors.New("session primary_project_id changed concurrently")
 	}
 
-	newTokens, tokErr := resolveSessionTokensInTx(ctx, tx, txPrimary, effectiveLinked)
-	if tokErr != nil {
+	if tokErr := validateSessionProjectRefsInTx(ctx, tx, txPrimary, effectiveLinked); tokErr != nil {
 		if errors.Is(tokErr, db.ErrProjectNotFound) {
 			return http.StatusUnprocessableEntity, "unknown_project", tokErr
 		}
@@ -499,12 +509,8 @@ func (s *Server) updateSessionLinkedProjectsTx(ctx context.Context, id string, c
 	); uerr != nil {
 		return http.StatusInternalServerError, "db_error", uerr
 	}
-	if _, ferr := tx.ExecContext(ctx, `
-		UPDATE events_fts SET project_tokens = ?
-		WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`,
-		newTokens, id,
-	); ferr != nil {
-		return http.StatusInternalServerError, "db_error", ferr
+	if serr := db.SyncSessionProjectTokensTx(ctx, tx, id); serr != nil {
+		return http.StatusInternalServerError, "db_error", serr
 	}
 	if cerr := tx.Commit(); cerr != nil {
 		return http.StatusInternalServerError, "db_error", cerr
@@ -560,6 +566,9 @@ func (s *Server) updateSessionProjects(ctx context.Context, sessionID string, pr
 			return nil, http.StatusNotFound, "not_found", err
 		}
 		return nil, http.StatusInternalServerError, "db_error", err
+	}
+	if isSideSessionRow(row) {
+		return nil, http.StatusUnprocessableEntity, "side_session_read_only", errors.New("side sessions inherit projects from their parent session and cannot be modified directly")
 	}
 
 	var curPrimary *string
@@ -1294,7 +1303,10 @@ func (s *Server) listProjectsWithCounts(ctx context.Context) ([]projectView, err
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT primary_project_id,
 		       COUNT(*),
-		       COALESCE(SUM(CASE WHEN attention_state IN ('handoff', 'blocked', 'errored') THEN 1 ELSE 0 END), 0)
+		       COALESCE(SUM(CASE WHEN attention_state IN ('handoff', 'blocked', 'errored')
+		                          AND source != 'flow'
+		                          AND TRIM(COALESCE(flow_node_id, '')) = ''
+		                     THEN 1 ELSE 0 END), 0)
 		FROM sessions
 		WHERE primary_project_id IS NOT NULL
 		  AND primary_project_id != ''
@@ -1939,7 +1951,7 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", cerr
 		}
 		if prevMono != rec.monogram && len(affectedSessions) > 0 {
-			if ferr := refreshEventsFTSForSessionsTx(ctx, tx, affectedSessions); ferr != nil {
+			if ferr := syncSessionProjectTokensForSessionsTx(ctx, tx, affectedSessions); ferr != nil {
 				return projectView{}, nil, http.StatusInternalServerError, "db_error", ferr
 			}
 		}
@@ -2201,7 +2213,7 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 	}
 
 	if len(ftsSessionIDs) > 0 {
-		if ferr := refreshEventsFTSForSessionsTx(ctx, tx, ftsSessionIDs); ferr != nil {
+		if ferr := syncSessionProjectTokensForSessionsTx(ctx, tx, ftsSessionIDs); ferr != nil {
 			return nil, http.StatusInternalServerError, "db_error", ferr
 		}
 	}
@@ -3144,6 +3156,7 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		SessionAutoArchiveHours:       req.SessionAutoArchiveHours,
 		ArchivedSessionRetentionHours: req.ArchivedSessionRetentionHours,
 		SwarmRetentionHours:           req.SwarmRetentionHours,
+		SwarmMaxRetainedRuns:          req.SwarmMaxRetainedRuns,
 		BlobGCGraceHours:              req.BlobGCGraceHours,
 		CheckpointRetentionHours:      req.CheckpointRetentionHours,
 		CacheRetentionHours:           req.CacheRetentionHours,
@@ -3152,6 +3165,7 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		AutoMacroSynthesis:            req.AutoMacroSynthesis,
 		PruneIdleEpochs:               req.PruneIdleEpochs,
 		ReviewSwarmEnabled:            req.ReviewSwarmEnabled,
+		AutoTitleInterval:             req.AutoTitleInterval,
 		PluginEnabled:                 req.PluginEnabled,
 		FeatureModels:                 req.FeatureModels,
 	}

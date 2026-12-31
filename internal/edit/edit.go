@@ -36,15 +36,18 @@ type PathAuthorizer func(relOrAbsPath string) error
 
 // EditRequest carries normalized parameters for EditStrategy dispatch.
 type EditRequest struct {
-	WorktreeDir        string
-	ResolvedPath       string // canonical path for single-file strategies
-	DisplayPath        string // user-facing relative/raw path
-	StartRef, EndRef   string
-	Replacement        string
-	OldText, NewText   string
-	Patch              string
-	MaxSingleEditLines int
-	Authorize          PathAuthorizer
+	WorktreeDir           string
+	ResolvedPath          string // canonical path for single-file strategies
+	DisplayPath           string // user-facing relative/raw path
+	StartRef, EndRef      string
+	AnchorRef             string // optional interior "<line>:<hash4>" guard for the single-hunk hashline path
+	Replacement           string
+	OldText, NewText      string
+	Patch                 string
+	Edits                 []HashlineHunk // optional atomic multi-hunk hashline edit list
+	MaxSingleEditLines    int
+	MaxAggregateEditLines int // optional cap on the summed per-hunk changed lines of a multi-hunk edit
+	Authorize             PathAuthorizer
 }
 
 // EditResult summarizes the outcome of an EditStrategy.Apply call.

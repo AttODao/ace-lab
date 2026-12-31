@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -106,6 +105,12 @@ type TurnRequest struct {
 	// WrapUpMarginOverride optionally overrides SessionConfig.WrapUpMargin for this turn
 	// (for example Phase 2 adjudication turns with a tighter soft-deadline margin).
 	WrapUpMarginOverride time.Duration
+	// TurnTimeout optionally bounds execution AFTER quota wait, pre-turn command, and
+	// subprocess permit acquisition so queued turns do not burn their execution timeout while waiting.
+	TurnTimeout time.Duration
+	// OnTurnExecutionStart is optionally invoked once per candidate right after subprocess permit
+	// acquisition and execution deadline setup, receiving the effective deadline (zero if unbounded).
+	OnTurnExecutionStart func(deadline time.Time)
 }
 
 // TurnResult captures the outcome of a completed turn.
@@ -140,19 +145,23 @@ type DeliveryResult struct {
 }
 
 type managedSession struct {
-	mu                  sync.Mutex
-	steerMu             sync.Mutex
-	cfg                 SessionConfig
-	driver              EngineDriver
-	acpSessionID        string
-	frozenPrefixSHA256  string
-	lastMode            string
-	lastUnattended      bool
-	lastAgentLanguage   string
-	lastUILanguage      string
-	running             bool
-	activeMCPCalls      int
-	acceptingSteer      bool
+	mu                 sync.Mutex
+	steerMu            sync.Mutex
+	cfg                SessionConfig
+	driver             EngineDriver
+	acpSessionID       string
+	frozenPrefixSHA256 string
+	lastMode           string
+	lastUnattended     bool
+	lastAgentLanguage  string
+	lastUILanguage     string
+	running            bool
+	activeMCPCalls     int
+	acceptingSteer     bool
+	// stopping is true while StopSession holds the session inside its stop window. It is
+	// guarded by steerMu and makes a racing Steer abort instead of inserting a
+	// prompt_queue row or enqueueing a .queue file after the stop began.
+	stopping            bool
 	turnSeq             int
 	attemptSteers       []string
 	ephemeralSteerQueue []string
@@ -190,6 +199,10 @@ type managedSession struct {
 	// turnWrapUpMargin is the per-turn wrap-up margin override (0 falls back to cfg.WrapUpMargin).
 	turnDeadline     time.Time
 	turnWrapUpMargin time.Duration
+	// turnCtl owns the per-turn step budget, soft-deadline wrap-up gate, and usage
+	// accounting for the running turn. Both the PreToolUse hook path and the in-process
+	// openai_http loop delegate to it instead of duplicating the budget math.
+	turnCtl *TurnController
 }
 
 func (ms *managedSession) getBaselineEffort() string {
@@ -2851,6 +2864,36 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 	return ms
 }
 
+// turnControllerFor returns the TurnController governing the session's running turn,
+// creating a config-derived one when the session has none yet (a PreToolUse hook lookup
+// outside an active turn). It returns nil when no per-turn step budget, soft deadline, or
+// wrap-up gate applies to the session, so the hook stays off for unconstrained sessions.
+func (m *WorkerManager) turnControllerFor(ms *managedSession, cfg SessionConfig, maxSteps int, deadline time.Time, wrapUpMargin time.Duration) *TurnController {
+	if ms == nil {
+		return nil
+	}
+	ms.mu.Lock()
+	ctl := ms.turnCtl
+	if ctl == nil {
+		if maxSteps <= 0 {
+			maxSteps = cfg.MaxToolSteps
+		}
+		ctl = NewTurnController(TurnBudget{
+			MaxToolSteps:  maxSteps,
+			Deadline:      deadline,
+			WrapUpMargin:  wrapUpMargin,
+			IsSwarmWorker: cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker,
+			Now:           m.clock.Now,
+		})
+		ms.turnCtl = ctl
+	}
+	ms.mu.Unlock()
+	if !ctl.BudgetActive() {
+		return nil
+	}
+	return ctl
+}
+
 // PreToolUsePolicyLookup returns the effective PreToolUsePolicy for sessionID,
 // combining EngineSpec.NativeShellDenyFatal || Profile.ToolPreset.NativeShellDenyFatal,
 // DisableAllTools, SkillsMountDir/OnSkillRead skill-hit callback, and registered MCP allowlists.
@@ -2907,46 +2950,22 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 		}
 	}
 
-	// Swarm worker sessions get a per-turn tool step budget that always exempts the
-	// board-posting tools so a member can still publish verified findings and conclude.
-	// The per-turn override (TurnRequest.MaxToolStepsOverride) wins over cfg.MaxToolSteps.
-	// The same hook also enforces the soft-deadline wrap-up gate: once the remaining turn
-	// time budget drops to or below the wrap-up margin, further tool calls are denied so
-	// the worker posts its verified findings and concludes.
+	// Swarm worker sessions get a per-turn tool step budget and a soft-deadline wrap-up
+	// gate owned by the session's TurnController — the same implementation the
+	// in-process openai_http tool loop uses. The per-turn override
+	// (TurnRequest.MaxToolStepsOverride) wins over cfg.MaxToolSteps, and the board-posting
+	// tools stay exempt so a member can still publish verified findings and conclude.
 	var checkBudget func(toolName string) (bool, string)
-	maxSteps := turnMaxToolSteps
-	if maxSteps <= 0 {
-		maxSteps = cfg.MaxToolSteps
-	}
-	if cfg.Visibility != nil && cfg.Visibility.IsSwarmWorker && (maxSteps > 0 || (!turnDeadline.IsZero() && wrapUpMargin > 0)) {
+	if ctl := m.turnControllerFor(ms, cfg, turnMaxToolSteps, turnDeadline, wrapUpMargin); ctl != nil {
 		checkBudget = func(toolName string) (bool, string) {
-			low := strings.ToLower(strings.TrimSpace(toolName))
-			if low == "ace_swarm_post" || low == "ace_swarm_board" ||
-				strings.HasSuffix(low, "__ace_swarm_post") || strings.HasSuffix(low, "__ace_swarm_board") {
-				return true, ""
-			}
+			allowed, reason := ctl.CheckToolStep(toolName)
 			ms.mu.Lock()
-			defer ms.mu.Unlock()
-			dl := ms.turnDeadline
-			margin := ms.turnWrapUpMargin
-			if margin <= 0 {
-				margin = cfg.WrapUpMargin
+			ms.turnToolSteps = ctl.ToolSteps()
+			ms.mu.Unlock()
+			if notices := ctl.TakeNotices(); len(notices) > 0 {
+				log.Printf("acp: session %s tool budget notice: %s", cfg.SessionID, strings.Join(notices, " | "))
 			}
-			if !dl.IsZero() && margin > 0 {
-				rem := dl.Sub(m.clock.Now())
-				if rem <= margin {
-					remSec := int(math.Ceil(rem.Seconds()))
-					if remSec < 0 {
-						remSec = 0
-					}
-					return false, fmt.Sprintf("time budget wrap-up (%ds remaining); post verified findings via ace_swarm_post and conclude now.", remSec)
-				}
-			}
-			if maxSteps > 0 && ms.turnToolSteps >= maxSteps {
-				return false, fmt.Sprintf("max_tool_steps (%d) reached; post verified findings via ace_swarm_post and conclude now.", maxSteps)
-			}
-			ms.turnToolSteps++
-			return true, ""
+			return allowed, reason
 		}
 	}
 

@@ -2750,8 +2750,7 @@ func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
 	}
 	var mgr *acp.WorkerManager
 	h = newTestSwarmHarness(t, handler, func(opts *Options, _ *stubQuotaGuard) {
-		driverClk := opts.Clock
-		// A real clock is required so the phase-2 context carries a measurable deadline.
+		// A real clock is required so RunTurn's TurnTimeout applies a measurable context deadline.
 		opts.Clock = config.RealClock{}
 		opts.SwarmCfg.Phase2TimeoutSec = phase2TimeoutSec
 		opts.SwarmCfg.DefaultMaxToolSteps = phase1MaxSteps
@@ -2786,13 +2785,13 @@ func TestSwarmPhase2TimeoutAndACPStdioStepGuard(t *testing.T) {
 		opts.SwarmCfg.Presets = presets
 
 		factory := func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
-			return &fakeSwarmDriver{cfg: cfg, clock: driverClk, handler: handler, lastUsed: driverClk.Now()}, nil
+			return &fakeSwarmDriver{cfg: cfg, clock: opts.Clock, handler: handler, lastUsed: opts.Clock.Now()}, nil
 		}
 		mgr = acp.NewWorkerManager(
 			acp.WithStore(opts.DB),
 			acp.WithEventBus(opts.Bus),
 			acp.WithQuotaGuard(opts.Quota),
-			acp.WithClock(driverClk),
+			acp.WithClock(opts.Clock),
 			acp.WithManagerLimits(4, 10*time.Minute, 60*time.Second, 200*time.Millisecond, 500*time.Millisecond),
 			acp.WithMaxConcurrentSubprocesses(12),
 			acp.WithInProcessToolCaller(opts.MCP.CallToolInProcess),
@@ -4888,4 +4887,2421 @@ func TestSwarmDeadlineMarginsLongReasoningAnchors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSwarmMemberTimeoutStartsAfterPermitAcquisition(t *testing.T) {
+	ctx := context.Background()
+	const memberTimeout = 30 * time.Second
+
+	hold0Entered, releaseHold0 := make(chan struct{}), make(chan struct{})
+	hold1Entered, releaseHold1 := make(chan struct{}), make(chan struct{})
+	member1Entered, releaseMember1 := make(chan struct{}), make(chan struct{})
+	member2Entered := make(chan struct{})
+
+	var (
+		member1CtxErrBefore atomic.Value
+		member1CtxErrAfter  atomic.Value
+		swarmMemberCalls    atomic.Int64
+		customACP           *acp.WorkerManager
+		runtimeDir          string
+	)
+
+	driverHandler := func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		switch call.SessionID {
+		case "s-hold-0":
+			close(hold0Entered)
+			select {
+			case <-releaseHold0:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "hold0-ok"}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		case "s-hold-1":
+			close(hold1Entered)
+			select {
+			case <-releaseHold1:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "hold1-ok"}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		default:
+			if swarmMemberCalls.Add(1) == 1 {
+				member1CtxErrBefore.Store(fmt.Sprint(pctx.Err()))
+				close(member1Entered)
+				select {
+				case <-releaseMember1:
+				case <-pctx.Done():
+					return acp.SessionPromptResult{}, pctx.Err()
+				}
+				member1CtxErrAfter.Store(fmt.Sprint(pctx.Err()))
+				return acp.SessionPromptResult{
+					StopReason: "end_turn",
+					Text:       "queued member completed cleanly",
+					ToolCalls:  1,
+					Usage:      &acp.SessionPromptUsage{InputTokens: 400, CachedReadTokens: 200, OutputTokens: 60},
+				}, nil
+			}
+			close(member2Entered)
+			<-pctx.Done()
+			return acp.SessionPromptResult{}, pctx.Err()
+		}
+	}
+
+	h := newTestSwarmHarness(t, driverHandler, func(opts *Options, _ *stubQuotaGuard) {
+		preset := opts.SwarmCfg.Presets["explore"]
+		preset.DefaultWorkerCount = 1
+		preset.MaxWorkers = 2
+		opts.SwarmCfg.Presets["explore"] = preset
+		runtimeDir = opts.RuntimeDir
+		customACP = acp.NewWorkerManager(
+			acp.WithStore(opts.DB),
+			acp.WithEventBus(opts.Bus),
+			acp.WithQuotaGuard(opts.Quota),
+			acp.WithClock(opts.Clock),
+			acp.WithManagerLimits(4, 10*time.Minute, 60*time.Second, 200*time.Millisecond, 500*time.Millisecond),
+			acp.WithMaxConcurrentSubprocesses(2),
+			acp.WithInProcessToolCaller(opts.MCP.CallToolInProcess),
+			acp.WithToolVisibilityLister(opts.MCP.ListToolsForContext),
+			acp.WithDriverFactory("fake_acp", func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+				return &fakeSwarmDriver{cfg: cfg, clock: opts.Clock, handler: driverHandler, lastUsed: opts.Clock.Now()}, nil
+			}),
+		)
+		t.Cleanup(func() { customACP.Shutdown(context.Background()) })
+		opts.ACP = customACP
+	})
+
+	waitCh := func(ch <-chan struct{}, label string) {
+		t.Helper()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+
+	for _, holder := range []struct {
+		sid   string
+		depth int
+	}{{"s-hold-0", 0}, {"s-hold-1", 1}} {
+		if err := customACP.RegisterSession(acp.SessionConfig{
+			SessionID: holder.sid, EngineID: "eng-primary", EngineSpec: config.EngineSpec{Kind: "fake_acp"},
+			ModelID: "model-fast", Profile: config.ModelBehaviorProfile{ProfileID: "prof-default"},
+			WorktreePath: h.repoDir, RuntimeDir: runtimeDir, Ephemeral: true, SubprocessDepth: holder.depth,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", holder.sid, err)
+		}
+	}
+
+	hold0Done, hold1Done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := customACP.RunTurn(ctx, acp.TurnRequest{SessionID: "s-hold-0", TurnSeq: 1, UserPrompt: "hold 0"})
+		hold0Done <- err
+	}()
+	waitCh(hold0Entered, "hold0Entered")
+	go func() {
+		_, err := customACP.RunTurn(ctx, acp.TurnRequest{SessionID: "s-hold-1", TurnSeq: 1, UserPrompt: "hold 1"})
+		hold1Done <- err
+	}()
+	waitCh(hold1Entered, "hold1Entered")
+
+	// Both subprocess permits (2/2) are held. Start a 1-member swarm with a 30s timeout.
+	started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "explore", Goal: "Verify member timeout starts after permit acquisition",
+		WorktreePath: h.repoDir, TimeoutSec: int(memberTimeout.Seconds()), Wait: false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	waitForSwarmCond(t, "swarm member enters RunTurn queue", func() bool {
+		return customACP.ActiveTurnCount() == 3
+	})
+
+	queuedSnap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+	if err != nil {
+		t.Fatalf("GetRun while queued: %v", err)
+	}
+	if len(queuedSnap.Members) != 1 || queuedSnap.Members[0].Status != MemberQueued || queuedSnap.Members[0].StartedAt != nil {
+		t.Fatalf("queued member = %+v, want status=%q started_at=nil", queuedSnap.Members, MemberQueued)
+	}
+
+	// Advance fake clock by 3x memberTimeout while waiting for a subprocess permit.
+	h.clock.Advance(3 * memberTimeout)
+	select {
+	case <-member1Entered:
+		t.Fatal("swarm member entered prompt while subprocess permits were saturated")
+	default:
+	}
+
+	stillQueued, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+	if err != nil {
+		t.Fatalf("GetRun after queued clock advance: %v", err)
+	}
+	if stillQueued.Status != StatusRunning || len(stillQueued.Members) != 1 ||
+		stillQueued.Members[0].Status != MemberQueued || stillQueued.Members[0].StartedAt != nil {
+		t.Fatalf("still-queued snapshot = (status=%q members=%+v), want running with queued member", stillQueued.Status, stillQueued.Members)
+	}
+
+	// Release holder 1; queued member acquires a permit, transitions to running, and finishes cleanly.
+	wantStartUnix := h.clock.Now().Unix()
+	close(releaseHold1)
+	if herr := <-hold1Done; herr != nil {
+		t.Fatalf("s-hold-1 RunTurn: %v", herr)
+	}
+	waitCh(member1Entered, "member1Entered")
+
+	runningSnap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+	if err != nil {
+		t.Fatalf("GetRun while running: %v", err)
+	}
+	if len(runningSnap.Members) != 1 || runningSnap.Members[0].Status != MemberRunning ||
+		runningSnap.Members[0].StartedAt == nil || *runningSnap.Members[0].StartedAt != wantStartUnix {
+		t.Fatalf("running member = %+v, want status=%q started_at=%d", runningSnap.Members, MemberRunning, wantStartUnix)
+	}
+
+	h.clock.Advance(20 * time.Second)
+	close(releaseMember1)
+
+	var finalRun mcp.SwarmRunInfo
+	waitForSwarmCond(t, "queued swarm run completion", func() bool {
+		got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if gerr != nil {
+			return false
+		}
+		finalRun = got
+		return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+	if finalRun.Status != StatusDone || len(finalRun.Members) != 1 ||
+		finalRun.Members[0].Status != MemberDone || finalRun.Members[0].ErrorSummary != "" ||
+		finalRun.Members[0].SummaryText != "queued member completed cleanly" {
+		t.Fatalf("final run = (status=%q err=%q members=%+v), want done", finalRun.Status, finalRun.ErrorSummary, finalRun.Members)
+	}
+	if got := member1CtxErrBefore.Load(); got != "<nil>" {
+		t.Fatalf("member ctx err on entry = %v, want <nil>", got)
+	}
+	if got := member1CtxErrAfter.Load(); got != "<nil>" {
+		t.Fatalf("member ctx err after 20s = %v, want <nil>", got)
+	}
+
+	close(releaseHold0)
+	if herr := <-hold0Done; herr != nil {
+		t.Fatalf("s-hold-0 RunTurn: %v", herr)
+	}
+
+	// Sanity check: exceeding memberTimeout AFTER permit acquisition still enforces deadline.
+	run2, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "explore", Goal: "Verify post-permit deadline still times out",
+		WorktreePath: h.repoDir, TimeoutSec: int(memberTimeout.Seconds()), Wait: false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun(2): %v", err)
+	}
+	waitCh(member2Entered, "member2Entered")
+	h.clock.Advance(memberTimeout)
+
+	var timedOutRun mcp.SwarmRunInfo
+	waitForSwarmCond(t, "post-permit timed out run", func() bool {
+		got, gerr := h.engine.GetRun(ctx, run2.ID, false, 0, 0)
+		if gerr != nil {
+			return false
+		}
+		timedOutRun = got
+		return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+	if timedOutRun.Status != StatusFailed || len(timedOutRun.Members) != 1 || timedOutRun.Members[0].Status != MemberTimedOut {
+		t.Fatalf("post-permit timeout run = (status=%q members=%+v), want failed/timed_out", timedOutRun.Status, timedOutRun.Members)
+	}
+}
+
+func TestSwarmPhase2AdjudicationTimeoutStartsAfterSubprocessPermit(t *testing.T) {
+	ctx := context.Background()
+	const p2Timeout = 30 * time.Second
+
+	hold0Entered, releaseHold0 := make(chan struct{}), make(chan struct{})
+	hold1Entered, releaseHold1 := make(chan struct{}), make(chan struct{})
+	lens1Done := make(chan struct{})
+	anchorP1Entered, releaseAnchorP1 := make(chan struct{}), make(chan struct{})
+	anchorP2Entered, releaseAnchorP2 := make(chan struct{}), make(chan struct{})
+	anchorP2TimeoutEntered := make(chan struct{})
+
+	var (
+		lensCalls      atomic.Int32
+		anchorP1Calls  atomic.Int32
+		anchorP2Calls  atomic.Int32
+		p2CtxErrBefore atomic.Value
+		p2CtxErrAfter  atomic.Value
+		customACP      *acp.WorkerManager
+		runtimeDir     string
+		h              *testSwarmHarness
+	)
+
+	driverHandler := func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		switch call.SessionID {
+		case "s-hold-0":
+			close(hold0Entered)
+			select {
+			case <-releaseHold0:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "hold-0 done"}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		case "s-hold-1":
+			close(hold1Entered)
+			select {
+			case <-releaseHold1:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "hold-1 done"}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		}
+		if strings.HasSuffix(call.SessionID, "-lens-a") {
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryFinding, Severity: "P1", Category: "security",
+				FilePath: "pkg/auth.go", LineStart: 9, Title: "Literal token compare",
+				EvidenceSnippet: `return tok == "secret"`,
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			if lensCalls.Add(1) == 1 {
+				close(lens1Done)
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "lens-a ok", ToolCalls: 1, Usage: &acp.SessionPromptUsage{InputTokens: 200, OutputTokens: 30}}, nil
+		}
+		if strings.HasSuffix(call.SessionID, "-anchor") {
+			if call.TurnSeq == 1 {
+				if anchorP1Calls.Add(1) == 1 {
+					close(anchorP1Entered)
+					select {
+					case <-releaseAnchorP1:
+					case <-pctx.Done():
+						return acp.SessionPromptResult{}, pctx.Err()
+					}
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "anchor phase1 ok", ToolCalls: 1, Usage: &acp.SessionPromptUsage{InputTokens: 250, OutputTokens: 40}}, nil
+			}
+			if anchorP2Calls.Add(1) == 1 {
+				p2CtxErrBefore.Store(fmt.Sprint(pctx.Err()))
+				close(anchorP2Entered)
+				select {
+				case <-releaseAnchorP2:
+				case <-pctx.Done():
+					return acp.SessionPromptResult{}, pctx.Err()
+				}
+				p2CtxErrAfter.Store(fmt.Sprint(pctx.Err()))
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "anchor phase2 adjudicated cleanly", ToolCalls: 1, Usage: &acp.SessionPromptUsage{InputTokens: 300, OutputTokens: 50}}, nil
+			}
+			close(anchorP2TimeoutEntered)
+			<-pctx.Done()
+			return acp.SessionPromptResult{}, pctx.Err()
+		}
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+	}
+
+	h = newTestSwarmHarness(t, driverHandler, func(opts *Options, _ *stubQuotaGuard) {
+		opts.SwarmCfg.Phase2TimeoutSec = int(p2Timeout.Seconds())
+		runtimeDir = opts.RuntimeDir
+		customACP = acp.NewWorkerManager(
+			acp.WithStore(opts.DB), acp.WithEventBus(opts.Bus), acp.WithQuotaGuard(opts.Quota), acp.WithClock(opts.Clock),
+			acp.WithManagerLimits(6, 10*time.Minute, 60*time.Second, 200*time.Millisecond, 500*time.Millisecond),
+			acp.WithMaxConcurrentSubprocesses(2),
+			acp.WithInProcessToolCaller(opts.MCP.CallToolInProcess),
+			acp.WithToolVisibilityLister(opts.MCP.ListToolsForContext),
+			acp.WithDriverFactory("fake_acp", func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+				return &fakeSwarmDriver{cfg: cfg, clock: opts.Clock, handler: driverHandler, lastUsed: opts.Clock.Now()}, nil
+			}),
+		)
+		t.Cleanup(func() { customACP.Shutdown(context.Background()) })
+		opts.ACP = customACP
+	})
+
+	waitCh := func(ch <-chan struct{}, label string) {
+		t.Helper()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+
+	for _, sid := range []string{"s-hold-0", "s-hold-1"} {
+		if err := customACP.RegisterSession(acp.SessionConfig{
+			SessionID: sid, EngineID: "eng-primary", EngineSpec: config.EngineSpec{Kind: "fake_acp"},
+			ModelID: "model-fast", Profile: config.ModelBehaviorProfile{ProfileID: "prof-default"},
+			WorktreePath: h.repoDir, RuntimeDir: runtimeDir, Ephemeral: true, SubprocessDepth: 1,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+	}
+
+	run1, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "Verify Phase 2 timeout starts after permit acquisition",
+		WorktreePath: h.repoDir, WorkerCount: intPtr(1), IncludeAnchor: boolPtr(true), Wait: false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun(1): %v", err)
+	}
+	waitCh(lens1Done, "lens1Done")
+	waitCh(anchorP1Entered, "anchorP1Entered")
+	waitForSwarmCond(t, "lens-a finishes leaving only anchor Phase 1 active", func() bool {
+		return customACP.ActiveTurnCount() == 1
+	})
+
+	hold0Done, hold1Done := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, herr := customACP.RunTurn(ctx, acp.TurnRequest{SessionID: "s-hold-0", TurnSeq: 1, UserPrompt: "hold 0"})
+		hold0Done <- herr
+	}()
+	waitCh(hold0Entered, "hold0Entered")
+
+	go func() {
+		_, herr := customACP.RunTurn(ctx, acp.TurnRequest{SessionID: "s-hold-1", TurnSeq: 1, UserPrompt: "hold 1"})
+		hold1Done <- herr
+	}()
+	waitForSwarmCond(t, "s-hold-1 queues behind anchor Phase 1 and s-hold-0", func() bool {
+		return customACP.ActiveTurnCount() == 3
+	})
+
+	// Release anchor Phase 1 so s-hold-1 acquires the freed permit and both permits stay saturated while Phase 2 queues.
+	close(releaseAnchorP1)
+	waitCh(hold1Entered, "hold1Entered")
+	waitForSwarmCond(t, "anchor Phase 2 enters RunTurn queue", func() bool {
+		return customACP.ActiveTurnCount() == 3
+	})
+
+	// Advance fake clock by 3x Phase2TimeoutSec while queued; Phase 2 must NOT time out.
+	h.clock.Advance(3 * p2Timeout)
+	select {
+	case <-anchorP2Entered:
+		t.Fatal("anchor Phase 2 entered prompt while subprocess permits were saturated")
+	default:
+	}
+	if got := h.engine.ActiveRunCount(); got != 1 {
+		t.Fatalf("ActiveRunCount while Phase 2 queued = %d, want 1", got)
+	}
+
+	// Release s-hold-1; anchor Phase 2 acquires permit, runs for 20s (<30s), and succeeds.
+	close(releaseHold1)
+	if herr := <-hold1Done; herr != nil {
+		t.Fatalf("s-hold-1 RunTurn: %v", herr)
+	}
+	waitCh(anchorP2Entered, "anchorP2Entered")
+	h.clock.Advance(20 * time.Second)
+	close(releaseAnchorP2)
+
+	var finalRun1 mcp.SwarmRunInfo
+	waitForSwarmCond(t, "queued Phase 2 run completion", func() bool {
+		got, gerr := h.engine.GetRun(ctx, run1.ID, false, 0, 0)
+		if gerr != nil {
+			return false
+		}
+		finalRun1 = got
+		return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+	if finalRun1.Status != StatusDone || !finalRun1.AnchorAdjudicated {
+		t.Fatalf("run1 = (status=%q adjudicated=%v), want (done, true)", finalRun1.Status, finalRun1.AnchorAdjudicated)
+	}
+	if got := p2CtxErrBefore.Load(); got != "<nil>" {
+		t.Fatalf("Phase 2 ctx err on entry = %v, want <nil>", got)
+	}
+	if got := p2CtxErrAfter.Load(); got != "<nil>" {
+		t.Fatalf("Phase 2 ctx err after 20s = %v, want <nil>", got)
+	}
+
+	close(releaseHold0)
+	if herr := <-hold0Done; herr != nil {
+		t.Fatalf("s-hold-0 RunTurn: %v", herr)
+	}
+
+	// Sanity check: exceeding Phase2TimeoutSec AFTER acquiring the permit still times out Phase 2.
+	run2, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "Verify post-permit Phase 2 deadline still times out",
+		WorktreePath: h.repoDir, WorkerCount: intPtr(1), IncludeAnchor: boolPtr(true), Wait: false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun(2): %v", err)
+	}
+	waitCh(anchorP2TimeoutEntered, "anchorP2TimeoutEntered")
+	h.clock.Advance(p2Timeout)
+
+	var finalRun2 mcp.SwarmRunInfo
+	waitForSwarmCond(t, "post-permit Phase 2 timed out run", func() bool {
+		got, gerr := h.engine.GetRun(ctx, run2.ID, false, 0, 0)
+		if gerr != nil {
+			return false
+		}
+		finalRun2 = got
+		return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+	if finalRun2.Status != StatusDone || finalRun2.AnchorAdjudicated {
+		t.Fatalf("run2 = (status=%q adjudicated=%v), want (done, false)", finalRun2.Status, finalRun2.AnchorAdjudicated)
+	}
+	var anchorRow *mcp.SwarmMemberInfo
+	for i := range finalRun2.Members {
+		if finalRun2.Members[i].RoleKind == RoleAnchor {
+			anchorRow = &finalRun2.Members[i]
+			break
+		}
+	}
+	if anchorRow == nil || anchorRow.Status != MemberDone || anchorRow.Phase != "phase1_only" ||
+		!strings.HasPrefix(anchorRow.ErrorSummary, "phase2 adjudication timed out:") {
+		t.Fatalf("run2 anchor = %+v, want status=done phase=phase1_only with phase2 timeout error", anchorRow)
+	}
+}
+
+func TestSwarmCustomLensInheritsPresetAndSwarmLensBaseline(t *testing.T) {
+	ctx := context.Background()
+
+	type callBinding struct {
+		engine string
+		model  string
+		effort string
+	}
+
+	newHarness := func(t *testing.T, withLensOverride bool) (*testSwarmHarness, func(memberID string) (callBinding, bool)) {
+		t.Helper()
+		var (
+			mu   sync.Mutex
+			seen = make(map[string]callBinding)
+		)
+		h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+			mu.Lock()
+			seen[memberKey] = callBinding{engine: call.EngineID, model: call.ModelID, effort: call.Effort}
+			mu.Unlock()
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "lens ok",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+			}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{"eng-fast", "eng-reviewer", "eng-preset-rev0", "eng-preset-rev1", "eng-slot-override", "eng-opt"} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+				Engine: "eng-fast", Model: "model-fast", BehaviorProfile: "prof-default", DefaultEffort: "low",
+			}
+			opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+				Engine: "eng-reviewer", Model: "model-reviewer", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			// Named optional profile: a role key outside Routing.Roles keeps its own
+			// explicit engine/model instead of following the swarm_lens baseline.
+			opts.Routing.OptionalProfiles = map[string]config.RoleBinding{
+				"opt-deep": {Engine: "eng-opt", Model: "model-opt", BehaviorProfile: "prof-default", DefaultEffort: "high"},
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-preset-rev0", Model: "model-preset-rev0", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-preset-rev1", Model: "model-preset-rev1", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium"}, DefaultEffort: "low"},
+				{Engine: "eng-slot-override", Model: "model-slot-override", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium"}, DefaultEffort: "low"},
+			}
+			presets := opts.SwarmCfg.Presets
+			presets["review"] = config.SwarmPresetConfig{
+				Kind: "review", IsolationMode: IsolationBlind, AnchorAdjudicates: true,
+				DefaultWorkerCount: 2, MaxWorkers: 5, FallbackMaxWorkers: 2,
+				Lenses: []config.SwarmMemberTemplate{
+					{ID: "tmpl-0", Title: "Template 0", Engine: "eng-preset-rev0", Model: "model-preset-rev0", Effort: "medium", BehaviorProfile: "prof-default"},
+					{ID: "tmpl-1", Title: "Template 1", Engine: "eng-preset-rev1", Model: "model-preset-rev1", Effort: "low", BehaviorProfile: "prof-default"},
+				},
+			}
+			opts.SwarmCfg.Presets = presets
+
+			settings := config.DefaultUserSettings()
+			if withLensOverride {
+				settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+					Engine: "eng-slot-override", Model: "model-slot-override", BehaviorProfile: "prof-default", Effort: "low",
+				}
+			}
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+		return h, func(memberID string) (callBinding, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			b, ok := seen[memberID]
+			return b, ok
+		}
+	}
+
+	assertBinding := func(t *testing.T, info mcp.SwarmRunInfo, observed func(string) (callBinding, bool), memberID, wantEng, wantMod, wantEff string) {
+		t.Helper()
+		var found *mcp.SwarmMemberInfo
+		for i := range info.Members {
+			if info.Members[i].MemberID == memberID {
+				found = &info.Members[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("member %q missing from %+v", memberID, info.Members)
+		}
+		if found.EngineID != wantEng || found.ModelID != wantMod || found.Effort != wantEff {
+			t.Fatalf("persisted %s = (%q, %q, %q), want (%q, %q, %q)", memberID, found.EngineID, found.ModelID, found.Effort, wantEng, wantMod, wantEff)
+		}
+		obs, ok := observed(memberID)
+		if !ok {
+			t.Fatalf("member %q never executed a turn", memberID)
+		}
+		if obs.engine != wantEng || obs.model != wantMod || obs.effort != wantEff {
+			t.Fatalf("observed %s = (%q, %q, %q), want (%q, %q, %q)", memberID, obs.engine, obs.model, obs.effort, wantEng, wantMod, wantEff)
+		}
+	}
+
+	t.Run("preset_custom_lenses_inherit_preset_engine_model", func(t *testing.T) {
+		h, observed := newHarness(t, false)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "review", Goal: "Audit with custom lenses inheriting preset templates",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "custom-0", Title: "Invariants", PromptFocus: "Check invariants"},
+				{ID: "custom-1", Title: "Auth", PromptFocus: "Check auth"},
+				{ID: "custom-2", Title: "Concurrency", Effort: "high", PromptFocus: "Check races"},
+			},
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		assertBinding(t, info, observed, "custom-0", "eng-preset-rev0", "model-preset-rev0", "medium")
+		assertBinding(t, info, observed, "custom-1", "eng-preset-rev1", "model-preset-rev1", "low")
+		assertBinding(t, info, observed, "custom-2", "eng-preset-rev0", "model-preset-rev0", "high")
+	})
+
+	t.Run("preset_custom_lenses_honor_feature_slot_override", func(t *testing.T) {
+		h, observed := newHarness(t, true)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "review", Goal: "Audit with custom lenses under swarm_lens override",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "custom-auto", Title: "Auto Lens", PromptFocus: "Follow user swarm_lens override"},
+				{ID: "custom-explicit", Title: "Explicit Lens", Engine: "eng-fast", Model: "model-fast", Effort: "low", PromptFocus: "Keep explicit model"},
+			},
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		assertBinding(t, info, observed, "custom-auto", "eng-slot-override", "model-slot-override", "low")
+		assertBinding(t, info, observed, "custom-explicit", "eng-fast", "model-fast", "low")
+	})
+
+	t.Run("non_preset_custom_lenses_resolve_to_swarm_lens_baseline", func(t *testing.T) {
+		h, observed := newHarness(t, false)
+		revInfo, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Kind: "review", Goal: "Non-preset review custom lens uses swarm_lens baseline",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "custom-rev", Title: "Custom Review Lens", PromptFocus: "Check diff"},
+			},
+		})
+		if err != nil || revInfo.Status != StatusDone {
+			t.Fatalf("StartRun(review) = (%q, %v), want (done, nil)", revInfo.Status, err)
+		}
+		assertBinding(t, revInfo, observed, "custom-rev", "eng-preset-rev0", "model-preset-rev0", "medium")
+
+		expInfo, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Kind: "explore", Goal: "Non-preset explore custom lenses use swarm_lens baseline",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "custom-exp", Title: "Custom Explore Lens", PromptFocus: "Map architecture"},
+				{ID: "custom-fast", Title: "Generic Fast Role Lens", Role: string(config.RoleFast), PromptFocus: "Generic capability roles follow swarm_lens"},
+				{ID: "custom-reviewer", Title: "Generic Reviewer Role Lens", Role: string(config.RoleReviewer), PromptFocus: "Generic capability roles follow swarm_lens"},
+				{ID: "custom-architect", Title: "Generic Architect Role Lens", Role: string(config.RoleArchitect), PromptFocus: "Generic capability roles follow swarm_lens"},
+				{ID: "custom-opt", Title: "Named Optional Profile Lens", Role: "opt-deep", PromptFocus: "Named optional profiles keep their own binding"},
+			},
+		})
+		if err != nil || expInfo.Status != StatusDone {
+			t.Fatalf("StartRun(explore) = (%q, %v), want (done, nil)", expInfo.Status, err)
+		}
+		// Role-less and generic capability-role lenses resolve to the swarm_lens baseline
+		// instead of falling through to raw role bindings (eng-fast/model-fast, ...).
+		assertBinding(t, expInfo, observed, "custom-exp", "eng-preset-rev0", "model-preset-rev0", "medium")
+		assertBinding(t, expInfo, observed, "custom-fast", "eng-preset-rev0", "model-preset-rev0", "medium")
+		assertBinding(t, expInfo, observed, "custom-reviewer", "eng-preset-rev0", "model-preset-rev0", "medium")
+		assertBinding(t, expInfo, observed, "custom-architect", "eng-preset-rev0", "model-preset-rev0", "medium")
+		// A named optional profile keeps its explicit engine/model/effort.
+		assertBinding(t, expInfo, observed, "custom-opt", "eng-opt", "model-opt", "high")
+	})
+
+	t.Run("preset_custom_lenses_inherit_preset_role_binding", func(t *testing.T) {
+		runWithRolePreset := func(t *testing.T, withLensOverride bool) (mcp.SwarmRunInfo, func(string) (callBinding, bool)) {
+			t.Helper()
+			var (
+				mu   sync.Mutex
+				seen = make(map[string]callBinding)
+			)
+			h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+				memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+				mu.Lock()
+				seen[memberKey] = callBinding{engine: call.EngineID, model: call.ModelID, effort: call.Effort}
+				mu.Unlock()
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "lens ok", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+				}, nil
+			}, func(opts *Options, _ *stubQuotaGuard) {
+				for _, id := range []string{"eng-fast", "eng-reviewer", "eng-slot-override"} {
+					opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+				}
+				opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+					Engine: "eng-fast", Model: "model-fast", BehaviorProfile: "prof-default", DefaultEffort: "low",
+				}
+				opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+					Engine: "eng-reviewer", Model: "model-reviewer", BehaviorProfile: "prof-default", DefaultEffort: "high",
+				}
+				opts.Routing.Models = []config.ModelCatalogEntry{
+					{Engine: "eng-slot-override", Model: "model-slot-override", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium"}, DefaultEffort: "low"},
+				}
+				presets := opts.SwarmCfg.Presets
+				presets["role_bound"] = config.SwarmPresetConfig{
+					Kind: "review", IsolationMode: IsolationBlind, AnchorAdjudicates: false,
+					DefaultWorkerCount: 2, MaxWorkers: 4, FallbackMaxWorkers: 2,
+					Lenses: []config.SwarmMemberTemplate{
+						{ID: "tmpl-fast", Title: "Fast Role Template", Role: config.RoleFast},
+						{ID: "tmpl-rev", Title: "Reviewer Role Template", Role: config.RoleReviewer},
+					},
+				}
+				opts.SwarmCfg.Presets = presets
+				settings := config.DefaultUserSettings()
+				if withLensOverride {
+					settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+						Engine: "eng-slot-override", Model: "model-slot-override", BehaviorProfile: "prof-default", Effort: "low",
+					}
+				}
+				opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+			})
+			info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+				Preset: "role_bound", Goal: "Verify custom lenses inherit preset template Role",
+				WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+				Lenses: []mcp.SwarmLensSpec{
+					{ID: "custom-0", Title: "Custom 0", PromptFocus: "Inherit RoleFast"},
+					{ID: "custom-1", Title: "Custom 1", PromptFocus: "Inherit RoleReviewer"},
+				},
+			})
+			if err != nil || info.Status != StatusDone {
+				t.Fatalf("StartRun(withLensOverride=%v) = (%q, %v), want (done, nil)", withLensOverride, info.Status, err)
+			}
+			return info, func(memberID string) (callBinding, bool) {
+				mu.Lock()
+				defer mu.Unlock()
+				b, ok := seen[memberID]
+				return b, ok
+			}
+		}
+
+		info, observed := runWithRolePreset(t, false)
+		assertBinding(t, info, observed, "custom-0", "eng-fast", "model-fast", "low")
+		assertBinding(t, info, observed, "custom-1", "eng-reviewer", "model-reviewer", "high")
+
+		overriddenInfo, overriddenObs := runWithRolePreset(t, true)
+		assertBinding(t, overriddenInfo, overriddenObs, "custom-0", "eng-slot-override", "model-slot-override", "low")
+		assertBinding(t, overriddenInfo, overriddenObs, "custom-1", "eng-slot-override", "model-slot-override", "low")
+	})
+}
+
+// findSwarmMember returns the member row with the given id or fails the test.
+func findSwarmMember(t *testing.T, rows []mcp.SwarmMemberInfo, id string) mcp.SwarmMemberInfo {
+	t.Helper()
+	for i := range rows {
+		if rows[i].MemberID == id {
+			return rows[i]
+		}
+	}
+	t.Fatalf("member %q missing from %+v", id, rows)
+	return mcp.SwarmMemberInfo{}
+}
+
+// TestSwarmCustomLensRoleIgnoresGenericCapabilityRoles pins the custom-lens role
+// resolution fix: a lens that omits engine and model must follow the configured
+// swarm_lens / swarm_anchor / review feature slot even when it names a generic
+// capability role such as reviewer, architect, or fast. Only a named optional
+// profile keeps an explicit binding of its own.
+func TestSwarmCustomLensRoleIgnoresGenericCapabilityRoles(t *testing.T) {
+	ctx := context.Background()
+
+	// Generic capability roles point at eng-carbon/model-carbon and
+	// eng-helium/model-helium so any leak of a role binding is unmistakable, while
+	// the swarm_lens baseline resolves to eng-http/model-deepseek.
+	newHarness := func(t *testing.T) (*testSwarmHarness, *atomic.Int64) {
+		t.Helper()
+		var turns atomic.Int64
+		h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			turns.Add(1)
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens ok", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+			}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{"eng-http", "eng-carbon", "eng-helium"} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+				Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "low",
+			}
+			opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+				Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			opts.Routing.Roles[config.RoleArchitect] = config.RoleBinding{
+				Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+			}
+			presets := opts.SwarmCfg.Presets
+			review := presets["review"]
+			review.Lenses = []config.SwarmMemberTemplate{{
+				ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+				BehaviorProfile: "prof-default", Effort: "medium",
+			}}
+			presets["review"] = review
+			explore := presets["explore"]
+			explore.Lenses = nil
+			presets["explore"] = explore
+			opts.SwarmCfg.Presets = presets
+
+			// swarm_lens carries only a fallback chain, so PrimaryOverridden stays false
+			// and the slot baseline (explore/review lens template) must still apply.
+			settings := config.DefaultUserSettings()
+			settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{
+				Fallbacks: []config.FallbackTarget{{
+					Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", Effort: "high",
+				}},
+			}
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+		return h, &turns
+	}
+
+	t.Run("generic_capability_roles_follow_swarm_lens_baseline", func(t *testing.T) {
+		h, turns := newHarness(t)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "Custom lenses with generic capability roles follow swarm_lens",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-role-empty", Title: "No Role Lens", PromptFocus: "Check layering"},
+				{ID: "lens-role-reviewer", Title: "Reviewer Role Lens", Role: string(config.RoleReviewer), PromptFocus: "Check correctness"},
+				{ID: "lens-role-architect", Title: "Architect Role Lens", Role: string(config.RoleArchitect), PromptFocus: "Check boundaries"},
+			},
+		})
+		if err != nil || info.Status != StatusDone {
+			t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+		}
+		if turns.Load() != 3 {
+			t.Fatalf("member turn count = %d, want 3", turns.Load())
+		}
+		for _, id := range []string{"lens-role-empty", "lens-role-reviewer", "lens-role-architect"} {
+			m := findSwarmMember(t, info.Members, id)
+			if m.EngineID != "eng-http" || m.ModelID != "model-deepseek" || m.Effort != "medium" {
+				t.Fatalf("member %s = (%q, %q, %q), want (eng-http, model-deepseek, medium) — generic capability roles must not bypass the swarm_lens baseline",
+					id, m.EngineID, m.ModelID, m.Effort)
+			}
+		}
+	})
+
+	t.Run("baseline_members_keep_the_swarm_lens_fallback_chain", func(t *testing.T) {
+		h, _ := newHarness(t)
+		for _, role := range []string{"", string(config.RoleReviewer), string(config.RoleArchitect)} {
+			plan, perr := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+				ID: "lens-fb", Title: "Fallback Lens", Role: role,
+			}, RoleLens, "explore", false, 20, specExplicit{})
+			if perr != nil {
+				t.Fatalf("resolveSingleMember(role=%q): %v", role, perr)
+			}
+			if plan.engineID != "eng-http" || plan.modelID != "model-deepseek" || plan.effort != "medium" {
+				t.Fatalf("role %q resolved = (%s, %s, %s), want (eng-http, model-deepseek, medium)", role, plan.engineID, plan.modelID, plan.effort)
+			}
+			if plan.noFallback || len(plan.fallbacks) != 1 ||
+				plan.fallbacks[0].EngineID != "eng-helium" || plan.fallbacks[0].ModelID != "model-helium" {
+				t.Fatalf("role %q fallbacks = (noFallback=%v, %+v), want a single eng-helium/model-helium candidate", role, plan.noFallback, plan.fallbacks)
+			}
+		}
+	})
+
+	t.Run("unknown_role_is_rejected_before_any_turn", func(t *testing.T) {
+		h, turns := newHarness(t)
+		if _, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "Unknown role must be rejected",
+			WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), Wait: true,
+			Lenses: []mcp.SwarmLensSpec{
+				{ID: "lens-bad", Title: "Unknown Role Lens", Role: "no-such-role", PromptFocus: "Never runs"},
+			},
+		}); !errors.Is(err, ErrSwarmInvalidSpec) {
+			t.Fatalf("StartRun err = %v, want ErrSwarmInvalidSpec", err)
+		}
+		if got := turns.Load(); got != 0 {
+			t.Fatalf("turn count = %d, want 0 (rejected specs must never execute a turn)", got)
+		}
+	})
+}
+
+// TestSwarmReviewPresetCustomLensesKeepSwarmLensBaseline verifies that custom lenses
+// on the review preset stay on the swarm_lens baseline (eng-http/model-deepseek) even
+// when the review slot is overridden, while the review anchor takes the review override.
+func TestSwarmReviewPresetCustomLensesKeepSwarmLensBaseline(t *testing.T) {
+	ctx := context.Background()
+
+	type callBinding struct {
+		engine string
+		model  string
+		effort string
+	}
+	var (
+		mu   sync.Mutex
+		seen = make(map[string]callBinding)
+	)
+	h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		memberKey := strings.Join(strings.Split(call.SessionID, "-")[2:], "-")
+		mu.Lock()
+		seen[memberKey] = callBinding{engine: call.EngineID, model: call.ModelID, effort: call.Effort}
+		mu.Unlock()
+		return acp.SessionPromptResult{
+			StopReason: "end_turn", Text: `{"summary":"ok","findings":[]}`, ToolCalls: 1,
+			Usage: &acp.SessionPromptUsage{InputTokens: 120, OutputTokens: 30},
+		}, nil
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		for _, id := range []string{"eng-http", "eng-carbon", "eng-neon"} {
+			opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+		}
+		opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+			Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "low",
+		}
+		opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+			Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+		}
+		opts.Routing.Roles[config.RoleArchitect] = config.RoleBinding{
+			Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+		}
+		opts.Routing.Models = []config.ModelCatalogEntry{
+			{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
+			{Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+		}
+		presets := opts.SwarmCfg.Presets
+		review := presets["review"]
+		review.Anchor = &config.SwarmMemberTemplate{
+			ID: "anchor", Title: "Review Anchor", Role: config.RoleReviewer,
+			Engine: "eng-carbon", Model: "model-carbon",
+		}
+		// The swarm_lens baseline for the review preset is the first lens template.
+		review.Lenses = []config.SwarmMemberTemplate{{
+			ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+			BehaviorProfile: "prof-default", Effort: "medium",
+		}}
+		presets["review"] = review
+		opts.SwarmCfg.Presets = presets
+
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", Effort: "xhigh",
+		}
+		opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "Custom lenses keep the swarm_lens baseline while the anchor follows review",
+		WorktreePath: h.repoDir, IncludeAnchor: boolPtr(true), Wait: true,
+		Lenses: []mcp.SwarmLensSpec{
+			{ID: "lens-role-reviewer", Title: "Reviewer Role Lens", Role: string(config.RoleReviewer), PromptFocus: "Check correctness"},
+			{ID: "lens-role-empty", Title: "No Role Lens", PromptFocus: "Check security"},
+		},
+	})
+	if err != nil || info.Status != StatusDone {
+		t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+	}
+
+	assertBinding := func(id, wantEng, wantMod, wantEff string) {
+		t.Helper()
+		m := findSwarmMember(t, info.Members, id)
+		if m.EngineID != wantEng || m.ModelID != wantMod || m.Effort != wantEff {
+			t.Fatalf("member %s = (%q, %q, %q), want (%q, %q, %q)", id, m.EngineID, m.ModelID, m.Effort, wantEng, wantMod, wantEff)
+		}
+		mu.Lock()
+		obs, ok := seen[id]
+		mu.Unlock()
+		if !ok {
+			t.Fatalf("member %s never executed a turn", id)
+		}
+		if obs.engine != wantEng || obs.model != wantMod || obs.effort != wantEff {
+			t.Fatalf("observed %s = (%q, %q, %q), want (%q, %q, %q)", id, obs.engine, obs.model, obs.effort, wantEng, wantMod, wantEff)
+		}
+	}
+	assertBinding("lens-role-reviewer", "eng-http", "model-deepseek", "medium")
+	assertBinding("lens-role-empty", "eng-http", "model-deepseek", "medium")
+	assertBinding("anchor", "eng-neon", "model-neon", "xhigh")
+}
+
+// TestSwarmNonReviewAnchorResolvesSwarmAnchorBaseline pins that a non-review anchor with
+// no preset anchor and no explicit engine/model follows the FeatureSlotSwarmAnchor
+// baseline (presets["explore"].anchor) instead of the RoleArchitect routing binding.
+func TestSwarmNonReviewAnchorResolvesSwarmAnchorBaseline(t *testing.T) {
+	ctx := context.Background()
+
+	h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		return acp.SessionPromptResult{
+			StopReason: "end_turn", Text: "anchor ok", ToolCalls: 1,
+			Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+		}, nil
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		for _, id := range []string{"eng-http", "eng-helium"} {
+			opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+		}
+		opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+			Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "low",
+		}
+		opts.Routing.Roles[config.RoleArchitect] = config.RoleBinding{
+			Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "high",
+		}
+		opts.Routing.Models = []config.ModelCatalogEntry{
+			{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+		}
+		presets := opts.SwarmCfg.Presets
+		explore := presets["explore"]
+		explore.Anchor = &config.SwarmMemberTemplate{
+			ID: "anchor", Title: "Explore Anchor", Role: config.RoleArchitect,
+			Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "medium",
+		}
+		explore.DefaultWorkerCount = 1
+		explore.MaxWorkers = 3
+		presets["explore"] = explore
+		opts.SwarmCfg.Presets = presets
+
+		settings := config.DefaultUserSettings()
+		opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Kind: "explore", Goal: "Non-review anchor follows the swarm_anchor baseline",
+		WorktreePath: h.repoDir, IncludeAnchor: boolPtr(true), Wait: true,
+		Lenses: []mcp.SwarmLensSpec{
+			{ID: "lens-a", Title: "Explore Lens", PromptFocus: "Map architecture"},
+		},
+	})
+	if err != nil || info.Status != StatusDone {
+		t.Fatalf("StartRun = (%q, %v), want (done, nil)", info.Status, err)
+	}
+	anchor := findSwarmMember(t, info.Members, "anchor")
+	if anchor.EngineID != "eng-http" || anchor.ModelID != "model-deepseek" || anchor.Effort != "medium" {
+		t.Fatalf("anchor = (%q, %q, %q), want (eng-http, model-deepseek, medium) — the swarm_anchor baseline must win over RoleArchitect (eng-helium/model-helium)",
+			anchor.EngineID, anchor.ModelID, anchor.Effort)
+	}
+}
+
+// TestSwarmMemberBindingIsolationAndPrecedence covers the member binding guard rails:
+// cross-provider profile isolation, review-slot effort precedence, fallback preservation
+// for explicit anchors and remapped review lenses, stale rejected effort non-leak on the
+// baseline, and preset template inheritance rules.
+func TestSwarmMemberBindingIsolationAndPrecedence(t *testing.T) {
+	newHarness := func(t *testing.T, handler fakePromptHandler, settings config.UserSettings) *testSwarmHarness {
+		t.Helper()
+		if handler == nil {
+			handler = func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "ok", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+				}, nil
+			}
+		}
+		return newTestSwarmHarness(t, handler, func(opts *Options, _ *stubQuotaGuard) {
+			for _, id := range []string{"eng-http", "eng-helium", "eng-neon", "eng-carbon"} {
+				opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+			}
+			// RoleFast carries a provider-specific profile and effort so cross-provider
+			// leaks are directly observable.
+			opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+				Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-role-carbon", DefaultEffort: "max",
+			}
+			opts.Routing.Roles[config.RoleReviewer] = config.RoleBinding{
+				Engine: "eng-carbon", Model: "model-carbon", BehaviorProfile: "prof-default", DefaultEffort: "high",
+			}
+			opts.Routing.OptionalProfiles = map[string]config.RoleBinding{
+				"opt-deep": {Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", DefaultEffort: "high"},
+			}
+			opts.Profiles["prof-role-carbon"] = config.ModelBehaviorProfile{
+				ProfileID:     "prof-role-carbon",
+				MatchPatterns: []string{"*"},
+				EditStrategy:  config.EditStrategyConfig{Mode: "fuzzy_4stage", MaxSingleEditLines: 80},
+				ToolPreset:    config.ToolPresetConfig{Preset: "standard", ToolOutputMaxLines: 200},
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, DefaultEffort: "medium"},
+			}
+			presets := opts.SwarmCfg.Presets
+			review := presets["review"]
+			// swarm_lens baseline = first review lens template (eng-http/model-deepseek).
+			review.Lenses = []config.SwarmMemberTemplate{{
+				ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+				BehaviorProfile: "prof-default", Effort: "medium",
+			}}
+			presets["review"] = review
+			opts.SwarmCfg.Presets = presets
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+	}
+
+	t.Run("cross_provider_profile_and_effort_do_not_leak", func(t *testing.T) {
+		h := newHarness(t, nil, config.DefaultUserSettings())
+		// Explicit eng-http/model-deepseek differs from the RoleFast binding, so neither
+		// prof-role-carbon nor the binding's max effort may be inherited.
+		cross, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-cross", Title: "Cross Provider Lens", Role: string(config.RoleFast),
+			Engine: "eng-http", Model: "model-deepseek",
+		}, RoleLens, "explore", false, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(cross provider): %v", err)
+		}
+		if cross.profileID != "prof-default" || cross.effort != "medium" {
+			t.Fatalf("cross-provider binding = (profile=%q effort=%q), want (prof-default, medium)", cross.profileID, cross.effort)
+		}
+
+		// Same provider as the binding keeps the binding's profile and effort.
+		same, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-same", Title: "Same Provider Lens", Role: string(config.RoleFast),
+			Engine: "eng-helium", Model: "model-helium",
+		}, RoleLens, "explore", false, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(same provider): %v", err)
+		}
+		if same.profileID != "prof-role-carbon" || same.effort != "max" {
+			t.Fatalf("same-provider binding = (profile=%q effort=%q), want (prof-role-carbon, max)", same.profileID, same.effort)
+		}
+	})
+
+	t.Run("review_override_effort_ignores_caller_anchor_effort", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default",
+		}
+		h := newHarness(t, nil, settings)
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "anchor", Title: "Review Anchor", Role: string(config.RoleReviewer),
+			Engine: "eng-carbon", Model: "model-carbon", Effort: "max",
+		}, RoleAnchor, "review", true, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(review anchor): %v", err)
+		}
+		if plan.engineID != "eng-neon" || plan.modelID != "model-neon" {
+			t.Fatalf("review anchor = (%s, %s), want (eng-neon, model-neon)", plan.engineID, plan.modelID)
+		}
+		if plan.effort != "medium" {
+			t.Fatalf("review anchor effort = %q, want %q (the caller's max effort must not survive the review remap)", plan.effort, "medium")
+		}
+	})
+
+	t.Run("explicit_anchor_keeps_binding_without_review_fallbacks", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Fallbacks: []config.FallbackTarget{{
+				Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "high",
+			}},
+		}
+		h := newHarness(t, nil, settings)
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "anchor", Title: "Explicit Review Anchor", Role: string(config.RoleReviewer),
+			Engine: "eng-helium", Model: "model-helium", Effort: "high",
+		}, RoleAnchor, "review", true, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(explicit review anchor): %v", err)
+		}
+		if plan.engineID != "eng-helium" || plan.modelID != "model-helium" || plan.effort != "high" {
+			t.Fatalf("explicit anchor = (%s, %s, %s), want (eng-helium, model-helium, high)", plan.engineID, plan.modelID, plan.effort)
+		}
+		if plan.noFallback || len(plan.fallbacks) != 0 {
+			t.Fatalf("explicit anchor fallbacks = (noFallback=%v, %+v), want none when the review slot is not overridden", plan.noFallback, plan.fallbacks)
+		}
+	})
+
+	t.Run("remapped_review_lens_attaches_review_fallbacks", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		settings.FeatureModels[config.FeatureSlotReview] = config.FeatureModelOverride{
+			Engine: "eng-neon", Model: "model-neon", BehaviorProfile: "prof-default",
+			Fallbacks: []config.FallbackTarget{{
+				Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "high",
+			}},
+		}
+		h := newHarness(t, nil, settings)
+		// Explicitly targeting the review baseline model (eng-carbon/model-carbon) remaps
+		// to the review override, so the review fallback chain applies despite being explicit.
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-baseline-explicit", Title: "Baseline Reviewer Lens", Role: string(config.RoleReviewer),
+			Engine: "eng-carbon", Model: "model-carbon",
+		}, RoleLens, "review", true, 20, specExplicit{engine: true, model: true})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(baseline review lens): %v", err)
+		}
+		if plan.engineID != "eng-neon" || plan.modelID != "model-neon" {
+			t.Fatalf("remapped lens = (%s, %s), want (eng-neon, model-neon)", plan.engineID, plan.modelID)
+		}
+		if len(plan.fallbacks) != 1 || plan.fallbacks[0].EngineID != "eng-http" || plan.fallbacks[0].ModelID != "model-deepseek" {
+			t.Fatalf("remapped lens fallbacks = %+v, want one eng-http/model-deepseek candidate", plan.fallbacks)
+		}
+	})
+
+	t.Run("stale_rejected_slot_effort_does_not_leak_onto_baseline", func(t *testing.T) {
+		settings := config.DefaultUserSettings()
+		// model-deepseek only supports low/medium/high, so xhigh is rejected as stale.
+		settings.FeatureModels[config.FeatureSlotSwarmLens] = config.FeatureModelOverride{Effort: "xhigh"}
+		h := newHarness(t, nil, settings)
+		plan, err := h.engine.resolveSingleMember(mcp.SwarmLensSpec{
+			ID: "lens-stale", Title: "Stale Effort Lens",
+		}, RoleLens, "explore", false, 20, specExplicit{})
+		if err != nil {
+			t.Fatalf("resolveSingleMember(stale effort lens): %v", err)
+		}
+		if plan.engineID != "eng-http" || plan.modelID != "model-deepseek" {
+			t.Fatalf("baseline lens = (%s, %s), want (eng-http, model-deepseek)", plan.engineID, plan.modelID)
+		}
+		if plan.effort != "medium" {
+			t.Fatalf("baseline lens effort = %q, want %q (the stale xhigh override must not leak)", plan.effort, "medium")
+		}
+	})
+
+	t.Run("preset_template_inheritance_rules", func(t *testing.T) {
+		h := newHarness(t, nil, config.DefaultUserSettings())
+
+		// Engine-only templates are never partially inherited.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-1", Title: "Engine Only Target"},
+			config.SwarmMemberTemplate{ID: "tmpl", Engine: "eng-http"},
+		); got.Engine != "" || got.Model != "" || fromTmpl {
+			t.Fatalf("engine-only template inheritance = (%+v, %v), want unchanged and false", got, fromTmpl)
+		}
+
+		// Role-bound templates never override a lens that names a standard capability role.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-2", Role: string(config.RoleReviewer)},
+			config.SwarmMemberTemplate{ID: "tmpl", Role: config.RoleImplementer},
+		); got.Role != string(config.RoleReviewer) || fromTmpl {
+			t.Fatalf("role-bound template over standard role = (%q, %v), want (reviewer, false)", got.Role, fromTmpl)
+		}
+
+		// Role-bound templates do apply to unbound lenses and mark them preset-derived.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-3"},
+			config.SwarmMemberTemplate{ID: "tmpl", Role: config.RoleImplementer},
+		); got.Role != string(config.RoleImplementer) || !fromTmpl {
+			t.Fatalf("role-bound template over unbound lens = (%q, %v), want (implementer, true)", got.Role, fromTmpl)
+		}
+
+		// Named optional profiles are explicit requests and are never overwritten.
+		if got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-4", Role: "opt-deep"},
+			config.SwarmMemberTemplate{ID: "tmpl", Engine: "eng-http", Model: "model-deepseek"},
+		); got.Engine != "" || got.Model != "" || fromTmpl {
+			t.Fatalf("optional profile template inheritance = (%+v, %v), want unchanged and false", got, fromTmpl)
+		}
+
+		// A full engine+model template is inherited even over a standard capability role.
+		got, fromTmpl := h.engine.inheritPresetLensDefaults(
+			mcp.SwarmLensSpec{ID: "lens-5", Role: string(config.RoleReviewer)},
+			config.SwarmMemberTemplate{ID: "tmpl", Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Effort: "medium"},
+		)
+		if got.Engine != "eng-http" || got.Model != "model-deepseek" || got.Role != string(config.RoleReviewer) ||
+			got.BehaviorProfile != "prof-default" || got.Effort != "medium" || fromTmpl {
+			t.Fatalf("full template inheritance = (%+v, fromPresetTmpl=%v), want eng-http/model-deepseek over role reviewer with fromPresetTmpl=false", got, fromTmpl)
+		}
+	})
+}
+
+// TestSwarmAddMemberInheritsPresetLensTemplate verifies that a member added mid-run via
+// the add_member control action inherits the run preset's lens template the same way the
+// initial wave does, while an added member with an explicit binding keeps its own.
+func TestSwarmAddMemberInheritsPresetLensTemplate(t *testing.T) {
+	ctx := context.Background()
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 8)
+	h := newTestSwarmHarness(t, func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "ok", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+			}, nil
+		case <-pctx.Done():
+			return acp.SessionPromptResult{}, pctx.Err()
+		}
+	}, func(opts *Options, _ *stubQuotaGuard) {
+		for _, id := range []string{"eng-http", "eng-helium"} {
+			opts.Engines.Engines[id] = config.EngineSpec{Kind: "fake_acp", SupportsMidTurnSteer: true}
+		}
+		opts.Routing.Roles[config.RoleFast] = config.RoleBinding{
+			Engine: "eng-helium", Model: "model-helium", BehaviorProfile: "prof-default", DefaultEffort: "low",
+		}
+		opts.Routing.Models = []config.ModelCatalogEntry{
+			{Engine: "eng-http", Model: "model-deepseek", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+		}
+		presets := opts.SwarmCfg.Presets
+		review := presets["review"]
+		review.DefaultWorkerCount = 1
+		review.MaxWorkers = 4
+		review.Lenses = []config.SwarmMemberTemplate{{
+			ID: "tmpl-http", Title: "DeepSeek Lens", Engine: "eng-http", Model: "model-deepseek",
+			BehaviorProfile: "prof-default", Effort: "medium",
+		}}
+		presets["review"] = review
+		opts.SwarmCfg.Presets = presets
+		settings := config.DefaultUserSettings()
+		opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+	})
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "Added members inherit the preset lens template",
+		WorktreePath: h.repoDir, IncludeAnchor: boolPtr(false), WorkerCount: intPtr(1), Wait: false,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the first lens to start a turn")
+	}
+
+	added, err := h.engine.ControlRun(ctx, mcp.SwarmControlRequest{
+		RunID:  info.ID,
+		Action: "add_member",
+		Member: &mcp.SwarmLensSpec{ID: "lens-added", Title: "Added Lens", PromptFocus: "Inherit the preset lens template"},
+	})
+	if err != nil {
+		t.Fatalf("ControlRun add_member: %v", err)
+	}
+	inherited := findSwarmMember(t, added.Members, "lens-added")
+	if inherited.EngineID != "eng-http" || inherited.ModelID != "model-deepseek" || inherited.Effort != "medium" {
+		t.Fatalf("added member = (%q, %q, %q), want (eng-http, model-deepseek, medium) from the preset lens template",
+			inherited.EngineID, inherited.ModelID, inherited.Effort)
+	}
+
+	addedExplicit, err := h.engine.ControlRun(ctx, mcp.SwarmControlRequest{
+		RunID:  info.ID,
+		Action: "add_member",
+		Member: &mcp.SwarmLensSpec{
+			ID: "lens-added-explicit", Title: "Explicit Lens", Role: string(config.RoleFast),
+			Engine: "eng-helium", Model: "model-helium", Effort: "low", PromptFocus: "Keep the explicit binding",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ControlRun add_member (explicit): %v", err)
+	}
+	explicit := findSwarmMember(t, addedExplicit.Members, "lens-added-explicit")
+	if explicit.EngineID != "eng-helium" || explicit.ModelID != "model-helium" || explicit.Effort != "low" {
+		t.Fatalf("explicit added member = (%q, %q, %q), want (eng-helium, model-helium, low)",
+			explicit.EngineID, explicit.ModelID, explicit.Effort)
+	}
+
+	close(release)
+	waitForSwarmCond(t, "added member run completion", func() bool {
+		got, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+	})
+}
+
+// TestSwarmACPStdioLensInheritsAnchorTimeout pins the acp_stdio lens timeout upgrade:
+// when the caller does not pin timeout_sec, an acp_stdio lens inherits the anchor budget
+// instead of the shorter default member budget; an explicit timeout_sec still wins.
+func TestSwarmACPStdioLensInheritsAnchorTimeout(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		defaultMemberBudget = 180 * time.Second // swarmCfg.DefaultTimeoutS
+		anchorBudget        = 300 * time.Second // swarmCfg.AnchorTimeoutS
+	)
+
+	newHarness := func(t *testing.T, entered chan struct{}) *testSwarmHarness {
+		t.Helper()
+		var once sync.Once
+		handler := func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			once.Do(func() { close(entered) })
+			<-pctx.Done()
+			return acp.SessionPromptResult{}, pctx.Err()
+		}
+		return newTestSwarmHarness(t, handler, func(opts *Options, _ *stubQuotaGuard) {
+			opts.Engines.Engines["eng-stdio"] = config.EngineSpec{Kind: acp.DefaultDriverKind}
+			for _, role := range []config.RoleID{config.RoleFast, config.RoleReviewer, config.RoleArchitect, config.RoleImplementer} {
+				opts.Routing.Roles[role] = config.RoleBinding{
+					Engine: "eng-stdio", Model: "model-stdio", BehaviorProfile: "prof-default", DefaultEffort: "low",
+				}
+			}
+			opts.Routing.Models = []config.ModelCatalogEntry{
+				{Engine: "eng-stdio", Model: "model-stdio", BehaviorProfile: "prof-default", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "low"},
+			}
+			presets := opts.SwarmCfg.Presets
+			explore := presets["explore"]
+			explore.DefaultWorkerCount = 1
+			explore.MaxWorkers = 2
+			presets["explore"] = explore
+			opts.SwarmCfg.Presets = presets
+
+			// Register the blocking fake driver under the real acp_stdio driver kind.
+			stdioACP := acp.NewWorkerManager(
+				acp.WithStore(opts.DB),
+				acp.WithEventBus(opts.Bus),
+				acp.WithQuotaGuard(opts.Quota),
+				acp.WithClock(opts.Clock),
+				acp.WithManagerLimits(4, 60*time.Minute, 60*time.Minute, 200*time.Millisecond, 500*time.Millisecond),
+				acp.WithMaxConcurrentSubprocesses(4),
+				acp.WithInProcessToolCaller(opts.MCP.CallToolInProcess),
+				acp.WithToolVisibilityLister(opts.MCP.ListToolsForContext),
+				acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+					return &fakeSwarmDriver{cfg: cfg, clock: opts.Clock, handler: handler, lastUsed: opts.Clock.Now()}, nil
+				}),
+			)
+			t.Cleanup(func() { stdioACP.Shutdown(context.Background()) })
+			opts.ACP = stdioACP
+			settings := config.DefaultUserSettings()
+			opts.SettingsProvider = func() config.UserSettings { return config.CloneUserSettings(settings) }
+		})
+	}
+
+	waitEntered := func(t *testing.T, entered <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for the acp_stdio lens turn to start")
+		}
+	}
+
+	t.Run("timeout_sec_zero_inherits_anchor_budget", func(t *testing.T) {
+		entered := make(chan struct{})
+		h := newHarness(t, entered)
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "acp_stdio lens inherits the anchor budget",
+			WorktreePath: h.repoDir, Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		waitEntered(t, entered)
+
+		// The plain default member budget would already be exhausted here; the inherited
+		// anchor budget keeps the lens turn alive.
+		h.clock.Advance(defaultMemberBudget + 20*time.Second)
+		snap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if snap.Status != StatusRunning || len(snap.Members) != 1 || snap.Members[0].Status != MemberRunning {
+			t.Fatalf("snapshot after %s = (status=%q members=%+v), want a running member (anchor budget %s)",
+				defaultMemberBudget+20*time.Second, snap.Status, snap.Members, anchorBudget)
+		}
+
+		// Crossing the inherited anchor budget times the member out.
+		h.clock.Advance(anchorBudget)
+		waitForSwarmCond(t, "acp_stdio lens timeout", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		final, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if final.Status != StatusFailed || len(final.Members) != 1 || final.Members[0].Status != MemberTimedOut {
+			t.Fatalf("final run = (status=%q members=%+v), want failed with a timed_out member", final.Status, final.Members)
+		}
+	})
+
+	t.Run("explicit_timeout_sec_is_not_widened", func(t *testing.T) {
+		const explicitBudget = 60 * time.Second
+		entered := make(chan struct{})
+		h := newHarness(t, entered)
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "explicit timeout_sec is never widened to the anchor budget",
+			WorktreePath: h.repoDir, TimeoutSec: int(explicitBudget.Seconds()), Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		waitEntered(t, entered)
+
+		h.clock.Advance(explicitBudget - 15*time.Second)
+		snap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if snap.Status != StatusRunning || len(snap.Members) != 1 || snap.Members[0].Status != MemberRunning {
+			t.Fatalf("snapshot after %s = (status=%q members=%+v), want a running member", explicitBudget-15*time.Second, snap.Status, snap.Members)
+		}
+
+		h.clock.Advance(30 * time.Second)
+		waitForSwarmCond(t, "explicit timeout enforcement", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		final, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if final.Status != StatusFailed || len(final.Members) != 1 || final.Members[0].Status != MemberTimedOut {
+			t.Fatalf("final run = (status=%q members=%+v), want failed with a timed_out member", final.Status, final.Members)
+		}
+	})
+}
+
+func TestSwarmInlineWarningErrorMarksMemberFailed(t *testing.T) {
+	ctx := context.Background()
+
+	findMember := func(t *testing.T, rows []mcp.SwarmMemberInfo, memberID string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, row := range rows {
+			if row.MemberID == memberID {
+				return row
+			}
+		}
+		t.Fatalf("member %q missing from %+v", memberID, rows)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	t.Run("anchor_inline_warning_fails_scrubs_and_skips_phase2", func(t *testing.T) {
+		const secretTok = "sk-inline9876543210secret"
+		var (
+			h           *testSwarmHarness
+			anchorTurn2 atomic.Int64
+		)
+		h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-anchor") {
+				if call.TurnSeq == 2 {
+					anchorTurn2.Add(1)
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "should never run"}, nil
+				}
+				return acp.SessionPromptResult{
+					StopReason: "end_turn",
+					Text:       "⚠ INVALID_ARGUMENT (code 400): rejected api key " + secretTok,
+					ToolCalls:  0,
+					Usage:      nil,
+				}, nil
+			}
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind:       EntryFinding,
+				Severity:        "P1",
+				Category:        "security",
+				FilePath:        "pkg/auth.go",
+				LineStart:       9,
+				Title:           "Literal token compare",
+				EvidenceSnippet: `return tok == "secret"`,
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "lens-a ok",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 300, OutputTokens: 40},
+			}, nil
+		}, nil)
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "review",
+			Goal:          "Verify inline warning engine error fails anchor without Phase 2 handoff",
+			WorktreePath:  h.repoDir,
+			WorkerCount:   intPtr(1),
+			IncludeAnchor: boolPtr(true),
+			Wait:          true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if got := anchorTurn2.Load(); got != 0 {
+			t.Fatalf("anchor Phase 2 turn count = %d, want 0", got)
+		}
+		if info.Status != StatusPartialDone {
+			t.Fatalf("run status = %q, want %q", info.Status, StatusPartialDone)
+		}
+		if info.AnchorAdjudicated {
+			t.Fatal("AnchorAdjudicated = true, want false")
+		}
+
+		persisted, err := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		anchorRow := findMember(t, persisted.Members, "anchor")
+		if anchorRow.Status != MemberFailed {
+			t.Fatalf("anchor status = %q, want %q", anchorRow.Status, MemberFailed)
+		}
+		if anchorRow.SummaryText != "" || anchorRow.FinishedAt == nil {
+			t.Fatalf("anchor summary=%q finished_at=%v, want empty summary and non-nil finished_at", anchorRow.SummaryText, anchorRow.FinishedAt)
+		}
+		if !strings.HasPrefix(anchorRow.ErrorSummary, "[provider_banner] ⚠ INVALID_ARGUMENT (code 400):") {
+			t.Fatalf("anchor error_summary = %q, want prefix %q", anchorRow.ErrorSummary, "[provider_banner] ⚠ INVALID_ARGUMENT (code 400):")
+		}
+		if strings.Contains(anchorRow.ErrorSummary, secretTok) || !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
+			t.Fatalf("anchor error_summary = %q, want secret scrubbed with [REDACTED]", anchorRow.ErrorSummary)
+		}
+
+		var digest Digest
+		if err := json.Unmarshal(persisted.Digest, &digest); err != nil {
+			t.Fatalf("unmarshal digest: %v", err)
+		}
+		if digest.AnchorAdjudicated {
+			t.Fatal("digest.AnchorAdjudicated = true, want false")
+		}
+		const wantSkip = "anchor failed in phase1; adjudication skipped"
+		if digest.AnchorSkipReason != wantSkip {
+			t.Fatalf("digest.AnchorSkipReason = %q, want %q", digest.AnchorSkipReason, wantSkip)
+		}
+		if !strings.Contains(digest.Summary, wantSkip) {
+			t.Fatalf("digest.Summary = %q, want substring %q", digest.Summary, wantSkip)
+		}
+	})
+
+	t.Run("lens_inline_warning_fails_while_nonzero_tokens_stays_done", func(t *testing.T) {
+		const secretTok = "sk-lens1234567890abcdef"
+		h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-lens-a") {
+				return acp.SessionPromptResult{
+					StopReason: "end_turn",
+					Text:       "  ⚠ RESOURCE_EXHAUSTED (code 429): token " + secretTok + " denied  ",
+					ToolCalls:  0,
+					Usage:      nil,
+				}, nil
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "⚠ Warning: confirmed token comparison defect",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 200, OutputTokens: 30},
+			}, nil
+		}, nil)
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "review",
+			Goal:          "Distinguish 0-tool/0-token inline engine warning from real assistant warning prose",
+			WorktreePath:  h.repoDir,
+			WorkerCount:   intPtr(2),
+			IncludeAnchor: boolPtr(false),
+			Wait:          true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if info.Status != StatusPartialDone {
+			t.Fatalf("run status = %q, want %q", info.Status, StatusPartialDone)
+		}
+		lensA := findMember(t, info.Members, "lens-a")
+		if lensA.Status != MemberFailed || lensA.SummaryText != "" {
+			t.Fatalf("lens-a = (status=%q summary=%q), want (failed, empty)", lensA.Status, lensA.SummaryText)
+		}
+		if !strings.HasPrefix(lensA.ErrorSummary, "[provider_banner] ⚠ RESOURCE_EXHAUSTED (code 429):") ||
+			strings.Contains(lensA.ErrorSummary, secretTok) || !strings.Contains(lensA.ErrorSummary, "[REDACTED]") {
+			t.Fatalf("lens-a error_summary = %q, want scrubbed inline warning", lensA.ErrorSummary)
+		}
+		lensB := findMember(t, info.Members, "lens-b")
+		if lensB.Status != MemberDone || lensB.ErrorSummary != "" || lensB.SummaryText != "⚠ Warning: confirmed token comparison defect" {
+			t.Fatalf("lens-b = (status=%q err=%q summary=%q), want done with preserved warning prose", lensB.Status, lensB.ErrorSummary, lensB.SummaryText)
+		}
+	})
+
+	t.Run("variation_selector_warning_fails_phase1_and_phase2_adjudication", func(t *testing.T) {
+		const (
+			phase1Secret = "sk-vs16phase1secret99999"
+			phase2Secret = "sk-vs16phase2secret88888"
+		)
+		var h *testSwarmHarness
+		h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-lens-a") {
+				return acp.SessionPromptResult{
+					StopReason: "end_turn",
+					Text:       "\u26a0\ufe0f RESOURCE_EXHAUSTED (code 429): key " + phase1Secret,
+					ToolCalls:  0,
+					Usage:      nil,
+				}, nil
+			}
+			if strings.HasSuffix(call.SessionID, "-lens-b") {
+				if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+					EntryKind: EntryFinding, Severity: "P1", Category: "security",
+					FilePath: "pkg/auth.go", LineStart: 9, Title: "Literal token compare",
+					EvidenceSnippet: `return tok == "secret"`,
+				}); perr != nil {
+					return acp.SessionPromptResult{}, perr
+				}
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "lens-b ok", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 250, OutputTokens: 35},
+				}, nil
+			}
+			if strings.HasSuffix(call.SessionID, "-anchor") {
+				if call.TurnSeq == 2 {
+					return acp.SessionPromptResult{
+						StopReason: "end_turn",
+						Text:       "  \u26a0\ufe0f UNAVAILABLE (code 503): token " + phase2Secret + "  ",
+						ToolCalls:  0,
+						Usage:      nil,
+					}, nil
+				}
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "anchor phase1 summary", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 300, OutputTokens: 45},
+				}, nil
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, nil)
+
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "review", Goal: "Detect U+26A0 U+FE0F inline engine errors in Phase 1 and Phase 2",
+			WorktreePath: h.repoDir, WorkerCount: intPtr(2), IncludeAnchor: boolPtr(true), Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if info.Status != StatusPartialDone {
+			t.Fatalf("run status = %q, want %q", info.Status, StatusPartialDone)
+		}
+		if info.AnchorAdjudicated {
+			t.Fatal("AnchorAdjudicated = true, want false when Phase 2 returns inline engine warning")
+		}
+
+		lensA := findMember(t, info.Members, "lens-a")
+		if lensA.Status != MemberFailed || lensA.SummaryText != "" {
+			t.Fatalf("lens-a = (status=%q summary=%q), want (failed, empty)", lensA.Status, lensA.SummaryText)
+		}
+		if !strings.HasPrefix(lensA.ErrorSummary, "[provider_banner] \u26a0\ufe0f RESOURCE_EXHAUSTED (code 429):") ||
+			strings.Contains(lensA.ErrorSummary, phase1Secret) || !strings.Contains(lensA.ErrorSummary, "[REDACTED]") {
+			t.Fatalf("lens-a error_summary = %q, want scrubbed variation-selector warning", lensA.ErrorSummary)
+		}
+
+		anchorRow := findMember(t, info.Members, "anchor")
+		if anchorRow.Status != MemberDone || anchorRow.Phase != "phase1_only" {
+			t.Fatalf("anchor = (status=%q phase=%q), want (done, phase1_only)", anchorRow.Status, anchorRow.Phase)
+		}
+		if anchorRow.SummaryText != "anchor phase1 summary" {
+			t.Fatalf("anchor summary = %q, want preserved Phase 1 summary", anchorRow.SummaryText)
+		}
+		if !strings.HasPrefix(anchorRow.ErrorSummary, "phase2 adjudication failed: [provider_banner] \u26a0\ufe0f UNAVAILABLE (code 503):") ||
+			strings.Contains(anchorRow.ErrorSummary, phase2Secret) || !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
+			t.Fatalf("anchor error_summary = %q, want scrubbed Phase 2 inline warning error", anchorRow.ErrorSummary)
+		}
+
+		var digest Digest
+		if derr := json.Unmarshal(info.Digest, &digest); derr != nil {
+			t.Fatalf("unmarshal digest: %v", derr)
+		}
+		if digest.AnchorAdjudicated || digest.AnchorSkipReason != "phase2 adjudication failed" {
+			t.Fatalf("digest = (adjudicated=%v skip=%q), want (false, %q)", digest.AnchorAdjudicated, digest.AnchorSkipReason, "phase2 adjudication failed")
+		}
+	})
+}
+
+// TestSwarmPhase1StructuredProviderBannerFailure proves that a lens which executes one read
+// tool call and then receives a non-emoji upstream error banner is recorded as MemberFailed
+// with a scrubbed structured reason instead of being reported as MemberDone.
+func TestSwarmPhase1StructuredProviderBannerFailure(t *testing.T) {
+	ctx := context.Background()
+
+	findMember := func(t *testing.T, rows []mcp.SwarmMemberInfo, memberID string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, row := range rows {
+			if row.MemberID == memberID {
+				return row
+			}
+		}
+		t.Fatalf("member %q missing from %+v", memberID, rows)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	const secretTok = "sk-phase1banner1234567890ab"
+	h := newTestSwarmHarness(t, func(_ context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		if strings.HasSuffix(call.SessionID, "-lens-a") {
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "RESOURCE_EXHAUSTED: quota exceeded for key " + secretTok,
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 1200, CachedReadTokens: 0, OutputTokens: 0},
+			}, nil
+		}
+		return acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       "lens-b reviewed internal/acp/turn.go and found no defect",
+			ToolCalls:  1,
+			Usage:      &acp.SessionPromptUsage{InputTokens: 900, CachedReadTokens: 0, OutputTokens: 120},
+		}, nil
+	}, nil)
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:        "review",
+		Goal:          "Detect a mid-turn provider banner after a tool call",
+		WorktreePath:  h.repoDir,
+		WorkerCount:   intPtr(2),
+		IncludeAnchor: boolPtr(false),
+		Wait:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	if info.Status != StatusPartialDone {
+		t.Fatalf("run status = %q, want %q", info.Status, StatusPartialDone)
+	}
+
+	lensA := findMember(t, info.Members, "lens-a")
+	if lensA.Status != MemberFailed {
+		t.Fatalf("lens-a status = %q, want %q", lensA.Status, MemberFailed)
+	}
+	if lensA.SummaryText != "" {
+		t.Fatalf("lens-a summary = %q, want empty for a crashed member", lensA.SummaryText)
+	}
+	if !strings.HasPrefix(lensA.ErrorSummary, "[provider_banner] RESOURCE_EXHAUSTED:") {
+		t.Fatalf("lens-a error_summary = %q, want a [provider_banner] RESOURCE_EXHAUSTED prefix", lensA.ErrorSummary)
+	}
+	if strings.Contains(lensA.ErrorSummary, secretTok) || !strings.Contains(lensA.ErrorSummary, "[REDACTED]") {
+		t.Fatalf("lens-a error_summary = %q, want the secret token scrubbed", lensA.ErrorSummary)
+	}
+
+	lensB := findMember(t, info.Members, "lens-b")
+	if lensB.Status != MemberDone || lensB.ErrorSummary != "" {
+		t.Fatalf("lens-b = (status=%q err=%q), want (done, empty)", lensB.Status, lensB.ErrorSummary)
+	}
+	if lensB.SummaryText != "lens-b reviewed internal/acp/turn.go and found no defect" {
+		t.Fatalf("lens-b summary = %q, want the preserved report text", lensB.SummaryText)
+	}
+}
+
+// TestSwarmPhase2StructuredCrashPreservesPhase1Findings proves that when the anchor runs a
+// read tool call in Phase 2 and the upstream provider drops the stream mid-turn, the Phase 1
+// findings survive (phase1_only, adjudicated=false) with a scrubbed structured skip reason.
+func TestSwarmPhase2StructuredCrashPreservesPhase1Findings(t *testing.T) {
+	ctx := context.Background()
+
+	findMember := func(t *testing.T, rows []mcp.SwarmMemberInfo, memberID string) mcp.SwarmMemberInfo {
+		t.Helper()
+		for _, row := range rows {
+			if row.MemberID == memberID {
+				return row
+			}
+		}
+		t.Fatalf("member %q missing from %+v", memberID, rows)
+		return mcp.SwarmMemberInfo{}
+	}
+
+	const phase2Secret = "sk-phase2crash1234567890ab"
+	var h *testSwarmHarness
+	h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		switch {
+		case strings.HasSuffix(call.SessionID, "-lens-a"):
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryFinding, Severity: "P1", Category: "security",
+				FilePath: "pkg/auth.go", LineStart: 9, Title: "Literal token compare",
+				EvidenceSnippet: `return tok == "secret"`,
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens-a posted one finding", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 600, OutputTokens: 80},
+			}, nil
+		case strings.HasSuffix(call.SessionID, "-lens-b"):
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens-b found nothing further", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 500, OutputTokens: 60},
+			}, nil
+		case strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "stream disconnected: unexpected EOF (key " + phase2Secret + ")",
+				ToolCalls:  1,
+				Usage:      &acp.SessionPromptUsage{InputTokens: 800, OutputTokens: 0},
+			}, nil
+		default:
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "anchor phase 1 complete", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 700, OutputTokens: 90},
+			}, nil
+		}
+	}, nil)
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset:        "review",
+		Goal:          "Preserve Phase 1 findings when Phase 2 dies mid-turn",
+		WorktreePath:  h.repoDir,
+		WorkerCount:   intPtr(2),
+		IncludeAnchor: boolPtr(true),
+		Wait:          true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	if info.Status != StatusDone {
+		t.Fatalf("run status = %q, want %q", info.Status, StatusDone)
+	}
+	if info.AnchorAdjudicated {
+		t.Fatal("AnchorAdjudicated = true, want false when Phase 2 dies mid-turn")
+	}
+
+	anchorRow := findMember(t, info.Members, "anchor")
+	if anchorRow.Status != MemberDone || anchorRow.Phase != "phase1_only" {
+		t.Fatalf("anchor = (status=%q phase=%q), want (done, phase1_only)", anchorRow.Status, anchorRow.Phase)
+	}
+	if anchorRow.SummaryText != "anchor phase 1 complete" {
+		t.Fatalf("anchor summary = %q, want the preserved Phase 1 summary", anchorRow.SummaryText)
+	}
+	if !strings.HasPrefix(anchorRow.ErrorSummary, "phase2 adjudication failed: [provider_banner] stream disconnected: unexpected EOF") {
+		t.Fatalf("anchor error_summary = %q, want a scrubbed [provider_banner] stream disconnect reason", anchorRow.ErrorSummary)
+	}
+	if strings.Contains(anchorRow.ErrorSummary, phase2Secret) || !strings.Contains(anchorRow.ErrorSummary, "[REDACTED]") {
+		t.Fatalf("anchor error_summary = %q, want the secret token scrubbed", anchorRow.ErrorSummary)
+	}
+
+	var digest Digest
+	if derr := json.Unmarshal(info.Digest, &digest); derr != nil {
+		t.Fatalf("unmarshal digest: %v", derr)
+	}
+	if digest.AnchorAdjudicated {
+		t.Fatal("digest.AnchorAdjudicated = true, want false")
+	}
+	if digest.AnchorSkipReason != "phase2 adjudication failed" {
+		t.Fatalf("digest.AnchorSkipReason = %q, want %q", digest.AnchorSkipReason, "phase2 adjudication failed")
+	}
+}
+
+func TestSwarmPruneExcessRunsAndAutoPruneOnFinish(t *testing.T) {
+	ctx := context.Background()
+
+	listRunIDs := func(t *testing.T, store *db.Store) []string {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(ctx, `SELECT id FROM swarm_runs ORDER BY created_at ASC, id ASC;`)
+		if err != nil {
+			t.Fatalf("query swarm_runs: %v", err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if serr := rows.Scan(&id); serr != nil {
+				t.Fatalf("scan swarm_run: %v (close=%v)", serr, rows.Close())
+			}
+			ids = append(ids, id)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iter swarm_runs: %v (close=%v)", rerr, rows.Close())
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close swarm_runs: %v", cerr)
+		}
+		return ids
+	}
+
+	countRows := func(t *testing.T, store *db.Store, query string, args ...any) int {
+		t.Helper()
+		var n int
+		if err := store.Reader().QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
+			t.Fatalf("count query %q: %v", query, err)
+		}
+		return n
+	}
+
+	seedRunWithChildRows := func(t *testing.T, st *Store, id, status string, createdAt int64) {
+		t.Helper()
+		var fin *int64
+		if swarmTerminalStatus(status) {
+			v := createdAt + 1
+			fin = &v
+		}
+		if err := st.CreateRun(ctx, RunRow{
+			ID: id, Kind: "explore", IsolationMode: IsolationSharedBoard,
+			Title: id, Goal: "goal " + id, Status: status, Quorum: 1,
+			CreatedAt: createdAt, FinishedAt: fin,
+		}, []MemberRow{{
+			RunID: id, MemberID: "lens-1", Title: "Lens 1", RoleKind: RoleLens,
+			EngineID: "eng-primary", ModelID: "model-fast", Status: MemberDone,
+		}}); err != nil {
+			t.Fatalf("CreateRun(%s): %v", id, err)
+		}
+		if _, err := st.InsertEntry(ctx, mcp.SwarmEntryInput{
+			RunID: id, MemberID: "lens-1", EntryKind: EntryNote, Title: "note " + id, Detail: "detail",
+		}, VerifyUnverified, createdAt); err != nil {
+			t.Fatalf("InsertEntry(%s): %v", id, err)
+		}
+	}
+
+	t.Run("store_and_engine_prune_excess_keeps_active_and_cascades", func(t *testing.T) {
+		h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, nil)
+
+		base := h.clock.Now().Unix()
+		statuses := []string{
+			StatusRunning,     // run-01 (active, old)
+			StatusDone,        // run-02 (terminal, pruned at 10)
+			StatusRunning,     // run-03 (active, old)
+			StatusFailed,      // run-04 (terminal, pruned at 10)
+			StatusCanceled,    // run-05 (terminal, pruned at 10)
+			StatusDone,        // run-06 (terminal, pruned at 8)
+			StatusPartialDone, // run-07 (terminal, pruned at 8)
+			StatusDone,        // run-08
+			StatusDone,        // run-09
+			StatusDone,        // run-10
+			StatusDone,        // run-11
+			StatusDone,        // run-12
+			StatusDone,        // run-13
+			StatusRunning,     // run-14 (active, recent)
+			StatusDone,        // run-15
+		}
+		for i, st := range statuses {
+			seedRunWithChildRows(t, h.engine.store, fmt.Sprintf("run-%02d", i+1), st, base+int64(i+1))
+		}
+
+		if n, err := h.engine.store.PruneExcessRuns(ctx, 0); err != nil || n != 0 {
+			t.Fatalf("PruneExcessRuns(0) = (%d, %v), want (0, nil)", n, err)
+		}
+
+		deleted10, err := h.engine.store.PruneExcessRuns(ctx, 10)
+		if err != nil || deleted10 != 2 {
+			t.Fatalf("Store.PruneExcessRuns(10) = (%d, %v), want (2, nil)", deleted10, err)
+		}
+		wantAfter10 := []string{
+			"run-01", "run-03", "run-05", "run-06", "run-07", "run-08", "run-09",
+			"run-10", "run-11", "run-12", "run-13", "run-14", "run-15",
+		}
+		if got := listRunIDs(t, h.dbStore); !slices.Equal(got, wantAfter10) {
+			t.Fatalf("runs after PruneExcessRuns(10) = %v, want %v", got, wantAfter10)
+		}
+		if got := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_members;`); got != len(wantAfter10) {
+			t.Fatalf("swarm_members count after prune(10) = %d, want %d", got, len(wantAfter10))
+		}
+		if got := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_entries;`); got != len(wantAfter10) {
+			t.Fatalf("swarm_entries count after prune(10) = %d, want %d", got, len(wantAfter10))
+		}
+		for _, gone := range []string{"run-02", "run-04"} {
+			if m := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_members WHERE run_id = ?;`, gone); m != 0 {
+				t.Fatalf("deleted run %s still has %d swarm_members", gone, m)
+			}
+			if e := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_entries WHERE run_id = ?;`, gone); e != 0 {
+				t.Fatalf("deleted run %s still has %d swarm_entries", gone, e)
+			}
+		}
+
+		if n, err := h.engine.PruneExcessRunsWithLimit(ctx, 10); err != nil || n != 0 {
+			t.Fatalf("idempotent PruneExcessRunsWithLimit(10) = (%d, %v), want (0, nil)", n, err)
+		}
+		deleted8, err := h.engine.PruneExcessRunsWithLimit(ctx, 8)
+		if err != nil || deleted8 != 2 {
+			t.Fatalf("SwarmEngine.PruneExcessRunsWithLimit(8) = (%d, %v), want (2, nil)", deleted8, err)
+		}
+		wantAfter8 := []string{
+			"run-01", "run-03", "run-07", "run-08", "run-09", "run-10",
+			"run-11", "run-12", "run-13", "run-14", "run-15",
+		}
+		if got := listRunIDs(t, h.dbStore); !slices.Equal(got, wantAfter8) {
+			t.Fatalf("runs after PruneExcessRunsWithLimit(8) = %v, want %v", got, wantAfter8)
+		}
+		if got := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_members;`); got != len(wantAfter8) {
+			t.Fatalf("swarm_members count after prune(8) = %d, want %d", got, len(wantAfter8))
+		}
+		if got := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_entries;`); got != len(wantAfter8) {
+			t.Fatalf("swarm_entries count after prune(8) = %d, want %d", got, len(wantAfter8))
+		}
+	})
+
+	t.Run("active_runs_do_not_consume_terminal_keep_count", func(t *testing.T) {
+		h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}, nil)
+
+		base := h.clock.Now().Unix()
+		seedRunWithChildRows(t, h.engine.store, "term-1", StatusDone, base+1)
+		seedRunWithChildRows(t, h.engine.store, "term-2", StatusFailed, base+2)
+		seedRunWithChildRows(t, h.engine.store, "term-3", StatusDone, base+3)
+		// Newer active runs must NOT evict term-3 when keepCount=1.
+		seedRunWithChildRows(t, h.engine.store, "active-1", StatusRunning, base+10)
+		seedRunWithChildRows(t, h.engine.store, "active-2", StatusAdjudicating, base+11)
+
+		deleted, err := h.engine.store.PruneExcessRuns(ctx, 1)
+		if err != nil || deleted != 2 {
+			t.Fatalf("PruneExcessRuns(1) = (%d, %v), want (2, nil)", deleted, err)
+		}
+		want := []string{"term-3", "active-1", "active-2"}
+		if got := listRunIDs(t, h.dbStore); !slices.Equal(got, want) {
+			t.Fatalf("runs after PruneExcessRuns(1) = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("auto_prune_on_finish_uses_settings_provider_limit", func(t *testing.T) {
+		var maxRetained atomic.Int32
+		maxRetained.Store(10)
+		memberEntered, releaseMember := make(chan struct{}), make(chan struct{})
+
+		h := newTestSwarmHarness(t, func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			close(memberEntered)
+			select {
+			case <-releaseMember:
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "live run done", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+				}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		}, func(opts *Options, qg *stubQuotaGuard) {
+			singleExploreWorkerOpts(0, 0, 0)(opts, qg)
+			opts.SettingsProvider = func() config.UserSettings {
+				s := config.DefaultUserSettings()
+				s.SwarmMaxRetainedRuns = int(maxRetained.Load())
+				return s
+			}
+		})
+
+		base := h.clock.Now().Unix()
+		seedRunWithChildRows(t, h.engine.store, "active-0", StatusRunning, base)
+		for i := 1; i <= 5; i++ {
+			seedRunWithChildRows(t, h.engine.store, fmt.Sprintf("old-%d", i), StatusDone, base+int64(i))
+		}
+		h.clock.Advance(100 * time.Second)
+
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "Verify auto-prune on run completion",
+			WorktreePath: h.repoDir, Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-memberEntered:
+		case <-timer.C:
+			t.Fatal("timed out waiting for live swarm member to start")
+		}
+		if got := listRunIDs(t, h.dbStore); len(got) != 7 {
+			t.Fatalf("runs before finish = %v (len=%d), want 7", got, len(got))
+		}
+
+		// Lower SettingsProvider retention limit after StartRun so only post-finish auto-prune applies it.
+		maxRetained.Store(3)
+		close(releaseMember)
+
+		var finalRun mcp.SwarmRunInfo
+		waitForSwarmCond(t, "live swarm finish and auto-prune", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			if gerr != nil {
+				return false
+			}
+			finalRun = got
+			return swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		if finalRun.Status != StatusDone {
+			t.Fatalf("live run status = %q, want %q", finalRun.Status, StatusDone)
+		}
+
+		wantRemaining := []string{"active-0", "old-4", "old-5", started.ID}
+		if got := listRunIDs(t, h.dbStore); !slices.Equal(got, wantRemaining) {
+			t.Fatalf("runs after finish auto-prune = %v, want %v", got, wantRemaining)
+		}
+		for _, gone := range []string{"old-1", "old-2", "old-3"} {
+			if m := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_members WHERE run_id = ?;`, gone); m != 0 {
+				t.Fatalf("auto-pruned run %s still has %d swarm_members", gone, m)
+			}
+			if e := countRows(t, h.dbStore, `SELECT COUNT(*) FROM swarm_entries WHERE run_id = ?;`, gone); e != 0 {
+				t.Fatalf("auto-pruned run %s still has %d swarm_entries", gone, e)
+			}
+		}
+	})
+
+	t.Run("auto_prune_never_self_deletes_under_identical_timestamp_and_keep_one", func(t *testing.T) {
+		h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "just-finished run ok", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+			}, nil
+		}, func(opts *Options, qg *stubQuotaGuard) {
+			singleExploreWorkerOpts(0, 0, 0)(opts, qg)
+			opts.SettingsProvider = func() config.UserSettings {
+				s := config.DefaultUserSettings()
+				s.SwarmMaxRetainedRuns = 1
+				return s
+			}
+		})
+
+		now := h.clock.Now().Unix()
+		seedRunWithChildRows(t, h.engine.store, "old-terminal", StatusDone, now-20)
+		// Seed a peer terminal run with an identical finish timestamp and a lexicographically
+		// higher ID than any ULID so keepCount=1 would otherwise evict the just-finished run.
+		if err := h.engine.store.CreateRun(ctx, RunRow{
+			ID: "zzzz-peer", Kind: "explore", IsolationMode: IsolationSharedBoard,
+			Title: "zzzz-peer", Goal: "peer at identical timestamp", Status: StatusDone, Quorum: 1,
+			CreatedAt: now, FinishedAt: &now,
+		}, []MemberRow{{
+			RunID: "zzzz-peer", MemberID: "lens-1", Title: "Lens 1", RoleKind: RoleLens,
+			EngineID: "eng-primary", ModelID: "model-fast", Status: MemberDone,
+		}}); err != nil {
+			t.Fatalf("CreateRun(zzzz-peer): %v", err)
+		}
+		seedRunWithChildRows(t, h.engine.store, "active-newer", StatusRunning, now+10)
+
+		finished, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "Verify WaitRun never hits ErrSwarmNotFound due to self-pruning",
+			WorktreePath: h.repoDir, Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun(Wait=true) failed (possible self-deletion): %v", err)
+		}
+		if finished.Status != StatusDone {
+			t.Fatalf("finished.Status = %q, want %q", finished.Status, StatusDone)
+		}
+		if _, gerr := h.engine.GetRun(ctx, finished.ID, false, 0, 0); gerr != nil {
+			t.Fatalf("GetRun(%s) after WaitRun = %v, want persisted run", finished.ID, gerr)
+		}
+
+		got := listRunIDs(t, h.dbStore)
+		if slices.Contains(got, "old-terminal") {
+			t.Fatalf("old-terminal should have been pruned, got %v", got)
+		}
+		for _, wantID := range []string{finished.ID, "zzzz-peer", "active-newer"} {
+			if !slices.Contains(got, wantID) {
+				t.Fatalf("expected run %q to survive keepCount=1 prune, got %v", wantID, got)
+			}
+		}
+	})
+}
+
+func TestSwarmLanguageResolutionAndPrompts(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("resolveSwarmLanguage_precedence", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			settings config.UserSettings
+			title    string
+			goal     string
+			want     string
+		}{
+			{
+				name:     "agent_en_beats_ui_ja_and_kana",
+				settings: config.UserSettings{AgentLanguage: "en", UILanguage: "ja"},
+				title:    "認証の監査",
+				goal:     "トークン検証を確認する",
+				want:     "en",
+			},
+			{
+				name:     "agent_ja_trimmed_case_insensitive_beats_ui_en",
+				settings: config.UserSettings{AgentLanguage: " JA ", UILanguage: "en"},
+				title:    "Auth Audit",
+				goal:     "Check token validation",
+				want:     "ja",
+			},
+			{
+				name:     "ui_ja_beats_ascii_when_agent_default",
+				settings: config.UserSettings{AgentLanguage: "default", UILanguage: "ja"},
+				title:    "Auth Audit",
+				goal:     "Check token validation",
+				want:     "ja",
+			},
+			{
+				name:     "ui_en_beats_kana_when_agent_default",
+				settings: config.UserSettings{AgentLanguage: "default", UILanguage: "en"},
+				title:    "認証の監査",
+				goal:     "トークン検証を確認する",
+				want:     "en",
+			},
+			{
+				name:     "hiragana_in_title_detects_ja",
+				settings: config.UserSettings{AgentLanguage: "default", UILanguage: "auto"},
+				title:    "認証の検証",
+				goal:     "Audit token validation",
+				want:     "ja",
+			},
+			{
+				name:     "katakana_in_goal_detects_ja",
+				settings: config.UserSettings{AgentLanguage: "default", UILanguage: "auto"},
+				title:    "API Audit",
+				goal:     "クライアント実装を確認",
+				want:     "ja",
+			},
+			{
+				name:     "ascii_and_kanji_only_without_kana_returns_empty",
+				settings: config.UserSettings{AgentLanguage: "default", UILanguage: "auto"},
+				title:    "監査",
+				goal:     "Audit auth",
+				want:     "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := resolveSwarmLanguage(tc.settings, tc.title, tc.goal); got != tc.want {
+					t.Fatalf("resolveSwarmLanguage(%+v, %q, %q) = %q, want %q", tc.settings, tc.title, tc.goal, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("member_and_adjudication_prompts", func(t *testing.T) {
+		lens := mcp.SwarmLensSpec{ID: "lens-1", Title: "Security Lens", PromptFocus: "Check auth"}
+
+		jaMember := BuildMemberAssignmentPromptWithOptions(lens, RoleLens, IsolationBlind, 10, 120*time.Second, "ja")
+		for _, want := range []string{
+			"natural Japanese",
+			"evidence_snippet (verbatim from the workspace file for mechanical verification)",
+			"ace_swarm_post title, detail, suggested_fix, and the final summary",
+		} {
+			if !strings.Contains(jaMember, want) {
+				t.Fatalf("ja member prompt missing %q:\n%s", want, jaMember)
+			}
+		}
+		if strings.Contains(jaMember, "clear, concise English") {
+			t.Fatalf("ja member prompt unexpectedly contains English directive:\n%s", jaMember)
+		}
+
+		enMember := BuildMemberAssignmentPromptWithOptions(lens, RoleLens, IsolationBlind, 10, 120*time.Second, "en")
+		for _, want := range []string{
+			"clear, concise English",
+			"evidence_snippet (verbatim excerpt from the file for mechanical verification)",
+		} {
+			if !strings.Contains(enMember, want) {
+				t.Fatalf("en member prompt missing %q:\n%s", want, enMember)
+			}
+		}
+		if strings.Contains(enMember, "natural Japanese") {
+			t.Fatalf("en member prompt unexpectedly contains Japanese directive:\n%s", enMember)
+		}
+
+		noneMember := BuildMemberAssignmentPromptWithOptions(lens, RoleLens, IsolationBlind, 10, 120*time.Second, "")
+		if strings.Contains(noneMember, "- Language:") {
+			t.Fatalf("unspecified-language member prompt should omit Language rule:\n%s", noneMember)
+		}
+
+		findings := []mcp.SwarmBoardEntry{{
+			Seq: 42, MemberID: "lens-1", EntryKind: EntryFinding, Severity: "P1",
+			Category: "security", FilePath: "pkg/auth.go", LineStart: 9, LineEnd: 9,
+			Title: "Non-constant-time token check", EvidenceSnippet: `return tok == "secret"`,
+			VerificationStatus: VerifyVerified,
+		}}
+
+		jaAdj := BuildAdjudicationPromptWithLanguage(findings, "ja")
+		for _, want := range []string{
+			"seq:<N>",
+			"Confirmed or Refuted",
+			"natural Japanese",
+			"- seq:42 member=lens-1",
+		} {
+			if !strings.Contains(jaAdj, want) {
+				t.Fatalf("ja adjudication prompt missing %q:\n%s", want, jaAdj)
+			}
+		}
+
+		enAdj := BuildAdjudicationPromptWithLanguage(findings, "en")
+		for _, want := range []string{"seq:<N>", "Confirmed or Refuted", "clear, concise English"} {
+			if !strings.Contains(enAdj, want) {
+				t.Fatalf("en adjudication prompt missing %q:\n%s", want, enAdj)
+			}
+		}
+		if strings.Contains(enAdj, "natural Japanese") {
+			t.Fatalf("en adjudication prompt unexpectedly contains Japanese directive:\n%s", enAdj)
+		}
+
+		noneAdj := BuildAdjudicationPromptWithLanguage(findings, "")
+		if strings.Contains(noneAdj, "Language:") {
+			t.Fatalf("unspecified-language adjudication prompt should omit Language directive:\n%s", noneAdj)
+		}
+	})
+
+	t.Run("default_anchor_title_localization_and_phase2_prompt", func(t *testing.T) {
+		var (
+			mu             sync.Mutex
+			anchorP1Prompt string
+			anchorP2Prompt string
+			curSettings    = config.DefaultUserSettings()
+			h              *testSwarmHarness
+		)
+		h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-anchor") {
+				mu.Lock()
+				switch call.TurnSeq {
+				case 1:
+					anchorP1Prompt = call.PromptText
+				case 2:
+					anchorP2Prompt = call.PromptText
+				}
+				mu.Unlock()
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "anchor ok", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 200, OutputTokens: 30},
+				}, nil
+			}
+			if _, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryFinding, Severity: "P1", Category: "security",
+				FilePath: "pkg/auth.go", LineStart: 9, Title: "Token compare",
+				EvidenceSnippet: `return tok == "secret"`,
+			}); perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+			return acp.SessionPromptResult{
+				StopReason: "end_turn", Text: "lens ok", ToolCalls: 1,
+				Usage: &acp.SessionPromptUsage{InputTokens: 200, OutputTokens: 30},
+			}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			opts.SettingsProvider = func() config.UserSettings {
+				mu.Lock()
+				defer mu.Unlock()
+				return config.CloneUserSettings(curSettings)
+			}
+		})
+
+		findAnchor := func(t *testing.T, info mcp.SwarmRunInfo) mcp.SwarmMemberInfo {
+			t.Helper()
+			for _, m := range info.Members {
+				if m.RoleKind == RoleAnchor {
+					return m
+				}
+			}
+			t.Fatalf("anchor member missing from %+v", info.Members)
+			return mcp.SwarmMemberInfo{}
+		}
+
+		// Japanese goal with default settings detects lang=="ja", localizes default anchor title to "アンカー",
+		// and threads Japanese instructions into both Phase 1 and Phase 2 prompts.
+		jaInfo, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "final_review", Goal: "認証トークンの検証を監査する",
+			WorktreePath: h.repoDir, WorkerCount: intPtr(1), IncludeAnchor: boolPtr(true), Wait: true,
+		})
+		if err != nil || jaInfo.Status != StatusDone {
+			t.Fatalf("StartRun(ja) = (%q, %v), want (done, nil)", jaInfo.Status, err)
+		}
+		if got := findAnchor(t, jaInfo).Title; got != "アンカー" {
+			t.Fatalf("ja default anchor title = %q, want %q", got, "アンカー")
+		}
+		mu.Lock()
+		p1JA, p2JA := anchorP1Prompt, anchorP2Prompt
+		mu.Unlock()
+		if !strings.Contains(p1JA, "title: アンカー") || !strings.Contains(p1JA, "natural Japanese") {
+			t.Fatalf("ja anchor Phase 1 prompt missing localized title/language:\n%s", p1JA)
+		}
+		if !strings.Contains(p2JA, "natural Japanese") || !strings.Contains(p2JA, "seq:<N>") || !strings.Contains(p2JA, "Confirmed or Refuted") {
+			t.Fatalf("ja anchor Phase 2 prompt missing language/verdict markers:\n%s", p2JA)
+		}
+
+		// Explicit caller Anchor.Title="Anchor" is preserved even when lang=="ja".
+		explicitInfo, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "final_review", Goal: "認証トークンの検証を監査する",
+			WorktreePath: h.repoDir, WorkerCount: intPtr(1), IncludeAnchor: boolPtr(true),
+			Anchor: &mcp.SwarmLensSpec{Title: "Anchor"}, Wait: true,
+		})
+		if err != nil || explicitInfo.Status != StatusDone {
+			t.Fatalf("StartRun(ja explicit title) = (%q, %v), want (done, nil)", explicitInfo.Status, err)
+		}
+		if got := findAnchor(t, explicitInfo).Title; got != "Anchor" {
+			t.Fatalf("explicit anchor title under lang=ja = %q, want %q", got, "Anchor")
+		}
+
+		// Explicit AgentLanguage="en" overrides Japanese goal and keeps default anchor title "Anchor".
+		mu.Lock()
+		curSettings.AgentLanguage = "en"
+		mu.Unlock()
+		enInfo, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "final_review", Goal: "認証トークンの検証を監査する",
+			WorktreePath: h.repoDir, WorkerCount: intPtr(1), IncludeAnchor: boolPtr(true), Wait: true,
+		})
+		if err != nil || enInfo.Status != StatusDone {
+			t.Fatalf("StartRun(en) = (%q, %v), want (done, nil)", enInfo.Status, err)
+		}
+		if got := findAnchor(t, enInfo).Title; got != "Anchor" {
+			t.Fatalf("en default anchor title = %q, want %q", got, "Anchor")
+		}
+		mu.Lock()
+		p1EN := anchorP1Prompt
+		mu.Unlock()
+		if !strings.Contains(p1EN, "clear, concise English") {
+			t.Fatalf("en anchor Phase 1 prompt missing English directive:\n%s", p1EN)
+		}
+	})
 }

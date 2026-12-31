@@ -152,7 +152,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 		return out
 	}
 
-	// 1. Preset & read_only gating (and package-level ListTools remains isolated at 7 built-ins).
+	// 1. Preset & read_only gating (and package-level ListTools remains isolated at 8 built-ins including ace_search).
 	minProf := config.ModelBehaviorProfile{
 		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
 		EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"},
@@ -196,8 +196,8 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 			t.Fatalf("%s nodes.items.required = %v, want [id title]", def.Name, nodeReq)
 		}
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
-		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 8 {
+		t.Fatalf("package-level mcp.ListTools must remain 8 built-ins, got %d", pkgCount)
 	}
 
 	// Helper to invoke MCP tool via HandleRPC.
@@ -895,6 +895,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		{"session_auto_archive_hours", 8760},
 		{"archived_session_retention_hours", 8760},
 		{"swarm_retention_hours", 2160},
+		{"swarm_max_retained_runs", 500},
 		{"blob_gc_grace_hours", 2160},
 		{"checkpoint_retention_hours", 2160},
 		{"cache_retention_hours", 2160},
@@ -927,10 +928,10 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 	if !strings.Contains(settingsUpdateDef.Description, "full_auto_consolidate") {
 		t.Fatalf("ace_settings_update description missing full_auto_consolidate: %q", settingsUpdateDef.Description)
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
-		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 8 {
+		t.Fatalf("package-level mcp.ListTools must remain 8 built-ins, got %d", pkgCount)
 	}
-	// Full daemon tool stack (7 core built-ins including ace_macro + 7 flow + 8 workspace admin = 22).
+	// Full daemon tool stack (8 core built-ins including ace_macro + 7 flow + 8 workspace admin = 23).
 	fullSrv := mcp.NewServer(nil, nil, broker,
 		mcp.WithFlowController(&stubFlowController{}),
 		mcp.WithWorkspaceAdminController(stub),
@@ -955,6 +956,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		"ace_project_upsert",
 		"ace_read",
 		"ace_request_handoff",
+		"ace_search",
 		"ace_session_projects_set",
 		"ace_settings_get",
 		"ace_settings_update",
@@ -975,6 +977,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		"ace_project_list",
 		"ace_read",
 		"ace_request_handoff",
+		"ace_search",
 		"ace_settings_get",
 		"ace_shell",
 	}
@@ -1155,6 +1158,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		"session_auto_archive_hours":       720,
 		"archived_session_retention_hours": 1440,
 		"swarm_retention_hours":            72,
+		"swarm_max_retained_runs":          25,
 		"blob_gc_grace_hours":              96,
 		"checkpoint_retention_hours":       120,
 		"cache_retention_hours":            36,
@@ -1196,6 +1200,7 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		gotPatch.FullAutoConsolidate == nil || !*gotPatch.FullAutoConsolidate ||
 		gotPatch.ArchivedSessionRetentionHours == nil || *gotPatch.ArchivedSessionRetentionHours != 1440 ||
 		gotPatch.SwarmRetentionHours == nil || *gotPatch.SwarmRetentionHours != 72 ||
+		gotPatch.SwarmMaxRetainedRuns == nil || *gotPatch.SwarmMaxRetainedRuns != 25 ||
 		gotPatch.BlobGCGraceHours == nil || *gotPatch.BlobGCGraceHours != 96 ||
 		gotPatch.CheckpointRetentionHours == nil || *gotPatch.CheckpointRetentionHours != 120 ||
 		gotPatch.CacheRetentionHours == nil || *gotPatch.CacheRetentionHours != 36 ||
@@ -1214,11 +1219,14 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 	if r := call("s-act", "ace_settings_update", map[string]any{
 		"flow_session_retention_hours": 0,
 		"session_auto_archive_hours":   0,
+		"swarm_max_retained_runs":      0,
 	}); r.IsError {
 		t.Fatalf("ace_settings_update partial retention zero failed: %+v", r)
 	}
 	if stub.lastSettingsPatch.FlowSessionRetentionHours == nil || *stub.lastSettingsPatch.FlowSessionRetentionHours != 0 ||
 		stub.lastSettingsPatch.SessionAutoArchiveHours == nil || *stub.lastSettingsPatch.SessionAutoArchiveHours != 0 ||
+		stub.lastSettingsPatch.SwarmMaxRetainedRuns == nil || *stub.lastSettingsPatch.SwarmMaxRetainedRuns != 0 ||
+		stub.lastSettingsPatch.SwarmRetentionHours != nil ||
 		stub.lastSettingsPatch.FlowNodeRetentionHours != nil || stub.lastSettingsPatch.FlowNodeAutoDismissHours != nil {
 		t.Fatalf("unexpected partial retention zero patch: %+v", stub.lastSettingsPatch)
 	}
@@ -1818,8 +1826,8 @@ func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
 	if names := toolNames(nilOptSrv.ListTools(stdProf)); slices.Contains(names, "ace_swarm_start") {
 		t.Fatalf("WithSwarmController(nil) unexpectedly registered swarm tools: %v", names)
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
-		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 8 {
+		t.Fatalf("package-level mcp.ListTools must remain 8 built-ins, got %d", pkgCount)
 	}
 
 	srv := mcp.NewServer(nil, nil, broker,
@@ -1911,8 +1919,8 @@ func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
 		}
 	}
 
-	// 1c. Blind swarm worker: exposes ONLY ace_macro, ace_read, ace_shell, ace_swarm_post; refuses everything else.
-	wantBlind := []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_post"}
+	// 1c. Blind swarm worker: exposes ONLY ace_macro, ace_read, ace_search, ace_shell, ace_swarm_post; refuses everything else.
+	wantBlind := []string{"ace_macro", "ace_read", "ace_search", "ace_shell", "ace_swarm_post"}
 	if got := listMCPToolNamesRPC(t, srv, "s-swarm-blind"); !slices.Equal(got, wantBlind) {
 		t.Fatalf("blind swarm worker tools = %v, want %v", got, wantBlind)
 	}
@@ -1942,7 +1950,7 @@ func TestSwarmMCPVisibilityAndWiring(t *testing.T) {
 	}
 
 	// 1d. Shared-board swarm worker: additionally exposes and allows ace_swarm_board with delta cursor.
-	wantShared := []string{"ace_macro", "ace_read", "ace_shell", "ace_swarm_board", "ace_swarm_post"}
+	wantShared := []string{"ace_macro", "ace_read", "ace_search", "ace_shell", "ace_swarm_board", "ace_swarm_post"}
 	if got := listMCPToolNamesRPC(t, srv, "s-swarm-shared"); !slices.Equal(got, wantShared) {
 		t.Fatalf("shared_board swarm worker tools = %v, want %v", got, wantShared)
 	}
@@ -3588,5 +3596,233 @@ func TestSwarmPostOmittedEntryKindDefaultsToFinding(t *testing.T) {
 	}
 	if posted.EntryKind != "finding" || posted.Title != "Omitted entry_kind finding" || posted.Severity != "P1" {
 		t.Fatalf("returned SwarmBoardEntry = %+v, want EntryKind=finding Title=%q Severity=P1", posted, "Omitted entry_kind finding")
+	}
+}
+
+func assertNoEmptySchemaEnums(t *testing.T, path string, node any) {
+	t.Helper()
+	switch v := node.(type) {
+	case map[string]any:
+		for key, child := range v {
+			childPath := path + "." + key
+			if key == "enum" {
+				switch vals := child.(type) {
+				case []string:
+					if len(vals) == 0 {
+						t.Fatalf("%s has empty enum slice", childPath)
+					}
+					for i, item := range vals {
+						if item == "" {
+							t.Fatalf("%s[%d] contains invalid empty string enum entry: %#v", childPath, i, vals)
+						}
+					}
+				case []any:
+					if len(vals) == 0 {
+						t.Fatalf("%s has empty enum array", childPath)
+					}
+					for i, item := range vals {
+						if s, ok := item.(string); ok && s == "" {
+							t.Fatalf("%s[%d] contains invalid empty string enum entry: %#v", childPath, i, vals)
+						}
+					}
+				default:
+					t.Fatalf("%s has unexpected enum type %T", childPath, child)
+				}
+				continue
+			}
+			assertNoEmptySchemaEnums(t, childPath, child)
+		}
+	case []any:
+		for i, item := range v {
+			assertNoEmptySchemaEnums(t, fmt.Sprintf("%s[%d]", path, i), item)
+		}
+	}
+}
+
+func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
+	fc := &stubFlowController{}
+	sc := &stubSwarmController{}
+	admin := &stubWorkspaceAdminController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker,
+		mcp.WithFlowController(fc),
+		mcp.WithSwarmController(sc),
+		mcp.WithWorkspaceAdminController(admin),
+	)
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+
+	visibilities := []struct {
+		name  string
+		tools []mcp.ToolDefinition
+	}{
+		{name: "list_tools_fuzzy", tools: srv.ListTools(stdProf)},
+		{name: "list_tools_hashline", tools: srv.ListTools(config.ModelBehaviorProfile{
+			ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+			EditStrategy: config.EditStrategyConfig{Mode: edit.ModeHashline},
+		})},
+		{name: "list_tools_v4a_apply_patch", tools: srv.ListTools(config.ModelBehaviorProfile{
+			ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+			EditStrategy: config.EditStrategyConfig{Mode: edit.ModeV4AApplyPatch},
+		})},
+		{name: "list_tools_acp_native", tools: srv.ListTools(config.ModelBehaviorProfile{
+			ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+			EditStrategy: config.EditStrategyConfig{Mode: edit.ModeACPNative},
+		})},
+		{name: "list_tools_readonly", tools: srv.ListTools(config.ModelBehaviorProfile{
+			ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+			EditStrategy: config.EditStrategyConfig{Mode: edit.ModeReadOnly},
+		})},
+		{name: "context_standard", tools: srv.ListToolsForContext(mcp.ToolVisibilityContext{
+			Profile:     stdProf,
+			Interactive: true,
+		})},
+		{name: "context_swarm_blind", tools: srv.ListToolsForContext(mcp.ToolVisibilityContext{
+			Profile:            stdProf,
+			IsSwarmWorker:      true,
+			SwarmIsolationMode: "blind",
+		})},
+		{name: "context_swarm_shared_board", tools: srv.ListToolsForContext(mcp.ToolVisibilityContext{
+			Profile:            stdProf,
+			IsSwarmWorker:      true,
+			SwarmIsolationMode: "shared_board",
+		})},
+		{name: "context_flow_worker", tools: srv.ListToolsForContext(mcp.ToolVisibilityContext{
+			Profile:      stdProf,
+			IsFlowWorker: true,
+		})},
+	}
+
+	var sawSwarmPost, sawSettingsUpdate bool
+	for _, vis := range visibilities {
+		if len(vis.tools) == 0 {
+			t.Fatalf("visibility %q returned 0 tools", vis.name)
+		}
+		for _, def := range vis.tools {
+			assertNoEmptySchemaEnums(t, vis.name+":"+def.Name, def.InputSchema)
+			raw, err := json.Marshal(def.InputSchema)
+			if err != nil {
+				t.Fatalf("marshal schema for %s:%s: %v", vis.name, def.Name, err)
+			}
+			var decoded any
+			if err := json.Unmarshal(raw, &decoded); err != nil {
+				t.Fatalf("unmarshal schema for %s:%s: %v", vis.name, def.Name, err)
+			}
+			assertNoEmptySchemaEnums(t, vis.name+":"+def.Name+"(json)", decoded)
+
+			switch def.Name {
+			case "ace_swarm_post":
+				sawSwarmPost = true
+				props, _ := def.InputSchema["properties"].(map[string]any)
+				sevProp, _ := props["severity"].(map[string]any)
+				if enumVals, ok := sevProp["enum"].([]string); !ok || !slices.Equal(enumVals, []string{"P0", "P1", "P2", "info"}) {
+					t.Fatalf("ace_swarm_post severity enum = %#v, want [P0 P1 P2 info]", sevProp["enum"])
+				}
+				if desc, _ := sevProp["description"].(string); strings.TrimSpace(desc) == "" {
+					t.Fatalf("ace_swarm_post severity missing description: %#v", sevProp)
+				}
+				confProp, _ := props["confidence"].(map[string]any)
+				if enumVals, ok := confProp["enum"].([]string); !ok || !slices.Equal(enumVals, []string{"high", "medium", "low"}) {
+					t.Fatalf("ace_swarm_post confidence enum = %#v, want [high medium low]", confProp["enum"])
+				}
+				if desc, _ := confProp["description"].(string); strings.TrimSpace(desc) == "" {
+					t.Fatalf("ace_swarm_post confidence missing description: %#v", confProp)
+				}
+			case "ace_settings_update":
+				sawSettingsUpdate = true
+				props, _ := def.InputSchema["properties"].(map[string]any)
+				fmProp, _ := props["feature_models"].(map[string]any)
+				slotSchema, _ := fmProp["additionalProperties"].(map[string]any)
+				slotProps, _ := slotSchema["properties"].(map[string]any)
+				effortProp, _ := slotProps["effort"].(map[string]any)
+				if _, hasEnum := effortProp["enum"]; hasEnum {
+					t.Fatalf("ace_settings_update feature_models.*.effort must omit enum: %#v", effortProp)
+				}
+				if desc, _ := effortProp["description"].(string); !strings.Contains(desc, "empty string clears override") {
+					t.Fatalf("ace_settings_update feature_models.*.effort description = %q, want empty-string clear doc", desc)
+				}
+				fbSchema, _ := slotProps["fallbacks"].(map[string]any)
+				fbItems, _ := fbSchema["items"].(map[string]any)
+				fbProps, _ := fbItems["properties"].(map[string]any)
+				fbEffortProp, _ := fbProps["effort"].(map[string]any)
+				if _, hasEnum := fbEffortProp["enum"]; hasEnum {
+					t.Fatalf("ace_settings_update fallbacks[*].effort must omit enum: %#v", fbEffortProp)
+				}
+				if desc, _ := fbEffortProp["description"].(string); !strings.Contains(desc, "empty string clears override") {
+					t.Fatalf("ace_settings_update fallbacks[*].effort description = %q, want empty-string clear doc", desc)
+				}
+			}
+		}
+	}
+	if !sawSwarmPost || !sawSettingsUpdate {
+		t.Fatalf("expected to inspect both ace_swarm_post (%v) and ace_settings_update (%v)", sawSwarmPost, sawSettingsUpdate)
+	}
+
+	// Verify ace_swarm_post still accepts omitted and empty severity/confidence for backward compatibility.
+	proj := "demo-proj"
+	const sid = "s-blind-empty-compat"
+	if err := srv.RegisterSession(sid, "tok-"+sid, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        sid,
+			PrimaryProjectID: &proj,
+			WorktreePath:     t.TempDir(),
+			Mode:             "act",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:            stdProf,
+		TurnSeq:            1,
+		IsSwarmWorker:      true,
+		SwarmIsolationMode: "blind",
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+
+	// 1. Omitted severity and confidence.
+	resOmitted := callMCPToolRPC(t, srv, sid, "ace_swarm_post", map[string]any{
+		"entry_kind": "note",
+		"title":      "Omitted severity and confidence",
+	})
+	if resOmitted.IsError || len(resOmitted.Content) == 0 {
+		t.Fatalf("ace_swarm_post with omitted severity/confidence failed: %+v", resOmitted)
+	}
+	if sc.postCalls.Load() != 1 || sc.lastPostEntry.Severity != "" || sc.lastPostEntry.Confidence != "" {
+		t.Fatalf("unexpected PostEntry after omitted severity/confidence: calls=%d entry=%+v", sc.postCalls.Load(), sc.lastPostEntry)
+	}
+
+	// 2. Explicit empty severity and confidence.
+	resEmpty := callMCPToolRPC(t, srv, sid, "ace_swarm_post", map[string]any{
+		"entry_kind": "note",
+		"severity":   "",
+		"confidence": "",
+		"title":      "Empty severity and confidence",
+	})
+	if resEmpty.IsError || len(resEmpty.Content) == 0 {
+		t.Fatalf("ace_swarm_post with empty severity/confidence failed: %+v", resEmpty)
+	}
+	if sc.postCalls.Load() != 2 || sc.lastPostEntry.Severity != "" || sc.lastPostEntry.Confidence != "" {
+		t.Fatalf("unexpected PostEntry after empty severity/confidence: calls=%d entry=%+v", sc.postCalls.Load(), sc.lastPostEntry)
+	}
+
+	// 3. Invalid non-empty severity/confidence are still rejected with 0 additional calls.
+	for _, tc := range []struct {
+		args     map[string]any
+		wantText string
+	}{
+		{map[string]any{"entry_kind": "finding", "severity": "P3", "title": "bad sev"}, "invalid severity"},
+		{map[string]any{"entry_kind": "finding", "confidence": "certain", "title": "bad conf"}, "invalid confidence"},
+	} {
+		r := callMCPToolRPC(t, srv, sid, "ace_swarm_post", tc.args)
+		if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, tc.wantText) {
+			t.Fatalf("ace_swarm_post(%v) = %+v, want error containing %q", tc.args, r, tc.wantText)
+		}
+	}
+	if sc.postCalls.Load() != 2 || sc.totalCalls() != 2 {
+		t.Fatalf("rejected ace_swarm_post caused side effects: post=%d total=%d", sc.postCalls.Load(), sc.totalCalls())
 	}
 }

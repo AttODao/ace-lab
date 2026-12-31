@@ -33,8 +33,10 @@ func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string,
 
 func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
-		Path string `json:"path"`
-		Mode string `json:"mode"`
+		Path      string `json:"path"`
+		Mode      string `json:"mode"`
+		StartLine int    `json:"start_line"`
+		EndLine   int    `json:"end_line"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
@@ -43,9 +45,18 @@ func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, r
 		return "ace_read: path is required", true
 	}
 	switch args.Mode {
-	case "", "raw", "hashline":
+	case "", "raw", "hashline", "outline":
 	default:
-		return fmt.Sprintf("ace_read: invalid mode %q (want raw or hashline)", args.Mode), true
+		return fmt.Sprintf("ace_read: invalid mode %q (want raw, hashline, or outline)", args.Mode), true
+	}
+	if args.StartLine < 0 || args.EndLine < 0 {
+		return fmt.Sprintf("ace_read: start_line and end_line must be >= 1 (got start_line=%d end_line=%d)", args.StartLine, args.EndLine), true
+	}
+	if args.EndLine > 0 && args.StartLine > args.EndLine {
+		return fmt.Sprintf("ace_read: inverted line range start_line=%d > end_line=%d", args.StartLine, args.EndLine), true
+	}
+	if args.StartLine == 0 && args.EndLine > 0 {
+		args.StartLine = 1
 	}
 	state.mu.Lock()
 	pctx := state.Policy
@@ -86,6 +97,36 @@ func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, r
 	mode := args.Mode
 	if mode == "" && editMode == edit.ModeHashline {
 		mode = "hashline"
+	}
+	if mode == "outline" {
+		outline, oerr := buildOutline(args.Path, content)
+		if oerr != nil {
+			return oerr.Error(), true
+		}
+		return outline, false
+	}
+	if args.StartLine > 0 || args.EndLine > 0 {
+		start := args.StartLine
+		if start == 0 {
+			start = 1
+		}
+		end := args.EndLine
+		if end == 0 {
+			end = contentLineCount(content)
+		}
+		var (
+			rendered string
+			rerr     error
+		)
+		if mode == "hashline" {
+			rendered, rerr = edit.FormatHashlinesRange(content, start, end)
+		} else {
+			rendered, rerr = edit.FormatRawRange(content, start, end)
+		}
+		if rerr != nil {
+			return fmt.Sprintf("ace_read: %v", rerr), true
+		}
+		return rendered, false
 	}
 	if mode == "hashline" {
 		return edit.FormatHashlines(content), false
@@ -161,10 +202,17 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 		Content     string `json:"content"`
 		StartRef    string `json:"start_ref"`
 		EndRef      string `json:"end_ref"`
+		AnchorRef   string `json:"anchor_ref"`
 		Replacement string `json:"replacement"`
 		OldText     string `json:"old_text"`
 		NewText     string `json:"new_text"`
 		Patch       string `json:"patch"`
+		Edits       []struct {
+			StartRef    string `json:"start_ref"`
+			EndRef      string `json:"end_ref"`
+			Replacement string `json:"replacement"`
+			AnchorRef   string `json:"anchor_ref"`
+		} `json:"edits"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
@@ -295,6 +343,25 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 		return fmt.Sprintf("ace_edit: unsupported edit strategy %q", prof.EditStrategy.Mode), true
 	}
 
+	var hunks []edit.HashlineHunk
+	if len(args.Edits) > 0 {
+		if prof.EditStrategy.Mode != edit.ModeHashline {
+			return fmt.Sprintf("ace_edit: edits array requires the hashline edit strategy (mode=%q)", prof.EditStrategy.Mode), true
+		}
+		hunks = make([]edit.HashlineHunk, 0, len(args.Edits))
+		for i, h := range args.Edits {
+			if strings.TrimSpace(h.StartRef) == "" || strings.TrimSpace(h.EndRef) == "" {
+				return fmt.Sprintf("ace_edit: edits[%d] requires both start_ref and end_ref", i), true
+			}
+			hunks = append(hunks, edit.HashlineHunk{
+				StartRef:    h.StartRef,
+				EndRef:      h.EndRef,
+				Replacement: h.Replacement,
+				AnchorRef:   h.AnchorRef,
+			})
+		}
+	}
+
 	displayPath := args.Path
 	if strings.TrimSpace(displayPath) == "" {
 		displayPath = ""
@@ -304,12 +371,22 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 		DisplayPath:        displayPath,
 		StartRef:           args.StartRef,
 		EndRef:             args.EndRef,
+		AnchorRef:          args.AnchorRef,
 		Replacement:        args.Replacement,
 		OldText:            args.OldText,
 		NewText:            args.NewText,
 		Patch:              args.Patch,
+		Edits:              hunks,
 		MaxSingleEditLines: maxLines,
 		Authorize:          auth,
+	}
+	if len(hunks) > 0 && maxLines > 0 {
+		// Without a recorded <plan> the aggregate budget equals one hunk budget; a recorded
+		// <plan> raises the whole-call budget to 3x while every hunk stays individually capped.
+		req.MaxAggregateEditLines = maxLines
+		if planRecorded {
+			req.MaxAggregateEditLines = 3 * maxLines
+		}
 	}
 
 	targets, err := strat.TargetPaths(req)

@@ -125,6 +125,10 @@
                 <span data-ico="folder" data-size="15"></span>
                 <span data-i18n="chat.files">Files</span>
               </button>
+              <button type="button" class="btn ghost sm" id="side-session-toggle-btn" data-action="toggle-side-session" aria-label="Side session" data-i18n-aria="chat.side_session_aria" aria-expanded="false">
+                <span data-ico="chat" data-size="15"></span>
+                <span data-i18n="chat.side_session">Side</span>
+              </button>
               <button type="button" class="icon-btn" id="session-menu-btn" aria-label="Session menu" aria-haspopup="menu" aria-expanded="false">
                 <span data-ico="more" data-size="18"></span>
               </button>
@@ -209,6 +213,8 @@
 
         <!-- Workspace File Browser & File Viewer Panel -->
         <aside class="file-drawer" id="file-drawer" aria-label="Workspace Files" hidden></aside>
+        <div class="split-resizer" id="side-session-resizer" role="separator" aria-orientation="vertical" aria-label="Resize side session" title="Drag to resize · Double-click to reset" hidden></div>
+        <aside class="file-drawer side-session-drawer" id="side-session-drawer" aria-label="Side Session" hidden></aside>
       </section>
 
       <!-- VIEW 2: 2-ZONE INTEGRATED FLOW DAG + COLLAPSIBLE NODE INSPECTOR -->
@@ -338,6 +344,7 @@
 <script src="/js/markdown.js"></script>
 <script src="/js/menus.js"></script>
 <script src="/js/file_viewer.js"></script>
+<script src="/js/side_session.js"></script>
 <script src="/js/stream_sync.js"></script>
 <script src="/js/sidebar_sessions.js"></script>
 <script src="/js/view_chat.js"></script>
