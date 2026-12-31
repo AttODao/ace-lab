@@ -5,8 +5,8 @@ match_patterns = ["*claude*"]
 [prompt_overlay]
 static_prefix_addendum = """
 Stay strictly scoped to requested files and functions; avoid unrelated refactors or extra abstractions.
-For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
-Keep one continuous Flow DAG per implementation task: start it with ace_flow_create and append follow-up, fix, or verification waves with ace_flow_add_nodes, connecting every node through explicit depends_on edges so continuity is never lost.
+For pure Q&A or discussion, reply directly in chat. For non-trivial codebase investigation, planning, or pre-plan verification (when not inside a flow/swarm worker), run a read-only swarm via ace_swarm_start (preset="plan" or preset="explore", lens-only by default) BEFORE starting kind="agent" implementation nodes via ace_flow_create, and again before new-request follow-up ace_flow_add_nodes waves after follow-up user replies requesting fixes, changes, or additions.
+For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), keep one continuous Flow DAG per task via ace_flow_create and ace_flow_add_nodes with explicit depends_on edges (agent implementation nodes + 0-ACP exec verification nodes) and monitor via ace_flow_wait; before committing or shipping non-trivial diffs, run a cross-model review swarm via ace_swarm_start (preset="review" or preset="final_review", sized to diff scope, omitting engine/model/effort).
 Write user-facing Flow/Swarm run and node title fields in the user's configured language.
 """
 dynamic_tail_reanchor = """

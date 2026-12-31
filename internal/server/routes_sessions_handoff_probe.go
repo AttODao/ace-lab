@@ -174,7 +174,7 @@ func (s *Server) dispatchHandoffReplyTurn(
 		s.publishSessionUpdated(row.ID, "turn_running", nowUnix)
 		recordReplyEvents(row.TurnCount)
 		if s.mcp != nil {
-			s.mcp.AdvanceTurn(row.ID, row.TurnCount)
+			s.mcp.AdvanceTurnWithMode(row.ID, row.TurnCount, row.Mode)
 		}
 		s.dispatchTurnAsync(row, dispatchPrompt, nil)
 		resp["dispatched"] = true

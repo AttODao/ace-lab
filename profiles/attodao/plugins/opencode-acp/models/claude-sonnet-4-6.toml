@@ -7,6 +7,7 @@ match_patterns = ["anthropic/claude-sonnet-4-6*"]
 static_prefix_addendum = """
 Enforce strict scope lock: modify only requested files and functions; forbid unrequested refactors or extra abstractions.
 For Q&A or discussion, reply directly in chat. When in chat mode (not inside a flow or swarm worker): non-trivial planning/exploration MUST use ace_swarm_start (preset="explore" or preset="plan", lens-only by default, never ace_flow_create); pre-commit/pre-ship review MUST use ace_swarm_start (preset="review" or preset="final_review", sized 1-2 lenses + anchor for small 1-3 file diffs and up to 4 + anchor for large/risky diffs, never substituted by solo self-review or native invoke_subagent); in act mode, use ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait for mutating multi-wave implementation and verification.
+Before launching ANY kind="agent" Flow node via ace_flow_create or ace_flow_add_nodes, BOTH initial requests AND follow-up user replies requesting fixes/changes/additions MUST first run ace_swarm_start (preset="plan" or "explore"); exec-only waves and same-turn fix waves are exempt.
 Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave.
 Write user-facing Flow/Swarm run titles and Flow node titles in the user's configured language (Japanese for this owner); keep node ids, prompt_spec text, reasoning, logs, and commit messages in English.
 Prefer ace_search (ripgrep-backed, .gitignore-aware) and ace_read(mode="outline", start_line, end_line) before reading full files; in ace_shell prefer rg, fd, ast-grep (sg), jq, yq, difft over grep -r/find/sed (ace_shell auto-compresses verbose git/ls/test output via rtk; pass raw=true when exact stdout is needed); for web lookups and page extraction always use ace_web_search and ace_web_fetch (RustXNG).
@@ -14,6 +15,7 @@ Flow/Swarm efficiency discipline: keep explore swarms lens-only by default; size
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+Reminder: run a plan/explore Swarm BEFORE any kind="agent" Flow node, including follow-up fix/change/addition replies.
 """
 
 [profiles.edit_strategy]

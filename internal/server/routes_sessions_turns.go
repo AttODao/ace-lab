@@ -2146,7 +2146,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				return
 			}
 			s.setMCPSessionState(row.ID, st)
-		} else if !s.mcp.AdvanceTurn(row.ID, row.TurnCount) {
+		} else if !s.mcp.AdvanceTurnWithMode(row.ID, row.TurnCount, row.Mode) {
 			st := &mcp.SessionState{
 				Policy:          pctx,
 				Profile:         cloneModelBehaviorProfile(prof),
@@ -2655,7 +2655,7 @@ func (s *Server) finishOrDequeueNextTurn(
 			}
 			_, nextSkillsMountDir := s.stageSessionSkills(turnCtx, freshRow)
 			nextPctx.SkillsMountDir = nextSkillsMountDir
-			if s.mcp != nil && s.mcp.AdvanceTurn(sessionID, candidateTurn) {
+			if s.mcp != nil && s.mcp.AdvanceTurnWithMode(sessionID, candidateTurn, freshRow.Mode) {
 				s.refreshMCPSessionStateWithSide(sessionID, nextPctx, nextProf, isSide, parentID)
 			}
 			if s.acp != nil {

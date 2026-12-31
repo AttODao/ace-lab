@@ -217,7 +217,7 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_create",
-					Description: "Create and start ONE multi-wave Flow DAG run per implementation task/session, linked to this chat session. Wire ALL nodes together via explicit depends_on or edges so every step's relationship is visible with arrows and no node is left orphaned. Reuse the same run via ace_flow_add_nodes for follow-up, review-fix, or verification waves instead of spawning separate disconnected runs. Write the flow and node title fields in the user's configured or conversation language (keep technical identifiers and paths as-is). Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch), build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on), and optional kind='select' nodes joining >= 2 probe branches (0-token single winner or quota-guarded anonymous selection). Then call ace_flow_wait to monitor completion.",
+					Description: "Create and start ONE multi-wave Flow DAG run per implementation task/session, linked to this chat session. Wire ALL nodes together via explicit depends_on or edges so every step's relationship is visible with arrows and no node is left orphaned. Reuse the same run via ace_flow_add_nodes for follow-up, review-fix, or verification waves instead of spawning separate disconnected runs. Write the flow and node title fields in the user's configured or conversation language (keep technical identifiers and paths as-is). Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch), build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on), and optional kind='select' nodes joining >= 2 probe branches (0-token single winner or quota-guarded anonymous selection). Launching kind='agent' nodes for any new task or for a follow-up user fix/addition reply REQUIRES a fresh ace_swarm_start(preset=\"plan\" or preset=\"explore\") in the current turn first; exec-only/select-only waves and same-turn fix waves are exempt. Then call ace_flow_wait to monitor completion.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -244,7 +244,7 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_add_nodes",
-					Description: "Dynamically append follow-up waves, review-fix steps, or verification nodes and dependency edges to an existing non-cancelled Flow run (live-injected into active runs or reopening completed/failed runs when start=true). Prefer this over calling ace_flow_create again for the same task, link new nodes to prior-wave leaf nodes via depends_on so the DAG stays connected with arrows, and write node titles in the user's configured or conversation language (keep technical identifiers and paths as-is).",
+					Description: "Dynamically append follow-up waves, review-fix steps, or verification nodes and dependency edges to an existing non-cancelled Flow run (live-injected into active runs or reopening completed/failed runs when start=true). Prefer this over calling ace_flow_create again for the same task, link new nodes to prior-wave leaf nodes via depends_on so the DAG stays connected with arrows, and write node titles in the user's configured or conversation language (keep technical identifiers and paths as-is). Adding kind='agent' nodes for a new task or a follow-up user fix/addition reply REQUIRES a fresh ace_swarm_start(preset=\"plan\" or preset=\"explore\") in the current turn first (a review/final_review swarm or an agent flow already launched this turn also counts); exec-only/select-only waves and same-turn fix waves are exempt.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -395,6 +395,63 @@ func (s *Server) flowController() FlowController {
 	return fc
 }
 
+// flowNodesHaveAgent reports whether any normalized node spec spins up an ACP worker.
+func flowNodesHaveAgent(nodes []FlowNodeSpec) bool {
+	for _, n := range nodes {
+		if strings.ToLower(strings.TrimSpace(n.Kind)) == "agent" {
+			return true
+		}
+	}
+	return false
+}
+
+// checkPlanSwarmGate enforces the per-turn plan-swarm freshness guard before a flow launch
+// that would spawn kind="agent" workers. It returns "" when the launch is allowed (including
+// exec-only/select-only waves and sessions without a swarm controller) and a denial message
+// otherwise, always before any flow side effect happens.
+func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes []FlowNodeSpec, isAddNodes bool) string {
+	if state == nil || s.swarmController() == nil {
+		return ""
+	}
+	state.mu.Lock()
+	ephemeral := state.EphemeralNoSessionRow
+	profile := state.Profile
+	state.mu.Unlock()
+	if ephemeral || !isStandardPreset(profile) {
+		return ""
+	}
+	if !flowNodesHaveAgent(nodes) {
+		return ""
+	}
+	state.mu.Lock()
+	turnGen := state.ensureTurnGenLocked()
+	allowed := state.PlanSwarmGen == turnGen
+	if isAddNodes {
+		allowed = allowed || state.AgentFlowGen == turnGen || state.ReviewSwarmGen == turnGen
+	}
+	state.mu.Unlock()
+	if allowed {
+		return ""
+	}
+	return fmt.Sprintf("%s: run a read-only planning/exploration swarm via ace_swarm_start (preset=\"plan\" or preset=\"explore\") for this request before launching kind=\"agent\" implementation nodes", toolName)
+}
+
+// recordFlowAgentCredit consumes the current turn's plan/review swarm credit once a flow
+// launch containing at least one kind="agent" node succeeded.
+func recordFlowAgentCredit(state *SessionState, nodes []FlowNodeSpec, isAddNodes bool) {
+	if state == nil || !flowNodesHaveAgent(nodes) {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	turnGen := state.ensureTurnGenLocked()
+	state.AgentFlowGen = turnGen
+	state.PlanSwarmConsumed = true
+	if isAddNodes && state.ReviewSwarmGen == turnGen {
+		state.ReviewSwarmConsumed = true
+	}
+}
+
 func decodeOptionalStrictArgs(raw json.RawMessage, dst any) error {
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil
@@ -511,6 +568,9 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 		}
 		nodes[i] = validated
 	}
+	if denyMsg := s.checkPlanSwarmGate(state, "ace_flow_create", nodes, false); denyMsg != "" {
+		return denyMsg, true
+	}
 
 	start := true
 	if args.Start != nil {
@@ -529,6 +589,7 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 	if err != nil {
 		return fmt.Sprintf("ace_flow_create: %v", err), true
 	}
+	recordFlowAgentCredit(state, nodes, false)
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_create: marshal result: %v", merr), true
@@ -577,6 +638,9 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 		}
 		nodes[i] = validated
 	}
+	if denyMsg := s.checkPlanSwarmGate(state, "ace_flow_add_nodes", nodes, true); denyMsg != "" {
+		return denyMsg, true
+	}
 
 	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
 	if err != nil {
@@ -597,6 +661,7 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 	if err != nil {
 		return fmt.Sprintf("ace_flow_add_nodes: %v", err), true
 	}
+	recordFlowAgentCredit(state, nodes, true)
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_add_nodes: marshal result: %v", merr), true

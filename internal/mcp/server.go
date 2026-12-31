@@ -143,9 +143,47 @@ type SessionState struct {
 	TurnWarnMargin time.Duration
 	// TurnWrapUpMargin is how far before TurnDeadline non-exempt tools are denied fail-closed.
 	TurnWrapUpMargin time.Duration
-	toolFailCounts   map[string]int
-	failedTools      map[string]bool
-	recoveredTools   map[string]bool
+	// TurnGen is the monotonic per-turn generation counter (always >= 1 once registered).
+	// Flow launches require a plan/explore/review swarm credit issued in the current generation.
+	TurnGen int
+	// LastTurnSeq is the last TurnSeq applied by AdvanceTurnWithMode; 0 when unknown.
+	LastTurnSeq int
+	// PlanSwarmGen is the TurnGen of the last plan/explore swarm credit issued this session.
+	PlanSwarmGen int
+	// PlanSwarmKind is "plan" or "explore" for the swarm recorded in PlanSwarmGen.
+	PlanSwarmKind string
+	// PlanSwarmFromAskPlan records that PlanSwarmGen came from an ask_plan-mode swarm.
+	PlanSwarmFromAskPlan bool
+	// PlanSwarmConsumed records that a kind="agent" flow launch already used PlanSwarmGen.
+	PlanSwarmConsumed bool
+	// PlanSwarmCarriedOnce prevents infinite act->act carry-forward of PlanSwarmGen.
+	PlanSwarmCarriedOnce bool
+	// PlanSwarmRunID is the run ID of the swarm that issued PlanSwarmGen.
+	PlanSwarmRunID string
+	// ReviewSwarmGen is the TurnGen of the last review/final_review swarm credit issued this session.
+	ReviewSwarmGen int
+	// ReviewSwarmRunID is the run ID of the swarm that issued ReviewSwarmGen.
+	ReviewSwarmRunID string
+	// CreditedSwarmRunIDs records every run ID that already granted a plan/review credit
+	// this session so a later ace_swarm_wait cannot replay it for a second credit.
+	CreditedSwarmRunIDs map[string]bool
+	// ReviewSwarmConsumed records that a kind="agent" add_nodes wave already used ReviewSwarmGen.
+	ReviewSwarmConsumed bool
+	// ReviewSwarmCarriedOnce prevents infinite carry-forward of ReviewSwarmGen.
+	ReviewSwarmCarriedOnce bool
+	// AgentFlowGen is the TurnGen of the last kind="agent" flow launch in this session.
+	AgentFlowGen   int
+	toolFailCounts map[string]int
+	failedTools    map[string]bool
+	recoveredTools map[string]bool
+}
+
+// ensureTurnGenLocked defensively initializes TurnGen to >= 1. Callers must hold st.mu.
+func (st *SessionState) ensureTurnGenLocked() int {
+	if st.TurnGen < 1 {
+		st.TurnGen = 1
+	}
+	return st.TurnGen
 }
 
 func (st *SessionState) visibilityContext() ToolVisibilityContext {
@@ -764,6 +802,13 @@ func (s *Server) RegisterSession(sessionID, token string, state *SessionState) e
 	if state.recoveredTools == nil {
 		state.recoveredTools = make(map[string]bool)
 	}
+	if state.CreditedSwarmRunIDs == nil {
+		state.CreditedSwarmRunIDs = make(map[string]bool)
+	}
+	state.ensureTurnGenLocked()
+	if state.TurnSeq > 0 {
+		state.LastTurnSeq = state.TurnSeq
+	}
 	if state.IsSideSession {
 		state.Profile.ToolPreset.Preset = "standard"
 		state.Profile.EditStrategy.Mode = edit.ModeReadOnly
@@ -819,12 +864,53 @@ func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionCo
 
 // AdvanceTurn updates TurnSeq and resets per-turn plan-gate and tool-failure tracking state.
 func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
+	return s.AdvanceTurnWithMode(sessionID, turnSeq, "")
+}
+
+// AdvanceTurnWithMode bumps the per-turn generation, applies the plan/review swarm
+// carry-forward rules, and resets per-turn plan-gate and tool-failure tracking state.
+// newMode is the mode the new turn enters with ("" falls back to the session policy mode).
+// Duplicate calls for the same positive turnSeq are idempotent: they never bump TurnGen
+// or drop unused plan/review/flow generation credits.
+func (s *Server) AdvanceTurnWithMode(sessionID string, turnSeq int, newMode string) bool {
 	rs := s.lookup(sessionID)
 	if rs == nil {
 		return false
 	}
 	rs.state.mu.Lock()
 	defer rs.state.mu.Unlock()
+	effectiveNewMode := strings.TrimSpace(newMode)
+	if effectiveNewMode == "" {
+		effectiveNewMode = strings.TrimSpace(rs.state.Policy.Mode)
+	}
+	if turnSeq > 0 && turnSeq == rs.state.LastTurnSeq {
+		return true
+	}
+	prevGen := rs.state.ensureTurnGenLocked()
+	rs.state.TurnGen = prevGen + 1
+	if turnSeq > 0 {
+		rs.state.LastTurnSeq = turnSeq
+	}
+	// Carry forward unused plan/review swarm credits so the new turn never forces a
+	// duplicate swarm, while still expiring stale credits after one act->act hop.
+	if rs.state.PlanSwarmGen > 0 && !rs.state.PlanSwarmConsumed && rs.state.PlanSwarmFromAskPlan {
+		rs.state.PlanSwarmGen = rs.state.TurnGen
+		if effectiveNewMode == "act" {
+			// The ask_plan credit survives the ask_plan->act crossing but must not hop a
+			// second time, so mark it already carried and drop the ask_plan marker.
+			rs.state.PlanSwarmFromAskPlan = false
+			rs.state.PlanSwarmCarriedOnce = true
+		}
+	} else if rs.state.PlanSwarmGen == prevGen && !rs.state.PlanSwarmConsumed &&
+		(rs.state.PlanSwarmKind == "plan" || rs.state.PlanSwarmKind == "explore") &&
+		!rs.state.PlanSwarmCarriedOnce {
+		rs.state.PlanSwarmGen = rs.state.TurnGen
+		rs.state.PlanSwarmCarriedOnce = true
+	}
+	if rs.state.ReviewSwarmGen == prevGen && !rs.state.ReviewSwarmConsumed && !rs.state.ReviewSwarmCarriedOnce {
+		rs.state.ReviewSwarmGen = rs.state.TurnGen
+		rs.state.ReviewSwarmCarriedOnce = true
+	}
 	rs.state.TurnSeq = turnSeq
 	rs.state.PlanRecorded = false
 	rs.state.ToolStepsUsed = 0
@@ -834,6 +920,51 @@ func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	rs.state.TurnWrapUpMargin = 0
 	rs.state.EditedFiles = make(map[string]bool)
 	rs.state.toolFailCounts = make(map[string]int)
+	rs.state.recoveredTools = make(map[string]bool)
+	return true
+}
+
+// ResetSessionAfterRewind clears every per-turn credit and counter and re-seats the
+// session at newTurnSeq after a conversation rewind. TurnGen always advances so stale
+// credits can never match the new generation, and LastTurnSeq is re-seated so the next
+// advance to a turn number used before the rewind is not mistaken for a duplicate.
+// Per-turn soft-deadline state (TurnDeadline/TurnWarnMargin/TurnWrapUpMargin) is cleared
+// exactly as AdvanceTurnWithMode does, while CreditedSwarmRunIDs is deliberately preserved
+// so a pre-rewind run_id can never be replayed for a fresh credit.
+func (s *Server) ResetSessionAfterRewind(sessionID string, newTurnSeq int) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil || rs.state == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	rs.state.TurnGen = rs.state.ensureTurnGenLocked() + 1
+	rs.state.TurnSeq = newTurnSeq
+	if newTurnSeq > 0 {
+		rs.state.LastTurnSeq = newTurnSeq
+	} else {
+		rs.state.LastTurnSeq = 0
+	}
+	rs.state.PlanSwarmGen = 0
+	rs.state.PlanSwarmRunID = ""
+	rs.state.PlanSwarmKind = ""
+	rs.state.PlanSwarmFromAskPlan = false
+	rs.state.PlanSwarmConsumed = false
+	rs.state.PlanSwarmCarriedOnce = false
+	rs.state.ReviewSwarmGen = 0
+	rs.state.ReviewSwarmRunID = ""
+	rs.state.ReviewSwarmConsumed = false
+	rs.state.ReviewSwarmCarriedOnce = false
+	rs.state.AgentFlowGen = 0
+	rs.state.PlanRecorded = false
+	rs.state.EditedFiles = make(map[string]bool)
+	rs.state.ToolStepsUsed = 0
+	rs.state.SwarmPostCount = 0
+	rs.state.TurnDeadline = time.Time{}
+	rs.state.TurnWarnMargin = 0
+	rs.state.TurnWrapUpMargin = 0
+	rs.state.toolFailCounts = make(map[string]int)
+	rs.state.failedTools = make(map[string]bool)
 	rs.state.recoveredTools = make(map[string]bool)
 	return true
 }

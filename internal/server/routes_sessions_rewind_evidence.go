@@ -214,6 +214,13 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 		}
 		return fmt.Errorf("%w: cannot rewind while session is %s", errSessionBusy, cur.AttentionState)
 	}
+	if s.mcp != nil {
+		// Rewind re-seats the MCP session at the new turn_count: every per-turn plan/review/flow
+		// credit is dropped and LastTurnSeq moves back, so re-advancing to a turn number used
+		// before the rewind is neither treated as a duplicate advance nor allowed to spend a
+		// pre-rewind plan credit.
+		s.mcp.ResetSessionAfterRewind(sessionID, uptoTurn)
+	}
 	if s.acp != nil {
 		// Pass empty stateDelta so RunTurn's prepareReplay injects <system-state-delta kind="replay"> once.
 		if rerr := s.acp.ResetSessionForReplay(ctx, sessionID, pruned, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {

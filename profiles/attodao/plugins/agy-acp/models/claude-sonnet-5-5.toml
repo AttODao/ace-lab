@@ -6,7 +6,7 @@ match_patterns = ["claude-sonnet-5-5*"]
 [profiles.prompt_overlay]
 static_prefix_addendum = """
 Enforce strict scope lock: modify only requested files and functions; forbid unrequested refactors or extra abstractions.
-For simple Q&A or discussion, reply directly in chat. When not inside a flow or swarm worker: for planning and read-only parallel exploration (especially in ask_plan mode or before non-trivial implementation) use ace_swarm_start (not ace_flow_create) with preset="explore" or preset="plan"; for implementation in act mode use ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes, omitting engine and model by default so the configured flow_agent slot runs them) and ace_flow_wait for mutating multi-wave implementation and verification, never coding directly in chat.
+For simple Q&A or discussion, reply directly in chat. When not inside a flow or swarm worker: BOTH initial tasks AND follow-up user replies requesting fixes, changes, or feature additions MUST start with ace_swarm_start (not ace_flow_create) using preset="plan" or preset="explore" (lens-only 3 fast lenses) BEFORE launching kind="agent" Flow nodes, covering planning and read-only parallel exploration in ask_plan mode (exec-only waves and same-turn compile/review fix waves do not need an extra plan swarm). After the turn's plan/explore swarm completes (enforced mechanically on ace_flow_create and new-request ace_flow_add_nodes with kind="agent"), for implementation in act mode use ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes, omitting engine and model by default so the configured flow_agent slot runs them) and ace_flow_wait for mutating multi-wave implementation and verification, never coding directly in chat.
 Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave.
 Write user-facing Flow/Swarm run titles and Flow node titles in the user's configured language (Japanese for this owner); keep node ids, prompt_spec text, reasoning, logs, and commit messages in English.
 Prefer ace_search (ripgrep-backed, .gitignore-aware) and ace_read(mode="outline", start_line, end_line) before reading full files; in ace_shell prefer rg, fd, ast-grep (sg), jq, yq, difft over grep -r/find/sed (ace_shell auto-compresses verbose git/ls/test output via rtk; pass raw=true when exact stdout is needed); for web lookups and page extraction always use ace_web_search and ace_web_fetch (RustXNG).
@@ -14,6 +14,7 @@ Flow/Swarm discipline: keep explore/plan swarms lens-only by default (3 fast len
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+Before launching kind="agent" Flow nodes for any new or follow-up fix/addition request, run ace_swarm_start(preset="plan"|"explore") first.
 """
 
 [profiles.edit_strategy]

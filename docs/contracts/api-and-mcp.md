@@ -320,6 +320,97 @@ operator configures a backend:
   `define_subagent`, `swarm`, `schedule`, and `run_workflow`) are gated **before** prefix matching,
   so no configured prefix can re-enable them.
 
+### Per-Turn Mechanical Plan-Swarm Gate (`ace_flow_create` / `ace_flow_add_nodes`)
+
+`ace_flow_create` and `ace_flow_add_nodes` launch implementation waves only when the session holds
+**fresh `explore`/`plan` Swarm credit for the current turn generation**. The gate is mechanical
+(enforced inside `internal/mcp` before any `FlowController` call) — never advisory, and never a
+schema change: it registers, renames, or hides no tool, so the **31 / 33 registered tool counts and
+the visibility matrix above are unchanged**.
+
+- **Scope** — the gate engages only when all three conditions hold: a `SwarmController` is wired on
+  the MCP server (so `ace_swarm_start` / `ace_swarm_wait` are dispatchable), the session is
+  **non-ephemeral** (`EphemeralNoSessionRow = false`), and the session profile is the **`standard`**
+  preset (`isStandardPreset`). Sessions with no wired `SwarmController` (`SwarmController == nil`)
+  and ephemeral clean-room sessions bypass the gate entirely and keep their pre-existing behavior.
+- **Trigger condition (normalized nodes)** — the gate runs **after**
+  `normalizeAndValidateFlowNode` has normalized every submitted node, so a node whose `kind` is
+  omitted or blank is normalized to `agent`. It engages when the normalized node list contains
+  **`>= 1` node with `kind = "agent"`**; `exec`-only and `select`-only waves are **exempt** and pass
+  through (still paying their ordinary policy and budget checks). Pre-existing refusals keep
+  precedence — flow-worker refusal, read-only / `ask_plan` refusal, the 3-strike edit hard lock, and
+  argument validation all short-circuit before the gate is evaluated, so an already-invalid request
+  never consumes or reports gate state.
+- **Denial shape** — a denied call returns a tool error (`isError = true`) naming the missing credit
+  and the required `ace_swarm_start` preset, with **zero `FlowController` side effects**: no
+  `CreateRun` / `AddNodes` call, no flow run or node rows, no worktree, and no node spawn.
+- **Credit classification** — credit is derived only from the **normalized** run metadata the
+  coordinator returns, never from raw caller arguments:
+  - `SwarmRunInfo.Kind` (`explore` / `plan` / `review` / …) and `SwarmRunInfo.Preset` are classified
+    from `StartRun`'s normalized `info.Kind` / `info.Preset`, and from **`ace_swarm_wait` results
+    whose `Status` is allowlisted** (a wait that completes a plan/explore run grants credit for the
+    current turn generation even when the run was started in an earlier turn).
+  - **Allowlisted statuses** — statuses are matched against an explicit allowlist, never a
+    blocklist: `ace_swarm_start` grants credit only for **`done` / `partial_done` / `running` /
+    `queued`**, while `ace_swarm_wait` grants credit only for the terminal **`done` /
+    `partial_done`** pair. Any other status (`failed`, `canceled`, `adjudicating`, `synthesizing`,
+    or an unknown value) grants **exactly `0` credit** — a crashed, canceled, or still-adjudicating
+    swarm can never unlock a flow launch.
+  - **`ace_swarm_wait` origin verification and deduplication** — a wait snapshot grants credit only
+    when **all three** hold: its **`OriginSessionID` verifies as the calling session**, its
+    `Status` is the allowlisted **`done` / `partial_done`** pair, and its run ID is **not already
+    present in the session's `CreditedSwarmRunIDs` ledger**; the first crediting wait records the
+    run ID, so a **replayed** wait for an already-credited run — and a wait aimed at a run owned by
+    a different session — adds no credit and can never unlock a flow launch.
+  - **Credit revocation** — credit already issued by a run is **revoked** when a later
+    `ace_swarm_wait` reports that run **`failed` or `canceled`**, and when the model cancels it via
+    `ace_swarm_control(action="cancel")`: the generation credit held by that run is cleared and the
+    run ID is marked spent, so a replayed wait can never re-grant the credit.
+  - **Rewind reset (`ResetSessionAfterRewind`)** — rewinding a session advances `TurnGen`, re-seats
+    `TurnSeq` / `LastTurnSeq` at the rewind target (so a later advance to a turn number used before
+    the rewind is not swallowed as a duplicate), and clears the **active** credit ledger: the
+    plan/explore and review generations, run IDs, consumption and carry flags, and `AgentFlowGen`,
+    together with the per-turn counters. It **preserves `CreditedSwarmRunIDs`**, so a pre-rewind
+    `run_id` stays spent and a replayed `ace_swarm_wait` for it can never re-grant credit; with no
+    active credit the rewound session is fail-closed and must satisfy the gate with a fresh swarm
+    instead of inheriting pre-rewind credit. (`TurnDeadline` is cleared by `AdvanceTurnWithMode`,
+    not by `ResetSessionAfterRewind`.)
+  - `explore` / `plan` credit authorizes **both** `ace_flow_create` and `ace_flow_add_nodes`;
+    `review` / `final_review` credit authorizes **only** `ace_flow_add_nodes` (fix waves) and never
+    authorizes `ace_flow_create`.
+- **Zero-wasted-swarm carry-forward rules** — a granting swarm must never have to be re-run merely
+  because a turn or mode boundary intervened:
+  1. **`ask_plan` → `act` via `PlanSwarmFromAskPlan`** — an `explore` / `plan` swarm started while
+     the session is in `ask_plan` is recorded as `PlanSwarmFromAskPlan` credit; when the session
+     mode later switches to `act` — including a UI `PATCH` with `mode = "act"`, which does not itself
+     start a new turn — the credit carries forward and satisfies the first `act` turn's gate with no
+     second swarm. That hand-off sets **`PlanSwarmCarriedOnce = true`**, so the `ask_plan`-derived
+     credit funds the first `act` turn only and can never leak onward across a second
+     `act` → `act` boundary (no 2-hop carry).
+  2. **One-turn `act` carry-forward (consistent for `explore` and `plan`)** — an explicit
+     `act`-mode `explore` / `plan` swarm that went unused in the turn in which it was started
+     carries forward into the **immediately following** turn only, with identical semantics for the
+     `plan` and `explore` kinds; a second `act` → `act` boundary with no fresh swarm drops the
+     credit.
+  3. **One-turn unconsumed `review` carry-forward** — a `review` / `final_review` swarm that was not
+     consumed by a fix wave carries forward for `ace_flow_add_nodes` in the immediately following
+     turn only.
+  4. **Same-turn fix waves** — within one turn generation, a `review` / `final_review` (or
+     `explore` / `plan`) swarm authorizes any number of `ace_flow_add_nodes` fix waves; consuming the
+     credit for one wave never invalidates a later wave in the same generation.
+  5. **`exec` / `select`-only exemption** — waves whose normalized nodes contain no `kind = "agent"`
+     node require no credit in any turn generation.
+  6. **Same-`TurnSeq` idempotence** — `AdvanceTurnWithMode` is idempotent for a repeated `turnSeq`:
+     a duplicate advance with an already-recorded `TurnSeq` neither bumps the turn generation
+     (`TurnGen`) nor discards carried-forward credit, so a double dispatch of the same turn can never
+     re-close the gate.
+  7. **In-memory, fail-closed on daemon restart** — the credit ledger lives only in the daemon's
+     in-memory per-session `SessionState` and is never persisted. After a daemon restart (or any
+     session re-registration) the ledger is empty and the gate is **fail-closed**: an
+     `agent`-bearing `ace_flow_create` / `ace_flow_add_nodes` is refused until a fresh
+     `explore` / `plan` swarm re-grants credit, so restarting the daemon can never unlock a flow
+     launch.
+
 ### Preset Profiles (`minimal` / `coding` / `standard`)
 
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or

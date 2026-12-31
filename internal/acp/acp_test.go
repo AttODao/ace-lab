@@ -18050,8 +18050,10 @@ func TestEngineStepSpillOutputRecoveryUnderDisableNativeTools(t *testing.T) {
 
 // TestSetSessionModeSwarmGuidanceDeltasCompaction locks in that SetSessionMode emits
 // single-line ask_plan/act <system-state-delta> entries carrying ace_swarm_start guidance
-// (so the mode notice stays a single mode-toggle entry) and that those entries survive
-// CompactTailSystemStateDeltas with the latest toggle preserved verbatim.
+// (so the mode notice stays a single mode-toggle entry), that the act delta requires a
+// read-only pre-plan swarm before kind="agent" Flow nodes and follow-up fix/add replies,
+// and that those entries survive CompactTailSystemStateDeltas with the latest toggle
+// preserved verbatim.
 func TestSetSessionModeSwarmGuidanceDeltasCompaction(t *testing.T) {
 	_, runtimeDir, worktree := newIsolatedEnv(t)
 	ctx := context.Background()
@@ -18117,10 +18119,15 @@ func TestSetSessionModeSwarmGuidanceDeltasCompaction(t *testing.T) {
 			text: actDelta,
 			want: []string{
 				"Mode switched to act.",
+				"ace_swarm_start",
+				`preset="plan"`,
+				`preset="explore"`,
+				"lens-only by default",
+				`kind="agent"`,
+				"follow-up user replies",
 				"ace_flow_create",
 				"ace_flow_add_nodes",
 				"depends_on",
-				"ace_swarm_start",
 				`preset="review"`,
 				`preset="final_review"`,
 				"review and swarm_lens slots apply",

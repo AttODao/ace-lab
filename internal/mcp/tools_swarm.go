@@ -510,6 +510,111 @@ func (s *Server) authorizeSwarmProject(ctx context.Context, pctx policy.SessionC
 	return fmt.Errorf("%w: primary_project_id %q is not authorized for this session", policy.ErrPolicyDenied, explicitPID)
 }
 
+// swarmRunOriginSessionID returns the trimmed origin session ID carried by a swarm run
+// snapshot, or "" when the snapshot omits it.
+func swarmRunOriginSessionID(info SwarmRunInfo) string {
+	if info.OriginSessionID == nil {
+		return ""
+	}
+	return strings.TrimSpace(*info.OriginSessionID)
+}
+
+// recordSwarmPlanCredit books a plan/explore/review swarm against the session's current
+// turn generation so the flow launch gate can credit implementation work in this turn.
+// Classification is strict: only an explicit plan/explore preset or kind grants an
+// implementation credit, and only review/final_review grants a review-fix credit.
+// Cross-session snapshots are rejected, only terminal/in-flight statuses are accepted
+// (ace_swarm_wait must observe "done" or "partial_done"), and a run ID that already
+// granted credit is never replayed for a second credit.
+func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool) {
+	if state == nil {
+		return
+	}
+	runID := strings.TrimSpace(info.ID)
+	originSessionID := swarmRunOriginSessionID(info)
+	status := strings.ToLower(strings.TrimSpace(info.Status))
+	kind := strings.ToLower(strings.TrimSpace(info.Kind))
+	preset := strings.ToLower(strings.TrimSpace(info.Preset))
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if originSessionID != "" && state.Policy.SessionID != "" && originSessionID != state.Policy.SessionID {
+		return
+	}
+	if fromWait {
+		if status != "done" && status != "partial_done" {
+			return
+		}
+		if runID != "" && state.CreditedSwarmRunIDs[runID] {
+			return
+		}
+	} else {
+		switch status {
+		case "done", "partial_done", "running", "queued":
+		default:
+			return
+		}
+	}
+	turnGen := state.ensureTurnGenLocked()
+	switch {
+	case kind == "plan" || preset == "plan":
+		state.PlanSwarmGen = turnGen
+		state.PlanSwarmRunID = runID
+		state.PlanSwarmKind = "plan"
+		state.PlanSwarmFromAskPlan = state.Policy.Mode == "ask_plan"
+		state.PlanSwarmConsumed = false
+		state.PlanSwarmCarriedOnce = false
+	case kind == "explore" || preset == "explore":
+		state.PlanSwarmGen = turnGen
+		state.PlanSwarmRunID = runID
+		state.PlanSwarmKind = "explore"
+		state.PlanSwarmFromAskPlan = state.Policy.Mode == "ask_plan"
+		state.PlanSwarmConsumed = false
+		state.PlanSwarmCarriedOnce = false
+	case kind == "review" || preset == "review" || preset == "final_review":
+		state.ReviewSwarmGen = turnGen
+		state.ReviewSwarmRunID = runID
+		state.ReviewSwarmConsumed = false
+		state.ReviewSwarmCarriedOnce = false
+	default:
+		return
+	}
+	if runID != "" {
+		if state.CreditedSwarmRunIDs == nil {
+			state.CreditedSwarmRunIDs = make(map[string]bool)
+		}
+		state.CreditedSwarmRunIDs[runID] = true
+	}
+}
+
+// revokeSwarmPlanCredit drops a plan/review credit that the named run issued after the run
+// was observed failed or canceled. The run ID stays in CreditedSwarmRunIDs so it can never
+// be replayed for a fresh credit.
+func revokeSwarmPlanCredit(state *SessionState, runID string) {
+	if state == nil {
+		return
+	}
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.PlanSwarmRunID != "" && state.PlanSwarmRunID == runID {
+		state.PlanSwarmGen = 0
+		state.PlanSwarmRunID = ""
+		state.PlanSwarmKind = ""
+		state.PlanSwarmFromAskPlan = false
+		state.PlanSwarmConsumed = false
+		state.PlanSwarmCarriedOnce = false
+	}
+	if state.ReviewSwarmRunID != "" && state.ReviewSwarmRunID == runID {
+		state.ReviewSwarmGen = 0
+		state.ReviewSwarmRunID = ""
+		state.ReviewSwarmConsumed = false
+		state.ReviewSwarmCarriedOnce = false
+	}
+}
+
 func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	sc := s.swarmController()
 	if sc == nil {
@@ -766,6 +871,7 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	if err != nil {
 		return fmt.Sprintf("ace_swarm_start: %v", err), true
 	}
+	recordSwarmPlanCredit(state, info, false)
 	return marshalSwarmRunInfo("ace_swarm_start", info)
 }
 
@@ -810,6 +916,16 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 	info, err := sc.WaitRun(ctx, runID, time.Duration(timeoutSec)*time.Second)
 	if err != nil {
 		return fmt.Sprintf("ace_swarm_wait: %v", err), true
+	}
+	switch strings.ToLower(strings.TrimSpace(info.Status)) {
+	case "failed", "canceled":
+		revokeID := strings.TrimSpace(info.ID)
+		if revokeID == "" {
+			revokeID = runID
+		}
+		revokeSwarmPlanCredit(state, revokeID)
+	default:
+		recordSwarmPlanCredit(state, info, true)
 	}
 	return marshalSwarmRunInfo("ace_swarm_wait", info)
 }
@@ -1004,6 +1120,9 @@ func (s *Server) toolSwarmControl(ctx context.Context, state *SessionState, rawA
 	})
 	if err != nil {
 		return fmt.Sprintf("ace_swarm_control: %v", err), true
+	}
+	if strings.EqualFold(action, "cancel") {
+		revokeSwarmPlanCredit(state, runID)
 	}
 	return marshalSwarmRunInfo("ace_swarm_control", info)
 }

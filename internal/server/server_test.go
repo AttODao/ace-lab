@@ -20229,3 +20229,443 @@ func TestBootstrapAndProjectsExcludeFlowWorkerSessionsFromNeedsAttention(t *test
 	}
 	assertProjectCounts("GET /api/v1/projects", projResp.Projects)
 }
+
+// planSwarmCarryFlowControllerStub is a counting FlowController stub that proves how many
+// ace_flow_create / ace_flow_add_nodes calls actually reached the flow layer.
+type planSwarmCarryFlowControllerStub struct {
+	createCalls atomic.Int64
+	addCalls    atomic.Int64
+}
+
+var _ mcp.FlowController = (*planSwarmCarryFlowControllerStub)(nil)
+
+func (c *planSwarmCarryFlowControllerStub) CreateAndStart(_ context.Context, req mcp.FlowCreateRequest) (mcp.FlowRunInfo, error) {
+	c.createCalls.Add(1)
+	return mcp.FlowRunInfo{ID: "flow-run-carry-1", Title: req.Title, Status: "running"}, nil
+}
+
+func (c *planSwarmCarryFlowControllerStub) AddNodes(_ context.Context, req mcp.FlowAddNodesRequest) (mcp.FlowRunInfo, error) {
+	c.addCalls.Add(1)
+	return mcp.FlowRunInfo{ID: req.RunID, Status: "running"}, nil
+}
+
+func (c *planSwarmCarryFlowControllerStub) ListRuns(context.Context, bool, string) ([]mcp.FlowRunSummary, error) {
+	return nil, nil
+}
+
+func (c *planSwarmCarryFlowControllerStub) GetRun(_ context.Context, runID string) (mcp.FlowRunInfo, error) {
+	return mcp.FlowRunInfo{ID: runID, Status: "running"}, nil
+}
+
+func (c *planSwarmCarryFlowControllerStub) WaitRun(_ context.Context, runID string, _ time.Duration, _ bool) (mcp.FlowRunInfo, error) {
+	return mcp.FlowRunInfo{ID: runID, Status: "completed"}, nil
+}
+
+func (c *planSwarmCarryFlowControllerStub) NodeAction(context.Context, mcp.FlowNodeActionRequest) (mcp.FlowNodeActionResult, error) {
+	return mcp.FlowNodeActionResult{}, nil
+}
+
+func (c *planSwarmCarryFlowControllerStub) CancelRun(context.Context, string) error { return nil }
+
+func (c *planSwarmCarryFlowControllerStub) ActiveRunForSession(context.Context, string) (string, error) {
+	return "", nil
+}
+
+// planSwarmCarrySwarmControllerStub counts ace_swarm_start calls so the test can prove the
+// carried-forward ask_plan swarm is never wasted on a duplicate swarm start.
+type planSwarmCarrySwarmControllerStub struct {
+	startCalls atomic.Int64
+}
+
+var _ mcp.SwarmController = (*planSwarmCarrySwarmControllerStub)(nil)
+
+func (c *planSwarmCarrySwarmControllerStub) StartRun(_ context.Context, req mcp.SwarmStartRequest) (mcp.SwarmRunInfo, error) {
+	n := c.startCalls.Add(1)
+	kind := strings.TrimSpace(req.Kind)
+	if kind == "" {
+		kind = strings.TrimSpace(req.Preset)
+	}
+	return mcp.SwarmRunInfo{
+		ID:      fmt.Sprintf("swarm-run-carry-%d", n),
+		Kind:    kind,
+		Preset:  strings.TrimSpace(req.Preset),
+		Status:  "running",
+		Members: []mcp.SwarmMemberInfo{},
+	}, nil
+}
+
+func (c *planSwarmCarrySwarmControllerStub) WaitRun(_ context.Context, runID string, _ time.Duration) (mcp.SwarmRunInfo, error) {
+	return mcp.SwarmRunInfo{ID: runID, Status: "done"}, nil
+}
+
+func (c *planSwarmCarrySwarmControllerStub) GetRun(_ context.Context, runID string, _ bool, _ int64, _ int) (mcp.SwarmRunInfo, error) {
+	return mcp.SwarmRunInfo{ID: runID, Status: "done"}, nil
+}
+
+func (c *planSwarmCarrySwarmControllerStub) ListRuns(context.Context, bool, string, int) ([]mcp.SwarmRunSummary, error) {
+	return nil, nil
+}
+
+func (c *planSwarmCarrySwarmControllerStub) ControlRun(_ context.Context, req mcp.SwarmControlRequest) (mcp.SwarmRunInfo, error) {
+	return mcp.SwarmRunInfo{ID: req.RunID, Status: "canceled"}, nil
+}
+
+func (c *planSwarmCarrySwarmControllerStub) PostEntry(context.Context, string, mcp.SwarmEntryInput) (mcp.SwarmBoardEntry, error) {
+	return mcp.SwarmBoardEntry{}, nil
+}
+
+func (c *planSwarmCarrySwarmControllerStub) ReadBoard(context.Context, string, int64, int) ([]mcp.SwarmBoardEntry, int64, error) {
+	return nil, 0, nil
+}
+
+// TestServerPlanSwarmCarryForwardAcrossAskPlanToggleAndFollowUpReply pins the
+// zero-wasted-swarm carry-forward contract against a real Server + mcp.Server wired with
+// FlowController and SwarmController stubs:
+//
+//	(a) an ask_plan plan swarm survives PATCH /api/v1/sessions/{id} {"mode":"act"} and the
+//	    next act turn opened via AdvanceTurnWithMode(..., "act"), so the first agent-bearing
+//	    ace_flow_create proceeds with no duplicate swarm start;
+//	(b) a follow-up act reply turn (next turnSeq) fails closed on both ace_flow_create and
+//	    ace_flow_add_nodes carrying kind="agent" with zero FlowController side effects until a
+//	    fresh plan/explore swarm runs in that turn.
+func TestServerPlanSwarmCarryForwardAcrossAskPlanToggleAndFollowUpReply(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	fc := &planSwarmCarryFlowControllerStub{}
+	sc := &planSwarmCarrySwarmControllerStub{}
+	if err := env.mcpSrv.SetFlowController(fc); err != nil {
+		t.Fatalf("SetFlowController: %v", err)
+	}
+	if err := env.mcpSrv.SetSwarmController(sc); err != nil {
+		t.Fatalf("SetSwarmController: %v", err)
+	}
+
+	status, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "計画swarmの持ち越し検証",
+		"mode":               "ask_plan",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions status=%d body=%s", status, string(raw))
+	}
+	var created sessionView
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode created session: %v", err)
+	}
+	sid := created.ID
+
+	profile := env.server.EffectiveProfile(created.BehaviorProfileID, created.EngineID, created.ModelID)
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	primaryPID := "pf"
+	state := &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        sid,
+			PrimaryProjectID: &primaryPID,
+			WorktreePath:     env.repoPF,
+			Mode:             "ask_plan",
+			EditStrategyMode: profile.EditStrategy.Mode,
+		},
+		Profile:     profile,
+		TurnSeq:     created.TurnCount,
+		Interactive: true,
+	}
+	if err := env.mcpSrv.RegisterSession(sid, tok, state); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+	t.Cleanup(func() { env.mcpSrv.UnregisterSession(sid) })
+
+	callTool := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		rawArgs, merr := json.Marshal(args)
+		if merr != nil {
+			t.Fatalf("marshal %s args: %v", name, merr)
+		}
+		params, perr := json.Marshal(map[string]any{
+			"name":      name,
+			"arguments": json.RawMessage(rawArgs),
+		})
+		if perr != nil {
+			t.Fatalf("marshal %s params: %v", name, perr)
+		}
+		resp := env.mcpSrv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  params,
+		})
+		if resp.Error != nil {
+			t.Fatalf("%s RPC error: %+v", name, resp.Error)
+		}
+		res, ok := resp.Result.(mcp.CallToolResult)
+		if !ok || len(res.Content) == 0 {
+			t.Fatalf("%s unexpected result: %#v", name, resp.Result)
+		}
+		return res.Content[0].Text, res.IsError
+	}
+
+	agentFlowCreate := map[string]any{
+		"title": "計画に沿った実装フロー",
+		"nodes": []map[string]any{
+			{"id": "impl", "kind": "agent", "title": "実装", "prompt_spec": "implement the planned change"},
+			{"id": "verify", "kind": "exec", "title": "検証", "prompt_spec": "CGO_ENABLED=0 go test ./internal/server/...", "depends_on": []string{"impl"}},
+		},
+	}
+
+	// (a1) ask_plan turn: one plan swarm through MCP books the ask_plan carry-forward credit.
+	if txt, isErr := callTool("ace_swarm_start", map[string]any{
+		"preset": "plan",
+		"kind":   "plan",
+		"goal":   "plan the change before implementation",
+	}); isErr {
+		t.Fatalf("ace_swarm_start(plan) in ask_plan failed: %s", txt)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("swarm StartRun calls after ask_plan swarm = %d, want 1", got)
+	}
+
+	// (a2) UI toggles the session to act mode before the next turn; the MCP policy mode must
+	// flip to "act" on the same PATCH without touching turn_count.
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sid, map[string]any{"mode": "act"})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH mode=act status=%d body=%s", status, string(raw))
+	}
+	var patched sessionView
+	if err := json.Unmarshal(raw, &patched); err != nil {
+		t.Fatalf("decode patched session: %v", err)
+	}
+	if patched.Mode != "act" {
+		t.Fatalf("patched mode = %q, want act", patched.Mode)
+	}
+	if patched.TurnCount != created.TurnCount {
+		t.Fatalf("PATCH mode changed turn_count = %d, want %d", patched.TurnCount, created.TurnCount)
+	}
+	var mcpMode string
+	if !env.mcpSrv.UpdateSessionPolicy(sid, func(pc *policy.SessionContext) { mcpMode = pc.Mode }) {
+		t.Fatalf("UpdateSessionPolicy(%s) returned false", sid)
+	}
+	if mcpMode != "act" {
+		t.Fatalf("MCP policy mode after PATCH mode=act = %q, want act", mcpMode)
+	}
+
+	// (a3) Next turn opens in act mode: the carried-forward ask_plan credit unlocks the first
+	// agent-bearing flow without a duplicate swarm.
+	if !env.mcpSrv.AdvanceTurnWithMode(sid, 2, "act") {
+		t.Fatalf("AdvanceTurnWithMode(sid, 2, act) returned false")
+	}
+	if txt, isErr := callTool("ace_flow_create", agentFlowCreate); isErr {
+		t.Fatalf("ace_flow_create after ask_plan->act carry-forward failed: %s", txt)
+	}
+	if got := fc.createCalls.Load(); got != 1 {
+		t.Fatalf("FlowController.CreateAndStart calls = %d, want 1", got)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("wasted duplicate swarm: StartRun calls = %d, want 1", got)
+	}
+
+	// (b1) Follow-up act reply opens a new turn generation; the consumed credit must not carry.
+	if !env.mcpSrv.AdvanceTurnWithMode(sid, 3, "act") {
+		t.Fatalf("AdvanceTurnWithMode(sid, 3, act) returned false")
+	}
+	if txt, isErr := callTool("ace_flow_create", agentFlowCreate); !isErr || !strings.Contains(txt, "ace_swarm_start") {
+		t.Fatalf("follow-up ace_flow_create = (isError=%v text=%q), want fail-closed denial naming ace_swarm_start", isErr, txt)
+	}
+	if got := fc.createCalls.Load(); got != 1 {
+		t.Fatalf("blocked follow-up ace_flow_create caused CreateAndStart side effects: calls = %d, want 1", got)
+	}
+
+	addNodesWithRun := map[string]any{
+		"run_id": "flow-run-carry-1",
+		"nodes": []map[string]any{
+			{"id": "followup-fix", "kind": "agent", "title": "フォローアップ修正", "prompt_spec": "address the follow-up request"},
+		},
+	}
+	if txt, isErr := callTool("ace_flow_add_nodes", addNodesWithRun); !isErr || !strings.Contains(txt, "ace_swarm_start") {
+		t.Fatalf("follow-up ace_flow_add_nodes (explicit run_id) = (isError=%v text=%q), want fail-closed denial naming ace_swarm_start", isErr, txt)
+	}
+	addNodesNoRun := map[string]any{
+		"nodes": []map[string]any{
+			{"id": "followup-fix", "kind": "agent", "title": "フォローアップ修正", "prompt_spec": "address the follow-up request"},
+		},
+	}
+	if txt, isErr := callTool("ace_flow_add_nodes", addNodesNoRun); !isErr || !strings.Contains(txt, "ace_swarm_start") {
+		t.Fatalf("follow-up ace_flow_add_nodes (omitted run_id) = (isError=%v text=%q), want fail-closed denial naming ace_swarm_start", isErr, txt)
+	}
+	if got := fc.addCalls.Load(); got != 0 {
+		t.Fatalf("blocked follow-up ace_flow_add_nodes caused AddNodes side effects: calls = %d, want 0", got)
+	}
+
+	// (b2) A fresh plan swarm in the new turn re-grants credit and unblocks the same wave.
+	if txt, isErr := callTool("ace_swarm_start", map[string]any{
+		"preset": "plan",
+		"kind":   "plan",
+		"goal":   "re-plan the follow-up request",
+	}); isErr {
+		t.Fatalf("fresh ace_swarm_start(plan) failed: %s", txt)
+	}
+	if got := sc.startCalls.Load(); got != 2 {
+		t.Fatalf("swarm StartRun calls after fresh plan swarm = %d, want 2", got)
+	}
+	if txt, isErr := callTool("ace_flow_add_nodes", addNodesWithRun); isErr {
+		t.Fatalf("ace_flow_add_nodes after fresh plan swarm failed: %s", txt)
+	}
+	if got := fc.addCalls.Load(); got != 1 {
+		t.Fatalf("FlowController.AddNodes calls after fresh plan swarm = %d, want 1", got)
+	}
+}
+
+// TestRewindReplayClearsPlanSwarmCreditAndReseatsTurnSeq proves that the rewind replay path
+// re-seats the MCP session state. After a plan swarm on turn N, replaySessionForRewind(sid, N-1)
+// must move LastTurnSeq back to N-1 and drop the pre-rewind plan credit, so re-advancing to turn
+// N is a real advance (never a duplicate LastTurnSeq no-op) that cannot spend the stale credit,
+// and ace_flow_create stays denied with zero FlowController calls until a fresh plan swarm runs.
+func TestRewindReplayClearsPlanSwarmCreditAndReseatsTurnSeq(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	fc := &planSwarmCarryFlowControllerStub{}
+	sc := &planSwarmCarrySwarmControllerStub{}
+	if err := env.mcpSrv.SetFlowController(fc); err != nil {
+		t.Fatalf("SetFlowController: %v", err)
+	}
+	if err := env.mcpSrv.SetSwarmController(sc); err != nil {
+		t.Fatalf("SetSwarmController: %v", err)
+	}
+
+	status, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "rewind後の計画credit検証",
+		"mode":               "act",
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions status=%d body=%s", status, string(raw))
+	}
+	var created sessionView
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode created session: %v", err)
+	}
+	sid := created.ID
+
+	profile := env.server.EffectiveProfile(created.BehaviorProfileID, created.EngineID, created.ModelID)
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	primaryPID := "pf"
+	state := &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        sid,
+			PrimaryProjectID: &primaryPID,
+			WorktreePath:     env.repoPF,
+			Mode:             "act",
+			EditStrategyMode: profile.EditStrategy.Mode,
+		},
+		Profile:     profile,
+		TurnSeq:     created.TurnCount,
+		Interactive: true,
+	}
+	if err := env.mcpSrv.RegisterSession(sid, tok, state); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+	t.Cleanup(func() { env.mcpSrv.UnregisterSession(sid) })
+
+	callTool := func(name string, args map[string]any) (string, bool) {
+		t.Helper()
+		rawArgs, merr := json.Marshal(args)
+		if merr != nil {
+			t.Fatalf("marshal %s args: %v", name, merr)
+		}
+		params, perr := json.Marshal(map[string]any{
+			"name":      name,
+			"arguments": json.RawMessage(rawArgs),
+		})
+		if perr != nil {
+			t.Fatalf("marshal %s params: %v", name, perr)
+		}
+		resp := env.mcpSrv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  params,
+		})
+		if resp.Error != nil {
+			t.Fatalf("%s RPC error: %+v", name, resp.Error)
+		}
+		res, ok := resp.Result.(mcp.CallToolResult)
+		if !ok || len(res.Content) == 0 {
+			t.Fatalf("%s unexpected result: %#v", name, resp.Result)
+		}
+		return res.Content[0].Text, res.IsError
+	}
+
+	agentFlowCreate := map[string]any{
+		"title": "計画に沿った実装フロー",
+		"nodes": []map[string]any{
+			{"id": "impl", "kind": "agent", "title": "実装", "prompt_spec": "implement the planned change"},
+		},
+	}
+
+	// Turn 1: a plan swarm books a per-turn plan credit.
+	if !env.mcpSrv.AdvanceTurnWithMode(sid, 1, "act") {
+		t.Fatalf("AdvanceTurnWithMode(sid, 1, act) returned false")
+	}
+	if txt, isErr := callTool("ace_swarm_start", map[string]any{
+		"preset": "plan",
+		"kind":   "plan",
+		"goal":   "plan the change before implementation",
+	}); isErr {
+		t.Fatalf("ace_swarm_start(plan) on turn 1 failed: %s", txt)
+	}
+	if got := sc.startCalls.Load(); got != 1 {
+		t.Fatalf("swarm StartRun calls after turn 1 plan swarm = %d, want 1", got)
+	}
+
+	// Turn 2: the unused credit carries forward one hop and would unlock a flow.
+	if !env.mcpSrv.AdvanceTurnWithMode(sid, 2, "act") {
+		t.Fatalf("AdvanceTurnWithMode(sid, 2, act) returned false")
+	}
+
+	// Rewind to turn 1: /rewind mode=both runs replaySessionForRewind(sid, N-1).
+	if rerr := env.server.replaySessionForRewind(context.Background(), sid, 1); rerr != nil {
+		t.Fatalf("replaySessionForRewind(%s, 1): %v", sid, rerr)
+	}
+	var turnCount int
+	if qerr := env.store.Reader().QueryRowContext(context.Background(),
+		`SELECT turn_count FROM sessions WHERE id = ?;`, sid).Scan(&turnCount); qerr != nil {
+		t.Fatalf("query turn_count after rewind: %v", qerr)
+	}
+	if turnCount != 1 {
+		t.Fatalf("turn_count after rewind = %d, want 1", turnCount)
+	}
+
+	// Re-advance to turn 2. This must be a real advance (not a duplicate LastTurnSeq no-op)
+	// and the pre-rewind plan credit must be gone.
+	if !env.mcpSrv.AdvanceTurnWithMode(sid, 2, "act") {
+		t.Fatalf("re-advance to turn 2 after rewind returned false")
+	}
+	if txt, isErr := callTool("ace_flow_create", agentFlowCreate); !isErr || !strings.Contains(txt, "ace_swarm_start") {
+		t.Fatalf("post-rewind ace_flow_create = (isError=%v text=%q), want fail-closed denial naming ace_swarm_start", isErr, txt)
+	}
+	if got := fc.createCalls.Load(); got != 0 {
+		t.Fatalf("post-rewind ace_flow_create reached FlowController: calls = %d, want 0", got)
+	}
+
+	// A fresh plan swarm in the re-advanced turn re-grants credit and unblocks the flow.
+	if txt, isErr := callTool("ace_swarm_start", map[string]any{
+		"preset": "plan",
+		"kind":   "plan",
+		"goal":   "re-plan after the rewind",
+	}); isErr {
+		t.Fatalf("fresh ace_swarm_start(plan) after rewind failed: %s", txt)
+	}
+	if got := sc.startCalls.Load(); got != 2 {
+		t.Fatalf("swarm StartRun calls after post-rewind plan swarm = %d, want 2", got)
+	}
+	if txt, isErr := callTool("ace_flow_create", agentFlowCreate); isErr {
+		t.Fatalf("ace_flow_create after post-rewind plan swarm failed: %s", txt)
+	}
+	if got := fc.createCalls.Load(); got != 1 {
+		t.Fatalf("FlowController.CreateAndStart calls after post-rewind plan swarm = %d, want 1", got)
+	}
+}
