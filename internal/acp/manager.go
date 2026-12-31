@@ -44,6 +44,37 @@ type FallbackCandidate struct {
 	StaticPrefix string
 }
 
+// SubprocessLane identifies the subprocess concurrency lane a session runs in.
+// Dedicated lanes own isolated 1-slot semaphores so auxiliary work (auto_title,
+// side_session) can never be starved by, or starve, main-lane chat turns.
+type SubprocessLane string
+
+const (
+	// SubprocessLaneMain is the default shared lane used by regular chat and worker sessions.
+	SubprocessLaneMain SubprocessLane = ""
+	// SubprocessLaneAutoTitle is the isolated 1-slot lane for session auto-titling.
+	SubprocessLaneAutoTitle SubprocessLane = "auto_title"
+	// SubprocessLaneSideSession is the isolated 1-slot lane for read-only side sessions.
+	SubprocessLaneSideSession SubprocessLane = "side_session"
+)
+
+// dedicatedLaneSubprocessCap is the single source of truth for a dedicated lane's
+// subprocess concurrency cap AND its warm-driver budget: exactly one isolated slot.
+// Both the lane semaphore construction and the per-lane LRU warm limit derive from it.
+const dedicatedLaneSubprocessCap = 1
+
+// normalizeSubprocessLane maps any lane value onto one of the three known lanes.
+func normalizeSubprocessLane(lane SubprocessLane) SubprocessLane {
+	switch strings.ToLower(strings.TrimSpace(string(lane))) {
+	case string(SubprocessLaneAutoTitle):
+		return SubprocessLaneAutoTitle
+	case string(SubprocessLaneSideSession):
+		return SubprocessLaneSideSession
+	default:
+		return SubprocessLaneMain
+	}
+}
+
 // SessionConfig defines the static and runtime parameters for an ACP-managed session.
 type SessionConfig struct {
 	SessionID       string
@@ -76,7 +107,12 @@ type SessionConfig struct {
 	PinOnTurnEnd    bool
 	Visibility      *mcp.ToolVisibilityContext
 	SubprocessDepth int
-	MaxToolSteps    int
+	// SubprocessLane selects the dedicated subprocess concurrency lane for this session.
+	// Main-lane sessions (SubprocessLaneMain) share the general subprocess semaphore, while
+	// auto_title and side_session sessions each get their own isolated 1-slot lane so they
+	// never starve or block chat turns.
+	SubprocessLane SubprocessLane
+	MaxToolSteps   int
 	// WrapUpMargin is the optional soft-deadline wrap-up margin for bounded/swarm workers:
 	// once the remaining turn time budget drops to or below this margin, PreToolUse denies
 	// further tool calls so the worker can post verified findings and conclude.
@@ -475,6 +511,8 @@ type WorkerManager struct {
 	openAIHTTPClients         map[string]*http.Client
 	openAIHTTPLimiters        map[string]*openAIHTTPEngineLimiter
 	subprocSem                *subprocessSemaphore
+	autoTitleSem              *subprocessSemaphore
+	sideSessionSem            *subprocessSemaphore
 	driverFactories           map[string]DriverFactory
 	maxWarm                   int
 	idleTTL                   time.Duration
@@ -517,6 +555,8 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		driverPins:         make(map[EngineDriver]int),
 		driverRefs:         make(map[EngineDriver]int),
 		subprocSem:         &subprocessSemaphore{},
+		autoTitleSem:       newDedicatedSubprocessSemaphore(dedicatedLaneSubprocessCap),
+		sideSessionSem:     newDedicatedSubprocessSemaphore(dedicatedLaneSubprocessCap),
 
 		stopVerifyNudgeEnabled: true,
 	}
@@ -596,7 +636,11 @@ type subprocessSemaphore struct {
 	mu       sync.Mutex
 	maxTotal int
 	inUse    int
-	waiters  []*subprocWaiter
+	// dedicated marks a fixed 1-slot lane semaphore owned by a single auxiliary
+	// feature (auto_title, side_session). Dedicated semaphores ignore the depth-aware
+	// slot reservation math and never clamp their maxTotal to 2.
+	dedicated bool
+	waiters   []*subprocWaiter
 }
 
 func newSubprocessSemaphore(maxTotal int) *subprocessSemaphore {
@@ -604,6 +648,25 @@ func newSubprocessSemaphore(maxTotal int) *subprocessSemaphore {
 		maxTotal = 2
 	}
 	return &subprocessSemaphore{maxTotal: maxTotal}
+}
+
+// newDedicatedSubprocessSemaphore constructs a dedicated lane semaphore. Unlike the
+// shared main semaphore it never clamps 1 to 2, because the lane guarantees a fixed
+// isolated slot count.
+func newDedicatedSubprocessSemaphore(maxTotal int) *subprocessSemaphore {
+	if maxTotal < 1 {
+		maxTotal = 1
+	}
+	return &subprocessSemaphore{dedicated: true, maxTotal: maxTotal}
+}
+
+// eligibleLocked reports whether a new permit can be granted right now.
+// Dedicated lanes only compare against their own fixed slot budget.
+func (s *subprocessSemaphore) eligibleLocked(depth, capVal int) bool {
+	if s.dedicated {
+		return s.maxTotal > 0 && s.inUse < s.maxTotal
+	}
+	return subprocEligible(s.inUse, depth, capVal)
 }
 
 type subprocPermit struct {
@@ -614,6 +677,14 @@ type subprocPermit struct {
 func (p *subprocPermit) releaseWithCap(capVal int) bool {
 	if p == nil || p.sem == nil {
 		return false
+	}
+	if p.sem.dedicated {
+		// A dedicated-lane permit must never wake waiters using the main-lane capacity;
+		// it always releases against its own fixed slot budget. Non-dedicated permits keep
+		// the caller-provided cap, because a dedicated lane's caller passes the live main
+		// capacity explicitly (subprocessSemAndCapForLane) and must not be clobbered with a
+		// stale or zero sem.maxTotal before wakeOneLocked's 1->2 clamp.
+		capVal = p.sem.maxTotal
 	}
 	released := false
 	p.once.Do(func() {
@@ -630,7 +701,7 @@ func (p *subprocPermit) release(m *WorkerManager) {
 		return
 	}
 	capVal := p.sem.maxTotal
-	if m != nil {
+	if m != nil && !p.sem.dedicated {
 		_, capVal = m.subprocessSemAndCap()
 	}
 	p.releaseWithCap(capVal)
@@ -686,6 +757,13 @@ func (s *subprocessSemaphore) removeWaiterLocked(target *subprocWaiter) {
 }
 
 func (s *subprocessSemaphore) wakeOneLocked(capVal int) bool {
+	if s.dedicated {
+		if len(s.waiters) == 0 || s.inUse >= s.maxTotal {
+			return false
+		}
+		s.grantWaiterLocked(0)
+		return true
+	}
 	if capVal == 1 {
 		capVal = 2
 	}
@@ -811,6 +889,41 @@ func (m *WorkerManager) subprocessSemAndCap() (*subprocessSemaphore, int) {
 	return sem, capVal
 }
 
+// subprocessSemAndCapForLane returns the semaphore and release capacity for lane.
+// Dedicated lanes (auto_title, side_session) own an isolated 1-slot semaphore so they
+// never contend with the shared main lane; all other values resolve to the main lane.
+func (m *WorkerManager) subprocessSemAndCapForLane(lane SubprocessLane) (*subprocessSemaphore, int) {
+	lane = normalizeSubprocessLane(lane)
+	if lane == SubprocessLaneMain {
+		return m.subprocessSemAndCap()
+	}
+	m.mu.Lock()
+	capVal := dedicatedLaneSubprocessCap
+	// Detached permits collected below may belong to the shared main semaphore, so they
+	// must be released with the live main-lane capacity: releasing a main permit with the
+	// dedicated 1-slot cap would under-wake main waiters. Dedicated permits still clamp
+	// their release to their own fixed budget inside releaseWithCap.
+	mainCap := m.subprocessCapLocked()
+	var sem *subprocessSemaphore
+	if lane == SubprocessLaneSideSession {
+		if m.sideSessionSem == nil {
+			m.sideSessionSem = newDedicatedSubprocessSemaphore(capVal)
+		}
+		sem = m.sideSessionSem
+	} else {
+		if m.autoTitleSem == nil {
+			m.autoTitleSem = newDedicatedSubprocessSemaphore(capVal)
+		}
+		sem = m.autoTitleSem
+	}
+	detached := m.collectDetachedPermitsLocked()
+	m.mu.Unlock()
+	for _, p := range detached {
+		p.releaseWithCap(mainCap)
+	}
+	return sem, capVal
+}
+
 func (m *WorkerManager) preemptIdlePinnedSubprocess(sem *subprocessSemaphore) bool {
 	if m == nil {
 		return false
@@ -925,9 +1038,12 @@ func (m *WorkerManager) preemptIdlePinnedSubprocess(sem *subprocessSemaphore) bo
 	m.mu.Unlock()
 
 	publishedNonHTTP := false
+	mainLane := normalizeSubprocessLane(cfg.SubprocessLane) == SubprocessLaneMain
 	for _, d := range drvsToClose {
 		d.Close()
-		if !isInProcessHTTP(d, cfg) {
+		// Only main-lane non-HTTP drivers count toward the warm pool, so only their
+		// eviction changes the workers_updated counters.
+		if mainLane && !isInProcessHTTP(d, cfg) {
 			publishedNonHTTP = true
 		}
 	}
@@ -947,10 +1063,16 @@ func (m *WorkerManager) preemptIdlePinnedSubprocess(sem *subprocessSemaphore) bo
 }
 
 func (m *WorkerManager) preemptIdlePinnedForWaiters() {
+	m.preemptIdlePinnedForWaitersForLane(SubprocessLaneMain)
+}
+
+// preemptIdlePinnedForWaitersForLane preempts idle pinned drivers whose held permits
+// belong to lane's semaphore, so waiters on that lane can make progress.
+func (m *WorkerManager) preemptIdlePinnedForWaitersForLane(lane SubprocessLane) {
 	if m == nil {
 		return
 	}
-	sem, _ := m.subprocessSemAndCap()
+	sem, _ := m.subprocessSemAndCapForLane(lane)
 	if sem == nil {
 		return
 	}
@@ -964,7 +1086,7 @@ func (m *WorkerManager) preemptIdlePinnedForWaiters() {
 	}
 }
 
-func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth int) (*subprocPermit, error) {
+func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth int, lane SubprocessLane) (*subprocPermit, error) {
 	if m == nil {
 		return nil, nil
 	}
@@ -979,11 +1101,11 @@ func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		sem, capVal := m.subprocessSemAndCap()
+		sem, capVal := m.subprocessSemAndCapForLane(lane)
 
 		sem.mu.Lock()
 		sem.wakeEligibleLocked(capVal)
-		if subprocEligible(sem.inUse, depth, capVal) {
+		if sem.eligibleLocked(depth, capVal) {
 			sem.inUse++
 			sem.mu.Unlock()
 			return &subprocPermit{sem: sem}, nil
@@ -994,10 +1116,10 @@ func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth
 			continue
 		}
 
-		sem, capVal = m.subprocessSemAndCap()
+		sem, capVal = m.subprocessSemAndCapForLane(lane)
 		sem.mu.Lock()
 		sem.wakeEligibleLocked(capVal)
-		if subprocEligible(sem.inUse, depth, capVal) {
+		if sem.eligibleLocked(depth, capVal) {
 			sem.inUse++
 			sem.mu.Unlock()
 			return &subprocPermit{sem: sem}, nil
@@ -1023,7 +1145,7 @@ func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth
 		select {
 		case <-w.ch:
 			if err := ctx.Err(); err != nil {
-				_, relCap := m.subprocessSemAndCap()
+				_, relCap := m.subprocessSemAndCapForLane(lane)
 				sem.mu.Lock()
 				sem.releaseLocked(relCap)
 				sem.mu.Unlock()
@@ -1031,7 +1153,7 @@ func (m *WorkerManager) acquireSubprocessPermitHandle(ctx context.Context, depth
 			}
 			return &subprocPermit{sem: sem}, nil
 		case <-ctx.Done():
-			_, relCap := m.subprocessSemAndCap()
+			_, relCap := m.subprocessSemAndCapForLane(lane)
 			sem.mu.Lock()
 			if w.granted {
 				sem.releaseLocked(relCap)
@@ -1065,7 +1187,7 @@ func (m *WorkerManager) wrapSubprocessFactory(fn DriverFactory) DriverFactory {
 		if inTurn {
 			return fn(ctx, cfg, limits)
 		}
-		permit, perr := m.acquireSubprocessPermitHandle(ctx, cfg.SubprocessDepth)
+		permit, perr := m.acquireSubprocessPermitHandle(ctx, cfg.SubprocessDepth, cfg.SubprocessLane)
 		if perr != nil {
 			return nil, perr
 		}
@@ -1158,13 +1280,14 @@ func (m *WorkerManager) releaseSessionDriverPermit(ms *managedSession, drv Engin
 	}
 }
 
-func (m *WorkerManager) takeOrAcquireTurnPermit(ctx context.Context, ms *managedSession, depth int) (permit *subprocPermit, borrowedAdopted bool, err error) {
+func (m *WorkerManager) takeOrAcquireTurnPermit(ctx context.Context, ms *managedSession, depth int, lane SubprocessLane) (permit *subprocPermit, borrowedAdopted bool, err error) {
 	if m != nil && ms != nil {
-		var stale *subprocPermit
+		targetSem, _ := m.subprocessSemAndCapForLane(lane)
+		var stale []*subprocPermit
 		m.mu.Lock()
 		ms.mu.Lock()
 		if ms.spawnedPermit != nil {
-			if ms.driver != nil && ms.spawnedPermitDrv == ms.driver && isDriverAlive(ms.driver) {
+			if ms.spawnedPermit.sem == targetSem && ms.driver != nil && ms.spawnedPermitDrv == ms.driver && isDriverAlive(ms.driver) {
 				p := ms.spawnedPermit
 				ms.spawnedPermit = nil
 				ms.spawnedPermitDrv = nil
@@ -1173,25 +1296,35 @@ func (m *WorkerManager) takeOrAcquireTurnPermit(ctx context.Context, ms *managed
 				m.mu.Unlock()
 				return p, false, nil
 			}
-			stale = ms.spawnedPermit
+			stale = append(stale, ms.spawnedPermit)
 			ms.spawnedPermit = nil
 			ms.spawnedPermitDrv = nil
 			ms.spawnedAttached = false
 		}
-		if ms.adoptedPinPermit != nil && ms.driver != nil && ms.adoptedPinDrv == ms.driver && isDriverAlive(ms.driver) {
+		if ms.adoptedPinPermit != nil && ms.adoptedPinPermit.sem == targetSem && ms.driver != nil && ms.adoptedPinDrv == ms.driver && isDriverAlive(ms.driver) {
 			borrowedAdopted = true
+		}
+		if ms.adoptedPinPermit != nil && (ms.adoptedPinPermit.sem != targetSem || ms.driver == nil || ms.adoptedPinDrv != ms.driver || !isDriverAlive(ms.driver)) {
+			// The adopted pin no longer matches this lane or its driver (driver restarted,
+			// detached, or the session moved to another lane): hand the permit back to the
+			// semaphore so it is released instead of leaking a slot for the driver's lifetime.
+			if p := m.clearAdoptedPinLocked(ms); p != nil {
+				stale = append(stale, p)
+			}
 		}
 		ms.mu.Unlock()
 		capVal := m.subprocessCapLocked()
 		m.mu.Unlock()
-		if stale != nil {
-			stale.releaseWithCap(capVal)
+		for _, p := range stale {
+			if p != nil {
+				p.releaseWithCap(capVal)
+			}
 		}
 		if borrowedAdopted {
 			return nil, true, nil
 		}
 	}
-	p, err := m.acquireSubprocessPermitHandle(ctx, depth)
+	p, err := m.acquireSubprocessPermitHandle(ctx, depth, lane)
 	return p, false, err
 }
 
@@ -1367,7 +1500,9 @@ func (m *WorkerManager) PinSessionDriver(sessionID string) (unpin func(), ok boo
 			m.mu.Unlock()
 			if closeDrv {
 				drv.Close()
-				if !isInProcessHTTP(drv, cfg) {
+				// Dedicated-lane and in-process HTTP drivers never count toward the main
+				// warm pool, so their release must not broadcast workers_updated.
+				if !isInProcessHTTP(drv, cfg) && normalizeSubprocessLane(cfg.SubprocessLane) == SubprocessLaneMain {
 					m.publishWorkersUpdated()
 				}
 			}
@@ -2346,6 +2481,12 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	cfg.SkillsAddDir = strings.TrimSpace(cfg.SkillsAddDir)
 	cfg.KnowledgeDir = strings.TrimSpace(cfg.KnowledgeDir)
 	cfg.VendorSkillsDir = strings.TrimSpace(cfg.VendorSkillsDir)
+	cfg.SubprocessLane = normalizeSubprocessLane(cfg.SubprocessLane)
+	if cfg.SubprocessLane == SubprocessLaneMain && cfg.Visibility != nil && cfg.Visibility.IsSideSession {
+		// Read-only side sessions always run in their own dedicated 1-slot lane so they
+		// never compete with main-lane chat turns.
+		cfg.SubprocessLane = SubprocessLaneSideSession
+	}
 	if cfg.Visibility != nil {
 		v := *cfg.Visibility
 		cfg.Visibility = &v

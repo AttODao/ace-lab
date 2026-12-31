@@ -277,6 +277,7 @@ func (s *Server) runAutoTitle(sessionID string, myGen uint64) {
 	aceBin := s.resolveACEBinary()
 	if rerr := s.acp.BindSessionWithMCP(s.mcp, acp.SessionConfig{
 		SessionID:       autoSID,
+		SubprocessLane:  acp.SubprocessLaneAutoTitle,
 		EngineID:        binding.Engine,
 		EngineSpec:      engSpec,
 		ModelID:         binding.Model,
