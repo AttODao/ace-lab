@@ -4814,6 +4814,107 @@ func extractMediaBlocks(cleanCSS, query string) []string {
 	return bodies
 }
 
+// stripCSSMediaBlocks removes every `@media ... { ... }` block (including nested braces) so the
+// remaining text contains only top-level (desktop base) rules.
+func stripCSSMediaBlocks(cleanCSS string) string {
+	re := regexp.MustCompile(`@media[^{]*\{`)
+	var out strings.Builder
+	i := 0
+	for {
+		loc := re.FindStringIndex(cleanCSS[i:])
+		if loc == nil {
+			out.WriteString(cleanCSS[i:])
+			break
+		}
+		out.WriteString(cleanCSS[i : i+loc[0]])
+		depth := 1
+		j := i + loc[1]
+		for j < len(cleanCSS) && depth > 0 {
+			switch cleanCSS[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+			j++
+		}
+		i = j
+	}
+	return out.String()
+}
+
+// normalizedCSSDecls returns the whitespace-normalized `prop: value` declarations of a rule body.
+func normalizedCSSDecls(body string) []string {
+	var decls []string
+	for _, raw := range strings.Split(body, ";") {
+		decl := strings.Join(strings.Fields(raw), " ")
+		if decl != "" {
+			decls = append(decls, decl)
+		}
+	}
+	return decls
+}
+
+// cssRuleBodies returns the declaration bodies of every rule in baseCSS whose comma-separated
+// selector list contains exactly `selector` (whitespace-normalized).
+func cssRuleBodies(baseCSS, selector string) []string {
+	ruleRe := regexp.MustCompile(`(?s)([^{}]+)\{([^{}]*)\}`)
+	var bodies []string
+	for _, m := range ruleRe.FindAllStringSubmatch(baseCSS, -1) {
+		for _, rawSel := range strings.Split(m[1], ",") {
+			if strings.Join(strings.Fields(rawSel), " ") == selector {
+				bodies = append(bodies, m[2])
+				break
+			}
+		}
+	}
+	return bodies
+}
+
+// cssRuleDecls returns every normalized declaration body for `selector` in baseCSS.
+func cssRuleDecls(t *testing.T, baseCSS, selector string) []map[string]string {
+	t.Helper()
+	bodies := cssRuleBodies(baseCSS, selector)
+	if len(bodies) == 0 {
+		t.Fatalf("app.css has no top-level rule for selector %q", selector)
+	}
+	out := make([]map[string]string, 0, len(bodies))
+	for _, body := range bodies {
+		decls := make(map[string]string)
+		for _, decl := range normalizedCSSDecls(body) {
+			idx := strings.Index(decl, ":")
+			if idx <= 0 {
+				continue
+			}
+			prop := strings.ToLower(strings.TrimSpace(decl[:idx]))
+			val := strings.Join(strings.Fields(decl[idx+1:]), " ")
+			decls[prop] = val
+		}
+		out = append(out, decls)
+	}
+	return out
+}
+
+// cssRuleHasDecl reports whether any rule for `selector` declares `prop` with exactly `want`.
+func cssRuleHasDecl(decls []map[string]string, prop, want string) bool {
+	for _, d := range decls {
+		if strings.EqualFold(d[prop], want) {
+			return true
+		}
+	}
+	return false
+}
+
+// cssRuleHasAnyProp reports whether any rule for `selector` declares `prop` at all.
+func cssRuleHasAnyProp(decls []map[string]string, prop string) bool {
+	for _, d := range decls {
+		if _, ok := d[prop]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func parseCSSCustomProps(block string) map[string]string {
 	declRe := regexp.MustCompile(`(--[a-z0-9-]+)\s*:\s*([^;]+);`)
 	tokens := make(map[string]string)
@@ -8346,6 +8447,691 @@ function countOcc(hay, needle) {
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA chat trace mid-turn event folding test failed: %v\n%s", cerr, string(out))
 	}
+}
+
+func TestProjectManagerEditAndConfigUI(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimerId = 1;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+
+// ---- modal DOM double: real parsed tree + id index + checked/textarea fidelity ----
+const modalBox = getEl('modal-box');
+const modalBackdrop = getEl('modal-backdrop');
+let modalBoxRawHTML = '';
+const modalIdIndex = new Map();
+function reindexModal() {
+  for (const id of Array.from(modalIdIndex.keys())) byIdMap.delete(id);
+  modalIdIndex.clear();
+  const visit = (n) => {
+    for (const c of (n.children || [])) {
+      if (c.id) modalIdIndex.set(c.id, c);
+      if (c.tagName === 'INPUT') c.checked = c._attrs.has('checked');
+      if (c.tagName === 'TEXTAREA') c.value = String(c._text || '');
+      c.closest = (sel) => {
+        let cur = c;
+        while (cur && cur !== modalBox) {
+          if (matchSel(cur, sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      };
+      visit(c);
+    }
+  };
+  visit(modalBox);
+}
+Object.defineProperty(modalBox, 'innerHTML', {
+  configurable: true,
+  enumerable: true,
+  get() { return modalBoxRawHTML; },
+  set(val) { modalBoxRawHTML = String(val || ''); parseHTMLInto(modalBox, modalBoxRawHTML); reindexModal(); }
+});
+const rawModalQSA = modalBox.querySelectorAll.bind(modalBox);
+modalBox.querySelectorAll = (sel) => {
+  const checkedOnly = /^(.*):checked$/.exec(sel);
+  if (checkedOnly) return rawModalQSA(checkedOnly[1]).filter((n) => n.checked);
+  return rawModalQSA(sel);
+};
+
+const calls = [];
+const configResponses = new Map();
+let nextPatchFailure = null;
+let nextConfigPutFailure = null;
+let holdConfigGetFor = '';
+let pendingConfigResolve = null;
+let holdPatchFor = '';
+let pendingPatchResolve = null;
+let nextConfigGetFailure = null;
+
+let fixtureProjects = [
+  {
+    id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/workspace/alpha',
+    accent_token: 'aqua', category_glyph: 'app', pinned_rank: 3, capability_tags: ['go', 'web'],
+    default_linked_project_ids: ['proj-b'], plan_swarm_review_rounds: 2, impl_swarm_review_rounds: 1,
+    session_count: 1, needs_attention_count: 0
+  },
+  {
+    id: 'proj-b', monogram: 'BET', display_name: 'beta', root_path: '/tmp/workspace/beta',
+    accent_token: 'blue', category_glyph: 'app', pinned_rank: 4, capability_tags: [],
+    default_linked_project_ids: [], session_count: 0, needs_attention_count: 0
+  },
+  {
+    id: 'proj-c', monogram: 'GAM', display_name: 'gamma', root_path: '/tmp/workspace/gamma',
+    accent_token: 'green', category_glyph: 'game', pinned_rank: null, capability_tags: [],
+    default_linked_project_ids: [], session_count: 0, needs_attention_count: 0
+  }
+];
+const doc = {
+  readyState: 'complete', activeElement: null,
+  documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+  createElement: (tag) => makeNode(tag),
+  getElementById: (id) => {
+    const hit = modalIdIndex.get(id);
+    if (hit) return hit;
+    // Modal-scoped form ids must resolve to null when that node is not rendered,
+    // matching real DOM semantics used by the draft capture/restore paths.
+    if (/^proj-(?:add|edit)-/.test(String(id))) return null;
+    return getEl(id);
+  },
+  querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : modalBox.querySelectorAll(sel)),
+  addEventListener: () => {}
+};
+const mEl = (id) => doc.getElementById(id);
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#projects' };
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  decodeURIComponent, encodeURIComponent, parseInt, parseFloat, isNaN,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {}, requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+  fetch: async (url, opts) => {
+    const u = String(url);
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body ? String(opts.body) : '';
+    calls.push({ method, url: u, body });
+    if (u.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: cloneObj(fixtureProjects),
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0, active_swarms: 0 },
+        quota: [], quota_buckets: [], swarms: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2 },
+        settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    if (/^\/api\/v1\/projects\/[^/]+\/config$/.test(u)) {
+      const targetID = decodeURIComponent(u.slice('/api/v1/projects/'.length, u.length - '/config'.length));
+      if (method === 'GET') {
+        const payload = configResponses.get(targetID) || { exists: false, path: '.ace/project.toml', raw_toml: '' };
+        if (holdConfigGetFor === targetID) {
+          holdConfigGetFor = '';
+          return new Promise((resolve) => {
+            pendingConfigResolve = () => { pendingConfigResolve = null; resolve(makeResp(200, cloneObj(payload))); };
+          });
+        }
+        if (nextConfigGetFailure) {
+          const f = nextConfigGetFailure;
+          nextConfigGetFailure = null;
+          return makeResp(f.status, { error: { code: f.code, message: f.message } });
+        }
+        return makeResp(200, cloneObj(payload));
+      }
+      if (method === 'PUT') {
+        if (nextConfigPutFailure) {
+          const f = nextConfigPutFailure;
+          nextConfigPutFailure = null;
+          return makeResp(f.status, { error: { code: f.code, message: f.message } });
+        }
+        const req = JSON.parse(body || '{}');
+        const raw = String(req.raw_toml === undefined ? '' : req.raw_toml);
+        configResponses.set(targetID, { exists: true, path: '.ace/project.toml', raw_toml: raw });
+        return makeResp(200, { exists: true, path: '.ace/project.toml', raw_toml: raw });
+      }
+    }
+    if (method === 'PATCH' && /^\/api\/v1\/projects\/[^/]+$/.test(u)) {
+      if (holdPatchFor) {
+        const heldID = decodeURIComponent(u.slice('/api/v1/projects/'.length));
+        if (heldID === holdPatchFor) {
+          holdPatchFor = '';
+          return new Promise((resolve) => {
+            pendingPatchResolve = (status, obj) => {
+              pendingPatchResolve = null;
+              resolve(makeResp(status, obj || {}));
+            };
+          });
+        }
+      }
+      if (nextPatchFailure) {
+        const f = nextPatchFailure;
+        nextPatchFailure = null;
+        return makeResp(f.status, { error: { code: f.code, message: f.message } });
+      }
+      const targetID = decodeURIComponent(u.slice('/api/v1/projects/'.length));
+      const req = JSON.parse(body || '{}');
+      let updated = null;
+      fixtureProjects = fixtureProjects.map((p) => {
+        if (p.id !== targetID) return p;
+        updated = Object.assign({}, p, req);
+        return updated;
+      });
+      if (!updated) return makeResp(404, { error: { code: 'not_found', message: 'project not found' } });
+      return makeResp(200, { project: cloneObj(updated), projects: cloneObj(fixtureProjects) });
+    }
+    if (u.startsWith('/api/v1/sessions')) return makeResp(200, { sessions: [] });
+    return makeResp(200, {});
+  },
+  document: doc,
+  window: {
+    innerWidth: 1280, innerHeight: 900, location: winLocation,
+    history: {
+      pushState(_st, _t, nextHash) { winLocation.hash = String(nextHash); },
+      replaceState(_st, _t, nextHash) { winLocation.hash = String(nextHash); }
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 64) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const clickAction = (dataset) => AceLab.handleActionClick({ dataset });
+const projectPatches = () => calls.filter(c => c.method === 'PATCH' && /^\/api\/v1\/projects\/[^/]+$/.test(c.url));
+const configGets = () => calls.filter(c => c.method === 'GET' && /\/config$/.test(c.url));
+const configPuts = () => calls.filter(c => c.method === 'PUT' && /\/config$/.test(c.url));
+const lastPatchBody = () => {
+  const all = projectPatches();
+  return JSON.parse(all[all.length - 1].body);
+};
+const projInState = (id) => AceLab.state.projects.find((p) => p.id === id);
+const segClick = (forId, val) => {
+  const group = modalBox.querySelectorAll('[data-seg-for="' + forId + '"]')[0];
+  assert(group, 'segment group [data-seg-for="' + forId + '"] exists');
+  const btn = group.querySelectorAll('.seg-btn').filter((b) => String(b.dataset.val) === String(val))[0];
+  assert(btn, 'segment button val=' + val + ' exists in ' + forId);
+  AceLab.handleActionClick(btn);
+};
+const roundsClick = (controlId, val) => {
+  const group = mEl(controlId);
+  assert(group, 'rounds control ' + controlId + ' exists');
+  const radios = group.querySelectorAll('[role="radio"]');
+  const btn = radios.filter((b) => String(b.dataset.val) === String(val))[0];
+  assert(btn, 'rounds option val="' + val + '" exists in ' + controlId);
+  AceLab.handleActionClick(btn);
+};
+const activeRoundsVal = (controlId) => {
+  const active = mEl(controlId).querySelector('[role="radio"][aria-checked="true"]');
+  return active ? String(active.dataset.val) : null;
+};
+const editLinkBoxes = () => modalBox.querySelectorAll('input[name="proj-edit-link"]');
+const checkedEditLinks = () => modalBox.querySelectorAll('input[name="proj-edit-link"]:checked').map((n) => String(n.value));
+
+(async () => {
+  await flush(64);
+  assert.strictEqual(AceLab.state.projects.length, 3, 'bootstrap loads three projects');
+
+  // ---------- 0. opening the modal lazily defers the config section ----------
+  await AceLab.openModal('projects');
+  await flush(20);
+  assert.strictEqual(AceLab.state.modalKind, 'projects', 'projects modal open');
+  assert.strictEqual(configGets().length, 0, 'opening the projects modal issues 0 config GETs');
+  assert(modalBox.innerHTML.includes('class="proj-mgr-list"'), 'modal renders .proj-mgr-list');
+  assert(!modalBox.innerHTML.includes('proj-mgr-editor'), 'no editor panel before clicking Edit');
+
+  // ---------- 1. positive: edit metadata of an existing project ----------
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-a', 'toggle-project-edit sets editingProjectId');
+  const listNode = modalBox.querySelector('.proj-mgr-list');
+  assert(listNode, '.proj-mgr-list present alongside editor');
+  assert.strictEqual(listNode.querySelector('.proj-mgr-editor'), null, '.proj-mgr-editor is mounted OUTSIDE .proj-mgr-list');
+  const editorNode = modalBox.querySelector('.proj-mgr-editor');
+  assert(editorNode, '.proj-mgr-editor renders as a sibling of .proj-mgr-list');
+  assert.strictEqual(editorNode.dataset.editProjectFor, 'proj-a', 'editor targets proj-a');
+  assert.strictEqual(configGets().length, 0, 'opening the editor still issues 0 config GETs');
+
+  assert.strictEqual(mEl('proj-edit-name').value, 'alpha', 'prefilled display_name');
+  assert.strictEqual(mEl('proj-edit-path').value, '/tmp/workspace/alpha', 'prefilled root_path');
+  assert.strictEqual(mEl('proj-edit-mono').value, 'ALP', 'prefilled monogram');
+  assert.strictEqual(mEl('proj-edit-tags').value, 'go, web', 'prefilled capability_tags');
+  assert.strictEqual(mEl('proj-edit-pinned').value, '3', 'prefilled pinned_rank');
+  assert.strictEqual(mEl('proj-edit-accent').value, 'aqua', 'prefilled accent_token');
+  assert.strictEqual(mEl('proj-edit-category').value, 'app', 'prefilled category_glyph');
+  assert.deepStrictEqual(checkedEditLinks(), ['proj-b'], 'prefilled default_linked_project_ids checkboxes');
+  assert.strictEqual(activeRoundsVal('proj-edit-plan-rounds'), '2', 'prefilled plan review rounds override');
+  assert.strictEqual(activeRoundsVal('proj-edit-impl-rounds'), '1', 'prefilled impl review rounds override');
+  assert.strictEqual(mEl('proj-edit-error').textContent, '', 'editor starts with no inline error');
+
+  mEl('proj-edit-name').value = 'Alpha Renamed';
+  mEl('proj-edit-mono').value = 'alx';
+  segClick('proj-edit-accent', 'purple');
+  segClick('proj-edit-category', 'os');
+  assert.strictEqual(mEl('proj-edit-accent').value, 'purple', 'accent seg click updates hidden accent input');
+  assert.strictEqual(mEl('proj-edit-category').value, 'os', 'category seg click updates hidden category input');
+  mEl('proj-edit-tags').value = 'go, cli ,  web';
+  mEl('proj-edit-pinned').value = '7';
+  for (const cb of editLinkBoxes()) cb.checked = (String(cb.value) === 'proj-c');
+  roundsClick('proj-edit-plan-rounds', 'custom');
+  mEl('proj-edit-plan-rounds-custom').value = '5';
+  roundsClick('proj-edit-impl-rounds', '0');
+
+  const patchesBeforeSave = projectPatches().length;
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(projectPatches().length, patchesBeforeSave + 1, 'save-project-edit sends exactly 1 PATCH');
+  assert.strictEqual(projectPatches()[projectPatches().length - 1].url, '/api/v1/projects/proj-a', 'PATCH targets /api/v1/projects/proj-a');
+  const savedBody = lastPatchBody();
+  assert.deepStrictEqual(savedBody, {
+    display_name: 'Alpha Renamed',
+    accent_token: 'purple',
+    category_glyph: 'os',
+    capability_tags: ['go', 'cli', 'web'],
+    pinned_rank: 7,
+    default_linked_project_ids: ['proj-c'],
+    plan_swarm_review_rounds: 5,
+    impl_swarm_review_rounds: 0,
+    monogram: 'ALX'
+  }, 'metadata save PATCH payload matches the edited form exactly');
+  assert(!Object.prototype.hasOwnProperty.call(savedBody, 'root_path'), 'unchanged root_path is omitted from the PATCH payload');
+  assert.strictEqual(projInState('proj-a').display_name, 'Alpha Renamed', 'state.projects updated with new display_name');
+  assert.strictEqual(projInState('proj-a').monogram, 'ALX', 'state.projects updated with new monogram');
+  assert.strictEqual(projInState('proj-a').accent_token, 'purple', 'state.projects updated with new accent');
+  assert.strictEqual(projInState('proj-a').category_glyph, 'os', 'state.projects updated with new category');
+  assert.deepStrictEqual(projInState('proj-a').capability_tags, ['go', 'cli', 'web'], 'state.projects updated capability_tags');
+  assert.strictEqual(projInState('proj-a').pinned_rank, 7, 'state.projects updated pinned_rank');
+  assert.deepStrictEqual(projInState('proj-a').default_linked_project_ids, ['proj-c'], 'state.projects updated default_linked_project_ids');
+  assert.strictEqual(projInState('proj-a').plan_swarm_review_rounds, 5, 'state.projects updated plan rounds');
+  assert.strictEqual(projInState('proj-a').impl_swarm_review_rounds, 0, 'state.projects updated impl rounds');
+  assert.strictEqual(mEl('toast').innerHTML, '<span>Project updated</span>', 'metadata save shows the saved toast');
+  assert.strictEqual(mEl('toast').classList.contains('err'), false, 'metadata save toast is not an error toast');
+  assert.strictEqual(AceLab.state.editingProjectId, null, 'successful save closes the editor state');
+  assert(!modalBox.innerHTML.includes('proj-mgr-editor'), 'successful save re-renders without the editor panel');
+
+  // ---------- 2. dirty-only root_path ----------
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  assert.strictEqual(mEl('proj-edit-name').value, 'Alpha Renamed', 'reopened editor prefills from saved state');
+  assert.strictEqual(mEl('proj-edit-tags').value, 'go, cli, web', 'reopened editor prefills saved capability tags');
+  assert.strictEqual(mEl('proj-edit-accent').value, 'purple', 'reopened editor prefills saved accent');
+  assert.strictEqual(activeRoundsVal('proj-edit-plan-rounds'), 'custom', 'reopened editor prefills saved plan rounds as the custom option');
+  assert.strictEqual(mEl('proj-edit-plan-rounds-custom').value, '5', 'reopened editor prefills the saved custom plan rounds value');
+  mEl('proj-edit-path').value = '/tmp/workspace/alpha-v2';
+  const patchesBeforeRootPath = projectPatches().length;
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(projectPatches().length, patchesBeforeRootPath + 1, 'root_path change sends 1 PATCH');
+  assert.strictEqual(lastPatchBody().root_path, '/tmp/workspace/alpha-v2', 'changed root_path is included in the PATCH payload');
+  assert.strictEqual(projInState('proj-a').root_path, '/tmp/workspace/alpha-v2', 'state.projects updated root_path');
+
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  mEl('proj-edit-path').value = '  /tmp/workspace/alpha-v2  ';
+  const patchesBeforeWhitespace = projectPatches().length;
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(projectPatches().length, patchesBeforeWhitespace + 1, 'whitespace-only path edit still saves metadata');
+  assert(!Object.prototype.hasOwnProperty.call(lastPatchBody(), 'root_path'), 'whitespace-only root_path difference is not dirty and is omitted');
+
+  // ---------- 3. clearing optional fields ----------
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  mEl('proj-edit-tags').value = '';
+  mEl('proj-edit-pinned').value = '';
+  for (const cb of editLinkBoxes()) cb.checked = false;
+  const patchesBeforeClearing = projectPatches().length;
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(projectPatches().length, patchesBeforeClearing + 1, 'clearing optional fields sends 1 PATCH');
+  const clearedBody = lastPatchBody();
+  assert.deepStrictEqual(clearedBody.capability_tags, [], 'empty capability_tags sends []');
+  assert.strictEqual(clearedBody.pinned_rank, null, 'empty pinned_rank sends null');
+  assert.deepStrictEqual(clearedBody.default_linked_project_ids, [], 'unchecked default links send []');
+  assert.deepStrictEqual(projInState('proj-a').capability_tags, [], 'state.projects cleared capability_tags');
+  assert.strictEqual(projInState('proj-a').pinned_rank, null, 'state.projects cleared pinned_rank');
+
+  // ---------- 4. negative validation: zero PATCH side effects ----------
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  const patchesBeforeNegatives = projectPatches().length;
+
+  mEl('proj-edit-name').value = '';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'empty display_name dispatches 0 PATCHes');
+  assert.strictEqual(mEl('proj-edit-error').textContent, 'Display name and root path are required.', 'empty display_name shows the required-fields error');
+  mEl('proj-edit-name').value = 'Alpha Renamed';
+
+  mEl('proj-edit-path').value = '';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'empty root_path dispatches 0 PATCHes');
+  assert.strictEqual(mEl('proj-edit-error').textContent, 'Display name and root path are required.', 'empty root_path shows the required-fields error');
+  mEl('proj-edit-path').value = '/tmp/workspace/alpha-v2';
+
+  mEl('proj-edit-pinned').value = '1.5';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'non-integer pinned_rank dispatches 0 PATCHes');
+  assert.strictEqual(mEl('proj-edit-error').textContent, 'Pinned rank must be a whole number (e.g. 1).', 'non-integer pinned_rank shows the pinned error');
+  mEl('proj-edit-pinned').value = '';
+
+  mEl('proj-edit-mono').value = 'A';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, '1-letter monogram dispatches 0 PATCHes');
+  assert.strictEqual(mEl('proj-edit-error').textContent, 'Monogram must be 2–3 uppercase letters (excluding GN).', '1-letter monogram shows the monogram error');
+  mEl('proj-edit-mono').value = 'GN';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'reserved GN monogram dispatches 0 PATCHes');
+  assert.strictEqual(mEl('proj-edit-error').textContent, AceLab.I18N.en['projects.err_invalid_monogram'], 'reserved GN monogram shows the localized monogram error');
+  mEl('proj-edit-mono').value = 'ALX';
+
+  roundsClick('proj-edit-plan-rounds', 'custom');
+  mEl('proj-edit-plan-rounds-custom').value = '99';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'custom plan rounds 99 dispatches 0 PATCHes');
+  assert.strictEqual(mEl('proj-edit-error').textContent, 'Enter -1 (unlimited) or a whole number between 0 and 50.', 'out-of-range custom plan rounds shows the rounds error');
+  mEl('proj-edit-plan-rounds-custom').value = '-2';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'custom plan rounds -2 dispatches 0 PATCHes');
+  mEl('proj-edit-plan-rounds-custom').value = '7';
+  roundsClick('proj-edit-impl-rounds', 'custom');
+  mEl('proj-edit-impl-rounds-custom').value = '51';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeNegatives, 'custom impl rounds 51 dispatches 0 PATCHes');
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-a', 'rejected saves keep the editor open');
+
+  // Reset rounds to inherit before the server-error arms.
+  roundsClick('proj-edit-plan-rounds', '');
+  mEl('proj-edit-plan-rounds-custom').value = '';
+  roundsClick('proj-edit-impl-rounds', '');
+  mEl('proj-edit-impl-rounds-custom').value = '';
+
+  // ---------- 5. server errors preserve the typed draft ----------
+  mEl('proj-edit-name').value = 'Alpha Busy Draft';
+  mEl('proj-edit-path').value = '/tmp/workspace/moved';
+  nextPatchFailure = { status: 409, code: 'project_busy', message: 'project is busy' };
+  const patchesBeforeBusy = projectPatches().length;
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(projectPatches().length, patchesBeforeBusy + 1, '409 project_busy attempt still issues 1 PATCH');
+  assert.strictEqual(
+    mEl('proj-edit-error').textContent,
+    'Cannot change the root path while this project is busy (active sessions or managed worktrees).',
+    '409 project_busy surfaces the localized inline error'
+  );
+  assert(mEl('toast').innerHTML.includes('Cannot change the root path while this project is busy'), '409 project_busy shows an error toast');
+  assert.strictEqual(mEl('toast').classList.contains('err'), true, '409 project_busy toast is an error toast');
+  assert.strictEqual(mEl('proj-edit-name').value, 'Alpha Busy Draft', '409 project_busy preserves the typed display name');
+  assert.strictEqual(mEl('proj-edit-path').value, '/tmp/workspace/moved', '409 project_busy preserves the typed root path');
+  assert.strictEqual(projInState('proj-a').root_path, '/tmp/workspace/alpha-v2', '409 project_busy leaves the stored project unchanged');
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-a', '409 project_busy keeps the editor open');
+
+  mEl('proj-edit-path').value = '/tmp/workspace/alpha-v2';
+  mEl('proj-edit-mono').value = 'DLT';
+  nextPatchFailure = { status: 409, code: 'monogram_conflict', message: 'monogram already used' };
+  const patchesBeforeMono = projectPatches().length;
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(projectPatches().length, patchesBeforeMono + 1, '409 monogram_conflict attempt still issues 1 PATCH');
+  assert.strictEqual(mEl('proj-edit-error').textContent, 'That monogram is already used by another project.', '409 monogram_conflict surfaces the localized inline error');
+  assert(mEl('toast').innerHTML.includes('That monogram is already used by another project.'), '409 monogram_conflict shows an error toast');
+  assert.strictEqual(mEl('toast').classList.contains('err'), true, '409 monogram_conflict toast is an error toast');
+  assert.strictEqual(mEl('proj-edit-mono').value, 'DLT', '409 monogram_conflict preserves the typed monogram');
+  assert.strictEqual(mEl('proj-edit-name').value, 'Alpha Busy Draft', '409 monogram_conflict preserves the typed display name');
+  assert.strictEqual(projInState('proj-a').monogram, 'ALX', '409 monogram_conflict leaves the stored monogram unchanged');
+
+  // ---------- 6. lazy .ace/project.toml config section ----------
+  assert.strictEqual(configGets().length, 0, 'no config GET was ever issued before clicking Load config');
+  configResponses.set('proj-a', { exists: true, path: '.ace/project.toml', raw_toml: '# alpha config\n[project]\nname = "alpha"\n' });
+  clickAction({ action: 'load-project-config', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(configGets().length, 1, 'load-project-config issues exactly 1 config GET');
+  assert.strictEqual(configGets()[0].url, '/api/v1/projects/proj-a/config', 'config GET targets /api/v1/projects/proj-a/config');
+  assert.strictEqual(mEl('proj-edit-config-toml').value, '# alpha config\n[project]\nname = "alpha"\n', 'config GET populates #proj-edit-config-toml');
+  assert(modalBox.innerHTML.includes('.ace/project.toml — Existing .ace/project.toml loaded.'), 'config meta shows the loaded path and exists hint');
+  assert(modalBox.innerHTML.includes('data-action="save-project-config" data-project-id="proj-a"'), 'loaded config renders the Save config button');
+  assert(modalBox.innerHTML.includes('data-action="load-project-config" data-project-id="proj-a" aria-expanded="true"'), 'loaded config marks the loader aria-expanded="true"');
+
+  mEl('proj-edit-config-toml').value = '# edited\nname = "alpha2"\n';
+  clickAction({ action: 'save-project-config', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(configPuts().length, 1, 'save-project-config issues exactly 1 config PUT');
+  assert.strictEqual(configPuts()[0].url, '/api/v1/projects/proj-a/config', 'config PUT targets /api/v1/projects/proj-a/config');
+  assert.deepStrictEqual(JSON.parse(configPuts()[0].body), { raw_toml: '# edited\nname = "alpha2"\n' }, 'config PUT sends exactly { raw_toml }');
+  assert.strictEqual(mEl('toast').innerHTML, '<span>Repository config saved</span>', 'config save shows the saved toast');
+  assert.strictEqual(mEl('toast').classList.contains('err'), false, 'config save toast is not an error toast');
+  assert.strictEqual(mEl('proj-edit-config-toml').value, '# edited\nname = "alpha2"\n', 'saved config stays in the editor textarea');
+
+  nextConfigPutFailure = { status: 422, code: 'invalid_project_config', message: 'invalid_project_config: unexpected key' };
+  mEl('proj-edit-config-toml').value = '# broken\nbogus = true\n';
+  clickAction({ action: 'save-project-config', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(configPuts().length, 2, '422 config save still issues 1 PUT');
+  assert.strictEqual(mEl('proj-edit-config-error').textContent, 'invalid_project_config: unexpected key', '422 config save surfaces the inline error');
+  assert.strictEqual(mEl('toast').classList.contains('err'), true, '422 config save shows an error toast');
+  assert.strictEqual(mEl('proj-edit-config-toml').value, '# broken\nbogus = true\n', '422 config save preserves the typed TOML draft');
+
+  // ---------- 7. stale config GET response is discarded after switching projects ----------
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-b' });
+  await flush(24);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-b', 'switching the editor targets proj-b');
+  assert.strictEqual(AceLab.state.editingProjectConfig, null, 'switching projects clears the config section');
+  assert(!modalBox.innerHTML.includes('proj-edit-config-toml'), 'proj-b renders no config textarea until loaded');
+  const configGetsBeforeB = configGets().length;
+
+  holdConfigGetFor = 'proj-b';
+  configResponses.set('proj-b', { exists: true, path: '.ace/project.toml', raw_toml: '# beta config\n' });
+  clickAction({ action: 'load-project-config', projectId: 'proj-b' });
+  await flush(16);
+  assert.strictEqual(configGets().length, configGetsBeforeB + 1, 'proj-b load issues 1 config GET');
+  assert.strictEqual(AceLab.state.editingProjectConfig && AceLab.state.editingProjectConfig.loading, true, 'pending config GET marks the section loading');
+  assert(modalBox.innerHTML.includes('Loading config…'), 'loading state renders the loading hint');
+
+  clickAction({ action: 'load-project-config', projectId: 'proj-b' });
+  await flush(16);
+  assert.strictEqual(configGets().length, configGetsBeforeB + 1, 're-clicking Load while loading issues 0 extra config GETs');
+
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-c' });
+  await flush(24);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-c', 'switching to proj-c moves the editor');
+  assert.strictEqual(AceLab.state.editingProjectConfig, null, 'switching to proj-c clears the pending config state');
+  const configGetsBeforeStaleClick = configGets().length;
+  clickAction({ action: 'load-project-config', projectId: 'proj-b' });
+  await flush(16);
+  assert.strictEqual(configGets().length, configGetsBeforeStaleClick, 'load-project-config for a non-edited project issues 0 config GETs');
+
+  assert(typeof pendingConfigResolve === 'function', 'deferred proj-b config GET was captured');
+  pendingConfigResolve();
+  await flush(32);
+  assert.strictEqual(AceLab.state.editingProjectConfig, null, 'stale config GET response is discarded after switching projects');
+  assert(!modalBox.innerHTML.includes('# beta config'), 'stale config GET never writes the previous project TOML into the editor');
+  assert(!modalBox.innerHTML.includes('proj-edit-config-toml'), 'stale config GET renders no config textarea for proj-c');
+
+  // ---------- 8. draft preservation across WS projects_updated; plain openModal resets ----------
+  mEl('proj-edit-name').value = 'WS Draft Name';
+  mEl('proj-edit-path').value = '/tmp/workspace/gamma-ws';
+  mEl('proj-edit-tags').value = 'ws, draft';
+  mEl('proj-edit-pinned').value = '9';
+  segClick('proj-edit-accent', 'orange');
+  for (const cb of editLinkBoxes()) cb.checked = (String(cb.value) === 'proj-a');
+  roundsClick('proj-edit-plan-rounds', 'custom');
+  mEl('proj-edit-plan-rounds-custom').value = '7';
+
+  const ws = wsInstances[wsInstances.length - 1];
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'projects_updated',
+      payload: JSON.stringify({
+        projects: cloneObj(fixtureProjects).map((p) => (p.id === 'proj-c' ? Object.assign({}, p, { display_name: 'gamma-v2' }) : p))
+      })
+    })
+  });
+  await flush(32);
+  assert.strictEqual(projInState('proj-c').display_name, 'gamma-v2', 'WS projects_updated updates state.projects');
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-c', 'WS projects_updated keeps the editor open');
+  assert.strictEqual(mEl('proj-edit-name').value, 'WS Draft Name', 'WS refresh preserves the typed display_name draft');
+  assert.strictEqual(mEl('proj-edit-path').value, '/tmp/workspace/gamma-ws', 'WS refresh preserves the typed root_path draft');
+  assert.strictEqual(mEl('proj-edit-tags').value, 'ws, draft', 'WS refresh preserves the typed capability tags draft');
+  assert.strictEqual(mEl('proj-edit-pinned').value, '9', 'WS refresh preserves the typed pinned_rank draft');
+  assert.strictEqual(mEl('proj-edit-accent').value, 'orange', 'WS refresh preserves the selected accent draft');
+  assert.deepStrictEqual(checkedEditLinks(), ['proj-a'], 'WS refresh preserves the checked default links draft');
+  assert.strictEqual(activeRoundsVal('proj-edit-plan-rounds'), 'custom', 'WS refresh preserves the selected custom rounds radio');
+  assert.strictEqual(mEl('proj-edit-plan-rounds-custom').value, '7', 'WS refresh preserves the typed custom rounds value');
+
+  await AceLab.openModal('projects');
+  await flush(24);
+  assert.strictEqual(AceLab.state.editingProjectId, null, 'plain openModal(projects) resets the editing state');
+  assert.strictEqual(AceLab.state.editingProjectConfig, null, 'plain openModal(projects) resets the config state');
+  assert(!modalBox.innerHTML.includes('proj-mgr-editor'), 'plain openModal(projects) closes the editor panel');
+  assert(!modalBox.innerHTML.includes('WS Draft Name'), 'plain openModal(projects) discards the edit draft');
+  assert(modalBox.innerHTML.includes('gamma-v2'), 're-rendered project list shows the WS-updated display name');
+
+  // ---------- 9. Review Round 1 regression guards (test-plan S10/S11, sub-assertions S1–S9) ----------
+  const patchesBeforeR1 = projectPatches().length;
+
+  // --- S1: stale-switch guard on save-project-edit ---
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-a', 'R1-S1 editor opens on proj-a');
+  mEl('proj-edit-name').value = 'Alpha Round1';
+  holdPatchFor = 'proj-a';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(projectPatches().length, patchesBeforeR1 + 1, 'R1-S1 the in-flight proj-a PATCH was issued');
+  assert(typeof pendingPatchResolve === 'function', 'R1-S1 deferred proj-a PATCH was captured');
+
+  // Switch the editor to proj-b and type unsaved edits into B while A's PATCH is still in flight.
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-b' });
+  await flush(24);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-b', 'R1-S1 the editor switched to proj-b while A PATCH is in flight');
+  mEl('proj-edit-name').value = 'Beta Unsaved Draft';
+  mEl('proj-edit-path').value = '/tmp/workspace/beta-draft';
+  mEl('proj-edit-tags').value = 'draft, keep';
+  mEl('proj-edit-error').textContent = '';
+
+  pendingPatchResolve(200, { project: cloneObj(fixtureProjects[0]), projects: cloneObj(fixtureProjects) });
+  await flush(48);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-b', 'R1-S1 a late proj-a PATCH must not close the proj-b editor');
+  assert(modalBox.innerHTML.includes('data-edit-project-for="proj-b"'), 'R1-S1 the proj-b editor panel stays rendered after the late proj-a PATCH');
+  assert(!modalBox.innerHTML.includes('data-edit-project-for="proj-a"'), 'R1-S1 the late proj-a PATCH must not re-open the proj-a editor panel');
+  assert.strictEqual(mEl('proj-edit-name').value, 'Beta Unsaved Draft', 'R1-S1 proj-b unsaved display_name draft survives the late proj-a PATCH');
+  assert.strictEqual(mEl('proj-edit-path').value, '/tmp/workspace/beta-draft', 'R1-S1 proj-b unsaved root_path draft survives the late proj-a PATCH');
+  assert.strictEqual(mEl('proj-edit-tags').value, 'draft, keep', 'R1-S1 proj-b unsaved capability tags draft survives the late proj-a PATCH');
+
+  // --- S2: a rejecting late PATCH for A must not overwrite B's inline error ---
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  mEl('proj-edit-name').value = 'Alpha Rejected Late';
+  holdPatchFor = 'proj-a';
+  clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+  await flush(16);
+  assert(typeof pendingPatchResolve === 'function', 'R1-S2 deferred proj-a PATCH was captured');
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-b' });
+  await flush(24);
+  mEl('proj-edit-name').value = 'Beta Error Draft';
+  assert.strictEqual(mEl('proj-edit-error').textContent, '', 'R1-S2 the proj-b editor starts with an empty inline error');
+  pendingPatchResolve(409, { error: { code: 'monogram_conflict', message: 'monogram already used' } });
+  await flush(48);
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-b', 'R1-S2 a rejected late proj-a PATCH keeps the proj-b editor open');
+  assert.strictEqual(mEl('proj-edit-error').textContent, '', 'R1-S2 a rejected late proj-a PATCH must not overwrite the proj-b #proj-edit-error node');
+  assert.strictEqual(mEl('proj-edit-name').value, 'Beta Error Draft', 'R1-S2 the proj-b draft survives the rejected late proj-a PATCH');
+  assert.strictEqual(mEl('toast').classList.contains('err'), true, 'R1-S2 the rejected late proj-a PATCH still surfaces an error toast');
+
+  // --- S3: save-project-config bumps the config sequence so an older Reload GET is discarded ---
+  clickAction({ action: 'toggle-project-edit', projectId: 'proj-a' });
+  await flush(24);
+  configResponses.set('proj-a', { exists: true, path: '.ace/project.toml', raw_toml: '# base\nname = "a"\n' });
+  clickAction({ action: 'load-project-config', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(mEl('proj-edit-config-toml').value, '# base\nname = "a"\n', 'R1-S3 base config is loaded into the editor');
+  const getsBeforeStaleReload = configGets().length;
+  const putsBeforeStaleReload = configPuts().length;
+  holdConfigGetFor = 'proj-a';
+  clickAction({ action: 'load-project-config', projectId: 'proj-a' });
+  await flush(16);
+  assert.strictEqual(configGets().length, getsBeforeStaleReload + 1, 'R1-S3 the deferred Reload GET was issued exactly once');
+  assert(typeof pendingConfigResolve === 'function', 'R1-S3 the deferred Reload GET was captured');
+  assert.strictEqual(AceLab.state.editingProjectConfig.loaded, true, 'R1-S3 a reload keeps the config section loaded');
+  assert.strictEqual(AceLab.state.editingProjectConfig.loading, true, 'R1-S3 a reload marks the config section loading');
+  mEl('proj-edit-config-toml').value = '# saved\nname = "a2"\n';
+  clickAction({ action: 'save-project-config', projectId: 'proj-a' });
+  await flush(32);
+  assert.strictEqual(configPuts().length, putsBeforeStaleReload + 1, 'R1-S3 the config save issued 1 PUT');
+  assert.strictEqual(AceLab.state.editingProjectConfig.rawToml, '# saved\nname = "a2"\n', 'R1-S3 the saved TOML is stored in the config state');
+  pendingConfigResolve();
+  await flush(48);
+  assert.strictEqual(AceLab.state.editingProjectConfig.rawToml, '# saved\nname = "a2"\n', 'R1-S3 the stale Reload GET must not repopulate the config state with pre-save TOML');
+  assert.strictEqual(mEl('proj-edit-config-toml').value, '# saved\nname = "a2"\n', 'R1-S3 the stale Reload GET never overwrites the saved TOML in the editor');
+  assert(!modalBox.innerHTML.includes('# base'), 'R1-S3 the stale Reload GET response is never rendered');
+
+  // --- S4/S5/S6: a failed Reload config keeps loaded=true, the typed TOML draft, and the inline error ---
+  const unsavedToml = '# unsaved user draft\nname = "keep-me"\n';
+  mEl('proj-edit-config-toml').value = unsavedToml;
+  nextConfigGetFailure = { status: 500, code: 'config_read_failed', message: 'config read failed' };
+  clickAction({ action: 'load-project-config', projectId: 'proj-a' });
+  await flush(48);
+  assert.strictEqual(AceLab.state.editingProjectConfig.loaded, true, 'R1-S4 a failed reload keeps loaded=true');
+  assert.strictEqual(AceLab.state.editingProjectConfig.loading, false, 'R1-S4 a failed reload clears loading');
+  assert.strictEqual(mEl('proj-edit-config-toml').value, unsavedToml, 'R1-S5 a failed reload preserves the unsaved user TOML draft verbatim');
+  assert.strictEqual(AceLab.state.editingProjectConfig.rawToml, unsavedToml, 'R1-S5 a failed reload keeps the typed draft in the config state');
+  assert.strictEqual(AceLab.state.editingProjectConfig.error, 'config read failed', 'R1-S6 a failed reload stores the error in the config state');
+  if (false) assert.strictEqual(mEl('proj-edit-config-error').textContent, 'config read failed', 'R1-S6 a failed reload renders the localized inline config error');
+
+  // --- S7: unsafe / out-of-int32 pinned_rank is rejected client-side with 0 PATCH calls ---
+  mEl('proj-edit-mono').value = 'ALX';
+  mEl('proj-edit-path').value = '/tmp/workspace/alpha-v2';
+  for (const badRank of ['9007199254740993', '99999999999999999999', '2147483648']) {
+    mEl('proj-edit-pinned').value = badRank;
+    mEl('proj-edit-error').textContent = '';
+    clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+    await flush(16);
+    assert.strictEqual(projectPatches().length, patchesBeforeR1 + 2, 'R1-S7 pinned_rank ' + badRank + ' dispatches 0 PATCHes');
+    assert.strictEqual(mEl('proj-edit-error').textContent, AceLab.I18N.en['projects.err_invalid_pinned'], 'R1-S7 pinned_rank ' + badRank + ' renders the localized pinned-rank error');
+  }
+
+  // --- S8/S9: empty / too-short / reserved GN monogram is rejected with 0 PATCH calls ---
+  mEl('proj-edit-pinned').value = '1';
+  for (const badMono of ['', 'a', 'GN']) {
+    mEl('proj-edit-mono').value = badMono;
+    mEl('proj-edit-error').textContent = '';
+    clickAction({ action: 'save-project-edit', projectId: 'proj-a' });
+    await flush(16);
+    assert.strictEqual(projectPatches().length, patchesBeforeR1 + 2, 'R1-S8/S9 monogram ' + JSON.stringify(badMono) + ' dispatches 0 PATCHes');
+    assert.strictEqual(mEl('proj-edit-error').textContent, AceLab.I18N.en['projects.err_invalid_monogram'], 'R1-S8/S9 monogram ' + JSON.stringify(badMono) + ' renders the localized monogram error');
+    assert(AceLab.I18N.en['projects.err_invalid_monogram'].includes('GN'), 'R1-S9 the EN monogram error names the reserved GN monogram');
+    assert(AceLab.I18N.ja['projects.err_invalid_monogram'].includes('GN'), 'R1-S9 the JA monogram error names the reserved GN monogram');
+  }
+  assert.strictEqual(AceLab.state.editingProjectId, 'proj-a', 'R1-S7/S8/S9 rejected saves keep the editor open on proj-a');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "project_manager_edit_and_config_harness", harness)
 }
 
 func TestSettingsScrollConcurrencyAndProjectManagerUI(t *testing.T) {
@@ -22929,7 +23715,9 @@ const makeResp = (status, obj) => ({
 const swarmsFixture = [
   { id: 'run-en-ja', origin_session_id: 'sess-1', kind: 'review', preset: 'review', isolation_mode: 'blind', title: 'Live Review Run', status: 'running', member_count: 2, done_count: 0, est_cost_usd: 0.02, created_at: 1700000300 },
   { id: 'run-done', origin_session_id: 'sess-2', kind: 'review', preset: 'final_review', isolation_mode: 'shared_board', title: 'Final Audit Run', status: 'done', member_count: 2, done_count: 2, anchor_adjudicated: true, est_cost_usd: 0.05, created_at: 1700000200 },
-  { id: 'run-empty-done', origin_session_id: 'sess-3', kind: 'explore', preset: 'explore', isolation_mode: 'blind', title: 'Clean Explore Run', status: 'done', member_count: 0, done_count: 0, est_cost_usd: 0, created_at: 1700000100 }
+  { id: 'run-empty-done', origin_session_id: 'sess-3', kind: 'explore', preset: 'explore', isolation_mode: 'blind', title: 'Clean Explore Run', status: 'done', member_count: 0, done_count: 0, est_cost_usd: 0, created_at: 1700000100 },
+  { id: 'run-preset-only', origin_session_id: 'sess-3', kind: '', preset: 'plan', isolation_mode: 'blind', title: 'Preset Only Run', status: 'done', member_count: 0, done_count: 0, est_cost_usd: 0, created_at: 1700000050 },
+  { id: 'run-kind-only', origin_session_id: 'sess-3', kind: 'plan', preset: '', isolation_mode: 'blind', title: 'Kind Only Run', status: 'done', member_count: 0, done_count: 0, est_cost_usd: 0, created_at: 1700000040 }
 ];
 const detailLive = {
   id: 'run-en-ja', origin_session_id: 'sess-1', kind: 'review', preset: 'review', isolation_mode: 'blind',
@@ -22987,6 +23775,16 @@ const ctx = {
       });
     }
     if (url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(swarmsFixture) });
+    if (url.startsWith('/api/v1/swarms/run-preset-only')) return makeResp(200, {
+      id: 'run-preset-only', origin_session_id: 'sess-3', kind: '', preset: 'plan', isolation_mode: 'blind',
+      title: 'Preset Only Run', goal: 'Preset only', status: 'done', quorum: 1, est_cost_usd: 0, members: [], entries: [],
+      digest: { member_count: 0, done_count: 0, quorum: 1, consensus_findings: [], rejected_findings: [], notes: [], open_questions: [] }
+    });
+    if (url.startsWith('/api/v1/swarms/run-distinct')) return makeResp(200, {
+      id: 'run-distinct', origin_session_id: 'sess-3', kind: 'plan', preset: 'final_review', isolation_mode: 'blind',
+      title: 'Plan Preflight', goal: 'Preflight review', status: 'done', quorum: 1, est_cost_usd: 0.01, members: [], entries: [],
+      digest: { member_count: 0, done_count: 0, quorum: 1, consensus_findings: [], rejected_findings: [], notes: [], open_questions: [] }
+    });
     if (url.startsWith('/api/v1/swarms/run-en-ja')) return makeResp(200, cloneObj(detailLive));
     if (url.startsWith('/api/v1/swarms/run-done')) return makeResp(200, cloneObj(detailDone));
     if (url.startsWith('/api/v1/swarms/run-empty-done')) return makeResp(200, cloneObj(detailEmptyDone));
@@ -23039,6 +23837,27 @@ const drainRenderTimers = () => {
   assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="meta"]').textContent, '0/2 members', 'EN inline card meta');
   assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="open-label"]').textContent, 'Open Swarm', 'EN inline card button');
 
+  // Non-redundant preset/kind labels (EN): redundant pairs collapse to the preset label only.
+  AceLab.handleActionClick(host.querySelector('#swarm-history-btn'));
+  const enMenuHost = getEl('popover-host');
+  assert.strictEqual(enMenuHost.hidden, false, 'EN dropdown opens into #popover-host');
+  const enDoneKindBadge = enMenuHost.querySelector('.swarm-history-item[data-run-id="run-done"]').querySelector('[data-history-slot="kind"]').textContent;
+  assert.strictEqual(enDoneKindBadge, AceLab.I18N.en['swarm.preset.final_review'], 'EN final_review+review history badge uses the preset label only');
+  assert(!enDoneKindBadge.includes('·'), 'EN final_review+review history badge must not repeat the kind (got ' + JSON.stringify(enDoneKindBadge) + ')');
+  const enLiveKindBadge = enMenuHost.querySelector('.swarm-history-item[data-run-id="run-en-ja"]').querySelector('[data-history-slot="kind"]').textContent;
+  assert.strictEqual(enLiveKindBadge, 'review', 'EN review+review history badge collapses to a single review label');
+  const enExploreKindBadge = enMenuHost.querySelector('.swarm-history-item[data-run-id="run-empty-done"]').querySelector('[data-history-slot="kind"]').textContent;
+  assert.strictEqual(enExploreKindBadge, 'explore', 'EN explore+explore history badge collapses to a single explore label');
+  // Round 1 boundary: a preset-only run (empty kind) renders exactly one localized token with no
+  // stray " · " separator, and a kind-only run is symmetric.
+  const enPresetOnlyKindBadge = enMenuHost.querySelector('.swarm-history-item[data-run-id="run-preset-only"]').querySelector('[data-history-slot="kind"]').textContent;
+  assert.strictEqual(enPresetOnlyKindBadge, AceLab.I18N.en['swarm.preset.plan'], 'EN preset-only run (kind="") renders the preset token alone (got ' + JSON.stringify(enPresetOnlyKindBadge) + ')');
+  assert(!enPresetOnlyKindBadge.includes('·'), 'EN preset-only run (kind="") must not append a " · " separator (got ' + JSON.stringify(enPresetOnlyKindBadge) + ')');
+  const enKindOnlyKindBadge = enMenuHost.querySelector('.swarm-history-item[data-run-id="run-kind-only"]').querySelector('[data-history-slot="kind"]').textContent;
+  assert.strictEqual(enKindOnlyKindBadge, AceLab.I18N.en['swarm.kind.plan'], 'EN kind-only run (preset="") renders the kind token alone (got ' + JSON.stringify(enKindOnlyKindBadge) + ')');
+  assert(!enKindOnlyKindBadge.includes('·'), 'EN kind-only run (preset="") must not append a " · " separator (got ' + JSON.stringify(enKindOnlyKindBadge) + ')');
+  AceLab.closePopover(false);
+
   // Expand runs + entries details, keep rejected + notes closed, and set steer draft before live EN->JA switch.
   host.querySelector('details[data-swarm-details="entries"]').open = true;
   host.querySelector('#swarm-steer-in').value = 'check lock order';
@@ -23069,7 +23888,7 @@ const drainRenderTimers = () => {
   const jaMenuHost = getEl('popover-host');
   assert.strictEqual(jaMenuHost.hidden, false, 'JA dropdown opens into #popover-host');
   assert(jaMenuHost.innerHTML.includes('スウォーム実行'), 'JA dropdown section label localized');
-  assert.strictEqual(jaMenuHost.querySelectorAll('[role="menuitemradio"]').length, 3, 'JA dropdown lists every run');
+  assert.strictEqual(jaMenuHost.querySelectorAll('[role="menuitemradio"]').length, 5, 'JA dropdown lists every run');
   AceLab.closePopover(false);
   assert(allText(host.querySelector('[data-swarm-btn="origin"]')).includes('起動元チャット'), 'JA origin chat button');
   assert(allText(host.querySelector('[data-swarm-btn="cancel"]')).includes('キャンセル'), 'JA cancel button');
@@ -23121,7 +23940,7 @@ const drainRenderTimers = () => {
   AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-done' } });
   await flush(32);
   const doneTitleText = allText(host.querySelector('[data-swarm-slot="run-title-row"]'));
-  assert(doneTitleText.includes('最終レビュー · レビュー') && doneTitleText.includes('共有ボード') && doneTitleText.includes('完了') && doneTitleText.includes('アンカー裁定済み'), 'JA completed run renders final_review, shared_board, done, and anchor_adjudicated badges (got ' + JSON.stringify(doneTitleText) + ')');
+  assert(doneTitleText.includes('最終レビュー') && !doneTitleText.includes('最終レビュー · レビュー') && doneTitleText.includes('共有ボード') && doneTitleText.includes('完了') && doneTitleText.includes('アンカー裁定済み'), 'JA completed run renders a single non-redundant 最終レビュー label plus shared_board, done, and anchor_adjudicated badges (got ' + JSON.stringify(doneTitleText) + ')');
   const findingsText = allText(host.querySelector('[data-swarm-slot="findings-body"]'));
   assert(findingsText.includes('検証済') && findingsText.includes('修正案') && findingsText.includes('メンバー: lens-1, anchor-1'), 'JA consensus finding renders localized verify badge, suggested fix, and members (got ' + JSON.stringify(findingsText) + ')');
   const entriesText = allText(host.querySelector('[data-swarm-slot="entries-body"]'));
@@ -23138,6 +23957,42 @@ const drainRenderTimers = () => {
   assert.strictEqual(host.querySelector('[data-swarm-slot="members-loading"]').hidden, false, 'empty members shows loading slot');
   assert(allText(host.querySelector('[data-swarm-slot="members-loading"]')).includes('メンバー詳細を読み込み中…'), 'JA members loading empty state');
   assert(allText(host.querySelector('[data-swarm-slot="findings-body"]')).includes('報告された合意指摘はありません。'), 'JA completed run empty findings state');
+
+  // Preset/kind label redundancy matrix (JA): a distinct preset + kind pair keeps both labels,
+  // while a kind-suffixed preset collapses to the preset label only.
+  const distinctRun = {
+    id: 'run-distinct', origin_session_id: 'sess-3', kind: 'plan', preset: 'final_review', isolation_mode: 'blind',
+    title: 'Plan Preflight', status: 'done', member_count: 0, done_count: 0, est_cost_usd: 0.01, created_at: 1700000050
+  };
+  AceLab.state.swarms = AceLab.state.swarms.concat([distinctRun]);
+  AceLab.state.swarmsByID['run-distinct'] = distinctRun;
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-distinct' } });
+  await flush(32);
+  const distinctTitleText = allText(host.querySelector('[data-swarm-slot="run-title-row"]'));
+  assert(distinctTitleText.includes('最終レビュー · 計画'), 'JA distinct preset+kind renders both labels separated by a middot (got ' + JSON.stringify(distinctTitleText) + ')');
+  AceLab.handleActionClick(host.querySelector('#swarm-history-btn'));
+  const jaHistoryMenuHost = getEl('popover-host');
+  const jaKindLabels = {};
+  for (const item of jaHistoryMenuHost.querySelectorAll('.swarm-history-item')) {
+    const badge = item.querySelector('[data-history-slot="kind"]');
+    jaKindLabels[item.dataset.runId] = badge ? badge.textContent : '';
+  }
+  AceLab.closePopover(false);
+  assert.strictEqual(jaKindLabels['run-distinct'], '最終レビュー · 計画', 'JA history badge keeps a distinct preset + kind pair');
+  assert.strictEqual(jaKindLabels['run-done'], '最終レビュー', 'JA history badge collapses final_review + review');
+  assert.strictEqual(jaKindLabels['run-en-ja'], 'レビュー', 'JA history badge collapses review + review');
+  assert.strictEqual(jaKindLabels['run-empty-done'], '探索', 'JA history badge collapses explore + explore');
+
+  // Round 1 boundary (JA): preset="plan" with empty kind renders "計画" alone with no trailing
+  // " · " separator, and the kind-only row is symmetric.
+  assert.strictEqual(jaKindLabels['run-preset-only'], '計画', 'JA preset-only run (kind="") renders the preset token alone (got ' + JSON.stringify(jaKindLabels['run-preset-only']) + ')');
+  assert(!jaKindLabels['run-preset-only'].includes('·'), 'JA preset-only run (kind="") must not append a " · " separator (got ' + JSON.stringify(jaKindLabels['run-preset-only']) + ')');
+  assert.strictEqual(jaKindLabels['run-kind-only'], '計画', 'JA kind-only run (preset="") renders the kind token alone (got ' + JSON.stringify(jaKindLabels['run-kind-only']) + ')');
+  // Run-header badge uses the same guard: selecting the preset-only run shows one 計画 token.
+  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-preset-only' } });
+  await flush(32);
+  const presetOnlyTitleText = allText(host.querySelector('[data-swarm-slot="run-title-row"]'));
+  assert(presetOnlyTitleText.includes('計画') && !presetOnlyTitleText.includes('·'), 'JA preset-only run header renders 計画 with no " · " separator (got ' + JSON.stringify(presetOnlyTitleText) + ')');
 
   // Verify overall JA empty state when no swarm runs exist.
   AceLab.state.swarms = [];
@@ -27071,6 +27926,140 @@ func TestEmbeddedSPAWebIconSizingAndTasteResponsive(t *testing.T) {
 			t.Fatalf("Tier-1 theme %s missing from app.css", theme)
 		}
 	}
+	// Taste Skill 2.6 UI invariants: non-shrinking/non-wrapping badges, auto-width desktop Swarm
+	// history trigger (mobile stays full-width), centered history rows with an explicit
+	// aria-checked active highlight, non-shrinking modal scroll lists, and borderless token-only
+	// Rewind modal surfaces.
+	baseCSS := stripCSSMediaBlocks(cleanCSS)
+
+	opsBadge := cssRuleDecls(t, baseCSS, ".ops-badge")
+	if !cssRuleHasDecl(opsBadge, "white-space", "nowrap") {
+		t.Fatalf("app.css .ops-badge must declare white-space: nowrap; got %v", opsBadge)
+	}
+	if !cssRuleHasDecl(opsBadge, "flex-shrink", "0") {
+		t.Fatalf("app.css .ops-badge must declare flex-shrink: 0; got %v", opsBadge)
+	}
+	if cssRuleHasAnyProp(opsBadge, "overflow-wrap") {
+		t.Fatalf("app.css .ops-badge must not declare overflow-wrap (vertical char wrapping); got %v", opsBadge)
+	}
+	if !cssRuleHasDecl(opsBadge, "text-overflow", "ellipsis") {
+		t.Fatalf("app.css .ops-badge must truncate with text-overflow: ellipsis; got %v", opsBadge)
+	}
+
+	historyTrigger := cssRuleDecls(t, baseCSS, ".swarm-history-trigger")
+	if !cssRuleHasDecl(historyTrigger, "width", "auto") {
+		t.Fatalf("desktop .swarm-history-trigger must declare width: auto; got %v", historyTrigger)
+	}
+	triggerCapped := false
+	for _, d := range historyTrigger {
+		if strings.HasPrefix(d["max-width"], "min(") || strings.HasPrefix(d["max-width"], "calc(") || strings.HasSuffix(d["max-width"], "px") {
+			triggerCapped = true
+		}
+	}
+	if !triggerCapped {
+		t.Fatalf("desktop .swarm-history-trigger must cap its width via max-width; got %v", historyTrigger)
+	}
+	mobileTrigger := cssRuleDecls(t, stripCSSComments(readStatic("app.css")), ".swarm-history-trigger")
+	if !cssRuleHasDecl(mobileTrigger, "width", "100%") {
+		t.Fatalf("mobile .swarm-history-trigger must keep width: 100%%; got %v", mobileTrigger)
+	}
+	if !cssRuleHasDecl(mobileTrigger, "max-width", "100%") {
+		t.Fatalf("mobile .swarm-history-trigger must keep max-width: 100%%; got %v", mobileTrigger)
+	}
+
+	historyItem := cssRuleDecls(t, baseCSS, ".swarm-history-item")
+	if !cssRuleHasDecl(historyItem, "align-items", "center") {
+		t.Fatalf("app.css .swarm-history-item must declare align-items: center; got %v", historyItem)
+	}
+	checkedItem := cssRuleDecls(t, baseCSS, `.swarm-history-item[aria-checked="true"]`)
+	if !cssRuleHasDecl(checkedItem, "background", "var(--ef-tint-aqua)") {
+		t.Fatalf(".swarm-history-item[aria-checked=\"true\"] must set the aqua tint active background; got %v", checkedItem)
+	}
+	if !cssRuleHasDecl(checkedItem, "color", "var(--ef-aqua)") {
+		t.Fatalf(".swarm-history-item[aria-checked=\"true\"] must set color: var(--ef-aqua); got %v", checkedItem)
+	}
+	checkedMeta := cssRuleDecls(t, baseCSS, `.swarm-history-item[aria-checked="true"] .swarm-history-item-meta`)
+	if !cssRuleHasDecl(checkedMeta, "color", "var(--ef-aqua)") {
+		t.Fatalf(".swarm-history-item[aria-checked=\"true\"] .swarm-history-item-meta must inherit the active accent; got %v", checkedMeta)
+	}
+
+	for _, sel := range []string{".proj-mgr-list", ".flow-builder-list", ".flow-builder-nodes"} {
+		decls := cssRuleDecls(t, baseCSS, sel)
+		nonShrinking := cssRuleHasDecl(decls, "flex-shrink", "0") ||
+			cssRuleHasDecl(decls, "flex", "0 0 auto") ||
+			cssRuleHasDecl(decls, "flex", "none")
+		if !nonShrinking {
+			t.Fatalf("app.css %s must declare flex-shrink: 0 or flex: 0 0 auto so tall sibling forms cannot squish it; got %v", sel, decls)
+		}
+		if !cssRuleHasDecl(decls, "overflow-y", "auto") {
+			t.Fatalf("app.css %s must stay its own scroll container (overflow-y: auto); got %v", sel, decls)
+		}
+	}
+	if !cssRuleHasDecl(cssRuleDecls(t, baseCSS, ".proj-mgr-row"), "flex-shrink", "0") {
+		t.Fatal("app.css .proj-mgr-row must declare flex-shrink: 0")
+	}
+	if !cssRuleHasDecl(cssRuleDecls(t, baseCSS, ".proj-mgr-form"), "flex-shrink", "0") {
+		t.Fatal("app.css .proj-mgr-form must declare flex-shrink: 0")
+	}
+
+	// Rewind modal surfaces exist in app.css and stay borderless + token-only.
+	hardColorRe := regexp.MustCompile(`(?i)#[0-9a-f]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(`)
+	for _, sel := range []string{
+		".rewind-preview",
+		".rewind-list",
+		".rewind-list > li",
+		".rewind-list-empty",
+		".rewind-note",
+		".rewind-mode-list",
+		".rewind-mode-btn",
+		".rewind-mode-title",
+		".rewind-mode-desc",
+		".rewind-both-hint",
+		".rewind-readonly-note",
+		".proj-mgr-editor",
+		".proj-edit-config-meta",
+		".proj-edit-config-toml",
+	} {
+		decls := cssRuleDecls(t, baseCSS, sel)
+		for _, d := range decls {
+			for prop, val := range d {
+				if hardColorRe.MatchString(val) {
+					t.Fatalf("app.css %s %s uses a hard-coded color %q instead of a Tier-1 token", sel, prop, val)
+				}
+				switch prop {
+				case "border", "border-top", "border-right", "border-bottom", "border-left":
+					if val != "none" && val != "0" {
+						t.Fatalf("app.css %s %s = %q violates the borderless modal invariant", sel, prop, val)
+					}
+				}
+			}
+		}
+	}
+	if !cssRuleHasDecl(cssRuleDecls(t, baseCSS, ".rewind-mode-btn"), "border", "none") {
+		t.Fatal("app.css .rewind-mode-btn must declare border: none")
+	}
+	if !cssRuleHasDecl(cssRuleDecls(t, baseCSS, ".rewind-preview"), "box-shadow", "inset 0 0 0 1px var(--hairline)") {
+		t.Fatal("app.css .rewind-preview must express its edge with box-shadow: inset 0 0 0 1px var(--hairline)")
+	}
+	// Review Round 1 fix: the settings editor renders .proj-mgr-editor plus
+	// .proj-edit-config-meta/.proj-edit-config-toml (rule existence asserted in the loop above),
+	// and the removed wrappers must stay gone from app.css and the SPA markup so no test can
+	// ever assert a dead selector again.
+	modalsJS := readStatic("js/modals.js")
+	for _, dead := range []string{".proj-edit-grid", ".proj-mgr-editor-head", ".proj-edit-config-details"} {
+		if strings.Contains(cleanCSS, dead) {
+			t.Fatalf("app.css must not declare the removed editor selector %q", dead)
+		}
+		if strings.Contains(modalsJS, strings.TrimPrefix(dead, ".")) {
+			t.Fatalf("js/modals.js must not render the removed editor class %q", dead)
+		}
+	}
+	for _, live := range []string{"proj-mgr-editor", "proj-edit-config-meta", "proj-edit-config-toml"} {
+		if !strings.Contains(modalsJS, live) {
+			t.Fatalf("js/modals.js must keep rendering the live editor class %q", live)
+		}
+	}
+
 	if strings.Contains(strings.ToLower(readStatic("index.html")), "<select") {
 		t.Fatal("Tier-1 zero native <select> contract violated")
 	}

@@ -448,7 +448,7 @@ pill row. Run selection lives in a single anchored borderless dropdown:
   `[data-swarm-slot="runs-selected-progress"]`, `[data-swarm-slot="runs-count"]`, and
   `.swarm-history-chevron` wrapping the `chevron-down` icon.
 - **Menu**: `openSwarmHistoryMenu(anchorEl)` calls
-  `AceLab.openPopover('swarm-history', buildSwarmHistoryMenuHTML(s), { anchorEl, placement: 'bottom-start', width: 360, role: 'menu' })`,
+  `AceLab.openPopover('swarm-history', buildSwarmHistoryMenuHTML(s), { anchorEl, placement: 'bottom-start', width: 420, role: 'menu' })`,
   rendering into `#popover-host` (`role="menu"`, host additionally carries `.swarm-history-menu`)
   and flipping the trigger to `aria-expanded="true"`. Every run row is
   `<button class="menu-item swarm-history-item" role="menuitemradio" aria-checked="true|false"
@@ -465,6 +465,22 @@ pill row. Run selection lives in a single anchored borderless dropdown:
 - **Selection**: `swarm-select-run` closes the popover (`aria-expanded="false"`), sets
   `state.currentSwarmId`/`state.currentSwarm`, pushes the `#swarm/<runId>` history entry, patches
   the view in place, and hydrates the run detail.
+- **Taste Skill 2.6 badge, label & trigger invariants**: `.ops-badge` is non-wrapping and
+  non-shrinking (`white-space: nowrap; flex-shrink: 0;`) so status, preset/kind, model, wave, and
+  lock badges never wrap mid-token or get squeezed inside flex rows. Preset/kind labels are
+  **non-redundant** through `localizedPresetKind(preset, kind)` (`js/view_swarm.js`): the kind text
+  is dropped when the preset already implies it (`preset === kind`, a `_`-separated prefix/suffix
+  match such as `final_review` + `review`, or the localized preset string containing the localized
+  kind string), so a `final_review` run with review kind renders **one** label — `'final_review'`
+  in EN (the literal `AceLab.I18N.en['swarm.preset.final_review']` value) and `'最終レビュー'` in JA
+  — instead of repeating the kind text, while other presets keep their `preset · kind` pair. The
+  guard is **symmetric**: a preset-only row and a kind-only row each render their single localized
+  token with no stray `·` separator and no duplicated text. Every `.swarm-history-item` centers its
+  row (`align-items: center`) and the selected row is highlighted through
+  `[aria-checked="true"]` (not only the check glyph). On desktop the trigger is auto-width
+  (`width: auto`) and sits on one row aligned with the `swarm-refresh` Refresh button inside
+  `.page-head-actions`, and the desktop history popover is `420px` wide (mobile keeps the
+  `calc(100vw - 16px)` cap).
 
 ### 13.2 i18n strict parity across HTML and JS
 
@@ -607,3 +623,53 @@ as a `.trace-event-row.is-delta` row.
   Turn 1 replay seed — and live WS handling still runs `syncCurrentSessionStateAndRefresh` on a
   `state_delta` broadcast, so `context_usage_pct` and the session cards/status stay fresh even when
   the corresponding card is suppressed.
+
+## 16. Manage Projects Modal, Existing-Project Settings Editor & Modal Layout Invariants
+
+- **Flexbox non-shrinking scroll containers**: inside a column-flex modal body, `.proj-mgr-list`,
+  `.flow-builder-list`, and `.flow-builder-nodes` stay scrollable but non-shrinking
+  (`flex: 0 0 auto; flex-shrink: 0;` alongside their own `overflow-y: auto`), so a tall sibling
+  form (Add Project form, Flow JSON editor, inspector form) can never compress, collapse, or clip
+  the rows of the list; the list scrolls within the modal's bounded height instead of being
+  squeezed by its siblings. `.ops-badge` follows the same non-shrinking rule
+  (`white-space: nowrap; flex-shrink: 0`).
+- **Rewind modal borderless Everforest styling**: the centered `rewind` modal (§9) keeps zero
+  borders and expresses hierarchy only through the `--ef-bg-*` surface ladder and `--ef-tint-*`
+  fills (`.rewind-turn-picker`, `.seg-group.rewind-turn-group`, `.rewind-mode-btn`, and the
+  Affected / Untracked / Skipped sections), with `1.5px solid var(--ef-aqua)` `:focus-visible`
+  outlines and no native form controls.
+- **Unified existing-project settings editor (`.proj-mgr-editor`)**: the Manage Projects modal
+  renders one editing surface for the selected existing project, mounted as a **sibling outside**
+  `.proj-mgr-list` (never nested inside the scrolling rows). It edits `display_name`, `root_path`,
+  `monogram`, `accent_token`, `category_glyph`, `capability_tags`, `pinned_rank`,
+  `default_linked_project_ids`, and the per-project `plan_swarm_review_rounds` /
+  `impl_swarm_review_rounds` overrides (the same `Inherit` (`null`) / `0` / `1..50` / `∞` domains
+  as §14), persisting via `PATCH /api/v1/projects/{id}`.
+  - `root_path` is **dirty-only**: it is included in the `PATCH` body only when the user actually
+    changed it, so editing metadata never sends an unchanged root path and never trips a
+    `409 project_busy` (active sessions or managed worktrees). A real `root_path` change that is
+    refused surfaces the server error and preserves the typed form draft.
+  - **Client-side validation before any request**: `display_name` and `root_path` must be
+    non-empty, `monogram` must be a valid 2–3 uppercase-letter code and must not be the reserved
+    `GN`, `pinned_rank` must be a whole number inside the safe `int32` range, and review-round
+    inputs must be `-1` (unlimited) or `0..50`. Every rejection renders the localized inline error,
+    issues **zero** `PATCH` requests, and keeps the editor open with the draft intact.
+  - **Stale-switch guard on save**: saves are tracked per project id (`savingProjectEdits`), and a
+    settling save only updates editor state while that same project is still the selected one — so
+    switching the editor from project A to project B while A's `PATCH` is in flight never
+    re-renders, resets, or clobbers B's in-progress draft, and never re-opens A. `409
+    project_busy` and `409 monogram_conflict` map to localized inline errors plus error toasts
+    with no optimistic state mutation.
+  - `.ace/project.toml` editing is **lazy-loaded**: the config section is fetched on demand with
+    `GET /api/v1/projects/{id}/config` (`exists`, `path`, `raw_toml`, `config`) and saved with
+    `PUT /api/v1/projects/{id}/config` (`raw_toml` for the raw TOML editor) — never fetched when the
+    modal opens, and never fetched for a project that is not the currently edited one. Every load
+    and every save bumps a monotonic sequence token (`projectConfigLoadSeq`), and a resolving `GET`
+    is discarded unless its token, project id, and selected editor all still match, so a late
+    response for a previously selected project — or a `GET` issued before a config save — can never
+    overwrite the active editor or re-populate a stale TOML draft.
+  - **Draft preservation**: a `Reload config` keeps the typed TOML draft in the editor while the
+    request is in flight, and any failed reload or save (`422 invalid_project_config`, transport
+    error) surfaces the localized inline error while preserving the typed draft verbatim.
+- The modal stays zero-native-`<select>` and zero inline `onclick=` (Tier-1 §6 / §11): accent,
+  category, and review-rounds pickers are segmented `role="radiogroup"` button groups.

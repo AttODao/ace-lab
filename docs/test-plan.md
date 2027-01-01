@@ -1231,6 +1231,77 @@ context refresh, plus the successor's structured `handoff_summary` Turn 0 payloa
 
 ---
 
+### 2.17 Taste Skill 2.6 UI Fixes & Existing-Project Settings Editor (`internal/web/web_test.go`, Node VM harness)
+
+Verification entries for the Taste Skill 2.6 layout/badge/modal-scroll fixes and the unified
+existing-project settings editor with `.ace/project.toml` editing. All arms run against the
+embedded `internal/web/static/{index.html,app.css,app.js,js/*.js}` assets (`-count=1`, zero
+`t.Skip` under `ACE_REQUIRE_NODE=1`) and assert real computed styles, DOM structure, and HTTP
+request payloads rather than source substrings alone.
+
+- **S1** `.ops-badge` non-wrap invariant: `app.css` declares `.ops-badge` with
+  `white-space: nowrap` and `flex-shrink: 0`, and in the VM harness status/preset-kind/model/wave/
+  lock badges inside flex rows keep a single-line box (computed `white-space === 'nowrap'`,
+  `flex-shrink === '0'`) and are never compressed by adjacent flex content.
+- **S2** non-redundant preset/kind labels: a `final_review` run with kind `review` renders a single
+  `'final_review'` (EN, the literal `AceLab.I18N.en['swarm.preset.final_review']` value) /
+  `'最終レビュー'` (JA) label in the history menu row and run header badges — the kind text is not
+  duplicated (`final_review` badge and kind badge never render the same localized string twice),
+  other presets keep their distinct `preset · kind` pair, and `localizedPresetKind` is symmetric so
+  a preset-only row and a kind-only row each render exactly one localized token with no stray `·`.
+- **S3** `.swarm-history-item` row alignment and active highlight: `app.css` sets
+  `align-items: center` on `.swarm-history-item` and styles `[aria-checked="true"]` (selected row
+  has a distinct active background, not only the check glyph); selecting another run moves
+  `aria-checked="true"` and the highlight to the new row with the old row reverting to
+  `aria-checked="false"`.
+- **S4** desktop Swarm history trigger and popover geometry: the desktop trigger is auto-width
+  (`width: auto`) and sits on one row vertically centered with the `swarm-refresh` Refresh button
+  inside `.page-head-actions`; `open-swarm-history-menu` calls `AceLab.openPopover('swarm-history',
+  …, { width: 420 })` on desktop, while the `<= 640px` menu keeps `max-width: calc(100vw - 16px)`.
+- **S5** modal flexbox non-clipping invariants: `.proj-mgr-list`, `.flow-builder-list`, and
+  `.flow-builder-nodes` declare `flex: 0 0 auto` / `flex-shrink: 0` alongside their own
+  `overflow-y: auto`; in the VM harness a tall sibling form (Add Project form, Flow JSON editor)
+  never shrinks or clips the list (list box height/scrollHeight preserved, list keeps its own
+  scroll container).
+- **S6** Rewind modal borderless Everforest styling: the rewind modal body and its turn picker /
+  mode buttons (`.rewind-turn-picker`, `.seg-group.rewind-turn-group`, `.rewind-mode-btn`) resolve
+  only `--ef-bg-*` / `--ef-tint-*` tokens with `border: none` and `1.5px solid var(--ef-aqua)`
+  `:focus-visible` outlines (no hard-coded colors, no pure-white focus ring, no native controls),
+  while the existing 4-mode preview/execution behavior is unchanged.
+- **S7** existing-project settings editor separation and unified metadata edit: `.proj-mgr-editor`
+  renders as a sibling **outside** `.proj-mgr-list` (no `.proj-mgr-editor` nested inside the
+  scrolling project rows); editing `display_name`, `monogram`, `accent_token`, `category_glyph`,
+  `capability_tags`, `pinned_rank`, `default_linked_project_ids`, and the plan/impl
+  `*_swarm_review_rounds` overrides sends one unified `PATCH /api/v1/projects/{id}` carrying that
+  whole edited metadata/links/rounds payload and re-renders from the server-returned project.
+  `root_path` is the **dirty-only** exception: it is omitted from the body when unchanged (so a
+  metadata-only save can never trip `409 project_busy`) and included only when actually edited.
+- **S8** dirty-only `root_path` and `409 project_busy` handling: a metadata-only save omits
+  `root_path` from the `PATCH` body (zero `root_path` key, so no `409`), an edited `root_path` is
+  included, and a `409 project_busy` server response surfaces the localized inline error plus an
+  error toast while preserving the typed form draft and leaving the stored project unchanged.
+- **S9** lazy `.ace/project.toml` editing with stale guard and draft preservation: opening the
+  config section issues exactly one `GET /api/v1/projects/{id}/config` (`exists`, `path`,
+  `raw_toml`, `config`) — zero config fetches occur when the modal merely opens, re-clicking `Load
+  config` while a request is pending issues zero extra `GET`s, and a `load-project-config` for a
+  non-edited project issues zero `GET`s — saving sends `PUT /api/v1/projects/{id}/config` with
+  `raw_toml`, a `422 invalid_project_config` error renders inline without discarding the draft, and
+  a late `GET` response for a previously selected project is discarded after switching projects so
+  it never overwrites the active editor.
+- **S10** Round 1 concurrency guards: an in-flight `save-project-edit` for project A while the
+  editor switches to project B preserves B's typed draft (no re-render, no clobber, editor stays on
+  B); a `save-project-config` bumps the config sequence token, so a `GET` issued before the save
+  that resolves afterwards is discarded and never re-populates the editor with the pre-save TOML;
+  and a failed `Reload config` (or failed config save) renders the localized inline error while
+  preserving the typed TOML draft verbatim.
+- **S11** Round 1 client-side validation with zero side effects: empty `display_name`, empty
+  `root_path`, an empty/too-short/invalid monogram, the reserved `GN` monogram, an unsafe or
+  out-of-range `int32` `pinned_rank` (e.g. `1.5`, `2147483648`), and out-of-range custom review
+  rounds (`99`, `-2`, `51`) each dispatch **zero** `PATCH` requests, render the matching localized
+  inline error, and leave the editor open on the selected project.
+
+---
+
 ## 3. Post-Wave Adversarial Review Protocol
 
 After **every** wave (`1, 2, 3, 4, 5A, 5B, 6, 7`) passes its Section 1.2 gate—and **before** unlocking the next wave—a clean-context **`gemini-4-neon-xhigh`** reviewer audits the wave from raw `git diff` and full `*_test.go` sources (never trusting implementer summaries).

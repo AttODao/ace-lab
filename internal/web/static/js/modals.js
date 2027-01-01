@@ -32,6 +32,9 @@
   const deletingProjects = new Set();
   const savingProjectLinks = new Set();
   const savingProjectRounds = new Set();
+  const savingProjectEdits = new Set();
+  const savingProjectConfigs = new Set();
+  let projectConfigLoadSeq = 0;
 
   function inheritedRoundsLabel(kind) {
     const s = state.settings || {};
@@ -103,6 +106,47 @@
     return { ok: true, value: parsed };
   }
 
+  function readRoundsControlSnapshot(controlId, customInputId) {
+    const group = el(controlId);
+    if (!group) return null;
+    const active = typeof group.querySelector === 'function'
+      ? group.querySelector('[role="radio"][aria-checked="true"]')
+      : null;
+    const val = active && active.dataset && active.dataset.val !== undefined
+      ? String(active.dataset.val)
+      : '';
+    const customInput = el(customInputId);
+    return {
+      val,
+      custom: customInput ? String(customInput.value || '') : ''
+    };
+  }
+
+  function restoreRoundsControlSnapshot(controlId, customInputId, snap) {
+    if (!snap || typeof snap !== 'object') return;
+    const group = el(controlId);
+    if (!group || typeof group.querySelectorAll !== 'function') return;
+    const targetVal = String(snap.val === undefined || snap.val === null ? '' : snap.val);
+    const radios = Array.from(group.querySelectorAll('[role="radio"]'));
+    for (const radio of radios) {
+      const val = radio && radio.dataset && radio.dataset.val !== undefined ? String(radio.dataset.val) : '';
+      const isMatch = val === targetVal;
+      if (radio && radio.classList && typeof radio.classList.toggle === 'function') radio.classList.toggle('active', isMatch);
+      if (radio && typeof radio.setAttribute === 'function') radio.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+    }
+    const customInput = el(customInputId);
+    if (customInput) {
+      if (typeof snap.custom === 'string') customInput.value = snap.custom;
+      if (targetVal === 'custom') {
+        customInput.hidden = false;
+        if (typeof customInput.removeAttribute === 'function') customInput.removeAttribute('hidden');
+      } else {
+        customInput.hidden = true;
+        if (typeof customInput.setAttribute === 'function') customInput.setAttribute('hidden', '');
+      }
+    }
+  }
+
   function buildProjectRoundsBadgeHTML(planVal, implVal) {
     const parts = [];
     if (planVal !== null && planVal !== undefined) {
@@ -124,6 +168,12 @@
 
   if (state.editingProjectLinksId === undefined) {
     state.editingProjectLinksId = null;
+  }
+  if (state.editingProjectId === undefined) {
+    state.editingProjectId = null;
+  }
+  if (state.editingProjectConfig === undefined) {
+    state.editingProjectConfig = null;
   }
 
   function getCheckedModalValues(name) {
@@ -157,6 +207,48 @@
       ? modalBox.querySelector('[data-edit-links-for]')
       : null;
     const editLinksProjectId = editPanel && editPanel.dataset ? String(editPanel.dataset.editLinksFor || '') : '';
+    const editProjectPanel = modalBox && typeof modalBox.querySelector === 'function'
+      ? modalBox.querySelector('[data-edit-project-for]')
+      : null;
+    const editPanelProjectId = editProjectPanel && editProjectPanel.dataset
+      ? String(editProjectPanel.dataset.editProjectFor || '')
+      : '';
+    const editStateID = state.editingProjectId ? String(state.editingProjectId) : '';
+    const modalHTML = modalBox && typeof modalBox.innerHTML === 'string' ? modalBox.innerHTML : '';
+    const hasEditorInDOM = Boolean(editStateID) && (
+      editPanelProjectId === editStateID ||
+      modalHTML.includes(`data-edit-project-for="${editStateID}"`)
+    );
+    const editProjectId = hasEditorInDOM ? editStateID : '';
+    let editProject = null;
+    if (editProjectId) {
+      const editNameEl = el('proj-edit-name');
+      const editPathEl = el('proj-edit-path');
+      const editMonoEl = el('proj-edit-mono');
+      const editAccentEl = el('proj-edit-accent');
+      const editCatEl = el('proj-edit-category');
+      const editTagsEl = el('proj-edit-tags');
+      const editPinnedEl = el('proj-edit-pinned');
+      const editErrEl = el('proj-edit-error');
+      const editConfigTomlEl = el('proj-edit-config-toml');
+      const editConfigErrEl = el('proj-edit-config-error');
+      editProject = {
+        projectId: editProjectId,
+        name: editNameEl ? String(editNameEl.value || '') : '',
+        path: editPathEl ? String(editPathEl.value || '') : '',
+        mono: editMonoEl ? String(editMonoEl.value || '') : '',
+        accent: editAccentEl ? String(editAccentEl.value || '') : '',
+        category: editCatEl ? String(editCatEl.value || '') : '',
+        tags: editTagsEl ? String(editTagsEl.value || '') : '',
+        pinned: editPinnedEl ? String(editPinnedEl.value || '') : '',
+        error: editErrEl ? String(editErrEl.textContent || '') : '',
+        links: getCheckedModalValues('proj-edit-link'),
+        planRounds: readRoundsControlSnapshot('proj-edit-plan-rounds', 'proj-edit-plan-rounds-custom'),
+        implRounds: readRoundsControlSnapshot('proj-edit-impl-rounds', 'proj-edit-impl-rounds-custom'),
+        configToml: editConfigTomlEl ? String(editConfigTomlEl.value || '') : null,
+        configError: editConfigErrEl ? String(editConfigErrEl.textContent || '') : ''
+      };
+    }
     return {
       name: nameEl ? String(nameEl.value || '') : '',
       path: pathEl ? String(pathEl.value || '') : '',
@@ -168,6 +260,8 @@
       defaultLinks: getCheckedModalValues('proj-add-default-link'),
       editLinksProjectId,
       editLinks: editLinksProjectId ? getCheckedModalValues('proj-edit-link') : null,
+      editProjectId,
+      editProject,
       activeId,
       selStart,
       selEnd
@@ -204,11 +298,66 @@
     for (const cb of cbs) {
       if (cb) cb.checked = linkSet.has(String(cb.value || '').trim());
     }
+
+    const editDraft = (
+      draft.editProject &&
+      typeof draft.editProject === 'object' &&
+      draft.editProjectId &&
+      state.editingProjectId &&
+      String(draft.editProjectId) === String(state.editingProjectId)
+    ) ? draft.editProject : null;
+    if (editDraft) {
+      const editNameEl = el('proj-edit-name');
+      const editPathEl = el('proj-edit-path');
+      const editMonoEl = el('proj-edit-mono');
+      const editAccentEl = el('proj-edit-accent');
+      const editCatEl = el('proj-edit-category');
+      const editTagsEl = el('proj-edit-tags');
+      const editPinnedEl = el('proj-edit-pinned');
+      const editErrEl = el('proj-edit-error');
+      if (editNameEl && typeof editDraft.name === 'string') editNameEl.value = editDraft.name;
+      if (editPathEl && typeof editDraft.path === 'string') editPathEl.value = editDraft.path;
+      if (editMonoEl && typeof editDraft.mono === 'string') editMonoEl.value = editDraft.mono;
+      if (editTagsEl && typeof editDraft.tags === 'string') editTagsEl.value = editDraft.tags;
+      if (editPinnedEl && typeof editDraft.pinned === 'string') editPinnedEl.value = editDraft.pinned;
+      if (editAccentEl && editDraft.accent) editAccentEl.value = editDraft.accent;
+      if (editCatEl && editDraft.category) editCatEl.value = editDraft.category;
+      if (editDraft.accent) syncModalSegGroup('proj-edit-accent', editDraft.accent);
+      if (editDraft.category) syncModalSegGroup('proj-edit-category', editDraft.category);
+      if (editErrEl && typeof editDraft.error === 'string') editErrEl.textContent = editDraft.error;
+
+      const editLinkSet = new Set(Array.isArray(editDraft.links) ? editDraft.links : []);
+      let editCbs = scope && typeof scope.querySelectorAll === 'function'
+        ? Array.from(scope.querySelectorAll('input[name="proj-edit-link"]'))
+        : [];
+      if (editCbs.length === 0 && scope !== document && typeof document.querySelectorAll === 'function') {
+        editCbs = Array.from(document.querySelectorAll('input[name="proj-edit-link"]'));
+      }
+      for (const cb of editCbs) {
+        if (cb) cb.checked = editLinkSet.has(String(cb.value || '').trim());
+      }
+
+      restoreRoundsControlSnapshot('proj-edit-plan-rounds', 'proj-edit-plan-rounds-custom', editDraft.planRounds);
+      restoreRoundsControlSnapshot('proj-edit-impl-rounds', 'proj-edit-impl-rounds-custom', editDraft.implRounds);
+
+      if (typeof editDraft.configToml === 'string') {
+        const editConfigTomlEl = el('proj-edit-config-toml');
+        if (editConfigTomlEl) editConfigTomlEl.value = editDraft.configToml;
+      }
+      if (typeof editDraft.configError === 'string') {
+        const editConfigErrEl = el('proj-edit-config-error');
+        if (editConfigErrEl) editConfigErrEl.textContent = editDraft.configError;
+      }
+    }
   }
 
-  async function refreshProjectsModalPreserveDraft() {
+  async function refreshProjectsModalPreserveDraft(opts) {
     if (state.modalKind !== 'projects') return;
     const draft = captureProjectsModalDraft();
+    if (opts && opts.dropEditDraft) {
+      draft.editProjectId = '';
+      draft.editProject = null;
+    }
     await AceLab.openModal('projects', { preserveDraft: draft });
   }
 
@@ -1645,6 +1794,8 @@
     state.modalKind = null;
     state.modalExtra = null;
     state.editingProjectLinksId = null;
+    state.editingProjectId = null;
+    state.editingProjectConfig = null;
     state.stopAllToken = null;
     state.paletteLoadSeq++;
     flowBuilder = null;
@@ -2105,12 +2256,167 @@
     }
   });
 
+  function buildProjectEditorHTML(p, projects, extra) {
+    const pid = String(p.id || '');
+    const preserveDraft = extra && extra.preserveDraft && typeof extra.preserveDraft === 'object'
+      ? extra.preserveDraft
+      : null;
+    const draftEdit = (
+      preserveDraft &&
+      preserveDraft.editProject &&
+      typeof preserveDraft.editProject === 'object' &&
+      preserveDraft.editProjectId &&
+      String(preserveDraft.editProjectId) === pid
+    ) ? preserveDraft.editProject : null;
+
+    const displayName = draftEdit && typeof draftEdit.name === 'string'
+      ? draftEdit.name
+      : String(p.display_name || '');
+    const rootPath = draftEdit && typeof draftEdit.path === 'string'
+      ? draftEdit.path
+      : String(p.root_path || '');
+    const mono = draftEdit && typeof draftEdit.mono === 'string'
+      ? draftEdit.mono
+      : String(p.monogram || '');
+    const tagsValue = draftEdit && typeof draftEdit.tags === 'string'
+      ? draftEdit.tags
+      : (Array.isArray(p.capability_tags) ? p.capability_tags.join(', ') : '');
+    const pinnedValue = draftEdit && typeof draftEdit.pinned === 'string'
+      ? draftEdit.pinned
+      : (p.pinned_rank === null || p.pinned_rank === undefined ? '' : String(p.pinned_rank));
+    const accent = draftEdit && draftEdit.accent
+      ? String(draftEdit.accent)
+      : String(p.accent_token || 'aqua');
+    const category = draftEdit && draftEdit.category
+      ? String(draftEdit.category)
+      : String(p.category_glyph || 'app');
+
+    const defaultLinks = Array.isArray(p.default_linked_project_ids)
+      ? p.default_linked_project_ids.filter(Boolean)
+      : [];
+    const linkedSet = draftEdit && Array.isArray(draftEdit.links)
+      ? new Set(draftEdit.links)
+      : new Set(defaultLinks);
+    const otherProjects = projects.filter((other) => other && other.id !== pid);
+    const checksHTML = otherProjects.length > 0
+      ? otherProjects.map((other) => `<label class="modal-check-row"><input type="checkbox" name="proj-edit-link" value="${esc(other.id)}"${linkedSet.has(other.id) ? ' checked' : ''} />${monogramHTML(other.monogram, other.accent_token)}<span>${esc(other.display_name)}</span></label>`).join('')
+      : `<div class="row-sub">${esc(tr('projects.no_other_projects', 'No other projects available to link.'))}</div>`;
+
+    const planOverride = (p.plan_swarm_review_rounds === null || p.plan_swarm_review_rounds === undefined)
+      ? null
+      : p.plan_swarm_review_rounds;
+    const implOverride = (p.impl_swarm_review_rounds === null || p.impl_swarm_review_rounds === undefined)
+      ? null
+      : p.impl_swarm_review_rounds;
+
+    const cfg = state.editingProjectConfig && state.editingProjectConfig.projectId === pid
+      ? state.editingProjectConfig
+      : null;
+    let configMetaText = tr('projects.config_not_loaded', 'Load to inspect or edit .ace/project.toml.');
+    if (cfg && cfg.loading) {
+      configMetaText = tr('projects.config_loading', 'Loading config…');
+    } else if (cfg && cfg.loaded) {
+      const cfgHint = cfg.exists
+        ? tr('projects.config_exists_hint', 'Existing .ace/project.toml loaded.')
+        : tr('projects.config_missing_hint', 'No .ace/project.toml yet. Saving will create it.');
+      const cfgPath = String(cfg.path || '');
+      configMetaText = cfgPath ? `${cfgPath} — ${cfgHint}` : cfgHint;
+    }
+    let configBodyHTML = '';
+    if (cfg && cfg.loaded) {
+      const rawToml = draftEdit && typeof draftEdit.configToml === 'string'
+        ? draftEdit.configToml
+        : String(cfg.rawToml || '');
+      configBodyHTML = `<textarea class="modal-input modal-textarea proj-edit-config-toml" id="proj-edit-config-toml" spellcheck="false" placeholder="${esc(tr('projects.config_placeholder', '# .ace/project.toml'))}">${esc(rawToml)}</textarea>
+        <div class="btn-row">
+          <button type="button" class="btn primary sm" id="proj-edit-config-save" data-action="save-project-config" data-project-id="${esc(pid)}">${ico('save', 14)}<span>${esc(tr('projects.config_save_btn', 'Save config'))}</span></button>
+        </div>`;
+    }
+    const configErrorText = cfg && cfg.error ? String(cfg.error) : '';
+    const configSectionHTML = `<div class="proj-mgr-config">
+      <div class="menu-section-label">${esc(tr('projects.config_section', 'Repository config (.ace/project.toml)'))}</div>
+      <div class="btn-row">
+        <button type="button" class="btn ghost sm" data-action="load-project-config" data-project-id="${esc(pid)}" aria-expanded="${cfg && cfg.loaded ? 'true' : 'false'}">${ico(cfg && cfg.loaded ? 'refresh' : 'folder', 16)}<span>${esc(cfg && cfg.loaded ? tr('projects.config_reload_btn', 'Reload config') : tr('projects.config_load_btn', 'Load config'))}</span></button>
+      </div>
+      <div class="proj-edit-config-meta"><span class="row-sub">${esc(configMetaText)}</span></div>
+      ${configBodyHTML}
+      <div class="row-sub modal-error" id="proj-edit-config-error" role="alert">${esc(configErrorText)}</div>
+    </div>`;
+
+    const cancelLabel = tr('modal.cancel', tr('common.cancel', 'Cancel'));
+    return `<div class="proj-mgr-editor" data-edit-project-for="${esc(pid)}">
+      <div class="proj-mgr-editor-body" style="display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--hairline);">
+        <div class="proj-mgr-head"><strong>${esc(tr('projects.edit_title', 'Edit Project'))}</strong><span class="row-sub">(${esc(pid)})</span></div>
+        <label class="row-sub" for="proj-edit-name">${esc(tr('projects.name_label', 'Display name'))}</label>
+        <input type="text" class="modal-input" id="proj-edit-name" value="${esc(displayName)}" placeholder="${esc(tr('projects.name_placeholder', 'e.g. My App'))}" autocomplete="off" required />
+        <label class="row-sub" for="proj-edit-path">${esc(tr('projects.path_label', 'Root path'))}</label>
+        <input type="text" class="modal-input" id="proj-edit-path" value="${esc(rootPath)}" placeholder="${esc(tr('projects.path_placeholder', '/path/to/workspace/repo'))}" autocomplete="off" required />
+        <div class="proj-mgr-grid">
+          <div>
+            <label class="row-sub" for="proj-edit-mono">${esc(tr('projects.monogram_label', 'Monogram (2–3 letters)'))}</label>
+            <input type="text" class="modal-input" id="proj-edit-mono" value="${esc(mono)}" placeholder="${esc(tr('projects.mono_placeholder', 'auto-derived'))}" maxlength="3" autocomplete="off" />
+          </div>
+          <div>
+            <label class="row-sub" for="proj-edit-pinned">${esc(tr('projects.pinned_label', 'Pinned rank (optional)'))}</label>
+            <input type="number" class="modal-input" id="proj-edit-pinned" value="${esc(pinnedValue)}" placeholder="${esc(tr('projects.pinned_placeholder', 'e.g. 1'))}" step="1" inputmode="numeric" autocomplete="off" />
+          </div>
+          <div>
+            <div class="row-sub" id="proj-edit-accent-label">${esc(tr('projects.accent_label', 'Accent color'))}</div>
+            <input type="hidden" id="proj-edit-accent" value="${esc(accent)}" />
+            <div class="seg-group proj-add-seg-group" role="radiogroup" aria-labelledby="proj-edit-accent-label" data-seg-for="proj-edit-accent">${projectSegButtonsHTML('proj-edit-accent', PROJECT_ACCENT_OPTIONS, accent)}</div>
+          </div>
+          <div>
+            <div class="row-sub" id="proj-edit-category-label">${esc(tr('projects.category_label', 'Category'))}</div>
+            <input type="hidden" id="proj-edit-category" value="${esc(category)}" />
+            <div class="seg-group proj-add-seg-group" role="radiogroup" aria-labelledby="proj-edit-category-label" data-seg-for="proj-edit-category">${projectSegButtonsHTML('proj-edit-category', PROJECT_CATEGORY_OPTIONS, category)}</div>
+          </div>
+        </div>
+        <label class="row-sub" for="proj-edit-tags">${esc(tr('projects.tags_label', 'Capability tags (comma-separated)'))}</label>
+        <input type="text" class="modal-input" id="proj-edit-tags" value="${esc(tagsValue)}" placeholder="${esc(tr('projects.tags_placeholder', 'e.g. go, web, cli'))}" autocomplete="off" />
+        <div class="menu-section-label">${esc(tr('projects.default_links_label', 'Default linked projects'))}</div>
+        <div class="popover-checks-wrap">${checksHTML}</div>
+        <div class="proj-add-rounds">
+          <div class="menu-section-label">${esc(tr('projects.rounds.hint', 'Optional. Inherit follows global or session settings. 0 skips, -1 repeats until 0 findings.'))}</div>
+          <div class="row-sub">${esc(tr('projects.rounds.plan_label', 'Plan Swarm review rounds'))}</div>
+          ${renderProjectRoundsControl('plan', planOverride, {
+            controlId: 'proj-edit-plan-rounds',
+            customInputId: 'proj-edit-plan-rounds-custom',
+            attrKey: 'data-project-edit-rounds',
+            customAttrKey: 'data-project-edit-rounds-custom',
+            projectId: pid
+          })}
+          <div class="row-sub">${esc(tr('projects.rounds.impl_label', 'Implementation Swarm review rounds'))}</div>
+          ${renderProjectRoundsControl('impl', implOverride, {
+            controlId: 'proj-edit-impl-rounds',
+            customInputId: 'proj-edit-impl-rounds-custom',
+            attrKey: 'data-project-edit-rounds',
+            customAttrKey: 'data-project-edit-rounds-custom',
+            projectId: pid
+          })}
+        </div>
+        ${configSectionHTML}
+        <div class="row-sub modal-error" id="proj-edit-error" role="alert"></div>
+        <div class="btn-row modal-foot">
+          <button type="button" class="btn ghost" data-action="toggle-project-edit" data-project-id="${esc(pid)}">${esc(cancelLabel)}</button>
+          <button type="button" class="btn primary" id="proj-edit-save" data-action="save-project-edit" data-project-id="${esc(pid)}">${ico('check', 14)}<span>${esc(tr('projects.save_edit_btn', 'Save changes'))}</span></button>
+        </div>
+      </div>
+    </div>`;
+  }
+
   AceLab.registerModal('projects', {
     wide: true,
     render: (extra) => {
       const projects = orderedProjects();
       if (state.editingProjectLinksId && !projects.some((p) => p && p.id === state.editingProjectLinksId)) {
         state.editingProjectLinksId = null;
+      }
+      if (state.editingProjectId && !projects.some((p) => p && p.id === state.editingProjectId)) {
+        state.editingProjectId = null;
+        state.editingProjectConfig = null;
+      }
+      if (state.editingProjectConfig && state.editingProjectConfig.projectId !== state.editingProjectId) {
+        state.editingProjectConfig = null;
       }
       const preserveLinks = new Set(
         extra && extra.preserveDraft && Array.isArray(extra.preserveDraft.defaultLinks)
@@ -2134,6 +2440,7 @@
             : p.impl_swarm_review_rounds;
           const roundsBadgeHTML = buildProjectRoundsBadgeHTML(planOverride, implOverride);
           const isEditingLinks = state.editingProjectLinksId === p.id;
+          const isEditing = state.editingProjectId === p.id;
           let editLinksPanel = '';
           if (isEditingLinks) {
             const preserveEditLinks = (
@@ -2186,6 +2493,7 @@
               ${linksHTML}
             </div>
             <div class="btn-row">
+              <button type="button" class="btn ghost sm" data-action="toggle-project-edit" data-project-id="${esc(p.id)}" aria-expanded="${isEditing ? 'true' : 'false'}">${ico('sliders', 16)}<span>${esc(tr('projects.edit_btn', 'Edit'))}</span></button>
               <button type="button" class="btn ghost sm" data-action="toggle-project-links" data-project-id="${esc(p.id)}" aria-expanded="${isEditingLinks ? 'true' : 'false'}">${ico('link', 16)}<span>${esc(tr('projects.links_btn', 'Links'))}</span></button>
               <button type="button" class="btn soft-red sm" data-action="delete-project" data-project-id="${esc(p.id)}" data-armed="0">${ico('trash', 16)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span></button>
             </div>
@@ -2198,8 +2506,14 @@
           <div class="popover-checks-wrap">${projects.map((p) => `<label class="modal-check-row"><input type="checkbox" name="proj-add-default-link" value="${esc(p.id)}"${preserveLinks.has(p.id) ? ' checked' : ''} />${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)}</span></label>`).join('')}</div>`
         : '';
 
+      const editingProject = state.editingProjectId
+        ? projects.find((p) => p && p.id === state.editingProjectId)
+        : null;
+      const editorHTML = editingProject ? buildProjectEditorHTML(editingProject, projects, extra) : '';
+
       return `<div class="modal-title" id="modal-title-heading"><span>${esc(tr('projects.manage_title', 'Manage Projects'))}</span>${modalCloseBtnHTML()}</div>
         <div class="proj-mgr-list">${rowsHTML}</div>
+        ${editorHTML}
         <div class="proj-mgr-form">
           <div class="menu-section-label">${esc(tr('projects.add_title', 'Add Project'))}</div>
           <label class="row-sub" for="proj-add-name">${esc(tr('projects.name_label', 'Display name'))}</label>
@@ -2289,6 +2603,18 @@
     }
     if (kind !== 'projects') {
       state.editingProjectLinksId = null;
+      state.editingProjectId = null;
+      state.editingProjectConfig = null;
+    } else if (openOpts.editProjectId) {
+      const editID = String(openOpts.editProjectId || '').trim();
+      if (editID !== state.editingProjectId) {
+        state.editingProjectConfig = null;
+      }
+      state.editingProjectId = editID || null;
+      if (state.editingProjectId) state.editingProjectLinksId = null;
+    } else if (!openOpts.preserveDraft) {
+      state.editingProjectId = null;
+      state.editingProjectConfig = null;
     }
     state.modalKind = kind;
     state.modalExtra = extra || null;
@@ -2839,10 +3165,299 @@
         if (submitBtn) submitBtn.disabled = false;
       });
     },
+    'toggle-project-edit': (target) => {
+      const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
+      if (!projectID) return;
+      const switching = Boolean(state.editingProjectId && state.editingProjectId !== projectID);
+      const next = state.editingProjectId === projectID ? null : projectID;
+      state.editingProjectId = next;
+      state.editingProjectConfig = null;
+      if (next) state.editingProjectLinksId = null;
+      if (state.modalKind === 'projects') {
+        refreshProjectsModalPreserveDraft(switching ? { dropEditDraft: true } : undefined)
+          .catch((err) => showToast(err.message, true));
+      } else {
+        AceLab.openModal('projects').catch((err) => showToast(err.message, true));
+      }
+    },
+    'save-project-edit': (target) => {
+      const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
+      if (!projectID || savingProjectEdits.has(projectID)) return;
+      const errNode = el('proj-edit-error');
+      if (errNode) errNode.textContent = '';
+      const existing = projectByID(projectID);
+      if (!existing) {
+        const msg = tr('projects.edit_error', 'Failed to update project');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      const readVal = (node, fallback) => (
+        node ? String(node.value === undefined || node.value === null ? '' : node.value) : fallback
+      );
+      const nameEl = el('proj-edit-name');
+      const pathEl = el('proj-edit-path');
+      const monoEl = el('proj-edit-mono');
+      const accentEl = el('proj-edit-accent');
+      const catEl = el('proj-edit-category');
+      const tagsEl = el('proj-edit-tags');
+      const pinnedEl = el('proj-edit-pinned');
+
+      const displayName = readVal(nameEl, existing.display_name || '').trim();
+      const rootPath = readVal(pathEl, existing.root_path || '').trim();
+      if (!displayName || !rootPath) {
+        const msg = tr('projects.err_name_path_required', 'Display name and root path are required.');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      const monogram = readVal(monoEl, existing.monogram || '').trim().toUpperCase();
+      if (!monogram || !/^[A-Z]{2,3}$/.test(monogram) || monogram === 'GN') {
+        const msg = tr('projects.err_invalid_monogram', 'Monogram must be 2–3 uppercase letters (excluding GN).');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      const pinnedRaw = readVal(
+        pinnedEl,
+        existing.pinned_rank !== null && existing.pinned_rank !== undefined ? String(existing.pinned_rank) : ''
+      ).trim();
+      let pinnedVal = null;
+      if (pinnedRaw !== '') {
+        const parsedRank = /^-?\d+$/.test(pinnedRaw) ? Number(pinnedRaw) : NaN;
+        if (!Number.isSafeInteger(parsedRank) || parsedRank < -2147483648 || parsedRank > 2147483647) {
+          const msg = tr('projects.err_invalid_pinned', 'Pinned rank must be a whole number (e.g. 1).');
+          if (errNode) errNode.textContent = msg;
+          showToast(msg, true);
+          return;
+        }
+        pinnedVal = parsedRank;
+      }
+      const planRes = readRoundsValueFromControls('proj-edit-plan-rounds', 'proj-edit-plan-rounds-custom');
+      const implRes = readRoundsValueFromControls('proj-edit-impl-rounds', 'proj-edit-impl-rounds-custom');
+      if (!planRes.ok || !implRes.ok) {
+        const msg = tr('settings.swarm_rounds.invalid', 'Enter -1 (unlimited) or a whole number between 0 and 50.');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+
+      const accent = readVal(accentEl, existing.accent_token || 'aqua').trim() || existing.accent_token || 'aqua';
+      const category = readVal(catEl, existing.category_glyph || 'app').trim() || existing.category_glyph || 'app';
+      const tagsRaw = readVal(
+        tagsEl,
+        Array.isArray(existing.capability_tags) ? existing.capability_tags.join(', ') : ''
+      );
+      const capabilityTags = tagsRaw
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+      const linked = Array.from(new Set(
+        getCheckedModalValues('proj-edit-link').filter((id) => id && id !== projectID)
+      ));
+
+      const payload = {
+        display_name: displayName,
+        accent_token: accent,
+        category_glyph: category,
+        capability_tags: capabilityTags,
+        pinned_rank: pinnedVal,
+        default_linked_project_ids: linked,
+        plan_swarm_review_rounds: planRes.value,
+        impl_swarm_review_rounds: implRes.value
+      };
+      if (monogram) payload.monogram = monogram;
+      if (rootPath !== String(existing.root_path || '').trim()) {
+        payload.root_path = rootPath;
+      }
+      savingProjectEdits.add(projectID);
+      if (target) target.disabled = true;
+      apiFetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+        method: 'PATCH',
+        json: payload
+      }).then((res) => {
+        if (res && Array.isArray(res.projects)) {
+          state.projects = res.projects;
+        } else if (res && res.project && res.project.id) {
+          state.projects = (Array.isArray(state.projects) ? state.projects : [])
+            .map((p) => (p && p.id === res.project.id ? res.project : p));
+        } else {
+          state.projects = (Array.isArray(state.projects) ? state.projects : [])
+            .map((p) => (p && p.id === projectID
+              ? Object.assign({}, p, {
+                display_name: displayName,
+                monogram: monogram || p.monogram,
+                root_path: rootPath,
+                accent_token: accent,
+                category_glyph: category,
+                capability_tags: capabilityTags,
+                pinned_rank: pinnedVal,
+                default_linked_project_ids: linked,
+                plan_swarm_review_rounds: planRes.value,
+                impl_swarm_review_rounds: implRes.value
+              })
+              : p));
+        }
+        if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+        if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+        if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
+          AceLab.renderSettingsView();
+        }
+        showToast(tr('projects.saved_toast', 'Project updated'));
+        if (state.editingProjectId === projectID) {
+          state.editingProjectId = null;
+          state.editingProjectConfig = null;
+        }
+        if (state.modalKind === 'projects') {
+          refreshProjectsModalPreserveDraft().catch((err) => showToast(err.message, true));
+        }
+      }).catch((err) => {
+        const code = err && err.code ? String(err.code) : '';
+        let msg = '';
+        if (code === 'project_busy') {
+          msg = tr('projects.err_busy_root_path', 'Cannot change the root path while this project is busy (active sessions or managed worktrees).');
+        } else if (code === 'monogram_conflict') {
+          msg = tr('projects.err_monogram_conflict', 'That monogram is already used by another project.');
+        } else {
+          msg = (err && err.message) || tr('projects.edit_error', 'Failed to update project');
+        }
+        if (state.editingProjectId === projectID) {
+          const liveErr = el('proj-edit-error');
+          if (liveErr) liveErr.textContent = msg;
+        }
+        showToast(msg, true);
+      }).finally(() => {
+        savingProjectEdits.delete(projectID);
+        const liveSaveBtn = el('proj-edit-save');
+        const liveSaveBtnPid = liveSaveBtn && liveSaveBtn.dataset
+          ? String(liveSaveBtn.dataset.projectId || '').trim()
+          : '';
+        if (liveSaveBtn && liveSaveBtnPid === projectID) liveSaveBtn.disabled = false;
+      });
+    },
+    'load-project-config': (target) => {
+      const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
+      if (!projectID) return;
+      if (state.editingProjectId !== projectID) return;
+      const prev = state.editingProjectConfig && state.editingProjectConfig.projectId === projectID
+        ? state.editingProjectConfig
+        : null;
+      if (prev && prev.loading) return;
+      const reloading = Boolean(prev && prev.loaded);
+      let prevToml = '';
+      if (reloading) {
+        const liveTomlEl = el('proj-edit-config-toml');
+        prevToml = liveTomlEl
+          ? String(liveTomlEl.value === undefined || liveTomlEl.value === null ? '' : liveTomlEl.value)
+          : String(prev.rawToml || '');
+      }
+      const seq = ++projectConfigLoadSeq;
+      state.editingProjectConfig = {
+        projectId: projectID,
+        loaded: reloading,
+        loading: true,
+        exists: reloading ? Boolean(prev.exists) : false,
+        path: reloading ? String(prev.path || '') : '',
+        rawToml: reloading ? prevToml : '',
+        error: '',
+        seq
+      };
+      if (state.modalKind === 'projects') {
+        refreshProjectsModalPreserveDraft().catch(() => {});
+      }
+      apiFetch(`/api/v1/projects/${encodeURIComponent(projectID)}/config`, { method: 'GET' }).then((res) => {
+        const cur = state.editingProjectConfig;
+        if (!cur || cur.seq !== seq || cur.projectId !== projectID || state.editingProjectId !== projectID) return;
+        state.editingProjectConfig = {
+          projectId: projectID,
+          loaded: true,
+          loading: false,
+          exists: Boolean(res && res.exists),
+          path: String((res && res.path) || ''),
+          rawToml: String((res && res.raw_toml) || ''),
+          error: '',
+          seq
+        };
+        if (state.modalKind === 'projects') {
+          refreshProjectsModalPreserveDraft().catch((err) => showToast(err.message, true));
+        }
+      }).catch((err) => {
+        const cur = state.editingProjectConfig;
+        if (!cur || cur.seq !== seq || cur.projectId !== projectID || state.editingProjectId !== projectID) return;
+        const msg = (err && err.message) || tr('projects.config_load_error', 'Failed to load repository config');
+        state.editingProjectConfig = {
+          projectId: projectID,
+          loaded: reloading,
+          loading: false,
+          exists: reloading ? Boolean(prev.exists) : false,
+          path: reloading ? String(prev.path || '') : '',
+          rawToml: reloading ? prevToml : '',
+          error: msg,
+          seq
+        };
+        if (state.modalKind === 'projects') {
+          refreshProjectsModalPreserveDraft().catch(() => {});
+        }
+        showToast(msg, true);
+      });
+    },
+    'save-project-config': (target) => {
+      const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
+      if (!projectID || savingProjectConfigs.has(projectID)) return;
+      const errNode = el('proj-edit-config-error');
+      if (errNode) errNode.textContent = '';
+      const tomlEl = el('proj-edit-config-toml');
+      const rawToml = tomlEl ? String(tomlEl.value || '') : '';
+      savingProjectConfigs.add(projectID);
+      if (target) target.disabled = true;
+      apiFetch(`/api/v1/projects/${encodeURIComponent(projectID)}/config`, {
+        method: 'PUT',
+        json: { raw_toml: rawToml }
+      }).then((res) => {
+        if (state.editingProjectConfig && state.editingProjectConfig.projectId === projectID) {
+          const savedSeq = ++projectConfigLoadSeq;
+          state.editingProjectConfig = {
+            projectId: projectID,
+            loaded: true,
+            loading: false,
+            exists: res && res.exists !== undefined ? Boolean(res.exists) : true,
+            path: String((res && res.path) || state.editingProjectConfig.path || ''),
+            rawToml: String((res && res.raw_toml !== undefined ? res.raw_toml : rawToml) || ''),
+            error: '',
+            seq: savedSeq
+          };
+        }
+        showToast(tr('projects.config_saved_toast', 'Repository config saved'));
+        if (state.modalKind === 'projects') {
+          refreshProjectsModalPreserveDraft().catch((err) => showToast(err.message, true));
+        }
+      }).catch((err) => {
+        const msg = (err && err.message) || tr('projects.config_error', 'Failed to update repository config');
+        if (state.editingProjectConfig && state.editingProjectConfig.projectId === projectID) {
+          state.editingProjectConfig.error = msg;
+        }
+        if (state.editingProjectId === projectID) {
+          const liveErr = el('proj-edit-config-error');
+          if (liveErr) liveErr.textContent = msg;
+        }
+        showToast(msg, true);
+      }).finally(() => {
+        savingProjectConfigs.delete(projectID);
+        const liveSaveBtn = el('proj-edit-config-save');
+        const liveSaveBtnPid = liveSaveBtn && liveSaveBtn.dataset
+          ? String(liveSaveBtn.dataset.projectId || '').trim()
+          : '';
+        if (liveSaveBtn && liveSaveBtnPid === projectID) liveSaveBtn.disabled = false;
+      });
+    },
     'toggle-project-links': (target) => {
       const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
       if (!projectID) return;
       state.editingProjectLinksId = state.editingProjectLinksId === projectID ? null : projectID;
+      if (state.editingProjectLinksId) {
+        state.editingProjectId = null;
+        state.editingProjectConfig = null;
+      }
       if (state.modalKind === 'projects') {
         refreshProjectsModalPreserveDraft().catch((err) => showToast(err.message, true));
       } else {
@@ -2972,6 +3587,10 @@
         }
         if (state.editingProjectLinksId === projectID) {
           state.editingProjectLinksId = null;
+        }
+        if (state.editingProjectId === projectID) {
+          state.editingProjectId = null;
+          state.editingProjectConfig = null;
         }
         let filterReset = false;
         if (

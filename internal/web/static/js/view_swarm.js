@@ -189,15 +189,20 @@
 
   function localizedPresetKind(preset, kind) {
     const presetRaw = String(preset || '').trim();
-    const kindRaw = String(kind || 'custom').trim();
+    const kindInput = String(kind || '').trim();
+    const kindRaw = kindInput || (presetRaw ? '' : 'custom');
     const presetNorm = presetRaw.toLowerCase();
     const kindNorm = kindRaw.toLowerCase();
     const presetDisp = presetRaw ? tr(`swarm.preset.${presetNorm}`, presetRaw) : '';
     const kindDisp = kindRaw ? tr(`swarm.kind.${kindNorm}`, kindRaw) : '';
-    if (presetRaw && presetNorm !== kindNorm) {
-      return `${presetDisp} · ${kindDisp}`;
-    }
-    return presetDisp || kindDisp;
+    if (!kindRaw) return presetDisp;
+    if (!presetRaw) return kindDisp;
+    const redundantKind = presetNorm === kindNorm
+      || presetNorm.endsWith('_' + kindNorm)
+      || presetNorm.startsWith(kindNorm + '_')
+      || Boolean(presetDisp && kindDisp && presetDisp.toLowerCase().includes(kindDisp.toLowerCase()));
+    if (redundantKind) return presetDisp || kindDisp;
+    return `${presetDisp} · ${kindDisp}`;
   }
 
   function parseJSONObj(raw) {
@@ -1040,7 +1045,7 @@
     AceLab.openPopover('swarm-history', buildSwarmHistoryMenuHTML(s), {
       anchorEl: anchor,
       placement: 'bottom-start',
-      width: 360,
+      width: 420,
       role: 'menu'
     });
   }
