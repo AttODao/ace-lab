@@ -20839,3 +20839,503 @@ func TestRewindNonPreviewModesClearPlanSwarmCredit(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionDraftInputTombstoneAPI(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.bus.Subscribe(64)
+	defer sub.Close()
+
+	drainDraftEvents := func() []map[string]any {
+		t.Helper()
+		var out []map[string]any
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind != "drafts_updated" {
+					continue
+				}
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(ev.Payload), &payload); err != nil {
+					t.Fatalf("decode drafts_updated payload: %v", err)
+				}
+				out = append(out, payload)
+			default:
+				return out
+			}
+		}
+	}
+	getSessionInputs := func(path string) map[string]sharedSessionInputView {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodGet, path, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		var resp struct {
+			SessionInputs map[string]sharedSessionInputView `json:"session_inputs"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return resp.SessionInputs
+	}
+	drainDraftEvents()
+
+	// 1. Malformed updated_at query values are rejected with 400 and no drafts_updated broadcast.
+	for _, bad := range []string{"abc", "0", "-5", "1.5", "1e3", "999999999999999999999999"} {
+		st, raw := env.doJSON(http.MethodDelete, "/api/v1/drafts/sessions/sess-bad?updated_at="+bad, nil)
+		if st != http.StatusBadRequest {
+			t.Fatalf("DELETE updated_at=%q status=%d body=%s, want 400", bad, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+		if evs := drainDraftEvents(); len(evs) != 0 {
+			t.Fatalf("DELETE updated_at=%q emitted drafts_updated events: %+v", bad, evs)
+		}
+	}
+
+	// 2. Live draft round-trips through /api/v1/drafts and /api/v1/bootstrap.
+	const sid = "sess-draft-api"
+	st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+		"text":             "hello draft",
+		"updated_at":       2000,
+		"source_client_id": "tab-a",
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"input"`) {
+		t.Fatalf("PUT live draft status=%d body=%s", st, string(raw))
+	}
+	evs := drainDraftEvents()
+	if len(evs) != 1 || evs[0]["op"] != "upsert" || evs[0]["session_id"] != sid || evs[0]["source_client_id"] != "tab-a" {
+		t.Fatalf("PUT live draft events = %+v, want one upsert", evs)
+	}
+	if view, ok := getSessionInputs("/api/v1/drafts")[sid]; !ok || view.Text != "hello draft" || view.UpdatedAt != 2000 {
+		t.Fatalf("GET /api/v1/drafts session_inputs = (%+v, %v), want hello draft at 2000", view, ok)
+	}
+	if view, ok := getSessionInputs("/api/v1/bootstrap")[sid]; !ok || view.Text != "hello draft" {
+		t.Fatalf("GET /api/v1/bootstrap session_inputs = (%+v, %v), want hello draft", view, ok)
+	}
+
+	// 3. Stale DELETE (updated_at older than row) is rejected with stale=true and no broadcast.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/drafts/sessions/"+sid+"?updated_at=1500&source_client_id=tab-a", nil)
+	if st != http.StatusOK {
+		t.Fatalf("stale DELETE status=%d body=%s, want 200", st, string(raw))
+	}
+	type deleteInputResp struct {
+		Deleted   bool   `json:"deleted"`
+		SessionID string `json:"session_id"`
+		UpdatedAt int64  `json:"updated_at"`
+		Stale     bool   `json:"stale"`
+	}
+	var deleteResp deleteInputResp
+	if err := json.Unmarshal(raw, &deleteResp); err != nil {
+		t.Fatalf("decode stale DELETE response: %v", err)
+	}
+	if deleteResp.Deleted || !deleteResp.Stale || deleteResp.UpdatedAt != 2000 || deleteResp.SessionID != sid {
+		t.Fatalf("stale DELETE response = %+v, want deleted=false stale=true updated_at=2000", deleteResp)
+	}
+	if evs := drainDraftEvents(); len(evs) != 0 {
+		t.Fatalf("stale DELETE emitted drafts_updated events: %+v", evs)
+	}
+	if _, ok := getSessionInputs("/api/v1/drafts")[sid]; !ok {
+		t.Fatal("stale DELETE removed live draft")
+	}
+
+	// 4. DELETE with updated_at tombstone removes the draft from drafts and bootstrap.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/drafts/sessions/"+sid+"?updated_at=3000&source_client_id=tab-a", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE updated_at=3000 status=%d body=%s, want 200", st, string(raw))
+	}
+	deleteResp = deleteInputResp{}
+	if err := json.Unmarshal(raw, &deleteResp); err != nil {
+		t.Fatalf("decode DELETE response: %v", err)
+	}
+	if !deleteResp.Deleted || deleteResp.Stale || deleteResp.UpdatedAt != 3000 || deleteResp.SessionID != sid {
+		t.Fatalf("DELETE response = %+v, want deleted=true stale=false updated_at=3000", deleteResp)
+	}
+	evs = drainDraftEvents()
+	if len(evs) != 1 || evs[0]["op"] != "delete" || evs[0]["session_id"] != sid || evs[0]["source_client_id"] != "tab-a" {
+		t.Fatalf("DELETE events = %+v, want one delete broadcast", evs)
+	}
+	if got, ok := evs[0]["updated_at"].(float64); !ok || got != 3000 {
+		t.Fatalf("DELETE broadcast updated_at = %v, want 3000", evs[0]["updated_at"])
+	}
+	if _, ok := getSessionInputs("/api/v1/drafts")[sid]; ok {
+		t.Fatal("tombstoned draft still present in /api/v1/drafts")
+	}
+	if _, ok := getSessionInputs("/api/v1/bootstrap")[sid]; ok {
+		t.Fatal("tombstoned draft still present in /api/v1/bootstrap")
+	}
+
+	// 5. Stale PUTs (< and == tombstone ts) return stale=true, emit zero events, and never resurrect the draft.
+	for _, ts := range []int64{2500, 3000} {
+		st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+			"text":             "stale resurrection",
+			"updated_at":       ts,
+			"source_client_id": "tab-b",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("stale PUT ts=%d status=%d body=%s, want 200", ts, st, string(raw))
+		}
+		var putResp struct {
+			SessionID string                  `json:"session_id"`
+			Stale     bool                    `json:"stale"`
+			Input     *sharedSessionInputView `json:"input"`
+		}
+		if err := json.Unmarshal(raw, &putResp); err != nil {
+			t.Fatalf("decode stale PUT ts=%d response: %v", ts, err)
+		}
+		if !putResp.Stale || putResp.Input != nil {
+			t.Fatalf("stale PUT ts=%d response = %+v, want stale=true input=null", ts, putResp)
+		}
+		if evs := drainDraftEvents(); len(evs) != 0 {
+			t.Fatalf("stale PUT ts=%d emitted drafts_updated events: %+v", ts, evs)
+		}
+	}
+	if _, ok := getSessionInputs("/api/v1/drafts")[sid]; ok {
+		t.Fatal("stale PUT resurrected draft in /api/v1/drafts")
+	}
+	if _, ok := getSessionInputs("/api/v1/bootstrap")[sid]; ok {
+		t.Fatal("stale PUT resurrected draft in /api/v1/bootstrap")
+	}
+
+	// 6. Newer PUT (> tombstone ts) supersedes the tombstone.
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+		"text":             "newer draft",
+		"updated_at":       3001,
+		"source_client_id": "tab-b",
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"input"`) {
+		t.Fatalf("newer PUT status=%d body=%s, want 200 input", st, string(raw))
+	}
+	evs = drainDraftEvents()
+	if len(evs) != 1 || evs[0]["op"] != "upsert" || evs[0]["session_id"] != sid {
+		t.Fatalf("newer PUT events = %+v, want one upsert", evs)
+	}
+	if view, ok := getSessionInputs("/api/v1/drafts")[sid]; !ok || view.Text != "newer draft" || view.UpdatedAt != 3001 {
+		t.Fatalf("GET /api/v1/drafts after newer PUT = (%+v, %v), want newer draft at 3001", view, ok)
+	}
+
+	// 7. Empty PUT tombstones the row and rejects stale follow-ups.
+	const sid2 = "sess-draft-empty-put"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid2, map[string]any{
+		"text":       "will be emptied",
+		"updated_at": 4000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PUT sid2 draft status=%d body=%s", st, string(raw))
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid2, map[string]any{
+		"text":       "",
+		"updated_at": 5000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("empty PUT status=%d body=%s, want 200", st, string(raw))
+	}
+	var emptyPutResp struct {
+		Deleted   bool  `json:"deleted"`
+		UpdatedAt int64 `json:"updated_at"`
+		Stale     bool  `json:"stale"`
+	}
+	if err := json.Unmarshal(raw, &emptyPutResp); err != nil {
+		t.Fatalf("decode empty PUT response: %v", err)
+	}
+	if !emptyPutResp.Deleted || emptyPutResp.Stale || emptyPutResp.UpdatedAt != 5000 {
+		t.Fatalf("empty PUT response = %+v, want deleted=true stale=false updated_at=5000", emptyPutResp)
+	}
+	var emptyPutRaw map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &emptyPutRaw); err != nil {
+		t.Fatalf("decode empty PUT raw response: %v", err)
+	}
+	if rawStale, ok := emptyPutRaw["stale"]; !ok || string(rawStale) != "false" {
+		t.Fatalf("empty PUT raw stale field = %q (present=%v), want explicit false; body=%s", string(rawStale), ok, string(raw))
+	}
+	evs = drainDraftEvents()
+	if len(evs) != 1 || evs[0]["op"] != "delete" || evs[0]["session_id"] != sid2 {
+		t.Fatalf("empty PUT events = %+v, want one delete broadcast", evs)
+	}
+	if _, ok := getSessionInputs("/api/v1/drafts")[sid2]; ok {
+		t.Fatal("empty PUT left draft visible in /api/v1/drafts")
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/drafts/sessions/"+sid2+"?updated_at=4999", nil)
+	if st != http.StatusOK {
+		t.Fatalf("stale DELETE after empty PUT status=%d body=%s", st, string(raw))
+	}
+	deleteResp = deleteInputResp{}
+	if err := json.Unmarshal(raw, &deleteResp); err != nil {
+		t.Fatalf("decode stale DELETE after empty PUT: %v", err)
+	}
+	if deleteResp.Deleted || !deleteResp.Stale || deleteResp.UpdatedAt != 5000 {
+		t.Fatalf("stale DELETE after empty PUT = %+v, want deleted=false stale=true updated_at=5000", deleteResp)
+	}
+	if evs := drainDraftEvents(); len(evs) != 0 {
+		t.Fatalf("stale DELETE after empty PUT emitted events: %+v", evs)
+	}
+
+	// 8. POST message clears a matching draft and broadcasts delete.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Draft clear session",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create session status=%d body=%s", st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	if sess.ID == "" {
+		t.Fatal("created session has empty id")
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sess.ID, map[string]any{
+		"text":             "matching message",
+		"updated_at":       6000,
+		"source_client_id": "tab-a",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PUT matching draft status=%d body=%s", st, string(raw))
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content":  "matching message",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST matching message status=%d body=%s", st, string(raw))
+	}
+	evs = drainDraftEvents()
+	if len(evs) != 1 || evs[0]["op"] != "delete" || evs[0]["session_id"] != sess.ID || evs[0]["scope"] != "session_input" {
+		t.Fatalf("POST matching message events = %+v, want one session_input delete", evs)
+	}
+	if got, ok := evs[0]["source_client_id"]; !ok || got != "" {
+		t.Fatalf("POST matching message delete source_client_id = %v, want empty", got)
+	}
+	if got, ok := evs[0]["updated_at"].(float64); !ok || got <= 6000 {
+		t.Fatalf("POST matching message delete updated_at = %v, want > 6000", evs[0]["updated_at"])
+	}
+	matchingClearTs := int64(evs[0]["updated_at"].(float64))
+	if _, ok := getSessionInputs("/api/v1/drafts")[sess.ID]; ok {
+		t.Fatal("matching draft still present in /api/v1/drafts after message send")
+	}
+	if _, ok := getSessionInputs("/api/v1/bootstrap")[sess.ID]; ok {
+		t.Fatal("matching draft still present in /api/v1/bootstrap after message send")
+	}
+
+	// 9. POST message preserves a newer different draft.
+	newerTs := matchingClearTs + 1000
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sess.ID, map[string]any{
+		"text":             "newer different draft",
+		"updated_at":       newerTs,
+		"source_client_id": "tab-a",
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"input"`) {
+		t.Fatalf("PUT different draft status=%d body=%s, want 200 input", st, string(raw))
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content":  "unrelated content",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST unrelated message status=%d body=%s", st, string(raw))
+	}
+	if evs := drainDraftEvents(); len(evs) != 0 {
+		t.Fatalf("POST unrelated message emitted drafts_updated events: %+v", evs)
+	}
+	if view, ok := getSessionInputs("/api/v1/drafts")[sess.ID]; !ok || view.Text != "newer different draft" || view.UpdatedAt != newerTs {
+		t.Fatalf("GET /api/v1/drafts after unrelated message = (%+v, %v), want newer different draft at %d", view, ok, newerTs)
+	}
+}
+
+func TestDraftUpdatedAtBoundsAndPromptDeleteStaleness(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.bus.Subscribe(128)
+	defer sub.Close()
+
+	drainDraftEvents := func() []map[string]any {
+		t.Helper()
+		var out []map[string]any
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind != "drafts_updated" {
+					continue
+				}
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(ev.Payload), &payload); err != nil {
+					t.Fatalf("decode drafts_updated payload: %v", err)
+				}
+				out = append(out, payload)
+			default:
+				return out
+			}
+		}
+	}
+	hasPromptDraft := func(id string) bool {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodGet, "/api/v1/drafts", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/drafts status=%d body=%s", st, string(raw))
+		}
+		var resp struct {
+			PromptDrafts []sharedPromptDraftView `json:"prompt_drafts"`
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode /api/v1/drafts: %v", err)
+		}
+		for _, d := range resp.PromptDrafts {
+			if d.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	type promptDeleteResp struct {
+		ID        string `json:"id"`
+		Deleted   bool   `json:"deleted"`
+		UpdatedAt int64  `json:"updated_at"`
+		Stale     bool   `json:"stale"`
+	}
+	drainDraftEvents()
+
+	// 1. Out-of-range updated_at values are rejected with 400 and zero broadcasts.
+	for _, body := range []map[string]any{
+		{"text": "x", "updated_at": db.MaxDraftUpdatedAtMs + 1},
+		{"text": "x", "updated_at": -1},
+	} {
+		st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/sess-bounds", body)
+		if st != http.StatusBadRequest {
+			t.Fatalf("PUT session draft %+v status=%d body=%s, want 400", body, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+	}
+	for _, ts := range []int64{db.MaxDraftUpdatedAtMs + 1, -1} {
+		st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/prompts/pd-bounds", map[string]any{
+			"title": "bounds", "text": "x", "updated_at": ts,
+		})
+		if st != http.StatusBadRequest {
+			t.Fatalf("PUT prompt draft updated_at=%d status=%d body=%s, want 400", ts, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+	}
+	for _, path := range []string{
+		fmt.Sprintf("/api/v1/drafts/sessions/sess-bounds?updated_at=%d", db.MaxDraftUpdatedAtMs+1),
+		fmt.Sprintf("/api/v1/drafts/prompts/pd-bounds?updated_at=%d", db.MaxDraftUpdatedAtMs+1),
+		"/api/v1/drafts/prompts/pd-bounds?updated_at=0",
+		"/api/v1/drafts/prompts/pd-bounds?updated_at=abc",
+	} {
+		st, raw := env.doJSON(http.MethodDelete, path, nil)
+		if st != http.StatusBadRequest {
+			t.Fatalf("DELETE %s status=%d body=%s, want 400", path, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+	}
+	if evs := drainDraftEvents(); len(evs) != 0 {
+		t.Fatalf("out-of-range draft writes emitted events: %+v", evs)
+	}
+
+	// 2. Empty PUT reports deleted=false for missing/already-empty rows and true for live rows.
+	type emptyPutResp struct {
+		Deleted   bool  `json:"deleted"`
+		UpdatedAt int64 `json:"updated_at"`
+		Stale     bool  `json:"stale"`
+	}
+	const sid = "sess-empty-put"
+	st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+		"text": "", "updated_at": 5000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("empty PUT on missing session status=%d body=%s, want 200", st, string(raw))
+	}
+	var epr emptyPutResp
+	if err := json.Unmarshal(raw, &epr); err != nil {
+		t.Fatalf("decode empty PUT on missing session: %v", err)
+	}
+	if epr.Deleted || epr.Stale || epr.UpdatedAt != 5000 {
+		t.Fatalf("empty PUT on missing session = %+v, want deleted=false stale=false updated_at=5000", epr)
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+		"text": "live content", "updated_at": 6000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PUT live content status=%d body=%s, want 200", st, string(raw))
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+		"text": "", "updated_at": 7000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("empty PUT on live session status=%d body=%s, want 200", st, string(raw))
+	}
+	epr = emptyPutResp{}
+	if err := json.Unmarshal(raw, &epr); err != nil {
+		t.Fatalf("decode empty PUT on live session: %v", err)
+	}
+	if !epr.Deleted || epr.Stale || epr.UpdatedAt != 7000 {
+		t.Fatalf("empty PUT on live session = %+v, want deleted=true stale=false updated_at=7000", epr)
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/sessions/"+sid, map[string]any{
+		"text": "", "updated_at": 8000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("empty PUT on tombstone status=%d body=%s, want 200", st, string(raw))
+	}
+	epr = emptyPutResp{}
+	if err := json.Unmarshal(raw, &epr); err != nil {
+		t.Fatalf("decode empty PUT on tombstone: %v", err)
+	}
+	if epr.Deleted || epr.Stale || epr.UpdatedAt != 8000 {
+		t.Fatalf("empty PUT on tombstone = %+v, want deleted=false stale=false updated_at=8000", epr)
+	}
+	drainDraftEvents()
+
+	// 3. Prompt draft DELETE rejects stale updated_at without broadcasting.
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/prompts/pd-stale", map[string]any{
+		"title": "stale", "text": "keep me", "updated_at": 5000,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PUT pd-stale status=%d body=%s, want 200", st, string(raw))
+	}
+	drainDraftEvents()
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/drafts/prompts/pd-stale?updated_at=4000&source_client_id=tab-a", nil)
+	if st != http.StatusOK {
+		t.Fatalf("stale prompt DELETE status=%d body=%s, want 200", st, string(raw))
+	}
+	var pr promptDeleteResp
+	if err := json.Unmarshal(raw, &pr); err != nil {
+		t.Fatalf("decode stale prompt DELETE: %v", err)
+	}
+	if pr.ID != "pd-stale" || pr.Deleted || !pr.Stale || pr.UpdatedAt != 5000 {
+		t.Fatalf("stale prompt DELETE = %+v, want id=pd-stale deleted=false stale=true updated_at=5000", pr)
+	}
+	if evs := drainDraftEvents(); len(evs) != 0 {
+		t.Fatalf("stale prompt DELETE emitted events: %+v", evs)
+	}
+	if !hasPromptDraft("pd-stale") {
+		t.Fatal("stale prompt DELETE removed pd-stale")
+	}
+
+	// 4. Valid newer prompt DELETE removes the draft and broadcasts updated_at.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/drafts/prompts/pd-stale?updated_at=6000&source_client_id=tab-a", nil)
+	if st != http.StatusOK {
+		t.Fatalf("valid prompt DELETE status=%d body=%s, want 200", st, string(raw))
+	}
+	pr = promptDeleteResp{}
+	if err := json.Unmarshal(raw, &pr); err != nil {
+		t.Fatalf("decode valid prompt DELETE: %v", err)
+	}
+	if pr.ID != "pd-stale" || !pr.Deleted || pr.Stale || pr.UpdatedAt != 6000 {
+		t.Fatalf("valid prompt DELETE = %+v, want deleted=true stale=false updated_at=6000", pr)
+	}
+	evs := drainDraftEvents()
+	if len(evs) != 1 || evs[0]["scope"] != "prompt" || evs[0]["op"] != "delete" || evs[0]["id"] != "pd-stale" || evs[0]["source_client_id"] != "tab-a" {
+		t.Fatalf("valid prompt DELETE events = %+v, want one prompt delete", evs)
+	}
+	if got, ok := evs[0]["updated_at"].(float64); !ok || got != 6000 {
+		t.Fatalf("valid prompt DELETE broadcast updated_at = %v, want 6000", evs[0]["updated_at"])
+	}
+	if hasPromptDraft("pd-stale") {
+		t.Fatal("valid prompt DELETE left pd-stale visible")
+	}
+}

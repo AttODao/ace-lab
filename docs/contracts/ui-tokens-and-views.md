@@ -306,6 +306,37 @@ through primitives exported on `window.AceLab` from `js/core.js`.
   results — ordered by draft `updated_at DESC`, and render a subtle `Draft` / `書きかけ` badge
   rendered from the `en`/`ja` i18n tables. A draft is non-empty when its trimmed text or
   attachment list is non-empty.
+- **Draft-reply deletion tombstones & non-resurrection sync**: clearing `#chat-in` (an edit that
+  leaves the composer empty) or discarding a prompt draft records a monotonic local tombstone —
+  persisted in `localStorage` under `ace_lab_session_input_tombstones_v1` (session reply inputs)
+  or `ace_lab_prompt_draft_tombstones_v1` (new-session prompt drafts) — whose timestamp is strictly
+  ahead of the cleared draft (delete wins on equal milliseconds) and survives reloads. In both
+  `clearSessionComposerInput` and `deleteNewDraft` the monotonic `deleteTs` is computed **before**
+  the local entry is deleted, so the pre-deletion draft timestamp is always observed and the
+  tombstone is guaranteed strictly ahead of the draft being removed. The clear
+  dispatches an immediate `DELETE` (`/api/v1/drafts/sessions/{id}?updated_at=<ms>` /
+  `/api/v1/drafts/prompts/{id}?updated_at=<ms>` and `source_client_id`) with **no 350ms debounce**;
+  clears issued before bootstrap hydration (`state.hydrated === false`) are queued and replayed once
+  hydration completes, and pending draft syncs/deletes (including queued pre-hydration clears) are
+  flushed with `keepalive: true` on `beforeunload`, `pagehide`, and `visibilitychange` when the
+  document becomes hidden — including a pre-hydration keepalive flush that never drops non-keepalive
+  queued ops (pending entries are only removed once a request is actually issued). A locally dirty
+  flag is cleared only after a confirmed 2xx, non-stale PUT response, and is preserved across failed
+  or non-2xx PUTs so the next bootstrap merge re-pushes the entry instead of dropping it as
+  non-dirty. `mergeServerDrafts` and `applyRemoteDraftEvent` consult these tombstones (and remote
+  delete frames refresh them) so a stale bootstrap `session_inputs` / `prompt_drafts` snapshot or
+  WS upsert whose revision is at or behind a tombstone can never resurrect a cleared/discarded
+  draft, re-populate `#chat-in`, re-light the `Draft` / `書きかけ` badge, or re-promote the row in
+  sidebar ordering, and a stale pre-hydration pending-delete entry is cleaned up when a strictly
+  newer server draft arrives so the queued delete cannot remove that newer draft; local recording
+  of a send-clear follows the same rule so a sent reply is never
+  restored. On bootstrap merge, cached `localStorage` entries that are **not dirty** (no local
+  edits pending) and are missing from the server payload are dropped from state/storage instead of
+  being re-PUT to the server, preventing a draft deleted in another tab from being resurrected on
+  reload while still pushing locally dirtied newer entries. Composer sync binds `compositionend`
+  as well as `input`, so IME composition completions immediately update/tombstone draft state.
+  Prompt-draft discard is symmetric (same tombstone + immediate DELETE + stale-merge suppression),
+  preserving the separate consumed-draft non-resurrection guard on `POST /api/v1/sessions`.
 - The two invariants of section 11 are preserved: rows still come from the single
   `buildSessionRowHTML(s, isAttnSection)` builder written to both `#sidebar-sections` and
   `#phone-sessions-host`, and every new control is `data-action="..."` markup with zero inline

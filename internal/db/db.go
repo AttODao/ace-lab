@@ -33,6 +33,8 @@ const (
 	UserSettingsKey = "user_settings_v1"
 	// DeletedProjectsKey is the primary key in app_settings for persisted deleted project IDs JSON.
 	DeletedProjectsKey = "deleted_project_ids_v1"
+	// MaxDraftUpdatedAtMs caps client-supplied draft updated_at values (2100-01-01T00:00:00Z in ms).
+	MaxDraftUpdatedAtMs int64 = 4102444800000
 )
 
 // Sentinel errors returned by Store operations.
@@ -4051,6 +4053,70 @@ func (s *Store) DeletePromptDraft(ctx context.Context, id string) (bool, error) 
 	return n > 0, nil
 }
 
+// advanceForcedDraftTimestamp computes the effective timestamp for a forced draft clear.
+// It clamps caller-supplied timestamps to MaxDraftUpdatedAtMs and advances monotonically past
+// existingUpdated, saturating at MaxDraftUpdatedAtMs (an already-corrupted row above the cap is
+// returned unchanged so it neither moves backwards nor overflows math.MaxInt64).
+func advanceForcedDraftTimestamp(nowMs, existingUpdated int64) int64 {
+	targetTs := nowMs
+	if targetTs > MaxDraftUpdatedAtMs {
+		targetTs = MaxDraftUpdatedAtMs
+	}
+	if targetTs <= existingUpdated {
+		if existingUpdated >= MaxDraftUpdatedAtMs {
+			return existingUpdated
+		}
+		return existingUpdated + 1
+	}
+	return targetTs
+}
+
+// DeletePromptDraftIfNotNewer removes a shared prompt draft unless the caller's timestamp is
+// stale (older than the stored row and not forced). Forced deletes and same-millisecond deletes
+// advance effectiveUpdatedAt past the stored timestamp so clients converge on a newer version.
+func (s *Store) DeletePromptDraftIfNotNewer(ctx context.Context, id string, updatedAt int64, force bool) (deleted bool, effectiveUpdatedAt int64, applied bool, err error) {
+	if strings.TrimSpace(id) == "" {
+		return false, 0, false, errors.New("db: empty prompt draft id")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, false, fmt.Errorf("db: begin DeletePromptDraftIfNotNewer tx: %w", err)
+	}
+	defer rollbackInto(tx, &err)
+	var existingUpdated int64
+	exists := true
+	if qerr := tx.QueryRowContext(ctx, `SELECT updated_at FROM prompt_drafts WHERE id = ?;`, id).Scan(&existingUpdated); qerr != nil {
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return false, 0, false, fmt.Errorf("db: query prompt draft %q: %w", id, qerr)
+		}
+		exists = false
+	}
+	if exists && !force && updatedAt < existingUpdated {
+		return false, existingUpdated, false, nil
+	}
+	effective := updatedAt
+	switch {
+	case force:
+		if exists {
+			effective = advanceForcedDraftTimestamp(updatedAt, existingUpdated)
+		} else if effective > MaxDraftUpdatedAtMs {
+			effective = MaxDraftUpdatedAtMs
+		}
+	case exists && updatedAt < existingUpdated:
+		effective = existingUpdated
+	}
+	if !exists {
+		return false, effective, true, nil
+	}
+	if _, derr := tx.ExecContext(ctx, `DELETE FROM prompt_drafts WHERE id = ?;`, id); derr != nil {
+		return false, 0, false, fmt.Errorf("db: delete prompt draft %q: %w", id, derr)
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return false, 0, false, fmt.Errorf("db: commit DeletePromptDraftIfNotNewer %q: %w", id, cerr)
+	}
+	return true, effective, true, nil
+}
+
 // DeletePromptDraftTx removes a shared prompt draft inside tx and reports whether a row was
 // deleted, so a session-creation transaction can consume the draft atomically.
 func (s *Store) DeletePromptDraftTx(ctx context.Context, tx *sql.Tx, id string) (bool, error) {
@@ -4241,6 +4307,7 @@ func (s *Store) ListSessionDraftInputs(ctx context.Context, limit int) ([]Sessio
 	rows, err := s.reader.QueryContext(ctx, `
 		SELECT session_id, text, attachments_json, updated_at
 		FROM session_draft_inputs
+		WHERE trim(text) != '' OR (trim(attachments_json) != '' AND trim(attachments_json) != '[]')
 		ORDER BY updated_at DESC, session_id ASC
 		LIMIT ?;`, limit)
 	if err != nil {
@@ -4263,32 +4330,171 @@ func (s *Store) ListSessionDraftInputs(ctx context.Context, limit int) ([]Sessio
 	return out, nil
 }
 
+// GetSessionDraftInput returns the draft input row for sessionID when present.
+func (s *Store) GetSessionDraftInput(ctx context.Context, sessionID string) (SessionDraftInputRecord, bool, error) {
+	var rec SessionDraftInputRecord
+	if strings.TrimSpace(sessionID) == "" {
+		return rec, false, errors.New("db: empty session_id for draft input")
+	}
+	err := s.reader.QueryRowContext(ctx, `
+		SELECT session_id, text, attachments_json, updated_at
+		FROM session_draft_inputs
+		WHERE session_id = ?;`, sessionID).Scan(&rec.SessionID, &rec.Text, &rec.AttachmentsJSON, &rec.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SessionDraftInputRecord{}, false, nil
+		}
+		return SessionDraftInputRecord{}, false, fmt.Errorf("db: get session draft input %q: %w", sessionID, err)
+	}
+	return rec, true, nil
+}
+
 // UpsertSessionDraftInput inserts or updates an unsent session reply buffer when updated_at is not older.
 func (s *Store) UpsertSessionDraftInput(ctx context.Context, rec SessionDraftInputRecord) error {
+	_, err := s.UpsertSessionDraftInputApplied(ctx, rec)
+	return err
+}
+
+// UpsertSessionDraftInputApplied inserts or updates an unsent session reply buffer and reports
+// whether the row was applied. Equal-millisecond writes lose to existing empty tombstones.
+func (s *Store) UpsertSessionDraftInputApplied(ctx context.Context, rec SessionDraftInputRecord) (bool, error) {
 	if strings.TrimSpace(rec.SessionID) == "" {
-		return errors.New("db: empty session_id for draft input")
+		return false, errors.New("db: empty session_id for draft input")
 	}
 	attJSON := rec.AttachmentsJSON
 	if strings.TrimSpace(attJSON) == "" {
 		attJSON = "[]"
 	}
 	if !json.Valid([]byte(attJSON)) {
-		return errors.New("db: session draft attachments_json must be valid JSON")
+		return false, errors.New("db: session draft attachments_json must be valid JSON")
 	}
-	_, err := s.writer.ExecContext(ctx, `
+	res, err := s.writer.ExecContext(ctx, `
 		INSERT INTO session_draft_inputs(session_id, text, attachments_json, updated_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			text = excluded.text,
 			attachments_json = excluded.attachments_json,
 			updated_at = excluded.updated_at
-		WHERE excluded.updated_at >= session_draft_inputs.updated_at;`,
+		WHERE excluded.updated_at > session_draft_inputs.updated_at
+		   OR (
+		     excluded.updated_at = session_draft_inputs.updated_at
+		     AND (trim(session_draft_inputs.text) != '' OR (trim(session_draft_inputs.attachments_json) != '' AND trim(session_draft_inputs.attachments_json) != '[]'))
+		   );`,
 		rec.SessionID, rec.Text, attJSON, rec.UpdatedAt,
 	)
 	if err != nil {
-		return fmt.Errorf("db: upsert session draft input %q: %w", rec.SessionID, err)
+		return false, fmt.Errorf("db: upsert session draft input %q: %w", rec.SessionID, err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("db: upsert session draft input rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
+// ClearSessionDraftInput writes an empty tombstone row for sessionID. It reports whether the
+// previous row was non-empty, the effective timestamp stored, and whether the clear was applied.
+func (s *Store) ClearSessionDraftInput(ctx context.Context, sessionID string, updatedAt int64, force bool) (deleted bool, effectiveUpdatedAt int64, applied bool, err error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return false, 0, false, errors.New("db: empty session_id for draft input")
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, false, fmt.Errorf("db: begin ClearSessionDraftInput tx: %w", err)
+	}
+	defer rollbackInto(tx, &err)
+	var (
+		existingText    string
+		existingAttJSON string
+		existingUpdated int64
+	)
+	exists := true
+	if qerr := tx.QueryRowContext(ctx, `
+		SELECT text, attachments_json, updated_at
+		FROM session_draft_inputs
+		WHERE session_id = ?;`, sessionID).Scan(&existingText, &existingAttJSON, &existingUpdated); qerr != nil {
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return false, 0, false, fmt.Errorf("db: query session draft input %q: %w", sessionID, qerr)
+		}
+		exists = false
+	}
+	wasNonEmpty := exists && (strings.TrimSpace(existingText) != "" || (strings.TrimSpace(existingAttJSON) != "" && strings.TrimSpace(existingAttJSON) != "[]"))
+	if !force && exists && updatedAt < existingUpdated {
+		return false, existingUpdated, false, nil
+	}
+	targetTs := updatedAt
+	if force {
+		if exists {
+			targetTs = advanceForcedDraftTimestamp(updatedAt, existingUpdated)
+		} else if targetTs > MaxDraftUpdatedAtMs {
+			targetTs = MaxDraftUpdatedAtMs
+		}
+	}
+	if _, uerr := tx.ExecContext(ctx, `
+		INSERT INTO session_draft_inputs(session_id, text, attachments_json, updated_at)
+		VALUES (?, '', '[]', ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			text = '',
+			attachments_json = '[]',
+			updated_at = excluded.updated_at;`,
+		sessionID, targetTs,
+	); uerr != nil {
+		return false, 0, false, fmt.Errorf("db: upsert session draft input tombstone %q: %w", sessionID, uerr)
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return false, 0, false, fmt.Errorf("db: commit ClearSessionDraftInput %q: %w", sessionID, cerr)
+	}
+	return wasNonEmpty, targetTs, true, nil
+}
+
+// ClearMatchingSessionDraftInput atomically writes an empty tombstone row for sessionID only
+// when the existing row's trimmed text equals trimmedContent. Missing rows, tombstones, and
+// concurrent edits with different text are left untouched. An empty trimmedContent never clears.
+func (s *Store) ClearMatchingSessionDraftInput(ctx context.Context, sessionID string, trimmedContent string, nowMs int64) (deleted bool, effectiveUpdatedAt int64, applied bool, err error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return false, 0, false, errors.New("db: empty session_id for draft input")
+	}
+	trimmedContent = strings.TrimSpace(trimmedContent)
+	if trimmedContent == "" {
+		return false, 0, false, nil
+	}
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, false, fmt.Errorf("db: begin ClearMatchingSessionDraftInput tx: %w", err)
+	}
+	defer rollbackInto(tx, &err)
+	var (
+		existingText    string
+		existingUpdated int64
+	)
+	if qerr := tx.QueryRowContext(ctx, `
+		SELECT text, updated_at
+		FROM session_draft_inputs
+		WHERE session_id = ?;`, sessionID).Scan(&existingText, &existingUpdated); qerr != nil {
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return false, 0, false, nil
+		}
+		return false, 0, false, fmt.Errorf("db: query session draft input %q: %w", sessionID, qerr)
+	}
+	if strings.TrimSpace(existingText) != trimmedContent {
+		return false, existingUpdated, false, nil
+	}
+	targetTs := advanceForcedDraftTimestamp(nowMs, existingUpdated)
+	if _, uerr := tx.ExecContext(ctx, `
+		INSERT INTO session_draft_inputs(session_id, text, attachments_json, updated_at)
+		VALUES (?, '', '[]', ?)
+		ON CONFLICT(session_id) DO UPDATE SET
+			text = '',
+			attachments_json = '[]',
+			updated_at = excluded.updated_at;`,
+		sessionID, targetTs,
+	); uerr != nil {
+		return false, 0, false, fmt.Errorf("db: upsert session draft input tombstone %q: %w", sessionID, uerr)
+	}
+	if cerr := tx.Commit(); cerr != nil {
+		return false, 0, false, fmt.Errorf("db: commit ClearMatchingSessionDraftInput %q: %w", sessionID, cerr)
+	}
+	return true, targetTs, true, nil
 }
 
 // DeleteSessionDraftInput removes the unsent reply buffer for sessionID.

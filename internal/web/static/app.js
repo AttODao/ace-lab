@@ -1182,6 +1182,10 @@
       AceLab.syncActiveComposerToState();
       AceLab.renderComposerActions();
     });
+    wireStatic('chat-in', 'compositionend', () => {
+      AceLab.syncActiveComposerToState();
+      AceLab.renderComposerActions();
+    });
     wireStatic('chat-in', 'paste', (evt) => {
       const files = evt.clipboardData && evt.clipboardData.files;
       if (files && files.length > 0) {
@@ -1322,12 +1326,24 @@
     });
     window.addEventListener('beforeunload', () => {
       if (typeof AceLab.syncActiveComposerToState === 'function') {
-        AceLab.syncActiveComposerToState({ immediate: true });
+        AceLab.syncActiveComposerToState({ immediate: true, keepalive: true });
       }
       if (typeof AceLab.flushPendingDraftSync === 'function') {
         AceLab.flushPendingDraftSync(true);
       }
     });
+    window.addEventListener('pagehide', () => {
+      if (typeof AceLab.flushPendingDraftSync === 'function') {
+        AceLab.flushPendingDraftSync(true);
+      }
+    });
+    if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden' && typeof AceLab.flushPendingDraftSync === 'function') {
+          AceLab.flushPendingDraftSync(true);
+        }
+      });
+    }
   }
 
   AceLab.registerActions({

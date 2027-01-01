@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1821,6 +1822,10 @@ func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
+	if req.UpdatedAt < 0 || req.UpdatedAt > db.MaxDraftUpdatedAtMs {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid updated_at")
+		return
+	}
 	nowMs := s.clock.Now().UnixMilli()
 	createdAt := req.CreatedAt
 	if createdAt <= 0 {
@@ -1903,19 +1908,38 @@ func (s *Server) handleDeletePromptDraft(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid draft id")
 		return
 	}
-	deleted, err := s.store.DeletePromptDraft(r.Context(), draftID)
+	updatedAt := s.clock.Now().UnixMilli()
+	hasUpdatedAt := false
+	if rawUpdatedAt := r.URL.Query().Get("updated_at"); rawUpdatedAt != "" {
+		parsed, perr := strconv.ParseInt(rawUpdatedAt, 10, 64)
+		if perr != nil || parsed <= 0 || parsed > db.MaxDraftUpdatedAtMs {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid updated_at")
+			return
+		}
+		updatedAt = parsed
+		hasUpdatedAt = true
+	}
+	deleted, effectiveUpdatedAt, applied, err := s.store.DeletePromptDraftIfNotNewer(r.Context(), draftID, updatedAt, !hasUpdatedAt)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
 	sourceClientID := strings.TrimSpace(r.URL.Query().Get("source_client_id"))
-	s.publishDraftsUpdated(map[string]any{
-		"scope":            "prompt",
-		"op":               "delete",
-		"id":               draftID,
-		"source_client_id": sourceClientID,
+	if applied {
+		s.publishDraftsUpdated(map[string]any{
+			"scope":            "prompt",
+			"op":               "delete",
+			"id":               draftID,
+			"updated_at":       effectiveUpdatedAt,
+			"source_client_id": sourceClientID,
+		})
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    deleted,
+		"id":         draftID,
+		"updated_at": effectiveUpdatedAt,
+		"stale":      !applied,
 	})
-	s.writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "id": draftID})
 }
 
 func (s *Server) handlePutSessionDraftInput(w http.ResponseWriter, r *http.Request) {
@@ -1933,6 +1957,10 @@ func (s *Server) handlePutSessionDraftInput(w http.ResponseWriter, r *http.Reque
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
+	if req.UpdatedAt < 0 || req.UpdatedAt > db.MaxDraftUpdatedAtMs {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid updated_at")
+		return
+	}
 	atts := req.Attachments
 	if atts == nil {
 		atts = []sharedDraftAttachment{}
@@ -1943,18 +1971,33 @@ func (s *Server) handlePutSessionDraftInput(w http.ResponseWriter, r *http.Reque
 		updatedAt = nowMs
 	}
 	if strings.TrimSpace(req.Text) == "" && len(atts) == 0 {
-		if _, err := s.store.DeleteSessionDraftInput(r.Context(), sid); err != nil {
+		deleted, effectiveUpdatedAt, applied, err := s.store.ClearSessionDraftInput(r.Context(), sid, updatedAt, req.UpdatedAt <= 0)
+		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		if !applied {
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"session_id": sid,
+				"deleted":    false,
+				"stale":      true,
+				"updated_at": effectiveUpdatedAt,
+			})
 			return
 		}
 		s.publishDraftsUpdated(map[string]any{
 			"scope":            "session_input",
 			"op":               "delete",
 			"session_id":       sid,
-			"updated_at":       updatedAt,
+			"updated_at":       effectiveUpdatedAt,
 			"source_client_id": req.SourceClientID,
 		})
-		s.writeJSON(w, http.StatusOK, map[string]any{"session_id": sid, "deleted": true})
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sid,
+			"deleted":    deleted,
+			"updated_at": effectiveUpdatedAt,
+			"stale":      false,
+		})
 		return
 	}
 	attBytes, err := json.Marshal(atts)
@@ -1962,13 +2005,21 @@ func (s *Server) handlePutSessionDraftInput(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, http.StatusInternalServerError, "encode_error", err.Error())
 		return
 	}
-	if err := s.store.UpsertSessionDraftInput(r.Context(), db.SessionDraftInputRecord{
+	applied, err := s.store.UpsertSessionDraftInputApplied(r.Context(), db.SessionDraftInputRecord{
 		SessionID:       sid,
 		Text:            req.Text,
 		AttachmentsJSON: string(attBytes),
 		UpdatedAt:       updatedAt,
-	}); err != nil {
+	})
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if !applied {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"session_id": sid,
+			"stale":      true,
+		})
 		return
 	}
 	view := sharedSessionInputView{
@@ -1992,18 +2043,40 @@ func (s *Server) handleDeleteSessionDraftInput(w http.ResponseWriter, r *http.Re
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid session id")
 		return
 	}
-	deleted, err := s.store.DeleteSessionDraftInput(r.Context(), sid)
+	sourceClientID := strings.TrimSpace(r.URL.Query().Get("source_client_id"))
+	var (
+		deleted            bool
+		effectiveUpdatedAt int64
+		applied            bool
+		err                error
+	)
+	if rawUpdatedAt := r.URL.Query().Get("updated_at"); rawUpdatedAt != "" {
+		parsed, perr := strconv.ParseInt(rawUpdatedAt, 10, 64)
+		if perr != nil || parsed <= 0 || parsed > db.MaxDraftUpdatedAtMs {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid updated_at")
+			return
+		}
+		deleted, effectiveUpdatedAt, applied, err = s.store.ClearSessionDraftInput(r.Context(), sid, parsed, false)
+	} else {
+		deleted, effectiveUpdatedAt, applied, err = s.store.ClearSessionDraftInput(r.Context(), sid, s.clock.Now().UnixMilli(), true)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	sourceClientID := strings.TrimSpace(r.URL.Query().Get("source_client_id"))
-	s.publishDraftsUpdated(map[string]any{
-		"scope":            "session_input",
-		"op":               "delete",
-		"session_id":       sid,
-		"updated_at":       s.clock.Now().UnixMilli(),
-		"source_client_id": sourceClientID,
+	if applied {
+		s.publishDraftsUpdated(map[string]any{
+			"scope":            "session_input",
+			"op":               "delete",
+			"session_id":       sid,
+			"updated_at":       effectiveUpdatedAt,
+			"source_client_id": sourceClientID,
+		})
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    deleted,
+		"session_id": sid,
+		"updated_at": effectiveUpdatedAt,
+		"stale":      !applied,
 	})
-	s.writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "session_id": sid})
 }

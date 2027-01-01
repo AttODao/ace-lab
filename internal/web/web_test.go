@@ -24997,11 +24997,13 @@ const clicks = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
   AceLab.renderSidebar();
 
   // 15. Remote drafts_updated (scope session_input) immediately re-sorts and badges the sidebar.
-  AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-old', op: 'upsert', input: { text: 'remote draft', attachments: [], updated_at: 9100 } });
+  // Timestamps must be wall-clock comparable because local clears record tombstone timestamps.
+  const remoteDraftTs15 = Math.max(Date.now(), Number(AceLab.state.sessionInputTombstones['s-old'] || 0)) + 60000;
+  AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-old', op: 'upsert', input: { text: 'remote draft', attachments: [], updated_at: remoteDraftTs15 } });
   recent = sectionBody(desk.innerHTML, 'RECENT');
   assert(recent.includes('sess-draft-badge'), 'remote session_input upsert badges the row immediately');
   assert(recent.indexOf('Recent Oldest') < recent.indexOf('Recent Newest'), 'remote session_input upsert re-sorts the row to the top');
-  AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-old', op: 'delete', updated_at: 9200 });
+  AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-old', op: 'delete', updated_at: remoteDraftTs15 + 100 });
   recent = sectionBody(desk.innerHTML, 'RECENT');
   assert(!recent.includes('sess-draft-badge'), 'remote session_input delete removes the badge immediately');
   assert(recent.indexOf('Recent Newest') < recent.indexOf('Recent Oldest'), 'remote session_input delete restores chronological order');
@@ -25009,7 +25011,7 @@ const clicks = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
   // 16. mergeServerDrafts immediately sorts and badges server-synced draft replies.
   AceLab.state.sessionInputs = {};
   AceLab.renderSidebar();
-  AceLab.mergeServerDrafts([], { 's-old': { text: 'server draft', attachments: [], updated_at: 9300 } });
+  AceLab.mergeServerDrafts([], { 's-old': { text: 'server draft', attachments: [], updated_at: remoteDraftTs15 + 200 } });
   recent = sectionBody(desk.innerHTML, 'RECENT');
   assert(recent.includes('sess-draft-badge'), 'mergeServerDrafts badges server-synced draft replies');
   assert(recent.indexOf('Recent Oldest') < recent.indexOf('Recent Newest'), 'mergeServerDrafts re-sorts server-synced draft replies');
@@ -26797,4 +26799,497 @@ func TestEmbeddedSPAWebIconSizingAndTasteResponsive(t *testing.T) {
 })().catch(err => { console.error(err); process.exit(1); });
 `
 	runEmbeddedSPAScriptHarness(t, "web_icon_size_and_taste_responsive_harness", harness)
+}
+
+func TestEmbeddedSPADraftReplyDeletionResurrectionFix(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const listeners = {};
+const winListeners = {};
+const calls = [];
+const timerMap = new Map();
+let timerSeq = 0;
+let holdPromptDelete = false;
+let releasePromptDelete = null;
+const storageMap = new Map();
+const localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => { storageMap.set(k, String(v)); },
+  removeItem: (k) => { storageMap.delete(k); }
+};
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const mkSess = (id, title, updatedAt) => ({
+  id, primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title, mode: 'act', unattended_mode: false, source: 'web',
+  attention_state: 'idle', archived: false, turn_count: 1, updated_at: updatedAt
+});
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Promise, decodeURIComponent, encodeURIComponent, isNaN, parseInt, parseFloat,
+  localStorage,
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = ++timerSeq; timerMap.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { timerMap.delete(id); },
+  setInterval: () => 1, clearInterval: () => {}, requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body ? String(opts.body) : '';
+    const keepalive = Boolean(opts && opts.keepalive);
+    calls.push({ method, url: String(url), body, keepalive });
+    if (String(url).startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 4, needs_attention_count: 0, default_linked_project_ids: [] }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', hide_flow_sessions: false }, settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [
+          mkSess('s-a', 'Draft Session A', 9000),
+          mkSess('s-b', 'Draft Session B', 8000),
+          mkSess('s-c', 'Draft Session C', 7000),
+          mkSess('s-e', 'Draft Session E', 6000)
+        ] },
+        prompt_drafts: [], session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    if (method === 'DELETE' && /\/api\/v1\/drafts\/prompts\//.test(String(url)) && holdPromptDelete) {
+      return new Promise((resolve) => { releasePromptDelete = () => resolve(makeResp(200, { deleted: true })); });
+    }
+    if (method === 'DELETE' && /\/api\/v1\/drafts\//.test(String(url))) {
+      return makeResp(200, { deleted: true, session_id: 'x' });
+    }
+    if (method === 'PUT' && /\/api\/v1\/drafts\//.test(String(url))) {
+      return makeResp(200, { ok: true });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', visibilityState: 'visible',
+    documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener: (ev, fn) => { winListeners[ev] = winListeners[ev] || []; winListeners[ev].push(fn); }
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 60) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const runTimers = () => {
+  for (const [id, t] of Array.from(timerMap.entries())) {
+    timerMap.delete(id);
+    try { t.fn(); } catch (err) { /* ignore */ }
+  }
+};
+const inputChat = (value) => {
+  getEl('chat-in').value = value;
+  AceLab.syncActiveComposerToState();
+};
+const fireWin = (ev) => { (winListeners[ev] || []).forEach(fn => fn({ type: ev })); };
+const draftCalls = (method) => calls.filter(c => c.method === method && /\/api\/v1\/drafts\//.test(c.url));
+const sidebarHTML = () => getEl('sidebar-sections').innerHTML;
+
+(async () => {
+  await flush(80);
+  assert.strictEqual(AceLab.state.hydrated, true, 'boot must hydrate state');
+
+  // (a) Clearing #chat-in sends an immediate DELETE, clears storage/badge, and stale mergeServerDrafts cannot resurrect it.
+  AceLab.state.currentSessionId = 's-a';
+  AceLab.state.draft = null;
+  AceLab.state.attachments = [];
+  inputChat('draft reply A');
+  assert(sidebarHTML().includes('sess-draft-badge'), 'typing renders the Draft badge');
+  assert.strictEqual(draftCalls('PUT').length, 0, 'typing alone must not PUT before the debounce fires');
+  assert.strictEqual(JSON.parse(localStorage.getItem('ace_lab_session_inputs_v1') || '{}')['s-a'].text, 'draft reply A', 'localStorage holds the draft reply');
+  inputChat('');
+  const deletesA = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-a'));
+  assert.strictEqual(deletesA.length, 1, 'clearing #chat-in must send an immediate DELETE without 350ms debounce: ' + JSON.stringify(calls));
+  assert(/[?&]updated_at=\d+/.test(deletesA[0].url) && !deletesA[0].url.endsWith('updated_at=0'), 'DELETE carries non-zero updated_at: ' + deletesA[0].url);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(JSON.parse(localStorage.getItem('ace_lab_session_inputs_v1') || '{}'), 's-a'), false, 'clearing removes the localStorage draft');
+  const tombA = Number(JSON.parse(localStorage.getItem('ace_lab_session_input_tombstones_v1') || '{}')['s-a'] || 0);
+  const deleteTsA = Number(/updated_at=(\d+)/.exec(deletesA[0].url)[1]);
+  assert(tombA > 0 && tombA === deleteTsA, 'clearing persists the tombstone equal to DELETE updated_at');
+  assert(!sidebarHTML().includes('sess-draft-badge'), 'Draft badge disappears immediately after clearing');
+  const putsAfterClearA = draftCalls('PUT').length;
+  AceLab.mergeServerDrafts([], { 's-a': { text: 'draft reply A', attachments: [], updated_at: Math.max(1, deleteTsA - 5) } });
+  assert.strictEqual(getEl('chat-in').value, '', 'stale mergeServerDrafts must not restore cleared text into #chat-in');
+  assert(!sidebarHTML().includes('sess-draft-badge'), 'stale mergeServerDrafts must not re-light the Draft badge');
+  assert.strictEqual(draftCalls('PUT').length, putsAfterClearA, 'stale mergeServerDrafts must not re-PUT the deleted draft');
+
+  // (b) Reload/second-tab stale localStorage entry missing from serverInputs is dropped locally with zero PUTs.
+  AceLab.state.sessionInputs = { 's-b': { text: 'stale local B', attachments: [], updated_at: 111 } };
+  AceLab.state.currentSessionId = 's-b';
+  AceLab.state.draft = null;
+  AceLab.persistSessionInputsToStorage();
+  getEl('chat-in').value = 'stale local B';
+  AceLab.renderSidebar();
+  assert(sidebarHTML().includes('sess-draft-badge'), 'stale local entry initially badges the row');
+  const putsBeforeDropB = draftCalls('PUT').length;
+  AceLab.mergeServerDrafts([], {});
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(AceLab.state.sessionInputs, 's-b'), false, 'stale local entry absent from serverInputs is dropped');
+  assert.strictEqual(getEl('chat-in').value, '', 'dropping stale local entry clears active #chat-in');
+  assert(!sidebarHTML().includes('sess-draft-badge'), 'dropping stale local entry clears the Draft badge');
+  assert.strictEqual(draftCalls('PUT').length, putsBeforeDropB, 'dropping stale local entry sends 0 PUTs back to server');
+` + `
+  // (c) Pre-hydration clear records a tombstone, queues DELETE, blocks initial merge, then flushes DELETE once hydrated.
+  AceLab.state.hydrated = false;
+  AceLab.state.sessionInputs = { 's-c': { text: 'pre hydration draft', attachments: [], updated_at: 5 } };
+  AceLab.state.currentSessionId = 's-c';
+  AceLab.state.draft = null;
+  getEl('chat-in').value = 'pre hydration draft';
+  const deletesBeforeC = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-c')).length;
+  AceLab.clearSessionComposerInput('s-c');
+  getEl('chat-in').value = '';
+  const tombC = Number((AceLab.state.sessionInputTombstones || {})['s-c'] || 0);
+  assert(tombC > 0, 'pre-hydration clear records a tombstone');
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-c')).length, deletesBeforeC, 'pre-hydration clear must not fire DELETE while unhydrated');
+  AceLab.state.hydrated = true;
+  AceLab.mergeServerDrafts([], { 's-c': { text: 'stale server C', attachments: [], updated_at: Math.max(1, tombC - 1) } });
+  assert.strictEqual(getEl('chat-in').value, '', 'pre-hydration clear blocks initial mergeServerDrafts restoration');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(AceLab.state.sessionInputs, 's-c'), false, 'pre-hydration clear keeps s-c absent after merge');
+  const deletesAfterC = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-c'));
+  assert.strictEqual(deletesAfterC.length, deletesBeforeC + 1, 'queued pre-hydration DELETE flushes exactly once after hydration');
+  assert(deletesAfterC[deletesAfterC.length - 1].url.includes('updated_at=' + tombC), 'flushed DELETE carries the tombstone timestamp: ' + deletesAfterC[deletesAfterC.length - 1].url);
+
+  // (d) Typing after clearing gets a strictly greater updated_at and supersedes the tombstone; stale remote upserts are rejected.
+  AceLab.state.currentSessionId = 's-a';
+  AceLab.state.draft = null;
+  AceLab.state.sessionInputs = {};
+  AceLab.clearSessionComposerInput('s-a');
+  const tombBeforeD = Number((AceLab.state.sessionInputTombstones || {})['s-a'] || 0);
+  assert(tombBeforeD > 0, 'clear records a fresh tombstone for s-a');
+  inputChat('reply after clear');
+  const entryD = AceLab.state.sessionInputs['s-a'];
+  assert(entryD && Number(entryD.updated_at) > tombBeforeD, 'typing after clear uses a strictly greater updated_at than the tombstone');
+  assert.strictEqual(AceLab.state.sessionInputTombstones['s-a'], undefined, 'typing after clear supersedes the tombstone');
+  runTimers();
+  await flush(20);
+  const putsD = draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/sessions/s-a'));
+  assert(putsD.length >= 1, 'typing after clear syncs the new reply via PUT');
+  const bodyD = JSON.parse(putsD[putsD.length - 1].body);
+  assert(bodyD.updated_at > tombBeforeD && bodyD.text === 'reply after clear', 'PUT body carries the superseding updated_at');
+  AceLab.state.sessionInputTombstones['s-d'] = tombBeforeD;
+  const rejected = AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-d', op: 'upsert', source_client_id: 'other-tab', input: { text: 'stale', attachments: [], updated_at: tombBeforeD } });
+  assert.strictEqual(rejected, false, 'remote upsert with updated_at === tombstone is rejected');
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(AceLab.state.sessionInputs, 's-d'), false, 'rejected remote upsert leaves no local draft');
+  const newerTsD = AceLab.nextSessionInputTimestamp('s-d', 0);
+  assert.strictEqual(newerTsD > tombBeforeD, true, 'nextSessionInputTimestamp strictly exceeds the tombstone');
+  const acceptedD = AceLab.applyRemoteDraftEvent({ scope: 'session_input', session_id: 's-d', op: 'upsert', source_client_id: 'other-tab', input: { text: 'newer remote', attachments: [], updated_at: newerTsD } });
+  assert.strictEqual(acceptedD, true, 'remote upsert newer than the tombstone is accepted');
+
+  // (e) beforeunload triggers keepalive: true on PUT and DELETE.
+  AceLab.state.currentSessionId = 's-e';
+  AceLab.state.draft = null;
+  AceLab.state.sessionInputs = {};
+  inputChat('keepalive payload');
+  fireWin('beforeunload');
+  const keepPuts = draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/sessions/s-e') && c.keepalive === true);
+  assert(keepPuts.length >= 1, 'beforeunload flushes the active composer with keepalive: true PUT');
+  AceLab.state.sessionInputs = { 's-e': { text: 'pending delete', attachments: [], updated_at: Date.now() } };
+  getEl('chat-in').value = '';
+  fireWin('beforeunload');
+  const keepDeletes = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-e') && c.keepalive === true);
+  assert(keepDeletes.length >= 1, 'beforeunload flushes a pending DELETE with keepalive: true');
+
+  // (f) Symmetric discardNewDraft (prompt_drafts) does not resurrect on stale mergeServerDrafts while DELETE is in-flight.
+  AceLab.state.currentSessionId = null;
+  AceLab.state.draft = null;
+  getEl('chat-in').value = '';
+  AceLab.startLazyDraft(null, true);
+  const draftIdF = AceLab.state.draft.id;
+  getEl('chat-in').value = 'discard me';
+  AceLab.syncActiveComposerToState();
+  runTimers();
+  await flush(20);
+  const putsFBefore = draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftIdF))).length;
+  assert.strictEqual(putsFBefore, 1, 'draft typed text PUT once after debounce');
+  holdPromptDelete = true;
+  AceLab.deleteNewDraft(draftIdF);
+  const delF = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftIdF)));
+  assert.strictEqual(delF.length, 1, 'discarding a draft sends DELETE immediately (no debounce)');
+  const tombF = Number((AceLab.state.promptDraftTombstones || {})[draftIdF] || 0);
+  assert(tombF > 0, 'discarding a draft records a prompt draft tombstone');
+  AceLab.mergeServerDrafts([{
+    id: draftIdF, primary_project_id: null, linked_project_ids: [], title: 'Discard me',
+    text: 'discard me', attachments: [], mode: 'act', unattended_mode: false, role_id: 'implementer',
+    created_at: 1000, updated_at: Math.max(1, tombF - 1), explicitly_saved: true
+  }], {});
+  assert.strictEqual(AceLab.state.newDrafts.some(d => d.id === draftIdF), false, 'stale mergeServerDrafts must not resurrect a discarded draft while DELETE is in-flight');
+  assert.strictEqual(draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/prompts/' + encodeURIComponent(draftIdF))).length, putsFBefore, 'stale merge must not re-PUT the discarded draft');
+  holdPromptDelete = false;
+  if (releasePromptDelete) releasePromptDelete();
+  await flush(30);
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "draft_reply_deletion_resurrection_fix_harness", harness)
+}
+
+func TestEmbeddedSPADraftSyncReviewRound1Fixes(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const listeners = {};
+const winListeners = {};
+const calls = [];
+const timerMap = new Map();
+let timerSeq = 0;
+let failWrites = false;
+let rejectWrites = false;
+const storageMap = new Map();
+const localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => { storageMap.set(k, String(v)); },
+  removeItem: (k) => { storageMap.delete(k); }
+};
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Promise, decodeURIComponent, encodeURIComponent, isNaN, parseInt, parseFloat,
+  localStorage,
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = ++timerSeq; timerMap.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { timerMap.delete(id); },
+  setInterval: () => 1, clearInterval: () => {}, requestAnimationFrame: () => 1, cancelAnimationFrame: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body ? String(opts.body) : '';
+    const keepalive = Boolean(opts && opts.keepalive);
+    calls.push({ method, url: String(url), body, keepalive });
+    if (String(url).startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [], general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 1, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', hide_flow_sessions: false }, settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        prompt_drafts: [], session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 1
+      });
+    }
+    if ((method === 'PUT' || method === 'DELETE') && /\/api\/v1\/drafts\//.test(String(url))) {
+      if (rejectWrites) throw new Error('network down');
+      if (failWrites) return makeResp(500, { error: 'boom' });
+      return makeResp(200, { ok: true, deleted: true });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', visibilityState: 'visible',
+    documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener: (ev, fn) => { winListeners[ev] = winListeners[ev] || []; winListeners[ev].push(fn); }
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 60) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const runTimers = () => {
+  for (const [id, t] of Array.from(timerMap.entries())) {
+    timerMap.delete(id);
+    try { t.fn(); } catch (err) { /* ignore */ }
+  }
+};
+const inputChat = (value) => {
+  getEl('chat-in').value = value;
+  AceLab.syncActiveComposerToState();
+};
+const draftCalls = (method) => calls.filter(c => c.method === method && /\/api\/v1\/drafts\//.test(c.url));
+const mkDraft = (id, text, updatedAt) => ({
+  id, primary_project_id: null, linked_project_ids: [], title: text, text,
+  attachments: [], mode: 'act', unattended_mode: false, role_id: 'implementer',
+  created_at: Math.max(1, updatedAt - 1000), updated_at: updatedAt, explicitly_saved: false
+});
+
+(async () => {
+  await flush(100);
+  assert.strictEqual(AceLab.state.hydrated, true, 'boot must hydrate state');
+
+  // 1. Monotonic delete timestamps include clock-ahead local updated_at.
+  const aheadTs = Date.now() + 60000;
+  AceLab.state.sessionInputs = { 's-clock': { text: 'ahead', attachments: [], updated_at: aheadTs } };
+  AceLab.state.sessionInputTombstones = {};
+  AceLab.state.currentSessionId = 's-clock';
+  AceLab.state.draft = null;
+  AceLab.clearSessionComposerInput('s-clock');
+  const tombClock = Number(AceLab.state.sessionInputTombstones['s-clock'] || 0);
+  assert(tombClock > aheadTs, 'clearSessionComposerInput deleteTs must exceed clock-ahead entry updated_at: ' + tombClock + ' vs ' + aheadTs);
+  const delClock = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-clock'));
+  assert.strictEqual(delClock.length, 1, 'clear sends DELETE');
+  assert(delClock[0].url.includes('updated_at=' + tombClock), 'session DELETE uses the monotonic timestamp: ' + delClock[0].url);
+  AceLab.state.newDrafts = [mkDraft('d-clock', 'ahead draft', aheadTs)];
+  AceLab.state.promptDraftTombstones = {};
+  AceLab.state.currentSessionId = null;
+  AceLab.state.draft = null;
+  AceLab.deleteNewDraft('d-clock');
+  const tombDraftClock = Number(AceLab.state.promptDraftTombstones['d-clock'] || 0);
+  assert(tombDraftClock > aheadTs, 'deleteNewDraft deleteTs must exceed clock-ahead draft updated_at: ' + tombDraftClock + ' vs ' + aheadTs);
+  const delDraftClock = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/prompts/d-clock'));
+  assert.strictEqual(delDraftClock.length, 1, 'draft discard sends DELETE');
+  assert(delDraftClock[0].url.includes('updated_at=' + tombDraftClock), 'draft DELETE uses monotonic timestamp: ' + delDraftClock[0].url);
+
+  // 2. Failed PUT (500 and network rejection) preserves dirty flags so mergeServerDrafts({}) keeps local drafts.
+  AceLab.state.sessionInputs = {};
+  AceLab.state.sessionInputTombstones = {};
+  AceLab.state.currentSessionId = 's-fail';
+  AceLab.state.draft = null;
+  inputChat('unsaved local 500');
+  failWrites = true;
+  runTimers();
+  await flush(40);
+  AceLab.mergeServerDrafts([], {});
+  assert(AceLab.state.sessionInputs['s-fail'] && AceLab.state.sessionInputs['s-fail'].text === 'unsaved local 500', 'failed 500 PUT keeps dirty session input across mergeServerDrafts');
+  await flush(40);
+  failWrites = false;
+  rejectWrites = true;
+  inputChat('unsaved local reject');
+  runTimers();
+  await flush(40);
+  AceLab.mergeServerDrafts([], {});
+  assert(AceLab.state.sessionInputs['s-fail'] && AceLab.state.sessionInputs['s-fail'].text === 'unsaved local reject', 'rejected session input PUT keeps dirty draft across mergeServerDrafts');
+  rejectWrites = false;
+  await flush(60);
+  inputChat('unsaved local synced');
+  runTimers();
+  await flush(40);
+  AceLab.mergeServerDrafts([], {});
+  assert.strictEqual(AceLab.state.sessionInputs['s-fail'], undefined, 'successful PUT clears dirty so server absence drops the local input draft');
+  // 2b. Prompt drafts: failed PUT (500 and rejection) preserves dirtyPromptDrafts across mergeServerDrafts({}).
+  AceLab.state.currentSessionId = null;
+  AceLab.state.draft = null;
+  AceLab.state.newDrafts = [];
+  AceLab.state.promptDraftTombstones = {};
+  failWrites = true;
+  AceLab.upsertNewDraft(mkDraft('d-fail', 'unsaved draft 500', Date.now()), { immediate: true });
+  await flush(40);
+  AceLab.mergeServerDrafts([], {});
+  assert(AceLab.state.newDrafts.some(d => d.id === 'd-fail' && d.text === 'unsaved draft 500'), 'failed 500 PUT keeps dirty prompt draft across mergeServerDrafts');
+  await flush(40);
+  failWrites = false;
+  rejectWrites = true;
+  AceLab.upsertNewDraft(Object.assign({}, AceLab.findNewDraft('d-fail'), { text: 'unsaved draft reject' }), { immediate: true });
+  await flush(40);
+  AceLab.mergeServerDrafts([], {});
+  assert(AceLab.state.newDrafts.some(d => d.id === 'd-fail' && d.text === 'unsaved draft reject'), 'rejected prompt draft PUT keeps dirty draft across mergeServerDrafts');
+  rejectWrites = false;
+  await flush(60);
+  AceLab.upsertNewDraft(Object.assign({}, AceLab.findNewDraft('d-fail'), { text: 'unsaved draft synced' }), { immediate: true });
+  await flush(40);
+  AceLab.mergeServerDrafts([], {});
+  assert(!AceLab.state.newDrafts.some(d => d.id === 'd-fail'), 'successful prompt draft PUT clears dirty so server absence drops the local draft');
+
+  // 3. Pre-hydration flushPendingDraftSync(false) keeps queued syncs; keepalive flush fires them.
+  AceLab.state.hydrated = false;
+  AceLab.state.sessionInputs = {};
+  AceLab.state.sessionInputTombstones = {};
+  AceLab.state.currentSessionId = 's-pre';
+  AceLab.state.draft = null;
+  inputChat('pre hydration queued');
+  assert.strictEqual(draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/sessions/s-pre')).length, 0, 'pre-hydration typing queues without firing PUT');
+  AceLab.flushPendingDraftSync(false);
+  assert.strictEqual(draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/sessions/s-pre')).length, 0, 'pre-hydration non-keepalive flush leaves queued session UPSERT intact');
+  AceLab.flushPendingDraftSync(true);
+  const preKeep = draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/sessions/s-pre') && c.keepalive === true);
+  assert.strictEqual(preKeep.length, 1, 'pre-hydration keepalive flush fires keepalive:true PUT');
+  assert.strictEqual(JSON.parse(preKeep[0].body).text, 'pre hydration queued', 'keepalive PUT carries the queued text');
+  AceLab.state.currentSessionId = null;
+  AceLab.state.draft = null;
+  AceLab.state.newDrafts = [];
+  AceLab.upsertNewDraft(mkDraft('d-pre', 'pre hydration draft', Date.now()), { immediate: true });
+  assert.strictEqual(draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/prompts/d-pre')).length, 0, 'pre-hydration prompt upsert queues without firing');
+  AceLab.flushPendingDraftSync(false);
+  assert.strictEqual(draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/prompts/d-pre')).length, 0, 'pre-hydration non-keepalive flush leaves queued prompt UPSERT intact');
+  AceLab.flushPendingDraftSync(true);
+  const preDraftKeep = draftCalls('PUT').filter(c => c.url.includes('/api/v1/drafts/prompts/d-pre') && c.keepalive === true);
+  assert.strictEqual(preDraftKeep.length, 1, 'pre-hydration keepalive flush fires keepalive:true prompt PUT');
+  AceLab.state.sessionInputs = { 's-predel': { text: 'queued delete', attachments: [], updated_at: Date.now() } };
+  AceLab.state.currentSessionId = 's-predel';
+  AceLab.clearSessionComposerInput('s-predel');
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-predel')).length, 0, 'pre-hydration clear queues DELETE without firing');
+  AceLab.flushPendingDraftSync(false);
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-predel')).length, 0, 'non-keepalive pre-hydration flush leaves queued DELETE intact');
+  AceLab.flushPendingDraftSync(true);
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-predel') && c.keepalive === true).length, 1, 'pre-hydration keepalive flush fires keepalive:true DELETE');
+  await flush(60);
+
+  // 4. Stale pre-hydration pending delete is cleared (not stuck) when the server has a strictly newer draft.
+  AceLab.state.hydrated = false;
+  AceLab.state.sessionInputs = {};
+  AceLab.state.sessionInputTombstones = {};
+  AceLab.state.promptDraftTombstones = {};
+  AceLab.state.newDrafts = [];
+  const staleBaseTs = Date.now();
+  AceLab.state.sessionInputs['s-stale'] = { text: 'old local', attachments: [], updated_at: staleBaseTs };
+  AceLab.state.currentSessionId = 's-stale';
+  AceLab.state.draft = null;
+  AceLab.clearSessionComposerInput('s-stale');
+  const staleTomb = Number(AceLab.state.sessionInputTombstones['s-stale'] || 0);
+  assert(staleTomb > staleBaseTs, 'pre-hydration delete computes a monotonic tombstone above the old local entry');
+  AceLab.state.hydrated = true;
+  AceLab.mergeServerDrafts([], { 's-stale': { text: 'newer server', attachments: [], updated_at: staleTomb + 500 } });
+  const mergedStale = AceLab.state.sessionInputs['s-stale'];
+  assert(mergedStale && mergedStale.text === 'newer server', 'strictly newer server input supersedes stale pre-hydration delete');
+  const staleDelsBefore = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-stale')).length;
+  AceLab.flushPendingDraftSync(false);
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/sessions/s-stale')).length, staleDelsBefore, 'stale pending session delete was cleared, not flushed later');
+  AceLab.state.hydrated = false;
+  AceLab.state.currentSessionId = null;
+  AceLab.state.draft = null;
+  const dStaleTs = Date.now();
+  AceLab.state.newDrafts = [mkDraft('d-stale', 'old draft', dStaleTs)];
+  AceLab.deleteNewDraft('d-stale');
+  const dStaleTomb = Number(AceLab.state.promptDraftTombstones['d-stale'] || 0);
+  assert(dStaleTomb > dStaleTs, 'pre-hydration draft delete computes a monotonic tombstone');
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/prompts/d-stale')).length, 0, 'pre-hydration draft delete queues without firing');
+  AceLab.state.hydrated = true;
+  AceLab.mergeServerDrafts([mkDraft('d-stale', 'newer server draft', dStaleTomb + 500)], {});
+  const mergedStaleDraft = AceLab.state.newDrafts.find(d => d.id === 'd-stale');
+  assert(mergedStaleDraft && mergedStaleDraft.text === 'newer server draft', 'strictly newer server prompt draft supersedes stale pre-hydration delete');
+  const dStaleDelsBefore = draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/prompts/d-stale')).length;
+  AceLab.flushPendingDraftSync(false);
+  assert.strictEqual(draftCalls('DELETE').filter(c => c.url.includes('/api/v1/drafts/prompts/d-stale')).length, dStaleDelsBefore, 'stale pending prompt delete was cleared, not flushed later');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "draft_sync_review_round1_fixes_harness", harness)
 }

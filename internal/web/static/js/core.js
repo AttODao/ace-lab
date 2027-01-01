@@ -11,7 +11,9 @@
   const INSPECTOR_DOCK_KEY = 'ace_lab_inspector_dock_v1';
   const UI_PREFS_STORAGE_KEY = 'ace_lab_ui_prefs_v1';
   const SESSION_INPUTS_KEY = 'ace_lab_session_inputs_v1';
+  const SESSION_INPUT_TOMBSTONES_KEY = 'ace_lab_session_input_tombstones_v1';
   const NEW_DRAFTS_KEY = 'ace_lab_new_drafts_v1';
+  const PROMPT_DRAFT_TOMBSTONES_KEY = 'ace_lab_prompt_draft_tombstones_v1';
   const MAX_SESSION_INPUTS = 100;
   const MAX_NEW_DRAFTS = 50;
   const MAX_DEQUEUED_QUEUE_IDS = 200;
@@ -3550,7 +3552,9 @@
     profileSaveError: '',
     availableModels: [],
     sessionInputs: {},
+    sessionInputTombstones: {},
     newDrafts: [],
+    promptDraftTombstones: {},
     lastSeq: 0,
     wsSnapshotFloorSeq: 0,
     seenSeqs: new Set(),
@@ -4675,6 +4679,123 @@
   }
 
   /* ===== Per-Session Prompt Buffer & Multi-Draft Persistence ===== */
+  const DRAFT_SYNC_DEBOUNCE_MS = 350;
+  const pendingPromptSync = new Map();
+  const pendingSessionSync = new Map();
+  // Local dirty/idempotency state so server snapshots and stale localStorage entries can never
+  // resurrect a draft reply or new-session draft that the user cleared/discarded.
+  const dirtySessionInputs = new Set();
+  const dirtyPromptDrafts = new Set();
+  const inFlightSessionSync = new Map();
+  const inFlightPromptSync = new Map();
+  let draftSyncSeqCounter = 0;
+  let lastComposerTimestamp = 0;
+
+  function nextComposerTimestamp(minTs) {
+    lastComposerTimestamp = Math.max(Date.now(), lastComposerTimestamp + 1, Number(minTs || 0));
+    return lastComposerTimestamp;
+  }
+
+  function nextSessionInputTimestamp(sid, minTs) {
+    const entry = (state.sessionInputs && state.sessionInputs[sid]) || null;
+    const entryTs = Number((entry && entry.updated_at) || 0);
+    const tombTs = Number((state.sessionInputTombstones && state.sessionInputTombstones[sid]) || 0);
+    const pending = pendingSessionSync.get(sid) || null;
+    const pendingTs = Number((pending && pending.updated_at) || 0);
+    const inFlight = inFlightSessionSync.get(sid) || null;
+    const inFlightTs = Number((inFlight && inFlight.updated_at) || 0);
+    return nextComposerTimestamp(Math.max(
+      entryTs + 1,
+      tombTs + 1,
+      pendingTs + 1,
+      inFlightTs + 1,
+      Number(minTs || 0)
+    ));
+  }
+
+  function nextPromptDraftTimestamp(draftId, minTs) {
+    const existing = findNewDraft(draftId);
+    const entryTs = Number((existing && existing.updated_at) || 0);
+    const tombTs = Number((state.promptDraftTombstones && state.promptDraftTombstones[draftId]) || 0);
+    const pending = pendingPromptSync.get(draftId) || null;
+    const pendingTs = Number((pending && pending.updated_at) || 0);
+    const inFlight = inFlightPromptSync.get(draftId) || null;
+    const inFlightTs = Number((inFlight && inFlight.updated_at) || 0);
+    return nextComposerTimestamp(Math.max(
+      entryTs + 1,
+      tombTs + 1,
+      pendingTs + 1,
+      inFlightTs + 1,
+      Number(minTs || 0)
+    ));
+  }
+
+  function pruneTombstonesMap(mapObj, maxEntries) {
+    if (!mapObj || typeof mapObj !== 'object') return {};
+    const keys = Object.keys(mapObj);
+    if (keys.length <= maxEntries) return mapObj;
+    keys.sort((a, b) => Number(mapObj[b] || 0) - Number(mapObj[a] || 0));
+    const trimmed = {};
+    for (const k of keys.slice(0, maxEntries)) {
+      trimmed[k] = Number(mapObj[k] || 0);
+    }
+    return trimmed;
+  }
+
+  function loadTombstonesFromStorage(key, maxEntries) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const out = {};
+      for (const k of Object.keys(parsed)) {
+        const ts = Number(parsed[k] || 0);
+        if (!k || !(ts > 0)) continue;
+        out[k] = ts;
+      }
+      return pruneTombstonesMap(out, maxEntries);
+    } catch (err) {
+      return {};
+    }
+  }
+
+  function persistTombstonesToStorage(key, mapObj, maxEntries) {
+    const pruned = pruneTombstonesMap(mapObj || {}, maxEntries);
+    try {
+      localStorage.setItem(key, JSON.stringify(pruned));
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+    return pruned;
+  }
+
+  function loadSessionInputTombstonesFromStorage() {
+    state.sessionInputTombstones = loadTombstonesFromStorage(SESSION_INPUT_TOMBSTONES_KEY, MAX_SESSION_INPUTS);
+    return state.sessionInputTombstones;
+  }
+
+  function persistSessionInputTombstonesToStorage() {
+    state.sessionInputTombstones = persistTombstonesToStorage(
+      SESSION_INPUT_TOMBSTONES_KEY,
+      state.sessionInputTombstones,
+      MAX_SESSION_INPUTS
+    );
+  }
+
+  function loadPromptDraftTombstonesFromStorage() {
+    state.promptDraftTombstones = loadTombstonesFromStorage(PROMPT_DRAFT_TOMBSTONES_KEY, MAX_NEW_DRAFTS);
+    return state.promptDraftTombstones;
+  }
+
+  function persistPromptDraftTombstonesToStorage() {
+    state.promptDraftTombstones = persistTombstonesToStorage(
+      PROMPT_DRAFT_TOMBSTONES_KEY,
+      state.promptDraftTombstones,
+      MAX_NEW_DRAFTS
+    );
+  }
+
   function cloneAttachments(atts) {
     if (!Array.isArray(atts)) return [];
     return atts
@@ -4694,6 +4815,7 @@
   }
 
   function loadSessionInputsFromStorage() {
+    loadSessionInputTombstonesFromStorage();
     try {
       const raw = localStorage.getItem(SESSION_INPUTS_KEY);
       if (!raw) {
@@ -4732,6 +4854,7 @@
     } catch (err) {
       // Ignore storage quota or private browsing errors.
     }
+    persistSessionInputTombstonesToStorage();
   }
 
   function getSessionComposerInput(sid) {
@@ -4751,17 +4874,26 @@
     if (!state.sessionInputs || typeof state.sessionInputs !== 'object') {
       state.sessionInputs = {};
     }
+    if (!state.sessionInputTombstones || typeof state.sessionInputTombstones !== 'object') {
+      state.sessionInputTombstones = {};
+    }
     const o = opts && typeof opts === 'object' ? opts : {};
     const text = String((payload && payload.text) || '');
     const attachments = cloneAttachments(payload && payload.attachments);
     const prev = state.sessionInputs[sid] || null;
     const hadPrev = Boolean(prev && (String(prev.text || '').trim().length > 0 || (Array.isArray(prev.attachments) && prev.attachments.length > 0)));
+    const payloadTs = Number(payload && payload.updated_at) || 0;
     if (!text.trim() && attachments.length === 0) {
-      if (!prev) return;
+      const pending = pendingSessionSync.get(sid) || null;
+      const inFlight = inFlightSessionSync.get(sid) || null;
+      if (!prev && !pending && !inFlight && !o.forceDelete) return;
+      const deleteTs = o.skipRemote && payloadTs > 0 ? payloadTs : nextSessionInputTimestamp(sid, payloadTs);
       delete state.sessionInputs[sid];
+      dirtySessionInputs.delete(sid);
+      state.sessionInputTombstones[sid] = Math.max(Number(state.sessionInputTombstones[sid] || 0), deleteTs);
       persistSessionInputsToStorage();
       if (!o.skipRemote) {
-        scheduleSessionInputSync(sid, null, Boolean(o.immediate));
+        scheduleSessionInputSync(sid, null, true, Boolean(o.keepalive), deleteTs);
       }
       if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
       return;
@@ -4769,15 +4901,23 @@
     if (prev && sessionInputEquals(prev, { text, attachments })) {
       return;
     }
-    const updatedAt = Number(payload && payload.updated_at) > 0 ? Number(payload.updated_at) : Date.now();
+    const updatedAt = o.skipRemote && payloadTs > 0 ? payloadTs : nextSessionInputTimestamp(sid, payloadTs);
+    if (!o.skipRemote || updatedAt > Number(state.sessionInputTombstones[sid] || 0)) {
+      delete state.sessionInputTombstones[sid];
+    }
     state.sessionInputs[sid] = {
       text,
       attachments,
       updated_at: updatedAt
     };
+    if (!o.skipRemote) {
+      dirtySessionInputs.add(sid);
+    } else {
+      dirtySessionInputs.delete(sid);
+    }
     persistSessionInputsToStorage();
     if (!o.skipRemote) {
-      scheduleSessionInputSync(sid, state.sessionInputs[sid], Boolean(o.immediate));
+      scheduleSessionInputSync(sid, state.sessionInputs[sid], Boolean(o.immediate), Boolean(o.keepalive));
     }
     if (!hadPrev && typeof AceLab.renderSidebar === 'function') {
       AceLab.renderSidebar();
@@ -4785,15 +4925,37 @@
   }
 
   function clearSessionComposerInput(sid, opts) {
-    if (!sid || !state.sessionInputs) return;
+    if (!sid) return;
+    if (!state.sessionInputs || typeof state.sessionInputs !== 'object') {
+      state.sessionInputs = {};
+    }
+    if (!state.sessionInputTombstones || typeof state.sessionInputTombstones !== 'object') {
+      state.sessionInputTombstones = {};
+    }
     const o = opts && typeof opts === 'object' ? opts : {};
-    if (Object.prototype.hasOwnProperty.call(state.sessionInputs, sid)) {
-      delete state.sessionInputs[sid];
-      persistSessionInputsToStorage();
-      if (!o.skipRemote) {
-        scheduleSessionInputSync(sid, null, true);
-      }
-      if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+    const prevPending = pendingSessionSync.get(sid) || null;
+    const prevInFlight = inFlightSessionSync.get(sid) || null;
+    const hadPrev = Object.prototype.hasOwnProperty.call(state.sessionInputs, sid);
+    const wasDraftReply = hasSessionDraftReply(sid);
+    const hadPending = Boolean(prevPending);
+    const hadInFlight = Boolean(prevInFlight);
+    const optTs = Number(o.updatedAt || 0);
+    // Compute the monotonic delete timestamp BEFORE clearing pending state or the local entry so
+    // entryTs, pendingTs, and inFlightTs all raise the floor and the DELETE cannot lose to stale echoes.
+    const deleteTs = o.skipRemote && optTs > 0 ? optTs : nextSessionInputTimestamp(sid, o.skipRemote ? optTs : 0);
+    if (prevPending && prevPending.timer) clearTimeout(prevPending.timer);
+    if (!o.skipRemote) {
+      pendingSessionSync.delete(sid);
+    }
+    delete state.sessionInputs[sid];
+    dirtySessionInputs.delete(sid);
+    state.sessionInputTombstones[sid] = Math.max(Number(state.sessionInputTombstones[sid] || 0), deleteTs);
+    persistSessionInputsToStorage();
+    if (!o.skipRemote && (hadPrev || hadPending || hadInFlight || o.forceRemote)) {
+      scheduleSessionInputSync(sid, null, true, Boolean(o.keepalive), deleteTs);
+    }
+    if ((hadPrev || wasDraftReply) && typeof AceLab.renderSidebar === 'function') {
+      AceLab.renderSidebar();
     }
   }
 
@@ -4926,6 +5088,7 @@
   }
 
   function loadNewDraftsFromStorage() {
+    loadPromptDraftTombstonesFromStorage();
     try {
       const raw = localStorage.getItem(NEW_DRAFTS_KEY);
       if (!raw) {
@@ -4962,6 +5125,7 @@
     } catch (err) {
       // Ignore storage quota or private browsing errors.
     }
+    persistPromptDraftTombstonesToStorage();
   }
 
   function findNewDraft(draftId) {
@@ -4973,6 +5137,9 @@
     const o = opts && typeof opts === 'object' ? opts : {};
     const norm = normalizeDraftRecord(draft);
     if (!norm) return null;
+    if (!state.promptDraftTombstones || typeof state.promptDraftTombstones !== 'object') {
+      state.promptDraftTombstones = {};
+    }
     norm.title = deriveDraftTitle(norm);
     if (!Array.isArray(state.newDrafts)) state.newDrafts = [];
     const idx = state.newDrafts.findIndex((d) => d && d.id === norm.id);
@@ -4980,18 +5147,29 @@
       const existing = state.newDrafts[idx];
       norm.created_at = existing.created_at || norm.created_at;
       if (!o.preserveUpdatedAt) {
-        norm.updated_at = Date.now();
+        norm.updated_at = nextPromptDraftTimestamp(norm.id, Number(norm.updated_at || 0) || Date.now());
       }
       state.newDrafts[idx] = norm;
     } else {
       if (!o.preserveUpdatedAt) {
-        norm.updated_at = Date.now();
+        norm.updated_at = nextPromptDraftTimestamp(norm.id, Number(norm.updated_at || 0) || Date.now());
       }
       state.newDrafts.unshift(norm);
     }
+    const normTs = Number(norm.updated_at || 0);
+    if (!o.skipRemote) {
+      delete state.promptDraftTombstones[norm.id];
+      dirtyPromptDrafts.add(norm.id);
+    } else {
+      dirtyPromptDrafts.delete(norm.id);
+      const tombTs = Number(state.promptDraftTombstones[norm.id] || 0);
+      if (normTs > 0 && normTs > tombTs) {
+        delete state.promptDraftTombstones[norm.id];
+      }
+    }
     persistNewDraftsToStorage();
     if (!o.skipRemote) {
-      schedulePromptDraftSync(norm.id, norm, Boolean(o.immediate));
+      schedulePromptDraftSync(norm.id, norm, Boolean(o.immediate), Boolean(o.keepalive));
     }
     return norm;
   }
@@ -4999,21 +5177,40 @@
   function deleteNewDraft(draftId, opts) {
     if (!draftId) return false;
     const o = opts && typeof opts === 'object' ? opts : {};
+    if (!state.promptDraftTombstones || typeof state.promptDraftTombstones !== 'object') {
+      state.promptDraftTombstones = {};
+    }
+    const prevPending = pendingPromptSync.get(draftId) || null;
+    const hadPending = Boolean(prevPending);
+    const hadInFlight = inFlightPromptSync.has(draftId);
+    // Compute the monotonic delete timestamp BEFORE cancelling the pending entry or removing the
+    // local draft so pendingTs and entryTs raise the floor and the DELETE cannot lose to stale echoes.
+    let deleteTs = 0;
+    if (!o.consumed) {
+      const optTs = Number(o.updatedAt || 0);
+      deleteTs = o.skipRemote && optTs > 0 ? optTs : nextPromptDraftTimestamp(draftId, o.skipRemote ? optTs : 0);
+    }
     cancelPendingPromptDraftSync(draftId);
     if (o.consumed) {
       markDraftConsumed(draftId);
     }
-    if (!Array.isArray(state.newDrafts)) return false;
-    const before = state.newDrafts.length;
-    state.newDrafts = state.newDrafts.filter((d) => d && d.id !== draftId);
-    if (state.newDrafts.length !== before) {
-      persistNewDraftsToStorage();
-      if (!o.skipRemote) {
-        schedulePromptDraftSync(draftId, null, true);
-      }
-      return true;
+    let removed = false;
+    if (Array.isArray(state.newDrafts)) {
+      const before = state.newDrafts.length;
+      state.newDrafts = state.newDrafts.filter((d) => d && d.id !== draftId);
+      removed = state.newDrafts.length !== before;
     }
-    return false;
+    dirtyPromptDrafts.delete(draftId);
+    if (!o.consumed) {
+      state.promptDraftTombstones[draftId] = Math.max(Number(state.promptDraftTombstones[draftId] || 0), deleteTs);
+    }
+    if (removed || !o.consumed) {
+      persistNewDraftsToStorage();
+    }
+    if (!o.skipRemote && (removed || hadPending || hadInFlight || o.forceRemote)) {
+      schedulePromptDraftSync(draftId, null, true, Boolean(o.keepalive), deleteTs || undefined);
+    }
+    return removed;
   }
 
   function syncActiveComposerToState(opts) {
@@ -5023,7 +5220,10 @@
     const atts = cloneAttachments(state.attachments);
 
     if (state.currentSessionId && !state.draft) {
-      setSessionComposerInput(state.currentSessionId, { text, attachments: atts }, { immediate: Boolean(o.immediate) });
+      setSessionComposerInput(state.currentSessionId, { text, attachments: atts }, {
+        immediate: Boolean(o.immediate),
+        keepalive: Boolean(o.keepalive)
+      });
       return;
     }
 
@@ -5044,14 +5244,17 @@
         state.draft.title = deriveDraftTitle(state.draft);
         if (!existingSaved || !draftContentEquals(existingSaved, state.draft)) {
           state.draft.updated_at = Date.now();
-          upsertNewDraft(state.draft, { immediate: Boolean(o.immediate) });
+          upsertNewDraft(state.draft, {
+            immediate: Boolean(o.immediate),
+            keepalive: Boolean(o.keepalive)
+          });
         }
       } else {
         state.draft.title = state.draft.primary_project_id
           ? (projectByID(state.draft.primary_project_id)?.display_name || 'New session')
           : 'General';
         if (wasSaved) {
-          deleteNewDraft(state.draft.id);
+          deleteNewDraft(state.draft.id, { keepalive: Boolean(o.keepalive) });
         }
       }
 
@@ -5103,15 +5306,18 @@
     }
   }
 
-  const DRAFT_SYNC_DEBOUNCE_MS = 350;
-  const pendingPromptSync = new Map();
-  const pendingSessionSync = new Map();
-
   function cancelPendingPromptDraftSync(draftId) {
     if (!draftId) return;
     const prev = pendingPromptSync.get(draftId);
     if (prev && prev.timer) clearTimeout(prev.timer);
     pendingPromptSync.delete(draftId);
+  }
+
+  function cancelPendingSessionInputSync(sid) {
+    if (!sid) return;
+    const prev = pendingSessionSync.get(sid);
+    if (prev && prev.timer) clearTimeout(prev.timer);
+    pendingSessionSync.delete(sid);
   }
 
   function handleConsumedPromptDraft(draftId, createdSessionId) {
@@ -5171,137 +5377,396 @@
     }
   }
 
-  function pushPromptDraftToServer(draftId, draftObj, useKeepalive) {
-    if (!draftId || !state.hydrated || state.authRequired) return;
-    if (!draftObj) {
-      const url = `/api/v1/drafts/prompts/${encodeURIComponent(draftId)}?source_client_id=${encodeURIComponent(state.clientTabId || '')}`;
-      sendDraftRequest(url, 'DELETE', undefined, useKeepalive);
-      return;
+  function pushPromptDraftToServer(draftId, draftObj, useKeepalive, deleteTs) {
+    if (!draftId || state.authRequired || (!state.hydrated && !useKeepalive)) return null;
+    const op = draftObj ? 'upsert' : 'delete';
+    let updatedAt = op === 'delete'
+      ? Number(deleteTs || 0)
+      : Number(draftObj && draftObj.updated_at || 0);
+    if (!(updatedAt > 0)) {
+      updatedAt = op === 'delete'
+        ? Number((state.promptDraftTombstones && state.promptDraftTombstones[draftId]) || 0)
+        : Date.now();
     }
-    const payload = {
-      primary_project_id: draftObj.primary_project_id || null,
-      linked_project_ids: Array.isArray(draftObj.linked_project_ids) ? draftObj.linked_project_ids.slice() : [],
-      title: String(draftObj.title || ''),
-      text: String(draftObj.text || ''),
-      attachments: cloneAttachments(draftObj.attachments),
-      mode: draftObj.mode === 'ask_plan' ? 'ask_plan' : 'act',
-      unattended_mode: Boolean(draftObj.unattended_mode),
-      user_overridden_controls: Boolean(draftObj.user_overridden_controls),
-      role_id: String(draftObj.role_id || 'implementer'),
-      model_id: draftObj.model_id || null,
-      engine_id: draftObj.engine_id || null,
-      behavior_profile_id: draftObj.behavior_profile_id || null,
-      effort: String(draftObj.effort || '').trim().toLowerCase(),
-      explicitly_saved: Boolean(draftObj.explicitly_saved),
-      created_at: Number(draftObj.created_at || Date.now()),
-      updated_at: Number(draftObj.updated_at || Date.now()),
-      source_client_id: String(state.clientTabId || '')
-    };
-    const req = sendDraftRequest(`/api/v1/drafts/prompts/${encodeURIComponent(draftId)}`, 'PUT', payload, useKeepalive);
-    if (!useKeepalive && req && typeof req.then === 'function') {
-      req.then((resp) => {
-        if (!resp || !resp.ok || typeof resp.json !== 'function') return null;
-        return resp.json().catch(() => null);
-      }).then((data) => {
-        if (data && data.consumed === true) {
+    if (!(updatedAt > 0)) updatedAt = Date.now();
+
+    const seq = ++draftSyncSeqCounter;
+    const prev = inFlightPromptSync.get(draftId) || null;
+    const prevPromise = prev && prev.promise ? prev.promise : null;
+    const entry = { seq, op, updated_at: updatedAt, promise: null };
+
+    const execute = () => {
+      let reqPromise;
+      if (op === 'delete') {
+        const url = `/api/v1/drafts/prompts/${encodeURIComponent(draftId)}?source_client_id=${encodeURIComponent(state.clientTabId || '')}&updated_at=${encodeURIComponent(String(updatedAt))}`;
+        reqPromise = sendDraftRequest(url, 'DELETE', undefined, useKeepalive);
+      } else {
+        const payload = {
+          primary_project_id: draftObj.primary_project_id || null,
+          linked_project_ids: Array.isArray(draftObj.linked_project_ids) ? draftObj.linked_project_ids.slice() : [],
+          title: String(draftObj.title || ''),
+          text: String(draftObj.text || ''),
+          attachments: cloneAttachments(draftObj.attachments),
+          mode: draftObj.mode === 'ask_plan' ? 'ask_plan' : 'act',
+          unattended_mode: Boolean(draftObj.unattended_mode),
+          user_overridden_controls: Boolean(draftObj.user_overridden_controls),
+          role_id: String(draftObj.role_id || 'implementer'),
+          model_id: draftObj.model_id || null,
+          engine_id: draftObj.engine_id || null,
+          behavior_profile_id: draftObj.behavior_profile_id || null,
+          effort: String(draftObj.effort || '').trim().toLowerCase(),
+          explicitly_saved: Boolean(draftObj.explicitly_saved),
+          created_at: Number(draftObj.created_at || Date.now()),
+          updated_at: updatedAt,
+          source_client_id: String(state.clientTabId || '')
+        };
+        reqPromise = sendDraftRequest(`/api/v1/drafts/prompts/${encodeURIComponent(draftId)}`, 'PUT', payload, useKeepalive);
+      }
+      const settled = Promise.resolve(reqPromise).then((resp) => {
+        if (!resp || !resp.ok) return { ok: false, data: null };
+        if (typeof resp.json !== 'function') return { ok: true, data: null };
+        return Promise.resolve(resp.json()).catch(() => null).then((data) => ({ ok: true, data }));
+      }).then((res) => {
+        const ok = Boolean(res && res.ok === true);
+        const data = res && res.data ? res.data : null;
+        const cur = inFlightPromptSync.get(draftId);
+        if (cur && cur.seq === entry.seq) {
+          inFlightPromptSync.delete(draftId);
+          if (op === 'upsert' && ok && (!data || !Object.prototype.hasOwnProperty.call(data, 'stale') || data.stale !== true)) {
+            const latestPending = pendingPromptSync.get(draftId) || null;
+            const localDraft = findNewDraft(draftId);
+            if (
+              (!latestPending || Number(latestPending.updated_at || 0) <= updatedAt) &&
+              (!localDraft || Number(localDraft.updated_at || 0) <= updatedAt)
+            ) {
+              dirtyPromptDrafts.delete(draftId);
+            }
+          }
+        }
+        if (op === 'upsert' && data && data.consumed === true) {
           handleConsumedPromptDraft(draftId, data.session_id ? String(data.session_id) : '');
         }
-      }).catch(() => {});
-    }
-  }
-
-  function pushSessionInputToServer(sid, inputObj, useKeepalive) {
-    if (!sid || !state.hydrated || state.authRequired) return;
-    if (!inputObj || (!String(inputObj.text || '').trim() && (!Array.isArray(inputObj.attachments) || inputObj.attachments.length === 0))) {
-      const url = `/api/v1/drafts/sessions/${encodeURIComponent(sid)}?source_client_id=${encodeURIComponent(state.clientTabId || '')}`;
-      sendDraftRequest(url, 'DELETE', undefined, useKeepalive);
-      return;
-    }
-    const payload = {
-      text: String(inputObj.text || ''),
-      attachments: cloneAttachments(inputObj.attachments),
-      updated_at: Number(inputObj.updated_at || Date.now()),
-      source_client_id: String(state.clientTabId || '')
+        return data;
+      }).catch(() => {
+        const cur = inFlightPromptSync.get(draftId);
+        if (cur && cur.seq === entry.seq) inFlightPromptSync.delete(draftId);
+        return null;
+      });
+      const curBefore = inFlightPromptSync.get(draftId);
+      if (!curBefore || curBefore.seq <= entry.seq) {
+        entry.promise = settled;
+        inFlightPromptSync.set(draftId, entry);
+      }
+      return settled;
     };
-    sendDraftRequest(`/api/v1/drafts/sessions/${encodeURIComponent(sid)}`, 'PUT', payload, useKeepalive);
+
+    if (!useKeepalive && prevPromise) {
+      const chained = Promise.resolve(prevPromise).then(() => execute(), () => execute());
+      entry.promise = chained;
+      inFlightPromptSync.set(draftId, entry);
+      return chained;
+    }
+    return execute();
   }
 
-  function schedulePromptDraftSync(draftId, draftObj, immediate) {
-    if (!draftId || !state.hydrated || state.authRequired) return;
+  function pushSessionInputToServer(sid, inputObj, useKeepalive, deleteTs) {
+    if (!sid || state.authRequired || (!state.hydrated && !useKeepalive)) return null;
+    const isDelete = !inputObj || (!String(inputObj.text || '').trim() && (!Array.isArray(inputObj.attachments) || inputObj.attachments.length === 0));
+    const op = isDelete ? 'delete' : 'upsert';
+    let updatedAt = isDelete ? Number(deleteTs || 0) : Number(inputObj.updated_at || 0);
+    if (!(updatedAt > 0)) {
+      updatedAt = isDelete
+        ? Number((state.sessionInputTombstones && state.sessionInputTombstones[sid]) || 0)
+        : Number(inputObj.updated_at || 0);
+    }
+    if (!(updatedAt > 0)) updatedAt = Date.now();
+
+    const seq = ++draftSyncSeqCounter;
+    const prev = inFlightSessionSync.get(sid) || null;
+    const prevPromise = prev && prev.promise ? prev.promise : null;
+    const entry = { seq, op, updated_at: updatedAt, promise: null };
+
+    const execute = () => {
+      let reqPromise;
+      if (isDelete) {
+        const url = `/api/v1/drafts/sessions/${encodeURIComponent(sid)}?source_client_id=${encodeURIComponent(state.clientTabId || '')}&updated_at=${encodeURIComponent(String(updatedAt))}`;
+        reqPromise = sendDraftRequest(url, 'DELETE', undefined, useKeepalive);
+      } else {
+        const payload = {
+          text: String(inputObj.text || ''),
+          attachments: cloneAttachments(inputObj.attachments),
+          updated_at: updatedAt,
+          source_client_id: String(state.clientTabId || '')
+        };
+        reqPromise = sendDraftRequest(`/api/v1/drafts/sessions/${encodeURIComponent(sid)}`, 'PUT', payload, useKeepalive);
+      }
+      const settled = Promise.resolve(reqPromise).then((resp) => {
+        if (!resp || !resp.ok) return { ok: false, data: null };
+        if (typeof resp.json !== 'function') return { ok: true, data: null };
+        return Promise.resolve(resp.json()).catch(() => null).then((data) => ({ ok: true, data }));
+      }).then((res) => {
+        const ok = Boolean(res && res.ok === true);
+        const data = res && res.data ? res.data : null;
+        const cur = inFlightSessionSync.get(sid);
+        if (cur && cur.seq === entry.seq) {
+          inFlightSessionSync.delete(sid);
+          if (op === 'upsert' && ok && (!data || data.stale !== true)) {
+            const latestPending = pendingSessionSync.get(sid) || null;
+            const local = state.sessionInputs && state.sessionInputs[sid];
+            if (
+              (!latestPending || Number(latestPending.updated_at || 0) <= updatedAt) &&
+              (!local || Number(local.updated_at || 0) <= updatedAt)
+            ) {
+              dirtySessionInputs.delete(sid);
+            }
+          }
+        }
+        return data;
+      }).catch(() => {
+        const cur = inFlightSessionSync.get(sid);
+        if (cur && cur.seq === entry.seq) inFlightSessionSync.delete(sid);
+        return null;
+      });
+      const curBefore = inFlightSessionSync.get(sid);
+      if (!curBefore || curBefore.seq <= entry.seq) {
+        entry.promise = settled;
+        inFlightSessionSync.set(sid, entry);
+      }
+      return settled;
+    };
+
+    if (!useKeepalive && prevPromise) {
+      const chained = Promise.resolve(prevPromise).then(() => execute(), () => execute());
+      entry.promise = chained;
+      inFlightSessionSync.set(sid, entry);
+      return chained;
+    }
+    return execute();
+  }
+
+  function schedulePromptDraftSync(draftId, draftObj, immediate, useKeepalive, deleteTs) {
+    if (!draftId) return;
     const prev = pendingPromptSync.get(draftId);
     if (prev && prev.timer) clearTimeout(prev.timer);
-    if (immediate) {
-      pendingPromptSync.delete(draftId);
-      pushPromptDraftToServer(draftId, draftObj, false);
-      return;
+    const op = draftObj ? 'upsert' : 'delete';
+    let updatedAt;
+    if (op === 'delete') {
+      updatedAt = Number(deleteTs || 0);
+      if (!(updatedAt > 0)) updatedAt = Number((state.promptDraftTombstones && state.promptDraftTombstones[draftId]) || 0);
+      if (!(updatedAt > 0)) updatedAt = Date.now();
+    } else {
+      const norm = normalizeDraftRecord(draftObj);
+      updatedAt = Number((norm && norm.updated_at) || 0) || Date.now();
+      draftObj = norm || draftObj;
     }
     const entry = {
-      draft: draftObj ? normalizeDraftRecord(draftObj) : null,
-      timer: setTimeout(() => {
-        pendingPromptSync.delete(draftId);
-        pushPromptDraftToServer(draftId, entry.draft, false);
-      }, DRAFT_SYNC_DEBOUNCE_MS)
+      op,
+      draft: op === 'delete' ? null : draftObj,
+      updated_at: updatedAt,
+      timer: null
     };
+    const sendNow = op === 'delete' || immediate || useKeepalive;
+    if (!state.hydrated || state.authRequired) {
+      // Never drop a pending sync before hydration: keep an untimed entry so
+      // mergeServerDrafts flushes it as soon as the session state is hydrated.
+      pendingPromptSync.set(draftId, entry);
+      return;
+    }
+    if (sendNow) {
+      pendingPromptSync.delete(draftId);
+      pushPromptDraftToServer(draftId, op === 'delete' ? null : entry.draft, Boolean(useKeepalive), op === 'delete' ? updatedAt : 0);
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      const cur = pendingPromptSync.get(draftId);
+      if (cur === entry) pendingPromptSync.delete(draftId);
+      pushPromptDraftToServer(draftId, entry.draft, false, 0);
+    }, DRAFT_SYNC_DEBOUNCE_MS);
     pendingPromptSync.set(draftId, entry);
   }
 
-  function scheduleSessionInputSync(sid, inputObj, immediate) {
-    if (!sid || !state.hydrated || state.authRequired) return;
+  function scheduleSessionInputSync(sid, inputObj, immediate, useKeepalive, deleteTs) {
+    if (!sid) return;
     const prev = pendingSessionSync.get(sid);
     if (prev && prev.timer) clearTimeout(prev.timer);
-    if (immediate) {
-      pendingSessionSync.delete(sid);
-      pushSessionInputToServer(sid, inputObj, false);
-      return;
+    const isDelete = !inputObj || (!String(inputObj.text || '').trim() && (!Array.isArray(inputObj.attachments) || inputObj.attachments.length === 0));
+    const op = isDelete ? 'delete' : 'upsert';
+    let updatedAt;
+    if (isDelete) {
+      updatedAt = Number(deleteTs || 0);
+      if (!(updatedAt > 0)) updatedAt = Number((state.sessionInputTombstones && state.sessionInputTombstones[sid]) || 0);
+      if (!(updatedAt > 0)) updatedAt = Date.now();
+    } else {
+      updatedAt = Number(inputObj.updated_at || 0) || Date.now();
     }
     const entry = {
-      input: inputObj ? { text: String(inputObj.text || ''), attachments: cloneAttachments(inputObj.attachments), updated_at: Number(inputObj.updated_at || Date.now()) } : null,
-      timer: setTimeout(() => {
-        pendingSessionSync.delete(sid);
-        pushSessionInputToServer(sid, entry.input, false);
-      }, DRAFT_SYNC_DEBOUNCE_MS)
+      op,
+      input: isDelete ? null : {
+        text: String(inputObj.text || ''),
+        attachments: cloneAttachments(inputObj.attachments),
+        updated_at: updatedAt
+      },
+      updated_at: updatedAt,
+      timer: null
     };
+    const sendNow = isDelete || Boolean(immediate) || Boolean(useKeepalive);
+    if (!state.hydrated || state.authRequired) {
+      // Never drop a pending sync before hydration: keep an untimed entry so
+      // mergeServerDrafts flushes it as soon as the session state is hydrated.
+      pendingSessionSync.set(sid, entry);
+      return;
+    }
+    if (sendNow) {
+      pendingSessionSync.delete(sid);
+      pushSessionInputToServer(sid, entry.input, Boolean(useKeepalive), isDelete ? updatedAt : 0);
+      return;
+    }
+    entry.timer = setTimeout(() => {
+      const cur = pendingSessionSync.get(sid);
+      if (cur === entry) pendingSessionSync.delete(sid);
+      pushSessionInputToServer(sid, entry.input, false, 0);
+    }, DRAFT_SYNC_DEBOUNCE_MS);
     pendingSessionSync.set(sid, entry);
   }
 
   function flushPendingDraftSync(useKeepalive) {
-    for (const [draftId, entry] of pendingPromptSync.entries()) {
+    const keepalive = Boolean(useKeepalive);
+    if (state.authRequired) return;
+    // Never drop queued syncs before hydration: a plain flush leaves them queued for the
+    // post-hydration merge, while keepalive (beforeunload/pagehide/hidden) fires the request now.
+    if (!state.hydrated && !keepalive) return;
+    for (const [draftId, entry] of Array.from(pendingPromptSync.entries())) {
       if (entry && entry.timer) clearTimeout(entry.timer);
       pendingPromptSync.delete(draftId);
-      pushPromptDraftToServer(draftId, entry ? entry.draft : null, Boolean(useKeepalive));
+      if (!entry) {
+        pushPromptDraftToServer(draftId, null, keepalive, 0);
+        continue;
+      }
+      if (entry.op === 'delete' || !entry.draft) {
+        pushPromptDraftToServer(draftId, null, keepalive, entry.updated_at);
+      } else {
+        pushPromptDraftToServer(draftId, entry.draft, keepalive, 0);
+      }
     }
-    for (const [sid, entry] of pendingSessionSync.entries()) {
+    for (const [sid, entry] of Array.from(pendingSessionSync.entries())) {
       if (entry && entry.timer) clearTimeout(entry.timer);
       pendingSessionSync.delete(sid);
-      pushSessionInputToServer(sid, entry ? entry.input : null, Boolean(useKeepalive));
+      if (!entry) {
+        pushSessionInputToServer(sid, null, keepalive, 0);
+        continue;
+      }
+      if (entry.op === 'delete' || !entry.input) {
+        pushSessionInputToServer(sid, null, keepalive, entry.updated_at);
+      } else {
+        pushSessionInputToServer(sid, entry.input, keepalive, 0);
+      }
     }
   }
 
   function mergeServerDrafts(serverPrompts, serverInputs) {
     let sidebarChanged = false;
+    if (!state.sessionInputTombstones || typeof state.sessionInputTombstones !== 'object') {
+      state.sessionInputTombstones = {};
+    }
+    if (!state.promptDraftTombstones || typeof state.promptDraftTombstones !== 'object') {
+      state.promptDraftTombstones = {};
+    }
     if (Array.isArray(serverPrompts)) {
       const mergedMap = new Map();
       const serverIds = new Set();
+      const prevDrafts = new Map();
+      for (const local of (Array.isArray(state.newDrafts) ? state.newDrafts : [])) {
+        if (local && local.id) prevDrafts.set(local.id, local);
+      }
       for (const raw of serverPrompts) {
         const norm = normalizeDraftRecord(raw);
         if (!norm) continue;
         serverIds.add(norm.id);
+        const updatedAt = Number(norm.updated_at || 0);
+        const tombTs = Number(state.promptDraftTombstones[norm.id] || 0);
+        const pending = pendingPromptSync.get(norm.id) || null;
+        const inFlight = inFlightPromptSync.get(norm.id) || null;
+        const pendingDeleteTs = (pending && pending.op === 'delete') ? Number(pending.updated_at || 0) : 0;
+        const effectiveTombTs = Math.max(tombTs, pendingDeleteTs);
+        const pendingUntimedDelete = Boolean(pending && pending.op === 'delete' && pendingDeleteTs === 0);
+        if (
+          (inFlight && inFlight.op === 'delete') ||
+          (effectiveTombTs > 0 && effectiveTombTs >= updatedAt) ||
+          pendingUntimedDelete
+        ) {
+          // A local discard/delete in flight or a tombstone newer than the server copy wins.
+          if (
+            !(inFlight && inFlight.op === 'delete') &&
+            !(pending && pending.op === 'delete' && pending.timer) &&
+            (effectiveTombTs >= updatedAt || pendingUntimedDelete)
+          ) {
+            const flushTs = effectiveTombTs > 0 ? effectiveTombTs : tombTs;
+            if (pending && pending.op === 'delete' && !pending.timer) pendingPromptSync.delete(norm.id);
+            if (flushTs > 0) pushPromptDraftToServer(norm.id, null, false, flushTs);
+          }
+          continue;
+        }
+        if (pending && pending.op === 'delete' && updatedAt > pendingDeleteTs) {
+          // Server has a strictly newer edit than our stale pre-hydration delete: drop the delete
+          // instead of letting it linger and destroy the newer server draft.
+          if (pending.timer) clearTimeout(pending.timer);
+          pendingPromptSync.delete(norm.id);
+          if (tombTs > 0 && tombTs <= pendingDeleteTs) delete state.promptDraftTombstones[norm.id];
+        }
         mergedMap.set(norm.id, norm);
       }
-      const localList = Array.isArray(state.newDrafts) ? state.newDrafts : [];
-      for (const local of localList) {
-        if (!local || !local.id) continue;
+      for (const local of prevDrafts.values()) {
         const srv = mergedMap.get(local.id);
+        const pending = pendingPromptSync.get(local.id) || null;
+        const inFlight = inFlightPromptSync.get(local.id) || null;
+        const localTs = Number(local.updated_at || 0);
         if (!srv) {
           if (isDraftConsumed(local.id) || isDraftCreating(local)) continue;
-          if (hasDraftContent(local) || local.explicitly_saved) {
+          if (dirtyPromptDrafts.has(local.id) || (pending && pending.op === 'upsert') || (inFlight && inFlight.op === 'upsert')) {
+            if (hasDraftContent(local) || local.explicitly_saved) {
+              mergedMap.set(local.id, local);
+              if (pending && pending.op === 'upsert' && !pending.timer) {
+                pendingPromptSync.delete(local.id);
+                pushPromptDraftToServer(local.id, local, false);
+              } else if (!pending && !inFlight) {
+                pushPromptDraftToServer(local.id, local, false);
+              }
+            }
+            continue;
+          }
+          // Server deleted it (or the entry is stale) and it is not locally dirty: drop it
+          // without resurrecting it on the server.
+          if (serverIds.has(local.id)) sidebarChanged = true;
+          continue;
+        }
+        const srvTs = Number(srv.updated_at || 0);
+        if ((pending && pending.op === 'upsert') || (inFlight && inFlight.op === 'upsert') || dirtyPromptDrafts.has(local.id)) {
+          if (localTs >= srvTs) {
             mergedMap.set(local.id, local);
+            if (pending && pending.op === 'upsert' && !pending.timer) {
+              pendingPromptSync.delete(local.id);
+              pushPromptDraftToServer(local.id, local, false);
+            }
+            continue;
+          }
+        }
+        if (localTs > srvTs) {
+          mergedMap.set(local.id, local);
+          if (!pending && !inFlight) {
             pushPromptDraftToServer(local.id, local, false);
           }
-        } else if (Number(local.updated_at || 0) > Number(srv.updated_at || 0)) {
-          mergedMap.set(local.id, local);
-          pushPromptDraftToServer(local.id, local, false);
+          continue;
         }
+        if (srvTs >= localTs) {
+          dirtyPromptDrafts.delete(local.id);
+        }
+      }
+      // Flush pre-hydration pending DELETEs for drafts absent from the server snapshot.
+      for (const [draftId, entry] of Array.from(pendingPromptSync.entries())) {
+        if (!entry || entry.timer || entry.op !== 'delete') continue;
+        if (serverIds.has(draftId)) continue;
+        pendingPromptSync.delete(draftId);
+        pushPromptDraftToServer(draftId, null, false, entry.updated_at);
       }
       const nextList = Array.from(mergedMap.values());
       sortNewDraftsList(nextList);
@@ -5321,7 +5786,18 @@
     }
 
     if (serverInputs && typeof serverInputs === 'object' && !Array.isArray(serverInputs)) {
-      const nextInputs = Object.assign({}, state.sessionInputs || {});
+      const prevInputs = Object.assign({}, state.sessionInputs || {});
+      const nextInputs = {};
+      const composer = el('chat-in');
+      const applyComposerInput = (text, attachments) => {
+        if (composer && composer.value !== text) {
+          composer.value = text;
+        }
+        state.attachments = cloneAttachments(attachments);
+        if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+        if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+        if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+      };
       for (const sid of Object.keys(serverInputs)) {
         const srv = serverInputs[sid];
         if (!srv || typeof srv !== 'object') continue;
@@ -5329,28 +5805,95 @@
         const attachments = cloneAttachments(srv.attachments);
         const updatedAt = Number(srv.updated_at || 0);
         if (!text.trim() && attachments.length === 0) continue;
-        const local = nextInputs[sid];
-        if (!local || updatedAt >= Number(local.updated_at || 0)) {
-          nextInputs[sid] = { text, attachments, updated_at: updatedAt };
-          sidebarChanged = true;
-          if (state.currentSessionId === sid && !state.draft && (!local || updatedAt > Number(local.updated_at || 0))) {
-            const inp = el('chat-in');
-            if (inp && inp.value !== text) {
-              inp.value = text;
+        const tombTs = Number(state.sessionInputTombstones[sid] || 0);
+        const pending = pendingSessionSync.get(sid) || null;
+        const inFlight = inFlightSessionSync.get(sid) || null;
+        const local = prevInputs[sid] || null;
+        const pendingDeleteTs = (pending && pending.op === 'delete') ? Number(pending.updated_at || 0) : 0;
+        const effectiveTombTs = Math.max(tombTs, pendingDeleteTs);
+        const pendingUntimedDelete = Boolean(pending && pending.op === 'delete' && pendingDeleteTs === 0);
+        if (
+          (inFlight && inFlight.op === 'delete') ||
+          (effectiveTombTs > 0 && effectiveTombTs >= updatedAt) ||
+          pendingUntimedDelete
+        ) {
+          // Locally cleared tombstone or in-flight DELETE wins: never restore the stale server value.
+          if (
+            !(inFlight && inFlight.op === 'delete') &&
+            !(pending && pending.op === 'delete' && pending.timer) &&
+            (effectiveTombTs >= updatedAt || pendingUntimedDelete)
+          ) {
+            const flushTs = effectiveTombTs > 0 ? effectiveTombTs : tombTs;
+            if (pending && pending.op === 'delete' && !pending.timer) pendingSessionSync.delete(sid);
+            if (flushTs > 0) pushSessionInputToServer(sid, null, false, flushTs);
+          }
+          continue;
+        }
+        if (pending && pending.op === 'delete' && updatedAt > pendingDeleteTs) {
+          // Server has a strictly newer edit than our stale pre-hydration delete: drop the delete
+          // instead of letting it linger and destroy the newer server draft.
+          if (pending.timer) clearTimeout(pending.timer);
+          pendingSessionSync.delete(sid);
+          if (tombTs > 0 && tombTs <= pendingDeleteTs) delete state.sessionInputTombstones[sid];
+        }
+        if ((pending && pending.op === 'upsert') || (inFlight && inFlight.op === 'upsert') || dirtySessionInputs.has(sid)) {
+          if (local && Number(local.updated_at || 0) >= updatedAt) {
+            nextInputs[sid] = local;
+            if (pending && pending.op === 'upsert' && !pending.timer) {
+              pendingSessionSync.delete(sid);
+              pushSessionInputToServer(sid, local, false, 0);
             }
-            state.attachments = cloneAttachments(attachments);
-            if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
-            if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
-            if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+            continue;
+          }
+        }
+        if (!local || updatedAt > Number(local.updated_at || 0)) {
+          nextInputs[sid] = { text, attachments, updated_at: updatedAt };
+          delete state.sessionInputTombstones[sid];
+          dirtySessionInputs.delete(sid);
+          if (!local || !sessionInputEquals(local, nextInputs[sid])) {
+            sidebarChanged = true;
+            if (state.currentSessionId === sid && !state.draft) {
+              applyComposerInput(text, attachments);
+            }
+          }
+        } else if (Number(local.updated_at || 0) === updatedAt) {
+          nextInputs[sid] = local;
+          dirtySessionInputs.delete(sid);
+        } else {
+          nextInputs[sid] = local;
+          if (!pending && !inFlight) {
+            pushSessionInputToServer(sid, local, false, 0);
           }
         }
       }
-      for (const sid of Object.keys(nextInputs)) {
-        const local = nextInputs[sid];
-        const srv = serverInputs[sid];
-        if (!srv || Number(local.updated_at || 0) > Number((srv && srv.updated_at) || 0)) {
-          pushSessionInputToServer(sid, local, false);
+      for (const sid of Object.keys(prevInputs)) {
+        if (Object.prototype.hasOwnProperty.call(serverInputs, sid)) continue;
+        const local = prevInputs[sid];
+        if (!local) continue;
+        const pending = pendingSessionSync.get(sid) || null;
+        const inFlight = inFlightSessionSync.get(sid) || null;
+        if (dirtySessionInputs.has(sid) || (pending && pending.op === 'upsert') || (inFlight && inFlight.op === 'upsert')) {
+          nextInputs[sid] = local;
+          if (pending && pending.op === 'upsert' && !pending.timer) {
+            pendingSessionSync.delete(sid);
+            pushSessionInputToServer(sid, local, false, 0);
+          } else if (!pending && !inFlight) {
+            pushSessionInputToServer(sid, local, false, 0);
+          }
+        } else {
+          // Server deleted it and nothing local is dirty: drop stale local copy, never re-PUT it.
+          sidebarChanged = true;
+          if (state.currentSessionId === sid && !state.draft) {
+            applyComposerInput('', []);
+          }
         }
+      }
+      // Flush pre-hydration pending DELETEs for sessions absent from the server snapshot.
+      for (const [sid, entry] of Array.from(pendingSessionSync.entries())) {
+        if (!entry || entry.timer || entry.op !== 'delete') continue;
+        if (Object.prototype.hasOwnProperty.call(serverInputs, sid)) continue;
+        pendingSessionSync.delete(sid);
+        pushSessionInputToServer(sid, null, false, entry.updated_at);
       }
       state.sessionInputs = pruneSessionInputsMap(nextInputs);
       persistSessionInputsToStorage();
@@ -5377,12 +5920,17 @@
     if (payload.scope === 'prompt') {
       if (payload.op === 'delete' && payload.id) {
         const deletedId = String(payload.id);
+        const incomingTs = Number(payload.updated_at || 0);
+        const existingDraft = findNewDraft(deletedId);
+        if (existingDraft && incomingTs > 0 && Number(existingDraft.updated_at || 0) > incomingTs) {
+          return false;
+        }
         cancelPendingPromptDraftSync(deletedId);
         if (payload.created_session_id) {
           handleConsumedPromptDraft(deletedId, String(payload.created_session_id));
           return true;
         }
-        const removed = deleteNewDraft(deletedId, { skipRemote: true });
+        const removed = deleteNewDraft(deletedId, { skipRemote: true, updatedAt: incomingTs || undefined });
         if (!state.currentSessionId && state.draft && state.draft.id === deletedId && !isDraftCreating(state.draft)) {
           state.draft = null;
           const inp = el('chat-in');
@@ -5402,8 +5950,21 @@
         const incoming = normalizeDraftRecord(payload.draft);
         if (!incoming) return false;
         if (isDraftConsumed(incoming.id)) return false;
+        const incomingTs = Number(incoming.updated_at || 0);
+        const tombTs = Number((state.promptDraftTombstones && state.promptDraftTombstones[incoming.id]) || 0);
+        if (tombTs > 0 && incomingTs > 0 && incomingTs <= tombTs) {
+          return false;
+        }
+        const pendingPrompt = pendingPromptSync.get(incoming.id) || null;
+        if (pendingPrompt && pendingPrompt.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(pendingPrompt.updated_at || 0))) {
+          return false;
+        }
+        const inFlightPrompt = inFlightPromptSync.get(incoming.id) || null;
+        if (inFlightPrompt && inFlightPrompt.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(inFlightPrompt.updated_at || 0))) {
+          return false;
+        }
         const existing = findNewDraft(incoming.id);
-        if (existing && Number(existing.updated_at || 0) > Number(incoming.updated_at || 0)) {
+        if (existing && Number(existing.updated_at || 0) > incomingTs) {
           return false;
         }
         upsertNewDraft(incoming, { skipRemote: true, preserveUpdatedAt: true });
@@ -5424,11 +5985,22 @@
     } else if (payload.scope === 'session_input' && payload.session_id) {
       const sid = String(payload.session_id);
       if (payload.op === 'delete') {
+        const incomingTs = Number(payload.updated_at || 0);
         const existing = state.sessionInputs && state.sessionInputs[sid];
-        if (existing && payload.updated_at && Number(existing.updated_at || 0) > Number(payload.updated_at)) {
+        if (existing && incomingTs > 0 && Number(existing.updated_at || 0) > incomingTs) {
           return false;
         }
-        clearSessionComposerInput(sid, { skipRemote: true });
+        const pending = pendingSessionSync.get(sid) || null;
+        const inFlight = inFlightSessionSync.get(sid) || null;
+        const newerLocalUpsert = incomingTs > 0 && Boolean(
+          (pending && pending.op === 'upsert' && Number(pending.updated_at || 0) > incomingTs) ||
+          (inFlight && inFlight.op === 'upsert' && Number(inFlight.updated_at || 0) > incomingTs)
+        );
+        if (newerLocalUpsert) {
+          return false;
+        }
+        cancelPendingSessionInputSync(sid);
+        clearSessionComposerInput(sid, { skipRemote: true, updatedAt: incomingTs > 0 ? incomingTs : undefined });
         if (state.currentSessionId === sid && !state.draft) {
           const inp = el('chat-in');
           if (inp) inp.value = '';
@@ -5446,6 +6018,18 @@
         const existing = state.sessionInputs && state.sessionInputs[sid];
         const incomingTs = Number(payload.input.updated_at || 0);
         if (existing && incomingTs > 0 && Number(existing.updated_at || 0) > incomingTs) {
+          return false;
+        }
+        const tombTs = Number((state.sessionInputTombstones && state.sessionInputTombstones[sid]) || 0);
+        if (tombTs > 0 && incomingTs > 0 && incomingTs <= tombTs) {
+          return false;
+        }
+        const pendingInput = pendingSessionSync.get(sid) || null;
+        if (pendingInput && pendingInput.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(pendingInput.updated_at || 0))) {
+          return false;
+        }
+        const inFlightInput = inFlightSessionSync.get(sid) || null;
+        if (inFlightInput && inFlightInput.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(inFlightInput.updated_at || 0))) {
           return false;
         }
         setSessionComposerInput(sid, payload.input, { skipRemote: true });
@@ -6337,7 +6921,9 @@
     DEFAULT_USER_SETTINGS,
     I18N,
     SESSION_INPUTS_KEY,
+    SESSION_INPUT_TOMBSTONES_KEY,
     NEW_DRAFTS_KEY,
+    PROMPT_DRAFT_TOMBSTONES_KEY,
     PROBE_COUNTDOWN_MS,
     MAX_WS_BACKOFF_MS,
     state,
@@ -6398,6 +6984,12 @@
     cloneAttachments,
     loadSessionInputsFromStorage,
     persistSessionInputsToStorage,
+    loadSessionInputTombstonesFromStorage,
+    persistSessionInputTombstonesToStorage,
+    loadPromptDraftTombstonesFromStorage,
+    persistPromptDraftTombstonesToStorage,
+    nextSessionInputTimestamp,
+    nextPromptDraftTimestamp,
     getSessionComposerInput,
     setSessionComposerInput,
     clearSessionComposerInput,

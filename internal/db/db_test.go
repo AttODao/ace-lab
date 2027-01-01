@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9987,4 +9988,353 @@ func TestSchemaV14SwarmReviewRoundsMigration(t *testing.T) {
 		t.Fatalf("close reopened store: %v", cerr)
 	}
 	reopenClosed = true
+}
+
+func TestSessionDraftInputTombstoneSemantics(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	// Live draft is visible before any tombstone.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-tomb",
+		Text:            "live draft",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       2000,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied v1 = (%v, %v), want (true, nil)", applied, err)
+	}
+	inputs, err := store.ListSessionDraftInputs(ctx, 100)
+	if err != nil || len(inputs) != 1 || inputs[0].SessionID != "sess-tomb" || inputs[0].Text != "live draft" {
+		t.Fatalf("ListSessionDraftInputs before clear = (%+v, %v), want sess-tomb live draft", inputs, err)
+	}
+
+	// Clear writes an empty tombstone row that hides the row from ListSessionDraftInputs.
+	deleted, effective, applied, err := store.ClearSessionDraftInput(ctx, "sess-tomb", 3000, false)
+	if err != nil || !applied || !deleted || effective != 3000 {
+		t.Fatalf("ClearSessionDraftInput = (%v, %v, %v, %v), want (true, 3000, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err := store.GetSessionDraftInput(ctx, "sess-tomb")
+	if err != nil || !found || rec.Text != "" || rec.AttachmentsJSON != "[]" || rec.UpdatedAt != 3000 {
+		t.Fatalf("GetSessionDraftInput tombstone = (%+v, %v, %v), want empty row at 3000", rec, found, err)
+	}
+	inputs, err = store.ListSessionDraftInputs(ctx, 100)
+	if err != nil || len(inputs) != 0 {
+		t.Fatalf("ListSessionDraftInputs after tombstone = (%+v, %v), want empty", inputs, err)
+	}
+
+	// Stale PUTs (< and == tombstone timestamp) are rejected.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-tomb",
+		Text:            "older",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       2999,
+	}); err != nil || applied {
+		t.Fatalf("stale PUT (< tombstone) = (%v, %v), want (false, nil)", applied, err)
+	}
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-tomb",
+		Text:            "equal",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       3000,
+	}); err != nil || applied {
+		t.Fatalf("stale PUT (== tombstone) = (%v, %v), want (false, nil)", applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-tomb")
+	if err != nil || !found || rec.Text != "" || rec.UpdatedAt != 3000 {
+		t.Fatalf("GetSessionDraftInput after stale PUTs = (%+v, %v, %v), want untouched tombstone", rec, found, err)
+	}
+
+	// Newer PUT supersedes the tombstone.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-tomb",
+		Text:            "resurrected",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       3001,
+	}); err != nil || !applied {
+		t.Fatalf("newer PUT (> tombstone) = (%v, %v), want (true, nil)", applied, err)
+	}
+	inputs, err = store.ListSessionDraftInputs(ctx, 100)
+	if err != nil || len(inputs) != 1 || inputs[0].Text != "resurrected" || inputs[0].UpdatedAt != 3001 {
+		t.Fatalf("ListSessionDraftInputs after newer PUT = (%+v, %v), want resurrected at 3001", inputs, err)
+	}
+
+	// Stale non-forced ClearSessionDraftInput is rejected without touching the newer row.
+	deleted, effective, applied, err = store.ClearSessionDraftInput(ctx, "sess-tomb", 2500, false)
+	if err != nil || applied || deleted || effective != 3001 {
+		t.Fatalf("stale ClearSessionDraftInput = (%v, %v, %v, %v), want (false, 3001, false, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-tomb")
+	if err != nil || !found || rec.Text != "resurrected" || rec.UpdatedAt != 3001 {
+		t.Fatalf("GetSessionDraftInput after stale clear = (%+v, %v, %v), want untouched newer row", rec, found, err)
+	}
+
+	// Forced clear advances past a client-ahead existing timestamp.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-tomb",
+		Text:            "client-ahead",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       9000,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied client-ahead = (%v, %v), want (true, nil)", applied, err)
+	}
+	deleted, effective, applied, err = store.ClearSessionDraftInput(ctx, "sess-tomb", 4000, true)
+	if err != nil || !applied || !deleted || effective != 9001 {
+		t.Fatalf("forced ClearSessionDraftInput = (%v, %v, %v, %v), want (true, 9001, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-tomb")
+	if err != nil || !found || rec.Text != "" || rec.AttachmentsJSON != "[]" || rec.UpdatedAt != 9001 {
+		t.Fatalf("GetSessionDraftInput after forced clear = (%+v, %v, %v), want empty row at 9001", rec, found, err)
+	}
+
+	// Clearing a missing session still records a tombstone with applied=true, deleted=false.
+	deleted, effective, applied, err = store.ClearSessionDraftInput(ctx, "sess-missing", 3100, false)
+	if err != nil || !applied || deleted || effective != 3100 {
+		t.Fatalf("ClearSessionDraftInput missing = (%v, %v, %v, %v), want (false, 3100, true, nil)", deleted, effective, applied, err)
+	}
+
+	// More than 100 newer tombstones must not crowd live drafts out of ListSessionDraftInputs(100).
+	for i := 0; i < 150; i++ {
+		sid := fmt.Sprintf("tomb-%03d", i)
+		if _, _, applied, err := store.ClearSessionDraftInput(ctx, sid, int64(100000+i), false); err != nil || !applied {
+			t.Fatalf("ClearSessionDraftInput(%s) = applied=%v err=%v, want applied", sid, applied, err)
+		}
+	}
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "live-1",
+		Text:            "still here",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       500,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied live-1 = (%v, %v), want (true, nil)", applied, err)
+	}
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "live-att-only",
+		Text:            "",
+		AttachmentsJSON: `[{"id":"att-1","name":"file.txt","sha256":"` + strings.Repeat("a", 64) + `"}]`,
+		UpdatedAt:       400,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied live-att-only = (%v, %v), want (true, nil)", applied, err)
+	}
+	inputs, err = store.ListSessionDraftInputs(ctx, 100)
+	if err != nil || len(inputs) != 2 {
+		t.Fatalf("ListSessionDraftInputs(100) with tombstones = (%+v, %v), want 2 live drafts", inputs, err)
+	}
+	if inputs[0].SessionID != "live-1" || inputs[1].SessionID != "live-att-only" {
+		t.Fatalf("ListSessionDraftInputs(100) live drafts = %q, %q, want live-1, live-att-only", inputs[0].SessionID, inputs[1].SessionID)
+	}
+}
+
+func TestSessionDraftInputClearMatchingAndOverflowGuard(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-match",
+		Text:            "matching text",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       1000,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied = (%v, %v), want (true, nil)", applied, err)
+	}
+	if _, _, _, err := store.ClearMatchingSessionDraftInput(ctx, "  ", "matching text", 5000); err == nil {
+		t.Fatal("ClearMatchingSessionDraftInput(empty session) = nil error, want error")
+	}
+	if deleted, effective, applied, err := store.ClearMatchingSessionDraftInput(ctx, "sess-match", "", 5000); err != nil || deleted || applied || effective != 0 {
+		t.Fatalf("ClearMatchingSessionDraftInput empty content = (%v, %v, %v, %v), want (false, 0, false, nil)", deleted, effective, applied, err)
+	}
+	if deleted, effective, applied, err := store.ClearMatchingSessionDraftInput(ctx, "sess-missing", "matching text", 5000); err != nil || deleted || applied || effective != 0 {
+		t.Fatalf("ClearMatchingSessionDraftInput missing = (%v, %v, %v, %v), want (false, 0, false, nil)", deleted, effective, applied, err)
+	}
+	if deleted, effective, applied, err := store.ClearMatchingSessionDraftInput(ctx, "sess-match", "different text", 5000); err != nil || deleted || applied || effective != 1000 {
+		t.Fatalf("ClearMatchingSessionDraftInput non-matching = (%v, %v, %v, %v), want (false, 1000, false, nil)", deleted, effective, applied, err)
+	}
+	if deleted, effective, applied, err := store.ClearMatchingSessionDraftInput(ctx, "sess-match", "  matching text  ", 5000); err != nil || !deleted || !applied || effective != 5000 {
+		t.Fatalf("ClearMatchingSessionDraftInput matching = (%v, %v, %v, %v), want (true, 5000, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err := store.GetSessionDraftInput(ctx, "sess-match")
+	if err != nil || !found || rec.Text != "" || rec.AttachmentsJSON != "[]" || rec.UpdatedAt != 5000 {
+		t.Fatalf("GetSessionDraftInput after matching clear = (%+v, %v, %v), want empty tombstone at 5000", rec, found, err)
+	}
+
+	// A concurrent edit with different text is preserved and blocks a stale send clear.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-match",
+		Text:            "concurrent edit",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       9000,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied concurrent = (%v, %v), want (true, nil)", applied, err)
+	}
+	if deleted, effective, applied, err := store.ClearMatchingSessionDraftInput(ctx, "sess-match", "stale content", 9500); err != nil || deleted || applied || effective != 9000 {
+		t.Fatalf("ClearMatchingSessionDraftInput concurrent = (%v, %v, %v, %v), want (false, 9000, false, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-match")
+	if err != nil || !found || rec.Text != "concurrent edit" || rec.UpdatedAt != 9000 {
+		t.Fatalf("GetSessionDraftInput after concurrent mismatch = (%+v, %v, %v), want preserved edit", rec, found, err)
+	}
+	// Matching clear with a clock behind the stored row advances past it.
+	if deleted, effective, applied, err := store.ClearMatchingSessionDraftInput(ctx, "sess-match", "concurrent edit", 100); err != nil || !deleted || !applied || effective != 9001 {
+		t.Fatalf("ClearMatchingSessionDraftInput clock-behind = (%v, %v, %v, %v), want (true, 9001, true, nil)", deleted, effective, applied, err)
+	}
+
+	// Forced ClearSessionDraftInput guards against int64 overflow at math.MaxInt64.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-overflow",
+		Text:            "max ts draft",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       math.MaxInt64,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied max = (%v, %v), want (true, nil)", applied, err)
+	}
+	deleted, effective, applied, err := store.ClearSessionDraftInput(ctx, "sess-overflow", 1000, true)
+	if err != nil || !applied || !deleted || effective != math.MaxInt64 {
+		t.Fatalf("ClearSessionDraftInput max overflow = (%v, %v, %v, %v), want (true, MaxInt64, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-overflow")
+	if err != nil || !found || rec.Text != "" || rec.UpdatedAt != math.MaxInt64 {
+		t.Fatalf("GetSessionDraftInput after max overflow clear = (%+v, %v, %v), want tombstone at MaxInt64", rec, found, err)
+	}
+}
+
+func TestDeletePromptDraftIfNotNewer(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+	seed := func(id string, updatedAt int64) {
+		t.Helper()
+		if err := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+			ID:          id,
+			PayloadJSON: `{"id":"` + id + `","text":"draft"}`,
+			CreatedAt:   1000,
+			UpdatedAt:   updatedAt,
+		}); err != nil {
+			t.Fatalf("UpsertPromptDraft(%s): %v", id, err)
+		}
+	}
+	seed("draft-cond", 2000)
+
+	// Stale delete is rejected and keeps the row.
+	deleted, effective, applied, err := store.DeletePromptDraftIfNotNewer(ctx, "draft-cond", 1500, false)
+	if err != nil || deleted || applied || effective != 2000 {
+		t.Fatalf("stale DeletePromptDraftIfNotNewer = (%v, %v, %v, %v), want (false, 2000, false, nil)", deleted, effective, applied, err)
+	}
+	if rows, lerr := store.ListPromptDrafts(ctx, 10); lerr != nil || len(rows) != 1 || rows[0].ID != "draft-cond" {
+		t.Fatalf("ListPromptDrafts after stale delete = (%+v, %v), want draft-cond", rows, lerr)
+	}
+
+	// Newer delete removes the row with the caller timestamp.
+	deleted, effective, applied, err = store.DeletePromptDraftIfNotNewer(ctx, "draft-cond", 2500, false)
+	if err != nil || !deleted || !applied || effective != 2500 {
+		t.Fatalf("newer DeletePromptDraftIfNotNewer = (%v, %v, %v, %v), want (true, 2500, true, nil)", deleted, effective, applied, err)
+	}
+
+	// Missing draft reports applied=true, deleted=false at the caller timestamp.
+	deleted, effective, applied, err = store.DeletePromptDraftIfNotNewer(ctx, "draft-gone", 3000, false)
+	if err != nil || deleted || !applied || effective != 3000 {
+		t.Fatalf("missing DeletePromptDraftIfNotNewer = (%v, %v, %v, %v), want (false, 3000, true, nil)", deleted, effective, applied, err)
+	}
+
+	// Forced delete advances past an equal-or-newer stored timestamp.
+	seed("draft-force-eq", 4000)
+	deleted, effective, applied, err = store.DeletePromptDraftIfNotNewer(ctx, "draft-force-eq", 4000, true)
+	if err != nil || !deleted || !applied || effective != 4001 {
+		t.Fatalf("forced DeletePromptDraftIfNotNewer equal = (%v, %v, %v, %v), want (true, 4001, true, nil)", deleted, effective, applied, err)
+	}
+	seed("draft-force-new", 4000)
+	deleted, effective, applied, err = store.DeletePromptDraftIfNotNewer(ctx, "draft-force-new", 5000, true)
+	if err != nil || !deleted || !applied || effective != 5000 {
+		t.Fatalf("forced DeletePromptDraftIfNotNewer newer = (%v, %v, %v, %v), want (true, 5000, true, nil)", deleted, effective, applied, err)
+	}
+	if _, _, _, derr := store.DeletePromptDraftIfNotNewer(ctx, " ", 5000, false); derr == nil {
+		t.Fatal("DeletePromptDraftIfNotNewer(empty id) = nil error, want error")
+	}
+}
+
+func TestForcedDraftTimestampSaturationAtMaxDraftUpdatedAtMs(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	// Forced ClearSessionDraftInput on an existing row already at the cap saturates at the cap
+	// instead of emitting MaxDraftUpdatedAtMs+1, and blocks equal-ms resurrection.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-cap-clear",
+		Text:            "cap draft",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       MaxDraftUpdatedAtMs,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied cap clear = (%v, %v), want (true, nil)", applied, err)
+	}
+	deleted, effective, applied, err := store.ClearSessionDraftInput(ctx, "sess-cap-clear", 1000, true)
+	if err != nil || !applied || !deleted || effective != MaxDraftUpdatedAtMs {
+		t.Fatalf("ClearSessionDraftInput cap saturation = (%v, %v, %v, %v), want (true, MaxDraftUpdatedAtMs, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err := store.GetSessionDraftInput(ctx, "sess-cap-clear")
+	if err != nil || !found || rec.Text != "" || rec.AttachmentsJSON != "[]" || rec.UpdatedAt != MaxDraftUpdatedAtMs {
+		t.Fatalf("GetSessionDraftInput after cap clear = (%+v, %v, %v), want tombstone at MaxDraftUpdatedAtMs", rec, found, err)
+	}
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-cap-clear",
+		Text:            "equal-ms resurrection",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       MaxDraftUpdatedAtMs,
+	}); err != nil || applied {
+		t.Fatalf("UpsertSessionDraftInputApplied equal-ms at cap = (%v, %v), want (false, nil)", applied, err)
+	}
+
+	// Caller nowMs above the cap is clamped (missing row records an applied tombstone at the cap).
+	deleted, effective, applied, err = store.ClearSessionDraftInput(ctx, "sess-cap-missing", MaxDraftUpdatedAtMs+5000, true)
+	if err != nil || !applied || deleted || effective != MaxDraftUpdatedAtMs {
+		t.Fatalf("ClearSessionDraftInput missing over-cap = (%v, %v, %v, %v), want (false, MaxDraftUpdatedAtMs, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-cap-missing")
+	if err != nil || !found || rec.UpdatedAt != MaxDraftUpdatedAtMs {
+		t.Fatalf("GetSessionDraftInput after over-cap missing clear = (%+v, %v, %v), want tombstone at MaxDraftUpdatedAtMs", rec, found, err)
+	}
+
+	// ClearMatchingSessionDraftInput on an existing row at the cap saturates at the cap.
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-cap-match",
+		Text:            "cap matching",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       MaxDraftUpdatedAtMs,
+	}); err != nil || !applied {
+		t.Fatalf("UpsertSessionDraftInputApplied cap match = (%v, %v), want (true, nil)", applied, err)
+	}
+	deleted, effective, applied, err = store.ClearMatchingSessionDraftInput(ctx, "sess-cap-match", "cap matching", 1000)
+	if err != nil || !applied || !deleted || effective != MaxDraftUpdatedAtMs {
+		t.Fatalf("ClearMatchingSessionDraftInput cap saturation = (%v, %v, %v, %v), want (true, MaxDraftUpdatedAtMs, true, nil)", deleted, effective, applied, err)
+	}
+	rec, found, err = store.GetSessionDraftInput(ctx, "sess-cap-match")
+	if err != nil || !found || rec.Text != "" || rec.UpdatedAt != MaxDraftUpdatedAtMs {
+		t.Fatalf("GetSessionDraftInput after cap matching clear = (%+v, %v, %v), want tombstone at MaxDraftUpdatedAtMs", rec, found, err)
+	}
+	if applied, err := store.UpsertSessionDraftInputApplied(ctx, SessionDraftInputRecord{
+		SessionID:       "sess-cap-match",
+		Text:            "equal-ms resurrection",
+		AttachmentsJSON: `[]`,
+		UpdatedAt:       MaxDraftUpdatedAtMs,
+	}); err != nil || applied {
+		t.Fatalf("UpsertSessionDraftInputApplied equal-ms after cap matching clear = (%v, %v), want (false, nil)", applied, err)
+	}
+
+	// Forced DeletePromptDraftIfNotNewer on an existing prompt draft at the cap saturates at the cap.
+	if err := store.UpsertPromptDraft(ctx, PromptDraftRecord{
+		ID:          "draft-cap",
+		PayloadJSON: `{"id":"draft-cap","text":"cap draft"}`,
+		CreatedAt:   1000,
+		UpdatedAt:   MaxDraftUpdatedAtMs,
+	}); err != nil {
+		t.Fatalf("UpsertPromptDraft draft-cap: %v", err)
+	}
+	deleted, effective, applied, err = store.DeletePromptDraftIfNotNewer(ctx, "draft-cap", 1000, true)
+	if err != nil || !applied || !deleted || effective != MaxDraftUpdatedAtMs {
+		t.Fatalf("DeletePromptDraftIfNotNewer cap saturation = (%v, %v, %v, %v), want (true, MaxDraftUpdatedAtMs, true, nil)", deleted, effective, applied, err)
+	}
+	if rows, lerr := store.ListPromptDrafts(ctx, 10); lerr != nil || len(rows) != 0 {
+		t.Fatalf("ListPromptDrafts after cap delete = (%+v, %v), want empty", rows, lerr)
+	}
+	// Forced delete of a missing prompt draft clamps an over-cap caller timestamp to the cap.
+	deleted, effective, applied, err = store.DeletePromptDraftIfNotNewer(ctx, "draft-cap-missing", MaxDraftUpdatedAtMs+5000, true)
+	if err != nil || !applied || deleted || effective != MaxDraftUpdatedAtMs {
+		t.Fatalf("DeletePromptDraftIfNotNewer missing over-cap = (%v, %v, %v, %v), want (false, MaxDraftUpdatedAtMs, true, nil)", deleted, effective, applied, err)
+	}
 }

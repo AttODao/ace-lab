@@ -232,6 +232,24 @@ func (s *Server) checkReadOnlyActModeRLocked(mode, profileID, engineID, modelID 
 	return checkReadOnlyActModeWithProfile(mode, profileID, s.effectiveProfileRLocked(profileID, engineID, modelID))
 }
 
+func (s *Server) clearMatchingSessionDraftOnMessageSend(ctx context.Context, sessionID, content string, _ []string) {
+	deleted, effectiveUpdatedAt, applied, err := s.store.ClearMatchingSessionDraftInput(ctx, sessionID, strings.TrimSpace(content), s.clock.Now().UnixMilli())
+	if err != nil {
+		s.reportErr(fmt.Errorf("server: clear matching session draft input for %s: %w", sessionID, err))
+		return
+	}
+	if !applied || !deleted {
+		return
+	}
+	s.publishDraftsUpdated(map[string]any{
+		"scope":            "session_input",
+		"op":               "delete",
+		"session_id":       sessionID,
+		"updated_at":       effectiveUpdatedAt,
+		"source_client_id": "",
+	})
+}
+
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
@@ -523,6 +541,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		if !s.fixtureMode && s.acp != nil && !s.IsDraining() {
 			s.tryDrainPromptQueue(ctx, id, true)
 		}
+		s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 		resp := map[string]any{
 			"delivery": "queue",
 			"queue_id": qid,
@@ -560,6 +579,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 					if eerr != nil {
 						s.reportErr(eerr)
 					}
+					s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 					resp := map[string]any{
 						"delivery":  "steer",
 						"status":    "steered",
@@ -575,6 +595,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				if !s.IsDraining() {
 					s.tryDrainPromptQueue(ctx, id, true)
 				}
+				s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 				resp := map[string]any{
 					"delivery":        "queue",
 					"downgraded_from": "steer",
@@ -600,6 +621,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		if !s.fixtureMode && s.acp != nil && !s.IsDraining() {
 			s.tryDrainPromptQueue(ctx, id, true)
 		}
+		s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 		resp := map[string]any{
 			"delivery":        "queue",
 			"downgraded_from": "steer",
@@ -638,6 +660,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				return
 			case sendClaimEnqueued:
 				s.publishQueueUpdated(id, "enqueued", claimRes.newQueueID, nowUnix)
+				s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 				resp := map[string]any{
 					"delivery": "queue",
 					"queue_id": claimRes.newQueueID,
@@ -684,6 +707,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				row.ModelID = claimRes.modelID
 				s.dispatchTurnAsync(row, claimRes.dispatchPrompt, claimRes.dispatchHashes)
 				s.maybeScheduleAutoTitle(row, claimRes.turnSeq)
+				s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 				if claimRes.outcome == sendClaimDispatchedFIFO {
 					resp := map[string]any{
 						"delivery": "queue",
@@ -715,6 +739,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
 				return
 			}
+			s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 			resp := map[string]any{
 				"delivery": "queue",
 				"queue_id": qid,
@@ -779,6 +804,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				s.reportErr(aerr)
 			}
 		}
+		s.clearMatchingSessionDraftOnMessageSend(ctx, id, content, normHashes)
 		resp := map[string]any{
 			"delivery":  "send",
 			"event_seq": seq,

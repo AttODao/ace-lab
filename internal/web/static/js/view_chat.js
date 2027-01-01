@@ -2552,7 +2552,7 @@
       state.attachments = [];
       renderAttachmentStrip();
       if (targetKey) {
-        AceLab.clearSessionComposerInput(targetKey);
+        AceLab.clearSessionComposerInput(targetKey, { forceRemote: true });
       } else if (state.draft && state.draft.id === sendingDraftId) {
         state.draft.text = '';
         state.draft.attachments = [];

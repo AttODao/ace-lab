@@ -272,6 +272,87 @@ Related session-lifecycle behavior on the same channel and on the send path:
   AND TRIM(COALESCE(flow_node_id, '')) = ''`, so archived sessions stay terminal and flow workers
   stay flow-engine owned.
 
+### Draft Input Tombstone & Non-Resurrection Contract (`GET /api/v1/drafts`, `PUT/DELETE /api/v1/drafts/sessions/{id}`, `PUT/DELETE /api/v1/drafts/prompts/{id}`)
+
+Shared unsent session reply buffers in `session_draft_inputs` use empty-row tombstones instead of
+row deletion so a cleared draft can never be resurrected by a stale hydration or WS upsert. No
+schema migration is required (`CurrentSchemaVersion` stays `14`): a tombstone is the existing row
+with `text = ''`, `attachments_json = '[]'`, and `updated_at` set to the effective deletion
+millisecond timestamp. `ListSessionDraftInputs` (serving `GET /api/v1/drafts` and `/api/v1/bootstrap`
+`session_inputs`) excludes empty rows (`WHERE trim(text) != '' OR (trim(attachments_json) != '' AND
+trim(attachments_json) != '[]')`).
+
+- **`updated_at` bounds (`MaxDraftUpdatedAtMs = 4102444800000`, `2100-01-01T00:00:00Z`)** —
+  query-parameter `updated_at` values (`?updated_at=` on `DELETE /api/v1/drafts/sessions/{id}` and
+  `DELETE /api/v1/drafts/prompts/{id}`) must fall in `1..MaxDraftUpdatedAtMs`; JSON-body
+  `updated_at` values (`PUT /api/v1/drafts/sessions/{id}` and `PUT /api/v1/drafts/prompts/{id}`)
+  must fall in `0..MaxDraftUpdatedAtMs` (`0` = unset / server-assigned). Malformed, non-integer,
+  exponent, overflowing, negative, zero (query), or above-maximum values return **`400`
+  `bad_request`** (`invalid updated_at`) with zero side effects and zero WS broadcasts.
+- **`DELETE /api/v1/drafts/sessions/{id}`** — optionally accepts `?updated_at=<int64>` (Unix
+  milliseconds in `1..MaxDraftUpdatedAtMs`; malformed or out-of-range values return **`400`
+  `bad_request`** with zero side effects). When supplied, the
+  tombstone is written only when the session has no stored row or
+  `updated_at >= existing.updated_at` (**delete wins on equal milliseconds**); a strictly older
+  `updated_at` leaves the row untouched and reports `stale: true`. When `updated_at` is omitted the
+  server forces an overflow-safe monotonic tombstone timestamp
+  (`max(nowMs, existing.updated_at + 1)`, saturating at `MaxDraftUpdatedAtMs` so a stored maximum
+  timestamp can never wrap int64), so an unconditional clear always wins. Response:
+  `200 {"deleted": <bool>, "session_id": "...",
+  "updated_at": <effective int64 ms>, "stale": <bool>}`, where `deleted` reports whether a
+  previously non-empty draft was cleared and `updated_at` is the effective stored tombstone
+  timestamp (echoing the existing row timestamp when stale). A `drafts_updated` event (`seq == 0`,
+  `scope: "session_input"`, `op: "delete"`, `session_id`, `updated_at`, `source_client_id`) is
+  broadcast **only when the tombstone was applied**; stale or no-op clears broadcast nothing.
+- **`PUT /api/v1/drafts/sessions/{id}`** — JSON-body `updated_at` must fall in
+  `0..MaxDraftUpdatedAtMs` (`> MaxDraftUpdatedAtMs` or negative returns **`400` `bad_request`** with
+  zero side effects). An empty `text` (blank after `TrimSpace`) with zero
+  `attachments` delegates to the exact same guarded tombstone path as `DELETE` (honoring
+  `updated_at` stale rejection, the overflow-safe forced monotonic timestamp when `updated_at` is
+  omitted, the delete-style `{session_id, deleted, updated_at[, stale]}` response payload, and the
+  `drafts_updated` delete broadcast only when applied); `deleted` matches `DELETE` semantics
+  (`true` when a previously non-empty draft existed, `false` when no stored draft existed or the
+  row was already an empty tombstone). A non-empty upsert is applied only when
+  `updated_at` is newer than the stored row, or equal to a stored **live** (non-empty) row; it is
+  rejected as stale when `updated_at < existing.updated_at` or when
+  `updated_at == existing.updated_at` against an empty tombstone row (**delete wins on equal
+  milliseconds**). Stale non-empty writes return `200 {"session_id": "...", "stale": true}`
+  without modifying SQLite and without broadcasting `drafts_updated`; applied upserts return
+  `200 {"session_id": "...", "input": {...}}` and broadcast `drafts_updated` (`scope:
+  "session_input"`, `op: "upsert"`, `session_id`, `input`, `source_client_id`).
+- **`DELETE /api/v1/drafts/prompts/{id}`** — optionally accepts `?updated_at=<int64>` (Unix
+  milliseconds in `1..MaxDraftUpdatedAtMs`; malformed or out-of-range values return **`400`
+  `bad_request`** with zero side effects). When supplied, the row is deleted only when it does not
+  exist or `updated_at >= existing.updated_at`; a strictly older `updated_at` leaves the draft
+  untouched and returns `200 {"deleted": false, "id": "...", "updated_at": <stored ms>, "stale":
+  true}` with **zero** WS events. Applied deletes return `200 {"deleted": <bool>, "id": "...",
+  "updated_at": <effective ms>, "stale": false}` (omitted `updated_at` forces an overflow-safe
+  monotonic deletion timestamp) and broadcast `drafts_updated` (`seq == 0`, `scope: "prompt"`,
+  `op: "delete"`, `id`, `updated_at`, `source_client_id`), with `updated_at` present in both the
+  JSON response and the WS broadcast.
+- **`PUT /api/v1/drafts/prompts/{id}`** — JSON-body `updated_at` must fall in
+  `0..MaxDraftUpdatedAtMs` (out of range returns **`400` `bad_request`** with zero side effects);
+  the consumed-draft guard still returns `200 {"consumed": true, "session_id": "..."}` without
+  writing or broadcasting.
+- **`POST /api/v1/sessions/{id}/messages` send-clear** — the endpoint rejects a blank trimmed
+  `content` with **`400` `bad_request`** (`content must not be empty`), so attachment-only sends
+  never reach the send path and there is **no** attachments-only draft clear. After accepting any
+  delivery branch (`send`, `steer`, or `queue`), the server calls `ClearMatchingSessionDraftInput`,
+  which runs atomically inside a **single SQLite write transaction** and clears the stored
+  `session_draft_inputs` row only when its trimmed text is non-empty and matches the submitted
+  non-empty trimmed text, so a concurrent `PUT` carrying different text can never be clobbered.
+  When applied, the tombstone advances through the overflow-safe forced monotonic path and
+  `drafts_updated` is broadcast (`scope: "session_input"`, `op: "delete"`, `session_id`,
+  `updated_at`, empty `source_client_id`); a non-matching or empty stored draft is left untouched
+  with no broadcast, and lookup/clear errors are reported via `reportErr` without failing the
+  message request.
+- **Non-resurrection on read/merge** — tombstone rows are excluded from `GET /api/v1/drafts` and
+  `GET /api/v1/bootstrap` `session_inputs`; clients keep persisted local tombstones
+  (`ace_lab_session_input_tombstones_v1` / `ace_lab_prompt_draft_tombstones_v1`) and ignore stale
+  `mergeServerDrafts` / `applyRemoteDraftEvent` upserts whose `updated_at` is at or behind the
+  tombstone, so cleared drafts never reappear and never re-light the sidebar `Draft` /
+  `書きかけ` badge.
+
 ### Swarm Review Rounds Contract (Settings / Projects / Sessions)
 
 Planning and implementation Swarm review rounds are governed by one shared value domain and one
