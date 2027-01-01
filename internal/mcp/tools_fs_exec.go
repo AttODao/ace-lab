@@ -27,22 +27,44 @@ import (
 
 const maxToolCommandLogBytes = 2048
 
+const (
+	// maxReadBatchPaths is the maximum number of files ace_read accepts in one paths[] batch.
+	maxReadBatchPaths = 20
+	// maxReadBatchLines caps the aggregate rendered line count of a batch ace_read response.
+	maxReadBatchLines = 1200
+	// maxReadBatchBytes caps the aggregate rendered byte size of a batch ace_read response.
+	maxReadBatchBytes = 65536
+)
+
 func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	return s.toolReadWithContext(context.Background(), state, rawArgs)
 }
 
 func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
-		Path      string `json:"path"`
-		Mode      string `json:"mode"`
-		StartLine int    `json:"start_line"`
-		EndLine   int    `json:"end_line"`
+		Path      string   `json:"path"`
+		Paths     []string `json:"paths"`
+		Mode      string   `json:"mode"`
+		StartLine int      `json:"start_line"`
+		EndLine   int      `json:"end_line"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
 	}
-	if strings.TrimSpace(args.Path) == "" {
-		return "ace_read: path is required", true
+	singlePath := strings.TrimSpace(args.Path) != ""
+	if singlePath && len(args.Paths) > 0 {
+		return "ace_read: provide exactly one of path or paths", true
+	}
+	if !singlePath && len(args.Paths) == 0 {
+		return "ace_read: exactly one of path or paths is required", true
+	}
+	if len(args.Paths) > maxReadBatchPaths {
+		return fmt.Sprintf("ace_read: paths accepts at most %d files (got %d)", maxReadBatchPaths, len(args.Paths)), true
+	}
+	for i, p := range args.Paths {
+		if strings.TrimSpace(p) == "" {
+			return fmt.Sprintf("ace_read: paths[%d] must be non-empty", i), true
+		}
 	}
 	switch args.Mode {
 	case "", "raw", "hashline", "outline":
@@ -63,54 +85,206 @@ func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, r
 	editMode := state.Profile.EditStrategy.Mode
 	state.mu.Unlock()
 
-	if err := s.policy.CheckPathAccess(pctx, args.Path, policy.AccessRead); err != nil {
-		return err.Error(), true
-	}
-	canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, args.Path)
-	if err != nil {
-		return err.Error(), true
-	}
-	info, err := os.Lstat(canon)
-	if err != nil {
-		return fmt.Sprintf("ace_read: %v", err), true
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Sprintf("ace_read: %q is not a regular file", args.Path), true
-	}
-	data, err := os.ReadFile(canon)
-	if err != nil {
-		return fmt.Sprintf("ace_read: %v", err), true
-	}
-	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return fmt.Sprintf("ace_read: binary or invalid UTF-8 file %q rejected", args.Path), true
-	}
-	if hook := s.getSkillHitHook(); hook != nil {
-		if slug, ok := s.detectSkillReadSlug(pctx, canon); ok {
-			projectID := ""
-			if pctx.PrimaryProjectID != nil {
-				projectID = strings.TrimSpace(*pctx.PrimaryProjectID)
-			}
-			hook(ctx, pctx.SessionID, projectID, slug)
-		}
-	}
-	content := string(data)
 	mode := args.Mode
 	if mode == "" && editMode == edit.ModeHashline {
 		mode = "hashline"
 	}
-	if mode == "outline" {
-		outline, oerr := buildOutline(args.Path, content)
-		if oerr != nil {
-			return oerr.Error(), true
+	if singlePath {
+		_, content, slug, errMsg := s.readAuthorizedFileContent(pctx, args.Path)
+		if errMsg != "" {
+			return errMsg, true
 		}
-		return outline, false
+		rendered, rerr := renderReadContent(args.Path, content, mode, args.StartLine, args.EndLine)
+		if rerr != "" {
+			return rerr, true
+		}
+		s.fireSkillHitHook(ctx, pctx, slug)
+		return rendered, false
 	}
-	if args.StartLine > 0 || args.EndLine > 0 {
-		start := args.StartLine
+	// Batch mode: authorize, validate, and load every path before emitting anything so a
+	// denied or invalid entry fails closed without leaking the earlier files' content or
+	// crediting a partial skill hit.
+	contents := make([]string, len(args.Paths))
+	slugs := make([]string, len(args.Paths))
+	for i, p := range args.Paths {
+		_, content, slug, errMsg := s.readAuthorizedFileContent(pctx, p)
+		if errMsg != "" {
+			return errMsg, true
+		}
+		contents[i] = content
+		slugs[i] = slug
+	}
+	var sb strings.Builder
+	blocks := make([]string, 0, len(args.Paths))
+	totalLines, totalBytes := 0, 0
+	for i, p := range args.Paths {
+		rendered, rerr := renderReadContent(p, contents[i], mode, args.StartLine, args.EndLine)
+		if rerr != "" {
+			return rerr, true
+		}
+		block := "=== " + p + " ===\n" + rendered
+		if i > 0 {
+			block = "\n\n" + block
+		}
+		blocks = append(blocks, block)
+		totalLines += contentLineCount(block)
+		totalBytes += len(block)
+	}
+	// Reserve the truncation footer (plus its blank separator) up front whenever the whole
+	// batch cannot fit, so the emitted body and the footer always stay inside the caps.
+	reserveLines, reserveBytes := 0, 0
+	if totalLines > maxReadBatchLines || totalBytes > maxReadBatchBytes {
+		footer := readBatchTruncationFooter()
+		reserveLines = contentLineCount(footer) + 2
+		reserveBytes = len(footer) + 2
+	}
+	usedLines, usedBytes := 0, 0
+	truncated := false
+	emitted := 0
+	for i, block := range blocks {
+		if usedLines+contentLineCount(block)+reserveLines > maxReadBatchLines || usedBytes+len(block)+reserveBytes > maxReadBatchBytes {
+			truncated = true
+			// Emit as much of this file as the remaining budget allows so a large leading
+			// file still returns usable content instead of an empty body.
+			remLines := maxReadBatchLines - usedLines - reserveLines
+			remBytes := maxReadBatchBytes - usedBytes - reserveBytes
+			if prefix := truncateReadBatchBlock(block, remLines, remBytes); prefix != "" {
+				sb.WriteString(prefix)
+				usedLines += contentLineCount(prefix)
+				usedBytes += len(prefix)
+				emitted = i + 1
+			}
+			break
+		}
+		sb.WriteString(block)
+		usedLines += contentLineCount(block)
+		usedBytes += len(block)
+		emitted = i + 1
+	}
+	if truncated {
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n")
+		}
+		sb.WriteString(readBatchTruncationFooter())
+	}
+	for i := 0; i < emitted; i++ {
+		s.fireSkillHitHook(ctx, pctx, slugs[i])
+	}
+	return sb.String(), false
+}
+
+// readBatchTruncationFooter renders the aggregate-cap footer for truncated batches.
+func readBatchTruncationFooter() string {
+	return fmt.Sprintf("[ace_read] batch truncated: aggregate cap reached (%d lines / %d bytes); request the remaining files in a follow-up call", maxReadBatchLines, maxReadBatchBytes)
+}
+
+// truncateReadBatchBlock returns the longest UTF-8 safe prefix of block that fits within
+// maxLines rendered lines and maxBytes bytes, preferring whole-line boundaries. It returns ""
+// when not even the block header fits, so the caller can skip the file entirely.
+func truncateReadBatchBlock(block string, maxLines, maxBytes int) string {
+	if block == "" || maxLines <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	var (
+		out      strings.Builder
+		lines    int
+		consumed int
+	)
+	for consumed < len(block) {
+		lineEnd := len(block)
+		if nl := strings.IndexByte(block[consumed:], '\n'); nl >= 0 {
+			lineEnd = consumed + nl + 1
+		}
+		line := block[consumed:lineEnd]
+		if lines+1 > maxLines || out.Len()+len(line) > maxBytes {
+			break
+		}
+		out.WriteString(line)
+		lines++
+		consumed = lineEnd
+	}
+	if out.Len() > 0 {
+		return out.String()
+	}
+	// No whole line fits (for example a single very long line): fall back to a byte-bounded,
+	// rune-boundary-safe prefix of the block head.
+	cut := maxBytes
+	if cut > len(block) {
+		cut = len(block)
+	}
+	for cut > 0 && cut < len(block) && !utf8.RuneStart(block[cut]) {
+		cut--
+	}
+	return block[:cut]
+}
+
+// fireSkillHitHook attributes one ace_read of a skill file to the session's skill stats. It is
+// called only after the whole ace_read request passed every fail-closed validation step.
+func (s *Server) fireSkillHitHook(ctx context.Context, pctx policy.SessionContext, slug string) {
+	slug = strings.TrimSpace(slug)
+	if slug == "" {
+		return
+	}
+	hook := s.getSkillHitHook()
+	if hook == nil {
+		return
+	}
+	projectID := ""
+	if pctx.PrimaryProjectID != nil {
+		projectID = strings.TrimSpace(*pctx.PrimaryProjectID)
+	}
+	hook(ctx, pctx.SessionID, projectID, slug)
+}
+
+// readAuthorizedFileContent runs the fail-closed read pipeline for one path: policy access
+// check, canonical resolution, regular-file lstat, UTF-8/non-binary rejection. It returns the
+// detected skill slug instead of firing the skill-hit hook itself so batch callers can defer
+// attribution until every requested path validated. It returns "" as errMsg on success.
+func (s *Server) readAuthorizedFileContent(pctx policy.SessionContext, path string) (canon, content, skillSlug, errMsg string) {
+	if err := s.policy.CheckPathAccess(pctx, path, policy.AccessRead); err != nil {
+		return "", "", "", err.Error()
+	}
+	canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, path)
+	if err != nil {
+		return "", "", "", err.Error()
+	}
+	info, err := os.Lstat(canon)
+	if err != nil {
+		return "", "", "", fmt.Sprintf("ace_read: %v", err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", "", fmt.Sprintf("ace_read: %q is not a regular file", path)
+	}
+	data, err := os.ReadFile(canon)
+	if err != nil {
+		return "", "", "", fmt.Sprintf("ace_read: %v", err)
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return "", "", "", fmt.Sprintf("ace_read: binary or invalid UTF-8 file %q rejected", path)
+	}
+	if s.getSkillHitHook() != nil {
+		if slug, ok := s.detectSkillReadSlug(pctx, canon); ok {
+			return canon, string(data), slug, ""
+		}
+	}
+	return canon, string(data), "", ""
+}
+
+// renderReadContent applies mode/start_line/end_line rendering to one file's content.
+func renderReadContent(path, content, mode string, startLine, endLine int) (string, string) {
+	if mode == "outline" {
+		outline, oerr := buildOutline(path, content)
+		if oerr != nil {
+			return "", oerr.Error()
+		}
+		return outline, ""
+	}
+	if startLine > 0 || endLine > 0 {
+		start := startLine
 		if start == 0 {
 			start = 1
 		}
-		end := args.EndLine
+		end := endLine
 		if end == 0 {
 			end = contentLineCount(content)
 		}
@@ -124,14 +298,14 @@ func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, r
 			rendered, rerr = edit.FormatRawRange(content, start, end)
 		}
 		if rerr != nil {
-			return fmt.Sprintf("ace_read: %v", rerr), true
+			return "", fmt.Sprintf("ace_read: %v", rerr)
 		}
-		return rendered, false
+		return rendered, ""
 	}
 	if mode == "hashline" {
-		return edit.FormatHashlines(content), false
+		return edit.FormatHashlines(content), ""
 	}
-	return content, false
+	return content, ""
 }
 
 func (s *Server) detectSkillReadSlug(pctx policy.SessionContext, canonPath string) (string, bool) {

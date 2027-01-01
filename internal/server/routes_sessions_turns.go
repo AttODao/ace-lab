@@ -1926,6 +1926,11 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 			sessionFallbacks = s.buildFeatureFallbackCandidates(slotRes, row.EngineID, row.ModelID, row.Effort, loaded, interactive, false, false)
 		}
 	}
+	if !isSide {
+		// Top-level non-worker sessions using a standard/orchestrator tool preset get the
+		// canonical threshold-driven routing instructions in the frozen Layer A prefix.
+		staticPrefix = acp.ComposeTopLevelFrozenPrefix(staticPrefix, prof)
+	}
 	// Side sessions get their own dedicated acp_stdio subprocess lane; interactive
 	// sessions keep the zero value (default lane).
 	subprocessLane := acp.SubprocessLaneSideSession
@@ -2606,6 +2611,21 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 // stalled summarizer or permit wait can never hold the session in 'running' indefinitely. It
 // returns the deferred EventBus publish callback (nil when nothing was committed).
 func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTurn, effectiveContextPct int) func() {
+	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
+	if threshold := prof.ContextPolicy.HandoffThresholdPct; threshold > 0 {
+		lastCompactedTurn, _, found, cErr := s.loadLatestCompactionCheckpoint(turnCtx, row.ID, curTurn, true)
+		if cErr == nil && found && curTurn-lastCompactedTurn < acp.MinTurnsBetweenAutoCompactions {
+			emergency := threshold + acp.CompactionHysteresisMarginPct
+			if emergency > 95 {
+				emergency = 95
+			}
+			if effectiveContextPct < emergency {
+				// Hysteresis cooldown: the previous auto-compaction is too recent to
+				// re-trigger unless the emergency margin was crossed.
+				return nil
+			}
+		}
+	}
 	compactCtx, compactCancel := context.WithTimeout(turnCtx, 60*time.Second)
 	defer compactCancel()
 	_, publishCompact, cerr := s.compactSessionInPlaceDeferred(compactCtx, row, curTurn, effectiveContextPct, "auto_threshold")

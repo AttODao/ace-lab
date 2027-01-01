@@ -87,6 +87,9 @@ type Options struct {
 	KnowledgeDir        string
 	VendorSkillsDir     string
 	Clock               config.Clock
+	// ChildSlotCapacity reports the currently free ACP child subprocess slots so the
+	// engine can adaptively clamp an omitted default lens worker count on acp_stdio engines.
+	ChildSlotCapacity func() int
 }
 
 // SwarmEngine orchestrates read-only multi-agent swarms over ACP and MCP with
@@ -118,6 +121,7 @@ type SwarmEngine struct {
 	knowledgeDir         string
 	vendorSkillsDir      string
 	clock                config.Clock
+	childSlotCapacity    func() int
 
 	mu             sync.Mutex
 	shuttingDown   atomic.Bool
@@ -307,6 +311,7 @@ func NewSwarmEngine(opts Options) *SwarmEngine {
 		knowledgeDir:         strings.TrimSpace(opts.KnowledgeDir),
 		vendorSkillsDir:      strings.TrimSpace(opts.VendorSkillsDir),
 		clock:                clk,
+		childSlotCapacity:    opts.ChildSlotCapacity,
 		active:               make(map[string]*activeRun),
 		memberSessions:       make(map[string]*activeMemberRef),
 	}
@@ -538,8 +543,30 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	}
 	lang := resolveSwarmLanguage(userSettings, title, goal)
 
+	defaultLensWorkerCap := 0
+	if req.WorkerCount == nil && len(req.Lenses) == 0 && e.childSlotCapacity != nil &&
+		e.defaultLensUsesACPStdio(kind, isReview, hasPreset, presetCfg) {
+		avail := e.childSlotCapacity()
+		if includeAnchor && e.anchorUsesACPStdio(kind, isReview, hasPreset, presetCfg, req.Anchor) && avail > 0 {
+			// The anchor runs its own acp_stdio child session concurrently with the lenses,
+			// so reserve one slot for it before clamping the default lens count.
+			avail--
+		}
+		floor := 2
+		if presetCfg.Quorum > floor {
+			floor = presetCfg.Quorum
+		}
+		if def := defaultPresetLensCount(hasPreset, presetCfg); def < floor {
+			// Never raise the clamp above the default-derived count (e.g. a 1-lens preset).
+			floor = def
+		}
+		if avail < floor {
+			avail = floor
+		}
+		defaultLensWorkerCap = avail
+	}
 	lensPlans, anchorPlan, err := e.resolveMemberPlans(
-		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps, lang,
+		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps, lang, defaultLensWorkerCap,
 	)
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
@@ -798,6 +825,67 @@ func (e *SwarmEngine) synthesisAllowRead(ar *activeRun) func(absPath string) boo
 	}
 }
 
+// defaultPresetLensCount mirrors resolveMemberPlans' default-derived lens count for a run
+// that omits an explicit worker_count and explicit lenses.
+func defaultPresetLensCount(hasPreset bool, presetCfg config.SwarmPresetConfig) int {
+	switch {
+	case hasPreset && presetCfg.DefaultWorkerCount > 0:
+		return presetCfg.DefaultWorkerCount
+	case hasPreset && len(presetCfg.Lenses) > 0:
+		return len(presetCfg.Lenses)
+	default:
+		return 2
+	}
+}
+
+// memberEngineIsOpenAIHTTP resolves spec to its member plan and reports whether the
+// resolved engine uses the in-process openai_http driver, which spawns no ACP child
+// subprocesses and therefore never needs adaptive slot clamping.
+func (e *SwarmEngine) memberEngineIsOpenAIHTTP(spec mcp.SwarmLensSpec, roleKind, kind string, isReview bool, explicit specExplicit) bool {
+	plan, err := e.resolveSingleMember(spec, roleKind, kind, isReview, 1, explicit)
+	if err != nil {
+		return false
+	}
+	kindName := strings.TrimSpace(plan.engineSpec.Kind)
+	if kindName == "" {
+		kindName = strings.TrimSpace(e.engines.Engines[plan.engineID].Kind)
+	}
+	return kindName == acp.OpenAIHTTPDriverKind
+}
+
+// defaultLensUsesACPStdio reports whether ANY default preset lens resolves to an acp_stdio
+// child subprocess engine (anything other than the in-process openai_http driver).
+func (e *SwarmEngine) defaultLensUsesACPStdio(kind string, isReview, hasPreset bool, presetCfg config.SwarmPresetConfig) bool {
+	if hasPreset && len(presetCfg.Lenses) > 0 {
+		for _, tmpl := range presetCfg.Lenses {
+			spec := templateToLensSpec(tmpl)
+			if !e.memberEngineIsOpenAIHTTP(spec, RoleLens, kind, isReview, specExplicit{fromPresetTmpl: true}) {
+				return true
+			}
+		}
+		return false
+	}
+	spec := mcp.SwarmLensSpec{Role: defaultLensRole(kind)}
+	return !e.memberEngineIsOpenAIHTTP(spec, RoleLens, kind, isReview, specExplicit{})
+}
+
+// anchorUsesACPStdio reports whether the anchor that will run next to the lenses resolves
+// to an acp_stdio child subprocess engine.
+func (e *SwarmEngine) anchorUsesACPStdio(kind string, isReview, hasPreset bool, presetCfg config.SwarmPresetConfig, reqAnchor *mcp.SwarmLensSpec) bool {
+	var aSpec mcp.SwarmLensSpec
+	var explicit specExplicit
+	if hasPreset && presetCfg.Anchor != nil {
+		aSpec = templateToLensSpec(*presetCfg.Anchor)
+		explicit.fromPresetTmpl = true
+	}
+	if reqAnchor != nil {
+		aSpec = overlayLensSpec(aSpec, *reqAnchor)
+		explicit.engine = strings.TrimSpace(reqAnchor.Engine) != ""
+		explicit.model = strings.TrimSpace(reqAnchor.Model) != ""
+	}
+	return !e.memberEngineIsOpenAIHTTP(aSpec, RoleAnchor, kind, isReview, explicit)
+}
+
 func (e *SwarmEngine) resolveMemberPlans(
 	_ context.Context,
 	kind string,
@@ -811,6 +899,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 	effectiveMaxCap int,
 	defaultMaxSteps int,
 	lang string,
+	defaultLensWorkerCap int,
 ) ([]resolvedMemberPlan, *resolvedMemberPlan, error) {
 	anchorCount := 0
 	if includeAnchor {
@@ -872,6 +961,9 @@ func (e *SwarmEngine) resolveMemberPlans(
 		}
 		if workerCount == nil && targetCount > maxLenses {
 			targetCount = maxLenses
+		}
+		if workerCount == nil && defaultLensWorkerCap > 0 && targetCount > defaultLensWorkerCap {
+			targetCount = defaultLensWorkerCap
 		}
 		if targetCount <= 0 && !includeAnchor {
 			targetCount = 1
@@ -1795,6 +1887,20 @@ func (e *SwarmEngine) applyCollapsedQuotaFallback(
 	return outLenses, anchor, reroutedCount, nil
 }
 
+// hasActionablePhase1Findings reports whether d carries at least one consensus finding
+// whose severity is not merely informational. Empty/omitted and unknown severities are
+// treated as actionable so a finding posted without a severity label still triggers
+// Phase 2 anchor adjudication. It returns false only when every consensus finding is
+// severity "info" (or ConsensusFindings is empty).
+func hasActionablePhase1Findings(d Digest) bool {
+	for _, f := range d.ConsensusFindings {
+		if strings.ToLower(strings.TrimSpace(f.Severity)) != "info" {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *SwarmEngine) runCoordinator(ar *activeRun) {
 	defer func() {
 		e.releaseAnchorSession(ar)
@@ -1847,8 +1953,18 @@ waitPhase1Done:
 		log.Printf("swarm: list phase1 entries for %s: %v", ar.id, err)
 	}
 	runSnap, memberRows := ar.snapshotRows(StatusAdjudicating, false)
-	_, p1VerMap := SynthesizeDigestWithPolicy(stageCtx, runSnap, memberRows, phase1Entries, ar.preSctx, allowRead)
-	e.persistEntryVerifications(stageCtx, phase1Entries, p1VerMap)
+	var (
+		phase1Digest     Digest
+		p1VerMap         map[int64]string
+		havePhase1Digest bool
+	)
+	if ar.anchorAdjudicates {
+		// Lens-only runs skip this Stage (a) synthesis entirely and synthesize once at
+		// Stage (c); anchor runs keep the Phase 1 digest for short-circuit reuse.
+		phase1Digest, p1VerMap = SynthesizeDigestWithPolicy(stageCtx, runSnap, memberRows, phase1Entries, ar.preSctx, allowRead)
+		havePhase1Digest = true
+		e.persistEntryVerifications(stageCtx, phase1Entries, p1VerMap)
+	}
 	stageCancel()
 
 	phase1Findings := make([]mcp.SwarmBoardEntry, 0)
@@ -1869,7 +1985,9 @@ waitPhase1Done:
 	ar.mu.Unlock()
 
 	anchorAdjudicated := false
-	if anchorReady && len(phase1Findings) > 0 && ar.runCtx.Err() == nil && !canceled && !costExceeded {
+	phase2Attempted := false
+	if anchorReady && len(phase1Findings) > 0 && hasActionablePhase1Findings(phase1Digest) && ar.runCtx.Err() == nil && !canceled && !costExceeded {
+		phase2Attempted = true
 		anchorAdjudicated = e.runAnchorAdjudication(ar, phase1Findings)
 	}
 	e.releaseAnchorSession(ar)
@@ -1877,8 +1995,15 @@ waitPhase1Done:
 	// Expose why the anchor's Phase 2 adjudication did not run (or did not complete) instead
 	// of silently dropping the diagnostic when Phase 1 still produced findings.
 	anchorSkipReason := ""
-	if ar.anchorAdjudicates && len(phase1Findings) > 0 && !anchorAdjudicated {
-		anchorSkipReason = e.anchorAdjudicationSkipReason(ar)
+	if ar.anchorAdjudicates && !anchorAdjudicated {
+		switch {
+		case len(phase1Findings) == 0:
+			anchorSkipReason = "no_findings"
+		case !hasActionablePhase1Findings(phase1Digest):
+			anchorSkipReason = "no_actionable_findings"
+		default:
+			anchorSkipReason = e.anchorAdjudicationSkipReason(ar)
+		}
 	}
 
 	ar.mu.Lock()
@@ -1920,7 +2045,21 @@ waitPhase1Done:
 	}
 
 	finalRunSnap.Status = finalStatus
-	digest, finalVerMap := SynthesizeDigestWithPolicy(finalCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx, allowRead)
+	var digest Digest
+	var finalVerMap map[int64]string
+	if havePhase1Digest && !phase2Attempted && len(allEntries) == len(phase1Entries) {
+		digest = phase1Digest
+		finalVerMap = p1VerMap
+		// The reused Phase 1 digest was synthesized before the final run state was known,
+		// so refresh every state-dependent field (including cost) to avoid leaking a stale
+		// "adjudicating" summary.
+		digest.EstCostUSD = ar.currentTotalCost()
+	} else {
+		// Any Phase 2 attempt (even one that failed or timed out without posting entries)
+		// requires a full Stage (c) synthesis so Phase 2 cost, member status/failure count,
+		// and post-Phase-2 workspace drift are accurately reflected.
+		digest, finalVerMap = SynthesizeDigestWithPolicy(finalCtx, finalRunSnap, finalMembers, allEntries, ar.preSctx, allowRead)
+	}
 	digest.Status = finalStatus
 	digest.AnchorAdjudicated = anchorAdjudicated
 	digest.AnchorSkipReason = anchorSkipReason

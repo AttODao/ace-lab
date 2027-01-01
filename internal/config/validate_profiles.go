@@ -726,6 +726,9 @@ func mergeProfileChain(chain []RawModelBehaviorProfile) ModelBehaviorProfile {
 		if rp.WorkflowPolicy.Middleware != nil {
 			out.WorkflowPolicy.Middleware = append([]string{}, (*rp.WorkflowPolicy.Middleware)...)
 		}
+		if rp.WorkflowPolicy.PlanSwarmExemptMaxFiles != nil {
+			out.WorkflowPolicy.PlanSwarmExemptMaxFiles = *rp.WorkflowPolicy.PlanSwarmExemptMaxFiles
+		}
 	}
 
 	if out.EditStrategy.Mode == "read_only" {
@@ -795,7 +798,7 @@ func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) err
 		return fmt.Errorf("%w: profile %q edit_strategy.max_single_edit_lines must be >= 0", ErrInvalidConfig, p.ProfileID)
 	}
 	switch p.ToolPreset.Preset {
-	case "minimal", "coding", "standard":
+	case "minimal", "coding", "standard", "orchestrator":
 	default:
 		return fmt.Errorf("%w: profile %q tool_preset.preset %q invalid", ErrInvalidConfig, p.ProfileID, p.ToolPreset.Preset)
 	}
@@ -829,6 +832,9 @@ func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) err
 	}
 	if p.WorkflowPolicy.MaxSameErrorBeforeReplan < 0 {
 		return fmt.Errorf("%w: profile %q workflow_policy.max_same_error_before_replan must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	if p.WorkflowPolicy.PlanSwarmExemptMaxFiles < 0 || p.WorkflowPolicy.PlanSwarmExemptMaxFiles > 10 {
+		return fmt.Errorf("%w: profile %q workflow_policy.plan_swarm_exempt_max_files must be in 0..10, got %d", ErrInvalidConfig, p.ProfileID, p.WorkflowPolicy.PlanSwarmExemptMaxFiles)
 	}
 	switch p.WorkflowPolicy.ReviewStrictness {
 	case "standard", "strict", "mandatory":

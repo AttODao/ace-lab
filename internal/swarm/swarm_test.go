@@ -1237,6 +1237,9 @@ func (r *Router) Dispatch(path string) int {
 	if !digest.WorkspaceDrifted || digest.DriftWarning == "" {
 		t.Fatalf("expected WorkspaceDrifted=true with non-empty DriftWarning, got drifted=%v warn=%q", digest.WorkspaceDrifted, digest.DriftWarning)
 	}
+	if digest.WorkspaceFingerprint != "" {
+		t.Fatalf("drifted swarm must not publish a workspace fingerprint, got %q", digest.WorkspaceFingerprint)
+	}
 	if digest.CacheHitRatio != 0.5 || digest.EstCostUSD != 0.20 {
 		t.Fatalf("metrics = (cache=%.2f cost=%.2f), want (0.50, 0.20)", digest.CacheHitRatio, digest.EstCostUSD)
 	}
@@ -4668,6 +4671,190 @@ func TestSwarmAnchorSlotNoFallbackAndExplicitFallbacks(t *testing.T) {
 // recording an ErrorSummary prefix, and a Phase 1 anchor timeout marks the row
 // timed_out and skips Phase 2 entirely. In both cases the run digest must expose a
 // non-empty AnchorSkipReason that is echoed into the digest Summary.
+func TestWP5aPhase2ShortCircuit(t *testing.T) {
+	ctx := context.Background()
+	runCase := func(t *testing.T, post func(pctx context.Context, h *testSwarmHarness, sessionID string) error) (Digest, *atomic.Int64) {
+		t.Helper()
+		var anchorTurn2 atomic.Int64
+		var h *testSwarmHarness
+		h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+			if strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2 {
+				anchorTurn2.Add(1)
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "anchor phase 2 adjudicated", ToolCalls: 1}, nil
+			}
+			if strings.HasSuffix(call.SessionID, "-lens-a") && post != nil {
+				if perr := post(pctx, h, call.SessionID); perr != nil {
+					return acp.SessionPromptResult{}, perr
+				}
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok", ToolCalls: 1}, nil
+		}, nil)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset:        "review",
+			Goal:          "WP-5a Phase 2 short-circuit",
+			WorktreePath:  h.repoDir,
+			WorkerCount:   intPtr(1),
+			IncludeAnchor: boolPtr(true),
+			Wait:          true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		persisted, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+		if gerr != nil {
+			t.Fatalf("GetRun: %v", gerr)
+		}
+		var digest Digest
+		if derr := json.Unmarshal(persisted.Digest, &digest); derr != nil {
+			t.Fatalf("unmarshal digest: %v", derr)
+		}
+		return digest, &anchorTurn2
+	}
+	postFinding := func(sev, file, snippet, title string) func(context.Context, *testSwarmHarness, string) error {
+		return func(pctx context.Context, h *testSwarmHarness, sessionID string) error {
+			_, perr := h.engine.PostEntry(pctx, sessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryFinding, Severity: sev, Category: "security",
+				FilePath: file, LineStart: 9, Title: title, EvidenceSnippet: snippet,
+			})
+			return perr
+		}
+	}
+
+	t.Run("zero_findings_skips_phase2", func(t *testing.T) {
+		digest, anchorTurn2 := runCase(t, nil)
+		if got := anchorTurn2.Load(); got != 0 {
+			t.Fatalf("anchor Phase 2 calls = %d, want 0", got)
+		}
+		if digest.AnchorAdjudicated || digest.AnchorSkipReason != "no_findings" {
+			t.Fatalf("digest = (adjudicated=%v skip=%q), want (false, no_findings)", digest.AnchorAdjudicated, digest.AnchorSkipReason)
+		}
+		if digest.Status != StatusDone || !strings.Contains(digest.Summary, "no_findings") || strings.Contains(digest.Summary, "adjudicating") {
+			t.Fatalf("short-circuited digest = (status=%q summary=%q), want done summary containing no_findings", digest.Status, digest.Summary)
+		}
+	})
+	t.Run("only_refuted_findings_skip_phase2", func(t *testing.T) {
+		digest, anchorTurn2 := runCase(t, postFinding("P1", "pkg/missing.go", "return phantom", "Phantom finding"))
+		if got := anchorTurn2.Load(); got != 0 {
+			t.Fatalf("anchor Phase 2 calls = %d, want 0 for refuted-only findings", got)
+		}
+		if digest.AnchorAdjudicated || digest.AnchorSkipReason != "no_actionable_findings" {
+			t.Fatalf("digest = (adjudicated=%v skip=%q), want (false, no_actionable_findings)", digest.AnchorAdjudicated, digest.AnchorSkipReason)
+		}
+	})
+	t.Run("only_info_findings_skip_phase2", func(t *testing.T) {
+		digest, anchorTurn2 := runCase(t, postFinding("info", "pkg/auth.go", `return tok == "secret"`, "Informational note"))
+		if got := anchorTurn2.Load(); got != 0 {
+			t.Fatalf("anchor Phase 2 calls = %d, want 0 for info-only findings", got)
+		}
+		if digest.AnchorAdjudicated || digest.AnchorSkipReason != "no_actionable_findings" {
+			t.Fatalf("digest = (adjudicated=%v skip=%q), want (false, no_actionable_findings)", digest.AnchorAdjudicated, digest.AnchorSkipReason)
+		}
+	})
+	t.Run("p1_finding_triggers_phase2", func(t *testing.T) {
+		_, anchorTurn2 := runCase(t, postFinding("P1", "pkg/auth.go", `return tok == "secret"`, "Literal token compare"))
+		if got := anchorTurn2.Load(); got != 1 {
+			t.Fatalf("anchor Phase 2 calls = %d, want 1 for a verified P1 finding", got)
+		}
+	})
+	t.Run("empty_severity_finding_triggers_phase2", func(t *testing.T) {
+		_, anchorTurn2 := runCase(t, postFinding("", "pkg/auth.go", `return tok == "secret"`, "Unspecified severity finding"))
+		if got := anchorTurn2.Load(); got != 1 {
+			t.Fatalf("anchor Phase 2 calls = %d, want 1 for a finding whose severity was omitted", got)
+		}
+	})
+	t.Run("lens_only_run_records_workspace_fingerprint", func(t *testing.T) {
+		h := newTestSwarmHarness(t, func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "lens ok", ToolCalls: 1}, nil
+		}, func(opts *Options, _ *stubQuotaGuard) {
+			opts.SwarmCfg.Presets = map[string]config.SwarmPresetConfig{
+				"explore": {Kind: "explore", IsolationMode: IsolationSharedBoard, IncludeAnchor: boolPtr(false), DefaultWorkerCount: 1},
+			}
+		})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "lens-only single-pass synthesis", WorktreePath: h.repoDir, Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun explore: %v", err)
+		}
+		if info.Status != StatusDone {
+			t.Fatalf("explore run status = %q, want done", info.Status)
+		}
+		var digest Digest
+		if derr := json.Unmarshal(info.Digest, &digest); derr != nil {
+			t.Fatalf("unmarshal digest: %v", derr)
+		}
+		if len(digest.WorkspaceFingerprint) != 64 {
+			t.Fatalf("digest.WorkspaceFingerprint = %q, want 64-hex fingerprint", digest.WorkspaceFingerprint)
+		}
+		if digest.AnchorAdjudicated || digest.AnchorSkipReason != "" {
+			t.Fatalf("lens-only digest = (adjudicated=%v skip=%q), want (false, empty)", digest.AnchorAdjudicated, digest.AnchorSkipReason)
+		}
+	})
+}
+
+// TestSwarmPhase2FailedAttemptRunsFullSynthesis pins that a Phase 2 attempt which fails
+// without posting entries still runs the full Stage (c) synthesis, so post-Phase-2
+// workspace drift (plus Phase 2 cost/status) is reflected instead of reusing the stale
+// Stage (a) Phase 1 digest.
+func TestSwarmPhase2FailedAttemptRunsFullSynthesis(t *testing.T) {
+	ctx := context.Background()
+	var (
+		h           *testSwarmHarness
+		anchorTurn2 atomic.Int64
+	)
+	h = newTestSwarmHarness(t, func(pctx context.Context, call fakeTurnCall) (acp.SessionPromptResult, error) {
+		if strings.HasSuffix(call.SessionID, "-anchor") && call.TurnSeq == 2 {
+			anchorTurn2.Add(1)
+			// Mutate the workspace during Phase 2 so only a full Stage (c) synthesis (which
+			// runs after Phase 2) can observe the drift.
+			writeTestFile(t, filepath.Join(h.repoDir, "phase2-drift.txt"), "changed during phase 2\n")
+			return acp.SessionPromptResult{}, errors.New("simulated phase2 crash")
+		}
+		if strings.HasSuffix(call.SessionID, "-lens-a") {
+			_, perr := h.engine.PostEntry(pctx, call.SessionID, mcp.SwarmEntryInput{
+				EntryKind: EntryFinding, Severity: "P1", Category: "security",
+				FilePath: "pkg/auth.go", LineStart: 9, Title: "Literal token compare",
+				EvidenceSnippet: `return tok == "secret"`,
+			})
+			if perr != nil {
+				return acp.SessionPromptResult{}, perr
+			}
+		}
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+	}, nil)
+
+	info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+		Preset: "review", Goal: "phase2 failed attempt full synthesis", WorktreePath: h.repoDir,
+		WorkerCount: intPtr(1), Wait: true,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	if got := anchorTurn2.Load(); got != 1 {
+		t.Fatalf("anchor phase2 turn count = %d, want 1", got)
+	}
+	persisted, gerr := h.engine.GetRun(ctx, info.ID, false, 0, 0)
+	if gerr != nil {
+		t.Fatalf("GetRun: %v", gerr)
+	}
+	var digest Digest
+	if derr := json.Unmarshal(persisted.Digest, &digest); derr != nil {
+		t.Fatalf("unmarshal digest: %v", derr)
+	}
+	if !digest.WorkspaceDrifted || digest.DriftWarning == "" {
+		t.Fatalf("digest = (drifted=%v warn=%q), want drift detected by full Stage (c) synthesis", digest.WorkspaceDrifted, digest.DriftWarning)
+	}
+	if digest.WorkspaceFingerprint != "" {
+		t.Fatalf("drifted digest fingerprint = %q, want empty", digest.WorkspaceFingerprint)
+	}
+	if digest.Status != StatusDone {
+		t.Fatalf("digest.Status = %q, want %q", digest.Status, StatusDone)
+	}
+	if digest.AnchorSkipReason == "" || !strings.Contains(digest.Summary, digest.AnchorSkipReason) {
+		t.Fatalf("digest = (skip=%q summary=%q), want phase2 failure skip reason echoed in summary", digest.AnchorSkipReason, digest.Summary)
+	}
+}
+
 func TestSwarmAnchorPhase1AndPhase2FailureDiagnostics(t *testing.T) {
 	ctx := context.Background()
 
@@ -4855,6 +5042,122 @@ func TestSwarmAnchorPhase1AndPhase2FailureDiagnostics(t *testing.T) {
 		}
 		if !strings.Contains(digest.Summary, phase1SkipReason) {
 			t.Fatalf("digest.Summary = %q, want it to contain %q", digest.Summary, phase1SkipReason)
+		}
+	})
+}
+
+func TestWP5cAdaptiveChildSlotClamping(t *testing.T) {
+	ctx := context.Background()
+	quiet := func(_ context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+	}
+	newExploreHarness := func(t *testing.T, avail int, openAIHTTP bool) *testSwarmHarness {
+		t.Helper()
+		return newTestSwarmHarness(t, quiet, func(opts *Options, _ *stubQuotaGuard) {
+			opts.ChildSlotCapacity = func() int { return avail }
+			preset := config.SwarmPresetConfig{
+				Kind: "explore", IsolationMode: IsolationSharedBoard, IncludeAnchor: boolPtr(false), DefaultWorkerCount: 3,
+			}
+			if openAIHTTP {
+				opts.Engines.Engines["eng-http"] = config.EngineSpec{Kind: acp.OpenAIHTTPDriverKind}
+				preset.Lenses = []config.SwarmMemberTemplate{{ID: "lens-http", Title: "Lens HTTP", Role: config.RoleFast, Engine: "eng-http", Model: "mod-http"}}
+			}
+			opts.SwarmCfg.Presets = map[string]config.SwarmPresetConfig{"explore": preset}
+		})
+	}
+
+	t.Run("omitted_worker_count_clamped_to_max_avail_2", func(t *testing.T) {
+		h := newExploreHarness(t, 1, false)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "clamp omitted worker count", WorktreePath: h.repoDir, Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if got := len(info.Members); got != 2 {
+			t.Fatalf("omitted worker_count members = %d, want 2 (max(avail=1,2))", got)
+		}
+	})
+	t.Run("explicit_worker_count_preserved", func(t *testing.T) {
+		h := newExploreHarness(t, 1, false)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "explicit worker count", WorktreePath: h.repoDir, WorkerCount: intPtr(3), Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if got := len(info.Members); got != 3 {
+			t.Fatalf("explicit worker_count members = %d, want 3", got)
+		}
+	})
+	t.Run("openai_http_lenses_unclamped", func(t *testing.T) {
+		h := newExploreHarness(t, 1, true)
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "openai_http unclamped", WorktreePath: h.repoDir,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		defer func() {
+			if _, cerr := h.engine.ControlRun(ctx, mcp.SwarmControlRequest{RunID: info.ID, Action: "cancel"}); cerr != nil {
+				t.Logf("cancel openai_http swarm: %v", cerr)
+			}
+		}()
+		if got := len(info.Members); got != 3 {
+			t.Fatalf("openai_http members = %d, want 3 (unclamped)", got)
+		}
+	})
+	t.Run("anchor_acp_stdio_reserves_slot", func(t *testing.T) {
+		h := newTestSwarmHarness(t, quiet, func(opts *Options, _ *stubQuotaGuard) {
+			opts.ChildSlotCapacity = func() int { return 3 }
+			opts.SwarmCfg.Presets = map[string]config.SwarmPresetConfig{
+				"explore": {
+					Kind: "explore", IsolationMode: IsolationSharedBoard, DefaultWorkerCount: 3,
+					IncludeAnchor: boolPtr(true),
+					Anchor: &config.SwarmMemberTemplate{
+						ID: "anchor", Title: "Explore Anchor", Role: config.RoleArchitect,
+						Engine: "eng-anchor", Model: "model-anchor",
+					},
+				},
+			}
+		})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "anchor slot reservation", WorktreePath: h.repoDir, Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		lenses := 0
+		for _, m := range info.Members {
+			if m.MemberID != "anchor" {
+				lenses++
+			}
+		}
+		if lenses != 2 || len(info.Members) != 3 {
+			t.Fatalf("members = %d (lenses=%d), want 2 lenses + 1 anchor after reserving 1 slot for the acp_stdio anchor", len(info.Members), lenses)
+		}
+	})
+	t.Run("mixed_lens_engines_still_clamped", func(t *testing.T) {
+		h := newTestSwarmHarness(t, quiet, func(opts *Options, _ *stubQuotaGuard) {
+			opts.ChildSlotCapacity = func() int { return 1 }
+			opts.Engines.Engines["eng-http"] = config.EngineSpec{Kind: acp.OpenAIHTTPDriverKind}
+			preset := config.SwarmPresetConfig{
+				Kind: "explore", IsolationMode: IsolationSharedBoard, IncludeAnchor: boolPtr(false), DefaultWorkerCount: 3,
+				Lenses: []config.SwarmMemberTemplate{
+					{ID: "lens-http", Title: "Lens HTTP", Role: config.RoleFast, Engine: "eng-http", Model: "mod-http"},
+					{ID: "lens-acp", Title: "Lens ACP", Role: config.RoleFast, Engine: "eng-primary", Model: "model-fast"},
+				},
+			}
+			opts.SwarmCfg.Presets = map[string]config.SwarmPresetConfig{"explore": preset}
+		})
+		info, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "mixed lens engines", WorktreePath: h.repoDir, Wait: true,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		if got := len(info.Members); got != 2 {
+			t.Fatalf("mixed lens engine members = %d, want 2 (clamped because a lens uses acp_stdio)", got)
 		}
 	})
 }

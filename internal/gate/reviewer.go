@@ -225,12 +225,27 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 	}
 
 	round2Guard := newRound2SwarmGuard(req, worktreePath)
+	reusedSwarmRunID := ""
+	reusedSwarmSummary := ""
+	if req.CompletedReviewSwarmRunID != "" && req.CompletedReviewFingerprint != "" && req.DeltaSnapshot != nil &&
+		strings.TrimSpace(req.DeltaSnapshot.WorkspaceFingerprint) != "" &&
+		req.CompletedReviewFingerprint == req.DeltaSnapshot.WorkspaceFingerprint {
+		reusedSwarmRunID = req.CompletedReviewSwarmRunID
+		reusedSwarmSummary = fmt.Sprintf("reused verified review swarm %s (matching workspace fingerprint)", req.CompletedReviewSwarmRunID)
+	}
 
 	for {
 		rv.Stage1 = ""
 		rv.Stage2 = ""
 		skipSwarm := rounds >= 1 && round2Guard.shouldSkipSwarm(ctx, req, worktreePath)
+		if rounds == 0 && reusedSwarmRunID != "" {
+			skipSwarm = true
+		}
 		roundRes := g.runReviewRound(ctx, req, rounds, worktreePath, primaryProjectID, linkedProjectPaths, skipSwarm)
+		if rounds == 0 && reusedSwarmRunID != "" && roundRes.SwarmRunID == "" {
+			rv.SwarmRunID = reusedSwarmRunID
+			rv.SwarmSummary = reusedSwarmSummary
+		}
 		if roundRes.Err != nil {
 			rv.Verdict = "fail"
 			rv.Stage1 = roundRes.Stage1

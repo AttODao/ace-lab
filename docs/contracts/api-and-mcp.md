@@ -127,7 +127,8 @@ compaction** on the existing session rather than creating a successor session (c
 An empty JSON body `{}` is required. The response body is
 `{session_id, compacted_through_turn, before_context_pct, after_context_pct, pruned_turns,
 summarizer_used, already_compacted, summary, trigger}` (`trigger` is `manual` for this endpoint,
-`auto_threshold` for automatic compaction).
+`auto_threshold` for threshold-triggered Stage 2 compaction, and `auto_stage1` for the 0-LLM-token
+Stage 1 Pre-Compaction Gate).
 
 Status codes:
 
@@ -141,6 +142,21 @@ Status codes:
   - **Stage 1 fail-open**: when the resolved `handoff` feature-slot model is unavailable or the
     summarizer errors, the endpoint still returns `200` with `summarizer_used: false` and the
     truncated Stage 1 digest as the summary.
+  - **Stage 1 Pre-Compaction Gate (`trigger: "auto_stage1"`)**: automatic compaction runs the
+    zero-LLM-token Stage 1 pruning pass first. When pruning alone drops estimated usage to
+    `<= handoff_threshold_pct - CompactionHysteresisMarginPct` (`10`), Stage 2 LLM summarization is
+    skipped entirely and the checkpoint is persisted with `trigger: "auto_stage1"` and
+    `summarizer_used: false` (0 summarizer tokens spent). The gate commits the Stage 1 digest
+    **only when the rendered digest already fits the summary cap**
+    (`len(stage1Input) <= maxCompactionSummaryBytes`, `16 KiB`); a larger digest **falls through to
+    Stage 2 LLM summarization**, so recent turns are never silently truncated away by a Stage 1
+    commit.
+  - **Auto-compaction cooldown (`MinTurnsBetweenAutoCompactions = 2`)**: consecutive automatic
+    compactions are separated by at least 2 turns; the cooldown is bypassed only at the emergency
+    level `min(handoff_threshold_pct + 10, 95)`.
+  - **Prune window normalization**: `prune_after_turns <= 0` normalizes to
+    `acp.DefaultPruneAfterTurns` (`8`) on every path (ACP replay and server compaction alike), so a
+    zero or negative value can never diverge into split pruning behavior between the two.
 - **`404` `not_found`** — unknown session id.
 - **`409` `session_busy`** — the session has an active turn (`running` / `waiting_exec`), or
   `turn_count` advanced while the summary was being generated (the transaction rolls back with
@@ -281,48 +297,57 @@ the default registry but stay `cond` — neither listed nor dispatchable until
 Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` = filtered out;
 `cond` = conditionally available (see the notes below the table).
 
-| Tool Name | minimal | standard | side_session | flow_worker | swarm_worker | ephemeral | critic |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `ace_edit` | yes | yes | no | yes | no | yes | no |
-| `ace_exec` | yes | yes | no | yes | no | yes | no |
-| `ace_fact_append` | no | yes | no | yes | no | no | no |
-| `ace_flow_add_nodes` | no | yes | no | yes | no | yes | no |
-| `ace_flow_cancel` | no | yes | no | yes | no | yes | no |
-| `ace_flow_create` | no | yes | no | yes | no | yes | no |
-| `ace_flow_get` | no | yes | yes | yes | no | yes | no |
-| `ace_flow_list` | no | yes | yes | yes | no | yes | no |
-| `ace_flow_node_action` | no | yes | no | yes | no | yes | no |
-| `ace_flow_wait` | no | yes | no | yes | no | yes | no |
-| `ace_macro` | no | yes | no | yes | yes | yes | no |
-| `ace_parent_context` | no | no | yes | no | no | no | no |
-| `ace_project_config_get` | no | yes | no | yes | no | yes | no |
-| `ace_project_config_set` | no | yes | no | yes | no | yes | no |
-| `ace_project_delete` | no | yes | no | yes | no | yes | no |
-| `ace_project_list` | no | yes | no | yes | no | yes | no |
-| `ace_project_upsert` | no | yes | no | yes | no | yes | no |
-| `ace_read` | yes | yes | yes | yes | yes | yes | no |
-| `ace_request_handoff` | yes | yes | no | yes | no | no | no |
-| `ace_search` | yes | yes | yes | yes | yes | yes | no |
-| `ace_session_projects_set` | no | yes | no | yes | no | yes | no |
-| `ace_settings_get` | no | yes | no | yes | no | yes | no |
-| `ace_settings_update` | no | yes | no | yes | no | yes | no |
-| `ace_shell` | yes | yes | yes | yes | yes | yes | no |
-| `ace_swarm_board` | no | no | no | no | cond | no | no |
-| `ace_swarm_control` | no | yes | no | no | no | no | no |
-| `ace_swarm_get` | no | yes | yes | no | no | no | no |
-| `ace_swarm_list` | no | yes | yes | no | no | no | no |
-| `ace_swarm_post` | no | no | no | no | yes | no | no |
-| `ace_swarm_start` | no | yes | no | no | no | no | no |
-| `ace_swarm_wait` | no | yes | no | no | no | no | no |
+| Tool Name | minimal | standard | orchestrator | side_session | flow_worker | swarm_worker | ephemeral | critic |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ace_edit` | yes | yes | yes | no | yes | no | yes | no |
+| `ace_exec` | yes | yes | yes | no | yes | no | yes | no |
+| `ace_fact_append` | no | yes | yes | no | yes | no | no | no |
+| `ace_flow_add_nodes` | no | yes | yes | no | yes | no | yes | no |
+| `ace_flow_cancel` | no | yes | yes | no | yes | no | yes | no |
+| `ace_flow_create` | no | yes | yes | no | yes | no | yes | no |
+| `ace_flow_get` | no | yes | yes | yes | yes | no | yes | no |
+| `ace_flow_list` | no | yes | yes | yes | yes | no | yes | no |
+| `ace_flow_node_action` | no | yes | yes | no | yes | no | yes | no |
+| `ace_flow_wait` | no | yes | yes | no | yes | no | yes | no |
+| `ace_macro` | no | yes | yes | no | yes | yes | yes | no |
+| `ace_parent_context` | no | no | no | yes | no | no | no | no |
+| `ace_project_config_get` | no | yes | no | no | yes | no | yes | no |
+| `ace_project_config_set` | no | yes | no | no | yes | no | yes | no |
+| `ace_project_delete` | no | yes | no | no | yes | no | yes | no |
+| `ace_project_list` | no | yes | no | no | yes | no | yes | no |
+| `ace_project_upsert` | no | yes | no | no | yes | no | yes | no |
+| `ace_read` | yes | yes | yes | yes | yes | yes | yes | no |
+| `ace_request_handoff` | yes | yes | yes | no | yes | no | no | no |
+| `ace_search` | yes | yes | yes | yes | yes | yes | yes | no |
+| `ace_session_projects_set` | no | yes | no | no | yes | no | yes | no |
+| `ace_settings_get` | no | yes | no | no | yes | no | yes | no |
+| `ace_settings_update` | no | yes | no | no | yes | no | yes | no |
+| `ace_shell` | yes | yes | yes | yes | yes | yes | yes | no |
+| `ace_swarm_board` | no | no | no | no | no | cond | no | no |
+| `ace_swarm_control` | no | yes | yes | no | no | no | no | no |
+| `ace_swarm_get` | no | yes | yes | yes | no | no | no | no |
+| `ace_swarm_list` | no | yes | yes | yes | no | no | no | no |
+| `ace_swarm_post` | no | no | no | no | no | yes | no | no |
+| `ace_swarm_start` | no | yes | yes | no | no | no | no | no |
+| `ace_swarm_wait` | no | yes | yes | no | no | no | no | no |
 
 ### Column Semantics
 
 - **minimal** — interactive session with `ToolPreset.Preset = "minimal"`, writable edit strategy.
   Only the six core tools (`ace_edit`, `ace_exec`, `ace_read`, `ace_request_handoff`,
-  `ace_search`, `ace_shell`) are listed; every `isStandardPreset`-gated tool is absent.
+  `ace_search`, `ace_shell`) are listed; every `isOrchestratorPreset`-gated tool (the 7 Flow tools
+  and the 5 coordinator Swarm tools) and every `isWorkspaceAdminPreset`-gated tool is absent.
 - **standard** — interactive session with `ToolPreset.Preset = "standard"`, writable edit
   strategy. `ace_swarm_post` / `ace_swarm_board` stay absent because they are swarm-member-only,
   and `ace_parent_context` stays absent because it is side-session-only.
+- **orchestrator** — interactive session with `ToolPreset.Preset = "orchestrator"`, writable edit
+  strategy. It is the **`standard` column minus the 8 workspace admin tools**
+  (`ace_project_config_get`, `ace_project_config_set`, `ace_project_delete`, `ace_project_list`,
+  `ace_project_upsert`, `ace_session_projects_set`, `ace_settings_get`, `ace_settings_update`,
+  gated on `isWorkspaceAdminPreset`), so it keeps every core tool, the 7 `ace_flow_*` tools and the
+  5 coordinator `ace_swarm_*` tools (both gated on `isOrchestratorPreset`). Member-only
+  (`ace_swarm_post`, `ace_swarm_board`) and side-session-only (`ace_parent_context`) entries stay
+  absent exactly as in `standard`.
 - **side_session** — `effectiveProfileForContext` forces preset `standard` and forces
   `EditStrategy.Mode = read_only` with `BlockShellFileMutation = true`. The allowlist is exactly
   `ace_read`, `ace_search`, `ace_shell`, `ace_parent_context`, `ace_flow_list`, `ace_flow_get`,
@@ -349,10 +374,10 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 verified against visibility contexts with no web backend configured) and appear only after an
 operator configures a backend:
 
-| Tool Name | minimal | standard | side_session | flow_worker | swarm_worker | ephemeral | critic |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `ace_web_fetch` | cond | cond | cond | cond | cond | cond | no |
-| `ace_web_search` | cond | cond | cond | cond | cond | cond | no |
+| Tool Name | minimal | standard | orchestrator | side_session | flow_worker | swarm_worker | ephemeral | critic |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ace_web_fetch` | cond | cond | cond | cond | cond | cond | cond | no |
+| `ace_web_search` | cond | cond | cond | cond | cond | cond | cond | no |
 
 - **`cond`** — listed and dispatchable only while `[web_search].endpoint` is non-empty
   (`mcp.Server.webSearchEnabled()`); otherwise `tools/list` omits both tools and a direct call fails
@@ -452,9 +477,11 @@ the visibility matrix above are unchanged**.
 
 - **Scope** — the gate engages only when all three conditions hold: a `SwarmController` is wired on
   the MCP server (so `ace_swarm_start` / `ace_swarm_wait` are dispatchable), the session is
-  **non-ephemeral** (`EphemeralNoSessionRow = false`), and the session profile is the **`standard`**
-  preset (`isStandardPreset`). Sessions with no wired `SwarmController` (`SwarmController == nil`)
-  and ephemeral clean-room sessions bypass the gate entirely and keep their pre-existing behavior.
+  **non-ephemeral** (`EphemeralNoSessionRow = false`), and the session profile preset exposes the
+  orchestration surface — **`isOrchestratorPreset`, i.e. `standard` or `orchestrator`** (an empty or
+  unknown preset resolves to `standard`). `minimal` and `coding` sessions are never gated. Sessions
+  with no wired `SwarmController` (`SwarmController == nil`) and ephemeral clean-room sessions bypass
+  the gate entirely and keep their pre-existing behavior.
 - **Trigger condition (normalized nodes)** — the gate runs **after**
   `normalizeAndValidateFlowNode` has normalized every submitted node, so a node whose `kind` is
   omitted or blank is normalized to `agent`. It engages when the normalized node list contains
@@ -546,11 +573,35 @@ the visibility matrix above are unchanged**.
      `agent`-bearing `ace_flow_create` / `ace_flow_add_nodes` is refused until a fresh
      `explore` / `plan` swarm re-grants credit, so restarting the daemon can never unlock a flow
      launch.
+  8. **Opt-in bounded follow-up exemption (`WorkflowPolicy.plan_swarm_exempt_max_files`)** — a
+     profile may set `plan_swarm_exempt_max_files` (default **`0`**, range `0..10`). With the
+     default `0` the strict fail-closed gate above is unchanged. With a value `> 0`, a single
+     `ace_flow_add_nodes` wave that contains **exactly one** `kind = "agent"` node carrying the
+     optional Flow node field `target_paths[]` is **deterministically exempt** from re-requiring a
+     fresh `explore` / `plan` Swarm credit when (a) the number of distinct `target_paths[]` entries
+     is `>= 1` and `<= plan_swarm_exempt_max_files`, (b) every one of those paths is already
+     recorded in the active flow run's touched files, and (c) the session has a **non-zero
+     `AgentFlowGen`** (an `agent`-bearing Flow launch must already have consumed plan/review credit
+     for this session), so a session that never launched agent Flow nodes can never use the
+     exemption. The active touched-file set is fed **only** by `target_paths[]` declared on
+     `kind = "agent"` nodes — `exec` / `select` node paths are never recorded — and session
+     `EditedFiles` are **never merged** into it, so a file the model merely edited by hand can never
+     widen the exemption. The set is **reset** by every new `ace_flow_create` run, so it strictly
+     reflects the active flow run's agent targets and a superseded run's paths stop qualifying. An
+     exempted wave also **never arms per-turn agent-flow credit** (`AgentFlowGen` is left
+     unchanged), so one bounded exempt `ace_flow_add_nodes` in turn N can never escalate the rest
+     of turn N: a second `ace_flow_add_nodes` in the same turn that touches an untouched file or
+     carries two `agent` nodes is denied again. Every other shape stays gated: multiple `agent`
+     nodes, a fresh `ace_flow_create`, an omitted or empty `target_paths[]`, any path that is not
+     in the run's recorded agent target-path set, or a path count above the cap.
 
-### Preset Profiles (`minimal` / `coding` / `standard`)
+### Preset Profiles (`minimal` / `coding` / `orchestrator` / `standard`)
 
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or
-empty preset value falls back to `standard`:
+empty preset value falls back to `standard`; presets only filter the interactive listing, so the
+Part B **31 / 33 registered tool counts are unchanged** and the only preset-specific matrix column
+is the `orchestrator` one (Flow/Swarm tools gated on `isOrchestratorPreset`, workspace admin tools
+gated on `isWorkspaceAdminPreset`):
 
 - **`minimal`** — 6 core tools (see above), used by the smallest local models.
 - **`coding`** — exactly 8 tools for coding-focused turns that never orchestrate flows, swarms, or
@@ -559,8 +610,15 @@ empty preset value falls back to `standard`:
   profile: it keeps every file/search/shell/macro/fact/handoff capability of `standard` while
   dropping the 7 flow tools, the 5 coordinator swarm tools, and the 8 workspace admin tools, so the
   frozen Layer A schema block stays small enough for tight context budgets.
-- **`standard`** — the full daemon surface: 8 core tools plus 7 flow tools, 5 coordinator swarm
-  tools, and 8 workspace admin tools, minus the member-only and side-session-only entries.
+- **`orchestrator`** — **20 tools (22 with the conditional web tools)**: the 8 interactive core
+  tools, the 7 flow tools, and the 5 coordinator swarm tools, omitting the 8 workspace admin tools
+  (`ace_project_*`, `ace_settings_*`, `ace_session_projects_set`) exactly like `coding` does, while
+  keeping full Flow DAG and Swarm coordination. Sessions on this preset stay orchestration-capable,
+  so the per-turn Plan-Swarm Gate above keeps applying, and the smaller frozen Layer A schema block
+  keeps the static prefix compatible with long-lived Layer A Frozen Prefix sessions.
+- **`standard`** — the full daemon surface: **28 tools (30 with the conditional web tools)** — 8
+  core tools plus 7 flow tools, 5 coordinator swarm tools, and the 8 workspace admin tools, minus
+  the member-only and side-session-only entries.
 
 ### `ace_read`, `ace_search`, `ace_shell` and Multi-Hunk `ace_edit` Contract (Wave 3)
 
@@ -572,7 +630,14 @@ empty preset value falls back to `standard`:
   and method declarations for `.go` files, and headings plus top-level declarations (class, func,
   def, struct, enum, interface, and similar) for text formats. `ace_read` always enforces
   `policy.Broker` `AccessRead` on the canonical path and still rejects binary/NUL/invalid-UTF-8
-  files.
+  files. An optional batch `paths[]` (mutually exclusive with `path`, at most `20` paths) reads
+  several files in one call: every path independently passes its own `policy.Broker` `AccessRead`
+  authorization plus the regular-file and UTF-8 check (so a denied, binary, or non-regular entry
+  fails on its own without leaking content), and the combined per-path windows are capped
+  aggregate at **`1200` lines / `64 KiB`**. The batch path **defers `skillHitHook` until every path
+  has passed validation**, so a rejected batch records **zero** skill-hit side effects, and an
+  oversized **first** file still returns a **bounded truncated** window instead of an empty
+  truncation notice (the aggregate cap trims the emitted content, never the whole response).
 - **`ace_search`** — read-only, bounded UTF-8 search backed by **ripgrep** when an `rg` binary
   resolves (pure-Go fallback otherwise): glob + literal/regex matching over the worktree with a hard
   result cap, returning `path:line: text` hits. `mode` (`matches` default \| `files` \| `count`),

@@ -7182,3 +7182,153 @@ context_window_tokens = 0
 		t.Fatalf("ValidateProfile context_window_tokens=-1 err = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func TestValidateProfileOrchestratorPresetAndPlanSwarmExemptMaxFiles(t *testing.T) {
+	mwIDs := map[string]bool{"bridge-mw": true}
+
+	// "orchestrator" is a first-class tool preset alongside minimal/coding/standard.
+	for _, preset := range []string{"minimal", "coding", "standard", "orchestrator"} {
+		p := validResolvedProfile("preset-" + preset)
+		p.ToolPreset.Preset = preset
+		if err := ValidateProfile(&p, mwIDs); err != nil {
+			t.Fatalf("ValidateProfile tool_preset.preset=%q err = %v, want nil", preset, err)
+		}
+	}
+	for _, preset := range []string{"", "full", "Orchestrator", "orchestrator ", "minimal-plus"} {
+		p := validResolvedProfile("preset-bad")
+		p.ToolPreset.Preset = preset
+		err := ValidateProfile(&p, mwIDs)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("ValidateProfile tool_preset.preset=%q err = %v, want ErrInvalidConfig", preset, err)
+		}
+		if !strings.Contains(err.Error(), "tool_preset.preset") {
+			t.Fatalf("ValidateProfile tool_preset.preset=%q err = %q, want substring tool_preset.preset", preset, err.Error())
+		}
+	}
+
+	// plan_swarm_exempt_max_files defaults to 0 and accepts 0..10 inclusive.
+	if got := validResolvedProfile("exempt-default").WorkflowPolicy.PlanSwarmExemptMaxFiles; got != 0 {
+		t.Fatalf("default plan_swarm_exempt_max_files = %d, want 0", got)
+	}
+	for _, n := range []int{0, 1, 5, 10} {
+		p := validResolvedProfile("exempt-ok")
+		p.WorkflowPolicy.PlanSwarmExemptMaxFiles = n
+		if err := ValidateProfile(&p, mwIDs); err != nil {
+			t.Fatalf("ValidateProfile plan_swarm_exempt_max_files=%d err = %v, want nil", n, err)
+		}
+	}
+	for _, n := range []int{-1, -10, 11, 100} {
+		p := validResolvedProfile("exempt-bad")
+		p.WorkflowPolicy.PlanSwarmExemptMaxFiles = n
+		err := ValidateProfile(&p, mwIDs)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("ValidateProfile plan_swarm_exempt_max_files=%d err = %v, want ErrInvalidConfig", n, err)
+		}
+		if !strings.Contains(err.Error(), "plan_swarm_exempt_max_files") {
+			t.Fatalf("ValidateProfile plan_swarm_exempt_max_files=%d err = %q, want substring plan_swarm_exempt_max_files", n, err.Error())
+		}
+	}
+
+	// TOML round trip: the field resolves through inheritance and validates the 0..10 bounds.
+	dir := isolateXDGEnv(t)
+	d, e, r := minimalValidBundle(t)
+	multi := writeTempFile(t, dir, "exempt.toml", `
+[[profiles]]
+profile_id = "orchestrator-base"
+match_patterns = ["*orbase*"]
+
+[profiles.prompt_overlay]
+static_prefix_addendum = "Base prefix."
+dynamic_tail_reanchor = "Worktree {worktree_path}"
+
+[profiles.edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[profiles.tool_preset]
+preset = "orchestrator"
+tool_output_max_lines = 200
+
+[profiles.context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 3
+
+[profiles.engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[profiles.workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = ["bridge-mw"]
+plan_swarm_exempt_max_files = 10
+
+[[profiles]]
+profile_id = "orchestrator-child"
+inherits = "orchestrator-base"
+match_patterns = ["*orchild*"]
+`)
+	rawProfiles, err := LoadRawProfiles(multi)
+	if err != nil {
+		t.Fatalf("LoadRawProfiles exempt: %v", err)
+	}
+	for _, role := range AllRequiredRoles {
+		r.Roles[role] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "orchestrator-base"}
+	}
+	resolved, err := ResolveAndValidateAll(&d, &e, &r, rawProfiles)
+	if err != nil {
+		t.Fatalf("ResolveAndValidateAll orchestrator profiles: %v", err)
+	}
+	child := resolved["orchestrator-child"]
+	if child.ToolPreset.Preset != "orchestrator" {
+		t.Fatalf("child tool_preset.preset = %q, want orchestrator", child.ToolPreset.Preset)
+	}
+	if child.WorkflowPolicy.PlanSwarmExemptMaxFiles != 10 {
+		t.Fatalf("child plan_swarm_exempt_max_files = %d, want inherited 10", child.WorkflowPolicy.PlanSwarmExemptMaxFiles)
+	}
+
+	bad := writeTempFile(t, dir, "exempt_bad.toml", `
+[[profiles]]
+profile_id = "exempt-bad"
+match_patterns = ["*exbad*"]
+
+[profiles.prompt_overlay]
+static_prefix_addendum = "Base prefix."
+dynamic_tail_reanchor = "Worktree {worktree_path}"
+
+[profiles.edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[profiles.tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+
+[profiles.context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 3
+
+[profiles.engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[profiles.workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = ["bridge-mw"]
+plan_swarm_exempt_max_files = 11
+`)
+	rawBad, err := LoadRawProfiles(bad)
+	if err != nil {
+		t.Fatalf("LoadRawProfiles exempt_bad: %v", err)
+	}
+	if _, err := ResolveAndValidateAll(&d, &e, &r, rawBad); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("ResolveAndValidateAll plan_swarm_exempt_max_files=11 err = %v, want ErrInvalidConfig", err)
+	}
+}

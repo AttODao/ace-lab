@@ -562,6 +562,11 @@ type WorkflowPolicyConfig struct {
 	MaxSameErrorBeforeReplan int      `toml:"max_same_error_before_replan" json:"max_same_error_before_replan"`
 	ReviewStrictness         string   `toml:"review_strictness" json:"review_strictness"`
 	Middleware               []string `toml:"middleware" json:"middleware"`
+	// PlanSwarmExemptMaxFiles bounds the deterministic follow-up exemption for
+	// ace_flow_add_nodes: 0 (default) keeps the per-turn plan-swarm gate fail-closed for
+	// every kind="agent" wave, while 1..10 allows a single agent follow-up node that only
+	// re-touches already-active flow target files.
+	PlanSwarmExemptMaxFiles int `toml:"plan_swarm_exempt_max_files" json:"plan_swarm_exempt_max_files,omitempty"`
 }
 
 // ModelBehaviorProfile is the resolved model adaptation profile after inherits merging.
@@ -630,6 +635,7 @@ type rawWorkflowPolicyConfig struct {
 	MaxSameErrorBeforeReplan *int      `toml:"max_same_error_before_replan"`
 	ReviewStrictness         *string   `toml:"review_strictness"`
 	Middleware               *[]string `toml:"middleware"`
+	PlanSwarmExemptMaxFiles  *int      `toml:"plan_swarm_exempt_max_files"`
 }
 
 // ProjectRepoConfig is the schema of <repo>/.ace/project.toml.

@@ -8459,6 +8459,85 @@ drained:
 	}
 }
 
+// TestWP5bCompletedReviewFingerprintDedup pins Gate Stage B2 cross-run dedup: a clean
+// completed review swarm whose workspace fingerprint matches the gate delta skips a
+// duplicate SwarmReviewRunner launch and records the reused run id, while a mismatched
+// or empty fingerprint still launches the review swarm.
+func TestWP5bCompletedReviewFingerprintDedup(t *testing.T) {
+	ctx := context.Background()
+	settings := func() config.UserSettings { return config.DefaultUserSettings() }
+	newScript := func(runID string) *swarmReviewScript {
+		return &swarmReviewScript{fn: func(context.Context, SwarmReviewRequest, int) (SwarmReviewResult, error) {
+			return SwarmReviewResult{RunID: runID, Status: "completed", Summary: "fresh lens swarm"}, nil
+		}}
+	}
+	newRunner := func(swarm *swarmReviewScript) *GateRunner {
+		rev := &scriptedReviewer{handler: func(ReviewerRequest) (ReviewerResponse, error) {
+			return ReviewerResponse{Verdict: "pass"}, nil
+		}}
+		return NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGateReviewer(rev),
+			WithSwarmReviewer(swarm), WithSettingsProvider(settings))
+	}
+	baseReq := func() GateRunRequest {
+		return GateRunRequest{
+			SessionID: "s-wp5b", TurnSeq: 1, WorktreePath: t.TempDir(),
+			ChangedFiles: []string{"internal/gate/runner.go"}, ChangedLines: 200,
+		}
+	}
+
+	t.Run("matching_fingerprint_skips_swarm_launch", func(t *testing.T) {
+		swarm := newScript("fresh-run-1")
+		gr := newRunner(swarm)
+		req := baseReq()
+		req.CompletedReviewSwarmRunID = "completed-run-7"
+		req.CompletedReviewFingerprint = "fp-match"
+		req.DeltaSnapshot = &ship.WorktreeDeltaSnapshot{WorkspaceFingerprint: "fp-match"}
+		rv, _, err := gr.runTwoStageReview(ctx, req)
+		if err != nil || rv.Verdict != "pass" {
+			t.Fatalf("runTwoStageReview = (verdict=%q, err=%v), want pass", rv.Verdict, err)
+		}
+		if got := swarm.callCount(); got != 0 {
+			t.Fatalf("SwarmReviewRunner calls = %d, want 0 on matching fingerprint", got)
+		}
+		if rv.SwarmRunID != "completed-run-7" {
+			t.Fatalf("SwarmRunID = %q, want reused completed-run-7", rv.SwarmRunID)
+		}
+		if !strings.Contains(rv.SwarmSummary, "reused verified review swarm completed-run-7") {
+			t.Fatalf("SwarmSummary = %q, want reused-swarm notice", rv.SwarmSummary)
+		}
+	})
+
+	t.Run("mismatched_or_empty_fingerprint_launches_swarm", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			completedFP string
+			deltaFP     string
+		}{
+			{"mismatched_fingerprint", "fp-old", "fp-new"},
+			{"empty_completed_fingerprint", "", "fp-new"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				swarm := newScript("fresh-run-2")
+				gr := newRunner(swarm)
+				req := baseReq()
+				req.CompletedReviewSwarmRunID = "completed-run-7"
+				req.CompletedReviewFingerprint = tc.completedFP
+				req.DeltaSnapshot = &ship.WorktreeDeltaSnapshot{WorkspaceFingerprint: tc.deltaFP}
+				rv, _, err := gr.runTwoStageReview(ctx, req)
+				if err != nil || rv.Verdict != "pass" {
+					t.Fatalf("runTwoStageReview = (verdict=%q, err=%v), want pass", rv.Verdict, err)
+				}
+				if got := swarm.callCount(); got != 1 {
+					t.Fatalf("SwarmReviewRunner calls = %d, want 1 when fingerprint does not match", got)
+				}
+				if rv.SwarmRunID != "fresh-run-2" {
+					t.Fatalf("SwarmRunID = %q, want fresh-run-2", rv.SwarmRunID)
+				}
+			})
+		}
+	})
+}
+
 // swarmReviewScript is a scripted SwarmReviewRunner used to exercise the concurrent
 // lens-only review swarm wiring of GateRunner.
 type swarmReviewScript struct {

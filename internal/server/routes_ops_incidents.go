@@ -31,6 +31,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -411,15 +412,27 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 	pctx.EditStrategyMode = "read_only"
 	pctx.BlockShellFileMutation = true
 
+	completedReviewRunID, completedReviewFP := s.completedReviewSwarmReuse(ctx, row.ID)
+	// Capture the same base-"" (HEAD) worktree delta snapshot the review swarm stamped its
+	// digest fingerprint with, so Stage B2 cross-run dedup can compare fingerprints.
+	var deltaSnap *ship.WorktreeDeltaSnapshot
+	if wt := strings.TrimSpace(row.WorktreePath); wt != "" {
+		if snap, serr := ship.CaptureWorktreeDeltaSnapshot(ctx, wt, ""); serr == nil && snap != nil {
+			deltaSnap = snap
+		}
+	}
 	res, err := s.gateRunner.Run(ctx, gate.GateRunRequest{
-		SessionID:     row.ID,
-		TurnSeq:       max(row.TurnCount, 1),
-		WorktreePath:  row.WorktreePath,
-		RepoConfig:    repoCfg,
-		Profile:       prof,
-		PolicyContext: &pctx,
-		ChangedFiles:  changedFiles,
-		ChangedLines:  changedLines,
+		SessionID:                  row.ID,
+		TurnSeq:                    max(row.TurnCount, 1),
+		WorktreePath:               row.WorktreePath,
+		RepoConfig:                 repoCfg,
+		Profile:                    prof,
+		PolicyContext:              &pctx,
+		ChangedFiles:               changedFiles,
+		ChangedLines:               changedLines,
+		DeltaSnapshot:              deltaSnap,
+		CompletedReviewSwarmRunID:  completedReviewRunID,
+		CompletedReviewFingerprint: completedReviewFP,
 	})
 	if err != nil &&
 		!errors.Is(err, gate.ErrReviewerBlocked) &&

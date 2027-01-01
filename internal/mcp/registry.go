@@ -154,14 +154,15 @@ func isWebSearchTool(name string) bool {
 }
 
 // isCoreCodingPreset reports whether profile's preset exposes the core coding toolset.
-// "standard" keeps the full interactive set; "coding" is the same core minus flow, swarm and
-// workspace-admin tools (which are gated on isStandardPreset); "minimal" stays smaller still.
+// "standard" keeps the full interactive set; "orchestrator" and "coding" expose the same
+// core (fact/macro included) minus the workspace-admin tools, which are gated on
+// isWorkspaceAdminPreset; "minimal" stays smaller still.
 func isCoreCodingPreset(profile config.ModelBehaviorProfile) bool {
 	preset := profile.ToolPreset.Preset
 	if preset == "" {
 		preset = "standard"
 	}
-	return preset == "standard" || preset == "coding"
+	return preset == "standard" || preset == "coding" || preset == "orchestrator"
 }
 
 func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, string) {
@@ -364,11 +365,16 @@ func builtinToolSpecs() []ToolSpec {
 			BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
 				return ToolDefinition{
 					Name:        "ace_read",
-					Description: "Read a Policy-Broker-authorized file: raw text, hashline refs, or a compact structural outline.",
+					Description: "Read Policy-Broker-authorized files: raw text, hashline refs, or a compact structural outline. Pass exactly one of path (single file) or paths (batched read of up to 20 files, fail-closed if any path is denied or invalid, rendered as '=== <path> ===' blocks under a 1200-line / 65536-byte aggregate cap).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"path": map[string]any{"type": "string"},
+							"path": map[string]any{"type": "string", "description": "Single file to read (mutually exclusive with paths)."},
+							"paths": map[string]any{
+								"type":        "array",
+								"items":       map[string]any{"type": "string"},
+								"description": "Batch of files to read in one call (mutually exclusive with path, 1..20 entries). Every path is validated fail-closed before any content is returned.",
+							},
 							"mode": map[string]any{
 								"type":        "string",
 								"enum":        []string{"raw", "hashline", "outline"},
@@ -385,12 +391,11 @@ func builtinToolSpecs() []ToolSpec {
 								"description": "Optional 1-based inclusive last line of the returned window.",
 							},
 						},
-						"required": []string{"path"},
 					},
 				}, true
 			},
-			Handler: func(_ context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
-				return s.toolRead(state, rawArgs)
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolReadWithContext(ctx, state, rawArgs)
 			},
 		},
 		{

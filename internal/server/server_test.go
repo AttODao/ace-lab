@@ -310,6 +310,7 @@ type envConfig struct {
 	supportsPreToolUse    bool
 	withFlowBackend       gate.ExecutionBackend
 	swarmRuntime          SwarmRuntime
+	swarmReviewer         gate.SwarmReviewRunner
 	swarmConfig           *config.SwarmConfig
 	reviewer              gate.Reviewer
 	withFakeACP           bool
@@ -591,6 +592,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 			gate.WithGateClock(clock),
 			gate.WithGateKnowledgeDir(bundle.Daemon.KnowledgeDir),
 			gate.WithGateLinterOptions(kopts),
+			gate.WithSwarmReviewer(ec.swarmReviewer),
 		)
 	}
 

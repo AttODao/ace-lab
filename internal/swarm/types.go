@@ -171,22 +171,23 @@ type ConsensusFinding struct {
 
 // Digest is the final synthesized JSON summary persisted in swarm_runs.digest_json.
 type Digest struct {
-	Status            string             `json:"status"`
-	Summary           string             `json:"summary"`
-	MemberCount       int                `json:"member_count"`
-	DoneCount         int                `json:"done_count"`
-	FailedCount       int                `json:"failed_count"`
-	Quorum            int                `json:"quorum"`
-	AnchorAdjudicated bool               `json:"anchor_adjudicated"`
-	AnchorSkipReason  string             `json:"anchor_skip_reason,omitempty"`
-	WorkspaceDrifted  bool               `json:"workspace_drifted"`
-	DriftWarning      string             `json:"drift_warning,omitempty"`
-	CacheHitRatio     float64            `json:"cache_hit_ratio"`
-	EstCostUSD        float64            `json:"est_cost_usd"`
-	ConsensusFindings []ConsensusFinding `json:"consensus_findings"`
-	RejectedFindings  []ConsensusFinding `json:"rejected_findings,omitempty"`
-	Notes             []string           `json:"notes,omitempty"`
-	OpenQuestions     []string           `json:"open_questions,omitempty"`
+	Status               string             `json:"status"`
+	Summary              string             `json:"summary"`
+	MemberCount          int                `json:"member_count"`
+	DoneCount            int                `json:"done_count"`
+	FailedCount          int                `json:"failed_count"`
+	Quorum               int                `json:"quorum"`
+	AnchorAdjudicated    bool               `json:"anchor_adjudicated"`
+	AnchorSkipReason     string             `json:"anchor_skip_reason,omitempty"`
+	WorkspaceDrifted     bool               `json:"workspace_drifted"`
+	DriftWarning         string             `json:"drift_warning,omitempty"`
+	WorkspaceFingerprint string             `json:"workspace_fingerprint,omitempty"`
+	CacheHitRatio        float64            `json:"cache_hit_ratio"`
+	EstCostUSD           float64            `json:"est_cost_usd"`
+	ConsensusFindings    []ConsensusFinding `json:"consensus_findings"`
+	RejectedFindings     []ConsensusFinding `json:"rejected_findings,omitempty"`
+	Notes                []string           `json:"notes,omitempty"`
+	OpenQuestions        []string           `json:"open_questions,omitempty"`
 }
 
 // MemberDeltaPayload is the ephemeral streaming payload published for live swarm member progress.

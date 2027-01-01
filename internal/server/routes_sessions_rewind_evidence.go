@@ -202,7 +202,7 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	if err != nil {
 		return err
 	}
-	pruneAfter := 4
+	pruneAfter := acp.DefaultPruneAfterTurns
 	if prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID); prof.ContextPolicy.PruneAfterTurns > 0 {
 		pruneAfter = prof.ContextPolicy.PruneAfterTurns
 	}
@@ -427,7 +427,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 			return handoffResult{}, err
 		}
 	}
-	pruneAfter := 4
+	pruneAfter := acp.DefaultPruneAfterTurns
 	if prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID); prof.ContextPolicy.PruneAfterTurns > 0 {
 		pruneAfter = prof.ContextPolicy.PruneAfterTurns
 	}
@@ -706,7 +706,7 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 		return noopResult(lastCompactedTurn), nil, nil
 	}
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
-	pruneAfter := 4
+	pruneAfter := acp.DefaultPruneAfterTurns
 	if prof.ContextPolicy.PruneAfterTurns > 0 {
 		pruneAfter = prof.ContextPolicy.PruneAfterTurns
 	}
@@ -715,13 +715,53 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 	if pErr != nil {
 		return compactResult{}, nil, pErr
 	}
+	rawToolBytes, stage1ToolBytes, prunedOutputs := 0, 0, 0
+	for i := range turns {
+		for j := range turns[i].ToolOutputs {
+			rawToolBytes += len(turns[i].ToolOutputs[j].Content)
+		}
+		for j := range pruned[i].ToolOutputs {
+			stage1ToolBytes += len(pruned[i].ToolOutputs[j].Content)
+			if j < len(turns[i].ToolOutputs) && pruned[i].ToolOutputs[j].Content != turns[i].ToolOutputs[j].Content {
+				prunedOutputs++
+			}
+		}
+	}
+	bytesSaved := rawToolBytes - stage1ToolBytes
+	stage1Pct := beforePct
+	if window := prof.ContextPolicy.ContextWindowTokens; window > 0 && bytesSaved > 0 {
+		savedTokens := int64((bytesSaved + 3) / 4)
+		savedPct := int(savedTokens * 100 / int64(window))
+		stage1Pct = beforePct - savedPct
+		if stage1Pct < 0 {
+			stage1Pct = 0
+		}
+	}
+	// Stage 1 Pre-Compaction Gate: when Stage 1 pruning alone already dropped the
+	// session at least CompactionHysteresisMarginPct below the handoff threshold, skip
+	// the Stage 2 LLM summarizer and commit the lightweight Stage 1 checkpoint with zero
+	// LLM tokens. The manual trigger always runs Stage 2 LLM summarization when available.
+	//
+	// The gate may only fire when the full Stage 1 transcript fits in the checkpoint
+	// summary budget: otherwise the lightweight checkpoint would silently truncate the
+	// newest active turns at the tail, so the run falls through to Stage 2 LLM
+	// summarization to summarize the whole window coherently. When
+	// throughTurn - lastCompactedTurn <= pruneAfter every turn in the window is
+	// intentionally recent and kept verbatim (Stage 2 summarizes if the window is full).
 	stage1Input := acp.FormatReplayContext(pruned, "", "")
 	if found && strings.TrimSpace(priorSummary) != "" {
 		stage1Input = fmt.Sprintf("[Prior Compaction Summary (through Turn %d)]:\n%s\n\n%s", lastCompactedTurn, priorSummary, stage1Input)
 	}
+	effectiveTrigger := trigger
+	stage1Gate := false
+	if trigger == "auto_threshold" && prunedOutputs > 0 && len(stage1Input) <= maxCompactionSummaryBytes {
+		if threshold := prof.ContextPolicy.HandoffThresholdPct; threshold > 0 && stage1Pct <= threshold-acp.CompactionHysteresisMarginPct {
+			stage1Gate = true
+		}
+	}
 	summary := procutil.TruncateUTF8Bytes(stage1Input, maxCompactionSummaryBytes)
 	summarizerUsed := false
-	if !s.fixtureMode && s.acp != nil {
+	if !stage1Gate && !s.fixtureMode && s.acp != nil {
 		if llmSummary, ok := s.summarizeCompactionContext(ctx, row, stage1Input); ok {
 			// Keep ONLY the concise LLM summary; never re-append the raw Stage 1 transcript.
 			summary = procutil.TruncateUTF8Bytes(llmSummary, maxCompactionSummaryBytes)
@@ -729,7 +769,10 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 		}
 	}
 	postPct := 0
-	if window := prof.ContextPolicy.ContextWindowTokens; window > 0 {
+	if stage1Gate {
+		effectiveTrigger = "auto_stage1"
+		postPct = stage1Pct
+	} else if window := prof.ContextPolicy.ContextWindowTokens; window > 0 {
 		maxPostPct := prof.ContextPolicy.HandoffThresholdPct - 1
 		if maxPostPct < 0 {
 			maxPostPct = 0
@@ -747,7 +790,7 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 		CompactedThroughTurn: throughTurn,
 		BeforeContextPct:     beforePct,
 		AfterContextPct:      postPct,
-		Trigger:              trigger,
+		Trigger:              effectiveTrigger,
 		PrunedTurns:          len(pruned),
 		SummarizerUsed:       summarizerUsed,
 	}
@@ -838,7 +881,7 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 		SummarizerUsed:       summarizerUsed,
 		AlreadyCompacted:     false,
 		Summary:              summary,
-		Trigger:              trigger,
+		Trigger:              effectiveTrigger,
 	}, publishEvent, nil
 }
 

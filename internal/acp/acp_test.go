@@ -14788,6 +14788,389 @@ func TestACPStdioLivePlanBlockRecordsPlanAndClearsReplan(t *testing.T) {
 	}
 }
 
+func TestWP1BaseOrchestrationInstructionsDeterministic(t *testing.T) {
+	a := BaseOrchestrationInstructions(3)
+	if a != BaseOrchestrationInstructions(3) {
+		t.Fatal("BaseOrchestrationInstructions must be deterministic")
+	}
+	for _, want := range []string{
+		"Q&A/discussion", "Warm Direct Loop", "ace_read -> ace_edit",
+		"fewer than 3 files", "changes touching >= 3 files",
+		`preset="plan"`, `preset="explore"`, `preset="review"`, `preset="final_review"`,
+		"ace_flow_wait", `kind="agent"`,
+	} {
+		if !strings.Contains(a, want) {
+			t.Fatalf("BaseOrchestrationInstructions(3) missing %q:\n%s", want, a)
+		}
+	}
+	zero := BaseOrchestrationInstructions(0)
+	if strings.Contains(zero, "Warm Direct Loop") || !strings.Contains(zero, "any file change") {
+		t.Fatalf("BaseOrchestrationInstructions(0) = %q, want no warm-direct branch and any-change routing", zero)
+	}
+	prof := defaultProfile()
+	prof.WorkflowPolicy.RequirePlanAboveFiles = 3
+	composed := ComposeTopLevelFrozenPrefix("BASE-PREFIX", prof)
+	if !strings.Contains(composed, "BASE-PREFIX") || !strings.Contains(composed, "Orchestration Routing") {
+		t.Fatalf("composed frozen prefix = %q, want base plus orchestration routing", composed)
+	}
+	if again := ComposeTopLevelFrozenPrefix(composed, prof); again != composed {
+		t.Fatalf("ComposeTopLevelFrozenPrefix not idempotent: %q", again)
+	}
+	prof.ToolPreset.Preset = "minimal"
+	if got := ComposeTopLevelFrozenPrefix("BASE-PREFIX", prof); got != "BASE-PREFIX" {
+		t.Fatalf("minimal preset composed prefix = %q, want unchanged base", got)
+	}
+}
+
+// TestTopLevelOrchestrationPresetEmptyPresetMatchesStandard proves TopLevelOrchestrationPreset
+// treats an empty preset as "standard" (parity with the MCP isOrchestratorPreset default), so
+// an unset tool preset still receives the composed orchestration routing instructions.
+func TestTopLevelOrchestrationPresetEmptyPresetMatchesStandard(t *testing.T) {
+	cases := []struct {
+		preset string
+		want   bool
+	}{
+		{"", true},
+		{"standard", true},
+		{"orchestrator", true},
+		{"STANDARD", true},
+		{" minimal ", false},
+		{"readonly", false},
+	}
+	for _, tc := range cases {
+		prof := defaultProfile()
+		prof.ToolPreset.Preset = tc.preset
+		if got := TopLevelOrchestrationPreset(prof); got != tc.want {
+			t.Fatalf("TopLevelOrchestrationPreset(%q) = %v, want %v", tc.preset, got, tc.want)
+		}
+		prof.WorkflowPolicy.RequirePlanAboveFiles = 3
+		composed := ComposeTopLevelFrozenPrefix("BASE-PREFIX", prof)
+		hasRouting := strings.Contains(composed, "Orchestration Routing")
+		if hasRouting != tc.want {
+			t.Fatalf("ComposeTopLevelFrozenPrefix(%q) has routing = %v, want %v: %q", tc.preset, hasRouting, tc.want, composed)
+		}
+		if !strings.Contains(composed, "BASE-PREFIX") {
+			t.Fatalf("ComposeTopLevelFrozenPrefix(%q) = %q, want base prefix preserved", tc.preset, composed)
+		}
+	}
+}
+
+func TestWP4PruneHistoryStage1ZeroNormalizesToDefault(t *testing.T) {
+	ctx := context.Background()
+	base, _, _ := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	lines := make([]string, 0, 40)
+	for i := 1; i <= 40; i++ {
+		lines = append(lines, fmt.Sprintf("line-%02d payload", i))
+	}
+	raw := strings.Join(lines, "\n") + "\n"
+	turns := make([]TurnRecord, 0, 10)
+	for i := 1; i <= 10; i++ {
+		turns = append(turns, TurnRecord{TurnSeq: i, ToolOutputs: []ToolOutput{{ToolName: "ace_shell", Content: raw}}})
+	}
+	// pruneAfterTurns=0 normalizes to DefaultPruneAfterTurns (8): cutoff = 11-8 = 3.
+	pruned, err := PruneHistoryStage1(ctx, turns, 11, 0, bs, store, time.Now().Unix())
+	if err != nil {
+		t.Fatalf("PruneHistoryStage1(pruneAfterTurns=0): %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		wantPrefix := fmt.Sprintf("[Pruned Turn %d: 40 lines, cas:sha256:", i+1)
+		if !strings.HasPrefix(pruned[i].ToolOutputs[0].Content, wantPrefix) {
+			t.Fatalf("turn %d not pruned under 0->default normalization: %q", i+1, pruned[i].ToolOutputs[0].Content)
+		}
+	}
+	for i := 2; i < 10; i++ {
+		if pruned[i].ToolOutputs[0].Content != raw {
+			t.Fatalf("turn %d pruned despite being inside the DefaultPruneAfterTurns=%d window", i+1, DefaultPruneAfterTurns)
+		}
+	}
+	// Explicit pruneAfterTurns=1 boundary: cutoff = 11-1 = 10 -> turns 1..9 pruned, turn 10 verbatim.
+	pruned1, err := PruneHistoryStage1(ctx, turns, 11, 1, bs, store, time.Now().Unix())
+	if err != nil {
+		t.Fatalf("PruneHistoryStage1(pruneAfterTurns=1): %v", err)
+	}
+	if !pruned1[0].ToolOutputs[0].Pruned || !pruned1[8].ToolOutputs[0].Pruned {
+		t.Fatalf("turns 1..9 must be pruned for explicit pruneAfterTurns=1")
+	}
+	if pruned1[9].ToolOutputs[0].Content != raw {
+		t.Fatalf("turn 10 must stay verbatim for explicit pruneAfterTurns=1: %q", pruned1[9].ToolOutputs[0].Content)
+	}
+}
+
+func TestWP5cAvailableChildSlotsMath(t *testing.T) {
+	fc := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	mgr := NewWorkerManager(WithClock(fc), WithMaxConcurrentSubprocesses(4))
+	if got := mgr.AvailableChildSlots(); got != 4 {
+		t.Fatalf("AvailableChildSlots initial = %d, want 4", got)
+	}
+	sem, capVal := mgr.subprocessSemAndCap()
+	if capVal != 4 {
+		t.Fatalf("main subprocess cap = %d, want 4", capVal)
+	}
+	sem.mu.Lock()
+	sem.inUse = 3
+	sem.mu.Unlock()
+	if got := mgr.AvailableChildSlots(); got != 1 {
+		t.Fatalf("AvailableChildSlots inUse=3 = %d, want 1", got)
+	}
+	sem.mu.Lock()
+	sem.inUse = 9
+	sem.mu.Unlock()
+	if got := mgr.AvailableChildSlots(); got != 0 {
+		t.Fatalf("AvailableChildSlots inUse=9 = %d, want 0 (clamped)", got)
+	}
+	var nilMgr *WorkerManager
+	if got := nilMgr.AvailableChildSlots(); got != 0 {
+		t.Fatalf("nil WorkerManager AvailableChildSlots = %d, want 0", got)
+	}
+}
+
+func TestWP5dTerminalStopReasonsAndSelfContainedTools(t *testing.T) {
+	for _, reason := range []string{"max_tokens", "length", "content_filter", "MAX_TOKENS", " Length "} {
+		if !isTerminalNonRecoverableStopReason(reason) {
+			t.Fatalf("isTerminalNonRecoverableStopReason(%q) = false, want true", reason)
+		}
+	}
+	if isTerminalNonRecoverableStopReason("end_turn") {
+		t.Fatal("end_turn must not be a terminal non-recoverable stop reason")
+	}
+	for _, name := range []string{"ace_request_handoff", "ace_swarm_post", "mcp__ace__ace_swarm_post", "ACE_REQUEST_HANDOFF"} {
+		if !isTerminalSelfContainedTool(name) {
+			t.Fatalf("isTerminalSelfContainedTool(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"", "ace_read", "ace_edit"} {
+		if isTerminalSelfContainedTool(name) {
+			t.Fatalf("isTerminalSelfContainedTool(%q) = true, want false", name)
+		}
+	}
+	cfg := SessionConfig{SessionID: "s-wp5d", EngineSpec: config.EngineSpec{Kind: DefaultDriverKind}}
+	emptyRes := SessionPromptResult{StopReason: "end_turn", ToolCalls: 2, Text: ""}
+	for _, tool := range []string{"ace_request_handoff", "ace_swarm_post"} {
+		if dec := evaluatePostToolContinuation(cfg, "acp-1", emptyRes, 2, "", 0, false, tool); dec.Continue {
+			t.Fatalf("terminal tool %s continuation = %+v, want Continue=false", tool, dec)
+		}
+	}
+	if dec := evaluatePostToolContinuation(cfg, "acp-1", emptyRes, 2, "", 0, false, "ace_read"); !dec.Continue {
+		t.Fatalf("non-terminal tool empty-text continuation = %+v, want Continue=true", dec)
+	}
+	for _, reason := range []string{"max_tokens", "length", "content_filter"} {
+		res := SessionPromptResult{StopReason: reason, ToolCalls: 2, Text: ""}
+		if dec := evaluatePostToolContinuation(cfg, "acp-1", res, 2, "", 0, false, "ace_read"); dec.Continue {
+			t.Fatalf("stop_reason=%q continuation = %+v, want Continue=false", reason, dec)
+		}
+	}
+}
+
+func TestWP5dStopNudgeSkipsTerminalSelfContainedTool(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 5, 0, 0, time.UTC))
+	mgr := NewWorkerManager(WithClock(fc))
+	for _, tc := range []struct{ sid, tool string }{
+		{"s-nudge-handoff", "ace_request_handoff"},
+		{"s-nudge-swarm-post", "ace_swarm_post"},
+	} {
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:     tc.sid,
+			EngineID:      "eng-nudge",
+			EngineSpec:    config.EngineSpec{Kind: DefaultDriverKind},
+			ModelID:       "mod-nudge",
+			Profile:       defaultProfile(),
+			WorktreePath:  worktree,
+			Mode:          "act",
+			RuntimeDir:    runtimeDir,
+			PolicyContext: policy.SessionContext{SessionID: tc.sid, Mode: "act"},
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", tc.sid, err)
+		}
+		ms, err := mgr.getSession(tc.sid)
+		if err != nil {
+			t.Fatalf("getSession %s: %v", tc.sid, err)
+		}
+		ms.mu.Lock()
+		ms.dirtyEditedPaths = map[string]struct{}{"main.go": {}}
+		ms.lastToolFailed = true
+		ms.lastToolName = tc.tool
+		ms.mu.Unlock()
+		if nudge, reason := mgr.ShouldNudgeStopVerification(tc.sid); nudge || reason != "" {
+			t.Fatalf("%s ShouldNudgeStopVerification = (%v, %q), want (false, \"\")", tc.tool, nudge, reason)
+		}
+	}
+}
+
+// TestApplyFallbackCandidateRecomposesTopLevelFrozenPrefix proves a fallback candidate
+// whose base session carried a composed top-level frozen prefix (profile addendum plus the
+// canonical orchestration routing instructions) is re-composed from the candidate profile
+// so its own StaticPrefixAddendum and the base instructions both apply.
+func TestApplyFallbackCandidateRecomposesTopLevelFrozenPrefix(t *testing.T) {
+	baseProf := defaultProfile()
+	baseProf.ToolPreset.Preset = "standard"
+	baseProf.WorkflowPolicy.RequirePlanAboveFiles = 3
+	baseProf.PromptOverlay.StaticPrefixAddendum = "BASE-ADDENDUM"
+	candProf := baseProf
+	candProf.ProfileID = "cand-profile"
+	candProf.PromptOverlay.StaticPrefixAddendum = "CAND-ADDENDUM"
+
+	basePrefix := ComposeTopLevelFrozenPrefix(baseProf.PromptOverlay.StaticPrefixAddendum, baseProf)
+	base := normalizeSessionConfig(SessionConfig{
+		SessionID:    "s-fb-prefix",
+		EngineID:     "eng-base",
+		EngineSpec:   config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:      "model-base",
+		Profile:      baseProf,
+		StaticPrefix: basePrefix,
+		Mode:         "ask_plan",
+	})
+	next := applyFallbackCandidate(base, FallbackCandidate{
+		EngineID:   "eng-cand",
+		EngineSpec: config.EngineSpec{Kind: DefaultDriverKind},
+		ModelID:    "model-cand",
+		Profile:    candProf,
+	}, nil)
+	want := strings.TrimSpace(ComposeTopLevelFrozenPrefix("CAND-ADDENDUM", candProf))
+	if strings.TrimSpace(next.StaticPrefix) != want {
+		t.Fatalf("fallback StaticPrefix = %q, want %q", next.StaticPrefix, want)
+	}
+	if !strings.Contains(next.StaticPrefix, "CAND-ADDENDUM") || strings.Contains(next.StaticPrefix, "BASE-ADDENDUM") {
+		t.Fatalf("fallback StaticPrefix = %q, want candidate addendum only", next.StaticPrefix)
+	}
+	if !strings.Contains(next.StaticPrefix, "Orchestration Routing") {
+		t.Fatalf("fallback StaticPrefix = %q, want composed top-level orchestration routing", next.StaticPrefix)
+	}
+}
+
+// TestFailedStreamToolUpdateWithEmptyToolNameClearsLastToolName proves a FAILED
+// tool_call_update that carries no tool name at all still clears the remembered
+// lastToolName, so a stale terminal self-contained tool marker can never survive a
+// nameless failure and suppress post-tool recovery or the stop-verification nudge.
+func TestFailedStreamToolUpdateWithEmptyToolNameClearsLastToolName(t *testing.T) {
+	fc := config.NewFakeClock(time.Date(2026, 12, 28, 19, 45, 0, 0, time.UTC))
+	mgr := NewWorkerManager(WithClock(fc))
+	sid := "s-empty-toolname-failed"
+	worktree := t.TempDir()
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid, EngineID: "fake-acp", EngineSpec: config.EngineSpec{Command: fakeACPBinPath},
+		ModelID: "fake-model", RoleID: config.RoleImplementer, Profile: defaultProfile(),
+		WorktreePath: worktree, Mode: "act",
+		PolicyContext: policy.SessionContext{
+			SessionID: sid, WorktreePath: worktree, Mode: "act", EditStrategyMode: "fuzzy_4stage",
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	mgr.beginTurnTrace(ms, sid, 1)
+
+	// A succeeded terminal self-contained tool is remembered ...
+	mgr.SetLastToolName(sid, "ace_swarm_post")
+	if got := mgr.sessionLastToolName(ms); got != "ace_swarm_post" {
+		t.Fatalf("lastToolName = %q, want ace_swarm_post", got)
+	}
+	// ... but a failed update with NO tool name must clear it.
+	mgr.recordStreamToolState(sid, UpdateEvent{Kind: "tool_call_update", Status: "failed"})
+	if got := mgr.sessionLastToolName(ms); got != "" {
+		t.Fatalf("lastToolName = %q, want cleared after nameless failed tool_call_update", got)
+	}
+	// A non-failed nameless update must not resurrect or clear anything by accident.
+	mgr.SetLastToolName(sid, "ace_request_handoff")
+	mgr.recordStreamToolState(sid, UpdateEvent{Kind: "tool_call_update", Status: "completed"})
+	if got := mgr.sessionLastToolName(ms); got != "ace_request_handoff" {
+		t.Fatalf("lastToolName = %q, want ace_request_handoff preserved after nameless success update", got)
+	}
+}
+
+// TestFailedTerminalSelfContainedToolClearsLastToolNameAndKeepsRecovery proves a FAILED
+// ace_swarm_post / ace_request_handoff call clears the terminal self-contained tool marker
+// so it never suppresses the stop-verification nudge or post-tool continuation recovery.
+func TestFailedTerminalSelfContainedToolClearsLastToolNameAndKeepsRecovery(t *testing.T) {
+	fc := config.NewFakeClock(time.Date(2026, 12, 28, 19, 30, 0, 0, time.UTC))
+	callMCP := func(t *testing.T, mgr *WorkerManager, sid, toolName string, args any, isErr bool) {
+		t.Helper()
+		argsBytes, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal %s args: %v", toolName, err)
+		}
+		reqBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": toolName, "arguments": json.RawMessage(argsBytes)},
+		})
+		if err != nil {
+			t.Fatalf("marshal %s RPC req: %v", toolName, err)
+		}
+		respBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": isErr, "content": []map[string]string{{"type": "text", "text": "ok"}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal %s RPC resp: %v", toolName, err)
+		}
+		wrapped := wrapMCPActivityKeepalive(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, werr := w.Write(respBody); werr != nil {
+				t.Errorf("write mock MCP response: %v", werr)
+			}
+		}), nil, mgr)
+		req := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ace-Session-ID", sid)
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wrapped MCP %s status = %d, want 200 (body=%s)", toolName, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, tool := range []string{"ace_swarm_post", "ace_request_handoff"} {
+		t.Run(tool, func(t *testing.T) {
+			sid := "s-failed-" + tool
+			mgr := NewWorkerManager(WithClock(fc))
+			worktree := t.TempDir()
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID: sid, EngineID: "fake-acp", EngineSpec: config.EngineSpec{Command: fakeACPBinPath},
+				ModelID: "fake-model", RoleID: config.RoleImplementer, Profile: defaultProfile(),
+				WorktreePath: worktree, Mode: "act",
+				PolicyContext: policy.SessionContext{
+					SessionID: sid, WorktreePath: worktree, Mode: "act", EditStrategyMode: "fuzzy_4stage",
+				},
+			}); err != nil {
+				t.Fatalf("RegisterSession: %v", err)
+			}
+			ms, err := mgr.getSession(sid)
+			if err != nil {
+				t.Fatalf("getSession: %v", err)
+			}
+			mgr.beginTurnTrace(ms, sid, 1)
+
+			callMCP(t, mgr, sid, "ace_edit", map[string]any{"path": "main.go", "old_text": "a", "new_text": "b"}, false)
+			callMCP(t, mgr, sid, "ace_shell", map[string]any{"cmd": "go test ./..."}, true)
+			callMCP(t, mgr, sid, tool, map[string]any{"title": "t", "reason": "r"}, true)
+			if got := mgr.sessionLastToolName(ms); got != "" {
+				t.Fatalf("lastToolName = %q, want cleared after failed %s", got, tool)
+			}
+			if nudge, reason := mgr.ShouldNudgeStopVerification(sid); !nudge || reason == "" {
+				t.Fatalf("ShouldNudgeStopVerification = (%v, %q), want nudge after failed %s", nudge, reason, tool)
+			}
+			cfg := SessionConfig{SessionID: sid, EngineSpec: config.EngineSpec{Kind: DefaultDriverKind}}
+			emptyRes := SessionPromptResult{StopReason: "end_turn", ToolCalls: 1, Text: ""}
+			if dec := evaluatePostToolContinuation(cfg, "acp-1", emptyRes, 1, "", 0, false, mgr.sessionLastToolName(ms)); !dec.Continue {
+				t.Fatalf("post-tool continuation = %+v, want Continue=true after failed %s", dec, tool)
+			}
+			// A SUCCEEDED terminal self-contained tool is still remembered.
+			callMCP(t, mgr, sid, tool, map[string]any{"title": "t", "reason": "r"}, false)
+			if got := mgr.sessionLastToolName(ms); got != tool {
+				t.Fatalf("lastToolName = %q, want %q after succeeded %s", got, tool, tool)
+			}
+		})
+	}
+}
+
 func TestWorkerManagerStopVerifyNudgeOption(t *testing.T) {
 	_, runtimeDir, worktree := newIsolatedEnv(t)
 	fc := config.NewFakeClock(time.Date(2026, 12, 29, 16, 5, 0, 0, time.UTC))
@@ -18620,14 +19003,11 @@ func TestSetSessionModeSwarmGuidanceDeltasCompaction(t *testing.T) {
 				`preset="explore"`,
 				"lens-only by default",
 				`kind="agent"`,
-				"follow-up user replies",
 				"ace_flow_create",
 				"ace_flow_add_nodes",
-				"depends_on",
+				"ace_flow_wait",
 				`preset="review"`,
 				`preset="final_review"`,
-				"review and swarm_lens slots apply",
-				"ace_flow_wait; before committing",
 			},
 		},
 	} {

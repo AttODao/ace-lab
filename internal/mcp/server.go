@@ -171,6 +171,10 @@ type SessionState struct {
 	ReviewSwarmConsumed bool
 	// ReviewSwarmCarriedOnce prevents infinite carry-forward of ReviewSwarmGen.
 	ReviewSwarmCarriedOnce bool
+	// ActiveFlowTargetPaths records every canonical file path declared as target_paths by a
+	// kind="agent" node of the active flow run (never EditedFiles, and reset whenever a new
+	// ace_flow_create run starts); a bounded follow-up wave may only re-touch these paths.
+	ActiveFlowTargetPaths map[string]bool
 	// AgentFlowGen is the TurnGen of the last kind="agent" flow launch in this session.
 	AgentFlowGen   int
 	toolFailCounts map[string]int
@@ -956,6 +960,7 @@ func (s *Server) ResetSessionAfterRewind(sessionID string, newTurnSeq int) bool 
 	rs.state.ReviewSwarmConsumed = false
 	rs.state.ReviewSwarmCarriedOnce = false
 	rs.state.AgentFlowGen = 0
+	rs.state.ActiveFlowTargetPaths = make(map[string]bool)
 	rs.state.PlanRecorded = false
 	rs.state.EditedFiles = make(map[string]bool)
 	rs.state.ToolStepsUsed = 0

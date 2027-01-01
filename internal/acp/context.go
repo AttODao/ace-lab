@@ -657,6 +657,19 @@ func isPrunedToolOutputStub(content string) bool {
 	return prunedToolOutputStubRE.MatchString(lines[0]) && lines[11] == "..."
 }
 
+// Stage 1 pruning normalization and Layer 7 compaction hysteresis constants.
+const (
+	// DefaultPruneAfterTurns is the canonical prune_after_turns default: a
+	// configured 0 deterministically means "use the default" everywhere.
+	DefaultPruneAfterTurns = 8
+	// CompactionHysteresisMarginPct is the percentage headroom below the handoff
+	// threshold that keeps Stage 1 pruning from triggering a Stage 2 LLM summary.
+	CompactionHysteresisMarginPct = 10
+	// MinTurnsBetweenAutoCompactions is the cooldown (in turns) that prevents
+	// back-to-back thrashing auto-compactions unless the emergency margin is crossed.
+	MinTurnsBetweenAutoCompactions = 2
+)
+
 // PruneHistoryStage1 applies zero-LLM Stage 1 pruning strictly to turns where
 // turn.TurnSeq < currentTurn - pruneAfterTurns and tool output line count > 20.
 // Larger tool outputs are spilled to CAS (when blobStore != nil and not already spilled)
@@ -669,6 +682,9 @@ func PruneHistoryStage1(
 	dbStore *db.Store,
 	nowUnix int64,
 ) ([]TurnRecord, error) {
+	if pruneAfterTurns <= 0 {
+		pruneAfterTurns = DefaultPruneAfterTurns
+	}
 	cutoff := currentTurn - pruneAfterTurns
 	out := make([]TurnRecord, len(turns))
 	for i, tr := range turns {

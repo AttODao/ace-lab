@@ -229,6 +229,7 @@ type managedSession struct {
 	baselineEffort      string
 	stopNudgeFiredTurn  int64
 	lastToolFailed      bool
+	lastToolName        string
 	dirtyEditedPaths    map[string]struct{}
 	turnToolSteps       int
 	// turnMaxToolSteps is the effective per-turn tool step budget for the running turn
@@ -278,6 +279,33 @@ func (ms *managedSession) isLastToolFailed() bool {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 	return ms.lastToolFailed
+}
+
+// SetLastToolName records the name of the most recently executed tool on sessionID.
+func (m *WorkerManager) SetLastToolName(sessionID, toolName string) {
+	if m == nil {
+		return
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil || ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	ms.lastToolName = strings.TrimSpace(toolName)
+	ms.mu.Unlock()
+}
+
+// sessionLastToolName returns the last executed tool name recorded for ms.
+func (m *WorkerManager) sessionLastToolName(ms *managedSession) string {
+	if ms == nil {
+		return ""
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.lastToolName
 }
 
 func (ms *managedSession) recordDirtyEditedPath(rel string) {
@@ -898,6 +926,29 @@ func (m *WorkerManager) subprocessSemAndCap() (*subprocessSemaphore, int) {
 		p.releaseWithCap(capVal)
 	}
 	return sem, capVal
+}
+
+// AvailableChildSlots reports how many main-lane subprocess permits are currently free.
+//
+// Child workers (depth >= 1) are eligible for the full capVal: subprocEligible only
+// subtracts subprocReservedSlots for depth == 0 top-level sessions, so capVal - inUse is
+// the true child-slot capacity available to a swarm or flow worker fan-out.
+func (m *WorkerManager) AvailableChildSlots() int {
+	if m == nil {
+		return 0
+	}
+	sem, capVal := m.subprocessSemAndCap()
+	if sem == nil {
+		return 0
+	}
+	sem.mu.Lock()
+	inUse := sem.inUse
+	sem.mu.Unlock()
+	avail := capVal - inUse
+	if avail < 0 {
+		return 0
+	}
+	return avail
 }
 
 // subprocessSemAndCapForLane returns the semaphore and release capacity for lane.
@@ -2178,6 +2229,14 @@ func wrapMCPActivityKeepalive(next http.Handler, mcpSrv *mcp.Server, mgr *Worker
 				durMS = 0
 			}
 			mgr.RecordMCPToolCall(sessionID, toolName, inputPreview, outPreview, isErr, startMS, durMS)
+			if isErr {
+				// A failed tool call must never suppress post-tool continuation recovery or
+				// stop-verification nudging (e.g. a rejected ace_swarm_post or
+				// ace_request_handoff), so clear the terminal self-contained tool marker.
+				mgr.SetLastToolName(sessionID, "")
+			} else {
+				mgr.SetLastToolName(sessionID, toolName)
+			}
 			if touchedPath != "" {
 				mgr.RecordTouchedPath(sessionID, touchedPath)
 				if toolName == "ace_read" && !isErr {
@@ -2566,6 +2625,11 @@ func applyFallbackCandidate(base SessionConfig, fb FallbackCandidate, remaining 
 		next.StaticPrefix = fb.StaticPrefix
 	} else if strings.TrimSpace(base.StaticPrefix) == strings.TrimSpace(base.Profile.PromptOverlay.StaticPrefixAddendum) {
 		next.StaticPrefix = strings.TrimSpace(next.Profile.PromptOverlay.StaticPrefixAddendum)
+	} else if strings.TrimSpace(base.StaticPrefix) == strings.TrimSpace(ComposeTopLevelFrozenPrefix(base.Profile.PromptOverlay.StaticPrefixAddendum, base.Profile)) {
+		// Top-level sessions compose the frozen Layer A prefix with the canonical
+		// orchestration routing instructions; recompose it for the candidate profile so a
+		// fallback candidate applies its own StaticPrefixAddendum plus base instructions.
+		next.StaticPrefix = strings.TrimSpace(ComposeTopLevelFrozenPrefix(next.Profile.PromptOverlay.StaticPrefixAddendum, next.Profile))
 	}
 	if base.Visibility != nil {
 		v := *base.Visibility
@@ -2876,6 +2940,9 @@ func (m *WorkerManager) ShouldNudgeStopVerification(sessionID string) (nudge boo
 	defer ms.mu.Unlock()
 
 	if ms.cfg.DisableAllTools {
+		return false, ""
+	}
+	if isTerminalSelfContainedTool(ms.lastToolName) {
 		return false, ""
 	}
 	if strings.TrimSpace(ms.cfg.Mode) != "act" ||
@@ -3230,9 +3297,9 @@ func (m *WorkerManager) SetSessionMode(sessionID, mode string) error {
 		ms.cfg.PolicyContext.Mode = mode
 		var delta string
 		if mode == "act" {
-			delta = "Mode switched to act. Before starting kind=\"agent\" implementation nodes via ace_flow_create or a new-request follow-up ace_flow_add_nodes (including follow-up user replies requesting fixes, changes, or additions), first run a read-only planning/exploration swarm via ace_swarm_start (preset=\"plan\" or preset=\"explore\", lens-only by default, when not inside a flow/swarm worker); then keep one continuous Flow DAG per task via ace_flow_create and ace_flow_add_nodes with explicit depends_on edges (agent + 0-ACP exec nodes), writing flow/node titles in the user's configured language, and monitor via ace_flow_wait; before committing or shipping non-trivial implementation diffs, run a cross-model adversarial review swarm via ace_swarm_start (preset=\"review\" or preset=\"final_review\", sized to diff scope, omitting engine/model/effort so review and swarm_lens slots apply)."
+			delta = "Mode switched to act. Before kind=\"agent\" Flow nodes via ace_flow_create/ace_flow_add_nodes (including follow-up user replies) run a fresh ace_swarm_start (preset=\"plan\" or \"explore\", lens-only by default) — full form: preset=\"plan\" or preset=\"explore\"; keep one Flow DAG per task and ace_flow_wait; before committing non-trivial diffs run ace_swarm_start (preset=\"review\" or preset=\"final_review\", sized to diff scope)."
 		} else {
-			delta = "Mode switched to ask_plan. For non-trivial codebase investigation, architecture mapping, or pre-plan verification (when not inside a flow/swarm worker), start a read-only swarm via ace_swarm_start (preset=\"explore\" or preset=\"plan\", lens-only by default) instead of solo exhaustive file reads or native invoke_subagent."
+			delta = "Mode switched to ask_plan. For non-trivial investigation or pre-plan validation run ace_swarm_start (preset=\"explore\" or preset=\"plan\", lens-only by default) instead of solo exhaustive reads or native invoke_subagent."
 		}
 		ms.pendingDeltas = append(ms.pendingDeltas, delta)
 		ms.lastMode = mode

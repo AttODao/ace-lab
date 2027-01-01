@@ -837,7 +837,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_settings_get",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isWorkspaceAdminPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -856,7 +856,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_settings_update",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isWorkspaceAdminPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1017,7 +1017,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_project_list",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isWorkspaceAdminPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1036,7 +1036,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_project_upsert",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isWorkspaceAdminPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1066,7 +1066,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_project_delete",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isWorkspaceAdminPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1088,7 +1088,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_project_config_get",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isWorkspaceAdminPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1110,7 +1110,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_project_config_set",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isWorkspaceAdminPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1134,7 +1134,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_session_projects_set",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isWorkspaceAdminPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{

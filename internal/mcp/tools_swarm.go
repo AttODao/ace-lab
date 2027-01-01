@@ -233,7 +233,7 @@ func swarmToolSpecs() []ToolSpec {
 		{
 			Name: "ace_swarm_start",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -272,7 +272,7 @@ func swarmToolSpecs() []ToolSpec {
 		{
 			Name: "ace_swarm_wait",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -295,7 +295,7 @@ func swarmToolSpecs() []ToolSpec {
 		{
 			Name: "ace_swarm_get",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -320,7 +320,7 @@ func swarmToolSpecs() []ToolSpec {
 		{
 			Name: "ace_swarm_list",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -343,7 +343,7 @@ func swarmToolSpecs() []ToolSpec {
 		{
 			Name: "ace_swarm_control",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{

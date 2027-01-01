@@ -75,7 +75,12 @@ type GateRunRequest struct {
 	// reuses its changed paths, diff line total, and workspace fingerprint instead of
 	// re-running git diff and filesystem walks for the review threshold, sensitive_globs,
 	// and visual trigger_globs.
-	DeltaSnapshot *ship.WorktreeDeltaSnapshot
+	// CompletedReviewSwarmRunID and CompletedReviewFingerprint identify a previously
+	// completed clean review/final_review swarm run and its workspace fingerprint so the
+	// 2-stage reviewer can reuse it instead of launching a duplicate swarm on the same workspace.
+	CompletedReviewSwarmRunID  string
+	CompletedReviewFingerprint string
+	DeltaSnapshot              *ship.WorktreeDeltaSnapshot
 }
 
 // GateRunResult summarizes the complete Tier 4 gate evaluation.
@@ -300,7 +305,15 @@ func EvaluatePrePolicy(repoCfg config.ProjectRepoConfig, taskKind, reproEvidence
 func resolveGateDelta(ctx context.Context, req GateRunRequest) (GateRunRequest, *ship.WorktreeDeltaSnapshot, error) {
 	snap := req.DeltaSnapshot
 	worktreePath := strings.TrimSpace(req.WorktreePath)
-	if snap == nil && len(req.ChangedFiles) == 0 && req.ChangedLines == 0 && worktreePath != "" {
+	needDelta := len(req.ChangedFiles) == 0 && req.ChangedLines == 0
+	// Cross-run review-swarm dedup compares the completed review swarm's fingerprint with a
+	// fresh worktree delta snapshot, so a request carrying CompletedReviewFingerprint must
+	// capture one even when the caller already supplied changed files/lines.
+	needDedupSnapshot := strings.TrimSpace(req.CompletedReviewFingerprint) != ""
+	if snap == nil && worktreePath != "" && (needDelta || needDedupSnapshot) {
+		// Swarm digests compute their workspace fingerprint against base "" (HEAD), so a
+		// dedup snapshot captured without an explicit BaseSHA uses the same base and the
+		// fingerprints match on an unchanged worktree.
 		captured, cerr := ship.CaptureWorktreeDeltaSnapshot(ctx, worktreePath, req.BaseSHA)
 		if cerr != nil {
 			if hasGitWorktreeMarker(worktreePath) {

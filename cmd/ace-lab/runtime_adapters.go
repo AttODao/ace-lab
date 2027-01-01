@@ -2985,6 +2985,7 @@ func newDaemonSwarmEngineWithProviders(
 		KnowledgeDir:         bundle.Daemon.KnowledgeDir,
 		VendorSkillsDir:      bundle.Daemon.VendorSkillsDir,
 		Clock:                config.RealClock{},
+		ChildSlotCapacity:    acpMgr.AvailableChildSlots,
 	})
 }
 

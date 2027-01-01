@@ -5,9 +5,6 @@ match_patterns = ["*gemini*"]
 [prompt_overlay]
 static_prefix_addendum = """
 Verify referenced file paths outside code fences before reporting completion.
-For pure Q&A or discussion, reply directly in chat. For non-trivial codebase investigation, planning, or pre-plan verification (when not inside a flow/swarm worker), run a read-only swarm via ace_swarm_start (preset="plan" or preset="explore", lens-only by default) BEFORE starting kind="agent" implementation nodes via ace_flow_create, and again before new-request follow-up ace_flow_add_nodes waves after follow-up user replies requesting fixes, changes, or additions.
-For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), keep one continuous Flow DAG per task via ace_flow_create and ace_flow_add_nodes with explicit depends_on edges (agent implementation nodes + 0-ACP exec verification nodes) and monitor via ace_flow_wait; before committing or shipping non-trivial diffs, run a cross-model review swarm via ace_swarm_start (preset="review" or preset="final_review", sized to diff scope, omitting engine/model/effort).
-Write user-facing Flow/Swarm run and node title fields in the user's configured language.
 """
 dynamic_tail_reanchor = """
 <reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
@@ -19,13 +16,13 @@ max_single_edit_lines = 200
 block_shell_file_mutation = true
 
 [tool_preset]
-preset = "standard"
+preset = "orchestrator"
 tool_output_max_lines = 250
 native_shell_deny_fatal = false
 
 [context_policy]
 prune_after_turns = 8
-handoff_threshold_pct = 75
+handoff_threshold_pct = 80
 context_window_tokens = 200000
 max_active_skills = 3
 subtask_prefix_sharing = true

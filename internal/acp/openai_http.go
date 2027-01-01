@@ -2762,6 +2762,13 @@ func (d *openAIHTTPDriver) recordToolTelemetry(ctx context.Context, r openAITool
 	}
 	sid := d.cfg.SessionID
 	d.manager.RecordMCPToolCall(sid, r.toolName, r.inputPreview, r.outPreview, r.isErr, r.startMS, r.durMS)
+	if r.isErr {
+		// Failed tool calls clear the terminal self-contained tool marker so they never
+		// suppress post-tool continuation recovery or stop-verification nudging.
+		d.manager.SetLastToolName(sid, "")
+	} else {
+		d.manager.SetLastToolName(sid, r.toolName)
+	}
 	if r.touchedPath != "" {
 		d.manager.RecordTouchedPath(sid, r.touchedPath)
 		if r.toolName == "ace_read" && !r.isErr {

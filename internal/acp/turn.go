@@ -261,6 +261,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.preToolDenyTurn = req.TurnSeq
 	ms.preToolDenyCounts = nil
 	ms.lastToolFailed = false
+	ms.lastToolName = ""
 	ms.dirtyEditedPaths = make(map[string]struct{})
 	ms.stopNudgeFiredTurn = 0
 	m.clearReviewerPinLocked(ms)
@@ -1045,7 +1046,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			if execCtxErr() == nil {
 				activeToolCount := m.activeTurnToolCallCount(ms)
 				postToolText, postToolByteStart, hasPostToolBoundary := m.activeTurnPostToolText(ms)
-				decision := evaluatePostToolContinuation(cfg, acpSID, res, activeToolCount, postToolText, postToolByteStart, hasPostToolBoundary)
+				decision := evaluatePostToolContinuation(cfg, acpSID, res, activeToolCount, postToolText, postToolByteStart, hasPostToolBoundary, m.sessionLastToolName(ms))
 				// Error-recovery state is sticky across continuation attempts: an attempt that
 				// returns empty text or another transient banner must never downgrade the
 				// bounded error-recovery budget to the single empty-text continuation, and must
@@ -1102,7 +1103,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					// became visible during the wait must be honoured.
 					activeToolCount = m.activeTurnToolCallCount(ms)
 					postToolText, postToolByteStart, hasPostToolBoundary = m.activeTurnPostToolText(ms)
-					freshDecision := evaluatePostToolContinuation(cfg, acpSID, res, activeToolCount, postToolText, postToolByteStart, hasPostToolBoundary)
+					freshDecision := evaluatePostToolContinuation(cfg, acpSID, res, activeToolCount, postToolText, postToolByteStart, hasPostToolBoundary, m.sessionLastToolName(ms))
 					if freshDecision.Continue {
 						decision = freshDecision
 					} else if !pendingErrorContinuation {
@@ -2143,7 +2144,25 @@ const emptyPostToolContinuationPrompt = "[System recovery]: The previous step en
 // wrap-up, refusal) and therefore must never be revived by an in-place continuation.
 func isTerminalNonRecoverableStopReason(reason string) bool {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "max_cost_usd", "quota_exceeded", "cancelled", "canceled", "max_tool_steps", "loop_guard", "deadline_wrapup", "refusal":
+	case "max_cost_usd", "quota_exceeded", "cancelled", "canceled", "max_tool_steps", "loop_guard", "deadline_wrapup", "refusal", "max_tokens", "length", "content_filter":
+		return true
+	default:
+		return false
+	}
+}
+
+// isTerminalSelfContainedTool reports whether name is a terminal self-contained
+// MCP tool (handoff request or swarm post) that concludes the turn deliberately.
+func isTerminalSelfContainedTool(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	if idx := strings.LastIndex(low, "__"); idx >= 0 {
+		low = low[idx+len("__"):]
+	}
+	switch low {
+	case "ace_request_handoff", "ace_swarm_post":
 		return true
 	default:
 		return false
@@ -2186,7 +2205,7 @@ type postToolContinuationDecision struct {
 // final text, declared an explicit error stop reason, or emitted a transient inline
 // provider/transport error banner after the last tool step. Terminal/non-recoverable stop
 // reasons and permanent error banners (quota/credits/auth/400/401/403/429) never continue.
-func evaluatePostToolContinuation(cfg SessionConfig, acpSID string, res SessionPromptResult, activeToolCount int, postToolText string, postToolByteStart int, hasPostToolBoundary bool) postToolContinuationDecision {
+func evaluatePostToolContinuation(cfg SessionConfig, acpSID string, res SessionPromptResult, activeToolCount int, postToolText string, postToolByteStart int, hasPostToolBoundary bool, lastToolName string) postToolContinuationDecision {
 	if strings.TrimSpace(cfg.EngineSpec.Kind) == OpenAIHTTPDriverKind || acpSID == "" {
 		return postToolContinuationDecision{}
 	}
@@ -2249,6 +2268,11 @@ func evaluatePostToolContinuation(cfg SessionConfig, acpSID string, res SessionP
 		}
 	}
 	if strings.TrimSpace(res.Text) == "" {
+		if isTerminalSelfContainedTool(lastToolName) {
+			// A terminal self-contained tool (handoff request or swarm post) ends the turn
+			// deliberately: never spend a wait + recovery prompt on its empty-text end.
+			return postToolContinuationDecision{}
+		}
 		return postToolContinuationDecision{
 			Continue:    true,
 			MaxAttempts: maxEmptyPostToolContinuations,
@@ -3010,6 +3034,16 @@ func (m *WorkerManager) recordStreamToolState(sessionID string, ev UpdateEvent) 
 	ms.mu.Unlock()
 	if loading {
 		return
+	}
+	if toolStatus == "failed" || explicitStatus == "failed" {
+		// A failed tool call must never be remembered as a terminal self-contained tool
+		// (ace_swarm_post / ace_request_handoff), or it would suppress post-tool
+		// continuation recovery and the stop-verification nudge. Clear it unconditionally:
+		// a failed tool_call_update may carry no tool name at all, and a stale name from an
+		// earlier call must still not survive.
+		m.SetLastToolName(targetSID, "")
+	} else if toolName != "" {
+		m.SetLastToolName(targetSID, toolName)
 	}
 
 	if toolStatus != "failed" {

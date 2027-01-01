@@ -7,9 +7,7 @@ match_patterns = ["gemini-pro-orchestrator-neon*"]
 static_prefix_addendum = """
 Verify referenced file paths outside code fences before reporting completion.
 Tool usage: prefer ace_search (rg) and ace_read with mode=outline plus a start_line/end_line range instead of full-file reads; in ace_shell prefer rg/fd/ast-grep (sg)/jq/yq/difft (output auto-compresses via rtk, so pass raw=true only when exact stdout matters); use ace_web_search/ace_web_fetch (RustXNG) for web research.
-For simple Q&A or discussion, reply directly in chat. BOTH initial tasks AND follow-up user replies requesting fixes, changes, or feature additions MUST start with ace_swarm_start (preset="explore" or preset="plan", lens-only 3 fast lenses) BEFORE launching kind="agent" Flow nodes — run the read-only swarm before finalizing the plan (exec-only waves and same-turn compile/review fix waves do not need an extra plan swarm). After the turn's plan/explore swarm completes (enforced mechanically on ace_flow_create and new-request ace_flow_add_nodes with kind="agent"), for implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes, omitting engine and model by default so the configured flow_agent slot runs them) and ace_flow_wait.
-Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave; combine simple sequential exec steps to keep DAGs compact, and pass the integration worktree as repo_path on follow-up waves.
-Use ace_swarm_start (never ace_flow_create) for read-only parallel exploration, pre-plan verification, and review: preset="explore" and preset="plan" both default to lens-only (3 fast lenses, no anchor unless cross-cutting anchor synthesis is truly needed); a pre-commit / pre-ship review swarm is MANDATORY — NEVER substitute solo self-review or native invoke_subagent for it — sized proportionally to diff scope (1-2 lenses + anchor for small 1-3 file changes, up to 4 lenses + anchor only for large/risky changes; skip redundant back-to-back final_review only when a tiny 1-line doc polish already passed review), omitting anchor/lens engine, model, and effort by default so the configured review and swarm_lens slots apply and keeping total <= 5 workers.
+Keep Flow DAGs compact: combine simple sequential exec steps into one node, and pass the integration worktree as repo_path on follow-up waves.
 Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese. User-facing Flow/Swarm run titles and Flow node titles MUST also be concise Japanese alongside that final response (keep node ids, prompt_spec text, reasoning, logs, and commits in English).
 Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
 """
@@ -25,14 +23,14 @@ max_single_edit_lines = 250
 block_shell_file_mutation = true
 
 [profiles.tool_preset]
-preset = "standard"
+preset = "orchestrator"
 tool_output_max_lines = 200
 native_shell_deny_fatal = true
 shell_rtk_compress = true
 
 [profiles.context_policy]
-prune_after_turns = 6
-handoff_threshold_pct = 65
+prune_after_turns = 8
+handoff_threshold_pct = 80
 context_window_tokens = 250000
 max_active_skills = 4
 subtask_prefix_sharing = true
@@ -58,9 +56,7 @@ match_patterns = ["gemini-pro-orchestrator"]
 static_prefix_addendum = """
 Verify referenced file paths outside code fences before reporting completion.
 Tool usage: prefer ace_search (rg) and ace_read with mode=outline plus a start_line/end_line range instead of full-file reads; in ace_shell prefer rg/fd/ast-grep (sg)/jq/yq/difft (output auto-compresses via rtk, so pass raw=true only when exact stdout matters); use ace_web_search/ace_web_fetch (RustXNG) for web research.
-For simple Q&A or discussion, reply directly in chat. BOTH initial tasks AND follow-up user replies requesting fixes, changes, or feature additions MUST start with ace_swarm_start (preset="explore" or preset="plan", lens-only 3 fast lenses) BEFORE launching kind="agent" Flow nodes — run the read-only swarm before finalizing the plan (exec-only waves and same-turn compile/review fix waves do not need an extra plan swarm). After the turn's plan/explore swarm completes (enforced mechanically on ace_flow_create and new-request ace_flow_add_nodes with kind="agent"), for implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes, omitting engine and model by default so the configured flow_agent slot runs them) and ace_flow_wait.
-Run all waves of one task inside a single continuous Flow DAG: create the run once with ace_flow_create, then append follow-up, repair, or extra verification waves with ace_flow_add_nodes using explicit depends_on edges instead of calling ace_flow_create again for each wave; combine simple sequential exec steps to keep DAGs compact, and pass the integration worktree as repo_path on follow-up waves.
-Use ace_swarm_start (never ace_flow_create) for read-only parallel exploration, pre-plan verification, and review: preset="explore" and preset="plan" both default to lens-only (3 fast lenses, no anchor unless cross-cutting anchor synthesis is truly needed); a pre-commit / pre-ship review swarm is MANDATORY — NEVER substitute solo self-review or native invoke_subagent for it — sized proportionally to diff scope (1-2 lenses + anchor for small 1-3 file changes, up to 4 lenses + anchor only for large/risky changes; skip redundant back-to-back final_review only when a tiny 1-line doc polish already passed review), omitting anchor/lens engine, model, and effort by default so the configured review and swarm_lens slots apply and keeping total <= 5 workers.
+Keep Flow DAGs compact: combine simple sequential exec steps into one node, and pass the integration worktree as repo_path on follow-up waves.
 Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese. User-facing Flow/Swarm run titles and Flow node titles MUST also be concise Japanese alongside that final response (keep node ids, prompt_spec text, reasoning, logs, and commits in English).
 Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
 """
@@ -76,14 +72,14 @@ max_single_edit_lines = 250
 block_shell_file_mutation = true
 
 [profiles.tool_preset]
-preset = "standard"
+preset = "orchestrator"
 tool_output_max_lines = 200
 native_shell_deny_fatal = true
 shell_rtk_compress = true
 
 [profiles.context_policy]
-prune_after_turns = 6
-handoff_threshold_pct = 65
+prune_after_turns = 8
+handoff_threshold_pct = 80
 context_window_tokens = 250000
 max_active_skills = 4
 subtask_prefix_sharing = true

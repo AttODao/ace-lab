@@ -9,6 +9,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/edit"
+	"github.com/AttODao/ace-lab/internal/policy"
 )
 
 const (
@@ -28,6 +29,7 @@ type FlowNodeSpec struct {
 	Backend        string            `json:"backend,omitempty"`
 	Title          string            `json:"title"`
 	PromptSpec     string            `json:"prompt_spec"`
+	TargetPaths    []string          `json:"target_paths,omitempty"`
 	Argv           []string          `json:"argv,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	ResourceLock   string            `json:"resource_lock,omitempty"`
@@ -154,7 +156,22 @@ type FlowController interface {
 	ActiveRunForSession(ctx context.Context, sessionID string) (string, error)
 }
 
-func isStandardPreset(profile config.ModelBehaviorProfile) bool {
+// isOrchestratorPreset reports whether profile's tool preset exposes the orchestration
+// surface: the 7 Flow tools, the 5 coordinator Swarm tools, and the per-turn plan-swarm
+// gate. "standard" and the empty default keep the full set; "orchestrator" exposes the
+// same orchestration surface without the workspace-admin tools.
+func isOrchestratorPreset(profile config.ModelBehaviorProfile) bool {
+	preset := profile.ToolPreset.Preset
+	if preset == "" {
+		preset = "standard"
+	}
+	return preset == "standard" || preset == "orchestrator"
+}
+
+// isWorkspaceAdminPreset reports whether profile's tool preset exposes the 8 workspace
+// admin tools (ace_project_*, ace_settings_*, ace_session_projects_set). Only "standard"
+// (and the empty default) does; "orchestrator" and "coding" omit them.
+func isWorkspaceAdminPreset(profile config.ModelBehaviorProfile) bool {
 	preset := profile.ToolPreset.Preset
 	if preset == "" {
 		preset = "standard"
@@ -177,6 +194,7 @@ func flowNodesInputSchema() map[string]any {
 				"backend":         map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
 				"title":           map[string]any{"type": "string", "description": "Concise human-facing node title displayed on the Flow DAG card, written in the user's configured or conversation language (keep technical identifiers/paths as-is)."},
 				"prompt_spec":     map[string]any{"type": "string", "description": "Task instructions for kind='agent' (required), shell command for kind='exec' (required unless argv is provided), or optional selection criteria for kind='select'."},
+				"target_paths":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional repository paths this node is expected to touch. Recorded on success as the session's active flow target files; a later single-agent ace_flow_add_nodes wave that re-touches only these files can skip the per-turn plan swarm when workflow_policy.plan_swarm_exempt_max_files > 0."},
 				"argv":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"env":             map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 				"resource_lock":   map[string]any{"type": "string"},
@@ -212,7 +230,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_create",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isOrchestratorPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -239,7 +257,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_add_nodes",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isOrchestratorPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -264,7 +282,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_list",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -286,7 +304,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_get",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -307,7 +325,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_wait",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) {
+				if !isOrchestratorPreset(profile) {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -330,7 +348,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_node_action",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isOrchestratorPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -355,7 +373,7 @@ func flowToolSpecs() []ToolSpec {
 		{
 			Name: "ace_flow_cancel",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isOrchestratorPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -406,22 +424,26 @@ func flowNodesHaveAgent(nodes []FlowNodeSpec) bool {
 }
 
 // checkPlanSwarmGate enforces the per-turn plan-swarm freshness guard before a flow launch
-// that would spawn kind="agent" workers. It returns "" when the launch is allowed (including
-// exec-only/select-only waves and sessions without a swarm controller) and a denial message
-// otherwise, always before any flow side effect happens.
-func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes []FlowNodeSpec, isAddNodes bool) string {
+// that would spawn kind="agent" workers. It returns ("", false) when the launch is in scope
+// but allowed by this turn's own swarm credit (PlanSwarmGen, or AgentFlowGen /
+// ReviewSwarmGen for add_nodes), ("", true) when the launch is allowed strictly by the
+// bounded plan_swarm_exempt_max_files follow-up exemption, and a denial message otherwise,
+// always before any flow side effect happens. Callers MUST NOT grant per-turn agent-flow
+// credit when exempted is true, so a single bounded exempt wave can never escalate the rest
+// of the turn into unlimited ace_flow_add_nodes launches.
+func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes []FlowNodeSpec, isAddNodes bool) (string, bool) {
 	if state == nil || s.swarmController() == nil {
-		return ""
+		return "", false
 	}
 	state.mu.Lock()
 	ephemeral := state.EphemeralNoSessionRow
 	profile := state.Profile
 	state.mu.Unlock()
-	if ephemeral || !isStandardPreset(profile) {
-		return ""
+	if ephemeral || !isOrchestratorPreset(profile) {
+		return "", false
 	}
 	if !flowNodesHaveAgent(nodes) {
-		return ""
+		return "", false
 	}
 	state.mu.Lock()
 	turnGen := state.ensureTurnGenLocked()
@@ -429,11 +451,108 @@ func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes 
 	if isAddNodes {
 		allowed = allowed || state.AgentFlowGen == turnGen || state.ReviewSwarmGen == turnGen
 	}
+	worktreePath := state.Policy.WorktreePath
+	// A bounded follow-up exemption is only reachable once this session has really launched
+	// at least one kind="agent" flow; an exec-only flow or a main-session ace_edit can never
+	// widen the exemption set.
+	agentFlowLaunched := state.AgentFlowGen > 0
+	activeTargets := map[string]bool{}
+	if isAddNodes && agentFlowLaunched && profile.WorkflowPolicy.PlanSwarmExemptMaxFiles > 0 {
+		// Only paths recorded from kind="agent" flow nodes count; EditedFiles is
+		// deliberately excluded so un-vetted main-session edits never unlock exemption.
+		for p := range state.ActiveFlowTargetPaths {
+			activeTargets[p] = true
+		}
+	}
 	state.mu.Unlock()
 	if allowed {
-		return ""
+		return "", false
 	}
-	return fmt.Sprintf("%s: run a read-only planning/exploration swarm via ace_swarm_start (preset=\"plan\" or preset=\"explore\") for this request before launching kind=\"agent\" implementation nodes", toolName)
+	if isAddNodes && agentFlowLaunched && s.planSwarmExemptAllowed(profile, nodes, worktreePath, activeTargets) {
+		return "", true
+	}
+	return fmt.Sprintf("%s: run a read-only planning/exploration swarm via ace_swarm_start (preset=\"plan\" or preset=\"explore\") for this request before launching kind=\"agent\" implementation nodes", toolName), false
+}
+
+// planSwarmExemptAllowed reports whether a bounded follow-up ace_flow_add_nodes wave may skip
+// the per-turn plan swarm. It is strictly opt-in (WorkflowPolicy.PlanSwarmExemptMaxFiles > 0),
+// allows exactly one kind="agent" node, requires 1..MaxFiles canonical target paths on that
+// node, and requires every one of them to already be an active flow target file recorded from
+// a prior kind="agent" flow node of this session (callers must additionally prove a prior
+// Plan-Swarm-authorized agent flow via state.AgentFlowGen > 0). Any new untouched file, extra
+// agent node, or empty target_paths fails closed.
+func (s *Server) planSwarmExemptAllowed(profile config.ModelBehaviorProfile, nodes []FlowNodeSpec, worktreePath string, activeTargets map[string]bool) bool {
+	maxFiles := profile.WorkflowPolicy.PlanSwarmExemptMaxFiles
+	if maxFiles <= 0 || len(activeTargets) == 0 || s.policy == nil {
+		return false
+	}
+	var agent *FlowNodeSpec
+	for i := range nodes {
+		if strings.ToLower(strings.TrimSpace(nodes[i].Kind)) == "agent" {
+			if agent != nil {
+				return false
+			}
+			agent = &nodes[i]
+		}
+	}
+	if agent == nil || len(agent.TargetPaths) == 0 {
+		return false
+	}
+	seen := make(map[string]bool, len(agent.TargetPaths))
+	for _, raw := range agent.TargetPaths {
+		canon, err := s.policy.ResolveCanonicalPath(worktreePath, raw)
+		if err != nil || strings.TrimSpace(canon) == "" {
+			return false
+		}
+		if !activeTargets[canon] {
+			return false
+		}
+		seen[canon] = true
+		if len(seen) > maxFiles {
+			return false
+		}
+	}
+	return len(seen) > 0
+}
+
+// recordActiveFlowTargetPaths folds a successful flow launch's kind="agent" target_paths into
+// the session's active flow target set so a later bounded follow-up wave can be exempted from
+// the per-turn plan swarm. exec/select nodes never contribute (their paths are not written by
+// an ACP worker), and every candidate path must pass the Policy Broker write check before it
+// is recorded. When replace is true (a brand-new ace_flow_create run) the set is reset first,
+// even when the new run contributes no agent targets, so ActiveFlowTargetPaths strictly
+// reflects the active flow run's touched agent files.
+func (s *Server) recordActiveFlowTargetPaths(state *SessionState, pctx policy.SessionContext, nodes []FlowNodeSpec, replace bool) {
+	if state == nil || s.policy == nil {
+		return
+	}
+	recorded := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if strings.ToLower(strings.TrimSpace(n.Kind)) != "agent" {
+			continue
+		}
+		for _, raw := range n.TargetPaths {
+			// Policy-denied or out-of-worktree paths are dropped on purpose: only paths an
+			// agent node is actually allowed to write may widen the exemption set.
+			if err := s.policy.CheckPathAccess(pctx, raw, policy.AccessWrite); err != nil {
+				continue
+			}
+			if canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, raw); err == nil && strings.TrimSpace(canon) != "" {
+				recorded = append(recorded, canon)
+			}
+		}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	switch {
+	case replace:
+		state.ActiveFlowTargetPaths = make(map[string]bool, len(recorded))
+	case state.ActiveFlowTargetPaths == nil:
+		state.ActiveFlowTargetPaths = make(map[string]bool, len(recorded))
+	}
+	for _, canon := range recorded {
+		state.ActiveFlowTargetPaths[canon] = true
+	}
 }
 
 // recordFlowAgentCredit consumes the current turn's plan/review swarm credit once a flow
@@ -490,6 +609,29 @@ func (s *Server) resolveFlowRunID(ctx context.Context, fc FlowController, sessio
 	return id, nil
 }
 
+// normalizeFlowNodeTargetPaths trims, de-duplicates, and validate-checks a node's target_paths.
+// Blank entries are rejected fail-closed so a caller cannot smuggle an unvalidated path into
+// the bounded follow-up exemption.
+func normalizeFlowNodeTargetPaths(toolName, nodeID string, raw []string) ([]string, string) {
+	if len(raw) == 0 {
+		return nil, ""
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for i, p := range raw {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return nil, fmt.Sprintf("%s: node %q target_paths[%d] must be non-empty", toolName, nodeID, i)
+		}
+		if seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out, ""
+}
+
 func normalizeAndValidateFlowNode(toolName string, n FlowNodeSpec) (FlowNodeSpec, string) {
 	kind := strings.TrimSpace(n.Kind)
 	if kind == "" {
@@ -518,6 +660,11 @@ func normalizeAndValidateFlowNode(toolName string, n FlowNodeSpec) (FlowNodeSpec
 	n.FallbackEngine = strings.TrimSpace(n.FallbackEngine)
 	n.FallbackModel = strings.TrimSpace(n.FallbackModel)
 	n.FallbackEffort = strings.TrimSpace(n.FallbackEffort)
+	targetPaths, pathErr := normalizeFlowNodeTargetPaths(toolName, nodeID, n.TargetPaths)
+	if pathErr != "" {
+		return FlowNodeSpec{}, pathErr
+	}
+	n.TargetPaths = targetPaths
 	if n.Effort != "" && !config.IsValidEffortLevel(n.Effort) {
 		return FlowNodeSpec{}, fmt.Sprintf("%s: node %q invalid effort %q (must be low, medium, high, xhigh, or max)", toolName, nodeID, n.Effort)
 	}
@@ -585,7 +732,7 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 		}
 		nodes[i] = validated
 	}
-	if denyMsg := s.checkPlanSwarmGate(state, "ace_flow_create", nodes, false); denyMsg != "" {
+	if denyMsg, _ := s.checkPlanSwarmGate(state, "ace_flow_create", nodes, false); denyMsg != "" {
 		return denyMsg, true
 	}
 
@@ -607,6 +754,7 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 		return fmt.Sprintf("ace_flow_create: %v", err), true
 	}
 	recordFlowAgentCredit(state, nodes, false)
+	s.recordActiveFlowTargetPaths(state, pctx, nodes, true)
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_create: marshal result: %v", merr), true
@@ -655,7 +803,8 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 		}
 		nodes[i] = validated
 	}
-	if denyMsg := s.checkPlanSwarmGate(state, "ace_flow_add_nodes", nodes, true); denyMsg != "" {
+	denyMsg, exempted := s.checkPlanSwarmGate(state, "ace_flow_add_nodes", nodes, true)
+	if denyMsg != "" {
 		return denyMsg, true
 	}
 
@@ -678,7 +827,13 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 	if err != nil {
 		return fmt.Sprintf("ace_flow_add_nodes: %v", err), true
 	}
-	recordFlowAgentCredit(state, nodes, true)
+	if !exempted {
+		// A bounded plan_swarm_exempt_max_files follow-up must never arm per-turn agent-flow
+		// credit: otherwise one exempted single-file wave in turn N would unlock unlimited
+		// multi-agent / untouched-file ace_flow_add_nodes launches for the rest of turn N.
+		recordFlowAgentCredit(state, nodes, true)
+	}
+	s.recordActiveFlowTargetPaths(state, pctx, nodes, false)
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_add_nodes: marshal result: %v", merr), true

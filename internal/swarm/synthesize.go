@@ -244,6 +244,16 @@ func SynthesizeDigestWithOptions(
 		OpenQuestions:     openQuestions,
 	}
 	digest.Summary = buildDigestSummary(digest)
+	// Only a non-drifted run may publish a workspace fingerprint: stamping a post-run
+	// fingerprint onto a drifted swarm would let a downstream gate dedup against a
+	// workspace state that no member ever reviewed.
+	if worktreePath != "" && !drifted {
+		// Best-effort post-run workspace fingerprint so downstream gates can compare it
+		// against their own delta snapshot and skip duplicate review swarms.
+		if snap, serr := ship.CaptureWorktreeDeltaSnapshot(ctx, worktreePath, ""); serr == nil && snap != nil {
+			digest.WorkspaceFingerprint = snap.WorkspaceFingerprint
+		}
+	}
 	return digest, verStatuses
 }
 

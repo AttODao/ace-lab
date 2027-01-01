@@ -383,6 +383,202 @@ func TestCompactEventByteFallbackEstimation(t *testing.T) {
 	})
 }
 
+func TestWP4Stage1PreCompactionGateAndHysteresis(t *testing.T) {
+	ctx := context.Background()
+	const windowTokens = 8000
+
+	newGateHarness := func(t *testing.T) (*dispatchHarness, sessionView, *atomic.Int32) {
+		t.Helper()
+		var summarizerCalls atomic.Int32
+		drv := &flexStubDriver{onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
+			if strings.Contains(blocksText(blocks), "<untrusted-history>") {
+				summarizerCalls.Add(1)
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "LLM-COMPACT-SUMMARY"}, nil
+			}
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+		}}
+		h := newDispatchHarness(t, dispatchHarnessOpts{driver: drv, supportsSessionLoad: true})
+		sess := h.createSession("wp4 compaction", "act", false)
+		patchProfileContextPolicy(t, h, map[string]any{
+			"context_policy": map[string]any{
+				"handoff_threshold_pct": 50,
+				"context_window_tokens": windowTokens,
+				"prune_after_turns":     1,
+			},
+		})
+		return h, sess, &summarizerCalls
+	}
+	seedEvent := func(t *testing.T, h *dispatchHarness, sid string, turn int, kind, text string) {
+		t.Helper()
+		if _, err := h.store.Writer().ExecContext(ctx,
+			`INSERT INTO events (session_id, turn_seq, layer, kind, summary_text, created_at) VALUES (?, ?, 1, ?, ?, 1);`,
+			sid, turn, kind, text); err != nil {
+			t.Fatalf("seed event turn %d kind %s: %v", turn, kind, err)
+		}
+	}
+	setTurnCount := func(t *testing.T, h *dispatchHarness, sid string, turn int) {
+		t.Helper()
+		if _, err := h.store.Writer().ExecContext(ctx, `UPDATE sessions SET turn_count = ? WHERE id = ?;`, turn, sid); err != nil {
+			t.Fatalf("set turn_count: %v", err)
+		}
+	}
+	bigToolLines := func() string {
+		lines := make([]string, 0, 60)
+		for i := 1; i <= 60; i++ {
+			lines = append(lines, fmt.Sprintf("tool-line-%02d %s", i, strings.Repeat("x", 380)))
+		}
+		return strings.Join(lines, "\n")
+	}
+	smallPrunedLines := func() string {
+		lines := make([]string, 0, 25)
+		for i := 1; i <= 25; i++ {
+			lines = append(lines, fmt.Sprintf("tiny-%02d", i))
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	t.Run("stage1_gate_skips_stage2_llm", func(t *testing.T) {
+		h, sess, calls := newGateHarness(t)
+		seedEvent(t, h, sess.ID, 1, "tool_result", bigToolLines())
+		seedEvent(t, h, sess.ID, 2, "user_message", "turn 2 prompt")
+		setTurnCount(t, h, sess.ID, 2)
+		row, err := h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow: %v", err)
+		}
+		res, publish, cerr := h.srv.compactSessionInPlaceDeferred(ctx, row, 2, 80, "auto_threshold")
+		if cerr != nil {
+			t.Fatalf("compactSessionInPlaceDeferred: %v", cerr)
+		}
+		if publish != nil {
+			publish()
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("summarizer calls = %d, want 0 when Stage 1 pruning drops below threshold-10%%", got)
+		}
+		if res.SummarizerUsed || res.Trigger != "auto_stage1" {
+			t.Fatalf("result = (summarizer=%v trigger=%q), want (false, auto_stage1)", res.SummarizerUsed, res.Trigger)
+		}
+		if res.AfterContextPct > 40 {
+			t.Fatalf("after pct = %d, want <= 40 (threshold 50 - hysteresis margin 10)", res.AfterContextPct)
+		}
+	})
+
+	t.Run("insufficient_savings_falls_through_to_stage2", func(t *testing.T) {
+		h, sess, calls := newGateHarness(t)
+		seedEvent(t, h, sess.ID, 1, "tool_result", smallPrunedLines())
+		seedEvent(t, h, sess.ID, 2, "user_message", "turn 2 prompt")
+		setTurnCount(t, h, sess.ID, 2)
+		row, err := h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow: %v", err)
+		}
+		res, publish, cerr := h.srv.compactSessionInPlaceDeferred(ctx, row, 2, 80, "auto_threshold")
+		if cerr != nil {
+			t.Fatalf("compactSessionInPlaceDeferred: %v", cerr)
+		}
+		if publish != nil {
+			publish()
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("summarizer calls = %d, want 1 when Stage 1 savings are insufficient", got)
+		}
+		if !res.SummarizerUsed || res.Trigger != "auto_threshold" {
+			t.Fatalf("result = (summarizer=%v trigger=%q), want (true, auto_threshold)", res.SummarizerUsed, res.Trigger)
+		}
+	})
+
+	t.Run("oversized_stage1_input_falls_through_to_stage2", func(t *testing.T) {
+		h, sess, calls := newGateHarness(t)
+		// Prunable big tool output in turn 1 plus an oversized non-prunable user message so
+		// the Stage 1 transcript exceeds maxCompactionSummaryBytes while pruning alone still
+		// drops usage far below the gate threshold: the gate must not fire, otherwise the
+		// newest active turns would be silently truncated at the tail.
+		seedEvent(t, h, sess.ID, 1, "tool_result", bigToolLines())
+		seedEvent(t, h, sess.ID, 1, "user_message", strings.Repeat("oversized-user-context ", 900))
+		seedEvent(t, h, sess.ID, 2, "user_message", "turn 2 prompt")
+		setTurnCount(t, h, sess.ID, 2)
+		row, err := h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow: %v", err)
+		}
+		res, publish, cerr := h.srv.compactSessionInPlaceDeferred(ctx, row, 2, 80, "auto_threshold")
+		if cerr != nil {
+			t.Fatalf("compactSessionInPlaceDeferred: %v", cerr)
+		}
+		if publish != nil {
+			publish()
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("summarizer calls = %d, want 1 when Stage 1 input exceeds maxCompactionSummaryBytes", got)
+		}
+		if !res.SummarizerUsed || res.Trigger != "auto_threshold" {
+			t.Fatalf("result = (summarizer=%v trigger=%q), want (true, auto_threshold)", res.SummarizerUsed, res.Trigger)
+		}
+	})
+
+	t.Run("manual_trigger_always_runs_stage2", func(t *testing.T) {
+		h, sess, calls := newGateHarness(t)
+		seedEvent(t, h, sess.ID, 1, "tool_result", bigToolLines())
+		seedEvent(t, h, sess.ID, 2, "user_message", "turn 2 prompt")
+		setTurnCount(t, h, sess.ID, 2)
+		row, err := h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow: %v", err)
+		}
+		res, publish, cerr := h.srv.compactSessionInPlaceDeferred(ctx, row, 2, 80, "manual")
+		if cerr != nil {
+			t.Fatalf("compactSessionInPlaceDeferred manual: %v", cerr)
+		}
+		if publish != nil {
+			publish()
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("manual summarizer calls = %d, want 1 even when Stage 1 pruning suffices", got)
+		}
+		if !res.SummarizerUsed || res.Trigger != "manual" {
+			t.Fatalf("manual result = (summarizer=%v trigger=%q), want (true, manual)", res.SummarizerUsed, res.Trigger)
+		}
+	})
+
+	t.Run("hysteresis_cooldown_blocks_thrash_until_emergency", func(t *testing.T) {
+		h, sess, _ := newGateHarness(t)
+		seedEvent(t, h, sess.ID, 1, "tool_result", bigToolLines())
+		seedEvent(t, h, sess.ID, 2, "user_message", "turn 2 prompt")
+		setTurnCount(t, h, sess.ID, 2)
+		row, err := h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow: %v", err)
+		}
+		if _, publish, cerr := h.srv.compactSessionInPlaceDeferred(ctx, row, 2, 80, "auto_threshold"); cerr != nil {
+			t.Fatalf("initial compaction: %v", cerr)
+		} else if publish != nil {
+			publish()
+		}
+		seedEvent(t, h, sess.ID, 3, "user_message", "turn 3 prompt")
+		setTurnCount(t, h, sess.ID, 3)
+		row, err = h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow turn 3: %v", err)
+		}
+		// curTurn 3 - lastCompactedTurn 2 = 1 < MinTurnsBetweenAutoCompactions (2) and the
+		// effective pct is below the emergency threshold+margin (60): no thrashing compaction.
+		if publish := h.srv.autoCompactTurn(ctx, row, 3, 55); publish != nil {
+			t.Fatal("autoCompactTurn within cooldown returned a publish callback, want nil (skipped)")
+		}
+		if got := len(queryCompactionEvents(t, h, sess.ID)); got != 1 {
+			t.Fatalf("compaction events after cooldown skip = %d, want 1", got)
+		}
+		// Crossing the emergency margin (threshold 50 + 10 = 60) bypasses the cooldown.
+		if publish := h.srv.autoCompactTurn(ctx, row, 3, 70); publish == nil {
+			t.Fatal("autoCompactTurn above emergency margin returned nil, want compaction publish callback")
+		}
+		if got := len(queryCompactionEvents(t, h, sess.ID)); got != 2 {
+			t.Fatalf("compaction events after emergency compaction = %d, want 2", got)
+		}
+	})
+}
+
 func TestCompactSessionManualEndpoint(t *testing.T) {
 	var blockNext atomic.Bool
 	entered := make(chan struct{}, 1)
