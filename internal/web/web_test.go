@@ -23595,7 +23595,7 @@ function assertNoUnsafeMarkup(label, html) {
       // ---------- E. Custom borderless Projects modal pickers ----------
       await AceLab.openModal('projects', {});
       const projHTML = getEl('modal-box').innerHTML;
-      assert.strictEqual(projHTML.indexOf('<select'), -1, 'projects modal must not contain any native <select>');
+      assert(!/<select\b/i.test(projHTML), 'projects modal must not contain native <select>');
       assert(projHTML.indexOf('data-seg-for="proj-add-accent"') !== -1, 'projects modal must render the custom accent picker group');
       assert(projHTML.indexOf('data-seg-for="proj-add-category"') !== -1, 'projects modal must render the custom category picker group');
       assert.strictEqual(getEl('proj-add-accent').value, 'aqua', 'accent picker must start on aqua');

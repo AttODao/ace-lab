@@ -8129,8 +8129,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	ctx := context.Background()
 
 	// --- 1. Fresh open reaches the current schema version and materializes the table plus both indexes. ---
-	if CurrentSchemaVersion != 13 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 13", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 14 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 14", CurrentSchemaVersion)
 	}
 	var (
 		maxVer   int
@@ -8140,8 +8140,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		`SELECT COALESCE(MAX(version), 0), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if maxVer != 13 || migCount != 13 {
-		t.Fatalf("schema_migrations = (max=%d, count=%d), want (13, 13)", maxVer, migCount)
+	if maxVer != 14 || migCount != 14 {
+		t.Fatalf("schema_migrations = (max=%d, count=%d), want (14, 14)", maxVer, migCount)
 	}
 	var tableSQL string
 	if err := store.Reader().QueryRowContext(ctx,
@@ -9701,4 +9701,290 @@ func TestSchemaV12ProjectMonogramRenamePreservesGeneralTokens(t *testing.T) {
 	if got := sessionTokens("s-gen-owned"); !slices.Equal(got, []string{"REN"}) {
 		t.Fatalf("post-rename session_project_tokens(s-gen-owned) = %v, want [REN]", got)
 	}
+}
+
+// v14ColumnInfo inspects PRAGMA table_info(table) for the named column.
+func v14ColumnInfo(t *testing.T, q v9Queryer, table, column, label string) (present bool, notNull int, colType string) {
+	t.Helper()
+	rows, err := q.QueryContext(context.Background(), fmt.Sprintf(`PRAGMA table_info(%s);`, table))
+	if err != nil {
+		t.Fatalf("%s: pragma table_info(%s): %v", label, table, err)
+	}
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			typ        string
+			nn         int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if serr := rows.Scan(&cid, &name, &typ, &nn, &defaultVal, &pk); serr != nil {
+			cerr := rows.Close()
+			t.Fatalf("%s: scan pragma table_info(%s): %v (close=%v)", label, table, serr, cerr)
+		}
+		if name == column {
+			present, notNull, colType = true, nn, typ
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		t.Fatalf("%s: iterate pragma table_info(%s): %v (close=%v)", label, table, rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("%s: close pragma table_info(%s): %v", label, table, cerr)
+	}
+	return present, notNull, colType
+}
+
+// TestSchemaV14SwarmReviewRoundsMigration upgrades a genuine v13 database through db.Open so
+// migration 0014_swarm_review_rounds is the only writer of the four nullable round columns,
+// then proves NULL round-trips for pre-existing rows, NULL/0/N/-1 round-trip, migration reopen
+// stays idempotent, and the reader pool stays read-only.
+func TestSchemaV14SwarmReviewRoundsMigration(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v13.db")
+	oldTS := int64(1700000000)
+
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+
+	// --- 1. Materialize a genuine v13 database (migrations v1..v13 only). ---
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v13 fixture: %v", err)
+	}
+	fixtureClosed := false
+	t.Cleanup(func() {
+		if fixtureClosed {
+			return
+		}
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close v13 fixture: %v", cerr)
+		}
+	})
+	applyMigrationsUpToForTest(t, rawDB, 13)
+
+	// Migration v1 replays the current DDL, so drop the v14 columns to reconstruct the genuine
+	// historical v13 state (projects and sessions without the four round columns) before db.Open.
+	dropStmts := []string{
+		`ALTER TABLE projects DROP COLUMN plan_swarm_review_rounds;`,
+		`ALTER TABLE projects DROP COLUMN impl_swarm_review_rounds;`,
+		`ALTER TABLE sessions DROP COLUMN plan_swarm_review_rounds;`,
+		`ALTER TABLE sessions DROP COLUMN impl_swarm_review_rounds;`,
+	}
+	for _, stmt := range dropStmts {
+		if _, derr := rawDB.ExecContext(ctx, stmt); derr != nil {
+			t.Fatalf("drop v14 column (%s) to reconstruct historical v13 fixture: %v", stmt, derr)
+		}
+	}
+	roundCols := []struct {
+		table  string
+		column string
+	}{
+		{"projects", "plan_swarm_review_rounds"},
+		{"projects", "impl_swarm_review_rounds"},
+		{"sessions", "plan_swarm_review_rounds"},
+		{"sessions", "impl_swarm_review_rounds"},
+	}
+	for _, c := range roundCols {
+		if present, _, _ := v14ColumnInfo(t, rawDB, c.table, c.column, "v13 fixture"); present {
+			t.Fatalf("v13 fixture %s already has %s; fixture must predate migration 0014", c.table, c.column)
+		}
+	}
+	if _, eerr := rawDB.ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p-v14', 'VFE', 'app', 'V14 Fixture', '/tmp/v14', 'aqua', ?);`,
+		oldTS); eerr != nil {
+		t.Fatalf("seed v13 project: %v", eerr)
+	}
+	if _, eerr := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+		VALUES ('s-v14', 'p-v14', '[]', 'V14 Session Fixture', 'web', '/tmp/v14', 'eng', 'mod', 'prof', 'idle', ?);`,
+		oldTS); eerr != nil {
+		t.Fatalf("seed v13 session: %v", eerr)
+	}
+	if cerr := rawDB.Close(); cerr != nil {
+		t.Fatalf("close v13 fixture: %v", cerr)
+	}
+	fixtureClosed = true
+
+	// --- 2. Reopen through db.Open so migration v14 adds the four round columns. ---
+	clk := config.NewFakeClock(time.Unix(oldTS+100, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open v13 fixture: %v", err)
+	}
+	storeClosed := false
+	t.Cleanup(func() {
+		if storeClosed {
+			return
+		}
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close migrated store: %v", cerr)
+		}
+	})
+
+	var maxVer, migCount, v14Count int
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); qerr != nil {
+		t.Fatalf("query schema_migrations after upgrade: %v", qerr)
+	}
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = 14;`).Scan(&v14Count); qerr != nil {
+		t.Fatalf("count migration v14 marker: %v", qerr)
+	}
+	if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion || v14Count != 1 {
+		t.Fatalf("schema_migrations after upgrade = (max=%d, count=%d, v14=%d), want (%d, %d, 1)",
+			maxVer, migCount, v14Count, CurrentSchemaVersion, CurrentSchemaVersion)
+	}
+	for _, c := range roundCols {
+		present, notNull, colType := v14ColumnInfo(t, store.Reader(), c.table, c.column, "post-v14")
+		if !present || notNull != 0 || !strings.EqualFold(colType, "INTEGER") {
+			t.Fatalf("post-v14 %s.%s = (present=%v, notnull=%d, type=%q), want (true, 0, INTEGER)",
+				c.table, c.column, present, notNull, colType)
+		}
+	}
+	if got := v9ForeignKeyCheckRows(t, store.Reader()); got != 0 {
+		t.Fatalf("post-v14 PRAGMA foreign_key_check returned %d row(s), want 0", got)
+	}
+
+	// --- 3. Existing rows default to NULL on all four columns. ---
+	var pPlan, pImpl, sPlan, sImpl sql.NullInt64
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT plan_swarm_review_rounds, impl_swarm_review_rounds FROM projects WHERE id = 'p-v14';`).Scan(&pPlan, &pImpl); qerr != nil {
+		t.Fatalf("query pre-existing project after upgrade: %v", qerr)
+	}
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT plan_swarm_review_rounds, impl_swarm_review_rounds FROM sessions WHERE id = 's-v14';`).Scan(&sPlan, &sImpl); qerr != nil {
+		t.Fatalf("query pre-existing session after upgrade: %v", qerr)
+	}
+	if pPlan.Valid || pImpl.Valid || sPlan.Valid || sImpl.Valid {
+		t.Fatalf("pre-existing round values = project(%v,%v) session(%v,%v), want all NULL",
+			pPlan, pImpl, sPlan, sImpl)
+	}
+
+	// --- 4. Round-trip NULL / 0 / N / -1 through both tables. ---
+	readProjectRounds := func(label string) (sql.NullInt64, sql.NullInt64) {
+		t.Helper()
+		var plan, impl sql.NullInt64
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT plan_swarm_review_rounds, impl_swarm_review_rounds FROM projects WHERE id = 'p-v14';`).Scan(&plan, &impl); qerr != nil {
+			t.Fatalf("%s: query project rounds: %v", label, qerr)
+		}
+		return plan, impl
+	}
+	readSessionRounds := func(label string) (sql.NullInt64, sql.NullInt64) {
+		t.Helper()
+		var plan, impl sql.NullInt64
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT plan_swarm_review_rounds, impl_swarm_review_rounds FROM sessions WHERE id = 's-v14';`).Scan(&plan, &impl); qerr != nil {
+			t.Fatalf("%s: query session rounds: %v", label, qerr)
+		}
+		return plan, impl
+	}
+
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE projects SET plan_swarm_review_rounds = 0, impl_swarm_review_rounds = -1 WHERE id = 'p-v14';`); uerr != nil {
+		t.Fatalf("update project rounds to (0, -1): %v", uerr)
+	}
+	pPlan, pImpl = readProjectRounds("after project update (0, -1)")
+	if !pPlan.Valid || pPlan.Int64 != 0 || !pImpl.Valid || pImpl.Int64 != -1 {
+		t.Fatalf("project rounds after update = (%v, %v), want (0, -1)", pPlan, pImpl)
+	}
+
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE projects SET plan_swarm_review_rounds = NULL, impl_swarm_review_rounds = 3 WHERE id = 'p-v14';`); uerr != nil {
+		t.Fatalf("update project rounds to (NULL, 3): %v", uerr)
+	}
+	pPlan, pImpl = readProjectRounds("after project update (NULL, 3)")
+	if pPlan.Valid || !pImpl.Valid || pImpl.Int64 != 3 {
+		t.Fatalf("project rounds after update = (%v, %v), want (NULL, 3)", pPlan, pImpl)
+	}
+
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET plan_swarm_review_rounds = 7, impl_swarm_review_rounds = 0 WHERE id = 's-v14';`); uerr != nil {
+		t.Fatalf("update session rounds to (7, 0): %v", uerr)
+	}
+	sPlan, sImpl = readSessionRounds("after session update (7, 0)")
+	if !sPlan.Valid || sPlan.Int64 != 7 || !sImpl.Valid || sImpl.Int64 != 0 {
+		t.Fatalf("session rounds after update = (%v, %v), want (7, 0)", sPlan, sImpl)
+	}
+
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET plan_swarm_review_rounds = -1, impl_swarm_review_rounds = NULL WHERE id = 's-v14';`); uerr != nil {
+		t.Fatalf("update session rounds to (-1, NULL): %v", uerr)
+	}
+	sPlan, sImpl = readSessionRounds("after session update (-1, NULL)")
+	if !sPlan.Valid || sPlan.Int64 != -1 || sImpl.Valid {
+		t.Fatalf("session rounds after update = (%v, %v), want (-1, NULL)", sPlan, sImpl)
+	}
+
+	// --- 5. Reader pool stays read-only after migration. ---
+	var readerQO int
+	if qerr := store.Reader().QueryRowContext(ctx, `PRAGMA query_only;`).Scan(&readerQO); qerr != nil {
+		t.Fatalf("reader query_only: %v", qerr)
+	}
+	if readerQO != 1 {
+		t.Fatalf("reader query_only = %d, want 1", readerQO)
+	}
+	if _, werr := store.Reader().ExecContext(ctx,
+		`UPDATE projects SET plan_swarm_review_rounds = 1 WHERE id = 'p-v14';`); werr == nil {
+		t.Fatal("expected reader pool to reject write to projects.plan_swarm_review_rounds under query_only=1")
+	}
+
+	// --- 6. Reopen idempotently: v14 recorded once and stored rounds survive. ---
+	if cerr := store.Close(); cerr != nil {
+		t.Fatalf("close migrated store before reopen: %v", cerr)
+	}
+	storeClosed = true
+	reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open reopened v14 fixture: %v", err)
+	}
+	reopenClosed := false
+	t.Cleanup(func() {
+		if reopenClosed {
+			return
+		}
+		if cerr := reopened.Close(); cerr != nil {
+			t.Errorf("close reopened store: %v", cerr)
+		}
+	})
+
+	var reopenMaxVer, reopenMigCount, reopenV14Count int
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&reopenMaxVer, &reopenMigCount); qerr != nil {
+		t.Fatalf("query schema_migrations after reopen: %v", qerr)
+	}
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM schema_migrations WHERE version = 14;`).Scan(&reopenV14Count); qerr != nil {
+		t.Fatalf("count migration v14 after reopen: %v", qerr)
+	}
+	if reopenMaxVer != CurrentSchemaVersion || reopenMigCount != CurrentSchemaVersion || reopenV14Count != 1 {
+		t.Fatalf("schema_migrations after reopen = (max=%d, count=%d, v14=%d), want (%d, %d, 1)",
+			reopenMaxVer, reopenMigCount, reopenV14Count, CurrentSchemaVersion, CurrentSchemaVersion)
+	}
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT plan_swarm_review_rounds, impl_swarm_review_rounds FROM projects WHERE id = 'p-v14';`).Scan(&pPlan, &pImpl); qerr != nil {
+		t.Fatalf("query project rounds after reopen: %v", qerr)
+	}
+	if pPlan.Valid || !pImpl.Valid || pImpl.Int64 != 3 {
+		t.Fatalf("project rounds after reopen = (%v, %v), want (NULL, 3)", pPlan, pImpl)
+	}
+	if qerr := reopened.Reader().QueryRowContext(ctx,
+		`SELECT plan_swarm_review_rounds, impl_swarm_review_rounds FROM sessions WHERE id = 's-v14';`).Scan(&sPlan, &sImpl); qerr != nil {
+		t.Fatalf("query session rounds after reopen: %v", qerr)
+	}
+	if !sPlan.Valid || sPlan.Int64 != -1 || sImpl.Valid {
+		t.Fatalf("session rounds after reopen = (%v, %v), want (-1, NULL)", sPlan, sImpl)
+	}
+	if cerr := reopened.Close(); cerr != nil {
+		t.Fatalf("close reopened store: %v", cerr)
+	}
+	reopenClosed = true
 }

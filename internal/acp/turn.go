@@ -464,6 +464,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if langBlock := formatResponseLanguageBlockWithUI(cfg.AgentLanguage, cfg.UILanguage); langBlock != "" {
 			sections = append(sections, langBlock)
 		}
+		if req.SwarmReviewPolicy != nil && TopLevelOrchestrationPreset(cfg.Profile) && !cfg.Ephemeral {
+			sections = append(sections, fmt.Sprintf("<swarm-review-policy>plan_rounds=%s | impl_rounds=%s (stop early when 0 actionable findings remain)</swarm-review-policy>",
+				config.FormatSwarmReviewRounds(req.SwarmReviewPolicy.PlanRounds),
+				config.FormatSwarmReviewRounds(req.SwarmReviewPolicy.ImplRounds)))
+		}
 		if stateDeltaAppended && m.store != nil && !cfg.Ephemeral {
 			deltaSummary := strings.Join(deltaParts, "; ")
 			if deltaSummary == "" {

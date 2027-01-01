@@ -150,6 +150,9 @@ type TurnRequest struct {
 	// OnTurnExecutionStart is optionally invoked once per candidate right after subprocess permit
 	// acquisition and execution deadline setup, receiving the effective deadline (zero if unbounded).
 	OnTurnExecutionStart func(deadline time.Time)
+	// SwarmReviewPolicy optionally carries the resolved plan/implementation Swarm review round
+	// limits rendered into the dynamic tail block for top-level non-ephemeral sessions.
+	SwarmReviewPolicy *config.SwarmReviewPolicy
 }
 
 // TurnResult captures the outcome of a completed turn.

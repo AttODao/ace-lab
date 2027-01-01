@@ -132,6 +132,37 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  function renderGlobalSwarmRoundsControl(field, label) {
+    if (typeof AceLab.renderSwarmReviewRoundsControlHTML !== 'function') return '';
+    const s = state.settings || {};
+    const fallback = field === 'plan_swarm_review_rounds' ? 1 : 2;
+    const val = typeof s[field] === 'number' ? s[field] : fallback;
+    return AceLab.renderSwarmReviewRoundsControlHTML({
+      id: `settings-${field}`,
+      ariaLabel: label,
+      value: val,
+      scope: 'global',
+      kind: field === 'plan_swarm_review_rounds' ? 'plan' : 'impl',
+      field,
+      action: 'settings-set-swarm-rounds',
+      attrs: { 'data-settings-swarm-field': field },
+      customInputId: `settings-${field}-custom`,
+      customAttrs: { 'data-settings-swarm-custom': field }
+    });
+  }
+
+  function renderGlobalSwarmRoundsRow(field, labelKey, enLabel, jaLabel, descKey, enDesc, jaDesc) {
+    const label = tr(labelKey, enLabel, jaLabel);
+    const desc = tr(descKey, enDesc, jaDesc);
+    return `<div class="setting-row" data-swarm-review-row="${field}">
+      <div class="setting-meta">
+        <div class="setting-title">${esc(label)}</div>
+        <div class="setting-desc">${esc(desc)}</div>
+      </div>
+      <div class="setting-ctrl">${renderGlobalSwarmRoundsControl(field, label)}</div>
+    </div>`;
+  }
+
   function dispatchSettingsPatch(partialPatch) {
     state.lastSettingsOp = { kind: 'patch', patch: partialPatch };
     const fn = typeof AceLab.dispatchSettingsPatch === 'function'
@@ -2000,6 +2031,24 @@
                   <button type="button" class="switch-btn${reviewSwarmOn ? ' is-on' : ''}" role="switch" aria-checked="${reviewSwarmOn ? 'true' : 'false'}" aria-label="${esc(tr('settings.review_swarm_enabled.label', 'Enable review swarm', 'レビュースウォームを有効化'))}" data-action="settings-toggle-field" data-field="review_swarm_enabled"><span class="switch-thumb"></span></button>
                 </div>
               </div>
+              ${renderGlobalSwarmRoundsRow(
+                'plan_swarm_review_rounds',
+                'settings.swarm_rounds.plan.label',
+                'Plan Swarm review rounds',
+                '計画スウォームのレビュー回数',
+                'settings.swarm_rounds.plan.desc',
+                'Review rounds for planning Swarms. Stops early when 0 actionable findings remain. 0 skips review, -1 repeats until 0 findings.',
+                '計画スウォームのレビュー回数。指摘が0件になった時点で早期終了します。0でスキップ、-1で指摘0まで無制限。'
+              )}
+              ${renderGlobalSwarmRoundsRow(
+                'impl_swarm_review_rounds',
+                'settings.swarm_rounds.impl.label',
+                'Implementation Swarm review rounds',
+                '実装スウォームのレビュー回数',
+                'settings.swarm_rounds.impl.desc',
+                'Review rounds for implementation Swarms. Stops early when 0 actionable findings remain. 0 skips review, -1 repeats until 0 findings.',
+                '実装スウォームのレビュー回数。指摘が0件になった時点で早期終了します。0でスキップ、-1で指摘0まで無制限。'
+              )}
             </div>
             <div class="settings-group-kicker">${esc(tr('settings.models.group_maintenance', 'Maintenance & learning slots', 'メンテナンス・学習スロット'))}</div>
             <div class="settings-group">${maintenanceModelRowsHTML}</div>
@@ -2491,6 +2540,41 @@
       const val = String((target && target.dataset && target.dataset.val) || '').trim();
       if (!SETTINGS_ENUM_FIELDS.has(field) || !val) return;
       dispatchSettingsPatch({ [field]: val });
+    },
+    'settings-set-swarm-rounds': (target) => {
+      const ds = (target && target.dataset) || {};
+      if (target && target.disabled) return;
+      const field = String(ds.field || ds.settingsSwarmField || '').trim();
+      if (field !== 'plan_swarm_review_rounds' && field !== 'impl_swarm_review_rounds') return;
+      const raw = String(ds.val !== undefined ? ds.val : '').trim();
+      if (raw === 'custom') {
+        if (typeof AceLab.applySwarmReviewRoundsSegSelection === 'function') {
+          AceLab.applySwarmReviewRoundsSegSelection(target);
+        }
+        return;
+      }
+      const cur = (state.settings && typeof state.settings[field] === 'number')
+        ? state.settings[field]
+        : (field === 'plan_swarm_review_rounds' ? 1 : 2);
+      const validate = typeof AceLab.isValidSwarmReviewRounds === 'function'
+        ? AceLab.isValidSwarmReviewRounds
+        : (v) => v === -1 || (Number.isInteger(v) && v >= 0 && v <= 50);
+      const parsed = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+      if (!validate(parsed)) {
+        showToast(tr('settings.swarm_rounds.invalid', 'Enter -1 (unlimited) or a whole number between 0 and 50.', '-1（無制限）または 0〜50 の整数を入力してください。'), true);
+        renderSettingsView();
+        return;
+      }
+      if (parsed !== cur) {
+        Promise.resolve(dispatchSettingsPatch({ [field]: parsed }))
+          .then(() => showToast(tr('settings.swarm_rounds.saved_toast', 'Swarm review rounds updated', 'スウォームのレビュー回数を更新しました')))
+          .catch((err) => {
+            showToast((err && err.message) || tr('settings.swarm_rounds.save_error', 'Failed to update Swarm review rounds', 'スウォームのレビュー回数の更新に失敗しました'), true);
+            renderSettingsView();
+          });
+      } else {
+        renderSettingsView();
+      }
     },
     'settings-toggle-field': (target) => {
       const field = String((target && target.dataset && target.dataset.field) || '').trim();
@@ -3183,10 +3267,52 @@
     }
   });
 
+  function commitSettingsSwarmCustomInput(target) {
+    if (!target || !target.dataset) return;
+    const field = String(target.dataset.settingsSwarmCustom || '').trim();
+    if (field !== 'plan_swarm_review_rounds' && field !== 'impl_swarm_review_rounds') return;
+    const cur = (state.settings && typeof state.settings[field] === 'number')
+      ? state.settings[field]
+      : (field === 'plan_swarm_review_rounds' ? 1 : 2);
+    const validate = typeof AceLab.isValidSwarmReviewRounds === 'function'
+      ? AceLab.isValidSwarmReviewRounds
+      : (v) => v === -1 || (Number.isInteger(v) && v >= 0 && v <= 50);
+    const raw = String(target.value !== undefined ? target.value : '').trim();
+    const parsed = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!validate(parsed)) {
+      target.value = String(cur);
+      showToast(tr('settings.swarm_rounds.invalid', 'Enter -1 (unlimited) or a whole number between 0 and 50.', '-1（無制限）または 0〜50 の整数を入力してください。'), true);
+      renderSettingsView();
+      return;
+    }
+    target.value = String(parsed);
+    if (parsed !== cur) {
+      Promise.resolve(dispatchSettingsPatch({ [field]: parsed }))
+        .then(() => showToast(tr('settings.swarm_rounds.saved_toast', 'Swarm review rounds updated', 'スウォームのレビュー回数を更新しました')))
+        .catch((err) => {
+          showToast((err && err.message) || tr('settings.swarm_rounds.save_error', 'Failed to update Swarm review rounds', 'スウォームのレビュー回数の更新に失敗しました'), true);
+          renderSettingsView();
+        });
+    } else {
+      renderSettingsView();
+    }
+  }
+
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', (evt) => {
+      const target = evt && evt.target;
+      if (!target || !target.dataset || !target.dataset.settingsSwarmCustom) return;
+      if (!evt.key || evt.key !== 'Enter') return;
+      if (typeof evt.preventDefault === 'function') evt.preventDefault();
+      commitSettingsSwarmCustomInput(target);
+    });
     document.addEventListener('change', (evt) => {
       const target = evt && evt.target;
       if (!target || !target.dataset) return;
+      if (target.dataset.settingsSwarmCustom) {
+        commitSettingsSwarmCustomInput(target);
+        return;
+      }
       if (target.dataset.settingsBehaviorField === 'auto_title_interval') {
         const curVal = resolveAutoTitleIntervalValue(state.settings && state.settings.auto_title_interval);
         const rawText = String(target.value !== undefined ? target.value : '').trim();

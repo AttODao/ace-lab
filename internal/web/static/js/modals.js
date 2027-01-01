@@ -31,6 +31,96 @@
   let submittingFlowCreate = false;
   const deletingProjects = new Set();
   const savingProjectLinks = new Set();
+  const savingProjectRounds = new Set();
+
+  function inheritedRoundsLabel(kind) {
+    const s = state.settings || {};
+    const field = kind === 'plan' ? 'plan_swarm_review_rounds' : 'impl_swarm_review_rounds';
+    const fallback = kind === 'plan' ? 1 : 2;
+    const val = typeof s[field] === 'number' ? s[field] : fallback;
+    const loc = typeof AceLab.resolveEffectiveLocale === 'function'
+      ? AceLab.resolveEffectiveLocale(s.ui_language)
+      : 'en';
+    const sourceLabel = loc === 'ja' ? 'グローバル' : 'Global';
+    const fmt = typeof AceLab.formatSwarmReviewRounds === 'function'
+      ? AceLab.formatSwarmReviewRounds(val)
+      : String(val);
+    return `${sourceLabel}: ${fmt}`;
+  }
+
+  function renderProjectRoundsControl(kind, value, opts) {
+    if (typeof AceLab.renderSwarmReviewRoundsControlHTML !== 'function') return '';
+    const o = opts || {};
+    const labelKey = kind === 'plan' ? 'projects.rounds.plan_label' : 'projects.rounds.impl_label';
+    const labelFallback = kind === 'plan' ? 'Plan Swarm review rounds' : 'Implementation Swarm review rounds';
+    const label = tr(labelKey, labelFallback);
+    const attrs = {};
+    attrs[o.attrKey || 'data-project-add-rounds'] = kind;
+    if (o.projectId) attrs['data-project-id'] = o.projectId;
+    const customAttrs = {};
+    customAttrs[o.customAttrKey || 'data-project-add-rounds-custom'] = kind;
+    if (o.projectId) customAttrs['data-project-id'] = o.projectId;
+    const s = state.settings || {};
+    const inheritedVal = kind === 'plan'
+      ? (typeof s.plan_swarm_review_rounds === 'number' ? s.plan_swarm_review_rounds : 1)
+      : (typeof s.impl_swarm_review_rounds === 'number' ? s.impl_swarm_review_rounds : 2);
+    return AceLab.renderSwarmReviewRoundsControlHTML({
+      id: o.controlId,
+      ariaLabel: label,
+      value: (value === null || value === undefined) ? null : value,
+      allowInherit: true,
+      inheritedValue: inheritedVal,
+      inheritedLabel: inheritedRoundsLabel(kind),
+      scope: o.projectId ? 'project' : 'project-add',
+      kind,
+      action: 'project-rounds-seg',
+      attrs,
+      customInputId: o.customInputId,
+      customAttrs
+    });
+  }
+
+  function readRoundsValueFromControls(controlId, customInputId) {
+    const group = el(controlId);
+    if (!group) return { ok: true, value: null };
+    const active = typeof group.querySelector === 'function'
+      ? group.querySelector('[role="radio"][aria-checked="true"]')
+      : null;
+    const raw = String(active && active.dataset ? active.dataset.val : '').trim();
+    if (raw === '') return { ok: true, value: null };
+    let parsed = Number.NaN;
+    if (raw === 'custom') {
+      const inp = el(customInputId);
+      const rawC = String(inp && inp.value !== undefined ? inp.value : '').trim();
+      parsed = /^-?\d+$/.test(rawC) ? Number(rawC) : Number.NaN;
+    } else {
+      parsed = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    }
+    const valid = typeof AceLab.isValidSwarmReviewRounds === 'function'
+      ? AceLab.isValidSwarmReviewRounds(parsed)
+      : (parsed === -1 || (Number.isInteger(parsed) && parsed >= 0 && parsed <= 50));
+    if (!valid) return { ok: false, value: null };
+    return { ok: true, value: parsed };
+  }
+
+  function buildProjectRoundsBadgeHTML(planVal, implVal) {
+    const parts = [];
+    if (planVal !== null && planVal !== undefined) {
+      const short = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+        ? AceLab.formatSwarmReviewRoundsShort(planVal)
+        : String(planVal);
+      parts.push(tr('projects.rounds.plan_badge', 'Plan: {val}', { val: short }));
+    }
+    if (implVal !== null && implVal !== undefined) {
+      const short = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+        ? AceLab.formatSwarmReviewRoundsShort(implVal)
+        : String(implVal);
+      parts.push(tr('projects.rounds.impl_badge', 'Impl: {val}', { val: short }));
+    }
+    if (parts.length === 0) return '';
+    const aria = tr('projects.rounds.badge_aria', 'Project Swarm review round overrides');
+    return `<span class="proj-rounds-pill tabular" aria-label="${esc(aria)}">${esc(parts.join(' · '))}</span>`;
+  }
 
   if (state.editingProjectLinksId === undefined) {
     state.editingProjectLinksId = null;
@@ -2036,6 +2126,13 @@
           const linksHTML = defaultLinks.length > 0
             ? `<div class="row-sub">links: ${esc(defaultLinks.join(', '))}</div>`
             : '';
+          const planOverride = (p.plan_swarm_review_rounds === null || p.plan_swarm_review_rounds === undefined)
+            ? null
+            : p.plan_swarm_review_rounds;
+          const implOverride = (p.impl_swarm_review_rounds === null || p.impl_swarm_review_rounds === undefined)
+            ? null
+            : p.impl_swarm_review_rounds;
+          const roundsBadgeHTML = buildProjectRoundsBadgeHTML(planOverride, implOverride);
           const isEditingLinks = state.editingProjectLinksId === p.id;
           let editLinksPanel = '';
           if (isEditingLinks) {
@@ -2049,9 +2146,33 @@
             const checksHTML = otherProjects.length > 0
               ? otherProjects.map((other) => `<label class="modal-check-row"><input type="checkbox" name="proj-edit-link" value="${esc(other.id)}"${linkedSet.has(other.id) ? ' checked' : ''} />${monogramHTML(other.monogram, other.accent_token)}<span>${esc(other.display_name)}</span></label>`).join('')
               : `<div class="row-sub">${esc(tr('projects.no_other_projects', 'No other projects available to link.'))}</div>`;
+            const planLabel = tr('projects.rounds.plan_label', 'Plan Swarm review rounds');
+            const implLabel = tr('projects.rounds.impl_label', 'Implementation Swarm review rounds');
             editLinksPanel = `<div class="popover-checks-wrap" data-edit-links-for="${esc(p.id)}">
               <div class="menu-section-label">${esc(tr('projects.default_links_label', 'Default linked projects'))}</div>
               ${checksHTML}
+              <div class="proj-rounds-edit" data-project-rounds-edit="${esc(p.id)}">
+                <div class="menu-section-label">${esc(tr('projects.rounds.hint', 'Optional. Inherit follows global or session settings. 0 skips, -1 repeats until 0 findings.'))}</div>
+                <div class="row-sub">${esc(planLabel)}</div>
+                ${renderProjectRoundsControl('plan', planOverride, {
+                  controlId: `proj-edit-plan-rounds-${p.id}`,
+                  customInputId: `proj-edit-plan-rounds-${p.id}-custom`,
+                  attrKey: 'data-project-edit-rounds',
+                  customAttrKey: 'data-project-edit-rounds-custom',
+                  projectId: p.id
+                })}
+                <div class="row-sub">${esc(implLabel)}</div>
+                ${renderProjectRoundsControl('impl', implOverride, {
+                  controlId: `proj-edit-impl-rounds-${p.id}`,
+                  customInputId: `proj-edit-impl-rounds-${p.id}-custom`,
+                  attrKey: 'data-project-edit-rounds',
+                  customAttrKey: 'data-project-edit-rounds-custom',
+                  projectId: p.id
+                })}
+                <div class="btn-row">
+                  <button type="button" class="btn primary sm" data-action="save-project-rounds" data-project-id="${esc(p.id)}">${esc(tr('projects.rounds.save_btn', 'Save rounds'))}</button>
+                </div>
+              </div>
               <div class="btn-row">
                 <button type="button" class="btn primary sm" data-action="save-project-links" data-project-id="${esc(p.id)}">${esc(tr('projects.save_links_btn', 'Save links'))}</button>
                 <button type="button" class="btn ghost sm" data-action="toggle-project-links" data-project-id="${esc(p.id)}">${esc(cancelLabel)}</button>
@@ -2060,7 +2181,7 @@
           }
           return `<div class="proj-mgr-row">
             <div class="proj-mgr-meta">
-              <div class="proj-mgr-head">${monogramHTML(p.monogram, p.accent_token)}<strong>${esc(p.display_name)}</strong><span class="row-sub">(${esc(p.id)})</span></div>
+              <div class="proj-mgr-head">${monogramHTML(p.monogram, p.accent_token)}<strong>${esc(p.display_name)}</strong><span class="row-sub">(${esc(p.id)})</span>${roundsBadgeHTML}</div>
               <div class="proj-mgr-path">${esc(p.root_path)}</div>
               ${linksHTML}
             </div>
@@ -2106,6 +2227,23 @@
             </div>
           </div>
           ${defaultLinksSection}
+          <div class="proj-add-rounds">
+            <div class="menu-section-label">${esc(tr('projects.rounds.hint', 'Optional. Inherit follows global or session settings. 0 skips, -1 repeats until 0 findings.'))}</div>
+            <div class="row-sub">${esc(tr('projects.rounds.plan_label', 'Plan Swarm review rounds'))}</div>
+            ${renderProjectRoundsControl('plan', null, {
+              controlId: 'proj-add-plan-rounds',
+              customInputId: 'proj-add-plan-rounds-custom',
+              attrKey: 'data-project-add-rounds',
+              customAttrKey: 'data-project-add-rounds-custom'
+            })}
+            <div class="row-sub">${esc(tr('projects.rounds.impl_label', 'Implementation Swarm review rounds'))}</div>
+            ${renderProjectRoundsControl('impl', null, {
+              controlId: 'proj-add-impl-rounds',
+              customInputId: 'proj-add-impl-rounds-custom',
+              attrKey: 'data-project-add-rounds',
+              customAttrKey: 'data-project-add-rounds-custom'
+            })}
+          </div>
           <div class="row-sub modal-error" id="proj-add-error" role="alert"></div>
           <div class="btn-row modal-foot">
             <button type="button" class="btn ghost" data-action="close-modal">${esc(cancelLabel)}</button>
@@ -2603,6 +2741,12 @@
       if (hiddenEl) hiddenEl.value = val;
       syncModalSegGroup(targetId, val);
     },
+    'project-rounds-seg': (target) => {
+      if (!target || target.disabled) return;
+      if (typeof AceLab.applySwarmReviewRoundsSegSelection === 'function') {
+        AceLab.applySwarmReviewRoundsSegSelection(target);
+      }
+    },
     'rewind-select-turn': (target) => {
       const turn = Number((target && target.dataset && target.dataset.turn) || 0);
       if (!(turn > 0)) return;
@@ -2644,6 +2788,23 @@
       if (defaultLinks.length > 0) {
         payload.default_linked_project_ids = defaultLinks;
       }
+
+      const addPlan = readRoundsValueFromControls('proj-add-plan-rounds', 'proj-add-plan-rounds-custom');
+      if (!addPlan.ok) {
+        const msg = tr('settings.swarm_rounds.invalid', 'Enter -1 (unlimited) or a whole number between 0 and 50.');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      const addImpl = readRoundsValueFromControls('proj-add-impl-rounds', 'proj-add-impl-rounds-custom');
+      if (!addImpl.ok) {
+        const msg = tr('settings.swarm_rounds.invalid', 'Enter -1 (unlimited) or a whole number between 0 and 50.');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      if (addPlan.value !== null) payload.plan_swarm_review_rounds = addPlan.value;
+      if (addImpl.value !== null) payload.impl_swarm_review_rounds = addImpl.value;
 
       creatingProject = true;
       if (submitBtn) submitBtn.disabled = true;
@@ -2732,6 +2893,60 @@
         showToast(msg, true);
       }).finally(() => {
         savingProjectLinks.delete(projectID);
+        if (target) target.disabled = false;
+      });
+    },
+    'save-project-rounds': (target) => {
+      const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
+      if (!projectID || savingProjectRounds.has(projectID)) return;
+      const errNode = el('proj-add-error');
+      if (errNode) errNode.textContent = '';
+      const planSelId = `proj-edit-plan-rounds-${projectID}`;
+      const implSelId = `proj-edit-impl-rounds-${projectID}`;
+      const planRes = readRoundsValueFromControls(planSelId, `${planSelId}-custom`);
+      const implRes = readRoundsValueFromControls(implSelId, `${implSelId}-custom`);
+      if (!planRes.ok || !implRes.ok) {
+        const msg = tr('settings.swarm_rounds.invalid', 'Enter -1 (unlimited) or a whole number between 0 and 50.');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      const payload = {
+        plan_swarm_review_rounds: planRes.value,
+        impl_swarm_review_rounds: implRes.value
+      };
+      savingProjectRounds.add(projectID);
+      if (target) target.disabled = true;
+      apiFetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, {
+        method: 'PATCH',
+        json: payload
+      }).then((res) => {
+        if (res && Array.isArray(res.projects)) {
+          state.projects = res.projects;
+        } else if (res && res.project && res.project.id) {
+          state.projects = (Array.isArray(state.projects) ? state.projects : [])
+            .map((p) => (p && p.id === res.project.id ? res.project : p));
+        } else {
+          state.projects = (Array.isArray(state.projects) ? state.projects : [])
+            .map((p) => (p && p.id === projectID
+              ? Object.assign({}, p, {
+                plan_swarm_review_rounds: payload.plan_swarm_review_rounds,
+                impl_swarm_review_rounds: payload.impl_swarm_review_rounds
+              })
+              : p));
+        }
+        if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+        if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+        showToast(tr('projects.rounds.saved_toast', 'Project Swarm review rounds updated'));
+        if (state.modalKind === 'projects') {
+          refreshProjectsModalPreserveDraft().catch((err) => showToast(err.message, true));
+        }
+      }).catch((err) => {
+        const msg = (err && err.message) || tr('projects.rounds.error_toast', 'Failed to update project Swarm review rounds');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+      }).finally(() => {
+        savingProjectRounds.delete(projectID);
         if (target) target.disabled = false;
       });
     },

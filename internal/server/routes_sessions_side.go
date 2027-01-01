@@ -292,7 +292,7 @@ func (s *Server) handleGetSideSession(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"exists":            true,
 		"parent_session_id": parent.ID,
-		"session":           toSessionView(sideRow, projMap),
+		"session":           s.toSessionView(sideRow, projMap),
 		"events":            events,
 		"configured_slot":   slotView,
 	}
@@ -453,7 +453,7 @@ func (s *Server) handleCreateOrGetSideSession(w http.ResponseWriter, r *http.Req
 	resp := map[string]any{
 		"exists":            true,
 		"parent_session_id": parent.ID,
-		"session":           toSessionView(sideRow, projMap),
+		"session":           s.toSessionView(sideRow, projMap),
 		"events":            events,
 		"configured_slot":   slotView,
 	}

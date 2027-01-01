@@ -205,6 +205,9 @@ func filterResolvedFindings(allDiscovered, unresolved []string) []string {
 func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) (ReviewVerdictRecord, bool, error) {
 	rv := ReviewVerdictRecord{Triggered: true, Verdict: "pass"}
 	rounds := 0
+	implRounds := g.effectiveImplReviewRounds(req)
+	swarmRoundsExecuted := 0
+	seenSignatures := make(map[string]int)
 	var allDiscovered []string
 	discoveredSeen := make(map[string]bool)
 
@@ -227,7 +230,9 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 	round2Guard := newRound2SwarmGuard(req, worktreePath)
 	reusedSwarmRunID := ""
 	reusedSwarmSummary := ""
-	if req.CompletedReviewSwarmRunID != "" && req.CompletedReviewFingerprint != "" && req.DeltaSnapshot != nil &&
+	// A reused completed review swarm only counts when review rounds are actually enabled:
+	// with implRounds == 0 (disabled) no swarm runs, so no run id/summary may be stamped.
+	if implRounds != 0 && req.CompletedReviewSwarmRunID != "" && req.CompletedReviewFingerprint != "" && req.DeltaSnapshot != nil &&
 		strings.TrimSpace(req.DeltaSnapshot.WorkspaceFingerprint) != "" &&
 		req.CompletedReviewFingerprint == req.DeltaSnapshot.WorkspaceFingerprint {
 		reusedSwarmRunID = req.CompletedReviewSwarmRunID
@@ -237,11 +242,25 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 	for {
 		rv.Stage1 = ""
 		rv.Stage2 = ""
-		skipSwarm := rounds >= 1 && round2Guard.shouldSkipSwarm(ctx, req, worktreePath)
-		if rounds == 0 && reusedSwarmRunID != "" {
+		skipSwarm := implRounds == 0
+		if !skipSwarm && implRounds > 0 && swarmRoundsExecuted >= implRounds {
 			skipSwarm = true
 		}
+		if !skipSwarm && rounds == 0 && reusedSwarmRunID != "" {
+			skipSwarm = true
+		}
+		if !skipSwarm && rounds >= 1 && round2Guard.shouldSkipSwarm(ctx, req, worktreePath) {
+			skipSwarm = true
+		}
+		swarmLaunch := !skipSwarm && g.swarmReviewer != nil
 		roundRes := g.runReviewRound(ctx, req, rounds, worktreePath, primaryProjectID, linkedProjectPaths, skipSwarm)
+		if swarmLaunch {
+			swarmRoundsExecuted++
+		}
+		if rounds == 0 && reusedSwarmRunID != "" {
+			// Reusing a verified completed review swarm counts as one executed swarm round.
+			swarmRoundsExecuted++
+		}
 		if rounds == 0 && reusedSwarmRunID != "" && roundRes.SwarmRunID == "" {
 			rv.SwarmRunID = reusedSwarmRunID
 			rv.SwarmSummary = reusedSwarmSummary
@@ -253,6 +272,10 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 			rv.Rounds = rounds
 			return rv, false, roundRes.Err
 		}
+		if swarmLaunch {
+			// Measure the next round's incremental delta against the state this swarm just reviewed.
+			round2Guard = newRound2SwarmGuard(req, worktreePath)
+		}
 		rv.Stage1 = roundRes.Stage1
 		rv.Stage2 = roundRes.Stage2
 		if roundRes.SwarmRunID != "" {
@@ -263,6 +286,8 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 		findings = dedupStrings(findings)
 		allDiscovered = appendUniqueFindings(allDiscovered, discoveredSeen, findings)
 
+		// Zero actionable findings always terminate the review loop early, whether the Swarm
+		// review round budget is finite or unlimited.
 		if len(findings) == 0 && rv.Stage1 == "pass" && rv.Stage2 == "pass" {
 			rv.Verdict = "pass"
 			rv.Rounds = rounds
@@ -273,9 +298,47 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 		rv.Findings = findings
 		rv.ResolvedFindings = filterResolvedFindings(allDiscovered, findings)
 		rv.Rounds = rounds
-		if rounds >= 2 || req.AutoReturnFn == nil {
+		blockedErr := fmt.Errorf("%w: %s", ErrReviewerBlocked, strings.Join(findings, "; "))
+		if req.AutoReturnFn == nil {
 			rv.Verdict = "fail"
-			return rv, rounds >= 2, fmt.Errorf("%w: %s", ErrReviewerBlocked, strings.Join(findings, "; "))
+			return rv, false, blockedErr
+		}
+		if implRounds == config.SwarmReviewRoundsUnlimited {
+			// Unlimited mode keeps repairing until zero findings, but a repeating canonical
+			// finding set means the repair loop is stagnant, so stop safely instead of looping.
+			// Signature counts are cumulative so multi-cycle oscillations (A -> B -> A -> B)
+			// also terminate instead of only runs of identical consecutive rounds.
+			sig := findingsSignature(findings)
+			seenSignatures[sig]++
+			if seenSignatures[sig] >= unlimitedStagnationLimit {
+				rv.Verdict = "fail"
+				return rv, true, blockedErr
+			}
+			// Hard circuit breaker: unlimited mode must never spend unbounded reviewer rounds
+			// even when every round reports a fresh finding.
+			if rounds+1 >= unlimitedCircuitBreakerRounds {
+				rv.Verdict = "fail"
+				return rv, true, blockedErr
+			}
+			if cerr := ctx.Err(); cerr != nil {
+				rv.Verdict = "fail"
+				return rv, false, cerr
+			}
+			rounds++
+			if rerr := req.AutoReturnFn(ctx, "reviewer", rounds, findings); rerr != nil {
+				rv.Verdict = "fail"
+				return rv, false, rerr
+			}
+			continue
+		}
+		maxAutoReturns := implRounds
+		if maxAutoReturns == 0 {
+			// With swarms disabled the clean-context 2-stage reviewer keeps the default repair cap.
+			maxAutoReturns = config.DefaultImplSwarmReviewRounds
+		}
+		if rounds >= maxAutoReturns {
+			rv.Verdict = "fail"
+			return rv, true, blockedErr
 		}
 		rounds++
 		if rerr := req.AutoReturnFn(ctx, "reviewer", rounds, findings); rerr != nil {
@@ -283,6 +346,38 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 			return rv, false, rerr
 		}
 	}
+}
+
+// unlimitedStagnationLimit is how many unlimited-mode review rounds may report the exact same
+// canonical finding set before the loop terminates safely instead of repeating forever.
+// Counts are cumulative per signature, so 2-cycle (A -> B -> A -> B -> A) and longer
+// oscillations stop just like consecutive identical rounds.
+const unlimitedStagnationLimit = 3
+
+// unlimitedCircuitBreakerRounds is the hard cap on unlimited-mode review rounds. Even when
+// every round reports a brand-new actionable finding, the loop stops cleanly at this many
+// rounds so a pathological repair cycle can never spend unbounded reviewer budget.
+const unlimitedCircuitBreakerRounds = config.MaxSwarmReviewRounds
+
+// findingsSignature renders a canonical, order-independent signature of the deduped findings so
+// the unlimited review loop can detect stagnant rounds.
+func findingsSignature(findings []string) string {
+	sorted := append([]string(nil), findings...)
+	sort.Strings(sorted)
+	return strings.Join(sorted, "\x00")
+}
+
+// effectiveImplReviewRounds resolves the implementation Swarm review round budget for req:
+// an explicit valid request override wins, then the live settingsProvider() policy, and
+// finally config.DefaultImplSwarmReviewRounds when no settings provider is wired.
+func (g *GateRunner) effectiveImplReviewRounds(req GateRunRequest) int {
+	if req.ImplSwarmReviewRounds != nil && config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+		return *req.ImplSwarmReviewRounds
+	}
+	if g.settingsProvider != nil {
+		return config.ResolveSwarmReviewPolicy(g.settingsProvider(), nil, nil, nil, nil).ImplRounds
+	}
+	return config.DefaultImplSwarmReviewRounds
 }
 
 const (
@@ -514,12 +609,9 @@ const (
 )
 
 // reviewSwarmEnabled reports whether the concurrent lens-only review swarm is enabled,
-// defaulting to true when no settings provider is wired.
-func (g *GateRunner) reviewSwarmEnabled() bool {
-	if g.settingsProvider == nil {
-		return true
-	}
-	return g.settingsProvider().ReviewSwarmEnabled
+// i.e. the resolved implementation Swarm review round budget is not 0.
+func (g *GateRunner) reviewSwarmEnabled(req GateRunRequest) bool {
+	return g.effectiveImplReviewRounds(req) != 0
 }
 
 // reviewSwarmHandle tracks one in-flight lens-only review swarm run so that every exit
@@ -581,7 +673,7 @@ func (h *reviewSwarmHandle) wait(ctx context.Context, timeout time.Duration) (Sw
 // startReviewSwarm launches the concurrent lens-only review swarm, or returns nil when the
 // swarm is disabled or no SwarmReviewRunner is wired.
 func (g *GateRunner) startReviewSwarm(ctx context.Context, req GateRunRequest, worktreePath string, primaryProjectID *string) *reviewSwarmHandle {
-	if g.swarmReviewer == nil || !g.reviewSwarmEnabled() {
+	if g.swarmReviewer == nil || !g.reviewSwarmEnabled(req) {
 		return nil
 	}
 	runner := g.swarmReviewer

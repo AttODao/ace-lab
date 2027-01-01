@@ -68,12 +68,12 @@ func (s *Server) projectConfigByID(id string) (config.ProjectConfig, bool) {
 	if s.store != nil {
 		var pc config.ProjectConfig
 		var tagsJSON string
-		var pinned sql.NullInt64
+		var pinned, planRounds, implRounds sql.NullInt64
 		err := s.store.Reader().QueryRowContext(context.Background(), `
-			SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank
+			SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, plan_swarm_review_rounds, impl_swarm_review_rounds
 			FROM projects
 			WHERE id = ?;`, id,
-		).Scan(&pc.ID, &pc.Monogram, &pc.CategoryGlyph, &pc.DisplayName, &pc.RootPath, &tagsJSON, &pc.AccentToken, &pinned)
+		).Scan(&pc.ID, &pc.Monogram, &pc.CategoryGlyph, &pc.DisplayName, &pc.RootPath, &tagsJSON, &pc.AccentToken, &pinned, &planRounds, &implRounds)
 		if err == nil {
 			if tagsJSON != "" {
 				if jerr := json.Unmarshal([]byte(tagsJSON), &pc.CapabilityTags); jerr != nil {
@@ -87,6 +87,8 @@ func (s *Server) projectConfigByID(id string) (config.ProjectConfig, bool) {
 				v := int(pinned.Int64)
 				pc.PinnedRank = &v
 			}
+			pc.PlanSwarmReviewRounds = nullIntPtr(planRounds)
+			pc.ImplSwarmReviewRounds = nullIntPtr(implRounds)
 			return pc, true
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -286,7 +288,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		if isSideSessionRow(r) {
 			continue
 		}
-		sv := toSessionView(r, projMap)
+		sv := s.toSessionView(r, projMap)
 		if r.ExecutionLeaseID != nil && *r.ExecutionLeaseID != "" {
 			offloadLeases = append(offloadLeases, map[string]string{
 				"session_id": r.ID,
@@ -471,7 +473,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		if excludeFlow && isFlowWorkerSessionRow(row) {
 			continue
 		}
-		sv := toSessionView(row, projMap)
+		sv := s.toSessionView(row, projMap)
 		if projectFilter != "ALL" {
 			if projectFilter == "GENERAL" {
 				if row.PrimaryProjectID != nil && *row.PrimaryProjectID != "" {
@@ -560,6 +562,8 @@ func computeSessionCreateRequestHash(
 	behaviorProfileID string,
 	initialMessage string,
 	attachmentHashes []string,
+	planSwarmReviewRounds *int,
+	implSwarmReviewRounds *int,
 ) string {
 	if linkedProjectIDs == nil {
 		linkedProjectIDs = []string{}
@@ -568,31 +572,35 @@ func computeSessionCreateRequestHash(
 		attachmentHashes = []string{}
 	}
 	payload := struct {
-		PrimaryProjectID  string   `json:"primary_project_id"`
-		LinkedProjectIDs  []string `json:"linked_project_ids"`
-		Mode              string   `json:"mode"`
-		UnattendedMode    bool     `json:"unattended_mode"`
-		TaskKind          string   `json:"task_kind"`
-		RoleID            string   `json:"role_id"`
-		EngineID          string   `json:"engine_id"`
-		ModelID           string   `json:"model_id"`
-		Effort            string   `json:"effort"`
-		BehaviorProfileID string   `json:"behavior_profile_id"`
-		InitialMessage    string   `json:"initial_message"`
-		AttachmentHashes  []string `json:"attachment_hashes"`
+		PrimaryProjectID      string   `json:"primary_project_id"`
+		LinkedProjectIDs      []string `json:"linked_project_ids"`
+		Mode                  string   `json:"mode"`
+		UnattendedMode        bool     `json:"unattended_mode"`
+		TaskKind              string   `json:"task_kind"`
+		RoleID                string   `json:"role_id"`
+		EngineID              string   `json:"engine_id"`
+		ModelID               string   `json:"model_id"`
+		Effort                string   `json:"effort"`
+		BehaviorProfileID     string   `json:"behavior_profile_id"`
+		InitialMessage        string   `json:"initial_message"`
+		AttachmentHashes      []string `json:"attachment_hashes"`
+		PlanSwarmReviewRounds *int     `json:"plan_swarm_review_rounds"`
+		ImplSwarmReviewRounds *int     `json:"impl_swarm_review_rounds"`
 	}{
-		PrimaryProjectID:  strings.TrimSpace(primaryProjectID),
-		LinkedProjectIDs:  linkedProjectIDs,
-		Mode:              mode,
-		UnattendedMode:    unattendedMode,
-		TaskKind:          taskKind,
-		RoleID:            roleID,
-		EngineID:          engineID,
-		ModelID:           modelID,
-		Effort:            effort,
-		BehaviorProfileID: behaviorProfileID,
-		InitialMessage:    strings.TrimSpace(initialMessage),
-		AttachmentHashes:  attachmentHashes,
+		PrimaryProjectID:      strings.TrimSpace(primaryProjectID),
+		LinkedProjectIDs:      linkedProjectIDs,
+		Mode:                  mode,
+		UnattendedMode:        unattendedMode,
+		TaskKind:              taskKind,
+		RoleID:                roleID,
+		EngineID:              engineID,
+		ModelID:               modelID,
+		Effort:                effort,
+		BehaviorProfileID:     behaviorProfileID,
+		InitialMessage:        strings.TrimSpace(initialMessage),
+		AttachmentHashes:      attachmentHashes,
+		PlanSwarmReviewRounds: planSwarmReviewRounds,
+		ImplSwarmReviewRounds: implSwarmReviewRounds,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -602,27 +610,62 @@ func computeSessionCreateRequestHash(
 	return hex.EncodeToString(sum[:])
 }
 
+// lookupSessionCreateIdempotencyRequestHash returns the request hash recorded for the first
+// candidate idempotency key that maps to a live session. ok reports that a row matched; an
+// empty hash (legacy or hash-less rows) never conflicts with a new request.
+func (s *Server) lookupSessionCreateIdempotencyRequestHash(ctx context.Context, keys []string) (string, bool, error) {
+	return s.store.LookupSessionCreateIdempotencyRequestHash(ctx, keys)
+}
+
+// sessionCreateIdempotencyConflictTx reports whether the idempotency keys already resolve to a
+// live session recorded for a different request hash. It re-runs the check inside the
+// create-session writer transaction so a key claimed by a concurrent request between the
+// pre-transaction lookup and the tx cannot silently replay a mismatched body.
+func (s *Server) sessionCreateIdempotencyConflictTx(ctx context.Context, tx *sql.Tx, keys []string, requestHash string) (bool, error) {
+	if strings.TrimSpace(requestHash) == "" {
+		return false, nil
+	}
+	storedHash, found, err := s.store.LookupSessionCreateIdempotencyRequestHashTx(ctx, tx, keys)
+	if err != nil {
+		return false, err
+	}
+	if !found || storedHash == "" {
+		return false, nil
+	}
+	return storedHash != requestHash, nil
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		PrimaryProjectID  *string  `json:"primary_project_id"`
-		LinkedProjectIDs  []string `json:"linked_project_ids"`
-		Title             string   `json:"title"`
-		Mode              string   `json:"mode"`
-		UnattendedMode    *bool    `json:"unattended_mode"`
-		TaskKind          string   `json:"task_kind"`
-		RoleID            string   `json:"role_id"`
-		ModelID           string   `json:"model_id"`
-		EngineID          string   `json:"engine_id"`
-		BehaviorProfileID string   `json:"behavior_profile_id"`
-		Effort            string   `json:"effort"`
-		AttachmentHashes  []string `json:"attachment_hashes"`
-		InitialMessage    *string  `json:"initial_message"`
-		ClientID          string   `json:"client_id"`
-		DraftID           string   `json:"draft_id"`
-		IdempotencyKey    string   `json:"idempotency_key"`
-		SourceClientID    string   `json:"source_client_id"`
+		PrimaryProjectID      *string  `json:"primary_project_id"`
+		LinkedProjectIDs      []string `json:"linked_project_ids"`
+		Title                 string   `json:"title"`
+		Mode                  string   `json:"mode"`
+		UnattendedMode        *bool    `json:"unattended_mode"`
+		TaskKind              string   `json:"task_kind"`
+		RoleID                string   `json:"role_id"`
+		ModelID               string   `json:"model_id"`
+		EngineID              string   `json:"engine_id"`
+		BehaviorProfileID     string   `json:"behavior_profile_id"`
+		Effort                string   `json:"effort"`
+		AttachmentHashes      []string `json:"attachment_hashes"`
+		InitialMessage        *string  `json:"initial_message"`
+		ClientID              string   `json:"client_id"`
+		DraftID               string   `json:"draft_id"`
+		IdempotencyKey        string   `json:"idempotency_key"`
+		SourceClientID        string   `json:"source_client_id"`
+		PlanSwarmReviewRounds *int     `json:"plan_swarm_review_rounds"`
+		ImplSwarmReviewRounds *int     `json:"impl_swarm_review_rounds"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if req.PlanSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.PlanSwarmReviewRounds) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid plan_swarm_review_rounds %d (must be -1 or 0..%d)", *req.PlanSwarmReviewRounds, config.MaxSwarmReviewRounds))
+		return
+	}
+	if req.ImplSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid impl_swarm_review_rounds %d (must be -1 or 0..%d)", *req.ImplSwarmReviewRounds, config.MaxSwarmReviewRounds))
 		return
 	}
 	clientID := strings.TrimSpace(req.ClientID)
@@ -814,34 +857,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return true
 		}
 		w.Header().Set("X-Ace-Idempotent-Replay", "true")
-		s.writeJSON(w, http.StatusOK, toSessionView(existingRow, projMap))
+		s.writeJSON(w, http.StatusOK, s.toSessionView(existingRow, projMap))
 		return true
-	}
-
-	if len(candidateKeys) > 0 {
-		existingID, found, lerr := s.store.LookupSessionCreateIdempotency(ctx, candidateKeys)
-		if lerr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
-			return
-		}
-		if found && writeIdempotentReplay(existingID, nil) {
-			return
-		}
-	}
-
-	if hasInitMsg && s.IsDraining() {
-		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new turn dispatch")
-		return
-	}
-
-	// Validate quota BEFORE creating any DB rows or scratch directories (S9 hygiene).
-	if hasInitMsg && s.quota != nil {
-		if _, qerr := s.quota.CheckBeforeTurn(ctx, engineID, modelID); qerr != nil {
-			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
-				writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
-				return
-			}
-		}
 	}
 
 	projMap, _, err := s.loadProjectMap(ctx)
@@ -888,11 +905,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The request hash covers every field that changes the created session, including the
+	// per-session Swarm review round overrides, so a replay with a conflicting body is
+	// detected instead of silently returning the earlier session.
 	var requestHash string
-	if hasInitMsg {
+	if hasInitMsg || len(candidateKeys) > 0 {
 		primaryID := ""
 		if primaryPtr != nil {
 			primaryID = *primaryPtr
+		}
+		initMsg := ""
+		if req.InitialMessage != nil {
+			initMsg = strings.TrimSpace(*req.InitialMessage)
 		}
 		requestHash = computeSessionCreateRequestHash(
 			primaryID,
@@ -905,9 +929,51 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			modelID,
 			effort,
 			profileID,
-			strings.TrimSpace(*req.InitialMessage),
+			initMsg,
 			normHashes,
+			req.PlanSwarmReviewRounds,
+			req.ImplSwarmReviewRounds,
 		)
+	}
+
+	if len(candidateKeys) > 0 {
+		existingID, found, lerr := s.store.LookupSessionCreateIdempotency(ctx, candidateKeys)
+		if lerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+			return
+		}
+		if found {
+			// An idempotency key already bound to a session may only be replayed with an
+			// identical request: a conflicting body (for example a different
+			// plan_swarm_review_rounds / impl_swarm_review_rounds) is rejected with 409
+			// instead of silently replaying the earlier session.
+			storedHash, hashFound, herr := s.lookupSessionCreateIdempotencyRequestHash(ctx, candidateKeys)
+			if herr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", herr.Error())
+				return
+			}
+			if hashFound && storedHash != "" && requestHash != "" && storedHash != requestHash {
+				writeJSONError(w, http.StatusConflict, "idempotency_conflict", "Idempotency-Key was already used for a session created with a different request")
+				return
+			}
+		}
+		if found && writeIdempotentReplay(existingID, nil) {
+			return
+		}
+	}
+	if hasInitMsg && s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new turn dispatch")
+		return
+	}
+
+	// Validate quota BEFORE creating any DB rows or scratch directories (S9 hygiene).
+	if hasInitMsg && s.quota != nil {
+		if _, qerr := s.quota.CheckBeforeTurn(ctx, engineID, modelID); qerr != nil {
+			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
+				writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
+				return
+			}
+		}
 	}
 
 	sessionID := ulid.Make().String()
@@ -973,6 +1039,18 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if found {
+			// Re-check the request hash inside the writer tx: a concurrent request can claim the
+			// same Idempotency-Key with a different body between the pre-tx lookup and this tx,
+			// so a mismatched body must still be rejected with 409 instead of replaying.
+			conflict, cerr := s.sessionCreateIdempotencyConflictTx(ctx, tx, candidateKeys, requestHash)
+			if cerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+				return
+			}
+			if conflict {
+				writeJSONError(w, http.StatusConflict, "idempotency_conflict", "Idempotency-Key was already used for a session created with a different request")
+				return
+			}
 			replaySessionID = existingID
 			replayFound = true
 		}
@@ -1011,23 +1089,25 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.store.InsertSessionTx(ctx, tx, db.SessionRecord{
-		ID:                sessionID,
-		PrimaryProjectID:  primaryPtr,
-		LinkedProjectIDs:  dedupLinked,
-		Title:             title,
-		Source:            "web",
-		TaskKind:          taskKind,
-		Mode:              mode,
-		UnattendedMode:    unattended,
-		WorktreePath:      worktreePath,
-		GitBranch:         gitBranch,
-		RoleID:            roleID,
-		EngineID:          engineID,
-		ModelID:           modelID,
-		Effort:            effort,
-		BehaviorProfileID: profileID,
-		AttentionState:    attnState,
-		UpdatedAt:         nowUnix,
+		ID:                    sessionID,
+		PrimaryProjectID:      primaryPtr,
+		LinkedProjectIDs:      dedupLinked,
+		Title:                 title,
+		Source:                "web",
+		TaskKind:              taskKind,
+		Mode:                  mode,
+		UnattendedMode:        unattended,
+		WorktreePath:          worktreePath,
+		GitBranch:             gitBranch,
+		RoleID:                roleID,
+		EngineID:              engineID,
+		ModelID:               modelID,
+		Effort:                effort,
+		BehaviorProfileID:     profileID,
+		AttentionState:        attnState,
+		UpdatedAt:             nowUnix,
+		PlanSwarmReviewRounds: req.PlanSwarmReviewRounds,
+		ImplSwarmReviewRounds: req.ImplSwarmReviewRounds,
 	}); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to create session: "+err.Error())
 		return
@@ -1112,7 +1192,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		s.maybeScheduleAutoTitle(row, 1)
 	}
 
-	s.writeJSON(w, http.StatusCreated, toSessionView(row, projMap))
+	s.writeJSON(w, http.StatusCreated, s.toSessionView(row, projMap))
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -1174,7 +1254,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := map[string]any{
-		"session":      toSessionView(row, projMap),
+		"session":      s.toSessionView(row, projMap),
 		"events":       events,
 		"has_more":     hasMore,
 		"oldest_seq":   oldestSeq,
@@ -1195,12 +1275,14 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
 	var req struct {
-		Title            *string `json:"title"`
-		Mode             *string `json:"mode"`
-		UnattendedMode   *bool   `json:"unattended_mode"`
-		ReproEvidenceRef *string `json:"repro_evidence_ref"`
-		AttentionState   *string `json:"attention_state"`
-		Pinned           *bool   `json:"pinned"`
+		Title                 *string       `json:"title"`
+		Mode                  *string       `json:"mode"`
+		UnattendedMode        *bool         `json:"unattended_mode"`
+		ReproEvidenceRef      *string       `json:"repro_evidence_ref"`
+		AttentionState        *string       `json:"attention_state"`
+		Pinned                *bool         `json:"pinned"`
+		PlanSwarmReviewRounds optionalField `json:"plan_swarm_review_rounds"`
+		ImplSwarmReviewRounds optionalField `json:"impl_swarm_review_rounds"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
@@ -1211,6 +1293,29 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowUnix := s.clock.Now().Unix()
+	if isSideSessionRow(row) && (req.PlanSwarmReviewRounds.Set || req.ImplSwarmReviewRounds.Set) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", "side sessions are read-only and cannot set Swarm review rounds")
+		return
+	}
+	var planRoundsPtr, implRoundsPtr *int
+	planRoundsSet := req.PlanSwarmReviewRounds.Set
+	if planRoundsSet && !req.PlanSwarmReviewRounds.IsNull {
+		var v int
+		if err := json.Unmarshal(req.PlanSwarmReviewRounds.Raw, &v); err != nil || !config.IsValidSwarmReviewRounds(v) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid plan_swarm_review_rounds (must be -1 or 0..%d)", config.MaxSwarmReviewRounds))
+			return
+		}
+		planRoundsPtr = &v
+	}
+	implRoundsSet := req.ImplSwarmReviewRounds.Set
+	if implRoundsSet && !req.ImplSwarmReviewRounds.IsNull {
+		var v int
+		if err := json.Unmarshal(req.ImplSwarmReviewRounds.Raw, &v); err != nil || !config.IsValidSwarmReviewRounds(v) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid impl_swarm_review_rounds (must be -1 or 0..%d)", config.MaxSwarmReviewRounds))
+			return
+		}
+		implRoundsPtr = &v
+	}
 	if isSideSessionRow(row) && req.Mode != nil && *req.Mode == "act" {
 		writeJSONError(w, http.StatusUnprocessableEntity, "side_session_read_only", "side sessions are strictly read-only and cannot switch to act mode")
 		return
@@ -1361,6 +1466,34 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	reviewRoundsChanged := false
+	if planRoundsSet || implRoundsSet {
+		nextPlan := row.PlanSwarmReviewRounds
+		if planRoundsSet {
+			nextPlan = planRoundsPtr
+			if !sameNullableInt(nextPlan, row.PlanSwarmReviewRounds) {
+				reviewRoundsChanged = true
+			}
+		}
+		nextImpl := row.ImplSwarmReviewRounds
+		if implRoundsSet {
+			nextImpl = implRoundsPtr
+			if !sameNullableInt(nextImpl, row.ImplSwarmReviewRounds) {
+				reviewRoundsChanged = true
+			}
+		}
+		// A no-op PATCH (same values as stored) must neither write a redundant row nor bump
+		// updated_at without publishing a matching WS event.
+		if reviewRoundsChanged {
+			if _, err := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET plan_swarm_review_rounds = ?, impl_swarm_review_rounds = ?, updated_at = ? WHERE id = ?;`,
+				nullableIntArg(nextPlan), nullableIntArg(nextImpl), nowUnix, id,
+			); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+				return
+			}
+		}
+	}
 
 	updated, err := s.loadSessionRow(ctx, id)
 	if err != nil {
@@ -1373,6 +1506,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	if req.Title != nil {
 		s.publishSessionUpdated(id, "title", nowUnix)
 	}
+	if reviewRoundsChanged {
+		s.publishSessionUpdated(id, "swarm_review_rounds", nowUnix)
+	}
 	// Only publish when the effective pinned state actually changed, so re-pin / re-unpin no-ops
 	// never trigger a client-side bootstrap resync.
 	nowPinned := updated.AttentionState != "archived" && updated.PinnedAt != nil && *updated.PinnedAt > 0
@@ -1384,7 +1520,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, toSessionView(updated, projMap))
+	s.writeJSON(w, http.StatusOK, s.toSessionView(updated, projMap))
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {

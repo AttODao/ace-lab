@@ -53,6 +53,12 @@
   const MAX_USER_PRUNE_IDLE_EPOCHS = 1000;
   const DEFAULT_AUTO_TITLE_INTERVAL = 2;
   const MAX_USER_AUTO_TITLE_INTERVAL = 50;
+  const SWARM_REVIEW_ROUNDS_UNLIMITED = -1;
+  const DEFAULT_PLAN_SWARM_REVIEW_ROUNDS = 1;
+  const DEFAULT_IMPL_SWARM_REVIEW_ROUNDS = 2;
+  const MAX_SWARM_REVIEW_ROUNDS = 50;
+  const SWARM_REVIEW_ROUND_CUSTOM_MIN = 4;
+  const SWARM_REVIEW_ROUND_PRESETS = [0, 1, 2, 3, SWARM_REVIEW_ROUNDS_UNLIMITED];
 
   function normalizeConcurrencyInt(val, maxVal) {
     if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
@@ -71,6 +77,208 @@
     if (typeof val !== 'number' || !Number.isInteger(val)) return DEFAULT_AUTO_TITLE_INTERVAL;
     if (val < 0 || val > MAX_USER_AUTO_TITLE_INTERVAL) return DEFAULT_AUTO_TITLE_INTERVAL;
     return val;
+  }
+
+  function isValidSwarmReviewRounds(v) {
+    if (typeof v !== 'number' || !Number.isInteger(v)) return false;
+    return v === SWARM_REVIEW_ROUNDS_UNLIMITED || (v >= 0 && v <= MAX_SWARM_REVIEW_ROUNDS);
+  }
+
+  function coerceSwarmReviewRounds(v) {
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v);
+      if (isValidSwarmReviewRounds(n)) return n;
+      return null;
+    }
+    return isValidSwarmReviewRounds(v) ? v : null;
+  }
+
+  function normalizeSwarmReviewRounds(val, fallback) {
+    const n = coerceSwarmReviewRounds(val);
+    return n === null ? fallback : n;
+  }
+
+  function formatSwarmReviewRounds(v) {
+    const n = coerceSwarmReviewRounds(v);
+    if (n === null) return String(v === undefined || v === null ? '' : v);
+    const loc = resolveEffectiveLocale(state.settings && state.settings.ui_language);
+    if (n === 0) return loc === 'ja' ? '0回 (スキップ)' : '0 (Skip)';
+    if (n === SWARM_REVIEW_ROUNDS_UNLIMITED) {
+      return loc === 'ja' ? '無制限 (指摘0まで)' : 'Unlimited (until 0 findings)';
+    }
+    if (loc === 'ja') return `${n}回`;
+    return `${n} ${n === 1 ? 'round' : 'rounds'}`;
+  }
+
+  function formatSwarmReviewRoundsShort(v) {
+    const n = coerceSwarmReviewRounds(v);
+    if (n === null) return '—';
+    if (n === 0) return '0';
+    if (n === SWARM_REVIEW_ROUNDS_UNLIMITED) return '∞';
+    return String(n);
+  }
+
+  function resolveSwarmReviewPolicy(settings, project, session) {
+    const g = settings && typeof settings === 'object' ? settings : {};
+    let plan = isValidSwarmReviewRounds(g.plan_swarm_review_rounds)
+      ? g.plan_swarm_review_rounds
+      : DEFAULT_PLAN_SWARM_REVIEW_ROUNDS;
+    let impl = isValidSwarmReviewRounds(g.impl_swarm_review_rounds)
+      ? g.impl_swarm_review_rounds
+      : DEFAULT_IMPL_SWARM_REVIEW_ROUNDS;
+    if (g.review_swarm_enabled === false) impl = 0;
+    let planSource = 'global';
+    let implSource = 'global';
+    const proj = project && typeof project === 'object' ? project : null;
+    if (proj) {
+      const pp = coerceSwarmReviewRounds(proj.plan_swarm_review_rounds);
+      if (pp !== null) { plan = pp; planSource = 'project'; }
+      const pi = coerceSwarmReviewRounds(proj.impl_swarm_review_rounds);
+      if (pi !== null) { impl = pi; implSource = 'project'; }
+    }
+    const sess = session && typeof session === 'object' ? session : null;
+    if (sess) {
+      const sp = coerceSwarmReviewRounds(sess.plan_swarm_review_rounds);
+      if (sp !== null) { plan = sp; planSource = 'session'; }
+      const si = coerceSwarmReviewRounds(sess.impl_swarm_review_rounds);
+      if (si !== null) { impl = si; implSource = 'session'; }
+    }
+    return {
+      plan_rounds: plan,
+      impl_rounds: impl,
+      planRounds: plan,
+      implRounds: impl,
+      plan_source: planSource,
+      impl_source: implSource,
+      planSource,
+      implSource
+    };
+  }
+
+  function renderSwarmReviewRoundsControlHTML(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const loc = resolveEffectiveLocale(state.settings && state.settings.ui_language);
+    const allowInherit = Boolean(o.allowInherit || o.inherit || o.allow_inherit);
+    const current = coerceSwarmReviewRounds(o.value);
+    const customActive = current !== null && current >= SWARM_REVIEW_ROUND_CUSTOM_MIN && current <= MAX_SWARM_REVIEW_ROUNDS;
+    const inheritedRaw = o.inheritedValue !== undefined ? o.inheritedValue : o.inheritValue;
+    const inheritedNum = coerceSwarmReviewRounds(inheritedRaw);
+    let inheritedLabel = o.inheritedLabel !== undefined ? o.inheritedLabel : o.inheritLabel;
+    if ((inheritedLabel === undefined || inheritedLabel === null || inheritedLabel === '') && inheritedNum !== null) {
+      inheritedLabel = formatSwarmReviewRounds(inheritedNum);
+    }
+    const inheritWord = loc === 'ja' ? '継承' : 'Inherit';
+    const customWord = loc === 'ja' ? 'カスタム' : 'Custom';
+    const controlId = o.id ? String(o.id) : '';
+    const action = String(o.action || 'swarm-rounds-set');
+    const extraAttrs = Object.assign({}, o.attrs && typeof o.attrs === 'object' ? o.attrs : {}, o.dataAttrs && typeof o.dataAttrs === 'object' ? o.dataAttrs : {});
+    const extraAttrPairs = [];
+    for (const key of Object.keys(extraAttrs)) {
+      const val = extraAttrs[key];
+      if (val === undefined || val === null || val === false) continue;
+      extraAttrPairs.push(`${esc(key)}="${esc(val === true ? '1' : val)}"`);
+    }
+
+    const groupClass = ['seg-group', 'swarm-rounds-seg'];
+    if (o.className) groupClass.push(String(o.className));
+    const groupAttrs = [];
+    groupAttrs.push(`class="${esc(groupClass.join(' '))}"`);
+    groupAttrs.push('role="radiogroup"');
+    if (controlId) groupAttrs.push(`id="${esc(controlId)}"`);
+    if (o.ariaLabel) groupAttrs.push(`aria-label="${esc(o.ariaLabel)}"`);
+    groupAttrs.push('data-swarm-rounds-control="1"');
+    if (o.scope) groupAttrs.push(`data-scope="${esc(o.scope)}"`);
+    if (o.kind) groupAttrs.push(`data-round-kind="${esc(o.kind)}"`);
+    if (o.field) groupAttrs.push(`data-field="${esc(o.field)}"`);
+    for (const pair of extraAttrPairs) groupAttrs.push(pair);
+
+    const renderButton = (val, label, ariaLabel, active) => {
+      const btnAttrs = [];
+      btnAttrs.push(`class="seg-btn${active ? ' active' : ''}"`);
+      btnAttrs.push('type="button"');
+      btnAttrs.push('role="radio"');
+      btnAttrs.push(`aria-checked="${active ? 'true' : 'false'}"`);
+      btnAttrs.push(`data-action="${esc(action)}"`);
+      btnAttrs.push(`data-val="${esc(val)}"`);
+      if (ariaLabel) {
+        btnAttrs.push(`aria-label="${esc(ariaLabel)}"`);
+        btnAttrs.push(`title="${esc(ariaLabel)}"`);
+      }
+      if (controlId) btnAttrs.push(`data-rounds-control="${esc(controlId)}"`);
+      if (o.disabled) btnAttrs.push('disabled');
+      for (const pair of extraAttrPairs) btnAttrs.push(pair);
+      return `<button ${btnAttrs.join(' ')}>${esc(label)}</button>`;
+    };
+
+    const buttons = [];
+    if (allowInherit) {
+      const inheritTitle = inheritedLabel ? `${inheritWord} (${inheritedLabel})` : inheritWord;
+      buttons.push(renderButton('', inheritWord, inheritTitle, current === null));
+    }
+    for (const preset of SWARM_REVIEW_ROUND_PRESETS) {
+      buttons.push(renderButton(String(preset), formatSwarmReviewRoundsShort(preset), formatSwarmReviewRounds(preset), current === preset));
+    }
+    buttons.push(renderButton('custom', customWord, customWord, customActive));
+
+    const groupHTML = `<div ${groupAttrs.join(' ')}>${buttons.join('')}</div>`;
+    const customVal = customActive ? String(current) : '';
+    const inputClass = ['field-input', 'swarm-rounds-custom'];
+    if (o.customInputClass) inputClass.push(String(o.customInputClass));
+    const inputAttrs = [];
+    inputAttrs.push('type="number"');
+    inputAttrs.push(`class="${esc(inputClass.join(' '))}"`);
+    if (o.customInputId) inputAttrs.push(`id="${esc(o.customInputId)}"`);
+    if (controlId) inputAttrs.push(`data-rounds-custom-for="${esc(controlId)}"`);
+    inputAttrs.push('min="0"');
+    inputAttrs.push(`max="${MAX_SWARM_REVIEW_ROUNDS}"`);
+    inputAttrs.push(`placeholder="${SWARM_REVIEW_ROUND_CUSTOM_MIN}-${MAX_SWARM_REVIEW_ROUNDS}"`);
+    inputAttrs.push('step="1"');
+    inputAttrs.push('inputmode="numeric"');
+    inputAttrs.push(`value="${esc(customVal)}"`);
+    if (o.ariaLabel) inputAttrs.push(`aria-label="${esc(o.ariaLabel)}"`);
+    if (o.disabled) inputAttrs.push('disabled');
+    if (o.customAttrs && typeof o.customAttrs === 'object') {
+      for (const key of Object.keys(o.customAttrs)) {
+        const val = o.customAttrs[key];
+        if (val === undefined || val === null || val === false) continue;
+        inputAttrs.push(`${esc(key)}="${esc(val === true ? '1' : val)}"`);
+      }
+    }
+    if (!customActive) inputAttrs.push('hidden');
+    return `${groupHTML}<input ${inputAttrs.join(' ')} />`;
+  }
+
+  function applySwarmReviewRoundsSegSelection(btn) {
+    if (!btn || typeof btn.closest !== 'function') return null;
+    const group = btn.closest('[data-swarm-rounds-control]');
+    if (!group) return null;
+    const radios = typeof group.querySelectorAll === 'function'
+      ? Array.from(group.querySelectorAll('[role="radio"]'))
+      : [];
+    for (const radio of radios) {
+      const active = radio === btn;
+      if (radio.classList && typeof radio.classList.toggle === 'function') radio.classList.toggle('active', active);
+      if (typeof radio.setAttribute === 'function') radio.setAttribute('aria-checked', active ? 'true' : 'false');
+    }
+    const controlId = String(group.id || '');
+    const customInput = controlId && typeof document !== 'undefined' && document && typeof document.getElementById === 'function'
+      ? document.getElementById(`${controlId}-custom`)
+      : null;
+    const isCustom = String(btn.dataset && btn.dataset.val !== undefined ? btn.dataset.val : '') === 'custom';
+    if (customInput) {
+      if (isCustom) {
+        customInput.hidden = false;
+        if (typeof customInput.removeAttribute === 'function') customInput.removeAttribute('hidden');
+        // Never pre-fill the custom input: a pre-filled value would make typing that same value
+        // a no-op, so no `change` event would fire and the selection would never save. Leave the
+        // value empty (placeholder hints the range) and focus it so the user types and commits.
+        if (typeof customInput.focus === 'function') customInput.focus();
+      } else {
+        customInput.hidden = true;
+        if (typeof customInput.setAttribute === 'function') customInput.setAttribute('hidden', '');
+      }
+    }
+    return group;
   }
 
   const DEFAULT_USER_SETTINGS = {
@@ -106,6 +314,8 @@
     auto_macro_synthesis: true,
     prune_idle_epochs: 0,
     review_swarm_enabled: true,
+    plan_swarm_review_rounds: DEFAULT_PLAN_SWARM_REVIEW_ROUNDS,
+    impl_swarm_review_rounds: DEFAULT_IMPL_SWARM_REVIEW_ROUNDS,
     auto_title_interval: DEFAULT_AUTO_TITLE_INTERVAL,
     feature_models: {},
     plugin_enabled: {}
@@ -176,6 +386,8 @@
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
         ? src.review_swarm_enabled
         : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      plan_swarm_review_rounds: normalizeSwarmReviewRounds(src.plan_swarm_review_rounds, DEFAULT_USER_SETTINGS.plan_swarm_review_rounds),
+      impl_swarm_review_rounds: normalizeSwarmReviewRounds(src.impl_swarm_review_rounds, DEFAULT_USER_SETTINGS.impl_swarm_review_rounds),
       auto_title_interval: typeof src.auto_title_interval === 'number' && Number.isInteger(src.auto_title_interval)
         ? src.auto_title_interval
         : DEFAULT_USER_SETTINGS.auto_title_interval,
@@ -270,6 +482,8 @@
       review_swarm_enabled: typeof src.review_swarm_enabled === 'boolean'
         ? src.review_swarm_enabled
         : DEFAULT_USER_SETTINGS.review_swarm_enabled,
+      plan_swarm_review_rounds: normalizeSwarmReviewRounds(src.plan_swarm_review_rounds, DEFAULT_USER_SETTINGS.plan_swarm_review_rounds),
+      impl_swarm_review_rounds: normalizeSwarmReviewRounds(src.impl_swarm_review_rounds, DEFAULT_USER_SETTINGS.impl_swarm_review_rounds),
       auto_title_interval: normalizeAutoTitleInterval(src.auto_title_interval),
       feature_models: {},
       plugin_enabled: {}
@@ -366,6 +580,11 @@
       'sidebar.status.locked': 'locked',
       'session.pinned_toast': 'Session pinned',
       'session.unpinned_toast': 'Session unpinned',
+      'session.rounds_btn': 'Swarm rounds',
+      'session.rounds_btn_aria': 'Swarm review rounds',
+      'session.rounds_title': 'SWARM REVIEW ROUNDS',
+      'session.rounds_plan_label': 'Plan Swarm',
+      'session.rounds_impl_label': 'Implementation Swarm',
       'chat.files': 'Files',
       'chat.workspace_files': 'Workspace files',
       'chat.ask': 'Ask',
@@ -591,6 +810,24 @@
       'settings.slot.readonly_badge': 'Read-only',
       'settings.review_swarm_enabled.label': 'Enable review swarm',
       'settings.review_swarm_enabled.desc': 'Allow multi-lens review swarms to run for review gates.',
+      'settings.swarm_rounds.plan.label': 'Plan Swarm review rounds',
+      'settings.swarm_rounds.plan.desc': 'Review rounds for planning Swarms. Stops early when 0 actionable findings remain. 0 skips review, -1 repeats until 0 findings.',
+      'settings.swarm_rounds.impl.label': 'Implementation Swarm review rounds',
+      'settings.swarm_rounds.impl.desc': 'Review rounds for implementation Swarms. Stops early when 0 actionable findings remain. 0 skips review, -1 repeats until 0 findings.',
+      'settings.swarm_rounds.invalid': 'Enter -1 (unlimited) or a whole number between 0 and 50.',
+      'settings.swarm_rounds.saved_toast': 'Swarm review rounds updated',
+      'settings.swarm_rounds.save_error': 'Failed to update Swarm review rounds',
+      'swarm_rounds.inherit': 'Inherit',
+      'swarm_rounds.custom': 'Custom…',
+      'swarm_rounds.source_global': 'Global',
+      'swarm_rounds.source_project': 'Project',
+      'swarm_rounds.source_session': 'Session',
+      'swarm_rounds.effective_summary': 'Plan: {plan} · Impl: {impl}',
+      'swarm_rounds.source_summary': 'Source: Plan {plan} · Impl {impl}',
+      'swarm_rounds.readonly_side': 'Side sessions are read-only; review rounds cannot be edited.',
+      'swarm_rounds.updated_toast': 'Session Swarm review rounds updated',
+      'swarm_rounds.invalid_toast': 'Enter -1 (unlimited) or a whole number between 0 and 50.',
+      'swarm_rounds.save_error_toast': 'Failed to update Swarm review rounds',
       'settings.theme.label': 'Theme',
       'settings.theme.desc': 'Color palette applied across the entire workspace.',
       'settings.theme.everforest-dark': 'Everforest Dark',
@@ -826,6 +1063,15 @@
       'projects.links_updated_toast': 'Default links updated',
       'projects.links_error': 'Failed to update default links',
       'projects.no_other_projects': 'No other projects available to link.',
+      'projects.rounds.plan_label': 'Plan Swarm review rounds',
+      'projects.rounds.impl_label': 'Implementation Swarm review rounds',
+      'projects.rounds.hint': 'Optional. Inherit follows global or session settings. 0 skips, -1 repeats until 0 findings.',
+      'projects.rounds.save_btn': 'Save rounds',
+      'projects.rounds.saved_toast': 'Project Swarm review rounds updated',
+      'projects.rounds.error_toast': 'Failed to update project Swarm review rounds',
+      'projects.rounds.badge_aria': 'Project Swarm review round overrides',
+      'projects.rounds.plan_badge': 'Plan: {val}',
+      'projects.rounds.impl_badge': 'Impl: {val}',
       'nav.tasks': 'Tasks',
       'nav.scheduled_tasks': 'Scheduled Tasks',
       'nav.knowledge': 'Knowledge',
@@ -1778,6 +2024,11 @@
       'sidebar.status.locked': 'ロック中',
       'session.pinned_toast': 'セッションをピン留めしました',
       'session.unpinned_toast': 'ピン留めを解除しました',
+      'session.rounds_btn': 'スウォーム回数',
+      'session.rounds_btn_aria': 'スウォームのレビュー回数',
+      'session.rounds_title': 'スウォームレビュー回数',
+      'session.rounds_plan_label': '計画スウォーム',
+      'session.rounds_impl_label': '実装スウォーム',
       'chat.files': 'ファイル',
       'chat.workspace_files': 'ワークスペースファイル',
       'chat.ask': 'Ask',
@@ -2003,6 +2254,24 @@
       'settings.slot.readonly_badge': '読み取り専用',
       'settings.review_swarm_enabled.label': 'レビュースウォームを有効化',
       'settings.review_swarm_enabled.desc': 'レビューゲートでマルチレンズのレビュースウォームを実行できるようにします。',
+      'settings.swarm_rounds.plan.label': '計画スウォームのレビュー回数',
+      'settings.swarm_rounds.plan.desc': '計画スウォームのレビュー回数。指摘が0件になった時点で早期終了します。0でスキップ、-1で指摘0まで無制限。',
+      'settings.swarm_rounds.impl.label': '実装スウォームのレビュー回数',
+      'settings.swarm_rounds.impl.desc': '実装スウォームのレビュー回数。指摘が0件になった時点で早期終了します。0でスキップ、-1で指摘0まで無制限。',
+      'settings.swarm_rounds.invalid': '-1（無制限）または 0〜50 の整数を入力してください。',
+      'settings.swarm_rounds.saved_toast': 'スウォームのレビュー回数を更新しました',
+      'settings.swarm_rounds.save_error': 'スウォームのレビュー回数の更新に失敗しました',
+      'swarm_rounds.inherit': '継承',
+      'swarm_rounds.custom': 'カスタム…',
+      'swarm_rounds.source_global': 'グローバル',
+      'swarm_rounds.source_project': 'プロジェクト',
+      'swarm_rounds.source_session': 'セッション',
+      'swarm_rounds.effective_summary': '計画: {plan} · 実装: {impl}',
+      'swarm_rounds.source_summary': '適用元: 計画 {plan} · 実装 {impl}',
+      'swarm_rounds.readonly_side': 'サイドセッションは参照専用のためレビュー回数を編集できません。',
+      'swarm_rounds.updated_toast': 'セッションのスウォームレビュー回数を更新しました',
+      'swarm_rounds.invalid_toast': '-1（無制限）または 0〜50 の整数を入力してください。',
+      'swarm_rounds.save_error_toast': 'スウォームレビュー回数の更新に失敗しました',
       'settings.theme.label': 'テーマ',
       'settings.theme.desc': 'ワークスペース全体に適用されるカラーパレット。',
       'settings.theme.everforest-dark': 'Everforest Dark',
@@ -2238,6 +2507,15 @@
       'projects.links_updated_toast': '既定リンクを更新しました',
       'projects.links_error': '既定リンクの更新に失敗しました',
       'projects.no_other_projects': 'リンク可能な他のプロジェクトがありません。',
+      'projects.rounds.plan_label': '計画スウォームのレビュー回数',
+      'projects.rounds.impl_label': '実装スウォームのレビュー回数',
+      'projects.rounds.hint': '任意。継承はグローバルまたはセッション設定に従います。0でスキップ、-1で指摘0まで無制限。',
+      'projects.rounds.save_btn': '回数を保存',
+      'projects.rounds.saved_toast': 'プロジェクトのスウォームレビュー回数を更新しました',
+      'projects.rounds.error_toast': 'プロジェクトのスウォームレビュー回数の更新に失敗しました',
+      'projects.rounds.badge_aria': 'プロジェクトのスウォームレビュー回数上書き',
+      'projects.rounds.plan_badge': '計画: {val}',
+      'projects.rounds.impl_badge': '実装: {val}',
       'nav.tasks': 'タスク',
       'nav.scheduled_tasks': '定期タスク',
       'nav.knowledge': 'ナレッジ',
@@ -3281,6 +3559,8 @@
     attachments: [],
     draftMode: 'act',
     draftUnattended: false,
+    draftPlanSwarmReviewRounds: null,
+    draftImplSwarmReviewRounds: null,
     defaultRoleModel: null,
     stopAllToken: null,
     stopAllArmedLabel: null,
@@ -6041,6 +6321,18 @@
     UI_PREFS_STORAGE_KEY,
     DEFAULT_AUTO_TITLE_INTERVAL,
     MAX_USER_AUTO_TITLE_INTERVAL,
+    SWARM_REVIEW_ROUNDS_UNLIMITED,
+    DEFAULT_PLAN_SWARM_REVIEW_ROUNDS,
+    DEFAULT_IMPL_SWARM_REVIEW_ROUNDS,
+    MAX_SWARM_REVIEW_ROUNDS,
+    SWARM_REVIEW_ROUND_PRESETS,
+    isValidSwarmReviewRounds,
+    normalizeSwarmReviewRounds,
+    formatSwarmReviewRounds,
+    formatSwarmReviewRoundsShort,
+    resolveSwarmReviewPolicy,
+    renderSwarmReviewRoundsControlHTML,
+    applySwarmReviewRoundsSegSelection,
     VALID_FEATURE_SLOTS,
     DEFAULT_USER_SETTINGS,
     I18N,

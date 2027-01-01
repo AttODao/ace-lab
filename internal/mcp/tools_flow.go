@@ -438,6 +438,7 @@ func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes 
 	state.mu.Lock()
 	ephemeral := state.EphemeralNoSessionRow
 	profile := state.Profile
+	sessionID := state.Policy.SessionID
 	state.mu.Unlock()
 	if ephemeral || !isOrchestratorPreset(profile) {
 		return "", false
@@ -445,12 +446,18 @@ func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes 
 	if !flowNodesHaveAgent(nodes) {
 		return "", false
 	}
+	pol := s.resolveSwarmReviewPolicy(sessionID)
+	if pol.PlanRounds == 0 {
+		return "", false
+	}
 	state.mu.Lock()
 	turnGen := state.ensureTurnGenLocked()
-	allowed := state.PlanSwarmGen == turnGen
-	if isAddNodes {
-		allowed = allowed || state.AgentFlowGen == turnGen || state.ReviewSwarmGen == turnGen
-	}
+	planGen := state.PlanSwarmGen
+	planClean := state.PlanSwarmClean
+	planRoundsCompleted := state.PlanSwarmRoundsCompleted
+	planLastActionable := state.PlanSwarmLastActionableCount
+	agentGen := state.AgentFlowGen
+	reviewGen := state.ReviewSwarmGen
 	worktreePath := state.Policy.WorktreePath
 	// A bounded follow-up exemption is only reachable once this session has really launched
 	// at least one kind="agent" flow; an exec-only flow or a main-session ace_edit can never
@@ -465,6 +472,23 @@ func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes 
 		}
 	}
 	state.mu.Unlock()
+
+	addNodesCredit := isAddNodes && (agentGen == turnGen || reviewGen == turnGen)
+	allowed := false
+	switch {
+	case pol.PlanRounds == 1:
+		allowed = planGen == turnGen || addNodesCredit
+	case pol.PlanRounds > 1:
+		allowed = (planGen == turnGen && (planClean || planRoundsCompleted >= pol.PlanRounds)) || addNodesCredit
+		if !allowed && planGen == turnGen && !planClean && planRoundsCompleted < pol.PlanRounds {
+			return fmt.Sprintf("%s: plan swarm review has completed %d/%d configured rounds with %d actionable findings; refine the plan and run another ace_swarm_start(preset=\"plan\" or preset=\"explore\") (stops early when 0 actionable findings remain)", toolName, planRoundsCompleted, pol.PlanRounds, planLastActionable), false
+		}
+	case pol.PlanRounds == config.SwarmReviewRoundsUnlimited:
+		allowed = (planGen == turnGen && planClean) || addNodesCredit
+		if !allowed && planGen == turnGen && !planClean {
+			return fmt.Sprintf("%s: unlimited plan swarm review requires refining the plan and running another ace_swarm_start(preset=\"plan\" or preset=\"explore\") until 0 actionable findings remain", toolName), false
+		}
+	}
 	if allowed {
 		return "", false
 	}
@@ -567,6 +591,7 @@ func recordFlowAgentCredit(state *SessionState, nodes []FlowNodeSpec, isAddNodes
 	defer state.mu.Unlock()
 	turnGen := state.ensureTurnGenLocked()
 	state.AgentFlowGen = turnGen
+	state.ReviewSwarmClean = false
 	burnSwarmRunIDLocked(state, state.PlanSwarmRunID)
 	state.PlanSwarmConsumed = true
 	if isAddNodes && state.ReviewSwarmGen == turnGen {

@@ -5,13 +5,13 @@ Status: normative single source of truth (SSOT). Machine-verified.
 ## CurrentSchemaVersion
 
 ```
-CurrentSchemaVersion = 13
+CurrentSchemaVersion = 14
 ```
 
-Declared once, in `internal/db/schema.go` (`const CurrentSchemaVersion = 13`). Every change to
+Declared once, in `internal/db/schema.go` (`const CurrentSchemaVersion = 14`). Every change to
 `core.db` DDL must append a new migration and bump this constant in the same change.
 
-## Migration Ledger (`v1`..`v13`)
+## Migration Ledger (`v1`..`v14`)
 
 Applied in order by `applyMigrations` (`internal/db/db.go`), each inside one transaction, each
 recorded in `schema_migrations(version, applied_at)`. A migration whose `version` row already
@@ -32,6 +32,7 @@ exists is skipped, so migrations must be idempotent on replay.
 | v11 | `0011_session_create_idempotency` | Creates `session_create_idempotency` with `idx_session_create_idempotency_session` and `idx_session_create_idempotency_hash_created`. |
 | v12 | `0012_blob_refs_ops_runs_and_fts_norm` | Creates `blob_refs` (normalized CAS reference ledger), `session_project_tokens` (relational project ownership), and `event_short_tokens` (1-2 rune search tokens) with their indexes and maintenance triggers; backfills all three from existing rows, blanks the denormalized `events_fts.title` and `events_fts.project_tokens` columns, and records one migration row. |
 | v13 | `0013_session_pin` | Adds the nullable `sessions.pinned_at INTEGER` column (Unix seconds, `NULL` = unpinned) guarded by `hasTableColumnTx`, so replayed runs are no-ops and every existing session row stays unpinned. |
+| v14 | `0014_swarm_review_rounds` | Idempotently adds nullable `projects.plan_swarm_review_rounds INTEGER`, `projects.impl_swarm_review_rounds INTEGER`, `sessions.plan_swarm_review_rounds INTEGER`, and `sessions.impl_swarm_review_rounds INTEGER` (each guarded by `hasTableColumnTx`, `NULL` = inherit parent scope, `0` = disabled, `-1` = unlimited, `1..50` = finite cap), so replayed runs are no-ops and every existing row stays `NULL` = inherit. |
 
 ## `core.db` Table Ledger
 
@@ -42,8 +43,8 @@ tables (`events_fts_data`, `events_fts_idx`, `events_fts_content`, `events_fts_d
 | Table | Introduced | Notes |
 | --- | --- | --- |
 | `schema_migrations` | pre-v1 | Bookkeeping table created by `applyMigrations` before any migration runs; `version INTEGER PRIMARY KEY`, `applied_at INTEGER NOT NULL`. Not a domain table. |
-| `projects` | v1 | Project registry; `monogram` unique, `root_path`, `capability_tags` JSON, `accent_token`, `pinned_rank`. v6 adds `default_linked_project_ids`. |
-| `sessions` | v1 | Session ledger with attention state, worktree path, project binding; v2 adds `effort`; v13 adds nullable `pinned_at INTEGER` (Unix seconds, `NULL` = unpinned; archiving a session clears it; auto-archiving skips pinned rows via `pinned_at IS NULL OR pinned_at <= 0`). |
+| `projects` | v1 | Project registry; `monogram` unique, `root_path`, `capability_tags` JSON, `accent_token`, `pinned_rank`. v6 adds `default_linked_project_ids`. v14 adds nullable `plan_swarm_review_rounds INTEGER` and `impl_swarm_review_rounds INTEGER` (`NULL` = inherit global scope, `0` = disabled, `-1` = unlimited, `1..50` = finite cap). |
+| `sessions` | v1 | Session ledger with attention state, worktree path, project binding; v2 adds `effort`; v13 adds nullable `pinned_at INTEGER` (Unix seconds, `NULL` = unpinned; archiving a session clears it; auto-archiving skips pinned rows via `pinned_at IS NULL OR pinned_at <= 0`); v14 adds nullable `plan_swarm_review_rounds INTEGER` and `impl_swarm_review_rounds INTEGER` per-session overrides (`NULL` = inherit project/global scope, `0` = disabled, `-1` = unlimited, `1..50` = finite cap). |
 | `attachments` | v1 | CAS blob metadata: `sha256` primary key, `mime_type`, `byte_size`, `compression`, `storage_rel_path`, `created_at`. |
 | `checkpoints` | v1 | Per-turn workspace checkpoints, `PRIMARY KEY (session_id, turn_seq)`; carries `visual_manifest_sha256` and `evidence_blob_hashes_json`. |
 | `handoff_cards` | v1 | Human-intervention cards with status constrained to `pending`, `answered`, `expired`, or `canceled`; index `idx_handoff_cards_session_status`. |

@@ -2187,12 +2187,12 @@ func (c *daemonFlowController) projectByID(id string) (config.ProjectConfig, boo
 	if c.store != nil {
 		var p config.ProjectConfig
 		var tagsJSON string
-		var pinned sql.NullInt64
+		var pinned, planRounds, implRounds sql.NullInt64
 		err := c.store.Reader().QueryRowContext(
 			context.Background(),
-			`SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank FROM projects WHERE id = ?;`,
+			`SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, plan_swarm_review_rounds, impl_swarm_review_rounds FROM projects WHERE id = ?;`,
 			id,
-		).Scan(&p.ID, &p.Monogram, &p.CategoryGlyph, &p.DisplayName, &p.RootPath, &tagsJSON, &p.AccentToken, &pinned)
+		).Scan(&p.ID, &p.Monogram, &p.CategoryGlyph, &p.DisplayName, &p.RootPath, &tagsJSON, &p.AccentToken, &pinned, &planRounds, &implRounds)
 		if err == nil {
 			if tagsJSON != "" {
 				if jerr := json.Unmarshal([]byte(tagsJSON), &p.CapabilityTags); jerr != nil {
@@ -2205,6 +2205,14 @@ func (c *daemonFlowController) projectByID(id string) (config.ProjectConfig, boo
 			if pinned.Valid {
 				v := int(pinned.Int64)
 				p.PinnedRank = &v
+			}
+			if planRounds.Valid {
+				v := int(planRounds.Int64)
+				p.PlanSwarmReviewRounds = &v
+			}
+			if implRounds.Valid {
+				v := int(implRounds.Int64)
+				p.ImplSwarmReviewRounds = &v
 			}
 			return p, true
 		}

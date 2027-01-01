@@ -190,6 +190,39 @@
         hdrTitle.textContent = typeof AceLab.t === 'function' ? AceLab.t('chat.select_session') : 'Select or create a session';
       }
     }
+    const roundsBtn = el('session-rounds-btn');
+    if (roundsBtn) {
+      const sess = activeSessionObj();
+      const hasDraft = Boolean(state.draft);
+      const noTarget = !sess && !hasDraft;
+      const side = Boolean(sess && typeof AceLab.isSideSessionObj === 'function' && AceLab.isSideSessionObj(sess));
+      roundsBtn.hidden = noTarget || side;
+      if (!noTarget && !side) {
+        const pid = sess ? (sess.primary_project_id || null) : (state.draft ? state.draft.primary_project_id : null);
+        const project = pid && typeof AceLab.projectByID === 'function' ? AceLab.projectByID(pid) : null;
+        const overrideTarget = sess || {
+          plan_swarm_review_rounds: state.draftPlanSwarmReviewRounds,
+          impl_swarm_review_rounds: state.draftImplSwarmReviewRounds
+        };
+        const pol = typeof AceLab.resolveSwarmReviewPolicy === 'function'
+          ? AceLab.resolveSwarmReviewPolicy(state.settings, project, overrideTarget)
+          : null;
+        const shortFn = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+          ? AceLab.formatSwarmReviewRoundsShort
+          : (v) => String(v);
+        const badge = el('session-rounds-badge');
+        if (badge && pol) {
+          badge.textContent = `${shortFn(pol.plan_rounds)}·${shortFn(pol.impl_rounds)}`;
+        }
+        const label = typeof AceLab.t === 'function'
+          ? AceLab.t('session.rounds_btn_aria')
+          : 'Swarm review rounds';
+        if (typeof roundsBtn.setAttribute === 'function') {
+          roundsBtn.setAttribute('aria-label', label);
+          roundsBtn.setAttribute('title', label);
+        }
+      }
+    }
   }
 
   function isChatPinnedToBottom() {
@@ -2507,6 +2540,8 @@
     const targetKey = sendingSid || '';
     const draftModeSnap = state.draftMode;
     const draftUnattSnap = state.draftUnattended;
+    const draftPlanRoundsSnap = state.draftPlanSwarmReviewRounds;
+    const draftImplRoundsSnap = state.draftImplSwarmReviewRounds;
 
     // Clear composer text, attachments, and persisted prompt buffer synchronously at T+0ms.
     if (explicitText === undefined) {
@@ -2584,6 +2619,8 @@
         if (sendingDraft.model_id) basePayload.model_id = sendingDraft.model_id;
         if (sendingDraft.engine_id) basePayload.engine_id = sendingDraft.engine_id;
         if (sendingDraft.behavior_profile_id) basePayload.behavior_profile_id = sendingDraft.behavior_profile_id;
+        if (draftPlanRoundsSnap !== null && draftPlanRoundsSnap !== undefined) basePayload.plan_swarm_review_rounds = draftPlanRoundsSnap;
+        if (draftImplRoundsSnap !== null && draftImplRoundsSnap !== undefined) basePayload.impl_swarm_review_rounds = draftImplRoundsSnap;
         if (attHashes.length > 0) basePayload.attachment_hashes = attHashes;
 
         if (typeof AceLab.cancelPendingPromptDraftSync === 'function') {

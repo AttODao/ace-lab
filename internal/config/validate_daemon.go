@@ -530,6 +530,12 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		default:
 			return fmt.Errorf("%w: projects[%d].accent_token %q invalid", ErrInvalidConfig, i, p.AccentToken)
 		}
+		if p.PlanSwarmReviewRounds != nil && !IsValidSwarmReviewRounds(*p.PlanSwarmReviewRounds) {
+			return fmt.Errorf("%w: projects[%d].plan_swarm_review_rounds must be -1 or 0..%d, got %d", ErrInvalidConfig, i, MaxSwarmReviewRounds, *p.PlanSwarmReviewRounds)
+		}
+		if p.ImplSwarmReviewRounds != nil && !IsValidSwarmReviewRounds(*p.ImplSwarmReviewRounds) {
+			return fmt.Errorf("%w: projects[%d].impl_swarm_review_rounds must be -1 or 0..%d, got %d", ErrInvalidConfig, i, MaxSwarmReviewRounds, *p.ImplSwarmReviewRounds)
+		}
 	}
 
 	jobIDs := make(map[string]bool, len(cfg.ScheduledJobs))

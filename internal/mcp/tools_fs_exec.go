@@ -460,6 +460,9 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 			}
 			state.EditedFiles[canon] = true
 		}
+		// A post-review edit invalidates the clean review state so the updated diff can be
+		// reviewed again, while keeping ReviewSwarmRoundsCompleted for the round budget.
+		state.ReviewSwarmClean = false
 	}
 
 	withLock := func(fn func() error) error {

@@ -10936,3 +10936,307 @@ func TestExtractHumanUnlockGuidanceAcceptsBothUnlockCopyPrefixes(t *testing.T) {
 		})
 	}
 }
+
+// implSwarmRoundsTestCase drives one runTwoStageReview invocation with a scripted 2-stage
+// reviewer (Stage 2 fails with findingsFor(round) when non-empty) and a scripted lens-only
+// review swarm, pinning the configurable implementation Swarm review round policy
+// (0 = skip/disabled, 1..50 = finite cap, -1 = unlimited) plus the mandatory early stop on
+// zero actionable findings.
+type implSwarmRoundsTestCase struct {
+	name              string
+	override          *int
+	globalImpl        *int
+	globalSwarmOff    bool
+	findingsFor       func(round int) []string
+	cancelContext     bool
+	wantVerdict       string
+	wantBlocked       bool
+	wantErrIs         error
+	wantRounds        int
+	wantAutoReturns   int
+	wantSwarmLaunches int
+}
+
+func runImplSwarmRoundsCase(t *testing.T, tc implSwarmRoundsTestCase) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if tc.cancelContext {
+		cancel()
+	}
+	swarm := &swarmReviewScript{fn: func(context.Context, SwarmReviewRequest, int) (SwarmReviewResult, error) {
+		return SwarmReviewResult{RunID: "swarm-run", Status: "completed", Summary: "no verified candidates"}, nil
+	}}
+	rev := &scriptedReviewer{handler: func(rr ReviewerRequest) (ReviewerResponse, error) {
+		if rr.Stage == 2 && tc.findingsFor != nil {
+			if findings := tc.findingsFor(rr.Round); len(findings) > 0 {
+				return ReviewerResponse{Verdict: "fail", Findings: findings}, nil
+			}
+		}
+		return ReviewerResponse{Verdict: "pass"}, nil
+	}}
+	opts := []GateOption{WithGateReviewer(rev), WithSwarmReviewer(swarm)}
+	if tc.globalImpl != nil || tc.globalSwarmOff {
+		settings := config.DefaultUserSettings()
+		if tc.globalImpl != nil {
+			settings.ImplSwarmReviewRounds = *tc.globalImpl
+		}
+		if tc.globalSwarmOff {
+			settings.ReviewSwarmEnabled = false
+		}
+		opts = append(opts, WithSettingsProvider(func() config.UserSettings { return settings }))
+	}
+	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), opts...)
+	autoReturns := 0
+	req := GateRunRequest{
+		SessionID: "s-impl-rounds", TurnSeq: 1, WorktreePath: t.TempDir(),
+		ChangedFiles: []string{"internal/gate/reviewer.go"}, ChangedLines: 200,
+		ImplSwarmReviewRounds: tc.override,
+		AutoReturnFn: func(context.Context, string, int, []string) error {
+			autoReturns++
+			return nil
+		},
+	}
+	rv, blocked, err := gr.runTwoStageReview(ctx, req)
+	if rv.Verdict != tc.wantVerdict {
+		t.Fatalf("runTwoStageReview verdict = %q, want %q (err=%v)", rv.Verdict, tc.wantVerdict, err)
+	}
+	if blocked != tc.wantBlocked {
+		t.Fatalf("runTwoStageReview blocked = %t, want %t (err=%v)", blocked, tc.wantBlocked, err)
+	}
+	switch {
+	case tc.wantErrIs == nil && err != nil:
+		t.Fatalf("runTwoStageReview err = %v, want nil", err)
+	case tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs):
+		t.Fatalf("runTwoStageReview err = %v, want %v", err, tc.wantErrIs)
+	}
+	if rv.Rounds != tc.wantRounds {
+		t.Fatalf("runTwoStageReview rounds = %d, want %d", rv.Rounds, tc.wantRounds)
+	}
+	if autoReturns != tc.wantAutoReturns {
+		t.Fatalf("AutoReturnFn calls = %d, want %d", autoReturns, tc.wantAutoReturns)
+	}
+	if got := swarm.callCount(); got != tc.wantSwarmLaunches {
+		t.Fatalf("swarm launches = %d, want %d", got, tc.wantSwarmLaunches)
+	}
+}
+
+// TestImplSwarmReviewRoundsPolicy pins the finite implementation Swarm review round budgets
+// (0 = no swarm launches, 1..50 = strict swarm launch cap) and the early stop on zero findings.
+func TestImplSwarmReviewRoundsPolicy(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	zero, one, three := intPtr(0), intPtr(1), intPtr(3)
+	failRound0 := func(round int) []string {
+		if round == 0 {
+			return []string{"P1: Guard must reject an empty worktree path"}
+		}
+		return nil
+	}
+	failAlways := func(round int) []string {
+		return []string{fmt.Sprintf("P1: round %d still has the unfixed guard", round)}
+	}
+	cases := []implSwarmRoundsTestCase{
+		{
+			name: "impl_rounds_0_via_request_launches_no_swarm", override: zero,
+			findingsFor: failRound0,
+			wantVerdict: "pass", wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 0,
+		},
+		{
+			name: "impl_rounds_0_via_global_settings_launches_no_swarm", globalImpl: zero,
+			findingsFor: failRound0,
+			wantVerdict: "pass", wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 0,
+		},
+		{
+			name: "impl_rounds_0_request_override_beats_enabled_global", override: zero, globalImpl: one,
+			findingsFor: failRound0,
+			wantVerdict: "pass", wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 0,
+		},
+		{
+			name: "review_swarm_enabled_false_launches_no_swarm", globalSwarmOff: true,
+			findingsFor: failRound0,
+			wantVerdict: "pass", wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 0,
+		},
+		{
+			name: "impl_rounds_1_caps_swarm_at_one_and_passes_after_repair", override: one,
+			findingsFor: failRound0,
+			wantVerdict: "pass", wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 1,
+		},
+		{
+			name: "impl_rounds_1_early_stops_when_round_0_has_no_findings", override: one,
+			wantVerdict: "pass", wantRounds: 0, wantAutoReturns: 0, wantSwarmLaunches: 1,
+		},
+		{
+			name: "impl_rounds_1_strictly_caps_swarm_when_findings_persist", override: one,
+			findingsFor: failAlways,
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 1,
+		},
+		{
+			name: "impl_rounds_3_runs_all_three_swarm_rounds_when_findings_persist", override: three,
+			findingsFor: failAlways,
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds: 3, wantAutoReturns: 3, wantSwarmLaunches: 3,
+		},
+		{
+			name: "impl_rounds_3_early_stops_when_round_1_clears_findings", override: three,
+			findingsFor: failRound0,
+			wantVerdict: "pass", wantRounds: 1, wantAutoReturns: 1, wantSwarmLaunches: 2,
+		},
+		{
+			name:        "default_rounds_without_override_or_settings",
+			findingsFor: failAlways,
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds: 2, wantAutoReturns: 2, wantSwarmLaunches: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { runImplSwarmRoundsCase(t, tc) })
+	}
+}
+
+// TestImplSwarmReviewRoundsUnlimited pins the -1 (unlimited) implementation Swarm review
+// policy: it keeps repairing until zero actionable findings, always early stops on a clean
+// round, and still terminates safely on stagnant findings or context cancellation.
+func TestImplSwarmReviewRoundsUnlimited(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	unlimited := intPtr(config.SwarmReviewRoundsUnlimited)
+	for _, tc := range []implSwarmRoundsTestCase{
+		{
+			name: "converges_after_four_distinct_finding_rounds", override: unlimited,
+			findingsFor: func(round int) []string {
+				if round >= 4 {
+					return nil
+				}
+				return []string{fmt.Sprintf("P1: round %d unfixed guard", round)}
+			},
+			wantVerdict: "pass", wantRounds: 4, wantAutoReturns: 4, wantSwarmLaunches: 5,
+		},
+		{
+			name: "early_stops_on_clean_round_0", override: unlimited,
+			wantVerdict: "pass", wantRounds: 0, wantAutoReturns: 0, wantSwarmLaunches: 1,
+		},
+		{
+			name: "stagnant_finding_set_blocks_after_three_identical_rounds", override: unlimited,
+			findingsFor: func(int) []string { return []string{"P1: unfixable guard"} },
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds: 2, wantAutoReturns: 2, wantSwarmLaunches: 3,
+		},
+		{
+			name: "stagnant_detection_ignores_finding_order", override: unlimited,
+			findingsFor: func(round int) []string {
+				if round%2 == 0 {
+					return []string{"P1: alpha guard", "P1: beta guard"}
+				}
+				return []string{"P1: beta guard", "P1: alpha guard"}
+			},
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds: 2, wantAutoReturns: 2, wantSwarmLaunches: 3,
+		},
+		{
+			// A 2-cycle oscillation (A -> B -> A -> B -> A) never repeats a finding set in
+			// consecutive rounds, so stagnation must be tracked cumulatively per signature.
+			name: "two_cycle_oscillation_blocks_after_three_identical_sets", override: unlimited,
+			findingsFor: func(round int) []string {
+				if round%2 == 0 {
+					return []string{"P1: alpha guard"}
+				}
+				return []string{"P1: beta guard"}
+			},
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds: 4, wantAutoReturns: 4, wantSwarmLaunches: 5,
+		},
+		{
+			// Every round reports a brand-new finding, so stagnation never fires; the hard
+			// circuit breaker caps the loop at unlimitedCircuitBreakerRounds rounds.
+			name: "distinct_findings_hit_circuit_breaker_cap", override: unlimited,
+			findingsFor: func(round int) []string {
+				return []string{fmt.Sprintf("P1: distinct finding %d", round)}
+			},
+			wantVerdict: "fail", wantBlocked: true, wantErrIs: ErrReviewerBlocked,
+			wantRounds:        config.MaxSwarmReviewRounds - 1,
+			wantAutoReturns:   config.MaxSwarmReviewRounds - 1,
+			wantSwarmLaunches: config.MaxSwarmReviewRounds,
+		},
+		{
+			name: "context_cancellation_terminates_immediately", override: unlimited,
+			findingsFor:   func(int) []string { return []string{"P1: unfixable guard"} },
+			cancelContext: true,
+			wantVerdict:   "fail", wantBlocked: false, wantErrIs: context.Canceled,
+			wantRounds: 0, wantAutoReturns: 0, wantSwarmLaunches: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) { runImplSwarmRoundsCase(t, tc) })
+	}
+}
+
+// TestImplSwarmReviewRoundsDisabledNeverStampsReusedSwarm pins the implRounds == 0 guard:
+// when Swarm review rounds are disabled, a previously completed review swarm run id must
+// never be reused/stamped onto the verdict record and no review swarm may be launched.
+func TestImplSwarmReviewRoundsDisabledNeverStampsReusedSwarm(t *testing.T) {
+	ctx := context.Background()
+	swarm := &swarmReviewScript{fn: func(context.Context, SwarmReviewRequest, int) (SwarmReviewResult, error) {
+		return SwarmReviewResult{RunID: "fresh-run-9", Status: "completed", Summary: "fresh lens swarm"}, nil
+	}}
+	rev := &scriptedReviewer{handler: func(ReviewerRequest) (ReviewerResponse, error) {
+		return ReviewerResponse{Verdict: "pass"}, nil
+	}}
+	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGateReviewer(rev),
+		WithSwarmReviewer(swarm), WithSettingsProvider(func() config.UserSettings { return config.DefaultUserSettings() }))
+	zero := 0
+	req := GateRunRequest{
+		SessionID: "s-impl-rounds-zero", TurnSeq: 1, WorktreePath: t.TempDir(),
+		ChangedFiles: []string{"internal/gate/reviewer.go"}, ChangedLines: 200,
+		ImplSwarmReviewRounds:      &zero,
+		CompletedReviewSwarmRunID:  "completed-run-7",
+		CompletedReviewFingerprint: "fp-match",
+		DeltaSnapshot:              &ship.WorktreeDeltaSnapshot{WorkspaceFingerprint: "fp-match"},
+	}
+	rv, blocked, err := gr.runTwoStageReview(ctx, req)
+	if err != nil || blocked || rv.Verdict != "pass" {
+		t.Fatalf("runTwoStageReview = (verdict=%q, blocked=%t, err=%v), want pass/false/nil", rv.Verdict, blocked, err)
+	}
+	if rv.SwarmRunID != "" || rv.SwarmSummary != "" {
+		t.Fatalf("SwarmRunID/SwarmSummary = (%q, %q), want empty when review rounds are disabled", rv.SwarmRunID, rv.SwarmSummary)
+	}
+	if got := swarm.callCount(); got != 0 {
+		t.Fatalf("SwarmReviewRunner calls = %d, want 0 when review rounds are disabled", got)
+	}
+}
+
+// TestEffectiveImplReviewRoundsResolution pins the resolution order of the implementation
+// Swarm review round budget: valid request override > settingsProvider() policy > default.
+func TestEffectiveImplReviewRoundsResolution(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	providerWith := func(mut func(*config.UserSettings)) func() config.UserSettings {
+		return func() config.UserSettings {
+			settings := config.DefaultUserSettings()
+			if mut != nil {
+				mut(&settings)
+			}
+			return settings
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		provider func() config.UserSettings
+		override *int
+		want     int
+	}{
+		{"no_provider_no_override_defaults_to_two", nil, nil, config.DefaultImplSwarmReviewRounds},
+		{"no_provider_valid_override_wins", nil, intPtr(4), 4},
+		{"no_provider_unlimited_override_wins", nil, intPtr(-1), -1},
+		{"no_provider_invalid_override_falls_back_to_default", nil, intPtr(config.MaxSwarmReviewRounds + 1), config.DefaultImplSwarmReviewRounds},
+		{"provider_default_settings_resolves_default", providerWith(nil), nil, config.DefaultImplSwarmReviewRounds},
+		{"provider_global_impl_rounds_wins", providerWith(func(s *config.UserSettings) { s.ImplSwarmReviewRounds = 5 }), nil, 5},
+		{"provider_global_unlimited_rounds_wins", providerWith(func(s *config.UserSettings) { s.ImplSwarmReviewRounds = -1 }), nil, -1},
+		{"provider_review_swarm_disabled_resolves_zero", providerWith(func(s *config.UserSettings) { s.ReviewSwarmEnabled = false }), nil, 0},
+		{"override_beats_provider", providerWith(func(s *config.UserSettings) { s.ImplSwarmReviewRounds = 5 }), intPtr(0), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gr := &GateRunner{settingsProvider: tc.provider}
+			if got := gr.effectiveImplReviewRounds(GateRunRequest{ImplSwarmReviewRounds: tc.override}); got != tc.want {
+				t.Fatalf("effectiveImplReviewRounds = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

@@ -500,3 +500,42 @@ Three explicit refinement blocks sit alongside the existing breakpoints in `app.
 All of these coexist with the Tier-1 invariants verified by `internal/web/web_test.go`: exactly 28
 `:root` tokens, 6 themes, the full WCAG contrast and font-size floors, the 5-slot bottom nav, zero
 native `<select>`, zero inline `onclick=`, and zero `cloneNode` calls.
+
+## 14. Swarm Review Rounds Controls (Global Settings / Projects Modal / Chat Session Popover)
+
+Planning and implementation Swarm review rounds are editable from three surfaces, each backed by
+the same value domain (`-1` = unlimited, `0` = skip/disabled, `1..50` = finite cap with mandatory
+early stop on `0` actionable findings) and inheritance chain (`session > project > global`). All
+three controls obey the borderless and zero-native-`<select>` invariants: they are
+`role="radiogroup"` segmented button groups rendered by
+`AceLab.renderSwarmReviewRoundsControlHTML` (`.seg-group.swarm-rounds-seg` +
+`role="radio"` `.seg-btn`, `data-action="..."`, `data-val="..."`) with a compact
+`<input type="number" min="0" max="50">` (`.swarm-rounds-custom`) revealed for custom values,
+and zero inline `onclick=` handlers, never a native `<select>`.
+
+- **Global Settings (`#view-settings`, behavior section)** — two controls, one for
+  `plan_swarm_review_rounds` (default `1`) and one for `impl_swarm_review_rounds` (default `2`),
+  rendered alongside the `review_swarm_enabled` switch. Segmented options: `0`, `1`, `2`, `3`,
+  `Custom` (revealing the numeric input accepting `0..50`), and `∞` (`Unlimited`, `-1`).
+  Selecting a preset issues `PATCH /api/v1/settings` with the integer value; committing the custom
+  input (`change` / `Enter`) does the same; a `422` response surfaces an error toast and leaves
+  the persisted value untouched.
+- **Projects modal** — per-project overrides for both fields rendered next to the accent / category
+  segmented pickers. Each control adds an **`Inherit`** option (the default, persisted as `null`),
+  followed by `0`, `1`, `2`, `3`, `Custom` (`0..50`), and `∞` (`Unlimited`, `-1`). Segmented
+  selection is wired through `data-action="project-rounds-seg"`; `Save rounds` persists via
+  `PATCH /api/v1/projects/{id}` with `null` for `Inherit` or the integer value, and the modal
+  reflects the server-returned project payload after save.
+- **Chat session popover** — per-session overrides for both fields in the session popover
+  (`js/menus.js`) next to the session actions, using the same `Inherit` (`null`) + `0` + `1` + `2`
+  + `3` + `Custom` (`0..50`) + `∞` (`Unlimited`) segmented option set
+  (`data-action="session-rounds-seg"`). Selecting a preset calls `PATCH /api/v1/sessions/{id}`
+  with `plan_swarm_review_rounds` / `impl_swarm_review_rounds`; committing the custom input
+  (`change` / `Enter`) does the same; the popover displays the resolved
+  `effective_plan_swarm_review_rounds` / `effective_impl_swarm_review_rounds` from the session
+  payload and shows `Inherit` when the stored override is `null`. Side sessions hide these
+  controls (the server rejects side-session overrides with `422`).
+- **i18n parity (`en` / `ja`)** — every label, option (`Inherit`, `Custom`, `Unlimited`,
+  `0`/`1`/`2`/`3`/`∞`), helper description, validation message, and resolved effective-value
+  suffix exists 1:1 in both `AceLab.I18N.en` and `AceLab.I18N.ja`; runtime-rendered strings use
+  `tr(key, en, ja)` so switching `ui_language` re-localizes all three surfaces without a reload.

@@ -81,6 +81,11 @@ type GateRunRequest struct {
 	CompletedReviewSwarmRunID  string
 	CompletedReviewFingerprint string
 	DeltaSnapshot              *ship.WorktreeDeltaSnapshot
+	// ImplSwarmReviewRounds optionally overrides the resolved implementation Swarm review
+	// round policy (0 = skip swarms, 1..50 = finite cap, -1 = unlimited until zero findings).
+	// nil falls back to the settingsProvider()-resolved policy, or
+	// config.DefaultImplSwarmReviewRounds when no settings provider is wired.
+	ImplSwarmReviewRounds *int
 }
 
 // GateRunResult summarizes the complete Tier 4 gate evaluation.

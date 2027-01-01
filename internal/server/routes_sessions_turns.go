@@ -2451,6 +2451,8 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 				turnReq.EffortOverride = acp.EscalateEffortLevel(effectiveEffort)
 			}
+			pol := s.ResolveSessionSwarmReviewPolicy(curRow.ID)
+			turnReq.SwarmReviewPolicy = &pol
 			res, terr := s.acp.RunTurn(turnCtx, turnReq)
 			nowUnix := s.clock.Now().Unix()
 			if terr != nil {

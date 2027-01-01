@@ -108,6 +108,11 @@ type ParentContextProvider interface {
 	InspectParentContext(ctx context.Context, req ParentContextRequest) (any, error)
 }
 
+// SwarmReviewPolicyProvider resolves the effective plan/implementation Swarm review
+// round policy for a session ID. It is injected by higher layers so internal/mcp never
+// imports internal/server or internal/db for settings resolution.
+type SwarmReviewPolicyProvider func(sessionID string) config.SwarmReviewPolicy
+
 // SessionState holds mutable per-session MCP runtime state guarded by a mutex.
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
 // without holding mu across disk I/O or git locks.
@@ -160,10 +165,24 @@ type SessionState struct {
 	PlanSwarmCarriedOnce bool
 	// PlanSwarmRunID is the run ID of the swarm that issued PlanSwarmGen.
 	PlanSwarmRunID string
+	// PlanSwarmRoundsCompleted counts terminal plan/explore swarm rounds booked this turn.
+	PlanSwarmRoundsCompleted int
+	// PlanSwarmLastActionableCount is the actionable finding count from the last terminal
+	// plan/explore swarm digest, or -1 when unknown.
+	PlanSwarmLastActionableCount int
+	// PlanSwarmClean records that the last terminal plan/explore round had 0 actionable findings.
+	PlanSwarmClean bool
 	// ReviewSwarmGen is the TurnGen of the last review/final_review swarm credit issued this session.
 	ReviewSwarmGen int
 	// ReviewSwarmRunID is the run ID of the swarm that issued ReviewSwarmGen.
 	ReviewSwarmRunID string
+	// ReviewSwarmRoundsCompleted counts terminal review/final_review swarm rounds booked this turn.
+	ReviewSwarmRoundsCompleted int
+	// ReviewSwarmLastActionableCount is the actionable finding count from the last terminal
+	// review swarm digest, or -1 when unknown.
+	ReviewSwarmLastActionableCount int
+	// ReviewSwarmClean records that the last terminal review round had 0 actionable findings.
+	ReviewSwarmClean bool
 	// CreditedSwarmRunIDs records every run ID that already granted a plan/review credit
 	// this session so a later ace_swarm_wait cannot replay it for a second credit.
 	CreditedSwarmRunIDs map[string]bool
@@ -245,6 +264,16 @@ func WithSwarmController(sc SwarmController) Option {
 		if err := s.registerSwarmTools(); err != nil {
 			s.extraToolErrs = append(s.extraToolErrs, err)
 		}
+	}
+}
+
+// WithSwarmReviewPolicyProvider wires the Swarm review round policy resolver. When nil,
+// resolveSwarmReviewPolicy falls back to the config defaults (plan 1, impl 2).
+func WithSwarmReviewPolicyProvider(fn SwarmReviewPolicyProvider) Option {
+	return func(s *Server) {
+		s.mu.Lock()
+		s.swarmReviewPolicyProvider = fn
+		s.mu.Unlock()
 	}
 }
 
@@ -465,8 +494,9 @@ type Server struct {
 	rtkBin             string
 	rtkBinSet          bool
 
-	mu       sync.RWMutex
-	sessions map[string]*registeredSession
+	mu                        sync.RWMutex
+	swarmReviewPolicyProvider SwarmReviewPolicyProvider
+	sessions                  map[string]*registeredSession
 }
 
 // NewServer constructs a built-in "ace" MCP server.
@@ -487,6 +517,14 @@ func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, o
 		}
 	}
 	return s
+}
+
+// SetSwarmReviewPolicyProvider attaches or updates the Swarm review round policy resolver
+// after Server construction. It is safe for concurrent use.
+func (s *Server) SetSwarmReviewPolicyProvider(fn SwarmReviewPolicyProvider) {
+	s.mu.Lock()
+	s.swarmReviewPolicyProvider = fn
+	s.mu.Unlock()
 }
 
 // SetActivityHook attaches or updates the tool-call activity callback after Server construction.
@@ -866,6 +904,29 @@ func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionCo
 	return true
 }
 
+// resolveSwarmReviewPolicy returns the effective plan/implementation Swarm review round
+// policy for sessionID, defaulting to config defaults when no provider is configured.
+func (s *Server) resolveSwarmReviewPolicy(sessionID string) config.SwarmReviewPolicy {
+	def := config.SwarmReviewPolicy{
+		PlanRounds: config.DefaultPlanSwarmReviewRounds,
+		ImplRounds: config.DefaultImplSwarmReviewRounds,
+	}
+	s.mu.RLock()
+	fn := s.swarmReviewPolicyProvider
+	s.mu.RUnlock()
+	if fn == nil {
+		return def
+	}
+	pol := fn(strings.TrimSpace(sessionID))
+	if !config.IsValidSwarmReviewRounds(pol.PlanRounds) {
+		pol.PlanRounds = def.PlanRounds
+	}
+	if !config.IsValidSwarmReviewRounds(pol.ImplRounds) {
+		pol.ImplRounds = def.ImplRounds
+	}
+	return pol
+}
+
 // AdvanceTurn updates TurnSeq and resets per-turn plan-gate and tool-failure tracking state.
 func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	return s.AdvanceTurnWithMode(sessionID, turnSeq, "")
@@ -897,8 +958,10 @@ func (s *Server) AdvanceTurnWithMode(sessionID string, turnSeq int, newMode stri
 	}
 	// Carry forward unused plan/review swarm credits so the new turn never forces a
 	// duplicate swarm, while still expiring stale credits after one act->act hop.
+	carriedAskPlanState := false
 	if rs.state.PlanSwarmGen > 0 && !rs.state.PlanSwarmConsumed && rs.state.PlanSwarmFromAskPlan {
 		rs.state.PlanSwarmGen = rs.state.TurnGen
+		carriedAskPlanState = true
 		if effectiveNewMode == "act" {
 			// The ask_plan credit survives the ask_plan->act crossing but must not hop a
 			// second time, so mark it already carried and drop the ask_plan marker.
@@ -915,6 +978,14 @@ func (s *Server) AdvanceTurnWithMode(sessionID string, turnSeq int, newMode stri
 		rs.state.ReviewSwarmGen = rs.state.TurnGen
 		rs.state.ReviewSwarmCarriedOnce = true
 	}
+	if !carriedAskPlanState {
+		rs.state.PlanSwarmRoundsCompleted = 0
+		rs.state.PlanSwarmLastActionableCount = -1
+		rs.state.PlanSwarmClean = false
+	}
+	rs.state.ReviewSwarmRoundsCompleted = 0
+	rs.state.ReviewSwarmLastActionableCount = -1
+	rs.state.ReviewSwarmClean = false
 	rs.state.TurnSeq = turnSeq
 	rs.state.PlanRecorded = false
 	rs.state.ToolStepsUsed = 0
@@ -955,10 +1026,16 @@ func (s *Server) ResetSessionAfterRewind(sessionID string, newTurnSeq int) bool 
 	rs.state.PlanSwarmFromAskPlan = false
 	rs.state.PlanSwarmConsumed = false
 	rs.state.PlanSwarmCarriedOnce = false
+	rs.state.PlanSwarmRoundsCompleted = 0
+	rs.state.PlanSwarmLastActionableCount = -1
+	rs.state.PlanSwarmClean = false
 	rs.state.ReviewSwarmGen = 0
 	rs.state.ReviewSwarmRunID = ""
 	rs.state.ReviewSwarmConsumed = false
 	rs.state.ReviewSwarmCarriedOnce = false
+	rs.state.ReviewSwarmRoundsCompleted = 0
+	rs.state.ReviewSwarmLastActionableCount = -1
+	rs.state.ReviewSwarmClean = false
 	rs.state.AgentFlowGen = 0
 	rs.state.ActiveFlowTargetPaths = make(map[string]bool)
 	rs.state.PlanRecorded = false

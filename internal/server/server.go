@@ -431,6 +431,7 @@ func New(opts Options) (*Server, error) {
 		if err := s.mcp.SetParentContextProvider(s); err != nil {
 			s.reportErr(err)
 		}
+		s.mcp.SetSwarmReviewPolicyProvider(s.ResolveSessionSwarmReviewPolicy)
 	}
 	s.registerRoutes()
 	s.registerCompatRoutes()
@@ -909,11 +910,19 @@ func (s *Server) SyncProjects(ctx context.Context) error {
 		if p.PinnedRank != nil {
 			pinned = *p.PinnedRank
 		}
+		var planRounds any
+		if p.PlanSwarmReviewRounds != nil {
+			planRounds = *p.PlanSwarmReviewRounds
+		}
+		var implRounds any
+		if p.ImplSwarmReviewRounds != nil {
+			implRounds = *p.ImplSwarmReviewRounds
+		}
 		if _, err := s.store.Writer().ExecContext(ctx, `
-			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, plan_swarm_review_rounds, impl_swarm_review_rounds, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO NOTHING;`,
-			p.ID, p.Monogram, p.CategoryGlyph, p.DisplayName, p.RootPath, string(tagsJSON), p.AccentToken, pinned, nowUnix,
+			p.ID, p.Monogram, p.CategoryGlyph, p.DisplayName, p.RootPath, string(tagsJSON), p.AccentToken, pinned, planRounds, implRounds, nowUnix,
 		); err != nil {
 			return fmt.Errorf("server: sync project %s: %w", p.ID, err)
 		}
@@ -2074,6 +2083,8 @@ type patchSettingsRequest struct {
 	FullAutoConsolidate           *bool                                   `json:"full_auto_consolidate"`
 	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis"`
 	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs"`
+	PlanSwarmReviewRounds         *int                                    `json:"plan_swarm_review_rounds"`
+	ImplSwarmReviewRounds         *int                                    `json:"impl_swarm_review_rounds"`
 	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled"`
 	AutoTitleInterval             *int                                    `json:"auto_title_interval"`
 	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled"`
@@ -2254,6 +2265,18 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	}
 	if req.ReviewSwarmEnabled != nil {
 		next.ReviewSwarmEnabled = *req.ReviewSwarmEnabled
+	}
+	if req.PlanSwarmReviewRounds != nil {
+		if !config.IsValidSwarmReviewRounds(*req.PlanSwarmReviewRounds) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_settings", fmt.Errorf("invalid plan_swarm_review_rounds %d (must be -1 or 0..%d)", *req.PlanSwarmReviewRounds, config.MaxSwarmReviewRounds)
+		}
+		next.PlanSwarmReviewRounds = *req.PlanSwarmReviewRounds
+	}
+	if req.ImplSwarmReviewRounds != nil {
+		if !config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_settings", fmt.Errorf("invalid impl_swarm_review_rounds %d (must be -1 or 0..%d)", *req.ImplSwarmReviewRounds, config.MaxSwarmReviewRounds)
+		}
+		next.ImplSwarmReviewRounds = *req.ImplSwarmReviewRounds
 	}
 	if req.AutoTitleInterval != nil {
 		if !config.IsValidAutoTitleInterval(*req.AutoTitleInterval) {

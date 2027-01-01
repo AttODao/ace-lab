@@ -1485,6 +1485,8 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.FullAutoConsolidate != want.FullAutoConsolidate ||
 		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
 		got.ReviewSwarmEnabled != want.ReviewSwarmEnabled ||
+		got.PlanSwarmReviewRounds != want.PlanSwarmReviewRounds ||
+		got.ImplSwarmReviewRounds != want.ImplSwarmReviewRounds ||
 		got.AutoTitleInterval != want.AutoTitleInterval ||
 		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
@@ -1519,27 +1521,29 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 	t.Run("DefaultUserSettings exact defaults", func(t *testing.T) {
 		got := DefaultUserSettings()
 		want := UserSettings{
-			Theme:              "everforest-dark",
-			UILanguage:         "auto",
-			AgentLanguage:      "default",
-			DefaultMode:        "act",
-			DefaultUnattended:  false,
-			SendKey:            "enter",
-			ThinkingDisplay:    "collapse_on_reply",
-			FontScale:          "default",
-			CodeWrap:           false,
-			HideFlowSessions:   true,
-			NotifyBrowser:      false,
-			NotifySound:        false,
-			NotifyLevel:        "all",
-			NotifyDetail:       "full",
-			AutoAdjudicate:     true,
-			AutoMacroSynthesis: true,
-			PruneIdleEpochs:    0,
-			ReviewSwarmEnabled: true,
-			AutoTitleInterval:  DefaultAutoTitleInterval,
-			FeatureModels:      map[string]FeatureModelOverride{},
-			PluginEnabled:      map[string]bool{},
+			Theme:                 "everforest-dark",
+			UILanguage:            "auto",
+			AgentLanguage:         "default",
+			DefaultMode:           "act",
+			DefaultUnattended:     false,
+			SendKey:               "enter",
+			ThinkingDisplay:       "collapse_on_reply",
+			FontScale:             "default",
+			CodeWrap:              false,
+			HideFlowSessions:      true,
+			NotifyBrowser:         false,
+			NotifySound:           false,
+			NotifyLevel:           "all",
+			NotifyDetail:          "full",
+			AutoAdjudicate:        true,
+			AutoMacroSynthesis:    true,
+			PruneIdleEpochs:       0,
+			ReviewSwarmEnabled:    true,
+			PlanSwarmReviewRounds: DefaultPlanSwarmReviewRounds,
+			ImplSwarmReviewRounds: DefaultImplSwarmReviewRounds,
+			AutoTitleInterval:     DefaultAutoTitleInterval,
+			FeatureModels:         map[string]FeatureModelOverride{},
+			PluginEnabled:         map[string]bool{},
 		}
 		assertUserSettingsEqual(t, got, want)
 		if !got.HideFlowSessions {
@@ -1631,20 +1635,22 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 
 	t.Run("NormalizeUserSettings", func(t *testing.T) {
 		inInvalid := UserSettings{
-			Theme:             "invalid-theme",
-			UILanguage:        "",
-			AgentLanguage:     "auto",
-			DefaultMode:       "plan",
-			DefaultUnattended: true,
-			SendKey:           "cmd_enter",
-			ThinkingDisplay:   "",
-			FontScale:         "huge",
-			CodeWrap:          true,
-			HideFlowSessions:  false,
-			NotifyBrowser:     true,
-			NotifySound:       true,
-			AutoTitleInterval: -1,
-			FeatureModels:     nil,
+			Theme:                 "invalid-theme",
+			UILanguage:            "",
+			AgentLanguage:         "auto",
+			DefaultMode:           "plan",
+			DefaultUnattended:     true,
+			SendKey:               "cmd_enter",
+			ThinkingDisplay:       "",
+			FontScale:             "huge",
+			CodeWrap:              true,
+			HideFlowSessions:      false,
+			NotifyBrowser:         true,
+			NotifySound:           true,
+			AutoTitleInterval:     -1,
+			PlanSwarmReviewRounds: -2,
+			ImplSwarmReviewRounds: 51,
+			FeatureModels:         nil,
 		}
 		gotInvalid := NormalizeUserSettings(inInvalid)
 		wantInvalid := DefaultUserSettings()
@@ -3931,6 +3937,8 @@ func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 			AutoAdjudicate:            true,
 			AutoMacroSynthesis:        true,
 			ReviewSwarmEnabled:        true,
+			PlanSwarmReviewRounds:     DefaultPlanSwarmReviewRounds,
+			ImplSwarmReviewRounds:     DefaultImplSwarmReviewRounds,
 			AutoTitleInterval:         DefaultAutoTitleInterval,
 			PruneIdleEpochs:           0,
 			FeatureModels: map[string]FeatureModelOverride{
@@ -7331,4 +7339,229 @@ plan_swarm_exempt_max_files = 11
 	if _, err := ResolveAndValidateAll(&d, &e, &r, rawBad); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("ResolveAndValidateAll plan_swarm_exempt_max_files=11 err = %v, want ErrInvalidConfig", err)
 	}
+}
+
+func TestIsValidSwarmReviewRoundsAndFormat(t *testing.T) {
+	cases := []struct {
+		v          int
+		wantValid  bool
+		wantFormat string
+	}{
+		{-2, false, "-2"},
+		{-1, true, "unlimited"},
+		{0, true, "0"},
+		{1, true, "1"},
+		{50, true, "50"},
+		{51, false, "51"},
+	}
+	for _, tc := range cases {
+		if got := IsValidSwarmReviewRounds(tc.v); got != tc.wantValid {
+			t.Fatalf("IsValidSwarmReviewRounds(%d) = %v, want %v", tc.v, got, tc.wantValid)
+		}
+		if got := FormatSwarmReviewRounds(tc.v); got != tc.wantFormat {
+			t.Fatalf("FormatSwarmReviewRounds(%d) = %q, want %q", tc.v, got, tc.wantFormat)
+		}
+	}
+}
+
+func TestNormalizeUserSettingsSwarmReviewRounds(t *testing.T) {
+	cases := []struct {
+		name               string
+		inPlan, inImpl     int
+		wantPlan, wantImpl int
+	}{
+		{"preserve explicit 0", 0, 0, 0, 0},
+		{"preserve unlimited -1", -1, -1, -1, -1},
+		{"preserve bounds 50 and 1", 50, 1, 50, 1},
+		{"reset invalid -2 and 51", -2, 51, DefaultPlanSwarmReviewRounds, DefaultImplSwarmReviewRounds},
+		{"reset invalid plan only", 0, -2, 0, DefaultImplSwarmReviewRounds},
+		{"reset invalid impl only", 51, -1, DefaultPlanSwarmReviewRounds, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := DefaultUserSettings()
+			in.PlanSwarmReviewRounds = tc.inPlan
+			in.ImplSwarmReviewRounds = tc.inImpl
+			got := NormalizeUserSettings(in)
+			if got.PlanSwarmReviewRounds != tc.wantPlan || got.ImplSwarmReviewRounds != tc.wantImpl {
+				t.Fatalf("NormalizeUserSettings rounds = (%d, %d), want (%d, %d)",
+					got.PlanSwarmReviewRounds, got.ImplSwarmReviewRounds, tc.wantPlan, tc.wantImpl)
+			}
+		})
+	}
+}
+
+func TestResolveSwarmReviewPolicy(t *testing.T) {
+	withGlobal := func(plan, impl int) UserSettings {
+		s := DefaultUserSettings()
+		s.PlanSwarmReviewRounds = plan
+		s.ImplSwarmReviewRounds = impl
+		return s
+	}
+	disabledImpl := withGlobal(DefaultPlanSwarmReviewRounds, DefaultImplSwarmReviewRounds)
+	disabledImpl.ReviewSwarmEnabled = false
+
+	cases := []struct {
+		name        string
+		global      UserSettings
+		projectPlan *int
+		projectImpl *int
+		sessionPlan *int
+		sessionImpl *int
+		wantPlan    int
+		wantImpl    int
+	}{
+		{"global defaults", DefaultUserSettings(), nil, nil, nil, nil, 1, 2},
+		{"global custom values", withGlobal(5, 4), nil, nil, nil, nil, 5, 4},
+		{"global zero preserved", withGlobal(0, 0), nil, nil, nil, nil, 0, 0},
+		{"global unlimited preserved", withGlobal(-1, -1), nil, nil, nil, nil, -1, -1},
+		{"global invalid falls back to defaults", withGlobal(-2, 51), nil, nil, nil, nil, 1, 2},
+		{"legacy ReviewSwarmEnabled=false zeroes impl baseline", disabledImpl, nil, nil, nil, nil, 1, 0},
+		{"legacy disabled impl overridden by project", disabledImpl, nil, intPtr(3), nil, nil, 1, 3},
+		{"legacy disabled impl overridden by session -1", disabledImpl, nil, nil, nil, intPtr(-1), 1, -1},
+		{"legacy disabled impl overridden by session 0", disabledImpl, nil, intPtr(4), nil, intPtr(0), 1, 0},
+		{"project overrides global", withGlobal(1, 2), intPtr(3), intPtr(4), nil, nil, 3, 4},
+		{"project explicit 0 and -1", withGlobal(5, 5), intPtr(0), intPtr(-1), nil, nil, 0, -1},
+		{"invalid project values ignored", withGlobal(5, 4), intPtr(51), intPtr(-2), nil, nil, 5, 4},
+		{"session overrides project", withGlobal(1, 2), intPtr(3), intPtr(4), intPtr(0), intPtr(-1), 0, -1},
+		{"nil session inherits project", withGlobal(1, 2), intPtr(7), intPtr(6), nil, nil, 7, 6},
+		{"invalid session values inherit project", withGlobal(1, 2), intPtr(7), intPtr(6), intPtr(51), intPtr(-2), 7, 6},
+		{"session explicit 0 overrides non-zero parent", withGlobal(4, 4), intPtr(5), intPtr(5), intPtr(0), intPtr(0), 0, 0},
+		{"nil projects inherit global", withGlobal(5, 4), nil, nil, intPtr(2), intPtr(8), 2, 8},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ResolveSwarmReviewPolicy(tc.global, tc.projectPlan, tc.projectImpl, tc.sessionPlan, tc.sessionImpl)
+			want := SwarmReviewPolicy{PlanRounds: tc.wantPlan, ImplRounds: tc.wantImpl}
+			if got != want {
+				t.Fatalf("ResolveSwarmReviewPolicy = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestProjectConfigSwarmReviewRoundsLoadValidateAndClone(t *testing.T) {
+	base := isolateXDGEnv(t)
+
+	t.Run("TOML load keeps explicit values and leaves omitted fields nil", func(t *testing.T) {
+		path := writeTempFile(t, base, "rounds-config.toml", `
+[[projects]]
+id = "prj-a"
+monogram = "PRA"
+category_glyph = "app"
+display_name = "Project A"
+root_path = "/tmp/prj-a"
+accent_token = "aqua"
+plan_swarm_review_rounds = 0
+impl_swarm_review_rounds = -1
+
+[[projects]]
+id = "prj-b"
+monogram = "PRB"
+category_glyph = "app"
+display_name = "Project B"
+root_path = "/tmp/prj-b"
+accent_token = "blue"
+`)
+		cfg, err := LoadDaemonConfig(path)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig: %v", err)
+		}
+		if len(cfg.Projects) != 2 {
+			t.Fatalf("len(Projects) = %d, want 2", len(cfg.Projects))
+		}
+		a := cfg.Projects[0]
+		if a.PlanSwarmReviewRounds == nil || *a.PlanSwarmReviewRounds != 0 {
+			t.Fatalf("prj-a plan_swarm_review_rounds = %v, want 0", a.PlanSwarmReviewRounds)
+		}
+		if a.ImplSwarmReviewRounds == nil || *a.ImplSwarmReviewRounds != -1 {
+			t.Fatalf("prj-a impl_swarm_review_rounds = %v, want -1", a.ImplSwarmReviewRounds)
+		}
+		b := cfg.Projects[1]
+		if b.PlanSwarmReviewRounds != nil || b.ImplSwarmReviewRounds != nil {
+			t.Fatalf("prj-b rounds = (%v, %v), want (nil, nil)", b.PlanSwarmReviewRounds, b.ImplSwarmReviewRounds)
+		}
+	})
+
+	t.Run("ValidateDaemonConfig rejects out-of-range rounds", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			field string
+			value int
+		}{
+			{"plan below range", "plan_swarm_review_rounds", -2},
+			{"plan above max", "plan_swarm_review_rounds", 51},
+			{"impl below range", "impl_swarm_review_rounds", -2},
+			{"impl above max", "impl_swarm_review_rounds", 51},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				path := writeTempFile(t, base, "bad-rounds-"+strings.ReplaceAll(tc.name, " ", "-")+".toml", fmt.Sprintf(`
+[[projects]]
+id = "prj-bad"
+monogram = "PRD"
+category_glyph = "app"
+display_name = "Project Bad"
+root_path = "/tmp/prj-bad"
+accent_token = "red"
+%s = %d
+`, tc.field, tc.value))
+				if _, err := LoadDaemonConfig(path); !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("LoadDaemonConfig(%s=%d) err = %v, want ErrInvalidConfig", tc.field, tc.value, err)
+				}
+			})
+		}
+	})
+
+	t.Run("plugin manifest clone deep copies round pointers", func(t *testing.T) {
+		raw := rawPluginManifest{
+			ID: "rounds-plugin",
+			Projects: []ProjectConfig{
+				{
+					ID:                    "prj-clone",
+					Monogram:              "PRC",
+					CategoryGlyph:         "app",
+					DisplayName:           "Project Clone",
+					RootPath:              "/tmp/prj-clone",
+					AccentToken:           "green",
+					PlanSwarmReviewRounds: intPtr(0),
+					ImplSwarmReviewRounds: intPtr(-1),
+				},
+				{
+					ID:            "prj-clone-nil",
+					Monogram:      "PRN",
+					CategoryGlyph: "app",
+					DisplayName:   "Project Clone Nil",
+					RootPath:      "/tmp/prj-clone-nil",
+					AccentToken:   "neutral",
+				},
+			},
+		}
+		manifest := raw.toPluginManifest()
+		if len(manifest.Projects) != 2 {
+			t.Fatalf("len(manifest.Projects) = %d, want 2", len(manifest.Projects))
+		}
+		cp := manifest.Projects[0]
+		if cp.PlanSwarmReviewRounds == nil || *cp.PlanSwarmReviewRounds != 0 {
+			t.Fatalf("cloned plan_swarm_review_rounds = %v, want 0", cp.PlanSwarmReviewRounds)
+		}
+		if cp.ImplSwarmReviewRounds == nil || *cp.ImplSwarmReviewRounds != -1 {
+			t.Fatalf("cloned impl_swarm_review_rounds = %v, want -1", cp.ImplSwarmReviewRounds)
+		}
+		if cp.PlanSwarmReviewRounds == raw.Projects[0].PlanSwarmReviewRounds ||
+			cp.ImplSwarmReviewRounds == raw.Projects[0].ImplSwarmReviewRounds {
+			t.Fatal("clone reused source round pointers, want deep copies")
+		}
+		if manifest.Projects[1].PlanSwarmReviewRounds != nil || manifest.Projects[1].ImplSwarmReviewRounds != nil {
+			t.Fatalf("cloned nil rounds = (%v, %v), want (nil, nil)",
+				manifest.Projects[1].PlanSwarmReviewRounds, manifest.Projects[1].ImplSwarmReviewRounds)
+		}
+
+		*raw.Projects[0].PlanSwarmReviewRounds = 5
+		*raw.Projects[0].ImplSwarmReviewRounds = 5
+		if *manifest.Projects[0].PlanSwarmReviewRounds != 0 || *manifest.Projects[0].ImplSwarmReviewRounds != -1 {
+			t.Fatalf("mutating source project rounds changed clone to (%d, %d), want (0, -1)",
+				*manifest.Projects[0].PlanSwarmReviewRounds, *manifest.Projects[0].ImplSwarmReviewRounds)
+		}
+	})
 }

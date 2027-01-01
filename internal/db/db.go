@@ -341,6 +341,11 @@ var dbMigrations = []dbMigration{
 		name:    "0013_session_pin",
 		apply:   applyMigrationV13SessionPin,
 	},
+	{
+		version: 14,
+		name:    "0014_swarm_review_rounds",
+		apply:   applyMigrationV14SwarmReviewRounds,
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -1105,6 +1110,34 @@ func applyMigrationV13SessionPin(ctx context.Context, tx *sql.Tx) error {
 	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN pinned_at INTEGER;`); err != nil {
 		return fmt.Errorf("db: add sessions.pinned_at column: %w", err)
+	}
+	return nil
+}
+
+// applyMigrationV14SwarmReviewRounds adds nullable plan_swarm_review_rounds and
+// impl_swarm_review_rounds INTEGER columns to projects and sessions
+// (NULL = inherit from parent scope, 0 = disabled, -1 = unlimited, 1..50 = finite cap).
+func applyMigrationV14SwarmReviewRounds(ctx context.Context, tx *sql.Tx) error {
+	cols := []struct {
+		table  string
+		column string
+	}{
+		{"projects", "plan_swarm_review_rounds"},
+		{"projects", "impl_swarm_review_rounds"},
+		{"sessions", "plan_swarm_review_rounds"},
+		{"sessions", "impl_swarm_review_rounds"},
+	}
+	for _, c := range cols {
+		hasCol, err := hasTableColumnTx(ctx, tx, c.table, c.column)
+		if err != nil {
+			return err
+		}
+		if hasCol {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s INTEGER;`, c.table, c.column)); err != nil {
+			return fmt.Errorf("db: add %s.%s column: %w", c.table, c.column, err)
+		}
 	}
 	return nil
 }
@@ -4079,6 +4112,50 @@ func (s *Store) LookupSessionCreateIdempotencyTx(ctx context.Context, tx *sql.Tx
 		return "", false, errors.New("db: nil tx")
 	}
 	return lookupSessionCreateIdempotency(ctx, tx, keys)
+}
+
+// lookupSessionCreateIdempotencyRequestHash resolves the request hash recorded for the first
+// candidate idempotency key that maps to a live session, joining session_create_idempotency
+// with sessions so keys bound to deleted sessions never conflict.
+func lookupSessionCreateIdempotencyRequestHash(ctx context.Context, q rowQueryer, keys []string) (string, bool, error) {
+	for _, raw := range keys {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		var hash string
+		err := q.QueryRowContext(ctx, `
+			SELECT COALESCE(sci.request_hash, '')
+			FROM session_create_idempotency sci
+			INNER JOIN sessions s ON s.id = sci.session_id
+			WHERE sci.idempotency_key = ?
+			LIMIT 1;`, key).Scan(&hash)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return "", false, fmt.Errorf("db: lookup session create idempotency request hash %q: %w", key, err)
+		}
+		return strings.TrimSpace(hash), true, nil
+	}
+	return "", false, nil
+}
+
+// LookupSessionCreateIdempotencyRequestHash resolves the request hash recorded for the first
+// matching trimmed key from the read-only pool. It returns ("", false, nil) when no key maps to
+// a live session; an empty hash (legacy or hash-less rows) never conflicts with a new request.
+func (s *Store) LookupSessionCreateIdempotencyRequestHash(ctx context.Context, keys []string) (string, bool, error) {
+	return lookupSessionCreateIdempotencyRequestHash(ctx, s.reader, keys)
+}
+
+// LookupSessionCreateIdempotencyRequestHashTx resolves the request hash recorded for the first
+// matching trimmed key inside tx, so a session-create transaction can re-check an idempotency
+// key that was claimed by a concurrent request between the pre-transaction lookup and the tx.
+func (s *Store) LookupSessionCreateIdempotencyRequestHashTx(ctx context.Context, tx *sql.Tx, keys []string) (string, bool, error) {
+	if tx == nil {
+		return "", false, errors.New("db: nil tx")
+	}
+	return lookupSessionCreateIdempotencyRequestHash(ctx, tx, keys)
 }
 
 // LookupRecentActiveSessionByRequestHashTx finds the newest first-turn session created for

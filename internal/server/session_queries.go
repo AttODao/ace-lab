@@ -8,11 +8,17 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"sort"
 	"strings"
 
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/mcp"
 )
+
+// archiveGeneralMonogram is the monogram used by General (no-project) archive rows; it is never
+// resolved through the project monogram index so General rows never inherit project overrides.
+const archiveGeneralMonogram = "GN"
 
 type projectView struct {
 	ID                      string   `json:"id"`
@@ -24,6 +30,8 @@ type projectView struct {
 	AccentToken             string   `json:"accent_token"`
 	PinnedRank              *int     `json:"pinned_rank"`
 	DefaultLinkedProjectIDs []string `json:"default_linked_project_ids"`
+	PlanSwarmReviewRounds   *int     `json:"plan_swarm_review_rounds"`
+	ImplSwarmReviewRounds   *int     `json:"impl_swarm_review_rounds"`
 	SessionCount            int      `json:"session_count"`
 	NeedsAttentionCount     int      `json:"needs_attention_count"`
 }
@@ -70,44 +78,50 @@ type sessionRow struct {
 	LastEventSeq            int64
 	UpdatedAt               int64
 	PinnedAt                *int64
+	PlanSwarmReviewRounds   *int
+	ImplSwarmReviewRounds   *int
 }
 
 type sessionView struct {
-	ID                      string   `json:"id"`
-	PrimaryProjectID        *string  `json:"primary_project_id"`
-	LinkedProjectIDs        []string `json:"linked_project_ids"`
-	ParentSessionID         *string  `json:"parent_session_id,omitempty"`
-	ActiveFlowRunID         *string  `json:"active_flow_run_id,omitempty"`
-	FlowNodeID              *string  `json:"flow_node_id,omitempty"`
-	Monogram                string   `json:"monogram"`
-	DisplayName             string   `json:"display_name"`
-	AccentToken             string   `json:"accent_token"`
-	Title                   string   `json:"title"`
-	Source                  string   `json:"source"`
-	TaskKind                string   `json:"task_kind"`
-	Mode                    string   `json:"mode"`
-	UnattendedMode          bool     `json:"unattended_mode"`
-	WorktreePath            string   `json:"worktree_path"`
-	GitBranch               *string  `json:"git_branch"`
-	RoleID                  string   `json:"role_id"`
-	EngineID                string   `json:"engine_id"`
-	ModelID                 string   `json:"model_id"`
-	Effort                  string   `json:"effort"`
-	BehaviorProfileID       string   `json:"behavior_profile_id"`
-	ACPSessionRef           *string  `json:"acp_session_ref,omitempty"`
-	FrozenPrefixSHA256      *string  `json:"frozen_prefix_sha256,omitempty"`
-	AttentionState          string   `json:"attention_state"`
-	AttentionSummary        *string  `json:"attention_summary,omitempty"`
-	ExecutionLeaseID        *string  `json:"execution_lease_id,omitempty"`
-	ConsecutiveGateFailures int      `json:"consecutive_gate_failures"`
-	ReproEvidenceRef        *string  `json:"repro_evidence_ref,omitempty"`
-	TurnCount               int      `json:"turn_count"`
-	ContextUsagePct         int      `json:"context_usage_pct"`
-	LastEventSeq            int64    `json:"last_event_seq"`
-	UpdatedAt               int64    `json:"updated_at"`
-	Pinned                  bool     `json:"pinned"`
-	PinnedAt                *int64   `json:"pinned_at,omitempty"`
-	Archived                bool     `json:"archived,omitempty"`
+	ID                             string   `json:"id"`
+	PrimaryProjectID               *string  `json:"primary_project_id"`
+	LinkedProjectIDs               []string `json:"linked_project_ids"`
+	ParentSessionID                *string  `json:"parent_session_id,omitempty"`
+	ActiveFlowRunID                *string  `json:"active_flow_run_id,omitempty"`
+	FlowNodeID                     *string  `json:"flow_node_id,omitempty"`
+	Monogram                       string   `json:"monogram"`
+	DisplayName                    string   `json:"display_name"`
+	AccentToken                    string   `json:"accent_token"`
+	Title                          string   `json:"title"`
+	Source                         string   `json:"source"`
+	TaskKind                       string   `json:"task_kind"`
+	Mode                           string   `json:"mode"`
+	UnattendedMode                 bool     `json:"unattended_mode"`
+	WorktreePath                   string   `json:"worktree_path"`
+	GitBranch                      *string  `json:"git_branch"`
+	RoleID                         string   `json:"role_id"`
+	EngineID                       string   `json:"engine_id"`
+	ModelID                        string   `json:"model_id"`
+	Effort                         string   `json:"effort"`
+	BehaviorProfileID              string   `json:"behavior_profile_id"`
+	ACPSessionRef                  *string  `json:"acp_session_ref,omitempty"`
+	FrozenPrefixSHA256             *string  `json:"frozen_prefix_sha256,omitempty"`
+	AttentionState                 string   `json:"attention_state"`
+	AttentionSummary               *string  `json:"attention_summary,omitempty"`
+	ExecutionLeaseID               *string  `json:"execution_lease_id,omitempty"`
+	ConsecutiveGateFailures        int      `json:"consecutive_gate_failures"`
+	ReproEvidenceRef               *string  `json:"repro_evidence_ref,omitempty"`
+	TurnCount                      int      `json:"turn_count"`
+	ContextUsagePct                int      `json:"context_usage_pct"`
+	LastEventSeq                   int64    `json:"last_event_seq"`
+	UpdatedAt                      int64    `json:"updated_at"`
+	Pinned                         bool     `json:"pinned"`
+	PinnedAt                       *int64   `json:"pinned_at,omitempty"`
+	Archived                       bool     `json:"archived,omitempty"`
+	PlanSwarmReviewRounds          *int     `json:"plan_swarm_review_rounds"`
+	ImplSwarmReviewRounds          *int     `json:"impl_swarm_review_rounds"`
+	EffectivePlanSwarmReviewRounds int      `json:"effective_plan_swarm_review_rounds"`
+	EffectiveImplSwarmReviewRounds int      `json:"effective_impl_swarm_review_rounds"`
 }
 
 type eventView struct {
@@ -163,7 +177,7 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 	var r sessionRow
 	var primary, parent, activeRun, flowNode, gitBranch, acpRef, frozenSHA, attnSum, leaseID, reproRef sql.NullString
 	var unattended int
-	var pinnedAt sql.NullInt64
+	var pinnedAt, planRounds, implRounds sql.NullInt64
 	err := scanner.Scan(
 		&r.ID, &primary, &r.LinkedProjectIDs, &parent, &activeRun, &flowNode,
 		&r.Title, &r.Source, &r.TaskKind, &r.Mode, &unattended,
@@ -171,6 +185,7 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 		&acpRef, &frozenSHA, &r.UserTurnEpoch, &r.PrunedUpToTurn,
 		&r.AttentionState, &attnSum, &leaseID, &r.ConsecutiveGateFailures, &reproRef,
 		&r.TurnCount, &r.ContextUsagePct, &r.LastEventSeq, &r.UpdatedAt, &pinnedAt,
+		&planRounds, &implRounds,
 	)
 	if err != nil {
 		return sessionRow{}, err
@@ -190,6 +205,8 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 		v := pinnedAt.Int64
 		r.PinnedAt = &v
 	}
+	r.PlanSwarmReviewRounds = nullIntPtr(planRounds)
+	r.ImplSwarmReviewRounds = nullIntPtr(implRounds)
 	return r, nil
 }
 
@@ -199,7 +216,8 @@ const sessionSelectCols = `
 	worktree_path, git_branch, role_id, engine_id, model_id, effort, behavior_profile_id,
 	acp_session_ref, frozen_prefix_sha256, user_turn_epoch, pruned_up_to_turn,
 	attention_state, attention_summary, execution_lease_id, consecutive_gate_failures, repro_evidence_ref,
-	turn_count, context_usage_pct, last_event_seq, updated_at, pinned_at`
+	turn_count, context_usage_pct, last_event_seq, updated_at, pinned_at,
+	plan_swarm_review_rounds, impl_swarm_review_rounds`
 
 func (s *Server) loadSessionRow(ctx context.Context, sessionID string) (sessionRow, error) {
 	row := s.store.Reader().QueryRowContext(ctx,
@@ -213,9 +231,71 @@ func (s *Server) loadSessionRow(ctx context.Context, sessionID string) (sessionR
 	return r, err
 }
 
+func nullIntPtr(ni sql.NullInt64) *int {
+	if !ni.Valid {
+		return nil
+	}
+	v := int(ni.Int64)
+	return &v
+}
+
+func sameNullableInt(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func nullableIntArg(v *int) any {
+	if v == nil {
+		return nil
+	}
+	return *v
+}
+
+// ResolveSessionSwarmReviewPolicy resolves the live plan/implementation Swarm review round
+// policy for sessionID using session > project > global precedence from the live settings and
+// the session row's primary project overrides.
+func (s *Server) ResolveSessionSwarmReviewPolicy(sessionID string) config.SwarmReviewPolicy {
+	if s == nil {
+		return config.ResolveSwarmReviewPolicy(config.DefaultUserSettings(), nil, nil, nil, nil)
+	}
+	cur, _ := s.CurrentSettings()
+	sid := strings.TrimSpace(sessionID)
+	if s.store == nil || sid == "" {
+		return config.ResolveSwarmReviewPolicy(cur, nil, nil, nil, nil)
+	}
+	var primary sql.NullString
+	var sessionPlan, sessionImpl sql.NullInt64
+	err := s.store.Reader().QueryRowContext(context.Background(), `
+		SELECT primary_project_id, plan_swarm_review_rounds, impl_swarm_review_rounds
+		FROM sessions
+		WHERE id = ?;`, sid,
+	).Scan(&primary, &sessionPlan, &sessionImpl)
+	if err != nil {
+		// Fail open to the global policy when the session row is missing or unreadable
+		// (for example an ephemeral worker session with no DB row).
+		return config.ResolveSwarmReviewPolicy(cur, nil, nil, nil, nil)
+	}
+	var projectPlan, projectImpl *int
+	if primary.Valid && strings.TrimSpace(primary.String) != "" {
+		var pp, pi sql.NullInt64
+		perr := s.store.Reader().QueryRowContext(context.Background(), `
+			SELECT plan_swarm_review_rounds, impl_swarm_review_rounds
+			FROM projects
+			WHERE id = ?;`, strings.TrimSpace(primary.String),
+		).Scan(&pp, &pi)
+		if perr == nil {
+			projectPlan = nullIntPtr(pp)
+			projectImpl = nullIntPtr(pi)
+		}
+	}
+	return config.ResolveSwarmReviewPolicy(cur, projectPlan, projectImpl, nullIntPtr(sessionPlan), nullIntPtr(sessionImpl))
+}
+
 func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []projectView, error) {
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids
+		SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids, plan_swarm_review_rounds, impl_swarm_review_rounds
 		FROM projects
 		ORDER BY CASE WHEN pinned_rank IS NULL THEN 1 ELSE 0 END ASC, pinned_rank ASC, id ASC;`)
 	if err != nil {
@@ -226,9 +306,9 @@ func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []
 	for rows.Next() {
 		var pv projectView
 		var tagsJSON string
-		var pinned sql.NullInt64
+		var pinned, planRounds, implRounds sql.NullInt64
 		var defaultLinkedJSON sql.NullString
-		if serr := rows.Scan(&pv.ID, &pv.Monogram, &pv.CategoryGlyph, &pv.DisplayName, &pv.RootPath, &tagsJSON, &pv.AccentToken, &pinned, &defaultLinkedJSON); serr != nil {
+		if serr := rows.Scan(&pv.ID, &pv.Monogram, &pv.CategoryGlyph, &pv.DisplayName, &pv.RootPath, &tagsJSON, &pv.AccentToken, &pinned, &defaultLinkedJSON, &planRounds, &implRounds); serr != nil {
 			cerr := rows.Close()
 			return nil, nil, errors.Join(serr, cerr)
 		}
@@ -244,6 +324,8 @@ func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []
 			v := int(pinned.Int64)
 			pv.PinnedRank = &v
 		}
+		pv.PlanSwarmReviewRounds = nullIntPtr(planRounds)
+		pv.ImplSwarmReviewRounds = nullIntPtr(implRounds)
 		if defaultLinkedJSON.Valid && strings.TrimSpace(defaultLinkedJSON.String) != "" {
 			var rawLinked []string
 			if jerr := json.Unmarshal([]byte(defaultLinkedJSON.String), &rawLinked); jerr == nil {
@@ -276,7 +358,7 @@ func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []
 	return byID, list, nil
 }
 
-func toSessionView(r sessionRow, projects map[string]projectView) sessionView {
+func toSessionViewWithSettings(r sessionRow, projects map[string]projectView, cur config.UserSettings) sessionView {
 	var linked []string
 	if r.LinkedProjectIDs != "" {
 		if err := json.Unmarshal([]byte(r.LinkedProjectIDs), &linked); err != nil {
@@ -289,58 +371,76 @@ func toSessionView(r sessionRow, projects map[string]projectView) sessionView {
 	monogram := "GN"
 	displayName := "General"
 	accentToken := "neutral"
+	var projPlan, projImpl *int
 	if r.PrimaryProjectID != nil && *r.PrimaryProjectID != "" {
 		if pv, ok := projects[*r.PrimaryProjectID]; ok {
 			monogram = pv.Monogram
 			displayName = pv.DisplayName
 			accentToken = pv.AccentToken
+			projPlan = pv.PlanSwarmReviewRounds
+			projImpl = pv.ImplSwarmReviewRounds
 		} else {
 			monogram = strings.ToUpper(*r.PrimaryProjectID)
 			displayName = *r.PrimaryProjectID
 		}
 	}
+	pol := config.ResolveSwarmReviewPolicy(cur, projPlan, projImpl, r.PlanSwarmReviewRounds, r.ImplSwarmReviewRounds)
 	isPinned := r.AttentionState != "archived" && r.PinnedAt != nil && *r.PinnedAt > 0
 	var pinnedAt *int64
 	if isPinned {
 		pinnedAt = r.PinnedAt
 	}
 	return sessionView{
-		ID:                      r.ID,
-		PrimaryProjectID:        r.PrimaryProjectID,
-		LinkedProjectIDs:        linked,
-		ParentSessionID:         r.ParentSessionID,
-		ActiveFlowRunID:         r.ActiveFlowRunID,
-		FlowNodeID:              r.FlowNodeID,
-		Monogram:                monogram,
-		DisplayName:             displayName,
-		AccentToken:             accentToken,
-		Title:                   r.Title,
-		Source:                  r.Source,
-		TaskKind:                r.TaskKind,
-		Mode:                    r.Mode,
-		UnattendedMode:          r.UnattendedMode,
-		WorktreePath:            r.WorktreePath,
-		GitBranch:               r.GitBranch,
-		RoleID:                  r.RoleID,
-		EngineID:                r.EngineID,
-		ModelID:                 r.ModelID,
-		Effort:                  r.Effort,
-		BehaviorProfileID:       r.BehaviorProfileID,
-		ACPSessionRef:           r.ACPSessionRef,
-		FrozenPrefixSHA256:      r.FrozenPrefixSHA256,
-		AttentionState:          r.AttentionState,
-		AttentionSummary:        r.AttentionSummary,
-		ExecutionLeaseID:        r.ExecutionLeaseID,
-		ConsecutiveGateFailures: r.ConsecutiveGateFailures,
-		ReproEvidenceRef:        r.ReproEvidenceRef,
-		TurnCount:               r.TurnCount,
-		ContextUsagePct:         r.ContextUsagePct,
-		LastEventSeq:            r.LastEventSeq,
-		UpdatedAt:               r.UpdatedAt,
-		Pinned:                  isPinned,
-		PinnedAt:                pinnedAt,
-		Archived:                r.AttentionState == "archived",
+		ID:                             r.ID,
+		PrimaryProjectID:               r.PrimaryProjectID,
+		LinkedProjectIDs:               linked,
+		ParentSessionID:                r.ParentSessionID,
+		ActiveFlowRunID:                r.ActiveFlowRunID,
+		FlowNodeID:                     r.FlowNodeID,
+		Monogram:                       monogram,
+		DisplayName:                    displayName,
+		AccentToken:                    accentToken,
+		Title:                          r.Title,
+		Source:                         r.Source,
+		TaskKind:                       r.TaskKind,
+		Mode:                           r.Mode,
+		UnattendedMode:                 r.UnattendedMode,
+		WorktreePath:                   r.WorktreePath,
+		GitBranch:                      r.GitBranch,
+		RoleID:                         r.RoleID,
+		EngineID:                       r.EngineID,
+		ModelID:                        r.ModelID,
+		Effort:                         r.Effort,
+		BehaviorProfileID:              r.BehaviorProfileID,
+		ACPSessionRef:                  r.ACPSessionRef,
+		FrozenPrefixSHA256:             r.FrozenPrefixSHA256,
+		AttentionState:                 r.AttentionState,
+		AttentionSummary:               r.AttentionSummary,
+		ExecutionLeaseID:               r.ExecutionLeaseID,
+		ConsecutiveGateFailures:        r.ConsecutiveGateFailures,
+		ReproEvidenceRef:               r.ReproEvidenceRef,
+		TurnCount:                      r.TurnCount,
+		ContextUsagePct:                r.ContextUsagePct,
+		LastEventSeq:                   r.LastEventSeq,
+		UpdatedAt:                      r.UpdatedAt,
+		Pinned:                         isPinned,
+		PinnedAt:                       pinnedAt,
+		Archived:                       r.AttentionState == "archived",
+		PlanSwarmReviewRounds:          r.PlanSwarmReviewRounds,
+		ImplSwarmReviewRounds:          r.ImplSwarmReviewRounds,
+		EffectivePlanSwarmReviewRounds: pol.PlanRounds,
+		EffectiveImplSwarmReviewRounds: pol.ImplRounds,
 	}
+}
+
+func (s *Server) toSessionView(r sessionRow, projects map[string]projectView) sessionView {
+	var cur config.UserSettings
+	if s != nil {
+		cur, _ = s.CurrentSettings()
+	} else {
+		cur = config.DefaultUserSettings()
+	}
+	return toSessionViewWithSettings(r, projects, cur)
 }
 
 // sessionOrderByClause mirrors the sidebar/list total order: non-archived rows first, then
@@ -672,6 +772,38 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 		return nil, fmt.Errorf("server: query archive pool: %w", err)
 	}
 	var out []sessionView
+	curArchiveSettings, _ := s.CurrentSettings()
+	// Archive rows carry no review-round overrides, but the archive view still resolves the
+	// effective policy (project overrides by monogram + global settings) instead of reporting
+	// global-only values.
+	archiveProjects := map[string]projectView{}
+	if projMap, _, perr := s.loadProjectMap(ctx); perr != nil {
+		s.reportErr(perr)
+	} else if len(projMap) > 0 {
+		archiveProjects = projMap
+	}
+	archiveProjByMono := make(map[string]projectView, len(archiveProjects))
+	if len(archiveProjects) > 0 {
+		// Build the monogram index deterministically (sorted project IDs, first claim wins) and
+		// never index an empty monogram or the General "GN" default, so a General archive row can
+		// never accidentally inherit another project's review-round overrides.
+		archiveProjIDs := make([]string, 0, len(archiveProjects))
+		for pid := range archiveProjects {
+			archiveProjIDs = append(archiveProjIDs, pid)
+		}
+		sort.Strings(archiveProjIDs)
+		for _, pid := range archiveProjIDs {
+			pv := archiveProjects[pid]
+			mono := strings.TrimSpace(pv.Monogram)
+			if mono == "" || mono == archiveGeneralMonogram {
+				continue
+			}
+			if _, exists := archiveProjByMono[mono]; exists {
+				continue
+			}
+			archiveProjByMono[mono] = pv
+		}
+	}
 	for rows.Next() {
 		var id, source, model, title, projTokens string
 		var updatedAt int64
@@ -689,7 +821,7 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 		if nullTitle.Valid {
 			title = nullTitle.String
 		}
-		mono := "GN"
+		mono := archiveGeneralMonogram
 		displayName := "General"
 		accent := "neutral"
 		for _, tok := range strings.Fields(projTokens) {
@@ -700,18 +832,28 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 				break
 			}
 		}
+		var projPlan, projImpl *int
+		if mono != archiveGeneralMonogram {
+			if pv, ok := archiveProjByMono[mono]; ok {
+				projPlan = pv.PlanSwarmReviewRounds
+				projImpl = pv.ImplSwarmReviewRounds
+			}
+		}
+		archivePol := config.ResolveSwarmReviewPolicy(curArchiveSettings, projPlan, projImpl, nil, nil)
 		out = append(out, sessionView{
-			ID:               id,
-			LinkedProjectIDs: []string{},
-			Monogram:         mono,
-			DisplayName:      displayName,
-			AccentToken:      accent,
-			Title:            title,
-			Source:           source,
-			ModelID:          model,
-			AttentionState:   "archived",
-			UpdatedAt:        updatedAt,
-			Archived:         true,
+			ID:                             id,
+			LinkedProjectIDs:               []string{},
+			Monogram:                       mono,
+			DisplayName:                    displayName,
+			AccentToken:                    accent,
+			Title:                          title,
+			Source:                         source,
+			ModelID:                        model,
+			AttentionState:                 "archived",
+			UpdatedAt:                      updatedAt,
+			Archived:                       true,
+			EffectivePlanSwarmReviewRounds: archivePol.PlanRounds,
+			EffectiveImplSwarmReviewRounds: archivePol.ImplRounds,
 		})
 	}
 	if rerr := rows.Err(); rerr != nil {

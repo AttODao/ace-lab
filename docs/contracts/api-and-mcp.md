@@ -272,6 +272,46 @@ Related session-lifecycle behavior on the same channel and on the send path:
   AND TRIM(COALESCE(flow_node_id, '')) = ''`, so archived sessions stay terminal and flow workers
   stay flow-engine owned.
 
+### Swarm Review Rounds Contract (Settings / Projects / Sessions)
+
+Planning and implementation Swarm review rounds are governed by one shared value domain and one
+resolution precedence (`session > project > global`):
+
+- **Value domain** — `-1` = unlimited (review rounds repeat until `0` actionable findings remain,
+  guarded by the gate's cumulative finding-signature stagnation guard and `MaxSwarmReviewRounds`
+  circuit breaker), `0` = disabled (no auxiliary review swarm is launched or reused; for
+  `impl_swarm_review_rounds` the clean-context 2-stage reviewer still runs with the default `2`
+  auto-return repair rounds when triggered by `review_strictness` / diff threshold), `1..50` =
+  finite cap on review rounds with a **mandatory early stop** as soon as `0` actionable findings
+  remain. Any other value (e.g. `-2`, `51`) is invalid.
+- **Defaults** — global `plan_swarm_review_rounds = 1` and `impl_swarm_review_rounds = 2`.
+- **Inheritance** — each lower scope stores a nullable override: `null` (or omission on `PATCH`)
+  inherits from the parent scope, so an explicit project override wins over the global setting and
+  an explicit session override wins over both. An explicit `0` is a real value (disable), never an
+  inherit sentinel.
+- **Legacy compatibility** — `review_swarm_enabled = false` keeps its historical effect by zeroing
+  the inherited implementation-scope baseline (review Swarm disabled), while explicit project or
+  session `impl_swarm_review_rounds` overrides still take precedence.
+
+Per-endpoint surface:
+
+- **`GET/PATCH/DELETE /api/v1/settings`** (and MCP **`ace_settings_update`**) — persist and return
+  `plan_swarm_review_rounds` and `impl_swarm_review_rounds` (defaults `1` / `2`, domain `-1` or
+  `0..50`). Out-of-range or non-integer input is rejected with **`422`** and zero side effects;
+  `DELETE` (Factory Reset) restores the defaults.
+- **`GET/POST/PATCH /api/v1/projects`** — every project payload carries nullable
+  `plan_swarm_review_rounds` and `impl_swarm_review_rounds` (`null` = inherit global, `-1` or
+  `0..50` = explicit override). `POST` and `PATCH` reject invalid values with **`422`** and zero
+  side effects.
+- **`GET/POST/PATCH /api/v1/sessions`** — every session payload carries the nullable overrides
+  `plan_swarm_review_rounds` and `impl_swarm_review_rounds` (`null` = inherit project/global) plus
+  the resolved **`effective_plan_swarm_review_rounds`** and
+  **`effective_impl_swarm_review_rounds`**. `POST` and `PATCH` accept the override fields, reject
+  invalid values with **`422`** and zero side effects, and reject any attempt to set them on a
+  side session with **`422`**. The `POST /api/v1/sessions` idempotency request hash includes both
+  `plan_swarm_review_rounds` and `impl_swarm_review_rounds`, so two otherwise-identical create
+  requests that differ only in review rounds never collide as duplicates.
+
 ### Non-`/api/v1` Surface
 
 | Mux | Pattern | Behavior |
@@ -429,6 +469,27 @@ operator configures a backend:
     feature slots apply; the `ace_swarm_start` schema description advertises the explore/plan
     (lens-only, pre-plan) and review/final_review (adversarial review before commit/ship) preset
     intents.
+- **Swarm review rounds enforcement & `review_round_status`** — the MCP server resolves the
+  effective `SwarmReviewPolicy` through its `SwarmReviewPolicyProvider` (`session > project >
+  global`, clamping the implementation baseline to `0` when `review_swarm_enabled = false`) and
+  applies `plan_swarm_review_rounds` to planning Swarm runs and `impl_swarm_review_rounds` to
+  implementation/review Swarm runs:
+  - `0` disables review rounds for that scope (no review round is launched or required; for
+    `impl_swarm_review_rounds` the clean-context 2-stage reviewer still runs when triggered by
+    `review_strictness` / diff threshold with the default `2` auto-return repair rounds).
+  - `N` (`1..50`) caps review rounds at `N` with a **mandatory early stop** the moment a round
+    reports `0` actionable findings.
+  - `-1` repeats review rounds until a round reports `0` actionable findings (bounded by the
+    gate's unlimited-mode cumulative finding-signature stagnation guard and the hard
+    `MaxSwarmReviewRounds` (`50`) circuit-breaker cap).
+  - **`ace_swarm_start` / `ace_swarm_wait` responses** include a `review_round_status` object on
+    terminal (`done` / `partial_done`) `plan` / `explore` / `review` / `final_review` runs
+    describing the active policy and progress for the run (scope `plan` | `impl`, configured
+    rounds, completed rounds, actionable finding count, `should_continue`, and a `stop_reason`
+    enum of `zero_actionable_findings`, `max_rounds`, `disabled`, or
+    `continue_findings_remain`), so the coordinator can tell whether review rounds are
+    disabled, capped out, completed early on zero actionable findings, or still need another
+    repair round.
 - **Interactive native `invoke_subagent` denial (`PreToolUse` Case E)** — in interactive sessions
   the ACP `PreToolUse` hook denies the engine-native `invoke_subagent` fail-closed: every
   non-`image-generator` call — `research`, `self`, an empty/missing `TypeName`, or malformed/absent

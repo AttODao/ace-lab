@@ -141,31 +141,43 @@ type SwarmMemberInfo struct {
 	FinishedAt        *int64  `json:"finished_at,omitempty"`
 }
 
+// SwarmReviewRoundStatus reports the current planning/implementation Swarm review round
+// accounting after a terminal plan/explore or review swarm has been booked.
+type SwarmReviewRoundStatus struct {
+	Phase               string `json:"phase"`
+	ConfiguredMaxRounds int    `json:"configured_max_rounds"`
+	RoundCompleted      int    `json:"round_completed"`
+	ActionableFindings  int    `json:"actionable_findings"`
+	ShouldContinue      bool   `json:"should_continue"`
+	StopReason          string `json:"stop_reason"` // "zero_actionable_findings" | "max_rounds" | "disabled" | "continue_findings_remain"
+}
+
 // SwarmRunInfo is the full swarm run snapshot returned by ace_swarm_* tools.
 type SwarmRunInfo struct {
-	ID                string            `json:"id"`
-	OriginSessionID   *string           `json:"origin_session_id,omitempty"`
-	PrimaryProjectID  *string           `json:"primary_project_id,omitempty"`
-	Kind              string            `json:"kind"`
-	Preset            string            `json:"preset,omitempty"`
-	IsolationMode     string            `json:"isolation_mode"`
-	Title             string            `json:"title"`
-	Goal              string            `json:"goal"`
-	WorktreePath      string            `json:"worktree_path,omitempty"`
-	BaseHeadSHA       string            `json:"base_head_sha,omitempty"`
-	DiffRef           string            `json:"diff_ref,omitempty"`
-	Status            string            `json:"status"`
-	Quorum            int               `json:"quorum"`
-	MaxCostUSD        float64           `json:"max_cost_usd"`
-	EstCostUSD        float64           `json:"est_cost_usd"`
-	AnchorAdjudicated bool              `json:"anchor_adjudicated"`
-	Digest            json.RawMessage   `json:"digest,omitempty"`
-	ErrorSummary      string            `json:"error_summary,omitempty"`
-	CreatedAt         int64             `json:"created_at"`
-	StartedAt         *int64            `json:"started_at,omitempty"`
-	FinishedAt        *int64            `json:"finished_at,omitempty"`
-	Members           []SwarmMemberInfo `json:"members"`
-	Entries           []SwarmBoardEntry `json:"entries,omitempty"`
+	ID                string                  `json:"id"`
+	OriginSessionID   *string                 `json:"origin_session_id,omitempty"`
+	PrimaryProjectID  *string                 `json:"primary_project_id,omitempty"`
+	Kind              string                  `json:"kind"`
+	Preset            string                  `json:"preset,omitempty"`
+	IsolationMode     string                  `json:"isolation_mode"`
+	Title             string                  `json:"title"`
+	Goal              string                  `json:"goal"`
+	WorktreePath      string                  `json:"worktree_path,omitempty"`
+	BaseHeadSHA       string                  `json:"base_head_sha,omitempty"`
+	DiffRef           string                  `json:"diff_ref,omitempty"`
+	Status            string                  `json:"status"`
+	Quorum            int                     `json:"quorum"`
+	MaxCostUSD        float64                 `json:"max_cost_usd"`
+	EstCostUSD        float64                 `json:"est_cost_usd"`
+	AnchorAdjudicated bool                    `json:"anchor_adjudicated"`
+	Digest            json.RawMessage         `json:"digest,omitempty"`
+	ErrorSummary      string                  `json:"error_summary,omitempty"`
+	CreatedAt         int64                   `json:"created_at"`
+	StartedAt         *int64                  `json:"started_at,omitempty"`
+	FinishedAt        *int64                  `json:"finished_at,omitempty"`
+	Members           []SwarmMemberInfo       `json:"members"`
+	Entries           []SwarmBoardEntry       `json:"entries,omitempty"`
+	ReviewRoundStatus *SwarmReviewRoundStatus `json:"review_round_status,omitempty"`
 }
 
 // SwarmRunSummary describes a swarm run entry returned by ace_swarm_list.
@@ -519,6 +531,45 @@ func swarmRunOriginSessionID(info SwarmRunInfo) string {
 	return strings.TrimSpace(*info.OriginSessionID)
 }
 
+// countActionableDigestFindings counts actionable consensus findings in a raw Swarm digest.
+// It returns known=false when the digest is empty, cannot be decoded, or cannot attest a
+// clean result: a bare `{}` object must never be misclassified as a clean zero-finding digest.
+//
+// Fail-closed on non-terminal digests: actionable findings (count > 0) are always reported as
+// known regardless of the digest status, but a zero-finding digest is trusted only when the
+// digest itself reports status "done". A "partial_done", "failed", "timed_out", "degraded", or
+// status-less digest with zero findings stays unknown so it can never clear the review rounds.
+func countActionableDigestFindings(raw json.RawMessage) (count int, known bool) {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return 0, false
+	}
+	var digest struct {
+		Status            string `json:"status"`
+		ConsensusFindings *[]struct {
+			Severity           string `json:"severity"`
+			VerificationStatus string `json:"verification_status"`
+		} `json:"consensus_findings"`
+	}
+	if err := json.Unmarshal(raw, &digest); err != nil {
+		return 0, false
+	}
+	if digest.ConsensusFindings != nil {
+		for _, f := range *digest.ConsensusFindings {
+			if strings.ToLower(strings.TrimSpace(f.Severity)) != "info" &&
+				strings.ToLower(strings.TrimSpace(f.VerificationStatus)) != "refuted" {
+				count++
+			}
+		}
+	}
+	if count > 0 {
+		return count, true
+	}
+	if strings.ToLower(strings.TrimSpace(digest.Status)) != "done" {
+		return 0, false
+	}
+	return 0, true
+}
+
 // recordSwarmPlanCredit books a plan/explore/review swarm against the session's current
 // turn generation so the flow launch gate can credit implementation work in this turn.
 // Classification is strict: only an explicit plan/explore preset or kind grants an
@@ -535,19 +586,27 @@ func swarmRunOriginSessionID(info SwarmRunInfo) string {
 // status ("done"/"partial_done"). An in-flight ("running"/"queued") run stays unburned so its
 // eventual ace_swarm_wait("done"|"partial_done") promotes the credit exactly once into that
 // turn's generation and burns the run ID from then on; replaying it is impossible.
-func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool) {
-	if state == nil {
+//
+// callerSID MUST be read from state.Policy.SessionID by the caller while holding state.mu, so
+// the session ID is never read racily: this function resolves the review policy before locking
+// state.mu and then locks it exactly once for the whole read-check-write below.
+func (s *Server) recordSwarmPlanCredit(state *SessionState, callerSID string, info *SwarmRunInfo, fromWait bool) {
+	if state == nil || info == nil {
 		return
 	}
 	runID := strings.TrimSpace(info.ID)
-	originSessionID := swarmRunOriginSessionID(info)
+	originSessionID := swarmRunOriginSessionID(*info)
 	status := strings.ToLower(strings.TrimSpace(info.Status))
 	kind := strings.ToLower(strings.TrimSpace(info.Kind))
 	preset := strings.ToLower(strings.TrimSpace(info.Preset))
 	terminal := status == "done" || status == "partial_done"
+	// Resolve the Swarm review round policy before taking state.mu so state.mu is locked
+	// exactly once for the whole read-check-write below (no unlock/relock window mid-update
+	// that could interleave a TurnGen bump).
+	callerSID = strings.TrimSpace(callerSID)
+	pol := s.resolveSwarmReviewPolicy(callerSID)
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	callerSID := strings.TrimSpace(state.Policy.SessionID)
 	if fromWait {
 		if runID == "" || callerSID == "" || originSessionID == "" || originSessionID != callerSID {
 			return
@@ -568,27 +627,30 @@ func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool
 	if terminal && runID != "" && state.CreditedSwarmRunIDs[runID] {
 		return
 	}
-	turnGen := state.ensureTurnGenLocked()
+	phase := ""
 	switch {
 	case kind == "plan" || preset == "plan":
-		state.PlanSwarmGen = turnGen
+		state.PlanSwarmGen = state.ensureTurnGenLocked()
 		state.PlanSwarmRunID = runID
 		state.PlanSwarmKind = "plan"
 		state.PlanSwarmFromAskPlan = state.Policy.Mode == "ask_plan"
 		state.PlanSwarmConsumed = false
 		state.PlanSwarmCarriedOnce = false
+		phase = "plan"
 	case kind == "explore" || preset == "explore":
-		state.PlanSwarmGen = turnGen
+		state.PlanSwarmGen = state.ensureTurnGenLocked()
 		state.PlanSwarmRunID = runID
 		state.PlanSwarmKind = "explore"
 		state.PlanSwarmFromAskPlan = state.Policy.Mode == "ask_plan"
 		state.PlanSwarmConsumed = false
 		state.PlanSwarmCarriedOnce = false
+		phase = "plan"
 	case kind == "review" || preset == "review" || preset == "final_review":
-		state.ReviewSwarmGen = turnGen
+		state.ReviewSwarmGen = state.ensureTurnGenLocked()
 		state.ReviewSwarmRunID = runID
 		state.ReviewSwarmConsumed = false
 		state.ReviewSwarmCarriedOnce = false
+		phase = "impl"
 	default:
 		return
 	}
@@ -598,6 +660,52 @@ func recordSwarmPlanCredit(state *SessionState, info SwarmRunInfo, fromWait bool
 		}
 		state.CreditedSwarmRunIDs[runID] = true
 	}
+	if !terminal {
+		return
+	}
+	actionable, known := countActionableDigestFindings(info.Digest)
+	lastActionable := -1
+	if known {
+		lastActionable = actionable
+	}
+	clean := known && actionable == 0
+	var polRounds, completed int
+	if phase == "plan" {
+		state.PlanSwarmRoundsCompleted++
+		state.PlanSwarmLastActionableCount = lastActionable
+		state.PlanSwarmClean = clean
+		polRounds = pol.PlanRounds
+		completed = state.PlanSwarmRoundsCompleted
+	} else {
+		state.ReviewSwarmRoundsCompleted++
+		state.ReviewSwarmLastActionableCount = lastActionable
+		state.ReviewSwarmClean = clean
+		polRounds = pol.ImplRounds
+		completed = state.ReviewSwarmRoundsCompleted
+	}
+	statusInfo := &SwarmReviewRoundStatus{
+		Phase:               phase,
+		ConfiguredMaxRounds: polRounds,
+		RoundCompleted:      completed,
+		ActionableFindings:  lastActionable,
+	}
+	switch {
+	case polRounds == 0:
+		// Review rounds are disabled by policy (e.g. an explore swarm under
+		// plan_swarm_review_rounds=0): never ask the caller to continue another round.
+		statusInfo.ShouldContinue = false
+		statusInfo.StopReason = "disabled"
+	case clean:
+		statusInfo.ShouldContinue = false
+		statusInfo.StopReason = "zero_actionable_findings"
+	case polRounds > 0 && completed >= polRounds:
+		statusInfo.ShouldContinue = false
+		statusInfo.StopReason = "max_rounds"
+	default:
+		statusInfo.ShouldContinue = true
+		statusInfo.StopReason = "continue_findings_remain"
+	}
+	info.ReviewRoundStatus = statusInfo
 }
 
 // revokeSwarmPlanCredit drops a plan/review credit that the named run issued after the run
@@ -775,6 +883,48 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 		}
 	}
 
+	// Mechanical Swarm review round enforcement (L3): planning (plan/explore) and
+	// implementation (review/final_review) rounds obey the session's resolved policy.
+	// explore is always allowed even when plan review rounds are disabled.
+	isPlanReview := strings.EqualFold(kind, "plan") || strings.EqualFold(preset, "plan")
+	isExploreStart := strings.EqualFold(kind, "explore") || strings.EqualFold(preset, "explore")
+	pol := s.resolveSwarmReviewPolicy(pctx.SessionID)
+	if isPlanReview && !isExploreStart {
+		if pol.PlanRounds == 0 {
+			return "ace_swarm_start: plan swarm review is disabled for this session (plan_swarm_review_rounds=0); skip plan review and proceed directly", true
+		}
+		state.mu.Lock()
+		turnGen := state.ensureTurnGenLocked()
+		planClean := state.PlanSwarmClean
+		planGen := state.PlanSwarmGen
+		planRoundsCompleted := state.PlanSwarmRoundsCompleted
+		agentFlowGen := state.AgentFlowGen
+		planConsumed := state.PlanSwarmConsumed
+		state.mu.Unlock()
+		if planClean && planGen == turnGen && agentFlowGen != turnGen {
+			return "ace_swarm_start: plan swarm review already completed with 0 actionable findings (early stop); proceed to implementation", true
+		}
+		if pol.PlanRounds > 0 && planGen == turnGen && planRoundsCompleted >= pol.PlanRounds && agentFlowGen != turnGen && !planConsumed {
+			return fmt.Sprintf("ace_swarm_start: plan swarm review already reached the configured maximum (%d/%d rounds) for this turn; proceed to implementation", planRoundsCompleted, pol.PlanRounds), true
+		}
+	} else if isReviewSwarmStart(preset, kind, diffRef, isolationMode, args.AnchorAdjudicates) {
+		if pol.ImplRounds == 0 {
+			return "ace_swarm_start: implementation review swarm is disabled for this session (impl_swarm_review_rounds=0); skip review swarm and proceed", true
+		}
+		state.mu.Lock()
+		turnGen := state.ensureTurnGenLocked()
+		reviewClean := state.ReviewSwarmClean
+		reviewGen := state.ReviewSwarmGen
+		reviewRoundsCompleted := state.ReviewSwarmRoundsCompleted
+		state.mu.Unlock()
+		if reviewClean && reviewGen == turnGen {
+			return "ace_swarm_start: implementation review swarm already completed with 0 actionable findings (early stop); stop reviewing and proceed", true
+		}
+		if pol.ImplRounds > 0 && reviewGen == turnGen && reviewRoundsCompleted >= pol.ImplRounds {
+			return fmt.Sprintf("ace_swarm_start: implementation review swarm already reached the configured maximum (%d/%d rounds) for this turn; stop reviewing and proceed", reviewRoundsCompleted, pol.ImplRounds), true
+		}
+	}
+
 	explicitPID := strings.TrimSpace(args.PrimaryProjectID)
 	var primaryPtr *string
 	if explicitPID != "" {
@@ -887,7 +1037,7 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	if err != nil {
 		return fmt.Sprintf("ace_swarm_start: %v", err), true
 	}
-	recordSwarmPlanCredit(state, info, false)
+	s.recordSwarmPlanCredit(state, pctx.SessionID, &info, false)
 	return marshalSwarmRunInfo("ace_swarm_start", info)
 }
 
@@ -903,6 +1053,7 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
 	ephemeral := state.EphemeralNoSessionRow
+	callerSID := state.Policy.SessionID
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_wait: refused inside a flow or swarm worker session", true
@@ -941,7 +1092,7 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 		}
 		revokeSwarmPlanCredit(state, revokeID)
 	default:
-		recordSwarmPlanCredit(state, info, true)
+		s.recordSwarmPlanCredit(state, callerSID, &info, true)
 	}
 	return marshalSwarmRunInfo("ace_swarm_wait", info)
 }

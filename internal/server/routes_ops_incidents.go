@@ -421,6 +421,7 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 			deltaSnap = snap
 		}
 	}
+	pol := s.ResolveSessionSwarmReviewPolicy(row.ID)
 	res, err := s.gateRunner.Run(ctx, gate.GateRunRequest{
 		SessionID:                  row.ID,
 		TurnSeq:                    max(row.TurnCount, 1),
@@ -433,6 +434,7 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 		DeltaSnapshot:              deltaSnap,
 		CompletedReviewSwarmRunID:  completedReviewRunID,
 		CompletedReviewFingerprint: completedReviewFP,
+		ImplSwarmReviewRounds:      &pol.ImplRounds,
 	})
 	if err != nil &&
 		!errors.Is(err, gate.ErrReviewerBlocked) &&

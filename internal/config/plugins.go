@@ -124,6 +124,14 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 				v := *p.PinnedRank
 				cp.PinnedRank = &v
 			}
+			if p.PlanSwarmReviewRounds != nil {
+				v := *p.PlanSwarmReviewRounds
+				cp.PlanSwarmReviewRounds = &v
+			}
+			if p.ImplSwarmReviewRounds != nil {
+				v := *p.ImplSwarmReviewRounds
+				cp.ImplSwarmReviewRounds = &v
+			}
 			projects[i] = cp
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/glob"
@@ -176,6 +177,9 @@ type ProjectConfig struct {
 	CapabilityTags []string `toml:"capability_tags"`
 	AccentToken    string   `toml:"accent_token"`
 	PinnedRank     *int     `toml:"pinned_rank"`
+
+	PlanSwarmReviewRounds *int `toml:"plan_swarm_review_rounds" json:"plan_swarm_review_rounds,omitempty"`
+	ImplSwarmReviewRounds *int `toml:"impl_swarm_review_rounds" json:"impl_swarm_review_rounds,omitempty"`
 }
 
 // ApprovalsConfig configures policy broker deny globs and probe allowlist extensions.
@@ -1455,6 +1459,65 @@ const (
 	MaxUserAutoTitleInterval = 50
 )
 
+// Defaults and bounds for configurable planning and implementation Swarm review rounds.
+// 0 disables review rounds, 1..MaxSwarmReviewRounds caps finite rounds, and
+// SwarmReviewRoundsUnlimited (-1) repeats until zero actionable findings. A nil/NULL scope
+// value inherits from its parent (session > project > global).
+const (
+	SwarmReviewRoundsUnlimited   = -1
+	DefaultPlanSwarmReviewRounds = 1
+	DefaultImplSwarmReviewRounds = 2
+	MaxSwarmReviewRounds         = 50
+)
+
+// SwarmReviewPolicy holds resolved Swarm review round limits for planning and implementation.
+type SwarmReviewPolicy struct {
+	PlanRounds int `json:"plan_rounds"`
+	ImplRounds int `json:"impl_rounds"`
+}
+
+// IsValidSwarmReviewRounds reports whether v is a supported Swarm review round value.
+func IsValidSwarmReviewRounds(v int) bool {
+	return v == SwarmReviewRoundsUnlimited || (v >= 0 && v <= MaxSwarmReviewRounds)
+}
+
+// FormatSwarmReviewRounds renders v as a human-facing round label.
+func FormatSwarmReviewRounds(v int) string {
+	if v == SwarmReviewRoundsUnlimited {
+		return "unlimited"
+	}
+	return strconv.Itoa(v)
+}
+
+// ResolveSwarmReviewPolicy resolves effective Swarm review rounds with
+// session > project > global precedence, skipping nil or invalid overrides.
+func ResolveSwarmReviewPolicy(global UserSettings, projectPlan, projectImpl, sessionPlan, sessionImpl *int) SwarmReviewPolicy {
+	plan := DefaultPlanSwarmReviewRounds
+	if IsValidSwarmReviewRounds(global.PlanSwarmReviewRounds) {
+		plan = global.PlanSwarmReviewRounds
+	}
+	impl := DefaultImplSwarmReviewRounds
+	if IsValidSwarmReviewRounds(global.ImplSwarmReviewRounds) {
+		impl = global.ImplSwarmReviewRounds
+	}
+	if !global.ReviewSwarmEnabled {
+		impl = 0
+	}
+	if projectPlan != nil && IsValidSwarmReviewRounds(*projectPlan) {
+		plan = *projectPlan
+	}
+	if projectImpl != nil && IsValidSwarmReviewRounds(*projectImpl) {
+		impl = *projectImpl
+	}
+	if sessionPlan != nil && IsValidSwarmReviewRounds(*sessionPlan) {
+		plan = *sessionPlan
+	}
+	if sessionImpl != nil && IsValidSwarmReviewRounds(*sessionImpl) {
+		impl = *sessionImpl
+	}
+	return SwarmReviewPolicy{PlanRounds: plan, ImplRounds: impl}
+}
+
 // UserSettings stores persisted user interface and agent preference settings.
 type UserSettings struct {
 	Theme                         string                          `json:"theme"`
@@ -1489,6 +1552,8 @@ type UserSettings struct {
 	AutoMacroSynthesis            bool                            `json:"auto_macro_synthesis"`
 	PruneIdleEpochs               int                             `json:"prune_idle_epochs"`
 	ReviewSwarmEnabled            bool                            `json:"review_swarm_enabled"`
+	PlanSwarmReviewRounds         int                             `json:"plan_swarm_review_rounds"`
+	ImplSwarmReviewRounds         int                             `json:"impl_swarm_review_rounds"`
 	AutoTitleInterval             int                             `json:"auto_title_interval"`
 	FeatureModels                 map[string]FeatureModelOverride `json:"feature_models"`
 	PluginEnabled                 map[string]bool                 `json:"plugin_enabled"`
@@ -1529,6 +1594,8 @@ func DefaultUserSettings() UserSettings {
 		AutoMacroSynthesis:            true,
 		PruneIdleEpochs:               0,
 		ReviewSwarmEnabled:            true,
+		PlanSwarmReviewRounds:         DefaultPlanSwarmReviewRounds,
+		ImplSwarmReviewRounds:         DefaultImplSwarmReviewRounds,
 		AutoTitleInterval:             DefaultAutoTitleInterval,
 		FeatureModels:                 map[string]FeatureModelOverride{},
 		PluginEnabled:                 map[string]bool{},
@@ -1949,6 +2016,12 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidAutoTitleInterval(out.AutoTitleInterval) {
 		out.AutoTitleInterval = def.AutoTitleInterval
+	}
+	if !IsValidSwarmReviewRounds(out.PlanSwarmReviewRounds) {
+		out.PlanSwarmReviewRounds = def.PlanSwarmReviewRounds
+	}
+	if !IsValidSwarmReviewRounds(out.ImplSwarmReviewRounds) {
+		out.ImplSwarmReviewRounds = def.ImplSwarmReviewRounds
 	}
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for slot, ov := range s.FeatureModels {

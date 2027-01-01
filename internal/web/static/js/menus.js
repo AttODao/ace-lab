@@ -352,6 +352,147 @@
     openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 320, role: 'dialog', focusFirst: false });
   }
 
+  function isSideSessionObj(sess) {
+    return Boolean(sess && (
+      String(sess.source || '') === 'side_session' ||
+      String(sess.task_kind || '') === 'side_session'
+    ));
+  }
+
+  function roundsSourceLabel(source) {
+    const key = source === 'project'
+      ? 'swarm_rounds.source_project'
+      : (source === 'session' ? 'swarm_rounds.source_session' : 'swarm_rounds.source_global');
+    const fallback = source === 'project' ? 'Project' : (source === 'session' ? 'Session' : 'Global');
+    const jaFallback = source === 'project' ? 'プロジェクト' : (source === 'session' ? 'セッション' : 'グローバル');
+    return tr(key, fallback, jaFallback);
+  }
+
+  function sessionRoundsTarget(sess, draftMode) {
+    if (draftMode) {
+      return {
+        isDraft: true,
+        id: '',
+        plan: state.draftPlanSwarmReviewRounds,
+        impl: state.draftImplSwarmReviewRounds
+      };
+    }
+    const s = sess || {};
+    return {
+      isDraft: false,
+      id: String(s.id || ''),
+      plan: (s.plan_swarm_review_rounds === undefined ? null : s.plan_swarm_review_rounds),
+      impl: (s.impl_swarm_review_rounds === undefined ? null : s.impl_swarm_review_rounds)
+    };
+  }
+
+  function buildSessionRoundsPopoverHTML(targetSid) {
+    const activeSess = activeSessionObj();
+    let sess = null;
+    let draftMode = false;
+    if (targetSid) {
+      sess = findSessionByID(targetSid);
+    } else if (state.draft && !activeSess) {
+      draftMode = true;
+    } else {
+      sess = activeSess;
+    }
+    if (!sess && !draftMode) {
+      return `<div class="popover-card-pad"><div class="sb-empty">${esc(tr('chat.select_session', 'Select or create a session', 'セッションを選択または作成してください'))}</div></div>`;
+    }
+    const side = isSideSessionObj(sess);
+    const pid = sess ? (sess.primary_project_id || null) : (state.draft ? state.draft.primary_project_id : null);
+    const project = pid && typeof projectByID === 'function' ? projectByID(pid) : null;
+    const target = sessionRoundsTarget(sess, draftMode);
+    const sessionOverride = draftMode
+      ? { plan_swarm_review_rounds: target.plan, impl_swarm_review_rounds: target.impl }
+      : sess;
+    const resolved = typeof AceLab.resolveSwarmReviewPolicy === 'function'
+      ? AceLab.resolveSwarmReviewPolicy(state.settings, project, sessionOverride)
+      : { plan_rounds: 1, impl_rounds: 2, plan_source: 'global', impl_source: 'global', planRounds: 1, implRounds: 2 };
+    const parentResolved = typeof AceLab.resolveSwarmReviewPolicy === 'function'
+      ? AceLab.resolveSwarmReviewPolicy(state.settings, project, null)
+      : resolved;
+    const planVal = typeof AceLab.isValidSwarmReviewRounds === 'function' && AceLab.isValidSwarmReviewRounds(target.plan) ? target.plan : null;
+    const implVal = typeof AceLab.isValidSwarmReviewRounds === 'function' && AceLab.isValidSwarmReviewRounds(target.impl) ? target.impl : null;
+    const shortFn = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+      ? AceLab.formatSwarmReviewRoundsShort
+      : (v) => String(v);
+    const summary = tr(
+      'swarm_rounds.effective_summary',
+      'Plan: {plan} · Impl: {impl}',
+      '計画: {plan} · 実装: {impl}',
+      { plan: shortFn(resolved.plan_rounds), impl: shortFn(resolved.impl_rounds) }
+    );
+    const sourceSummary = tr(
+      'swarm_rounds.source_summary',
+      'Source: Plan {plan} · Impl {impl}',
+      '適用元: 計画 {plan} · 実装 {impl}',
+      { plan: roundsSourceLabel(resolved.plan_source), impl: roundsSourceLabel(resolved.impl_source) }
+    );
+    const sidAttr = sess && sess.id ? ` data-session-id="${esc(sess.id)}"` : ' data-draft-rounds="1"';
+    const disabled = side ? ' disabled' : '';
+    const planInherited = `${roundsSourceLabel(parentResolved.plan_source || 'global')}: ${typeof AceLab.formatSwarmReviewRounds === 'function' ? AceLab.formatSwarmReviewRounds(parentResolved.plan_rounds) : String(parentResolved.plan_rounds)}`;
+    const implInherited = `${roundsSourceLabel(parentResolved.impl_source || 'global')}: ${typeof AceLab.formatSwarmReviewRounds === 'function' ? AceLab.formatSwarmReviewRounds(parentResolved.impl_rounds) : String(parentResolved.impl_rounds)}`;
+    const renderControl = (kind, field, value, inheritedLabel) => {
+      if (typeof AceLab.renderSwarmReviewRoundsControlHTML !== 'function') return '';
+      const labelKey = kind === 'plan' ? 'session.rounds_plan_label' : 'session.rounds_impl_label';
+      const labelFallback = kind === 'plan' ? 'Plan Swarm' : 'Implementation Swarm';
+      const jaFallback = kind === 'plan' ? '計画スウォーム' : '実装スウォーム';
+      const aria = tr(labelKey, labelFallback, jaFallback);
+      const attrs = { 'data-session-rounds-field': field };
+      if (sess && sess.id) attrs['data-session-id'] = sess.id;
+      else attrs['data-draft-rounds'] = '1';
+      const customAttrs = { 'data-session-rounds-custom': field };
+      if (sess && sess.id) customAttrs['data-session-id'] = sess.id;
+      else customAttrs['data-draft-rounds'] = '1';
+      return AceLab.renderSwarmReviewRoundsControlHTML({
+        id: `session-rounds-${kind}`,
+        ariaLabel: aria,
+        value,
+        allowInherit: true,
+        inheritedValue: kind === 'plan' ? parentResolved.plan_rounds : parentResolved.impl_rounds,
+        inheritedLabel,
+        scope: 'session',
+        kind,
+        action: 'session-rounds-seg',
+        attrs,
+        customInputId: `session-rounds-${kind}-custom`,
+        customAttrs,
+        disabled: side
+      });
+    };
+    const planLabel = tr('session.rounds_plan_label', 'Plan Swarm', '計画スウォーム');
+    const implLabel = tr('session.rounds_impl_label', 'Implementation Swarm', '実装スウォーム');
+    const sideNote = side
+      ? `<div class="row-sub swarm-rounds-readonly-note">${esc(tr('swarm_rounds.readonly_side', 'Side sessions are read-only; review rounds cannot be edited.', 'サイドセッションは参照専用のためレビュー回数を編集できません。'))}</div>`
+      : '';
+    const title = tr('session.rounds_title', 'SWARM REVIEW ROUNDS', 'スウォームレビュー回数');
+    const body = `<div class="popover-card-pad swarm-rounds-pop">
+      <div class="menu-section-label">${esc(title)}</div>
+      <div class="swarm-rounds-pop-summary tabular">${esc(summary)}</div>
+      <div class="row-sub swarm-rounds-pop-source"${sidAttr}>${esc(sourceSummary)}</div>
+      ${sideNote}
+      <div class="row-sub">${esc(planLabel)}</div>
+      ${renderControl('plan', 'plan_swarm_review_rounds', planVal, planInherited)}
+      <div class="row-sub">${esc(implLabel)}</div>
+      ${renderControl('impl', 'impl_swarm_review_rounds', implVal, implInherited)}
+    </div>`;
+    return body;
+  }
+
+  function openSessionRoundsPopover(anchorEl, targetSid) {
+    const anchor = anchorEl || el('session-rounds-btn');
+    const html = buildSessionRoundsPopoverHTML(targetSid || (state.currentSessionId || ''));
+    openPopover('session-rounds', html, {
+      anchorEl: anchor,
+      placement: 'bottom-end',
+      width: 316,
+      role: 'dialog',
+      focusFirst: false
+    });
+  }
+
   function openSessionMenuDropdown(anchorEl) {
     const sess = activeSessionObj();
     const unatt = activeUnattended();
@@ -376,6 +517,21 @@
           <span class="menu-item-left">${ico(pinnedNow ? 'pin-filled' : 'pin', 16)}<span>${esc(pinnedNow ? tr('sidebar.unpin_session', 'Unpin session', 'ピン留めを解除') : tr('sidebar.pin_session', 'Pin session', 'セッションをピン留め'))}</span></span>
         </button>`
       : '';
+    let roundsRow = '';
+    if (sess && !isSideSessionObj(sess)) {
+      const projForRounds = sess.primary_project_id && typeof projectByID === 'function' ? projectByID(sess.primary_project_id) : null;
+      const pol = typeof AceLab.resolveSwarmReviewPolicy === 'function'
+        ? AceLab.resolveSwarmReviewPolicy(state.settings, projForRounds, sess)
+        : null;
+      const shortFn = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+        ? AceLab.formatSwarmReviewRoundsShort
+        : (v) => String(v);
+      const meta = pol ? `${shortFn(pol.plan_rounds)}·${shortFn(pol.impl_rounds)}` : '';
+      roundsRow = `<button type="button" class="menu-item" data-action="open-session-rounds" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('session.rounds_btn', 'Swarm rounds', 'スウォーム回数'))}</span></span>
+          <span class="menu-item-meta tabular">${esc(meta)}</span>
+        </button>`;
+    }
     const rewindRow = sess && state.checkpoints && state.checkpoints.length > 0
       ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${latestTurn}">
           <span class="menu-item-left">${ico('rewind', 16)}<span>${esc(tr('session.rewind', 'Rewind checkpoint…', 'チェックポイントへ戻る…'))}</span></span>
@@ -414,6 +570,7 @@
       ${renameRow}
       ${copyIdRow}
       ${pinRow}
+      ${roundsRow}
       <button type="button" class="menu-item" data-action="toggle-unattended">
         <span class="menu-item-left">${ico('moon', 16)}<span>${esc(tr('session.unattended_auto', 'Unattended Auto', '無人自動実行'))}</span></span>
         <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
@@ -856,6 +1013,11 @@
       : `<button type="button" class="menu-item" data-action="toggle-pin-session" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico(pinnedCtx ? 'pin-filled' : 'pin', 15)}<span>${esc(pinnedCtx ? tr('sidebar.unpin_session', 'Unpin session', 'ピン留めを解除') : tr('sidebar.pin_session', 'Pin session', 'セッションをピン留め'))}</span></span>
       </button>`;
+    const roundsCtxItem = isSideSessionObj(s)
+      ? ''
+      : `<button type="button" class="menu-item" data-action="ctx-session-rounds" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('session.rounds_btn', 'Swarm rounds', 'スウォーム回数'))}</span></span>
+      </button>`;
     const html = `
       <button type="button" class="menu-item" data-action="ctx-open-session" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('chat', 15)}<span>${esc(tr('menu.open_session', 'Open session', 'セッションを開く'))}</span></span>
@@ -867,6 +1029,7 @@
         <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
       </button>
       ${pinCtxItem}
+      ${roundsCtxItem}
       <button type="button" class="menu-item" data-action="ctx-toggle-unatt" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('moon', 15)}<span>${esc(tr('menu.toggle_unattended', 'Toggle Unattended', '無人実行を切り替え'))}</span></span>
         <span class="${s.unattended_mode ? 'menu-badge-purple' : 'menu-item-meta'}">${s.unattended_mode ? esc(tr('menu.on', 'ON', 'オン')) : esc(tr('menu.off', 'OFF', 'オフ'))}</span>
@@ -1229,7 +1392,155 @@
       .trim();
   }
 
+  function updateSessionRoundsLocal(sid, field, value) {
+    const apply = (obj) => {
+      if (obj && typeof obj === 'object' && obj.id === sid) obj[field] = value;
+    };
+    apply(state.currentSession);
+    const buckets = state.sessionsBuckets || {};
+    for (const key of ['needs_attention', 'active_now', 'recent']) {
+      const arr = buckets[key];
+      if (Array.isArray(arr)) arr.forEach(apply);
+    }
+    if (Array.isArray(state.searchResults)) state.searchResults.forEach(apply);
+    if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+    if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+  }
+
+  function refreshSessionRoundsPopover(sid) {
+    if (!state.popover || state.popover.kind !== 'session-rounds') return;
+    const anchor = typeof el === 'function' ? el('session-rounds-btn') : null;
+    closePopover(false);
+    openSessionRoundsPopover(anchor, sid || '');
+  }
+
+  function applySessionRoundsValue(target, field, value) {
+    const ds = (target && target.dataset) || {};
+    const draftMode = Boolean(ds.draftRounds) || (!ds.sessionId && Boolean(state.draft));
+    const sid = String(ds.sessionId || '');
+    if (!draftMode && !sid) return;
+    if (!draftMode) {
+      const existing = findSessionByID(sid);
+      if (existing && isSideSessionObj(existing)) return;
+    }
+    if (draftMode) {
+      if (field === 'plan_swarm_review_rounds') {
+        state.draftPlanSwarmReviewRounds = value;
+        if (state.draft) {
+          if (value === null) delete state.draft.plan_swarm_review_rounds;
+          else state.draft.plan_swarm_review_rounds = value;
+        }
+      } else {
+        state.draftImplSwarmReviewRounds = value;
+        if (state.draft) {
+          if (value === null) delete state.draft.impl_swarm_review_rounds;
+          else state.draft.impl_swarm_review_rounds = value;
+        }
+      }
+      if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+      refreshSessionRoundsPopover('');
+      return;
+    }
+    apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}`, {
+      method: 'PATCH',
+      json: { [field]: value }
+    }).then((updated) => {
+      if (state.currentSession && state.currentSession.id === sid) {
+        if (updated && typeof updated === 'object' && updated.id === sid) {
+          Object.assign(state.currentSession, updated);
+        }
+        state.currentSession[field] = value;
+      }
+      updateSessionRoundsLocal(sid, field, value);
+      showToast(tr('swarm_rounds.updated_toast', 'Session Swarm review rounds updated', 'セッションのスウォームレビュー回数を更新しました'));
+      refreshSessionRoundsPopover(sid);
+    }).catch((err) => {
+      showToast((err && err.message) || tr('swarm_rounds.save_error_toast', 'Failed to update Swarm review rounds', 'スウォームレビュー回数の更新に失敗しました'), true);
+      refreshSessionRoundsPopover(sid);
+    });
+  }
+
+  function commitSessionRoundsCustomInput(target) {
+    if (!target || !target.dataset) return;
+    const ds = target.dataset;
+    const field = String(ds.sessionRoundsCustom || '').trim();
+    if (field !== 'plan_swarm_review_rounds' && field !== 'impl_swarm_review_rounds') return;
+    const validate = typeof AceLab.isValidSwarmReviewRounds === 'function'
+      ? AceLab.isValidSwarmReviewRounds
+      : (v) => v === -1 || (Number.isInteger(v) && v >= 0 && v <= 50);
+    const invalidToast = () => showToast(tr('swarm_rounds.invalid_toast', 'Enter -1 (unlimited) or a whole number between 0 and 50.', '-1（無制限）または 0〜50 の整数を入力してください。'), true);
+    const raw = String(target.value !== undefined ? target.value : '').trim();
+    const parsed = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!validate(parsed)) {
+      invalidToast();
+      refreshSessionRoundsPopover(String(ds.sessionId || ''));
+      return;
+    }
+    target.value = String(parsed);
+    applySessionRoundsValue(target, field, parsed);
+  }
+
+  function handleSessionRoundsChange(evt) {
+    const target = evt && evt.target;
+    if (!target || !target.dataset) return;
+    if (!target.dataset.sessionRoundsCustom) return;
+    if (String(target.tagName || '').toUpperCase() === 'BUTTON') return;
+    commitSessionRoundsCustomInput(target);
+  }
+
+  let sessionRoundsEventsWired = false;
+  function wireSessionRoundsEventsOnce() {
+    if (sessionRoundsEventsWired) return;
+    if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
+    sessionRoundsEventsWired = true;
+    document.addEventListener('change', handleSessionRoundsChange);
+    document.addEventListener('keydown', (evt) => {
+      const target = evt && evt.target;
+      if (!target || !target.dataset || !target.dataset.sessionRoundsCustom) return;
+      if (!evt.key || evt.key !== 'Enter') return;
+      if (typeof evt.preventDefault === 'function') evt.preventDefault();
+      commitSessionRoundsCustomInput(target);
+    });
+  }
+  wireSessionRoundsEventsOnce();
+
   AceLab.registerActions({
+    'open-session-rounds': (target) => {
+      const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId || '';
+      openSessionRoundsPopover(el('session-rounds-btn'), sid);
+    },
+    'session-rounds-seg': (target) => {
+      const ds = (target && target.dataset) || {};
+      if (target && target.disabled) return;
+      const field = String(ds.sessionRoundsField || '').trim();
+      if (field !== 'plan_swarm_review_rounds' && field !== 'impl_swarm_review_rounds') return;
+      const raw = String(ds.val !== undefined ? ds.val : '').trim();
+      const validate = typeof AceLab.isValidSwarmReviewRounds === 'function'
+        ? AceLab.isValidSwarmReviewRounds
+        : (v) => v === -1 || (Number.isInteger(v) && v >= 0 && v <= 50);
+      const invalidToast = () => showToast(tr('swarm_rounds.invalid_toast', 'Enter -1 (unlimited) or a whole number between 0 and 50.', '-1（無制限）または 0〜50 の整数を入力してください。'), true);
+      if (raw === 'custom') {
+        if (typeof AceLab.applySwarmReviewRoundsSegSelection === 'function') {
+          AceLab.applySwarmReviewRoundsSegSelection(target);
+        }
+        return;
+      }
+      let value = null;
+      if (raw !== '') {
+        const parsed = /^-?\d+$/.test(raw) ? Number(raw) : Number.NaN;
+        if (!validate(parsed)) {
+          invalidToast();
+          return;
+        }
+        value = parsed;
+      }
+      applySessionRoundsValue(target, field, value);
+    },
+    'ctx-session-rounds': (target) => {
+      const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId || '';
+      closePopover(false);
+      openSessionRoundsPopover(el('session-rounds-btn'), sid);
+    },
     'open-new-menu': (target) => {
       openNewDropdown(target);
     },
@@ -1447,6 +1758,9 @@
     openNewSessionMenu: openNewDropdown,
     openProjectFilterDropdown,
     openHeaderProjectPopover,
+    openSessionRoundsPopover,
+    buildSessionRoundsPopoverHTML,
+    isSideSessionObj,
     openSessionMenuDropdown,
     openModelDropdown,
     openEffortDropdown,

@@ -887,6 +887,103 @@ file/DB state, `0`-side-effect counters, or spy call counts) and runs with `-cou
 #### Post-Tool Continuation Terminal Exemptions (`internal/acp/acp_test.go`)
 - **`TestWP5dTerminalStopReasonsAndSelfContainedTools`**: terminal stop reasons (`max_cost_usd`, `quota_exceeded`, `cancelled`/`canceled`, `max_tool_steps`, `loop_guard`, `deadline_wrapup`, `refusal`, `max_tokens`, `length`, `content_filter`) never continue; an empty-text end after a terminal self-contained tool (`ace_request_handoff`, `ace_swarm_post`) is not continued **only when that tool call succeeded** — a failed call keeps the `empty_text` recovery path (success-only `SetLastToolName` tracking, pinned by `TestWP5dStopNudgeSkipsTerminalSelfContainedTool` for the Stop-verification nudge and by `TestFailedStreamToolUpdateWithEmptyToolNameClearsLastToolName`, which proves a failed `tool_call_update` carrying **no** tool name still clears a stale `lastToolName`).
 
+### 2.14 Configurable Planning and Implementation Swarm Review Rounds (`v14`, Anti-Slop `S1`–`S9` Coverage)
+
+Lockstep coverage for the `0` (auxiliary review swarms disabled while the clean-context 2-stage
+reviewer keeps its default `2` repair rounds) / `1..50` (finite cap with mandatory early stop on
+`0` actionable findings) / `-1` (unlimited until `0` actionable findings under the cumulative
+finding-signature stagnation guard and the `MaxSwarmReviewRounds` (`50`) circuit breaker) review
+round policy, `session > project > global` inheritance, schema v14, MCP round enforcement, the ACP
+dynamic `<swarm-review-policy>` tail, the gate's unlimited guard and circuit breaker, server
+REST/WS precedence (including bootstrap payloads and session idempotency hashing), and the Web UI
+controls. Every arm asserts an exact oracle (DB column state, payload fields, spy call counts,
+`0`-side-effect counters) and runs with `-race -count=1`.
+
+#### Config Domain, Normalization & Resolution (`internal/config/config_test.go`)
+- **`TestIsValidSwarmReviewRoundsAndFormat`** (`S3` tri-modal): `-2` and `51` invalid, `-1`, `0`,
+  `1`, and `50` valid boundaries; `FormatSwarmReviewRounds` renders `-1` as `"unlimited"` and all
+  other values decimally.
+- **`TestNormalizeUserSettingsSwarmReviewRounds`** (`S1` exact assertions): explicit `0` and `-1`
+  are preserved (never treated as inherit/unset), bounds `50`/`1` survive, invalid `-2`/`51` reset
+  independently to `DefaultPlanSwarmReviewRounds` (`1`) / `DefaultImplSwarmReviewRounds` (`2`),
+  and an invalid plan value never corrupts a valid implementation value.
+- **`TestResolveSwarmReviewPolicy`** (`S3` precedence matrix): global defaults (`1`/`2`), custom
+  values, explicit `0`/`-1` preserved, invalid global fallback, legacy `ReviewSwarmEnabled=false`
+  zeroing the inherited implementation baseline, and project/session overrides (including explicit
+  `0` and `-1`) winning over that zeroed baseline.
+- **`TestProjectConfigSwarmReviewRoundsLoadValidateAndClone`** (`S1`/`S3`/`S9`): TOML load keeps
+  explicit project values and leaves omitted fields `nil` (inherit); `ValidateDaemonConfig` rejects
+  out-of-range project values; plugin manifest project cloning deep-copies both round pointers so
+  cloned projects never alias each other.
+
+#### Schema `v13 -> v14` Migration (`internal/db/db_test.go`)
+- **`TestSchemaV14SwarmReviewRoundsMigration`** (`S2` real SQLite file + FK pragmas): builds a
+  genuine v13 database, upgrades through `db.Open` so `0014_swarm_review_rounds` is the only writer
+  of the four nullable columns (`projects`/`sessions` × `plan_swarm_review_rounds` /
+  `impl_swarm_review_rounds`), proves pre-existing rows keep `NULL` (inherit), round-trips explicit
+  `NULL` / `0` / `N` / `-1`, re-opens the file to assert an idempotent replay (`schema_migrations`
+  holds exactly one `14` row), checks `PRAGMA table_info` nullability, and asserts
+  `PRAGMA foreign_key_check` returns `0` rows plus reader-pool read-only behavior.
+
+#### MCP Plan/Implementation Round Enforcement & Early Stop (`internal/mcp/swarm_review_rounds_test.go`)
+- **`TestSwarmReviewRoundsPlanPolicy`** (`S1`–`S5`) and **`TestSwarmReviewRoundsImplPolicy`**
+  (`S6`–`S9`): `plan_swarm_review_rounds = 0` skips/disables planning review rounds with zero
+  review launches (`S1`); default `1` keeps the existing plan-swarm gate (`S2`); `N` caps at `N`
+  and stops early when a round reports `0` actionable findings (`S3`/`S7`); `-1` repeats until `0`
+  actionable findings remain (`S4`/`S8`); `ask_plan` -> `act` carry preserves clean state and
+  round counts (`S5`); `impl_swarm_review_rounds = 0` blocks `review` / `final_review` / review
+  `kind` starts (`S6`); `ace_swarm_start` / `ace_swarm_wait` responses for terminal
+  `done` / `partial_done` `plan` / `explore` / `review` / `final_review` runs carry
+  `review_round_status` (scope, configured/completed rounds, actionable finding count,
+  `should_continue`, and the `stop_reason` enum), `ace_settings_update` validates `-1` or `0..50`
+  (`S9`), and rejected/disabled paths leave zero side effects.
+
+#### ACP Dynamic `<swarm-review-policy>` Tail (`internal/acp/swarm_review_policy_test.go`)
+- **`TestSwarmReviewPolicyBaseOrchestrationInstructions`** + **`TestSwarmReviewPolicyDynamicTailRendering`** (`S1`/`S4`/`S8`): `BaseOrchestrationInstructions` renders deterministic Layer A `<swarm-review-policy>` guidance (`0 = skip`, `N = up to N rounds`, `unlimited = repeat until 0 actionable findings remain`, always stop early on `0` actionable findings); `WorkerManager.RunTurn` appends a per-turn `<swarm-review-policy>` tail (`zero_and_finite_rounds`, `unlimited_rounds`, `nil_policy_omitted`, `non_orchestrator_omitted`, `ephemeral_omitted`) reflecting the resolved plan/impl round values without mutating `StaticPrefix` or `frozen_prefix_sha256` (`dynamic_tail_preserves_layer_a_prefix` asserts the frozen prefix digest is unchanged across policy changes).
+
+#### `GateRunner.runTwoStageReview` Variable Rounds (`internal/gate/gate_test.go`)
+- **`TestImplSwarmReviewRoundsPolicy`** (`S1`/`S3`/`S5`), **`TestImplSwarmReviewRoundsUnlimited`**,
+  **`TestImplSwarmReviewRoundsDisabledNeverStampsReusedSwarm`**, and
+  **`TestEffectiveImplReviewRoundsResolution`**: `impl_swarm_review_rounds = 0` (via request
+  override, global settings, and `review_swarm_enabled = false`) launches `0` review swarms and
+  never reuses/stamps a previously completed review swarm run while the clean-context 2-stage
+  reviewer still auto-returns its default `2` repair rounds; `N` caps the loop at `N` and stops
+  early on `0` actionable findings; `-1` keeps running until `0` actionable findings, then the
+  unlimited guards terminate deterministically — the cumulative `seenSignatures[sig] >= 3` guard
+  blocks both consecutive identical finding sets and a two-cycle oscillation (`A -> B -> A -> B`),
+  distinct fresh findings hit the `MaxSwarmReviewRounds` (`50`)-round circuit breaker, and
+  `ctx` cancellation terminates immediately (asserting exact round counts and zero extra reviewer
+  spawns); incremental round-2 Swarm guard and fail-open swarm behavior still hold.
+
+#### Server REST/WS 3-Scope Precedence (`internal/server/swarm_review_rounds_test.go`)
+- **`TestSwarmReviewRoundsGlobalSettingsPatchDelete`**, **`TestSwarmReviewRoundsProjectAPI`**,
+  **`TestSwarmReviewRoundsSessionAPI`**, and **`TestSwarmReviewRoundsThreeScopePrecedenceWiring`**
+  (`S1`/`S3`/`S9`): `PATCH /api/v1/settings` validates `plan_swarm_review_rounds` /
+  `impl_swarm_review_rounds` (`422` out of range with zero persisted side effects, `DELETE` resets
+  to `1`/`2`); project `POST`/`PATCH` accept nullable overrides (`null` clears to inherit, invalid
+  -> `422`); session `POST`/`PATCH` accept nullable overrides (`422` invalid and `422` on side
+  sessions); session `POST` idempotency hashing includes both review-round fields so requests that
+  differ only in rounds never collide; session payloads (bootstrap, list, detail, patch) expose
+  the nullable overrides plus resolved `effective_plan_swarm_review_rounds` /
+  `effective_impl_swarm_review_rounds` across all three scopes, proving `session > project >
+  global` precedence and `ReviewSwarmEnabled=false` baseline zeroing end-to-end over real
+  `Handler` + `core.db` + WS plus the resolved policy reaching `GateRunner.Run` and ACP
+  `<swarm-review-policy>`.
+
+#### Web UI Controls (`internal/web/swarm_review_rounds_test.go`)
+- **`TestSwarmReviewRoundsWebUI`** (`S1`/`S8`/`S9`): syntax-checks every embedded JS module plus
+  `app.js` with `node --check`, runs a VM harness over the embedded `js/core.js` (1:1 `en`/`ja`
+  i18n parity and required keys, default/clone/normalize preservation of explicit `0` and `-1`,
+  validation/format/short-badge helpers, `session > project > global` policy resolution with
+  `review_swarm_enabled === false` forcing impl `0`, rendered rounds controls), and asserts the
+  rendered UI hooks across `js/view_settings.js`, `js/modals.js`, `js/menus.js`,
+  `js/view_chat.js`, `index.html`, and `app.css`: Global Settings, Projects modal, and Chat
+  session popover render `Inherit` (project/session), `0`, `1..5`, `Custom 0..50`, and `Unlimited`
+  options as borderless button groups (zero native `<select>`, zero inline `onclick=`), persist
+  via the correct `PATCH` endpoint (`null` for `Inherit`), surface `422` responses without
+  optimistic state, hide session controls for side sessions, and keep 1:1 `en`/`ja` i18n parity
+  for every label and option.
+
 ---
 
 ### 2.14 Web SPA Swarm History Dropdown, i18n Parity, Route/History & Icon/Responsive Regressions (`internal/web/web_test.go`, Node VM harness)

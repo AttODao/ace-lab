@@ -711,7 +711,7 @@ func (s *Server) updateSessionProjects(ctx context.Context, sessionID string, pr
 	if err != nil {
 		return nil, http.StatusInternalServerError, "db_error", err
 	}
-	sv := toSessionView(updated, projMap)
+	sv := s.toSessionView(updated, projMap)
 	if !promoted {
 		pctx := s.buildPolicyContext(ctx, updated)
 		if s.mcp != nil {
@@ -1369,13 +1369,13 @@ func (s *Server) publishProjectsUpdated(ctx context.Context, nowUnix int64) {
 func (s *Server) loadProjectRowByID(ctx context.Context, id string) (projectView, bool, error) {
 	var pv projectView
 	var tagsJSON string
-	var pinned sql.NullInt64
+	var pinned, planRounds, implRounds sql.NullInt64
 	var defaultLinkedJSON sql.NullString
 	err := s.store.Reader().QueryRowContext(ctx, `
-		SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids
+		SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids, plan_swarm_review_rounds, impl_swarm_review_rounds
 		FROM projects
 		WHERE id = ?;`, id,
-	).Scan(&pv.ID, &pv.Monogram, &pv.CategoryGlyph, &pv.DisplayName, &pv.RootPath, &tagsJSON, &pv.AccentToken, &pinned, &defaultLinkedJSON)
+	).Scan(&pv.ID, &pv.Monogram, &pv.CategoryGlyph, &pv.DisplayName, &pv.RootPath, &tagsJSON, &pv.AccentToken, &pinned, &defaultLinkedJSON, &planRounds, &implRounds)
 	if errors.Is(err, sql.ErrNoRows) {
 		return projectView{}, false, nil
 	}
@@ -1394,6 +1394,8 @@ func (s *Server) loadProjectRowByID(ctx context.Context, id string) (projectView
 		v := int(pinned.Int64)
 		pv.PinnedRank = &v
 	}
+	pv.PlanSwarmReviewRounds = nullIntPtr(planRounds)
+	pv.ImplSwarmReviewRounds = nullIntPtr(implRounds)
 	if defaultLinkedJSON.Valid && strings.TrimSpace(defaultLinkedJSON.String) != "" {
 		var rawLinked []string
 		if jerr := json.Unmarshal([]byte(defaultLinkedJSON.String), &rawLinked); jerr == nil {
@@ -1417,29 +1419,35 @@ func (s *Server) loadProjectRowByID(ctx context.Context, id string) (projectView
 }
 
 type projectUpsertParams struct {
-	ID                      string
-	RequireExisting         bool
-	Monogram                *string
-	CategoryGlyph           *string
-	DisplayName             *string
-	RootPath                *string
-	CapabilityTags          *[]string
-	AccentToken             *string
-	HasPinnedRank           bool
-	PinnedRank              *int
-	DefaultLinkedProjectIDs *[]string
+	ID                       string
+	RequireExisting          bool
+	Monogram                 *string
+	CategoryGlyph            *string
+	DisplayName              *string
+	RootPath                 *string
+	CapabilityTags           *[]string
+	AccentToken              *string
+	HasPinnedRank            bool
+	PinnedRank               *int
+	DefaultLinkedProjectIDs  *[]string
+	HasPlanSwarmReviewRounds bool
+	PlanSwarmReviewRounds    *int
+	HasImplSwarmReviewRounds bool
+	ImplSwarmReviewRounds    *int
 }
 
 type resolvedProjectRecord struct {
-	id            string
-	monogram      string
-	categoryGlyph string
-	displayName   string
-	rootPath      string
-	tags          []string
-	accentToken   string
-	pinnedRank    *int
-	defaultLinked []string
+	id                    string
+	monogram              string
+	categoryGlyph         string
+	displayName           string
+	rootPath              string
+	tags                  []string
+	accentToken           string
+	pinnedRank            *int
+	defaultLinked         []string
+	planSwarmReviewRounds *int
+	implSwarmReviewRounds *int
 }
 
 func (s *Server) resolveUpsertProjectRecord(projMap map[string]projectView, req projectUpsertParams, requireNew bool) (resolvedProjectRecord, int, string, error) {
@@ -1606,6 +1614,32 @@ func (s *Server) resolveUpsertProjectRecord(projMap map[string]projectView, req 
 	} else if exists && existing.PinnedRank != nil {
 		v := *existing.PinnedRank
 		rec.pinnedRank = &v
+	}
+
+	if req.HasPlanSwarmReviewRounds {
+		if req.PlanSwarmReviewRounds != nil {
+			if !config.IsValidSwarmReviewRounds(*req.PlanSwarmReviewRounds) {
+				return resolvedProjectRecord{}, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Errorf("invalid plan_swarm_review_rounds %d (must be -1 or 0..%d)", *req.PlanSwarmReviewRounds, config.MaxSwarmReviewRounds)
+			}
+			v := *req.PlanSwarmReviewRounds
+			rec.planSwarmReviewRounds = &v
+		}
+	} else if exists && existing.PlanSwarmReviewRounds != nil {
+		v := *existing.PlanSwarmReviewRounds
+		rec.planSwarmReviewRounds = &v
+	}
+
+	if req.HasImplSwarmReviewRounds {
+		if req.ImplSwarmReviewRounds != nil {
+			if !config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+				return resolvedProjectRecord{}, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Errorf("invalid impl_swarm_review_rounds %d (must be -1 or 0..%d)", *req.ImplSwarmReviewRounds, config.MaxSwarmReviewRounds)
+			}
+			v := *req.ImplSwarmReviewRounds
+			rec.implSwarmReviewRounds = &v
+		}
+	} else if exists && existing.ImplSwarmReviewRounds != nil {
+		v := *existing.ImplSwarmReviewRounds
+		rec.implSwarmReviewRounds = &v
 	}
 
 	if req.DefaultLinkedProjectIDs != nil {
@@ -1781,6 +1815,14 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 	if rec.pinnedRank != nil {
 		pinnedVal = *rec.pinnedRank
 	}
+	var planRoundsVal any
+	if rec.planSwarmReviewRounds != nil {
+		planRoundsVal = *rec.planSwarmReviewRounds
+	}
+	var implRoundsVal any
+	if rec.implSwarmReviewRounds != nil {
+		implRoundsVal = *rec.implSwarmReviewRounds
+	}
 
 	nowUnix := s.clock.Now().Unix()
 	tx, err := s.store.Writer().BeginTx(ctx, nil)
@@ -1886,18 +1928,18 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 
 	if !rowExistsInTx {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-			rec.id, rec.monogram, rec.categoryGlyph, rec.displayName, rec.rootPath, string(tagsJSON), rec.accentToken, pinnedVal, string(defaultLinkedJSON), nowUnix,
+			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids, plan_swarm_review_rounds, impl_swarm_review_rounds, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			rec.id, rec.monogram, rec.categoryGlyph, rec.displayName, rec.rootPath, string(tagsJSON), rec.accentToken, pinnedVal, string(defaultLinkedJSON), planRoundsVal, implRoundsVal, nowUnix,
 		); err != nil {
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", fmt.Errorf("server: insert project %s: %w", rec.id, err)
 		}
 	} else {
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE projects
-			SET monogram = ?, category_glyph = ?, display_name = ?, root_path = ?, capability_tags = ?, accent_token = ?, pinned_rank = ?, default_linked_project_ids = ?
+			SET monogram = ?, category_glyph = ?, display_name = ?, root_path = ?, capability_tags = ?, accent_token = ?, pinned_rank = ?, default_linked_project_ids = ?, plan_swarm_review_rounds = ?, impl_swarm_review_rounds = ?
 			WHERE id = ?;`,
-			rec.monogram, rec.categoryGlyph, rec.displayName, rec.rootPath, string(tagsJSON), rec.accentToken, pinnedVal, string(defaultLinkedJSON), rec.id,
+			rec.monogram, rec.categoryGlyph, rec.displayName, rec.rootPath, string(tagsJSON), rec.accentToken, pinnedVal, string(defaultLinkedJSON), planRoundsVal, implRoundsVal, rec.id,
 		); err != nil {
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", fmt.Errorf("server: update project %s: %w", rec.id, err)
 		}
@@ -2942,16 +2984,30 @@ func (s *Server) handleCreateProject(w http.ResponseWriter, r *http.Request) {
 		AccentToken             string    `json:"accent_token"`
 		PinnedRank              *int      `json:"pinned_rank"`
 		DefaultLinkedProjectIDs *[]string `json:"default_linked_project_ids"`
+		PlanSwarmReviewRounds   *int      `json:"plan_swarm_review_rounds"`
+		ImplSwarmReviewRounds   *int      `json:"impl_swarm_review_rounds"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
+	if req.PlanSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.PlanSwarmReviewRounds) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid plan_swarm_review_rounds %d (must be -1 or 0..%d)", *req.PlanSwarmReviewRounds, config.MaxSwarmReviewRounds))
+		return
+	}
+	if req.ImplSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid impl_swarm_review_rounds %d (must be -1 or 0..%d)", *req.ImplSwarmReviewRounds, config.MaxSwarmReviewRounds))
+		return
+	}
 	params := projectUpsertParams{
-		ID:                      req.ID,
-		CapabilityTags:          req.CapabilityTags,
-		HasPinnedRank:           req.PinnedRank != nil,
-		PinnedRank:              req.PinnedRank,
-		DefaultLinkedProjectIDs: req.DefaultLinkedProjectIDs,
+		ID:                       req.ID,
+		CapabilityTags:           req.CapabilityTags,
+		HasPinnedRank:            req.PinnedRank != nil,
+		PinnedRank:               req.PinnedRank,
+		DefaultLinkedProjectIDs:  req.DefaultLinkedProjectIDs,
+		HasPlanSwarmReviewRounds: req.PlanSwarmReviewRounds != nil,
+		PlanSwarmReviewRounds:    req.PlanSwarmReviewRounds,
+		HasImplSwarmReviewRounds: req.ImplSwarmReviewRounds != nil,
+		ImplSwarmReviewRounds:    req.ImplSwarmReviewRounds,
 	}
 	if req.Monogram != "" {
 		v := req.Monogram
@@ -3001,6 +3057,8 @@ func (s *Server) handlePatchProject(w http.ResponseWriter, r *http.Request) {
 		AccentToken             *string       `json:"accent_token"`
 		PinnedRank              optionalField `json:"pinned_rank"`
 		DefaultLinkedProjectIDs *[]string     `json:"default_linked_project_ids"`
+		PlanSwarmReviewRounds   optionalField `json:"plan_swarm_review_rounds"`
+		ImplSwarmReviewRounds   optionalField `json:"impl_swarm_review_rounds"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
@@ -3014,18 +3072,39 @@ func (s *Server) handlePatchProject(w http.ResponseWriter, r *http.Request) {
 		}
 		pinnedPtr = &rank
 	}
+	var planRoundsPtr, implRoundsPtr *int
+	if req.PlanSwarmReviewRounds.Set && !req.PlanSwarmReviewRounds.IsNull {
+		var v int
+		if err := json.Unmarshal(req.PlanSwarmReviewRounds.Raw, &v); err != nil || !config.IsValidSwarmReviewRounds(v) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid plan_swarm_review_rounds (must be -1 or 0..%d)", config.MaxSwarmReviewRounds))
+			return
+		}
+		planRoundsPtr = &v
+	}
+	if req.ImplSwarmReviewRounds.Set && !req.ImplSwarmReviewRounds.IsNull {
+		var v int
+		if err := json.Unmarshal(req.ImplSwarmReviewRounds.Raw, &v); err != nil || !config.IsValidSwarmReviewRounds(v) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid impl_swarm_review_rounds (must be -1 or 0..%d)", config.MaxSwarmReviewRounds))
+			return
+		}
+		implRoundsPtr = &v
+	}
 	proj, projList, status, code, err := s.upsertProject(r.Context(), projectUpsertParams{
-		ID:                      id,
-		RequireExisting:         true,
-		Monogram:                req.Monogram,
-		CategoryGlyph:           req.CategoryGlyph,
-		DisplayName:             req.DisplayName,
-		RootPath:                req.RootPath,
-		CapabilityTags:          req.CapabilityTags,
-		AccentToken:             req.AccentToken,
-		HasPinnedRank:           req.PinnedRank.Set,
-		PinnedRank:              pinnedPtr,
-		DefaultLinkedProjectIDs: req.DefaultLinkedProjectIDs,
+		ID:                       id,
+		RequireExisting:          true,
+		Monogram:                 req.Monogram,
+		CategoryGlyph:            req.CategoryGlyph,
+		DisplayName:              req.DisplayName,
+		RootPath:                 req.RootPath,
+		CapabilityTags:           req.CapabilityTags,
+		AccentToken:              req.AccentToken,
+		HasPinnedRank:            req.PinnedRank.Set,
+		PinnedRank:               pinnedPtr,
+		DefaultLinkedProjectIDs:  req.DefaultLinkedProjectIDs,
+		HasPlanSwarmReviewRounds: req.PlanSwarmReviewRounds.Set,
+		PlanSwarmReviewRounds:    planRoundsPtr,
+		HasImplSwarmReviewRounds: req.ImplSwarmReviewRounds.Set,
+		ImplSwarmReviewRounds:    implRoundsPtr,
 	}, false)
 	if err != nil {
 		if status == 0 {
@@ -3165,6 +3244,8 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		AutoMacroSynthesis:            req.AutoMacroSynthesis,
 		PruneIdleEpochs:               req.PruneIdleEpochs,
 		ReviewSwarmEnabled:            req.ReviewSwarmEnabled,
+		PlanSwarmReviewRounds:         req.PlanSwarmReviewRounds,
+		ImplSwarmReviewRounds:         req.ImplSwarmReviewRounds,
 		AutoTitleInterval:             req.AutoTitleInterval,
 		PluginEnabled:                 req.PluginEnabled,
 		FeatureModels:                 req.FeatureModels,

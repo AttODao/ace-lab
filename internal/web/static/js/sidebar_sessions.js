@@ -556,6 +556,8 @@
     };
     state.draftMode = defMode;
     state.draftUnattended = defUnattended;
+    state.draftPlanSwarmReviewRounds = null;
+    state.draftImplSwarmReviewRounds = null;
     state.currentSessionId = null;
     state.currentSession = null;
     state.liveTurns = {};
@@ -608,6 +610,8 @@
     });
     state.draftMode = state.draft.mode || 'act';
     state.draftUnattended = Boolean(state.draft.unattended_mode);
+    state.draftPlanSwarmReviewRounds = (typeof saved.plan_swarm_review_rounds === 'number') ? saved.plan_swarm_review_rounds : null;
+    state.draftImplSwarmReviewRounds = (typeof saved.impl_swarm_review_rounds === 'number') ? saved.impl_swarm_review_rounds : null;
     state.currentSessionId = null;
     state.currentSession = null;
     state.liveTurns = {};

@@ -561,6 +561,8 @@ type SettingsPatchRequest struct {
 	AutoMacroSynthesis            *bool                                   `json:"auto_macro_synthesis,omitempty"`
 	PruneIdleEpochs               *int                                    `json:"prune_idle_epochs,omitempty"`
 	ReviewSwarmEnabled            *bool                                   `json:"review_swarm_enabled,omitempty"`
+	PlanSwarmReviewRounds         *int                                    `json:"plan_swarm_review_rounds,omitempty"`
+	ImplSwarmReviewRounds         *int                                    `json:"impl_swarm_review_rounds,omitempty"`
 	AutoTitleInterval             *int                                    `json:"auto_title_interval,omitempty"`
 	PluginEnabled                 map[string]*bool                        `json:"plugin_enabled,omitempty"`
 	FeatureModels                 map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
@@ -861,7 +863,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, swarm_max_retained_runs, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, auto_title_interval, plugin_enabled, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, notify_level, notify_detail, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, archived_session_retention_hours, swarm_retention_hours, swarm_max_retained_runs, blob_gc_grace_hours, checkpoint_retention_hours, cache_retention_hours, auto_adjudicate, full_auto_consolidate, auto_macro_synthesis, prune_idle_epochs, review_swarm_enabled, plan_swarm_review_rounds, impl_swarm_review_rounds, auto_title_interval, plugin_enabled, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -963,6 +965,18 @@ func workspaceAdminToolSpecs() []ToolSpec {
 							"review_swarm_enabled": map[string]any{
 								"type":        "boolean",
 								"description": "Enable multi-lens review swarms for review gates.",
+							},
+							"plan_swarm_review_rounds": map[string]any{
+								"type":        "integer",
+								"minimum":     config.SwarmReviewRoundsUnlimited,
+								"maximum":     config.MaxSwarmReviewRounds,
+								"description": "Planning Swarm review rounds (0 = skip plan review, 1..50 = max rounds, -1 = unlimited until 0 actionable findings remain; always stops early on 0 actionable findings).",
+							},
+							"impl_swarm_review_rounds": map[string]any{
+								"type":        "integer",
+								"minimum":     config.SwarmReviewRoundsUnlimited,
+								"maximum":     config.MaxSwarmReviewRounds,
+								"description": "Implementation review Swarm rounds (0 = skip review swarm, 1..50 = max rounds, -1 = unlimited until 0 actionable findings remain; always stops early on 0 actionable findings).",
 							},
 							"auto_title_interval": map[string]any{
 								"type":        "integer",
@@ -1247,6 +1261,12 @@ func (s *Server) toolSettingsUpdate(ctx context.Context, state *SessionState, ra
 	}
 	if req.AutoTitleInterval != nil && (*req.AutoTitleInterval < 0 || *req.AutoTitleInterval > 50) {
 		return fmt.Sprintf("ace_settings_update: invalid auto_title_interval %d (must be 0..50)", *req.AutoTitleInterval), true
+	}
+	if req.PlanSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.PlanSwarmReviewRounds) {
+		return fmt.Sprintf("ace_settings_update: invalid plan_swarm_review_rounds %d (must be -1 or 0..%d)", *req.PlanSwarmReviewRounds, config.MaxSwarmReviewRounds), true
+	}
+	if req.ImplSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+		return fmt.Sprintf("ace_settings_update: invalid impl_swarm_review_rounds %d (must be -1 or 0..%d)", *req.ImplSwarmReviewRounds, config.MaxSwarmReviewRounds), true
 	}
 	res, err := admin.UpdateSettings(ctx, req)
 	if err != nil {
