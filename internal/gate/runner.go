@@ -601,9 +601,14 @@ func (g *GateRunner) setSessionAttention(ctx context.Context, sessionID, state, 
 	}
 	// Flow worker sessions own their attention_state inside the flow engine, so the
 	// WHERE clause narrows the write to user-facing sessions and leaves flow workers
-	// untouched instead of clobbering them from the gate path.
+	// untouched instead of clobbering them from the gate path. Archived sessions are
+	// terminal and must never be revived by a late gate verdict; the guard is written
+	// NULL-safe (`COALESCE(attention_state, '') != 'archived'`) so a legacy row with a
+	// NULL state is never treated as non-archived by accident, and it matches the
+	// predicate documented in docs/design.md verbatim. Running/waiting_exec stay
+	// writable because post-turn gates legitimately run during an active turn.
 	res, err := g.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = ?, attention_summary = ?, updated_at = ? WHERE id = ? AND COALESCE(source, '') != 'flow' AND TRIM(COALESCE(flow_node_id, '')) = '';`,
+		`UPDATE sessions SET attention_state = ?, attention_summary = ?, updated_at = ? WHERE id = ? AND COALESCE(attention_state, '') != 'archived' AND COALESCE(source, '') != 'flow' AND TRIM(COALESCE(flow_node_id, '')) = '';`,
 		state, summary, g.clock.Now().Unix(), sessionID,
 	)
 	if err != nil {
@@ -2323,6 +2328,15 @@ func harvestToolFailures(
 
 const humanUnlockGuidancePrefix = "3-Strike lock cleared by user. Guidance: "
 
+// humanUnlockGuidancePrefixes lists every state_delta copy prefix written by
+// POST /api/v1/sessions/{id}/unlock: the 3-strike wording when the session was unlocked
+// at >= 3 strikes, and the generic unlock wording otherwise. Harvesting accepts both so
+// non-3-strike unlocks whose payload_json is absent are still collected.
+var humanUnlockGuidancePrefixes = []string{
+	humanUnlockGuidancePrefix,
+	"Session lock cleared by user. Guidance: ",
+}
+
 var trivialUnlockGuidance = map[string]bool{
 	"ok":       true,
 	"retry":    true,
@@ -2355,8 +2369,12 @@ func extractHumanUnlockGuidance(summaryText, rawPayload string) (guidance string
 			ok = true
 		}
 	}
-	if idx := strings.Index(summaryText, humanUnlockGuidancePrefix); idx >= 0 {
-		rest := summaryText[idx+len(humanUnlockGuidancePrefix):]
+	for _, prefix := range humanUnlockGuidancePrefixes {
+		idx := strings.Index(summaryText, prefix)
+		if idx < 0 {
+			continue
+		}
+		rest := summaryText[idx+len(prefix):]
 		if endIdx := strings.Index(rest, "</system-state-delta>"); endIdx >= 0 {
 			rest = rest[:endIdx]
 		}

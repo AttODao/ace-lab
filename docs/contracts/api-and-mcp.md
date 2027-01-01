@@ -187,6 +187,75 @@ resolves a failed node (`resolution_state: "acked"`).
   `PATCH {"attention_state":"archived"}` and `PATCH {"pinned":true}` can never leave a row that is
   both archived and pinned; the losing request still answers `422`.
 
+### Session Unlock Contract (`POST /api/v1/sessions/{id}/unlock`)
+
+`POST /api/v1/sessions/{id}/unlock` accepts `{"guidance": "..."}` (strict single-object JSON,
+unknown fields rejected):
+
+- **`400` `bad_request`** — `guidance` is blank after `TrimSpace` (zero side effects, row
+  untouched).
+- **`404` `not_found`** — unknown session id.
+- **`200`** — the session is hard-locked: a **single transactional CAS** (`BEGIN` on the writer
+  connection) runs `UPDATE sessions SET consecutive_gate_failures = 0, attention_state = CASE
+  WHEN attention_state = 'handoff' THEN 'handoff' ELSE 'idle' END, attention_summary = CASE WHEN
+  attention_state = 'handoff' THEN attention_summary ELSE NULL END, updated_at = ? WHERE id = ?
+  AND attention_state NOT IN ('running', 'waiting_exec', 'archived') AND (attention_state =
+  'blocked' OR consecutive_gate_failures >= 3)` and commits only when it matched a row, so the
+  symmetric `attention_state = 'blocked'` **or** `consecutive_gate_failures >= 3` predicate (the
+  same one the Policy Broker uses to hard-lock) is decided atomically. `attention_state` is
+  normalized back to `'idle'` with `attention_summary = NULL` **except** for a session still
+  waiting on a handoff card (`attention_state = 'handoff'`): its `'handoff'` state and
+  `attention_summary` survive so an unanswered `pending` handoff card is never orphaned while the
+  strike counter still clears. On success the request also resets the in-memory policy context
+  (`consecutive_gate_failures = 0`, `replan_required = false`), appends the
+  `<system-state-delta>` unlock guidance notice whose wording is **mode-specific** — `3-Strike
+  lock cleared by user. Guidance: <guidance>` when the pre-unlock strike count was `>= 3`,
+  otherwise `Session lock cleared by user. Guidance: <guidance>` — after rewriting every embedded
+  `</system-state-delta>` (case-insensitive) to `<\/system-state-delta>` so guidance can never
+  break out of the wrapper, records a `state_delta` event whose `payload_json` is
+  `{"kind":"human_unlock","guidance":...,"prior_strikes":...,"prior_summary":...}` (raw guidance
+  for audit fidelity), resolves the `session:<id>` outbox row, and publishes an ephemeral
+  `seq == 0` WS `session_updated` frame with `reason: "unlocked"` on the `EventBus` (in addition
+  to the persisted `human_unlock` state delta) so every client refreshes the lock card. Response
+  body: `{unlocked: true, session_id, consecutive_gate_failures: 0, state_delta}`.
+- **`409`** — the guarded `UPDATE` matched no row and the session's `attention_state` is re-read
+  and classified **inside the same writer transaction** (no TOCTOU window between the CAS and the
+  classification), always with **zero side effects** (no `state_delta` / `human_unlock` event, no
+  policy or ACP mutation, no `session_updated` frame):
+  - **`409` `session_busy`** — the session is `running` or `waiting_exec`.
+  - **`409` `session_archived`** — the session is archived.
+  - **`409` `session_not_blocked`** — the session is neither `blocked` nor at `>= 3` strikes
+    (e.g. an already unlocked `idle` session); the current `attention_state` is echoed in the
+    message.
+
+Related session-lifecycle behavior on the same channel and on the send path:
+
+- **Send symmetry**: `POST /api/v1/sessions/{id}/messages` rejects a non-archived, non-`blocked`,
+  non-flow-worker session with `consecutive_gate_failures >= 3` using `409 session_locked`
+  (`session is locked after 3 consecutive gate failures; unlock via POST
+  /api/v1/sessions/{id}/unlock`) — enforced both in the pre-transaction validation and inside
+  `claimSendTurnTx`, so an idle row that never moved to `'blocked'` cannot be chatted past while
+  flow worker sessions (whose strikes are flow-engine owned) keep their send path.
+- A failed handoff `verify_probe` (`recordHandoffProbeFailure`) transitions the session to
+  `attention_state = 'blocked'` (`attention_summary = "verify_probe failed (exit N)"`) only when
+  its narrowed `UPDATE ... WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec',
+  'archived')` actually changed a row (`RowsAffected() > 0`); only that real blocked transition
+  publishes `session_updated` with `reason: "probe_blocked"`.
+- A fixture-mode / worker-less `verify_probe` pass that returns the session to `idle` publishes
+  `session_updated` with `reason: "handoff_resolved"` when its `UPDATE` matched a row.
+- Returning flow worker sessions (`source = 'flow'` or non-empty `flow_node_id`) to `idle` —
+  both `finalizeFlowSessionIdle` (per-node completion, one `UPDATE ... WHERE id = ? AND
+  attention_state IN ('running', 'waiting_exec', 'errored', 'blocked', 'handoff')`) and
+  `recoverInterruptedSessions` (daemon startup) — resets `consecutive_gate_failures = 0`
+  alongside clearing `attention_state`/`attention_summary`, so a flow worker never carries stale
+  strikes into a later node or a retried run. `recoverInterruptedSessions` additionally sweeps
+  legacy flow worker rows already parked in `'idle'` with leftover strikes and zeroes their
+  counter, while interactive sessions keep their strike count across the daemon restart.
+- `GateRunner.setSessionAttention` writes with the NULL-safe guard
+  `WHERE id = ? AND COALESCE(attention_state, '') != 'archived' AND COALESCE(source, '') != 'flow'
+  AND TRIM(COALESCE(flow_node_id, '')) = ''`, so archived sessions stay terminal and flow workers
+  stay flow-engine owned.
+
 ### Non-`/api/v1` Surface
 
 | Mux | Pattern | Behavior |

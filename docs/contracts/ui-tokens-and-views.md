@@ -310,3 +310,94 @@ through primitives exported on `window.AceLab` from `js/core.js`.
   `buildSessionRowHTML(s, isAttnSection)` builder written to both `#sidebar-sections` and
   `#phone-sessions-host`, and every new control is `data-action="..."` markup with zero inline
   `onclick=` handlers.
+
+## 13. Chat Lock Card & Unlock Lifecycle Contract
+
+- **Placement**: `#lock-banner` (`role="alert"`, `.lock-banner`) lives **inside `#chat-doc` at
+  its bottom**, immediately after `#waiting-banner` (i.e. after `#unattended-card`,
+  `#timeline-host`, `#live-turn-node`, `#inline-flow-card`, `#inline-swarm-card`, `#ev-card`,
+  `#handoff-card`, and `#waiting-banner`) and directly above the floating composer
+  `.composer-wrap`. It is never rendered above the timeline. `docs/mock/ace-lab-v8.html` keeps
+  the identical DOM order so the visual mock cannot drift from `index.html`.
+- **Structure**: `#lock-banner-title` (`.lock-banner-title`), `#lock-banner-desc`
+  (`.lock-banner-desc`), and a `.handoff-free.open.lock-free-row` row holding `#unlock-in`
+  (`data-i18n-placeholder="chat.lock.input_placeholder"`,
+  `data-i18n-aria="chat.lock.input_aria"`) plus `#unlock-btn`
+  (`data-i18n="chat.lock.unlock_btn"`). The title and description deliberately carry **no**
+  `data-i18n` hook: their text is mode-dependent and is written only by
+  `AceLab.renderLockAndUnattended()`.
+- **Visibility** (`renderLockAndUnattended`, `view_chat.js`): the banner is shown only when the
+  active session exists, is **not** archived (`archived` flag or `attention_state === 'archived'`),
+  is **not** a flow worker (`source = 'flow'` or a non-empty `flow_node_id`), is **not** `running`
+  or `waiting_exec`, and satisfies `consecutive_gate_failures >= 3` **or**
+  `attention_state === 'blocked'`. It therefore stays `hidden` for archived, flow worker,
+    `running`, and `waiting_exec` sessions — `archived`, `running`, and `waiting_exec` are refused
+    by `POST /api/v1/sessions/{id}/unlock`, and flow worker rows are additionally suppressed in the
+    UI because their strikes are flow-engine owned — and for unlocked sessions below the 3-strike
+    threshold.
+- **Dual-mode localized copy** (every key resolves through `tr(key, en, ja)` and exists 1:1 in
+  both `AceLab.I18N.en` and `AceLab.I18N.ja`):
+  - **3-strike hard lock** (`consecutive_gate_failures >= 3`): title
+    `chat.lock.three_strike_title` (`3-STRIKE EDIT HARD LOCK`, mirroring the sidebar
+    `3-strike locked` status label); description `chat.lock.desc_with_summary`
+    (`{summary} (strikes: {strikes}). Provide guidance to unlock.`) when `attention_summary` is
+    non-empty, otherwise `chat.lock.desc_default` (`Editing is locked after consecutive gate
+    failures (strikes: {strikes}). Provide guidance to unlock.`).
+  - **Non-3-strike blocked state** (e.g. a failed `verify_probe`): title
+    `chat.lock.blocked_title` (`SESSION LOCKED`); description
+    `chat.lock.desc_blocked_with_summary` (`{summary} Provide guidance to unlock.`) when
+    `attention_summary` is non-empty, otherwise `chat.lock.desc_blocked_default`
+    (`Session is locked. Provide guidance to unlock.`). This copy never mentions strikes.
+- **Language switch preservation**: `applyLanguageToDOM()` re-runs
+  `AceLab.renderLockAndUnattended()` (and `AceLab.renderSidebar()`) after translating the
+  attribute-driven `data-i18n*` nodes, so the dynamic banner copy and the sidebar status labels
+  follow the new locale while the non-3-strike blocked title is never overwritten by the 3-strike
+  title (or vice versa).
+- **Submission**: pressing `Enter` in `#unlock-in` submits the same request as clicking
+  `#unlock-btn` (`POST /api/v1/sessions/{id}/unlock` with `{guidance}`). The key handler is
+  IME-safe — it returns early for `evt.isComposing`, `evt.keyCode === 229`, any
+  `evt.key !== 'Enter'`, and `evt.shiftKey`, and only then calls `preventDefault()` and submits.
+  Blank or whitespace-only guidance (or a missing active session) posts nothing, surfaces the
+  localized `chat.lock.enter_guidance_toast` error toast, and re-focuses `#unlock-in`.
+- **In-flight disable & session-switch race guard**: while the unlock request is pending the
+  module-level `unlockInFlight` flag swallows further submits, both `#unlock-btn` and `#unlock-in`
+  are `disabled`, and the button label switches to `chat.lock.unlocking_btn` (`Unlocking…`).
+  `finally` always restores the flag, both `disabled` states, and the `chat.lock.unlock_btn`
+  label on success **and** on failure. The target session id is captured before the request: on
+  success the input is cleared and `AceLab.selectSession(targetSessionId)` is re-run **only**
+  while `state.currentSessionId === targetSessionId`, so switching sessions mid-flight never
+  clears the new session's composer text and never hijacks navigation. The success toast is
+  chosen from the strike count captured before the request —
+  `chat.lock.cleared_three_strike_toast` (`3-Strike lock cleared`) when
+  `consecutive_gate_failures >= 3`, otherwise `chat.lock.cleared_toast`
+  (`Session lock cleared`) — and the follow-up `AceLab.loadBootstrap(true)` refreshes the session
+  rows.
+- **Reveal scroll behavior**: `renderLockAndUnattended()` records `wasHidden` before revealing the
+  banner and calls `scrollChatToBottom(#chat-scroll)` **only** on a hidden $\to$ visible transition
+  while the chat is pinned to the bottom (`state.pinnedToBottom !== false`); a reveal in an
+  unpinned chat leaves the scroll position untouched, and a banner that stays hidden never
+  scrolls. Revealing the banner does **not** move focus.
+- **`409 session_locked` send rejection**: when `AceLab.sendComposerMessage` receives `409` with
+  `code: "session_locked"`, it re-runs `AceLab.renderLockAndUnattended()`, forces
+  `#lock-banner.hidden = false`, calls `#lock-banner.scrollIntoView({block: 'nearest'})` and
+  `scrollChatToBottom(#chat-scroll)`, focuses `#unlock-in`, and kicks off
+  `AceLab.loadBootstrap(true)` so the banner copy and the sidebar lock badge are not stale; the
+  toast is the server's `err.message`.
+- **Response handling**: a `200` response emits the localized cleared toast described above and
+  refreshes through `loadBootstrap(true)` + `selectSession`. A `409` unlock rejection maps
+  `session_busy` $\to$ `chat.lock.err_busy`, `session_archived` $\to$ `chat.lock.err_archived`,
+  and `session_not_blocked` $\to$ `chat.lock.err_not_blocked` (any other code falls back to
+  `err.message`) into an error toast, preserves the typed guidance, and never optimistically
+  clears the banner; `session_not_blocked` additionally refreshes `loadBootstrap(true)` to drop the
+  stale lock UI. An incoming ephemeral `session_updated` frame triggers `loadBootstrap(true)` plus
+  a current-session sync/re-render (`renderChatView` $\to$ `renderLockAndUnattended`), so the
+  banner hides once the refreshed row is no longer locked — the `unlocked` frame and every other
+  refresh reason behave identically.
+- **Sidebar parity**: `isAttentionNeeded(s)` — shared by the `NEEDS ATTENTION` section, its badge,
+  and row highlighting — excludes flow workers, archived sessions, `running`, and `waiting_exec`,
+  returns `true` for `handoff` / `blocked` / `errored`, and otherwise returns `true` when
+  `consecutive_gate_failures >= 3`, so idle 3-strike sessions are promoted out of `RECENT` into
+  `NEEDS ATTENTION`. `sessionSubText(s)` renders `sidebar.status.three_strike_locked`
+  (`3-strike locked`) for non-flow sessions at `>= 3` strikes in the `blocked`, `errored`, and
+  default branches, and `sessionStatusDotHTML(s)` returns a red `.sdot` for non-flow, non-archived
+  `>= 3` strike rows even while `attention_state` is still `idle`.

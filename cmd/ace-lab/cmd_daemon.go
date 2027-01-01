@@ -649,15 +649,27 @@ func newDaemonHandoffOutboxEnqueuer(outbox *notify.OutboxWorker) mcp.HandoffOutb
 }
 
 func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix int64) error {
+	// Interrupted turns always return to idle, but the 3-strike counter is only cleared
+	// for flow worker sessions: a crashed flow worker's strikes are meaningless, while an
+	// interactive session's strikes must survive a daemon restart.
 	_, err := store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, execution_lease_id = NULL, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
+		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, execution_lease_id = NULL, consecutive_gate_failures = CASE WHEN (source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '') THEN 0 ELSE consecutive_gate_failures END, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
 		nowUnix,
 	)
 	if err != nil {
 		return err
 	}
 	_, err = store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE (source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '') AND attention_state IN ('handoff', 'blocked', 'errored');`,
+		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, consecutive_gate_failures = 0, updated_at = ? WHERE (source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '') AND attention_state IN ('handoff', 'blocked', 'errored');`,
+		nowUnix,
+	)
+	if err != nil {
+		return err
+	}
+	// Legacy flow worker rows already parked in 'idle' with a leftover strike counter are
+	// cleared too, so a restarted daemon never hands a stale 3-strike lock to a retried node.
+	_, err = store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET consecutive_gate_failures = 0, updated_at = ? WHERE (source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '') AND attention_state = 'idle' AND consecutive_gate_failures > 0;`,
 		nowUnix,
 	)
 	return err

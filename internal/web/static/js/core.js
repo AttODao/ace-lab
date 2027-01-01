@@ -362,6 +362,8 @@
       'sidebar.pin_session': 'Pin session',
       'sidebar.unpin_session': 'Unpin session',
       'sidebar.draft_reply_badge': 'Draft',
+      'sidebar.status.three_strike_locked': '3-strike locked',
+      'sidebar.status.locked': 'locked',
       'session.pinned_toast': 'Session pinned',
       'session.unpinned_toast': 'Session unpinned',
       'chat.files': 'Files',
@@ -372,6 +374,22 @@
       'chat.mode_toggle_aria': 'Toggle execution mode (Ask or Act)',
       'chat.input_placeholder': 'Type a message or paste an image…',
       'chat.input_placeholder_ctrl': 'Type a message (Ctrl+Enter to send)…',
+      'chat.lock.three_strike_title': '3-STRIKE EDIT HARD LOCK',
+      'chat.lock.blocked_title': 'SESSION LOCKED',
+      'chat.lock.desc_with_summary': '{summary} (strikes: {strikes}). Provide guidance to unlock.',
+      'chat.lock.desc_blocked_with_summary': '{summary} Provide guidance to unlock.',
+      'chat.lock.desc_default': 'Editing is locked after consecutive gate failures (strikes: {strikes}). Provide guidance to unlock.',
+      'chat.lock.desc_blocked_default': 'Session is locked. Provide guidance to unlock.',
+      'chat.lock.input_placeholder': 'Guidance to unlock…',
+      'chat.lock.input_aria': 'Unlock guidance',
+      'chat.lock.unlock_btn': 'Unlock',
+      'chat.lock.unlocking_btn': 'Unlocking…',
+      'chat.lock.enter_guidance_toast': 'Enter guidance to unlock',
+      'chat.lock.cleared_three_strike_toast': '3-Strike lock cleared',
+      'chat.lock.cleared_toast': 'Session lock cleared',
+      'chat.lock.err_busy': 'Cannot unlock while session is running.',
+      'chat.lock.err_archived': 'Cannot unlock an archived session.',
+      'chat.lock.err_not_blocked': 'Session is no longer locked.',
       'chat.jump_live': 'Jump to live output',
       'chat.trace_output_label': 'Intermediate output',
       'chat.trace_working': 'Working…',
@@ -1405,6 +1423,8 @@
       'sidebar.pin_session': 'セッションをピン留め',
       'sidebar.unpin_session': 'ピン留めを解除',
       'sidebar.draft_reply_badge': '書きかけ',
+      'sidebar.status.three_strike_locked': '3ストライクでロック',
+      'sidebar.status.locked': 'ロック中',
       'session.pinned_toast': 'セッションをピン留めしました',
       'session.unpinned_toast': 'ピン留めを解除しました',
       'chat.files': 'ファイル',
@@ -1415,6 +1435,22 @@
       'chat.mode_toggle_aria': '実行モードを切替 (質問 / 実行)',
       'chat.input_placeholder': 'メッセージを入力、または画像を貼り付け…',
       'chat.input_placeholder_ctrl': 'メッセージを入力 (Ctrl+Enter で送信)…',
+      'chat.lock.three_strike_title': '3ストライク編集ハードロック',
+      'chat.lock.blocked_title': 'セッションロック中',
+      'chat.lock.desc_with_summary': '{summary} (ストライク: {strikes})。ロック解除のガイダンスを入力してください。',
+      'chat.lock.desc_blocked_with_summary': '{summary} ロック解除のガイダンスを入力してください。',
+      'chat.lock.desc_default': '連続したゲート失敗により編集はロックされています (ストライク: {strikes})。ロック解除のガイダンスを入力してください。',
+      'chat.lock.desc_blocked_default': 'セッションはロックされています。ロック解除のガイダンスを入力してください。',
+      'chat.lock.input_placeholder': 'ロック解除のガイダンス…',
+      'chat.lock.input_aria': 'ロック解除のガイダンス',
+      'chat.lock.unlock_btn': 'ロック解除',
+      'chat.lock.unlocking_btn': '解除中…',
+      'chat.lock.enter_guidance_toast': 'ロック解除のガイダンスを入力してください',
+      'chat.lock.cleared_three_strike_toast': '3ストライクロックを解除しました',
+      'chat.lock.cleared_toast': 'セッションロックを解除しました',
+      'chat.lock.err_busy': '実行中のセッションはロック解除できません。',
+      'chat.lock.err_archived': 'アーカイブ済みのセッションはロック解除できません。',
+      'chat.lock.err_not_blocked': 'このセッションはロックされていません。',
       'chat.jump_live': '最新の出力へ移動',
       'chat.trace_output_label': '途中出力',
       'chat.trace_working': '処理中…',
@@ -4643,6 +4679,22 @@
       }
     } catch (err) {
       // Ignore DOM environments without full element APIs.
+    }
+    // The lock banner copy (3-strike vs plain blocked) and sidebar status labels are
+    // dynamic rather than attribute-driven, so re-render them after a locale change.
+    try {
+      if (typeof AceLab.renderLockAndUnattended === 'function') {
+        AceLab.renderLockAndUnattended();
+      }
+    } catch (err) {
+      // Ignore lock banner re-render errors in partial DOM environments.
+    }
+    try {
+      if (typeof AceLab.renderSidebar === 'function') {
+        AceLab.renderSidebar();
+      }
+    } catch (err) {
+      // Ignore sidebar re-render errors in partial DOM environments.
     }
     updateComposerPlaceholder(state.settings, loc);
     return loc;

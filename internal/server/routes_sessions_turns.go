@@ -325,6 +325,13 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "session_archived", "cannot send messages to an archived session")
 		return
 	}
+	// Symmetric lock guard: a user-facing session at the 3-strike hard-lock threshold is
+	// rejected exactly like a 'blocked' one, even when attention_state never moved to
+	// 'blocked'. claimSendTurnTx enforces the same predicate inside its writer transaction.
+	if strikeLockActiveForSession(row.AttentionState, row.ConsecutiveGateFailures, row.Source, row.FlowNodeID) {
+		writeJSONError(w, http.StatusConflict, "session_locked", unlockStrikeLockedMessage)
+		return
+	}
 	targetMode := row.Mode
 	if req.Mode != nil {
 		targetMode = *req.Mode
@@ -626,6 +633,9 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			case sendClaimArchived:
 				writeJSONError(w, http.StatusConflict, "session_archived", "cannot send messages to an archived session")
 				return
+			case sendClaimStrikeLocked:
+				writeJSONError(w, http.StatusConflict, "session_locked", unlockStrikeLockedMessage)
+				return
 			case sendClaimEnqueued:
 				s.publishQueueUpdated(id, "enqueued", claimRes.newQueueID, nowUnix)
 				resp := map[string]any{
@@ -790,6 +800,7 @@ const (
 	sendClaimEnqueued
 	sendClaimDispatchedDirect
 	sendClaimDispatchedFIFO
+	sendClaimStrikeLocked
 )
 
 type sendClaimResult struct {
@@ -837,11 +848,12 @@ func (s *Server) claimSendTurnTx(
 	}()
 
 	var curState, curMode, curProfileID, curEngineID, curModelID string
-	var curTurn, curUnattendedInt int
+	var curSource, curFlowNodeID string
+	var curTurn, curUnattendedInt, curStrikes int
 	if qerr := tx.QueryRowContext(ctx,
-		`SELECT attention_state, turn_count, mode, unattended_mode, behavior_profile_id, engine_id, model_id FROM sessions WHERE id = ?;`,
+		`SELECT attention_state, turn_count, mode, unattended_mode, behavior_profile_id, engine_id, model_id, consecutive_gate_failures, COALESCE(source, ''), COALESCE(flow_node_id, '') FROM sessions WHERE id = ?;`,
 		sessionID,
-	).Scan(&curState, &curTurn, &curMode, &curUnattendedInt, &curProfileID, &curEngineID, &curModelID); qerr != nil {
+	).Scan(&curState, &curTurn, &curMode, &curUnattendedInt, &curProfileID, &curEngineID, &curModelID, &curStrikes, &curSource, &curFlowNodeID); qerr != nil {
 		if errors.Is(qerr, sql.ErrNoRows) {
 			return sendClaimResult{outcome: sendClaimNotFound}, nil
 		}
@@ -852,6 +864,9 @@ func (s *Server) claimSendTurnTx(
 		return sendClaimResult{outcome: sendClaimBlocked}, nil
 	case "archived":
 		return sendClaimResult{outcome: sendClaimArchived}, nil
+	}
+	if strikeLockActiveForSession(curState, curStrikes, curSource, &curFlowNodeID) {
+		return sendClaimResult{outcome: sendClaimStrikeLocked}, nil
 	}
 
 	nextMode := curMode
@@ -3312,6 +3327,59 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// unlockStrikeLockedMessage is the 409 payload for a send rejected by the symmetric
+// 3-strike hard lock on a user-facing session.
+const unlockStrikeLockedMessage = "session is locked after 3 consecutive gate failures; unlock via POST /api/v1/sessions/{id}/unlock"
+
+// neutralizeUnlockDeltaCloseTag rewrites every embedded `</system-state-delta>` closing
+// tag (case-insensitive) so operator guidance can never break out of the
+// `<system-state-delta>` wrapper built by acp.FormatSystemStateDelta and spoof extra
+// system-state instructions. It matches the neutralization internal/acp applies to
+// compaction summaries (that helper is unexported, so the server keeps a local copy
+// instead of crossing the package boundary).
+func neutralizeUnlockDeltaCloseTag(s string) string {
+	const closeTag = "</system-state-delta>"
+	if len(s) < len(closeTag) {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i <= len(s)-len(closeTag); {
+		if s[i] == '<' && strings.EqualFold(s[i:i+len(closeTag)], closeTag) {
+			if b.Len() == 0 {
+				b.Grow(len(s) + 8)
+			}
+			b.WriteString(s[last:i])
+			b.WriteString(`<\/system-state-delta>`)
+			i += len(closeTag)
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// strikeLockActiveForSession reports whether a session is locked by the 3-strike hard
+// lock even though its attention_state never moved to 'blocked' (legacy rows, rows that
+// survived a daemon restart). It mirrors the Policy Broker hard-lock trigger and the
+// symmetric `POST /unlock` predicate: archived and already-blocked sessions are handled
+// by their own branches, and flow worker sessions (whose strikes are owned by the flow
+// engine) are never struck-locked from the chat surface.
+func strikeLockActiveForSession(attentionState string, strikes int, source string, flowNodeID *string) bool {
+	if attentionState == "archived" || attentionState == "blocked" {
+		return false
+	}
+	if strikes < 3 {
+		return false
+	}
+	return !isFlowWorkerSessionRow(sessionRow{Source: source, FlowNodeID: flowNodeID})
+}
+
 func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
@@ -3332,8 +3400,30 @@ func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowUnix := s.clock.Now().Unix()
-	res, uerr := s.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET consecutive_gate_failures = 0, attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'blocked';`,
+	// The lock clears when the session is explicitly blocked (handoff/visual rejection)
+	// or when the 3-strike counter reached the hard-lock threshold, but never while a
+	// turn is in flight or after the session has been archived. The CAS UPDATE and the
+	// zero-row classification re-read share one writer transaction so a concurrent state
+	// change can never be misclassified (no TOCTOU window between the two statements).
+	// Unlocking clears the strike counter and normalizes the attention state back to
+	// 'idle', except for a session still waiting on a handoff card: its 'handoff' state
+	// and summary survive so unanswered handoff cards are never orphaned.
+	tx, terr := s.store.Writer().BeginTx(ctx, nil)
+	if terr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", terr.Error())
+		return
+	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			s.reportErr(rerr)
+		}
+	}()
+	res, uerr := tx.ExecContext(ctx,
+		`UPDATE sessions SET consecutive_gate_failures = 0, attention_state = CASE WHEN attention_state = 'handoff' THEN 'handoff' ELSE 'idle' END, attention_summary = CASE WHEN attention_state = 'handoff' THEN attention_summary ELSE NULL END, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived') AND (attention_state = 'blocked' OR consecutive_gate_failures >= 3);`,
 		nowUnix, id,
 	)
 	if uerr != nil {
@@ -3346,32 +3436,45 @@ func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if affected == 0 {
-		cur, lerr := s.loadSessionRow(ctx, id)
-		if errors.Is(lerr, db.ErrSessionNotFound) {
+		var curState string
+		qerr := tx.QueryRowContext(ctx, `SELECT attention_state FROM sessions WHERE id = ?;`, id).Scan(&curState)
+		if errors.Is(qerr, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
 			return
 		}
-		if lerr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+		if qerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
 			return
 		}
-		switch cur.AttentionState {
+		switch curState {
 		case "running", "waiting_exec":
-			writeJSONError(w, http.StatusConflict, "session_busy", "cannot unlock session while session is "+cur.AttentionState)
+			writeJSONError(w, http.StatusConflict, "session_busy", "cannot unlock session while session is "+curState)
 		case "archived":
 			writeJSONError(w, http.StatusConflict, "session_archived", "cannot unlock an archived session")
 		default:
-			writeJSONError(w, http.StatusConflict, "session_not_blocked", "session is not blocked (current state: "+cur.AttentionState+")")
+			writeJSONError(w, http.StatusConflict, "session_not_blocked", "session is not blocked (current state: "+curState+")")
 		}
 		return
 	}
+	if cerr := tx.Commit(); cerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+		return
+	}
+	committed = true
 	if s.mcp != nil {
 		s.mcp.UpdateSessionPolicy(id, func(pc *policy.SessionContext) {
 			pc.ConsecutiveGateFailures = 0
 			pc.ReplanRequired = false
 		})
 	}
-	delta := acp.FormatSystemStateDelta("3-Strike lock cleared by user. Guidance: " + guidance)
+	// The unlock notice mirrors the two lock modes: the 3-strike hard lock and a plain
+	// blocked unlock carry distinct copy, and operator guidance is neutralized so it can
+	// never terminate the <system-state-delta> wrapper early.
+	deltaPrefix := "Session lock cleared by user. Guidance: "
+	if row.ConsecutiveGateFailures >= 3 {
+		deltaPrefix = "3-Strike lock cleared by user. Guidance: "
+	}
+	delta := acp.FormatSystemStateDelta(deltaPrefix + neutralizeUnlockDeltaCloseTag(guidance))
 	if s.acp != nil {
 		if uerr := s.acp.UnlockSession(id, delta); uerr != nil && !errors.Is(uerr, acp.ErrSessionNotFound) {
 			s.reportErr(uerr)
@@ -3407,6 +3510,7 @@ func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 	}); eerr != nil {
 		s.reportErr(eerr)
 	}
+	s.publishSessionUpdated(id, "unlocked", nowUnix)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"unlocked":                  true,
 		"session_id":                id,

@@ -30,17 +30,33 @@
 
   function sessionSubText(s) {
     const isFlow = isFlowCreatedSession(s);
+    const strikes = Number(s && s.consecutive_gate_failures) || 0;
+    const threeStrike = !isFlow && strikes >= 3;
     let base;
     if (s.archived || s.attention_state === 'archived') {
       base = 'archived';
     } else {
       switch (s.attention_state) {
         case 'handoff': base = isFlow ? 'paused' : 'handoff waiting'; break;
-        case 'blocked': base = isFlow ? 'paused' : '3-strike locked'; break;
-        case 'errored': base = isFlow ? 'error' : 'error · action needed'; break;
+        case 'blocked':
+          base = isFlow
+            ? 'paused'
+            : (threeStrike
+              ? tr('sidebar.status.three_strike_locked', '3-strike locked')
+              : tr('sidebar.status.locked', 'locked'));
+          break;
+        case 'errored':
+          base = isFlow
+            ? 'error'
+            : (threeStrike ? tr('sidebar.status.three_strike_locked', '3-strike locked') : 'error · action needed');
+          break;
         case 'running': base = 'running'; break;
         case 'waiting_exec': base = 'exec waiting · 0 ACP'; break;
-        default: base = `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'}`; break;
+        default:
+          base = threeStrike
+            ? tr('sidebar.status.three_strike_locked', '3-strike locked')
+            : `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'}`;
+          break;
       }
     }
     return isFlow ? `flow · ${base}` : base;
@@ -59,14 +75,30 @@
   }
 
   function sessionStatusDotHTML(s) {
+    const isFlow = isFlowCreatedSession(s);
+    const archived = Boolean(s && (s.archived || s.attention_state === 'archived'));
+    const strikes = Number(s && s.consecutive_gate_failures) || 0;
+    const threeStrike = !isFlow && !archived && strikes >= 3;
     switch (s.attention_state) {
       case 'running': return '<i class="sdot purple pulse"></i>';
       case 'waiting_exec': return '<i class="sdot orange pulse"></i>';
-      case 'handoff': return isFlowCreatedSession(s) ? '' : '<i class="sdot yellow"></i>';
+      case 'handoff': return isFlow ? '' : '<i class="sdot yellow"></i>';
       case 'blocked':
-      case 'errored': return isFlowCreatedSession(s) ? '' : '<i class="sdot red"></i>';
-      default: return '';
+      case 'errored': return isFlow ? '' : '<i class="sdot red"></i>';
+      default: return threeStrike ? '<i class="sdot red"></i>' : '';
     }
+  }
+
+  // Shared predicate for the attention section, its badge, and row highlighting:
+  // non-flow, non-archived, non-busy sessions awaiting a human (handoff/blocked/errored)
+  // plus sessions sitting on a >= 3 strike hard lock, matching sessionSubText + status dots.
+  function isAttentionNeeded(s) {
+    if (!s) return false;
+    if (isFlowCreatedSession(s)) return false;
+    if (s.archived || s.attention_state === 'archived') return false;
+    if (s.attention_state === 'running' || s.attention_state === 'waiting_exec') return false;
+    if (s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored') return true;
+    return (Number(s.consecutive_gate_failures) || 0) >= 3;
   }
 
   function projectFilterLabelHTML() {
@@ -222,7 +254,7 @@
         .slice()
         .sort((a, b) => compareSessionsForSidebar(a, b, { prioritizePinned: true }));
       const body = rows.length
-        ? rows.map((s) => buildSessionRowHTML(s, !isFlowCreatedSession(s) && (s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored'))).join('')
+        ? rows.map((s) => buildSessionRowHTML(s, isAttentionNeeded(s))).join('')
         : `<div class="sb-empty">${esc(t('sidebar.no_matches'))}</div>`;
       return `${draftsSecHTML}<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.results'))}</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
     }
@@ -242,8 +274,19 @@
     const rawAttn = (state.sessionsBuckets.needs_attention || []).filter(filterFn);
     const attnRaw = rawAttn.filter((s) => !isFlowCreatedSession(s));
     const demotedFlowAttn = rawAttn.filter(isFlowCreatedSession);
-    const activeRaw = (state.sessionsBuckets.active_now || []).filter(filterFn);
-    const baseRecent = (state.sessionsBuckets.recent || []).filter(filterFn);
+    const rawActive = (state.sessionsBuckets.active_now || []).filter(filterFn);
+    const rawRecent = (state.sessionsBuckets.recent || []).filter(filterFn);
+    // Promote attention-needed sessions (e.g. idle >= 3 strike hard locks) out of the
+    // busy/recent buckets so the attention section matches sessionSubText + status dots.
+    const attnIDs = new Set(attnRaw.map((s) => s && s.id));
+    for (const s of rawActive.concat(rawRecent)) {
+      if (!s || attnIDs.has(s.id)) continue;
+      if (!isAttentionNeeded(s)) continue;
+      attnIDs.add(s.id);
+      attnRaw.push(s);
+    }
+    const activeRaw = rawActive.filter((s) => !(s && attnIDs.has(s.id)));
+    const baseRecent = rawRecent.filter((s) => !(s && attnIDs.has(s.id)));
     const seenRecentIDs = new Set(baseRecent.map((s) => s && s.id));
     const recentRaw = baseRecent.concat(demotedFlowAttn.filter((s) => !seenRecentIDs.has(s && s.id)));
 
@@ -280,7 +323,7 @@
     }
     if (pinnedList.length > 0) {
       const pinnedRows = pinnedList
-        .map((s) => buildSessionRowHTML(s, !isFlowCreatedSession(s) && (s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')))
+        .map((s) => buildSessionRowHTML(s, isAttentionNeeded(s)))
         .join('');
       parts.push(`<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.pinned'))}</span><span class="tabular">${pinnedList.length}</span></div>${pinnedRows}</div>`);
     }
@@ -333,7 +376,24 @@
       setHTMLIfChanged(phoneHost, phoneHTML);
     }
 
-    const attnCount = (state.sessionsBuckets.needs_attention || []).filter((s) => isSessionVisibleInList(s) && !isFlowCreatedSession(s)).length;
+    const attnCount = (() => {
+      const ids = new Set();
+      const buckets = [
+        state.sessionsBuckets.needs_attention || [],
+        state.sessionsBuckets.active_now || [],
+        state.sessionsBuckets.recent || []
+      ];
+      for (const list of buckets) {
+        for (const s of list) {
+          if (!s || ids.has(s.id) || !isSessionVisibleInList(s)) continue;
+          if (isAttentionNeeded(s)) ids.add(s.id);
+        }
+      }
+      for (const s of state.sessionsBuckets.needs_attention || []) {
+        if (s && !ids.has(s.id) && isSessionVisibleInList(s) && !isFlowCreatedSession(s)) ids.add(s.id);
+      }
+      return ids.size;
+    })();
     const bnavLabel = el('bnav-sessions-label');
     if (bnavLabel) bnavLabel.textContent = t('nav.sessions');
     const bnavBadge = el('bnav-sessions-badge');
@@ -1608,6 +1668,7 @@
 
   Object.assign(AceLab, {
     sessionSubText,
+    isAttentionNeeded,
     projectFilterLabelHTML,
     renderProjectFilterOptions,
     filteredNewDrafts,

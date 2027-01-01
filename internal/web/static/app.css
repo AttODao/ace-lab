@@ -1191,10 +1191,14 @@ body.is-resizing-row {
   gap: 8px;
   font-family: var(--font-mono);
   font-size: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .lock-banner-title { color: var(--ef-red); font-weight: 700; }
-.lock-banner-desc { color: var(--ef-fg-dim); }
-.lock-free-row { border: none; padding: 0; display: flex; gap: 8px; align-items: center; }
+.lock-banner-desc { color: var(--ef-fg-dim); overflow-wrap: anywhere; }
+.lock-free-row { border: none; padding: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }
+.lock-free-row > input { flex: 1 1 160px; min-width: 0; }
+.lock-free-row > .btn { flex: 0 0 auto; white-space: nowrap; }
 
 .unattended-details {
   background: var(--ef-tint-purple);
@@ -6288,6 +6292,9 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .unattended-details { padding: 9px 10px; gap: 7px; border-radius: 9px; }
   .cmd-box { padding: 6px 8px; font-size: 11.5px; }
   .handoff-free > input { min-height: 32px; padding: 5px 8px; font-size: 12.5px; min-width: 110px; }
+  .lock-free-row { flex-wrap: wrap; }
+  .lock-free-row > input { flex: 1 1 100%; min-width: 0; min-height: 32px; padding: 5px 8px; font-size: 12.5px; }
+  .lock-free-row > .btn { flex: 1 1 auto; min-height: 34px; white-space: nowrap; }
 
   /* True 1-row ~48px Phone composer in default state */
   .composer-wrap { padding: 6px 8px 8px; }

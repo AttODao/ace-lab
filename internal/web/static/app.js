@@ -667,21 +667,69 @@
         AceLab.sendComposerMessage('queue');
       }
     });
-    wireStatic('unlock-btn', 'click', () => {
+    let unlockInFlight = false;
+    const unlockErrorMessage = (err) => {
+      const code = err && err.code;
+      if (code === 'session_busy') return tr('chat.lock.err_busy', 'Cannot unlock while session is running.');
+      if (code === 'session_archived') return tr('chat.lock.err_archived', 'Cannot unlock an archived session.');
+      if (code === 'session_not_blocked') return tr('chat.lock.err_not_blocked', 'Session is no longer locked.');
+      return err && err.message ? err.message : String(err);
+    };
+    const submitUnlock = () => {
+      if (unlockInFlight) return;
       const inp = el('unlock-in');
+      const btn = el('unlock-btn');
       const guidance = inp ? inp.value.trim() : '';
       if (!guidance || !state.currentSessionId) {
-        showToast('Enter guidance to unlock', true);
+        showToast(tr('chat.lock.enter_guidance_toast', 'Enter guidance to unlock'), true);
+        if (inp && typeof inp.focus === 'function') inp.focus();
         return;
       }
-      apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/unlock`, {
+      unlockInFlight = true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = tr('chat.lock.unlocking_btn', 'Unlocking…');
+      }
+      if (inp) inp.disabled = true;
+      const targetSessionId = state.currentSessionId;
+      const activeSess = typeof activeSessionObj === 'function' ? activeSessionObj() : null;
+      const wasThreeStrike = Boolean(activeSess && (Number(activeSess.consecutive_gate_failures) || 0) >= 3);
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSessionId)}/unlock`, {
         method: 'POST',
         json: { guidance }
       }).then(() => {
-        if (inp) inp.value = '';
-        showToast('3-Strike lock cleared');
-        return AceLab.loadBootstrap(true).then(() => AceLab.selectSession(state.currentSessionId));
-      }).catch((err) => showToast(err.message, true));
+        if (state.currentSessionId === targetSessionId && inp) inp.value = '';
+        showToast(wasThreeStrike
+          ? tr('chat.lock.cleared_three_strike_toast', '3-Strike lock cleared')
+          : tr('chat.lock.cleared_toast', 'Session lock cleared'));
+        const refresh = typeof AceLab.loadBootstrap === 'function' ? AceLab.loadBootstrap(true) : Promise.resolve();
+        return Promise.resolve(refresh).then(() => {
+          if (state.currentSessionId === targetSessionId && typeof AceLab.selectSession === 'function') {
+            return AceLab.selectSession(targetSessionId);
+          }
+          return undefined;
+        });
+      }).catch((err) => {
+        showToast(unlockErrorMessage(err), true);
+        if (err && err.code === 'session_not_blocked' && typeof AceLab.loadBootstrap === 'function') {
+          Promise.resolve(AceLab.loadBootstrap(true)).catch(() => {});
+        }
+      }).finally(() => {
+        unlockInFlight = false;
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = tr('chat.lock.unlock_btn', 'Unlock');
+        }
+        if (inp) inp.disabled = false;
+      });
+    };
+    wireStatic('unlock-btn', 'click', () => submitUnlock());
+    wireStatic('unlock-in', 'keydown', (evt) => {
+      if (!evt || evt.isComposing || evt.keyCode === 229) return;
+      if (evt.key !== 'Enter') return;
+      if (evt.shiftKey) return;
+      if (typeof evt.preventDefault === 'function') evt.preventDefault();
+      submitUnlock();
     });
     wireStatic('nowBtn', 'click', (evt) => {
       if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();

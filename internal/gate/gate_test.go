@@ -10660,3 +10660,200 @@ func TestGateRunnerSetSessionAttentionNotifiesWebAndSkipsFlowWorkers(t *testing.
 		t.Fatalf("onAttentionChanged fired for flow worker sessions: %+v, want only %+v", got, wantCalls)
 	}
 }
+
+// TestGateRunnerSetSessionAttentionSkipsArchivedSession pins the archived guard on real
+// SQLite: an archived user-facing session is never revived by a late gate verdict and the
+// WithOnAttentionChanged hook fires zero times (S9), while a running session is still
+// writable because post-turn gates legitimately run during an active turn.
+func TestGateRunnerSetSessionAttentionSkipsArchivedSession(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 4, 10, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+
+	seedTS := clock.Now().Unix()
+	seedSession(t, store, "s-gate-archived", base, seedTS)
+	seedSession(t, store, "s-gate-running", base, seedTS)
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'archived', attention_summary = 'archived by user' WHERE id = 's-gate-archived';`); err != nil {
+		t.Fatalf("mark s-gate-archived as archived: %v", err)
+	}
+
+	var (
+		mu    sync.Mutex
+		calls []attentionCallbackCall
+	)
+	g := NewGateRunner(nil,
+		WithGateStore(store),
+		WithGateClock(clock),
+		WithOnAttentionChanged(func(sessionID, attentionState string) {
+			mu.Lock()
+			calls = append(calls, attentionCallbackCall{sessionID: sessionID, state: attentionState})
+			mu.Unlock()
+		}),
+	)
+	snapshotCalls := func() []attentionCallbackCall {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]attentionCallbackCall, len(calls))
+		copy(out, calls)
+		return out
+	}
+	readAttention := func(t *testing.T, sessionID string) (string, string, int64) {
+		t.Helper()
+		var (
+			state     string
+			summary   *string
+			updatedAt int64
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, attention_summary, updated_at FROM sessions WHERE id = ?;`, sessionID,
+		).Scan(&state, &summary, &updatedAt); err != nil {
+			t.Fatalf("query session %s: %v", sessionID, err)
+		}
+		got := ""
+		if summary != nil {
+			got = *summary
+		}
+		return state, got, updatedAt
+	}
+
+	// 1. Archived sessions keep their state/summary/updated_at and notify nobody.
+	clock.Advance(45 * time.Second)
+	g.setSessionAttention(ctx, "s-gate-archived", "blocked", "late gate verdict")
+	if state, summary, updatedAt := readAttention(t, "s-gate-archived"); state != "archived" || summary != "archived by user" || updatedAt != seedTS {
+		t.Fatalf("s-gate-archived after gate write = (%q, %q, %d), want unchanged (archived, %q, %d)",
+			state, summary, updatedAt, "archived by user", seedTS)
+	}
+	if got := snapshotCalls(); len(got) != 0 {
+		t.Fatalf("onAttentionChanged fired %d times for archived session, want 0: %+v", len(got), got)
+	}
+
+	// 2. Running sessions stay writable: the archived guard must not block active turns.
+	clock.Advance(45 * time.Second)
+	runningTS := clock.Now().Unix()
+	const blockedSummary = "visual inspection unresolved after 2 rounds"
+	g.setSessionAttention(ctx, "s-gate-running", "blocked", blockedSummary)
+	if state, summary, updatedAt := readAttention(t, "s-gate-running"); state != "blocked" || summary != blockedSummary || updatedAt != runningTS {
+		t.Fatalf("s-gate-running after gate write = (%q, %q, %d), want (%q, %q, %d)",
+			state, summary, updatedAt, "blocked", blockedSummary, runningTS)
+	}
+	if got := snapshotCalls(); len(got) != 1 || got[0] != (attentionCallbackCall{sessionID: "s-gate-running", state: "blocked"}) {
+		t.Fatalf("onAttentionChanged after running-session write = %+v, want exactly [{s-gate-running blocked}]", got)
+	}
+}
+
+// TestGateRunnerSetSessionAttentionArchivedGuardIsNullSafe pins the doc-verbatim
+// NULL-safe guard `COALESCE(attention_state, ”) != 'archived'`: the only excluded state is
+// 'archived', so a row carrying an empty attention_state is still writable while an
+// archived sibling stays terminal, and a NULL-valued row would be treated as non-archived
+// rather than silently skipped (the column is NOT NULL, so the COALESCE is defensive
+// parity with docs/design.md).
+func TestGateRunnerSetSessionAttentionArchivedGuardIsNullSafe(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 4, 10, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+
+	seedTS := clock.Now().Unix()
+	seedSession(t, store, "s-gate-empty-state", base, seedTS)
+	seedSession(t, store, "s-gate-archived-neighbor", base, seedTS)
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = '' WHERE id = 's-gate-empty-state';`); err != nil {
+		t.Fatalf("clear attention_state on s-gate-empty-state: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'archived', attention_summary = 'archived by user' WHERE id = 's-gate-archived-neighbor';`); err != nil {
+		t.Fatalf("mark s-gate-archived-neighbor as archived: %v", err)
+	}
+
+	g := NewGateRunner(nil, WithGateStore(store), WithGateClock(clock))
+	clock.Advance(45 * time.Second)
+	writeTS := clock.Now().Unix()
+	const blockedSummary = "3-strike edit hard lock active"
+	g.setSessionAttention(ctx, "s-gate-empty-state", "blocked", blockedSummary)
+	g.setSessionAttention(ctx, "s-gate-archived-neighbor", "blocked", "late gate verdict")
+
+	readState := func(t *testing.T, sessionID string) (string, string, int64) {
+		t.Helper()
+		var (
+			state     string
+			summary   *string
+			updatedAt int64
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, attention_summary, updated_at FROM sessions WHERE id = ?;`, sessionID,
+		).Scan(&state, &summary, &updatedAt); err != nil {
+			t.Fatalf("query session %s: %v", sessionID, err)
+		}
+		got := ""
+		if summary != nil {
+			got = *summary
+		}
+		return state, got, updatedAt
+	}
+
+	if state, summary, updatedAt := readState(t, "s-gate-empty-state"); state != "blocked" || summary != blockedSummary || updatedAt != writeTS {
+		t.Fatalf("s-gate-empty-state after gate write = (%q, %q, %d), want (%q, %q, %d)",
+			state, summary, updatedAt, "blocked", blockedSummary, writeTS)
+	}
+	if state, summary, updatedAt := readState(t, "s-gate-archived-neighbor"); state != "archived" || summary != "archived by user" || updatedAt != seedTS {
+		t.Fatalf("s-gate-archived-neighbor after gate write = (%q, %q, %d), want unchanged (archived, %q, %d)",
+			state, summary, updatedAt, "archived by user", seedTS)
+	}
+}
+
+// TestExtractHumanUnlockGuidanceAcceptsBothUnlockCopyPrefixes pins the acknowledgement of
+// both state_delta copy prefixes written by POST /api/v1/sessions/{id}/unlock: the 3-strike
+// wording and the plain "Session lock cleared by user." wording, so non-3-strike unlocks
+// are still harvested into knowledge proposals when payload_json is absent.
+func TestExtractHumanUnlockGuidanceAcceptsBothUnlockCopyPrefixes(t *testing.T) {
+	cases := []struct {
+		name      string
+		summary   string
+		payload   string
+		want      string
+		wantFound bool
+	}{
+		{
+			name:      "three_strike_prefix",
+			summary:   acp.FormatSystemStateDelta("3-Strike lock cleared by user. Guidance: Always acquire the gitlock mutex first"),
+			want:      "Always acquire the gitlock mutex first",
+			wantFound: true,
+		},
+		{
+			name:      "plain_prefix",
+			summary:   acp.FormatSystemStateDelta("Session lock cleared by user. Guidance: Always run gofmt before pushing"),
+			want:      "Always run gofmt before pushing",
+			wantFound: true,
+		},
+		{
+			name:      "payload_wins_over_prefix",
+			summary:   acp.FormatSystemStateDelta("Session lock cleared by user. Guidance: summary copy"),
+			payload:   `{"kind":"human_unlock","guidance":"payload copy with more detail"}`,
+			want:      "payload copy with more detail",
+			wantFound: true,
+		},
+		{
+			name:    "neutralized_close_tag_stays_inside_copy",
+			summary: acp.FormatSystemStateDelta(`Session lock cleared by user. Guidance: keep <\/system-state-delta> escaped`),
+			want:    `keep <\/system-state-delta> escaped`,
+			// The neutralized copy carries no raw closing tag, so the whole guidance survives.
+			wantFound: true,
+		},
+		{
+			name:      "unrelated_state_delta",
+			summary:   acp.FormatSystemStateDelta("Mode switched to act."),
+			wantFound: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := extractHumanUnlockGuidance(tc.summary, tc.payload)
+			if ok != tc.wantFound {
+				t.Fatalf("extractHumanUnlockGuidance(%q, %q) ok=%t, want %t", tc.summary, tc.payload, ok, tc.wantFound)
+			}
+			if tc.wantFound && got != tc.want {
+				t.Fatalf("extractHumanUnlockGuidance(%q, %q) = %q, want %q", tc.summary, tc.payload, got, tc.want)
+			}
+		})
+	}
+}

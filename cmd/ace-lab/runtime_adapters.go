@@ -1842,7 +1842,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			ures, uerr := d.store.Writer().ExecContext(uCtx,
-				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec', 'errored', 'blocked', 'handoff');`,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, consecutive_gate_failures = 0, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec', 'errored', 'blocked', 'handoff');`,
 				ts, req.SessionID,
 			)
 			if uerr != nil {

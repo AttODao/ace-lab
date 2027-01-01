@@ -255,11 +255,16 @@ func (s *Server) consumeHandoffReplyService(ctx context.Context, sessionID strin
 	resp["completion_blocked"] = false
 	trimmedStdout := strings.TrimSpace(stdoutStr)
 	if s.acp == nil || s.fixtureMode {
-		if _, uerr := s.store.Writer().ExecContext(ctx,
+		ures, uerr := s.store.Writer().ExecContext(ctx,
 			`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`,
 			nowUnix, sessionID,
-		); uerr != nil {
+		)
+		if uerr != nil {
 			s.reportErr(uerr)
+		} else if affected, aerr := ures.RowsAffected(); aerr != nil {
+			s.reportErr(aerr)
+		} else if affected > 0 {
+			s.publishSessionUpdated(sessionID, "handoff_resolved", nowUnix)
 		}
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:   sessionID,
@@ -319,11 +324,15 @@ func (s *Server) recordHandoffProbeFailure(
 	resp["verification_status"] = "failed"
 	resp["completion_blocked"] = true
 	resp["dispatched"] = false
-	if _, uerr := s.store.Writer().ExecContext(ctx,
+	if ures, uerr := s.store.Writer().ExecContext(ctx,
 		`UPDATE sessions SET attention_state = 'blocked', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 		fmt.Sprintf("verify_probe failed (exit %d)", exitCode), nowUnix, sessionID,
 	); uerr != nil {
 		s.reportErr(uerr)
+	} else if affected, aerr := ures.RowsAffected(); aerr != nil {
+		s.reportErr(aerr)
+	} else if affected > 0 {
+		s.publishSessionUpdated(sessionID, "probe_blocked", nowUnix)
 	}
 	if _, uerr := s.store.Writer().ExecContext(ctx, `
 		UPDATE checkpoints SET verification_status = 'failed'

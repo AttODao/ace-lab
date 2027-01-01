@@ -137,15 +137,6 @@
 
           <div class="chat-scroll" id="chat-scroll">
             <div class="chat-doc" id="chat-doc">
-              <div class="lock-banner" id="lock-banner" role="alert" hidden>
-                <div class="lock-banner-title">3-STRIKE EDIT HARD LOCK</div>
-                <div class="lock-banner-desc" id="lock-banner-desc">Editing is locked after consecutive gate failures. Provide guidance to unlock.</div>
-                <div class="handoff-free open lock-free-row">
-                  <input type="text" id="unlock-in" placeholder="Guidance to unlock…" aria-label="Unlock guidance" />
-                  <button type="button" class="btn soft-red" id="unlock-btn">Unlock</button>
-                </div>
-              </div>
-
               <details class="unattended-details" id="unattended-card" hidden>
                 <summary>
                   <span id="unattended-summary-text"></span>
@@ -161,6 +152,14 @@
               <div class="evidence-card" id="ev-card" hidden></div>
               <div class="handoff-card" id="handoff-card" hidden></div>
               <div class="waiting-banner tabular" id="waiting-banner" hidden></div>
+              <div class="lock-banner" id="lock-banner" role="alert" hidden>
+                <div class="lock-banner-title" id="lock-banner-title">3-STRIKE EDIT HARD LOCK</div>
+                <div class="lock-banner-desc" id="lock-banner-desc">Editing is locked after consecutive gate failures. Provide guidance to unlock.</div>
+                <div class="handoff-free open lock-free-row">
+                  <input type="text" id="unlock-in" placeholder="Guidance to unlock…" aria-label="Unlock guidance" data-i18n-placeholder="chat.lock.input_placeholder" data-i18n-aria="chat.lock.input_aria" />
+                  <button type="button" class="btn soft-red" id="unlock-btn" data-i18n="chat.lock.unlock_btn">Unlock</button>
+                </div>
+              </div>
             </div>
           </div>
 

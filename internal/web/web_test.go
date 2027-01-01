@@ -25050,3 +25050,606 @@ const clicks = (dataset, anchor) => (listeners.click || []).forEach(fn => fn({
 `
 	runEmbeddedSPAScriptHarness(t, "session_pin_draft_priority_harness", harness)
 }
+
+func TestEmbeddedSPALockCardPlacementAndUnlockUX(t *testing.T) {
+	indexBytes, err := fs.ReadFile(StaticFS(), "index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	indexHTML := string(indexBytes)
+	pos := func(needle string) int {
+		t.Helper()
+		idx := strings.Index(indexHTML, needle)
+		if idx < 0 {
+			t.Fatalf("index.html missing %q", needle)
+		}
+		return idx
+	}
+	if got := strings.Count(indexHTML, `id="lock-banner"`); got != 1 {
+		t.Fatalf("index.html must contain exactly 1 #lock-banner, found %d", got)
+	}
+	docIdx := pos(`id="chat-doc"`)
+	unattIdx := pos(`id="unattended-card"`)
+	timelineIdx := pos(`id="timeline-host"`)
+	handoffIdx := pos(`id="handoff-card"`)
+	waitingIdx := pos(`id="waiting-banner"`)
+	lockIdx := pos(`id="lock-banner"`)
+	composerIdx := pos(`class="composer-wrap"`)
+	if lockIdx < docIdx || unattIdx < docIdx {
+		t.Fatalf("#chat-doc must contain both #unattended-card and #lock-banner")
+	}
+	if !(unattIdx < lockIdx && timelineIdx < lockIdx && handoffIdx < lockIdx && waitingIdx < lockIdx) {
+		t.Fatalf("#lock-banner must follow #unattended-card/#timeline-host/#handoff-card/#waiting-banner (unatt=%d timeline=%d handoff=%d waiting=%d lock=%d)", unattIdx, timelineIdx, handoffIdx, waitingIdx, lockIdx)
+	}
+	if !(lockIdx < composerIdx) {
+		t.Fatalf("#lock-banner must stay inside #chat-doc above the composer (lock=%d composer=%d)", lockIdx, composerIdx)
+	}
+	for _, want := range []string{
+		`id="lock-banner-title"`,
+		`id="lock-banner-desc"`,
+		`data-i18n-placeholder="chat.lock.input_placeholder"`,
+		`data-i18n-aria="chat.lock.input_aria"`,
+		`data-i18n="chat.lock.unlock_btn"`,
+	} {
+		if !strings.Contains(indexHTML, want) {
+			t.Fatalf("index.html missing lock-banner i18n wiring %q", want)
+		}
+	}
+	// The banner title/description are dynamic (3-strike vs plain blocked copy), so they must
+	// never carry data-i18n hooks that applyLanguageToDOM would clobber.
+	for _, forbidden := range []string{
+		`id="lock-banner-title" data-i18n`,
+		`data-i18n="chat.lock.three_strike_title"`,
+		`data-i18n="chat.lock.blocked_title"`,
+		`data-i18n="chat.lock.desc_default"`,
+		`data-i18n="chat.lock.desc_blocked_default"`,
+	} {
+		if strings.Contains(indexHTML, forbidden) {
+			t.Fatalf("index.html must not bind dynamic lock banner copy via %q", forbidden)
+		}
+	}
+	// docs/mock/ace-lab-v8.html must keep the identical #lock-banner placement order.
+	mockBytes, mockErr := os.ReadFile(filepath.Join("..", "..", "docs", "mock", "ace-lab-v8.html"))
+	if mockErr != nil {
+		t.Fatalf("read docs/mock/ace-lab-v8.html: %v", mockErr)
+	}
+	mockHTML := string(mockBytes)
+	mockPos := func(needle string) int {
+		t.Helper()
+		idx := strings.Index(mockHTML, needle)
+		if idx < 0 {
+			t.Fatalf("docs/mock/ace-lab-v8.html missing %q", needle)
+		}
+		return idx
+	}
+	mockTimelineIdx := mockPos(`id="timeline-host"`)
+	mockHandoffIdx := mockPos(`id="handoff-card"`)
+	mockWaitingIdx := mockPos(`id="waiting-banner"`)
+	mockLockIdx := mockPos(`id="lock-banner"`)
+	if !(mockTimelineIdx < mockLockIdx && mockHandoffIdx < mockLockIdx && mockWaitingIdx < mockLockIdx) {
+		t.Fatalf("docs/mock/ace-lab-v8.html must place #lock-banner after #timeline-host/#handoff-card/#waiting-banner (timeline=%d handoff=%d waiting=%d lock=%d)", mockTimelineIdx, mockHandoffIdx, mockWaitingIdx, mockLockIdx)
+	}
+	cssBytes, err := fs.ReadFile(StaticFS(), "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+	for _, want := range []string{
+		".lock-free-row { border: none; padding: 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-width: 0; }",
+		".lock-free-row { flex-wrap: wrap; }",
+		"flex: 1 1 100%",
+	} {
+		if !strings.Contains(cleanCSS, want) {
+			t.Fatalf("app.css missing responsive lock card rule %q", want)
+		}
+	}
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const listeners = {};
+const fetchCalls = [];
+let unlockDeferred = null;
+let pendingUnlock = false;
+let unlockFailCode = null;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const unlockIn = getEl('unlock-in');
+const unlockBtn = getEl('unlock-btn');
+const lockBanner = getEl('lock-banner');
+const lockTitle = getEl('lock-banner-title');
+const lockDesc = getEl('lock-banner-desc');
+const chatScroll = getEl('chat-scroll');
+const unlockInHandlers = {};
+const unlockBtnHandlers = {};
+unlockIn.addEventListener = (ev, fn) => { (unlockInHandlers[ev] = unlockInHandlers[ev] || []).push(fn); };
+unlockBtn.addEventListener = (ev, fn) => { (unlockBtnHandlers[ev] = unlockBtnHandlers[ev] || []).push(fn); };
+let unlockInFocusCount = 0;
+unlockIn.focus = () => { unlockInFocusCount++; };
+let lockScrollIntoViewCount = 0;
+lockBanner.scrollIntoView = () => { lockScrollIntoViewCount++; };
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: class FakeWS { constructor() {} addEventListener() {} close() {} },
+  IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body ? String(opts.body) : '';
+    fetchCalls.push({ method, url, body });
+    if (url === '/api/v1/sessions/s-locked/unlock' && method === 'POST') {
+      if (unlockFailCode) {
+        return makeResp(409, { error: { code: unlockFailCode, message: 'server says ' + unlockFailCode } });
+      }
+      if (pendingUnlock) {
+        await new Promise((resolve) => { unlockDeferred = resolve; });
+      }
+      return makeResp(200, { status: 'unlocked' });
+    }
+    if (url === '/api/v1/sessions/s-locked/messages' && method === 'POST') {
+      return makeResp(409, { error: { code: 'session_locked', message: 'session is blocked; unlock via POST /api/v1/sessions/{id}/unlock' } });
+    }
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 1, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', hide_flow_sessions: false }, settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 0
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'loading', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+let bootstrapCalls = 0;
+const selectCalls = [];
+AceLab.loadBootstrap = async () => { bootstrapCalls++; };
+AceLab.selectSession = async (sid) => { selectCalls.push(sid); };
+AceLab.wireEvents();
+const state = AceLab.state;
+const flush = async (n = 80) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+const fireUnlockIn = (evt) => { (unlockInHandlers.keydown || []).forEach((fn) => fn(evt)); };
+const fireUnlockClick = () => { (unlockBtnHandlers.click || []).forEach((fn) => fn({ preventDefault() {} })); };
+const unlockPosts = () => fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/v1/sessions/s-locked/unlock');
+const sbSection = (html, headText) => {
+  const idx = html.indexOf('<span>' + headText + '</span>');
+  assert(idx >= 0, 'sidebar section head missing: ' + headText);
+  const next = html.indexOf('<div class="sb-sec">', idx);
+  return html.slice(idx, next > idx ? next : html.length);
+};
+const mkEvt = (over) => Object.assign({
+  key: 'Enter', isComposing: false, keyCode: 13, _prevented: false,
+  preventDefault() { this._prevented = true; }
+}, over || {});
+
+(async () => {
+  await flush(16);
+
+  // 1. en/ja i18n parity for every new lock + sidebar key.
+  const LOCK_KEYS = [
+    'chat.lock.three_strike_title', 'chat.lock.blocked_title', 'chat.lock.desc_with_summary',
+    'chat.lock.desc_blocked_with_summary', 'chat.lock.desc_default', 'chat.lock.desc_blocked_default',
+    'chat.lock.input_placeholder', 'chat.lock.input_aria', 'chat.lock.unlock_btn',
+    'chat.lock.unlocking_btn', 'chat.lock.enter_guidance_toast', 'chat.lock.cleared_toast',
+    'chat.lock.cleared_three_strike_toast', 'chat.lock.err_busy', 'chat.lock.err_archived',
+    'chat.lock.err_not_blocked',
+    'sidebar.status.three_strike_locked', 'sidebar.status.locked'
+  ];
+  const en = AceLab.I18N.en;
+  const ja = AceLab.I18N.ja;
+  for (const k of LOCK_KEYS) {
+    assert(Object.prototype.hasOwnProperty.call(en, k), 'I18N.en missing key: ' + k);
+    assert(Object.prototype.hasOwnProperty.call(ja, k), 'I18N.ja missing key: ' + k);
+    assert.strictEqual(typeof en[k], 'string', 'I18N.en[' + k + '] must be string');
+    assert.strictEqual(typeof ja[k], 'string', 'I18N.ja[' + k + '] must be string');
+    assert(en[k].trim().length > 0 && en[k] !== k, 'I18N.en[' + k + '] must be non-empty non-key text');
+    assert(ja[k].trim().length > 0 && ja[k] !== k, 'I18N.ja[' + k + '] must be non-empty non-key text');
+    assert.notStrictEqual(en[k], ja[k], 'ja translation must be localized for ' + k);
+    state.settings.ui_language = 'en';
+    assert.strictEqual(AceLab.t(k), en[k], 'AceLab.t(' + k + ') must match en');
+    state.settings.ui_language = 'ja';
+    assert.strictEqual(AceLab.t(k), ja[k], 'AceLab.t(' + k + ') must match ja');
+  }
+  state.settings.ui_language = 'en';
+
+  // 2. renderLockAndUnattended: 3-strike vs blocked copy + scroll reveal.
+  state.draft = null;
+  state.pinnedToBottom = true;
+  chatScroll.scrollHeight = 900;
+  chatScroll.scrollTop = 120;
+  lockBanner.hidden = true;
+  state.currentSession = { id: 's-locked', attention_state: 'idle', consecutive_gate_failures: 3, attention_summary: 'Gate failed repeatedly' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockBanner.hidden, false, '3 strikes must reveal the lock banner');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.three_strike_title'], '3-strike banner title');
+  assert.strictEqual(lockDesc.textContent, 'Gate failed repeatedly (strikes: 3). Provide guidance to unlock.', '3-strike summary description must include strikes count');
+  assert.strictEqual(chatScroll.scrollTop, 900, 'hidden->visible lock reveal scrolls chat to bottom');
+
+  lockBanner.hidden = true;
+  chatScroll.scrollTop = 50;
+  state.currentSession = { id: 's-locked', attention_state: 'blocked', consecutive_gate_failures: 3, attention_summary: '' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockBanner.hidden, false, '3-strike blocked reveals banner');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.three_strike_title']);
+  assert.strictEqual(lockDesc.textContent, 'Editing is locked after consecutive gate failures (strikes: 3). Provide guidance to unlock.', '3-strike default description includes strikes');
+  assert.strictEqual(chatScroll.scrollTop, 900, 'second hidden->visible reveal scrolls again');
+
+  lockBanner.hidden = true;
+  state.currentSession = { id: 's-locked', attention_state: 'blocked', consecutive_gate_failures: 2, attention_summary: 'verify_probe failed' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockBanner.hidden, false, 'blocked with <3 strikes still reveals banner');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.blocked_title'], 'non-3-strike blocked title must be SESSION LOCKED');
+  assert.strictEqual(lockDesc.textContent, 'verify_probe failed Provide guidance to unlock.', 'blocked summary description');
+  assert(!lockDesc.textContent.includes('strikes'), 'blocked (<3) description must not show misleading strikes count');
+
+  lockBanner.hidden = true;
+  state.currentSession = { id: 's-locked', attention_state: 'blocked', consecutive_gate_failures: 0, attention_summary: '' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.blocked_title']);
+  assert.strictEqual(lockDesc.textContent, en['chat.lock.desc_blocked_default']);
+  assert(!lockDesc.textContent.includes('(strikes: 0)'), 'blocked without strikes must never render "(strikes: 0)"');
+
+  lockBanner.hidden = true;
+  state.currentSession = { id: 's-locked', attention_state: 'idle', consecutive_gate_failures: 1, attention_summary: '' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockBanner.hidden, true, 'idle with <3 strikes hides lock banner');
+
+  // Scroll-on-reveal is driven by the real chat pin state (state.pinnedToBottom), not the dead userScrolledUp flag.
+  lockBanner.hidden = true;
+  chatScroll.scrollTop = 70;
+  state.userScrolledUp = true;
+  state.pinnedToBottom = false;
+  state.currentSession = { id: 's-locked', attention_state: 'blocked', consecutive_gate_failures: 3, attention_summary: '' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockBanner.hidden, false);
+  assert.strictEqual(chatScroll.scrollTop, 70, 'pinnedToBottom=false must not be force-scrolled to bottom');
+  lockBanner.hidden = true;
+  chatScroll.scrollTop = 55;
+  state.userScrolledUp = true;
+  state.pinnedToBottom = true;
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(chatScroll.scrollTop, 900, 'pinnedToBottom=true scrolls on reveal even when the dead userScrolledUp flag is true');
+  state.userScrolledUp = false;
+  state.pinnedToBottom = true;
+  chatScroll.scrollTop = 10;
+
+  state.settings.ui_language = 'ja';
+  state.currentSession = { id: 's-locked', attention_state: 'blocked', consecutive_gate_failures: 3, attention_summary: 'ゲート失敗' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockTitle.textContent, ja['chat.lock.three_strike_title'], 'ja 3-strike title');
+  assert.strictEqual(lockDesc.textContent, 'ゲート失敗 (ストライク: 3)。ロック解除のガイダンスを入力してください。', 'ja 3-strike description');
+  state.settings.ui_language = 'en';
+  state.currentSession = null;
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockBanner.hidden, true, 'no session hides banner');
+
+  // 2b. Archived / flow-worker / running / waiting_exec sessions never show the lock card.
+  const NON_UNLOCKABLE = [
+    { archived: true, attention_state: 'archived', consecutive_gate_failures: 3 },
+    { source: 'flow', attention_state: 'blocked', consecutive_gate_failures: 3 },
+    { source: 'web', flow_node_id: 'n-1', attention_state: 'idle', consecutive_gate_failures: 3 },
+    { attention_state: 'running', consecutive_gate_failures: 3 },
+    { attention_state: 'waiting_exec', consecutive_gate_failures: 3 }
+  ];
+  for (const over of NON_UNLOCKABLE) {
+    lockBanner.hidden = true;
+    chatScroll.scrollTop = 30;
+    state.currentSession = Object.assign({
+      id: 's-locked', attention_state: 'idle', consecutive_gate_failures: 0, attention_summary: '', source: 'web'
+    }, over);
+    AceLab.renderLockAndUnattended();
+    assert.strictEqual(lockBanner.hidden, true, 'lock banner stays hidden for ' + JSON.stringify(over));
+    assert.strictEqual(chatScroll.scrollTop, 30, 'hidden banner never scrolls the chat: ' + JSON.stringify(over));
+  }
+
+  // 2c. applyLanguageToDOM re-renders the dynamic banner copy without clobbering the blocked title.
+  lockBanner.hidden = true;
+  state.settings.ui_language = 'en';
+  state.currentSession = { id: 's-locked', source: 'web', attention_state: 'blocked', consecutive_gate_failures: 2, attention_summary: '' };
+  AceLab.renderLockAndUnattended();
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.blocked_title'], 'blocked (<3) title before language switch');
+  state.settings.ui_language = 'ja';
+  AceLab.applyLanguageToDOM('ja');
+  assert.strictEqual(lockTitle.textContent, ja['chat.lock.blocked_title'], 'applyLanguageToDOM keeps the non-3-strike blocked title');
+  assert(lockTitle.textContent !== ja['chat.lock.three_strike_title'], 'applyLanguageToDOM must not clobber the blocked title with the 3-strike title');
+  state.settings.ui_language = 'en';
+  AceLab.applyLanguageToDOM('en');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.blocked_title'], 'applyLanguageToDOM(en) keeps the blocked title');
+  lockBanner.hidden = true;
+  state.currentSession = { id: 's-locked', source: 'web', attention_state: 'idle', consecutive_gate_failures: 3, attention_summary: 'Gate failed repeatedly' };
+  state.settings.ui_language = 'ja';
+  AceLab.applyLanguageToDOM('ja');
+  assert.strictEqual(lockTitle.textContent, ja['chat.lock.three_strike_title'], 'applyLanguageToDOM renders the 3-strike title in ja');
+  assert(lockDesc.textContent.includes('(ストライク: 3)'), 'applyLanguageToDOM re-renders the 3-strike description in ja: ' + lockDesc.textContent);
+  state.settings.ui_language = 'en';
+  AceLab.applyLanguageToDOM('en');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.three_strike_title'], 'applyLanguageToDOM re-renders the 3-strike title in en');
+
+  // 3. Sidebar subtext + red dot for 3-strike / blocked / idle / flow sessions.
+  const mkSess = (id, title, extra) => Object.assign({
+    id, primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title, mode: 'act', unattended_mode: false, source: 'web',
+    attention_state: 'idle', archived: false, turn_count: 1, updated_at: 1000
+  }, extra || {});
+  const sB3 = mkSess('s-b3', 'Blocked Three', { attention_state: 'blocked', consecutive_gate_failures: 3, updated_at: 1500 });
+  const sB2 = mkSess('s-b2', 'Blocked Two', { attention_state: 'blocked', consecutive_gate_failures: 2, updated_at: 1400 });
+  const sI3 = mkSess('s-i3', 'Idle Three', { attention_state: 'idle', consecutive_gate_failures: 3, updated_at: 1300 });
+  const sF3 = mkSess('s-f3', 'Flow Blocked Three', { source: 'flow', attention_state: 'blocked', consecutive_gate_failures: 3, updated_at: 1200 });
+  const sA3 = mkSess('s-a3', 'Archived Three', { archived: true, attention_state: 'archived', consecutive_gate_failures: 3, updated_at: 1100 });
+  state.sessionsBuckets = { needs_attention: [sB3, sB2], active_now: [], recent: [sI3, sF3, sA3] };
+  state.hideFlowSessions = false;
+  state.searchQuery = '';
+  state.searchResults = null;
+  state.projectFilter = 'ALL';
+  state.newDrafts = [];
+  state.renamingSid = null;
+  state.draft = null;
+  state.currentSessionId = '';
+  state.currentSession = null;
+  AceLab.renderSidebar();
+  const rowFor = (html, sid) => {
+    const idx = html.indexOf('data-sid="' + sid + '"');
+    assert(idx >= 0, 'sidebar row missing for ' + sid);
+    const next = html.indexOf('data-sid="', idx + 5);
+    return html.slice(idx, next > idx ? next : html.length);
+  };
+  const sb = getEl('sidebar-sections').innerHTML;
+  const rB3 = rowFor(sb, 's-b3');
+  const rB2 = rowFor(sb, 's-b2');
+  const rI3 = rowFor(sb, 's-i3');
+  const rF3 = rowFor(sb, 's-f3');
+  const rA3 = rowFor(sb, 's-a3');
+  assert(rB3.includes(en['sidebar.status.three_strike_locked']), 'blocked 3-strike row shows three_strike_locked: ' + rB3);
+  assert(rB3.includes('sdot red'), 'blocked 3-strike row shows red status dot');
+  assert(rB2.includes(en['sidebar.status.locked']) && !rB2.includes(en['sidebar.status.three_strike_locked']), 'blocked <3 row shows locked only: ' + rB2);
+  assert(rB2.includes('sdot red'), 'blocked <3 row shows red status dot');
+  assert(rI3.includes(en['sidebar.status.three_strike_locked']), 'idle 3-strike row shows three_strike_locked');
+  assert(rI3.includes('sdot red'), 'idle 3-strike row shows red status dot consistently with view_chat.js');
+  assert(rF3.includes('flow · paused') && !rF3.includes('sdot red') && !rF3.includes(en['sidebar.status.three_strike_locked']), 'flow blocked row stays flow · paused with no red dot: ' + rF3);
+  assert(rA3.includes('archived') && !rA3.includes('sdot red'), 'archived 3-strike row stays archived with no red dot: ' + rA3);
+
+  // Idle non-flow 3-strike sessions are promoted into NEEDS ATTENTION and counted by the badge.
+  const attnSec = sbSection(sb, en['sidebar.needs_attention']);
+  assert(attnSec.includes('data-sid="s-i3"'), 'idle 3-strike session is grouped into NEEDS ATTENTION: ' + attnSec);
+  assert(attnSec.includes('data-sid="s-b3"') && attnSec.includes('data-sid="s-b2"'), 'blocked sessions stay in NEEDS ATTENTION');
+  assert(!attnSec.includes('data-sid="s-f3"'), 'flow worker session never enters NEEDS ATTENTION');
+  assert(!attnSec.includes('data-sid="s-a3"'), 'archived session never enters NEEDS ATTENTION');
+  const attnBadge = getEl('bnav-sessions-badge');
+  assert.strictEqual(attnBadge.hidden, false, 'attention badge is visible with attention-needed sessions');
+  assert.strictEqual(String(attnBadge.textContent), '3', 'attention badge counts the promoted idle 3-strike session: ' + attnBadge.textContent);
+  const recentSec = sbSection(sb, en['sidebar.recent']);
+  assert(!recentSec.includes('data-sid="s-i3"'), 'promoted idle 3-strike session leaves RECENT');
+  assert(recentSec.includes('data-sid="s-f3"') && recentSec.includes('data-sid="s-a3"'), 'flow and archived sessions stay in RECENT');
+  assert.strictEqual(AceLab.isAttentionNeeded(sI3), true, 'isAttentionNeeded promotes idle >= 3 strike sessions');
+  assert.strictEqual(AceLab.isAttentionNeeded(sF3), false, 'isAttentionNeeded excludes flow workers');
+  assert.strictEqual(AceLab.isAttentionNeeded(sA3), false, 'isAttentionNeeded excludes archived sessions');
+  assert.strictEqual(AceLab.isAttentionNeeded(mkSess('s-run', 'Running', { attention_state: 'running', consecutive_gate_failures: 3 })), false, 'isAttentionNeeded excludes running sessions');
+  assert.strictEqual(AceLab.isAttentionNeeded(mkSess('s-we', 'Waiting Exec', { attention_state: 'waiting_exec', consecutive_gate_failures: 3 })), false, 'isAttentionNeeded excludes waiting_exec sessions');
+  assert.strictEqual(AceLab.isAttentionNeeded(sB2), true, 'isAttentionNeeded keeps blocked <3 strike sessions');
+
+  state.settings.ui_language = 'ja';
+  AceLab.renderSidebar();
+  const sbJa = getEl('sidebar-sections').innerHTML;
+  assert(rowFor(sbJa, 's-b3').includes(ja['sidebar.status.three_strike_locked']), 'ja blocked 3-strike row localized');
+  assert(rowFor(sbJa, 's-b2').includes(ja['sidebar.status.locked']), 'ja blocked <3 row localized');
+  assert(rowFor(sbJa, 's-i3').includes(ja['sidebar.status.three_strike_locked']), 'ja idle 3-strike row localized');
+  state.settings.ui_language = 'en';
+
+  // 4. sendComposerMessage 409 session_locked reveals lock card, scrolls, and focuses #unlock-in.
+  state.currentSessionId = 's-locked';
+  state.currentSession = mkSess('s-locked', 'Locked Session', { attention_state: 'idle', consecutive_gate_failures: 0 });
+  state.liveTurns = {};
+  state.optimisticMessages = [];
+  state.attachments = [];
+  state.stoppedTurnSeqs = {};
+  state.stoppingSessions = new Set();
+  state.promptQueue = [];
+  state.promptQueueLoadedSessionId = '';
+  state.draft = null;
+  state.pinnedToBottom = true;
+  state.checkpoints = [];
+  lockBanner.hidden = true;
+  chatScroll.scrollHeight = 900;
+  chatScroll.scrollTop = 40;
+  const focusBefore = unlockInFocusCount;
+  const scrollIntoBefore = lockScrollIntoViewCount;
+  const bootstrapBeforeLocked = bootstrapCalls;
+  getEl('chat-in').value = 'blocked send';
+  await AceLab.sendComposerMessage('send');
+  await flush(40);
+  const msgPosts = fetchCalls.filter((c) => c.method === 'POST' && c.url === '/api/v1/sessions/s-locked/messages');
+  assert.strictEqual(msgPosts.length, 1, 'one POST /messages attempt');
+  const msgBody = JSON.parse(msgPosts[0].body);
+  assert.strictEqual(msgBody.content, 'blocked send', 'lock rejection posts the composer content');
+  assert.strictEqual(msgBody.delivery, 'send');
+  assert.deepStrictEqual(msgBody.attachment_hashes, []);
+  assert.strictEqual(typeof msgBody.client_id, 'string');
+  assert.strictEqual(lockBanner.hidden, false, 'session_locked must force-reveal #lock-banner');
+  assert.strictEqual(lockScrollIntoViewCount, scrollIntoBefore + 1, 'session_locked scrolls #lock-banner into view');
+  assert.strictEqual(chatScroll.scrollTop, 900, 'session_locked scrolls chat to bottom');
+  assert.strictEqual(unlockInFocusCount, focusBefore + 1, 'session_locked focuses #unlock-in');
+  assert(getEl('toast').classList.contains('err'), 'session_locked surfaces an error toast');
+  assert(getEl('toast').innerHTML.includes('session_locked') || getEl('toast').innerHTML.includes('blocked'), 'toast carries the server error message');
+  assert(bootstrapCalls > bootstrapBeforeLocked, 'session_locked triggers AceLab.loadBootstrap(true) to refresh the stale banner/sidebar state');
+
+  // 5. #unlock-in Enter submission: IME guards, exact payload, in-flight disable, restore.
+  fetchCalls.length = 0;
+  state.currentSessionId = 's-locked';
+  unlockBtn.disabled = false;
+  unlockIn.disabled = false;
+  unlockBtn.textContent = en['chat.lock.unlock_btn'];
+  const focusBeforeBlank = unlockInFocusCount;
+  unlockIn.value = '   ';
+  fireUnlockClick();
+  await flush(12);
+  assert.strictEqual(unlockPosts().length, 0, 'empty guidance fires 0 unlock POSTs');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes(en['chat.lock.enter_guidance_toast']), 'empty guidance shows localized error toast');
+  assert.strictEqual(unlockInFocusCount, focusBeforeBlank + 1, 'blank unlock submit keeps focus on #unlock-in');
+
+  unlockIn.value = '  please unlock  ';
+  const focusAfterBlank = unlockInFocusCount;
+  fireUnlockIn(mkEvt({ isComposing: true }));
+  await flush(12);
+  fireUnlockIn(mkEvt({ keyCode: 229 }));
+  await flush(12);
+  fireUnlockIn(mkEvt({ key: 'a', keyCode: 65 }));
+  await flush(12);
+  const shiftEnterEvt = mkEvt({ shiftKey: true });
+  fireUnlockIn(shiftEnterEvt);
+  await flush(20);
+  assert.strictEqual(unlockPosts().length, 0, 'IME composing / keyCode 229 / non-Enter / Shift+Enter must fire 0 unlock POSTs');
+  assert.strictEqual(shiftEnterEvt._prevented, false, 'Shift+Enter must not call preventDefault on #unlock-in');
+  assert.strictEqual(unlockInFocusCount, focusAfterBlank, 'IME-guarded and Shift+Enter keydowns do not mutate focus');
+
+  const enterEvt = mkEvt();
+  fireUnlockIn(enterEvt);
+  await flush(160);
+  assert.strictEqual(enterEvt._prevented, true, 'Enter submit calls preventDefault');
+  const posts = unlockPosts();
+  assert.strictEqual(posts.length, 1, 'Enter fires exactly 1 POST /unlock');
+  assert.strictEqual(posts[0].url, '/api/v1/sessions/s-locked/unlock');
+  assert.strictEqual(posts[0].body, '{"guidance":"please unlock"}', 'exact unlock JSON payload');
+  assert.deepStrictEqual(JSON.parse(posts[0].body), { guidance: 'please unlock' });
+  assert.strictEqual(unlockIn.value, '', 'input cleared after successful unlock');
+  assert.strictEqual(unlockBtn.disabled, false, 'button re-enabled after settle');
+  assert.strictEqual(unlockIn.disabled, false, 'input re-enabled after settle');
+  assert.strictEqual(unlockBtn.textContent, en['chat.lock.unlock_btn'], 'button label restored after settle');
+  assert(getEl('toast').innerHTML.includes(en['chat.lock.cleared_toast']), 'non-3-strike unlock uses the generic cleared_toast key: ' + getEl('toast').innerHTML);
+  assert(!getEl('toast').innerHTML.includes(en['chat.lock.cleared_three_strike_toast']), 'non-3-strike unlock must not show the 3-strike toast');
+  assert.strictEqual(selectCalls[selectCalls.length - 1], 's-locked', 'unlock re-selects the same session while still on it');
+
+  // 6. #unlock-btn in-flight guard prevents duplicate POSTs and restores controls.
+  fetchCalls.length = 0;
+  pendingUnlock = true;
+  unlockDeferred = null;
+  unlockIn.value = 'second guidance';
+  unlockBtn.disabled = false;
+  unlockIn.disabled = false;
+  unlockBtn.textContent = en['chat.lock.unlock_btn'];
+  fireUnlockClick();
+  await flush(20);
+  assert.strictEqual(unlockPosts().length, 1, 'first click fires 1 POST');
+  assert.strictEqual(unlockBtn.disabled, true, '#unlock-btn disabled in flight');
+  assert.strictEqual(unlockIn.disabled, true, '#unlock-in disabled in flight');
+  assert.strictEqual(unlockBtn.textContent, en['chat.lock.unlocking_btn'], 'button shows unlocking_btn in flight');
+  fireUnlockClick();
+  fireUnlockIn(mkEvt());
+  await flush(20);
+  assert.strictEqual(unlockPosts().length, 1, 'duplicate click/Enter during flight fires 0 extra POSTs');
+  assert.strictEqual(unlockBtn.disabled, true, 'button stays disabled until settle');
+  assert.strictEqual(unlockIn.disabled, true, 'input stays disabled until settle');
+  assert.strictEqual(typeof unlockDeferred, 'function', 'unlock fetch is still pending');
+  pendingUnlock = false;
+  const resolveUnlock = unlockDeferred;
+  unlockDeferred = null;
+  resolveUnlock();
+  await flush(160);
+  assert.strictEqual(unlockPosts().length, 1, 'still exactly 1 unlock POST after settle');
+  assert.strictEqual(unlockBtn.disabled, false, 'button restored after settle');
+  assert.strictEqual(unlockIn.disabled, false, 'input restored after settle');
+  assert.strictEqual(unlockBtn.textContent, en['chat.lock.unlock_btn'], 'button label restored after in-flight settle');
+
+  // 7. 3-strike sessions show the dedicated cleared_three_strike_toast on unlock.
+  fetchCalls.length = 0;
+  state.currentSessionId = 's-locked';
+  state.currentSession = mkSess('s-locked', 'Locked Session', { attention_state: 'blocked', consecutive_gate_failures: 3 });
+  unlockBtn.disabled = false;
+  unlockIn.disabled = false;
+  unlockIn.value = 'third strike guidance';
+  fireUnlockClick();
+  await flush(160);
+  assert.strictEqual(unlockPosts().length, 1, '3-strike unlock posts exactly once');
+  assert(getEl('toast').innerHTML.includes(en['chat.lock.cleared_three_strike_toast']), '3-strike unlock uses cleared_three_strike_toast: ' + getEl('toast').innerHTML);
+  assert(!getEl('toast').innerHTML.includes(en['chat.lock.cleared_toast']), '3-strike unlock must not show the generic cleared_toast');
+  assert.strictEqual(unlockIn.value, '', 'input cleared after 3-strike unlock on the same session');
+
+  // 8. Switching sessions while unlock is in flight never clears or hijacks the new session.
+  fetchCalls.length = 0;
+  pendingUnlock = true;
+  unlockDeferred = null;
+  state.currentSessionId = 's-locked';
+  state.currentSession = mkSess('s-locked', 'Locked Session', { attention_state: 'blocked', consecutive_gate_failures: 3 });
+  unlockBtn.disabled = false;
+  unlockIn.disabled = false;
+  unlockIn.value = 'in flight guidance';
+  const selectBeforeSwitch = selectCalls.length;
+  fireUnlockClick();
+  await flush(20);
+  assert.strictEqual(unlockPosts().length, 1, 'in-flight unlock posted once');
+  assert.strictEqual(typeof unlockDeferred, 'function', 'unlock fetch is still pending');
+  const deferredSwitch = unlockDeferred;
+  unlockDeferred = null;
+  pendingUnlock = false;
+  state.currentSessionId = 's-other';
+  state.currentSession = mkSess('s-other', 'Other Session', { attention_state: 'idle', consecutive_gate_failures: 0 });
+  unlockIn.value = 'draft for the new session';
+  deferredSwitch();
+  await flush(160);
+  assert.strictEqual(unlockIn.value, 'draft for the new session', 'settling unlock must not clear the newly selected session input');
+  assert.strictEqual(selectCalls.length, selectBeforeSwitch, 'settling unlock must not hijack navigation: ' + JSON.stringify(selectCalls.slice(selectBeforeSwitch)));
+  assert.strictEqual(unlockBtn.disabled, false, 'button re-enabled after a stale-session settle');
+  assert.strictEqual(unlockIn.disabled, false, 'input re-enabled after a stale-session settle');
+
+  // 9. 409 unlock error codes map to localized toasts; unknown codes fall back to err.message.
+  for (const [code, key] of [
+    ['session_busy', 'chat.lock.err_busy'],
+    ['session_archived', 'chat.lock.err_archived'],
+    ['session_not_blocked', 'chat.lock.err_not_blocked']
+  ]) {
+    fetchCalls.length = 0;
+    unlockFailCode = code;
+    const bootBeforeErr = bootstrapCalls;
+    state.currentSessionId = 's-locked';
+    state.currentSession = mkSess('s-locked', 'Locked Session', { attention_state: 'blocked', consecutive_gate_failures: 3 });
+    unlockBtn.disabled = false;
+    unlockIn.disabled = false;
+    unlockIn.value = 'guidance for ' + code;
+    fireUnlockClick();
+    await flush(160);
+    assert.strictEqual(unlockPosts().length, 1, code + ' attempt posts once');
+    assert(getEl('toast').classList.contains('err'), code + ' shows an error toast');
+    assert(getEl('toast').innerHTML.includes(en[key]), code + ' toast uses ' + key + ': ' + getEl('toast').innerHTML);
+    assert(!getEl('toast').innerHTML.includes('server says ' + code), code + ' must not fall back to the raw server message');
+    assert.strictEqual(unlockIn.value, 'guidance for ' + code, code + ' failure must preserve the guidance input');
+    if (code === 'session_not_blocked') {
+      assert(bootstrapCalls > bootBeforeErr, 'session_not_blocked refreshes bootstrap to clear the stale lock UI');
+    } else {
+      assert.strictEqual(bootstrapCalls, bootBeforeErr, code + ' must not refresh bootstrap');
+    }
+  }
+  unlockFailCode = 'boom_code';
+  fetchCalls.length = 0;
+  unlockIn.value = 'unknown error guidance';
+  fireUnlockClick();
+  await flush(160);
+  assert(getEl('toast').innerHTML.includes('server says boom_code'), 'unknown unlock error code falls back to err.message: ' + getEl('toast').innerHTML);
+  unlockFailCode = null;
+  unlockIn.value = '';
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "lock_card_unlock_harness", harness)
+}

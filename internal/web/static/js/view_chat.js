@@ -7,7 +7,7 @@
     activeSessionObj, isSessionBusy, activeMode, activeUnattended, activeModelID,
     activeEngineID, activeEffort, formatEffortLabel, resolveEffortForModel, findModelChoice,
     activeHeaderProject, engineSupportsSteer, availableModelChoices, hasDraftContent, findNewDraft,
-    isPhoneViewport, formatElapsed, formatDurationSec
+    isPhoneViewport, formatElapsed, formatDurationSec, isFlowCreatedSession
   } = AceLab;
 
   const ALWAYS_EXPANDED_RECENT_TURNS = 20;
@@ -185,20 +185,53 @@
     }
   }
 
+  function isChatPinnedToBottom() {
+    return state.pinnedToBottom !== false;
+  }
+
   function renderLockAndUnattended() {
     const lockBanner = el('lock-banner');
     const sess = activeSessionObj();
     if (lockBanner) {
-      const locked = Boolean(sess && (sess.consecutive_gate_failures >= 3 || sess.attention_state === 'blocked'));
+      const strikes = Number(sess && sess.consecutive_gate_failures) || 0;
+      const isThreeStrike = strikes >= 3;
+      // Mirrors sidebar_sessions.js and backend handleUnlockSession: archived, flow
+      // worker, and running/waiting_exec sessions can never be unlocked, so no lock card.
+      const locked = Boolean(
+        sess &&
+        !sess.archived &&
+        sess.attention_state !== 'archived' &&
+        !isFlowCreatedSession(sess) &&
+        sess.attention_state !== 'running' &&
+        sess.attention_state !== 'waiting_exec' &&
+        (isThreeStrike || sess.attention_state === 'blocked')
+      );
+      const wasHidden = Boolean(lockBanner.hidden);
       lockBanner.hidden = !locked;
       if (locked) {
+        const title = el('lock-banner-title');
+        if (title) {
+          title.textContent = isThreeStrike
+            ? tr('chat.lock.three_strike_title', '3-STRIKE EDIT HARD LOCK')
+            : tr('chat.lock.blocked_title', 'SESSION LOCKED');
+        }
         const desc = el('lock-banner-desc');
         if (desc) {
-          const strikes = sess.consecutive_gate_failures || 0;
-          desc.textContent = sess.attention_summary
-            ? `${sess.attention_summary} (strikes: ${strikes}). Provide guidance to unlock.`
-            : `Editing is locked (strikes: ${strikes}). Provide guidance to unlock.`;
+          const summary = sess && sess.attention_summary ? String(sess.attention_summary).trim() : '';
+          if (isThreeStrike) {
+            desc.textContent = summary
+              ? tr('chat.lock.desc_with_summary', '{summary} (strikes: {strikes}). Provide guidance to unlock.', { summary, strikes })
+              : tr('chat.lock.desc_default', 'Editing is locked after consecutive gate failures (strikes: {strikes}). Provide guidance to unlock.', { strikes });
+          } else {
+            desc.textContent = summary
+              ? tr('chat.lock.desc_blocked_with_summary', '{summary} Provide guidance to unlock.', { summary })
+              : tr('chat.lock.desc_blocked_default', 'Session is locked. Provide guidance to unlock.');
+          }
         }
+      }
+      const userScrolledUp = !isChatPinnedToBottom();
+      if (locked && wasHidden && !userScrolledUp) {
+        scrollChatToBottom(el('chat-scroll'));
       }
     }
 
@@ -2695,6 +2728,27 @@
       }
       renderTimeline();
       renderComposerActions();
+      if (err && err.status === 409 && err.code === 'session_locked') {
+        if (typeof AceLab.renderLockAndUnattended === 'function') {
+          AceLab.renderLockAndUnattended();
+        }
+        const lockBanner = el('lock-banner');
+        if (lockBanner) {
+          lockBanner.hidden = false;
+          if (typeof lockBanner.scrollIntoView === 'function') {
+            lockBanner.scrollIntoView({ block: 'nearest' });
+          }
+        }
+        scrollChatToBottom(el('chat-scroll'));
+        const unlockIn = el('unlock-in');
+        if (unlockIn && typeof unlockIn.focus === 'function') {
+          unlockIn.focus();
+        }
+        // Refresh sidebar + session snapshot so the banner copy and lock badge are not stale.
+        if (typeof AceLab.loadBootstrap === 'function') {
+          Promise.resolve(AceLab.loadBootstrap(true)).catch(() => {});
+        }
+      }
       showToast(err.message, true);
     }
   }
