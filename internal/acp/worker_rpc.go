@@ -382,11 +382,14 @@ func (w *Worker) sessionMetaSnapshot(acpSessionID string) (acpSessionMeta, bool)
 }
 
 // SessionSetModel switches the active model for acpSessionID via ACP session/set_model.
+// It decodes the optional SessionSetModelResult payload and fails with ErrModelMismatch when
+// the engine reports a different active model than the requested one (silent alias substitution).
 func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID string) error {
 	if strings.TrimSpace(acpSessionID) == "" {
 		return errors.New("acp: acpSessionID required for session/set_model")
 	}
-	if strings.TrimSpace(modelID) == "" {
+	target := strings.TrimSpace(modelID)
+	if target == "" {
 		return errors.New("acp: modelID required for session/set_model")
 	}
 	var prevModel string
@@ -402,12 +405,29 @@ func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID stri
 	}
 	w.sessionMetaMu.Unlock()
 
+	var res SessionSetModelResult
 	if err := w.Call(ctx, "session/set_model", SessionSetModelParams{
 		SessionID: acpSessionID,
-		ModelID:   modelID,
-	}, nil); err != nil {
+		ModelID:   target,
+	}, &res); err != nil {
 		return err
 	}
+	// Both the top-level and the nested models payload are validated so a contradictory
+	// reply ({"currentModelId":"<target>","models":{"currentModelId":"<other>"}}) cannot
+	// bypass the mismatch guard below.
+	topModel := strings.TrimSpace(res.CurrentModelID)
+	nestedModel := ""
+	if res.Models != nil {
+		nestedModel = strings.TrimSpace(res.Models.CurrentModelID)
+	}
+	reportedModel := ""
+	switch {
+	case topModel != "" && topModel != target:
+		reportedModel = topModel
+	case nestedModel != "" && nestedModel != target:
+		reportedModel = nestedModel
+	}
+
 	w.sessionMetaMu.Lock()
 	if w.sessionMeta == nil {
 		w.sessionMeta = make(map[string]*acpSessionMeta)
@@ -417,20 +437,48 @@ func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID stri
 		meta = &acpSessionMeta{hasModels: true}
 		w.sessionMeta[acpSessionID] = meta
 	}
-	meta.currentModelID = modelID
-	if meta.models != nil {
-		meta.models.CurrentModelID = modelID
-	}
 	// If the model switched and no fresh configOptions slice was recorded during the RPC
 	// (recordSessionMeta and recordConfigOptions allocate a new backing array via
 	// cloneSessionConfigOptions while prevConfigHead keeps the old one alive), clear stale
 	// per-option CurrentValue fields so SetEffort does not short-circuit on the prior model's state.
-	if prevModel != modelID && meta == prevMeta && prevConfigHead != nil &&
-		len(meta.configOptions) > 0 && &meta.configOptions[0] == prevConfigHead {
-		for i := range meta.configOptions {
-			meta.configOptions[i].CurrentValue = ""
+	clearStaleConfigValues := func() {
+		if prevModel != meta.currentModelID && meta == prevMeta && prevConfigHead != nil &&
+			len(meta.configOptions) > 0 && &meta.configOptions[0] == prevConfigHead {
+			for i := range meta.configOptions {
+				meta.configOptions[i].CurrentValue = ""
+			}
 		}
 	}
+	// applyModelState records the active model reported by the engine and merges the optional
+	// models payload. A partial {"models":{"currentModelId":"..."}} reply omits availableModels,
+	// so the session/new (or prior) advertised list is preserved instead of being wiped.
+	applyModelState := func(active string) {
+		if res.Models != nil {
+			cloned := cloneSessionModelsState(res.Models)
+			if len(cloned.AvailableModels) == 0 && meta.models != nil && len(meta.models.AvailableModels) > 0 {
+				cloned.AvailableModels = append([]SessionModelInfo(nil), meta.models.AvailableModels...)
+			}
+			cloned.CurrentModelID = active
+			meta.models = cloned
+			meta.hasModels = true
+			return
+		}
+		if meta.models != nil {
+			meta.models.CurrentModelID = active
+		}
+	}
+	if reportedModel != "" {
+		// Record the engine-reported state instead of the requested alias so downstream
+		// session metadata never claims the requested model is active.
+		meta.currentModelID = reportedModel
+		applyModelState(reportedModel)
+		clearStaleConfigValues()
+		w.sessionMetaMu.Unlock()
+		return fmt.Errorf("%w: requested %q, engine reported %q", ErrModelMismatch, target, reportedModel)
+	}
+	meta.currentModelID = target
+	applyModelState(target)
+	clearStaleConfigValues()
 	w.sessionMetaMu.Unlock()
 	return nil
 }

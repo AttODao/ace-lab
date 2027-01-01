@@ -1,1 +1,1 @@
-disallow_models = ["claude-opus-*"]
+disallow_models = ["claude-opus-*", "pro", "flash", "flash_lite"]

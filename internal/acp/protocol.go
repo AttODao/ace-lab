@@ -44,6 +44,7 @@ var (
 	ErrActivityTimeout   = errors.New("acp: activity timeout")
 	ErrSessionNotFound   = errors.New("acp: session not found")
 	ErrInvalidWireFrame  = errors.New("acp: invalid JSON-RPC wire frame")
+	ErrModelMismatch     = errors.New("acp: session/set_model active model mismatch")
 	ErrMiddlewareFailed  = errors.New("acp: middleware failed")
 	ErrForkUnsupported   = errors.New("acp: engine does not support session/fork")
 	ErrAlreadyRunning    = errors.New("acp: session already has an active turn")
@@ -407,6 +408,13 @@ type SessionIDResult struct {
 type SessionSetModelParams struct {
 	SessionID string `json:"sessionId"`
 	ModelID   string `json:"modelId"`
+}
+
+// SessionSetModelResult captures the optional session/set_model response payload used to
+// detect silent model-alias substitution by the engine ({}, null, or an explicit model state).
+type SessionSetModelResult struct {
+	CurrentModelID string              `json:"currentModelId,omitempty"`
+	Models         *SessionModelsState `json:"models,omitempty"`
 }
 
 // SessionSetModeParams is the wire payload of ACP session/set_mode.

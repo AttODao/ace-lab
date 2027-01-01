@@ -735,7 +735,11 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			}()
 			return drv.LoadSession(ctx, sessParams)
 		}()
-		if nerr != nil && ctx.Err() == nil && !errors.Is(nerr, ErrWorkerCrashed) && !errors.Is(nerr, ErrWorkerClosed) {
+		// A deterministic model mismatch (session/set_model reported a different active model
+		// than requested) must not waste a fresh session/new fallback, so it is excluded here
+		// alongside crashed/closed workers.
+		if nerr != nil && ctx.Err() == nil && !errors.Is(nerr, ErrWorkerCrashed) &&
+			!errors.Is(nerr, ErrWorkerClosed) && !errors.Is(nerr, ErrModelMismatch) {
 			loadErr := nerr
 			acpSID, nerr = drv.NewSession(ctx, sessParams)
 			if nerr == nil {

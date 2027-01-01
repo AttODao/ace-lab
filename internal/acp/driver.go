@@ -730,6 +730,10 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 			if hasAvailableModel(models.AvailableModels, variantID) {
 				if variantID != curModel {
 					if err := d.worker.SessionSetModel(ctx, providerSessionID, variantID); err != nil {
+						// Resync the driver cache with the engine-reported session state before
+						// surfacing the error (e.g. ErrModelMismatch recorded the model the engine
+						// actually selected), instead of keeping the stale pre-switch cache.
+						d.cacheSessionMeta(providerSessionID)
 						return err
 					}
 				}
@@ -768,6 +772,12 @@ func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, mo
 		}
 		if meta.currentModelID != targetModel {
 			if err := d.worker.SessionSetModel(ctx, acpSID, targetModel); err != nil {
+				// Resync the driver cache with the engine-reported session state before
+				// surfacing the error: on ErrModelMismatch the worker recorded the model the
+				// engine actually activated (and cleared stale configOptions CurrentValue), so
+				// d.sessModels/d.sessConfigs must not keep the stale pre-switch cache. The
+				// requested target model is never written into d.sessModels here.
+				d.cacheSessionMeta(acpSID)
 				return err
 			}
 			d.cacheSessionMeta(acpSID)

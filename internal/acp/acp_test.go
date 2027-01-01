@@ -48,6 +48,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("ACE_PARTIAL_TOOLCALL_ACP_HELPER") == "1" {
 		os.Exit(runPartialToolCallACPHelperProcess())
 	}
+	if os.Getenv("ACE_MODEL_GUARD_ACP_HELPER") == "1" {
+		os.Exit(runModelGuardACPHelperProcess())
+	}
 	tmpDir, err := os.MkdirTemp("", "ace-fake-acp-bin-*")
 	if err != nil {
 		if _, werr := fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err); werr != nil {
@@ -3216,6 +3219,7 @@ type loadFallbackDriver struct {
 	loadCalls    []string
 	newCalls     int
 	failLoad     bool
+	loadErr      error
 	lastPrompts  []string
 	nextNewIndex int
 }
@@ -3235,6 +3239,9 @@ func (d *loadFallbackDriver) LoadSession(_ context.Context, p DriverSessionParam
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.loadCalls = append(d.loadCalls, p.ProviderSessionID)
+	if d.loadErr != nil {
+		return "", d.loadErr
+	}
 	if d.failLoad {
 		return "", &RPCError{Code: -32004, Message: "session not found"}
 	}
@@ -3253,6 +3260,55 @@ func (d *loadFallbackDriver) Prompt(_ context.Context, _ string, blocks []Prompt
 }
 func (d *loadFallbackDriver) Steer(context.Context, string, string) (bool, error) { return false, nil }
 func (d *loadFallbackDriver) CancelSession(string) error                          { return nil }
+
+// TestSessionLoadModelMismatchSkipsNewSessionFallback verifies that a deterministic
+// ErrModelMismatch surfaced by session/load is never retried through session/new: the
+// manager must surface the mismatch instead of burning a fallback session/new call.
+func TestSessionLoadModelMismatchSkipsNewSessionFallback(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	sid := "s-restore-model-mismatch"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET engine_id = 'eng', model_id = 'm1', acp_session_ref = 'persisted-acp-mm' WHERE id = ?;`, sid); err != nil {
+		t.Fatalf("seed acp_session_ref: %v", err)
+	}
+	drv := &loadFallbackDriver{loadErr: fmt.Errorf("%w: requested %q, engine reported %q", ErrModelMismatch, "target-model", "fallback-other")}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_load_mismatch", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng",
+		EngineSpec:   config.EngineSpec{Kind: "stub_load_mismatch", SupportsSessionLoad: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "continue"})
+	if !errors.Is(err, ErrModelMismatch) {
+		t.Fatalf("RunTurn err = %v, want ErrModelMismatch", err)
+	}
+	if drv.newCalls != 0 || mgr.SessionNewCount() != 0 {
+		t.Fatalf("session/load ErrModelMismatch fell back to session/new: newCalls=%d newCount=%d, want 0",
+			drv.newCalls, mgr.SessionNewCount())
+	}
+	if len(drv.loadCalls) != 1 || drv.loadCalls[0] != "persisted-acp-mm" {
+		t.Fatalf("LoadSession calls = %v, want exactly [persisted-acp-mm]", drv.loadCalls)
+	}
+}
 
 func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
 	ctx := context.Background()
@@ -9712,6 +9768,446 @@ func runStaleEffortACPHelperProcess() int {
 		return 24
 	}
 	return 0
+}
+
+// runModelGuardACPHelperProcess is the re-exec ACP subprocess for
+// TestSessionSetModelSilentSubstitutionGuardTriModal. session/new advertises
+// initial-model/target-model (plus a thought-level configOption carrying a stale
+// CurrentValue) and session/set_model replies with the scenario-specific
+// SessionSetModelResult payload (empty, null, models state, padded match, partial models,
+// contradictory, or mismatch). The seteffort_mismatch scenario omits configOptions and also
+// advertises initial-model-high so SetEffort reaches session/set_model via the effort-variant path.
+func runModelGuardACPHelperProcess() int {
+	scenario := os.Getenv("ACE_MODEL_GUARD_SCENARIO")
+	const (
+		sessionID    = "model-guard-sess-1"
+		initialModel = "initial-model"
+		targetModel  = "target-model"
+	)
+	const effortVariant = "initial-model-high"
+	includeConfigOptions := scenario != "seteffort_mismatch"
+
+	writeFrame := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		_, err = os.Stdout.Write(b)
+		return err
+	}
+	replyResult := func(id json.RawMessage, result any) error {
+		resBytes, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, ID: id, Result: resBytes})
+	}
+	replyError := func(id json.RawMessage, code int, message string) error {
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, ID: id, Error: &RPCError{Code: code, Message: message}})
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		trimmed := bytes.TrimSpace(scanner.Bytes())
+		if len(trimmed) == 0 {
+			continue
+		}
+		var msg WireMessage
+		if err := json.Unmarshal(trimmed, &msg); err != nil {
+			return 2
+		}
+		if msg.Method == "" {
+			continue
+		}
+		switch msg.Method {
+		case "initialize":
+			if err := replyResult(msg.ID, map[string]any{"protocolVersion": ProtocolVersion, "agentCapabilities": map[string]any{}}); err != nil {
+				return 3
+			}
+		case "session/new":
+			available := []map[string]string{
+				{"modelId": initialModel, "name": "Initial Model"},
+				{"modelId": targetModel, "name": "Target Model"},
+			}
+			if !includeConfigOptions {
+				available = append(available, map[string]string{"modelId": effortVariant, "name": "Initial Model High"})
+			}
+			payload := map[string]any{
+				"sessionId": sessionID,
+				"models": map[string]any{
+					"currentModelId":  initialModel,
+					"availableModels": available,
+				},
+				"modes": map[string]any{
+					"currentModeId":  "default",
+					"availableModes": []map[string]string{{"id": "default"}},
+				},
+			}
+			if includeConfigOptions {
+				payload["configOptions"] = []map[string]any{{
+					"id":           "effort",
+					"name":         "Reasoning Effort",
+					"type":         "select",
+					"currentValue": "high",
+					"options": []map[string]string{
+						{"value": "low"}, {"value": "medium"}, {"value": "high"},
+					},
+				}}
+			}
+			if err := replyResult(msg.ID, payload); err != nil {
+				return 4
+			}
+		case "session/set_model":
+			var p SessionSetModelParams
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				return 5
+			}
+			if p.SessionID != sessionID || strings.TrimSpace(p.ModelID) == "" {
+				return 6
+			}
+			var result any
+			switch scenario {
+			case "result_empty":
+				result = map[string]any{}
+			case "result_null":
+				result = nil
+			case "result_models":
+				result = map[string]any{"models": map[string]any{
+					"currentModelId":  targetModel,
+					"availableModels": []map[string]string{{"modelId": targetModel}},
+				}}
+			case "result_whitespace_padded":
+				result = map[string]any{"currentModelId": "  " + targetModel + "  "}
+			case "models_partial_match":
+				result = map[string]any{"models": map[string]any{"currentModelId": targetModel}}
+			case "contradictory":
+				result = map[string]any{
+					"currentModelId": targetModel,
+					"models":         map[string]any{"currentModelId": "fallback-other"},
+				}
+			case "mismatch_models", "seteffort_mismatch":
+				result = map[string]any{"models": map[string]any{"currentModelId": "fallback-other"}}
+			case "mismatch_top_level":
+				result = map[string]any{"currentModelId": "fallback-other"}
+			default:
+				return 7
+			}
+			if err := replyResult(msg.ID, result); err != nil {
+				return 8
+			}
+		case "session/set_mode":
+			if err := replyResult(msg.ID, map[string]any{}); err != nil {
+				return 9
+			}
+		case "session/set_config_option":
+			if err := replyError(msg.ID, -32602, "unexpected set_config_option in model guard helper"); err != nil {
+				return 10
+			}
+		case "session/prompt":
+			if err := replyResult(msg.ID, map[string]any{"stopReason": "end_turn", "text": "ok"}); err != nil {
+				return 11
+			}
+		default:
+			return 12
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 13
+	}
+	return 0
+}
+
+func TestSessionSetModelSilentSubstitutionGuardTriModal(t *testing.T) {
+	ctx := context.Background()
+	const (
+		acpSessionID = "model-guard-sess-1"
+		initialModel = "initial-model"
+		targetModel  = "target-model"
+		fallbackID   = "fallback-other"
+	)
+
+	newGuardDriver := func(t *testing.T, scenario string) (*acpStdioDriver, *Worker, string) {
+		t.Helper()
+		_, _, worktree := newIsolatedEnv(t)
+		drvIface, err := newACPStdioDriver(ctx, SessionConfig{
+			SessionID:    "s-model-guard-" + scenario,
+			WorktreePath: worktree,
+			Mode:         "act",
+			EngineSpec: config.EngineSpec{
+				Command: os.Args[0],
+				Env: map[string]string{
+					"ACE_MODEL_GUARD_ACP_HELPER": "1",
+					"ACE_MODEL_GUARD_SCENARIO":   scenario,
+				},
+			},
+		}, DriverLimits{Clock: config.RealClock{}})
+		if err != nil {
+			t.Fatalf("newACPStdioDriver(%s): %v", scenario, err)
+		}
+		d, ok := drvIface.(*acpStdioDriver)
+		if !ok {
+			t.Fatalf("driver type = %T, want *acpStdioDriver", drvIface)
+		}
+		t.Cleanup(func() { d.Close() })
+		return d, d.worker, worktree
+	}
+
+	driverModel := func(t *testing.T, d *acpStdioDriver, acpSID string) *SessionModelsState {
+		t.Helper()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return cloneSessionModelsState(d.sessModels[acpSID])
+	}
+
+	driverConfigs := func(t *testing.T, d *acpStdioDriver, acpSID string) []SessionConfigOption {
+		t.Helper()
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return cloneSessionConfigOptions(d.sessConfigs[acpSID])
+	}
+
+	workerMeta := func(t *testing.T, w *Worker, acpSID string) acpSessionMeta {
+		t.Helper()
+		meta, ok := w.sessionMetaSnapshot(acpSID)
+		if !ok {
+			t.Fatalf("sessionMetaSnapshot(%s) missing, want recorded worker sessionMeta", acpSID)
+		}
+		return meta
+	}
+
+	newSessionWithModel := func(t *testing.T, d *acpStdioDriver, worktree, scenario, modelID string) error {
+		t.Helper()
+		sid, err := d.NewSession(ctx, DriverSessionParams{
+			SessionID:    "s-model-guard-driver-" + scenario,
+			ModelID:      modelID,
+			Mode:         "act",
+			WorktreePath: worktree,
+		})
+		if err == nil && sid != acpSessionID {
+			t.Fatalf("NewSession(%s) acpSID = %q, want %q", scenario, sid, acpSessionID)
+		}
+		return err
+	}
+
+	newSession := func(t *testing.T, d *acpStdioDriver, worktree, scenario string) error {
+		t.Helper()
+		return newSessionWithModel(t, d, worktree, scenario, targetModel)
+	}
+
+	t.Run("empty_and_null_results_cache_target_model", func(t *testing.T) {
+		for _, scenario := range []string{"result_empty", "result_null"} {
+			d, w, worktree := newGuardDriver(t, scenario)
+			if err := newSession(t, d, worktree, scenario); err != nil {
+				t.Fatalf("NewSession(%s) err = %v, want nil", scenario, err)
+			}
+			meta := workerMeta(t, w, acpSessionID)
+			if meta.currentModelID != targetModel {
+				t.Fatalf("%s worker currentModelID = %q, want %q", scenario, meta.currentModelID, targetModel)
+			}
+			if meta.models == nil || meta.models.CurrentModelID != targetModel {
+				t.Fatalf("%s worker models = %+v, want CurrentModelID %q", scenario, meta.models, targetModel)
+			}
+			// {} and null carry no replacement availableModels, so session/new's list survives.
+			if len(meta.models.AvailableModels) != 2 ||
+				meta.models.AvailableModels[0].ModelID != initialModel ||
+				meta.models.AvailableModels[1].ModelID != targetModel {
+				t.Fatalf("%s worker availableModels = %+v, want [%s %s]", scenario, meta.models.AvailableModels, initialModel, targetModel)
+			}
+			got := driverModel(t, d, acpSessionID)
+			if got == nil || got.CurrentModelID != targetModel {
+				t.Fatalf("%s driver sessModels = %+v, want CurrentModelID %q", scenario, got, targetModel)
+			}
+		}
+	})
+
+	t.Run("models_result_refreshes_cached_models_state", func(t *testing.T) {
+		d, w, worktree := newGuardDriver(t, "result_models")
+		if err := newSession(t, d, worktree, "result_models"); err != nil {
+			t.Fatalf("NewSession(result_models) err = %v, want nil", err)
+		}
+		meta := workerMeta(t, w, acpSessionID)
+		if meta.currentModelID != targetModel {
+			t.Fatalf("worker currentModelID = %q, want %q", meta.currentModelID, targetModel)
+		}
+		if meta.models == nil || meta.models.CurrentModelID != targetModel {
+			t.Fatalf("worker models = %+v, want CurrentModelID %q", meta.models, targetModel)
+		}
+		if len(meta.models.AvailableModels) != 1 || meta.models.AvailableModels[0].ModelID != targetModel {
+			t.Fatalf("worker availableModels = %+v, want exactly [%s]", meta.models.AvailableModels, targetModel)
+		}
+		got := driverModel(t, d, acpSessionID)
+		if got == nil || got.CurrentModelID != targetModel ||
+			len(got.AvailableModels) != 1 || got.AvailableModels[0].ModelID != targetModel {
+			t.Fatalf("driver sessModels = %+v, want refreshed [%s]", got, targetModel)
+		}
+	})
+
+	t.Run("whitespace_padded_matching_result_succeeds", func(t *testing.T) {
+		d, w, worktree := newGuardDriver(t, "result_whitespace_padded")
+		if err := newSession(t, d, worktree, "result_whitespace_padded"); err != nil {
+			t.Fatalf("NewSession(result_whitespace_padded) err = %v, want nil", err)
+		}
+		meta := workerMeta(t, w, acpSessionID)
+		if meta.currentModelID != targetModel {
+			t.Fatalf("worker currentModelID = %q, want trimmed %q", meta.currentModelID, targetModel)
+		}
+		if meta.models == nil || meta.models.CurrentModelID != targetModel {
+			t.Fatalf("worker models = %+v, want CurrentModelID %q", meta.models, targetModel)
+		}
+		got := driverModel(t, d, acpSessionID)
+		if got == nil || got.CurrentModelID != targetModel {
+			t.Fatalf("driver sessModels = %+v, want CurrentModelID %q", got, targetModel)
+		}
+	})
+
+	t.Run("partial_models_result_preserves_available_models", func(t *testing.T) {
+		// {"models":{"currentModelId":"target-model"}} omits availableModels, so the
+		// session/new advertised list must survive instead of being wiped.
+		d, w, worktree := newGuardDriver(t, "models_partial_match")
+		if err := newSession(t, d, worktree, "models_partial_match"); err != nil {
+			t.Fatalf("NewSession(models_partial_match) err = %v, want nil", err)
+		}
+		meta := workerMeta(t, w, acpSessionID)
+		if meta.currentModelID != targetModel {
+			t.Fatalf("worker currentModelID = %q, want %q", meta.currentModelID, targetModel)
+		}
+		if meta.models == nil || meta.models.CurrentModelID != targetModel {
+			t.Fatalf("worker models = %+v, want CurrentModelID %q", meta.models, targetModel)
+		}
+		if len(meta.models.AvailableModels) != 2 ||
+			meta.models.AvailableModels[0].ModelID != initialModel ||
+			meta.models.AvailableModels[1].ModelID != targetModel {
+			t.Fatalf("worker availableModels = %+v, want preserved [%s %s]", meta.models.AvailableModels, initialModel, targetModel)
+		}
+		got := driverModel(t, d, acpSessionID)
+		if got == nil || got.CurrentModelID != targetModel || len(got.AvailableModels) != 2 {
+			t.Fatalf("driver sessModels = %+v, want CurrentModelID %q with preserved availableModels", got, targetModel)
+		}
+	})
+
+	t.Run("mismatched_reported_model_fails_closed", func(t *testing.T) {
+		for _, scenario := range []string{"mismatch_models", "mismatch_top_level"} {
+			d, w, worktree := newGuardDriver(t, scenario)
+			err := newSession(t, d, worktree, scenario)
+			if !errors.Is(err, ErrModelMismatch) {
+				t.Fatalf("NewSession(%s) err = %v, want ErrModelMismatch", scenario, err)
+			}
+			wantMsg := `requested "target-model", engine reported "fallback-other"`
+			if err == nil || !strings.Contains(err.Error(), wantMsg) {
+				t.Fatalf("NewSession(%s) err text = %v, want substring %q", scenario, err, wantMsg)
+			}
+			meta := workerMeta(t, w, acpSessionID)
+			if meta.currentModelID != fallbackID {
+				t.Fatalf("%s worker currentModelID = %q, want engine-reported %q", scenario, meta.currentModelID, fallbackID)
+			}
+			if meta.models == nil || meta.models.CurrentModelID != fallbackID {
+				t.Fatalf("%s worker models = %+v, want CurrentModelID %q", scenario, meta.models, fallbackID)
+			}
+			// The partial {"models":{"currentModelId":"fallback-other"}} reply carries no
+			// availableModels, so the session/new list must survive the mismatch path too.
+			if len(meta.models.AvailableModels) != 2 ||
+				meta.models.AvailableModels[0].ModelID != initialModel ||
+				meta.models.AvailableModels[1].ModelID != targetModel {
+				t.Fatalf("%s worker availableModels = %+v, want preserved [%s %s]", scenario, meta.models.AvailableModels, initialModel, targetModel)
+			}
+			// The driver cache must never claim the requested target model is active, and it
+			// must resync to the engine-reported model instead of keeping the stale pre-switch one.
+			got := driverModel(t, d, acpSessionID)
+			if got == nil {
+				t.Fatalf("%s driver sessModels[%s] missing, want resynced cache", scenario, acpSessionID)
+			}
+			if got.CurrentModelID != fallbackID {
+				t.Fatalf("%s driver sessModels.CurrentModelID = %q, want engine-reported %q (not %q or %q)",
+					scenario, got.CurrentModelID, fallbackID, initialModel, targetModel)
+			}
+		}
+	})
+
+	t.Run("contradictory_top_level_and_nested_reported_models_fail_closed", func(t *testing.T) {
+		// {"currentModelId":"target-model","models":{"currentModelId":"fallback-other"}} must
+		// not bypass the guard just because the top-level field echoes the requested model.
+		d, w, worktree := newGuardDriver(t, "contradictory")
+		err := newSession(t, d, worktree, "contradictory")
+		if !errors.Is(err, ErrModelMismatch) {
+			t.Fatalf("NewSession(contradictory) err = %v, want ErrModelMismatch", err)
+		}
+		wantMsg := `requested "target-model", engine reported "fallback-other"`
+		if err == nil || !strings.Contains(err.Error(), wantMsg) {
+			t.Fatalf("NewSession(contradictory) err text = %v, want substring %q", err, wantMsg)
+		}
+		meta := workerMeta(t, w, acpSessionID)
+		if meta.currentModelID != fallbackID {
+			t.Fatalf("worker currentModelID = %q, want engine-reported %q", meta.currentModelID, fallbackID)
+		}
+		if meta.models == nil || meta.models.CurrentModelID != fallbackID {
+			t.Fatalf("worker models = %+v, want CurrentModelID %q", meta.models, fallbackID)
+		}
+		if len(meta.models.AvailableModels) != 2 {
+			t.Fatalf("worker availableModels = %+v, want preserved session/new list", meta.models.AvailableModels)
+		}
+		got := driverModel(t, d, acpSessionID)
+		if got == nil || got.CurrentModelID != fallbackID {
+			t.Fatalf("driver sessModels = %+v, want CurrentModelID %q", got, fallbackID)
+		}
+	})
+
+	t.Run("warm_session_mismatch_resyncs_driver_cache_and_clears_stale_config", func(t *testing.T) {
+		// A warm session (created with initial-model, stale configOptions CurrentValue) whose
+		// live model sync mismatches must resync the driver cache to the engine-reported model
+		// and clear the stale configOptions CurrentValue instead of keeping pre-switch state.
+		d, w, worktree := newGuardDriver(t, "mismatch_models")
+		if err := newSessionWithModel(t, d, worktree, "mismatch_models", initialModel); err != nil {
+			t.Fatalf("NewSession(mismatch_models, initial) err = %v, want nil", err)
+		}
+		if pre := driverModel(t, d, acpSessionID); pre == nil || pre.CurrentModelID != initialModel {
+			t.Fatalf("warm driver sessModels = %+v, want CurrentModelID %q", pre, initialModel)
+		}
+		if opts := driverConfigs(t, d, acpSessionID); len(opts) != 1 || opts[0].CurrentValue != "high" {
+			t.Fatalf("warm driver sessConfigs = %+v, want effort CurrentValue %q", opts, "high")
+		}
+
+		err := d.syncSessionModelAndMode(ctx, acpSessionID, targetModel, "act", "")
+		if !errors.Is(err, ErrModelMismatch) {
+			t.Fatalf("syncSessionModelAndMode mismatch err = %v, want ErrModelMismatch", err)
+		}
+		got := driverModel(t, d, acpSessionID)
+		if got == nil || got.CurrentModelID != fallbackID {
+			t.Fatalf("driver sessModels after mismatch = %+v, want engine-reported %q (not %q or %q)",
+				got, fallbackID, initialModel, targetModel)
+		}
+		opts := driverConfigs(t, d, acpSessionID)
+		if len(opts) != 1 || opts[0].CurrentValue != "" {
+			t.Fatalf("driver sessConfigs after mismatch = %+v, want cleared CurrentValue", opts)
+		}
+		if meta := workerMeta(t, w, acpSessionID); meta.currentModelID != fallbackID {
+			t.Fatalf("worker currentModelID = %q, want %q", meta.currentModelID, fallbackID)
+		}
+	})
+
+	t.Run("set_effort_mismatch_resyncs_driver_cache", func(t *testing.T) {
+		d, _, worktree := newGuardDriver(t, "seteffort_mismatch")
+		if err := newSessionWithModel(t, d, worktree, "seteffort_mismatch", initialModel); err != nil {
+			t.Fatalf("NewSession(seteffort_mismatch, initial) err = %v, want nil", err)
+		}
+		if pre := driverModel(t, d, acpSessionID); pre == nil || pre.CurrentModelID != initialModel {
+			t.Fatalf("warm driver sessModels = %+v, want CurrentModelID %q", pre, initialModel)
+		}
+
+		err := d.SetEffort(ctx, acpSessionID, "high")
+		if !errors.Is(err, ErrModelMismatch) {
+			t.Fatalf("SetEffort mismatch err = %v, want ErrModelMismatch", err)
+		}
+		got := driverModel(t, d, acpSessionID)
+		if got == nil || got.CurrentModelID != fallbackID {
+			t.Fatalf("driver sessModels after SetEffort mismatch = %+v, want engine-reported %q (not %q)",
+				got, fallbackID, initialModel)
+		}
+		if len(got.AvailableModels) != 3 || !hasAvailableModel(got.AvailableModels, "initial-model-high") {
+			t.Fatalf("driver availableModels after SetEffort mismatch = %+v, want preserved session/new list", got.AvailableModels)
+		}
+	})
 }
 
 func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
