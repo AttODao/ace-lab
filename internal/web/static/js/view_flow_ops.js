@@ -51,6 +51,7 @@
   let reflectProjectId = '';
   let learningLoadSeq = 0;
   let profileDraftOwnerId = null;
+  let missingProfileToastFor = '';
   const pendingProposalOps = new Set();
   const pendingIncidentOps = new Set();
   const pendingTaskOps = new Set();
@@ -5957,8 +5958,22 @@
         state.profileDirty = false;
         state.profileSaveState = pendingProfileOps.has(selected.profile_id) ? 'saving' : 'idle';
         state.profileSaveError = '';
-        if (requestedId && requestedId !== selected.profile_id && typeof AceLab.syncViewHash === 'function' && state.view === 'profiles') {
-          AceLab.syncViewHash('profiles', { profileId: selected.profile_id });
+        if (requestedId && requestedId !== selected.profile_id && state.view === 'profiles') {
+          // Requested deep-link profile is gone: toast once, then replace the hash
+          // with the fallback profile (never push history).
+          if (missingProfileToastFor !== requestedId) {
+            missingProfileToastFor = requestedId;
+            showToast(tr(
+              'route.profile_missing_toast',
+              'That profile is no longer available — opened the default profile instead.',
+              'そのプロファイルは見つかりません。既定のプロファイルを開きました。'
+            ), true);
+          }
+          if (typeof AceLab.syncRoute === 'function') {
+            AceLab.syncRoute({ view: 'profiles', profileId: selected.profile_id, replace: true });
+          } else if (typeof AceLab.syncViewHash === 'function') {
+            AceLab.syncViewHash('profiles', { profileId: selected.profile_id, mode: 'replace' });
+          }
         }
       } else if (!state.profileDraft || (!state.profileDirty && state.profileSaveState !== 'error')) {
         state.profileDraft = cloneProfileEffective(selected.effective);
@@ -6019,6 +6034,9 @@
     if (nextShell) nextShell.scrollTop = prevShellScroll;
     if (nextRail) nextRail.scrollTop = prevRailScroll;
     if (nextPane) nextPane.scrollTop = prevPaneScroll;
+    if (state.view === 'profiles' && typeof AceLab.syncDocumentTitle === 'function') {
+      AceLab.syncDocumentTitle();
+    }
   }
 
   function dispatchFlowNodeOp(runID, nodeID, op) {
@@ -6127,7 +6145,27 @@
   function syncOpsRoute(patch, opts) {
     const o = (opts && typeof opts === 'object') ? opts : {};
     if (typeof AceLab.syncRoute !== 'function') return;
-    const payload = Object.assign({ push: !o.fromPopState }, patch || {});
+    const src = (patch && typeof patch === 'object') ? patch : {};
+    const payload = {};
+    for (const key of Object.keys(src)) {
+      if (key === 'run') {
+        if (!Object.prototype.hasOwnProperty.call(src, 'runId')) payload.runId = src[key];
+        continue;
+      }
+      if (key === 'node') {
+        if (!Object.prototype.hasOwnProperty.call(src, 'nodeId')) payload.nodeId = src[key];
+        continue;
+      }
+      if (key === 'replace') continue;
+      payload[key] = src[key];
+    }
+    const wantReplace = src.replace === true || o.replace === true || o.fromPopState === true;
+    if (wantReplace) {
+      payload.push = false;
+      payload.replace = true;
+    } else if (!Object.prototype.hasOwnProperty.call(payload, 'push')) {
+      payload.push = true;
+    }
     AceLab.syncRoute(payload);
   }
 
@@ -6138,6 +6176,7 @@
     activeSmoothFlowScroll = null;
     renderFlowView();
     syncOpsRoute({ view: 'flow', run: rid }, opts);
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
   }
 
   function setFlowStatusFilter(rawFilter, opts) {
@@ -6162,18 +6201,45 @@
     }
     renderFlowView();
     hydrateSelectedFlowNode();
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    if (rid && typeof AceLab.pushOverlayRoute === 'function') {
+      try {
+        AceLab.pushOverlayRoute('inspector', {
+          fromPopState: Boolean(o.fromPopState),
+          view: 'flow',
+          runId: rid,
+          nodeId: nid
+        });
+        return;
+      } catch (err) {
+        // Fall through to the plain route sync below.
+      }
+    }
     syncOpsRoute({ view: 'flow', run: rid, node: nid }, opts);
   }
 
   function closeFlowInspector(opts) {
     state.selectedNodeId = null;
     state.selectedRunId = null;
-    state.focusedRunId = null;
     state.flowInspectorDetail = null;
     state.flowInspectorLoading = false;
     state.flowInspectorReqSeq = (state.flowInspectorReqSeq || 0) + 1;
+    // Keep state.focusedRunId: closing the node inspector returns to #flow/<run>.
     renderFlowView();
-    syncOpsRoute({ view: 'flow', run: null, node: null }, opts);
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    if (typeof AceLab.closeOverlayRoute === 'function') {
+      try {
+        AceLab.closeOverlayRoute('inspector', Object.assign({}, o, {
+          view: 'flow',
+          runId: state.focusedRunId || null,
+          nodeId: null
+        }));
+        return;
+      } catch (err) {
+        // Fall through to the plain route sync below.
+      }
+    }
+    syncOpsRoute({ view: 'flow', run: state.focusedRunId || null, node: null, replace: true }, o);
   }
 
   function setTasksFilter(rawFilter, opts) {
@@ -6226,6 +6292,7 @@
     }
     renderProfilesView({ force: true });
     flushPendingConsolidationRefresh();
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
     return true;
   }
 
@@ -6240,8 +6307,8 @@
         state.focusedRunId = rid;
         state.currentFlowId = rid;
       }
+      // switchView('flow') pushes the route once (routeFromState reads focusedRunId).
       AceLab.switchView('flow');
-      syncOpsRoute({ view: 'flow', run: rid || state.focusedRunId || null });
       AceLab.refreshFlowList().then(() => {
         if (rid) {
           panToFlowRun(rid);

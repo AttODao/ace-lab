@@ -10,6 +10,10 @@
   const HIDE_FLOW_SESSIONS_KEY = 'ace_lab_hide_flow_sessions_v1';
   const INSPECTOR_DOCK_KEY = 'ace_lab_inspector_dock_v1';
   const UI_PREFS_STORAGE_KEY = 'ace_lab_ui_prefs_v1';
+  const PROJECT_FILTER_STORAGE_KEY = 'ace_lab_project_filter_v1';
+  const LAST_CHAT_TARGET_KEY = 'ace_lab_last_chat_target_v1';
+  const SCROLL_STATE_KEY = 'ace_lab_scroll_state_v1';
+  const MAX_SCROLL_ENTRIES = 32;
   const SESSION_INPUTS_KEY = 'ace_lab_session_inputs_v1';
   const SESSION_INPUT_TOMBSTONES_KEY = 'ace_lab_session_input_tombstones_v1';
   const NEW_DRAFTS_KEY = 'ace_lab_new_drafts_v1';
@@ -24,6 +28,13 @@
   const VALID_THEMES = new Set([
     'everforest-dark', 'everforest-light', 'catppuccin-mocha', 'tokyo-night', 'gruvbox-dark', 'system'
   ]);
+  const THEME_COLOR_META = {
+    'everforest-dark': '#232a2e',
+    'everforest-light': '#fdf6e3',
+    'catppuccin-mocha': '#1e1e2e',
+    'tokyo-night': '#1a1b26',
+    'gruvbox-dark': '#282828'
+  };
   const VALID_UI_LANGUAGES = new Set(['auto', 'en', 'ja']);
   const VALID_AGENT_LANGUAGES = new Set(['default', 'en', 'ja']);
   const VALID_DEFAULT_MODES = new Set(['act', 'ask_plan']);
@@ -1657,6 +1668,9 @@
       'rewind.both_hint': 'Restore Code and Context stops the active ACP worker and replays pruned turns into a fresh session.',
       'route.session_missing_toast': 'That session is no longer available — opened the most recent one instead.',
       'route.swarm_missing_toast': 'That swarm run is no longer available — opened the most recent one instead.',
+      'route.flow_missing_toast': 'That flow run is no longer available.',
+      'route.profile_missing_toast': 'That profile is no longer available — opened the default profile instead.',
+      'route.file_missing_toast': 'That workspace file could not be opened.',
       'route.hydrate_failed': 'Failed to hydrate',
       'shortcut.project_toast': 'Alt+{key} → Project {code}',
       'common.copy_unavailable': 'Copy unavailable',
@@ -3127,6 +3141,9 @@
       'rewind.both_hint': 'コードとコンテキストを復元すると、実行中の ACP ワーカーを停止し、切り詰めたターンを新しいセッションへ再生します。',
       'route.session_missing_toast': 'そのセッションは見つかりません。最新のセッションを開きました。',
       'route.swarm_missing_toast': 'そのスウォーム実行は見つかりません。最新の実行を開きました。',
+      'route.flow_missing_toast': 'そのフロー実行は見つかりません。',
+      'route.profile_missing_toast': 'そのプロファイルは見つかりません。既定のプロファイルを開きました。',
+      'route.file_missing_toast': 'そのワークスペースファイルを開けませんでした。',
       'route.hydrate_failed': 'ハイドレーションに失敗しました',
       'shortcut.project_toast': 'Alt+{key} → プロジェクト {code}',
       'common.copy_unavailable': 'コピーできません',
@@ -3498,6 +3515,156 @@
     }
   }
 
+  function loadProjectFilterFromStorage() {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+        const raw = localStorage.getItem(PROJECT_FILTER_STORAGE_KEY);
+        const val = String(raw || '').trim();
+        if (val) state.projectFilter = val;
+      }
+    } catch (err) {
+      // Ignore storage restrictions.
+    }
+    return state.projectFilter || 'ALL';
+  }
+
+  function saveProjectFilterToStorage(code) {
+    const val = String(code === undefined || code === null ? (state.projectFilter || 'ALL') : code).trim() || 'ALL';
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(PROJECT_FILTER_STORAGE_KEY, val);
+      }
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+    return val;
+  }
+
+  function saveLastChatTarget(kind, id) {
+    const k = kind === 'draft' ? 'draft' : (kind === 'session' ? 'session' : '');
+    const targetId = String(id || '').trim();
+    if (!k || !targetId) return null;
+    const target = { kind: k, id: targetId };
+    state.lastChatTarget = target;
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage && typeof sessionStorage.setItem === 'function') {
+        sessionStorage.setItem(LAST_CHAT_TARGET_KEY, JSON.stringify(target));
+      }
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+    return target;
+  }
+
+  function loadLastChatTarget() {
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage && typeof sessionStorage.getItem === 'function') {
+        const raw = sessionStorage.getItem(LAST_CHAT_TARGET_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            const k = parsed.kind === 'draft' ? 'draft' : (parsed.kind === 'session' ? 'session' : '');
+            const targetId = String(parsed.id || '').trim();
+            if (k && targetId) return { kind: k, id: targetId };
+          }
+        }
+      }
+    } catch (err) {
+      // Ignore malformed last-chat-target payloads.
+    }
+    if (state.lastChatTarget && state.lastChatTarget.kind && state.lastChatTarget.id) {
+      return { kind: state.lastChatTarget.kind, id: state.lastChatTarget.id };
+    }
+    return null;
+  }
+
+  let scrollStoreHydrated = false;
+
+  function ensureScrollStore() {
+    if (!state.scrollPositions || typeof state.scrollPositions !== 'object') state.scrollPositions = {};
+    if (scrollStoreHydrated) return state.scrollPositions;
+    scrollStoreHydrated = true;
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage && typeof sessionStorage.getItem === 'function') {
+        const raw = sessionStorage.getItem(SCROLL_STATE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const k of Object.keys(parsed)) {
+              const v = parsed[k];
+              if (!v || typeof v !== 'object') continue;
+              if (!state.scrollPositions[k]) {
+                state.scrollPositions[k] = { top: Number(v.top) || 0, atBottom: Boolean(v.atBottom) };
+              }
+            }
+          }
+        }
+      }
+    } catch (err) {
+      // Ignore malformed scroll persistence payloads.
+    }
+    return state.scrollPositions;
+  }
+
+  function persistScrollStore() {
+    const store = state.scrollPositions || {};
+    const keys = Object.keys(store);
+    if (keys.length > MAX_SCROLL_ENTRIES) {
+      for (const staleKey of keys.slice(0, keys.length - MAX_SCROLL_ENTRIES)) delete store[staleKey];
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage && typeof sessionStorage.setItem === 'function') {
+        sessionStorage.setItem(SCROLL_STATE_KEY, JSON.stringify(store));
+      }
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+  }
+
+  function setScrollStateEntry(key, entry) {
+    const store = ensureScrollStore();
+    delete store[key];
+    store[key] = entry;
+    persistScrollStore();
+  }
+
+  function getScrollStateEntry(key) {
+    const store = ensureScrollStore();
+    const v = store[key];
+    if (!v || typeof v !== 'object') return null;
+    return { top: Number(v.top) || 0, atBottom: Boolean(v.atBottom) };
+  }
+
+  function saveChatScrollState(sid, scrollEl) {
+    const key = `chat:${sid ? String(sid) : 'draft'}`;
+    const sc = scrollEl;
+    if (!sc) return;
+    const clientH = Number(sc.clientHeight || 0);
+    const top = Number(sc.scrollTop || 0);
+    const scrollH = Number(sc.scrollHeight || 0);
+    const atBottom = clientH > 0 ? (scrollH - top - clientH < 48) : Boolean(state.pinnedToBottom);
+    setScrollStateEntry(key, { top, atBottom });
+  }
+
+  function getSavedChatScrollState(sid) {
+    const key = `chat:${sid ? String(sid) : 'draft'}`;
+    return getScrollStateEntry(key);
+  }
+
+  function saveViewScrollState(viewKey, scrollEl) {
+    const key = `view:${String(viewKey || '')}`;
+    if (!scrollEl) return;
+    setScrollStateEntry(key, { top: Number(scrollEl.scrollTop || 0), atBottom: false });
+  }
+
+  function restoreViewScrollState(viewKey, scrollEl) {
+    const key = `view:${String(viewKey || '')}`;
+    if (!scrollEl) return;
+    const saved = getScrollStateEntry(key);
+    if (!saved) return;
+    scrollEl.scrollTop = Number(saved.top) || 0;
+  }
+
   const state = {
     view: 'chat',
     projects: [],
@@ -3511,6 +3678,8 @@
     hideFlowSessions: readHideFlowSessions(),
     projectFilter: 'ALL',
     searchQuery: '',
+    scrollPositions: {},
+    lastChatTarget: null,
     renamingSid: null,
     activeFlows: [],
     activeFlowsSig: '',
@@ -6354,6 +6523,11 @@
         // Ignore partial DOM environments.
       }
     }
+    try {
+      if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
+    } catch (err) {
+      // Ignore document title sync errors in partial DOM environments.
+    }
     return loc;
   }
 
@@ -6406,6 +6580,35 @@
     } catch (err) {
       // Ignore DOM environments without documentElement.
     }
+    try {
+      let meta = null;
+      if (typeof document !== 'undefined' && document) {
+        const metas = typeof document.getElementsByTagName === 'function'
+          ? document.getElementsByTagName('meta')
+          : null;
+        if (metas && metas.length) {
+          for (let i = 0; i < metas.length; i++) {
+            const m = metas[i];
+            if (!m) continue;
+            const nameAttr = typeof m.getAttribute === 'function' ? m.getAttribute('name') : null;
+            if (nameAttr === 'theme-color' || m.name === 'theme-color') {
+              meta = m;
+              break;
+            }
+          }
+        }
+        if (!meta && document.head && typeof document.head.querySelector === 'function') {
+          meta = document.head.querySelector('meta[name="theme-color"]');
+        }
+      }
+      if (meta) {
+        const color = THEME_COLOR_META[effectiveTheme] || THEME_COLOR_META['everforest-dark'];
+        if (typeof meta.setAttribute === 'function') meta.setAttribute('content', color);
+        else meta.content = color;
+      }
+    } catch (err) {
+      // Ignore DOM environments without a queryable document.
+    }
     applyLanguageToDOM(s.ui_language);
     updateComposerPlaceholder(s);
     return s;
@@ -6440,6 +6643,7 @@
     const normalized = normalizeUserSettings(merged);
     state.settings = normalized;
     state.hideFlowSessions = Boolean(normalized.hide_flow_sessions);
+    loadProjectFilterFromStorage();
     applySettingsToDOM(normalized);
     return normalized;
   }
@@ -6955,6 +7159,9 @@
     HIDE_FLOW_SESSIONS_KEY,
     INSPECTOR_DOCK_KEY,
     UI_PREFS_STORAGE_KEY,
+    PROJECT_FILTER_STORAGE_KEY,
+    LAST_CHAT_TARGET_KEY,
+    SCROLL_STATE_KEY,
     DEFAULT_AUTO_TITLE_INTERVAL,
     MAX_USER_AUTO_TITLE_INTERVAL,
     SWARM_REVIEW_ROUNDS_UNLIMITED,
@@ -7083,6 +7290,14 @@
     loadUIPrefsFromStorage,
     saveUIPrefsToStorage,
     applySettingsToDOM,
+    loadProjectFilterFromStorage,
+    saveProjectFilterToStorage,
+    saveLastChatTarget,
+    loadLastChatTarget,
+    saveChatScrollState,
+    getSavedChatScrollState,
+    saveViewScrollState,
+    restoreViewScrollState,
     applyResolvedSettings,
     patchSettings,
     resetAllSettings,

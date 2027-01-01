@@ -1858,11 +1858,11 @@ async function flush(ticks = 12) {
   clickAction({ action: 'close-inspector' });
   assert(getEl('node-inspector').hidden === true, 'close-inspector hides node inspector');
   assert.strictEqual(ctx.window.AceLab.state.selectedRunId, null, 'close-inspector clears selectedRunId');
-  // Regression: closing the inspector must also release the focused-run highlight so focused-run toolbar actions do not stay stuck.
-  assert.strictEqual(ctx.window.AceLab.state.focusedRunId, null, 'close-inspector clears focusedRunId');
+  // Regression: closing the inspector returns to #flow/<run> while preserving focusedRunId.
+  assert.strictEqual(ctx.window.AceLab.state.focusedRunId, 'f-2', 'close-inspector preserves focusedRunId');
   const postCloseHTML = getEl('dag-canvas').innerHTML;
   assert(postCloseHTML.includes('dag-node'), 'flow canvas still renders dag nodes after close-inspector');
-  assert(!postCloseHTML.includes('focused-run'), 'close-inspector removes .focused-run highlight from all nodes');
+  assert(!postCloseHTML.includes(' selected"'), 'close-inspector removes node selection highlight');
 
   // Verify GFM Markdown rendering (including streaming unclosed fence), XSS escaping, javascript: blocking, and file:// link conversion.
   const bt = String.fromCharCode(96);
@@ -26933,18 +26933,22 @@ function createWebEnv(opts) {
   parseHTMLInto(root, String(o.html || ''));
   const docListeners = {};
   const winListeners = {};
-  const storage = new Map();
+  const storage = o.storage instanceof Map ? o.storage : new Map();
+  const sessionStore = o.sessionStorage instanceof Map ? o.sessionStorage : new Map();
   const historyCalls = [];
   const fetchCalls = [];
   const wsInstances = [];
   const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: String(o.hash || '') };
   const doc = {
     readyState: 'complete', documentElement: root,
+    head: root.querySelector('head'),
     body: root.querySelector('body') || makeNode('body', 'body'),
     activeElement: null,
+    title: '',
     createElement: (tag) => makeNode(tag),
     createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
     getElementById: (id) => { if (!byIdMap.has(id)) makeNode('div', id); return byIdMap.get(id); },
+    getElementsByTagName: (tag) => walkFind(root, String(tag || '').toLowerCase(), true),
     querySelector: (sel) => qsaRoot(root, sel)[0] || null,
     querySelectorAll: (sel) => qsaRoot(root, sel),
     addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
@@ -26952,10 +26956,43 @@ function createWebEnv(opts) {
     dispatch(type, evt) { (docListeners[type] || []).forEach((fn) => fn(evt || {})); }
   };
   activeDocRef = doc;
+  const historyStack = [{ state: null, hash: winLocation.hash }];
+  let historyIdx = 0;
   const history = {
-    pushState(st, title, url) { const h = String(url); historyCalls.push({ kind: 'push', hash: h }); winLocation.hash = h; },
-    replaceState(st, title, url) { const h = String(url); historyCalls.push({ kind: 'replace', hash: h }); winLocation.hash = h; }
+    get state() { return historyStack[historyIdx] ? historyStack[historyIdx].state : null; },
+    pushState(st, title, url) {
+      const h = String(url);
+      historyCalls.push({ kind: 'push', hash: h });
+      historyStack.length = historyIdx + 1;
+      historyStack.push({ state: st || null, hash: h });
+      historyIdx = historyStack.length - 1;
+      winLocation.hash = h;
+    },
+    replaceState(st, title, url) {
+      const h = String(url);
+      historyCalls.push({ kind: 'replace', hash: h });
+      historyStack[historyIdx] = { state: st || null, hash: h };
+      winLocation.hash = h;
+    }
   };
+  if (o.realHistory) {
+    history.back = function() {
+      if (historyIdx <= 0) return;
+      historyIdx--;
+      const entry = historyStack[historyIdx];
+      historyCalls.push({ kind: 'back', hash: entry.hash });
+      winLocation.hash = entry.hash;
+      (winListeners.popstate || []).slice().forEach((fn) => fn({ state: entry.state }));
+    };
+    history.forward = function() {
+      if (historyIdx >= historyStack.length - 1) return;
+      historyIdx++;
+      const entry = historyStack[historyIdx];
+      historyCalls.push({ kind: 'forward', hash: entry.hash });
+      winLocation.hash = entry.hash;
+      (winListeners.popstate || []).slice().forEach((fn) => fn({ state: entry.state }));
+    };
+  }
   class FakeWS {
     constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
     addEventListener(ev, fn) { (this.handlers[ev] = this.handlers[ev] || []).push(fn); }
@@ -26969,9 +27006,14 @@ function createWebEnv(opts) {
     setItem: (k, v) => storage.set(k, String(v)),
     removeItem: (k) => storage.delete(k)
   };
+  const sessionStorage = {
+    getItem: (k) => sessionStore.has(k) ? sessionStore.get(k) : null,
+    setItem: (k, v) => sessionStore.set(k, String(v)),
+    removeItem: (k) => sessionStore.delete(k)
+  };
   const win = {
     innerWidth: o.innerWidth || 1280, innerHeight: 900, location: winLocation, history, document: doc,
-    localStorage, navigator, Notification: class { static async requestPermission() { return 'denied'; } },
+    localStorage, sessionStorage, navigator, Notification: class { static async requestPermission() { return 'denied'; } },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     visualViewport: { width: o.innerWidth || 1280, height: 900, scale: 1, offsetLeft: 0, offsetTop: 0, addEventListener() {}, removeEventListener() {} },
     addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
@@ -26979,7 +27021,9 @@ function createWebEnv(opts) {
     setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id)
   };
   const env = {
-    doc, win, root, historyCalls, fetchCalls, wsInstances, storage, winLocation, byIdMap,
+    doc, win, root, historyCalls, fetchCalls, wsInstances, storage, sessionStore, winLocation, byIdMap,
+    history, historyStack,
+    get historyIdx() { return historyIdx; },
     emitWindow(type, evt) { (winListeners[type] || []).slice().forEach((fn) => fn(evt || {})); }
   };
   const ctx = {
@@ -26987,7 +27031,7 @@ function createWebEnv(opts) {
     Promise, parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
     atob: (x) => Buffer.from(String(x), 'base64').toString('binary'),
     btoa: (x) => Buffer.from(String(x), 'binary').toString('base64'),
-    localStorage, navigator, document: doc, window: win, location: winLocation,
+    localStorage, sessionStorage, navigator, document: doc, window: win, location: winLocation,
     WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
     setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id),
     setInterval: () => 1, clearInterval: () => {},
@@ -27544,6 +27588,775 @@ func TestEmbeddedSPAReloadAndHistoryBackForward(t *testing.T) {
 })().catch(err => { console.error(err); process.exit(1); });
 `
 		runEmbeddedSPAScriptHarness(t, "router_reload_boot_auth_harness", harness)
+	})
+	t.Run("ux_overlay_pop_reload_and_fallbacks", func(t *testing.T) {
+		harness := swarmMiniDOMPrelude + webSPARuntimePrelude + webRouterFixtures + `
+(async () => {
+  const bootEnv = async (opts) => { const env = routerBoot(opts); await env.flush(24); return env; };
+  const pushesOf = (env) => env.historyCalls.filter(c => c.kind === 'push');
+  const replacesOf = (env) => env.historyCalls.filter(c => c.kind === 'replace');
+  const backsOf = (env) => env.historyCalls.filter(c => c.kind === 'back');
+  const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
+    '<div id="view-chat" class="view active"></div>' +
+    '<div id="view-flow" class="view"></div>' +
+    '<div id="view-swarm" class="view"></div>' +
+    '<div id="view-sessions" class="view"></div>' +
+    '<div id="view-tasks" class="view"></div>' +
+    '<div id="view-knowledge" class="view"></div>' +
+    '<div id="view-profiles" class="view"></div>' +
+    '<div id="view-settings" class="view"></div></body>';
+
+  // S1: pushed overlays pop via history.back(); deep-link overlays replace instead.
+  let env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  let AceLab = env.AceLab;
+  await env.flush(12);
+  env.historyCalls.length = 0;
+  AceLab.actions['open-projects-modal']();
+  await env.flush(12);
+  assert.strictEqual(pushesOf(env).filter(c => c.hash === '#chat/sess-1?modal=projects').length, 1, 'S1 modal open pushes once');
+  assert.strictEqual(env.historyStack.length, 2, 'S1 modal open adds one history entry');
+  AceLab.closeModal();
+  await env.flush(12);
+  assert(backsOf(env).length >= 1, 'S1 closeModal pops pushed overlay via history.back');
+  assert.strictEqual(pushesOf(env).length, 1, 'S1 closeModal never pushes');
+  assert.strictEqual(AceLab.state.modalKind, null, 'S1 closeModal closes modal');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S1 closeModal returns to base hash');
+  assert.strictEqual(env.historyIdx, 0, 'S1 closeModal pops back to base entry (no ghost entry)');
+  AceLab.switchView('flow');
+  await env.flush(10);
+  assert.strictEqual(env.historyStack.length, 2, 'S1 navigation after overlay pop has no ghost [base, base] entry');
+
+  env = await bootEnv({ hash: '#chat/sess-1?modal=projects', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.modalKind, 'projects', 'S1 deep-link modal restored');
+  env.historyCalls.length = 0;
+  AceLab.closeModal();
+  await env.flush(12);
+  assert.strictEqual(backsOf(env).length, 0, 'S1 deep-link overlay close never calls history.back');
+  assert(replacesOf(env).length >= 1, 'S1 deep-link overlay close uses replaceState');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S1 deep-link overlay close strips modal param');
+
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  env.historyCalls.length = 0;
+  await AceLab.openSessionFile('README.md', 0, 0);
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?file=README.md', 'S1 file open pushes ?file=');
+  const pushesAfterFileOpen = pushesOf(env).length;
+  AceLab.closeFileDrawer();
+  await env.flush(10);
+  assert(backsOf(env).length >= 1, 'S1 closeFileDrawer pops pushed overlay via history.back');
+  assert.strictEqual(pushesOf(env).length, pushesAfterFileOpen, 'S1 closeFileDrawer never pushes');
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'S1 closeFileDrawer closes drawer');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S1 closeFileDrawer returns to base hash');
+  env.historyCalls.length = 0;
+  AceLab.openSideSession();
+  await env.flush(12);
+  const pushesAfterSideOpen = pushesOf(env).length;
+  AceLab.closeSideSession();
+  await env.flush(10);
+  assert(backsOf(env).length >= 1, 'S1 closeSideSession pops pushed overlay via history.back');
+  assert.strictEqual(pushesOf(env).length, pushesAfterSideOpen, 'S1 closeSideSession never pushes');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S1 closeSideSession returns to base hash');
+
+  // S2: closing the flow inspector pushes 0 entries and preserves focusedRunId.
+  env = await bootEnv({ hash: '#flow/run-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  AceLab.inspectFlowNode('run-1', 'node-1');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#flow/run-1/node-1', 'S2 inspector open pushes node route');
+  const pushesBeforeInspClose = pushesOf(env).length;
+  if (typeof AceLab.closeFlowInspector === 'function') AceLab.closeFlowInspector();
+  else AceLab.actions['close-inspector']();
+  await env.flush(10);
+  assert.strictEqual(pushesOf(env).length, pushesBeforeInspClose, 'S2 closeFlowInspector pushes 0 entries');
+  assert.strictEqual(AceLab.state.selectedNodeId, null, 'S2 closeFlowInspector clears selectedNodeId');
+  assert.strictEqual(AceLab.state.focusedRunId, 'run-1', 'S2 closeFlowInspector preserves focusedRunId');
+  env.history.back();
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.selectedNodeId, null, 'S2 browser Back never reopens the inspector');
+  // S3: ephemeral overlays push history without polluting the URL hash.
+  env = await bootEnv({ hash: '#tasks/enabled', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  env.historyCalls.length = 0;
+  await AceLab.openModal('lightbox');
+  await env.flush(10);
+  assert.strictEqual(pushesOf(env).length, 1, 'S3 lightbox pushes one ephemeral entry');
+  assert.strictEqual(env.winLocation.hash, '#tasks/enabled', 'S3 lightbox never pollutes the URL hash');
+  env.history.back();
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.modalKind, null, 'S3 Back closes lightbox');
+  assert.strictEqual(AceLab.state.view, 'tasks', 'S3 Back keeps the current route');
+  env.historyCalls.length = 0;
+  await AceLab.openModal('file-preview');
+  await env.flush(10);
+  assert.strictEqual(pushesOf(env).length, 1, 'S3 file-preview pushes one ephemeral entry');
+  assert.strictEqual(env.winLocation.hash, '#tasks/enabled', 'S3 file-preview never pollutes the URL hash');
+  env.history.back();
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.modalKind, null, 'S3 Back closes file-preview');
+  assert.strictEqual(env.winLocation.hash, '#tasks/enabled', 'S3 file-preview Back stays on current route');
+
+  const mobEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const MA = mobEnv.AceLab;
+  await mobEnv.flush(12);
+  mobEnv.historyCalls.length = 0;
+  MA.openMobileMorePopover(mobEnv.byIdMap.get('bnav-more-btn') || null);
+  await mobEnv.flush(10);
+  assert.strictEqual(pushesOf(mobEnv).length, 1, 'S3 mobile more popover pushes one ephemeral entry');
+  assert.strictEqual(mobEnv.winLocation.hash, '#chat/sess-1', 'S3 mobile more popover keeps the URL hash');
+  mobEnv.history.back();
+  await mobEnv.flush(12);
+  assert.strictEqual(MA.state.popover, null, 'S3 Back closes mobile more popover');
+  assert.strictEqual(MA.state.view, 'chat', 'S3 Back keeps current mobile route');
+
+  // S12: consecutive overlay switching replaces the entry in place (original baseHash
+  // preserved, zero ghost entries, clean URL after close).
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  env.historyCalls.length = 0;
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?modal=search', 'S12 palette open pushes ?modal=search');
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?modal=projects', 'S12 palette -> projects rewrites the modal param in place');
+  assert.strictEqual(pushesOf(env).filter(c => c.hash.indexOf('modal=') !== -1).length, 1, 'S12 palette -> projects never stacks a second modal entry');
+  assert.strictEqual(env.historyStack.length, 2, 'S12 palette -> projects keeps a single overlay entry');
+  AceLab.closeModal();
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S12 closeModal after palette -> projects returns to the clean base URL (no ?modal=search)');
+  assert.strictEqual(env.historyStack.length, 2, 'S12 closeModal after palette -> projects leaves no ghost entry');
+  assert.strictEqual(env.historyIdx, 0, 'S12 closeModal after palette -> projects pops to the base entry');
+  env.historyCalls.length = 0;
+  await AceLab.openSessionFile('README.md', 0, 0);
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?file=README.md', 'S12 file A open pushes ?file=A');
+  await AceLab.openSessionFile('NOTES.md', 0, 0);
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?file=NOTES.md', 'S12 file A -> file B rewrites ?file= in place');
+  assert.strictEqual(env.historyStack.length, 2, 'S12 file A -> file B keeps a single drawer entry');
+  assert.strictEqual(pushesOf(env).filter(c => c.hash.indexOf('file=') !== -1).length, 1, 'S12 file A -> file B never stacks a second drawer entry');
+  AceLab.closeFileDrawer();
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S12 closeFileDrawer after A -> B returns to the clean base URL');
+  assert.strictEqual(env.historyIdx, 0, 'S12 closeFileDrawer after A -> B pops to the base entry');
+  env = await bootEnv({ hash: '#flow/run-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  env.historyCalls.length = 0;
+  AceLab.inspectFlowNode('run-1', 'node-1');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#flow/run-1/node-1', 'S12 inspector open pushes node-1 route');
+  AceLab.inspectFlowNode('run-1', 'node-2');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#flow/run-1/node-2', 'S12 node-1 -> node-2 rewrites the node route in place');
+  assert.strictEqual(env.historyStack.length, 2, 'S12 node switch keeps a single inspector entry');
+  assert.strictEqual(pushesOf(env).filter(c => c.hash.indexOf('/node-') !== -1).length, 1, 'S12 node switch never stacks a second inspector entry');
+  if (typeof AceLab.closeFlowInspector === 'function') AceLab.closeFlowInspector();
+  else AceLab.actions['close-inspector']();
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#flow/run-1', 'S12 closeFlowInspector after node-1 -> node-2 returns to #flow/<run> (never node-1)');
+  assert.strictEqual(env.historyIdx, 0, 'S12 closeFlowInspector after node-1 -> node-2 pops to the base entry');
+
+  // S13: deferNav without a follow-up navigation reconciles via the microtask guard
+  // (?modal= never lingers, replaceNextRoutePush never sticks).
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.state.modalKind = null;
+  AceLab.closeOverlayRoute('modal', { deferNav: true });
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S13 bare deferNav strips ?modal= after the microtask guard');
+  assert(replacesOf(env).length >= 1, 'S13 bare deferNav reconciles via replaceState');
+  assert.strictEqual(pushesOf(env).length, 0, 'S13 bare deferNav never pushes');
+  AceLab.switchView('flow');
+  await env.flush(10);
+  assert.strictEqual(pushesOf(env).length, 1, 'S13 next navigation still pushes after a bare deferNav');
+  assert.strictEqual(env.winLocation.hash, '#flow', 'S13 next navigation lands on #flow');
+  // flow-create add-nodes submit does not navigate: it must close normally (no deferNav).
+  env = await bootEnv({ hash: '#flow/run-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  await AceLab.openModal('flow-create', { mode: 'add-nodes', runId: 'run-1', sourceView: 'flow' });
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#flow/run-1?modal=flow-create', 'S13 add-nodes modal open pushes ?modal=flow-create');
+  if (AceLab.state.flowBuilder) AceLab.state.flowBuilder.jsonOverride = true;
+  env.byIdMap.get('flow-create-json').value = JSON.stringify({ nodes: [{ id: 'n-add', kind: 'agent', title: 'Add', prompt_spec: 'Do it' }] });
+  env.historyCalls.length = 0;
+  AceLab.actions['submit-flow-create']();
+  await env.flush(20);
+  assert.strictEqual(AceLab.state.modalKind, null, 'S13 add-nodes submit closes the modal');
+  assert.strictEqual(env.winLocation.hash, '#flow/run-1', 'S13 add-nodes submit leaves a clean #flow/<run> URL (no ?modal=)');
+  assert.strictEqual(pushesOf(env).length, 0, 'S13 add-nodes submit never stacks a ghost entry');
+  AceLab.switchView('chat');
+  await env.flush(12);
+  assert.strictEqual(pushesOf(env).length, 1, 'S13 navigation after add-nodes submit still pushes');
+  assert(AceLab.state.view === 'chat' && env.winLocation.hash.indexOf('#chat') === 0, 'S13 navigation after add-nodes submit lands on the chat route');
+
+  // S14: deferNav consumed by an ephemeral overlay (lightbox) instead of a route push.
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.closeModal({ deferNav: true });
+  await AceLab.openModal('lightbox');
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.modalKind, 'lightbox', 'S14 lightbox opens after a deferred modal close');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S14 deferNav + lightbox strips ?modal= without pushing');
+  assert.strictEqual(pushesOf(env).length, 0, 'S14 deferNav + lightbox replaces the modal entry');
+  assert(replacesOf(env).length >= 1, 'S14 deferNav + lightbox uses replaceState');
+  assert.strictEqual(env.historyStack.length, 2, 'S14 deferNav + lightbox keeps a single overlay entry');
+  env.history.back();
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.modalKind, null, 'S14 Back closes the lightbox');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S14 Back lands on the clean base URL');
+  env.historyCalls.length = 0;
+  AceLab.switchView('flow');
+  await env.flush(10);
+  assert.strictEqual(pushesOf(env).length, 1, 'S14 replaceNextRoutePush is consumed by the lightbox (next navigation pushes)');
+
+  // S15: mobile popover outside click on a nav target replaces the popover entry instead
+  // of racing an async history.back() against switchView.
+  const popEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const PA = popEnv.AceLab;
+  await popEnv.flush(12);
+  popEnv.historyCalls.length = 0;
+  PA.openMobileMorePopover(popEnv.byIdMap.get('bnav-more-btn') || null);
+  await popEnv.flush(10);
+  assert.strictEqual(popEnv.historyStack.length, 2, 'S15 mobile more popover pushes one ephemeral entry');
+  const bnavTarget = { dataset: { view: 'flow' }, classList: { contains: (c) => c === 'bnav-btn' } };
+  bnavTarget.closest = (sel) => {
+    const s = String(sel || '');
+    if (s === '[data-view]') return bnavTarget;
+    if (s.indexOf('.bnav-btn') !== -1) return bnavTarget;
+    return null;
+  };
+  popEnv.doc.dispatch('click', { target: bnavTarget });
+  await popEnv.flush(14);
+  assert.strictEqual(PA.state.popover, null, 'S15 outside click closes the mobile popover');
+  assert.strictEqual(PA.state.view, 'flow', 'S15 outside click navigates to flow');
+  assert.strictEqual(popEnv.winLocation.hash, '#flow', 'S15 outside click lands on #flow');
+  assert.strictEqual(popEnv.historyStack.length, 2, 'S15 outside click replaces the popover entry (no ghost entry)');
+  assert.strictEqual(backsOf(popEnv).length, 0, 'S15 outside click never fires history.back()');
+  popEnv.history.back();
+  await popEnv.flush(12);
+  assert.strictEqual(popEnv.winLocation.hash, '#chat/sess-1', 'S15 Back returns to #chat/sess-1 in one step');
+
+  // S16: history.back() no-op and history.length === 1 both reconcile without sticking.
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  const realBack = env.history.back;
+  env.history.back = function () { env.historyCalls.push({ kind: 'back', hash: 'noop' }); };
+  env.historyCalls.length = 0;
+  AceLab.closeModal();
+  await env.flush(10);
+  assert.strictEqual(AceLab.state.modalKind, null, 'S16 closeModal clears state even when history.back() no-ops');
+  await new Promise((r) => setTimeout(r, 200));
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S16 no-op history.back() reconciles the URL to the clean base hash');
+  assert(replacesOf(env).length >= 1, 'S16 no-op history.back() reconciles via replaceState');
+  env.history.back = realBack;
+  env.historyCalls.length = 0;
+  await AceLab.openModal('shortcuts');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?modal=shortcuts', 'S16 next modal open pushes again after the guard cleared pendingOverlayPop');
+  assert.strictEqual(pushesOf(env).length, 1, 'S16 pendingOverlayPop is cleared after the fallback timer');
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  env.history.length = 1;
+  env.historyCalls.length = 0;
+  AceLab.closeModal();
+  await env.flush(10);
+  assert.strictEqual(backsOf(env).length, 0, 'S16 history.length === 1 never calls history.back');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S16 history.length === 1 reconciles the URL via replaceState');
+  assert(replacesOf(env).length >= 1, 'S16 history.length === 1 uses replaceState');
+
+  // S17: booting a missing session deep link never overwrites a valid lastChatTarget.
+  const missSession = new Map();
+  missSession.set('ace_lab_last_chat_target_v1', JSON.stringify({ kind: 'session', id: 'sess-2' }));
+  const missEnv = await bootEnv({ hash: '#chat/missing', html: pageHTML, innerWidth: 1280, realHistory: true, sessionStorage: missSession });
+  await missEnv.flush(28);
+  assert.strictEqual(missEnv.AceLab.state.currentSessionId, 'sess-2', 'S17 missing session boot falls back to the prior valid lastChatTarget');
+  const storedTarget = JSON.parse(missEnv.sessionStore.get('ace_lab_last_chat_target_v1') || '{}');
+  assert.strictEqual(storedTarget.id, 'sess-2', 'S17 lastChatTarget never stores the 404 session id');
+
+  // S4: single-push session navigation (no intermediate ghost entry).
+  env = await bootEnv({ hash: '#flow/run-1/node-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(12);
+  env.historyCalls.length = 0;
+  AceLab.actions['flow-open-session']({ dataset: { sid: 'sess-2' } });
+  await env.flush(18);
+  assert.strictEqual(pushesOf(env).length, 1, 'S4 flow-open-session produces a single push');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-2', 'S4 flow-open-session route is #chat/sess-2');
+  assert.strictEqual(AceLab.state.view, 'chat', 'S4 flow-open-session switches to chat');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-2', 'S4 flow-open-session selects session');
+  env.historyCalls.length = 0;
+  AceLab.actions['palette-select-session']({ dataset: { sid: 'sess-1' } });
+  await env.flush(18);
+  assert.strictEqual(pushesOf(env).length, 1, 'S4 palette-select-session produces a single push');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S4 palette-select-session route is #chat/sess-1');
+
+  const mobSess = await bootEnv({ hash: '#sessions', html: pageHTML, innerWidth: 400, realHistory: true });
+  const MS = mobSess.AceLab;
+  await mobSess.flush(16);
+  assert.strictEqual(MS.state.view, 'sessions', 'S4 mobile #sessions boot view');
+  mobSess.historyCalls.length = 0;
+  await MS.selectSession('sess-2');
+  await mobSess.flush(18);
+  assert.strictEqual(pushesOf(mobSess).length, 1, 'S4 mobile session tap produces a single push');
+  assert.strictEqual(mobSess.winLocation.hash, '#chat/sess-2', 'S4 mobile session tap route is #chat/sess-2');
+  assert.strictEqual(MS.state.view, 'chat', 'S4 mobile session tap switches to chat');
+
+  // S5: non-chat deep-link boot never activates #view-chat and fetches zero sessions.
+  for (const [bootHash, expectView] of [['#flow/run-1', 'flow'], ['#settings/appearance', 'settings'], ['#swarm/run-1', 'swarm']]) {
+    const e = await bootEnv({ hash: bootHash, html: pageHTML, innerWidth: 1280 });
+    assert.strictEqual(e.AceLab.state.view, expectView, 'S5 boot ' + bootHash + ' view');
+    const chatNode = e.doc.querySelector('#view-chat');
+    assert(chatNode && !chatNode.classList.contains('active'), 'S5 boot ' + bootHash + ' leaves #view-chat inactive');
+    const sessFetches = e.fetchCalls.filter(c => c.url.indexOf('/api/v1/sessions/') === 0);
+    assert.strictEqual(sessFetches.length, 0, 'S5 boot ' + bootHash + ' fetches zero sessions');
+    e.AceLab.switchView('chat');
+    await e.flush(20);
+    const hydratedFetches = e.fetchCalls.filter(c => c.url.indexOf('/api/v1/sessions/') === 0 && c.url.indexOf('/evidence') === -1);
+    assert.strictEqual(hydratedFetches.length, 1, 'S5 switching to chat lazily fetches the session once for ' + bootHash);
+    assert(Boolean(e.AceLab.state.currentSessionId), 'S5 switching to chat seeds a current session for ' + bootHash);
+  }
+
+  // S6: dynamic document.title across views/sessions/language + meta theme-color sync.
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280 });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  assert.strictEqual(env.doc.title, 'First · Ace Lab', 'S6 chat session document title');
+  AceLab.switchView('settings');
+  await env.flush(8);
+  assert.strictEqual(env.doc.title, 'Settings · Ace Lab', 'S6 settings document title');
+  AceLab.switchView('flow');
+  await env.flush(12);
+  assert(env.doc.title.indexOf('Flow DAG') !== -1, 'S6 flow document title');
+  AceLab.switchView('settings');
+  AceLab.applyResolvedSettings(Object.assign({}, bootSettings, { ui_language: 'ja' }), 2);
+  await env.flush(10);
+  assert.strictEqual(env.doc.title, '設定 · Ace Lab', 'S6 ja settings document title');
+  AceLab.applyResolvedSettings(Object.assign({}, bootSettings, { ui_language: 'en' }), 3);
+  await env.flush(10);
+  assert.strictEqual(env.doc.title, 'Settings · Ace Lab', 'S6 en settings document title');
+  const metaList = env.doc.getElementsByTagName('meta');
+  let themeMeta = null;
+  for (const m of metaList) { if (m && m.getAttribute('name') === 'theme-color') themeMeta = m; }
+  assert(themeMeta, 'S6 theme-color meta element exists');
+  AceLab.applyResolvedSettings(Object.assign({}, bootSettings, { theme: 'everforest-light' }), 4);
+  await env.flush(8);
+  assert.strictEqual(themeMeta.getAttribute('content'), '#fdf6e3', 'S6 theme-color meta syncs on theme change');
+  // S7: empty-hash popstate + hashchange dedup to a single apply with 0 pushes.
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  env.historyCalls.length = 0;
+  env.winLocation.hash = '';
+  env.emitWindow('popstate', { state: null });
+  await env.flush(14);
+  const replacesAfterPop = replacesOf(env).length;
+  assert.strictEqual(pushesOf(env).length, 0, 'S7 empty-hash popstate never pushes');
+  env.emitWindow('hashchange', { state: null });
+  await env.flush(14);
+  assert.strictEqual(pushesOf(env).length, 0, 'S7 empty-hash hashchange never pushes');
+  assert.strictEqual(replacesOf(env).length, replacesAfterPop, 'S7 empty-hash hashchange dedups to a single apply');
+  assert.strictEqual(AceLab.state.view, 'chat', 'S7 empty-hash stays on chat');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-1', 'S7 empty-hash keeps current session');
+
+  // S8: missing flow/profile/file deep links toast, fall back, and use replaceState only.
+  env = await bootEnv({ hash: '#flow/missing', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(24);
+  assert(env.byIdMap.get('toast').innerHTML.indexOf(AceLab.I18N.en['route.flow_missing_toast']) !== -1, 'S8 flow missing shows localized toast');
+  assert.strictEqual(AceLab.state.focusedRunId, null, 'S8 flow missing clears focusedRunId');
+  assert.strictEqual(pushesOf(env).length, 0, 'S8 flow missing boot never pushes');
+  assert(replacesOf(env).length >= 1, 'S8 flow missing uses replaceState');
+
+  env = await bootEnv({ hash: '#profiles/missing', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(32);
+  assert(env.byIdMap.get('toast').innerHTML.indexOf(AceLab.I18N.en['route.profile_missing_toast']) !== -1, 'S8 profile missing shows localized toast');
+  assert(AceLab.state.selectedProfileId && AceLab.state.selectedProfileId !== 'missing', 'S8 profile missing falls back to default profile');
+  assert.strictEqual(pushesOf(env).length, 0, 'S8 profile missing boot never pushes');
+  assert(replacesOf(env).length >= 1, 'S8 profile missing uses replaceState');
+
+  const baseFetch = routerFetch({}, { authed: true });
+  env = await bootEnv({
+    hash: '#chat/sess-1?file=missing.txt', html: pageHTML, innerWidth: 1280, realHistory: true,
+    fetch: (call, e) => {
+      if (call.url.indexOf('/file?') !== -1 && decodeURIComponent(call.url).indexOf('missing.txt') !== -1) {
+        return makeResp(404, { error: { code: 'not_found', message: 'file missing' } });
+      }
+      return baseFetch(call, e);
+    }
+  });
+  AceLab = env.AceLab;
+  await env.flush(28);
+  assert(env.byIdMap.get('toast').innerHTML.indexOf(AceLab.I18N.en['route.file_missing_toast']) !== -1, 'S8 missing file shows localized toast');
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'S8 missing file closes the drawer');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'S8 missing file strips ?file=');
+  assert.strictEqual(pushesOf(env).length, 0, 'S8 missing file boot never pushes');
+  assert(replacesOf(env).length >= 1, 'S8 missing file uses replaceState');
+
+  // S9: 401 auth recovery on #chat/sess-1?side=1 restores sideSessionOpen cleanly.
+  env = await bootEnv({ hash: '#chat/sess-1?side=1', html: pageHTML, innerWidth: 1280, realHistory: true, requireAuth: true });
+  AceLab = env.AceLab;
+  env.historyCalls.length = 0;
+  assert.strictEqual(AceLab.state.authRequired, true, 'S9 401 sets authRequired');
+  const authInput = env.byIdMap.get('auth-token-in');
+  authInput.value = 'good-tok';
+  AceLab.actions['submit-auth-token']();
+  await env.flush(32);
+  assert.strictEqual(AceLab.state.authRequired, false, 'S9 login clears authRequired');
+  assert.strictEqual(AceLab.state.sideSessionOpen, true, 'S9 login restores sideSessionOpen');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?side=1', 'S9 login preserves deep-link hash');
+  assert.strictEqual(pushesOf(env).length, 0, 'S9 login replay never pushes');
+
+  // S10: viewport resize from mobile #sessions to desktop normalizes to chat via replaceState.
+  env = await bootEnv({ hash: '#sessions', html: pageHTML, innerWidth: 400, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  assert.strictEqual(AceLab.state.view, 'sessions', 'S10 mobile #sessions boot view');
+  env.historyCalls.length = 0;
+  env.win.innerWidth = 1280;
+  env.emitWindow('resize', {});
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.view, 'chat', 'S10 resize normalizes #sessions to chat');
+  assert.strictEqual(env.winLocation.hash, '#chat', 'S10 resize replaceState -> #chat');
+  assert.strictEqual(pushesOf(env).length, 0, 'S10 resize never pushes');
+  assert(replacesOf(env).length >= 1, 'S10 resize uses replaceState');
+
+  // S11: reload state persistence (projectFilter, last chat target, chat scroll state).
+  const sharedLocal = new Map();
+  const sharedSession = new Map();
+  let rEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  let RA = rEnv.AceLab;
+  await rEnv.flush(16);
+  RA.saveProjectFilterToStorage('ALP');
+  assert.strictEqual(sharedLocal.get('ace_lab_project_filter_v1'), 'ALP', 'S11 projectFilter stored');
+  let r2 = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  await r2.flush(20);
+  assert.strictEqual(r2.storage.get('ace_lab_project_filter_v1'), 'ALP', 'S11 projectFilter storage survives reload');
+  assert.strictEqual(r2.AceLab.state.projectFilter, 'ALP', 'S11 projectFilter persists across reload');
+  r2.AceLab.saveProjectFilterToStorage('ZZZ');
+  let r3 = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  await r3.flush(20);
+  assert.strictEqual(r3.AceLab.state.projectFilter, 'ALL', 'S11 invalid projectFilter monogram resets to ALL');
+
+  let sEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  await sEnv.flush(16);
+  sEnv.AceLab.saveProjectFilterToStorage('ALL');
+  sEnv.AceLab.saveLastChatTarget('session', 'sess-2');
+  let sReload = await bootEnv({ hash: '', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  await sReload.flush(24);
+  assert.strictEqual(sReload.AceLab.state.currentSessionId, 'sess-2', 'S11 bare / reload restores last active session');
+
+  let dEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  const DA = dEnv.AceLab;
+  await dEnv.flush(16);
+  if (typeof DA.startLazyDraft === 'function') DA.startLazyDraft(null, { silent: true });
+  if (!DA.state.draft) {
+    DA.state.draft = { id: 'draft-test-1', primary_project_id: null, linked_project_ids: [], title: 'Draft Test', text: '', attachments: [], mode: 'act', created_at: Date.now(), updated_at: Date.now(), explicitly_saved: false };
+  }
+  const draftId = DA.state.draft.id;
+  DA.state.draft.explicitly_saved = true;
+  if (typeof DA.upsertNewDraft === 'function') {
+    DA.upsertNewDraft(DA.state.draft, { skipRemote: true });
+  } else if (Array.isArray(DA.state.newDrafts)) {
+    DA.state.newDrafts.push(DA.state.draft);
+  }
+  if (typeof DA.persistNewDraftsToStorage === 'function') DA.persistNewDraftsToStorage();
+  DA.saveLastChatTarget('draft', draftId);
+  let dReload = await bootEnv({ hash: '', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  await dReload.flush(24);
+  assert(dReload.AceLab.state.draft && dReload.AceLab.state.draft.id === draftId, 'S11 bare / reload restores active new draft');
+
+  const scEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true, storage: sharedLocal, sessionStorage: sharedSession });
+  const SCA = scEnv.AceLab;
+  await scEnv.flush(16);
+  SCA.saveProjectFilterToStorage('ALL');
+  const scEl = scEnv.doc.getElementById('chat-scroll');
+  scEl.clientHeight = 200;
+  scEl.scrollHeight = 1000;
+  scEl.scrollTop = 320;
+  await SCA.selectSession('sess-2');
+  await scEnv.flush(16);
+  scEnv.history.back();
+  await scEnv.flush(24);
+  assert.strictEqual(SCA.state.currentSessionId, 'sess-1', 'S11 Back returns to sess-1');
+  assert.strictEqual(SCA.state.pinnedToBottom, false, 'S11 Back restores unpinned scroll state');
+  assert.strictEqual(scEl.scrollTop, 320, 'S11 Back restores saved scrollTop');
+  let scReload = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, storage: sharedLocal, sessionStorage: sharedSession });
+  await scReload.flush(24);
+  assert.strictEqual(scReload.AceLab.state.pinnedToBottom, false, 'S11 reload restores unpinned scroll state');
+  const scReloadEl = scReload.doc.getElementById('chat-scroll');
+  assert.strictEqual(scReloadEl.scrollTop, 320, 'S11 reload restores saved scrollTop');
+
+  // R2 regression guards (Review Swarm R2 findings: same-view/same-session races,
+  // mobile more-nav-select deferNav, ephemeral popover reuse vs pop, narrowed
+  // willClickNavigate, unconsumed deferNav ephemeral pop, run-handoff plain close).
+  // R2-S1/R2-S2: same-view palette-cmd and Ctrl+, never pushState after closeModal().
+  env = await bootEnv({ hash: '#settings/appearance', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  assert.strictEqual(AceLab.state.view, 'settings', 'R2-S1 settings boot view');
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  assert.strictEqual(env.winLocation.hash, '#settings/appearance?modal=search', 'R2-S1 palette open pushes ?modal=search on settings');
+  env.historyCalls.length = 0;
+  AceLab.actions['palette-cmd']({ dataset: { cmd: 'settings-appearance' } });
+  await env.flush(14);
+  assert.strictEqual(AceLab.state.modalKind, null, 'R2-S1 same-view palette-cmd closes the palette');
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S1 same-view palette-cmd never pushes after closeModal');
+  assert(backsOf(env).length >= 1, 'R2-S1 same-view palette-cmd pops the modal entry via history.back');
+  assert.strictEqual(env.winLocation.hash, '#settings/appearance', 'R2-S1 same-view palette-cmd returns to the clean settings hash');
+  assert.strictEqual(env.historyIdx, 0, 'R2-S1 same-view palette-cmd leaves a single clean base entry');
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  env.doc.dispatch('keydown', { ctrlKey: true, key: ',', preventDefault() {} });
+  await env.flush(14);
+  assert.strictEqual(AceLab.state.modalKind, null, 'R2-S2 Ctrl+, on Settings closes the modal');
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S2 Ctrl+, on Settings never pushes after closeModal');
+  assert.strictEqual(env.winLocation.hash, '#settings/appearance', 'R2-S2 Ctrl+, on Settings stays on the clean settings hash');
+  assert.strictEqual(env.historyIdx, 0, 'R2-S2 Ctrl+, on Settings leaves a single clean base entry');
+  // Off Settings, Ctrl+, keeps the deferNav single-entry replacement.
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  env.doc.dispatch('keydown', { ctrlKey: true, key: ',', preventDefault() {} });
+  await env.flush(14);
+  assert.strictEqual(AceLab.state.view, 'settings', 'R2-S2 Ctrl+, off Settings switches to settings');
+  assert.strictEqual(env.winLocation.hash, '#settings', 'R2-S2 Ctrl+, off Settings lands on #settings');
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S2 Ctrl+, off Settings replaces the modal entry (no stacked push)');
+  assert.strictEqual(env.historyIdx, 1, 'R2-S2 Ctrl+, off Settings keeps a single replacement entry');
+
+  // R2-S3: same-session palette-select-session / flow-open-session / ctx-open-session
+  // close the modal without a racing pushState; a different session still lands once.
+  env = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(18);
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.actions['palette-select-session']({ dataset: { sid: 'sess-1' } });
+  await env.flush(20);
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S3 palette-select-session on the active session never pushes');
+  assert(backsOf(env).length >= 1, 'R2-S3 palette-select-session on the active session pops the modal entry');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'R2-S3 palette-select-session on the active session keeps the clean chat hash');
+  assert.strictEqual(env.historyIdx, 0, 'R2-S3 palette-select-session on the active session leaves a single base entry');
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.actions['flow-open-session']({ dataset: { sid: 'sess-1' } });
+  await env.flush(20);
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S3 flow-open-session on the active session never pushes');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'R2-S3 flow-open-session on the active session keeps the clean chat hash');
+  await AceLab.openModal('projects');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.actions['ctx-open-session']({ dataset: { sid: 'sess-1' } });
+  await env.flush(20);
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S3 ctx-open-session on the active session never pushes');
+  assert(backsOf(env).length >= 1, 'R2-S3 ctx-open-session pops the modal entry via history.back');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'R2-S3 ctx-open-session on the active session keeps the clean chat hash');
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.actions['palette-select-session']({ dataset: { sid: 'sess-2' } });
+  await env.flush(24);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-2', 'R2-S3 palette-select-session to a different session lands on #chat/sess-2');
+  assert.strictEqual(env.historyIdx, 1, 'R2-S3 palette-select-session to a different session replaces the modal entry');
+  assert.strictEqual(env.historyStack.length, 2, 'R2-S3 palette-select-session to a different session keeps a single entry');
+  assert(replacesOf(env).length >= 1, 'R2-S3 palette-select-session to a different session replaces instead of stacking');
+
+  // R2-S4: phone more-nav-select replaces the ephemeral popover entry in place on a
+  // different view and just pops on the current view.
+  const moreEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const MA2 = moreEnv.AceLab;
+  await moreEnv.flush(16);
+  MA2.openMobileMorePopover(null);
+  await moreEnv.flush(10);
+  assert.strictEqual(moreEnv.historyStack.length, 2, 'R2-S4 more popover pushes one ephemeral entry');
+  moreEnv.historyCalls.length = 0;
+  MA2.actions['more-nav-select']({ dataset: { view: 'flow' } });
+  await moreEnv.flush(12);
+  assert.strictEqual(MA2.state.popover, null, 'R2-S4 more-nav-select closes the popover');
+  assert.strictEqual(MA2.state.view, 'flow', 'R2-S4 more-nav-select switches to flow');
+  assert.strictEqual(moreEnv.winLocation.hash, '#flow', 'R2-S4 more-nav-select lands on #flow');
+  assert.strictEqual(moreEnv.historyStack.length, 2, 'R2-S4 more-nav-select keeps a single entry');
+  assert.strictEqual(moreEnv.historyIdx, 1, 'R2-S4 more-nav-select replaces the ephemeral popover entry in place');
+  assert.strictEqual(moreEnv.historyStack[1].hash, '#flow', 'R2-S4 replaced entry is #flow');
+  assert.strictEqual(backsOf(moreEnv).length, 0, 'R2-S4 more-nav-select never races history.back()');
+  assert.strictEqual(pushesOf(moreEnv).length, 0, 'R2-S4 more-nav-select reuses the popover entry (no stacked push)');
+  const moreSameEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const MS2 = moreSameEnv.AceLab;
+  await moreSameEnv.flush(16);
+  MS2.openMobileMorePopover(null);
+  await moreSameEnv.flush(10);
+  moreSameEnv.historyCalls.length = 0;
+  MS2.actions['more-nav-select']({ dataset: { view: 'chat' } });
+  await moreSameEnv.flush(12);
+  assert.strictEqual(MS2.state.popover, null, 'R2-S4 more-nav-select (current view) closes the popover');
+  assert.strictEqual(MS2.state.view, 'chat', 'R2-S4 more-nav-select (current view) stays on chat');
+  assert(backsOf(moreSameEnv).length >= 1, 'R2-S4 more-nav-select (current view) pops the ephemeral entry');
+  assert.strictEqual(moreSameEnv.winLocation.hash, '#chat/sess-1', 'R2-S4 more-nav-select (current view) stays on the base hash');
+  assert.strictEqual(moreSameEnv.historyIdx, 0, 'R2-S4 more-nav-select (current view) returns to the base entry');
+  assert.strictEqual(pushesOf(moreSameEnv).length, 0, 'R2-S4 more-nav-select (current view) never pushes');
+  // R2-S5: ephemeral -> non-ephemeral popover pops the ephemeral entry; ephemeral ->
+  // ephemeral reuses the same entry in place.
+  const pop2 = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const P2 = pop2.AceLab;
+  await pop2.flush(16);
+  P2.openMobileMorePopover(null);
+  await pop2.flush(10);
+  assert.strictEqual(pop2.historyIdx, 1, 'R2-S5 more popover sits on its ephemeral entry');
+  pop2.historyCalls.length = 0;
+  P2.openWorkersPopover(null);
+  await pop2.flush(12);
+  assert.strictEqual(P2.state.popover && P2.state.popover.kind, 'workers', 'R2-S5 workers popover opens');
+  assert(backsOf(pop2).length >= 1, 'R2-S5 ephemeral -> non-ephemeral pops the ephemeral entry');
+  assert.strictEqual(pop2.historyIdx, 0, 'R2-S5 ephemeral -> non-ephemeral returns to the base entry (not orphaned)');
+  assert.strictEqual(pop2.winLocation.hash, '#chat/sess-1', 'R2-S5 ephemeral -> non-ephemeral keeps the base hash');
+  P2.closePopover(false);
+  await pop2.flush(8);
+  P2.openMobileMorePopover(null);
+  await pop2.flush(10);
+  assert.strictEqual(pop2.historyIdx, 1, 'R2-S5 reopening more popover pushes a fresh ephemeral entry');
+  pop2.historyCalls.length = 0;
+  P2.openPhoneComposePopover(null);
+  await pop2.flush(10);
+  assert.strictEqual(P2.state.popover && P2.state.popover.kind, 'phone-compose', 'R2-S5 phone compose popover opens');
+  assert.strictEqual(backsOf(pop2).length, 0, 'R2-S5 ephemeral -> ephemeral never calls history.back()');
+  assert.strictEqual(pop2.historyIdx, 1, 'R2-S5 ephemeral -> ephemeral reuses the single ephemeral entry');
+  assert.strictEqual(pop2.historyStack.length, 2, 'R2-S5 ephemeral -> ephemeral leaves no extra history entry');
+
+  // R2-S6: non-navigating outside clicks pop the ephemeral popover entry cleanly.
+  const outEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const OA = outEnv.AceLab;
+  await outEnv.flush(16);
+  OA.openMobileMorePopover(null);
+  await outEnv.flush(10);
+  outEnv.historyCalls.length = 0;
+  const nonNavAction = { dataset: { action: 'noop-non-nav' } };
+  nonNavAction.closest = (sel) => (String(sel || '') === '[data-action]' ? nonNavAction : null);
+  outEnv.doc.dispatch('click', { target: nonNavAction });
+  await outEnv.flush(14);
+  assert.strictEqual(OA.state.popover, null, 'R2-S6 non-navigating action click closes the popover');
+  assert(backsOf(outEnv).length >= 1, 'R2-S6 non-navigating action click pops the ephemeral entry via history.back()');
+  assert.strictEqual(pushesOf(outEnv).length, 0, 'R2-S6 non-navigating action click never pushes');
+  assert.strictEqual(outEnv.historyIdx, 0, 'R2-S6 non-navigating action click leaves no ghost entry');
+  assert.strictEqual(outEnv.winLocation.hash, '#chat/sess-1', 'R2-S6 non-navigating action click stays on the base hash');
+  OA.openMobileMorePopover(null);
+  await outEnv.flush(10);
+  outEnv.historyCalls.length = 0;
+  const sameBtn = { dataset: { view: 'chat' }, classList: { contains: (c) => c === 'bnav-btn' } };
+  sameBtn.closest = (sel) => {
+    const s = String(sel || '');
+    if (s === '[data-view]') return sameBtn;
+    if (s.indexOf('.bnav-btn') !== -1) return sameBtn;
+    return null;
+  };
+  outEnv.doc.dispatch('click', { target: sameBtn });
+  await outEnv.flush(14);
+  assert.strictEqual(OA.state.popover, null, 'R2-S6 same-view nav click closes the popover');
+  assert.strictEqual(OA.state.view, 'chat', 'R2-S6 same-view nav click stays on chat');
+  assert(backsOf(outEnv).length >= 1, 'R2-S6 same-view nav click pops the ephemeral entry via history.back()');
+  assert.strictEqual(pushesOf(outEnv).length, 0, 'R2-S6 same-view nav click never pushes');
+  assert.strictEqual(outEnv.historyIdx, 0, 'R2-S6 same-view nav click leaves no leaked [base, base] entry');
+  assert.strictEqual(outEnv.winLocation.hash, '#chat/sess-1', 'R2-S6 same-view nav click stays on the base hash');
+
+  // R2-S7: unconsumed deferNav on an ephemeral popover pops it via history.back()
+  // on the microtask guard instead of replacing it into a ghost base entry.
+  const defEnv = await bootEnv({ hash: '#chat/sess-1', html: pageHTML, innerWidth: 400, realHistory: true });
+  const D2 = defEnv.AceLab;
+  await defEnv.flush(16);
+  D2.openMobileMorePopover(null);
+  await defEnv.flush(10);
+  assert.strictEqual(defEnv.historyIdx, 1, 'R2-S7 more popover sits on an ephemeral entry');
+  defEnv.historyCalls.length = 0;
+  D2.closePopover(false, { deferNav: true });
+  await defEnv.flush(16);
+  assert(backsOf(defEnv).length >= 1, 'R2-S7 unconsumed ephemeral deferNav pops via history.back()');
+  assert.strictEqual(pushesOf(defEnv).length, 0, 'R2-S7 unconsumed ephemeral deferNav never pushes');
+  assert.strictEqual(defEnv.historyIdx, 0, 'R2-S7 unconsumed ephemeral deferNav returns to the base entry');
+  assert.strictEqual(defEnv.winLocation.hash, '#chat/sess-1', 'R2-S7 unconsumed ephemeral deferNav keeps the clean base hash');
+  D2.switchView('flow');
+  await defEnv.flush(12);
+  assert.strictEqual(pushesOf(defEnv).length, 1, 'R2-S7 navigation after the ephemeral reconcile still pushes');
+  assert.strictEqual(defEnv.winLocation.hash, '#flow', 'R2-S7 navigation after the ephemeral reconcile lands on #flow');
+
+  // R2-S8: run-handoff closes the modal with a plain pop (no deferNav across the
+  // awaited bootstrap) and selects the successor with a single entry.
+  const handoffBaseFetch = routerFetch({}, { authed: true });
+  const handoffEnv = await bootEnv({
+    hash: '#chat/sess-1',
+    html: pageHTML,
+    innerWidth: 1280,
+    realHistory: true,
+    fetch: (call, e2, c2) => {
+      if (call.method === 'POST' && call.url.indexOf('/api/v1/sessions/sess-1/handoff') === 0) {
+        return makeResp(200, { successor_session_id: 'sess-2' });
+      }
+      return handoffBaseFetch(call, e2, c2);
+    }
+  });
+  const HA = handoffEnv.AceLab;
+  await handoffEnv.flush(18);
+  await HA.openModal('projects');
+  await handoffEnv.flush(10);
+  handoffEnv.historyCalls.length = 0;
+  HA.actions['run-handoff']({ dataset: { sid: 'sess-1' } });
+  await handoffEnv.flush(32);
+  assert.strictEqual(HA.state.modalKind, null, 'R2-S8 run-handoff closes the modal');
+  assert(backsOf(handoffEnv).length >= 1, 'R2-S8 run-handoff pops the modal entry via history.back()');
+  assert.strictEqual(handoffEnv.winLocation.hash, '#chat/sess-2', 'R2-S8 run-handoff lands on the successor session');
+  assert.strictEqual(HA.state.currentSessionId, 'sess-2', 'R2-S8 run-handoff selects the successor session');
+  assert.strictEqual(pushesOf(handoffEnv).length, 1, 'R2-S8 run-handoff pushes the successor exactly once');
+  assert.strictEqual(handoffEnv.historyStack.length, 2, 'R2-S8 run-handoff leaves no duplicate [#chat/old, #chat/old, #chat/succ] entry');
+
+  // R2-S9: palette-cmd to a different settings section replaces the modal entry with
+  // a single in-place replaceState instead of stacking.
+  env = await bootEnv({ hash: '#settings/appearance', html: pageHTML, innerWidth: 1280, realHistory: true });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  await AceLab.openModal('palette');
+  await env.flush(10);
+  env.historyCalls.length = 0;
+  AceLab.actions['palette-cmd']({ dataset: { cmd: 'settings-runtime' } });
+  await env.flush(14);
+  assert.strictEqual(AceLab.state.modalKind, null, 'R2-S9 palette-cmd to a different settings section closes the palette');
+  assert.strictEqual(env.winLocation.hash, '#settings/runtime', 'R2-S9 palette-cmd to a different settings section lands on #settings/runtime');
+  assert.strictEqual(env.historyIdx, 1, 'R2-S9 palette-cmd to a different settings section replaces the modal entry');
+  assert.strictEqual(env.historyStack.length, 2, 'R2-S9 palette-cmd to a different settings section keeps a single entry');
+  assert.strictEqual(pushesOf(env).length, 0, 'R2-S9 palette-cmd to a different settings section never stacks a push');
+  assert(replacesOf(env).length >= 1, 'R2-S9 palette-cmd to a different settings section uses replaceState');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+		runEmbeddedSPAScriptHarness(t, "router_ux_overlay_pop_reload_fallbacks_harness", harness)
 	})
 }
 

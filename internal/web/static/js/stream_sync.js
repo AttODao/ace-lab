@@ -1618,6 +1618,13 @@
     const prevFlowsSig = state.activeFlowsSig || '';
     const data = await apiFetch(`/api/v1/bootstrap?after_seq=${encodeURIComponent(String(afterSeq))}`);
     state.projects = Array.isArray(data.projects) ? data.projects : [];
+    if (state.projectFilter && state.projectFilter !== 'ALL' && state.projectFilter !== 'GENERAL') {
+      const knownFilter = state.projects.some((p) => p && (p.monogram === state.projectFilter || p.id === state.projectFilter));
+      if (!knownFilter) {
+        state.projectFilter = 'ALL';
+        if (typeof AceLab.saveProjectFilterToStorage === 'function') AceLab.saveProjectFilterToStorage('ALL');
+      }
+    }
     state.generalBucket = data.general_bucket || state.generalBucket;
     state.workersSummary = data.workers_summary || state.workersSummary;
     if (
@@ -1825,27 +1832,64 @@
       let bootSelected = false;
       const bootRoute = state.pendingBootRoute || null;
       const bootSid = (bootRoute && bootRoute.view === 'chat' && bootRoute.sessionId) ? bootRoute.sessionId : null;
-      if (bootSid && !state.draft && typeof AceLab.selectSession === 'function') {
-        try {
-          await AceLab.selectSession(bootSid, { fromBoot: true, skipHistory: true });
-          bootSelected = state.currentSessionId === bootSid;
-        } catch (err) {
-          bootSelected = false;
-          const missingMsg = typeof AceLab.tr === 'function'
-            ? AceLab.tr(
-              'route.session_missing_toast',
-              'That session is no longer available — opened the most recent one instead.',
-              'そのセッションは見つかりません。最新のセッションを開きました。'
-            )
-            : 'That session is no longer available — opened the most recent one instead.';
-          showToast(missingMsg, true);
+      const deferNonChatBootSelection = Boolean(
+        bootRoute && bootRoute.view && bootRoute.view !== 'chat' && !bootRoute.file && !bootRoute.side
+      );
+      if (deferNonChatBootSelection) {
+        // Booting directly onto a non-chat route: skip the eager session fetch
+        // (zero wasted /api/v1/sessions/<id> call), but seed the in-memory
+        // selection so inline cards render, and defer hydration until chat opens.
+        const lastTarget = typeof AceLab.loadLastChatTarget === 'function' ? AceLab.loadLastChatTarget() : null;
+        let seed = null;
+        if (lastTarget && lastTarget.kind === 'session' && visible.some((s) => s && s.id === lastTarget.id)) {
+          seed = visible.find((s) => s && s.id === lastTarget.id) || null;
         }
-      }
-      if (!bootSelected) {
-        if (visible.length > 0 && !state.draft) {
-          await AceLab.selectSession(visible[0].id, { autoFallback: true });
-        } else if (!state.draft) {
-          AceLab.startLazyDraft(null, true);
+        if (!seed && visible.length > 0) seed = visible[0] || null;
+        if (seed && seed.id && !state.draft) {
+          state.currentSessionId = seed.id;
+          state.currentSession = seed;
+          state.deferredSessionHydrateId = seed.id;
+        }
+      } else {
+        if (bootSid && !state.draft && typeof AceLab.selectSession === 'function') {
+          try {
+            await AceLab.selectSession(bootSid, { fromBoot: true, skipHistory: true });
+            bootSelected = state.currentSessionId === bootSid;
+          } catch (err) {
+            bootSelected = false;
+            const missingMsg = typeof AceLab.tr === 'function'
+              ? AceLab.tr(
+                'route.session_missing_toast',
+                'That session is no longer available — opened the most recent one instead.',
+                'そのセッションは見つかりません。最新のセッションを開きました。'
+              )
+              : 'That session is no longer available — opened the most recent one instead.';
+            showToast(missingMsg, true);
+          }
+        }
+        if (!bootSelected && !state.draft) {
+          const lastTarget = typeof AceLab.loadLastChatTarget === 'function' ? AceLab.loadLastChatTarget() : null;
+          if (lastTarget && lastTarget.kind === 'draft') {
+            const hasDraft = (Array.isArray(state.newDrafts) ? state.newDrafts : []).some((d) => d && d.id === lastTarget.id);
+            if (hasDraft && typeof AceLab.resumeNewDraft === 'function') {
+              AceLab.resumeNewDraft(lastTarget.id, { fromBoot: true, skipHistory: true });
+              bootSelected = Boolean(state.draft && state.draft.id === lastTarget.id);
+            }
+          } else if (lastTarget && lastTarget.kind === 'session' && visible.some((s) => s && s.id === lastTarget.id)) {
+            try {
+              await AceLab.selectSession(lastTarget.id, { fromBoot: true, skipHistory: true });
+              bootSelected = state.currentSessionId === lastTarget.id;
+            } catch (err) {
+              bootSelected = false;
+            }
+          }
+        }
+        if (!bootSelected) {
+          if (visible.length > 0 && !state.draft) {
+            await AceLab.selectSession(visible[0].id, { autoFallback: true });
+          } else if (!state.draft) {
+            AceLab.startLazyDraft(null, true);
+          }
         }
       }
     } else if (existingSelected && !state.draft) {

@@ -657,13 +657,22 @@
   function pushSideRoute(opts, mode) {
     const options = opts && typeof opts === 'object' ? opts : {};
     if (options.fromPopState) return;
-    if (typeof AceLab.syncRoute === 'function') {
-      try {
-        if (mode === 'replace') AceLab.syncRoute({ replace: true });
-        else AceLab.syncRoute({ push: true });
-      } catch (err) {
-        // Ignore history restrictions in headless environments.
+    const closing = mode === 'close' || mode === 'replace';
+    try {
+      if (closing && typeof AceLab.closeOverlayRoute === 'function') {
+        AceLab.closeOverlayRoute('side', options);
+        return;
       }
+      if (!closing && typeof AceLab.pushOverlayRoute === 'function') {
+        AceLab.pushOverlayRoute('side', options);
+        return;
+      }
+      if (typeof AceLab.syncRoute === 'function') {
+        if (closing) AceLab.syncRoute({ replace: true });
+        else AceLab.syncRoute({ push: true });
+      }
+    } catch (err) {
+      // Ignore history restrictions in headless environments.
     }
   }
 
@@ -690,7 +699,7 @@
     const wasOpen = Boolean(state.sideSessionOpen);
     state.sideSessionOpen = false;
     renderSideSessionDrawer();
-    if (wasOpen) pushSideRoute(opts, 'replace');
+    if (wasOpen) pushSideRoute(opts, 'close');
   }
 
   function toggleSideSession(opts) {

@@ -24,13 +24,22 @@
   function pushViewerRoute(opts, mode) {
     const options = opts && typeof opts === 'object' ? opts : {};
     if (options.fromPopState) return;
-    if (typeof AceLab.syncRoute === 'function') {
-      try {
-        if (mode === 'replace') AceLab.syncRoute({ replace: true });
-        else AceLab.syncRoute({ push: true });
-      } catch (err) {
-        // Ignore history restrictions in headless environments.
+    const closing = mode === 'close' || mode === 'replace';
+    try {
+      if (closing && typeof AceLab.closeOverlayRoute === 'function') {
+        AceLab.closeOverlayRoute('file', options);
+        return;
       }
+      if (!closing && typeof AceLab.pushOverlayRoute === 'function') {
+        AceLab.pushOverlayRoute('file', options);
+        return;
+      }
+      if (typeof AceLab.syncRoute === 'function') {
+        if (closing) AceLab.syncRoute({ replace: true });
+        else AceLab.syncRoute({ push: true });
+      }
+    } catch (err) {
+      // Ignore history restrictions in headless environments.
     }
   }
 
@@ -345,6 +354,19 @@
     } catch (err) {
       if (seq !== state.fileLoadSeq) return;
       state.fileLoading = false;
+      if (opts && (opts.fromPopState || opts.fromBoot)) {
+        // Deep-linked file is gone or unreadable: close the drawer, toast, and
+        // strip ?file=<missing> with replaceState (never push history).
+        state.filePanelOpen = false;
+        state.fileCurrent = null;
+        state.fileError = '';
+        renderFileDrawer();
+        showToast(tr('route.file_missing_toast', 'That workspace file could not be opened.', 'そのワークスペースファイルを開けませんでした。'), true);
+        if (typeof AceLab.syncRoute === 'function') {
+          try { AceLab.syncRoute({ replace: true }); } catch (routeErr) { /* ignore history restrictions */ }
+        }
+        return;
+      }
       state.fileError = err.message || tr('files.open_failed', 'Failed to open file', 'ファイルを開けませんでした');
       renderFileDrawer();
     }
@@ -362,16 +384,16 @@
     } else {
       renderFileDrawer();
     }
-    // Opening pushes a history entry; closing replaces the current one so Back
+    // Opening pushes a history entry; closing pops it so Back
     // never re-opens a drawer the user closed (symmetric with closeModal).
-    pushViewerRoute(opts, state.filePanelOpen ? 'push' : 'replace');
+    pushViewerRoute(opts, state.filePanelOpen ? 'open' : 'close');
   }
 
   function closeFileDrawer(opts) {
     if (!state.filePanelOpen) return;
     state.filePanelOpen = false;
     renderFileDrawer();
-    pushViewerRoute(opts, 'replace');
+    pushViewerRoute(opts, 'close');
   }
 
   function resetFileViewerForSession() {

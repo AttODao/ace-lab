@@ -75,6 +75,10 @@
   let settingsIMEComposing = false;
   let settingsPendingFlushTimer = null;
   let settingsGCRunning = false;
+  // Deep-link (#settings/<section>) hydration: re-scroll after async settings loads
+  // unless the user manually scrolled the pane since the last programmatic scroll.
+  let settingsUserScrolled = false;
+  let routeSectionScrollApplied = '';
 
   function formatStorageBytes(rawBytes) {
     const n = Number(rawBytes);
@@ -185,9 +189,13 @@
     if (!VALID_SETTINGS_SECTIONS.has(sec)) return false;
     const o = (opts && typeof opts === 'object') ? opts : {};
     state.settingsSection = sec;
+    state.routeSettingsSection = sec;
+    settingsUserScrolled = false;
+    routeSectionScrollApplied = '';
     if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
     if (typeof AceLab.syncRoute === 'function') {
-      AceLab.syncRoute({ view: 'settings', section: sec, push: !o.fromPopState });
+      const replace = Boolean(o.fromPopState);
+      AceLab.syncRoute({ view: 'settings', section: sec, push: !replace, replace: replace });
     } else if (!o.fromPopState) {
       syncViewHash('settings', sec);
     }
@@ -439,9 +447,21 @@
       state.settingsPendingRender = true;
     } else {
       renderSettingsView();
+      maybeScrollToRouteSettingsSection();
     }
     loadPasskeys().catch(() => {});
     return data;
+  }
+
+  function maybeScrollToRouteSettingsSection() {
+    if (state.view !== 'settings' || settingsUserScrolled) return false;
+    const sec = normalizeSettingsSection(state.routeSettingsSection);
+    if (!sec || !VALID_SETTINGS_SECTIONS.has(sec)) return false;
+    if (routeSectionScrollApplied === sec) return false;
+    if (typeof AceLab.scrollToSettingsSection !== 'function') return false;
+    if (!computeSettingsSectionTarget(sec)) return false;
+    AceLab.scrollToSettingsSection(sec);
+    return true;
   }
 
   async function loadPasskeys() {
@@ -475,6 +495,8 @@
     pane._aceScrollGuard = true;
     const clearPending = () => {
       pendingSettingsScroll = null;
+      settingsUserScrolled = true;
+      routeSectionScrollApplied = '';
     };
     pane.addEventListener('wheel', clearPending, { passive: true });
     pane.addEventListener('pointerdown', clearPending, { passive: true });
@@ -488,6 +510,8 @@
     const { pane, nextTop } = info;
     attachSettingsScrollGuard(pane);
     pendingSettingsScroll = { section: normSec, until: Date.now() + 700 };
+    settingsUserScrolled = false;
+    routeSectionScrollApplied = normSec;
     const reduceMotion = prefersReducedMotion();
     if (typeof pane.scrollTo === 'function') {
       pane.scrollTo({ top: nextTop, behavior: reduceMotion ? 'auto' : 'smooth' });

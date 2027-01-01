@@ -309,10 +309,22 @@
     renderInlineSwarmCard();
   }
 
-  function syncSwarmViewHash() {
+  function syncSwarmViewHash(mode) {
     const s = getState();
-    if (s.view === 'swarm' && typeof AceLab.syncViewHash === 'function') {
-      AceLab.syncViewHash('swarm', { swarmId: s.currentSwarmId || null });
+    if (s.view !== 'swarm') return;
+    // Background auto-selection replaces the current entry; explicit user
+    // selection passes 'push' so Back still walks the selected runs.
+    const replace = mode !== 'push';
+    if (typeof AceLab.syncRoute === 'function') {
+      try {
+        AceLab.syncRoute({ view: 'swarm', runId: s.currentSwarmId || null, replace: replace, push: !replace });
+      } catch (err) {
+        // Ignore history restrictions in headless environments.
+      }
+      return;
+    }
+    if (typeof AceLab.syncViewHash === 'function') {
+      AceLab.syncViewHash('swarm', { swarmId: s.currentSwarmId || null, mode: replace ? 'replace' : 'push' });
     }
   }
 
@@ -435,6 +447,7 @@
     }
     renderSwarmView();
     notifyIndicatorsAndInline();
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
     return run;
   }
 
@@ -1880,7 +1893,7 @@
           AceLab.switchView('swarm', runId ? { swarmId: runId } : undefined);
         } else {
           s.view = 'swarm';
-          syncSwarmViewHash();
+          syncSwarmViewHash('push');
           renderSwarmView();
         }
         if (runId) {
@@ -1903,11 +1916,12 @@
         s.currentSwarmId = runId;
         s.currentSwarm = s.swarmsByID[runId] || null;
         if (typeof AceLab.syncRoute === 'function') {
-          AceLab.syncRoute({ view: 'swarm', swarmId: runId, push: true });
+          AceLab.syncRoute({ view: 'swarm', runId: runId, push: true });
         } else {
-          syncSwarmViewHash();
+          syncSwarmViewHash('push');
         }
         renderSwarmView();
+        if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
         loadSwarmDetail(runId).catch((err) => toast((err && err.message) || tr('swarm.toast.detail_failed', 'Failed to load swarm detail', 'スウォーム詳細の読み込みに失敗しました'), true));
       },
       'swarm-cancel-run': (target) => {

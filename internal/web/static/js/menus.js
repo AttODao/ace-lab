@@ -149,7 +149,15 @@
     });
   }
 
-  function closePopover(restoreFocus) {
+  let ephemeralPopoverRouteActive = false;
+
+  function isEphemeralPopoverKind(kind) {
+    const k = String(kind || '');
+    return k === 'mobile-more' || k === 'more-nav' || k === 'phone-compose';
+  }
+
+  function closePopover(restoreFocus, opts) {
+    const prevKind = state.popover && state.popover.kind ? String(state.popover.kind) : '';
     const host = el('popover-host');
     const prevAnchor = state.popover && state.popover.anchorEl;
     if (prevAnchor && safeHasAttr(prevAnchor, 'aria-expanded')) {
@@ -166,6 +174,21 @@
     }
     if (restoreFocus && prevAnchor && typeof prevAnchor.focus === 'function') {
       prevAnchor.focus();
+    }
+    if (
+      isEphemeralPopoverKind(prevKind) &&
+      (ephemeralPopoverRouteActive || isPhoneViewport()) &&
+      typeof AceLab.closeOverlayRoute === 'function'
+    ) {
+      ephemeralPopoverRouteActive = false;
+      const closeOpts = (opts && typeof opts === 'object')
+        ? Object.assign({}, opts, { modalKind: prevKind })
+        : { modalKind: prevKind };
+      try {
+        AceLab.closeOverlayRoute('popover', closeOpts);
+      } catch (err) {
+        // Ignore history restrictions in headless environments.
+      }
     }
   }
 
@@ -221,7 +244,18 @@
       closePopover(true);
       return;
     }
-    closePopover(false);
+    // Replacing an open ephemeral popover with another ephemeral popover on a phone
+    // replaces its history entry in place (the subsequent pushOverlayRoute rewrites
+    // the popover entry with the new modalKind); skipping its close keeps baseHash
+    // intact and avoids a ghost base entry. Switching from an ephemeral popover to a
+    // non-ephemeral one (workers/session/model menus) must pop normally so the
+    // ephemeral entry is never orphaned in history.
+    const prevKind = state.popover && state.popover.kind ? String(state.popover.kind) : '';
+    if (isPhoneViewport() && isEphemeralPopoverKind(prevKind) && isEphemeralPopoverKind(kind)) {
+      closePopover(false, { skipHistory: true });
+    } else {
+      closePopover(false);
+    }
     const host = el('popover-host');
     if (!host) return;
     initPopoverKeyboardNav();
@@ -239,6 +273,16 @@
       payload: options.payload || null,
       opts: Object.assign({}, options)
     };
+    // Phone compose/more sheets push an ephemeral history entry so the mobile
+    // Back gesture closes them cleanly without surviving Reload.
+    if (isEphemeralPopoverKind(kind) && isPhoneViewport() && typeof AceLab.pushOverlayRoute === 'function') {
+      try {
+        AceLab.pushOverlayRoute('popover', { ephemeral: true, modalKind: kind });
+        ephemeralPopoverRouteActive = true;
+      } catch (err) {
+        // Ignore history restrictions in headless environments.
+      }
+    }
     if (options.anchorEl && safeHasAttr(options.anchorEl, 'aria-expanded')) {
       safeSetAttr(options.anchorEl, 'aria-expanded', 'true');
     }
@@ -1549,6 +1593,9 @@
     },
     'set-project-filter': (target) => {
       state.projectFilter = target.dataset.filter || 'ALL';
+      if (typeof AceLab.saveProjectFilterToStorage === 'function') {
+        AceLab.saveProjectFilterToStorage(state.projectFilter);
+      }
       closePopover(true);
       AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
     },
@@ -1581,10 +1628,20 @@
       }).catch((err) => showToast(err.message, true));
     },
     'ctx-open-session': (target) => {
-      closePopover(false);
-      AceLab.closeModal();
-      AceLab.switchView('chat');
-      AceLab.selectSession(target.dataset.sid).catch((err) => showToast(err.message, true));
+      const sid = String((target && target.dataset && target.dataset.sid) || '');
+      const alreadyOnTarget = state.view === 'chat' && Boolean(sid) && state.currentSessionId === sid && !state.draft;
+      closePopover(false, alreadyOnTarget ? undefined : { deferNav: true });
+      if (state.modalKind) {
+        if (typeof AceLab.closeModal === 'function') {
+          if (alreadyOnTarget) AceLab.closeModal();
+          else AceLab.closeModal({ deferNav: true });
+        }
+      }
+      // Single history push: switch view without hashing, then selectSession pushes.
+      // On the already-active session the plain closeModal() pop is in flight, so
+      // skipHistory prevents a synchronous pushState racing its history.back().
+      AceLab.switchView('chat', { skipHash: true });
+      AceLab.selectSession(sid, alreadyOnTarget ? { skipHistory: true } : undefined).catch((err) => showToast(err.message, true));
     },
     'ctx-rename': (target) => {
       const sid = target.dataset.sid || state.currentSessionId;

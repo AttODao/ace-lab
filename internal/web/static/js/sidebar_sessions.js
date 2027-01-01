@@ -112,7 +112,11 @@
     if (proj) {
       return `${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)}</span>`;
     }
-    state.projectFilter = 'ALL';
+    // Only reset an unknown monogram once projects are actually loaded; early
+    // pre-bootstrap renders must not clobber the persisted filter.
+    if (Array.isArray(state.projects) && state.projects.length > 0) {
+      state.projectFilter = 'ALL';
+    }
     return `<span>${esc(t('sidebar.all_projects'))}</span>`;
   }
 
@@ -582,6 +586,10 @@
     if (typeof AceLab.resetFileViewerForSession === 'function') {
       AceLab.resetFileViewerForSession();
     }
+    if (state.draft && state.draft.id && typeof AceLab.saveLastChatTarget === 'function') {
+      AceLab.saveLastChatTarget('draft', state.draft.id);
+    }
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
     if (!silent) {
       if (isPhoneViewport()) AceLab.switchView('chat');
       const inp = el('chat-in');
@@ -590,11 +598,14 @@
     }
   }
 
-  function resumeNewDraft(draftId) {
+  function resumeNewDraft(draftId, opts) {
+    const options = (opts && typeof opts === 'object') ? opts : {};
     const saved = AceLab.findNewDraft(draftId);
     if (!saved) return;
     if (!state.currentSessionId && state.draft && state.draft.id === saved.id) {
-      AceLab.switchView('chat');
+      AceLab.switchView('chat', options.skipHistory ? { skipHash: true } : undefined);
+      if (typeof AceLab.saveLastChatTarget === 'function') AceLab.saveLastChatTarget('draft', saved.id);
+      if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
       const inp = el('chat-in');
       if (inp && typeof inp.focus === 'function') inp.focus();
       return;
@@ -635,7 +646,12 @@
     if (typeof AceLab.resetFileViewerForSession === 'function') {
       AceLab.resetFileViewerForSession();
     }
-    AceLab.switchView('chat');
+    AceLab.switchView('chat', {
+      skipHash: Boolean(options.skipHistory),
+      boot: Boolean(options.fromBoot)
+    });
+    if (typeof AceLab.saveLastChatTarget === 'function') AceLab.saveLastChatTarget('draft', saved.id);
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
     const inp = el('chat-in');
     if (inp && typeof inp.focus === 'function') inp.focus();
   }
@@ -670,8 +686,12 @@
   async function selectSession(sid, opts) {
     if (!sid) return;
     const options = (opts && typeof opts === 'object') ? opts : {};
+    state.deferredSessionHydrateId = null;
     const prevSid = state.currentSessionId;
     const switching = prevSid !== sid || Boolean(state.draft) || Boolean(state.currentSession && state.currentSession.id !== sid);
+    if (prevSid && typeof AceLab.saveChatScrollState === 'function') {
+      AceLab.saveChatScrollState(prevSid, el('chat-scroll'));
+    }
     AceLab.syncActiveComposerToState();
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
@@ -680,6 +700,11 @@
     }
     state.draft = null;
     state.currentSessionId = sid;
+    if (isPhoneViewport() && state.view === 'sessions' && typeof AceLab.switchView === 'function') {
+      // Switch to chat immediately so the phone transition feels instant and the
+      // route push below produces exactly one history entry (#sessions -> #chat/<sid>).
+      AceLab.switchView('chat', { skipHash: true });
+    }
     if (
       !options.fromPopState &&
       !options.skipHistory &&
@@ -727,6 +752,12 @@
     if (seq !== state.sessionLoadSeq || state.draft || state.currentSessionId !== sid) return;
 
     state.currentSession = data.session || null;
+    // Persist the last chat target only after the session load succeeded, so a
+    // missing/404 deep link never overwrites a valid prior target.
+    if (state.currentSession && typeof AceLab.saveLastChatTarget === 'function') {
+      AceLab.saveLastChatTarget('session', sid);
+    }
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
     if (state.currentSession && (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec')) {
       const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(sid));
       const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
@@ -797,6 +828,7 @@
 
     renderSidebar();
     AceLab.renderChatView();
+    if (typeof AceLab.syncDocumentTitle === 'function') AceLab.syncDocumentTitle();
     if (typeof AceLab.resetFileViewerForSession === 'function') {
       AceLab.resetFileViewerForSession();
     }
@@ -832,7 +864,18 @@
 
     if (seq !== state.sessionLoadSeq || state.draft || state.currentSessionId !== sid) return;
     const scrollEl = el('chat-scroll');
-    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+    if (scrollEl) {
+      const savedScroll = (options.fromPopState || options.fromBoot) && typeof AceLab.getSavedChatScrollState === 'function'
+        ? AceLab.getSavedChatScrollState(sid)
+        : null;
+      if (savedScroll && !savedScroll.atBottom && savedScroll.top > 0) {
+        state.pinnedToBottom = false;
+        scrollEl.scrollTop = savedScroll.top;
+        if (typeof AceLab.updateJumpLiveButton === 'function') AceLab.updateJumpLiveButton();
+      } else {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    }
   }
 
   let syncSessionInFlight = null;
@@ -1081,6 +1124,9 @@
 
   async function runSessionSearch() {
     const seq = ++state.searchLoadSeq;
+    if (typeof AceLab.saveProjectFilterToStorage === 'function') {
+      AceLab.saveProjectFilterToStorage(state.projectFilter || 'ALL');
+    }
     const q = state.searchQuery.trim();
     if (!q && !state.includeArchive) {
       state.searchResults = null;
@@ -1656,9 +1702,13 @@
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/handoff`, { method: 'POST', json: {} })
         .then((res) => {
-          AceLab.closeModal();
+          const succ = (res && res.successor_session_id) ? String(res.successor_session_id) : '';
+          // Never deferNav across the awaited bootstrap fetch: the microtask guard
+          // would expire before selectSession pushes (or duplicate an in-flight pop),
+          // so always close normally and pop the modal entry.
+          if (typeof AceLab.closeModal === 'function') AceLab.closeModal();
           showToast(tr('sidebar.handoff_completed_toast', 'Context handoff completed', 'コンテキストの引き継ぎが完了しました'));
-          return AceLab.loadBootstrap(true).then(() => selectSession(res.successor_session_id));
+          return AceLab.loadBootstrap(true).then(() => (succ ? selectSession(succ) : null));
         })
         .catch((err) => showToast(err.message, true));
     },
@@ -1666,15 +1716,27 @@
       deleteSessionByID(state.currentSessionId);
     },
     'flow-open-session': (target) => {
+      const sid = String((target && target.dataset && target.dataset.sid) || '');
+      const alreadyOnTarget = state.view === 'chat' && Boolean(sid) && state.currentSessionId === sid && !state.draft;
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      AceLab.closeModal();
-      AceLab.switchView('chat');
-      selectSession(target.dataset.sid).catch((err) => showToast(err.message, true));
+      if (state.modalKind && typeof AceLab.closeModal === 'function') {
+        if (alreadyOnTarget) AceLab.closeModal();
+        else AceLab.closeModal({ deferNav: true });
+      }
+      AceLab.switchView('chat', { skipHash: true });
+      // On the already-active session the plain closeModal() pop is in flight, so
+      // skipHistory keeps selectSession from synchronously pushing over history.back().
+      selectSession(sid, alreadyOnTarget ? { skipHistory: true } : undefined).catch((err) => showToast(err.message, true));
     },
     'palette-select-session': (target) => {
-      AceLab.closeModal();
-      AceLab.switchView('chat');
-      selectSession(target.dataset.sid).catch((err) => showToast(err.message, true));
+      const sid = String((target && target.dataset && target.dataset.sid) || '');
+      const alreadyOnTarget = state.view === 'chat' && Boolean(sid) && state.currentSessionId === sid && !state.draft;
+      if (state.modalKind && typeof AceLab.closeModal === 'function') {
+        if (alreadyOnTarget) AceLab.closeModal();
+        else AceLab.closeModal({ deferNav: true });
+      }
+      AceLab.switchView('chat', { skipHash: true });
+      selectSession(sid, alreadyOnTarget ? { skipHistory: true } : undefined).catch((err) => showToast(err.message, true));
     },
     'load-older-events': () => {
       loadOlderSessionEvents();

@@ -62,6 +62,82 @@
   let lastAppliedHash = '';
   let routeApplySeq = 0;
   let missingSwarmFallbackSeq = 0;
+  let historyEntrySeq = 0;
+  let currentHistoryEntry = null;
+  let pendingOverlayPop = null;
+  let replaceNextRoutePush = false;
+  let deferNavSeq = 0;
+  let overlayPopSeq = 0;
+  // Grace window for history.back() to emit popstate before we reconcile manually.
+  const OVERLAY_POP_FALLBACK_MS = 120;
+  const PERSISTED_MODAL_ROUTE_KINDS = new Set([
+    'palette', 'search', 'projects', 'shortcuts', 'rewind', 'flow-create', 'new-session'
+  ]);
+  const VALID_OVERLAY_ROUTE_KINDS = new Set(['modal', 'file', 'side', 'inspector', 'popover']);
+  // Explicit allowlist of data-action controls that genuinely change route or open
+  // another tracked overlay; any other action (copy/stop/send/toggle) is non-navigating.
+  const NAVIGATING_CLICK_ACTIONS = new Set([
+    'more-nav-select', 'open-flow', 'open-swarm-view', 'flow-open-session',
+    'palette-select-session', 'ctx-open-session', 'open-projects-modal',
+    'open-flow-create', 'open-rewind', 'toggle-files', 'toggle-side-session',
+    'open-lightbox', 'swarm-select-run', 'open-session-file', 'inspect-flow-node'
+  ]);
+
+  function isPersistedModalRoute(kind) {
+    const k = String(kind || '').trim().toLowerCase();
+    if (!k) return false;
+    return PERSISTED_MODAL_ROUTE_KINDS.has(k);
+  }
+
+  function buildHistoryEntry(hash, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    return {
+      aceRoute: true,
+      id: ++historyEntrySeq,
+      hash: String(hash || ''),
+      overlayKind: o.overlayKind || null,
+      modalKind: o.modalKind || null,
+      ephemeral: Boolean(o.ephemeral),
+      baseHash: typeof o.baseHash === 'string' ? o.baseHash : null
+    };
+  }
+
+  function entryFromEventState(evState, raw) {
+    if (evState && typeof evState === 'object' && evState.aceRoute === true) {
+      const idNum = Number(evState.id);
+      return {
+        aceRoute: true,
+        id: Number.isFinite(idNum) && idNum > 0 ? idNum : ++historyEntrySeq,
+        hash: typeof evState.hash === 'string' ? evState.hash : String(raw || ''),
+        overlayKind: evState.overlayKind || null,
+        modalKind: evState.modalKind || null,
+        ephemeral: Boolean(evState.ephemeral),
+        baseHash: typeof evState.baseHash === 'string' ? evState.baseHash : null
+      };
+    }
+    return {
+      aceRoute: true,
+      id: ++historyEntrySeq,
+      hash: String(raw || ''),
+      overlayKind: null,
+      modalKind: null,
+      ephemeral: false,
+      baseHash: null
+    };
+  }
+
+  function readEventState(evt) {
+    try {
+      const fromEvent = evt && typeof evt === 'object' && evt.state && typeof evt.state === 'object' ? evt.state : null;
+      if (fromEvent) return fromEvent;
+      if (typeof window !== 'undefined' && window && window.history && window.history.state && typeof window.history.state === 'object') {
+        return window.history.state;
+      }
+    } catch (err) {
+      return null;
+    }
+    return null;
+  }
 
   function currentRawHash() {
     try {
@@ -262,15 +338,57 @@
     return r;
   }
 
+  function cancelPendingOverlayPop() {
+    if (!pendingOverlayPop) return;
+    const timer = pendingOverlayPop.timer;
+    pendingOverlayPop = null;
+    if (timer && typeof clearTimeout === 'function') {
+      try { clearTimeout(timer); } catch (err) { /* ignore timer restrictions */ }
+    }
+  }
+
+  // If a deferred overlay close never receives its follow-up navigation, reconcile
+  // the address bar so neither replaceNextRoutePush nor ?modal= can ever stick.
+  // An unconsumed ephemeral entry (e.g. a mobile popover closed by an outside tap on
+  // a non-navigating control) is restored and popped via history.back() instead of
+  // being replaceState'd into a ghost base entry.
+  function scheduleDeferredOverlayReconcile(overlayKind, seq, deferredEntry) {
+    Promise.resolve().then(() => {
+      if (deferNavSeq !== seq) return;
+      if (!replaceNextRoutePush) return;
+      replaceNextRoutePush = false;
+      if (isApplyingHistoryNav || pendingOverlayPop) return;
+      if (
+        deferredEntry &&
+        deferredEntry.ephemeral === true &&
+        typeof deferredEntry.baseHash === 'string' &&
+        deferredEntry.baseHash === buildRouteHash(routeFromState())
+      ) {
+        currentHistoryEntry = deferredEntry;
+        closeOverlayRoute(overlayKind, { replaceOnly: false });
+        return;
+      }
+      closeOverlayRoute(overlayKind, { replaceOnly: true });
+    });
+  }
+
   function syncRoute(opts) {
     const options = opts && typeof opts === 'object' ? opts : {};
     if (options.skipHash || isApplyingHistoryNav) return currentRawHash();
     const routeState = routeFromState();
     if (options.view && VALID_NAV_VIEWS.has(String(options.view))) routeState.view = String(options.view);
-    if (Object.prototype.hasOwnProperty.call(options, 'sessionId')) routeState.sessionId = options.sessionId ? String(options.sessionId) : null;
-    if (Object.prototype.hasOwnProperty.call(options, 'runId')) routeState.runId = options.runId ? String(options.runId) : null;
-    if (Object.prototype.hasOwnProperty.call(options, 'section')) routeState.section = options.section ? String(options.section) : null;
-    if (Object.prototype.hasOwnProperty.call(options, 'modal')) {
+    const hasOpt = (key) => Object.prototype.hasOwnProperty.call(options, key);
+    if (hasOpt('sessionId')) routeState.sessionId = options.sessionId ? String(options.sessionId) : null;
+    if (hasOpt('runId')) routeState.runId = options.runId ? String(options.runId) : null;
+    if (hasOpt('nodeId')) routeState.nodeId = options.nodeId ? String(options.nodeId) : null;
+    if (hasOpt('subtab')) routeState.subtab = options.subtab ? String(options.subtab) : null;
+    if (hasOpt('section')) routeState.section = options.section ? String(options.section) : null;
+    if (hasOpt('profileId')) routeState.profileId = options.profileId ? String(options.profileId) : null;
+    if (hasOpt('filter')) routeState.filter = options.filter ? String(options.filter).toLowerCase() : null;
+    if (hasOpt('tab')) routeState.tab = options.tab ? String(options.tab).toLowerCase() : null;
+    if (hasOpt('file')) routeState.file = options.file ? String(options.file) : null;
+    if (hasOpt('side')) routeState.side = Boolean(options.side);
+    if (hasOpt('modal')) {
       const rawModal = options.modal === null || options.modal === undefined ? '' : String(options.modal).trim().toLowerCase();
       const mapped = rawModal ? String(MODAL_KIND_TO_ROUTE[rawModal] || rawModal).toLowerCase() : '';
       routeState.modal = mapped && SAFE_MODAL_ROUTE_KINDS.has(mapped) ? mapped : null;
@@ -280,25 +398,263 @@
     // Skip only when the address bar and the recorded route already agree;
     // during boot/hash normalization lastAppliedHash is still empty so the
     // browser history entry is written even though location.hash matches.
-    if (nextHash === curHash && lastAppliedHash === nextHash) return nextHash;
+    if (nextHash === curHash && lastAppliedHash === nextHash) {
+      if (replaceNextRoutePush && options.push === true && options.replace !== true) replaceNextRoutePush = false;
+      return nextHash;
+    }
+    syncDocumentTitle();
     try {
       if (typeof window === 'undefined' || !window || !window.history) return nextHash;
       const hist = window.history;
-      const wantPush = options.push === true && options.replace !== true;
+      let wantPush = options.push === true && options.replace !== true;
+      if (wantPush && replaceNextRoutePush) {
+        // A just-closed overlay asked the next navigation to replace its entry in place.
+        wantPush = false;
+        replaceNextRoutePush = false;
+      }
+      const entry = buildHistoryEntry(nextHash, {
+        overlayKind: hasOpt('overlayKind') ? options.overlayKind : null,
+        modalKind: hasOpt('modalKind') ? options.modalKind : null,
+        baseHash: hasOpt('baseHash') ? options.baseHash : null
+      });
+      // Any fresh history write supersedes a pending overlay pop: a stale popstate
+      // must never swallow this newer navigation.
+      cancelPendingOverlayPop();
       if (wantPush && typeof hist.pushState === 'function') {
-        hist.pushState({ aceRoute: true }, '', nextHash);
+        hist.pushState(entry, '', nextHash);
       } else if (typeof hist.replaceState === 'function') {
-        hist.replaceState(null, '', nextHash);
+        hist.replaceState(entry, '', nextHash);
       } else if (typeof hist.pushState === 'function') {
-        hist.pushState({ aceRoute: true }, '', nextHash);
+        hist.pushState(entry, '', nextHash);
       } else {
         return nextHash;
       }
+      currentHistoryEntry = entry;
       lastAppliedHash = nextHash;
     } catch (err) {
       // Ignore history restrictions in headless or restricted environments.
     }
     return nextHash;
+  }
+
+  function pushOverlayRoute(kind, opts) {
+    const overlayKind = String(kind || '');
+    if (!VALID_OVERLAY_ROUTE_KINDS.has(overlayKind)) return;
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (isApplyingHistoryNav || options.fromPopState === true || options.skipHistory === true) return;
+    const curHash = currentRawHash();
+    const modalKind = options.modalKind ? String(options.modalKind) : null;
+    const ephemeral = options.ephemeral === true || overlayKind === 'popover';
+    if (ephemeral) {
+      const prev = currentHistoryEntry;
+      if (
+        prev &&
+        prev.aceRoute &&
+        prev.ephemeral &&
+        prev.overlayKind === overlayKind &&
+        (prev.modalKind || null) === modalKind &&
+        prev.hash === curHash
+      ) {
+        return;
+      }
+      try {
+        if (typeof window === 'undefined' || !window || !window.history) return;
+        const hist = window.history;
+        const consumingDefer = replaceNextRoutePush && !isApplyingHistoryNav;
+        const replacingEntry = Boolean(
+          consumingDefer ||
+          (prev && prev.aceRoute && prev.ephemeral && prev.overlayKind === overlayKind && prev.hash === curHash)
+        );
+        if (replacingEntry && typeof hist.replaceState !== 'function' && typeof hist.pushState !== 'function') return;
+        if (!replacingEntry && typeof hist.pushState !== 'function') return;
+        let entryHash = curHash;
+        let baseHash = (prev && prev.aceRoute && prev.ephemeral && prev.baseHash) ? prev.baseHash : curHash;
+        if (consumingDefer) {
+          // A deferred overlay close left its params in the URL: rewrite the entry we
+          // are replacing to the clean canonical route so ?modal= never lingers.
+          replaceNextRoutePush = false;
+          const clean = buildRouteHash(routeFromState());
+          entryHash = clean;
+          baseHash = clean;
+        }
+        cancelPendingOverlayPop();
+        const entry = buildHistoryEntry(entryHash, {
+          overlayKind,
+          modalKind,
+          ephemeral: true,
+          baseHash
+        });
+        // Ephemeral overlays keep the URL hash unchanged so reload never restores
+        // a broken lightbox/popover, yet Browser Back still closes them cleanly.
+        if (replacingEntry && typeof hist.replaceState === 'function') {
+          hist.replaceState(entry, '', entryHash);
+        } else {
+          hist.pushState(entry, '', entryHash);
+        }
+        currentHistoryEntry = entry;
+      } catch (err) {
+        // Ignore history restrictions in headless or restricted environments.
+      }
+      return;
+    }
+    const patch = {};
+    if (overlayKind === 'modal' && modalKind) patch.modal = modalKind;
+    if (overlayKind === 'file') {
+      patch.file = options.file !== undefined
+        ? options.file
+        : (state.fileCurrent && state.fileCurrent.path ? String(state.fileCurrent.path) : null);
+    }
+    if (overlayKind === 'side') {
+      patch.side = options.side !== undefined ? Boolean(options.side) : true;
+    }
+    if (overlayKind === 'inspector') {
+      if (options.runId !== undefined) patch.runId = options.runId;
+      if (options.nodeId !== undefined) patch.nodeId = options.nodeId;
+    }
+    if (options.patch && typeof options.patch === 'object') Object.assign(patch, options.patch);
+    // Switching between overlays of the same kind (palette -> projects, file A -> file B,
+    // node-1 -> node-2) must replace the existing overlay entry in place while preserving
+    // the original non-overlay baseHash, so closing lands on the clean base URL.
+    const prevEntry = currentHistoryEntry;
+    const replacingSameKind = Boolean(
+      prevEntry && prevEntry.aceRoute && prevEntry.overlayKind === overlayKind && prevEntry.hash === curHash
+    );
+    const baseHash = replacingSameKind && typeof prevEntry.baseHash === 'string' && prevEntry.baseHash
+      ? prevEntry.baseHash
+      : curHash;
+    syncRoute(Object.assign({
+      push: !replacingSameKind,
+      replace: replacingSameKind,
+      overlayKind,
+      modalKind,
+      baseHash
+    }, patch));
+  }
+
+  function closeOverlayRoute(kind, opts) {
+    const overlayKind = String(kind || '');
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (isApplyingHistoryNav || options.fromPopState === true || options.skipHistory === true) return;
+    if (options.deferNav === true) {
+      // The caller is immediately navigating to another route: mark the next push so it
+      // replaces this overlay entry in place instead of stacking a ghost entry.
+      const seq = ++deferNavSeq;
+      replaceNextRoutePush = true;
+      const curDeferred = currentHistoryEntry;
+      const deferredEntry = (curDeferred && curDeferred.aceRoute && curDeferred.overlayKind === overlayKind)
+        ? Object.assign({}, curDeferred)
+        : null;
+      if (curDeferred && curDeferred.aceRoute) {
+        curDeferred.overlayKind = null;
+        curDeferred.modalKind = null;
+        curDeferred.ephemeral = false;
+        curDeferred.baseHash = null;
+      }
+      scheduleDeferredOverlayReconcile(overlayKind, seq, deferredEntry);
+      return;
+    }
+    const cur = currentHistoryEntry;
+    // Only pop when history.back() is guaranteed to land on the exact post-close
+    // clean URL; otherwise replace in place so URL and state can never diverge.
+    const cleanHash = buildRouteHash(routeFromState());
+    const hist = (typeof window !== 'undefined' && window && window.history) ? window.history : null;
+    const histLen = hist && typeof hist.length === 'number' ? hist.length : null;
+    const canBack = Boolean(
+      cur && cur.aceRoute && options.replaceOnly !== true &&
+      cur.overlayKind === overlayKind &&
+      typeof cur.baseHash === 'string' && cur.baseHash === cleanHash &&
+      hist && typeof hist.back === 'function' &&
+      histLen !== 1
+    );
+    if (canBack) {
+      const targetHash = cur.baseHash;
+      const popSeq = ++overlayPopSeq;
+      cancelPendingOverlayPop();
+      pendingOverlayPop = {
+        popSeq,
+        targetHash,
+        overlayKind,
+        modalKind: cur.modalKind || null,
+        timer: null
+      };
+      if (typeof setTimeout === 'function') {
+        try {
+          pendingOverlayPop.timer = setTimeout(() => {
+            if (!pendingOverlayPop || pendingOverlayPop.popSeq !== popSeq) return;
+            cancelPendingOverlayPop();
+            if (isApplyingHistoryNav) return;
+            syncRoute({ replace: true, ...(overlayKind === 'modal' ? { modal: null } : {}) });
+          }, OVERLAY_POP_FALLBACK_MS);
+        } catch (err) {
+          // Ignore timer restrictions; history.back() still runs below.
+        }
+      }
+      currentHistoryEntry = {
+        aceRoute: true,
+        id: cur.id - 1,
+        hash: targetHash,
+        overlayKind: null,
+        modalKind: null,
+        ephemeral: false,
+        baseHash: null
+      };
+      try {
+        window.history.back();
+      } catch (err) {
+        cancelPendingOverlayPop();
+        syncRoute({ replace: true, ...(overlayKind === 'modal' ? { modal: null } : {}) });
+      }
+      return;
+    }
+    cancelPendingOverlayPop();
+    syncRoute({ replace: true, ...(overlayKind === 'modal' ? { modal: null } : {}) });
+  }
+
+  function syncDocumentTitle() {
+    try {
+      if (typeof document === 'undefined' || !document) return;
+      const base = 'Ace Lab';
+      const view = String(state.view || 'chat');
+      let label = '';
+      if (view === 'sessions') {
+        label = tr('nav.sessions', 'Sessions', 'セッション');
+      } else if (view === 'chat') {
+        const sess = typeof activeSessionObj === 'function' ? activeSessionObj() : (state.currentSession || null);
+        const sessTitle = sess && sess.title ? String(sess.title).trim() : '';
+        if (sessTitle) label = sessTitle;
+        else if (state.draft) label = tr('chat.new_draft', 'New draft', '新しい下書き');
+        else label = tr('nav.chat', 'Chat', 'チャット');
+      } else if (view === 'flow') {
+        const runId = state.focusedRunId || state.selectedRunId || state.currentFlowId || '';
+        const run = (runId && state.flowsByID && state.flowsByID[runId]) ||
+          (state.currentFlow && state.currentFlow.title ? state.currentFlow : null);
+        const runTitle = run && run.title ? String(run.title).trim() : '';
+        const flowLabel = tr('nav.flow_dag', 'Flow DAG', 'Flow DAG');
+        label = runTitle ? `${runTitle} · ${flowLabel}` : flowLabel;
+      } else if (view === 'swarm') {
+        const swarmTitle = state.currentSwarm && state.currentSwarm.title ? String(state.currentSwarm.title).trim() : '';
+        const swarmLabel = tr('nav.swarm', 'Swarm', 'スウォーム');
+        label = swarmTitle ? `${swarmTitle} · ${swarmLabel}` : swarmLabel;
+      } else if (view === 'tasks') {
+        label = tr('nav.scheduled_tasks', 'Scheduled Tasks', '定期タスク');
+      } else if (view === 'knowledge') {
+        label = tr('nav.knowledge', 'Knowledge', 'ナレッジ');
+      } else if (view === 'profiles') {
+        const profileLabel = tr('nav.profiles', 'Profiles', 'プロファイル');
+        const pd = state.profilesData;
+        const list = pd && Array.isArray(pd.profiles) ? pd.profiles : [];
+        const sel = state.selectedProfileId ? list.find((p) => p && p.profile_id === state.selectedProfileId) : null;
+        const profName = sel ? String(sel.name || sel.display_name || sel.profile_id || '').trim() : '';
+        label = profName ? `${profName} · ${profileLabel}` : profileLabel;
+      } else if (view === 'settings') {
+        label = tr('nav.settings', 'Settings', '設定');
+      } else {
+        label = tr('nav.chat', 'Chat', 'チャット');
+      }
+      document.title = label ? `${label} · ${base}` : base;
+    } catch (err) {
+      // Ignore document environments without title support.
+    }
   }
 
   function applyRouteOverlays(route) {
@@ -451,14 +807,35 @@
       });
     }
     if (view === 'flow' && route.runId && typeof AceLab.loadFlow === 'function') {
+      const onFlowRoute = () => routeSeq === routeApplySeq && state.view === 'flow';
       Promise.resolve(AceLab.loadFlow(route.runId)).then(() => {
+        if (!onFlowRoute()) return;
         if (route.nodeId && typeof AceLab.hydrateSelectedFlowNode === 'function') AceLab.hydrateSelectedFlowNode();
         if (typeof AceLab.panToFlowRun === 'function') AceLab.panToFlowRun(route.runId);
-      }).catch(() => {});
+      }).catch((err) => {
+        if (!onFlowRoute()) return;
+        const status = Number(err && err.status);
+        const message = String((err && err.message) || '');
+        if (status !== 404 && !/not\s*found/i.test(message)) return;
+        state.pendingOpenFlowRunId = null;
+        state.focusedRunId = null;
+        state.currentFlowId = null;
+        state.selectedRunId = null;
+        state.selectedNodeId = null;
+        showToast(tr(
+          'route.flow_missing_toast',
+          'That flow run is no longer available.',
+          'そのフロー実行は見つかりません。'
+        ), true);
+        if (typeof AceLab.renderFlowView === 'function') AceLab.renderFlowView();
+        syncRoute({ view: 'flow', runId: null, nodeId: null, replace: true });
+      });
     }
     const chatRouteSid = view === 'chat' ? (state.routeSessionId || null) : null;
     if (view === 'chat' && chatRouteSid && chatRouteSid !== state.currentSessionId && typeof AceLab.selectSession === 'function') {
+      const onChatRoute = () => routeSeq === routeApplySeq && state.view === 'chat';
       Promise.resolve(AceLab.selectSession(chatRouteSid, { fromPopState: true, skipHistory: true })).catch(() => {
+        if (!onChatRoute()) return;
         showToast(tr(
           'route.session_missing_toast',
           'That session is no longer available — opened the most recent one instead.',
@@ -471,6 +848,7 @@
           Promise.resolve(AceLab.selectSession(state.routeSessionId, { fromPopState: true, skipHistory: true }))
             .catch(() => {})
             .then(() => {
+              if (!onChatRoute()) return;
               state.routeSessionId = state.currentSessionId || state.routeSessionId;
               syncRoute({ view: 'chat', sessionId: state.routeSessionId, replace: true });
             });
@@ -480,7 +858,9 @@
       });
     } else if (view === 'chat' && route.sessionId && state.routeSessionId !== route.sessionId && state.routeSessionId) {
       // Missing deep-link session already recovered to a live fallback: replace the URL.
+      const onChatRoute = () => routeSeq === routeApplySeq && state.view === 'chat';
       Promise.resolve().then(() => {
+        if (!onChatRoute()) return;
         syncRoute({ view: 'chat', sessionId: state.routeSessionId, replace: true });
       });
     }
@@ -532,9 +912,10 @@
     return route;
   }
 
-  function handlePopState() {
+  function handlePopState(evt) {
     if (isApplyingHistoryNav) return;
     const raw = currentRawHash();
+    const evState = readEventState(evt);
     const route = parseRouteFromHash(raw);
     // Fail closed behind the 401 auth gate: remember the navigated route so login
     // replays it instead of clobbering the auth modal or navigating views.
@@ -542,15 +923,82 @@
       state.pendingBootRoute = route;
       return;
     }
-    if (raw && raw === lastAppliedHash) return;
+    // Overlay close via history.back(): the base entry is already restored, so never
+    // re-run applyRoute (no wasted refetch or scroll jump).
+    if (pendingOverlayPop) {
+      const target = String(pendingOverlayPop.targetHash || '');
+      const matchesBase = raw === target || (raw === '' && target === '#chat') || (raw === '#chat' && target === '');
+      cancelPendingOverlayPop();
+      if (matchesBase) {
+        lastAppliedHash = raw;
+        if (evState && evState.aceRoute) {
+          currentHistoryEntry = entryFromEventState(evState, raw);
+        } else if (!currentHistoryEntry || currentHistoryEntry.overlayKind) {
+          currentHistoryEntry = {
+            aceRoute: true,
+            id: currentHistoryEntry && Number.isFinite(Number(currentHistoryEntry.id)) ? Number(currentHistoryEntry.id) : ++historyEntrySeq,
+            hash: raw,
+            overlayKind: null,
+            modalKind: null,
+            ephemeral: false,
+            baseHash: null
+          };
+        }
+        syncDocumentTitle();
+        return;
+      }
+    }
+    const ephemeralModalOpen = Boolean(
+      state.modalKind && state.modalKind !== 'auth' && !isPersistedModalRoute(state.modalKind)
+    );
+    const ephemeralPopoverOpen = Boolean(
+      state.popover && currentHistoryEntry && currentHistoryEntry.overlayKind === 'popover'
+    );
+    const hasOpenEphemeralOverlay = ephemeralModalOpen || ephemeralPopoverOpen;
+    const poppedEphemeral = Boolean(evState && evState.aceRoute && evState.ephemeral);
+    if (hasOpenEphemeralOverlay && !poppedEphemeral) {
+      isApplyingHistoryNav = true;
+      try {
+        if (ephemeralModalOpen && typeof AceLab.closeModal === 'function') {
+          AceLab.closeModal({ fromPopState: true });
+        }
+        if (ephemeralPopoverOpen && typeof AceLab.closePopover === 'function') {
+          AceLab.closePopover(false);
+        }
+      } finally {
+        isApplyingHistoryNav = false;
+      }
+      lastAppliedHash = raw;
+      currentHistoryEntry = entryFromEventState(evState, raw);
+      syncDocumentTitle();
+      return;
+    }
+    if (hasOpenEphemeralOverlay && poppedEphemeral) {
+      // Back/Forward between ephemeral overlay entries: keep the overlay as-is.
+      lastAppliedHash = raw;
+      currentHistoryEntry = entryFromEventState(evState, raw);
+      return;
+    }
+    if (raw === lastAppliedHash && !hasOpenEphemeralOverlay) {
+      if (!evState || !currentHistoryEntry || !evState.id || String(evState.id) === String(currentHistoryEntry.id)) {
+        return;
+      }
+    }
     isApplyingHistoryNav = true;
     try {
       lastAppliedHash = raw;
+      currentHistoryEntry = entryFromEventState(evState, raw);
       applyRoute(route, { fromPopState: true });
     } finally {
       isApplyingHistoryNav = false;
     }
-    syncRoute({ replace: true });
+    // Normalize the URL only when the canonical hash differs from the address bar
+    // so we never clobber the popped history entry state unnecessarily.
+    const canonical = buildRouteHash(routeFromState());
+    if (canonical !== raw) {
+      syncRoute({ replace: true });
+    }
+    syncDocumentTitle();
   }
 
   function applyPendingBootRoute() {
@@ -567,42 +1015,9 @@
     return true;
   }
 
-  // Overlay route sync semantics: opening an overlay pushes a history entry while
-  // closing one replaces the current entry, so Back never re-opens a closed overlay.
-  function isOverlayCloseCall(name, wasFileDrawerOpen, wasSideOpen) {
-    if (name === 'closeModal') return true;
-    if (name === 'closeFileDrawer') return true;
-    if (name === 'closeSideSession') return true;
-    if (name === 'toggleFileDrawer') return Boolean(wasFileDrawerOpen) && !state.filePanelOpen;
-    if (name === 'toggleSideSession') return Boolean(wasSideOpen) && !state.sideSessionOpen;
-    return false;
-  }
-
+  // Overlay modules call AceLab.pushOverlayRoute / AceLab.closeOverlayRoute directly;
+  // installOverlayRouteHooks only owns the bootstrap replay and popstate listeners.
   function installOverlayRouteHooks() {
-    const names = ['openModal', 'closeModal', 'openSessionFile', 'toggleFileDrawer', 'closeFileDrawer', 'openSideSession', 'closeSideSession', 'toggleSideSession'];
-    for (const name of names) {
-      const orig = AceLab[name];
-      if (typeof orig !== 'function' || orig.__aceRouteHook === true) continue;
-      const wrapped = function wrappedOverlayRouteHook(...args) {
-        const fromPopState = args.some((a) => a && typeof a === 'object' && a.fromPopState === true);
-        const prevModalKind = state.modalKind;
-        const prevFileOpen = Boolean(state.filePanelOpen);
-        const prevSideOpen = Boolean(state.sideSessionOpen);
-        const result = orig.apply(this, args);
-        const isAuthOpen = name === 'openModal' && String(args[0] || '') === 'auth';
-        const isAuthClose = name === 'closeModal' && prevModalKind === 'auth';
-        if (!isApplyingHistoryNav && !fromPopState && !isAuthOpen && !isAuthClose) {
-          if (isOverlayCloseCall(name, prevFileOpen, prevSideOpen)) {
-            syncRoute({ replace: true });
-          } else {
-            syncRoute({ push: true });
-          }
-        }
-        return result;
-      };
-      wrapped.__aceRouteHook = true;
-      AceLab[name] = wrapped;
-    }
     const origBootstrap = AceLab.loadBootstrap;
     if (typeof origBootstrap === 'function' && origBootstrap.__aceRouteBoot !== true) {
       const wrappedBootstrap = function wrappedBootstrapLoad(...args) {
@@ -643,11 +1058,21 @@
     return Promise.resolve(null);
   }
 
+  function viewScrollEl(v) {
+    if (v === 'chat') return el('chat-scroll');
+    if (v === 'flow') return el('dag-canvas');
+    if (v === 'sessions') return el('view-sessions');
+    return el(`view-${v}`);
+  }
+
   function switchView(v, opts) {
     if (v === 'ops' && AceLab.views && AceLab.views.tasks) v = 'tasks';
     const options = opts && typeof opts === 'object' ? opts : {};
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     const prevView = state.view;
+    if (prevView && prevView !== v && typeof AceLab.saveViewScrollState === 'function') {
+      AceLab.saveViewScrollState(prevView, viewScrollEl(prevView));
+    }
     if (prevView === 'settings' && v !== 'settings') {
       if (typeof AceLab.disarmSettingsReset === 'function') AceLab.disarmSettingsReset();
     }
@@ -696,6 +1121,7 @@
     if (moreBtn) {
       moreBtn.classList.toggle('active', v === 'swarm' || v === 'knowledge' || v === 'profiles' || v === 'settings');
     }
+    syncDocumentTitle();
     if (v === 'settings' && options.section) {
       const routeSec = normalizeSettingsSection(options.section);
       if (routeSec && VALID_SETTINGS_SECTIONS.has(routeSec)) state.routeSettingsSection = routeSec;
@@ -706,6 +1132,40 @@
     }
     if (v === 'profiles' && options.profilesSubtab) {
       state.profilesSubtab = options.profilesSubtab === 'engines' ? 'engines' : 'profiles';
+    }
+    if (
+      v === 'chat' && state.deferredSessionHydrateId &&
+      state.currentSessionId === state.deferredSessionHydrateId &&
+      !state.draft && typeof AceLab.selectSession === 'function'
+    ) {
+      // Lazily hydrate the session seeded at non-chat boot (events were never fetched).
+      const hydrateId = state.deferredSessionHydrateId;
+      state.deferredSessionHydrateId = null;
+      try {
+        Promise.resolve(AceLab.selectSession(hydrateId, { fromBoot: true, skipHistory: true })).catch(() => {});
+      } catch (err) {
+        // Ignore hydration errors here; chat view still renders an empty state.
+      }
+    }
+    if (
+      v === 'chat' && !state.currentSessionId && !state.draft &&
+      !options.fromPopState && !options.boot && !options.skipHash
+    ) {
+      // Lazily restore the previous chat target when entering chat from a non-chat boot.
+      const visible = typeof AceLab.visibleSessionsFlat === 'function' ? AceLab.visibleSessionsFlat() : [];
+      if (visible.length > 0 && visible[0] && visible[0].id && typeof AceLab.selectSession === 'function') {
+        const lastTarget = typeof AceLab.loadLastChatTarget === 'function' ? AceLab.loadLastChatTarget() : null;
+        let pickId = String(visible[0].id);
+        if (lastTarget && lastTarget.kind === 'session' && visible.some((s) => s && s.id === lastTarget.id)) {
+          pickId = String(lastTarget.id);
+        }
+        state.routeSessionId = pickId;
+        try {
+          Promise.resolve(AceLab.selectSession(pickId)).catch(() => {});
+        } catch (err) {
+          // Ignore selection errors here; chat view still renders an empty state.
+        }
+      }
     }
     if (!options.skipHash) {
       if (options.fromPopState) {
@@ -743,6 +1203,8 @@
           AceLab.scrollToSettingsSection(normScrollSec);
         }
       }
+    } else if (prevView !== v && v !== 'chat' && v !== 'flow' && typeof AceLab.restoreViewScrollState === 'function') {
+      AceLab.restoreViewScrollState(v, viewScrollEl(v));
     }
   }
 
@@ -774,6 +1236,28 @@
     if (typeof AceLab.renderFlowView === 'function') {
       AceLab.renderFlowView();
     }
+    closeOverlayRoute('inspector');
+  }
+
+  let chatScrollSaveTimer = null;
+
+  function saveCurrentChatScroll() {
+    if (typeof AceLab.saveChatScrollState !== 'function') return;
+    const sc = el('chat-scroll');
+    if (!sc) return;
+    if (state.currentSessionId) {
+      AceLab.saveChatScrollState(state.currentSessionId, sc);
+    } else if (state.draft && state.draft.id) {
+      AceLab.saveChatScrollState(state.draft.id, sc);
+    }
+  }
+
+  function scheduleChatScrollSave() {
+    if (chatScrollSaveTimer) return;
+    chatScrollSaveTimer = setTimeout(() => {
+      chatScrollSaveTimer = null;
+      saveCurrentChatScroll();
+    }, 250);
   }
 
   function wireEvents() {
@@ -794,7 +1278,33 @@
       let dismissedPopover = false;
       const popHost = el('popover-host');
       if (state.popover && popHost && !popHost.hidden && !closest('#popover-host') && !targetInsideAnchor(target, state.popover.anchorEl)) {
-        AceLab.closePopover(false);
+        // Tapping a navigation target outside the popover must not race an async
+        // history.back() against the synchronous switchView/selectSession below.
+        // Only clicks that genuinely change route or open another tracked overlay
+        // defer the pop; non-navigating controls (copy/stop/send, same-view nav)
+        // close normally and pop the ephemeral entry via history.back().
+        let willClickNavigate = false;
+        const popNavBtn = closest('.rail-btn, .bnav-btn');
+        if (popNavBtn && popNavBtn.dataset && popNavBtn.dataset.view) {
+          willClickNavigate = String(popNavBtn.dataset.view) !== String(state.view || '');
+        }
+        if (!willClickNavigate) {
+          const popSessRow = closest('.sess-row');
+          if (popSessRow && popSessRow.dataset && popSessRow.dataset.sid && !closest('#inline-rename-in')) {
+            willClickNavigate = (
+              state.view !== 'chat' ||
+              String(popSessRow.dataset.sid) !== String(state.currentSessionId || '') ||
+              Boolean(state.draft)
+            );
+          }
+        }
+        if (!willClickNavigate) {
+          const popActEl = closest('[data-action]');
+          const popAct = popActEl && popActEl.dataset ? String(popActEl.dataset.action || '') : '';
+          willClickNavigate = Boolean(popAct && NAVIGATING_CLICK_ACTIONS.has(popAct));
+        }
+        if (willClickNavigate) AceLab.closePopover(false, { deferNav: true });
+        else AceLab.closePopover(false);
         dismissedPopover = true;
       }
 
@@ -815,7 +1325,6 @@
       const actionTarget = closest('[data-action]');
       if (actionTarget) {
         handleActionClick(actionTarget, evt);
-        if (!isApplyingHistoryNav) syncRoute({ push: true });
         return;
       }
 
@@ -927,7 +1436,14 @@
         if (typeof evt.preventDefault === 'function') evt.preventDefault();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
         if (state.modalKind && typeof AceLab.closeModal === 'function') {
-          AceLab.closeModal();
+          if (state.view === 'settings') {
+            // Same-view jump: closeModal() pops ?modal= asynchronously, so the
+            // re-activation must never synchronously pushState on top of it.
+            AceLab.closeModal();
+            switchView('settings', { skipHash: true });
+            return;
+          }
+          AceLab.closeModal({ deferNav: true });
         }
         switchView('settings');
         return;
@@ -1009,6 +1525,7 @@
         if (code) {
           evt.preventDefault();
           state.projectFilter = code;
+          if (typeof AceLab.saveProjectFilterToStorage === 'function') AceLab.saveProjectFilterToStorage(code);
           AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
           showToast(tr(
             'shortcut.project_toast',
@@ -1125,6 +1642,7 @@
       }
       if (evt.target.id === 'project-filter' || (evt.target.dataset && evt.target.dataset.phoneFilter === '1')) {
         state.projectFilter = evt.target.value || 'ALL';
+        if (typeof AceLab.saveProjectFilterToStorage === 'function') AceLab.saveProjectFilterToStorage(state.projectFilter);
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         return;
       }
@@ -1170,6 +1688,7 @@
     });
     wireStatic('chat-scroll', 'scroll', () => {
       AceLab.updateScrollPinState();
+      scheduleChatScrollSave();
     });
     wireStatic('jump-live-btn', 'click', () => {
       state.pinnedToBottom = true;
@@ -1323,8 +1842,12 @@
       if (typeof AceLab.handleFlowViewportResize === 'function') {
         AceLab.handleFlowViewportResize();
       }
+      if (state.view === 'sessions' && !isPhoneViewport()) {
+        switchView('chat', { boot: true });
+      }
     });
     window.addEventListener('beforeunload', () => {
+      saveCurrentChatScroll();
       if (typeof AceLab.syncActiveComposerToState === 'function') {
         AceLab.syncActiveComposerToState({ immediate: true, keepalive: true });
       }
@@ -1333,6 +1856,7 @@
       }
     });
     window.addEventListener('pagehide', () => {
+      saveCurrentChatScroll();
       if (typeof AceLab.flushPendingDraftSync === 'function') {
         AceLab.flushPendingDraftSync(true);
       }
@@ -1369,8 +1893,16 @@
     },
     'more-nav-select': (target) => {
       const nextView = String((target && target.dataset && target.dataset.view) || '').trim();
-      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      if (VALID_NAV_VIEWS.has(nextView)) {
+      const canNav = VALID_NAV_VIEWS.has(nextView);
+      const sameView = canNav && nextView === state.view;
+      if (typeof AceLab.closePopover === 'function') {
+        // Navigating to a different view replaces the ephemeral popover entry in
+        // place (deferNav) instead of racing an async history.back() against
+        // switchView; selecting the current view just pops the popover cleanly.
+        if (canNav && !sameView) AceLab.closePopover(false, { deferNav: true });
+        else AceLab.closePopover(false);
+      }
+      if (canNav && !sameView) {
         switchView(nextView);
       }
     }
@@ -1465,6 +1997,13 @@
   AceLab.registerActions(missingSwarmActions);
 
   async function init() {
+    try {
+      if (typeof window !== 'undefined' && window && window.history) {
+        window.history.scrollRestoration = 'manual';
+      }
+    } catch (err) {
+      // Ignore history restrictions in headless or restricted environments.
+    }
     if (AceLab.views && AceLab.views.swarm && !AceLab.views.swarm.el) {
       AceLab.views.swarm.el = el('view-swarm');
     }
@@ -1478,6 +2017,27 @@
     const hasRawBootHash = rawBootHash !== '' && rawBootHash !== '#';
     state.bootRoute = bootRoute.explicit ? bootRoute : null;
     state.pendingBootRoute = (bootRoute.explicit || hasRawBootHash) ? bootRoute : null;
+    // Paint the boot view chrome before the bootstrap fetch resolves so reloading a
+    // deep link never flashes the chat view first.
+    {
+      const bootView = VALID_NAV_VIEWS.has(String(bootRoute.view || '')) ? String(bootRoute.view) : 'chat';
+      state.view = bootView;
+      try {
+        document.querySelectorAll('.view').forEach((node) => {
+          node.classList.toggle('active', node.id === `view-${bootView}`);
+        });
+        document.querySelectorAll('.rail-btn, .bnav-btn').forEach((btn) => {
+          btn.classList.toggle('active', btn.dataset.view === bootView);
+        });
+        const bootMoreBtn = el('bnav-more-btn');
+        if (bootMoreBtn) {
+          bootMoreBtn.classList.toggle('active', bootView === 'swarm' || bootView === 'knowledge' || bootView === 'profiles' || bootView === 'settings');
+        }
+      } catch (err) {
+        // Ignore partial DOM environments.
+      }
+      syncDocumentTitle();
+    }
     if (bootRoute.section) {
       state.routeSettingsSection = bootRoute.section;
       state.settingsSection = bootRoute.section;
@@ -1544,6 +2104,10 @@
     parseBootViewFromHash,
     buildRouteHash,
     syncRoute,
+    pushOverlayRoute,
+    closeOverlayRoute,
+    isPersistedModalRoute,
+    syncDocumentTitle,
     handlePopState,
     applyPendingBootRoute,
     switchView,

@@ -1812,8 +1812,11 @@
     if (prev && typeof prev.focus === 'function') {
       try { prev.focus(); } catch (err) { /* ignore detached focus */ }
     }
-    if (!closeOpts.fromPopState && closedKind) {
-      if (typeof AceLab.syncRoute === 'function') {
+    if (!closeOpts.fromPopState && closedKind && closedKind !== 'auth') {
+      // Auth gate closes never touch history: login replays pendingBootRoute.
+      if (typeof AceLab.closeOverlayRoute === 'function') {
+        AceLab.closeOverlayRoute('modal', closeOpts);
+      } else if (typeof AceLab.syncRoute === 'function') {
         AceLab.syncRoute({ push: false, replace: true, modal: null });
       } else if (typeof AceLab.onOverlayClosed === 'function') {
         AceLab.onOverlayClosed('modal');
@@ -2597,7 +2600,12 @@
     closeFlowPickerPopover(false);
     const openOpts = (extra && typeof extra === 'object') ? extra : {};
     const prevModalKind = state.modalKind;
-    const shouldPushRoute = !openOpts.fromPopState && kind !== 'auth' && prevModalKind !== kind && typeof AceLab.syncRoute === 'function';
+    const shouldPushRoute = !openOpts.fromPopState && kind !== 'auth' && prevModalKind !== kind;
+    // Ephemeral modals (lightbox, file-preview) push a throwaway history entry so
+    // Back closes them while Reload never resurrects them.
+    const ephemeral = typeof AceLab.isPersistedModalRoute === 'function'
+      ? !AceLab.isPersistedModalRoute(kind)
+      : (kind === 'lightbox' || kind === 'file-preview');
     if (!prevModalKind && document.activeElement) {
       state.modalPrevFocus = document.activeElement;
     }
@@ -2620,8 +2628,12 @@
     state.modalExtra = extra || null;
     state.stopAllToken = null;
     if (shouldPushRoute) {
-      // modalKind is already assigned so syncRoute/routeFromState agree with ?modal=.
-      AceLab.syncRoute({ push: true, modal: kind });
+      // modalKind is already assigned so route builders agree with ?modal=.
+      if (typeof AceLab.pushOverlayRoute === 'function') {
+        AceLab.pushOverlayRoute('modal', { modalKind: kind, ephemeral });
+      } else if (typeof AceLab.syncRoute === 'function') {
+        AceLab.syncRoute({ push: true, modal: kind });
+      }
     }
     const seq = ++state.modalLoadSeq;
     const box = el('modal-box');
@@ -2692,7 +2704,7 @@
           }
         });
         state.authRequired = false;
-        closeModal();
+        closeModal({ skipHistory: true });
         await AceLab.loadBootstrap(false);
         AceLab.loadOps().catch(() => {});
         if (state.view === 'tasks' && typeof AceLab.loadTasks === 'function') {
@@ -2725,7 +2737,7 @@
         json: { token }
       }).then(async () => {
         state.authRequired = false;
-        closeModal();
+        closeModal({ skipHistory: true });
         await AceLab.loadBootstrap(false);
         AceLab.loadOps().catch(() => {});
         if (state.view === 'tasks' && typeof AceLab.loadTasks === 'function') {
@@ -3001,7 +3013,14 @@
         submittingFlowCreate = false;
         const doneBtn = el('flow-create-submit');
         if (doneBtn) doneBtn.disabled = false;
-        closeModal();
+        // Only defer the overlay pop when this submit actually navigates to another
+        // route; otherwise close normally so ?modal= never lingers and the next
+        // navigation still pushes.
+        const willNavAfterCreate = snapMode !== 'add-nodes' && (
+          state.view !== 'flow' || Boolean(snapSessId && state.view === 'chat')
+        );
+        if (willNavAfterCreate) closeModal({ deferNav: true });
+        else closeModal();
         if (snapConsumedChatPrompt && !snapUsedJSON) {
           const chatInp = el('chat-in');
           if (chatInp && chatInp.value.trim()) {
@@ -3635,41 +3654,60 @@
     },
     'palette-cmd': (target) => {
       const cmd = target.dataset.cmd;
+      const sameView = (v) => String(state.view || '') === v;
+      const closeForNav = (navRequired) => {
+        if (navRequired) closeModal({ deferNav: true });
+        else closeModal();
+      };
+      // Same-view jumps close with a plain closeModal() (async history.back()), so
+      // the switchView re-activation must pass skipHash to never pushState on top.
+      const navOpts = (navRequired, opts) => (
+        navRequired ? opts : Object.assign({}, opts, { skipHash: true })
+      );
       if (cmd === 'new') {
         closeModal();
         AceLab.openNewDropdown(el('new-session-btn'));
       } else if (cmd === 'projects') {
         AceLab.openModal('projects').catch((err) => showToast(err.message, true));
       } else if (cmd === 'files') {
-        closeModal();
-        AceLab.switchView('chat');
+        const nav = !sameView('chat');
+        closeForNav(nav);
+        AceLab.switchView('chat', navOpts(nav));
         if (typeof AceLab.browseSessionDir === 'function') AceLab.browseSessionDir('', state.fileRootId);
       } else if (cmd === 'new-flow') {
         AceLab.openModal('flow-create', { mode: 'create', sourceView: state.view || 'chat' }).catch((err) => showToast(err.message, true));
       } else if (cmd === 'flow') {
-        closeModal();
-        AceLab.switchView('flow');
+        const nav = !sameView('flow');
+        closeForNav(nav);
+        AceLab.switchView('flow', navOpts(nav));
       } else if (cmd === 'tasks') {
-        closeModal();
-        AceLab.switchView('tasks');
+        const nav = !sameView('tasks');
+        closeForNav(nav);
+        AceLab.switchView('tasks', navOpts(nav));
       } else if (cmd === 'knowledge') {
-        closeModal();
-        AceLab.switchView('knowledge');
+        const nav = !sameView('knowledge');
+        closeForNav(nav);
+        AceLab.switchView('knowledge', navOpts(nav));
       } else if (cmd === 'profiles') {
-        closeModal();
-        AceLab.switchView('profiles');
+        const nav = !sameView('profiles');
+        closeForNav(nav);
+        AceLab.switchView('profiles', navOpts(nav));
       } else if (cmd === 'ops') {
-        closeModal();
-        AceLab.switchView('tasks');
+        const nav = !sameView('tasks');
+        closeForNav(nav);
+        AceLab.switchView('tasks', navOpts(nav));
       } else if (cmd === 'settings') {
-        closeModal();
-        AceLab.switchView('settings');
+        const nav = !sameView('settings');
+        closeForNav(nav);
+        AceLab.switchView('settings', navOpts(nav));
       } else if (cmd === 'settings-models' || cmd === 'settings-providers' || cmd === 'settings-plugins' || cmd === 'settings-behavior' || cmd === 'settings-appearance' || cmd === 'settings-runtime' || cmd === 'settings-system') {
         let sec = cmd.slice('settings-'.length);
         if (sec === 'system') sec = 'runtime';
-        closeModal();
+        const curSec = String(state.routeSettingsSection || '').toLowerCase();
+        const nav = !(sameView('settings') && curSec === sec);
+        closeForNav(nav);
         state.settingsSection = sec;
-        AceLab.switchView('settings', { section: sec });
+        AceLab.switchView('settings', navOpts(nav, { section: sec }));
       } else if (cmd === 'models') {
         closeModal();
         AceLab.openModelDropdown(el('model-btn')).catch((err) => showToast(err.message, true));

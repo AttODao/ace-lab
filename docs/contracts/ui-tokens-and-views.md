@@ -510,18 +510,129 @@ pill row. Run selection lives in a single anchored borderless dropdown:
 
 History contract:
 
-- User navigation uses `history.pushState`; boot/hash normalization and fallback use
-  `history.replaceState`. Consecutive identical hashes are never pushed twice (dedup key: the pair
-  of address-bar hash and `lastAppliedHash`).
-- `popstate` and `hashchange` share one handler that restores the route under an
-  `isApplyingHistoryNav` guard, so restoration never pushes a new entry; Back therefore closes
-  `?modal=`, `?file=`, `?side=1` overlays and drawers, and collapses mobile `#chat` back to
-  `#sessions`.
-- Reload boot: the deep link is parsed once before the bootstrap fetch and kept in
-  `state.pendingBootRoute`; the `loadBootstrap` wrapper and the end of `init()` apply it. On a `401`
-  the auth gate keeps `pendingBootRoute` pending and replays it after login completes. If the
-  target session/run no longer exists, the router falls back gracefully and surfaces the localized
-  `route.session_missing_toast` toast.
+- **Structured `history.state` entries**: every SPA write goes through `buildHistoryEntry(hash, opts)`,
+  storing `{ aceRoute: true, id, hash, overlayKind, modalKind, ephemeral, baseHash }` — `aceRoute`
+  marks SPA-owned entries, `id` is a monotonic `historyEntrySeq` counter (`entryFromEventState`
+  preserves a valid existing `id` and mints a fresh one for foreign entries), `overlayKind` is one of
+  `modal` / `file` / `side` / `inspector` / `popover`, `modalKind` records the opened modal or
+  popover kind, `ephemeral` marks throwaway overlay entries, and `baseHash` holds the address-bar
+  hash the overlay was pushed from.
+- **History writes and dedup**: user navigation uses `history.pushState`; boot/hash normalization,
+  fallback recovery, and post-restore cleanup use `history.replaceState` only. `syncRoute` skips the
+  write when the built hash, the address-bar hash, and `lastAppliedHash` already agree, so
+  consecutive identical hashes are never pushed twice (boot normalization still writes an entry
+  while `lastAppliedHash` is empty). `popstate` and `hashchange` share the single `handlePopState`
+  handler that restores the route under an `isApplyingHistoryNav` guard, so restoration never pushes
+  a new entry; an empty-hash or duplicate event pair whose raw hash and `history.state.id` match the
+  last applied entry dedupes to a single apply (`replaceState` only when canonicalization is needed).
+- **Overlay open/close semantics**: `pushOverlayRoute(kind, opts)` writes exactly one entry for a
+  modal (`?modal=<kind>`), file drawer (`?file=<path>`), side session (`?side=1`), Flow node
+  inspector (`#flow/<runId>/<nodeId>`), or ephemeral popover, tagging the entry with `overlayKind`,
+  `modalKind`, `ephemeral`, and `baseHash`. **Same-kind overlays replace in place**: when the
+  current entry is itself an overlay of the same `overlayKind` and its recorded `hash` still equals
+  the address-bar hash (palette $\to$ projects, `A.md` $\to$ `B.md`, `node-1` $\to$ `node-2`,
+  popover $\to$ popover), the write is a `replaceState` that **preserves the original non-overlay
+  `baseHash`** — so consecutive switching never stacks a second entry, never pollutes `baseHash`
+  with the previous overlay URL, and leaves no stale `?modal=` / `?file=` / node segment after
+  close. `closeOverlayRoute(kind, opts)` **pops** a pushed overlay via `history.back()` only when
+  all of: `replaceOnly` is not set, the entry's `overlayKind` matches `kind`, its stored `baseHash`
+  **equals the post-close canonical clean hash** (`cleanHash === baseHash` from
+  `buildRouteHash(routeFromState())`, so the pop is guaranteed to land on the exact clean URL and
+  never on a stale overlay URL), `history.back` exists, and `history.length !== 1`. Otherwise it
+  reconciles with `replaceState` (never `pushState`, also for deep-link boot / `replaceOnly` /
+  while a history restore is being applied), so URL and state can never diverge. The absorbed `popstate` is tracked by
+  `pendingOverlayPop` (no `applyRoute` re-run, no duplicate `[base, base]` ghost entry): a
+  `120ms` fallback timer clears the flag and reconciles via `replaceState` when `history.back()`
+  emits no `popstate`, and **any fresh `pushState` / `replaceState` cancels a pending overlay pop**
+  (and its timer) so a stale `popstate` can never swallow a newer navigation. Closing with
+  `{ deferNav: true }` immediately before a navigation sets `replaceNextRoutePush` so the next
+  write (a route push **or** an ephemeral overlay push, which then also strips any lingering
+  `?modal=`) replaces the overlay entry instead of stacking a second entry; a monotonic
+  `deferNavSeq` microtask guard clears the flag and reconciles via `replaceState` if no follow-up
+  navigation consumes it, and restores + pops an unconsumed ephemeral deferred entry
+  (`ephemeral: true` with `baseHash === buildRouteHash(routeFromState())`) via
+  `closeOverlayRoute` / `history.back()` instead of leaving a ghost base entry, so
+  `replaceNextRoutePush` can never stick and `?modal=` can never linger. `deferNav` is passed only
+  by callers that really navigate — `palette-select-session` / `flow-open-session` /
+  `ctx-open-session` when the target session or view differs, `flow-create` create-mode submit,
+  palette route jumps, `Ctrl+,` when not already on Settings, phone `more-nav-select` to a
+  different view, and the **mobile popover outside-click** — and only for clicks that genuinely
+  change route or open another tracked overlay: a `.rail-btn` / `.bnav-btn` whose `data-view`
+  differs from `state.view`, a `.sess-row` outside `#inline-rename-in` whose `data-sid` differs
+  from the active session (or while off chat / drafting), or a `[data-action]` in the explicit
+  `NAVIGATING_CLICK_ACTIONS` set (`more-nav-select`, `open-flow`, `open-swarm-view`,
+  `flow-open-session`, `palette-select-session`, `ctx-open-session`, `open-projects-modal`,
+  `open-flow-create`, `open-rewind`, `toggle-files`, `toggle-side-session`, `open-lightbox`,
+  `swarm-select-run`, `open-session-file`, `inspect-flow-node`) — while non-navigating controls
+  (copy / stop / send / same-view nav) close normally and pop the ephemeral entry via
+  `history.back()` (so no async `history.back()` races the synchronous `switchView` /
+  `selectSession`). Same-view / same-session "already on target" paths (`palette-cmd` to the active
+  view or settings section, `Ctrl+,` while already on Settings, `palette-select-session` /
+  `flow-open-session` / `ctx-open-session` for the active session while not drafting) close with a
+  plain `closeModal()` and pass `{ skipHash: true }` to `switchView` / `{ skipHistory: true }` to
+  `selectSession` so the in-flight `history.back()` never races a synchronous `pushState`;
+  `run-handoff` closes with a plain `closeModal()` (never `deferNav` across the awaited
+  `loadBootstrap` fetch) before selecting the successor; no-navigation paths (`flow-create`
+  `add-nodes` submit, `run-handoff` without a successor, selecting the already-active
+  view/session) close normally and pop instead.
+- **Ephemeral overlays**: `lightbox`, `file-preview`, and the phone (`<= 640px`) `more-nav` /
+  `phone-compose` popovers push an ephemeral `history.state` entry (`ephemeral: true`,
+  `baseHash` = current hash) **without modifying the URL hash**, so Back dismisses them cleanly while
+  Reload never re-opens an empty overlay. Non-persisted modal kinds (`isPersistedModalRoute` false)
+  are ephemeral; `openPopover` pushes only for `phone-compose` / `more-nav` / `mobile-more` kinds
+  (`isEphemeralPopoverKind`) on phone viewports, and reuses an already-open ephemeral popover's
+  entry via `closePopover(false, { skipHistory: true })` **only** when both the previous and next
+  kinds are ephemeral on a phone viewport, so the following `pushOverlayRoute('popover', …)` reuses
+  that entry (preserving `baseHash`, zero ghost base entry); switching from an ephemeral popover to
+  a non-ephemeral popover (workers / session / model menus) pops normally so the ephemeral entry
+  is never orphaned; `closePopover` closes the matching ephemeral entry.
+- **Flow node inspector**: `inspectFlowNode` pushes `#flow/<runId>/<nodeId>` with
+  `overlayKind: 'inspector'`; `closeFlowInspector` / `close-inspector` clears `selectedNodeId` and
+  `selectedRunId` while **preserving `focusedRunId`**, and pops/replaces back to `#flow/<runId>`
+  (never pushes), so Back never reopens the inspector.
+- **Pre-bootstrap anti-flicker & deferred session hydration**: `init()` parses the deep link before
+  the bootstrap fetch, activates the boot view's `.view` / nav `active` classes and sets
+  `document.title` synchronously (before `loadBootstrap(false)` resolves), and seeds route state
+  (settings section, knowledge/tasks subtab, profile id, swarm run id, `routeSessionId`). On a
+  non-chat deep-link boot (`#flow…` / `#swarm…` / `#settings…` without `?file=` / `?side=1`) no
+  `/api/v1/sessions/<id>` fetch is issued: `currentSessionId` / `currentSession` are seeded in memory
+  from the last chat target (or first visible session) so `#inline-swarm-card` renders, and
+  `state.deferredSessionHydrateId` defers hydration until the first `chat` entry
+  (`selectSession(id, { fromBoot: true, skipHistory: true })`).
+- **Dynamic `document.title` & `theme-color`**: `syncDocumentTitle()` keeps `<label> · Ace Lab` in
+  sync — chat uses the active session title (or `chat.new_draft` / `nav.chat`), flow
+  `<run title> · Flow DAG`, swarm `<run title> · Swarm`, profiles `<profile name> · Profiles`, plus
+  localized tasks/knowledge/settings labels — and runs on `switchView`, `syncRoute`,
+  `handlePopState`, session/swarm selection, and language switches. `applySettingsToDOM` mirrors the
+  resolved theme into `<meta name="theme-color">` (`THEME_COLOR_META`, default `everforest-dark`)
+  looked up via a `document.getElementsByTagName('meta')` scan with
+  `document.head.querySelector('meta[name="theme-color"]')` as fallback.
+- **Reload state restoration**: `projectFilter` persists in `localStorage`
+  (`ace_lab_project_filter_v1`) via `loadProjectFilterFromStorage` / `saveProjectFilterToStorage`
+  and is validated against loaded projects (an unknown monogram resets to `ALL`); the last active
+  chat session/draft persists in `sessionStorage` (`ace_lab_last_chat_target_v1`,
+  `{ kind: 'session' | 'draft', id }` via `saveLastChatTarget` / `loadLastChatTarget`) and is applied
+  on a bare `/` reload with no explicit session hash when the target session is visible (or the
+  draft still exists). `selectSession` persists the `session` target **only after** its
+  `GET /api/v1/sessions/{id}` succeeds and the load sequence/draft/session guards still match, so
+  booting a missing `#chat/<id>` (404) never overwrites a valid prior target before the fallback
+  runs. Per-session chat scroll and per-view scroll positions persist in
+  `sessionStorage` (`ace_lab_scroll_state_v1`, `state.scrollPositions`, keys
+  `chat:<sessionId|draft>` / `view:<view>`, capped at 32 entries, `history.scrollRestoration =
+  'manual'`) and restore on `fromPopState` / `fromBoot` when the saved position is unpinned and
+  non-zero.
+- **Missing deep-link fallbacks**: vanished targets toast a dedicated 1:1 EN/JA key and recover with
+  `replaceState` only (zero push) — `route.session_missing_toast`, `route.swarm_missing_toast`,
+  `route.flow_missing_toast`, `route.profile_missing_toast`, `route.file_missing_toast`, plus
+  `route.hydrate_failed` when the bootstrap fetch itself fails. A missing `?file=` deep link closes
+  the drawer and strips `?file=`; a missing profile falls back to the default profile.
+- **Auth gate & viewport normalization**: the 401 auth gate keeps `pendingBootRoute` (including
+  `?file=`, `?side=1`, `?modal=`) pending and fails closed in `applyRouteOverlays` /
+  `handlePopState`; the auth modal closes after login with `closeModal({ skipHistory: true })` so
+  history is untouched and the wrapped `loadBootstrap` replays the route intact. Crossing to a
+  desktop viewport (`> 640px`) while on `#sessions` normalizes to `#chat` via `replaceState` (zero
+  push). `installOverlayRouteHooks()` installs the bootstrap wrapper and the `popstate` /
+  `hashchange` listeners exactly once.
 
 ### 13.4 Web icon size floor and nav icon sizes
 

@@ -1095,6 +1095,103 @@ than source substrings alone.
   each overlay wrapper and each `popstate`/`hashchange` listener exactly once
   (`__aceRouteHook` / `__aceRouteBoot` / `__aceRouteListeners` guards), so no transition pushes
   duplicate history entries.
+- **`ux_overlay_pop_reload_and_fallbacks` (`S1`–`S9`; extended `S10`–`S17` and `R2-S1`–`R2-S9`)**: the
+  `router_ux_overlay_pop_reload_fallbacks_harness` subtest exercises the unified overlay/reload
+  controller on a real history stack (`realHistory: true`, `<meta name="theme-color">` head, eight
+  `.view` containers):
+  - **S1** pushed overlays pop via `history.back()`: opening the projects modal pushes
+    `?modal=projects` once (history stack depth 2), `closeModal()` calls `history.back()` with zero
+    pushes, returns to the base hash, and returns the history index to the base entry (no ghost
+    `[base, base]` entry — the next `switchView` grows the stack to exactly 2); a deep-linked
+    `?modal=projects` boot close never calls `history.back()` and uses `replaceState` only; file
+    drawer and side session close likewise pop the pushed `?file=`/`?side=1` entry with zero pushes.
+  - **S2** `closeFlowInspector` pushes zero entries, clears `selectedNodeId`, preserves
+    `focusedRunId === 'run-1'`, returns to `#flow/run-1`, and a subsequent browser Back never reopens
+    the inspector.
+  - **S3** ephemeral overlays (`lightbox`, `file-preview`, and the mobile More popover at `400px`)
+    push exactly one ephemeral history entry with the URL hash unchanged (`#tasks/enabled` /
+    `#chat/sess-1`), and `history.back()` closes them while staying on the current route.
+  - **S4** single-push session navigation: `flow-open-session`, `palette-select-session`, and a
+    mobile `#sessions` session tap each produce exactly one push to `#chat/<sessionId>` with no
+    intermediate ghost entry and switch the view to chat.
+  - **S5** non-chat deep-link boots (`#flow/run-1`, `#settings/appearance`, `#swarm/run-1`) leave
+    `#view-chat` inactive, issue zero `/api/v1/sessions/` fetches, and seed a `currentSessionId`
+    in memory; the first `switchView('chat')` lazily hydrates exactly one session fetch.
+  - **S6** dynamic `document.title` (`First · Ace Lab` for a chat session, `Settings · Ace Lab`,
+    `Flow DAG` for flow, and localized `設定 · Ace Lab` / `Settings · Ace Lab` on language switches)
+    and `<meta name="theme-color">` sync (discovered via `getElementsByTagName('meta')`, content
+    switches to `#fdf6e3` on `everforest-light`).
+  - **S7** an empty-hash `popstate` followed by its companion `hashchange` dedupes to a single apply
+    with zero pushes, keeping the chat view and current session.
+  - **S8** missing deep links toast their dedicated 1:1 i18n key and recover with `replaceState`
+    only (zero pushes): `#flow/missing` (`route.flow_missing_toast`, `focusedRunId` cleared),
+    `#profiles/missing` (`route.profile_missing_toast`, default profile selected), and
+    `#chat/sess-1?file=missing.txt` (`route.file_missing_toast`, drawer closed, `?file=` stripped).
+  - **S9** 401 auth recovery on `#chat/sess-1?side=1`: the auth modal closes with
+    `closeModal({ skipHistory: true })`, login replay leaves `sideSessionOpen === true`, preserves
+    the `?side=1` deep-link hash, and pushes zero history entries.
+  - **S10** crossing to a desktop viewport (`400px` → `1280px`) from `#sessions` normalizes the view
+    to chat and the hash to `#chat` via `replaceState` with zero pushes.
+  - **S11** reload state persistence: `ace_lab_project_filter_v1` survives a reload (an unknown
+    monogram resets to `ALL`), a bare `/` reload restores the last active session and the active new
+    draft via `ace_lab_last_chat_target_v1`, and `ace_lab_scroll_state_v1` restores the unpinned
+    `scrollTop` (`320`) with `pinnedToBottom === false` on both browser Back and reload.
+  - **S12** consecutive overlay switching replaces the entry in place (original `baseHash`
+    preserved, single overlay entry, clean URL after close): `palette` $\to$ `projects` $\to$
+    `closeModal()` returns to `#chat/sess-1` with no lingering `?modal=search` (stack depth 2, base
+    index 0); `README.md` $\to$ `NOTES.md` $\to$ `closeFileDrawer()` returns to `#chat/sess-1`;
+    `inspectFlowNode('run-1','node-1')` $\to$ `node-2` $\to$ `closeFlowInspector()` returns to
+    `#flow/run-1` (never `node-1`) — each switch pushes zero extra entries.
+  - **S13** `deferNav` without a follow-up navigation: a bare
+    `closeOverlayRoute('modal', { deferNav: true })` reconciles `?modal=` away via `replaceState`
+    after the microtask guard (zero pushes) and the next `switchView` still **pushes**; a
+    `flow-create` `add-nodes` submit closes normally (clean `#flow/run-1`, zero pushes, next
+    navigation pushes).
+  - **S14** `deferNav` consumed by an ephemeral overlay: `closeModal({ deferNav: true })` followed by
+    `openModal('lightbox')` strips `?modal=` with zero pushes (replace), keeps a single overlay
+    entry, Back closes the lightbox onto `#chat/sess-1`, and the following `switchView` pushes.
+  - **S15** phone popover outside-click with `deferNav`: at `400px`, an open More popover plus a
+    `.bnav-btn` click (`#flow`) replaces the popover entry instead of firing `history.back()` (zero
+    back calls, stack depth 2, URL `#flow`), and one Back returns to `#chat/sess-1`.
+  - **S16** `history.back()` no-op guards: when `history.back` emits no `popstate` the `120ms`
+    `pendingOverlayPop` timer reconciles the URL via `replaceState` and clears the flag (the next
+    modal open pushes once again); with `history.length === 1` `closeModal()` never calls
+    `history.back()` and reconciles via `replaceState`.
+  - **S17** post-fetch `lastChatTarget` persistence: booting a missing `#chat/missing` (404) with a
+    pre-existing valid `ace_lab_last_chat_target_v1` (`sess-2`) falls back to `sess-2` and never
+    stores the 404 session id in `sessionStorage`.
+  - **R2-S1–R2-S9** (Review Swarm R2 regression guards):
+    - **R2-S1** same-view `palette-cmd` (e.g. `settings-appearance` while already on Settings) closes
+      the palette with a plain `closeModal()` pop and passes `{ skipHash: true }` to `switchView`, so
+      zero `pushState` fires after `history.back()` and the clean base entry is not duplicated.
+    - **R2-S2** `Ctrl+,` while already on Settings with an open modal closes it with a plain
+      `closeModal()` + `switchView('settings', { skipHash: true })` (zero pushes); off Settings it
+      still defers via `{ deferNav: true }` and pushes `#settings` once.
+    - **R2-S3** same-session `palette-select-session`, `flow-open-session`, and `ctx-open-session`
+      close the modal with zero `pushState` and stay on the single `#chat/sess-1` entry; targeting a
+      different session still produces exactly one push.
+    - **R2-S4** phone `more-nav-select` to a different view (`flow`) closes the ephemeral popover
+      with `{ deferNav: true }` so `switchView` replaces the popover entry in place (stack
+      `[#chat/sess-1, #flow]`, zero `history.back()` calls), and `more-nav-select` to the current
+      view just pops the popover cleanly (one Back to `#chat/sess-1`).
+    - **R2-S5** phone ephemeral popover switching to a non-ephemeral popover (e.g. `more-nav` →
+      `workers`/`swarm-history`) pops the ephemeral history entry via `history.back()` instead of
+      orphaning it, whereas ephemeral → ephemeral (`more-nav` → `phone-compose`) reuses the same
+      entry in place with zero extra entries.
+    - **R2-S6** phone ephemeral popover outside-click on a non-navigating control (a `[data-action]`
+      outside `NAVIGATING_CLICK_ACTIONS`, e.g. `copy-session-id`/`toggle-thinking`, or a same-view
+      `.bnav-btn`) closes with a plain `closePopover(false)` that pops the ephemeral entry via
+      `history.back()` (no leaked `[base, base]` entry), while a navigating `[data-action]` /
+      differing `.rail-btn`/`.bnav-btn` / differing `.sess-row` click still defers.
+    - **R2-S7** unconsumed `deferNav` on an ephemeral popover (no follow-up navigation) restores the
+      deferred ephemeral entry and pops it via `closeOverlayRoute` / `history.back()` on the
+      microtask guard (stack returns to the single base entry; the next navigation still pushes).
+    - **R2-S8** `run-handoff` with a successor closes the modal with a plain `closeModal()` (never
+      `deferNav` across the awaited `loadBootstrap` fetch) and selects the successor with a single
+      push (`[#chat/sess-1, #chat/sess-2]`, no duplicate entry).
+    - **R2-S9** same-view `palette-cmd` to the current settings section and `ctx-open-session` for
+      the active session both keep a single clean `#chat/sess-1` entry (zero pushes after the plain
+      pop) while a different-target jump still pushes once.
 
 #### `TestEmbeddedSPAWebIconSizingAndTasteResponsive` (`S1`–`S9`)
 
