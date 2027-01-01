@@ -570,3 +570,40 @@ and zero inline `onclick=` handlers, never a native `<select>`.
   `0`/`1`/`2`/`3`/`∞`), helper description, validation message, and resolved effective-value
   suffix exists 1:1 in both `AceLab.I18N.en` and `AceLab.I18N.ja`; runtime-rendered strings use
   `tr(key, en, ja)` so switching `ui_language` re-localizes all three surfaces without a reload.
+
+## 15. Chat Timeline Internal `state_delta` Suppression (`isSuppressedTimelineEvent`)
+
+`isSuppressedTimelineEvent` (`js/view_chat.js`) is the single gate deciding whether a persisted
+event is allowed to render in the chat timeline; it is consulted for both the top-level
+`.event-delta` card list and the folded mid-turn trace rows (`isFoldableMidTurnEvent` rejects a
+suppressed event before folding), so a suppressed record never appears as a top-level card **or**
+as a `.trace-event-row.is-delta` row.
+
+- **Internal structured summaries**: a `kind = 'state_delta'` event whose payload — read from
+  `ev.payload_json`, falling back to `ev.payload` whenever `payload_json` is absent or empty, and
+  accepted either as a JSON string or as an already-parsed plain object (arrays and primitives are
+  rejected) — has `kind` in `{"context_compaction", "handoff_summary"}` is suppressed.
+  `context_compaction` is the in-place `/compact` checkpoint and `handoff_summary` is the successor
+  session's Turn 0 `/handoff` checkpoint; both are machine bookkeeping, not conversation content.
+  The `ev.payload` fallback is purely defensive for un-normalized event objects: `stream_sync.js`
+  `ingestEvent` normalizes every live WS frame payload into `payload_json` before storing it in
+  `state.events`, so live frames are suppressed via `payload_json`.
+- **Legacy handoff summaries**: `source === 'handoff'` sessions created before the structured
+  payload carry their Turn 0 summary only in `summary_text`, with both `payload_json` and
+  `payload` absent or empty (`isEmptyEventPayload(payloadJSON) && isEmptyEventPayload(ev.payload)`).
+  Such a Turn 0 `state_delta` is treated as a legacy handoff summary — and suppressed — when its
+  summary text is multi-line, starts with a Markdown heading, or starts with `[Turn `; all three
+  checks run against `trimmed = String(ev.summary_text || '').trim()`:
+  `/[\r\n]/.test(trimmed)`, `/^#{1,6}\s/.test(trimmed)`, and `trimmed.startsWith('[Turn ')`.
+  Because the newline check inspects the trimmed text, a single-line Turn 0 operational notice
+  with a trailing newline (e.g. `"Mode switched to ask_plan\n"`) is NOT suppressed, while embedded
+  newlines still are.
+- **Preserved operational notices**: no other `state_delta` is affected. Legitimate user-visible
+  notices such as `Mode switched …`, `Model switched …`, `Background execution completed`, and
+  `human_unlock`, as well as malformed payloads (non-JSON text, missing or unrelated `kind`, or a
+  single-line non-heading Turn 0 summary), keep rendering exactly as before.
+- **Persistence and WS state untouched**: suppression is render-time only — the SQLite row and its
+  CAS blobs remain available for blob GC, Stage-1 rewind replay, and (for `handoff_summary`) the
+  Turn 1 replay seed — and live WS handling still runs `syncCurrentSessionStateAndRefresh` on a
+  `state_delta` broadcast, so `context_usage_pct` and the session cards/status stay fresh even when
+  the corresponding card is suppressed.

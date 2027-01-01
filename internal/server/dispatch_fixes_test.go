@@ -2600,6 +2600,9 @@ func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
 		}
 		h.srv.bgWG.Wait()
 
+		sub := h.bus.Subscribe(256)
+		defer sub.Close()
+
 		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+parent.ID+"/handoff", map[string]any{})
 		if st != http.StatusOK {
 			t.Fatalf("POST /handoff status=%d body=%s", st, string(raw))
@@ -2610,6 +2613,46 @@ func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
 		}
 		if hRes.SuccessorSessionID == "" {
 			t.Fatalf("empty successor_session_id in %+v", hRes)
+		}
+		if hRes.ParentSessionID != parent.ID {
+			t.Fatalf("parent_session_id = %q, want %q", hRes.ParentSessionID, parent.ID)
+		}
+		if !strings.Contains(hRes.Summary, "ARCH_HANDOFF_SUMMARY: Goal-X verified") {
+			t.Fatalf("handoff summary missing architect output, got %q", hRes.Summary)
+		}
+
+		// Persisted Turn 0 state_delta row carries the structured handoff_summary payload_json.
+		var handoffPayloadRaw sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT payload_json FROM events WHERE session_id = ? AND turn_seq = 0 AND kind = 'state_delta';`,
+			hRes.SuccessorSessionID,
+		).Scan(&handoffPayloadRaw); err != nil {
+			t.Fatalf("query successor Turn 0 payload_json: %v", err)
+		}
+		if !handoffPayloadRaw.Valid || handoffPayloadRaw.String == "" {
+			t.Fatalf("successor Turn 0 state_delta payload_json is NULL/empty")
+		}
+		var dbHandoffPayload handoffSummaryPayload
+		if err := json.Unmarshal([]byte(handoffPayloadRaw.String), &dbHandoffPayload); err != nil {
+			t.Fatalf("unmarshal Turn 0 payload_json %q: %v", handoffPayloadRaw.String, err)
+		}
+		if dbHandoffPayload.Kind != "handoff_summary" || dbHandoffPayload.ParentSessionID != parent.ID || dbHandoffPayload.PrunedTurns != hRes.PrunedTurns {
+			t.Fatalf("Turn 0 payload_json = %+v, want kind=handoff_summary parent=%s pruned=%d", dbHandoffPayload, parent.ID, hRes.PrunedTurns)
+		}
+
+		// The published EventBus state_delta event carries the matching payload.
+		busHandoffEv := waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == hRes.SuccessorSessionID && ev.Kind == "state_delta" && ev.TurnSeq == 0
+		})
+		var busHandoffPayload handoffSummaryPayload
+		if err := json.Unmarshal([]byte(busHandoffEv.Payload), &busHandoffPayload); err != nil {
+			t.Fatalf("unmarshal EventBus state_delta payload %q: %v", busHandoffEv.Payload, err)
+		}
+		if busHandoffPayload.Kind != "handoff_summary" || busHandoffPayload.ParentSessionID != parent.ID || busHandoffPayload.PrunedTurns != hRes.PrunedTurns {
+			t.Fatalf("EventBus state_delta payload = %+v, want kind=handoff_summary parent=%s pruned=%d", busHandoffPayload, parent.ID, hRes.PrunedTurns)
+		}
+		if busHandoffPayload != dbHandoffPayload {
+			t.Fatalf("EventBus payload %+v != persisted payload %+v", busHandoffPayload, dbHandoffPayload)
 		}
 
 		archSIDMu.Lock()
@@ -2651,6 +2694,35 @@ func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
 		succTurn1Prompt := prompts[2].Blocks[0].Text
 		if !strings.Contains(succTurn1Prompt, "<system-state-delta>") || !strings.Contains(succTurn1Prompt, "ARCH_HANDOFF_SUMMARY: Goal-X verified") {
 			t.Fatalf("successor Turn 1 prompt missing Turn 0 handoff state_delta:\n%s", succTurn1Prompt)
+		}
+
+		// Unknown session id: 404 not_found with zero new sessions and zero new events.
+		countRows := func(table string) int {
+			var n int
+			if err := h.store.Reader().QueryRowContext(context.Background(),
+				`SELECT COUNT(*) FROM `+table+`;`,
+			).Scan(&n); err != nil {
+				t.Fatalf("count %s rows: %v", table, err)
+			}
+			return n
+		}
+		sessionsBefore, eventsBefore := countRows("sessions"), countRows("events")
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/nonexistent-handoff-session/handoff", map[string]any{})
+		if st != http.StatusNotFound {
+			t.Fatalf("handoff unknown session status=%d body=%s, want 404", st, string(raw))
+		}
+		var notFoundBody apiErrorEnvelope
+		if err := json.Unmarshal(raw, &notFoundBody); err != nil {
+			t.Fatalf("decode handoff 404 err: %v", err)
+		}
+		if notFoundBody.Error.Code != "not_found" {
+			t.Fatalf("handoff unknown session error=%q, want not_found", notFoundBody.Error.Code)
+		}
+		if got := countRows("sessions"); got != sessionsBefore {
+			t.Fatalf("sessions rows after 404 handoff = %d, want %d", got, sessionsBefore)
+		}
+		if got := countRows("events"); got != eventsBefore {
+			t.Fatalf("events rows after 404 handoff = %d, want %d", got, eventsBefore)
 		}
 	})
 

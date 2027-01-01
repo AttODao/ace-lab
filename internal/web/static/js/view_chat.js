@@ -389,6 +389,11 @@
     'tool_output'
   ]);
 
+  const SUPPRESSED_STATE_DELTA_KINDS = new Set([
+    'context_compaction',
+    'handoff_summary'
+  ]);
+
   const FOLDABLE_MID_TURN_KINDS = new Set([
     'flow_progress',
     'state_delta',
@@ -397,12 +402,69 @@
     'handoff_card'
   ]);
 
+  // Fail-open payload parser: accepts a non-empty JSON string or an already-parsed plain
+  // object (not an array). Malformed JSON, arrays, primitives and empty values return null so
+  // callers never suppress on ambiguous payloads.
+  function parseEventPayloadObject(raw) {
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        return parsed;
+      } catch (err) {
+        return null;
+      }
+    }
+    if (typeof raw === 'object') {
+      if (Array.isArray(raw)) return null;
+      return raw;
+    }
+    return null;
+  }
+
+  function isEmptyEventPayload(raw) {
+    return raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '');
+  }
+
+  // Internal context_compaction / handoff_summary state_delta cards are redundant with the
+  // context-usage meter and handoff timeline, so hide them from the chat timeline. Fail-open:
+  // only structured payloads or explicit legacy handoff Turn 0 rows are suppressed.
+  function isSuppressedStateDeltaEvent(ev) {
+    if (!ev || typeof ev !== 'object') return false;
+    if (String(ev.kind || '') !== 'state_delta') return false;
+    const payloadJSON = ev.payload_json;
+    const raw = isEmptyEventPayload(payloadJSON) ? ev.payload : payloadJSON;
+    const parsed = parseEventPayloadObject(raw);
+    if (parsed && typeof parsed.kind === 'string' && SUPPRESSED_STATE_DELTA_KINDS.has(parsed.kind)) {
+      return true;
+    }
+    // Legacy compatibility: already-persisted /handoff Turn 0 rows without payload_json store
+    // the raw handoff summary text. Suppress only multiline/heading/[Turn ...] bodies, never
+    // single-line operational notices such as "Mode switched to ...".
+    if (isEmptyEventPayload(payloadJSON) && isEmptyEventPayload(ev.payload)
+      && Number(ev.turn_seq) === 0
+      && state.currentSession && state.currentSession.source === 'handoff') {
+      const text = String(ev.summary_text || '');
+      const trimmed = text.trim();
+      // Match the newline check against the trimmed text so a stray trailing newline on a
+      // single-line Turn 0 operational notice cannot falsely trigger multiline suppression.
+      if (/[\r\n]/.test(trimmed) || /^#{1,6}\s/.test(trimmed) || trimmed.startsWith('[Turn ')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Layer-2 CAS blob spill telemetry (tool_group / tool_result / tool_output) plus generic
   // failure/recovery notices are fully redundant with TurnTrace.ToolCalls and must never render.
   function isSuppressedTimelineEvent(ev) {
     if (!ev || typeof ev !== 'object') return false;
     const kind = String(ev.kind || '');
     if (SUPPRESSED_TIMELINE_KINDS.has(kind)) return true;
+    if (kind === 'state_delta' && isSuppressedStateDeltaEvent(ev)) return true;
     if (kind === 'handoff_card' && state.handoffCard) return true;
     return false;
   }

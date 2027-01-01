@@ -7547,6 +7547,341 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 	}
 }
 
+func TestEmbeddedSPASuppressInternalStateDeltaCards(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 1200, top: 0, bottom: 100, width: 1200, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const host = () => getEl('timeline-host').innerHTML;
+const listeners = {};
+const sessionsByID = {
+  's-hide': {
+    id: 's-hide', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'State Delta Suppression Chat', mode: 'act', unattended_mode: false,
+    source: 'web', active_flow_run_id: null, flow_node_id: null,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+    attention_state: 'idle', turn_count: 2, context_usage_pct: 0, updated_at: 1000
+  },
+  's-ho': {
+    id: 's-ho', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Legacy Handoff Chat', mode: 'ask_plan', unattended_mode: false,
+    source: 'handoff', active_flow_run_id: null, flow_node_id: null,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+    attention_state: 'idle', turn_count: 1, updated_at: 1000
+  }
+};
+const eventsBySession = {
+  's-hide': [
+    { seq: 9, session_id: 's-hide', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: '## Web turn 0 notice\nsecond line', payload_json: '', created_at: 800 },
+    { seq: 10, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'user_message', summary_text: 'Run task', created_at: 1000 },
+    { seq: 11, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'MID_STR_COMPACT', payload_json: '{"kind":"context_compaction","trigger":"auto_threshold"}', created_at: 1001 },
+    { seq: 12, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'MID_OBJ_HANDOFF', payload_json: { kind: 'handoff_summary' }, created_at: 1002 },
+    { seq: 13, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'MID_VISIBLE_DELTA', payload_json: '{"lease_id":"j1"}', created_at: 1003 },
+    { seq: 14, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Turn one done.', created_at: 1004 },
+    { seq: 15, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'POST_STR_COMPACT', payload_json: '{"kind":"context_compaction"}', created_at: 1005 },
+    { seq: 16, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'POST_OBJ_COMPACT', payload_json: { kind: 'context_compaction' }, created_at: 1006 },
+    { seq: 17, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'POST_STR_HANDOFF', payload_json: '{"kind":"handoff_summary"}', created_at: 1007 },
+    { seq: 18, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'POST_OBJ_HANDOFF', payload_json: { kind: 'handoff_summary' }, created_at: 1008 },
+    { seq: 19, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'MALFORMED_DELTA', payload_json: '{bad', created_at: 1009 },
+    { seq: 20, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'ARRAY_DELTA', payload_json: '[]', created_at: 1010 },
+    { seq: 21, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'LEASE_DELTA', payload_json: '{"lease_id":"j1"}', created_at: 1011 },
+    { seq: 22, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'HUMAN_UNLOCK_DELTA', payload_json: '{"kind":"human_unlock"}', created_at: 1012 }
+  ],
+  's-ho': [
+    { seq: 1, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'Mode switched to ask_plan', payload_json: '', created_at: 900 },
+    { seq: 2, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: '## 1. Active User Goals\n- ship it', payload_json: '', created_at: 901 },
+    { seq: 3, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: '[Turn 1] Raw internal handoff summary', created_at: 902 },
+    { seq: 4, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: '# Handoff heading body', created_at: 903 },
+    { seq: 5, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'HO_TURN0_STRUCTURED_HANDOFF', payload_json: '{"kind":"handoff_summary"}', created_at: 904 },
+    { seq: 6, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'HO_TURN0_LEASE_DELTA', payload_json: '{"lease_id":"j9"}', created_at: 905 },
+    { seq: 7, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'Model switched to model-b (engine-b); prefix rebuilt.', payload_json: '', created_at: 906 },
+    { seq: 8, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'Background execution completed.', payload_json: '{"lease_id":"lease-bg-1"}', created_at: 907 },
+    { seq: 9, session_id: 's-ho', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'Mode switched to ask_plan\n', payload_json: '', created_at: 908 }
+  ]
+};
+let sessionFetchCount = 0;
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300, status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj, text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionsByID['s-hide'], sessionsByID['s-ho']] },
+        active_flows: [], events_delta: [], latest_seq: 22
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/s-hide?') && method === 'GET') {
+      sessionFetchCount++;
+    }
+    const sessMatch = url.match(/^\/api\/v1\/sessions\/([^\/?]+)/);
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      if (sessionsByID[sid]) {
+        return makeResp(200, {
+          session: Object.assign({}, sessionsByID[sid]),
+          events: (eventsBySession[sid] || []).slice(),
+          has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+        });
+      }
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+  const extractDeltas = (html) => html.match(/<div class="event-delta">[\s\S]*?<\/div>/g) || [];
+  const countOcc = (hay, needle) => {
+    if (!needle) return 0;
+    let n = 0;
+    let idx = 0;
+    for (;;) {
+      const at = hay.indexOf(needle, idx);
+      if (at < 0) break;
+      n++;
+      idx = at + needle.length;
+    }
+    return n;
+  };
+  const suppressedHydrated = [
+    'MID_STR_COMPACT',
+    'MID_OBJ_HANDOFF',
+    'POST_STR_COMPACT',
+    'POST_OBJ_COMPACT',
+    'POST_STR_HANDOFF',
+    'POST_OBJ_HANDOFF'
+  ];
+  // 1. Hydrated web session: context_compaction / handoff_summary state_delta cards (JSON string and
+  //    pre-parsed object, mid-turn and post-turn) never render as .event-delta banners or folded
+  //    .trace-event-row.is-delta rows, even when the turn trace is expanded.
+  await AceLab.selectSession('s-hide');
+  await flush(10);
+  const collapsed = host();
+  assert.strictEqual(extractDeltas(collapsed).length, 5, 'hydrated timeline must render exactly 5 visible .event-delta banners (malformed, array, lease, human_unlock, non-handoff turn-0), got: ' + JSON.stringify(extractDeltas(collapsed)));
+  assert(collapsed.includes('<div class="event-delta">MALFORMED_DELTA</div>'), 'malformed payload_json state_delta must render normally');
+  assert(collapsed.includes('<div class="event-delta">ARRAY_DELTA</div>'), 'array payload_json state_delta must render normally');
+  assert(collapsed.includes('<div class="event-delta">LEASE_DELTA</div>'), 'non-suppressed structured payload_json state_delta must render normally');
+  assert(collapsed.includes('<div class="event-delta">HUMAN_UNLOCK_DELTA</div>'), 'human_unlock state_delta must render normally');
+  assert(collapsed.includes('Web turn 0 notice'), 'non-handoff turn-0 multiline state_delta must still render');
+  assert(collapsed.includes('data-trace-key="ev-14"'), 'turn 1 trace summary block must exist for the visible mid-turn state_delta');
+  const traceBtnStart = collapsed.indexOf('data-trace-key="ev-14"');
+  const traceBtnHTML = collapsed.slice(traceBtnStart, collapsed.indexOf('</button>', traceBtnStart));
+  const traceLabelMatch = traceBtnHTML.match(/<span class="trace-summary-label">([^<]*)<\/span>/);
+  assert(traceLabelMatch, 'turn 1 trace summary label must be present');
+  assert.strictEqual(traceLabelMatch[1].trim(), '1 event', 'collapsed trace summary label must report exactly 1 event (eventCount excludes suppressed mid-turn context_compaction/handoff_summary state_delta events), got: ' + JSON.stringify(traceLabelMatch[1]));
+  for (const marker of suppressedHydrated) {
+    assert.strictEqual(countOcc(collapsed, marker), 0, 'suppressed hydrated state_delta must never render (collapsed): ' + marker);
+  }
+
+  AceLab.state.expandedTraces.add('ev-14');
+  AceLab.renderTimeline();
+  const expanded = host();
+  assert.strictEqual(countOcc(expanded, 'class="trace-event-row is-delta"'), 1, 'expanded trace must render exactly 1 .trace-event-row.is-delta row (visible mid-turn state_delta only), got: ' + countOcc(expanded, 'class="trace-event-row is-delta"'));
+  assert(expanded.includes('>MID_VISIBLE_DELTA<'), 'expanded trace must render the visible mid-turn state_delta text');
+  assert.strictEqual(extractDeltas(expanded).length, 5, 'expanding the trace must not change top-level .event-delta banner count');
+  for (const marker of suppressedHydrated) {
+    assert.strictEqual(countOcc(expanded, marker), 0, 'suppressed hydrated state_delta must never render (expanded): ' + marker);
+  }
+
+  // 2. Legacy /handoff session: turn-0 rows without payload_json are suppressed only when the summary
+  //    looks like a raw internal handoff body; single-line operational notices still render.
+  await AceLab.selectSession('s-ho');
+  await flush(10);
+  const handoffHTML = host();
+  const handoffDeltas = extractDeltas(handoffHTML);
+  assert.strictEqual(handoffDeltas.length, 5, 'handoff turn-0 timeline must render exactly 5 .event-delta banners (operational notices + non-suppressed structured payload), got: ' + JSON.stringify(handoffDeltas));
+  assert.strictEqual(handoffDeltas[0], '<div class="event-delta">Mode switched to ask_plan</div>', 'single-line operational turn-0 notice must still render on handoff sessions');
+  assert.strictEqual(handoffDeltas[1], '<div class="event-delta">HO_TURN0_LEASE_DELTA</div>', 'non-suppressed structured turn-0 payload must still render on handoff sessions');
+  assert(handoffHTML.includes('<div class="event-delta">Model switched to model-b (engine-b); prefix rebuilt.</div>'), 'single-line Model switched turn-0 notice with empty payload_json must still render on handoff sessions');
+  assert(handoffHTML.includes('<div class="event-delta">Background execution completed.</div>'), 'Background execution completed turn-0 notice with lease_id payload must still render on handoff sessions');
+  assert(handoffHTML.includes('<div class="event-delta">Mode switched to ask_plan\n</div>'), 'single-line turn-0 notice with a trailing newline must NOT be falsely suppressed');
+  assert.strictEqual(handoffDeltas[4], '<div class="event-delta">Mode switched to ask_plan\n</div>', 'trailing-newline operational turn-0 notice must render as its own .event-delta banner');
+  assert.strictEqual(countOcc(handoffHTML, 'Active User Goals'), 0, 'multiline markdown turn-0 handoff summary must be suppressed');
+  assert.strictEqual(countOcc(handoffHTML, 'Raw internal handoff summary'), 0, '[Turn N] turn-0 handoff summary must be suppressed');
+  assert.strictEqual(countOcc(handoffHTML, 'Handoff heading body'), 0, 'markdown heading turn-0 handoff summary must be suppressed');
+  assert.strictEqual(countOcc(handoffHTML, 'HO_TURN0_STRUCTURED_HANDOFF'), 0, 'structured handoff_summary turn-0 payload must be suppressed');
+
+  AceLab.ingestEvent({ seq: 23, session_id: 's-ho', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_HO_HANDOFF', payload: '{"kind":"handoff_summary"}' }, false);
+  AceLab.ingestEvent({ seq: 24, session_id: 's-ho', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'Mode switched to act', payload: '' }, false);
+  await flush(8);
+  const handoffLiveHTML = host();
+  const handoffLiveDeltas = extractDeltas(handoffLiveHTML);
+  assert.strictEqual(handoffLiveDeltas.length, 6, 'live handoff session must render exactly 6 .event-delta banners, got: ' + JSON.stringify(handoffLiveDeltas));
+  assert.strictEqual(handoffLiveDeltas[5], '<div class="event-delta">Mode switched to act</div>', 'live single-line operational notice must still render on handoff sessions');
+  assert.strictEqual(countOcc(handoffLiveHTML, 'LIVE_HO_HANDOFF'), 0, 'live handoff_summary state_delta must not render on handoff sessions');
+  // 3. Live WS ingestion on a web session: suppressed state_delta stays hidden both post-turn and
+  //    mid-turn (live trace), while malformed/array/non-suppressed payloads still render.
+  await AceLab.selectSession('s-hide');
+  await flush(10);
+  AceLab.state.liveTurns['s-hide'] = AceLab.createLiveTurnState('s-hide', 2, 3000000, 0);
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-hide', turn_seq: 2, payload: JSON.stringify({ delta_kind: 'text_delta', phase: 'streaming', update_seq: 1, text: 'Streaming live reply', ts_ms: 3001000 }) });
+  AceLab.ingestEvent({ seq: 30, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_STR_COMPACT', payload: '{"kind":"context_compaction","context_usage_pct":77}' }, false);
+  AceLab.ingestEvent({ seq: 31, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_OBJ_COMPACT', payload: { kind: 'context_compaction' } }, false);
+  AceLab.ingestEvent({ seq: 32, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_STR_HANDOFF', payload: '{"kind":"handoff_summary"}' }, false);
+  AceLab.ingestEvent({ seq: 33, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_OBJ_HANDOFF', payload: { kind: 'handoff_summary' } }, false);
+  AceLab.ingestEvent({ seq: 34, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_MALFORMED', payload: '{bad' }, false);
+  AceLab.ingestEvent({ seq: 35, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_ARRAY', payload: '[]' }, false);
+  AceLab.ingestEvent({ seq: 36, session_id: 's-hide', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'LIVE_UNLOCK', payload: '{"kind":"human_unlock"}' }, false);
+  AceLab.ingestEvent({ seq: 40, session_id: 's-hide', turn_seq: 2, layer: 1, kind: 'state_delta', summary: 'LIVE_MID_STR_COMPACT', payload: '{"kind":"context_compaction"}' }, false);
+  AceLab.ingestEvent({ seq: 41, session_id: 's-hide', turn_seq: 2, layer: 1, kind: 'state_delta', summary: 'LIVE_MID_OBJ_HANDOFF', payload: { kind: 'handoff_summary' } }, false);
+  AceLab.ingestEvent({ seq: 42, session_id: 's-hide', turn_seq: 2, layer: 1, kind: 'state_delta', summary: 'LIVE_MID_VISIBLE', payload: '{"kind":"human_unlock"}' }, false);
+  await flush(8);
+  const liveHTML = host();
+  const liveTurnHTML = getEl('live-turn-node').innerHTML;
+  const suppressedLive = [
+    'LIVE_STR_COMPACT',
+    'LIVE_OBJ_COMPACT',
+    'LIVE_STR_HANDOFF',
+    'LIVE_OBJ_HANDOFF',
+    'LIVE_MID_STR_COMPACT',
+    'LIVE_MID_OBJ_HANDOFF'
+  ];
+  for (const marker of suppressedLive) {
+    assert.strictEqual(countOcc(liveHTML, marker), 0, 'suppressed live state_delta must not render in timeline: ' + marker);
+    assert.strictEqual(countOcc(liveTurnHTML, marker), 0, 'suppressed live state_delta must not fold into the live trace: ' + marker);
+  }
+  for (const marker of suppressedHydrated) {
+    assert.strictEqual(countOcc(liveHTML, marker), 0, 'suppressed hydrated state_delta must never render (live): ' + marker);
+  }
+  assert(liveHTML.includes('<div class="event-delta">LIVE_MALFORMED</div>'), 'live malformed payload_json state_delta must render normally');
+  assert(liveHTML.includes('<div class="event-delta">LIVE_ARRAY</div>'), 'live array payload_json state_delta must render normally');
+  assert(liveHTML.includes('<div class="event-delta">LIVE_UNLOCK</div>'), 'live non-suppressed structured state_delta must render normally');
+  assert(liveTurnHTML.includes('class="trace-event-row is-delta"'), 'visible mid-turn live state_delta must render as a live trace delta row');
+  assert(liveTurnHTML.includes('>LIVE_MID_VISIBLE<'), 'visible mid-turn live state_delta text must appear in the live trace');
+
+  // 4. Live WS context_compaction state_delta must still trigger session state sync and refresh
+  //    context_usage_pct, while the suppressed card stays absent from the timeline.
+  const beforeSync = sessionFetchCount;
+  sessionsByID['s-hide'].context_usage_pct = 42;
+  AceLab.ingestEvent({ seq: 50, session_id: 's-hide', turn_seq: 2, layer: 1, kind: 'state_delta', summary: 'LIVE_COMPACT_SYNC', payload: '{"kind":"context_compaction","trigger":"auto_threshold"}' }, true);
+  await flush(12);
+  assert(sessionFetchCount > beforeSync, 'live context_compaction state_delta must still fetch session state sync, before=' + beforeSync + ' after=' + sessionFetchCount);
+  assert.strictEqual(AceLab.state.currentSession.context_usage_pct, 42, 'session state sync must refresh context_usage_pct after suppressed context_compaction state_delta');
+  const afterSyncHTML = host();
+  assert.strictEqual(countOcc(afterSyncHTML, 'LIVE_COMPACT_SYNC'), 0, 'suppressed context_compaction state_delta must not render after sync refresh');
+  const afterSyncDeltas = extractDeltas(afterSyncHTML);
+  assert.strictEqual(afterSyncDeltas.length, 9, 'sync refresh (live turn cleared) must keep only the 9 visible .event-delta banners, got: ' + JSON.stringify(afterSyncDeltas));
+  assert.strictEqual(afterSyncDeltas.indexOf('<div class="event-delta">LIVE_COMPACT_SYNC</div>'), -1, 'suppressed context_compaction card must not render as a .event-delta banner');
+  for (const marker of suppressedLive) {
+    assert.strictEqual(countOcc(afterSyncHTML, marker), 0, 'suppressed live state_delta must stay hidden after sync refresh: ' + marker);
+  }
+
+  // 5. Payload fallback: ev.payload is parsed when ev.payload_json is absent.
+  AceLab.state.events = [
+    { seq: 60, session_id: 's-hide', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'FALLBACK_PAYLOAD_COMPACT', payload: '{"kind":"context_compaction"}' },
+    { seq: 61, session_id: 's-hide', turn_seq: 0, layer: 1, kind: 'state_delta', summary_text: 'FALLBACK_PAYLOAD_VISIBLE', payload: '{"lease_id":"j2"}' }
+  ];
+  AceLab.renderTimeline();
+  const fallbackHTML = host();
+  assert.strictEqual(countOcc(fallbackHTML, 'FALLBACK_PAYLOAD_COMPACT'), 0, 'ev.payload fallback must suppress context_compaction when payload_json is absent');
+  assert(fallbackHTML.includes('<div class="event-delta">FALLBACK_PAYLOAD_VISIBLE</div>'), 'ev.payload fallback must render non-suppressed structured state_delta');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "chat_suppress_state_delta_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write chat_suppress_state_delta_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA suppress internal state_delta cards test failed: %v\n%s", cerr, string(out))
+	}
+}
+
 func TestEmbeddedSPAChatTraceMidTurnEventChronologicalFolding(t *testing.T) {
 	nodePath, err := exec.LookPath("node")
 	if err != nil {

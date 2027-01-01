@@ -181,6 +181,26 @@ Status codes:
 - **`409` `session_archived`** — the session is archived.
 - **`422` `side_session_read_only`** — side sessions are strictly read-only.
 
+### Session Handoff Contract
+
+`POST /api/v1/sessions/{id}/handoff` (`handleHandoffSession`) summarizes the session into a **new
+successor session** (`source = 'handoff'`, `parent_session_id` linked) rather than compacting in
+place (contrast `POST /api/v1/sessions/{id}/compact`). The body is decoded with
+`decodeStrictJSON(w, r, &req, true)` where `req` is an empty struct: an empty JSON object `{}` or
+an empty body is accepted, and any unknown field is rejected with `400` `bad_request`. The response
+body is `{parent_session_id, successor_session_id, pruned_turns, summary}`.
+
+- **Structured Turn 0 checkpoint**: the successor's Turn 0 `events` row is persisted as
+  `kind = 'state_delta'` with `payload_json`
+  `{"kind":"handoff_summary","parent_session_id":"<parent id>","pruned_turns":<int>}` — the same
+  structured-payload convention used by `context_compaction` — and the identical payload is
+  published on the EventBus for that row.
+- **`summary_text` stays the replay seed**: the summary continues to live in `summary_text` and is
+  injected once as the successor's Turn 1 replay seed; it is intentionally **not** rendered as a
+  chat timeline card (the chat UI suppresses `handoff_summary` `state_delta` records).
+- **Errors**: `404` `not_found` (unknown session id), `409` `session_busy` (session `running` /
+  `waiting_exec`), `422` `side_session_read_only` (side sessions cannot hand off).
+
 ### Unified Flow Node Action Contract
 
 `POST /api/v1/flows/{run_id}/nodes/{node_id}/action` accepts

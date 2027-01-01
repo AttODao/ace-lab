@@ -274,6 +274,14 @@ type contextCompactionPayload struct {
 	SummarizerUsed       bool   `json:"summarizer_used"`
 }
 
+// handoffSummaryPayload is the structured payload_json persisted on the Turn 0
+// kind='state_delta' event of a successor session created via POST /handoff.
+type handoffSummaryPayload struct {
+	Kind            string `json:"kind"` // "handoff_summary"
+	ParentSessionID string `json:"parent_session_id"`
+	PrunedTurns     int    `json:"pruned_turns"`
+}
+
 // compactResult is the JSON response body of POST /api/v1/sessions/{id}/compact.
 type compactResult struct {
 	SessionID            string `json:"session_id"`
@@ -609,12 +617,22 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 	}); err != nil {
 		return handoffResult{}, err
 	}
+	handoffRawPayload, hErr := json.Marshal(handoffSummaryPayload{
+		Kind:            "handoff_summary",
+		ParentSessionID: id,
+		PrunedTurns:     len(pruned),
+	})
+	if hErr != nil {
+		return handoffResult{}, hErr
+	}
+	payloadJSON := string(handoffRawPayload)
 	seq, err := s.store.InsertEventTx(ctx, tx, db.EventRecord{
 		SessionID:   succID,
 		TurnSeq:     0,
 		Layer:       1,
 		Kind:        "state_delta",
 		SummaryText: summary,
+		PayloadJSON: &payloadJSON,
 		CreatedAt:   nowUnix,
 	})
 	if err != nil {
@@ -624,7 +642,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 		return handoffResult{}, err
 	}
 	committed = true
-	s.bus.Publish(notifyEventFromRecord(seq, succID, 0, 1, "state_delta", summary, "", nowUnix))
+	s.bus.Publish(notifyEventFromRecord(seq, succID, 0, 1, "state_delta", summary, payloadJSON, nowUnix))
 
 	return handoffResult{
 		ParentSessionID:    id,

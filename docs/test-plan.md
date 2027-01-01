@@ -1149,6 +1149,88 @@ Lockstep coverage for empty-row tombstone persistence (`session_draft_inputs`, `
 
 ---
 
+### 2.16 Chat Timeline Internal `state_delta` Suppression & Structured `handoff_summary` Payload (`internal/web`, `internal/server`, Anti-Slop `S1`–`S9` Coverage)
+
+Lockstep coverage for hiding internal `context_compaction` / `handoff_summary` `state_delta` cards
+from the chat timeline while preserving legitimate operational `state_delta` notices and live WS
+context refresh, plus the successor's structured `handoff_summary` Turn 0 payload.
+
+#### Embedded SPA Timeline Suppression (`internal/web/web_test.go`, `TestEmbeddedSPASuppressInternalStateDeltaCards`)
+- **Harness**: Node `vm` harness over the embedded `ScriptLoadOrder` modules (`js/view_chat.js`,
+  `js/stream_sync.js`, …) written to `t.TempDir()`; `node` is required (`t.Fatalf` when missing, no
+  `t.Skip`; `node --check` on every embedded JS asset is enforced by the sibling web tests). The
+  harness drives a stubbed DOM (`makeEl` / `makeClassList`) and in-memory `AceLab.state.events`
+  only — it never opens SQLite or CAS, so it asserts **render/DOM and in-memory state outcomes
+  only**; persistence-level behavior is asserted in the server tests below.
+- **Suppressed on hydrated, non-handoff session** (`source: 'web'`): `kind = 'state_delta'` events
+  whose payload — `payload_json` as JSON **string** (`{"kind":"context_compaction","trigger":"auto_threshold"}`)
+  or as an **already-parsed object** (`{ kind: 'handoff_summary' }`) — carries
+  `"kind":"context_compaction"` / `"kind":"handoff_summary"`, in both the mid-turn and post-turn
+  groups. The collapsed hydrated timeline renders exactly 5 `.event-delta` banners and the expanded
+  timeline still 5; every suppressed marker occurs 0 times in the collapsed and expanded HTML; the
+  collapsed Turn 1 trace summary label (`data-trace-key="ev-14"`) reads exactly `1 event`, proving
+  `eventCount` excludes the suppressed mid-turn `context_compaction` / `handoff_summary` events;
+  and the expanded turn-1 trace renders exactly 1 `class="trace-event-row is-delta"` row (the
+  visible mid-turn record, `>MID_VISIBLE_DELTA<`) under `data-trace-key="ev-14"`.
+- **Rendered anyway** (same session): `MALFORMED_DELTA` (`payload_json: '{bad'`), `ARRAY_DELTA`
+  (`'[]'`), `LEASE_DELTA` (`'{"lease_id":"j1"}'`), `HUMAN_UNLOCK_DELTA`
+  (`'{"kind":"human_unlock"}'`), and the non-handoff turn-0 multi-line notice `## Web turn 0
+  notice\nsecond line` — i.e. legacy multi-line Turn 0 suppression is scoped to
+  `state.currentSession.source === 'handoff'`.
+- **Legacy `source: 'handoff'` Turn 0 rows with empty `payload_json` and `payload`**: exactly 5
+  banners render — `Mode switched to ask_plan` (banner 0), `HO_TURN0_LEASE_DELTA` (banner 1),
+  `Model switched to model-b (engine-b); prefix rebuilt.`, `Background execution completed.`, and
+  the trailing-newline single-line notice `Mode switched to ask_plan\n` (banner 4, proving the
+  newline check runs against the trimmed text) — while a multi-line markdown summary
+  (`## 1. Active User Goals\n- ship it`), a `[Turn 1] …` summary, a `# Handoff heading body`
+  summary, and a structured `{"kind":"handoff_summary"}` Turn 0 row all render 0 times.
+- **Live WS frames** (raw frame carries the payload on `ev.payload`, which `AceLab.ingestEvent`
+  normalizes into `payload_json` when storing `state.events`): string and object
+  `context_compaction` / `handoff_summary` payloads appear 0 times in both `#timeline-host` and
+  `#live-turn-node` (mid-turn live ones do not fold into the live trace), while `LIVE_MALFORMED`
+  (`'{bad'`), `LIVE_ARRAY` (`'[]'`), `LIVE_UNLOCK` (`'{"kind":"human_unlock"}'`), and the live
+  mid-turn `LIVE_MID_VISIBLE` record render normally (the last one as a live
+  `class="trace-event-row is-delta"` row). On the handoff session, a live `handoff_summary` frame
+  stays hidden while `Mode switched to act` still renders, growing the banner count from 5 to
+  exactly 6.
+- **Live WS state sync is preserved**: `AceLab.ingestEvent(..., true)` with a suppressed
+  `context_compaction` frame still fetches session state (`sessionFetchCount` increases) and
+  refreshes `AceLab.state.currentSession.context_usage_pct` to the new server value (`42`), while
+  the suppressed card stays absent and the banner count stays 9.
+- **`ev.payload` fallback for un-normalized event objects**: the test injects un-normalized event
+  objects directly into `AceLab.state.events` (bypassing live WS ingestion, which would normalize
+  the payload into `payload_json`); with `payload_json` absent, an `ev.payload` string
+  `{"kind":"context_compaction"}` is suppressed and `{"lease_id":"j2"}` renders normally.
+
+#### Server `handoff_summary` Payload (`internal/server/dispatch_fixes_test.go`, `side_session_autotitle_test.go`)
+- **`TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly`
+  (`HandoffDeletesEphemeralArchAndInjectsTurn0StateDeltaOnTurn1`)**:
+  - The `POST /api/v1/sessions/{id}/handoff` response carries `parent_session_id == parent.ID`, a
+    non-empty `successor_session_id`, and a `summary` containing the architect turn output
+    (`ARCH_HANDOFF_SUMMARY: Goal-X verified`).
+  - The successor's Turn 0 `events` row is `kind = 'state_delta'` with a non-empty `payload_json`
+    that unmarshals to `handoffSummaryPayload{Kind: "handoff_summary", ParentSessionID: parent.ID,
+    PrunedTurns: response.pruned_turns}`; the EventBus `state_delta` frame for that row (turn_seq 0)
+    decodes to the identical payload struct and equals the persisted one.
+  - The successor row has `source = 'handoff'`; the ephemeral `handoff-arch-*` ACP session is gone
+    from `WorkerManager` (`StopSession` and `SetSessionMode` both return `acp.ErrSessionNotFound`);
+    the successor's Turn 1 prompt carries `<system-state-delta>` plus the handoff summary text
+    (3 prompts total: parent T1 + architect handoff + successor T1).
+  - Unknown session id: `POST /api/v1/sessions/nonexistent-handoff-session/handoff` with `{}`
+    returns `404` with error code `not_found`, and `SELECT COUNT(*)` over `sessions` and over
+    `events` is unchanged across the request (0 new rows in either table).
+- **`TestB7SteerAttachmentsTurnSeqModeGuardHandoffBusyAndUnlockGuard`
+  (`HandoffBusyAndUnlockStateGuards`)**: `POST /handoff` on a `running` session and again on a
+  `waiting_exec` session both return `409` `session_busy` (with `POST /unlock` returning `409` and
+  leaving `attention_state` untouched), and after the rejected handoffs the child-session count
+  `SELECT COUNT(*) FROM sessions WHERE parent_session_id = ?` is 0 (no event-count assertion).
+- **`TestSideSessionCRUDIsolationSyncAndWorktreeProtection`** (`side_session_autotitle_test.go`):
+  `POST /api/v1/sessions/{side}/handoff` with `{}` returns `422` with error code
+  `side_session_read_only`, asserted against the status code and the API error envelope in the
+  shared read-only-mutation table (no row-count assertion).
+
+---
+
 ## 3. Post-Wave Adversarial Review Protocol
 
 After **every** wave (`1, 2, 3, 4, 5A, 5B, 6, 7`) passes its Section 1.2 gate—and **before** unlocking the next wave—a clean-context **`gemini-4-neon-xhigh`** reviewer audits the wave from raw `git diff` and full `*_test.go` sources (never trusting implementer summaries).
