@@ -401,3 +401,102 @@ through primitives exported on `window.AceLab` from `js/core.js`.
   (`3-strike locked`) for non-flow sessions at `>= 3` strikes in the `blocked`, `errored`, and
   default branches, and `sessionStatusDotHTML(s)` returns a red `.sdot` for non-flow, non-archived
   `>= 3` strike rows even while `attention_state` is still `idle`.
+
+## 13. Swarm History Dropdown, i18n Parity, Routing & Icon/Responsive Floors (v8.2)
+
+### 13.1 Custom borderless Swarm History Dropdown
+
+The Swarm view ships **no** `<details data-swarm-details="runs">` switcher and **no** in-body run
+pill row. Run selection lives in a single anchored borderless dropdown:
+
+- **Trigger**: `#swarm-history-btn` (`.filter-dropdown-btn.swarm-history-trigger`) inside
+  `.page-head-actions`, with `data-action="open-swarm-history-menu"`, `aria-haspopup="menu"`,
+  `aria-expanded`, and a localized `aria-label` (`swarm.history_label`). It is `hidden` while no
+  runs exist and carries, in order: `[data-swarm-slot="runs-selected-dot"]` (`.sdot` + tone +
+  `.pulse` while active), `[data-swarm-slot="runs-selected-title"]`,
+  `[data-swarm-slot="runs-selected-progress"]`, `[data-swarm-slot="runs-count"]`, and
+  `.swarm-history-chevron` wrapping the `chevron-down` icon.
+- **Menu**: `openSwarmHistoryMenu(anchorEl)` calls
+  `AceLab.openPopover('swarm-history', buildSwarmHistoryMenuHTML(s), { anchorEl, placement: 'bottom-start', width: 360, role: 'menu' })`,
+  rendering into `#popover-host` (`role="menu"`, host additionally carries `.swarm-history-menu`)
+  and flipping the trigger to `aria-expanded="true"`. Every run row is
+  `<button class="menu-item swarm-history-item" role="menuitemradio" aria-checked="true|false"
+  data-action="swarm-select-run" data-run-id="<id>">` with
+  `[data-history-slot="dot|title|kind|progress|check"]` slots; the selected row adds the check
+  icon. The dropdown uses **zero** native `<select>` elements or markup (Tier-1 §6 applies).
+- **Live no-flicker**: `swarm_member_delta` frames patch `#swarm-host` in place (`patchSwarmDOM`):
+  the trigger node identity is preserved, its markup is never rewritten (`_innerHTMLWrites === 0`),
+  and its dot/title/progress/count slots update through `setClassIfChanged` /
+  `setTextIfChanged` / `setHiddenIfChanged`. While the dropdown is open,
+  `refreshSwarmHistoryMenuIfOpen()` re-renders the menu items **in place without closing the
+  popover and without stealing focus** (focus returns to the row with the same `data-run-id` when
+  focus was inside the menu).
+- **Selection**: `swarm-select-run` closes the popover (`aria-expanded="false"`), sets
+  `state.currentSwarmId`/`state.currentSwarm`, pushes the `#swarm/<runId>` history entry, patches
+  the view in place, and hydrates the run detail.
+
+### 13.2 i18n strict parity across HTML and JS
+
+- `AceLab.I18N.en` and `AceLab.I18N.ja` are strict 1:1 — identical key sets, zero empty strings.
+- Every static element in `index.html` carrying `aria-label`, `title`, or `placeholder` also
+  carries the matching `data-i18n-aria`, `data-i18n-title`, or `data-i18n-placeholder` hook, and
+  every `data-i18n*` key resolves in **both** locales.
+- Every `tr('key', …)` call site in `app.js` and every `js/*.js` module must reference a key that
+  exists in both locales.
+- Live language switching (`settings_updated` with `ui_language`) re-applies translations without a
+  reload across the static `data-i18n*` DOM, the sidebar, the chat lock banner, the Swarm history
+  dropdown trigger, the active view, and the Swarm history dropdown menu when it is open.
+
+### 13.3 URL hash/query routing, Back/Forward and Reload
+
+| Route | Meaning |
+| --- | --- |
+| `#sessions` | Phone only; normalized to `#chat` on desktop (`isPhoneViewport()` = `innerWidth <= 640`) |
+| `#chat`, `#chat/<sessionId>` | Chat view and selected session |
+| `#flow`, `#flow/<runId>`, `#flow/<runId>/<nodeId>?filter=active\|failed` | Flow canvas |
+| `#swarm`, `#swarm/<runId>` | Swarm view and selected run |
+| `#tasks`, `#tasks/<subtab>` (`all`/`enabled`/`disabled`/`cron`/`webhook`/`incidents`); legacy `#ops` normalizes to `#tasks` | Scheduled tasks |
+| `#knowledge/<subtab>` (`proposals`/`facts`/`macros`/`rules`); unknown subtabs fall back to the default chat route | Knowledge |
+| `#profiles`, `#profiles/<profileId>[?tab=plugins]` | Profiles |
+| `#settings`, `#settings/<section>` (`models`/`providers`/`plugins`/`behavior`/`appearance`/`runtime`); legacy `system` normalizes to `runtime` | Settings |
+| Query overlays on any route | `?file=<path>`, `?side=1`, `?modal=<safeKind>` (`projects`/`shortcuts`/`search`/`rewind`/`flow-create`/`new-session`) |
+
+History contract:
+
+- User navigation uses `history.pushState`; boot/hash normalization and fallback use
+  `history.replaceState`. Consecutive identical hashes are never pushed twice (dedup key: the pair
+  of address-bar hash and `lastAppliedHash`).
+- `popstate` and `hashchange` share one handler that restores the route under an
+  `isApplyingHistoryNav` guard, so restoration never pushes a new entry; Back therefore closes
+  `?modal=`, `?file=`, `?side=1` overlays and drawers, and collapses mobile `#chat` back to
+  `#sessions`.
+- Reload boot: the deep link is parsed once before the bootstrap fetch and kept in
+  `state.pendingBootRoute`; the `loadBootstrap` wrapper and the end of `init()` apply it. On a `401`
+  the auth gate keeps `pendingBootRoute` pending and replays it after login completes. If the
+  target session/run no longer exists, the router falls back gracefully and surfaces the localized
+  `route.session_missing_toast` toast.
+
+### 13.4 Web icon size floor and nav icon sizes
+
+- `js/icons.js` clamps every glyph to `MIN_ICON_PX = 14` (`Math.max(14, …)`) with an adaptive
+  stroke width (`1.75` at `<= 16px`, otherwise `1.65`).
+- `index.html` contains **zero** `data-size` values below `14`, and every `.rail-btn` and
+  `.bnav-btn` icon uses `data-size="20"` or larger.
+- `app.js` and every `js/*.js` module contain **zero** `ico(..., 11|12|13)` call sites.
+
+### 13.5 Taste Skill responsive refinements (Tier-1 invariants preserved)
+
+Three explicit refinement blocks sit alongside the existing breakpoints in `app.css`:
+
+- Desktop `@media (min-width: 1025px)`: page/chat padding and gap rhythm, `.chat-doc` max-width
+  `820px`, metric strip spacing, `.swarm-members-grid` gap, settings nav padding.
+- Web/Tablet `@media (min-width: 641px) and (max-width: 1024px)`: wrapped `.chat-header` /
+  `.hdr-right`, auto-fit `.swarm-members-grid`, `.swarm-history-menu` height cap, settings pane
+  padding.
+- Mobile `@media (max-width: 640px)`: full-width `.swarm-history-trigger` / `.swarm-history-bar`,
+  width-capped `.swarm-history-menu`, 44px touch targets, single-column page head and metric
+  strips.
+
+All of these coexist with the Tier-1 invariants verified by `internal/web/web_test.go`: exactly 28
+`:root` tokens, 6 themes, the full WCAG contrast and font-size floors, the 5-slot bottom nav, zero
+native `<select>`, zero inline `onclick=`, and zero `cloneNode` calls.

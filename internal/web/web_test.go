@@ -20304,9 +20304,10 @@ const drainRenderTimers = () => {
   assert.strictEqual(host._innerHTMLWrites, 1, 'initial Swarm mount writes #swarm-host.innerHTML strictly once');
 
   const refreshBtn = host.querySelector('[data-action="swarm-refresh"]');
-  const pillsEl = host.querySelector('[data-swarm-slot="run-pills"]');
-  const livePill = host.querySelector('[data-action="swarm-select-run"][data-run-id="run-live"]');
-  const livePillDot = livePill.querySelector('[data-pill-slot="dot"]');
+  const historyBtn = host.querySelector('#swarm-history-btn');
+  const historyDot = historyBtn.querySelector('[data-swarm-slot="runs-selected-dot"]');
+  const historyTitle = historyBtn.querySelector('[data-swarm-slot="runs-selected-title"]');
+  const historyProgress = historyBtn.querySelector('[data-swarm-slot="runs-selected-progress"]');
   const originBtn = host.querySelector('[data-swarm-btn="origin"]');
   const cancelBtn = host.querySelector('[data-swarm-btn="cancel"]');
   const deleteBtn = host.querySelector('[data-swarm-btn="delete"]');
@@ -20322,10 +20323,9 @@ const drainRenderTimers = () => {
   const inlineCard = getEl('inline-swarm-card');
   const openSwarmBtn = inlineCard.querySelector('[data-action="open-swarm-view"]');
 
-  assert(refreshBtn && livePill && livePillDot && originBtn && cancelBtn && deleteBtn && steerBtn && steerIn && lensCard && cancelMemberBtn && previewPre && entriesDetails && openSwarmBtn, 'all Swarm UI buttons and slots mounted');
+  assert(refreshBtn && historyBtn && historyDot && historyTitle && historyProgress && originBtn && cancelBtn && deleteBtn && steerBtn && steerIn && lensCard && cancelMemberBtn && previewPre && entriesDetails && openSwarmBtn, 'all Swarm UI buttons and slots mounted');
   steerIn.value = 'focus on auth locks';
   entriesDetails.open = true;
-  pillsEl._insertBeforeCount = 0;
   gridEl._insertBeforeCount = 0;
   findingsBody._innerHTMLWrites = 0;
   entriesBody._innerHTMLWrites = 0;
@@ -20364,8 +20364,11 @@ const drainRenderTimers = () => {
 
   assert.strictEqual(host._innerHTMLWrites, 1, 'live swarm_member_delta updates never rewrite #swarm-host.innerHTML');
   assert.strictEqual(host.querySelector('[data-action="swarm-refresh"]'), refreshBtn, 'Refresh button DOM identity preserved');
-  assert.strictEqual(host.querySelector('[data-action="swarm-select-run"][data-run-id="run-live"]'), livePill, 'Run pill button DOM identity preserved');
-  assert.strictEqual(livePill.querySelector('[data-pill-slot="dot"]'), livePillDot, 'Run pill pulse dot DOM identity preserved');
+  assert.strictEqual(host.querySelector('#swarm-history-btn'), historyBtn, 'Swarm history dropdown trigger DOM identity preserved');
+  assert.strictEqual(historyBtn.querySelector('[data-swarm-slot="runs-selected-dot"]'), historyDot, 'History trigger status dot DOM identity preserved');
+  assert(historyDot.classList.contains('pulse'), 'running selected run status dot keeps pulsing across live deltas');
+  assert.strictEqual(historyTitle.textContent, 'Live Review Swarm', 'History trigger title preserved across live deltas');
+  assert.strictEqual(historyProgress.textContent, '0/2', 'History trigger progress updated in place across live deltas');
   assert.strictEqual(host.querySelector('[data-swarm-btn="origin"]'), originBtn, 'Origin Chat button DOM identity preserved');
   assert.strictEqual(host.querySelector('[data-swarm-btn="cancel"]'), cancelBtn, 'Cancel button DOM identity preserved');
   assert.strictEqual(host.querySelector('[data-swarm-btn="delete"]'), deleteBtn, 'Delete button DOM identity preserved');
@@ -20379,7 +20382,7 @@ const drainRenderTimers = () => {
   assert.strictEqual(previewPre.textContent, longText2, 'Member preview text updated in place');
   assert.strictEqual(host.querySelector('details[data-swarm-details="entries"]'), entriesDetails, 'Details element DOM identity preserved');
   assert.strictEqual(entriesDetails.open, true, 'User-opened details state preserved');
-  assert.strictEqual(pillsEl._insertBeforeCount, 0, 'Already-ordered run pills are not detached/reinserted');
+  assert.strictEqual(historyBtn._innerHTMLWrites, 0, 'History trigger markup is never rewritten during live deltas');
   assert.strictEqual(gridEl._insertBeforeCount, 0, 'Already-ordered member cards are not detached/reinserted');
   assert.strictEqual(findingsBody._innerHTMLWrites, 0, 'Unchanged findings body has zero DOM writes during streaming');
   assert.strictEqual(entriesBody._innerHTMLWrites, 0, 'Unchanged entries body has zero DOM writes during streaming');
@@ -22323,12 +22326,14 @@ func TestWebSPASwarmCollapsibleRunHistory(t *testing.T) {
 	}
 	cleanCSS := stripCSSComments(string(cssBytes))
 	for _, want := range []string{
-		".swarm-runs-details",
-		".swarm-runs-details[open] > .swarm-runs-summary .swarm-runs-chevron",
-		".swarm-runs-details > .swarm-run-pills",
+		".swarm-history-trigger",
+		".swarm-history-trigger[aria-expanded=\"true\"]",
+		".swarm-history-chevron",
+		".swarm-history-menu",
+		".swarm-history-item",
 	} {
 		if !strings.Contains(cleanCSS, want) {
-			t.Fatalf("app.css missing required collapsible Swarm run history rule %q", want)
+			t.Fatalf("app.css missing required borderless Swarm history dropdown rule %q", want)
 		}
 	}
 
@@ -22339,6 +22344,7 @@ const wsInstances = [];
 let pendingTimers = [];
 let nextTimerId = 1;
 const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '#swarm/run-1' };
+const historyCalls = [];
 class FakeWS {
   constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
   addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
@@ -22407,7 +22413,10 @@ const ctx = {
   },
   window: {
     innerWidth: 1280, innerHeight: 900, location: winLocation,
-    history: { replaceState(_st, _title, nextHash) { winLocation.hash = String(nextHash); } },
+    history: {
+      pushState(_st, _title, nextHash) { historyCalls.push('push:' + String(nextHash)); winLocation.hash = String(nextHash); },
+      replaceState(_st, _title, nextHash) { historyCalls.push('replace:' + String(nextHash)); winLocation.hash = String(nextHash); }
+    },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     visualViewport: { height: 900, addEventListener() {} },
     addEventListener() {}
@@ -22428,32 +22437,33 @@ const drainRenderTimers = () => {
   const host = getEl('swarm-host');
   assert.strictEqual(host._innerHTMLWrites, 1, 'initial Swarm mount writes #swarm-host.innerHTML once');
 
-  // 1. Collapsible Swarm run history switcher collapsed by default with selected run summary and runs count badge.
-  const runsDetails = host.querySelector('details[data-swarm-details="runs"]');
-  assert(runsDetails, 'must render <details data-swarm-details="runs">');
-  assert.strictEqual(runsDetails.open, false, 'run history switcher must be collapsed by default');
-  assert.strictEqual(runsDetails.hidden, false, 'run history switcher must be visible when runs exist');
+  // 1. Borderless Swarm History Dropdown trigger (#swarm-history-btn) renders inside the header.
+  const trigger = host.querySelector('#swarm-history-btn');
+  assert(trigger, 'must render #swarm-history-btn trigger');
+  assert.strictEqual(trigger.hidden, false, 'history dropdown trigger visible when runs exist');
+  assert.strictEqual(trigger.dataset.action, 'open-swarm-history-menu', 'trigger dispatches open-swarm-history-menu');
+  assert.strictEqual(trigger.getAttribute('aria-haspopup'), 'menu', 'trigger declares aria-haspopup=menu');
+  assert.strictEqual(trigger.getAttribute('aria-expanded'), 'false', 'trigger starts collapsed');
   const selTitleEl = host.querySelector('[data-swarm-slot="runs-selected-title"]');
   const selDotEl = host.querySelector('[data-swarm-slot="runs-selected-dot"]');
   const selProgEl = host.querySelector('[data-swarm-slot="runs-selected-progress"]');
   const runsCountEl = host.querySelector('[data-swarm-slot="runs-count"]');
-  const pillsEl = host.querySelector('.swarm-run-pills');
-  const pillRun1 = pillsEl && pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-1"]');
-  const pillRun2 = pillsEl && pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-2"]');
-  assert(selTitleEl && selDotEl && selProgEl && runsCountEl && pillsEl && pillRun1 && pillRun2, 'all run history switcher slots and pills mounted');
-  assert.strictEqual(selTitleEl.textContent, 'Auth Race Audit', 'selected run summary shows active run title');
-  assert.strictEqual(selProgEl.textContent, '0/2', 'selected run summary shows initial 0/2 progress');
-  assert(selDotEl.classList.contains('pulse'), 'running selected run dot pulses');
-  assert.strictEqual(runsCountEl.textContent, '2', 'runs count badge shows 2');
+  const chevronEl = trigger.querySelector('.swarm-history-chevron');
+  assert(selTitleEl && selDotEl && selProgEl && runsCountEl && chevronEl, 'all dropdown trigger slots mounted');
+  assert.strictEqual(selTitleEl.textContent, 'Auth Race Audit', 'trigger shows the active run title');
+  assert.strictEqual(selProgEl.textContent, '0/2', 'trigger shows initial 0/2 progress');
+  assert(selDotEl.classList.contains('pulse'), 'running selected run status dot pulses');
+  assert.strictEqual(runsCountEl.textContent, '2', 'trigger run count badge shows 2 runs');
+  assert(chevronEl.querySelector('svg'), 'trigger renders the chevron icon');
+  assert.strictEqual(AceLab.state.popover || null, null, 'no dropdown opens on initial render');
 
-  // Live delta while collapsed must keep runsDetails.open === false and preserve .swarm-run-pills identity.
+  // 2. Live WS delta while the dropdown is closed updates trigger slots in place (no DOM rebuild).
   const ws = wsInstances[wsInstances.length - 1];
-  pillsEl._insertBeforeCount = 0;
   ws.emit('message', {
     data: JSON.stringify({
       type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
       payload: JSON.stringify({
-        run_id: 'run-1', member_id: 'lens-1', phase: 'analyzing', status: 'running',
+        run_id: 'run-1', member_id: 'lens-1', phase: 'analyzing', status: 'done',
         tool_calls: 4, text_preview: 'Scanning locks',
         input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 150, est_cost_usd: 0.02,
         ts_ms: 1700000201000
@@ -22461,18 +22471,43 @@ const drainRenderTimers = () => {
     })
   });
   drainRenderTimers();
-  assert.strictEqual(host._innerHTMLWrites, 1, 'collapsed delta patches in place');
-  assert.strictEqual(runsDetails.open, false, 'collapsed switcher remains collapsed on live patchSwarmDOM');
-  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills identity preserved while collapsed');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'closed-dropdown delta patches #swarm-host in place');
+  assert.strictEqual(host.querySelector('#swarm-history-btn'), trigger, 'dropdown trigger DOM identity preserved across live delta');
+  assert.strictEqual(selProgEl.textContent, '1/2', 'trigger progress updated in place to 1/2');
+  assert.strictEqual(selTitleEl.textContent, 'Auth Race Audit', 'trigger title unchanged by live delta');
+  assert.strictEqual(AceLab.state.popover || null, null, 'background delta never opens the dropdown');
 
-  // 2. Expand run history switcher and verify open state + .swarm-run-pills DOM identity survive live patchSwarmDOM updates.
-  runsDetails.open = true;
-  pillsEl._insertBeforeCount = 0;
+  // 3. Opening the custom borderless dropdown renders role=menu / role=menuitemradio into #popover-host.
+  AceLab.handleActionClick(trigger);
+  const popHost = getEl('popover-host');
+  assert.strictEqual(popHost.hidden, false, 'dropdown renders into #popover-host');
+  assert.strictEqual(popHost.getAttribute('role'), 'menu', '#popover-host declares role=menu');
+  assert.strictEqual(trigger.getAttribute('aria-expanded'), 'true', 'trigger aria-expanded flips to true');
+  assert(!/<select/i.test(popHost.innerHTML), 'swarm history dropdown must not render a native <select>');
+  assert.strictEqual(popHost.querySelector('select'), null, 'no native select element created');
+  assert(popHost.classList.contains('swarm-history-menu'), 'dropdown host carries the borderless .swarm-history-menu class');
+  assert(popHost.innerHTML.includes('swarm-history-item'), 'dropdown renders .swarm-history-item rows');
+  const menuItems = popHost.querySelectorAll('[role="menuitemradio"]');
+  assert.strictEqual(menuItems.length, 2, 'dropdown lists one menuitemradio per run');
+  const itemRun1 = popHost.querySelector('.swarm-history-item[data-run-id="run-1"]');
+  const itemRun2 = popHost.querySelector('.swarm-history-item[data-run-id="run-2"]');
+  assert(itemRun1 && itemRun2, 'dropdown renders one item per run');
+  assert.strictEqual(itemRun1.getAttribute('aria-checked'), 'true', 'active run item is aria-checked=true');
+  assert.strictEqual(itemRun2.getAttribute('aria-checked'), 'false', 'inactive run item is aria-checked=false');
+  assert.strictEqual(itemRun1.getAttribute('data-action'), 'swarm-select-run', 'menu item dispatches swarm-select-run');
+  assert.strictEqual(itemRun1.querySelector('[data-history-slot="title"]').textContent, 'Auth Race Audit', 'menu item shows the run title');
+  assert.strictEqual(itemRun1.querySelector('[data-history-slot="progress"]').textContent, '1/2', 'menu item shows run progress');
+  assert(itemRun1.querySelector('[data-history-slot="check"]'), 'selected menu item renders the check icon');
+  assert(popHost.innerHTML.includes('Swarm runs'), 'menu renders the localized section label');
+  assert.strictEqual(AceLab.state.popover && AceLab.state.popover.kind, 'swarm-history', 'popover state tracks the swarm-history kind');
+  assert.strictEqual(AceLab.state.popover && AceLab.state.popover.anchorEl, trigger, 'popover anchors to #swarm-history-btn');
+
+  // 4. Live WS delta while the dropdown is open refreshes menu items in place without closing.
   ws.emit('message', {
     data: JSON.stringify({
       type: 'swarm_member_delta', seq: 0, session_id: 'sess-1',
       payload: JSON.stringify({
-        run_id: 'run-1', member_id: 'lens-1', phase: 'verifying', status: 'running',
+        run_id: 'run-1', member_id: 'anchor-1', phase: 'verifying', status: 'done',
         tool_calls: 6, text_preview: 'Verifying mutex order',
         input_tokens: 4000, cached_input_tokens: 2000, output_tokens: 200, est_cost_usd: 0.03,
         ts_ms: 1700000205000
@@ -22480,46 +22515,55 @@ const drainRenderTimers = () => {
     })
   });
   drainRenderTimers();
+  assert.strictEqual(host._innerHTMLWrites, 1, 'open-dropdown delta patches #swarm-host in place');
+  assert.strictEqual(popHost.hidden, false, 'open dropdown stays visible across live delta');
+  assert.strictEqual(AceLab.state.popover && AceLab.state.popover.kind, 'swarm-history', 'open dropdown keeps popover state');
+  assert.strictEqual(trigger.getAttribute('aria-expanded'), 'true', 'open dropdown keeps aria-expanded=true');
+  const refreshedRun1 = popHost.querySelector('.swarm-history-item[data-run-id="run-1"]');
+  assert(refreshedRun1, 'open dropdown still lists run-1 after the live delta');
+  assert.strictEqual(refreshedRun1.querySelector('[data-history-slot="progress"]').textContent, '2/2', 'open dropdown item progress refreshed in place');
+  assert.strictEqual(selProgEl.textContent, '2/2', 'trigger progress refreshed in place alongside the open dropdown');
+  assert.strictEqual(host.querySelector('#swarm-history-btn'), trigger, 'trigger DOM identity preserved while the dropdown is open');
 
-  assert.strictEqual(host._innerHTMLWrites, 1, 'live delta patches in place without rewriting #swarm-host');
-  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]'), runsDetails, 'runs <details> DOM node identity preserved');
-  assert.strictEqual(runsDetails.open, true, 'expanded runs <details> stays open across live delta patchSwarmDOM');
-  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills DOM node identity preserved');
-  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-1"]'), pillRun1, 'run-1 pill DOM identity preserved');
-  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-2"]'), pillRun2, 'run-2 pill DOM identity preserved');
-  assert.strictEqual(pillsEl._insertBeforeCount, 0, 'existing run pills not detached/reinserted when order unchanged');
-
-  // 3. Member completion + new historical run updates summary & count in place while keeping switcher open.
+  // 5. A new historical run updates the trigger count and the open dropdown in place.
+  swarmsFixture = swarmsFixture.concat([
+    { id: 'run-3', origin_session_id: 'sess-1', kind: 'plan', preset: 'plan', isolation_mode: 'blind', title: 'Planner Check', status: 'done', member_count: 1, done_count: 1, est_cost_usd: 0.02, created_at: 1700000050 }
+  ]);
   detailRun1 = Object.assign(cloneObj(detailRun1), {
     members: [
       Object.assign(cloneObj(detailRun1.members[0]), { status: 'done' }),
       cloneObj(detailRun1.members[1])
     ]
   });
-  swarmsFixture = swarmsFixture.concat([
-    { id: 'run-3', origin_session_id: 'sess-1', kind: 'plan', preset: 'plan', isolation_mode: 'blind', title: 'Planner Check', status: 'done', member_count: 1, done_count: 1, est_cost_usd: 0.02, created_at: 1700000050 }
-  ]);
   await AceLab.loadSwarms();
   await AceLab.loadSwarmDetail('run-1');
   assert.strictEqual(host._innerHTMLWrites, 1, 'loadSwarms + loadSwarmDetail patch in place');
-  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]'), runsDetails, 'runs <details> identity preserved after list update');
-  assert.strictEqual(runsDetails.open, true, 'runs <details> stays open after list update');
-  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills identity preserved after appending run-3');
-  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-1"]'), pillRun1, 'run-1 pill identity preserved after appending run-3');
-  assert.strictEqual(pillsEl.querySelector('[data-action="swarm-select-run"][data-run-id="run-2"]'), pillRun2, 'run-2 pill identity preserved after appending run-3');
-  assert.strictEqual(runsCountEl.textContent, '3', 'runs count badge updated in place to 3');
-  assert.strictEqual(selProgEl.textContent, '1/2', 'selected run summary progress updated in place to 1/2');
+  assert.strictEqual(runsCountEl.textContent, '3', 'trigger run count updated in place to 3');
+  assert.strictEqual(popHost.querySelectorAll('[role="menuitemradio"]').length, 3, 'open dropdown lists the new run without a reload');
+  assert(popHost.querySelector('.swarm-history-item[data-run-id="run-3"]'), 'open dropdown contains the newly appended run');
+  assert.strictEqual(selTitleEl.textContent, 'Auth Race Audit', 'trigger title unchanged by the list refresh');
+  assert.strictEqual(
+    popHost.querySelector('.swarm-history-item[data-run-id="run-1"]').querySelector('[data-history-slot="progress"]').textContent,
+    selProgEl.textContent,
+    'trigger progress stays in sync with the open dropdown item after a list refresh'
+  );
 
-  // 4. Selecting run-2 updates summary text/dot/progress in place while preserving expanded switcher and .swarm-run-pills identity.
-  AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-2' } });
+  // 6. Selecting a run closes the dropdown, updates hash + active run, and patches in place.
+  historyCalls.length = 0;
+  AceLab.handleActionClick(popHost.querySelector('.swarm-history-item[data-run-id="run-2"]'));
   await flush(32);
-  assert.strictEqual(host._innerHTMLWrites, 1, 'selecting run-2 patches in place');
-  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]'), runsDetails, 'runs <details> identity preserved on run switch');
-  assert.strictEqual(runsDetails.open, true, 'runs <details> open state preserved on run switch');
-  assert.strictEqual(host.querySelector('.swarm-run-pills'), pillsEl, '.swarm-run-pills identity preserved on run switch');
-  assert.strictEqual(selTitleEl.textContent, 'Storage GC Survey', 'selected run summary title updated to run-2');
-  assert.strictEqual(selProgEl.textContent, '1/1', 'selected run summary progress reflects run-2 loaded member count');
-  assert.strictEqual(selDotEl.classList.contains('pulse'), false, 'completed run-2 summary dot does not pulse');
+  assert.strictEqual(host._innerHTMLWrites, 1, 'selecting a run patches #swarm-host in place');
+  assert.strictEqual(AceLab.state.popover || null, null, 'selecting a run closes the dropdown');
+  assert.strictEqual(popHost.hidden, true, 'popover host hidden after selecting a run');
+  assert.strictEqual(trigger.getAttribute('aria-expanded'), 'false', 'trigger aria-expanded resets to false');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-2', 'selected run becomes the active run');
+  assert.strictEqual(AceLab.state.currentSwarm && AceLab.state.currentSwarm.id, 'run-2', 'selected run detail hydrated');
+  assert.strictEqual(winLocation.hash, '#swarm/run-2', 'selecting a run updates the URL hash');
+  assert(historyCalls.indexOf('push:#swarm/run-2') >= 0, 'selecting a run pushes a history entry');
+  assert.strictEqual(host.querySelector('#swarm-history-btn'), trigger, 'trigger DOM identity preserved on run switch');
+  assert.strictEqual(selTitleEl.textContent, 'Storage GC Survey', 'trigger title updated to run-2');
+  assert.strictEqual(selProgEl.textContent, '1/1', 'trigger progress reflects run-2 loaded member count');
+  assert.strictEqual(selDotEl.classList.contains('pulse'), false, 'completed run-2 trigger dot does not pulse');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
@@ -22661,7 +22705,6 @@ const drainRenderTimers = () => {
   assert.strictEqual(inlineCard.querySelector('[data-inline-swarm-slot="open-label"]').textContent, 'Open Swarm', 'EN inline card button');
 
   // Expand runs + entries details, keep rejected + notes closed, and set steer draft before live EN->JA switch.
-  host.querySelector('details[data-swarm-details="runs"]').open = true;
   host.querySelector('details[data-swarm-details="entries"]').open = true;
   host.querySelector('#swarm-steer-in').value = 'check lock order';
   const inlineWritesBeforeLangSwitch = inlineCard._innerHTMLWrites;
@@ -22677,8 +22720,8 @@ const drainRenderTimers = () => {
 
   assert.strictEqual(host._innerHTMLWrites, 2, 'live ui_language en->ja rebuilds Swarm skeleton once');
   assert.strictEqual(host.dataset.swarmLang, 'ja', 'swarmLang updated to ja');
-  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]').open, true, 'open runs <details> preserved across en->ja rebuild');
   assert.strictEqual(host.querySelector('details[data-swarm-details="entries"]').open, true, 'open entries <details> preserved across en->ja rebuild');
+  assert.strictEqual(host.querySelector('#swarm-history-btn').getAttribute('aria-label'), 'スウォーム実行', 'JA dropdown trigger aria-label');
   assert.strictEqual(host.querySelector('details[data-swarm-details="rejected"]').open, false, 'closed rejected <details> stays closed across en->ja rebuild');
   assert.strictEqual(host.querySelector('details[data-swarm-details="notes"]').open, false, 'closed notes <details> stays closed across en->ja rebuild');
   assert.strictEqual(host.querySelector('#swarm-steer-in').value, 'check lock order', 'steer input draft preserved across en->ja rebuild');
@@ -22686,8 +22729,13 @@ const drainRenderTimers = () => {
   assert.strictEqual(host.querySelector('.page-title').textContent, 'スウォーム', 'JA header title');
   assert.strictEqual(host.querySelector('.page-subtitle').textContent, '読み取り専用レンズの並列実行、リアルタイム進捗、検証済み合意指摘を確認します。', 'JA header subtitle');
   assert(allText(host.querySelector('[data-action="swarm-refresh"]')).includes('更新'), 'JA refresh button');
-  assert(allText(host.querySelector('details[data-swarm-details="runs"]').querySelector('summary')).includes('スウォーム履歴'), 'JA run history switcher label');
-  assert.strictEqual(host.querySelector('.swarm-run-pills').getAttribute('aria-label'), 'スウォーム履歴一覧', 'JA run pills aria-label');
+  assert.strictEqual(host.querySelector('[data-swarm-slot="runs-selected-title"]').textContent, 'Live Review Run', 'JA dropdown trigger keeps the run title');
+  AceLab.handleActionClick(host.querySelector('#swarm-history-btn'));
+  const jaMenuHost = getEl('popover-host');
+  assert.strictEqual(jaMenuHost.hidden, false, 'JA dropdown opens into #popover-host');
+  assert(jaMenuHost.innerHTML.includes('スウォーム実行'), 'JA dropdown section label localized');
+  assert.strictEqual(jaMenuHost.querySelectorAll('[role="menuitemradio"]').length, 3, 'JA dropdown lists every run');
+  AceLab.closePopover(false);
   assert(allText(host.querySelector('[data-swarm-btn="origin"]')).includes('起動元チャット'), 'JA origin chat button');
   assert(allText(host.querySelector('[data-swarm-btn="cancel"]')).includes('キャンセル'), 'JA cancel button');
   assert(allText(host.querySelector('[data-swarm-btn="delete"]')).includes('削除'), 'JA delete button');
@@ -22731,7 +22779,8 @@ const drainRenderTimers = () => {
   });
   drainRenderTimers();
   assert.strictEqual(host._innerHTMLWrites, 2, 'subsequent JA live delta patches in place');
-  assert.strictEqual(host.querySelector('details[data-swarm-details="runs"]').open, true, 'runs <details> remains open after JA delta');
+  assert.strictEqual(host.querySelector('#swarm-history-btn').getAttribute('aria-label'), 'スウォーム実行', 'JA dropdown trigger survives live JA delta in place');
+  assert.strictEqual(host.querySelector('[data-swarm-slot="runs-selected-title"]').textContent, 'Live Review Run', 'JA dropdown trigger title survives live JA delta');
 
   // Switch to completed shared_board final_review run (run-done) and verify JA findings/entries/badges + inline card on sess-2.
   AceLab.handleActionClick({ dataset: { action: 'swarm-select-run', runId: 'run-done' } });
@@ -25652,4 +25701,1100 @@ const mkEvt = (over) => Object.assign({
 })().catch(err => { console.error(err); process.exit(1); });
 `
 	runEmbeddedSPAScriptHarness(t, "lock_card_unlock_harness", harness)
+}
+
+// webSPARuntimePrelude is appended after swarmMiniDOMPrelude to provide a full
+// document/window/history/fetch harness for the Wave 3A regression tests.
+const webSPARuntimePrelude = `
+let activeDocRef = null;
+const baseMakeNode = makeNode;
+makeNode = function(tag, id) {
+  const n = baseMakeNode(tag, id);
+  n._listeners = {};
+  n.addEventListener = function(type, fn) { (n._listeners[type] = n._listeners[type] || []).push(fn); };
+  n.removeEventListener = function(type, fn) { n._listeners[type] = (n._listeners[type] || []).filter((f) => f !== fn); };
+  n.dispatchEvent = function(type, evt) { (n._listeners[type] || []).slice().forEach((fn) => fn(evt || {})); };
+  n.focus = function() { if (activeDocRef) activeDocRef.activeElement = n; };
+  return n;
+};
+function makeResp(status, obj) {
+  const text = JSON.stringify(obj);
+  return {
+    ok: status >= 200 && status < 300, status,
+    headers: { get: (k) => String(k).toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => JSON.parse(text), text: async () => text
+  };
+}
+function qsaRoot(root, sel) {
+  const parts = String(sel || '').split(',');
+  const out = [];
+  for (const p of parts) {
+    const t = p.trim();
+    if (!t) continue;
+    for (const n of walkFind(root, t, true)) { if (out.indexOf(n) === -1) out.push(n); }
+  }
+  return out;
+}
+function createWebEnv(opts) {
+  const o = opts || {};
+  const root = makeNode('html', 'html');
+  parseHTMLInto(root, String(o.html || ''));
+  const docListeners = {};
+  const winListeners = {};
+  const storage = new Map();
+  const historyCalls = [];
+  const fetchCalls = [];
+  const wsInstances = [];
+  const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: String(o.hash || '') };
+  const doc = {
+    readyState: 'complete', documentElement: root,
+    body: root.querySelector('body') || makeNode('body', 'body'),
+    activeElement: null,
+    createElement: (tag) => makeNode(tag),
+    createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    getElementById: (id) => { if (!byIdMap.has(id)) makeNode('div', id); return byIdMap.get(id); },
+    querySelector: (sel) => qsaRoot(root, sel)[0] || null,
+    querySelectorAll: (sel) => qsaRoot(root, sel),
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    removeEventListener(type, fn) { docListeners[type] = (docListeners[type] || []).filter((f) => f !== fn); },
+    dispatch(type, evt) { (docListeners[type] || []).forEach((fn) => fn(evt || {})); }
+  };
+  activeDocRef = doc;
+  const history = {
+    pushState(st, title, url) { const h = String(url); historyCalls.push({ kind: 'push', hash: h }); winLocation.hash = h; },
+    replaceState(st, title, url) { const h = String(url); historyCalls.push({ kind: 'replace', hash: h }); winLocation.hash = h; }
+  };
+  class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+    addEventListener(ev, fn) { (this.handlers[ev] = this.handlers[ev] || []).push(fn); }
+    emit(ev, payload) { (this.handlers[ev] || []).forEach((fn) => fn(payload)); }
+    close() { this.readyState = 3; }
+  }
+  FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+  const navigator = { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] };
+  const localStorage = {
+    getItem: (k) => storage.has(k) ? storage.get(k) : null,
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k)
+  };
+  const win = {
+    innerWidth: o.innerWidth || 1280, innerHeight: 900, location: winLocation, history, document: doc,
+    localStorage, navigator, Notification: class { static async requestPermission() { return 'denied'; } },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { width: o.innerWidth || 1280, height: 900, scale: 1, offsetLeft: 0, offsetTop: 0, addEventListener() {}, removeEventListener() {} },
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter((f) => f !== fn); },
+    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id)
+  };
+  const env = {
+    doc, win, root, historyCalls, fetchCalls, wsInstances, storage, winLocation, byIdMap,
+    emitWindow(type, evt) { (winListeners[type] || []).slice().forEach((fn) => fn(evt || {})); }
+  };
+  const ctx = {
+    console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+    Promise, parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+    atob: (x) => Buffer.from(String(x), 'base64').toString('binary'),
+    btoa: (x) => Buffer.from(String(x), 'binary').toString('base64'),
+    localStorage, navigator, document: doc, window: win, location: winLocation,
+    WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id),
+    setInterval: () => 1, clearInterval: () => {},
+    fetch: async (url, ropts) => {
+      const method = String((ropts && ropts.method) || 'GET').toUpperCase();
+      const body = ropts && ropts.body ? String(ropts.body) : '';
+      const call = { url: String(url), method, body };
+      fetchCalls.push(call);
+      if (typeof o.fetch === 'function') return o.fetch(call, env, ctx);
+      return makeResp(200, {});
+    }
+  };
+  env.ctx = ctx;
+  env.flush = async (n) => { for (let i = 0; i < (n || 16); i++) await new Promise((r) => setImmediate(r)); };
+  vm.createContext(ctx);
+  for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+  env.AceLab = ctx.window.AceLab;
+  return env;
+}
+`
+
+func extractCoreI18NBlocks(t *testing.T, coreJS string) (map[string]string, map[string]string) {
+	t.Helper()
+	extract := func(locale string) map[string]string {
+		marker := "\n    " + locale + ": {"
+		start := strings.Index(coreJS, marker)
+		if start < 0 {
+			t.Fatalf("core.js I18N.%s block marker missing", locale)
+		}
+		rest := coreJS[start+len(marker):]
+		end := strings.Index(rest, "\n    }")
+		if end < 0 {
+			t.Fatalf("core.js I18N.%s block terminator missing", locale)
+		}
+		out := map[string]string{}
+		for _, m := range regexp.MustCompile(`(?m)^\s*'([^']+)':\s*'((?:[^'\\]|\\.)*)'`).FindAllStringSubmatch(rest[:end], -1) {
+			if _, dup := out[m[1]]; dup {
+				t.Fatalf("core.js I18N.%s has duplicate key %q", locale, m[1])
+			}
+			out[m[1]] = m[2]
+		}
+		return out
+	}
+	en, ja := extract("en"), extract("ja")
+	if len(en) < 100 || len(ja) < 100 {
+		t.Fatalf("static I18N extraction regressed: en=%d ja=%d", len(en), len(ja))
+	}
+	return en, ja
+}
+
+func assertStaticI18nParity(t *testing.T, indexHTML string, enKeys, jaKeys map[string]string) {
+	t.Helper()
+	if len(enKeys) != len(jaKeys) {
+		t.Fatalf("I18N en/ja key sets differ in size: en=%d ja=%d", len(enKeys), len(jaKeys))
+	}
+	for k := range enKeys {
+		if _, ok := jaKeys[k]; !ok {
+			t.Fatalf("I18N.ja missing key present in en: %q", k)
+		}
+	}
+	for k := range jaKeys {
+		if _, ok := enKeys[k]; !ok {
+			t.Fatalf("I18N.en missing key present in ja: %q", k)
+		}
+	}
+	tagRe := regexp.MustCompile(`(?s)<([a-zA-Z0-9-]+)\b([^>]*)>`)
+	attrRe := regexp.MustCompile(`([a-zA-Z0-9_:-]+)\s*=\s*"([^"]*)"`)
+	checkedHooks := 0
+	for _, tm := range tagRe.FindAllStringSubmatch(indexHTML, -1) {
+		attrs := map[string]string{}
+		for _, am := range attrRe.FindAllStringSubmatch(tm[2], -1) {
+			attrs[am[1]] = am[2]
+		}
+		for _, pair := range [][2]string{{"aria-label", "data-i18n-aria"}, {"title", "data-i18n-title"}, {"placeholder", "data-i18n-placeholder"}} {
+			if _, has := attrs[pair[0]]; !has {
+				continue
+			}
+			key, hasKey := attrs[pair[1]]
+			if !hasKey || strings.TrimSpace(key) == "" {
+				t.Fatalf("index.html <%s> carries %s=%q without %s", tm[1], pair[0], attrs[pair[0]], pair[1])
+			}
+			if _, ok := enKeys[key]; !ok {
+				t.Fatalf("index.html %s key %q missing from I18N.en", pair[1], key)
+			}
+			if _, ok := jaKeys[key]; !ok {
+				t.Fatalf("index.html %s key %q missing from I18N.ja", pair[1], key)
+			}
+			checkedHooks++
+		}
+		for k, v := range attrs {
+			if !strings.HasPrefix(k, "data-i18n") || strings.TrimSpace(v) == "" {
+				continue
+			}
+			if _, ok := enKeys[v]; !ok {
+				t.Fatalf("index.html %s key %q missing from I18N.en", k, v)
+			}
+			if _, ok := jaKeys[v]; !ok {
+				t.Fatalf("index.html %s key %q missing from I18N.ja", k, v)
+			}
+		}
+	}
+	if checkedHooks < 40 {
+		t.Fatalf("index.html aria/title/placeholder i18n hook scan regressed to %d hooks", checkedHooks)
+	}
+}
+
+func TestEmbeddedSPAi18nFullParityAndLiveRefresh(t *testing.T) {
+	staticFS := StaticFS()
+	readStatic := func(rel string) string {
+		b, err := fs.ReadFile(staticFS, rel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", rel, err)
+		}
+		return string(b)
+	}
+	indexHTML := readStatic("index.html")
+	enKeys, jaKeys := extractCoreI18NBlocks(t, readStatic("js/core.js"))
+	assertStaticI18nParity(t, indexHTML, enKeys, jaKeys)
+	trRe := regexp.MustCompile(`\btr\(\s*'((?:[^'\\]|\\.)*)'`)
+	checkedTr := 0
+	scanFiles := append([]string{"app.js"}, ScriptLoadOrder[:len(ScriptLoadOrder)-1]...)
+	for _, rel := range scanFiles {
+		for _, m := range trRe.FindAllStringSubmatch(readStatic(rel), -1) {
+			key := m[1]
+			checkedTr++
+			if _, ok := enKeys[key]; !ok {
+				t.Fatalf("%s tr(%q, ...) missing from I18N.en", rel, key)
+			}
+			if _, ok := jaKeys[key]; !ok {
+				t.Fatalf("%s tr(%q, ...) missing from I18N.ja", rel, key)
+			}
+		}
+	}
+	if checkedTr < 1000 {
+		t.Fatalf("tr('key', ...) scan regressed to %d literal call sites", checkedTr)
+	}
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + buildI18nLiveRefreshHarness(indexHTML)
+	runEmbeddedSPAScriptHarness(t, "i18n_full_parity_live_refresh_harness", harness)
+}
+
+func buildI18nLiveRefreshHarness(indexHTML string) string {
+	return `
+const HTML = ` + strconv.Quote(indexHTML) + `;
+const sessionLocked = { id: 'sess-lock', title: 'Locked Session', monogram: 'GN', accent_token: 'neutral', attention_state: 'blocked', consecutive_gate_failures: 3, attention_summary: '', turn_count: 1, updated_at: 1700000200 };
+const swarms = [
+  { id: 'run-1', origin_session_id: 'sess-lock', kind: 'review', preset: 'review', isolation_mode: 'blind', title: 'Run One', status: 'running', member_count: 2, done_count: 0, created_at: 1700000200 },
+  { id: 'run-2', origin_session_id: 'sess-lock', kind: 'explore', preset: 'explore', isolation_mode: 'shared_board', title: 'Run Two', status: 'done', member_count: 1, done_count: 1, created_at: 1700000100 }
+];
+const bootSettings = { ui_language: 'en', theme: 'everforest-dark', send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'default', code_wrap: false, hide_flow_sessions: true, notify_browser: false, notify_sound: false, feature_models: {} };
+const env = createWebEnv({
+  html: HTML,
+  fetch: (call) => {
+    const url = call.url;
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [], general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 1 },
+        workers_summary: { warm: 1, max_warm: 4, running: 1, active_swarms: 1 },
+        quota: [], quota_buckets: [], swarms: cloneObj(swarms), offload_leases: [], available_models: [],
+        settings: cloneObj(bootSettings), settings_revision: 1,
+        sessions: { needs_attention: [cloneObj(sessionLocked)], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/sess-lock/evidence')) return makeResp(200, { captures: [] });
+    if (url.startsWith('/api/v1/sessions/sess-lock')) return makeResp(200, { session: cloneObj(sessionLocked), events: [], checkpoints: [], prompt_queue: [] });
+    if (url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(swarms) });
+    if (url.startsWith('/api/v1/swarms/')) return makeResp(200, Object.assign({ goal: 'Run goal', quorum: 2, est_cost_usd: 0.01, members: [], entries: [] }, cloneObj(swarms[0])));
+    if (url.startsWith('/api/v1/flows')) return makeResp(200, { flows: [] });
+    if (url.startsWith('/api/v1/ops/consolidate/status')) return makeResp(200, {});
+    if (url.startsWith('/api/v1/ops')) return makeResp(200, { incidents: [], reversible_facts: [], scheduled_jobs: [], engine_inspector: {}, knowledge_flags: {} });
+    return makeResp(200, {});
+  }
+});
+const AceLab = env.AceLab;
+const flush = env.flush;
+(async () => {
+  await flush(24);
+  const en = AceLab.I18N.en, ja = AceLab.I18N.ja;
+  const enKeys = Object.keys(en).sort(), jaKeys = Object.keys(ja).sort();
+  assert.deepStrictEqual(jaKeys, enKeys, 'I18N.ja key set must strictly equal I18N.en');
+  assert(enKeys.length > 100, 'I18N must be populated');
+  for (const k of enKeys) {
+    assert.strictEqual(typeof en[k], 'string', 'I18N.en[' + k + '] type');
+    assert.strictEqual(typeof ja[k], 'string', 'I18N.ja[' + k + '] type');
+    assert(en[k].trim() !== '', 'I18N.en[' + k + '] empty');
+    assert(ja[k].trim() !== '', 'I18N.ja[' + k + '] empty');
+    assert.notStrictEqual(en[k], k, 'I18N.en[' + k + '] raw key fallback');
+    assert.notStrictEqual(ja[k], k, 'I18N.ja[' + k + '] raw key fallback');
+  }
+  const allI18nNodes = env.doc.querySelectorAll('[data-i18n], [data-i18n-placeholder], [data-i18n-aria], [data-i18n-title]');
+  assert(allI18nNodes.length > 60, 'static index.html i18n hooks parsed, got ' + allI18nNodes.length);
+  for (const n of allI18nNodes) {
+    for (const k of ['i18n', 'i18nPlaceholder', 'i18nAria', 'i18nTitle']) {
+      const key = n.dataset[k];
+      if (!key) continue;
+      assert(Object.prototype.hasOwnProperty.call(en, key), 'static hook key ' + key + ' missing in en');
+      assert(Object.prototype.hasOwnProperty.call(ja, key), 'static hook key ' + key + ' missing in ja');
+    }
+  }
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-lock', 'locked session selects on boot');
+  const bnavLabel = env.byIdMap.get('bnav-sessions-label');
+  assert.strictEqual(bnavLabel.textContent, en['nav.sessions'], 'static DOM en translation');
+  const searchIn = env.byIdMap.get('session-search');
+  assert.strictEqual(searchIn.placeholder, en['sidebar.search_placeholder'], 'static placeholder en');
+  const sidebar = env.byIdMap.get('sidebar-sections');
+  assert(sidebar.innerHTML.includes(en['sidebar.needs_attention']), 'sidebar en section label');
+  assert(sidebar.innerHTML.includes(en['sidebar.recent']), 'sidebar en recent label');
+  const lockTitle = env.byIdMap.get('lock-banner-title');
+  assert.strictEqual(env.byIdMap.get('lock-banner').hidden, false, 'lock banner visible for blocked 3-strike session');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.three_strike_title'], 'lock banner en title');
+  const unlockIn = env.byIdMap.get('unlock-in');
+  assert.strictEqual(unlockIn.placeholder, en['chat.lock.input_placeholder'], 'lock banner en placeholder');
+  assert.strictEqual(unlockIn.getAttribute('aria-label'), en['chat.lock.input_aria'], 'lock banner en aria');
+  AceLab.switchView('swarm');
+  await flush(16);
+  const trigger = env.byIdMap.get('swarm-history-btn');
+  assert(trigger, 'swarm history trigger rendered');
+  assert(trigger.getAttribute('aria-label').indexOf(en['swarm.history_label']) !== -1, 'trigger en aria label');
+  AceLab.openSwarmHistoryMenu(trigger);
+  await flush(6);
+  const popHost = env.byIdMap.get('popover-host');
+  assert.strictEqual(popHost.hidden, false, 'swarm history menu open');
+  assert(popHost.classList.contains('swarm-history-menu'), 'popover host carries swarm-history-menu');
+  assert(popHost.innerHTML.includes(en['swarm.history_label']), 'menu en label');
+  assert.strictEqual(env.wsInstances.length, 1, 'WS connected');
+  const ws = env.wsInstances[0];
+  const settingsBase = cloneObj(AceLab.state.settings);
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 0, kind: 'settings_updated', payload: JSON.stringify({ revision: 2, settings: Object.assign({}, settingsBase, { ui_language: 'ja' }) }) }) });
+  await flush(24);
+  assert.strictEqual(AceLab.state.settings.ui_language, 'ja', 'language switched to ja');
+  assert.strictEqual(env.root.lang, 'ja', 'documentElement.lang ja');
+  assert.strictEqual(bnavLabel.textContent, ja['nav.sessions'], 'static DOM ja translation');
+  assert.strictEqual(searchIn.placeholder, ja['sidebar.search_placeholder'], 'static placeholder ja');
+  assert(sidebar.innerHTML.includes(ja['sidebar.needs_attention']), 'sidebar ja needs-attention label');
+  assert(sidebar.innerHTML.includes(ja['sidebar.recent']), 'sidebar ja recent label');
+  assert.strictEqual(lockTitle.textContent, ja['chat.lock.three_strike_title'], 'lock banner ja title');
+  assert.strictEqual(unlockIn.placeholder, ja['chat.lock.input_placeholder'], 'lock banner ja placeholder');
+  assert.strictEqual(unlockIn.getAttribute('aria-label'), ja['chat.lock.input_aria'], 'lock banner ja aria');
+  const triggerJa = env.byIdMap.get('swarm-history-btn');
+  assert(triggerJa, 'swarm history trigger exists after ja switch');
+  assert(triggerJa.getAttribute('aria-label').indexOf(ja['swarm.history_label']) !== -1, 'trigger ja aria label');
+  assert.strictEqual(AceLab.state.popover && AceLab.state.popover.kind, 'swarm-history', 'open swarm history menu survives live language switch');
+  assert.strictEqual(popHost.hidden, false, 'popover host still visible after live language switch');
+  assert(popHost.innerHTML.includes(ja['swarm.history_label']), 'open menu re-rendered with ja label');
+  assert.strictEqual(triggerJa.getAttribute('aria-expanded'), 'true', 'new trigger stays aria-expanded under open menu');
+  ws.emit('message', { data: JSON.stringify({ type: 'event', seq: 0, kind: 'settings_updated', payload: JSON.stringify({ revision: 3, settings: Object.assign({}, settingsBase, { ui_language: 'en' }) }) }) });
+  await flush(24);
+  assert.strictEqual(AceLab.state.settings.ui_language, 'en', 'language switched back to en');
+  assert.strictEqual(bnavLabel.textContent, en['nav.sessions'], 'static DOM back to en');
+  assert(sidebar.innerHTML.includes(en['sidebar.needs_attention']), 'sidebar back to en');
+  assert.strictEqual(lockTitle.textContent, en['chat.lock.three_strike_title'], 'lock banner back to en');
+  const triggerEn = env.byIdMap.get('swarm-history-btn');
+  assert(triggerEn.getAttribute('aria-label').indexOf(en['swarm.history_label']) !== -1, 'trigger back to en');
+  assert.strictEqual(AceLab.state.popover && AceLab.state.popover.kind, 'swarm-history', 'menu still open after en switch');
+  assert(popHost.innerHTML.includes(en['swarm.history_label']), 'open menu back to en label');
+  assert.strictEqual(env.fetchCalls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, 1, 'live language switch never reloads bootstrap');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+}
+
+const webRouterFixtures = `
+const sess1 = { id: 'sess-1', title: 'First', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', turn_count: 1, updated_at: 1700000200 };
+const sess2 = { id: 'sess-2', title: 'Second', monogram: 'GN', accent_token: 'neutral', attention_state: 'idle', turn_count: 1, updated_at: 1700000100 };
+const flowRun = { id: 'run-1', origin_session_id: 'sess-1', title: 'Flow One', status: 'running', nodes: [{ id: 'node-1', title: 'Node One', kind: 'agent', status: 'running' }] };
+const swarms = [
+  { id: 'run-1', origin_session_id: 'sess-1', kind: 'review', preset: 'review', title: 'Swarm One', status: 'running', member_count: 1, done_count: 0, created_at: 1700000200 },
+  { id: 'run-2', origin_session_id: 'sess-1', kind: 'explore', preset: 'explore', title: 'Swarm Two', status: 'done', member_count: 1, done_count: 1, created_at: 1700000100 }
+];
+const bootSettings = { ui_language: 'en', theme: 'everforest-dark', send_key: 'enter', thinking_display: 'collapse_on_reply', font_scale: 'default', code_wrap: false, hide_flow_sessions: true, notify_browser: false, notify_sound: false, feature_models: {} };
+function routerFetch(opts, stateRef) {
+  return (call) => {
+    const url = call.url;
+    if (url === '/api/v1/auth/status') return makeResp(200, { passkey_available: false });
+    if (url === '/api/v1/auth/session') {
+      if (String(call.body || '').indexOf('tok') !== -1) { stateRef.authed = true; return makeResp(200, { authenticated: true }); }
+      return makeResp(401, { error: { code: 'unauthorized', message: 'bad token' } });
+    }
+    if (opts.requireAuth && !stateRef.authed) return makeResp(401, { error: { code: 'unauthorized', message: 'auth required' } });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [] }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0 }, quota: [], quota_buckets: [],
+        swarms: cloneObj(swarms), offload_leases: [], available_models: [],
+        settings: cloneObj(bootSettings), settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sess1), cloneObj(sess2)] },
+        active_flows: [cloneObj(flowRun)], events_delta: [], latest_seq: 5
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/sess-1/evidence') || url.startsWith('/api/v1/sessions/sess-2/evidence')) return makeResp(200, { captures: [] });
+    if (url.indexOf('/side-session') !== -1) return makeResp(200, { exists: false, session: null, configured_slot: null, events: [] });
+    if (url.indexOf('/file?') !== -1) {
+      const pm = /[?&]path=([^&]+)/.exec(url);
+      const fp = pm ? decodeURIComponent(pm[1]) : 'README.md';
+      return makeResp(200, { path: fp, kind: 'markdown', content: '# Readme', size: 8, root_id: 'worktree' });
+    }
+    if (url.indexOf('/files?') !== -1) return makeResp(200, { root: { id: 'worktree' }, rel_path: '', parent_rel: '', entries: [] });
+    if (url.startsWith('/api/v1/sessions/missing')) return makeResp(404, { error: { code: 'not_found', message: 'session missing' } });
+    if (url.startsWith('/api/v1/sessions/')) {
+      const m = /^\/api\/v1\/sessions\/([^/?]+)/.exec(url);
+      const sid = decodeURIComponent(m ? m[1] : 'sess-1');
+      const base = sid === 'sess-2' ? sess2 : sess1;
+      return makeResp(200, { session: cloneObj(base), events: [], checkpoints: [], prompt_queue: [] });
+    }
+    if (url === '/api/v1/swarms') return makeResp(200, { swarms: cloneObj(swarms) });
+    if (url.startsWith('/api/v1/swarms/missing')) return makeResp(404, { error: { code: 'not_found', message: 'swarm missing' } });
+    if (url.startsWith('/api/v1/swarms/')) {
+      const m = /^\/api\/v1\/swarms\/([^/?]+)/.exec(url);
+      const rid = decodeURIComponent(m ? m[1] : 'run-1');
+      const hit = swarms.find((r) => r.id === rid) || swarms[0];
+      return makeResp(200, Object.assign({ goal: 'Goal', quorum: 1, est_cost_usd: 0.01, members: [], entries: [] }, cloneObj(hit)));
+    }
+    if (url.indexOf('/api/v1/flows?') === 0 || url === '/api/v1/flows') return makeResp(200, { flows: [cloneObj(flowRun)] });
+    if (url.indexOf('/nodes/') !== -1) return makeResp(200, { id: 'node-1', title: 'Node One', kind: 'agent', status: 'running' });
+    if (url.startsWith('/api/v1/flows/missing')) return makeResp(404, { error: { code: 'not_found', message: 'flow missing' } });
+    if (url.startsWith('/api/v1/flows/')) return makeResp(200, cloneObj(flowRun));
+    if (url.startsWith('/api/v1/tasks')) return makeResp(200, { tasks: [], incidents: [], scheduled_jobs: [], webhook_jobs: [] });
+    if (url.startsWith('/api/v1/knowledge')) return makeResp(200, { proposals: [], facts: [], macros: [], rules: [], owner_profile: {} });
+    if (url.startsWith('/api/v1/profiles')) return makeResp(200, { profiles: [{ profile_id: 'prof-1', name: 'Profile One', effective: {} }], engines: [] });
+    if (url.startsWith('/api/v1/ops/consolidate/status')) return makeResp(200, {});
+    if (url.startsWith('/api/v1/ops')) return makeResp(200, { incidents: [], reversible_facts: [], scheduled_jobs: [], engine_inspector: {}, knowledge_flags: {} });
+    if (url.startsWith('/api/v1/settings')) return makeResp(200, { settings: cloneObj(bootSettings), revision: 1 });
+    return makeResp(200, {});
+  };
+}
+function routerBoot(opts) {
+  const stateRef = { authed: !opts.requireAuth };
+  const env = createWebEnv(Object.assign({ html: '', fetch: routerFetch(opts, stateRef) }, opts));
+  env.stateRef = stateRef;
+  return env;
+}
+`
+
+func TestEmbeddedSPAReloadAndHistoryBackForward(t *testing.T) {
+	t.Run("navigation_and_popstate", func(t *testing.T) {
+		harness := swarmMiniDOMPrelude + webSPARuntimePrelude + webRouterFixtures + `
+(async () => {
+  const env = routerBoot({ hash: '#chat/sess-1' });
+  const AceLab = env.AceLab; const flush = env.flush;
+  await flush(24);
+  const pushes = () => env.historyCalls.filter(c => c.kind === 'push');
+  const lastPush = () => { const p = pushes(); return p.length ? p[p.length - 1].hash : null; };
+  env.historyCalls.length = 0;
+  AceLab.switchView('flow'); await flush(8);
+  assert.strictEqual(lastPush(), '#flow', 'switchView flow pushes #flow');
+  assert.strictEqual(pushes().length, 1, 'one push for flow');
+  AceLab.switchView('flow'); await flush(4);
+  assert.strictEqual(pushes().length, 1, 'consecutive identical switchView dedups');
+  AceLab.switchView('knowledge'); await flush(8);
+  assert.strictEqual(lastPush(), '#knowledge/proposals', 'knowledge default subtab hash');
+  AceLab.selectKnowledgeSubtab('facts'); await flush(4);
+  assert.strictEqual(lastPush(), '#knowledge/facts', 'knowledge subtab pushes');
+  AceLab.switchView('tasks'); await flush(8);
+  assert.strictEqual(lastPush(), '#tasks', 'tasks hash');
+  AceLab.setTasksFilter('enabled'); await flush(4);
+  assert.strictEqual(lastPush(), '#tasks/enabled', 'tasks subtab pushes');
+  AceLab.switchView('profiles'); await flush(8);
+  assert.strictEqual(lastPush(), '#profiles', 'profiles hash');
+  AceLab.selectProfileById('prof-1'); await flush(4);
+  assert.strictEqual(lastPush(), '#profiles/prof-1', 'profile selection pushes');
+  AceLab.selectProfilesSubtab('engines'); await flush(4);
+  assert.strictEqual(lastPush(), '#profiles/prof-1?tab=plugins', 'profiles engines subtab pushes tab=plugins');
+  AceLab.switchView('settings'); await flush(8);
+  assert.strictEqual(lastPush(), '#settings', 'settings hash');
+  AceLab.selectSettingsSection('appearance'); await flush(4);
+  assert.strictEqual(lastPush(), '#settings/appearance', 'settings section pushes');
+  const beforeDedup = pushes().length;
+  AceLab.selectSettingsSection('appearance'); await flush(4);
+  assert.strictEqual(pushes().length, beforeDedup, 'identical settings section dedups');
+  AceLab.switchView('chat'); await flush(6);
+  AceLab.selectSession('sess-2'); await flush(12);
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-2', 'selectSession selects sess-2');
+  assert.strictEqual(lastPush(), '#chat/sess-2', 'selectSession pushes #chat/<sid>');
+  AceLab.switchView('swarm'); await flush(10);
+  AceLab.actions['swarm-select-run']({ dataset: { runId: 'run-2' } }); await flush(12);
+  assert.strictEqual(lastPush(), '#swarm/run-2', 'swarm-select-run pushes #swarm/<runId>');
+  AceLab.switchView('chat'); await flush(8);
+  await AceLab.openModal('projects'); await flush(8);
+  assert.strictEqual(lastPush(), '#chat/sess-2?modal=projects', 'opening modal pushes ?modal=projects');
+  AceLab.closeModal(); await flush(4);
+  assert.strictEqual(lastPush(), '#chat/sess-2?modal=projects', 'closing modal via replaceState does not push');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-2', 'closing modal replaces hash without modal');
+  await AceLab.openSessionFile('README.md', 0, 0); await flush(12);
+  assert.strictEqual(lastPush(), '#chat/sess-2?file=README.md', 'opening file drawer pushes ?file=<path>');
+  assert(AceLab.state.fileCurrent && AceLab.state.fileCurrent.path === 'README.md', 'file content loaded');
+  AceLab.closeFileDrawer(); await flush(6);
+  AceLab.openSideSession(); await flush(12);
+  assert.strictEqual(lastPush(), '#chat/sess-2?side=1', 'opening side session pushes ?side=1');
+  AceLab.closeSideSession(); await flush(6);
+  AceLab.switchView('flow'); await flush(8);
+  AceLab.inspectFlowNode('run-1', 'node-1'); await flush(10);
+  assert.strictEqual(lastPush(), '#flow/run-1/node-1', 'opening node inspector pushes #flow/<run>/<node>');
+  const popTo = async (hash) => {
+    const before = pushes().length;
+    env.winLocation.hash = hash;
+    env.emitWindow('popstate');
+    await flush(14);
+    assert.strictEqual(pushes().length, before, 'popstate to ' + hash + ' must never pushState');
+  };
+  await popTo('#flow/run-1/node-1?filter=active');
+  assert.strictEqual(AceLab.state.view, 'flow', 'pop flow view');
+  assert.strictEqual(AceLab.state.flowStatusFilter, 'active', 'pop flow filter');
+  assert.strictEqual(AceLab.state.selectedNodeId, 'node-1', 'pop flow node');
+  assert.strictEqual(AceLab.state.focusedRunId, 'run-1', 'pop flow run');
+  await popTo('#swarm/run-2');
+  assert.strictEqual(AceLab.state.view, 'swarm', 'pop swarm view');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-2', 'pop swarm run');
+  await popTo('#tasks/enabled');
+  assert.strictEqual(AceLab.state.view, 'tasks', 'pop tasks view');
+  assert.strictEqual(AceLab.state.tasksFilter, 'enabled', 'pop tasks subtab');
+  await popTo('#ops');
+  assert.strictEqual(AceLab.state.view, 'tasks', 'legacy #ops normalizes to tasks');
+  assert.strictEqual(env.winLocation.hash, '#tasks', 'legacy #ops replaceState normalizes to #tasks');
+  await popTo('#knowledge/facts');
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'pop knowledge view');
+  assert.strictEqual(AceLab.state.knowledgeSubtab, 'facts', 'pop knowledge subtab');
+  await popTo('#profiles/prof-1?tab=plugins');
+  assert.strictEqual(AceLab.state.view, 'profiles', 'pop profiles view');
+  assert.strictEqual(AceLab.state.selectedProfileId, 'prof-1', 'pop profiles id');
+  assert.strictEqual(AceLab.state.profilesSubtab, 'engines', 'pop profiles plugins tab');
+  await popTo('#settings/appearance');
+  assert.strictEqual(AceLab.state.view, 'settings', 'pop settings view');
+  assert.strictEqual(AceLab.state.settingsSection, 'appearance', 'pop settings section');
+  assert.strictEqual(AceLab.state.routeSettingsSection, 'appearance', 'pop route settings section');
+  await popTo('#settings/system');
+  assert.strictEqual(AceLab.state.view, 'settings', 'legacy settings system view');
+  assert.strictEqual(AceLab.state.routeSettingsSection, 'runtime', 'legacy system normalizes to runtime');
+  assert.strictEqual(env.winLocation.hash, '#settings/runtime', 'legacy system replaces hash to runtime');
+  await popTo('#chat/sess-2');
+  assert.strictEqual(AceLab.state.view, 'chat', 'pop chat view');
+  assert.strictEqual(AceLab.state.currentSessionId, 'sess-2', 'pop chat session');
+  const hashBefore = pushes().length;
+  env.winLocation.hash = '#knowledge/bogus';
+  env.emitWindow('hashchange'); await flush(14);
+  assert.strictEqual(pushes().length, hashBefore, 'hashchange handler never pushes');
+  assert.strictEqual(AceLab.state.view, 'chat', 'unknown knowledge subtab falls back to chat');
+  assert(env.winLocation.hash.indexOf('bogus') === -1, 'unknown knowledge subtab hash is replaced');
+  await popTo('#sessions');
+  assert.strictEqual(AceLab.state.view, 'chat', '#sessions normalizes to chat on desktop');
+  assert.strictEqual(env.winLocation.hash, '#chat', 'desktop #sessions replaceState -> #chat');
+  await popTo('#chat/sess-2?modal=projects'); await flush(8);
+  assert.strictEqual(AceLab.state.modalKind, 'projects', 'pop restores modal overlay');
+  await popTo('#chat/sess-2');
+  assert.strictEqual(AceLab.state.modalKind, null, 'Back closes modal');
+  await popTo('#chat/sess-2?file=README.md'); await flush(10);
+  assert.strictEqual(AceLab.state.filePanelOpen, true, 'pop restores file drawer');
+  assert.strictEqual(AceLab.state.fileCurrent.path, 'README.md', 'pop restores file path');
+  await popTo('#chat/sess-2');
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'Back closes file drawer');
+  await popTo('#chat/sess-2?side=1'); await flush(8);
+  assert.strictEqual(AceLab.state.sideSessionOpen, true, 'pop restores side session');
+  await popTo('#chat/sess-2');
+  assert.strictEqual(AceLab.state.sideSessionOpen, false, 'Back closes side session');
+  await popTo('#flow/run-1/node-1');
+  assert.strictEqual(AceLab.state.selectedNodeId, 'node-1', 'pop reopens node inspector');
+  await popTo('#flow/run-1');
+  assert.strictEqual(AceLab.state.selectedNodeId, null, 'Back closes node inspector');
+  env.win.innerWidth = 600;
+  await popTo('#chat/sess-2');
+  assert.strictEqual(AceLab.state.view, 'chat', 'mobile chat view');
+  await popTo('#sessions');
+  assert.strictEqual(AceLab.state.view, 'sessions', 'mobile Back shows #sessions view');
+  env.win.innerWidth = 1280;
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+		runEmbeddedSPAScriptHarness(t, "router_navigation_popstate_harness", harness)
+	})
+	t.Run("reload_boot_and_auth", func(t *testing.T) {
+		harness := swarmMiniDOMPrelude + webSPARuntimePrelude + webRouterFixtures + `
+(async () => {
+  const boot = async (opts) => { const env = routerBoot(opts); await env.flush(24); return env; };
+  const pushesOf = (env) => env.historyCalls.filter(c => c.kind === 'push');
+  const replacesOf = (env) => env.historyCalls.filter(c => c.kind === 'replace');
+  // Direct reload boot on every deep link shape.
+  let env = await boot({ hash: '#chat/sess-1' });
+  assert.strictEqual(env.AceLab.state.view, 'chat', 'boot #chat/<sid> view');
+  assert.strictEqual(env.AceLab.state.currentSessionId, 'sess-1', 'boot #chat/<sid> selected');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot #chat/<sid> never pushes');
+  assert(replacesOf(env).length >= 1, 'boot #chat/<sid> replaces normalized hash');
+  env = await boot({ hash: '#swarm/run-1' });
+  assert.strictEqual(env.AceLab.state.view, 'swarm', 'boot #swarm/<runId> view');
+  assert.strictEqual(env.AceLab.state.currentSwarmId, 'run-1', 'boot #swarm/<runId> selected');
+  assert.strictEqual(env.AceLab.state.currentSwarm && env.AceLab.state.currentSwarm.id, 'run-1', 'boot swarm detail hydrated');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot #swarm/<runId> never pushes');
+  env = await boot({ hash: '#flow/run-1/node-1?filter=active' });
+  assert.strictEqual(env.AceLab.state.view, 'flow', 'boot flow view');
+  assert.strictEqual(env.AceLab.state.flowStatusFilter, 'active', 'boot flow filter active');
+  assert.strictEqual(env.AceLab.state.selectedNodeId, 'node-1', 'boot flow node');
+  assert.strictEqual(env.AceLab.state.focusedRunId, 'run-1', 'boot flow run');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot flow deep link never pushes');
+  assert.strictEqual(replacesOf(env).length >= 1, true, 'boot flow deep link replaceState');
+  env = await boot({ hash: '#settings/appearance' });
+  assert.strictEqual(env.AceLab.state.view, 'settings', 'boot settings view');
+  assert.strictEqual(env.AceLab.state.settingsSection, 'appearance', 'boot settings section');
+  assert.strictEqual(env.AceLab.state.routeSettingsSection, 'appearance', 'boot route settings section');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot settings never pushes');
+  env = await boot({ hash: '#chat/sess-1?file=README.md' });
+  await env.flush(12);
+  assert.strictEqual(env.AceLab.state.filePanelOpen, true, 'boot ?file restores drawer');
+  assert.strictEqual(env.AceLab.state.fileCurrent && env.AceLab.state.fileCurrent.path, 'README.md', 'boot ?file restores path');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot ?file never pushes');
+  env = await boot({ hash: '#chat/sess-1?side=1' });
+  await env.flush(12);
+  assert.strictEqual(env.AceLab.state.sideSessionOpen, true, 'boot ?side=1 restores side session');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot ?side=1 never pushes');
+  env = await boot({ hash: '#knowledge/bogus' });
+  assert.strictEqual(env.AceLab.state.view, 'chat', 'boot unknown knowledge subtab falls back to chat');
+  assert.strictEqual(env.winLocation.hash, '#chat', 'boot unknown knowledge subtab replaceState -> #chat');
+  assert.strictEqual(pushesOf(env).length, 0, 'boot unknown subtab never pushes');
+  env = await boot({ hash: '#sessions', innerWidth: 1280 });
+  assert.strictEqual(env.AceLab.state.view, 'chat', 'desktop boot #sessions view chat');
+  assert.strictEqual(env.winLocation.hash, '#chat', 'desktop boot #sessions replaceState -> #chat');
+  assert.strictEqual(pushesOf(env).length, 0, 'desktop boot #sessions never pushes');
+  // 401 auth gate keeps pendingBootRoute pending and replays it after login.
+  env = await boot({ hash: '#swarm/run-1', requireAuth: true });
+  assert.strictEqual(env.AceLab.state.authRequired, true, '401 sets authRequired');
+  assert.strictEqual(env.AceLab.state.modalKind, 'auth', '401 opens auth modal');
+  assert(env.AceLab.state.pendingBootRoute && env.AceLab.state.pendingBootRoute.view === 'swarm' && env.AceLab.state.pendingBootRoute.runId === 'run-1', '401 keeps pendingBootRoute');
+  assert.strictEqual(env.winLocation.hash, '#swarm/run-1', '401 gate preserves deep-link hash');
+  assert.strictEqual(pushesOf(env).length, 0, '401 gate never pushes history');
+  const authIn = env.byIdMap.get('auth-token-in');
+  authIn.value = 'good-tok';
+  env.AceLab.actions['submit-auth-token']();
+  await env.flush(32);
+  assert.strictEqual(env.AceLab.state.authRequired, false, 'login clears authRequired');
+  assert.strictEqual(env.AceLab.state.modalKind, null, 'login closes auth modal');
+  assert.strictEqual(env.AceLab.state.pendingBootRoute, null, 'login drains pendingBootRoute');
+  assert.strictEqual(env.AceLab.state.view, 'swarm', 'login replays pending route view');
+  assert.strictEqual(env.AceLab.state.currentSwarmId, 'run-1', 'login replays pending route run');
+  assert.strictEqual(env.winLocation.hash, '#swarm/run-1', 'login restores deep-link hash');
+  assert.strictEqual(pushesOf(env).length, 0, 'login replay never pushes history');
+  assert.strictEqual(env.wsInstances.length, 1, 'login connects WebSocket');
+  // Missing session/swarm IDs fall back gracefully with localized toast + replaceState.
+  env = await boot({ hash: '#chat/missing', innerWidth: 1280 });
+  await env.flush(24);
+  const missingToast = env.AceLab.I18N.en['route.session_missing_toast'];
+  assert(env.byIdMap.get('toast').innerHTML.indexOf(missingToast) !== -1, 'missing session shows localized toast');
+  assert(env.AceLab.state.currentSessionId !== 'missing' && Boolean(env.AceLab.state.currentSessionId), 'missing session falls back to a live session');
+  assert(env.winLocation.hash.indexOf('missing') === -1, 'missing session replaceState drops missing id');
+  assert.strictEqual(pushesOf(env).length, 0, 'missing session boot never pushes');
+  assert(replacesOf(env).length >= 1, 'missing session fallback uses replaceState');
+  env = await boot({ hash: '#swarm/missing', innerWidth: 1280 });
+  await env.flush(24);
+  const missingSwarmToast = env.AceLab.I18N.en['route.swarm_missing_toast'];
+  assert(missingSwarmToast && missingSwarmToast !== env.AceLab.I18N.en['route.session_missing_toast'], 'missing swarm deep-link uses its own dedicated i18n key');
+  assert(env.byIdMap.get('toast').innerHTML.indexOf(missingSwarmToast) !== -1, 'missing swarm shows localized toast');
+  assert(env.AceLab.state.currentSwarmId !== 'missing', 'missing swarm falls back to available run');
+  assert(env.winLocation.hash.indexOf('missing') === -1, 'missing swarm replaceState drops missing id');
+  assert.strictEqual(pushesOf(env).length, 0, 'missing swarm boot never pushes');
+  assert(replacesOf(env).length >= 1, 'missing swarm fallback uses replaceState');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+		runEmbeddedSPAScriptHarness(t, "router_reload_boot_auth_harness", harness)
+	})
+}
+
+func TestEmbeddedSPAS1S9ReviewFixRegressions(t *testing.T) {
+	staticFS := StaticFS()
+	readStatic := func(rel string) string {
+		b, err := fs.ReadFile(staticFS, rel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", rel, err)
+		}
+		return string(b)
+	}
+	enKeys, jaKeys := extractCoreI18NBlocks(t, readStatic("js/core.js"))
+	// Extended parity: every literal t('key') / AceLab.t('key') call site must resolve
+	// in BOTH I18N.en and I18N.ja, and all swarm.status.* keys must exist in both.
+	tKeyRe := regexp.MustCompile(`(?:^|[^A-Za-z0-9_$])(?:AceLab\.)?t\(\s*'([^']+)'`)
+	checkedT := 0
+	scanFiles := append([]string{"app.js"}, ScriptLoadOrder[:len(ScriptLoadOrder)-1]...)
+	for _, rel := range scanFiles {
+		for _, m := range tKeyRe.FindAllStringSubmatch(readStatic(rel), -1) {
+			key := m[1]
+			checkedT++
+			if _, ok := enKeys[key]; !ok {
+				t.Fatalf("%s t(%q) missing from I18N.en", rel, key)
+			}
+			if _, ok := jaKeys[key]; !ok {
+				t.Fatalf("%s t(%q) missing from I18N.ja", rel, key)
+			}
+		}
+	}
+	if checkedT < 20 {
+		t.Fatalf("t('key') literal scan regressed to %d call sites", checkedT)
+	}
+	for _, k := range []string{
+		"swarm.status.queued", "swarm.status.running", "swarm.status.adjudicating",
+		"swarm.status.synthesizing", "swarm.status.done", "swarm.status.partial_done",
+		"swarm.status.failed", "swarm.status.timed_out", "swarm.status.canceled",
+		"route.swarm_missing_toast", "common.copy_unavailable", "shortcut.project_toast",
+		"modal.close_aria", "files.close_aria", "files.filter_placeholder",
+		"files.select_session_toast", "files.list_failed", "files.open_failed",
+		"menu.model_section", "menu.reasoning_effort_section", "menu.copied_code_block",
+		"menu.copied_markdown", "menu.copied_plain", "menu.exported_thread_toast",
+	} {
+		if _, ok := enKeys[k]; !ok {
+			t.Fatalf("required i18n key %q missing from I18N.en", k)
+		}
+		if _, ok := jaKeys[k]; !ok {
+			t.Fatalf("required i18n key %q missing from I18N.ja", k)
+		}
+	}
+
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + webRouterFixtures + `
+(async () => {
+  const boot = async (opts) => { const env = routerBoot(opts); await env.flush(24); return env; };
+  const pushesOf = (env) => env.historyCalls.filter(c => c.kind === 'push');
+  const replacesOf = (env) => env.historyCalls.filter(c => c.kind === 'replace');
+
+  // S2: malformed hash/query resilience — never throws, fails closed.
+  let env = await boot({ hash: '#chat/sess-1', innerWidth: 1280 });
+  let AceLab = env.AceLab;
+  await env.flush(16);
+  let malformed = null;
+  try {
+    malformed = AceLab.parseRouteFromHash('#chat/%E0%A4%A?side=%ZZ&modal=bogus#x');
+  } catch (err) {
+    assert.fail('parseRouteFromHash threw on malformed hash: ' + err.message);
+  }
+  assert.strictEqual(malformed.view, 'chat', 'malformed hash resolves a safe view');
+  assert.strictEqual(malformed.modal, null, 'malformed ?modal=bogus fails closed to null');
+  assert.strictEqual(malformed.side, false, 'malformed ?side=%ZZ fails closed to false');
+
+  // S1: Escape closes the file drawer AND clears ?file= from the hash.
+  env.historyCalls.length = 0;
+  await AceLab.openSessionFile('README.md', 0, 0);
+  await env.flush(12);
+  assert.strictEqual(AceLab.state.filePanelOpen, true, 'file drawer opened');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?file=README.md', 'opening file drawer pushes ?file=');
+  const pushesBeforeClose = pushesOf(env).length;
+  env.doc.dispatch('keydown', { key: 'Escape', preventDefault() {} });
+  await env.flush(8);
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'Escape closes file drawer');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'Escape closing file drawer clears ?file= from hash');
+  assert.strictEqual(pushesOf(env).length, pushesBeforeClose, 'closing file drawer via Escape uses replace, never push');
+
+  // Internal modal triggers must update ?modal= exactly once, and Back must close them.
+  env.historyCalls.length = 0;
+  AceLab.actions['open-projects-modal']();
+  await env.flush(16);
+  assert.strictEqual(AceLab.state.modalKind, 'projects', 'internal modal trigger opens projects modal');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?modal=projects', 'internal modal trigger pushes ?modal=projects');
+  assert.strictEqual(pushesOf(env).filter(c => c.hash === '#chat/sess-1?modal=projects').length, 1, 'internal modal trigger pushes ?modal= exactly once');
+  env.winLocation.hash = '#chat/sess-1';
+  env.emitWindow('popstate');
+  await env.flush(14);
+  assert.strictEqual(AceLab.state.modalKind, null, 'Back closes the internally triggered modal');
+
+  // S9: installOverlayRouteHooks() idempotence — repeating it never double-wraps or double-pushes.
+  const hookRef = AceLab.openModal;
+  AceLab.installOverlayRouteHooks();
+  AceLab.installOverlayRouteHooks();
+  assert.strictEqual(AceLab.openModal, hookRef, 'installOverlayRouteHooks never double-wraps openModal');
+  env.historyCalls.length = 0;
+  await AceLab.openModal('shortcuts');
+  await env.flush(12);
+  assert.strictEqual(pushesOf(env).filter(c => c.hash.indexOf('modal=shortcuts') !== -1).length, 1, 'single modal push after repeated hook installs');
+  AceLab.closeModal();
+  await env.flush(8);
+
+  // 401 auth gate fail-closed guard: popstate/hashchange keeps the auth modal and stores pendingBootRoute.
+  const authEnv = await boot({ hash: '#chat/sess-1', requireAuth: true, innerWidth: 1280 });
+  assert.strictEqual(authEnv.AceLab.state.authRequired, true, '401 sets authRequired');
+  assert.strictEqual(authEnv.AceLab.state.modalKind, 'auth', '401 opens auth modal');
+  authEnv.historyCalls.length = 0;
+  authEnv.winLocation.hash = '#swarm/run-1';
+  authEnv.emitWindow('popstate');
+  await authEnv.flush(10);
+  assert.strictEqual(authEnv.AceLab.state.modalKind, 'auth', 'popstate behind auth gate preserves auth modal');
+  assert.strictEqual(authEnv.AceLab.state.view, 'chat', 'popstate behind auth gate never navigates views');
+  assert(authEnv.AceLab.state.pendingBootRoute && authEnv.AceLab.state.pendingBootRoute.view === 'swarm' && authEnv.AceLab.state.pendingBootRoute.runId === 'run-1', 'popstate behind auth gate records pendingBootRoute');
+  authEnv.winLocation.hash = '#tasks/enabled';
+  authEnv.emitWindow('hashchange');
+  await authEnv.flush(10);
+  assert.strictEqual(authEnv.AceLab.state.modalKind, 'auth', 'hashchange behind auth gate preserves auth modal');
+  assert(authEnv.AceLab.state.pendingBootRoute && authEnv.AceLab.state.pendingBootRoute.view === 'tasks', 'hashchange behind auth gate updates pendingBootRoute');
+  assert.strictEqual(pushesOf(authEnv).length, 0, 'auth gate guard never pushes history');
+
+  // Malformed deep-link boot never throws and fails closed.
+  const malformedEnv = await boot({ hash: '#chat/%E0%A4%A?side=%ZZ&modal=bogus#x', innerWidth: 1280 });
+  assert.strictEqual(malformedEnv.AceLab.state.view, 'chat', 'malformed hash boot lands on chat');
+  assert.strictEqual(malformedEnv.AceLab.state.modalKind, null, 'malformed ?modal=bogus never opens a modal');
+
+  // Drawer close must replace (not push) so Back never re-opens a closed drawer.
+  env = await boot({ hash: '#chat/sess-1', innerWidth: 1280 });
+  AceLab = env.AceLab;
+  await env.flush(16);
+  await AceLab.openSessionFile('README.md', 0, 0);
+  await env.flush(12);
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1?file=README.md', 'drawer open pushes ?file=');
+  env.historyCalls.length = 0;
+  AceLab.closeFileDrawer();
+  await env.flush(8);
+  assert.strictEqual(pushesOf(env).length, 0, 'drawer close never pushes history');
+  const closeReplaces = replacesOf(env);
+  assert(closeReplaces.length >= 1 && closeReplaces[closeReplaces.length - 1].hash === '#chat/sess-1', 'drawer close replaces hash without ?file=');
+  env.historyCalls.length = 0;
+  AceLab.toggleFileDrawer();
+  await env.flush(10);
+  AceLab.toggleFileDrawer();
+  await env.flush(10);
+  assert.strictEqual(pushesOf(env).length, 1, 'toggle open pushes exactly once, toggle close replaces');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'toggle close clears ?file=');
+
+  // Swarm history menu live delta: same ordered run IDs patch existing DOM nodes in place.
+  const swarmEnv = await boot({ hash: '#swarm/run-1', html: '<div id="popover-host" hidden></div><div id="swarm-host"></div>', innerWidth: 1280 });
+  const SA = swarmEnv.AceLab;
+  await SA.loadSwarms();
+  await swarmEnv.flush(10);
+  SA.switchView('swarm');
+  await swarmEnv.flush(12);
+  const trigger = swarmEnv.byIdMap.get('swarm-history-btn');
+  assert(trigger, 'swarm history trigger exists');
+  SA.openSwarmHistoryMenu(trigger);
+  await swarmEnv.flush(8);
+  const popHost = swarmEnv.byIdMap.get('popover-host');
+  const itemBefore = popHost.querySelector('.swarm-history-item[data-run-id="run-1"]');
+  assert(itemBefore, 'history menu lists run-1');
+  popHost.scrollTop = 42;
+  const writesBefore = popHost._innerHTMLWrites;
+  swarms[0].status = 'done';
+  swarms[0].done_count = 1;
+  swarms[0].title = 'Swarm One Renamed';
+  await SA.loadSwarms();
+  await swarmEnv.flush(16);
+  const itemAfter = popHost.querySelector('.swarm-history-item[data-run-id="run-1"]');
+  assert(itemAfter, 'history menu still lists run-1 after the live delta');
+  assert.strictEqual(itemAfter, itemBefore, 'history menu item DOM node identity preserved in place');
+  assert.strictEqual(popHost._innerHTMLWrites, writesBefore, 'history menu host is not rebuilt when run IDs are unchanged');
+  assert.strictEqual(popHost.scrollTop, 42, 'history menu scrollTop preserved across in-place patch');
+  assert.strictEqual(itemAfter.querySelector('[data-history-slot="title"]').textContent, 'Swarm One Renamed', 'history menu title patched in place');
+  const runNow = (SA.state.swarms || []).find((r) => r && r.id === 'run-1') || {};
+  const expTotal = Number(runNow.member_count || 0);
+  const expProgress = expTotal > 0 ? (Number(runNow.done_count || 0) + '/' + expTotal) : null;
+  if (expProgress) {
+    assert.strictEqual(itemAfter.querySelector('[data-history-slot="progress"]').textContent, expProgress, 'history menu progress patched in place');
+  }
+  assert(itemAfter.querySelector('[data-history-slot="dot"]').className.indexOf('pulse') === -1, 'history menu status dot patched in place');
+  // Browser-like NodeList (array-like + iterable, NO .map/.every) must not break the in-place refresh.
+  popHost.querySelectorAll = (sel) => {
+    const arr = walkFind(popHost, sel, true);
+    const nl = {
+      length: arr.length,
+      forEach: (cb, thisArg) => arr.forEach((v, i) => cb.call(thisArg, v, i, nl)),
+      item: (i) => arr[i] || null,
+      [Symbol.iterator]: function* () { for (let i = 0; i < arr.length; i++) yield arr[i]; }
+    };
+    arr.forEach((v, i) => { nl[i] = v; });
+    return nl;
+  };
+  const nodeListProbe = popHost.querySelectorAll('.swarm-history-item');
+  assert.strictEqual(typeof nodeListProbe.map, 'undefined', 'NodeList probe exposes no Array .map');
+  assert.strictEqual(typeof nodeListProbe.every, 'undefined', 'NodeList probe exposes no Array .every');
+  assert(nodeListProbe.length >= 2 && nodeListProbe[0], 'NodeList probe is array-like with indexed items');
+  swarms[0].title = 'Swarm One Renamed Twice';
+  await SA.loadSwarms();
+  await swarmEnv.flush(16);
+  const itemNodeList = popHost.querySelector('.swarm-history-item[data-run-id="run-1"]');
+  assert(itemNodeList, 'history menu still lists run-1 under a real NodeList querySelectorAll');
+  assert.strictEqual(itemNodeList, itemAfter, 'NodeList refresh preserves history item DOM node identity');
+  assert.strictEqual(popHost._innerHTMLWrites, writesBefore, 'NodeList refresh patches in place without rebuilding the menu');
+  assert.strictEqual(itemNodeList.querySelector('[data-history-slot="title"]').textContent, 'Swarm One Renamed Twice', 'NodeList refresh patches the history title in place');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "router_s1_s9_regressions_harness", harness)
+}
+
+func TestEmbeddedSPASwarmMissingFallbackGuards(t *testing.T) {
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + webRouterFixtures + `
+(async () => {
+  const baseFetch = routerFetch({}, { authed: true });
+  let faultMode = null;
+  let faultResolver = null;
+  const env = createWebEnv({
+    html: '',
+    hash: '#swarm/run-1',
+    fetch: (call) => {
+      if (faultMode && call.method === 'GET' && call.url.indexOf('/api/v1/swarms/run-1') === 0) {
+        if (faultMode === '500') return makeResp(500, { error: { code: 'internal', message: 'upstream exploded' } });
+        if (faultMode === 'deferred-404') {
+          return new Promise((resolve) => {
+            faultResolver = () => resolve(makeResp(404, { error: { code: 'not_found', message: 'swarm missing' } }));
+          });
+        }
+      }
+      return baseFetch(call);
+    }
+  });
+  const AceLab = env.AceLab;
+  const flush = env.flush;
+  const missingSwarmToast = AceLab.I18N.en['route.swarm_missing_toast'];
+  const toastHTML = () => env.doc.getElementById('toast').innerHTML;
+  await flush(32);
+  assert.strictEqual(AceLab.state.view, 'swarm', 'boot #swarm/run-1 lands on swarm view');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-1', 'boot selects run-1');
+
+  // Transient 500 on loadSwarmDetail must never toast, rewrite the URL, or navigate away.
+  env.winLocation.hash = '#swarm/run-2';
+  env.emitWindow('popstate');
+  await flush(16);
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-2', 'pop switched to run-2');
+  faultMode = '500';
+  env.doc.getElementById('toast').innerHTML = '';
+  env.historyCalls.length = 0;
+  env.winLocation.hash = '#swarm/run-1';
+  env.emitWindow('popstate');
+  await flush(32);
+  assert.strictEqual(AceLab.state.view, 'swarm', '500 keeps swarm view');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-1', '500 keeps the requested run selected');
+  assert.strictEqual(env.winLocation.hash, '#swarm/run-1', '500 never rewrites the URL hash');
+  assert(toastHTML().indexOf(missingSwarmToast) === -1, '500 never shows the missing-swarm toast');
+  assert.strictEqual(env.historyCalls.filter(c => c.hash !== '#swarm/run-1').length, 0, '500 never navigates history to another route');
+
+  // Stale 404 settle after navigating away must not clobber the active view or toast.
+  faultMode = 'deferred-404';
+  env.winLocation.hash = '#swarm/run-2';
+  env.emitWindow('popstate');
+  await flush(16);
+  env.winLocation.hash = '#swarm/run-1';
+  env.emitWindow('popstate');
+  await flush(8);
+  assert(faultResolver, 'deferred swarm detail fetch is in flight');
+  env.winLocation.hash = '#chat/sess-1';
+  env.emitWindow('popstate');
+  await flush(16);
+  assert.strictEqual(AceLab.state.view, 'chat', 'navigated away to chat before the 404 settles');
+  env.doc.getElementById('toast').innerHTML = '';
+  env.historyCalls.length = 0;
+  const resolveFault = faultResolver; faultResolver = null; faultMode = null;
+  resolveFault();
+  await flush(32);
+  assert.strictEqual(AceLab.state.view, 'chat', 'stale 404 settle never changes the active view');
+  assert.strictEqual(AceLab.state.currentSwarmId, 'run-1', 'stale 404 settle never reassigns the swarm selection');
+  assert.strictEqual(env.winLocation.hash, '#chat/sess-1', 'stale 404 settle never rewrites the URL hash');
+  assert(toastHTML().indexOf(missingSwarmToast) === -1, 'stale 404 settle never shows the missing-swarm toast');
+  assert.strictEqual(env.historyCalls.filter(c => c.hash.indexOf('swarm') !== -1).length, 0, 'stale 404 settle never navigates back to a swarm route');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "swarm_missing_fallback_guards_harness", harness)
+}
+
+func TestEmbeddedSPAWebIconSizingAndTasteResponsive(t *testing.T) {
+	staticFS := StaticFS()
+	readStatic := func(rel string) string {
+		b, err := fs.ReadFile(staticFS, rel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", rel, err)
+		}
+		return string(b)
+	}
+	indexHTML := readStatic("index.html")
+	// Zero data-size < 14 anywhere; every rail / bottom-nav icon >= 20.
+	for _, m := range regexp.MustCompile(`data-size="([0-9]+)"`).FindAllStringSubmatch(indexHTML, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatalf("parse data-size %q: %v", m[1], err)
+		}
+		if n < 14 {
+			t.Fatalf("index.html contains data-size=%d below the 14px web floor", n)
+		}
+	}
+	navBtnRe := regexp.MustCompile(`(?s)<button[^>]*class="[^"]*(?:rail-btn|bnav-btn)[^"]*"[^>]*>(.*?)</button>`)
+	navBtns := navBtnRe.FindAllStringSubmatch(indexHTML, -1)
+	if len(navBtns) < 12 {
+		t.Fatalf("nav button scan regressed to %d buttons", len(navBtns))
+	}
+	for _, bm := range navBtns {
+		icons := regexp.MustCompile(`data-ico="[^"]+"\s+data-size="([0-9]+)"`).FindAllStringSubmatch(bm[1], -1)
+		if len(icons) == 0 {
+			t.Fatalf("rail/bottom-nav button missing sized icon: %q", bm[0])
+		}
+		for _, im := range icons {
+			n, err := strconv.Atoi(im[1])
+			if err != nil {
+				t.Fatalf("parse nav data-size %q: %v", im[1], err)
+			}
+			if n < 20 {
+				t.Fatalf("rail/bottom-nav icon uses data-size=%d below required 20px: %q", n, bm[0])
+			}
+		}
+	}
+	// Zero ico(..., 11|12|13) call sites across app.js and every js module.
+	smallIcoRe := regexp.MustCompile(`\bico\(\s*[^,\n]+,\s*(?:11|12|13)(?:\s*[,)])`)
+	for _, rel := range append([]string{"app.js"}, ScriptLoadOrder[:len(ScriptLoadOrder)-1]...) {
+		if m := smallIcoRe.FindString(readStatic(rel)); m != "" {
+			t.Fatalf("%s contains banned sub-14px icon call %q", rel, m)
+		}
+	}
+	// Taste Skill responsive refinement blocks + Tier-1 token invariants intact.
+	cleanCSS := stripCSSComments(readStatic("app.css"))
+	desktop := strings.Join(extractMediaBlocks(cleanCSS, "(min-width: 1025px)"), "\n")
+	tablet := strings.Join(extractMediaBlocks(cleanCSS, "(min-width: 641px) and (max-width: 1024px)"), "\n")
+	mobile := strings.Join(extractMediaBlocks(cleanCSS, "(max-width: 640px)"), "\n")
+	if desktop == "" || tablet == "" || mobile == "" {
+		t.Fatalf("Taste Skill responsive blocks missing (desktop=%d tablet=%d mobile=%d bytes)", len(desktop), len(tablet), len(mobile))
+	}
+	for _, want := range []string{".page-scroll", ".page-inner", ".chat-scroll", ".chat-doc", "max-width: 820px", ".metric-strip", ".swarm-members-grid", ".settings-nav-btn"} {
+		if !strings.Contains(desktop, want) {
+			t.Fatalf("desktop @media (min-width: 1025px) missing %q", want)
+		}
+	}
+	for _, want := range []string{".page-scroll", ".chat-header", ".hdr-right", "flex-wrap: wrap", ".swarm-members-grid", "auto-fit", ".swarm-history-menu", "max-height", ".settings-pane"} {
+		if !strings.Contains(tablet, want) {
+			t.Fatalf("tablet @media (641px..1024px) missing %q", want)
+		}
+	}
+	for _, want := range []string{".swarm-history-trigger", ".swarm-history-bar", ".swarm-history-menu", "max-width: calc(100vw - 16px)", ".swarm-history-item", "min-height: 44px", ".page-head", "flex-direction: column", ".metric-strip"} {
+		if !strings.Contains(mobile, want) {
+			t.Fatalf("mobile @media (max-width: 640px) missing %q", want)
+		}
+	}
+	rootTokens := parseRootTokens(t, cleanCSS)
+	countedRoot := 0
+	for name := range rootTokens {
+		if name == "--font-ui" || name == "--font-mono" {
+			continue
+		}
+		countedRoot++
+	}
+	if countedRoot != 28 {
+		t.Fatalf("Tier-1 :root token count regressed to %d, want 28", countedRoot)
+	}
+	for name, want := range expectedEverforestTokens {
+		if rootTokens[name] != want {
+			t.Fatalf("Tier-1 token %s = %q, want %q", name, rootTokens[name], want)
+		}
+	}
+	for _, theme := range []string{"everforest-light", "catppuccin-mocha", "tokyo-night", "gruvbox-dark"} {
+		if !strings.Contains(cleanCSS, `html[data-theme="`+theme+`"]`) {
+			t.Fatalf("Tier-1 theme %s missing from app.css", theme)
+		}
+	}
+	if strings.Contains(strings.ToLower(readStatic("index.html")), "<select") {
+		t.Fatal("Tier-1 zero native <select> contract violated")
+	}
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + webRouterFixtures + `
+(async () => {
+  const env = routerBoot({ hash: '#swarm/run-1', html: '<div id="popover-host" hidden></div><div id="swarm-host"></div>' });
+  const AceLab = env.AceLab; const flush = env.flush;
+  await flush(20);
+  // icons.js clamps < 14 and uses adaptive stroke widths.
+  const svgFor = (size) => String(AceLab.icon('chat', size));
+  const attrs = (svg) => {
+    const w = /width="([0-9]+)"/.exec(svg); const h = /height="([0-9]+)"/.exec(svg); const s = /stroke-width="([0-9.]+)"/.exec(svg);
+    return { w: w ? Number(w[1]) : -1, h: h ? Number(h[1]) : -1, sw: s ? s[1] : '' };
+  };
+  for (const low of [1, 8, 10, 12, 13]) {
+    const a = attrs(svgFor(low));
+    assert.strictEqual(a.w, 14, 'icon(' + low + ') width clamps to 14');
+    assert.strictEqual(a.h, 14, 'icon(' + low + ') height clamps to 14');
+    assert.strictEqual(a.sw, '1.75', 'icon(' + low + ') adaptive stroke 1.75');
+  }
+  for (const small of [14, 15, 16]) {
+    const a = attrs(svgFor(small));
+    assert.strictEqual(a.w, small, 'icon(' + small + ') preserves requested size');
+    assert.strictEqual(a.sw, '1.75', 'icon(' + small + ') uses stroke 1.75 at <=16px');
+  }
+  for (const big of [17, 18, 20, 22]) {
+    const a = attrs(svgFor(big));
+    assert.strictEqual(a.w, big, 'icon(' + big + ') preserves requested size');
+    assert.strictEqual(a.sw, '1.65', 'icon(' + big + ') uses stroke 1.65 above 16px');
+  }
+  assert.strictEqual(attrs(svgFor(0)).w, 16, 'icon(0) falls back to 16px floor');
+  // Swarm history dropdown keyboard navigation inside #popover-host.
+  await AceLab.loadSwarms(); await flush(6);
+  AceLab.switchView('swarm'); await flush(10);
+  const trigger = env.byIdMap.get('swarm-history-btn');
+  assert(trigger, 'swarm history trigger exists');
+  AceLab.openSwarmHistoryMenu(trigger); await flush(4);
+  const popHost = env.byIdMap.get('popover-host');
+  const items = popHost.querySelectorAll('button.menu-item:not(:disabled)');
+  assert.strictEqual(items.length, 2, 'swarm history menu has two keyboard-navigable items');
+  assert.strictEqual(env.doc.activeElement, items[0], 'opening menu focuses first item');
+  const keyEvt = (key) => { const e = { key, target: env.doc.activeElement, prevented: 0, stopped: 0, preventDefault() { e.prevented++; }, stopPropagation() { e.stopped++; } }; return e; };
+  let ev = keyEvt('ArrowDown'); popHost.dispatchEvent('keydown', ev);
+  assert.strictEqual(env.doc.activeElement, items[1], 'ArrowDown moves to second item');
+  assert.strictEqual(ev.prevented, 1, 'ArrowDown prevents default');
+  ev = keyEvt('ArrowDown'); popHost.dispatchEvent('keydown', ev);
+  assert.strictEqual(env.doc.activeElement, items[0], 'ArrowDown wraps to first item');
+  ev = keyEvt('ArrowUp'); popHost.dispatchEvent('keydown', ev);
+  assert.strictEqual(env.doc.activeElement, items[1], 'ArrowUp wraps to last item');
+  ev = keyEvt('Home'); popHost.dispatchEvent('keydown', ev);
+  assert.strictEqual(env.doc.activeElement, items[0], 'Home jumps to first item');
+  ev = keyEvt('End'); popHost.dispatchEvent('keydown', ev);
+  assert.strictEqual(env.doc.activeElement, items[1], 'End jumps to last item');
+  ev = keyEvt('Escape'); popHost.dispatchEvent('keydown', ev);
+  assert.strictEqual(ev.prevented, 1, 'Escape prevents default');
+  assert.strictEqual(AceLab.state.popover || null, null, 'Escape closes swarm history popover');
+  assert.strictEqual(popHost.hidden, true, 'Escape hides popover host');
+  assert.strictEqual(trigger.getAttribute('aria-expanded'), 'false', 'Escape resets trigger aria-expanded');
+  assert.strictEqual(env.doc.activeElement, trigger, 'Escape restores focus to trigger');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "web_icon_size_and_taste_responsive_harness", harness)
 }

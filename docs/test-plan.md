@@ -889,6 +889,131 @@ file/DB state, `0`-side-effect counters, or spy call counts) and runs with `-cou
 
 ---
 
+### 2.14 Web SPA Swarm History Dropdown, i18n Parity, Route/History & Icon/Responsive Regressions (`internal/web/web_test.go`, Node VM harness)
+
+Adversarial coverage for the v8.2 Web SPA refresh. Every arm runs against the embedded
+`internal/web/static/{index.html,app.css,app.js,js/*.js}` assets in the same headless Node VM harness
+(`-count=1`, zero `t.Skip` under `ACE_REQUIRE_NODE=1`) and pins real DOM/state/frame outcomes rather
+than source substrings alone.
+
+#### Swarm history dropdown (updated `TestWebSPASwarmCollapsibleRunHistory` + live-delta arm)
+
+- **Static CSS/markup contract**: `app.css` must contain `.swarm-history-trigger`,
+  `.swarm-history-trigger[aria-expanded="true"]`, `.swarm-history-chevron`, `.swarm-history-menu`,
+  and `.swarm-history-item` (the retired `.swarm-runs-details` / `.swarm-run-pills` rules are no
+  longer required); `view_swarm.js` renders **no** `<details data-swarm-details="runs">` run switcher
+  and **no** `[data-swarm-slot="run-pills"]` pill row, keeping the only `<details class="swarm-details">`
+  blocks to `rejected` / `entries` / `notes`, with **zero** native `<select>` markup.
+- **Dropdown open/select behavior**: the trigger is mounted with `[data-swarm-slot="runs-selected-dot"]`,
+  `runs-selected-title`, `runs-selected-progress`, and `runs-count`; `open-swarm-history-menu` calls
+  `AceLab.openPopover('swarm-history', …)` into `#popover-host` with `role="menu"` +
+  `.swarm-history-menu`, `state.popover.kind === 'swarm-history'`, `anchorEl === #swarm-history-btn`,
+  `aria-expanded="true"`, the localized `Swarm runs` section label, and exactly one
+  `[role="menuitemradio"]` row per run (selected row `aria-checked="true"` and carrying
+  `[data-history-slot="check"]`); selecting a run closes the popover, updates
+  `state.currentSwarmId` and the `#swarm/<runId>` hash, and patches the view in place.
+- **Live no-flicker while open**: a `swarm_member_delta` frame delivered while the dropdown is open
+  keeps `#swarm-host._innerHTMLWrites === 1`, keeps `#popover-host.hidden === false`,
+  `state.popover.kind === 'swarm-history'`, and the trigger's `aria-expanded="true"`; the open item's
+  `[data-history-slot="progress"]` and the trigger's `[data-swarm-slot="runs-selected-progress"]` are
+  refreshed **in place** and stay equal, and the trigger node identity is unchanged. Appending a new
+  run updates `[data-swarm-slot="runs-count"]` to `3` and makes the open dropdown list 3 rows
+  including the new run without a reload.
+- **Updated live-delta arm in `TestEmbeddedSPATasksKnowledgeProfilesOverhaul`**: the mounted-swarm
+  assertions now target `#swarm-history-btn` instead of the retired run pills —
+  the Refresh button and trigger keep DOM identity, `#swarm-host._innerHTMLWrites === 1`,
+  `[data-swarm-slot="runs-selected-dot"]` keeps `.pulse` across deltas, the trigger title stays
+  intact, its progress advances in place (`0/2`), and `historyBtn._innerHTMLWrites === 0` proves the
+  trigger markup is never rewritten.
+
+#### `TestEmbeddedSPAi18nFullParityAndLiveRefresh` (`S1`–`S9`)
+
+- **S1** `AceLab.I18N.en` and `AceLab.I18N.ja` carry strictly identical key sets with zero empty or
+  whitespace-only strings.
+- **S2** every `tr('key', …)` call site extracted from `app.js` and every `js/*.js` module resolves in
+  **both** locales (`S2` fails closed on any key present in only one dictionary).
+- **S3** every `index.html` element carrying `aria-label`, `title`, or `placeholder` also carries the
+  matching `data-i18n-aria` / `data-i18n-title` / `data-i18n-placeholder` hook, and every
+  `data-i18n*` key resolves in both locales.
+- **S4** `AceLab.tr(key, en, ja, vars)` prefers the active-locale dictionary entry, falls back to the
+  call-site `en`/`ja` pair with `{var}` interpolation when a key is absent, and follows
+  `ui_language` (`ja` never degrades to English).
+- **S5** a live `settings_updated` language switch re-applies `<html lang>` plus every `data-i18n*`
+  node and re-renders the dynamic copy (sidebar, mode-specific lock banner, composer placeholder)
+  **without** a page reload.
+- **S6** the locale change also re-renders the active view and mounted surfaces (chat timeline,
+  inline Swarm card, open file/side-session drawers, Flow canvas, Swarm, Tasks, Knowledge, Profiles,
+  Settings) and closes any stale popover, leaving **zero** mixed-locale surface.
+- **S7** active inline editors are protected: with `hasActiveSettingsEditor()` / `hasActiveInlineEditor()`
+  true, Tasks / Knowledge / Profiles / Settings are **not** re-rendered (Settings records
+  `settingsPendingRender`) while the sidebar and chat surfaces still refresh.
+- **S8** the Swarm history dropdown localizes live: the trigger's `aria-label`
+  (`swarm.history_label`), the open menu's section label, and localized kind/status labels switch
+  with the locale, and an open menu re-renders in place.
+- **S9** the refresh is idempotent: switching `en` $\to$ `ja` $\to$ `en` restores the original English
+  strings everywhere, and the module-level `lastAppliedLocale` guard prevents redundant re-renders
+  when the locale is unchanged.
+
+#### `TestEmbeddedSPAReloadAndHistoryBackForward` (`S1`–`S9`)
+
+- **S1** canonical hash building: `buildRouteHash` emits `#chat/<sessionId>`, `#flow/<runId>[/<nodeId>][?filter=…]`,
+  `#swarm/<runId>`, `#tasks/<subtab>`, `#knowledge/<subtab>`, `#profiles/<profileId>[?tab=plugins]`,
+  `#settings/<section>`, and appends `?file=`, `?side=1`, `?modal=<allowlisted>` overlays; legacy
+  `#ops` $\to$ `#tasks`, `system` $\to$ `runtime`, and `tab=engines` $\to$ `tab=plugins` normalize,
+  and `#sessions` normalizes to `#chat` on desktop while staying `#sessions` on a phone viewport.
+- **S2** deep-link parsing: `parseRouteFromHash` restores every field above, ignores a non-allowlisted
+  `?modal=` value, treats an unknown `#knowledge/<subtab>` as an invalid deep link (default chat
+  route), and never throws on malformed segments/query strings.
+- **S3** history writes: user navigation calls `pushState` exactly once, a repeated identical hash
+  pushes **zero** additional entries (dedup against `lastAppliedHash`), and boot/fallback/cleanup
+  paths call `replaceState` only.
+- **S4** Back/Forward restoration: the shared `popstate`/`hashchange` handler applies the route under
+  the `isApplyingHistoryNav` guard, pushing **zero** new entries, and going Back closes an open
+  `?modal=`, `?file=` drawer, or `?side=1` drawer through the boot-installed overlay hooks.
+- **S5** phone shell history: on a `<= 640px` viewport, going Back from `#chat/<sessionId>` restores
+  the `#sessions` list view rather than exiting the app.
+- **S6** reload deep links: a `#flow/<runId>/<nodeId>?filter=failed` (and `#swarm/<runId>`,
+  `#chat/<sessionId>`) load parses the route **before** the bootstrap fetch, stores it in
+  `state.pendingBootRoute`, and applies it after the bootstrap resolves — restoring the focused run,
+  node inspector, and filter.
+- **S7** auth-gate replay: when the bootstrap fetch fails with `401`, `pendingBootRoute` stays pending
+  across the auth modal and is replayed by the wrapped `loadBootstrap` once sign-in succeeds, so the
+  post-login view is the deep-linked one.
+- **S8** graceful missing-ID fallback: a `#chat/<unknown-id>` route falls back to the default surface
+  and surfaces the localized `route.session_missing_toast` error toast instead of a blank view.
+- **S9** hook installation is idempotent: repeated `installOverlayRouteHooks()` / init cycles install
+  each overlay wrapper and each `popstate`/`hashchange` listener exactly once
+  (`__aceRouteHook` / `__aceRouteBoot` / `__aceRouteListeners` guards), so no transition pushes
+  duplicate history entries.
+
+#### `TestEmbeddedSPAWebIconSizingAndTasteResponsive` (`S1`–`S9`)
+
+- **S1** `js/icons.js` clamps every glyph to `MIN_ICON_PX = 14`: `icon('search', 9)` and
+  `icon('search', 12)` render `width="14"`/`height="14"`, `icon('search', 20)` renders `20`, and a
+  non-numeric size falls back to `16`.
+- **S2** the adaptive hairline is exact: `stroke-width="1.75"` for rendered sizes `<= 16` and
+  `"1.65"` above, with `viewBox="0 0 16 16"`, `fill="none"`, `stroke="currentColor"`, and
+  `aria-hidden="true"` on every emitted `<svg>`.
+- **S3** `index.html` contains **zero** `data-size` values below `14`, every `.rail-btn` and
+  `.bnav-btn` icon is `>= 20`, and the brand mark (`ace-logo`) is `22`.
+- **S4** `app.js` and every `js/*.js` module contain **zero** `ico(..., 11|12|13)` call sites.
+- **S5** `hydrateStaticIcons()` applies the same clamp to `[data-ico]` nodes (a `data-size="9"` node
+  hydrates to a 14px glyph).
+- **S6** desktop `@media (min-width: 1025px)` refinements exist (`.page-scroll`/`.chat-scroll`
+  padding, `.chat-doc` `max-width: 820px`, `.metric-strip` gap, `.swarm-members-grid` gap,
+  `.settings-nav-btn` padding) and add **zero** new `:root` custom properties.
+- **S7** web/tablet `@media (min-width: 641px) and (max-width: 1024px)` refinements exist (wrapping
+  `.chat-header` + `.hdr-right`, auto-fit `.swarm-members-grid`, `.swarm-history-menu`
+  `max-height: min(58vh, 400px)`, `.settings-pane` padding).
+- **S8** mobile `@media (max-width: 640px)` refinements exist (full-width `.swarm-history-trigger` /
+  `.swarm-history-bar`, `max-width: calc(100vw - 16px)` menu cap, `44px` touch targets on
+  `.menu-item` / `.swarm-history-item`, single-column page heads).
+- **S9** every Tier-1 invariant still holds after the refresh: exactly 28 `:root` tokens, 6 themes,
+  the full WCAG 2.1 contrast matrix and `font-size >= 11.5px` audit, the 5-slot bottom nav, zero
+  native `<select>`, zero inline `onclick=`/`on*` attributes, and zero `cloneNode` calls.
+
+---
+
 ## 3. Post-Wave Adversarial Review Protocol
 
 After **every** wave (`1, 2, 3, 4, 5A, 5B, 6, 7`) passes its Section 1.2 gate—and **before** unlocking the next wave—a clean-context **`gemini-4-neon-xhigh`** reviewer audits the wave from raw `git diff` and full `*_test.go` sources (never trusting implementer summaries).

@@ -2661,10 +2661,10 @@
     const runCancelled = isFlowRunCancelled(run);
     const runActive = runStatus === 'queued' || runStatus === 'running';
     const originBtn = run.origin_session_id
-      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(run.origin_session_id)}">${ico('chat', 12)}<span>${esc(tr('flow.origin_chat', 'Origin Chat', '元のチャット'))}</span></button>`
+      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(run.origin_session_id)}">${ico('chat', 16)}<span>${esc(tr('flow.origin_chat', 'Origin Chat', '元のチャット'))}</span></button>`
       : '';
     const cancelRunBtn = runActive
-      ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 11)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`
+      ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 16)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`
       : '';
     const runBarActions = (originBtn || cancelRunBtn) ? `<div class="btn-row">${originBtn}${cancelRunBtn}</div>` : '';
 
@@ -2690,8 +2690,8 @@
     const startedVal = Number(n.started_at || 0) > 0 ? formatTime(n.started_at) : '—';
     const durVal = formatNodeDuration(n) || '—';
     const kvCards = [
-      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>${esc(tr('flow.started', 'Started', '開始時刻'))}</span></span><span class="insp-kv-val tabular">${esc(startedVal)}</span></div>`,
-      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>${esc(tr('flow.duration', 'Duration', '所要時間'))}</span></span><span class="insp-kv-val tabular">${esc(durVal)}</span></div>`
+      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 16)}<span>${esc(tr('flow.started', 'Started', '開始時刻'))}</span></span><span class="insp-kv-val tabular">${esc(startedVal)}</span></div>`,
+      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 16)}<span>${esc(tr('flow.duration', 'Duration', '所要時間'))}</span></span><span class="insp-kv-val tabular">${esc(durVal)}</span></div>`
     ];
     if (n.exit_code !== undefined && n.exit_code !== null) {
       kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>${esc(tr('flow.exit_code', 'Exit', '終了コード'))}</span></span><span class="insp-kv-val tabular">${esc(String(n.exit_code))}</span></div>`);
@@ -2707,17 +2707,17 @@
     if (gitBranch) {
       const copyBranchLabel = tr('flow.copy_branch', 'Copy git branch', 'ブランチ名をコピー');
       pathRows.push(`<div class="insp-path-row">
-        <span class="insp-kv-label">${ico('git-branch', 12)}<span>${esc(tr('flow.branch', 'Branch', 'ブランチ'))}</span></span>
+        <span class="insp-kv-label">${ico('git-branch', 16)}<span>${esc(tr('flow.branch', 'Branch', 'ブランチ'))}</span></span>
         <span class="insp-path-text" title="${esc(gitBranch)}">${esc(gitBranch)}</span>
-        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(gitBranch)}" aria-label="${esc(copyBranchLabel)}" title="${esc(copyBranchLabel)}">${ico('copy', 13)}</button>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(gitBranch)}" aria-label="${esc(copyBranchLabel)}" title="${esc(copyBranchLabel)}">${ico('copy', 18)}</button>
       </div>`);
     }
     if (worktreePath) {
       const copyWorktreeLabel = tr('flow.copy_worktree', 'Copy worktree path', 'ワークツリーパスをコピー');
       pathRows.push(`<div class="insp-path-row">
-        <span class="insp-kv-label">${ico('folder', 12)}<span>${esc(tr('flow.worktree', 'Worktree', 'ワークツリー'))}</span></span>
+        <span class="insp-kv-label">${ico('folder', 16)}<span>${esc(tr('flow.worktree', 'Worktree', 'ワークツリー'))}</span></span>
         <span class="insp-path-text" title="${esc(worktreePath)}">${esc(worktreePath)}</span>
-        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(worktreePath)}" aria-label="${esc(copyWorktreeLabel)}" title="${esc(copyWorktreeLabel)}">${ico('copy', 13)}</button>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(worktreePath)}" aria-label="${esc(copyWorktreeLabel)}" title="${esc(copyWorktreeLabel)}">${ico('copy', 18)}</button>
       </div>`);
     }
 
@@ -2740,7 +2740,7 @@
     const promptHTML = `<div class="insp-sec">
       <div class="insp-sec-head">
         <span>${esc(promptHeading)}</span>
-        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(promptBody)}" aria-label="${esc(copyLabel)}" title="${esc(copyLabel)}">${ico('copy', 13)}</button>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(promptBody)}" aria-label="${esc(copyLabel)}" title="${esc(copyLabel)}">${ico('copy', 18)}</button>
       </div>
       <pre class="insp-code-box">${esc(promptBody)}</pre>
     </div>`;
@@ -2755,7 +2755,7 @@
       outputHTML = `<div class="insp-sec">
         <div class="insp-sec-head">
           <span>${esc(outputHeading)}</span>
-          <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.output_excerpt)}" aria-label="${esc(copyLabel)}" title="${esc(copyLabel)}">${ico('copy', 13)}</button>
+          <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.output_excerpt)}" aria-label="${esc(copyLabel)}" title="${esc(copyLabel)}">${ico('copy', 18)}</button>
         </div>
         <pre class="insp-code-box">${esc(n.output_excerpt)}</pre>
       </div>`;
@@ -2772,36 +2772,36 @@
     let controls = '';
     const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
     const chatBtn = hasChat
-      ? `<button type="button" class="btn primary sm" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">${ico('chat', 13)}<span>${esc(tr('flow.open_chat', 'Open Chat', 'チャットを開く'))}</span></button>`
+      ? `<button type="button" class="btn primary sm" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">${ico('chat', 16)}<span>${esc(tr('flow.open_chat', 'Open Chat', 'チャットを開く'))}</span></button>`
       : '';
     const followupBtn = !runCancelled
-      ? `<button type="button" class="btn soft-aqua sm" data-action="open-flow-add-node" data-run-id="${esc(run.id)}" data-parent-node-id="${esc(n.id)}">${ico('plus', 13)}<span>${esc(tr('flow.follow_up_node', 'Follow-up Node', '後続ノードを追加'))}</span></button>`
+      ? `<button type="button" class="btn soft-aqua sm" data-action="open-flow-add-node" data-run-id="${esc(run.id)}" data-parent-node-id="${esc(n.id)}">${ico('plus', 16)}<span>${esc(tr('flow.follow_up_node', 'Follow-up Node', '後続ノードを追加'))}</span></button>`
       : '';
 
     if (n.status === 'done') {
       controls = (chatBtn || followupBtn) ? `<div class="btn-row">${chatBtn}${followupBtn}</div>` : '';
     } else if (n.status === 'running' && n.kind === 'exec') {
-      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 12)}<span>${esc(tr('flow.cancel', 'Cancel', 'キャンセル'))}</span></button>${followupBtn}</div>`;
+      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 16)}<span>${esc(tr('flow.cancel', 'Cancel', 'キャンセル'))}</span></button>${followupBtn}</div>`;
     } else if (n.status === 'running') {
       const steerPlaceholder = tr('flow.steer_placeholder', 'Steer running node…', '実行中ノードへ指示…');
       controls = `<input type="text" class="modal-input" id="node-steer-in" placeholder="${esc(steerPlaceholder)}" aria-label="${esc(steerPlaceholder)}" />
         <div class="btn-row">
-          <button type="button" class="btn soft-aqua sm" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('zap', 13)}<span>${esc(tr('flow.steer', 'Steer', '指示'))}</span></button>
+          <button type="button" class="btn soft-aqua sm" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('zap', 16)}<span>${esc(tr('flow.steer', 'Steer', '指示'))}</span></button>
           ${chatBtn}
           ${followupBtn}
         </div>`;
     } else if (isFlowNodeFailed(n)) {
       const ackBtn = n.resolution_state === 'unresolved'
-        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>${esc(tr('flow.ack', 'Ack', '確認済み'))}</span></button>`
+        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 16)}<span>${esc(tr('flow.ack', 'Ack', '確認済み'))}</span></button>`
         : '';
       controls = `<div class="btn-row">
-        <button type="button" class="btn soft-warn sm" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('retry', 13)}<span>${esc(tr('flow.retry', 'Retry', '再試行'))}</span></button>
+        <button type="button" class="btn soft-warn sm" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('retry', 16)}<span>${esc(tr('flow.retry', 'Retry', '再試行'))}</span></button>
         ${ackBtn}
         <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${esc(tr('flow.skip', 'Skip', 'スキップ'))}</button>
       </div>${(chatBtn || followupBtn) ? `<div class="btn-row">${chatBtn}${followupBtn}</div>` : ''}`;
     } else if (n.status === 'skipped' || n.status === 'canceled' || n.status === 'cancelled') {
       const ackBtn = n.status === 'skipped' && n.resolution_state === 'unresolved'
-        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>${esc(tr('flow.ack', 'Ack', '確認済み'))}</span></button>`
+        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 16)}<span>${esc(tr('flow.ack', 'Ack', '確認済み'))}</span></button>`
         : '';
       controls = (ackBtn || chatBtn || followupBtn) ? `<div class="btn-row">${ackBtn}${chatBtn}${followupBtn}</div>` : '';
     } else {
@@ -3235,10 +3235,10 @@
     const isActiveRun = runStatus === 'queued' || runStatus === 'running';
     const btns = [];
     if (!isCancelled) {
-      btns.push(`<button type="button" class="btn ghost sm" data-action="open-flow-add-node" data-run-id="${esc(targetRun.id)}">${ico('plus', 13)}<span>${esc(tr('flow.add_node', 'Add Node', 'ノード追加'))}</span></button>`);
+      btns.push(`<button type="button" class="btn ghost sm" data-action="open-flow-add-node" data-run-id="${esc(targetRun.id)}">${ico('plus', 16)}<span>${esc(tr('flow.add_node', 'Add Node', 'ノード追加'))}</span></button>`);
     }
     if (isActiveRun) {
-      btns.push(`<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(targetRun.id)}">${ico('stop', 11)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`);
+      btns.push(`<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(targetRun.id)}">${ico('stop', 16)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`);
     }
     host.innerHTML = btns.join('');
   }
@@ -3313,7 +3313,7 @@
       : '';
     const originLabel = tr('flow.origin_chat', 'Origin Chat', '元のチャット');
     const originBtn = tObj.originSessionId
-      ? `<button type="button" class="btn ghost sm flow-track-origin-btn" data-action="flow-open-session" data-sid="${esc(tObj.originSessionId)}" title="${esc(originLabel)}" aria-label="${esc(originLabel)}">${ico('chat', 12)}<span>${esc(originLabel)}</span></button>`
+      ? `<button type="button" class="btn ghost sm flow-track-origin-btn" data-action="flow-open-session" data-sid="${esc(tObj.originSessionId)}" title="${esc(originLabel)}" aria-label="${esc(originLabel)}">${ico('chat', 16)}<span>${esc(originLabel)}</span></button>`
       : '';
     const laneX = Number.isFinite(tObj.headerLaneX) ? tObj.headerLaneX : (Number(tObj.headerX) || 0);
     const laneY = Number.isFinite(tObj.headerLaneY) ? tObj.headerLaneY : (Number(tObj.headerY) || 0);
@@ -3706,7 +3706,7 @@
         if (span) {
           span.textContent = label;
         } else if ('innerHTML' in btn) {
-          btn.innerHTML = `${ico('sparkles', 13)}<span>${esc(label)}</span>`;
+          btn.innerHTML = `${ico('sparkles', 16)}<span>${esc(label)}</span>`;
         } else if ('textContent' in btn) {
           btn.textContent = label;
         }
@@ -4106,10 +4106,10 @@
     }
 
     const openBtn = iv.rolling_session_id
-      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(iv.rolling_session_id)}">${ico('chat', 12)}<span>${esc(tr('tasks.open_session', 'Open session', 'セッションを開く'))}</span></button>`
+      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(iv.rolling_session_id)}">${ico('chat', 16)}<span>${esc(tr('tasks.open_session', 'Open session', 'セッションを開く'))}</span></button>`
       : '';
     const resolveBtn = active
-      ? `<button type="button" class="btn soft-ok sm" data-action="resolve-incident" data-job-id="${esc(jobId)}"${isBusy ? ' disabled' : ''}>${ico('check', 12)}<span>${esc(tr('tasks.resolve', 'Resolve', '解決済みにする'))}</span></button>`
+      ? `<button type="button" class="btn soft-ok sm" data-action="resolve-incident" data-job-id="${esc(jobId)}"${isBusy ? ' disabled' : ''}>${ico('check', 16)}<span>${esc(tr('tasks.resolve', 'Resolve', '解決済みにする'))}</span></button>`
       : '';
 
     return `<div class="surface-row" data-incident-job-id="${esc(jobId)}">
@@ -4255,7 +4255,7 @@
             </div>
           </div>
           <div class="btn-row">
-            <button type="button" class="btn primary sm" data-action="save-task-config" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}>${ico('save', 12)}<span>${esc(isSaving ? tr('tasks.saving', 'Saving…', '保存中…') : tr('tasks.save', 'Save changes', '変更を保存'))}</span></button>
+            <button type="button" class="btn primary sm" data-action="save-task-config" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}>${ico('save', 16)}<span>${esc(isSaving ? tr('tasks.saving', 'Saving…', '保存中…') : tr('tasks.save', 'Save changes', '変更を保存'))}</span></button>
             ${resetBtnHTML}
             <button type="button" class="btn ghost sm" data-action="toggle-task-config" data-task-id="${esc(id)}">${esc(tr('tasks.close_config', 'Close', '閉じる'))}</button>
           </div>
@@ -4275,7 +4275,7 @@
           </div>
           <div class="btn-row">
             <button type="button" class="switch-btn${job.enabled ? ' is-on' : ''}" role="switch" aria-checked="${job.enabled ? 'true' : 'false'}" aria-label="${esc(`${tr('tasks.enabled_label', 'Task enabled', 'タスクを有効化')}: ${id}`)}" data-action="toggle-task-enabled" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}><span class="switch-thumb"></span></button>
-            <button type="button" class="btn soft-aqua sm" data-action="run-task-now" data-task-id="${esc(id)}" title="${esc(runTitle)}"${(!job.runnable || isRunning) ? ' disabled' : ''}>${ico('play', 12)}<span>${esc(isRunning ? tr('tasks.running', 'Running…', '実行中…') : tr('tasks.run_now', 'Run now', '今すぐ実行'))}</span></button>
+            <button type="button" class="btn soft-aqua sm" data-action="run-task-now" data-task-id="${esc(id)}" title="${esc(runTitle)}"${(!job.runnable || isRunning) ? ' disabled' : ''}>${ico('play', 16)}<span>${esc(isRunning ? tr('tasks.running', 'Running…', '実行中…') : tr('tasks.run_now', 'Run now', '今すぐ実行'))}</span></button>
             <button type="button" class="btn ghost sm" data-action="toggle-task-config" data-task-id="${esc(id)}">${esc(isEditing ? tr('tasks.close_config', 'Close', '閉じる') : tr('tasks.configure', 'Configure', '設定'))}</button>
           </div>
         </div>
@@ -4338,9 +4338,9 @@
           <div class="page-subtitle">${esc(tr('tasks.subtitle', 'Monitor recurring jobs, run maintenance tasks on demand, and resolve active incidents.', '定期ジョブの監視、手動でのメンテナンス実行、発生中のインシデント対応を行います。'))}</div>
         </div>
         <div class="page-head-actions">
-          <button type="button" class="btn ghost sm" data-action="tasks-refresh">${ico('refresh', 13)}<span>${esc(tr('tasks.refresh', 'Refresh', '更新'))}</span></button>
-          <button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${consolidatingNow ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(formatConsolidateButtonLabel())}</span></button>
-          <button type="button" class="btn soft-aqua sm" data-action="tasks-run-gc" title="${esc(tr('tasks.gc_desc', 'Prune unreferenced blobs, clean stale checkpoint refs, and rebuild search index.', '未参照ブロブの削除、古いチェックポイント参照の整理、検索インデックスの再構築を行います。'))}"${tasksGCRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(tasksGCRunning ? tr('tasks.running_gc', 'Running GC…', 'GC 実行中…') : tr('tasks.run_gc', 'Run Maintenance GC', 'メンテナンス GC を実行'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="tasks-refresh">${ico('refresh', 16)}<span>${esc(tr('tasks.refresh', 'Refresh', '更新'))}</span></button>
+          <button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${consolidatingNow ? ' disabled' : ''}>${ico('sparkles', 16)}<span>${esc(formatConsolidateButtonLabel())}</span></button>
+          <button type="button" class="btn soft-aqua sm" data-action="tasks-run-gc" title="${esc(tr('tasks.gc_desc', 'Prune unreferenced blobs, clean stale checkpoint refs, and rebuild search index.', '未参照ブロブの削除、古いチェックポイント参照の整理、検索インデックスの再構築を行います。'))}"${tasksGCRunning ? ' disabled' : ''}>${ico('sparkles', 16)}<span>${esc(tasksGCRunning ? tr('tasks.running_gc', 'Running GC…', 'GC 実行中…') : tr('tasks.run_gc', 'Run Maintenance GC', 'メンテナンス GC を実行'))}</span></button>
         </div>
       </div>
 
@@ -4521,7 +4521,7 @@
           </div>
         </div>
         <div class="btn-row">
-          <button type="button" class="btn primary sm" data-action="save-proposal-edit" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('save', 12)}<span>${esc(tr('knowledge.save_and_lint', 'Save & Lint', '保存して検査'))}</span></button>
+          <button type="button" class="btn primary sm" data-action="save-proposal-edit" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('save', 16)}<span>${esc(tr('knowledge.save_and_lint', 'Save & Lint', '保存して検査'))}</span></button>
           <button type="button" class="btn ghost sm" data-action="cancel-proposal-edit">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
         </div>
       </div>`;
@@ -4545,7 +4545,7 @@
       const actionsHTML = status === 'pending'
         ? `<div class="ops-proposal-actions">
             <button type="button" class="btn soft-ok sm" data-action="approve-proposal" data-id="${esc(id)}" title="${esc(lintFailed ? tr('knowledge.proposal.lint_blocked_hint', 'Fix lint errors before approving.', '承認前に検査エラーを解消してください。') : tr('knowledge.approve', 'Approve', '承認'))}"${(lintFailed || isBusy) ? ' disabled' : ''}><span>✓ ${esc(tr('knowledge.approve', 'Approve', '承認'))}</span></button>
-            <button type="button" class="btn ghost sm" data-action="edit-proposal" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('edit', 12)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="edit-proposal" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('edit', 16)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>
             <button type="button" class="btn soft-red sm" data-action="reject-proposal" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}><span>✕ ${esc(tr('knowledge.reject', 'Reject', '却下'))}</span></button>
           </div>`
         : '';
@@ -4693,14 +4693,14 @@
 
     let actionsHTML = '';
     if (isArchived) {
-      actionsHTML = `<button type="button" class="btn soft-ok sm" data-action="restore-knowledge-item" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('rewind', 12)}<span>${esc(tr('knowledge.items.restore', 'Restore', '復元'))}</span></button>`;
+      actionsHTML = `<button type="button" class="btn soft-ok sm" data-action="restore-knowledge-item" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('rewind', 16)}<span>${esc(tr('knowledge.items.restore', 'Restore', '復元'))}</span></button>`;
     } else {
       const pinLbl = pinned
         ? tr('knowledge.items.unpin', 'Unpin', '固定解除')
         : tr('knowledge.items.pin', 'Pin', '固定');
       actionsHTML = `
-        <button type="button" class="btn ${pinned ? 'soft-aqua' : 'ghost'} sm" data-action="pin-knowledge-item" data-id="${esc(id)}" data-pinned="${pinned ? '0' : '1'}"${isBusy ? ' disabled' : ''}>${ico('target', 12)}<span>${esc(pinLbl)}</span></button>
-        <button type="button" class="btn ghost sm" data-action="archive-knowledge-item" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('archive', 12)}<span>${esc(tr('knowledge.items.archive', 'Archive', 'アーカイブ'))}</span></button>`;
+        <button type="button" class="btn ${pinned ? 'soft-aqua' : 'ghost'} sm" data-action="pin-knowledge-item" data-id="${esc(id)}" data-pinned="${pinned ? '0' : '1'}"${isBusy ? ' disabled' : ''}>${ico('target', 16)}<span>${esc(pinLbl)}</span></button>
+        <button type="button" class="btn ghost sm" data-action="archive-knowledge-item" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('archive', 16)}<span>${esc(tr('knowledge.items.archive', 'Archive', 'アーカイブ'))}</span></button>`;
     }
 
     return `<div class="surface-row" data-knowledge-item-id="${esc(id)}" data-knowledge-item-status="${isArchived ? 'archived' : 'active'}">
@@ -4759,7 +4759,7 @@
       <div class="section-head">
         <span class="section-head-left">${ico('archive', 14)}<span>${esc(tr('knowledge.items.archived_title', 'Archived Knowledge', 'アーカイブ済みナレッジ'))}</span></span>
         <button type="button" class="btn ghost sm" id="knowledge-archived-toggle-btn" data-action="toggle-archived-knowledge" aria-expanded="${archivedOpen ? 'true' : 'false'}" aria-controls="knowledge-archived-list">
-          ${ico(archivedOpen ? 'chevron-down' : 'chevron-right', 12)}
+          ${ico(archivedOpen ? 'chevron-down' : 'chevron-right', 14)}
           <span>${esc(toggleLabel)}</span>
         </button>
       </div>
@@ -4820,14 +4820,14 @@
     if (isGate) {
       actionsHTML = `<span class="status-pill muted">${esc(tr('knowledge.rule_config_managed', 'Config-managed', '設定ファイル管理'))}</span>`;
     } else if (isArchived) {
-      actionsHTML = `<button type="button" class="btn soft-ok sm" data-action="restore-macro" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('rewind', 12)}<span>${esc(tr('knowledge.items.restore', 'Restore', '復元'))}</span></button>`;
+      actionsHTML = `<button type="button" class="btn soft-ok sm" data-action="restore-macro" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('rewind', 16)}<span>${esc(tr('knowledge.items.restore', 'Restore', '復元'))}</span></button>`;
     } else {
       const pinLbl = pinned
         ? tr('knowledge.items.unpin', 'Unpin', '固定解除')
         : tr('knowledge.items.pin', 'Pin', '固定');
       actionsHTML = `
-        <button type="button" class="btn ${pinned ? 'soft-aqua' : 'ghost'} sm" data-action="pin-macro" data-id="${esc(id)}" data-pinned="${pinned ? '0' : '1'}"${isBusy ? ' disabled' : ''}>${ico('target', 12)}<span>${esc(pinLbl)}</span></button>
-        <button type="button" class="btn ghost sm" data-action="archive-macro" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('archive', 12)}<span>${esc(tr('knowledge.items.archive', 'Archive', 'アーカイブ'))}</span></button>`;
+        <button type="button" class="btn ${pinned ? 'soft-aqua' : 'ghost'} sm" data-action="pin-macro" data-id="${esc(id)}" data-pinned="${pinned ? '0' : '1'}"${isBusy ? ' disabled' : ''}>${ico('target', 16)}<span>${esc(pinLbl)}</span></button>
+        <button type="button" class="btn ghost sm" data-action="archive-macro" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('archive', 16)}<span>${esc(tr('knowledge.items.archive', 'Archive', 'アーカイブ'))}</span></button>`;
     }
 
     return `<div class="surface-row" data-macro-id="${esc(id)}" data-macro-name="${esc(name)}" data-macro-status="${isArchived ? 'archived' : 'active'}">
@@ -4876,7 +4876,7 @@
       <div class="section-head">
         <span class="section-head-left">${ico('archive', 14)}<span>${esc(tr('knowledge.macros.archived_title', 'Archived Macros', 'アーカイブ済みマクロ'))}</span></span>
         <button type="button" class="btn ghost sm" id="knowledge-archived-macros-toggle-btn" data-action="toggle-archived-macros" aria-expanded="${archivedOpen ? 'true' : 'false'}" aria-controls="knowledge-archived-macros-list">
-          ${ico(archivedOpen ? 'chevron-down' : 'chevron-right', 12)}
+          ${ico(archivedOpen ? 'chevron-down' : 'chevron-right', 14)}
           <span>${esc(toggleLabel)}</span>
         </button>
       </div>
@@ -4914,7 +4914,7 @@
               <input type="hidden" id="knowledge-fact-project" value="${esc(defaultProjId)}" />
               <button type="button" class="settings-picker-btn" id="knowledge-fact-project-btn" data-action="knowledge-fact-project-picker" aria-haspopup="menu" aria-expanded="false"${projects.length === 0 ? ' disabled' : ''}>
                 <span id="knowledge-fact-project-label">${esc(defaultProjLabel)}</span>
-                ${ico('chevron-down', 12)}
+                ${ico('chevron-down', 14)}
               </button>
             </div>
             <div class="field-group field-span-2">
@@ -4945,7 +4945,7 @@
             </div>
           </div>
           <div class="btn-row">
-            <button type="button" class="btn primary sm" data-action="submit-add-fact">${ico('save', 12)}<span>${esc(tr('knowledge.fact.save', 'Save fact', 'ファクトを保存'))}</span></button>
+            <button type="button" class="btn primary sm" data-action="submit-add-fact">${ico('save', 16)}<span>${esc(tr('knowledge.fact.save', 'Save fact', 'ファクトを保存'))}</span></button>
             <button type="button" class="btn ghost sm" data-action="toggle-add-fact">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
           </div>
         </div>`
@@ -4974,10 +4974,10 @@
               ? globalFacts.map((f) => {
                 const metaParts = formatFactMetaParts(f.meta, f.created_at);
                 const undoBtn = f.reversible && f.id
-                  ? `<button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(f.id)}" data-project-id="global">${ico('rewind', 12)}<span>${esc(tr('knowledge.undo', 'Undo', '取り消す'))}</span></button>`
+                  ? `<button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(f.id)}" data-project-id="global">${ico('rewind', 16)}<span>${esc(tr('knowledge.undo', 'Undo', '取り消す'))}</span></button>`
                   : '';
                 const delBtn = f.deletable && f.id
-                  ? `<button type="button" class="btn ghost sm" data-action="delete-global-fact" data-id="${esc(f.id)}" data-armed="0">${ico('trash', 12)}<span>${esc(tr('knowledge.delete', 'Delete', '削除'))}</span></button>`
+                  ? `<button type="button" class="btn ghost sm" data-action="delete-global-fact" data-id="${esc(f.id)}" data-armed="0">${ico('trash', 16)}<span>${esc(tr('knowledge.delete', 'Delete', '削除'))}</span></button>`
                   : '';
                 return `<div class="surface-row">
                   <div class="surface-row-top">
@@ -5052,7 +5052,7 @@
             return `<div class="surface-row">
               <div class="surface-row-top">
                 <div class="surface-row-title"><span>${esc(rf.subject || '')}</span>${scopePill}</div>
-                <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(rawSha)}" data-project-id="${esc(rf.project_id || '')}">${ico('rewind', 12)}<span>${esc(tr('knowledge.undo', 'Undo', '取り消す'))}</span></button>
+                <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(rawSha)}" data-project-id="${esc(rf.project_id || '')}">${ico('rewind', 16)}<span>${esc(tr('knowledge.undo', 'Undo', '取り消す'))}</span></button>
               </div>
               <div class="meta-line">${metaBits.join(' · ')}</div>
             </div>`;
@@ -5082,7 +5082,7 @@
     if (state.editingOwnerProfile) {
       ownerBodyHTML = `<textarea id="knowledge-owner-textarea" class="field-textarea mono" rows="10">${esc(owner.content || '')}</textarea>
         <div class="btn-row">
-          <button type="button" class="btn primary sm" data-action="save-owner-profile">${ico('save', 12)}<span>${esc(tr('tasks.save', 'Save changes', '変更を保存'))}</span></button>
+          <button type="button" class="btn primary sm" data-action="save-owner-profile">${ico('save', 16)}<span>${esc(tr('tasks.save', 'Save changes', '変更を保存'))}</span></button>
           <button type="button" class="btn ghost sm" data-action="cancel-owner-profile">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
         </div>`;
     } else if (owner.exists && owner.content) {
@@ -5098,7 +5098,7 @@
             <div class="surface-row-title">${esc(tr('knowledge.owner_profile', 'Owner Profile', 'オーナープロファイル'))}</div>
             <div class="meta-line">${ownerSourceHTML}<span>${esc(tr('knowledge.owner_profile_desc', 'High-priority standing preferences and workspace context shared with every session.', 'すべてのセッションに共有される優先的な方針や作業環境の前提です。'))}</span></div>
           </div>
-          ${!state.editingOwnerProfile ? `<button type="button" class="btn ghost sm" data-action="edit-owner-profile"${ownerEditable ? '' : ' disabled'}>${ico('edit', 12)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>` : ''}
+          ${!state.editingOwnerProfile ? `<button type="button" class="btn ghost sm" data-action="edit-owner-profile"${ownerEditable ? '' : ' disabled'}>${ico('edit', 16)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>` : ''}
         </div>
         <div class="meta-line">
           <span>${esc(tr('knowledge.token_budget', 'Token budget', 'トークン予算'))}</span>
@@ -5120,7 +5120,7 @@
             <textarea class="field-textarea mono" id="knowledge-new-rule-content" rows="8" placeholder="${esc(tr('knowledge.rule_content_placeholder', 'Write clear, actionable guidelines…', '明確で実践的なガイドラインを記述してください…'))}"></textarea>
           </div>
           <div class="btn-row">
-            <button type="button" class="btn primary sm" data-action="submit-new-rule">${ico('save', 12)}<span>${esc(tr('knowledge.rule_save', 'Save rule', 'ルールを保存'))}</span></button>
+            <button type="button" class="btn primary sm" data-action="submit-new-rule">${ico('save', 16)}<span>${esc(tr('knowledge.rule_save', 'Save rule', 'ルールを保存'))}</span></button>
             <button type="button" class="btn ghost sm" data-action="toggle-add-rule">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
           </div>
         </div>`
@@ -5150,13 +5150,13 @@
           ? tr('tasks.reset', 'Reset to default', '既定に戻す')
           : tr('knowledge.delete', 'Delete', '削除');
         const delBtn = r.deletable
-          ? `<button type="button" class="btn ghost sm" data-action="delete-rule" data-name="${esc(name)}" data-overridden="${r.overridden ? '1' : '0'}" data-armed="0">${ico('trash', 12)}<span>${esc(delLabel)}</span></button>`
+          ? `<button type="button" class="btn ghost sm" data-action="delete-rule" data-name="${esc(name)}" data-overridden="${r.overridden ? '1' : '0'}" data-armed="0">${ico('trash', 16)}<span>${esc(delLabel)}</span></button>`
           : '';
         const editBoxHTML = isEditing
           ? `<div class="task-editor-panel">
               <textarea class="field-textarea mono" id="knowledge-edit-rule-content" rows="8">${esc(r.raw_content || r.content || '')}</textarea>
               <div class="btn-row">
-                <button type="button" class="btn primary sm" data-action="save-rule-edit" data-name="${esc(name)}">${ico('save', 12)}<span>${esc(tr('knowledge.rule_save', 'Save rule', 'ルールを保存'))}</span></button>
+                <button type="button" class="btn primary sm" data-action="save-rule-edit" data-name="${esc(name)}">${ico('save', 16)}<span>${esc(tr('knowledge.rule_save', 'Save rule', 'ルールを保存'))}</span></button>
                 <button type="button" class="btn ghost sm" data-action="cancel-rule-edit">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
               </div>
             </div>`
@@ -5168,7 +5168,7 @@
               <span class="status-pill ${pillCls}">${esc(pillText)}</span>
             </div>
             <div class="btn-row">
-              <button type="button" class="btn ghost sm" data-action="edit-rule" data-name="${esc(name)}">${ico('edit', 12)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>
+              <button type="button" class="btn ghost sm" data-action="edit-rule" data-name="${esc(name)}">${ico('edit', 16)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>
               ${delBtn}
             </div>
           </div>
@@ -5305,19 +5305,19 @@
     const scopePickerHTML = `<input type="hidden" id="knowledge-reflect-project" value="${esc(curScope)}" />
       <button type="button" class="settings-picker-btn" id="knowledge-scope-btn" data-action="knowledge-open-scope-picker" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('knowledge.reflect_scope', 'Scope', '対象範囲'))}">
         <span class="settings-picker-btn-label">${esc(scopeBtnLabel)}</span>
-        ${ico('chevron-down', 12)}
+        ${ico('chevron-down', 14)}
       </button>`;
 
     const consolidatingNow = isConsolidationRunning();
-    const consolidateBtnHTML = `<button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${consolidatingNow ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(formatConsolidateButtonLabel())}</span></button>`;
+    const consolidateBtnHTML = `<button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${consolidatingNow ? ' disabled' : ''}>${ico('sparkles', 16)}<span>${esc(formatConsolidateButtonLabel())}</span></button>`;
 
     let contextActionsHTML = '';
     if (subtab === 'proposals') {
       contextActionsHTML = `<button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${esc(opsReflectRunning ? `↻ ${tr('knowledge.reflecting', 'Reflecting…', '抽出中…')}` : `↻ ${tr('knowledge.reflect', 'Reflect', '振り返り抽出')}`)}</span></button>`;
     } else if (subtab === 'facts') {
-      contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-fact">${ico('plus', 13)}<span>${esc(tr('knowledge.add_fact', 'Add Fact', 'ファクトを追加'))}</span></button>`;
+      contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-fact">${ico('plus', 16)}<span>${esc(tr('knowledge.add_fact', 'Add Fact', 'ファクトを追加'))}</span></button>`;
     } else if (subtab === 'rules') {
-      contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-rule">${ico('plus', 13)}<span>${esc(tr('knowledge.new_rule', 'New Rule', '新規ルール'))}</span></button>`;
+      contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-rule">${ico('plus', 16)}<span>${esc(tr('knowledge.new_rule', 'New Rule', '新規ルール'))}</span></button>`;
     }
 
     const tabs = [
@@ -5359,7 +5359,7 @@
         </div>
         <div class="page-head-actions">
           ${scopePickerHTML}
-          <button type="button" class="btn ghost sm" data-action="knowledge-refresh">${ico('refresh', 13)}<span>${esc(tr('knowledge.refresh', 'Refresh', '更新'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="knowledge-refresh">${ico('refresh', 16)}<span>${esc(tr('knowledge.refresh', 'Refresh', '更新'))}</span></button>
           ${consolidateBtnHTML}
           ${contextActionsHTML}
         </div>
@@ -5476,7 +5476,7 @@
     const discardBtn = dirty
       ? `<button type="button" class="btn ghost sm" data-action="profile-discard"${saving ? ' disabled' : ''}>${esc(tr('profiles.discard', 'Discard', '破棄'))}</button>`
       : '';
-    const saveBtn = `<button type="button" class="btn primary sm" data-action="profile-save"${(!dirty || saving) ? ' disabled' : ''}>${ico('save', 12)}<span>${esc(saving ? tr('profiles.saving', 'Saving…', '保存中…') : tr('profiles.save', 'Save changes', '変更を保存'))}</span></button>`;
+    const saveBtn = `<button type="button" class="btn primary sm" data-action="profile-save"${(!dirty || saving) ? ' disabled' : ''}>${ico('save', 16)}<span>${esc(saving ? tr('profiles.saving', 'Saving…', '保存中…') : tr('profiles.save', 'Save changes', '変更を保存'))}</span></button>`;
     return `${statusHTML}${resetBtn}${discardBtn}${saveBtn}`;
   }
 
@@ -5601,7 +5601,7 @@
           <div class="page-subtitle">${esc(tr('profiles.subtitle', 'Tune how each model edits files, manages context, runs tools, and enforces reviews.', 'モデルごとのファイル編集方式、コンテキスト管理、ツール制限、レビュー基準を調整します。'))}</div>
         </div>
         <div class="page-head-actions">
-          <button type="button" class="btn ghost sm" data-action="profiles-open-settings-models">${ico('sliders', 13)}<span>${esc(tr('settings.title', 'Settings', '設定'))} → ${esc(tr('settings.section.models', 'Models', 'モデル'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="profiles-open-settings-models">${ico('sliders', 16)}<span>${esc(tr('settings.title', 'Settings', '設定'))} → ${esc(tr('settings.section.models', 'Models', 'モデル'))}</span></button>
         </div>
       </div>
       <section class="section-block">
@@ -5711,7 +5711,7 @@
           <div class="setting-ctrl">
             <button type="button" class="settings-picker-btn" data-action="profile-open-edit-mode" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}"${disAttr}>
               <span class="settings-picker-btn-label">${esc(curEditModeLabel)}</span>
-              ${ico('chevron-down', 12)}
+              ${ico('chevron-down', 14)}
             </button>
           </div>
         </div>
@@ -6123,6 +6123,112 @@
     return Promise.all([kP, opsP, learnP]);
   }
 
+  /* ===== Route-synced setters (Back/Forward + Reload restore) ===== */
+  function syncOpsRoute(patch, opts) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    if (typeof AceLab.syncRoute !== 'function') return;
+    const payload = Object.assign({ push: !o.fromPopState }, patch || {});
+    AceLab.syncRoute(payload);
+  }
+
+  function selectFlowRun(runId, opts) {
+    const rid = runId ? String(runId) : null;
+    state.focusedRunId = rid;
+    if (rid) state.currentFlowId = rid;
+    activeSmoothFlowScroll = null;
+    renderFlowView();
+    syncOpsRoute({ view: 'flow', run: rid }, opts);
+  }
+
+  function setFlowStatusFilter(rawFilter, opts) {
+    const next = String(rawFilter || 'all').trim().toLowerCase();
+    state.flowStatusFilter = (next === 'active' || next === 'failed') ? next : 'all';
+    activeSmoothFlowScroll = null;
+    renderFlowView();
+    syncOpsRoute({ view: 'flow', filter: state.flowStatusFilter }, opts);
+  }
+
+  function inspectFlowNode(runId, nodeId, opts) {
+    const prevRunId = state.selectedRunId;
+    const prevNodeId = state.selectedNodeId;
+    const rid = runId || state.selectedRunId || state.currentFlowId || null;
+    const nid = nodeId || null;
+    state.selectedRunId = rid;
+    state.selectedNodeId = nid;
+    if (rid) state.focusedRunId = rid;
+    if (prevRunId !== rid || prevNodeId !== nid) {
+      state.flowInspectorDetail = null;
+      state.flowInspectorLoading = false;
+    }
+    renderFlowView();
+    hydrateSelectedFlowNode();
+    syncOpsRoute({ view: 'flow', run: rid, node: nid }, opts);
+  }
+
+  function closeFlowInspector(opts) {
+    state.selectedNodeId = null;
+    state.selectedRunId = null;
+    state.focusedRunId = null;
+    state.flowInspectorDetail = null;
+    state.flowInspectorLoading = false;
+    state.flowInspectorReqSeq = (state.flowInspectorReqSeq || 0) + 1;
+    renderFlowView();
+    syncOpsRoute({ view: 'flow', run: null, node: null }, opts);
+  }
+
+  function setTasksFilter(rawFilter, opts) {
+    const next = String(rawFilter || 'all').trim() || 'all';
+    state.tasksFilter = next;
+    renderTasksView();
+    syncOpsRoute({ view: 'tasks', tasksFilter: next }, opts);
+  }
+
+  function selectKnowledgeSubtab(rawSubtab, opts) {
+    const next = String(rawSubtab || 'proposals').trim();
+    if (!['proposals', 'facts', 'macros', 'rules'].includes(next)) return false;
+    state.knowledgeSubtab = next;
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    if (typeof AceLab.syncRoute === 'function') {
+      syncOpsRoute({ view: 'knowledge', subtab: next }, o);
+    } else if (!o.fromPopState && typeof AceLab.syncViewHash === 'function') {
+      AceLab.syncViewHash('knowledge', { subtab: next });
+    }
+    renderKnowledgeView();
+    return true;
+  }
+
+  function selectProfilesSubtab(rawSubtab, opts) {
+    const next = String(rawSubtab || 'profiles').trim();
+    state.profilesSubtab = next === 'engines' ? 'engines' : 'profiles';
+    renderProfilesView({ force: true });
+    syncOpsRoute({ view: 'profiles', profilesSubtab: state.profilesSubtab, profileId: state.selectedProfileId || null }, opts);
+  }
+
+  function selectProfileById(rawProfileId, opts) {
+    const pid = String(rawProfileId || '').trim();
+    if (!pid) return false;
+    state.selectedProfileId = pid;
+    state.profilesSubtab = 'profiles';
+    const sel = findSelectedProfile();
+    if (sel) {
+      state.profileDraft = cloneProfileEffective(sel.effective);
+      profileDraftOwnerId = sel.profile_id;
+    }
+    const resolvedPid = (sel && sel.profile_id) || pid;
+    state.profileDirty = false;
+    state.profileSaveState = pendingProfileOps.has(resolvedPid) ? 'saving' : 'idle';
+    state.profileSaveError = '';
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    if (typeof AceLab.syncRoute === 'function') {
+      syncOpsRoute({ view: 'profiles', profileId: resolvedPid, profilesSubtab: 'profiles' }, o);
+    } else if (!o.fromPopState && typeof AceLab.syncViewHash === 'function') {
+      AceLab.syncViewHash('profiles', { profileId: resolvedPid });
+    }
+    renderProfilesView({ force: true });
+    flushPendingConsolidationRefresh();
+    return true;
+  }
+
   AceLab.registerActions({
     'scroll-to-now': () => {
       scrollToNow(true);
@@ -6135,6 +6241,7 @@
         state.currentFlowId = rid;
       }
       AceLab.switchView('flow');
+      syncOpsRoute({ view: 'flow', run: rid || state.focusedRunId || null });
       AceLab.refreshFlowList().then(() => {
         if (rid) {
           panToFlowRun(rid);
@@ -6143,9 +6250,7 @@
     },
     'flow-set-filter': (target) => {
       const next = String((target && target.dataset && target.dataset.filter) || 'all').trim().toLowerCase();
-      state.flowStatusFilter = (next === 'active' || next === 'failed') ? next : 'all';
-      activeSmoothFlowScroll = null;
-      renderFlowView();
+      setFlowStatusFilter(next);
     },
     'toggle-inspector-dock': () => {
       state.flowInspectorDock = state.flowInspectorDock === 'bottom' ? 'right' : 'bottom';
@@ -6253,33 +6358,15 @@
     },
     'inspect-node': (target) => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      const prevRunId = state.selectedRunId;
-      const prevNodeId = state.selectedNodeId;
       const runId = (target && target.dataset && target.dataset.runId) || state.selectedRunId || state.currentFlowId || null;
       const nodeId = (target && target.dataset && target.dataset.nodeId) || null;
-      state.selectedRunId = runId;
-      state.selectedNodeId = nodeId;
-      if (runId) {
-        state.focusedRunId = runId;
-      }
-      if (prevRunId !== runId || prevNodeId !== nodeId) {
-        state.flowInspectorDetail = null;
-        state.flowInspectorLoading = false;
-      }
-      renderFlowView();
-      hydrateSelectedFlowNode();
+      inspectFlowNode(runId, nodeId);
       if (target && target.dataset && target.dataset.pan === '1' && runId && nodeId) {
         panToNode(runId, nodeId);
       }
     },
     'close-inspector': () => {
-      state.selectedNodeId = null;
-      state.selectedRunId = null;
-      state.focusedRunId = null;
-      state.flowInspectorDetail = null;
-      state.flowInspectorLoading = false;
-      state.flowInspectorReqSeq = (state.flowInspectorReqSeq || 0) + 1;
-      renderFlowView();
+      closeFlowInspector();
     },
     /* --- Scheduled Tasks Actions --- */
     'tasks-refresh': () => {
@@ -6315,8 +6402,7 @@
     },
     'tasks-set-filter': (target) => {
       const next = String((target && target.dataset && target.dataset.filter) || 'all').trim() || 'all';
-      state.tasksFilter = next;
-      renderTasksView();
+      setTasksFilter(next);
     },
     'toggle-task-enabled': (target) => {
       const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
@@ -6443,12 +6529,7 @@
     },
     'knowledge-subtab': (target) => {
       const next = String((target && target.dataset && target.dataset.subtab) || 'proposals').trim();
-      if (!['proposals', 'facts', 'macros', 'rules'].includes(next)) return;
-      state.knowledgeSubtab = next;
-      if (typeof AceLab.syncViewHash === 'function') {
-        AceLab.syncViewHash('knowledge', { subtab: next });
-      }
-      renderKnowledgeView();
+      selectKnowledgeSubtab(next);
     },
     'knowledge-open-scope-picker': (target) => {
       if (typeof AceLab.openPopover !== 'function') return;
@@ -6457,11 +6538,11 @@
       const rows = [
         `<button type="button" class="menu-item" data-action="knowledge-set-scope" data-project-id="">
           <span class="menu-item-left"><span>${esc(tr('knowledge.reflect_scope_all', 'All projects', 'すべてのプロジェクト'))}</span></span>
-          ${cur === '' ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+          ${cur === '' ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
         </button>`,
         `<button type="button" class="menu-item" data-action="knowledge-set-scope" data-project-id="global">
           <span class="menu-item-left"><span>${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))}</span></span>
-          ${cur === 'global' ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+          ${cur === 'global' ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
         </button>`
       ];
       if (projects.length > 0) {
@@ -6470,7 +6551,7 @@
           const same = cur === p.id;
           rows.push(`<button type="button" class="menu-item" data-action="knowledge-set-scope" data-project-id="${esc(p.id)}">
             <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name || p.id)}</span></span>
-            ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+            ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
           </button>`);
         }
       }
@@ -6516,7 +6597,7 @@
         const same = cur === p.id;
         return `<button type="button" class="menu-item" data-action="knowledge-fact-project-select" data-project-id="${esc(p.id)}">
           <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name || p.id)}</span></span>
-          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+          ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
         </button>`;
       }).join('');
       const html = `<div class="menu-section-label">${esc(tr('knowledge.fact.project_label', 'Project', 'プロジェクト'))}</div>${rows}`;
@@ -6950,7 +7031,7 @@
           target.classList.remove('ghost');
           target.classList.add('soft-red');
         }
-        target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
+        target.innerHTML = `${ico('trash', 16)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
         if (target._aceDisarmTimer) clearTimeout(target._aceDisarmTimer);
         target._aceDisarmTimer = setTimeout(() => {
           target._aceDisarmTimer = null;
@@ -6961,7 +7042,7 @@
             target.classList.remove('soft-red');
             target.classList.add('ghost');
           }
-          target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete', 'Delete', '削除'))}</span>`;
+          target.innerHTML = `${ico('trash', 16)}<span>${esc(tr('knowledge.delete', 'Delete', '削除'))}</span>`;
         }, 3000);
         return;
       }
@@ -7096,7 +7177,7 @@
           target.classList.remove('ghost');
           target.classList.add('soft-red');
         }
-        target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
+        target.innerHTML = `${ico('trash', 16)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
         if (target._aceDisarmTimer) clearTimeout(target._aceDisarmTimer);
         target._aceDisarmTimer = setTimeout(() => {
           target._aceDisarmTimer = null;
@@ -7110,7 +7191,7 @@
           const origLabel = target.dataset.overridden === '1'
             ? tr('tasks.reset', 'Reset to default', '既定に戻す')
             : tr('knowledge.delete', 'Delete', '削除');
-          target.innerHTML = `${ico('trash', 12)}<span>${esc(origLabel)}</span>`;
+          target.innerHTML = `${ico('trash', 16)}<span>${esc(origLabel)}</span>`;
         }, 3000);
         return;
       }
@@ -7138,8 +7219,7 @@
     /* --- Model Profiles Actions --- */
     'profiles-subtab': (target) => {
       const next = String((target && target.dataset && target.dataset.subtab) || 'profiles').trim();
-      state.profilesSubtab = next === 'engines' ? 'engines' : 'profiles';
-      renderProfilesView({ force: true });
+      selectProfilesSubtab(next);
     },
     'profiles-open-settings-models': () => {
       if (typeof AceLab.switchView === 'function') {
@@ -7149,22 +7229,7 @@
     'select-profile': (target) => {
       const pid = String((target && target.dataset && target.dataset.profileId) || '').trim();
       if (!pid) return;
-      state.selectedProfileId = pid;
-      state.profilesSubtab = 'profiles';
-      const sel = findSelectedProfile();
-      if (sel) {
-        state.profileDraft = cloneProfileEffective(sel.effective);
-        profileDraftOwnerId = sel.profile_id;
-      }
-      const resolvedPid = (sel && sel.profile_id) || pid;
-      state.profileDirty = false;
-      state.profileSaveState = pendingProfileOps.has(resolvedPid) ? 'saving' : 'idle';
-      state.profileSaveError = '';
-      if (typeof AceLab.syncViewHash === 'function') {
-        AceLab.syncViewHash('profiles', { profileId: resolvedPid });
-      }
-      renderProfilesView({ force: true });
-      flushPendingConsolidationRefresh();
+      selectProfileById(pid);
     },
     'profile-toggle': (target) => {
       const fieldPath = String((target && target.dataset && target.dataset.profileField) || '').trim();
@@ -7386,7 +7451,7 @@
         const same = cur === m;
         return `<button type="button" class="menu-item" data-action="profile-select-edit-mode" data-val="${m}">
           <span class="menu-item-left"><span>${esc(tr(`profiles.edit_mode.${m}`, m, m))}</span></span>
-          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+          ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
         </button>`;
       }).join('');
       const html = `<div class="menu-section-label">${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}</div>${rows}`;
@@ -7611,6 +7676,14 @@
     isConsolidationRunning,
     formatConsolidateButtonLabel,
     applyConsolidationStatus,
-    flushPendingConsolidationRefresh
+    flushPendingConsolidationRefresh,
+    selectFlowRun,
+    setFlowStatusFilter,
+    inspectFlowNode,
+    closeFlowInspector,
+    setTasksFilter,
+    selectKnowledgeSubtab,
+    selectProfilesSubtab,
+    selectProfileById
   });
 })();

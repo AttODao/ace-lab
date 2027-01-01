@@ -1822,10 +1822,31 @@
       : null;
 
     if (!preserveSelection || (!state.draft && !existingSelected)) {
-      if (visible.length > 0 && !state.draft) {
-        await AceLab.selectSession(visible[0].id);
-      } else if (!state.draft) {
-        AceLab.startLazyDraft(null, true);
+      let bootSelected = false;
+      const bootRoute = state.pendingBootRoute || null;
+      const bootSid = (bootRoute && bootRoute.view === 'chat' && bootRoute.sessionId) ? bootRoute.sessionId : null;
+      if (bootSid && !state.draft && typeof AceLab.selectSession === 'function') {
+        try {
+          await AceLab.selectSession(bootSid, { fromBoot: true, skipHistory: true });
+          bootSelected = state.currentSessionId === bootSid;
+        } catch (err) {
+          bootSelected = false;
+          const missingMsg = typeof AceLab.tr === 'function'
+            ? AceLab.tr(
+              'route.session_missing_toast',
+              'That session is no longer available — opened the most recent one instead.',
+              'そのセッションは見つかりません。最新のセッションを開きました。'
+            )
+            : 'That session is no longer available — opened the most recent one instead.';
+          showToast(missingMsg, true);
+        }
+      }
+      if (!bootSelected) {
+        if (visible.length > 0 && !state.draft) {
+          await AceLab.selectSession(visible[0].id, { autoFallback: true });
+        } else if (!state.draft) {
+          AceLab.startLazyDraft(null, true);
+        }
       }
     } else if (existingSelected && !state.draft) {
       state.currentSession = existingSelected;

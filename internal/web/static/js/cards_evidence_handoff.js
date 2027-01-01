@@ -17,6 +17,28 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  // tr(key, en, ja, vars) — AceLab.t first, then locale-aware inline EN/JA fallback.
+  function tr(key, en, ja, vars) {
+    if (ja && typeof ja === 'object') {
+      vars = ja;
+      ja = '';
+    }
+    const val = typeof AceLab.t === 'function' ? AceLab.t(key, vars) : key;
+    if (val && val !== key) return val;
+    const loc = typeof AceLab.resolveEffectiveLocale === 'function'
+      ? AceLab.resolveEffectiveLocale(state.settings && state.settings.ui_language)
+      : 'en';
+    const base = loc === 'ja' && ja ? String(ja) : String(en !== undefined ? en : key);
+    if (vars && typeof vars === 'object') {
+      return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : match
+      ));
+    }
+    return base;
+  }
+
   function currentVisualCheck() {
     const manifest = state.evidence && state.evidence.manifest;
     if (!manifest || !Array.isArray(manifest.checks) || manifest.checks.length === 0) return null;
@@ -53,7 +75,7 @@
 
     if (mode === 'gate_summary_only') {
       const summary = manifest.gate_summary_line || `${check.check_name}: ${check.status}`;
-      card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 13) : ico('check', 13)} GATE EVIDENCE (NO-UI)</span></div>
+      card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 16) : ico('check', 16)} ${esc(tr('handoff.gate_evidence_no_ui', 'GATE EVIDENCE (NO-UI)', 'ゲート証跡（UIなし）'))}</span></div>
         <div class="ev-gate-bar">${esc(summary)}</div>`;
       return;
     }
@@ -70,32 +92,32 @@
       const afterSrc = blobURL(cap.after_blob);
       const diffPct = typeof cap.pixel_diff_ratio === 'number' ? `${(cap.pixel_diff_ratio * 100).toFixed(2)}%` : 'n/a';
       const beforePane = beforeSrc
-        ? `<img class="ev-img" src="${esc(beforeSrc)}" alt="Before capture ${esc(cap.viewport)}" />`
+        ? `<img class="ev-img" src="${esc(beforeSrc)}" alt="${esc(tr('handoff.alt_before_capture', 'Before capture {viewport}', '変更前のキャプチャ {viewport}', { viewport: cap.viewport }))}" />`
         : `<span class="row-sub">${esc(cap.baseline_status || 'new_surface')}</span>`;
       const afterPane = afterSrc
-        ? `<img class="ev-img" src="${esc(afterSrc)}" alt="After capture ${esc(cap.viewport)}" />`
-        : `<span class="row-sub">No image blob</span>`;
-      bodyHTML = `<div class="ev-stage" tabindex="0" role="button" data-action="open-lightbox" aria-label="Open full-screen comparison lightbox">
-        <div class="ev-pane"><span class="ev-pane-label-before">BEFORE · ${esc(cap.viewport)}</span>${beforePane}</div>
-        <div class="ev-pane"><span class="ev-pane-label-after">AFTER · ${esc(cap.viewport)} (${esc(diffPct)} diff)</span>${afterPane}</div>
+        ? `<img class="ev-img" src="${esc(afterSrc)}" alt="${esc(tr('handoff.alt_after_capture', 'After capture {viewport}', '変更後のキャプチャ {viewport}', { viewport: cap.viewport }))}" />`
+        : `<span class="row-sub">${esc(tr('handoff.no_image_blob', 'No image blob', '画像データなし'))}</span>`;
+      bodyHTML = `<div class="ev-stage" tabindex="0" role="button" data-action="open-lightbox" aria-label="${esc(tr('handoff.open_lightbox_full', 'Open full-screen comparison lightbox', '全画面の比較ビューを開く'))}">
+        <div class="ev-pane"><span class="ev-pane-label-before">${esc(tr('handoff.before_label', 'BEFORE · {viewport}', '変更前 · {viewport}', { viewport: cap.viewport }))}</span>${beforePane}</div>
+        <div class="ev-pane"><span class="ev-pane-label-after">${esc(tr('handoff.after_label_diff', 'AFTER · {viewport} ({diff} diff)', '変更後 · {viewport}（差分 {diff}）', { viewport: cap.viewport, diff: diffPct }))}</span>${afterPane}</div>
       </div>`;
     } else if (mode === 'gallery_pages') {
       const panes = captures.map((c, i) => {
         const src = blobURL(c.after_blob || c.before_blob);
-        const media = src ? `<img class="ev-img" src="${esc(src)}" alt="Page ${i + 1}" />` : '';
-        return `<div class="ev-pane"><span class="ev-pane-label-page">Page ${i + 1} / ${captures.length}</span>${media}<span class="row-sub">${esc(c.viewport || '')}</span></div>`;
+        const media = src ? `<img class="ev-img" src="${esc(src)}" alt="${esc(tr('handoff.page_alt', 'Page {n}', 'ページ {n}', { n: i + 1 }))}" />` : '';
+        return `<div class="ev-pane"><span class="ev-pane-label-page">${esc(tr('handoff.page_of', 'Page {n} / {total}', 'ページ {n} / {total}', { n: i + 1, total: captures.length }))}</span>${media}<span class="row-sub">${esc(c.viewport || '')}</span></div>`;
       }).join('');
-      bodyHTML = `<div class="ev-gallery" tabindex="0" role="button" data-action="open-lightbox" aria-label="Open gallery lightbox">${panes}</div>`;
+      bodyHTML = `<div class="ev-gallery" tabindex="0" role="button" data-action="open-lightbox" aria-label="${esc(tr('handoff.open_gallery_lightbox', 'Open gallery lightbox', 'ギャラリービューを開く'))}">${panes}</div>`;
     } else {
       const sorted = captures.slice().sort((a, b) => (b.anomaly_score || b.pixel_diff_ratio || 0) - (a.anomaly_score || a.pixel_diff_ratio || 0));
       const top = sorted.slice(0, 2);
       const rest = sorted.slice(2);
       const topHTML = top.map((c) => `<div>• ${esc(c.viewport)}: diff ${(Number(c.pixel_diff_ratio || 0) * 100).toFixed(2)}% (anomaly ${Number(c.anomaly_score || 0).toFixed(2)})</div>`).join('');
       const restHTML = rest.length
-        ? `<details class="code-diff-drawer"><summary><span>Show remaining ${rest.length} capture(s)</span><span class="code-diff-accent">Expand</span></summary><div class="diff-body">${rest.map((c) => `<div>• ${esc(c.viewport)}: ${(Number(c.pixel_diff_ratio || 0) * 100).toFixed(2)}%</div>`).join('')}</div></details>`
+        ? `<details class="code-diff-drawer"><summary><span>${esc(tr('handoff.show_remaining_captures', 'Show remaining {count} capture(s)', '残り {count} 件のキャプチャを表示', { count: rest.length }))}</span><span class="code-diff-accent">${esc(tr('handoff.expand', 'Expand', '展開'))}</span></summary><div class="diff-body">${rest.map((c) => `<div>• ${esc(c.viewport)}: ${(Number(c.pixel_diff_ratio || 0) * 100).toFixed(2)}%</div>`).join('')}</div></details>`
         : '';
-      bodyHTML = `<div class="ev-pane" tabindex="0" role="button" data-action="open-lightbox" aria-label="Open sweep lightbox">
-        <span class="ev-sweep-highlight">Top anomaly highlights: ${top.length} / ${captures.length}</span>
+      bodyHTML = `<div class="ev-pane" tabindex="0" role="button" data-action="open-lightbox" aria-label="${esc(tr('handoff.open_sweep_lightbox', 'Open sweep lightbox', 'スイープビューを開く'))}">
+        <span class="ev-sweep-highlight">${esc(tr('handoff.top_anomaly_highlights', 'Top anomaly highlights: {shown} / {total}', '上位の異常ハイライト: {shown} / {total}', { shown: top.length, total: captures.length }))}</span>
         <div class="ev-sweep-list">${topHTML}</div>
       </div>${restHTML}`;
     }
@@ -104,32 +126,34 @@
     const vlm = check.vlm_self_inspection;
     const invParts = [];
     if (violations.length === 0) {
-      invParts.push(`<span class="ev-inv-ok">${ico('check', 12)} DOM invariants PASS</span>`);
+      invParts.push(`<span class="ev-inv-ok">${ico('check', 16)} ${esc(tr('handoff.dom_invariants_pass', 'DOM invariants PASS', 'DOM 不変条件 合格'))}</span>`);
     } else {
-      invParts.push(`<span class="ev-inv-fail">${ico('close-sm', 12)} ${violations.length} DOM violation(s)</span>`);
+      invParts.push(`<span class="ev-inv-fail">${ico('close-sm', 16)} ${esc(tr('handoff.dom_violations', '{count} DOM violation(s)', 'DOM 違反 {count} 件', { count: violations.length }))}</span>`);
     }
     if (vlm) {
       const cls = vlm.verdict === 'pass' ? 'ev-inv-ok' : (vlm.verdict === 'vlm_skipped_no_vision' ? 'ev-inv-warn' : 'ev-inv-fail');
-      invParts.push(`<span class="${cls}">VLM: ${esc(vlm.verdict)}</span>`);
+      invParts.push(`<span class="${cls}">${esc(tr('handoff.vlm_prefix', 'VLM: {verdict}', 'VLM: {verdict}', { verdict: vlm.verdict }))}</span>`);
     }
 
     const latestCP = (state.checkpoints || []).find((cp) => cp.turn_seq === state.evidence.turn_seq);
     const changedText = latestCP && latestCP.changed_files_text ? latestCP.changed_files_text : '';
     const diffDrawer = changedText
-      ? `<details class="code-diff-drawer"><summary><span>${ico('chevron-right', 13)} Inspect Changed Files</span><span class="code-diff-accent">Expand</span></summary><div class="diff-body">${esc(changedText)}</div></details>`
+      ? `<details class="code-diff-drawer"><summary><span>${ico('chevron-right', 14)} ${esc(tr('handoff.inspect_changed_files', 'Inspect Changed Files', '変更ファイルを確認'))}</span><span class="code-diff-accent">${esc(tr('handoff.expand', 'Expand', '展開'))}</span></summary><div class="diff-body">${esc(changedText)}</div></details>`
       : '';
 
     const quoteHash = cap ? normalizeSHA256(cap.after_blob || cap.diff_blob || cap.before_blob) : '';
     const quoteBtn = quoteHash
-      ? `<button type="button" class="btn soft-aqua sm" data-action="ev-quote" data-hash="${esc(quoteHash)}" data-vp="${esc(cap ? cap.viewport : '')}">${ico('camera', 14)}<span>Quote to Composer</span></button>`
+      ? `<button type="button" class="btn soft-aqua sm" data-action="ev-quote" data-hash="${esc(quoteHash)}" data-vp="${esc(cap ? cap.viewport : '')}">${ico('camera', 14)}<span>${esc(tr('handoff.quote_to_composer', 'Quote to Composer', 'コンポーザへ引用'))}</span></button>`
       : '';
 
-    const statusBadge = hasFail ? `VISUAL EVIDENCE · ACTION NEEDED` : `VISUAL EVIDENCE · ${check.check_name}`;
+    const statusBadge = hasFail
+      ? tr('handoff.evidence_action_needed', 'VISUAL EVIDENCE · ACTION NEEDED', '視覚証跡 · 要対応')
+      : tr('handoff.evidence_check', 'VISUAL EVIDENCE · {check}', '視覚証跡 · {check}', { check: check.check_name });
     const checks = Array.isArray(manifest.checks) ? manifest.checks : [];
     const checkTabs = checks.length > 1
       ? `<div class="ev-tabs">${checks.map((ck, i) => `<button type="button" class="ev-tab${i === state.evCheckIdx ? ' active' : ''}" data-action="ev-check" data-idx="${i}">${esc(ck.check_name)}</button>`).join('')}</div>`
       : '';
-    card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 13) : ico('check', 13)} ${esc(statusBadge)}</span><div class="btn-row">${checkTabs}${vpTabs}</div></div>
+    card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 16) : ico('check', 16)} ${esc(statusBadge)}</span><div class="btn-row">${checkTabs}${vpTabs}</div></div>
       ${bodyHTML}
       <div class="ev-invariants">${invParts.join('')}</div>
       ${diffDrawer}
@@ -187,19 +211,21 @@
 
     const commands = Array.isArray(payload.commands) ? payload.commands : [];
     const hasPriv = commands.some((c) => c.risk_badge === 'privileged_or_destructive');
-    const warnBadge = hasPriv ? 'Privileged / destructive' : (commands.length ? 'Standard command' : '');
+    const warnBadge = hasPriv
+      ? tr('handoff.badge_privileged', 'Privileged / destructive', '特権・破壊的')
+      : (commands.length ? tr('handoff.badge_standard', 'Standard command', '通常コマンド') : '');
 
     const cmdHTML = commands.map((c) => {
       const hint = c.host_hint ? `<span class="row-sub">[${esc(c.host_hint)}]</span> ` : '';
-      const risk = c.risk_badge === 'privileged_or_destructive' ? `<span class="handoff-risk-badge">${ico('alert', 13)}</span> ` : '';
+      const risk = c.risk_badge === 'privileged_or_destructive' ? `<span class="handoff-risk-badge">${ico('alert', 16)}</span> ` : '';
       const copyBtn = c.copyable !== false
-        ? `<button type="button" class="btn soft-warn sm" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${controlsDisabled ? ' disabled' : ''}>${ico('copy', 13)}<span>Copy</span></button>`
+        ? `<button type="button" class="btn soft-warn sm" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${controlsDisabled ? ' disabled' : ''}>${ico('copy', 16)}<span>${esc(tr('handoff.copy', 'Copy', 'コピー'))}</span></button>`
         : '';
       return `<div class="cmd-box"><code>${risk}${hint}${esc(c.cmd)}</code>${copyBtn}</div>`;
     }).join('');
 
     const probeHTML = payload.verify_probe && payload.verify_probe.cmd
-      ? `<details class="probe-details"><summary><span>${ico('zap', 13)} Probe Details (Read-Only)</span><span class="probe-details-accent">Inspect</span></summary><div class="probe-details-body"><code>${esc(payload.verify_probe.cmd)}</code></div></details>`
+      ? `<details class="probe-details"><summary><span>${ico('zap', 16)} ${esc(tr('handoff.probe_details', 'Probe Details (Read-Only)', 'プローブ詳細（読み取り専用）'))}</span><span class="probe-details-accent">${esc(tr('handoff.inspect', 'Inspect', '確認'))}</span></summary><div class="probe-details-body"><code>${esc(payload.verify_probe.cmd)}</code></div></details>`
       : '';
 
     const replies = Array.isArray(payload.quick_replies) ? payload.quick_replies : [];
@@ -207,16 +233,16 @@
       const cls = qr.intent === 'confirm'
         ? 'primary'
         : (qr.intent === 'error' ? 'soft-red' : (qr.intent === 'branch' ? 'soft-aqua' : ''));
-      const probeTag = qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send' ? ' · Probe' : '';
+      const probeTag = qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send' ? tr('handoff.probe_tag', ' · Probe', ' · プローブ') : '';
       return `<button type="button" class="btn ${cls} sm" data-action="ho-reply" data-reply-id="${esc(qr.id)}"${controlsDisabled ? ' disabled' : ''}>${esc(qr.label)}${probeTag}</button>`;
     }).join('');
 
     const statusLine = consumed
-      ? `<div class="handoff-countdown show"><span class="handoff-consumed-msg">${ico('check', 13)} Answered (single-use CAS consumed)</span></div>`
+      ? `<div class="handoff-countdown show"><span class="handoff-consumed-msg">${ico('check', 16)} ${esc(tr('handoff.answered_consumed', 'Answered (single-use CAS consumed)', '回答済み（単回 CAS 消費済み）'))}</span></div>`
       : (submitting
-        ? `<div class="handoff-countdown show"><span>${ico('spinner', 13, 'ico-spin')} Submitting reply / running probe…</span></div>`
+        ? `<div class="handoff-countdown show"><span>${ico('spinner', 14, 'ico-spin')} ${esc(tr('handoff.submitting', 'Submitting reply / running probe…', '返信を送信中 / プローブ実行中…'))}</span></div>`
         : (state.probeTarget
-          ? `<div class="handoff-countdown show"><span>Sending &amp; running verify_probe in 2.5s: "${esc(state.probeTarget.replyText)}"</span><button type="button" class="btn soft-red sm" data-action="ho-cancel-probe">Cancel</button></div>`
+          ? `<div class="handoff-countdown show"><span>${esc(tr('handoff.probe_countdown', 'Sending & running verify_probe in 2.5s: "{text}"', '2.5秒後に送信して verify_probe を実行: "{text}"', { text: state.probeTarget.replyText }))}</span><button type="button" class="btn soft-red sm" data-action="ho-cancel-probe">${esc(tr('handoff.cancel', 'Cancel', 'キャンセル'))}</button></div>`
           : `<div class="handoff-countdown" id="ho-countdown"></div>`));
 
     const errLine = state.handoffError
@@ -246,14 +272,14 @@
       ${probeHTML}
       <div class="btn-row">
         ${btnHTML}
-        <button type="button" class="btn ghost sm" data-action="ho-open-free"${controlsDisabled ? ' disabled' : ''}>Other reply</button>
+        <button type="button" class="btn ghost sm" data-action="ho-open-free"${controlsDisabled ? ' disabled' : ''}>${esc(tr('handoff.other_reply', 'Other reply', 'その他の返信'))}</button>
       </div>
       <div id="ho-reply-preview" class="reply-hover-preview" aria-live="polite"></div>
       ${statusLine}
       ${errLine}
       <div class="handoff-free${preserveFreeOpen ? ' open' : ''}" id="ho-free-row">
-        <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${controlsDisabled ? ' disabled' : ''} />
-        <button type="button" class="btn soft-ok sm" data-action="ho-send-free"${controlsDisabled ? ' disabled' : ''}>Send</button>
+        <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="${esc(tr('handoff.free_input_placeholder', 'Describe status or paste error log (card: {card})', '状況を記入するかエラーログを貼り付け (card: {card})', { card: hc.id }))}" aria-label="${esc(tr('handoff.free_input_aria', 'Handoff free-text reply', 'ハンドオフの自由記述返信'))}"${controlsDisabled ? ' disabled' : ''} />
+        <button type="button" class="btn soft-ok sm" data-action="ho-send-free"${controlsDisabled ? ' disabled' : ''}>${esc(tr('handoff.send', 'Send', '送信'))}</button>
       </div>`;
     state.renderedHandoffCardId = hc.id;
     state.renderedHandoffCardKey = renderKey;
@@ -295,31 +321,31 @@
     let stageHTML = '';
     if (state.evCompare === 'side') {
       stageHTML = `<div class="ev-stage">
-        <div class="ev-pane"><span class="ev-pane-label-before">BEFORE · ${esc(vp)}</span>${beforeSrc ? `<img class="ev-img" src="${esc(beforeSrc)}" alt="Before" />` : '<span class="row-sub">new_surface</span>'}</div>
-        <div class="ev-pane"><span class="ev-pane-label-after">AFTER · ${esc(vp)}</span>${afterSrc ? `<img class="ev-img" src="${esc(afterSrc)}" alt="After" />` : '<span class="row-sub">No image</span>'}</div>
+        <div class="ev-pane"><span class="ev-pane-label-before">BEFORE · ${esc(vp)}</span>${beforeSrc ? `<img class="ev-img" src="${esc(beforeSrc)}" alt="${esc(tr('handoff.alt_before', 'Before', '変更前'))}" />` : `<span class="row-sub">${esc(tr('handoff.new_surface', 'new_surface', '新規サーフェス'))}</span>`}</div>
+        <div class="ev-pane"><span class="ev-pane-label-after">AFTER · ${esc(vp)}</span>${afterSrc ? `<img class="ev-img" src="${esc(afterSrc)}" alt="${esc(tr('handoff.alt_after', 'After', '変更後'))}" />` : `<span class="row-sub">${esc(tr('handoff.no_image', 'No image', '画像なし'))}</span>`}</div>
       </div>`;
     } else if (state.evCompare === 'slider') {
       const imgs = (beforeSrc || afterSrc)
         ? `<div class="lightbox-slider-stage" id="lb-slider-stage" style="--split-pct:${state.evSliderPct}%">
-            ${beforeSrc ? `<img src="${esc(beforeSrc)}" alt="Before layer" />` : ''}
-            ${afterSrc ? `<img class="lightbox-slider-after" src="${esc(afterSrc)}" alt="After layer" />` : ''}
+            ${beforeSrc ? `<img src="${esc(beforeSrc)}" alt="${esc(tr('handoff.alt_before_layer', 'Before layer', '変更前レイヤー'))}" />` : ''}
+            ${afterSrc ? `<img class="lightbox-slider-after" src="${esc(afterSrc)}" alt="${esc(tr('handoff.alt_after_layer', 'After layer', '変更後レイヤー'))}" />` : ''}
           </div>`
-        : `<div class="lightbox-diff-note">No raster images available for slider comparison.</div>`;
+        : `<div class="lightbox-diff-note">${esc(tr('handoff.no_raster_images', 'No raster images available for slider comparison.', 'スライダー比較に使える画像がありません。'))}</div>`;
       stageHTML = `<div class="ev-pane">${imgs}
-        <input type="range" class="lightbox-range" id="lb-range" min="0" max="100" value="${state.evSliderPct}" aria-label="Before After comparison slider" />
-        <span id="lb-slider-val" class="row-sub tabular">${state.evSliderPct}% After / ${100 - state.evSliderPct}% Before</span>
+        <input type="range" class="lightbox-range" id="lb-range" min="0" max="100" value="${state.evSliderPct}" aria-label="${esc(tr('handoff.slider_aria', 'Before After comparison slider', '変更前後の比較スライダー'))}" />
+        <span id="lb-slider-val" class="row-sub tabular">${esc(tr('handoff.slider_readout', '{after}% After / {before}% Before', '{after}% 変更後 / {before}% 変更前', { after: state.evSliderPct, before: 100 - state.evSliderPct }))}</span>
       </div>`;
     } else {
       stageHTML = `<div class="ev-pane">
-        <div class="lightbox-diff-note">Diff highlight · ${esc(vp)} · ${esc(diffPct)} changed pixels</div>
-        ${diffSrc ? `<img class="ev-img" src="${esc(diffSrc)}" alt="Diff highlight" />` : '<span class="row-sub">No diff heatmap blob persisted.</span>'}
+        <div class="lightbox-diff-note">${esc(tr('handoff.diff_highlight_summary', 'Diff highlight · {viewport} · {pct} changed pixels', '差分ハイライト · {viewport} · {pct} の画素が変化', { viewport: vp, pct: diffPct }))}</div>
+        ${diffSrc ? `<img class="ev-img" src="${esc(diffSrc)}" alt="${esc(tr('handoff.alt_diff_highlight', 'Diff highlight', '差分ハイライト'))}" />` : `<span class="row-sub">${esc(tr('handoff.no_diff_heatmap', 'No diff heatmap blob persisted.', '差分ヒートマップは保存されていません。'))}</span>`}
       </div>`;
     }
 
     const filmstripHTML = captures.length > 1
-      ? `<div class="lb-filmstrip" role="tablist" aria-label="Evidence captures">${captures.map((c, i) => {
+      ? `<div class="lb-filmstrip" role="tablist" aria-label="${esc(tr('handoff.filmstrip_aria', 'Evidence captures', '証跡キャプチャ'))}">${captures.map((c, i) => {
           const thumbSrc = blobURL(c.after_blob || c.before_blob || c.diff_blob);
-          const thumbImg = thumbSrc ? `<img class="lb-thumb-img" src="${esc(thumbSrc)}" alt="${esc(c.viewport || `Capture ${i + 1}`)}" />` : '';
+          const thumbImg = thumbSrc ? `<img class="lb-thumb-img" src="${esc(thumbSrc)}" alt="${esc(c.viewport || tr('handoff.capture_n', 'Capture {n}', 'キャプチャ {n}', { n: i + 1 }))}" />` : '';
           const diffStr = typeof c.pixel_diff_ratio === 'number' ? `${(c.pixel_diff_ratio * 100).toFixed(1)}%` : '';
           return `<button type="button" class="lb-thumb${i === curIdx ? ' active' : ''}" role="tab" aria-selected="${i === curIdx ? 'true' : 'false'}" data-action="lb-vp" data-idx="${i}">
             ${thumbImg}
@@ -329,11 +355,11 @@
       : '';
 
     const titleCount = captures.length > 1 ? ` · ${curIdx + 1}/${captures.length}` : '';
-    return `<div class="modal-title" id="modal-title-heading"><span>Visual Evidence (${esc(vp)}${titleCount})</span><button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button></div>
+    return `<div class="modal-title" id="modal-title-heading"><span>${esc(tr('handoff.lightbox_title', 'Visual Evidence ({viewport}{count})', '視覚証跡（{viewport}{count}）', { viewport: vp, count: titleCount }))}</span><button type="button" class="close-btn" data-action="close-modal" aria-label="${esc(tr('handoff.close_modal', 'Close modal', 'モーダルを閉じる'))}">${ico('close', 18)}</button></div>
       <div class="ev-tabs">
-        <button type="button" class="ev-tab${state.evCompare === 'side' ? ' active' : ''}" data-action="lb-mode" data-mode="side">Side-by-Side</button>
-        <button type="button" class="ev-tab${state.evCompare === 'slider' ? ' active' : ''}" data-action="lb-mode" data-mode="slider">Slider</button>
-        <button type="button" class="ev-tab${state.evCompare === 'diff' ? ' active' : ''}" data-action="lb-mode" data-mode="diff">Diff Highlight</button>
+        <button type="button" class="ev-tab${state.evCompare === 'side' ? ' active' : ''}" data-action="lb-mode" data-mode="side">${esc(tr('handoff.mode_side_by_side', 'Side-by-Side', '並べて比較'))}</button>
+        <button type="button" class="ev-tab${state.evCompare === 'slider' ? ' active' : ''}" data-action="lb-mode" data-mode="slider">${esc(tr('handoff.mode_slider', 'Slider', 'スライダー'))}</button>
+        <button type="button" class="ev-tab${state.evCompare === 'diff' ? ' active' : ''}" data-action="lb-mode" data-mode="diff">${esc(tr('handoff.mode_diff', 'Diff Highlight', '差分ハイライト'))}</button>
       </div>
       ${stageHTML}
       ${filmstripHTML}`;
@@ -399,11 +425,11 @@
       }
       if (res && res.probe_ran) {
         const status = res.verification_status || 'done';
-        showToast(`Probe ${status} (exit ${res.probe_exit_code})`, status !== 'passed');
+        showToast(tr('handoff.probe_result_toast', 'Probe {status} (exit {code})', 'プローブ {status}（終了コード {code}）', { status, code: res.probe_exit_code }), status !== 'passed');
       } else if (res && res.dispatch_error) {
-        showToast(`Handoff reply saved; dispatch failed: ${res.dispatch_error}`, true);
+        showToast(tr('handoff.dispatch_failed_toast', 'Handoff reply saved; dispatch failed: {error}', '返信は保存されましたが配送に失敗: {error}', { error: res.dispatch_error }), true);
       } else {
-        showToast('Handoff reply sent (CAS consumed)');
+        showToast(tr('handoff.reply_sent_toast', 'Handoff reply sent (CAS consumed)', '返信を送信しました（CAS 消費済み）'));
       }
       if (onSameSession && res && res.dispatched && res.delivery === 'send') {
         const nextTurnSeq = Number(res.turn_seq || 0) || (((state.currentSession && state.currentSession.turn_count) || 0) + 1);
@@ -499,10 +525,10 @@
       const onSameSession = !state.draft && state.currentSessionId === sid;
       const onSameCard = Boolean(onSameSession && state.handoffCard && state.handoffCard.id === cardID);
       if (postSucceeded) {
-        showToast((err && err.message) ? err.message : 'Failed to refresh session state', true);
+        showToast((err && err.message) ? err.message : tr('handoff.refresh_failed_toast', 'Failed to refresh session state', 'セッション状態の更新に失敗しました'), true);
       } else if (err && err.status === 409) {
         if (err.code === 'session_busy') {
-          const msg = err.message || 'Session is busy';
+          const msg = err.message || tr('handoff.session_busy', 'Session is busy', 'セッションが実行中です');
           if (onSameCard) {
             state.handoffError = msg;
           }
@@ -514,10 +540,10 @@
           if (onSameCard) {
             state.handoffConsumedOverride = cardID;
           }
-          showToast('Already consumed (409 CAS conflict)', true);
+          showToast(tr('handoff.already_consumed', 'Already consumed (409 CAS conflict)', '回答済みです（409 CAS 競合）'), true);
         }
       } else {
-        const msg = (err && err.message) ? err.message : 'Handoff reply failed';
+        const msg = (err && err.message) ? err.message : tr('handoff.reply_failed', 'Handoff reply failed', '返信の送信に失敗しました');
         if (onSameCard) {
           state.handoffError = msg;
         }
@@ -641,7 +667,7 @@
         state.attachments.push({ sha256: sha, label: vp ? `${vp} ${shortHash(sha)}` : shortHash(sha) });
         AceLab.renderAttachmentStrip();
         AceLab.syncActiveComposerToState();
-        showToast(`Quoted ${shortHash(sha)} into composer`);
+        showToast(tr('handoff.quoted_toast', 'Quoted {hash} into composer', '{hash} をコンポーザへ引用しました', { hash: shortHash(sha) }));
       }
     },
     'open-lightbox': () => {
@@ -656,7 +682,7 @@
       selectLightboxCapture(Number(target.dataset.idx || 0));
     },
     'ho-copy': (target) => {
-      AceLab.copyTextToClipboard(target.dataset.cmd || '', 'Copied command');
+      AceLab.copyTextToClipboard(target.dataset.cmd || '', tr('handoff.copied_command', 'Copied command', 'コマンドをコピーしました'));
     },
     'ho-reply': (target) => {
       handleHandoffButton(target.dataset.replyId);
@@ -664,7 +690,7 @@
     'ho-cancel-probe': () => {
       clearProbeTimer();
       renderHandoffCard();
-      showToast('verify_probe canceled');
+      showToast(tr('handoff.probe_canceled_toast', 'verify_probe canceled', 'verify_probe をキャンセルしました'));
     },
     'ho-open-free': () => {
       const row = el('ho-free-row');

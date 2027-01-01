@@ -10,8 +10,32 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  function tr(key, en, ja, vars) {
+    if (typeof AceLab.tr === 'function') return AceLab.tr(key, en, ja, vars);
+    if (typeof AceLab.t === 'function') {
+      const val = AceLab.t(key, vars);
+      if (val && val !== key) return val;
+    }
+    return en !== undefined ? en : key;
+  }
+
+  // Push a history entry for drawer open/close so Back closes the drawer and
+  // Reload restores ?file=<path>. Skipped when a popstate restore drives the change.
+  function pushViewerRoute(opts, mode) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (options.fromPopState) return;
+    if (typeof AceLab.syncRoute === 'function') {
+      try {
+        if (mode === 'replace') AceLab.syncRoute({ replace: true });
+        else AceLab.syncRoute({ push: true });
+      } catch (err) {
+        // Ignore history restrictions in headless environments.
+      }
+    }
+  }
+
   function closeBtnHTML() {
-    return `<button type="button" class="close-btn" data-action="close-files" aria-label="Close workspace files">${ico('close', 18)}</button>`;
+    return `<button type="button" class="close-btn" data-action="close-files" aria-label="${esc(tr('files.close_aria', 'Close workspace files', 'ワークスペースファイルを閉じる'))}">${ico('close', 18)}</button>`;
   }
 
   function formatBytes(n) {
@@ -174,7 +198,7 @@
 
       const openTabURL = f.preview_url || f.raw_url;
       const openTabLink = openTabURL
-        ? `<a class="btn ghost sm" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer" title="Open in new tab">${ico('external', 13)}<span>Tab</span></a>`
+        ? `<a class="btn ghost sm" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer" title="Open in new tab">${ico('external', 16)}<span>Tab</span></a>`
         : '';
       const truncNote = f.truncated
         ? `<div class="fv-trunc-note">Showing first 2 MiB of ${esc(formatBytes(f.size))}.</div>`
@@ -186,14 +210,14 @@
           <span class="fv-file-name" title="${esc(f.rel_path || f.path)}">${esc(f.name)}</span>
         </div>
         <div class="btn-row">
-          <button type="button" class="btn ghost sm" data-action="fv-expand" aria-label="Expand file preview">${ico('expand', 13)}<span>Wide</span></button>
+          <button type="button" class="btn ghost sm" data-action="fv-expand" aria-label="Expand file preview">${ico('expand', 16)}<span>Wide</span></button>
           ${openTabLink}
           ${closeBtnHTML()}
         </div>
       </div>
       <div class="fv-subbar">
         <span class="fv-path-label" title="${esc(f.path)}">${esc(f.rel_path || f.path)}</span>
-        <div class="btn-row">${tabsHTML}<button type="button" class="btn ghost sm" data-action="fv-copy-path">${ico('copy', 13)}<span>Copy path</span></button></div>
+        <div class="btn-row">${tabsHTML}<button type="button" class="btn ghost sm" data-action="fv-copy-path">${ico('copy', 16)}<span>Copy path</span></button></div>
       </div>
       ${truncNote}
       <div class="fv-body">${renderFileContentHTML(f, state.fileTab, state.fileLineStart, state.fileLineEnd)}</div>`;
@@ -235,7 +259,7 @@
     <div class="fv-filter-wrap">
       <div class="search-field">
         ${ico('search', 14)}
-        <input type="search" class="search-in" id="fv-filter-in" value="${esc(state.fileFilterQuery)}" placeholder="Filter current directory…" aria-label="Filter files" autocomplete="off" />
+        <input type="search" class="search-in" id="fv-filter-in" value="${esc(state.fileFilterQuery)}" placeholder="${esc(tr('files.filter_placeholder', 'Filter current directory…', '現在のディレクトリを絞り込み…'))}" aria-label="${esc(tr('files.filter_aria', 'Filter files', 'ファイルを絞り込み'))}" autocomplete="off" />
       </div>
     </div>
     <div class="fv-body fv-list" id="fv-list-body">${buildFileListRowsHTML()}</div>`;
@@ -281,15 +305,15 @@
     } catch (err) {
       if (seq !== state.fileLoadSeq) return;
       state.fileLoading = false;
-      state.fileError = err.message || 'Failed to list files';
+      state.fileError = err.message || tr('files.list_failed', 'Failed to list files', 'ファイル一覧の取得に失敗しました');
       renderFileDrawer();
     }
   }
 
-  async function openSessionFile(filePath, lineStart, lineEnd) {
+  async function openSessionFile(filePath, lineStart, lineEnd, opts) {
     const sess = activeSessionObj();
     if (!sess) {
-      showToast('Select a session first to view workspace files', true);
+      showToast(tr('files.select_session_toast', 'Select a session first to view workspace files', 'ワークスペースファイルを表示するには、先にセッションを選択してください'), true);
       return;
     }
     const seq = ++state.fileLoadSeq;
@@ -301,7 +325,6 @@
     state.fileLineStart = Number(lineStart || 0);
     state.fileLineEnd = Number(lineEnd || lineStart || 0);
     renderFileDrawer();
-
     try {
       const params = new URLSearchParams();
       if (state.fileRootId) params.set('root', state.fileRootId);
@@ -318,15 +341,16 @@
         state.fileTab = 'source';
       }
       renderFileDrawer();
+      if (data && data.path) pushViewerRoute(opts);
     } catch (err) {
       if (seq !== state.fileLoadSeq) return;
       state.fileLoading = false;
-      state.fileError = err.message || 'Failed to open file';
+      state.fileError = err.message || tr('files.open_failed', 'Failed to open file', 'ファイルを開けませんでした');
       renderFileDrawer();
     }
   }
 
-  function toggleFileDrawer() {
+  function toggleFileDrawer(opts) {
     state.filePanelOpen = !state.filePanelOpen;
     if (state.filePanelOpen) {
       closeSideSessionIfOpen();
@@ -338,6 +362,16 @@
     } else {
       renderFileDrawer();
     }
+    // Opening pushes a history entry; closing replaces the current one so Back
+    // never re-opens a drawer the user closed (symmetric with closeModal).
+    pushViewerRoute(opts, state.filePanelOpen ? 'push' : 'replace');
+  }
+
+  function closeFileDrawer(opts) {
+    if (!state.filePanelOpen) return;
+    state.filePanelOpen = false;
+    renderFileDrawer();
+    pushViewerRoute(opts, 'replace');
   }
 
   function resetFileViewerForSession() {
@@ -382,7 +416,7 @@
       }
       const openTabURL = f.preview_url || f.raw_url;
       const openTabLink = openTabURL
-        ? `<a class="btn soft-aqua sm" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer">${ico('external', 13)}<span>Open in New Tab</span></a>`
+        ? `<a class="btn soft-aqua sm" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer">${ico('external', 16)}<span>Open in New Tab</span></a>`
         : '';
       return `<div class="modal-title" id="modal-title-heading">
         <span>${esc(f.rel_path || f.name)}</span>
@@ -397,8 +431,7 @@
       toggleFileDrawer();
     },
     'close-files': () => {
-      state.filePanelOpen = false;
-      renderFileDrawer();
+      closeFileDrawer();
     },
     'fv-browse': (target) => {
       browseSessionDir(target.dataset.rel || '', state.fileRootId);
@@ -443,6 +476,7 @@
     browseSessionDir,
     openSessionFile,
     toggleFileDrawer,
+    closeFileDrawer,
     resetFileViewerForSession
   });
 })();

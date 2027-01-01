@@ -83,6 +83,72 @@
     }
   }
 
+  function popoverNavItems(host) {
+    if (!host || typeof host.querySelectorAll !== 'function') return [];
+    let found = host.querySelectorAll(
+      '[role="menuitemradio"], [role="option"], .menu-item, button:not(:disabled)'
+    );
+    if (!found || found.length === 0) {
+      found = host.querySelectorAll('button.menu-item:not(:disabled)');
+    }
+    if (!found || found.length === 0) {
+      found = host.querySelectorAll('button');
+    }
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < found.length; i++) {
+      const node = found[i];
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      if (node.disabled || node.hidden) continue;
+      if (typeof node.getAttribute === 'function' && node.getAttribute('aria-disabled') === 'true') continue;
+      if (typeof node.getAttribute === 'function' && node.getAttribute('aria-hidden') === 'true') continue;
+      out.push(node);
+    }
+    return out;
+  }
+
+  // Keyboard navigation for anchor popovers (role=menu / listbox / menuitemradio / option).
+  // Bubble-phase listener on #popover-host runs before the document-level shortcuts in app.js.
+  function initPopoverKeyboardNav() {
+    const host = el('popover-host');
+    if (!host || typeof host.addEventListener !== 'function' || host._acePopoverKeyNav) return;
+    host._acePopoverKeyNav = true;
+    host.addEventListener('keydown', (evt) => {
+      if (!evt || !state.popover) return;
+      if (evt.isComposing || evt.keyCode === 229) return;
+      const key = evt.key;
+      if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End' && key !== 'Escape') return;
+      if (key === 'Escape') {
+        if (typeof evt.preventDefault === 'function') evt.preventDefault();
+        if (typeof evt.stopPropagation === 'function') evt.stopPropagation();
+        closePopover(true);
+        return;
+      }
+      const tgt = evt.target;
+      const tag = tgt && tgt.tagName ? String(tgt.tagName).toUpperCase() : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (tgt && tgt.isContentEditable)) return;
+      const items = popoverNavItems(host);
+      if (items.length === 0) return;
+      if (typeof evt.preventDefault === 'function') evt.preventDefault();
+      if (typeof evt.stopPropagation === 'function') evt.stopPropagation();
+      const active = typeof document !== 'undefined' && document ? document.activeElement : null;
+      const cur = items.indexOf(active);
+      let nextIdx = 0;
+      if (key === 'Home') {
+        nextIdx = 0;
+      } else if (key === 'End') {
+        nextIdx = items.length - 1;
+      } else if (key === 'ArrowDown') {
+        nextIdx = cur < 0 ? 0 : (cur + 1) % items.length;
+      } else {
+        nextIdx = cur < 0 ? items.length - 1 : (cur - 1 + items.length) % items.length;
+      }
+      const next = items[nextIdx];
+      if (next && typeof next.focus === 'function') next.focus();
+    });
+  }
+
   function closePopover(restoreFocus) {
     const host = el('popover-host');
     const prevAnchor = state.popover && state.popover.anchorEl;
@@ -158,8 +224,12 @@
     closePopover(false);
     const host = el('popover-host');
     if (!host) return;
+    initPopoverKeyboardNav();
     host.style.width = options.width ? `${options.width}px` : '';
     safeSetAttr(host, 'role', options.role || 'menu');
+    if (host.classList && typeof host.classList.toggle === 'function') {
+      host.classList.toggle('swarm-history-menu', kind === 'swarm-history');
+    }
     const nextHTML = String(html ?? '');
     host.innerHTML = nextHTML;
     host._renderedHTML = nextHTML;
@@ -193,17 +263,18 @@
       const title = d.title || deriveDraftTitle(d);
       return `<button type="button" class="menu-item" data-action="resume-draft" data-draft-id="${esc(d.id)}">
         <span class="menu-item-left">${monogramHTML(mono, tone)}<span>${esc(title)}</span></span>
-        <span class="menu-item-meta">draft</span>
+        <span class="menu-item-meta">${esc(tr('new_session.draft_meta', 'draft', '下書き'))}</span>
       </button>`;
     }).join('');
+    const draftsLabel = tr('new_session.saved_drafts', 'SAVED DRAFTS', '保存された下書き');
     const html = `
-      <div class="menu-section-label">QUICK START (LAZY DRAFT)</div>
+      <div class="menu-section-label">${esc(tr('new_session.quick_start', 'QUICK START (LAZY DRAFT)', 'クイック開始（遅延下書き）'))}</div>
       <button type="button" class="menu-item" data-action="start-draft" data-project-id="">
-        <span class="menu-item-left">${monogramHTML('GN', 'neutral')}<span>General · Scratch</span></span>
-        <span class="menu-item-meta">1-click</span>
+        <span class="menu-item-left">${monogramHTML('GN', 'neutral')}<span>${esc(tr('new_session.general_scratch', 'General · Scratch', 'General · スクラッチ'))}</span></span>
+        <span class="menu-item-meta">${esc(tr('new_session.one_click', '1-click', '1クリック'))}</span>
       </button>
-      ${projects.length ? `<div class="menu-sep"></div><div class="menu-section-label">RECENT PROJECTS (MRU)</div>${projRows}` : ''}
-      ${drafts.length ? `<div class="menu-sep"></div><div class="menu-section-label">SAVED DRAFTS (${drafts.length})</div>${draftRows}` : ''}`;
+      ${projects.length ? `<div class="menu-sep"></div><div class="menu-section-label">${esc(tr('new_session.recent_projects', 'RECENT PROJECTS (MRU)', '最近のプロジェクト'))}</div>${projRows}` : ''}
+      ${drafts.length ? `<div class="menu-sep"></div><div class="menu-section-label">${esc(draftsLabel)} (${drafts.length})</div>${draftRows}` : ''}`;
     openPopover('new-session', html, { anchorEl: anchorEl || el('new-session-btn'), placement: 'bottom-end', width: 272 });
   }
 
@@ -212,11 +283,11 @@
     const item = (val, leftHTML, meta, selected) => `
       <button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="set-project-filter" data-filter="${esc(val)}">
         <span class="menu-item-left">${leftHTML}</span>
-        <span class="menu-item-meta tabular">${selected ? ico('check', 13) : esc(meta)}</span>
+        <span class="menu-item-meta tabular">${selected ? ico('check', 16) : esc(meta)}</span>
       </button>`;
     const parts = [
-      item('ALL', `<span>All projects</span>`, 'Alt+1', state.projectFilter === 'ALL'),
-      item('GENERAL', `${monogramHTML('GN', 'neutral')}<span>General (${visibleProjectSessionCount(null)})</span>`, 'Alt+2', state.projectFilter === 'GENERAL')
+      item('ALL', `<span>${esc(tr('sidebar.all_projects', 'All projects', 'すべてのプロジェクト'))}</span>`, 'Alt+1', state.projectFilter === 'ALL'),
+      item('GENERAL', `${monogramHTML('GN', 'neutral')}<span>${esc(tr('sidebar.general', 'General', 'General'))} (${visibleProjectSessionCount(null)})</span>`, 'Alt+2', state.projectFilter === 'GENERAL')
     ];
     if (projects.length) {
       parts.push('<div class="menu-sep"></div>');
@@ -243,7 +314,7 @@
       <button type="button" class="menu-item" data-action="open-projects-modal"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('projects.manage', 'Manage projects…'))}</span></span></button>`;
     if (!sess) {
       const html = `<div class="popover-card-pad">
-        <div class="sb-empty">Send the first message to materialize this draft session before linking or promoting repos.</div>
+        <div class="sb-empty">${esc(tr('menu.project_link_empty', 'Send the first message to materialize this draft session before linking or promoting repos.', 'リポジトリをリンク・昇格する前に、最初のメッセージを送って下書きセッションを作成してください。'))}</div>
       </div>${manageRow}`;
       openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 292, role: 'dialog', focusFirst: false });
       return;
@@ -252,9 +323,9 @@
     const projects = orderedProjects();
     const linkedSet = new Set(Array.isArray(sess.linked_project_ids) ? sess.linked_project_ids : []);
     const promoteHTML = isGeneral && projects.length
-      ? `<div class="menu-section-label">PROMOTE GENERAL TO PROJECT</div>
+      ? `<div class="menu-section-label">${esc(tr('menu.promote_general_label', 'PROMOTE GENERAL TO PROJECT', 'General をプロジェクトへ昇格'))}</div>
         ${projects.map((p) => `<button type="button" class="menu-item" data-action="promote-project" data-sid="${esc(sess.id)}" data-project-id="${esc(p.id)}">
-          <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>Promote to ${esc(p.display_name)}</span></span>
+          <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(tr('menu.promote_to', 'Promote to {project}', '{project} へ昇格', { project: p.display_name }))}</span></span>
         </button>`).join('')}
         <div class="menu-sep"></div>`
       : '';
@@ -274,9 +345,9 @@
     </div>
     ${promoteHTML}
     <div class="menu-section-label">LINKED REPOS (READ-ONLY)</div>
-    <div class="popover-checks-wrap">${linkChecks || '<div class="sb-empty">No other projects configured.</div>'}</div>
+    <div class="popover-checks-wrap">${linkChecks || '<div class="sb-empty">' + esc(tr('menu.no_other_projects', 'No other projects configured.', '他のプロジェクトは未設定です。')) + '</div>'}</div>
     <div class="popover-card-pad">
-      <button type="button" class="btn primary sm" data-action="save-project-link" data-sid="${esc(sess.id)}">Apply links</button>
+      <button type="button" class="btn primary sm" data-action="save-project-link" data-sid="${esc(sess.id)}">${esc(tr('menu.apply_links', 'Apply links', 'リンクを適用'))}</button>
     </div>${manageRow}`;
     openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 320, role: 'dialog', focusFirst: false });
   }
@@ -291,48 +362,51 @@
 
     const renameRow = sess
       ? `<button type="button" class="menu-item" data-action="ctx-rename" data-sid="${esc(sess.id)}">
-          <span class="menu-item-left">${ico('edit', 15)}<span>Rename session…</span></span>
+          <span class="menu-item-left">${ico('edit', 16)}<span>${esc(tr('session.rename', 'Rename session…', 'セッション名を変更…'))}</span></span>
         </button>`
       : '';
     const copyIdRow = sess
       ? `<button type="button" class="menu-item" data-action="ctx-copy-session-id" data-sid="${esc(sess.id)}">
-          <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
+          <span class="menu-item-left">${ico('copy', 16)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
         </button>`
       : '';
     const pinnedNow = sess ? isSessionPinned(sess) : false;
     const pinRow = sess && !isArch
       ? `<button type="button" class="menu-item" data-action="toggle-pin-session" data-sid="${esc(sess.id)}">
-          <span class="menu-item-left">${ico(pinnedNow ? 'pin-filled' : 'pin', 15)}<span>${esc(pinnedNow ? tr('sidebar.unpin_session', 'Unpin session', 'ピン留めを解除') : tr('sidebar.pin_session', 'Pin session', 'セッションをピン留め'))}</span></span>
+          <span class="menu-item-left">${ico(pinnedNow ? 'pin-filled' : 'pin', 16)}<span>${esc(pinnedNow ? tr('sidebar.unpin_session', 'Unpin session', 'ピン留めを解除') : tr('sidebar.pin_session', 'Pin session', 'セッションをピン留め'))}</span></span>
         </button>`
       : '';
     const rewindRow = sess && state.checkpoints && state.checkpoints.length > 0
       ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${latestTurn}">
-          <span class="menu-item-left">${ico('rewind', 15)}<span>Rewind checkpoint…</span></span>
-          <span class="menu-item-meta tabular">Turn #${latestTurn}</span>
+          <span class="menu-item-left">${ico('rewind', 16)}<span>${esc(tr('session.rewind', 'Rewind checkpoint…', 'チェックポイントへ戻る…'))}</span></span>
+          <span class="menu-item-meta tabular">${esc(tr('menu.turn_meta', 'Turn #{turn}', 'ターン #{turn}', { turn: latestTurn }))}</span>
         </button>`
       : '';
     const handoffRow = sess
       ? `<button type="button" class="menu-item" data-action="run-compact" data-sid="${esc(sess.id)}">
-          <span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('session.compact', 'Compact context', 'コンテキストを圧縮'))}</span></span>
+          <span class="menu-item-left">${ico('layers', 16)}<span>${esc(tr('session.compact', 'Compact context', 'コンテキストを圧縮'))}</span></span>
           <span class="menu-item-meta">/compact</span>
         </button>
         <button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sess.id)}">
-          <span class="menu-item-left">${ico('sparkles', 15)}<span>Compact &amp; handoff</span></span>
+          <span class="menu-item-left">${ico('sparkles', 16)}<span>${esc(tr('session.compact_handoff', 'Compact & handoff', '圧縮して引き継ぎ'))}</span></span>
           <span class="menu-item-meta">/handoff</span>
         </button>`
       : '';
     const exportRow = sess
       ? `<button type="button" class="menu-item" data-action="export-md">
-          <span class="menu-item-left">${ico('export', 15)}<span>Export Markdown</span></span>
+          <span class="menu-item-left">${ico('export', 16)}<span>${esc(tr('session.export_md', 'Export Markdown', 'Markdownで書き出す'))}</span></span>
         </button>`
       : '';
+    const archiveLabel = isArch
+      ? tr('session.unarchive', 'Unarchive session', 'アーカイブを解除')
+      : tr('session.archive', 'Archive session', 'セッションをアーカイブ');
     const archiveDelete = sess
       ? `<div class="menu-sep"></div>
         <button type="button" class="menu-item" data-action="ctx-archive" data-sid="${esc(sess.id)}">
-          <span class="menu-item-left">${ico('archive', 15)}<span>${isArch ? 'Unarchive session' : 'Archive session'}</span></span>
+          <span class="menu-item-left">${ico('archive', 16)}<span>${esc(archiveLabel)}</span></span>
         </button>
         <button type="button" class="menu-item danger" data-action="ctx-delete" data-sid="${esc(sess.id)}" data-armed="0">
-          <span class="menu-item-left">${ico('trash', 15)}<span>Delete session</span></span>
+          <span class="menu-item-left">${ico('trash', 16)}<span>${esc(tr('session.delete', 'Delete session', 'セッションを削除'))}</span></span>
         </button>`
       : '';
 
@@ -341,7 +415,7 @@
       ${copyIdRow}
       ${pinRow}
       <button type="button" class="menu-item" data-action="toggle-unattended">
-        <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
+        <span class="menu-item-left">${ico('moon', 16)}<span>${esc(tr('session.unattended_auto', 'Unattended Auto', '無人自動実行'))}</span></span>
         <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
       </button>
       ${rewindRow}
@@ -378,11 +452,11 @@
             <span><strong>${esc(primaryLabel)}</strong></span>
             ${subHTML}
           </span>
-          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+          ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
         </button>`;
       }).join('')
-      : `<div class="sb-empty">No models configured.</div>`;
-    const html = `<div class="menu-section-label">MODEL</div>${rows}`;
+      : `<div class="sb-empty">${esc(tr('menu.no_models', 'No models configured.', 'モデルは未設定です。'))}</div>`;
+    const html = `<div class="menu-section-label">${esc(tr('menu.model_section', 'MODEL', 'モデル'))}</div>${rows}`;
     openPopover('models', html, { anchorEl: anchorEl || el('model-btn'), placement: 'top-start', width: 320 });
   }
 
@@ -394,10 +468,10 @@
       const same = eff === curEffort;
       return `<button type="button" class="menu-item" data-action="select-effort" data-effort="${esc(eff)}">
         <span class="menu-item-left"><span>${esc(formatEffortLabel(eff))}</span></span>
-        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
       </button>`;
     }).join('');
-    const html = `<div class="menu-section-label">REASONING EFFORT</div>${rows}`;
+    const html = `<div class="menu-section-label">${esc(tr('menu.reasoning_effort_section', 'REASONING EFFORT', '推論強度'))}</div>${rows}`;
     openPopover('effort', html, { anchorEl: anchorEl || el('effort-btn'), placement: 'top-start', width: 204 });
   }
 
@@ -530,8 +604,8 @@
     const rows = running.length
       ? running.map((s) => {
         const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
-        const btnIco = isStopping ? ico('spinner', 11, 'ico-spin') : ico('stop', 11);
-        const btnLabel = isStopping ? 'Stopping…' : 'Stop';
+        const btnIco = isStopping ? ico('spinner', 14, 'ico-spin') : ico('stop', 16);
+        const btnLabel = isStopping ? tr('menu.stopping', 'Stopping…', '停止中…') : tr('menu.stop', 'Stop', '停止');
         return `<div class="list-row popover-worker-row">
         <div class="row-main">
           <div class="row-title">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></div>
@@ -540,7 +614,7 @@
         <button type="button" class="btn soft-red sm" data-action="stop-specific" data-sid="${esc(s.id)}"${isStopping ? ' disabled' : ''}>${btnIco}<span>${esc(btnLabel)}</span></button>
       </div>`;
       }).join('')
-      : `<div class="sb-empty">0 active workers running.</div>`;
+      : `<div class="sb-empty">${esc(tr('menu.zero_workers', '0 active workers running.', '稼働中のワーカーはありません。'))}</div>`;
     const activeCount = Math.max(running.length, ws.warm || 0) + activeSwarms;
     let stopAllLabel = tr('workers.stop_all', 'Stop All ({count})', { count: activeCount });
     if (activeCount === 0) {
@@ -557,9 +631,9 @@
     const quotaBucketsHTML = buildQuotaBucketsHTML();
     return `<div class="popover-card-pad">
       <div class="popover-stat-bar tabular">
-        <span>Warm <strong>${ws.warm || 0}/${ws.max_warm || 0}</strong></span>
-        <span>Quota ${qPct}% <span class="quota-mini"><span class="quota-fill ${qFillCls}" style="width:${qPct}%"></span><span class="quota-5pct"></span></span></span>
-        <span>Leases: ${(state.offloadLeases || []).length}</span>
+        <span>${esc(tr('menu.stat_warm', 'Warm', 'ウォーム'))} <strong>${ws.warm || 0}/${ws.max_warm || 0}</strong></span>
+        <span>${esc(tr('menu.stat_quota', 'Quota', 'クォータ'))} ${qPct}% <span class="quota-mini"><span class="quota-fill ${qFillCls}" style="width:${qPct}%"></span><span class="quota-5pct"></span></span></span>
+        <span>${esc(tr('menu.stat_leases', 'Leases: {count}', 'リース: {count}', { count: (state.offloadLeases || []).length }))}</span>
         ${swarmStatHTML}
       </div>
       ${rows}
@@ -646,7 +720,7 @@
     const item = (pid, leftHTML, selected) => `
       <button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="flow-quick-set-project" data-project-id="${esc(pid)}">
         <span class="menu-item-left">${leftHTML}</span>
-        <span class="menu-item-meta">${selected ? ico('check', 13) : ''}</span>
+        <span class="menu-item-meta">${selected ? ico('check', 16) : ''}</span>
       </button>`;
     const parts = [
       item('', `${monogramHTML('GN', 'neutral')}<span>${esc(tr('sidebar.general', 'General'))}</span>`, currentProj === '')
@@ -675,32 +749,32 @@
     const efforts = (modelChoice && Array.isArray(modelChoice.efforts)) ? modelChoice.efforts : [];
     const curEffort = activeEffort();
     const effortSection = efforts.length > 0
-      ? `<div class="menu-section-label">EFFORT</div>
+      ? `<div class="menu-section-label">${esc(tr('menu.effort_section', 'EFFORT', '推論強度'))}</div>
         <div class="phone-effort-row">${efforts.map((eff) =>
           `<button type="button" class="phone-effort-btn${eff === curEffort ? ' active' : ''}" data-action="select-effort" data-effort="${esc(eff)}"${busy ? ' disabled' : ''}>${esc(formatEffortLabel(eff))}</button>`
         ).join('')}</div>`
       : '';
     const queueRow = busy
-      ? `<button type="button" class="menu-item" data-action="compose-queue"><span class="menu-item-left">${ico('plus', 15)}<span>Queue for next turn</span></span></button>`
+      ? `<button type="button" class="menu-item" data-action="compose-queue"><span class="menu-item-left">${ico('plus', 15)}<span>${esc(tr('menu.queue_next_turn', 'Queue for next turn', '次のターン向けに予約'))}</span></span></button>`
       : '';
     const html = `
       <button type="button" class="menu-item" data-action="trigger-attach">
-        <span class="menu-item-left">${ico('paperclip', 15)}<span>Attach file / screenshot</span></span>
+        <span class="menu-item-left">${ico('paperclip', 15)}<span>${esc(tr('menu.attach_file', 'Attach file / screenshot', 'ファイル・スクリーンショットを添付'))}</span></span>
       </button>
       <div class="popover-card-pad popover-mode-pad">
-        <button type="button" class="mode-seg mode-seg-full" role="switch" aria-checked="${mode === 'act' ? 'true' : 'false'}" aria-label="Toggle Ask or Act mode" data-action="toggle-mode">
+        <button type="button" class="mode-seg mode-seg-full" role="switch" aria-checked="${mode === 'act' ? 'true' : 'false'}" aria-label="${esc(tr('menu.mode_toggle_aria', 'Toggle Ask or Act mode', '相談・実行モードを切り替え'))}" data-action="toggle-mode">
           <span class="mode-btn${mode === 'ask_plan' ? ' active-ask' : ''}">Ask</span>
           <span class="mode-btn${mode === 'act' ? ' active-act' : ''}">Act</span>
         </button>
       </div>
       ${effortSection}
       <button type="button" class="menu-item" data-action="open-models-from-phone">
-        <span class="menu-item-left">${ico('sparkles', 15)}<span>Model</span></span>
+        <span class="menu-item-left">${ico('sparkles', 15)}<span>${esc(tr('menu.model', 'Model', 'モデル'))}</span></span>
         <span class="menu-item-meta">${esc(modelDisplay)}</span>
       </button>
       <button type="button" class="menu-item" data-action="toggle-unattended">
-        <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
-        <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
+        <span class="menu-item-left">${ico('moon', 15)}<span>${esc(tr('session.unattended_auto', 'Unattended Auto', '無人自動実行'))}</span></span>
+        <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? esc(tr('menu.on', 'ON', 'オン')) : esc(tr('menu.off', 'OFF', 'オフ'))}</span>
       </button>
       ${queueRow}`;
     openPopover('phone-compose', html, {
@@ -712,7 +786,7 @@
 
   function openSplitSendPopover(anchorEl) {
     const html = `<button type="button" class="menu-item" data-action="send-msg" data-delivery="queue">
-      <span class="menu-item-left">${ico('plus', 15)}<span>Queue for next turn</span></span>
+      <span class="menu-item-left">${ico('plus', 15)}<span>${esc(tr('menu.queue_next_turn', 'Queue for next turn', '次のターン向けに予約'))}</span></span>
     </button>`;
     openPopover('split-send', html, {
       anchorEl: anchorEl || el('split-more-btn'),
@@ -738,11 +812,11 @@
     const isSettings = state.view === 'settings';
 
     const swarmRight = isSwarm
-      ? `<span class="menu-badge-ok">${ico('check', 13)}</span>`
+      ? `<span class="menu-badge-ok">${ico('check', 16)}</span>`
       : (activeSwarms > 0 ? `<span class="menu-item-meta tabular">${activeSwarms}</span>` : '');
 
     const knowledgeRight = isKnowledge
-      ? `<span class="menu-badge-ok">${ico('check', 13)}</span>`
+      ? `<span class="menu-badge-ok">${ico('check', 16)}</span>`
       : (pendingCount > 0 ? `<span class="menu-item-meta tabular">${pendingCount}</span>` : '');
 
     const html = `
@@ -757,11 +831,11 @@
       </button>
       <button type="button" class="menu-item" data-action="more-nav-select" data-view="profiles"${isProfiles ? ' aria-current="page"' : ''}>
         <span class="menu-item-left">${ico('layers', 16)}<span>${esc(tr('nav.profiles', 'Profiles'))}</span></span>
-        ${isProfiles ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        ${isProfiles ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
       </button>
       <button type="button" class="menu-item" data-action="more-nav-select" data-view="settings"${isSettings ? ' aria-current="page"' : ''}>
         <span class="menu-item-left">${ico('settings', 16)}<span>${esc(tr('nav.settings', 'Settings'))}</span></span>
-        ${isSettings ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        ${isSettings ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
       </button>`;
     openPopover('more-nav', html, {
       anchorEl: anchorEl || el('bnav-more-btn'),
@@ -784,37 +858,37 @@
       </button>`;
     const html = `
       <button type="button" class="menu-item" data-action="ctx-open-session" data-sid="${esc(sid)}">
-        <span class="menu-item-left">${ico('chat', 15)}<span>Open session</span></span>
+        <span class="menu-item-left">${ico('chat', 15)}<span>${esc(tr('menu.open_session', 'Open session', 'セッションを開く'))}</span></span>
       </button>
       <button type="button" class="menu-item" data-action="ctx-rename" data-sid="${esc(sid)}">
-        <span class="menu-item-left">${ico('edit', 15)}<span>Rename session…</span></span>
+        <span class="menu-item-left">${ico('edit', 15)}<span>${esc(tr('menu.rename_session', 'Rename session…', 'セッション名を変更…'))}</span></span>
       </button>
       <button type="button" class="menu-item" data-action="ctx-copy-session-id" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('session.copy_id', 'Copy session ID', 'セッションIDをコピー'))}</span></span>
       </button>
       ${pinCtxItem}
       <button type="button" class="menu-item" data-action="ctx-toggle-unatt" data-sid="${esc(sid)}">
-        <span class="menu-item-left">${ico('moon', 15)}<span>Toggle Unattended</span></span>
-        <span class="${s.unattended_mode ? 'menu-badge-purple' : 'menu-item-meta'}">${s.unattended_mode ? 'ON' : 'OFF'}</span>
+        <span class="menu-item-left">${ico('moon', 15)}<span>${esc(tr('menu.toggle_unattended', 'Toggle Unattended', '無人実行を切り替え'))}</span></span>
+        <span class="${s.unattended_mode ? 'menu-badge-purple' : 'menu-item-meta'}">${s.unattended_mode ? esc(tr('menu.on', 'ON', 'オン')) : esc(tr('menu.off', 'OFF', 'オフ'))}</span>
       </button>
       <button type="button" class="menu-item" data-action="ctx-project-link" data-sid="${esc(sid)}">
-        <span class="menu-item-left">${ico('link', 15)}<span>${s.primary_project_id ? 'Linked repos…' : 'Promote to project…'}</span></span>
+        <span class="menu-item-left">${ico('link', 15)}<span>${s.primary_project_id ? esc(tr('menu.linked_repos', 'Linked repos…', 'リンク済みリポジトリ…')) : esc(tr('menu.promote_project', 'Promote to project…', 'プロジェクトへ昇格…'))}</span></span>
       </button>
       <button type="button" class="menu-item" data-action="run-compact" data-sid="${esc(sid)}">
         <span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('session.compact', 'Compact context', 'コンテキストを圧縮'))}</span></span>
         <span class="menu-item-meta">/compact</span>
       </button>
       <button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sid)}">
-        <span class="menu-item-left">${ico('sparkles', 15)}<span>Compact &amp; handoff</span></span>
+        <span class="menu-item-left">${ico('sparkles', 15)}<span>${esc(tr('session.compact_handoff', 'Compact &amp; handoff', '圧縮して引き継ぎ'))}</span></span>
         <span class="menu-item-meta">/handoff</span>
       </button>
-      ${busy ? `<button type="button" class="menu-item" data-action="stop-specific" data-sid="${esc(sid)}"><span class="menu-item-left">${ico('stop', 13)}<span>Stop worker</span></span></button>` : ''}
+      ${busy ? `<button type="button" class="menu-item" data-action="stop-specific" data-sid="${esc(sid)}"><span class="menu-item-left">${ico('stop', 16)}<span>${esc(tr('menu.stop_worker', 'Stop worker', 'ワーカーを停止'))}</span></span></button>` : ''}
       <div class="menu-sep"></div>
       <button type="button" class="menu-item" data-action="ctx-archive" data-sid="${esc(sid)}">
-        <span class="menu-item-left">${ico('archive', 15)}<span>${isArch ? 'Unarchive session' : 'Archive session'}</span></span>
+        <span class="menu-item-left">${ico('archive', 15)}<span>${isArch ? esc(tr('session.unarchive', 'Unarchive session', 'アーカイブを解除')) : esc(tr('session.archive', 'Archive session', 'セッションをアーカイブ'))}</span></span>
       </button>
       <button type="button" class="menu-item danger" data-action="ctx-delete" data-sid="${esc(sid)}" data-armed="0">
-        <span class="menu-item-left">${ico('trash', 15)}<span>Delete session</span></span>
+        <span class="menu-item-left">${ico('trash', 15)}<span>${esc(tr('session.delete', 'Delete session', 'セッションを削除'))}</span></span>
       </button>`;
     openPopover('ctx-session', html, { point: pt, width: 242 });
   }
@@ -822,30 +896,30 @@
   function openTurnContextMenu(evSeq, turnSeq, codeEl, pt) {
     const copyCode = codeEl
       ? `<button type="button" class="menu-item" data-action="ctx-copy-code">
-          <span class="menu-item-left">${ico('copy', 15)}<span>Copy code block</span></span>
+          <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('menu.copy_code_block', 'Copy code block', 'コードブロックをコピー'))}</span></span>
         </button>`
       : '';
     const hasRewind = Number(turnSeq) > 0 && state.currentSessionId && Array.isArray(state.checkpoints) && state.checkpoints.length > 0;
     const rewindRow = hasRewind
       ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${Number(turnSeq)}">
-          <span class="menu-item-left">${ico('rewind', 15)}<span>Rewind to Turn #${Number(turnSeq)}…</span></span>
+          <span class="menu-item-left">${ico('rewind', 15)}<span>${esc(tr('menu.rewind_to_turn', 'Rewind to Turn #{turn}…', 'ターン #{turn} へ戻る…', { turn: Number(turnSeq) }))}</span></span>
         </button>`
       : '';
     const html = `
       ${copyCode}
       <button type="button" class="menu-item" data-action="copy-turn-md" data-ev-seq="${esc(evSeq)}">
-        <span class="menu-item-left">${ico('copy', 15)}<span>Copy Markdown</span></span>
+        <span class="menu-item-left">${ico('copy', 15)}<span>${esc(tr('menu.copy_markdown', 'Copy Markdown', 'Markdown をコピー'))}</span></span>
       </button>
       <button type="button" class="menu-item" data-action="copy-turn-plain" data-ev-seq="${esc(evSeq)}">
-        <span class="menu-item-left">${ico('file-text', 15)}<span>Copy plain text</span></span>
+        <span class="menu-item-left">${ico('file-text', 15)}<span>${esc(tr('menu.copy_plain', 'Copy plain text', 'プレーンテキストをコピー'))}</span></span>
       </button>
       <button type="button" class="menu-item" data-action="quote-turn" data-ev-seq="${esc(evSeq)}">
-        <span class="menu-item-left">${ico('quote', 15)}<span>Quote to composer</span></span>
+        <span class="menu-item-left">${ico('quote', 15)}<span>${esc(tr('menu.quote_composer', 'Quote to composer', 'コンポーザへ引用'))}</span></span>
       </button>
       ${rewindRow}
       <div class="menu-sep"></div>
       <button type="button" class="menu-item" data-action="export-md">
-        <span class="menu-item-left">${ico('export', 15)}<span>Export thread as Markdown</span></span>
+        <span class="menu-item-left">${ico('export', 15)}<span>${esc(tr('menu.export_thread_md', 'Export thread as Markdown', 'スレッドを Markdown で書き出す'))}</span></span>
       </button>`;
     openPopover('ctx-turn', html, { point: pt, width: 248, payload: { codeEl, evSeq: String(evSeq || '') } });
   }
@@ -860,13 +934,13 @@
     const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
     const html = `
       <button type="button" class="menu-item" data-action="inspect-node" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">
-        <span class="menu-item-left">${ico('file-text', 15)}<span>Inspect node logs</span></span>
+        <span class="menu-item-left">${ico('file-text', 15)}<span>${esc(tr('menu.inspect_node_logs', 'Inspect node logs', 'ノードログを確認'))}</span></span>
       </button>
-      ${hasChat ? `<button type="button" class="menu-item" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}"><span class="menu-item-left">${ico('chat', 15)}<span>Open agent chat</span></span></button>` : ''}
-      ${n.status === 'running' && n.kind !== 'exec' ? `<button type="button" class="menu-item" data-action="ctx-flow-steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('zap', 15)}<span>Steer running node…</span></span></button>` : ''}
-      ${isFailed ? `<button type="button" class="menu-item" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('retry', 15)}<span>Retry node</span></span></button>` : ''}
-      ${canAck ? `<button type="button" class="menu-item" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('check', 15)}<span>Acknowledge</span></span></button>` : ''}
-      ${canSkip ? `<div class="menu-sep"></div><button type="button" class="menu-item danger" data-action="flow-node-op" data-op="${n.status === 'running' && n.kind === 'exec' ? 'cancel' : 'skip'}" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('stop', 13)}<span>${n.status === 'running' && n.kind === 'exec' ? 'Cancel node' : 'Skip / Cancel'}</span></span></button>` : ''}`;
+      ${hasChat ? `<button type="button" class="menu-item" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}"><span class="menu-item-left">${ico('chat', 15)}<span>${esc(tr('menu.open_agent_chat', 'Open agent chat', 'エージェントチャットを開く'))}</span></span></button>` : ''}
+      ${n.status === 'running' && n.kind !== 'exec' ? `<button type="button" class="menu-item" data-action="ctx-flow-steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('zap', 15)}<span>${esc(tr('menu.steer_running_node', 'Steer running node…', '実行中ノードへ指示…'))}</span></span></button>` : ''}
+      ${isFailed ? `<button type="button" class="menu-item" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('retry', 15)}<span>${esc(tr('menu.retry_node', 'Retry node', 'ノードを再試行'))}</span></span></button>` : ''}
+      ${canAck ? `<button type="button" class="menu-item" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('check', 15)}<span>${esc(tr('menu.acknowledge', 'Acknowledge', '確認済みにする'))}</span></span></button>` : ''}
+      ${canSkip ? `<div class="menu-sep"></div><button type="button" class="menu-item danger" data-action="flow-node-op" data-op="${n.status === 'running' && n.kind === 'exec' ? 'cancel' : 'skip'}" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('stop', 16)}<span>${n.status === 'running' && n.kind === 'exec' ? esc(tr('menu.cancel_node', 'Cancel node', 'ノードをキャンセル')) : esc(tr('menu.skip_cancel', 'Skip / Cancel', 'スキップ / キャンセル'))}</span></span></button>` : ''}`;
     openPopover('ctx-node', html, { point: pt, width: 228 });
   }
 
@@ -967,7 +1041,7 @@
 
     handle.addEventListener('dblclick', () => {
       applyW(opts.defaultW, true);
-      showToast(`Reset ${opts.label} width to ${opts.defaultW}px`);
+      showToast(tr('menu.reset_width_toast', 'Reset {label} width to {px}px', '{label} の幅を {px}px に戻しました', { label: opts.label, px: opts.defaultW }));
     });
   }
 
@@ -1105,10 +1179,10 @@
       if (isPhoneViewport()) return;
       if (state.flowInspectorDock === 'bottom') {
         applyHeight(DEFAULT_INSPECTOR_H, true);
-        showToast(`Reset inspector height to ${DEFAULT_INSPECTOR_H}px`);
+        showToast(tr('menu.reset_inspector_height_toast', 'Reset inspector height to {px}px', 'インスペクタの高さを {px}px に戻しました', { px: DEFAULT_INSPECTOR_H }));
       } else {
         const appliedW = applyWidth(DEFAULT_INSPECTOR_W, true);
-        showToast(`Reset inspector width to ${appliedW}px`);
+        showToast(tr('menu.reset_inspector_width_toast', 'Reset inspector width to {px}px', 'インスペクタの幅を {px}px に戻しました', { px: appliedW }));
       }
     });
   }
@@ -1190,7 +1264,7 @@
         AceLab.touchMRU(pid);
         const imported = Array.isArray(res.imported_files) ? res.imported_files.length : 0;
         const skipped = Array.isArray(res.skipped_symlinks) ? res.skipped_symlinks.length : 0;
-        showToast(`Promoted to ${pid} (${imported} imported, ${skipped} symlinks skipped)`);
+        showToast(tr('menu.promoted_toast', 'Promoted to {project} ({imported} imported, {skipped} symlinks skipped)', '{project} へ昇格（{imported} 件取り込み、{skipped} 件のシンボリックリンクをスキップ）', { project: pid, imported, skipped }));
         await AceLab.loadBootstrap(true);
         if (state.currentSessionId === sid) await AceLab.selectSession(sid);
       }).catch((err) => showToast(err.message, true));
@@ -1219,7 +1293,7 @@
       if (!sid) return;
       if (state.popover) closePopover(false);
       if (typeof AceLab.togglePinSession === 'function') {
-        Promise.resolve(AceLab.togglePinSession(sid)).catch((err) => showToast((err && err.message) || 'Pin update failed', true));
+        Promise.resolve(AceLab.togglePinSession(sid)).catch((err) => showToast((err && err.message) || tr('menu.pin_update_failed', 'Pin update failed', 'ピン留めの更新に失敗しました'), true));
       }
     },
     'ctx-toggle-unatt': (target) => {
@@ -1233,7 +1307,7 @@
         json: { unattended_mode: next }
       }).then(async (updated) => {
         if (state.currentSessionId === sid) state.currentSession = updated;
-        showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
+        showToast(next ? tr('chat.unattended_on_toast', 'Unattended Auto ON', '無人自動実行をオン') : tr('chat.unattended_off_toast', 'Unattended Auto OFF', '無人自動実行をオフ'));
         await AceLab.loadBootstrap(true);
         if (state.currentSessionId === sid) AceLab.renderChatView();
       }).catch((err) => showToast(err.message, true));
@@ -1253,7 +1327,7 @@
         method: 'PATCH',
         json: { attention_state: nextState }
       }).then(async () => {
-        showToast(nextState === 'archived' ? 'Session archived' : 'Session restored');
+        showToast(nextState === 'archived' ? tr('menu.session_archived_toast', 'Session archived', 'セッションをアーカイブしました') : tr('menu.session_restored_toast', 'Session restored', 'セッションを復元しました'));
         await AceLab.loadBootstrap(true);
         if (state.currentSessionId === sid) {
           await AceLab.selectSession(sid).catch(() => {});
@@ -1265,7 +1339,7 @@
       if (!sid) return;
       if (target.dataset.armed !== '1') {
         target.dataset.armed = '1';
-        target.innerHTML = `<span class="menu-item-left">${ico('trash', 15)}<span><strong>Confirm delete</strong></span></span>`;
+        target.innerHTML = `<span class="menu-item-left">${ico('trash', 15)}<span><strong>${esc(tr('menu.confirm_delete', 'Confirm delete', '削除を確定'))}</strong></span></span>`;
         return;
       }
       closePopover(false);
@@ -1289,17 +1363,17 @@
       const codeNode = codeEl && typeof codeEl.querySelector === 'function' ? codeEl.querySelector('code') : null;
       const text = codeNode ? codeNode.textContent : '';
       closePopover(false);
-      copyTextToClipboard(text, 'Copied code block');
+      copyTextToClipboard(text, tr('menu.copied_code_block', 'Copied code block', 'コードブロックをコピーしました'));
     },
     'copy-turn-md': (target) => {
       const text = findEventTextBySeq(target.dataset.evSeq);
       closePopover(false);
-      copyTextToClipboard(text, 'Copied Markdown');
+      copyTextToClipboard(text, tr('menu.copied_markdown', 'Copied Markdown', 'Markdown をコピーしました'));
     },
     'copy-turn-plain': (target) => {
       const text = stripMarkdownToPlain(findEventTextBySeq(target.dataset.evSeq));
       closePopover(false);
-      copyTextToClipboard(text, 'Copied plain text');
+      copyTextToClipboard(text, tr('menu.copied_plain', 'Copied plain text', 'プレーンテキストをコピーしました'));
     },
     'quote-turn': (target) => {
       const text = findEventTextBySeq(target.dataset.evSeq);
@@ -1334,7 +1408,7 @@
         .filter((e) => e.kind === 'user_message' || e.kind === 'user_steer' || e.kind === 'assistant_message')
         .map((e) => `## ${e.kind === 'assistant_message' ? 'Assistant' : 'User'} (Turn ${e.turn_seq || 0})\n\n${e.summary_text || ''}`)
         .join('\n\n');
-      copyTextToClipboard(md, 'Exported thread Markdown to clipboard');
+      copyTextToClipboard(md, tr('menu.exported_thread_toast', 'Exported thread Markdown to clipboard', 'スレッドを Markdown としてクリップボードに書き出しました'));
     },
     'ctx-flow-steer': (target) => {
       const nid = target && target.dataset ? target.dataset.nodeId : '';
@@ -1358,8 +1432,16 @@
     }
   });
 
+  initPopoverKeyboardNav();
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener('DOMContentLoaded', () => {
+      initPopoverKeyboardNav();
+    });
+  }
+
   Object.assign(AceLab, {
     closePopover,
+    initPopoverKeyboardNav,
     openPopover,
     openNewDropdown,
     openNewSessionMenu: openNewDropdown,

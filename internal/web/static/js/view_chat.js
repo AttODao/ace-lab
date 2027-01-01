@@ -44,10 +44,17 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
 
-  function tr(key, fallback, vars) {
+  function tr(key, en, ja, vars) {
+    if (ja && typeof ja === 'object') {
+      vars = ja;
+      ja = '';
+    }
     const val = typeof AceLab.t === 'function' ? AceLab.t(key, vars) : key;
     if (val && val !== key) return val;
-    const base = fallback !== undefined ? String(fallback) : String(key);
+    const loc = typeof AceLab.resolveEffectiveLocale === 'function'
+      ? AceLab.resolveEffectiveLocale(state.settings && state.settings.ui_language)
+      : 'en';
+    const base = loc === 'ja' && ja ? String(ja) : String(en !== undefined ? en : key);
     if (vars && typeof vars === 'object') {
       return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
         Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
@@ -171,7 +178,7 @@
     const hdrBtn = el('hdr-proj-btn');
     if (hdrBtn) {
       const extra = proj.linkedCount > 0 ? `+${proj.linkedCount}` : '';
-      setHTMLIfChanged(hdrBtn, `${monogramHTML(proj.monogram, proj.accent_token)}<strong class="hdr-proj-name">${esc(proj.display_name)}</strong><span class="hdr-proj-meta" aria-hidden="true">${esc(extra)}${ico('chevron-down', 13)}</span>`);
+      setHTMLIfChanged(hdrBtn, `${monogramHTML(proj.monogram, proj.accent_token)}<strong class="hdr-proj-name">${esc(proj.display_name)}</strong><span class="hdr-proj-meta" aria-hidden="true">${esc(extra)}${ico('chevron-down', 14)}</span>`);
     }
     const hdrTitle = el('hdr-title');
     if (hdrTitle) {
@@ -255,12 +262,12 @@
         const sumEl = el('unattended-summary-text');
         const listEl = el('unattended-list');
         if (sumEl) {
-          sumEl.innerHTML = `<span class="unattended-summary-inner">${ico('moon', 14)}<span>Unattended · ${decisions.length} autonomous decision${decisions.length === 1 ? '' : 's'} logged</span></span>`;
+          sumEl.innerHTML = `<span class="unattended-summary-inner">${ico('moon', 14)}<span>${esc(tr('chat.unattended_summary', 'Unattended · {count} autonomous decisions logged', '無人実行 · 自律判断 {count} 件', { count: decisions.length }))}</span></span>`;
         }
         if (listEl) {
           const rowsHTML = decisions.length
             ? decisions.slice(-6).map((d, idx) => `<div><strong>${idx + 1}. ${esc(d.topic || 'Decision')}:</strong> ${esc(d.decision || '')}${d.rationale ? ` (${esc(d.rationale)})` : ''}</div>`).join('')
-            : `<div>Reversible autonomous decisions will be logged here automatically.</div>`;
+            : `<div>${esc(tr('chat.unattended_empty', 'Reversible autonomous decisions will be logged here automatically.', '可逆な自律判断はここに自動で記録されます。'))}</div>`;
           // Rewind is only offered for writable sessions; read-only side sessions get an explicit note.
           const rewindReadOnly = Boolean(sess && (
             String(sess.source || '') === 'side_session' ||
@@ -270,7 +277,7 @@
           if (sess && state.checkpoints.length) {
             rewindBtn = rewindReadOnly
               ? `<div class="row-sub rewind-readonly-note">${esc(tr('rewind.side_session_disabled', 'Rewind is disabled for read-only side sessions.'))}</div>`
-              : `<div class="btn-row"><button type="button" class="btn ghost sm" data-action="open-rewind" data-turn-seq="${esc(state.checkpoints[0].turn_seq)}">${ico('rewind', 13)}<span>${esc(tr('chat.rewind_checkpoint', 'Rewind checkpoint'))}</span></button></div>`;
+              : `<div class="btn-row"><button type="button" class="btn ghost sm" data-action="open-rewind" data-turn-seq="${esc(state.checkpoints[0].turn_seq)}">${ico('rewind', 16)}<span>${esc(tr('chat.rewind_checkpoint', 'Rewind checkpoint'))}</span></button></div>`;
           }
           listEl.innerHTML = `${rowsHTML}${rewindBtn}`;
         }
@@ -313,28 +320,30 @@
     card.classList.toggle('has-fail', Boolean(failedNode));
 
     const stepsHTML = nodes.map((n) => {
-      if (n.status === 'done') return `<span class="step-done">${ico('check', 12)} ${esc(n.title)}</span>`;
+      if (n.status === 'done') return `<span class="step-done">${ico('check', 16)} ${esc(n.title)}</span>`;
       if (n.status === 'running') return `<span class="step-running">● ${esc(n.title)}</span>`;
-      if (AceLab.isFlowNodeFailed(n)) return `<span class="step-failed">${ico('close-sm', 12)} ${esc(n.title)}</span>`;
+      if (AceLab.isFlowNodeFailed(n)) return `<span class="step-failed">${ico('close-sm', 16)} ${esc(n.title)}</span>`;
       return `<span>○ ${esc(n.title)}</span>`;
     }).join(' → ');
 
     const failActions = failedNode
-      ? `<button type="button" class="btn soft-warn sm" data-action="flow-inline-retry" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">${ico('retry', 13)}<span>Retry</span></button>
-         <button type="button" class="btn soft-ok sm" data-action="flow-inline-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">${ico('check', 13)}<span>Ack</span></button>`
+      ? `<button type="button" class="btn soft-warn sm" data-action="flow-inline-retry" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">${ico('retry', 16)}<span>${esc(tr('chat.flow_retry', 'Retry', '再試行'))}</span></button>
+         <button type="button" class="btn soft-ok sm" data-action="flow-inline-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">${ico('check', 16)}<span>${esc(tr('chat.flow_ack', 'Ack', '確認'))}</span></button>`
       : '';
     const cancelAction = run.status === 'running' || run.status === 'queued'
-      ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 12)}<span>Cancel</span></button>`
+      ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 16)}<span>${esc(tr('chat.inline_cancel', 'Cancel', 'キャンセル'))}</span></button>`
       : '';
 
-    const failLabel = failedNode && failedNode.status === 'infra_error' ? 'INFRA ERROR' : 'FAILED';
+    const failLabel = failedNode && failedNode.status === 'infra_error'
+      ? tr('chat.flow_infra_error', 'INFRA ERROR', 'インフラエラー')
+      : tr('chat.flow_failed', 'FAILED', '失敗');
     const titleText = failedNode
-      ? `FLOW WAVE ${run.current_wave}/${run.total_waves} · ${failLabel}`
-      : `FLOW WAVE ${run.current_wave}/${run.total_waves} · ${doneCount}/${nodes.length}`;
+      ? tr('chat.flow_wave', 'FLOW WAVE {wave}/{total} · {status}', 'フロー第{wave}波/{total} · {status}', { wave: run.current_wave, total: run.total_waves, status: failLabel })
+      : tr('chat.flow_wave', 'FLOW WAVE {wave}/{total} · {status}', 'フロー第{wave}波/{total} · {status}', { wave: run.current_wave, total: run.total_waves, status: `${doneCount}/${nodes.length}` });
 
     setHTMLIfChanged(card, `<div class="inline-flow-head">
       <span class="inline-flow-title">${ico('flow', 14)}<span>${esc(titleText)}</span></span>
-      <div class="btn-row">${failActions}${cancelAction}<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(run.id)}">${ico('external', 13)}<span>Canvas</span></button></div>
+      <div class="btn-row">${failActions}${cancelAction}<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(run.id)}">${ico('external', 16)}<span>${esc(tr('chat.flow_canvas', 'Canvas', 'キャンバス'))}</span></button></div>
     </div><div class="flow-steps">${stepsHTML}</div>`);
   }
 
@@ -837,7 +846,7 @@
     const expanded = liveMode
       ? Boolean(th.expanded)
       : (state.expandedThinking.has(key) || (autoOpen && !getCollapsedThinkingSet().has(key)));
-    let lastLine = 'Analyzing workspace…';
+    let lastLine = tr('chat.analyzing_workspace', 'Analyzing workspace…', 'ワークスペースを解析中…');
     if (isActive && !expanded && th.text) {
       const trimmed = String(th.text).trim();
       if (trimmed) {
@@ -851,14 +860,14 @@
       : `Thought for <span class="tabular">${esc(durStr)}</span>`;
     const preview = (isActive && !expanded) ? `<span class="thinking-preview">${esc(lastLine)}</span>` : '';
     const body = expanded
-      ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive, streamKey: `think:${key}` })}</div>`
+      ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || tr('chat.starting_reasoning', 'Starting reasoning trace…', '推論トレースを開始中…'), { isStreaming: isActive, streamKey: `think:${key}` })}</div>`
       : '';
     return `<div class="thinking-block think-row" data-step-id="${esc(stepId || '')}">
       <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}" data-auto-open="${autoOpen ? '1' : '0'}">
         <span class="thinking-ico">${ico('sparkles', 14)}</span>
         <span>${label}</span>
         ${preview}
-        ${ico(expanded ? 'chevron-down' : 'chevron-right', 13)}
+        ${ico(expanded ? 'chevron-down' : 'chevron-right', 14)}
       </button>${body}
     </div>`;
   }
@@ -903,21 +912,21 @@
         });
         const preview = previewItems.join(', ') + (seg.items.length > 2 ? `, +${seg.items.length - 2}` : '');
         const stHTML = running
-          ? `<span class="tool-st-run">${ico('spinner', 13, 'ico-spin')}<span>running</span></span>`
-          : `<span class="tool-st-ok tabular">${ico('check', 13)}<span>done</span></span>`;
+          ? `<span class="tool-st-run">${ico('spinner', 14, 'ico-spin')}<span>${esc(tr('chat.tool_status_running', 'running', '実行中'))}</span></span>`
+          : `<span class="tool-st-ok tabular">${ico('check', 16)}<span>${esc(tr('chat.tool_status_done', 'done', '完了'))}</span></span>`;
         const drawer = open ? `<div class="tool-drawer"><div class="tool-sub-list">${seg.items.map((x) => `
           <div class="tool-sub-item">
-            <span class="tool-head-left"><span class="tool-kind-ico read">${ico(x.kind === 'search' ? 'file-search' : 'file-text', 13)}</span><span>${esc(x.name)}</span><span class="tool-target">${esc(x.target)}</span></span>
-            <span class="tool-st-ok tabular">${x.status === 'in_progress' ? ico('spinner', 12, 'ico-spin') : ico('check', 12)} ${esc(x.duration || '')}</span>
+            <span class="tool-head-left"><span class="tool-kind-ico read">${ico(x.kind === 'search' ? 'file-search' : 'file-text', 16)}</span><span>${esc(x.name)}</span><span class="tool-target">${esc(x.target)}</span></span>
+            <span class="tool-st-ok tabular">${x.status === 'in_progress' ? ico('spinner', 14, 'ico-spin') : ico('check', 16)} ${esc(x.duration || '')}</span>
           </div>`).join('')}</div></div>` : '';
         return `<div class="tool-row">
           <button type="button" class="tool-head" data-action="toggle-tool-group" data-gid="${esc(seg.id)}" data-live="${isLiveTurn ? '1' : '0'}" aria-expanded="${open ? 'true' : 'false'}">
             <span class="tool-head-left">
               <span class="tool-kind-ico read">${ico('file-search', 14)}</span>
-              <span class="tool-label">Explored ${esc(labelParts.join(' & '))}</span>
+              <span class="tool-label">${esc(tr('chat.tool_explored', 'Explored {targets}', '{targets} を探索', { targets: labelParts.join(' & ') }))}</span>
               <span class="tool-target">(${esc(preview)})</span>
             </span>
-            <span class="tool-head-right">${stHTML}${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+            <span class="tool-head-right">${stHTML}${ico(open ? 'chevron-down' : 'chevron-right', 14)}</span>
           </button>${drawer}
         </div>`;
       }
@@ -941,18 +950,18 @@
         ? `<span class="tool-diff-stat tabular"><span class="diff-add">+${esc(t.added || 0)}</span><span class="diff-del">-${esc(t.removed || 0)}</span></span>`
         : '';
       const stHTML = t.status === 'in_progress'
-        ? `<span class="tool-st-run">${ico('spinner', 13, 'ico-spin')}<span>running</span></span>`
+        ? `<span class="tool-st-run">${ico('spinner', 14, 'ico-spin')}<span>${esc(tr('chat.tool_status_running', 'running', '実行中'))}</span></span>`
         : (t.status === 'failed'
-          ? `<span class="tool-st-err">${ico('close-sm', 13)}<span>failed</span></span>`
-          : `<span class="tool-st-ok tabular">${ico('check', 13)}<span>${esc(t.duration || 'done')}</span></span>`);
+          ? `<span class="tool-st-err">${ico('close-sm', 16)}<span>${esc(tr('chat.tool_status_failed', 'failed', '失敗'))}</span></span>`
+          : `<span class="tool-st-ok tabular">${ico('check', 16)}<span>${esc(t.duration || tr('chat.tool_status_done', 'done', '完了'))}</span></span>`);
 
       let drawer = '';
       if (open) {
         const inner = [];
-        if (t.diff) inner.push(`<div><div class="tool-io-label">Unified Diff</div><div class="tool-io-pre">${AceLab.renderCodeLines('diff', t.diff)}</div></div>`);
-        if (t.input) inner.push(`<div><div class="tool-io-label">Command / Input</div><div class="tool-io-pre">${esc(t.input)}</div></div>`);
-        if (t.output) inner.push(`<div><div class="tool-io-label">Output</div><div class="tool-io-pre">${esc(t.output)}</div></div>`);
-        drawer = `<div class="tool-drawer">${inner.join('') || '<div>No payload captured.</div>'}</div>`;
+        if (t.diff) inner.push(`<div><div class="tool-io-label">${esc(tr('chat.tool_io_diff', 'Unified Diff', '差分'))}</div><div class="tool-io-pre">${AceLab.renderCodeLines('diff', t.diff)}</div></div>`);
+        if (t.input) inner.push(`<div><div class="tool-io-label">${esc(tr('chat.tool_io_input', 'Command / Input', 'コマンド・入力'))}</div><div class="tool-io-pre">${esc(t.input)}</div></div>`);
+        if (t.output) inner.push(`<div><div class="tool-io-label">${esc(tr('chat.tool_io_output', 'Output', '出力'))}</div><div class="tool-io-pre">${esc(t.output)}</div></div>`);
+        drawer = `<div class="tool-drawer">${inner.join('') || `<div>${esc(tr('chat.tool_no_payload', 'No payload captured.', '取得できた内容はありません。'))}</div>`}</div>`;
       }
 
       return `<div class="tool-row">
@@ -963,7 +972,7 @@
             <span class="tool-target">${esc(t.target)}</span>
             ${diffStat}
           </span>
-          <span class="tool-head-right">${stHTML}${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+          <span class="tool-head-right">${stHTML}${ico(open ? 'chevron-down' : 'chevron-right', 14)}</span>
         </button>${drawer}
       </div>`;
     }).join('')}</div>`;
@@ -976,28 +985,28 @@
       : String(ev.payload_json || '').trim();
     const lowerSum = String(ev.summary_text || '').toLowerCase();
     let chipMod = '';
-    let chipIco = ico('flow', 13);
+    let chipIco = ico('flow', 16);
     if (lowerSum.includes('failed') || lowerSum.includes('error')) {
       if (isFlowProgressBlockingFailEvent(ev)) {
         chipMod = ' is-fail';
-        chipIco = ico('alert', 13);
+        chipIco = ico('alert', 16);
       }
     } else if (lowerSum.includes('completed') || lowerSum.includes('done') || lowerSum.includes('passed')) {
       chipMod = ' is-done';
-      chipIco = ico('check', 13);
+      chipIco = ico('check', 16);
     } else if (lowerSum.includes('cancelled') || lowerSum.includes('canceled')) {
       chipMod = ' is-cancel';
-      chipIco = ico('close-sm', 13);
+      chipIco = ico('close-sm', 16);
     }
     const openBtn = runID
-      ? `<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(runID)}">${ico('external', 13)}<span>Canvas</span></button>`
+      ? `<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(runID)}">${ico('external', 16)}<span>${esc(tr('chat.flow_canvas', 'Canvas', 'キャンバス'))}</span></button>`
       : '';
     const inTrace = Boolean(options.inTrace);
     const traceAttrs = inTrace
       ? ` data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="flow_progress"`
       : '';
     return `<div class="event-flow-chip${chipMod}${inTrace ? ' is-in-trace' : ''}"${traceAttrs}>
-      <span class="event-flow-chip-main"><span class="event-flow-chip-ico">${chipIco}</span><span class="event-flow-chip-text">${esc(ev.summary_text || 'Flow progress updated')}</span></span>
+      <span class="event-flow-chip-main"><span class="event-flow-chip-ico">${chipIco}</span><span class="event-flow-chip-text">${esc(ev.summary_text || tr('chat.flow_progress_updated', 'Flow progress updated', 'フローの進捗を更新しました'))}</span></span>
       ${openBtn}
     </div>`;
   }
@@ -1009,9 +1018,9 @@
     }
     if (ev.kind === 'probe_result') {
       const ok = String(ev.summary_text || '').toLowerCase().includes('passed');
-      return `<div class="trace-event-row ${ok ? 'is-probe-ok' : 'is-probe-fail'}" data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="probe_result"><span class="trace-event-ico">${ico(ok ? 'check' : 'alert', 13)}</span><span class="trace-event-text">${esc(ev.summary_text || '')}</span></div>`;
+      return `<div class="trace-event-row ${ok ? 'is-probe-ok' : 'is-probe-fail'}" data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="probe_result"><span class="trace-event-ico">${ico(ok ? 'check' : 'alert', 16)}</span><span class="trace-event-text">${esc(ev.summary_text || '')}</span></div>`;
     }
-    return `<div class="trace-event-row is-delta" data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="${esc(ev.kind || 'event')}"><span class="trace-event-ico">${ico('zap', 13)}</span><span class="trace-event-text">${esc(ev.summary_text || '')}</span></div>`;
+    return `<div class="trace-event-row is-delta" data-trace-event-seq="${esc(ev.seq)}" data-trace-event-kind="${esc(ev.kind || 'event')}"><span class="trace-event-ico">${ico('zap', 16)}</span><span class="trace-event-text">${esc(ev.summary_text || '')}</span></div>`;
   }
 
   function renderInterleavedTraceHTML(steps, tools, turnKey, opts) {
@@ -1085,8 +1094,8 @@
     }
     return `<div class="trace-output-block${open ? ' is-open' : ''}" data-output-key="${esc(key)}">
       <button type="button" class="trace-output-toggle" data-action="toggle-trace-output" data-output-key="${esc(key)}" data-live="${isLive ? '1' : '0'}" aria-expanded="${open ? 'true' : 'false'}">
-        <span class="trace-output-left"><span class="trace-output-ico">${ico('chat', 13)}</span><span class="trace-output-label">${esc(label)}</span>${preview ? `<span class="trace-output-preview">${esc(preview)}</span>` : ''}</span>
-        <span class="trace-output-right">${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+        <span class="trace-output-left"><span class="trace-output-ico">${ico('chat', 16)}</span><span class="trace-output-label">${esc(label)}</span>${preview ? `<span class="trace-output-preview">${esc(preview)}</span>` : ''}</span>
+        <span class="trace-output-right">${ico(open ? 'chevron-down' : 'chevron-right', 14)}</span>
       </button>${bodyHTML}
     </div>`;
   }
@@ -1295,8 +1304,8 @@
     }
     return `<div class="trace-summary-block${open ? ' is-open' : ''}">
       <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}" data-auto-open="${autoExpandThinking ? '1' : '0'}">
-        <span class="trace-summary-left">${ico('sparkles', 13)}<span class="trace-summary-label">${summary.labelHTML}</span></span>
-        <span class="trace-summary-right"><span class="trace-toggle-hint">${esc(open ? tr('chat.trace_hide', 'Collapse') : tr('chat.trace_show', 'Expand'))}</span>${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+        <span class="trace-summary-left">${ico('sparkles', 16)}<span class="trace-summary-label">${summary.labelHTML}</span></span>
+        <span class="trace-summary-right"><span class="trace-toggle-hint">${esc(open ? tr('chat.trace_hide', 'Collapse') : tr('chat.trace_show', 'Expand'))}</span>${ico(open ? 'chevron-down' : 'chevron-right', 14)}</span>
       </button>
       ${open ? `<div class="trace-summary-body">${bodyHTML}</div>` : ''}
     </div>`;
@@ -1451,11 +1460,11 @@
     const cls = `turn-user${opt.status === 'sending' ? ' is-sending' : ''}${opt.status === 'failed' ? ' is-failed' : ''}`;
     let statusRow = '';
     if (opt.status === 'sending') {
-      statusRow = `<div class="turn-status-row">${ico('spinner', 12, 'ico-spin')}<span>Sending…</span></div>`;
+      statusRow = `<div class="turn-status-row">${ico('spinner', 14, 'ico-spin')}<span>${esc(tr('chat.sending', 'Sending…', '送信中…'))}</span></div>`;
     } else if (opt.status === 'failed') {
-      statusRow = `<div class="turn-status-row err"><span>Failed: ${esc(opt.error || 'Request error')}</span>
-        <button type="button" class="btn soft-aqua sm" data-action="retry-opt" data-client-id="${esc(opt.clientId)}">${ico('retry', 12)}<span>Retry</span></button>
-        <button type="button" class="close-btn sm" data-action="dismiss-opt" data-client-id="${esc(opt.clientId)}" aria-label="Dismiss failed message">${ico('close-sm', 14)}</button>
+      statusRow = `<div class="turn-status-row err"><span>${esc(tr('chat.send_failed', 'Failed: {detail}', '送信に失敗: {detail}', { detail: opt.error || tr('chat.request_error', 'Request error', 'リクエストエラー') }))}</span>
+        <button type="button" class="btn soft-aqua sm" data-action="retry-opt" data-client-id="${esc(opt.clientId)}">${ico('retry', 16)}<span>${esc(tr('chat.retry', 'Retry', '再試行'))}</span></button>
+        <button type="button" class="close-btn sm" data-action="dismiss-opt" data-client-id="${esc(opt.clientId)}" aria-label="${esc(tr('chat.dismiss_failed_aria', 'Dismiss failed message', '失敗したメッセージを閉じる'))}">${ico('close-sm', 16)}</button>
       </div>`;
     }
     const prefix = opt.delivery === 'steer' ? '[Steer] ' : (opt.delivery === 'queue' ? '[Queued] ' : '');
@@ -1666,7 +1675,7 @@
     const metaHTML = `<span class="meta-left"><i class="sdot purple pulse"></i><span>${esc(meta)}</span></span>
       <span class="meta-right tabular"><span>turn ${live.turnSeq || (sess.turn_count || 1)} · ${esc(formatDurationSec(elapsedSec))}</span></span>`;
     const startingHTML = isStarting
-      ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
+      ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>${esc(tr('chat.starting_turn', 'Starting turn…', 'ターンを開始中…'))}</span></div>`
       : '';
 
     let traceHTML = '';
@@ -1752,8 +1761,8 @@
           }
           traceParts.push(`<div class="trace-summary-block is-live${open ? ' is-open' : ''}${isSegActive ? ' is-active' : ''}" data-live-trace-key="${esc(segTraceKey)}">
             <button type="button" class="trace-summary-btn is-live${isSegActive ? ' is-active' : ''}" data-action="toggle-live-trace" data-live-trace-key="${esc(segTraceKey)}" aria-expanded="${open ? 'true' : 'false'}">
-              <span class="trace-summary-left">${isSegActive ? '<i class="sdot purple pulse" aria-hidden="true"></i>' : ico('sparkles', 13)}<span class="trace-summary-label">${summary.labelHTML}</span>${!open && summary.preview ? `<span class="trace-live-preview">${esc(summary.preview)}</span>` : ''}</span>
-              <span class="trace-summary-right"><span class="trace-toggle-hint">${esc(open ? tr('chat.trace_hide', 'Collapse') : tr('chat.trace_show', 'Expand'))}</span>${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+              <span class="trace-summary-left">${isSegActive ? '<i class="sdot purple pulse" aria-hidden="true"></i>' : ico('sparkles', 16)}<span class="trace-summary-label">${summary.labelHTML}</span>${!open && summary.preview ? `<span class="trace-live-preview">${esc(summary.preview)}</span>` : ''}</span>
+              <span class="trace-summary-right"><span class="trace-toggle-hint">${esc(open ? tr('chat.trace_hide', 'Collapse') : tr('chat.trace_show', 'Expand'))}</span>${ico(open ? 'chevron-down' : 'chevron-right', 14)}</span>
             </button>${open ? `<div class="trace-summary-body">${innerHTML}</div>` : ''}
           </div>`);
         }
@@ -1869,13 +1878,15 @@
     if (!state.draft) return '';
     const proj = activeHeaderProject();
     const isSaved = Boolean(findNewDraft(state.draft.id));
-    const statusText = isSaved ? 'Auto-saved to Drafts' : 'New draft';
+    const statusText = isSaved
+      ? tr('chat.draft_saved', 'Auto-saved to Drafts', '下書きに自動保存しました')
+      : tr('chat.new_draft', 'New draft', '新しい下書き');
     const showDiscard = isSaved || hasDraftContent(state.draft);
     return `<span class="draft-composer-status" id="draft-composer-status">${esc(statusText)}</span>
       <div class="btn-row">
-        <button type="button" class="btn ghost sm" data-action="save-draft">Save Draft</button>
+        <button type="button" class="btn ghost sm" data-action="save-draft">${esc(tr('chat.save_draft', 'Save Draft', '下書きを保存'))}</button>
         <button type="button" class="btn ghost sm" data-action="start-draft" data-project-id="${esc(proj.primary_project_id || '')}">+ New Blank</button>
-        ${showDiscard ? `<button type="button" class="btn soft-red sm" data-action="discard-draft" data-draft-id="${esc(state.draft.id)}">Discard</button>` : ''}
+        ${showDiscard ? `<button type="button" class="btn soft-red sm" data-action="discard-draft" data-draft-id="${esc(state.draft.id)}">${esc(tr('chat.discard', 'Discard', '破棄'))}</button>` : ''}
       </div>`;
   }
 
@@ -1900,10 +1911,10 @@
     if (state.draft && activeOpt.length === 0) {
       const proj = activeHeaderProject();
       const note = proj.primary_project_id
-        ? `Draft scoped to ${proj.display_name}. Sending the first message creates the session and allocates its workspace.`
-        : 'Draft projectless [GN] General chat. Sending the first message creates an isolated scratch workspace; promote it to any project later.';
+        ? tr('chat.draft_scoped_project', 'Draft scoped to {project}. Sending the first message creates the session and allocates its workspace.', '{project} の下書き。最初のメッセージを送るとセッションとワークスペースが作成されます。', { project: proj.display_name })
+        : tr('chat.draft_projectless', 'Draft projectless [GN] General chat. Sending the first message creates an isolated scratch workspace; promote it to any project later.', 'プロジェクト未割当 [GN] の下書き。最初のメッセージを送ると独立したスクラッチワークスペースが作成され、後から任意のプロジェクトへ昇格できます。');
       setHTMLIfChanged(host, `<div class="draft-empty">
-        <div class="draft-empty-title">${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)} (Lazy draft)</span></div>
+        <div class="draft-empty-title">${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(tr('chat.draft_lazy_badge', '{project} (Lazy draft)', '{project}（遅延下書き）', { project: proj.display_name }))}</span></div>
         <div class="draft-empty-sub">${esc(note)}</div>
         <div class="draft-composer-bar" id="draft-composer-bar">${buildDraftComposerBarHTML()}</div>
       </div>`);
@@ -1912,8 +1923,8 @@
     }
     if (!state.currentSession && activeOpt.length === 0) {
       setHTMLIfChanged(host, `<div class="draft-empty">
-        <div class="draft-empty-title">No session selected</div>
-        <div class="draft-empty-sub">Pick a session from the sidebar or click + New to start a General or project-scoped chat.</div>
+        <div class="draft-empty-title">${esc(tr('chat.no_session_title', 'No session selected', 'セッションが未選択です'))}</div>
+        <div class="draft-empty-sub">${esc(tr('chat.no_session_sub', 'Pick a session from the sidebar or click + New to start a General or project-scoped chat.', 'サイドバーからセッションを選ぶか、+ New で一般またはプロジェクトのチャットを開始します。'))}</div>
       </div>`);
       patchLiveTurnNode();
       return;
@@ -1923,8 +1934,8 @@
     const parts = [];
     if (state.eventsHasMore && !state.draft) {
       const olderLabel = state.loadingOlderEvents
-        ? `${ico('spinner', 13, 'ico-spin')}<span>Loading earlier messages…</span>`
-        : '<span>Load earlier messages</span>';
+        ? `${ico('spinner', 16, 'ico-spin')}<span>${esc(tr('chat.loading_earlier', 'Loading earlier messages…', '以前のメッセージを読み込み中…'))}</span>`
+        : `<span>${esc(tr('chat.load_earlier', 'Load earlier messages', '以前のメッセージを読み込む'))}</span>`;
       parts.push(`<div class="load-older-wrap"><button type="button" class="btn ghost sm" data-action="load-older-events"${state.loadingOlderEvents ? ' disabled' : ''}>${olderLabel}</button></div>`);
     }
     const parsedTraceBySeq = new Map();
@@ -1994,8 +2005,8 @@
         const autoExpandThinking = recentAssistantSeqs.has(ev.seq);
         const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
         const hoverActions = `<span class="turn-hover-actions">
-          <button type="button" class="icon-btn" data-action="copy-turn-md" data-ev-seq="${ev.seq}" title="Copy Markdown" aria-label="Copy Markdown">${ico('copy', 14)}</button>
-          <button type="button" class="icon-btn" data-action="open-turn-menu" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}" title="More turn actions" aria-label="More turn actions">${ico('more', 15)}</button>
+          <button type="button" class="icon-btn" data-action="copy-turn-md" data-ev-seq="${ev.seq}" title="${esc(tr('chat.copy_markdown', 'Copy Markdown', 'Markdown をコピー'))}" aria-label="${esc(tr('chat.copy_markdown', 'Copy Markdown', 'Markdown をコピー'))}">${ico('copy', 18)}</button>
+          <button type="button" class="icon-btn" data-action="open-turn-menu" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}" title="${esc(tr('chat.more_turn_actions', 'More turn actions', 'その他の操作'))}" aria-label="${esc(tr('chat.more_turn_actions', 'More turn actions', 'その他の操作'))}">${ico('more', 18)}</button>
         </span>`;
         const rawSummary = ev.summary_text || '';
         if (
@@ -2104,9 +2115,9 @@
     strip.hidden = false;
     setHTMLIfChanged(strip, items.map((pq, idx) =>
       `<div class="queued-item" data-qid="${esc(pq.id || '')}">
-        <span class="queued-badge">QUEUED</span>
+        <span class="queued-badge">${esc(tr('chat.queued_badge', 'QUEUED', '待機中'))}</span>
         <span class="queued-text" title="${esc(pq.content)}">${esc(pq.content)}</span>
-        <button type="button" class="close-btn sm" data-action="cancel-queued" data-sid="${esc(state.currentSessionId || '')}" data-qid="${esc(pq.id || '')}" data-idx="${idx}" aria-label="Cancel queued prompt" title="Cancel queued prompt">${ico('close-sm', 14)}</button>
+        <button type="button" class="close-btn sm" data-action="cancel-queued" data-sid="${esc(state.currentSessionId || '')}" data-qid="${esc(pq.id || '')}" data-idx="${idx}" aria-label="${esc(tr('chat.cancel_queued', 'Cancel queued prompt', '待機中のプロンプトを取り消す'))}" title="${esc(tr('chat.cancel_queued', 'Cancel queued prompt', '待機中のプロンプトを取り消す'))}">${ico('close-sm', 16)}</button>
       </div>`
     ).join(''));
   }
@@ -2121,7 +2132,7 @@
     }
     strip.hidden = false;
     setHTMLIfChanged(strip, state.attachments.map((att, idx) =>
-      `<span class="att-chip"><span>${esc(att.label || shortHash(att.sha256))}</span><button type="button" class="close-btn sm" data-action="rm-att" data-idx="${idx}" aria-label="Remove attachment">${ico('close-sm', 14)}</button></span>`
+      `<span class="att-chip"><span>${esc(att.label || shortHash(att.sha256))}</span><button type="button" class="close-btn sm" data-action="rm-att" data-idx="${idx}" aria-label="${esc(tr('chat.remove_attachment', 'Remove attachment', '添付を削除'))}">${ico('close-sm', 14)}</button></span>`
     ).join(''));
   }
 
@@ -2183,7 +2194,7 @@
       modeToggle.setAttribute('aria-label', tr('chat.mode_toggle_aria', 'Toggle execution mode (Ask or Act)'));
     }
     if (modelBtn) {
-      setHTMLIfChanged(modelBtn, `<span id="model-btn-label">${esc(modelLabel)}</span>${ico('chevron-down', 12)}`);
+      setHTMLIfChanged(modelBtn, `<span id="model-btn-label">${esc(modelLabel)}</span>${ico('chevron-down', 14)}`);
     }
     if (modelBtnLabel && modelBtnLabel.textContent !== modelLabel) {
       modelBtnLabel.textContent = modelLabel;
@@ -2202,18 +2213,18 @@
     }
     if (unattPill) {
       unattPill.hidden = !unatt;
-      setHTMLIfChanged(unattPill, `${ico('moon', 13)}<span>Auto</span><span class="close-btn sm" aria-hidden="true">${ico('close-sm', 14)}</span>`);
+      setHTMLIfChanged(unattPill, `${ico('moon', 16)}<span>${esc(tr('chat.unattended_pill', 'Auto', '自動'))}</span><span class="close-btn sm" aria-hidden="true">${ico('close-sm', 14)}</span>`);
     }
 
     if (strip && pmChip) {
       strip.classList.toggle('show', isNonDefault);
       const dotTone = mode === 'ask_plan' ? 'blue' : (unatt ? 'purple' : 'aqua');
-      const modeText = mode === 'ask_plan' ? 'Ask' : 'Act';
-      const unattText = unatt ? ' · Auto' : '';
+      const modeText = mode === 'ask_plan' ? tr('chat.mode_ask', 'Ask', '相談') : tr('chat.mode_act', 'Act', '実行');
+      const unattText = unatt ? tr('chat.unattended_suffix', ' · Auto', ' · 自動') : '';
       const effortText = (efforts.length > 0 && curEffort && (isEffortNonDefault || isNonDefault))
         ? ` · ${formatEffortLabel(curEffort)}`
         : '';
-      setHTMLIfChanged(pmChip, `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + effortText)}</span>${ico('chevron-down', 12)}`);
+      setHTMLIfChanged(pmChip, `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + effortText)}</span>${ico('chevron-down', 14)}`);
     }
 
     if (!running && state.popover && state.popover.kind === 'split-send' && typeof AceLab.closePopover === 'function') {
@@ -2233,11 +2244,11 @@
       (sess && state.stoppingSessions && state.stoppingSessions.has(sess.id)) ||
       (state.draft && state.draft.id && state.cancelledDraftIds && state.cancelledDraftIds.has(state.draft.id))
     );
-    const stopLabel = stopping ? 'Stopping…' : 'Stop';
+    const stopLabel = stopping ? tr('chat.stopping', 'Stopping…', '停止中…') : tr('chat.stop', 'Stop', '停止');
     const stopDis = stopping ? ' disabled' : '';
-    const stopIcoDesk = stopping ? ico('spinner', 12, 'ico-spin') : ico('stop', 12);
+    const stopIcoDesk = stopping ? ico('spinner', 14, 'ico-spin') : ico('stop', 16);
     const stopIcoPhone = stopping ? ico('spinner', 14, 'ico-spin') : ico('stop', 14);
-    const stopAria = stopping ? 'Stopping' : 'Stop';
+    const stopAria = stopping ? tr('chat.stopping', 'Stopping…', '停止中…') : tr('chat.stop', 'Stop', '停止');
     if (!hasText) {
       setHTMLIfChanged(deskBtns, `<button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
       setHTMLIfChanged(phoneBtns, `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);
@@ -2247,19 +2258,19 @@
     if (canSteer) {
       setHTMLIfChanged(deskBtns, `
         <div class="split-wrap">
-          <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="steer">${ico('zap', 13)}<span>Steer</span></button>
-          <button type="button" class="btn soft-aqua sm" id="split-more-btn" data-action="open-split-menu" aria-label="More send options" aria-haspopup="menu" aria-expanded="false">${ico('chevron-down', 13)}</button>
+          <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="steer">${ico('zap', 16)}<span>${esc(tr('chat.steer', 'Steer', '介入'))}</span></button>
+          <button type="button" class="btn soft-aqua sm" id="split-more-btn" data-action="open-split-menu" aria-label="${esc(tr('chat.more_send_options', 'More send options', '送信オプション'))}" aria-haspopup="menu" aria-expanded="false">${ico('chevron-down', 16)}</button>
         </div>
         <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
       setHTMLIfChanged(phoneBtns, `
-        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="steer" aria-label="Steer">${ico('zap', 15)}</button>
+        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="steer" aria-label="${esc(tr('chat.steer', 'Steer', '介入'))}">${ico('zap', 18)}</button>
         <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);
     } else {
       setHTMLIfChanged(deskBtns, `
-        <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="queue">${ico('plus', 13)}<span>Queue next</span></button>
+        <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="queue">${ico('plus', 16)}<span>${esc(tr('chat.queue_next', 'Queue next', '次を予約'))}</span></button>
         <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
       setHTMLIfChanged(phoneBtns, `
-        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="queue" aria-label="Queue Next">${ico('plus', 15)}</button>
+        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="queue" aria-label="${esc(tr('chat.queue_next_aria', 'Queue Next', '次を予約'))}">${ico('plus', 15)}</button>
         <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);
     }
   }
@@ -2428,9 +2439,9 @@
     }
 
     if (res && res.downgraded_from === 'steer') {
-      showToast('Engine queued prompt for next turn');
+      showToast(tr('chat.queued_engine_toast', 'Engine queued prompt for next turn', 'エンジンが次のターン向けにプロンプトを予約しました'));
     } else if (res && res.delivery === 'queue') {
-      showToast('Prompt queued for next turn');
+      showToast(tr('chat.queued_toast', 'Prompt queued for next turn', '次のターン向けにプロンプトを予約しました'));
     }
 
     const eventAlreadyInTimeline = Boolean(
@@ -2697,7 +2708,7 @@
         return;
       }
       optEntry.status = 'failed';
-      optEntry.error = err.message || 'Send failed';
+      optEntry.error = err.message || tr('chat.send_failed_err', 'Send failed', '送信に失敗しました');
       const liveSid = effectiveSid;
       const live = liveSid ? state.liveTurns[liveSid] : null;
       if (live && live._optimisticClientId === clientId) {
@@ -2808,7 +2819,7 @@
       state.draft.user_overridden_controls = true;
       AceLab.syncActiveComposerToState();
       renderComposerActions();
-      showToast(nextMode === 'ask_plan' ? 'Ask mode (read-only · KV preserved)' : 'Act mode (KV preserved)');
+      showToast(nextMode === 'ask_plan' ? tr('chat.mode_ask_toast', 'Ask mode (read-only · KV preserved)', '相談モード（読み取り専用・KV 維持）') : tr('chat.mode_act_toast', 'Act mode (KV preserved)', '実行モード（KV 維持）'));
       return;
     }
     if (!state.currentSessionId) return;
@@ -2819,7 +2830,7 @@
       });
       state.currentSession = updated;
       renderComposerActions();
-      showToast(nextMode === 'ask_plan' ? 'Ask mode (read-only · KV preserved)' : 'Act mode (KV preserved)');
+      showToast(nextMode === 'ask_plan' ? tr('chat.mode_ask_toast', 'Ask mode (read-only · KV preserved)', '相談モード（読み取り専用・KV 維持）') : tr('chat.mode_act_toast', 'Act mode (KV preserved)', '実行モード（KV 維持）'));
     } catch (err) {
       showToast(err.message, true);
     }
@@ -2839,7 +2850,7 @@
       AceLab.syncActiveComposerToState();
       renderLockAndUnattended();
       renderComposerActions();
-      showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
+      showToast(next ? tr('chat.unattended_on_toast', 'Unattended Auto ON', '無人自動実行をオン') : tr('chat.unattended_off_toast', 'Unattended Auto OFF', '無人自動実行をオフ'));
       return;
     }
     if (!state.currentSessionId) return;
@@ -2851,7 +2862,7 @@
       state.currentSession = updated;
       renderLockAndUnattended();
       renderComposerActions();
-      showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
+      showToast(next ? tr('chat.unattended_on_toast', 'Unattended Auto ON', '無人自動実行をオン') : tr('chat.unattended_off_toast', 'Unattended Auto OFF', '無人自動実行をオフ'));
     } catch (err) {
       showToast(err.message, true);
     }
@@ -3108,7 +3119,7 @@
           method: 'DELETE'
         }).then(() => {
           if (state.currentSessionId !== sid || state.draft) return;
-          showToast('Queued prompt cancelled');
+          showToast(tr('chat.queued_cancelled_toast', 'Queued prompt cancelled', '予約したプロンプトを取り消しました'));
         }).catch((err) => {
           if (state.currentSessionId !== sid || state.draft) return;
           if (err && err.status === 404) {
@@ -3118,7 +3129,7 @@
             if (typeof AceLab.syncCurrentSessionState === 'function') {
               AceLab.syncCurrentSessionState(sid, 'queue_updated').catch(() => {});
             }
-            showToast('Queued prompt already dequeued');
+            showToast(tr('chat.queued_dequeued_toast', 'Queued prompt already dequeued', '予約したプロンプトは既に実行開始されています'));
             return;
           }
           if (removedItem) {
@@ -3135,10 +3146,10 @@
               syncQueueViews();
             }
           }
-          showToast(err && err.message ? err.message : 'Failed to cancel queued prompt', true);
+          showToast(err && err.message ? err.message : tr('chat.queued_cancel_failed_toast', 'Failed to cancel queued prompt', '予約したプロンプトの取り消しに失敗しました'), true);
         });
       } else {
-        showToast('Queued prompt removed');
+        showToast(tr('chat.queued_removed_toast', 'Queued prompt removed', '予約したプロンプトを削除しました'));
       }
     },
     'toggle-mode': () => {
@@ -3175,7 +3186,7 @@
         AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-        showToast(`Effort set to ${formatEffortLabel(eff)}`);
+        showToast(tr('chat.effort_set_toast', 'Effort set to {effort}', '推論強度を {effort} に設定しました', { effort: formatEffortLabel(eff) }));
         return;
       }
       const s = state.currentSession;
@@ -3194,7 +3205,7 @@
         }
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-        showToast(`Effort set to ${formatEffortLabel(eff)}`);
+        showToast(tr('chat.effort_set_toast', 'Effort set to {effort}', '推論強度を {effort} に設定しました', { effort: formatEffortLabel(eff) }));
       }).catch((err) => showToast(err.message, true));
     },
     'apply-model': (target) => {
@@ -3219,7 +3230,7 @@
         AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-        showToast(`Draft model set to ${chosen.display_name || chosen.model_id}`);
+        showToast(tr('chat.draft_model_set_toast', 'Draft model set to {model}', '下書きのモデルを {model} に設定しました', { model: chosen.display_name || chosen.model_id }));
       } else if (state.currentSessionId) {
         apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/model`, {
           method: 'PATCH',
@@ -3237,7 +3248,9 @@
             if (res.effort !== undefined) state.currentSession.effort = res.effort;
           }
           if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-          showToast(res.kv_preserved ? 'Model unchanged (KV preserved)' : `Switched to ${chosen.display_name || res.model_id} (prefix rebuilt)`);
+          showToast(res.kv_preserved
+            ? tr('chat.model_unchanged_toast', 'Model unchanged (KV preserved)', 'モデルは変更しませんでした（KV 維持）')
+            : tr('chat.model_switched_toast', 'Switched to {model} (prefix rebuilt)', '{model} に切り替えました（プレフィックス再構築）', { model: chosen.display_name || res.model_id }));
           return AceLab.selectSession(state.currentSessionId);
         }).catch((err) => showToast(err.message, true));
       }

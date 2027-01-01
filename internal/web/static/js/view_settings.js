@@ -149,6 +149,21 @@
     if (typeof AceLab.switchView === 'function') AceLab.switchView(v, opts);
   }
 
+  function selectSettingsSection(rawSection, opts) {
+    const sec = normalizeSettingsSection(rawSection);
+    if (!VALID_SETTINGS_SECTIONS.has(sec)) return false;
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    state.settingsSection = sec;
+    if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+    if (typeof AceLab.syncRoute === 'function') {
+      AceLab.syncRoute({ view: 'settings', section: sec, push: !o.fromPopState });
+    } else if (!o.fromPopState) {
+      syncViewHash('settings', sec);
+    }
+    if (typeof AceLab.scrollToSettingsSection === 'function') AceLab.scrollToSettingsSection(sec);
+    return true;
+  }
+
   function defaultRetentionValue(field) {
     const meta = SETTINGS_RETENTION_META[field];
     if (!meta) return 0;
@@ -1082,7 +1097,7 @@
       : '';
 
     const effortBtnHTML = efforts.length > 0
-      ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-effort" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(effEffortLabel)}</span>${ico('chevron-down', 12)}</button>`
+      ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-effort" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(effEffortLabel)}</span>${ico('chevron-down', 14)}</button>`
       : '';
     const resetBtnHTML = overridden
       ? `<button type="button" class="btn ghost sm" data-action="settings-reset-slot" data-slot="${esc(slotName)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
@@ -1100,7 +1115,7 @@
           <div class="settings-model-tier-ctrl">
             <button type="button" class="settings-picker-btn is-muted" data-action="settings-open-fallback" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)}">
               <span class="settings-picker-btn-label">${esc(noFallbackLabel)}</span>
-              ${ico('chevron-down', 12)}
+              ${ico('chevron-down', 14)}
             </button>
           </div>
         </div>`;
@@ -1115,7 +1130,7 @@
         ? (typeof AceLab.formatEffortLabel === 'function' ? (AceLab.formatEffortLabel(fbEff) || fbEff) : fbEff)
         : '';
       const fbEffortBtnHTML = fbEfforts.length > 0
-        ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-fallback-effort" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)} · ${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(fbEffLabel)}</span>${ico('chevron-down', 12)}</button>`
+        ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-fallback-effort" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)} · ${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(fbEffLabel)}</span>${ico('chevron-down', 14)}</button>`
         : '';
       const fbStaleHTML = fb.stale_reason
         ? `<span class="settings-stale-pill" title="${esc(fb.stale_reason)}">${esc(fb.stale_reason)}</span>`
@@ -1125,7 +1140,7 @@
         <div class="settings-model-tier-ctrl">
           <button type="button" class="settings-picker-btn" data-action="settings-open-fallback" data-slot="${esc(slotName)}" data-fallback-index="${fbIdx}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tierLabel)}">
             <span class="settings-picker-btn-label">${esc(fbDisplay)}</span>
-            ${ico('chevron-down', 12)}
+            ${ico('chevron-down', 14)}
           </button>
           ${fbEffortBtnHTML}
           ${fbStaleHTML}
@@ -1151,7 +1166,7 @@
           <div class="settings-model-tier-ctrl">
             <button type="button" class="settings-picker-btn" data-action="settings-open-model" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.model_label', 'Model', 'モデル'))}">
               <span class="settings-picker-btn-label">${esc(effDisplay)}</span>
-              ${ico('chevron-down', 12)}
+              ${ico('chevron-down', 14)}
             </button>
             ${effortBtnHTML}
           </div>
@@ -1344,7 +1359,7 @@
             </div>
             <div class="settings-passkey-sub tabular">${esc(created ? `${created} · ${lastUsed}` : lastUsed)}</div>
           </div>
-          <button type="button" class="btn ghost sm" data-action="settings-passkey-delete" data-passkey-id="${esc(pk.id)}"${busy ? ' disabled' : ''}>${ico('trash', 13)}<span>${esc(tr('settings.passkeys.remove', 'Remove', '削除'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="settings-passkey-delete" data-passkey-id="${esc(pk.id)}"${busy ? ' disabled' : ''}>${ico('trash', 16)}<span>${esc(tr('settings.passkeys.remove', 'Remove', '削除'))}</span></button>
         </div>`;
       }).join('')}</div>`;
 
@@ -1362,7 +1377,7 @@
           </div>
           <div class="settings-passkey-add">
             <input type="text" id="settings-passkey-name-in" class="settings-passkey-input" maxlength="80" autocomplete="off" placeholder="${esc(tr('settings.passkeys.name_placeholder', 'Passkey name (e.g. Laptop Touch ID)…', 'パスキー名（例: MacBook Touch ID）…'))}" aria-label="${esc(tr('settings.passkeys.title', 'Passkeys', 'パスキー'))}"${(!webAuthnOK || busy) ? ' disabled' : ''} />
-            <button type="button" class="btn soft-aqua sm" id="settings-passkey-add-btn" data-action="settings-passkey-register"${(!webAuthnOK || busy) ? ' disabled' : ''}>${ico('key', 13)}<span>${esc(busy ? tr('settings.passkeys.adding', 'Registering…', '登録中…') : tr('settings.passkeys.add', 'Add Passkey', 'パスキーを登録'))}</span></button>
+            <button type="button" class="btn soft-aqua sm" id="settings-passkey-add-btn" data-action="settings-passkey-register"${(!webAuthnOK || busy) ? ' disabled' : ''}>${ico('key', 16)}<span>${esc(busy ? tr('settings.passkeys.adding', 'Registering…', '登録中…') : tr('settings.passkeys.add', 'Add Passkey', 'パスキーを登録'))}</span></button>
           </div>
           ${listHTML}
         </div>
@@ -1471,7 +1486,7 @@
           : '';
 
         const clearBtnHTML = source === 'settings_ui'
-          ? `<button type="button" class="btn ghost sm" data-action="settings-cred-clear" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('trash', 13)}<span>${esc(tr('settings.providers.clear', 'Clear key', 'キーを削除'))}</span></button>`
+          ? `<button type="button" class="btn ghost sm" data-action="settings-cred-clear" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('trash', 16)}<span>${esc(tr('settings.providers.clear', 'Clear key', 'キーを削除'))}</span></button>`
           : '';
 
         let feedbackHTML = '';
@@ -1485,7 +1500,7 @@
           const msg = parts.join(' · ') || (ok
             ? tr('settings.providers.test_ok', 'Credential check passed for {provider}.', '{provider} の認証情報チェックに成功しました。', { provider: name })
             : tr('settings.providers.test_fail', 'Credential check failed for {provider}: {reason}', '{provider} の認証情報チェックに失敗しました: {reason}', { provider: name, reason: 'error' }));
-          feedbackHTML = `<div class="settings-cred-feedback ${ok ? 'is-ok' : 'is-err'}" role="status">${ico(ok ? 'check' : 'alert', 13)} <span>${esc(msg)}</span></div>`;
+          feedbackHTML = `<div class="settings-cred-feedback ${ok ? 'is-ok' : 'is-err'}" role="status">${ico(ok ? 'check' : 'alert', 16)} <span>${esc(msg)}</span></div>`;
         }
 
         return `<div class="setting-row is-stacked settings-cred-card" data-cred-engine="${esc(eid)}">
@@ -1504,8 +1519,8 @@
               <input type="${revealed ? 'text' : 'password'}" id="settings-cred-input-${esc(eid)}" class="settings-cred-input mono" autocomplete="off" spellcheck="false" data-settings-cred-input="${esc(eid)}" placeholder="${esc(tr('settings.providers.key_placeholder', 'Paste API key…', 'API キーを貼り付け…'))}" aria-label="${esc(tr('settings.providers.key_aria', 'API key for {provider}', '{provider} の API キー', { provider: name }))}" value=""${isBusy ? ' disabled' : ''} />
               <button type="button" class="btn ghost sm" data-action="settings-cred-toggle-reveal" data-engine-id="${esc(eid)}" aria-pressed="${revealed ? 'true' : 'false'}">${esc(revealed ? tr('settings.providers.hide_key', 'Hide key', 'キーを隠す') : tr('settings.providers.show_key', 'Show key', 'キーを表示'))}</button>
             </div>
-            <button type="button" class="btn soft-aqua sm" data-action="settings-cred-save" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('save', 13)}<span>${esc(busy === 'save' ? tr('settings.providers.saving', 'Saving…', '保存中…') : tr('settings.providers.save', 'Save key', 'キーを保存'))}</span></button>
-            <button type="button" class="btn ghost sm" data-action="settings-cred-test" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('zap', 13)}<span>${esc(busy === 'test' ? tr('settings.providers.testing', 'Testing…', 'テスト中…') : tr('settings.providers.test', 'Test key', 'キーをテスト'))}</span></button>
+            <button type="button" class="btn soft-aqua sm" data-action="settings-cred-save" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('save', 16)}<span>${esc(busy === 'save' ? tr('settings.providers.saving', 'Saving…', '保存中…') : tr('settings.providers.save', 'Save key', 'キーを保存'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="settings-cred-test" data-engine-id="${esc(eid)}"${isBusy ? ' disabled' : ''}>${ico('zap', 16)}<span>${esc(busy === 'test' ? tr('settings.providers.testing', 'Testing…', 'テスト中…') : tr('settings.providers.test', 'Test key', 'キーをテスト'))}</span></button>
             ${clearBtnHTML}
           </div>
           ${feedbackHTML}
@@ -2278,7 +2293,7 @@
           <span><strong>${esc(primaryLabel)}</strong></span>
           ${subHTML}
         </span>
-        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
       </button>`;
     }).join('');
   }
@@ -2301,7 +2316,7 @@
         <span><strong>${esc(tr('settings.slot.use_config_default', 'Config default', '設定ファイルの既定値'))}</strong></span>
         ${baseLabel ? `<span class="menu-item-sub">${esc(baseLabel)}</span>` : ''}
       </span>
-      ${!isPrimaryOverridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      ${!isPrimaryOverridden ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
     </button>`;
 
     const modelRows = renderModelMenuRows(choices, {
@@ -2332,7 +2347,7 @@
       const same = eff === curEffort;
       return `<button type="button" class="menu-item" data-action="settings-select-effort" data-slot="${esc(slotName)}" data-effort="${esc(eff)}">
         <span class="menu-item-left"><span>${esc(fmt(eff) || eff)}</span></span>
-        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
       </button>`;
     }).join('');
     const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}</div>${rows}`;
@@ -2355,7 +2370,7 @@
         <span><strong>${esc(tr('settings.slot.no_fallback', 'Do not fallback', 'フォールバックしない'))}</strong></span>
         ${idx === 0 ? `<span class="menu-item-sub">${esc(tr('settings.slot.no_fallback_desc', 'Stay on primary model without falling back to another model.', '別モデルへフォールバックせずプライマリのみを使用します。'))}</span>` : ''}
       </span>
-      ${isNoFallbackSelected ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      ${isNoFallbackSelected ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
     </button>`;
 
     const allChoices = settingsAvailableModelsForSlot(slotName);
@@ -2405,7 +2420,7 @@
       const same = eff === curEffort;
       return `<button type="button" class="menu-item" data-action="settings-select-fallback-effort" data-slot="${esc(slotName)}" data-fallback-index="${idx}" data-effort="${esc(eff)}">
         <span class="menu-item-left"><span>${esc(fmt(eff) || eff)}</span></span>
-        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        ${same ? `<span class="menu-badge-ok">${ico('check', 16)}</span>` : ''}
       </button>`;
     }).join('');
     const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}</div>${rows}`;
@@ -2464,11 +2479,7 @@
   AceLab.registerActions({
     'settings-nav': (target) => {
       const sec = normalizeSettingsSection((target && target.dataset && target.dataset.section) || '');
-      if (!VALID_SETTINGS_SECTIONS.has(sec)) return;
-      state.settingsSection = sec;
-      if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
-      syncViewHash('settings', sec);
-      if (typeof AceLab.scrollToSettingsSection === 'function') AceLab.scrollToSettingsSection(sec);
+      selectSettingsSection(sec);
     },
     'settings-set-theme': (target) => {
       const theme = String((target && target.dataset && target.dataset.theme) || '').trim();
@@ -3282,6 +3293,7 @@
 
   Object.assign(AceLab, {
     normalizeSettingsSection,
+    selectSettingsSection,
     VALID_SETTINGS_SECTIONS,
     SETTINGS_SECTIONS,
     loadSettings,

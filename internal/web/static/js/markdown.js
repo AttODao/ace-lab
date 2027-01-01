@@ -8,6 +8,26 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  function currentLocale() {
+    if (typeof AceLab.resolveEffectiveLocale === 'function') {
+      const s = AceLab.state && AceLab.state.settings;
+      return AceLab.resolveEffectiveLocale(s && s.ui_language);
+    }
+    return 'en';
+  }
+
+  function tr(key, en, ja) {
+    if (typeof AceLab.tr === 'function') {
+      const direct = AceLab.tr(key, en, ja);
+      if (typeof direct === 'string' && direct && direct !== key) return direct;
+    }
+    if (typeof AceLab.t === 'function') {
+      const val = AceLab.t(key);
+      if (typeof val === 'string' && val && val !== key) return val;
+    }
+    return currentLocale() === 'ja' ? String(ja || en || key) : String(en || key);
+  }
+
   /* ===== URL hardening: decode entities / strip control chars before scheme checks ===== */
 
   // ASCII control chars plus invisible Unicode spacing/format chars that browsers
@@ -359,7 +379,8 @@
           ? ` data-line-start="${fileRef.lineStart}" data-line-end="${fileRef.lineEnd || fileRef.lineStart}"`
           : '';
         const idx = linkTokens.length;
-        linkTokens.push(`<button type="button" class="md-file-link" data-action="open-file" data-file-path="${esc(fileRef.path)}"${lineAttrs} title="Open ${esc(fileRef.path)}">${renderedLabel}</button>`);
+        const openTitle = tr('markdown.file_link_title', 'Open {path}', '{path} を開く').replace('{path}', fileRef.path);
+        linkTokens.push(`<button type="button" class="md-file-link" data-action="open-file" data-file-path="${esc(fileRef.path)}"${lineAttrs} title="${esc(openTitle)}">${renderedLabel}</button>`);
         return `\u0000LINK${idx}\u0000`;
       }
       const safeExt = sanitizeExternalHref(unescapedHref);
@@ -721,7 +742,7 @@
       }).join('');
 
       if (item.task) {
-        const checkMark = item.checked ? (ico('check', 11) || '✓') : '';
+        const checkMark = item.checked ? (ico('check', 14) || '✓') : '';
         return `<li class="md-task-item"><span class="md-task-box${item.checked ? ' checked' : ''}" aria-hidden="true">${checkMark}</span><div class="md-task-body">${partHTML}</div></li>`;
       }
       return `<li>${partHTML}</li>`;
@@ -812,7 +833,7 @@
         lastWasOpenFence = isOpenStream;
         lastBlockKind = 'code';
         const streamTag = isOpenStream ? `<span class="md-code-stream-tag">streaming…</span>` : '';
-        out.push(`<div class="md-code" data-ctx="code"><div class="md-code-head"><span class="md-code-lang"><span>${esc(fence.lang)}</span>${streamTag}</span><button type="button" class="md-code-copy" data-action="copy-code">${ico('copy', 13)}<span>Copy</span></button></div><pre><code>${renderCodeLines(fence.lang, rawCode)}</code></pre></div>`);
+        out.push(`<div class="md-code" data-ctx="code"><div class="md-code-head"><span class="md-code-lang"><span>${esc(fence.lang)}</span>${streamTag}</span><button type="button" class="md-code-copy" data-action="copy-code">${ico('copy', 16)}<span>${esc(tr('markdown.copy', 'Copy', 'コピー'))}</span></button></div><pre><code>${renderCodeLines(fence.lang, rawCode)}</code></pre></div>`);
         continue;
       }
 
@@ -924,16 +945,16 @@
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         navigator.clipboard.writeText(text)
           .then(() => {
-            target.innerHTML = `${ico('check', 13)}<span>Copied</span>`;
+            target.innerHTML = `${ico('check', 16)}<span>${esc(tr('markdown.copied', 'Copied', 'コピー済み'))}</span>`;
             target.classList.add('copied');
             setTimeout(() => {
-              target.innerHTML = `${ico('copy', 13)}<span>Copy</span>`;
+              target.innerHTML = `${ico('copy', 16)}<span>${esc(tr('markdown.copy', 'Copy', 'コピー'))}</span>`;
               target.classList.remove('copied');
             }, 1400);
           })
-          .catch(() => showToast('Copy unavailable', true));
+          .catch(() => showToast(tr('markdown.copy_failed', 'Copy unavailable', 'コピーできません'), true));
       } else {
-        showToast('Clipboard unavailable', true);
+        showToast(tr('markdown.clipboard_unavailable', 'Clipboard unavailable', 'クリップボードを使えません'), true);
       }
     }
   });

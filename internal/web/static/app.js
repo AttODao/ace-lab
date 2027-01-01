@@ -25,89 +25,613 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
-  function tr(key, fallback) {
+  function tr(key, en, ja, vars) {
+    if (typeof AceLab.tr === 'function') return AceLab.tr(key, en, ja, vars);
     if (typeof AceLab.t === 'function') {
-      const val = AceLab.t(key);
+      const val = AceLab.t(key, vars);
       if (val && val !== key) return val;
     }
-    return fallback !== undefined ? fallback : key;
+    return en !== undefined ? en : key;
   }
 
-  function parseBootViewFromHash() {
-    let rawHash = '';
+  /* ------------------------------------------------------------------ *
+   * SPA Route & History controller                                      *
+   *   #sessions (mobile only; desktop normalizes to #chat)              *
+   *   #chat | #chat/<sessionId>                                         *
+   *   #flow | #flow/<runId> | #flow/<runId>/<nodeId>[?filter=..]        *
+   *   #swarm | #swarm/<runId>                                           *
+   *   #tasks | #tasks/<subtab>            (legacy #ops -> #tasks)       *
+   *   #knowledge | #knowledge/<subtab>                                  *
+   *   #profiles | #profiles/<profileId>[?tab=profiles|plugins]          *
+   *   #settings | #settings/<section>     (legacy system -> runtime)    *
+   *   Overlay params: ?file=<path>, ?side=1, ?modal=<safe kind>         *
+   * ------------------------------------------------------------------ */
+  const VALID_TASKS_SUBTABS = new Set(['all', 'enabled', 'disabled', 'cron', 'webhook', 'incidents']);
+  const VALID_FLOW_FILTERS = new Set(['all', 'active', 'failed']);
+  const SAFE_MODAL_ROUTE_KINDS = new Set(['projects', 'shortcuts', 'search', 'rewind', 'flow-create', 'new-session']);
+  const MODAL_ROUTE_TO_KIND = {
+    search: 'palette', projects: 'projects', shortcuts: 'shortcuts',
+    rewind: 'rewind', 'flow-create': 'flow-create', 'new-session': 'new-session'
+  };
+  const MODAL_KIND_TO_ROUTE = {
+    palette: 'search', projects: 'projects', shortcuts: 'shortcuts',
+    rewind: 'rewind', 'flow-create': 'flow-create', 'new-session': 'new-session'
+  };
+
+  let isApplyingHistoryNav = false;
+  let lastAppliedHash = '';
+  let routeApplySeq = 0;
+  let missingSwarmFallbackSeq = 0;
+
+  function currentRawHash() {
     try {
       if (typeof window !== 'undefined' && window && window.location && typeof window.location.hash === 'string') {
-        rawHash = window.location.hash.trim();
+        return window.location.hash.trim();
       }
     } catch (err) {
-      rawHash = '';
+      return '';
     }
-    const m = /^#(sessions|chat|flow|swarm(?:\/([A-Za-z0-9._-]+))?|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|providers|plugins|behavior|appearance|runtime|system))?)$/.exec(rawHash);
-    if (!m) {
-      return { view: 'chat', section: null, subtab: null, profileId: null, swarmId: null, explicit: false };
+    return '';
+  }
+
+  function emptyRoute() {
+    return {
+      view: 'chat', sessionId: null, runId: null, nodeId: null, subtab: null, section: null,
+      profileId: null, filter: null, tab: null, file: null, side: false, modal: null, explicit: false
+    };
+  }
+
+  function decodeRouteSegment(raw) {
+    const s = String(raw === undefined || raw === null ? '' : raw).trim();
+    if (!s) return '';
+    try {
+      return decodeURIComponent(s);
+    } catch (err) {
+      return s;
     }
-    const head = m[1];
-    let view = head;
-    if (head === 'ops') {
-      view = (AceLab.views && AceLab.views.tasks) ? 'tasks' : 'ops';
-    } else if (head.startsWith('swarm')) {
-      view = 'swarm';
-    } else if (head.startsWith('knowledge')) {
-      view = 'knowledge';
-    } else if (head.startsWith('profiles')) {
-      view = 'profiles';
-    } else if (head.startsWith('settings')) {
-      view = 'settings';
+  }
+
+  function encodeRouteSegment(raw) {
+    return encodeURIComponent(String(raw === undefined || raw === null ? '' : raw).trim());
+  }
+
+  function parseRouteQuery(queryStr) {
+    const out = { filter: null, tab: null, file: null, side: false, modal: null };
+    const parts = String(queryStr || '').split('&');
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      const rawKey = eq < 0 ? part : part.slice(0, eq);
+      const rawVal = eq < 0 ? '' : part.slice(eq + 1);
+      const key = decodeRouteSegment(rawKey).toLowerCase();
+      const val = decodeRouteSegment(rawVal);
+      if (key === 'filter') {
+        const f = val.toLowerCase();
+        if (VALID_FLOW_FILTERS.has(f)) out.filter = f;
+      } else if (key === 'tab') {
+        const t = val.toLowerCase();
+        if (t === 'plugins' || t === 'engines') out.tab = 'plugins';
+        else if (t === 'profiles') out.tab = 'profiles';
+      } else if (key === 'file') {
+        if (val) out.file = val;
+      } else if (key === 'side') {
+        out.side = val === '1' || val === 'true';
+      } else if (key === 'modal') {
+        const m = val.toLowerCase();
+        if (SAFE_MODAL_ROUTE_KINDS.has(m)) out.modal = m;
+      }
     }
-    const swarmId = m[2] || null;
-    const subtab = m[3] || null;
-    const profileId = m[4] || null;
-    const section = m[5] ? normalizeSettingsSection(m[5]) : null;
-    if (view === 'sessions' && !isPhoneViewport()) {
-      view = 'chat';
+    return out;
+  }
+
+  function parseRouteFromHash(rawHash) {
+    const route = emptyRoute();
+    const raw = String(rawHash === undefined || rawHash === null ? currentRawHash() : rawHash).trim();
+    if (!raw) return route;
+    let body = raw.charAt(0) === '#' ? raw.slice(1) : raw;
+    let queryStr = '';
+    const qi = body.indexOf('?');
+    if (qi >= 0) {
+      queryStr = body.slice(qi + 1);
+      body = body.slice(0, qi);
     }
-    return { view, section, subtab, profileId, swarmId, explicit: true };
+    body = body.replace(/\/+$/, '');
+    if (!body) return route;
+    const segs = body.split('/').filter(Boolean).map(decodeRouteSegment);
+    const head = String(segs[0] || '').toLowerCase();
+    const view = head === 'ops' ? 'tasks' : head;
+    if (!VALID_NAV_VIEWS.has(view)) return route;
+    route.explicit = true;
+    const arg1 = segs[1] || null;
+    const arg2 = segs[2] || null;
+    if (view === 'sessions') {
+      route.view = isPhoneViewport() ? 'sessions' : 'chat';
+    } else if (view === 'chat') {
+      route.view = 'chat';
+      if (arg1) route.sessionId = arg1;
+    } else if (view === 'flow') {
+      route.view = 'flow';
+      if (arg1) route.runId = arg1;
+      if (arg2) route.nodeId = arg2;
+    } else if (view === 'swarm') {
+      route.view = 'swarm';
+      if (arg1) route.runId = arg1;
+    } else if (view === 'tasks') {
+      route.view = 'tasks';
+      const st = String(arg1 || '').toLowerCase();
+      if (VALID_TASKS_SUBTABS.has(st) && st !== 'all') route.subtab = st;
+    } else if (view === 'knowledge') {
+      route.view = 'knowledge';
+      const st = String(arg1 || '').toLowerCase();
+      // Unknown knowledge subtabs are invalid deep links: fall back to the default chat route.
+      if (arg1 && !VALID_KNOWLEDGE_SUBTABS.has(st)) return emptyRoute();
+      route.subtab = VALID_KNOWLEDGE_SUBTABS.has(st) ? st : 'proposals';
+    } else if (view === 'profiles') {
+      route.view = 'profiles';
+      if (arg1) route.profileId = arg1;
+    } else if (view === 'settings') {
+      route.view = 'settings';
+      route.section = arg1 ? normalizeSettingsSection(arg1) : null;
+    } else {
+      route.view = view;
+    }
+    const q = parseRouteQuery(queryStr);
+    if (q.filter) route.filter = q.filter;
+    if (q.tab) route.tab = q.tab;
+    if (q.file) route.file = q.file;
+    route.side = Boolean(q.side);
+    route.modal = q.modal || null;
+    return route;
+  }
+
+  function buildRouteHash(route) {
+    const r = route && typeof route === 'object' ? route : {};
+    let view = String(r.view || 'chat').toLowerCase();
+    if (view === 'ops') view = 'tasks';
+    if (!VALID_NAV_VIEWS.has(view)) view = 'chat';
+    if (view === 'sessions' && !isPhoneViewport()) view = 'chat';
+    let head = `#${view}`;
+    if (view === 'chat') {
+      if (r.sessionId) head = `#chat/${encodeRouteSegment(r.sessionId)}`;
+    } else if (view === 'flow') {
+      if (r.runId) {
+        head = r.nodeId
+          ? `#flow/${encodeRouteSegment(r.runId)}/${encodeRouteSegment(r.nodeId)}`
+          : `#flow/${encodeRouteSegment(r.runId)}`;
+      }
+    } else if (view === 'swarm') {
+      if (r.runId) head = `#swarm/${encodeRouteSegment(r.runId)}`;
+    } else if (view === 'tasks') {
+      const st = String(r.subtab || '').toLowerCase();
+      if (VALID_TASKS_SUBTABS.has(st) && st !== 'all') head = `#tasks/${encodeRouteSegment(st)}`;
+    } else if (view === 'knowledge') {
+      const st = String(r.subtab || '').toLowerCase();
+      head = `#knowledge/${encodeRouteSegment(VALID_KNOWLEDGE_SUBTABS.has(st) ? st : 'proposals')}`;
+    } else if (view === 'profiles') {
+      if (r.profileId) head = `#profiles/${encodeRouteSegment(r.profileId)}`;
+    } else if (view === 'settings') {
+      const sec = normalizeSettingsSection(r.section);
+      if (sec && VALID_SETTINGS_SECTIONS.has(sec)) head = `#settings/${encodeRouteSegment(sec)}`;
+    }
+    const params = [];
+    if (view === 'flow') {
+      const f = String(r.filter || '').toLowerCase();
+      if (f === 'active' || f === 'failed') params.push(`filter=${f}`);
+    }
+    if (view === 'profiles' && String(r.tab || '').toLowerCase() === 'plugins') params.push('tab=plugins');
+    if (r.file) params.push(`file=${encodeRouteSegment(r.file)}`);
+    if (r.side) params.push('side=1');
+    const modalParam = String(r.modal || '').toLowerCase();
+    if (modalParam && SAFE_MODAL_ROUTE_KINDS.has(modalParam)) params.push(`modal=${modalParam}`);
+    return params.length > 0 ? `${head}?${params.join('&')}` : head;
+  }
+
+  function routeFromState() {
+    const r = emptyRoute();
+    const view = state.view === 'ops' ? 'tasks' : (VALID_NAV_VIEWS.has(String(state.view || '')) ? String(state.view) : 'chat');
+    r.view = view;
+    r.explicit = true;
+    if (view === 'chat') {
+      r.sessionId = state.routeSessionId || null;
+    } else if (view === 'flow') {
+      r.runId = state.focusedRunId || state.selectedRunId || null;
+      if (r.runId && state.selectedNodeId) r.nodeId = state.selectedNodeId;
+      const f = String(state.flowStatusFilter || 'all').toLowerCase();
+      if (f === 'active' || f === 'failed') r.filter = f;
+    } else if (view === 'swarm') {
+      r.runId = state.currentSwarmId || (state.currentSwarm && state.currentSwarm.id) || null;
+    } else if (view === 'tasks') {
+      const st = String(state.tasksFilter || 'all').toLowerCase();
+      if (VALID_TASKS_SUBTABS.has(st) && st !== 'all') r.subtab = st;
+    } else if (view === 'knowledge') {
+      const st = String(state.knowledgeSubtab || '').toLowerCase();
+      r.subtab = VALID_KNOWLEDGE_SUBTABS.has(st) ? st : 'proposals';
+    } else if (view === 'profiles') {
+      r.profileId = state.selectedProfileId || null;
+      if (state.profilesSubtab === 'engines') r.tab = 'plugins';
+    } else if (view === 'settings') {
+      r.section = state.routeSettingsSection || null;
+    }
+    if (state.filePanelOpen && state.fileCurrent && state.fileCurrent.path) {
+      r.file = String(state.fileCurrent.path);
+    }
+    if (state.sideSessionOpen) r.side = true;
+    const modalParam = MODAL_KIND_TO_ROUTE[state.modalKind] || null;
+    if (modalParam) r.modal = modalParam;
+    return r;
+  }
+
+  function syncRoute(opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (options.skipHash || isApplyingHistoryNav) return currentRawHash();
+    const routeState = routeFromState();
+    if (options.view && VALID_NAV_VIEWS.has(String(options.view))) routeState.view = String(options.view);
+    if (Object.prototype.hasOwnProperty.call(options, 'sessionId')) routeState.sessionId = options.sessionId ? String(options.sessionId) : null;
+    if (Object.prototype.hasOwnProperty.call(options, 'runId')) routeState.runId = options.runId ? String(options.runId) : null;
+    if (Object.prototype.hasOwnProperty.call(options, 'section')) routeState.section = options.section ? String(options.section) : null;
+    if (Object.prototype.hasOwnProperty.call(options, 'modal')) {
+      const rawModal = options.modal === null || options.modal === undefined ? '' : String(options.modal).trim().toLowerCase();
+      const mapped = rawModal ? String(MODAL_KIND_TO_ROUTE[rawModal] || rawModal).toLowerCase() : '';
+      routeState.modal = mapped && SAFE_MODAL_ROUTE_KINDS.has(mapped) ? mapped : null;
+    }
+    const nextHash = buildRouteHash(routeState);
+    const curHash = currentRawHash();
+    // Skip only when the address bar and the recorded route already agree;
+    // during boot/hash normalization lastAppliedHash is still empty so the
+    // browser history entry is written even though location.hash matches.
+    if (nextHash === curHash && lastAppliedHash === nextHash) return nextHash;
+    try {
+      if (typeof window === 'undefined' || !window || !window.history) return nextHash;
+      const hist = window.history;
+      const wantPush = options.push === true && options.replace !== true;
+      if (wantPush && typeof hist.pushState === 'function') {
+        hist.pushState({ aceRoute: true }, '', nextHash);
+      } else if (typeof hist.replaceState === 'function') {
+        hist.replaceState(null, '', nextHash);
+      } else if (typeof hist.pushState === 'function') {
+        hist.pushState({ aceRoute: true }, '', nextHash);
+      } else {
+        return nextHash;
+      }
+      lastAppliedHash = nextHash;
+    } catch (err) {
+      // Ignore history restrictions in headless or restricted environments.
+    }
+    return nextHash;
+  }
+
+  function applyRouteOverlays(route) {
+    // Fail closed while the 401 auth gate is active: login replays pendingBootRoute.
+    if (state.authRequired) return;
+    const wantModal = route.modal ? (MODAL_ROUTE_TO_KIND[route.modal] || null) : null;
+    const resolvedKind = (wantModal && AceLab.modals && AceLab.modals[wantModal]) ? wantModal : null;
+    if (resolvedKind) {
+      if (state.modalKind !== resolvedKind && typeof AceLab.openModal === 'function') {
+        Promise.resolve(AceLab.openModal(resolvedKind, { fromPopState: true })).catch(() => {});
+      }
+    } else if (state.modalKind && !(state.authRequired && state.modalKind === 'auth')) {
+      if (typeof AceLab.closeModal === 'function') AceLab.closeModal({ fromPopState: true });
+    }
+    if (route.file) {
+      const curPath = state.fileCurrent && state.fileCurrent.path ? String(state.fileCurrent.path) : '';
+      if ((!state.filePanelOpen || curPath !== String(route.file)) && typeof AceLab.openSessionFile === 'function') {
+        Promise.resolve(AceLab.openSessionFile(route.file, 0, 0, { fromPopState: true })).catch(() => {});
+      }
+    } else if (state.filePanelOpen) {
+      if (typeof AceLab.closeFileDrawer === 'function') {
+        AceLab.closeFileDrawer({ fromPopState: true });
+      } else {
+        state.filePanelOpen = false;
+        if (typeof AceLab.renderFileDrawer === 'function') AceLab.renderFileDrawer();
+      }
+    }
+    if (route.side) {
+      if (!state.sideSessionOpen && typeof AceLab.openSideSession === 'function') {
+        AceLab.openSideSession({ fromPopState: true });
+      }
+    } else if (state.sideSessionOpen && typeof AceLab.closeSideSession === 'function') {
+      AceLab.closeSideSession({ fromPopState: true });
+    }
+  }
+
+  function applyRoute(route, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (!route) return;
+    const routeSeq = ++routeApplySeq;
+    if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+    const view = VALID_NAV_VIEWS.has(route.view) ? route.view : 'chat';
+    if (view === 'flow') {
+      const f = String(route.filter || 'all').toLowerCase();
+      state.flowStatusFilter = (f === 'active' || f === 'failed') ? f : 'all';
+      if (route.runId) {
+        state.pendingOpenFlowRunId = route.runId;
+        state.focusedRunId = route.runId;
+        state.currentFlowId = route.runId;
+      } else {
+        state.pendingOpenFlowRunId = null;
+        state.focusedRunId = null;
+      }
+      state.selectedNodeId = route.nodeId || null;
+      state.selectedRunId = route.nodeId ? (route.runId || null) : null;
+      state.flowInspectorDetail = null;
+      state.flowInspectorLoading = false;
+    }
+    if (view === 'settings') state.routeSettingsSection = route.section || null;
+    else if (view === 'chat') {
+      const knownSession = route.sessionId && typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(route.sessionId) : null;
+      const hasLoadedSessions = typeof AceLab.allSessionsFlat === 'function' && AceLab.allSessionsFlat().length > 0;
+      const missingDeepLink = Boolean(
+        route.sessionId && hasLoadedSessions && !knownSession &&
+        String(route.sessionId) !== String(state.currentSessionId || '')
+      );
+      const chatSessionId = (route.sessionId && hasLoadedSessions && !knownSession)
+        ? (state.currentSessionId || null)
+        : (route.sessionId || null);
+      state.routeSessionId = chatSessionId;
+      if (missingDeepLink) {
+        const all = typeof AceLab.allSessionsFlat === 'function' ? AceLab.allSessionsFlat() : [];
+        const curSid = state.currentSessionId ? String(state.currentSessionId) : '';
+        const fallback = curSid
+          ? { id: curSid }
+          : (all.find((s) => s && s.id && String(s.id) !== String(route.sessionId)) || null);
+        state.routeSessionId = fallback ? String(fallback.id) : state.routeSessionId;
+        showToast(tr(
+          'route.session_missing_toast',
+          'That session is no longer available — opened the most recent one instead.',
+          'そのセッションは見つかりません。最新のセッションを開きました。'
+        ), true);
+        if (state.routeSessionId && state.routeSessionId !== state.currentSessionId && typeof AceLab.selectSession === 'function') {
+          Promise.resolve(AceLab.selectSession(state.routeSessionId, { fromPopState: true, skipHistory: true })).catch(() => {});
+        }
+      }
+    }
+    else if (view === 'profiles') state.profilesSubtab = route.tab === 'plugins' ? 'engines' : 'profiles';
+    let swarmRouteId = view === 'swarm' ? (route.runId || null) : null;
+    if (view === 'swarm' && swarmRouteId) {
+      const swarms = Array.isArray(state.swarms) ? state.swarms : [];
+      const knownSwarm = swarms.some((r) => r && r.id === swarmRouteId) || Boolean(state.swarmsByID && state.swarmsByID[swarmRouteId]);
+      if (swarms.length > 0 && !knownSwarm) {
+        const fallback = swarms.find((r) => r && r.id) || null;
+        swarmRouteId = fallback ? fallback.id : null;
+        state.currentSwarmId = swarmRouteId;
+        state.currentSwarm = fallback ? (state.swarmsByID[fallback.id] || fallback) : null;
+        showToast(tr(
+          'route.swarm_missing_toast',
+          'That swarm run is no longer available — opened the most recent one instead.',
+          'そのスウォーム実行は見つかりません。最新の実行を開きました。'
+        ), true);
+      }
+    }
+    switchView(view, {
+      fromPopState: Boolean(options.fromPopState),
+      skipHash: true,
+      section: view === 'settings' ? (route.section || null) : null,
+      subtab: view === 'knowledge' ? (route.subtab || null) : null,
+      profileId: view === 'profiles' ? (route.profileId || null) : null,
+      swarmId: view === 'swarm' ? swarmRouteId : null,
+      tasksFilter: view === 'tasks' ? (route.subtab || 'all') : null
+    });
+    if (view === 'swarm' && swarmRouteId && typeof AceLab.loadSwarmDetail === 'function') {
+      const showMissingSwarmToast = () => showToast(tr(
+        'route.swarm_missing_toast',
+        'That swarm run is no longer available — opened the most recent one instead.',
+        'そのスウォーム実行は見つかりません。最新の実行を開きました。'
+      ), true);
+      const onSwarmRoute = () => routeSeq === routeApplySeq && state.view === 'swarm';
+      const fallbackMissingSwarm = () => {
+        if (!onSwarmRoute() || state.currentSwarmId !== swarmRouteId) return;
+        showMissingSwarmToast();
+        applyMissingSwarmFallback(swarmRouteId);
+      };
+      Promise.resolve(AceLab.loadSwarmDetail(swarmRouteId)).catch((err) => {
+        // Stale or navigated-away settle: never toast, mutate state, or rewrite the URL.
+        if (!onSwarmRoute() || state.currentSwarmId !== swarmRouteId) return;
+        const status = Number(err && err.status);
+        const message = String((err && err.message) || '');
+        if (status === 404 || /not\s*found/i.test(message)) {
+          fallbackMissingSwarm();
+          return;
+        }
+        // Transient 5xx/network failure: only fall back when a refreshed list truly lacks the run.
+        if (typeof AceLab.loadSwarms !== 'function') return;
+        Promise.resolve(AceLab.loadSwarms()).then(() => {
+          if (!onSwarmRoute()) return;
+          const runs = Array.isArray(state.swarms) ? state.swarms : [];
+          if (runs.some((r) => r && r.id === swarmRouteId)) return;
+          if (state.currentSwarmId === swarmRouteId) {
+            fallbackMissingSwarm();
+            return;
+          }
+          // loadSwarms already selected the same fallback for a genuinely missing run: toast only.
+          const fallback = pickSwarmFallback(swarmRouteId);
+          const curId = state.currentSwarmId ? String(state.currentSwarmId) : '';
+          if (fallback && curId === String(fallback.id)) showMissingSwarmToast();
+        }).catch(() => {});
+      });
+    }
+    if (view === 'flow' && route.runId && typeof AceLab.loadFlow === 'function') {
+      Promise.resolve(AceLab.loadFlow(route.runId)).then(() => {
+        if (route.nodeId && typeof AceLab.hydrateSelectedFlowNode === 'function') AceLab.hydrateSelectedFlowNode();
+        if (typeof AceLab.panToFlowRun === 'function') AceLab.panToFlowRun(route.runId);
+      }).catch(() => {});
+    }
+    const chatRouteSid = view === 'chat' ? (state.routeSessionId || null) : null;
+    if (view === 'chat' && chatRouteSid && chatRouteSid !== state.currentSessionId && typeof AceLab.selectSession === 'function') {
+      Promise.resolve(AceLab.selectSession(chatRouteSid, { fromPopState: true, skipHistory: true })).catch(() => {
+        showToast(tr(
+          'route.session_missing_toast',
+          'That session is no longer available — opened the most recent one instead.',
+          'そのセッションは見つかりません。最新のセッションを開きました。'
+        ), true);
+        const all = typeof AceLab.allSessionsFlat === 'function' ? AceLab.allSessionsFlat() : [];
+        const fallback = all.find((s) => s && s.id && String(s.id) !== String(chatRouteSid)) || null;
+        state.routeSessionId = fallback ? String(fallback.id) : null;
+        if (state.routeSessionId) {
+          Promise.resolve(AceLab.selectSession(state.routeSessionId, { fromPopState: true, skipHistory: true }))
+            .catch(() => {})
+            .then(() => {
+              state.routeSessionId = state.currentSessionId || state.routeSessionId;
+              syncRoute({ view: 'chat', sessionId: state.routeSessionId, replace: true });
+            });
+        } else {
+          syncRoute({ view: 'chat', sessionId: null, replace: true });
+        }
+      });
+    } else if (view === 'chat' && route.sessionId && state.routeSessionId !== route.sessionId && state.routeSessionId) {
+      // Missing deep-link session already recovered to a live fallback: replace the URL.
+      Promise.resolve().then(() => {
+        syncRoute({ view: 'chat', sessionId: state.routeSessionId, replace: true });
+      });
+    }
+    applyRouteOverlays(route);
+  }
+
+  function pickSwarmFallback(missingId) {
+    const runs = (Array.isArray(state.swarms) ? state.swarms : [])
+      .filter((r) => r && r.id && String(r.id) !== String(missingId || ''));
+    return runs.length > 0 ? runs[0] : null;
+  }
+
+  function applyMissingSwarmFallback(missingId) {
+    const seq = ++missingSwarmFallbackSeq;
+    const finish = (fb) => {
+      const nextId = fb && fb.id ? String(fb.id) : null;
+      state.currentSwarmId = nextId;
+      state.currentSwarm = fb || null;
+      if (nextId && typeof AceLab.loadSwarmDetail === 'function') {
+        Promise.resolve(AceLab.loadSwarmDetail(nextId)).catch(() => {});
+      }
+      if (typeof AceLab.renderSwarmView === 'function') AceLab.renderSwarmView();
+      syncRoute({ view: 'swarm', runId: nextId, replace: true });
+    };
+    const fbNow = pickSwarmFallback(missingId);
+    if (fbNow) { finish(fbNow); return; }
+    if (typeof AceLab.loadSwarms === 'function') {
+      const stale = () => seq !== missingSwarmFallbackSeq || state.view !== 'swarm';
+      Promise.resolve(AceLab.loadSwarms()).then(() => {
+        if (stale()) return;
+        finish(pickSwarmFallback(missingId));
+      }).catch(() => {
+        if (stale()) return;
+        finish(null);
+      });
+      return;
+    }
+    finish(null);
+  }
+
+  // Legacy deep-link matcher kept as a thin wrapper over parseRouteFromHash;
+  // older docs/tests still reference the boot-view helper name and sub-route pattern.
+  const LEGACY_BOOT_HASH_RE = /^#?(chat|flow|swarm|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles|settings|ops)(?:\/|\?|$)/;
+
+  function parseBootViewFromHash(rawHash) {
+    const raw = String(rawHash === undefined || rawHash === null ? currentRawHash() : rawHash).trim();
+    const route = parseRouteFromHash(raw);
+    if (LEGACY_BOOT_HASH_RE.test(raw)) route.explicit = true;
+    return route;
+  }
+
+  function handlePopState() {
+    if (isApplyingHistoryNav) return;
+    const raw = currentRawHash();
+    const route = parseRouteFromHash(raw);
+    // Fail closed behind the 401 auth gate: remember the navigated route so login
+    // replays it instead of clobbering the auth modal or navigating views.
+    if (state.authRequired) {
+      state.pendingBootRoute = route;
+      return;
+    }
+    if (raw && raw === lastAppliedHash) return;
+    isApplyingHistoryNav = true;
+    try {
+      lastAppliedHash = raw;
+      applyRoute(route, { fromPopState: true });
+    } finally {
+      isApplyingHistoryNav = false;
+    }
+    syncRoute({ replace: true });
+  }
+
+  function applyPendingBootRoute() {
+    const route = state.pendingBootRoute;
+    if (!route) return false;
+    state.pendingBootRoute = null;
+    isApplyingHistoryNav = true;
+    try {
+      applyRoute(route, { boot: true });
+    } finally {
+      isApplyingHistoryNav = false;
+    }
+    syncRoute({ replace: true });
+    return true;
+  }
+
+  // Overlay route sync semantics: opening an overlay pushes a history entry while
+  // closing one replaces the current entry, so Back never re-opens a closed overlay.
+  function isOverlayCloseCall(name, wasFileDrawerOpen, wasSideOpen) {
+    if (name === 'closeModal') return true;
+    if (name === 'closeFileDrawer') return true;
+    if (name === 'closeSideSession') return true;
+    if (name === 'toggleFileDrawer') return Boolean(wasFileDrawerOpen) && !state.filePanelOpen;
+    if (name === 'toggleSideSession') return Boolean(wasSideOpen) && !state.sideSessionOpen;
+    return false;
+  }
+
+  function installOverlayRouteHooks() {
+    const names = ['openModal', 'closeModal', 'openSessionFile', 'toggleFileDrawer', 'closeFileDrawer', 'openSideSession', 'closeSideSession', 'toggleSideSession'];
+    for (const name of names) {
+      const orig = AceLab[name];
+      if (typeof orig !== 'function' || orig.__aceRouteHook === true) continue;
+      const wrapped = function wrappedOverlayRouteHook(...args) {
+        const fromPopState = args.some((a) => a && typeof a === 'object' && a.fromPopState === true);
+        const prevModalKind = state.modalKind;
+        const prevFileOpen = Boolean(state.filePanelOpen);
+        const prevSideOpen = Boolean(state.sideSessionOpen);
+        const result = orig.apply(this, args);
+        const isAuthOpen = name === 'openModal' && String(args[0] || '') === 'auth';
+        const isAuthClose = name === 'closeModal' && prevModalKind === 'auth';
+        if (!isApplyingHistoryNav && !fromPopState && !isAuthOpen && !isAuthClose) {
+          if (isOverlayCloseCall(name, prevFileOpen, prevSideOpen)) {
+            syncRoute({ replace: true });
+          } else {
+            syncRoute({ push: true });
+          }
+        }
+        return result;
+      };
+      wrapped.__aceRouteHook = true;
+      AceLab[name] = wrapped;
+    }
+    const origBootstrap = AceLab.loadBootstrap;
+    if (typeof origBootstrap === 'function' && origBootstrap.__aceRouteBoot !== true) {
+      const wrappedBootstrap = function wrappedBootstrapLoad(...args) {
+        return Promise.resolve(origBootstrap.apply(this, args)).then((res) => {
+          if (state.pendingBootRoute && !isApplyingHistoryNav) applyPendingBootRoute();
+          return res;
+        });
+      };
+      wrappedBootstrap.__aceRouteBoot = true;
+      AceLab.loadBootstrap = wrappedBootstrap;
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !window.__aceRouteListeners) {
+      window.__aceRouteListeners = true;
+      window.addEventListener('popstate', handlePopState);
+      window.addEventListener('hashchange', handlePopState);
+    }
   }
 
   function syncViewHash(v, optsOrSection) {
-    try {
-      if (typeof window === 'undefined' || !window || !window.history || typeof window.history.replaceState !== 'function') {
-        return;
-      }
-      const view = (v === 'ops' && AceLab.views && AceLab.views.tasks) ? 'tasks' : v;
-      let section = null;
-      let subtab = null;
-      let profileId = null;
-      let swarmId = null;
-      if (typeof optsOrSection === 'string') {
-        section = optsOrSection;
-      } else if (optsOrSection && typeof optsOrSection === 'object') {
-        section = optsOrSection.section || null;
-        subtab = optsOrSection.subtab || null;
-        profileId = optsOrSection.profileId || null;
-        swarmId = optsOrSection.swarmId || null;
-      }
-      let nextHash = `#${view}`;
-      const normSec = view === 'settings' ? normalizeSettingsSection(section) : '';
-      if (view === 'settings' && normSec && VALID_SETTINGS_SECTIONS.has(normSec)) {
-        nextHash = `#settings/${normSec}`;
-      } else if (view === 'knowledge' && subtab && VALID_KNOWLEDGE_SUBTABS.has(subtab)) {
-        nextHash = `#knowledge/${subtab}`;
-      } else if (view === 'profiles' && typeof profileId === 'string' && profileId.trim() !== '') {
-        const trimmedId = profileId.trim();
-        if (/^[A-Za-z0-9._-]+$/.test(trimmedId)) {
-          nextHash = `#profiles/${trimmedId}`;
-        }
-      } else if (view === 'swarm' && typeof swarmId === 'string' && swarmId.trim() !== '') {
-        const trimmedId = swarmId.trim();
-        if (/^[A-Za-z0-9._-]+$/.test(trimmedId)) {
-          nextHash = `#swarm/${trimmedId}`;
-        }
-      }
-      window.history.replaceState(null, '', nextHash);
-    } catch (err) {
-      // Ignore history.replaceState restrictions in headless environments.
+    const o = (typeof optsOrSection === 'string')
+      ? { section: optsOrSection }
+      : (optsOrSection && typeof optsOrSection === 'object' ? optsOrSection : {});
+    if (o.skipHash) return currentRawHash();
+    const view = (v === 'ops' && AceLab.views && AceLab.views.tasks) ? 'tasks' : String(v || state.view || 'chat');
+    if (view === 'settings') {
+      const sec = normalizeSettingsSection(o.section);
+      if (sec && VALID_SETTINGS_SECTIONS.has(sec)) state.routeSettingsSection = sec;
     }
+    return syncRoute({ push: o.mode !== 'replace', replace: o.mode === 'replace' });
   }
 
   function dispatchSettingsPatch(partialPatch) {
@@ -130,13 +654,16 @@
     if (prevView === 'flow' && v !== 'flow') {
       state.flowNeedsInitialNowScroll = true;
       state.flowUserScrolledVisit = false;
-    } else if (prevView !== 'flow' && v === 'flow') {
-      state.flowUserScrolledVisit = false;
+    }
+    if (v === 'flow') {
+      if (prevView !== 'flow') state.flowUserScrolledVisit = false;
       if (state.pendingOpenFlowRunId) {
+        // Consume the pending deep-link run id on every entry into flow so a stale
+        // runId can never linger for a later revisit.
         state.focusedRunId = state.pendingOpenFlowRunId;
         state.pendingOpenFlowRunId = null;
         state.flowNeedsInitialNowScroll = false;
-      } else {
+      } else if (prevView !== 'flow') {
         state.flowNeedsInitialNowScroll = true;
       }
     }
@@ -169,13 +696,25 @@
     if (moreBtn) {
       moreBtn.classList.toggle('active', v === 'swarm' || v === 'knowledge' || v === 'profiles' || v === 'settings');
     }
+    if (v === 'settings' && options.section) {
+      const routeSec = normalizeSettingsSection(options.section);
+      if (routeSec && VALID_SETTINGS_SECTIONS.has(routeSec)) state.routeSettingsSection = routeSec;
+    }
+    if (v === 'tasks' && typeof options.tasksFilter === 'string') {
+      const tf = String(options.tasksFilter).toLowerCase();
+      state.tasksFilter = VALID_TASKS_SUBTABS.has(tf) ? tf : 'all';
+    }
+    if (v === 'profiles' && options.profilesSubtab) {
+      state.profilesSubtab = options.profilesSubtab === 'engines' ? 'engines' : 'profiles';
+    }
     if (!options.skipHash) {
-      syncViewHash(v, {
-        section: v === 'settings' ? (options.section || null) : null,
-        subtab: v === 'knowledge' ? (validSubtab || state.knowledgeSubtab || null) : null,
-        profileId: v === 'profiles' ? (validProfileId || state.selectedProfileId || null) : null,
-        swarmId: v === 'swarm' ? (validSwarmId || state.currentSwarmId || null) : null
-      });
+      if (options.fromPopState) {
+        // Route already applied by the history controller.
+      } else if (options.boot === true) {
+        syncRoute({ replace: true });
+      } else {
+        syncRoute({ push: true });
+      }
     }
     if (v !== 'flow' && typeof AceLab.updateNowButtonState === 'function') {
       AceLab.updateNowButtonState();
@@ -276,6 +815,7 @@
       const actionTarget = closest('[data-action]');
       if (actionTarget) {
         handleActionClick(actionTarget, evt);
+        if (!isApplyingHistoryNav) syncRoute({ push: true });
         return;
       }
 
@@ -412,9 +952,12 @@
           return;
         }
         if (state.filePanelOpen) {
-          state.filePanelOpen = false;
-          if (typeof AceLab.renderFileDrawer === 'function') {
-            AceLab.renderFileDrawer();
+          if (typeof AceLab.closeFileDrawer === 'function') {
+            AceLab.closeFileDrawer();
+          } else {
+            state.filePanelOpen = false;
+            if (typeof AceLab.renderFileDrawer === 'function') AceLab.renderFileDrawer();
+            if (typeof AceLab.syncRoute === 'function') AceLab.syncRoute({ replace: true });
           }
           return;
         }
@@ -423,6 +966,7 @@
             AceLab.closeSideSession();
           } else {
             state.sideSessionOpen = false;
+            if (typeof AceLab.syncRoute === 'function') AceLab.syncRoute({ replace: true });
           }
           return;
         }
@@ -466,7 +1010,12 @@
           evt.preventDefault();
           state.projectFilter = code;
           AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
-          showToast(`Alt+${evt.key} → Project ${code}`);
+          showToast(tr(
+            'shortcut.project_toast',
+            'Alt+{key} → Project {code}',
+            'Alt+{key} → プロジェクト {code}',
+            { key: evt.key, code }
+          ));
         }
         return;
       }
@@ -906,18 +1455,34 @@
     if (typeof AceLab.loadUIPrefsFromStorage === 'function') {
       AceLab.loadUIPrefsFromStorage();
     }
-    const bootTarget = parseBootViewFromHash();
-    if (bootTarget.section) {
-      state.settingsSection = bootTarget.section;
+    // Parse the deep-link BEFORE the bootstrap fetch and keep it pending across the
+    // 401 auth gate so a reload restores the exact route after signing in.
+    const bootRoute = parseBootViewFromHash(currentRawHash());
+    const rawBootHash = currentRawHash();
+    const hasRawBootHash = rawBootHash !== '' && rawBootHash !== '#';
+    state.bootRoute = bootRoute.explicit ? bootRoute : null;
+    state.pendingBootRoute = (bootRoute.explicit || hasRawBootHash) ? bootRoute : null;
+    if (bootRoute.section) {
+      state.routeSettingsSection = bootRoute.section;
+      state.settingsSection = bootRoute.section;
     }
-    if (bootTarget.subtab && VALID_KNOWLEDGE_SUBTABS.has(bootTarget.subtab)) {
-      state.knowledgeSubtab = bootTarget.subtab;
+    if (bootRoute.subtab && VALID_KNOWLEDGE_SUBTABS.has(bootRoute.subtab)) {
+      state.knowledgeSubtab = bootRoute.subtab;
     }
-    if (bootTarget.profileId) {
-      state.selectedProfileId = bootTarget.profileId;
+    if (bootRoute.view === 'tasks' && bootRoute.subtab && VALID_TASKS_SUBTABS.has(bootRoute.subtab)) {
+      state.tasksFilter = bootRoute.subtab;
     }
-    if (bootTarget.swarmId) {
-      state.currentSwarmId = bootTarget.swarmId;
+    if (bootRoute.profileId) {
+      state.selectedProfileId = bootRoute.profileId;
+    }
+    if (bootRoute.view === 'profiles' && bootRoute.tab) {
+      state.profilesSubtab = bootRoute.tab === 'plugins' ? 'engines' : 'profiles';
+    }
+    if (bootRoute.view === 'swarm' && bootRoute.runId) {
+      state.currentSwarmId = bootRoute.runId;
+    }
+    if (bootRoute.view === 'chat' && bootRoute.sessionId) {
+      state.routeSessionId = bootRoute.sessionId;
     }
     if (typeof AceLab.loadSessionInputsFromStorage === 'function') {
       AceLab.loadSessionInputsFromStorage();
@@ -935,6 +1500,7 @@
       AceLab.initSideSessionResizer();
     }
     wireEvents();
+    installOverlayRouteHooks();
     AceLab.renderComposerActions();
     try {
       await AceLab.loadBootstrap(false);
@@ -950,26 +1516,26 @@
         AceLab.openModal('auth').catch((merr) => showToast(merr.message, true));
         return;
       }
-      showToast(`Failed to hydrate: ${err.message}`, true);
+      showToast(`${tr('route.hydrate_failed', 'Failed to hydrate', 'ハイドレーションに失敗しました')}: ${err.message}`, true);
     }
-    if (bootTarget.explicit) {
-      switchView(bootTarget.view, {
-        section: bootTarget.section,
-        subtab: bootTarget.subtab,
-        profileId: bootTarget.profileId,
-        swarmId: bootTarget.swarmId
-      });
-    }
+    if (state.pendingBootRoute) applyPendingBootRoute();
     AceLab.loadOps().catch(() => {});
     AceLab.connectWS();
   }
 
   Object.assign(AceLab, {
+    parseRouteFromHash,
+    parseBootViewFromHash,
+    buildRouteHash,
+    syncRoute,
+    handlePopState,
+    applyPendingBootRoute,
     switchView,
     syncViewHash,
     dispatchSettingsPatch,
     handleActionClick,
     wireEvents,
+    installOverlayRouteHooks,
     init
   });
 

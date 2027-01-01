@@ -124,7 +124,7 @@
     const flowBtn = el('toggle-flow-sessions-btn');
     if (flowBtn) {
       const label = flowToggleLabel();
-      setHTMLIfChanged(flowBtn, `${ico('flow', 13)}<span>${esc(label)}</span>`);
+      setHTMLIfChanged(flowBtn, `${ico('flow', 16)}<span>${esc(label)}</span>`);
       flowBtn.classList.toggle('is-hiding', Boolean(state.hideFlowSessions));
       if (typeof flowBtn.setAttribute === 'function') {
         flowBtn.setAttribute('aria-pressed', state.hideFlowSessions ? 'true' : 'false');
@@ -151,11 +151,11 @@
     const linkedCount = Array.isArray(s.linked_project_ids) ? s.linked_project_ids.length : 0;
     const extra = linkedCount > 0 ? ` +${linkedCount}` : '';
     const dot = sessionStatusDotHTML(s);
-    const unattIco = s.unattended_mode ? `<span class="sess-unatt-ico" title="Unattended Auto">${ico('moon', 12)}</span>` : '';
+    const unattIco = s.unattended_mode ? `<span class="sess-unatt-ico" title="${esc(tr('sidebar.unattended_title', 'Unattended Auto'))}">${ico('moon', 16)}</span>` : '';
     const draftBadge = hasDraft ? `<span class="sess-draft-badge">${esc(t('sidebar.draft_reply_badge'))}</span>` : '';
     const renaming = state.renamingSid === s.id;
     const titlePart = renaming
-      ? `<input type="text" class="sess-rename-in" id="inline-rename-in" value="${esc(s.title)}" aria-label="Rename session" />`
+      ? `<input type="text" class="sess-rename-in" id="inline-rename-in" value="${esc(s.title)}" aria-label="${esc(tr('sidebar.rename_aria', 'Rename session'))}" />`
       : `<span class="sess-title">${esc(s.title)}</span>`;
     const line1 = `<div class="sess-line1">${monogramHTML(s.monogram, tone)}${titlePart}${draftBadge}${unattIco}${dot}</div>`;
     const line2 = `<div class="sess-line2"><span>${esc(s.display_name)}${esc(extra)}</span><span>·</span><span>${esc(sessionSubText(s))}</span></div>`;
@@ -165,7 +165,7 @@
     const pinLabel = pinned ? t('sidebar.unpin_session') : t('sidebar.pin_session');
     const pinHTML = isArch
       ? ''
-      : `<button type="button" class="sess-pin-btn${pinned ? ' is-pinned' : ''}" data-action="toggle-pin-session" data-sid="${esc(s.id)}" aria-pressed="${pinned ? 'true' : 'false'}" aria-label="${esc(pinLabel)}" title="${esc(pinLabel)}">${ico(pinned ? 'pin-filled' : 'pin', 13)}</button>`;
+      : `<button type="button" class="sess-pin-btn${pinned ? ' is-pinned' : ''}" data-action="toggle-pin-session" data-sid="${esc(s.id)}" aria-pressed="${pinned ? 'true' : 'false'}" aria-label="${esc(pinLabel)}" title="${esc(pinLabel)}">${ico(pinned ? 'pin-filled' : 'pin', 16)}</button>`;
 
     return `<div class="sess-row${isAttnSection ? ' attn' : ''}${active ? ' active' : ''}${isArch ? ' archived' : ''}${pinned ? ' pinned' : ''}${hasDraft ? ' has-draft' : ''}" data-sid="${esc(s.id)}" data-accent="${tone}" data-ctx="session">${mainHTML}${pinHTML}</div>`;
   }
@@ -239,7 +239,7 @@
         <div class="sess-line1">${monogramHTML(mono, tone)}<span class="sess-title">${esc(title)}</span><span class="draft-badge">${esc(t('sidebar.draft_badge'))}</span></div>
         <div class="sess-line2"><span>${esc(projName)}</span><span>·</span><span>${esc(sub)}</span></div>
       </button>
-      <button type="button" class="close-btn sm draft-discard-btn" data-action="discard-draft" data-draft-id="${esc(d.id)}" aria-label="${esc(t('sidebar.discard_draft'))}" title="${esc(t('sidebar.discard_draft'))}">${ico('close-sm', 13)}</button>
+      <button type="button" class="close-btn sm draft-discard-btn" data-action="discard-draft" data-draft-id="${esc(d.id)}" aria-label="${esc(t('sidebar.discard_draft'))}" title="${esc(t('sidebar.discard_draft'))}">${ico('close-sm', 16)}</button>
     </div>`;
   }
 
@@ -362,15 +362,15 @@
             <input type="search" class="search-in" data-phone-search="1" placeholder="${esc(t('sidebar.search_sessions_placeholder'))}" aria-label="${esc(tr('sidebar.search_aria', 'Search sessions'))}" value="${esc(state.searchQuery)}" autocomplete="off" />
             ${clearBtn}
           </div>
-          <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="${esc(t('sidebar.new_session'))}">${ico('plus', 14)}<span>${esc(t('sidebar.new'))}</span>${ico('chevron-down', 12)}</button>
+          <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="${esc(t('sidebar.new_session'))}">${ico('plus', 14)}<span>${esc(t('sidebar.new'))}</span>${ico('chevron-down', 14)}</button>
         </div>
         <div class="sb-filter-row phone-sb-filter">
           <button type="button" class="filter-dropdown-btn" data-action="open-filter-menu" aria-label="${esc(t('sidebar.filter_project'))}" aria-haspopup="listbox" aria-expanded="false">
             <span class="filter-dropdown-left">${projectFilterLabelHTML()}</span>
-            ${ico('chevron-down', 13)}
+            ${ico('chevron-down', 14)}
           </button>
           <button type="button" class="proj-mgr-btn" data-action="open-projects-modal" aria-label="${esc(tr('projects.manage', 'Manage projects'))}" title="${esc(tr('projects.manage', 'Manage projects'))}">${ico('folder', 14)}</button>
-          <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="${esc(t('sidebar.toggle_flow_sessions'))}" title="${esc(t('sidebar.toggle_flow_sessions_title'))}">${ico('flow', 13)}<span>${esc(flowToggleLabel())}</span></button>
+          <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="${esc(t('sidebar.toggle_flow_sessions'))}" title="${esc(t('sidebar.toggle_flow_sessions_title'))}">${ico('flow', 16)}<span>${esc(flowToggleLabel())}</span></button>
         </div>
         <div class="sb-sections">${sectionsHTML}</div>`;
       setHTMLIfChanged(phoneHost, phoneHTML);
@@ -584,7 +584,7 @@
       if (isPhoneViewport()) AceLab.switchView('chat');
       const inp = el('chat-in');
       if (inp && typeof inp.focus === 'function') inp.focus();
-      showToast(projectID ? 'Draft scoped to project (lazy)' : 'Draft [GN] General created (lazy)');
+      showToast(projectID ? tr('sidebar.draft_scoped_toast', 'Draft scoped to project (lazy)') : tr('sidebar.draft_general_toast', 'Draft [GN] General created (lazy)'));
     }
   }
 
@@ -652,7 +652,7 @@
         AceLab.updateDraftStatusUI();
       }
     }
-    showToast('Draft discarded');
+    showToast(tr('sidebar.draft_discarded_toast', 'Draft discarded'));
   }
 
   function saveCurrentDraftExplicitly() {
@@ -660,11 +660,12 @@
     state.draft.explicitly_saved = true;
     AceLab.syncActiveComposerToState();
     AceLab.renderTimeline();
-    showToast('Saved to Drafts');
+    showToast(tr('sidebar.saved_drafts_toast', 'Saved to Drafts'));
   }
 
-  async function selectSession(sid) {
+  async function selectSession(sid, opts) {
     if (!sid) return;
+    const options = (opts && typeof opts === 'object') ? opts : {};
     const prevSid = state.currentSessionId;
     const switching = prevSid !== sid || Boolean(state.draft) || Boolean(state.currentSession && state.currentSession.id !== sid);
     AceLab.syncActiveComposerToState();
@@ -675,6 +676,16 @@
     }
     state.draft = null;
     state.currentSessionId = sid;
+    if (
+      !options.fromPopState &&
+      !options.skipHistory &&
+      !options.autoFallback &&
+      !options.fromBoot &&
+      typeof AceLab.syncRoute === 'function'
+    ) {
+      state.routeSessionId = sid;
+      AceLab.syncRoute({ view: 'chat', sessionId: sid, push: true });
+    }
     for (const k of Object.keys(state.liveTurns)) {
       if (k !== sid) delete state.liveTurns[k];
     }
@@ -1055,7 +1066,7 @@
       if (state.currentSessionId === sid && updated) {
         state.currentSession = updated;
       }
-      showToast(`Renamed to "${nextTitle}"`);
+      showToast(tr('sidebar.renamed_toast', 'Renamed to "{title}"', { title: nextTitle }));
       await AceLab.loadBootstrap(true);
       AceLab.renderHeader();
     } catch (err) {
@@ -1099,7 +1110,7 @@
         json: { primary_project_id: nextPrimary, linked_project_ids: linked }
       });
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-      showToast('Project links updated');
+      showToast(tr('sidebar.links_updated_toast', 'Project links updated'));
       await AceLab.loadBootstrap(true);
       if (state.currentSessionId === sess.id) await selectSession(sess.id);
     } catch (err) {
@@ -1304,7 +1315,7 @@
         if (typeof AceLab.renderComposerActions === 'function') {
           AceLab.renderComposerActions();
         }
-        showToast('Cancelling draft session…');
+        showToast(tr('sidebar.cancelling_draft_toast', 'Cancelling draft session…'));
       }
       return;
     }
@@ -1377,7 +1388,7 @@
       if (typeof AceLab.refreshWorkersPopover === 'function') {
         AceLab.refreshWorkersPopover();
       }
-      showToast('Session stopped');
+      showToast(tr('sidebar.session_stopped_toast', 'Session stopped'));
       await AceLab.loadBootstrap(true);
       if (state.currentSessionId === sid && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
         await AceLab.syncCurrentSessionState(sid, 'state_delta');
@@ -1499,7 +1510,7 @@
       if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
       if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
       renderSidebar();
-      showToast(`Stopped ${res.stopped_workers} worker(s)`);
+      showToast(tr('sidebar.stopped_workers_toast', 'Stopped {count} worker(s)', { count: res.stopped_workers }));
       await AceLab.loadBootstrap(true);
       if (state.currentSessionId && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
         await AceLab.syncCurrentSessionState(state.currentSessionId, 'state_delta');
@@ -1525,7 +1536,7 @@
       .then(() => {
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
         AceLab.closeModal();
-        showToast('Session deleted');
+        showToast(tr('sidebar.session_deleted_toast', 'Session deleted'));
         delete state.liveTurns[sid];
         AceLab.clearSessionComposerInput(sid);
         if (state.currentSessionId === sid) {
@@ -1596,7 +1607,7 @@
         json: { turn_seq: turn, mode }
       }).then((res) => {
         AceLab.closeModal();
-        showToast(`Rewind (${mode}) completed`);
+        showToast(tr('sidebar.rewind_completed_toast', 'Rewind ({mode}) completed', { mode }));
         const nextID = res && res.successor_session_id ? res.successor_session_id : state.currentSessionId;
         if (mode === 'both' && state.stoppedTurnSeqs && Object.prototype.hasOwnProperty.call(state.stoppedTurnSeqs, nextID)) {
           const clamped = Math.min(Number(state.stoppedTurnSeqs[nextID] || 0), Math.max(0, turn - 1));
@@ -1642,7 +1653,7 @@
       apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/handoff`, { method: 'POST', json: {} })
         .then((res) => {
           AceLab.closeModal();
-          showToast('Context handoff completed');
+          showToast(tr('sidebar.handoff_completed_toast', 'Context handoff completed', 'コンテキストの引き継ぎが完了しました'));
           return AceLab.loadBootstrap(true).then(() => selectSession(res.successor_session_id));
         })
         .catch((err) => showToast(err.message, true));

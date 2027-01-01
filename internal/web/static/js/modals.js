@@ -119,7 +119,7 @@
   async function refreshProjectsModalPreserveDraft() {
     if (state.modalKind !== 'projects') return;
     const draft = captureProjectsModalDraft();
-    await openModal('projects', { preserveDraft: draft });
+    await AceLab.openModal('projects', { preserveDraft: draft });
   }
 
   const VALID_FLOW_NODE_KINDS = new Set(['agent', 'exec', 'select']);
@@ -597,7 +597,7 @@
     if (!isOverride) return '';
     return `<div class="btn-row flow-json-override-bar">
       <span class="flow-json-override-badge">JSON Override Active</span>
-      <button type="button" class="btn ghost sm" id="flow-builder-reset-json-btn" data-action="flow-builder-reset-json">${ico('rewind', 13)}<span>Reset to Visual</span></button>
+      <button type="button" class="btn ghost sm" id="flow-builder-reset-json-btn" data-action="flow-builder-reset-json">${ico('rewind', 16)}<span>Reset to Visual</span></button>
     </div>`;
   }
 
@@ -605,11 +605,11 @@
     if (!flowBuilder) return '';
     const { run, existingNodes, existingEdges } = getFlowBuilderExistingGraph();
     if (flowBuilder.mode === 'add-nodes' && isFlowRunCancelled(run)) {
-      return 'Cannot add nodes to a cancelled flow run.';
+      return tr('modal.flow_cancelled', 'Cannot add nodes to a cancelled flow run', 'キャンセル済みのフロー実行にはノードを追加できません');
     }
     if (flowBuilder.jsonOverride) {
       const raw = String(flowBuilder.rawJSON || '').trim();
-      if (!raw) return 'Advanced JSON payload cannot be empty.';
+      if (!raw) return tr('modal.advanced_json_empty', 'Advanced JSON payload cannot be empty.', '詳細 JSON ペイロードが空です。');
       let parsed = null;
       try {
         parsed = JSON.parse(raw);
@@ -827,7 +827,7 @@
   function formatFlowPickerButtonInnerHTML(pickerKind, value) {
     const val = String(value === undefined || value === null ? '' : value).trim();
     if (pickerKind === 'primary-project' || pickerKind === 'primary_project' || pickerKind === 'project' || pickerKind === 'node-project') {
-      return `<span class="filter-dropdown-left">${formatProjectPickerLeftHTML(val)}</span>${ico('chevron-down', 13)}`;
+      return `<span class="filter-dropdown-left">${formatProjectPickerLeftHTML(val)}</span>${ico('chevron-down', 14)}`;
     }
     let list = FLOW_KIND_OPTIONS;
     let fallback = 'kind: agent';
@@ -840,7 +840,7 @@
     }
     const hit = list.find((o) => o.value === val);
     const label = hit ? hit.label : fallback;
-    return `<span class="filter-dropdown-left"><span>${esc(label)}</span></span>${ico('chevron-down', 13)}`;
+    return `<span class="filter-dropdown-left"><span>${esc(label)}</span></span>${ico('chevron-down', 14)}`;
   }
 
   function renderFlowPickerButtonHTML(opts) {
@@ -895,7 +895,7 @@
     const renderOption = (val, leftHTML, meta, selected) => `
       <button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="flow-builder-pick-option" data-picker-kind="${esc(pickerKind)}" data-node-idx="${esc(nodeIdxStr)}" data-value="${esc(val)}">
         <span class="menu-item-left">${leftHTML}</span>
-        <span class="menu-item-meta">${selected ? ico('check', 13) : esc(meta || '')}</span>
+        <span class="menu-item-meta">${selected ? ico('check', 16) : esc(meta || '')}</span>
       </button>`;
 
     if (isPrimaryProj || pickerKind === 'project' || pickerKind === 'node-project') {
@@ -1242,7 +1242,7 @@
         ? depCandidates.map((cand) => {
           const sel = depSet.has(cand.id);
           const depNodeIdxAttr = cand.nodeIndex !== undefined ? ` data-dep-node-index="${cand.nodeIndex}"` : '';
-          return `<button type="button" class="btn sm flow-dep-toggle${sel ? ' soft-aqua active' : ' ghost'}${cand.existing ? ' is-existing' : ''}" data-action="flow-builder-toggle-dep" data-node-index="${idx}" data-node-id="${esc(n.id)}" data-dep-id="${esc(cand.id)}"${depNodeIdxAttr} aria-pressed="${sel ? 'true' : 'false'}">${sel ? ico('check', 12) : ico('link', 12)}<span data-dep-label="${esc(cand.id)}">${esc(cand.label)}</span></button>`;
+          return `<button type="button" class="btn sm flow-dep-toggle${sel ? ' soft-aqua active' : ' ghost'}${cand.existing ? ' is-existing' : ''}" data-action="flow-builder-toggle-dep" data-node-index="${idx}" data-node-id="${esc(n.id)}" data-dep-id="${esc(cand.id)}"${depNodeIdxAttr} aria-pressed="${sel ? 'true' : 'false'}">${sel ? ico('check', 16) : ico('link', 16)}<span data-dep-label="${esc(cand.id)}">${esc(cand.label)}</span></button>`;
         }).join('')
         : `<span class="row-sub">No upstream nodes yet — add another node to wire dependencies.</span>`;
 
@@ -1255,7 +1255,7 @@
           <span class="flow-builder-wave-badge mono">Wave ${waveNum}</span>
           <input type="text" class="modal-input flow-builder-title-in" id="flow-builder-title-${idx}" data-fb-node="${idx}" data-fb-prop="title" value="${esc(n.title)}" placeholder="Node title…" aria-label="Node ${idx + 1} title" />
           <input type="text" class="modal-input mono flow-builder-id-in" id="flow-builder-id-${idx}" data-fb-node="${idx}" data-fb-prop="id" value="${esc(n.id)}" placeholder="node-id" aria-label="Node ${idx + 1} ID" />
-          ${canRemove ? `<button type="button" class="btn soft-red sm" data-action="flow-builder-remove-node" data-node-index="${idx}" data-node-id="${esc(n.id)}" aria-label="Remove node ${idx + 1}">${ico('trash', 13)}<span>${esc(tr('flow.modal_remove', 'Remove'))}</span></button>` : ''}
+          ${canRemove ? `<button type="button" class="btn soft-red sm" data-action="flow-builder-remove-node" data-node-index="${idx}" data-node-id="${esc(n.id)}" aria-label="Remove node ${idx + 1}">${ico('trash', 16)}<span>${esc(tr('flow.modal_remove', 'Remove'))}</span></button>` : ''}
         </div>
         <div class="flow-builder-row flow-builder-card-meta">
           ${kindBtnHTML}
@@ -1543,11 +1543,13 @@
   wireFlowBuilderEventsOnce();
 
   function modalCloseBtnHTML() {
-    return `<button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button>`;
+    return `<button type="button" class="close-btn" data-action="close-modal" aria-label="${esc(tr('modal.close_aria', 'Close modal', 'モーダルを閉じる'))}">${ico('close', 18)}</button>`;
   }
 
-  function closeModal() {
+  function closeModal(opts) {
     if (state.authRequired && state.modalKind === 'auth') return;
+    const closeOpts = (opts && typeof opts === 'object') ? opts : {};
+    const closedKind = state.modalKind || null;
     closeFlowPickerPopover(false);
     state.modalLoadSeq++;
     state.modalKind = null;
@@ -1568,6 +1570,13 @@
     state.modalPrevFocus = null;
     if (prev && typeof prev.focus === 'function') {
       try { prev.focus(); } catch (err) { /* ignore detached focus */ }
+    }
+    if (!closeOpts.fromPopState && closedKind) {
+      if (typeof AceLab.syncRoute === 'function') {
+        AceLab.syncRoute({ push: false, replace: true, modal: null });
+      } else if (typeof AceLab.onOverlayClosed === 'function') {
+        AceLab.onOverlayClosed('modal');
+      }
     }
   }
 
@@ -1840,7 +1849,7 @@
       return `<div class="modal-title" id="modal-title-heading"><span class="auth-brand-row"><span class="brand-logo">${ico('ace-logo', 20)}</span><span>${esc(tr('auth.title', 'Sign In Required'))}</span></span></div>
       <div class="row-sub">${esc(tr('auth.desc', 'Sign in to Ace Lab with a registered passkey or access token.'))}</div>
       ${passkeyBlock}
-      <input type="password" class="modal-input" id="auth-token-in" placeholder="${esc(tr('auth.token_placeholder', 'Access token…'))}" aria-label="Access token" autocomplete="current-password" />
+      <input type="password" class="modal-input" id="auth-token-in" placeholder="${esc(tr('auth.token_placeholder', 'Access token…'))}" aria-label="${esc(tr('modal.access_token_aria', 'Access token', 'アクセストークン'))}" autocomplete="current-password" />
       <div class="row-sub modal-error" id="auth-error" role="alert"></div>
       <div class="btn-row modal-foot"><button type="button" class="btn ${showPasskey ? 'ghost' : 'primary'}" id="auth-submit-btn" data-action="submit-auth-token">${esc(tr('auth.signin', 'Sign in'))}</button></div>`;
     },
@@ -1887,7 +1896,7 @@
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-behavior"><span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('palette.settings_behavior', 'Settings: Chat & Behavior'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-runtime"><span class="menu-item-left">${ico('settings', 15)}<span>${esc(tr('palette.settings_runtime', 'Settings: Runtime'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="models"><span class="menu-item-left">${ico('sparkles', 15)}<span>${esc(tr('palette.switch_model', 'Switch Model Profile'))}</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 13)}<span>${esc(tr('palette.manage_workers', 'Manage Active Workers'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 16)}<span>${esc(tr('palette.manage_workers', 'Manage Active Workers'))}</span></span></button>
         <div class="menu-sep"></div>
         <div class="menu-section-label">${esc(tr('palette.drafts_sessions', 'DRAFTS & SESSIONS'))}</div>
         <div id="palette-sessions">${draftsHTML}${sessHTML}</div>`;
@@ -2056,8 +2065,8 @@
               ${linksHTML}
             </div>
             <div class="btn-row">
-              <button type="button" class="btn ghost sm" data-action="toggle-project-links" data-project-id="${esc(p.id)}" aria-expanded="${isEditingLinks ? 'true' : 'false'}">${ico('link', 13)}<span>${esc(tr('projects.links_btn', 'Links'))}</span></button>
-              <button type="button" class="btn soft-red sm" data-action="delete-project" data-project-id="${esc(p.id)}" data-armed="0">${ico('trash', 13)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span></button>
+              <button type="button" class="btn ghost sm" data-action="toggle-project-links" data-project-id="${esc(p.id)}" aria-expanded="${isEditingLinks ? 'true' : 'false'}">${ico('link', 16)}<span>${esc(tr('projects.links_btn', 'Links'))}</span></button>
+              <button type="button" class="btn soft-red sm" data-action="delete-project" data-project-id="${esc(p.id)}" data-armed="0">${ico('trash', 16)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span></button>
             </div>
           </div>${editLinksPanel}`;
         }).join('')
@@ -2134,8 +2143,10 @@
 
   async function openModal(kind, extra) {
     closeFlowPickerPopover(false);
-    const seq = ++state.modalLoadSeq;
-    if (!state.modalKind && document.activeElement) {
+    const openOpts = (extra && typeof extra === 'object') ? extra : {};
+    const prevModalKind = state.modalKind;
+    const shouldPushRoute = !openOpts.fromPopState && kind !== 'auth' && prevModalKind !== kind && typeof AceLab.syncRoute === 'function';
+    if (!prevModalKind && document.activeElement) {
       state.modalPrevFocus = document.activeElement;
     }
     if (kind !== 'projects') {
@@ -2144,6 +2155,11 @@
     state.modalKind = kind;
     state.modalExtra = extra || null;
     state.stopAllToken = null;
+    if (shouldPushRoute) {
+      // modalKind is already assigned so syncRoute/routeFromState agree with ?modal=.
+      AceLab.syncRoute({ push: true, modal: kind });
+    }
+    const seq = ++state.modalLoadSeq;
     const box = el('modal-box');
     const backdrop = el('modal-backdrop');
     if (!box || !backdrop) return;
@@ -2236,7 +2252,7 @@
       const errNode = el('auth-error');
       const token = inp ? inp.value.trim() : '';
       if (!token) {
-        if (errNode) errNode.textContent = 'Access token is required.';
+        if (errNode) errNode.textContent = tr('modal.auth_token_required', 'Access token is required.', 'アクセストークンが必要です。');
         return;
       }
       if (errNode) errNode.textContent = '';
@@ -2257,8 +2273,9 @@
         }
         AceLab.connectWS();
       }).catch((err) => {
-        if (errNode) errNode.textContent = err.message || 'Authentication failed';
-        showToast(err.message || 'Authentication failed', true);
+        const authFailMsg = err.message || tr('modal.auth_failed', 'Authentication failed', '認証に失敗しました');
+        if (errNode) errNode.textContent = authFailMsg;
+        showToast(authFailMsg, true);
       });
     },
     'open-flow-create': (target) => {
@@ -2269,23 +2286,23 @@
       };
       if (ds.projectId) extra.projectId = ds.projectId;
       if (ds.preset) extra.preset = ds.preset;
-      openModal('flow-create', extra).catch((err) => showToast(err.message, true));
+      AceLab.openModal('flow-create', extra).catch((err) => showToast(err.message, true));
     },
     'open-flow-add-node': (target) => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       const ds = (target && target.dataset) || {};
       const runId = String(ds.runId || state.focusedRunId || state.selectedRunId || state.currentFlowId || '').trim();
       if (!runId) {
-        showToast('Select a flow run first', true);
+        showToast(tr('modal.select_flow_run_first', 'Select a flow run first', '先にフロー実行を選択してください'), true);
         return;
       }
       const existingRun = findFlowRunById(runId);
       if (isFlowRunCancelled(existingRun)) {
-        showToast('Cannot add nodes to a cancelled flow run', true);
+        showToast(tr('modal.flow_cancelled', 'Cannot add nodes to a cancelled flow run', 'キャンセル済みのフロー実行にはノードを追加できません'), true);
         return;
       }
       const parentNodeId = String(ds.parentNodeId || ds.nodeId || '').trim();
-      openModal('flow-create', {
+      AceLab.openModal('flow-create', {
         mode: 'add-nodes',
         runId,
         parentNodeId: parentNodeId || null,
@@ -2576,7 +2593,7 @@
     },
     'open-projects-modal': () => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      openModal('projects').catch((err) => showToast(err.message, true));
+      AceLab.openModal('projects').catch((err) => showToast(err.message, true));
     },
     'modal-seg-select': (target) => {
       const targetId = String((target && target.dataset && target.dataset.targetId) || '').trim();
@@ -2589,7 +2606,7 @@
     'rewind-select-turn': (target) => {
       const turn = Number((target && target.dataset && target.dataset.turn) || 0);
       if (!(turn > 0)) return;
-      openModal('rewind', { turnSeq: turn }).catch((err) => showToast(err.message, true));
+      AceLab.openModal('rewind', { turnSeq: turn }).catch((err) => showToast(err.message, true));
     },
     'submit-create-project': () => {
       if (creatingProject) return;
@@ -2651,7 +2668,7 @@
           AceLab.renderSettingsView();
         }
         showToast(tr('projects.added_toast', 'Project added'));
-        openModal('projects').catch((err) => showToast(err.message, true));
+        AceLab.openModal('projects').catch((err) => showToast(err.message, true));
       }).catch((err) => {
         const msg = (err && err.message) || tr('projects.add_error', 'Failed to add project');
         if (errNode) errNode.textContent = msg;
@@ -2668,7 +2685,7 @@
       if (state.modalKind === 'projects') {
         refreshProjectsModalPreserveDraft().catch((err) => showToast(err.message, true));
       } else {
-        openModal('projects').catch((err) => showToast(err.message, true));
+        AceLab.openModal('projects').catch((err) => showToast(err.message, true));
       }
     },
     'save-project-links': (target) => {
@@ -2723,7 +2740,7 @@
       if (!projectID) return;
       if (target.dataset.armed !== '1') {
         target.dataset.armed = '1';
-        target.innerHTML = `${ico('trash', 13)}<span>${esc(tr('projects.delete_confirm', 'Confirm?'))}</span>`;
+        target.innerHTML = `${ico('trash', 16)}<span>${esc(tr('projects.delete_confirm', 'Confirm?'))}</span>`;
         return;
       }
       if (deletingProjects.has(projectID)) return;
@@ -2773,7 +2790,7 @@
         }
       }).catch((err) => {
         target.dataset.armed = '0';
-        target.innerHTML = `${ico('trash', 13)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span>`;
+        target.innerHTML = `${ico('trash', 16)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span>`;
         const msg = (err && err.message) || tr('projects.delete_error', 'Failed to delete project');
         if (errNode) errNode.textContent = msg;
         showToast(msg, true);
@@ -2788,13 +2805,13 @@
         closeModal();
         AceLab.openNewDropdown(el('new-session-btn'));
       } else if (cmd === 'projects') {
-        openModal('projects').catch((err) => showToast(err.message, true));
+        AceLab.openModal('projects').catch((err) => showToast(err.message, true));
       } else if (cmd === 'files') {
         closeModal();
         AceLab.switchView('chat');
         if (typeof AceLab.browseSessionDir === 'function') AceLab.browseSessionDir('', state.fileRootId);
       } else if (cmd === 'new-flow') {
-        openModal('flow-create', { mode: 'create', sourceView: state.view || 'chat' }).catch((err) => showToast(err.message, true));
+        AceLab.openModal('flow-create', { mode: 'create', sourceView: state.view || 'chat' }).catch((err) => showToast(err.message, true));
       } else if (cmd === 'flow') {
         closeModal();
         AceLab.switchView('flow');

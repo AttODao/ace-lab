@@ -132,19 +132,27 @@
     return 'en';
   }
 
-  function tr(key, fallback, vars) {
+  function applyVars(template, vars) {
+    const base = String(template === null || template === undefined ? '' : template);
+    if (!vars || typeof vars !== 'object') return base;
+    return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+      Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+        ? String(vars[name])
+        : match
+    ));
+  }
+
+  // tr(key, en, ja|vars, vars?) — AceLab.t first, then locale-aware inline fallback.
+  function tr(key, en, jaOrVars, maybeVars) {
+    const hasJa = typeof jaOrVars === 'string';
+    const ja = hasJa ? jaOrVars : undefined;
+    const vars = hasJa ? maybeVars : jaOrVars;
     const fn = typeof AceLab.t === 'function' ? AceLab.t : null;
     const val = fn ? fn(key, vars) : key;
     if (val && val !== key) return val;
-    const base = fallback !== undefined ? String(fallback) : String(key);
-    if (vars && typeof vars === 'object') {
-      return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
-        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
-          ? String(vars[name])
-          : match
-      ));
-    }
-    return base;
+    const loc = currentUILang();
+    const base = (loc === 'ja' && ja) ? ja : (en !== undefined ? String(en) : String(key));
+    return applyVars(base, vars);
   }
 
   function localizedStatus(st) {
@@ -799,7 +807,7 @@
       <pre class="task-log-pre swarm-member-preview" data-member-slot="preview"${vm.previewText ? '' : ' hidden'}>${vm.previewText ? esc(vm.previewText) : ''}</pre>
       <div class="lint-callout err" data-member-slot="error"${vm.errorText ? '' : ' hidden'}>${vm.errorText ? esc(vm.errorText) : ''}</div>
       <div class="btn-row" data-member-slot="actions"${vm.showCancel ? '' : ' hidden'}>
-        <button type="button" class="btn soft-red sm" data-action="swarm-cancel-member" data-member-slot="cancel-btn" data-run-id="${esc(vm.runId)}" data-member-id="${esc(vm.memberId)}">${ico('stop', 12)}<span data-member-slot="cancel-label">${esc(vm.cancelLabel)}</span></button>
+        <button type="button" class="btn soft-red sm" data-action="swarm-cancel-member" data-member-slot="cancel-btn" data-run-id="${esc(vm.runId)}" data-member-id="${esc(vm.memberId)}">${ico('stop', 16)}<span data-member-slot="cancel-label">${esc(vm.cancelLabel)}</span></button>
       </div>
     </div>`;
   }
@@ -876,7 +884,7 @@
     cancelBtn.dataset.memberSlot = 'cancel-btn';
     cancelBtn.dataset.runId = vm.runId;
     cancelBtn.dataset.memberId = vm.memberId;
-    cancelBtn.innerHTML = `${ico('stop', 12)}<span data-member-slot="cancel-label">${esc(vm.cancelLabel)}</span>`;
+    cancelBtn.innerHTML = `${ico('stop', 16)}<span data-member-slot="cancel-label">${esc(vm.cancelLabel)}</span>`;
     actionsDiv.appendChild(cancelBtn);
 
     card.appendChild(top);
@@ -979,101 +987,157 @@
     }
   }
 
-  function buildRunPillViewModel(r, selectedId) {
-    const isSel = r.id === selectedId;
+  function buildSwarmHistoryItemViewModel(r, selectedId) {
+    const isSel = String(r.id || '') === String(selectedId || '');
     const active = isActiveSwarmStatus(r.status);
     const total = Number(r.member_count || 0);
     const done = Number(r.done_count || 0);
     return {
       runId: String(r.id || ''),
       isSel,
-      btnCls: `filter-pill swarm-run-pill${isSel ? ' active' : ''}`,
       dotCls: `sdot ${statusDotTone(r.status)}${active ? ' pulse' : ''}`,
       title: String(r.title || r.id || ''),
+      kindLabel: localizedPresetKind(r.preset, r.kind),
       progress: total > 0 ? `${done}/${total}` : localizedStatus(r.status)
     };
   }
 
-  function renderRunPillHTML(r, selectedId) {
-    const vm = buildRunPillViewModel(r, selectedId);
-    return `<button type="button" class="${esc(vm.btnCls)}" data-action="swarm-select-run" data-run-id="${esc(vm.runId)}" aria-pressed="${vm.isSel ? 'true' : 'false'}">
-      <i class="${esc(vm.dotCls)}" data-pill-slot="dot"></i>
-      <span data-pill-slot="title">${esc(vm.title)}</span>
-      <span class="meta-mono tabular" data-pill-slot="progress">${esc(vm.progress)}</span>
+  function renderSwarmHistoryItemHTML(r, selectedId) {
+    const vm = buildSwarmHistoryItemViewModel(r, selectedId);
+    const kindHTML = vm.kindLabel
+      ? `<span class="ops-badge ops-badge-neutral" data-history-slot="kind">${esc(vm.kindLabel)}</span>`
+      : '';
+    return `<button type="button" class="menu-item swarm-history-item" role="menuitemradio" aria-checked="${vm.isSel ? 'true' : 'false'}" data-action="swarm-select-run" data-run-id="${esc(vm.runId)}">
+      <span class="menu-item-left">
+        <i class="${esc(vm.dotCls)}" data-history-slot="dot"></i>
+        <span class="swarm-history-item-title" data-history-slot="title">${esc(vm.title)}</span>
+        ${kindHTML}
+      </span>
+      <span class="menu-item-meta tabular" data-history-slot="progress">${esc(vm.progress)}</span>
+      ${vm.isSel ? `<span class="menu-badge-ok" data-history-slot="check">${ico('check', 16)}</span>` : ''}
     </button>`;
   }
 
-  function createRunPillElement(vm) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = vm.btnCls;
-    btn.dataset.action = 'swarm-select-run';
-    btn.dataset.runId = vm.runId;
-    btn.setAttribute('aria-pressed', vm.isSel ? 'true' : 'false');
-
-    const dot = document.createElement('i');
-    dot.className = vm.dotCls;
-    dot.dataset.pillSlot = 'dot';
-
-    const titleSpan = document.createElement('span');
-    titleSpan.dataset.pillSlot = 'title';
-    titleSpan.textContent = vm.title;
-
-    const progSpan = document.createElement('span');
-    progSpan.className = 'meta-mono tabular';
-    progSpan.dataset.pillSlot = 'progress';
-    progSpan.textContent = vm.progress;
-
-    btn.appendChild(dot);
-    btn.appendChild(titleSpan);
-    btn.appendChild(progSpan);
-    return btn;
+  function buildSwarmHistoryMenuHTML(s) {
+    const runs = (Array.isArray(s.swarms) ? s.swarms : []).filter((r) => r && r.id);
+    const selectedId = s.currentSwarmId || (runs[0] && runs[0].id) || null;
+    const label = tr('swarm.history_label', 'Swarm runs', 'スウォーム実行');
+    const headHTML = `<div class="menu-section-label"><span data-history-slot="label">${esc(label)}</span> · <span class="tabular" data-history-slot="count">${runs.length}</span></div>`;
+    if (runs.length === 0) {
+      return `${headHTML}<div class="sb-empty">${esc(tr(
+        'swarm.empty',
+        'No swarm runs yet. Start a read-only swarm from Chat to inspect parallel lenses and consensus findings.',
+        'スウォーム実行はまだありません。チャットから読み取り専用スウォームを開始すると、並列レンズと合意所見を確認できます。'
+      ))}</div>`;
+    }
+    return headHTML + runs.map((r) => renderSwarmHistoryItemHTML(r, selectedId)).join('');
   }
 
-  function patchRunPillElement(btn, vm) {
-    if (!btn) return;
-    setClassIfChanged(btn, vm.btnCls);
-    setDataIfChanged(btn, 'runId', vm.runId);
-    setAttrIfChanged(btn, 'aria-pressed', vm.isSel ? 'true' : 'false');
-    setClassIfChanged(btn.querySelector('[data-pill-slot="dot"]'), vm.dotCls);
-    setTextIfChanged(btn.querySelector('[data-pill-slot="title"]'), vm.title);
-    setTextIfChanged(btn.querySelector('[data-pill-slot="progress"]'), vm.progress);
+  function openSwarmHistoryMenu(anchorEl) {
+    const anchor = anchorEl || el('swarm-history-btn');
+    if (typeof AceLab.openPopover !== 'function') return;
+    const s = getState();
+    AceLab.openPopover('swarm-history', buildSwarmHistoryMenuHTML(s), {
+      anchorEl: anchor,
+      placement: 'bottom-start',
+      width: 360,
+      role: 'menu'
+    });
   }
 
-  function reconcileRunPills(pillsEl, runs, selectedId) {
-    if (!pillsEl) return;
-    const validRuns = runs.filter((r) => r && r.id);
-    setHiddenIfChanged(pillsEl, validRuns.length === 0);
+  function swarmHistoryRuns(s) {
+    return (Array.isArray(s.swarms) ? s.swarms : []).filter((r) => r && r.id);
+  }
 
-    const existingById = new Map();
-    const existingChildren = Array.from(pillsEl.children || []);
-    for (let i = 0; i < existingChildren.length; i++) {
-      const child = existingChildren[i];
-      if (!child || !child.dataset || !child.dataset.runId) continue;
-      existingById.set(String(child.dataset.runId), child);
+  function swarmHistorySelectedId(s, runs) {
+    return s.currentSwarmId || (runs[0] && runs[0].id) || null;
+  }
+
+  function findSwarmHistoryItem(host, runId) {
+    if (!host || typeof host.querySelector !== 'function') return null;
+    const escapedId = String(runId || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    try {
+      return host.querySelector(`.swarm-history-item[data-run-id="${escapedId}"]`);
+    } catch (err) {
+      return null;
     }
+  }
 
-    const keepIds = new Set(validRuns.map((r) => String(r.id)));
-    for (let i = 0; i < existingChildren.length; i++) {
-      const child = existingChildren[i];
-      const rid = child && child.dataset ? String(child.dataset.runId || '') : '';
-      if (!keepIds.has(rid) && typeof pillsEl.removeChild === 'function') {
-        pillsEl.removeChild(child);
+  // Patch a single history menu row in place: status dot, title, kind badge,
+  // progress/meta, aria-checked and the active check icon. Returns false when the
+  // row shape changed enough to require a rebuild.
+  function patchSwarmHistoryItemInPlace(item, r, selectedId) {
+    if (!item || typeof item.querySelector !== 'function') return false;
+    const vm = buildSwarmHistoryItemViewModel(r, selectedId);
+    const dotEl = item.querySelector('[data-history-slot="dot"]');
+    const titleEl = item.querySelector('[data-history-slot="title"]');
+    const progressEl = item.querySelector('[data-history-slot="progress"]');
+    const kindEl = item.querySelector('[data-history-slot="kind"]');
+    const checkEl = item.querySelector('[data-history-slot="check"]');
+    if (!dotEl || !titleEl || !progressEl) return false;
+    if (vm.kindLabel && !kindEl) return false;
+    if (vm.isSel && !checkEl) return false;
+    const nextChecked = vm.isSel ? 'true' : 'false';
+    if (item.getAttribute('aria-checked') !== nextChecked) item.setAttribute('aria-checked', nextChecked);
+    if (dotEl.className !== vm.dotCls) dotEl.className = vm.dotCls;
+    setTextIfChanged(titleEl, vm.title);
+    setTextIfChanged(progressEl, vm.progress);
+    if (kindEl) {
+      if (vm.kindLabel) setTextIfChanged(kindEl, vm.kindLabel);
+      else if (kindEl.parentNode && typeof kindEl.parentNode.removeChild === 'function') kindEl.parentNode.removeChild(kindEl);
+    }
+    if (checkEl) {
+      if (!vm.isSel && checkEl.parentNode && typeof checkEl.parentNode.removeChild === 'function') {
+        checkEl.parentNode.removeChild(checkEl);
+      } else if (vm.isSel) {
+        setHTML(checkEl, ico('check', 16));
       }
     }
+    return true;
+  }
 
-    for (let i = 0; i < validRuns.length; i++) {
-      const vm = buildRunPillViewModel(validRuns[i], selectedId);
-      let btn = existingById.get(vm.runId) || null;
-      if (btn) {
-        patchRunPillElement(btn, vm);
-      } else {
-        btn = createRunPillElement(vm);
+  // Live no-flicker patch: refresh an open history menu in place (no close, no focus steal).
+  function refreshSwarmHistoryMenuIfOpen() {
+    const s = getState();
+    if (!s.popover || s.popover.kind !== 'swarm-history') return;
+    const host = el('popover-host');
+    if (!host || host.hidden) return;
+    const runs = swarmHistoryRuns(s);
+    const selectedId = swarmHistorySelectedId(s, runs);
+    const activeEl = (typeof document !== 'undefined' && document) ? document.activeElement : null;
+    const focusedInside = Boolean(activeEl && host.contains && host.contains(activeEl));
+    const focusRunId = focusedInside && activeEl.dataset ? String(activeEl.dataset.runId || '') : '';
+    const prevScrollTop = Number(host.scrollTop || 0);
+    const existingItems = typeof host.querySelectorAll === 'function'
+      ? Array.from(host.querySelectorAll('.swarm-history-item'))
+      : [];
+    const existingIds = existingItems.map((n) => String((n.dataset && n.dataset.runId) || ''));
+    const nextIds = runs.map((r) => String(r.id || ''));
+    const sameOrder = existingIds.length === nextIds.length && existingIds.every((id, i) => id === nextIds[i]);
+    const labelEl = typeof host.querySelector === 'function' ? host.querySelector('[data-history-slot="label"]') : null;
+    const localeLabelChanged = Boolean(
+      labelEl && labelEl.textContent !== tr('swarm.history_label', 'Swarm runs', 'スウォーム実行')
+    );
+    if (sameOrder && nextIds.length > 0 && !localeLabelChanged) {
+      let patchedAll = true;
+      for (let i = 0; i < runs.length; i++) {
+        if (!patchSwarmHistoryItemInPlace(existingItems[i], runs[i], selectedId)) {
+          patchedAll = false;
+          break;
+        }
       }
-      const curAtIdx = pillsEl.children && pillsEl.children[i] ? pillsEl.children[i] : null;
-      if (curAtIdx !== btn && typeof pillsEl.insertBefore === 'function') {
-        pillsEl.insertBefore(btn, curAtIdx);
+      if (patchedAll) {
+        const countEl = typeof host.querySelector === 'function' ? host.querySelector('[data-history-slot="count"]') : null;
+        if (countEl) setTextIfChanged(countEl, String(runs.length));
+        return;
       }
+    }
+    // Run IDs changed (or the empty state): rebuild and restore scroll + focus.
+    setHTML(host, buildSwarmHistoryMenuHTML(s));
+    if (typeof host.scrollTop === 'number' && prevScrollTop > 0) host.scrollTop = prevScrollTop;
+    if (focusRunId) {
+      const next = findSwarmHistoryItem(host, focusRunId);
+      if (next && !next.disabled && typeof next.focus === 'function') next.focus();
     }
   }
 
@@ -1349,10 +1413,7 @@
     const selectedRun = vm.selectedRun;
     const runId = selectedRun ? String(selectedRun.id || '') : '';
     const validRuns = (vm.runs || []).filter((r) => r && r.id);
-    const pillsInnerHTML = selectedRun
-      ? validRuns.map((r) => renderRunPillHTML(r, selectedRun.id)).join('')
-      : '';
-    const hasPills = Boolean(selectedRun && validRuns.length > 0);
+    const hasRuns = validRuns.length > 0;
     const hasMembers = Boolean(selectedRun && vm.rawMembers.length > 0);
     const membersCardsHTML = hasMembers
       ? vm.rawMembers.map((m) => renderMemberCard(selectedRun, m, vm.runActive)).join('')
@@ -1369,33 +1430,25 @@
           <div class="page-subtitle">${esc(tr('swarm.subtitle', 'Parallel read-only lens execution, live progress, and verified consensus findings.'))}</div>
         </div>
         <div class="page-head-actions">
-          <button type="button" class="btn ghost sm" data-action="swarm-refresh">${ico('refresh', 14)}<span>${esc(tr('swarm.refresh', 'Refresh'))}</span></button>
+          <button type="button" id="swarm-history-btn" class="filter-dropdown-btn swarm-history-trigger" data-action="open-swarm-history-menu" aria-haspopup="menu" aria-expanded="false" data-swarm-slot="history-btn" aria-label="${esc(tr('swarm.history_label', 'Swarm runs', 'スウォーム実行'))}"${hasRuns ? '' : ' hidden'}>
+            <i class="${esc(selectedRun ? vm.selDotCls : 'sdot muted')}" data-swarm-slot="runs-selected-dot"></i>
+            <span class="swarm-history-title" data-swarm-slot="runs-selected-title">${esc(selectedRun ? vm.selTitle : '')}</span>
+            <span class="meta-mono tabular" data-swarm-slot="runs-selected-progress">${esc(selectedRun ? vm.selProgress : '')}</span>
+            <span class="swarm-history-count tabular" data-swarm-slot="runs-count">${validRuns.length}</span>
+            <span class="swarm-history-chevron" aria-hidden="true">${ico('chevron-down', 16)}</span>
+          </button>
+          <button type="button" class="btn ghost sm" data-action="swarm-refresh">${ico('refresh', 16)}<span>${esc(tr('swarm.refresh', 'Refresh', '再読み込み'))}</span></button>
         </div>
       </div>
-      <div class="surface-list" data-swarm-slot="empty"${selectedRun ? ' hidden' : ''}><div class="surface-empty">${esc(tr('swarm.empty', 'No swarm runs yet. Start a read-only swarm from Chat to inspect parallel lenses and consensus findings.'))}</div></div>
+      <div class="surface-list" data-swarm-slot="empty"${selectedRun ? ' hidden' : ''}><div class="surface-empty">${esc(tr('swarm.empty', 'No swarm runs yet. Start a read-only swarm from Chat to inspect parallel lenses and consensus findings.', 'スウォーム実行はまだありません。チャットから読み取り専用スウォームを開始すると、並列レンズと合意所見を確認できます。'))}</div></div>
       <div class="swarm-view-body" data-swarm-slot="body"${selectedRun ? '' : ' hidden'}>
-        <details class="swarm-details swarm-runs-details inline-form-card" data-swarm-details="runs" data-swarm-slot="runs-details"${openDetails && openDetails.has('runs') ? ' open' : ''}${hasPills ? '' : ' hidden'}>
-          <summary class="section-head swarm-runs-summary">
-            <span class="swarm-runs-summary-left">
-              <span class="swarm-runs-chevron" aria-hidden="true">${ico('chevron-right', 14)}</span>
-              <span>${esc(tr('swarm.runs_list_title', 'Swarm Runs'))}</span>
-              <span class="swarm-runs-selected" data-swarm-slot="runs-selected"${selectedRun ? '' : ' hidden'}>
-                <i class="${esc(selectedRun ? vm.selDotCls : 'sdot muted')}" data-swarm-slot="runs-selected-dot"></i>
-                <span class="swarm-runs-selected-title" data-swarm-slot="runs-selected-title">${esc(selectedRun ? vm.selTitle : '')}</span>
-                <span class="meta-mono tabular" data-swarm-slot="runs-selected-progress">${esc(selectedRun ? vm.selProgress : '')}</span>
-              </span>
-            </span>
-            <span class="section-meta tabular" data-swarm-slot="runs-count">${validRuns.length}</span>
-          </summary>
-          <div class="filter-pills swarm-run-pills" role="list" aria-label="${esc(tr('swarm.runs_aria', 'Swarm runs'))}" data-swarm-slot="run-pills"${hasPills ? '' : ' hidden'}>${pillsInnerHTML}</div>
-        </details>
         <div class="swarm-run-header inline-form-card" data-swarm-slot="run-header" data-run-id="${esc(runId)}">
           <div class="surface-row-top">
             <div class="surface-row-title" data-swarm-slot="run-title-row">${selectedRun ? vm.titleRowHTML : ''}</div>
             <div class="btn-row" data-swarm-slot="run-actions">
-              <button type="button" class="btn ghost sm" data-action="swarm-open-session" data-swarm-btn="origin" data-sid="${esc(selectedRun ? vm.originSessionId : '')}"${selectedRun && vm.originSessionId ? '' : ' hidden'}>${ico('chat', 13)}<span>${esc(tr('swarm.origin_chat', 'Origin Chat'))}</span></button>
-              <button type="button" class="btn soft-red sm" data-action="swarm-cancel-run" data-swarm-btn="cancel" data-run-id="${esc(runId)}"${selectedRun && vm.runActive ? '' : ' hidden'}>${ico('stop', 12)}<span>${esc(tr('swarm.cancel', 'Cancel'))}</span></button>
-              <button type="button" class="btn ghost sm" data-action="swarm-delete-run" data-swarm-btn="delete" data-run-id="${esc(runId)}">${ico('trash', 13)}<span>${esc(tr('swarm.delete', 'Delete'))}</span></button>
+              <button type="button" class="btn ghost sm" data-action="swarm-open-session" data-swarm-btn="origin" data-sid="${esc(selectedRun ? vm.originSessionId : '')}"${selectedRun && vm.originSessionId ? '' : ' hidden'}>${ico('chat', 16)}<span>${esc(tr('swarm.origin_chat', 'Origin Chat', '元のチャット'))}</span></button>
+              <button type="button" class="btn soft-red sm" data-action="swarm-cancel-run" data-swarm-btn="cancel" data-run-id="${esc(runId)}"${selectedRun && vm.runActive ? '' : ' hidden'}>${ico('stop', 16)}<span>${esc(tr('swarm.cancel', 'Cancel', '中止'))}</span></button>
+              <button type="button" class="btn ghost sm" data-action="swarm-delete-run" data-swarm-btn="delete" data-run-id="${esc(runId)}">${ico('trash', 16)}<span>${esc(tr('swarm.delete', 'Delete', '削除'))}</span></button>
             </div>
           </div>
           <div class="surface-row-desc" data-swarm-slot="run-goal"${selectedRun && vm.goalText ? '' : ' hidden'}>${selectedRun && vm.goalText ? esc(vm.goalText) : ''}</div>
@@ -1407,7 +1460,7 @@
           <div class="lint-callout err" role="alert" data-swarm-slot="run-error"${selectedRun && vm.errorText ? '' : ' hidden'}>${selectedRun && vm.errorText ? esc(vm.errorText) : ''}</div>
           <div class="swarm-steer-bar" data-swarm-slot="steer-bar"${selectedRun && vm.runActive ? '' : ' hidden'}>
             <input type="text" class="field-input" id="swarm-steer-in" data-run-id="${esc(runId)}" placeholder="${esc(tr('swarm.steer_placeholder', 'Steer active swarm members…'))}" aria-label="${esc(tr('swarm.steer_aria', 'Steer active swarm members'))}" />
-            <button type="button" class="btn soft-aqua sm" data-action="swarm-steer-run" data-swarm-btn="steer" data-run-id="${esc(runId)}">${ico('zap', 13)}<span>${esc(tr('swarm.steer', 'Steer'))}</span></button>
+            <button type="button" class="btn soft-aqua sm" data-action="swarm-steer-run" data-swarm-btn="steer" data-run-id="${esc(runId)}">${ico('zap', 16)}<span>${esc(tr('swarm.steer', 'Steer', '指示を送る'))}</span></button>
           </div>
         </div>
         <div class="swarm-drift-banner lint-callout" role="alert" data-swarm-slot="drift-banner"${selectedRun && vm.driftVisible ? '' : ' hidden'}>${selectedRun ? vm.driftInnerHTML : ''}</div>
@@ -1449,6 +1502,9 @@
     if (!vm.selectedRun) {
       setHiddenIfChanged(emptyEl, false);
       setHiddenIfChanged(bodyEl, true);
+      setHiddenIfChanged(host.querySelector('[data-swarm-slot="history-btn"]'), true);
+      setTextIfChanged(host.querySelector('[data-swarm-slot="runs-count"]'), '0');
+      refreshSwarmHistoryMenuIfOpen();
       return;
     }
     setHiddenIfChanged(emptyEl, true);
@@ -1456,13 +1512,12 @@
 
     const run = vm.selectedRun;
     const validRunsCount = (vm.runs || []).filter((r) => r && r.id).length;
-    setHiddenIfChanged(host.querySelector('[data-swarm-slot="runs-details"]'), validRunsCount === 0);
-    setHiddenIfChanged(host.querySelector('[data-swarm-slot="runs-selected"]'), false);
+    setHiddenIfChanged(host.querySelector('[data-swarm-slot="history-btn"]'), validRunsCount === 0);
     setClassIfChanged(host.querySelector('[data-swarm-slot="runs-selected-dot"]'), vm.selDotCls);
     setTextIfChanged(host.querySelector('[data-swarm-slot="runs-selected-title"]'), vm.selTitle);
     setTextIfChanged(host.querySelector('[data-swarm-slot="runs-selected-progress"]'), vm.selProgress);
     setTextIfChanged(host.querySelector('[data-swarm-slot="runs-count"]'), String(validRunsCount));
-    reconcileRunPills(host.querySelector('[data-swarm-slot="run-pills"]'), vm.runs, run.id);
+    refreshSwarmHistoryMenuIfOpen();
 
     const headerEl = host.querySelector('[data-swarm-slot="run-header"]');
     setDataIfChanged(headerEl, 'runId', run.id);
@@ -1575,6 +1630,14 @@
     setHTML(host, renderSwarmSkeletonHTML(vm, openDetails));
     if (host.dataset) {
       host.dataset.swarmLang = currentLang;
+    }
+    if (s.popover && s.popover.kind === 'swarm-history') {
+      const liveTrigger = typeof host.querySelector === 'function' ? host.querySelector('#swarm-history-btn') : null;
+      if (liveTrigger) {
+        if (typeof liveTrigger.setAttribute === 'function') liveTrigger.setAttribute('aria-expanded', 'true');
+        s.popover.anchorEl = liveTrigger;
+      }
+      refreshSwarmHistoryMenuIfOpen();
     }
 
     if (vm.selectedRun && typeof host.querySelector === 'function') {
@@ -1738,7 +1801,7 @@
       </span>
       <div class="btn-row">
         <span class="meta-mono tabular" data-inline-swarm-slot="meta">${esc(metaText)}</span>
-        <button type="button" class="btn ghost sm" data-action="open-swarm-view" data-inline-swarm-slot="open-btn" data-swarm-id="${esc(run.id)}">${ico('external', 13)}<span data-inline-swarm-slot="open-label">${esc(openLabel)}</span></button>
+        <button type="button" class="btn ghost sm" data-action="open-swarm-view" data-inline-swarm-slot="open-btn" data-swarm-id="${esc(run.id)}">${ico('external', 16)}<span data-inline-swarm-slot="open-label">${esc(openLabel)}</span></button>
       </div>
     </div>`);
   }
@@ -1822,16 +1885,25 @@
       'swarm-refresh': () => {
         loadSwarms().catch((err) => toast((err && err.message) || tr('swarm.toast.refresh_failed', 'Failed to refresh swarms'), true));
       },
+      'open-swarm-history-menu': (target) => {
+        const anchor = (target && target.dataset && target.hasAttribute && target.hasAttribute('aria-haspopup')) ? target : el('swarm-history-btn');
+        openSwarmHistoryMenu(anchor);
+      },
       'swarm-select-run': (target) => {
         const ds = (target && target.dataset) || {};
         const runId = String(ds.runId || ds.swarmId || '').trim();
         if (!runId) return;
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
         const s = getState();
         s.currentSwarmId = runId;
         s.currentSwarm = s.swarmsByID[runId] || null;
-        syncSwarmViewHash();
+        if (typeof AceLab.syncRoute === 'function') {
+          AceLab.syncRoute({ view: 'swarm', swarmId: runId, push: true });
+        } else {
+          syncSwarmViewHash();
+        }
         renderSwarmView();
-        loadSwarmDetail(runId).catch((err) => toast((err && err.message) || tr('swarm.toast.detail_failed', 'Failed to load swarm detail'), true));
+        loadSwarmDetail(runId).catch((err) => toast((err && err.message) || tr('swarm.toast.detail_failed', 'Failed to load swarm detail', 'スウォーム詳細の読み込みに失敗しました'), true));
       },
       'swarm-cancel-run': (target) => {
         const runId = String((target && target.dataset && target.dataset.runId) || getState().currentSwarmId || '').trim();
@@ -1878,6 +1950,7 @@
     deleteSwarmRun,
     renderSwarmView,
     renderInlineSwarmCard,
+    openSwarmHistoryMenu,
     installInlineSwarmHooks
   });
 })();

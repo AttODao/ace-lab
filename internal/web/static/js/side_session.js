@@ -39,12 +39,17 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
 
-  function tr(key, fallback) {
+  // tr(key, en, ja?) — AceLab.t first, then locale-aware inline EN/JA fallback.
+  function tr(key, en, ja) {
     if (typeof AceLab.t === 'function') {
       const val = AceLab.t(key);
       if (val && val !== key) return val;
     }
-    return fallback !== undefined ? fallback : key;
+    const loc = typeof AceLab.resolveEffectiveLocale === 'function'
+      ? AceLab.resolveEffectiveLocale(state.settings && state.settings.ui_language)
+      : 'en';
+    if (loc === 'ja' && typeof ja === 'string' && ja) return ja;
+    return en !== undefined ? en : key;
   }
 
   function activeParentSessionId() {
@@ -136,16 +141,16 @@
     const modelLabel = effectiveSideModelLabel();
     const showReset = Boolean(state.sideSessionId && !isSideBusy() && !isSideResetting());
     const resetBtn = showReset
-      ? `<button type="button" class="btn ghost sm" data-action="side-session-reset" aria-label="${esc(tr('chat.side_session_reset', 'Reset'))}" title="${esc(tr('side.reset_title', 'Reset side session conversation'))}">${ico('retry', 13)}<span>${esc(tr('chat.side_session_reset', 'Reset'))}</span></button>`
+      ? `<button type="button" class="btn ghost sm" data-action="side-session-reset" aria-label="${esc(tr('chat.side_session_reset', 'Reset', 'リセット'))}" title="${esc(tr('side.reset_title', 'Reset side session conversation', 'サイドセッションの会話をリセット'))}">${ico('retry', 16)}<span>${esc(tr('chat.side_session_reset', 'Reset', 'リセット'))}</span></button>`
       : '';
     return `<div class="fv-head-left ss-head-left">
-      <span class="fv-head-title">${esc(tr('chat.side_session_title', 'SIDE SESSION'))}</span>
-      <span class="ss-badge-ro">${esc(tr('chat.side_session_readonly', 'READ-ONLY'))}</span>
-      <button type="button" class="ss-model-chip" data-action="side-session-open-settings" title="${esc(tr('side.model_settings_title', 'Configure Side Session model in Settings'))}">${ico('cpu', 12)}<span>${esc(modelLabel)}</span></button>
+      <span class="fv-head-title">${esc(tr('chat.side_session_title', 'SIDE SESSION', 'サイドセッション'))}</span>
+      <span class="ss-badge-ro">${esc(tr('chat.side_session_readonly', 'READ-ONLY', '読み取り専用'))}</span>
+      <button type="button" class="ss-model-chip" data-action="side-session-open-settings" title="${esc(tr('side.model_settings_title', 'Configure Side Session model in Settings', 'サイドセッションのモデルを設定で変更'))}">${ico('cpu', 14)}<span>${esc(modelLabel)}</span></button>
     </div>
     <div class="btn-row">
       ${resetBtn}
-      <button type="button" class="close-btn" data-action="close-side-session" aria-label="${esc(tr('chat.side_session_close', 'Close side session'))}">${ico('close', 18)}</button>
+      <button type="button" class="close-btn" data-action="close-side-session" aria-label="${esc(tr('chat.side_session_close', 'Close side session', 'サイドセッションを閉じる'))}">${ico('close', 18)}</button>
     </div>`;
   }
 
@@ -156,9 +161,9 @@
     const inp = el('side-chat-in');
     const hasText = Boolean((inp ? inp.value : getSideDraft(parentId)).trim());
     if (busy) {
-      return `<button type="button" class="btn soft-red sm" data-action="side-session-stop" aria-label="${esc(tr('side.stop_aria', 'Stop side session'))}">${ico('stop', 12)}<span>${esc(tr('side.stop', 'Stop'))}</span></button>`;
+      return `<button type="button" class="btn soft-red sm" data-action="side-session-stop" aria-label="${esc(tr('side.stop_aria', 'Stop side session', 'サイドセッションを停止'))}">${ico('stop', 16)}<span>${esc(tr('side.stop', 'Stop', '停止'))}</span></button>`;
     }
-    return `<button type="button" class="btn primary sm" data-action="side-session-send"${(hasText && !resetting) ? '' : ' disabled'} aria-label="${esc(tr('side.send_aria', 'Send to side session'))}">${ico('send', 13)}<span>${esc(tr('chat.send', 'Send'))}</span></button>`;
+    return `<button type="button" class="btn primary sm" data-action="side-session-send"${(hasText && !resetting) ? '' : ' disabled'} aria-label="${esc(tr('side.send_aria', 'Send to side session', 'サイドセッションへ送信'))}">${ico('send', 16)}<span>${esc(tr('chat.send', 'Send', '送信'))}</span></button>`;
   }
 
   function renderAssistantBodyHTML(ev) {
@@ -204,7 +209,7 @@
     if (state.sideSessionError) {
       return `<div class="ss-empty">
         <div class="event-error">${esc(state.sideSessionError)}</div>
-        <div class="btn-row"><button type="button" class="btn soft-aqua sm" data-action="side-session-retry">${ico('retry', 13)}<span>${esc(tr('side.retry', 'Retry'))}</span></button></div>
+        <div class="btn-row"><button type="button" class="btn soft-aqua sm" data-action="side-session-retry">${ico('retry', 16)}<span>${esc(tr('side.retry', 'Retry', '再試行'))}</span></button></div>
       </div>`;
     }
 
@@ -220,7 +225,7 @@
         parts.push(`<div class="ss-msg ss-msg-assistant" data-ev-seq="${esc(ev.seq)}">
           ${bodyHTML}
           <div class="ss-msg-actions">
-            <button type="button" class="btn ghost sm ss-quote-btn" data-action="side-session-quote-main" data-ev-seq="${esc(ev.seq)}" title="${esc(tr('chat.side_session_quote_main', 'Copy to main composer'))}">${ico('quote', 12)}<span>${esc(tr('chat.side_session_quote_main', 'Copy to main composer'))}</span></button>
+            <button type="button" class="btn ghost sm ss-quote-btn" data-action="side-session-quote-main" data-ev-seq="${esc(ev.seq)}" title="${esc(tr('chat.side_session_quote_main', 'Copy to main composer', 'メイン入力欄へコピー'))}">${ico('quote', 14)}<span>${esc(tr('chat.side_session_quote_main', 'Copy to main composer', 'メイン入力欄へコピー'))}</span></button>
           </div>
         </div>`);
       } else if (ev.kind === 'error') {
@@ -252,13 +257,18 @@
       ? AceLab.formatDurationSec(elapsedSec < 1 ? 0.1 : Math.floor(elapsedSec))
       : `${Math.max(1, Math.floor(elapsedSec))}s`;
 
+    const headStateLabel = esc(isThinking
+      ? tr('side.state_thinking', 'Thinking…', '思考中…')
+      : (isStreaming
+        ? tr('side.state_streaming', 'Streaming…', '出力中…')
+        : tr('side.state_working', 'Working…', '作業中…')));
     const headHTML = `<div class="ss-live-head">
       <span class="ss-live-head-left"><i class="sdot purple pulse"></i><span>${esc(effectiveSideModelLabel())}</span></span>
-      <span class="tabular">${esc(isThinking ? 'Thinking…' : (isStreaming ? 'Streaming…' : 'Working…'))} · ${esc(durLabel)}</span>
+      <span class="tabular">${headStateLabel} · ${esc(durLabel)}</span>
     </div>`;
 
     const startingHTML = isStarting
-      ? `<div class="live-starting-row">${ico('spinner', 13, 'ico-spin')}<span>Starting turn…</span></div>`
+      ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>${esc(tr('side.starting_turn', 'Starting turn…', 'ターンを開始中…'))}</span></div>`
       : '';
 
     let thinkingHTML = '';
@@ -267,7 +277,7 @@
         ? AceLab.renderMarkdown(thoughtText, { isStreaming: isThinking, streamKey: `ss-think:${live.id}` })
         : esc(thoughtText);
       thinkingHTML = `<details class="ss-live-details"${isThinking && !text ? ' open' : ''}>
-        <summary class="ss-live-summary">${ico('sparkles', 13)}<span>${esc(isThinking ? 'Thinking…' : 'Thought')}</span></summary>
+        <summary class="ss-live-summary">${ico('sparkles', 14)}<span>${esc(isThinking ? tr('side.state_thinking', 'Thinking…', '思考中…') : tr('side.thought', 'Thought', '思考'))}</span></summary>
         <div class="ss-live-thinking prose md-body">${thinkBody}</div>
       </details>`;
     }
@@ -644,7 +654,20 @@
     }
   }
 
-  function openSideSession() {
+  function pushSideRoute(opts, mode) {
+    const options = opts && typeof opts === 'object' ? opts : {};
+    if (options.fromPopState) return;
+    if (typeof AceLab.syncRoute === 'function') {
+      try {
+        if (mode === 'replace') AceLab.syncRoute({ replace: true });
+        else AceLab.syncRoute({ push: true });
+      } catch (err) {
+        // Ignore history restrictions in headless environments.
+      }
+    }
+  }
+
+  function openSideSession(opts) {
     ensureSideState();
     state.sideSessionOpen = true;
     if (state.filePanelOpen) {
@@ -659,20 +682,23 @@
       const silent = Boolean(state.sideSessionParentId === parentId && (state.sideSessionId || state.sideSessionConfiguredSlot));
       loadSideSessionForParent(parentId, { silent }).catch(() => {});
     }
+    pushSideRoute(opts);
   }
 
-  function closeSideSession() {
+  function closeSideSession(opts) {
     ensureSideState();
+    const wasOpen = Boolean(state.sideSessionOpen);
     state.sideSessionOpen = false;
     renderSideSessionDrawer();
+    if (wasOpen) pushSideRoute(opts, 'replace');
   }
 
-  function toggleSideSession() {
+  function toggleSideSession(opts) {
     ensureSideState();
     if (state.sideSessionOpen) {
-      closeSideSession();
+      closeSideSession(opts);
     } else {
-      openSideSession();
+      openSideSession(opts);
     }
   }
   function syncSideSessionOnParentChange(newParentId) {

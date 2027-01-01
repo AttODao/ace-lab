@@ -68,11 +68,17 @@
     'ace-logo': '<rect x="2.2" y="1.4" width="11.6" height="13.2" rx="2.1" stroke-width="1.35"/><path d="M4.2 5.4 5 3.2 5.8 5.4M4.45 4.8h1.1" stroke-width="1.05"/><path d="M8 5.3C8 5.3 4.8 8.1 4.8 10.0c0 1.22.92 1.95 1.9 1.95.54 0 .98-.27 1.22-.66-.1.8-.44 1.44-1.12 1.88h2.4c-.68-.44-1.02-1.08-1.12-1.88.24.39.68.66 1.22.66.98 0 1.9-.73 1.9-1.95C11.2 8.1 8 5.3 8 5.3Z" fill="currentColor" stroke="none"/>'
   };
 
+  const MIN_ICON_PX = 14;
+
   function icon(name, size, extraClass) {
-    const px = Number(size || 16);
+    const raw = Number(size || 16);
+    // Readable web floor: never render a sub-14px glyph on 1x or HiDPI screens.
+    const px = Math.max(MIN_ICON_PX, Math.round(Number.isFinite(raw) && raw > 0 ? raw : 16));
+    // Adaptive crisp stroke: 14-16px glyphs get a slightly heavier hairline.
+    const strokeWidth = px <= 16 ? '1.75' : '1.65';
     const body = ICON_PATHS[name] || '';
     const cls = extraClass ? `ico ${extraClass}` : 'ico';
-    return `<svg class="${cls}" width="${px}" height="${px}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+    return `<svg class="${cls}" width="${px}" height="${px}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   }
 
   function hydrateStaticIcons() {
