@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1685,17 +1686,37 @@ func (s *Server) loadReplayHistoryFromEvents(ctx context.Context, sessionID stri
 // estimateContextPctFromEventBytes estimates context occupancy for engines that never
 // report token usage: persisted event bytes strictly after lastCompactedTurn (plus the
 // latest compaction summary) divided by 4 tokens per byte against the profile window.
-// It returns 0 when the profile declares no context_window_tokens.
+// Text is measured in exact UTF-8 bytes (LENGTH(CAST(... AS BLOB))) so multibyte prose is
+// not undercounted. Spilled >16 KiB assistant/tool payloads are counted once via
+// MAX(summary_text preview, CAS text byte_size) or MAX(summary_text, payload_json), and
+// binary user attachments (non-text/* MIME) are excluded so images/PDFs never trigger
+// false 100% compaction. It returns 0 when the profile declares no context_window_tokens.
 func (s *Server) estimateContextPctFromEventBytes(ctx context.Context, sessionID string, lastCompactedTurn, windowTokens int, compactionSummary string) int {
 	if windowTokens <= 0 || s.store == nil {
 		return 0
 	}
 	var eventBytes int64
 	if qerr := s.store.Reader().QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(LENGTH(summary_text)), 0)
-		FROM events
-		WHERE session_id = ? AND turn_seq > ?
-		  AND kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message', 'tool_group', 'tool_result', 'tool_output');`,
+		SELECT COALESCE(SUM(
+			CASE
+				WHEN e.kind IN ('assistant_message', 'tool_group', 'tool_result', 'tool_output')
+				     AND e.payload_blob_sha256 IS NOT NULL AND e.payload_blob_sha256 != ''
+				     AND a.byte_size IS NOT NULL AND a.mime_type LIKE 'text/%'
+				  THEN MAX(LENGTH(CAST(e.summary_text AS BLOB)), a.byte_size)
+				     + CASE WHEN e.payload_json IS NOT NULL THEN LENGTH(CAST(e.payload_json AS BLOB)) ELSE 0 END
+				WHEN e.kind = 'assistant_message'
+				     AND e.payload_json IS NOT NULL AND INSTR(e.payload_json, '"full_text"') > 0
+				  THEN MAX(LENGTH(CAST(e.summary_text AS BLOB)), LENGTH(CAST(e.payload_json AS BLOB)))
+				ELSE LENGTH(CAST(e.summary_text AS BLOB))
+				     + CASE WHEN e.kind IN ('assistant_message', 'tool_group', 'tool_result', 'tool_output') AND e.payload_json IS NOT NULL
+				            THEN LENGTH(CAST(e.payload_json AS BLOB)) ELSE 0 END
+			END
+		), 0)
+		FROM events e
+		LEFT JOIN attachments a ON a.sha256 = e.payload_blob_sha256
+		WHERE e.session_id = ?
+		  AND e.turn_seq > ?
+		  AND e.kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message', 'tool_group', 'tool_result', 'tool_output');`,
 		sessionID, lastCompactedTurn,
 	).Scan(&eventBytes); qerr != nil {
 		s.reportErr(qerr)
@@ -2593,11 +2614,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 					if publishCompact != nil {
 						// Publish the context_compaction state_delta strictly AFTER the
 						// assistant_message event so EventBus seq order stays monotonic.
-						publishAssistantFirst := publishAssistant
-						publishAssistant = func() {
-							publishAssistantFirst()
-							publishCompact()
-						}
+						publishAssistant = publishAssistantThenCompactOnce(publishAssistant, publishCompact)
 					}
 				}
 			}
@@ -2635,9 +2652,11 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 	}()
 }
 
-// autoCompactTurn runs Layer 7 automatic in-place compaction under a bounded 60s budget so a
-// stalled summarizer or permit wait can never hold the session in 'running' indefinitely. It
-// returns the deferred EventBus publish callback (nil when nothing was committed).
+// autoCompactTurn runs Layer 7 automatic in-place compaction governed by turnCtx: a user Stop
+// or daemon drain cancels it, and the engine activity_timeout_s watchdog still bounds a
+// stalled summarizer, so full-quality Stage 2 summarization is never truncated by an
+// artificial compaction deadline. It returns the deferred EventBus publish callback (nil
+// when nothing was committed).
 func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTurn, effectiveContextPct int) func() {
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
 	if threshold := prof.ContextPolicy.HandoffThresholdPct; threshold > 0 {
@@ -2654,16 +2673,31 @@ func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTur
 			}
 		}
 	}
-	compactCtx, compactCancel := context.WithTimeout(turnCtx, 60*time.Second)
-	defer compactCancel()
-	_, publishCompact, cerr := s.compactSessionInPlaceDeferred(compactCtx, row, curTurn, effectiveContextPct, "auto_threshold")
+	startedAt := s.clock.Now()
+	res, publishCompact, cerr := s.compactSessionInPlaceDeferred(turnCtx, row, curTurn, effectiveContextPct, "auto_threshold")
+	durationMS := s.clock.Now().Sub(startedAt).Milliseconds()
 	if cerr != nil {
 		if turnCtx.Err() == nil {
 			s.reportErr(cerr)
+			log.Printf("server: auto-compact session=%s turn=%d failed (%dms): %v", row.ID, curTurn, durationMS, cerr)
 		}
 		return nil
 	}
+	log.Printf("server: auto-compact session=%s turn=%d trigger=%s before_pct=%d after_pct=%d summarizer=%t already=%t duration_ms=%d",
+		row.ID, curTurn, res.Trigger, res.BeforeContextPct, res.AfterContextPct, res.SummarizerUsed, res.AlreadyCompacted, durationMS)
 	return publishCompact
+}
+
+// publishAssistantThenCompactOnce composes the deferred assistant_message publish with a
+// once-guarded context_compaction state_delta publish. The assistant message may legitimately
+// be re-published by the dequeuing retry loop in finishOrDequeueNextTurn, but the compaction
+// state_delta event must reach the EventBus strictly once per committed checkpoint.
+func publishAssistantThenCompactOnce(publishAssistant, publishCompact func()) func() {
+	var publishCompactOnce sync.Once
+	return func() {
+		publishAssistant()
+		publishCompactOnce.Do(publishCompact)
+	}
 }
 
 // autoDismissHandledSessionFlows dismisses unresolved failed nodes of failed flow runs

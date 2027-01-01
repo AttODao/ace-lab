@@ -3347,24 +3347,38 @@ func (m *WorkerManager) UpdateSessionPolicyContext(sessionID string, fn func(*po
 // ResetSessionForReplay detaches any live driver for sessionID, clears any persisted ACP
 // session reference, replaces its replay history, and queues optional state delta text
 // for the next fresh session/new turn.
+//
+// Every cleanup step runs even when an earlier step fails (a failed driver teardown or an
+// already-canceled ctx), so a post-commit reset can never leave stale persisted or in-memory
+// session state behind; all failures are joined into the returned error.
 func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID string, history []TurnRecord, stateDelta string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var errs []error
 	if err := m.StopSession(ctx, sessionID); err != nil && !errors.Is(err, ErrSessionNotFound) {
-		return err
+		errs = append(errs, err)
 	}
 	if m.store != nil {
-		if _, uerr := m.store.Writer().ExecContext(ctx,
+		// Run the UPDATE on a detached bounded context so a caller canceled right after a
+		// checkpoint commit can never skip clearing the persisted ACP session reference.
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer dbCancel()
+		if _, uerr := m.store.Writer().ExecContext(dbCtx,
 			`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL WHERE id = ?;`,
 			sessionID,
 		); uerr != nil {
-			return fmt.Errorf("acp: clear persisted session ref for replay: %w", uerr)
+			errs = append(errs, fmt.Errorf("acp: clear persisted session ref for replay: %w", uerr))
 		}
 	}
 	ms, err := m.getSession(sessionID)
 	if err != nil {
-		return err
+		// Never let ErrSessionNotFound mask an earlier StopSession or DB failure that
+		// callers distinguish with errors.Is(err, ErrSessionNotFound).
+		if len(errs) == 0 || !errors.Is(err, ErrSessionNotFound) {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
 	ms.mu.Lock()
 	ms.history = append([]TurnRecord(nil), history...)
@@ -3379,7 +3393,7 @@ func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID str
 	ms.dirtyEditedPaths = make(map[string]struct{})
 	ms.mu.Unlock()
 	clearContextPressureState(ms)
-	return nil
+	return errors.Join(errs...)
 }
 
 // DeleteQueuedPrompt deletes a single prompt_queue entry matching (sessionID, queueID)

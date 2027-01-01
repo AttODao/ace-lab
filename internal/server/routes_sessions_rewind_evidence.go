@@ -240,7 +240,11 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	}
 	if s.acp != nil {
 		// Pass empty stateDelta so RunTurn's prepareReplay injects <system-state-delta kind="replay"> once.
-		if rerr := s.acp.ResetSessionForReplay(ctx, sessionID, pruned, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
+		// The DB rewind is already committed: tear the worker down on a detached bounded
+		// context so a canceled request can never leave stale in-memory session state.
+		resetCtx, resetCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer resetCancel()
+		if rerr := s.acp.ResetSessionForReplay(resetCtx, sessionID, pruned, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
 			return rerr
 		}
 	}
@@ -265,7 +269,7 @@ type contextCompactionPayload struct {
 	CompactedThroughTurn int    `json:"compacted_through_turn"`
 	BeforeContextPct     int    `json:"before_context_pct"`
 	AfterContextPct      int    `json:"after_context_pct"`
-	Trigger              string `json:"trigger"` // "auto_threshold" | "manual"
+	Trigger              string `json:"trigger"` // "auto_threshold" | "auto_stage1" | "manual"
 	PrunedTurns          int    `json:"pruned_turns"`
 	SummarizerUsed       bool   `json:"summarizer_used"`
 }
@@ -866,7 +870,12 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 		s.bus.Publish(notifyEventFromRecord(seq, row.ID, throughTurn, 1, "state_delta", summary, payloadJSON, nowUnix))
 	}
 	if s.acp != nil {
-		if rerr := s.acp.ResetSessionForReplay(ctx, row.ID, nil, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
+		// The checkpoint is already committed, so worker teardown must not depend on the
+		// caller's context: a disconnect or Stop right after commit would otherwise leave
+		// stale in-memory acpSessionID/history behind. Run the reset detached and bounded.
+		resetCtx, resetCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer resetCancel()
+		if rerr := s.acp.ResetSessionForReplay(resetCtx, row.ID, nil, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
 			// The checkpoint is already committed: a failed worker reset is reported but
 			// must never turn a successful compaction into a failed HTTP request.
 			s.reportErr(rerr)
@@ -886,7 +895,8 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 }
 
 // summarizeCompactionContext runs Stage 2 structured LLM summarization over the Stage 1
-// pruned history on a short-lived read-only architect session. Failures are reported and
+// pruned history on a short-lived read-only architect session bound with DisableAllTools
+// (the configured handoff model and effort are preserved verbatim). Failures are reported and
 // returned as ok=false so callers fail open to the truncated Stage 1 transcript.
 func (s *Server) summarizeCompactionContext(ctx context.Context, row sessionRow, stage1Input string) (string, bool) {
 	slot, hasSlot := s.EffectiveFeatureSlot(config.FeatureSlotHandoff)
@@ -953,8 +963,12 @@ func (s *Server) summarizeCompactionContext(ctx context.Context, row sessionRow,
 		RuntimeDir:     s.cfg.RuntimeDir,
 		Mode:           "ask_plan",
 		UnattendedMode: false,
-		PolicyContext:  policyCtx,
-		Fallbacks:      fallbacks,
+		// DisableAllTools keeps the summarizer from looping on tools or executing any
+		// injected instruction while preserving the configured handoff model and effort
+		// verbatim; summarization quality depends on the prompt, not on tool access.
+		DisableAllTools: true,
+		PolicyContext:   policyCtx,
+		Fallbacks:       fallbacks,
 	}); berr != nil {
 		s.reportErr(berr)
 		return "", false

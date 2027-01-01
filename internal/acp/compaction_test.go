@@ -45,6 +45,205 @@ func lastUserMessageContent(t *testing.T, creq capturedOpenAIReq) string {
 	return ""
 }
 
+// TestResetSessionForReplayClearsStateDespiteStopFailureAndCanceledCtx verifies the
+// post-commit reset is unconditional: a failing driver teardown and an already-canceled
+// caller context must never leave persisted refs or stale in-memory session state behind.
+func TestResetSessionForReplayClearsStateDespiteStopFailureAndCanceledCtx(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2027, 1, 6, 9, 0, 0, 0, time.UTC))
+	store, _ := openACPStore(t, base, fc)
+	cancelErr := errors.New("cancel boom")
+	drv := &funcDriver{
+		clock:    fc,
+		onCancel: func(string) error { return cancelErr },
+	}
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithStore(store),
+		WithDriverFactory("stub_reset", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	registerAndRun := func(sid string) *managedSession {
+		t.Helper()
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "stub_reset",
+			EngineSpec:   config.EngineSpec{Kind: "stub_reset"},
+			ModelID:      "m-reset",
+			Profile:      compactionTestProfile(0, 0),
+			RuntimeDir:   runtimeDir,
+			WorktreePath: worktree,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello"}); err != nil {
+			t.Fatalf("RunTurn %s: %v", sid, err)
+		}
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			t.Fatalf("getSession %s: %v", sid, gerr)
+		}
+		return ms
+	}
+	seedLiveState := func(sid string, ms *managedSession) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ? WHERE id = ?;`,
+			"acp-ref-live", strings.Repeat("f", 64), sid); err != nil {
+			t.Fatalf("seed persisted ref %s: %v", sid, err)
+		}
+		ms.mu.Lock()
+		ms.cfg.ACPSessionRef = "acp-ref-live"
+		ms.acpSessionID = "acp-live-" + sid
+		ms.frozenPrefixSHA256 = strings.Repeat("f", 64)
+		ms.lastToolFailed = true
+		ms.stopNudgeFiredTurn = 2
+		ms.dirtyEditedPaths = map[string]struct{}{"a.go": {}}
+		ms.mu.Unlock()
+		recordTurnContextPressure(ms, "acp-live-"+sid, 90)
+		ms.mu.Lock()
+		ms.pendingDeltas = nil
+		ms.mu.Unlock()
+	}
+	assertReset := func(sid string, ms *managedSession, wantPending string) {
+		t.Helper()
+		var ref, prefix string
+		if qerr := store.Reader().QueryRowContext(ctx,
+			`SELECT COALESCE(acp_session_ref, ''), COALESCE(frozen_prefix_sha256, '') FROM sessions WHERE id = ?;`, sid,
+		).Scan(&ref, &prefix); qerr != nil {
+			t.Fatalf("query session %s: %v", sid, qerr)
+		}
+		if ref != "" || prefix != "" {
+			t.Fatalf("persisted refs after reset = (%q, %q), want both cleared", ref, prefix)
+		}
+		ms.mu.Lock()
+		acpSID, cfgRef, prefixSHA := ms.acpSessionID, ms.cfg.ACPSessionRef, ms.frozenPrefixSHA256
+		lastFailed, nudge, dirty := ms.lastToolFailed, ms.stopNudgeFiredTurn, len(ms.dirtyEditedPaths)
+		hist := append([]TurnRecord(nil), ms.history...)
+		pending := append([]string(nil), ms.pendingDeltas...)
+		ms.mu.Unlock()
+		if acpSID != "" || cfgRef != "" || prefixSHA != "" {
+			t.Fatalf("in-memory refs after reset = (%q, %q, %q), want cleared", acpSID, cfgRef, prefixSHA)
+		}
+		if lastFailed || nudge != 0 || dirty != 0 {
+			t.Fatalf("in-memory flags after reset = (lastToolFailed=%v, stopNudgeFiredTurn=%d, dirty=%d), want cleared", lastFailed, nudge, dirty)
+		}
+		if len(hist) != 1 || hist[0].TurnSeq != 9 || hist[0].UserPrompt != "replayed" || hist[0].Assistant != "replayed-assistant" {
+			t.Fatalf("history after reset = %+v, want the single replayed turn", hist)
+		}
+		foundPending := false
+		for _, p := range pending {
+			if p == wantPending {
+				foundPending = true
+			}
+		}
+		if !foundPending {
+			t.Fatalf("pendingDeltas after reset = %v, want %q", pending, wantPending)
+		}
+		// contextPressureState must be cleared: re-recording pressure for the very same ACP
+		// session ID has to queue the advisory delta again.
+		recordTurnContextPressure(ms, "acp-live-"+sid, 90)
+		ms.mu.Lock()
+		pending = append([]string(nil), ms.pendingDeltas...)
+		ms.mu.Unlock()
+		if len(pending) < 2 {
+			t.Fatalf("pendingDeltas after re-recording pressure = %v, want a re-queued pressure delta", pending)
+		}
+	}
+
+	t.Run("stop session failure still clears state", func(t *testing.T) {
+		sid := "s-reset-replay-stop-fail"
+		ms := registerAndRun(sid)
+		seedLiveState(sid, ms)
+		// Pin the shared driver so StopSession calls CancelSession (which fails) instead of
+		// closing it, forcing StopSession to return a non-ErrSessionNotFound error.
+		mgr.mu.Lock()
+		mgr.driverPins[drv]++
+		mgr.mu.Unlock()
+		defer func() {
+			mgr.mu.Lock()
+			if n := mgr.driverPins[drv] - 1; n <= 0 {
+				delete(mgr.driverPins, drv)
+			} else {
+				mgr.driverPins[drv] = n
+			}
+			mgr.mu.Unlock()
+		}()
+
+		hist := []TurnRecord{{TurnSeq: 9, UserPrompt: "replayed", Assistant: "replayed-assistant"}}
+		rerr := mgr.ResetSessionForReplay(ctx, sid, hist, "RESET-DELTA")
+		if rerr == nil {
+			t.Fatal("ResetSessionForReplay error = nil, want the joined CancelSession failure")
+		}
+		if !errors.Is(rerr, cancelErr) {
+			t.Fatalf("ResetSessionForReplay error = %v, want wrapped %v", rerr, cancelErr)
+		}
+		assertReset(sid, ms, "RESET-DELTA")
+	})
+
+	t.Run("canceled context still clears state", func(t *testing.T) {
+		drv.mu.Lock()
+		drv.onCancel = nil
+		drv.mu.Unlock()
+
+		sid := "s-reset-replay-canceled-ctx"
+		ms := registerAndRun(sid)
+		seedLiveState(sid, ms)
+
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		hist := []TurnRecord{{TurnSeq: 9, UserPrompt: "replayed", Assistant: "replayed-assistant"}}
+		rerr := mgr.ResetSessionForReplay(cctx, sid, hist, "RESET-DELTA-CANCELED")
+		if rerr != nil && !errors.Is(rerr, context.Canceled) {
+			t.Fatalf("ResetSessionForReplay on canceled ctx error = %v, want nil or context.Canceled", rerr)
+		}
+		assertReset(sid, ms, "RESET-DELTA-CANCELED")
+	})
+}
+
+// TestResetSessionForReplayPreservesDBErrorOverSessionNotFound verifies that a failed DB
+// UPDATE for an unregistered session surfaces as a non-nil error that does not match
+// ErrSessionNotFound (so a prior error is never masked at callers), while a healthy DB
+// still reports ErrSessionNotFound for an unregistered session.
+func TestResetSessionForReplayPreservesDBErrorOverSessionNotFound(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("db update failure is not masked by ErrSessionNotFound", func(t *testing.T) {
+		base, _, _ := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2027, 1, 6, 9, 30, 0, 0, time.UTC))
+		store, _ := openACPStore(t, base, fc)
+		mgr := NewWorkerManager(WithClock(fc), WithStore(store))
+		defer mgr.Shutdown(ctx)
+		if cerr := store.Close(); cerr != nil {
+			t.Fatalf("store.Close: %v", cerr)
+		}
+		rerr := mgr.ResetSessionForReplay(ctx, "s-reset-replay-db-fail", nil, "")
+		if rerr == nil {
+			t.Fatal("ResetSessionForReplay error = nil, want failed DB UPDATE error")
+		}
+		if errors.Is(rerr, ErrSessionNotFound) {
+			t.Fatalf("ResetSessionForReplay error = %v, must not match ErrSessionNotFound (DB error masked)", rerr)
+		}
+	})
+
+	t.Run("healthy db unregistered session reports ErrSessionNotFound", func(t *testing.T) {
+		base, _, _ := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2027, 1, 6, 9, 30, 0, 0, time.UTC))
+		store, _ := openACPStore(t, base, fc)
+		mgr := NewWorkerManager(WithClock(fc), WithStore(store))
+		defer mgr.Shutdown(ctx)
+		rerr := mgr.ResetSessionForReplay(ctx, "s-reset-replay-unregistered", nil, "")
+		if !errors.Is(rerr, ErrSessionNotFound) {
+			t.Fatalf("ResetSessionForReplay error = %v, want ErrSessionNotFound", rerr)
+		}
+	})
+}
+
 func TestOpenAIHTTPContextOccupancyPerStep(t *testing.T) {
 	ctx := context.Background()
 	_, runtimeDir, worktree := newIsolatedEnv(t)

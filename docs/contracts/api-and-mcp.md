@@ -157,6 +157,23 @@ Status codes:
   - **Prune window normalization**: `prune_after_turns <= 0` normalizes to
     `acp.DefaultPruneAfterTurns` (`8`) on every path (ACP replay and server compaction alike), so a
     zero or negative value can never diverge into split pruning behavior between the two.
+  - **Stage 2 summarizer isolation**: Stage 2 summarization binds the short-lived
+    `handoff-compact-*` session with `DisableAllTools: true` (no MCP servers; every tool denied)
+    while preserving the configured `handoff` model and effort verbatim.
+  - **Auto-compaction context & single publish**: `autoCompactTurn` runs directly under the turn
+    context `turnCtx` with no artificial compaction deadline (user Stop / daemon drain cancel it;
+    the engine `activity_timeout_s` watchdog bounds liveness), and its deferred `state_delta`
+    publish is `sync.Once`-guarded so the compaction event is published exactly once after the
+    turn's `assistant_message` event.
+  - **Detached post-commit reset**: after commit, `ResetSessionForReplay` runs on a detached
+    `context.WithoutCancel` `10s` context, unconditionally clears persisted `acp_session_ref` /
+    `frozen_prefix_sha256` plus in-memory session and context-pressure state, and joins failures
+    without masking a prior `StopSession` or DB error with `ErrSessionNotFound` (a committed
+    checkpoint is never turned into a failed request).
+  - **Event-byte context estimation**: `estimateContextPctFromEventBytes` measures exact UTF-8
+    bytes (`LENGTH(CAST(... AS BLOB))`), counts spilled `> 16 KiB` text CAS blobs and
+    `payload_json["full_text"]` once (no summary-preview double count), and excludes binary
+    non-`text/*` user attachments (e.g. PNG/PDF).
 - **`404` `not_found`** — unknown session id.
 - **`409` `session_busy`** — the session has an active turn (`running` / `waiting_exec`), or
   `turn_count` advanced while the summary was being generated (the transaction rolls back with
