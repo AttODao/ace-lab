@@ -198,14 +198,16 @@ func NewLocalExecutor(cfg config.ExecutionConfig, opts ...LocalOption) *LocalExe
 	if cfg.HeavyConcurrency < 1 {
 		cfg.HeavyConcurrency = 1
 	}
-	if cfg.QueueWaitTimeoutS < 1 {
-		cfg.QueueWaitTimeoutS = 60
+	// Zero disables the corresponding timeout (queue wait blocks on semaphore acquisition and
+	// the synchronous wait blocks on command completion); only negative values are clamped to 0.
+	if cfg.QueueWaitTimeoutS < 0 {
+		cfg.QueueWaitTimeoutS = 0
 	}
-	if cfg.SyncExecTimeoutS < 1 {
-		cfg.SyncExecTimeoutS = 180
+	if cfg.SyncExecTimeoutS < 0 {
+		cfg.SyncExecTimeoutS = 0
 	}
-	if cfg.ActivityTimeoutS < 1 {
-		cfg.ActivityTimeoutS = 180
+	if cfg.ActivityTimeoutS < 0 {
+		cfg.ActivityTimeoutS = 0
 	}
 	e := &LocalExecutor{
 		cfg:          cfg,
@@ -402,9 +404,10 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		return out, context.Canceled
 	}
 	if !sem.TryAcquire() {
-		if req.NoDetach {
-			// Blocking callers wait for a slot instead of arming queue_wait_timeout_s and
-			// detaching, so the returned outcome always reflects the real command result.
+		if req.NoDetach || e.cfg.QueueWaitTimeoutS <= 0 {
+			// Blocking callers (or a disabled queue wait timeout) wait for a slot instead of
+			// arming queue_wait_timeout_s and detaching, so the returned outcome always
+			// reflects the real command result.
 			if e.hooks.OnQueued != nil {
 				e.hooks.OnQueued(jobID, lockClass)
 			}
@@ -479,7 +482,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 	// Blocking callers never detach: wait for the child to finish without arming
 	// sync_exec_timeout_s. Caller ctx cancellation (via stopBridge) and activity_timeout_s
 	// inside runShellProcessWithEnv still apply normally.
-	if req.NoDetach {
+	if req.NoDetach || e.cfg.SyncExecTimeoutS <= 0 {
 		out := <-resultCh
 		finishJob(out)
 		return out, out.Err

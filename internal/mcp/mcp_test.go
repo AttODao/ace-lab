@@ -5696,3 +5696,176 @@ func TestMCPWebFetchAgainstRustxngStub(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultShellTimeoutDisabled(t *testing.T) {
+	if mcp.DefaultShellTimeout != 0 {
+		t.Fatalf("DefaultShellTimeout = %d, want 0 (ace_shell must not apply an artificial 30s default timeout)", mcp.DefaultShellTimeout)
+	}
+}
+
+func TestShellAutoOffloadRouting(t *testing.T) {
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	t.Run("enabled_delegates_matching_commands_only", func(t *testing.T) {
+		execStub := &recordingExecStub{}
+		srv, _, _, sid, _, wt := setupMCPFixture(t, stdProf, false, execStub,
+			mcp.WithAutoOffload(true, config.DefaultAutoOffloadPatterns()))
+
+		// Commands matching auto_offload_patterns transparently delegate with Backend=offload LockClass=heavy.
+		heavyCmds := []string{"nix flake check -L", "go test ./..."}
+		for _, cmd := range heavyCmds {
+			res := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": cmd})
+			if res.IsError || len(res.Content) == 0 || res.Content[0].Text != "exec:"+cmd {
+				t.Fatalf("ace_shell heavy %q = isErr=%v text=%q, want %q", cmd, res.IsError, res.Content[0].Text, "exec:"+cmd)
+			}
+		}
+		execStub.mu.Lock()
+		reqs := append([]mcp.ExecRequest(nil), execStub.reqs...)
+		execStub.mu.Unlock()
+		if len(reqs) != len(heavyCmds) {
+			t.Fatalf("auto-offload delegate requests = %d, want %d", len(reqs), len(heavyCmds))
+		}
+		for i, cmd := range heavyCmds {
+			got := reqs[i]
+			if got.Cmd != cmd || got.Backend != "offload" || got.LockClass != "heavy" || got.SessionID != sid || got.WorktreePath != wt {
+				t.Fatalf("delegate req[%d] = %+v, want cmd=%q backend=offload lock_class=heavy session=%q wt=%q", i, got, cmd, sid, wt)
+			}
+		}
+		execStub.resetCalls()
+
+		// Lightweight commands stay local even when auto-offload is enabled.
+		if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "echo hello"}); r.IsError || strings.TrimSpace(r.Content[0].Text) != "hello" {
+			t.Fatalf("lightweight echo = isErr=%v text=%q, want local hello", r.IsError, r.Content[0].Text)
+		}
+		gitInit := exec.Command("git", "init", "-q")
+		gitInit.Dir = wt
+		if out, err := gitInit.CombinedOutput(); err != nil {
+			t.Fatalf("git init -q: %v\n%s", err, out)
+		}
+		if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "git status"}); r.IsError || !strings.Contains(r.Content[0].Text, "On branch") {
+			t.Fatalf("lightweight git status = isErr=%v text=%q, want local git status", r.IsError, r.Content[0].Text)
+		}
+		if execStub.calls.Load() != 0 {
+			t.Fatalf("lightweight commands invoked ExecSubmitter %d times, want 0", execStub.calls.Load())
+		}
+	})
+
+	t.Run("disabled_runs_matching_commands_locally", func(t *testing.T) {
+		execStub := &recordingExecStub{}
+		patterns := []string{"echo heavy-pattern"}
+		if !config.MatchAutoOffloadCommand("echo heavy-pattern", patterns) {
+			t.Fatal("precondition: pattern must match command")
+		}
+		srv, _, _, sid, _, _ := setupMCPFixture(t, stdProf, false, execStub, mcp.WithAutoOffload(false, patterns))
+		res := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "echo heavy-pattern"})
+		if res.IsError || strings.TrimSpace(res.Content[0].Text) != "heavy-pattern" {
+			t.Fatalf("auto-offload disabled = isErr=%v text=%q, want local heavy-pattern", res.IsError, res.Content[0].Text)
+		}
+		if execStub.calls.Load() != 0 {
+			t.Fatalf("auto-offload disabled invoked ExecSubmitter %d times, want 0", execStub.calls.Load())
+		}
+	})
+}
+
+func TestSwarmWaitAndStartActiveRunAnnotation(t *testing.T) {
+	sc := &stubSwarmController{}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithSwarmController(sc))
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	wt := t.TempDir()
+	proj := "demo-proj"
+	if err := srv.RegisterSession("s-sw", "tok-sw", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        "s-sw",
+			PrimaryProjectID: &proj,
+			WorktreePath:     wt,
+			Mode:             "act",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	decodeSwarm := func(t *testing.T, text string) (map[string]json.RawMessage, mcp.SwarmRunInfo) {
+		t.Helper()
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(text), &fields); err != nil {
+			t.Fatalf("decode swarm fields: %v", err)
+		}
+		var info mcp.SwarmRunInfo
+		if err := json.Unmarshal([]byte(text), &info); err != nil {
+			t.Fatalf("decode swarm info: %v", err)
+		}
+		return fields, info
+	}
+	assertActive := func(t *testing.T, label, text string) {
+		t.Helper()
+		fields, info := decodeSwarm(t, text)
+		for _, key := range []string{"wait_elapsed", "still_running", "hint"} {
+			if _, ok := fields[key]; !ok {
+				t.Fatalf("%s: missing %q in %s", label, key, text)
+			}
+		}
+		if !info.WaitElapsed || !info.StillRunning || !strings.Contains(info.Hint, "ace_swarm_wait") {
+			t.Fatalf("%s: annotation = %+v, want wait_elapsed/still_running/ace_swarm_wait hint", label, info)
+		}
+	}
+	assertOmitted := func(t *testing.T, label, text string) {
+		t.Helper()
+		fields, info := decodeSwarm(t, text)
+		for _, key := range []string{"wait_elapsed", "still_running", "hint"} {
+			if _, ok := fields[key]; ok {
+				t.Fatalf("%s: must omit %q, got %s", label, key, text)
+			}
+		}
+		if info.WaitElapsed || info.StillRunning || info.Hint != "" {
+			t.Fatalf("%s: unexpected wait annotation in %+v", label, info)
+		}
+	}
+
+	// ace_swarm_wait annotates still-active runs (running and queued); terminal runs omit the fields.
+	for _, active := range []string{"running", "queued"} {
+		sc.waitResp = &mcp.SwarmRunInfo{Status: active, Members: []mcp.SwarmMemberInfo{}}
+		res := callMCPToolRPC(t, srv, "s-sw", "ace_swarm_wait", map[string]any{"run_id": "sw-active", "timeout_sec": 5})
+		if res.IsError {
+			t.Fatalf("ace_swarm_wait(%s) failed: %s", active, res.Content[0].Text)
+		}
+		assertActive(t, "ace_swarm_wait "+active, res.Content[0].Text)
+	}
+	sc.waitResp = &mcp.SwarmRunInfo{Status: "completed", Members: []mcp.SwarmMemberInfo{}}
+	termWait := callMCPToolRPC(t, srv, "s-sw", "ace_swarm_wait", map[string]any{"run_id": "sw-done", "timeout_sec": 5})
+	if termWait.IsError {
+		t.Fatalf("ace_swarm_wait(completed) failed: %s", termWait.Content[0].Text)
+	}
+	assertOmitted(t, "ace_swarm_wait completed", termWait.Content[0].Text)
+
+	// ace_swarm_start with wait=true annotates still-active runs and omits the fields for terminal runs.
+	sc.startResp = &mcp.SwarmRunInfo{ID: "sw-start-active", Status: "running", Members: []mcp.SwarmMemberInfo{}}
+	startActive := callMCPToolRPC(t, srv, "s-sw", "ace_swarm_start", map[string]any{"goal": "active swarm", "wait": true})
+	if startActive.IsError || !sc.lastStart.Wait {
+		t.Fatalf("ace_swarm_start(wait=true, running) = wait=%v res=%+v", sc.lastStart.Wait, startActive)
+	}
+	assertActive(t, "ace_swarm_start wait=true running", startActive.Content[0].Text)
+
+	sc.startResp = &mcp.SwarmRunInfo{ID: "sw-start-done", Status: "completed", Members: []mcp.SwarmMemberInfo{}}
+	startDone := callMCPToolRPC(t, srv, "s-sw", "ace_swarm_start", map[string]any{"goal": "done swarm", "wait": true})
+	if startDone.IsError {
+		t.Fatalf("ace_swarm_start(wait=true, completed) failed: %s", startDone.Content[0].Text)
+	}
+	assertOmitted(t, "ace_swarm_start wait=true completed", startDone.Content[0].Text)
+
+	// wait=false never annotates even when the started swarm run is still active.
+	sc.startResp = &mcp.SwarmRunInfo{ID: "sw-start-bg", Status: "running", Members: []mcp.SwarmMemberInfo{}}
+	startBG := callMCPToolRPC(t, srv, "s-sw", "ace_swarm_start", map[string]any{"goal": "background swarm", "wait": false})
+	if startBG.IsError || sc.lastStart.Wait {
+		t.Fatalf("ace_swarm_start(wait=false) = wait=%v res=%+v", sc.lastStart.Wait, startBG)
+	}
+	assertOmitted(t, "ace_swarm_start wait=false running", startBG.Content[0].Text)
+}

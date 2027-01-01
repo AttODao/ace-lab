@@ -93,6 +93,11 @@ type ExecOutcome struct {
 	// ErrSummary is a concise human-readable failure summary for logs and handoff cards.
 	ErrSummary string
 	Err        error
+	// ExecutedBackend records the backend that actually ran the request (for example "local"
+	// after an offload no-wake local fallback).
+	ExecutedBackend string
+	// RoutingReason records why the router selected the executed backend.
+	RoutingReason string
 }
 
 // ExecutionBackend submits commands without occupying ACP worker slots on detach/exec.
@@ -126,8 +131,10 @@ type trackedJob struct {
 type ExecutionRouter struct {
 	Local   ExecutionBackend
 	Offload ExecutionBackend
-	mu      sync.RWMutex
-	Extra   map[string]ExecutionBackend
+	// AutoOffloadPatterns overrides config.DefaultAutoOffloadPatterns when non-nil.
+	AutoOffloadPatterns []string
+	mu                  sync.RWMutex
+	Extra               map[string]ExecutionBackend
 }
 
 // Register attaches a custom ExecutionBackend under name (or updates Local/Offload for those names).
@@ -156,16 +163,22 @@ func (r *ExecutionRouter) Register(name string, b ExecutionBackend) {
 }
 
 // SubmitOrRun dispatches req to Local, Offload, or a registered Extra backend based on req.Backend.
+// For "default" routing it auto-offloads heavy lock classes and commands matching the configured
+// auto-offload patterns, recording the executed backend and routing reason on the outcome.
 func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {
 	backendName := strings.TrimSpace(req.Backend)
 	r.mu.RLock()
 	local := r.Local
 	offload := r.Offload
+	patterns := r.AutoOffloadPatterns
 	var custom ExecutionBackend
 	if backendName != "" && backendName != "default" && backendName != "local" && backendName != "offload" {
 		custom = r.Extra[backendName]
 	}
 	r.mu.RUnlock()
+	if patterns == nil {
+		patterns = config.DefaultAutoOffloadPatterns()
+	}
 
 	switch backendName {
 	case "offload":
@@ -174,29 +187,96 @@ func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (Exe
 		}
 		out, err := offload.SubmitOrRun(ctx, req)
 		if req.NoWake && local != nil && err == nil && out.Status == ExecStatusInfraError && out.InfraReason == InfraReasonHostOfflineNoWake {
-			return local.SubmitOrRun(ctx, req)
+			fb, ferr := local.SubmitOrRun(ctx, req)
+			if fb.ExecutedBackend == "" {
+				fb.ExecutedBackend = "local"
+			}
+			if fb.RoutingReason == "" {
+				fb.RoutingReason = "offload_no_wake_fallback"
+			}
+			return fb, ferr
+		}
+		if out.ExecutedBackend == "" {
+			out.ExecutedBackend = "offload"
+		}
+		if out.RoutingReason == "" {
+			out.RoutingReason = "explicit_offload"
 		}
 		return out, err
 	case "local":
 		if local == nil {
 			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "local backend not configured"}, nil
 		}
-		return local.SubmitOrRun(ctx, req)
+		out, err := local.SubmitOrRun(ctx, req)
+		if out.ExecutedBackend == "" {
+			out.ExecutedBackend = "local"
+		}
+		if out.RoutingReason == "" {
+			out.RoutingReason = "explicit_local"
+		}
+		return out, err
 	case "", "default":
-		if offload != nil {
+		effectiveCmd := strings.TrimSpace(req.Cmd)
+		if effectiveCmd == "" && len(req.Argv) > 0 {
+			effectiveCmd = strings.Join(req.Argv, " ")
+		}
+		isHeavy := strings.EqualFold(strings.TrimSpace(req.LockClass), "heavy")
+		matchedPattern := config.MatchAutoOffloadCommand(effectiveCmd, patterns)
+		if offload != nil && (isHeavy || matchedPattern) {
+			reason := "auto_offload_pattern"
+			if isHeavy {
+				reason = "lock_class=heavy"
+			}
 			out, err := offload.SubmitOrRun(ctx, req)
 			if req.NoWake && local != nil && err == nil && out.Status == ExecStatusInfraError && out.InfraReason == InfraReasonHostOfflineNoWake {
-				return local.SubmitOrRun(ctx, req)
+				fb, ferr := local.SubmitOrRun(ctx, req)
+				fb.ExecutedBackend = "local"
+				fb.RoutingReason = "offload_no_wake_fallback"
+				return fb, ferr
+			}
+			if out.ExecutedBackend == "" {
+				out.ExecutedBackend = "offload"
+			}
+			if out.RoutingReason == "" {
+				out.RoutingReason = reason
 			}
 			return out, err
 		}
 		if local != nil {
-			return local.SubmitOrRun(ctx, req)
+			out, err := local.SubmitOrRun(ctx, req)
+			reason := "default_local"
+			if offload == nil {
+				reason = "offload_unconfigured"
+			}
+			if out.ExecutedBackend == "" {
+				out.ExecutedBackend = "local"
+			}
+			if out.RoutingReason == "" {
+				out.RoutingReason = reason
+			}
+			return out, err
+		}
+		if offload != nil {
+			out, err := offload.SubmitOrRun(ctx, req)
+			if out.ExecutedBackend == "" {
+				out.ExecutedBackend = "offload"
+			}
+			if out.RoutingReason == "" {
+				out.RoutingReason = "only_offload"
+			}
+			return out, err
 		}
 		return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "no execution backend configured"}, nil
 	default:
 		if custom != nil {
-			return custom.SubmitOrRun(ctx, req)
+			out, err := custom.SubmitOrRun(ctx, req)
+			if out.ExecutedBackend == "" {
+				out.ExecutedBackend = backendName
+			}
+			if out.RoutingReason == "" {
+				out.RoutingReason = "explicit_custom"
+			}
+			return out, err
 		}
 		return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: fmt.Sprintf("backend %q not configured", req.Backend)}, nil
 	}
@@ -241,6 +321,40 @@ func (r *ExecutionRouter) StopSession(ctx context.Context, sessionID string) err
 	for _, b := range dedupeBackends(candidates) {
 		if err := b.StopSession(ctx, sessionID); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// StopAll forwards StopAll(ctx) to unique Local, Offload, and Extra backends that implement it.
+func (r *ExecutionRouter) StopAll(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	type stopAllBackend interface {
+		StopAll(context.Context) error
+	}
+	r.mu.RLock()
+	candidates := make([]ExecutionBackend, 0, 2+len(r.Extra))
+	if r.Local != nil {
+		candidates = append(candidates, r.Local)
+	}
+	if r.Offload != nil {
+		candidates = append(candidates, r.Offload)
+	}
+	for _, b := range r.Extra {
+		if b != nil {
+			candidates = append(candidates, b)
+		}
+	}
+	r.mu.RUnlock()
+
+	var errs []error
+	for _, b := range dedupeBackends(candidates) {
+		if sa, ok := b.(stopAllBackend); ok {
+			if err := sa.StopAll(ctx); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
@@ -304,6 +418,82 @@ func (r *ExecutionRouter) SetConcurrencyLimits(light, heavy int) {
 	for _, b := range dedupeBackends(candidates) {
 		if cl, ok := b.(concurrencyLimiter); ok {
 			cl.SetConcurrencyLimits(light, heavy)
+		}
+	}
+}
+
+// UnwrapBackends exposes unique non-nil Local, Offload, and Extra backends (Extra sorted by
+// name) so daemon wiring (server.New) can reach the executors behind the router.
+func (r *ExecutionRouter) UnwrapBackends() []ExecutionBackend {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	candidates := make([]ExecutionBackend, 0, 2+len(r.Extra))
+	if r.Local != nil {
+		candidates = append(candidates, r.Local)
+	}
+	if r.Offload != nil {
+		candidates = append(candidates, r.Offload)
+	}
+	names := make([]string, 0, len(r.Extra))
+	for name, b := range r.Extra {
+		if b != nil {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		candidates = append(candidates, r.Extra[name])
+	}
+	r.mu.RUnlock()
+	return dedupeBackends(candidates)
+}
+
+// SetOnWaitingExecCleared forwards the detached-exec waiting_exec clearing hook to unique child
+// backends that accept it, so a routed executor announces queue drains like an unwrapped one.
+func (r *ExecutionRouter) SetOnWaitingExecCleared(fn func(sessionID, leaseID string)) {
+	if r == nil {
+		return
+	}
+	type waitingExecHook interface {
+		SetOnWaitingExecCleared(func(string, string))
+	}
+	for _, b := range r.UnwrapBackends() {
+		if hook, ok := b.(waitingExecHook); ok {
+			hook.SetOnWaitingExecCleared(fn)
+		}
+	}
+}
+
+// SetIsTurnActive forwards the active-turn predicate to unique child backends that accept it, so
+// detached exec completions re-park a still-running session in 'running' instead of 'idle'.
+func (r *ExecutionRouter) SetIsTurnActive(fn func(sessionID string) bool) {
+	if r == nil {
+		return
+	}
+	type turnActiveHook interface {
+		SetIsTurnActive(func(string) bool)
+	}
+	for _, b := range r.UnwrapBackends() {
+		if hook, ok := b.(turnActiveHook); ok {
+			hook.SetIsTurnActive(fn)
+		}
+	}
+}
+
+// SetOnSessionAttentionChanged forwards the attention_state observer to unique child backends
+// that accept it so routed executors publish the same layer-1 notifications.
+func (r *ExecutionRouter) SetOnSessionAttentionChanged(fn func(sessionID, attentionState string)) {
+	if r == nil {
+		return
+	}
+	type attentionHook interface {
+		SetOnSessionAttentionChanged(func(string, string))
+	}
+	for _, b := range r.UnwrapBackends() {
+		if hook, ok := b.(attentionHook); ok {
+			hook.SetOnSessionAttentionChanged(fn)
 		}
 	}
 }
@@ -472,7 +662,8 @@ waitLoop:
 		return out
 	}
 	if timedOut {
-		out.Status = ExecStatusFailed
+		out.Status = ExecStatusInfraError
+		out.InfraError = true
 		out.ExitCode = -1
 		if execTimedOut {
 			out.InfraReason = "exec timeout"

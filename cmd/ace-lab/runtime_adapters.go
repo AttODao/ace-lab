@@ -76,7 +76,7 @@ type executionStack struct {
 	configDir  string
 	broker     *policy.Broker
 	quotaGuard quota.Guard
-	execRouter *backendRouter
+	execRouter *gate.ExecutionRouter
 	mcpSrv     *mcp.Server
 	acpMgr     *acp.WorkerManager
 }
@@ -134,15 +134,20 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	if bus != nil {
 		localOpts = append(localOpts, gate.WithLocalEventBus(bus))
 	}
-	execRouter := newBackendRouter(map[string]gate.ExecutionBackend{
-		"local":   gate.NewLocalExecutor(bundle.Daemon.Execution, localOpts...),
-		"offload": gate.NewHttpOffloadBroker(bundle.Daemon.Execution),
-	})
+	localExec := gate.NewLocalExecutor(bundle.Daemon.Execution, localOpts...)
+	execRouter := &gate.ExecutionRouter{
+		Local:               localExec,
+		AutoOffloadPatterns: bundle.Daemon.Execution.EffectiveAutoOffloadPatterns(),
+	}
+	if strings.TrimSpace(bundle.Daemon.Execution.OffloadBrokerURL) != "" {
+		execRouter.Offload = gate.NewHttpOffloadBroker(bundle.Daemon.Execution, gate.WithOffloadLocalFallback(localExec))
+	}
 
 	skillHitHook := newDaemonSkillHitHook(store)
 
 	mcpOpts := []mcp.Option{
 		mcp.WithExecSubmitter(&mcpExecAdapter{backend: execRouter, store: store}),
+		mcp.WithAutoOffload(execRouter.Offload != nil, bundle.Daemon.Execution.EffectiveAutoOffloadPatterns()),
 		mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
 		mcp.WithKnowledgeDir(bundle.Daemon.KnowledgeDir),
 		mcp.WithVendorSkillsDir(bundle.Daemon.VendorSkillsDir),
@@ -184,7 +189,7 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithManagerLimits(
 			bundle.Daemon.MaxWarmWorkers,
 			time.Duration(bundle.Daemon.IdleTTLSec)*time.Second,
-			time.Duration(bundle.Daemon.Execution.ActivityTimeoutS)*time.Second,
+			0,
 			0, 0,
 		),
 	}
@@ -668,140 +673,6 @@ func buildNotificationSinks(cfg config.NotificationsConfig) ([]notify.Notificati
 	return notify.NewSinkRegistry().Build(cfg, notify.SinkBuildDeps{
 		Clock: config.RealClock{},
 	})
-}
-
-type backendRouter struct {
-	backends map[string]gate.ExecutionBackend
-}
-
-func newBackendRouter(backends map[string]gate.ExecutionBackend) *backendRouter {
-	copied := make(map[string]gate.ExecutionBackend, len(backends))
-	for k, v := range backends {
-		if v != nil {
-			copied[k] = v
-		}
-	}
-	return &backendRouter{backends: copied}
-}
-
-func (r *backendRouter) orderedBackendNames() []string {
-	names := make([]string, 0, len(r.backends))
-	for k := range r.backends {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	return names
-}
-
-func (r *backendRouter) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
-	if r == nil {
-		return gate.ExecOutcome{}, errors.New("backendRouter: nil router")
-	}
-	target := strings.TrimSpace(req.Backend)
-	if b, ok := r.backends[target]; ok && b != nil {
-		out, err := b.SubmitOrRun(ctx, req)
-		if req.NoWake && target != "local" && err == nil && out.Status == gate.ExecStatusInfraError && out.InfraReason == gate.InfraReasonHostOfflineNoWake {
-			if local, lok := r.backends["local"]; lok && local != nil {
-				return local.SubmitOrRun(ctx, req)
-			}
-		}
-		return out, err
-	}
-	if b, ok := r.backends["local"]; ok && b != nil {
-		return b.SubmitOrRun(ctx, req)
-	}
-	return gate.ExecOutcome{}, errors.New("backendRouter: no local execution backend registered")
-}
-
-func (r *backendRouter) StopSession(ctx context.Context, sessionID string) error {
-	var errs []error
-	for _, name := range r.orderedBackendNames() {
-		if err := r.backends[name].StopSession(ctx, sessionID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (r *backendRouter) StopAll(ctx context.Context) error {
-	var errs []error
-	for _, name := range r.orderedBackendNames() {
-		if stopper, ok := r.backends[name].(interface{ StopAll(context.Context) error }); ok {
-			if err := stopper.StopAll(ctx); err != nil {
-				errs = append(errs, err)
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func (r *backendRouter) Shutdown(ctx context.Context) error {
-	return r.StopAll(ctx)
-}
-
-func (r *backendRouter) SetConcurrencyLimits(light, heavy int) {
-	if r == nil {
-		return
-	}
-	if b, ok := r.backends["local"]; ok && b != nil {
-		if limiter, ok := b.(interface{ SetConcurrencyLimits(int, int) }); ok {
-			limiter.SetConcurrencyLimits(light, heavy)
-		}
-	}
-}
-
-// UnwrapBackends exposes the non-nil child backends in orderedBackendNames() order so daemon
-// wiring (server.New) can reach the LocalExecutor hidden behind the router.
-func (r *backendRouter) UnwrapBackends() []gate.ExecutionBackend {
-	if r == nil {
-		return nil
-	}
-	out := make([]gate.ExecutionBackend, 0, len(r.backends))
-	for _, name := range r.orderedBackendNames() {
-		if b := r.backends[name]; b != nil {
-			out = append(out, b)
-		}
-	}
-	return out
-}
-
-// SetOnWaitingExecCleared forwards the detached-exec waiting_exec clearing hook to every child
-// backend that accepts it, so a routed executor announces queue drains like an unwrapped one.
-func (r *backendRouter) SetOnWaitingExecCleared(fn func(sessionID, leaseID string)) {
-	if r == nil {
-		return
-	}
-	for _, name := range r.orderedBackendNames() {
-		if hook, ok := r.backends[name].(interface{ SetOnWaitingExecCleared(func(string, string)) }); ok {
-			hook.SetOnWaitingExecCleared(fn)
-		}
-	}
-}
-
-// SetIsTurnActive forwards the active-turn predicate to every child backend that accepts it, so
-// detached exec completions re-park a still-running session in 'running' instead of 'idle'.
-func (r *backendRouter) SetIsTurnActive(fn func(sessionID string) bool) {
-	if r == nil {
-		return
-	}
-	for _, name := range r.orderedBackendNames() {
-		if hook, ok := r.backends[name].(interface{ SetIsTurnActive(func(string) bool) }); ok {
-			hook.SetIsTurnActive(fn)
-		}
-	}
-}
-
-// SetOnSessionAttentionChanged forwards the attention_state observer to every child backend
-// that accepts it so routed executors publish the same layer-1 notifications.
-func (r *backendRouter) SetOnSessionAttentionChanged(fn func(sessionID, attentionState string)) {
-	if r == nil {
-		return
-	}
-	for _, name := range r.orderedBackendNames() {
-		if hook, ok := r.backends[name].(interface{ SetOnSessionAttentionChanged(func(string, string)) }); ok {
-			hook.SetOnSessionAttentionChanged(fn)
-		}
-	}
 }
 
 type lazyRewindController struct {
@@ -2024,10 +1895,12 @@ func (a *mcpExecAdapter) SubmitOrRun(ctx context.Context, req mcp.ExecRequest) (
 		}
 	}
 	return mcp.ExecResult{
-		Status:   string(out.Status),
-		ExitCode: out.ExitCode,
-		Output:   combined,
-		JobID:    out.JobID,
+		Status:          string(out.Status),
+		ExitCode:        out.ExitCode,
+		Output:          combined,
+		JobID:           out.JobID,
+		ExecutedBackend: out.ExecutedBackend,
+		RoutingReason:   out.RoutingReason,
 	}, retErr
 }
 
@@ -2726,7 +2599,8 @@ func (c *daemonFlowController) NodeAction(ctx context.Context, req mcp.FlowNodeA
 			ResolutionState: nv.ResolutionState,
 		}, nil
 	case "skip":
-		if err := c.engine.SkipNode(ctx, req.RunID, req.NodeID); err != nil {
+		reason := strings.TrimSpace(procutil.ScrubSecrets(req.Reason))
+		if err := c.engine.SkipNodeWithReason(ctx, req.RunID, req.NodeID, flow.SkipActorMCP, reason); err != nil {
 			return mcp.FlowNodeActionResult{}, err
 		}
 		c.launchResumeAsync(req.RunID)

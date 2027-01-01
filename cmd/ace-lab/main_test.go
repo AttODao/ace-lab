@@ -2761,6 +2761,147 @@ func TestCtlReflectLimitEndToEndStrictJSON(t *testing.T) {
 	}
 }
 
+func TestCtlReflectTimeoutFlag(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "run")
+	for _, d := range []string{homeDir, cfgHome, dataHome, runDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	tokenFile := filepath.Join(tmp, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("ctl-reflect-secret\n"), 0o600); err != nil {
+		t.Fatalf("write auth token file: %v", err)
+	}
+
+	type capturedCall struct {
+		method, path, authHeader, contentType string
+		body                                  []byte
+	}
+	var (
+		hits     atomic.Int32
+		mu       sync.Mutex
+		captured []capturedCall
+	)
+	const compactResp = `{"created":0,"skipped_dedup":0,"kept_base":false,"proposals":[]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		rawBody, rerr := io.ReadAll(r.Body)
+		cerr := r.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Errorf("read/close reflect request body: read=%v close=%v", rerr, cerr)
+		}
+		mu.Lock()
+		captured = append(captured, capturedCall{
+			method:      r.Method,
+			path:        r.URL.Path,
+			authHeader:  r.Header.Get("Authorization"),
+			contentType: r.Header.Get("Content-Type"),
+			body:        rawBody,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if _, werr := w.Write([]byte(compactResp)); werr != nil {
+			t.Errorf("write reflect mock response: %v", werr)
+		}
+	}))
+	defer srv.Close()
+
+	const wantPretty = "{\n  \"created\": 0,\n  \"skipped_dedup\": 0,\n  \"kept_base\": false,\n  \"proposals\": []\n}\n"
+
+	// (a) --timeout defaults to 0 (no client timeout): omitting the flag succeeds with one POST.
+	var out bytes.Buffer
+	if err := ctlReflect([]string{"--addr", srv.URL, "--auth-token-file", tokenFile}, &out); err != nil {
+		t.Fatalf("default ctlReflect failed: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("default ctlReflect HTTP hits = %d, want 1", got)
+	}
+	mu.Lock()
+	callDefault := captured[0]
+	mu.Unlock()
+	if callDefault.method != http.MethodPost || callDefault.path != "/api/v1/ops/reflect" ||
+		callDefault.authHeader != "Bearer ctl-reflect-secret" || callDefault.contentType != "application/json" {
+		t.Fatalf("default reflect request headers/route mismatch: %+v", callDefault)
+	}
+	if string(callDefault.body) != `{}` {
+		t.Fatalf("default reflect request body = %q, want %q", string(callDefault.body), "{}")
+	}
+	if out.String() != wantPretty {
+		t.Fatalf("default ctlReflect stdout =\n%q\nwant:\n%q", out.String(), wantPretty)
+	}
+
+	// (b) Rejection cases fail locally before auth token lookup and with HTTP hits strictly 0 (S9).
+	missingTokenFile := filepath.Join(tmp, "must-not-be-read.token")
+	var rejectOut bytes.Buffer
+	err := ctlReflect([]string{"--addr", srv.URL, "--auth-token-file", missingTokenFile, "--timeout", "-1s"}, &rejectOut)
+	if err == nil || err.Error() != "ctl reflect: --timeout must be >= 0" {
+		t.Fatalf("negative --timeout err = %v, want %q", err, "ctl reflect: --timeout must be >= 0")
+	}
+	if rejectOut.Len() != 0 {
+		t.Fatalf("negative --timeout wrote unexpected stdout=%q", rejectOut.String())
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("negative --timeout sent %d HTTP requests, want 1 total (0 extra)", got)
+	}
+
+	// (c) Valid --timeout 5s (and explicit 0s) are accepted and forwarded.
+	for _, extra := range [][]string{{"--timeout", "0s"}, {"--timeout", "5s"}} {
+		out.Reset()
+		args := append([]string{"--addr", srv.URL, "--auth-token-file", tokenFile}, extra...)
+		if err := ctlReflect(args, &out); err != nil {
+			t.Fatalf("ctlReflect %v failed: %v", extra, err)
+		}
+		if out.String() != wantPretty {
+			t.Fatalf("ctlReflect %v stdout =\n%q\nwant:\n%q", extra, out.String(), wantPretty)
+		}
+	}
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("accept cases total HTTP hits = %d, want 3", got)
+	}
+
+	// (d) --timeout actually bounds the HTTP request: 80ms against a handler blocked on
+	// <-r.Context().Done() fails with a wrapped DeadlineExceeded (zero time.Sleep).
+	hangEntered := make(chan struct{})
+	var hangOnce sync.Once
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, rerr := io.Copy(io.Discard, r.Body); rerr != nil {
+			t.Errorf("hangSrv drain body: %v", rerr)
+		}
+		if cerr := r.Body.Close(); cerr != nil {
+			t.Errorf("hangSrv close body: %v", cerr)
+		}
+		hangOnce.Do(func() { close(hangEntered) })
+		<-r.Context().Done()
+	}))
+	defer hangSrv.Close()
+
+	out.Reset()
+	timeoutErr := ctlReflect([]string{"--addr", hangSrv.URL, "--auth-token-file", tokenFile, "--timeout", "80ms"}, &out)
+	if timeoutErr == nil {
+		t.Fatalf("ctlReflect --timeout 80ms unexpectedly succeeded; stdout=%q", out.String())
+	}
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) || !strings.Contains(timeoutErr.Error(), "ctl reflect:") {
+		t.Fatalf("ctlReflect --timeout 80ms err = %v, want wrapped context.DeadlineExceeded", timeoutErr)
+	}
+	select {
+	case <-hangEntered:
+	default:
+		t.Fatalf("expected hangSrv handler to have entered before timeout")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty stdout on timeout error, got %q", out.String())
+	}
+}
+
 func TestDaemonFlowAgentRunnerSingleSnapshotModelOverride(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -4693,10 +4834,10 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 	localForInfra := &routerStubExecBackend{
 		outcome: gate.ExecOutcome{JobID: "local-from-infra", Status: gate.ExecStatusPassed, Output: "local-ok-infra"},
 	}
-	routerInfra := newBackendRouter(map[string]gate.ExecutionBackend{
-		"offload": offloadInfra,
-		"local":   localForInfra,
-	})
+	routerInfra := &gate.ExecutionRouter{
+		Local:   localForInfra,
+		Offload: offloadInfra,
+	}
 
 	out, err := routerInfra.SubmitOrRun(ctx, gate.ExecRequest{
 		Backend: "offload",
@@ -4778,7 +4919,7 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 	for _, tc := range noFallbackCases {
 		offStub := &routerStubExecBackend{outcome: tc.outcome, err: tc.err}
 		locStub := &routerStubExecBackend{outcome: gate.ExecOutcome{Status: gate.ExecStatusPassed, Output: "unexpected-local"}}
-		r := newBackendRouter(map[string]gate.ExecutionBackend{"offload": offStub, "local": locStub})
+		r := &gate.ExecutionRouter{Local: locStub, Offload: offStub}
 		gotOut, gotErr := r.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true})
 		if locStub.callCount() != 0 {
 			t.Fatalf("case %s unexpectedly fell back to local (%d calls)", tc.name, locStub.callCount())
@@ -4793,7 +4934,7 @@ func TestBackendRouterNoWakeFallsBackToLocal(t *testing.T) {
 	offOnly := &routerStubExecBackend{
 		outcome: gate.ExecOutcome{Status: gate.ExecStatusInfraError, InfraReason: gate.InfraReasonHostOfflineNoWake},
 	}
-	routerNoLocal := newBackendRouter(map[string]gate.ExecutionBackend{"offload": offOnly})
+	routerNoLocal := &gate.ExecutionRouter{Offload: offOnly}
 	gotOut, gotErr := routerNoLocal.SubmitOrRun(ctx, gate.ExecRequest{Backend: "offload", Cmd: "true", NoWake: true})
 	if gotErr != nil || gotOut.Status != gate.ExecStatusInfraError || gotOut.InfraReason != gate.InfraReasonHostOfflineNoWake {
 		t.Fatalf("NoWake=true without local backend = (%+v, %v), want infra_error %q", gotOut, gotErr, gate.InfraReasonHostOfflineNoWake)
@@ -7992,11 +8133,11 @@ func (d *backendRouterWiringDriver) Steer(context.Context, string, string) (bool
 func (d *backendRouterWiringDriver) CancelSession(string) error { return nil }
 
 // backendRouterWiringEnv is a real-SQLite daemon fixture whose Options.Backend is a
-// *backendRouter wrapping a real gate.LocalExecutor, mirroring cmdDaemon.
+// *gate.ExecutionRouter wrapping a real gate.LocalExecutor, mirroring cmdDaemon.
 type backendRouterWiringEnv struct {
 	store         *db.Store
 	bus           *notify.EventBus
-	router        *backendRouter
+	router        *gate.ExecutionRouter
 	localExec     *gate.LocalExecutor
 	clock         *config.FakeClock
 	syncTimeout   time.Duration
@@ -8194,7 +8335,7 @@ func waitBackendRouterWiringBusEvent(t *testing.T, sub *notify.Subscription, tim
 }
 
 // newBackendRouterWiringEnv builds a real-SQLite daemon fixture whose server.Options.Backend is
-// the *backendRouter wrapping a real LocalExecutor, exactly like cmdDaemon wires it.
+// the *gate.ExecutionRouter wrapping a real LocalExecutor, exactly like cmdDaemon wires it.
 func newBackendRouterWiringEnv(t *testing.T) *backendRouterWiringEnv {
 	t.Helper()
 	ctx := context.Background()
@@ -8272,8 +8413,8 @@ func newBackendRouterWiringEnv(t *testing.T) *backendRouterWiringEnv {
 	})
 
 	// cmdDaemon wiring order: publish attention transitions, wrap the LocalExecutor in the
-	// backendRouter, then hand the *backendRouter itself to server.New as Options.Backend.
-	env.router = newBackendRouter(map[string]gate.ExecutionBackend{"local": env.localExec})
+	// gate.ExecutionRouter, then hand the *gate.ExecutionRouter itself to server.New as Options.Backend.
+	env.router = &gate.ExecutionRouter{Local: env.localExec}
 	env.router.SetOnSessionAttentionChanged(func(sessionID, attentionState string) {
 		env.mu.Lock()
 		env.attention[sessionID] = append(env.attention[sessionID], attentionState)
@@ -8377,7 +8518,7 @@ func newBackendRouterWiringEnv(t *testing.T) *backendRouterWiringEnv {
 
 // TestBackendRouterWiresWaitingExecCallbacksThroughServerNew pins the production wiring contract
 // that cmdDaemon relies on: server.New must reach the LocalExecutor hidden behind
-// *backendRouter, so a detached ace_exec job that completes while the originating turn is still
+// *gate.ExecutionRouter, so a detached ace_exec job that completes while the originating turn is still
 // active re-parks the session in 'running' instead of demoting it to 'idle' in SQLite (S1/S2/S3).
 func TestBackendRouterWiresWaitingExecCallbacksThroughServerNew(t *testing.T) {
 	env := newBackendRouterWiringEnv(t)
@@ -8386,9 +8527,9 @@ func TestBackendRouterWiresWaitingExecCallbacksThroughServerNew(t *testing.T) {
 	if got := env.router.UnwrapBackends(); len(got) != 1 || got[0] != gate.ExecutionBackend(env.localExec) {
 		t.Fatalf("UnwrapBackends() = %v, want [localExec]", got)
 	}
-	var nilRouter *backendRouter
+	var nilRouter *gate.ExecutionRouter
 	if got := nilRouter.UnwrapBackends(); len(got) != 0 {
-		t.Fatalf("nil backendRouter.UnwrapBackends() = %v, want empty", got)
+		t.Fatalf("nil ExecutionRouter.UnwrapBackends() = %v, want empty", got)
 	}
 	nilRouter.SetOnWaitingExecCleared(func(string, string) {})
 	nilRouter.SetIsTurnActive(func(string) bool { return true })

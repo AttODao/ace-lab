@@ -40,6 +40,7 @@ The Tier-1 contracts in `docs/contracts/` are the machine-verified single source
 | ACP wire protocol, drivers, turns, sessions, hooks, quota | — | `docs/design.md` §5.1-§5.6; `docs/spec.md` §2.2, §3.3-§3.4 |
 | Policy Broker, edit strategies, shell hardening | — | `docs/design.md` §4.1-§4.2; `docs/spec.md` §2.1 |
 | Gates, Visual Evidence, review swarms, Flow DAG, `SwarmEngine` | — | `docs/design.md` §6.1-§6.5; `docs/spec.md` §3.1, §3.6, §4.1-§4.2 |
+| Timeout classes, stop SLA, offload routing, Flow `exec` skip/retry policy | `docs/contracts/timeouts.md` | `docs/design.md` §5.4, §5.7, §6.1; `docs/spec.md` §3.1-§3.2 |
 | Config schemas, model profiles, drop-in plugins, knowledge loop | — | `docs/design.md` §2.3-§2.5; `docs/spec.md` §6.1-§6.3, §7.1-§7.4 |
 | Testing, anti-slop rules, fuzz oracles, verification gates | — | `docs/test-plan.md` §1.1-§1.3, §2.1-§2.9 |
 
@@ -58,7 +59,7 @@ nix flake check -L
 
 ## 4. Authoritative Documentation Map
 
-- **Tier-1 contracts**: `docs/contracts/architecture-layers.md`, `docs/contracts/schema-ledger.md`, `docs/contracts/api-and-mcp.md`, `docs/contracts/ui-tokens-and-views.md`
+- **Tier-1 contracts**: `docs/contracts/architecture-layers.md`, `docs/contracts/schema-ledger.md`, `docs/contracts/api-and-mcp.md`, `docs/contracts/timeouts.md`, `docs/contracts/ui-tokens-and-views.md`
 - **Tier-2 specification**: `docs/spec.md` (Part I generic core + Part II `profiles/attodao/`)
 - **Tier-2 design**: `docs/design.md` (acyclic `L0` -> `L8` architecture, schemas, security and verification contracts)
 - **Tier-2 tests**: `docs/test-plan.md` (anti-slop rules `S1`-`S9` and independent fuzz oracles)

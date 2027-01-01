@@ -566,8 +566,8 @@ func TestExecutionBackendAutoDetachAndRealStrataWakeOffloadBroker(t *testing.T) 
 		silentPID := <-started
 		clock.Advance(10 * time.Second)
 		silentOut := <-silentDone
-		if silentOut.Status != ExecStatusFailed || silentOut.InfraReason != "activity timeout" {
-			t.Fatalf("silent hang unexpected outcome: %+v", silentOut)
+		if silentOut.Status != ExecStatusInfraError || !silentOut.InfraError || silentOut.ExitCode != -1 || silentOut.InfraReason != "activity timeout" {
+			t.Fatalf("silent hang unexpected outcome: %+v, want infra_error/InfraError=true/exit=-1/activity timeout", silentOut)
 		}
 		requireESRCH(t, silentPID)
 
@@ -609,8 +609,8 @@ func TestExecutionBackendAutoDetachAndRealStrataWakeOffloadBroker(t *testing.T) 
 		}
 		clock.Advance(6 * time.Second)
 		rOut := <-resetDone2
-		if rOut.Status != ExecStatusFailed || rOut.InfraReason != "activity timeout" {
-			t.Fatalf("expected activity timeout at t+16s, got %+v", rOut)
+		if rOut.Status != ExecStatusInfraError || !rOut.InfraError || rOut.ExitCode != -1 || rOut.InfraReason != "activity timeout" {
+			t.Fatalf("expected activity timeout infra_error at t+16s, got %+v", rOut)
 		}
 		requireESRCH(t, resetPID)
 	})
@@ -7984,7 +7984,7 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 	setMode("offline")
 	for i, backend := range []string{"default", "", "offload"} {
 		fbOut, fbErr := router.SubmitOrRun(ctx, ExecRequest{
-			JobID: fmt.Sprintf("nw-fb-%d", i), SessionID: "s-nw", Cmd: "printf ran-local", Backend: backend, NoWake: true,
+			JobID: fmt.Sprintf("nw-fb-%d", i), SessionID: "s-nw", Cmd: "printf ran-local", Backend: backend, LockClass: "heavy", NoWake: true,
 		})
 		if fbErr != nil || fbOut.Status != ExecStatusPassed || fbOut.Output != "ran-local" {
 			t.Fatalf("router backend=%q NoWake offline = (%+v, %v), want local passed", backend, fbOut, fbErr)
@@ -8006,7 +8006,7 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 		setMode(tc.mode)
 		for _, backend := range []string{"default", "offload"} {
 			nfOut, nfErr := router.SubmitOrRun(ctx, ExecRequest{
-				JobID: "nw-nofb-" + tc.mode + "-" + backend, SessionID: "s-nw", Cmd: "printf should-not-run", Backend: backend, NoWake: true,
+				JobID: "nw-nofb-" + tc.mode + "-" + backend, SessionID: "s-nw", Cmd: "printf should-not-run", Backend: backend, LockClass: "heavy", NoWake: true,
 			})
 			if nfErr != nil || nfOut.Status != ExecStatusInfraError || nfOut.InfraReason != tc.want || localStarted.Load() != 3 {
 				t.Fatalf("NoWake=true %s backend=%q = (%+v, %v) localStarted=%d, want infra_error/%s without local fallback",
@@ -8017,7 +8017,7 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 
 	setMode("paused")
 	noFallbackOut, noFallbackErr := router.SubmitOrRun(ctx, ExecRequest{
-		JobID: "wake-paused-no-fb", SessionID: "s-nw", Cmd: "printf should-not-run", Backend: "default", NoWake: false,
+		JobID: "wake-paused-no-fb", SessionID: "s-nw", Cmd: "printf should-not-run", Backend: "default", LockClass: "heavy", NoWake: false,
 	})
 	if noFallbackErr != nil || noFallbackOut.Status != ExecStatusInfraError || noFallbackOut.InfraReason != InfraReasonPausedByHuman || localStarted.Load() != 3 {
 		t.Fatalf("NoWake=false paused = (%+v, %v) localStarted=%d, want infra_error without local fallback",
@@ -8027,7 +8027,7 @@ func TestOffloadNoWakeShortCircuitAndDefaultRouterFallback(t *testing.T) {
 	// 3. ExecutionRouter default + NoWake: true runs on Offload when host is online (HTTP 200).
 	setMode("online")
 	onOut, onErr := router.SubmitOrRun(ctx, ExecRequest{
-		JobID: "nw-online", SessionID: "s-nw", Cmd: "printf ran-remote", Backend: "default", NoWake: true,
+		JobID: "nw-online", SessionID: "s-nw", Cmd: "printf ran-remote", Backend: "default", LockClass: "heavy", NoWake: true,
 	})
 	if onErr != nil || onOut.Status != ExecStatusPassed || onOut.Output != "OFFLOAD:ran-remote" {
 		t.Fatalf("router NoWake online = (%+v, %v), want offload passed", onOut, onErr)
@@ -8113,13 +8113,18 @@ func TestExecutionRouterNoWakeFallbackScope(t *testing.T) {
 			router := &ExecutionRouter{Local: local, Offload: offload}
 
 			out, err := router.SubmitOrRun(ctx, ExecRequest{
-				JobID:   "job-fb-" + backend,
-				Backend: backend,
-				Cmd:     "true",
-				NoWake:  true,
+				JobID:     "job-fb-" + backend,
+				Backend:   backend,
+				Cmd:       "true",
+				LockClass: "heavy",
+				NoWake:    true,
 			})
 			if err != nil || out.Status != ExecStatusPassed || out.Output != "local-ok" {
 				t.Fatalf("backend=%q NoWake=true HOST_OFFLINE_NO_WAKE = (%+v, %v), want local passed", backend, out, err)
+			}
+			if out.ExecutedBackend != "local" || out.RoutingReason != "offload_no_wake_fallback" {
+				t.Fatalf("backend=%q fallback attribution = (%q, %q), want (local, offload_no_wake_fallback)",
+					backend, out.ExecutedBackend, out.RoutingReason)
 			}
 			if offloadCalls, localCalls := offload.calls.Load(), local.calls.Load(); offloadCalls != 1 || localCalls != 1 {
 				t.Fatalf("backend=%q call counts = (offload=%d, local=%d), want (1, 1)", backend, offloadCalls, localCalls)
@@ -8180,10 +8185,11 @@ func TestExecutionRouterNoWakeFallbackScope(t *testing.T) {
 				router := &ExecutionRouter{Local: local, Offload: offload}
 
 				out, err := router.SubmitOrRun(ctx, ExecRequest{
-					JobID:   "job-nofb-" + tc.name + "-" + backend,
-					Backend: backend,
-					Cmd:     "true",
-					NoWake:  true,
+					JobID:     "job-nofb-" + tc.name + "-" + backend,
+					Backend:   backend,
+					Cmd:       "true",
+					LockClass: "heavy",
+					NoWake:    true,
 				})
 				if localCalls := local.calls.Load(); localCalls != 0 {
 					t.Fatalf("backend=%q case=%s unexpectedly fell back to local (localCalls=%d, want 0)", backend, tc.name, localCalls)
@@ -8194,6 +8200,14 @@ func TestExecutionRouterNoWakeFallbackScope(t *testing.T) {
 				if !errors.Is(err, tc.err) || out.Status != tc.out.Status || out.InfraReason != tc.out.InfraReason {
 					t.Fatalf("backend=%q case=%s = (%+v, %v), want status=%q reason=%q err=%v",
 						backend, tc.name, out, err, tc.out.Status, tc.out.InfraReason, tc.err)
+				}
+				wantReason := "lock_class=heavy"
+				if backend == "offload" {
+					wantReason = "explicit_offload"
+				}
+				if out.ExecutedBackend != "offload" || out.RoutingReason != wantReason {
+					t.Fatalf("backend=%q case=%s attribution = (%q, %q), want (offload, %s)",
+						backend, tc.name, out.ExecutedBackend, out.RoutingReason, wantReason)
 				}
 			})
 		}
@@ -8211,10 +8225,11 @@ func TestExecutionRouterNoWakeFallbackScope(t *testing.T) {
 			router := &ExecutionRouter{Local: local, Offload: offload}
 
 			out, err := router.SubmitOrRun(ctx, ExecRequest{
-				JobID:   "job-wake-" + backend,
-				Backend: backend,
-				Cmd:     "true",
-				NoWake:  false,
+				JobID:     "job-wake-" + backend,
+				Backend:   backend,
+				Cmd:       "true",
+				LockClass: "heavy",
+				NoWake:    false,
 			})
 			if localCalls := local.calls.Load(); localCalls != 0 {
 				t.Fatalf("backend=%q NoWake=false unexpectedly fell back to local (localCalls=%d, want 0)", backend, localCalls)
@@ -8234,10 +8249,11 @@ func TestExecutionRouterNoWakeFallbackScope(t *testing.T) {
 			router := &ExecutionRouter{Offload: offload}
 
 			out, err := router.SubmitOrRun(ctx, ExecRequest{
-				JobID:   "job-nillocal-" + backend,
-				Backend: backend,
-				Cmd:     "true",
-				NoWake:  true,
+				JobID:     "job-nillocal-" + backend,
+				Backend:   backend,
+				Cmd:       "true",
+				LockClass: "heavy",
+				NoWake:    true,
 			})
 			if err != nil || out.Status != ExecStatusInfraError || out.InfraReason != InfraReasonHostOfflineNoWake || offload.calls.Load() != 1 {
 				t.Fatalf("backend=%q Local=nil = (%+v, %v, offloadCalls=%d), want infra_error/%s",
@@ -10625,6 +10641,188 @@ func TestLocalExecutorSessionAttentionChangedNoSleepAndZeroRowNoOp(t *testing.T)
 	})
 }
 
+// TestExecutionRouterDefaultRoutingMatrix pins the documented default routing contract:
+// "default"/"" offloads heavy lock classes and commands matching execution.auto_offload_patterns,
+// runs everything else locally, keeps explicit local/offload backends authoritative, falls back
+// cleanly to Local when offload is unconfigured, and attributes executed_backend/routing_reason.
+func TestExecutionRouterDefaultRoutingMatrix(t *testing.T) {
+	ctx := context.Background()
+
+	type routeCase struct {
+		name         string
+		backend      string
+		lockClass    string
+		cmd          string
+		argv         []string
+		wantExecuted string
+		wantReason   string
+	}
+
+	newRouter := func() (*ExecutionRouter, *stubOutcomeBackend, *stubOutcomeBackend) {
+		local := &stubOutcomeBackend{out: ExecOutcome{Status: ExecStatusPassed, Output: "local-ran"}}
+		offload := &stubOutcomeBackend{out: ExecOutcome{Status: ExecStatusPassed, Output: "offload-ran"}}
+		return &ExecutionRouter{Local: local, Offload: offload}, local, offload
+	}
+
+	assertRoute := func(t *testing.T, router *ExecutionRouter, local, offload *stubOutcomeBackend, tc routeCase) {
+		t.Helper()
+		localBefore, offloadBefore := local.calls.Load(), offload.calls.Load()
+		out, err := router.SubmitOrRun(ctx, ExecRequest{
+			JobID:     "route-" + tc.name,
+			Backend:   tc.backend,
+			LockClass: tc.lockClass,
+			Cmd:       tc.cmd,
+			Argv:      tc.argv,
+		})
+		if err != nil {
+			t.Fatalf("SubmitOrRun(%s) err = %v, want nil", tc.name, err)
+		}
+		if out.Status != ExecStatusPassed || out.InfraError {
+			t.Fatalf("SubmitOrRun(%s) = %+v, want passed with InfraError=false", tc.name, out)
+		}
+		wantOutput := "local-ran"
+		if tc.wantExecuted == "offload" {
+			wantOutput = "offload-ran"
+		}
+		if out.Output != wantOutput {
+			t.Fatalf("SubmitOrRun(%s) output = %q, want %q (wrong backend executed)", tc.name, out.Output, wantOutput)
+		}
+		if out.ExecutedBackend != tc.wantExecuted || out.RoutingReason != tc.wantReason {
+			t.Fatalf("SubmitOrRun(%s) attribution = (%q, %q), want (%q, %q)",
+				tc.name, out.ExecutedBackend, out.RoutingReason, tc.wantExecuted, tc.wantReason)
+		}
+		wantLocal, wantOffload := int32(0), int32(0)
+		if tc.wantExecuted == "local" {
+			wantLocal = 1
+		} else {
+			wantOffload = 1
+		}
+		if got := local.calls.Load() - localBefore; got != wantLocal {
+			t.Fatalf("SubmitOrRun(%s) local calls = %d, want %d", tc.name, got, wantLocal)
+		}
+		if got := offload.calls.Load() - offloadBefore; got != wantOffload {
+			t.Fatalf("SubmitOrRun(%s) offload calls = %d, want %d", tc.name, got, wantOffload)
+		}
+	}
+
+	// 1. Positive: heavy lock class and auto_offload_patterns commands route to Offload.
+	offloadCases := []routeCase{
+		{name: "heavy_default", backend: "default", lockClass: "heavy", cmd: "true", wantExecuted: "offload", wantReason: "lock_class=heavy"},
+		{name: "heavy_empty_backend", backend: "", lockClass: "heavy", cmd: "true", wantExecuted: "offload", wantReason: "lock_class=heavy"},
+		{name: "heavy_case_and_space", backend: "default", lockClass: " Heavy ", cmd: "gofmt -l .", wantExecuted: "offload", wantReason: "lock_class=heavy"},
+		{name: "pattern_nix_flake_check", backend: "default", cmd: "nix flake check -L", wantExecuted: "offload", wantReason: "auto_offload_pattern"},
+		{name: "pattern_go_test", backend: "", cmd: "go test ./...", wantExecuted: "offload", wantReason: "auto_offload_pattern"},
+		{name: "pattern_env_prefixed_go_test", backend: "default", cmd: "CGO_ENABLED=0 go test ./internal/gate/...", wantExecuted: "offload", wantReason: "auto_offload_pattern"},
+		{name: "pattern_argv_command", backend: "default", argv: []string{"go", "test", "./..."}, wantExecuted: "offload", wantReason: "auto_offload_pattern"},
+		{name: "explicit_offload_light", backend: "offload", cmd: "gofmt -l .", wantExecuted: "offload", wantReason: "explicit_offload"},
+	}
+	for _, tc := range offloadCases {
+		t.Run("offload_"+tc.name, func(t *testing.T) {
+			router, local, offload := newRouter()
+			assertRoute(t, router, local, offload, tc)
+		})
+	}
+
+	// 2. Negative: lightweight commands and explicit local stay Local.
+	localCases := []routeCase{
+		{name: "light_gofmt", backend: "default", cmd: "gofmt -l .", wantExecuted: "local", wantReason: "default_local"},
+		{name: "light_git_status", backend: "default", cmd: "git status", wantExecuted: "local", wantReason: "default_local"},
+		{name: "light_empty_backend", backend: "", cmd: "git status", wantExecuted: "local", wantReason: "default_local"},
+		{name: "light_lock_class", backend: "default", lockClass: "light", cmd: "printf hi", wantExecuted: "local", wantReason: "default_local"},
+		{name: "explicit_local_heavy", backend: "local", lockClass: "heavy", cmd: "go test ./...", wantExecuted: "local", wantReason: "explicit_local"},
+		{name: "explicit_local_light", backend: "local", cmd: "git status", wantExecuted: "local", wantReason: "explicit_local"},
+	}
+	for _, tc := range localCases {
+		t.Run("local_"+tc.name, func(t *testing.T) {
+			router, local, offload := newRouter()
+			assertRoute(t, router, local, offload, tc)
+		})
+	}
+
+	// 3. Boundary: pattern-list overrides and unregistered custom backends.
+	t.Run("custom_patterns_override_defaults", func(t *testing.T) {
+		router, local, offload := newRouter()
+		router.AutoOffloadPatterns = []string{"make test"}
+		assertRoute(t, router, local, offload, routeCase{name: "custom_miss", backend: "default", cmd: "go test ./...", wantExecuted: "local", wantReason: "default_local"})
+		assertRoute(t, router, local, offload, routeCase{name: "custom_hit", backend: "default", cmd: "make test", wantExecuted: "offload", wantReason: "auto_offload_pattern"})
+	})
+	t.Run("explicit_empty_patterns_disable_matching", func(t *testing.T) {
+		router, local, offload := newRouter()
+		router.AutoOffloadPatterns = []string{}
+		assertRoute(t, router, local, offload, routeCase{name: "empty_patterns_go_test", backend: "default", cmd: "go test ./...", wantExecuted: "local", wantReason: "default_local"})
+		assertRoute(t, router, local, offload, routeCase{name: "empty_patterns_heavy", backend: "default", lockClass: "heavy", cmd: "go test ./...", wantExecuted: "offload", wantReason: "lock_class=heavy"})
+	})
+	t.Run("unknown_backend_is_infra_error", func(t *testing.T) {
+		router, local, offload := newRouter()
+		out, err := router.SubmitOrRun(ctx, ExecRequest{JobID: "route-unknown", Backend: "gpu", Cmd: "true"})
+		if err != nil || out.Status != ExecStatusInfraError || out.InfraReason != `backend "gpu" not configured` {
+			t.Fatalf("unknown backend = (%+v, %v), want infra_error/backend \"gpu\" not configured", out, err)
+		}
+		if local.calls.Load() != 0 || offload.calls.Load() != 0 {
+			t.Fatalf("unknown backend side effects: local=%d offload=%d, want 0/0", local.calls.Load(), offload.calls.Load())
+		}
+	})
+
+	// 4. Standalone (Offload == nil): every default-routed command runs locally with zero infra errors.
+	t.Run("standalone_offload_nil_routes_local", func(t *testing.T) {
+		for _, tc := range []routeCase{
+			{name: "heavy", backend: "default", lockClass: "heavy", cmd: "go test ./...", wantExecuted: "local", wantReason: "offload_unconfigured"},
+			{name: "pattern", backend: "", cmd: "nix flake check -L", wantExecuted: "local", wantReason: "offload_unconfigured"},
+			{name: "light", backend: "default", cmd: "git status", wantExecuted: "local", wantReason: "offload_unconfigured"},
+		} {
+			local := &stubOutcomeBackend{out: ExecOutcome{Status: ExecStatusPassed, Output: "local-ran"}}
+			router := &ExecutionRouter{Local: local}
+			out, err := router.SubmitOrRun(ctx, ExecRequest{
+				JobID: "standalone-" + tc.name, Backend: tc.backend, LockClass: tc.lockClass, Cmd: tc.cmd,
+			})
+			if err != nil || out.Status != ExecStatusPassed || out.InfraError || out.InfraReason != "" {
+				t.Fatalf("standalone %s = (%+v, %v), want passed with zero infra errors", tc.name, out, err)
+			}
+			if out.ExecutedBackend != tc.wantExecuted || out.RoutingReason != tc.wantReason {
+				t.Fatalf("standalone %s attribution = (%q, %q), want (%q, %q)",
+					tc.name, out.ExecutedBackend, out.RoutingReason, tc.wantExecuted, tc.wantReason)
+			}
+			if local.calls.Load() != 1 {
+				t.Fatalf("standalone %s local calls = %d, want 1", tc.name, local.calls.Load())
+			}
+		}
+		// Explicit offload with no offload backend stays an infra error with zero local side effects.
+		local := &stubOutcomeBackend{out: ExecOutcome{Status: ExecStatusPassed, Output: "local-ran"}}
+		router := &ExecutionRouter{Local: local}
+		out, err := router.SubmitOrRun(ctx, ExecRequest{JobID: "standalone-explicit-offload", Backend: "offload", Cmd: "true"})
+		if err != nil || out.Status != ExecStatusInfraError || out.InfraReason != "offload backend not configured" || local.calls.Load() != 0 {
+			t.Fatalf("standalone explicit offload = (%+v, %v, localCalls=%d), want infra_error/offload backend not configured",
+				out, err, local.calls.Load())
+		}
+	})
+
+	// 5. NoWake fallback on HOST_OFFLINE_NO_WAKE attributes Local with offload_no_wake_fallback.
+	t.Run("nowake_host_offline_fallback_attribution", func(t *testing.T) {
+		for _, tc := range []routeCase{
+			{name: "heavy", backend: "default", lockClass: "heavy", cmd: "go test ./...", wantExecuted: "local", wantReason: "offload_no_wake_fallback"},
+			{name: "pattern", backend: "", cmd: "nix flake check -L", wantExecuted: "local", wantReason: "offload_no_wake_fallback"},
+		} {
+			local := &stubOutcomeBackend{out: ExecOutcome{Status: ExecStatusPassed, Output: "local-ran"}}
+			offload := &stubOutcomeBackend{out: ExecOutcome{Status: ExecStatusInfraError, InfraReason: InfraReasonHostOfflineNoWake}}
+			router := &ExecutionRouter{Local: local, Offload: offload}
+			out, err := router.SubmitOrRun(ctx, ExecRequest{
+				JobID: "nw-route-" + tc.name, Backend: tc.backend, LockClass: tc.lockClass, Cmd: tc.cmd, NoWake: true,
+			})
+			if err != nil || out.Status != ExecStatusPassed || out.Output != "local-ran" {
+				t.Fatalf("NoWake fallback %s = (%+v, %v), want local passed", tc.name, out, err)
+			}
+			if out.ExecutedBackend != "local" || out.RoutingReason != "offload_no_wake_fallback" {
+				t.Fatalf("NoWake fallback %s attribution = (%q, %q), want (local, offload_no_wake_fallback)",
+					tc.name, out.ExecutedBackend, out.RoutingReason)
+			}
+			if offload.calls.Load() != 1 || local.calls.Load() != 1 {
+				t.Fatalf("NoWake fallback %s calls = (offload=%d, local=%d), want (1, 1)",
+					tc.name, offload.calls.Load(), local.calls.Load())
+			}
+		}
+	})
+}
+
 // TestGateRunnerSetSessionAttentionNotifiesWebAndSkipsFlowWorkers pins the gate-side
 // attention_state contract on real SQLite: a user-facing session is transitioned and the
 // WithOnAttentionChanged hook fires exactly once per committed transition, while flow worker
@@ -11239,4 +11437,443 @@ func TestEffectiveImplReviewRoundsResolution(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestHttpOffloadBrokerConfiguredAndDoubleWrapGuard covers the Configured() URL gate and the
+// offload double-wrap guard: a request that already carries the configured offload command
+// (cmd "offload run ..." or argv ["offload","run",...]) runs verbatim and never double-prepends
+// "offload run --" on the spawned argv.
+func TestHttpOffloadBrokerConfiguredAndDoubleWrapGuard(t *testing.T) {
+	if got := NewHttpOffloadBroker(config.ExecutionConfig{}).Configured(); got {
+		t.Fatal("Configured() with empty offload_broker_url = true, want false")
+	}
+	if got := NewHttpOffloadBroker(config.ExecutionConfig{OffloadBrokerURL: "   "}).Configured(); got {
+		t.Fatal("Configured() with blank offload_broker_url = true, want false")
+	}
+	if got := NewHttpOffloadBroker(config.ExecutionConfig{OffloadBrokerURL: "http://127.0.0.1:1"}).Configured(); !got {
+		t.Fatal("Configured() with offload_broker_url set = false, want true")
+	}
+	var nilBroker *HttpOffloadBroker
+	if nilBroker.Configured() {
+		t.Fatal("nil broker Configured() = true, want false")
+	}
+
+	equalArgv := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	base := []string{"offload", "run"}
+	argvCases := []struct {
+		name string
+		req  ExecRequest
+		base []string
+		want []string
+	}{
+		{
+			name: "cmd_already_wrapped_runs_verbatim",
+			req:  ExecRequest{Cmd: "offload run -- go test ./..."},
+			base: base,
+			want: []string{"sh", "-lc", "offload run -- go test ./..."},
+		},
+		{
+			name: "argv_already_wrapped_runs_verbatim",
+			req:  ExecRequest{Cmd: "offload run -- go test ./...", Argv: []string{"offload", "run", "--", "go", "test", "./..."}},
+			base: base,
+			want: []string{"offload", "run", "--", "go", "test", "./..."},
+		},
+		{
+			name: "cmd_not_wrapped_is_wrapped_once",
+			req:  ExecRequest{Cmd: "go test ./..."},
+			base: base,
+			want: []string{"offload", "run", "--", "sh", "-lc", "go test ./..."},
+		},
+		{
+			name: "argv_not_wrapped_is_wrapped_once",
+			req:  ExecRequest{Cmd: "go test ./...", Argv: []string{"go", "test", "./..."}},
+			base: base,
+			want: []string{"offload", "run", "--", "go", "test", "./..."},
+		},
+		{
+			name: "boundary_exact_wrapper_only",
+			req:  ExecRequest{Cmd: "offload run"},
+			base: base,
+			want: []string{"sh", "-lc", "offload run"},
+		},
+		{
+			name: "boundary_shorter_than_wrapper_is_wrapped",
+			req:  ExecRequest{Cmd: "offload"},
+			base: base,
+			want: []string{"offload", "run", "--", "sh", "-lc", "offload"},
+		},
+		{
+			name: "boundary_extra_token_is_not_a_wrapper_match",
+			req:  ExecRequest{Cmd: "offload runbook -- go test ./..."},
+			base: base,
+			want: []string{"offload", "run", "--", "sh", "-lc", "offload runbook -- go test ./..."},
+		},
+		{
+			name: "custom_base_requires_configured_wrapper",
+			req:  ExecRequest{Cmd: "offload run -- go test ./..."},
+			base: []string{"demo", "offload", "run"},
+			want: []string{"demo", "offload", "run", "--", "sh", "-lc", "offload run -- go test ./..."},
+		},
+	}
+	for _, tc := range argvCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildOffloadArgv(tc.req, tc.base)
+			if !equalArgv(got, tc.want) {
+				t.Fatalf("buildOffloadArgv(%+v, %v) = %v, want %v", tc.req, tc.base, got, tc.want)
+			}
+		})
+	}
+
+	// End-to-end: the argv actually spawned through SubmitOrRun must carry the wrapper once.
+	clock := config.NewFakeClock(time.Date(2027, 2, 3, 4, 5, 6, 0, time.UTC))
+	baseDir, _, _, _, _ := setupGateEnv(t, clock)
+	argvLog := filepath.Join(baseDir, "offload-argv.log")
+	t.Setenv("OFFLOAD_ARGV_LOG", argvLog)
+	offloadDir := filepath.Join(baseDir, "pathbin")
+	if err := os.MkdirAll(offloadDir, 0o750); err != nil {
+		t.Fatalf("mkdir fake offload dir: %v", err)
+	}
+	fakeOffload := filepath.Join(offloadDir, "offload")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$OFFLOAD_ARGV_LOG\"\nif [ \"$1\" = \"run\" ]; then shift; fi\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n"
+	if err := os.WriteFile(fakeOffload, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake offload: %v", err)
+	}
+	t.Setenv("PATH", offloadDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write([]byte(`{"ok":true,"lease_id":"lease-dw-1"}`)); err != nil {
+				return
+			}
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write([]byte(`{"ok":true}`)); err != nil {
+				return
+			}
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	newBroker := func() *HttpOffloadBroker {
+		return NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:   srv.URL,
+			OffloadCommand:     "offload run",
+			OffloadLeaseTTLSec: 120,
+			OffloadWoLGraceSec: 600,
+			ActivityTimeoutS:   60,
+		}, WithOffloadClock(clock))
+	}
+	readArgvLog := func(t *testing.T) []string {
+		t.Helper()
+		raw, err := os.ReadFile(argvLog)
+		if err != nil {
+			t.Fatalf("read argv log: %v", err)
+		}
+		if rerr := os.Remove(argvLog); rerr != nil {
+			t.Fatalf("reset argv log: %v", rerr)
+		}
+		return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		req      ExecRequest
+		wantOut  string
+		wantArgv []string
+	}{
+		{
+			name:     "spawn_cmd_already_wrapped",
+			req:      ExecRequest{JobID: "dw-cmd", SessionID: "s-dw", Cmd: "offload run -- printf wrapped-cmd-ok", Backend: "offload"},
+			wantOut:  "wrapped-cmd-ok",
+			wantArgv: []string{"run", "--", "printf", "wrapped-cmd-ok"},
+		},
+		{
+			name:     "spawn_argv_already_wrapped",
+			req:      ExecRequest{JobID: "dw-argv", SessionID: "s-dw", Cmd: "offload run -- printf wrapped-argv-ok", Argv: []string{"offload", "run", "--", "printf", "wrapped-argv-ok"}, Backend: "offload"},
+			wantOut:  "wrapped-argv-ok",
+			wantArgv: []string{"run", "--", "printf", "wrapped-argv-ok"},
+		},
+		{
+			name:     "spawn_plain_command_wrapped_once",
+			req:      ExecRequest{JobID: "dw-plain", SessionID: "s-dw", Cmd: "printf plain-ok", Backend: "offload"},
+			wantOut:  "plain-ok",
+			wantArgv: []string{"run", "--", "sh", "-lc", "printf plain-ok"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := newBroker().SubmitOrRun(context.Background(), tc.req)
+			if err != nil || out.Status != ExecStatusPassed || strings.TrimSpace(out.Output) != tc.wantOut {
+				t.Fatalf("SubmitOrRun = (%+v, %v), want passed/%q", out, err, tc.wantOut)
+			}
+			got := readArgvLog(t)
+			if !equalArgv(got, tc.wantArgv) {
+				t.Fatalf("spawned offload argv = %v, want %v (single wrapper only)", got, tc.wantArgv)
+			}
+		})
+	}
+}
+
+// TestLocalExecutorZeroQueueWaitTimeoutNeverDetaches pins NewLocalExecutor keeping
+// QueueWaitTimeoutS=0 as disabled (never coerced to 60): a queued caller blocks on semaphore
+// acquisition instead of returning ExecStatusDetachedQueued, and negative values clamp to 0.
+func TestLocalExecutorZeroQueueWaitTimeoutNeverDetaches(t *testing.T) {
+	ctx := context.Background()
+
+	type jobResult struct {
+		out ExecOutcome
+		err error
+	}
+	launch := func(ex *LocalExecutor, req ExecRequest) chan jobResult {
+		done := make(chan jobResult, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(ctx, req)
+			done <- jobResult{out: out, err: err}
+		}()
+		return done
+	}
+	awaitJob := func(t *testing.T, label string, ch <-chan jobResult) jobResult {
+		t.Helper()
+		select {
+		case res := <-ch:
+			return res
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return jobResult{}
+		}
+	}
+	awaitStr := func(t *testing.T, label string, ch <-chan string) string {
+		t.Helper()
+		select {
+		case v := <-ch:
+			return v
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return ""
+		}
+	}
+
+	// Boundary: zero timeouts stay 0 (never coerced to 60/180) and negative values clamp to 0.
+	t.Run("config_zero_and_negative_timeouts", func(t *testing.T) {
+		ex := NewLocalExecutor(config.ExecutionConfig{QueueWaitTimeoutS: 0, SyncExecTimeoutS: 0, ActivityTimeoutS: 0})
+		if ex.cfg.QueueWaitTimeoutS != 0 || ex.cfg.SyncExecTimeoutS != 0 || ex.cfg.ActivityTimeoutS != 0 {
+			t.Fatalf("zero timeouts = (%d, %d, %d), want (0, 0, 0)",
+				ex.cfg.QueueWaitTimeoutS, ex.cfg.SyncExecTimeoutS, ex.cfg.ActivityTimeoutS)
+		}
+		neg := NewLocalExecutor(config.ExecutionConfig{QueueWaitTimeoutS: -5, SyncExecTimeoutS: -7, ActivityTimeoutS: -9})
+		if neg.cfg.QueueWaitTimeoutS != 0 || neg.cfg.SyncExecTimeoutS != 0 || neg.cfg.ActivityTimeoutS != 0 {
+			t.Fatalf("negative timeouts = (%d, %d, %d), want (0, 0, 0)",
+				neg.cfg.QueueWaitTimeoutS, neg.cfg.SyncExecTimeoutS, neg.cfg.ActivityTimeoutS)
+		}
+	})
+
+	t.Run("queue_wait_zero_blocks_until_slot_frees", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2027, 3, 1, 12, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+		startedCh := make(chan string, 8)
+		queuedCh := make(chan string, 8)
+		var detachedCount atomic.Int32
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  1,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 0,
+			SyncExecTimeoutS:  0,
+			ActivityTimeoutS:  0,
+		},
+			WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{
+				OnQueued:   func(jobID, _ string) { queuedCh <- jobID },
+				OnStarted:  func(jobID, _ string, _ int) { startedCh <- jobID },
+				OnDetached: func(_ string, _ ExecStatus) { detachedCount.Add(1) },
+			}),
+		)
+		t.Cleanup(func() {
+			if serr := ex.Shutdown(context.Background()); serr != nil {
+				t.Errorf("ex.Shutdown: %v", serr)
+			}
+		})
+
+		fifo := filepath.Join(base, "zero-queue.fifo")
+		makeFIFO(t, fifo)
+		holder := launch(ex, ExecRequest{JobID: "zq-holder", SessionID: "s-zq", Cmd: "cat " + fifo, LockClass: "light"})
+		if got := awaitStr(t, "zq-holder started", startedCh); got != "zq-holder" {
+			t.Fatalf("started = %q, want zq-holder", got)
+		}
+		blocked := launch(ex, ExecRequest{JobID: "zq-blocked", SessionID: "s-zq", Cmd: "echo zq-ok", LockClass: "light"})
+		if got := awaitStr(t, "zq-blocked queued", queuedCh); got != "zq-blocked" {
+			t.Fatalf("queued = %q, want zq-blocked", got)
+		}
+
+		// Advancing a full hour would trip a coerced 60s queue_wait_timeout_s.
+		clock.Advance(time.Hour)
+		select {
+		case res := <-blocked:
+			t.Fatalf("zero queue wait timeout job returned early: (%+v, %v)", res.out, res.err)
+		default:
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count after queue wait = %d, want 0", got)
+		}
+
+		releaseFIFO(t, fifo)
+		if hc := awaitJob(t, "zq-holder completion", holder); hc.err != nil || hc.out.Status != ExecStatusPassed {
+			t.Fatalf("zq-holder outcome = (%+v, %v), want passed", hc.out, hc.err)
+		}
+		bc := awaitJob(t, "zq-blocked completion", blocked)
+		if bc.err != nil || bc.out.Status != ExecStatusPassed || strings.TrimSpace(bc.out.Output) != "zq-ok" {
+			t.Fatalf("zq-blocked outcome = (%+v, %v), want passed with output zq-ok", bc.out, bc.err)
+		}
+		if got := detachedCount.Load(); got != 0 {
+			t.Fatalf("OnDetached count after completion = %d, want 0", got)
+		}
+	})
+}
+
+// TestLocalExecutorActivityTimeoutZeroVsPositive pins NewLocalExecutor keeping
+// SyncExecTimeoutS=0 and ActivityTimeoutS=0 as disabled (no auto-detach, no silent kill) while a
+// positive ActivityTimeoutS still fires as ExecStatusInfraError with InfraError=true.
+func TestLocalExecutorActivityTimeoutZeroVsPositive(t *testing.T) {
+	ctx := context.Background()
+
+	type jobResult struct {
+		out ExecOutcome
+		err error
+	}
+	launch := func(ex *LocalExecutor, req ExecRequest) chan jobResult {
+		done := make(chan jobResult, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(ctx, req)
+			done <- jobResult{out: out, err: err}
+		}()
+		return done
+	}
+	awaitJob := func(t *testing.T, label string, ch <-chan jobResult) jobResult {
+		t.Helper()
+		select {
+		case res := <-ch:
+			return res
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return jobResult{}
+		}
+	}
+
+	// Zero sync/activity timeouts: the caller stays blocked and the silent child stays alive.
+	t.Run("zero_never_detaches_or_kills", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2027, 3, 1, 13, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+		startedCh := make(chan int, 4)
+		var detachedCount, syncTimerArms atomic.Int32
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  1,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 0,
+			SyncExecTimeoutS:  0,
+			ActivityTimeoutS:  0,
+		},
+			WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{
+				OnStarted:        func(_ string, _ string, pid int) { startedCh <- pid },
+				OnDetached:       func(_ string, _ ExecStatus) { detachedCount.Add(1) },
+				OnSyncTimerArmed: func(_ string) { syncTimerArms.Add(1) },
+			}),
+		)
+		t.Cleanup(func() {
+			if serr := ex.Shutdown(context.Background()); serr != nil {
+				t.Errorf("ex.Shutdown: %v", serr)
+			}
+		})
+
+		fifo := filepath.Join(base, "zero-act.fifo")
+		makeFIFO(t, fifo)
+		done := launch(ex, ExecRequest{JobID: "za-silent", SessionID: "s-za", Cmd: "cat " + fifo})
+
+		var pid int
+		select {
+		case pid = <-startedCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for za-silent start")
+		}
+		// Advancing a full day would trip a coerced 60s/180s sync or activity timeout.
+		clock.Advance(24 * time.Hour)
+		select {
+		case res := <-done:
+			t.Fatalf("zero-timeout job returned early across 24h: (%+v, %v)", res.out, res.err)
+		default:
+		}
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Fatalf("ActivityTimeoutS=0 killed silent child pid=%d: %v", pid, err)
+		}
+		if detachedCount.Load() != 0 || syncTimerArms.Load() != 0 {
+			t.Fatalf("detached=%d syncTimerArms=%d, want 0/0", detachedCount.Load(), syncTimerArms.Load())
+		}
+
+		releaseFIFO(t, fifo)
+		res := awaitJob(t, "za-silent completion", done)
+		if res.err != nil || res.out.Status != ExecStatusPassed || strings.TrimSpace(res.out.Output) != "go" {
+			t.Fatalf("za-silent outcome = (%+v, %v), want passed with output go", res.out, res.err)
+		}
+	})
+
+	// Positive ActivityTimeoutS still fails as infra_error with InfraError=true.
+	t.Run("positive_activity_timeout_is_infra_error", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2027, 3, 1, 14, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+		startedCh := make(chan int, 2)
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  1,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 0,
+			SyncExecTimeoutS:  0,
+			ActivityTimeoutS:  10,
+		},
+			WithLocalClock(clock),
+			WithLocalSIGTERMGrace(100*time.Millisecond),
+			WithLocalHooks(ExecutorHooks{
+				OnStarted: func(_ string, _ string, pid int) { startedCh <- pid },
+			}),
+		)
+		t.Cleanup(func() {
+			if serr := ex.Shutdown(context.Background()); serr != nil {
+				t.Errorf("ex.Shutdown: %v", serr)
+			}
+		})
+
+		fifo := filepath.Join(base, "pos-act.fifo")
+		makeFIFO(t, fifo)
+		done := launch(ex, ExecRequest{JobID: "pa-silent", SessionID: "s-pa", Cmd: "cat " + fifo})
+
+		var pid int
+		select {
+		case pid = <-startedCh:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for pa-silent start")
+		}
+		clock.Advance(10 * time.Second)
+		res := awaitJob(t, "pa-silent timeout", done)
+		if res.out.Status != ExecStatusInfraError || !res.out.InfraError || res.out.ExitCode != -1 || res.out.InfraReason != "activity timeout" {
+			t.Fatalf("positive activity timeout outcome = (%+v, %v), want infra_error/InfraError=true/exit=-1/activity timeout", res.out, res.err)
+		}
+		if res.err == nil || !strings.Contains(res.err.Error(), "activity timeout") {
+			t.Fatalf("positive activity timeout err = %v, want gate: activity timeout", res.err)
+		}
+		requireESRCH(t, pid)
+	})
 }

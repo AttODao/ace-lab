@@ -2587,14 +2587,19 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timeout := 120 * time.Second
-	if s.cfg.Execution.SyncExecTimeoutS > 0 {
-		timeout = time.Duration(s.cfg.Execution.SyncExecTimeoutS) * time.Second
+	effectiveJob := s.effectiveScheduledJob(job)
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
+	if effectiveJob.TimeoutS > 0 {
+		runCtx, cancel = context.WithTimeout(s.bgCtx, time.Duration(effectiveJob.TimeoutS)*time.Second)
+	} else {
+		// Default 0 applies no artificial wall-clock cap; cancellation still flows from bgCtx.
+		runCtx, cancel = context.WithCancel(s.bgCtx)
 	}
-	runCtx, cancel := context.WithTimeout(s.bgCtx, timeout)
 	defer cancel()
 
-	effectiveJob := s.effectiveScheduledJob(job)
 	startedAt := s.clock.Now()
 	var (
 		exitCode  int

@@ -18018,14 +18018,61 @@ func TestS1OpenAIHTTPDefaultTransportResponseHeaderTimeout(t *testing.T) {
 	if !ok {
 		t.Fatalf("default transport type = %T, want *http.Transport", client.Transport)
 	}
-	if tr.ResponseHeaderTimeout != 60*time.Second {
-		t.Fatalf("ResponseHeaderTimeout = %s, want 60s", tr.ResponseHeaderTimeout)
+	if tr.ResponseHeaderTimeout != 180*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %s, want 180s (ActivityTimeoutS=0 clamps to the 180s floor)", tr.ResponseHeaderTimeout)
 	}
 
 	// A second call for the same engine must reuse the cached client (same transport).
 	client2, lim2 := mgr.getOpenAIHTTPResources("openai-hdr-timeout", spec, fc)
 	if client2 != client || lim2 != lim {
 		t.Fatalf("getOpenAIHTTPResources did not reuse cached resources for the same engine")
+	}
+}
+
+// TestOpenAIResponseHeaderTimeoutMatrix pins openAIResponseHeaderTimeout clamping to
+// [180s, 300s]: non-positive and small activity timeouts hit the 180s floor, mid-range values
+// track the configured activity timeout, and large values clamp to the 300s ceiling.
+func TestOpenAIResponseHeaderTimeoutMatrix(t *testing.T) {
+	cases := []struct {
+		name            string
+		activityTimeout int
+		want            time.Duration
+	}{
+		{name: "negative", activityTimeout: -5, want: 180 * time.Second},
+		{name: "zero", activityTimeout: 0, want: 180 * time.Second},
+		{name: "small_60", activityTimeout: 60, want: 180 * time.Second},
+		{name: "small_120", activityTimeout: 120, want: 180 * time.Second},
+		{name: "boundary_179", activityTimeout: 179, want: 180 * time.Second},
+		{name: "boundary_180", activityTimeout: 180, want: 180 * time.Second},
+		{name: "mid_240", activityTimeout: 240, want: 240 * time.Second},
+		{name: "boundary_300", activityTimeout: 300, want: 300 * time.Second},
+		{name: "boundary_301", activityTimeout: 301, want: 300 * time.Second},
+		{name: "large_900", activityTimeout: 900, want: 300 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := config.EngineSpec{Kind: OpenAIHTTPDriverKind, ActivityTimeoutS: tc.activityTimeout}
+			if got := openAIResponseHeaderTimeout(spec); got != tc.want {
+				t.Fatalf("openAIResponseHeaderTimeout(ActivityTimeoutS=%d) = %s, want %s", tc.activityTimeout, got, tc.want)
+			}
+			ctx := context.Background()
+			fc := config.NewFakeClock(time.Date(2027, 3, 4, 5, 6, 7, 0, time.UTC))
+			mgr := NewWorkerManager(WithClock(fc))
+			defer mgr.Shutdown(ctx)
+			wired := spec
+			wired.Endpoint = "https://example.invalid/v1"
+			client, lim := mgr.getOpenAIHTTPResources("openai-hdr-"+tc.name, wired, fc)
+			if client == nil || lim == nil {
+				t.Fatalf("getOpenAIHTTPResources = (%v, %v), want non-nil client and limiter", client, lim)
+			}
+			tr, ok := client.Transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("default transport type = %T, want *http.Transport", client.Transport)
+			}
+			if tr.ResponseHeaderTimeout != tc.want {
+				t.Fatalf("transport ResponseHeaderTimeout(ActivityTimeoutS=%d) = %s, want %s", tc.activityTimeout, tr.ResponseHeaderTimeout, tc.want)
+			}
+		})
 	}
 }
 

@@ -43,12 +43,16 @@ func TestExecutionRouterDefaultGuardConcurrencyAndShutdown(t *testing.T) {
 	router.Register("local", local)
 	router.Register("offload", offload)
 	router.Register("gpu", extra)
-	// "default" must be rejected and never shadow default routing.
+	// "default" must be rejected and never shadow default routing. A heavy request routes to
+	// Offload under the documented default-routing contract (lock_class=heavy).
 	router.Register("default", shadow)
 
-	out, err := router.SubmitOrRun(context.Background(), gate.ExecRequest{JobID: "j1", Backend: "default"})
+	out, err := router.SubmitOrRun(context.Background(), gate.ExecRequest{JobID: "j1", Backend: "default", LockClass: "heavy"})
 	if err != nil || out.Output != "offload" {
 		t.Fatalf("default backend routed to %q (err=%v), want offload", out.Output, err)
+	}
+	if out.ExecutedBackend != "offload" || out.RoutingReason != "lock_class=heavy" {
+		t.Fatalf("default backend attribution = (%q, %q), want (offload, lock_class=heavy)", out.ExecutedBackend, out.RoutingReason)
 	}
 	if shadow.runs.Load() != 0 {
 		t.Fatalf("rejected 'default' backend ran %d times, want 0", shadow.runs.Load())

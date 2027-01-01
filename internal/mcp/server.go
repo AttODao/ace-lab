@@ -29,8 +29,9 @@ const (
 	ProtocolVersion = "2024-11-05"
 	// MaxIPCBodyBytes caps incoming /internal/ipc/mcp JSON requests.
 	MaxIPCBodyBytes = 1 << 20
-	// DefaultShellTimeout bounds ace_shell execution.
-	DefaultShellTimeout = 30 * time.Second
+	// DefaultShellTimeout bounds ace_shell execution; 0 disables the artificial
+	// wall-clock kill while preserving caller ctx cancellation and PGID reap.
+	DefaultShellTimeout = 0
 	// MaxHandoffTitleRunes caps HandoffCard.title length in UTF-8 runes.
 	MaxHandoffTitleRunes = 120
 	// MaxQuickReplyLabelRunes caps HandoffCard.quick_replies[i].label length in UTF-8 runes.
@@ -54,10 +55,12 @@ type ExecRequest struct {
 
 // ExecResult captures the outcome of an ace_exec submission.
 type ExecResult struct {
-	Status   string // "passed" | "failed" | "infra_error" | "detached_queued" | "detached_running"
-	ExitCode int
-	Output   string
-	JobID    string
+	Status          string // "passed" | "failed" | "infra_error" | "detached_queued" | "detached_running"
+	ExitCode        int
+	Output          string
+	JobID           string
+	ExecutedBackend string
+	RoutingReason   string
 }
 
 // ExecSubmitter is the consumer-defined interface implemented by internal/gate.
@@ -436,6 +439,14 @@ func (s *Server) webHTTPClientOrDefault() *http.Client {
 	return defaultWebHTTPClient
 }
 
+// WithAutoOffload configures automatic offload routing for heavy commands.
+func WithAutoOffload(enabled bool, patterns []string) Option {
+	return func(s *Server) {
+		s.autoOffloadEnabled = enabled
+		s.autoOffloadPatterns = append([]string(nil), patterns...)
+	}
+}
+
 // WithExtraTools registers additional MCP tools onto the server's cloned ToolRegistry.
 func WithExtraTools(specs ...ToolSpec) Option {
 	return func(s *Server) {
@@ -466,33 +477,35 @@ func WithActivityHeartbeatInterval(d time.Duration) Option {
 
 // Server implements the built-in "ace" MCP tool server and authenticated IPC endpoint.
 type Server struct {
-	db                 *db.Store
-	blobs              *blobs.Store
-	policy             *policy.Broker
-	exec               ExecSubmitter
-	flow               FlowController
-	swarm              SwarmController
-	admin              WorkspaceAdminController
-	parentContext      ParentContextProvider
-	events             EventPublisher
-	knowledgeOpts      knowledge.LinterOptions
-	knowledgeDir       string
-	vendorSkillsDir    string
-	clock              config.Clock
-	shellTimeout       time.Duration
-	activityInterval   time.Duration
-	activityHook       func(sessionID string)
-	skillHitHook       func(ctx context.Context, sessionID, projectID, skillSlug string)
-	projectGatesLoader func(projectID string) []config.GateSpec
-	handoffOutbox      HandoffOutboxEnqueuer
-	registry           *ToolRegistry
-	extraToolErrs      []error
-	webSearch          config.WebSearchConfig
-	webHTTPClient      *http.Client
-	rgBin              string
-	rgBinSet           bool
-	rtkBin             string
-	rtkBinSet          bool
+	db                  *db.Store
+	blobs               *blobs.Store
+	policy              *policy.Broker
+	exec                ExecSubmitter
+	flow                FlowController
+	swarm               SwarmController
+	admin               WorkspaceAdminController
+	parentContext       ParentContextProvider
+	events              EventPublisher
+	knowledgeOpts       knowledge.LinterOptions
+	knowledgeDir        string
+	vendorSkillsDir     string
+	clock               config.Clock
+	shellTimeout        time.Duration
+	autoOffloadEnabled  bool
+	autoOffloadPatterns []string
+	activityInterval    time.Duration
+	activityHook        func(sessionID string)
+	skillHitHook        func(ctx context.Context, sessionID, projectID, skillSlug string)
+	projectGatesLoader  func(projectID string) []config.GateSpec
+	handoffOutbox       HandoffOutboxEnqueuer
+	registry            *ToolRegistry
+	extraToolErrs       []error
+	webSearch           config.WebSearchConfig
+	webHTTPClient       *http.Client
+	rgBin               string
+	rgBinSet            bool
+	rtkBin              string
+	rtkBinSet           bool
 
 	mu                        sync.RWMutex
 	swarmReviewPolicyProvider SwarmReviewPolicyProvider

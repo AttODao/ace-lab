@@ -312,6 +312,24 @@ func (m *WorkerManager) InvalidateAPIKeyCache(engineID string) {
 	}
 }
 
+// openAIResponseHeaderTimeout bounds the wait for response headers on an
+// openai_http request. It tracks the configured engine activity timeout,
+// clamped to [180s, 300s], so a silent proxy/provider hang fails fast enough
+// to be retried while long-thinking models still get time to emit headers.
+func openAIResponseHeaderTimeout(spec config.EngineSpec) time.Duration {
+	if spec.ActivityTimeoutS <= 0 {
+		return 180 * time.Second
+	}
+	d := time.Duration(spec.ActivityTimeoutS) * time.Second
+	if d > 300*time.Second {
+		d = 300 * time.Second
+	}
+	if d < 180*time.Second {
+		d = 180 * time.Second
+	}
+	return d
+}
+
 func (m *WorkerManager) getOpenAIHTTPResources(engineID string, spec config.EngineSpec, clock config.Clock) (*http.Client, *openAIHTTPEngineLimiter) {
 	if clock == nil {
 		clock = config.RealClock{}
@@ -352,7 +370,7 @@ func (m *WorkerManager) getOpenAIHTTPResources(engineID string, spec config.Engi
 				ExpectContinueTimeout: 1 * time.Second,
 				// Bound the wait for response headers so a silent proxy/provider hang fails
 				// fast and gets retried instead of burning the whole turn timeout.
-				ResponseHeaderTimeout: 60 * time.Second,
+				ResponseHeaderTimeout: openAIResponseHeaderTimeout(spec),
 			}
 			client = &http.Client{Transport: tr}
 			m.openAIHTTPClients[key] = client

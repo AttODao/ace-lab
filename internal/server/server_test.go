@@ -3209,6 +3209,75 @@ func TestServerExtensibilitySeamsAndUndoFactSymlinkRejection(t *testing.T) {
 	}
 }
 
+func TestFlowNodeUISkipReasonPersistsUISkipSummary(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	createFlow := func(t *testing.T, flowID, nodeID string) {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+			"id":                 flowID,
+			"primary_project_id": "pf",
+			"title":              "UI skip " + flowID,
+			"nodes": []map[string]any{
+				{"id": nodeID, "kind": "exec", "project_id": "pf", "title": "step 1", "prompt_spec": "echo ok"},
+			},
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create flow %s status=%d body=%s", flowID, st, string(raw))
+		}
+	}
+
+	readNode := func(t *testing.T, flowID, nodeID string) (string, sql.NullString) {
+		t.Helper()
+		var (
+			status  string
+			summary sql.NullString
+		)
+		if err := env.store.Reader().QueryRow(
+			`SELECT status, error_summary FROM flow_nodes WHERE run_id = ? AND id = ?;`, flowID, nodeID,
+		).Scan(&status, &summary); err != nil {
+			t.Fatalf("query flow_nodes %s/%s: %v", flowID, nodeID, err)
+		}
+		return status, summary
+	}
+
+	// 1. Unified UI /action route: skip accepts an optional reason and persists "[ui_skip] <reason>".
+	const (
+		reasonFlowID = "flow-ui-skip-with-reason"
+		reasonNodeID = "n-skip-reason"
+		reasonText   = "operator requested skip for maintenance"
+	)
+	createFlow(t, reasonFlowID, reasonNodeID)
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows/"+reasonFlowID+"/nodes/"+reasonNodeID+"/action", map[string]any{
+		"action": "skip",
+		"reason": reasonText,
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"skipped":true`) {
+		t.Fatalf("UI skip with reason status=%d body=%s", st, string(raw))
+	}
+	status, summary := readNode(t, reasonFlowID, reasonNodeID)
+	if status != "skipped" || !summary.Valid || summary.String != "[ui_skip] "+reasonText {
+		t.Fatalf("UI skip with reason persisted status=%q summary=%q (valid=%v), want skipped / %q",
+			status, summary.String, summary.Valid, "[ui_skip] "+reasonText)
+	}
+
+	// 2. Legacy UI /skip sub-route: a bodyless skip stays allowed without a reason and persists "[ui_skip]".
+	const (
+		bareFlowID = "flow-ui-skip-without-reason"
+		bareNodeID = "n-skip-bare"
+	)
+	createFlow(t, bareFlowID, bareNodeID)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+bareFlowID+"/nodes/"+bareNodeID+"/skip", nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"skipped":true`) {
+		t.Fatalf("UI bodyless skip status=%d body=%s", st, string(raw))
+	}
+	status, summary = readNode(t, bareFlowID, bareNodeID)
+	if status != "skipped" || !summary.Valid || summary.String != "[ui_skip]" {
+		t.Fatalf("UI bodyless skip persisted status=%q summary=%q (valid=%v), want skipped / [ui_skip]",
+			status, summary.String, summary.Valid)
+	}
+}
+
 func TestListFlowsIncludeGraphAndNilFlowEngine(t *testing.T) {
 	env := newTestEnv(t, envConfig{})
 
@@ -3876,6 +3945,10 @@ func TestModelCatalogAndEffortLifecycle(t *testing.T) {
 		models:        models,
 		engAEnv:       map[string]string{"ACE_FAKE_CAPTURE_FILE": captureFile},
 	})
+	// Disable background auto-title so a late runAutoTitle cannot bump sessions.updated_at mid-test.
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"auto_title_interval": 0}); st != http.StatusOK {
+		t.Fatalf("disable auto_title_interval status=%d body=%s", st, string(raw))
+	}
 
 	// Disable auto-title so the asynchronous title goroutine cannot bump
 	// sessions.updated_at while this test asserts rejected-PATCH DB silence.
@@ -9564,6 +9637,83 @@ func TestHTTPWave2aTasksAndIncidentsAPI(t *testing.T) {
 		`SELECT COUNT(*) FROM incident_fingerprints WHERE job_id = 'unknown-job-404';`,
 	).Scan(&unknownCount); err != nil || unknownCount != 0 {
 		t.Fatalf("unknown incident inserted on 404: count=%d err=%v", unknownCount, err)
+	}
+}
+
+func TestRunTaskTimeoutDeadlineOnRunCtx(t *testing.T) {
+	jobs := []config.ScheduledJobConfig{
+		{
+			ID:          "job-no-timeout",
+			Kind:        "cron",
+			Schedule:    "0 * * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "ok"},
+			Description: "No artificial wall-clock cap",
+			Enabled:     true,
+			TimeoutS:    0,
+		},
+		{
+			ID:          "job-timeout-7s",
+			Kind:        "cron",
+			Schedule:    "0 * * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "ok"},
+			Description: "Explicit seven second deadline",
+			Enabled:     true,
+			TimeoutS:    7,
+		},
+	}
+	type runCtxCapture struct {
+		hasDeadline bool
+		deadline    time.Time
+	}
+	var (
+		mu       sync.Mutex
+		captures = map[string]runCtxCapture{}
+	)
+	env := newTestEnv(t, envConfig{
+		scheduledJobs: jobs,
+		taskRunner: func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error) {
+			deadline, hasDeadline := ctx.Deadline()
+			mu.Lock()
+			captures[job.ID] = runCtxCapture{hasDeadline: hasDeadline, deadline: deadline}
+			mu.Unlock()
+			return 0, "ok", nil
+		},
+	})
+
+	// TimeoutS == 0: runCtx carries no deadline at all (cancellation still flows from bgCtx).
+	beforeZero := time.Now()
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/tasks/job-no-timeout/run", map[string]any{})
+	afterZero := time.Now()
+	if st != http.StatusOK {
+		t.Fatalf("run job-no-timeout status=%d body=%s", st, string(raw))
+	}
+	mu.Lock()
+	captureZero := captures["job-no-timeout"]
+	mu.Unlock()
+	if captureZero.hasDeadline {
+		t.Fatalf("job-no-timeout runCtx deadline = %v (between %v and %v), want no deadline for TimeoutS=0",
+			captureZero.deadline, beforeZero, afterZero)
+	}
+
+	// TimeoutS == 7: runCtx deadline is exactly request-now + 7s.
+	beforeTimeout := time.Now()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/tasks/job-timeout-7s/run", map[string]any{})
+	afterTimeout := time.Now()
+	if st != http.StatusOK {
+		t.Fatalf("run job-timeout-7s status=%d body=%s", st, string(raw))
+	}
+	mu.Lock()
+	captureTimeout := captures["job-timeout-7s"]
+	mu.Unlock()
+	if !captureTimeout.hasDeadline {
+		t.Fatalf("job-timeout-7s runCtx has no deadline, want deadline at now+7s")
+	}
+	wantMin := beforeTimeout.Add(7 * time.Second)
+	wantMax := afterTimeout.Add(7 * time.Second)
+	if captureTimeout.deadline.Before(wantMin) || captureTimeout.deadline.After(wantMax) {
+		t.Fatalf("job-timeout-7s runCtx deadline = %v, want within [%v, %v]", captureTimeout.deadline, wantMin, wantMax)
 	}
 }
 

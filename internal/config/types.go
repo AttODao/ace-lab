@@ -147,6 +147,7 @@ type ScheduledJobConfig struct {
 	Command     []string `toml:"command"`
 	Description string   `toml:"description"`
 	Enabled     bool     `toml:"enabled"`
+	TimeoutS    int      `toml:"timeout_s" json:"timeout_s,omitempty"`
 }
 
 // ScheduledJobOverride stores persisted runtime overrides for a scheduled job.
@@ -203,16 +204,253 @@ type ProbeCommandRule struct {
 // adjudication clean-worktree guard (knowledge.ErrDirtyWorktreeForAutoFact), which always refuses
 // unattended fact mutations on a dirty worktree regardless of this setting.
 type ExecutionConfig struct {
-	LightConcurrency           int    `toml:"light_concurrency"`
-	HeavyConcurrency           int    `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS          int    `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS           int    `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS           int    `toml:"activity_timeout_s"`
-	OffloadBrokerURL           string `toml:"offload_broker_url"`
-	OffloadCommand             string `toml:"offload_command"`
-	OffloadLeaseTTLSec         int    `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec         int    `toml:"offload_wol_grace_s"`
-	OffloadDirtyWorktreePolicy string `toml:"dirty_worktree_policy" json:"dirty_worktree_policy,omitempty"`
+	LightConcurrency           int      `toml:"light_concurrency"`
+	HeavyConcurrency           int      `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          int      `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           int      `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           int      `toml:"activity_timeout_s"`
+	OffloadBrokerURL           string   `toml:"offload_broker_url"`
+	OffloadCommand             string   `toml:"offload_command"`
+	OffloadLeaseTTLSec         int      `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         int      `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string   `toml:"dirty_worktree_policy" json:"dirty_worktree_policy,omitempty"`
+	AutoOffloadPatterns        []string `toml:"auto_offload_patterns" json:"auto_offload_patterns,omitempty"`
+}
+
+// DefaultAutoOffloadPatterns returns the canonical command prefixes routed through the offload
+// broker when execution.auto_offload_patterns is left unset (nil).
+func DefaultAutoOffloadPatterns() []string {
+	return []string{
+		"nix flake check",
+		"nix build",
+		"nix develop",
+		"go test",
+		"golangci-lint",
+		"cargo build",
+		"cargo test",
+		"gradle",
+		"./gradlew",
+	}
+}
+
+// EffectiveAutoOffloadPatterns returns the configured auto-offload command patterns.
+// A nil slice falls back to DefaultAutoOffloadPatterns; an explicit empty slice disables
+// pattern matching entirely. The returned slice is always a shallow clone.
+func (e ExecutionConfig) EffectiveAutoOffloadPatterns() []string {
+	if e.AutoOffloadPatterns == nil {
+		return DefaultAutoOffloadPatterns()
+	}
+	return slices.Clone(e.AutoOffloadPatterns)
+}
+
+// MatchAutoOffloadCommand reports whether cmd contains a shell command segment matching any of
+// the given auto-offload patterns. Whitespace is normalized, cmd is split on unquoted/unescaped
+// shell command separators (&&, ||, ;, |, newline), leading env assignments and wrapper prefixes
+// are stripped, and each remaining segment is matched case-insensitively on token boundaries.
+func MatchAutoOffloadCommand(cmd string, patterns []string) bool {
+	if strings.TrimSpace(cmd) == "" || len(patterns) == 0 {
+		return false
+	}
+	normalized := make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		tp := normalizeAutoOffloadText(p)
+		if tp == "" {
+			continue
+		}
+		normalized = append(normalized, strings.ToLower(tp))
+	}
+	if len(normalized) == 0 {
+		return false
+	}
+	for _, seg := range splitAutoOffloadSegments(cmd) {
+		invocation := normalizeAutoOffloadText(stripAutoOffloadPrefixes(seg))
+		if invocation == "" {
+			continue
+		}
+		lowered := strings.ToLower(invocation)
+		for _, p := range normalized {
+			if matchAutoOffloadPattern(lowered, p) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeAutoOffloadText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func splitAutoOffloadSegments(cmd string) []string {
+	var segs []string
+	var b strings.Builder
+	flush := func() {
+		segs = append(segs, b.String())
+		b.Reset()
+	}
+	var inSingle, inDouble, escaped bool
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if escaped {
+			escaped = false
+			b.WriteByte(c)
+			continue
+		}
+		if inSingle {
+			b.WriteByte(c)
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			b.WriteByte(c)
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+			b.WriteByte(c)
+		case '\'':
+			inSingle = true
+			b.WriteByte(c)
+		case '"':
+			inDouble = true
+			b.WriteByte(c)
+		case '\n', ';':
+			flush()
+		case '&':
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				i++
+			}
+			flush()
+		case '|':
+			if i+1 < len(cmd) && cmd[i+1] == '|' {
+				i++
+			}
+			flush()
+		default:
+			b.WriteByte(c)
+		}
+	}
+	flush()
+	return segs
+}
+
+func stripAutoOffloadPrefixes(segment string) string {
+	s := strings.TrimSpace(segment)
+	for {
+		trimmed := strings.TrimSpace(strings.TrimLeft(s, "\"'`"))
+		fields := strings.Fields(trimmed)
+		if len(fields) == 0 {
+			return ""
+		}
+		head := fields[0]
+		rest := fields[1:]
+		if isAutoOffloadEnvAssignment(head) {
+			s = strings.Join(rest, " ")
+			continue
+		}
+		switch head {
+		case "env", "time", "nice", "ionice":
+			s = strings.Join(skipAutoOffloadWrapperOptions(rest, head), " ")
+			continue
+		case "nix":
+			if len(rest) >= 2 && rest[0] == "shell" {
+				if idx := autoOffloadIndexOfToken(rest, "-c"); idx >= 0 && idx+1 < len(rest) {
+					s = strings.Join(rest[idx+1:], " ")
+					continue
+				}
+			}
+		case "sh", "bash":
+			if len(rest) >= 1 && (rest[0] == "-c" || rest[0] == "-lc") {
+				s = strings.Join(rest[1:], " ")
+				continue
+			}
+		}
+		return trimmed
+	}
+}
+
+func isAutoOffloadEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := tok[:eq]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+			continue
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func skipAutoOffloadWrapperOptions(tokens []string, wrapper string) []string {
+	i := 0
+	for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+		flag := tokens[i]
+		i++
+		if (flag == "-n" || flag == "-c") && i < len(tokens) {
+			i++
+		}
+	}
+	if wrapper == "nice" || wrapper == "ionice" {
+		if i < len(tokens) && autoOffloadAllDigits(tokens[i]) {
+			i++
+		}
+	}
+	return tokens[i:]
+}
+
+func autoOffloadIndexOfToken(tokens []string, target string) int {
+	for i, tok := range tokens {
+		if tok == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func autoOffloadAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func matchAutoOffloadPattern(lowered, pattern string) bool {
+	if lowered == pattern {
+		return true
+	}
+	if !strings.HasPrefix(lowered, pattern) || len(lowered) == len(pattern) {
+		return false
+	}
+	switch lowered[len(pattern)] {
+	case ' ', '\t', '/', '"', '\'', '`':
+		return true
+	}
+	return false
 }
 
 // OffloadDirtyWorktreePolicy values accepted by ExecutionConfig.OffloadDirtyWorktreePolicy.
@@ -286,6 +524,7 @@ type ShipConfig struct {
 	SelfHostHandoffProjects []string `toml:"self_host_handoff_projects"`
 	CheckpointMaxTurns      int      `toml:"checkpoint_max_turns"`
 	CheckpointRetentionDays int      `toml:"checkpoint_retention_days"`
+	CommandTimeoutS         int      `toml:"command_timeout_s" json:"command_timeout_s,omitempty"`
 }
 
 // NotificationsConfig configures outbound notification sinks.
@@ -395,9 +634,9 @@ func DefaultSwarmConfig() SwarmConfig {
 	return SwarmConfig{
 		MaxWorkersPerSwarm:  6,
 		MaxReviewWorkers:    5,
-		DefaultTimeoutS:     180,
-		AnchorTimeoutS:      300,
-		Phase2TimeoutSec:    120,
+		DefaultTimeoutS:     0,
+		AnchorTimeoutS:      0,
+		Phase2TimeoutSec:    0,
 		DefaultMaxToolSteps: 25,
 		DefaultMaxCostUSD:   2.50,
 		RetentionHours:      168,

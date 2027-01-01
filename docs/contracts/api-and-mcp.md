@@ -430,6 +430,12 @@ Per-endpoint surface:
   `plan_swarm_review_rounds` and `impl_swarm_review_rounds`, so two otherwise-identical create
   requests that differ only in review rounds never collide as duplicates.
 
+`skip` provenance and guards (see `docs/contracts/timeouts.md` Part C): an MCP-initiated skip
+(`ace_flow_node_action` with `action = "skip"`) requires a non-empty `reason`, tags the node
+`[mcp_skip]`, and is refused (`409 invalid_node_state`) while the target is a `running` `exec`
+node. Operator skips from the Web UI stay allowed without a reason and tag `[ui_skip]`; automatic
+downstream skips on a failed upstream are applied by the Flow engine with the tag `[auto_cascade]`.
+
 ### Non-`/api/v1` Surface
 
 | Mux | Pattern | Behavior |
@@ -848,6 +854,33 @@ gated on `isWorkspaceAdminPreset`):
   adds an optional interior `<line>:<hash4>` guard inside `start_ref..end_ref`. Any stale
   start/end/anchor hash returns `ErrStaleHashline` with a refreshed `+/- 8` line `line:hash4| `
   window around the requested range and without touching disk.
+
+### Shell, Exec, Offload Routing and Wait-Slice Contract
+
+Full catalog in `docs/contracts/timeouts.md`; the MCP-visible behavior is:
+
+- **`ace_shell`** — `mcp.DefaultShellTimeout` is `0`, so a shell call is bounded by caller
+  cancellation and PGID reap (`SIGTERM` grace `500ms` before `SIGKILL`) rather than a hard
+  wall-clock cap. When offload is configured, a heavy command matching
+  `execution.auto_offload_patterns` is transparently delegated to the execution router.
+- **`ace_exec` / `ace_macro` (`action="run"`)** — `backend` `""`/`"default"` routes through
+  `gate.ExecutionRouter` to the offload backend when `execution.offload_broker_url != ""` and the
+  request is `lock_class == "heavy"` or matches `execution.auto_offload_patterns`; everything else
+  runs locally, and a standalone setup (`offload_broker_url == ""`) falls back cleanly to local.
+  Explicit `backend = "local"` / `"offload"` always wins. Detached results
+  (`detached_queued` / `detached_running`) carry a JSON payload that includes
+  `executed_backend` (the backend that actually ran the command) and `routing_reason` (why that
+  route was chosen) when set; a synchronous `passed` result returns the raw command output
+  unchanged for caller compatibility.
+- **`ace_flow_wait` / `ace_swarm_wait`** — bounded wait slices: default `120s`, max `300s`
+  (`MaxFlowWaitTimeoutSec` / `MaxSwarmWaitTimeoutSec`); pass `<= 150s` behind an ACP client whose
+  MCP tool-call timeout is `180s`. On slice expiry the call is a success (never a tool error) and
+  returns the current snapshot with `wait_elapsed: true`, `still_running: true`, and a re-wait
+  `hint`.
+- **`ace_flow_node_action(action="skip")`** — requires a non-empty `reason`, tags the node
+  `[mcp_skip]`, and refuses to skip a `running` `exec` node; a `running` `agent` node is stopped
+  first and skipped. The `reason` is scrubbed via `procutil.ScrubSecrets` before it is checked for
+  emptiness and persisted, so secret-bearing text is never stored on the node.
 
 ### Additional Visibility Rules
 

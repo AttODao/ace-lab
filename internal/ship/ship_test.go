@@ -1909,3 +1909,136 @@ func TestCheckpointGCRefsWithRetention(t *testing.T) {
 		t.Fatalf("remaining checkpoint refs = %v, want %v", gotRefs, wantRefs)
 	}
 }
+
+// TestShipCommandTimeoutZeroDisablesCapAndPositiveEnforces pins ship.command_timeout_s:
+// 0 imposes no per-command wall-clock cap (parent ctx cancellation still applies) while a
+// positive value bounds the post-commit policy command and fails it on timeout.
+func TestShipCommandTimeoutZeroDisablesCapAndPositiveEnforces(t *testing.T) {
+	ctx := context.Background()
+	base := isolateEnv(t)
+	workDir := filepath.Join(base, "ship-timeout-dir")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatalf("mkdir workdir: %v", err)
+	}
+	projID := "proj-ship-command-timeout"
+
+	newShipper := func(t *testing.T, cfg config.ShipConfig) *ConfiguredShipper {
+		t.Helper()
+		s, err := NewShipper(cfg, &projID)
+		if err != nil {
+			t.Fatalf("NewShipper: %v", err)
+		}
+		cs, ok := s.(*ConfiguredShipper)
+		if !ok {
+			t.Fatalf("NewShipper type = %T, want *ConfiguredShipper", s)
+		}
+		return cs
+	}
+
+	// 1. CommandTimeoutS == 0 imposes no timeout: a command longer than the 1s positive
+	// boundary below still completes with its full output.
+	t.Run("zero_timeout_runs_past_one_second", func(t *testing.T) {
+		s := newShipper(t, config.ShipConfig{
+			Policy:          "pr_review",
+			PRCommand:       []string{"sh", "-c", "sleep 1.2; printf zero-timeout-ok"},
+			CommandTimeoutS: 0,
+		})
+		start := time.Now()
+		out, err := s.runPostCommitPolicyCommands(ctx, workDir)
+		if err != nil {
+			t.Fatalf("runPostCommitPolicyCommands(CommandTimeoutS=0) err = %v, want nil (no wall-clock cap)", err)
+		}
+		if strings.TrimSpace(out) != "zero-timeout-ok" {
+			t.Fatalf("output = %q, want zero-timeout-ok", out)
+		}
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Fatalf("elapsed = %s, want >= 1s for the 1.2s command (test assumption broken)", elapsed)
+		}
+	})
+
+	// 2. CommandTimeoutS == 0 still propagates parent ctx cancellation.
+	t.Run("zero_timeout_still_honors_parent_ctx", func(t *testing.T) {
+		s := newShipper(t, config.ShipConfig{
+			Policy:          "pr_review",
+			PRCommand:       []string{"sh", "-c", "exec sleep 30"},
+			CommandTimeoutS: 0,
+		})
+		cctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := s.runPostCommitPolicyCommands(cctx, workDir)
+		if err == nil {
+			t.Fatal("runPostCommitPolicyCommands err = nil, want parent ctx deadline error")
+		}
+		if !strings.Contains(err.Error(), "ship: pr_command failed") {
+			t.Fatalf("err = %v, want ship: pr_command failed wrapper", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("elapsed = %s, want parent ctx cancellation well before the 30s command", elapsed)
+		}
+	})
+
+	// 3. Positive CommandTimeoutS bounds every post-commit command slot.
+	for _, tc := range []struct {
+		name       string
+		cfg        config.ShipConfig
+		wantPrefix string
+	}{
+		{
+			name: "positive_timeout_pr_command",
+			cfg: config.ShipConfig{
+				Policy:          "pr_review",
+				PRCommand:       []string{"sh", "-c", "exec sleep 30"},
+				CommandTimeoutS: 1,
+			},
+			wantPrefix: "ship: pr_command failed",
+		},
+		{
+			name: "positive_timeout_merge_command",
+			cfg: config.ShipConfig{
+				Policy:          "auto_merge",
+				MergeCommand:    []string{"sh", "-c", "exec sleep 30"},
+				CommandTimeoutS: 1,
+			},
+			wantPrefix: "ship: merge_command failed",
+		},
+		{
+			name: "positive_timeout_post_ship_hook",
+			cfg: config.ShipConfig{
+				Policy:          "auto_merge",
+				PostShipHook:    []string{"sh", "-c", "exec sleep 30"},
+				CommandTimeoutS: 1,
+			},
+			wantPrefix: "ship: post_ship_hook failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newShipper(t, tc.cfg)
+			start := time.Now()
+			_, err := s.runPostCommitPolicyCommands(ctx, workDir)
+			if err == nil {
+				t.Fatal("runPostCommitPolicyCommands err = nil, want configured timeout failure")
+			}
+			if !strings.Contains(err.Error(), tc.wantPrefix) {
+				t.Fatalf("err = %v, want %q wrapper", err, tc.wantPrefix)
+			}
+			elapsed := time.Since(start)
+			if elapsed < 900*time.Millisecond || elapsed > 6*time.Second {
+				t.Fatalf("elapsed = %s, want ~1s configured timeout", elapsed)
+			}
+		})
+	}
+
+	// 4. Boundary: a fast command still passes under a positive timeout.
+	t.Run("positive_timeout_fast_command_passes", func(t *testing.T) {
+		s := newShipper(t, config.ShipConfig{
+			Policy:          "pr_review",
+			PRCommand:       []string{"printf", "fast-ok"},
+			CommandTimeoutS: 1,
+		})
+		out, err := s.runPostCommitPolicyCommands(ctx, workDir)
+		if err != nil || strings.TrimSpace(out) != "fast-ok" {
+			t.Fatalf("runPostCommitPolicyCommands = (%q, %v), want (fast-ok, nil)", out, err)
+		}
+	})
+}

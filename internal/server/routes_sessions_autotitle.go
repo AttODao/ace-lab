@@ -21,7 +21,7 @@ const (
 	autoTitleMaxRunes        = 80
 	autoTitleItemMaxBytes    = 600
 	autoTitleExcerptMaxBytes = 2400
-	autoTitleTimeout         = 30 * time.Second
+	autoTitleTimeout         = 60 * time.Second
 )
 
 func (s *Server) bumpAutoTitleGen(sessionID string) uint64 {

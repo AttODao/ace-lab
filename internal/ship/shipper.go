@@ -216,12 +216,13 @@ func stageAndCommitLocked(ctx context.Context, req ShipRequest, commitMsg string
 
 func (s *ConfiguredShipper) runPostCommitPolicyCommands(ctx context.Context, worktreePath string) (string, error) {
 	var outputs []string
+	timeout := time.Duration(s.cfg.CommandTimeoutS) * time.Second
 	switch s.cfg.Policy {
 	case "local_commit":
 		return "", nil
 	case "pr_review":
 		if len(s.cfg.PRCommand) > 0 {
-			out, err := runDirectCommand(ctx, worktreePath, s.cfg.PRCommand)
+			out, err := runDirectCommand(ctx, worktreePath, s.cfg.PRCommand, timeout)
 			if err != nil {
 				return "", fmt.Errorf("ship: pr_command failed: %w", err)
 			}
@@ -231,7 +232,7 @@ func (s *ConfiguredShipper) runPostCommitPolicyCommands(ctx context.Context, wor
 		}
 	case "auto_merge":
 		if len(s.cfg.MergeCommand) > 0 {
-			out, err := runDirectCommand(ctx, worktreePath, s.cfg.MergeCommand)
+			out, err := runDirectCommand(ctx, worktreePath, s.cfg.MergeCommand, timeout)
 			if err != nil {
 				return "", fmt.Errorf("ship: merge_command failed: %w", err)
 			}
@@ -240,7 +241,7 @@ func (s *ConfiguredShipper) runPostCommitPolicyCommands(ctx context.Context, wor
 			}
 		}
 		if len(s.cfg.PostShipHook) > 0 {
-			out, err := runDirectCommand(ctx, worktreePath, s.cfg.PostShipHook)
+			out, err := runDirectCommand(ctx, worktreePath, s.cfg.PostShipHook, timeout)
 			if err != nil {
 				return strings.Join(outputs, "\n"), fmt.Errorf("ship: post_ship_hook failed: %w", err)
 			}
@@ -252,12 +253,16 @@ func (s *ConfiguredShipper) runPostCommitPolicyCommands(ctx context.Context, wor
 	return strings.Join(outputs, "\n"), nil
 }
 
-func runDirectCommand(ctx context.Context, dir string, argv []string) (string, error) {
+func runDirectCommand(ctx context.Context, dir string, argv []string, timeout time.Duration) (string, error) {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		return "", errors.New("ship: empty command argv")
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
+	runCtx := ctx
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	procutil.ConfigureCmdPGID(cmd, 500*time.Millisecond)

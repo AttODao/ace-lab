@@ -567,6 +567,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 				return fmt.Errorf("%w: scheduled_jobs[%d].role %q invalid", ErrInvalidConfig, i, j.Role)
 			}
 		}
+		if j.TimeoutS < 0 {
+			return fmt.Errorf("%w: scheduled_jobs[%d].timeout_s must be >= 0, got %d", ErrInvalidConfig, i, j.TimeoutS)
+		}
 	}
 	return nil
 }
@@ -578,14 +581,14 @@ func validateExecutionConfig(ex ExecutionConfig) error {
 	if ex.HeavyConcurrency < 1 || ex.HeavyConcurrency > 2 {
 		return fmt.Errorf("%w: execution.heavy_concurrency must be in 1..2, got %d", ErrInvalidConfig, ex.HeavyConcurrency)
 	}
-	if ex.QueueWaitTimeoutS < 1 {
-		return fmt.Errorf("%w: execution.queue_wait_timeout_s must be >= 1, got %d", ErrInvalidConfig, ex.QueueWaitTimeoutS)
+	if ex.QueueWaitTimeoutS < 0 {
+		return fmt.Errorf("%w: execution.queue_wait_timeout_s must be >= 0, got %d", ErrInvalidConfig, ex.QueueWaitTimeoutS)
 	}
-	if ex.SyncExecTimeoutS < 1 {
-		return fmt.Errorf("%w: execution.sync_exec_timeout_s must be >= 1, got %d", ErrInvalidConfig, ex.SyncExecTimeoutS)
+	if ex.SyncExecTimeoutS < 0 {
+		return fmt.Errorf("%w: execution.sync_exec_timeout_s must be >= 0, got %d", ErrInvalidConfig, ex.SyncExecTimeoutS)
 	}
-	if ex.ActivityTimeoutS < 1 {
-		return fmt.Errorf("%w: execution.activity_timeout_s must be >= 1, got %d", ErrInvalidConfig, ex.ActivityTimeoutS)
+	if ex.ActivityTimeoutS < 0 {
+		return fmt.Errorf("%w: execution.activity_timeout_s must be >= 0, got %d", ErrInvalidConfig, ex.ActivityTimeoutS)
 	}
 	if ex.OffloadBrokerURL != "" {
 		if err := validateHTTPURL(ex.OffloadBrokerURL); err != nil {
@@ -756,6 +759,9 @@ func validateShipConfig(s ShipConfig) error {
 	}
 	if s.CheckpointRetentionDays < 1 {
 		return fmt.Errorf("%w: ship.checkpoint_retention_days must be >= 1, got %d", ErrInvalidConfig, s.CheckpointRetentionDays)
+	}
+	if s.CommandTimeoutS < 0 {
+		return fmt.Errorf("%w: ship.command_timeout_s must be >= 0, got %d", ErrInvalidConfig, s.CommandTimeoutS)
 	}
 	return nil
 }
@@ -949,9 +955,6 @@ func validateSwarmConfig(s *SwarmConfig) error {
 	}
 	if s.Phase2TimeoutSec < 0 || s.Phase2TimeoutSec > 3600 {
 		return fmt.Errorf("%w: swarm.phase2_timeout_s must be in 0..3600, got %d", ErrInvalidConfig, s.Phase2TimeoutSec)
-	}
-	if s.Phase2TimeoutSec == 0 {
-		s.Phase2TimeoutSec = 120
 	}
 	effectiveMaxReviewCap := s.MaxReviewWorkers
 	if effectiveMaxReviewCap == 0 {

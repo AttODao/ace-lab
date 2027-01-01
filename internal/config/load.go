@@ -444,16 +444,17 @@ type rawDaemonConfig struct {
 }
 
 type rawExecutionConfig struct {
-	LightConcurrency           *int    `toml:"light_concurrency"`
-	HeavyConcurrency           *int    `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS          *int    `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS           *int    `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS           *int    `toml:"activity_timeout_s"`
-	OffloadBrokerURL           string  `toml:"offload_broker_url"`
-	OffloadCommand             *string `toml:"offload_command"`
-	OffloadLeaseTTLSec         *int    `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec         *int    `toml:"offload_wol_grace_s"`
-	OffloadDirtyWorktreePolicy string  `toml:"dirty_worktree_policy"`
+	LightConcurrency           *int      `toml:"light_concurrency"`
+	HeavyConcurrency           *int      `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          *int      `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           *int      `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           *int      `toml:"activity_timeout_s"`
+	OffloadBrokerURL           string    `toml:"offload_broker_url"`
+	OffloadCommand             *string   `toml:"offload_command"`
+	OffloadLeaseTTLSec         *int      `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         *int      `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string    `toml:"dirty_worktree_policy"`
+	AutoOffloadPatterns        *[]string `toml:"auto_offload_patterns"`
 }
 
 type rawQuotaConfig struct {
@@ -533,6 +534,7 @@ type rawShipConfig struct {
 	SelfHostHandoffProjects []string `toml:"self_host_handoff_projects"`
 	CheckpointMaxTurns      *int     `toml:"checkpoint_max_turns"`
 	CheckpointRetentionDays *int     `toml:"checkpoint_retention_days"`
+	CommandTimeoutS         *int     `toml:"command_timeout_s"`
 }
 
 type rawNotifConfig struct {
@@ -850,6 +852,11 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		}
 	}
 
+	var autoOffloadPatterns []string
+	if r.Execution.AutoOffloadPatterns != nil {
+		autoOffloadPatterns = append([]string{}, *r.Execution.AutoOffloadPatterns...)
+	}
+
 	return DaemonConfig{
 		ListenAddr:                listenAddr,
 		CompatStatusListen:        r.CompatStatusListen,
@@ -877,12 +884,13 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			HeavyConcurrency:           intOr(r.Execution.HeavyConcurrency, 1),
 			QueueWaitTimeoutS:          intOr(r.Execution.QueueWaitTimeoutS, 60),
 			SyncExecTimeoutS:           intOr(r.Execution.SyncExecTimeoutS, 180),
-			ActivityTimeoutS:           intOr(r.Execution.ActivityTimeoutS, 180),
+			ActivityTimeoutS:           intOr(r.Execution.ActivityTimeoutS, 0),
 			OffloadBrokerURL:           r.Execution.OffloadBrokerURL,
 			OffloadCommand:             strOr(r.Execution.OffloadCommand, "offload run"),
 			OffloadLeaseTTLSec:         intOr(r.Execution.OffloadLeaseTTLSec, 120),
 			OffloadWoLGraceSec:         intOr(r.Execution.OffloadWoLGraceSec, 600),
 			OffloadDirtyWorktreePolicy: r.Execution.OffloadDirtyWorktreePolicy,
+			AutoOffloadPatterns:        autoOffloadPatterns,
 		},
 		Quota: QuotaConfig{
 			Mode:                quotaMode,
@@ -911,6 +919,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			SelfHostHandoffProjects: append([]string(nil), r.Ship.SelfHostHandoffProjects...),
 			CheckpointMaxTurns:      intOr(r.Ship.CheckpointMaxTurns, 20),
 			CheckpointRetentionDays: intOr(r.Ship.CheckpointRetentionDays, 7),
+			CommandTimeoutS:         intOr(r.Ship.CommandTimeoutS, 0),
 		},
 		Notifications: NotificationsConfig{
 			DesktopEnabled:             r.Notifications.DesktopEnabled,

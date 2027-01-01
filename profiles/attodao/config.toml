@@ -24,7 +24,7 @@ light_concurrency = 4
 heavy_concurrency = 1
 queue_wait_timeout_s = 60
 sync_exec_timeout_s = 180
-activity_timeout_s = 180
+activity_timeout_s = 0
 
 [quota]
 mode = "unlimited"
@@ -57,9 +57,9 @@ adjudicator_effort = ""
 [swarm]
 max_workers_per_swarm = 6
 max_review_workers = 5
-default_timeout_s = 300
-anchor_timeout_s = 480
-phase2_timeout_s = 240
+default_timeout_s = 0
+anchor_timeout_s = 0
+phase2_timeout_s = 0
 default_max_tool_steps = 25
 default_max_cost_usd = 2.50
 retention_hours = 168

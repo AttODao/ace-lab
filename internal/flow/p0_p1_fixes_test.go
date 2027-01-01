@@ -965,8 +965,8 @@ func TestAddNodesOnFailedRunReopenSemantics(t *testing.T) {
 		}
 		for _, hopID := range []string{"hop-fail-1", "hop-fail-2"} {
 			nv := requireNodeByID(t, finalRV, hopID)
-			if nv.Status != "skipped" || nv.ErrorSummary != "upstream probe failed" || nv.ResolutionState != flow.ResolutionSuperseded {
-				t.Fatalf("node %s = (status=%q err=%q res=%q), want (skipped, upstream probe failed, superseded)", hopID, nv.Status, nv.ErrorSummary, nv.ResolutionState)
+			if nv.Status != "skipped" || nv.ErrorSummary != "["+flow.SkipActorAutoCascade+"] upstream probe failed" || nv.ResolutionState != flow.ResolutionSuperseded {
+				t.Fatalf("node %s = (status=%q err=%q res=%q), want (skipped, [auto_cascade] upstream probe failed, superseded)", hopID, nv.Status, nv.ErrorSummary, nv.ResolutionState)
 			}
 		}
 		if pFail := requireNodeByID(t, finalRV, "p-fail"); pFail.Status != "failed" || pFail.ResolutionState != flow.ResolutionSuperseded {
@@ -2607,8 +2607,8 @@ func TestAddNodesSelectJoiningExistingQueuedIntermediateReopensAndCompletes(t *t
 	if finalRV.Status != "completed" || finalRV.FinishedAt == nil {
 		t.Fatalf("finalRV = (status=%q finished=%v), want (completed, non-nil)", finalRV.Status, finalRV.FinishedAt)
 	}
-	if hop := requireNodeByID(t, finalRV, "eh-hop"); hop.Status != "skipped" || hop.ErrorSummary != "upstream probe failed" || hop.ResolutionState != flow.ResolutionSuperseded {
-		t.Fatalf("eh-hop = (status=%q err=%q res=%q), want (skipped, upstream probe failed, superseded)", hop.Status, hop.ErrorSummary, hop.ResolutionState)
+	if hop := requireNodeByID(t, finalRV, "eh-hop"); hop.Status != "skipped" || hop.ErrorSummary != "["+flow.SkipActorAutoCascade+"] upstream probe failed" || hop.ResolutionState != flow.ResolutionSuperseded {
+		t.Fatalf("eh-hop = (status=%q err=%q res=%q), want (skipped, [auto_cascade] upstream probe failed, superseded)", hop.Status, hop.ErrorSummary, hop.ResolutionState)
 	}
 	if pf := requireNodeByID(t, finalRV, "eh-fail"); pf.Status != "failed" || pf.ResolutionState != flow.ResolutionSuperseded {
 		t.Fatalf("eh-fail = (status=%q res=%q), want (failed, superseded)", pf.Status, pf.ResolutionState)

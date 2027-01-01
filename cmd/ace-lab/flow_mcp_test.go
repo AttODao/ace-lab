@@ -524,9 +524,7 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 			t.Errorf("localExec.Shutdown: %v", serr)
 		}
 	}()
-	execRouter := newBackendRouter(map[string]gate.ExecutionBackend{
-		"local": localExec,
-	})
+	execRouter := &gate.ExecutionRouter{Local: localExec}
 	mcpSrv := mcp.NewServer(
 		store,
 		blobStore,
@@ -2453,6 +2451,7 @@ func TestDaemonFlowNodeActionSkipAndRetryResumeDownstream(t *testing.T) {
 			"run_id":  created.ID,
 			"node_id": "step-fail",
 			"action":  "skip",
+			"reason":  "step-fail is obsolete after new sentinel flow",
 		})
 		if skipRes.IsError {
 			t.Fatalf("ace_flow_node_action(skip) failed: %s", skipRes.Content[0].Text)
@@ -2491,6 +2490,7 @@ func TestDaemonFlowNodeActionSkipAndRetryResumeDownstream(t *testing.T) {
 			"run_id":  created.ID,
 			"node_id": "step-after-skip",
 			"action":  "skip",
+			"reason":  "attempt to skip completed node must fail",
 		})
 		if !badSkip.IsError {
 			t.Fatalf("expected skipping completed node rejected, got %+v", badSkip)
@@ -2608,7 +2608,7 @@ func TestDaemonFlowNodeActionSkipAndRetryResumeDownstream(t *testing.T) {
 			tool string
 			args map[string]any
 		}{
-			{"ace_flow_node_action", map[string]any{"run_id": created.ID, "node_id": "step-flaky", "action": "skip"}},
+			{"ace_flow_node_action", map[string]any{"run_id": created.ID, "node_id": "step-flaky", "action": "skip", "reason": "flow worker must be refused before action validation"}},
 			{"ace_flow_cancel", map[string]any{"run_id": created.ID}},
 		} {
 			res := h.callMCPAs(workerSID, tc.tool, tc.args)
@@ -3534,4 +3534,168 @@ func TestDaemonSweepPrunesExcessSwarmRuns(t *testing.T) {
 	if errBuf.Len() != 0 {
 		t.Fatalf("context.Canceled should not write stderr, got %q", errBuf.String())
 	}
+}
+
+type flowWiringStubBackend struct {
+	mu    sync.Mutex
+	calls []gate.ExecRequest
+	out   gate.ExecOutcome
+}
+
+func (s *flowWiringStubBackend) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, req)
+	out := s.out
+	s.mu.Unlock()
+	if out.Status == "" {
+		out.Status = gate.ExecStatusPassed
+	}
+	return out, nil
+}
+
+func (s *flowWiringStubBackend) StopSession(context.Context, string) error { return nil }
+
+func (s *flowWiringStubBackend) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.calls)
+}
+
+func (s *flowWiringStubBackend) lastReq() gate.ExecRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.calls) == 0 {
+		return gate.ExecRequest{}
+	}
+	return s.calls[len(s.calls)-1]
+}
+
+func TestBuildExecutionStackAutoOffloadWiring(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	workDir := filepath.Join(tmp, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
+	baseBundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      filepath.Join(tmp, "data"),
+			RuntimeDir:   filepath.Join(tmp, "run"),
+			KnowledgeDir: filepath.Join(tmp, "knowledge"),
+			Execution: config.ExecutionConfig{
+				LightConcurrency:  1,
+				HeavyConcurrency:  1,
+				QueueWaitTimeoutS: 5,
+				SyncExecTimeoutS:  15,
+				ActivityTimeoutS:  15,
+			},
+		},
+	}
+
+	t.Run("offload_unconfigured_runs_default_locally", func(t *testing.T) {
+		bundle := baseBundle
+		bundle.Daemon.Execution.OffloadBrokerURL = ""
+		stack, err := buildExecutionStack(bundle, cfgDir, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildExecutionStack: %v", err)
+		}
+		t.Cleanup(func() {
+			stack.acpMgr.Shutdown(ctx)
+			if serr := stack.execRouter.Shutdown(ctx); serr != nil {
+				t.Errorf("execRouter.Shutdown: %v", serr)
+			}
+		})
+		if stack.execRouter.Offload != nil {
+			t.Fatalf("execRouter.Offload = %T, want nil when OffloadBrokerURL is empty", stack.execRouter.Offload)
+		}
+		if !slices.Equal(stack.execRouter.AutoOffloadPatterns, config.DefaultAutoOffloadPatterns()) {
+			t.Fatalf("execRouter.AutoOffloadPatterns = %v, want defaults %v", stack.execRouter.AutoOffloadPatterns, config.DefaultAutoOffloadPatterns())
+		}
+		out, serr := stack.execRouter.SubmitOrRun(ctx, gate.ExecRequest{
+			SessionID:    "sess-local",
+			WorktreePath: workDir,
+			Cmd:          "printf default-local",
+			Backend:      "default",
+			LockClass:    "heavy",
+		})
+		if serr != nil || out.Status != gate.ExecStatusPassed || out.Output != "default-local" ||
+			out.ExecutedBackend != "local" || out.RoutingReason != "offload_unconfigured" {
+			t.Fatalf("default routing without offload = (%+v, %v), want local passed default-local offload_unconfigured", out, serr)
+		}
+	})
+
+	t.Run("offload_configured_routes_heavy_and_patterns_only", func(t *testing.T) {
+		bundle := baseBundle
+		bundle.Daemon.Execution.OffloadBrokerURL = "http://127.0.0.1:1"
+		stack, err := buildExecutionStack(bundle, cfgDir, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("buildExecutionStack: %v", err)
+		}
+		t.Cleanup(func() {
+			stack.acpMgr.Shutdown(ctx)
+			if serr := stack.execRouter.Shutdown(ctx); serr != nil {
+				t.Errorf("execRouter.Shutdown: %v", serr)
+			}
+		})
+		if stack.execRouter.Offload == nil {
+			t.Fatal("execRouter.Offload = nil, want configured HttpOffloadBroker")
+		}
+		if _, ok := stack.execRouter.Offload.(*gate.HttpOffloadBroker); !ok {
+			t.Fatalf("execRouter.Offload = %T, want *gate.HttpOffloadBroker", stack.execRouter.Offload)
+		}
+		if !slices.Equal(stack.execRouter.AutoOffloadPatterns, config.DefaultAutoOffloadPatterns()) {
+			t.Fatalf("execRouter.AutoOffloadPatterns = %v, want defaults %v", stack.execRouter.AutoOffloadPatterns, config.DefaultAutoOffloadPatterns())
+		}
+
+		// Replace the HTTP-backed offload backend with a deterministic stub (no broker network calls)
+		// to observe router selection for default backend requests.
+		offStub := &flowWiringStubBackend{out: gate.ExecOutcome{Status: gate.ExecStatusPassed, Output: "offload-ok"}}
+		stack.execRouter.Offload = offStub
+
+		patternOut, serr := stack.execRouter.SubmitOrRun(ctx, gate.ExecRequest{
+			SessionID:    "sess-offload",
+			WorktreePath: workDir,
+			Cmd:          "go test ./...",
+			Backend:      "default",
+			LockClass:    "light",
+		})
+		if serr != nil || patternOut.Status != gate.ExecStatusPassed || patternOut.Output != "offload-ok" ||
+			patternOut.ExecutedBackend != "offload" || patternOut.RoutingReason != "auto_offload_pattern" {
+			t.Fatalf("pattern default routing = (%+v, %v), want offload auto_offload_pattern", patternOut, serr)
+		}
+		if offStub.callCount() != 1 || offStub.lastReq().Cmd != "go test ./..." || offStub.lastReq().Backend != "default" {
+			t.Fatalf("pattern offload call = count=%d last=%+v, want one default go test request", offStub.callCount(), offStub.lastReq())
+		}
+
+		heavyOut, serr := stack.execRouter.SubmitOrRun(ctx, gate.ExecRequest{
+			SessionID:    "sess-offload",
+			WorktreePath: workDir,
+			Cmd:          "printf heavy-class",
+			Backend:      "default",
+			LockClass:    "heavy",
+		})
+		if serr != nil || heavyOut.Status != gate.ExecStatusPassed || heavyOut.ExecutedBackend != "offload" ||
+			heavyOut.RoutingReason != "lock_class=heavy" {
+			t.Fatalf("heavy default routing = (%+v, %v), want offload lock_class=heavy", heavyOut, serr)
+		}
+		if offStub.callCount() != 2 || offStub.lastReq().Cmd != "printf heavy-class" || offStub.lastReq().LockClass != "heavy" {
+			t.Fatalf("heavy offload call = count=%d last=%+v, want two calls ending in heavy printf", offStub.callCount(), offStub.lastReq())
+		}
+
+		localOut, serr := stack.execRouter.SubmitOrRun(ctx, gate.ExecRequest{
+			SessionID:    "sess-offload",
+			WorktreePath: workDir,
+			Cmd:          "printf local-light",
+			Backend:      "default",
+			LockClass:    "light",
+		})
+		if serr != nil || localOut.Status != gate.ExecStatusPassed || localOut.Output != "local-light" ||
+			localOut.ExecutedBackend != "local" || localOut.RoutingReason != "default_local" {
+			t.Fatalf("light default routing = (%+v, %v), want local passed local-light default_local", localOut, serr)
+		}
+		if offStub.callCount() != 2 {
+			t.Fatalf("lightweight default command called offload stub %d times, want 2 total", offStub.callCount())
+		}
+	})
 }

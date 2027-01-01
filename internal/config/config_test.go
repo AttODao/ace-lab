@@ -81,7 +81,7 @@ func TestLoadValidExamplesDefaultsAndCompleteSubSchemas(t *testing.T) {
 	}
 	if defCfg.Execution.LightConcurrency != 4 || defCfg.Execution.HeavyConcurrency != 1 ||
 		defCfg.Execution.QueueWaitTimeoutS != 60 || defCfg.Execution.SyncExecTimeoutS != 180 ||
-		defCfg.Execution.ActivityTimeoutS != 180 || defCfg.Execution.OffloadCommand != "offload run" ||
+		defCfg.Execution.ActivityTimeoutS != 0 || defCfg.Execution.OffloadCommand != "offload run" ||
 		defCfg.Execution.OffloadLeaseTTLSec != 120 || defCfg.Execution.OffloadWoLGraceSec != 600 {
 		t.Fatalf("execution defaults mismatch: %+v", defCfg.Execution)
 	}
@@ -7364,6 +7364,108 @@ func TestIsValidSwarmReviewRoundsAndFormat(t *testing.T) {
 	}
 }
 
+func TestExecutionTimeoutZeroAllowedAndNegativeRejected(t *testing.T) {
+	fields := []struct {
+		name string
+		set  func(*ExecutionConfig, int)
+	}{
+		{"queue_wait_timeout_s", func(e *ExecutionConfig, v int) { e.QueueWaitTimeoutS = v }},
+		{"sync_exec_timeout_s", func(e *ExecutionConfig, v int) { e.SyncExecTimeoutS = v }},
+		{"activity_timeout_s", func(e *ExecutionConfig, v int) { e.ActivityTimeoutS = v }},
+	}
+	for _, f := range fields {
+		// 0 is the "unbounded / defer to backend defaults" sentinel; positive values stay valid.
+		for _, valid := range []int{0, 1, 86400} {
+			dc, _, _ := minimalValidBundle(t)
+			f.set(&dc.Execution, valid)
+			if err := ValidateDaemonConfig(&dc); err != nil {
+				t.Fatalf("%s=%d err = %v, want nil", f.name, valid, err)
+			}
+		}
+		// Boundary: -1 and math.MinInt are rejected with a field-specific message.
+		for _, invalid := range []int{-1, math.MinInt} {
+			dc, _, _ := minimalValidBundle(t)
+			f.set(&dc.Execution, invalid)
+			err := ValidateDaemonConfig(&dc)
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("%s=%d err = %v, want ErrInvalidConfig", f.name, invalid, err)
+			}
+			if !strings.Contains(err.Error(), f.name) {
+				t.Fatalf("%s=%d err = %q, want %s mention", f.name, invalid, err.Error(), f.name)
+			}
+		}
+	}
+
+	dir := isolateXDGEnv(t)
+	zeroPath := writeTempFile(t, dir, "zero-timeouts.toml",
+		"[execution]\nqueue_wait_timeout_s = 0\nsync_exec_timeout_s = 0\nactivity_timeout_s = 0\n")
+	zeroCfg, err := LoadDaemonConfig(zeroPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig zero execution timeouts: %v", err)
+	}
+	if zeroCfg.Execution.QueueWaitTimeoutS != 0 || zeroCfg.Execution.SyncExecTimeoutS != 0 || zeroCfg.Execution.ActivityTimeoutS != 0 {
+		t.Fatalf("zero execution timeouts round-trip = (%d,%d,%d), want all 0",
+			zeroCfg.Execution.QueueWaitTimeoutS, zeroCfg.Execution.SyncExecTimeoutS, zeroCfg.Execution.ActivityTimeoutS)
+	}
+	negPath := writeTempFile(t, dir, "negative-timeouts.toml", "[execution]\nactivity_timeout_s = -1\n")
+	if _, err := LoadDaemonConfig(negPath); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "activity_timeout_s") {
+		t.Fatalf("LoadDaemonConfig negative activity_timeout_s err = %v, want ErrInvalidConfig mentioning activity_timeout_s", err)
+	}
+}
+
+func TestDefaultSwarmTimeoutZerosAndPhase2Validation(t *testing.T) {
+	def := DefaultSwarmConfig()
+	if def.DefaultTimeoutS != 0 || def.AnchorTimeoutS != 0 || def.Phase2TimeoutSec != 0 {
+		t.Fatalf("DefaultSwarmConfig timeouts = (%d,%d,%d), want all 0",
+			def.DefaultTimeoutS, def.AnchorTimeoutS, def.Phase2TimeoutSec)
+	}
+	if err := validateSwarmConfig(&def); err != nil {
+		t.Fatalf("validateSwarmConfig defaults err = %v, want nil", err)
+	}
+	if def.Phase2TimeoutSec != 0 {
+		t.Fatalf("validateSwarmConfig mutated Phase2TimeoutSec to %d, want 0", def.Phase2TimeoutSec)
+	}
+
+	// Zero swarm timeouts pass full validation and survive TOML loading.
+	dc, _, _ := minimalValidBundle(t)
+	dc.Swarm = DefaultSwarmConfig()
+	if err := ValidateDaemonConfig(&dc); err != nil {
+		t.Fatalf("ValidateDaemonConfig default swarm err = %v, want nil", err)
+	}
+	dir := isolateXDGEnv(t)
+	loaded, err := LoadDaemonConfig(writeTempFile(t, dir, "swarm-default-timeouts.toml", ""))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig default swarm: %v", err)
+	}
+	if loaded.Swarm.DefaultTimeoutS != 0 || loaded.Swarm.AnchorTimeoutS != 0 || loaded.Swarm.Phase2TimeoutSec != 0 {
+		t.Fatalf("loaded swarm timeouts = (%d,%d,%d), want all 0",
+			loaded.Swarm.DefaultTimeoutS, loaded.Swarm.AnchorTimeoutS, loaded.Swarm.Phase2TimeoutSec)
+	}
+
+	// Phase2TimeoutSec boundary: 0 and 3600 valid and preserved; -1 and 3601 rejected.
+	for _, valid := range []int{0, 3600} {
+		s := DefaultSwarmConfig()
+		s.Phase2TimeoutSec = valid
+		if err := validateSwarmConfig(&s); err != nil {
+			t.Fatalf("Phase2TimeoutSec=%d err = %v, want nil", valid, err)
+		}
+		if s.Phase2TimeoutSec != valid {
+			t.Fatalf("validateSwarmConfig mutated Phase2TimeoutSec=%d to %d", valid, s.Phase2TimeoutSec)
+		}
+	}
+	for _, invalid := range []int{-1, 3601} {
+		s := DefaultSwarmConfig()
+		s.Phase2TimeoutSec = invalid
+		err := validateSwarmConfig(&s)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("Phase2TimeoutSec=%d err = %v, want ErrInvalidConfig", invalid, err)
+		}
+		if !strings.Contains(err.Error(), "phase2_timeout_s") {
+			t.Fatalf("Phase2TimeoutSec=%d err = %q, want phase2_timeout_s mention", invalid, err.Error())
+		}
+	}
+}
+
 func TestNormalizeUserSettingsSwarmReviewRounds(t *testing.T) {
 	cases := []struct {
 		name               string
@@ -7564,4 +7666,210 @@ accent_token = "red"
 				*manifest.Projects[0].PlanSwarmReviewRounds, *manifest.Projects[0].ImplSwarmReviewRounds)
 		}
 	})
+}
+
+func TestEffectiveAutoOffloadPatternsDefaultEmptyAndCustom(t *testing.T) {
+	// nil slice falls back to canonical defaults and returns a detached clone.
+	cfg := ExecutionConfig{}
+	gotDefault := cfg.EffectiveAutoOffloadPatterns()
+	if !slices.Equal(gotDefault, DefaultAutoOffloadPatterns()) {
+		t.Fatalf("default EffectiveAutoOffloadPatterns = %v, want %v", gotDefault, DefaultAutoOffloadPatterns())
+	}
+	gotDefault[0] = "mutated"
+	if !slices.Equal(cfg.EffectiveAutoOffloadPatterns(), DefaultAutoOffloadPatterns()) {
+		t.Fatalf("EffectiveAutoOffloadPatterns leaked caller mutation: %v", cfg.EffectiveAutoOffloadPatterns())
+	}
+
+	// Explicit empty slice disables pattern matching instead of falling back to defaults.
+	empty := ExecutionConfig{AutoOffloadPatterns: []string{}}
+	if got := empty.EffectiveAutoOffloadPatterns(); len(got) != 0 {
+		t.Fatalf("explicit empty EffectiveAutoOffloadPatterns = %v, want empty", got)
+	}
+
+	// Custom slice round-trips as a clone.
+	custom := ExecutionConfig{AutoOffloadPatterns: []string{"make test", "bazel build"}}
+	gotCustom := custom.EffectiveAutoOffloadPatterns()
+	if !slices.Equal(gotCustom, []string{"make test", "bazel build"}) {
+		t.Fatalf("custom EffectiveAutoOffloadPatterns = %v, want [make test bazel build]", gotCustom)
+	}
+	gotCustom[0] = "mutated"
+	if !slices.Equal(custom.EffectiveAutoOffloadPatterns(), []string{"make test", "bazel build"}) {
+		t.Fatalf("custom EffectiveAutoOffloadPatterns leaked caller mutation: %v", custom.EffectiveAutoOffloadPatterns())
+	}
+
+	dir := isolateXDGEnv(t)
+	unset, err := LoadDaemonConfig(writeTempFile(t, dir, "unset-patterns.toml", ""))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig unset auto_offload_patterns: %v", err)
+	}
+	if unset.Execution.AutoOffloadPatterns != nil {
+		t.Fatalf("unset auto_offload_patterns = %v, want nil", unset.Execution.AutoOffloadPatterns)
+	}
+	if !slices.Equal(unset.Execution.EffectiveAutoOffloadPatterns(), DefaultAutoOffloadPatterns()) {
+		t.Fatalf("unset EffectiveAutoOffloadPatterns = %v, want defaults", unset.Execution.EffectiveAutoOffloadPatterns())
+	}
+
+	emptyLoaded, err := LoadDaemonConfig(writeTempFile(t, dir, "empty-patterns.toml", "[execution]\nauto_offload_patterns = []\n"))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig empty auto_offload_patterns: %v", err)
+	}
+	if emptyLoaded.Execution.AutoOffloadPatterns == nil {
+		t.Fatalf("explicit empty auto_offload_patterns loaded nil, want non-nil empty")
+	}
+	if got := emptyLoaded.Execution.EffectiveAutoOffloadPatterns(); len(got) != 0 {
+		t.Fatalf("explicit empty EffectiveAutoOffloadPatterns = %v, want empty", got)
+	}
+
+	customLoaded, err := LoadDaemonConfig(writeTempFile(t, dir, "custom-patterns.toml",
+		"[execution]\nauto_offload_patterns = [\"make test\", \"bazel build\"]\n"))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig custom auto_offload_patterns: %v", err)
+	}
+	if !slices.Equal(customLoaded.Execution.EffectiveAutoOffloadPatterns(), []string{"make test", "bazel build"}) {
+		t.Fatalf("custom EffectiveAutoOffloadPatterns = %v, want [make test bazel build]", customLoaded.Execution.EffectiveAutoOffloadPatterns())
+	}
+}
+
+func TestMatchAutoOffloadCommandCases(t *testing.T) {
+	patterns := DefaultAutoOffloadPatterns()
+	positives := []string{
+		"nix flake check -L",
+		"CGO_ENABLED=1 go test ./...",
+		"nix shell nixpkgs#go -c go test ./...",
+		"test -z \"$(gofmt -l .)\" && nix flake check",
+		"cd sub && go test ./internal/config/...",
+		"env FOO=bar go test ./...",
+		"  go test ./...  ",
+		"GO TEST ./...",
+		"echo hi; cargo test",
+		"echo hi || cargo build",
+		"echo hi | gradle build",
+		"echo hi\nnix build",
+		"echo \"ok\" && nix flake check -L",
+		"gofmt -l . && CGO_ENABLED=1 go test ./...",
+	}
+	for _, cmd := range positives {
+		if !MatchAutoOffloadCommand(cmd, patterns) {
+			t.Fatalf("MatchAutoOffloadCommand(%q, defaults) = false, want true", cmd)
+		}
+	}
+	negatives := []string{
+		"git commit -m \"go test\"",
+		"gofmt -l .",
+		"echo hello",
+		"go testing ./...",
+		"",
+		"   ",
+		"git status && echo done",
+		"echo \"foo; go test\"",
+		"git commit -m 'fix && nix flake check'",
+		"echo foo\\; go test",
+	}
+	for _, cmd := range negatives {
+		if MatchAutoOffloadCommand(cmd, patterns) {
+			t.Fatalf("MatchAutoOffloadCommand(%q, defaults) = true, want false", cmd)
+		}
+	}
+
+	// Empty, nil, or blank-only pattern lists never match.
+	for _, pats := range [][]string{nil, {}, {"", "   "}} {
+		if MatchAutoOffloadCommand("go test ./...", pats) {
+			t.Fatalf("MatchAutoOffloadCommand with patterns %v = true, want false", pats)
+		}
+	}
+
+	// Custom patterns match on token boundaries and normalize whitespace/case.
+	custom := []string{"make test"}
+	customPositives := []string{"make test", "make test ./pkg", "cd x && make test"}
+	for _, cmd := range customPositives {
+		if !MatchAutoOffloadCommand(cmd, custom) {
+			t.Fatalf("MatchAutoOffloadCommand(%q, %v) = false, want true", cmd, custom)
+		}
+	}
+	customNegatives := []string{"make testing", "make test-unit", "echo make test"}
+	for _, cmd := range customNegatives {
+		if MatchAutoOffloadCommand(cmd, custom) {
+			t.Fatalf("MatchAutoOffloadCommand(%q, %v) = true, want false", cmd, custom)
+		}
+	}
+	if !MatchAutoOffloadCommand("go test ./...", []string{"  GO   TEST "}) {
+		t.Fatalf("MatchAutoOffloadCommand did not normalize whitespace/case in pattern")
+	}
+}
+
+func TestShipAndScheduledJobTimeoutDefaultsAndValidation(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	// Defaults: command and scheduled job timeouts load as 0.
+	defCfg, err := LoadDaemonConfig(writeTempFile(t, dir, "min-timeouts.toml", ""))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig minimal: %v", err)
+	}
+	if defCfg.Ship.CommandTimeoutS != 0 {
+		t.Fatalf("default Ship.CommandTimeoutS = %d, want 0", defCfg.Ship.CommandTimeoutS)
+	}
+	jobDefaultTOML := "[[scheduled_jobs]]\nid = \"job-default\"\nkind = \"script\"\nschedule = \"*/5 * * * *\"\ncommand = [\"true\"]\n"
+	defJobCfg, err := LoadDaemonConfig(writeTempFile(t, dir, "job-default-timeout.toml", jobDefaultTOML))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig default job timeout: %v", err)
+	}
+	if len(defJobCfg.ScheduledJobs) != 1 || defJobCfg.ScheduledJobs[0].TimeoutS != 0 {
+		t.Fatalf("default scheduled job timeouts = %+v, want single job with TimeoutS 0", defJobCfg.ScheduledJobs)
+	}
+
+	// Positive values load and validate.
+	positiveTOML := "[ship]\ncommand_timeout_s = 60\n\n[[scheduled_jobs]]\nid = \"job-positive\"\nkind = \"script\"\nschedule = \"*/5 * * * *\"\ncommand = [\"true\"]\ntimeout_s = 30\n"
+	posCfg, err := LoadDaemonConfig(writeTempFile(t, dir, "job-positive-timeout.toml", positiveTOML))
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig positive timeouts: %v", err)
+	}
+	if posCfg.Ship.CommandTimeoutS != 60 || len(posCfg.ScheduledJobs) != 1 || posCfg.ScheduledJobs[0].TimeoutS != 30 {
+		t.Fatalf("positive timeouts = ship %d jobs %+v, want ship 60 and job TimeoutS 30", posCfg.Ship.CommandTimeoutS, posCfg.ScheduledJobs)
+	}
+
+	// Boundary: 0 and 1 are both accepted for ship and scheduled job timeouts.
+	for _, valid := range []int{0, 1} {
+		dc, _, _ := minimalValidBundle(t)
+		dc.Ship.CommandTimeoutS = valid
+		dc.ScheduledJobs = []ScheduledJobConfig{
+			{ID: "job-boundary", Kind: "script", Schedule: "*/5 * * * *", Command: []string{"true"}, TimeoutS: valid},
+		}
+		if err := ValidateDaemonConfig(&dc); err != nil {
+			t.Fatalf("timeout=%d err = %v, want nil", valid, err)
+		}
+	}
+
+	// Negative values are rejected with a timeout_s-specific error.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*DaemonConfig)
+	}{
+		{"ship", func(dc *DaemonConfig) { dc.Ship.CommandTimeoutS = -1 }},
+		{"scheduled_job", func(dc *DaemonConfig) {
+			dc.ScheduledJobs = []ScheduledJobConfig{
+				{ID: "job-negative", Kind: "script", Schedule: "*/5 * * * *", Command: []string{"true"}, TimeoutS: -1},
+			}
+		}},
+	} {
+		dc, _, _ := minimalValidBundle(t)
+		tc.mutate(&dc)
+		err := ValidateDaemonConfig(&dc)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("%s timeout=-1 err = %v, want ErrInvalidConfig", tc.name, err)
+		}
+		if !strings.Contains(err.Error(), "timeout_s") {
+			t.Fatalf("%s timeout=-1 err = %q, want timeout_s mention", tc.name, err.Error())
+		}
+	}
+
+	// Strict TOML loading also rejects negative values.
+	badShipPath := writeTempFile(t, dir, "bad-ship-timeout.toml", "[ship]\ncommand_timeout_s = -1\n")
+	if _, err := LoadDaemonConfig(badShipPath); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "command_timeout_s") {
+		t.Fatalf("LoadDaemonConfig ship.command_timeout_s=-1 err = %v, want ErrInvalidConfig mentioning command_timeout_s", err)
+	}
+	badJobPath := writeTempFile(t, dir, "bad-job-timeout.toml",
+		"[[scheduled_jobs]]\nid = \"job-bad\"\nkind = \"script\"\nschedule = \"*/5 * * * *\"\ncommand = [\"true\"]\ntimeout_s = -1\n")
+	if _, err := LoadDaemonConfig(badJobPath); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "timeout_s") {
+		t.Fatalf("LoadDaemonConfig scheduled job timeout_s=-1 err = %v, want ErrInvalidConfig mentioning timeout_s", err)
+	}
 }

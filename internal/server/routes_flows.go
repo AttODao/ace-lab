@@ -1650,6 +1650,11 @@ func newNodeActionError(status int, code, msg string) *flowNodeActionError {
 // and secret scrubbing of steer text so the unified /action route and the per-action
 // sub-routes share one implementation with zero duplicated checks.
 func (s *Server) ExecuteNodeAction(ctx context.Context, runID, nodeID, action, text string) (map[string]any, error) {
+	return s.executeNodeAction(ctx, runID, nodeID, action, text, "")
+}
+
+// executeNodeAction carries the optional skip reason alongside the shared node action inputs.
+func (s *Server) executeNodeAction(ctx context.Context, runID, nodeID, action, text, reason string) (map[string]any, error) {
 	if s.flow == nil {
 		return nil, newNodeActionError(http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
 	}
@@ -1668,9 +1673,10 @@ func (s *Server) ExecuteNodeAction(ctx context.Context, runID, nodeID, action, t
 		return nil, newNodeActionError(http.StatusBadRequest, "bad_request",
 			"action must be one of steer, ack, retry, skip, or cancel")
 	}
-	// Steer text is free-form user input persisted into the ACP steer queue, so scrub
-	// credentials once here, before any engine call or persistence.
+	// Steer text and skip reason are free-form user input persisted into the ACP steer queue
+	// and node error_summary, so scrub credentials once here before any engine call.
 	text = strings.TrimSpace(procutil.ScrubSecrets(text))
+	reason = strings.TrimSpace(procutil.ScrubSecrets(reason))
 	if action == flowNodeActionSteer && text == "" {
 		return nil, newNodeActionError(http.StatusBadRequest, "bad_request", "text is required for steer action")
 	}
@@ -1699,7 +1705,7 @@ func (s *Server) ExecuteNodeAction(ctx context.Context, runID, nodeID, action, t
 	case flowNodeActionRetry:
 		return s.executeFlowNodeRetry(ctx, runID, nodeID)
 	case flowNodeActionSkip:
-		if err := s.flow.SkipNode(ctx, runID, nodeID); err != nil {
+		if err := s.flow.SkipNodeWithReason(ctx, runID, nodeID, flow.SkipActorUI, reason); err != nil {
 			return nil, err
 		}
 		s.launchResumeFlowAsync(runID)
@@ -1795,6 +1801,7 @@ func (s *Server) dispatchFlowNodeAction(w http.ResponseWriter, r *http.Request, 
 	var req struct {
 		Action string `json:"action"`
 		Text   string `json:"text"`
+		Reason string `json:"reason"`
 	}
 	if !decodeStrictJSON(w, r, &req, allowEmpty) {
 		return
@@ -1803,7 +1810,7 @@ func (s *Server) dispatchFlowNodeAction(w http.ResponseWriter, r *http.Request, 
 	if action == "" {
 		action = defaultAction
 	}
-	body, err := s.ExecuteNodeAction(r.Context(), r.PathValue("run_id"), r.PathValue("node_id"), action, req.Text)
+	body, err := s.executeNodeAction(r.Context(), r.PathValue("run_id"), r.PathValue("node_id"), action, req.Text, req.Reason)
 	if err != nil {
 		// A cancelled request context means the client is already gone; write nothing.
 		if errors.Is(err, context.Canceled) {

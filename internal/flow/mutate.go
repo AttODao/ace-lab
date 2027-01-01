@@ -18,6 +18,47 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
+// Skip actor tags persisted in flow_nodes.error_summary so operators, resume and retry logic
+// can tell an automatic cascade skip apart from a manual skip.
+const (
+	SkipActorAutoCascade = "auto_cascade"
+	SkipActorMCP         = "mcp_skip"
+	SkipActorUI          = "ui_skip"
+
+	// autoCascadeSummaryPrefix tags error_summary values written by the executor's automatic
+	// skip cascade.
+	autoCascadeSummaryPrefix = "[" + SkipActorAutoCascade + "]"
+	// autoCascadeSkipSummary is the summary written when an upstream failure auto-skips a probe.
+	autoCascadeSkipSummary = autoCascadeSummaryPrefix + " upstream probe failed"
+	// legacyAutoCascadeSkipSummary is the untagged summary written by older builds; it is
+	// still recognized as an auto-cascade skip so upgrades keep restoring those nodes.
+	legacyAutoCascadeSkipSummary = "upstream probe failed"
+)
+
+// isAutoCascadeSkipped reports whether a persisted error_summary identifies an automatic
+// failure-cascade skip (current "[auto_cascade] ..." tag or the legacy untagged summary),
+// never a manual operator skip ([ui_skip]/[mcp_skip]).
+func isAutoCascadeSkipped(summary string) bool {
+	if strings.HasPrefix(summary, autoCascadeSummaryPrefix) {
+		return true
+	}
+	return strings.TrimSpace(summary) == legacyAutoCascadeSkipSummary
+}
+
+// formatSkipSummary renders the "[actor] reason" tag stored in flow_nodes.error_summary.
+// The reason is always secret-scrubbed so raw credentials can never be persisted from any
+// caller.
+func formatSkipSummary(actor, reason string) string {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = SkipActorUI
+	}
+	if reason = strings.TrimSpace(procutil.ScrubSecrets(reason)); reason != "" {
+		return "[" + actor + "] " + reason
+	}
+	return "[" + actor + "]"
+}
+
 func (e *FlowEngine) markNodeDone(ctx context.Context, runID, nodeID string) error {
 	nowUnix := e.clock.Now().Unix()
 	if _, err := e.store.Writer().ExecContext(ctx, `
@@ -514,6 +555,7 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 	}
 
 	st, execErr := e.executeNode(nodeCtx, ar, runID, spec)
+	var restoreErr error
 	if st == "done" {
 		doneUnix := e.clock.Now().Unix()
 		if _, uerr := e.store.Writer().ExecContext(context.Background(), `
@@ -543,10 +585,12 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 				return NodeView{}, serr
 			}
 		}
+		restoreErr = e.restoreAutoCascadeSkippedDownstream(context.Background(), runID, nodeID)
 	}
 
-	if ferr := e.finalizeRunAfterRetry(context.Background(), runID, ar.canceled.Load()); ferr != nil {
-		return NodeView{}, errors.Join(execErr, ferr)
+	ferr := e.finalizeRunAfterRetry(context.Background(), runID, ar.canceled.Load())
+	if jerr := errors.Join(restoreErr, ferr); jerr != nil {
+		return NodeView{}, errors.Join(execErr, jerr)
 	}
 
 	updated, gerr := e.checkNodeExists(context.Background(), runID, nodeID)
@@ -554,6 +598,132 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 		return NodeView{}, gerr
 	}
 	return updated, execErr
+}
+
+// restoreAutoCascadeSkippedDownstream requeues downstream nodes that were auto-skipped by
+// the failure cascade now that nodeID succeeded, so finalizeRunAfterRetry can reopen the
+// run. A node is restored only when it carries an auto-cascade tag (current or legacy), is
+// not still blocked by another unresolved failed/infra_error upstream, and every one of its
+// auto-cascade skipped parents has already been restored. A select node absorbs failed
+// branches, so the blocked traversal stops there and select dependents can come back.
+func (e *FlowEngine) restoreAutoCascadeSkippedDownstream(ctx context.Context, runID, nodeID string) error {
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	type nodeSnapshot struct {
+		status       string
+		errorSummary string
+		kind         string
+	}
+	snap := make(map[string]nodeSnapshot, len(rv.Nodes))
+	dependents := make(map[string][]string, len(rv.Nodes))
+	parents := make(map[string][]string, len(rv.Nodes))
+	for _, edge := range rv.Edges {
+		dependents[edge.From] = append(dependents[edge.From], edge.To)
+		parents[edge.To] = append(parents[edge.To], edge.From)
+	}
+	for _, nv := range rv.Nodes {
+		snap[nv.ID] = nodeSnapshot{
+			status:       nv.Status,
+			errorSummary: nv.ErrorSummary,
+			kind:         nv.Kind,
+		}
+	}
+
+	// stillBlocked marks every descendant of an unresolved failed/infra_error node,
+	// stopping at select nodes because a select absorbs failed branches.
+	stillBlocked := make(map[string]bool, len(snap))
+	blockedSeen := make(map[string]bool, len(snap))
+	var blockedQueue []string
+	for _, nv := range rv.Nodes {
+		if (nv.Status == "failed" || nv.Status == "infra_error") && nv.ResolutionState != ResolutionSuperseded {
+			blockedSeen[nv.ID] = true
+			blockedQueue = append(blockedQueue, nv.ID)
+		}
+	}
+	for len(blockedQueue) > 0 {
+		cur := blockedQueue[0]
+		blockedQueue = blockedQueue[1:]
+		for _, nxt := range dependents[cur] {
+			if blockedSeen[nxt] {
+				continue
+			}
+			blockedSeen[nxt] = true
+			if snap[nxt].kind == NodeKindSelect {
+				// Select nodes absorb failed branches: never mark them blocked and never
+				// traverse the failure past them.
+				continue
+			}
+			stillBlocked[nxt] = true
+			blockedQueue = append(blockedQueue, nxt)
+		}
+	}
+
+	restored := map[string]bool{nodeID: true}
+	nowUnix := e.clock.Now().Unix()
+	for {
+		progressed := false
+		seen := map[string]bool{nodeID: true}
+		queue := []string{nodeID}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for _, nxt := range dependents[cur] {
+				if seen[nxt] {
+					continue
+				}
+				seen[nxt] = true
+				if restored[nxt] {
+					queue = append(queue, nxt)
+					continue
+				}
+				st := snap[nxt]
+				if st.status != "skipped" || !isAutoCascadeSkipped(st.errorSummary) || stillBlocked[nxt] {
+					continue
+				}
+				parentsRestored := true
+				for _, up := range parents[nxt] {
+					upState := snap[up]
+					if upState.status == "skipped" && isAutoCascadeSkipped(upState.errorSummary) && !restored[up] {
+						parentsRestored = false
+						break
+					}
+				}
+				if !parentsRestored {
+					continue
+				}
+				// Strict WHERE guard: only a still-skipped auto-cascade row is requeued, so a
+				// manual skip (or a concurrently changed node) can never be overwritten.
+				res, uerr := e.store.Writer().ExecContext(ctx, `
+					UPDATE flow_nodes
+					SET status = 'queued', completed_order = NULL, error_summary = '', updated_at = ?
+					WHERE id = ? AND run_id = ? AND status = 'skipped'
+					  AND (error_summary LIKE '[auto_cascade]%' OR error_summary = 'upstream probe failed');`,
+					nowUnix, nxt, runID,
+				)
+				if uerr != nil {
+					return fmt.Errorf("flow: restore auto-cascade skipped node %s: %w", nxt, uerr)
+				}
+				affected, aerr := res.RowsAffected()
+				if aerr != nil {
+					return fmt.Errorf("flow: restore auto-cascade skipped node %s rows affected: %w", nxt, aerr)
+				}
+				if affected == 0 {
+					// The row is no longer an auto-cascade skip: leave it alone and never
+					// propagate restoration through it.
+					continue
+				}
+				restored[nxt] = true
+				queue = append(queue, nxt)
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return nil
 }
 
 func isNodeSatisfied(status, resolutionState string) bool {
@@ -660,6 +830,21 @@ func (e *FlowEngine) AckNode(ctx context.Context, runID, nodeID string) error {
 
 // SkipNode marks a non-done node as skipped (stopping it first if running) with an atomic completed_order.
 func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
+	return e.SkipNodeWithReason(ctx, runID, nodeID, SkipActorUI, "")
+}
+
+// SkipNodeWithReason marks a non-done node as skipped, recording who skipped it and why in
+// flow_nodes.error_summary as "[actor] reason". An MCP skip must carry a reason and may not
+// silently kill a running exec node; it has to be stopped first.
+func (e *FlowEngine) SkipNodeWithReason(ctx context.Context, runID, nodeID, actor, reason string) error {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = SkipActorUI
+	}
+	reason = strings.TrimSpace(procutil.ScrubSecrets(reason))
+	if actor == SkipActorMCP && reason == "" {
+		return fmt.Errorf("%w: skipping node %s requires a reason", ErrInvalidNodeState, nodeID)
+	}
 	nv, err := e.checkNodeExists(ctx, runID, nodeID)
 	if err != nil {
 		return err
@@ -672,15 +857,23 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 	ar := e.activeRuns[runID]
 	e.mu.Unlock()
 
+	// Claim the node under a single ar.mu critical section so the MCP exec guard cannot race
+	// a node that becomes active between the guard check and the skipped/stopped claim.
 	var wasSkipped, wasStopped, hasActive bool
 	if ar != nil {
 		ar.mu.Lock()
 		wasSkipped = ar.skipped[nodeID]
 		wasStopped = ar.stopped[nodeID]
+		hasActive = ar.nodeCancels[nodeID] != nil || ar.nodeDone[nodeID] != nil
+		if actor == SkipActorMCP && nv.Kind == NodeKindExec && (nv.Status == "running" || hasActive) {
+			ar.mu.Unlock()
+			return fmt.Errorf("%w: cannot skip running exec node %s without stopping it first", ErrInvalidNodeState, nodeID)
+		}
 		ar.skipped[nodeID] = true
 		ar.stopped[nodeID] = true
-		hasActive = ar.nodeCancels[nodeID] != nil || ar.nodeDone[nodeID] != nil
 		ar.mu.Unlock()
+	} else if actor == SkipActorMCP && nv.Kind == NodeKindExec && nv.Status == "running" {
+		return fmt.Errorf("%w: cannot skip running exec node %s without stopping it first", ErrInvalidNodeState, nodeID)
 	}
 	restoreActive := func() {
 		if ar == nil {
@@ -703,13 +896,26 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 		}
 	}
 	nowUnix := e.clock.Now().Unix()
-	res, err := e.store.Writer().ExecContext(ctx, `
+	// An MCP skip targets an explicit exec node: fail closed if the row became running or done
+	// between the guard above and this write.
+	skipQuery := `
 		UPDATE flow_nodes
 		SET status = 'skipped',
 		    completed_order = COALESCE(completed_order, (SELECT COALESCE(MAX(completed_order), 0) + 1 FROM flow_nodes WHERE run_id = ?)),
+		    error_summary = ?,
 		    updated_at = ?
-		WHERE id = ? AND run_id = ? AND status != 'done';`,
-		runID, nowUnix, nodeID, runID,
+		WHERE id = ? AND run_id = ? AND status != 'done';`
+	if actor == SkipActorMCP && nv.Kind == NodeKindExec {
+		skipQuery = `
+		UPDATE flow_nodes
+		SET status = 'skipped',
+		    completed_order = COALESCE(completed_order, (SELECT COALESCE(MAX(completed_order), 0) + 1 FROM flow_nodes WHERE run_id = ?)),
+		    error_summary = ?,
+		    updated_at = ?
+		WHERE id = ? AND run_id = ? AND status NOT IN ('done', 'running');`
+	}
+	res, err := e.store.Writer().ExecContext(ctx, skipQuery,
+		runID, formatSkipSummary(actor, reason), nowUnix, nodeID, runID,
 	)
 	if err != nil {
 		restoreActive()

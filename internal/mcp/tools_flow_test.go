@@ -35,6 +35,7 @@ type stubFlowController struct {
 	lastWaitDur   time.Duration
 	activeRun     string
 	runInfo       mcp.FlowRunInfo
+	waitStatus    string
 	addNodesErr   error
 	addNodesResp  *mcp.FlowRunInfo
 }
@@ -111,7 +112,11 @@ func (f *stubFlowController) WaitRun(_ context.Context, runID string, timeout ti
 	f.lastWaitDur = timeout
 	out := f.runInfo
 	out.ID = runID
-	out.Status = "completed"
+	if f.waitStatus != "" {
+		out.Status = f.waitStatus
+	} else {
+		out.Status = "completed"
+	}
 	return out, nil
 }
 
@@ -377,6 +382,139 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 	canRes := call("s-act", "ace_flow_cancel", map[string]any{})
 	if canRes.IsError || fc.cancelCalls.Load() != 1 || !strings.Contains(canRes.Content[0].Text, `"status":"cancelled"`) {
 		t.Fatalf("ace_flow_cancel failed: calls=%d res=%+v", fc.cancelCalls.Load(), canRes)
+	}
+}
+
+func TestFlowMCPNodeActionSkipValidationAndWaitHint(t *testing.T) {
+	fc := &stubFlowController{
+		activeRun: "run-skip-1",
+		runInfo: mcp.FlowRunInfo{
+			Title:  "Skip validation",
+			Status: "running",
+			Nodes: []mcp.FlowNodeInfo{
+				{ID: "exec-run", WaveIndex: 1, Kind: "exec", Title: "Running exec", Status: "running"},
+				{ID: "agent-fail", WaveIndex: 1, Kind: "agent", Title: "Failed agent", Status: "failed"},
+			},
+		},
+	}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithFlowController(fc))
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	proj := "demo-proj"
+	if err := srv.RegisterSession("s-act", "tok-s-act", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        "s-act",
+			PrimaryProjectID: &proj,
+			WorktreePath:     "/tmp/wt",
+			Mode:             "act",
+			EditStrategyMode: edit.ModeFuzzy4Stage,
+		},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// (a) skip without reason or with a whitespace-only reason is rejected with zero NodeAction calls.
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"missing_reason", map[string]any{"run_id": "run-skip-1", "node_id": "agent-fail", "action": "skip"}},
+		{"blank_reason", map[string]any{"run_id": "run-skip-1", "node_id": "agent-fail", "action": "skip", "reason": " \t\n "}},
+	} {
+		res := callMCPToolRPC(t, srv, "s-act", "ace_flow_node_action", tc.args)
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "reason is required for skip") {
+			t.Fatalf("%s: expected reason validation error, got %+v", tc.name, res)
+		}
+	}
+	if fc.actionCalls.Load() != 0 {
+		t.Fatalf("rejected skip calls invoked NodeAction %d times, want 0", fc.actionCalls.Load())
+	}
+
+	// (b) skip on a running exec node is rejected with an actionable ace_flow_wait error and zero NodeAction calls.
+	runSkip := callMCPToolRPC(t, srv, "s-act", "ace_flow_node_action", map[string]any{
+		"run_id":  "run-skip-1",
+		"node_id": "exec-run",
+		"action":  "skip",
+		"reason":  "trying to skip running exec",
+	})
+	if !runSkip.IsError || len(runSkip.Content) == 0 ||
+		!strings.Contains(runSkip.Content[0].Text, "cannot skip running exec node exec-run") ||
+		!strings.Contains(runSkip.Content[0].Text, "ace_flow_wait") {
+		t.Fatalf("skip running exec node: expected actionable ace_flow_wait error, got %+v", runSkip)
+	}
+	if fc.actionCalls.Load() != 0 {
+		t.Fatalf("skip running exec node invoked NodeAction %d times, want 0", fc.actionCalls.Load())
+	}
+
+	// Positive: skipping a failed agent node forwards the trimmed reason to NodeAction.
+	okSkip := callMCPToolRPC(t, srv, "s-act", "ace_flow_node_action", map[string]any{
+		"run_id":  "run-skip-1",
+		"node_id": "agent-fail",
+		"action":  "skip",
+		"reason":  "  superseded by retry  ",
+	})
+	if okSkip.IsError {
+		t.Fatalf("positive skip failed: %s", okSkip.Content[0].Text)
+	}
+	if fc.actionCalls.Load() != 1 || fc.lastAction.RunID != "run-skip-1" || fc.lastAction.NodeID != "agent-fail" ||
+		fc.lastAction.Action != "skip" || fc.lastAction.Reason != "superseded by retry" {
+		t.Fatalf("unexpected NodeAction request: calls=%d last=%+v", fc.actionCalls.Load(), fc.lastAction)
+	}
+
+	// (c) ace_flow_wait annotates active runs (running/queued) and omits the fields for terminal runs.
+	for _, active := range []string{"running", "queued"} {
+		fc.waitStatus = active
+		wRes := callMCPToolRPC(t, srv, "s-act", "ace_flow_wait", map[string]any{"run_id": "run-skip-1", "timeout_sec": 5})
+		if wRes.IsError || fc.lastWaitDur != 5*time.Second {
+			t.Fatalf("ace_flow_wait(%s) failed: dur=%s res=%+v", active, fc.lastWaitDur, wRes)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(wRes.Content[0].Text), &fields); err != nil {
+			t.Fatalf("decode active wait fields(%s): %v", active, err)
+		}
+		var info mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(wRes.Content[0].Text), &info); err != nil {
+			t.Fatalf("decode active wait info(%s): %v", active, err)
+		}
+		if _, ok := fields["wait_elapsed"]; !ok {
+			t.Fatalf("active wait(%s) missing wait_elapsed: %s", active, wRes.Content[0].Text)
+		}
+		if _, ok := fields["still_running"]; !ok {
+			t.Fatalf("active wait(%s) missing still_running: %s", active, wRes.Content[0].Text)
+		}
+		if _, ok := fields["hint"]; !ok {
+			t.Fatalf("active wait(%s) missing hint: %s", active, wRes.Content[0].Text)
+		}
+		if !info.WaitElapsed || !info.StillRunning || info.Status != active || !strings.Contains(info.Hint, "ace_flow_wait") {
+			t.Fatalf("active wait(%s) annotation = %+v, want wait_elapsed/still_running/ace_flow_wait hint", active, info)
+		}
+	}
+	fc.waitStatus = ""
+	termRes := callMCPToolRPC(t, srv, "s-act", "ace_flow_wait", map[string]any{"run_id": "run-skip-1", "timeout_sec": 5})
+	if termRes.IsError {
+		t.Fatalf("terminal ace_flow_wait failed: %s", termRes.Content[0].Text)
+	}
+	var termFields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(termRes.Content[0].Text), &termFields); err != nil {
+		t.Fatalf("decode terminal wait fields: %v", err)
+	}
+	var termInfo mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(termRes.Content[0].Text), &termInfo); err != nil {
+		t.Fatalf("decode terminal wait info: %v", err)
+	}
+	for _, key := range []string{"wait_elapsed", "still_running", "hint"} {
+		if _, ok := termFields[key]; ok {
+			t.Fatalf("terminal wait must omit %q, got %s", key, termRes.Content[0].Text)
+		}
+	}
+	if termInfo.Status != "completed" || termInfo.WaitElapsed || termInfo.StillRunning || termInfo.Hint != "" {
+		t.Fatalf("unexpected terminal wait info: %+v", termInfo)
 	}
 }
 

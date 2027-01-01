@@ -3190,8 +3190,8 @@ func TestFlowSelectMultiHopWorktreeDiffAndPartialFailure(t *testing.T) {
 		}
 
 		gateA := assertNodeStatus(t, rv, "gateA", "skipped")
-		if gateA.ErrorSummary != "upstream probe failed" {
-			t.Fatalf("gateA.ErrorSummary = %q, want %q", gateA.ErrorSummary, "upstream probe failed")
+		if gateA.ErrorSummary != autoCascadeSkipSummary {
+			t.Fatalf("gateA.ErrorSummary = %q, want %q", gateA.ErrorSummary, autoCascadeSkipSummary)
 		}
 		if gateA.ResolutionState != ResolutionSuperseded {
 			t.Fatalf("gateA ResolutionState = %q, want %q", gateA.ResolutionState, ResolutionSuperseded)
@@ -7378,5 +7378,1379 @@ func TestGetRunOriginSessionIDAndJSONTag(t *testing.T) {
 	}
 	if _, exists := decodedStandalone["origin_session_id"]; exists {
 		t.Fatalf("standalone RunView JSON unexpectedly included origin_session_id: %s", string(rawStandalone))
+	}
+}
+
+// flowFuncExecBackend records every exec request and delegates the outcome decision to fn,
+// so cascade, retry and infra-error paths can be asserted without spawning subprocesses.
+type flowFuncExecBackend struct {
+	mu    sync.Mutex
+	cmds  []string
+	stops []string
+	fn    func(req gate.ExecRequest) gate.ExecOutcome
+}
+
+func (b *flowFuncExecBackend) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	b.mu.Lock()
+	b.cmds = append(b.cmds, req.Cmd)
+	b.mu.Unlock()
+	out := b.fn(req)
+	out.JobID = req.JobID
+	return out, nil
+}
+
+func (b *flowFuncExecBackend) StopSession(_ context.Context, sessionID string) error {
+	b.mu.Lock()
+	b.stops = append(b.stops, sessionID)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *flowFuncExecBackend) snapshotCmds() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.cmds)
+}
+
+func (b *flowFuncExecBackend) snapshotStops() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.stops)
+}
+
+func newCascadeEngine(t *testing.T, clock config.Clock, backend gate.ExecutionBackend, opts ...EngineOption) (*db.Store, *FlowEngine) {
+	t.Helper()
+	_, store, bus, ob, _ := setupFlowEnv(t, clock)
+	base := []EngineOption{WithClock(clock), WithEventBus(bus), WithOutbox(ob)}
+	if backend != nil {
+		base = append(base, WithBackend(backend))
+	}
+	base = append(base, opts...)
+	eng, err := NewFlowEngine(store, base...)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+	return store, eng
+}
+
+// TestComputeExclusiveSelectBranchSharedNodeWithNonSelectDependent pins the pure branch
+// classification: a node that reaches a select but also escapes to a non-select terminal is
+// never eligible for auto-cascade skipping, while a node whose every path ends at selects is.
+func TestComputeExclusiveSelectBranchSharedNodeWithNonSelectDependent(t *testing.T) {
+	nodes := map[string]NodeSpec{
+		"p-bad":  {ID: "p-bad", Kind: NodeKindExec},
+		"p-ok":   {ID: "p-ok", Kind: NodeKindExec},
+		"gate":   {ID: "gate", Kind: NodeKindExec},
+		"shared": {ID: "shared", Kind: NodeKindExec},
+		"side":   {ID: "side", Kind: NodeKindExec},
+		"pick":   {ID: "pick", Kind: NodeKindSelect},
+		"ship":   {ID: "ship", Kind: NodeKindExec},
+	}
+	edges := []EdgeSpec{
+		{From: "p-bad", To: "gate"},
+		{From: "gate", To: "pick"},
+		{From: "p-ok", To: "pick"},
+		{From: "pick", To: "ship"},
+		{From: "p-bad", To: "shared"},
+		{From: "shared", To: "pick"},
+		{From: "shared", To: "side"},
+	}
+	dependencies := map[string][]string{}
+	dependents := map[string][]string{}
+	for _, edge := range edges {
+		dependencies[edge.To] = append(dependencies[edge.To], edge.From)
+		dependents[edge.From] = append(dependents[edge.From], edge.To)
+	}
+
+	branch := computeExclusiveSelectBranch(nodes, dependencies, dependents)
+	if len(branch) != 2 || !branch["gate"] || !branch["p-ok"] {
+		t.Fatalf("computeExclusiveSelectBranch = %v, want exactly {gate, p-ok}", branch)
+	}
+	if branch["shared"] {
+		t.Fatal("shared node reaching both a select and a non-select terminal must not be auto-skippable")
+	}
+	if branch["p-bad"] {
+		t.Fatal("ancestor escaping through a shared node must not be auto-skippable")
+	}
+	if branch["pick"] {
+		t.Fatal("select nodes themselves must never be auto-skippable")
+	}
+	if branch["ship"] {
+		t.Fatal("terminal behind a select does not reach a select and must not be auto-skippable")
+	}
+}
+
+// TestFlowExclusiveSelectCascadeSkipsOnlyExclusiveBranch drives the same DAG through the
+// executor: when p-bad fails, the exclusive gate -> pick branch is auto-skipped with the
+// [auto_cascade] tag while the shared node with a non-select dependent stays queued.
+func TestFlowExclusiveSelectCascadeSkipsOnlyExclusiveBranch(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 1, 9, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(req gate.ExecRequest) gate.ExecOutcome {
+		if req.Cmd == "run p-bad" {
+			return gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1}
+		}
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	_, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-exclusive-branch-cascade"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "exclusive select branch cascade",
+		Nodes: []NodeSpec{
+			{ID: "p-bad", Kind: NodeKindExec, PromptSpec: "run p-bad"},
+			{ID: "p-ok", Kind: NodeKindExec, PromptSpec: "run p-ok"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"p-bad"}},
+			{ID: "shared", Kind: NodeKindExec, PromptSpec: "run shared", DependsOn: []string{"p-bad"}},
+			{ID: "side", Kind: NodeKindExec, PromptSpec: "run side", DependsOn: []string{"shared"}},
+			{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"gate", "shared", "p-ok"}},
+			{ID: "ship", Kind: NodeKindExec, PromptSpec: "run ship", DependsOn: []string{"pick"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	rv, execErr := eng.ExecuteRun(ctx, runID)
+	if execErr == nil {
+		t.Fatal("ExecuteRun err = nil, want p-bad failure")
+	}
+	if rv.Status != "failed" {
+		t.Fatalf("rv.Status = %q, want failed", rv.Status)
+	}
+	pBad := assertNodeStatus(t, rv, "p-bad", "failed")
+	if pBad.ResolutionState != ResolutionUnresolved {
+		t.Fatalf("p-bad ResolutionState = %q, want %q", pBad.ResolutionState, ResolutionUnresolved)
+	}
+
+	gate := assertNodeStatus(t, rv, "gate", "skipped")
+	if gate.ErrorSummary != autoCascadeSkipSummary {
+		t.Fatalf("gate.ErrorSummary = %q, want %q", gate.ErrorSummary, autoCascadeSkipSummary)
+	}
+	if !strings.HasPrefix(gate.ErrorSummary, "["+SkipActorAutoCascade+"] ") {
+		t.Fatalf("gate.ErrorSummary = %q, want [%s] prefix", gate.ErrorSummary, SkipActorAutoCascade)
+	}
+	if gate.ResolutionState != ResolutionUnresolved {
+		t.Fatalf("gate ResolutionState = %q, want %q (no select completed to supersede it)", gate.ResolutionState, ResolutionUnresolved)
+	}
+
+	shared := assertNodeStatus(t, rv, "shared", "queued")
+	if shared.ErrorSummary != "" {
+		t.Fatalf("shared.ErrorSummary = %q, want empty (must not be auto-skipped)", shared.ErrorSummary)
+	}
+	assertNodeStatus(t, rv, "side", "queued")
+	assertNodeStatus(t, rv, "pick", "queued")
+	assertNodeStatus(t, rv, "ship", "queued")
+
+	cmds := backend.snapshotCmds()
+	for _, forbidden := range []string{"run gate", "run shared", "run side", "run ship"} {
+		if slices.Contains(cmds, forbidden) {
+			t.Fatalf("exec backend executed %q, want none of the skipped/blocked nodes; cmds=%v", forbidden, cmds)
+		}
+	}
+	if !slices.Contains(cmds, "run p-ok") {
+		t.Fatalf("exec backend cmds = %v, want independent p-ok to run", cmds)
+	}
+}
+
+// TestFlowInfraErrorUpstreamDoesNotAutoSkipDownstream pins that an infra_error upstream
+// probe never cascades auto-skips: its exclusive select-branch dependents stay queued so a
+// later resume can run them, and a non-transient reason is not retried.
+func TestFlowInfraErrorUpstreamDoesNotAutoSkipDownstream(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 1, 10, 0, 0, 0, time.UTC))
+	const infraReason = "PAUSED_BY_HUMAN"
+	backend := &flowFuncExecBackend{fn: func(req gate.ExecRequest) gate.ExecOutcome {
+		if req.Cmd == "run probe" {
+			return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: 1, InfraReason: infraReason}
+		}
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	_, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-infra-no-cascade"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "infra error leaves downstream queued",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+			{ID: "ok", Kind: NodeKindExec, PromptSpec: "run ok"},
+			{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"gate", "ok"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	rv, execErr := eng.ExecuteRun(ctx, runID)
+	if execErr == nil {
+		t.Fatal("ExecuteRun err = nil, want probe infra_error")
+	}
+	if rv.Status != "failed" {
+		t.Fatalf("rv.Status = %q, want failed", rv.Status)
+	}
+	probe := assertNodeStatus(t, rv, "probe", "infra_error")
+	if probe.ErrorSummary != infraReason {
+		t.Fatalf("probe.ErrorSummary = %q, want %q", probe.ErrorSummary, infraReason)
+	}
+	if probe.ResolutionState != ResolutionUnresolved {
+		t.Fatalf("probe ResolutionState = %q, want %q", probe.ResolutionState, ResolutionUnresolved)
+	}
+	gate := assertNodeStatus(t, rv, "gate", "queued")
+	if gate.ErrorSummary != "" {
+		t.Fatalf("gate.ErrorSummary = %q, want empty (infra_error must not auto-skip)", gate.ErrorSummary)
+	}
+	if strings.HasPrefix(gate.ErrorSummary, autoCascadeSummaryPrefix) {
+		t.Fatalf("gate.ErrorSummary = %q, want no %s tag", gate.ErrorSummary, autoCascadeSummaryPrefix)
+	}
+	assertNodeStatus(t, rv, "ok", "done")
+	assertNodeStatus(t, rv, "pick", "queued")
+
+	cmds := backend.snapshotCmds()
+	if len(cmds) != 2 {
+		t.Fatalf("exec backend cmds = %v, want exactly [run probe, run ok] (no retry, no gate)", cmds)
+	}
+	if slices.Contains(cmds, "run gate") {
+		t.Fatalf("exec backend cmds = %v, want gate to stay queued", cmds)
+	}
+}
+
+// TestFlowRetryNodeRestoresAutoCascadeSkippedDownstream pins that a successful RetryNode on
+// a failed upstream probe requeues the [auto_cascade] skipped downstream node (clearing
+// completed_order and error_summary) and reopens the run.
+func TestFlowRetryNodeRestoresAutoCascadeSkippedDownstream(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 2, 9, 0, 0, 0, time.UTC))
+	var probeCalls atomic.Int32
+	backend := &flowFuncExecBackend{fn: func(req gate.ExecRequest) gate.ExecOutcome {
+		if req.Cmd == "run probe" && probeCalls.Add(1) == 1 {
+			return gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1}
+		}
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	sel := &stubSelector{fn: func(_ context.Context, req gate.SelectionRequest) (gate.SelectionResult, error) {
+		for _, cand := range req.Candidates {
+			if cand.ID == "ok" {
+				return gate.SelectionResult{ChosenID: "ok", Why: "stub prefers ok", ZeroToken: true}, nil
+			}
+		}
+		return gate.SelectionResult{}, errors.New("ok candidate missing from selection request")
+	}}
+	store, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false), WithSelector(sel))
+
+	const runID = "run-retry-restores-skipped"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "retry restores auto cascade skipped downstream",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+			{ID: "shared", Kind: NodeKindExec, PromptSpec: "run shared", DependsOn: []string{"probe"}},
+			{ID: "side", Kind: NodeKindExec, PromptSpec: "run side", DependsOn: []string{"shared"}},
+			{ID: "ok", Kind: NodeKindExec, PromptSpec: "run ok"},
+			{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"gate", "shared", "ok"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	rv, execErr := eng.ExecuteRun(ctx, runID)
+	if execErr == nil {
+		t.Fatal("ExecuteRun err = nil, want probe failure")
+	}
+	if rv.Status != "failed" {
+		t.Fatalf("rv.Status = %q, want failed", rv.Status)
+	}
+	if rv.FinishedAt == nil {
+		t.Fatal("rv.FinishedAt = nil, want terminal timestamp before retry")
+	}
+	probeBefore := assertNodeStatus(t, rv, "probe", "failed")
+	if probeBefore.ResolutionState != ResolutionUnresolved {
+		t.Fatalf("probe ResolutionState = %q, want %q", probeBefore.ResolutionState, ResolutionUnresolved)
+	}
+	gateBefore := assertNodeStatus(t, rv, "gate", "skipped")
+	if gateBefore.ErrorSummary != autoCascadeSkipSummary {
+		t.Fatalf("gate.ErrorSummary = %q, want %q", gateBefore.ErrorSummary, autoCascadeSkipSummary)
+	}
+	if gateBefore.CompletedOrder == nil {
+		t.Fatal("gate.CompletedOrder = nil, want a completed_order before retry")
+	}
+	if gateBefore.ResolutionState != ResolutionUnresolved {
+		t.Fatalf("gate ResolutionState = %q, want %q before retry", gateBefore.ResolutionState, ResolutionUnresolved)
+	}
+	sharedBefore := assertNodeStatus(t, rv, "shared", "queued")
+	if sharedBefore.ErrorSummary != "" {
+		t.Fatalf("shared.ErrorSummary = %q, want empty (not an auto-cascade skip)", sharedBefore.ErrorSummary)
+	}
+	assertNodeStatus(t, rv, "pick", "queued")
+
+	retried, err := eng.RetryNode(ctx, runID, "probe")
+	if err != nil {
+		t.Fatalf("RetryNode(probe): %v", err)
+	}
+	if retried.Status != "done" || retried.ResolutionState != ResolutionSuperseded {
+		t.Fatalf("retried probe = (status=%q res=%q), want (done, superseded)", retried.Status, retried.ResolutionState)
+	}
+
+	after, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun after retry: %v", err)
+	}
+	assertNodeStatus(t, after, "probe", "done")
+	gate := assertNodeStatus(t, after, "gate", "queued")
+	if gate.ErrorSummary != "" {
+		t.Fatalf("restored gate.ErrorSummary = %q, want empty", gate.ErrorSummary)
+	}
+	if gate.CompletedOrder != nil {
+		t.Fatalf("restored gate.CompletedOrder = %d, want nil", *gate.CompletedOrder)
+	}
+	var completedOrder sql.NullInt64
+	var summary string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT completed_order, error_summary FROM flow_nodes WHERE run_id = ? AND id = 'gate';`, runID,
+	).Scan(&completedOrder, &summary); err != nil {
+		t.Fatalf("query restored gate row: %v", err)
+	}
+	if completedOrder.Valid || summary != "" {
+		t.Fatalf("restored gate DB row = (completed_order=%v error_summary=%q), want (NULL, empty)", completedOrder, summary)
+	}
+	if after.Status != "queued" || after.FinishedAt != nil {
+		t.Fatalf("reopened run = (status=%q finished=%v), want (queued, nil)", after.Status, after.FinishedAt)
+	}
+
+	final, err := eng.ExecuteRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("ExecuteRun after restore: %v", err)
+	}
+	if final.Status != "completed" || final.FinishedAt == nil {
+		t.Fatalf("final run = (status=%q finished=%v), want (completed, non-nil)", final.Status, final.FinishedAt)
+	}
+	assertNodeStatus(t, final, "probe", "done")
+	assertNodeStatus(t, final, "gate", "done")
+	assertNodeStatus(t, final, "shared", "done")
+	assertNodeStatus(t, final, "side", "done")
+	assertNodeStatus(t, final, "ok", "done")
+	assertNodeStatus(t, final, "pick", "done")
+}
+
+// TestIsExecFailureAutoRepairableRejectsSignalsAndTimeouts pins the repair gate: signal
+// deaths (exit -1) and timeout messages must never spawn a repair agent turn.
+func TestIsExecFailureAutoRepairableRejectsSignalsAndTimeouts(t *testing.T) {
+	cases := []struct {
+		name     string
+		spec     NodeSpec
+		exitCode int
+		msg      string
+		want     bool
+		wantSub  string
+	}{
+		{name: "signal_exit_minus_one", exitCode: -1, msg: "exit -1", want: false, wantSub: "exit -1 (signal, timeout, or remote transport failure) is not auto-repairable"},
+		{name: "activity_timeout_message", exitCode: 1, msg: "acp: activity timeout waiting for worker", want: false, wantSub: "timeout/signal failure is not auto-repairable"},
+		{name: "exec_timeout_message_mixed_case", exitCode: 1, msg: "shell EXEC TIMEOUT after 300s", want: false, wantSub: "timeout/signal failure is not auto-repairable"},
+		{name: "exit_minus_one_wins_over_test_failure", exitCode: -1, msg: "--- FAIL: TestX (0.01s)", want: false, wantSub: "exit -1 (signal, timeout, or remote transport failure) is not auto-repairable"},
+		{name: "plain_test_failure_stays_repairable", exitCode: 1, msg: "--- FAIL: TestY (0.02s)\nbranch timeout budget exceeded", want: true},
+		{name: "device_locked_still_rejected", spec: NodeSpec{LockClass: "device:phone"}, exitCode: 1, msg: "boom", want: false, wantSub: "device-locked remote exec failure is not auto-repairable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repairable, reason := isExecFailureAutoRepairable(tc.spec, tc.exitCode, tc.msg)
+			if repairable != tc.want {
+				t.Fatalf("isExecFailureAutoRepairable(exit=%d, msg=%q) = (%v, %q), want repairable=%v", tc.exitCode, tc.msg, repairable, reason, tc.want)
+			}
+			if tc.wantSub != "" && !strings.Contains(reason, tc.wantSub) {
+				t.Fatalf("reason = %q, want substring %q", reason, tc.wantSub)
+			}
+		})
+	}
+}
+
+// TestExecAutoRepairSkipsSignalAndTimeoutFailures verifies end-to-end that a signal exit
+// (-1) and activity/exec timeout messages fail the node fast with zero repair agent calls.
+func TestExecAutoRepairSkipsSignalAndTimeoutFailures(t *testing.T) {
+	ctx := context.Background()
+
+	newEnv := func(t *testing.T) (*db.Store, *FlowEngine, *atomic.Int32, *barrierAgentRunner, string) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2027, 3, 3, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+		wt := filepath.Join(base, "wt")
+		if err := os.MkdirAll(wt, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", wt, err)
+		}
+		var repairCalls atomic.Int32
+		repAgent := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				repairCalls.Add(1)
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "repaired"}, nil
+			},
+		}
+		local := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithBackend(local),
+			WithAgentRunner(repAgent),
+			WithAutoRepair(true),
+			WithEventBus(bus),
+			WithOutbox(ob),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		return store, eng, &repairCalls, repAgent, wt
+	}
+
+	cases := []struct {
+		name       string
+		cmd        string
+		env        map[string]string
+		wantExit   int
+		wantErrSub string
+		wantErrSum string
+	}{
+		{
+			name:       "signal_exit_minus_one",
+			cmd:        "kill -KILL $$",
+			wantExit:   -1,
+			wantErrSub: "exit -1 (signal, timeout, or remote transport failure) is not auto-repairable",
+			wantErrSum: "exit -1",
+		},
+		{
+			name:       "activity_timeout_message",
+			cmd:        `printf '%s\n' "$ACE_TEST_ERR" >&2; exit 1`,
+			env:        map[string]string{"ACE_TEST_ERR": "acp: activity timeout waiting for worker"},
+			wantExit:   1,
+			wantErrSub: "timeout/signal failure is not auto-repairable",
+			wantErrSum: "acp: activity timeout waiting for worker",
+		},
+		{
+			name:       "exec_timeout_message",
+			cmd:        `printf '%s\n' "$ACE_TEST_ERR" >&2; exit 1`,
+			env:        map[string]string{"ACE_TEST_ERR": "shell exec timeout after 300s"},
+			wantExit:   1,
+			wantErrSub: "timeout/signal failure is not auto-repairable",
+			wantErrSum: "shell exec timeout after 300s",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, eng, repairCalls, repAgent, wt := newEnv(t)
+			runID := "run-skip-" + tc.name
+			nodeID := "ex-" + tc.name
+			if _, err := eng.CreateRun(ctx, RunSpec{
+				ID:    runID,
+				Title: "signal/timeout failure is not auto-repairable",
+				Nodes: []NodeSpec{{
+					ID:         nodeID,
+					Kind:       NodeKindExec,
+					RepoPath:   wt,
+					Env:        tc.env,
+					PromptSpec: tc.cmd,
+					Argv:       []string{"sh", "-c", tc.cmd},
+				}},
+			}); err != nil {
+				t.Fatalf("CreateRun: %v", err)
+			}
+			rv, execErr := eng.ExecuteRun(ctx, runID)
+			if execErr == nil || !strings.Contains(execErr.Error(), tc.wantErrSub) {
+				t.Fatalf("ExecuteRun err = %v, want substring %q", execErr, tc.wantErrSub)
+			}
+			if got := repairCalls.Load(); got != 0 {
+				t.Fatalf("repairCalls = %d, want 0", got)
+			}
+			if got := repAgent.calls.Load(); got != 0 {
+				t.Fatalf("agent runner calls = %d, want 0", got)
+			}
+			nv := assertNodeStatus(t, rv, nodeID, "failed")
+			if nv.ExitCode == nil || *nv.ExitCode != tc.wantExit {
+				t.Fatalf("node exit_code = %v, want %d", nv.ExitCode, tc.wantExit)
+			}
+			if nv.ErrorSummary != tc.wantErrSum {
+				t.Fatalf("node error_summary = %q, want %q", nv.ErrorSummary, tc.wantErrSum)
+			}
+			var repairEvents int
+			if err := store.Reader().QueryRowContext(ctx,
+				`SELECT COUNT(*) FROM events WHERE kind = 'flow_repair';`,
+			).Scan(&repairEvents); err != nil {
+				t.Fatalf("count flow_repair events: %v", err)
+			}
+			if repairEvents != 0 {
+				t.Fatalf("flow_repair events = %d, want 0", repairEvents)
+			}
+		})
+	}
+}
+
+// TestIsTransientExecInfraErrorClassification pins the transient/non-transient split: human
+// pauses, drain states, missing config and dirty worktrees never retry, while transient
+// offload/network/timeout reasons do (human-pause markers win over transient markers).
+func TestIsTransientExecInfraErrorClassification(t *testing.T) {
+	cases := []struct {
+		reason string
+		want   bool
+	}{
+		{reason: "", want: false},
+		{reason: "offload exit 75", want: true},
+		{reason: "offload exit 255", want: true},
+		{reason: "activity timeout", want: true},
+		{reason: "EXEC TIMEOUT after 300s", want: true},
+		{reason: "dial tcp: connection refused", want: true},
+		{reason: "PAUSED_BY_HUMAN", want: false},
+		{reason: "draining_human", want: false},
+		{reason: "HOST_OFFLINE_NO_WAKE", want: false},
+		{reason: "offload backend not configured", want: false},
+		{reason: "dirty worktree cannot offload", want: false},
+		{reason: "PAUSED_BY_HUMAN (was activity timeout)", want: false},
+	}
+	for _, tc := range cases {
+		if got := isTransientExecInfraError(tc.reason); got != tc.want {
+			t.Fatalf("isTransientExecInfraError(%q) = %v, want %v", tc.reason, got, tc.want)
+		}
+	}
+}
+
+// TestExecTransientInfraErrorRetriesBounded verifies transient infra_error reasons retry
+// immediately at most twice (3 total submits) and recover without failing the run, while
+// non-transient reasons surface immediately on the first submit.
+func TestExecTransientInfraErrorRetriesBounded(t *testing.T) {
+	ctx := context.Background()
+
+	newRun := func(t *testing.T, fn func(call int) gate.ExecOutcome) (*FlowEngine, *flowFuncExecBackend, string) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2027, 3, 4, 12, 0, 0, 0, time.UTC))
+		calls := 0
+		backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+			calls++
+			return fn(calls)
+		}}
+		_, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+		const runID = "run-infra-retry"
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    runID,
+			Title: "transient infra retry",
+			Nodes: []NodeSpec{{ID: "ex-infra", Kind: NodeKindExec, PromptSpec: "run infra probe"}},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		return eng, backend, runID
+	}
+
+	t.Run("offload_exit_75_succeeds_on_third_attempt", func(t *testing.T) {
+		eng, backend, runID := newRun(t, func(call int) gate.ExecOutcome {
+			if call < 3 {
+				return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: 1, InfraReason: "offload exit 75"}
+			}
+			return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+		})
+		rv, err := eng.ExecuteRun(ctx, runID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		nv := assertNodeStatus(t, rv, "ex-infra", "done")
+		if nv.ConsecutiveGateFailures != 0 {
+			t.Fatalf("consecutive_gate_failures = %d, want 0", nv.ConsecutiveGateFailures)
+		}
+		if got := len(backend.snapshotCmds()); got != 3 {
+			t.Fatalf("exec backend calls = %d, want 3 (1 submit + 2 retries)", got)
+		}
+	})
+
+	t.Run("activity_timeout_recovers_on_second_attempt", func(t *testing.T) {
+		eng, backend, runID := newRun(t, func(call int) gate.ExecOutcome {
+			if call == 1 {
+				return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: -1, InfraReason: "activity timeout"}
+			}
+			return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+		})
+		rv, err := eng.ExecuteRun(ctx, runID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		assertNodeStatus(t, rv, "ex-infra", "done")
+		if got := len(backend.snapshotCmds()); got != 2 {
+			t.Fatalf("exec backend calls = %d, want 2 (1 submit + 1 retry)", got)
+		}
+	})
+
+	t.Run("transient_exhausts_after_two_retries", func(t *testing.T) {
+		eng, backend, runID := newRun(t, func(_ int) gate.ExecOutcome {
+			return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: 1, InfraReason: "offload exit 255"}
+		})
+		rv, err := eng.ExecuteRun(ctx, runID)
+		if err == nil {
+			t.Fatal("ExecuteRun err = nil, want infra_error after retry exhaustion")
+		}
+		if rv.Status != "failed" {
+			t.Fatalf("rv.Status = %q, want failed", rv.Status)
+		}
+		nv := assertNodeStatus(t, rv, "ex-infra", "infra_error")
+		if nv.ErrorSummary != "offload exit 255" {
+			t.Fatalf("node error_summary = %q, want %q", nv.ErrorSummary, "offload exit 255")
+		}
+		if nv.ConsecutiveGateFailures != 0 {
+			t.Fatalf("consecutive_gate_failures = %d, want 0", nv.ConsecutiveGateFailures)
+		}
+		if got := len(backend.snapshotCmds()); got != 3 {
+			t.Fatalf("exec backend calls = %d, want 3 (1 submit + 2 retries)", got)
+		}
+	})
+
+	for _, reason := range []string{"PAUSED_BY_HUMAN", "DRAINING_HUMAN", "HOST_OFFLINE_NO_WAKE"} {
+		t.Run("non_transient_"+reason+"_not_retried", func(t *testing.T) {
+			eng, backend, runID := newRun(t, func(_ int) gate.ExecOutcome {
+				return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: 1, InfraReason: reason}
+			})
+			rv, err := eng.ExecuteRun(ctx, runID)
+			if err == nil {
+				t.Fatal("ExecuteRun err = nil, want non-transient infra_error")
+			}
+			if rv.Status != "failed" {
+				t.Fatalf("rv.Status = %q, want failed", rv.Status)
+			}
+			nv := assertNodeStatus(t, rv, "ex-infra", "infra_error")
+			if nv.ErrorSummary != reason {
+				t.Fatalf("node error_summary = %q, want %q", nv.ErrorSummary, reason)
+			}
+			if got := len(backend.snapshotCmds()); got != 1 {
+				t.Fatalf("exec backend calls = %d, want 1 (non-transient reasons never retry)", got)
+			}
+		})
+	}
+}
+
+// TestFlowSkipNodeWithReasonActorsAndGuards pins the skip actor contract: an MCP skip
+// requires a non-empty reason and refuses to kill a running exec node, while a UI skip
+// succeeds without a reason and tags [ui_skip]; completed nodes reject both actors.
+func TestFlowSkipNodeWithReasonActorsAndGuards(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 5, 12, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	store, eng := newCascadeEngine(t, clock, backend)
+
+	const runID = "run-skip-actors"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "skip actors",
+		Nodes: []NodeSpec{
+			{ID: "ex-mcp", Kind: NodeKindExec, PromptSpec: "echo mcp"},
+			{ID: "ex-ui", Kind: NodeKindExec, PromptSpec: "echo ui"},
+			{ID: "ex-run", Kind: NodeKindExec, PromptSpec: "echo run"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	// MCP skip without a reason is rejected and leaves the node untouched.
+	if err := eng.SkipNodeWithReason(ctx, runID, "ex-mcp", SkipActorMCP, "   "); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("SkipNodeWithReason(mcp, empty reason) err = %v, want ErrInvalidNodeState", err)
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun after rejected mcp skip: %v", err)
+	}
+	exMCP := assertNodeStatus(t, rv, "ex-mcp", "queued")
+	if exMCP.ErrorSummary != "" {
+		t.Fatalf("ex-mcp.ErrorSummary = %q, want empty after rejected skip", exMCP.ErrorSummary)
+	}
+
+	// MCP skip with a reason succeeds and tags [mcp_skip] <reason>.
+	if err := eng.SkipNodeWithReason(ctx, runID, "ex-mcp", SkipActorMCP, "superseded by manual probe"); err != nil {
+		t.Fatalf("SkipNodeWithReason(mcp, reason): %v", err)
+	}
+	rv, err = eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun after mcp skip: %v", err)
+	}
+	exMCP = assertNodeStatus(t, rv, "ex-mcp", "skipped")
+	if want := "[" + SkipActorMCP + "] superseded by manual probe"; exMCP.ErrorSummary != want {
+		t.Fatalf("ex-mcp.ErrorSummary = %q, want %q", exMCP.ErrorSummary, want)
+	}
+	if exMCP.CompletedOrder == nil {
+		t.Fatal("ex-mcp.CompletedOrder = nil, want assigned")
+	}
+
+	// MCP skip refuses to kill a running exec node.
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_nodes SET status = 'running' WHERE run_id = ? AND id = 'ex-run';`, runID,
+	); err != nil {
+		t.Fatalf("mark ex-run running: %v", err)
+	}
+	if err := eng.SkipNodeWithReason(ctx, runID, "ex-run", SkipActorMCP, "kill from mcp"); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("SkipNodeWithReason(mcp, running exec) err = %v, want ErrInvalidNodeState", err)
+	}
+	rv, err = eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun after rejected running skip: %v", err)
+	}
+	exRun := assertNodeStatus(t, rv, "ex-run", "running")
+	if exRun.ErrorSummary != "" {
+		t.Fatalf("ex-run.ErrorSummary = %q, want empty after rejected skip", exRun.ErrorSummary)
+	}
+
+	// UI skip stops the running exec node and tags [ui_skip] with no reason required.
+	if err := eng.SkipNodeWithReason(ctx, runID, "ex-run", SkipActorUI, ""); err != nil {
+		t.Fatalf("SkipNodeWithReason(ui, running exec): %v", err)
+	}
+	rv, err = eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun after ui running skip: %v", err)
+	}
+	exRun = assertNodeStatus(t, rv, "ex-run", "skipped")
+	if want := "[" + SkipActorUI + "]"; exRun.ErrorSummary != want {
+		t.Fatalf("ex-run.ErrorSummary = %q, want %q", exRun.ErrorSummary, want)
+	}
+	wantSID := flowExecSessionID(runID, "ex-run")
+	if stops := backend.snapshotStops(); len(stops) != 1 || stops[0] != wantSID {
+		t.Fatalf("backend stops = %v, want [%s]", stops, wantSID)
+	}
+
+	// SkipNode defaults to the UI actor and tags [ui_skip].
+	if err := eng.SkipNode(ctx, runID, "ex-ui"); err != nil {
+		t.Fatalf("SkipNode(ex-ui): %v", err)
+	}
+	rv, err = eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun after SkipNode: %v", err)
+	}
+	exUI := assertNodeStatus(t, rv, "ex-ui", "skipped")
+	if want := "[" + SkipActorUI + "]"; exUI.ErrorSummary != want {
+		t.Fatalf("ex-ui.ErrorSummary = %q, want %q", exUI.ErrorSummary, want)
+	}
+
+	// Completed nodes are rejected for both actors.
+	const doneRunID = "run-skip-done"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    doneRunID,
+		Title: "skip done guard",
+		Nodes: []NodeSpec{{ID: "ex-done", Kind: NodeKindExec, PromptSpec: "echo done"}},
+	}); err != nil {
+		t.Fatalf("CreateRun done run: %v", err)
+	}
+	doneRV, derr := eng.ExecuteRun(ctx, doneRunID)
+	if derr != nil || doneRV.Status != "completed" {
+		t.Fatalf("ExecuteRun done run = (status=%q err=%v), want (completed, nil)", doneRV.Status, derr)
+	}
+	for _, actor := range []string{SkipActorMCP, SkipActorUI} {
+		if err := eng.SkipNodeWithReason(ctx, doneRunID, "ex-done", actor, "post-completion"); !errors.Is(err, ErrInvalidNodeState) {
+			t.Fatalf("SkipNodeWithReason(%s, done node) err = %v, want ErrInvalidNodeState", actor, err)
+		}
+	}
+}
+
+// seedFlowNodeState overwrites a flow_nodes row's status, error_summary and completed_order
+// so a test can stage a prior failure/resume state without replaying the cascade.
+func seedFlowNodeState(t *testing.T, store *db.Store, runID, nodeID, status, summary string, completedOrder any) {
+	t.Helper()
+	if _, err := store.Writer().ExecContext(context.Background(), `
+		UPDATE flow_nodes SET status = ?, error_summary = ?, completed_order = ?, updated_at = ?
+		WHERE id = ? AND run_id = ?;`,
+		status, summary, completedOrder, int64(1700000000), nodeID, runID,
+	); err != nil {
+		t.Fatalf("seed flow node %s: %v", nodeID, err)
+	}
+}
+
+// TestFlowResumeQueuedInfraErrorUnblocksSelectWithoutAutoSkip pins the queuedOnly resume
+// pre-propagation: an infra_error upstream still satisfies select edges so a queued select
+// node launches on resume, while a non-select dependent stays queued (never auto-skipped).
+func TestFlowResumeQueuedInfraErrorUnblocksSelectWithoutAutoSkip(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 9, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(req gate.ExecRequest) gate.ExecOutcome {
+		if req.Cmd == "run probe" {
+			return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: 1, InfraReason: "PAUSED_BY_HUMAN"}
+		}
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	_, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-resume-infra-select"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "resume infra error unblocks select",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, execErr := eng.ExecuteRun(ctx, runID); execErr == nil {
+		t.Fatal("ExecuteRun err = nil, want probe infra_error")
+	}
+	if _, _, err := eng.AddNodes(ctx, runID, []NodeSpec{
+		{ID: "ok", Kind: NodeKindExec, PromptSpec: "run ok"},
+		{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+		{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"probe", "ok"}},
+		{ID: "ship", Kind: NodeKindExec, PromptSpec: "run ship", DependsOn: []string{"pick"}},
+	}, nil); err != nil {
+		t.Fatalf("AddNodes: %v", err)
+	}
+
+	if err := eng.ResumeRun(ctx, runID); err != nil {
+		t.Fatalf("ResumeRun: %v", err)
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "probe", "infra_error")
+	assertNodeStatus(t, rv, "ok", "done")
+	assertNodeStatus(t, rv, "pick", "done")
+	assertNodeStatus(t, rv, "ship", "done")
+	gate := assertNodeStatus(t, rv, "gate", "queued")
+	if gate.ErrorSummary != "" {
+		t.Fatalf("gate.ErrorSummary = %q, want empty (infra_error never auto-skips)", gate.ErrorSummary)
+	}
+	cmds := backend.snapshotCmds()
+	if slices.Contains(cmds, "run gate") {
+		t.Fatalf("exec backend cmds = %v, want gate to stay queued", cmds)
+	}
+	if !slices.Contains(cmds, "run ship") {
+		t.Fatalf("exec backend cmds = %v, want ship to run behind the unblocked select", cmds)
+	}
+}
+
+// TestFlowRetryRestoreSkipsStillFailedBranch pins the diamond/multi-hop restore contract: on
+// a successful retry, auto-cascade skipped descendants with no other failed upstream are
+// requeued transitively, while a node reachable from another unresolved failed branch stays
+// skipped along with its own downstream.
+func TestFlowRetryRestoreSkipsStillFailedBranch(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 10, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	store, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-restore-blocked-branch"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "restore blocked diamond branch",
+		Nodes: []NodeSpec{
+			{ID: "root", Kind: NodeKindExec, PromptSpec: "run root"},
+			{ID: "b1", Kind: NodeKindExec, PromptSpec: "run b1", DependsOn: []string{"root"}},
+			{ID: "b2", Kind: NodeKindExec, PromptSpec: "run b2", DependsOn: []string{"b1"}},
+			{ID: "d1", Kind: NodeKindExec, PromptSpec: "run d1", DependsOn: []string{"root"}},
+			{ID: "x", Kind: NodeKindExec, PromptSpec: "run x"},
+			{ID: "c", Kind: NodeKindExec, PromptSpec: "run c", DependsOn: []string{"b2", "d1", "x"}},
+			{ID: "e", Kind: NodeKindExec, PromptSpec: "run e", DependsOn: []string{"c"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	seedFlowNodeState(t, store, runID, "root", "failed", "root boom", nil)
+	seedFlowNodeState(t, store, runID, "x", "failed", "x boom", nil)
+	seedFlowNodeState(t, store, runID, "b1", "skipped", autoCascadeSkipSummary, int64(1))
+	seedFlowNodeState(t, store, runID, "b2", "skipped", autoCascadeSkipSummary, int64(2))
+	seedFlowNodeState(t, store, runID, "d1", "skipped", autoCascadeSkipSummary, int64(3))
+	seedFlowNodeState(t, store, runID, "c", "skipped", autoCascadeSkipSummary, int64(4))
+	seedFlowNodeState(t, store, runID, "e", "skipped", autoCascadeSkipSummary, int64(5))
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`, clock.Now().Unix(), runID); err != nil {
+		t.Fatalf("mark run failed: %v", err)
+	}
+
+	if _, err := eng.RetryNode(ctx, runID, "root"); err != nil {
+		t.Fatalf("RetryNode(root): %v", err)
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "root", "done")
+	for _, id := range []string{"b1", "b2", "d1"} {
+		nv := assertNodeStatus(t, rv, id, "queued")
+		if nv.ErrorSummary != "" {
+			t.Fatalf("%s.ErrorSummary = %q, want empty after restore", id, nv.ErrorSummary)
+		}
+		if nv.CompletedOrder != nil {
+			t.Fatalf("%s.CompletedOrder = %d, want nil after restore", id, *nv.CompletedOrder)
+		}
+	}
+	for _, id := range []string{"c", "e"} {
+		nv := assertNodeStatus(t, rv, id, "skipped")
+		if nv.ErrorSummary != autoCascadeSkipSummary {
+			t.Fatalf("%s.ErrorSummary = %q, want %q (still blocked by x)", id, nv.ErrorSummary, autoCascadeSkipSummary)
+		}
+		if nv.CompletedOrder == nil {
+			t.Fatalf("%s.CompletedOrder = nil, want preserved order while blocked", id)
+		}
+	}
+	assertNodeStatus(t, rv, "x", "failed")
+	if rv.Status != "queued" || rv.FinishedAt != nil {
+		t.Fatalf("reopened run = (status=%q finished=%v), want (queued, nil)", rv.Status, rv.FinishedAt)
+	}
+}
+
+// TestFlowRetryRestoresLegacyUpstreamProbeFailedSkip pins backward compatibility: a skipped
+// node carrying the legacy untagged "upstream probe failed" summary is recognized as an
+// auto-cascade skip and restored to queued on upstream retry success.
+func TestFlowRetryRestoresLegacyUpstreamProbeFailedSkip(t *testing.T) {
+	if !isAutoCascadeSkipped(legacyAutoCascadeSkipSummary) {
+		t.Fatalf("isAutoCascadeSkipped(%q) = false, want true", legacyAutoCascadeSkipSummary)
+	}
+	if !isAutoCascadeSkipped(autoCascadeSkipSummary) {
+		t.Fatalf("isAutoCascadeSkipped(%q) = false, want true", autoCascadeSkipSummary)
+	}
+	for _, manual := range []string{"[" + SkipActorUI + "]", "[" + SkipActorMCP + "] upstream probe failed"} {
+		if isAutoCascadeSkipped(manual) {
+			t.Fatalf("isAutoCascadeSkipped(%q) = true, want false for a manual skip", manual)
+		}
+	}
+
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 12, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	store, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-restore-legacy-skip"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "restore legacy auto cascade skip",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+			{ID: "legacy", Kind: NodeKindExec, PromptSpec: "run legacy", DependsOn: []string{"gate"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	seedFlowNodeState(t, store, runID, "probe", "failed", "probe boom", nil)
+	seedFlowNodeState(t, store, runID, "gate", "skipped", legacyAutoCascadeSkipSummary, int64(1))
+	seedFlowNodeState(t, store, runID, "legacy", "skipped", autoCascadeSkipSummary, int64(2))
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`, clock.Now().Unix(), runID); err != nil {
+		t.Fatalf("mark run failed: %v", err)
+	}
+
+	if _, err := eng.RetryNode(ctx, runID, "probe"); err != nil {
+		t.Fatalf("RetryNode(probe): %v", err)
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "probe", "done")
+	for _, id := range []string{"gate", "legacy"} {
+		nv := assertNodeStatus(t, rv, id, "queued")
+		if nv.ErrorSummary != "" {
+			t.Fatalf("%s.ErrorSummary = %q, want empty after restore", id, nv.ErrorSummary)
+		}
+		if nv.CompletedOrder != nil {
+			t.Fatalf("%s.CompletedOrder = %d, want nil after restore", id, *nv.CompletedOrder)
+		}
+	}
+}
+
+// TestFlowSkipNodeWithReasonScrubsSecrets pins that skip reasons are secret-scrubbed before
+// they are persisted into flow_nodes.error_summary, for every actor and directly in
+// formatSkipSummary.
+func TestFlowSkipNodeWithReasonScrubsSecrets(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 13, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	_, eng := newCascadeEngine(t, clock, backend)
+
+	const runID = "run-skip-scrub"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "skip reason scrubbing",
+		Nodes: []NodeSpec{
+			{ID: "ex-mcp", Kind: NodeKindExec, PromptSpec: "echo mcp"},
+			{ID: "ex-ui", Kind: NodeKindExec, PromptSpec: "echo ui"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	if err := eng.SkipNodeWithReason(ctx, runID, "ex-mcp", SkipActorMCP, "blocked Bearer abc123secret --api-key=supersecret"); err != nil {
+		t.Fatalf("SkipNodeWithReason(mcp): %v", err)
+	}
+	if err := eng.SkipNodeWithReason(ctx, runID, "ex-ui", SkipActorUI, "call https://user:hunter2@example.com/x"); err != nil {
+		t.Fatalf("SkipNodeWithReason(ui): %v", err)
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	mcp := assertNodeStatus(t, rv, "ex-mcp", "skipped")
+	wantMCP := "[" + SkipActorMCP + "] blocked Bearer [REDACTED] --api-key=[REDACTED]"
+	if mcp.ErrorSummary != wantMCP {
+		t.Fatalf("ex-mcp.ErrorSummary = %q, want %q", mcp.ErrorSummary, wantMCP)
+	}
+	for _, secret := range []string{"abc123secret", "supersecret"} {
+		if strings.Contains(mcp.ErrorSummary, secret) {
+			t.Fatalf("ex-mcp.ErrorSummary = %q leaks secret %q", mcp.ErrorSummary, secret)
+		}
+	}
+	ui := assertNodeStatus(t, rv, "ex-ui", "skipped")
+	wantUI := "[" + SkipActorUI + "] call https://[REDACTED]@example.com/x"
+	if ui.ErrorSummary != wantUI {
+		t.Fatalf("ex-ui.ErrorSummary = %q, want %q", ui.ErrorSummary, wantUI)
+	}
+	if strings.Contains(ui.ErrorSummary, "hunter2") {
+		t.Fatalf("ex-ui.ErrorSummary = %q leaks URL password", ui.ErrorSummary)
+	}
+	if got := formatSkipSummary(SkipActorMCP, "Bearer rawtoken123"); got != "["+SkipActorMCP+"] Bearer [REDACTED]" {
+		t.Fatalf("formatSkipSummary = %q, want secret-scrubbed summary", got)
+	}
+}
+
+// TestFlowManualSkipIsNotRestoredNorTreatedAsAutoCascade pins that manual [ui_skip] and
+// [mcp_skip] nodes are neither overwritten by restoreAutoCascadeSkippedDownstream nor
+// re-tagged/propagated as [auto_cascade] failed-track nodes when an upstream fails.
+func TestFlowManualSkipIsNotRestoredNorTreatedAsAutoCascade(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 14, 0, 0, 0, time.UTC))
+	var probeCalls atomic.Int32
+	backend := &flowFuncExecBackend{fn: func(req gate.ExecRequest) gate.ExecOutcome {
+		switch req.Cmd {
+		case "run probe":
+			if probeCalls.Add(1) == 1 {
+				return gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1}
+			}
+		case "run root":
+			return gate.ExecOutcome{Status: gate.ExecStatusFailed, ExitCode: 1}
+		}
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	_, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	// Part 1: a manual [mcp_skip] node downstream of the retried probe is left untouched by
+	// restoreAutoCascadeSkippedDownstream while the auto-cascade skip is requeued.
+	const restoreRunID = "run-manual-skip-kept"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    restoreRunID,
+		Title: "manual skip survives restore",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+			{ID: "manual", Kind: NodeKindExec, PromptSpec: "run manual", DependsOn: []string{"probe"}},
+			{ID: "ok", Kind: NodeKindExec, PromptSpec: "run ok"},
+			{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"gate", "ok"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, execErr := eng.ExecuteRun(ctx, restoreRunID); execErr == nil {
+		t.Fatal("ExecuteRun err = nil, want probe failure")
+	}
+	rv, err := eng.GetRun(ctx, restoreRunID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	gateBefore := assertNodeStatus(t, rv, "gate", "skipped")
+	if gateBefore.ErrorSummary != autoCascadeSkipSummary {
+		t.Fatalf("gate.ErrorSummary = %q, want %q", gateBefore.ErrorSummary, autoCascadeSkipSummary)
+	}
+	assertNodeStatus(t, rv, "manual", "queued")
+	if err := eng.SkipNodeWithReason(ctx, restoreRunID, "manual", SkipActorMCP, "manual hold"); err != nil {
+		t.Fatalf("SkipNodeWithReason(manual): %v", err)
+	}
+	if _, err := eng.RetryNode(ctx, restoreRunID, "probe"); err != nil {
+		t.Fatalf("RetryNode(probe): %v", err)
+	}
+	rv, err = eng.GetRun(ctx, restoreRunID)
+	if err != nil {
+		t.Fatalf("GetRun after retry: %v", err)
+	}
+	assertNodeStatus(t, rv, "gate", "queued")
+	manual := assertNodeStatus(t, rv, "manual", "skipped")
+	if want := "[" + SkipActorMCP + "] manual hold"; manual.ErrorSummary != want {
+		t.Fatalf("manual.ErrorSummary = %q, want %q (manual skip must not be restored)", manual.ErrorSummary, want)
+	}
+
+	// Part 2: a pre-skipped [ui_skip] node on an exclusive select branch is never re-tagged
+	// [auto_cascade] nor propagated as a failed-track node when its upstream fails.
+	const propRunID = "run-manual-skip-not-cascade"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    propRunID,
+		Title: "manual skip not re-tagged as auto cascade",
+		Nodes: []NodeSpec{
+			{ID: "root", Kind: NodeKindExec, PromptSpec: "run root"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"root"}},
+			{ID: "ok", Kind: NodeKindExec, PromptSpec: "run ok"},
+			{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"gate", "ok"}},
+			{ID: "ship", Kind: NodeKindExec, PromptSpec: "run ship", DependsOn: []string{"pick"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := eng.SkipNode(ctx, propRunID, "gate"); err != nil {
+		t.Fatalf("SkipNode(gate): %v", err)
+	}
+	if _, execErr := eng.ExecuteRun(ctx, propRunID); execErr == nil {
+		t.Fatal("ExecuteRun err = nil, want root failure")
+	}
+	rv, err = eng.GetRun(ctx, propRunID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "root", "failed")
+	assertNodeStatus(t, rv, "ok", "done")
+	gate := assertNodeStatus(t, rv, "gate", "skipped")
+	if want := "[" + SkipActorUI + "]"; gate.ErrorSummary != want {
+		t.Fatalf("gate.ErrorSummary = %q, want unchanged manual %q", gate.ErrorSummary, want)
+	}
+	assertNodeStatus(t, rv, "pick", "queued")
+	assertNodeStatus(t, rv, "ship", "queued")
+}
+
+// waitForFlowNodeStatus polls the persisted run until nodeID reports wantStatus, letting a
+// live-run test sequence engine actions without sleeping.
+func waitForFlowNodeStatus(t *testing.T, ctx context.Context, eng *FlowEngine, runID, nodeID, wantStatus string) {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.After(15 * time.Second)
+	for {
+		rv, gerr := eng.GetRun(ctx, runID)
+		if gerr != nil {
+			t.Fatalf("GetRun: %v", gerr)
+		}
+		for _, nv := range rv.Nodes {
+			if nv.ID == nodeID && nv.Status == wantStatus {
+				return
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline:
+			t.Fatalf("timed out waiting for node %s to reach status %q", nodeID, wantStatus)
+		}
+	}
+}
+
+// TestFlowLiveAddNodesSelectOverInfraErrorUpstream pins the live pending-add pre-propagation:
+// a select node injected while the run is executing behind an already infra_error upstream has
+// that edge satisfied, so it launches as soon as its sibling branch finishes, while non-select
+// dependents of the infra_error node stay queued and are never auto-skipped.
+func TestFlowLiveAddNodesSelectOverInfraErrorUpstream(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 15, 0, 0, 0, time.UTC))
+	sibStarted := make(chan struct{})
+	sibRelease := make(chan struct{})
+	var sibOnce sync.Once
+	backend := &flowFuncExecBackend{fn: func(req gate.ExecRequest) gate.ExecOutcome {
+		switch req.Cmd {
+		case "run probe":
+			return gate.ExecOutcome{Status: gate.ExecStatusInfraError, ExitCode: 1, InfraReason: "PAUSED_BY_HUMAN"}
+		case "run sib":
+			sibOnce.Do(func() { close(sibStarted) })
+			<-sibRelease
+		}
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	_, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-live-add-select-infra"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "live add nodes over infra error",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "sib", Kind: NodeKindExec, PromptSpec: "run sib"},
+			{ID: "side", Kind: NodeKindExec, PromptSpec: "run side"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	runDone := make(chan error, 1)
+	go func() {
+		_, xerr := eng.ExecuteRun(ctx, runID)
+		runDone <- xerr
+	}()
+	select {
+	case <-sibStarted:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for the sibling exec node to start")
+	}
+	// The sibling keeps the run live while probe records its infra_error outcome.
+	waitForFlowNodeStatus(t, ctx, eng, runID, "probe", "infra_error")
+
+	_, injectedLive, aerr := eng.AddNodes(ctx, runID, []NodeSpec{
+		{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+		{ID: "park", Kind: NodeKindSelect, Title: "Park branch", DependsOn: []string{"gate", "side"}},
+		{ID: "pick", Kind: NodeKindSelect, Title: "Pick winner", DependsOn: []string{"probe", "sib"}},
+		{ID: "ship", Kind: NodeKindExec, PromptSpec: "run ship", DependsOn: []string{"pick"}},
+	}, nil)
+	if aerr != nil {
+		t.Fatalf("AddNodes: %v", aerr)
+	}
+	if !injectedLive {
+		t.Fatalf("AddNodes injectedLive = false, want true while the run is executing")
+	}
+	close(sibRelease)
+	select {
+	case runErr := <-runDone:
+		if runErr == nil || !strings.Contains(runErr.Error(), "unsatisfied nodes") {
+			t.Fatalf("ExecuteRun %s error = %v, want unsatisfied nodes error", runID, runErr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for the run to finish")
+	}
+
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "probe", "infra_error")
+	for _, id := range []string{"sib", "side", "pick", "ship"} {
+		assertNodeStatus(t, rv, id, "done")
+	}
+	gate := assertNodeStatus(t, rv, "gate", "queued")
+	if gate.ErrorSummary != "" {
+		t.Fatalf("gate.ErrorSummary = %q, want empty (infra_error never auto-skips)", gate.ErrorSummary)
+	}
+	park := assertNodeStatus(t, rv, "park", "queued")
+	if park.ErrorSummary != "" {
+		t.Fatalf("park.ErrorSummary = %q, want empty", park.ErrorSummary)
+	}
+	cmds := backend.snapshotCmds()
+	if slices.Contains(cmds, "run gate") {
+		t.Fatalf("exec backend cmds = %v, want gate to stay queued", cmds)
+	}
+	if !slices.Contains(cmds, "run ship") {
+		t.Fatalf("exec backend cmds = %v, want ship to run behind the unblocked select", cmds)
+	}
+}
+
+// TestFlowRetryRestoreGuardSkipsConcurrentlyManualSkippedNode pins the strict SQL WHERE guard
+// in restoreAutoCascadeSkippedDownstream: when a candidate auto-cascade row is turned into a
+// manual [mcp_skip] between the snapshot read and the requeue UPDATE, the row is left untouched
+// and restoration never propagates into its [auto_cascade] descendant.
+func TestFlowRetryRestoreGuardSkipsConcurrentlyManualSkippedNode(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 16, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	store, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-restore-guard"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "restore guard keeps manual skip",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+			{ID: "leaf", Kind: NodeKindExec, PromptSpec: "run leaf", DependsOn: []string{"gate"}},
+			{ID: "tail", Kind: NodeKindExec, PromptSpec: "run tail", DependsOn: []string{"leaf"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	seedFlowNodeState(t, store, runID, "probe", "failed", "probe boom", nil)
+	seedFlowNodeState(t, store, runID, "gate", "skipped", autoCascadeSkipSummary, int64(1))
+	seedFlowNodeState(t, store, runID, "leaf", "skipped", autoCascadeSkipSummary, int64(2))
+	seedFlowNodeState(t, store, runID, "tail", "skipped", autoCascadeSkipSummary, int64(3))
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`, clock.Now().Unix(), runID); err != nil {
+		t.Fatalf("mark run failed: %v", err)
+	}
+	// The trigger lands the concurrent manual skip while the restore loop requeues gate, i.e.
+	// after the snapshot read and before leaf is requeued.
+	if _, err := store.Writer().ExecContext(ctx, `
+		CREATE TRIGGER flow_test_manual_skip_race AFTER UPDATE OF status ON flow_nodes
+		WHEN NEW.id = 'gate' AND NEW.status = 'queued'
+		BEGIN
+			UPDATE flow_nodes SET status = 'skipped', error_summary = '[mcp_skip] manual hold'
+			WHERE id = 'leaf';
+		END;`); err != nil {
+		t.Fatalf("create manual skip trigger: %v", err)
+	}
+
+	if _, err := eng.RetryNode(ctx, runID, "probe"); err != nil {
+		t.Fatalf("RetryNode(probe): %v", err)
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "probe", "done")
+	assertNodeStatus(t, rv, "gate", "queued")
+	leaf := assertNodeStatus(t, rv, "leaf", "skipped")
+	if want := "[mcp_skip] manual hold"; leaf.ErrorSummary != want {
+		t.Fatalf("leaf.ErrorSummary = %q, want %q (a manual skip must never be overwritten)", leaf.ErrorSummary, want)
+	}
+	tail := assertNodeStatus(t, rv, "tail", "skipped")
+	if tail.ErrorSummary != autoCascadeSkipSummary {
+		t.Fatalf("tail.ErrorSummary = %q, want %q (restoration must not propagate through leaf)", tail.ErrorSummary, autoCascadeSkipSummary)
+	}
+}
+
+// TestFlowRetryFinalizesRunWhenRestoreFails pins that a DB error raised inside
+// restoreAutoCascadeSkippedDownstream still runs finalizeRunAfterRetry, so a failed restore can
+// never leave the run stuck in 'running'.
+func TestFlowRetryFinalizesRunWhenRestoreFails(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2027, 3, 6, 17, 0, 0, 0, time.UTC))
+	backend := &flowFuncExecBackend{fn: func(_ gate.ExecRequest) gate.ExecOutcome {
+		return gate.ExecOutcome{Status: gate.ExecStatusPassed}
+	}}
+	store, eng := newCascadeEngine(t, clock, backend, WithAutoRepair(false))
+
+	const runID = "run-restore-db-error"
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    runID,
+		Title: "restore db error still finalizes",
+		Nodes: []NodeSpec{
+			{ID: "probe", Kind: NodeKindExec, PromptSpec: "run probe"},
+			{ID: "gate", Kind: NodeKindExec, PromptSpec: "run gate", DependsOn: []string{"probe"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	seedFlowNodeState(t, store, runID, "probe", "failed", "probe boom", nil)
+	seedFlowNodeState(t, store, runID, "gate", "skipped", autoCascadeSkipSummary, int64(1))
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`, clock.Now().Unix(), runID); err != nil {
+		t.Fatalf("mark run failed: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		CREATE TRIGGER flow_test_restore_error BEFORE UPDATE OF status ON flow_nodes
+		WHEN NEW.id = 'gate' AND NEW.status = 'queued'
+		BEGIN
+			SELECT RAISE(ABORT, 'restore boom');
+		END;`); err != nil {
+		t.Fatalf("create restore error trigger: %v", err)
+	}
+
+	if _, retryErr := eng.RetryNode(ctx, runID, "probe"); retryErr == nil {
+		t.Fatal("RetryNode(probe) err = nil, want the restore DB error")
+	} else if !strings.Contains(retryErr.Error(), "restore boom") {
+		t.Fatalf("RetryNode(probe) err = %v, want it to surface the restore DB error", retryErr)
+	}
+	var runStatus string
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT status FROM flow_runs WHERE id = ?;`, runID).Scan(&runStatus); qerr != nil {
+		t.Fatalf("query flow_runs status: %v", qerr)
+	}
+	if runStatus == "running" {
+		t.Fatalf("flow_runs.status = %q, want a finalized status after a restore DB error", runStatus)
+	}
+	if runStatus != "completed" {
+		t.Fatalf("flow_runs.status = %q, want %q", runStatus, "completed")
+	}
+	rv, err := eng.GetRun(ctx, runID)
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	assertNodeStatus(t, rv, "probe", "done")
+	gate := assertNodeStatus(t, rv, "gate", "skipped")
+	if gate.ErrorSummary != autoCascadeSkipSummary {
+		t.Fatalf("gate.ErrorSummary = %q, want %q while the restore write failed", gate.ErrorSummary, autoCascadeSkipSummary)
 	}
 }

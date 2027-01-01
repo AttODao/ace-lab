@@ -28,9 +28,12 @@ import (
 )
 
 const (
-	defaultMemberTimeout   = 180 * time.Second
-	defaultAnchorTimeout   = 300 * time.Second
-	defaultPhase2Timeout   = 120 * time.Second
+	// Wall-clock caps are opt-in only: swarm workers are already bounded by
+	// max_tool_steps, max_cost_usd, and the engine activity_timeout_s, so a
+	// zero default leaves turns unbounded unless a caller pins a timeout.
+	defaultMemberTimeout   = time.Duration(0)
+	defaultAnchorTimeout   = time.Duration(0)
+	defaultPhase2Timeout   = time.Duration(0)
 	memberDeltaThrottle    = 120 * time.Millisecond
 	defaultFallbackMaxLens = 2
 	maxMemberPreviewBytes  = 512
@@ -252,17 +255,17 @@ func NewSwarmEngine(opts Options) *SwarmEngine {
 	if scfg.MaxReviewWorkers > MaxReviewWorkersHardCap {
 		scfg.MaxReviewWorkers = MaxReviewWorkersHardCap
 	}
-	if scfg.DefaultTimeoutS <= 0 {
-		scfg.DefaultTimeoutS = defCfg.DefaultTimeoutS
+	if scfg.DefaultTimeoutS < 0 {
+		scfg.DefaultTimeoutS = 0
 	}
-	if scfg.AnchorTimeoutS <= 0 {
-		scfg.AnchorTimeoutS = defCfg.AnchorTimeoutS
+	if scfg.AnchorTimeoutS < 0 {
+		scfg.AnchorTimeoutS = 0
 	}
 	if scfg.DefaultMaxToolSteps <= 0 {
 		scfg.DefaultMaxToolSteps = defCfg.DefaultMaxToolSteps
 	}
-	if scfg.Phase2TimeoutSec <= 0 {
-		scfg.Phase2TimeoutSec = defCfg.Phase2TimeoutSec
+	if scfg.Phase2TimeoutSec < 0 {
+		scfg.Phase2TimeoutSec = 0
 	}
 	if scfg.DefaultMaxCostUSD <= 0 {
 		scfg.DefaultMaxCostUSD = defCfg.DefaultMaxCostUSD
@@ -488,7 +491,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(req.Lenses)+anchorCount, len(req.Lenses), anchorCount, effectiveMaxCap)
 	}
 
-	memberTimeout := defaultMemberTimeout
+	memberTimeout := time.Duration(0)
 	switch {
 	case req.TimeoutSec > 0:
 		memberTimeout = time.Duration(req.TimeoutSec) * time.Second
@@ -498,7 +501,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		memberTimeout = time.Duration(e.swarmCfg.DefaultTimeoutS) * time.Second
 	}
 
-	anchorTimeout := defaultAnchorTimeout
+	anchorTimeout := time.Duration(0)
 	if e.swarmCfg.AnchorTimeoutS > 0 {
 		anchorTimeout = time.Duration(e.swarmCfg.AnchorTimeoutS) * time.Second
 	}
@@ -2244,8 +2247,8 @@ func (e *SwarmEngine) runAnchorAdjudication(ar *activeRun, findings []mcp.SwarmB
 	e.publishMemberDelta(ar, am, true)
 
 	p2Timeout := time.Duration(e.swarmCfg.Phase2TimeoutSec) * time.Second
-	if p2Timeout <= 0 {
-		p2Timeout = defaultPhase2Timeout
+	if p2Timeout < 0 {
+		p2Timeout = 0
 	}
 	p2WarnMargin, p2WrapUpMargin := swarmDeadlineMargins(p2Timeout)
 

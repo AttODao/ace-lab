@@ -664,11 +664,15 @@ func ctlReflect(args []string, stdout io.Writer) error {
 	projectID := fs.String("project", "", "optional project ID filter")
 	sessionID := fs.String("session", "", "optional session ID filter")
 	limit := fs.Int("limit", 0, "optional maximum number of proposals to capture")
+	timeout := fs.Duration("timeout", 0, "optional HTTP request timeout for reflect (0 disables client timeout)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *limit < 0 {
 		return errors.New("ctl reflect: --limit must be >= 0")
+	}
+	if *timeout < 0 {
+		return errors.New("ctl reflect: --timeout must be >= 0")
 	}
 	tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 	if err != nil {
@@ -684,7 +688,7 @@ func ctlReflect(args []string, stdout io.Writer) error {
 	if *limit > 0 {
 		payload["limit"] = *limit
 	}
-	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/reflect", payload, tok, 120*time.Second)
+	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/reflect", payload, tok, *timeout)
 	if err != nil {
 		return fmt.Errorf("ctl reflect: %w", err)
 	}

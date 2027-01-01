@@ -594,8 +594,12 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 }
 
 func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) (string, error) {
-	runCtx, cancel := context.WithTimeout(ctx, s.shellTimeout)
-	defer cancel()
+	runCtx := ctx
+	if s.shellTimeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, s.shellTimeout)
+		defer cancel()
+	}
 
 	proc := exec.CommandContext(runCtx, "sh", "-c", cmd)
 	proc.Dir = worktreePath
@@ -609,8 +613,12 @@ func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) 
 }
 
 func (s *Server) runDirectCommand(ctx context.Context, worktreePath, bin string, argv []string) (string, error) {
-	runCtx, cancel := context.WithTimeout(ctx, s.shellTimeout)
-	defer cancel()
+	runCtx := ctx
+	if s.shellTimeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, s.shellTimeout)
+		defer cancel()
+	}
 
 	proc := exec.CommandContext(runCtx, bin, argv...)
 	proc.Dir = worktreePath
@@ -640,6 +648,12 @@ func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs jso
 		return err.Error(), true
 	}
 
+	// Heavy commands that match auto_offload_patterns transparently delegate to the shared
+	// execution backend so builds/tests leave the interactive host.
+	if s.exec != nil && s.autoOffloadEnabled && config.MatchAutoOffloadCommand(args.Cmd, s.autoOffloadPatterns) {
+		return s.runShellViaOffload(ctx, state, pctx, args.Cmd)
+	}
+
 	var out string
 	var runErr error
 	wrapped := false
@@ -663,6 +677,45 @@ func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs jso
 		return fmt.Sprintf("ace_shell: %v\n%s", runErr, out), true
 	}
 	return out, false
+}
+
+// runShellViaOffload delegates an auto-offload-matched ace_shell command to the shared
+// execution backend so heavy builds and tests leave the interactive host.
+func (s *Server) runShellViaOffload(ctx context.Context, state *SessionState, pctx policy.SessionContext, cmd string) (string, bool) {
+	res, err := s.exec.SubmitOrRun(ctx, ExecRequest{
+		SessionID:    pctx.SessionID,
+		WorktreePath: pctx.WorktreePath,
+		Cmd:          cmd,
+		Backend:      "offload",
+		LockClass:    "heavy",
+	})
+	failed := err != nil || (res.Status != "passed" && res.Status != "detached_queued" && res.Status != "detached_running")
+	s.recordToolCommandLog(ctx, state, "shell", cmd, failed)
+	if err != nil {
+		if strings.TrimSpace(res.Output) != "" {
+			return fmt.Sprintf("ace_shell (offload): %v\n%s", err, res.Output), true
+		}
+		return fmt.Sprintf("ace_shell (offload): %v", err), true
+	}
+	if res.Status == "detached_queued" || res.Status == "detached_running" {
+		b, merr := json.Marshal(map[string]string{
+			"status":           res.Status,
+			"job_id":           res.JobID,
+			"executed_backend": res.ExecutedBackend,
+			"routing_reason":   res.RoutingReason,
+		})
+		if merr != nil {
+			return fmt.Sprintf("ace_shell (offload): marshal detached result: %v", merr), true
+		}
+		return string(b), false
+	}
+	if res.Status == "passed" {
+		return res.Output, false
+	}
+	if res.Status == "infra_error" {
+		return fmt.Sprintf("ace_shell (offload): %s\n%s", res.Status, res.Output), true
+	}
+	return fmt.Sprintf("[exit %d]\n%s", res.ExitCode, res.Output), true
 }
 
 func validateBackendAndLockClass(backend, lockClass string) (string, string, error) {
@@ -734,10 +787,17 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 		s.recordToolCommandLog(ctx, state, "exec", args.Cmd, res.Status != "passed")
 	}
 	if res.Status == "detached_queued" || res.Status == "detached_running" {
-		b, merr := json.Marshal(map[string]string{
+		payload := map[string]string{
 			"status": res.Status,
 			"job_id": res.JobID,
-		})
+		}
+		if res.ExecutedBackend != "" {
+			payload["executed_backend"] = res.ExecutedBackend
+		}
+		if res.RoutingReason != "" {
+			payload["routing_reason"] = res.RoutingReason
+		}
+		b, merr := json.Marshal(payload)
 		if merr != nil {
 			return fmt.Sprintf("ace_exec: marshal detached result: %v", merr), true
 		}

@@ -10,6 +10,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 const (
@@ -107,6 +108,9 @@ type FlowRunInfo struct {
 	Status          string         `json:"status"`
 	CreatedAt       int64          `json:"created_at"`
 	FinishedAt      *int64         `json:"finished_at,omitempty"`
+	WaitElapsed     bool           `json:"wait_elapsed,omitempty"`
+	StillRunning    bool           `json:"still_running,omitempty"`
+	Hint            string         `json:"hint,omitempty"`
 	Nodes           []FlowNodeInfo `json:"nodes"`
 	Edges           []FlowEdgeSpec `json:"edges"`
 }
@@ -130,6 +134,7 @@ type FlowNodeActionRequest struct {
 	NodeID string
 	Action string // "steer" | "retry" | "skip" | "cancel" | "ack"
 	Text   string
+	Reason string
 }
 
 // FlowNodeActionResult captures the outcome of ace_flow_node_action.
@@ -353,7 +358,7 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_node_action",
-					Description: "Control a Flow DAG node: steer a running agent node, retry a failed node, skip/cancel a node, or ack a failed/skipped node.",
+					Description: "Control a Flow DAG node: steer a running agent node, retry a failed node, skip/cancel a node, or ack a failed/skipped node. Skipping requires a non-empty reason, and skipping a running exec node via MCP is forbidden (call ace_flow_wait to keep waiting, or ace_flow_cancel to stop the run).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -361,6 +366,7 @@ func flowToolSpecs() []ToolSpec {
 							"node_id": map[string]any{"type": "string"},
 							"action":  map[string]any{"type": "string", "enum": []string{"steer", "retry", "skip", "cancel", "ack"}},
 							"text":    map[string]any{"type": "string", "description": "Guidance text (required when action='steer')."},
+							"reason":  map[string]any{"type": "string", "description": "Required explanation when action='skip'. Skipping a running exec node via MCP is forbidden."},
 						},
 						"required": []string{"node_id", "action"},
 					},
@@ -994,6 +1000,11 @@ func (s *Server) toolFlowWait(ctx context.Context, state *SessionState, rawArgs 
 	if err != nil {
 		return fmt.Sprintf("ace_flow_wait: %v", err), true
 	}
+	if info.Status == "queued" || info.Status == "running" {
+		info.WaitElapsed = true
+		info.StillRunning = true
+		info.Hint = "Flow run is still active; call ace_flow_wait again to keep waiting. Do NOT skip running exec nodes."
+	}
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_wait: marshal result: %v", merr), true
@@ -1025,6 +1036,7 @@ func (s *Server) toolFlowNodeAction(ctx context.Context, state *SessionState, ra
 		NodeID string `json:"node_id"`
 		Action string `json:"action"`
 		Text   string `json:"text"`
+		Reason string `json:"reason"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return "ace_flow_node_action: " + err.Error(), true
@@ -1042,15 +1054,34 @@ func (s *Server) toolFlowNodeAction(ctx context.Context, state *SessionState, ra
 	if action == "steer" && strings.TrimSpace(args.Text) == "" {
 		return "ace_flow_node_action: text is required for steer", true
 	}
+	reason := strings.TrimSpace(args.Reason)
+	if action == "skip" {
+		reason = strings.TrimSpace(procutil.ScrubSecrets(args.Reason))
+		if reason == "" {
+			return "ace_flow_node_action: reason is required for skip", true
+		}
+	}
 	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
 	if err != nil {
 		return fmt.Sprintf("ace_flow_node_action: %v", err), true
+	}
+	if action == "skip" {
+		info, gerr := fc.GetRun(ctx, runID)
+		if gerr != nil {
+			return fmt.Sprintf("ace_flow_node_action: %v", gerr), true
+		}
+		for _, n := range info.Nodes {
+			if n.ID == nodeID && n.Kind == "exec" && n.Status == "running" {
+				return fmt.Sprintf("ace_flow_node_action: cannot skip running exec node %s via MCP; call ace_flow_wait to wait or cancel instead", nodeID), true
+			}
+		}
 	}
 	res, err := fc.NodeAction(ctx, FlowNodeActionRequest{
 		RunID:  runID,
 		NodeID: nodeID,
 		Action: action,
 		Text:   args.Text,
+		Reason: reason,
 	})
 	if err != nil {
 		return fmt.Sprintf("ace_flow_node_action: %v", err), true

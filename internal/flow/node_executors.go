@@ -484,6 +484,9 @@ func isExecFailureAutoRepairable(spec NodeSpec, exitCode int, msg string) (bool,
 		return false, fmt.Sprintf("exit %d (signal, timeout, or remote transport failure) is not auto-repairable", exitCode)
 	}
 	low := strings.ToLower(msg)
+	if exitCode == -1 || strings.Contains(low, "activity timeout") || strings.Contains(low, "exec timeout") {
+		return false, "timeout/signal failure is not auto-repairable"
+	}
 	if strings.HasPrefix(low, "fail\t") {
 		return true, ""
 	}
@@ -542,6 +545,44 @@ func isExecFailureAutoRepairable(spec NodeSpec, exitCode int, msg string) (bool,
 	return true, ""
 }
 
+// isTransientExecInfraError reports whether an exec infra_error reason is a transient
+// offload/network/timeout condition worth an immediate bounded retry. Human pauses, drain
+// states, missing configuration and dirty worktrees are never transient.
+func isTransientExecInfraError(reason string) bool {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if low == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"paused_by_human",
+		"draining_human",
+		"draining_auto",
+		"draining_reboot",
+		"host_offline_no_wake",
+		"not configured",
+		"dirty worktree",
+	} {
+		if strings.Contains(low, marker) {
+			return false
+		}
+	}
+	for _, marker := range []string{
+		"activity timeout",
+		"exec timeout",
+		"offload exit 75",
+		"offload exit 255",
+		"connection refused",
+		"connection reset",
+		"i/o timeout",
+		"temporary failure",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 type execNodeExecutor struct {
 	e *FlowEngine
 }
@@ -580,6 +621,7 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 	var lastFailMsg string
 	var lastStrikes int
 	var lastRepairSID string
+	infraAttempts := 0
 	for {
 		out, berr := e.backend.SubmitOrRun(ctx, gate.ExecRequest{
 			JobID:        ulid.Make().String(),
@@ -608,6 +650,12 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			}
 			return NodeOutcome{Status: "done", ExitCode: &ec, OutputExcerpt: combined}
 		case gate.ExecStatusInfraError:
+			if isTransientExecInfraError(out.InfraReason) && infraAttempts < 2 && ctx.Err() == nil {
+				// Transient offload/network/timeout condition: retry immediately without
+				// sleeping so FakeClock tests never stall on a blocking timer.
+				infraAttempts++
+				continue
+			}
 			baseErr := fmt.Errorf("flow: exec node %s infra_error: %s", spec.ID, out.InfraReason)
 			return NodeOutcome{Status: "infra_error", ErrSummary: out.InfraReason, ExitCode: &ec, OutputExcerpt: combined, Err: baseErr}
 		case gate.ExecStatusCanceled:

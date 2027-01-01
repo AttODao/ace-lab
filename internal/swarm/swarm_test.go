@@ -6538,6 +6538,10 @@ func TestSwarmACPStdioLensInheritsAnchorTimeout(t *testing.T) {
 			explore.MaxWorkers = 2
 			presets["explore"] = explore
 			opts.SwarmCfg.Presets = presets
+			// Canonical defaults are opt-in (0), so this test pins the member and anchor
+			// budgets it asserts the acp_stdio lens inheritance against.
+			opts.SwarmCfg.DefaultTimeoutS = int(defaultMemberBudget.Seconds())
+			opts.SwarmCfg.AnchorTimeoutS = int(anchorBudget.Seconds())
 
 			// Register the blocking fake driver under the real acp_stdio driver kind.
 			stdioACP := acp.NewWorkerManager(
@@ -8175,4 +8179,172 @@ func TestExtractExplicitSeqRefsOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSwarmDefaultTimeoutsAreOptIn pins that the canonical swarm timeouts are zero: no
+// member/anchor/phase2 wall-clock cap (and therefore no soft-deadline wrap-up steer) is
+// armed by default, while an explicit timeout_sec still enforces a deadline.
+func TestSwarmDefaultTimeoutsAreOptIn(t *testing.T) {
+	ctx := context.Background()
+
+	cfg := config.DefaultSwarmConfig()
+	if cfg.DefaultTimeoutS != 0 || cfg.AnchorTimeoutS != 0 || cfg.Phase2TimeoutSec != 0 {
+		t.Fatalf("DefaultSwarmConfig timeouts = (member=%ds anchor=%ds phase2=%ds), want all 0 (opt-in only)",
+			cfg.DefaultTimeoutS, cfg.AnchorTimeoutS, cfg.Phase2TimeoutSec)
+	}
+	if warn, wrapUp := swarmDeadlineMargins(0); warn != 0 || wrapUp != 0 {
+		t.Fatalf("swarmDeadlineMargins(0) = (%s, %s), want (0, 0) (no soft-deadline wrap-up steer armed)", warn, wrapUp)
+	}
+
+	t.Run("defaults_leave_member_and_anchor_turn_timeouts_zero", func(t *testing.T) {
+		release := make(chan struct{})
+		entered := make(chan struct{}, 8)
+		h := newTestSwarmHarness(t, func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				return acp.SessionPromptResult{
+					StopReason: "end_turn", Text: "ok", ToolCalls: 1,
+					Usage: &acp.SessionPromptUsage{InputTokens: 100, OutputTokens: 20},
+				}, nil
+			case <-pctx.Done():
+				return acp.SessionPromptResult{}, pctx.Err()
+			}
+		}, nil)
+
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "review", Goal: "default swarm timeouts are opt-in",
+			WorktreePath: h.repoDir, WorkerCount: intPtr(1), Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		// Anchor + single lens both enter Phase 1.
+		for i := 0; i < 2; i++ {
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timed out waiting for Phase 1 member %d to start", i+1)
+			}
+		}
+
+		h.engine.mu.Lock()
+		ar := h.engine.active[started.ID]
+		var memberTimeout, anchorTimeout time.Duration
+		var explicit bool
+		if ar != nil {
+			memberTimeout, anchorTimeout, explicit = ar.memberTimeout, ar.anchorTimeout, ar.explicitTimeout
+		}
+		h.engine.mu.Unlock()
+		if ar == nil {
+			t.Fatalf("active run %s missing from engine registry", started.ID)
+		}
+		if memberTimeout != 0 || anchorTimeout != 0 || explicit {
+			t.Fatalf("activeRun timeouts = (member=%s anchor=%s explicit=%v), want (0s, 0s, false)",
+				memberTimeout, anchorTimeout, explicit)
+		}
+		if h.engine.swarmCfg.Phase2TimeoutSec != 0 {
+			t.Fatalf("engine swarmCfg.Phase2TimeoutSec = %d, want 0", h.engine.swarmCfg.Phase2TimeoutSec)
+		}
+
+		// Advancing the fake clock far past the retired 180s/300s/120s defaults must not time out.
+		h.clock.Advance(10 * time.Minute)
+		snap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun after clock advance: %v", err)
+		}
+		if snap.Status != StatusRunning || len(snap.Members) != 2 {
+			t.Fatalf("snapshot after 10m = (status=%q members=%d), want (running, 2)", snap.Status, len(snap.Members))
+		}
+		for _, m := range snap.Members {
+			if m.Status != MemberRunning {
+				t.Fatalf("member %s status = %q after 10m, want running (zero default timeout)", m.MemberID, m.Status)
+			}
+		}
+
+		close(release)
+		waitForSwarmCond(t, "default zero-timeout run completion", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		final, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if final.Status != StatusDone {
+			t.Fatalf("final run status = %q, want done", final.Status)
+		}
+		for _, m := range final.Members {
+			if m.Status != MemberDone {
+				t.Fatalf("final member %s status = %q, want done", m.MemberID, m.Status)
+			}
+		}
+	})
+
+	t.Run("explicit_timeout_enforces_deadline", func(t *testing.T) {
+		entered := make(chan struct{}, 2)
+		h := newTestSwarmHarness(t, func(pctx context.Context, _ fakeTurnCall) (acp.SessionPromptResult, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-pctx.Done()
+			return acp.SessionPromptResult{}, pctx.Err()
+		}, nil)
+
+		const budget = 60 * time.Second
+		started, err := h.engine.StartRun(ctx, mcp.SwarmStartRequest{
+			Preset: "explore", Goal: "explicit timeout enforces a deadline",
+			WorktreePath: h.repoDir, WorkerCount: intPtr(1), IncludeAnchor: boolPtr(false),
+			TimeoutSec: int(budget.Seconds()), Wait: false,
+		})
+		if err != nil {
+			t.Fatalf("StartRun: %v", err)
+		}
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for explicit-timeout member turn to start")
+		}
+
+		h.engine.mu.Lock()
+		ar := h.engine.active[started.ID]
+		var memberTimeout time.Duration
+		var explicit bool
+		if ar != nil {
+			memberTimeout, explicit = ar.memberTimeout, ar.explicitTimeout
+		}
+		h.engine.mu.Unlock()
+		if ar == nil {
+			t.Fatalf("active run %s missing from engine registry", started.ID)
+		}
+		if memberTimeout != budget || !explicit {
+			t.Fatalf("activeRun timeout = (%s explicit=%v), want (%s, true)", memberTimeout, explicit, budget)
+		}
+
+		h.clock.Advance(budget - 15*time.Second)
+		snap, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun before deadline: %v", err)
+		}
+		if snap.Status != StatusRunning || len(snap.Members) != 1 || snap.Members[0].Status != MemberRunning {
+			t.Fatalf("snapshot at %s = (status=%q members=%+v), want a running member", budget-15*time.Second, snap.Status, snap.Members)
+		}
+
+		h.clock.Advance(30 * time.Second)
+		waitForSwarmCond(t, "explicit timeout enforcement", func() bool {
+			got, gerr := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+			return gerr == nil && swarmTerminalStatus(got.Status) && h.engine.ActiveRunCount() == 0
+		})
+		final, err := h.engine.GetRun(ctx, started.ID, false, 0, 0)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if final.Status != StatusFailed || len(final.Members) != 1 || final.Members[0].Status != MemberTimedOut {
+			t.Fatalf("final run = (status=%q members=%+v), want failed with a timed_out member", final.Status, final.Members)
+		}
+	})
 }

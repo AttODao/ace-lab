@@ -106,8 +106,8 @@ func NewHttpOffloadBroker(cfg config.ExecutionConfig, opts ...OffloadOption) *Ht
 	if cfg.OffloadWoLGraceSec < 5 {
 		cfg.OffloadWoLGraceSec = 600
 	}
-	if cfg.ActivityTimeoutS < 1 {
-		cfg.ActivityTimeoutS = 180
+	if cfg.ActivityTimeoutS < 0 {
+		cfg.ActivityTimeoutS = 0
 	}
 	b := &HttpOffloadBroker{
 		cfg:          cfg,
@@ -123,6 +123,11 @@ func NewHttpOffloadBroker(cfg config.ExecutionConfig, opts ...OffloadOption) *Ht
 		}
 	}
 	return b
+}
+
+// Configured reports whether the broker has a non-empty offload_broker_url.
+func (b *HttpOffloadBroker) Configured() bool {
+	return b != nil && strings.TrimSpace(b.cfg.OffloadBrokerURL) != ""
 }
 
 // StopSession cancels every active offload job for sessionID and blocks until each child PGID
@@ -286,14 +291,7 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 	if len(baseArgv) == 0 {
 		baseArgv = []string{"offload", "run"}
 	}
-	argv := make([]string, 0, len(baseArgv)+4+len(req.Argv))
-	argv = append(argv, baseArgv...)
-	if len(req.Argv) > 0 {
-		argv = append(argv, "--")
-		argv = append(argv, req.Argv...)
-	} else {
-		argv = append(argv, "--", "sh", "-lc", req.Cmd)
-	}
+	argv := buildOffloadArgv(req, baseArgv)
 
 	out := runShellProcessWithEnv(
 		jobCtx,
@@ -321,6 +319,51 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 		return out, context.Canceled
 	}
 	return out, nil
+}
+
+// alreadyWrappedWithOffloadCommand reports whether req already carries the configured offload
+// command wrapper (for example req.Cmd = "offload run -- ..." or req.Argv = ["offload","run",...]),
+// so SubmitOrRun executes it directly instead of double-wrapping it.
+func alreadyWrappedWithOffloadCommand(req ExecRequest, baseArgv []string) bool {
+	if len(baseArgv) == 0 {
+		return false
+	}
+	if len(req.Argv) > 0 {
+		return hasArgvPrefix(req.Argv, baseArgv)
+	}
+	return hasArgvPrefix(strings.Fields(req.Cmd), baseArgv)
+}
+
+func hasArgvPrefix(argv, prefix []string) bool {
+	if len(argv) < len(prefix) {
+		return false
+	}
+	for i := range prefix {
+		if argv[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// buildOffloadArgv assembles the argv handed to runShellProcessWithEnv. Already-wrapped
+// requests run verbatim; all others are wrapped as `<baseArgv> -- <argv|sh -lc cmd>`.
+func buildOffloadArgv(req ExecRequest, baseArgv []string) []string {
+	if alreadyWrappedWithOffloadCommand(req, baseArgv) {
+		if len(req.Argv) > 0 {
+			argv := make([]string, 0, len(req.Argv))
+			return append(argv, req.Argv...)
+		}
+		return []string{"sh", "-lc", req.Cmd}
+	}
+	argv := make([]string, 0, len(baseArgv)+4+len(req.Argv))
+	argv = append(argv, baseArgv...)
+	if len(req.Argv) > 0 {
+		argv = append(argv, "--")
+		argv = append(argv, req.Argv...)
+		return argv
+	}
+	return append(argv, "--", "sh", "-lc", req.Cmd)
 }
 
 // offloadWorkspaceEnv returns the environment handed to the remote offload command. It always
@@ -359,6 +402,12 @@ func (b *HttpOffloadBroker) applyDirtyWorktreePolicy(ctx context.Context, req Ex
 	}
 	if b.cfg.EffectiveOffloadDirtyWorktreePolicy() == config.OffloadDirtyWorktreePolicyFallbackLocal {
 		out, err := b.localFallbackBackend().SubmitOrRun(ctx, req)
+		if out.ExecutedBackend == "" {
+			out.ExecutedBackend = "local"
+		}
+		if out.RoutingReason == "" {
+			out.RoutingReason = "dirty_worktree_fallback_local"
+		}
 		return out, true, err
 	}
 	return ExecOutcome{

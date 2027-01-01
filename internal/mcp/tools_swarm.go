@@ -175,6 +175,9 @@ type SwarmRunInfo struct {
 	CreatedAt         int64                   `json:"created_at"`
 	StartedAt         *int64                  `json:"started_at,omitempty"`
 	FinishedAt        *int64                  `json:"finished_at,omitempty"`
+	WaitElapsed       bool                    `json:"wait_elapsed,omitempty"`
+	StillRunning      bool                    `json:"still_running,omitempty"`
+	Hint              string                  `json:"hint,omitempty"`
 	Members           []SwarmMemberInfo       `json:"members"`
 	Entries           []SwarmBoardEntry       `json:"entries,omitempty"`
 	ReviewRoundStatus *SwarmReviewRoundStatus `json:"review_round_status,omitempty"`
@@ -477,6 +480,17 @@ func isReviewSwarmStart(preset, kind, diffRef, isolationMode string, anchorAdjud
 		return true
 	}
 	return false
+}
+
+// annotateSwarmWaitResult flags a still-active swarm run returned by a wait call so callers
+// know the wait window elapsed and they should keep waiting rather than assume completion.
+func annotateSwarmWaitResult(info SwarmRunInfo) SwarmRunInfo {
+	if info.Status == "queued" || info.Status == "running" {
+		info.WaitElapsed = true
+		info.StillRunning = true
+		info.Hint = "Swarm run is still active; call ace_swarm_wait again to keep waiting."
+	}
+	return info
 }
 
 func marshalSwarmRunInfo(toolName string, info SwarmRunInfo) (string, bool) {
@@ -1038,6 +1052,9 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 		return fmt.Sprintf("ace_swarm_start: %v", err), true
 	}
 	s.recordSwarmPlanCredit(state, pctx.SessionID, &info, false)
+	if wait {
+		info = annotateSwarmWaitResult(info)
+	}
 	return marshalSwarmRunInfo("ace_swarm_start", info)
 }
 
@@ -1094,7 +1111,7 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 	default:
 		s.recordSwarmPlanCredit(state, callerSID, &info, true)
 	}
-	return marshalSwarmRunInfo("ace_swarm_wait", info)
+	return marshalSwarmRunInfo("ace_swarm_wait", annotateSwarmWaitResult(info))
 }
 
 func (s *Server) toolSwarmGet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
