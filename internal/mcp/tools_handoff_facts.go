@@ -1148,7 +1148,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 		{
 			Name: "ace_session_projects_set",
 			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
-				if !isWorkspaceAdminPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+				if !isOrchestratorPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
 					return ToolDefinition{}, false
 				}
 				return ToolDefinition{
@@ -1198,6 +1198,15 @@ func checkWorkspaceAdminMutation(state *SessionState) error {
 	defer state.mu.Unlock()
 	if state.IsFlowWorker {
 		return errors.New("workspace admin mutations are denied for flow worker sessions")
+	}
+	if state.IsSwarmWorker {
+		return errors.New("workspace admin mutations are denied for swarm worker sessions")
+	}
+	if state.IsSideSession {
+		return errors.New("workspace admin mutations are denied for read-only side sessions")
+	}
+	if state.EphemeralNoSessionRow {
+		return errors.New("workspace admin mutations are denied for ephemeral sessions")
 	}
 	if !state.Interactive {
 		return errors.New("workspace admin mutations require an interactive session")

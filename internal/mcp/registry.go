@@ -153,15 +153,26 @@ func isWebSearchTool(name string) bool {
 	return name == "ace_web_search" || name == "ace_web_fetch"
 }
 
-// isCoreCodingPreset reports whether profile's preset exposes the core coding toolset.
-// "standard" keeps the full interactive set; "orchestrator" and "coding" expose the same
-// core (fact/macro included) minus the workspace-admin tools, which are gated on
-// isWorkspaceAdminPreset; "minimal" stays smaller still.
-func isCoreCodingPreset(profile config.ModelBehaviorProfile) bool {
-	preset := profile.ToolPreset.Preset
-	if preset == "" {
-		preset = "standard"
+// normalizedToolPreset canonicalizes profile.ToolPreset.Preset to one of the four
+// supported presets ("standard", "orchestrator", "coding", "minimal"). Empty or
+// unrecognized preset values fall back to "standard".
+func normalizedToolPreset(profile config.ModelBehaviorProfile) string {
+	switch preset := strings.TrimSpace(profile.ToolPreset.Preset); preset {
+	case "standard", "orchestrator", "coding", "minimal":
+		return preset
+	default:
+		return "standard"
 	}
+}
+
+// isCoreCodingPreset reports whether profile's preset exposes the core coding toolset.
+// "standard" (including empty or unrecognized presets) keeps the full interactive set;
+// "orchestrator" exposes the core, Flow/Swarm orchestration, and session-scoped
+// ace_session_projects_set tools while omitting the 7 remaining workspace-admin tools
+// gated on isWorkspaceAdminPreset; "coding" keeps the 8 core tools without orchestration
+// or workspace-admin tools; "minimal" stays smaller still.
+func isCoreCodingPreset(profile config.ModelBehaviorProfile) bool {
+	preset := normalizedToolPreset(profile)
 	return preset == "standard" || preset == "coding" || preset == "orchestrator"
 }
 
@@ -198,7 +209,7 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 	}
 	if vctx.IsFlowWorker {
 		switch name {
-		case "ace_swarm_start", "ace_swarm_wait", "ace_swarm_get", "ace_swarm_list", "ace_swarm_control":
+		case "ace_swarm_start", "ace_swarm_wait", "ace_swarm_get", "ace_swarm_list", "ace_swarm_control", "ace_session_projects_set":
 			return false, fmt.Sprintf("tool %q is disabled for flow worker", name)
 		}
 	}
@@ -208,7 +219,7 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 			return false, fmt.Sprintf("tool %q is disabled for ephemeral session", name)
 		}
 	}
-	if name == "ace_fact_append" || name == "ace_request_handoff" {
+	if name == "ace_fact_append" || name == "ace_request_handoff" || name == "ace_session_projects_set" {
 		if vctx.EphemeralNoSessionRow {
 			return false, fmt.Sprintf("tool %q is disabled for ephemeral session", name)
 		}

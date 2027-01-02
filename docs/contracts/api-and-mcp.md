@@ -552,7 +552,7 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 | `ace_read` | yes | yes | yes | yes | yes | yes | yes | no |
 | `ace_request_handoff` | yes | yes | yes | no | yes | no | no | no |
 | `ace_search` | yes | yes | yes | yes | yes | yes | yes | no |
-| `ace_session_projects_set` | no | yes | no | no | yes | no | yes | no |
+| `ace_session_projects_set` | no | yes | yes | no | no | no | no | no |
 | `ace_settings_get` | no | yes | no | no | yes | no | yes | no |
 | `ace_settings_update` | no | yes | no | no | yes | no | yes | no |
 | `ace_shell` | yes | yes | yes | yes | yes | yes | yes | no |
@@ -568,34 +568,41 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 
 - **minimal** — interactive session with `ToolPreset.Preset = "minimal"`, writable edit strategy.
   Only the six core tools (`ace_edit`, `ace_exec`, `ace_read`, `ace_request_handoff`,
-  `ace_search`, `ace_shell`) are listed; every `isOrchestratorPreset`-gated tool (the 7 Flow tools
-  and the 5 coordinator Swarm tools) and every `isWorkspaceAdminPreset`-gated tool is absent.
+  `ace_search`, `ace_shell`) are listed; every `isOrchestratorPreset`-gated tool (the 7 Flow tools,
+  the 5 coordinator Swarm tools, and session-scoped `ace_session_projects_set`) and every
+  `isWorkspaceAdminPreset`-gated tool is absent.
 - **standard** — interactive session with `ToolPreset.Preset = "standard"`, writable edit
   strategy. `ace_swarm_post` / `ace_swarm_board` stay absent because they are swarm-member-only,
   and `ace_parent_context` stays absent because it is side-session-only.
 - **orchestrator** — interactive session with `ToolPreset.Preset = "orchestrator"`, writable edit
-  strategy. It is the **`standard` column minus the 8 workspace admin tools**
+  strategy. It is the **`standard` column minus the 7 workspace admin tools**
   (`ace_project_config_get`, `ace_project_config_set`, `ace_project_delete`, `ace_project_list`,
-  `ace_project_upsert`, `ace_session_projects_set`, `ace_settings_get`, `ace_settings_update`,
-  gated on `isWorkspaceAdminPreset`), so it keeps every core tool, the 7 `ace_flow_*` tools and the
-  5 coordinator `ace_swarm_*` tools (both gated on `isOrchestratorPreset`). Member-only
-  (`ace_swarm_post`, `ace_swarm_board`) and side-session-only (`ace_parent_context`) entries stay
-  absent exactly as in `standard`.
+  `ace_project_upsert`, `ace_settings_get`, `ace_settings_update`, gated on
+  `isWorkspaceAdminPreset`), so it keeps every core tool, the 7 `ace_flow_*` tools, the 5
+  coordinator `ace_swarm_*` tools, and session-scoped `ace_session_projects_set` (all gated on
+  `isOrchestratorPreset`; `ace_session_projects_set` stays omitted in `read_only`, `flow_worker`,
+  `swarm_worker`, `side_session`, and `ephemeral` contexts, and is refused at runtime in `ask_plan`,
+  non-interactive, 3-strike hard-locked, or `ReplanRequired` sessions as well as on cross-session
+  IDOR attempts). Member-only (`ace_swarm_post`, `ace_swarm_board`) and side-session-only
+  (`ace_parent_context`) entries stay absent exactly as in `standard`.
 - **side_session** — `effectiveProfileForContext` forces preset `standard` and forces
   `EditStrategy.Mode = read_only` with `BlockShellFileMutation = true`. The allowlist is exactly
   `ace_read`, `ace_search`, `ace_shell`, `ace_parent_context`, `ace_flow_list`, `ace_flow_get`,
   `ace_swarm_list`, `ace_swarm_get`.
 - **flow_worker** — the node profile preset is inherited (normally `standard`). The visibility
-  guard removes `ace_swarm_start`, `ace_swarm_wait`, `ace_swarm_get`, `ace_swarm_list`, and
-  `ace_swarm_control`; all other standard tools remain.
+  guard removes `ace_swarm_start`, `ace_swarm_wait`, `ace_swarm_get`, `ace_swarm_list`,
+  `ace_swarm_control`, and `ace_session_projects_set`; all other standard tools remain (mutating
+  workspace-admin tools are still refused at runtime by `checkWorkspaceAdminMutation`).
 - **swarm_worker** — `effectiveProfileForContext` forces preset `standard`, and the allowlist is
   exactly `ace_read`, `ace_search`, `ace_shell`, `ace_macro`, `ace_swarm_post`, plus
   `ace_swarm_board` only when `SwarmIsolationMode == "shared_board"` or `SwarmBoardReadable` is
   true (hence `cond`). `blind` isolation hides the board entirely while `ace_read` / `ace_search`
   stay available in both isolation modes.
 - **ephemeral** — a session with `EphemeralNoSessionRow = true` (for example a clean-room
-  verification session). It loses the five `ace_swarm_*` control tools plus `ace_fact_append`
-  and `ace_request_handoff`, which require a real session row.
+  verification session). It loses the five `ace_swarm_*` control tools plus `ace_fact_append`,
+  `ace_request_handoff`, and `ace_session_projects_set`, which require a real session row; all
+  other standard tools remain (mutating workspace-admin tools are still refused at runtime by
+  `checkWorkspaceAdminMutation`).
 - **critic** — `DisableAllTools = true` (adjudicator/reviewer configuration): no MCP server is
   exposed to the engine at all, so the tool list is empty.
 
@@ -918,25 +925,30 @@ the visibility matrix above are unchanged**.
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or
 empty preset value falls back to `standard`; presets only filter the interactive listing, so the
 Part B **31 / 33 registered tool counts are unchanged** and the only preset-specific matrix column
-is the `orchestrator` one (Flow/Swarm tools gated on `isOrchestratorPreset`, workspace admin tools
-gated on `isWorkspaceAdminPreset`):
+is the `orchestrator` one (Flow/Swarm tools and session-scoped `ace_session_projects_set` gated on
+`isOrchestratorPreset`, remaining 7 workspace admin tools gated on `isWorkspaceAdminPreset`):
 
 - **`minimal`** — 6 core tools (see above), used by the smallest local models.
 - **`coding`** — exactly 8 tools for coding-focused turns that never orchestrate flows, swarms, or
   workspace administration: `ace_read`, `ace_search`, `ace_edit`, `ace_shell`, `ace_exec`,
   `ace_macro`, `ace_fact_append`, and `ace_request_handoff`. It is the MCP schema token diet
   profile: it keeps every file/search/shell/macro/fact/handoff capability of `standard` while
-  dropping the 7 flow tools, the 5 coordinator swarm tools, and the 8 workspace admin tools, so the
-  frozen Layer A schema block stays small enough for tight context budgets.
-- **`orchestrator`** — **20 tools (22 with the conditional web tools)**: the 8 interactive core
-  tools, the 7 flow tools, and the 5 coordinator swarm tools, omitting the 8 workspace admin tools
-  (`ace_project_*`, `ace_settings_*`, `ace_session_projects_set`) exactly like `coding` does, while
-  keeping full Flow DAG and Swarm coordination. Sessions on this preset stay orchestration-capable,
-  so the per-turn Plan-Swarm Gate above keeps applying, and the smaller frozen Layer A schema block
-  keeps the static prefix compatible with long-lived Layer A Frozen Prefix sessions.
+  dropping the 7 flow tools, the 5 coordinator swarm tools, session-scoped
+  `ace_session_projects_set`, and the 7 workspace admin tools, so the frozen Layer A schema block
+  stays small enough for tight context budgets.
+- **`orchestrator`** — **21 tools (23 with the conditional web tools)**: the 8 interactive core
+  tools, the 7 flow tools, the 5 coordinator swarm tools, and session-scoped
+  `ace_session_projects_set`, omitting the 7 remaining workspace admin tools (`ace_project_*`,
+  `ace_settings_*`) while keeping full Flow DAG, Swarm coordination, and live session project
+  linking (`ace_session_projects_set` stays hidden in `read_only`, `flow_worker`, `swarm_worker`,
+  `side_session`, and `ephemeral` contexts, and is refused at runtime in `ask_plan` or
+  non-interactive sessions). Sessions on this preset stay orchestration-capable, so the per-turn
+  Plan-Swarm Gate above keeps applying, and the smaller frozen Layer A schema block keeps the
+  static prefix compatible with long-lived Layer A Frozen Prefix sessions.
 - **`standard`** — the full daemon surface: **28 tools (30 with the conditional web tools)** — 8
-  core tools plus 7 flow tools, 5 coordinator swarm tools, and the 8 workspace admin tools, minus
-  the member-only and side-session-only entries.
+  core tools plus 7 flow tools, 5 coordinator swarm tools, session-scoped
+  `ace_session_projects_set`, and the 7 workspace admin tools, minus the member-only and
+  side-session-only entries.
 
 ### `ace_read`, `ace_search`, `ace_shell` and Multi-Hunk `ace_edit` Contract (Wave 3)
 

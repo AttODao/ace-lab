@@ -1244,9 +1244,13 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 
 	for _, ds := range deniedSessions {
 		for _, tc := range mutatingSamples {
+			wantText := ds.wantText
+			if ds.sid == "s-worker" && tc.name == "ace_session_projects_set" {
+				wantText = `tool "ace_session_projects_set" is disabled for flow worker`
+			}
 			r := call(ds.sid, tc.name, tc.args)
-			if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, ds.wantText) {
-				t.Fatalf("%s should reject %s with %q, got %+v", ds.label, tc.name, ds.wantText, r)
+			if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, wantText) {
+				t.Fatalf("%s should reject %s with %q, got %+v", ds.label, tc.name, wantText, r)
 			}
 		}
 	}

@@ -1359,9 +1359,13 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 			{"ace_project_delete", map[string]any{"id": "linked-repo"}},
 		}
 		for _, tc := range deniedCalls {
+			wantErr := rs.wantError
+			if rs.label == "flow_worker" && tc.name == "ace_session_projects_set" {
+				wantErr = `tool "ace_session_projects_set" is disabled for flow worker`
+			}
 			res := callTool(rs.sid, tc.name, tc.args)
-			if !res.IsError || !strings.Contains(res.Content[0].Text, rs.wantError) {
-				t.Fatalf("%s must reject %s with IsError=true containing %q, got %+v", rs.label, tc.name, rs.wantError, res)
+			if !res.IsError || !strings.Contains(res.Content[0].Text, wantErr) {
+				t.Fatalf("%s must reject %s with IsError=true containing %q, got %+v", rs.label, tc.name, wantErr, res)
 			}
 		}
 		assertAdminStateUnchanged(rs.label, 2, true, map[string]string{

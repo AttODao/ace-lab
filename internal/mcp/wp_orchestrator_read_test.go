@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -29,9 +30,12 @@ var (
 	orchestratorSwarmTools = []string{
 		"ace_swarm_control", "ace_swarm_get", "ace_swarm_list", "ace_swarm_start", "ace_swarm_wait",
 	}
+	orchestratorSessionLinkTools = []string{
+		"ace_session_projects_set",
+	}
 	workspaceAdminTools = []string{
 		"ace_project_config_get", "ace_project_config_set", "ace_project_delete",
-		"ace_project_list", "ace_project_upsert", "ace_session_projects_set",
+		"ace_project_list", "ace_project_upsert",
 		"ace_settings_get", "ace_settings_update",
 	}
 )
@@ -77,57 +81,73 @@ func TestOrchestratorPresetToolTableMembershipAndCounts(t *testing.T) {
 	}
 	emptyProf := stdProf
 	emptyProf.ToolPreset.Preset = ""
+	whitespaceProf := stdProf
+	whitespaceProf.ToolPreset.Preset = "   "
+	unknownProf := stdProf
+	unknownProf.ToolPreset.Preset = "unknown-future-preset"
 	orchProf := stdProf
 	orchProf.ToolPreset.Preset = "orchestrator"
+	paddedOrchProf := stdProf
+	paddedOrchProf.ToolPreset.Preset = " orchestrator "
+	codingProf := stdProf
+	codingProf.ToolPreset.Preset = "coding"
 	minProf := stdProf
 	minProf.ToolPreset.Preset = "minimal"
 
-	wantOrch := sortedToolNames(orchestratorCoreTools, orchestratorFlowTools, orchestratorSwarmTools)
-	wantStd := sortedToolNames(orchestratorCoreTools, orchestratorFlowTools, orchestratorSwarmTools, workspaceAdminTools)
-	if len(wantOrch) != 20 {
-		t.Fatalf("orchestrator expectation built with %d tools, want 20", len(wantOrch))
+	wantOrch := sortedToolNames(orchestratorCoreTools, orchestratorFlowTools, orchestratorSwarmTools, orchestratorSessionLinkTools)
+	wantStd := sortedToolNames(orchestratorCoreTools, orchestratorFlowTools, orchestratorSwarmTools, orchestratorSessionLinkTools, workspaceAdminTools)
+	if len(wantOrch) != 21 {
+		t.Fatalf("orchestrator expectation built with %d tools, want 21", len(wantOrch))
 	}
 	if len(wantStd) != 28 {
 		t.Fatalf("standard expectation built with %d tools, want 28", len(wantStd))
 	}
+	if len(workspaceAdminTools) != 7 {
+		t.Fatalf("workspaceAdminTools built with %d tools, want 7", len(workspaceAdminTools))
+	}
 
-	// "orchestrator" exposes exactly 8 core + 7 flow + 5 coordinator swarm tools.
+	// "orchestrator" (including surrounding whitespace) exposes exactly 8 core + 7 flow + 5 coordinator swarm + ace_session_projects_set = 21 tools.
 	if got := toolNamesOf(srv, orchProf); !reflect.DeepEqual(got, wantOrch) {
 		t.Fatalf("orchestrator tools = %v, want %v", got, wantOrch)
 	}
-	// "standard" stays 100% backward-compatible (28 tools including the 8 workspace-admin tools).
+	if got := toolNamesOf(srv, paddedOrchProf); !reflect.DeepEqual(got, wantOrch) {
+		t.Fatalf("padded orchestrator tools = %v, want %v", got, wantOrch)
+	}
+	// "standard" stays 100% backward-compatible (28 tools including the 7 workspace-admin tools + ace_session_projects_set).
 	if got := toolNamesOf(srv, stdProf); !reflect.DeepEqual(got, wantStd) {
 		t.Fatalf("standard tools = %v, want %v", got, wantStd)
 	}
-	// The empty preset still defaults to "standard".
+	// Empty, whitespace-only, and unrecognized presets all fall back to "standard".
 	if got := toolNamesOf(srv, emptyProf); !reflect.DeepEqual(got, wantStd) {
 		t.Fatalf("default-preset tools = %v, want %v", got, wantStd)
 	}
-	// "minimal" stays core-only minus fact/macro, and never gains flow/swarm tools.
+	if got := toolNamesOf(srv, whitespaceProf); !reflect.DeepEqual(got, wantStd) {
+		t.Fatalf("whitespace-preset tools = %v, want %v", got, wantStd)
+	}
+	if got := toolNamesOf(srv, unknownProf); !reflect.DeepEqual(got, wantStd) {
+		t.Fatalf("unknown-preset tools = %v, want %v", got, wantStd)
+	}
+	// "coding" stays exactly the 8 core tools and omits ace_session_projects_set as well as flow/swarm/admin tools.
+	if got := toolNamesOf(srv, codingProf); !reflect.DeepEqual(got, sortedToolNames(orchestratorCoreTools)) {
+		t.Fatalf("coding tools = %v, want %v", got, sortedToolNames(orchestratorCoreTools))
+	}
+	// "minimal" stays core-only minus fact/macro, and never gains flow/swarm/session-link tools.
+	minBanned := sortedToolNames(orchestratorFlowTools, orchestratorSwarmTools, orchestratorSessionLinkTools, workspaceAdminTools)
 	for _, name := range toolNamesOf(srv, minProf) {
-		for _, banned := range append(append([]string{}, orchestratorFlowTools...), orchestratorSwarmTools...) {
-			if name == banned {
-				t.Fatalf("minimal preset leaked orchestration tool %q", name)
-			}
+		if slices.Contains(minBanned, name) {
+			t.Fatalf("minimal preset leaked restricted tool %q", name)
 		}
 	}
-	// The 8 workspace-admin tools are exactly the delta between standard and orchestrator.
+	// The 7 remaining workspace-admin tools are exactly the delta between standard and orchestrator.
 	for _, name := range workspaceAdminTools {
-		found := false
-		for _, got := range wantOrch {
-			if got == name {
-				found = true
-				break
-			}
-		}
-		if found {
+		if slices.Contains(wantOrch, name) {
 			t.Fatalf("workspace-admin tool %q must not be part of the orchestrator preset", name)
 		}
 	}
 
-	// Web tools stay purely additive: 20 -> 22 for orchestrator, 28 -> 30 for standard.
+	// Web tools stay purely additive: 21 -> 23 for orchestrator, 28 -> 30 for standard.
 	webSrv := newFullToolTableServer(t, mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: "http://127.0.0.1:9/search"}))
-	if got := sortedToolNames(orchestratorCoreTools, orchestratorFlowTools, orchestratorSwarmTools, []string{"ace_web_fetch", "ace_web_search"}); !reflect.DeepEqual(toolNamesOf(webSrv, orchProf), got) {
+	if got := sortedToolNames(orchestratorCoreTools, orchestratorFlowTools, orchestratorSwarmTools, orchestratorSessionLinkTools, []string{"ace_web_fetch", "ace_web_search"}); !reflect.DeepEqual(toolNamesOf(webSrv, orchProf), got) {
 		t.Fatalf("orchestrator+web tools = %v, want %v", toolNamesOf(webSrv, orchProf), got)
 	}
 	if got := len(toolNamesOf(webSrv, stdProf)); got != 30 {
@@ -136,7 +156,15 @@ func TestOrchestratorPresetToolTableMembershipAndCounts(t *testing.T) {
 }
 
 func TestOrchestratorPresetRefusesWorkspaceAdminTools(t *testing.T) {
-	srv := newFullToolTableServer(t)
+	admin := &stubWorkspaceAdminController{}
+	srv := mcp.NewServer(nil, nil, policy.NewBroker(&config.DaemonConfig{}),
+		mcp.WithFlowController(&stubFlowController{}),
+		mcp.WithSwarmController(&stubSwarmController{}),
+		mcp.WithWorkspaceAdminController(admin),
+	)
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
 	wt := t.TempDir()
 	pid := "demo-proj"
 	reg := func(sid, preset string) {
@@ -172,12 +200,192 @@ func TestOrchestratorPresetRefusesWorkspaceAdminTools(t *testing.T) {
 			t.Fatalf("orchestrator %s refusal text = %q, want disabled-for-profile message", name, text)
 		}
 	}
+	if admin.totalMutatingCalls() != 0 || admin.getSettingsCalls.Load() != 0 ||
+		admin.listProjectsCalls.Load() != 0 || admin.getProjectConfigCalls.Load() != 0 {
+		t.Fatalf("orchestrator workspace-admin refusals leaked side effects: mut=%d settings=%d list=%d cfg=%d",
+			admin.totalMutatingCalls(), admin.getSettingsCalls.Load(),
+			admin.listProjectsCalls.Load(), admin.getProjectConfigCalls.Load())
+	}
 	// The same tools stay dispatchable on "standard".
 	if res := callMCPToolRPC(t, srv, "std-admin", "ace_settings_get", map[string]any{}); res.IsError {
 		t.Fatalf("standard ace_settings_get = %+v, want success", res)
 	}
 	if res := callMCPToolRPC(t, srv, "std-admin", "ace_project_list", map[string]any{}); res.IsError {
 		t.Fatalf("standard ace_project_list = %+v, want success", res)
+	}
+}
+
+func TestOrchestratorPresetSessionProjectsSetGuardsAndDispatch(t *testing.T) {
+	admin := &stubWorkspaceAdminController{}
+	srv := mcp.NewServer(nil, nil, policy.NewBroker(&config.DaemonConfig{}),
+		mcp.WithFlowController(&stubFlowController{}),
+		mcp.WithSwarmController(&stubSwarmController{}),
+		mcp.WithWorkspaceAdminController(admin),
+	)
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
+
+	orchProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "orchestrator"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	orchROProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "orchestrator"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeReadOnly},
+	}
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	codingProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "coding"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	minProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+
+	listNames := func(vctx mcp.ToolVisibilityContext) []string {
+		defs := srv.ListToolsForContext(vctx)
+		out := make([]string, len(defs))
+		for i, d := range defs {
+			out[i] = d.Name
+		}
+		return out
+	}
+
+	// Visibility positive: interactive writable orchestrator exposes ace_session_projects_set.
+	if names := listNames(mcp.ToolVisibilityContext{Profile: orchProf, Interactive: true}); !slices.Contains(names, "ace_session_projects_set") {
+		t.Fatalf("interactive writable orchestrator context missing ace_session_projects_set: %v", names)
+	}
+
+	// Visibility negatives: read_only, flow worker, swarm worker, side session, ephemeral, coding, minimal omit it.
+	hiddenContexts := []struct {
+		name string
+		vctx mcp.ToolVisibilityContext
+	}{
+		{"orchestrator_read_only", mcp.ToolVisibilityContext{Profile: orchROProf, Interactive: true}},
+		{"orchestrator_flow_worker", mcp.ToolVisibilityContext{Profile: orchProf, IsFlowWorker: true}},
+		{"orchestrator_swarm_blind", mcp.ToolVisibilityContext{Profile: orchProf, IsSwarmWorker: true, SwarmIsolationMode: "blind"}},
+		{"orchestrator_swarm_shared", mcp.ToolVisibilityContext{Profile: orchProf, IsSwarmWorker: true, SwarmIsolationMode: "shared_board"}},
+		{"orchestrator_side_session", mcp.ToolVisibilityContext{Profile: orchProf, IsSideSession: true, ParentSessionID: "orch-act"}},
+		{"orchestrator_ephemeral", mcp.ToolVisibilityContext{Profile: orchProf, EphemeralNoSessionRow: true, Interactive: true}},
+		{"standard_flow_worker", mcp.ToolVisibilityContext{Profile: stdProf, IsFlowWorker: true}},
+		{"standard_ephemeral", mcp.ToolVisibilityContext{Profile: stdProf, EphemeralNoSessionRow: true, Interactive: true}},
+		{"coding", mcp.ToolVisibilityContext{Profile: codingProf, Interactive: true}},
+		{"minimal", mcp.ToolVisibilityContext{Profile: minProf, Interactive: true}},
+	}
+	for _, tc := range hiddenContexts {
+		if names := listNames(tc.vctx); slices.Contains(names, "ace_session_projects_set") {
+			t.Fatalf("%s unexpectedly exposed ace_session_projects_set: %v", tc.name, names)
+		}
+	}
+
+	wt := t.TempDir()
+	pid := "demo-proj"
+	reg := func(sid string, prof config.ModelBehaviorProfile, mutate func(*mcp.SessionState)) {
+		t.Helper()
+		st := &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sid,
+				PrimaryProjectID: &pid,
+				WorktreePath:     wt,
+				Mode:             "act",
+				EditStrategyMode: prof.EditStrategy.Mode,
+			},
+			Profile:     prof,
+			TurnSeq:     1,
+			Interactive: true,
+		}
+		if mutate != nil {
+			mutate(st)
+		}
+		if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+
+	reg("orch-act", orchProf, nil)
+	reg("orch-ro-prof", orchROProf, nil)
+	reg("orch-ro-pol", orchProf, func(st *mcp.SessionState) { st.Policy.EditStrategyMode = edit.ModeReadOnly })
+	reg("orch-ask", orchProf, func(st *mcp.SessionState) { st.Policy.Mode = "ask_plan" })
+	reg("orch-flow-worker", orchProf, func(st *mcp.SessionState) { st.IsFlowWorker = true })
+	reg("orch-swarm-worker", orchProf, func(st *mcp.SessionState) { st.IsSwarmWorker = true; st.SwarmIsolationMode = "blind" })
+	reg("orch-side", orchProf, func(st *mcp.SessionState) { st.IsSideSession = true; st.ParentSessionID = "orch-act" })
+	reg("orch-ephemeral", orchProf, func(st *mcp.SessionState) { st.EphemeralNoSessionRow = true })
+	reg("orch-noninteractive", orchProf, func(st *mcp.SessionState) { st.Interactive = false })
+	reg("orch-locked", orchProf, func(st *mcp.SessionState) { st.Policy.ConsecutiveGateFailures = 3 })
+	reg("orch-replan", orchProf, func(st *mcp.SessionState) { st.Policy.ReplanRequired = true })
+	reg("std-ephemeral", stdProf, func(st *mcp.SessionState) { st.EphemeralNoSessionRow = true })
+
+	// Runtime negatives first: verify zero side effects across every denied session class and IDOR.
+	deniedDispatches := []struct {
+		sid      string
+		label    string
+		args     map[string]any
+		wantText string
+	}{
+		{"orch-ro-prof", "read_only profile", map[string]any{"linked_project_ids": []string{"linked-a"}}, "disabled for read-only session"},
+		{"orch-ro-pol", "read_only policy", map[string]any{"linked_project_ids": []string{"linked-a"}}, policy.ErrReadOnlyMode.Error()},
+		{"orch-ask", "ask_plan mode", map[string]any{"linked_project_ids": []string{"linked-a"}}, policy.ErrReadOnlyMode.Error()},
+		{"orch-flow-worker", "IsFlowWorker", map[string]any{"linked_project_ids": []string{"linked-a"}}, "disabled for flow worker"},
+		{"orch-swarm-worker", "IsSwarmWorker", map[string]any{"linked_project_ids": []string{"linked-a"}}, "disabled for swarm worker"},
+		{"orch-side", "IsSideSession", map[string]any{"linked_project_ids": []string{"linked-a"}}, "disabled for read-only side session"},
+		{"orch-ephemeral", "EphemeralNoSessionRow", map[string]any{"linked_project_ids": []string{"linked-a"}}, "disabled for ephemeral session"},
+		{"orch-noninteractive", "!Interactive", map[string]any{"linked_project_ids": []string{"linked-a"}}, "workspace admin mutations require an interactive session"},
+		{"orch-locked", "3-strike hard lock", map[string]any{"linked_project_ids": []string{"linked-a"}}, policy.ErrEditHardLocked.Error()},
+		{"orch-replan", "ReplanRequired", map[string]any{"linked_project_ids": []string{"linked-a"}}, policy.ErrReplanRequired.Error()},
+		{"orch-act", "cross-session IDOR", map[string]any{"session_id": "foreign-session", "linked_project_ids": []string{"linked-a"}}, "ace_session_projects_set: cannot modify another session's projects"},
+	}
+	for _, tc := range deniedDispatches {
+		res := callMCPToolRPC(t, srv, tc.sid, "ace_session_projects_set", tc.args)
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, tc.wantText) {
+			t.Fatalf("%s: ace_session_projects_set = %+v, want error containing %q", tc.label, res, tc.wantText)
+		}
+	}
+	// Defense-in-depth check: checkWorkspaceAdminMutation directly rejects EphemeralNoSessionRow
+	// on standard-preset mutating admin tools that are not filtered by isToolAllowedInContext.
+	if res := callMCPToolRPC(t, srv, "std-ephemeral", "ace_settings_update", map[string]any{"theme": "tokyo-night"}); !res.IsError ||
+		len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "workspace admin mutations are denied for ephemeral sessions") {
+		t.Fatalf("std-ephemeral ace_settings_update = %+v, want ephemeral denial from checkWorkspaceAdminMutation", res)
+	}
+	if admin.totalMutatingCalls() != 0 {
+		t.Fatalf("denied ace_session_projects_set/admin dispatches caused %d mutating calls, want 0", admin.totalMutatingCalls())
+	}
+
+	// Positive dispatch: interactive act orchestrator succeeds with implicit self and explicit self session_id.
+	if res := callMCPToolRPC(t, srv, "orch-act", "ace_session_projects_set", map[string]any{
+		"linked_project_ids": []string{"linked-a", "linked-b"},
+	}); res.IsError {
+		t.Fatalf("orchestrator interactive act ace_session_projects_set failed: %+v", res)
+	}
+	if admin.setSessionProjectsCalls.Load() != 1 {
+		t.Fatalf("setSessionProjectsCalls = %d, want 1", admin.setSessionProjectsCalls.Load())
+	}
+	got := admin.lastSessionProject
+	if got.CallerSessionID != "orch-act" || got.TargetSessionID != "orch-act" ||
+		got.HasPrimary || got.PrimaryProjectID != nil ||
+		!got.HasLinked || !slices.Equal(got.LinkedProjectIDs, []string{"linked-a", "linked-b"}) {
+		t.Fatalf("unexpected linked-only request: %+v", got)
+	}
+
+	if res := callMCPToolRPC(t, srv, "orch-act", "ace_session_projects_set", map[string]any{
+		"session_id":         "orch-act",
+		"primary_project_id": "demo-proj",
+		"linked_project_ids": []string{},
+	}); res.IsError {
+		t.Fatalf("orchestrator explicit self ace_session_projects_set failed: %+v", res)
+	}
+	if admin.setSessionProjectsCalls.Load() != 2 {
+		t.Fatalf("setSessionProjectsCalls = %d, want 2", admin.setSessionProjectsCalls.Load())
+	}
+	got = admin.lastSessionProject
+	if got.CallerSessionID != "orch-act" || got.TargetSessionID != "orch-act" ||
+		!got.HasPrimary || got.PrimaryProjectID == nil || *got.PrimaryProjectID != "demo-proj" ||
+		!got.HasLinked || len(got.LinkedProjectIDs) != 0 {
+		t.Fatalf("unexpected explicit-self request: %+v", got)
 	}
 }
 

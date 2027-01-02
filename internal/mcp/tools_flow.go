@@ -162,26 +162,21 @@ type FlowController interface {
 }
 
 // isOrchestratorPreset reports whether profile's tool preset exposes the orchestration
-// surface: the 7 Flow tools, the 5 coordinator Swarm tools, and the per-turn plan-swarm
-// gate. "standard" and the empty default keep the full set; "orchestrator" exposes the
-// same orchestration surface without the workspace-admin tools.
+// surface: the 7 Flow tools, the 5 coordinator Swarm tools, session-scoped
+// ace_session_projects_set, and the per-turn plan-swarm gate. "standard" (including empty
+// or unrecognized presets) keeps the full set; "orchestrator" exposes the same
+// orchestration surface without the 7 remaining workspace-admin tools.
 func isOrchestratorPreset(profile config.ModelBehaviorProfile) bool {
-	preset := profile.ToolPreset.Preset
-	if preset == "" {
-		preset = "standard"
-	}
+	preset := normalizedToolPreset(profile)
 	return preset == "standard" || preset == "orchestrator"
 }
 
-// isWorkspaceAdminPreset reports whether profile's tool preset exposes the 8 workspace
-// admin tools (ace_project_*, ace_settings_*, ace_session_projects_set). Only "standard"
-// (and the empty default) does; "orchestrator" and "coding" omit them.
+// isWorkspaceAdminPreset reports whether profile's tool preset exposes the 7 remaining
+// workspace admin tools (ace_project_* x5, ace_settings_* x2). Only "standard" (including
+// empty or unrecognized presets) does; "orchestrator" (which still exposes session-scoped
+// ace_session_projects_set), "coding", and "minimal" omit them.
 func isWorkspaceAdminPreset(profile config.ModelBehaviorProfile) bool {
-	preset := profile.ToolPreset.Preset
-	if preset == "" {
-		preset = "standard"
-	}
-	return preset == "standard"
+	return normalizedToolPreset(profile) == "standard"
 }
 
 func flowNodesInputSchema() map[string]any {
