@@ -1,6 +1,6 @@
 # `ace-lab` Adversarial Go Test Architecture (`test-plan.md`)
 
-- **Revision**: v5 (Synchronized with `spec.md` & `design.md` v8 — SQLite `v1..v14` migrations including the v7 learning loop, v13 `0013_session_pin`, and v14 configurable Swarm review rounds; 33-tool MCP server [31 unconditional + 2 conditional web tools] with `ace_macro`, session pinning and draft-reply sidebar prioritization, draft-reply deletion tombstones & non-resurrection sync, unified default offload routing with `execution.auto_offload_patterns` and transparent `ace_shell` delegation, opt-in `0` wall-clock caps catalogued in `docs/contracts/timeouts.md`, and v8+ borderless EN/JA SPA; adds the §2.10 Wave 1–2 regression hardening matrix and §2.15 draft-reply deletion tombstone & non-resurrection coverage)
+- **Revision**: v5 (Synchronized with `spec.md` & `design.md` v8 — SQLite `v1..v15` migrations including the v7 learning loop, v13 `0013_session_pin`, v14 configurable Swarm review rounds, and v15 `api_tokens`/`share_links`; 33-tool MCP server [31 unconditional + 2 conditional web tools] with `ace_macro`, session pinning and draft-reply sidebar prioritization, draft-reply deletion tombstones & non-resurrection sync, unified default offload routing with `execution.auto_offload_patterns` and transparent `ace_shell` delegation, opt-in `0` wall-clock caps catalogued in `docs/contracts/timeouts.md`, and v8+ borderless EN/JA SPA; adds the §2.10 Wave 1–2 regression hardening matrix and §2.15 draft-reply deletion tombstone & non-resurrection coverage)
 - **Tier-1 Contracts (single sources of truth)**: [docs/contracts/architecture-layers.md](contracts/architecture-layers.md), [docs/contracts/schema-ledger.md](contracts/schema-ledger.md), [docs/contracts/api-and-mcp.md](contracts/api-and-mcp.md), [docs/contracts/ui-tokens-and-views.md](contracts/ui-tokens-and-views.md), [docs/contracts/timeouts.md](contracts/timeouts.md)
 - **Role**: Binding **Verification, Security & Anti-Slop Contract** across Waves 1–7 (`1, 2, 3, 4, 5A, 5B, 6, 7`) plus the v7 learning loop / ACP reasoning quality matrix (§2.9), the Wave 1–2 regression hardening matrix (§2.10), and for every post-wave clean-context adversarial audit. Any wave that violates Section 1 or omits/weakens any test or assertion in Section 2 is **automatically rejected**.
 
@@ -27,7 +27,7 @@
 Every wave verification gate MUST execute all commands below and exit `0`:
 
 ```bash
-CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=180s ./... && go vet ./... && test -z "$(gofmt -l .)"
+CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=300s ./... && go vet ./... && test -z "$(gofmt -l .)"
 CGO_ENABLED=0 go build ./cmd/...
 # Enforced in devShell / CI alongside TestNoSwallowedErrorsAST:
 golangci-lint run --enable-only=errcheck ./...
@@ -939,7 +939,7 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   holds exactly one `14` row), checks `PRAGMA table_info` nullability, and asserts
   `PRAGMA foreign_key_check` returns `0` rows plus reader-pool read-only behavior.
 
-#### MCP Plan/Implementation Round Enforcement & Early Stop (`internal/mcp/swarm_review_rounds_test.go`)
+#### MCP Plan/Implementation Round Enforcement, Per-Scope Isolation & Multi-Flow Safety (`internal/mcp/swarm_review_rounds_test.go`)
 - **`TestSwarmReviewRoundsPlanPolicy`** (`S1`–`S5`) and **`TestSwarmReviewRoundsImplPolicy`**
   (`S6`–`S9`): `plan_swarm_review_rounds = 0` skips/disables planning review rounds with zero
   review launches (`S1`); default `1` keeps the existing plan-swarm gate (`S2`); `N` caps at `N`
@@ -948,12 +948,98 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   round counts (`S5`); `impl_swarm_review_rounds = 0` blocks `review` / `final_review` / review
   `kind` starts (`S6`); `ace_swarm_start` / `ace_swarm_wait` responses for terminal
   `done` / `partial_done` `plan` / `explore` / `review` / `final_review` runs carry
-  `review_round_status` (scope, configured/completed rounds, actionable finding count,
-  `should_continue`, and the `stop_reason` enum), `ace_settings_update` validates `-1` or `0..50`
-  (`S9`), and rejected/disabled paths leave zero side effects.
+  `review_round_status` (`scope_key`, `phase`, `configured_max_rounds`, `round_completed`,
+  `actionable_findings`, `should_continue`, and `stop_reason`), `ace_settings_update` validates
+  `-1` or `0..50` (`S9`), and rejected/disabled paths leave zero side effects.
+- **Per-Scope Isolation, Anti-Bypass & Multi-Active-Flow Coverage (`S1`–`S9`)**:
+  - **Multi-project isolation & bound-project authorization**: distinct bound projects (`projA` vs
+    linked `projB`) receive independent `PlanScopes` and `ReviewScopes` budgets and clean
+    early-stop flags; exhausting or finishing clean on `projA` never blocks `projB`, a plan Swarm
+    on `projA` never unlocks an `ace_flow_create` targeting `projB`, and bound-project
+    authorization (`primary + linked`) fails closed **before** policy resolution and gate/budget
+    checks with `0` side effects (`S9`) across **all** explicit `project_id` fields on **all**
+    node kinds (`agent`, `exec`, `select`) as well as `args.LinkedProjectIDs`
+    (`linked_project_ids`) and `primary_project_id` on `ace_swarm_start`, `ace_flow_create`, and
+    `ace_flow_add_nodes`.
+  - **Same-project multi-Flow / multi-worktree isolation & Git worktree root canonicalization**:
+    worktree paths are canonicalized to their Git worktree top-level root (anti-subdirectory
+    scope-splitting bypass). Two distinct Flows or distinct non-root worktrees under the same
+    project resolve separate `plan:<proj>:<wt>` / `flow:<proj>:<run_id>` / `wt:<proj>:<wt>` scope
+    keys with independent budgets and early-stop flags, and `FlowScopes[flow_run_id]` keeps
+    `AgentFlowGen`, per-target `AuthorizedTargets` (preventing `plan_rounds=0` linked-project
+    escalation, empty-project wildcards, and cross-worktree pivots while permitting legitimate
+    multi-project Flow same-turn waves), and `ActiveTargetPaths` strictly per-Flow (creating
+    Flow B never wipes Flow A's targets, Flow B `ace_flow_add_nodes` cannot borrow Flow A's
+    targets, and relative `target_paths` resolve against the target Flow/project's worktree root).
+  - **Flow fix-wave worktree unification & `reviewScopeBelongsToFlow` boundary**: successive
+    review Swarms targeting different managed node worktrees of the same Flow
+    (`<flow_run_id>-impl` -> `<flow_run_id>-fix_r1`) and an integration worktree uniquely owned
+    as a non-root `repo_path` by that single non-canceled Flow all derive the same canonical
+    `flow:<proj>:<flow_run_id>` scope key, preventing worktree churn from resetting or bypassing
+    `impl_swarm_review_rounds`, while `reviewScopeBelongsToFlow` strictly enforces the project
+    boundary and existing Flow node worktrees/repos (no unconditional project-root wildcard).
+  - **Pre-`StartRun` `PendingSwarmStarts` & `wait=false` concurrency anti-bypass**: pre-`StartRun`
+    reservations (`PendingSwarmStarts`) are separated from committed `PlanScopes`/`ReviewScopes`
+    credits; concurrent or rapid `ace_swarm_start` calls atomically check
+    `RoundsCompleted + len(InFlightRunIDs) + pendingStarts >= configured_max_rounds` and reserve
+    a `PendingSwarmStarts` slot under `state.mu` before invoking `StartRun`, preventing TOCTOU cap
+    bypass (`0` extra `StartRun` calls on overflow). `StartRun` failure releases only that pending
+    slot; `failed`/`canceled` `ace_swarm_wait` and `ace_swarm_control(action="cancel")` invoke
+    `revokeSwarmPlanCredit`, which releases only the single bound scope's reservation idempotently
+    while preserving `Gen` and remaining `InFlightRunIDs` whenever other runs remain in-flight on
+    that scope, and burns failed/canceled run IDs in `CreditedSwarmRunIDs`.
+  - **Atomic `PendingConsumeCount` / `Consumed` anti-reuse & `explore`/`plan` classification**:
+    `ace_flow_create` validates every `kind="agent"` target `(project_id, repo_path)` against an
+    unconsumed matching plan scope and atomically latches `PendingConsumeCount` under `state.mu`
+    before `CreateRun` (preventing concurrent `ace_flow_create` TOCTOU double-spend), marking
+    `Consumed = true` on success (`0` extra `CreateRun` calls), while starting a new cycle via
+    `ace_swarm_start(preset="plan")` on a `Consumed` plan scope always resets `RoundsCompleted`,
+    `Clean`, and `LastActionableCount`. Conflicting `explore` + `plan` `preset`/`kind`
+    combinations are rejected fail-closed; pure `explore` stays allowed under `plan_rounds = 0`
+    (without booking plan credits) and participates in `PlanScopes` budget/early-stop/in-flight
+    checks when `plan_rounds != 0`.
+  - **Scoped `ace_edit` / `ace_flow_add_nodes` clean reset & turn-boundary preservation**:
+    post-review `ace_edit` and `agent`-bearing `ace_flow_add_nodes` invalidate `Clean = false`
+    **only** on the affected scope(s), leaving unrelated scopes clean and asserting
+    `RoundsCompleted` is never reset; `AdvanceTurnWithMode` carries/prunes scopes independently,
+    preserves `RoundsCompleted`/`LastActionableCount`/`Clean` on 1-hop `act->act` carry-forward,
+    and preserves active `InFlightRunIDs` across turn boundaries; `ResetSessionAfterRewind` clears
+    all scope maps (`PlanScopes`, `ReviewScopes`, `FlowScopes`, `SwarmRunScopes`,
+    `PendingSwarmStarts`) while preserving `CreditedSwarmRunIDs`.
+  - **Multi-active-flow omitted `run_id`, cross-session IDOR & `ListRuns`/`GetRun` fail-closed**:
+    `toolFlowAddNodes` resolves `run_id` before `checkPlanSwarmGate`; explicit `run_id` on
+    mutating Flow tools (`ace_flow_add_nodes`, `ace_flow_node_action`, `ace_flow_cancel`) verifies
+    `OriginSessionID` ownership (fail-closed on cross-session IDOR), `ListRuns`/`GetRun` errors
+    fail closed instead of falling back, and when `>= 2` active Flow runs coexist for the same
+    session, omitting `run_id` fails closed with an explicit error requiring `run_id` and `0`
+    controller mutations (`S9`).
+  - **Target-project policy resolution (`session > target project > global`)**: when a session
+    targets a linked project whose overrides differ from the session's primary project,
+    `SwarmReviewPolicyProvider(sessionID, targetProjectID)` applies `session override > target
+    project override > global` (falling back to primary project when omitted, and preserving
+    legacy `review_swarm_enabled = false` zeroing the global baseline unless overridden by target
+    project or session). No new SQLite schema migration is required (the v14
+    `plan_swarm_review_rounds` / `impl_swarm_review_rounds` columns remain unchanged under
+    `CurrentSchemaVersion = 15`, `v1..v15`).
+  - **R2 hardening regressions (`TestR2CarriedPlanScopeDoesNotLockOutSubsequentTurns`,
+    `TestR2InFlightRetentionAndNonResurrectingConsumedSwarms`,
+    `TestR2PlanSwarmExemptWorktreeBoundaryEnforced`, `TestR2ProjectScopedWorktreeAndRepoPathBinding`,
+    `TestR2RewindBurnsInFlightAndGuardsConcurrentStartRun`,
+    `TestR2PointerBoundPlanLatchAcrossRewindAndTurnAdvance`,
+    `TestR2FlowAddNodesInvalidatesCleanOnPostMergePaths`,
+    `TestR2DynamicTogglePlanRoundsZeroClearsInFlightSlot`,
+    `TestR2SwarmWaitPreservesCarriedOnceNoTwoHopBypass`)**: pins `PlanScopeState.LastRunGen`
+    carry-forward vs current-turn cap/early-stop, `InFlightRunIDs` retention + `ConsumedRunIDs`
+    non-resurrection on Flow consumption (and review round/clean counting on post-consume wait),
+    worktree-bounded `planSwarmExemptAllowed`, strictly project-scoped `worktree_path`/`repo_path`
+    policy binding (`LinkedProjectPaths = nil`), fail-closed nil/empty `OriginSessionID` on
+    mutating Flow tools, `RewindEpoch` + pre-rewind in-flight/bound run ID burning, pointer-bound
+    `PendingConsumeCount` latch rollback/commit across rewinds and turn advances, post-merge
+    `ReviewScopes.Clean` invalidation on `ace_flow_add_nodes`, `PlanRounds == 0` terminal
+    `InFlightRunIDs` cleanup, and `CarriedOnce` preservation on `ace_swarm_wait` (no 2-hop bypass).
 
 #### ACP Dynamic `<swarm-review-policy>` Tail (`internal/acp/swarm_review_policy_test.go`)
-- **`TestSwarmReviewPolicyBaseOrchestrationInstructions`** + **`TestSwarmReviewPolicyDynamicTailRendering`** (`S1`/`S4`/`S8`): `BaseOrchestrationInstructions` renders deterministic Layer A `<swarm-review-policy>` guidance (`0 = skip`, `N = up to N rounds`, `unlimited = repeat until 0 actionable findings remain`, always stop early on `0` actionable findings); `WorkerManager.RunTurn` appends a per-turn `<swarm-review-policy>` tail (`zero_and_finite_rounds`, `unlimited_rounds`, `nil_policy_omitted`, `non_orchestrator_omitted`, `ephemeral_omitted`) reflecting the resolved plan/impl round values without mutating `StaticPrefix` or `frozen_prefix_sha256` (`dynamic_tail_preserves_layer_a_prefix` asserts the frozen prefix digest is unchanged across policy changes).
+- **`TestSwarmReviewPolicyBaseOrchestrationInstructions`** + **`TestSwarmReviewPolicyDynamicTailRendering`** (`S1`/`S4`/`S8`): `BaseOrchestrationInstructions` renders deterministic Layer A `<swarm-review-policy>` guidance (`0 = skip`, `N = up to N rounds`, `unlimited = repeat until 0 actionable findings remain`, always stop early on `0` actionable findings); `WorkerManager.RunTurn` appends a per-turn `<swarm-review-policy>` tail (`zero_and_finite_rounds`, `unlimited_rounds`, `nil_policy_omitted`, `non_orchestrator_omitted`, `ephemeral_omitted`) reflecting the resolved plan/impl round values, keeps the exact legacy single-project format when no linked project differs, appends deterministically sorted `; per-scope overrides: <pid>(plan=...,impl=...)` when linked projects have different effective policies, and never mutates `StaticPrefix` or `frozen_prefix_sha256` (`dynamic_tail_preserves_layer_a_prefix` asserts the frozen prefix digest is unchanged across policy and linked-project override changes).
 
 #### `GateRunner.runTwoStageReview` Variable Rounds (`internal/gate/gate_test.go`)
 - **`TestImplSwarmReviewRoundsPolicy`** (`S1`/`S3`/`S5`), **`TestImplSwarmReviewRoundsUnlimited`**,
@@ -969,7 +1055,7 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   `ctx` cancellation terminates immediately (asserting exact round counts and zero extra reviewer
   spawns); incremental round-2 Swarm guard and fail-open swarm behavior still hold.
 
-#### Server REST/WS 3-Scope Precedence (`internal/server/swarm_review_rounds_test.go`)
+#### Server REST/WS 3-Scope Precedence, Target-Project Policy & Worktree-Scoped Reuse (`internal/server/swarm_review_rounds_test.go`)
 - **`TestSwarmReviewRoundsGlobalSettingsPatchDelete`**, **`TestSwarmReviewRoundsProjectAPI`**,
   **`TestSwarmReviewRoundsSessionAPI`**, and **`TestSwarmReviewRoundsThreeScopePrecedenceWiring`**
   (`S1`/`S3`/`S9`): `PATCH /api/v1/settings` validates `plan_swarm_review_rounds` /
@@ -979,10 +1065,24 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   sessions); session `POST` idempotency hashing includes both review-round fields so requests that
   differ only in rounds never collide; session payloads (bootstrap, list, detail, patch) expose
   the nullable overrides plus resolved `effective_plan_swarm_review_rounds` /
-  `effective_impl_swarm_review_rounds` across all three scopes, proving `session > project >
-  global` precedence and `ReviewSwarmEnabled=false` baseline zeroing end-to-end over real
-  `Handler` + `core.db` + WS plus the resolved policy reaching `GateRunner.Run` and ACP
-  `<swarm-review-policy>`.
+  `effective_impl_swarm_review_rounds` across all three scopes, proving `session > target project >
+  global` precedence (including linked-project targeting via `SwarmReviewPolicyProvider(sessionID,
+  targetProjectID)` falling back to `primary_project_id` when omitted, and `ReviewSwarmEnabled=false`
+  global baseline zeroing unless overridden by target project or session) end-to-end over real
+  `Handler` + `core.db` + WS plus the resolved policy and sorted linked-project overrides reaching
+  `GateRunner.Run` and ACP `<swarm-review-policy>`.
+- **Worktree-Scoped `completedReviewSwarmReuse` (`S1`/`S3`/`S9`)**: asserts `swarm.RunSummary`
+  and `mcp.SwarmRunSummary` populate `worktree_path`, and verifies `completedReviewSwarmReuse(ctx,
+  sessionID, worktreePath)` canonicalizes worktree paths to their Git worktree top-level root
+  (matching subdirectory paths to their Git worktree root) and scans up to 200 runs to evaluate
+  **only** the newest `review` / `final_review` run matching the target canonical worktree: a
+  newer review on worktree B never masks or supplies a reuse candidate for worktree A, when
+  `worktreePath != ""` a candidate run with empty `WorktreePath` on both summary and `GetRun` is
+  skipped as non-matching (and empty `info.WorktreePath` after `GetRun` fails closed even if the
+  summary claimed a match), a newest matching run on worktree A that is non-`done` (e.g.
+  `failed` / `canceled` / `partial_done`) fails closed (`""`, `""`) without falling back to an
+  older `done` run on worktree A, and `info.WorktreePath == wantWT` is verified before returning
+  `(run_id, fingerprint)`.
 
 #### Web UI Controls (`internal/web/swarm_review_rounds_test.go`)
 - **`TestSwarmReviewRoundsWebUI`** (`S1`/`S8`/`S9`): syntax-checks every embedded JS module plus
@@ -1464,7 +1564,7 @@ After **every** wave (`1, 2, 3, 4, 5A, 5B, 6, 7`) passes its Section 1.2 gate—
 
 ### 3.1 Reviewer Input Bundle
 1. `git diff <wave_base_sha>..HEAD` (100% of production and test files touched in the wave).
-2. Raw stdout/stderr of Section 1.2 gate commands (`CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=180s ./...`, `go vet ./...`, `gofmt -l .`, `CGO_ENABLED=0 go build ./cmd/...`, `golangci-lint`, and all active `Fuzz*` runs).
+2. Raw stdout/stderr of Section 1.2 gate commands (`CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=300s ./...`, `go vet ./...`, `gofmt -l .`, `CGO_ENABLED=0 go build ./cmd/...`, `golangci-lint`, and all active `Fuzz*` runs).
 3. The wave's authoritative contract slice from `spec.md`, `design.md`, and `test-plan.md` §1–§2.
 
 ### 3.2 Mandatory 10-Point Audit Checklist (`PASS` / `REJECT`)

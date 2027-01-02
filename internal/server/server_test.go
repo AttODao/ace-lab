@@ -16305,6 +16305,7 @@ func (r *stubSwarmRuntime) ListRuns(_ context.Context, activeOnly bool, originSe
 			ID:                info.ID,
 			OriginSessionID:   info.OriginSessionID,
 			PrimaryProjectID:  info.PrimaryProjectID,
+			WorktreePath:      info.WorktreePath,
 			Kind:              info.Kind,
 			Preset:            info.Preset,
 			IsolationMode:     info.IsolationMode,
@@ -20479,20 +20480,37 @@ func TestBootstrapAndProjectsExcludeFlowWorkerSessionsFromNeedsAttention(t *test
 // planSwarmCarryFlowControllerStub is a counting FlowController stub that proves how many
 // ace_flow_create / ace_flow_add_nodes calls actually reached the flow layer.
 type planSwarmCarryFlowControllerStub struct {
-	createCalls atomic.Int64
-	addCalls    atomic.Int64
+	createCalls     atomic.Int64
+	addCalls        atomic.Int64
+	mu              sync.Mutex
+	originSessionID string
 }
 
 var _ mcp.FlowController = (*planSwarmCarryFlowControllerStub)(nil)
 
+func (c *planSwarmCarryFlowControllerStub) originPtr() *string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.originSessionID == "" {
+		return nil
+	}
+	v := c.originSessionID
+	return &v
+}
+
 func (c *planSwarmCarryFlowControllerStub) CreateAndStart(_ context.Context, req mcp.FlowCreateRequest) (mcp.FlowRunInfo, error) {
 	c.createCalls.Add(1)
-	return mcp.FlowRunInfo{ID: "flow-run-carry-1", Title: req.Title, Status: "running"}, nil
+	if trimmed := strings.TrimSpace(req.OriginSessionID); trimmed != "" {
+		c.mu.Lock()
+		c.originSessionID = trimmed
+		c.mu.Unlock()
+	}
+	return mcp.FlowRunInfo{ID: "flow-run-carry-1", Title: req.Title, Status: "running", OriginSessionID: c.originPtr()}, nil
 }
 
 func (c *planSwarmCarryFlowControllerStub) AddNodes(_ context.Context, req mcp.FlowAddNodesRequest) (mcp.FlowRunInfo, error) {
 	c.addCalls.Add(1)
-	return mcp.FlowRunInfo{ID: req.RunID, Status: "running"}, nil
+	return mcp.FlowRunInfo{ID: req.RunID, Status: "running", OriginSessionID: c.originPtr()}, nil
 }
 
 func (c *planSwarmCarryFlowControllerStub) ListRuns(context.Context, bool, string) ([]mcp.FlowRunSummary, error) {
@@ -20500,11 +20518,11 @@ func (c *planSwarmCarryFlowControllerStub) ListRuns(context.Context, bool, strin
 }
 
 func (c *planSwarmCarryFlowControllerStub) GetRun(_ context.Context, runID string) (mcp.FlowRunInfo, error) {
-	return mcp.FlowRunInfo{ID: runID, Status: "running"}, nil
+	return mcp.FlowRunInfo{ID: runID, Status: "running", OriginSessionID: c.originPtr()}, nil
 }
 
 func (c *planSwarmCarryFlowControllerStub) WaitRun(_ context.Context, runID string, _ time.Duration, _ bool) (mcp.FlowRunInfo, error) {
-	return mcp.FlowRunInfo{ID: runID, Status: "completed"}, nil
+	return mcp.FlowRunInfo{ID: runID, Status: "completed", OriginSessionID: c.originPtr()}, nil
 }
 
 func (c *planSwarmCarryFlowControllerStub) NodeAction(context.Context, mcp.FlowNodeActionRequest) (mcp.FlowNodeActionResult, error) {
@@ -20514,6 +20532,9 @@ func (c *planSwarmCarryFlowControllerStub) NodeAction(context.Context, mcp.FlowN
 func (c *planSwarmCarryFlowControllerStub) CancelRun(context.Context, string) error { return nil }
 
 func (c *planSwarmCarryFlowControllerStub) ActiveRunForSession(context.Context, string) (string, error) {
+	if c.createCalls.Load() > 0 {
+		return "flow-run-carry-1", nil
+	}
 	return "", nil
 }
 
@@ -20531,11 +20552,15 @@ func (c *planSwarmCarrySwarmControllerStub) StartRun(_ context.Context, req mcp.
 	if kind == "" {
 		kind = strings.TrimSpace(req.Preset)
 	}
+	status := "running"
+	if req.Wait {
+		status = "done"
+	}
 	return mcp.SwarmRunInfo{
 		ID:      fmt.Sprintf("swarm-run-carry-%d", n),
 		Kind:    kind,
 		Preset:  strings.TrimSpace(req.Preset),
-		Status:  "running",
+		Status:  status,
 		Members: []mcp.SwarmMemberInfo{},
 	}, nil
 }

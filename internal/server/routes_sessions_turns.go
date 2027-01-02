@@ -2529,6 +2529,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			pol := s.ResolveSessionSwarmReviewPolicy(curRow.ID)
 			turnReq.SwarmReviewPolicy = &pol
+			turnReq.LinkedProjectSwarmReviewPolicies = s.resolveLinkedProjectSwarmReviewPolicies(curRow, pol)
 			res, terr := s.acp.RunTurn(turnCtx, turnReq)
 			nowUnix := s.clock.Now().Unix()
 			if terr != nil {
@@ -2679,6 +2680,54 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			curHashes = nextHashes
 		}
 	}()
+}
+
+// resolveLinkedProjectSwarmReviewPolicies resolves per-project Swarm review policies for
+// linked projects on row, returning only entries whose policy differs from basePolicy in
+// deterministic sorted ProjectID order.
+func (s *Server) resolveLinkedProjectSwarmReviewPolicies(row sessionRow, basePolicy config.SwarmReviewPolicy) []acp.ProjectSwarmReviewPolicy {
+	raw := strings.TrimSpace(row.LinkedProjectIDs)
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var linkedIDs []string
+	if err := json.Unmarshal([]byte(raw), &linkedIDs); err != nil || len(linkedIDs) == 0 {
+		return nil
+	}
+	primaryPID := ""
+	if row.PrimaryProjectID != nil {
+		primaryPID = strings.TrimSpace(*row.PrimaryProjectID)
+	}
+	seen := make(map[string]struct{}, len(linkedIDs))
+	if primaryPID != "" {
+		seen[primaryPID] = struct{}{}
+	}
+	var out []acp.ProjectSwarmReviewPolicy
+	for _, item := range linkedIDs {
+		lid := strings.TrimSpace(item)
+		if lid == "" {
+			continue
+		}
+		if _, dup := seen[lid]; dup {
+			continue
+		}
+		seen[lid] = struct{}{}
+		lpol := s.ResolveSessionSwarmReviewPolicyForProject(row.ID, lid)
+		if lpol == basePolicy {
+			continue
+		}
+		out = append(out, acp.ProjectSwarmReviewPolicy{
+			ProjectID: lid,
+			Policy:    lpol,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b acp.ProjectSwarmReviewPolicy) int {
+		return strings.Compare(a.ProjectID, b.ProjectID)
+	})
+	return out
 }
 
 // autoCompactTurn runs Layer 7 automatic in-place compaction governed by turnCtx: a user Stop

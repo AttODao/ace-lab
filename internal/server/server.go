@@ -515,7 +515,7 @@ func New(opts Options) (*Server, error) {
 		if err := s.mcp.SetParentContextProvider(s); err != nil {
 			s.reportErr(err)
 		}
-		s.mcp.SetSwarmReviewPolicyProvider(s.ResolveSessionSwarmReviewPolicy)
+		s.mcp.SetSwarmReviewPolicyProvider(s.ResolveSessionSwarmReviewPolicyForProject)
 	}
 	s.registerRoutes()
 	s.registerCompatRoutes()

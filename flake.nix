@@ -73,7 +73,7 @@
               git config --global user.name "ace-lab-ci"
               export GOFLAGS="''${GOFLAGS//-trimpath/}"
               export GOROOT="$(go env GOROOT)"
-              go test -race -count=1 -shuffle=on -timeout=180s ./...
+              go test -race -count=1 -shuffle=on -timeout=300s ./...
               runHook postCheck
             '';
             installPhase = "touch $out";

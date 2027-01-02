@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -424,93 +425,508 @@ func flowNodesHaveAgent(nodes []FlowNodeSpec) bool {
 	return false
 }
 
-// checkPlanSwarmGate enforces the per-turn plan-swarm freshness guard before a flow launch
-// that would spawn kind="agent" workers. It returns ("", false) when the launch is in scope
-// but allowed by this turn's own swarm credit (PlanSwarmGen, or AgentFlowGen /
-// ReviewSwarmGen for add_nodes), ("", true) when the launch is allowed strictly by the
-// bounded plan_swarm_exempt_max_files follow-up exemption, and a denial message otherwise,
-// always before any flow side effect happens. Callers MUST NOT grant per-turn agent-flow
-// credit when exempted is true, so a single bounded exempt wave can never escalate the rest
-// of the turn into unlimited ace_flow_add_nodes launches.
-func (s *Server) checkPlanSwarmGate(state *SessionState, toolName string, nodes []FlowNodeSpec, isAddNodes bool) (string, bool) {
-	if state == nil || s.swarmController() == nil {
-		return "", false
+type flowTargetScope struct {
+	projectID        string
+	canonRepoPath    string
+	canonProjectRoot string
+	exactPlanKey     string
+	projectPlanKey   string
+}
+
+func planScopeSatisfies(ps *PlanScopeState, turnGen, planRounds int) bool {
+	if ps == nil || ps.Consumed || ps.PendingConsumeCount > 0 || ps.Gen != turnGen {
+		return false
+	}
+	if strings.TrimSpace(ps.RunID) == "" && ps.RoundsCompleted == 0 {
+		return false
+	}
+	switch {
+	case planRounds == 1:
+		return true
+	case planRounds > 1:
+		return ps.Clean || ps.RoundsCompleted >= planRounds
+	case planRounds == config.SwarmReviewRoundsUnlimited:
+		return ps.Clean
+	default:
+		return false
+	}
+}
+
+func formatPlanGateDenial(toolName string, pol config.SwarmReviewPolicy, cand *PlanScopeState) string {
+	if cand != nil {
+		if pol.PlanRounds > 1 && !cand.Clean && cand.RoundsCompleted < pol.PlanRounds {
+			return fmt.Sprintf("%s: plan swarm review has completed %d/%d configured rounds with %d actionable findings; refine the plan and run another ace_swarm_start(preset=\"plan\" or preset=\"explore\") (stops early when 0 actionable findings remain)", toolName, cand.RoundsCompleted, pol.PlanRounds, cand.LastActionableCount)
+		}
+		if pol.PlanRounds == config.SwarmReviewRoundsUnlimited && !cand.Clean {
+			return fmt.Sprintf("%s: unlimited plan swarm review requires refining the plan and running another ace_swarm_start(preset=\"plan\" or preset=\"explore\") until 0 actionable findings remain", toolName)
+		}
+	}
+	return fmt.Sprintf("%s: run a read-only planning/exploration swarm via ace_swarm_start (preset=\"plan\" or preset=\"explore\") for this request before launching kind=\"agent\" implementation nodes", toolName)
+}
+
+// validateFlowNodeRepoPath binds an explicit node repo_path strictly to targetProjectID's
+// own root and managed worktrees (<DataDir>/worktrees/<targetProjectID>/...) using a
+// project-scoped policy context (LinkedProjectPaths = nil). Empty repo_path is allowed.
+func (s *Server) validateFlowNodeRepoPath(ctx context.Context, pctx policy.SessionContext, toolName, nodeID, targetProjectID, rawRepoPath string) string {
+	rp := strings.TrimSpace(rawRepoPath)
+	if rp == "" {
+		return ""
+	}
+	if s.policy == nil {
+		if rp != strings.TrimSpace(pctx.WorktreePath) {
+			return fmt.Sprintf("%s: node %q repo_path denied by policy: policy broker not configured", toolName, nodeID)
+		}
+		return ""
+	}
+	targetRoot := s.resolveProjectRootPath(ctx, pctx, targetProjectID)
+	if targetRoot == "" {
+		return fmt.Sprintf("%s: node %q repo_path denied by policy: root_path could not be resolved for project %q", toolName, nodeID, strings.TrimSpace(targetProjectID))
+	}
+	scopedPctx := projectScopedPolicyContext(pctx, targetProjectID, targetRoot)
+	checkTarget := rp
+	if !filepath.IsAbs(checkTarget) {
+		checkTarget = filepath.Join(targetRoot, checkTarget)
+	}
+	if err := s.policy.CheckPathAccess(scopedPctx, checkTarget, policy.AccessRead); err != nil {
+		return fmt.Sprintf("%s: node %q repo_path denied by policy: %v", toolName, nodeID, err)
+	}
+	if _, err := s.policy.ResolveCanonicalPath(targetRoot, rp); err != nil {
+		return fmt.Sprintf("%s: node %q repo_path denied by policy: %v", toolName, nodeID, err)
+	}
+	return ""
+}
+
+func (s *Server) collectFlowAgentTargets(ctx context.Context, pctx policy.SessionContext, defaultProjectID string, nodes []FlowNodeSpec) []flowTargetScope {
+	seen := make(map[string]bool)
+	var out []flowTargetScope
+	for _, n := range nodes {
+		if strings.ToLower(strings.TrimSpace(n.Kind)) != "agent" {
+			continue
+		}
+		pid := strings.TrimSpace(n.ProjectID)
+		if pid == "" {
+			pid = strings.TrimSpace(defaultProjectID)
+		}
+		if pid == "" && pctx.PrimaryProjectID != nil {
+			pid = strings.TrimSpace(*pctx.PrimaryProjectID)
+		}
+		canonRoot := s.resolveProjectRootPath(ctx, pctx, pid)
+		isCallerPrimary := pid == "" || (pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) == pid)
+		baseDir := canonRoot
+		if baseDir == "" && isCallerPrimary {
+			baseDir = strings.TrimSpace(pctx.WorktreePath)
+		}
+		canonRepo := canonRoot
+		if rp := strings.TrimSpace(n.RepoPath); rp != "" {
+			if s.policy != nil && baseDir != "" {
+				scopedPctx := projectScopedPolicyContext(pctx, pid, baseDir)
+				checkTarget := rp
+				if !filepath.IsAbs(checkTarget) {
+					checkTarget = filepath.Join(baseDir, checkTarget)
+				}
+				if err := s.policy.CheckPathAccess(scopedPctx, checkTarget, policy.AccessRead); err == nil {
+					canonRepo = resolveGitWorktreeRoot(s.canonicalizeScopePath(baseDir, rp))
+				}
+			} else if baseDir != "" {
+				canonRepo = resolveGitWorktreeRoot(s.canonicalizeScopePath(baseDir, rp))
+			}
+		}
+		dedupKey := pid + "\x00" + canonRepo
+		if seen[dedupKey] {
+			continue
+		}
+		seen[dedupKey] = true
+		out = append(out, flowTargetScope{
+			projectID:        pid,
+			canonRepoPath:    canonRepo,
+			canonProjectRoot: canonRoot,
+			exactPlanKey:     buildPlanScopeKey(pid, canonRepo, canonRoot),
+			projectPlanKey:   "plan:" + pid,
+		})
+	}
+	return out
+}
+
+func reviewScopeProjectID(scopeKey string, rs *ReviewScopeState) string {
+	if rs != nil {
+		if pid := strings.TrimSpace(rs.ProjectID); pid != "" {
+			return pid
+		}
+	}
+	if rest, ok := strings.CutPrefix(scopeKey, "flow:"); ok {
+		if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+			return strings.TrimSpace(rest[:idx])
+		}
+		return strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(scopeKey, "wt:"); ok {
+		if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+			return strings.TrimSpace(rest[:idx])
+		}
+		return strings.TrimSpace(rest)
+	}
+	return ""
+}
+
+func reviewScopeBelongsToFlow(scopeKey string, rs *ReviewScopeState, runID, targetProjectID string, existingFlowWorktrees, existingFlowRepos map[string]bool) bool {
+	if rs == nil {
+		return false
+	}
+	targetProj := strings.TrimSpace(targetProjectID)
+	scopeProj := reviewScopeProjectID(scopeKey, rs)
+	if targetProj != "" || scopeProj != "" {
+		if scopeProj != targetProj {
+			return false
+		}
+	}
+	runID = strings.TrimSpace(runID)
+	if runID != "" && strings.TrimSpace(rs.FlowRunID) != "" {
+		return strings.TrimSpace(rs.FlowRunID) == runID
+	}
+	if runID != "" && strings.HasPrefix(scopeKey, "flow:") {
+		return strings.HasSuffix(scopeKey, ":"+runID)
+	}
+	rest, ok := strings.CutPrefix(scopeKey, "wt:")
+	if !ok {
+		return false
+	}
+	scopeWT := ""
+	if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+		scopeWT = rest[idx+1:]
+	}
+	wt := resolveGitWorktreeRoot(rs.WorktreePath)
+	if wt == "" {
+		wt = resolveGitWorktreeRoot(scopeWT)
+	}
+	if wt == "" {
+		return false
+	}
+	return existingFlowWorktrees[wt] || existingFlowRepos[wt]
+}
+
+// planConsumeLatch binds a PendingConsumeCount latch to the exact *PlanScopeState pointer
+// and snapshots its active run IDs at gate-check time so rollbacks and commits never mutate
+// a brand-new post-turn or post-rewind *PlanScopeState at the same map key.
+type planConsumeLatch struct {
+	scopeKey    string
+	scope       *PlanScopeState
+	runID       string
+	inFlightIDs []string
+}
+
+type reviewConsumeSnap struct {
+	scopeKey    string
+	scope       *ReviewScopeState
+	runID       string
+	inFlightIDs []string
+}
+
+func latchPlanScopeLocked(scopeKey string, ps *PlanScopeState) planConsumeLatch {
+	ps.PendingConsumeCount++
+	var inFlight []string
+	if len(ps.InFlightRunIDs) > 0 {
+		inFlight = make([]string, 0, len(ps.InFlightRunIDs))
+		for id := range ps.InFlightRunIDs {
+			inFlight = append(inFlight, id)
+		}
+	}
+	return planConsumeLatch{
+		scopeKey:    scopeKey,
+		scope:       ps,
+		runID:       strings.TrimSpace(ps.RunID),
+		inFlightIDs: inFlight,
+	}
+}
+
+func snapshotReviewScopeLocked(scopeKey string, rs *ReviewScopeState) reviewConsumeSnap {
+	var inFlight []string
+	if len(rs.InFlightRunIDs) > 0 {
+		inFlight = make([]string, 0, len(rs.InFlightRunIDs))
+		for id := range rs.InFlightRunIDs {
+			inFlight = append(inFlight, id)
+		}
+	}
+	return reviewConsumeSnap{
+		scopeKey:    scopeKey,
+		scope:       rs,
+		runID:       strings.TrimSpace(rs.RunID),
+		inFlightIDs: inFlight,
+	}
+}
+
+func releasePlanConsumeLatch(state *SessionState, latches []planConsumeLatch) {
+	if state == nil || len(latches) == 0 {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, l := range latches {
+		if l.scope != nil && l.scope.PendingConsumeCount > 0 {
+			l.scope.PendingConsumeCount--
+		}
+	}
+}
+
+// checkPlanSwarmGateForCreate atomically enforces the per-target plan-swarm freshness guard
+// before ace_flow_create spawns kind="agent" workers. Every distinct (projectID, canonRepoPath)
+// target must be either exempt (plan_rounds=0) or backed by an unconsumed, unlatched
+// PlanScopeState matching exact "plan:<proj>:<canonRepoPath>" or project-wide "plan:<proj>".
+// On success, it atomically increments PendingConsumeCount on all matched *PlanScopeState
+// pointers under one state.mu acquisition and returns the snapshotted gateTurnGen and gateRewindEpoch.
+func (s *Server) checkPlanSwarmGateForCreate(ctx context.Context, state *SessionState, pctx policy.SessionContext, toolName, defaultProjectID string, nodes []FlowNodeSpec) (string, []planConsumeLatch, int, uint64) {
+	if state == nil {
+		return "", nil, 0, 0
 	}
 	state.mu.Lock()
 	ephemeral := state.EphemeralNoSessionRow
 	profile := state.Profile
 	sessionID := state.Policy.SessionID
+	rewindEpoch := state.RewindEpoch
 	state.mu.Unlock()
-	if ephemeral || !isOrchestratorPreset(profile) {
-		return "", false
+	if s.swarmController() == nil || ephemeral || !isOrchestratorPreset(profile) || !flowNodesHaveAgent(nodes) {
+		return "", nil, 0, rewindEpoch
 	}
-	if !flowNodesHaveAgent(nodes) {
-		return "", false
+	targets := s.collectFlowAgentTargets(ctx, pctx, defaultProjectID, nodes)
+	pols := make([]config.SwarmReviewPolicy, len(targets))
+	for i, tgt := range targets {
+		pols[i] = s.resolveSwarmReviewPolicy(sessionID, tgt.projectID)
 	}
-	pol := s.resolveSwarmReviewPolicy(sessionID)
-	if pol.PlanRounds == 0 {
-		return "", false
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	turnGen := state.ensureTurnGenLocked()
+	gateRewindEpoch := state.RewindEpoch
+	matchedKeys := make([]string, 0, len(targets))
+	matchedSet := make(map[string]bool)
+	for i, tgt := range targets {
+		pol := pols[i]
+		if pol.PlanRounds == 0 {
+			continue
+		}
+		psExact := state.PlanScopes[tgt.exactPlanKey]
+		var psProj *PlanScopeState
+		if tgt.exactPlanKey != tgt.projectPlanKey {
+			psProj = state.PlanScopes[tgt.projectPlanKey]
+		}
+		var matchedKey string
+		switch {
+		case planScopeSatisfies(psExact, turnGen, pol.PlanRounds):
+			matchedKey = tgt.exactPlanKey
+		case planScopeSatisfies(psProj, turnGen, pol.PlanRounds):
+			matchedKey = tgt.projectPlanKey
+		default:
+			var cand *PlanScopeState
+			if psExact != nil && !psExact.Consumed && psExact.PendingConsumeCount == 0 && psExact.Gen == turnGen {
+				cand = psExact
+			} else if psProj != nil && !psProj.Consumed && psProj.PendingConsumeCount == 0 && psProj.Gen == turnGen {
+				cand = psProj
+			}
+			return formatPlanGateDenial(toolName, pol, cand), nil, 0, gateRewindEpoch
+		}
+		if matchedKey != "" && !matchedSet[matchedKey] {
+			matchedSet[matchedKey] = true
+			matchedKeys = append(matchedKeys, matchedKey)
+		}
+	}
+	latches := make([]planConsumeLatch, 0, len(matchedKeys))
+	for _, pk := range matchedKeys {
+		if ps := state.PlanScopes[pk]; ps != nil {
+			latches = append(latches, latchPlanScopeLocked(pk, ps))
+		}
+	}
+	return "", latches, turnGen, gateRewindEpoch
+}
+
+type addNodesGateResult struct {
+	denyMsg           string
+	exempted          bool
+	matchedPlanLatch  []planConsumeLatch
+	matchedReviews    []reviewConsumeSnap
+	authorizedTargets map[string]int
+	gateTurnGen       int
+	gateRewindEpoch   uint64
+}
+
+// checkPlanSwarmGateForAddNodes enforces the per-target plan/review/flow gate for
+// ace_flow_add_nodes against the specific target runID.
+func (s *Server) checkPlanSwarmGateForAddNodes(
+	ctx context.Context,
+	state *SessionState,
+	pctx policy.SessionContext,
+	toolName, runID, flowProjectID string,
+	existingFlowWorktrees, existingFlowRepos map[string]bool,
+	nodes []FlowNodeSpec,
+) addNodesGateResult {
+	if state == nil {
+		return addNodesGateResult{}
 	}
 	state.mu.Lock()
+	ephemeral := state.EphemeralNoSessionRow
+	profile := state.Profile
+	sessionID := state.Policy.SessionID
+	rewindEpoch := state.RewindEpoch
+	state.mu.Unlock()
+	if s.swarmController() == nil || ephemeral || !isOrchestratorPreset(profile) || !flowNodesHaveAgent(nodes) {
+		return addNodesGateResult{gateRewindEpoch: rewindEpoch}
+	}
+	targets := s.collectFlowAgentTargets(ctx, pctx, flowProjectID, nodes)
+	pols := make([]config.SwarmReviewPolicy, len(targets))
+	for i, tgt := range targets {
+		pols[i] = s.resolveSwarmReviewPolicy(sessionID, tgt.projectID)
+	}
+
+	matchedPlanSet := make(map[string]bool)
+	matchedReviewSet := make(map[string]bool)
+	var matchedPlanKeys []string
+	var matchedReviewKeys []string
+	authTargets := make(map[string]int)
+	var firstDeny string
+
+	state.mu.Lock()
 	turnGen := state.ensureTurnGenLocked()
-	planGen := state.PlanSwarmGen
-	planClean := state.PlanSwarmClean
-	planRoundsCompleted := state.PlanSwarmRoundsCompleted
-	planLastActionable := state.PlanSwarmLastActionableCount
-	agentGen := state.AgentFlowGen
-	reviewGen := state.ReviewSwarmGen
-	worktreePath := state.Policy.WorktreePath
-	// A bounded follow-up exemption is only reachable once this session has really launched
-	// at least one kind="agent" flow; an exec-only flow or a main-session ace_edit can never
-	// widen the exemption set.
-	agentFlowLaunched := state.AgentFlowGen > 0
-	activeTargets := map[string]bool{}
-	if isAddNodes && agentFlowLaunched && profile.WorkflowPolicy.PlanSwarmExemptMaxFiles > 0 {
-		// Only paths recorded from kind="agent" flow nodes count; EditedFiles is
-		// deliberately excluded so un-vetted main-session edits never unlock exemption.
-		for p := range state.ActiveFlowTargetPaths {
+	gateRewindEpoch := state.RewindEpoch
+	fs := state.FlowScopes[runID]
+	for i, tgt := range targets {
+		pol := pols[i]
+		if pol.PlanRounds == 0 {
+			continue
+		}
+		allowed := false
+		if fs != nil && len(fs.AuthorizedTargets) > 0 {
+			if fs.AuthorizedTargets[tgt.exactPlanKey] == turnGen {
+				allowed = true
+				authTargets[tgt.exactPlanKey] = turnGen
+			} else if fs.AuthorizedTargets[tgt.projectPlanKey] == turnGen {
+				allowed = true
+				authTargets[tgt.projectPlanKey] = turnGen
+			}
+		}
+		if !allowed {
+			for rKey, rs := range state.ReviewScopes {
+				if rs != nil && rs.Gen == turnGen && (strings.TrimSpace(rs.RunID) != "" || rs.RoundsCompleted > 0) &&
+					reviewScopeBelongsToFlow(rKey, rs, runID, tgt.projectID, existingFlowWorktrees, existingFlowRepos) {
+					allowed = true
+					if !matchedReviewSet[rKey] {
+						matchedReviewSet[rKey] = true
+						matchedReviewKeys = append(matchedReviewKeys, rKey)
+					}
+					authTargets[tgt.exactPlanKey] = turnGen
+				}
+			}
+		}
+		if !allowed {
+			psExact := state.PlanScopes[tgt.exactPlanKey]
+			var psProj *PlanScopeState
+			if tgt.exactPlanKey != tgt.projectPlanKey {
+				psProj = state.PlanScopes[tgt.projectPlanKey]
+			}
+			switch {
+			case planScopeSatisfies(psExact, turnGen, pol.PlanRounds):
+				allowed = true
+				if !matchedPlanSet[tgt.exactPlanKey] {
+					matchedPlanSet[tgt.exactPlanKey] = true
+					matchedPlanKeys = append(matchedPlanKeys, tgt.exactPlanKey)
+				}
+				authTargets[tgt.exactPlanKey] = turnGen
+			case planScopeSatisfies(psProj, turnGen, pol.PlanRounds):
+				allowed = true
+				if !matchedPlanSet[tgt.projectPlanKey] {
+					matchedPlanSet[tgt.projectPlanKey] = true
+					matchedPlanKeys = append(matchedPlanKeys, tgt.projectPlanKey)
+				}
+				authTargets[tgt.projectPlanKey] = turnGen
+			default:
+				if firstDeny == "" {
+					var cand *PlanScopeState
+					if psExact != nil && !psExact.Consumed && psExact.PendingConsumeCount == 0 && psExact.Gen == turnGen {
+						cand = psExact
+					} else if psProj != nil && !psProj.Consumed && psProj.PendingConsumeCount == 0 && psProj.Gen == turnGen {
+						cand = psProj
+					}
+					firstDeny = formatPlanGateDenial(toolName, pol, cand)
+				}
+			}
+		}
+	}
+	if firstDeny == "" {
+		planLatches := make([]planConsumeLatch, 0, len(matchedPlanKeys))
+		for _, pk := range matchedPlanKeys {
+			if ps := state.PlanScopes[pk]; ps != nil {
+				planLatches = append(planLatches, latchPlanScopeLocked(pk, ps))
+			}
+		}
+		reviewSnaps := make([]reviewConsumeSnap, 0, len(matchedReviewKeys))
+		for _, rk := range matchedReviewKeys {
+			if rs := state.ReviewScopes[rk]; rs != nil {
+				reviewSnaps = append(reviewSnaps, snapshotReviewScopeLocked(rk, rs))
+			}
+		}
+		state.mu.Unlock()
+		return addNodesGateResult{
+			matchedPlanLatch:  planLatches,
+			matchedReviews:    reviewSnaps,
+			authorizedTargets: authTargets,
+			gateTurnGen:       turnGen,
+			gateRewindEpoch:   gateRewindEpoch,
+		}
+	}
+
+	// Bounded follow-up exemption matches strictly against FlowScopes[runID].ActiveTargetPaths
+	// resolved against that Flow/project's worktree root, NEVER another Flow's targets.
+	flowAgentLaunched := fs != nil && (len(fs.AuthorizedTargets) > 0 || fs.HasLaunchedAgent || fs.AgentFlowGen > 0)
+	var activeTargets map[string]bool
+	if flowAgentLaunched && profile.WorkflowPolicy.PlanSwarmExemptMaxFiles > 0 && len(fs.ActiveTargetPaths) > 0 {
+		activeTargets = make(map[string]bool, len(fs.ActiveTargetPaths))
+		for p := range fs.ActiveTargetPaths {
 			activeTargets[p] = true
 		}
 	}
 	state.mu.Unlock()
 
-	addNodesCredit := isAddNodes && (agentGen == turnGen || reviewGen == turnGen)
-	allowed := false
-	switch {
-	case pol.PlanRounds == 1:
-		allowed = planGen == turnGen || addNodesCredit
-	case pol.PlanRounds > 1:
-		allowed = (planGen == turnGen && (planClean || planRoundsCompleted >= pol.PlanRounds)) || addNodesCredit
-		if !allowed && planGen == turnGen && !planClean && planRoundsCompleted < pol.PlanRounds {
-			return fmt.Sprintf("%s: plan swarm review has completed %d/%d configured rounds with %d actionable findings; refine the plan and run another ace_swarm_start(preset=\"plan\" or preset=\"explore\") (stops early when 0 actionable findings remain)", toolName, planRoundsCompleted, pol.PlanRounds, planLastActionable), false
+	if flowAgentLaunched && len(activeTargets) > 0 {
+		exemptRoot := pctx.WorktreePath
+		exemptPID := flowProjectID
+		if len(targets) == 1 {
+			if targets[0].canonRepoPath != "" {
+				exemptRoot = targets[0].canonRepoPath
+			}
+			if targets[0].projectID != "" {
+				exemptPID = targets[0].projectID
+			}
 		}
-	case pol.PlanRounds == config.SwarmReviewRoundsUnlimited:
-		allowed = (planGen == turnGen && planClean) || addNodesCredit
-		if !allowed && planGen == turnGen && !planClean {
-			return fmt.Sprintf("%s: unlimited plan swarm review requires refining the plan and running another ace_swarm_start(preset=\"plan\" or preset=\"explore\") until 0 actionable findings remain", toolName), false
+		targetPctx := projectScopedPolicyContext(pctx, exemptPID, exemptRoot)
+		if s.planSwarmExemptAllowed(profile, targetPctx, nodes, exemptRoot, activeTargets) {
+			return addNodesGateResult{exempted: true, gateRewindEpoch: gateRewindEpoch}
 		}
 	}
-	if allowed {
-		return "", false
-	}
-	if isAddNodes && agentFlowLaunched && s.planSwarmExemptAllowed(profile, nodes, worktreePath, activeTargets) {
-		return "", true
-	}
-	return fmt.Sprintf("%s: run a read-only planning/exploration swarm via ace_swarm_start (preset=\"plan\" or preset=\"explore\") for this request before launching kind=\"agent\" implementation nodes", toolName), false
+	return addNodesGateResult{denyMsg: firstDeny, gateRewindEpoch: gateRewindEpoch}
 }
 
 // planSwarmExemptAllowed reports whether a bounded follow-up ace_flow_add_nodes wave may skip
 // the per-turn plan swarm. It is strictly opt-in (WorkflowPolicy.PlanSwarmExemptMaxFiles > 0),
 // allows exactly one kind="agent" node, requires 1..MaxFiles canonical target paths on that
-// node, and requires every one of them to already be an active flow target file recorded from
-// a prior kind="agent" flow node of this session (callers must additionally prove a prior
-// Plan-Swarm-authorized agent flow via state.AgentFlowGen > 0). Any new untouched file, extra
-// agent node, or empty target_paths fails closed.
-func (s *Server) planSwarmExemptAllowed(profile config.ModelBehaviorProfile, nodes []FlowNodeSpec, worktreePath string, activeTargets map[string]bool) bool {
+// node, requires every canonical target path to stay inside the target node's worktree
+// boundary (both pathHasDirPrefix against canonical worktree root and Policy Broker
+// CheckPathAccess write check under targetPctx), and requires every one of them to already be
+// an active flow target file recorded from a prior kind="agent" flow node of this Flow run
+// (callers must additionally prove a prior Plan-Swarm-authorized agent flow via
+// FlowScopeState.HasLaunchedAgent / AuthorizedTargets). Any new untouched file, cross-worktree
+// or cross-project path, extra agent node, or empty target_paths fails closed.
+func (s *Server) planSwarmExemptAllowed(profile config.ModelBehaviorProfile, targetPctx policy.SessionContext, nodes []FlowNodeSpec, worktreePath string, activeTargets map[string]bool) bool {
 	maxFiles := profile.WorkflowPolicy.PlanSwarmExemptMaxFiles
 	if maxFiles <= 0 || len(activeTargets) == 0 || s.policy == nil {
 		return false
 	}
+	canonWT, err := s.policy.ResolveCanonicalPath("", worktreePath)
+	if err != nil || strings.TrimSpace(canonWT) == "" {
+		return false
+	}
+	exemptRoot := resolveGitWorktreeRoot(canonWT)
+	if exemptRoot == "" {
+		return false
+	}
+	targetPctx.WorktreePath = exemptRoot
+	targetPctx.LinkedProjectPaths = nil
 	var agent *FlowNodeSpec
 	for i := range nodes {
 		if strings.ToLower(strings.TrimSpace(nodes[i].Kind)) == "agent" {
@@ -529,6 +945,12 @@ func (s *Server) planSwarmExemptAllowed(profile config.ModelBehaviorProfile, nod
 		if err != nil || strings.TrimSpace(canon) == "" {
 			return false
 		}
+		if !pathHasDirPrefix(canon, exemptRoot) {
+			return false
+		}
+		if err := s.policy.CheckPathAccess(targetPctx, canon, policy.AccessWrite); err != nil {
+			return false
+		}
 		if !activeTargets[canon] {
 			return false
 		}
@@ -540,64 +962,398 @@ func (s *Server) planSwarmExemptAllowed(profile config.ModelBehaviorProfile, nod
 	return len(seen) > 0
 }
 
-// recordActiveFlowTargetPaths folds a successful flow launch's kind="agent" target_paths into
-// the session's active flow target set so a later bounded follow-up wave can be exempted from
-// the per-turn plan swarm. exec/select nodes never contribute (their paths are not written by
-// an ACP worker), and every candidate path must pass the Policy Broker write check before it
-// is recorded. When replace is true (a brand-new ace_flow_create run) the set is reset first,
-// even when the new run contributes no agent targets, so ActiveFlowTargetPaths strictly
-// reflects the active flow run's touched agent files.
-func (s *Server) recordActiveFlowTargetPaths(state *SessionState, pctx policy.SessionContext, nodes []FlowNodeSpec, replace bool) {
-	if state == nil || s.policy == nil {
-		return
+// collectValidatedAgentTargetPaths resolves and Policy-Broker-validates target_paths from
+// kind="agent" nodes against each node's policy-validated target project/repo worktree root.
+// An invalid or unauthorized n.RepoPath fails closed and never widens nodePctx.WorktreePath.
+// exec/select nodes never contribute.
+func (s *Server) collectValidatedAgentTargetPaths(ctx context.Context, pctx policy.SessionContext, defaultProjectID string, nodes []FlowNodeSpec) map[string]bool {
+	out := make(map[string]bool)
+	if s.policy == nil {
+		return out
 	}
-	recorded := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if strings.ToLower(strings.TrimSpace(n.Kind)) != "agent" || len(n.TargetPaths) == 0 {
+			continue
+		}
+		pid := strings.TrimSpace(n.ProjectID)
+		if pid == "" {
+			pid = strings.TrimSpace(defaultProjectID)
+		}
+		if pid == "" && pctx.PrimaryProjectID != nil {
+			pid = strings.TrimSpace(*pctx.PrimaryProjectID)
+		}
+		canonRoot := s.resolveProjectRootPath(ctx, pctx, pid)
+		isCallerPrimary := pid == "" || (pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) == pid)
+		baseRoot := canonRoot
+		if baseRoot == "" && isCallerPrimary {
+			baseRoot = strings.TrimSpace(pctx.WorktreePath)
+		}
+		if baseRoot == "" {
+			continue
+		}
+		basePctx := projectScopedPolicyContext(pctx, pid, baseRoot)
+		nodeRoot := baseRoot
+		nodePctx := basePctx
+		if rp := strings.TrimSpace(n.RepoPath); rp != "" {
+			checkTarget := rp
+			if !filepath.IsAbs(checkTarget) {
+				checkTarget = filepath.Join(baseRoot, checkTarget)
+			}
+			if err := s.policy.CheckPathAccess(basePctx, checkTarget, policy.AccessRead); err != nil {
+				continue
+			}
+			canonRP, err := s.policy.ResolveCanonicalPath(baseRoot, rp)
+			if err != nil || strings.TrimSpace(canonRP) == "" {
+				continue
+			}
+			nodeRoot = filepath.Clean(canonRP)
+			nodePctx = projectScopedPolicyContext(pctx, pid, nodeRoot)
+		}
+		for _, raw := range n.TargetPaths {
+			if err := s.policy.CheckPathAccess(nodePctx, raw, policy.AccessWrite); err != nil {
+				continue
+			}
+			if canon, err := s.policy.ResolveCanonicalPath(nodeRoot, raw); err == nil && strings.TrimSpace(canon) != "" {
+				out[canon] = true
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) collectFlowPathsFromNodes(ctx context.Context, pctx policy.SessionContext, defaultProjectID string, specs []FlowNodeSpec, infoNodes []FlowNodeInfo) (projectIDs, worktrees, repos map[string]bool) {
+	projectIDs = make(map[string]bool)
+	worktrees = make(map[string]bool)
+	repos = make(map[string]bool)
+	addProj := func(pid string) string {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			pid = strings.TrimSpace(defaultProjectID)
+		}
+		if pid == "" && pctx.PrimaryProjectID != nil {
+			pid = strings.TrimSpace(*pctx.PrimaryProjectID)
+		}
+		if pid != "" {
+			projectIDs[pid] = true
+		}
+		return s.resolveProjectRootPath(ctx, pctx, pid)
+	}
+	for _, n := range specs {
+		canonRoot := addProj(n.ProjectID)
+		base := canonRoot
+		if base == "" {
+			base = strings.TrimSpace(pctx.WorktreePath)
+		}
+		if rp := strings.TrimSpace(n.RepoPath); rp != "" {
+			if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath(base, rp)); cp != "" {
+				repos[cp] = true
+			}
+		} else if canonRoot != "" {
+			repos[canonRoot] = true
+		}
+	}
+	for _, n := range infoNodes {
+		pid := ""
+		if n.ProjectID != nil {
+			pid = *n.ProjectID
+		}
+		canonRoot := addProj(pid)
+		base := canonRoot
+		if base == "" {
+			base = strings.TrimSpace(pctx.WorktreePath)
+		}
+		hasExplicitPath := false
+		if wt := strings.TrimSpace(n.WorktreePath); wt != "" {
+			hasExplicitPath = true
+			if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath(base, wt)); cp != "" {
+				worktrees[cp] = true
+			}
+		}
+		if rp := strings.TrimSpace(n.RepoPath); rp != "" {
+			hasExplicitPath = true
+			if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath(base, rp)); cp != "" {
+				repos[cp] = true
+			}
+		}
+		if !hasExplicitPath && canonRoot != "" {
+			repos[canonRoot] = true
+		}
+	}
+	return projectIDs, worktrees, repos
+}
+
+func collectAgentNodeProjectIDs(pctx policy.SessionContext, defaultProjectID string, nodes []FlowNodeSpec) map[string]bool {
+	out := make(map[string]bool)
 	for _, n := range nodes {
 		if strings.ToLower(strings.TrimSpace(n.Kind)) != "agent" {
 			continue
 		}
-		for _, raw := range n.TargetPaths {
-			// Policy-denied or out-of-worktree paths are dropped on purpose: only paths an
-			// agent node is actually allowed to write may widen the exemption set.
-			if err := s.policy.CheckPathAccess(pctx, raw, policy.AccessWrite); err != nil {
-				continue
-			}
-			if canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, raw); err == nil && strings.TrimSpace(canon) != "" {
-				recorded = append(recorded, canon)
-			}
+		pid := strings.TrimSpace(n.ProjectID)
+		if pid == "" {
+			pid = strings.TrimSpace(defaultProjectID)
+		}
+		if pid == "" && pctx.PrimaryProjectID != nil {
+			pid = strings.TrimSpace(*pctx.PrimaryProjectID)
+		}
+		out[pid] = true
+	}
+	return out
+}
+
+func consumePlanLatchLocked(state *SessionState, l planConsumeLatch) {
+	ps := l.scope
+	if ps == nil {
+		return
+	}
+	ps.Consumed = true
+	if ps.ConsumedRunIDs == nil {
+		ps.ConsumedRunIDs = make(map[string]bool)
+	}
+	mark := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		// Keep active wait=false runs in InFlightRunIDs until terminal/revoked (preserving
+		// plan_rounds concurrency enforcement), while marking them in ConsumedRunIDs so a
+		// later ace_swarm_wait releases and burns them WITHOUT resurrecting Consumed=false.
+		if ps.InFlightRunIDs[id] {
+			ps.ConsumedRunIDs[id] = true
+		} else {
+			burnSwarmRunIDLocked(state, id)
 		}
 	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	switch {
-	case replace:
-		state.ActiveFlowTargetPaths = make(map[string]bool, len(recorded))
-	case state.ActiveFlowTargetPaths == nil:
-		state.ActiveFlowTargetPaths = make(map[string]bool, len(recorded))
-	}
-	for _, canon := range recorded {
-		state.ActiveFlowTargetPaths[canon] = true
+	mark(l.runID)
+	mark(ps.RunID)
+	for _, id := range l.inFlightIDs {
+		mark(id)
 	}
 }
 
-// recordFlowAgentCredit consumes the current turn's plan/review swarm credit once a flow
-// launch containing at least one kind="agent" node succeeded. Every consumed run ID is also
-// burned in CreditedSwarmRunIDs so a wait=false ("running"/"queued") swarm already spent by
-// a Flow can never be re-credited by a later ace_swarm_wait("done").
-func recordFlowAgentCredit(state *SessionState, nodes []FlowNodeSpec, isAddNodes bool) {
+func consumeReviewSnapLocked(state *SessionState, r reviewConsumeSnap) {
+	rs := r.scope
+	if rs == nil {
+		return
+	}
+	rs.Consumed = true
+	if rs.ConsumedRunIDs == nil {
+		rs.ConsumedRunIDs = make(map[string]bool)
+	}
+	mark := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		// Do NOT delete active wait=false runs from InFlightRunIDs or prematurely burn them
+		// before their eventual ace_swarm_wait counts RoundsCompleted++ and computes Clean;
+		// mark ConsumedRunIDs so completion keeps Consumed=true and cannot grant a 2nd credit.
+		if rs.InFlightRunIDs[id] {
+			rs.ConsumedRunIDs[id] = true
+		} else {
+			burnSwarmRunIDLocked(state, id)
+		}
+	}
+	mark(r.runID)
+	mark(rs.RunID)
+	for _, id := range r.inFlightIDs {
+		mark(id)
+	}
+}
+
+// recordFlowCreateSuccess updates FlowScopes[info.ID] (without wiping other Flows' scopes),
+// releases pending plan consumption latches on their exact *PlanScopeState pointers,
+// consumes ONLY the matched PlanScopes, records per-target AuthorizedTargets at gateTurnGen,
+// and clears Clean=false ONLY on ReviewScopes matching the newly created Flow's agent targets
+// when it contains kind="agent" nodes. If a rewind occurred while CreateAndStart was in flight,
+// latches are released without mutating post-rewind live scopes.
+func (s *Server) recordFlowCreateSuccess(
+	ctx context.Context,
+	state *SessionState,
+	pctx policy.SessionContext,
+	primaryProjectID string,
+	nodes []FlowNodeSpec,
+	info FlowRunInfo,
+	matchedLatches []planConsumeLatch,
+	gateTurnGen int,
+	gateRewindEpoch uint64,
+) {
+	if state == nil {
+		return
+	}
+	hasAgent := flowNodesHaveAgent(nodes)
+	_, worktrees, repos := s.collectFlowPathsFromNodes(ctx, pctx, primaryProjectID, nodes, info.Nodes)
+	agentProjIDs := collectAgentNodeProjectIDs(pctx, primaryProjectID, nodes)
+	targets := s.collectValidatedAgentTargetPaths(ctx, pctx, primaryProjectID, nodes)
+
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.ensureScopesLocked()
+
+	for _, l := range matchedLatches {
+		if l.scope != nil && l.scope.PendingConsumeCount > 0 {
+			l.scope.PendingConsumeCount--
+		}
+	}
+	if state.RewindEpoch != gateRewindEpoch {
+		return
+	}
+
+	runID := strings.TrimSpace(info.ID)
+	authTargets := make(map[string]int, len(matchedLatches))
+	if hasAgent && gateTurnGen > 0 {
+		for _, l := range matchedLatches {
+			if l.scopeKey != "" {
+				authTargets[l.scopeKey] = gateTurnGen
+			}
+		}
+	}
+	hasAuthorizedAgent := len(authTargets) > 0
+	if runID != "" {
+		agentGen := 0
+		if hasAuthorizedAgent {
+			agentGen = gateTurnGen
+		}
+		state.FlowScopes[runID] = &FlowScopeState{
+			RunID:             runID,
+			ProjectID:         strings.TrimSpace(primaryProjectID),
+			AgentFlowGen:      agentGen,
+			HasLaunchedAgent:  hasAuthorizedAgent,
+			AuthorizedTargets: authTargets,
+			RepoPaths:         repos,
+			WorktreePaths:     worktrees,
+			ActiveTargetPaths: targets,
+		}
+	}
+	if !hasAgent {
+		return
+	}
+	for _, l := range matchedLatches {
+		consumePlanLatchLocked(state, l)
+	}
+	for rKey, rs := range state.ReviewScopes {
+		if rs == nil || !rs.Clean {
+			continue
+		}
+		for pid := range agentProjIDs {
+			if reviewScopeBelongsToFlow(rKey, rs, runID, pid, worktrees, repos) {
+				rs.Clean = false
+				break
+			}
+		}
+	}
+}
+
+// recordFlowAddNodesSuccess updates FlowScopes[runID], releases latches and consumes matched
+// plan/review credits unless exempted, records per-target AuthorizedTargets at gateTurnGen,
+// and clears Clean=false ONLY on ReviewScopes matching the added agent projects and post-merge
+// flow worktrees/repos.
+func (s *Server) recordFlowAddNodesSuccess(
+	ctx context.Context,
+	state *SessionState,
+	pctx policy.SessionContext,
+	runID, flowProjectID string,
+	existingFlowWorktrees, existingFlowRepos map[string]bool,
+	nodes []FlowNodeSpec,
+	info FlowRunInfo,
+	gateRes addNodesGateResult,
+) {
 	if state == nil || !flowNodesHaveAgent(nodes) {
 		return
 	}
+	_, worktrees, repos := s.collectFlowPathsFromNodes(ctx, pctx, flowProjectID, nodes, info.Nodes)
+	addedAgentProjIDs := collectAgentNodeProjectIDs(pctx, flowProjectID, nodes)
+	targets := s.collectValidatedAgentTargetPaths(ctx, pctx, flowProjectID, nodes)
+
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	turnGen := state.ensureTurnGenLocked()
-	state.AgentFlowGen = turnGen
-	state.ReviewSwarmClean = false
-	burnSwarmRunIDLocked(state, state.PlanSwarmRunID)
-	state.PlanSwarmConsumed = true
-	if isAddNodes && state.ReviewSwarmGen == turnGen {
-		burnSwarmRunIDLocked(state, state.ReviewSwarmRunID)
-		state.ReviewSwarmConsumed = true
+	state.ensureScopesLocked()
+
+	for _, l := range gateRes.matchedPlanLatch {
+		if l.scope != nil && l.scope.PendingConsumeCount > 0 {
+			l.scope.PendingConsumeCount--
+		}
+	}
+	if state.RewindEpoch != gateRes.gateRewindEpoch {
+		return
+	}
+
+	fs := state.FlowScopes[runID]
+	if fs == nil {
+		fs = &FlowScopeState{
+			RunID:             runID,
+			ProjectID:         strings.TrimSpace(flowProjectID),
+			AuthorizedTargets: make(map[string]int),
+			RepoPaths:         make(map[string]bool),
+			WorktreePaths:     make(map[string]bool),
+			ActiveTargetPaths: make(map[string]bool),
+		}
+		state.FlowScopes[runID] = fs
+	}
+	if fs.AuthorizedTargets == nil {
+		fs.AuthorizedTargets = make(map[string]int)
+	}
+	if fs.RepoPaths == nil {
+		fs.RepoPaths = make(map[string]bool)
+	}
+	if fs.WorktreePaths == nil {
+		fs.WorktreePaths = make(map[string]bool)
+	}
+	if fs.ActiveTargetPaths == nil {
+		fs.ActiveTargetPaths = make(map[string]bool)
+	}
+	for p := range repos {
+		fs.RepoPaths[p] = true
+	}
+	for p := range worktrees {
+		fs.WorktreePaths[p] = true
+	}
+	for p := range targets {
+		fs.ActiveTargetPaths[p] = true
+	}
+	if !gateRes.exempted {
+		// Bounded plan_swarm_exempt_max_files follow-ups must NEVER arm AuthorizedTargets or AgentFlowGen.
+		for k, gen := range gateRes.authorizedTargets {
+			if k != "" && gen > 0 {
+				fs.AuthorizedTargets[k] = gen
+			}
+		}
+		if len(gateRes.authorizedTargets) > 0 && gateRes.gateTurnGen > 0 {
+			fs.HasLaunchedAgent = true
+			fs.AgentFlowGen = gateRes.gateTurnGen
+		}
+		for _, l := range gateRes.matchedPlanLatch {
+			consumePlanLatchLocked(state, l)
+		}
+		for _, r := range gateRes.matchedReviews {
+			consumeReviewSnapLocked(state, r)
+		}
+	}
+	// Clear Clean=false on ReviewScopes matching added agent projects and POST-merge flow paths
+	// so newly targeted worktrees/repos also have stale Clean=true invalidated.
+	mergedWorktrees := make(map[string]bool, len(existingFlowWorktrees)+len(fs.WorktreePaths))
+	for p := range existingFlowWorktrees {
+		mergedWorktrees[p] = true
+	}
+	for p := range fs.WorktreePaths {
+		mergedWorktrees[p] = true
+	}
+	mergedRepos := make(map[string]bool, len(existingFlowRepos)+len(fs.RepoPaths))
+	for p := range existingFlowRepos {
+		mergedRepos[p] = true
+	}
+	for p := range fs.RepoPaths {
+		mergedRepos[p] = true
+	}
+	for rKey, rs := range state.ReviewScopes {
+		if rs == nil || !rs.Clean {
+			continue
+		}
+		for pid := range addedAgentProjIDs {
+			if reviewScopeBelongsToFlow(rKey, rs, runID, pid, mergedWorktrees, mergedRepos) {
+				rs.Clean = false
+				break
+			}
+		}
 	}
 }
 
@@ -633,6 +1389,41 @@ func (s *Server) resolveFlowRunID(ctx context.Context, fc FlowController, sessio
 		return "", fmt.Errorf("run_id is required (no active flow run linked to session %s)", sessionID)
 	}
 	return id, nil
+}
+
+// resolveFlowRunIDForMutation fails closed on ListRuns errors, multi-active-flow ambiguity,
+// GetRun errors, and nil/empty/mismatched OriginSessionID ownership. When explicit run_id
+// is provided, it also returns the fetched FlowRunInfo so callers avoid redundant lookups.
+func (s *Server) resolveFlowRunIDForMutation(ctx context.Context, fc FlowController, sessionID, explicit string) (string, *FlowRunInfo, error) {
+	if id := strings.TrimSpace(explicit); id != "" {
+		info, err := fc.GetRun(ctx, id)
+		if err != nil {
+			return "", nil, err
+		}
+		callerSID := strings.TrimSpace(sessionID)
+		if callerSID == "" || info.OriginSessionID == nil || strings.TrimSpace(*info.OriginSessionID) == "" || strings.TrimSpace(*info.OriginSessionID) != callerSID {
+			return "", nil, fmt.Errorf("run_id denied by policy: flow run does not belong to this session")
+		}
+		return id, &info, nil
+	}
+	runs, err := fc.ListRuns(ctx, true, sessionID)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(runs) >= 2 {
+		ids := make([]string, 0, len(runs))
+		for _, r := range runs {
+			if rid := strings.TrimSpace(r.ID); rid != "" {
+				ids = append(ids, rid)
+			}
+		}
+		return "", nil, fmt.Errorf("multiple active flow runs (%d: %s) exist for session %s; specify run_id explicitly", len(runs), strings.Join(ids, ", "), sessionID)
+	}
+	id, err := s.resolveFlowRunID(ctx, fc, sessionID, "")
+	if err != nil {
+		return "", nil, err
+	}
+	return id, nil, nil
 }
 
 // normalizeFlowNodeTargetPaths trims, de-duplicates, and validate-checks a node's target_paths.
@@ -707,6 +1498,17 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 	}
 	state.mu.Lock()
 	pctx := state.Policy
+	if state.Policy.PrimaryProjectID != nil {
+		pidCopy := *state.Policy.PrimaryProjectID
+		pctx.PrimaryProjectID = &pidCopy
+	}
+	if len(state.Policy.LinkedProjectPaths) > 0 {
+		pctx.LinkedProjectPaths = append([]string(nil), state.Policy.LinkedProjectPaths...)
+	}
+	var linkedProjectIDs []string
+	if len(state.LinkedProjectIDs) > 0 {
+		linkedProjectIDs = append([]string(nil), state.LinkedProjectIDs...)
+	}
 	isFlowWorker := state.IsFlowWorker
 	state.mu.Unlock()
 
@@ -740,25 +1542,56 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 	}
 
 	var primaryPtr *string
+	primaryPID := ""
 	if pid := strings.TrimSpace(args.PrimaryProjectID); pid != "" {
+		if err := s.authorizeSwarmProject(ctx, pctx, linkedProjectIDs, pid); err != nil {
+			return "ace_flow_create: primary_project_id denied by policy: " + err.Error(), true
+		}
 		primaryPtr = &pid
+		primaryPID = pid
 	} else if pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) != "" {
 		pid := strings.TrimSpace(*pctx.PrimaryProjectID)
 		primaryPtr = &pid
+		primaryPID = pid
+	}
+
+	var validatedLinkedIDs []string
+	if len(args.LinkedProjectIDs) > 0 {
+		validatedLinkedIDs = make([]string, 0, len(args.LinkedProjectIDs))
+		for _, rawLID := range args.LinkedProjectIDs {
+			lid := strings.TrimSpace(rawLID)
+			if lid == "" {
+				continue
+			}
+			if err := s.authorizeSwarmProject(ctx, pctx, linkedProjectIDs, lid); err != nil {
+				return fmt.Sprintf("ace_flow_create: linked_project_ids %q denied by policy: %v", lid, err), true
+			}
+			validatedLinkedIDs = append(validatedLinkedIDs, lid)
+		}
 	}
 
 	nodes := make([]FlowNodeSpec, len(args.Nodes))
 	for i, n := range args.Nodes {
-		if strings.TrimSpace(n.ProjectID) == "" && primaryPtr != nil {
+		n.ProjectID = strings.TrimSpace(n.ProjectID)
+		if n.ProjectID == "" && primaryPtr != nil {
 			n.ProjectID = *primaryPtr
 		}
 		validated, errMsg := normalizeAndValidateFlowNode("ace_flow_create", n)
 		if errMsg != "" {
 			return errMsg, true
 		}
+		if validated.ProjectID != "" {
+			if err := s.authorizeSwarmProject(ctx, pctx, linkedProjectIDs, validated.ProjectID); err != nil {
+				return fmt.Sprintf("ace_flow_create: node %q project_id denied by policy: %v", validated.ID, err), true
+			}
+		}
+		if errMsg := s.validateFlowNodeRepoPath(ctx, pctx, "ace_flow_create", validated.ID, validated.ProjectID, validated.RepoPath); errMsg != "" {
+			return errMsg, true
+		}
 		nodes[i] = validated
 	}
-	if denyMsg, _ := s.checkPlanSwarmGate(state, "ace_flow_create", nodes, false); denyMsg != "" {
+	denyMsg, matchedLatches, gateTurnGen, gateRewindEpoch := s.checkPlanSwarmGateForCreate(ctx, state, pctx, "ace_flow_create", primaryPID, nodes)
+	if denyMsg != "" {
 		return denyMsg, true
 	}
 
@@ -770,17 +1603,17 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 	info, err := fc.CreateAndStart(ctx, FlowCreateRequest{
 		OriginSessionID:  pctx.SessionID,
 		PrimaryProjectID: primaryPtr,
-		LinkedProjectIDs: args.LinkedProjectIDs,
+		LinkedProjectIDs: validatedLinkedIDs,
 		Title:            title,
 		Nodes:            nodes,
 		Edges:            args.Edges,
 		Start:            start,
 	})
 	if err != nil {
+		releasePlanConsumeLatch(state, matchedLatches)
 		return fmt.Sprintf("ace_flow_create: %v", err), true
 	}
-	recordFlowAgentCredit(state, nodes, false)
-	s.recordActiveFlowTargetPaths(state, pctx, nodes, true)
+	s.recordFlowCreateSuccess(ctx, state, pctx, primaryPID, nodes, info, matchedLatches, gateTurnGen, gateRewindEpoch)
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_create: marshal result: %v", merr), true
@@ -795,6 +1628,17 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 	}
 	state.mu.Lock()
 	pctx := state.Policy
+	if state.Policy.PrimaryProjectID != nil {
+		pidCopy := *state.Policy.PrimaryProjectID
+		pctx.PrimaryProjectID = &pidCopy
+	}
+	if len(state.Policy.LinkedProjectPaths) > 0 {
+		pctx.LinkedProjectPaths = append([]string(nil), state.Policy.LinkedProjectPaths...)
+	}
+	var linkedProjectIDs []string
+	if len(state.LinkedProjectIDs) > 0 {
+		linkedProjectIDs = append([]string(nil), state.LinkedProjectIDs...)
+	}
 	isFlowWorker := state.IsFlowWorker
 	state.mu.Unlock()
 
@@ -823,20 +1667,108 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 
 	nodes := make([]FlowNodeSpec, len(args.Nodes))
 	for i, n := range args.Nodes {
+		n.ProjectID = strings.TrimSpace(n.ProjectID)
 		validated, errMsg := normalizeAndValidateFlowNode("ace_flow_add_nodes", n)
 		if errMsg != "" {
 			return errMsg, true
 		}
 		nodes[i] = validated
 	}
-	denyMsg, exempted := s.checkPlanSwarmGate(state, "ace_flow_add_nodes", nodes, true)
-	if denyMsg != "" {
-		return denyMsg, true
-	}
 
-	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
+	// Resolve runID FIRST (fail-closed on ListRuns/GetRun errors, multi-active-flow ambiguity,
+	// and cross-session OriginSessionID ownership) before authorization or plan-gate checks.
+	runID, runInfo, err := s.resolveFlowRunIDForMutation(ctx, fc, pctx.SessionID, args.RunID)
 	if err != nil {
 		return fmt.Sprintf("ace_flow_add_nodes: %v", err), true
+	}
+	if runInfo == nil {
+		fetched, gerr := fc.GetRun(ctx, runID)
+		if gerr != nil {
+			return fmt.Sprintf("ace_flow_add_nodes: %v", gerr), true
+		}
+		callerSID := strings.TrimSpace(pctx.SessionID)
+		if callerSID == "" || fetched.OriginSessionID == nil || strings.TrimSpace(*fetched.OriginSessionID) == "" || strings.TrimSpace(*fetched.OriginSessionID) != callerSID {
+			return "ace_flow_add_nodes: run_id denied by policy: flow run does not belong to this session", true
+		}
+		runInfo = &fetched
+	}
+
+	// Determine owning project and strictly existing worktree/repo paths from FlowScopes[runID] + GetRun.
+	flowProjectID := ""
+	flowWorktrees := make(map[string]bool)
+	flowRepos := make(map[string]bool)
+	state.mu.Lock()
+	if fs := state.FlowScopes[runID]; fs != nil {
+		flowProjectID = strings.TrimSpace(fs.ProjectID)
+		for p := range fs.WorktreePaths {
+			if cp := resolveGitWorktreeRoot(p); cp != "" {
+				flowWorktrees[cp] = true
+			}
+		}
+		for p := range fs.RepoPaths {
+			if cp := resolveGitWorktreeRoot(p); cp != "" {
+				flowRepos[cp] = true
+			}
+		}
+	}
+	state.mu.Unlock()
+	for _, n := range runInfo.Nodes {
+		nodePID := ""
+		if n.ProjectID != nil {
+			nodePID = strings.TrimSpace(*n.ProjectID)
+		}
+		if flowProjectID == "" && nodePID != "" {
+			flowProjectID = nodePID
+		}
+		hasExplicitPath := false
+		if wt := strings.TrimSpace(n.WorktreePath); wt != "" {
+			hasExplicitPath = true
+			if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath("", wt)); cp != "" {
+				flowWorktrees[cp] = true
+			}
+		}
+		if rp := strings.TrimSpace(n.RepoPath); rp != "" {
+			hasExplicitPath = true
+			if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath("", rp)); cp != "" {
+				flowRepos[cp] = true
+			}
+		}
+		if !hasExplicitPath {
+			effNodePID := nodePID
+			if effNodePID == "" {
+				effNodePID = flowProjectID
+			}
+			if root := s.resolveProjectRootPath(ctx, pctx, effNodePID); root != "" {
+				flowRepos[root] = true
+			}
+		}
+	}
+	if flowProjectID == "" && pctx.PrimaryProjectID != nil {
+		flowProjectID = strings.TrimSpace(*pctx.PrimaryProjectID)
+	}
+
+	// Authorize EVERY node's explicit/effective project_id and repo_path regardless of kind
+	// (agent/exec/select) fail-closed BEFORE plan gate or controller calls.
+	for _, n := range nodes {
+		effPID := strings.TrimSpace(n.ProjectID)
+		if effPID == "" {
+			effPID = flowProjectID
+		}
+		if effPID != "" {
+			if aerr := s.authorizeSwarmProject(ctx, pctx, linkedProjectIDs, effPID); aerr != nil {
+				return fmt.Sprintf("ace_flow_add_nodes: node %q project_id denied by policy: %v", n.ID, aerr), true
+			}
+		}
+		if errMsg := s.validateFlowNodeRepoPath(ctx, pctx, "ace_flow_add_nodes", n.ID, effPID, n.RepoPath); errMsg != "" {
+			return errMsg, true
+		}
+	}
+
+	gateRes := s.checkPlanSwarmGateForAddNodes(
+		ctx, state, pctx, "ace_flow_add_nodes", runID, flowProjectID, flowWorktrees, flowRepos, nodes,
+	)
+	if gateRes.denyMsg != "" {
+		return gateRes.denyMsg, true
 	}
 
 	start := true
@@ -851,15 +1783,10 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 		Start: start,
 	})
 	if err != nil {
+		releasePlanConsumeLatch(state, gateRes.matchedPlanLatch)
 		return fmt.Sprintf("ace_flow_add_nodes: %v", err), true
 	}
-	if !exempted {
-		// A bounded plan_swarm_exempt_max_files follow-up must never arm per-turn agent-flow
-		// credit: otherwise one exempted single-file wave in turn N would unlock unlimited
-		// multi-agent / untouched-file ace_flow_add_nodes launches for the rest of turn N.
-		recordFlowAgentCredit(state, nodes, true)
-	}
-	s.recordActiveFlowTargetPaths(state, pctx, nodes, false)
+	s.recordFlowAddNodesSuccess(ctx, state, pctx, runID, flowProjectID, flowWorktrees, flowRepos, nodes, info, gateRes)
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_add_nodes: marshal result: %v", merr), true
@@ -1056,16 +1983,19 @@ func (s *Server) toolFlowNodeAction(ctx context.Context, state *SessionState, ra
 			return "ace_flow_node_action: reason is required for skip", true
 		}
 	}
-	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
+	runID, runInfo, err := s.resolveFlowRunIDForMutation(ctx, fc, pctx.SessionID, args.RunID)
 	if err != nil {
 		return fmt.Sprintf("ace_flow_node_action: %v", err), true
 	}
 	if action == "skip" {
-		info, gerr := fc.GetRun(ctx, runID)
-		if gerr != nil {
-			return fmt.Sprintf("ace_flow_node_action: %v", gerr), true
+		if runInfo == nil {
+			fetched, gerr := fc.GetRun(ctx, runID)
+			if gerr != nil {
+				return fmt.Sprintf("ace_flow_node_action: %v", gerr), true
+			}
+			runInfo = &fetched
 		}
-		for _, n := range info.Nodes {
+		for _, n := range runInfo.Nodes {
 			if n.ID == nodeID && n.Kind == "exec" && n.Status == "running" {
 				return fmt.Sprintf("ace_flow_node_action: cannot skip running exec node %s via MCP; call ace_flow_wait to wait or cancel instead", nodeID), true
 			}
@@ -1113,7 +2043,7 @@ func (s *Server) toolFlowCancel(ctx context.Context, state *SessionState, rawArg
 	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
 		return "ace_flow_cancel: " + err.Error(), true
 	}
-	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
+	runID, _, err := s.resolveFlowRunIDForMutation(ctx, fc, pctx.SessionID, args.RunID)
 	if err != nil {
 		return fmt.Sprintf("ace_flow_cancel: %v", err), true
 	}

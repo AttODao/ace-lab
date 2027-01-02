@@ -127,6 +127,13 @@ type SessionConfig struct {
 	Fallbacks      []FallbackCandidate
 }
 
+// ProjectSwarmReviewPolicy associates a linked project ID with its resolved
+// Swarm review round policy for dynamic tail rendering on top-level turns.
+type ProjectSwarmReviewPolicy struct {
+	ProjectID string
+	Policy    config.SwarmReviewPolicy
+}
+
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
 type TurnRequest struct {
 	SessionID    string
@@ -158,6 +165,10 @@ type TurnRequest struct {
 	// SwarmReviewPolicy optionally carries the resolved plan/implementation Swarm review round
 	// limits rendered into the dynamic tail block for top-level non-ephemeral sessions.
 	SwarmReviewPolicy *config.SwarmReviewPolicy
+	// LinkedProjectSwarmReviewPolicies optionally carries resolved Swarm review policies
+	// for linked projects in a multi-project session; entries whose Policy differs from
+	// SwarmReviewPolicy are rendered as deterministic per-scope overrides in the dynamic tail.
+	LinkedProjectSwarmReviewPolicies []ProjectSwarmReviewPolicy
 }
 
 // TurnResult captures the outcome of a completed turn.

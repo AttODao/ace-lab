@@ -471,9 +471,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			sections = append(sections, langBlock)
 		}
 		if req.SwarmReviewPolicy != nil && TopLevelOrchestrationPreset(cfg.Profile) && !cfg.Ephemeral {
-			sections = append(sections, fmt.Sprintf("<swarm-review-policy>plan_rounds=%s | impl_rounds=%s (stop early when 0 actionable findings remain)</swarm-review-policy>",
-				config.FormatSwarmReviewRounds(req.SwarmReviewPolicy.PlanRounds),
-				config.FormatSwarmReviewRounds(req.SwarmReviewPolicy.ImplRounds)))
+			sections = append(sections, formatSwarmReviewPolicyTag(*req.SwarmReviewPolicy, req.LinkedProjectSwarmReviewPolicies))
 		}
 		if stateDeltaAppended && m.store != nil && !cfg.Ephemeral {
 			deltaSummary := strings.Join(deltaParts, "; ")
@@ -2044,6 +2042,52 @@ func formatResponseLanguageBlockWithUI(agentLang, uiLang string) string {
 			return ""
 		}
 	}
+}
+
+func formatSwarmReviewPolicyTag(base config.SwarmReviewPolicy, linked []ProjectSwarmReviewPolicy) string {
+	baseText := fmt.Sprintf("plan_rounds=%s | impl_rounds=%s (stop early when 0 actionable findings remain)",
+		config.FormatSwarmReviewRounds(base.PlanRounds),
+		config.FormatSwarmReviewRounds(base.ImplRounds))
+	if len(linked) == 0 {
+		return "<swarm-review-policy>" + baseText + "</swarm-review-policy>"
+	}
+	seen := make(map[string]struct{}, len(linked))
+	overrides := make([]ProjectSwarmReviewPolicy, 0, len(linked))
+	for _, entry := range linked {
+		pid := strings.TrimSpace(entry.ProjectID)
+		if pid == "" || entry.Policy == base {
+			continue
+		}
+		if _, ok := seen[pid]; ok {
+			continue
+		}
+		seen[pid] = struct{}{}
+		overrides = append(overrides, ProjectSwarmReviewPolicy{
+			ProjectID: pid,
+			Policy:    entry.Policy,
+		})
+	}
+	if len(overrides) == 0 {
+		return "<swarm-review-policy>" + baseText + "</swarm-review-policy>"
+	}
+	sort.Slice(overrides, func(i, j int) bool {
+		return overrides[i].ProjectID < overrides[j].ProjectID
+	})
+	var b strings.Builder
+	b.WriteString("<swarm-review-policy>")
+	b.WriteString(baseText)
+	b.WriteString("; per-scope overrides: ")
+	for i, ov := range overrides {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%s(plan=%s,impl=%s)",
+			ov.ProjectID,
+			config.FormatSwarmReviewRounds(ov.Policy.PlanRounds),
+			config.FormatSwarmReviewRounds(ov.Policy.ImplRounds))
+	}
+	b.WriteString("</swarm-review-policy>")
+	return b.String()
 }
 
 func resolveReanchorVars(cfg SessionConfig, req TurnRequest) map[string]string {

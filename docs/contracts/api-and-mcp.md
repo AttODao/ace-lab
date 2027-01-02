@@ -402,7 +402,7 @@ trim(attachments_json) != '[]')`).
 ### Swarm Review Rounds Contract (Settings / Projects / Sessions)
 
 Planning and implementation Swarm review rounds are governed by one shared value domain and one
-resolution precedence (`session > project > global`):
+resolution precedence (**`session > target project > global`**):
 
 - **Value domain** — `-1` = unlimited (review rounds repeat until `0` actionable findings remain,
   guarded by the gate's cumulative finding-signature stagnation guard and `MaxSwarmReviewRounds`
@@ -412,13 +412,41 @@ resolution precedence (`session > project > global`):
   finite cap on review rounds with a **mandatory early stop** as soon as `0` actionable findings
   remain. Any other value (e.g. `-2`, `51`) is invalid.
 - **Defaults** — global `plan_swarm_review_rounds = 1` and `impl_swarm_review_rounds = 2`.
-- **Inheritance** — each lower scope stores a nullable override: `null` (or omission on `PATCH`)
-  inherits from the parent scope, so an explicit project override wins over the global setting and
-  an explicit session override wins over both. An explicit `0` is a real value (disable), never an
+- **Inheritance & multi-project target resolution** — each lower scope stores a nullable override:
+  `null` (or omission on `PATCH`) inherits from the parent scope, so an explicit target-project
+  override wins over the global setting and an explicit session override wins over both. When an
+  interactive session targets a linked project via `ace_swarm_start(primary_project_id=...)` or
+  `ace_flow_create` / `ace_flow_add_nodes`, `SwarmReviewPolicyProvider(sessionID, targetProjectID)`
+  resolves overrides using `session override > target project override > global` (falling back to
+  the session's `primary_project_id` when `targetProjectID` is omitted). Bound-project
+  authorization (`primary + linked`) applies fail-closed to **all** explicit `project_id` fields
+  across **all** node kinds (`agent`, `exec`, `select`), `linked_project_ids`
+  (`args.LinkedProjectIDs`), and top-level `primary_project_id` on `ace_swarm_start`,
+  `ace_flow_create`, and `ace_flow_add_nodes` **before** policy resolution and gate/budget checks,
+  failing closed with zero side effects. An explicit `0` is a real value (disable), never an
   inherit sentinel.
 - **Legacy compatibility** — `review_swarm_enabled = false` keeps its historical effect by zeroing
-  the inherited implementation-scope baseline (review Swarm disabled), while explicit project or
-  session `impl_swarm_review_rounds` overrides still take precedence.
+  the global implementation-scope baseline (review Swarm disabled), while explicit target-project
+  or session `impl_swarm_review_rounds` overrides still take precedence.
+- **Per-scope runtime isolation & schema stability** — planning and implementation Swarm round
+  budgets, clean early-stop flags, committed credits, pre-`StartRun` reservations
+  (`PendingSwarmStarts`), and carry-forward state are tracked per server-derived structural scope
+  in in-memory `SessionState` (`PlanScopes`, `ReviewScopes`, `FlowScopes`, `SwarmRunScopes`,
+  `PendingSwarmStarts`), never as single session-wide scalars. No new SQLite schema migration is
+  required (the v14 `plan_swarm_review_rounds` / `impl_swarm_review_rounds` columns remain
+  unchanged under `CurrentSchemaVersion = 15`, `v1..v15`).
+- **Dynamic `<swarm-review-policy>` tail & worktree-scoped Gate reuse** — the ACP dynamic
+  `<swarm-review-policy>` tail keeps the exact single-project format when no linked project
+  differs, and appends deterministically sorted `; per-scope overrides: <pid>(plan=...,impl=...)`
+  when linked projects resolve to different effective policies (preserving Layer A prefix cache
+  invariance). `swarm.RunSummary` and `mcp.SwarmRunSummary` carry `worktree_path`, and
+  `completedReviewSwarmReuse(ctx, sessionID, worktreePath)` canonicalizes worktree paths to their
+  Git worktree top-level root (or clean canonical path), evaluates only the newest
+  `review`/`final_review` run matching the target canonical worktree (scanning up to 200 runs),
+  fails closed when `worktreePath != ""` and a candidate run has empty `WorktreePath` (skipping
+  runs whose summary and `GetRun` `info.WorktreePath` are both empty, and rejecting empty
+  `info.WorktreePath` after `GetRun`), fails closed when that newest matching run is non-`done`,
+  and verifies `info.WorktreePath == wantWT` before returning `(run_id, fingerprint)`.
 
 Per-endpoint surface:
 
@@ -783,11 +811,15 @@ filtered by session visibility and preset) plus:
     feature slots apply; the `ace_swarm_start` schema description advertises the explore/plan
     (lens-only, pre-plan) and review/final_review (adversarial review before commit/ship) preset
     intents.
-- **Swarm review rounds enforcement & `review_round_status`** — the MCP server resolves the
-  effective `SwarmReviewPolicy` through its `SwarmReviewPolicyProvider` (`session > project >
-  global`, clamping the implementation baseline to `0` when `review_swarm_enabled = false`) and
-  applies `plan_swarm_review_rounds` to planning Swarm runs and `impl_swarm_review_rounds` to
-  implementation/review Swarm runs:
+- **Swarm review rounds enforcement, per-scope isolation & `review_round_status`** — explicit
+  `primary_project_id` arguments on `ace_swarm_start` are authorized against the session's bound
+  projects (primary + linked) **before** policy resolution and budget checks, failing closed with
+  zero side effects. The MCP server then resolves the effective `SwarmReviewPolicy` through
+  `SwarmReviewPolicyProvider(sessionID, targetProjectID)` (`session > target project > global`,
+  falling back to the session's `primary_project_id` when `targetProjectID` is omitted, and
+  clamping the global implementation baseline to `0` when `review_swarm_enabled = false` unless
+  overridden by the target project or session) and applies `plan_swarm_review_rounds` to planning
+  Swarm runs and `impl_swarm_review_rounds` to implementation/review Swarm runs:
   - `0` disables review rounds for that scope (no review round is launched or required; for
     `impl_swarm_review_rounds` the clean-context 2-stage reviewer still runs when triggered by
     `review_strictness` / diff threshold with the default `2` auto-return repair rounds).
@@ -796,14 +828,49 @@ filtered by session visibility and preset) plus:
   - `-1` repeats review rounds until a round reports `0` actionable findings (bounded by the
     gate's unlimited-mode cumulative finding-signature stagnation guard and the hard
     `MaxSwarmReviewRounds` (`50`) circuit-breaker cap).
+  - **Server-derived canonical scope keys** — budgets, `Clean` early-stop flags, committed credits,
+    pre-`StartRun` reservations (`PendingSwarmStarts`), and carry-forward state are tracked per
+    structural scope in in-memory `SessionState` (`PlanScopes`, `ReviewScopes`, `FlowScopes`,
+    `SwarmRunScopes`, `PendingSwarmStarts`), never as single session-wide scalars and never from
+    caller-supplied arbitrary scope strings:
+    - **Git worktree top-level root canonicalization** — worktree paths are canonicalized to their
+      Git worktree top-level root (anti-subdirectory scope-splitting bypass), so pointing a Swarm
+      or Flow target at a subdirectory of a worktree cannot split planning/review scopes or evade
+      round limits.
+    - Planning scopes: `plan:<project_id>:<canon_worktree>` when targeting a non-root worktree, or
+      `plan:<project_id>` at the project root / default worktree. Conflicting `preset`/`kind`
+      combinations of `explore` + `plan` are rejected fail-closed; pure `explore` remains allowed
+      under `plan_rounds = 0` (without booking plan credits) and participates in `PlanScopes`
+      budget, early-stop, and in-flight checks when `plan_rounds != 0`.
+    - Implementation review scopes: `flow:<project_id>:<flow_run_id>` whenever the target worktree
+      matches a Flow node worktree (exact canonical path or `<flow_run_id>-<node_id>` managed
+      worktree of a session Flow) **or** uniquely matches a non-root `repo_path` of a single
+      non-canceled session Flow for that project; otherwise `wt:<project_id>:<canon_worktree>` (or
+      `wt:<project_id>`). `reviewScopeBelongsToFlow` strictly enforces the project boundary and
+      existing Flow node worktrees/repos (no unconditional project-root wildcard). Distinct
+      projects and distinct Flows/worktrees get independent budgets and early-stop flags, while
+      Flow fix-wave worktree churn (`<flow_run_id>-impl` -> `<flow_run_id>-fix_r1`) and an
+      integration worktree uniquely owned by that Flow unify into one review scope so
+      `impl_swarm_review_rounds` cannot be bypassed.
+  - **Anti-TOCTOU / `wait=false` concurrency guard & scoped clean invalidation** — pre-`StartRun`
+    reservations (`PendingSwarmStarts`) are separated from committed `PlanScopes`/`ReviewScopes`
+    credits: `ace_swarm_start` atomically checks `RoundsCompleted + len(InFlightRunIDs) +
+    pendingStarts >= configured_max_rounds` and reserves a `PendingSwarmStarts` slot under
+    `state.mu` before invoking `StartRun` (promoting to committed `InFlightRunIDs` on success, or
+    releasing only that pending slot on `StartRun` failure). Starting a new planning cycle on a
+    `Consumed` plan scope always resets `RoundsCompleted`, `Clean`, and `LastActionableCount`.
+    `revokeSwarmPlanCredit` (failed/canceled wait or `ace_swarm_control(action="cancel")`)
+    releases only the single bound scope's reservation idempotently — preserving `Gen` and
+    remaining `InFlightRunIDs` when other runs remain in-flight — while burning failed/canceled
+    run IDs in session-wide `CreditedSwarmRunIDs`. Post-review mutations (`ace_edit`,
+    `ace_flow_add_nodes` with `kind = "agent"`) invalidate `Clean = false` **only** on the
+    affected scope(s), leaving unrelated scopes clean and never resetting `RoundsCompleted`.
   - **`ace_swarm_start` / `ace_swarm_wait` responses** include a `review_round_status` object on
     terminal (`done` / `partial_done`) `plan` / `explore` / `review` / `final_review` runs
-    describing the active policy and progress for the run (scope `plan` | `impl`, configured
-    rounds, completed rounds, actionable finding count, `should_continue`, and a `stop_reason`
-    enum of `zero_actionable_findings`, `max_rounds`, `disabled`, or
-    `continue_findings_remain`), so the coordinator can tell whether review rounds are
-    disabled, capped out, completed early on zero actionable findings, or still need another
-    repair round.
+    carrying **`scope_key`**, `phase` (`plan` | `impl`), `configured_max_rounds`,
+    `round_completed`, `actionable_findings`, `should_continue`, and a `stop_reason` enum of
+    `zero_actionable_findings`, `max_rounds`, `disabled`, or `continue_findings_remain`, so the
+    coordinator can inspect per-scope review progress and stop conditions.
 - **Interactive native `invoke_subagent` denial (`PreToolUse` Case E)** — in interactive sessions
   the ACP `PreToolUse` hook denies the engine-native `invoke_subagent` fail-closed: every
   non-`image-generator` call — `research`, `self`, an empty/missing `TypeName`, or malformed/absent
@@ -857,14 +924,61 @@ the visibility matrix above are unchanged**.
   unknown preset resolves to `standard`). `minimal` and `coding` sessions are never gated. Sessions
   with no wired `SwarmController` (`SwarmController == nil`) and ephemeral clean-room sessions bypass
   the gate entirely and keep their pre-existing behavior.
-- **Trigger condition (normalized nodes)** — the gate runs **after**
-  `normalizeAndValidateFlowNode` has normalized every submitted node, so a node whose `kind` is
-  omitted or blank is normalized to `agent`. It engages when the normalized node list contains
-  **`>= 1` node with `kind = "agent"`**; `exec`-only and `select`-only waves are **exempt** and pass
-  through (still paying their ordinary policy and budget checks). Pre-existing refusals keep
-  precedence — flow-worker refusal, read-only / `ask_plan` refusal, the 3-strike edit hard lock, and
-  argument validation all short-circuit before the gate is evaluated, so an already-invalid request
-  never consumes or reports gate state.
+- **Authorization, `run_id` resolution & trigger condition (normalized nodes)** — bound-project
+  authorization (`primary + linked`) applies fail-closed to **all** explicit `project_id` fields
+  across **all** node kinds (`agent`, `exec`, `select`), `linked_project_ids`
+  (`args.LinkedProjectIDs`), and top-level `primary_project_id` on `ace_flow_create` and
+  `ace_flow_add_nodes` **before** policy resolution and gate/budget checks, failing closed with
+  zero side effects. Explicit `worktree_path` on `ace_swarm_start` and explicit node `repo_path` on
+  `ace_flow_create` / `ace_flow_add_nodes` are validated against a strictly **project-scoped**
+  `policy.SessionContext` (`WorktreePath = targetProjectRoot`, `PrimaryProjectID = &targetProjectID`,
+  `LinkedProjectPaths = nil`), allowing only the target project's own root and its managed
+  worktrees (`<DataDir>/worktrees/<targetProjectID>/...`) and rejecting cross-project path
+  mismatches fail-closed with zero side effects. `toolFlowAddNodes` resolves `run_id` **before**
+  `checkPlanSwarmGate`; explicit `run_id` on mutating Flow tools (`ace_flow_add_nodes`,
+  `ace_flow_node_action`, `ace_flow_cancel`) verifies `OriginSessionID` ownership **fail-closed on
+  nil, empty, or mismatched `OriginSessionID`**, `ListRuns` / `GetRun` errors fail closed instead
+  of falling back, and when **`>= 2` active Flow runs** coexist for the same session, omitting
+  `run_id` on any mutating Flow tool fails closed with an explicit error requiring `run_id`. The
+  gate runs **after** `normalizeAndValidateFlowNode` has normalized every submitted node, so a node
+  whose `kind` is omitted or blank is normalized to `agent`. It engages when the normalized node
+  list contains **`>= 1` node with `kind = "agent"`**; `exec`-only and `select`-only waves are
+  **exempt** and pass through (still paying their ordinary bound-project authorization, policy, and
+  budget checks). Pre-existing refusals keep precedence — flow-worker refusal, read-only /
+  `ask_plan` refusal, the 3-strike edit hard lock, bound-project authorization, `OriginSessionID`
+  ownership and ambiguous `run_id` refusals, and argument validation all short-circuit before the
+  gate is evaluated, so an already-invalid request never consumes or reports gate state.
+- **Per-scope validation & atomic `Consumed` / pointer-bound `PendingConsumeCount` latching** —
+  `checkPlanSwarmGate` on `ace_flow_create` validates **every** target `(project_id, repo_path)`
+  (canonicalized to its Git worktree top-level root) of `kind = "agent"` nodes against an
+  **unconsumed** matching planning scope in `SessionState.PlanScopes` (exact
+  `plan:<proj>:<repo_path>` or project-wide `plan:<proj>`). To prevent TOCTOU double-spend across
+  concurrent `ace_flow_create` calls and across concurrent turns/rewinds, `toolFlowCreate` (and
+  `toolFlowAddNodes`) atomically latches **`PendingConsumeCount`** bound directly to the exact
+  **`*PlanScopeState` pointer** alongside a snapshot of its active `RunID` / `InFlightRunIDs` and
+  `RewindEpoch` under `state.mu` before calling `CreateRun`/`AddNodes`, releasing the latch on the
+  exact pointer on failure and committing `Consumed = true` only when `RewindEpoch` is unchanged.
+  Consumption **never deletes active runs from `InFlightRunIDs`**: pre-consume `wait=false` runs
+  stay counted in `InFlightRunIDs` until terminal/revoked (preserving concurrency caps) and are
+  recorded in `ConsumedRunIDs` so their later `ace_swarm_wait` terminal completion releases and
+  burns them without resurrecting `PlanScopeState.Consumed = false` (and for `ReviewScopeState`,
+  still counts `RoundsCompleted++` / `Clean` / `ReviewRoundStatus` while keeping `Consumed = true`).
+  Once a plan scope is consumed by a Flow, starting a brand-new planning cycle via a fresh
+  `ace_swarm_start(preset="plan")` on that scope resets `RoundsCompleted`, `Clean`, and
+  `LastActionableCount` for the subsequent task. `ace_flow_add_nodes` invalidates
+  `ReviewScopes.Clean = false` using the **post-merge** Flow worktrees/repos so newly targeted
+  worktrees also have stale `Clean` flags cleared.
+- **Per-Flow tracking (`FlowScopes[flow_run_id]`)** — each Flow run tracks its own
+  `HasLaunchedAgent`, per-target **`AuthorizedTargets`** (plus summary `AgentFlowGen`), node
+  worktrees/`repoPath`s, and `ActiveTargetPaths` independently under
+  `SessionState.FlowScopes[flow_run_id]`. Tracking per-target `AuthorizedTargets` prevents
+  `plan_rounds = 0` linked-project escalation, empty-project wildcards, and cross-worktree pivots
+  while permitting legitimate multi-project Flow same-turn waves. Creating Flow B never wipes Flow
+  A's `ActiveTargetPaths`, Flow B `ace_flow_add_nodes` cannot borrow Flow A's targets, and the node
+  worktrees/`repoPath`s recorded here drive canonical `flow:<project_id>:<flow_run_id>`
+  implementation review-scope unification under `reviewScopeBelongsToFlow` (which strictly enforces
+  the project boundary and existing Flow node worktrees/repos with no unconditional project-root
+  wildcard).
 - **Denial shape** — a denied call returns a tool error (`isError = true`) naming the missing credit
   and the required `ace_swarm_start` preset, with **zero `FlowController` side effects**: no
   `CreateRun` / `AddNodes` call, no flow run or node rows, no worktree, and no node spawn.
@@ -898,53 +1012,76 @@ the visibility matrix above are unchanged**.
     `ace_swarm_wait` observes `done` / `partial_done` for it (even in a later turn), and can never
     be replayed afterwards — neither a replayed wait for a terminal-burned run, nor a wait for a
     run whose credit was consumed by a Flow, nor one for a revoked run adds credit again.
-  - **Credit revocation** — credit already issued by a run is **revoked** when a later
-    `ace_swarm_wait` reports that run **`failed` or `canceled`**, and when the model cancels it via
-    `ace_swarm_control(action="cancel")`: the generation credit held by that run is cleared and the
-    run ID is marked spent, so a replayed wait can never re-grant the credit.
+  - **Credit revocation** — credit and in-flight reservations issued by a run are **revoked**
+    when a later `ace_swarm_wait` reports that run **`failed` or `canceled`**, and when the model
+    cancels it via `ace_swarm_control(action="cancel")`: `revokeSwarmPlanCredit` releases **only**
+    the single bound scope's reservation and provisional generation credit idempotently —
+    preserving `Gen` and remaining `InFlightRunIDs` when other runs remain in-flight on that scope
+    (and leaving unrelated scopes untouched) — and burns the run ID in session-wide
+    `CreditedSwarmRunIDs`, so a replayed wait can never re-grant the credit.
   - **Rewind reset (`ResetSessionAfterRewind`)** — every **non-preview** rewind
     (`mode = "both"`, `"code_only"`, and `"context_only"`) resets the in-memory guard state through
-    `ResetSessionAfterRewind`: it advances `TurnGen`, re-seats `TurnSeq` / `LastTurnSeq` at the
-    rewind target (so a later advance to a turn number used before the rewind is not swallowed as a
-    duplicate), and clears the **active** credit ledger: the plan/explore and review generations,
-    run IDs, consumption and carry flags, and `AgentFlowGen`, together with the per-turn counters
-    and the per-turn soft-deadline state (`TurnDeadline` / `TurnWarnMargin` / `TurnWrapUpMargin`,
-    exactly as `AdvanceTurnWithMode` clears them). It **preserves `CreditedSwarmRunIDs`**, so a
-    pre-rewind `run_id` stays spent and a replayed `ace_swarm_wait` for it can never re-grant
-    credit; with no active credit the rewound session is fail-closed and must satisfy the gate with
-    a fresh swarm instead of inheriting pre-rewind credit.
-  - `explore` / `plan` credit authorizes **both** `ace_flow_create` and `ace_flow_add_nodes`;
-    `review` / `final_review` credit authorizes **only** `ace_flow_add_nodes` (fix waves) and never
-    authorizes `ace_flow_create`.
-- **Zero-wasted-swarm carry-forward rules** — a granting swarm must never have to be re-run merely
-  because a turn or mode boundary intervened:
-  1. **`ask_plan` → `act` via `PlanSwarmFromAskPlan`** — an `explore` / `plan` swarm started while
-     the session is in `ask_plan` is recorded as `PlanSwarmFromAskPlan` credit; when the session
-     mode later switches to `act` — including a UI `PATCH` with `mode = "act"`, which does not itself
-     start a new turn — the credit carries forward and satisfies the first `act` turn's gate with no
-     second swarm. That hand-off sets **`PlanSwarmCarriedOnce = true`**, so the `ask_plan`-derived
-     credit funds the first `act` turn only and can never leak onward across a second
-     `act` → `act` boundary (no 2-hop carry).
+    `ResetSessionAfterRewind`: it increments `RewindEpoch` (guarding concurrent `StartRun`,
+    `WaitRun`, and Flow mutations so no in-flight pre-rewind call can write post-rewind credits),
+    burns **all** active, bound, and `InFlightRunIDs` / `ConsumedRunIDs` entries across
+    `SwarmRunScopes`, `PlanScopes`, and `ReviewScopes` into `CreditedSwarmRunIDs` **before**
+    clearing them, advances `TurnGen`, re-seats `TurnSeq` / `LastTurnSeq` at the rewind target (so
+    a later advance to a turn number used before the rewind is not swallowed as a duplicate), and
+    clears all in-memory scope maps (`PlanScopes`, `ReviewScopes`, `FlowScopes`, `SwarmRunScopes`,
+    `PendingSwarmStarts`), together with the per-turn counters and the per-turn soft-deadline state
+    (`TurnDeadline` / `TurnWarnMargin` / `TurnWrapUpMargin`, exactly as `AdvanceTurnWithMode`
+    clears them). Because `CreditedSwarmRunIDs` is preserved and populated with all pre-rewind run
+    IDs, neither a pre-rewind `wait=false` run nor a concurrent `StartRun` can ever replay or leak
+    credit across a rewind; with no active credit the rewound session is fail-closed and must
+    satisfy the gate with a fresh swarm instead of inheriting pre-rewind credit.
+  - `explore` / `plan` credit authorizes **both** `ace_flow_create` and `ace_flow_add_nodes` for
+    its matching scope; `review` / `final_review` credit authorizes **only** `ace_flow_add_nodes`
+    (fix waves) for its matching scope and never authorizes `ace_flow_create`.
+- **Zero-wasted-swarm carry-forward rules (applied per scope)** — `AdvanceTurnWithMode` applies
+  `ask_plan` → `act` hand-off and 1-hop carry-forward **independently per scope** and prunes
+  expired scopes, preserving active **`InFlightRunIDs`** (and `ConsumedRunIDs`) across turn
+  boundaries without bumping `PlanScopeState.LastRunGen` so a granting or in-flight swarm never
+  has to be re-run merely because a turn or mode boundary intervened, while carried-forward
+  `Clean` / `RoundsCompleted` state never locks out a fresh `ace_swarm_start(preset="plan"|"explore")`
+  in subsequent turns (`toolSwarmStart` enforces `Clean` early-stop and `RoundsCompleted` caps
+  only when `LastRunGen == TurnGen`, while always counting active `InFlightRunIDs` + pending
+  starts):
+  1. **`ask_plan` → `act` via `PlanScopeState.FromAskPlan`** — an `explore` / `plan` swarm started
+     while the session is in `ask_plan` is recorded with `PlanScopeState.FromAskPlan = true` on its
+     planning scope; when the session mode later switches to `act` — including a UI `PATCH` with
+     `mode = "act"`, which does not itself start a new turn — that scope's credit carries forward
+     and satisfies the first `act` turn's gate with no second swarm. That hand-off sets
+     **`PlanScopeState.CarriedOnce = true`** and clears `FromAskPlan = false` on that scope (and
+     later `ace_swarm_wait` promotion preserves `CarriedOnce = true` and `FromAskPlan = false`),
+     so the `ask_plan`-derived credit funds the first `act` turn only and can never leak onward
+     across a second `act` → `act` boundary (no 2-hop carry).
   2. **One-turn `act` carry-forward (consistent for `explore` and `plan`)** — an explicit
-     `act`-mode `explore` / `plan` swarm that went unused in the turn in which it was started
-     carries forward into the **immediately following** turn only, with identical semantics for the
-     `plan` and `explore` kinds; a second `act` → `act` boundary with no fresh swarm drops the
-     credit.
+     `act`-mode `explore` / `plan` swarm that went unused (`Consumed == false`) in the turn in
+     which it was started carries forward on its scope into the **immediately following** turn
+     only — preserving **`RoundsCompleted`**, **`LastActionableCount`**, **`Clean`**, and active
+     **`InFlightRunIDs`** (without bumping `LastRunGen`) across the 1-hop `act` → `act` boundary —
+     with identical semantics for the `plan` and `explore` kinds; a later `ace_swarm_wait`
+     promotion preserves `CarriedOnce = true` so a second `act` → `act` boundary with no fresh
+     swarm drops and prunes that scope's credit (while still retaining any scope with active
+     `InFlightRunIDs`, and clearing `InFlightRunIDs` cleanly even if `plan_rounds` was dynamically
+     toggled to `0`).
   3. **One-turn unconsumed `review` carry-forward** — a `review` / `final_review` swarm that was not
-     consumed by a fix wave carries forward for `ace_flow_add_nodes` in the immediately following
-     turn only.
+     consumed by a fix wave carries forward on its review scope for `ace_flow_add_nodes` in the
+     immediately following turn only (`ace_swarm_wait` promotion preserves `CarriedOnce = true` so
+     it can never hop twice).
   4. **Same-turn fix waves** — within one turn generation, a `review` / `final_review` (or
-     `explore` / `plan`) swarm authorizes any number of `ace_flow_add_nodes` fix waves; consuming the
-     credit for one wave never invalidates a later wave in the same generation.
+     `explore` / `plan`) swarm authorizes any number of `ace_flow_add_nodes` fix waves for its
+     matching Flow/scope; consuming the credit for one wave never invalidates a later fix wave on
+     that Flow in the same generation.
   5. **`exec` / `select`-only exemption** — waves whose normalized nodes contain no `kind = "agent"`
      node require no credit in any turn generation.
   6. **Same-`TurnSeq` idempotence** — `AdvanceTurnWithMode` is idempotent for a repeated `turnSeq`:
      a duplicate advance with an already-recorded `TurnSeq` neither bumps the turn generation
-     (`TurnGen`) nor discards carried-forward credit, so a double dispatch of the same turn can never
-     re-close the gate.
-  7. **In-memory, fail-closed on daemon restart** — the credit ledger lives only in the daemon's
+     (`TurnGen`) nor discards carried-forward scope credit, so a double dispatch of the same turn
+     can never re-close the gate.
+  7. **In-memory, fail-closed on daemon restart** — the per-scope ledger lives only in the daemon's
      in-memory per-session `SessionState` and is never persisted. After a daemon restart (or any
-     session re-registration) the ledger is empty and the gate is **fail-closed**: an
+     session re-registration) all scope maps are empty and the gate is **fail-closed**: an
      `agent`-bearing `ace_flow_create` / `ace_flow_add_nodes` is refused until a fresh
      `explore` / `plan` swarm re-grants credit, so restarting the daemon can never unlock a flow
      launch.
@@ -954,21 +1091,26 @@ the visibility matrix above are unchanged**.
      `ace_flow_add_nodes` wave that contains **exactly one** `kind = "agent"` node carrying the
      optional Flow node field `target_paths[]` is **deterministically exempt** from re-requiring a
      fresh `explore` / `plan` Swarm credit when (a) the number of distinct `target_paths[]` entries
-     is `>= 1` and `<= plan_swarm_exempt_max_files`, (b) every one of those paths is already
-     recorded in the active flow run's touched files, and (c) the session has a **non-zero
-     `AgentFlowGen`** (an `agent`-bearing Flow launch must already have consumed plan/review credit
-     for this session), so a session that never launched agent Flow nodes can never use the
-     exemption. The active touched-file set is fed **only** by `target_paths[]` declared on
-     `kind = "agent"` nodes — `exec` / `select` node paths are never recorded — and session
-     `EditedFiles` are **never merged** into it, so a file the model merely edited by hand can never
-     widen the exemption. The set is **reset** by every new `ace_flow_create` run, so it strictly
-     reflects the active flow run's agent targets and a superseded run's paths stop qualifying. An
-     exempted wave also **never arms per-turn agent-flow credit** (`AgentFlowGen` is left
-     unchanged), so one bounded exempt `ace_flow_add_nodes` in turn N can never escalate the rest
-     of turn N: a second `ace_flow_add_nodes` in the same turn that touches an untouched file or
-     carries two `agent` nodes is denied again. Every other shape stays gated: multiple `agent`
-     nodes, a fresh `ace_flow_create`, an omitted or empty `target_paths[]`, any path that is not
-     in the run's recorded agent target-path set, or a path count above the cap.
+     is `>= 1` and `<= plan_swarm_exempt_max_files`, (b) every one of those canonical paths stays
+     strictly inside the target node's worktree boundary (verified by both `pathHasDirPrefix`
+     against the canonical worktree root and a project-scoped `PolicyBroker.CheckPathAccess` write
+     check, preventing cross-project/cross-worktree path escapes) and is already recorded in
+     **`FlowScopes[flow_run_id].ActiveTargetPaths`** for that specific target Flow run, and (c)
+     that target Flow scope proves a prior Plan-Swarm-authorized agent launch via
+     **`FlowScopeState.HasLaunchedAgent` / `AuthorizedTargets`**, so a Flow that never launched
+     agent nodes can never use the exemption. Each Flow's `ActiveTargetPaths` set is fed **only**
+     by `target_paths[]` declared on `kind = "agent"` nodes of that Flow — `exec` / `select` node
+     paths are never recorded — and session `EditedFiles` are **never merged** into it, so a file
+     the model merely edited by hand can never widen the exemption. Because `FlowScopes` is keyed
+     by `flow_run_id`, creating Flow B never wipes Flow A's `ActiveTargetPaths`, and Flow B
+     `ace_flow_add_nodes` cannot borrow Flow A's targets. An exempted wave also **never arms
+     per-turn agent-flow credit** (`FlowScopeState.AuthorizedTargets` and `HasLaunchedAgent` are
+     left unchanged), so one bounded exempt `ace_flow_add_nodes` in turn N can never escalate the
+     rest of turn N: a second `ace_flow_add_nodes` in the same turn that touches an untouched file
+     or carries two `agent` nodes is denied again. Every other shape stays gated: multiple `agent`
+     nodes, a fresh `ace_flow_create`, an omitted or empty `target_paths[]`, any path outside the
+     target node's worktree or not in the target Flow's recorded agent target-path set, or a path
+     count above the cap.
 
 ### Preset Profiles (`minimal` / `coding` / `orchestrator` / `standard`)
 

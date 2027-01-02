@@ -2292,7 +2292,16 @@ func TestDaemonFlowAddNodesRejectionsZeroDBSideEffects(t *testing.T) {
 				"id": "rej-unknown-proj", "kind": "agent", "project_id": "no-such-project",
 				"title": "Unknown project", "prompt_spec": "noop", "depends_on": []string{"seed-ok"},
 			},
-			wantHint: "unknown project_id",
+			wantHint: "project_id denied by policy",
+		},
+		{
+			name:  "unknown_project_id_exec",
+			runID: baseRun.ID,
+			node: map[string]any{
+				"id": "rej-unknown-proj-exec", "kind": "exec", "project_id": "no-such-project",
+				"title": "Unknown project exec", "prompt_spec": "true", "depends_on": []string{"seed-ok"},
+			},
+			wantHint: "project_id denied by policy",
 		},
 		{
 			name:  "relative_repo_path",
@@ -2365,6 +2374,96 @@ func TestDaemonFlowAddNodesRejectionsZeroDBSideEffects(t *testing.T) {
 		}
 		if baseStatus != "completed" || cancelStatus != "cancelled" {
 			t.Fatalf("%s: run statuses mutated: base=%q cancel=%q", tc.name, baseStatus, cancelStatus)
+		}
+		if gotCalls := h.driver.promptCalls.Load(); gotCalls != promptCallsBefore {
+			t.Fatalf("%s: promptCalls = %d, want %d", tc.name, gotCalls, promptCallsBefore)
+		}
+	}
+
+	// Existing-in-DB but unbound project must be rejected on exec/select/linked_project_ids
+	// with zero DB side effects (Finding 1, S9).
+	unboundRepo := filepath.Join(h.tmp, "unbound-repo")
+	if err := os.MkdirAll(unboundRepo, 0o700); err != nil {
+		t.Fatalf("mkdir unbound repo: %v", err)
+	}
+	if _, err := h.store.Writer().ExecContext(h.ctx,
+		`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, created_at) VALUES (?, 'UB', 'app', 'Unbound DB Project', ?, '[]', 'aqua', ?);`,
+		"proj-unbound-db", unboundRepo, int64(1700000000),
+	); err != nil {
+		t.Fatalf("insert unbound project: %v", err)
+	}
+	unboundCases := []struct {
+		name     string
+		tool     string
+		args     map[string]any
+		wantHint string
+	}{
+		{
+			name: "create_unbound_linked_project_ids",
+			tool: "ace_flow_create",
+			args: map[string]any{
+				"title":              "Unbound linked",
+				"linked_project_ids": []string{"proj-unbound-db"},
+				"nodes": []map[string]any{
+					{"id": "e1", "kind": "exec", "title": "Exec", "prompt_spec": "true"},
+				},
+			},
+			wantHint: "linked_project_ids",
+		},
+		{
+			name: "create_unbound_exec_node_project_id",
+			tool: "ace_flow_create",
+			args: map[string]any{
+				"title": "Unbound exec",
+				"nodes": []map[string]any{
+					{"id": "e1", "kind": "exec", "project_id": "proj-unbound-db", "title": "Exec", "prompt_spec": "true"},
+				},
+			},
+			wantHint: "project_id denied by policy",
+		},
+		{
+			name: "create_unbound_select_node_project_id",
+			tool: "ace_flow_create",
+			args: map[string]any{
+				"title": "Unbound select",
+				"nodes": []map[string]any{
+					{"id": "s1", "kind": "select", "project_id": "proj-unbound-db", "title": "Select"},
+				},
+			},
+			wantHint: "project_id denied by policy",
+		},
+		{
+			name: "add_nodes_unbound_exec_node_project_id",
+			tool: "ace_flow_add_nodes",
+			args: map[string]any{
+				"run_id": baseRun.ID,
+				"nodes": []map[string]any{
+					{"id": "ae1", "kind": "exec", "project_id": "proj-unbound-db", "title": "Exec", "prompt_spec": "true", "depends_on": []string{"seed-ok"}},
+				},
+			},
+			wantHint: "project_id denied by policy",
+		},
+		{
+			name: "add_nodes_unbound_select_node_project_id",
+			tool: "ace_flow_add_nodes",
+			args: map[string]any{
+				"run_id": baseRun.ID,
+				"nodes": []map[string]any{
+					{"id": "as1", "kind": "select", "project_id": "proj-unbound-db", "title": "Select", "depends_on": []string{"seed-ok"}},
+				},
+			},
+			wantHint: "project_id denied by policy",
+		},
+	}
+	for _, tc := range unboundCases {
+		res := h.callMCP(tc.tool, tc.args)
+		if !res.IsError || !strings.Contains(res.Content[0].Text, tc.wantHint) || !strings.Contains(res.Content[0].Text, "denied by policy") {
+			t.Fatalf("%s: expected IsError containing %q and denied by policy, got %+v", tc.name, tc.wantHint, res)
+		}
+		rAfter, nAfter, eAfter := h.countFlowGraph()
+		if rAfter != runsBefore || nAfter != nodesBefore || eAfter != edgesBefore {
+			t.Fatalf("%s: DB mutated on unbound project denial: got (%d/%d/%d), want (%d/%d/%d)",
+				tc.name, rAfter, nAfter, eAfter, runsBefore, nodesBefore, edgesBefore)
 		}
 		if gotCalls := h.driver.promptCalls.Load(); gotCalls != promptCallsBefore {
 			t.Fatalf("%s: promptCalls = %d, want %d", tc.name, gotCalls, promptCallsBefore)
