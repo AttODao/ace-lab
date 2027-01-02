@@ -32,6 +32,7 @@ import (
 )
 
 func TestForgejoWebhookFailClosedAndDraining(t *testing.T) {
+	t.Parallel()
 	// 1. Unconfigured ForgejoWebhookSecretFile == "" MUST fail closed with 503 webhook_not_configured and 0 side effects.
 	env := newTestEnv(t, envConfig{withWebhookSec: false})
 	payload := `{"action":"completed","repository":{"full_name":"org/app"},"workflow_run":{"name":"ci","conclusion":"failure","head_sha":"abc123"}}`
@@ -153,6 +154,7 @@ func (b *controllableFlowExecBackend) SubmitOrRun(ctx context.Context, req gate.
 func (b *controllableFlowExecBackend) StopSession(_ context.Context, _ string) error { return nil }
 
 func TestFlowCancelNonDestructiveDeleteWorktreeCleanupAsyncRetryResumeAndDBProjects(t *testing.T) {
+	t.Parallel()
 	be := &controllableFlowExecBackend{
 		failCmd: map[string]bool{"step-fail": true},
 		doneCmd: "step-down",
@@ -302,6 +304,7 @@ func TestFlowCancelNonDestructiveDeleteWorktreeCleanupAsyncRetryResumeAndDBProje
 }
 
 func TestSessionEventPaginationBootstrapCursorArchiveBadgeAndTitleSearch(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -483,6 +486,7 @@ func TestSessionEventPaginationBootstrapCursorArchiveBadgeAndTitleSearch(t *test
 }
 
 func TestCreateSessionDraftOverridesAndAttachments(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{
 		disallowModels: []string{"banned-*"},
 	})
@@ -614,6 +618,7 @@ func (d *gatingACPDriver) CancelSession(_ string) error                       { 
 func (d *gatingACPDriver) Close()                                             {}
 
 func TestPromptQueueDeleteQuotaPreservesQueueAndSteerReplayHistory(t *testing.T) {
+	t.Parallel()
 	// 1. DELETE /api/v1/sessions/{id}/queue/{queue_id} + loadReplayHistory includes user_steer.
 	env := newTestEnv(t, envConfig{})
 	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": "Queue Ops"})
@@ -845,6 +850,7 @@ func (r *responseRecorderStub) Write(p []byte) (int, error) {
 }
 
 func TestPDFPreviewCSPNoSandbox(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": "PDF Preview"})
 	if st != http.StatusCreated {
@@ -894,6 +900,7 @@ func TestPDFPreviewCSPNoSandbox(t *testing.T) {
 }
 
 func TestBootstrapInitialZeroAfterSeqSkipsEventsDeltaPayloadLoad(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -977,6 +984,7 @@ func TestBootstrapInitialZeroAfterSeqSkipsEventsDeltaPayloadLoad(t *testing.T) {
 }
 
 func TestPostFlowAddNodesHTTPContract(t *testing.T) {
+	t.Parallel()
 	be := &controllableFlowExecBackend{
 		doneCmd: "cmd-n3",
 		doneCh:  make(chan struct{}, 2),
@@ -1191,6 +1199,7 @@ func TestPostFlowAddNodesHTTPContract(t *testing.T) {
 }
 
 func TestGetFlowNodeDetailAndCrossRunIDOR(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 	nowUnix := env.clock.Now().Unix()
@@ -1424,6 +1433,7 @@ func TestGetFlowNodeDetailAndCrossRunIDOR(t *testing.T) {
 }
 
 func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	nowUnix := env.clock.Now().Unix()
 
@@ -1663,8 +1673,9 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 }
 
 func TestListFlowsIncludeGraphNilFlowEngine(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
-	_, _, dataDir, runDir := isolateXDG(t, tmp, false)
+	_, _, dataDir, runDir := isolateXDGDirs(t, tmp, false)
 	clock := config.NewFakeClock(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
 	nowUnix := clock.Now().Unix()
 
@@ -1791,6 +1802,7 @@ func TestListFlowsIncludeGraphNilFlowEngine(t *testing.T) {
 }
 
 func TestFlowSteerRetryDrainingAndCleanupCustomGitBranch(t *testing.T) {
+	t.Parallel()
 	be := &controllableFlowExecBackend{
 		failCmd: map[string]bool{"step-drain-fail": true},
 	}
@@ -1902,6 +1914,7 @@ func TestFlowSteerRetryDrainingAndCleanupCustomGitBranch(t *testing.T) {
 }
 
 func TestStreamWSWarningFrameIsolatedFromPersistedEventStream(t *testing.T) {
+	t.Parallel()
 	subReady := make(chan struct{}, 1)
 	env := newTestEnv(t, envConfig{
 		onStreamSubscribed: func() {
@@ -2062,6 +2075,7 @@ func TestStreamWSWarningFrameIsolatedFromPersistedEventStream(t *testing.T) {
 }
 
 func TestGetBlobStreamsLargeZstdAndSandboxedSVG(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	type uploadResp struct {
@@ -2259,6 +2273,7 @@ func steerQueueOrphans(t *testing.T, steerDir string) []string {
 // against a single session ID yields only deterministic statuses with no 500s, no panics,
 // no deadlocks, no orphaned steer queue files, and no goroutine leak.
 func TestSessionCoordinatorConcurrentMutationsAndStopSLA(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": "Concurrency Storm"})
@@ -2490,6 +2505,7 @@ func (u *unifiedSteerExecutor) execCount() int {
 // ExecuteNodeAction dispatch, so shared input validation, the strict action allowlist, and
 // secret scrubbing of steer text exist in exactly one place.
 func TestUnifiedFlowNodeActionRoutes(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	steerExec := &unifiedSteerExecutor{kind: "unified-steer"}
@@ -2657,6 +2673,7 @@ func TestUnifiedFlowNodeActionRoutes(t *testing.T) {
 // end-to-end against a real temp git worktree and SQLite DB for all four modes
 // (preview, code_only, context_only, both) plus the read-only side-session contract.
 func TestHTTPRewindAll4ModesAndSideSessionReadOnly(t *testing.T) {
+	t.Parallel()
 	// setupRewindSession builds a real worktree with one checkpointed turn: a modified
 	// tracked file, a pre-existing untracked .env, an agent-created untracked file, and a
 	// skipped build output.

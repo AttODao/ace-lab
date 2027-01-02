@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, esc, showToast, apiFetch
   } = AceLab;
@@ -254,9 +255,14 @@
     return raw;
   }
 
+  /**
+   * Return whether an editable settings control currently holds user focus.
+   * @returns {boolean}
+   */
   function hasActiveSettingsEditor() {
     if (typeof document === 'undefined' || !document || !document.activeElement) return false;
-    const active = document.activeElement;
+    /** @type {HTMLInputElement} */
+    const active = /** @type {any} */ (document.activeElement);
     const tag = String(active.tagName || '').toUpperCase();
     if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
     if (!isNodeInSettingsHost(active)) return false;
@@ -536,9 +542,15 @@
     return String(val || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   }
 
+  /**
+   * Capture focused settings control metadata so focus/selection survives re-render.
+   * @param {HTMLElement | null} host
+   * @returns {Record<string, any> | null}
+   */
   function captureSettingsFocus(host) {
     if (!host || typeof document === 'undefined' || !document || !document.activeElement) return null;
-    const active = document.activeElement;
+    /** @type {HTMLInputElement} */
+    const active = /** @type {any} */ (document.activeElement);
     if (active === host) return null;
     if (typeof host.contains !== 'function' || !host.contains(active)) return null;
     const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
@@ -1035,6 +1047,7 @@
   }
 
   function currentSlotFallbackState(slotName, slotObj) {
+    /** @type {Partial<AceLabTypes.UserSettings>} */
     const s = state.settings || {};
     const localOv = (s.feature_models && s.feature_models[slotName]) || null;
     if (localOv && typeof localOv === 'object') {
@@ -1084,6 +1097,7 @@
       if (byLabel && byLabel !== labelKey) return byLabel;
       return slotName;
     })();
+    /** @type {Partial<AceLabTypes.UserSettings>} */
     const s = state.settings || {};
     const localOv = (s.feature_models && s.feature_models[slotName]) || null;
 
@@ -2796,19 +2810,21 @@
             authenticatorSelection: pk.authenticatorSelection
           }
         });
-        if (!cred || !cred.response) {
+        /** @type {any} */
+        const credObj = cred;
+        if (!credObj || !credObj.response) {
           throw new Error('Passkey registration cancelled');
         }
-        const resp = cred.response;
+        const resp = credObj.response;
         const transports = typeof resp.getTransports === 'function' ? resp.getTransports() : [];
         const finished = await apiFetch('/api/v1/auth/passkeys/register/finish', {
           method: 'POST',
           json: {
             challenge_id: optsResp.challenge_id,
             name: name || 'Passkey',
-            id: cred.id,
-            rawId: AceLab.bytesToBase64URL(cred.rawId),
-            type: cred.type || 'public-key',
+            id: credObj.id,
+            rawId: AceLab.bytesToBase64URL(credObj.rawId),
+            type: credObj.type || 'public-key',
             response: {
               clientDataJSON: AceLab.bytesToBase64URL(resp.clientDataJSON),
               attestationObject: AceLab.bytesToBase64URL(resp.attestationObject),
@@ -3324,14 +3340,16 @@
 
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
     document.addEventListener('keydown', (evt) => {
-      const target = evt && evt.target;
+      /** @type {HTMLInputElement | null} */
+      const target = /** @type {any} */ (evt && evt.target);
       if (!target || !target.dataset || !target.dataset.settingsSwarmCustom) return;
       if (!evt.key || evt.key !== 'Enter') return;
       if (typeof evt.preventDefault === 'function') evt.preventDefault();
       commitSettingsSwarmCustomInput(target);
     });
     document.addEventListener('change', (evt) => {
-      const target = evt && evt.target;
+      /** @type {HTMLInputElement | null} */
+      const target = /** @type {any} */ (evt && evt.target);
       if (!target || !target.dataset) return;
       if (target.dataset.settingsSwarmCustom) {
         commitSettingsSwarmCustomInput(target);
@@ -3404,7 +3422,8 @@
       }
     });
     document.addEventListener('input', (evt) => {
-      const target = evt && evt.target;
+      /** @type {HTMLInputElement | null} */
+      const target = /** @type {any} */ (evt && evt.target);
       if (!target || !target.dataset) return;
       const eid = String(target.dataset.settingsCredInput || '').trim();
       if (!eid) return;
@@ -3430,7 +3449,8 @@
       }
     });
     document.addEventListener('focusout', (evt) => {
-      const target = evt && evt.target;
+      /** @type {HTMLElement | null} */
+      const target = /** @type {any} */ (evt && evt.target);
       if (target && target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
         disarmSettingsReset();
       }

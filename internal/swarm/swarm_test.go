@@ -881,6 +881,74 @@ func TestSwarmFlexibleWorkerCountAndReviewCap(t *testing.T) {
 	}
 }
 
+func TestStoreListRunsPopulatesWorktreePath(t *testing.T) {
+	ctx := context.Background()
+	h := newTestSwarmHarness(t, nil, nil)
+
+	wtA := filepath.Join(h.repoDir, "wt-a")
+	wtB := filepath.Join(h.repoDir, "wt-b")
+	now := h.clock.Now().Unix()
+
+	seed := func(id, wt string, createdAt int64) {
+		t.Helper()
+		err := h.engine.store.CreateRun(ctx, RunRow{
+			ID:            id,
+			Kind:          "review",
+			Preset:        "review",
+			IsolationMode: IsolationBlind,
+			Title:         "review " + id,
+			Goal:          "verify " + id,
+			WorktreePath:  wt,
+			Status:        StatusDone,
+			Quorum:        1,
+			CreatedAt:     createdAt,
+		}, []MemberRow{{
+			RunID:    id,
+			MemberID: "lens-1",
+			Title:    "Lens 1",
+			RoleKind: RoleLens,
+			EngineID: "eng-primary",
+			ModelID:  "model-v1",
+			Status:   MemberDone,
+		}})
+		if err != nil {
+			t.Fatalf("CreateRun(%s): %v", id, err)
+		}
+	}
+
+	seed("run-wt-empty", "", now)
+	seed("run-wt-a", wtA, now+1)
+	seed("run-wt-b", wtB, now+2)
+
+	runs, err := h.engine.ListRuns(ctx, false, "", 10)
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runs) != 3 {
+		t.Fatalf("ListRuns len = %d, want 3: %+v", len(runs), runs)
+	}
+	want := []struct {
+		id string
+		wt string
+	}{
+		{id: "run-wt-b", wt: wtB},
+		{id: "run-wt-a", wt: wtA},
+		{id: "run-wt-empty", wt: ""},
+	}
+	for i, w := range want {
+		if runs[i].ID != w.id || runs[i].WorktreePath != w.wt {
+			t.Fatalf("runs[%d] = (id=%q, wt=%q), want (%q, %q)", i, runs[i].ID, runs[i].WorktreePath, w.id, w.wt)
+		}
+		info, gerr := h.engine.GetRun(ctx, w.id, false, 0, 1)
+		if gerr != nil {
+			t.Fatalf("GetRun(%s): %v", w.id, gerr)
+		}
+		if info.WorktreePath != runs[i].WorktreePath {
+			t.Fatalf("GetRun(%s).WorktreePath = %q != ListRuns %q", w.id, info.WorktreePath, runs[i].WorktreePath)
+		}
+	}
+}
+
 func TestSwarmControlAddMemberPhaseAndCapGate(t *testing.T) {
 	ctx := context.Background()
 

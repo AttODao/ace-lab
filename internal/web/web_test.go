@@ -27011,8 +27011,6 @@ function createWebEnv(opts) {
     setItem: (k, v) => sessionStore.set(k, String(v)),
     removeItem: (k) => sessionStore.delete(k)
   };
-  const setTimer = typeof o.setTimeout === 'function' ? o.setTimeout : (fn, ms) => setTimeout(fn, ms);
-  const clearTimer = typeof o.clearTimeout === 'function' ? o.clearTimeout : (id) => clearTimeout(id);
   const win = {
     innerWidth: o.innerWidth || 1280, innerHeight: 900, location: winLocation, history, document: doc,
     localStorage, sessionStorage, navigator, Notification: class { static async requestPermission() { return 'denied'; } },
@@ -27020,7 +27018,7 @@ function createWebEnv(opts) {
     visualViewport: { width: o.innerWidth || 1280, height: 900, scale: 1, offsetLeft: 0, offsetTop: 0, addEventListener() {}, removeEventListener() {} },
     addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
     removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter((f) => f !== fn); },
-    setTimeout: setTimer, clearTimeout: clearTimer
+    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id)
   };
   const env = {
     doc, win, root, historyCalls, fetchCalls, wsInstances, storage, sessionStore, winLocation, byIdMap,
@@ -27035,7 +27033,7 @@ function createWebEnv(opts) {
     btoa: (x) => Buffer.from(String(x), 'binary').toString('base64'),
     localStorage, sessionStorage, navigator, document: doc, window: win, location: winLocation,
     WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
-    setTimeout: setTimer, clearTimeout: clearTimer,
+    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id),
     setInterval: () => 1, clearInterval: () => {},
     fetch: async (url, ropts) => {
       const method = String((ropts && ropts.method) || 'GET').toUpperCase();
@@ -29433,821 +29431,751 @@ const mkDraft = (id, text, updatedAt) => ({
 	runEmbeddedSPAScriptHarness(t, "draft_sync_review_round1_fixes_harness", harness)
 }
 
-func TestEmbeddedSPADraftSessionSettingsPersistence(t *testing.T) {
-	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + `
-const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
-  '<div id="view-chat" class="view active"></div>' +
-  '<div id="view-sessions" class="view"></div>' +
-  '<div id="sidebar-sections"></div>' +
-  '<div id="popover-host" hidden></div>' +
-  '<div id="timeline-host"></div>' +
-  '<div id="unattended-card" hidden><span id="unattended-summary-text"></span><div id="unattended-list"></div></div>' +
-  '<button id="hdr-proj-btn"></button><span id="hdr-title"></span>' +
-  '<button id="session-rounds-btn"><span id="session-rounds-badge"></span></button>' +
-  '<textarea id="chat-in"></textarea></body>';
+func TestWebSPACheckJSZeroErrors(t *testing.T) {
+	// Zero-build embed invariant: tsconfig.json and types.d.ts must live in internal/web/
+	// (NOT inside internal/web/static/ or StaticFS()).
+	staticFS := StaticFS()
+	for _, forbidden := range []string{"tsconfig.json", "types.d.ts"} {
+		if _, err := fs.Stat(staticFS, forbidden); err == nil {
+			t.Fatalf("StaticFS() must not embed %s", forbidden)
+		}
+		if _, err := os.Stat(forbidden); err != nil {
+			t.Fatalf("expected %s in internal/web/: %v", forbidden, err)
+		}
+	}
 
-const modelsFixture = [
-  { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', display_name: 'Model One', role: 'implementer', efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
-  { model_id: 'm2', engine_id: 'eng-b', behavior_profile_id: 'bp-2', display_name: 'Model Two', role: 'architect', efforts: ['low', 'medium', 'high'], default_effort: 'medium' }
-];
-const projectsFixture = [
-  { id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [] },
-  { id: 'proj-b', monogram: 'BET', display_name: 'Beta', root_path: '/tmp/beta', accent_token: 'blue', category_glyph: 'app', pinned_rank: 2, session_count: 0, needs_attention_count: 0, default_linked_project_ids: [] }
-];
-const sess1 = { id: 'sess-1', title: 'Existing Session', primary_project_id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', accent_token: 'aqua', mode: 'act', unattended_mode: false, attention_state: 'idle', turn_count: 1, updated_at: 1700000200 };
-
-const serverDrafts = new Map();
-const sharedStorage = new Map();
-const sharedSessionStore = new Map();
-
-function makeBootEnv(extraOpts) {
-  byIdMap.clear();
-  const o = extraOpts || {};
-  const storage = o.storage || sharedStorage;
-  const createdSessions = [];
-  const env = createWebEnv({
-    html: pageHTML,
-    hash: o.hash !== undefined ? o.hash : '',
-    storage,
-    sessionStorage: o.sessionStorage || sharedSessionStore,
-    fetch: (call) => {
-      const url = call.url;
-      if (url.startsWith('/api/v1/bootstrap')) {
-        return makeResp(200, {
-          projects: cloneObj(projectsFixture),
-          general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
-          workers_summary: { warm: 1, max_warm: 4, running: 0 },
-          quota: [], quota_buckets: [], swarms: [], offload_leases: [],
-          available_models: cloneObj(modelsFixture),
-          default_chat_model: { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' },
-          settings: { ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2, hide_flow_sessions: false },
-          settings_revision: 1,
-          sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sess1)] },
-          prompt_drafts: Array.from(serverDrafts.values()).map(cloneObj),
-          session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
-        });
-      }
-      if (call.method === 'PUT' && url.startsWith('/api/v1/drafts/prompts/')) {
-        const id = decodeURIComponent(url.slice('/api/v1/drafts/prompts/'.length).split('?')[0]);
-        const body = JSON.parse(call.body);
-        serverDrafts.set(id, Object.assign({ id }, body));
-        return makeResp(200, { ok: true, draft: serverDrafts.get(id) });
-      }
-      if (call.method === 'DELETE' && url.startsWith('/api/v1/drafts/prompts/')) {
-        const id = decodeURIComponent(url.slice('/api/v1/drafts/prompts/'.length).split('?')[0]);
-        serverDrafts.delete(id);
-        return makeResp(200, { ok: true, deleted: true });
-      }
-      if (call.method === 'POST' && url === '/api/v1/sessions') {
-        const body = JSON.parse(call.body);
-        createdSessions.push(body);
-        if (body.draft_id) serverDrafts.delete(body.draft_id);
-        return makeResp(200, { id: 'sess-created-1', title: body.title || 'New', mode: body.mode, unattended_mode: body.unattended_mode, model_id: body.model_id, engine_id: body.engine_id, effort: body.effort, plan_swarm_review_rounds: body.plan_swarm_review_rounds, impl_swarm_review_rounds: body.impl_swarm_review_rounds, attention_state: 'running', turn_count: 1 });
-      }
-      if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
-      if (url.indexOf('/side-session') !== -1) return makeResp(200, { exists: false, session: null, configured_slot: null, events: [] });
-      if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: cloneObj(sess1), events: [], checkpoints: [], prompt_queue: [] });
-      if (url.startsWith('/api/v1/sessions/sess-created-1')) return makeResp(200, { session: { id: 'sess-created-1', title: 'New', attention_state: 'running', turn_count: 1 }, events: [], checkpoints: [], prompt_queue: [] });
-      return makeResp(200, {});
-    }
-  });
-  env.createdSessions = createdSessions;
-  return env;
+	tscPath, err := exec.LookPath("tsc")
+	if err != nil {
+		t.Fatalf("tsc binary missing from PATH (needed for non-skipping checkJs verification): %v", err)
+	}
+	cmd := exec.Command(tscPath, "--project", "tsconfig.json", "--noEmit")
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("tsc --project tsconfig.json --noEmit failed: %v\n%s", cerr, string(out))
+	}
 }
 
-const promptCalls = (env, method) => env.fetchCalls.filter(c => c.method === method && c.url.startsWith('/api/v1/drafts/prompts/'));
+func TestWebSPABatchPinSteerUI(t *testing.T) {
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {},
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener() {}, removeEventListener() {},
+    focus() {}, scrollIntoView() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; }
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+let fetchMode = 'ok';
+const postCalls = [];
+const ctx = {
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:9119', hash: '' },
+    history: { length: 1, state: null, pushState() {}, replaceState() {}, back() {} },
+    addEventListener() {}, removeEventListener() {},
+    matchMedia: () => ({ matches: false })
+  },
+  document: {
+    documentElement: { lang: 'en', setAttribute() {}, dataset: {} },
+    body: makeEl('body', 'body'),
+    title: '',
+    activeElement: null,
+    getElementById: (id) => getEl(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: (tag) => makeEl('', tag)
+  },
+  navigator: { language: 'en-US', languages: ['en-US'] },
+  localStorage: { _m: new Map(), getItem(k) { return this._m.has(k) ? this._m.get(k) : null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+  URLSearchParams, TextEncoder,
+  setTimeout, clearTimeout, setInterval, clearInterval,
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (method === 'POST' && String(url).includes('/messages')) {
+      postCalls.push({ url: String(url), method, body: opts && opts.body ? JSON.parse(opts.body) : null });
+      if (fetchMode === 'network_err') throw new TypeError('Failed to fetch');
+      if (fetchMode === 'http_500') {
+        return {
+          ok: false, status: 500,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ error: { code: 'internal_error', message: 'Backend <script>boom</script>' } }),
+          text: async () => ''
+        };
+      }
+      return {
+        ok: true, status: 202,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ id: 'msg-1', delivery: 'steer', status: 'accepted' }),
+        text: async () => ''
+      };
+    }
+    if (String(url).includes('/api/v1/bootstrap')) {
+      return {
+        ok: true, status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          projects: [],
+          sessions_buckets: {
+            needs_attention: [],
+            active_now: [{ id: 's-pin-1', title: 'Pin Review Test', attention_state: 'running', engine_id: 'eng-1', mode: 'act' }],
+            recent: []
+          },
+          workers: { warm: 1, max_warm: 2, running: 1 },
+          quota: [],
+          available_models: []
+        }),
+        text: async () => ''
+      };
+    }
+    if (String(url).includes('/api/v1/sessions/s-pin-1')) {
+      return {
+        ok: true, status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          session: { id: 's-pin-1', title: 'Pin Review Test', attention_state: 'running', engine_id: 'eng-1', mode: 'act' },
+          events: [],
+          checkpoints: [],
+          prompt_queue: []
+        }),
+        text: async () => ''
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}), text: async () => '' };
+  },
+  console
+};
+ctx.window.window = ctx.window;
+ctx.window.document = ctx.document;
+vm.createContext(ctx);
+for (const fp of scriptFiles) {
+  vm.runInContext(fs.readFileSync(fp, 'utf8'), ctx, { filename: fp });
+}
+
+const AceLab = ctx.window.AceLab;
+const state = AceLab.state;
 
 (async () => {
-  // (a) Untouched blank draft does NOT auto-save to localStorage or emit PUT.
-  let env = makeBootEnv();
-  await env.flush(24);
-  let A = env.AceLab;
-  A.startLazyDraft(null, { silent: true });
-  await env.flush(8);
-  const draftId = A.state.draft.id;
-  assert.strictEqual(A.state.newDrafts.length, 0, '(a) untouched blank draft is not in state.newDrafts');
-  assert(!sharedStorage.get(A.NEW_DRAFTS_KEY) || sharedStorage.get(A.NEW_DRAFTS_KEY) === '[]', '(a) untouched blank draft not saved to localStorage');
-  assert.strictEqual(promptCalls(env, 'PUT').length, 0, '(a) untouched blank draft emits zero PUTs');
-  A.syncActiveComposerToState();
-  await env.flush(4);
-  assert.strictEqual(A.state.newDrafts.length, 0, '(a) syncActiveComposerToState keeps untouched blank draft unsaved');
-  assert.strictEqual(promptCalls(env, 'PUT').length, 0, '(a) still zero PUTs');
-  assert(!env.doc.getElementById('draft-composer-bar').innerHTML.includes('discard-draft'), '(a) Discard button hidden on untouched blank draft');
+  await new Promise((r) => setTimeout(r, 20));
+  state.currentSessionId = 's-pin-1';
+  state.currentSession = { id: 's-pin-1', title: 'Pin Review Test', attention_state: 'running', engine_id: 'eng-1', mode: 'act' };
+  state.draft = null;
+  state.sessionsBuckets = { needs_attention: [], active_now: [state.currentSession], recent: [] };
+  // 1. Multi-line diff pin creation via file_viewer.js actions.
+  state.filePanelOpen = true;
+  state.fileViewMode = 'file';
+  state.fileTab = 'source';
+  state.fileCurrent = {
+    name: 'app.js',
+    rel_path: 'internal/web/static/app.js',
+    path: 'internal/web/static/app.js',
+    kind: 'code',
+    content: 'line 1\nline 2 <img src=x onerror=alert(1)>\nline 3\nline 4'
+  };
+  AceLab.renderFileDrawer();
+  AceLab.actions['fv-select-line']({ dataset: { line: '2' } }, { shiftKey: false });
+  AceLab.actions['fv-select-line']({ dataset: { line: '3' } }, { shiftKey: true });
+  assert.strictEqual(state.reviewPinSelectionStart, 2, 'multi-line range start=2');
+  assert.strictEqual(state.reviewPinSelectionEnd, 3, 'multi-line range end=3');
+  getEl('fv-pin-comment-in').value = 'Escape <script>alert(1)</script> here';
+  AceLab.actions['fv-pin-submit']();
+  assert.strictEqual(state.reviewPins.length, 1, 'diff pin added from file viewer');
+  assert.strictEqual(state.reviewPins[0].kind, 'diff_line');
+  assert.strictEqual(state.reviewPins[0].lineStart, 2);
+  assert.strictEqual(state.reviewPins[0].lineEnd, 3);
+  assert(state.reviewPins[0].lineText.includes('line 2 <img'), 'exact multi-line slice captured');
 
-  // Verify linkedCount on activeHeaderProject for both General and scoped drafts.
-  A.state.draft.linked_project_ids = ['proj-b'];
-  assert.strictEqual(A.activeHeaderProject().linkedCount, 1, 'activeHeaderProject reports linkedCount on General draft');
-  assert.strictEqual(A.hasDraftSessionSettings(A.state.draft), true, 'linked_project_ids counts as custom draft setting');
-  A.state.draft.primary_project_id = 'proj-a';
-  assert.strictEqual(A.activeHeaderProject().linkedCount, 1, 'activeHeaderProject reports linkedCount on project draft');
-  A.state.draft.primary_project_id = null;
-  A.state.draft.linked_project_ids = [];
+  // 2. Visual/DOM EvidenceManifestV2 pin creation via cards_evidence_handoff.js actions.
+  const validSha = 'a'.repeat(64);
+  state.evidence = {
+    turn_seq: 3,
+    manifest: {
+      schema_version: 2,
+      base_sha: 'base123',
+      head_sha: 'head456',
+      gate_summary_line: 'visual check failed',
+      checks: [{
+        check_name: 'web-ui',
+        capture_kind: 'web_playwright',
+        status: 'failed',
+        presentation_mode: 'before_after',
+        captures: [{
+          viewport: '1280x800',
+          before_blob: 'sha256:' + 'b'.repeat(64),
+          after_blob: 'sha256:' + validSha,
+          pixel_diff_ratio: 0.12
+        }],
+        dom_invariant_violations: [{
+          code: 'wcag_contrast',
+          viewport: '1280x800',
+          selector: 'button.<svg onload=alert(2)>',
+          message: 'Contrast 2.1 < 4.5 <img src=x onerror=alert(3)>'
+        }]
+      }]
+    }
+  };
+  AceLab.renderEvidenceCard();
+  const evHTML = getEl('ev-card').innerHTML;
+  assert(evHTML.includes('data-action="ev-pin-capture"'), 'capture pin button rendered');
+  assert(evHTML.includes('data-action="ev-pin-violation"'), 'violation pin button rendered');
+  assert(!evHTML.includes('<svg onload=alert(2)>'), 'violation selector escaped in ev-card');
+  assert(!evHTML.includes('<img src=x onerror=alert(3)>'), 'violation message escaped in ev-card');
+  AceLab.actions['ev-pin-violation']({ dataset: { checkIdx: '0', violIdx: '0' } });
+  getEl('ev-pin-comment-in').value = 'Fix contrast " onmouseover="evil()';
+  AceLab.actions['ev-pin-submit']();
+  assert.strictEqual(state.reviewPins.length, 2, 'visual violation pin added');
+  assert.strictEqual(state.reviewPins[1].kind, 'visual_evidence');
+  assert.strictEqual(state.reviewPins[1].violationRule, 'wcag_contrast');
+  assert.strictEqual(state.reviewPins[1].screenshotHash, validSha);
 
-  // (b) Changing review rounds (0, -1, custom 4), mode, unattended, model, effort with EMPTY prompt auto-saves immediately.
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  await env.flush(4);
-  assert.strictEqual(A.state.newDrafts.length, 1, '(b) setting plan rounds=0 saves draft to state.newDrafts');
-  let puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 1, '(b) plan rounds=0 dispatches immediate PUT without 350ms debounce');
-  assert.strictEqual(JSON.parse(puts[0].body).plan_swarm_review_rounds, 0, '(b) PUT body preserves 0 (not null/falsy)');
-  assert.strictEqual(JSON.parse(puts[0].body).impl_swarm_review_rounds, null, '(b) PUT body sends null for unset impl rounds');
+  // 3. Tray XSS escaping verification.
+  AceLab.renderReviewPinTray();
+  const tray = getEl('review-pin-tray');
+  assert.strictEqual(tray.hidden, false, 'tray visible with 2 pins');
+  assert(!tray.innerHTML.includes('<script>alert(1)</script>'), 'comment script tag escaped');
+  assert(!tray.innerHTML.includes('<img src=x onerror=alert(1)>'), 'snippet img tag escaped');
+  assert(!tray.innerHTML.includes('<svg onload=alert(2)>'), 'selector svg tag escaped');
+  assert(!tray.innerHTML.includes('onmouseover="evil()'), 'attribute injection escaped');
+  assert(tray.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'escaped comment present');
 
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '-1' } });
-  await env.flush(4);
-  puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 2, '(b) impl rounds=-1 dispatches immediate PUT');
-  assert.strictEqual(JSON.parse(puts[1].body).impl_swarm_review_rounds, -1, '(b) PUT body preserves -1');
+  // 4. Fail-safe pin retention on HTTP 500 & network error, clear ONLY on 2xx success.
+  fetchMode = 'http_500';
+  const r500 = await AceLab.sendBatchSteerPins();
+  assert.strictEqual(r500.ok, false, 'HTTP 500 returns ok=false');
+  assert.strictEqual(state.reviewPins.length, 2, 'HTTP 500 retains all queued pins');
+  assert.strictEqual(tray.hidden, false, 'tray remains visible after HTTP 500');
+  assert(!tray.innerHTML.includes('<script>boom</script>'), 'error banner escaped');
+  assert(tray.innerHTML.includes('&lt;script&gt;boom&lt;/script&gt;'), 'escaped error shown in tray');
 
-  env.doc.dispatch('change', { target: { tagName: 'INPUT', value: '4', dataset: { draftRounds: '1', sessionRoundsCustom: 'plan_swarm_review_rounds' } } });
-  await env.flush(4);
-  puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 3, '(b) custom rounds=4 dispatches immediate PUT');
-  assert.strictEqual(JSON.parse(puts[2].body).plan_swarm_review_rounds, 4, '(b) PUT body preserves custom 4');
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  await env.flush(4);
+  fetchMode = 'network_err';
+  const rNet = await AceLab.sendBatchSteerPins();
+  assert.strictEqual(rNet.ok, false, 'network error returns ok=false');
+  assert.strictEqual(state.reviewPins.length, 2, 'network error retains all queued pins');
 
-  A.actions['set-mode']({ dataset: { mode: 'ask_plan' } });
-  await env.flush(4);
-  puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 5, '(b) set-mode dispatches immediate PUT');
-  assert.strictEqual(JSON.parse(puts[4].body).mode, 'ask_plan', '(b) PUT body has ask_plan');
+  fetchMode = 'ok';
+  const callsBeforeOk = postCalls.length;
+  const rOk = await AceLab.sendBatchSteerPins();
+  assert.strictEqual(rOk.ok, true, '2xx returns ok=true');
+  assert.strictEqual(rOk.count, 2, '2xx reports 2 sent pins');
+  assert.strictEqual(postCalls.length, callsBeforeOk + 1, 'exactly ONE POST fired for batch steer');
+  const sentReq = postCalls[postCalls.length - 1];
+  assert.strictEqual(sentReq.url, '/api/v1/sessions/s-pin-1/messages');
+  assert.strictEqual(sentReq.body.delivery, 'steer', 'delivery must be steer');
+  assert(sentReq.body.content.includes('internal/web/static/app.js:L2-L3'), 'batch content includes multi-line diff range');
+  assert(sentReq.body.content.includes('wcag_contrast'), 'batch content includes visual violation rule');
+  assert.deepStrictEqual(sentReq.body.attachment_hashes, [validSha], 'valid screenshot hash attached');
+  assert.strictEqual(state.reviewPins.length, 0, 'pins cleared ONLY after 2xx success');
+  assert.strictEqual(tray.hidden, true, 'tray hidden once pins cleared');
 
-  A.actions['toggle-unattended']();
-  await env.flush(4);
-  puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 6, '(b) toggle-unattended dispatches immediate PUT');
-  assert.strictEqual(JSON.parse(puts[5].body).unattended_mode, true, '(b) PUT body has unattended_mode=true');
+  // 5. Caps: MAX_REVIEW_PINS = 50 and MAX_BATCH_STEER_BYTES = 256 KiB.
+  assert.strictEqual(AceLab.MAX_REVIEW_PINS, 50);
+  assert.strictEqual(AceLab.MAX_BATCH_STEER_BYTES, 256 * 1024);
+  for (let i = 1; i <= 50; i++) {
+    const res = AceLab.addReviewPin({ kind: 'diff_line', path: 'a.go', lineStart: i, lineEnd: i, lineText: 'x', comment: 'c' + i });
+    assert.strictEqual(res.ok, true, 'pin #' + i + ' accepted');
+  }
+  const res51 = AceLab.addReviewPin({ kind: 'diff_line', path: 'a.go', lineStart: 51, lineEnd: 51, lineText: 'x', comment: 'overflow' });
+  assert.strictEqual(res51.ok, false, '51st pin rejected');
+  assert.strictEqual(state.reviewPins.length, 50, 'queue remains capped at 50');
 
-  A.actions['apply-model']({ dataset: { modelId: 'm2', engineId: 'eng-b' } });
-  await env.flush(4);
-  puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 7, '(b) apply-model dispatches immediate PUT');
-  assert.strictEqual(JSON.parse(puts[6].body).model_id, 'm2', '(b) PUT body has model_id=m2');
-  assert.strictEqual(JSON.parse(puts[6].body).engine_id, 'eng-b', '(b) PUT body has engine_id=eng-b');
-  assert.strictEqual(JSON.parse(puts[6].body).behavior_profile_id, 'bp-2', '(b) PUT body has behavior_profile_id=bp-2');
+  const firstId = state.reviewPins[0].id;
+  AceLab.actions['review-pin-remove']({ dataset: { pinId: firstId } });
+  assert.strictEqual(state.reviewPins.length, 49, 'single pin removed');
+  AceLab.actions['review-pins-clear']();
+  assert.strictEqual(state.reviewPins.length, 0, 'all pins cleared');
 
-  A.actions['select-effort']({ dataset: { effort: 'high' } });
-  await env.flush(4);
-  puts = promptCalls(env, 'PUT');
-  assert.strictEqual(puts.length, 8, '(b) select-effort dispatches immediate PUT');
-  assert.strictEqual(JSON.parse(puts[7].body).effort, 'high', '(b) PUT body has effort=high');
+  const hugeComment = 'x'.repeat(270 * 1024);
+  const resHuge = AceLab.addReviewPin({ kind: 'diff_line', path: 'big.go', lineStart: 1, lineEnd: 1, lineText: 'y', comment: hugeComment });
+  assert.strictEqual(resHuge.ok, false, 'pin exceeding 256 KiB rejected');
+  assert.strictEqual(state.reviewPins.length, 0, 'oversized pin not added');
+  const fmtOversized = AceLab.formatBatchSteerMessage([{ id: 'raw-1', kind: 'diff_line', path: 'big.go', lineStart: 1, lineEnd: 1, lineText: 'y', comment: hugeComment, createdAt: 1 }]);
+  assert.strictEqual(fmtOversized.truncated, true, 'formatBatchSteerMessage flags truncation over 256 KiB');
+  assert(fmtOversized.bytes <= 256 * 1024, 'formatted bytes strictly <= 256 KiB');
 
-  const storedDrafts = JSON.parse(sharedStorage.get(A.NEW_DRAFTS_KEY));
-  assert.strictEqual(storedDrafts.length, 1, '(b) localStorage holds the settings-only draft');
-  assert.strictEqual(storedDrafts[0].plan_swarm_review_rounds, 0, '(b) localStorage preserves plan_swarm_review_rounds=0');
-  assert.strictEqual(storedDrafts[0].impl_swarm_review_rounds, -1, '(b) localStorage preserves impl_swarm_review_rounds=-1');
-  const sbHTML = env.doc.getElementById('sidebar-sections').innerHTML;
-  assert(sbHTML.includes('DRAFTS') && sbHTML.includes('Ask') && sbHTML.includes('Auto') && sbHTML.includes('Plan 0') && sbHTML.includes('Impl ∞') && sbHTML.includes('Model Two') && sbHTML.includes('High'), '(b) sidebar DRAFTS shows concise settings summary: ' + sbHTML);
-  assert(env.doc.getElementById('draft-composer-bar').innerHTML.includes('discard-draft'), '(b) Discard button shown for settings-only draft');
-
-  // (c) Switching to existing session and back preserves ALL draft settings & header badge.
-  await A.selectSession('sess-1');
-  await env.flush(8);
-  assert.strictEqual(A.state.currentSessionId, 'sess-1', '(c) switched to sess-1');
-  assert.strictEqual(A.state.draft, null, '(c) draft cleared while viewing sess-1');
-  A.resumeNewDraft(draftId);
-  await env.flush(8);
-  assert.strictEqual(A.state.draft && A.state.draft.id, draftId, '(c) resumed draft');
-  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, 0, '(c) preserved plan rounds=0');
-  assert.strictEqual(A.state.draftImplSwarmReviewRounds, -1, '(c) preserved impl rounds=-1');
-  assert.strictEqual(A.state.draftMode, 'ask_plan', '(c) preserved ask_plan mode');
-  assert.strictEqual(A.state.draftUnattended, true, '(c) preserved unattended=true');
-  assert.strictEqual(A.state.draft.model_id, 'm2', '(c) preserved model_id');
-  assert.strictEqual(A.state.draft.effort, 'high', '(c) preserved effort');
-  assert.strictEqual(env.doc.getElementById('session-rounds-badge').textContent, '0·∞', '(c) header badge shows 0·∞');
-  assert.strictEqual(env.doc.getElementById('unattended-card').hidden, false, '(c) unattended card visible');
-
-  // (d) Full page reload restores settings-only draft via lastChatTarget + bootstrap prompt_drafts.
-  let envReload = makeBootEnv({ hash: '', storage: sharedStorage });
-  await envReload.flush(24);
-  let AR = envReload.AceLab;
-  assert.strictEqual(AR.state.draft && AR.state.draft.id, draftId, '(d) reload restored active draft');
-  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, 0, '(d) reload restored plan rounds=0');
-  assert.strictEqual(AR.state.draftImplSwarmReviewRounds, -1, '(d) reload restored impl rounds=-1');
-  assert.strictEqual(AR.state.draftMode, 'ask_plan', '(d) reload restored ask_plan');
-  assert.strictEqual(AR.state.draftUnattended, true, '(d) reload restored unattended=true');
-  assert.strictEqual(AR.state.draft.model_id, 'm2', '(d) reload restored model_id');
-  assert.strictEqual(AR.state.draft.engine_id, 'eng-b', '(d) reload restored engine_id');
-  assert.strictEqual(AR.state.draft.behavior_profile_id, 'bp-2', '(d) reload restored behavior_profile_id');
-  assert.strictEqual(AR.state.draft.effort, 'high', '(d) reload restored effort');
-  assert.strictEqual(envReload.doc.getElementById('session-rounds-badge').textContent, '0·∞', '(d) reload header badge 0·∞');
-  assert.strictEqual(envReload.doc.getElementById('unattended-card').hidden, false, '(d) reload unattended card visible');
-
-  // (e) Multi-tab WS drafts_updated upsert and mergeServerDrafts update active draft, badge, and open session-rounds popover.
-  AR.actions['open-session-rounds']({});
-  await envReload.flush(4);
-  assert.strictEqual(AR.state.popover && AR.state.popover.kind, 'session-rounds', '(e) session-rounds popover opened');
-  const ws = envReload.wsInstances[0];
-  const wsTs = Number(AR.state.draft.updated_at || 0) + 1000;
-  ws.emit('message', {
-    data: JSON.stringify({
-      type: 'event', seq: 0, kind: 'drafts_updated',
-      payload: JSON.stringify({
-        scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
-        draft: Object.assign({}, AR.state.draft, {
-          plan_swarm_review_rounds: 3, impl_swarm_review_rounds: 0,
-          mode: 'act', unattended_mode: false, effort: 'low', updated_at: wsTs
-        })
-      })
-    })
-  });
-  await envReload.flush(8);
-  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, 3, '(e) WS updated plan rounds to 3');
-  assert.strictEqual(AR.state.draftImplSwarmReviewRounds, 0, '(e) WS updated impl rounds to 0');
-  assert.strictEqual(AR.state.draftMode, 'act', '(e) WS updated mode to act');
-  assert.strictEqual(AR.state.draftUnattended, false, '(e) WS updated unattended to false');
-  assert.strictEqual(envReload.doc.getElementById('session-rounds-badge').textContent, '3·0', '(e) WS updated header badge to 3·0');
-  assert.strictEqual(envReload.doc.getElementById('unattended-card').hidden, true, '(e) WS hid unattended card');
-  assert(envReload.doc.getElementById('popover-host').innerHTML.includes('Plan: 3 · Impl: 0'), '(e) WS refreshed open session-rounds popover');
-
-  const mergeTs = wsTs + 1000;
-  AR.mergeServerDrafts([Object.assign({}, AR.state.draft, {
-    plan_swarm_review_rounds: -1, impl_swarm_review_rounds: 5,
-    mode: 'ask_plan', unattended_mode: true, updated_at: mergeTs
-  })], {});
-  await envReload.flush(8);
-  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, -1, '(e) mergeServerDrafts updated plan rounds to -1');
-  assert.strictEqual(AR.state.draftImplSwarmReviewRounds, 5, '(e) mergeServerDrafts updated impl rounds to 5');
-  assert.strictEqual(AR.state.draftMode, 'ask_plan', '(e) mergeServerDrafts updated mode to ask_plan');
-  assert.strictEqual(AR.state.draftUnattended, true, '(e) mergeServerDrafts updated unattended to true');
-  assert.strictEqual(envReload.doc.getElementById('session-rounds-badge').textContent, '∞·5', '(e) mergeServerDrafts updated badge to ∞·5');
-  assert(envReload.doc.getElementById('popover-host').innerHTML.includes('Plan: ∞ · Impl: 5'), '(e) mergeServerDrafts refreshed open session-rounds popover');
-
-  // (f) Clearing prompt text keeps customized settings; reverting ALL settings deletes draft; re-edit advances monotonically past tombstone.
-  envReload.doc.getElementById('chat-in').value = 'temporary prompt';
-  AR.syncActiveComposerToState({ immediate: true });
-  await envReload.flush(4);
-  envReload.doc.getElementById('chat-in').value = '';
-  AR.syncActiveComposerToState({ immediate: true });
-  await envReload.flush(4);
-  assert(AR.findNewDraft(draftId), '(f) clearing text keeps draft with custom settings');
-  assert.strictEqual(promptCalls(envReload, 'DELETE').length, 0, '(f) clearing text emits zero DELETEs');
-  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, -1, '(f) clearing text preserves plan rounds');
-
-  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '' } });
-  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '' } });
-  AR.actions['set-mode']({ dataset: { mode: 'act' } });
-  AR.actions['toggle-unattended']();
-  AR.actions['apply-model']({ dataset: { modelId: 'm1', engineId: 'eng-a' } });
-  AR.actions['select-effort']({ dataset: { effort: 'medium' } });
-  await envReload.flush(8);
-  assert.strictEqual(AR.findNewDraft(draftId), null, '(f) reverting all settings deletes draft');
-  assert.strictEqual(AR.state.draft.user_overridden_controls, false, '(f) reverting all settings resets user_overridden_controls');
-  assert.strictEqual(promptCalls(envReload, 'DELETE').length, 1, '(f) reverting all settings emits DELETE');
-  const prevTomb = Number(AR.state.promptDraftTombstones[draftId] || 0);
-  assert(prevTomb > 0, '(f) tombstone recorded on revert');
-
-  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '4' } });
-  await envReload.flush(8);
-  const reEdited = AR.findNewDraft(draftId);
-  assert(reEdited && reEdited.plan_swarm_review_rounds === 4, '(f) re-editing same draft ID after revert succeeds');
-  assert(Number(reEdited.updated_at) > prevTomb, '(f) re-edited draft updated_at advances monotonically past tombstone');
-  assert.strictEqual(Number(AR.state.draft.updated_at), Number(reEdited.updated_at), '(f) active draft updated_at stays aligned');
-  assert.strictEqual(AR.state.promptDraftTombstones[draftId], undefined, '(f) tombstone cleared after re-edit');
-
-  // (g) applyResolvedSettings updates untouched blank draft, never clobbers custom review rounds or overridden controls.
-  AR.startLazyDraft(null, { silent: true });
-  await envReload.flush(4);
-  AR.applyResolvedSettings({ ui_language: 'en', default_mode: 'ask_plan', default_unattended: true, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2 }, 10, { model_id: 'm2', engine_id: 'eng-b', behavior_profile_id: 'bp-2', effort: 'high' });
-  assert.strictEqual(AR.state.draft.mode, 'ask_plan', '(g) untouched blank draft follows new default_mode');
-  assert.strictEqual(AR.state.draft.unattended_mode, true, '(g) untouched blank draft follows new default_unattended');
-  assert.strictEqual(AR.state.draft.model_id, 'm2', '(g) untouched blank draft follows new default model');
-  assert.strictEqual(AR.state.draft.effort, 'high', '(g) untouched blank draft follows new default effort');
-
-  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  AR.state.draft.user_overridden_controls = false;
-  AR.applyResolvedSettings({ ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2 }, 11, { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' });
-  assert.strictEqual(AR.state.draft.mode, 'ask_plan', '(g) draft with custom review rounds not clobbered by applyResolvedSettings');
-  assert.strictEqual(AR.state.draft.unattended_mode, true, '(g) unattended not clobbered');
-  assert.strictEqual(AR.state.draft.model_id, 'm2', '(g) model not clobbered');
-  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, 0, '(g) review rounds preserved');
-
-  // (h) Submitting restored draft sends all session settings in POST /api/v1/sessions.
-  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '-1' } });
-  await envReload.flush(4);
-  const submitDraftId = AR.state.draft.id;
-  envReload.doc.getElementById('chat-in').value = 'Launch with restored draft settings';
-  await AR.sendComposerMessage();
-  await envReload.flush(12);
-  assert.strictEqual(envReload.createdSessions.length, 1, '(h) POST /api/v1/sessions dispatched');
-  const sent = envReload.createdSessions[0];
-  assert.strictEqual(sent.plan_swarm_review_rounds, 0, '(h) POST includes plan_swarm_review_rounds=0');
-  assert.strictEqual(sent.impl_swarm_review_rounds, -1, '(h) POST includes impl_swarm_review_rounds=-1');
-  assert.strictEqual(sent.mode, 'ask_plan', '(h) POST includes mode=ask_plan');
-  assert.strictEqual(sent.unattended_mode, true, '(h) POST includes unattended_mode=true');
-  assert.strictEqual(sent.model_id, 'm2', '(h) POST includes model_id=m2');
-  assert.strictEqual(sent.engine_id, 'eng-b', '(h) POST includes engine_id=eng-b');
-  assert.strictEqual(sent.behavior_profile_id, 'bp-2', '(h) POST includes behavior_profile_id=bp-2');
-  assert.strictEqual(sent.effort, 'high', '(h) POST includes effort=high');
-  assert.strictEqual(sent.draft_id, submitDraftId, '(h) POST includes draft_id');
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
-	runEmbeddedSPAScriptHarness(t, "draft_session_settings_persistence_harness", harness)
+	runEmbeddedSPAScriptHarness(t, "batch_pin_steer_ui_harness", harness)
 }
 
-func TestEmbeddedSPADraftSessionSettingsReviewRound1Fixes(t *testing.T) {
-	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + `
-const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
-  '<div id="view-chat" class="view active"></div>' +
-  '<div id="view-sessions" class="view"></div>' +
-  '<div id="sidebar-sections"></div>' +
-  '<div id="popover-host" hidden></div>' +
-  '<div id="timeline-host"></div>' +
-  '<div id="unattended-card" hidden><span id="unattended-summary-text"></span><div id="unattended-list"></div></div>' +
-  '<button id="hdr-proj-btn"></button><span id="hdr-title"></span>' +
-  '<button id="session-rounds-btn"><span id="session-rounds-badge"></span></button>' +
-  '<textarea id="chat-in"></textarea></body>';
+// TestWebSPARunSyncCurrentSessionDemotionRegressions pins the symmetric demotion branch
+// in runSyncCurrentSessionOnce (sidebar_sessions.js):
+//
+//	(a) GET /api/v1/sessions/{id} returning idle with turn_count >= activeEntry.turn_count
+//	    demotes the session from active_now to recent, syncs turn_count/updated_at, clears
+//	    stale liveTurns[sid], and updates workersSummary.running,
+//	(b) a stale idle response with turn_count < activeEntry.turn_count (and non-newer
+//	    updated_at) or while a newer in-flight optimistic live turn with turnSeq > turn_count
+//	    is active does NOT demote the running session out of active_now and triggers zero
+//	    bootstrap calls, whereas a post-rewind turn_count decrease with strictly newer
+//	    updated_at DOES demote to idle and adopts the rewound turn_count,
+//	(c) GET /api/v1/sessions/{id} returning errored, handoff, blocked, or archived while the
+//	    session is still in active_now clears stale liveTurns[sid] + collapsedOutputs and
+//	    triggers loadBootstrap(true) when fresh, preserves a strictly newer live turn, and
+//	    triggers zero bootstrap resyncs when stale.
+func TestWebSPARunSyncCurrentSessionDemotionRegressions(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const wsInstances = [];
+class FakeNotification {
+  constructor(title, opts) { this.title = title; this.opts = opts || {}; }
+}
+FakeNotification.permission = 'denied';
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const mkSess = (id, over) => Object.assign({
+  id, primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: id, mode: 'act', unattended_mode: false, source: 'web',
+  active_flow_run_id: null, flow_node_id: null,
+  attention_state: 'idle', turn_count: 0, updated_at: 1000
+}, over || {});
 
-const modelsFixture = [
-  { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', display_name: 'Model One', role: 'implementer', efforts: ['low', 'medium', 'high'], default_effort: 'medium' }
-];
-const projectsFixture = [
-  { id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [], plan_swarm_review_rounds: 3, impl_swarm_review_rounds: 4 }
-];
-const sess1 = { id: 'sess-1', title: 'Existing Session', primary_project_id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', accent_token: 'aqua', mode: 'act', unattended_mode: false, attention_state: 'idle', turn_count: 1, updated_at: 1700000200 };
-
-const timerMap = new Map();
-let timerSeq = 0;
-let deferNextPromptPut = null;
-const runTimers = () => {
-  for (const [id, t] of Array.from(timerMap.entries())) {
-    timerMap.delete(id);
-    try { t.fn(); } catch (err) { /* ignore */ }
-  }
+let bootstrapCalls = 0;
+let bootstrapSessions = {
+  needs_attention: [], active_now: [],
+  recent: [mkSess('s-demote', { attention_state: 'idle', turn_count: 2, updated_at: 1500 })]
 };
+let sessionGetProvider = null;
 
-byIdMap.clear();
-const env = createWebEnv({
-  html: pageHTML,
-  setTimeout: (fn, ms) => { const id = ++timerSeq; timerMap.set(id, { fn, ms }); return id; },
-  clearTimeout: (id) => { timerMap.delete(id); },
-  fetch: (call) => {
-    const url = call.url;
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Notification: FakeNotification,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
     if (url.startsWith('/api/v1/bootstrap')) {
+      bootstrapCalls += 1;
       return makeResp(200, {
-        projects: cloneObj(projectsFixture),
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: bootstrapSessions.needs_attention.length, default_linked_project_ids: [] }],
         general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
-        workers_summary: { warm: 1, max_warm: 4, running: 0 },
-        quota: [], quota_buckets: [], swarms: [], offload_leases: [],
-        available_models: cloneObj(modelsFixture),
-        default_chat_model: { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' },
-        settings: { ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2, hide_flow_sessions: false },
+        workers_summary: { warm: 0, max_warm: 4, running: bootstrapSessions.active_now.length },
+        quota: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', hide_flow_sessions: false, notify_browser: false, notify_sound: false },
         settings_revision: 1,
-        sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sess1)] },
-        prompt_drafts: [], session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
+        sessions: cloneObj(bootstrapSessions),
+        active_flows: [], events_delta: [], latest_seq: 20
       });
     }
-    if (call.method === 'PUT' && url.startsWith('/api/v1/drafts/prompts/')) {
-      if (deferNextPromptPut) {
-        const resolver = deferNextPromptPut;
-        deferNextPromptPut = null;
-        return new Promise((resolve) => { resolver.resolve = () => resolve(makeResp(200, { ok: true })); });
+    if (url.startsWith('/api/v1/sessions/')) {
+      const m = /^\/api\/v1\/sessions\/([^/?]+)/.exec(url);
+      const sid = m ? decodeURIComponent(m[1]) : '';
+      if (url.includes('/evidence')) return makeResp(200, { captures: [] });
+      if (sessionGetProvider) {
+        const payload = sessionGetProvider(sid, url);
+        if (payload) return makeResp(200, payload);
       }
-      return makeResp(200, { ok: true });
-    }
-    if (call.method === 'DELETE' && url.startsWith('/api/v1/drafts/prompts/')) {
-      return makeResp(200, { ok: true, deleted: true });
-    }
-    if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
-    if (url.indexOf('/side-session') !== -1) return makeResp(200, { exists: false, session: null, configured_slot: null, events: [] });
-    if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: cloneObj(sess1), events: [], checkpoints: [], prompt_queue: [] });
-    return makeResp(200, {});
-  }
-});
-
-const promptCalls = (method) => env.fetchCalls.filter(c => c.method === method && c.url.startsWith('/api/v1/drafts/prompts/'));
-const emitDraftWS = (payload) => {
-  env.wsInstances[0].emit('message', {
-    data: JSON.stringify({ type: 'event', seq: 0, kind: 'drafts_updated', payload: JSON.stringify(payload) })
-  });
-};
-
-(async () => {
-  await env.flush(24);
-  const A = env.AceLab;
-  assert.strictEqual(A.state.hydrated, true, 'boot hydrated');
-
-  // 1. seq:4051 — Remote WS prompt delete on project-scoped active draft preserves primary_project_id and refreshes open session-rounds popover.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '-1' } });
-  await env.flush(8);
-  A.actions['open-session-rounds']({});
-  await env.flush(4);
-  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 0 · Impl: ∞'), 'seq:4051 popover shows custom rounds before delete');
-  const delDraftId = A.state.draft.id;
-  const delDraftTs = Number(A.state.draft.updated_at || 0);
-  emitDraftWS({ scope: 'prompt', op: 'delete', id: delDraftId, source_client_id: 'other-tab', updated_at: delDraftTs + 1000 });
-  await env.flush(8);
-  assert(A.state.draft && A.state.draft.id !== delDraftId, 'seq:4051 active draft reset to fresh lazy draft');
-  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4051 preserves primary_project_id instead of General');
-  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, null, 'seq:4051 clears custom plan rounds');
-  assert.strictEqual(A.state.draftImplSwarmReviewRounds, null, 'seq:4051 clears custom impl rounds');
-  assert.strictEqual(A.state.popover && A.state.popover.kind, 'session-rounds', 'seq:4051 keeps session-rounds popover refreshed');
-  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 3 · Impl: 4'), 'seq:4051 refreshed popover shows proj-a defaults 3·4: ' + env.doc.getElementById('popover-host').innerHTML);
-  assert.strictEqual(env.doc.getElementById('session-rounds-badge').textContent, '3·4', 'seq:4051 badge shows proj-a defaults 3·4');
-  A.closePopover(false);
-
-  // 2. seq:4053 — Remote WS prompt upsert cancels pending debounced local PUT and protects strictly newer local pending/in-flight upserts.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const raceDraftId = A.state.draft.id;
-  env.doc.getElementById('chat-in').value = 'local debounced text';
-  A.syncActiveComposerToState(); // debounced (350ms), does not fire immediately
-  const localTs = Number(A.state.draft.updated_at || 0);
-  const putsBeforeRace = promptCalls('PUT').length;
-  // 2a: strictly older remote upsert must be ignored while pending local upsert is newer.
-  const staleAccepted = A.applyRemoteDraftEvent({
-    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
-    draft: Object.assign({}, A.state.draft, { text: 'stale remote text', plan_swarm_review_rounds: 5, updated_at: localTs - 500 })
-  });
-  assert.strictEqual(staleAccepted, false, 'seq:4053 rejects strictly older remote upsert when local pending upsert is newer');
-  assert.strictEqual(A.state.draft.text, 'local debounced text', 'seq:4053 preserves local text against stale remote upsert');
-  // 2b: newer remote upsert accepted and cancels pending debounced PUT timer so firing timers issues 0 stale PUTs.
-  const newerAccepted = A.applyRemoteDraftEvent({
-    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
-    draft: Object.assign({}, A.state.draft, { text: 'remote newer text', plan_swarm_review_rounds: 4, updated_at: localTs + 1000 })
-  });
-  assert.strictEqual(newerAccepted, true, 'seq:4053 accepts newer remote upsert');
-  assert.strictEqual(A.state.draft.text, 'remote newer text', 'seq:4053 updates active draft text');
-  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, 4, 'seq:4053 updates active draft rounds');
-  runTimers();
-  await env.flush(8);
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeRace, 'seq:4053 firing timers after remote upsert emits 0 stale PUTs');
-  // 2c: strictly newer in-flight local upsert is also protected.
-  const gate = {};
-  deferNextPromptPut = gate;
-  A.actions['set-mode']({ dataset: { mode: 'ask_plan' } });
-  const inFlightTs = Number(A.state.draft.updated_at || 0);
-  // Lower the stored draft updated_at artificially to prove inFlightPromptSync guard itself blocks the stale remote upsert.
-  const storedForInFlight = A.findNewDraft(raceDraftId);
-  storedForInFlight.updated_at = inFlightTs - 100;
-  const inFlightRejected = A.applyRemoteDraftEvent({
-    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
-    draft: Object.assign({}, A.state.draft, { mode: 'act', updated_at: inFlightTs - 50 })
-  });
-  assert.strictEqual(inFlightRejected, false, 'seq:4053 rejects remote upsert older than in-flight local upsert');
-  assert.strictEqual(A.state.draft.mode, 'ask_plan', 'seq:4053 preserves in-flight mode');
-  if (gate.resolve) gate.resolve();
-  await env.flush(8);
-
-  // 3. seq:4052 — mergeServerDrafts resets previously-saved active draft absent from server (preserving project & refreshing popover), leaves unsaved blank draft untouched.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  await env.flush(8);
-  const savedActiveId = A.state.draft.id;
-  assert(A.findNewDraft(savedActiveId), 'seq:4052 draft saved in newDrafts');
-  A.actions['open-session-rounds']({});
-  await env.flush(4);
-  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 0 · Impl: 4'), 'seq:4052 popover shows saved draft rounds');
-  A.mergeServerDrafts([], {});
-  await env.flush(8);
-  assert(A.state.draft && A.state.draft.id !== savedActiveId, 'seq:4052 previously-saved active draft absent from server is reset');
-  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4052 preserves primary_project_id after mergeServerDrafts reset');
-  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 3 · Impl: 4'), 'seq:4052 refreshes open session-rounds popover to proj-a defaults');
-  // Unsaved brand-new blank draft must NOT be reset by mergeServerDrafts([]).
-  const blankDraftId = A.state.draft.id;
-  assert.strictEqual(A.findNewDraft(blankDraftId), null, 'seq:4052 fresh lazy draft is unsaved');
-  A.mergeServerDrafts([], {});
-  await env.flush(4);
-  assert.strictEqual(A.state.draft.id, blankDraftId, 'seq:4052 unsaved blank draft untouched by mergeServerDrafts');
-  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4052 unsaved blank draft keeps project scope');
-  A.closePopover(false);
-
-  // 4. seq:4055 — mergeServerDrafts clears pendingPromptSync & dirtyPromptDrafts for non-persistable local drafts dropped after defaults change.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const dropDraftId = A.state.draft.id;
-  A.state.draft.mode = 'ask_plan';
-  A.state.draft.user_overridden_controls = true;
-  A.upsertNewDraft(A.state.draft, { immediate: false }); // schedules debounced PUT and marks dirtyPromptDrafts
-  assert(A.findNewDraft(dropDraftId), 'seq:4055 customized draft stored locally');
-  // Change global default_mode to ask_plan so the local draft is no longer persistable.
-  A.state.settings.default_mode = 'ask_plan';
-  assert.strictEqual(A.hasDraftPersistableContent(A.findNewDraft(dropDraftId)), false, 'seq:4055 draft becomes non-persistable after default change');
-  const putsBeforeDrop = promptCalls('PUT').length;
-  A.mergeServerDrafts([], {});
-  assert.strictEqual(A.findNewDraft(dropDraftId), null, 'seq:4055 non-persistable local draft dropped from newDrafts');
-  runTimers();
-  A.flushPendingDraftSync(true);
-  await env.flush(8);
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeDrop, 'seq:4055 flushPendingDraftSync(true) and timers emit 0 resurrecting PUTs');
-  A.state.settings.default_mode = 'act';
-
-  // 5. seq:4056 — handleConsumedPromptDraft closes open session-rounds popover; stale data-draft-rounds="1" click on active session closes popover, preserves unsent reply, emits 0 draft PUT/DELETE or session PATCH.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  await env.flush(8);
-  const consumedDraftId = A.state.draft.id;
-  A.actions['open-session-rounds']({});
-  await env.flush(4);
-  assert.strictEqual(A.state.popover && A.state.popover.kind, 'session-rounds', 'seq:4056 popover open before consume');
-  emitDraftWS({ scope: 'prompt', op: 'delete', id: consumedDraftId, created_session_id: 'sess-1', source_client_id: 'other-tab', updated_at: Date.now() + 5000 });
-  await env.flush(12);
-  assert.strictEqual(A.state.popover, null, 'seq:4056 handleConsumedPromptDraft closes open session-rounds popover');
-  assert.strictEqual(A.state.currentSessionId, 'sess-1', 'seq:4056 switched to consumed session');
-  assert.strictEqual(A.state.draft, null, 'seq:4056 draft cleared on active session');
-
-  // Seed unsent reply on active session sess-1 while chat-in is empty (stale popover race).
-  A.state.sessionInputs['sess-1'] = { text: 'important unsent reply', attachments: [], updated_at: Date.now() };
-  env.doc.getElementById('chat-in').value = '';
-  A.actions['open-session-rounds']({});
-  await env.flush(4);
-  const writeCallsBeforeStale = env.fetchCalls.filter(c =>
-    ((c.method === 'PUT' || c.method === 'DELETE') && c.url.includes('/api/v1/drafts/')) ||
-    (c.method === 'PATCH' && c.url.includes('/api/v1/sessions/'))
-  ).length;
-  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
-  await env.flush(4);
-  assert.strictEqual(A.state.popover, null, 'seq:4056 stale data-draft-rounds segment click closes popover');
-  assert.strictEqual(A.state.sessionInputs['sess-1'].text, 'important unsent reply', 'seq:4056 active session unsent reply preserved');
-  // Also test stale custom input change with data-draft-rounds="1".
-  A.actions['open-session-rounds']({});
-  await env.flush(4);
-  env.doc.dispatch('change', { target: { tagName: 'INPUT', value: '4', dataset: { draftRounds: '1', sessionRoundsCustom: 'plan_swarm_review_rounds' } } });
-  await env.flush(4);
-  assert.strictEqual(A.state.popover, null, 'seq:4056 stale data-draft-rounds custom input closes popover');
-  assert.strictEqual(A.state.sessionInputs['sess-1'].text, 'important unsent reply', 'seq:4056 active session unsent reply still preserved after custom input');
-  const writeCallsAfterStale = env.fetchCalls.filter(c =>
-    ((c.method === 'PUT' || c.method === 'DELETE') && c.url.includes('/api/v1/drafts/')) ||
-    (c.method === 'PATCH' && c.url.includes('/api/v1/sessions/'))
-  ).length;
-  assert.strictEqual(writeCallsAfterStale, writeCallsBeforeStale, 'seq:4056 stale draft-rounds interactions emit 0 PUT/DELETE/PATCH calls');
-  process.exit(0);
-})().catch(err => { console.error(err); process.exit(1); });
-`
-	runEmbeddedSPAScriptHarness(t, "draft_session_settings_r1_fixes_harness", harness)
-}
-
-func TestEmbeddedSPADraftSyncReviewRound2Fixes(t *testing.T) {
-	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + `
-const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
-  '<div id="view-chat" class="view active"></div>' +
-  '<div id="view-sessions" class="view"></div>' +
-  '<div id="sidebar-sections"></div>' +
-  '<div id="popover-host" hidden></div>' +
-  '<div id="timeline-host"></div>' +
-  '<div id="unattended-card" hidden><span id="unattended-summary-text"></span><div id="unattended-list"></div></div>' +
-  '<button id="hdr-proj-btn"></button><span id="hdr-title"></span>' +
-  '<button id="session-rounds-btn"><span id="session-rounds-badge"></span></button>' +
-  '<textarea id="chat-in"></textarea></body>';
-
-const modelsFixture = [
-  { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', display_name: 'Model One', role: 'implementer', efforts: ['low', 'medium', 'high'], default_effort: 'medium' }
-];
-const projectsFixture = [
-  { id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 0, needs_attention_count: 0, default_linked_project_ids: [], plan_swarm_review_rounds: 3, impl_swarm_review_rounds: 4 }
-];
-
-const timerMap = new Map();
-let timerSeq = 0;
-let nextPutMode = 'ok';
-let deferNextPromptPut = null;
-const runTimers = () => {
-  for (const [id, t] of Array.from(timerMap.entries())) {
-    timerMap.delete(id);
-    try { t.fn(); } catch (err) { /* ignore */ }
-  }
-};
-
-byIdMap.clear();
-const env = createWebEnv({
-  html: pageHTML,
-  setTimeout: (fn, ms) => { const id = ++timerSeq; timerMap.set(id, { fn, ms }); return id; },
-  clearTimeout: (id) => { timerMap.delete(id); },
-  fetch: (call) => {
-    const url = call.url;
-    if (url.startsWith('/api/v1/bootstrap')) {
       return makeResp(200, {
-        projects: cloneObj(projectsFixture),
-        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
-        workers_summary: { warm: 1, max_warm: 4, running: 0 },
-        quota: [], quota_buckets: [], swarms: [], offload_leases: [],
-        available_models: cloneObj(modelsFixture),
-        default_chat_model: { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' },
-        settings: { ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2, hide_flow_sessions: false },
-        settings_revision: 1,
-        sessions: { needs_attention: [], active_now: [], recent: [] },
-        prompt_drafts: [], session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
+        session: mkSess(sid, { attention_state: 'idle', turn_count: 2, updated_at: 1500 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
       });
     }
-    if (call.method === 'PUT' && url.startsWith('/api/v1/drafts/prompts/')) {
-      const body = call.body ? JSON.parse(call.body) : {};
-      if (deferNextPromptPut) {
-        const gate = deferNextPromptPut;
-        deferNextPromptPut = null;
-        return new Promise((resolve) => {
-          gate.resolve = (status, respObj) => resolve(makeResp(status, respObj));
-        });
-      }
-      if (nextPutMode === 'stale') {
-        nextPutMode = 'ok';
-        return makeResp(200, {
-          draft: Object.assign({}, body, { text: 'superseded-on-server', updated_at: Number(body.updated_at || 0) + 5000 }),
-          stale: true
-        });
-      }
-      if (nextPutMode === 'fail500') {
-        nextPutMode = 'ok';
-        return makeResp(500, { error: 'boom' });
-      }
-      return makeResp(200, { ok: true, draft: body });
-    }
-    if (call.method === 'DELETE' && url.startsWith('/api/v1/drafts/prompts/')) {
-      return makeResp(200, { ok: true, deleted: true });
-    }
     return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, Notification: FakeNotification,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener: () => {}
   }
-});
-
-const promptCalls = (method) => env.fetchCalls.filter(c => c.method === method && c.url.startsWith('/api/v1/drafts/prompts/'));
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
 
 (async () => {
-  await env.flush(24);
-  const A = env.AceLab;
-  assert.strictEqual(A.state.hydrated, true, 'boot hydrated');
+  await flush(48);
+  await AceLab.selectSession('s-demote');
+  await flush(24);
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
 
-  // 1a. seq:4078 — Stale 200 PUT with no newer local edit clears dirtyPromptDrafts so mergeServerDrafts([], {}) drops it and emits 0 resurrecting PUTs.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const staleDraftId = A.state.draft.id;
-  A.state.draft.text = 'stale edit';
-  nextPutMode = 'stale';
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  await env.flush(12);
-  assert(A.findNewDraft(staleDraftId), 'seq:4078 draft present locally before merge');
-  const putsBeforeStaleMerge = promptCalls('PUT').length;
-  A.mergeServerDrafts([], {});
-  await env.flush(12);
-  assert.strictEqual(A.findNewDraft(staleDraftId), null, 'seq:4078 stale-PUT draft dropped when absent from server snapshot');
-  assert(A.state.draft && A.state.draft.id !== staleDraftId, 'seq:4078 active draft reset after server absence');
-  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4078 active draft preserves primary_project_id');
-  runTimers();
-  A.flushPendingDraftSync(true);
-  await env.flush(8);
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeStaleMerge, 'seq:4078 emits 0 resurrecting PUTs after stale PUT + mergeServerDrafts([])');
-
-  // 1b. seq:4078 — Edit made while stale PUT is in-flight STILL stays dirty (survives subsequent 500 + mergeServerDrafts([])).
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const inFlightDraftId = A.state.draft.id;
-  A.state.draft.text = 'v1 in-flight';
-  const staleGate = {};
-  deferNextPromptPut = staleGate;
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  const v1Ts = Number(A.findNewDraft(inFlightDraftId).updated_at || 0);
-  // Make a newer local edit while PUT v1 is still in-flight.
-  A.state.draft.text = 'v2 newer local edit';
-  A.upsertNewDraft(A.state.draft, { immediate: false });
-  const v2Ts = Number(A.findNewDraft(inFlightDraftId).updated_at || 0);
-  assert(v2Ts > v1Ts, 'seq:4078 v2 updated_at strictly exceeds v1');
-  // Resolve the older in-flight PUT with 200 stale:true.
-  staleGate.resolve(200, {
-    draft: Object.assign({}, A.state.draft, { text: 'other-tab', updated_at: v1Ts + 50 }),
-    stale: true
+  // (a) Fresh idle response demotes from active_now to recent, syncs turn_count/updated_at,
+  //     clears stale liveTurns, and updates workersSummary.running.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 4, updated_at: 4000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.state.liveTurns['s-demote'] = AceLab.createLiveTurnState('s-demote', 4, Date.now(), 3, { hydratedBase: true });
+  const bootBeforeA = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 5, updated_at: 5500 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
   });
-  await env.flush(12);
-  // Fire the debounced v2 timer and fail its PUT with 500 so pendingPromptSync and inFlightPromptSync are both empty;
-  // only dirtyPromptDrafts keeps v2 alive across mergeServerDrafts([], {}).
-  nextPutMode = 'fail500';
-  runTimers();
-  await env.flush(12);
-  const putsBeforeRetryMerge = promptCalls('PUT').length;
-  A.mergeServerDrafts([], {});
-  await env.flush(12);
-  const preserved = A.findNewDraft(inFlightDraftId);
-  assert(preserved && preserved.text === 'v2 newer local edit', 'seq:4078 newer edit made while stale PUT was in-flight stays dirty and survives mergeServerDrafts([])');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeRetryMerge + 1, 'seq:4078 dirty v2 draft is re-pushed by mergeServerDrafts([])');
-  const retryBody = JSON.parse(promptCalls('PUT')[promptCalls('PUT').length - 1].body);
-  assert.strictEqual(retryBody.text, 'v2 newer local edit', 'seq:4078 re-pushed PUT carries v2 text');
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(a) fresh idle removes session from active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 1, '(a) fresh idle moves session into recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', '(a) moved entry has attention_state=idle');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].turn_count, 5, '(a) moved entry syncs turn_count');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].updated_at, 5500, '(a) moved entry syncs updated_at');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(a) workersSummary.running decremented to 0');
+  assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(a) stale liveTurn <= turn_count cleared');
+  assert.strictEqual(bootstrapCalls, bootBeforeA, '(a) idle demotion requires zero bootstrap round-trips');
 
-  // 2a. seq:4077 — mergeServerDrafts adopting strictly newer server draft cancels debounced pendingPromptSync timer.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const debouncedId = A.state.draft.id;
-  env.doc.getElementById('chat-in').value = 'local older debounced text';
-  A.syncActiveComposerToState();
-  const localDebouncedTs = Number(A.findNewDraft(debouncedId).updated_at || 0);
-  assert(timerMap.size > 0, 'seq:4077 debounced sync timer scheduled');
-  const putsBeforeDebouncedAdopt = promptCalls('PUT').length;
-  A.mergeServerDrafts([
-    Object.assign({}, A.findNewDraft(debouncedId), {
-      text: 'server strictly newer text',
-      plan_swarm_review_rounds: 5,
-      updated_at: localDebouncedTs + 5000
-    })
-  ], {});
-  await env.flush(8);
-  assert.strictEqual(A.findNewDraft(debouncedId).text, 'server strictly newer text', 'seq:4077 adopted strictly newer server draft in newDrafts');
-  assert.strictEqual(A.state.draft.text, 'server strictly newer text', 'seq:4077 adopted strictly newer server draft in active draft');
-  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, 5, 'seq:4077 updated active draft settings from newer server draft');
-  runTimers();
-  A.flushPendingDraftSync(true);
-  await env.flush(8);
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeDebouncedAdopt, 'seq:4077 firing timers and flushPendingDraftSync(true) emit 0 stale PUTs');
-  // Confirm dirtyPromptDrafts was also cleared for the adopted draft.
-  A.mergeServerDrafts([], {});
-  await env.flush(8);
-  assert.strictEqual(A.findNewDraft(debouncedId), null, 'seq:4077 adopted draft is clean and drops on subsequent empty snapshot');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeDebouncedAdopt, 'seq:4077 empty snapshot after adoption emits 0 PUTs');
-
-  // 2b. seq:4077 — mergeServerDrafts adopting strictly newer server draft also cancels pre-hydration untimed pendingPromptSync entry.
-  A.state.hydrated = false;
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const preHydrateId = A.state.draft.id;
-  A.state.draft.text = 'pre-hydration older text';
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  const preHydrateTs = Number(A.findNewDraft(preHydrateId).updated_at || 0);
-  const putsBeforePreAdopt = promptCalls('PUT').length;
-  A.state.hydrated = true;
-  A.mergeServerDrafts([
-    Object.assign({}, A.findNewDraft(preHydrateId), {
-      text: 'server newer post-hydrate text',
-      updated_at: preHydrateTs + 5000
-    })
-  ], {});
-  runTimers();
-  A.flushPendingDraftSync(true);
-  await env.flush(8);
-  assert.strictEqual(A.findNewDraft(preHydrateId).text, 'server newer post-hydrate text', 'seq:4077 pre-hydration superseded draft adopts newer server copy');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforePreAdopt, 'seq:4077 pre-hydration superseded draft emits 0 stale PUTs on flush');
-
-  // 3a. seq:4113 — Failed PUT (500) on an existing server draft leaves dirtyPromptDrafts set with pending/inFlight empty;
-  // subsequent mergeServerDrafts([olderServerCopy], {}) preserves local changes, re-issues PUT, and clears dirtyPromptDrafts on 200 OK.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const retryDraftId = A.state.draft.id;
-  A.state.draft.text = 'server baseline text';
-  A.state.draft.plan_swarm_review_rounds = 2;
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  await env.flush(12);
-  const olderServerCopy = cloneObj(A.findNewDraft(retryDraftId));
-  A.state.draft.text = 'local updated text after 500';
-  A.state.draft.plan_swarm_review_rounds = 6;
-  nextPutMode = 'fail500';
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  await env.flush(12);
-  assert.strictEqual(timerMap.size, 0, 'seq:4113 no pending timer remains after immediate failed PUT');
-  const localUpdatedTs = Number(A.findNewDraft(retryDraftId).updated_at || 0);
-  assert(localUpdatedTs > Number(olderServerCopy.updated_at || 0), 'seq:4113 local update advances updated_at beyond olderServerCopy');
-  const putsBeforeExistingRetry = promptCalls('PUT').length;
-  A.mergeServerDrafts([olderServerCopy], {});
-  await env.flush(12);
-  const keptLocal = A.findNewDraft(retryDraftId);
-  assert(keptLocal && keptLocal.text === 'local updated text after 500', 'seq:4113 mergeServerDrafts preserves local prompt text over older server copy');
-  assert.strictEqual(keptLocal.plan_swarm_review_rounds, 6, 'seq:4113 mergeServerDrafts preserves local setting override over older server copy');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeExistingRetry + 1, 'seq:4113 mergeServerDrafts re-issues PUT for dirty existing draft');
-  const existingRetryCall = promptCalls('PUT')[promptCalls('PUT').length - 1];
-  assert.strictEqual(existingRetryCall.url, '/api/v1/drafts/prompts/' + encodeURIComponent(retryDraftId), 'seq:4113 re-issued PUT targets existing draft id');
-  const existingRetryBody = JSON.parse(existingRetryCall.body);
-  assert.strictEqual(existingRetryBody.text, 'local updated text after 500', 'seq:4113 re-issued PUT carries local prompt text');
-  assert.strictEqual(existingRetryBody.plan_swarm_review_rounds, 6, 'seq:4113 re-issued PUT carries local setting override');
-  // Once the retry PUT returned 200 OK, dirtyPromptDrafts must be cleared so a subsequent empty server snapshot drops it with 0 PUTs.
-  A.mergeServerDrafts([], {});
-  await env.flush(12);
-  assert.strictEqual(A.findNewDraft(retryDraftId), null, 'seq:4113 dirtyPromptDrafts cleared after retry PUT 200 OK');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeExistingRetry + 1, 'seq:4113 cleared draft emits 0 resurrecting PUTs on empty snapshot');
-
-  // 3b. seq:4113 — Boundary: equal timestamp (localTs === srvTs) after 500 PUT also preserves local dirty draft and re-issues PUT.
-  A.startLazyDraft('proj-a', { silent: true });
-  await env.flush(4);
-  const eqTsDraftId = A.state.draft.id;
-  A.state.draft.text = 'equal-ts baseline';
-  A.state.draft.impl_swarm_review_rounds = 1;
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  await env.flush(12);
-  A.state.draft.text = 'equal-ts local dirty edit';
-  A.state.draft.impl_swarm_review_rounds = 5;
-  nextPutMode = 'fail500';
-  A.upsertNewDraft(A.state.draft, { immediate: true });
-  await env.flush(12);
-  const eqTsLocal = A.findNewDraft(eqTsDraftId);
-  const equalTsServerCopy = Object.assign({}, cloneObj(eqTsLocal), {
-    text: 'equal-ts baseline',
-    impl_swarm_review_rounds: 1
+  // (b1) Stale idle response (turn_count < activeEntry.turn_count) must NOT demote newer running turn.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeB1 = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 5, updated_at: 5500 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
   });
-  const putsBeforeEqRetry = promptCalls('PUT').length;
-  A.mergeServerDrafts([equalTsServerCopy], {});
-  await env.flush(12);
-  const keptEqLocal = A.findNewDraft(eqTsDraftId);
-  assert(keptEqLocal && keptEqLocal.text === 'equal-ts local dirty edit', 'seq:4113 equal-ts dirty local draft preserved');
-  assert.strictEqual(keptEqLocal.impl_swarm_review_rounds, 5, 'seq:4113 equal-ts dirty local setting preserved');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeEqRetry + 1, 'seq:4113 equal-ts dirty draft re-issues PUT');
-  const eqRetryBody = JSON.parse(promptCalls('PUT')[promptCalls('PUT').length - 1].body);
-  assert.strictEqual(eqRetryBody.text, 'equal-ts local dirty edit', 'seq:4113 equal-ts re-issued PUT carries local text');
-  assert.strictEqual(eqRetryBody.impl_swarm_review_rounds, 5, 'seq:4113 equal-ts re-issued PUT carries local setting');
-  A.mergeServerDrafts([], {});
-  await env.flush(12);
-  assert.strictEqual(A.findNewDraft(eqTsDraftId), null, 'seq:4113 equal-ts dirtyPromptDrafts cleared after retry 200 OK');
-  assert.strictEqual(promptCalls('PUT').length, putsBeforeEqRetry + 1, 'seq:4113 equal-ts cleared draft emits 0 extra PUTs');
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b1) stale turn_count < activeEntry.turn_count stays in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(b1) stale response leaves active_now attention_state=running');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 0, '(b1) stale response adds zero entries to recent');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b1) stale response keeps workersSummary.running=1');
+  assert.strictEqual(bootstrapCalls, bootBeforeB1, '(b1) stale response triggers zero bootstrap calls');
 
+  // (b2) In-flight optimistic live turn for a strictly newer turnSeq > synced turn_count must NOT demote.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.state.optimisticMessages = [{ clientId: 'opt-7', sessionId: 's-demote', status: 'sending', text: 'next' }];
+  const optLive = AceLab.createLiveTurnState('s-demote', 7, Date.now(), 0, { hydratedBase: false });
+  optLive._optimisticClientId = 'opt-7';
+  AceLab.state.liveTurns['s-demote'] = optLive;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 6, updated_at: 6100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b2) newer optimistic live turn prevents demotion');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b2) newer optimistic live turn preserves workersSummary.running=1');
+  assert(AceLab.state.liveTurns['s-demote'] && AceLab.state.liveTurns['s-demote'].turnSeq === 7, '(b2) newer optimistic live turn stays intact');
+  delete AceLab.state.liveTurns['s-demote'];
+  AceLab.state.optimisticMessages = [];
+
+  // (b3) Post-rewind turn_count decrease with strictly newer updated_at demotes to idle
+  //      and adopts the rewound turn_count even when a stale pre-rewind liveTurns[sid]
+  //      entry (turnSeq <= activeTurnCount, non-optimistic) exists (deleting liveTurns[sid]
+  //      and pruning collapsedOutputs); equal updated_at remains protected.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeB3Eq = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 3, updated_at: 6000 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b3-eq) lower turn_count with non-newer updated_at must NOT demote');
+  assert.strictEqual(bootstrapCalls, bootBeforeB3Eq, '(b3-eq) boundary equal updated_at triggers zero bootstrap calls');
+
+  const staleRewindIdleLive = AceLab.createLiveTurnState('s-demote', 6, Date.now(), 2, { hydratedBase: true });
+  AceLab.state.liveTurns['s-demote'] = staleRewindIdleLive;
+  AceLab.state.collapsedOutputs = new Set([staleRewindIdleLive.id + '-tool1', 'keep-rewind-idle']);
+  const bootBeforeB3 = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 3, updated_at: 7000 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(b3) post-rewind newer updated_at demotes session out of active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 1, '(b3) post-rewind newer updated_at moves session into recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', '(b3) post-rewind recent entry is idle');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].turn_count, 3, '(b3) post-rewind recent entry adopts rewound turn_count');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].updated_at, 7000, '(b3) post-rewind recent entry syncs updated_at');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(b3) post-rewind decrements workersSummary.running');
+  assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(b3) post-rewind idle deletes stale pre-rewind liveTurns[sid]');
+  assert.strictEqual(AceLab.state.collapsedOutputs.has(staleRewindIdleLive.id + '-tool1'), false, '(b3) post-rewind idle prunes stale collapsedOutputs');
+  assert.strictEqual(AceLab.state.collapsedOutputs.has('keep-rewind-idle'), true, '(b3) post-rewind idle preserves unrelated collapsedOutputs');
+  assert.strictEqual(bootstrapCalls, bootBeforeB3, '(b3) post-rewind idle demotion requires zero bootstrap calls');
+
+  // (b3-non-idle) Post-rewind errored and archived while a stale pre-rewind liveTurns[sid]
+  //               (turnSeq: 6 <= activeTurnCount: 6, non-optimistic) exists demote out of
+  //               active_now, delete stale liveTurns[sid], and prune collapsedOutputs.
+  for (const attn of ['errored', 'archived']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const staleRewindLive = AceLab.createLiveTurnState('s-demote', 6, Date.now(), 2, { hydratedBase: true });
+    AceLab.state.liveTurns['s-demote'] = staleRewindLive;
+    AceLab.state.collapsedOutputs = new Set([staleRewindLive.id + '-tool1', 'keep-rewind-' + attn]);
+    bootstrapSessions = attn === 'errored'
+      ? { needs_attention: [mkSess('s-demote', { attention_state: 'errored', turn_count: 3, updated_at: 7000 })], active_now: [], recent: [] }
+      : { needs_attention: [], active_now: [], recent: [] };
+    const bootBeforeRewindAttn = bootstrapCalls;
+    sessionGetProvider = (sid) => ({
+      session: mkSess(sid, { attention_state: attn, turn_count: 3, updated_at: 7000 }),
+      events: [], checkpoints: [], prompt_queue: [], active_turn: null
+    });
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(48);
+    assert.strictEqual(bootstrapCalls, bootBeforeRewindAttn + 1, '(b3-non-idle) post-rewind ' + attn + ' triggers loadBootstrap(true)');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(b3-non-idle) post-rewind ' + attn + ' demotes out of active_now');
+    assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(b3-non-idle) post-rewind ' + attn + ' deletes stale liveTurns[sid]');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has(staleRewindLive.id + '-tool1'), false, '(b3-non-idle) post-rewind ' + attn + ' prunes stale collapsedOutputs');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has('keep-rewind-' + attn), true, '(b3-non-idle) post-rewind ' + attn + ' preserves unrelated collapsedOutputs');
+  }
+  // Re-select s-demote because archived bootstrap above cleared selection into lazy draft.
+  sessionGetProvider = null;
+  await AceLab.selectSession('s-demote');
+  await flush(24);
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
+  assert.strictEqual(AceLab.state.currentSessionId, 's-demote', '(b3-non-idle) restored currentSessionId');
+  assert.strictEqual(AceLab.state.draft, null, '(b3-non-idle) restored non-draft state');
+
+  // (b4) Optimistic active_now entry with updated_at: 0 and lower syncedTurnCount must NOT
+  //      falsely trigger hasFresherTimestamp demotion (idle or errored).
+  for (const attn of ['idle', 'errored']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 0 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const bootBeforeB4 = bootstrapCalls;
+    let getCallsB4 = 0;
+    sessionGetProvider = (sid) => {
+      getCallsB4 += 1;
+      return {
+        session: mkSess(sid, { attention_state: attn, turn_count: 5, updated_at: 5500 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
+      };
+    };
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(24);
+    assert.strictEqual(getCallsB4, 1, '(b4) sync actually fetched session for ' + attn);
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b4) updated_at=0 active_now entry resists ' + attn + ' demotion');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(b4) updated_at=0 keeps active_now running on ' + attn);
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 0, '(b4) updated_at=0 adds zero recent entries on ' + attn);
+    assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b4) updated_at=0 preserves workersSummary.running=1 on ' + attn);
+    assert.strictEqual(bootstrapCalls, bootBeforeB4, '(b4) updated_at=0 triggers zero bootstrap calls on ' + attn);
+  }
+
+  // (b5) Non-optimistic newer WS live turn (live.turnSeq: 7 > activeTurnCount: 6) under
+  //      hasFresherTimestamp: true remains protected (zero demotion, zero bootstrap calls,
+  //      liveTurns[sid] and collapsedOutputs preserved).
+  for (const attn of ['idle', 'errored']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const wsNewerLive = AceLab.createLiveTurnState('s-demote', 7, Date.now(), 4, { hydratedBase: true });
+    AceLab.state.liveTurns['s-demote'] = wsNewerLive;
+    AceLab.state.collapsedOutputs = new Set([wsNewerLive.id + '-tool1']);
+    const bootBeforeB5 = bootstrapCalls;
+    let getCallsB5 = 0;
+    sessionGetProvider = (sid) => {
+      getCallsB5 += 1;
+      return {
+        session: mkSess(sid, { attention_state: attn, turn_count: 3, updated_at: 7000 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
+      };
+    };
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(24);
+    assert.strictEqual(getCallsB5, 1, '(b5) sync actually fetched session for ' + attn);
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b5) newer WS live turn resists hasFresherTimestamp ' + attn + ' demotion');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 0, '(b5) newer WS live turn adds zero recent entries on ' + attn);
+    assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b5) newer WS live turn preserves workersSummary.running=1 on ' + attn);
+    assert.strictEqual(bootstrapCalls, bootBeforeB5, '(b5) newer WS live turn triggers zero bootstrap calls on ' + attn);
+    assert(AceLab.state.liveTurns['s-demote'] && AceLab.state.liveTurns['s-demote'].turnSeq === 7, '(b5) newer WS live turn preserved on ' + attn);
+    assert.strictEqual(AceLab.state.collapsedOutputs.has(wsNewerLive.id + '-tool1'), true, '(b5) newer WS live turn collapsedOutputs preserved on ' + attn);
+    delete AceLab.state.liveTurns['s-demote'];
+    AceLab.state.collapsedOutputs = new Set();
+  }
+
+  // (c) errored, handoff, and blocked while in active_now clear stale liveTurns + collapsedOutputs
+  //     and trigger loadBootstrap(true) to resync needs_attention; stale errored (turn_count < activeEntry.turn_count)
+  //     and errored with a strictly newer live turn trigger zero bootstrap calls.
+  for (const attn of ['errored', 'handoff', 'blocked']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 8, updated_at: 8000 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const staleLive = AceLab.createLiveTurnState('s-demote', 8, Date.now(), 2, { hydratedBase: true });
+    AceLab.state.liveTurns['s-demote'] = staleLive;
+    AceLab.state.collapsedOutputs = new Set([staleLive.id + '-tool1', 'keep-other-key']);
+    bootstrapSessions = {
+      needs_attention: [mkSess('s-demote', { attention_state: attn, turn_count: 8, updated_at: 8100 })],
+      active_now: [],
+      recent: []
+    };
+    const bootBeforeC = bootstrapCalls;
+    sessionGetProvider = (sid) => ({
+      session: mkSess(sid, { attention_state: attn, turn_count: 8, updated_at: 8100 }),
+      events: [], checkpoints: [], prompt_queue: [], active_turn: null
+    });
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(48);
+    assert.strictEqual(bootstrapCalls, bootBeforeC + 1, '(c) ' + attn + ' in active_now triggers loadBootstrap(true)');
+    assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(c) ' + attn + ' clears stale liveTurns[sid]');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has(staleLive.id + '-tool1'), false, '(c) ' + attn + ' prunes stale collapsedOutputs');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has('keep-other-key'), true, '(c) ' + attn + ' preserves unrelated collapsedOutputs');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(c) ' + attn + ' bootstrap clears active_now');
+    assert.strictEqual(AceLab.state.sessionsBuckets.needs_attention.length, 1, '(c) ' + attn + ' bootstrap populates needs_attention');
+    assert.strictEqual(AceLab.state.sessionsBuckets.needs_attention[0].attention_state, attn, '(c) needs_attention reflects ' + attn);
+  }
+
+  // (c-newer-live) errored response behind a strictly newer in-flight live turn must NOT clear liveTurns or trigger bootstrap.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 8, updated_at: 8000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.state.optimisticMessages = [{ clientId: 'opt-9', sessionId: 's-demote', status: 'sending', text: 'retry' }];
+  const newerLive = AceLab.createLiveTurnState('s-demote', 9, Date.now(), 0, { hydratedBase: false });
+  newerLive._optimisticClientId = 'opt-9';
+  AceLab.state.liveTurns['s-demote'] = newerLive;
+  const bootBeforeNewerLive = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'errored', turn_count: 8, updated_at: 8100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(bootstrapCalls, bootBeforeNewerLive, '(c-newer-live) errored behind newer live turn triggers zero bootstrap calls');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(c-newer-live) errored behind newer live turn keeps active_now');
+  assert(AceLab.state.liveTurns['s-demote'] && AceLab.state.liveTurns['s-demote'].turnSeq === 9, '(c-newer-live) strictly newer live turn preserved');
+  delete AceLab.state.liveTurns['s-demote'];
+  AceLab.state.optimisticMessages = [];
+
+  // (c-stale) Stale errored response must NOT trigger bootstrap resync.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 9, updated_at: 9000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeStaleC = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'errored', turn_count: 8, updated_at: 8100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(bootstrapCalls, bootBeforeStaleC, '(c-stale) stale errored triggers zero bootstrap calls');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(c-stale) stale errored keeps session in active_now');
+
+  // (d) archived while in active_now clears stale liveTurns and triggers loadBootstrap(true) when fresh,
+  //     and triggers zero bootstrap calls when stale (turn_count < activeEntry.turn_count and non-newer updated_at).
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 10, updated_at: 10000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const archLive = AceLab.createLiveTurnState('s-demote', 10, Date.now(), 1, { hydratedBase: true });
+  AceLab.state.liveTurns['s-demote'] = archLive;
+  bootstrapSessions = { needs_attention: [], active_now: [], recent: [] };
+  const bootBeforeArch = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'archived', turn_count: 10, updated_at: 10100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(48);
+  assert.strictEqual(bootstrapCalls, bootBeforeArch + 1, '(d) fresh archived triggers loadBootstrap(true)');
+  assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(d) fresh archived clears stale liveTurns[sid]');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(d) fresh archived bootstrap clears active_now');
+
+  sessionGetProvider = null;
+  await AceLab.selectSession('s-demote');
+  await flush(24);
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 11, updated_at: 11000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeArchStale = bootstrapCalls;
+  let getCallsArchStale = 0;
+  sessionGetProvider = (sid) => {
+    getCallsArchStale += 1;
+    return {
+      session: mkSess(sid, { attention_state: 'archived', turn_count: 10, updated_at: 10100 }),
+      events: [], checkpoints: [], prompt_queue: [], active_turn: null
+    };
+  };
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(getCallsArchStale, 1, '(d-stale) sync actually fetched session');
+  assert.strictEqual(bootstrapCalls, bootBeforeArchStale, '(d-stale) stale archived triggers zero bootstrap calls');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(d-stale) stale archived keeps session in active_now');
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
-	runEmbeddedSPAScriptHarness(t, "draft_sync_r2_fixes_harness", harness)
+	runEmbeddedSPAScriptHarness(t, "run_sync_current_session_demotion_harness", harness)
 }

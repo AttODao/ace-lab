@@ -6,9 +6,9 @@ This file is the **Tier-0 entry point only**. Before editing code, load the Tier
 
 ## 1. Core Engineering Invariants (non-negotiable)
 
-- **Module & toolchain**: `github.com/AttODao/ace-lab`, `go 1.27`. Invoke tooling via `nix shell nixpkgs#go nixpkgs#gcc nixpkgs#git nixpkgs#nodejs nixpkgs#golangci-lint`.
+- **Module & toolchain**: `github.com/AttODao/ace-lab`, `go 1.27`. Invoke tooling via `nix shell nixpkgs#go nixpkgs#gcc nixpkgs#git nixpkgs#nodejs nixpkgs#typescript nixpkgs#golangci-lint`.
 - **Dependency ceiling**: strictly 5 external pure-Go root modules — `modernc.org/sqlite`, `github.com/BurntSushi/toml`, `github.com/coder/websocket`, `github.com/klauspost/compress`, `github.com/oklog/ulid/v2`. A 6th root module is a breaking architecture change.
-- **SQLite contract**: always driver name `"sqlite"` (never `"sqlite3"`); `PRAGMA foreign_keys = ON` on the writer, reader, and archive pools; `PRAGMA query_only = 1` on the reader and archive pools; never pool-level `ATTACH`; `CurrentSchemaVersion = 15` in `internal/db/schema.go`, with migrations `v1..v15`.
+- **SQLite contract**: always driver name `"sqlite"` (never `"sqlite3"`); `PRAGMA foreign_keys = ON` on the writer, reader, and archive pools; `PRAGMA query_only = 1` on the reader and archive pools; never pool-level `ATTACH`; `CurrentSchemaVersion = 16` in `internal/db/schema.go`, with migrations `v1..v16`.
 - **Strict acyclic layering (`L0` -> `L8`)**: every package in layer N imports only packages in layers < N; zero upward or cross-layer imports.
   - `L0`: `blobs`, `edit`, `glob`, `procutil`, `web`
   - `L1`: `config`, `gitlock`, `migrate`
@@ -34,7 +34,7 @@ The Tier-1 contracts in `docs/contracts/` are the machine-verified single source
 | If your task touches ... | Read first (Tier-1 contract) | Then (Tier-2 spec section) |
 |---|---|---|
 | Layers, package tree, import DAG, Part I purity | `docs/contracts/architecture-layers.md` | `docs/design.md` §1.1-§1.3 |
-| SQLite schema, migrations `v1..v15`, FTS5, CAS blobs, GC & retention | `docs/contracts/schema-ledger.md` | `docs/design.md` §3.1-§3.5; `docs/spec.md` §8.1 |
+| SQLite schema, migrations `v1..v16`, FTS5, CAS blobs, GC & retention | `docs/contracts/schema-ledger.md` | `docs/design.md` §3.1-§3.5; `docs/spec.md` §8.1 |
 | REST/WS/IPC API, `:9119` compatibility, MCP tool registry & security | `docs/contracts/api-and-mcp.md` | `docs/design.md` §4.3, §7.1; `docs/spec.md` §2.4, §8.2 |
 | Web UI, SPA views, theme tokens, i18n, Rewind/evidence UI | `docs/contracts/ui-tokens-and-views.md` | `docs/design.md` §7.2; `docs/spec.md` §5.1-§5.4; `docs/mock/ace-lab-v8.html` |
 | ACP wire protocol, drivers, turns, sessions, hooks, quota | — | `docs/design.md` §5.1-§5.6; `docs/spec.md` §2.2, §3.3-§3.4 |
@@ -53,6 +53,7 @@ test -z "$(gofmt -l .)"
 go vet ./...
 golangci-lint run --enable-only=errcheck ./...
 for js in internal/web/static/js/*.js internal/web/static/app.js; do node --check "$js"; done
+tsc --project internal/web/tsconfig.json --noEmit
 CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=180s ./...
 nix flake check -L
 ```

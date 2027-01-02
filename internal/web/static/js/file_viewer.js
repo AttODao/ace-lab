@@ -1,15 +1,28 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, esc, monogramHTML, showToast, apiFetch, activeSessionObj
   } = AceLab;
 
+  /**
+   * @param {string} name
+   * @param {number} [size]
+   * @returns {string}
+   */
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  /**
+   * @param {string} key
+   * @param {string} [en]
+   * @param {string} [ja]
+   * @param {Record<string, any>} [vars]
+   * @returns {string}
+   */
   function tr(key, en, ja, vars) {
     if (typeof AceLab.tr === 'function') return AceLab.tr(key, en, ja, vars);
     if (typeof AceLab.t === 'function') {
@@ -65,16 +78,77 @@
     }
   }
 
-  function renderCodeWithLines(content, lineStart, lineEnd) {
+  /**
+   * Slice lines `[lineStart..lineEnd]` (1-based inclusive) from file content.
+   * @param {string} content
+   * @param {number} lineStart
+   * @param {number} lineEnd
+   * @returns {string}
+   */
+  function extractLineRangeText(content, lineStart, lineEnd) {
+    const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
+    const s = Math.max(1, Math.min(lines.length, Math.floor(Number(lineStart || 1))));
+    const e = Math.max(s, Math.min(lines.length, Math.floor(Number(lineEnd || s))));
+    return lines.slice(s - 1, e).join('\n');
+  }
+
+  /**
+   * Render code or diff lines with multi-line selection and review-pin buttons.
+   * @param {string} content
+   * @param {number} [lineStart]
+   * @param {number} [lineEnd]
+   * @param {string} [filePath]
+   * @returns {string}
+   */
+  function renderCodeWithLines(content, lineStart, lineEnd, filePath) {
     const lines = String(content || '').replace(/\r\n/g, '\n').split('\n');
     const hiStart = Number(lineStart || 0);
     const hiEnd = Number(lineEnd || hiStart);
+    const pinStart = Number(state.reviewPinSelectionStart || 0);
+    const pinEnd = Number(state.reviewPinSelectionEnd || pinStart);
+    const displayPath = String(filePath || (state.fileCurrent && (state.fileCurrent.rel_path || state.fileCurrent.path)) || '');
+    let composerHTML = '';
+    if (pinStart > 0 && displayPath) {
+      const lo = Math.min(pinStart, pinEnd > 0 ? pinEnd : pinStart);
+      const hi = Math.max(pinStart, pinEnd > 0 ? pinEnd : pinStart);
+      const label = lo === hi
+        ? tr('review_pins.pin_single_label', 'Pinning {path} L{start}', '{path} L{start} をピン留め', { path: displayPath, start: lo })
+        : tr('review_pins.pin_range_label', 'Pinning {path} L{start}–L{end}', '{path} L{start}–L{end} をピン留め', { path: displayPath, start: lo, end: hi });
+      composerHTML = `<div class="fv-pin-composer" id="fv-pin-composer">
+        <div class="fv-pin-composer-label">${ico('pin', 14)}<span>${esc(label)}</span></div>
+        <div class="fv-pin-composer-row">
+          <input type="text" class="fv-pin-input" id="fv-pin-comment-in" placeholder="${esc(tr('review_pins.comment_placeholder', 'Add review comment for this pin…', 'このピンのレビューコメントを入力…'))}" aria-label="${esc(tr('review_pins.comment_aria', 'Review pin comment', 'レビューピンのコメント'))}" />
+          <button type="button" class="btn soft-aqua sm" data-action="fv-pin-submit">${ico('pin', 14)}<span>${esc(tr('review_pins.add_pin', 'Add pin', 'ピン追加'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="fv-pin-cancel">${esc(tr('review_pins.cancel', 'Cancel', 'キャンセル'))}</button>
+        </div>
+      </div>`;
+    }
     const rows = lines.map((ln, idx) => {
       const num = idx + 1;
       const hi = hiStart > 0 && num >= hiStart && num <= hiEnd;
-      return `<div class="fv-code-line${hi ? ' hi' : ''}" data-line="${num}"><span class="fv-lno">${num}</span><span class="fv-ltxt">${esc(ln)}</span></div>`;
+      const selLo = Math.min(pinStart, pinEnd > 0 ? pinEnd : pinStart);
+      const selHi = Math.max(pinStart, pinEnd > 0 ? pinEnd : pinStart);
+      const pinSel = pinStart > 0 && num >= selLo && num <= selHi;
+      const pinAria = tr('review_pins.pin_line_aria', 'Pin line {line} for review comment', '行 {line} にレビューコメントをピン留め', { line: num });
+      return `<div class="fv-code-line${hi ? ' hi' : ''}${pinSel ? ' pin-selected' : ''}" data-line="${num}"><button type="button" class="fv-line-pin-btn" data-action="fv-select-line" data-line="${num}" aria-label="${esc(pinAria)}" title="${esc(pinAria)}">${ico('pin', 14)}</button><span class="fv-lno">${num}</span><span class="fv-ltxt">${esc(ln)}</span></div>`;
     });
-    return `<div class="fv-code-view">${rows.join('')}</div>`;
+    return `${composerHTML}<div class="fv-code-view">${rows.join('')}</div>`;
+  }
+
+  /**
+   * Select a 1-based inclusive line range in the active file viewer for review pinning.
+   * @param {number} lineStart
+   * @param {number} [lineEnd]
+   * @returns {void}
+   */
+  function selectFileViewerLineRange(lineStart, lineEnd) {
+    const s = Math.max(1, Math.floor(Number(lineStart || 0)));
+    const e = Math.max(1, Math.floor(Number(lineEnd || s)));
+    state.reviewPinSelectionStart = Math.min(s, e);
+    state.reviewPinSelectionEnd = Math.max(s, e);
+    renderFileDrawer();
+    const inp = el('fv-pin-comment-in');
+    if (inp && typeof inp.focus === 'function') inp.focus();
   }
 
   function renderFileContentHTML(file, tab, lineStart, lineEnd) {
@@ -333,6 +407,8 @@
     state.fileLoading = true;
     state.fileLineStart = Number(lineStart || 0);
     state.fileLineEnd = Number(lineEnd || lineStart || 0);
+    state.reviewPinSelectionStart = 0;
+    state.reviewPinSelectionEnd = 0;
     renderFileDrawer();
     try {
       const params = new URLSearchParams();
@@ -398,6 +474,8 @@
 
   function resetFileViewerForSession() {
     state.fileCurrent = null;
+    state.reviewPinSelectionStart = 0;
+    state.reviewPinSelectionEnd = 0;
     state.fileDirRel = '';
     state.fileParentRel = '';
     state.fileDirEntries = [];
@@ -489,6 +567,53 @@
     'fv-copy-path': () => {
       const p = state.fileCurrent ? state.fileCurrent.path : '';
       if (p) AceLab.copyTextToClipboard(p, 'Copied file path');
+    },
+    'fv-select-line': (target, evt) => {
+      const lineNum = Math.max(1, Math.floor(Number((target && target.dataset && target.dataset.line) || 0)));
+      if (!lineNum) return;
+      const explicitEnd = Number((target && target.dataset && target.dataset.lineEnd) || 0);
+      if (explicitEnd > 0) {
+        selectFileViewerLineRange(lineNum, explicitEnd);
+        return;
+      }
+      if (evt && evt.shiftKey && state.reviewPinSelectionStart > 0) {
+        selectFileViewerLineRange(state.reviewPinSelectionStart, lineNum);
+        return;
+      }
+      selectFileViewerLineRange(lineNum, lineNum);
+    },
+    'fv-pin-submit': () => {
+      const f = state.fileCurrent;
+      const inp = el('fv-pin-comment-in');
+      const comment = inp ? String(inp.value || '').trim() : '';
+      if (!f || !(state.reviewPinSelectionStart > 0)) return;
+      const start = Math.min(state.reviewPinSelectionStart, state.reviewPinSelectionEnd || state.reviewPinSelectionStart);
+      const end = Math.max(state.reviewPinSelectionStart, state.reviewPinSelectionEnd || state.reviewPinSelectionStart);
+      const filePath = String(f.rel_path || f.path || f.name || '');
+      const lineText = extractLineRangeText(f.content || '', start, end);
+      const res = typeof AceLab.addReviewPin === 'function'
+        ? AceLab.addReviewPin({
+          kind: 'diff_line',
+          path: filePath,
+          lineStart: start,
+          lineEnd: end,
+          lineText,
+          comment
+        })
+        : { ok: false, error: 'Review pins unavailable.' };
+      if (!res.ok) {
+        showToast(res.error || 'Failed to add pin', true);
+        return;
+      }
+      state.reviewPinSelectionStart = 0;
+      state.reviewPinSelectionEnd = 0;
+      showToast(tr('review_pins.added_toast', 'Pinned review comment ({count})', 'レビューコメントをピン留めしました ({count})', { count: (state.reviewPins || []).length }));
+      renderFileDrawer();
+    },
+    'fv-pin-cancel': () => {
+      state.reviewPinSelectionStart = 0;
+      state.reviewPinSelectionEnd = 0;
+      renderFileDrawer();
     }
   });
 
@@ -499,6 +624,7 @@
     openSessionFile,
     toggleFileDrawer,
     closeFileDrawer,
-    resetFileViewerForSession
+    resetFileViewerForSession,
+    selectFileViewerLineRange
   });
 })();

@@ -253,37 +253,47 @@ func nullableIntArg(v *int) any {
 	return *v
 }
 
-// ResolveSessionSwarmReviewPolicy resolves the live plan/implementation Swarm review round
-// policy for sessionID using session > project > global precedence from the live settings and
-// the session row's primary project overrides.
-func (s *Server) ResolveSessionSwarmReviewPolicy(sessionID string) config.SwarmReviewPolicy {
+// ResolveSessionSwarmReviewPolicyForProject resolves the live plan/implementation Swarm
+// review round policy for sessionID scoped to targetProjectID using session > target
+// project > global precedence. When targetProjectID is empty, it falls back to the
+// session row's primary_project_id. Missing or empty session rows fail open to the
+// global policy (or targetProjectID's overrides when targetProjectID is explicitly supplied).
+func (s *Server) ResolveSessionSwarmReviewPolicyForProject(sessionID, targetProjectID string) config.SwarmReviewPolicy {
 	if s == nil {
 		return config.ResolveSwarmReviewPolicy(config.DefaultUserSettings(), nil, nil, nil, nil)
 	}
 	cur, _ := s.CurrentSettings()
 	sid := strings.TrimSpace(sessionID)
-	if s.store == nil || sid == "" {
+	projID := strings.TrimSpace(targetProjectID)
+	if s.store == nil || (sid == "" && projID == "") {
 		return config.ResolveSwarmReviewPolicy(cur, nil, nil, nil, nil)
 	}
 	var primary sql.NullString
 	var sessionPlan, sessionImpl sql.NullInt64
-	err := s.store.Reader().QueryRowContext(context.Background(), `
-		SELECT primary_project_id, plan_swarm_review_rounds, impl_swarm_review_rounds
-		FROM sessions
-		WHERE id = ?;`, sid,
-	).Scan(&primary, &sessionPlan, &sessionImpl)
-	if err != nil {
-		// Fail open to the global policy when the session row is missing or unreadable
-		// (for example an ephemeral worker session with no DB row).
-		return config.ResolveSwarmReviewPolicy(cur, nil, nil, nil, nil)
+	if sid != "" {
+		err := s.store.Reader().QueryRowContext(context.Background(), `
+			SELECT primary_project_id, plan_swarm_review_rounds, impl_swarm_review_rounds
+			FROM sessions
+			WHERE id = ?;`, sid,
+		).Scan(&primary, &sessionPlan, &sessionImpl)
+		if err != nil {
+			// Fail open when the session row is missing or unreadable
+			// (for example an ephemeral worker session with no DB row).
+			primary = sql.NullString{}
+			sessionPlan = sql.NullInt64{}
+			sessionImpl = sql.NullInt64{}
+		}
+	}
+	if projID == "" && primary.Valid {
+		projID = strings.TrimSpace(primary.String)
 	}
 	var projectPlan, projectImpl *int
-	if primary.Valid && strings.TrimSpace(primary.String) != "" {
+	if projID != "" {
 		var pp, pi sql.NullInt64
 		perr := s.store.Reader().QueryRowContext(context.Background(), `
 			SELECT plan_swarm_review_rounds, impl_swarm_review_rounds
 			FROM projects
-			WHERE id = ?;`, strings.TrimSpace(primary.String),
+			WHERE id = ?;`, projID,
 		).Scan(&pp, &pi)
 		if perr == nil {
 			projectPlan = nullIntPtr(pp)
@@ -291,6 +301,12 @@ func (s *Server) ResolveSessionSwarmReviewPolicy(sessionID string) config.SwarmR
 		}
 	}
 	return config.ResolveSwarmReviewPolicy(cur, projectPlan, projectImpl, nullIntPtr(sessionPlan), nullIntPtr(sessionImpl))
+}
+
+// ResolveSessionSwarmReviewPolicy resolves the live plan/implementation Swarm review round
+// policy for sessionID using session > primary project > global precedence.
+func (s *Server) ResolveSessionSwarmReviewPolicy(sessionID string) config.SwarmReviewPolicy {
+	return s.ResolveSessionSwarmReviewPolicyForProject(sessionID, "")
 }
 
 func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []projectView, error) {

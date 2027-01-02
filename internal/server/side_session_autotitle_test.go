@@ -75,6 +75,7 @@ func (s *stubSideSwarmRuntime) CancelByOriginSession(context.Context, string) in
 func (s *stubSideSwarmRuntime) ActiveRunCount() int { return 0 }
 
 func TestSideSessionCRUDIsolationSyncAndWorktreeProtection(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	// Add a read-only profile and model to the test bundle for side_session slot sync testing.
 	env.server.bundle.Profiles["ro-prof"] = config.ModelBehaviorProfile{
@@ -343,6 +344,7 @@ func mustMarshalJSONString(t *testing.T, v any) string {
 }
 
 func TestInspectParentContextScopingAndMCPWiring(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -538,6 +540,7 @@ func TestInspectParentContextScopingAndMCPWiring(t *testing.T) {
 }
 
 func TestSettingsAutoTitleIntervalAndReadOnlySlots(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	env.server.bundle.Profiles["ro-prof"] = config.ModelBehaviorProfile{
 		ProfileID:    "ro-prof",
@@ -632,6 +635,7 @@ func TestSettingsAutoTitleIntervalAndReadOnlySlots(t *testing.T) {
 }
 
 func TestSanitizeAutoTitle(t *testing.T) {
+	t.Parallel()
 	longInput := strings.Repeat("あ", 100)
 	wantLong := strings.Repeat("あ", 80)
 	cases := []struct {
@@ -715,6 +719,7 @@ func (d *autoTitleTestDriver) Prompt(_ context.Context, _ string, _ []acp.Prompt
 }
 
 func TestAutoTitleTriggerTimingManualRenameAndSideSessionDispatch(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 	tracker := &autoTitleTestTracker{
@@ -766,6 +771,9 @@ func TestAutoTitleTriggerTimingManualRenameAndSideSessionDispatch(t *testing.T) 
 		r, err := env.server.loadSessionRow(ctx, sess.ID)
 		return err == nil && r.AttentionState == "idle" && r.TurnCount == 1 && r.Title == "Alpha Goal"
 	})
+	// Wait for the turn and auto-title goroutines to finish post-commit EventBus publishes
+	// (including session_updated reason=title) before inspecting busSub below.
+	env.server.bgWG.Wait()
 	if got := tracker.autoTitleCount.Load(); got != 1 {
 		t.Fatalf("autoTitleCount after send 1 = %d, want 1", got)
 	}
@@ -970,6 +978,7 @@ func (d *blockingSideTurnDriver) Prompt(ctx context.Context, _ string, _ []acp.P
 }
 
 func TestSideSessionNestedDeleteParentGuardAndRunningSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("nested_delete_and_parent_archived_or_missing_on_post_message", func(t *testing.T) {
@@ -1130,6 +1139,7 @@ func TestSideSessionNestedDeleteParentGuardAndRunningSync(t *testing.T) {
 }
 
 func TestSideSessionDeleteAtomicityAndAutoTitleCAS(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("delete_session_cleans_autoTitleGen_and_atomic_with_side_session_create", func(t *testing.T) {
@@ -1542,6 +1552,7 @@ func requireLaneEventOrder(t *testing.T, tracker *lanePromptTracker, want ...str
 // the side_session and auto_title lanes never wait on the shared main subprocess pool and
 // stay strictly serialized inside their own dedicated 1-slot lanes.
 func TestSideSessionAndAutoTitleDedicatedSubprocessLanes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	var errMu sync.Mutex

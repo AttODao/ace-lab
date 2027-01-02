@@ -42,6 +42,10 @@ type AgentNodeRequest struct {
 	FallbackEngineID string
 	FallbackModelID  string
 	FallbackEffort   string
+	// BeforeTurn, when non-nil, is invoked right after the flow worker session row is ready
+	// and BEFORE MCP session registration / ACP turn execution starts (so mid-turn peer
+	// mailbox calls observe the persisted flow_nodes.worker_session_id).
+	BeforeTurn func(ctx context.Context, sessionID string) error
 	// AfterTurn, when non-nil, is invoked by ACPAgentNodeRunner right after RunTurn
 	// succeeds and BEFORE StopSession releases the ACP worker (for checkpoint capture).
 	AfterTurn func(ctx context.Context, res AgentNodeResult) error
@@ -144,6 +148,17 @@ func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequ
 	scfg := r.Build(req)
 	if scfg.SessionID == "" {
 		scfg.SessionID = req.SessionID
+	}
+	if strings.TrimSpace(scfg.FlowRunID) == "" {
+		scfg.FlowRunID = strings.TrimSpace(req.RunID)
+	}
+	if strings.TrimSpace(scfg.FlowNodeID) == "" {
+		scfg.FlowNodeID = strings.TrimSpace(req.NodeID)
+	}
+	if req.BeforeTurn != nil {
+		if berr := req.BeforeTurn(ctx, scfg.SessionID); berr != nil {
+			return AgentNodeResult{SessionID: scfg.SessionID, Failed: true, Error: berr.Error()}, berr
+		}
 	}
 	if err := mgr.RegisterSession(scfg); err != nil {
 		return AgentNodeResult{}, err
@@ -340,6 +355,25 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		preSnap = &snap
 	}
 
+	persistWorkerSessionID := func(cbCtx context.Context, targetSID string) error {
+		if strings.TrimSpace(targetSID) == "" {
+			targetSID = sessID
+		}
+		exists, eerr := e.sessionExists(cbCtx, targetSID)
+		if eerr != nil {
+			return eerr
+		}
+		if exists {
+			if _, uerr := e.store.Writer().ExecContext(cbCtx,
+				`UPDATE flow_nodes SET worker_session_id = ?, updated_at = ? WHERE id = ? AND run_id = ?;`,
+				targetSID, e.clock.Now().Unix(), spec.ID, runID,
+			); uerr != nil {
+				return fmt.Errorf("flow: persist worker_session_id: %w", uerr)
+			}
+		}
+		return nil
+	}
+
 	var afterCalled bool
 	captureNodeCP := func(cbCtx context.Context, res AgentNodeResult) error {
 		afterCalled = true
@@ -417,6 +451,7 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		FallbackEngineID: fallbackEngineID,
 		FallbackModelID:  fallbackModelID,
 		FallbackEffort:   fallbackEffort,
+		BeforeTurn:       persistWorkerSessionID,
 		AfterTurn:        captureNodeCP,
 	})
 	if aerr != nil || res.Failed {

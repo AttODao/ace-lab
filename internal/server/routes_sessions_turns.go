@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -119,6 +120,7 @@ func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
 	s.beginStoppingSession(sessionID)
 	defer s.endStoppingSession(sessionID)
 	active := s.cancelActiveDispatchForStop(sessionID)
+	s.coordinator().CancelAutoCompact(sessionID)
 	if s.acp != nil {
 		if err := s.acp.StopSession(ctx, sessionID); err != nil && !errors.Is(err, acp.ErrSessionNotFound) {
 			s.reportErr(err)
@@ -2182,15 +2184,42 @@ func (s *Server) ensureProjectlessScratchDir(row sessionRow) error {
 	return nil
 }
 
+var preSpawnTurnHook atomic.Pointer[func(sessionID string)]
+
 func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHashes []string) {
+	s.coordinator().CancelAutoCompact(row.ID)
 	turnCtx, dispatch := s.registerActiveDispatch(row.ID)
 	spawned := false
+	finishedPreSpawn := false
 	defer func() {
-		if !spawned {
+		if !spawned && !finishedPreSpawn {
 			s.finishActiveDispatch(row.ID, dispatch)
 		}
 	}()
+	if hook := preSpawnTurnHook.Load(); hook != nil && *hook != nil {
+		(*hook)(row.ID)
+	}
 	if turnCtx.Err() != nil {
+		s.finishActiveDispatch(row.ID, dispatch)
+		finishedPreSpawn = true
+		if s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() && !s.hasActiveDispatch(row.ID) {
+			nowUnix := s.clock.Now().Unix()
+			dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			res, uerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+				return s.store.Writer().ExecContext(c,
+					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+					nowUnix, row.ID, row.TurnCount,
+				)
+			})
+			dbCancel()
+			if uerr != nil {
+				s.reportErr(uerr)
+			} else if affected, aerr := res.RowsAffected(); aerr != nil {
+				s.reportErr(aerr)
+			} else if affected > 0 {
+				s.publishSessionUpdated(row.ID, "turn_idle", nowUnix)
+			}
+		}
 		return
 	}
 
@@ -2229,10 +2258,14 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		turnCompletedNormally := false
 		wasCanceledBeforeFinish := false
 		resetRunningCanceled := func(nowUnix int64) bool {
-			res, uerr := s.store.Writer().ExecContext(context.Background(),
-				`UPDATE sessions SET attention_state = 'idle', acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
-				nowUnix, row.ID, curTurn,
-			)
+			dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			res, uerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+				return s.store.Writer().ExecContext(c,
+					`UPDATE sessions SET attention_state = 'idle', acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+					nowUnix, row.ID, curTurn,
+				)
+			})
+			dbCancel()
 			if uerr != nil {
 				s.reportErr(uerr)
 				return false
@@ -2258,6 +2291,53 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			return false
 		}
+		resetOrphanedWaitingExec := func(nowUnix int64, clearACPState, dismissFlows bool) bool {
+			dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer dbCancel()
+			var (
+				curState string
+				leaseID  string
+			)
+			if qerr := s.store.Reader().QueryRowContext(dbCtx,
+				`SELECT attention_state, COALESCE(execution_lease_id, '') FROM sessions WHERE id = ? AND turn_count = ?;`,
+				row.ID, curTurn,
+			).Scan(&curState, &leaseID); qerr != nil {
+				if !errors.Is(qerr, sql.ErrNoRows) {
+					s.reportErr(qerr)
+				}
+				return false
+			}
+			if curState != "waiting_exec" {
+				return false
+			}
+			if s.hasActiveSessionExec(row.ID, leaseID) {
+				return false
+			}
+			updateSQL := `UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND attention_state = 'waiting_exec' AND turn_count = ? AND COALESCE(execution_lease_id, '') = ?;`
+			if clearACPState {
+				updateSQL = `UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'waiting_exec' AND turn_count = ? AND COALESCE(execution_lease_id, '') = ?;`
+			}
+			res, uerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+				return s.store.Writer().ExecContext(c, updateSQL, nowUnix, row.ID, curTurn, leaseID)
+			})
+			if uerr != nil {
+				s.reportErr(uerr)
+				return false
+			}
+			affected, aerr := res.RowsAffected()
+			if aerr != nil {
+				s.reportErr(aerr)
+				return false
+			}
+			if affected > 0 {
+				if dismissFlows {
+					s.autoDismissHandledSessionFlows(row.ID)
+				}
+				s.publishSessionUpdated(row.ID, "turn_idle", nowUnix)
+				return true
+			}
+			return false
+		}
 		defer func() {
 			// Runs after finishActiveDispatch (so isTurnActive is false) and before bgWG.Done()
 			// to close the Dekker TOCTOU window where LocalExecutor observed isTurnActive == true
@@ -2265,11 +2345,16 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			if s.bgCtx.Err() != nil || dispatch.stoppedByCaller.Load() {
 				return
 			}
+			nowUnix := s.clock.Now().Unix()
 			if turnCompletedNormally {
-				res, uerr := s.store.Writer().ExecContext(context.Background(),
-					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
-					s.clock.Now().Unix(), row.ID, curTurn,
-				)
+				dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				res, uerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+					return s.store.Writer().ExecContext(c,
+						`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+						nowUnix, row.ID, curTurn,
+					)
+				})
+				dbCancel()
 				if uerr != nil {
 					s.reportErr(uerr)
 					return
@@ -2279,22 +2364,24 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 					s.reportErr(aerr)
 					return
 				}
+				recoveredToIdle := false
 				if affected > 0 {
-					// Fallback running -> idle completion: notify clients before any queued-turn
-					// drain can re-enter 'running'.
-					s.publishSessionUpdated(row.ID, "turn_idle", s.clock.Now().Unix())
-				}
-				if affected > 0 && !wasCanceledBeforeFinish && !s.fixtureMode && s.acp != nil && !s.IsDraining() {
-					s.tryDrainPromptQueue(s.bgCtx, row.ID, false)
-				}
-				if affected > 0 {
-					// Fallback running -> idle completion: the turn finished normally, so any
-					// flow failures it was responsible for are handled and must be dismissed.
+					recoveredToIdle = true
+					// Fallback idle completion: dismiss handled flow failures before notifying
+					// clients or draining the prompt queue, matching finishOrDequeueNextTurn.
 					s.autoDismissHandledSessionFlows(row.ID)
+					s.publishSessionUpdated(row.ID, "turn_idle", nowUnix)
+				} else if resetOrphanedWaitingExec(nowUnix, false, true) {
+					recoveredToIdle = true
+				}
+				if recoveredToIdle && !wasCanceledBeforeFinish && !s.fixtureMode && s.acp != nil && !s.IsDraining() {
+					s.tryDrainPromptQueue(s.bgCtx, row.ID, false)
 				}
 				return
 			}
-			resetRunningCanceled(s.clock.Now().Unix())
+			if !resetRunningCanceled(nowUnix) {
+				resetOrphanedWaitingExec(nowUnix, true, false)
+			}
 		}()
 		defer s.finishActiveDispatch(row.ID, dispatch)
 		defer func() {
@@ -2309,10 +2396,14 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				if resetRunningCanceled(nowUnix) {
 					return
 				}
-				wres, werr := s.store.Writer().ExecContext(context.Background(),
-					`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'waiting_exec' AND turn_count = ?;`,
-					nowUnix, row.ID, curTurn,
-				)
+				dbCtx, dbCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				wres, werr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+					return s.store.Writer().ExecContext(c,
+						`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'waiting_exec' AND turn_count = ?;`,
+						nowUnix, row.ID, curTurn,
+					)
+				})
+				dbCancel()
 				if werr != nil {
 					s.reportErr(werr)
 					return
@@ -2322,10 +2413,12 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 					s.reportErr(waerr)
 					return
 				}
-				if wAffected == 0 {
-					// Catch a waiting_exec -> running transition that raced between the two UPDATEs.
-					resetRunningCanceled(nowUnix)
+				if wAffected > 0 {
+					resetOrphanedWaitingExec(nowUnix, true, false)
+					return
 				}
+				// Catch a waiting_exec -> running transition that raced between the two UPDATEs.
+				resetRunningCanceled(nowUnix)
 			}
 		}()
 		for {
@@ -2529,6 +2622,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			pol := s.ResolveSessionSwarmReviewPolicy(curRow.ID)
 			turnReq.SwarmReviewPolicy = &pol
+			turnReq.LinkedProjectSwarmReviewPolicies = s.resolveLinkedProjectSwarmReviewPolicies(curRow, pol)
 			res, terr := s.acp.RunTurn(turnCtx, turnReq)
 			nowUnix := s.clock.Now().Unix()
 			if terr != nil {
@@ -2631,30 +2725,33 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 			}
 
-			// Layer 7 auto-compaction: compact in place once the just-finished turn crossed the
-			// profile handoff threshold. Fail-open: a compaction error must never drop the
-			// already-persisted assistant message, so it is reported and the turn completes.
+			// Layer 7 auto-compaction: decide whether the just-finished turn crossed the
+			// profile handoff threshold. When prompt_queue is empty, transition the session
+			// to 'idle' and publish assistant_message immediately, then run compaction in the
+			// background (cancelable on Stop/Delete/Rewind/next turn). Only when a queued
+			// follow-up turn is about to dequeue synchronously do we compact inline before
+			// Turn N+1 starts.
+			shouldAutoCompact := false
 			if isInteractiveSession(curRow) && !isEphemeralSessionID(curRow.ID) && !isSideSessionRow(curRow) &&
 				!s.IsDraining() && turnCtx.Err() == nil {
 				prof := s.EffectiveProfile(curRow.BehaviorProfileID, curRow.EngineID, curRow.ModelID)
 				threshold := prof.ContextPolicy.HandoffThresholdPct
 				if threshold > 0 && effectiveContextPct >= threshold {
-					publishCompact := s.autoCompactTurn(turnCtx, curRow, curTurn, effectiveContextPct)
-					if publishCompact != nil {
-						// Publish the context_compaction state_delta strictly AFTER the
-						// assistant_message event so EventBus seq order stays monotonic.
-						publishAssistant = publishAssistantThenCompactOnce(publishAssistant, publishCompact)
-					}
+					shouldAutoCompact = true
 				}
 			}
 
 			turnCompletedNormally = true
 			if s.IsDraining() || turnCtx.Err() != nil {
 				if s.IsDraining() && s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() {
-					idleRes, uerr := s.store.Writer().ExecContext(context.Background(),
-						`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
-						s.clock.Now().Unix(), row.ID, curTurn,
-					)
+					idleCtx, idleCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					idleRes, uerr := s.execAttentionSQLWithRetry(idleCtx, func(c context.Context) (sql.Result, error) {
+						return s.store.Writer().ExecContext(c,
+							`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+							s.clock.Now().Unix(), row.ID, curTurn,
+						)
+					})
+					idleCancel()
 					if uerr != nil {
 						s.reportErr(uerr)
 					} else if idleAffected, aerr := idleRes.RowsAffected(); aerr != nil {
@@ -2670,13 +2767,116 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				return
 			}
 
-			nextTurn, nextPrompt, nextHashes, cont := s.finishOrDequeueNextTurn(turnCtx, row.ID, curTurn, publishAssistant)
+			expectedCompactGen := s.coordinator().AutoCompactGen(row.ID)
+			var (
+				syncCompactOnce sync.Once
+				syncCompactRan  bool
+				beforeDequeue   func() func()
+			)
+			if shouldAutoCompact {
+				compactRow := curRow
+				compactTurn := curTurn
+				compactPct := effectiveContextPct
+				beforeDequeue = func() func() {
+					var publishCompact func()
+					syncCompactOnce.Do(func() {
+						syncCompactRan = true
+						publishCompact = s.autoCompactTurn(turnCtx, compactRow, compactTurn, compactPct)
+					})
+					return publishCompact
+				}
+			}
+
+			nextTurn, nextPrompt, nextHashes, cont, wentIdle := s.finishOrDequeueNextTurn(turnCtx, row.ID, curTurn, publishAssistant, beforeDequeue)
 			if !cont {
+				if wentIdle && shouldAutoCompact && !syncCompactRan {
+					s.scheduleBackgroundAutoCompact(curRow, curTurn, effectiveContextPct, expectedCompactGen)
+				}
 				return
 			}
 			curTurn = nextTurn
 			curPrompt = nextPrompt
 			curHashes = nextHashes
+		}
+	}()
+}
+
+// resolveLinkedProjectSwarmReviewPolicies resolves per-project Swarm review policies for
+// linked projects on row, returning only entries whose policy differs from basePolicy in
+// deterministic sorted ProjectID order.
+func (s *Server) resolveLinkedProjectSwarmReviewPolicies(row sessionRow, basePolicy config.SwarmReviewPolicy) []acp.ProjectSwarmReviewPolicy {
+	raw := strings.TrimSpace(row.LinkedProjectIDs)
+	if raw == "" || raw == "[]" {
+		return nil
+	}
+	var linkedIDs []string
+	if err := json.Unmarshal([]byte(raw), &linkedIDs); err != nil || len(linkedIDs) == 0 {
+		return nil
+	}
+	primaryPID := ""
+	if row.PrimaryProjectID != nil {
+		primaryPID = strings.TrimSpace(*row.PrimaryProjectID)
+	}
+	seen := make(map[string]struct{}, len(linkedIDs))
+	if primaryPID != "" {
+		seen[primaryPID] = struct{}{}
+	}
+	var out []acp.ProjectSwarmReviewPolicy
+	for _, item := range linkedIDs {
+		lid := strings.TrimSpace(item)
+		if lid == "" {
+			continue
+		}
+		if _, dup := seen[lid]; dup {
+			continue
+		}
+		seen[lid] = struct{}{}
+		lpol := s.ResolveSessionSwarmReviewPolicyForProject(row.ID, lid)
+		if lpol == basePolicy {
+			continue
+		}
+		out = append(out, acp.ProjectSwarmReviewPolicy{
+			ProjectID: lid,
+			Policy:    lpol,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b acp.ProjectSwarmReviewPolicy) int {
+		return strings.Compare(a.ProjectID, b.ProjectID)
+	})
+	return out
+}
+
+// scheduleBackgroundAutoCompact runs post-turn automatic compaction asynchronously once a
+// session has transitioned back to 'idle' with an empty prompt_queue. It is tracked in
+// s.bgWG and registered on SessionCoordinator so Stop/Delete/Rewind/manual compact/next turn
+// cancels it without blocking.
+func (s *Server) scheduleBackgroundAutoCompact(row sessionRow, throughTurn, effectiveContextPct int, expectedGen uint64) {
+	if s.IsDraining() {
+		return
+	}
+	baseCtx := s.bgCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
+	compactCtx, _, cleanup, ok := s.coordinator().registerAutoCompactIfUnchanged(row.ID, baseCtx, expectedGen)
+	if !ok {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		defer cleanup()
+		if compactCtx.Err() != nil || s.IsDraining() {
+			return
+		}
+		if publishCompact := s.autoCompactTurnWithOptions(compactCtx, row, throughTurn, effectiveContextPct, true); publishCompact != nil {
+			publishCompact()
 		}
 	}()
 }
@@ -2687,6 +2887,10 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 // artificial compaction deadline. It returns the deferred EventBus publish callback (nil
 // when nothing was committed).
 func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTurn, effectiveContextPct int) func() {
+	return s.autoCompactTurnWithOptions(turnCtx, row, curTurn, effectiveContextPct, false)
+}
+
+func (s *Server) autoCompactTurnWithOptions(turnCtx context.Context, row sessionRow, curTurn, effectiveContextPct int, publishUnderMutationLock bool) func() {
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
 	if threshold := prof.ContextPolicy.HandoffThresholdPct; threshold > 0 {
 		lastCompactedTurn, _, found, cErr := s.loadLatestCompactionCheckpoint(turnCtx, row.ID, curTurn, true)
@@ -2703,10 +2907,14 @@ func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTur
 		}
 	}
 	startedAt := s.clock.Now()
-	res, publishCompact, cerr := s.compactSessionInPlaceDeferredWithStage2Timeout(turnCtx, row, curTurn, effectiveContextPct, "auto_threshold", s.compactionTimeout)
+	res, publishCompact, cerr := s.compactSessionInPlaceWithOptions(turnCtx, row, curTurn, effectiveContextPct, "auto_threshold", s.compactionTimeout, publishUnderMutationLock)
 	durationMS := s.clock.Now().Sub(startedAt).Milliseconds()
 	if cerr != nil {
-		if turnCtx.Err() == nil {
+		if turnCtx.Err() == nil &&
+			!errors.Is(cerr, errSessionBusy) &&
+			!errors.Is(cerr, errSessionArchived) &&
+			!errors.Is(cerr, db.ErrSessionNotFound) &&
+			!errors.Is(cerr, context.Canceled) {
 			s.reportErr(cerr)
 			log.Printf("server: auto-compact session=%s turn=%d failed (%dms): %v", row.ID, curTurn, durationMS, cerr)
 		}
@@ -2757,29 +2965,34 @@ func (s *Server) finishOrDequeueNextTurn(
 	sessionID string,
 	curTurn int,
 	publishAssistant func(),
-) (nextTurn int, nextPrompt string, nextHashes []string, cont bool) {
+	beforeDequeue func() func(),
+) (nextTurn int, nextPrompt string, nextHashes []string, cont bool, wentIdle bool) {
 	for {
 		if turnCtx.Err() != nil || s.IsDraining() {
 			publishAssistant()
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		}
-		idleRes, uerr := s.store.Writer().ExecContext(context.Background(), `
-			UPDATE sessions
-			SET attention_state = 'idle', updated_at = ?
-			WHERE id = ? AND attention_state = 'running' AND turn_count = ?
-			  AND NOT EXISTS (SELECT 1 FROM prompt_queue WHERE session_id = ?);`,
-			s.clock.Now().Unix(), sessionID, curTurn, sessionID,
-		)
+		idleCtx, idleCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		idleRes, uerr := s.execAttentionSQLWithRetry(idleCtx, func(c context.Context) (sql.Result, error) {
+			return s.store.Writer().ExecContext(c, `
+				UPDATE sessions
+				SET attention_state = 'idle', updated_at = ?
+				WHERE id = ? AND attention_state = 'running' AND turn_count = ?
+				  AND NOT EXISTS (SELECT 1 FROM prompt_queue WHERE session_id = ?);`,
+				s.clock.Now().Unix(), sessionID, curTurn, sessionID,
+			)
+		})
+		idleCancel()
 		if uerr != nil {
 			s.reportErr(uerr)
 			publishAssistant()
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		}
 		idleAffected, aerr := idleRes.RowsAffected()
 		if aerr != nil {
 			s.reportErr(aerr)
 			publishAssistant()
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		}
 		if idleAffected > 0 {
 			// A normal turn just transitioned running -> idle: flow failures it was
@@ -2788,7 +3001,7 @@ func (s *Server) finishOrDequeueNextTurn(
 			// B5: Publish assistant_message AFTER atomic running -> idle commit.
 			publishAssistant()
 			s.publishSessionUpdated(sessionID, "turn_idle", s.clock.Now().Unix())
-			return 0, "", nil, false
+			return 0, "", nil, false, true
 		}
 
 		freshRow, lerr := s.loadSessionRow(context.Background(), sessionID)
@@ -2797,32 +3010,44 @@ func (s *Server) finishOrDequeueNextTurn(
 				s.reportErr(lerr)
 			}
 			publishAssistant()
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		}
 		if freshRow.AttentionState != "running" || freshRow.TurnCount != curTurn {
 			publishAssistant()
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		}
-
-		// Session still owns ('running', curTurn) with pending queue items: publish Turn N's
-		// assistant_message before Turn N+1's user_message (or queued-turn quota error).
-		publishAssistant()
 
 		peekID, peeked, hasItem, perr := s.peekNextPromptItem(turnCtx, sessionID)
 		if perr != nil {
 			if turnCtx.Err() == nil {
 				s.reportErr(perr)
 			}
-			return 0, "", nil, false
+			publishAssistant()
+			return 0, "", nil, false, false
 		}
 		if !hasItem {
 			// Concurrent DELETE emptied prompt_queue; retry atomic running -> idle.
 			continue
 		}
+
+		// Session still owns ('running', curTurn) with pending queue items: run any
+		// pre-dequeue hook (e.g., synchronous auto-compaction before Turn N+1) and
+		// compose its EventBus callback strictly after Turn N's assistant_message.
+		if beforeDequeue != nil {
+			if publishCompact := beforeDequeue(); publishCompact != nil {
+				publishAssistant = publishAssistantThenCompactOnce(publishAssistant, publishCompact)
+			}
+		}
+		// Publish Turn N's assistant_message (and any synchronous compaction checkpoint)
+		// before Turn N+1's user_message (or queued-turn quota error).
+		publishAssistant()
+		if turnCtx.Err() != nil || s.IsDraining() {
+			return 0, "", nil, false, false
+		}
 		if s.quota != nil {
 			if _, qerr := s.quota.CheckBeforeTurn(turnCtx, freshRow.EngineID, freshRow.ModelID); qerr != nil {
 				if turnCtx.Err() != nil {
-					return 0, "", nil, false
+					return 0, "", nil, false, false
 				}
 				if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
 					// B2: Re-verify prompt_queue is still non-empty before marking errored.
@@ -2846,7 +3071,7 @@ func (s *Server) finishOrDequeueNextTurn(
 					}); eerr != nil {
 						s.reportErr(eerr)
 					}
-					return 0, "", nil, false
+					return 0, "", nil, false, false
 				}
 			}
 		}
@@ -2860,11 +3085,11 @@ func (s *Server) finishOrDequeueNextTurn(
 			if turnCtx.Err() == nil {
 				s.reportErr(txErr)
 			}
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		}
 		switch outcome {
 		case dequeueOutcomeLostOwnership:
-			return 0, "", nil, false
+			return 0, "", nil, false, false
 		case dequeueOutcomeItemMissing:
 			continue
 		case dequeueOutcomeOK:
@@ -2905,7 +3130,7 @@ func (s *Server) finishOrDequeueNextTurn(
 			}
 			freshRow.TurnCount = candidateTurn
 			s.maybeScheduleAutoTitle(freshRow, candidateTurn)
-			return candidateTurn, peeked.Content, peeked.AttachmentHashes, true
+			return candidateTurn, peeked.Content, peeked.AttachmentHashes, true, false
 		}
 	}
 }
@@ -3128,10 +3353,12 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 	nowUnix := s.clock.Now().Unix()
 	dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer dbCancel()
-	res, uerr := s.store.Writer().ExecContext(dbCtx,
-		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
-		nowUnix, id,
-	)
+	res, uerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+		return s.store.Writer().ExecContext(c,
+			`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
+			nowUnix, id,
+		)
+	})
 	if uerr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
 		return
@@ -3153,6 +3380,17 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 			s.reportErr(eerr)
 		}
 	} else {
+		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+			if _, cerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+				return s.store.Writer().ExecContext(c,
+					`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'idle' AND (acp_session_ref IS NOT NULL OR frozen_prefix_sha256 IS NOT NULL);`,
+					nowUnix, id,
+				)
+			}); cerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+				return
+			}
+		}
 		s.publishSessionUpdated(id, "stopped", nowUnix)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{

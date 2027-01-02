@@ -256,16 +256,64 @@ func ctlFlowCommands() []cliCommand {
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
 				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
 				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+				tokenFile := fs.String("token-file", "", "alias for --auth-token-file")
 				var pluginDirs stringSliceFlag
 				fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 				specFile := fs.String("file", "", "path to flow run JSON specification")
+				recipeName := fs.String("recipe", "", "ACE recipe name under --recipes-dir (strict allowlist)")
+				recipesDir := fs.String("recipes-dir", filepath.Join(".ace", "recipes"), "directory containing <recipe>.toml files")
+				var paramFlags stringSliceFlag
+				fs.Var(&paramFlags, "param", "recipe parameter override as k=v (repeatable)")
+				explain := fs.Bool("explain", false, "print deterministic 0-ACP materialized execution plan without submitting")
+				asJSON := fs.Bool("json", false, "emit JSON output for --explain")
+				projectID := fs.String("project", "", "optional primary_project_id for recipe Flow submission")
 				if err := fs.Parse(rest); err != nil {
 					return err
 				}
-				if strings.TrimSpace(*specFile) == "" {
-					return errors.New("ctl flow run requires --file")
+
+				hasFile := strings.TrimSpace(*specFile) != ""
+				hasRecipe := flagWasSet(fs, "recipe")
+				if hasFile && hasRecipe {
+					return errors.New("ctl flow run: --file and --recipe are mutually exclusive")
 				}
-				tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
+				if !hasFile && !hasRecipe {
+					return errors.New("ctl flow run requires --file or --recipe")
+				}
+
+				resolveToken := func() (string, error) {
+					authSet := flagWasSet(fs, "auth-token-file")
+					tokSet := flagWasSet(fs, "token-file")
+					if authSet && tokSet && strings.TrimSpace(*authTokenFile) != strings.TrimSpace(*tokenFile) {
+						return "", errors.New("ctl flow run: --auth-token-file and --token-file conflict")
+					}
+					chosen := *authTokenFile
+					explicit := authSet
+					if tokSet {
+						chosen = *tokenFile
+						explicit = true
+					}
+					return resolveCtlAuthToken(chosen, explicit, *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
+				}
+
+				if hasRecipe {
+					return ctlFlowRunRecipe(
+						strings.TrimSpace(*recipeName),
+						*recipesDir,
+						flagWasSet(fs, "recipes-dir"),
+						paramFlags,
+						*explain,
+						*asJSON,
+						strings.TrimSpace(*projectID),
+						*addr,
+						resolveToken,
+						stdout,
+					)
+				}
+
+				if *explain || *asJSON || len(paramFlags) > 0 || flagWasSet(fs, "recipes-dir") || flagWasSet(fs, "project") {
+					return errors.New("ctl flow run: --explain, --json, --param, --recipes-dir, and --project require --recipe")
+				}
+				tok, err := resolveToken()
 				if err != nil {
 					return err
 				}
@@ -365,6 +413,230 @@ func ctlFlow(args []string, stdout io.Writer) error {
 		return fmt.Errorf("unknown ctl flow subcommand %q", args[0])
 	}
 	return err
+}
+
+func parseRecipeParamFlags(raw []string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for _, entry := range raw {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("ctl flow run: invalid --param %q (expected key=value)", entry)
+		}
+		if _, dup := out[k]; dup {
+			return nil, fmt.Errorf("ctl flow run: duplicate --param %q", k)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func resolveRecipePath(recipesDir, recipeName string) (string, error) {
+	if !config.IsValidRecipeName(recipeName) {
+		return "", fmt.Errorf("ctl flow run: invalid recipe name %q (must match ^[a-z0-9][a-z0-9_-]{0,63}$)", recipeName)
+	}
+	rawDir := strings.TrimSpace(recipesDir)
+	if rawDir == "" {
+		return "", errors.New("ctl flow run: --recipes-dir must not be empty")
+	}
+	cleanDir := filepath.Clean(rawDir)
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		return "", fmt.Errorf("ctl flow run: stat recipes dir %s: %w", cleanDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("ctl flow run: recipes dir %s must not be a symlink", cleanDir)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("ctl flow run: recipes dir %s is not a directory", cleanDir)
+	}
+	candidate := filepath.Clean(filepath.Join(cleanDir, recipeName+".toml"))
+	rel, err := filepath.Rel(cleanDir, candidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) || filepath.Base(rel) != rel {
+		return "", fmt.Errorf("ctl flow run: recipe path %q escapes recipes dir %q", candidate, cleanDir)
+	}
+	return candidate, nil
+}
+
+func formatRecipeExplainText(plan *config.RecipeExecutionPlan) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Recipe: %s\n", plan.RecipeName)
+	if plan.Description != "" {
+		fmt.Fprintf(&b, "Description: %s\n", plan.Description)
+	}
+	if plan.PlanSwarmPreset != "" {
+		fmt.Fprintf(&b, "Plan Swarm Preset: %s\n", plan.PlanSwarmPreset)
+	}
+	if plan.MaxPeerRoundTrips > 0 {
+		fmt.Fprintf(&b, "Max Peer Round Trips: %d\n", plan.MaxPeerRoundTrips)
+	}
+	if len(plan.ResolvedParams) > 0 {
+		keys := make([]string, 0, len(plan.ResolvedParams))
+		for k := range plan.ResolvedParams {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		b.WriteString("Params:\n")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "  %s = %s\n", k, plan.ResolvedParams[k])
+		}
+	}
+	if len(plan.RequiredMacros) > 0 {
+		fmt.Fprintf(&b, "Required Macros: %s\n", strings.Join(plan.RequiredMacros, ", "))
+	}
+	if len(plan.RequiredGates) > 0 {
+		fmt.Fprintf(&b, "Required Gates: %s\n", strings.Join(plan.RequiredGates, ", "))
+	}
+	fmt.Fprintf(&b, "Waves: %d\n", len(plan.Waves))
+	for wi, wave := range plan.Waves {
+		fmt.Fprintf(&b, "  Wave %d:\n", wi+1)
+		for _, n := range wave {
+			fmt.Fprintf(&b, "    - [%s] %s: %s\n", n.Kind, n.ID, n.Title)
+			if len(n.DependsOn) > 0 {
+				deps := append([]string(nil), n.DependsOn...)
+				sort.Strings(deps)
+				fmt.Fprintf(&b, "      depends_on: %s\n", strings.Join(deps, ", "))
+			}
+			if n.Backend != "" || n.LockClass != "" {
+				fmt.Fprintf(&b, "      execution: backend=%s lock_class=%s\n", n.Backend, n.LockClass)
+			}
+			if n.Engine != "" || n.Model != "" || n.Effort != "" {
+				fmt.Fprintf(&b, "      model: engine=%s model=%s effort=%s\n", n.Engine, n.Model, n.Effort)
+			}
+			if len(n.Argv) > 0 {
+				fmt.Fprintf(&b, "      argv: %s\n", strings.Join(n.Argv, " "))
+			} else if n.PromptSpec != "" {
+				fmt.Fprintf(&b, "      prompt_spec: %s\n", n.PromptSpec)
+			}
+		}
+	}
+	if len(plan.Edges) > 0 {
+		b.WriteString("Edges:\n")
+		for _, e := range plan.Edges {
+			fmt.Fprintf(&b, "  %s -> %s\n", e.From, e.To)
+		}
+	}
+	return b.String()
+}
+
+func buildRecipeFlowPayload(plan *config.RecipeExecutionPlan, projectID string) map[string]any {
+	totalNodes := 0
+	for _, w := range plan.Waves {
+		totalNodes += len(w)
+	}
+	nodes := make([]map[string]any, 0, totalNodes)
+	for _, wave := range plan.Waves {
+		for _, n := range wave {
+			nodeObj := map[string]any{
+				"id":    n.ID,
+				"kind":  n.Kind,
+				"title": n.Title,
+			}
+			if n.PromptSpec != "" {
+				nodeObj["prompt_spec"] = n.PromptSpec
+			}
+			if len(n.Argv) > 0 {
+				nodeObj["argv"] = n.Argv
+			}
+			if len(n.DependsOn) > 0 {
+				nodeObj["depends_on"] = n.DependsOn
+			}
+			if n.Backend != "" {
+				nodeObj["backend"] = n.Backend
+			}
+			if n.LockClass != "" {
+				nodeObj["lock_class"] = n.LockClass
+			}
+			if n.Engine != "" {
+				nodeObj["engine"] = n.Engine
+			}
+			if n.Model != "" {
+				nodeObj["model"] = n.Model
+			}
+			if n.Effort != "" {
+				nodeObj["effort"] = n.Effort
+			}
+			nodes = append(nodes, nodeObj)
+		}
+	}
+	edges := make([]map[string]string, 0, len(plan.Edges))
+	for _, e := range plan.Edges {
+		edges = append(edges, map[string]string{
+			"from": e.From,
+			"to":   e.To,
+		})
+	}
+	payload := map[string]any{
+		"title": plan.RecipeName,
+		"start": true,
+		"nodes": nodes,
+		"edges": edges,
+	}
+	if projectID != "" {
+		payload["primary_project_id"] = projectID
+	}
+	if plan.MaxPeerRoundTrips > 0 {
+		payload["max_peer_round_trips"] = plan.MaxPeerRoundTrips
+	}
+	return payload
+}
+
+func ctlFlowRunRecipe(
+	recipeName, recipesDir string,
+	recipesDirSet bool,
+	paramFlags []string,
+	explain, asJSON bool,
+	projectID, addr string,
+	resolveToken func() (string, error),
+	stdout io.Writer,
+) error {
+	if recipesDirSet && strings.TrimSpace(recipesDir) == "" {
+		return errors.New("ctl flow run: --recipes-dir must not be empty")
+	}
+	recipePath, err := resolveRecipePath(recipesDir, recipeName)
+	if err != nil {
+		return err
+	}
+	rc, err := config.LoadRecipeFile(recipePath)
+	if err != nil {
+		return fmt.Errorf("ctl flow run: %w", err)
+	}
+	if rc.Name != recipeName {
+		return fmt.Errorf("ctl flow run: recipe file %s declares name %q, expected %q", recipePath, rc.Name, recipeName)
+	}
+	params, err := parseRecipeParamFlags(paramFlags)
+	if err != nil {
+		return err
+	}
+	plan, err := config.MaterializeRecipe(rc, params)
+	if err != nil {
+		return fmt.Errorf("ctl flow run: %w", err)
+	}
+	if explain {
+		if asJSON {
+			raw, merr := json.MarshalIndent(plan, "", "  ")
+			if merr != nil {
+				return merr
+			}
+			_, werr := stdout.Write(append(raw, '\n'))
+			return werr
+		}
+		_, werr := io.WriteString(stdout, formatRecipeExplainText(plan))
+		return werr
+	}
+	tok, err := resolveToken()
+	if err != nil {
+		return err
+	}
+	payload := buildRecipeFlowPayload(plan, projectID)
+	raw, err := doJSONRequest(http.MethodPost, strings.TrimRight(addr, "/")+"/api/v1/flows", payload, tok)
+	if err != nil {
+		return err
+	}
+	_, werr := stdout.Write(append(bytes.TrimRight(raw, "\n"), '\n'))
+	return werr
 }
 
 func ctlFTS(args []string, stdout io.Writer) (retErr error) {

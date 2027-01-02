@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
 
   const VALID_TONES = new Set([
     'aqua', 'yellow', 'blue', 'orange', 'green', 'purple', 'red', 'neutral'
@@ -21,6 +22,8 @@
   const MAX_SESSION_INPUTS = 100;
   const MAX_NEW_DRAFTS = 50;
   const MAX_DEQUEUED_QUEUE_IDS = 200;
+  const MAX_REVIEW_PINS = 50;
+  const MAX_BATCH_STEER_BYTES = 256 * 1024;
   const PROBE_COUNTDOWN_MS = 2500;
   const MAX_WS_BACKOFF_MS = 10000;
   const TERMINAL_LIVE_PHASES = new Set(['done', 'completed', 'error', 'errored', 'stopped', 'cancelled', 'canceled']);
@@ -581,10 +584,6 @@
       'sidebar.results': 'RESULTS',
       'sidebar.draft_badge': 'DRAFT',
       'sidebar.saved_draft': 'saved draft',
-      'sidebar.draft_plan_short': 'Plan {rounds}',
-      'sidebar.draft_impl_short': 'Impl {rounds}',
-      'sidebar.draft_auto_off': 'Manual',
-      'sidebar.draft_linked_projects': '+{count} linked',
       'sidebar.discard_draft': 'Discard draft',
       'sidebar.right_click_hint': 'Right-click items for menu',
       'sidebar.no_recent': 'No recent sessions.',
@@ -1917,6 +1916,31 @@
       'handoff.mode_slider': 'Slider',
       'handoff.mode_diff': 'Diff Highlight',
       'handoff.quoted_toast': 'Quoted {hash} into composer',
+      'review_pins.tray_title': 'Review Pins ({count})',
+      'review_pins.send_batch_steer': 'Send Batch Steer',
+      'review_pins.sending': 'Sending…',
+      'review_pins.clear_all': 'Clear all',
+      'review_pins.remove_pin': 'Remove pin',
+      'review_pins.kind_diff': 'Diff',
+      'review_pins.kind_visual': 'Visual',
+      'review_pins.add_pin': 'Add pin',
+      'review_pins.cancel': 'Cancel',
+      'review_pins.comment_placeholder': 'Add review comment for this pin…',
+      'review_pins.comment_aria': 'Review pin comment',
+      'review_pins.pin_line_aria': 'Pin line {line} for review comment',
+      'review_pins.pin_range_label': 'Pinning {path} L{start}–L{end}',
+      'review_pins.pin_single_label': 'Pinning {path} L{start}',
+      'review_pins.pin_capture': 'Pin Comment',
+      'review_pins.pin_violation': 'Pin',
+      'review_pins.pin_visual_label': 'Pinning visual evidence ({target})',
+      'review_pins.added_toast': 'Pinned review comment ({count})',
+      'review_pins.sent_toast': 'Sent {count} review pin(s) as Steer',
+      'review_pins.err_empty_comment': 'Enter a review comment before adding a pin.',
+      'review_pins.err_max_pins': 'Maximum of {max} review pins reached.',
+      'review_pins.err_max_bytes': 'Batch steer payload exceeds the {max_kib} KiB limit.',
+      'review_pins.err_no_session': 'Select an active session before sending review pins.',
+      'review_pins.err_no_pins': 'No review pins queued.',
+      'review_pins.err_send_failed': 'Batch steer failed ({error}); pins retained.',
       'handoff.copied_command': 'Copied command',
       'handoff.probe_canceled_toast': 'verify_probe canceled',
       'handoff.probe_result_toast': 'Probe {status} (exit {code})',
@@ -2058,10 +2082,6 @@
       'sidebar.results': '検索結果',
       'sidebar.draft_badge': '下書き',
       'sidebar.saved_draft': '保存済みの下書き',
-      'sidebar.draft_plan_short': '計画 {rounds}',
-      'sidebar.draft_impl_short': '実装 {rounds}',
-      'sidebar.draft_auto_off': '手動',
-      'sidebar.draft_linked_projects': '+{count} 連携',
       'sidebar.discard_draft': '下書きを削除',
       'sidebar.right_click_hint': '右クリックでメニュー表示',
       'sidebar.no_recent': '最近のセッションはありません。',
@@ -3394,6 +3414,31 @@
       'handoff.mode_slider': 'スライダー',
       'handoff.mode_diff': '差分ハイライト',
       'handoff.quoted_toast': '{hash} をコンポーザへ引用しました',
+      'review_pins.tray_title': 'レビューピン ({count})',
+      'review_pins.send_batch_steer': 'まとめて介入送信',
+      'review_pins.sending': '送信中…',
+      'review_pins.clear_all': 'すべて削除',
+      'review_pins.remove_pin': 'ピンを削除',
+      'review_pins.kind_diff': '差分',
+      'review_pins.kind_visual': '視覚',
+      'review_pins.add_pin': 'ピン追加',
+      'review_pins.cancel': 'キャンセル',
+      'review_pins.comment_placeholder': 'このピンのレビューコメントを入力…',
+      'review_pins.comment_aria': 'レビューピンのコメント',
+      'review_pins.pin_line_aria': '行 {line} にレビューコメントをピン留め',
+      'review_pins.pin_range_label': '{path} L{start}–L{end} をピン留め',
+      'review_pins.pin_single_label': '{path} L{start} をピン留め',
+      'review_pins.pin_capture': 'コメントをピン留め',
+      'review_pins.pin_violation': 'ピン留め',
+      'review_pins.pin_visual_label': '視覚証跡をピン留め ({target})',
+      'review_pins.added_toast': 'レビューコメントをピン留めしました ({count})',
+      'review_pins.sent_toast': '{count} 件のレビューピンを介入送信しました',
+      'review_pins.err_empty_comment': 'ピンを追加する前にコメントを入力してください。',
+      'review_pins.err_max_pins': 'レビューピンの上限（{max} 件）に達しました。',
+      'review_pins.err_max_bytes': 'バッチ介入ペイロードが上限（{max_kib} KiB）を超えています。',
+      'review_pins.err_no_session': 'レビューピンを送信する前にアクティブなセッションを選択してください。',
+      'review_pins.err_no_pins': '待機中のレビューピンがありません。',
+      'review_pins.err_send_failed': 'バッチ介入送信に失敗しました（{error}）。ピンは保持されています。',
       'handoff.copied_command': 'コマンドをコピーしました',
       'handoff.probe_canceled_toast': 'verify_probe をキャンセルしました',
       'handoff.probe_result_toast': 'プローブ {status}（終了コード {code}）',
@@ -3743,6 +3788,13 @@
     evViewportIdx: 0,
     evCompare: 'side',
     evSliderPct: 60,
+    reviewPins: [],
+    reviewPinSending: false,
+    reviewPinError: '',
+    reviewPinSelectionStart: 0,
+    reviewPinSelectionEnd: 0,
+    reviewPinDraftOpen: false,
+    reviewPinDraftTarget: null,
     opsData: null,
     tasksData: null,
     tasksFilter: 'all',
@@ -3898,10 +3950,19 @@
     }
   }
 
+  /**
+   * @param {string} id
+   * @returns {any}
+   */
   function el(id) {
     return document.getElementById(id);
   }
 
+  /**
+   * @param {any} node
+   * @param {string} html
+   * @returns {boolean}
+   */
   function setHTMLIfChanged(node, html) {
     if (!node) return false;
     const next = String(html ?? '');
@@ -4344,6 +4405,7 @@
     }
     if (!resp.ok) {
       const errObj = body && body.error ? body.error : null;
+      /** @type {Error & { status?: number, code?: string }} */
       const err = new Error(errObj && errObj.message ? errObj.message : `HTTP ${resp.status}`);
       err.status = resp.status;
       err.code = errObj && errObj.code ? errObj.code : 'http_error';
@@ -4688,9 +4750,6 @@
         linkedCount
       };
     }
-    const linkedCount = (state.draft && Array.isArray(state.draft.linked_project_ids))
-      ? state.draft.linked_project_ids.length
-      : 0;
     if (state.draft && state.draft.primary_project_id) {
       const proj = projectByID(state.draft.primary_project_id);
       if (proj) {
@@ -4699,7 +4758,7 @@
           monogram: proj.monogram,
           display_name: proj.display_name,
           accent_token: safeTone(proj.accent_token),
-          linkedCount
+          linkedCount: 0
         };
       }
     }
@@ -4708,7 +4767,7 @@
       monogram: 'GN',
       display_name: 'General',
       accent_token: 'neutral',
-      linkedCount
+      linkedCount: 0
     };
   }
 
@@ -5217,78 +5276,6 @@
     return String(draft.text || '').trim().length > 0 || (Array.isArray(draft.attachments) && draft.attachments.length > 0);
   }
 
-  function getDefaultDraftSettings() {
-    const choices = availableModelChoices();
-    const defRef = state.defaultRoleModel || (choices.length > 0 ? choices[0] : null);
-    const defChoice = defRef ? findModelChoice(defRef.model_id, defRef.engine_id) : null;
-    const defEffort = resolveEffortForModel(defChoice, defRef ? defRef.effort : '');
-    const defMode = (state.settings && state.settings.default_mode === 'ask_plan') ? 'ask_plan' : 'act';
-    const defUnattended = Boolean(state.settings && state.settings.default_unattended);
-    return {
-      mode: defMode,
-      unattended_mode: defUnattended,
-      model_id: defRef ? (defRef.model_id || null) : null,
-      engine_id: defRef ? (defRef.engine_id || null) : null,
-      behavior_profile_id: defRef ? (defRef.behavior_profile_id || null) : null,
-      effort: defEffort || ''
-    };
-  }
-
-  function hasDraftSessionSettings(draft) {
-    if (!draft || typeof draft !== 'object') return false;
-    if (coerceSwarmReviewRounds(draft.plan_swarm_review_rounds) !== null) return true;
-    if (coerceSwarmReviewRounds(draft.impl_swarm_review_rounds) !== null) return true;
-    if (Array.isArray(draft.linked_project_ids) && draft.linked_project_ids.length > 0) return true;
-    const def = getDefaultDraftSettings();
-    const mode = draft.mode === 'ask_plan' ? 'ask_plan' : 'act';
-    if (mode !== def.mode || Boolean(draft.unattended_mode) !== Boolean(def.unattended_mode)) return true;
-    const defM = String(def.model_id || '').trim();
-    const defE = String(def.engine_id || '').trim();
-    const defB = String(def.behavior_profile_id || '').trim();
-    const hasDefModel = Boolean(defM || defE);
-    const m = String(draft.model_id || '').trim();
-    const e = String(draft.engine_id || '').trim();
-    const b = String(draft.behavior_profile_id || '').trim();
-    if (m || e || b) {
-      if (hasDefModel) {
-        if (m !== defM || e !== defE || b !== defB) return true;
-      } else if (Boolean(draft.user_overridden_controls)) {
-        return true;
-      }
-    }
-    const eff = String(draft.effort || '').trim().toLowerCase();
-    if (eff !== '') {
-      if (hasDefModel) {
-        if (eff !== String(def.effort || '').trim().toLowerCase()) return true;
-      } else if (Boolean(draft.user_overridden_controls)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function hasDraftPersistableContent(draft) {
-    return hasDraftContent(draft) || hasDraftSessionSettings(draft);
-  }
-
-  function draftSettingsSignature(draft) {
-    if (!draft || typeof draft !== 'object') return '';
-    const linked = Array.isArray(draft.linked_project_ids) ? draft.linked_project_ids.join(',') : '';
-    const pr = coerceSwarmReviewRounds(draft.plan_swarm_review_rounds);
-    const ir = coerceSwarmReviewRounds(draft.impl_swarm_review_rounds);
-    return [
-      draft.mode === 'ask_plan' ? 'ask_plan' : 'act',
-      Boolean(draft.unattended_mode) ? '1' : '0',
-      String(draft.model_id || '').trim(),
-      String(draft.engine_id || '').trim(),
-      String(draft.behavior_profile_id || '').trim(),
-      String(draft.effort || '').trim().toLowerCase(),
-      pr === null ? '' : String(pr),
-      ir === null ? '' : String(ir),
-      linked
-    ].join('|');
-  }
-
   function deriveDraftTitle(draft) {
     if (!draft) return 'New draft';
     const rawText = String(draft.text || '').trim();
@@ -5325,8 +5312,6 @@
       engine_id: raw.engine_id ? String(raw.engine_id) : null,
       behavior_profile_id: raw.behavior_profile_id ? String(raw.behavior_profile_id) : null,
       effort: String(raw.effort || '').trim().toLowerCase(),
-      plan_swarm_review_rounds: coerceSwarmReviewRounds(raw.plan_swarm_review_rounds),
-      impl_swarm_review_rounds: coerceSwarmReviewRounds(raw.impl_swarm_review_rounds),
       explicitly_saved: Boolean(raw.explicitly_saved),
       created_at: Number(raw.created_at || nowMs),
       updated_at: Number(raw.updated_at || nowMs)
@@ -5376,14 +5361,11 @@
       attachmentsEqual(a.attachments, b.attachments) &&
       (a.mode === 'ask_plan' ? 'ask_plan' : 'act') === (b.mode === 'ask_plan' ? 'ask_plan' : 'act') &&
       Boolean(a.unattended_mode) === Boolean(b.unattended_mode) &&
-      Boolean(a.user_overridden_controls) === Boolean(b.user_overridden_controls) &&
       String(a.role_id || 'implementer') === String(b.role_id || 'implementer') &&
       String(a.model_id || '') === String(b.model_id || '') &&
       String(a.engine_id || '') === String(b.engine_id || '') &&
       String(a.behavior_profile_id || '') === String(b.behavior_profile_id || '') &&
       String(a.effort || '').trim().toLowerCase() === String(b.effort || '').trim().toLowerCase() &&
-      coerceSwarmReviewRounds(a.plan_swarm_review_rounds) === coerceSwarmReviewRounds(b.plan_swarm_review_rounds) &&
-      coerceSwarmReviewRounds(a.impl_swarm_review_rounds) === coerceSwarmReviewRounds(b.impl_swarm_review_rounds) &&
       Boolean(a.explicitly_saved) === Boolean(b.explicitly_saved)
     );
   }
@@ -5543,29 +5525,22 @@
       const prevPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
       const prevAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
       const prevHasContent = hasDraftContent(state.draft);
-      const prevHasPersistable = hasDraftPersistableContent(state.draft);
-      const prevSettingsSig = draftSettingsSignature(state.draft);
-      const prevSavedSettingsSig = existingSaved ? draftSettingsSignature(existingSaved) : prevSettingsSig;
 
       state.draft.text = text;
       state.draft.attachments = atts;
       state.draft.mode = state.draftMode || state.draft.mode || 'act';
       state.draft.unattended_mode = Boolean(state.draftUnattended);
-      state.draft.plan_swarm_review_rounds = coerceSwarmReviewRounds(state.draftPlanSwarmReviewRounds);
-      state.draft.impl_swarm_review_rounds = coerceSwarmReviewRounds(state.draftImplSwarmReviewRounds);
 
-      if (hasDraftPersistableContent(state.draft) || state.draft.explicitly_saved) {
+      if (hasDraftContent(state.draft) || state.draft.explicitly_saved) {
         state.draft.title = deriveDraftTitle(state.draft);
         if (!existingSaved || !draftContentEquals(existingSaved, state.draft)) {
           state.draft.updated_at = Date.now();
-          const saved = upsertNewDraft(state.draft, {
+          upsertNewDraft(state.draft, {
             immediate: Boolean(o.immediate),
             keepalive: Boolean(o.keepalive)
           });
-          if (saved) state.draft.updated_at = saved.updated_at;
         }
       } else {
-        state.draft.user_overridden_controls = false;
         state.draft.title = state.draft.primary_project_id
           ? (projectByID(state.draft.primary_project_id)?.display_name || 'New session')
           : 'General';
@@ -5579,20 +5554,17 @@
       const nextPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
       const nextAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
       const nextHasContent = hasDraftContent(state.draft);
-      const nextHasPersistable = hasDraftPersistableContent(state.draft);
-      const nextSettingsSig = draftSettingsSignature(state.draft);
-      const settingsChanged = prevSettingsSig !== nextSettingsSig || prevSavedSettingsSig !== nextSettingsSig;
       const hasActiveSearch = Boolean(state.searchQuery && state.searchQuery.trim());
 
       if (
         typeof AceLab.renderSessionLists === 'function' &&
-        (hasActiveSearch || wasSaved !== nowSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen || prevHasPersistable !== nextHasPersistable || settingsChanged)
+        (hasActiveSearch || wasSaved !== nowSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen)
       ) {
         AceLab.renderSessionLists();
       }
       if (
         typeof AceLab.updateDraftStatusUI === 'function' &&
-        (wasSaved !== nowSaved || prevTitle !== nextTitle || prevHasContent !== nextHasContent || prevHasPersistable !== nextHasPersistable || settingsChanged || prevAttLen !== nextAttLen)
+        (wasSaved !== nowSaved || prevTitle !== nextTitle || prevHasContent !== nextHasContent || prevAttLen !== nextAttLen)
       ) {
         AceLab.updateDraftStatusUI();
       }
@@ -5610,8 +5582,6 @@
       state.attachments = cloneAttachments(state.draft.attachments);
       state.draftMode = state.draft.mode || 'act';
       state.draftUnattended = Boolean(state.draft.unattended_mode);
-      state.draftPlanSwarmReviewRounds = coerceSwarmReviewRounds(state.draft.plan_swarm_review_rounds);
-      state.draftImplSwarmReviewRounds = coerceSwarmReviewRounds(state.draft.impl_swarm_review_rounds);
     } else {
       if (inp) inp.value = '';
       state.attachments = [];
@@ -5624,9 +5594,6 @@
     }
     if (typeof AceLab.renderComposerActions === 'function') {
       AceLab.renderComposerActions();
-    }
-    if (!state.currentSessionId && state.draft && typeof AceLab.renderLockAndUnattended === 'function') {
-      AceLab.renderLockAndUnattended();
     }
   }
 
@@ -5649,9 +5616,6 @@
     deleteNewDraft(draftId, { skipRemote: true, consumed: true });
     if (!state.currentSessionId && state.draft && state.draft.id === draftId && !isDraftCreating(state.draft)) {
       state.draft = null;
-      if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.closePopover === 'function') {
-        AceLab.closePopover(false);
-      }
       const inp = el('chat-in');
       if (inp) inp.value = '';
       state.attachments = [];
@@ -5685,8 +5649,16 @@
     }
   }
 
+  /**
+   * @param {string} url
+   * @param {string} method
+   * @param {any} [bodyObj]
+   * @param {boolean} [useKeepalive]
+   * @returns {Promise<any>}
+   */
   function sendDraftRequest(url, method, bodyObj, useKeepalive) {
     if (typeof fetch !== 'function') return Promise.resolve();
+    /** @type {RequestInit} */
     const opts = {
       method,
       credentials: 'same-origin',
@@ -5694,7 +5666,7 @@
     };
     if (useKeepalive) opts.keepalive = true;
     if (bodyObj !== undefined) {
-      opts.headers['Content-Type'] = 'application/json';
+      /** @type {Record<string, string>} */ (opts.headers)['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(bodyObj);
     }
     try {
@@ -5742,8 +5714,6 @@
           engine_id: draftObj.engine_id || null,
           behavior_profile_id: draftObj.behavior_profile_id || null,
           effort: String(draftObj.effort || '').trim().toLowerCase(),
-          plan_swarm_review_rounds: coerceSwarmReviewRounds(draftObj.plan_swarm_review_rounds),
-          impl_swarm_review_rounds: coerceSwarmReviewRounds(draftObj.impl_swarm_review_rounds),
           explicitly_saved: Boolean(draftObj.explicitly_saved),
           created_at: Number(draftObj.created_at || Date.now()),
           updated_at: updatedAt,
@@ -5761,7 +5731,7 @@
         const cur = inFlightPromptSync.get(draftId);
         if (cur && cur.seq === entry.seq) {
           inFlightPromptSync.delete(draftId);
-          if (op === 'upsert' && ok) {
+          if (op === 'upsert' && ok && (!data || !Object.prototype.hasOwnProperty.call(data, 'stale') || data.stale !== true)) {
             const latestPending = pendingPromptSync.get(draftId) || null;
             const localDraft = findNewDraft(draftId);
             if (
@@ -6052,7 +6022,7 @@
         if (!srv) {
           if (isDraftConsumed(local.id) || isDraftCreating(local)) continue;
           if (dirtyPromptDrafts.has(local.id) || (pending && pending.op === 'upsert') || (inFlight && inFlight.op === 'upsert')) {
-            if (hasDraftPersistableContent(local) || local.explicitly_saved) {
+            if (hasDraftContent(local) || local.explicitly_saved) {
               mergedMap.set(local.id, local);
               if (pending && pending.op === 'upsert' && !pending.timer) {
                 pendingPromptSync.delete(local.id);
@@ -6060,9 +6030,6 @@
               } else if (!pending && !inFlight) {
                 pushPromptDraftToServer(local.id, local, false);
               }
-            } else {
-              cancelPendingPromptDraftSync(local.id);
-              dirtyPromptDrafts.delete(local.id);
             }
             continue;
           }
@@ -6078,8 +6045,6 @@
             if (pending && pending.op === 'upsert' && !pending.timer) {
               pendingPromptSync.delete(local.id);
               pushPromptDraftToServer(local.id, local, false);
-            } else if (!pending && !inFlight) {
-              pushPromptDraftToServer(local.id, local, false);
             }
             continue;
           }
@@ -6092,9 +6057,6 @@
           continue;
         }
         if (srvTs >= localTs) {
-          if (pending && pending.op === 'upsert' && Number(pending.updated_at || 0) < srvTs) {
-            cancelPendingPromptDraftSync(local.id);
-          }
           dirtyPromptDrafts.delete(local.id);
         }
       }
@@ -6110,35 +6072,14 @@
       state.newDrafts = nextList.slice(0, MAX_NEW_DRAFTS);
       persistNewDraftsToStorage();
       sidebarChanged = true;
-      if (!state.currentSessionId && state.draft && !isDraftCreating(state.draft)) {
-        if (serverIds.has(state.draft.id)) {
-          const synced = mergedMap.get(state.draft.id);
-          if (synced && Number(synced.updated_at || 0) > Number(state.draft.updated_at || 0)) {
-            state.draft = Object.assign({}, synced, {
-              linked_project_ids: synced.linked_project_ids.slice(),
-              attachments: cloneAttachments(synced.attachments)
-            });
-            restoreComposerFromActiveTarget();
-            if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
-            if (typeof AceLab.renderLockAndUnattended === 'function') AceLab.renderLockAndUnattended();
-            if (typeof AceLab.updateDraftStatusUI === 'function') AceLab.updateDraftStatusUI();
-            if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
-              AceLab.refreshSessionRoundsPopover('');
-            }
-          }
-        } else if (prevDrafts.has(state.draft.id) && !mergedMap.has(state.draft.id)) {
-          const prevPrimaryProjectId = state.draft.primary_project_id || null;
-          state.draft = null;
-          const inp = el('chat-in');
-          if (inp) inp.value = '';
-          state.attachments = [];
-          if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
-          if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
-          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
-          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(prevPrimaryProjectId, true);
-          if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
-            AceLab.refreshSessionRoundsPopover('');
-          }
+      if (!state.currentSessionId && state.draft && serverIds.has(state.draft.id) && !isDraftCreating(state.draft)) {
+        const synced = mergedMap.get(state.draft.id);
+        if (synced && Number(synced.updated_at || 0) > Number(state.draft.updated_at || 0)) {
+          state.draft = Object.assign({}, synced, {
+            linked_project_ids: synced.linked_project_ids.slice(),
+            attachments: cloneAttachments(synced.attachments)
+          });
+          restoreComposerFromActiveTarget();
         }
       }
     }
@@ -6290,7 +6231,6 @@
         }
         const removed = deleteNewDraft(deletedId, { skipRemote: true, updatedAt: incomingTs || undefined });
         if (!state.currentSessionId && state.draft && state.draft.id === deletedId && !isDraftCreating(state.draft)) {
-          const prevPrimaryProjectId = state.draft.primary_project_id || null;
           state.draft = null;
           const inp = el('chat-in');
           if (inp) inp.value = '';
@@ -6298,10 +6238,7 @@
           if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
           if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
-          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(prevPrimaryProjectId, true);
-          if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
-            AceLab.refreshSessionRoundsPopover('');
-          }
+          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(null, true);
         }
         if (typeof AceLab.renderSidebar === 'function') {
           AceLab.renderSidebar();
@@ -6321,21 +6258,14 @@
         if (pendingPrompt && pendingPrompt.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(pendingPrompt.updated_at || 0))) {
           return false;
         }
-        if (pendingPrompt && pendingPrompt.op === 'upsert' && Number(pendingPrompt.updated_at || 0) > incomingTs) {
-          return false;
-        }
         const inFlightPrompt = inFlightPromptSync.get(incoming.id) || null;
         if (inFlightPrompt && inFlightPrompt.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(inFlightPrompt.updated_at || 0))) {
-          return false;
-        }
-        if (inFlightPrompt && inFlightPrompt.op === 'upsert' && Number(inFlightPrompt.updated_at || 0) > incomingTs) {
           return false;
         }
         const existing = findNewDraft(incoming.id);
         if (existing && Number(existing.updated_at || 0) > incomingTs) {
           return false;
         }
-        cancelPendingPromptDraftSync(incoming.id);
         upsertNewDraft(incoming, { skipRemote: true, preserveUpdatedAt: true });
         if (!state.currentSessionId && state.draft && state.draft.id === incoming.id && !isDraftCreating(state.draft)) {
           state.draft = Object.assign({}, incoming, {
@@ -6344,11 +6274,7 @@
           });
           restoreComposerFromActiveTarget();
           if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
-          if (typeof AceLab.renderLockAndUnattended === 'function') AceLab.renderLockAndUnattended();
           if (typeof AceLab.updateDraftStatusUI === 'function') AceLab.updateDraftStatusUI();
-          if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
-            AceLab.refreshSessionRoundsPopover('');
-          }
         }
         if (typeof AceLab.renderSidebar === 'function') {
           AceLab.renderSidebar();
@@ -6612,7 +6538,9 @@
         }
         const phNodes = document.querySelectorAll('[data-i18n-placeholder]');
         if (phNodes && typeof phNodes.forEach === 'function') {
-          phNodes.forEach((node) => {
+          phNodes.forEach((rawNode) => {
+            /** @type {HTMLInputElement} */
+            const node = /** @type {any} */ (rawNode);
             const key = readAttr(node, 'i18nPlaceholder', 'data-i18n-placeholder');
             if (key) {
               const effectiveKey = (node.id === 'chat-in' && state.settings && state.settings.send_key === 'ctrl_enter')
@@ -6635,7 +6563,9 @@
         }
         const titleNodes = document.querySelectorAll('[data-i18n-title]');
         if (titleNodes && typeof titleNodes.forEach === 'function') {
-          titleNodes.forEach((node) => {
+          titleNodes.forEach((rawNode) => {
+            /** @type {HTMLElement} */
+            const node = /** @type {any} */ (rawNode);
             const key = readAttr(node, 'i18nTitle', 'data-i18n-title');
             if (key) {
               const val = translateForLocale(loc, key);
@@ -6660,6 +6590,9 @@
     try {
       if (typeof AceLab.renderSidebar === 'function') {
         AceLab.renderSidebar();
+      }
+      if (typeof AceLab.renderReviewPinTray === 'function') {
+        AceLab.renderReviewPinTray();
       }
     } catch (err) {
       // Ignore sidebar re-render errors in partial DOM environments.
@@ -6931,7 +6864,6 @@
     if (hasRev && revision < state.settingsRevision && !force) {
       return false;
     }
-    const prevDraftHasCustomSettings = Boolean(state.draft && hasDraftSessionSettings(state.draft));
     const prevHideFlow = Boolean(state.hideFlowSessions);
     const prevLang = state.settings ? state.settings.ui_language : DEFAULT_USER_SETTINGS.ui_language;
     const prevLocale = resolveEffectiveLocale(prevLang);
@@ -6966,7 +6898,6 @@
     if (
       state.draft &&
       !hasDraftContent(state.draft) &&
-      !prevDraftHasCustomSettings &&
       !state.draft.explicitly_saved &&
       !state.draft.user_overridden_controls
     ) {
@@ -7307,7 +7238,369 @@
     }
   });
 
+  /**
+   * Compute the exact UTF-8 byte length of a string.
+   * @param {string} str
+   * @returns {number}
+   */
+  function utf8ByteLength(str) {
+    const s = String(str || '');
+    if (typeof TextEncoder === 'function') {
+      return new TextEncoder().encode(s).length;
+    }
+    let bytes = 0;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+        bytes += 3;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  /**
+   * Truncate a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs.
+   * @param {string} str
+   * @param {number} maxBytes
+   * @returns {string}
+   */
+  function truncateToUtf8Bytes(str, maxBytes) {
+    const s = String(str || '');
+    if (maxBytes <= 0) return '';
+    if (utf8ByteLength(s) <= maxBytes) return s;
+    let bytes = 0;
+    let endIdx = 0;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      let step = 1;
+      let charLen = 1;
+      if (code < 0x80) step = 1;
+      else if (code < 0x800) step = 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          step = 4;
+          charLen = 2;
+        } else {
+          step = 3;
+        }
+      } else {
+        step = 3;
+      }
+      if (bytes + step > maxBytes) break;
+      bytes += step;
+      endIdx = i + charLen;
+      if (charLen === 2) i++;
+    }
+    return s.slice(0, endIdx);
+  }
+
+  /**
+   * Collect unique valid 64-hex SHA-256 attachment hashes from review pins.
+   * @param {AceLabTypes.ReviewPin[]} pins
+   * @returns {string[]}
+   */
+  function collectReviewPinAttachmentHashes(pins) {
+    /** @type {string[]} */
+    const out = [];
+    const seen = new Set();
+    for (const pin of pins) {
+      if (!pin || pin.kind !== 'visual_evidence' || !pin.screenshotHash) continue;
+      const norm = normalizeSHA256(pin.screenshotHash);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Render the raw structured batch steer text for a list of review pins.
+   * @param {AceLabTypes.ReviewPin[]} pins
+   * @param {string} [extraNote]
+   * @returns {string}
+   */
+  function buildBatchSteerText(pins, extraNote) {
+    if (!Array.isArray(pins) || pins.length === 0) return '';
+    const lines = [`[Batch Review Steer — ${pins.length} pinned item(s)]`, ''];
+    for (let i = 0; i < pins.length; i++) {
+      const p = pins[i];
+      if (!p) continue;
+      if (p.kind === 'diff_line') {
+        const start = Math.max(1, Number(p.lineStart || 1));
+        const end = Math.max(start, Number(p.lineEnd || start));
+        const range = start === end ? `L${start}` : `L${start}-L${end}`;
+        lines.push(`${i + 1}. [Diff] ${String(p.path || '')}:${range}`);
+        const snippet = String(p.lineText || '').replace(/\r\n/g, '\n');
+        if (snippet.trim().length > 0) {
+          for (const sl of snippet.split('\n')) {
+            lines.push(`   > ${sl}`);
+          }
+        }
+        lines.push(`   Comment: ${String(p.comment || '').trim()}`);
+      } else {
+        const parts = [];
+        if (p.artifactId) parts.push(`artifact=${String(p.artifactId)}`);
+        if (p.viewport) parts.push(`viewport=${String(p.viewport)}`);
+        if (p.selector) parts.push(`selector=${String(p.selector)}`);
+        if (p.violationRule) parts.push(`rule=${String(p.violationRule)}`);
+        if (p.screenshotHash) parts.push(`screenshot=${String(p.screenshotHash)}`);
+        lines.push(`${i + 1}. [Visual Evidence] ${parts.join(' ').trim()}`);
+        if (p.issue) lines.push(`   Issue: ${String(p.issue).trim()}`);
+        lines.push(`   Comment: ${String(p.comment || '').trim()}`);
+      }
+      if (i < pins.length - 1) lines.push('');
+    }
+    const note = String(extraNote || '').trim();
+    if (note) {
+      lines.push('', `Note: ${note}`);
+    }
+    return lines.join('\n');
+  }
+
+  /**
+   * Format queued review pins into one structured batch steer message capped at MAX_BATCH_STEER_BYTES.
+   * @param {AceLabTypes.ReviewPin[]} [pins]
+   * @param {string} [extraNote]
+   * @returns {{ text: string, bytes: number, truncated: boolean }}
+   */
+  function formatBatchSteerMessage(pins, extraNote) {
+    const list = Array.isArray(pins) ? pins : (Array.isArray(state.reviewPins) ? state.reviewPins : []);
+    if (list.length === 0) {
+      return { text: '', bytes: 0, truncated: false };
+    }
+    const raw = buildBatchSteerText(list, extraNote);
+    const rawBytes = utf8ByteLength(raw);
+    if (rawBytes <= MAX_BATCH_STEER_BYTES) {
+      return { text: raw, bytes: rawBytes, truncated: false };
+    }
+    const suffix = '\n...[truncated]';
+    const budget = Math.max(0, MAX_BATCH_STEER_BYTES - utf8ByteLength(suffix));
+    const trimmed = truncateToUtf8Bytes(raw, budget) + suffix;
+    return { text: trimmed, bytes: utf8ByteLength(trimmed), truncated: true };
+  }
+
+  /**
+   * Validate and append a new diff_line or visual_evidence pin to the ReviewPins queue.
+   * Enforces MAX_REVIEW_PINS (50) and MAX_BATCH_STEER_BYTES (256 KiB).
+   * @param {AceLabTypes.ReviewPinInput} pinInput
+   * @returns {{ ok: boolean, pin?: AceLabTypes.ReviewPin, error?: string }}
+   */
+  function addReviewPin(pinInput) {
+    if (!Array.isArray(state.reviewPins)) state.reviewPins = [];
+    if (!pinInput || typeof pinInput !== 'object') {
+      return { ok: false, error: 'Invalid pin payload.' };
+    }
+    if (state.reviewPins.length >= MAX_REVIEW_PINS) {
+      const msg = tr('review_pins.err_max_pins', 'Maximum of {max} review pins reached.', 'レビューピンの上限（{max} 件）に達しました。', { max: MAX_REVIEW_PINS });
+      state.reviewPinError = msg;
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+      return { ok: false, error: msg };
+    }
+    const comment = String(pinInput.comment || '').trim();
+    if (!comment) {
+      const msg = tr('review_pins.err_empty_comment', 'Enter a review comment before adding a pin.', 'ピンを追加する前にコメントを入力してください。');
+      state.reviewPinError = msg;
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+      return { ok: false, error: msg };
+    }
+    /** @type {AceLabTypes.ReviewPin} */
+    let pin;
+    if (pinInput.kind === 'diff_line') {
+      const path = String(pinInput.path || '').trim();
+      if (!path) {
+        return { ok: false, error: 'Missing diff file path.' };
+      }
+      const rawStart = Math.max(1, Math.floor(Number(pinInput.lineStart || 1)));
+      const rawEnd = Math.max(1, Math.floor(Number(pinInput.lineEnd || rawStart)));
+      const lineStart = Math.min(rawStart, rawEnd);
+      const lineEnd = Math.max(rawStart, rawEnd);
+      pin = {
+        id: `pin-${nextClientID()}`,
+        kind: 'diff_line',
+        path,
+        lineStart,
+        lineEnd,
+        lineText: String(pinInput.lineText || ''),
+        comment,
+        createdAt: Date.now()
+      };
+    } else if (pinInput.kind === 'visual_evidence') {
+      const artifactId = String(pinInput.artifactId || '').trim();
+      const viewport = String(pinInput.viewport || '').trim();
+      const selector = String(pinInput.selector || '').trim();
+      const violationRule = String(pinInput.violationRule || '').trim();
+      const issue = String(pinInput.issue || '').trim();
+      const rawHash = String(pinInput.screenshotHash || '').trim();
+      const normHash = normalizeSHA256(rawHash);
+      const screenshotHash = normHash || rawHash;
+      if (!artifactId && !viewport && !selector && !violationRule && !issue && !screenshotHash) {
+        return { ok: false, error: 'Missing visual evidence target.' };
+      }
+      pin = {
+        id: `pin-${nextClientID()}`,
+        kind: 'visual_evidence',
+        artifactId,
+        viewport,
+        selector,
+        violationRule,
+        issue,
+        screenshotHash,
+        comment,
+        createdAt: Date.now()
+      };
+    } else {
+      return { ok: false, error: 'Unsupported review pin kind.' };
+    }
+
+    const candidateList = state.reviewPins.concat([pin]);
+    const candidateText = buildBatchSteerText(candidateList);
+    const candidateBytes = utf8ByteLength(candidateText);
+    const candidateEnvelopeBytes = utf8ByteLength(JSON.stringify({
+      content: candidateText,
+      delivery: 'steer',
+      attachment_hashes: collectReviewPinAttachmentHashes(candidateList),
+      client_id: 'pin-steer-0000000000000'
+    }));
+    if (candidateBytes > MAX_BATCH_STEER_BYTES || candidateEnvelopeBytes > MAX_BATCH_STEER_BYTES) {
+      const msg = tr(
+        'review_pins.err_max_bytes',
+        'Batch steer payload exceeds the {max_kib} KiB limit.',
+        'バッチ介入ペイロードが上限（{max_kib} KiB）を超えています。',
+        { max_kib: Math.floor(MAX_BATCH_STEER_BYTES / 1024) }
+      );
+      state.reviewPinError = msg;
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+      return { ok: false, error: msg };
+    }
+
+    state.reviewPins.push(pin);
+    state.reviewPinError = '';
+    if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+    return { ok: true, pin };
+  }
+
+  /**
+   * Remove a queued review pin by id.
+   * @param {string} pinId
+   * @returns {boolean}
+   */
+  function removeReviewPin(pinId) {
+    if (!Array.isArray(state.reviewPins)) return false;
+    const before = state.reviewPins.length;
+    state.reviewPins = state.reviewPins.filter((p) => p && p.id !== pinId);
+    const removed = state.reviewPins.length !== before;
+    if (removed) {
+      state.reviewPinError = '';
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+    }
+    return removed;
+  }
+
+  /**
+   * Clear all queued review pins.
+   * @returns {void}
+   */
+  function clearReviewPins() {
+    state.reviewPins = [];
+    state.reviewPinError = '';
+    if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+  }
+
+  /**
+   * Submit all queued review pins as ONE structured batch Steer message via
+   * POST /api/v1/sessions/{id}/messages with delivery="steer".
+   * Retains all queued pins on any non-2xx or network error; clears only after 2xx success.
+   * @param {{ sessionId?: string, extraNote?: string }} [opts]
+   * @returns {Promise<{ ok: boolean, count?: number, error?: string, response?: any }>}
+   */
+  async function sendBatchSteerPins(opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    if (state.reviewPinSending) {
+      return { ok: false, error: 'Batch steer already in progress.' };
+    }
+    const pins = Array.isArray(state.reviewPins) ? state.reviewPins.slice() : [];
+    if (pins.length === 0) {
+      const msg = tr('review_pins.err_no_pins', 'No review pins queued.', '待機中のレビューピンがありません。');
+      return { ok: false, error: msg };
+    }
+    const targetSid = String(o.sessionId || (!state.draft && state.currentSessionId) || '').trim();
+    if (!targetSid) {
+      const msg = tr('review_pins.err_no_session', 'Select an active session before sending review pins.', 'レビューピンを送信する前にアクティブなセッションを選択してください。');
+      state.reviewPinError = msg;
+      showToast(msg, true);
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+      return { ok: false, error: msg };
+    }
+
+    const rawText = buildBatchSteerText(pins, o.extraNote);
+    const attHashes = collectReviewPinAttachmentHashes(pins);
+    /** @type {AceLabTypes.BatchSteerPayload} */
+    const payload = {
+      content: rawText,
+      delivery: 'steer',
+      attachment_hashes: attHashes,
+      client_id: `pin-steer-${nextClientID()}`
+    };
+    const rawBytes = utf8ByteLength(rawText);
+    const bodyBytes = utf8ByteLength(JSON.stringify(payload));
+    if (rawBytes > MAX_BATCH_STEER_BYTES || bodyBytes > MAX_BATCH_STEER_BYTES) {
+      const msg = tr(
+        'review_pins.err_max_bytes',
+        'Batch steer payload exceeds the {max_kib} KiB limit.',
+        'バッチ介入ペイロードが上限（{max_kib} KiB）を超えています。',
+        { max_kib: Math.floor(MAX_BATCH_STEER_BYTES / 1024) }
+      );
+      state.reviewPinError = msg;
+      showToast(msg, true);
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+      return { ok: false, error: msg };
+    }
+
+    state.reviewPinSending = true;
+    state.reviewPinError = '';
+    if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+
+    try {
+      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, {
+        method: 'POST',
+        json: payload
+      });
+      const sentIds = new Set(pins.map((p) => p.id));
+      state.reviewPins = (Array.isArray(state.reviewPins) ? state.reviewPins : []).filter((p) => !sentIds.has(p.id));
+      state.reviewPinError = '';
+      showToast(tr('review_pins.sent_toast', 'Sent {count} review pin(s) as Steer', '{count} 件のレビューピンを介入送信しました', { count: pins.length }));
+      return { ok: true, count: pins.length, response: res };
+    } catch (err) {
+      const errMsg = (err && err.message) ? String(err.message) : String(err || 'Network error');
+      state.reviewPinError = tr('review_pins.err_send_failed', 'Batch steer failed ({error}); pins retained.', 'バッチ介入送信に失敗しました（{error}）。ピンは保持されています。', { error: errMsg });
+      showToast(state.reviewPinError, true);
+      return { ok: false, error: errMsg };
+    } finally {
+      state.reviewPinSending = false;
+      if (typeof AceLab.renderReviewPinTray === 'function') AceLab.renderReviewPinTray();
+    }
+  }
+
   Object.assign(AceLab, {
+    MAX_REVIEW_PINS,
+    MAX_BATCH_STEER_BYTES,
+    addReviewPin,
+    removeReviewPin,
+    clearReviewPins,
+    formatBatchSteerMessage,
+    sendBatchSteerPins,
     VALID_TONES,
     MRU_STORAGE_KEY,
     HIDE_FLOW_SESSIONS_KEY,
@@ -7324,7 +7617,6 @@
     MAX_SWARM_REVIEW_ROUNDS,
     SWARM_REVIEW_ROUND_PRESETS,
     isValidSwarmReviewRounds,
-    coerceSwarmReviewRounds,
     normalizeSwarmReviewRounds,
     formatSwarmReviewRounds,
     formatSwarmReviewRoundsShort,
@@ -7411,9 +7703,6 @@
     sessionDraftUpdatedAt,
     isSessionPinned,
     hasDraftContent,
-    getDefaultDraftSettings,
-    hasDraftSessionSettings,
-    hasDraftPersistableContent,
     deriveDraftTitle,
     loadNewDraftsFromStorage,
     persistNewDraftsToStorage,

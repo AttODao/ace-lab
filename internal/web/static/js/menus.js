@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
     orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
@@ -853,9 +854,15 @@
     });
   }
 
+  /**
+   * Capture the currently focused element inside a popover host so it can be restored after re-render.
+   * @param {HTMLElement | null} host
+   * @returns {{ selector?: string, id?: string } | null}
+   */
   function capturePopoverFocusTarget(host) {
     if (!host || typeof document === 'undefined' || !document) return null;
-    const active = document.activeElement;
+    /** @type {HTMLElement | null} */
+    const active = /** @type {any} */ (document.activeElement);
     if (!active || active === host) return null;
     const isInside = typeof host.contains === 'function' ? host.contains(active) : false;
     if (!isInside) return null;
@@ -1468,25 +1475,18 @@
       if (existing && isSideSessionObj(existing)) return;
     }
     if (draftMode) {
-      if (!state.draft) {
-        closePopover(false);
-        return;
-      }
       if (field === 'plan_swarm_review_rounds') {
         state.draftPlanSwarmReviewRounds = value;
         if (state.draft) {
-          state.draft.plan_swarm_review_rounds = value;
-          state.draft.user_overridden_controls = true;
+          if (value === null) delete state.draft.plan_swarm_review_rounds;
+          else state.draft.plan_swarm_review_rounds = value;
         }
       } else {
         state.draftImplSwarmReviewRounds = value;
         if (state.draft) {
-          state.draft.impl_swarm_review_rounds = value;
-          state.draft.user_overridden_controls = true;
+          if (value === null) delete state.draft.impl_swarm_review_rounds;
+          else state.draft.impl_swarm_review_rounds = value;
         }
-      }
-      if (typeof AceLab.syncActiveComposerToState === 'function') {
-        AceLab.syncActiveComposerToState({ immediate: true });
       }
       if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
       refreshSessionRoundsPopover('');
@@ -1546,7 +1546,8 @@
     sessionRoundsEventsWired = true;
     document.addEventListener('change', handleSessionRoundsChange);
     document.addEventListener('keydown', (evt) => {
-      const target = evt && evt.target;
+      /** @type {HTMLInputElement | null} */
+      const target = /** @type {any} */ (evt && evt.target);
       if (!target || !target.dataset || !target.dataset.sessionRoundsCustom) return;
       if (!evt.key || evt.key !== 'Enter') return;
       if (typeof evt.preventDefault === 'function') evt.preventDefault();
@@ -1823,7 +1824,6 @@
     openProjectFilterDropdown,
     openHeaderProjectPopover,
     openSessionRoundsPopover,
-    refreshSessionRoundsPopover,
     buildSessionRoundsPopoverHTML,
     isSideSessionObj,
     openSessionMenuDropdown,

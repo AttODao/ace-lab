@@ -1,6 +1,6 @@
 # `ace-lab` Adversarial Go Test Architecture (`test-plan.md`)
 
-- **Revision**: v5 (Synchronized with `spec.md` & `design.md` v8 — SQLite `v1..v14` migrations including the v7 learning loop, v13 `0013_session_pin`, and v14 configurable Swarm review rounds; 33-tool MCP server [31 unconditional + 2 conditional web tools] with `ace_macro`, session pinning and draft-reply sidebar prioritization, draft-reply deletion tombstones & non-resurrection sync, unified default offload routing with `execution.auto_offload_patterns` and transparent `ace_shell` delegation, opt-in `0` wall-clock caps catalogued in `docs/contracts/timeouts.md`, and v8+ borderless EN/JA SPA; adds the §2.10 Wave 1–2 regression hardening matrix and §2.15 draft-reply deletion tombstone & non-resurrection coverage)
+- **Revision**: v5 (Synchronized with `spec.md` & `design.md` v8 — SQLite `v1..v15` migrations including the v7 learning loop, v13 `0013_session_pin`, v14 configurable Swarm review rounds, and v15 `api_tokens`/`share_links`; 33-tool MCP server [31 unconditional + 2 conditional web tools] with `ace_macro`, session pinning and draft-reply sidebar prioritization, draft-reply deletion tombstones & non-resurrection sync, unified default offload routing with `execution.auto_offload_patterns` and transparent `ace_shell` delegation, opt-in `0` wall-clock caps catalogued in `docs/contracts/timeouts.md`, and v8+ borderless EN/JA SPA; adds the §2.10 Wave 1–2 regression hardening matrix and §2.15 draft-reply deletion tombstone & non-resurrection coverage)
 - **Tier-1 Contracts (single sources of truth)**: [docs/contracts/architecture-layers.md](contracts/architecture-layers.md), [docs/contracts/schema-ledger.md](contracts/schema-ledger.md), [docs/contracts/api-and-mcp.md](contracts/api-and-mcp.md), [docs/contracts/ui-tokens-and-views.md](contracts/ui-tokens-and-views.md), [docs/contracts/timeouts.md](contracts/timeouts.md)
 - **Role**: Binding **Verification, Security & Anti-Slop Contract** across Waves 1–7 (`1, 2, 3, 4, 5A, 5B, 6, 7`) plus the v7 learning loop / ACP reasoning quality matrix (§2.9), the Wave 1–2 regression hardening matrix (§2.10), and for every post-wave clean-context adversarial audit. Any wave that violates Section 1 or omits/weakens any test or assertion in Section 2 is **automatically rejected**.
 
@@ -27,7 +27,7 @@
 Every wave verification gate MUST execute all commands below and exit `0`:
 
 ```bash
-CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=180s ./... && go vet ./... && test -z "$(gofmt -l .)"
+CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=300s ./... && go vet ./... && test -z "$(gofmt -l .)"
 CGO_ENABLED=0 go build ./cmd/...
 # Enforced in devShell / CI alongside TestNoSwallowedErrorsAST:
 golangci-lint run --enable-only=errcheck ./...
@@ -275,11 +275,11 @@ go test -fuzz='^FuzzV4APatch$' -fuzztime=5s ./internal/edit
 #### `internal/mcp` & `internal/knowledge` (`mcp_test.go`, `knowledge_test.go`)
 - **`TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation`**:
   - **Per-Session IPC Capability Token Auth**: missing token, wrong token, or Session B's valid token presented for Session A $\rightarrow$ rejected (`401`/`403`, `0` tool executions).
-  - **Lexicographical `tools/list` & Tool Presets (Authoritative `ace_*` Naming — 31 Unconditional / 33 Registered Daemon Tools)**:
+  - **Lexicographical `tools/list` & Tool Presets (Authoritative `ace_*` Naming — 33 Unconditional / 35 Registered Daemon Tools)**:
     - `minimal` (`6` core tools, exact order): `["ace_edit", "ace_exec", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"]`.
     - `coding` (`8` tools, exact order — the MCP schema token-diet preset): `["ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_search", "ace_shell"]` with every `ace_flow_*`, coordinator `ace_swarm_*`, and workspace-admin tool absent.
     - `orchestrator` (`21` tools, `23` with the conditional web tools: the 8 core tools above + 7 `ace_flow_*` + 5 coordinator `ace_swarm_*` + session-scoped `ace_session_projects_set`): byte-identical to the `standard` listing **except** that the 7 remaining workspace-admin tools (`ace_project_*` x5, `ace_settings_*` x2) are absent — those 7 are gated on `isWorkspaceAdminPreset`, while the Flow tools, coordinator Swarm tools, `ace_session_projects_set`, and the per-turn Plan-Swarm Gate are gated on `isOrchestratorPreset` (`standard` | `orchestrator`).
-    - `standard` (`28` tools, `30` with the conditional web tools: the 8 core tools above + 7 `ace_flow_*` + 5 coordinator `ace_swarm_*` + `ace_session_projects_set` + 7 workspace admin tools — `31` unconditional / `33` registered in total; an empty or unknown `ToolPreset.Preset` falls back to `standard`).
+    - `standard` (`28` tools, `30` with the conditional web tools: the 8 core tools above + 7 `ace_flow_*` + 5 coordinator `ace_swarm_*` + `ace_session_projects_set` + 7 workspace admin tools — `33` unconditional / `35` registered in total including `ace_peer_inbox`, `ace_peer_send`, `ace_swarm_post`, `ace_swarm_board`, and `ace_parent_context`; an empty or unknown `ToolPreset.Preset` falls back to `standard` via `normalizedToolPreset`).
     - `edit_strategy.mode == "read_only"`: omits `ace_edit` (and mutating flow/admin tools; `5` core tools in `minimal`, `7` core tools in `standard`); `ace_read` emits `line:hash4| ` prefixes when `mode == "hashline"`.
   - **`ace_read` Range + `outline` Mode & `ace_search` Guards**:
     - `ace_read(start_line, end_line)` returns only that 1-based inclusive window; in `mode="hashline"` each line keeps the document's **original** line number so the returned refs are directly usable by `ace_edit` (out-of-range pairs are rejected).
@@ -493,7 +493,7 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
   - Phase 1 member that posts findings, executes 1 tool call, then receives a non-emoji provider banner is marked **`MemberFailed`** with the scrubbed `[provider_banner] ...` summary instead of `done`; Phase 2 adjudication crash preserves the anchor's Phase 1 findings (`status == done`, `phase == "phase1_only"`, `adjudicated == false`) with the scrubbed `phase2 adjudication failed: ...` reason and `Digest.AnchorSkipReason`.
 - **Live Session Attention Notifications, Daemon Backend Wiring & Flow-Worker Gate Guard (`internal/gate/gate_test.go`, `internal/server`, `cmd/ace-lab`)**:
   - `TestGateRunnerSetSessionAttentionNotifiesWebAndSkipsFlowWorkers`: on real SQLite, `GateRunner.setSessionAttention` transitions a user-facing web session `blocked` $\to$ `handoff` (state, summary and `updated_at` committed, `WithOnAttentionChanged` fired exactly once per committed transition), while flow worker sessions (`source = 'flow'` or a non-empty `flow_node_id`) stay byte-identical and fire **`0`** callbacks, proving the narrowed `UPDATE ... WHERE id = ? AND COALESCE(source, '') != 'flow' AND TRIM(COALESCE(flow_node_id, '')) = ''` never clobbers a flow-owned attention state.
-  - `TestBackendRouterWiresWaitingExecCallbacksThroughServerNew` (`cmd/ace-lab/main_test.go`): the daemon's `backendRouter` forwards `SetOnWaitingExecCleared`, `SetIsTurnActive`, and `SetOnSessionAttentionChanged` to every wrapped backend and exposes `UnwrapBackends() []gate.ExecutionBackend`, so `server.wireWaitingExecCallback`, `applyBackendConcurrency`, and `stopAllBackend` reach the concrete executors behind the router instead of silently no-oping on the wrapper.
+  - `TestBackendRouterWiresWaitingExecCallbacksThroughServerNew` (`cmd/ace-lab/main_test.go`): the daemon's `*gate.ExecutionRouter` (`Local`, `Offload`, `Extra`) forwards `SetOnWaitingExecCleared`, `SetIsTurnActive`, and `SetOnSessionAttentionChanged` to every wrapped backend and exposes `UnwrapBackends() []gate.ExecutionBackend`, so `server.wireWaitingExecCallback`, `applyBackendConcurrency`, and `stopAllBackend` reach the concrete executors behind the router instead of silently no-oping on the wrapper.
   - `TestWaitingExecWiredThroughCustomBackendUnwrapperAndACPActiveTurn` (`internal/server/dispatch_fixes_test.go`): against a custom backend hidden behind the unwrapper, a detached `LocalExecutor` job finishing while a turn is active — proven through **both** `SessionCoordinator.ActiveDispatch` and `acp.WorkerManager.HasActiveTurn` — restores `attention_state = 'running'` and emits **no** `waiting_exec_cleared`, whereas an idle session clears to `'idle'` with the cleared notification.
   - `TestLocalExecutorSessionAttentionChangedNoSleepAndZeroRowNoOp`: `LocalExecutor`'s `SetOnSessionAttentionChanged` hook fires exactly once per committed `running` $\to$ `waiting_exec` mark and per `waiting_exec` $\to$ `running` / `idle` clear, and **`0`** times on zero-row (no-op) writes, so the daemon publishes one `session_updated` per real attention transition.
   - Callback ordering: the same test records one shared hook log across `SetOnSessionAttentionChanged` (`attention:<state>`) and `SetOnWaitingExecCleared` (`cleared`) and asserts `attention:idle` is announced strictly **before** the waiting_exec-cleared notification (so a synchronous `tryDrainPromptQueue` inside the clear handler can never publish `turn_running` ahead of `attention_state: idle`), while an active turn re-parks the session to `running` with **no** cleared notification at all.
@@ -587,6 +587,10 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
   - Stale bootstrap protection: a bootstrap payload that still reports a confirmed running session as `idle` (behind the live `turn_count`) never demotes it out of `active_now`, whereas a fresh post-completion idle bootstrap clears `liveTurns` and returns the session to `recent`.
   - Stale stop `state_delta` suppression: `ingestEvent` drops a stop `state_delta` when the live turn is newer (`liveTurns[sid].turnSeq > turn_seq`), when a known session is still `running`/`waiting_exec` with a `turn_count` ahead of the event (or `turn_seq == 0`), or when the event arrived through bootstrap `events_delta` ingestion for a client-known running session — a fresh turn's stop still transitions to `idle` and records `stoppedTurnSeqs`.
   - `turn_start` stream deltas and session state syncs promote the session into `active_now`, and a failed send (`POST /messages` HTTP 500) leaves **`0`** phantom `active_now` entries and deletes the optimistic live turn.
+- **`TestWebSPARunSyncCurrentSessionDemotionRegressions`** *(`internal/web/web_test.go`, Node VM harness over the embedded modules)*:
+  - `runSyncCurrentSessionOnce` symmetric demotion on `GET /api/v1/sessions/{id}` returning `idle` with `turn_count >= activeEntry.turn_count` or strictly newer `updated_at` (covering post-rewind `turn_count` reductions): removes the session from `active_now`, moves it to `recent` as `idle` with synced `turn_count`/`updated_at`, clears stale `liveTurns[sid]` + `collapsedOutputs`, decrements `workersSummary.running`, and triggers zero bootstrap calls.
+  - Stale-response protection: an `idle` response with `turn_count < activeEntry.turn_count` (and non-newer `updated_at`) or while a newer in-flight optimistic live turn (`turnSeq > turn_count`) is active never demotes the running session out of `active_now`, preserves `workersSummary.running` and the live turn, and triggers zero bootstrap calls.
+  - Terminal attention resync: `errored`, `handoff`, `blocked`, and `archived` responses while the session is still in `active_now` (`turn_count >= activeEntry.turn_count` or strictly newer `updated_at`) clear stale `liveTurns[sid]` + `collapsedOutputs` and trigger `AceLab.loadBootstrap(true)` to resync buckets, while preserving a strictly newer live turn and triggering **`0`** bootstrap calls on stale `errored`/`archived` responses (S9).
 - **`TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage`**:
   - **Non-Skipping `node --check`**: runs `node --check` on embedded `internal/web/static/app.js`; when `ACE_REQUIRE_NODE=1` (set in CI and `nix flake check`), absence of `node` in `PATH` calls **`t.Fatal` (zero silent `t.Skip`)**.
   - **Production `index.html` & Selector Hygiene**: asserts **`0` occurrences of `.mock-controls`** in embedded `static/index.html`, verifies `.monogram[data-tone="neutral"]` (zero legacy `.m-gn`), responsive `@media (max-width: 640px)` Phone rules, `@media (pointer: coarse) and (min-width: 641px)` Tablet Touch rules, and `.dag-node.queued` using `opacity: 1` + `border-style: dashed` (never `opacity < 1`).
@@ -939,7 +943,7 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   holds exactly one `14` row), checks `PRAGMA table_info` nullability, and asserts
   `PRAGMA foreign_key_check` returns `0` rows plus reader-pool read-only behavior.
 
-#### MCP Plan/Implementation Round Enforcement & Early Stop (`internal/mcp/swarm_review_rounds_test.go`)
+#### MCP Plan/Implementation Round Enforcement, Per-Scope Isolation & Multi-Flow Safety (`internal/mcp/swarm_review_rounds_test.go`)
 - **`TestSwarmReviewRoundsPlanPolicy`** (`S1`–`S5`) and **`TestSwarmReviewRoundsImplPolicy`**
   (`S6`–`S9`): `plan_swarm_review_rounds = 0` skips/disables planning review rounds with zero
   review launches (`S1`); default `1` keeps the existing plan-swarm gate (`S2`); `N` caps at `N`
@@ -948,12 +952,98 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   round counts (`S5`); `impl_swarm_review_rounds = 0` blocks `review` / `final_review` / review
   `kind` starts (`S6`); `ace_swarm_start` / `ace_swarm_wait` responses for terminal
   `done` / `partial_done` `plan` / `explore` / `review` / `final_review` runs carry
-  `review_round_status` (scope, configured/completed rounds, actionable finding count,
-  `should_continue`, and the `stop_reason` enum), `ace_settings_update` validates `-1` or `0..50`
-  (`S9`), and rejected/disabled paths leave zero side effects.
+  `review_round_status` (`scope_key`, `phase`, `configured_max_rounds`, `round_completed`,
+  `actionable_findings`, `should_continue`, and `stop_reason`), `ace_settings_update` validates
+  `-1` or `0..50` (`S9`), and rejected/disabled paths leave zero side effects.
+- **Per-Scope Isolation, Anti-Bypass & Multi-Active-Flow Coverage (`S1`–`S9`)**:
+  - **Multi-project isolation & bound-project authorization**: distinct bound projects (`projA` vs
+    linked `projB`) receive independent `PlanScopes` and `ReviewScopes` budgets and clean
+    early-stop flags; exhausting or finishing clean on `projA` never blocks `projB`, a plan Swarm
+    on `projA` never unlocks an `ace_flow_create` targeting `projB`, and bound-project
+    authorization (`primary + linked`) fails closed **before** policy resolution and gate/budget
+    checks with `0` side effects (`S9`) across **all** explicit `project_id` fields on **all**
+    node kinds (`agent`, `exec`, `select`) as well as `args.LinkedProjectIDs`
+    (`linked_project_ids`) and `primary_project_id` on `ace_swarm_start`, `ace_flow_create`, and
+    `ace_flow_add_nodes`.
+  - **Same-project multi-Flow / multi-worktree isolation & Git worktree root canonicalization**:
+    worktree paths are canonicalized to their Git worktree top-level root (anti-subdirectory
+    scope-splitting bypass). Two distinct Flows or distinct non-root worktrees under the same
+    project resolve separate `plan:<proj>:<wt>` / `flow:<proj>:<run_id>` / `wt:<proj>:<wt>` scope
+    keys with independent budgets and early-stop flags, and `FlowScopes[flow_run_id]` keeps
+    `AgentFlowGen`, per-target `AuthorizedTargets` (preventing `plan_rounds=0` linked-project
+    escalation, empty-project wildcards, and cross-worktree pivots while permitting legitimate
+    multi-project Flow same-turn waves), and `ActiveTargetPaths` strictly per-Flow (creating
+    Flow B never wipes Flow A's targets, Flow B `ace_flow_add_nodes` cannot borrow Flow A's
+    targets, and relative `target_paths` resolve against the target Flow/project's worktree root).
+  - **Flow fix-wave worktree unification & `reviewScopeBelongsToFlow` boundary**: successive
+    review Swarms targeting different managed node worktrees of the same Flow
+    (`<flow_run_id>-impl` -> `<flow_run_id>-fix_r1`) and an integration worktree uniquely owned
+    as a non-root `repo_path` by that single non-canceled Flow all derive the same canonical
+    `flow:<proj>:<flow_run_id>` scope key, preventing worktree churn from resetting or bypassing
+    `impl_swarm_review_rounds`, while `reviewScopeBelongsToFlow` strictly enforces the project
+    boundary and existing Flow node worktrees/repos (no unconditional project-root wildcard).
+  - **Pre-`StartRun` `PendingSwarmStarts` & `wait=false` concurrency anti-bypass**: pre-`StartRun`
+    reservations (`PendingSwarmStarts`) are separated from committed `PlanScopes`/`ReviewScopes`
+    credits; concurrent or rapid `ace_swarm_start` calls atomically check
+    `RoundsCompleted + len(InFlightRunIDs) + pendingStarts >= configured_max_rounds` and reserve
+    a `PendingSwarmStarts` slot under `state.mu` before invoking `StartRun`, preventing TOCTOU cap
+    bypass (`0` extra `StartRun` calls on overflow). `StartRun` failure releases only that pending
+    slot; `failed`/`canceled` `ace_swarm_wait` and `ace_swarm_control(action="cancel")` invoke
+    `revokeSwarmPlanCredit`, which releases only the single bound scope's reservation idempotently
+    while preserving `Gen` and remaining `InFlightRunIDs` whenever other runs remain in-flight on
+    that scope, and burns failed/canceled run IDs in `CreditedSwarmRunIDs`.
+  - **Atomic `PendingConsumeCount` / `Consumed` anti-reuse & `explore`/`plan` classification**:
+    `ace_flow_create` validates every `kind="agent"` target `(project_id, repo_path)` against an
+    unconsumed matching plan scope and atomically latches `PendingConsumeCount` under `state.mu`
+    before `CreateRun` (preventing concurrent `ace_flow_create` TOCTOU double-spend), marking
+    `Consumed = true` on success (`0` extra `CreateRun` calls), while starting a new cycle via
+    `ace_swarm_start(preset="plan")` on a `Consumed` plan scope always resets `RoundsCompleted`,
+    `Clean`, and `LastActionableCount`. Conflicting `explore` + `plan` `preset`/`kind`
+    combinations are rejected fail-closed; pure `explore` stays allowed under `plan_rounds = 0`
+    (without booking plan credits) and participates in `PlanScopes` budget/early-stop/in-flight
+    checks when `plan_rounds != 0`.
+  - **Scoped `ace_edit` / `ace_flow_add_nodes` clean reset & turn-boundary preservation**:
+    post-review `ace_edit` and `agent`-bearing `ace_flow_add_nodes` invalidate `Clean = false`
+    **only** on the affected scope(s), leaving unrelated scopes clean and asserting
+    `RoundsCompleted` is never reset; `AdvanceTurnWithMode` carries/prunes scopes independently,
+    preserves `RoundsCompleted`/`LastActionableCount`/`Clean` on 1-hop `act->act` carry-forward,
+    and preserves active `InFlightRunIDs` across turn boundaries; `ResetSessionAfterRewind` clears
+    all scope maps (`PlanScopes`, `ReviewScopes`, `FlowScopes`, `SwarmRunScopes`,
+    `PendingSwarmStarts`) while preserving `CreditedSwarmRunIDs`.
+  - **Multi-active-flow omitted `run_id`, cross-session IDOR & `ListRuns`/`GetRun` fail-closed**:
+    `toolFlowAddNodes` resolves `run_id` before `checkPlanSwarmGate`; explicit `run_id` on
+    mutating Flow tools (`ace_flow_add_nodes`, `ace_flow_node_action`, `ace_flow_cancel`) verifies
+    `OriginSessionID` ownership (fail-closed on cross-session IDOR), `ListRuns`/`GetRun` errors
+    fail closed instead of falling back, and when `>= 2` active Flow runs coexist for the same
+    session, omitting `run_id` fails closed with an explicit error requiring `run_id` and `0`
+    controller mutations (`S9`).
+  - **Target-project policy resolution (`session > target project > global`)**: when a session
+    targets a linked project whose overrides differ from the session's primary project,
+    `SwarmReviewPolicyProvider(sessionID, targetProjectID)` applies `session override > target
+    project override > global` (falling back to primary project when omitted, and preserving
+    legacy `review_swarm_enabled = false` zeroing the global baseline unless overridden by target
+    project or session). No new SQLite schema migration is required (the v14
+    `plan_swarm_review_rounds` / `impl_swarm_review_rounds` columns remain unchanged under
+    `CurrentSchemaVersion = 15`, `v1..v15`).
+  - **R2 hardening regressions (`TestR2CarriedPlanScopeDoesNotLockOutSubsequentTurns`,
+    `TestR2InFlightRetentionAndNonResurrectingConsumedSwarms`,
+    `TestR2PlanSwarmExemptWorktreeBoundaryEnforced`, `TestR2ProjectScopedWorktreeAndRepoPathBinding`,
+    `TestR2RewindBurnsInFlightAndGuardsConcurrentStartRun`,
+    `TestR2PointerBoundPlanLatchAcrossRewindAndTurnAdvance`,
+    `TestR2FlowAddNodesInvalidatesCleanOnPostMergePaths`,
+    `TestR2DynamicTogglePlanRoundsZeroClearsInFlightSlot`,
+    `TestR2SwarmWaitPreservesCarriedOnceNoTwoHopBypass`)**: pins `PlanScopeState.LastRunGen`
+    carry-forward vs current-turn cap/early-stop, `InFlightRunIDs` retention + `ConsumedRunIDs`
+    non-resurrection on Flow consumption (and review round/clean counting on post-consume wait),
+    worktree-bounded `planSwarmExemptAllowed`, strictly project-scoped `worktree_path`/`repo_path`
+    policy binding (`LinkedProjectPaths = nil`), fail-closed nil/empty `OriginSessionID` on
+    mutating Flow tools, `RewindEpoch` + pre-rewind in-flight/bound run ID burning, pointer-bound
+    `PendingConsumeCount` latch rollback/commit across rewinds and turn advances, post-merge
+    `ReviewScopes.Clean` invalidation on `ace_flow_add_nodes`, `PlanRounds == 0` terminal
+    `InFlightRunIDs` cleanup, and `CarriedOnce` preservation on `ace_swarm_wait` (no 2-hop bypass).
 
 #### ACP Dynamic `<swarm-review-policy>` Tail (`internal/acp/swarm_review_policy_test.go`)
-- **`TestSwarmReviewPolicyBaseOrchestrationInstructions`** + **`TestSwarmReviewPolicyDynamicTailRendering`** (`S1`/`S4`/`S8`): `BaseOrchestrationInstructions` renders deterministic Layer A `<swarm-review-policy>` guidance (`0 = skip`, `N = up to N rounds`, `unlimited = repeat until 0 actionable findings remain`, always stop early on `0` actionable findings); `WorkerManager.RunTurn` appends a per-turn `<swarm-review-policy>` tail (`zero_and_finite_rounds`, `unlimited_rounds`, `nil_policy_omitted`, `non_orchestrator_omitted`, `ephemeral_omitted`) reflecting the resolved plan/impl round values without mutating `StaticPrefix` or `frozen_prefix_sha256` (`dynamic_tail_preserves_layer_a_prefix` asserts the frozen prefix digest is unchanged across policy changes).
+- **`TestSwarmReviewPolicyBaseOrchestrationInstructions`** + **`TestSwarmReviewPolicyDynamicTailRendering`** (`S1`/`S4`/`S8`): `BaseOrchestrationInstructions` renders deterministic Layer A `<swarm-review-policy>` guidance (`0 = skip`, `N = up to N rounds`, `unlimited = repeat until 0 actionable findings remain`, always stop early on `0` actionable findings); `WorkerManager.RunTurn` appends a per-turn `<swarm-review-policy>` tail (`zero_and_finite_rounds`, `unlimited_rounds`, `nil_policy_omitted`, `non_orchestrator_omitted`, `ephemeral_omitted`) reflecting the resolved plan/impl round values, keeps the exact legacy single-project format when no linked project differs, appends deterministically sorted `; per-scope overrides: <pid>(plan=...,impl=...)` when linked projects have different effective policies, and never mutates `StaticPrefix` or `frozen_prefix_sha256` (`dynamic_tail_preserves_layer_a_prefix` asserts the frozen prefix digest is unchanged across policy and linked-project override changes).
 
 #### `GateRunner.runTwoStageReview` Variable Rounds (`internal/gate/gate_test.go`)
 - **`TestImplSwarmReviewRoundsPolicy`** (`S1`/`S3`/`S5`), **`TestImplSwarmReviewRoundsUnlimited`**,
@@ -969,7 +1059,7 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   `ctx` cancellation terminates immediately (asserting exact round counts and zero extra reviewer
   spawns); incremental round-2 Swarm guard and fail-open swarm behavior still hold.
 
-#### Server REST/WS 3-Scope Precedence (`internal/server/swarm_review_rounds_test.go`)
+#### Server REST/WS 3-Scope Precedence, Target-Project Policy & Worktree-Scoped Reuse (`internal/server/swarm_review_rounds_test.go`)
 - **`TestSwarmReviewRoundsGlobalSettingsPatchDelete`**, **`TestSwarmReviewRoundsProjectAPI`**,
   **`TestSwarmReviewRoundsSessionAPI`**, and **`TestSwarmReviewRoundsThreeScopePrecedenceWiring`**
   (`S1`/`S3`/`S9`): `PATCH /api/v1/settings` validates `plan_swarm_review_rounds` /
@@ -979,10 +1069,24 @@ controls. Every arm asserts an exact oracle (DB column state, payload fields, sp
   sessions); session `POST` idempotency hashing includes both review-round fields so requests that
   differ only in rounds never collide; session payloads (bootstrap, list, detail, patch) expose
   the nullable overrides plus resolved `effective_plan_swarm_review_rounds` /
-  `effective_impl_swarm_review_rounds` across all three scopes, proving `session > project >
-  global` precedence and `ReviewSwarmEnabled=false` baseline zeroing end-to-end over real
-  `Handler` + `core.db` + WS plus the resolved policy reaching `GateRunner.Run` and ACP
-  `<swarm-review-policy>`.
+  `effective_impl_swarm_review_rounds` across all three scopes, proving `session > target project >
+  global` precedence (including linked-project targeting via `SwarmReviewPolicyProvider(sessionID,
+  targetProjectID)` falling back to `primary_project_id` when omitted, and `ReviewSwarmEnabled=false`
+  global baseline zeroing unless overridden by target project or session) end-to-end over real
+  `Handler` + `core.db` + WS plus the resolved policy and sorted linked-project overrides reaching
+  `GateRunner.Run` and ACP `<swarm-review-policy>`.
+- **Worktree-Scoped `completedReviewSwarmReuse` (`S1`/`S3`/`S9`)**: asserts `swarm.RunSummary`
+  and `mcp.SwarmRunSummary` populate `worktree_path`, and verifies `completedReviewSwarmReuse(ctx,
+  sessionID, worktreePath)` canonicalizes worktree paths to their Git worktree top-level root
+  (matching subdirectory paths to their Git worktree root) and scans up to 200 runs to evaluate
+  **only** the newest `review` / `final_review` run matching the target canonical worktree: a
+  newer review on worktree B never masks or supplies a reuse candidate for worktree A, when
+  `worktreePath != ""` a candidate run with empty `WorktreePath` on both summary and `GetRun` is
+  skipped as non-matching (and empty `info.WorktreePath` after `GetRun` fails closed even if the
+  summary claimed a match), a newest matching run on worktree A that is non-`done` (e.g.
+  `failed` / `canceled` / `partial_done`) fails closed (`""`, `""`) without falling back to an
+  older `done` run on worktree A, and `info.WorktreePath == wantWT` is verified before returning
+  `(run_id, fingerprint)`.
 
 #### Web UI Controls (`internal/web/swarm_review_rounds_test.go`)
 - **`TestSwarmReviewRoundsWebUI`** (`S1`/`S8`/`S9`): syntax-checks every embedded JS module plus
@@ -1239,12 +1343,7 @@ Lockstep coverage for empty-row tombstone persistence (`session_draft_inputs`, `
   - Stale PUTs with `updated_at < tombstone` and `updated_at == tombstone` return `200 {"session_id": "...", "stale": true}` with no `input`, zero `drafts_updated` frames, and no resurrection in drafts/bootstrap; a newer PUT (`> tombstone`) returns `200` with `input`, broadcasts one upsert, and re-appears in both hydration payloads.
   - Empty `PUT` (`text:""` + zero attachments) tombstones through the same guarded delete path with `deleted` matching `DELETE` semantics (`deleted:true` when a previously non-empty draft existed, `deleted:false` when none existed or the row was already an empty tombstone), explicit raw JSON `"stale":false`, `updated_at`, one delete broadcast, hidden from hydration, and a subsequent stale `DELETE ...?updated_at=` returns `stale:true` with zero broadcasts.
   - `DELETE /api/v1/drafts/prompts/{id}` accepts optional `?updated_at=<ms>`: a fresh timestamp deletes the row, returns `updated_at` in the JSON response `{deleted, id, updated_at, stale}`, and broadcasts `drafts_updated` (`scope="prompt"`, `op="delete"`, `id`, `updated_at`, `source_client_id`); a stale timestamp (`< stored`) returns `{deleted:false, id, updated_at:<stored>, stale:true}`, emits **zero** WS events, and leaves the draft intact; an omitted `updated_at` deletes immediately and reports the server deletion timestamp.
-  - Stale `PUT /api/v1/drafts/prompts/{id}` (`updated_at < stored`) updates **0** rows via `Store.UpsertPromptDraftIfNotConsumed`, skips `SyncBlobRefsTx` (preserving newer `blob_refs`), emits **zero** `drafts_updated` WS frames, and returns `200 {"draft": ..., "stale": true}`.
   - `POST /api/v1/sessions/{id}/messages` with blank trimmed `content` returns `400 bad_request` with zero draft mutations (so attachment-only sends never clear a draft); with matching non-empty content it clears the stored draft atomically via `ClearMatchingSessionDraftInput` in a single SQLite write transaction, returns `202 Accepted`, emits one `drafts_updated` `session_input`/`delete` frame with empty `source_client_id` and `updated_at` greater than the stored timestamp, and hides the draft from drafts/bootstrap; an unrelated message or a concurrent `PUT` with different text leaves the newer/different draft untouched and emits zero delete frames.
-- **`TestPromptDraftSwarmReviewRoundsRoundTripAndValidation`** (`S1`/`S2`/`S3`/`S9`):
-  - `PUT /api/v1/drafts/prompts/{id}` persists nullable `plan_swarm_review_rounds` and `impl_swarm_review_rounds` (`null`, `0`, `1..50`, `-1`) inside `prompt_drafts.payload_json` (no schema bump beyond v15) and round-trips exact values across `GET /api/v1/drafts`, `GET /api/v1/bootstrap` `prompt_drafts`, and WS `drafts_updated` (`scope="prompt"`).
-  - Non-nil values failing `config.IsValidSwarmReviewRounds` (e.g. `-2`, `51`) return `422 invalid_review_rounds` with **zero** SQLite writes and **zero** `EventBus` broadcasts.
-  - Legacy `prompt_drafts.payload_json` rows lacking `plan_swarm_review_rounds` / `impl_swarm_review_rounds` decode backward-compatibly as `null` across list and bootstrap responses.
 
 #### Embedded SPA Tombstone Non-Resurrection & Unload/IME Sync (`internal/web/web_test.go`, Node VM harness)
 - **Draft-reply & prompt-draft tombstone unit coverage** (extended/new harness cases over embedded `js/core.js`, `js/sidebar_sessions.js`, `stream_sync.js`, and `app.js`; `node --check`, zero `t.Skip` under `ACE_REQUIRE_NODE=1`):
@@ -1257,15 +1356,6 @@ Lockstep coverage for empty-row tombstone persistence (`session_draft_inputs`, `
   - **Pre-hydration clear queue & stale pending-delete cleanup**: clearing `#chat-in` or discarding a prompt draft before `state.hydrated === true` records the tombstone and queues the immediate `DELETE`; after hydration/bootstrap, the queued delete flushes with its `updated_at` and server bootstrap data cannot resurrect the draft; when a strictly newer server draft arrives while a stale pre-hydration pending delete is queued, the pending delete entry is discarded so it cannot delete the newer draft.
   - **Immediate DELETE & `keepalive: true` flush**: clears dispatch `DELETE` with `updated_at` immediately (**0** 350ms debounce timer pending for deletes), and pending draft syncs/deletes (including queued pre-hydration clears) flush via `fetch(..., {method:"DELETE", keepalive:true})` on `beforeunload`, `pagehide`, and hidden `visibilitychange` (`document.hidden === true`); the pre-hydration keepalive path issues requests for queued entries and removes pending entries only once a request is issued, so non-keepalive queued ops are never dropped.
   - **IME `compositionend` sync**: `#chat-in` `compositionend` invokes the same draft sync as `input`, so clearing/editing during IME composition records the tombstone/upsert immediately; send-clear records a local tombstone so stale snapshots cannot restore sent text.
-- **`TestEmbeddedSPADraftSessionSettingsPersistence`** (`S1`/`S3`/`S8`/`S9`, Node VM harness over embedded SPA modules):
-  - Verifies pre-session drafts preserve all draft session settings (`plan_swarm_review_rounds`, `impl_swarm_review_rounds`, `mode`, `unattended_mode`, `model_id`/`engine_id`/`behavior_profile_id`, `effort`, `linked_project_ids`, `user_overridden_controls`) across `localStorage`, `PUT /api/v1/drafts/prompts/{id}`, session switching, reload restoration, and live WS `drafts_updated` sync.
-  - Verifies discrete setting mutations trigger immediate `PUT` sync (`immediate: true`, zero 350ms typing debounce delay).
-  - Verifies settings-only drafts auto-save as soon as any setting deviates from defaults (or explicit review rounds / linked repos are set) and auto-remove when reverted back to defaults with empty prompt text, zero attachments, and `!explicitly_saved`.
-  - Verifies sidebar `DRAFTS` rows render a concise localized (`en`/`ja`) settings summary when prompt text and attachments are empty.
-  - Verifies `applyResolvedSettings` snapshots prior customization before updating resolved defaults so untouched blank drafts follow live default changes while customized drafts are never clobbered.
-  - Verifies remote prompt-draft deletion (`drafts_updated` `op="delete"` and server-missing bootstrap resync) preserves the active draft's `primary_project_id` and refreshes any open `session-rounds` popover.
-  - Verifies remote prompt-draft consumption closes any open `session-rounds` popover and `applySessionRoundsValue` fails closed when `state.draft` is absent.
-  - Verifies remote prompt upserts cancel superseded pending debounced `PUT`s, and non-persistable local drafts dropped during `mergeServerDrafts` clear pending/dirty sync state.
 
 ---
 
@@ -1454,6 +1544,39 @@ request payloads rather than source substrings alone.
   - Verifies deterministic Pure-Go 1-based `start..end` outline extraction across Go, Markdown, TS/TSX/JS/JSX/MJS/CJS, Rust, Python, C/C++, Nix, TOML, SQL, and generic fallback.
   - Verifies operator-only, project-scoped `LSPManager` (loaded strictly from operator daemon `config.toml` `[projects.*.lsp]`, verifying repo-local `.ace/project.toml` `[lsp.*]` is NOT auto-executed for host RCE defense), lazy spawn, `didOpen`/`didChange` version tracking with non-blocking bounded async notification writes (evicting and reaping hung-stdin servers on `diagTimeout` or `ctx` cancellation without deadlocking `ace_edit` or pinning `ReapIdle`), stale diagnostic filtering, `> 4 MiB` file skip, fake-clock timeout & background idle reaper, bounded non-blocking process-group kill on `Close()`, `ace_edit` post-edit diagnostic attachment across `create`/`hashline`/`fuzzy_4stage`/`v4a_apply_patch` (never failing an edit on LSP crash/timeout/closed), and `executionStack.Close()` reaping LSP processes.
 
+### 2.20 Phase 3 Peer Mailbox, ACE Recipes, Multi-Event Webhooks & Zero-Build SPA Type/Review-Pin Matrix (`db`, `flow`, `acp`, `mcp`, `config`, `policy`, `server`, `web`, `cmd/ace-lab`)
+
+- **3.1 Bounded Peer Mailbox (`flow_mailbox_messages`, `flow_runs.max_peer_round_trips`, `ace_peer_send`, `ace_peer_inbox`)** (`internal/db/peer_mailbox_test.go`, `internal/flow/peer_mailbox_test.go`, `internal/acp/peer_mailbox_test.go`, `internal/mcp/tools_peer_mailbox_test.go`, `cmd/ace-lab/phase3_wiring_test.go`, `cmd/ace-lab/contract_parity_test.go`):
+  - Validates schema `v15 -> v16` (`v16_flow_peer_mailbox`) migration (including `flow_runs.max_peer_round_trips` `INTEGER NOT NULL DEFAULT 0`), idempotency, cascading composite FKs, monotonic ULID generation inside the SQLite writer transaction, atomic mailbox-row + `peer_mailbox_message` audit event persistence, unordered-pair round-trip cap enforcement (`0..50`, `0` = `DefaultPeerMailboxMaxRoundTrips = 3`), terminal run/node rejection, cursor pagination (`since_id` + `limit`), verdict normalization (`""` / `GO` / `CONDITIONAL_GO` / `NO_GO`), UTF-8 / invisible Unicode rejection, `<= 16 KiB` body cap, and secret scrubbing.
+  - Verifies `(*daemonFlowAgentRunner).RunAgentNode` invokes `req.BeforeTurn` once right after committing the `sessions` row and BEFORE MCP registration and ACP turn start (proving `flow_nodes.worker_session_id` is persisted for in-turn `ace_peer_send`/`ace_peer_inbox` authorization, and failing closed with `0` turns/rows on `BeforeTurn` error, S9); verifies authenticated session-derived `(session_id, flow_run_id, flow_node_id)` propagation across `acp.SessionConfig`, `mcp.SessionState`, and `cmd/ace-lab` `daemonPeerMailboxAdapter`; non-flow-workers and spoofed node identities fail closed with **`0` DB rows (S9)**; `TestMCPRegistryContractParity` verifies `ace_peer_send`, `ace_peer_inbox`, and `ace_session_projects_set` 1:1 against `docs/contracts/api-and-mcp.md`.
+- **3.2 Declarative ACE Recipes & Headless CI CLI (`internal/config/recipes_test.go`, `internal/config/config_test.go`, `cmd/ace-lab/phase3_wiring_test.go`)**:
+  - Validates `LoadRecipeFile` / `LoadRecipesDir` / `ValidateRecipe` / `MaterializeRecipe` (`O_NOFOLLOW` symlink/FIFO refusal, 1 MiB cap, invisible Unicode rejection, strict unknown-key rejection, `max_peer_round_trips` boundary `0`/`50` accepted vs `-1`/`51` rejected, DAG cycle rejection, forbidden `{{param}}` interpolation in `exec` shell `prompt_spec`, single-pass non-recursive substitution, deterministic wave ordering, and `tests/config-invalid/bad-{unicode,cycle,exec-shell-param}-recipe.toml`).
+  - Verifies `ace-lab check-config --recipes-dir` and automatic adjacent `.ace/recipes/*.toml` validation next to `--project-toml` (exit `1` on invalid/symlinked recipes).
+  - Verifies `resolveRecipePath` containment via `filepath.Rel` accepts `--recipes-dir .`, `./`, and `/` while rejecting traversal/symlinks, and verifies `ace-ctl flow run --recipe <name> [--recipes-dir] [--param k=v] [--explain] [--json] [--project] [--addr] [--token-file]`: `--explain` emits deterministic 0-ACP JSON/text plans with **`0` HTTP/DB calls (S9)**, traversal/symlink/invalid-param invocations fail closed with **`0` HTTP calls (S9)**, and `buildRecipeFlowPayload` emits node keys matching `flowNodeReqSpec` JSON tags plus `max_peer_round_trips` when `> 0` (omitted when `0`) on headless submission (`start: true`) to `POST /api/v1/flows`.
+- **3.3 Multi-Event Inbound Webhooks & All-4 Secret Protection (`internal/config/phase3_webhook_config_test.go`, `internal/policy/policy_test.go`, `internal/server/inbound_adapters_test.go`, `cmd/ace-lab/sandbox_wiring_test.go`, `cmd/ace-lab/phase3_wiring_test.go`)**:
+  - Validates `InboundEventAdapter` implementations for `forgejo`, `github` (`X-Hub-Signature-256`, `workflow_run`/`check_run`/`push`), `gitlab` (`X-Gitlab-Token` / `X-Gitlab-Signature-256`, `Pipeline Hook`/`Job Hook`), and `generic` (`X-Ace-Signature-256`), `~/` expansion + `O_NOFOLLOW` + `64 KiB` cap on webhook secret reads, pre-dedup signature checks, atomic in-flight delivery replay dedup (preventing concurrent duplicate TOCTOU replays), identifier/URL/summary sanitization, and `:`-escaped provider-namespaced incident routing.
+  - Verifies `buildDaemonWebhookProviders` auto-registers configured `github`/`gitlab`/`generic` providers alongside `forgejo` (unconfigured providers return `404`), and verifies `DaemonConfig.InboundWebhookSecretFiles()` protects all 4 webhook secret files across Policy Broker (`CheckPathAccess`), OS Sandbox (`SandboxPolicy.DeniedReadPaths`), and project-root validation.
+- **3.4 Zero-Build `tsc --checkJs` & Diff/Visual Batch Pin-Comment Steer UI (`internal/web/web_test.go`)**:
+  - Verifies `TestWebSPACheckJSZeroErrors` (`tsc --project internal/web/tsconfig.json --noEmit`) passes with `0` diagnostics while `tsconfig.json` and `types.d.ts` stay outside `internal/web/static/` (never embedded in `StaticFS`).
+  - Verifies `addReviewPin` / `removeReviewPin` / `clearReviewPins` / `formatBatchSteerMessage` / `sendBatchSteerPins` bounds (`MAX_REVIEW_PINS = 50`, `MAX_BATCH_STEER_BYTES = 256 KiB`), zero inline `onclick=`, 1:1 EN/JA `review_pins.*` i18n keys, single-request `delivery: "steer"` submission with evidence `attachment_hashes`, and pin retention on failed send.
+
+### 2.21 Stuck-Running-Session Self-Healing, Compaction Lane & Symmetric Demotion Matrix (`acp`, `gate`, `server`, `cmd/ace-lab`, `web`)
+
+- **`internal/acp` — Isolated `SubprocessLaneCompaction` & Detached Error Cleanup**:
+  - Verifies `acp.SubprocessLaneCompaction` owns a dedicated 1-slot semaphore (`compactionSem`) and 1-worker warm LRU pool outside `max_concurrent_subprocesses` (peak `max_concurrent_subprocesses + 3`), so saturating the main lane never blocks Stage 2 compaction and lane selection survives fallback candidates.
+  - Verifies `WorkerManager.RunTurn` executes its terminal error SQL cleanup (`attention_state`, `acp_session_ref`, `frozen_prefix_sha256`) on a detached `context.WithoutCancel` bounded context once entered, while strictly skipping the `errored` UPDATE whenever `turnCtx.Err() != nil` or `errors.Is(lastErr, context.Canceled)` (checked again right before `ExecContext`, `TestRunTurnCanceledLastErrDoesNotMarkSessionErrored`).
+- **`internal/gate` — Optional `HasActiveSessionExec(sessionID, leaseID string) bool` Capability & Bounded Busy Retry**:
+  - Verifies the optional `HasActiveSessionExec(sessionID, leaseID string) bool` capability across `LocalExecutor`, `HttpOffloadBroker`, and `*gate.ExecutionRouter` (`Local`, `Offload`, `Extra`) returns `true` while a session holds a queued or running exec lease (including stale-lease fallback scan when `sessionID` owns another active job) while preserving cross-session isolation (`(sessA, otherSessLease)` returns `false` when only `sessB` is active), and `false` once the job completes, fails, or is canceled.
+  - Verifies `LocalExecutor.execAttentionSQLWithRetry(ctx, op)` retries transient `SQLITE_BUSY` errors via injectable `Clock` while honoring `ctx` cancellation cleanly without blocking on an unadvanced `FakeClock`.
+- **`internal/server` — Post-Idle Background Auto-Compaction, Runtime Attention Reconciler, Busy Retry & Defer Symmetry**:
+  - Verifies interactive turns finishing with an empty `prompt_queue` transition `running -> idle` and publish `assistant_message` + `session_updated` (`reason: "turn_idle"`) immediately, then run background auto-compaction on `SubprocessLaneCompaction` (tracked on the server shutdown WG, canceled on Stop/Archive (`PATCH /api/v1/sessions/{id}` -> `archived`)/Delete/Rewind/manual `/compact`/next turn, committing safely under `LockSessionMutationContext` with `curTurnCount == throughTurn` CAS and publishing `state_delta` + `session_updated("compacted")` with commit-time `updated_at` before releasing `LockSessionMutationContext`; non-empty `prompt_queue` runs auto-compaction on `SubprocessLaneCompaction` prior to dequeuing Turn `N+1`).
+  - Verifies `ReconcileStaleRunningSessions` / `StartAttentionReconciler` (30s interval, 15s grace) leaves rows untouched within the grace window or while any of `SessionCoordinator.ActiveDispatch`, `WorkerManager.HasActiveTurn`, the optional `HasActiveSessionExec(sessionID, leaseID string) bool` capability (inspected via `sessionExecInspector` / `backendUnwrapper`), or active SQLite Flow nodes is active, heals genuinely orphaned `running`/`waiting_exec` rows via 5-tuple CAS (`id`, `attention_state`, `turn_count`, `updated_at`, `COALESCE(execution_lease_id, '')`) clearing `execution_lease_id = NULL`, `acp_session_ref = NULL`, and `frozen_prefix_sha256 = NULL`, emits `session_updated` (`reason: "reconciled_idle"`), drains queued prompts, and leaves zero side effects when a concurrent turn advances `turn_count` / `updated_at` or rotates `execution_lease_id` (S9).
+  - Verifies bounded SQLite `SQLITE_BUSY` retry on terminal attention transitions and symmetric deferred cleanup on pre-spawn failures and `waiting_exec` handoffs.
+- **`cmd/ace-lab` — Daemon `*gate.ExecutionRouter` Forwarding & Reconciler Wiring**:
+  - Verifies the daemon's `*gate.ExecutionRouter` (`Local`, `Offload`, `Extra`) forwards `HasActiveSessionExec(sessionID, leaseID)` across all wrapped backends (including `ExecutionRouter.Offload`) and `cmdDaemon` wires `StartAttentionReconciler` into daemon startup/shutdown lifecycle cleanly.
+- **`internal/web` — Defensive Session-Sync Demotion (`TestWebSPARunSyncCurrentSessionDemotionRegressions`)**:
+  - Verifies `runSyncCurrentSessionOnce` demotes stale `active_now` entries on fresh `idle` (`turn_count >= activeEntry.turn_count` or strictly newer `updated_at` covering post-rewind `turn_count` reductions), guards against stale `turn_count` (and non-newer `updated_at`) and newer optimistic live turns, and on fresh `errored`/`handoff`/`blocked`/`archived` clears stale `state.liveTurns[sid]` + `collapsedOutputs` and triggers `loadBootstrap(true)` while preserving a strictly newer live turn and triggering zero bootstrap calls on stale `errored`/`archived` responses.
+
 ---
 
 ## 3. Post-Wave Adversarial Review Protocol
@@ -1462,7 +1585,7 @@ After **every** wave (`1, 2, 3, 4, 5A, 5B, 6, 7`) passes its Section 1.2 gate—
 
 ### 3.1 Reviewer Input Bundle
 1. `git diff <wave_base_sha>..HEAD` (100% of production and test files touched in the wave).
-2. Raw stdout/stderr of Section 1.2 gate commands (`CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=180s ./...`, `go vet ./...`, `gofmt -l .`, `CGO_ENABLED=0 go build ./cmd/...`, `golangci-lint`, and all active `Fuzz*` runs).
+2. Raw stdout/stderr of Section 1.2 gate commands (`CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=300s ./...`, `go vet ./...`, `gofmt -l .`, `CGO_ENABLED=0 go build ./cmd/...`, `golangci-lint`, and all active `Fuzz*` runs).
 3. The wave's authoritative contract slice from `spec.md`, `design.md`, and `test-plan.md` §1–§2.
 
 ### 3.2 Mandatory 10-Point Audit Checklist (`PASS` / `REJECT`)

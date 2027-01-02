@@ -337,25 +337,6 @@ through primitives exported on `window.AceLab` from `js/core.js`.
   as well as `input`, so IME composition completions immediately update/tombstone draft state.
   Prompt-draft discard is symmetric (same tombstone + immediate DELETE + stale-merge suppression),
   preserving the separate consumed-draft non-resurrection guard on `POST /api/v1/sessions`.
-- **Pre-session draft session-settings persistence & settings-only auto-save**: pre-session prompt
-  drafts preserve not only prompt text and attachments, but also all draft session settings
-  (`plan_swarm_review_rounds`, `impl_swarm_review_rounds`, `mode`, `unattended_mode`,
-  `model_id`/`engine_id`/`behavior_profile_id`, `effort`, `linked_project_ids`,
-  `user_overridden_controls`) across `localStorage`, `PUT /api/v1/drafts/prompts/{id}`, session
-  switching, reload restoration, and live WS `drafts_updated` sync. Discrete setting mutations sync
-  immediately (`immediate: true`) rather than waiting for the 350ms typing debounce. Settings-only
-  drafts auto-save as soon as any setting deviates from defaults (or explicit review rounds / linked
-  repos are configured), and auto-remove when reverted back to defaults with empty prompt text, zero
-  attachments, and `!explicitly_saved`. Sidebar `DRAFTS` rows render a concise localized settings
-  summary when prompt text and attachments are empty. `applyResolvedSettings` snapshots prior
-  customization before updating resolved defaults so untouched blank drafts follow live default
-  changes while customized drafts are never clobbered. Multi-tab sync preserves active draft state
-  and popover consistency: remote prompt-draft deletion (`drafts_updated` `op="delete"` or
-  server-missing bootstrap resync) preserves the active draft's `primary_project_id` and refreshes
-  any open `session-rounds` popover; remote consumption closes any open `session-rounds` popover
-  (with a fail-closed guard in `applySessionRoundsValue` when `state.draft` is absent); remote
-  prompt upserts cancel superseded pending debounced `PUT`s; and non-persistable local drafts
-  dropped during `mergeServerDrafts` clear their pending and dirty sync state.
 - The two invariants of section 11 are preserved: rows still come from the single
   `buildSessionRowHTML(s, isAttnSection)` builder written to both `#sidebar-sections` and
   `#phone-sessions-host`, and every new control is `data-action="..."` markup with zero inline
@@ -706,24 +687,12 @@ and zero inline `onclick=` handlers, never a native `<select>`.
 - **Chat session popover** — per-session overrides for both fields in the session popover
   (`js/menus.js`) next to the session actions, using the same `Inherit` (`null`) + `0` + `1` + `2`
   + `3` + `Custom` (`0..50`) + `∞` (`Unlimited`) segmented option set
-  (`data-action="session-rounds-seg"`). For materialized sessions, selecting a preset calls
-  `PATCH /api/v1/sessions/{id}` with `plan_swarm_review_rounds` / `impl_swarm_review_rounds`;
-  committing the custom input (`change` / `Enter`) does the same; the popover displays the resolved
+  (`data-action="session-rounds-seg"`). Selecting a preset calls `PATCH /api/v1/sessions/{id}`
+  with `plan_swarm_review_rounds` / `impl_swarm_review_rounds`; committing the custom input
+  (`change` / `Enter`) does the same; the popover displays the resolved
   `effective_plan_swarm_review_rounds` / `effective_impl_swarm_review_rounds` from the session
-  payload and shows `Inherit` when the stored override is `null`. For pre-session drafts, the same
-  controls persist `plan_swarm_review_rounds` / `impl_swarm_review_rounds` (alongside `mode`,
-  `unattended_mode`, `model_id`/`engine_id`/`behavior_profile_id`, `effort`, `linked_project_ids`,
-  and `user_overridden_controls`) immediately (`immediate: true`, no 350ms typing debounce) through
-  `localStorage` and `PUT /api/v1/drafts/prompts/{id}`, survive session switching, reload
-  restoration, and live WS `drafts_updated` sync, auto-save settings-only drafts (and auto-remove
-  when reverted to defaults with empty text/attachments and `!explicitly_saved`), render a concise
-  localized settings summary in sidebar `DRAFTS` rows when text/attachments are empty, and are
-  protected from default clobbering by `applyResolvedSettings` snapshotting prior customization
-  before updating defaults. Remote prompt-draft deletion (`drafts_updated` `op="delete"` or
-  server-missing bootstrap resync) preserves the active draft's `primary_project_id` and refreshes
-  any open `session-rounds` popover, while remote consumption closes any open `session-rounds`
-  popover (with a fail-closed guard in `applySessionRoundsValue` when `state.draft` is absent).
-  Side sessions hide these controls (the server rejects side-session overrides with `422`).
+  payload and shows `Inherit` when the stored override is `null`. Side sessions hide these
+  controls (the server rejects side-session overrides with `422`).
 - **i18n parity (`en` / `ja`)** — every label, option (`Inherit`, `Custom`, `Unlimited`,
   `0`/`1`/`2`/`3`/`∞`), helper description, validation message, and resolved effective-value
   suffix exists 1:1 in both `AceLab.I18N.en` and `AceLab.I18N.ja`; runtime-rendered strings use
@@ -815,3 +784,36 @@ as a `.trace-event-row.is-delta` row.
     error) surfaces the localized inline error while preserving the typed draft verbatim.
 - The modal stays zero-native-`<select>` and zero inline `onclick=` (Tier-1 §6 / §11): accent,
   category, and review-rounds pickers are segmented `role="radiogroup"` button groups.
+
+## 17. Zero-Build Type Checking (`tsc --checkJs`) & Batch Review Pin-Comment Steer UI
+
+### 17.1 Zero-Build `tsc --checkJs` Gate
+
+- The SPA remains strictly zero-build (classic `<script>` tags, no transpilation or bundler).
+- Type checking runs out-of-band via `tsc --project internal/web/tsconfig.json --noEmit` (with
+  `allowJs: true`, `checkJs: true`, `noEmit: true`, `target: "ES2022"`).
+- Shared type declarations live at `internal/web/types.d.ts` — deliberately **outside**
+  `internal/web/static/` so neither `tsconfig.json` nor `types.d.ts` is embedded in the production
+  Go binary via `//go:embed static`.
+- `internal/web/web_test.go` (`TestWebSPACheckJSZeroErrors`) and `nix flake check` enforce zero
+  `tsc` diagnostics across `static/app.js` and `static/js/*.js` alongside `node --check`.
+
+### 17.2 Diff & Visual Evidence Batch Pin-Comment Steer UI
+
+- Operators can pin review comments onto diff/file lines (`file_viewer.js`, `kind: "diff_line"`,
+  `path`, `lineStart..lineEnd`, `lineText`, `comment`) and visual evidence items/screenshots
+  (`cards_evidence_handoff.js`, `kind: "visual_evidence"`, `artifactId`, `viewport`, `selector`,
+  `violationRule`, `issue`, `screenshotHash`, `comment`) directly into `state.reviewPins` via
+  `AceLab.addReviewPin` / `removeReviewPin` / `clearReviewPins`.
+- Queue limits are enforced fail-closed in `js/core.js`: maximum `MAX_REVIEW_PINS = 50` pins and
+  maximum `MAX_BATCH_STEER_BYTES = 262144` (256 KiB) formatted/serialized payload size; empty
+  comments and missing targets are rejected without mutating the queue.
+- Queued pins are rendered in a borderless composer pin tray (`renderReviewPinTray`) with zero
+  inline `onclick=` handlers (`data-action` delegation only) and 1:1 EN/JA i18n keys under
+  `review_pins.*`.
+- `AceLab.sendBatchSteerPins` formats all queued pins deterministically via
+  `AceLab.formatBatchSteerMessage` (attaching normalized evidence `screenshotHash` values as
+  `attachment_hashes`) and submits **one** structured Steer request to
+  `POST /api/v1/sessions/{id}/messages` (`delivery: "steer"`). On any non-2xx or network failure,
+  all queued pins are **retained** intact with an error banner (`state.reviewPinError`); pins are
+  removed only after a confirmed 2xx response.

@@ -147,6 +147,7 @@ func postSessionTurn(t *testing.T, h *dispatchHarness, sid, content string) {
 }
 
 func TestCompactAutoThresholdInPlaceFreshReplayAndWorkerCleanup(t *testing.T) {
+	t.Parallel()
 	const windowTokens = 1000
 	// 400 bytes / 4 = 100 estimated tokens -> exactly 10% of a 1000-token window.
 	summaryText := strings.Repeat("S", 400)
@@ -290,6 +291,7 @@ func TestCompactAutoThresholdInPlaceFreshReplayAndWorkerCleanup(t *testing.T) {
 }
 
 func TestCompactEventByteFallbackEstimation(t *testing.T) {
+	t.Parallel()
 	t.Run("estimates percentage and skips compaction below threshold", func(t *testing.T) {
 		assistantText := strings.Repeat("a", 4000)
 		drv := &flexStubDriver{
@@ -384,6 +386,7 @@ func TestCompactEventByteFallbackEstimation(t *testing.T) {
 }
 
 func TestWP4Stage1PreCompactionGateAndHysteresis(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const windowTokens = 8000
 
@@ -580,6 +583,7 @@ func TestWP4Stage1PreCompactionGateAndHysteresis(t *testing.T) {
 }
 
 func TestCompactSessionManualEndpoint(t *testing.T) {
+	t.Parallel()
 	var blockNext atomic.Bool
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -719,6 +723,7 @@ func TestCompactSessionManualEndpoint(t *testing.T) {
 }
 
 func TestProfilePatchContextWindowTokens(t *testing.T) {
+	t.Parallel()
 	h := newDispatchHarness(t, dispatchHarnessOpts{driver: &flexStubDriver{}})
 
 	// 1. PATCH updates context_policy.context_window_tokens and persists the override.
@@ -818,6 +823,7 @@ type compactionHTTPOutcome struct {
 }
 
 func TestCompactManualTOCTOURollbackOnTurnAdvance(t *testing.T) {
+	t.Parallel()
 	summarizerEntered := make(chan struct{}, 1)
 	summarizerRelease := make(chan struct{})
 	turn2Entered := make(chan struct{}, 1)
@@ -906,13 +912,21 @@ func TestCompactManualTOCTOURollbackOnTurnAdvance(t *testing.T) {
 }
 
 func TestCompactConcurrentDuplicateProducesSingleCheckpoint(t *testing.T) {
+	t.Parallel()
 	arrived := make(chan struct{}, 2)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
 	drv := &flexStubDriver{
-		onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
+		onPrompt: func(ctx context.Context, _ string, blocks []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
 			if strings.Contains(blocksText(blocks), "<untrusted-history>") {
 				arrived <- struct{}{}
-				<-release
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
 				return acp.SessionPromptResult{StopReason: "end_turn", Text: "DUP-SUMMARY"}, nil
 			}
 			return acp.SessionPromptResult{StopReason: "end_turn", Text: "dup-turn"}, nil
@@ -935,14 +949,14 @@ func TestCompactConcurrentDuplicateProducesSingleCheckpoint(t *testing.T) {
 			errs <- cerr
 		}()
 	}
-	for i := 0; i < 2; i++ {
-		select {
-		case <-arrived:
-		case <-time.After(15 * time.Second):
-			t.Fatal("concurrent compaction never reached the summarizer")
-		}
+	// SubprocessLaneCompaction is a 1-slot lane, so the first summarizer enters Prompt
+	// while the second waits on the lane semaphore until the first releases.
+	select {
+	case <-arrived:
+	case <-time.After(15 * time.Second):
+		t.Fatal("concurrent compaction never reached the summarizer")
 	}
-	close(release)
+	closeRelease()
 
 	compacted, already := 0, 0
 	for i := 0; i < 2; i++ {

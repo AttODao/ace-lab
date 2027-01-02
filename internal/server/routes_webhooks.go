@@ -1,20 +1,18 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/flow"
-	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -91,8 +89,9 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	deliveryID := strings.TrimSpace(provider.DeliveryID(r.Header))
 	dedupKey := ""
+	var claimExpiry time.Time
 	if deliveryID != "" {
-		dedupKey = providerName + ":" + deliveryID
+		dedupKey = escapeWebhookNamespaceComponent(providerName) + ":" + deliveryID
 		now := s.clock.Now()
 		s.webhookMu.Lock()
 		for k, exp := range s.webhookDeliveries {
@@ -108,168 +107,167 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		s.evictWebhookDeliveriesToCapLocked()
+		claimExpiry = now.Add(DefaultWebhookDeliveryTTL)
+		s.webhookDeliveries[dedupKey] = claimExpiry
 		s.webhookMu.Unlock()
 	}
 
 	sw := &statusCapturingResponseWriter{ResponseWriter: w, status: http.StatusOK}
-	provider.VerifyAndHandle(r.Context(), s, sw, r, body)
-
-	if dedupKey != "" && sw.status < http.StatusBadRequest {
-		now := s.clock.Now()
-		s.webhookMu.Lock()
-		for k, exp := range s.webhookDeliveries {
-			if !now.Before(exp) {
-				delete(s.webhookDeliveries, k)
+	completed := false
+	if dedupKey != "" {
+		defer func() {
+			if !completed {
+				s.webhookMu.Lock()
+				if cur, exists := s.webhookDeliveries[dedupKey]; exists && cur.Equal(claimExpiry) {
+					delete(s.webhookDeliveries, dedupKey)
+				}
+				s.webhookMu.Unlock()
 			}
-		}
-		for len(s.webhookDeliveries) >= maxWebhookDeliveries {
-			var oldestKey string
-			var oldestExp time.Time
-			first := true
+		}()
+	}
+	provider.VerifyAndHandle(r.Context(), s, sw, r, body)
+	completed = true
+
+	if dedupKey != "" {
+		s.webhookMu.Lock()
+		if sw.status >= http.StatusBadRequest {
+			if cur, exists := s.webhookDeliveries[dedupKey]; exists && cur.Equal(claimExpiry) {
+				delete(s.webhookDeliveries, dedupKey)
+			}
+		} else {
+			now := s.clock.Now()
 			for k, exp := range s.webhookDeliveries {
-				if first || exp.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = exp
-					first = false
+				if !now.Before(exp) {
+					delete(s.webhookDeliveries, k)
 				}
 			}
-			if first {
-				break
+			newExpiry := now.Add(DefaultWebhookDeliveryTTL)
+			if cur, exists := s.webhookDeliveries[dedupKey]; !exists {
+				s.evictWebhookDeliveriesToCapLocked()
+				s.webhookDeliveries[dedupKey] = newExpiry
+			} else if !cur.After(newExpiry) {
+				s.webhookDeliveries[dedupKey] = newExpiry
 			}
-			delete(s.webhookDeliveries, oldestKey)
 		}
-		s.webhookDeliveries[dedupKey] = now.Add(DefaultWebhookDeliveryTTL)
 		s.webhookMu.Unlock()
 	}
+}
+
+func (s *Server) evictWebhookDeliveriesToCapLocked() {
+	for len(s.webhookDeliveries) >= maxWebhookDeliveries {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, exp := range s.webhookDeliveries {
+			if first || exp.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = exp
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		delete(s.webhookDeliveries, oldestKey)
+	}
+}
+
+// escapeWebhookNamespaceComponent encodes a single ':'-delimited webhook namespace
+// component injectively. Because url.PathEscape percent-encodes '%' as "%25" and leaves
+// ':' unescaped, replacing ':' with "%3A" guarantees a strictly injective, ':'-free encoding.
+func escapeWebhookNamespaceComponent(s string) string {
+	return strings.ReplaceAll(url.PathEscape(s), ":", "%3A")
 }
 
 type forgejoWebhookProvider struct {
 	server *Server
 }
 
-func (forgejoWebhookProvider) DeliveryID(h http.Header) string {
-	if id := strings.TrimSpace(h.Get("X-Forgejo-Delivery")); id != "" {
-		return id
+func (p forgejoWebhookProvider) adapter() InboundEventAdapter {
+	secPath := ""
+	if p.server != nil {
+		secPath = p.server.cfg.ForgejoWebhookSecretFile
 	}
-	return strings.TrimSpace(h.Get("X-Gitea-Delivery"))
+	return NewForgejoInboundAdapter(secPath)
+}
+
+func (p forgejoWebhookProvider) DeliveryID(h http.Header) string {
+	return p.adapter().DeliveryID(h)
 }
 
 func (p forgejoWebhookProvider) VerifySignature(w http.ResponseWriter, r *http.Request, body []byte) bool {
-	if p.server == nil || strings.TrimSpace(p.server.cfg.ForgejoWebhookSecretFile) == "" {
-		writeJSONError(w, http.StatusServiceUnavailable, "webhook_not_configured", "webhook secret file is not configured")
-		return false
-	}
-	secPath := strings.TrimSpace(p.server.cfg.ForgejoWebhookSecretFile)
-	secret, rerr := os.ReadFile(secPath)
-	if rerr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "config_error", "failed to read webhook secret file")
-		return false
-	}
-	trimmedSecret := bytes.TrimSpace(secret)
-	if len(trimmedSecret) == 0 {
-		writeJSONError(w, http.StatusInternalServerError, "config_error", "webhook secret file is empty")
-		return false
-	}
-	sig := strings.TrimSpace(r.Header.Get("X-Forgejo-Signature"))
-	if sig == "" {
-		sig = strings.TrimSpace(r.Header.Get("X-Gitea-Signature"))
-	}
-	if sig == "" {
-		sig = strings.TrimSpace(r.Header.Get("X-Hub-Signature-256"))
-	}
-	if sig != "" && !strings.HasPrefix(sig, "sha256=") {
-		sig = "sha256=" + sig
-	}
-	if !notify.VerifyHMACSignature(trimmedSecret, body, sig) {
-		writeJSONError(w, http.StatusUnauthorized, "invalid_signature", "webhook HMAC-SHA256 verification failed")
-		return false
-	}
-	return true
+	return p.adapter().VerifySignature(w, r, body)
 }
 
-func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte) {
-	event := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forgejo-Event")))
-	if event == "" {
-		event = strings.ToLower(strings.TrimSpace(r.Header.Get("X-GitHub-Event")))
-	}
-	if event == "ping" {
-		s.writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ignored",
-			"reason": "ping",
-		})
-		return
-	}
-	if event != "" && event != "workflow_run" && event != "check_run" {
-		s.writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ignored",
-			"reason": "unsupported_event",
-		})
-		return
-	}
+func (p forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte) {
+	(&inboundEventProvider{adapter: p.adapter()}).VerifyAndHandle(ctx, s, w, r, body)
+}
 
-	var payload struct {
-		Action     string `json:"action"`
-		Conclusion string `json:"conclusion"`
-		Repository struct {
-			FullName string `json:"full_name"`
-			Name     string `json:"name"`
-		} `json:"repository"`
-		WorkflowRun struct {
-			ID         json.RawMessage `json:"id"`
-			Action     string          `json:"action"`
-			Name       string          `json:"name"`
-			Conclusion string          `json:"conclusion"`
-			Status     string          `json:"status"`
-			HeadSHA    string          `json:"head_sha"`
-		} `json:"workflow_run"`
-		Workflow string `json:"workflow"`
-		Summary  string `json:"summary"`
-	}
-	if jerr := json.Unmarshal(body, &payload); jerr != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid webhook JSON: "+jerr.Error())
+func (s *Server) handleNormalizedInboundEvent(ctx context.Context, w http.ResponseWriter, providerName string, ev *InboundEvent, handled bool) {
+	providerName = strings.TrimSpace(providerName)
+	if providerName == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "webhook provider name is required")
 		return
 	}
-
-	action := strings.ToLower(strings.TrimSpace(payload.Action))
-	if action == "" {
-		action = strings.ToLower(strings.TrimSpace(payload.WorkflowRun.Action))
-	}
-	if action != "" && action != "completed" {
+	if !handled || ev == nil || ev.Status == InboundStatusIgnored {
+		reason := "ignored"
+		if ev != nil {
+			if cleaned := sanitizeWebhookIdentifier(ev.IgnoreReason, 64); cleaned != "" {
+				reason = cleaned
+			}
+		}
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"status": "ignored",
-			"reason": "not_completed",
+			"reason": reason,
 		})
 		return
 	}
 
-	repo := strings.TrimSpace(payload.Repository.FullName)
-	if repo == "" {
-		repo = strings.TrimSpace(payload.Repository.Name)
-	}
+	repo := sanitizeWebhookIdentifier(ev.Repo, maxWebhookIdentRunes)
 	if repo == "" {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "repository name is required")
 		return
 	}
-	wf := strings.TrimSpace(payload.WorkflowRun.Name)
+	wf := sanitizeWebhookIdentifier(ev.Workflow, maxWebhookIdentRunes)
 	if wf == "" {
-		wf = strings.TrimSpace(payload.Workflow)
+		if providerName == "generic" {
+			wf = "webhook"
+		} else {
+			wf = "ci"
+		}
 	}
-	if wf == "" {
-		wf = "ci"
-	}
-	conclusion := strings.ToLower(strings.TrimSpace(payload.WorkflowRun.Conclusion))
-	if conclusion == "" {
-		conclusion = strings.ToLower(strings.TrimSpace(payload.Conclusion))
-	}
-	if conclusion == "" {
-		conclusion = strings.ToLower(strings.TrimSpace(payload.WorkflowRun.Status))
+	branch := sanitizeWebhookIdentifier(ev.Branch, maxWebhookIdentRunes)
+	sha := sanitizeWebhookIdentifier(ev.CommitSHA, maxWebhookIdentRunes)
+	fpExtra := sanitizeWebhookIdentifier(ev.FingerprintExtra, maxWebhookIdentRunes)
+	eventType := sanitizeWebhookIdentifier(ev.EventType, maxWebhookIdentRunes)
+	runID := sanitizeWebhookIdentifier(ev.RunID, maxWebhookIdentRunes)
+	conclusion := sanitizeWebhookIdentifier(ev.Conclusion, maxWebhookIdentRunes)
+	safeURL := sanitizeWebhookURL(ev.URL, maxWebhookURLRunes)
+	summary := sanitizeWebhookSummary(ev.Summary, maxWebhookSummaryRunes)
+
+	// Namespace prefix is always derived from the route-matched registered providerName,
+	// never from adapter self-report or untrusted payload fields.
+	var jobID, fp string
+	if providerName == "forgejo" {
+		jobID = "forgejo:" + repo + ":" + wf
+		fp = "ci:" + repo + ":" + wf + ":" + sha
+	} else {
+		escProvider := escapeWebhookNamespaceComponent(providerName)
+		escRepo := escapeWebhookNamespaceComponent(repo)
+		escWF := escapeWebhookNamespaceComponent(wf)
+		escSHA := escapeWebhookNamespaceComponent(sha)
+		jobID = escProvider + ":" + escRepo + ":" + escWF
+		fp = "ci:" + escProvider + ":" + escRepo + ":" + escWF + ":" + escSHA
+		if fpExtra != "" {
+			fp += ":" + escapeWebhookNamespaceComponent(fpExtra)
+		}
 	}
 
-	jobID := "forgejo:" + repo + ":" + wf
-	if conclusion == "success" || conclusion == "passed" {
+	if ev.Status == InboundStatusSuccess {
 		_, _, _, _, resolved, ierr := s.ingestIncident(ctx, jobID, "ok", "CI passed", 0, nil, DefaultIncidentCooldownSec)
 		if ierr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", ierr.Error())
+			writeJSONError(w, http.StatusInternalServerError, "db_error", procutil.ScrubSecrets(ierr.Error()))
 			return
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{
@@ -279,7 +277,7 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 		})
 		return
 	}
-	if conclusion == "cancelled" || conclusion == "skipped" || conclusion == "neutral" {
+	if ev.Status != InboundStatusFailure {
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"status": "ignored",
 			"reason": "non_failure",
@@ -287,14 +285,16 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 		return
 	}
 
-	summary := strings.TrimSpace(payload.Summary)
 	if summary == "" {
 		summary = fmt.Sprintf("CI failure in %s workflow %s", repo, wf)
 	}
-	fp := "ci:" + repo + ":" + wf + ":" + payload.WorkflowRun.HeadSHA
+	if safeURL != "" && !strings.Contains(summary, safeURL) {
+		summary = procutil.TruncateRunes(summary+" ("+safeURL+")", maxWebhookSummaryRunes)
+	}
+
 	status, _, dedup, rollingSID, _, ierr := s.ingestIncident(ctx, jobID, fp, summary, 2, nil, DefaultIncidentCooldownSec)
 	if ierr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", ierr.Error())
+		writeJSONError(w, http.StatusInternalServerError, "db_error", procutil.ScrubSecrets(ierr.Error()))
 		return
 	}
 	if dedup {
@@ -306,14 +306,46 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 		return
 	}
 
-	runIDStr := strings.Trim(strings.TrimSpace(string(payload.WorkflowRun.ID)), `"`)
 	var flowRunID string
 	if s.flow != nil {
+		if nodeSpec, launch := s.buildInboundReproNodeSpec(providerName, repo, branch, wf, sha, eventType, ev.Status, safeURL, runID, conclusion, jobID, rollingSID); launch {
+			rv, ferr := s.flow.CreateRun(ctx, flow.RunSpec{
+				OriginSessionID: &rollingSID,
+				Title:           "CI Repro: " + repo + " / " + wf,
+				Nodes:           []flow.NodeSpec{nodeSpec},
+			})
+			if ferr != nil {
+				s.reportErr(ferr)
+			} else {
+				flowRunID = rv.ID
+				if !s.fixtureMode {
+					runIDCopy := rv.ID
+					s.bgWG.Add(1)
+					go func() {
+						defer s.bgWG.Done()
+						if _, eerr := s.flow.ExecuteRun(s.bgCtx, runIDCopy); eerr != nil && !errors.Is(eerr, context.Canceled) {
+							s.reportErr(eerr)
+						}
+					}()
+				}
+			}
+		}
+	}
+	s.writeJSON(w, http.StatusAccepted, map[string]any{
+		"status":             status,
+		"incident_job_id":    jobID,
+		"rolling_session_id": rollingSID,
+		"flow_run_id":        flowRunID,
+	})
+}
+
+func (s *Server) buildInboundReproNodeSpec(providerName, repo, branch, wf, sha, eventType, status, safeURL, runID, conclusion, jobID, rollingSID string) (flow.NodeSpec, bool) {
+	reproNodeID := "repro-" + strings.ToLower(ulid.Make().String())
+	if providerName == "forgejo" {
 		backend := "local"
 		if len(s.cfg.ForgejoReproCommand) == 0 && strings.TrimSpace(s.cfg.Execution.OffloadBrokerURL) != "" {
 			backend = "offload"
 		}
-		reproNodeID := "repro-" + strings.ToLower(ulid.Make().String())
 		nodeSpec := flow.NodeSpec{
 			ID:         reproNodeID,
 			Kind:       flow.NodeKindExec,
@@ -328,38 +360,52 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 			nodeSpec.Env = map[string]string{
 				"ACE_FORGEJO_REPO":       repo,
 				"ACE_FORGEJO_WORKFLOW":   wf,
-				"ACE_FORGEJO_HEAD_SHA":   payload.WorkflowRun.HeadSHA,
-				"ACE_FORGEJO_RUN_ID":     runIDStr,
+				"ACE_FORGEJO_HEAD_SHA":   sha,
+				"ACE_FORGEJO_RUN_ID":     runID,
 				"ACE_FORGEJO_CONCLUSION": conclusion,
 				"ACE_FORGEJO_JOB_ID":     jobID,
 				"ACE_FORGEJO_SESSION_ID": rollingSID,
 			}
 		}
-		rv, ferr := s.flow.CreateRun(ctx, flow.RunSpec{
-			OriginSessionID: &rollingSID,
-			Title:           "CI Repro: " + repo + " / " + wf,
-			Nodes:           []flow.NodeSpec{nodeSpec},
-		})
-		if ferr != nil {
-			s.reportErr(ferr)
-		} else {
-			flowRunID = rv.ID
-			if !s.fixtureMode {
-				runID := rv.ID
-				s.bgWG.Add(1)
-				go func() {
-					defer s.bgWG.Done()
-					if _, eerr := s.flow.ExecuteRun(s.bgCtx, runID); eerr != nil && !errors.Is(eerr, context.Canceled) {
-						s.reportErr(eerr)
-					}
-				}()
-			}
-		}
+		return nodeSpec, true
 	}
-	s.writeJSON(w, http.StatusAccepted, map[string]any{
-		"status":             status,
-		"incident_job_id":    jobID,
-		"rolling_session_id": rollingSID,
-		"flow_run_id":        flowRunID,
-	})
+
+	var enabled bool
+	var reproCmd string
+	switch providerName {
+	case "github":
+		enabled = s.cfg.GitHubReproEnabled
+		reproCmd = strings.TrimSpace(s.cfg.GitHubReproCommand)
+	case "gitlab":
+		enabled = s.cfg.GitLabReproEnabled
+		reproCmd = strings.TrimSpace(s.cfg.GitLabReproCommand)
+	case "generic":
+		enabled = s.cfg.GenericReproEnabled
+		reproCmd = strings.TrimSpace(s.cfg.GenericReproCommand)
+	}
+	if !enabled || reproCmd == "" {
+		return flow.NodeSpec{}, false
+	}
+
+	nodeSpec := flow.NodeSpec{
+		ID:         reproNodeID,
+		Kind:       flow.NodeKindExec,
+		LockClass:  "light",
+		Backend:    "local",
+		Title:      "Reproduce " + wf,
+		PromptSpec: reproCmd,
+		Env: map[string]string{
+			"ACE_WEBHOOK_PROVIDER":   providerName,
+			"ACE_WEBHOOK_EVENT":      eventType,
+			"ACE_WEBHOOK_REPO":       repo,
+			"ACE_WEBHOOK_BRANCH":     branch,
+			"ACE_WEBHOOK_WORKFLOW":   wf,
+			"ACE_WEBHOOK_COMMIT_SHA": sha,
+			"ACE_WEBHOOK_STATUS":     status,
+			"ACE_WEBHOOK_URL":        safeURL,
+			"ACE_WEBHOOK_JOB_ID":     jobID,
+			"ACE_WEBHOOK_SESSION_ID": rollingSID,
+		},
+	}
+	return nodeSpec, true
 }

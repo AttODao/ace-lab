@@ -1219,9 +1219,25 @@ func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 		path  string
 	}{
 		{"auth_token_file", s.cfg.AuthTokenFile},
-		{"forgejo_webhook_secret_file", s.cfg.ForgejoWebhookSecretFile},
 		{"archive_db_path", s.cfg.ArchiveDBPath},
 		{"webpush_vapid_private_key_file", s.cfg.Notifications.WebPushVAPIDPrivateKeyFile},
+	}
+	for _, secPath := range s.cfg.InboundWebhookSecretFiles() {
+		label := "inbound_webhook_secret_file"
+		switch secPath {
+		case strings.TrimSpace(s.cfg.ForgejoWebhookSecretFile):
+			label = "forgejo_webhook_secret_file"
+		case strings.TrimSpace(s.cfg.GitHubWebhookSecretFile):
+			label = "github_webhook_secret_file"
+		case strings.TrimSpace(s.cfg.GitLabWebhookSecretFile):
+			label = "gitlab_webhook_secret_file"
+		case strings.TrimSpace(s.cfg.GenericWebhookSecretFile):
+			label = "generic_webhook_secret_file"
+		}
+		protectedFiles = append(protectedFiles, struct {
+			label string
+			path  string
+		}{label, secPath})
 	}
 	for _, wh := range s.cfg.Notifications.Webhooks {
 		if strings.TrimSpace(wh.HMACSecretFile) != "" {

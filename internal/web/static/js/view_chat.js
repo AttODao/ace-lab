@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, setHTMLIfChanged, esc, monogramHTML, normalizeSHA256, shortHash, nextClientID, showToast, apiFetch,
     activeSessionObj, isSessionBusy, activeMode, activeUnattended, activeModelID,
@@ -1976,7 +1977,7 @@
     const statusText = isSaved
       ? tr('chat.draft_saved', 'Auto-saved to Drafts', '下書きに自動保存しました')
       : tr('chat.new_draft', 'New draft', '新しい下書き');
-    const showDiscard = isSaved || (typeof AceLab.hasDraftPersistableContent === 'function' ? AceLab.hasDraftPersistableContent(state.draft) : hasDraftContent(state.draft));
+    const showDiscard = isSaved || hasDraftContent(state.draft);
     return `<span class="draft-composer-status" id="draft-composer-status">${esc(statusText)}</span>
       <div class="btn-row">
         <button type="button" class="btn ghost sm" data-action="save-draft">${esc(tr('chat.save_draft', 'Save Draft', '下書きを保存'))}</button>
@@ -2217,6 +2218,84 @@
     ).join(''));
   }
 
+  /**
+   * Render the compact Review Pin Tray directly above the composer whenever >= 1 pin is queued.
+   * All untrusted fields (paths, snippets, selectors, issues, comments, errors) are HTML-escaped via esc().
+   * @returns {void}
+   */
+  function renderReviewPinTray() {
+    const tray = el('review-pin-tray');
+    if (!tray) return;
+    const pins = Array.isArray(state.reviewPins) ? state.reviewPins : [];
+    if (pins.length === 0) {
+      tray.hidden = true;
+      setHTMLIfChanged(tray, '');
+      return;
+    }
+    tray.hidden = false;
+    const sending = Boolean(state.reviewPinSending);
+    const disAttr = sending ? ' disabled' : '';
+    const titleText = tr('review_pins.tray_title', 'Review Pins ({count})', 'レビューピン ({count})', { count: pins.length });
+    const sendText = sending
+      ? tr('review_pins.sending', 'Sending…', '送信中…')
+      : tr('review_pins.send_batch_steer', 'Send Batch Steer', 'まとめて介入送信');
+    const clearText = tr('review_pins.clear_all', 'Clear all', 'すべて削除');
+    const removeAria = tr('review_pins.remove_pin', 'Remove pin', 'ピンを削除');
+    const errHTML = state.reviewPinError
+      ? `<div class="review-pin-tray-error" role="alert">${esc(state.reviewPinError)}</div>`
+      : '';
+    const itemsHTML = pins.map((pin) => {
+      if (!pin) return '';
+      if (pin.kind === 'diff_line') {
+        const range = pin.lineStart === pin.lineEnd
+          ? `L${pin.lineStart}`
+          : `L${pin.lineStart}-L${pin.lineEnd}`;
+        const targetText = `${pin.path || ''}:${range}`;
+        const firstLine = String(pin.lineText || '').replace(/\r\n/g, '\n').split('\n')[0] || '';
+        const snippetPreview = firstLine.trim().slice(0, 120);
+        return `<div class="review-pin-item" data-pin-id="${esc(pin.id)}">
+          <div class="review-pin-main">
+            <div class="review-pin-meta">
+              <span class="review-pin-kind diff">${esc(tr('review_pins.kind_diff', 'Diff', '差分'))}</span>
+              <code class="review-pin-target">${esc(targetText)}</code>
+            </div>
+            ${snippetPreview ? `<div class="review-pin-snippet">${esc(snippetPreview)}</div>` : ''}
+            <div class="review-pin-comment">${esc(pin.comment)}</div>
+          </div>
+          <button type="button" class="close-btn sm" data-action="review-pin-remove" data-pin-id="${esc(pin.id)}" aria-label="${esc(removeAria)}"${disAttr}>${ico('close-sm', 14)}</button>
+        </div>`;
+      }
+      const metaParts = [pin.viewport, pin.selector, pin.violationRule, pin.artifactId].filter(Boolean);
+      const targetText = metaParts.join(' · ') || 'visual';
+      const issuePreview = String(pin.issue || '').trim().slice(0, 140);
+      return `<div class="review-pin-item" data-pin-id="${esc(pin.id)}">
+        <div class="review-pin-main">
+          <div class="review-pin-meta">
+            <span class="review-pin-kind visual">${esc(tr('review_pins.kind_visual', 'Visual', '視覚'))}</span>
+            <code class="review-pin-target">${esc(targetText)}</code>
+          </div>
+          ${issuePreview ? `<div class="review-pin-snippet">${esc(issuePreview)}</div>` : ''}
+          <div class="review-pin-comment">${esc(pin.comment)}</div>
+        </div>
+        <button type="button" class="close-btn sm" data-action="review-pin-remove" data-pin-id="${esc(pin.id)}" aria-label="${esc(removeAria)}"${disAttr}>${ico('close-sm', 14)}</button>
+      </div>`;
+    }).join('');
+
+    setHTMLIfChanged(tray, `<div class="review-pin-tray-head">
+      <span class="review-pin-tray-title">${ico('pin-filled', 14)}<span>${esc(titleText)}</span></span>
+      <div class="btn-row">
+        <button type="button" class="btn ghost sm" data-action="review-pins-clear"${disAttr}>${esc(clearText)}</button>
+        <button type="button" class="btn soft-aqua sm" data-action="review-pins-send"${disAttr}>${ico('zap', 14)}<span>${esc(sendText)}</span></button>
+      </div>
+    </div>
+    ${errHTML}
+    <div class="review-pin-list">${itemsHTML}</div>`);
+  }
+
+  /**
+   * Render attachment chips inside the composer strip.
+   * @returns {void}
+   */
   function renderAttachmentStrip() {
     const strip = el('attachment-strip');
     if (!strip) return;
@@ -2378,6 +2457,7 @@
     AceLab.renderEvidenceCard();
     AceLab.renderHandoffCard();
     renderWaitingBanner();
+    renderReviewPinTray();
     renderQueuedStrip();
     renderAttachmentStrip();
     renderComposerActions();
@@ -2916,7 +2996,7 @@
       state.draftMode = nextMode;
       state.draft.mode = nextMode;
       state.draft.user_overridden_controls = true;
-      AceLab.syncActiveComposerToState({ immediate: true });
+      AceLab.syncActiveComposerToState();
       renderComposerActions();
       showToast(nextMode === 'ask_plan' ? tr('chat.mode_ask_toast', 'Ask mode (read-only · KV preserved)', '相談モード（読み取り専用・KV 維持）') : tr('chat.mode_act_toast', 'Act mode (KV preserved)', '実行モード（KV 維持）'));
       return;
@@ -2946,7 +3026,7 @@
       state.draftUnattended = next;
       state.draft.unattended_mode = next;
       state.draft.user_overridden_controls = true;
-      AceLab.syncActiveComposerToState({ immediate: true });
+      AceLab.syncActiveComposerToState();
       renderLockAndUnattended();
       renderComposerActions();
       showToast(next ? tr('chat.unattended_on_toast', 'Unattended Auto ON', '無人自動実行をオン') : tr('chat.unattended_off_toast', 'Unattended Auto OFF', '無人自動実行をオフ'));
@@ -3050,6 +3130,22 @@
     'send-msg': (target) => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       sendComposerMessage(target.dataset.delivery || 'send');
+    },
+    'review-pin-remove': (target) => {
+      const pid = target && target.dataset ? target.dataset.pinId : '';
+      if (pid && typeof AceLab.removeReviewPin === 'function') {
+        AceLab.removeReviewPin(pid);
+      }
+    },
+    'review-pins-clear': () => {
+      if (typeof AceLab.clearReviewPins === 'function') {
+        AceLab.clearReviewPins();
+      }
+    },
+    'review-pins-send': () => {
+      if (typeof AceLab.sendBatchSteerPins === 'function') {
+        AceLab.sendBatchSteerPins();
+      }
     },
     'retry-opt': (target) => {
       const cid = target.dataset.clientId;
@@ -3282,7 +3378,7 @@
       if (state.draft) {
         state.draft.effort = eff;
         state.draft.user_overridden_controls = true;
-        AceLab.syncActiveComposerToState({ immediate: true });
+        AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
         showToast(tr('chat.effort_set_toast', 'Effort set to {effort}', '推論強度を {effort} に設定しました', { effort: formatEffortLabel(eff) }));
@@ -3321,12 +3417,12 @@
       const nextEffort = resolveEffortForModel(chosen, curEffort);
       if (state.draft) {
         state.draft.role_id = chosen.role || state.draft.role_id || 'implementer';
-        state.draft.model_id = chosen.model_id || null;
-        state.draft.engine_id = chosen.engine_id || null;
-        state.draft.behavior_profile_id = chosen.behavior_profile_id || null;
+        state.draft.model_id = chosen.model_id || '';
+        state.draft.engine_id = chosen.engine_id || '';
+        state.draft.behavior_profile_id = chosen.behavior_profile_id || '';
         state.draft.effort = nextEffort;
         state.draft.user_overridden_controls = true;
-        AceLab.syncActiveComposerToState({ immediate: true });
+        AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
         showToast(tr('chat.draft_model_set_toast', 'Draft model set to {model}', '下書きのモデルを {model} に設定しました', { model: chosen.display_name || chosen.model_id }));
@@ -3394,6 +3490,7 @@
     stopWaitingTimer,
     renderWaitingBanner,
     renderQueuedStrip,
+    renderReviewPinTray,
     renderAttachmentStrip,
     renderComposerActions,
     renderChatView,

@@ -426,6 +426,15 @@ type rawDaemonConfig struct {
 	TrustedProxies            []string             `toml:"trusted_proxies"`
 	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
+	GitHubWebhookSecretFile   string               `toml:"github_webhook_secret_file"`
+	GitHubReproEnabled        bool                 `toml:"github_repro_enabled"`
+	GitHubReproCommand        string               `toml:"github_repro_command"`
+	GitLabWebhookSecretFile   string               `toml:"gitlab_webhook_secret_file"`
+	GitLabReproEnabled        bool                 `toml:"gitlab_repro_enabled"`
+	GitLabReproCommand        string               `toml:"gitlab_repro_command"`
+	GenericWebhookSecretFile  string               `toml:"generic_webhook_secret_file"`
+	GenericReproEnabled       bool                 `toml:"generic_repro_enabled"`
+	GenericReproCommand       string               `toml:"generic_repro_command"`
 	OwnerProfileFile          string               `toml:"owner_profile_file"`
 	PluginsDirs               []string             `toml:"plugins_dirs"`
 	CachePruneDirs            []string             `toml:"cache_prune_dirs"`
@@ -918,6 +927,15 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		TrustedProxies:            trustedProxies,
 		ForgejoWebhookSecretFile:  r.ForgejoWebhookSecretFile,
 		ForgejoReproCommand:       append([]string(nil), r.ForgejoReproCommand...),
+		GitHubWebhookSecretFile:   r.GitHubWebhookSecretFile,
+		GitHubReproEnabled:        r.GitHubReproEnabled,
+		GitHubReproCommand:        r.GitHubReproCommand,
+		GitLabWebhookSecretFile:   r.GitLabWebhookSecretFile,
+		GitLabReproEnabled:        r.GitLabReproEnabled,
+		GitLabReproCommand:        r.GitLabReproCommand,
+		GenericWebhookSecretFile:  r.GenericWebhookSecretFile,
+		GenericReproEnabled:       r.GenericReproEnabled,
+		GenericReproCommand:       r.GenericReproCommand,
 		OwnerProfileFile:          r.OwnerProfileFile,
 		PluginsDirs:               append([]string(nil), r.PluginsDirs...),
 		CachePruneDirs:            append([]string(nil), r.CachePruneDirs...),

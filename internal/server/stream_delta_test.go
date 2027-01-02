@@ -125,6 +125,7 @@ func (d *stubStreamDriver) Prompt(ctx context.Context, providerSID string, _ []a
 }
 
 func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
+	t.Parallel()
 	midReady := make(chan struct{})
 	release := make(chan struct{})
 	subReady := make(chan struct{}, 1)
@@ -473,6 +474,7 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 }
 
 func TestMarshalCappedTurnTraceEnforces64KiBLimit(t *testing.T) {
+	t.Parallel()
 	huge := &acp.TurnTrace{
 		V:           1,
 		TurnSeq:     3,
@@ -605,6 +607,7 @@ func TestMarshalCappedTurnTraceEnforces64KiBLimit(t *testing.T) {
 }
 
 func TestMarshalCappedTurnTracePreservesSteerSteps(t *testing.T) {
+	t.Parallel()
 	// 1. Pass 2 (thought trimming) preserves Kind=="steer" text untouched.
 	pass2Trace := &acp.TurnTrace{
 		V:         1,
@@ -738,6 +741,7 @@ func TestMarshalCappedTurnTracePreservesSteerSteps(t *testing.T) {
 }
 
 func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *testing.T) {
+	t.Parallel()
 	// 1. Minimal fallback keeps both kind=="steer" and kind=="text" steps in chronological order
 	// while dropping bulky thinking and tool steps when Passes 1-3 exceed maxBytes.
 	bulkySteps := make([]acp.TurnStepTrace, 0, 90)
@@ -877,6 +881,7 @@ func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *test
 }
 
 func TestMarshalCappedTurnTraceCoalescesTextAndOmitsMinimalStepsWithoutSteers(t *testing.T) {
+	t.Parallel()
 	// 1. Direct unit check: contiguous adjacent text steps merge; non-contiguous or separated do not.
 	gotDirect := coalesceAdjacentTextSteps([]acp.TurnStepTrace{
 		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 5},
@@ -1023,6 +1028,7 @@ func TestMarshalCappedTurnTraceCoalescesTextAndOmitsMinimalStepsWithoutSteers(t 
 }
 
 func TestStopSessionIdempotentStateDelta(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	sub := env.bus.Subscribe(32)
 	defer sub.Close()
@@ -1305,6 +1311,7 @@ func decodeSessionUpdatedReason(t *testing.T, payload string) string {
 }
 
 func TestActiveSessionsSettingsUpdatedIncludesWarmWorkersOverBusAndWS(t *testing.T) {
+	t.Parallel()
 	subReady := make(chan struct{}, 1)
 	env := newTestEnv(t, envConfig{
 		onStreamSubscribed: func() {
@@ -1429,6 +1436,7 @@ func TestActiveSessionsSettingsUpdatedIncludesWarmWorkersOverBusAndWS(t *testing
 }
 
 func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
+	t.Parallel()
 	t.Run("patch_attention_state_emits_session_updated", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{})
 		sub := env.bus.Subscribe(32)
@@ -2144,6 +2152,7 @@ func sessionAttentionState(t *testing.T, env *testEnv, sessionID string) string 
 // POST /api/v1/sessions: only a create that both carries initial_message and genuinely enters the
 // running state announces turn_running, and an idle create stays completely silent.
 func TestActiveSessionsCreateWithInitialMessageEmitsTurnRunning(t *testing.T) {
+	t.Parallel()
 	t.Run("non_fixture_initial_message_emits_turn_running", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{})
 		attachStubWarmACP(t, env)
@@ -2250,6 +2259,7 @@ func TestActiveSessionsCreateWithInitialMessageEmitsTurnRunning(t *testing.T) {
 // session_updated contract: dispatching a turn (directly or via tryDrainPromptQueue) announces
 // turn_running and a normal completion announces turn_idle exactly once.
 func TestActiveSessionsMessageTurnLifecycleEmitsSessionUpdated(t *testing.T) {
+	t.Parallel()
 	t.Run("send_emits_turn_running_then_turn_idle", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{})
 		attachStubWarmACP(t, env)
@@ -2332,6 +2342,7 @@ func TestActiveSessionsMessageTurnLifecycleEmitsSessionUpdated(t *testing.T) {
 // turn_running, onWaitingExecCleared announces waiting_exec_cleared, and a clear that must be
 // skipped for an active dispatch produces zero side effects (S9).
 func TestActiveSessionsHandoffReplyAndWaitingExecClearedEmitSessionUpdated(t *testing.T) {
+	t.Parallel()
 	t.Run("handoff_reply_transition_emits_turn_running", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{})
 		attachStubWarmACP(t, env)
@@ -2446,6 +2457,7 @@ func TestActiveSessionsHandoffReplyAndWaitingExecClearedEmitSessionUpdated(t *te
 // sessions.active_now, workers_summary.running, events_delta and latest_seq must all come from
 // the same SQLite read transaction, so a live running turn is reported consistently everywhere.
 func TestBootstrapAtomicSnapshotRunningTurnMatchesActiveNow(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	entered, release := attachStubGateACP(t, env)
 	sess := createIdleSessionViaHTTP(t, env, "Bootstrap Atomic Snapshot")
@@ -2547,6 +2559,7 @@ func TestBootstrapAtomicSnapshotRunningTurnMatchesActiveNow(t *testing.T) {
 // while a second writer connection appends events, asserting every response is an atomic
 // snapshot: events_delta is exactly the contiguous seq window (after_seq, latest_seq].
 func TestBootstrapEventsDeltaStaysConsistentUnderConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	sess := createIdleSessionViaHTTP(t, env, "Bootstrap Concurrent Snapshot")
 

@@ -85,6 +85,15 @@ type DaemonConfig struct {
 	TrustedProxies            []string             `toml:"trusted_proxies" json:"trusted_proxies,omitempty"`
 	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
+	GitHubWebhookSecretFile   string               `toml:"github_webhook_secret_file"`
+	GitHubReproEnabled        bool                 `toml:"github_repro_enabled"`
+	GitHubReproCommand        string               `toml:"github_repro_command"`
+	GitLabWebhookSecretFile   string               `toml:"gitlab_webhook_secret_file"`
+	GitLabReproEnabled        bool                 `toml:"gitlab_repro_enabled"`
+	GitLabReproCommand        string               `toml:"gitlab_repro_command"`
+	GenericWebhookSecretFile  string               `toml:"generic_webhook_secret_file"`
+	GenericReproEnabled       bool                 `toml:"generic_repro_enabled"`
+	GenericReproCommand       string               `toml:"generic_repro_command"`
 	OwnerProfileFile          string               `toml:"owner_profile_file" json:"owner_profile_file,omitempty"`
 	PluginsDirs               []string             `toml:"plugins_dirs"`
 	CachePruneDirs            []string             `toml:"cache_prune_dirs"`
@@ -101,6 +110,35 @@ type DaemonConfig struct {
 	Middleware                []MiddlewareSpec     `toml:"middleware"`
 	Projects                  []ProjectConfig      `toml:"projects"`
 	ScheduledJobs             []ScheduledJobConfig `toml:"scheduled_jobs"`
+}
+
+// InboundWebhookSecretFiles returns all non-empty configured inbound webhook secret file
+// paths (forgejo, github, gitlab, generic) in deterministic order, expanding any leading
+// "~/" prefix via os.UserHomeDir() when resolvable so Policy Broker and OS Sandbox always
+// protect the resolved secret file path.
+func (c *DaemonConfig) InboundWebhookSecretFiles() []string {
+	if c == nil {
+		return nil
+	}
+	candidates := []string{
+		c.ForgejoWebhookSecretFile,
+		c.GitHubWebhookSecretFile,
+		c.GitLabWebhookSecretFile,
+		c.GenericWebhookSecretFile,
+	}
+	out := make([]string, 0, len(candidates))
+	for _, p := range candidates {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if expanded, err := ExpandHomePrefix(trimmed); err == nil {
+			out = append(out, expanded)
+		} else {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // WebSearchConfig configures the optional web search and page fetch backend. Every field stays
@@ -1089,6 +1127,15 @@ type PluginServerOverride struct {
 	AllowedOrigins           *[]string `toml:"allowed_origins"`
 	ForgejoWebhookSecretFile *string   `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand      *[]string `toml:"forgejo_repro_command"`
+	GitHubWebhookSecretFile  *string   `toml:"github_webhook_secret_file"`
+	GitHubReproEnabled       *bool     `toml:"github_repro_enabled"`
+	GitHubReproCommand       *string   `toml:"github_repro_command"`
+	GitLabWebhookSecretFile  *string   `toml:"gitlab_webhook_secret_file"`
+	GitLabReproEnabled       *bool     `toml:"gitlab_repro_enabled"`
+	GitLabReproCommand       *string   `toml:"gitlab_repro_command"`
+	GenericWebhookSecretFile *string   `toml:"generic_webhook_secret_file"`
+	GenericReproEnabled      *bool     `toml:"generic_repro_enabled"`
+	GenericReproCommand      *string   `toml:"generic_repro_command"`
 }
 
 // PluginManifest is the strict TOML schema of <plugin-dir>/plugin.toml.

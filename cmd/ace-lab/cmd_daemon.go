@@ -43,6 +43,11 @@ import (
 	"github.com/AttODao/ace-lab/internal/web"
 )
 
+const (
+	daemonAttentionReconcileInterval = 30 * time.Second
+	daemonAttentionReconcileGrace    = 15 * time.Second
+)
+
 // loadDaemonBundleWithPluginOverrides performs Phase B of the two-phase daemon bootstrap: it
 // loads the full configuration bundle while honoring the persisted plugin_enabled overrides
 // from user settings. When a persisted override leaves a routing role, model catalog entry, or
@@ -338,6 +343,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := stack.mcpSrv.SetFlowController(flowCtrl); err != nil {
 		return fmt.Errorf("daemon: register flow MCP tools: %w", err)
 	}
+	if err := stack.mcpSrv.SetPeerMailboxProvider(&daemonPeerMailboxAdapter{engine: flowEngine}); err != nil {
+		return fmt.Errorf("daemon: register peer mailbox MCP tools: %w", err)
+	}
 	if err := stack.mcpSrv.SetSwarmController(swarmEngine); err != nil {
 		return fmt.Errorf("daemon: register swarm MCP tools: %w", err)
 	}
@@ -387,6 +395,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		CompatListenAddr:        bundle.Daemon.CompatStatusListen,
 		TrustedProxies:          bundle.Daemon.TrustedProxies,
 		ShareSigningKey:         shareSigningKey,
+		WebhookProviders:        buildDaemonWebhookProviders(bundle.Daemon),
 		WorktreeIncludeProvider: worktreeIncludeProvider,
 		CompactionTimeout:       time.Duration(bundle.Daemon.Execution.CompactionTimeoutS) * time.Second,
 		OnError: func(e error) {
@@ -401,7 +410,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := stack.mcpSrv.SetWorkspaceAdminController(srv.NewWorkspaceAdminController()); err != nil {
 		return fmt.Errorf("daemon: register workspace admin MCP tools: %w", err)
 	}
-	stack.mcpSrv.SetSwarmReviewPolicyProvider(srv.ResolveSessionSwarmReviewPolicy)
+	stack.mcpSrv.SetSwarmReviewPolicyProvider(srv.ResolveSessionSwarmReviewPolicyForProject)
 	rewindCtrl.srv.Store(srv)
 	flowAgentRunner.SetSettingsProvider(func() config.UserSettings {
 		s, _ := srv.CurrentSettings()
@@ -487,6 +496,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	defer bgCancel()
 	sweepCtx, sweepCancel := context.WithCancel(bgCtx)
 	defer sweepCancel()
+	srv.StartAttentionReconciler(sweepCtx, daemonAttentionReconcileInterval, daemonAttentionReconcileGrace)
 	var bgWG sync.WaitGroup
 	bgWG.Add(4)
 	go func() {
@@ -651,6 +661,20 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 // survive restarts without additional state. On loopback without authToken, the key is loaded
 // from (or atomically provisioned into) <dataDir>/credentials/share_signing_key with 0600 mode
 // and symlink refusal.
+func buildDaemonWebhookProviders(cfg config.DaemonConfig) map[string]server.WebhookProvider {
+	providers := make(map[string]server.WebhookProvider, 3)
+	if p := strings.TrimSpace(cfg.GitHubWebhookSecretFile); p != "" {
+		providers["github"] = server.NewGitHubWebhookProvider(p)
+	}
+	if p := strings.TrimSpace(cfg.GitLabWebhookSecretFile); p != "" {
+		providers["gitlab"] = server.NewGitLabWebhookProvider(p)
+	}
+	if p := strings.TrimSpace(cfg.GenericWebhookSecretFile); p != "" {
+		providers["generic"] = server.NewGenericWebhookProvider(p)
+	}
+	return providers
+}
+
 func resolveDaemonShareSigningKey(dataDir, authToken string) ([]byte, error) {
 	if authToken != "" {
 		mac := hmac.New(sha256.New, []byte(authToken))

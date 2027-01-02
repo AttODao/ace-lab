@@ -16,6 +16,7 @@ import (
 )
 
 func TestSessionFileBrowserViewerAndSecurityBoundaries(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	repoDir := env.repoPF
 	linkedDir := env.repoDF

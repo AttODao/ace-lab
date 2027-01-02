@@ -9,12 +9,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -515,7 +517,7 @@ func New(opts Options) (*Server, error) {
 		if err := s.mcp.SetParentContextProvider(s); err != nil {
 			s.reportErr(err)
 		}
-		s.mcp.SetSwarmReviewPolicyProvider(s.ResolveSessionSwarmReviewPolicy)
+		s.mcp.SetSwarmReviewPolicyProvider(s.ResolveSessionSwarmReviewPolicyForProject)
 	}
 	s.registerRoutes()
 	s.registerCompatRoutes()
@@ -536,6 +538,10 @@ type waitingExecClearNotifier interface {
 
 type waitingExecTurnActiveChecker interface {
 	SetIsTurnActive(fn func(string) bool)
+}
+
+type sessionExecInspector interface {
+	HasActiveSessionExec(sessionID, leaseID string) bool
 }
 
 // backendUnwrapper is implemented by custom ExecutionBackend wrappers that front other
@@ -666,6 +672,268 @@ func (s *Server) hasActiveDispatch(sessionID string) bool {
 		return true
 	}
 	return s.acp != nil && s.acp.HasActiveTurn(sessionID)
+}
+
+func backendHasActiveSessionExec(b gate.ExecutionBackend, sessionID, leaseID string) bool {
+	if b == nil {
+		return false
+	}
+	if insp, ok := b.(sessionExecInspector); ok {
+		return insp.HasActiveSessionExec(sessionID, leaseID)
+	}
+	if u, ok := b.(backendUnwrapper); ok && u != nil {
+		for _, child := range u.UnwrapBackends() {
+			if backendHasActiveSessionExec(child, sessionID, leaseID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) hasActiveSessionExec(sessionID, leaseID string) bool {
+	if s == nil || s.backend == nil {
+		return false
+	}
+	return backendHasActiveSessionExec(s.backend, sessionID, leaseID)
+}
+
+const (
+	attentionSQLRetryAttempts = 5
+	attentionSQLRetryDelay    = 10 * time.Millisecond
+)
+
+func isSQLiteBusyErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+func (s *Server) execAttentionSQLWithRetry(ctx context.Context, fn func(context.Context) (sql.Result, error)) (sql.Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := s.clock
+	if clk == nil {
+		clk = config.RealClock{}
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	for attempt := 0; attempt < attentionSQLRetryAttempts; attempt++ {
+		res, err = fn(ctx)
+		if err == nil || !isSQLiteBusyErr(err) {
+			return res, err
+		}
+		if attempt+1 < attentionSQLRetryAttempts {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-clk.After(attentionSQLRetryDelay):
+			}
+		}
+	}
+	return res, err
+}
+
+type staleAttentionCandidate struct {
+	id             string
+	attentionState string
+	leaseID        string
+	turnCount      int
+	updatedAt      int64
+	source         string
+	flowNodeID     string
+}
+
+// ReconcileStaleRunningSessions inspects SQLite for sessions stranded in 'running' or
+// 'waiting_exec' beyond grace whose runtime owners (SessionCoordinator.ActiveDispatch,
+// WorkerManager.HasActiveTurn, ExecutionBackend.HasActiveSessionExec, and active SQLite
+// flow_nodes) are all inactive. Each confirmed orphan is healed back to 'idle' via an
+// atomic 5-tuple CAS (id, attention_state, turn_count, updated_at, execution_lease_id) that
+// also clears acp_session_ref and frozen_prefix_sha256, followed by a
+// session_updated("reconciled_idle") notification and prompt_queue drain for interactive
+// sessions.
+func (s *Server) ReconcileStaleRunningSessions(ctx context.Context, grace time.Duration) (int, error) {
+	if s == nil || s.store == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	clk := s.clock
+	if clk == nil {
+		clk = config.RealClock{}
+	}
+	nowUnix := clk.Now().Unix()
+
+	query := `
+		SELECT id, attention_state, COALESCE(execution_lease_id, ''), turn_count, updated_at,
+		       COALESCE(source, ''), COALESCE(flow_node_id, '')
+		FROM sessions
+		WHERE attention_state IN ('running', 'waiting_exec')`
+	args := make([]any, 0, 1)
+	if grace > 0 {
+		query += ` AND updated_at <= ?`
+		args = append(args, nowUnix-int64(grace.Seconds()))
+	}
+	query += `
+		  AND (
+			NOT (COALESCE(source, '') = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '')
+			OR NOT EXISTS (
+				SELECT 1 FROM flow_nodes fn
+				WHERE fn.worker_session_id = sessions.id
+				  AND fn.status IN ('queued', 'running')
+			)
+		  );`
+
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	var candidates []staleAttentionCandidate
+	for rows.Next() {
+		var c staleAttentionCandidate
+		if serr := rows.Scan(&c.id, &c.attentionState, &c.leaseID, &c.turnCount, &c.updatedAt, &c.source, &c.flowNodeID); serr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				return 0, errors.Join(serr, cerr)
+			}
+			return 0, serr
+		}
+		candidates = append(candidates, c)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		if cerr := rows.Close(); cerr != nil {
+			return 0, errors.Join(rerr, cerr)
+		}
+		return 0, rerr
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return 0, cerr
+	}
+
+	recovered := 0
+	var errs []error
+	hasActiveExec := func(sessionID, leaseID string) bool {
+		if s.hasActiveSessionExec(sessionID, leaseID) {
+			return true
+		}
+		return leaseID != "" && s.hasActiveSessionExec(sessionID, "")
+	}
+	for _, cand := range candidates {
+		if cerr := ctx.Err(); cerr != nil {
+			return recovered, cerr
+		}
+		if s.coordinator().IsStopping(cand.id) || s.hasActiveDispatch(cand.id) || hasActiveExec(cand.id, cand.leaseID) {
+			continue
+		}
+		isFlowWorker := cand.source == "flow" || strings.TrimSpace(cand.flowNodeID) != ""
+
+		didRecover := false
+		terr := s.coordinator().WithTransition(ctx, cand.id, func(tctx context.Context) error {
+			if s.coordinator().IsStopping(cand.id) || s.hasActiveDispatch(cand.id) || hasActiveExec(cand.id, cand.leaseID) {
+				return nil
+			}
+			dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(tctx), 5*time.Second)
+			defer dbCancel()
+			res, uerr := s.execAttentionSQLWithRetry(dbCtx, func(c context.Context) (sql.Result, error) {
+				return s.store.Writer().ExecContext(c, `
+					UPDATE sessions
+					SET attention_state = 'idle', execution_lease_id = NULL, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ?
+					WHERE id = ? AND attention_state = ? AND turn_count = ? AND updated_at = ?
+					  AND COALESCE(execution_lease_id, '') = ?
+					  AND (
+						NOT (COALESCE(source, '') = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '')
+						OR NOT EXISTS (
+							SELECT 1 FROM flow_nodes fn
+							WHERE fn.worker_session_id = sessions.id
+							  AND fn.status IN ('queued', 'running')
+						)
+					  );`,
+					nowUnix, cand.id, cand.attentionState, cand.turnCount, cand.updatedAt, cand.leaseID,
+				)
+			})
+			if uerr != nil {
+				return uerr
+			}
+			affected, aerr := res.RowsAffected()
+			if aerr != nil {
+				return aerr
+			}
+			didRecover = affected > 0
+			return nil
+		})
+		if terr != nil {
+			if ctx.Err() != nil {
+				return recovered, ctx.Err()
+			}
+			errs = append(errs, terr)
+			continue
+		}
+		if didRecover {
+			recovered++
+			log.Printf("server: reconciled orphaned session=%s prev_state=%s lease=%q turn=%d -> idle",
+				cand.id, cand.attentionState, cand.leaseID, cand.turnCount)
+			s.publishSessionUpdated(cand.id, "reconciled_idle", nowUnix)
+			if !isFlowWorker && !s.fixtureMode && s.acp != nil && !s.IsDraining() {
+				s.tryDrainPromptQueue(ctx, cand.id, false)
+			}
+		}
+	}
+	return recovered, errors.Join(errs...)
+}
+
+// StartAttentionReconciler launches a background goroutine tracked by s.bgWG that
+// periodically runs ReconcileStaleRunningSessions every interval with the given grace
+// window until ctx or s.bgCtx is cancelled. Non-positive interval is a no-op.
+func (s *Server) StartAttentionReconciler(ctx context.Context, interval, grace time.Duration) {
+	if s == nil || interval <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clk := s.clock
+	if clk == nil {
+		clk = config.RealClock{}
+	}
+	nextTick := clk.After(interval)
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if s.bgCtx != nil {
+			if s.bgCtx.Err() != nil {
+				return
+			}
+			stopBG := context.AfterFunc(s.bgCtx, cancel)
+			defer stopBG()
+		}
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-nextTick:
+			}
+			if runCtx.Err() != nil || s.IsDraining() {
+				return
+			}
+			if _, err := s.ReconcileStaleRunningSessions(runCtx, grace); err != nil && !errors.Is(err, context.Canceled) {
+				s.reportErr(err)
+			}
+			nextTick = clk.After(interval)
+		}
+	}()
 }
 
 func (s *Server) beginStoppingSession(sessionID string) {

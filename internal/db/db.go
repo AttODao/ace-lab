@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -39,27 +40,30 @@ const (
 
 // Sentinel errors returned by Store operations.
 var (
-	ErrEventSummaryTooLarge     = errors.New("db: event summary exceeds 16384 bytes")
-	ErrSessionNotFound          = errors.New("db: session not found")
-	ErrSessionBusyCannotPromote = errors.New("db: session busy cannot promote")
-	ErrInvalidProjectTransition = errors.New("db: invalid project transition")
-	ErrProjectNotFound          = errors.New("db: project not found")
-	ErrHandoffNotFound          = errors.New("db: handoff card not found")
-	ErrHandoffAlreadyConsumed   = errors.New("db: handoff card already consumed")
-	ErrFlowRunNotFound          = errors.New("db: flow run not found")
-	ErrFlowNodeNotFound         = errors.New("db: flow node not found")
-	ErrProposalNotFound         = errors.New("db: knowledge proposal not found")
-	ErrProposalAlreadyResolved  = errors.New("db: knowledge proposal already resolved")
-	ErrInvalidProposal          = errors.New("db: invalid knowledge proposal")
-	ErrKnowledgeItemNotFound    = errors.New("db: knowledge item not found")
-	ErrInvalidKnowledgeItem     = errors.New("db: invalid knowledge item")
-	ErrToolMacroNotFound        = errors.New("db: tool macro not found")
-	ErrInvalidToolMacro         = errors.New("db: invalid tool macro")
-	ErrInvalidToolCommandLog    = errors.New("db: invalid tool command log")
-	ErrAPITokenNotFound         = errors.New("db: api token not found")
-	ErrInvalidAPIToken          = errors.New("db: invalid api token")
-	ErrShareLinkNotFound        = errors.New("db: share link not found")
-	ErrInvalidShareLink         = errors.New("db: invalid share link")
+	ErrEventSummaryTooLarge      = errors.New("db: event summary exceeds 16384 bytes")
+	ErrSessionNotFound           = errors.New("db: session not found")
+	ErrSessionBusyCannotPromote  = errors.New("db: session busy cannot promote")
+	ErrInvalidProjectTransition  = errors.New("db: invalid project transition")
+	ErrProjectNotFound           = errors.New("db: project not found")
+	ErrHandoffNotFound           = errors.New("db: handoff card not found")
+	ErrHandoffAlreadyConsumed    = errors.New("db: handoff card already consumed")
+	ErrFlowRunNotFound           = errors.New("db: flow run not found")
+	ErrFlowNodeNotFound          = errors.New("db: flow node not found")
+	ErrProposalNotFound          = errors.New("db: knowledge proposal not found")
+	ErrProposalAlreadyResolved   = errors.New("db: knowledge proposal already resolved")
+	ErrInvalidProposal           = errors.New("db: invalid knowledge proposal")
+	ErrKnowledgeItemNotFound     = errors.New("db: knowledge item not found")
+	ErrInvalidKnowledgeItem      = errors.New("db: invalid knowledge item")
+	ErrToolMacroNotFound         = errors.New("db: tool macro not found")
+	ErrInvalidToolMacro          = errors.New("db: invalid tool macro")
+	ErrInvalidToolCommandLog     = errors.New("db: invalid tool command log")
+	ErrAPITokenNotFound          = errors.New("db: api token not found")
+	ErrInvalidAPIToken           = errors.New("db: invalid api token")
+	ErrShareLinkNotFound         = errors.New("db: share link not found")
+	ErrInvalidShareLink          = errors.New("db: invalid share link")
+	ErrPeerRoundTripCapExceeded  = errors.New("db: peer mailbox round-trip cap exceeded")
+	ErrInvalidPeerMailboxMessage = errors.New("db: invalid peer mailbox message")
+	ErrPeerMailboxInactiveState  = errors.New("db: peer mailbox flow run or node is not active")
 )
 
 // Pin-specific sentinel errors returned by SetSessionPinned.
@@ -88,12 +92,15 @@ func WithClock(clock config.Clock) Option {
 
 // Store owns the serialized writer pool, concurrent read-only reader pool, and optional archive pool.
 type Store struct {
-	writer  *sql.DB
-	reader  *sql.DB
-	archive *sql.DB
-	blobs   *blobs.Store
-	clock   config.Clock
-	dbPath  string
+	writer                 *sql.DB
+	reader                 *sql.DB
+	archive                *sql.DB
+	blobs                  *blobs.Store
+	clock                  config.Clock
+	dbPath                 string
+	peerMailboxULIDMu      sync.Mutex
+	peerMailboxULIDEntropy *ulid.MonotonicEntropy
+	peerMailboxULIDLastMs  uint64
 }
 
 func sqliteFileURI(absPath, query string) string {
@@ -362,6 +369,27 @@ var dbMigrations = []dbMigration{
 			return nil
 		},
 	},
+	{
+		version: 16,
+		name:    "v16_flow_peer_mailbox",
+		apply:   applyMigrationV16FlowPeerMailbox,
+	},
+}
+
+func applyMigrationV16FlowPeerMailbox(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV16FlowPeerMailboxSQL); err != nil {
+		return fmt.Errorf("db: apply migration v16: %w", err)
+	}
+	hasMaxPeerRT, err := hasTableColumnTx(ctx, tx, "flow_runs", "max_peer_round_trips")
+	if err != nil {
+		return err
+	}
+	if !hasMaxPeerRT {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE flow_runs ADD COLUMN max_peer_round_trips INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("db: add flow_runs.max_peer_round_trips column: %w", err)
+		}
+	}
+	return nil
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -3991,24 +4019,23 @@ func (s *Store) ListPromptDrafts(ctx context.Context, limit int) ([]PromptDraftR
 }
 
 // UpsertPromptDraft inserts or updates a shared prompt draft while preserving original created_at.
-// It delegates to UpsertPromptDraftIfNotConsumed and discards the consumed-session identifier and
-// applied flag, so drafts already claimed by a session-creation idempotency row are never resurrected.
+// It delegates to UpsertPromptDraftIfNotConsumed and discards the consumed-session identifier, so
+// drafts already claimed by a session-creation idempotency row are never resurrected.
 func (s *Store) UpsertPromptDraft(ctx context.Context, rec PromptDraftRecord) error {
-	_, _, err := s.UpsertPromptDraftIfNotConsumed(ctx, rec)
+	_, err := s.UpsertPromptDraftIfNotConsumed(ctx, rec)
 	return err
 }
 
 // UpsertPromptDraftIfNotConsumed inserts or updates a shared prompt draft unless the draft was
 // already consumed by a session-creation idempotency row ("draft:"+rec.ID). When the draft is
-// consumed it returns the consuming session ID with applied=false and leaves prompt_drafts
-// untouched; when the write is stale (updated_at < stored) it skips SyncBlobRefsTx and returns
-// ("", false, nil); otherwise it writes the row, syncs blob_refs, and returns ("", true, nil).
-func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDraftRecord) (consumedSessionID string, applied bool, err error) {
+// consumed it returns the consuming session ID and leaves prompt_drafts untouched; otherwise it
+// writes the row and returns an empty session ID.
+func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDraftRecord) (consumedSessionID string, err error) {
 	if strings.TrimSpace(rec.ID) == "" {
-		return "", false, errors.New("db: empty prompt draft id")
+		return "", errors.New("db: empty prompt draft id")
 	}
 	if !json.Valid([]byte(rec.PayloadJSON)) {
-		return "", false, errors.New("db: prompt draft payload_json must be valid JSON")
+		return "", errors.New("db: prompt draft payload_json must be valid JSON")
 	}
 	var proj sql.NullString
 	if rec.PrimaryProjectID != nil && strings.TrimSpace(*rec.PrimaryProjectID) != "" {
@@ -4016,7 +4043,7 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 	}
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return "", false, fmt.Errorf("db: begin UpsertPromptDraftIfNotConsumed tx: %w", err)
+		return "", fmt.Errorf("db: begin UpsertPromptDraftIfNotConsumed tx: %w", err)
 	}
 	defer rollbackInto(tx, &err)
 
@@ -4028,13 +4055,13 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 		WHERE sci.idempotency_key = ?
 		LIMIT 1;`, "draft:"+rec.ID).Scan(&existing)
 	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-		return "", false, fmt.Errorf("db: check prompt draft %q consumption: %w", rec.ID, qerr)
+		return "", fmt.Errorf("db: check prompt draft %q consumption: %w", rec.ID, qerr)
 	}
 	if qerr == nil {
 		// Draft already consumed: report the owning session without writing prompt_drafts.
-		return existing, false, nil
+		return existing, nil
 	}
-	res, xerr := tx.ExecContext(ctx, `
+	if _, xerr := tx.ExecContext(ctx, `
 		INSERT INTO prompt_drafts(id, primary_project_id, payload_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -4043,25 +4070,16 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 			updated_at = excluded.updated_at
 		WHERE excluded.updated_at >= prompt_drafts.updated_at;`,
 		rec.ID, proj, rec.PayloadJSON, rec.CreatedAt, rec.UpdatedAt,
-	)
-	if xerr != nil {
-		return "", false, fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, xerr)
-	}
-	rows, rerr := res.RowsAffected()
-	if rerr != nil {
-		return "", false, fmt.Errorf("db: upsert prompt draft %q rows affected: %w", rec.ID, rerr)
-	}
-	if rows == 0 {
-		// Stale write (updated_at < stored): skip SyncBlobRefsTx so newer blob_refs stay intact.
-		return "", false, nil
+	); xerr != nil {
+		return "", fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, xerr)
 	}
 	if serr := SyncBlobRefsTx(ctx, tx, BlobRefOwnerPromptDraft, rec.ID, []string{rec.PayloadJSON}, rec.UpdatedAt); serr != nil {
-		return "", false, serr
+		return "", serr
 	}
 	if cerr := tx.Commit(); cerr != nil {
-		return "", false, fmt.Errorf("db: commit UpsertPromptDraftIfNotConsumed tx: %w", cerr)
+		return "", fmt.Errorf("db: commit UpsertPromptDraftIfNotConsumed tx: %w", cerr)
 	}
-	return "", true, nil
+	return "", nil
 }
 
 // DeletePromptDraft removes a shared prompt draft by ID.

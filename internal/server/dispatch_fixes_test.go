@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,6 +82,7 @@ func (d *capturePromptDriver) Steer(context.Context, string, string) (bool, erro
 func (d *capturePromptDriver) CancelSession(string) error                          { return nil }
 
 func TestMessageAttachmentsReanchorAndSessionLoadRestore(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	runDir := filepath.Join(base, "run")
@@ -581,6 +583,7 @@ type dispatchHarnessOpts struct {
 	disableBlobsOnServer bool
 	initGitRepo          bool
 	onStreamSubscribed   func()
+	onError              func(error)
 }
 
 type dispatchHarness struct {
@@ -761,6 +764,7 @@ cmd = "true"
 		Backend:            backend,
 		Clock:              opts.clock,
 		OnStreamSubscribed: opts.onStreamSubscribed,
+		OnError:            opts.onError,
 	})
 	if err != nil {
 		if cerr := store.Close(); cerr != nil {
@@ -1011,6 +1015,7 @@ func readWSFrameMatching(t *testing.T, conn *websocket.Conn, timeout time.Durati
 // ---------------------------------------------------------------------------
 
 func TestB1StopDeleteDispatchRacesAndWaitingExecDrain(t *testing.T) {
+	t.Parallel()
 	t.Run("StopBeforeRunTurnStarts", func(t *testing.T) {
 		blockerEntered := make(chan struct{})
 		drv := &flexStubDriver{
@@ -1495,6 +1500,7 @@ func TestB1StopDeleteDispatchRacesAndWaitingExecDrain(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB2FIFOAutoDrainUnconsumedSteersAndStateConflicts(t *testing.T) {
+	t.Parallel()
 	t.Run("StrictFIFOOnIdleSessionWithPreservedQueue", func(t *testing.T) {
 		turn1Entered := make(chan struct{})
 		drv := &flexStubDriver{
@@ -1787,6 +1793,7 @@ func TestB2FIFOAutoDrainUnconsumedSteersAndStateConflicts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB4ContextCanceledResetAndStopAllWorkers(t *testing.T) {
+	t.Parallel()
 	t.Run("ContextCanceledOutsideHandleStopResetsToIdle", func(t *testing.T) {
 		entered := make(chan struct{})
 		drv := &flexStubDriver{
@@ -2000,6 +2007,7 @@ func TestB4ContextCanceledResetAndStopAllWorkers(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB5EventBusAndWSStateOrderingOnAssistantAndError(t *testing.T) {
+	t.Parallel()
 	t.Run("AssistantMessageSeesIdleInSQLiteOnBusAndWS", func(t *testing.T) {
 		wsSubscribed := make(chan struct{}, 1)
 		h := newDispatchHarness(t, dispatchHarnessOpts{
@@ -2137,6 +2145,7 @@ func TestB5EventBusAndWSStateOrderingOnAssistantAndError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB6StopClearsACPRefAndReplayAnnotatesAbortedTurn(t *testing.T) {
+	t.Parallel()
 	turn2Entered := make(chan struct{})
 	drv := &flexStubDriver{
 		onPrompt: func(ctx context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
@@ -2246,6 +2255,7 @@ func TestB6StopClearsACPRefAndReplayAnnotatesAbortedTurn(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB7SteerAttachmentsTurnSeqModeGuardHandoffBusyAndUnlockGuard(t *testing.T) {
+	t.Parallel()
 	t.Run("SteerWithAttachmentsDowngradesAndPreservesAttachments", func(t *testing.T) {
 		turn1Entered := make(chan struct{})
 		turn1Release := make(chan struct{})
@@ -2567,6 +2577,7 @@ func TestB7SteerAttachmentsTurnSeqModeGuardHandoffBusyAndUnlockGuard(t *testing.
 // ---------------------------------------------------------------------------
 
 func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("HandoffDeletesEphemeralArchAndInjectsTurn0StateDeltaOnTurn1", func(t *testing.T) {
 		var archSIDMu sync.Mutex
 		var archSID string
@@ -2813,6 +2824,7 @@ func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB9QueueIDPayloadQueueUpdatedBroadcastAndLargeAssistantProse(t *testing.T) {
+	t.Parallel()
 	t.Run("QueueUpdatedBroadcastAndDequeuedUserMessageQueueID", func(t *testing.T) {
 		turn1Entered := make(chan struct{})
 		turn1Release := make(chan struct{})
@@ -3063,6 +3075,7 @@ func seedCarbonHandoffCard(t *testing.T, store *db.Store, sessionID, cardID, sta
 // preserves prompt_queue on Stop/Stop All, clears acp_session_ref & execution_lease_id,
 // transitions attention_state='idle', emits the expected state_delta, and spawns 0 rogue turns.
 func TestCarbonP01WaitingExecStopStopAllAndDeletePreserveQueue(t *testing.T) {
+	t.Parallel()
 	setupDetachedWaitingExec := func(t *testing.T, title, acpRef, prefixSHA, queuedPrompt string) (
 		*dispatchHarness, sessionView, <-chan gate.ExecOutcome,
 	) {
@@ -3314,6 +3327,7 @@ func TestCarbonP01WaitingExecStopStopAllAndDeletePreserveQueue(t *testing.T) {
 // is STILL in-flight (activeDispatches[sid] != nil) atomically restores attention_state='running'
 // (never 'idle'), does NOT cancel Turn 1, and lets Turn 1 finish normally before Q1 runs as Turn 2.
 func TestCarbonP02DetachedExecCompletionDuringInFlightTurnRestoresRunning(t *testing.T) {
+	t.Parallel()
 	fakeClock := config.NewFakeClock(time.Unix(1_700_000_200, 0))
 	syncArmedCh := make(chan string, 1)
 	detachedCh := make(chan string, 1)
@@ -3527,6 +3541,7 @@ func TestCarbonP02DetachedExecCompletionDuringInFlightTurnRestoresRunning(t *tes
 // GET /api/v1/sessions/{id}, loadReplayHistory, and buildTurnRecordsFromEvents all
 // hydrate the full >20 KiB text intact.
 func TestCarbonP11LargeAssistantMessageFullHydrationAcrossAllPaths(t *testing.T) {
+	t.Parallel()
 	const tailMarker = "::CARBON_P1_1_OVER_20KIB_TAIL_INTACT::"
 	largeProse := "BEGIN_CARBON_P1_1::" + strings.Repeat("0123456789abcdef", 1400) + tailMarker
 	if len(largeProse) <= 20*1024 {
@@ -3658,6 +3673,7 @@ func TestCarbonP11LargeAssistantMessageFullHydrationAcrossAllPaths(t *testing.T)
 // and injects <system-state-delta kind="replay"> ONCE on the next turn without
 // persisting a raw XML timeline state_delta row.
 func TestCarbonP12RewindBothSingleReplayNoTurn0Archived409AndSessionUpdated(t *testing.T) {
+	t.Parallel()
 	t.Run("ArchivedSessionRewindReturns409SessionArchived", func(t *testing.T) {
 		h := newDispatchHarness(t, dispatchHarnessOpts{initGitRepo: true})
 		sess := h.createSession("Carbon P1-2 archived rewind", "act", false)
@@ -3905,6 +3921,7 @@ func TestCarbonP12RewindBothSingleReplayNoTurn0Archived409AndSessionUpdated(t *t
 // running enqueues cleanly without a duplicate handoff_reply event on the running turn;
 // quota exhaustion commits attention_state='errored' BEFORE publishing the error event.
 func TestCarbonP13HandoffReplyGuardsBusyQueueAndQuotaOrdering(t *testing.T) {
+	t.Parallel()
 	t.Run("BlockedArchivedGuardsAndAlreadyConsumedPrecedence", func(t *testing.T) {
 		h := newDispatchHarness(t, dispatchHarnessOpts{})
 		blockedSess := h.createSession("Carbon P1-3 blocked", "act", false)
@@ -4183,6 +4200,7 @@ func TestCarbonP13HandoffReplyGuardsBusyQueueAndQuotaOrdering(t *testing.T) {
 // Stop All follow-up sweep, preventing RegisterSession from resurrecting a dead
 // provider session via LoadSession on the next turn.
 func TestCarbonP14DirtyACPRefClearedOnErrorExternalCancelAndPostSnapshotStopAll(t *testing.T) {
+	t.Parallel()
 	t.Run("FailedTurnClearsACPRefAndPreventsDeadSessionLoad", func(t *testing.T) {
 		drv := &flexStubDriver{
 			onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
@@ -4559,6 +4577,7 @@ func (c *hookNowClock) Now() time.Time {
 // acp_session_ref and frozen_prefix_sha256 while keeping 'waiting_exec' for the still-running
 // detached job.
 func TestRemainingP11WaitingExecTurnFailureAndExternalCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("InFlightTurnFailureDuringWaitingExecTransitionsErroredBeforeBusAndPreservesQueue", func(t *testing.T) {
 		fakeClock := config.NewFakeClock(time.Unix(1_700_000_500, 0))
 		syncArmedCh := make(chan string, 1)
@@ -5055,6 +5074,7 @@ func detachLocalExecFIFO(
 // post-finishActiveDispatch defer transitions running -> idle and drains prompt_queue WITHOUT
 // emitting a B4 "Turn canceled" state_delta or wiping acp_session_ref / frozen_prefix_sha256.
 func TestRemainingP12WaitingExecIsTurnActiveTOCTOUAndNormalCompletion(t *testing.T) {
+	t.Parallel()
 	t.Run("SimulatedTOCTOUIsTurnActiveFalseAfterUpdateTransitionsIdleAndDrainsQueue", func(t *testing.T) {
 		fakeClock := config.NewFakeClock(time.Unix(1_700_000_700, 0))
 		syncArmedCh := make(chan string, 1)
@@ -5857,6 +5877,7 @@ func (u *unwrappingTestBackend) StopSession(ctx context.Context, sessionID strin
 // receive SetIsTurnActive and SetOnWaitingExecCleared. It also pins the ACP half of
 // hasActiveDispatch (WorkerManager.HasActiveTurn).
 func TestWaitingExecWiredThroughCustomBackendUnwrapperAndACPActiveTurn(t *testing.T) {
+	t.Parallel()
 	t.Run("UnwrapperWiredCallbacksKeepInFlightTurnRunning", func(t *testing.T) {
 		fakeClock := config.NewFakeClock(time.Unix(1_700_000_900, 0))
 		syncArmedCh := make(chan string, 1)
@@ -6159,4 +6180,978 @@ func TestWaitingExecWiredThroughCustomBackendUnwrapperAndACPActiveTurn(t *testin
 			t.Fatalf("final attention_state = %q, want idle", state)
 		}
 	})
+}
+
+// TestReconcileStaleRunningSessions verifies 4-plane runtime attention reconciliation
+// (SessionCoordinator.ActiveDispatch, WorkerManager.HasActiveTurn,
+// ExecutionBackend.HasActiveSessionExec, and active SQLite flow_nodes), grace window
+// protection, prompt_queue drain, and S9 zero-side-effect guarantees.
+func TestReconcileStaleRunningSessions(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_100_000, 0)
+	fakeClock := config.NewFakeClock(t0)
+
+	activeTurnEntered, activeTurnRelease := make(chan struct{}), make(chan struct{})
+	acpOnlyEntered, acpOnlyRelease := make(chan struct{}), make(chan struct{})
+	drainedPromptCh := make(chan string, 1)
+	syncArmedCh, detachedCh := make(chan string, 1), make(chan string, 1)
+	completedCh := make(chan gate.ExecOutcome, 1)
+	var releaseActiveOnce, releaseACPOnlyOnce sync.Once
+	releaseActive := func() { releaseActiveOnce.Do(func() { close(activeTurnRelease) }) }
+	releaseACPOnly := func() { releaseACPOnlyOnce.Do(func() { close(acpOnlyRelease) }) }
+	defer releaseActive()
+	defer releaseACPOnly()
+
+	drv := &flexStubDriver{
+		onPrompt: func(ctx context.Context, _ string, blocks []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
+			text := blocksText(blocks)
+			switch {
+			case strings.Contains(text, "HOLD_ACTIVE_DISPATCH"):
+				close(activeTurnEntered)
+				select {
+				case <-activeTurnRelease:
+				case <-ctx.Done():
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "active-done"}, nil
+			case strings.Contains(text, "HOLD_ACP_ONLY_TURN"):
+				close(acpOnlyEntered)
+				select {
+				case <-acpOnlyRelease:
+				case <-ctx.Done():
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "acp-only-done"}, nil
+			case strings.Contains(text, "Q_DRAINED_BY_RECONCILER"):
+				drainedPromptCh <- text
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "drained-ok"}, nil
+			default:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+			}
+		},
+	}
+
+	var localExec *gate.LocalExecutor
+	h := newDispatchHarness(t, dispatchHarnessOpts{
+		driver: drv,
+		clock:  fakeClock,
+		backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+			localExec = gate.NewLocalExecutor(
+				config.ExecutionConfig{LightConcurrency: 2, HeavyConcurrency: 1, QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30},
+				gate.WithLocalClock(fakeClock), gate.WithLocalStore(store), gate.WithLocalEventBus(bus),
+				gate.WithLocalHooks(gate.ExecutorHooks{
+					OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+					OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+					OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+				}),
+			)
+			return &unwrappingTestBackend{children: []gate.ExecutionBackend{localExec}}
+		},
+	})
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := localExec.Shutdown(shutCtx); serr != nil {
+			t.Errorf("localExec.Shutdown: %v", serr)
+		}
+	})
+
+	ctx := context.Background()
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := h.store.Writer().ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	sub := h.bus.Subscribe(64)
+	defer sub.Close()
+
+	// 1. Orphaned 'running' past grace with queued prompt -> healed + drained.
+	orphanRun := h.createSession("orphan running", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`, t0.Unix(), orphanRun.ID)
+	if _, err := h.srv.enqueuePrompt(ctx, orphanRun.ID, "queue", "Q_DRAINED_BY_RECONCILER", nil, t0.Unix()); err != nil {
+		t.Fatalf("enqueue orphanRun: %v", err)
+	}
+
+	// 2. Orphaned 'waiting_exec' with dead lease past grace -> healed + lease NULL.
+	orphanWait := h.createSession("orphan waiting_exec", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'dead-lease-1', turn_count = 1, updated_at = ? WHERE id = ?;`, t0.Unix(), orphanWait.ID)
+
+	// 3. Active dispatch -> protected.
+	activeDisp := h.createSession("active dispatch", "act", false)
+	if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+activeDisp.ID+"/messages", map[string]any{"content": "HOLD_ACTIVE_DISPATCH", "delivery": "send"}); st != http.StatusAccepted {
+		t.Fatalf("send activeDisp status=%d body=%s", st, string(raw))
+	}
+	<-activeTurnEntered
+
+	// 4. Active ACP turn only (no SessionCoordinator.ActiveDispatch) -> protected.
+	acpOnly := h.createSession("acp only turn", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`, t0.Unix(), acpOnly.ID)
+	if err := h.mgr.BindSessionWithMCP(nil, acp.SessionConfig{
+		SessionID: acpOnly.ID, EngineID: "flex-eng", EngineSpec: h.srv.bundle.Engines.Engines["flex-eng"],
+		ModelID: "m-impl", RoleID: config.RoleImplementer, Profile: h.srv.bundle.Profiles["test-prof"],
+		WorktreePath: h.repoDir, Mode: "act",
+	}); err != nil {
+		t.Fatalf("bind acpOnly: %v", err)
+	}
+	acpOnlyDone := make(chan error, 1)
+	go func() {
+		_, rerr := h.mgr.RunTurn(context.Background(), acp.TurnRequest{SessionID: acpOnly.ID, TurnSeq: 1, UserPrompt: "HOLD_ACP_ONLY_TURN"})
+		acpOnlyDone <- rerr
+	}()
+	<-acpOnlyEntered
+
+	// 5. Live LocalExecutor job behind unwrappingTestBackend -> protected.
+	liveExec := h.createSession("live local exec", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`, t0.Unix(), liveExec.ID)
+	fifoPath := detachLocalExecFIFO(t, h, localExec, fakeClock, syncArmedCh, detachedCh, liveExec.ID, "reconcile-live.fifo")
+	mustExec(`UPDATE sessions SET updated_at = ? WHERE id = ?;`, t0.Unix(), liveExec.ID)
+
+	// 6. Active vs terminal flow workers.
+	flowActive := h.createSession("flow active worker", "act", false)
+	flowDone := h.createSession("flow done worker", "act", false)
+	mustExec(`INSERT INTO flow_runs(id, origin_session_id, title, status, created_at) VALUES ('run-rec-1', ?, 'rec run', 'running', ?);`, orphanRun.ID, t0.Unix())
+	mustExec(`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, worker_session_id, status, updated_at)
+		VALUES ('fn-active', 'run-rec-1', 1, 'agent', 'active node', ?, 'running', ?), ('fn-done', 'run-rec-1', 1, 'agent', 'done node', ?, 'done', ?);`,
+		flowActive.ID, t0.Unix(), flowDone.ID, t0.Unix())
+	mustExec(`UPDATE sessions SET source = 'flow', flow_node_id = 'fn-active', attention_state = 'running', updated_at = ? WHERE id = ?;`, t0.Unix(), flowActive.ID)
+	mustExec(`UPDATE sessions SET source = 'flow', flow_node_id = 'fn-done', attention_state = 'running', updated_at = ? WHERE id = ?;`, t0.Unix(), flowDone.ID)
+
+	// 7. Within-grace session (now - 5s < 15s grace) -> protected.
+	withinGrace := h.createSession("within grace", "act", false)
+	fakeClock.Advance(20 * time.Second)
+	mustExec(`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`, fakeClock.Now().Unix()-5, withinGrace.ID)
+
+	recovered, err := h.srv.ReconcileStaleRunningSessions(ctx, 15*time.Second)
+	if err != nil {
+		t.Fatalf("ReconcileStaleRunningSessions: %v", err)
+	}
+	if recovered != 3 {
+		t.Fatalf("recovered = %d, want 3 (orphanRun, orphanWait, flowDone)", recovered)
+	}
+	select {
+	case got := <-drainedPromptCh:
+		if !strings.Contains(got, "Q_DRAINED_BY_RECONCILER") {
+			t.Fatalf("drained prompt = %q, want Q_DRAINED_BY_RECONCILER", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("orphanRun queued prompt was not drained after reconciliation")
+	}
+	if got := h.queryAttentionState(orphanWait.ID); got != "idle" {
+		t.Fatalf("orphanWait attention_state = %q, want idle", got)
+	}
+	var waitLease sql.NullString
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT execution_lease_id FROM sessions WHERE id = ?;`, orphanWait.ID).Scan(&waitLease); err != nil {
+		t.Fatalf("query orphanWait lease: %v", err)
+	}
+	if waitLease.Valid {
+		t.Fatalf("orphanWait execution_lease_id = %q, want NULL", waitLease.String)
+	}
+	if got := h.queryAttentionState(flowDone.ID); got != "idle" {
+		t.Fatalf("flowDone attention_state = %q, want idle", got)
+	}
+	for name, sid := range map[string]string{
+		"activeDisp": activeDisp.ID, "acpOnly": acpOnly.ID, "flowActive": flowActive.ID, "withinGrace": withinGrace.ID,
+	} {
+		if got := h.queryAttentionState(sid); got != "running" {
+			t.Fatalf("protected session %s attention_state = %q, want running", name, got)
+		}
+	}
+	if got := h.queryAttentionState(liveExec.ID); got != "waiting_exec" {
+		t.Fatalf("liveExec attention_state = %q, want waiting_exec", got)
+	}
+	reconciledIDs := map[string]bool{}
+	deadline := time.After(5 * time.Second)
+	for len(reconciledIDs) < 3 {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"reconciled_idle"`) {
+				reconciledIDs[ev.SessionID] = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out collecting reconciled_idle events, got %v", reconciledIDs)
+		}
+	}
+	if !reconciledIDs[orphanRun.ID] || !reconciledIDs[orphanWait.ID] || !reconciledIDs[flowDone.ID] {
+		t.Fatalf("reconciled_idle IDs = %v, want {%s, %s, %s}", reconciledIDs, orphanRun.ID, orphanWait.ID, flowDone.ID)
+	}
+
+	releaseActive()
+	releaseACPOnly()
+	wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open fifo writer: %v", err)
+	}
+	if cerr := wf.Close(); cerr != nil {
+		t.Fatalf("close fifo writer: %v", cerr)
+	}
+	<-completedCh
+	if rerr := <-acpOnlyDone; rerr != nil {
+		t.Fatalf("acpOnly RunTurn: %v", rerr)
+	}
+	h.srv.bgWG.Wait()
+}
+
+// TestStartAttentionReconcilerFakeClockPeriodicSweep verifies that StartAttentionReconciler
+// drives ReconcileStaleRunningSessions periodically via the injected FakeClock (zero
+// time.Sleep), ignores non-positive intervals, and terminates cleanly on context cancellation.
+func TestStartAttentionReconcilerFakeClockPeriodicSweep(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_200_000, 0)
+	fakeClock := config.NewFakeClock(t0)
+	h := newDispatchHarness(t, dispatchHarnessOpts{clock: fakeClock})
+	ctx := context.Background()
+
+	// Non-positive interval is a safe no-op.
+	h.srv.StartAttentionReconciler(ctx, 0, 15*time.Second)
+	h.srv.StartAttentionReconciler(ctx, -time.Second, 15*time.Second)
+
+	sub := h.bus.Subscribe(64)
+	defer sub.Close()
+
+	s1 := h.createSession("periodic orphan 1", "act", false)
+	if _, err := h.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`,
+		t0.Unix(), s1.ID,
+	); err != nil {
+		t.Fatalf("seed s1: %v", err)
+	}
+
+	recCtx, recCancel := context.WithCancel(ctx)
+	defer recCancel()
+	h.srv.StartAttentionReconciler(recCtx, 30*time.Second, 15*time.Second)
+
+	// First tick at +30s heals s1 (age 30s >= 15s grace).
+	fakeClock.Advance(30 * time.Second)
+	waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+		return ev.SessionID == s1.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"reconciled_idle"`)
+	})
+	if got := h.queryAttentionState(s1.ID); got != "idle" {
+		t.Fatalf("s1 attention_state after 1st tick = %q, want idle", got)
+	}
+
+	// Seed s2 at t0+30s; advance 30s more -> healed on 2nd tick.
+	s2 := h.createSession("periodic orphan 2", "act", false)
+	if _, err := h.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'dead-lease-2', turn_count = 1, updated_at = ? WHERE id = ?;`,
+		fakeClock.Now().Unix(), s2.ID,
+	); err != nil {
+		t.Fatalf("seed s2: %v", err)
+	}
+	fakeClock.Advance(30 * time.Second)
+	waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+		return ev.SessionID == s2.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"reconciled_idle"`)
+	})
+	if got := h.queryAttentionState(s2.ID); got != "idle" {
+		t.Fatalf("s2 attention_state after 2nd tick = %q, want idle", got)
+	}
+	var lease sql.NullString
+	if err := h.store.Reader().QueryRowContext(ctx, `SELECT execution_lease_id FROM sessions WHERE id = ?;`, s2.ID).Scan(&lease); err != nil {
+		t.Fatalf("query s2 lease: %v", err)
+	}
+	if lease.Valid {
+		t.Fatalf("s2 execution_lease_id = %q, want NULL", lease.String)
+	}
+
+	recCancel()
+	h.srv.bgWG.Wait()
+}
+
+// TestExecAttentionSQLWithRetryAndOrphanedWaitingExecCleanup verifies SQLite busy retry
+// semantics, pre-spawn cancel cleanup, and orphaned waiting_exec defer cleanup on both
+// normal turn exit (with prompt_queue drain) and canceled turn exit (preserving queue).
+func TestExecAttentionSQLWithRetryAndOrphanedWaitingExecCleanup(t *testing.T) {
+	t.Run("sqlite_busy_retries_then_succeeds_and_non_busy_fails_fast", func(t *testing.T) {
+		fakeClock := config.NewFakeClock(time.Unix(1_700_300_000, 0))
+		h := newDispatchHarness(t, dispatchHarnessOpts{clock: fakeClock})
+
+		attempts := 0
+		done := make(chan error, 1)
+		go func() {
+			_, err := h.srv.execAttentionSQLWithRetry(context.Background(), func(context.Context) (sql.Result, error) {
+				attempts++
+				if attempts < 4 {
+					return nil, errors.New("database is locked (5) (SQLITE_BUSY)")
+				}
+				return nil, nil
+			})
+			done <- err
+		}()
+
+		// Advance FakeClock deterministically until retry goroutine finishes.
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("execAttentionSQLWithRetry busy retry error: %v", err)
+				}
+				if attempts != 4 {
+					t.Fatalf("attempts = %d, want 4", attempts)
+				}
+				goto nonBusy
+			default:
+				fakeClock.Advance(attentionSQLRetryDelay)
+				runtime.Gosched()
+			}
+		}
+
+	nonBusy:
+		nonBusyAttempts := 0
+		wantErr := errors.New("constraint failed")
+		_, gotErr := h.srv.execAttentionSQLWithRetry(context.Background(), func(context.Context) (sql.Result, error) {
+			nonBusyAttempts++
+			return nil, wantErr
+		})
+		if !errors.Is(gotErr, wantErr) || nonBusyAttempts != 1 {
+			t.Fatalf("non-busy result = (%v, attempts=%d), want (%v, 1)", gotErr, nonBusyAttempts, wantErr)
+		}
+	})
+
+	t.Run("orphaned_waiting_exec_normal_exit_resets_idle_and_drains_queue", func(t *testing.T) {
+		turn1Entered, turn1Release := make(chan struct{}), make(chan struct{})
+		turn2PromptCh := make(chan string, 1)
+		var releaseOnce sync.Once
+		releaseTurn1 := func() { releaseOnce.Do(func() { close(turn1Release) }) }
+		defer releaseTurn1()
+
+		drv := &flexStubDriver{
+			onPrompt: func(ctx context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				text := blocksText(blocks)
+				if callNum == 1 {
+					close(turn1Entered)
+					select {
+					case <-turn1Release:
+					case <-ctx.Done():
+						return acp.SessionPromptResult{}, ctx.Err()
+					}
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "t1-done"}, nil
+				}
+				turn2PromptCh <- text
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "t2-done"}, nil
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{driver: drv})
+		sess := h.createSession("orphaned waiting_exec normal", "act", false)
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+
+		if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{"content": "turn 1", "delivery": "send"}); st != http.StatusAccepted {
+			t.Fatalf("send turn1 status=%d body=%s", st, string(raw))
+		}
+		<-turn1Entered
+
+		// Simulate a detached lease whose execution already vanished from backend (orphaned).
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'orphaned-lease-normal' WHERE id = ?;`,
+			sess.ID,
+		); err != nil {
+			t.Fatalf("set orphaned waiting_exec: %v", err)
+		}
+		if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{"content": "Q_AFTER_ORPHAN_WAITING_EXEC", "delivery": "queue"}); st != http.StatusAccepted {
+			t.Fatalf("queue Q status=%d body=%s", st, string(raw))
+		}
+
+		releaseTurn1()
+		select {
+		case got := <-turn2PromptCh:
+			if !strings.Contains(got, "Q_AFTER_ORPHAN_WAITING_EXEC") {
+				t.Fatalf("Turn 2 prompt = %q, want Q_AFTER_ORPHAN_WAITING_EXEC", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("queued prompt was not drained after orphaned waiting_exec defer cleanup")
+		}
+		h.srv.bgWG.Wait()
+
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"turn_idle"`)
+		})
+		if got := h.queryAttentionState(sess.ID); got != "idle" {
+			t.Fatalf("final attention_state = %q, want idle", got)
+		}
+		var lease sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(), `SELECT execution_lease_id FROM sessions WHERE id = ?;`, sess.ID).Scan(&lease); err != nil {
+			t.Fatalf("query lease: %v", err)
+		}
+		if lease.Valid {
+			t.Fatalf("execution_lease_id = %q, want NULL", lease.String)
+		}
+	})
+
+	t.Run("orphaned_waiting_exec_canceled_exit_resets_idle_and_preserves_queue", func(t *testing.T) {
+		turn1Entered := make(chan struct{})
+		drv := &flexStubDriver{
+			onPrompt: func(ctx context.Context, _ string, _ []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
+				close(turn1Entered)
+				<-ctx.Done()
+				return acp.SessionPromptResult{}, ctx.Err()
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{driver: drv})
+		sess := h.createSession("orphaned waiting_exec canceled", "act", false)
+
+		if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{"content": "turn 1 cancel", "delivery": "send"}); st != http.StatusAccepted {
+			t.Fatalf("send turn1 status=%d body=%s", st, string(raw))
+		}
+		<-turn1Entered
+
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'orphaned-lease-cancel' WHERE id = ?;`,
+			sess.ID,
+		); err != nil {
+			t.Fatalf("set orphaned waiting_exec: %v", err)
+		}
+		if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{"content": "PRESERVED_ON_CANCEL", "delivery": "queue"}); st != http.StatusAccepted {
+			t.Fatalf("queue status=%d body=%s", st, string(raw))
+		}
+
+		// Cancel active dispatch directly (non-stoppedByCaller) to exercise Defer #3/#1 cleanup.
+		d := h.srv.coordinator().ActiveDispatch(sess.ID)
+		if d == nil {
+			t.Fatal("expected active dispatch")
+		}
+		d.cancel()
+		h.srv.bgWG.Wait()
+
+		if got := h.queryAttentionState(sess.ID); got != "idle" {
+			t.Fatalf("attention_state after canceled orphaned waiting_exec = %q, want idle", got)
+		}
+		var lease sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(), `SELECT execution_lease_id FROM sessions WHERE id = ?;`, sess.ID).Scan(&lease); err != nil {
+			t.Fatalf("query lease: %v", err)
+		}
+		if lease.Valid {
+			t.Fatalf("execution_lease_id = %q, want NULL", lease.String)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "PRESERVED_ON_CANCEL" {
+			t.Fatalf("prompt_queue after cancel = %v, want [PRESERVED_ON_CANCEL]", q)
+		}
+	})
+
+	t.Run("pre_spawn_cancel_resets_running_to_idle_and_emits_turn_idle", func(t *testing.T) {
+		h := newDispatchHarness(t, dispatchHarnessOpts{})
+		sess := h.createSession("pre-spawn cancel", "act", false)
+		sub := h.bus.Subscribe(32)
+		defer sub.Close()
+
+		hookFn := func(sid string) {
+			if sid == sess.ID {
+				if d := h.srv.coordinator().ActiveDispatch(sid); d != nil {
+					d.cancel()
+				}
+			}
+		}
+		preSpawnTurnHook.Store(&hookFn)
+		t.Cleanup(func() { preSpawnTurnHook.Store(nil) })
+
+		if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "canceled before spawn", "delivery": "send",
+		}); st != http.StatusAccepted {
+			t.Fatalf("send status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if got := h.queryAttentionState(sess.ID); got != "idle" {
+			t.Fatalf("attention_state after pre-spawn cancel = %q, want idle", got)
+		}
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"turn_idle"`)
+		})
+	})
+
+	t.Run("reconcile_cas_mismatch_zero_side_effects", func(t *testing.T) {
+		t0 := time.Unix(1_700_400_000, 0)
+		fakeClock := config.NewFakeClock(t0)
+		h := newDispatchHarness(t, dispatchHarnessOpts{clock: fakeClock})
+		ctx := context.Background()
+		sess := h.createSession("reconcile cas mismatch", "act", false)
+		if _, err := h.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`,
+			t0.Unix(), sess.ID,
+		); err != nil {
+			t.Fatalf("seed sess: %v", err)
+		}
+		fakeClock.Advance(30 * time.Second)
+
+		sub := h.bus.Subscribe(32)
+		defer sub.Close()
+
+		// Hold transition lock so ReconcileStaleRunningSessions reads turn_count=1 then waits,
+		// while a concurrent turn advances turn_count=2 before the 4-tuple CAS executes.
+		release := h.srv.acquireSessionTransition(sess.ID)
+		type recResult struct {
+			n   int
+			err error
+		}
+		doneCh := make(chan recResult, 1)
+		go func() {
+			n, err := h.srv.ReconcileStaleRunningSessions(ctx, 15*time.Second)
+			doneCh <- recResult{n: n, err: err}
+		}()
+
+		// Wait until ReconcileStaleRunningSessions has queued on the session guard.
+		for {
+			h.srv.coordinator().mu.Lock()
+			g := h.srv.coordinator().guards[sess.ID]
+			refs := 0
+			if g != nil {
+				refs = g.refs
+			}
+			h.srv.coordinator().mu.Unlock()
+			if refs >= 2 {
+				break
+			}
+			runtime.Gosched()
+		}
+		if _, err := h.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET turn_count = 2, updated_at = ? WHERE id = ?;`,
+			fakeClock.Now().Unix(), sess.ID,
+		); err != nil {
+			release()
+			t.Fatalf("advance turn_count: %v", err)
+		}
+		release()
+
+		res := <-doneCh
+		if res.err != nil {
+			t.Fatalf("ReconcileStaleRunningSessions: %v", res.err)
+		}
+		if res.n != 0 {
+			t.Fatalf("recovered = %d, want 0 on CAS mismatch (S9)", res.n)
+		}
+		if got := h.queryAttentionState(sess.ID); got != "running" {
+			t.Fatalf("attention_state after CAS mismatch = %q, want running", got)
+		}
+		select {
+		case ev := <-sub.C():
+			if ev.SessionID == sess.ID && strings.Contains(ev.Payload, `"reconciled_idle"`) {
+				t.Fatalf("unexpected reconciled_idle event on CAS mismatch: %+v", ev)
+			}
+		default:
+		}
+	})
+}
+
+type stubActiveLeaseBackend struct {
+	mu     sync.RWMutex
+	active map[string]string // leaseID -> sessionID
+	onStop func(sessionID string)
+}
+
+func (b *stubActiveLeaseBackend) SubmitOrRun(context.Context, gate.ExecRequest) (gate.ExecOutcome, error) {
+	return gate.ExecOutcome{Status: gate.ExecStatusPassed}, nil
+}
+
+func (b *stubActiveLeaseBackend) StopSession(_ context.Context, sessionID string) error {
+	if b.onStop != nil {
+		b.onStop(sessionID)
+	}
+	return nil
+}
+
+func (b *stubActiveLeaseBackend) HasActiveSessionExec(sessionID, leaseID string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if leaseID != "" {
+		sid, ok := b.active[leaseID]
+		return ok && (sessionID == "" || sid == sessionID)
+	}
+	for _, sid := range b.active {
+		if sid == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// TestReconcileStaleRunningSessionsLeaseCASAndClearsACPRefs verifies that
+// ReconcileStaleRunningSessions checks session-wide active executions (protecting a session
+// whose DB lease is stale while another lease is active), enforces the 5-tuple lease CAS
+// with zero side effects on lease swap (S9), and clears acp_session_ref and
+// frozen_prefix_sha256 when recovering confirmed orphans.
+func TestReconcileStaleRunningSessionsLeaseCASAndClearsACPRefs(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_500_000, 0)
+	fakeClock := config.NewFakeClock(t0)
+	stubBackend := &stubActiveLeaseBackend{
+		active: map[string]string{},
+	}
+	h := newDispatchHarness(t, dispatchHarnessOpts{
+		clock: fakeClock,
+		backendFactory: func(*db.Store, *notify.EventBus) gate.ExecutionBackend {
+			return stubBackend
+		},
+	})
+	ctx := context.Background()
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := h.store.Writer().ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	querySessionRefs := func(sid string) (state string, lease, acpRef, prefix sql.NullString) {
+		t.Helper()
+		if err := h.store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sid,
+		).Scan(&state, &lease, &acpRef, &prefix); err != nil {
+			t.Fatalf("query refs %s: %v", sid, err)
+		}
+		return state, lease, acpRef, prefix
+	}
+
+	// 1. Stale DB lease while another job runs for the same session -> 0 recovered (S9).
+	sessOtherLease := h.createSession("other lease active", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'stale-lease', acp_session_ref = 'acp-keep', frozen_prefix_sha256 = 'sha-keep', turn_count = 1, updated_at = ? WHERE id = ?;`,
+		t0.Unix(), sessOtherLease.ID)
+	stubBackend.mu.Lock()
+	stubBackend.active["live-other-lease"] = sessOtherLease.ID
+	stubBackend.mu.Unlock()
+
+	fakeClock.Advance(30 * time.Second)
+	sub := h.bus.Subscribe(32)
+	defer sub.Close()
+
+	n, err := h.srv.ReconcileStaleRunningSessions(ctx, 15*time.Second)
+	if err != nil {
+		t.Fatalf("ReconcileStaleRunningSessions (other lease): %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("recovered = %d, want 0 when another lease is active for same session (S9)", n)
+	}
+	st, lease, acpRef, prefix := querySessionRefs(sessOtherLease.ID)
+	if st != "waiting_exec" || lease.String != "stale-lease" || acpRef.String != "acp-keep" || prefix.String != "sha-keep" {
+		t.Fatalf("sessOtherLease mutated = (%q, %v, %v, %v)", st, lease, acpRef, prefix)
+	}
+	select {
+	case ev := <-sub.C():
+		if ev.SessionID == sessOtherLease.ID && strings.Contains(ev.Payload, `"reconciled_idle"`) {
+			t.Fatalf("unexpected reconciled_idle event for protected session: %+v", ev)
+		}
+	default:
+	}
+
+	// 2. 5-tuple CAS mismatch when execution_lease_id changes under identical updated_at/turn_count -> 0 recovered (S9).
+	sessLeaseSwap := h.createSession("lease swap cas", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'lease-old', acp_session_ref = 'acp-swap', frozen_prefix_sha256 = 'sha-swap', turn_count = 1, updated_at = ? WHERE id = ?;`,
+		t0.Unix(), sessLeaseSwap.ID)
+	release := h.srv.acquireSessionTransition(sessLeaseSwap.ID)
+	type recRes struct {
+		n   int
+		err error
+	}
+	doneCh := make(chan recRes, 1)
+	go func() {
+		rn, rerr := h.srv.ReconcileStaleRunningSessions(ctx, 15*time.Second)
+		doneCh <- recRes{n: rn, err: rerr}
+	}()
+	for {
+		h.srv.coordinator().mu.Lock()
+		g := h.srv.coordinator().guards[sessLeaseSwap.ID]
+		refs := 0
+		if g != nil {
+			refs = g.refs
+		}
+		h.srv.coordinator().mu.Unlock()
+		if refs >= 2 {
+			break
+		}
+		runtime.Gosched()
+	}
+	mustExec(`UPDATE sessions SET execution_lease_id = 'lease-new' WHERE id = ?;`, sessLeaseSwap.ID)
+	release()
+	res := <-doneCh
+	if res.err != nil {
+		t.Fatalf("ReconcileStaleRunningSessions (lease swap): %v", res.err)
+	}
+	if res.n != 0 {
+		t.Fatalf("recovered = %d, want 0 on 5-tuple lease CAS mismatch (S9)", res.n)
+	}
+	st, lease, acpRef, prefix = querySessionRefs(sessLeaseSwap.ID)
+	if st != "waiting_exec" || lease.String != "lease-new" || acpRef.String != "acp-swap" || prefix.String != "sha-swap" {
+		t.Fatalf("sessLeaseSwap mutated = (%q, %v, %v, %v)", st, lease, acpRef, prefix)
+	}
+
+	// 3. Confirmed orphan clears execution_lease_id, acp_session_ref, and frozen_prefix_sha256.
+	sessOrphan := h.createSession("orphan clears acp refs", "act", false)
+	mustExec(`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'dead-lease', acp_session_ref = 'acp-stale', frozen_prefix_sha256 = 'sha-stale', turn_count = 1, updated_at = ? WHERE id = ?;`,
+		t0.Unix(), sessOrphan.ID)
+	// Remove sessLeaseSwap from waiting_exec so only sessOrphan is recovered.
+	mustExec(`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL WHERE id = ?;`, sessLeaseSwap.ID)
+
+	n, err = h.srv.ReconcileStaleRunningSessions(ctx, 15*time.Second)
+	if err != nil {
+		t.Fatalf("ReconcileStaleRunningSessions (orphan): %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("recovered = %d, want 1", n)
+	}
+	st, lease, acpRef, prefix = querySessionRefs(sessOrphan.ID)
+	if st != "idle" || lease.Valid || acpRef.Valid || prefix.Valid {
+		t.Fatalf("sessOrphan after recovery = (state=%q, lease=%v, acpRef=%v, prefix=%v), want (idle, NULL, NULL, NULL)",
+			st, lease, acpRef, prefix)
+	}
+}
+
+// TestStartAttentionReconcilerPropagatesBgCtxCancel verifies that Server shutdown (s.bgCtx
+// cancellation) propagates immediately into an in-progress ReconcileStaleRunningSessions
+// call even when StartAttentionReconciler was passed context.Background().
+func TestStartAttentionReconcilerPropagatesBgCtxCancel(t *testing.T) {
+	t.Parallel()
+	t0 := time.Unix(1_700_510_000, 0)
+	fakeClock := config.NewFakeClock(t0)
+	var (
+		errMu   sync.Mutex
+		repErrs []error
+	)
+	h := newDispatchHarness(t, dispatchHarnessOpts{
+		clock: fakeClock,
+		onError: func(err error) {
+			errMu.Lock()
+			repErrs = append(repErrs, err)
+			errMu.Unlock()
+		},
+	})
+	ctx := context.Background()
+	sess := h.createSession("reconciler bgCtx cancel", "act", false)
+	if _, err := h.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'running', turn_count = 1, updated_at = ? WHERE id = ?;`,
+		t0.Unix(), sess.ID,
+	); err != nil {
+		t.Fatalf("seed sess: %v", err)
+	}
+
+	release := h.srv.acquireSessionTransition(sess.ID)
+	defer release()
+
+	h.srv.StartAttentionReconciler(context.Background(), 30*time.Second, 15*time.Second)
+	fakeClock.Advance(30 * time.Second)
+
+	// Wait until the reconciler is blocked inside WithTransition waiting on sess.ID.
+	for {
+		h.srv.coordinator().mu.Lock()
+		g := h.srv.coordinator().guards[sess.ID]
+		refs := 0
+		if g != nil {
+			refs = g.refs
+		}
+		h.srv.coordinator().mu.Unlock()
+		if refs >= 2 {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	// Cancel server background context while the transition guard is still held:
+	// StartAttentionReconciler must propagate cancellation into WithTransition and exit.
+	h.srv.bgCancel()
+	waitDone := make(chan struct{})
+	go func() {
+		h.srv.bgWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartAttentionReconciler did not exit after s.bgCtx cancellation while blocked in WithTransition")
+	}
+	release()
+
+	if got := h.queryAttentionState(sess.ID); got != "running" {
+		t.Fatalf("attention_state after bgCtx cancel = %q, want untouched running (S9)", got)
+	}
+	errMu.Lock()
+	gotErrs := append([]error(nil), repErrs...)
+	errMu.Unlock()
+	if len(gotErrs) != 0 {
+		t.Fatalf("reported errors on bgCtx cancel = %v, want 0", gotErrs)
+	}
+}
+
+// TestSessionCoordinatorCanceledContextDeterministic verifies that WithTransition and
+// LockSessionMutationContext deterministically reject an already-canceled context even when
+// the semaphore slot is uncontended.
+func TestSessionCoordinatorCanceledContextDeterministic(t *testing.T) {
+	t.Parallel()
+	c := newSessionCoordinator()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	fnCalls := 0
+	for i := 0; i < 32; i++ {
+		if err := c.WithTransition(canceledCtx, "sess-canceled", func(context.Context) error {
+			fnCalls++
+			return nil
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("iter %d WithTransition(canceled) = %v, want context.Canceled", i, err)
+		}
+		if rel, err := c.LockSessionMutationContext(canceledCtx, "sess-canceled"); !errors.Is(err, context.Canceled) || rel != nil {
+			if rel != nil {
+				rel()
+			}
+			t.Fatalf("iter %d LockSessionMutationContext(canceled) = (%v, %v), want (nil, context.Canceled)", i, rel != nil, err)
+		}
+	}
+	if fnCalls != 0 {
+		t.Fatalf("WithTransition fn calls = %d, want 0 (S9)", fnCalls)
+	}
+	if got := c.TransitionGuardCount(); got != 0 {
+		t.Fatalf("TransitionGuardCount = %d, want 0", got)
+	}
+	if got := c.MutationGuardCount(); got != 0 {
+		t.Fatalf("MutationGuardCount = %d, want 0", got)
+	}
+}
+
+// TestPreSpawnEarlyReturnOrderingAndSuccessorGuard verifies that dispatchTurnAsync's
+// pre-spawn cancellation path calls finishActiveDispatch before the DB idle UPDATE and does
+// not clobber a successor dispatch that already took ownership of the session.
+func TestPreSpawnEarlyReturnOrderingAndSuccessorGuard(t *testing.T) {
+	// Not t.Parallel(): modifies package-global preSpawnTurnHook.
+	t.Run("finishes_dispatch_before_turn_idle_publish", func(t *testing.T) {
+		h := newDispatchHarness(t, dispatchHarnessOpts{})
+		sess := h.createSession("pre-spawn ordering", "act", false)
+		sub := h.bus.Subscribe(32)
+		defer sub.Close()
+
+		activeOnTurnIdle := make(chan bool, 1)
+		go func() {
+			for ev := range sub.C() {
+				if ev.SessionID == sess.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"turn_idle"`) {
+					activeOnTurnIdle <- h.srv.hasActiveDispatch(sess.ID)
+					return
+				}
+			}
+		}()
+
+		hookFn := func(sid string) {
+			if sid == sess.ID {
+				if d := h.srv.coordinator().ActiveDispatch(sid); d != nil {
+					d.cancel()
+				}
+			}
+		}
+		preSpawnTurnHook.Store(&hookFn)
+		t.Cleanup(func() { preSpawnTurnHook.Store(nil) })
+
+		if st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "pre-spawn cancel ordering", "delivery": "send",
+		}); st != http.StatusAccepted {
+			t.Fatalf("send status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		select {
+		case wasActive := <-activeOnTurnIdle:
+			if wasActive {
+				t.Fatal("hasActiveDispatch was still true when turn_idle published")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for turn_idle event")
+		}
+		if got := h.queryAttentionState(sess.ID); got != "idle" {
+			t.Fatalf("attention_state = %q, want idle", got)
+		}
+	})
+
+	t.Run("does_not_clobber_successor_dispatch", func(t *testing.T) {
+		h := newDispatchHarness(t, dispatchHarnessOpts{})
+		sess := h.createSession("pre-spawn successor guard", "act", false)
+		ctx := context.Background()
+		if _, err := h.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_state = 'running', turn_count = 1 WHERE id = ?;`, sess.ID,
+		); err != nil {
+			t.Fatalf("seed running: %v", err)
+		}
+		row, err := h.srv.loadSessionRow(ctx, sess.ID)
+		if err != nil {
+			t.Fatalf("loadSessionRow: %v", err)
+		}
+
+		sub := h.bus.Subscribe(32)
+		defer sub.Close()
+
+		var succ *activeDispatch
+		hookFn := func(sid string) {
+			if sid == sess.ID {
+				// Registering a successor cancels the older dispatch's turnCtx and installs succ.
+				_, succ = h.srv.registerActiveDispatch(sid)
+			}
+		}
+		preSpawnTurnHook.Store(&hookFn)
+		t.Cleanup(func() { preSpawnTurnHook.Store(nil) })
+
+		h.srv.dispatchTurnAsync(row, "superseded prompt", nil)
+		defer func() {
+			if succ != nil {
+				h.srv.finishActiveDispatch(sess.ID, succ)
+			}
+		}()
+
+		if succ == nil {
+			t.Fatal("preSpawnTurnHook did not install successor dispatch")
+		}
+		if got := h.srv.coordinator().ActiveDispatch(sess.ID); got != succ {
+			t.Fatalf("ActiveDispatch = %p, want successor %p", got, succ)
+		}
+		if got := h.queryAttentionState(sess.ID); got != "running" {
+			t.Fatalf("attention_state = %q, want running (must not clobber successor)", got)
+		}
+		select {
+		case ev := <-sub.C():
+			if ev.SessionID == sess.ID && strings.Contains(ev.Payload, `"turn_idle"`) {
+				t.Fatalf("unexpected turn_idle event when successor dispatch owns session: %+v", ev)
+			}
+		default:
+		}
+	})
+}
+
+// TestHandleStopSessionClearsACPRefWhenWaitingExecRacesToIdle verifies that if a detached
+// executor finishes waiting_exec -> idle during stopSessionResources, handleStopSession
+// still clears stale acp_session_ref and frozen_prefix_sha256 on the idle row.
+func TestHandleStopSessionClearsACPRefWhenWaitingExecRacesToIdle(t *testing.T) {
+	t.Parallel()
+	var h *dispatchHarness
+	stubBackend := &stubActiveLeaseBackend{
+		active: map[string]string{},
+		onStop: func(sessionID string) {
+			// Simulate detached LocalExecutor racing waiting_exec -> idle without clearing ACP refs.
+			if _, err := h.store.Writer().ExecContext(context.Background(),
+				`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL WHERE id = ? AND attention_state = 'waiting_exec';`,
+				sessionID,
+			); err != nil {
+				t.Errorf("simulate waiting_exec -> idle race: %v", err)
+			}
+		},
+	}
+	h = newDispatchHarness(t, dispatchHarnessOpts{
+		backendFactory: func(*db.Store, *notify.EventBus) gate.ExecutionBackend {
+			return stubBackend
+		},
+	})
+	ctx := context.Background()
+	sess := h.createSession("stop race clears acp refs", "act", false)
+	if _, err := h.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'lease-race', acp_session_ref = 'acp-stale', frozen_prefix_sha256 = 'sha-stale' WHERE id = ?;`,
+		sess.ID,
+	); err != nil {
+		t.Fatalf("seed waiting_exec: %v", err)
+	}
+
+	st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST /stop status=%d body=%s", st, string(raw))
+	}
+	var (
+		state  string
+		acpRef sql.NullString
+		prefix sql.NullString
+	)
+	if err := h.store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+	).Scan(&state, &acpRef, &prefix); err != nil {
+		t.Fatalf("query post-stop row: %v", err)
+	}
+	if state != "idle" || acpRef.Valid || prefix.Valid {
+		t.Fatalf("post-stop row = (state=%q, acpRef=%v, prefix=%v), want (idle, NULL, NULL)", state, acpRef, prefix)
+	}
 }
