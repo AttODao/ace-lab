@@ -214,6 +214,7 @@ func querySessionTurnCount(t *testing.T, h *dispatchHarness, sessionID string) i
 }
 
 func TestCompactionAndRewindSerializationWithNextTurnDispatch(t *testing.T) {
+	t.Parallel()
 	t.Run("compact_reset_serializes_next_turn_dispatch_and_preserves_replay", func(t *testing.T) {
 		var (
 			eventMu      sync.Mutex
@@ -415,6 +416,7 @@ func TestCompactionAndRewindSerializationWithNextTurnDispatch(t *testing.T) {
 }
 
 func TestStopSessionFastPathNeverBlocksOnResetSessionForReplay(t *testing.T) {
+	t.Parallel()
 	var (
 		gateArmed    atomic.Bool
 		resetEntered = make(chan struct{}, 1)
@@ -519,6 +521,7 @@ func TestStopSessionFastPathNeverBlocksOnResetSessionForReplay(t *testing.T) {
 }
 
 func TestOptInCompactionTimeoutBoundsStage2WhenPositiveAndUnboundedWhenZero(t *testing.T) {
+	t.Parallel()
 	t.Run("default_zero_leaves_stage2_unbounded", func(t *testing.T) {
 		var sawDeadline atomic.Bool
 		drv := &flexStubDriver{
@@ -614,6 +617,7 @@ func TestOptInCompactionTimeoutBoundsStage2WhenPositiveAndUnboundedWhenZero(t *t
 }
 
 func TestIPCStopCheckExplicitFailClosedMode(t *testing.T) {
+	t.Parallel()
 	newStopCheckServer := func(t *testing.T, optsMut func(*Options)) (*Server, string, string) {
 		t.Helper()
 		dir := t.TempDir()

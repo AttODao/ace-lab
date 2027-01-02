@@ -370,6 +370,12 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	}
 	defer clearExecCancel()
 
+	if req.BeforeTurn != nil {
+		if err := req.BeforeTurn(turnCtx, cfg.SessionID); err != nil {
+			return TurnResult{}, err
+		}
+	}
+
 	var (
 		promptPrepared     bool
 		userText           string

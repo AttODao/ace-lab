@@ -131,6 +131,8 @@ type SessionState struct {
 	PlanRecorded          bool
 	EditedFiles           map[string]bool
 	IsFlowWorker          bool
+	FlowRunID             string
+	FlowNodeID            string
 	IsSwarmWorker         bool
 	IsSideSession         bool
 	ParentSessionID       string
@@ -305,6 +307,20 @@ func WithParentContextProvider(p ParentContextProvider) Option {
 		}
 		s.parentContext = p
 		if err := s.registerParentContextTool(); err != nil {
+			s.extraToolErrs = append(s.extraToolErrs, err)
+		}
+	}
+}
+
+// WithPeerMailboxProvider wires the PeerMailboxProvider implementation and
+// registers ace_peer_send and ace_peer_inbox for authenticated Flow workers.
+func WithPeerMailboxProvider(p PeerMailboxProvider) Option {
+	return func(s *Server) {
+		if p == nil {
+			return
+		}
+		s.peerMailbox = p
+		if err := s.registerPeerMailboxTools(); err != nil {
 			s.extraToolErrs = append(s.extraToolErrs, err)
 		}
 	}
@@ -559,6 +575,7 @@ type Server struct {
 	swarm               SwarmController
 	admin               WorkspaceAdminController
 	parentContext       ParentContextProvider
+	peerMailbox         PeerMailboxProvider
 	events              EventPublisher
 	knowledgeOpts       knowledge.LinterOptions
 	knowledgeDir        string
@@ -755,6 +772,31 @@ func (s *Server) parentContextProvider() ParentContextProvider {
 	}
 	s.mu.RLock()
 	p := s.parentContext
+	s.mu.RUnlock()
+	return p
+}
+
+// SetPeerMailboxProvider attaches a PeerMailboxProvider after Server construction
+// and registers ace_peer_send and ace_peer_inbox idempotently.
+func (s *Server) SetPeerMailboxProvider(p PeerMailboxProvider) error {
+	if s == nil {
+		return errors.New("mcp: nil server")
+	}
+	if p == nil {
+		return errors.New("mcp: peer mailbox provider is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.peerMailbox = p
+	return s.registerPeerMailboxTools()
+}
+
+func (s *Server) peerMailboxProvider() PeerMailboxProvider {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	p := s.peerMailbox
 	s.mu.RUnlock()
 	return p
 }

@@ -14,6 +14,7 @@ import (
 )
 
 func TestCompletedReviewSwarmReuseFilters(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const sid = "s-dedup"
 
@@ -226,6 +227,7 @@ func (c *countingSwarmReviewer) RunReviewSwarm(_ context.Context, _ gate.SwarmRe
 // route captures a base-"" worktree delta snapshot and reuses a clean completed review
 // swarm whose fingerprint matches it, so no second review swarm is launched.
 func TestHandleSessionReviewPopulatesDeltaSnapshotAndDedupsStageB2(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	stub := newStubSwarmRuntime(1)
 	swarmRev := &countingSwarmReviewer{}

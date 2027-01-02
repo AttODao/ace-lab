@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const { esc, showToast } = AceLab;
 
   function ico(name, size) {
@@ -611,6 +612,16 @@
     return false;
   }
 
+  /**
+   * @typedef {{ type: 'text', lines: string[] } | { type: 'list', list: MarkdownListNode }} MarkdownListPart
+   * @typedef {{ task: boolean, checked: boolean, indent: number, contentIndent: number, parts: MarkdownListPart[] }} MarkdownListItem
+   * @typedef {{ kind: string, indent: number, start: number, hasTask: boolean, items: MarkdownListItem[] }} MarkdownListNode
+   */
+
+  /**
+   * @param {{ task: boolean, checked: boolean, indent: number, contentIndent: number, text: string }} marker
+   * @returns {MarkdownListItem}
+   */
   function makeListItem(marker) {
     return {
       task: marker.task,

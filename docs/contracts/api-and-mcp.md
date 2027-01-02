@@ -505,6 +505,49 @@ downstream skips on a failed upstream are applied by the Flow engine with the ta
   `conversation_id` / `conversationId` case-insensitively without duplicate-key collapsing so
   nested or duplicate arguments cannot smuggle or target another session.
 
+### Phase 3 Multi-Event Inbound Webhooks, Peer Mailbox & ACE Recipes CLI
+
+- **Multi-provider inbound webhooks (`POST /api/v1/webhooks/{provider}`)** — supports `forgejo`
+  (pre-registered), `github`, `gitlab`, and `generic` via the shared `InboundEventAdapter`
+  abstraction. During daemon startup (`cmd/ace-lab`), `github`, `gitlab`, and `generic` providers
+  are automatically registered whenever `github_webhook_secret_file`, `gitlab_webhook_secret_file`,
+  or `generic_webhook_secret_file` is configured in `config.toml` (missing secret files leave that
+  provider unmounted with `404`). Webhook secret files support leading `~/` expansion and are read
+  fail-closed via `procutil.ReadFileNoFollow` (`O_NOFOLLOW`) with a `64 KiB` cap. Each provider
+  verifies request signatures/tokens before delivery deduplication (`X-Forgejo-Signature` /
+  `X-Gitea-Signature`, `X-Hub-Signature-256`, `X-Gitlab-Token` / `X-Gitlab-Signature-256`,
+  `X-Ace-Signature-256`), reserves delivery IDs atomically in-flight (preventing concurrent
+  duplicate TOCTOU replays), normalizes payloads into `InboundEvent` with sanitized
+  identifiers/URLs/summaries, and namespaces incident job IDs and fingerprints by the route-matched
+  provider with `:`-escaped segments (`forgejo:<repo>:<wf>` or `<provider>:<escRepo>:<escWF>`,
+  preventing colon-separator collisions). All four webhook secret files
+  (`DaemonConfig.InboundWebhookSecretFiles()`) are protected fail-closed by both the Policy Broker
+  (`WithProtectedPaths`) and OS Sandbox (`SandboxPolicy.DeniedReadPaths`), and project root
+  validation refuses roots overlapping any of those secret files.
+- **Flow Creation & Bounded Peer Mailbox (`POST /api/v1/flows`, `ace_peer_send`, `ace_peer_inbox`)** —
+  `POST /api/v1/flows` accepts optional `max_peer_round_trips` (`0..50`; `0` = default `3`,
+  out-of-range rejected fail-closed), persisted on `flow_runs.max_peer_round_trips` (schema v16).
+  `(*daemonFlowAgentRunner).RunAgentNode` invokes `req.BeforeTurn` right after committing the flow
+  worker `sessions` row and before MCP session registration and ACP turn execution so
+  `flow_nodes.worker_session_id` is persisted in SQLite prior to any in-turn `ace_peer_send` or
+  `ace_peer_inbox` call. Peer sends generate monotonic ULIDs inside the SQLite writer transaction,
+  atomically insert both the `flow_mailbox_messages` row and the `peer_mailbox_message` audit event,
+  and reject terminal/non-active runs or nodes fail-closed with zero DB writes.
+- **ACE Recipes CLI (`ace-lab check-config` & `ace-ctl flow run --recipe`)** —
+  `ace-lab check-config` accepts repeatable `--recipes-dir <dir>` and automatically validates any
+  adjacent `.ace/recipes/*.toml` directory next to each `--project-toml`, failing closed with exit
+  `1` on any invalid recipe (unknown TOML keys, invisible Unicode, symlink/FIFO, DAG cycle,
+  `max_peer_round_trips` outside `0..50`, or `{{param}}` interpolation inside `exec` shell
+  `prompt_spec`). `ace-ctl flow run --recipe <name> [--recipes-dir <dir>] [--param k=v ...]
+  [--explain] [--json] [--project <id>] [--addr <url>] [--token-file <path>]` validates `<name>`
+  strictly (`^[a-z0-9][a-z0-9_-]{0,63}$`), resolves `<recipes-dir>/<name>.toml` via `filepath.Rel`
+  containment (supporting `--recipes-dir .`, `./`, and `/` while rejecting symlinks/traversal),
+  loads via `config.LoadRecipeFile`, and materializes single-pass non-recursive `{{param}}`
+  substitutions via `config.MaterializeRecipe`. `--explain` emits a deterministic 0-ACP execution
+  plan (human-readable text or `--json`) with 0 DB writes and 0 network/ACP calls; without
+  `--explain`, `buildRecipeFlowPayload` submits the materialized Flow DAG (`start: true`, including
+  `max_peer_round_trips` when `> 0`) to `POST /api/v1/flows` for headless CI execution.
+
 ### Non-`/api/v1` Surface
 
 | Mux | Pattern | Behavior |
@@ -521,10 +564,10 @@ downstream skips on a failed upstream are applied by the Flow engine with the ta
 
 ## Part B — MCP Tool Registry
 
-Exactly **31** MCP tools are registered unconditionally, and names are listed in strict
+Exactly **33** MCP tools are registered unconditionally, and names are listed in strict
 lexicographical order below. Two further tools (`ace_web_search`, `ace_web_fetch`) are registered in
 the default registry but stay `cond` — neither listed nor dispatchable until
-`[web_search].endpoint` is configured — so the registry holds **33** tools in total; see
+`[web_search].endpoint` is configured — so the registry holds **35** tools in total; see
 [Conditional Web Tools](#conditional-web-tools-cond) below the main table.
 
 Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` = filtered out;
@@ -544,6 +587,8 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
 | `ace_flow_wait` | no | yes | yes | no | yes | no | yes | no |
 | `ace_macro` | no | yes | yes | no | yes | yes | yes | no |
 | `ace_parent_context` | no | no | no | yes | no | no | no | no |
+| `ace_peer_inbox` | no | no | no | no | yes | no | no | no |
+| `ace_peer_send` | no | no | no | no | yes | no | no | no |
 | `ace_project_config_get` | no | yes | no | no | yes | no | yes | no |
 | `ace_project_config_set` | no | yes | no | no | yes | no | yes | no |
 | `ace_project_delete` | no | yes | no | no | yes | no | yes | no |
@@ -573,7 +618,8 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
   `isWorkspaceAdminPreset`-gated tool is absent.
 - **standard** — interactive session with `ToolPreset.Preset = "standard"`, writable edit
   strategy. `ace_swarm_post` / `ace_swarm_board` stay absent because they are swarm-member-only,
-  and `ace_parent_context` stays absent because it is side-session-only.
+  `ace_peer_inbox` / `ace_peer_send` stay absent because they are flow-worker-only, and
+  `ace_parent_context` stays absent because it is side-session-only.
 - **orchestrator** — interactive session with `ToolPreset.Preset = "orchestrator"`, writable edit
   strategy. It is the **`standard` column minus the 7 workspace admin tools**
   (`ace_project_config_get`, `ace_project_config_set`, `ace_project_delete`, `ace_project_list`,
@@ -583,16 +629,20 @@ Legend: `yes` = returned by `tools/list` and dispatchable in that context; `no` 
   `isOrchestratorPreset`; `ace_session_projects_set` stays omitted in `read_only`, `flow_worker`,
   `swarm_worker`, `side_session`, and `ephemeral` contexts, and is refused at runtime in `ask_plan`,
   non-interactive, 3-strike hard-locked, or `ReplanRequired` sessions as well as on cross-session
-  IDOR attempts). Member-only (`ace_swarm_post`, `ace_swarm_board`) and side-session-only
-  (`ace_parent_context`) entries stay absent exactly as in `standard`.
+  IDOR attempts). Member-only (`ace_swarm_post`, `ace_swarm_board`), flow-worker-only
+  (`ace_peer_inbox`, `ace_peer_send`), and side-session-only (`ace_parent_context`) entries stay
+  absent exactly as in `standard`.
 - **side_session** — `effectiveProfileForContext` forces preset `standard` and forces
   `EditStrategy.Mode = read_only` with `BlockShellFileMutation = true`. The allowlist is exactly
   `ace_read`, `ace_search`, `ace_shell`, `ace_parent_context`, `ace_flow_list`, `ace_flow_get`,
   `ace_swarm_list`, `ace_swarm_get`.
 - **flow_worker** — the node profile preset is inherited (normally `standard`). The visibility
   guard removes `ace_swarm_start`, `ace_swarm_wait`, `ace_swarm_get`, `ace_swarm_list`,
-  `ace_swarm_control`, and `ace_session_projects_set`; all other standard tools remain (mutating
-  workspace-admin tools are still refused at runtime by `checkWorkspaceAdminMutation`).
+  `ace_swarm_control`, and `ace_session_projects_set`, and exclusively exposes `ace_peer_send` and
+  `ace_peer_inbox` (whose sender / recipient node identity `(session_id, flow_run_id, flow_node_id)`
+  is derived strictly from the authenticated `SessionState` and verified against
+  `flow_nodes.worker_session_id`); all other standard tools remain (mutating workspace-admin tools
+  are still refused at runtime by `checkWorkspaceAdminMutation`).
 - **swarm_worker** — `effectiveProfileForContext` forces preset `standard`, and the allowlist is
   exactly `ace_read`, `ace_search`, `ace_shell`, `ace_macro`, `ace_swarm_post`, plus
   `ace_swarm_board` only when `SwarmIsolationMode == "shared_board"` or `SwarmBoardReadable` is
@@ -923,10 +973,11 @@ the visibility matrix above are unchanged**.
 ### Preset Profiles (`minimal` / `coding` / `orchestrator` / `standard`)
 
 `ToolPreset.Preset` selects the static schema surface injected into Layer A, so an unrecognized or
-empty preset value falls back to `standard`; presets only filter the interactive listing, so the
-Part B **31 / 33 registered tool counts are unchanged** and the only preset-specific matrix column
-is the `orchestrator` one (Flow/Swarm tools and session-scoped `ace_session_projects_set` gated on
-`isOrchestratorPreset`, remaining 7 workspace admin tools gated on `isWorkspaceAdminPreset`):
+empty preset value falls back to `standard` via `normalizedToolPreset`; presets only filter the
+interactive listing, so the Part B **33 / 35 registered tool counts are unchanged** and the only
+preset-specific matrix column is the `orchestrator` one (Flow/Swarm tools and session-scoped
+`ace_session_projects_set` gated on `isOrchestratorPreset`, remaining 7 workspace admin tools gated
+on `isWorkspaceAdminPreset`):
 
 - **`minimal`** — 6 core tools (see above), used by the smallest local models.
 - **`coding`** — exactly 8 tools for coding-focused turns that never orchestrate flows, swarms, or
@@ -947,8 +998,8 @@ is the `orchestrator` one (Flow/Swarm tools and session-scoped `ace_session_proj
   static prefix compatible with long-lived Layer A Frozen Prefix sessions.
 - **`standard`** — the full daemon surface: **28 tools (30 with the conditional web tools)** — 8
   core tools plus 7 flow tools, 5 coordinator swarm tools, session-scoped
-  `ace_session_projects_set`, and the 7 workspace admin tools, minus the member-only and
-  side-session-only entries.
+  `ace_session_projects_set`, and the 7 workspace admin tools, minus the member-only,
+  flow-worker-only, and side-session-only entries.
 
 ### `ace_read`, `ace_search`, `ace_shell` and Multi-Hunk `ace_edit` Contract (Wave 3)
 

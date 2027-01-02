@@ -3173,9 +3173,13 @@ func TestDynamicProtectedPathsAndDaemonSecretFiles(t *testing.T) {
 		}
 		authFile := filepath.Join(cfgSecretDir, "auth_token")
 		forgejoFile := filepath.Join(cfgSecretDir, "forgejo_webhook_secret")
+		githubFile := filepath.Join(cfgSecretDir, "github_webhook_secret")
+		gitlabFile := filepath.Join(cfgSecretDir, "gitlab_webhook_secret")
+		genericFile := filepath.Join(cfgSecretDir, "generic_webhook_secret")
 		vapidFile := filepath.Join(cfgSecretDir, "vapid_private_key")
 		hmacFile := filepath.Join(cfgSecretDir, "webhook_hmac_secret")
-		for _, p := range []string{authFile, forgejoFile, vapidFile, hmacFile} {
+		allSecretFiles := []string{authFile, forgejoFile, githubFile, gitlabFile, genericFile, vapidFile, hmacFile}
+		for _, p := range allSecretFiles {
 			if err := os.WriteFile(p, []byte("TOPSECRET\n"), 0o600); err != nil {
 				t.Fatalf("write %s: %v", p, err)
 			}
@@ -3186,6 +3190,9 @@ func TestDynamicProtectedPathsAndDaemonSecretFiles(t *testing.T) {
 				DataDir:                  dataDir,
 				AuthTokenFile:            authFile,
 				ForgejoWebhookSecretFile: forgejoFile,
+				GitHubWebhookSecretFile:  githubFile,
+				GitLabWebhookSecretFile:  gitlabFile,
+				GenericWebhookSecretFile: genericFile,
 				Notifications: config.NotificationsConfig{
 					WebPushVAPIDPrivateKeyFile: vapidFile,
 					Webhooks: []config.WebhookSinkConfig{
@@ -3199,7 +3206,7 @@ func TestDynamicProtectedPathsAndDaemonSecretFiles(t *testing.T) {
 
 		autoCtx := freeCtx
 		autoCtx.LinkedProjectPaths = []string{cfgSecretDir}
-		for _, p := range []string{authFile, forgejoFile, vapidFile, hmacFile} {
+		for _, p := range allSecretFiles {
 			if err := autoBroker.CheckPathAccess(autoCtx, p, policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
 				t.Fatalf("CheckPathAccess(read %q) = %v, want ErrPolicyDenied", p, err)
 			}

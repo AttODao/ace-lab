@@ -40,6 +40,7 @@ type flowSummaryView struct {
 	OriginSessionTitle          string  `json:"origin_session_title,omitempty"`
 	OriginSessionAttentionState string  `json:"origin_session_attention_state,omitempty"`
 	Title                       string  `json:"title"`
+	MaxPeerRoundTrips           int     `json:"max_peer_round_trips,omitempty"`
 	CurrentWave                 int     `json:"current_wave"`
 	TotalWaves                  int     `json:"total_waves"`
 	Status                      string  `json:"status"`
@@ -72,7 +73,7 @@ const flowRunBlockingUnresolvedFailedSQL = `(flow_runs.status = 'failed'
 func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnly bool, originSessionID string) ([]flowSummaryView, error) {
 	originSessionID = strings.TrimSpace(originSessionID)
 	q := `SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
-		COALESCE(s.title, ''), COALESCE(s.attention_state, ''), flow_runs.title, flow_runs.current_wave, flow_runs.total_waves, flow_runs.status,
+		COALESCE(s.title, ''), COALESCE(s.attention_state, ''), flow_runs.title, flow_runs.max_peer_round_trips, flow_runs.current_wave, flow_runs.total_waves, flow_runs.status,
 		` + flowRunBlockingUnresolvedFailedSQL + `,
 		flow_runs.created_at, flow_runs.finished_at
 	FROM flow_runs
@@ -101,7 +102,7 @@ func (s *Server) listFlowSummariesByOriginSession(ctx context.Context, activeOnl
 		var originSessionTitle, originAttentionState string
 		var hasUnresolved int
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fv.ID, &proj, &originSID, &originSessionTitle, &originAttentionState, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fv.ID, &proj, &originSID, &originSessionTitle, &originAttentionState, &fv.Title, &fv.MaxPeerRoundTrips, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
@@ -132,7 +133,7 @@ func (s *Server) listFlowsWithGraph(ctx context.Context, originSessionID string)
 		SELECT flow_runs.id, flow_runs.primary_project_id, flow_runs.origin_session_id,
 		       COALESCE(s.title, ''), COALESCE(s.attention_state, ''),
 		       CASE WHEN s.id IS NULL THEN 0 ELSE 1 END,
-		       flow_runs.title, flow_runs.current_wave, flow_runs.total_waves,
+		       flow_runs.title, flow_runs.max_peer_round_trips, flow_runs.current_wave, flow_runs.total_waves,
 		       flow_runs.status, flow_runs.created_at, flow_runs.finished_at
 		FROM flow_runs
 		LEFT JOIN sessions s ON s.id = TRIM(flow_runs.origin_session_id)`
@@ -157,7 +158,7 @@ func (s *Server) listFlowsWithGraph(ctx context.Context, originSessionID string)
 		var originSessionTitle, originAttentionState string
 		var originSessionExists int
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fr.ID, &proj, &originSID, &originSessionTitle, &originAttentionState, &originSessionExists, &fr.Title, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fr.ID, &proj, &originSID, &originSessionTitle, &originAttentionState, &originSessionExists, &fr.Title, &fr.MaxPeerRoundTrips, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
@@ -397,6 +398,7 @@ type flowRunJSON struct {
 	OriginSessionTitle          string         `json:"origin_session_title,omitempty"`
 	OriginSessionAttentionState string         `json:"origin_session_attention_state,omitempty"`
 	Title                       string         `json:"title"`
+	MaxPeerRoundTrips           int            `json:"max_peer_round_trips,omitempty"`
 	CurrentWave                 int            `json:"current_wave"`
 	TotalWaves                  int            `json:"total_waves"`
 	Status                      string         `json:"status"`
@@ -568,17 +570,18 @@ func toFlowRunJSON(rv flow.RunView) flowRunJSON {
 		edges[i] = flowEdgeJSON{From: e.From, To: e.To}
 	}
 	return flowRunJSON{
-		ID:               rv.ID,
-		PrimaryProjectID: rv.PrimaryProjectID,
-		OriginSessionID:  rv.OriginSessionID,
-		Title:            rv.Title,
-		CurrentWave:      rv.CurrentWave,
-		TotalWaves:       rv.TotalWaves,
-		Status:           rv.Status,
-		CreatedAt:        rv.CreatedAt,
-		FinishedAt:       rv.FinishedAt,
-		Nodes:            nodes,
-		Edges:            edges,
+		ID:                rv.ID,
+		PrimaryProjectID:  rv.PrimaryProjectID,
+		OriginSessionID:   rv.OriginSessionID,
+		Title:             rv.Title,
+		MaxPeerRoundTrips: rv.MaxPeerRoundTrips,
+		CurrentWave:       rv.CurrentWave,
+		TotalWaves:        rv.TotalWaves,
+		Status:            rv.Status,
+		CreatedAt:         rv.CreatedAt,
+		FinishedAt:        rv.FinishedAt,
+		Nodes:             nodes,
+		Edges:             edges,
 	}
 }
 
@@ -964,16 +967,22 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ID               string            `json:"id"`
-		PrimaryProjectID *string           `json:"primary_project_id"`
-		LinkedProjectIDs []string          `json:"linked_project_ids"`
-		OriginSessionID  *string           `json:"origin_session_id"`
-		Title            string            `json:"title"`
-		Start            bool              `json:"start"`
-		Nodes            []flowNodeReqSpec `json:"nodes"`
-		Edges            []flowEdgeReqSpec `json:"edges"`
+		ID                string            `json:"id"`
+		PrimaryProjectID  *string           `json:"primary_project_id"`
+		LinkedProjectIDs  []string          `json:"linked_project_ids"`
+		OriginSessionID   *string           `json:"origin_session_id"`
+		Title             string            `json:"title"`
+		MaxPeerRoundTrips int               `json:"max_peer_round_trips"`
+		Start             bool              `json:"start"`
+		Nodes             []flowNodeReqSpec `json:"nodes"`
+		Edges             []flowEdgeReqSpec `json:"edges"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if req.MaxPeerRoundTrips < 0 || req.MaxPeerRoundTrips > db.MaxPeerMailboxRoundTrips {
+		writeJSONError(w, http.StatusBadRequest, "bad_request",
+			fmt.Sprintf("max_peer_round_trips must be between 0 and %d, got %d", db.MaxPeerMailboxRoundTrips, req.MaxPeerRoundTrips))
 		return
 	}
 	if req.Start && s.IsDraining() {
@@ -1037,13 +1046,14 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		edges[i] = flow.EdgeSpec{From: e.From, To: e.To}
 	}
 	rv, err := s.flow.CreateRun(r.Context(), flow.RunSpec{
-		ID:               req.ID,
-		PrimaryProjectID: req.PrimaryProjectID,
-		LinkedProjectIDs: req.LinkedProjectIDs,
-		OriginSessionID:  req.OriginSessionID,
-		Title:            req.Title,
-		Nodes:            nodes,
-		Edges:            edges,
+		ID:                req.ID,
+		PrimaryProjectID:  req.PrimaryProjectID,
+		LinkedProjectIDs:  req.LinkedProjectIDs,
+		OriginSessionID:   req.OriginSessionID,
+		Title:             req.Title,
+		MaxPeerRoundTrips: req.MaxPeerRoundTrips,
+		Nodes:             nodes,
+		Edges:             edges,
 	})
 	if err != nil {
 		if errors.Is(err, flow.ErrFlowCycleDetected) {

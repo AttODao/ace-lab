@@ -119,6 +119,8 @@ type SessionConfig struct {
 	WrapUpMargin   time.Duration
 	MaxCostUSD     float64
 	PolicyContext  policy.SessionContext
+	FlowRunID      string
+	FlowNodeID     string
 	KnowledgeRules []knowledge.RuleDoc
 	ExtraEnv       []EnvPair
 	Callbacks      WorkerCallbacks
@@ -150,6 +152,9 @@ type TurnRequest struct {
 	// OnTurnExecutionStart is optionally invoked once per candidate right after subprocess permit
 	// acquisition and execution deadline setup, receiving the effective deadline (zero if unbounded).
 	OnTurnExecutionStart func(deadline time.Time)
+	// BeforeTurn, when non-nil, is invoked once after acquiring the turn slot and BEFORE
+	// prompt preparation or driver execution begins; returning an error aborts the turn.
+	BeforeTurn func(ctx context.Context, sessionID string) error
 	// SwarmReviewPolicy optionally carries the resolved plan/implementation Swarm review round
 	// limits rendered into the dynamic tail block for top-level non-ephemeral sessions.
 	SwarmReviewPolicy *config.SwarmReviewPolicy
@@ -1672,6 +1677,8 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 			Policy:                cfg.PolicyContext,
 			Profile:               cfg.Profile,
 			EphemeralNoSessionRow: cfg.Ephemeral,
+			FlowRunID:             strings.TrimSpace(cfg.FlowRunID),
+			FlowNodeID:            strings.TrimSpace(cfg.FlowNodeID),
 		}
 		if cfg.Visibility != nil {
 			st.IsFlowWorker = cfg.Visibility.IsFlowWorker
@@ -2549,6 +2556,8 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 		cfg.Mode = "act"
 	}
 	cfg.Effort = strings.TrimSpace(cfg.Effort)
+	cfg.FlowRunID = strings.TrimSpace(cfg.FlowRunID)
+	cfg.FlowNodeID = strings.TrimSpace(cfg.FlowNodeID)
 	cfg.AgentLanguage = strings.TrimSpace(cfg.AgentLanguage)
 	cfg.UILanguage = strings.TrimSpace(cfg.UILanguage)
 	cfg.SkillsAddDir = strings.TrimSpace(cfg.SkillsAddDir)

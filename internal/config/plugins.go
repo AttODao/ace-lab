@@ -281,6 +281,30 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 			expanded := expandPluginDirSlice(*m.ServerOverride.ForgejoReproCommand, pluginDir)
 			m.ServerOverride.ForgejoReproCommand = &expanded
 		}
+		if m.ServerOverride.GitHubWebhookSecretFile != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.GitHubWebhookSecretFile, pluginDir)
+			m.ServerOverride.GitHubWebhookSecretFile = &expanded
+		}
+		if m.ServerOverride.GitHubReproCommand != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.GitHubReproCommand, pluginDir)
+			m.ServerOverride.GitHubReproCommand = &expanded
+		}
+		if m.ServerOverride.GitLabWebhookSecretFile != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.GitLabWebhookSecretFile, pluginDir)
+			m.ServerOverride.GitLabWebhookSecretFile = &expanded
+		}
+		if m.ServerOverride.GitLabReproCommand != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.GitLabReproCommand, pluginDir)
+			m.ServerOverride.GitLabReproCommand = &expanded
+		}
+		if m.ServerOverride.GenericWebhookSecretFile != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.GenericWebhookSecretFile, pluginDir)
+			m.ServerOverride.GenericWebhookSecretFile = &expanded
+		}
+		if m.ServerOverride.GenericReproCommand != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.GenericReproCommand, pluginDir)
+			m.ServerOverride.GenericReproCommand = &expanded
+		}
 	}
 	if m.OwnerProfileFile != nil {
 		expanded := anchorOwnerProfileFile(expandPluginDirStr(*m.OwnerProfileFile, pluginDir), pluginDir)
@@ -964,6 +988,60 @@ func loadAndMergePluginsWithOverrides(
 					return nil, false, err
 				}
 				daemon.ForgejoReproCommand = append([]string(nil), (*ov.ForgejoReproCommand)...)
+			}
+			if ov.GitHubWebhookSecretFile != nil {
+				if err := claimOverride("server_override.github_webhook_secret_file", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GitHubWebhookSecretFile = *ov.GitHubWebhookSecretFile
+			}
+			if ov.GitHubReproEnabled != nil {
+				if err := claimOverride("server_override.github_repro_enabled", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GitHubReproEnabled = *ov.GitHubReproEnabled
+			}
+			if ov.GitHubReproCommand != nil {
+				if err := claimOverride("server_override.github_repro_command", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GitHubReproCommand = *ov.GitHubReproCommand
+			}
+			if ov.GitLabWebhookSecretFile != nil {
+				if err := claimOverride("server_override.gitlab_webhook_secret_file", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GitLabWebhookSecretFile = *ov.GitLabWebhookSecretFile
+			}
+			if ov.GitLabReproEnabled != nil {
+				if err := claimOverride("server_override.gitlab_repro_enabled", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GitLabReproEnabled = *ov.GitLabReproEnabled
+			}
+			if ov.GitLabReproCommand != nil {
+				if err := claimOverride("server_override.gitlab_repro_command", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GitLabReproCommand = *ov.GitLabReproCommand
+			}
+			if ov.GenericWebhookSecretFile != nil {
+				if err := claimOverride("server_override.generic_webhook_secret_file", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GenericWebhookSecretFile = *ov.GenericWebhookSecretFile
+			}
+			if ov.GenericReproEnabled != nil {
+				if err := claimOverride("server_override.generic_repro_enabled", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GenericReproEnabled = *ov.GenericReproEnabled
+			}
+			if ov.GenericReproCommand != nil {
+				if err := claimOverride("server_override.generic_repro_command", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.GenericReproCommand = *ov.GenericReproCommand
 			}
 		}
 	}

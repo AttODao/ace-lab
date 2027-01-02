@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
@@ -1191,9 +1192,14 @@
 
   // Returns { host } (host is null when the owning container is unknown, e.g. a mock DOM) when the
   // focused element is this session's pin button, otherwise null.
+  /**
+   * @param {string} sid
+   * @returns {{ host: string | null } | null}
+   */
   function pinBtnFocusedFor(sid) {
     const doc = typeof document !== 'undefined' ? document : null;
-    const active = doc && doc.activeElement ? doc.activeElement : null;
+    /** @type {HTMLElement | null} */
+    const active = doc && doc.activeElement ? /** @type {any} */ (doc.activeElement) : null;
     if (!active) return null;
     const cls = active.classList && typeof active.classList.contains === 'function';
     if (!cls || !active.classList.contains('sess-pin-btn')) return null;
@@ -1202,6 +1208,11 @@
     return { host: pinBtnHostOf(active) };
   }
 
+  /**
+   * @param {string} sid
+   * @param {string | null} [hostId]
+   * @returns {void}
+   */
   function restorePinBtnFocus(sid, hostId) {
     const doc = typeof document !== 'undefined' ? document : null;
     if (!doc || typeof doc.querySelector !== 'function') return;
@@ -1218,7 +1229,8 @@
         return;
       }
     }
-    const target = doc.querySelector(sel);
+    /** @type {HTMLElement | null} */
+    const target = /** @type {any} */ (doc.querySelector(sel));
     if (target && typeof target.focus === 'function') target.focus();
   }
 

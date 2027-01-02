@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, esc, showToast, apiFetch, isPhoneViewport
   } = AceLab;
@@ -899,9 +900,12 @@
   }
 
   document.addEventListener('click', (evt) => {
-    if (!state.sideSessionOpen || !evt || !evt.target || typeof evt.target.closest !== 'function') return;
-    if (!evt.target.closest('#side-session-drawer')) return;
-    const actEl = evt.target.closest('[data-action]');
+    /** @type {HTMLElement | null} */
+    const target = /** @type {any} */ (evt && evt.target);
+    if (!state.sideSessionOpen || !target || typeof target.closest !== 'function') return;
+    if (!target.closest('#side-session-drawer')) return;
+    /** @type {HTMLElement | null} */
+    const actEl = /** @type {any} */ (target.closest('[data-action]'));
     const act = actEl && actEl.dataset ? actEl.dataset.action : '';
     if (
       act === 'toggle-trace' ||
@@ -917,10 +921,12 @@
   });
 
   document.addEventListener('input', (evt) => {
-    if (!evt || !evt.target || evt.target.id !== 'side-chat-in') return;
+    /** @type {HTMLTextAreaElement | null} */
+    const target = /** @type {any} */ (evt && evt.target);
+    if (!target || target.id !== 'side-chat-in') return;
     const parentId = activeParentSessionId();
     if (parentId) {
-      setSideDraft(parentId, evt.target.value);
+      setSideDraft(parentId, target.value);
     }
     const actionsHost = el('ss-composer-actions');
     if (actionsHost) {
@@ -929,7 +935,9 @@
   });
 
   document.addEventListener('keydown', (evt) => {
-    if (!evt || !evt.target || evt.target.id !== 'side-chat-in') return;
+    /** @type {HTMLTextAreaElement | null} */
+    const target = /** @type {any} */ (evt && evt.target);
+    if (!target || target.id !== 'side-chat-in') return;
     if (evt.isComposing || evt.keyCode === 229) return;
     if (evt.key !== 'Enter') return;
     if (typeof isPhoneViewport === 'function' && isPhoneViewport()) return;
@@ -940,7 +948,7 @@
     if (!shouldSend) return;
     if (typeof evt.preventDefault === 'function') evt.preventDefault();
     if (!isSideBusy() && !isSideResetting(activeParentSessionId())) {
-      ensureSideSessionAndSend(evt.target.value);
+      ensureSideSessionAndSend(target.value);
     }
   });
 

@@ -19,6 +19,7 @@ import (
 // summarization binds with DisableAllTools=true (no MCP servers, tool calls denied) while
 // keeping the configured handoff model and effort verbatim.
 func TestCompactionSummarizerDisablesToolsAndPreservesModelEffort(t *testing.T) {
+	t.Parallel()
 	var (
 		mu              sync.Mutex
 		summarizerParms []acp.DriverSessionParams
@@ -97,6 +98,7 @@ func TestCompactionSummarizerDisablesToolsAndPreservesModelEffort(t *testing.T) 
 // compaction inherits the turn context unchanged (no artificial compaction timeout) and
 // aborts without committing a checkpoint when that context is canceled.
 func TestAutoCompactTurnUsesTurnCtxWithoutDeadlineAndCancelsCleanly(t *testing.T) {
+	t.Parallel()
 	t.Run("no artificial compaction deadline", func(t *testing.T) {
 		var hasDeadline atomic.Bool
 		var summarizerCalls atomic.Int32
@@ -189,6 +191,7 @@ func TestAutoCompactTurnUsesTurnCtxWithoutDeadlineAndCancelsCleanly(t *testing.T
 // context_compaction state_delta event exactly once and strictly after the first assistant
 // message.
 func TestPublishAssistantThenCompactOncePublishesContextCompactionOnce(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newDispatchHarness(t, dispatchHarnessOpts{})
 	sess := h.createSession("compact publish once", "act", false)
@@ -264,6 +267,7 @@ func TestPublishAssistantThenCompactOncePublishesContextCompactionOnce(t *testin
 // fallback estimation counts inlined payload_json and the CAS attachment byte_size of
 // spilled >16 KiB events instead of undercounting them.
 func TestEstimateContextPctCountsSpilledPayloadAndAttachmentBytes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newDispatchHarness(t, dispatchHarnessOpts{})
 	sess := h.createSession("estimate spilled bytes", "act", false)
@@ -334,6 +338,7 @@ func TestEstimateContextPctCountsSpilledPayloadAndAttachmentBytes(t *testing.T) 
 // (images/PDFs) and non-text CAS blobs never count toward context bytes, so a large PNG
 // cannot trigger false 100% compaction.
 func TestEstimateContextPctExcludesBinaryAttachments(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newDispatchHarness(t, dispatchHarnessOpts{})
 	sess := h.createSession("estimate binary attachment", "act", false)
@@ -392,6 +397,7 @@ func TestEstimateContextPctExcludesBinaryAttachments(t *testing.T) {
 // assistant messages count their full text exactly once whether it lives in a CAS blob or
 // in payload_json["full_text"].
 func TestEstimateContextPctDoesNotDoubleCountSpilledAssistant(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("spilled CAS text blob", func(t *testing.T) {
@@ -477,6 +483,7 @@ func TestEstimateContextPctDoesNotDoubleCountSpilledAssistant(t *testing.T) {
 // TestEstimateContextPctCountsUTF8Bytes verifies multibyte Japanese text is measured in
 // UTF-8 bytes (3 bytes/char), not SQLite character counts.
 func TestEstimateContextPctCountsUTF8Bytes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	h := newDispatchHarness(t, dispatchHarnessOpts{})
 	sess := h.createSession("estimate utf8 bytes", "act", false)

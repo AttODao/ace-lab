@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, esc, normalizeSHA256, blobURL, shortHash, showToast, apiFetch,
     PROBE_COUNTDOWN_MS
@@ -13,8 +14,14 @@
   // shift the button row mid-tap and require a second click.
   let handoffPointerDown = false;
 
-  function ico(name, size) {
-    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  /**
+   * @param {string} name
+   * @param {number} [size]
+   * @param {string} [extraClass]
+   * @returns {string}
+   */
+  function ico(name, size, extraClass) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extraClass) : '';
   }
 
   // tr(key, en, ja, vars) — AceLab.t first, then locale-aware inline EN/JA fallback.
@@ -145,6 +152,40 @@
     const quoteBtn = quoteHash
       ? `<button type="button" class="btn soft-aqua sm" data-action="ev-quote" data-hash="${esc(quoteHash)}" data-vp="${esc(cap ? cap.viewport : '')}">${ico('camera', 14)}<span>${esc(tr('handoff.quote_to_composer', 'Quote to Composer', 'コンポーザへ引用'))}</span></button>`
       : '';
+    const pinCaptureBtn = cap
+      ? `<button type="button" class="btn soft-aqua sm ev-pin-btn" data-action="ev-pin-capture" data-check-idx="${state.evCheckIdx}" data-vp-idx="${state.evViewportIdx}" data-vp="${esc(cap.viewport || '')}" data-hash="${esc(quoteHash)}" data-artifact-id="${esc(check.check_name || '')}">${ico('pin', 14)}<span>${esc(tr('review_pins.pin_capture', 'Pin Comment', 'コメントをピン留め'))}</span></button>`
+      : '';
+
+    const violationsHTML = violations.length > 0
+      ? `<div class="ev-violations-list">${violations.map((v, vi) => {
+        const vCode = String((v && v.code) || 'violation');
+        const vSel = String((v && v.selector) || '');
+        const vVp = String((v && v.viewport) || (cap && cap.viewport) || '');
+        const vMsg = String((v && v.message) || '');
+        return `<div class="ev-violation-row">
+          <div class="ev-violation-body">
+            <span class="ev-violation-code">${esc(vCode)}</span>${vVp ? `<span class="ev-violation-vp">${esc(vVp)}</span>` : ''}${vSel ? `<code class="ev-violation-sel">${esc(vSel)}</code>` : ''}
+            <span class="ev-violation-msg">${esc(vMsg)}</span>
+          </div>
+          <button type="button" class="btn soft-aqua sm ev-viol-pin-btn" data-action="ev-pin-violation" data-check-idx="${state.evCheckIdx}" data-viol-idx="${vi}">${ico('pin', 14)}<span>${esc(tr('review_pins.pin_violation', 'Pin', 'ピン留め'))}</span></button>
+        </div>`;
+      }).join('')}</div>`
+      : '';
+
+    let pinComposerHTML = '';
+    if (state.reviewPinDraftOpen && state.reviewPinDraftTarget && state.reviewPinDraftTarget.kind === 'visual_evidence') {
+      const t = state.reviewPinDraftTarget;
+      const summaryParts = [t.viewport, t.selector, t.violationRule, t.artifactId].filter(Boolean);
+      const targetLabel = summaryParts.join(' · ') || 'evidence';
+      pinComposerHTML = `<div class="ev-pin-composer" id="ev-pin-composer">
+        <div class="ev-pin-composer-label">${ico('pin', 14)}<span>${esc(tr('review_pins.pin_visual_label', 'Pinning visual evidence ({target})', '視覚証跡をピン留め ({target})', { target: targetLabel }))}</span></div>
+        <div class="fv-pin-composer-row">
+          <input type="text" class="fv-pin-input" id="ev-pin-comment-in" placeholder="${esc(tr('review_pins.comment_placeholder', 'Add review comment for this pin…', 'このピンのレビューコメントを入力…'))}" aria-label="${esc(tr('review_pins.comment_aria', 'Review pin comment', 'レビューピンのコメント'))}" />
+          <button type="button" class="btn soft-aqua sm" data-action="ev-pin-submit">${ico('pin', 14)}<span>${esc(tr('review_pins.add_pin', 'Add pin', 'ピン追加'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="ev-pin-cancel">${esc(tr('review_pins.cancel', 'Cancel', 'キャンセル'))}</button>
+        </div>
+      </div>`;
+    }
 
     const statusBadge = hasFail
       ? tr('handoff.evidence_action_needed', 'VISUAL EVIDENCE · ACTION NEEDED', '視覚証跡 · 要対応')
@@ -153,11 +194,14 @@
     const checkTabs = checks.length > 1
       ? `<div class="ev-tabs">${checks.map((ck, i) => `<button type="button" class="ev-tab${i === state.evCheckIdx ? ' active' : ''}" data-action="ev-check" data-idx="${i}">${esc(ck.check_name)}</button>`).join('')}</div>`
       : '';
+    const actionRowHTML = (quoteBtn || pinCaptureBtn) ? `<div class="btn-row">${quoteBtn}${pinCaptureBtn}</div>` : '';
     card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 16) : ico('check', 16)} ${esc(statusBadge)}</span><div class="btn-row">${checkTabs}${vpTabs}</div></div>
       ${bodyHTML}
       <div class="ev-invariants">${invParts.join('')}</div>
+      ${violationsHTML}
+      ${pinComposerHTML}
       ${diffDrawer}
-      ${quoteBtn ? `<div class="btn-row">${quoteBtn}</div>` : ''}`;
+      ${actionRowHTML}`;
   }
 
   function clearProbeTimer() {
@@ -669,6 +713,81 @@
         AceLab.syncActiveComposerToState();
         showToast(tr('handoff.quoted_toast', 'Quoted {hash} into composer', '{hash} をコンポーザへ引用しました', { hash: shortHash(sha) }));
       }
+    },
+    'ev-pin-capture': (target) => {
+      const check = currentVisualCheck();
+      const cap = currentVisualCapture(check);
+      const ds = (target && target.dataset) || {};
+      const vp = String(ds.vp || (cap && cap.viewport) || '').trim();
+      const hash = normalizeSHA256(ds.hash || (cap && (cap.after_blob || cap.diff_blob || cap.before_blob)) || '');
+      const artifactId = String(ds.artifactId || (check && check.check_name) || '').trim();
+      state.reviewPinDraftOpen = true;
+      state.reviewPinDraftTarget = {
+        kind: 'visual_evidence',
+        artifactId,
+        viewport: vp,
+        selector: '',
+        violationRule: '',
+        issue: check && check.status ? `${check.check_name}: ${check.status}` : '',
+        screenshotHash: hash
+      };
+      renderEvidenceCard();
+      const inp = el('ev-pin-comment-in');
+      if (inp && typeof inp.focus === 'function') inp.focus();
+    },
+    'ev-pin-violation': (target) => {
+      const check = currentVisualCheck();
+      const cap = currentVisualCapture(check);
+      const ds = (target && target.dataset) || {};
+      const violIdx = Number(ds.violIdx || 0);
+      const violations = check && Array.isArray(check.dom_invariant_violations) ? check.dom_invariant_violations : [];
+      const v = violations[violIdx];
+      if (!v) return;
+      const hash = cap ? normalizeSHA256(cap.after_blob || cap.diff_blob || cap.before_blob) : '';
+      state.reviewPinDraftOpen = true;
+      state.reviewPinDraftTarget = {
+        kind: 'visual_evidence',
+        artifactId: String((check && check.check_name) || '').trim(),
+        viewport: String(v.viewport || (cap && cap.viewport) || '').trim(),
+        selector: String(v.selector || '').trim(),
+        violationRule: String(v.code || '').trim(),
+        issue: String(v.message || '').trim(),
+        screenshotHash: hash
+      };
+      renderEvidenceCard();
+      const inp = el('ev-pin-comment-in');
+      if (inp && typeof inp.focus === 'function') inp.focus();
+    },
+    'ev-pin-submit': () => {
+      const draftTarget = state.reviewPinDraftTarget;
+      const inp = el('ev-pin-comment-in');
+      const comment = inp ? String(inp.value || '').trim() : '';
+      if (!draftTarget || draftTarget.kind !== 'visual_evidence') return;
+      const res = typeof AceLab.addReviewPin === 'function'
+        ? AceLab.addReviewPin({
+          kind: 'visual_evidence',
+          artifactId: draftTarget.artifactId || '',
+          viewport: draftTarget.viewport || '',
+          selector: draftTarget.selector || '',
+          violationRule: draftTarget.violationRule || '',
+          issue: draftTarget.issue || '',
+          screenshotHash: draftTarget.screenshotHash || '',
+          comment
+        })
+        : { ok: false, error: 'Review pins unavailable.' };
+      if (!res.ok) {
+        showToast(res.error || 'Failed to add pin', true);
+        return;
+      }
+      state.reviewPinDraftOpen = false;
+      state.reviewPinDraftTarget = null;
+      showToast(tr('review_pins.added_toast', 'Pinned review comment ({count})', 'レビューコメントをピン留めしました ({count})', { count: (state.reviewPins || []).length }));
+      renderEvidenceCard();
+    },
+    'ev-pin-cancel': () => {
+      state.reviewPinDraftOpen = false;
+      state.reviewPinDraftTarget = null;
+      renderEvidenceCard();
     },
     'open-lightbox': () => {
       AceLab.openModal('lightbox').catch((err) => showToast(err.message, true));

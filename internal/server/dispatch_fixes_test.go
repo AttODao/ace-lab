@@ -81,6 +81,7 @@ func (d *capturePromptDriver) Steer(context.Context, string, string) (bool, erro
 func (d *capturePromptDriver) CancelSession(string) error                          { return nil }
 
 func TestMessageAttachmentsReanchorAndSessionLoadRestore(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "data")
 	runDir := filepath.Join(base, "run")
@@ -1011,6 +1012,7 @@ func readWSFrameMatching(t *testing.T, conn *websocket.Conn, timeout time.Durati
 // ---------------------------------------------------------------------------
 
 func TestB1StopDeleteDispatchRacesAndWaitingExecDrain(t *testing.T) {
+	t.Parallel()
 	t.Run("StopBeforeRunTurnStarts", func(t *testing.T) {
 		blockerEntered := make(chan struct{})
 		drv := &flexStubDriver{
@@ -1495,6 +1497,7 @@ func TestB1StopDeleteDispatchRacesAndWaitingExecDrain(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB2FIFOAutoDrainUnconsumedSteersAndStateConflicts(t *testing.T) {
+	t.Parallel()
 	t.Run("StrictFIFOOnIdleSessionWithPreservedQueue", func(t *testing.T) {
 		turn1Entered := make(chan struct{})
 		drv := &flexStubDriver{
@@ -1787,6 +1790,7 @@ func TestB2FIFOAutoDrainUnconsumedSteersAndStateConflicts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB4ContextCanceledResetAndStopAllWorkers(t *testing.T) {
+	t.Parallel()
 	t.Run("ContextCanceledOutsideHandleStopResetsToIdle", func(t *testing.T) {
 		entered := make(chan struct{})
 		drv := &flexStubDriver{
@@ -2000,6 +2004,7 @@ func TestB4ContextCanceledResetAndStopAllWorkers(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB5EventBusAndWSStateOrderingOnAssistantAndError(t *testing.T) {
+	t.Parallel()
 	t.Run("AssistantMessageSeesIdleInSQLiteOnBusAndWS", func(t *testing.T) {
 		wsSubscribed := make(chan struct{}, 1)
 		h := newDispatchHarness(t, dispatchHarnessOpts{
@@ -2137,6 +2142,7 @@ func TestB5EventBusAndWSStateOrderingOnAssistantAndError(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB6StopClearsACPRefAndReplayAnnotatesAbortedTurn(t *testing.T) {
+	t.Parallel()
 	turn2Entered := make(chan struct{})
 	drv := &flexStubDriver{
 		onPrompt: func(ctx context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
@@ -2246,6 +2252,7 @@ func TestB6StopClearsACPRefAndReplayAnnotatesAbortedTurn(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB7SteerAttachmentsTurnSeqModeGuardHandoffBusyAndUnlockGuard(t *testing.T) {
+	t.Parallel()
 	t.Run("SteerWithAttachmentsDowngradesAndPreservesAttachments", func(t *testing.T) {
 		turn1Entered := make(chan struct{})
 		turn1Release := make(chan struct{})
@@ -2567,6 +2574,7 @@ func TestB7SteerAttachmentsTurnSeqModeGuardHandoffBusyAndUnlockGuard(t *testing.
 // ---------------------------------------------------------------------------
 
 func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("HandoffDeletesEphemeralArchAndInjectsTurn0StateDeltaOnTurn1", func(t *testing.T) {
 		var archSIDMu sync.Mutex
 		var archSID string
@@ -2813,6 +2821,7 @@ func TestB8HandoffArchCleanupInitialDeltasAndRewindCodeOnly(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestB9QueueIDPayloadQueueUpdatedBroadcastAndLargeAssistantProse(t *testing.T) {
+	t.Parallel()
 	t.Run("QueueUpdatedBroadcastAndDequeuedUserMessageQueueID", func(t *testing.T) {
 		turn1Entered := make(chan struct{})
 		turn1Release := make(chan struct{})
@@ -3063,6 +3072,7 @@ func seedCarbonHandoffCard(t *testing.T, store *db.Store, sessionID, cardID, sta
 // preserves prompt_queue on Stop/Stop All, clears acp_session_ref & execution_lease_id,
 // transitions attention_state='idle', emits the expected state_delta, and spawns 0 rogue turns.
 func TestCarbonP01WaitingExecStopStopAllAndDeletePreserveQueue(t *testing.T) {
+	t.Parallel()
 	setupDetachedWaitingExec := func(t *testing.T, title, acpRef, prefixSHA, queuedPrompt string) (
 		*dispatchHarness, sessionView, <-chan gate.ExecOutcome,
 	) {
@@ -3314,6 +3324,7 @@ func TestCarbonP01WaitingExecStopStopAllAndDeletePreserveQueue(t *testing.T) {
 // is STILL in-flight (activeDispatches[sid] != nil) atomically restores attention_state='running'
 // (never 'idle'), does NOT cancel Turn 1, and lets Turn 1 finish normally before Q1 runs as Turn 2.
 func TestCarbonP02DetachedExecCompletionDuringInFlightTurnRestoresRunning(t *testing.T) {
+	t.Parallel()
 	fakeClock := config.NewFakeClock(time.Unix(1_700_000_200, 0))
 	syncArmedCh := make(chan string, 1)
 	detachedCh := make(chan string, 1)
@@ -3527,6 +3538,7 @@ func TestCarbonP02DetachedExecCompletionDuringInFlightTurnRestoresRunning(t *tes
 // GET /api/v1/sessions/{id}, loadReplayHistory, and buildTurnRecordsFromEvents all
 // hydrate the full >20 KiB text intact.
 func TestCarbonP11LargeAssistantMessageFullHydrationAcrossAllPaths(t *testing.T) {
+	t.Parallel()
 	const tailMarker = "::CARBON_P1_1_OVER_20KIB_TAIL_INTACT::"
 	largeProse := "BEGIN_CARBON_P1_1::" + strings.Repeat("0123456789abcdef", 1400) + tailMarker
 	if len(largeProse) <= 20*1024 {
@@ -3658,6 +3670,7 @@ func TestCarbonP11LargeAssistantMessageFullHydrationAcrossAllPaths(t *testing.T)
 // and injects <system-state-delta kind="replay"> ONCE on the next turn without
 // persisting a raw XML timeline state_delta row.
 func TestCarbonP12RewindBothSingleReplayNoTurn0Archived409AndSessionUpdated(t *testing.T) {
+	t.Parallel()
 	t.Run("ArchivedSessionRewindReturns409SessionArchived", func(t *testing.T) {
 		h := newDispatchHarness(t, dispatchHarnessOpts{initGitRepo: true})
 		sess := h.createSession("Carbon P1-2 archived rewind", "act", false)
@@ -3905,6 +3918,7 @@ func TestCarbonP12RewindBothSingleReplayNoTurn0Archived409AndSessionUpdated(t *t
 // running enqueues cleanly without a duplicate handoff_reply event on the running turn;
 // quota exhaustion commits attention_state='errored' BEFORE publishing the error event.
 func TestCarbonP13HandoffReplyGuardsBusyQueueAndQuotaOrdering(t *testing.T) {
+	t.Parallel()
 	t.Run("BlockedArchivedGuardsAndAlreadyConsumedPrecedence", func(t *testing.T) {
 		h := newDispatchHarness(t, dispatchHarnessOpts{})
 		blockedSess := h.createSession("Carbon P1-3 blocked", "act", false)
@@ -4183,6 +4197,7 @@ func TestCarbonP13HandoffReplyGuardsBusyQueueAndQuotaOrdering(t *testing.T) {
 // Stop All follow-up sweep, preventing RegisterSession from resurrecting a dead
 // provider session via LoadSession on the next turn.
 func TestCarbonP14DirtyACPRefClearedOnErrorExternalCancelAndPostSnapshotStopAll(t *testing.T) {
+	t.Parallel()
 	t.Run("FailedTurnClearsACPRefAndPreventsDeadSessionLoad", func(t *testing.T) {
 		drv := &flexStubDriver{
 			onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
@@ -4559,6 +4574,7 @@ func (c *hookNowClock) Now() time.Time {
 // acp_session_ref and frozen_prefix_sha256 while keeping 'waiting_exec' for the still-running
 // detached job.
 func TestRemainingP11WaitingExecTurnFailureAndExternalCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("InFlightTurnFailureDuringWaitingExecTransitionsErroredBeforeBusAndPreservesQueue", func(t *testing.T) {
 		fakeClock := config.NewFakeClock(time.Unix(1_700_000_500, 0))
 		syncArmedCh := make(chan string, 1)
@@ -5055,6 +5071,7 @@ func detachLocalExecFIFO(
 // post-finishActiveDispatch defer transitions running -> idle and drains prompt_queue WITHOUT
 // emitting a B4 "Turn canceled" state_delta or wiping acp_session_ref / frozen_prefix_sha256.
 func TestRemainingP12WaitingExecIsTurnActiveTOCTOUAndNormalCompletion(t *testing.T) {
+	t.Parallel()
 	t.Run("SimulatedTOCTOUIsTurnActiveFalseAfterUpdateTransitionsIdleAndDrainsQueue", func(t *testing.T) {
 		fakeClock := config.NewFakeClock(time.Unix(1_700_000_700, 0))
 		syncArmedCh := make(chan string, 1)
@@ -5857,6 +5874,7 @@ func (u *unwrappingTestBackend) StopSession(ctx context.Context, sessionID strin
 // receive SetIsTurnActive and SetOnWaitingExecCleared. It also pins the ACP half of
 // hasActiveDispatch (WorkerManager.HasActiveTurn).
 func TestWaitingExecWiredThroughCustomBackendUnwrapperAndACPActiveTurn(t *testing.T) {
+	t.Parallel()
 	t.Run("UnwrapperWiredCallbacksKeepInFlightTurnRunning", func(t *testing.T) {
 		fakeClock := config.NewFakeClock(time.Unix(1_700_000_900, 0))
 		syncArmedCh := make(chan string, 1)

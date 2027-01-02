@@ -258,6 +258,8 @@ func cmdCheckConfig(args []string, stdout, stderr io.Writer) error {
 	authTokenFileOverride := fs.String("auth-token-file", "", "override auth_token_file")
 	var projectTOMLs stringSliceFlag
 	fs.Var(&projectTOMLs, "project-toml", "path to .ace/project.toml to validate (repeatable)")
+	var recipesDirs stringSliceFlag
+	fs.Var(&recipesDirs, "recipes-dir", "path to directory of *.toml ACE recipes to validate (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -277,16 +279,63 @@ func cmdCheckConfig(args []string, stdout, stderr io.Writer) error {
 	if err := validateDaemonListenAuth(&bundle.Daemon); err != nil {
 		return err
 	}
+
+	checkedRecipeDirs := make(map[string]bool)
+	totalRecipes := 0
+	validateRecipesDir := func(dir string, mustExist bool) error {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			return errors.New("check-config: --recipes-dir must not be empty")
+		}
+		info, serr := os.Lstat(trimmed)
+		if serr != nil {
+			if !mustExist && errors.Is(serr, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("check-config: stat recipes dir %s: %w", trimmed, serr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("check-config: recipes dir %s must not be a symlink", trimmed)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("check-config: recipes dir %s is not a directory", trimmed)
+		}
+		key := canonicalDirKey(trimmed)
+		if checkedRecipeDirs[key] {
+			return nil
+		}
+		checkedRecipeDirs[key] = true
+		loaded, rerr := config.LoadRecipesDir(trimmed)
+		if rerr != nil {
+			return fmt.Errorf("check-config: %w", rerr)
+		}
+		totalRecipes += len(loaded)
+		return nil
+	}
+
+	for _, rd := range recipesDirs {
+		if rerr := validateRecipesDir(rd, true); rerr != nil {
+			return rerr
+		}
+	}
 	for _, pt := range projectTOMLs {
 		if _, perr := config.LoadProjectRepoConfig(pt); perr != nil {
 			return perr
+		}
+		ptDir := filepath.Dir(pt)
+		adjRecipesDir := filepath.Join(ptDir, ".ace", "recipes")
+		if filepath.Base(ptDir) == ".ace" {
+			adjRecipesDir = filepath.Join(ptDir, "recipes")
+		}
+		if rerr := validateRecipesDir(adjRecipesDir, false); rerr != nil {
+			return rerr
 		}
 	}
 	if err := lintKnowledgeDirs(&bundle.Daemon, bf.configDir, true, stderr); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(stdout, "OK: %d engine(s), %d profile(s), %d project(s), %d plugin(s), %d project.toml(s)\n",
-		len(bundle.Engines.Engines), len(bundle.Profiles), len(bundle.Daemon.Projects), len(bundle.Plugins), len(projectTOMLs)); err != nil {
+	if _, err := fmt.Fprintf(stdout, "OK: %d engine(s), %d profile(s), %d project(s), %d plugin(s), %d project.toml(s), %d recipe(s)\n",
+		len(bundle.Engines.Engines), len(bundle.Profiles), len(bundle.Daemon.Projects), len(bundle.Plugins), len(projectTOMLs), totalRecipes); err != nil {
 		return err
 	}
 	return nil

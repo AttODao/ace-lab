@@ -29430,3 +29430,302 @@ const mkDraft = (id, text, updatedAt) => ({
 `
 	runEmbeddedSPAScriptHarness(t, "draft_sync_review_round1_fixes_harness", harness)
 }
+
+func TestWebSPACheckJSZeroErrors(t *testing.T) {
+	// Zero-build embed invariant: tsconfig.json and types.d.ts must live in internal/web/
+	// (NOT inside internal/web/static/ or StaticFS()).
+	staticFS := StaticFS()
+	for _, forbidden := range []string{"tsconfig.json", "types.d.ts"} {
+		if _, err := fs.Stat(staticFS, forbidden); err == nil {
+			t.Fatalf("StaticFS() must not embed %s", forbidden)
+		}
+		if _, err := os.Stat(forbidden); err != nil {
+			t.Fatalf("expected %s in internal/web/: %v", forbidden, err)
+		}
+	}
+
+	tscPath, err := exec.LookPath("tsc")
+	if err != nil {
+		t.Fatalf("tsc binary missing from PATH (needed for non-skipping checkJs verification): %v", err)
+	}
+	cmd := exec.Command(tscPath, "--project", "tsconfig.json", "--noEmit")
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("tsc --project tsconfig.json --noEmit failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestWebSPABatchPinSteerUI(t *testing.T) {
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {},
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener() {}, removeEventListener() {},
+    focus() {}, scrollIntoView() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; }
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+let fetchMode = 'ok';
+const postCalls = [];
+const ctx = {
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:9119', hash: '' },
+    history: { length: 1, state: null, pushState() {}, replaceState() {}, back() {} },
+    addEventListener() {}, removeEventListener() {},
+    matchMedia: () => ({ matches: false })
+  },
+  document: {
+    documentElement: { lang: 'en', setAttribute() {}, dataset: {} },
+    body: makeEl('body', 'body'),
+    title: '',
+    activeElement: null,
+    getElementById: (id) => getEl(id),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+    removeEventListener() {},
+    createElement: (tag) => makeEl('', tag)
+  },
+  navigator: { language: 'en-US', languages: ['en-US'] },
+  localStorage: { _m: new Map(), getItem(k) { return this._m.has(k) ? this._m.get(k) : null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+  URLSearchParams, TextEncoder,
+  setTimeout, clearTimeout, setInterval, clearInterval,
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (method === 'POST' && String(url).includes('/messages')) {
+      postCalls.push({ url: String(url), method, body: opts && opts.body ? JSON.parse(opts.body) : null });
+      if (fetchMode === 'network_err') throw new TypeError('Failed to fetch');
+      if (fetchMode === 'http_500') {
+        return {
+          ok: false, status: 500,
+          headers: { get: () => 'application/json' },
+          json: async () => ({ error: { code: 'internal_error', message: 'Backend <script>boom</script>' } }),
+          text: async () => ''
+        };
+      }
+      return {
+        ok: true, status: 202,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ id: 'msg-1', delivery: 'steer', status: 'accepted' }),
+        text: async () => ''
+      };
+    }
+    if (String(url).includes('/api/v1/bootstrap')) {
+      return {
+        ok: true, status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          projects: [],
+          sessions_buckets: {
+            needs_attention: [],
+            active_now: [{ id: 's-pin-1', title: 'Pin Review Test', attention_state: 'running', engine_id: 'eng-1', mode: 'act' }],
+            recent: []
+          },
+          workers: { warm: 1, max_warm: 2, running: 1 },
+          quota: [],
+          available_models: []
+        }),
+        text: async () => ''
+      };
+    }
+    if (String(url).includes('/api/v1/sessions/s-pin-1')) {
+      return {
+        ok: true, status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          session: { id: 's-pin-1', title: 'Pin Review Test', attention_state: 'running', engine_id: 'eng-1', mode: 'act' },
+          events: [],
+          checkpoints: [],
+          prompt_queue: []
+        }),
+        text: async () => ''
+      };
+    }
+    return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({}), text: async () => '' };
+  },
+  console
+};
+ctx.window.window = ctx.window;
+ctx.window.document = ctx.document;
+vm.createContext(ctx);
+for (const fp of scriptFiles) {
+  vm.runInContext(fs.readFileSync(fp, 'utf8'), ctx, { filename: fp });
+}
+
+const AceLab = ctx.window.AceLab;
+const state = AceLab.state;
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  state.currentSessionId = 's-pin-1';
+  state.currentSession = { id: 's-pin-1', title: 'Pin Review Test', attention_state: 'running', engine_id: 'eng-1', mode: 'act' };
+  state.draft = null;
+  state.sessionsBuckets = { needs_attention: [], active_now: [state.currentSession], recent: [] };
+  // 1. Multi-line diff pin creation via file_viewer.js actions.
+  state.filePanelOpen = true;
+  state.fileViewMode = 'file';
+  state.fileTab = 'source';
+  state.fileCurrent = {
+    name: 'app.js',
+    rel_path: 'internal/web/static/app.js',
+    path: 'internal/web/static/app.js',
+    kind: 'code',
+    content: 'line 1\nline 2 <img src=x onerror=alert(1)>\nline 3\nline 4'
+  };
+  AceLab.renderFileDrawer();
+  AceLab.actions['fv-select-line']({ dataset: { line: '2' } }, { shiftKey: false });
+  AceLab.actions['fv-select-line']({ dataset: { line: '3' } }, { shiftKey: true });
+  assert.strictEqual(state.reviewPinSelectionStart, 2, 'multi-line range start=2');
+  assert.strictEqual(state.reviewPinSelectionEnd, 3, 'multi-line range end=3');
+  getEl('fv-pin-comment-in').value = 'Escape <script>alert(1)</script> here';
+  AceLab.actions['fv-pin-submit']();
+  assert.strictEqual(state.reviewPins.length, 1, 'diff pin added from file viewer');
+  assert.strictEqual(state.reviewPins[0].kind, 'diff_line');
+  assert.strictEqual(state.reviewPins[0].lineStart, 2);
+  assert.strictEqual(state.reviewPins[0].lineEnd, 3);
+  assert(state.reviewPins[0].lineText.includes('line 2 <img'), 'exact multi-line slice captured');
+
+  // 2. Visual/DOM EvidenceManifestV2 pin creation via cards_evidence_handoff.js actions.
+  const validSha = 'a'.repeat(64);
+  state.evidence = {
+    turn_seq: 3,
+    manifest: {
+      schema_version: 2,
+      base_sha: 'base123',
+      head_sha: 'head456',
+      gate_summary_line: 'visual check failed',
+      checks: [{
+        check_name: 'web-ui',
+        capture_kind: 'web_playwright',
+        status: 'failed',
+        presentation_mode: 'before_after',
+        captures: [{
+          viewport: '1280x800',
+          before_blob: 'sha256:' + 'b'.repeat(64),
+          after_blob: 'sha256:' + validSha,
+          pixel_diff_ratio: 0.12
+        }],
+        dom_invariant_violations: [{
+          code: 'wcag_contrast',
+          viewport: '1280x800',
+          selector: 'button.<svg onload=alert(2)>',
+          message: 'Contrast 2.1 < 4.5 <img src=x onerror=alert(3)>'
+        }]
+      }]
+    }
+  };
+  AceLab.renderEvidenceCard();
+  const evHTML = getEl('ev-card').innerHTML;
+  assert(evHTML.includes('data-action="ev-pin-capture"'), 'capture pin button rendered');
+  assert(evHTML.includes('data-action="ev-pin-violation"'), 'violation pin button rendered');
+  assert(!evHTML.includes('<svg onload=alert(2)>'), 'violation selector escaped in ev-card');
+  assert(!evHTML.includes('<img src=x onerror=alert(3)>'), 'violation message escaped in ev-card');
+  AceLab.actions['ev-pin-violation']({ dataset: { checkIdx: '0', violIdx: '0' } });
+  getEl('ev-pin-comment-in').value = 'Fix contrast " onmouseover="evil()';
+  AceLab.actions['ev-pin-submit']();
+  assert.strictEqual(state.reviewPins.length, 2, 'visual violation pin added');
+  assert.strictEqual(state.reviewPins[1].kind, 'visual_evidence');
+  assert.strictEqual(state.reviewPins[1].violationRule, 'wcag_contrast');
+  assert.strictEqual(state.reviewPins[1].screenshotHash, validSha);
+
+  // 3. Tray XSS escaping verification.
+  AceLab.renderReviewPinTray();
+  const tray = getEl('review-pin-tray');
+  assert.strictEqual(tray.hidden, false, 'tray visible with 2 pins');
+  assert(!tray.innerHTML.includes('<script>alert(1)</script>'), 'comment script tag escaped');
+  assert(!tray.innerHTML.includes('<img src=x onerror=alert(1)>'), 'snippet img tag escaped');
+  assert(!tray.innerHTML.includes('<svg onload=alert(2)>'), 'selector svg tag escaped');
+  assert(!tray.innerHTML.includes('onmouseover="evil()'), 'attribute injection escaped');
+  assert(tray.innerHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'escaped comment present');
+
+  // 4. Fail-safe pin retention on HTTP 500 & network error, clear ONLY on 2xx success.
+  fetchMode = 'http_500';
+  const r500 = await AceLab.sendBatchSteerPins();
+  assert.strictEqual(r500.ok, false, 'HTTP 500 returns ok=false');
+  assert.strictEqual(state.reviewPins.length, 2, 'HTTP 500 retains all queued pins');
+  assert.strictEqual(tray.hidden, false, 'tray remains visible after HTTP 500');
+  assert(!tray.innerHTML.includes('<script>boom</script>'), 'error banner escaped');
+  assert(tray.innerHTML.includes('&lt;script&gt;boom&lt;/script&gt;'), 'escaped error shown in tray');
+
+  fetchMode = 'network_err';
+  const rNet = await AceLab.sendBatchSteerPins();
+  assert.strictEqual(rNet.ok, false, 'network error returns ok=false');
+  assert.strictEqual(state.reviewPins.length, 2, 'network error retains all queued pins');
+
+  fetchMode = 'ok';
+  const callsBeforeOk = postCalls.length;
+  const rOk = await AceLab.sendBatchSteerPins();
+  assert.strictEqual(rOk.ok, true, '2xx returns ok=true');
+  assert.strictEqual(rOk.count, 2, '2xx reports 2 sent pins');
+  assert.strictEqual(postCalls.length, callsBeforeOk + 1, 'exactly ONE POST fired for batch steer');
+  const sentReq = postCalls[postCalls.length - 1];
+  assert.strictEqual(sentReq.url, '/api/v1/sessions/s-pin-1/messages');
+  assert.strictEqual(sentReq.body.delivery, 'steer', 'delivery must be steer');
+  assert(sentReq.body.content.includes('internal/web/static/app.js:L2-L3'), 'batch content includes multi-line diff range');
+  assert(sentReq.body.content.includes('wcag_contrast'), 'batch content includes visual violation rule');
+  assert.deepStrictEqual(sentReq.body.attachment_hashes, [validSha], 'valid screenshot hash attached');
+  assert.strictEqual(state.reviewPins.length, 0, 'pins cleared ONLY after 2xx success');
+  assert.strictEqual(tray.hidden, true, 'tray hidden once pins cleared');
+
+  // 5. Caps: MAX_REVIEW_PINS = 50 and MAX_BATCH_STEER_BYTES = 256 KiB.
+  assert.strictEqual(AceLab.MAX_REVIEW_PINS, 50);
+  assert.strictEqual(AceLab.MAX_BATCH_STEER_BYTES, 256 * 1024);
+  for (let i = 1; i <= 50; i++) {
+    const res = AceLab.addReviewPin({ kind: 'diff_line', path: 'a.go', lineStart: i, lineEnd: i, lineText: 'x', comment: 'c' + i });
+    assert.strictEqual(res.ok, true, 'pin #' + i + ' accepted');
+  }
+  const res51 = AceLab.addReviewPin({ kind: 'diff_line', path: 'a.go', lineStart: 51, lineEnd: 51, lineText: 'x', comment: 'overflow' });
+  assert.strictEqual(res51.ok, false, '51st pin rejected');
+  assert.strictEqual(state.reviewPins.length, 50, 'queue remains capped at 50');
+
+  const firstId = state.reviewPins[0].id;
+  AceLab.actions['review-pin-remove']({ dataset: { pinId: firstId } });
+  assert.strictEqual(state.reviewPins.length, 49, 'single pin removed');
+  AceLab.actions['review-pins-clear']();
+  assert.strictEqual(state.reviewPins.length, 0, 'all pins cleared');
+
+  const hugeComment = 'x'.repeat(270 * 1024);
+  const resHuge = AceLab.addReviewPin({ kind: 'diff_line', path: 'big.go', lineStart: 1, lineEnd: 1, lineText: 'y', comment: hugeComment });
+  assert.strictEqual(resHuge.ok, false, 'pin exceeding 256 KiB rejected');
+  assert.strictEqual(state.reviewPins.length, 0, 'oversized pin not added');
+  const fmtOversized = AceLab.formatBatchSteerMessage([{ id: 'raw-1', kind: 'diff_line', path: 'big.go', lineStart: 1, lineEnd: 1, lineText: 'y', comment: hugeComment, createdAt: 1 }]);
+  assert.strictEqual(fmtOversized.truncated, true, 'formatBatchSteerMessage flags truncation over 256 KiB');
+  assert(fmtOversized.bytes <= 256 * 1024, 'formatted bytes strictly <= 256 KiB');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "batch_pin_steer_ui_harness", harness)
+}

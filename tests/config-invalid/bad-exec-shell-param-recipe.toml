@@ -1,0 +1,12 @@
+name = "bad-exec-shell-param"
+description = "Recipe attempting parameter interpolation inside exec shell prompt_spec"
+
+[params.target]
+description = "Target package"
+default = "./..."
+
+[[nodes]]
+id = "run-tests"
+title = "Run package tests"
+kind = "exec"
+prompt_spec = "go test {{target}}"

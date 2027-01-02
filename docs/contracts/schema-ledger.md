@@ -5,13 +5,13 @@ Status: normative single source of truth (SSOT). Machine-verified.
 ## CurrentSchemaVersion
 
 ```
-CurrentSchemaVersion = 15
+CurrentSchemaVersion = 16
 ```
 
-Declared once, in `internal/db/schema.go` (`const CurrentSchemaVersion = 15`). Every change to
+Declared once, in `internal/db/schema.go` (`const CurrentSchemaVersion = 16`). Every change to
 `core.db` DDL must append a new migration and bump this constant in the same change.
 
-## Migration Ledger (`v1`..`v15`)
+## Migration Ledger (`v1`..`v16`)
 
 Applied in order by `applyMigrations` (`internal/db/db.go`), each inside one transaction, each
 recorded in `schema_migrations(version, applied_at)`. A migration whose `version` row already
@@ -34,6 +34,7 @@ exists is skipped, so migrations must be idempotent on replay.
 | v13 | `0013_session_pin` | Adds the nullable `sessions.pinned_at INTEGER` column (Unix seconds, `NULL` = unpinned) guarded by `hasTableColumnTx`, so replayed runs are no-ops and every existing session row stays unpinned. |
 | v14 | `0014_swarm_review_rounds` | Idempotently adds nullable `projects.plan_swarm_review_rounds INTEGER`, `projects.impl_swarm_review_rounds INTEGER`, `sessions.plan_swarm_review_rounds INTEGER`, and `sessions.impl_swarm_review_rounds INTEGER` (each guarded by `hasTableColumnTx`, `NULL` = inherit parent scope, `0` = disabled, `-1` = unlimited, `1..50` = finite cap), so replayed runs are no-ops and every existing row stays `NULL` = inherit. |
 | v15 | `v15_auth_tokens_and_share_links` | Creates `api_tokens` (scoped API tokens storing SHA-256 `token_hash`, `scopes_json`, optional `session_id`, `expires_at`, `revoked_at`, `created_at`, `last_used_at`) and `share_links` (signed read-only guest share links referencing `sessions(id) ON DELETE CASCADE` with `secret_hash`, `label`, `expires_at`, `revoked_at`, `created_at`) plus `idx_api_tokens_hash_revoked` and `idx_share_links_session_id`. |
+| v16 | `v16_flow_peer_mailbox` | Creates `flow_mailbox_messages` (bounded peer-to-peer Flow worker mailbox with composite foreign keys to `flow_runs(id)` and `flow_nodes(run_id, id)` `ON DELETE CASCADE`, `CHECK(round_trip >= 1)`, and `CHECK(verdict IN ('', 'GO', 'CONDITIONAL_GO', 'NO_GO'))`) plus `idx_flow_mailbox_run_to` and `idx_flow_mailbox_pair`; idempotently adds `flow_runs.max_peer_round_trips INTEGER NOT NULL DEFAULT 0` (guarded by `hasTableColumnTx`; `0` = default `3`, range `0..50`). |
 
 ## `core.db` Table Ledger
 
@@ -52,7 +53,7 @@ tables (`events_fts_data`, `events_fts_idx`, `events_fts_content`, `events_fts_d
 | `events` | v1 | Append-only event log, `seq INTEGER PRIMARY KEY AUTOINCREMENT`; index `idx_events_session_turn`; `payload_blob_sha256` references `attachments`. |
 | `events_fts` | v1 | FTS5 virtual table (`tokenize = 'trigram'`) over `session_id` (unindexed), `project_tokens`, `title`, `summary_text`, `error_or_cmd_excerpt`, `changed_files_text`. Maintained by the `events_ad` delete trigger plus explicit upserts. Since v12 the `title` and `project_tokens` columns are always blank: title matching reads live `sessions.title` and project filtering reads `session_project_tokens`, so session renames and project promotion never rewrite historical FTS rows. |
 | `prompt_queue` | v1 | Queued composer prompts per session with `attachment_hashes` JSON and monotonic `position`. |
-| `flow_runs` | v1 | Flow DAG run header bound to a primary project. |
+| `flow_runs` | v1 | Flow DAG run header bound to a primary project; v16 adds `max_peer_round_trips INTEGER NOT NULL DEFAULT 0` (per-run peer mailbox round-trip cap; `0` = default `3`, valid `0..50`). |
 | `flow_nodes` | v1 | Flow node rows; v8 adds engine/model/effort/fallback columns; v9 rebuilds with `PRIMARY KEY (run_id, id)` and composite FKs. Index `idx_flow_nodes_run_status`. |
 | `flow_edges` | v1 | Flow DAG edges; v9 rebuilds with composite FK to `flow_nodes(run_id, id)`. |
 | `outbox_notifications` | v1 | Outbox for external notification delivery with `external_upsert_key`; index `idx_outbox_upsert_unresolved`. |
@@ -76,6 +77,7 @@ tables (`events_fts_data`, `events_fts_idx`, `events_fts_content`, `events_fts_d
 | `event_short_tokens` | v12 | Indexed 1-2 rune search tokens, `PRIMARY KEY (token, event_seq)` with `event_seq` referencing `events(seq) ON DELETE CASCADE` and `idx_event_short_tokens_event_seq`. Populated by `InsertEventTx`/`RebuildFTS` from `summary_text`, `error_or_cmd_excerpt`, and `checkpoints.changed_files_text`. |
 | `api_tokens` | v15 | Scoped API token ledger (`id`, `name`, unique SHA-256 `token_hash`, `scopes_json`, optional `session_id` binding, nullable `expires_at`, `revoked_at`, `created_at`, `last_used_at`); index `idx_api_tokens_hash_revoked`. Raw secrets are returned once at creation and never stored. |
 | `share_links` | v15 | Read-only guest share link ledger (`id`, `session_id` referencing `sessions(id) ON DELETE CASCADE`, `secret_hash`, `label`, nullable `expires_at`, `revoked_at`, `created_at`); index `idx_share_links_session_id`. |
+| `flow_mailbox_messages` | v16 | Bounded peer-to-peer Flow worker mailbox (`id`, `run_id`, `from_node_id`, `to_node_id`, `round_trip >= 1`, `verdict` in `''`/`GO`/`CONDITIONAL_GO`/`NO_GO`, scrubbed `body` `<= 16 KiB`, `created_at`) with cascading composite FKs to `flow_runs(id)` and `flow_nodes(run_id, id)`; indexes `idx_flow_mailbox_run_to` and `idx_flow_mailbox_pair`. |
 | `flow_node_meta` | lazy (not a migration) | Execution metadata per node (`PRIMARY KEY (run_id, node_id)`). Created on demand by `internal/flow` when a Flow engine is initialized, so FlowEngine-less databases legitimately lack it. Rebuilt by v9 only if already present. |
 
 ## `archive.db` Table Ledger
@@ -123,6 +125,8 @@ for primary keys and unique constraints are omitted.
 | `idx_event_short_tokens_event_seq` | `event_short_tokens` | `(event_seq)` | v12 |
 | `idx_api_tokens_hash_revoked` | `api_tokens` | `(token_hash, revoked_at)` | v15 |
 | `idx_share_links_session_id` | `share_links` | `(session_id)` | v15 |
+| `idx_flow_mailbox_run_to` | `flow_mailbox_messages` | `(run_id, to_node_id, id)` | v16 |
+| `idx_flow_mailbox_pair` | `flow_mailbox_messages` | `(run_id, from_node_id, to_node_id)` | v16 |
 
 ## Migration Application Contract
 

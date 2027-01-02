@@ -51,6 +51,7 @@ func queryIntCols(t *testing.T, env *testEnv, query string, args ...any) (sql.Nu
 }
 
 func TestSwarmReviewRoundsGlobalSettingsPatchDelete(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	busSub := env.bus.Subscribe(64)
 	defer busSub.Close()
@@ -125,6 +126,7 @@ func TestSwarmReviewRoundsGlobalSettingsPatchDelete(t *testing.T) {
 }
 
 func TestSwarmReviewRoundsProjectAPI(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	busSub := env.bus.Subscribe(64)
 	defer busSub.Close()
@@ -229,6 +231,7 @@ func TestSwarmReviewRoundsProjectAPI(t *testing.T) {
 }
 
 func TestSwarmReviewRoundsSessionAPI(t *testing.T) {
+	t.Parallel()
 	subReady := make(chan struct{}, 1)
 	env := newTestEnv(t, envConfig{onStreamSubscribed: func() {
 		select {
@@ -367,6 +370,7 @@ func TestSwarmReviewRoundsSessionAPI(t *testing.T) {
 }
 
 func TestSwarmReviewRoundsThreeScopePrecedenceWiring(t *testing.T) {
+	t.Parallel()
 	captureFile := filepath.Join(t.TempDir(), "fake-acp-swarm-policy.jsonl")
 	stub := newStubSwarmRuntime(1750000000)
 	swarmRev := &countingSwarmReviewer{}
@@ -529,6 +533,7 @@ func TestSwarmReviewRoundsThreeScopePrecedenceWiring(t *testing.T) {
 }
 
 func TestSwarmReviewRoundsBootstrapProjectOverridesAndSessionEffective(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/projects/pf", map[string]any{
@@ -615,6 +620,7 @@ func TestSwarmReviewRoundsBootstrapProjectOverridesAndSessionEffective(t *testin
 }
 
 func TestSwarmReviewRoundsSessionCreateIdempotency(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	postSession := func(body map[string]any, idemKey string) (int, []byte) {
 		t.Helper()
@@ -678,6 +684,7 @@ func TestSwarmReviewRoundsSessionCreateIdempotency(t *testing.T) {
 // idempotency re-check: a key claimed by a concurrent request between the pre-transaction
 // lookup and the create transaction must still be detected as a conflicting body.
 func TestSwarmReviewRoundsSessionCreateIdempotencyTxConflict(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	body := map[string]any{
 		"primary_project_id":       "pf",
@@ -733,6 +740,7 @@ func TestSwarmReviewRoundsSessionCreateIdempotencyTxConflict(t *testing.T) {
 }
 
 func TestSwarmReviewRoundsPatchSessionAdvancesUpdatedAt(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
 		"primary_project_id": "pf", "title": "updated_at rounds",

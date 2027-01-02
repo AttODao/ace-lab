@@ -8130,8 +8130,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	ctx := context.Background()
 
 	// --- 1. Fresh open reaches the current schema version and materializes the table plus both indexes. ---
-	if CurrentSchemaVersion != 15 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 15", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 16 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 16", CurrentSchemaVersion)
 	}
 	var (
 		maxVer   int

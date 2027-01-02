@@ -3789,11 +3789,13 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 	fc := &stubFlowController{}
 	sc := &stubSwarmController{}
 	admin := &stubWorkspaceAdminController{}
+	pm := &stubPeerMailboxProvider{}
 	broker := policy.NewBroker(&config.DaemonConfig{})
 	srv := mcp.NewServer(nil, nil, broker,
 		mcp.WithFlowController(fc),
 		mcp.WithSwarmController(sc),
 		mcp.WithWorkspaceAdminController(admin),
+		mcp.WithPeerMailboxProvider(pm),
 	)
 	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
 		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
@@ -3845,7 +3847,7 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 		})},
 	}
 
-	var sawSwarmPost, sawSettingsUpdate bool
+	var sawSwarmPost, sawSettingsUpdate, sawPeerSend, sawPeerInbox bool
 	for _, vis := range visibilities {
 		if len(vis.tools) == 0 {
 			t.Fatalf("visibility %q returned 0 tools", vis.name)
@@ -3880,6 +3882,28 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 				if desc, _ := confProp["description"].(string); strings.TrimSpace(desc) == "" {
 					t.Fatalf("ace_swarm_post confidence missing description: %#v", confProp)
 				}
+			case "ace_peer_send":
+				sawPeerSend = true
+				props, _ := def.InputSchema["properties"].(map[string]any)
+				vProp, _ := props["verdict"].(map[string]any)
+				if enumVals, ok := vProp["enum"].([]string); !ok || !slices.Equal(enumVals, []string{"GO", "CONDITIONAL_GO", "NO_GO"}) {
+					t.Fatalf("ace_peer_send verdict enum = %#v, want [GO CONDITIONAL_GO NO_GO]", vProp["enum"])
+				}
+				if _, hasRunID := props["run_id"]; hasRunID {
+					t.Fatalf("ace_peer_send must not expose spoofable run_id property: %#v", props)
+				}
+				if _, hasFrom := props["from_node_id"]; hasFrom {
+					t.Fatalf("ace_peer_send must not expose spoofable from_node_id property: %#v", props)
+				}
+			case "ace_peer_inbox":
+				sawPeerInbox = true
+				props, _ := def.InputSchema["properties"].(map[string]any)
+				if _, hasRunID := props["run_id"]; hasRunID {
+					t.Fatalf("ace_peer_inbox must not expose spoofable run_id property: %#v", props)
+				}
+				if _, hasNode := props["node_id"]; hasNode {
+					t.Fatalf("ace_peer_inbox must not expose spoofable node_id property: %#v", props)
+				}
 			case "ace_settings_update":
 				sawSettingsUpdate = true
 				props, _ := def.InputSchema["properties"].(map[string]any)
@@ -3906,8 +3930,9 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 			}
 		}
 	}
-	if !sawSwarmPost || !sawSettingsUpdate {
-		t.Fatalf("expected to inspect both ace_swarm_post (%v) and ace_settings_update (%v)", sawSwarmPost, sawSettingsUpdate)
+	if !sawSwarmPost || !sawSettingsUpdate || !sawPeerSend || !sawPeerInbox {
+		t.Fatalf("expected to inspect ace_swarm_post (%v), ace_settings_update (%v), ace_peer_send (%v), and ace_peer_inbox (%v)",
+			sawSwarmPost, sawSettingsUpdate, sawPeerSend, sawPeerInbox)
 	}
 
 	// Verify ace_swarm_post still accepts omitted and empty severity/confidence for backward compatibility.

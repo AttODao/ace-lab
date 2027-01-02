@@ -940,8 +940,27 @@ func TestConfigInvalidFixturesExhaustive(t *testing.T) {
 		_, err := LoadProjectRepoConfig(fixturePath)
 		return err
 	}
+	loadRecipe := func(_ *testing.T, fixturePath string) error {
+		_, err := LoadRecipeFile(fixturePath)
+		return err
+	}
 
 	expected := map[string]fixtureExpect{
+		"bad-cycle-recipe.toml": {
+			wantErr:    ErrRecipeCycle,
+			wantSubstr: "cycle",
+			load:       loadRecipe,
+		},
+		"bad-exec-shell-param-recipe.toml": {
+			wantErr:    ErrRecipeExecShellParam,
+			wantSubstr: "argv",
+			load:       loadRecipe,
+		},
+		"bad-unicode-recipe.toml": {
+			wantErr:    ErrRecipeInvalidUnicode,
+			wantSubstr: "invisible",
+			load:       loadRecipe,
+		},
 		"cycle-model.toml": {
 			wantErr:    ErrProfileInheritanceCycle,
 			wantSubstr: "cycle-a",

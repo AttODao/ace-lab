@@ -1,7 +1,8 @@
 'use strict';
 
 (() => {
-  const AceLab = (window.AceLab = window.AceLab || {});
+  /** @type {AceLabTypes.AceLabNamespace} */
+  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
   const {
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
     orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
@@ -853,9 +854,15 @@
     });
   }
 
+  /**
+   * Capture the currently focused element inside a popover host so it can be restored after re-render.
+   * @param {HTMLElement | null} host
+   * @returns {{ selector?: string, id?: string } | null}
+   */
   function capturePopoverFocusTarget(host) {
     if (!host || typeof document === 'undefined' || !document) return null;
-    const active = document.activeElement;
+    /** @type {HTMLElement | null} */
+    const active = /** @type {any} */ (document.activeElement);
     if (!active || active === host) return null;
     const isInside = typeof host.contains === 'function' ? host.contains(active) : false;
     if (!isInside) return null;
@@ -1539,7 +1546,8 @@
     sessionRoundsEventsWired = true;
     document.addEventListener('change', handleSessionRoundsChange);
     document.addEventListener('keydown', (evt) => {
-      const target = evt && evt.target;
+      /** @type {HTMLInputElement | null} */
+      const target = /** @type {any} */ (evt && evt.target);
       if (!target || !target.dataset || !target.dataset.sessionRoundsCustom) return;
       if (!evt.key || evt.key !== 'Enter') return;
       if (typeof evt.preventDefault === 'function') evt.preventDefault();

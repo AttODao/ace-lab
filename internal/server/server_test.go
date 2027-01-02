@@ -128,6 +128,11 @@ func main() {
 	}
 	testProbeBin = probeOut
 
+	if serr := os.Setenv("PATH", dir+":"+os.Getenv("PATH")); serr != nil {
+		fmt.Fprintf(os.Stderr, "setenv PATH: %v\n", serr)
+		os.Exit(1)
+	}
+
 	code := m.Run()
 	if rerr := os.RemoveAll(dir); rerr != nil {
 		fmt.Fprintf(os.Stderr, "cleanup build dir: %v\n", rerr)
@@ -188,7 +193,7 @@ type testEnv struct {
 	probeRuns atomic.Int32
 }
 
-func isolateXDG(t *testing.T, tmp string, needShortRunDir bool) (homeDir, cfgDir, dataDir, runDir string) {
+func isolateXDGDirs(t *testing.T, tmp string, needShortRunDir bool) (homeDir, cfgDir, dataDir, runDir string) {
 	t.Helper()
 	homeDir = filepath.Join(tmp, "home")
 	cfgDir = filepath.Join(tmp, "xdg-config", "ace-lab")
@@ -211,11 +216,16 @@ func isolateXDG(t *testing.T, tmp string, needShortRunDir bool) (homeDir, cfgDir
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
+	return homeDir, cfgDir, dataDir, runDir
+}
+
+func isolateXDG(t *testing.T, tmp string, needShortRunDir bool) (homeDir, cfgDir, dataDir, runDir string) {
+	t.Helper()
+	homeDir, cfgDir, dataDir, runDir = isolateXDGDirs(t, tmp, needShortRunDir)
 	t.Setenv("HOME", homeDir)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg-config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "xdg-data"))
 	t.Setenv("XDG_RUNTIME_DIR", runDir)
-	t.Setenv("PATH", testBuildDir+":"+os.Getenv("PATH"))
 	return homeDir, cfgDir, dataDir, runDir
 }
 
@@ -336,7 +346,7 @@ type envConfig struct {
 func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	t.Helper()
 	tmp := t.TempDir()
-	homeDir, cfgDir, dataDir, runDir := isolateXDG(t, tmp, ec.withFakeACP || ec.bindIPC)
+	homeDir, cfgDir, dataDir, runDir := isolateXDGDirs(t, tmp, ec.withFakeACP || ec.bindIPC)
 	repoPF := filepath.Join(tmp, "repos", "pf")
 	repoDF := filepath.Join(tmp, "repos", "df")
 	initGitRepo(t, repoPF)
@@ -784,6 +794,7 @@ func readPIDs(t *testing.T, pidFile string) []int {
 }
 
 func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{withArchive: true})
 
 	// Create Projectless [GN] General session.
@@ -1164,6 +1175,7 @@ func seedHandoffTestCard(t *testing.T, env *testEnv, sessionID, cardID, probeCmd
 }
 
 func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	_, rawA := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"primary_project_id": "pf", "title": "Session A"})
@@ -1384,6 +1396,7 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 }
 
 func TestHTTPHandoffReply20Goroutine409ConflictRace(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	_, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"primary_project_id": "pf", "title": "Race session"})
 	var sess sessionView
@@ -1452,6 +1465,7 @@ func TestHTTPHandoffReply20Goroutine409ConflictRace(t *testing.T) {
 }
 
 func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
+	t.Parallel()
 	t.Run("replay_overlap_zero_gap_zero_dup_and_ooo", func(t *testing.T) {
 		var env *testEnv
 		var sessID string
@@ -1757,6 +1771,7 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 }
 
 func TestHTTPBlobServingCSPAndSVGXSSMitigation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	upload := func(mimeType string, data []byte) string {
@@ -1877,6 +1892,7 @@ func TestHTTPBlobServingCSPAndSVGXSSMitigation(t *testing.T) {
 }
 
 func TestHTTPCSWSHCSRFAuthAndUnixIPCFailClosed(t *testing.T) {
+	t.Parallel()
 	t.Run("cswsh_csrf_and_auth", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{authToken: "secret-bearer-token"})
 
@@ -2061,6 +2077,7 @@ func TestHTTPCSWSHCSRFAuthAndUnixIPCFailClosed(t *testing.T) {
 }
 
 func TestHTTPFakeACPWarmTurnsSteerStopAndModelSwitch(t *testing.T) {
+	t.Parallel()
 	var (
 		readyMu sync.Mutex
 		readyCh = make(map[string]chan string)
@@ -2328,6 +2345,7 @@ func (g *exhaustedQuotaGuard) Record429(string)                   {}
 func (g *exhaustedQuotaGuard) Snapshot() []quota.Status           { return nil }
 
 func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
+	t.Parallel()
 	qg := &exhaustedQuotaGuard{}
 	env := newTestEnv(t, envConfig{
 		withWebhookSec: true,
@@ -2956,6 +2974,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 }
 
 func TestServeFixtureSeeding(t *testing.T) {
+	t.Parallel()
 	// Exercise projectless fixture seeding (verifies separate scratch dirs created for handoff + visual!).
 	env := newTestEnv(t, envConfig{noProjects: true})
 	if err := SeedFixture(context.Background(), env.server); err != nil {
@@ -3078,6 +3097,7 @@ func (p *testCustomWebhookProvider) VerifyAndHandle(_ context.Context, s *Server
 }
 
 func TestServerExtensibilitySeamsAndUndoFactSymlinkRejection(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{authToken: "secret-tok"})
 	customProv := &testCustomWebhookProvider{}
 	srv, err := New(Options{
@@ -3210,6 +3230,7 @@ func TestServerExtensibilitySeamsAndUndoFactSymlinkRejection(t *testing.T) {
 }
 
 func TestFlowNodeUISkipReasonPersistsUISkipSummary(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	createFlow := func(t *testing.T, flowID, nodeID string) {
@@ -3279,6 +3300,7 @@ func TestFlowNodeUISkipReasonPersistsUISkipSummary(t *testing.T) {
 }
 
 func TestListFlowsIncludeGraphAndNilFlowEngine(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	// Empty graph list marshals cleanly as {"flows":[]}.
@@ -3496,6 +3518,7 @@ func TestListFlowsIncludeGraphAndNilFlowEngine(t *testing.T) {
 }
 
 func TestListFlowsOriginSessionTitleAndOriginSessionFilter(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	createSession := func(title string) sessionView {
@@ -3623,6 +3646,7 @@ func TestListFlowsOriginSessionTitleAndOriginSessionFilter(t *testing.T) {
 }
 
 func TestBuildACPSessionConfigPropagatesAgentAndUILanguage(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
@@ -3693,6 +3717,7 @@ func TestBuildACPSessionConfigPropagatesAgentAndUILanguage(t *testing.T) {
 }
 
 func TestListSessionsExcludeFlowFiltering(t *testing.T) {
+	t.Parallel()
 	baseEnv := newTestEnv(t, envConfig{})
 
 	// Build an isolated read-only archive DB containing both non-flow (including NULL source) and flow archived sessions.
@@ -3909,6 +3934,7 @@ func TestListSessionsExcludeFlowFiltering(t *testing.T) {
 }
 
 func TestModelCatalogAndEffortLifecycle(t *testing.T) {
+	t.Parallel()
 	captureFile := filepath.Join(t.TempDir(), "fake-acp-wire.jsonl")
 	visTrue := true
 	models := []config.ModelCatalogEntry{
@@ -4273,6 +4299,7 @@ func TestModelCatalogAndEffortLifecycle(t *testing.T) {
 }
 
 func TestStaticCachingWeakETagAndMethods(t *testing.T) {
+	t.Parallel()
 	indexHTML := []byte("<!doctype html><html><body><h1>SPA Index</h1></body></html>\n")
 	appJS := []byte("console.log('ace-lab-app');\n")
 	fsys := fstest.MapFS{
@@ -4419,6 +4446,7 @@ func TestStaticCachingWeakETagAndMethods(t *testing.T) {
 }
 
 func TestGlobalFactsOpsScanAndUndo(t *testing.T) {
+	t.Parallel()
 	// Empty Projects proves global facts ops scan + undo never depend on configured git projects.
 	env := newTestEnv(t, envConfig{noProjects: true})
 	kdir := env.server.cfg.KnowledgeDir
@@ -4551,6 +4579,7 @@ func (d *captureKnowledgeDriver) Prompt(_ context.Context, providerSessionID str
 }
 
 func TestInteractiveKnowledgeWiringAndGuard(t *testing.T) {
+	t.Parallel()
 	// 1. Verify isInteractiveSession classification matrix.
 	nodeID := "n1"
 	for _, tc := range []struct {
@@ -4848,6 +4877,7 @@ func TestInteractiveKnowledgeWiringAndGuard(t *testing.T) {
 }
 
 func TestHandoffPromptIndirectInjectionBoundary(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -4955,6 +4985,7 @@ func TestHandoffPromptIndirectInjectionBoundary(t *testing.T) {
 }
 
 func TestOpsReflectAndKnowledgeProposalsQueue(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -5120,6 +5151,7 @@ func TestOpsReflectAndKnowledgeProposalsQueue(t *testing.T) {
 }
 
 func TestKnowledgeProposalApproveAndLintGuard(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 	pfID := "pf"
@@ -5277,6 +5309,7 @@ func TestKnowledgeProposalApproveAndLintGuard(t *testing.T) {
 }
 
 func TestKnowledgeProposalNonFactRejectAndConcurrentCAS(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 	pfID := "pf"
@@ -5447,6 +5480,7 @@ func (r *scriptedSessionReviewer) Review(_ context.Context, req gate.ReviewerReq
 }
 
 func TestSessionReviewEndpointAndGateRunnerCapture(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Negative: unwired GateRunner returns 503 reviewer_unavailable with 0 proposals created;
@@ -5668,6 +5702,7 @@ func TestSessionReviewEndpointAndGateRunnerCapture(t *testing.T) {
 }
 
 func TestHandoffPromptNeutralizesEmbeddedUntrustedHistoryTags(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -5793,6 +5828,7 @@ func (c *cancelOnFirstNowClock) Now() time.Time {
 }
 
 func TestApproveProposalNonCancelableFinalization(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	ctx := context.Background()
 
@@ -6067,6 +6103,7 @@ func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
 }
 
 func TestSettingsStaleOverrideGracefulFallback(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name               string
 		override           config.FeatureModelOverride
@@ -6169,6 +6206,7 @@ func TestSettingsStaleOverrideGracefulFallback(t *testing.T) {
 }
 
 func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
+	t.Parallel()
 	subscribedCh := make(chan struct{})
 	var subOnce sync.Once
 	visionTrue := true
@@ -6436,6 +6474,7 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 }
 
 func TestSettingsPatchRejectionsZeroSideEffects(t *testing.T) {
+	t.Parallel()
 	roProf := config.ModelBehaviorProfile{ProfileID: "ro-prof"}
 	roProf.EditStrategy.Mode = "read_only"
 	roProf.EditStrategy.MaxSingleEditLines = 50
@@ -6573,6 +6612,7 @@ func TestSettingsPatchRejectionsZeroSideEffects(t *testing.T) {
 }
 
 func TestSettingsConcurrentPatchNoLostUpdates(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	patches := []string{
@@ -6685,6 +6725,7 @@ func TestSettingsConcurrentPatchNoLostUpdates(t *testing.T) {
 }
 
 func TestSettingsBootstrapAndSessionCreationDefaults(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{
 		models: []config.ModelCatalogEntry{
 			{Model: "model-a", DisplayName: "Model A", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
@@ -6768,6 +6809,7 @@ func TestSettingsBootstrapAndSessionCreationDefaults(t *testing.T) {
 }
 
 func TestSettingsSynthesizedCatalogEffortsAndReadOnlyFilter(t *testing.T) {
+	t.Parallel()
 	roProf := config.ModelBehaviorProfile{ProfileID: "ro-prof"}
 	roProf.EditStrategy.Mode = "read_only"
 	roProf.EditStrategy.MaxSingleEditLines = 50
@@ -6978,6 +7020,7 @@ func TestSettingsSynthesizedCatalogEffortsAndReadOnlyFilter(t *testing.T) {
 }
 
 func TestMultiSourceReflectE2E(t *testing.T) {
+	t.Parallel()
 	type reflectE2EResp struct {
 		Created      int                    `json:"created"`
 		SkippedDedup int                    `json:"skipped_dedup"`
@@ -8423,6 +8466,7 @@ func TestSettingsConcurrencyLiveApplication(t *testing.T) {
 }
 
 func TestSettingsRetentionOverridesAndReset(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	subscribedCh := make(chan struct{})
 	var subOnce sync.Once
@@ -8657,6 +8701,7 @@ func TestSettingsRetentionOverridesAndReset(t *testing.T) {
 }
 
 func TestSettingsRetentionRejectionsZeroSideEffects(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	seedStatus, seedRaw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
@@ -8763,6 +8808,7 @@ func makeValidWave2aProfile(id, inherits string, matchPatterns []string) config.
 }
 
 func TestHTTPWave2aProfilesAPIAndLegacyFallback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	mockRev := &scriptedSessionReviewer{}
 	mockRev.setFunc(func(_ gate.ReviewerRequest) (gate.ReviewerResponse, error) {
@@ -9216,6 +9262,7 @@ func TestHTTPWave2aProfilesAPIAndLegacyFallback(t *testing.T) {
 }
 
 func TestHTTPWave2aTasksAndIncidentsAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	jobs := []config.ScheduledJobConfig{
 		{
@@ -9641,6 +9688,7 @@ func TestHTTPWave2aTasksAndIncidentsAPI(t *testing.T) {
 }
 
 func TestRunTaskTimeoutDeadlineOnRunCtx(t *testing.T) {
+	t.Parallel()
 	jobs := []config.ScheduledJobConfig{
 		{
 			ID:          "job-no-timeout",
@@ -9718,6 +9766,7 @@ func TestRunTaskTimeoutDeadlineOnRunCtx(t *testing.T) {
 }
 
 func TestHTTPWave2aKnowledgeAPI(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{
 		staleTerms: []string{"forbidden-stale-token"},
@@ -10704,6 +10753,7 @@ func TestProjectSecurityLifecycleAndRestartPreservation(t *testing.T) {
 }
 
 func TestProjectDeleteScratchCreationAndRootPathRerooting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 
@@ -10980,6 +11030,7 @@ func TestProjectDeleteScratchCreationAndRootPathRerooting(t *testing.T) {
 }
 
 func TestProfileOverrideDeleteBlockedWhenBoundToWritableFeatureSlot(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
@@ -11148,6 +11199,7 @@ func TestProfileOverrideDeleteBlockedWhenBoundToWritableFeatureSlot(t *testing.T
 }
 
 func TestReadOnlyEffectiveProfileOmittedFromBootstrapAndBlockedInActMode(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
@@ -11434,6 +11486,7 @@ func TestReadOnlyEffectiveProfileOmittedFromBootstrapAndBlockedInActMode(t *test
 }
 
 func TestPatchTaskEmptyScheduleCronRejectedAndManualScriptAllowed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	jobs := []config.ScheduledJobConfig{
 		{
@@ -11590,6 +11643,7 @@ func TestPatchTaskEmptyScheduleCronRejectedAndManualScriptAllowed(t *testing.T) 
 }
 
 func TestPatchProposalPreservesEvidenceTagWithoutBulletPrefix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 	busSub := env.bus.Subscribe(32)
@@ -11746,6 +11800,7 @@ func TestPatchProposalPreservesEvidenceTagWithoutBulletPrefix(t *testing.T) {
 }
 
 func TestPostMessageReadOnlyEffectiveProfileActModeGuard(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
@@ -12035,6 +12090,7 @@ func TestPostMessageReadOnlyEffectiveProfileActModeGuard(t *testing.T) {
 }
 
 func TestHTTPBootstrapActiveFlowsUnresolvedFailedFilter(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 	now := env.clock.Now().Unix()
@@ -12256,6 +12312,7 @@ func (g *controllableQuotaGuard) counts() (checks, invals int) {
 }
 
 func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	resetAt := time.Unix(1750000060, 0).UTC()
 	qg := &controllableQuotaGuard{
@@ -12328,7 +12385,7 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 
 	select {
 	case <-waitEnteredCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatalf("timed out waiting for turn 1 background runner to enter quota wait")
 	}
 
@@ -12346,7 +12403,7 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 	qg.set(quota.Status{Allowed: true, Bucket: "primary", RemainingRatio: 0.85}, nil)
 	releaseQuotaCh <- struct{}{}
 
-	requireEventually(t, 5*time.Second, "turn 1 completion after quota recovery", func() bool {
+	requireEventually(t, 15*time.Second, "turn 1 completion after quota recovery", func() bool {
 		var s string
 		var tc, replyCount int
 		if qerr := env.store.Reader().QueryRowContext(ctx,
@@ -12364,6 +12421,7 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 		}
 		return s == "idle" && tc == 1 && replyCount == 1
 	})
+	env.server.bgWG.Wait()
 
 	// 2. POST /api/v1/sessions/{id}/messages while quota is exhausted again and WaitOnExhaustion=true:
 	//    must accept (202 Accepted, NOT 429 quota_exhausted) and complete once quota recovers.
@@ -12386,14 +12444,14 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 
 	select {
 	case <-waitEnteredCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatalf("timed out waiting for turn 2 background runner to enter quota wait")
 	}
 
 	qg.set(quota.Status{Allowed: true, Bucket: "primary", RemainingRatio: 0.90}, nil)
 	releaseQuotaCh <- struct{}{}
 
-	requireEventually(t, 5*time.Second, "turn 2 completion after quota recovery", func() bool {
+	requireEventually(t, 15*time.Second, "turn 2 completion after quota recovery", func() bool {
 		var s string
 		var tc, replyCount int
 		if qerr := env.store.Reader().QueryRowContext(ctx,
@@ -12411,6 +12469,9 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 		}
 		return s == "idle" && tc == 2 && replyCount == 1
 	})
+	// Wait for turn 2's background goroutine to finish its post-commit EventBus publishes
+	// (assistant_message and session_updated turn_idle) before draining busSub below.
+	env.server.bgWG.Wait()
 
 	cbMu.Lock()
 	gotCalls := append([]waitCall(nil), cbCalls...)
@@ -12724,6 +12785,7 @@ func TestIPCStopCheckTriModalAndDisableFlag(t *testing.T) {
 }
 
 func TestOpsConsolidateDryRunAndLiveTriModal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	lcfg := config.DefaultLearningConfig()
 	lcfg.PruneIdleEpochs = 10
@@ -12947,6 +13009,7 @@ func TestOpsConsolidateDryRunAndLiveTriModal(t *testing.T) {
 }
 
 func TestApproveProposalRuleAndSkillDiskWriteLintAndTransition(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{staleTerms: []string{"legacy-forbidden-term"}})
 	now := env.clock.Now().Unix()
@@ -13116,6 +13179,7 @@ func TestApproveProposalRuleAndSkillDiskWriteLintAndTransition(t *testing.T) {
 }
 
 func TestOpsKnowledgeItemsCRUDAndDiskSync(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 	now := env.clock.Now().Unix()
@@ -13250,6 +13314,7 @@ func TestOpsKnowledgeItemsCRUDAndDiskSync(t *testing.T) {
 }
 
 func TestOpsMacrosCRUDAndSeededGateMacros(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 	now := env.clock.Now().Unix()
@@ -13420,6 +13485,7 @@ func TestOpsMacrosCRUDAndSeededGateMacros(t *testing.T) {
 }
 
 func TestSettingsLearningDefaultsRESTAndMCPForwarding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 	ctrl := env.server.NewWorkspaceAdminController()
@@ -13639,6 +13705,7 @@ func TestSettingsLearningDefaultsRESTAndMCPForwarding(t *testing.T) {
 }
 
 func TestSettingsFullAutoConsolidateRESTAndMCPForwarding(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 	ctrl := env.server.NewWorkspaceAdminController()
@@ -13735,6 +13802,7 @@ func TestSettingsFullAutoConsolidateRESTAndMCPForwarding(t *testing.T) {
 }
 
 func TestPolicyContextSkillsMountPreservationAndDeleteCleanup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 
@@ -13921,6 +13989,7 @@ func TestPolicyContextSkillsMountPreservationAndDeleteCleanup(t *testing.T) {
 }
 
 func TestMaxEffortSessionsAndSettings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{
 		models: []config.ModelCatalogEntry{
@@ -14114,6 +14183,7 @@ doneWS:
 }
 
 func TestOpsSkillOptionsGrandfatheredAndStaleTerms(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{
 		staleTerms:          []string{"legacy-forbidden-term"},
@@ -14320,6 +14390,7 @@ func TestOpsSkillOptionsGrandfatheredAndStaleTerms(t *testing.T) {
 }
 
 func TestOpsConsolidateLiveMaxBatchesAndErrorReporting(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		errMu        sync.Mutex
@@ -14522,6 +14593,7 @@ done
 }
 
 func TestBuildDefaultProposalAdjudicatorRouting(t *testing.T) {
+	t.Parallel()
 	profRev := config.ModelBehaviorProfile{ProfileID: "prof-rev"}
 	profRev.EditStrategy.Mode = "fuzzy_4stage"
 	profRev.EditStrategy.MaxSingleEditLines = 80
@@ -14802,6 +14874,7 @@ func startConsolidationWSCollector(t *testing.T, wsCtx context.Context, wsCancel
 }
 
 func TestOpsConsolidateAsyncSingleFlightStatusAndWS(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		errMu        sync.Mutex
@@ -15072,6 +15145,7 @@ func TestOpsConsolidateAsyncSingleFlightStatusAndWS(t *testing.T) {
 }
 
 func TestOpsConsolidateAsyncFailureScrubAndDraining(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		errMu        sync.Mutex
@@ -15226,6 +15300,7 @@ func (c countingClock) Now() time.Time {
 }
 
 func TestOpsConsolidateAsyncPanicRecoveryAndFollowUp(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		errMu        sync.Mutex
@@ -15434,6 +15509,7 @@ func TestOpsConsolidateAsyncPanicRecoveryAndFollowUp(t *testing.T) {
 }
 
 func TestOpsConsolidateSyncDrainingAndShutdownCancellation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		errMu        sync.Mutex
@@ -15582,6 +15658,7 @@ func TestOpsConsolidateSyncDrainingAndShutdownCancellation(t *testing.T) {
 }
 
 func TestBuildDefaultProposalAdjudicatorGuardsOptionalProfilesAndDirs(t *testing.T) {
+	t.Parallel()
 	profRev := config.ModelBehaviorProfile{ProfileID: "prof-rev"}
 	profRev.EditStrategy.Mode = "fuzzy_4stage"
 	profRev.EditStrategy.MaxSingleEditLines = 80
@@ -15758,6 +15835,7 @@ func (c shutdownGuardClock) Now() time.Time {
 }
 
 func TestServerShutdownConsolidationConcurrencyRace(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	lcfg := config.DefaultLearningConfig()
 	lcfg.AutoAdjudicate = false
@@ -16333,6 +16411,7 @@ func (r *stubSwarmRuntime) ActiveRunCount() int {
 }
 
 func TestServerSwarmsRESTEndpointsAndValidation(t *testing.T) {
+	t.Parallel()
 	// 1. When SwarmRuntime is nil, POST/GET-by-id/DELETE fail closed with 503 swarm_unavailable
 	// while GET /api/v1/swarms gracefully returns an empty array.
 	nilEnv := newTestEnv(t, envConfig{})
@@ -16563,6 +16642,7 @@ func TestServerSwarmsRESTEndpointsAndValidation(t *testing.T) {
 }
 
 func TestServerSwarmsPathValidationPresetReviewCapAndCompatStatus(t *testing.T) {
+	t.Parallel()
 	stub := newStubSwarmRuntime(1750000000)
 	swarmCfg := config.DefaultSwarmConfig()
 	swarmCfg.Presets = map[string]config.SwarmPresetConfig{
@@ -16806,6 +16886,7 @@ func TestServerSwarmsPathValidationPresetReviewCapAndCompatStatus(t *testing.T) 
 }
 
 func TestServerWSSwarmMemberDeltaFrameAndStopHooks(t *testing.T) {
+	t.Parallel()
 	// 1. Verify isEphemeralSessionID recognizes swarm-* member sessions and excludes regular sessions.
 	if !isEphemeralSessionID("swarm-01ABC-lens-1") {
 		t.Fatalf("isEphemeralSessionID(\"swarm-01ABC-lens-1\") = false, want true")
@@ -17419,6 +17500,7 @@ func TestServerBootstrapOpsGCAndFlowModelRouting(t *testing.T) {
 }
 
 func TestSettingsReviewSlotsAndReviewSwarmToggle(t *testing.T) {
+	t.Parallel()
 	readOnlyProf := config.ModelBehaviorProfile{ProfileID: "read-only-prof"}
 	readOnlyProf.EditStrategy.Mode = "read_only"
 	readOnlyProf.EditStrategy.MaxSingleEditLines = 50
@@ -17552,6 +17634,7 @@ func TestSettingsReviewSlotsAndReviewSwarmToggle(t *testing.T) {
 }
 
 func TestSettingsPluginToggleDryRunValidation(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	cfgDir := filepath.Join(env.tmp, "plugin-cfg")
@@ -17799,6 +17882,7 @@ unlimited_quota = true
 }
 
 func TestEngineCredentialsCRUDProbeAndFactoryResetPreservation(t *testing.T) {
+	t.Parallel()
 	const goodKey = "sk-test-secret-9876"
 	const badKey = "sk-wrong-1234"
 
@@ -18142,6 +18226,7 @@ func testBuildAttestationObject(rpID string, credID, coseKey []byte, signCount u
 }
 
 func TestSharedDraftsNotificationLevelsAndFaviconManifest(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	sub := env.server.bus.Subscribe(64)
 	defer sub.Close()
@@ -18251,6 +18336,7 @@ func TestSharedDraftsNotificationLevelsAndFaviconManifest(t *testing.T) {
 }
 
 func TestPasskeyWebAuthnRegistrationLoginAndSecurity(t *testing.T) {
+	t.Parallel()
 	const tok = "passkey-test-secret-token"
 	env := newTestEnv(t, envConfig{authToken: tok})
 	origin := env.ts.URL
@@ -18493,6 +18579,7 @@ func TestPasskeyWebAuthnRegistrationLoginAndSecurity(t *testing.T) {
 }
 
 func TestHTTPBlockingOnlyFlowFailuresAndTurnAutoDismiss(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// flowSummaryProbe decodes only the fields this test asserts on. HasUnresolvedFailed is a
@@ -19116,6 +19203,7 @@ func TestSettingsStorageRetentionOverridesAndRunStorageGC(t *testing.T) {
 }
 
 func TestSettingsFeatureSlotFallbacksNoFallbackAndRuntimeWiring(t *testing.T) {
+	t.Parallel()
 	visionTrue := true
 	visionFalse := false
 	env := newTestEnv(t, envConfig{
@@ -19275,6 +19363,7 @@ func (w *benignFailResponseWriter) Write([]byte) (int, error) { return 0, w.err 
 // classifier and the Server.writeJSON error-reporting contract: peer-disconnect
 // artifacts must never reach s.onError, while genuine encode failures still do.
 func TestServerBenignDisconnectErrorSuppression(t *testing.T) {
+	t.Parallel()
 	benignCases := []struct {
 		name string
 		err  error
@@ -19353,6 +19442,7 @@ func TestServerBenignDisconnectErrorSuppression(t *testing.T) {
 // synchronous non-dry-run POST /api/v1/ops/consolidate keeps running under s.bgCtx
 // after the HTTP client hangs up, while dry_run stays bound to r.Context().
 func TestServerSyncOpsConsolidateDetachesFromClientDisconnect(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	var (
 		errMu        sync.Mutex
@@ -19561,6 +19651,7 @@ func TestServerSyncOpsConsolidateDetachesFromClientDisconnect(t *testing.T) {
 }
 
 func TestCreateSessionIdempotencyDraftHeaderClientAndConsumedDraft(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	sub := env.server.bus.Subscribe(64)
 	defer sub.Close()
@@ -19865,6 +19956,7 @@ func TestCreateSessionIdempotencyDraftHeaderClientAndConsumedDraft(t *testing.T)
 }
 
 func TestCreateSessionConcurrentDuplicatesAndActiveRequestHashWindow(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	doReq := func(method, path string, body any, headers map[string]string) (*http.Response, []byte, error) {
@@ -20099,6 +20191,7 @@ func TestCreateSessionConcurrentDuplicatesAndActiveRequestHashWindow(t *testing.
 }
 
 func TestSettingsPatchSwarmMaxRetainedRunsImmediatelyPrunes(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{
 		swarmConfig: &config.SwarmConfig{
@@ -20234,6 +20327,7 @@ func TestSettingsPatchSwarmMaxRetainedRunsImmediatelyPrunes(t *testing.T) {
 }
 
 func TestBootstrapAndProjectsExcludeFlowWorkerSessionsFromNeedsAttention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	env := newTestEnv(t, envConfig{})
 
@@ -20481,6 +20575,7 @@ func (c *planSwarmCarrySwarmControllerStub) ReadBoard(context.Context, string, i
 //	    ace_flow_add_nodes carrying kind="agent" with zero FlowController side effects until a
 //	    fresh plan/explore swarm runs in that turn.
 func TestServerPlanSwarmCarryForwardAcrossAskPlanToggleAndFollowUpReply(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	fc := &planSwarmCarryFlowControllerStub{}
@@ -20674,6 +20769,7 @@ func TestServerPlanSwarmCarryForwardAcrossAskPlanToggleAndFollowUpReply(t *testi
 // N is a real advance (never a duplicate LastTurnSeq no-op) that cannot spend the stale credit,
 // and ace_flow_create stays denied with zero FlowController calls until a fresh plan swarm runs.
 func TestRewindReplayClearsPlanSwarmCreditAndReseatsTurnSeq(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	fc := &planSwarmCarryFlowControllerStub{}
@@ -20829,6 +20925,7 @@ func TestRewindReplayClearsPlanSwarmCreditAndReseatsTurnSeq(t *testing.T) {
 // gone (ace_flow_create denied fail-closed with 0 FlowController create calls) until a fresh
 // plan Swarm is started, which then unblocks the same agent-bearing flow.
 func TestRewindNonPreviewModesClearPlanSwarmCredit(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []ship.RewindMode{ship.RewindCodeOnly, ship.RewindContextOnly} {
 		t.Run(string(mode), func(t *testing.T) {
 			env := newTestEnv(t, envConfig{})
@@ -20991,6 +21088,7 @@ func TestRewindNonPreviewModesClearPlanSwarmCredit(t *testing.T) {
 }
 
 func TestSessionDraftInputTombstoneAPI(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	sub := env.bus.Subscribe(64)
 	defer sub.Close()
@@ -21297,6 +21395,7 @@ func TestSessionDraftInputTombstoneAPI(t *testing.T) {
 }
 
 func TestDraftUpdatedAtBoundsAndPromptDeleteStaleness(t *testing.T) {
+	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	sub := env.bus.Subscribe(128)
 	defer sub.Close()

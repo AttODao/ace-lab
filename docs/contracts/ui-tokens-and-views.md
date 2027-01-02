@@ -784,3 +784,36 @@ as a `.trace-event-row.is-delta` row.
     error) surfaces the localized inline error while preserving the typed draft verbatim.
 - The modal stays zero-native-`<select>` and zero inline `onclick=` (Tier-1 §6 / §11): accent,
   category, and review-rounds pickers are segmented `role="radiogroup"` button groups.
+
+## 17. Zero-Build Type Checking (`tsc --checkJs`) & Batch Review Pin-Comment Steer UI
+
+### 17.1 Zero-Build `tsc --checkJs` Gate
+
+- The SPA remains strictly zero-build (classic `<script>` tags, no transpilation or bundler).
+- Type checking runs out-of-band via `tsc --project internal/web/tsconfig.json --noEmit` (with
+  `allowJs: true`, `checkJs: true`, `noEmit: true`, `target: "ES2022"`).
+- Shared type declarations live at `internal/web/types.d.ts` — deliberately **outside**
+  `internal/web/static/` so neither `tsconfig.json` nor `types.d.ts` is embedded in the production
+  Go binary via `//go:embed static`.
+- `internal/web/web_test.go` (`TestWebSPACheckJSZeroErrors`) and `nix flake check` enforce zero
+  `tsc` diagnostics across `static/app.js` and `static/js/*.js` alongside `node --check`.
+
+### 17.2 Diff & Visual Evidence Batch Pin-Comment Steer UI
+
+- Operators can pin review comments onto diff/file lines (`file_viewer.js`, `kind: "diff_line"`,
+  `path`, `lineStart..lineEnd`, `lineText`, `comment`) and visual evidence items/screenshots
+  (`cards_evidence_handoff.js`, `kind: "visual_evidence"`, `artifactId`, `viewport`, `selector`,
+  `violationRule`, `issue`, `screenshotHash`, `comment`) directly into `state.reviewPins` via
+  `AceLab.addReviewPin` / `removeReviewPin` / `clearReviewPins`.
+- Queue limits are enforced fail-closed in `js/core.js`: maximum `MAX_REVIEW_PINS = 50` pins and
+  maximum `MAX_BATCH_STEER_BYTES = 262144` (256 KiB) formatted/serialized payload size; empty
+  comments and missing targets are rejected without mutating the queue.
+- Queued pins are rendered in a borderless composer pin tray (`renderReviewPinTray`) with zero
+  inline `onclick=` handlers (`data-action` delegation only) and 1:1 EN/JA i18n keys under
+  `review_pins.*`.
+- `AceLab.sendBatchSteerPins` formats all queued pins deterministically via
+  `AceLab.formatBatchSteerMessage` (attaching normalized evidence `screenshotHash` values as
+  `attachment_hashes`) and submits **one** structured Steer request to
+  `POST /api/v1/sessions/{id}/messages` (`delivery: "steer"`). On any non-2xx or network failure,
+  all queued pins are **retained** intact with an error banner (`state.reviewPinError`); pins are
+  removed only after a confirmed 2xx response.

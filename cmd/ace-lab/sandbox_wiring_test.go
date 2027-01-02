@@ -43,6 +43,9 @@ func TestBuildExecutionStackWiresSandboxPolicyAndSecretDenyPaths(t *testing.T) {
 	}
 	authTok := filepath.Join(tmp, "auth.token")
 	forgejoSec := filepath.Join(tmp, "forgejo.hmac")
+	githubSec := filepath.Join(tmp, "github.hmac")
+	gitlabSec := filepath.Join(tmp, "gitlab.token")
+	genericSec := filepath.Join(tmp, "generic.hmac")
 	vapidSec := filepath.Join(tmp, "vapid.key")
 	whSec := filepath.Join(tmp, "webhook.hmac")
 	apiKeySec := filepath.Join(tmp, "engine.key")
@@ -59,6 +62,9 @@ func TestBuildExecutionStackWiresSandboxPolicyAndSecretDenyPaths(t *testing.T) {
 			KnowledgeDir:             filepath.Join(tmp, "knowledge"),
 			AuthTokenFile:            authTok,
 			ForgejoWebhookSecretFile: forgejoSec,
+			GitHubWebhookSecretFile:  githubSec,
+			GitLabWebhookSecretFile:  gitlabSec,
+			GenericWebhookSecretFile: genericSec,
 			Notifications: config.NotificationsConfig{
 				WebPushVAPIDPrivateKeyFile: vapidSec,
 				Webhooks: []config.WebhookSinkConfig{
@@ -86,12 +92,12 @@ func TestBuildExecutionStackWiresSandboxPolicyAndSecretDenyPaths(t *testing.T) {
 	}
 
 	// Verify buildDefaultSandboxPolicy populates TrampolineExe, TrampolineArg, daemon state dirs
-	// (data_dir/db, data_dir/blobs, config_dir, knowledge_dir), and every daemon secret path.
+	// (data_dir/db, data_dir/blobs, config_dir, knowledge_dir), and every daemon secret path
+	// including all 4 inbound webhook secret files even when protectedPaths omits them.
 	cfgDir := filepath.Join(tmp, "cfg")
 	protected := []string{
 		filepath.Join(bundle.Daemon.DataDir, "credentials"),
 		authTok,
-		forgejoSec,
 		vapidSec,
 		whSec,
 		apiKeySec,
@@ -106,12 +112,14 @@ func TestBuildExecutionStackWiresSandboxPolicyAndSecretDenyPaths(t *testing.T) {
 	if pol.TrampolineArg != "__sandbox-exec" {
 		t.Fatalf("TrampolineArg = %q, want __sandbox-exec", pol.TrampolineArg)
 	}
+	allWebhookSecrets := []string{forgejoSec, githubSec, gitlabSec, genericSec}
 	wantDenied := append([]string{
 		filepath.Join(bundle.Daemon.DataDir, "db"),
 		filepath.Join(bundle.Daemon.DataDir, "blobs"),
 		cfgDir,
 		bundle.Daemon.KnowledgeDir,
 	}, protected...)
+	wantDenied = append(wantDenied, allWebhookSecrets...)
 	for _, secretPath := range wantDenied {
 		if !slices.Contains(pol.DeniedReadPaths, filepath.Clean(secretPath)) {
 			t.Fatalf("DeniedReadPaths missing protected daemon path %q: %v", secretPath, pol.DeniedReadPaths)
@@ -130,6 +138,21 @@ func TestBuildExecutionStackWiresSandboxPolicyAndSecretDenyPaths(t *testing.T) {
 		}
 		stack.acpMgr.Shutdown(context.Background())
 	}()
+
+	// Negative assertions: Policy Broker must deny reading and writing all 4 inbound webhook secret files.
+	pctx := policy.SessionContext{
+		SessionID:    "sandbox-secret-check",
+		WorktreePath: wtDir,
+		Mode:         "act",
+	}
+	for _, whPath := range allWebhookSecrets {
+		if perr := stack.broker.CheckPathAccess(pctx, whPath, policy.AccessRead); !errors.Is(perr, policy.ErrPolicyDenied) {
+			t.Fatalf("Policy Broker CheckPathAccess(read, %q) = %v, want policy.ErrPolicyDenied", whPath, perr)
+		}
+		if perr := stack.broker.CheckPathAccess(pctx, whPath, policy.AccessWrite); !errors.Is(perr, policy.ErrPolicyDenied) {
+			t.Fatalf("Policy Broker CheckPathAccess(write, %q) = %v, want policy.ErrPolicyDenied", whPath, perr)
+		}
+	}
 
 	// Verify buildExecutionStack creates <runtime_dir>/scratch on disk when sandbox is active.
 	scratchDir := filepath.Join(bundle.Daemon.RuntimeDir, "scratch")

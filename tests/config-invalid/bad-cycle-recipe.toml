@@ -1,0 +1,16 @@
+name = "bad-cycle"
+description = "Recipe with cyclic node dependencies"
+
+[[nodes]]
+id = "node-a"
+title = "Node A"
+kind = "agent"
+prompt_spec = "Execute step A."
+depends_on = ["node-b"]
+
+[[nodes]]
+id = "node-b"
+title = "Node B"
+kind = "agent"
+prompt_spec = "Execute step B."
+depends_on = ["node-a"]

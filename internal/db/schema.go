@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 15
+const CurrentSchemaVersion = 16
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -126,16 +126,17 @@ CREATE TABLE prompt_queue (
 );
 
 CREATE TABLE flow_runs (
-    id                  TEXT PRIMARY KEY,
-    primary_project_id  TEXT REFERENCES projects(id) ON DELETE SET NULL,
-    linked_project_ids  TEXT NOT NULL DEFAULT '[]',
-    origin_session_id   TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-    title               TEXT NOT NULL,
-    current_wave        INTEGER NOT NULL DEFAULT 1,
-    total_waves         INTEGER NOT NULL DEFAULT 1,
-    status              TEXT NOT NULL,
-    created_at          INTEGER NOT NULL,
-    finished_at         INTEGER
+    id                   TEXT PRIMARY KEY,
+    primary_project_id   TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    linked_project_ids   TEXT NOT NULL DEFAULT '[]',
+    origin_session_id    TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    title                TEXT NOT NULL,
+    max_peer_round_trips INTEGER NOT NULL DEFAULT 0,
+    current_wave         INTEGER NOT NULL DEFAULT 1,
+    total_waves          INTEGER NOT NULL DEFAULT 1,
+    status               TEXT NOT NULL,
+    created_at           INTEGER NOT NULL,
+    finished_at          INTEGER
 );
 
 CREATE TABLE flow_nodes (
@@ -1092,4 +1093,22 @@ CREATE TABLE IF NOT EXISTS share_links (
     created_at   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_share_links_session_id ON share_links(session_id);
+`
+
+const schemaV16FlowPeerMailboxSQL = `
+CREATE TABLE IF NOT EXISTS flow_mailbox_messages (
+    id           TEXT PRIMARY KEY,
+    run_id       TEXT NOT NULL,
+    from_node_id TEXT NOT NULL,
+    to_node_id   TEXT NOT NULL,
+    round_trip   INTEGER NOT NULL CHECK(round_trip >= 1),
+    verdict      TEXT NOT NULL DEFAULT '' CHECK(verdict IN ('', 'GO', 'CONDITIONAL_GO', 'NO_GO')),
+    body         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES flow_runs(id) ON DELETE CASCADE,
+    FOREIGN KEY(run_id, from_node_id) REFERENCES flow_nodes(run_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(run_id, to_node_id) REFERENCES flow_nodes(run_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_flow_mailbox_run_to ON flow_mailbox_messages(run_id, to_node_id, id);
+CREATE INDEX IF NOT EXISTS idx_flow_mailbox_pair ON flow_mailbox_messages(run_id, from_node_id, to_node_id);
 `

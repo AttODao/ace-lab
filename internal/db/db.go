@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -39,27 +40,30 @@ const (
 
 // Sentinel errors returned by Store operations.
 var (
-	ErrEventSummaryTooLarge     = errors.New("db: event summary exceeds 16384 bytes")
-	ErrSessionNotFound          = errors.New("db: session not found")
-	ErrSessionBusyCannotPromote = errors.New("db: session busy cannot promote")
-	ErrInvalidProjectTransition = errors.New("db: invalid project transition")
-	ErrProjectNotFound          = errors.New("db: project not found")
-	ErrHandoffNotFound          = errors.New("db: handoff card not found")
-	ErrHandoffAlreadyConsumed   = errors.New("db: handoff card already consumed")
-	ErrFlowRunNotFound          = errors.New("db: flow run not found")
-	ErrFlowNodeNotFound         = errors.New("db: flow node not found")
-	ErrProposalNotFound         = errors.New("db: knowledge proposal not found")
-	ErrProposalAlreadyResolved  = errors.New("db: knowledge proposal already resolved")
-	ErrInvalidProposal          = errors.New("db: invalid knowledge proposal")
-	ErrKnowledgeItemNotFound    = errors.New("db: knowledge item not found")
-	ErrInvalidKnowledgeItem     = errors.New("db: invalid knowledge item")
-	ErrToolMacroNotFound        = errors.New("db: tool macro not found")
-	ErrInvalidToolMacro         = errors.New("db: invalid tool macro")
-	ErrInvalidToolCommandLog    = errors.New("db: invalid tool command log")
-	ErrAPITokenNotFound         = errors.New("db: api token not found")
-	ErrInvalidAPIToken          = errors.New("db: invalid api token")
-	ErrShareLinkNotFound        = errors.New("db: share link not found")
-	ErrInvalidShareLink         = errors.New("db: invalid share link")
+	ErrEventSummaryTooLarge      = errors.New("db: event summary exceeds 16384 bytes")
+	ErrSessionNotFound           = errors.New("db: session not found")
+	ErrSessionBusyCannotPromote  = errors.New("db: session busy cannot promote")
+	ErrInvalidProjectTransition  = errors.New("db: invalid project transition")
+	ErrProjectNotFound           = errors.New("db: project not found")
+	ErrHandoffNotFound           = errors.New("db: handoff card not found")
+	ErrHandoffAlreadyConsumed    = errors.New("db: handoff card already consumed")
+	ErrFlowRunNotFound           = errors.New("db: flow run not found")
+	ErrFlowNodeNotFound          = errors.New("db: flow node not found")
+	ErrProposalNotFound          = errors.New("db: knowledge proposal not found")
+	ErrProposalAlreadyResolved   = errors.New("db: knowledge proposal already resolved")
+	ErrInvalidProposal           = errors.New("db: invalid knowledge proposal")
+	ErrKnowledgeItemNotFound     = errors.New("db: knowledge item not found")
+	ErrInvalidKnowledgeItem      = errors.New("db: invalid knowledge item")
+	ErrToolMacroNotFound         = errors.New("db: tool macro not found")
+	ErrInvalidToolMacro          = errors.New("db: invalid tool macro")
+	ErrInvalidToolCommandLog     = errors.New("db: invalid tool command log")
+	ErrAPITokenNotFound          = errors.New("db: api token not found")
+	ErrInvalidAPIToken           = errors.New("db: invalid api token")
+	ErrShareLinkNotFound         = errors.New("db: share link not found")
+	ErrInvalidShareLink          = errors.New("db: invalid share link")
+	ErrPeerRoundTripCapExceeded  = errors.New("db: peer mailbox round-trip cap exceeded")
+	ErrInvalidPeerMailboxMessage = errors.New("db: invalid peer mailbox message")
+	ErrPeerMailboxInactiveState  = errors.New("db: peer mailbox flow run or node is not active")
 )
 
 // Pin-specific sentinel errors returned by SetSessionPinned.
@@ -88,12 +92,15 @@ func WithClock(clock config.Clock) Option {
 
 // Store owns the serialized writer pool, concurrent read-only reader pool, and optional archive pool.
 type Store struct {
-	writer  *sql.DB
-	reader  *sql.DB
-	archive *sql.DB
-	blobs   *blobs.Store
-	clock   config.Clock
-	dbPath  string
+	writer                 *sql.DB
+	reader                 *sql.DB
+	archive                *sql.DB
+	blobs                  *blobs.Store
+	clock                  config.Clock
+	dbPath                 string
+	peerMailboxULIDMu      sync.Mutex
+	peerMailboxULIDEntropy *ulid.MonotonicEntropy
+	peerMailboxULIDLastMs  uint64
 }
 
 func sqliteFileURI(absPath, query string) string {
@@ -362,6 +369,27 @@ var dbMigrations = []dbMigration{
 			return nil
 		},
 	},
+	{
+		version: 16,
+		name:    "v16_flow_peer_mailbox",
+		apply:   applyMigrationV16FlowPeerMailbox,
+	},
+}
+
+func applyMigrationV16FlowPeerMailbox(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, schemaV16FlowPeerMailboxSQL); err != nil {
+		return fmt.Errorf("db: apply migration v16: %w", err)
+	}
+	hasMaxPeerRT, err := hasTableColumnTx(ctx, tx, "flow_runs", "max_peer_round_trips")
+	if err != nil {
+		return err
+	}
+	if !hasMaxPeerRT {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE flow_runs ADD COLUMN max_peer_round_trips INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("db: add flow_runs.max_peer_round_trips column: %w", err)
+		}
+	}
+	return nil
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {

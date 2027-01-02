@@ -850,6 +850,16 @@ func (contractParentContextStub) InspectParentContext(context.Context, mcp.Paren
 	return nil, errContractStubNotInvoked
 }
 
+type contractPeerMailboxStub struct{}
+
+func (contractPeerMailboxStub) SendPeerMessage(context.Context, string, string, string, string, string, string, int) (db.PeerMailboxMessage, error) {
+	return db.PeerMailboxMessage{}, errContractStubNotInvoked
+}
+
+func (contractPeerMailboxStub) ReadPeerMailbox(context.Context, string, string, string, string, int) ([]db.PeerMailboxMessage, error) {
+	return nil, errContractStubNotInvoked
+}
+
 // contractContractFiles lists docs/contracts/*.md as sorted repo-relative paths.
 func contractContractFiles(t *testing.T, root string) []string {
 	t.Helper()
@@ -994,6 +1004,9 @@ func TestMCPRegistryContractParity(t *testing.T) {
 	if perr := srv.SetParentContextProvider(contractParentContextStub{}); perr != nil {
 		t.Fatalf("SetParentContextProvider: %v", perr)
 	}
+	if merr := srv.SetPeerMailboxProvider(contractPeerMailboxStub{}); merr != nil {
+		t.Fatalf("SetPeerMailboxProvider: %v", merr)
+	}
 	if extra := srv.ExtraToolErrors(); len(extra) > 0 {
 		t.Errorf("mcp server reported %d tool registration errors: %v", len(extra), extra)
 	}
@@ -1008,6 +1021,7 @@ func TestMCPRegistryContractParity(t *testing.T) {
 		vctx mcp.ToolVisibilityContext
 	}{
 		{name: "standard", vctx: mcp.ToolVisibilityContext{Profile: stdProf, Interactive: true}},
+		{name: "flow_worker", vctx: mcp.ToolVisibilityContext{Profile: stdProf, IsFlowWorker: true}},
 		{name: "swarm_worker_shared_board", vctx: mcp.ToolVisibilityContext{Profile: stdProf, IsSwarmWorker: true, SwarmIsolationMode: "shared_board"}},
 		{name: "side_session", vctx: mcp.ToolVisibilityContext{Profile: stdProf, IsSideSession: true, ParentSessionID: "contract-parent"}},
 	}

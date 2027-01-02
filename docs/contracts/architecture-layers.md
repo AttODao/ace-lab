@@ -21,10 +21,10 @@ package imports today, with the layer of each dependency in parentheses.
 | L0 | `internal/glob` | Glob pattern compilation, normalization, and match helpers | none |
 | L0 | `internal/procutil` | Process-group execution, timeouts, output truncation, sanitization helpers | none |
 | L0 | `internal/web` | Embedded zero-build SPA assets, `ScriptLoadOrder`, favicon/manifest constants | none |
-| L1 | `internal/config` | TOML configuration, model behavior profiles, injectable clock, feature model slots | `internal/glob` (L0) |
+| L1 | `internal/config` | TOML configuration, model behavior profiles, injectable clock, feature model slots, declarative ACE recipes | `internal/glob` (L0), `internal/procutil` (L0) |
 | L1 | `internal/gitlock` | Repository lock acquisition and git worktree/commit plumbing | `internal/procutil` (L0) |
 | L1 | `internal/migrate` | Read-only legacy state readers, archive writer, auxiliary table readers | `internal/procutil` (L0) |
-| L2 | `internal/db` | SQLite three-pool storage, migrations v1..v15, FTS5 search, CAS blob GC | `internal/blobs` (L0), `internal/config` (L1) |
+| L2 | `internal/db` | SQLite three-pool storage, migrations v1..v16, FTS5 search, CAS blob GC | `internal/blobs` (L0), `internal/config` (L1) |
 | L2 | `internal/knowledge` | Knowledge ledger, facts/rules/skills, proposal synthesis and linting | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1) |
 | L2 | `internal/policy` | Policy Broker: approvals/deny matching, shell mutation guards, command classification | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1) |
 | L2 | `internal/quota` | Quota and usage-window accounting, engine invocation guards | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1) |
