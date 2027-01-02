@@ -1709,6 +1709,8 @@ type sharedPromptDraftView struct {
 	EngineID               *string                 `json:"engine_id"`
 	BehaviorProfileID      *string                 `json:"behavior_profile_id"`
 	Effort                 string                  `json:"effort"`
+	PlanSwarmReviewRounds  *int                    `json:"plan_swarm_review_rounds"`
+	ImplSwarmReviewRounds  *int                    `json:"impl_swarm_review_rounds"`
 	ExplicitlySaved        bool                    `json:"explicitly_saved"`
 	CreatedAt              int64                   `json:"created_at"`
 	UpdatedAt              int64                   `json:"updated_at"`
@@ -1819,12 +1821,22 @@ func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
 		EngineID               *string                 `json:"engine_id"`
 		BehaviorProfileID      *string                 `json:"behavior_profile_id"`
 		Effort                 string                  `json:"effort"`
+		PlanSwarmReviewRounds  *int                    `json:"plan_swarm_review_rounds"`
+		ImplSwarmReviewRounds  *int                    `json:"impl_swarm_review_rounds"`
 		ExplicitlySaved        bool                    `json:"explicitly_saved"`
 		CreatedAt              int64                   `json:"created_at"`
 		UpdatedAt              int64                   `json:"updated_at"`
 		SourceClientID         string                  `json:"source_client_id"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if req.PlanSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.PlanSwarmReviewRounds) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid plan_swarm_review_rounds %d (must be -1 or 0..%d)", *req.PlanSwarmReviewRounds, config.MaxSwarmReviewRounds))
+		return
+	}
+	if req.ImplSwarmReviewRounds != nil && !config.IsValidSwarmReviewRounds(*req.ImplSwarmReviewRounds) {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_review_rounds", fmt.Sprintf("invalid impl_swarm_review_rounds %d (must be -1 or 0..%d)", *req.ImplSwarmReviewRounds, config.MaxSwarmReviewRounds))
 		return
 	}
 	if req.UpdatedAt < 0 || req.UpdatedAt > db.MaxDraftUpdatedAtMs {
@@ -1871,6 +1883,8 @@ func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
 		EngineID:               req.EngineID,
 		BehaviorProfileID:      req.BehaviorProfileID,
 		Effort:                 strings.ToLower(strings.TrimSpace(req.Effort)),
+		PlanSwarmReviewRounds:  req.PlanSwarmReviewRounds,
+		ImplSwarmReviewRounds:  req.ImplSwarmReviewRounds,
 		ExplicitlySaved:        req.ExplicitlySaved,
 		CreatedAt:              createdAt,
 		UpdatedAt:              updatedAt,
@@ -1880,7 +1894,7 @@ func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "encode_error", err.Error())
 		return
 	}
-	consumedSessionID, err := s.store.UpsertPromptDraftIfNotConsumed(r.Context(), db.PromptDraftRecord{
+	consumedSessionID, applied, err := s.store.UpsertPromptDraftIfNotConsumed(r.Context(), db.PromptDraftRecord{
 		ID:               draftID,
 		PrimaryProjectID: req.PrimaryProjectID,
 		PayloadJSON:      string(payloadBytes),
@@ -1895,6 +1909,13 @@ func (s *Server) handlePutPromptDraft(w http.ResponseWriter, r *http.Request) {
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"consumed":   true,
 			"session_id": consumedSessionID,
+		})
+		return
+	}
+	if !applied {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"draft": view,
+			"stale": true,
 		})
 		return
 	}

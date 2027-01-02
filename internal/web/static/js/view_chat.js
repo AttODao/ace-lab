@@ -1977,7 +1977,7 @@
     const statusText = isSaved
       ? tr('chat.draft_saved', 'Auto-saved to Drafts', '下書きに自動保存しました')
       : tr('chat.new_draft', 'New draft', '新しい下書き');
-    const showDiscard = isSaved || hasDraftContent(state.draft);
+    const showDiscard = isSaved || (typeof AceLab.hasDraftPersistableContent === 'function' ? AceLab.hasDraftPersistableContent(state.draft) : hasDraftContent(state.draft));
     return `<span class="draft-composer-status" id="draft-composer-status">${esc(statusText)}</span>
       <div class="btn-row">
         <button type="button" class="btn ghost sm" data-action="save-draft">${esc(tr('chat.save_draft', 'Save Draft', '下書きを保存'))}</button>
@@ -2996,7 +2996,7 @@
       state.draftMode = nextMode;
       state.draft.mode = nextMode;
       state.draft.user_overridden_controls = true;
-      AceLab.syncActiveComposerToState();
+      AceLab.syncActiveComposerToState({ immediate: true });
       renderComposerActions();
       showToast(nextMode === 'ask_plan' ? tr('chat.mode_ask_toast', 'Ask mode (read-only · KV preserved)', '相談モード（読み取り専用・KV 維持）') : tr('chat.mode_act_toast', 'Act mode (KV preserved)', '実行モード（KV 維持）'));
       return;
@@ -3026,7 +3026,7 @@
       state.draftUnattended = next;
       state.draft.unattended_mode = next;
       state.draft.user_overridden_controls = true;
-      AceLab.syncActiveComposerToState();
+      AceLab.syncActiveComposerToState({ immediate: true });
       renderLockAndUnattended();
       renderComposerActions();
       showToast(next ? tr('chat.unattended_on_toast', 'Unattended Auto ON', '無人自動実行をオン') : tr('chat.unattended_off_toast', 'Unattended Auto OFF', '無人自動実行をオフ'));
@@ -3378,7 +3378,7 @@
       if (state.draft) {
         state.draft.effort = eff;
         state.draft.user_overridden_controls = true;
-        AceLab.syncActiveComposerToState();
+        AceLab.syncActiveComposerToState({ immediate: true });
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
         showToast(tr('chat.effort_set_toast', 'Effort set to {effort}', '推論強度を {effort} に設定しました', { effort: formatEffortLabel(eff) }));
@@ -3417,12 +3417,12 @@
       const nextEffort = resolveEffortForModel(chosen, curEffort);
       if (state.draft) {
         state.draft.role_id = chosen.role || state.draft.role_id || 'implementer';
-        state.draft.model_id = chosen.model_id || '';
-        state.draft.engine_id = chosen.engine_id || '';
-        state.draft.behavior_profile_id = chosen.behavior_profile_id || '';
+        state.draft.model_id = chosen.model_id || null;
+        state.draft.engine_id = chosen.engine_id || null;
+        state.draft.behavior_profile_id = chosen.behavior_profile_id || null;
         state.draft.effort = nextEffort;
         state.draft.user_overridden_controls = true;
-        AceLab.syncActiveComposerToState();
+        AceLab.syncActiveComposerToState({ immediate: true });
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
         showToast(tr('chat.draft_model_set_toast', 'Draft model set to {model}', '下書きのモデルを {model} に設定しました', { model: chosen.display_name || chosen.model_id }));

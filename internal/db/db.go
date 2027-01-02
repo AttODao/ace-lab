@@ -4019,23 +4019,24 @@ func (s *Store) ListPromptDrafts(ctx context.Context, limit int) ([]PromptDraftR
 }
 
 // UpsertPromptDraft inserts or updates a shared prompt draft while preserving original created_at.
-// It delegates to UpsertPromptDraftIfNotConsumed and discards the consumed-session identifier, so
-// drafts already claimed by a session-creation idempotency row are never resurrected.
+// It delegates to UpsertPromptDraftIfNotConsumed and discards the consumed-session identifier and
+// applied flag, so drafts already claimed by a session-creation idempotency row are never resurrected.
 func (s *Store) UpsertPromptDraft(ctx context.Context, rec PromptDraftRecord) error {
-	_, err := s.UpsertPromptDraftIfNotConsumed(ctx, rec)
+	_, _, err := s.UpsertPromptDraftIfNotConsumed(ctx, rec)
 	return err
 }
 
 // UpsertPromptDraftIfNotConsumed inserts or updates a shared prompt draft unless the draft was
 // already consumed by a session-creation idempotency row ("draft:"+rec.ID). When the draft is
-// consumed it returns the consuming session ID and leaves prompt_drafts untouched; otherwise it
-// writes the row and returns an empty session ID.
-func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDraftRecord) (consumedSessionID string, err error) {
+// consumed it returns the consuming session ID with applied=false and leaves prompt_drafts
+// untouched; when the write is stale (updated_at < stored) it skips SyncBlobRefsTx and returns
+// ("", false, nil); otherwise it writes the row, syncs blob_refs, and returns ("", true, nil).
+func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDraftRecord) (consumedSessionID string, applied bool, err error) {
 	if strings.TrimSpace(rec.ID) == "" {
-		return "", errors.New("db: empty prompt draft id")
+		return "", false, errors.New("db: empty prompt draft id")
 	}
 	if !json.Valid([]byte(rec.PayloadJSON)) {
-		return "", errors.New("db: prompt draft payload_json must be valid JSON")
+		return "", false, errors.New("db: prompt draft payload_json must be valid JSON")
 	}
 	var proj sql.NullString
 	if rec.PrimaryProjectID != nil && strings.TrimSpace(*rec.PrimaryProjectID) != "" {
@@ -4043,7 +4044,7 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 	}
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return "", fmt.Errorf("db: begin UpsertPromptDraftIfNotConsumed tx: %w", err)
+		return "", false, fmt.Errorf("db: begin UpsertPromptDraftIfNotConsumed tx: %w", err)
 	}
 	defer rollbackInto(tx, &err)
 
@@ -4055,13 +4056,13 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 		WHERE sci.idempotency_key = ?
 		LIMIT 1;`, "draft:"+rec.ID).Scan(&existing)
 	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-		return "", fmt.Errorf("db: check prompt draft %q consumption: %w", rec.ID, qerr)
+		return "", false, fmt.Errorf("db: check prompt draft %q consumption: %w", rec.ID, qerr)
 	}
 	if qerr == nil {
 		// Draft already consumed: report the owning session without writing prompt_drafts.
-		return existing, nil
+		return existing, false, nil
 	}
-	if _, xerr := tx.ExecContext(ctx, `
+	res, xerr := tx.ExecContext(ctx, `
 		INSERT INTO prompt_drafts(id, primary_project_id, payload_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -4070,16 +4071,25 @@ func (s *Store) UpsertPromptDraftIfNotConsumed(ctx context.Context, rec PromptDr
 			updated_at = excluded.updated_at
 		WHERE excluded.updated_at >= prompt_drafts.updated_at;`,
 		rec.ID, proj, rec.PayloadJSON, rec.CreatedAt, rec.UpdatedAt,
-	); xerr != nil {
-		return "", fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, xerr)
+	)
+	if xerr != nil {
+		return "", false, fmt.Errorf("db: upsert prompt draft %q: %w", rec.ID, xerr)
+	}
+	rows, rerr := res.RowsAffected()
+	if rerr != nil {
+		return "", false, fmt.Errorf("db: upsert prompt draft %q rows affected: %w", rec.ID, rerr)
+	}
+	if rows == 0 {
+		// Stale write (updated_at < stored): skip SyncBlobRefsTx so newer blob_refs stay intact.
+		return "", false, nil
 	}
 	if serr := SyncBlobRefsTx(ctx, tx, BlobRefOwnerPromptDraft, rec.ID, []string{rec.PayloadJSON}, rec.UpdatedAt); serr != nil {
-		return "", serr
+		return "", false, serr
 	}
 	if cerr := tx.Commit(); cerr != nil {
-		return "", fmt.Errorf("db: commit UpsertPromptDraftIfNotConsumed tx: %w", cerr)
+		return "", false, fmt.Errorf("db: commit UpsertPromptDraftIfNotConsumed tx: %w", cerr)
 	}
-	return "", nil
+	return "", true, nil
 }
 
 // DeletePromptDraft removes a shared prompt draft by ID.

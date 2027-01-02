@@ -584,6 +584,10 @@
       'sidebar.results': 'RESULTS',
       'sidebar.draft_badge': 'DRAFT',
       'sidebar.saved_draft': 'saved draft',
+      'sidebar.draft_plan_short': 'Plan {rounds}',
+      'sidebar.draft_impl_short': 'Impl {rounds}',
+      'sidebar.draft_auto_off': 'Manual',
+      'sidebar.draft_linked_projects': '+{count} linked',
       'sidebar.discard_draft': 'Discard draft',
       'sidebar.right_click_hint': 'Right-click items for menu',
       'sidebar.no_recent': 'No recent sessions.',
@@ -2082,6 +2086,10 @@
       'sidebar.results': '検索結果',
       'sidebar.draft_badge': '下書き',
       'sidebar.saved_draft': '保存済みの下書き',
+      'sidebar.draft_plan_short': '計画 {rounds}',
+      'sidebar.draft_impl_short': '実装 {rounds}',
+      'sidebar.draft_auto_off': '手動',
+      'sidebar.draft_linked_projects': '+{count} 連携',
       'sidebar.discard_draft': '下書きを削除',
       'sidebar.right_click_hint': '右クリックでメニュー表示',
       'sidebar.no_recent': '最近のセッションはありません。',
@@ -4750,6 +4758,9 @@
         linkedCount
       };
     }
+    const linkedCount = (state.draft && Array.isArray(state.draft.linked_project_ids))
+      ? state.draft.linked_project_ids.length
+      : 0;
     if (state.draft && state.draft.primary_project_id) {
       const proj = projectByID(state.draft.primary_project_id);
       if (proj) {
@@ -4758,7 +4769,7 @@
           monogram: proj.monogram,
           display_name: proj.display_name,
           accent_token: safeTone(proj.accent_token),
-          linkedCount: 0
+          linkedCount
         };
       }
     }
@@ -4767,7 +4778,7 @@
       monogram: 'GN',
       display_name: 'General',
       accent_token: 'neutral',
-      linkedCount: 0
+      linkedCount
     };
   }
 
@@ -5276,6 +5287,78 @@
     return String(draft.text || '').trim().length > 0 || (Array.isArray(draft.attachments) && draft.attachments.length > 0);
   }
 
+  function getDefaultDraftSettings() {
+    const choices = availableModelChoices();
+    const defRef = state.defaultRoleModel || (choices.length > 0 ? choices[0] : null);
+    const defChoice = defRef ? findModelChoice(defRef.model_id, defRef.engine_id) : null;
+    const defEffort = resolveEffortForModel(defChoice, defRef ? defRef.effort : '');
+    const defMode = (state.settings && state.settings.default_mode === 'ask_plan') ? 'ask_plan' : 'act';
+    const defUnattended = Boolean(state.settings && state.settings.default_unattended);
+    return {
+      mode: defMode,
+      unattended_mode: defUnattended,
+      model_id: defRef ? (defRef.model_id || null) : null,
+      engine_id: defRef ? (defRef.engine_id || null) : null,
+      behavior_profile_id: defRef ? (defRef.behavior_profile_id || null) : null,
+      effort: defEffort || ''
+    };
+  }
+
+  function hasDraftSessionSettings(draft) {
+    if (!draft || typeof draft !== 'object') return false;
+    if (coerceSwarmReviewRounds(draft.plan_swarm_review_rounds) !== null) return true;
+    if (coerceSwarmReviewRounds(draft.impl_swarm_review_rounds) !== null) return true;
+    if (Array.isArray(draft.linked_project_ids) && draft.linked_project_ids.length > 0) return true;
+    const def = getDefaultDraftSettings();
+    const mode = draft.mode === 'ask_plan' ? 'ask_plan' : 'act';
+    if (mode !== def.mode || Boolean(draft.unattended_mode) !== Boolean(def.unattended_mode)) return true;
+    const defM = String(def.model_id || '').trim();
+    const defE = String(def.engine_id || '').trim();
+    const defB = String(def.behavior_profile_id || '').trim();
+    const hasDefModel = Boolean(defM || defE);
+    const m = String(draft.model_id || '').trim();
+    const e = String(draft.engine_id || '').trim();
+    const b = String(draft.behavior_profile_id || '').trim();
+    if (m || e || b) {
+      if (hasDefModel) {
+        if (m !== defM || e !== defE || b !== defB) return true;
+      } else if (Boolean(draft.user_overridden_controls)) {
+        return true;
+      }
+    }
+    const eff = String(draft.effort || '').trim().toLowerCase();
+    if (eff !== '') {
+      if (hasDefModel) {
+        if (eff !== String(def.effort || '').trim().toLowerCase()) return true;
+      } else if (Boolean(draft.user_overridden_controls)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function hasDraftPersistableContent(draft) {
+    return hasDraftContent(draft) || hasDraftSessionSettings(draft);
+  }
+
+  function draftSettingsSignature(draft) {
+    if (!draft || typeof draft !== 'object') return '';
+    const linked = Array.isArray(draft.linked_project_ids) ? draft.linked_project_ids.join(',') : '';
+    const pr = coerceSwarmReviewRounds(draft.plan_swarm_review_rounds);
+    const ir = coerceSwarmReviewRounds(draft.impl_swarm_review_rounds);
+    return [
+      draft.mode === 'ask_plan' ? 'ask_plan' : 'act',
+      Boolean(draft.unattended_mode) ? '1' : '0',
+      String(draft.model_id || '').trim(),
+      String(draft.engine_id || '').trim(),
+      String(draft.behavior_profile_id || '').trim(),
+      String(draft.effort || '').trim().toLowerCase(),
+      pr === null ? '' : String(pr),
+      ir === null ? '' : String(ir),
+      linked
+    ].join('|');
+  }
+
   function deriveDraftTitle(draft) {
     if (!draft) return 'New draft';
     const rawText = String(draft.text || '').trim();
@@ -5312,6 +5395,8 @@
       engine_id: raw.engine_id ? String(raw.engine_id) : null,
       behavior_profile_id: raw.behavior_profile_id ? String(raw.behavior_profile_id) : null,
       effort: String(raw.effort || '').trim().toLowerCase(),
+      plan_swarm_review_rounds: coerceSwarmReviewRounds(raw.plan_swarm_review_rounds),
+      impl_swarm_review_rounds: coerceSwarmReviewRounds(raw.impl_swarm_review_rounds),
       explicitly_saved: Boolean(raw.explicitly_saved),
       created_at: Number(raw.created_at || nowMs),
       updated_at: Number(raw.updated_at || nowMs)
@@ -5361,11 +5446,14 @@
       attachmentsEqual(a.attachments, b.attachments) &&
       (a.mode === 'ask_plan' ? 'ask_plan' : 'act') === (b.mode === 'ask_plan' ? 'ask_plan' : 'act') &&
       Boolean(a.unattended_mode) === Boolean(b.unattended_mode) &&
+      Boolean(a.user_overridden_controls) === Boolean(b.user_overridden_controls) &&
       String(a.role_id || 'implementer') === String(b.role_id || 'implementer') &&
       String(a.model_id || '') === String(b.model_id || '') &&
       String(a.engine_id || '') === String(b.engine_id || '') &&
       String(a.behavior_profile_id || '') === String(b.behavior_profile_id || '') &&
       String(a.effort || '').trim().toLowerCase() === String(b.effort || '').trim().toLowerCase() &&
+      coerceSwarmReviewRounds(a.plan_swarm_review_rounds) === coerceSwarmReviewRounds(b.plan_swarm_review_rounds) &&
+      coerceSwarmReviewRounds(a.impl_swarm_review_rounds) === coerceSwarmReviewRounds(b.impl_swarm_review_rounds) &&
       Boolean(a.explicitly_saved) === Boolean(b.explicitly_saved)
     );
   }
@@ -5525,22 +5613,29 @@
       const prevPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
       const prevAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
       const prevHasContent = hasDraftContent(state.draft);
+      const prevHasPersistable = hasDraftPersistableContent(state.draft);
+      const prevSettingsSig = draftSettingsSignature(state.draft);
+      const prevSavedSettingsSig = existingSaved ? draftSettingsSignature(existingSaved) : prevSettingsSig;
 
       state.draft.text = text;
       state.draft.attachments = atts;
       state.draft.mode = state.draftMode || state.draft.mode || 'act';
       state.draft.unattended_mode = Boolean(state.draftUnattended);
+      state.draft.plan_swarm_review_rounds = coerceSwarmReviewRounds(state.draftPlanSwarmReviewRounds);
+      state.draft.impl_swarm_review_rounds = coerceSwarmReviewRounds(state.draftImplSwarmReviewRounds);
 
-      if (hasDraftContent(state.draft) || state.draft.explicitly_saved) {
+      if (hasDraftPersistableContent(state.draft) || state.draft.explicitly_saved) {
         state.draft.title = deriveDraftTitle(state.draft);
         if (!existingSaved || !draftContentEquals(existingSaved, state.draft)) {
           state.draft.updated_at = Date.now();
-          upsertNewDraft(state.draft, {
+          const saved = upsertNewDraft(state.draft, {
             immediate: Boolean(o.immediate),
             keepalive: Boolean(o.keepalive)
           });
+          if (saved) state.draft.updated_at = saved.updated_at;
         }
       } else {
+        state.draft.user_overridden_controls = false;
         state.draft.title = state.draft.primary_project_id
           ? (projectByID(state.draft.primary_project_id)?.display_name || 'New session')
           : 'General';
@@ -5554,17 +5649,20 @@
       const nextPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
       const nextAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
       const nextHasContent = hasDraftContent(state.draft);
+      const nextHasPersistable = hasDraftPersistableContent(state.draft);
+      const nextSettingsSig = draftSettingsSignature(state.draft);
+      const settingsChanged = prevSettingsSig !== nextSettingsSig || prevSavedSettingsSig !== nextSettingsSig;
       const hasActiveSearch = Boolean(state.searchQuery && state.searchQuery.trim());
 
       if (
         typeof AceLab.renderSessionLists === 'function' &&
-        (hasActiveSearch || wasSaved !== nowSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen)
+        (hasActiveSearch || wasSaved !== nowSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen || prevHasPersistable !== nextHasPersistable || settingsChanged)
       ) {
         AceLab.renderSessionLists();
       }
       if (
         typeof AceLab.updateDraftStatusUI === 'function' &&
-        (wasSaved !== nowSaved || prevTitle !== nextTitle || prevHasContent !== nextHasContent || prevAttLen !== nextAttLen)
+        (wasSaved !== nowSaved || prevTitle !== nextTitle || prevHasContent !== nextHasContent || prevHasPersistable !== nextHasPersistable || settingsChanged || prevAttLen !== nextAttLen)
       ) {
         AceLab.updateDraftStatusUI();
       }
@@ -5582,6 +5680,8 @@
       state.attachments = cloneAttachments(state.draft.attachments);
       state.draftMode = state.draft.mode || 'act';
       state.draftUnattended = Boolean(state.draft.unattended_mode);
+      state.draftPlanSwarmReviewRounds = coerceSwarmReviewRounds(state.draft.plan_swarm_review_rounds);
+      state.draftImplSwarmReviewRounds = coerceSwarmReviewRounds(state.draft.impl_swarm_review_rounds);
     } else {
       if (inp) inp.value = '';
       state.attachments = [];
@@ -5594,6 +5694,9 @@
     }
     if (typeof AceLab.renderComposerActions === 'function') {
       AceLab.renderComposerActions();
+    }
+    if (!state.currentSessionId && state.draft && typeof AceLab.renderLockAndUnattended === 'function') {
+      AceLab.renderLockAndUnattended();
     }
   }
 
@@ -5616,6 +5719,9 @@
     deleteNewDraft(draftId, { skipRemote: true, consumed: true });
     if (!state.currentSessionId && state.draft && state.draft.id === draftId && !isDraftCreating(state.draft)) {
       state.draft = null;
+      if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.closePopover === 'function') {
+        AceLab.closePopover(false);
+      }
       const inp = el('chat-in');
       if (inp) inp.value = '';
       state.attachments = [];
@@ -5714,6 +5820,8 @@
           engine_id: draftObj.engine_id || null,
           behavior_profile_id: draftObj.behavior_profile_id || null,
           effort: String(draftObj.effort || '').trim().toLowerCase(),
+          plan_swarm_review_rounds: coerceSwarmReviewRounds(draftObj.plan_swarm_review_rounds),
+          impl_swarm_review_rounds: coerceSwarmReviewRounds(draftObj.impl_swarm_review_rounds),
           explicitly_saved: Boolean(draftObj.explicitly_saved),
           created_at: Number(draftObj.created_at || Date.now()),
           updated_at: updatedAt,
@@ -5731,7 +5839,7 @@
         const cur = inFlightPromptSync.get(draftId);
         if (cur && cur.seq === entry.seq) {
           inFlightPromptSync.delete(draftId);
-          if (op === 'upsert' && ok && (!data || !Object.prototype.hasOwnProperty.call(data, 'stale') || data.stale !== true)) {
+          if (op === 'upsert' && ok) {
             const latestPending = pendingPromptSync.get(draftId) || null;
             const localDraft = findNewDraft(draftId);
             if (
@@ -6022,7 +6130,7 @@
         if (!srv) {
           if (isDraftConsumed(local.id) || isDraftCreating(local)) continue;
           if (dirtyPromptDrafts.has(local.id) || (pending && pending.op === 'upsert') || (inFlight && inFlight.op === 'upsert')) {
-            if (hasDraftContent(local) || local.explicitly_saved) {
+            if (hasDraftPersistableContent(local) || local.explicitly_saved) {
               mergedMap.set(local.id, local);
               if (pending && pending.op === 'upsert' && !pending.timer) {
                 pendingPromptSync.delete(local.id);
@@ -6030,6 +6138,9 @@
               } else if (!pending && !inFlight) {
                 pushPromptDraftToServer(local.id, local, false);
               }
+            } else {
+              cancelPendingPromptDraftSync(local.id);
+              dirtyPromptDrafts.delete(local.id);
             }
             continue;
           }
@@ -6045,6 +6156,8 @@
             if (pending && pending.op === 'upsert' && !pending.timer) {
               pendingPromptSync.delete(local.id);
               pushPromptDraftToServer(local.id, local, false);
+            } else if (!pending && !inFlight) {
+              pushPromptDraftToServer(local.id, local, false);
             }
             continue;
           }
@@ -6057,6 +6170,9 @@
           continue;
         }
         if (srvTs >= localTs) {
+          if (pending && pending.op === 'upsert' && Number(pending.updated_at || 0) < srvTs) {
+            cancelPendingPromptDraftSync(local.id);
+          }
           dirtyPromptDrafts.delete(local.id);
         }
       }
@@ -6072,14 +6188,35 @@
       state.newDrafts = nextList.slice(0, MAX_NEW_DRAFTS);
       persistNewDraftsToStorage();
       sidebarChanged = true;
-      if (!state.currentSessionId && state.draft && serverIds.has(state.draft.id) && !isDraftCreating(state.draft)) {
-        const synced = mergedMap.get(state.draft.id);
-        if (synced && Number(synced.updated_at || 0) > Number(state.draft.updated_at || 0)) {
-          state.draft = Object.assign({}, synced, {
-            linked_project_ids: synced.linked_project_ids.slice(),
-            attachments: cloneAttachments(synced.attachments)
-          });
-          restoreComposerFromActiveTarget();
+      if (!state.currentSessionId && state.draft && !isDraftCreating(state.draft)) {
+        if (serverIds.has(state.draft.id)) {
+          const synced = mergedMap.get(state.draft.id);
+          if (synced && Number(synced.updated_at || 0) > Number(state.draft.updated_at || 0)) {
+            state.draft = Object.assign({}, synced, {
+              linked_project_ids: synced.linked_project_ids.slice(),
+              attachments: cloneAttachments(synced.attachments)
+            });
+            restoreComposerFromActiveTarget();
+            if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+            if (typeof AceLab.renderLockAndUnattended === 'function') AceLab.renderLockAndUnattended();
+            if (typeof AceLab.updateDraftStatusUI === 'function') AceLab.updateDraftStatusUI();
+            if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
+              AceLab.refreshSessionRoundsPopover('');
+            }
+          }
+        } else if (prevDrafts.has(state.draft.id) && !mergedMap.has(state.draft.id)) {
+          const prevPrimaryProjectId = state.draft.primary_project_id || null;
+          state.draft = null;
+          const inp = el('chat-in');
+          if (inp) inp.value = '';
+          state.attachments = [];
+          if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
+          if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(prevPrimaryProjectId, true);
+          if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
+            AceLab.refreshSessionRoundsPopover('');
+          }
         }
       }
     }
@@ -6231,6 +6368,7 @@
         }
         const removed = deleteNewDraft(deletedId, { skipRemote: true, updatedAt: incomingTs || undefined });
         if (!state.currentSessionId && state.draft && state.draft.id === deletedId && !isDraftCreating(state.draft)) {
+          const prevPrimaryProjectId = state.draft.primary_project_id || null;
           state.draft = null;
           const inp = el('chat-in');
           if (inp) inp.value = '';
@@ -6238,7 +6376,10 @@
           if (typeof AceLab.resizeTextarea === 'function') AceLab.resizeTextarea();
           if (typeof AceLab.renderAttachmentStrip === 'function') AceLab.renderAttachmentStrip();
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
-          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(null, true);
+          if (typeof AceLab.startLazyDraft === 'function') AceLab.startLazyDraft(prevPrimaryProjectId, true);
+          if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
+            AceLab.refreshSessionRoundsPopover('');
+          }
         }
         if (typeof AceLab.renderSidebar === 'function') {
           AceLab.renderSidebar();
@@ -6258,14 +6399,21 @@
         if (pendingPrompt && pendingPrompt.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(pendingPrompt.updated_at || 0))) {
           return false;
         }
+        if (pendingPrompt && pendingPrompt.op === 'upsert' && Number(pendingPrompt.updated_at || 0) > incomingTs) {
+          return false;
+        }
         const inFlightPrompt = inFlightPromptSync.get(incoming.id) || null;
         if (inFlightPrompt && inFlightPrompt.op === 'delete' && (incomingTs <= 0 || incomingTs <= Number(inFlightPrompt.updated_at || 0))) {
+          return false;
+        }
+        if (inFlightPrompt && inFlightPrompt.op === 'upsert' && Number(inFlightPrompt.updated_at || 0) > incomingTs) {
           return false;
         }
         const existing = findNewDraft(incoming.id);
         if (existing && Number(existing.updated_at || 0) > incomingTs) {
           return false;
         }
+        cancelPendingPromptDraftSync(incoming.id);
         upsertNewDraft(incoming, { skipRemote: true, preserveUpdatedAt: true });
         if (!state.currentSessionId && state.draft && state.draft.id === incoming.id && !isDraftCreating(state.draft)) {
           state.draft = Object.assign({}, incoming, {
@@ -6274,7 +6422,11 @@
           });
           restoreComposerFromActiveTarget();
           if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+          if (typeof AceLab.renderLockAndUnattended === 'function') AceLab.renderLockAndUnattended();
           if (typeof AceLab.updateDraftStatusUI === 'function') AceLab.updateDraftStatusUI();
+          if (state.popover && state.popover.kind === 'session-rounds' && typeof AceLab.refreshSessionRoundsPopover === 'function') {
+            AceLab.refreshSessionRoundsPopover('');
+          }
         }
         if (typeof AceLab.renderSidebar === 'function') {
           AceLab.renderSidebar();
@@ -6864,6 +7016,7 @@
     if (hasRev && revision < state.settingsRevision && !force) {
       return false;
     }
+    const prevDraftHasCustomSettings = Boolean(state.draft && hasDraftSessionSettings(state.draft));
     const prevHideFlow = Boolean(state.hideFlowSessions);
     const prevLang = state.settings ? state.settings.ui_language : DEFAULT_USER_SETTINGS.ui_language;
     const prevLocale = resolveEffectiveLocale(prevLang);
@@ -6898,6 +7051,7 @@
     if (
       state.draft &&
       !hasDraftContent(state.draft) &&
+      !prevDraftHasCustomSettings &&
       !state.draft.explicitly_saved &&
       !state.draft.user_overridden_controls
     ) {
@@ -7617,6 +7771,7 @@
     MAX_SWARM_REVIEW_ROUNDS,
     SWARM_REVIEW_ROUND_PRESETS,
     isValidSwarmReviewRounds,
+    coerceSwarmReviewRounds,
     normalizeSwarmReviewRounds,
     formatSwarmReviewRounds,
     formatSwarmReviewRoundsShort,
@@ -7703,6 +7858,9 @@
     sessionDraftUpdatedAt,
     isSessionPinned,
     hasDraftContent,
+    getDefaultDraftSettings,
+    hasDraftSessionSettings,
+    hasDraftPersistableContent,
     deriveDraftTitle,
     loadNewDraftsFromStorage,
     persistNewDraftsToStorage,

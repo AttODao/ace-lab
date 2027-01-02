@@ -230,6 +230,59 @@
     });
   }
 
+  function formatDraftSettingsSummary(d) {
+    if (!d || typeof d !== 'object') return '';
+    const parts = [];
+    const def = typeof AceLab.getDefaultDraftSettings === 'function'
+      ? AceLab.getDefaultDraftSettings()
+      : { mode: 'act', unattended_mode: false, model_id: null, engine_id: null, behavior_profile_id: null, effort: '' };
+    const mode = d.mode === 'ask_plan' ? 'ask_plan' : 'act';
+    if (mode !== def.mode) {
+      parts.push(mode === 'ask_plan' ? tr('chat.ask', 'Ask') : tr('chat.act', 'Act'));
+    }
+    const unatt = Boolean(d.unattended_mode);
+    if (unatt !== Boolean(def.unattended_mode)) {
+      parts.push(unatt ? tr('chat.unattended_pill', 'Auto') : tr('sidebar.draft_auto_off', 'Manual'));
+    }
+    const coerce = typeof AceLab.coerceSwarmReviewRounds === 'function'
+      ? AceLab.coerceSwarmReviewRounds
+      : ((v) => (typeof v === 'number' ? v : null));
+    const shortFn = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+      ? AceLab.formatSwarmReviewRoundsShort
+      : ((v) => String(v));
+    const planR = coerce(d.plan_swarm_review_rounds);
+    const implR = coerce(d.impl_swarm_review_rounds);
+    if (planR !== null) {
+      parts.push(tr('sidebar.draft_plan_short', 'Plan {rounds}', { rounds: shortFn(planR) }));
+    }
+    if (implR !== null) {
+      parts.push(tr('sidebar.draft_impl_short', 'Impl {rounds}', { rounds: shortFn(implR) }));
+    }
+    const m = String(d.model_id || '').trim();
+    const e = String(d.engine_id || '').trim();
+    const b = String(d.behavior_profile_id || '').trim();
+    const defM = String(def.model_id || '').trim();
+    const defE = String(def.engine_id || '').trim();
+    const defB = String(def.behavior_profile_id || '').trim();
+    const hasDefModel = Boolean(defM || defE);
+    const modelChanged = Boolean((m || e || b) && (hasDefModel ? (m !== defM || e !== defE || b !== defB) : Boolean(d.user_overridden_controls)));
+    if (modelChanged && m) {
+      const choice = typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(m, e) : null;
+      parts.push((choice && choice.display_name) ? choice.display_name : m);
+    }
+    const eff = String(d.effort || '').trim().toLowerCase();
+    const defEff = String(def.effort || '').trim().toLowerCase();
+    const effortChanged = Boolean(eff && (hasDefModel ? eff !== defEff : Boolean(d.user_overridden_controls)));
+    if (effortChanged) {
+      const effLabel = typeof AceLab.formatEffortLabel === 'function' ? AceLab.formatEffortLabel(eff) : eff;
+      parts.push(effLabel || eff);
+    }
+    if (Array.isArray(d.linked_project_ids) && d.linked_project_ids.length > 0) {
+      parts.push(tr('sidebar.draft_linked_projects', '+{count} linked', { count: d.linked_project_ids.length }));
+    }
+    return parts.join(' · ');
+  }
+
   function buildDraftRowHTML(d) {
     const proj = d.primary_project_id ? projectByID(d.primary_project_id) : null;
     const mono = proj ? proj.monogram : 'GN';
@@ -238,7 +291,11 @@
     const active = Boolean(!state.currentSessionId && state.draft && state.draft.id === d.id);
     const title = d.title || AceLab.deriveDraftTitle(d);
     const preview = String(d.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
-    const sub = preview || (Array.isArray(d.attachments) && d.attachments.length ? `${d.attachments.length} attachment(s)` : t('sidebar.saved_draft'));
+    const hasAtts = Array.isArray(d.attachments) && d.attachments.length > 0;
+    const settingsSummary = (!preview && !hasAtts && typeof AceLab.hasDraftSessionSettings === 'function' && AceLab.hasDraftSessionSettings(d))
+      ? formatDraftSettingsSummary(d)
+      : '';
+    const sub = preview || (hasAtts ? `${d.attachments.length} attachment(s)` : (settingsSummary || t('sidebar.saved_draft')));
     return `<div class="draft-session-item${active ? ' active' : ''}" data-accent="${tone}" data-draft-id="${esc(d.id)}">
       <button type="button" class="draft-row-main" data-action="resume-draft" data-draft-id="${esc(d.id)}">
         <div class="sess-line1">${monogramHTML(mono, tone)}<span class="sess-title">${esc(title)}</span><span class="draft-badge">${esc(t('sidebar.draft_badge'))}</span></div>
@@ -555,6 +612,8 @@
       engine_id: defRef ? (defRef.engine_id || null) : null,
       behavior_profile_id: defRef ? (defRef.behavior_profile_id || null) : null,
       effort: defEffort || '',
+      plan_swarm_review_rounds: null,
+      impl_swarm_review_rounds: null,
       explicitly_saved: false,
       created_at: nowMs,
       updated_at: nowMs
@@ -622,8 +681,12 @@
     });
     state.draftMode = state.draft.mode || 'act';
     state.draftUnattended = Boolean(state.draft.unattended_mode);
-    state.draftPlanSwarmReviewRounds = (typeof saved.plan_swarm_review_rounds === 'number') ? saved.plan_swarm_review_rounds : null;
-    state.draftImplSwarmReviewRounds = (typeof saved.impl_swarm_review_rounds === 'number') ? saved.impl_swarm_review_rounds : null;
+    state.draftPlanSwarmReviewRounds = typeof AceLab.coerceSwarmReviewRounds === 'function'
+      ? AceLab.coerceSwarmReviewRounds(saved.plan_swarm_review_rounds)
+      : ((typeof saved.plan_swarm_review_rounds === 'number') ? saved.plan_swarm_review_rounds : null);
+    state.draftImplSwarmReviewRounds = typeof AceLab.coerceSwarmReviewRounds === 'function'
+      ? AceLab.coerceSwarmReviewRounds(saved.impl_swarm_review_rounds)
+      : ((typeof saved.impl_swarm_review_rounds === 'number') ? saved.impl_swarm_review_rounds : null);
     state.currentSessionId = null;
     state.currentSession = null;
     state.liveTurns = {};
@@ -679,7 +742,7 @@
   function saveCurrentDraftExplicitly() {
     if (!state.draft) return;
     state.draft.explicitly_saved = true;
-    AceLab.syncActiveComposerToState();
+    AceLab.syncActiveComposerToState({ immediate: true });
     AceLab.renderTimeline();
     showToast(tr('sidebar.saved_drafts_toast', 'Saved to Drafts'));
   }

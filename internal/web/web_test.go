@@ -27011,6 +27011,8 @@ function createWebEnv(opts) {
     setItem: (k, v) => sessionStore.set(k, String(v)),
     removeItem: (k) => sessionStore.delete(k)
   };
+  const setTimer = typeof o.setTimeout === 'function' ? o.setTimeout : (fn, ms) => setTimeout(fn, ms);
+  const clearTimer = typeof o.clearTimeout === 'function' ? o.clearTimeout : (id) => clearTimeout(id);
   const win = {
     innerWidth: o.innerWidth || 1280, innerHeight: 900, location: winLocation, history, document: doc,
     localStorage, sessionStorage, navigator, Notification: class { static async requestPermission() { return 'denied'; } },
@@ -27018,7 +27020,7 @@ function createWebEnv(opts) {
     visualViewport: { width: o.innerWidth || 1280, height: 900, scale: 1, offsetLeft: 0, offsetTop: 0, addEventListener() {}, removeEventListener() {} },
     addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
     removeEventListener(type, fn) { winListeners[type] = (winListeners[type] || []).filter((f) => f !== fn); },
-    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id)
+    setTimeout: setTimer, clearTimeout: clearTimer
   };
   const env = {
     doc, win, root, historyCalls, fetchCalls, wsInstances, storage, sessionStore, winLocation, byIdMap,
@@ -27033,7 +27035,7 @@ function createWebEnv(opts) {
     btoa: (x) => Buffer.from(String(x), 'binary').toString('base64'),
     localStorage, sessionStorage, navigator, document: doc, window: win, location: winLocation,
     WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
-    setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id),
+    setTimeout: setTimer, clearTimeout: clearTimer,
     setInterval: () => 1, clearInterval: () => {},
     fetch: async (url, ropts) => {
       const method = String((ropts && ropts.method) || 'GET').toUpperCase();
@@ -30178,4 +30180,823 @@ const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.reso
 })().catch(err => { console.error(err); process.exit(1); });
 `
 	runEmbeddedSPAScriptHarness(t, "run_sync_current_session_demotion_harness", harness)
+}
+
+func TestEmbeddedSPADraftSessionSettingsPersistence(t *testing.T) {
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + `
+const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
+  '<div id="view-chat" class="view active"></div>' +
+  '<div id="view-sessions" class="view"></div>' +
+  '<div id="sidebar-sections"></div>' +
+  '<div id="popover-host" hidden></div>' +
+  '<div id="timeline-host"></div>' +
+  '<div id="unattended-card" hidden><span id="unattended-summary-text"></span><div id="unattended-list"></div></div>' +
+  '<button id="hdr-proj-btn"></button><span id="hdr-title"></span>' +
+  '<button id="session-rounds-btn"><span id="session-rounds-badge"></span></button>' +
+  '<textarea id="chat-in"></textarea></body>';
+
+const modelsFixture = [
+  { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', display_name: 'Model One', role: 'implementer', efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+  { model_id: 'm2', engine_id: 'eng-b', behavior_profile_id: 'bp-2', display_name: 'Model Two', role: 'architect', efforts: ['low', 'medium', 'high'], default_effort: 'medium' }
+];
+const projectsFixture = [
+  { id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [] },
+  { id: 'proj-b', monogram: 'BET', display_name: 'Beta', root_path: '/tmp/beta', accent_token: 'blue', category_glyph: 'app', pinned_rank: 2, session_count: 0, needs_attention_count: 0, default_linked_project_ids: [] }
+];
+const sess1 = { id: 'sess-1', title: 'Existing Session', primary_project_id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', accent_token: 'aqua', mode: 'act', unattended_mode: false, attention_state: 'idle', turn_count: 1, updated_at: 1700000200 };
+
+const serverDrafts = new Map();
+const sharedStorage = new Map();
+const sharedSessionStore = new Map();
+
+function makeBootEnv(extraOpts) {
+  byIdMap.clear();
+  const o = extraOpts || {};
+  const storage = o.storage || sharedStorage;
+  const createdSessions = [];
+  const env = createWebEnv({
+    html: pageHTML,
+    hash: o.hash !== undefined ? o.hash : '',
+    storage,
+    sessionStorage: o.sessionStorage || sharedSessionStore,
+    fetch: (call) => {
+      const url = call.url;
+      if (url.startsWith('/api/v1/bootstrap')) {
+        return makeResp(200, {
+          projects: cloneObj(projectsFixture),
+          general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+          workers_summary: { warm: 1, max_warm: 4, running: 0 },
+          quota: [], quota_buckets: [], swarms: [], offload_leases: [],
+          available_models: cloneObj(modelsFixture),
+          default_chat_model: { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' },
+          settings: { ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2, hide_flow_sessions: false },
+          settings_revision: 1,
+          sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sess1)] },
+          prompt_drafts: Array.from(serverDrafts.values()).map(cloneObj),
+          session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
+        });
+      }
+      if (call.method === 'PUT' && url.startsWith('/api/v1/drafts/prompts/')) {
+        const id = decodeURIComponent(url.slice('/api/v1/drafts/prompts/'.length).split('?')[0]);
+        const body = JSON.parse(call.body);
+        serverDrafts.set(id, Object.assign({ id }, body));
+        return makeResp(200, { ok: true, draft: serverDrafts.get(id) });
+      }
+      if (call.method === 'DELETE' && url.startsWith('/api/v1/drafts/prompts/')) {
+        const id = decodeURIComponent(url.slice('/api/v1/drafts/prompts/'.length).split('?')[0]);
+        serverDrafts.delete(id);
+        return makeResp(200, { ok: true, deleted: true });
+      }
+      if (call.method === 'POST' && url === '/api/v1/sessions') {
+        const body = JSON.parse(call.body);
+        createdSessions.push(body);
+        if (body.draft_id) serverDrafts.delete(body.draft_id);
+        return makeResp(200, { id: 'sess-created-1', title: body.title || 'New', mode: body.mode, unattended_mode: body.unattended_mode, model_id: body.model_id, engine_id: body.engine_id, effort: body.effort, plan_swarm_review_rounds: body.plan_swarm_review_rounds, impl_swarm_review_rounds: body.impl_swarm_review_rounds, attention_state: 'running', turn_count: 1 });
+      }
+      if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
+      if (url.indexOf('/side-session') !== -1) return makeResp(200, { exists: false, session: null, configured_slot: null, events: [] });
+      if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: cloneObj(sess1), events: [], checkpoints: [], prompt_queue: [] });
+      if (url.startsWith('/api/v1/sessions/sess-created-1')) return makeResp(200, { session: { id: 'sess-created-1', title: 'New', attention_state: 'running', turn_count: 1 }, events: [], checkpoints: [], prompt_queue: [] });
+      return makeResp(200, {});
+    }
+  });
+  env.createdSessions = createdSessions;
+  return env;
+}
+
+const promptCalls = (env, method) => env.fetchCalls.filter(c => c.method === method && c.url.startsWith('/api/v1/drafts/prompts/'));
+
+(async () => {
+  // (a) Untouched blank draft does NOT auto-save to localStorage or emit PUT.
+  let env = makeBootEnv();
+  await env.flush(24);
+  let A = env.AceLab;
+  A.startLazyDraft(null, { silent: true });
+  await env.flush(8);
+  const draftId = A.state.draft.id;
+  assert.strictEqual(A.state.newDrafts.length, 0, '(a) untouched blank draft is not in state.newDrafts');
+  assert(!sharedStorage.get(A.NEW_DRAFTS_KEY) || sharedStorage.get(A.NEW_DRAFTS_KEY) === '[]', '(a) untouched blank draft not saved to localStorage');
+  assert.strictEqual(promptCalls(env, 'PUT').length, 0, '(a) untouched blank draft emits zero PUTs');
+  A.syncActiveComposerToState();
+  await env.flush(4);
+  assert.strictEqual(A.state.newDrafts.length, 0, '(a) syncActiveComposerToState keeps untouched blank draft unsaved');
+  assert.strictEqual(promptCalls(env, 'PUT').length, 0, '(a) still zero PUTs');
+  assert(!env.doc.getElementById('draft-composer-bar').innerHTML.includes('discard-draft'), '(a) Discard button hidden on untouched blank draft');
+
+  // Verify linkedCount on activeHeaderProject for both General and scoped drafts.
+  A.state.draft.linked_project_ids = ['proj-b'];
+  assert.strictEqual(A.activeHeaderProject().linkedCount, 1, 'activeHeaderProject reports linkedCount on General draft');
+  assert.strictEqual(A.hasDraftSessionSettings(A.state.draft), true, 'linked_project_ids counts as custom draft setting');
+  A.state.draft.primary_project_id = 'proj-a';
+  assert.strictEqual(A.activeHeaderProject().linkedCount, 1, 'activeHeaderProject reports linkedCount on project draft');
+  A.state.draft.primary_project_id = null;
+  A.state.draft.linked_project_ids = [];
+
+  // (b) Changing review rounds (0, -1, custom 4), mode, unattended, model, effort with EMPTY prompt auto-saves immediately.
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  await env.flush(4);
+  assert.strictEqual(A.state.newDrafts.length, 1, '(b) setting plan rounds=0 saves draft to state.newDrafts');
+  let puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 1, '(b) plan rounds=0 dispatches immediate PUT without 350ms debounce');
+  assert.strictEqual(JSON.parse(puts[0].body).plan_swarm_review_rounds, 0, '(b) PUT body preserves 0 (not null/falsy)');
+  assert.strictEqual(JSON.parse(puts[0].body).impl_swarm_review_rounds, null, '(b) PUT body sends null for unset impl rounds');
+
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '-1' } });
+  await env.flush(4);
+  puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 2, '(b) impl rounds=-1 dispatches immediate PUT');
+  assert.strictEqual(JSON.parse(puts[1].body).impl_swarm_review_rounds, -1, '(b) PUT body preserves -1');
+
+  env.doc.dispatch('change', { target: { tagName: 'INPUT', value: '4', dataset: { draftRounds: '1', sessionRoundsCustom: 'plan_swarm_review_rounds' } } });
+  await env.flush(4);
+  puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 3, '(b) custom rounds=4 dispatches immediate PUT');
+  assert.strictEqual(JSON.parse(puts[2].body).plan_swarm_review_rounds, 4, '(b) PUT body preserves custom 4');
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  await env.flush(4);
+
+  A.actions['set-mode']({ dataset: { mode: 'ask_plan' } });
+  await env.flush(4);
+  puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 5, '(b) set-mode dispatches immediate PUT');
+  assert.strictEqual(JSON.parse(puts[4].body).mode, 'ask_plan', '(b) PUT body has ask_plan');
+
+  A.actions['toggle-unattended']();
+  await env.flush(4);
+  puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 6, '(b) toggle-unattended dispatches immediate PUT');
+  assert.strictEqual(JSON.parse(puts[5].body).unattended_mode, true, '(b) PUT body has unattended_mode=true');
+
+  A.actions['apply-model']({ dataset: { modelId: 'm2', engineId: 'eng-b' } });
+  await env.flush(4);
+  puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 7, '(b) apply-model dispatches immediate PUT');
+  assert.strictEqual(JSON.parse(puts[6].body).model_id, 'm2', '(b) PUT body has model_id=m2');
+  assert.strictEqual(JSON.parse(puts[6].body).engine_id, 'eng-b', '(b) PUT body has engine_id=eng-b');
+  assert.strictEqual(JSON.parse(puts[6].body).behavior_profile_id, 'bp-2', '(b) PUT body has behavior_profile_id=bp-2');
+
+  A.actions['select-effort']({ dataset: { effort: 'high' } });
+  await env.flush(4);
+  puts = promptCalls(env, 'PUT');
+  assert.strictEqual(puts.length, 8, '(b) select-effort dispatches immediate PUT');
+  assert.strictEqual(JSON.parse(puts[7].body).effort, 'high', '(b) PUT body has effort=high');
+
+  const storedDrafts = JSON.parse(sharedStorage.get(A.NEW_DRAFTS_KEY));
+  assert.strictEqual(storedDrafts.length, 1, '(b) localStorage holds the settings-only draft');
+  assert.strictEqual(storedDrafts[0].plan_swarm_review_rounds, 0, '(b) localStorage preserves plan_swarm_review_rounds=0');
+  assert.strictEqual(storedDrafts[0].impl_swarm_review_rounds, -1, '(b) localStorage preserves impl_swarm_review_rounds=-1');
+  const sbHTML = env.doc.getElementById('sidebar-sections').innerHTML;
+  assert(sbHTML.includes('DRAFTS') && sbHTML.includes('Ask') && sbHTML.includes('Auto') && sbHTML.includes('Plan 0') && sbHTML.includes('Impl ∞') && sbHTML.includes('Model Two') && sbHTML.includes('High'), '(b) sidebar DRAFTS shows concise settings summary: ' + sbHTML);
+  assert(env.doc.getElementById('draft-composer-bar').innerHTML.includes('discard-draft'), '(b) Discard button shown for settings-only draft');
+
+  // (c) Switching to existing session and back preserves ALL draft settings & header badge.
+  await A.selectSession('sess-1');
+  await env.flush(8);
+  assert.strictEqual(A.state.currentSessionId, 'sess-1', '(c) switched to sess-1');
+  assert.strictEqual(A.state.draft, null, '(c) draft cleared while viewing sess-1');
+  A.resumeNewDraft(draftId);
+  await env.flush(8);
+  assert.strictEqual(A.state.draft && A.state.draft.id, draftId, '(c) resumed draft');
+  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, 0, '(c) preserved plan rounds=0');
+  assert.strictEqual(A.state.draftImplSwarmReviewRounds, -1, '(c) preserved impl rounds=-1');
+  assert.strictEqual(A.state.draftMode, 'ask_plan', '(c) preserved ask_plan mode');
+  assert.strictEqual(A.state.draftUnattended, true, '(c) preserved unattended=true');
+  assert.strictEqual(A.state.draft.model_id, 'm2', '(c) preserved model_id');
+  assert.strictEqual(A.state.draft.effort, 'high', '(c) preserved effort');
+  assert.strictEqual(env.doc.getElementById('session-rounds-badge').textContent, '0·∞', '(c) header badge shows 0·∞');
+  assert.strictEqual(env.doc.getElementById('unattended-card').hidden, false, '(c) unattended card visible');
+
+  // (d) Full page reload restores settings-only draft via lastChatTarget + bootstrap prompt_drafts.
+  let envReload = makeBootEnv({ hash: '', storage: sharedStorage });
+  await envReload.flush(24);
+  let AR = envReload.AceLab;
+  assert.strictEqual(AR.state.draft && AR.state.draft.id, draftId, '(d) reload restored active draft');
+  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, 0, '(d) reload restored plan rounds=0');
+  assert.strictEqual(AR.state.draftImplSwarmReviewRounds, -1, '(d) reload restored impl rounds=-1');
+  assert.strictEqual(AR.state.draftMode, 'ask_plan', '(d) reload restored ask_plan');
+  assert.strictEqual(AR.state.draftUnattended, true, '(d) reload restored unattended=true');
+  assert.strictEqual(AR.state.draft.model_id, 'm2', '(d) reload restored model_id');
+  assert.strictEqual(AR.state.draft.engine_id, 'eng-b', '(d) reload restored engine_id');
+  assert.strictEqual(AR.state.draft.behavior_profile_id, 'bp-2', '(d) reload restored behavior_profile_id');
+  assert.strictEqual(AR.state.draft.effort, 'high', '(d) reload restored effort');
+  assert.strictEqual(envReload.doc.getElementById('session-rounds-badge').textContent, '0·∞', '(d) reload header badge 0·∞');
+  assert.strictEqual(envReload.doc.getElementById('unattended-card').hidden, false, '(d) reload unattended card visible');
+
+  // (e) Multi-tab WS drafts_updated upsert and mergeServerDrafts update active draft, badge, and open session-rounds popover.
+  AR.actions['open-session-rounds']({});
+  await envReload.flush(4);
+  assert.strictEqual(AR.state.popover && AR.state.popover.kind, 'session-rounds', '(e) session-rounds popover opened');
+  const ws = envReload.wsInstances[0];
+  const wsTs = Number(AR.state.draft.updated_at || 0) + 1000;
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'drafts_updated',
+      payload: JSON.stringify({
+        scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
+        draft: Object.assign({}, AR.state.draft, {
+          plan_swarm_review_rounds: 3, impl_swarm_review_rounds: 0,
+          mode: 'act', unattended_mode: false, effort: 'low', updated_at: wsTs
+        })
+      })
+    })
+  });
+  await envReload.flush(8);
+  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, 3, '(e) WS updated plan rounds to 3');
+  assert.strictEqual(AR.state.draftImplSwarmReviewRounds, 0, '(e) WS updated impl rounds to 0');
+  assert.strictEqual(AR.state.draftMode, 'act', '(e) WS updated mode to act');
+  assert.strictEqual(AR.state.draftUnattended, false, '(e) WS updated unattended to false');
+  assert.strictEqual(envReload.doc.getElementById('session-rounds-badge').textContent, '3·0', '(e) WS updated header badge to 3·0');
+  assert.strictEqual(envReload.doc.getElementById('unattended-card').hidden, true, '(e) WS hid unattended card');
+  assert(envReload.doc.getElementById('popover-host').innerHTML.includes('Plan: 3 · Impl: 0'), '(e) WS refreshed open session-rounds popover');
+
+  const mergeTs = wsTs + 1000;
+  AR.mergeServerDrafts([Object.assign({}, AR.state.draft, {
+    plan_swarm_review_rounds: -1, impl_swarm_review_rounds: 5,
+    mode: 'ask_plan', unattended_mode: true, updated_at: mergeTs
+  })], {});
+  await envReload.flush(8);
+  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, -1, '(e) mergeServerDrafts updated plan rounds to -1');
+  assert.strictEqual(AR.state.draftImplSwarmReviewRounds, 5, '(e) mergeServerDrafts updated impl rounds to 5');
+  assert.strictEqual(AR.state.draftMode, 'ask_plan', '(e) mergeServerDrafts updated mode to ask_plan');
+  assert.strictEqual(AR.state.draftUnattended, true, '(e) mergeServerDrafts updated unattended to true');
+  assert.strictEqual(envReload.doc.getElementById('session-rounds-badge').textContent, '∞·5', '(e) mergeServerDrafts updated badge to ∞·5');
+  assert(envReload.doc.getElementById('popover-host').innerHTML.includes('Plan: ∞ · Impl: 5'), '(e) mergeServerDrafts refreshed open session-rounds popover');
+
+  // (f) Clearing prompt text keeps customized settings; reverting ALL settings deletes draft; re-edit advances monotonically past tombstone.
+  envReload.doc.getElementById('chat-in').value = 'temporary prompt';
+  AR.syncActiveComposerToState({ immediate: true });
+  await envReload.flush(4);
+  envReload.doc.getElementById('chat-in').value = '';
+  AR.syncActiveComposerToState({ immediate: true });
+  await envReload.flush(4);
+  assert(AR.findNewDraft(draftId), '(f) clearing text keeps draft with custom settings');
+  assert.strictEqual(promptCalls(envReload, 'DELETE').length, 0, '(f) clearing text emits zero DELETEs');
+  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, -1, '(f) clearing text preserves plan rounds');
+
+  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '' } });
+  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '' } });
+  AR.actions['set-mode']({ dataset: { mode: 'act' } });
+  AR.actions['toggle-unattended']();
+  AR.actions['apply-model']({ dataset: { modelId: 'm1', engineId: 'eng-a' } });
+  AR.actions['select-effort']({ dataset: { effort: 'medium' } });
+  await envReload.flush(8);
+  assert.strictEqual(AR.findNewDraft(draftId), null, '(f) reverting all settings deletes draft');
+  assert.strictEqual(AR.state.draft.user_overridden_controls, false, '(f) reverting all settings resets user_overridden_controls');
+  assert.strictEqual(promptCalls(envReload, 'DELETE').length, 1, '(f) reverting all settings emits DELETE');
+  const prevTomb = Number(AR.state.promptDraftTombstones[draftId] || 0);
+  assert(prevTomb > 0, '(f) tombstone recorded on revert');
+
+  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '4' } });
+  await envReload.flush(8);
+  const reEdited = AR.findNewDraft(draftId);
+  assert(reEdited && reEdited.plan_swarm_review_rounds === 4, '(f) re-editing same draft ID after revert succeeds');
+  assert(Number(reEdited.updated_at) > prevTomb, '(f) re-edited draft updated_at advances monotonically past tombstone');
+  assert.strictEqual(Number(AR.state.draft.updated_at), Number(reEdited.updated_at), '(f) active draft updated_at stays aligned');
+  assert.strictEqual(AR.state.promptDraftTombstones[draftId], undefined, '(f) tombstone cleared after re-edit');
+
+  // (g) applyResolvedSettings updates untouched blank draft, never clobbers custom review rounds or overridden controls.
+  AR.startLazyDraft(null, { silent: true });
+  await envReload.flush(4);
+  AR.applyResolvedSettings({ ui_language: 'en', default_mode: 'ask_plan', default_unattended: true, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2 }, 10, { model_id: 'm2', engine_id: 'eng-b', behavior_profile_id: 'bp-2', effort: 'high' });
+  assert.strictEqual(AR.state.draft.mode, 'ask_plan', '(g) untouched blank draft follows new default_mode');
+  assert.strictEqual(AR.state.draft.unattended_mode, true, '(g) untouched blank draft follows new default_unattended');
+  assert.strictEqual(AR.state.draft.model_id, 'm2', '(g) untouched blank draft follows new default model');
+  assert.strictEqual(AR.state.draft.effort, 'high', '(g) untouched blank draft follows new default effort');
+
+  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  AR.state.draft.user_overridden_controls = false;
+  AR.applyResolvedSettings({ ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2 }, 11, { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' });
+  assert.strictEqual(AR.state.draft.mode, 'ask_plan', '(g) draft with custom review rounds not clobbered by applyResolvedSettings');
+  assert.strictEqual(AR.state.draft.unattended_mode, true, '(g) unattended not clobbered');
+  assert.strictEqual(AR.state.draft.model_id, 'm2', '(g) model not clobbered');
+  assert.strictEqual(AR.state.draftPlanSwarmReviewRounds, 0, '(g) review rounds preserved');
+
+  // (h) Submitting restored draft sends all session settings in POST /api/v1/sessions.
+  AR.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '-1' } });
+  await envReload.flush(4);
+  const submitDraftId = AR.state.draft.id;
+  envReload.doc.getElementById('chat-in').value = 'Launch with restored draft settings';
+  await AR.sendComposerMessage();
+  await envReload.flush(12);
+  assert.strictEqual(envReload.createdSessions.length, 1, '(h) POST /api/v1/sessions dispatched');
+  const sent = envReload.createdSessions[0];
+  assert.strictEqual(sent.plan_swarm_review_rounds, 0, '(h) POST includes plan_swarm_review_rounds=0');
+  assert.strictEqual(sent.impl_swarm_review_rounds, -1, '(h) POST includes impl_swarm_review_rounds=-1');
+  assert.strictEqual(sent.mode, 'ask_plan', '(h) POST includes mode=ask_plan');
+  assert.strictEqual(sent.unattended_mode, true, '(h) POST includes unattended_mode=true');
+  assert.strictEqual(sent.model_id, 'm2', '(h) POST includes model_id=m2');
+  assert.strictEqual(sent.engine_id, 'eng-b', '(h) POST includes engine_id=eng-b');
+  assert.strictEqual(sent.behavior_profile_id, 'bp-2', '(h) POST includes behavior_profile_id=bp-2');
+  assert.strictEqual(sent.effort, 'high', '(h) POST includes effort=high');
+  assert.strictEqual(sent.draft_id, submitDraftId, '(h) POST includes draft_id');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "draft_session_settings_persistence_harness", harness)
+}
+
+func TestEmbeddedSPADraftSessionSettingsReviewRound1Fixes(t *testing.T) {
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + `
+const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
+  '<div id="view-chat" class="view active"></div>' +
+  '<div id="view-sessions" class="view"></div>' +
+  '<div id="sidebar-sections"></div>' +
+  '<div id="popover-host" hidden></div>' +
+  '<div id="timeline-host"></div>' +
+  '<div id="unattended-card" hidden><span id="unattended-summary-text"></span><div id="unattended-list"></div></div>' +
+  '<button id="hdr-proj-btn"></button><span id="hdr-title"></span>' +
+  '<button id="session-rounds-btn"><span id="session-rounds-badge"></span></button>' +
+  '<textarea id="chat-in"></textarea></body>';
+
+const modelsFixture = [
+  { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', display_name: 'Model One', role: 'implementer', efforts: ['low', 'medium', 'high'], default_effort: 'medium' }
+];
+const projectsFixture = [
+  { id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0, default_linked_project_ids: [], plan_swarm_review_rounds: 3, impl_swarm_review_rounds: 4 }
+];
+const sess1 = { id: 'sess-1', title: 'Existing Session', primary_project_id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', accent_token: 'aqua', mode: 'act', unattended_mode: false, attention_state: 'idle', turn_count: 1, updated_at: 1700000200 };
+
+const timerMap = new Map();
+let timerSeq = 0;
+let deferNextPromptPut = null;
+const runTimers = () => {
+  for (const [id, t] of Array.from(timerMap.entries())) {
+    timerMap.delete(id);
+    try { t.fn(); } catch (err) { /* ignore */ }
+  }
+};
+
+byIdMap.clear();
+const env = createWebEnv({
+  html: pageHTML,
+  setTimeout: (fn, ms) => { const id = ++timerSeq; timerMap.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { timerMap.delete(id); },
+  fetch: (call) => {
+    const url = call.url;
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: cloneObj(projectsFixture),
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0 },
+        quota: [], quota_buckets: [], swarms: [], offload_leases: [],
+        available_models: cloneObj(modelsFixture),
+        default_chat_model: { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' },
+        settings: { ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2, hide_flow_sessions: false },
+        settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sess1)] },
+        prompt_drafts: [], session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    if (call.method === 'PUT' && url.startsWith('/api/v1/drafts/prompts/')) {
+      if (deferNextPromptPut) {
+        const resolver = deferNextPromptPut;
+        deferNextPromptPut = null;
+        return new Promise((resolve) => { resolver.resolve = () => resolve(makeResp(200, { ok: true })); });
+      }
+      return makeResp(200, { ok: true });
+    }
+    if (call.method === 'DELETE' && url.startsWith('/api/v1/drafts/prompts/')) {
+      return makeResp(200, { ok: true, deleted: true });
+    }
+    if (url.startsWith('/api/v1/sessions/sess-1/evidence')) return makeResp(200, { captures: [] });
+    if (url.indexOf('/side-session') !== -1) return makeResp(200, { exists: false, session: null, configured_slot: null, events: [] });
+    if (url.startsWith('/api/v1/sessions/sess-1')) return makeResp(200, { session: cloneObj(sess1), events: [], checkpoints: [], prompt_queue: [] });
+    return makeResp(200, {});
+  }
+});
+
+const promptCalls = (method) => env.fetchCalls.filter(c => c.method === method && c.url.startsWith('/api/v1/drafts/prompts/'));
+const emitDraftWS = (payload) => {
+  env.wsInstances[0].emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, kind: 'drafts_updated', payload: JSON.stringify(payload) })
+  });
+};
+
+(async () => {
+  await env.flush(24);
+  const A = env.AceLab;
+  assert.strictEqual(A.state.hydrated, true, 'boot hydrated');
+
+  // 1. seq:4051 — Remote WS prompt delete on project-scoped active draft preserves primary_project_id and refreshes open session-rounds popover.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'impl_swarm_review_rounds', val: '-1' } });
+  await env.flush(8);
+  A.actions['open-session-rounds']({});
+  await env.flush(4);
+  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 0 · Impl: ∞'), 'seq:4051 popover shows custom rounds before delete');
+  const delDraftId = A.state.draft.id;
+  const delDraftTs = Number(A.state.draft.updated_at || 0);
+  emitDraftWS({ scope: 'prompt', op: 'delete', id: delDraftId, source_client_id: 'other-tab', updated_at: delDraftTs + 1000 });
+  await env.flush(8);
+  assert(A.state.draft && A.state.draft.id !== delDraftId, 'seq:4051 active draft reset to fresh lazy draft');
+  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4051 preserves primary_project_id instead of General');
+  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, null, 'seq:4051 clears custom plan rounds');
+  assert.strictEqual(A.state.draftImplSwarmReviewRounds, null, 'seq:4051 clears custom impl rounds');
+  assert.strictEqual(A.state.popover && A.state.popover.kind, 'session-rounds', 'seq:4051 keeps session-rounds popover refreshed');
+  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 3 · Impl: 4'), 'seq:4051 refreshed popover shows proj-a defaults 3·4: ' + env.doc.getElementById('popover-host').innerHTML);
+  assert.strictEqual(env.doc.getElementById('session-rounds-badge').textContent, '3·4', 'seq:4051 badge shows proj-a defaults 3·4');
+  A.closePopover(false);
+
+  // 2. seq:4053 — Remote WS prompt upsert cancels pending debounced local PUT and protects strictly newer local pending/in-flight upserts.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const raceDraftId = A.state.draft.id;
+  env.doc.getElementById('chat-in').value = 'local debounced text';
+  A.syncActiveComposerToState(); // debounced (350ms), does not fire immediately
+  const localTs = Number(A.state.draft.updated_at || 0);
+  const putsBeforeRace = promptCalls('PUT').length;
+  // 2a: strictly older remote upsert must be ignored while pending local upsert is newer.
+  const staleAccepted = A.applyRemoteDraftEvent({
+    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
+    draft: Object.assign({}, A.state.draft, { text: 'stale remote text', plan_swarm_review_rounds: 5, updated_at: localTs - 500 })
+  });
+  assert.strictEqual(staleAccepted, false, 'seq:4053 rejects strictly older remote upsert when local pending upsert is newer');
+  assert.strictEqual(A.state.draft.text, 'local debounced text', 'seq:4053 preserves local text against stale remote upsert');
+  // 2b: newer remote upsert accepted and cancels pending debounced PUT timer so firing timers issues 0 stale PUTs.
+  const newerAccepted = A.applyRemoteDraftEvent({
+    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
+    draft: Object.assign({}, A.state.draft, { text: 'remote newer text', plan_swarm_review_rounds: 4, updated_at: localTs + 1000 })
+  });
+  assert.strictEqual(newerAccepted, true, 'seq:4053 accepts newer remote upsert');
+  assert.strictEqual(A.state.draft.text, 'remote newer text', 'seq:4053 updates active draft text');
+  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, 4, 'seq:4053 updates active draft rounds');
+  runTimers();
+  await env.flush(8);
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeRace, 'seq:4053 firing timers after remote upsert emits 0 stale PUTs');
+  // 2c: strictly newer in-flight local upsert is also protected.
+  const gate = {};
+  deferNextPromptPut = gate;
+  A.actions['set-mode']({ dataset: { mode: 'ask_plan' } });
+  const inFlightTs = Number(A.state.draft.updated_at || 0);
+  // Lower the stored draft updated_at artificially to prove inFlightPromptSync guard itself blocks the stale remote upsert.
+  const storedForInFlight = A.findNewDraft(raceDraftId);
+  storedForInFlight.updated_at = inFlightTs - 100;
+  const inFlightRejected = A.applyRemoteDraftEvent({
+    scope: 'prompt', op: 'upsert', source_client_id: 'other-tab',
+    draft: Object.assign({}, A.state.draft, { mode: 'act', updated_at: inFlightTs - 50 })
+  });
+  assert.strictEqual(inFlightRejected, false, 'seq:4053 rejects remote upsert older than in-flight local upsert');
+  assert.strictEqual(A.state.draft.mode, 'ask_plan', 'seq:4053 preserves in-flight mode');
+  if (gate.resolve) gate.resolve();
+  await env.flush(8);
+
+  // 3. seq:4052 — mergeServerDrafts resets previously-saved active draft absent from server (preserving project & refreshing popover), leaves unsaved blank draft untouched.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  await env.flush(8);
+  const savedActiveId = A.state.draft.id;
+  assert(A.findNewDraft(savedActiveId), 'seq:4052 draft saved in newDrafts');
+  A.actions['open-session-rounds']({});
+  await env.flush(4);
+  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 0 · Impl: 4'), 'seq:4052 popover shows saved draft rounds');
+  A.mergeServerDrafts([], {});
+  await env.flush(8);
+  assert(A.state.draft && A.state.draft.id !== savedActiveId, 'seq:4052 previously-saved active draft absent from server is reset');
+  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4052 preserves primary_project_id after mergeServerDrafts reset');
+  assert(env.doc.getElementById('popover-host').innerHTML.includes('Plan: 3 · Impl: 4'), 'seq:4052 refreshes open session-rounds popover to proj-a defaults');
+  // Unsaved brand-new blank draft must NOT be reset by mergeServerDrafts([]).
+  const blankDraftId = A.state.draft.id;
+  assert.strictEqual(A.findNewDraft(blankDraftId), null, 'seq:4052 fresh lazy draft is unsaved');
+  A.mergeServerDrafts([], {});
+  await env.flush(4);
+  assert.strictEqual(A.state.draft.id, blankDraftId, 'seq:4052 unsaved blank draft untouched by mergeServerDrafts');
+  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4052 unsaved blank draft keeps project scope');
+  A.closePopover(false);
+
+  // 4. seq:4055 — mergeServerDrafts clears pendingPromptSync & dirtyPromptDrafts for non-persistable local drafts dropped after defaults change.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const dropDraftId = A.state.draft.id;
+  A.state.draft.mode = 'ask_plan';
+  A.state.draft.user_overridden_controls = true;
+  A.upsertNewDraft(A.state.draft, { immediate: false }); // schedules debounced PUT and marks dirtyPromptDrafts
+  assert(A.findNewDraft(dropDraftId), 'seq:4055 customized draft stored locally');
+  // Change global default_mode to ask_plan so the local draft is no longer persistable.
+  A.state.settings.default_mode = 'ask_plan';
+  assert.strictEqual(A.hasDraftPersistableContent(A.findNewDraft(dropDraftId)), false, 'seq:4055 draft becomes non-persistable after default change');
+  const putsBeforeDrop = promptCalls('PUT').length;
+  A.mergeServerDrafts([], {});
+  assert.strictEqual(A.findNewDraft(dropDraftId), null, 'seq:4055 non-persistable local draft dropped from newDrafts');
+  runTimers();
+  A.flushPendingDraftSync(true);
+  await env.flush(8);
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeDrop, 'seq:4055 flushPendingDraftSync(true) and timers emit 0 resurrecting PUTs');
+  A.state.settings.default_mode = 'act';
+
+  // 5. seq:4056 — handleConsumedPromptDraft closes open session-rounds popover; stale data-draft-rounds="1" click on active session closes popover, preserves unsent reply, emits 0 draft PUT/DELETE or session PATCH.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  await env.flush(8);
+  const consumedDraftId = A.state.draft.id;
+  A.actions['open-session-rounds']({});
+  await env.flush(4);
+  assert.strictEqual(A.state.popover && A.state.popover.kind, 'session-rounds', 'seq:4056 popover open before consume');
+  emitDraftWS({ scope: 'prompt', op: 'delete', id: consumedDraftId, created_session_id: 'sess-1', source_client_id: 'other-tab', updated_at: Date.now() + 5000 });
+  await env.flush(12);
+  assert.strictEqual(A.state.popover, null, 'seq:4056 handleConsumedPromptDraft closes open session-rounds popover');
+  assert.strictEqual(A.state.currentSessionId, 'sess-1', 'seq:4056 switched to consumed session');
+  assert.strictEqual(A.state.draft, null, 'seq:4056 draft cleared on active session');
+
+  // Seed unsent reply on active session sess-1 while chat-in is empty (stale popover race).
+  A.state.sessionInputs['sess-1'] = { text: 'important unsent reply', attachments: [], updated_at: Date.now() };
+  env.doc.getElementById('chat-in').value = '';
+  A.actions['open-session-rounds']({});
+  await env.flush(4);
+  const writeCallsBeforeStale = env.fetchCalls.filter(c =>
+    ((c.method === 'PUT' || c.method === 'DELETE') && c.url.includes('/api/v1/drafts/')) ||
+    (c.method === 'PATCH' && c.url.includes('/api/v1/sessions/'))
+  ).length;
+  A.actions['session-rounds-seg']({ dataset: { draftRounds: '1', sessionRoundsField: 'plan_swarm_review_rounds', val: '0' } });
+  await env.flush(4);
+  assert.strictEqual(A.state.popover, null, 'seq:4056 stale data-draft-rounds segment click closes popover');
+  assert.strictEqual(A.state.sessionInputs['sess-1'].text, 'important unsent reply', 'seq:4056 active session unsent reply preserved');
+  // Also test stale custom input change with data-draft-rounds="1".
+  A.actions['open-session-rounds']({});
+  await env.flush(4);
+  env.doc.dispatch('change', { target: { tagName: 'INPUT', value: '4', dataset: { draftRounds: '1', sessionRoundsCustom: 'plan_swarm_review_rounds' } } });
+  await env.flush(4);
+  assert.strictEqual(A.state.popover, null, 'seq:4056 stale data-draft-rounds custom input closes popover');
+  assert.strictEqual(A.state.sessionInputs['sess-1'].text, 'important unsent reply', 'seq:4056 active session unsent reply still preserved after custom input');
+  const writeCallsAfterStale = env.fetchCalls.filter(c =>
+    ((c.method === 'PUT' || c.method === 'DELETE') && c.url.includes('/api/v1/drafts/')) ||
+    (c.method === 'PATCH' && c.url.includes('/api/v1/sessions/'))
+  ).length;
+  assert.strictEqual(writeCallsAfterStale, writeCallsBeforeStale, 'seq:4056 stale draft-rounds interactions emit 0 PUT/DELETE/PATCH calls');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "draft_session_settings_r1_fixes_harness", harness)
+}
+
+func TestEmbeddedSPADraftSyncReviewRound2Fixes(t *testing.T) {
+	harness := swarmMiniDOMPrelude + webSPARuntimePrelude + `
+const pageHTML = '<head><meta name="theme-color" content="#000000"></head><body>' +
+  '<div id="view-chat" class="view active"></div>' +
+  '<div id="view-sessions" class="view"></div>' +
+  '<div id="sidebar-sections"></div>' +
+  '<div id="popover-host" hidden></div>' +
+  '<div id="timeline-host"></div>' +
+  '<div id="unattended-card" hidden><span id="unattended-summary-text"></span><div id="unattended-list"></div></div>' +
+  '<button id="hdr-proj-btn"></button><span id="hdr-title"></span>' +
+  '<button id="session-rounds-btn"><span id="session-rounds-badge"></span></button>' +
+  '<textarea id="chat-in"></textarea></body>';
+
+const modelsFixture = [
+  { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', display_name: 'Model One', role: 'implementer', efforts: ['low', 'medium', 'high'], default_effort: 'medium' }
+];
+const projectsFixture = [
+  { id: 'proj-a', monogram: 'ALP', display_name: 'Alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 0, needs_attention_count: 0, default_linked_project_ids: [], plan_swarm_review_rounds: 3, impl_swarm_review_rounds: 4 }
+];
+
+const timerMap = new Map();
+let timerSeq = 0;
+let nextPutMode = 'ok';
+let deferNextPromptPut = null;
+const runTimers = () => {
+  for (const [id, t] of Array.from(timerMap.entries())) {
+    timerMap.delete(id);
+    try { t.fn(); } catch (err) { /* ignore */ }
+  }
+};
+
+byIdMap.clear();
+const env = createWebEnv({
+  html: pageHTML,
+  setTimeout: (fn, ms) => { const id = ++timerSeq; timerMap.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => { timerMap.delete(id); },
+  fetch: (call) => {
+    const url = call.url;
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: cloneObj(projectsFixture),
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 4, running: 0 },
+        quota: [], quota_buckets: [], swarms: [], offload_leases: [],
+        available_models: cloneObj(modelsFixture),
+        default_chat_model: { model_id: 'm1', engine_id: 'eng-a', behavior_profile_id: '', effort: 'medium' },
+        settings: { ui_language: 'en', default_mode: 'act', default_unattended: false, plan_swarm_review_rounds: 1, impl_swarm_review_rounds: 2, hide_flow_sessions: false },
+        settings_revision: 1,
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        prompt_drafts: [], session_inputs: {}, active_flows: [], events_delta: [], latest_seq: 5
+      });
+    }
+    if (call.method === 'PUT' && url.startsWith('/api/v1/drafts/prompts/')) {
+      const body = call.body ? JSON.parse(call.body) : {};
+      if (deferNextPromptPut) {
+        const gate = deferNextPromptPut;
+        deferNextPromptPut = null;
+        return new Promise((resolve) => {
+          gate.resolve = (status, respObj) => resolve(makeResp(status, respObj));
+        });
+      }
+      if (nextPutMode === 'stale') {
+        nextPutMode = 'ok';
+        return makeResp(200, {
+          draft: Object.assign({}, body, { text: 'superseded-on-server', updated_at: Number(body.updated_at || 0) + 5000 }),
+          stale: true
+        });
+      }
+      if (nextPutMode === 'fail500') {
+        nextPutMode = 'ok';
+        return makeResp(500, { error: 'boom' });
+      }
+      return makeResp(200, { ok: true, draft: body });
+    }
+    if (call.method === 'DELETE' && url.startsWith('/api/v1/drafts/prompts/')) {
+      return makeResp(200, { ok: true, deleted: true });
+    }
+    return makeResp(200, {});
+  }
+});
+
+const promptCalls = (method) => env.fetchCalls.filter(c => c.method === method && c.url.startsWith('/api/v1/drafts/prompts/'));
+
+(async () => {
+  await env.flush(24);
+  const A = env.AceLab;
+  assert.strictEqual(A.state.hydrated, true, 'boot hydrated');
+
+  // 1a. seq:4078 — Stale 200 PUT with no newer local edit clears dirtyPromptDrafts so mergeServerDrafts([], {}) drops it and emits 0 resurrecting PUTs.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const staleDraftId = A.state.draft.id;
+  A.state.draft.text = 'stale edit';
+  nextPutMode = 'stale';
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  await env.flush(12);
+  assert(A.findNewDraft(staleDraftId), 'seq:4078 draft present locally before merge');
+  const putsBeforeStaleMerge = promptCalls('PUT').length;
+  A.mergeServerDrafts([], {});
+  await env.flush(12);
+  assert.strictEqual(A.findNewDraft(staleDraftId), null, 'seq:4078 stale-PUT draft dropped when absent from server snapshot');
+  assert(A.state.draft && A.state.draft.id !== staleDraftId, 'seq:4078 active draft reset after server absence');
+  assert.strictEqual(A.state.draft.primary_project_id, 'proj-a', 'seq:4078 active draft preserves primary_project_id');
+  runTimers();
+  A.flushPendingDraftSync(true);
+  await env.flush(8);
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeStaleMerge, 'seq:4078 emits 0 resurrecting PUTs after stale PUT + mergeServerDrafts([])');
+
+  // 1b. seq:4078 — Edit made while stale PUT is in-flight STILL stays dirty (survives subsequent 500 + mergeServerDrafts([])).
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const inFlightDraftId = A.state.draft.id;
+  A.state.draft.text = 'v1 in-flight';
+  const staleGate = {};
+  deferNextPromptPut = staleGate;
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  const v1Ts = Number(A.findNewDraft(inFlightDraftId).updated_at || 0);
+  // Make a newer local edit while PUT v1 is still in-flight.
+  A.state.draft.text = 'v2 newer local edit';
+  A.upsertNewDraft(A.state.draft, { immediate: false });
+  const v2Ts = Number(A.findNewDraft(inFlightDraftId).updated_at || 0);
+  assert(v2Ts > v1Ts, 'seq:4078 v2 updated_at strictly exceeds v1');
+  // Resolve the older in-flight PUT with 200 stale:true.
+  staleGate.resolve(200, {
+    draft: Object.assign({}, A.state.draft, { text: 'other-tab', updated_at: v1Ts + 50 }),
+    stale: true
+  });
+  await env.flush(12);
+  // Fire the debounced v2 timer and fail its PUT with 500 so pendingPromptSync and inFlightPromptSync are both empty;
+  // only dirtyPromptDrafts keeps v2 alive across mergeServerDrafts([], {}).
+  nextPutMode = 'fail500';
+  runTimers();
+  await env.flush(12);
+  const putsBeforeRetryMerge = promptCalls('PUT').length;
+  A.mergeServerDrafts([], {});
+  await env.flush(12);
+  const preserved = A.findNewDraft(inFlightDraftId);
+  assert(preserved && preserved.text === 'v2 newer local edit', 'seq:4078 newer edit made while stale PUT was in-flight stays dirty and survives mergeServerDrafts([])');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeRetryMerge + 1, 'seq:4078 dirty v2 draft is re-pushed by mergeServerDrafts([])');
+  const retryBody = JSON.parse(promptCalls('PUT')[promptCalls('PUT').length - 1].body);
+  assert.strictEqual(retryBody.text, 'v2 newer local edit', 'seq:4078 re-pushed PUT carries v2 text');
+
+  // 2a. seq:4077 — mergeServerDrafts adopting strictly newer server draft cancels debounced pendingPromptSync timer.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const debouncedId = A.state.draft.id;
+  env.doc.getElementById('chat-in').value = 'local older debounced text';
+  A.syncActiveComposerToState();
+  const localDebouncedTs = Number(A.findNewDraft(debouncedId).updated_at || 0);
+  assert(timerMap.size > 0, 'seq:4077 debounced sync timer scheduled');
+  const putsBeforeDebouncedAdopt = promptCalls('PUT').length;
+  A.mergeServerDrafts([
+    Object.assign({}, A.findNewDraft(debouncedId), {
+      text: 'server strictly newer text',
+      plan_swarm_review_rounds: 5,
+      updated_at: localDebouncedTs + 5000
+    })
+  ], {});
+  await env.flush(8);
+  assert.strictEqual(A.findNewDraft(debouncedId).text, 'server strictly newer text', 'seq:4077 adopted strictly newer server draft in newDrafts');
+  assert.strictEqual(A.state.draft.text, 'server strictly newer text', 'seq:4077 adopted strictly newer server draft in active draft');
+  assert.strictEqual(A.state.draftPlanSwarmReviewRounds, 5, 'seq:4077 updated active draft settings from newer server draft');
+  runTimers();
+  A.flushPendingDraftSync(true);
+  await env.flush(8);
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeDebouncedAdopt, 'seq:4077 firing timers and flushPendingDraftSync(true) emit 0 stale PUTs');
+  // Confirm dirtyPromptDrafts was also cleared for the adopted draft.
+  A.mergeServerDrafts([], {});
+  await env.flush(8);
+  assert.strictEqual(A.findNewDraft(debouncedId), null, 'seq:4077 adopted draft is clean and drops on subsequent empty snapshot');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeDebouncedAdopt, 'seq:4077 empty snapshot after adoption emits 0 PUTs');
+
+  // 2b. seq:4077 — mergeServerDrafts adopting strictly newer server draft also cancels pre-hydration untimed pendingPromptSync entry.
+  A.state.hydrated = false;
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const preHydrateId = A.state.draft.id;
+  A.state.draft.text = 'pre-hydration older text';
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  const preHydrateTs = Number(A.findNewDraft(preHydrateId).updated_at || 0);
+  const putsBeforePreAdopt = promptCalls('PUT').length;
+  A.state.hydrated = true;
+  A.mergeServerDrafts([
+    Object.assign({}, A.findNewDraft(preHydrateId), {
+      text: 'server newer post-hydrate text',
+      updated_at: preHydrateTs + 5000
+    })
+  ], {});
+  runTimers();
+  A.flushPendingDraftSync(true);
+  await env.flush(8);
+  assert.strictEqual(A.findNewDraft(preHydrateId).text, 'server newer post-hydrate text', 'seq:4077 pre-hydration superseded draft adopts newer server copy');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforePreAdopt, 'seq:4077 pre-hydration superseded draft emits 0 stale PUTs on flush');
+
+  // 3a. seq:4113 — Failed PUT (500) on an existing server draft leaves dirtyPromptDrafts set with pending/inFlight empty;
+  // subsequent mergeServerDrafts([olderServerCopy], {}) preserves local changes, re-issues PUT, and clears dirtyPromptDrafts on 200 OK.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const retryDraftId = A.state.draft.id;
+  A.state.draft.text = 'server baseline text';
+  A.state.draft.plan_swarm_review_rounds = 2;
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  await env.flush(12);
+  const olderServerCopy = cloneObj(A.findNewDraft(retryDraftId));
+  A.state.draft.text = 'local updated text after 500';
+  A.state.draft.plan_swarm_review_rounds = 6;
+  nextPutMode = 'fail500';
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  await env.flush(12);
+  assert.strictEqual(timerMap.size, 0, 'seq:4113 no pending timer remains after immediate failed PUT');
+  const localUpdatedTs = Number(A.findNewDraft(retryDraftId).updated_at || 0);
+  assert(localUpdatedTs > Number(olderServerCopy.updated_at || 0), 'seq:4113 local update advances updated_at beyond olderServerCopy');
+  const putsBeforeExistingRetry = promptCalls('PUT').length;
+  A.mergeServerDrafts([olderServerCopy], {});
+  await env.flush(12);
+  const keptLocal = A.findNewDraft(retryDraftId);
+  assert(keptLocal && keptLocal.text === 'local updated text after 500', 'seq:4113 mergeServerDrafts preserves local prompt text over older server copy');
+  assert.strictEqual(keptLocal.plan_swarm_review_rounds, 6, 'seq:4113 mergeServerDrafts preserves local setting override over older server copy');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeExistingRetry + 1, 'seq:4113 mergeServerDrafts re-issues PUT for dirty existing draft');
+  const existingRetryCall = promptCalls('PUT')[promptCalls('PUT').length - 1];
+  assert.strictEqual(existingRetryCall.url, '/api/v1/drafts/prompts/' + encodeURIComponent(retryDraftId), 'seq:4113 re-issued PUT targets existing draft id');
+  const existingRetryBody = JSON.parse(existingRetryCall.body);
+  assert.strictEqual(existingRetryBody.text, 'local updated text after 500', 'seq:4113 re-issued PUT carries local prompt text');
+  assert.strictEqual(existingRetryBody.plan_swarm_review_rounds, 6, 'seq:4113 re-issued PUT carries local setting override');
+  // Once the retry PUT returned 200 OK, dirtyPromptDrafts must be cleared so a subsequent empty server snapshot drops it with 0 PUTs.
+  A.mergeServerDrafts([], {});
+  await env.flush(12);
+  assert.strictEqual(A.findNewDraft(retryDraftId), null, 'seq:4113 dirtyPromptDrafts cleared after retry PUT 200 OK');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeExistingRetry + 1, 'seq:4113 cleared draft emits 0 resurrecting PUTs on empty snapshot');
+
+  // 3b. seq:4113 — Boundary: equal timestamp (localTs === srvTs) after 500 PUT also preserves local dirty draft and re-issues PUT.
+  A.startLazyDraft('proj-a', { silent: true });
+  await env.flush(4);
+  const eqTsDraftId = A.state.draft.id;
+  A.state.draft.text = 'equal-ts baseline';
+  A.state.draft.impl_swarm_review_rounds = 1;
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  await env.flush(12);
+  A.state.draft.text = 'equal-ts local dirty edit';
+  A.state.draft.impl_swarm_review_rounds = 5;
+  nextPutMode = 'fail500';
+  A.upsertNewDraft(A.state.draft, { immediate: true });
+  await env.flush(12);
+  const eqTsLocal = A.findNewDraft(eqTsDraftId);
+  const equalTsServerCopy = Object.assign({}, cloneObj(eqTsLocal), {
+    text: 'equal-ts baseline',
+    impl_swarm_review_rounds: 1
+  });
+  const putsBeforeEqRetry = promptCalls('PUT').length;
+  A.mergeServerDrafts([equalTsServerCopy], {});
+  await env.flush(12);
+  const keptEqLocal = A.findNewDraft(eqTsDraftId);
+  assert(keptEqLocal && keptEqLocal.text === 'equal-ts local dirty edit', 'seq:4113 equal-ts dirty local draft preserved');
+  assert.strictEqual(keptEqLocal.impl_swarm_review_rounds, 5, 'seq:4113 equal-ts dirty local setting preserved');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeEqRetry + 1, 'seq:4113 equal-ts dirty draft re-issues PUT');
+  const eqRetryBody = JSON.parse(promptCalls('PUT')[promptCalls('PUT').length - 1].body);
+  assert.strictEqual(eqRetryBody.text, 'equal-ts local dirty edit', 'seq:4113 equal-ts re-issued PUT carries local text');
+  assert.strictEqual(eqRetryBody.impl_swarm_review_rounds, 5, 'seq:4113 equal-ts re-issued PUT carries local setting');
+  A.mergeServerDrafts([], {});
+  await env.flush(12);
+  assert.strictEqual(A.findNewDraft(eqTsDraftId), null, 'seq:4113 equal-ts dirtyPromptDrafts cleared after retry 200 OK');
+  assert.strictEqual(promptCalls('PUT').length, putsBeforeEqRetry + 1, 'seq:4113 equal-ts cleared draft emits 0 extra PUTs');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "draft_sync_r2_fixes_harness", harness)
 }

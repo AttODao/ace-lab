@@ -21613,3 +21613,413 @@ func TestDraftUpdatedAtBoundsAndPromptDeleteStaleness(t *testing.T) {
 		t.Fatal("valid prompt DELETE left pd-stale visible")
 	}
 }
+
+func TestPromptDraftSwarmReviewRoundsRoundTripAndValidation(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.bus.Subscribe(128)
+	defer sub.Close()
+
+	type draftUpdatedEvent struct {
+		Scope          string                `json:"scope"`
+		Op             string                `json:"op"`
+		Draft          sharedPromptDraftView `json:"draft"`
+		SourceClientID string                `json:"source_client_id"`
+	}
+	drainDraftEvents := func() []draftUpdatedEvent {
+		t.Helper()
+		var out []draftUpdatedEvent
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind != "drafts_updated" {
+					continue
+				}
+				var payload draftUpdatedEvent
+				if err := json.Unmarshal([]byte(ev.Payload), &payload); err != nil {
+					t.Fatalf("decode drafts_updated payload: %v (raw=%s)", err, ev.Payload)
+				}
+				out = append(out, payload)
+			default:
+				return out
+			}
+		}
+	}
+	assertOptIntPtr := func(label string, got, want *int) {
+		t.Helper()
+		if want == nil {
+			if got != nil {
+				t.Fatalf("%s = %d, want nil", label, *got)
+			}
+			return
+		}
+		if got == nil {
+			t.Fatalf("%s = nil, want %d", label, *want)
+		}
+		if *got != *want {
+			t.Fatalf("%s = %d, want %d", label, *got, *want)
+		}
+	}
+	intPtr := func(v int) *int { return &v }
+	assertRawRoundKeys := func(label string, m map[string]any, wantPlan, wantImpl *int) {
+		t.Helper()
+		for _, chk := range []struct {
+			key  string
+			want *int
+		}{
+			{"plan_swarm_review_rounds", wantPlan},
+			{"impl_swarm_review_rounds", wantImpl},
+		} {
+			val, ok := m[chk.key]
+			if !ok {
+				t.Fatalf("%s missing key %q in %v", label, chk.key, m)
+			}
+			if chk.want == nil {
+				if val != nil {
+					t.Fatalf("%s[%q] = %v, want null", label, chk.key, val)
+				}
+			} else if f, ok := val.(float64); !ok || int(f) != *chk.want {
+				t.Fatalf("%s[%q] = %v, want %d", label, chk.key, val, *chk.want)
+			}
+		}
+	}
+	findDraftInEndpoint := func(endpoint, id string) (sharedPromptDraftView, map[string]any) {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodGet, endpoint, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", endpoint, st, string(raw))
+		}
+		var typed struct {
+			PromptDrafts []sharedPromptDraftView `json:"prompt_drafts"`
+		}
+		if err := json.Unmarshal(raw, &typed); err != nil {
+			t.Fatalf("decode typed %s: %v", endpoint, err)
+		}
+		var rawResp struct {
+			PromptDrafts []map[string]any `json:"prompt_drafts"`
+		}
+		if err := json.Unmarshal(raw, &rawResp); err != nil {
+			t.Fatalf("decode raw %s: %v", endpoint, err)
+		}
+		for i, d := range typed.PromptDrafts {
+			if d.ID == id {
+				return d, rawResp.PromptDrafts[i]
+			}
+		}
+		t.Fatalf("GET %s missing prompt draft %q", endpoint, id)
+		return sharedPromptDraftView{}, nil
+	}
+	assertRoundTrip := func(id string, body map[string]any, wantPlan, wantImpl *int) {
+		t.Helper()
+		drainDraftEvents()
+		st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/prompts/"+id, body)
+		if st != http.StatusOK {
+			t.Fatalf("PUT %s status=%d body=%s, want 200", id, st, string(raw))
+		}
+		var putResp struct {
+			Draft sharedPromptDraftView `json:"draft"`
+		}
+		if err := json.Unmarshal(raw, &putResp); err != nil {
+			t.Fatalf("decode PUT %s: %v", id, err)
+		}
+		assertOptIntPtr("PUT "+id+" plan", putResp.Draft.PlanSwarmReviewRounds, wantPlan)
+		assertOptIntPtr("PUT "+id+" impl", putResp.Draft.ImplSwarmReviewRounds, wantImpl)
+		var rawPut struct {
+			Draft map[string]any `json:"draft"`
+		}
+		if err := json.Unmarshal(raw, &rawPut); err != nil {
+			t.Fatalf("decode raw PUT %s: %v", id, err)
+		}
+		assertRawRoundKeys("PUT "+id, rawPut.Draft, wantPlan, wantImpl)
+
+		evs := drainDraftEvents()
+		if len(evs) != 1 || evs[0].Scope != "prompt" || evs[0].Op != "upsert" || evs[0].Draft.ID != id {
+			t.Fatalf("PUT %s drafts_updated events = %+v, want 1 prompt upsert", id, evs)
+		}
+		assertOptIntPtr("event "+id+" plan", evs[0].Draft.PlanSwarmReviewRounds, wantPlan)
+		assertOptIntPtr("event "+id+" impl", evs[0].Draft.ImplSwarmReviewRounds, wantImpl)
+
+		for _, ep := range []string{"/api/v1/drafts", "/api/v1/bootstrap"} {
+			got, rawMap := findDraftInEndpoint(ep, id)
+			assertOptIntPtr(ep+" "+id+" plan", got.PlanSwarmReviewRounds, wantPlan)
+			assertOptIntPtr(ep+" "+id+" impl", got.ImplSwarmReviewRounds, wantImpl)
+			assertRawRoundKeys(ep+" "+id, rawMap, wantPlan, wantImpl)
+		}
+	}
+
+	// 1. Positive & boundary round-trips: 0 (skip), -1 (unlimited), 3 (finite), 50 (max), and explicit null.
+	assertRoundTrip("pd-rounds-1", map[string]any{
+		"title": "Skip and unlimited", "text": "draft 1",
+		"plan_swarm_review_rounds": 0, "impl_swarm_review_rounds": -1,
+		"created_at": 1000, "updated_at": 1000, "source_client_id": "tab-rounds",
+	}, intPtr(0), intPtr(-1))
+	assertRoundTrip("pd-rounds-2", map[string]any{
+		"title": "Finite and max", "text": "draft 2",
+		"plan_swarm_review_rounds": 3, "impl_swarm_review_rounds": config.MaxSwarmReviewRounds,
+		"created_at": 2000, "updated_at": 2000, "source_client_id": "tab-rounds",
+	}, intPtr(3), intPtr(config.MaxSwarmReviewRounds))
+	assertRoundTrip("pd-rounds-null", map[string]any{
+		"title": "Explicit inherit", "text": "draft 3",
+		"plan_swarm_review_rounds": nil, "impl_swarm_review_rounds": nil,
+		"created_at": 3000, "updated_at": 3000, "source_client_id": "tab-rounds",
+	}, nil, nil)
+
+	// 2. Updating a draft to reset rounds back to null (inherit) persists null rather than stale prior values.
+	assertRoundTrip("pd-rounds-1", map[string]any{
+		"title": "Reset to inherit", "text": "draft 1 reset",
+		"plan_swarm_review_rounds": nil, "impl_swarm_review_rounds": nil,
+		"created_at": 1000, "updated_at": 4000, "source_client_id": "tab-rounds",
+	}, nil, nil)
+	assertRoundTrip("pd-rounds-2", map[string]any{
+		"title": "Partial reset", "text": "draft 2 partial",
+		"plan_swarm_review_rounds": nil, "impl_swarm_review_rounds": 2,
+		"created_at": 2000, "updated_at": 4000, "source_client_id": "tab-rounds",
+	}, nil, intPtr(2))
+
+	// 3. Legacy prompt_drafts row lacking review round keys returns null in GET /drafts and GET /bootstrap.
+	legacyJSON := `{"id":"pd-legacy","primary_project_id":null,"linked_project_ids":[],"title":"Legacy","text":"old payload","attachments":[],"mode":"act","unattended_mode":false,"user_overridden_controls":false,"role_id":"implementer","model_id":null,"engine_id":null,"behavior_profile_id":null,"effort":"","explicitly_saved":true,"created_at":500,"updated_at":500}`
+	if err := env.store.UpsertPromptDraft(context.Background(), db.PromptDraftRecord{
+		ID:          "pd-legacy",
+		PayloadJSON: legacyJSON,
+		CreatedAt:   500,
+		UpdatedAt:   500,
+	}); err != nil {
+		t.Fatalf("insert legacy prompt draft: %v", err)
+	}
+	for _, ep := range []string{"/api/v1/drafts", "/api/v1/bootstrap"} {
+		got, rawMap := findDraftInEndpoint(ep, "pd-legacy")
+		assertOptIntPtr(ep+" pd-legacy plan", got.PlanSwarmReviewRounds, nil)
+		assertOptIntPtr(ep+" pd-legacy impl", got.ImplSwarmReviewRounds, nil)
+		assertRawRoundKeys(ep+" pd-legacy", rawMap, nil, nil)
+	}
+
+	// 4. Invalid values (-2, 51, -100) on either field return 422 invalid_review_rounds
+	//    with zero DB writes and zero drafts_updated EventBus events.
+	beforeRows, err := env.store.ListPromptDrafts(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("ListPromptDrafts before invalid PUTs: %v", err)
+	}
+	drainDraftEvents()
+
+	for _, badVal := range []int{-2, config.MaxSwarmReviewRounds + 1, -100} {
+		for _, targetID := range []string{"pd-invalid-new", "pd-rounds-2"} {
+			for _, field := range []string{"plan_swarm_review_rounds", "impl_swarm_review_rounds"} {
+				body := map[string]any{
+					"title": "invalid rounds", "text": "must reject", "updated_at": 9000,
+					"plan_swarm_review_rounds": 1, "impl_swarm_review_rounds": 2,
+				}
+				body[field] = badVal
+				st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/prompts/"+targetID, body)
+				if st != http.StatusUnprocessableEntity {
+					t.Fatalf("PUT %s %s=%d status=%d body=%s, want 422", targetID, field, badVal, st, string(raw))
+				}
+				assertAPIErrorEnvelope(t, raw, "invalid_review_rounds")
+				if !strings.Contains(string(raw), field) {
+					t.Fatalf("PUT %s %s=%d error body %s missing field name", targetID, field, badVal, string(raw))
+				}
+				if evs := drainDraftEvents(); len(evs) != 0 {
+					t.Fatalf("PUT %s %s=%d emitted %d drafts_updated events, want 0", targetID, field, badVal, len(evs))
+				}
+			}
+		}
+	}
+
+	afterRows, err := env.store.ListPromptDrafts(context.Background(), 50)
+	if err != nil {
+		t.Fatalf("ListPromptDrafts after invalid PUTs: %v", err)
+	}
+	if len(afterRows) != len(beforeRows) {
+		t.Fatalf("prompt_drafts count changed from %d to %d after rejected PUTs", len(beforeRows), len(afterRows))
+	}
+	for i := range beforeRows {
+		if afterRows[i].ID != beforeRows[i].ID ||
+			afterRows[i].UpdatedAt != beforeRows[i].UpdatedAt ||
+			afterRows[i].PayloadJSON != beforeRows[i].PayloadJSON {
+			t.Fatalf("prompt_drafts row %d mutated after rejected PUTs:\ngot:  %+v\nwant: %+v", i, afterRows[i], beforeRows[i])
+		}
+	}
+}
+
+func TestPromptDraftStalePutPreservesDraftAndBlobRefs(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.bus.Subscribe(64)
+	defer sub.Close()
+
+	drainDraftEvents := func() []notify.Event {
+		t.Helper()
+		var out []notify.Event
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind == "drafts_updated" {
+					out = append(out, ev)
+				}
+			default:
+				return out
+			}
+		}
+	}
+	uploadBlob := func(content string) string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/blobs", strings.NewReader(content))
+		if err != nil {
+			t.Fatalf("new upload req: %v", err)
+		}
+		req.Header.Set("Content-Type", "text/plain")
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("upload blob: %v", err)
+		}
+		b, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close blob upload: %v %v", rerr, cerr)
+		}
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload blob status=%d body=%s, want 201", resp.StatusCode, string(b))
+		}
+		var rec struct {
+			SHA256 string `json:"sha256"`
+		}
+		if err := json.Unmarshal(b, &rec); err != nil {
+			t.Fatalf("decode blob upload: %v", err)
+		}
+		return rec.SHA256
+	}
+	readBlobRefs := func(draftID string) []string {
+		t.Helper()
+		rows, err := env.store.Reader().QueryContext(context.Background(), `
+			SELECT sha256 FROM blob_refs
+			WHERE owner_kind = ? AND owner_id = ?
+			ORDER BY sha256 ASC;`, db.BlobRefOwnerPromptDraft, draftID)
+		if err != nil {
+			t.Fatalf("query blob_refs: %v", err)
+		}
+		var out []string
+		for rows.Next() {
+			var sha string
+			if serr := rows.Scan(&sha); serr != nil {
+				if cerr := rows.Close(); cerr != nil {
+					t.Errorf("close blob_refs after scan error: %v", cerr)
+				}
+				t.Fatalf("scan blob_refs: %v", serr)
+			}
+			out = append(out, sha)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close blob_refs after iterate error: %v", cerr)
+			}
+			t.Fatalf("iterate blob_refs: %v", rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close blob_refs: %v", cerr)
+		}
+		return out
+	}
+
+	const draftID = "pd-stale-put"
+	shaNew := uploadBlob("newer attachment payload")
+	shaStale := uploadBlob("stale attachment payload")
+
+	// 1. Fresh PUT stores the draft, indexes blob_refs, and broadcasts drafts_updated.
+	st, raw := env.doJSON(http.MethodPut, "/api/v1/drafts/prompts/"+draftID, map[string]any{
+		"title":                    "Newer draft",
+		"text":                     "newer content",
+		"plan_swarm_review_rounds": 3,
+		"impl_swarm_review_rounds": 4,
+		"attachments": []map[string]any{
+			{"sha256": shaNew, "mime_type": "text/plain", "byte_size": 24, "name": "new.txt"},
+		},
+		"created_at":       5000,
+		"updated_at":       5000,
+		"source_client_id": "tab-new",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("fresh PUT status=%d body=%s, want 200", st, string(raw))
+	}
+	var freshResp struct {
+		Draft sharedPromptDraftView `json:"draft"`
+		Stale bool                  `json:"stale"`
+	}
+	if err := json.Unmarshal(raw, &freshResp); err != nil {
+		t.Fatalf("decode fresh PUT: %v", err)
+	}
+	if freshResp.Stale || freshResp.Draft.ID != draftID || freshResp.Draft.UpdatedAt != 5000 {
+		t.Fatalf("fresh PUT resp = %+v, want stale=false id=%s updated_at=5000", freshResp, draftID)
+	}
+	if evs := drainDraftEvents(); len(evs) != 1 {
+		t.Fatalf("fresh PUT emitted %d drafts_updated events, want 1", len(evs))
+	}
+	if refs := readBlobRefs(draftID); len(refs) != 1 || refs[0] != shaNew {
+		t.Fatalf("blob_refs after fresh PUT = %v, want [%s]", refs, shaNew)
+	}
+
+	// 2. Stale PUTs (updated_at < stored) return 200 with stale=true, publish 0 events,
+	//    and leave newer draft payload, review rounds, and blob_refs intact.
+	for _, tc := range []struct {
+		name        string
+		updatedAt   int64
+		attachments []map[string]any
+	}{
+		{name: "empty-attachments", updatedAt: 4000, attachments: []map[string]any{}},
+		{name: "different-attachment", updatedAt: 4500, attachments: []map[string]any{
+			{"sha256": shaStale, "mime_type": "text/plain", "byte_size": 24, "name": "stale.txt"},
+		}},
+	} {
+		st, raw = env.doJSON(http.MethodPut, "/api/v1/drafts/prompts/"+draftID, map[string]any{
+			"title":                    "Stale draft " + tc.name,
+			"text":                     "stale content",
+			"plan_swarm_review_rounds": 0,
+			"impl_swarm_review_rounds": 0,
+			"attachments":              tc.attachments,
+			"created_at":               4000,
+			"updated_at":               tc.updatedAt,
+			"source_client_id":         "tab-stale",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("stale PUT (%s) status=%d body=%s, want 200", tc.name, st, string(raw))
+		}
+		var staleResp struct {
+			Draft sharedPromptDraftView `json:"draft"`
+			Stale bool                  `json:"stale"`
+		}
+		if err := json.Unmarshal(raw, &staleResp); err != nil {
+			t.Fatalf("decode stale PUT (%s): %v", tc.name, err)
+		}
+		if !staleResp.Stale || staleResp.Draft.ID != draftID || staleResp.Draft.UpdatedAt != tc.updatedAt {
+			t.Fatalf("stale PUT (%s) resp = %+v, want stale=true id=%s updated_at=%d", tc.name, staleResp, draftID, tc.updatedAt)
+		}
+		if evs := drainDraftEvents(); len(evs) != 0 {
+			t.Fatalf("stale PUT (%s) emitted %d drafts_updated events, want 0", tc.name, len(evs))
+		}
+	}
+
+	// Verify stored draft payload, review rounds, and blob_refs are completely untouched.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/drafts", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/drafts status=%d body=%s, want 200", st, string(raw))
+	}
+	var listResp struct {
+		PromptDrafts []sharedPromptDraftView `json:"prompt_drafts"`
+	}
+	if err := json.Unmarshal(raw, &listResp); err != nil {
+		t.Fatalf("decode /api/v1/drafts: %v", err)
+	}
+	if len(listResp.PromptDrafts) != 1 {
+		t.Fatalf("GET /api/v1/drafts count = %d, want 1", len(listResp.PromptDrafts))
+	}
+	got := listResp.PromptDrafts[0]
+	if got.ID != draftID || got.Title != "Newer draft" || got.Text != "newer content" || got.UpdatedAt != 5000 {
+		t.Fatalf("stored draft mutated after stale PUT: %+v", got)
+	}
+	if got.PlanSwarmReviewRounds == nil || *got.PlanSwarmReviewRounds != 3 ||
+		got.ImplSwarmReviewRounds == nil || *got.ImplSwarmReviewRounds != 4 {
+		t.Fatalf("stored review rounds mutated after stale PUT: plan=%v impl=%v, want 3/4", got.PlanSwarmReviewRounds, got.ImplSwarmReviewRounds)
+	}
+	if len(got.Attachments) != 1 || got.Attachments[0].SHA256 != shaNew {
+		t.Fatalf("stored attachments mutated after stale PUT: %+v, want [%s]", got.Attachments, shaNew)
+	}
+	if refs := readBlobRefs(draftID); len(refs) != 1 || refs[0] != shaNew {
+		t.Fatalf("blob_refs after stale PUTs = %v, want [%s]", refs, shaNew)
+	}
+}

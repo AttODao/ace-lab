@@ -417,7 +417,21 @@ trim(attachments_json) != '[]')`).
 - **`PUT /api/v1/drafts/prompts/{id}`** — JSON-body `updated_at` must fall in
   `0..MaxDraftUpdatedAtMs` (out of range returns **`400` `bad_request`** with zero side effects);
   the consumed-draft guard still returns `200 {"consumed": true, "session_id": "..."}` without
-  writing or broadcasting.
+  writing or broadcasting. Stale upserts (`updated_at < stored`) update `0` rows via
+  `Store.UpsertPromptDraftIfNotConsumed`, skip `SyncBlobRefsTx` (preserving newer `blob_refs`),
+  emit `0` `drafts_updated` WS frames, and return `200 {"draft": ..., "stale": true}`; applied
+  upserts return `200 {"draft": ...}` and broadcast `drafts_updated` (`scope: "prompt"`,
+  `op: "upsert"`). `sharedPromptDraftView` (persisted in `prompt_drafts.payload_json` with
+  no schema bump beyond v15 and returned by `PUT /api/v1/drafts/prompts/{id}`, `GET /api/v1/drafts`,
+  `GET /api/v1/bootstrap` `prompt_drafts`, and WS `drafts_updated` `scope: "prompt"`) carries
+  nullable `plan_swarm_review_rounds` and `impl_swarm_review_rounds` (`null` = inherit, `-1` =
+  unlimited, `0..50` = finite cap) alongside pre-session draft settings (`mode`, `unattended_mode`,
+  `model_id`/`engine_id`/`behavior_profile_id`, `effort`, `linked_project_ids`,
+  `user_overridden_controls`). Non-nil `plan_swarm_review_rounds` and `impl_swarm_review_rounds`
+  values are validated with `config.IsValidSwarmReviewRounds`; invalid values return **`422`
+  `invalid_review_rounds`** with zero SQLite or `EventBus` side effects. Legacy
+  `prompt_drafts.payload_json` rows lacking those keys remain backward-compatible and decode as
+  `null`.
 - **`POST /api/v1/sessions/{id}/messages` send-clear** — the endpoint rejects a blank trimmed
   `content` with **`400` `bad_request`** (`content must not be empty`), so attachment-only sends
   never reach the send path and there is **no** attachments-only draft clear. After accepting any
@@ -504,6 +518,13 @@ Per-endpoint surface:
   side session with **`422`**. The `POST /api/v1/sessions` idempotency request hash includes both
   `plan_swarm_review_rounds` and `impl_swarm_review_rounds`, so two otherwise-identical create
   requests that differ only in review rounds never collide as duplicates.
+- **`GET /api/v1/drafts`, `PUT /api/v1/drafts/prompts/{id}`, `GET /api/v1/bootstrap` (`prompt_drafts`), and WS `drafts_updated` (`scope: "prompt"`)** —
+  `sharedPromptDraftView` persists nullable `plan_swarm_review_rounds` and
+  `impl_swarm_review_rounds` (`null` = inherit, `-1` = unlimited, `0..50` = finite cap) inside
+  `prompt_drafts.payload_json` (no schema bump beyond v15). `PUT /api/v1/drafts/prompts/{id}`
+  validates non-nil values via `config.IsValidSwarmReviewRounds`, returning **`422`
+  `invalid_review_rounds`** with zero DB or `EventBus` side effects, and legacy
+  `prompt_drafts.payload_json` rows lacking those keys decode cleanly as `null`.
 
 `skip` provenance and guards (see `docs/contracts/timeouts.md` Part C): an MCP-initiated skip
 (`ace_flow_node_action` with `action = "skip"`) requires a non-empty `reason`, tags the node

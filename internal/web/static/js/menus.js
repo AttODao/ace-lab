@@ -1475,18 +1475,25 @@
       if (existing && isSideSessionObj(existing)) return;
     }
     if (draftMode) {
+      if (!state.draft) {
+        closePopover(false);
+        return;
+      }
       if (field === 'plan_swarm_review_rounds') {
         state.draftPlanSwarmReviewRounds = value;
         if (state.draft) {
-          if (value === null) delete state.draft.plan_swarm_review_rounds;
-          else state.draft.plan_swarm_review_rounds = value;
+          state.draft.plan_swarm_review_rounds = value;
+          state.draft.user_overridden_controls = true;
         }
       } else {
         state.draftImplSwarmReviewRounds = value;
         if (state.draft) {
-          if (value === null) delete state.draft.impl_swarm_review_rounds;
-          else state.draft.impl_swarm_review_rounds = value;
+          state.draft.impl_swarm_review_rounds = value;
+          state.draft.user_overridden_controls = true;
         }
+      }
+      if (typeof AceLab.syncActiveComposerToState === 'function') {
+        AceLab.syncActiveComposerToState({ immediate: true });
       }
       if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
       refreshSessionRoundsPopover('');
@@ -1824,6 +1831,7 @@
     openProjectFilterDropdown,
     openHeaderProjectPopover,
     openSessionRoundsPopover,
+    refreshSessionRoundsPopover,
     buildSessionRoundsPopoverHTML,
     isSideSessionObj,
     openSessionMenuDropdown,

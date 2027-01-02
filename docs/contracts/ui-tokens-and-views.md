@@ -337,6 +337,25 @@ through primitives exported on `window.AceLab` from `js/core.js`.
   as well as `input`, so IME composition completions immediately update/tombstone draft state.
   Prompt-draft discard is symmetric (same tombstone + immediate DELETE + stale-merge suppression),
   preserving the separate consumed-draft non-resurrection guard on `POST /api/v1/sessions`.
+- **Pre-session draft session-settings persistence & settings-only auto-save**: pre-session prompt
+  drafts preserve not only prompt text and attachments, but also all draft session settings
+  (`plan_swarm_review_rounds`, `impl_swarm_review_rounds`, `mode`, `unattended_mode`,
+  `model_id`/`engine_id`/`behavior_profile_id`, `effort`, `linked_project_ids`,
+  `user_overridden_controls`) across `localStorage`, `PUT /api/v1/drafts/prompts/{id}`, session
+  switching, reload restoration, and live WS `drafts_updated` sync. Discrete setting mutations sync
+  immediately (`immediate: true`) rather than waiting for the 350ms typing debounce. Settings-only
+  drafts auto-save as soon as any setting deviates from defaults (or explicit review rounds / linked
+  repos are configured), and auto-remove when reverted back to defaults with empty prompt text, zero
+  attachments, and `!explicitly_saved`. Sidebar `DRAFTS` rows render a concise localized settings
+  summary when prompt text and attachments are empty. `applyResolvedSettings` snapshots prior
+  customization before updating resolved defaults so untouched blank drafts follow live default
+  changes while customized drafts are never clobbered. Multi-tab sync preserves active draft state
+  and popover consistency: remote prompt-draft deletion (`drafts_updated` `op="delete"` or
+  server-missing bootstrap resync) preserves the active draft's `primary_project_id` and refreshes
+  any open `session-rounds` popover; remote consumption closes any open `session-rounds` popover
+  (with a fail-closed guard in `applySessionRoundsValue` when `state.draft` is absent); remote
+  prompt upserts cancel superseded pending debounced `PUT`s; and non-persistable local drafts
+  dropped during `mergeServerDrafts` clear their pending and dirty sync state.
 - The two invariants of section 11 are preserved: rows still come from the single
   `buildSessionRowHTML(s, isAttnSection)` builder written to both `#sidebar-sections` and
   `#phone-sessions-host`, and every new control is `data-action="..."` markup with zero inline
@@ -687,12 +706,24 @@ and zero inline `onclick=` handlers, never a native `<select>`.
 - **Chat session popover** — per-session overrides for both fields in the session popover
   (`js/menus.js`) next to the session actions, using the same `Inherit` (`null`) + `0` + `1` + `2`
   + `3` + `Custom` (`0..50`) + `∞` (`Unlimited`) segmented option set
-  (`data-action="session-rounds-seg"`). Selecting a preset calls `PATCH /api/v1/sessions/{id}`
-  with `plan_swarm_review_rounds` / `impl_swarm_review_rounds`; committing the custom input
-  (`change` / `Enter`) does the same; the popover displays the resolved
+  (`data-action="session-rounds-seg"`). For materialized sessions, selecting a preset calls
+  `PATCH /api/v1/sessions/{id}` with `plan_swarm_review_rounds` / `impl_swarm_review_rounds`;
+  committing the custom input (`change` / `Enter`) does the same; the popover displays the resolved
   `effective_plan_swarm_review_rounds` / `effective_impl_swarm_review_rounds` from the session
-  payload and shows `Inherit` when the stored override is `null`. Side sessions hide these
-  controls (the server rejects side-session overrides with `422`).
+  payload and shows `Inherit` when the stored override is `null`. For pre-session drafts, the same
+  controls persist `plan_swarm_review_rounds` / `impl_swarm_review_rounds` (alongside `mode`,
+  `unattended_mode`, `model_id`/`engine_id`/`behavior_profile_id`, `effort`, `linked_project_ids`,
+  and `user_overridden_controls`) immediately (`immediate: true`, no 350ms typing debounce) through
+  `localStorage` and `PUT /api/v1/drafts/prompts/{id}`, survive session switching, reload
+  restoration, and live WS `drafts_updated` sync, auto-save settings-only drafts (and auto-remove
+  when reverted to defaults with empty text/attachments and `!explicitly_saved`), render a concise
+  localized settings summary in sidebar `DRAFTS` rows when text/attachments are empty, and are
+  protected from default clobbering by `applyResolvedSettings` snapshotting prior customization
+  before updating defaults. Remote prompt-draft deletion (`drafts_updated` `op="delete"` or
+  server-missing bootstrap resync) preserves the active draft's `primary_project_id` and refreshes
+  any open `session-rounds` popover, while remote consumption closes any open `session-rounds`
+  popover (with a fail-closed guard in `applySessionRoundsValue` when `state.draft` is absent).
+  Side sessions hide these controls (the server rejects side-session overrides with `422`).
 - **i18n parity (`en` / `ja`)** — every label, option (`Inherit`, `Custom`, `Unlimited`,
   `0`/`1`/`2`/`3`/`∞`), helper description, validation message, and resolved effective-value
   suffix exists 1:1 in both `AceLab.I18N.en` and `AceLab.I18N.ja`; runtime-rendered strings use
