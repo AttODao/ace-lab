@@ -1679,6 +1679,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if turnCtx.Err() != nil {
 		return buildErrResult(lastPromptRes), turnCtx.Err()
 	}
+	if errors.Is(lastErr, context.Canceled) {
+		return buildErrResult(lastPromptRes), lastErr
+	}
 	// Transition session to errored only on non-canceled failure while still active.
 	ms.mu.Lock()
 	if ms.driver == nil {
@@ -1687,7 +1690,15 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	}
 	ms.mu.Unlock()
 	if m.store != nil && !primaryCfg.Ephemeral {
-		if _, uerr := m.store.Writer().ExecContext(turnCtx,
+		if turnCtx.Err() != nil {
+			return buildErrResult(lastPromptRes), turnCtx.Err()
+		}
+		if errors.Is(lastErr, context.Canceled) {
+			return buildErrResult(lastPromptRes), lastErr
+		}
+		dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(turnCtx), 5*time.Second)
+		defer dbCancel()
+		if _, uerr := m.store.Writer().ExecContext(dbCtx,
 			`UPDATE sessions
 			SET attention_state = CASE WHEN source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '' THEN attention_state ELSE 'errored' END,
 			    attention_summary = CASE WHEN source = 'flow' OR TRIM(COALESCE(flow_node_id, '')) != '' THEN attention_summary ELSE ? END,

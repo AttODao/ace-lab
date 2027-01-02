@@ -29729,3 +29729,453 @@ const state = AceLab.state;
 `
 	runEmbeddedSPAScriptHarness(t, "batch_pin_steer_ui_harness", harness)
 }
+
+// TestWebSPARunSyncCurrentSessionDemotionRegressions pins the symmetric demotion branch
+// in runSyncCurrentSessionOnce (sidebar_sessions.js):
+//
+//	(a) GET /api/v1/sessions/{id} returning idle with turn_count >= activeEntry.turn_count
+//	    demotes the session from active_now to recent, syncs turn_count/updated_at, clears
+//	    stale liveTurns[sid], and updates workersSummary.running,
+//	(b) a stale idle response with turn_count < activeEntry.turn_count (and non-newer
+//	    updated_at) or while a newer in-flight optimistic live turn with turnSeq > turn_count
+//	    is active does NOT demote the running session out of active_now and triggers zero
+//	    bootstrap calls, whereas a post-rewind turn_count decrease with strictly newer
+//	    updated_at DOES demote to idle and adopts the rewound turn_count,
+//	(c) GET /api/v1/sessions/{id} returning errored, handoff, blocked, or archived while the
+//	    session is still in active_now clears stale liveTurns[sid] + collapsedOutputs and
+//	    triggers loadBootstrap(true) when fresh, preserves a strictly newer live turn, and
+//	    triggers zero bootstrap resyncs when stale.
+func TestWebSPARunSyncCurrentSessionDemotionRegressions(t *testing.T) {
+	harness := swarmMiniDOMPrelude + `
+const viewChat = getEl('view-chat'); viewChat.classList.add('active');
+const wsInstances = [];
+class FakeNotification {
+  constructor(title, opts) { this.title = title; this.opts = opts || {}; }
+}
+FakeNotification.permission = 'denied';
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSED = 3;
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300, status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj, text: async () => JSON.stringify(obj)
+});
+const mkSess = (id, over) => Object.assign({
+  id, primary_project_id: 'proj-a', linked_project_ids: [],
+  monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua',
+  title: id, mode: 'act', unattended_mode: false, source: 'web',
+  active_flow_run_id: null, flow_node_id: null,
+  attention_state: 'idle', turn_count: 0, updated_at: 1000
+}, over || {});
+
+let bootstrapCalls = 0;
+let bootstrapSessions = {
+  needs_attention: [], active_now: [],
+  recent: [mkSess('s-demote', { attention_state: 'idle', turn_count: 2, updated_at: 1500 })]
+};
+let sessionGetProvider = null;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  Notification: FakeNotification,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: FakeWS, IntersectionObserver: class { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url) => {
+    if (url.startsWith('/api/v1/bootstrap')) {
+      bootstrapCalls += 1;
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/alpha', accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: bootstrapSessions.needs_attention.length, default_linked_project_ids: [] }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 4, running: bootstrapSessions.active_now.length },
+        quota: [], offload_leases: [], available_models: [],
+        settings: { ui_language: 'en', hide_flow_sessions: false, notify_browser: false, notify_sound: false },
+        settings_revision: 1,
+        sessions: cloneObj(bootstrapSessions),
+        active_flows: [], events_delta: [], latest_seq: 20
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/')) {
+      const m = /^\/api\/v1\/sessions\/([^/?]+)/.exec(url);
+      const sid = m ? decodeURIComponent(m[1]) : '';
+      if (url.includes('/evidence')) return makeResp(200, { captures: [] });
+      if (sessionGetProvider) {
+        const payload = sessionGetProvider(sid, url);
+        if (payload) return makeResp(200, payload);
+      }
+      return makeResp(200, {
+        session: mkSess(sid, { attention_state: 'idle', turn_count: 2, updated_at: 1500 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete', documentElement: makeNode('html', 'html'), body: makeNode('body', 'body'),
+    createElement: (tag) => makeNode(tag), getElementById: getEl,
+    querySelectorAll: (sel) => (sel === '.view' ? [viewChat] : []),
+    addEventListener: () => {}
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900, Notification: FakeNotification,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 900, addEventListener() {} }, addEventListener: () => {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+const AceLab = ctx.window.AceLab;
+const flush = async (n = 48) => { for (let i = 0; i < n; i++) await Promise.resolve(); };
+
+(async () => {
+  await flush(48);
+  await AceLab.selectSession('s-demote');
+  await flush(24);
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
+
+  // (a) Fresh idle response demotes from active_now to recent, syncs turn_count/updated_at,
+  //     clears stale liveTurns, and updates workersSummary.running.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 4, updated_at: 4000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.state.liveTurns['s-demote'] = AceLab.createLiveTurnState('s-demote', 4, Date.now(), 3, { hydratedBase: true });
+  const bootBeforeA = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 5, updated_at: 5500 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(a) fresh idle removes session from active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 1, '(a) fresh idle moves session into recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', '(a) moved entry has attention_state=idle');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].turn_count, 5, '(a) moved entry syncs turn_count');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].updated_at, 5500, '(a) moved entry syncs updated_at');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(a) workersSummary.running decremented to 0');
+  assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(a) stale liveTurn <= turn_count cleared');
+  assert.strictEqual(bootstrapCalls, bootBeforeA, '(a) idle demotion requires zero bootstrap round-trips');
+
+  // (b1) Stale idle response (turn_count < activeEntry.turn_count) must NOT demote newer running turn.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeB1 = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 5, updated_at: 5500 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b1) stale turn_count < activeEntry.turn_count stays in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(b1) stale response leaves active_now attention_state=running');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 0, '(b1) stale response adds zero entries to recent');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b1) stale response keeps workersSummary.running=1');
+  assert.strictEqual(bootstrapCalls, bootBeforeB1, '(b1) stale response triggers zero bootstrap calls');
+
+  // (b2) In-flight optimistic live turn for a strictly newer turnSeq > synced turn_count must NOT demote.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.state.optimisticMessages = [{ clientId: 'opt-7', sessionId: 's-demote', status: 'sending', text: 'next' }];
+  const optLive = AceLab.createLiveTurnState('s-demote', 7, Date.now(), 0, { hydratedBase: false });
+  optLive._optimisticClientId = 'opt-7';
+  AceLab.state.liveTurns['s-demote'] = optLive;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 6, updated_at: 6100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b2) newer optimistic live turn prevents demotion');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b2) newer optimistic live turn preserves workersSummary.running=1');
+  assert(AceLab.state.liveTurns['s-demote'] && AceLab.state.liveTurns['s-demote'].turnSeq === 7, '(b2) newer optimistic live turn stays intact');
+  delete AceLab.state.liveTurns['s-demote'];
+  AceLab.state.optimisticMessages = [];
+
+  // (b3) Post-rewind turn_count decrease with strictly newer updated_at demotes to idle
+  //      and adopts the rewound turn_count even when a stale pre-rewind liveTurns[sid]
+  //      entry (turnSeq <= activeTurnCount, non-optimistic) exists (deleting liveTurns[sid]
+  //      and pruning collapsedOutputs); equal updated_at remains protected.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeB3Eq = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 3, updated_at: 6000 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b3-eq) lower turn_count with non-newer updated_at must NOT demote');
+  assert.strictEqual(bootstrapCalls, bootBeforeB3Eq, '(b3-eq) boundary equal updated_at triggers zero bootstrap calls');
+
+  const staleRewindIdleLive = AceLab.createLiveTurnState('s-demote', 6, Date.now(), 2, { hydratedBase: true });
+  AceLab.state.liveTurns['s-demote'] = staleRewindIdleLive;
+  AceLab.state.collapsedOutputs = new Set([staleRewindIdleLive.id + '-tool1', 'keep-rewind-idle']);
+  const bootBeforeB3 = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'idle', turn_count: 3, updated_at: 7000 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(b3) post-rewind newer updated_at demotes session out of active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 1, '(b3) post-rewind newer updated_at moves session into recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', '(b3) post-rewind recent entry is idle');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].turn_count, 3, '(b3) post-rewind recent entry adopts rewound turn_count');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].updated_at, 7000, '(b3) post-rewind recent entry syncs updated_at');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, '(b3) post-rewind decrements workersSummary.running');
+  assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(b3) post-rewind idle deletes stale pre-rewind liveTurns[sid]');
+  assert.strictEqual(AceLab.state.collapsedOutputs.has(staleRewindIdleLive.id + '-tool1'), false, '(b3) post-rewind idle prunes stale collapsedOutputs');
+  assert.strictEqual(AceLab.state.collapsedOutputs.has('keep-rewind-idle'), true, '(b3) post-rewind idle preserves unrelated collapsedOutputs');
+  assert.strictEqual(bootstrapCalls, bootBeforeB3, '(b3) post-rewind idle demotion requires zero bootstrap calls');
+
+  // (b3-non-idle) Post-rewind errored and archived while a stale pre-rewind liveTurns[sid]
+  //               (turnSeq: 6 <= activeTurnCount: 6, non-optimistic) exists demote out of
+  //               active_now, delete stale liveTurns[sid], and prune collapsedOutputs.
+  for (const attn of ['errored', 'archived']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const staleRewindLive = AceLab.createLiveTurnState('s-demote', 6, Date.now(), 2, { hydratedBase: true });
+    AceLab.state.liveTurns['s-demote'] = staleRewindLive;
+    AceLab.state.collapsedOutputs = new Set([staleRewindLive.id + '-tool1', 'keep-rewind-' + attn]);
+    bootstrapSessions = attn === 'errored'
+      ? { needs_attention: [mkSess('s-demote', { attention_state: 'errored', turn_count: 3, updated_at: 7000 })], active_now: [], recent: [] }
+      : { needs_attention: [], active_now: [], recent: [] };
+    const bootBeforeRewindAttn = bootstrapCalls;
+    sessionGetProvider = (sid) => ({
+      session: mkSess(sid, { attention_state: attn, turn_count: 3, updated_at: 7000 }),
+      events: [], checkpoints: [], prompt_queue: [], active_turn: null
+    });
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(48);
+    assert.strictEqual(bootstrapCalls, bootBeforeRewindAttn + 1, '(b3-non-idle) post-rewind ' + attn + ' triggers loadBootstrap(true)');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(b3-non-idle) post-rewind ' + attn + ' demotes out of active_now');
+    assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(b3-non-idle) post-rewind ' + attn + ' deletes stale liveTurns[sid]');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has(staleRewindLive.id + '-tool1'), false, '(b3-non-idle) post-rewind ' + attn + ' prunes stale collapsedOutputs');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has('keep-rewind-' + attn), true, '(b3-non-idle) post-rewind ' + attn + ' preserves unrelated collapsedOutputs');
+  }
+  // Re-select s-demote because archived bootstrap above cleared selection into lazy draft.
+  sessionGetProvider = null;
+  await AceLab.selectSession('s-demote');
+  await flush(24);
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
+  assert.strictEqual(AceLab.state.currentSessionId, 's-demote', '(b3-non-idle) restored currentSessionId');
+  assert.strictEqual(AceLab.state.draft, null, '(b3-non-idle) restored non-draft state');
+
+  // (b4) Optimistic active_now entry with updated_at: 0 and lower syncedTurnCount must NOT
+  //      falsely trigger hasFresherTimestamp demotion (idle or errored).
+  for (const attn of ['idle', 'errored']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 0 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const bootBeforeB4 = bootstrapCalls;
+    let getCallsB4 = 0;
+    sessionGetProvider = (sid) => {
+      getCallsB4 += 1;
+      return {
+        session: mkSess(sid, { attention_state: attn, turn_count: 5, updated_at: 5500 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
+      };
+    };
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(24);
+    assert.strictEqual(getCallsB4, 1, '(b4) sync actually fetched session for ' + attn);
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b4) updated_at=0 active_now entry resists ' + attn + ' demotion');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', '(b4) updated_at=0 keeps active_now running on ' + attn);
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 0, '(b4) updated_at=0 adds zero recent entries on ' + attn);
+    assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b4) updated_at=0 preserves workersSummary.running=1 on ' + attn);
+    assert.strictEqual(bootstrapCalls, bootBeforeB4, '(b4) updated_at=0 triggers zero bootstrap calls on ' + attn);
+  }
+
+  // (b5) Non-optimistic newer WS live turn (live.turnSeq: 7 > activeTurnCount: 6) under
+  //      hasFresherTimestamp: true remains protected (zero demotion, zero bootstrap calls,
+  //      liveTurns[sid] and collapsedOutputs preserved).
+  for (const attn of ['idle', 'errored']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 6, updated_at: 6000 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const wsNewerLive = AceLab.createLiveTurnState('s-demote', 7, Date.now(), 4, { hydratedBase: true });
+    AceLab.state.liveTurns['s-demote'] = wsNewerLive;
+    AceLab.state.collapsedOutputs = new Set([wsNewerLive.id + '-tool1']);
+    const bootBeforeB5 = bootstrapCalls;
+    let getCallsB5 = 0;
+    sessionGetProvider = (sid) => {
+      getCallsB5 += 1;
+      return {
+        session: mkSess(sid, { attention_state: attn, turn_count: 3, updated_at: 7000 }),
+        events: [], checkpoints: [], prompt_queue: [], active_turn: null
+      };
+    };
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(24);
+    assert.strictEqual(getCallsB5, 1, '(b5) sync actually fetched session for ' + attn);
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(b5) newer WS live turn resists hasFresherTimestamp ' + attn + ' demotion');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 0, '(b5) newer WS live turn adds zero recent entries on ' + attn);
+    assert.strictEqual(AceLab.state.workersSummary.running, 1, '(b5) newer WS live turn preserves workersSummary.running=1 on ' + attn);
+    assert.strictEqual(bootstrapCalls, bootBeforeB5, '(b5) newer WS live turn triggers zero bootstrap calls on ' + attn);
+    assert(AceLab.state.liveTurns['s-demote'] && AceLab.state.liveTurns['s-demote'].turnSeq === 7, '(b5) newer WS live turn preserved on ' + attn);
+    assert.strictEqual(AceLab.state.collapsedOutputs.has(wsNewerLive.id + '-tool1'), true, '(b5) newer WS live turn collapsedOutputs preserved on ' + attn);
+    delete AceLab.state.liveTurns['s-demote'];
+    AceLab.state.collapsedOutputs = new Set();
+  }
+
+  // (c) errored, handoff, and blocked while in active_now clear stale liveTurns + collapsedOutputs
+  //     and trigger loadBootstrap(true) to resync needs_attention; stale errored (turn_count < activeEntry.turn_count)
+  //     and errored with a strictly newer live turn trigger zero bootstrap calls.
+  for (const attn of ['errored', 'handoff', 'blocked']) {
+    AceLab.state.sessionsBuckets = {
+      needs_attention: [],
+      active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 8, updated_at: 8000 })],
+      recent: []
+    };
+    AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+    const staleLive = AceLab.createLiveTurnState('s-demote', 8, Date.now(), 2, { hydratedBase: true });
+    AceLab.state.liveTurns['s-demote'] = staleLive;
+    AceLab.state.collapsedOutputs = new Set([staleLive.id + '-tool1', 'keep-other-key']);
+    bootstrapSessions = {
+      needs_attention: [mkSess('s-demote', { attention_state: attn, turn_count: 8, updated_at: 8100 })],
+      active_now: [],
+      recent: []
+    };
+    const bootBeforeC = bootstrapCalls;
+    sessionGetProvider = (sid) => ({
+      session: mkSess(sid, { attention_state: attn, turn_count: 8, updated_at: 8100 }),
+      events: [], checkpoints: [], prompt_queue: [], active_turn: null
+    });
+    await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+    await flush(48);
+    assert.strictEqual(bootstrapCalls, bootBeforeC + 1, '(c) ' + attn + ' in active_now triggers loadBootstrap(true)');
+    assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(c) ' + attn + ' clears stale liveTurns[sid]');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has(staleLive.id + '-tool1'), false, '(c) ' + attn + ' prunes stale collapsedOutputs');
+    assert.strictEqual(AceLab.state.collapsedOutputs.has('keep-other-key'), true, '(c) ' + attn + ' preserves unrelated collapsedOutputs');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(c) ' + attn + ' bootstrap clears active_now');
+    assert.strictEqual(AceLab.state.sessionsBuckets.needs_attention.length, 1, '(c) ' + attn + ' bootstrap populates needs_attention');
+    assert.strictEqual(AceLab.state.sessionsBuckets.needs_attention[0].attention_state, attn, '(c) needs_attention reflects ' + attn);
+  }
+
+  // (c-newer-live) errored response behind a strictly newer in-flight live turn must NOT clear liveTurns or trigger bootstrap.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 8, updated_at: 8000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.state.optimisticMessages = [{ clientId: 'opt-9', sessionId: 's-demote', status: 'sending', text: 'retry' }];
+  const newerLive = AceLab.createLiveTurnState('s-demote', 9, Date.now(), 0, { hydratedBase: false });
+  newerLive._optimisticClientId = 'opt-9';
+  AceLab.state.liveTurns['s-demote'] = newerLive;
+  const bootBeforeNewerLive = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'errored', turn_count: 8, updated_at: 8100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(bootstrapCalls, bootBeforeNewerLive, '(c-newer-live) errored behind newer live turn triggers zero bootstrap calls');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(c-newer-live) errored behind newer live turn keeps active_now');
+  assert(AceLab.state.liveTurns['s-demote'] && AceLab.state.liveTurns['s-demote'].turnSeq === 9, '(c-newer-live) strictly newer live turn preserved');
+  delete AceLab.state.liveTurns['s-demote'];
+  AceLab.state.optimisticMessages = [];
+
+  // (c-stale) Stale errored response must NOT trigger bootstrap resync.
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 9, updated_at: 9000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeStaleC = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'errored', turn_count: 8, updated_at: 8100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(bootstrapCalls, bootBeforeStaleC, '(c-stale) stale errored triggers zero bootstrap calls');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(c-stale) stale errored keeps session in active_now');
+
+  // (d) archived while in active_now clears stale liveTurns and triggers loadBootstrap(true) when fresh,
+  //     and triggers zero bootstrap calls when stale (turn_count < activeEntry.turn_count and non-newer updated_at).
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 10, updated_at: 10000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const archLive = AceLab.createLiveTurnState('s-demote', 10, Date.now(), 1, { hydratedBase: true });
+  AceLab.state.liveTurns['s-demote'] = archLive;
+  bootstrapSessions = { needs_attention: [], active_now: [], recent: [] };
+  const bootBeforeArch = bootstrapCalls;
+  sessionGetProvider = (sid) => ({
+    session: mkSess(sid, { attention_state: 'archived', turn_count: 10, updated_at: 10100 }),
+    events: [], checkpoints: [], prompt_queue: [], active_turn: null
+  });
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(48);
+  assert.strictEqual(bootstrapCalls, bootBeforeArch + 1, '(d) fresh archived triggers loadBootstrap(true)');
+  assert.strictEqual(AceLab.state.liveTurns['s-demote'], undefined, '(d) fresh archived clears stale liveTurns[sid]');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, '(d) fresh archived bootstrap clears active_now');
+
+  sessionGetProvider = null;
+  await AceLab.selectSession('s-demote');
+  await flush(24);
+  AceLab.state.stoppingSessions = new Set();
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.sessionsBuckets = {
+    needs_attention: [],
+    active_now: [mkSess('s-demote', { attention_state: 'running', turn_count: 11, updated_at: 11000 })],
+    recent: []
+  };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  const bootBeforeArchStale = bootstrapCalls;
+  let getCallsArchStale = 0;
+  sessionGetProvider = (sid) => {
+    getCallsArchStale += 1;
+    return {
+      session: mkSess(sid, { attention_state: 'archived', turn_count: 10, updated_at: 10100 }),
+      events: [], checkpoints: [], prompt_queue: [], active_turn: null
+    };
+  };
+  await AceLab.syncCurrentSessionState('s-demote', 'state_delta');
+  await flush(24);
+  assert.strictEqual(getCallsArchStale, 1, '(d-stale) sync actually fetched session');
+  assert.strictEqual(bootstrapCalls, bootBeforeArchStale, '(d-stale) stale archived triggers zero bootstrap calls');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, '(d-stale) stale archived keeps session in active_now');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	runEmbeddedSPAScriptHarness(t, "run_sync_current_session_demotion_harness", harness)
+}

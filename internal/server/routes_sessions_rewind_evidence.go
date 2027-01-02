@@ -718,6 +718,10 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 }
 
 func (s *Server) compactSessionInPlaceDeferredWithStage2Timeout(ctx context.Context, row sessionRow, throughTurn, beforePct int, trigger string, stage2Timeout time.Duration) (compactResult, func(), error) {
+	return s.compactSessionInPlaceWithOptions(ctx, row, throughTurn, beforePct, trigger, stage2Timeout, false)
+}
+
+func (s *Server) compactSessionInPlaceWithOptions(ctx context.Context, row sessionRow, throughTurn, beforePct int, trigger string, stage2Timeout time.Duration, publishUnderMutationLock bool) (compactResult, func(), error) {
 	if isSideSessionRow(row) {
 		return compactResult{}, nil, fmt.Errorf("%w: cannot compact a side session", errSideSessionReadOnly)
 	}
@@ -817,6 +821,9 @@ func (s *Server) compactSessionInPlaceDeferredWithStage2Timeout(ctx context.Cont
 		if stage2Cancel != nil {
 			stage2Cancel()
 		}
+		if err := ctx.Err(); err != nil {
+			return compactResult{}, nil, err
+		}
 		if ok {
 			// Keep ONLY the concise LLM summary; never re-append the raw Stage 1 transcript.
 			summary = procutil.TruncateUTF8Bytes(llmSummary, maxCompactionSummaryBytes)
@@ -901,6 +908,7 @@ func (s *Server) compactSessionInPlaceDeferredWithStage2Timeout(ctx context.Cont
 		// instead of inserting a duplicate checkpoint event.
 		return noopResult(txLastCompacted), nil, nil
 	}
+	commitUnix := s.clock.Now().Unix()
 	seq, iErr := s.store.InsertEventTx(ctx, tx, db.EventRecord{
 		SessionID:   row.ID,
 		TurnSeq:     throughTurn,
@@ -908,14 +916,14 @@ func (s *Server) compactSessionInPlaceDeferredWithStage2Timeout(ctx context.Cont
 		Kind:        "state_delta",
 		SummaryText: summary,
 		PayloadJSON: &payloadJSON,
-		CreatedAt:   nowUnix,
+		CreatedAt:   commitUnix,
 	})
 	if iErr != nil {
 		return compactResult{}, nil, iErr
 	}
 	if _, uErr := tx.ExecContext(ctx,
 		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, context_usage_pct = ?, updated_at = ? WHERE id = ?;`,
-		postPct, nowUnix, row.ID,
+		postPct, commitUnix, row.ID,
 	); uErr != nil {
 		return compactResult{}, nil, uErr
 	}
@@ -925,7 +933,12 @@ func (s *Server) compactSessionInPlaceDeferredWithStage2Timeout(ctx context.Cont
 	}
 	committed = true
 	publishEvent := func() {
-		s.bus.Publish(notifyEventFromRecord(seq, row.ID, throughTurn, 1, "state_delta", summary, payloadJSON, nowUnix))
+		s.bus.Publish(notifyEventFromRecord(seq, row.ID, throughTurn, 1, "state_delta", summary, payloadJSON, commitUnix))
+	}
+	if publishUnderMutationLock {
+		publishEvent()
+		s.publishSessionUpdated(row.ID, "compacted", commitUnix)
+		publishEvent = nil
 	}
 	if hook := postCommitBeforeReplayResetHook.Load(); hook != nil && *hook != nil {
 		(*hook)(row.ID)
@@ -1031,6 +1044,7 @@ func (s *Server) summarizeCompactionContext(ctx context.Context, row sessionRow,
 		// injected instruction while preserving the configured handoff model and effort
 		// verbatim; summarization quality depends on the prompt, not on tool access.
 		DisableAllTools: true,
+		SubprocessLane:  acp.SubprocessLaneCompaction,
 		PolicyContext:   policyCtx,
 		Fallbacks:       fallbacks,
 	}); berr != nil {
@@ -1103,6 +1117,7 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request) {
 			errSessionBusy.Error()+": cannot compact while session is "+row.AttentionState)
 		return
 	}
+	s.coordinator().CancelAutoCompact(id)
 	res, cerr := s.compactSessionInPlace(ctx, row, row.TurnCount, row.ContextUsagePct, "manual")
 	if cerr != nil {
 		switch {

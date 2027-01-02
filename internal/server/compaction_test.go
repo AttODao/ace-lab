@@ -915,11 +915,18 @@ func TestCompactConcurrentDuplicateProducesSingleCheckpoint(t *testing.T) {
 	t.Parallel()
 	arrived := make(chan struct{}, 2)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
 	drv := &flexStubDriver{
-		onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
+		onPrompt: func(ctx context.Context, _ string, blocks []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
 			if strings.Contains(blocksText(blocks), "<untrusted-history>") {
 				arrived <- struct{}{}
-				<-release
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
 				return acp.SessionPromptResult{StopReason: "end_turn", Text: "DUP-SUMMARY"}, nil
 			}
 			return acp.SessionPromptResult{StopReason: "end_turn", Text: "dup-turn"}, nil
@@ -942,14 +949,14 @@ func TestCompactConcurrentDuplicateProducesSingleCheckpoint(t *testing.T) {
 			errs <- cerr
 		}()
 	}
-	for i := 0; i < 2; i++ {
-		select {
-		case <-arrived:
-		case <-time.After(15 * time.Second):
-			t.Fatal("concurrent compaction never reached the summarizer")
-		}
+	// SubprocessLaneCompaction is a 1-slot lane, so the first summarizer enters Prompt
+	// while the second waits on the lane semaphore until the first releases.
+	select {
+	case <-arrived:
+	case <-time.After(15 * time.Second):
+		t.Fatal("concurrent compaction never reached the summarizer")
 	}
-	close(release)
+	closeRelease()
 
 	compacted, already := 0, 0
 	for i := 0; i < 2; i++ {

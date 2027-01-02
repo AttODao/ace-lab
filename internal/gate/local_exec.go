@@ -438,15 +438,41 @@ func (e *LocalExecutor) registerJob(tj *localTrackedJob) {
 	e.mu.Unlock()
 }
 
-func (e *LocalExecutor) unregisterJob(id string) bool {
+func (e *LocalExecutor) unregisterJob(id string) {
 	e.mu.Lock()
-	var stopped bool
-	if tj, ok := e.jobs[id]; ok {
-		stopped = tj.stoppedByCaller
-		delete(e.jobs, id)
-	}
+	delete(e.jobs, id)
 	e.mu.Unlock()
-	return stopped
+}
+
+// HasActiveSessionExec reports whether an active or queued local execution is currently
+// tracked for sessionID / leaseID. When leaseID is provided and does not match an active
+// entry owned by sessionID, it falls back to scanning active jobs for sessionID so a stale
+// execution_lease_id or same-second lease rotation never falsely reports inactive while
+// another job for the same session is running.
+func (e *LocalExecutor) HasActiveSessionExec(sessionID, leaseID string) bool {
+	if e == nil {
+		return false
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	leaseID = strings.TrimSpace(leaseID)
+	if sessionID == "" && leaseID == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if leaseID != "" {
+		if tj, ok := e.jobs[leaseID]; ok && tj != nil && (sessionID == "" || tj.sessionID == sessionID) {
+			return true
+		}
+	}
+	if sessionID != "" {
+		for _, tj := range e.jobs {
+			if tj != nil && tj.sessionID == sessionID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // StopSession cancels every active or queued job belonging to sessionID and blocks until
@@ -606,11 +632,13 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		if cerr := closeJobSentinel(); cerr != nil {
 			log.Printf("gate: close job sentinel proxy for %s: %v", jobID, cerr)
 		}
-		stoppedByCaller := e.unregisterJob(jobID)
 		if tj.detached.Load() {
-			canceledByStop := stoppedByCaller
+			e.mu.Lock()
+			canceledByStop := tj.stoppedByCaller
+			e.mu.Unlock()
 			e.clearSessionWaitingExecWithOutcome(req.SessionID, jobID, canceledByStop)
 		}
+		e.unregisterJob(jobID)
 		if e.hooks.OnCompleted != nil {
 			e.hooks.OnCompleted(jobID, out)
 		}
@@ -824,19 +852,80 @@ func (e *LocalExecutor) sessionAttentionChanged() func(sessionID, attentionState
 	return fn
 }
 
+const (
+	attentionSQLRetryAttempts = 5
+	attentionSQLRetryDelay    = 10 * time.Millisecond
+)
+
+func isTransientSQLiteBusyError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
+}
+
+const attentionSQLTimeout = 5 * time.Second
+
+// execAttentionSQLWithRetry runs op up to attentionSQLRetryAttempts times, retrying only
+// transient SQLite busy/locked errors via e.clock.After while honoring ctx cancellation.
+// Non-busy errors (including sql.ErrNoRows) return immediately on the first attempt.
+func (e *LocalExecutor) execAttentionSQLWithRetry(ctx context.Context, op func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var lastErr error
+	for attempt := 0; attempt < attentionSQLRetryAttempts; attempt++ {
+		if cerr := ctx.Err(); cerr != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return cerr
+		}
+		lastErr = op(ctx)
+		if lastErr == nil || !isTransientSQLiteBusyError(lastErr) {
+			return lastErr
+		}
+		if attempt+1 < attentionSQLRetryAttempts {
+			clk := e.clock
+			if clk == nil {
+				clk = config.RealClock{}
+			}
+			select {
+			case <-ctx.Done():
+				return lastErr
+			case <-clk.After(attentionSQLRetryDelay):
+			}
+		}
+	}
+	return lastErr
+}
+
 func (e *LocalExecutor) markSessionWaitingExec(sessionID, jobID string) {
 	if e.store == nil || sessionID == "" {
 		return
 	}
-	res, err := e.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-		jobID, e.clock.Now().Unix(), sessionID,
-	)
+	ctx, cancel := context.WithTimeout(context.Background(), attentionSQLTimeout)
+	defer cancel()
+	var res sql.Result
+	err := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+		var uerr error
+		res, uerr = e.store.Writer().ExecContext(c,
+			`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+			jobID, e.clock.Now().Unix(), sessionID,
+		)
+		return uerr
+	})
 	if err != nil {
+		log.Printf("gate: mark session %s waiting_exec (lease %s) failed: %v", sessionID, jobID, err)
 		return
 	}
 	affected, aerr := res.RowsAffected()
 	if aerr != nil {
+		log.Printf("gate: mark session %s waiting_exec (lease %s) rows affected: %v", sessionID, jobID, aerr)
 		return
 	}
 	if affected == 0 {
@@ -855,12 +944,17 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 	if e.store == nil || sessionID == "" {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), attentionSQLTimeout)
+	defer cancel()
 	if canceledByStop {
-		if _, err := e.store.Writer().ExecContext(context.Background(),
-			`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
-			sessionID, jobID,
-		); err != nil {
-			return
+		if err := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+			_, uerr := e.store.Writer().ExecContext(c,
+				`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
+				sessionID, jobID,
+			)
+			return uerr
+		}); err != nil {
+			log.Printf("gate: clear canceled session %s execution lease %s failed: %v", sessionID, jobID, err)
 		}
 		return
 	}
@@ -873,21 +967,30 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 
 	if isTurnActive != nil && isTurnActive(sessionID) {
 		var turnCount, userTurnEpoch int64
-		err := e.store.Writer().QueryRowContext(context.Background(),
-			`UPDATE sessions SET attention_state = 'running', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec' RETURNING turn_count, user_turn_epoch;`,
-			e.clock.Now().Unix(), sessionID, jobID,
-		).Scan(&turnCount, &userTurnEpoch)
+		err := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+			return e.store.Writer().QueryRowContext(c,
+				`UPDATE sessions SET attention_state = 'running', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec' RETURNING turn_count, user_turn_epoch;`,
+				e.clock.Now().Unix(), sessionID, jobID,
+			).Scan(&turnCount, &userTurnEpoch)
+		})
 		if err == nil {
 			if !isTurnActive(sessionID) {
-				idleRes, ierr := e.store.Writer().ExecContext(context.Background(),
-					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ? AND user_turn_epoch = ? AND execution_lease_id IS NULL;`,
-					e.clock.Now().Unix(), sessionID, turnCount, userTurnEpoch,
-				)
+				var idleRes sql.Result
+				ierr := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+					var uerr error
+					idleRes, uerr = e.store.Writer().ExecContext(c,
+						`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ? AND user_turn_epoch = ? AND execution_lease_id IS NULL;`,
+						e.clock.Now().Unix(), sessionID, turnCount, userTurnEpoch,
+					)
+					return uerr
+				})
 				if ierr != nil {
+					log.Printf("gate: dekker transition session %s running->idle (lease %s) failed: %v", sessionID, jobID, ierr)
 					return
 				}
 				idleAffected, irerr := idleRes.RowsAffected()
 				if irerr != nil {
+					log.Printf("gate: dekker transition session %s running->idle (lease %s) rows affected: %v", sessionID, jobID, irerr)
 					return
 				}
 				if idleAffected > 0 {
@@ -909,26 +1012,37 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 			return
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("gate: transition session %s waiting_exec->running (lease %s) failed: %v", sessionID, jobID, err)
 			return
 		}
-		if _, cerr := e.store.Writer().ExecContext(context.Background(),
-			`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
-			sessionID, jobID,
-		); cerr != nil {
-			return
+		if cerr := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+			_, uerr := e.store.Writer().ExecContext(c,
+				`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
+				sessionID, jobID,
+			)
+			return uerr
+		}); cerr != nil {
+			log.Printf("gate: clear session %s execution lease %s (no waiting_exec row) failed: %v", sessionID, jobID, cerr)
 		}
 		return
 	}
 
-	res, err := e.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec';`,
-		e.clock.Now().Unix(), sessionID, jobID,
-	)
+	var res sql.Result
+	err := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+		var uerr error
+		res, uerr = e.store.Writer().ExecContext(c,
+			`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec';`,
+			e.clock.Now().Unix(), sessionID, jobID,
+		)
+		return uerr
+	})
 	if err != nil {
+		log.Printf("gate: clear session %s waiting_exec->idle (lease %s) failed: %v", sessionID, jobID, err)
 		return
 	}
 	affected, rerr := res.RowsAffected()
 	if rerr != nil {
+		log.Printf("gate: clear session %s waiting_exec->idle (lease %s) rows affected: %v", sessionID, jobID, rerr)
 		return
 	}
 	if affected > 0 {
@@ -942,11 +1056,14 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 		}
 		return
 	}
-	if _, cerr := e.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
-		sessionID, jobID,
-	); cerr != nil {
-		return
+	if cerr := e.execAttentionSQLWithRetry(ctx, func(c context.Context) error {
+		_, uerr := e.store.Writer().ExecContext(c,
+			`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
+			sessionID, jobID,
+		)
+		return uerr
+	}); cerr != nil {
+		log.Printf("gate: clear session %s execution lease %s failed: %v", sessionID, jobID, cerr)
 	}
 }
 

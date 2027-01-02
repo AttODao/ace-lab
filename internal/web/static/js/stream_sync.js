@@ -2540,6 +2540,7 @@
   Object.assign(AceLab, {
     normalizeToolKind,
     normalizeToolCall,
+    pruneLiveCollapsedOutputs,
     createLiveTurnState,
     ensureLiveTurn,
     ingestStreamDelta,

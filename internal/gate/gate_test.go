@@ -3,6 +3,7 @@ package gate
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11864,5 +11865,586 @@ func TestLocalExecutorActivityTimeoutZeroVsPositive(t *testing.T) {
 			t.Fatalf("positive activity timeout err = %v, want gate: activity timeout", res.err)
 		}
 		requireESRCH(t, pid)
+	})
+}
+
+type stubActiveExecExtraBackend struct {
+	mu          sync.Mutex
+	active      map[string]string // leaseID -> sessionID
+	checkCounts int
+}
+
+func (s *stubActiveExecExtraBackend) SubmitOrRun(_ context.Context, req ExecRequest) (ExecOutcome, error) {
+	return ExecOutcome{JobID: req.JobID, Status: ExecStatusPassed}, nil
+}
+
+func (s *stubActiveExecExtraBackend) StopSession(_ context.Context, _ string) error { return nil }
+
+func (s *stubActiveExecExtraBackend) HasActiveSessionExec(sessionID, leaseID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkCounts++
+	if leaseID != "" {
+		sid, ok := s.active[leaseID]
+		return ok && (sessionID == "" || sid == sessionID)
+	}
+	for _, sid := range s.active {
+		if sid == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHasActiveSessionExecTriModal(t *testing.T) {
+	t.Run("local_executor", func(t *testing.T) {
+		var nilExec *LocalExecutor
+		if nilExec.HasActiveSessionExec("s1", "l1") {
+			t.Fatal("nil LocalExecutor reported active exec")
+		}
+		clock := config.NewFakeClock(time.Date(2027, 3, 2, 10, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+		startedCh := make(chan string, 2)
+		ex := NewLocalExecutor(config.ExecutionConfig{LightConcurrency: 2, HeavyConcurrency: 1},
+			WithLocalClock(clock),
+			WithLocalHooks(ExecutorHooks{
+				OnStarted: func(jobID, _ string, _ int) { startedCh <- jobID },
+			}),
+		)
+		t.Cleanup(func() {
+			if err := ex.Shutdown(context.Background()); err != nil {
+				t.Errorf("ex.Shutdown: %v", err)
+			}
+		})
+		if ex.HasActiveSessionExec("", "") || ex.HasActiveSessionExec("   ", "\t") {
+			t.Fatal("empty sessionID and leaseID must return false")
+		}
+
+		fifo := filepath.Join(base, "local-active.fifo")
+		makeFIFO(t, fifo)
+		doneCh := make(chan error, 1)
+		go func() {
+			_, err := ex.SubmitOrRun(context.Background(), ExecRequest{
+				JobID:     "lease-local-1",
+				SessionID: "sess-local-1",
+				Cmd:       "cat " + fifo,
+				NoDetach:  true,
+			})
+			doneCh <- err
+		}()
+		select {
+		case got := <-startedCh:
+			if got != "lease-local-1" {
+				t.Fatalf("started job = %q, want lease-local-1", got)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for local job start")
+		}
+
+		if !ex.HasActiveSessionExec("sess-local-1", "lease-local-1") ||
+			!ex.HasActiveSessionExec("  sess-local-1 ", " lease-local-1 ") ||
+			!ex.HasActiveSessionExec("", "lease-local-1") ||
+			!ex.HasActiveSessionExec("sess-local-1", "") {
+			t.Fatal("expected active local job to match")
+		}
+		// (a) Stale or rotated lease ID still reports active when the same session has another active job.
+		if !ex.HasActiveSessionExec("sess-local-1", "stale-lease") {
+			t.Fatal("expected stale lease for active session to fall back to session scan and return true")
+		}
+		// (b) Cross-session isolation and unknown lease without sessionID must return false.
+		if ex.HasActiveSessionExec("", "lease-wrong") ||
+			ex.HasActiveSessionExec("sess-other", "lease-local-1") ||
+			ex.HasActiveSessionExec("sess-other", "") {
+			t.Fatal("mismatched local query must return false")
+		}
+
+		releaseFIFO(t, fifo)
+		select {
+		case err := <-doneCh:
+			if err != nil {
+				t.Fatalf("local SubmitOrRun: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for local job completion")
+		}
+		if ex.HasActiveSessionExec("sess-local-1", "lease-local-1") || ex.HasActiveSessionExec("sess-local-1", "") {
+			t.Fatal("completed local job must no longer report active")
+		}
+	})
+
+	t.Run("execution_router", func(t *testing.T) {
+		var nilRouter *ExecutionRouter
+		if nilRouter.HasActiveSessionExec("s1", "l1") {
+			t.Fatal("nil ExecutionRouter reported active exec")
+		}
+		localStub := &stubActiveExecExtraBackend{active: map[string]string{"lease-l": "sess-l"}}
+		offloadStub := &stubActiveExecExtraBackend{active: map[string]string{"lease-o": "sess-o"}}
+		extraStub := &stubActiveExecExtraBackend{active: map[string]string{"lease-e": "sess-e"}}
+		router := &ExecutionRouter{
+			Local:   localStub,
+			Offload: offloadStub,
+			Extra: map[string]ExecutionBackend{
+				"extra":      extraStub,
+				"extra_dup":  extraStub,
+				"nonchecker": stubDetachedBackend{},
+			},
+		}
+		if router.HasActiveSessionExec("", "") {
+			t.Fatal("empty sessionID and leaseID must return false")
+		}
+		for _, tc := range []struct {
+			sid, lid string
+			want     bool
+		}{
+			{"sess-l", "lease-l", true},
+			{"sess-o", "lease-o", true},
+			{"sess-e", "lease-e", true},
+			{"sess-e", "", true},
+			{"", "lease-o", true},
+			{"sess-e", "lease-wrong", false},
+			{"sess-other", "lease-e", false},
+			{"sess-missing", "", false},
+		} {
+			if got := router.HasActiveSessionExec(tc.sid, tc.lid); got != tc.want {
+				t.Fatalf("router.HasActiveSessionExec(%q, %q) = %v, want %v", tc.sid, tc.lid, got, tc.want)
+			}
+		}
+		extraStub.mu.Lock()
+		before := extraStub.checkCounts
+		extraStub.mu.Unlock()
+		if router.HasActiveSessionExec("sess-dedup", "lease-dedup") {
+			t.Fatal("missing session reported active")
+		}
+		extraStub.mu.Lock()
+		delta := extraStub.checkCounts - before
+		extraStub.mu.Unlock()
+		if delta != 1 {
+			t.Fatalf("duplicate Extra backend checked %d times, want 1", delta)
+		}
+	})
+}
+
+func TestHasActiveSessionExecOffloadBroker(t *testing.T) {
+	var nilBroker *HttpOffloadBroker
+	if nilBroker.HasActiveSessionExec("s1", "l1") {
+		t.Fatal("nil HttpOffloadBroker reported active exec")
+	}
+	clock := config.NewFakeClock(time.Date(2027, 3, 2, 11, 0, 0, 0, time.UTC))
+	base, _, _, _, _ := setupGateEnv(t, clock)
+
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+			if _, werr := io.WriteString(w, `{"state":"ready"}`); werr != nil {
+				t.Errorf("write status: %v", werr)
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
+			w.WriteHeader(http.StatusCreated)
+			if _, werr := io.WriteString(w, `{"ok":true}`); werr != nil {
+				t.Errorf("write lease: %v", werr)
+			}
+		default:
+			if _, werr := io.WriteString(w, `{"ok":true}`); werr != nil {
+				t.Errorf("write default: %v", werr)
+			}
+		}
+	}))
+	defer brokerSrv.Close()
+
+	fbStarted := make(chan string, 1)
+	fallback := NewLocalExecutor(config.ExecutionConfig{LightConcurrency: 1, HeavyConcurrency: 1},
+		WithLocalClock(clock),
+		WithLocalHooks(ExecutorHooks{
+			OnStarted: func(jobID, _ string, _ int) { fbStarted <- jobID },
+		}),
+	)
+	t.Cleanup(func() {
+		if err := fallback.Shutdown(context.Background()); err != nil {
+			t.Errorf("fallback.Shutdown: %v", err)
+		}
+	})
+
+	offStarted := make(chan string, 1)
+	broker := NewHttpOffloadBroker(config.ExecutionConfig{
+		OffloadBrokerURL: brokerSrv.URL,
+		OffloadCommand:   "env",
+	},
+		WithOffloadClock(clock),
+		WithOffloadHTTPClient(brokerSrv.Client()),
+		WithOffloadLocalFallback(fallback),
+		WithOffloadHooks(ExecutorHooks{
+			OnStarted: func(jobID, _ string, _ int) { offStarted <- jobID },
+		}),
+	)
+	t.Cleanup(func() {
+		if err := broker.Shutdown(context.Background()); err != nil {
+			t.Errorf("broker.Shutdown: %v", err)
+		}
+	})
+	if broker.HasActiveSessionExec("", "") || broker.HasActiveSessionExec(" ", "\t") {
+		t.Fatal("empty sessionID and leaseID must return false")
+	}
+
+	// 1. Direct offload tracked job.
+	offFIFO := filepath.Join(base, "off-active.fifo")
+	makeFIFO(t, offFIFO)
+	offDone := make(chan error, 1)
+	go func() {
+		_, err := broker.SubmitOrRun(context.Background(), ExecRequest{
+			JobID:     "lease-off-1",
+			SessionID: "sess-off-1",
+			Cmd:       "cat " + offFIFO,
+		})
+		offDone <- err
+	}()
+	select {
+	case <-offStarted:
+	case err := <-offDone:
+		t.Fatalf("offload job exited before start: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for offload job start")
+	}
+	if !broker.HasActiveSessionExec("sess-off-1", "lease-off-1") ||
+		!broker.HasActiveSessionExec("sess-off-1", "") ||
+		!broker.HasActiveSessionExec("", "lease-off-1") {
+		t.Fatal("expected active offload job to match")
+	}
+	// Stale lease for the same active session falls back to session scan.
+	if !broker.HasActiveSessionExec("sess-off-1", "lease-stale") {
+		t.Fatal("expected stale lease for active offload session to return true")
+	}
+	if broker.HasActiveSessionExec("", "lease-wrong") ||
+		broker.HasActiveSessionExec("sess-other", "lease-off-1") ||
+		broker.HasActiveSessionExec("sess-other", "") {
+		t.Fatal("expected mismatched offload query to return false")
+	}
+	releaseFIFO(t, offFIFO)
+	select {
+	case err := <-offDone:
+		if err != nil {
+			t.Fatalf("offload SubmitOrRun: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for offload completion")
+	}
+	if broker.HasActiveSessionExec("sess-off-1", "lease-off-1") {
+		t.Fatal("completed offload job must not report active")
+	}
+
+	// 2. Local fallback forwarding when b.jobs has no matching entry.
+	fbFIFO := filepath.Join(base, "fb-active.fifo")
+	makeFIFO(t, fbFIFO)
+	fbDone := make(chan error, 1)
+	go func() {
+		_, err := fallback.SubmitOrRun(context.Background(), ExecRequest{
+			JobID:     "lease-fb-1",
+			SessionID: "sess-fb-1",
+			Cmd:       "cat " + fbFIFO,
+			NoDetach:  true,
+		})
+		fbDone <- err
+	}()
+	select {
+	case <-fbStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for fallback job start")
+	}
+	if !broker.HasActiveSessionExec("sess-fb-1", "lease-fb-1") ||
+		!broker.HasActiveSessionExec("sess-fb-1", "") ||
+		!broker.HasActiveSessionExec("sess-fb-1", "lease-stale") {
+		t.Fatal("broker failed to forward HasActiveSessionExec (including stale-lease scan) to localFallback")
+	}
+	if broker.HasActiveSessionExec("", "lease-wrong") || broker.HasActiveSessionExec("sess-other", "lease-fb-1") {
+		t.Fatal("mismatched fallback query must return false")
+	}
+	releaseFIFO(t, fbFIFO)
+	select {
+	case err := <-fbDone:
+		if err != nil {
+			t.Fatalf("fallback SubmitOrRun: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for fallback completion")
+	}
+	if broker.HasActiveSessionExec("sess-fb-1", "lease-fb-1") {
+		t.Fatal("completed fallback job must not report active")
+	}
+}
+
+type signalingAfterClock struct {
+	*config.FakeClock
+	afterArmed chan time.Duration
+}
+
+func (s *signalingAfterClock) After(d time.Duration) <-chan time.Time {
+	ch := s.FakeClock.After(d)
+	select {
+	case s.afterArmed <- d:
+	default:
+	}
+	return ch
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestLocalExecutorClearWaitingExecRetryAndErrorResilience(t *testing.T) {
+	t.Run("retry_helper_tri_modal", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2027, 3, 3, 9, 0, 0, 0, time.UTC))
+		sc := &signalingAfterClock{FakeClock: fc, afterArmed: make(chan time.Duration, 16)}
+		ex := NewLocalExecutor(config.ExecutionConfig{}, WithLocalClock(sc))
+
+		// 1. Transient busy errors succeed on attempt 3 with exact 10ms clock backoffs.
+		attempts := 0
+		done := make(chan error, 1)
+		go func() {
+			done <- ex.execAttentionSQLWithRetry(context.Background(), func(_ context.Context) error {
+				attempts++
+				if attempts < 3 {
+					return errors.New("database is locked (5) (SQLITE_BUSY)")
+				}
+				return nil
+			})
+		}()
+		for i := 0; i < 2; i++ {
+			select {
+			case d := <-sc.afterArmed:
+				if d != attentionSQLRetryDelay {
+					t.Fatalf("retry delay #%d = %v, want %v", i+1, d, attentionSQLRetryDelay)
+				}
+				fc.Advance(d)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for retry backoff #%d", i+1)
+			}
+		}
+		if err := <-done; err != nil {
+			t.Fatalf("retry helper err = %v, want nil", err)
+		}
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts)
+		}
+
+		// 2. Non-busy errors (including sql.ErrNoRows) never retry.
+		for _, nonBusy := range []error{sql.ErrNoRows, errors.New("constraint failed")} {
+			calls := 0
+			err := ex.execAttentionSQLWithRetry(context.Background(), func(_ context.Context) error {
+				calls++
+				return nonBusy
+			})
+			if !errors.Is(err, nonBusy) || calls != 1 {
+				t.Fatalf("non-busy err=%v calls=%d, want (%v, 1)", err, calls, nonBusy)
+			}
+		}
+
+		// 3. Persistent busy errors stop after attentionSQLRetryAttempts.
+		persAttempts := 0
+		persDone := make(chan error, 1)
+		go func() {
+			persDone <- ex.execAttentionSQLWithRetry(context.Background(), func(_ context.Context) error {
+				persAttempts++
+				return errors.New("SQLITE_LOCKED: database table is locked")
+			})
+		}()
+		for i := 0; i < attentionSQLRetryAttempts-1; i++ {
+			select {
+			case d := <-sc.afterArmed:
+				fc.Advance(d)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for persistent retry backoff #%d", i+1)
+			}
+		}
+		if err := <-persDone; err == nil || !isTransientSQLiteBusyError(err) {
+			t.Fatalf("persistent busy err = %v, want transient busy error", err)
+		}
+		if persAttempts != attentionSQLRetryAttempts {
+			t.Fatalf("persistent attempts = %d, want %d", persAttempts, attentionSQLRetryAttempts)
+		}
+
+		// 4. Context cancellation aborts retry wait immediately without advancing FakeClock.
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		cancelAttempts := 0
+		cancelDone := make(chan error, 1)
+		go func() {
+			cancelDone <- ex.execAttentionSQLWithRetry(cancelCtx, func(_ context.Context) error {
+				cancelAttempts++
+				return errors.New("database is locked (5) (SQLITE_BUSY)")
+			})
+		}()
+		select {
+		case d := <-sc.afterArmed:
+			if d != attentionSQLRetryDelay {
+				t.Fatalf("cancel backoff delay = %v, want %v", d, attentionSQLRetryDelay)
+			}
+			cancel()
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for retry backoff before ctx cancel")
+		}
+		select {
+		case err := <-cancelDone:
+			if err == nil || !isTransientSQLiteBusyError(err) {
+				t.Fatalf("canceled retry err = %v, want last transient busy error", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("execAttentionSQLWithRetry blocked on unadvanced FakeClock after ctx cancel")
+		}
+		if cancelAttempts != 1 {
+			t.Fatalf("cancelAttempts = %d, want 1", cancelAttempts)
+		}
+
+		// 5. Already-canceled context executes zero attempts and returns context.Canceled.
+		preCanceledAttempts := 0
+		if err := ex.execAttentionSQLWithRetry(cancelCtx, func(_ context.Context) error {
+			preCanceledAttempts++
+			return nil
+		}); !errors.Is(err, context.Canceled) || preCanceledAttempts != 0 {
+			t.Fatalf("pre-canceled ctx = (%v, attempts=%d), want (context.Canceled, 0)", err, preCanceledAttempts)
+		}
+	})
+
+	t.Run("real_sqlite_busy_retry_recovers_waiting_exec", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2027, 3, 3, 10, 0, 0, 0, time.UTC))
+		sc := &signalingAfterClock{FakeClock: fc, afterArmed: make(chan time.Duration, 16)}
+		base, store, _, _, _ := setupGateEnv(t, sc)
+		seedSession(t, store, "s-busy", base, fc.Now().Unix())
+
+		ex := NewLocalExecutor(config.ExecutionConfig{}, WithLocalClock(sc), WithLocalStore(store))
+		var clearedCount atomic.Int32
+		var idleCount atomic.Int32
+		ex.SetOnWaitingExecCleared(func(sid, lid string) {
+			if sid == "s-busy" && lid == "lease-busy" {
+				clearedCount.Add(1)
+			}
+		})
+		ex.SetOnSessionAttentionChanged(func(sid, st string) {
+			if sid == "s-busy" && st == "idle" {
+				idleCount.Add(1)
+			}
+		})
+		ex.markSessionWaitingExec("s-busy", "lease-busy")
+
+		// Set busy_timeout=0 on the single writer connection so an external write lock yields
+		// immediate SQLITE_BUSY without any wall-clock sleep.
+		if _, err := store.Writer().ExecContext(context.Background(), `PRAGMA busy_timeout = 0;`); err != nil {
+			t.Fatalf("set busy_timeout=0: %v", err)
+		}
+		extDB, err := sql.Open("sqlite", filepath.Join(base, "db", "core.db"))
+		if err != nil {
+			t.Fatalf("open external sqlite conn: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := extDB.Close(); cerr != nil {
+				t.Errorf("extDB.Close: %v", cerr)
+			}
+		})
+		lockTx, err := extDB.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("begin external tx: %v", err)
+		}
+		if _, err := lockTx.ExecContext(context.Background(), `UPDATE sessions SET updated_at = updated_at WHERE id = 's-busy';`); err != nil {
+			t.Fatalf("acquire external write lock: %v", err)
+		}
+
+		clearDone := make(chan struct{})
+		go func() {
+			defer close(clearDone)
+			ex.clearSessionWaitingExec("s-busy", "lease-busy")
+		}()
+
+		select {
+		case d := <-sc.afterArmed:
+			if d != attentionSQLRetryDelay {
+				t.Fatalf("backoff delay = %v, want %v", d, attentionSQLRetryDelay)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for real SQLITE_BUSY retry timer")
+		}
+
+		if err := lockTx.Rollback(); err != nil {
+			t.Fatalf("rollback external lockTx: %v", err)
+		}
+		fc.Advance(attentionSQLRetryDelay)
+
+		select {
+		case <-clearDone:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for clearSessionWaitingExec after lock release")
+		}
+
+		var state string
+		var lease sql.NullString
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT attention_state, execution_lease_id FROM sessions WHERE id = 's-busy';`,
+		).Scan(&state, &lease); err != nil {
+			t.Fatalf("query s-busy: %v", err)
+		}
+		if state != "idle" || lease.Valid {
+			t.Fatalf("s-busy after busy retry = (%q, lease=%+v), want ('idle', NULL)", state, lease)
+		}
+		if clearedCount.Load() != 1 || idleCount.Load() != 1 {
+			t.Fatalf("callbacks = (cleared=%d, idle=%d), want (1, 1)", clearedCount.Load(), idleCount.Load())
+		}
+	})
+
+	t.Run("unrecoverable_db_error_logs_with_zero_side_effects", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2027, 3, 3, 11, 0, 0, 0, time.UTC))
+		base := t.TempDir()
+		bs, err := blobs.NewStore(filepath.Join(base, "blobs"))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		store, err := db.Open(context.Background(), filepath.Join(base, "db", "core.db"), bs, db.WithClock(fc))
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		seedSession(t, store, "s-closed", base, fc.Now().Unix())
+		if err := store.Close(); err != nil {
+			t.Fatalf("store.Close: %v", err)
+		}
+
+		var logBuf lockedLogBuffer
+		origOut := log.Writer()
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(origOut) })
+
+		ex := NewLocalExecutor(config.ExecutionConfig{}, WithLocalClock(fc), WithLocalStore(store))
+		var sideEffects atomic.Int32
+		ex.SetOnWaitingExecCleared(func(_, _ string) { sideEffects.Add(1) })
+		ex.SetOnSessionAttentionChanged(func(_, _ string) { sideEffects.Add(1) })
+
+		ex.markSessionWaitingExec("s-closed", "lease-closed")
+		ex.clearSessionWaitingExecWithOutcome("s-closed", "lease-closed", true)
+		ex.clearSessionWaitingExecWithOutcome("s-closed", "lease-closed", false)
+		ex.SetIsTurnActive(func(string) bool { return true })
+		ex.clearSessionWaitingExecWithOutcome("s-closed", "lease-closed", false)
+
+		if sideEffects.Load() != 0 {
+			t.Fatalf("side effect callbacks = %d, want 0 on unrecoverable DB errors", sideEffects.Load())
+		}
+		logs := logBuf.String()
+		for _, want := range []string{
+			"mark session s-closed waiting_exec",
+			"clear canceled session s-closed execution lease",
+			"clear session s-closed waiting_exec->idle",
+			"transition session s-closed waiting_exec->running",
+		} {
+			if !strings.Contains(logs, want) {
+				t.Fatalf("expected error log containing %q, got:\n%s", want, logs)
+			}
+		}
 	})
 }

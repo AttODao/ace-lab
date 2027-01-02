@@ -1407,6 +1407,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		archiving = *req.AttentionState == "archived"
+		if archiving {
+			s.coordinator().CancelAutoCompact(id)
+		}
 	}
 	if req.Pinned != nil && !archiving {
 		if perr := s.store.SetSessionPinned(ctx, id, *req.Pinned, nowUnix); perr != nil {
@@ -1549,6 +1552,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, db.ErrSessionNotFound) {
 			s.deleteAutoTitleGen(id)
+			s.coordinator().DeleteSessionState(id)
 			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
 			return
 		}
@@ -1611,6 +1615,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if _, derr := s.store.DeleteSessionDraftInput(ctx, id); derr != nil {
 		s.reportErr(derr)
 	}
+	s.coordinator().DeleteSessionState(id)
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":    true,

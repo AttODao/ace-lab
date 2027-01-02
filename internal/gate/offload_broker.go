@@ -130,6 +130,49 @@ func (b *HttpOffloadBroker) Configured() bool {
 	return b != nil && strings.TrimSpace(b.cfg.OffloadBrokerURL) != ""
 }
 
+// HasActiveSessionExec reports whether an active offload job (or local fallback job)
+// is currently tracked for sessionID / leaseID. When leaseID is provided and does not match
+// an active entry owned by sessionID, it falls back to scanning active jobs for sessionID
+// so a stale execution_lease_id or same-second lease rotation never falsely reports inactive
+// while another job for the same session is running.
+func (b *HttpOffloadBroker) HasActiveSessionExec(sessionID, leaseID string) bool {
+	if b == nil {
+		return false
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	leaseID = strings.TrimSpace(leaseID)
+	if sessionID == "" && leaseID == "" {
+		return false
+	}
+	b.mu.Lock()
+	if leaseID != "" {
+		if tj, ok := b.jobs[leaseID]; ok && tj != nil && (sessionID == "" || tj.sessionID == sessionID) {
+			b.mu.Unlock()
+			return true
+		}
+	}
+	if sessionID != "" {
+		for _, tj := range b.jobs {
+			if tj != nil && tj.sessionID == sessionID {
+				b.mu.Unlock()
+				return true
+			}
+		}
+	}
+	fallback := b.localFallback
+	b.mu.Unlock()
+
+	if fallback != nil {
+		type activeSessionExecChecker interface {
+			HasActiveSessionExec(string, string) bool
+		}
+		if checker, ok := fallback.(activeSessionExecChecker); ok {
+			return checker.HasActiveSessionExec(sessionID, leaseID)
+		}
+	}
+	return false
+}
+
 // StopSession cancels every active offload job for sessionID and blocks until each child PGID
 // is dead and its broker DELETE /v1/leases/{id} request has completed synchronously.
 func (b *HttpOffloadBroker) StopSession(_ context.Context, sessionID string) error {

@@ -400,6 +400,9 @@ func (s *Server) rewindSessionService(ctx context.Context, id string, turnSeq in
 	if mode != ship.RewindPreview && (row.AttentionState == "running" || row.AttentionState == "waiting_exec") {
 		return ship.RewindResult{}, newAPIError(http.StatusConflict, "session_busy", "cannot rewind while session is "+row.AttentionState)
 	}
+	if mode != ship.RewindPreview {
+		s.coordinator().CancelAutoCompact(id)
+	}
 	cpMgr := s.checkpoints
 	if cpMgr == nil {
 		cpMgr = ship.NewCheckpointManager(

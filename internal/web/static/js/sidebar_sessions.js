@@ -904,6 +904,7 @@
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=${encodeURIComponent(String(latestLocalSeq))}`);
     if (!data || loadSeq !== state.sessionLoadSeq || state.currentSessionId !== sid || state.draft) return;
 
+    let preserveNewerLiveTurn = false;
     if (data.session) {
       const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
       if (
@@ -923,6 +924,64 @@
             forceRunning: state.currentSession.attention_state === 'running',
           })
         );
+      } else if (
+        state.currentSession.attention_state !== 'running' &&
+        state.currentSession.attention_state !== 'waiting_exec' &&
+        !(state.stoppingSessions && state.stoppingSessions.has(sid))
+      ) {
+        const activeEntry = state.sessionsBuckets && Array.isArray(state.sessionsBuckets.active_now)
+          ? state.sessionsBuckets.active_now.find((s) => s && s.id === sid)
+          : null;
+        if (activeEntry) {
+          const syncedTurnCount = Number(state.currentSession.turn_count || 0);
+          const activeTurnCount = Number(activeEntry.turn_count || 0);
+          const syncedUpdatedAt = Number(state.currentSession.updated_at || 0);
+          const activeUpdatedAt = Number(activeEntry.updated_at || 0);
+          const hasFresherTimestamp = Number.isFinite(syncedUpdatedAt) && activeUpdatedAt > 0 && syncedUpdatedAt > activeUpdatedAt;
+          const live = state.liveTurns ? state.liveTurns[sid] : null;
+          const liveTurnSeq = Number((live && live.turnSeq) || 0);
+          const liveTurnFloor = hasFresherTimestamp ? Math.max(syncedTurnCount, activeTurnCount) : syncedTurnCount;
+          const hasNewerLiveTurn = Boolean(live && (isInFlightOptimisticLiveTurn(live) || liveTurnSeq > liveTurnFloor));
+          if ((syncedTurnCount >= activeTurnCount || hasFresherTimestamp) && !hasNewerLiveTurn) {
+            const nextState = state.currentSession.attention_state;
+            if (nextState === 'idle') {
+              activeEntry.turn_count = hasFresherTimestamp
+                ? syncedTurnCount
+                : Math.max(activeTurnCount, syncedTurnCount);
+              if (Number.isFinite(syncedUpdatedAt) && syncedUpdatedAt > 0) {
+                activeEntry.updated_at = Math.max(activeUpdatedAt, syncedUpdatedAt);
+              }
+              if (typeof AceLab.reconcileStoppedSessionBuckets === 'function') {
+                AceLab.reconcileStoppedSessionBuckets(sid);
+              }
+              if (live && liveTurnSeq <= liveTurnFloor) {
+                if (typeof AceLab.pruneLiveCollapsedOutputs === 'function') {
+                  AceLab.pruneLiveCollapsedOutputs(live.id);
+                }
+                delete state.liveTurns[sid];
+              }
+              if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+              if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+            } else if (
+              nextState === 'errored' ||
+              nextState === 'handoff' ||
+              nextState === 'blocked' ||
+              nextState === 'archived'
+            ) {
+              if (live && liveTurnSeq <= liveTurnFloor) {
+                if (typeof AceLab.pruneLiveCollapsedOutputs === 'function') {
+                  AceLab.pruneLiveCollapsedOutputs(live.id);
+                }
+                delete state.liveTurns[sid];
+              }
+              if (typeof AceLab.loadBootstrap === 'function') {
+                Promise.resolve(AceLab.loadBootstrap(true)).catch(() => {});
+              }
+            }
+          } else if (hasNewerLiveTurn) {
+            preserveNewerLiveTurn = true;
+          }
+        }
       }
     }
     if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
@@ -967,7 +1026,7 @@
       }
     }
 
-    if (typeof AceLab.hydrateActiveTurn === 'function') {
+    if (typeof AceLab.hydrateActiveTurn === 'function' && (data.active_turn || !preserveNewerLiveTurn)) {
       AceLab.hydrateActiveTurn(sid, data.active_turn || null);
     }
 

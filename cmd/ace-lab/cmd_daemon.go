@@ -43,6 +43,11 @@ import (
 	"github.com/AttODao/ace-lab/internal/web"
 )
 
+const (
+	daemonAttentionReconcileInterval = 30 * time.Second
+	daemonAttentionReconcileGrace    = 15 * time.Second
+)
+
 // loadDaemonBundleWithPluginOverrides performs Phase B of the two-phase daemon bootstrap: it
 // loads the full configuration bundle while honoring the persisted plugin_enabled overrides
 // from user settings. When a persisted override leaves a routing role, model catalog entry, or
@@ -491,6 +496,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	defer bgCancel()
 	sweepCtx, sweepCancel := context.WithCancel(bgCtx)
 	defer sweepCancel()
+	srv.StartAttentionReconciler(sweepCtx, daemonAttentionReconcileInterval, daemonAttentionReconcileGrace)
 	var bgWG sync.WaitGroup
 	bgWG.Add(4)
 	go func() {

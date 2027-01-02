@@ -166,14 +166,26 @@ Status codes:
   - **Prune window normalization**: `prune_after_turns <= 0` normalizes to
     `acp.DefaultPruneAfterTurns` (`8`) on every path (ACP replay and server compaction alike), so a
     zero or negative value can never diverge into split pruning behavior between the two.
-  - **Stage 2 summarizer isolation**: Stage 2 summarization binds the short-lived
-    `handoff-compact-*` session with `DisableAllTools: true` (no MCP servers; every tool denied)
-    while preserving the configured `handoff` model and effort verbatim.
-  - **Auto-compaction context & single publish**: `autoCompactTurn` runs directly under the turn
-    context `turnCtx` with no artificial compaction deadline (user Stop / daemon drain cancel it;
-    the engine `activity_timeout_s` watchdog bounds liveness), and its deferred `state_delta`
-    publish is `sync.Once`-guarded so the compaction event is published exactly once after the
-    turn's `assistant_message` event.
+  - **Stage 2 summarizer isolation & dedicated compaction lane (`SubprocessLaneCompaction`)**: Stage 2
+    summarization binds the short-lived `handoff-compact-*` session with `DisableAllTools: true`
+    (no MCP servers; every tool denied) on the isolated 1-slot `acp.SubprocessLaneCompaction` lane
+    (outside `max_concurrent_subprocesses`), preserving the configured `handoff` model and effort
+    verbatim so main-lane saturation can never starve compaction.
+  - **Post-idle background auto-compaction & single publish**: when an interactive turn finishes
+    with an **empty `prompt_queue`**, the turn transitions `running -> idle` and publishes
+    `assistant_message` + `session_updated` (`reason: "turn_idle"`) immediately, then schedules
+    automatic compaction asynchronously in the background (tracked on the server shutdown wait
+    group, canceled on Stop, Archive (`PATCH /api/v1/sessions/{id}` -> `archived`), Delete,
+    Rewind, manual `/compact`, or the next user turn, and committing safely under
+    `LockSessionMutationContext` with a `curTurnCount == throughTurn` CAS; background
+    auto-compaction publishes `state_delta` + `session_updated` (`reason: "compacted"`) with
+    commit-time `updated_at` before releasing `LockSessionMutationContext`).
+    When `prompt_queue` is **non-empty**, auto-compaction still runs on `SubprocessLaneCompaction`
+    before dequeuing Turn `N+1`. By default (`execution.compaction_timeout_s = 0`), Stage 2
+    auto-compaction imposes no artificial wall-clock deadline (user Stop / lifecycle interrupts /
+    daemon drain cancel it; the engine `activity_timeout_s` watchdog bounds liveness), and its
+    deferred `state_delta` publish is `sync.Once`-guarded so the compaction event is published
+    exactly once after the turn's `assistant_message` event.
   - **Detached post-commit reset**: after commit, `ResetSessionForReplay` runs on a detached
     `context.WithoutCancel` `10s` context, unconditionally clears persisted `acp_session_ref` /
     `frozen_prefix_sha256` plus in-memory session and context-pressure state, and joins failures
@@ -317,6 +329,32 @@ Related session-lifecycle behavior on the same channel and on the send path:
   `WHERE id = ? AND COALESCE(attention_state, '') != 'archived' AND COALESCE(source, '') != 'flow'
   AND TRIM(COALESCE(flow_node_id, '')) = ''`, so archived sessions stay terminal and flow workers
   stay flow-engine owned.
+
+### Runtime Attention-State Reconciliation Contract
+
+To prevent sessions from remaining stranded in `running` or `waiting_exec` after transient DB
+contention, crashed sub-operations, or missed cleanup paths, the server runs a periodic runtime
+reconciler (`StartAttentionReconciler` invoking `ReconcileStaleRunningSessions` every **30s**
+with a **15s** grace window past `updated_at`):
+
+- **4-plane liveness verification**: a candidate `running` / `waiting_exec` row older than the
+  grace window is healed **only** when all four runtime owners confirm the session is inactive:
+  1. `SessionCoordinator.ActiveDispatch` reports no active dispatch handle,
+  2. `WorkerManager.HasActiveTurn` reports no in-flight ACP turn,
+  3. the optional `HasActiveSessionExec(sessionID, leaseID string) bool` capability (implemented by
+     `LocalExecutor`, `HttpOffloadBroker`, and `*gate.ExecutionRouter` and inspected via
+     `sessionExecInspector` / `backendUnwrapper` — not a mandatory method on `gate.ExecutionBackend`)
+     reports no active/queued exec lease (falling back to a session-wide active-job scan when
+     `leaseID != ""` misses), and
+  4. SQLite reports no active (`queued` / `running`) Flow node bound to the session.
+- **5-tuple CAS & notification**: healing executes an atomic 5-tuple compare-and-swap on
+  `(id, attention_state, turn_count, updated_at, COALESCE(execution_lease_id, ''))`
+  (`running`/`waiting_exec` -> `idle`) that clears `execution_lease_id = NULL`,
+  `acp_session_ref = NULL`, and `frozen_prefix_sha256 = NULL` so a concurrent newly dispatched turn,
+  state change, or same-second lease rotation can never be clobbered. On a matched row
+  (`RowsAffected() > 0`), the reconciler publishes an ephemeral `seq == 0` WS `session_updated`
+  frame with `reason: "reconciled_idle"` and triggers queued-prompt drain for any pending
+  `prompt_queue` items on that session.
 
 ### Draft Input Tombstone & Non-Resurrection Contract (`GET /api/v1/drafts`, `PUT/DELETE /api/v1/drafts/sessions/{id}`, `PUT/DELETE /api/v1/drafts/prompts/{id}`)
 
