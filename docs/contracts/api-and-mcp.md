@@ -6,7 +6,7 @@ Status: normative single source of truth (SSOT). Machine-verified against
 ## Part A — REST API Surface
 
 All domain routes are registered on the primary `http.ServeMux` with Go 1.22 method+pattern
-syntax (`"<METHOD> /api/v1/..."`). Exactly **106** `/api/v1/...` routes exist. Unknown `/api/`
+syntax (`"<METHOD> /api/v1/..."`). Exactly **115** `/api/v1/...` routes exist. Unknown `/api/`
 paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 
 | Method | Path | Handler / Area |
@@ -21,6 +21,10 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | PATCH | `/api/v1/auth/passkeys/{id}` | `handleRenamePasskey` (Auth / passkeys) |
 | POST | `/api/v1/auth/session` | `handleAuthSession` (Auth) |
 | GET | `/api/v1/auth/status` | `handleAuthStatus` (Auth) |
+| GET | `/api/v1/auth/tokens` | `handleListAPITokens` (Auth / scoped API tokens) |
+| POST | `/api/v1/auth/tokens` | `handleCreateAPIToken` (Auth / scoped API tokens) |
+| DELETE | `/api/v1/auth/tokens/{id}` | `handleDeleteAPIToken` (Auth / scoped API tokens) |
+| POST | `/api/v1/auth/ws-ticket` | `handleCreateWSTicket` (Auth / single-use WebSocket ticket) |
 | POST | `/api/v1/blobs` | `handleUploadBlob` (Blobs / CAS) |
 | GET | `/api/v1/blobs/{sha256}` | `handleGetBlob` (Blobs / CAS) |
 | GET | `/api/v1/bootstrap` | `handleBootstrap` (Bootstrap) |
@@ -94,6 +98,9 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | DELETE | `/api/v1/sessions/{id}/queue/{queue_id}` | `handleDeletePromptQueueItem` (Sessions / prompt queue) |
 | POST | `/api/v1/sessions/{id}/review` | `handleSessionReview` (Sessions / review) |
 | POST | `/api/v1/sessions/{id}/rewind` | `handleRewindSession` (Sessions / rewind) |
+| GET | `/api/v1/sessions/{id}/share-links` | `handleListShareLinks` (Sessions / guest share links) |
+| POST | `/api/v1/sessions/{id}/share-links` | `handleCreateShareLink` (Sessions / guest share links) |
+| DELETE | `/api/v1/sessions/{id}/share-links/{link_id}` | `handleDeleteShareLink` (Sessions / guest share links) |
 | DELETE | `/api/v1/sessions/{id}/side-session` | `handleDeleteSideSession` (Sessions / side session) |
 | GET | `/api/v1/sessions/{id}/side-session` | `handleGetSideSession` (Sessions / side session) |
 | POST | `/api/v1/sessions/{id}/side-session` | `handleCreateOrGetSideSession` (Sessions / side session) |
@@ -105,6 +112,8 @@ paths return a uniform JSON 404 (`not_found`) instead of the SPA fallback.
 | DELETE | `/api/v1/settings/credentials/{engineID}` | `handleDeleteEngineCredential` (Settings / credentials) |
 | PUT | `/api/v1/settings/credentials/{engineID}` | `handlePutEngineCredential` (Settings / credentials) |
 | POST | `/api/v1/settings/credentials/{engineID}/test` | `handleTestEngineCredential` (Settings / credentials) |
+| GET | `/api/v1/share/{token}` | `handleGetSharedSession` (Public read-only guest share view) |
+| GET | `/api/v1/share/{token}/blobs/{hash}` | `handleGetSharedBlob` (Public read-only guest share evidence blob) |
 | POST | `/api/v1/skills/trial` | `handleMountTrialSkill` (Skills) |
 | GET | `/api/v1/stream` | `handleStreamWS` (WebSocket stream) |
 | GET | `/api/v1/swarms` | `handleListSwarms` (Swarm) |
@@ -436,6 +445,66 @@ Per-endpoint surface:
 node. Operator skips from the Web UI stay allowed without a reason and tag `[ui_skip]`; automatic
 downstream skips on a failed upstream are applied by the Flow engine with the tag `[auto_cascade]`.
 
+### Phase 2.1 Auth Scopes, WS Tickets, Guest Share Links, Strict Origin & IPC Session Binding
+
+- **Fail-closed non-loopback startup (`config.ValidateNonLoopbackAuth`)** — whenever the effective
+  `listen_addr` or non-empty `compat_status_listen` (including `--listen` / `--compat-listen` CLI
+  overrides in both `ace-lab check-config` and `ace-lab daemon`) binds outside loopback (`127.0.0.1`,
+  `::1`, `localhost`), startup fails closed with `ErrInvalidConfig` and zero side effects (before
+  acquiring `leader.lock` / `gc.lock` or opening `blobs/` / `core.db`) unless both a regular
+  non-symlink `auth_token_file` and explicit `allowed_origins` are configured.
+- **Scoped API tokens (`POST/GET /api/v1/auth/tokens`, `DELETE /api/v1/auth/tokens/{id}`)** —
+  tokens carry prefix `acelab_tok_`, store only their SHA-256 hash in `api_tokens` (schema v15),
+  and authorize strictly against canonical scopes: `admin`, `session:read`, `session:steer`,
+  `session:unlock`, `session:write`, `flow:write`, `config:write`, and `ops:write`. All
+  `/api/v1/auth/tokens` CRUD endpoints (including `POST /api/v1/auth/tokens`) require `admin` scope
+  (or the master token), while `handleCreateAPIToken` continues to enforce narrowing-only expiry and
+  scope checks for expiring `admin` tokens (clamping omitted expiry to the caller's `ExpiresAt`,
+  rejecting expiry escalation with `403 expiry_escalation`, and rejecting global scopes on
+  session-bound tokens). Optional `session_id` binding enforces fail-closed isolation: session-bound
+  tokens are restricted strictly to matching session endpoints (`/api/v1/sessions/{id}...`),
+  `/api/v1/stream`, and `/api/v1/auth/ws-ticket`, and global scopes (`admin`, `flow:write`,
+  `config:write`, `ops:write`) are disallowed on session-bound tokens. TTL overflow is rejected
+  fail-closed at creation; `TouchAPITokenLastUsed` updates are throttled (`>= 60s` interval) to
+  avoid write amplification; revoking a token immediately invalidates any pending WebSocket tickets
+  minted by that token; revoked or expired tokens fail closed with `401` (`token_revoked` /
+  `token_expired`), and missing scope fails closed with `403`.
+- **Single-use WebSocket ticket exchange (`POST /api/v1/auth/ws-ticket`)** — exchanges an
+  authenticated master or scoped credential for a short-lived (`DefaultWSTicketTTL = 30s`, capped
+  at `MaxWSTickets = 4096`) single-use `?ticket=` token consumed by `GET /api/v1/stream`, avoiding
+  raw bearer tokens in WebSocket query strings while preserving scope and session binding. Pending
+  tickets are immediately invalidated when their issuing API token is revoked.
+- **Signed read-only guest share links (`POST/GET /api/v1/sessions/{id}/share-links`,
+  `DELETE /api/v1/sessions/{id}/share-links/{link_id}`, `GET /api/v1/share/{token}`,
+  `GET /api/v1/share/{token}/blobs/{hash}`)** — tokens are `<link_id>.<hmac_sha256>` signed with
+  `Options.ShareSigningKey` (derived deterministically via HMAC from `authToken` when set, or
+  loaded/provisioned at `<data_dir>/credentials/share_signing_key` `0600` with symlink refusal on
+  loopback). When an expiring API token creates a share link, omitted expiry defaults to the
+  caller's `ExpiresAt` and any requested expiry beyond the caller's `ExpiresAt` fails closed with
+  `403 expiry_escalation`. Public `GET /api/v1/share/{token}` requires no operator auth (and
+  exempts empty-`Origin` `Sec-Fetch-Site: cross-site` GET navigations so external links work in
+  browsers, while still enforcing `Origin` checks whenever `Origin` is non-empty), returns a
+  sanitized read-only session view + visual manifest (omitting `worktree_path` and private
+  internals), and `GET /api/v1/share/{token}/blobs/{hash}` strictly exposes **visual evidence blobs
+  referenced by `EvidenceManifestV2` only** (no arbitrary event-JSON hex scanning). Revoked,
+  expired, or tampered links fail closed with `401`; non-GET methods fail closed.
+- **Strict Origin, CSWSH, and `trusted_proxies`** — mutating browser requests and WebSocket
+  upgrades enforce strict `Origin` matching against `allowed_origins` (rejecting wildcards and
+  cross-origin CSWSH); when `allowed_origins` is explicitly configured (non-empty), it is strictly
+  enforced with **no same-`Host` fallback**. `X-Forwarded-Proto` / `X-Forwarded-For` are honored
+  **only** when the peer remote IP matches `Options.TrustedProxies` (`trusted_proxies` IPs/CIDRs in
+  `config.toml`, rejecting IPv4-mapped IPv6 CIDRs with prefix `< /96`), and an explicit
+  `trusted_proxies = []` disables default loopback proxy trust so spoofed forwarding headers from
+  untrusted peers can never forge `Secure` cookies or origin checks.
+- **IPC session binding (`/internal/ipc/*`)** — `/internal/ipc/mcp`, `<pre-tool-use path>`,
+  `<steer-drained path>`, and `<stop-check path>` require the session's bearer IPC token bound to
+  the exact `session_id`, rejecting cross-session token reuse or missing tokens fail-closed.
+  `wrapIPCSessionBinding` scans every non-empty JSON body using streaming `json.NewDecoder` token
+  traversal across all nesting depths (up to depth 16, fail-closed `400 bad_request` on parse
+  error, trailing tokens, or excessive depth) matching `session_id` / `sessionId` /
+  `conversation_id` / `conversationId` case-insensitively without duplicate-key collapsing so
+  nested or duplicate arguments cannot smuggle or target another session.
+
 ### Non-`/api/v1` Surface
 
 | Mux | Pattern | Behavior |
@@ -444,10 +513,10 @@ downstream skips on a failed upstream are applied by the Flow engine with the ta
 | primary | `/` | `handleStatic` — embedded SPA static assets with SPA fallback. |
 | compat | `GET /api/status` | `handleCompatStatus` legacy status probe. |
 | compat | `/` | JSON 404 (`not_found`, "endpoint not found"). |
-| IPC | `POST /internal/ipc/mcp` | MCP JSON-RPC over IPC for spawned engine processes. |
-| IPC | `POST <pre-tool-use path>` | Policy Broker pre-tool-use hook. |
-| IPC | `POST <steer-drained path>` | Steer-drain notification hook. |
-| IPC | `POST <stop-check path>` | `handleIPCStopCheck` cooperative stop check. Default `Options.StopCheckFailClosed = false` preserves fail-open behavior; when `StopCheckFailClosed = true` (`SetStopCheckFailClosed(true)`), timeouts, context errors, unavailable ACP runtime, or stop-check hook errors return HTTP `503` with `{"decision":"deny",...}`. |
+| IPC | `POST /internal/ipc/mcp` | MCP JSON-RPC over IPC for spawned engine processes (bearer IPC token strictly bound to `session_id`). |
+| IPC | `POST <pre-tool-use path>` | Policy Broker pre-tool-use hook (session-bound IPC auth). |
+| IPC | `POST <steer-drained path>` | Steer-drain notification hook (session-bound IPC auth). |
+| IPC | `POST <stop-check path>` | `handleIPCStopCheck` cooperative stop check (session-bound IPC auth). Default `Options.StopCheckFailClosed = false` preserves fail-open behavior; when `StopCheckFailClosed = true` (`SetStopCheckFailClosed(true)`), timeouts, context errors, unavailable ACP runtime, or stop-check hook errors return HTTP `503` with `{"decision":"deny",...}`. |
 | IPC | `/` | JSON 404 (`not_found`, "IPC endpoint not found"). |
 
 ## Part B — MCP Tool Registry
@@ -599,12 +668,54 @@ operator configures a backend:
   The exception still passes through `allowWithBudget` (per-turn step/time budgets apply), records no
   skill-hit side effect, and leaves every other path and tool denied.
 
+### Conditional Lazy Schema Meta-Tools (`cond`)
+
+`ace_tool_describe` and `ace_tool_invoke` are registered in `mcp.DefaultRegistry()` (`35` tools
+total including conditional web and lazy meta-tools) and exposed **only** when the effective
+`ModelBehaviorProfile.LazyMCPSchemas` is `true` (default `false`; forced `false` for
+`swarm_worker` and `side_session` contexts). When `LazyMCPSchemas = true`, `tools/list` and
+`WorkerManager` expose only the frozen core subset (`ace_read`, `ace_edit`, `ace_search`,
+`ace_shell`, `ace_exec`, `ace_web_search`, `ace_web_fetch`, `ace_swarm_start`, `ace_flow_create`,
+filtered by session visibility and preset) plus:
+
+- **`ace_tool_describe`** — embeds a static 1-line-per-tool catalog of authorized deferred tools in
+  its description; calling with no `name` returns the catalog, and calling with `name` returns the
+  full JSON `inputSchema` and description for that authorized deferred tool.
+- **`ace_tool_invoke`** — invokes an authorized deferred (non-core) MCP tool by `{name, arguments}`,
+  rejecting core tools, unauthorized tools, unknown tools, non-object arguments, and recursive
+  `ace_tool_invoke` calls fail-closed with zero side effects.
+- **KV-cache stability**: `tools/list` and `frozen_prefix_sha256` remain byte-identical across
+  turns before and after `ace_tool_describe` / `ace_tool_invoke` calls.
+
+### Multi-Language `ace_read(mode="outline")` & Post-Edit `ace_edit` LSP Diagnostics
+
+- **`ace_read(mode="outline")`** — renders compact 1-based `start..end` structural outlines in Pure
+  Go across `.go` (`go/parser` + `go/ast`), Markdown (`.md`, `.markdown`), TypeScript/JavaScript
+  (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`), Rust (`.rs`), Python (`.py`), C/C++ (`.c`, `.h`,
+  `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hh`), Nix (`.nix`), TOML (`.toml`), SQL (`.sql`), and a generic
+  top-level structural fallback for other UTF-8 text files.
+- **`ace_edit` LSP diagnostics (`WithLSPServers` / `WithLSPManager`)** — immediately after
+  `ace_edit` succeeds (`create`, `hashline`, `fuzzy_4stage`, `v4a_apply_patch`), when the MCP server
+  has an operator-configured, project-scoped `LSPManager` matching the touched file extension
+  (populated **strictly** from operator daemon `config.toml` `[projects.*.lsp]` /
+  `ProjectConfig.LSP`; repo-local `<project>/.ace/project.toml` `[lsp.*]` is **NOT** auto-executed
+  for host RCE defense), the server calls `LSPManager.DiagnosticsAfterEdit` over on-demand stdio
+  JSON-RPC 2.0 (skipping files `> 4 MiB`) and appends `FormatLSPDiagnostics` to the tool output.
+  `LSPManager` runs a background idle reaper and a bounded non-blocking `Close()`; LSP timeouts,
+  crashes, or closed-manager errors never fail an already-succeeded edit, and `mcp.Server.Close()`
+  (invoked inside `executionStack.Close()` on daemon shutdown) reaps all managed LSP server process
+  groups.
+
 ### Swarm Coordinator Tool Contract (`ace_swarm_start`) & Interactive Native Subagent Policy
 
-- **`ace_swarm_start` presets** — the coordinator starts a strictly read-only Swarm run (listed and
+- **`ace_swarm_start` presets & per-worker delta briefs (`extra` / `worker_extras`)** — the coordinator starts a strictly read-only Swarm run (listed and
   dispatchable in `ask_plan` and `act`, refused for Flow/Swarm workers, side sessions, and
   ephemeral sessions) and resolves named presets from `[swarm.presets.<name>]` (core daemon config
   or plugin `swarm_presets`):
+  - `lenses[].extra` and top-level `worker_extras[]` (`{id, title?, role?, extra}`) append
+    lightweight per-worker delta instructions onto each worker's focus after the shared `goal`
+    without duplicating the shared goal; duplicate `worker_extras` IDs and review swarms exceeding
+    `5` total workers (including any anchor) fail closed with zero side effects.
   - `preset="explore"` and `preset="plan"` — pre-plan investigation and validation; **lens-only by
     default** (`include_anchor = false`, `anchor_adjudicates = false`), so no anchor member runs
     unless the caller opts in with `include_anchor=true` or an explicit `anchor` spec.

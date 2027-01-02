@@ -94,22 +94,37 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	// Subscribe BEFORE websocket.Accept and BEFORE taking the SQLite snapshot so events
 	// published during upgrade, snapshot replay, or onReplaySnapshot are buffered seamlessly
 	// with zero gaps and zero duplicates.
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !s.isAllowedOriginForRequest(origin, r) {
+			writeJSONError(w, http.StatusForbidden, "origin_rejected", "cross-origin WebSocket request rejected")
+			return
+		}
+	}
+
+	principal := authPrincipalFromContext(r.Context())
+	filterSessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if principal != nil && principal.SessionID != "" {
+		if filterSessionID != "" && filterSessionID != principal.SessionID {
+			writeJSONError(w, http.StatusForbidden, "session_scope_mismatch", "ticket/token is bound to a different session")
+			return
+		}
+		filterSessionID = principal.SessionID
+	}
+
 	sub := s.bus.Subscribe(s.streamBufSize)
 	defer sub.Close()
 
-	var acceptOpts *websocket.AcceptOptions
-	if len(s.allowedOriginPatterns) > 0 {
-		patterns := make([]string, 0, len(s.allowedOriginPatterns)+1)
-		if r.Host != "" {
-			scheme := "http"
-			if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-				scheme = "https"
-			}
-			patterns = append(patterns, scheme+"://"+strings.ToLower(r.Host))
+	var patterns []string
+	if len(s.allowedOrigins) > 0 {
+		patterns = append([]string(nil), s.allowedOriginPatterns...)
+	} else if host := strings.ToLower(strings.TrimSpace(r.Host)); host != "" && isLoopbackHost(host) {
+		scheme := "http"
+		if s.requestIsHTTPS(r) {
+			scheme = "https"
 		}
-		patterns = append(patterns, s.allowedOriginPatterns...)
-		acceptOpts = &websocket.AcceptOptions{OriginPatterns: patterns}
+		patterns = []string{scheme + "://" + host}
 	}
+	acceptOpts := &websocket.AcceptOptions{OriginPatterns: patterns}
 	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		s.reportErr(fmt.Errorf("server: ws accept: %w", err))
@@ -155,6 +170,9 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, ev := range snapshot {
+		if filterSessionID != "" && ev.SessionID != filterSessionID {
+			continue
+		}
 		if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
 			Type:      "event",
 			Seq:       ev.Seq,
@@ -201,6 +219,9 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 			// Deduplicate strictly against snapshotMaxSeq (never advancing on live frames)
 			// so out-of-order concurrent live commits are never dropped.
 			if ev.Seq > 0 && ev.Seq <= snapshotMaxSeq {
+				continue
+			}
+			if filterSessionID != "" && ev.SessionID != filterSessionID {
 				continue
 			}
 			frameType := "event"

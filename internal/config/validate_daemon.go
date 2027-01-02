@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -155,6 +157,102 @@ func validateOwnerProfileFile(path string) error {
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("%w: owner_profile_file %q must be a regular file", ErrInvalidConfig, path)
+	}
+	return nil
+}
+
+func isLoopbackListenAddr(listenAddr string) bool {
+	trimmed := strings.TrimSpace(listenAddr)
+	if trimmed == "" {
+		return true
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	} else if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+		return addr.IsLoopback()
+	}
+	return false
+}
+
+// ValidateNonLoopbackAuth enforces fail-closed authentication and CORS origin requirements
+// whenever listenAddr binds outside loopback (not 127.0.0.1, ::1, or localhost).
+// Whenever authTokenFile is configured and exists on disk, os.Lstat must confirm it is a
+// regular non-symlink file.
+func ValidateNonLoopbackAuth(listenAddr, authTokenFile string, allowedOrigins []string) error {
+	if authTokenFile != "" {
+		if strings.TrimSpace(authTokenFile) == "" {
+			return fmt.Errorf("%w: auth_token_file must not be whitespace-only", ErrInvalidConfig)
+		}
+		for _, r := range authTokenFile {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: auth_token_file must not contain NUL or control characters", ErrInvalidConfig)
+			}
+		}
+		info, err := os.Lstat(strings.TrimSpace(authTokenFile))
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: auth_token_file %q must not be a symlink", ErrInvalidConfig, authTokenFile)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: auth_token_file %q must be a regular file", ErrInvalidConfig, authTokenFile)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: auth_token_file %q stat failed: %v", ErrInvalidConfig, authTokenFile, err)
+		}
+	}
+	if isLoopbackListenAddr(listenAddr) {
+		return nil
+	}
+	if strings.TrimSpace(authTokenFile) == "" {
+		return fmt.Errorf("%w: non-loopback listen_addr %q requires non-empty auth_token_file", ErrInvalidConfig, listenAddr)
+	}
+	if len(allowedOrigins) == 0 {
+		return fmt.Errorf("%w: non-loopback listen_addr %q requires non-empty allowed_origins", ErrInvalidConfig, listenAddr)
+	}
+	for i, origin := range allowedOrigins {
+		if err := validateOriginURL(origin); err != nil {
+			return fmt.Errorf("%w: allowed_origins[%d]: %v", ErrInvalidConfig, i, err)
+		}
+	}
+	return nil
+}
+
+func validateTrustedProxyEntry(raw string) error {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("entry %q must be non-empty without leading or trailing whitespace", raw)
+	}
+	for _, r := range raw {
+		if r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("entry %q must not contain NUL or control characters", raw)
+		}
+	}
+	if strings.Contains(raw, "/") {
+		pfx, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return fmt.Errorf("invalid CIDR prefix %q: %v", raw, err)
+		}
+		if pfx.Addr().Is4In6() && pfx.Bits() < 96 {
+			return fmt.Errorf("IPv4-mapped IPv6 CIDR %q must have prefix length >= 96", raw)
+		}
+		return nil
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return fmt.Errorf("invalid IP address %q: %v", raw, err)
+	}
+	if addr.Zone() != "" {
+		return fmt.Errorf("IP address %q must not include a zone identifier", raw)
 	}
 	return nil
 }
@@ -406,6 +504,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.AuthTokenFile != "" && strings.TrimSpace(cfg.AuthTokenFile) == "" {
 		return fmt.Errorf("%w: auth_token_file must not be whitespace-only", ErrInvalidConfig)
 	}
+	if err := ValidateNonLoopbackAuth(cfg.ListenAddr, cfg.AuthTokenFile, cfg.AllowedOrigins); err != nil {
+		return err
+	}
 	if err := validateOwnerProfileFile(cfg.OwnerProfileFile); err != nil {
 		return err
 	}
@@ -415,6 +516,11 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	for i, origin := range cfg.AllowedOrigins {
 		if err := validateOriginURL(origin); err != nil {
 			return fmt.Errorf("%w: allowed_origins[%d]: %v", ErrInvalidConfig, i, err)
+		}
+	}
+	for i, raw := range cfg.TrustedProxies {
+		if err := validateTrustedProxyEntry(raw); err != nil {
+			return fmt.Errorf("%w: trusted_proxies[%d]: %v", ErrInvalidConfig, i, err)
 		}
 	}
 	if len(cfg.ForgejoReproCommand) > 0 && strings.TrimSpace(cfg.ForgejoReproCommand[0]) == "" {
@@ -535,6 +641,12 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		}
 		if p.ImplSwarmReviewRounds != nil && !IsValidSwarmReviewRounds(*p.ImplSwarmReviewRounds) {
 			return fmt.Errorf("%w: projects[%d].impl_swarm_review_rounds must be -1 or 0..%d, got %d", ErrInvalidConfig, i, MaxSwarmReviewRounds, *p.ImplSwarmReviewRounds)
+		}
+		if err := validateLSPConfig(fmt.Sprintf("projects[%d].lsp", i), p.LSP); err != nil {
+			return err
+		}
+		if err := validateWorktreeInclude(fmt.Sprintf("projects[%d].worktree_include", i), p.WorktreeInclude); err != nil {
+			return err
 		}
 	}
 

@@ -234,18 +234,47 @@ func cmdInit(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func validateDaemonListenAuth(dcfg *config.DaemonConfig) error {
+	if dcfg == nil {
+		return nil
+	}
+	if err := config.ValidateNonLoopbackAuth(dcfg.ListenAddr, dcfg.AuthTokenFile, dcfg.AllowedOrigins); err != nil {
+		return err
+	}
+	if compat := strings.TrimSpace(dcfg.CompatStatusListen); compat != "" {
+		if err := config.ValidateNonLoopbackAuth(compat, dcfg.AuthTokenFile, dcfg.AllowedOrigins); err != nil {
+			return fmt.Errorf("compat_status_listen: %w", err)
+		}
+	}
+	return nil
+}
+
 func cmdCheckConfig(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("check-config", flag.ContinueOnError)
 	var bf bundleFlags
 	bf.register(fs, defaultConfigDir())
+	listenOverride := fs.String("listen", "", "override listen_addr")
+	compatOverride := fs.String("compat-listen", "", "override compat_status_listen")
+	authTokenFileOverride := fs.String("auth-token-file", "", "override auth_token_file")
 	var projectTOMLs stringSliceFlag
 	fs.Var(&projectTOMLs, "project-toml", "path to .ace/project.toml to validate (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	authTokenFileSet := flagWasSet(fs, "auth-token-file")
+	if authTokenFileSet && strings.TrimSpace(*authTokenFileOverride) == "" {
+		return errors.New("check-config: --auth-token-file must not be empty")
+	}
 
 	bundle, err := bf.load()
 	if err != nil {
+		return err
+	}
+	applyDaemonDirOverrides(&bundle.Daemon, "", "", *listenOverride, *compatOverride)
+	if authTokenFileSet {
+		bundle.Daemon.AuthTokenFile = strings.TrimSpace(*authTokenFileOverride)
+	}
+	if err := validateDaemonListenAuth(&bundle.Daemon); err != nil {
 		return err
 	}
 	for _, pt := range projectTOMLs {

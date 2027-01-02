@@ -662,7 +662,16 @@ func (s *Server) updateSessionProjects(ctx context.Context, sessionID string, pr
 			scratchDir = s.scratchDirForSession(id)
 		}
 		scratchDir = s.validatedScratchImportDir(scratchDir)
-		wtRes, perr := ship.PreparePromotedWorktree(ctx, pv.RootPath, s.worktreesRoot(), *newPrimary, id, scratchDir)
+		var promoteOpts ship.PromoteOptions
+		if s.worktreeIncludeFn != nil {
+			expectedWT := ship.PromotedWorktreePath(s.worktreesRoot(), *newPrimary, id)
+			incOpts, ierr := s.worktreeIncludeFn(*newPrimary, pv.RootPath, expectedWT)
+			if ierr != nil {
+				return nil, http.StatusUnprocessableEntity, "worktree_prepare_failed", ierr
+			}
+			promoteOpts.WorktreeInclude = incOpts
+		}
+		wtRes, perr := ship.PreparePromotedWorktreeWithOptions(ctx, pv.RootPath, s.worktreesRoot(), *newPrimary, id, scratchDir, promoteOpts)
 		if perr != nil {
 			return nil, http.StatusUnprocessableEntity, "worktree_prepare_failed", perr
 		}

@@ -5,13 +5,13 @@ Status: normative single source of truth (SSOT). Machine-verified.
 ## CurrentSchemaVersion
 
 ```
-CurrentSchemaVersion = 14
+CurrentSchemaVersion = 15
 ```
 
-Declared once, in `internal/db/schema.go` (`const CurrentSchemaVersion = 14`). Every change to
+Declared once, in `internal/db/schema.go` (`const CurrentSchemaVersion = 15`). Every change to
 `core.db` DDL must append a new migration and bump this constant in the same change.
 
-## Migration Ledger (`v1`..`v14`)
+## Migration Ledger (`v1`..`v15`)
 
 Applied in order by `applyMigrations` (`internal/db/db.go`), each inside one transaction, each
 recorded in `schema_migrations(version, applied_at)`. A migration whose `version` row already
@@ -33,6 +33,7 @@ exists is skipped, so migrations must be idempotent on replay.
 | v12 | `0012_blob_refs_ops_runs_and_fts_norm` | Creates `blob_refs` (normalized CAS reference ledger), `session_project_tokens` (relational project ownership), and `event_short_tokens` (1-2 rune search tokens) with their indexes and maintenance triggers; backfills all three from existing rows, blanks the denormalized `events_fts.title` and `events_fts.project_tokens` columns, and records one migration row. |
 | v13 | `0013_session_pin` | Adds the nullable `sessions.pinned_at INTEGER` column (Unix seconds, `NULL` = unpinned) guarded by `hasTableColumnTx`, so replayed runs are no-ops and every existing session row stays unpinned. |
 | v14 | `0014_swarm_review_rounds` | Idempotently adds nullable `projects.plan_swarm_review_rounds INTEGER`, `projects.impl_swarm_review_rounds INTEGER`, `sessions.plan_swarm_review_rounds INTEGER`, and `sessions.impl_swarm_review_rounds INTEGER` (each guarded by `hasTableColumnTx`, `NULL` = inherit parent scope, `0` = disabled, `-1` = unlimited, `1..50` = finite cap), so replayed runs are no-ops and every existing row stays `NULL` = inherit. |
+| v15 | `v15_auth_tokens_and_share_links` | Creates `api_tokens` (scoped API tokens storing SHA-256 `token_hash`, `scopes_json`, optional `session_id`, `expires_at`, `revoked_at`, `created_at`, `last_used_at`) and `share_links` (signed read-only guest share links referencing `sessions(id) ON DELETE CASCADE` with `secret_hash`, `label`, `expires_at`, `revoked_at`, `created_at`) plus `idx_api_tokens_hash_revoked` and `idx_share_links_session_id`. |
 
 ## `core.db` Table Ledger
 
@@ -73,6 +74,8 @@ tables (`events_fts_data`, `events_fts_idx`, `events_fts_content`, `events_fts_d
 | `blob_refs` | v12 | Normalized CAS reference ledger, `PRIMARY KEY (owner_kind, owner_id, sha256)` with `sha256` referencing `attachments(sha256) ON DELETE CASCADE` and `idx_blob_refs_sha256`. `owner_kind` is one of `event`, `checkpoint`, `flow_node`, `prompt_queue`, `swarm_entry`, `swarm_member`, `prompt_draft`, `handoff_card`, `knowledge_proposal`. Eight of the nine owner kinds are maintained by full per-table `*_blob_refs_ai`/`_au`/`_ad` trigger sets; `knowledge_proposals` has only an `AFTER DELETE` trigger (`knowledge_proposals_blob_refs_ad`) because its inserts and updates are registered transactionally from Go by `db.SyncBlobRefsTx`. |
 | `session_project_tokens` | v12 | Relational project-ownership index, `PRIMARY KEY (project_mono, session_id)` with `session_id` referencing `sessions(id) ON DELETE CASCADE` and `idx_session_project_tokens_session`. Mirrors `sessions.primary_project_id` (falling back to `GENERAL`) plus `sessions.linked_project_ids`, kept in lockstep by the `sessions_project_tokens_ai`/`_au`, `projects_project_tokens_au`, and `projects_project_tokens_ad` triggers. |
 | `event_short_tokens` | v12 | Indexed 1-2 rune search tokens, `PRIMARY KEY (token, event_seq)` with `event_seq` referencing `events(seq) ON DELETE CASCADE` and `idx_event_short_tokens_event_seq`. Populated by `InsertEventTx`/`RebuildFTS` from `summary_text`, `error_or_cmd_excerpt`, and `checkpoints.changed_files_text`. |
+| `api_tokens` | v15 | Scoped API token ledger (`id`, `name`, unique SHA-256 `token_hash`, `scopes_json`, optional `session_id` binding, nullable `expires_at`, `revoked_at`, `created_at`, `last_used_at`); index `idx_api_tokens_hash_revoked`. Raw secrets are returned once at creation and never stored. |
+| `share_links` | v15 | Read-only guest share link ledger (`id`, `session_id` referencing `sessions(id) ON DELETE CASCADE`, `secret_hash`, `label`, nullable `expires_at`, `revoked_at`, `created_at`); index `idx_share_links_session_id`. |
 | `flow_node_meta` | lazy (not a migration) | Execution metadata per node (`PRIMARY KEY (run_id, node_id)`). Created on demand by `internal/flow` when a Flow engine is initialized, so FlowEngine-less databases legitimately lack it. Rebuilt by v9 only if already present. |
 
 ## `archive.db` Table Ledger
@@ -118,6 +121,8 @@ for primary keys and unique constraints are omitted.
 | `idx_blob_refs_sha256` | `blob_refs` | `(sha256)` | v12 |
 | `idx_session_project_tokens_session` | `session_project_tokens` | `(session_id)` | v12 |
 | `idx_event_short_tokens_event_seq` | `event_short_tokens` | `(event_seq)` | v12 |
+| `idx_api_tokens_hash_revoked` | `api_tokens` | `(token_hash, revoked_at)` | v15 |
+| `idx_share_links_session_id` | `share_links` | `(session_id)` | v15 |
 
 ## Migration Application Contract
 

@@ -545,7 +545,11 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 			return err.Error(), true
 		}
 		recordEdited([]string{target})
-		return fmt.Sprintf("created %s (%d bytes)", target, len(content)), false
+		summary := fmt.Sprintf("created %s (%d bytes)", target, len(content))
+		if diagBlock := s.formatPostEditLSPDiagnostics(ctx, pctx, []string{target}); diagBlock != "" {
+			summary += diagBlock
+		}
+		return summary, false
 	}
 
 	strat := resolveEditStrategy(prof.EditStrategy.Mode)
@@ -623,7 +627,72 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 		return err.Error(), true
 	}
 	recordEdited(res.TouchedPaths)
-	return res.Summary, false
+	summary := res.Summary
+	if diagBlock := s.formatPostEditLSPDiagnostics(ctx, pctx, res.TouchedPaths); diagBlock != "" {
+		summary += diagBlock
+	}
+	return summary, false
+}
+
+const maxPostEditLSPBytes = 4 << 20
+
+// formatPostEditLSPDiagnostics queries any configured LSP server for touched files after an
+// already-succeeded edit and formats diagnostics to append to the ace_edit response. Errors or
+// timeouts from LSP never fail the edit.
+func (s *Server) formatPostEditLSPDiagnostics(ctx context.Context, pctx policy.SessionContext, touched []string) string {
+	if s == nil || s.lspManager == nil || len(touched) == 0 {
+		return ""
+	}
+	var projectID string
+	if pctx.PrimaryProjectID != nil {
+		projectID = strings.TrimSpace(*pctx.PrimaryProjectID)
+	}
+	if projectID == "" {
+		return ""
+	}
+	seen := make(map[string]bool, len(touched))
+	var blocks []string
+	for _, rawPath := range touched {
+		display := strings.TrimSpace(rawPath)
+		if display == "" {
+			continue
+		}
+		canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, display)
+		if err != nil {
+			continue
+		}
+		if seen[canon] || !s.lspManager.HandlesPath(projectID, canon) {
+			continue
+		}
+		seen[canon] = true
+		if err := s.policy.CheckPathAccess(pctx, canon, policy.AccessRead); err != nil {
+			continue
+		}
+		f, err := procutil.OpenFileNoFollowReadOnly(canon)
+		if err != nil {
+			continue
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(f, maxPostEditLSPBytes+1))
+		cerr := f.Close()
+		if rerr != nil || cerr != nil || len(raw) > maxPostEditLSPBytes {
+			continue
+		}
+		wsRoot := strings.TrimSpace(pctx.WorktreePath)
+		if wsRoot == "" {
+			wsRoot = filepath.Dir(canon)
+		}
+		diags, derr := s.lspManager.DiagnosticsAfterEdit(ctx, projectID, wsRoot, canon, string(raw))
+		if derr != nil || len(diags) == 0 {
+			continue
+		}
+		if block := FormatLSPDiagnostics(display, diags, 0); block != "" {
+			blocks = append(blocks, block)
+		}
+	}
+	if len(blocks) == 0 {
+		return ""
+	}
+	return "\n\n" + strings.Join(blocks, "\n")
 }
 
 func (s *Server) runLocalProcess(ctx context.Context, worktreePath, bin string, argv []string) (string, error) {

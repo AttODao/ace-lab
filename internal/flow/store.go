@@ -85,21 +85,33 @@ func WithQuotaRemainingFunc(fn func(ctx context.Context) (float64, error)) Engin
 	return func(e *FlowEngine) { e.quotaRemainingFn = fn }
 }
 
+// WorktreeIncludeProvider returns optional worktree-include options (extra glob patterns and
+// a Policy-Broker-backed ship.PathAuthorizer) for a newly created node worktree.
+// Returning (nil, nil) skips worktreeinclude copying for that worktree.
+type WorktreeIncludeProvider func(projectID, repoPath, worktreePath string) (*ship.WorktreeIncludeOptions, error)
+
+// WithWorktreeIncludeProvider attaches an optional WorktreeIncludeProvider invoked right after
+// git worktree add succeeds in allocateNodeWorktree.
+func WithWorktreeIncludeProvider(fn WorktreeIncludeProvider) EngineOption {
+	return func(e *FlowEngine) { e.worktreeIncludeFn = fn }
+}
+
 // FlowEngine schedules multi-wave DAG runs, manages 2-zone completed_order,
 // coordinates agent/exec zero-ACP separation, and synchronizes resolution_state with outbox.
 type FlowEngine struct {
-	store            *db.Store
-	clock            config.Clock
-	worktreesRoot    string
-	backend          gate.ExecutionBackend
-	agents           AgentNodeRunner
-	selector         gate.Selector
-	quotaRemainingFn func(ctx context.Context) (float64, error)
-	bus              *notify.EventBus
-	outbox           *notify.OutboxWorker
-	checkpoints      *ship.CheckpointManager
-	autoRepair       bool
-	executors        map[string]NodeExecutor
+	store             *db.Store
+	clock             config.Clock
+	worktreesRoot     string
+	backend           gate.ExecutionBackend
+	agents            AgentNodeRunner
+	selector          gate.Selector
+	quotaRemainingFn  func(ctx context.Context) (float64, error)
+	worktreeIncludeFn WorktreeIncludeProvider
+	bus               *notify.EventBus
+	outbox            *notify.OutboxWorker
+	checkpoints       *ship.CheckpointManager
+	autoRepair        bool
+	executors         map[string]NodeExecutor
 
 	mu            sync.Mutex
 	activeRuns    map[string]*activeRun

@@ -45,7 +45,17 @@ type SwarmLensSpec struct {
 	Effort          string `json:"effort,omitempty"`
 	BehaviorProfile string `json:"behavior_profile,omitempty"`
 	PromptFocus     string `json:"prompt_focus,omitempty"`
+	Extra           string `json:"extra,omitempty"`
 	MaxToolSteps    int    `json:"max_tool_steps,omitempty"`
+}
+
+// SwarmWorkerExtra carries a lightweight per-worker delta brief appended onto a worker's
+// prompt focus after the shared Goal without duplicating the shared goal text.
+type SwarmWorkerExtra struct {
+	ID    string `json:"id,omitempty"`
+	Title string `json:"title,omitempty"`
+	Role  string `json:"role,omitempty"`
+	Extra string `json:"extra,omitempty"`
 }
 
 // SwarmStartRequest carries a validated ace_swarm_start request to SwarmController.
@@ -63,6 +73,7 @@ type SwarmStartRequest struct {
 	IncludeAnchor     *bool
 	AnchorAdjudicates *bool
 	Lenses            []SwarmLensSpec
+	WorkerExtras      []SwarmWorkerExtra
 	Anchor            *SwarmLensSpec
 	TimeoutSec        int
 	MaxCostUSD        float64
@@ -234,6 +245,7 @@ func swarmLensInputSchema(description string) map[string]any {
 			"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh", "max"}, "description": "Optional reasoning effort level."},
 			"behavior_profile": map[string]any{"type": "string", "description": "Optional behavior profile override."},
 			"prompt_focus":     map[string]any{"type": "string", "description": "Optional lens-specific focus instructions."},
+			"extra":            map[string]any{"type": "string", "description": "Optional per-worker delta instructions appended to this worker's focus without duplicating the shared goal."},
 			"max_tool_steps":   map[string]any{"type": "integer", "minimum": 0, "description": "Optional cap on read-only tool steps for this member."},
 		},
 	}
@@ -241,6 +253,18 @@ func swarmLensInputSchema(description string) map[string]any {
 		schema["description"] = description
 	}
 	return schema
+}
+
+func swarmWorkerExtraInputSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"id":    map[string]any{"type": "string", "description": "Optional unique member identifier within the swarm."},
+			"title": map[string]any{"type": "string", "description": "Optional human-readable member title written in the user's configured or conversation language."},
+			"role":  map[string]any{"type": "string", "description": "Optional capability role (architect, implementer, reviewer, fast) or a configured optional profile name."},
+			"extra": map[string]any{"type": "string", "description": "Optional per-worker delta instructions appended after the shared goal without duplicating the goal."},
+		},
+	}
 }
 
 func swarmToolSpecs() []ToolSpec {
@@ -269,6 +293,7 @@ func swarmToolSpecs() []ToolSpec {
 							"include_anchor":     map[string]any{"type": "boolean", "description": "Whether to include an anchor member."},
 							"anchor_adjudicates": map[string]any{"type": "boolean", "description": "Whether the anchor adjudicates worker findings."},
 							"lenses":             map[string]any{"type": "array", "items": swarmLensInputSchema(""), "description": "Optional explicit lens member specifications (review swarms are capped at 5 total workers including any anchor, so at most 4 lenses when an anchor is enabled). Omit engine, model, and effort by default so the configured swarm_lens feature slot applies."},
+							"worker_extras":      map[string]any{"type": "array", "items": swarmWorkerExtraInputSchema(), "description": "Optional lightweight per-worker delta briefs appended onto each worker's focus after the shared goal without repeating the goal (review swarms are capped at 5 total workers including any anchor)."},
 							"anchor":             swarmLensInputSchema("Optional explicit anchor member specification. Omit engine, model, and effort on review swarms so the configured review feature slot applies."),
 							"timeout_sec":        map[string]any{"type": "integer", "minimum": 0, "description": "Optional swarm member timeout in seconds."},
 							"max_cost_usd":       map[string]any{"type": "number", "minimum": 0, "description": "Optional estimated cost cap in USD."},
@@ -454,6 +479,7 @@ func normalizeAndValidateSwarmLens(toolName, fieldName string, spec SwarmLensSpe
 	spec.Effort = strings.TrimSpace(spec.Effort)
 	spec.BehaviorProfile = strings.TrimSpace(spec.BehaviorProfile)
 	spec.PromptFocus = strings.TrimSpace(spec.PromptFocus)
+	spec.Extra = strings.TrimSpace(spec.Extra)
 	if spec.Effort != "" && !config.IsValidEffortLevel(spec.Effort) {
 		return SwarmLensSpec{}, fmt.Sprintf("%s: %s invalid effort %q (must be low, medium, high, xhigh, or max)", toolName, fieldName, spec.Effort)
 	}
@@ -787,24 +813,25 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	}
 
 	var args struct {
-		Preset            string          `json:"preset"`
-		Kind              string          `json:"kind"`
-		Title             string          `json:"title"`
-		Goal              string          `json:"goal"`
-		PrimaryProjectID  string          `json:"primary_project_id"`
-		WorktreePath      string          `json:"worktree_path"`
-		DiffRef           string          `json:"diff_ref"`
-		IsolationMode     string          `json:"isolation_mode"`
-		WorkerCount       *int            `json:"worker_count"`
-		IncludeAnchor     *bool           `json:"include_anchor"`
-		AnchorAdjudicates *bool           `json:"anchor_adjudicates"`
-		Lenses            []SwarmLensSpec `json:"lenses"`
-		Anchor            *SwarmLensSpec  `json:"anchor"`
-		TimeoutSec        int             `json:"timeout_sec"`
-		MaxCostUSD        float64         `json:"max_cost_usd"`
-		Quorum            int             `json:"quorum"`
-		Wait              *bool           `json:"wait"`
-		WaitTimeoutSec    *int            `json:"wait_timeout_sec"`
+		Preset            string             `json:"preset"`
+		Kind              string             `json:"kind"`
+		Title             string             `json:"title"`
+		Goal              string             `json:"goal"`
+		PrimaryProjectID  string             `json:"primary_project_id"`
+		WorktreePath      string             `json:"worktree_path"`
+		DiffRef           string             `json:"diff_ref"`
+		IsolationMode     string             `json:"isolation_mode"`
+		WorkerCount       *int               `json:"worker_count"`
+		IncludeAnchor     *bool              `json:"include_anchor"`
+		AnchorAdjudicates *bool              `json:"anchor_adjudicates"`
+		Lenses            []SwarmLensSpec    `json:"lenses"`
+		WorkerExtras      []SwarmWorkerExtra `json:"worker_extras"`
+		Anchor            *SwarmLensSpec     `json:"anchor"`
+		TimeoutSec        int                `json:"timeout_sec"`
+		MaxCostUSD        float64            `json:"max_cost_usd"`
+		Quorum            int                `json:"quorum"`
+		Wait              *bool              `json:"wait"`
+		WaitTimeoutSec    *int               `json:"wait_timeout_sec"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return "ace_swarm_start: " + err.Error(), true
@@ -876,24 +903,67 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 			lenses[i] = norm
 		}
 	}
+	var workerExtras []SwarmWorkerExtra
+	seenExtraIDs := make(map[string]bool)
+	if len(args.WorkerExtras) > 0 {
+		workerExtras = make([]SwarmWorkerExtra, len(args.WorkerExtras))
+		for i, rawExtra := range args.WorkerExtras {
+			norm := SwarmWorkerExtra{
+				ID:    strings.TrimSpace(rawExtra.ID),
+				Title: strings.TrimSpace(rawExtra.Title),
+				Role:  strings.TrimSpace(rawExtra.Role),
+				Extra: strings.TrimSpace(rawExtra.Extra),
+			}
+			if norm.ID != "" {
+				if seenExtraIDs[norm.ID] {
+					return fmt.Sprintf("ace_swarm_start: duplicate worker_extras id %q", norm.ID), true
+				}
+				seenExtraIDs[norm.ID] = true
+			}
+			workerExtras[i] = norm
+		}
+	}
 	var anchor *SwarmLensSpec
 	if args.Anchor != nil {
 		norm, errMsg := normalizeAndValidateSwarmLens("ace_swarm_start", "anchor", *args.Anchor)
 		if errMsg != "" {
 			return errMsg, true
 		}
-		if norm.ID != "" && seenIDs[norm.ID] {
+		if norm.ID != "" && (seenIDs[norm.ID] || seenExtraIDs[norm.ID]) {
 			return fmt.Sprintf("ace_swarm_start: anchor id %q duplicates a lens id", norm.ID), true
 		}
 		anchor = &norm
 	}
 
 	if isReviewSwarmStart(preset, kind, diffRef, isolationMode, args.AnchorAdjudicates) {
+		anchorExplicit := (args.IncludeAnchor != nil && *args.IncludeAnchor) || anchor != nil || (args.AnchorAdjudicates != nil && *args.AnchorAdjudicates)
+		anchorSlots := 0
+		if anchorExplicit {
+			anchorSlots = 1
+		}
 		if args.WorkerCount != nil && *args.WorkerCount > MaxSwarmReviewWorkers {
 			return fmt.Sprintf("ace_swarm_start: review swarm worker_count %d exceeds maximum %d", *args.WorkerCount, MaxSwarmReviewWorkers), true
 		}
 		if len(lenses) > MaxSwarmReviewWorkers {
 			return fmt.Sprintf("ace_swarm_start: review swarm lenses count %d exceeds maximum %d", len(lenses), MaxSwarmReviewWorkers), true
+		}
+		if len(workerExtras)+anchorSlots > MaxSwarmReviewWorkers {
+			return fmt.Sprintf("ace_swarm_start: review swarm worker_extras total workers %d exceeds maximum %d", len(workerExtras)+anchorSlots, MaxSwarmReviewWorkers), true
+		}
+		if len(lenses) > 0 && len(workerExtras) > 0 {
+			effectiveLenses := len(lenses)
+			for i, we := range workerExtras {
+				if we.ID != "" {
+					if !seenIDs[we.ID] {
+						effectiveLenses++
+					}
+				} else if i >= len(lenses) {
+					effectiveLenses++
+				}
+			}
+			if effectiveLenses+anchorSlots > MaxSwarmReviewWorkers {
+				return fmt.Sprintf("ace_swarm_start: review swarm total workers %d exceeds maximum %d", effectiveLenses+anchorSlots, MaxSwarmReviewWorkers), true
+			}
 		}
 	}
 
@@ -1041,6 +1111,7 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 		IncludeAnchor:     includeAnchor,
 		AnchorAdjudicates: anchorAdjudicates,
 		Lenses:            lenses,
+		WorkerExtras:      workerExtras,
 		Anchor:            anchor,
 		TimeoutSec:        args.TimeoutSec,
 		MaxCostUSD:        args.MaxCostUSD,

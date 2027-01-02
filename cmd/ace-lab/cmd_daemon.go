@@ -3,7 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -103,6 +107,11 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	applyCLIOverrides(&phaseA)
+	// Enforce fail-closed non-loopback auth/origin requirements for effective listen addresses
+	// BEFORE acquiring locks or opening DB/blobs so rejected startups leave zero side effects.
+	if err := validateDaemonListenAuth(&phaseA); err != nil {
+		return err
+	}
 
 	// Acquire single-leader exclusive flock on <runtime_dir>/leader.lock.
 	leader, err := acp.AcquireLeaderLock(phaseA.RuntimeDir)
@@ -173,6 +182,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	// Re-apply ALL CLI overrides after Phase B on both the normal and fallback path.
 	applyCLIOverrides(&bundle.Daemon)
+	if err := validateDaemonListenAuth(&bundle.Daemon); err != nil {
+		return err
+	}
 
 	var authToken string
 	if strings.TrimSpace(bundle.Daemon.AuthTokenFile) != "" {
@@ -181,6 +193,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("daemon: load auth_token_file: %w", terr)
 		}
 		authToken = tok
+	}
+	shareSigningKey, err := resolveDaemonShareSigningKey(bundle.Daemon.DataDir, authToken)
+	if err != nil {
+		return fmt.Errorf("daemon: share signing key: %w", err)
 	}
 
 	if err := lintKnowledgeDirs(&bundle.Daemon, "", false, stderr); err != nil {
@@ -225,6 +241,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	flowAgentRunner.SetQuotaGuard(stack.quotaGuard)
 	flowSelector := newDaemonFlowSelector(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
 	flowQuotaFn := newDaemonFlowQuotaFn(bundle, stack.quotaGuard)
+	worktreeIncludeProvider := newDaemonWorktreeIncludeProvider(bundle, stack.broker)
 	flowOpts := []flow.EngineOption{
 		flow.WithWorktreesRoot(filepath.Join(bundle.Daemon.DataDir, "worktrees")),
 		flow.WithBackend(stack.execRouter),
@@ -234,6 +251,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		flow.WithOutbox(outbox),
 		flow.WithCheckpoints(cpMgr),
 		flow.WithQuotaRemainingFunc(flowQuotaFn),
+		flow.WithWorktreeIncludeProvider(worktreeIncludeProvider),
 	}
 	if flowSelector != nil {
 		flowOpts = append(flowOpts, flow.WithSelector(flowSelector))
@@ -365,6 +383,11 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		StaticFS:                web.StaticFS(),
 		AuthToken:               authToken,
 		AllowedOrigins:          bundle.Daemon.AllowedOrigins,
+		ListenAddr:              bundle.Daemon.ListenAddr,
+		CompatListenAddr:        bundle.Daemon.CompatStatusListen,
+		TrustedProxies:          bundle.Daemon.TrustedProxies,
+		ShareSigningKey:         shareSigningKey,
+		WorktreeIncludeProvider: worktreeIncludeProvider,
 		CompactionTimeout:       time.Duration(bundle.Daemon.Execution.CompactionTimeoutS) * time.Second,
 		OnError: func(e error) {
 			if _, werr := fmt.Fprintf(stderr, "server error: %v\n", e); werr != nil {
@@ -621,6 +644,65 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		serveErr = errors.Join(serveErr, cerr)
 	}
 	return serveErr
+}
+
+// resolveDaemonShareSigningKey returns a 32-byte HMAC signing key for guest share links.
+// When authToken is configured, the key is derived deterministically from authToken so links
+// survive restarts without additional state. On loopback without authToken, the key is loaded
+// from (or atomically provisioned into) <dataDir>/credentials/share_signing_key with 0600 mode
+// and symlink refusal.
+func resolveDaemonShareSigningKey(dataDir, authToken string) ([]byte, error) {
+	if authToken != "" {
+		mac := hmac.New(sha256.New, []byte(authToken))
+		mac.Write([]byte("ace-lab:share-link-signing-key:v1"))
+		return mac.Sum(nil), nil
+	}
+	if strings.TrimSpace(dataDir) != "" {
+		keyPath := filepath.Join(dataDir, "credentials", "share_signing_key")
+		info, lerr := os.Lstat(keyPath)
+		if lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, fmt.Errorf("share signing key %s must not be a symlink", keyPath)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("share signing key %s must be a regular file", keyPath)
+			}
+			f, oerr := procutil.OpenFileNoFollowReadOnly(keyPath)
+			if oerr != nil {
+				return nil, fmt.Errorf("open share signing key %s: %w", keyPath, oerr)
+			}
+			raw, rerr := io.ReadAll(io.LimitReader(f, 256))
+			cerr := f.Close()
+			if rerr != nil || cerr != nil {
+				return nil, errors.Join(rerr, cerr)
+			}
+			decoded, derr := hex.DecodeString(strings.TrimSpace(string(raw)))
+			if derr != nil || len(decoded) != sha256.Size {
+				return nil, fmt.Errorf("invalid share signing key %s (expected 64 hex chars)", keyPath)
+			}
+			return decoded, nil
+		}
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat share signing key %s: %w", keyPath, lerr)
+		}
+		key := make([]byte, sha256.Size)
+		if _, rerr := rand.Read(key); rerr != nil {
+			return nil, fmt.Errorf("generate share signing key: %w", rerr)
+		}
+		if merr := os.MkdirAll(filepath.Dir(keyPath), 0o700); merr != nil {
+			return nil, fmt.Errorf("mkdir credentials dir: %w", merr)
+		}
+		payload := []byte(hex.EncodeToString(key) + "\n")
+		if werr := procutil.WriteFileAtomic(keyPath, ".share-signing-key-*.tmp", payload, 0o600); werr != nil {
+			return nil, fmt.Errorf("write share signing key %s: %w", keyPath, werr)
+		}
+		return key, nil
+	}
+	key := make([]byte, sha256.Size)
+	if _, rerr := rand.Read(key); rerr != nil {
+		return nil, fmt.Errorf("generate share signing key: %w", rerr)
+	}
+	return key, nil
 }
 
 // newDaemonHandoffOutboxEnqueuer adapts notify.OutboxWorker into an mcp.HandoffOutboxEnqueuer so

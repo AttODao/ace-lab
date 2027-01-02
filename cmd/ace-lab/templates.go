@@ -378,6 +378,7 @@ middleware = []
 	"models/local-small.toml": `profile_id = "local-small"
 inherits = ""
 match_patterns = ["*local*", "*qwen*", "*llama*"]
+lazy_mcp_schemas = true
 
 [prompt_overlay]
 static_prefix_addendum = """

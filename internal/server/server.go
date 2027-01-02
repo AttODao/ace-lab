@@ -5,7 +5,10 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +17,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -105,6 +109,10 @@ type Options struct {
 	AuthToken             string
 	AuthCookieName        string
 	AllowedOrigins        []string
+	ListenAddr            string
+	CompatListenAddr      string
+	TrustedProxies        []string
+	ShareSigningKey       []byte
 	StreamBufferSize      int
 	StreamWriteTimeout    time.Duration
 	OnReplaySnapshotTaken func()
@@ -145,6 +153,10 @@ type Options struct {
 	StopCheckTimeout time.Duration
 	// StopCheckFn optionally overrides stop-check evaluation (primarily for tests/custom hooks).
 	StopCheckFn func(ctx context.Context, sessionID string) (nudge bool, reason string, err error)
+
+	// WorktreeIncludeProvider optionally returns policy-guarded worktreeinclude options
+	// applied during ship.PreparePromotedWorktreeWithOptions on projectless session promotion.
+	WorktreeIncludeProvider func(projectID, repoPath, worktreePath string) (*ship.WorktreeIncludeOptions, error)
 }
 
 // Server serves /api/v1/*, WebSocket /api/v1/stream, optional static SPA assets,
@@ -175,6 +187,10 @@ type Server struct {
 	authCookieName        string
 	allowedOrigins        map[string]struct{}
 	allowedOriginPatterns []string
+	listenAddr            string
+	compatListenAddr      string
+	trustedProxies        []netip.Prefix
+	shareSigningKey       []byte
 	streamBufSize         int
 	streamWriteTimeout    time.Duration
 	onReplaySnapshot      func()
@@ -194,6 +210,7 @@ type Server struct {
 	stopCheckFailClosed     atomic.Bool
 	stopCheckTimeout        time.Duration
 	stopCheckFn             func(ctx context.Context, sessionID string) (bool, string, error)
+	worktreeIncludeFn       func(projectID, repoPath, worktreePath string) (*ship.WorktreeIncludeOptions, error)
 
 	draining atomic.Bool
 
@@ -202,6 +219,9 @@ type Server struct {
 
 	passkeyChallengeMu sync.Mutex
 	passkeyChallenges  map[string]passkeyChallenge
+
+	wsTicketMu sync.Mutex
+	wsTickets  map[string]wsTicket
 
 	ipcTokenMu       sync.Mutex
 	ipcTokens        map[string]string
@@ -324,6 +344,36 @@ func New(opts Options) (*Server, error) {
 	}
 	allowedOrigins, allowedOriginPatterns := normalizeAllowedOrigins(rawOrigins)
 
+	rawTrustedProxies := opts.TrustedProxies
+	if rawTrustedProxies == nil {
+		rawTrustedProxies = opts.Bundle.Daemon.TrustedProxies
+	}
+	trustedProxies, err := parseTrustedProxies(rawTrustedProxies)
+	if err != nil {
+		return nil, err
+	}
+	listenAddr := strings.TrimSpace(opts.ListenAddr)
+	if listenAddr == "" {
+		listenAddr = strings.TrimSpace(opts.Bundle.Daemon.ListenAddr)
+	}
+	compatListenAddr := strings.TrimSpace(opts.CompatListenAddr)
+	if compatListenAddr == "" {
+		compatListenAddr = strings.TrimSpace(opts.Bundle.Daemon.CompatStatusListen)
+	}
+	var shareKey []byte
+	if len(opts.ShareSigningKey) > 0 {
+		shareKey = slices.Clone(opts.ShareSigningKey)
+	} else if opts.AuthToken != "" {
+		mac := hmac.New(sha256.New, []byte(opts.AuthToken))
+		mac.Write([]byte("ace-lab:share-link-signing-key:v1"))
+		shareKey = mac.Sum(nil)
+	} else {
+		shareKey = make([]byte, 32)
+		if _, rerr := rand.Read(shareKey); rerr != nil {
+			return nil, fmt.Errorf("server: generate share signing key: %w", rerr)
+		}
+	}
+
 	providers := make(map[string]WebhookProvider, len(opts.WebhookProviders)+1)
 	for name, prov := range opts.WebhookProviders {
 		k := strings.TrimSpace(name)
@@ -359,6 +409,10 @@ func New(opts Options) (*Server, error) {
 		authCookieName:        cookieName,
 		allowedOrigins:        allowedOrigins,
 		allowedOriginPatterns: allowedOriginPatterns,
+		listenAddr:            listenAddr,
+		compatListenAddr:      compatListenAddr,
+		trustedProxies:        trustedProxies,
+		shareSigningKey:       shareKey,
 		streamBufSize:         opts.StreamBufferSize,
 		streamWriteTimeout:    opts.StreamWriteTimeout,
 		onReplaySnapshot:      opts.OnReplaySnapshotTaken,
@@ -370,6 +424,7 @@ func New(opts Options) (*Server, error) {
 		webhookProviders:      providers,
 		stopTokens:            make(map[string]time.Time),
 		passkeyChallenges:     make(map[string]passkeyChallenge),
+		wsTickets:             make(map[string]wsTicket),
 		ipcTokens:             make(map[string]string),
 		mcpStates:             make(map[string]*mcp.SessionState),
 		stagedSkillsDirs:      make(map[string]string),
@@ -401,6 +456,7 @@ func New(opts Options) (*Server, error) {
 		s.stopCheckTimeout = opts.StopCheckTimeout
 	}
 	s.stopCheckFn = opts.StopCheckFn
+	s.worktreeIncludeFn = opts.WorktreeIncludeProvider
 	s.coord = newSessionCoordinator()
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
@@ -984,6 +1040,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/settings/credentials/{engineID}/test", s.handleTestEngineCredential)
 
 	s.registerSessionRoutes()
+	s.registerAuthAndShareRoutes()
 	s.registerProjectRoutes()
 	s.registerBlobRoutes()
 	s.registerFlowRoutes()
@@ -1012,18 +1069,211 @@ func (s *Server) registerCompatRoutes() {
 	})
 }
 
+func (s *Server) lookupSessionIDByIPCToken(token string) (string, bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", false
+	}
+	s.ipcTokenMu.Lock()
+	defer s.ipcTokenMu.Unlock()
+	for sid, tok := range s.ipcTokens {
+		if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(token)) == 1 {
+			return sid, true
+		}
+	}
+	return "", false
+}
+
+const maxIPCSessionIDTraverseDepth = 16
+
+var (
+	errIPCInvalidJSON = errors.New("invalid JSON in IPC request body")
+	errIPCNestingDeep = errors.New("IPC request body exceeds maximum JSON nesting depth")
+)
+
+func isIPCSessionIDKey(k string) bool {
+	return strings.EqualFold(k, "session_id") ||
+		strings.EqualFold(k, "sessionId") ||
+		strings.EqualFold(k, "conversation_id") ||
+		strings.EqualFold(k, "conversationId")
+}
+
+func scanIPCSessionIDToken(dec *json.Decoder, tok json.Token, depth int, out *[]string) error {
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	nextDepth := depth + 1
+	if nextDepth > maxIPCSessionIDTraverseDepth {
+		return errIPCNestingDeep
+	}
+	switch d {
+	case '{':
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errIPCInvalidJSON
+			}
+			valTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+			}
+			if isIPCSessionIDKey(key) {
+				if str, isStr := valTok.(string); isStr {
+					if trimmed := strings.TrimSpace(str); trimmed != "" {
+						*out = append(*out, trimmed)
+					}
+					continue
+				}
+			}
+			if err := scanIPCSessionIDToken(dec, valTok, nextDepth, out); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+		}
+		if endTok != json.Delim('}') {
+			return errIPCInvalidJSON
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			elemTok, err := dec.Token()
+			if err != nil {
+				return fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+			}
+			if err := scanIPCSessionIDToken(dec, elemTok, nextDepth, out); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+		}
+		if endTok != json.Delim(']') {
+			return errIPCInvalidJSON
+		}
+		return nil
+	default:
+		return errIPCInvalidJSON
+	}
+}
+
+func extractBodyIPCSessionIDs(body []byte) ([]string, error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+	}
+	var out []string
+	if err := scanIPCSessionIDToken(dec, tok, 0, &out); err != nil {
+		return nil, err
+	}
+	if extra, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", errIPCInvalidJSON, err)
+		}
+		return nil, fmt.Errorf("%w: unexpected trailing token %v", errIPCInvalidJSON, extra)
+	}
+	return out, nil
+}
+
+func (s *Server) ipcCandidateMatchesBoundSession(cand, boundSessionID string) bool {
+	if cand == "" || cand == boundSessionID {
+		return true
+	}
+	if s.acp != nil {
+		if resolved, ok := s.acp.ResolveACPSessionID(cand); ok && strings.TrimSpace(resolved) == boundSessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) wrapIPCSessionBinding(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headerSID, conflict := mcp.ExtractIPCSessionID(r)
+		if conflict {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
+			return
+		}
+		authHeader := r.Header.Get("Authorization")
+		token, hasBearer := strings.CutPrefix(authHeader, "Bearer ")
+		token = strings.TrimSpace(token)
+		if !hasBearer || token == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		boundSessionID, bound := s.lookupSessionIDByIPCToken(token)
+		if !bound && headerSID != "" && s.mcp != nil && s.mcp.Authenticate(headerSID, authHeader) == 0 {
+			boundSessionID = headerSID
+			bound = true
+		}
+		if !bound {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		if headerSID != "" && !s.ipcCandidateMatchesBoundSession(headerSID, boundSessionID) {
+			writeJSONError(w, http.StatusForbidden, "session_binding_mismatch", "IPC bearer token is bound to a different session")
+			return
+		}
+
+		if r.Body != nil {
+			limited := io.LimitReader(r.Body, mcp.MaxIPCBodyBytes+1)
+			bodyBytes, err := io.ReadAll(limited)
+			if cerr := r.Body.Close(); cerr != nil {
+				s.reportErr(cerr)
+			}
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", "failed to read IPC request body")
+				return
+			}
+			if int64(len(bodyBytes)) > mcp.MaxIPCBodyBytes {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+
+			cands, parseErr := extractBodyIPCSessionIDs(bodyBytes)
+			if parseErr != nil {
+				writeJSONError(w, http.StatusBadRequest, "bad_request", parseErr.Error())
+				return
+			}
+			for _, cand := range cands {
+				if !s.ipcCandidateMatchesBoundSession(cand, boundSessionID) {
+					writeJSONError(w, http.StatusForbidden, "session_binding_mismatch", "IPC request target session_id does not match bearer token session binding")
+					return
+				}
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) registerIPCRoutes() {
 	if s.mcp != nil && s.acp != nil {
 		baseMux := http.NewServeMux()
 		acp.RegisterIPCRoutes(baseMux, s.mcp, s.acp)
-		s.ipcMux.Handle("POST /internal/ipc/mcp", baseMux)
-		s.ipcMux.Handle("POST "+acp.PreToolUseIPCPath, baseMux)
-		s.ipcMux.Handle("POST "+acp.SteerDrainedIPCPath, baseMux)
+		s.ipcMux.Handle("POST /internal/ipc/mcp", s.wrapIPCSessionBinding(baseMux))
+		s.ipcMux.Handle("POST "+acp.PreToolUseIPCPath, s.wrapIPCSessionBinding(baseMux))
+		s.ipcMux.Handle("POST "+acp.SteerDrainedIPCPath, s.wrapIPCSessionBinding(baseMux))
 	} else if s.mcp != nil {
-		s.ipcMux.Handle("POST /internal/ipc/mcp", s.mcp.NewIPCHandler())
-		s.ipcMux.HandleFunc("POST "+acp.PreToolUseIPCPath, acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, func(string) (acp.PreToolUsePolicy, bool) {
+		s.ipcMux.Handle("POST /internal/ipc/mcp", s.wrapIPCSessionBinding(s.mcp.NewIPCHandler()))
+		s.ipcMux.Handle("POST "+acp.PreToolUseIPCPath, s.wrapIPCSessionBinding(acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, func(string) (acp.PreToolUsePolicy, bool) {
 			return acp.PreToolUsePolicy{}, false
-		}))
+		})))
 	} else {
 		unavailable := func(w http.ResponseWriter, _ *http.Request) {
 			writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "MCP server not configured")
@@ -1031,7 +1281,7 @@ func (s *Server) registerIPCRoutes() {
 		s.ipcMux.HandleFunc("POST /internal/ipc/mcp", unavailable)
 		s.ipcMux.HandleFunc("POST "+acp.PreToolUseIPCPath, unavailable)
 	}
-	s.ipcMux.HandleFunc("POST "+acp.StopCheckIPCPath, s.handleIPCStopCheck)
+	s.ipcMux.Handle("POST "+acp.StopCheckIPCPath, s.wrapIPCSessionBinding(http.HandlerFunc(s.handleIPCStopCheck)))
 	s.ipcMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", "IPC endpoint not found")
 	})

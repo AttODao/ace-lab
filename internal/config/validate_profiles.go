@@ -658,6 +658,9 @@ func mergeProfileChain(chain []RawModelBehaviorProfile) ModelBehaviorProfile {
 		if rp.MatchPatterns != nil {
 			out.MatchPatterns = append([]string{}, (*rp.MatchPatterns)...)
 		}
+		if rp.LazyMCPSchemas != nil {
+			out.LazyMCPSchemas = *rp.LazyMCPSchemas
+		}
 
 		out.PromptOverlay.StaticPrefixAddendum = mergeOverlayString(out.PromptOverlay.StaticPrefixAddendum, rp.PromptOverlay.StaticPrefixAddendum)
 		out.PromptOverlay.DynamicTailReanchor = mergeOverlayString(out.PromptOverlay.DynamicTailReanchor, rp.PromptOverlay.DynamicTailReanchor)

@@ -1484,8 +1484,9 @@ func (e *FlowEngine) allocateNodeWorktree(ctx context.Context, repoPath, project
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o700); err != nil {
 		return "", err
 	}
+	cleanCommon := filepath.Clean(common)
 	branch := "ace/flow-" + runID + "-" + nodeID
-	if err := gitlock.WithRepoRefLock(ctx, filepath.Clean(common), func() error {
+	if err := gitlock.WithRepoRefLock(ctx, cleanCommon, func() error {
 		check := exec.CommandContext(ctx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
 		check.Dir = repoPath
 		var add *exec.Cmd
@@ -1502,5 +1503,46 @@ func (e *FlowEngine) allocateNodeWorktree(ctx context.Context, repoPath, project
 	}); err != nil {
 		return "", err
 	}
+	if e.worktreeIncludeFn != nil {
+		incOpts, ierr := e.worktreeIncludeFn(projectID, repoPath, wtPath)
+		if ierr != nil {
+			cleanupErr := cleanupFailedFlowWorktree(ctx, repoPath, cleanCommon, wtPath)
+			return "", errors.Join(fmt.Errorf("flow: resolve worktreeinclude options for %s: %w", projectID, ierr), cleanupErr)
+		}
+		if incOpts != nil {
+			if _, aerr := ship.ApplyWorktreeInclude(ctx, repoPath, wtPath, *incOpts); aerr != nil {
+				cleanupErr := cleanupFailedFlowWorktree(ctx, repoPath, cleanCommon, wtPath)
+				return "", errors.Join(fmt.Errorf("flow: apply worktreeinclude for %s: %w", projectID, aerr), cleanupErr)
+			}
+		}
+	}
 	return wtPath, nil
+}
+
+const flowWorktreeCleanupTimeout = 15 * time.Second
+
+func cleanupFailedFlowWorktree(ctx context.Context, repoPath, gitCommonDir, wtPath string) error {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), flowWorktreeCleanupTimeout)
+	defer cancel()
+
+	return gitlock.WithRepoRefLock(cleanCtx, gitCommonDir, func() error {
+		var innerErr error
+		rm := exec.CommandContext(cleanCtx, "git", "worktree", "remove", "--force", wtPath)
+		rm.Dir = repoPath
+		if _, rerr := rm.CombinedOutput(); rerr != nil {
+			if rmErr := os.RemoveAll(wtPath); rmErr != nil {
+				innerErr = errors.Join(innerErr, fmt.Errorf("flow: rollback remove worktree dir %s: %w", wtPath, rmErr))
+			}
+			prune := exec.CommandContext(cleanCtx, "git", "worktree", "prune")
+			prune.Dir = repoPath
+			if pout, perr := prune.CombinedOutput(); perr != nil {
+				innerErr = errors.Join(innerErr, fmt.Errorf("flow: rollback worktree prune %s: %w: %s", wtPath, perr, strings.TrimSpace(string(pout))))
+			}
+		} else if _, serr := os.Lstat(wtPath); serr == nil {
+			if rmErr := os.RemoveAll(wtPath); rmErr != nil {
+				innerErr = errors.Join(innerErr, fmt.Errorf("flow: rollback remove leftover worktree dir %s: %w", wtPath, rmErr))
+			}
+		}
+		return innerErr
+	})
 }

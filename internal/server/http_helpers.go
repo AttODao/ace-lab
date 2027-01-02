@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -65,6 +67,114 @@ func normalizeAllowedOrigins(origins []string) (map[string]struct{}, []string) {
 	return allowed, patterns
 }
 
+func parseTrustedProxies(raw []string) ([]netip.Prefix, error) {
+	if raw == nil {
+		return []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.0/8"),
+			netip.MustParsePrefix("::1/128"),
+		}, nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "/") {
+			pfx, err := netip.ParsePrefix(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("server: invalid trusted proxy CIDR %q: %w", item, err)
+			}
+			if pfx.Addr().Is4In6() {
+				if pfx.Bits() < 96 {
+					return nil, fmt.Errorf("server: IPv4-mapped IPv6 trusted proxy CIDR %q must have prefix length >= 96", item)
+				}
+				unmapped := pfx.Addr().Unmap()
+				pfx = netip.PrefixFrom(unmapped, pfx.Bits()-96)
+			}
+			prefixes = append(prefixes, pfx.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("server: invalid trusted proxy IP %q: %w", item, err)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
+}
+
+func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
+	raw := strings.TrimSpace(remoteAddr)
+	if raw == "" {
+		return netip.Addr{}, false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func isLoopbackHost(hostPort string) bool {
+	raw := strings.TrimSpace(hostPort)
+	if raw == "" {
+		return false
+	}
+	host := raw
+	if h, _, err := net.SplitHostPort(raw); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Unmap().IsLoopback()
+}
+
+func (s *Server) isTrustedProxyRequest(r *http.Request) bool {
+	if r == nil || len(s.trustedProxies) == 0 {
+		return false
+	}
+	addr, ok := parseRemoteIP(r.RemoteAddr)
+	if !ok {
+		return false
+	}
+	for _, pfx := range s.trustedProxies {
+		if pfx.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) requestIsHTTPS(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isTrustedProxyRequest(r) {
+		return false
+	}
+	xfp := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if xfp == "" {
+		return false
+	}
+	if idx := strings.IndexByte(xfp, ','); idx >= 0 {
+		xfp = strings.TrimSpace(xfp[:idx])
+	}
+	return strings.EqualFold(xfp, "https")
+}
+
 func (s *Server) isConfiguredAllowedOrigin(origin string) bool {
 	if len(s.allowedOrigins) == 0 {
 		return false
@@ -82,11 +192,45 @@ func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
 	if !ok {
 		return false
 	}
-	if strings.EqualFold(host, reqHost) {
-		return true
+	if len(s.allowedOrigins) > 0 {
+		_, allowed := s.allowedOrigins[key]
+		return allowed
 	}
-	_, allowed := s.allowedOrigins[key]
-	return allowed
+	reqHost = strings.TrimSpace(reqHost)
+	if reqHost == "" || !strings.EqualFold(host, reqHost) {
+		return false
+	}
+	return isLoopbackHost(host)
+}
+
+func (s *Server) isAllowedOriginForRequest(origin string, r *http.Request) bool {
+	key, host, ok := normalizeOrigin(origin)
+	if !ok {
+		return false
+	}
+	if len(s.allowedOrigins) > 0 {
+		_, allowed := s.allowedOrigins[key]
+		return allowed
+	}
+	if r == nil {
+		return false
+	}
+	reqHost := strings.TrimSpace(r.Host)
+	if reqHost == "" || !strings.EqualFold(host, reqHost) {
+		return false
+	}
+	originScheme, _, hasSep := strings.Cut(key, "://")
+	if !hasSep {
+		return false
+	}
+	expectedScheme := "http"
+	if s.requestIsHTTPS(r) {
+		expectedScheme = "https"
+	}
+	if !strings.EqualFold(originScheme, expectedScheme) {
+		return false
+	}
+	return isLoopbackHost(host)
 }
 
 func isAuthBootstrapRequest(r *http.Request) bool {
@@ -105,26 +249,40 @@ func isAuthBootstrapRequest(r *http.Request) bool {
 	return false
 }
 
+func isPublicShareRequest(r *http.Request) bool {
+	return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/share/")
+}
+
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			if !s.isRegisteredWebhookRequest(r) {
 				origin := strings.TrimSpace(r.Header.Get("Origin"))
 				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-					if origin == "" || !s.isConfiguredAllowedOrigin(origin) {
-						writeJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
-						return
+					if !(isPublicShareRequest(r) && origin == "") {
+						if origin == "" || !s.isConfiguredAllowedOrigin(origin) {
+							writeJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
+							return
+						}
 					}
 				}
 				if origin != "" {
-					if !s.isAllowedOrigin(origin, r.Host) {
+					if !s.isAllowedOriginForRequest(origin, r) {
 						writeJSONError(w, http.StatusForbidden, "origin_rejected", "cross-origin request rejected")
 						return
 					}
 				}
-				if !isAuthBootstrapRequest(r) && s.authToken != "" && !s.verifyRequestAuth(r) {
-					writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid authentication token")
-					return
+				if !isAuthBootstrapRequest(r) && !isPublicShareRequest(r) {
+					principal, status, code, msg := s.authenticateRequest(r)
+					if status != 0 {
+						writeJSONError(w, status, code, msg)
+						return
+					}
+					if aStatus, aCode, aMsg := s.authorizePrincipalForRequest(principal, r); aStatus != 0 {
+						writeJSONError(w, aStatus, aCode, aMsg)
+						return
+					}
+					r = r.WithContext(withAuthPrincipal(r.Context(), principal))
 				}
 			}
 		}
@@ -142,7 +300,7 @@ func (s *Server) setAuthSessionCookie(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+		Secure:   s.requestIsHTTPS(r),
 	})
 }
 
@@ -193,7 +351,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+		Secure:   s.requestIsHTTPS(r),
 	})
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": s.authToken == "",
@@ -212,15 +370,14 @@ func (s *Server) isRegisteredWebhookRequest(r *http.Request) bool {
 	return registered
 }
 
+func hashTokenSHA256Hex(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Server) verifyRequestAuth(r *http.Request) bool {
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		tok := strings.TrimPrefix(auth, "Bearer ")
-		return subtle.ConstantTimeCompare([]byte(tok), []byte(s.authToken)) == 1
-	}
-	if c, err := r.Cookie(s.authCookieName); err == nil {
-		return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.authToken)) == 1
-	}
-	return false
+	principal, status, _, _ := s.authenticateRequest(r)
+	return status == 0 && principal != nil
 }
 
 type apiErrorEnvelope struct {

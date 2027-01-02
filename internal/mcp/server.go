@@ -523,6 +523,32 @@ func WithActivityHeartbeatInterval(d time.Duration) Option {
 	}
 }
 
+// WithLSPServers configures project-scoped on-demand stdio LSP language servers for post-edit diagnostics.
+func WithLSPServers(specs []LSPServerSpec) Option {
+	return func(s *Server) {
+		s.lspManager = nil
+		if len(specs) == 0 {
+			s.lspSpecs = nil
+			return
+		}
+		copied := make([]LSPServerSpec, len(specs))
+		for i, sp := range specs {
+			sp.Command = append([]string(nil), sp.Command...)
+			sp.Extensions = append([]string(nil), sp.Extensions...)
+			copied[i] = sp
+		}
+		s.lspSpecs = copied
+	}
+}
+
+// WithLSPManager attaches a pre-constructed LSPManager for post-edit diagnostics.
+func WithLSPManager(m *LSPManager) Option {
+	return func(s *Server) {
+		s.lspSpecs = nil
+		s.lspManager = m
+	}
+}
+
 // Server implements the built-in "ace" MCP tool server and authenticated IPC endpoint.
 type Server struct {
 	db                  *db.Store
@@ -555,6 +581,8 @@ type Server struct {
 	rgBinSet            bool
 	rtkBin              string
 	rtkBinSet           bool
+	lspSpecs            []LSPServerSpec
+	lspManager          *LSPManager
 
 	mu                        sync.RWMutex
 	swarmReviewPolicyProvider SwarmReviewPolicyProvider
@@ -578,7 +606,18 @@ func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, o
 			opt(s)
 		}
 	}
+	if s.lspManager == nil && len(s.lspSpecs) > 0 {
+		s.lspManager = NewLSPManager(s.lspSpecs, s.clock)
+	}
 	return s
+}
+
+// Close releases long-lived server resources including any active LSP server processes.
+func (s *Server) Close() error {
+	if s == nil || s.lspManager == nil {
+		return nil
+	}
+	return s.lspManager.Close()
 }
 
 // SetSwarmReviewPolicyProvider attaches or updates the Swarm review round policy resolver

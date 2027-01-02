@@ -8130,8 +8130,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	ctx := context.Background()
 
 	// --- 1. Fresh open reaches the current schema version and materializes the table plus both indexes. ---
-	if CurrentSchemaVersion != 14 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 14", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 15 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 15", CurrentSchemaVersion)
 	}
 	var (
 		maxVer   int
@@ -8141,8 +8141,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		`SELECT COALESCE(MAX(version), 0), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if maxVer != 14 || migCount != 14 {
-		t.Fatalf("schema_migrations = (max=%d, count=%d), want (14, 14)", maxVer, migCount)
+	if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+		t.Fatalf("schema_migrations = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 	}
 	var tableSQL string
 	if err := store.Reader().QueryRowContext(ctx,

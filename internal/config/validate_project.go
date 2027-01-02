@@ -3,8 +3,11 @@ package config
 import (
 	"fmt"
 	"math"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/AttODao/ace-lab/internal/glob"
 )
@@ -135,6 +138,109 @@ func ValidateProjectRepoConfig(cfg *ProjectRepoConfig) error {
 		}
 		if p.TimeoutSec <= 0 {
 			return fmt.Errorf("%w: post_apply_probes[%d].timeout_sec must be > 0, got %d", ErrInvalidConfig, i, p.TimeoutSec)
+		}
+	}
+	if err := validateLSPConfig("lsp", cfg.LSP); err != nil {
+		return err
+	}
+	if err := validateWorktreeInclude("worktree_include", cfg.WorktreeInclude); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateLSPConfig(scope string, servers map[string]LSPServerConfig) error {
+	if len(servers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(servers))
+	for name := range servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if name == "" || strings.TrimSpace(name) != name {
+			return fmt.Errorf("%w: %s server key %q must be non-empty without leading or trailing whitespace", ErrInvalidConfig, scope, name)
+		}
+		for _, r := range name {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: %s server key %q must not contain NUL or control characters", ErrInvalidConfig, scope, name)
+			}
+		}
+		srv := servers[name]
+		prefix := fmt.Sprintf("%s.%s", scope, name)
+		if len(srv.Command) == 0 || strings.TrimSpace(srv.Command[0]) == "" {
+			return fmt.Errorf("%w: %s.command[0] must be non-empty", ErrInvalidConfig, prefix)
+		}
+		for i, arg := range srv.Command {
+			for _, r := range arg {
+				if r == 0 || unicode.IsControl(r) {
+					return fmt.Errorf("%w: %s.command[%d] must not contain NUL or control characters", ErrInvalidConfig, prefix, i)
+				}
+			}
+		}
+		if len(srv.Extensions) == 0 {
+			return fmt.Errorf("%w: %s.extensions must be non-empty", ErrInvalidConfig, prefix)
+		}
+		for i, ext := range srv.Extensions {
+			if err := validateLSPExtension(ext); err != nil {
+				return fmt.Errorf("%w: %s.extensions[%d]: %v", ErrInvalidConfig, prefix, i, err)
+			}
+		}
+		if srv.IdleTimeoutS < 0 {
+			return fmt.Errorf("%w: %s.idle_timeout_s must be >= 0, got %d", ErrInvalidConfig, prefix, srv.IdleTimeoutS)
+		}
+		if srv.DiagTimeoutMS < 0 {
+			return fmt.Errorf("%w: %s.diag_timeout_ms must be >= 0, got %d", ErrInvalidConfig, prefix, srv.DiagTimeoutMS)
+		}
+	}
+	return nil
+}
+
+func validateLSPExtension(ext string) error {
+	if ext == "" || strings.TrimSpace(ext) != ext {
+		return fmt.Errorf("extension %q must be non-empty without surrounding whitespace", ext)
+	}
+	if !strings.HasPrefix(ext, ".") || len(ext) < 2 || strings.HasSuffix(ext, ".") {
+		return fmt.Errorf("extension %q must have form \".ext\"", ext)
+	}
+	if strings.Contains(ext, "..") || strings.ContainsAny(ext, "/\\*?[]") {
+		return fmt.Errorf("extension %q contains invalid path or glob characters", ext)
+	}
+	for _, r := range ext {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return fmt.Errorf("extension %q must not contain whitespace or control characters", ext)
+		}
+	}
+	return nil
+}
+
+func validateWorktreeInclude(scope string, patterns []string) error {
+	for i, raw := range patterns {
+		if raw == "" || strings.TrimSpace(raw) != raw {
+			return fmt.Errorf("%w: %s[%d] must be non-empty without leading or trailing whitespace", ErrInvalidConfig, scope, i)
+		}
+		for _, r := range raw {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: %s[%d] must not contain NUL or control characters", ErrInvalidConfig, scope, i)
+			}
+		}
+		if strings.ContainsRune(raw, '\\') {
+			return fmt.Errorf("%w: %s[%d] %q must use '/' separators without backslashes", ErrInvalidConfig, scope, i, raw)
+		}
+		if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "~") || filepath.IsAbs(raw) || (len(raw) >= 2 && raw[1] == ':') {
+			return fmt.Errorf("%w: %s[%d] %q must be a worktree-relative path or glob", ErrInvalidConfig, scope, i, raw)
+		}
+		if raw == "." {
+			return fmt.Errorf("%w: %s[%d] %q must not target the repository root", ErrInvalidConfig, scope, i, raw)
+		}
+		for _, seg := range strings.Split(raw, "/") {
+			if seg == ".." {
+				return fmt.Errorf("%w: %s[%d] %q must not contain parent-directory traversal ('..')", ErrInvalidConfig, scope, i, raw)
+			}
+		}
+		if err := glob.ValidateGlob(raw); err != nil {
+			return fmt.Errorf("%w: %s[%d] %q: %v", ErrInvalidConfig, scope, i, raw, err)
 		}
 	}
 	return nil

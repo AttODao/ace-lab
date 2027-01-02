@@ -490,6 +490,27 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	if len(req.Lenses)+anchorCount > effectiveMaxCap {
 		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(req.Lenses)+anchorCount, len(req.Lenses), anchorCount, effectiveMaxCap)
 	}
+	if len(req.WorkerExtras)+anchorCount > effectiveMaxCap {
+		return mcp.SwarmRunInfo{}, fmt.Errorf("%w: total workers %d (%d worker_extras + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(req.WorkerExtras)+anchorCount, len(req.WorkerExtras), anchorCount, effectiveMaxCap)
+	}
+	if len(req.WorkerExtras) > 0 {
+		seenExtraIDs := make(map[string]bool, len(req.WorkerExtras))
+		for _, we := range req.WorkerExtras {
+			id := strings.TrimSpace(we.ID)
+			if id == "" {
+				continue
+			}
+			if seenExtraIDs[id] {
+				return mcp.SwarmRunInfo{}, fmt.Errorf("%w: duplicate worker_extras id %q", ErrSwarmInvalidSpec, id)
+			}
+			seenExtraIDs[id] = true
+		}
+		if req.Anchor != nil {
+			if aid := strings.TrimSpace(req.Anchor.ID); aid != "" && seenExtraIDs[aid] {
+				return mcp.SwarmRunInfo{}, fmt.Errorf("%w: anchor id %q duplicates a worker_extras id", ErrSwarmInvalidSpec, aid)
+			}
+		}
+	}
 
 	memberTimeout := time.Duration(0)
 	switch {
@@ -547,7 +568,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 	lang := resolveSwarmLanguage(userSettings, title, goal)
 
 	defaultLensWorkerCap := 0
-	if req.WorkerCount == nil && len(req.Lenses) == 0 && e.childSlotCapacity != nil &&
+	if req.WorkerCount == nil && len(req.Lenses) == 0 && len(req.WorkerExtras) == 0 && e.childSlotCapacity != nil &&
 		e.defaultLensUsesACPStdio(kind, isReview, hasPreset, presetCfg) {
 		avail := e.childSlotCapacity()
 		if includeAnchor && e.anchorUsesACPStdio(kind, isReview, hasPreset, presetCfg, req.Anchor) && avail > 0 {
@@ -569,7 +590,7 @@ func (e *SwarmEngine) StartRun(ctx context.Context, req mcp.SwarmStartRequest) (
 		defaultLensWorkerCap = avail
 	}
 	lensPlans, anchorPlan, err := e.resolveMemberPlans(
-		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps, lang, defaultLensWorkerCap,
+		ctx, kind, isReview, hasPreset, presetCfg, req.WorkerCount, req.Lenses, req.WorkerExtras, includeAnchor, req.Anchor, effectiveMaxCap, defaultMaxSteps, lang, defaultLensWorkerCap,
 	)
 	if err != nil {
 		return mcp.SwarmRunInfo{}, err
@@ -897,6 +918,7 @@ func (e *SwarmEngine) resolveMemberPlans(
 	presetCfg config.SwarmPresetConfig,
 	workerCount *int,
 	reqLenses []mcp.SwarmLensSpec,
+	reqWorkerExtras []mcp.SwarmWorkerExtra,
 	includeAnchor bool,
 	reqAnchor *mcp.SwarmLensSpec,
 	effectiveMaxCap int,
@@ -917,10 +939,32 @@ func (e *SwarmEngine) resolveMemberPlans(
 	// rawFromPreset records, per raw lens entry, whether it was built from a preset
 	// member template (presetCfg.Lenses) rather than supplied by the caller or
 	// synthesized as a default.
-	rawFromPreset := make([]bool, 0, len(reqLenses))
+	rawFromPreset := make([]bool, 0, len(reqLenses)+len(reqWorkerExtras))
 	addRawLens := func(spec mcp.SwarmLensSpec, fromPreset bool) {
 		rawLenses = append(rawLenses, spec)
 		rawFromPreset = append(rawFromPreset, fromPreset)
+	}
+	applyWorkerCountAdjust := func() error {
+		if workerCount == nil {
+			return nil
+		}
+		if *workerCount > maxLenses {
+			return fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, *workerCount+anchorCount, *workerCount, anchorCount, effectiveMaxCap)
+		}
+		if *workerCount < len(rawLenses) {
+			rawLenses = rawLenses[:*workerCount]
+			rawFromPreset = rawFromPreset[:*workerCount]
+		} else if *workerCount > len(rawLenses) {
+			for len(rawLenses) < *workerCount {
+				idx := len(rawLenses)
+				if hasPreset && idx < len(presetCfg.Lenses) {
+					addRawLens(templateToLensSpec(presetCfg.Lenses[idx]), true)
+				} else {
+					addRawLens(mcp.SwarmLensSpec{Role: defaultLensRole(kind)}, false)
+				}
+			}
+		}
+		return nil
 	}
 	if len(reqLenses) > 0 {
 		if len(reqLenses) > maxLenses {
@@ -929,23 +973,113 @@ func (e *SwarmEngine) resolveMemberPlans(
 		for _, s := range reqLenses {
 			addRawLens(s, false)
 		}
-		if workerCount != nil {
-			if *workerCount > maxLenses {
-				return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, *workerCount+anchorCount, *workerCount, anchorCount, effectiveMaxCap)
-			}
-			if *workerCount < len(rawLenses) {
-				rawLenses = rawLenses[:*workerCount]
-				rawFromPreset = rawFromPreset[:*workerCount]
-			} else if *workerCount > len(rawLenses) {
-				for len(rawLenses) < *workerCount {
-					idx := len(rawLenses)
-					if hasPreset && idx < len(presetCfg.Lenses) {
-						addRawLens(templateToLensSpec(presetCfg.Lenses[idx]), true)
-					} else {
-						addRawLens(mcp.SwarmLensSpec{Role: defaultLensRole(kind)}, false)
+		for i, we := range reqWorkerExtras {
+			weID := strings.TrimSpace(we.ID)
+			weTitle := strings.TrimSpace(we.Title)
+			weRole := strings.TrimSpace(we.Role)
+			weExtra := strings.TrimSpace(we.Extra)
+			matchIdx := -1
+			if weID != "" {
+				for j := range rawLenses {
+					if strings.TrimSpace(rawLenses[j].ID) == weID {
+						matchIdx = j
+						break
 					}
 				}
+			} else if i < len(reqLenses) {
+				matchIdx = i
 			}
+			if matchIdx >= 0 {
+				if weTitle != "" {
+					rawLenses[matchIdx].Title = weTitle
+				}
+				if weRole != "" {
+					rawLenses[matchIdx].Role = weRole
+				}
+				if weExtra != "" {
+					rawLenses[matchIdx].Extra = MergePromptFocusWithExtra(rawLenses[matchIdx].Extra, weExtra)
+				}
+			} else {
+				addRawLens(mcp.SwarmLensSpec{
+					ID:    weID,
+					Title: weTitle,
+					Role:  weRole,
+					Extra: weExtra,
+				}, false)
+			}
+		}
+		if len(rawLenses) > maxLenses {
+			return nil, nil, fmt.Errorf("%w: total workers %d (%d lenses + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(rawLenses)+anchorCount, len(rawLenses), anchorCount, effectiveMaxCap)
+		}
+		if err := applyWorkerCountAdjust(); err != nil {
+			return nil, nil, err
+		}
+	} else if len(reqWorkerExtras) > 0 {
+		if len(reqWorkerExtras) > maxLenses {
+			return nil, nil, fmt.Errorf("%w: total workers %d (%d worker_extras + %d anchor) exceeds cap %d", ErrSwarmCapExceeded, len(reqWorkerExtras)+anchorCount, len(reqWorkerExtras), anchorCount, effectiveMaxCap)
+		}
+		explicitExtraIDs := make(map[string]bool, len(reqWorkerExtras))
+		for _, we := range reqWorkerExtras {
+			if id := strings.TrimSpace(we.ID); id != "" {
+				explicitExtraIDs[id] = true
+			}
+		}
+		usedPresetIDs := make(map[string]bool, len(reqWorkerExtras))
+		for i, we := range reqWorkerExtras {
+			weID := strings.TrimSpace(we.ID)
+			weTitle := strings.TrimSpace(we.Title)
+			weRole := strings.TrimSpace(we.Role)
+			weExtra := strings.TrimSpace(we.Extra)
+			var spec mcp.SwarmLensSpec
+			fromPreset := false
+			if hasPreset && len(presetCfg.Lenses) > 0 {
+				matchedPreset := false
+				if weID != "" {
+					for _, tmpl := range presetCfg.Lenses {
+						if strings.TrimSpace(tmpl.ID) == weID {
+							spec = templateToLensSpec(tmpl)
+							fromPreset = true
+							matchedPreset = true
+							break
+						}
+					}
+				}
+				if !matchedPreset {
+					if i < len(presetCfg.Lenses) {
+						spec = templateToLensSpec(presetCfg.Lenses[i])
+					} else {
+						spec = templateToLensSpec(presetCfg.Lenses[i%len(presetCfg.Lenses)])
+						spec.ID = ""
+						spec.Title = ""
+					}
+					if spec.ID != "" && (explicitExtraIDs[spec.ID] || usedPresetIDs[spec.ID]) {
+						spec.ID = ""
+						spec.Title = ""
+					}
+					fromPreset = true
+				}
+			} else {
+				spec = mcp.SwarmLensSpec{Role: defaultLensRole(kind)}
+			}
+			if weID != "" {
+				spec.ID = weID
+			}
+			if spec.ID != "" {
+				usedPresetIDs[spec.ID] = true
+			}
+			if weTitle != "" {
+				spec.Title = weTitle
+			}
+			if weRole != "" {
+				spec.Role = weRole
+			}
+			if weExtra != "" {
+				spec.Extra = MergePromptFocusWithExtra(spec.Extra, weExtra)
+			}
+			addRawLens(spec, fromPreset)
+		}
+		if err := applyWorkerCountAdjust(); err != nil {
+			return nil, nil, err
 		}
 	} else {
 		targetCount := 0
@@ -1110,6 +1244,9 @@ func overlayLensSpec(base, ov mcp.SwarmLensSpec) mcp.SwarmLensSpec {
 	if s := strings.TrimSpace(ov.PromptFocus); s != "" {
 		out.PromptFocus = s
 	}
+	if s := strings.TrimSpace(ov.Extra); s != "" {
+		out.Extra = MergePromptFocusWithExtra(out.Extra, s)
+	}
 	if ov.MaxToolSteps > 0 {
 		out.MaxToolSteps = ov.MaxToolSteps
 	}
@@ -1235,6 +1372,9 @@ func (e *SwarmEngine) inheritPresetLensDefaults(spec mcp.SwarmLensSpec, tmpl con
 }
 
 func (e *SwarmEngine) resolveSingleMember(spec mcp.SwarmLensSpec, roleKind, kind string, isReview bool, defaultMaxSteps int, explicit specExplicit) (resolvedMemberPlan, error) {
+	spec.PromptFocus = MergePromptFocusWithExtra(spec.PromptFocus, spec.Extra)
+	spec.Extra = ""
+
 	roleID, rb, hasBinding := e.lookupRoleBinding(spec.Role, roleKind, kind)
 	if strings.TrimSpace(spec.Role) != "" && !hasBinding && strings.TrimSpace(spec.Engine) == "" && strings.TrimSpace(spec.Model) == "" {
 		return resolvedMemberPlan{}, fmt.Errorf("%w: unknown role %q", ErrSwarmInvalidSpec, spec.Role)

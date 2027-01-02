@@ -11,17 +11,37 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/gitlock"
 )
 
+const promotedWorktreeCleanupTimeout = 15 * time.Second
+
+// PromotedWorktreePath returns the canonical managed worktree path for a promoted
+// session, sanitizing projectID and sessionID with the same ref-segment rules used
+// by PreparePromotedWorktreeWithOptions.
+func PromotedWorktreePath(worktreesRoot, projectID, sessionID string) string {
+	return filepath.Join(worktreesRoot, sanitizeRefSegment(projectID), sanitizeRefSegment(sessionID))
+}
+
+// PromoteOptions configures optional behaviors during PreparePromotedWorktreeWithOptions.
+type PromoteOptions struct {
+	WorktreeInclude *WorktreeIncludeOptions
+}
+
 // PromotedWorktreeResult reports the created worktree, branch, imported regular files,
-// and symlinks/non-regular entries skipped safely via os.Lstat.
+// policy-guarded worktreeinclude files, and entries skipped safely via os.Lstat or PathAuthorizer.
 type PromotedWorktreeResult struct {
-	WorktreePath    string
-	Branch          string
-	ImportedFiles   []string
-	SkippedSymlinks []string
+	WorktreePath         string
+	Branch               string
+	ImportedFiles        []string
+	CopiedFiles          []string
+	SkippedSymlinks      []string
+	SkippedDenied        []string
+	SkippedOversized     []string
+	SkippedNonRegular    []string
+	WorktreeIncludeBytes int64
 }
 
 // PreparePromotedWorktree creates branch ace/<sessionID> worktree under WithRepoRefLock
@@ -31,14 +51,24 @@ func PreparePromotedWorktree(
 	ctx context.Context,
 	repoRoot, worktreesRoot, projectID, sessionID, scratchDir string,
 ) (PromotedWorktreeResult, error) {
+	return PreparePromotedWorktreeWithOptions(ctx, repoRoot, worktreesRoot, projectID, sessionID, scratchDir, PromoteOptions{})
+}
+
+// PreparePromotedWorktreeWithOptions creates branch ace/<sessionID> worktree under
+// WithRepoRefLock, optionally applies policy-guarded .worktreeinclude file copies, and
+// copies regular files from scratchDir into <worktree>/.ace-scratch-imported/.
+func PreparePromotedWorktreeWithOptions(
+	ctx context.Context,
+	repoRoot, worktreesRoot, projectID, sessionID, scratchDir string,
+	opts PromoteOptions,
+) (PromotedWorktreeResult, error) {
 	if strings.TrimSpace(repoRoot) == "" || strings.TrimSpace(worktreesRoot) == "" ||
 		strings.TrimSpace(projectID) == "" || strings.TrimSpace(sessionID) == "" {
 		return PromotedWorktreeResult{}, errors.New("ship: repoRoot, worktreesRoot, projectID, and sessionID are required")
 	}
-	safeProj := sanitizeRefSegment(projectID)
 	safeSID := sanitizeRefSegment(sessionID)
 	branch := "ace/" + safeSID
-	worktreePath := filepath.Join(worktreesRoot, safeProj, safeSID)
+	worktreePath := PromotedWorktreePath(worktreesRoot, projectID, sessionID)
 
 	gitCommonDir, err := resolveGitCommonDir(ctx, repoRoot)
 	if err != nil {
@@ -55,17 +85,37 @@ func PreparePromotedWorktree(
 	}
 
 	res := PromotedWorktreeResult{
-		WorktreePath:    worktreePath,
-		Branch:          branch,
-		ImportedFiles:   []string{},
-		SkippedSymlinks: []string{},
+		WorktreePath:      worktreePath,
+		Branch:            branch,
+		ImportedFiles:     []string{},
+		CopiedFiles:       []string{},
+		SkippedSymlinks:   []string{},
+		SkippedDenied:     []string{},
+		SkippedOversized:  []string{},
+		SkippedNonRegular: []string{},
+	}
+
+	if opts.WorktreeInclude != nil {
+		incRes, ierr := ApplyWorktreeInclude(ctx, repoRoot, worktreePath, *opts.WorktreeInclude)
+		if ierr != nil {
+			rollbackErr := rollbackPromotedWorktree(ctx, repoRoot, gitCommonDir, worktreePath, branch)
+			return PromotedWorktreeResult{}, errors.Join(ierr, rollbackErr)
+		}
+		res.CopiedFiles = incRes.CopiedFiles
+		res.SkippedSymlinks = append(res.SkippedSymlinks, incRes.SkippedSymlinks...)
+		res.SkippedDenied = incRes.SkippedDenied
+		res.SkippedOversized = incRes.SkippedOversized
+		res.SkippedNonRegular = incRes.SkippedNonRegular
+		res.WorktreeIncludeBytes = incRes.TotalBytes
 	}
 
 	if strings.TrimSpace(scratchDir) == "" {
+		sort.Strings(res.SkippedSymlinks)
 		return res, nil
 	}
 	scratchInfo, lerr := os.Lstat(scratchDir)
 	if errors.Is(lerr, os.ErrNotExist) {
+		sort.Strings(res.SkippedSymlinks)
 		return res, nil
 	}
 	if lerr != nil {
@@ -73,6 +123,7 @@ func PreparePromotedWorktree(
 	}
 	if scratchInfo.Mode()&os.ModeSymlink != 0 || !scratchInfo.IsDir() {
 		res.SkippedSymlinks = append(res.SkippedSymlinks, ".")
+		sort.Strings(res.SkippedSymlinks)
 		return res, nil
 	}
 
@@ -139,6 +190,35 @@ func PreparePromotedWorktree(
 	sort.Strings(res.ImportedFiles)
 	sort.Strings(res.SkippedSymlinks)
 	return res, nil
+}
+
+func rollbackPromotedWorktree(ctx context.Context, repoRoot, gitCommonDir, worktreePath, branch string) error {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), promotedWorktreeCleanupTimeout)
+	defer cancel()
+
+	var rollbackErr error
+	if err := gitlock.WithRepoRefLock(cleanCtx, gitCommonDir, func() error {
+		var innerErr error
+		if _, rerr := runGit(cleanCtx, repoRoot, nil, "worktree", "remove", "--force", worktreePath); rerr != nil {
+			if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
+				innerErr = errors.Join(innerErr, fmt.Errorf("ship: rollback remove worktree dir %s: %w", worktreePath, rmErr))
+			}
+			if _, perr := runGit(cleanCtx, repoRoot, nil, "worktree", "prune"); perr != nil {
+				innerErr = errors.Join(innerErr, fmt.Errorf("ship: rollback worktree prune: %w", perr))
+			}
+		} else if _, serr := os.Lstat(worktreePath); serr == nil {
+			if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
+				innerErr = errors.Join(innerErr, fmt.Errorf("ship: rollback remove leftover worktree dir %s: %w", worktreePath, rmErr))
+			}
+		}
+		if _, berr := runGit(cleanCtx, repoRoot, nil, "branch", "-D", branch); berr != nil {
+			innerErr = errors.Join(innerErr, fmt.Errorf("ship: rollback delete branch %s: %w", branch, berr))
+		}
+		return innerErr
+	}); err != nil {
+		rollbackErr = err
+	}
+	return rollbackErr
 }
 
 func copyRegularFileNoFollow(src, dst string, mode fs.FileMode) (retErr error) {

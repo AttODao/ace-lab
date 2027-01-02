@@ -82,6 +82,7 @@ type DaemonConfig struct {
 	GraceSeconds              int                  `toml:"grace_seconds"`
 	AuthTokenFile             string               `toml:"auth_token_file"`
 	AllowedOrigins            []string             `toml:"allowed_origins"`
+	TrustedProxies            []string             `toml:"trusted_proxies" json:"trusted_proxies,omitempty"`
 	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
 	OwnerProfileFile          string               `toml:"owner_profile_file" json:"owner_profile_file,omitempty"`
@@ -168,16 +169,26 @@ type ScheduledJobRunRecord struct {
 	OutputExcerpt string `json:"output_excerpt,omitempty"`
 }
 
+// LSPServerConfig configures a Language Server Protocol server for a project.
+type LSPServerConfig struct {
+	Command       []string `toml:"command" json:"command,omitempty"`
+	Extensions    []string `toml:"extensions" json:"extensions,omitempty"`
+	IdleTimeoutS  int      `toml:"idle_timeout_s" json:"idle_timeout_s,omitempty"`
+	DiagTimeoutMS int      `toml:"diag_timeout_ms" json:"diag_timeout_ms,omitempty"`
+}
+
 // ProjectConfig declares a managed project repository in config.toml.
 type ProjectConfig struct {
-	ID             string   `toml:"id"`
-	Monogram       string   `toml:"monogram"`
-	CategoryGlyph  string   `toml:"category_glyph"`
-	DisplayName    string   `toml:"display_name"`
-	RootPath       string   `toml:"root_path"`
-	CapabilityTags []string `toml:"capability_tags"`
-	AccentToken    string   `toml:"accent_token"`
-	PinnedRank     *int     `toml:"pinned_rank"`
+	ID              string                     `toml:"id"`
+	Monogram        string                     `toml:"monogram"`
+	CategoryGlyph   string                     `toml:"category_glyph"`
+	DisplayName     string                     `toml:"display_name"`
+	RootPath        string                     `toml:"root_path"`
+	CapabilityTags  []string                   `toml:"capability_tags"`
+	AccentToken     string                     `toml:"accent_token"`
+	PinnedRank      *int                       `toml:"pinned_rank"`
+	LSP             map[string]LSPServerConfig `toml:"lsp" json:"lsp,omitempty"`
+	WorktreeInclude []string                   `toml:"worktree_include" json:"worktree_include,omitempty"`
 
 	PlanSwarmReviewRounds *int `toml:"plan_swarm_review_rounds" json:"plan_swarm_review_rounds,omitempty"`
 	ImplSwarmReviewRounds *int `toml:"impl_swarm_review_rounds" json:"impl_swarm_review_rounds,omitempty"`
@@ -870,6 +881,7 @@ type ModelBehaviorProfile struct {
 	ProfileID         string                  `toml:"profile_id" json:"profile_id"`
 	Inherits          string                  `toml:"inherits" json:"inherits"`
 	MatchPatterns     []string                `toml:"match_patterns" json:"match_patterns"`
+	LazyMCPSchemas    bool                    `toml:"lazy_mcp_schemas" json:"lazy_mcp_schemas,omitempty"`
 	PromptOverlay     PromptOverlayConfig     `toml:"prompt_overlay" json:"prompt_overlay"`
 	EditStrategy      EditStrategyConfig      `toml:"edit_strategy" json:"edit_strategy"`
 	ToolPreset        ToolPresetConfig        `toml:"tool_preset" json:"tool_preset"`
@@ -885,6 +897,7 @@ type RawModelBehaviorProfile struct {
 	ProfileID         *string                    `toml:"profile_id"`
 	Inherits          *string                    `toml:"inherits"`
 	MatchPatterns     *[]string                  `toml:"match_patterns"`
+	LazyMCPSchemas    *bool                      `toml:"lazy_mcp_schemas"`
 	PromptOverlay     rawPromptOverlayConfig     `toml:"prompt_overlay"`
 	EditStrategy      rawEditStrategyConfig      `toml:"edit_strategy"`
 	ToolPreset        rawToolPresetConfig        `toml:"tool_preset"`
@@ -941,6 +954,10 @@ type ProjectRepoConfig struct {
 	Gates           []GateSpec           `toml:"gates"`
 	VisualChecks    []VisualCheckSpec    `toml:"visual_checks"`
 	PostApplyProbes []PostApplyProbeSpec `toml:"post_apply_probes"`
+	// LSP is parsed and schema-validated for compatibility only; the daemon never executes
+	// commands from untrusted repo-local .ace/project.toml (use ProjectConfig.LSP in config.toml).
+	LSP             map[string]LSPServerConfig `toml:"lsp" json:"lsp,omitempty"`
+	WorktreeInclude []string                   `toml:"worktree_include" json:"worktree_include,omitempty"`
 }
 
 // RepoPolicyConfig configures repository-level verification policy.

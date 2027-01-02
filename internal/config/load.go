@@ -423,6 +423,7 @@ type rawDaemonConfig struct {
 	GraceSeconds              *int                 `toml:"grace_seconds"`
 	AuthTokenFile             string               `toml:"auth_token_file"`
 	AllowedOrigins            []string             `toml:"allowed_origins"`
+	TrustedProxies            []string             `toml:"trusted_proxies"`
 	ForgejoWebhookSecretFile  string               `toml:"forgejo_webhook_secret_file"`
 	ForgejoReproCommand       []string             `toml:"forgejo_repro_command"`
 	OwnerProfileFile          string               `toml:"owner_profile_file"`
@@ -892,6 +893,14 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		SentinelUnixSocket: r.Execution.Sandbox.SentinelUnixSocket,
 	}
 
+	var trustedProxies []string
+	if meta.IsDefined("trusted_proxies") || r.TrustedProxies != nil {
+		trustedProxies = make([]string, len(r.TrustedProxies))
+		copy(trustedProxies, r.TrustedProxies)
+	} else {
+		trustedProxies = []string{"127.0.0.0/8", "::1/128"}
+	}
+
 	return DaemonConfig{
 		ListenAddr:                listenAddr,
 		CompatStatusListen:        r.CompatStatusListen,
@@ -906,6 +915,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		GraceSeconds:              intOr(r.GraceSeconds, 30),
 		AuthTokenFile:             r.AuthTokenFile,
 		AllowedOrigins:            append([]string(nil), r.AllowedOrigins...),
+		TrustedProxies:            trustedProxies,
 		ForgejoWebhookSecretFile:  r.ForgejoWebhookSecretFile,
 		ForgejoReproCommand:       append([]string(nil), r.ForgejoReproCommand...),
 		OwnerProfileFile:          r.OwnerProfileFile,

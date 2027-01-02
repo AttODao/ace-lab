@@ -981,6 +981,126 @@ func TestShipPreparePromotedWorktreeScratchImportAndSymlinkSafety(t *testing.T) 
 	if _, err := PreparePromotedWorktree(ctx, symRepo, worktreesRoot, "pf", "sess-sym-fail", scratchDir); !errors.Is(err, ErrUnsafePath) {
 		t.Fatalf("expected ErrUnsafePath when %s is symlink, got %v", ScratchImportDirName, err)
 	}
+
+	// Verify legacy PreparePromotedWorktree leaves worktreeinclude slices initialized and empty.
+	if len(res.CopiedFiles) != 0 || len(res.SkippedDenied) != 0 || len(res.SkippedOversized) != 0 || len(res.SkippedNonRegular) != 0 || res.WorktreeIncludeBytes != 0 {
+		t.Fatalf("legacy PreparePromotedWorktree should not copy worktreeinclude files: %+v", res)
+	}
+}
+
+func TestShipPromotedWorktreePathCanonicalSanitization(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	repoDir := filepath.Join(base, "repo-path")
+	initTestRepo(t, repoDir)
+	wtRoot := filepath.Join(base, "data", "worktrees")
+
+	cases := []struct {
+		projectID string
+		sessionID string
+		wantProj  string
+		wantSID   string
+	}{
+		{"pf", "sess-1", "pf", "sess-1"},
+		{"proj/a:b", "sess/1?x", "proj_a_b", "sess_1_x"},
+		{"..", ".", "default", "default"},
+		{"", "ok_id", "default", "ok_id"},
+	}
+	for _, tc := range cases {
+		got := PromotedWorktreePath(wtRoot, tc.projectID, tc.sessionID)
+		want := filepath.Join(wtRoot, tc.wantProj, tc.wantSID)
+		if got != want {
+			t.Fatalf("PromotedWorktreePath(%q, %q) = %q, want %q", tc.projectID, tc.sessionID, got, want)
+		}
+	}
+
+	// Verify PreparePromotedWorktreeWithOptions creates the exact path returned by PromotedWorktreePath.
+	wantWT := PromotedWorktreePath(wtRoot, "proj/x", "sess/y")
+	res, err := PreparePromotedWorktreeWithOptions(ctx, repoDir, wtRoot, "proj/x", "sess/y", "", PromoteOptions{})
+	if err != nil {
+		t.Fatalf("PreparePromotedWorktreeWithOptions: %v", err)
+	}
+	if res.WorktreePath != wantWT {
+		t.Fatalf("WorktreePath = %q, want PromotedWorktreePath %q", res.WorktreePath, wantWT)
+	}
+	if res.Branch != "ace/sess_y" {
+		t.Fatalf("Branch = %q, want ace/sess_y", res.Branch)
+	}
+}
+
+func TestShipPreparePromotedWorktreeRollbackOnWorktreeIncludeFailure(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+
+	repoDir := filepath.Join(base, "repo-rollback")
+	initTestRepo(t, repoDir)
+	writeFile(t, filepath.Join(repoDir, ".gitignore"), ".env.local\nsecond.env\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, ".worktreeinclude"), "*.env*\n", 0o644)
+	runTestGit(t, repoDir, "add", ".gitignore", ".worktreeinclude")
+	runTestGit(t, repoDir, "commit", "-m", "add worktreeinclude")
+	writeFile(t, filepath.Join(repoDir, ".env.local"), "A=1\n", 0o600)
+	writeFile(t, filepath.Join(repoDir, "second.env"), "B=2\n", 0o600)
+
+	worktreesRoot := filepath.Join(base, "data", "worktrees")
+
+	assertRolledBack := func(t *testing.T, projectID, sessionID string) {
+		t.Helper()
+		wtPath := PromotedWorktreePath(worktreesRoot, projectID, sessionID)
+		if _, err := os.Lstat(wtPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("worktree dir %s leaked after rollback: lstat err=%v", wtPath, err)
+		}
+		branch := "ace/" + sanitizeRefSegment(sessionID)
+		if got := runTestGit(t, repoDir, "branch", "--list", branch); got != "" {
+			t.Fatalf("branch %s leaked after rollback: git branch --list=%q", branch, got)
+		}
+		wtList := runTestGit(t, repoDir, "worktree", "list", "--porcelain")
+		if strings.Contains(wtList, wtPath) {
+			t.Fatalf("worktree %s still registered in git worktree list:\n%s", wtPath, wtList)
+		}
+	}
+
+	t.Run("nil_authorizer_rolls_back_worktree_and_branch", func(t *testing.T) {
+		_, err := PreparePromotedWorktreeWithOptions(
+			ctx, repoDir, worktreesRoot, "proj-rb", "sess-rb-nil", "",
+			PromoteOptions{WorktreeInclude: &WorktreeIncludeOptions{Authorizer: nil}},
+		)
+		if !errors.Is(err, ErrWorktreeIncludeNilAuthorizer) {
+			t.Fatalf("err = %v, want ErrWorktreeIncludeNilAuthorizer", err)
+		}
+		assertRolledBack(t, "proj-rb", "sess-rb-nil")
+	})
+
+	t.Run("invalid_extra_pattern_rolls_back_worktree_and_branch", func(t *testing.T) {
+		_, err := PreparePromotedWorktreeWithOptions(
+			ctx, repoDir, worktreesRoot, "proj-rb", "sess-rb-badpat", "",
+			PromoteOptions{WorktreeInclude: &WorktreeIncludeOptions{
+				ExtraPatterns: []string{"../escape.env"},
+				Authorizer:    func(string) error { return nil },
+			}},
+		)
+		if !errors.Is(err, ErrInvalidWorktreeIncludePattern) {
+			t.Fatalf("err = %v, want ErrInvalidWorktreeIncludePattern", err)
+		}
+		assertRolledBack(t, "proj-rb", "sess-rb-badpat")
+	})
+
+	t.Run("canceled_ctx_mid_apply_still_rolls_back_worktree_and_branch", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		_, err := PreparePromotedWorktreeWithOptions(
+			cancelCtx, repoDir, worktreesRoot, "proj-rb", "sess-rb-cancel", "",
+			PromoteOptions{WorktreeInclude: &WorktreeIncludeOptions{
+				Authorizer: func(string) error {
+					cancel()
+					return nil
+				},
+			}},
+		)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		assertRolledBack(t, "proj-rb", "sess-rb-cancel")
+	})
 }
 
 func TestShipRewindBothDeletesAbandonedEventsAndCodeOnlyRetainsAll(t *testing.T) {

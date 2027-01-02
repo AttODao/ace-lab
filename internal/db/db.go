@@ -56,6 +56,10 @@ var (
 	ErrToolMacroNotFound        = errors.New("db: tool macro not found")
 	ErrInvalidToolMacro         = errors.New("db: invalid tool macro")
 	ErrInvalidToolCommandLog    = errors.New("db: invalid tool command log")
+	ErrAPITokenNotFound         = errors.New("db: api token not found")
+	ErrInvalidAPIToken          = errors.New("db: invalid api token")
+	ErrShareLinkNotFound        = errors.New("db: share link not found")
+	ErrInvalidShareLink         = errors.New("db: invalid share link")
 )
 
 // Pin-specific sentinel errors returned by SetSessionPinned.
@@ -347,6 +351,16 @@ var dbMigrations = []dbMigration{
 		version: 14,
 		name:    "0014_swarm_review_rounds",
 		apply:   applyMigrationV14SwarmReviewRounds,
+	},
+	{
+		version: 15,
+		name:    "v15_auth_tokens_and_share_links",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV15AuthTokensAndShareLinksSQL); err != nil {
+				return fmt.Errorf("db: apply migration v15: %w", err)
+			}
+			return nil
+		},
 	},
 }
 

@@ -24,13 +24,13 @@ package imports today, with the layer of each dependency in parentheses.
 | L1 | `internal/config` | TOML configuration, model behavior profiles, injectable clock, feature model slots | `internal/glob` (L0) |
 | L1 | `internal/gitlock` | Repository lock acquisition and git worktree/commit plumbing | `internal/procutil` (L0) |
 | L1 | `internal/migrate` | Read-only legacy state readers, archive writer, auxiliary table readers | `internal/procutil` (L0) |
-| L2 | `internal/db` | SQLite three-pool storage, migrations v1..v14, FTS5 search, CAS blob GC | `internal/blobs` (L0), `internal/config` (L1) |
+| L2 | `internal/db` | SQLite three-pool storage, migrations v1..v15, FTS5 search, CAS blob GC | `internal/blobs` (L0), `internal/config` (L1) |
 | L2 | `internal/knowledge` | Knowledge ledger, facts/rules/skills, proposal synthesis and linting | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1) |
 | L2 | `internal/policy` | Policy Broker: approvals/deny matching, shell mutation guards, command classification | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1) |
 | L2 | `internal/quota` | Quota and usage-window accounting, engine invocation guards | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1) |
 | L3 | `internal/mcp` | MCP server, tool registry, per-context tool visibility, output spilling | `internal/blobs` (L0), `internal/edit` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2) |
 | L3 | `internal/notify` | Event bus, subscriber fan-out, outbox/webhook delivery | `internal/procutil` (L0), `internal/config` (L1), `internal/db` (L2) |
-| L3 | `internal/ship` | Ship pipeline: checkpoint refs, commit/push, apply-ready preparation | `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2) |
+| L3 | `internal/ship` | Ship pipeline: checkpoint refs, commit/push, apply-ready preparation, policy-guarded `.worktreeinclude` copying | `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2) |
 | L3 | `internal/visual` | Visual capture manifests, image metrics, pixel-diff accounting | `internal/blobs` (L0), `internal/glob` (L0), `internal/config` (L1), `internal/db` (L2) |
 | L4 | `internal/acp` | ACP engine manager/pool/driver, turn traces, tool hooks, IPC endpoints | `internal/blobs` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2), `internal/quota` (L2), `internal/mcp` (L3), `internal/notify` (L3) |
 | L5 | `internal/gate` | Verification gate runner and adversarial reviewer orchestration | `internal/blobs` (L0), `internal/glob` (L0), `internal/procutil` (L0), `internal/config` (L1), `internal/gitlock` (L1), `internal/db` (L2), `internal/knowledge` (L2), `internal/policy` (L2), `internal/mcp` (L3), `internal/notify` (L3), `internal/ship` (L3), `internal/visual` (L3), `internal/acp` (L4) |

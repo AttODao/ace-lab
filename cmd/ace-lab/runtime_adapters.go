@@ -31,6 +31,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
+	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/swarm"
 )
 
@@ -83,10 +84,153 @@ type executionStack struct {
 }
 
 func (s *executionStack) Close() error {
-	if s == nil || s.sentinelProxy == nil {
+	if s == nil {
 		return nil
 	}
-	return s.sentinelProxy.Close()
+	var err error
+	if s.mcpSrv != nil {
+		err = errors.Join(err, s.mcpSrv.Close())
+	}
+	if s.sentinelProxy != nil {
+		err = errors.Join(err, s.sentinelProxy.Close())
+	}
+	return err
+}
+
+// buildLSPServerSpecs converts operator-managed ProjectConfig.LSP entries (from daemon
+// config.toml) into deterministic project-scoped mcp.LSPServerSpec slices.
+// Untrusted repository-local <project>/.ace/project.toml [lsp.*] entries are NEVER executed;
+// if present they are ignored with a security warning.
+func buildLSPServerSpecs(bundle config.Bundle) []mcp.LSPServerSpec {
+	projects := append([]config.ProjectConfig(nil), bundle.Daemon.Projects...)
+	sort.Slice(projects, func(i, j int) bool {
+		return projects[i].ID < projects[j].ID
+	})
+	var specs []mcp.LSPServerSpec
+	for _, p := range projects {
+		projectID := strings.TrimSpace(p.ID)
+		if projectID == "" {
+			continue
+		}
+		if len(p.LSP) > 0 {
+			names := make([]string, 0, len(p.LSP))
+			for name := range p.LSP {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			seenInProject := make(map[string]bool, len(names))
+			for _, name := range names {
+				trimmed := strings.TrimSpace(name)
+				if trimmed == "" || seenInProject[trimmed] {
+					continue
+				}
+				cfg := p.LSP[name]
+				if len(cfg.Command) == 0 || len(cfg.Extensions) == 0 {
+					continue
+				}
+				seenInProject[trimmed] = true
+				specs = append(specs, mcp.LSPServerSpec{
+					ProjectID:   projectID,
+					Name:        trimmed,
+					Command:     append([]string(nil), cfg.Command...),
+					Extensions:  append([]string(nil), cfg.Extensions...),
+					IdleTimeout: time.Duration(cfg.IdleTimeoutS) * time.Second,
+					DiagTimeout: time.Duration(cfg.DiagTimeoutMS) * time.Millisecond,
+				})
+			}
+		}
+		root := strings.TrimSpace(p.RootPath)
+		if root == "" {
+			continue
+		}
+		repoCfgPath := filepath.Join(root, ".ace", "project.toml")
+		if rcfg, err := config.LoadProjectRepoConfig(repoCfgPath); err == nil && len(rcfg.LSP) > 0 {
+			log.Printf("daemon: ignoring untrusted repo-local [lsp] entries in %s for project %q; configure [projects.lsp] in daemon config.toml instead", repoCfgPath, projectID)
+		}
+	}
+	return specs
+}
+
+// newDaemonWorktreeIncludeProvider returns a policy.CheckPathAccess-backed WorktreeIncludeProvider
+// shared by FlowEngine.allocateNodeWorktree and server session promotion (ship.PreparePromotedWorktreeWithOptions).
+func newDaemonWorktreeIncludeProvider(bundle config.Bundle, broker *policy.Broker) flow.WorktreeIncludeProvider {
+	projByID := make(map[string]config.ProjectConfig, len(bundle.Daemon.Projects))
+	projByRoot := make(map[string]config.ProjectConfig, len(bundle.Daemon.Projects))
+	for _, p := range bundle.Daemon.Projects {
+		if id := strings.TrimSpace(p.ID); id != "" {
+			projByID[id] = p
+		}
+		if norm, ok := normalizeRepoPath(p.RootPath); ok {
+			projByRoot[norm] = p
+		}
+	}
+	return func(projectID, repoPath, worktreePath string) (*ship.WorktreeIncludeOptions, error) {
+		if broker == nil {
+			return nil, errors.New("worktreeinclude: nil policy broker")
+		}
+		var rawExtra []string
+		if p, ok := projByID[strings.TrimSpace(projectID)]; ok {
+			rawExtra = append(rawExtra, p.WorktreeInclude...)
+		} else if norm, ok := normalizeRepoPath(repoPath); ok {
+			if p, rok := projByRoot[norm]; rok {
+				rawExtra = append(rawExtra, p.WorktreeInclude...)
+			}
+		}
+		if strings.TrimSpace(repoPath) != "" {
+			repoCfgPath := filepath.Join(repoPath, ".ace", "project.toml")
+			if _, serr := os.Lstat(repoCfgPath); serr == nil {
+				rcfg, rerr := config.LoadProjectRepoConfig(repoCfgPath)
+				if rerr != nil {
+					return nil, fmt.Errorf("worktreeinclude: load %s: %w", repoCfgPath, rerr)
+				}
+				rawExtra = append(rawExtra, rcfg.WorktreeInclude...)
+			}
+		}
+		seen := make(map[string]bool, len(rawExtra))
+		extra := make([]string, 0, len(rawExtra))
+		for _, pat := range rawExtra {
+			if pat == "" || seen[pat] {
+				continue
+			}
+			seen[pat] = true
+			extra = append(extra, pat)
+		}
+		pid := strings.TrimSpace(projectID)
+		if pid == "" {
+			pid = "_worktree"
+		}
+		auth := func(rawPath string) error {
+			absWT, err := broker.ResolveCanonicalPath("", worktreePath)
+			if err != nil {
+				return err
+			}
+			absRepo, err := broker.ResolveCanonicalPath("", repoPath)
+			if err != nil {
+				return err
+			}
+			pctx := policy.SessionContext{
+				PrimaryProjectID:   &pid,
+				Mode:               "act",
+				WorktreePath:       absWT,
+				LinkedProjectPaths: []string{absRepo},
+			}
+			canonCand, err := broker.ResolveCanonicalPath(absWT, rawPath)
+			if err != nil {
+				return err
+			}
+			if canonCand == absWT || strings.HasPrefix(canonCand, absWT+string(filepath.Separator)) {
+				return broker.CheckPathAccess(pctx, rawPath, policy.AccessWrite)
+			}
+			if canonCand == absRepo || strings.HasPrefix(canonCand, absRepo+string(filepath.Separator)) {
+				return broker.CheckPathAccess(pctx, rawPath, policy.AccessRead)
+			}
+			return broker.CheckPathAccess(pctx, rawPath, policy.AccessWrite)
+		}
+		return &ship.WorktreeIncludeOptions{
+			ExtraPatterns: extra,
+			Authorizer:    auth,
+		}, nil
+	}
 }
 
 func buildDefaultSandboxPolicy(bundle config.Bundle, configDir string, protectedPaths []string) *procutil.SandboxPolicy {
@@ -251,6 +395,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	}
 	if bus != nil {
 		mcpOpts = append(mcpOpts, mcp.WithEventPublisher(&mcpEventAdapter{bus: bus}))
+	}
+	if lspSpecs := buildLSPServerSpecs(bundle); len(lspSpecs) > 0 {
+		mcpOpts = append(mcpOpts, mcp.WithLSPServers(lspSpecs))
 	}
 	mcpOpts = append(mcpOpts, extraMCPOpts...)
 	mcpSrv := mcp.NewServer(store, blobStore, broker, mcpOpts...)

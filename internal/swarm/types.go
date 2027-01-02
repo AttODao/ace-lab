@@ -5,7 +5,32 @@ package swarm
 import (
 	"errors"
 	"strings"
+
+	"github.com/AttODao/ace-lab/internal/mcp"
 )
+
+// SwarmLensSpec aliases mcp.SwarmLensSpec so package swarm callers share the exact MCP spec type.
+type SwarmLensSpec = mcp.SwarmLensSpec
+
+// SwarmWorkerExtra aliases mcp.SwarmWorkerExtra for per-worker delta briefs.
+type SwarmWorkerExtra = mcp.SwarmWorkerExtra
+
+// MergePromptFocusWithExtra cleanly appends per-worker delta instructions (extra) onto a
+// member's base promptFocus without duplicating identical text or repeating the shared goal.
+func MergePromptFocusWithExtra(promptFocus, extra string) string {
+	focus := strings.TrimSpace(promptFocus)
+	delta := strings.TrimSpace(extra)
+	if delta == "" {
+		return focus
+	}
+	if focus == "" {
+		return delta
+	}
+	if focus == delta {
+		return focus
+	}
+	return focus + "\n\n" + delta
+}
 
 // Swarm run lifecycle statuses matching swarm_runs.status CHECK constraint.
 const (

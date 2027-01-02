@@ -1,7 +1,7 @@
 package db
 
 // CurrentSchemaVersion is the latest SQLite schema migration version.
-const CurrentSchemaVersion = 14
+const CurrentSchemaVersion = 15
 
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
@@ -1066,4 +1066,30 @@ BEGIN
                                       ELSE j.value END)
       );
 END;
+`
+
+const schemaV15AuthTokensAndShareLinksSQL = `
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    token_hash   TEXT NOT NULL UNIQUE,
+    scopes_json  TEXT NOT NULL,
+    session_id   TEXT,
+    expires_at   INTEGER,
+    revoked_at   INTEGER,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_api_tokens_hash_revoked ON api_tokens(token_hash, revoked_at);
+
+CREATE TABLE IF NOT EXISTS share_links (
+    id           TEXT PRIMARY KEY,
+    session_id   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    secret_hash  TEXT NOT NULL,
+    label        TEXT NOT NULL DEFAULT '',
+    expires_at   INTEGER,
+    revoked_at   INTEGER,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_share_links_session_id ON share_links(session_id);
 `

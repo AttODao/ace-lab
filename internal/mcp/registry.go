@@ -223,11 +223,13 @@ func effectiveProfileForContext(vctx ToolVisibilityContext) config.ModelBehavior
 	prof := rsProfileCopy(vctx.Profile)
 	if vctx.IsSwarmWorker {
 		prof.ToolPreset.Preset = "standard"
+		prof.LazyMCPSchemas = false
 	}
 	if vctx.IsSideSession {
 		prof.ToolPreset.Preset = "standard"
 		prof.EditStrategy.Mode = edit.ModeReadOnly
 		prof.EditStrategy.BlockShellFileMutation = true
+		prof.LazyMCPSchemas = false
 	}
 	return prof
 }
@@ -263,6 +265,9 @@ func (r *ToolRegistry) ListToolsForContext(vctx ToolVisibilityContext) []ToolDef
 	sort.Slice(tools, func(i, j int) bool {
 		return tools[i].Name < tools[j].Name
 	})
+	if buildProf.LazyMCPSchemas {
+		return applyLazyToolFilter(tools)
+	}
 	return tools
 }
 
@@ -305,13 +310,22 @@ func (r *ToolRegistry) listToolsForProfile(profile config.ModelBehaviorProfile, 
 	sort.Slice(tools, func(i, j int) bool {
 		return tools[i].Name < tools[j].Name
 	})
+	if profile.LazyMCPSchemas {
+		return applyLazyToolFilter(tools)
+	}
 	return tools
 }
 
-// DefaultRegistry returns a fresh ToolRegistry populated with the 8 built-in ace_* tools.
+// DefaultRegistry returns a fresh ToolRegistry populated with the built-in ace_* tools
+// plus the lazy schema meta-tools (visible only when profile.LazyMCPSchemas is true).
 func DefaultRegistry() *ToolRegistry {
 	reg := NewToolRegistry()
 	for _, spec := range builtinToolSpecs() {
+		if err := reg.Register(spec); err != nil {
+			panic(err)
+		}
+	}
+	for _, spec := range lazyToolSpecs() {
 		if err := reg.Register(spec); err != nil {
 			panic(err)
 		}
