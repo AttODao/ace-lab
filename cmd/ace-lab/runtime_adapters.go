@@ -73,12 +73,68 @@ func (a *dbQuotaUsageAdapter) QueryUsageWindow(ctx context.Context, bucket strin
 }
 
 type executionStack struct {
-	configDir  string
-	broker     *policy.Broker
-	quotaGuard quota.Guard
-	execRouter *gate.ExecutionRouter
-	mcpSrv     *mcp.Server
-	acpMgr     *acp.WorkerManager
+	configDir     string
+	broker        *policy.Broker
+	quotaGuard    quota.Guard
+	execRouter    *gate.ExecutionRouter
+	mcpSrv        *mcp.Server
+	acpMgr        *acp.WorkerManager
+	sentinelProxy *procutil.SentinelProxy
+}
+
+func (s *executionStack) Close() error {
+	if s == nil || s.sentinelProxy == nil {
+		return nil
+	}
+	return s.sentinelProxy.Close()
+}
+
+func buildDefaultSandboxPolicy(bundle config.Bundle, configDir string, protectedPaths []string) *procutil.SandboxPolicy {
+	sbCfg := bundle.Daemon.Execution.Sandbox
+	mode := procutil.SandboxMode(sbCfg.EffectiveMode())
+	if mode == "" || mode == procutil.SandboxModeOff {
+		return nil
+	}
+	extraDenied := make([]string, 0, len(protectedPaths)+len(sbCfg.DeniedReadPaths)+len(sbCfg.CredentialMasks)+5)
+	if dataDir := strings.TrimSpace(bundle.Daemon.DataDir); dataDir != "" {
+		extraDenied = append(extraDenied,
+			filepath.Join(dataDir, "db"),
+			filepath.Join(dataDir, "blobs"),
+			filepath.Join(dataDir, "credentials"),
+		)
+	}
+	if cfgDir := strings.TrimSpace(configDir); cfgDir != "" {
+		extraDenied = append(extraDenied, cfgDir)
+	}
+	if kDir := strings.TrimSpace(bundle.Daemon.KnowledgeDir); kDir != "" {
+		extraDenied = append(extraDenied, kDir)
+	}
+	for _, cm := range sbCfg.CredentialMasks {
+		if sf := strings.TrimSpace(cm.SecretFile); sf != "" {
+			extraDenied = append(extraDenied, sf)
+		}
+	}
+	extraDenied = append(extraDenied, protectedPaths...)
+	extraDenied = append(extraDenied, sbCfg.DeniedReadPaths...)
+	trampExe, err := os.Executable()
+	if err != nil {
+		trampExe = ""
+	}
+	var scratchDir string
+	if rtDir := strings.TrimSpace(bundle.Daemon.RuntimeDir); rtDir != "" {
+		scratchDir = filepath.Join(rtDir, "scratch")
+	}
+	return &procutil.SandboxPolicy{
+		Mode:               mode,
+		Backend:            procutil.SandboxBackend(sbCfg.EffectiveBackend()),
+		ScratchDir:         scratchDir,
+		DeniedReadPaths:    procutil.DefaultDeniedHostReadPaths("", extraDenied),
+		AllowNetwork:       sbCfg.EffectiveAllowNetwork(),
+		FailIfUnavailable:  sbCfg.EffectiveFailIfUnavailable(),
+		TrampolineExe:      trampExe,
+		TrampolineArg:      "__sandbox-exec",
+		SentinelUnixSocket: strings.TrimSpace(sbCfg.SentinelUnixSocket),
+	}
 }
 
 func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store, blobStore *blobs.Store, bus *notify.EventBus, extraMCPOpts ...mcp.Option) (*executionStack, error) {
@@ -98,6 +154,11 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	for _, wh := range bundle.Daemon.Notifications.Webhooks {
 		if hmacSecret := strings.TrimSpace(wh.HMACSecretFile); hmacSecret != "" {
 			protectedPaths = append(protectedPaths, hmacSecret)
+		}
+	}
+	for _, cm := range bundle.Daemon.Execution.Sandbox.CredentialMasks {
+		if sf := strings.TrimSpace(cm.SecretFile); sf != "" {
+			protectedPaths = append(protectedPaths, sf)
 		}
 	}
 	engineIDs := make([]string, 0, len(bundle.Engines.Engines))
@@ -127,12 +188,40 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		qg = quota.NewGuardFromConfig(bundle.Daemon.Quota, bundle.Engines, config.RealClock{})
 	}
 
+	defaultSandbox := buildDefaultSandboxPolicy(bundle, configDir, protectedPaths)
+	if defaultSandbox != nil && defaultSandbox.Mode != procutil.SandboxModeOff && strings.TrimSpace(defaultSandbox.ScratchDir) != "" {
+		if err := os.MkdirAll(defaultSandbox.ScratchDir, 0o700); err != nil {
+			return nil, fmt.Errorf("daemon: create sandbox scratch dir %q: %w", defaultSandbox.ScratchDir, err)
+		}
+	}
+	var sentinelProxy *procutil.SentinelProxy
+	if defaultSandbox != nil && len(bundle.Daemon.Execution.Sandbox.CredentialMasks) > 0 {
+		sp, serr := gate.StartSentinelProxyFromConfig(bundle.Daemon.Execution.Sandbox)
+		if serr != nil {
+			return nil, fmt.Errorf("daemon: start sandbox sentinel proxy: %w", serr)
+		}
+		sentinelProxy = sp
+		defaultSandbox.SentinelEnv = sentinelProxy.ChildEnvMap()
+	}
+	cleanupSentinel := func() error {
+		if sentinelProxy == nil {
+			return nil
+		}
+		return sentinelProxy.Close()
+	}
+
 	var localOpts []gate.LocalOption
 	if store != nil {
 		localOpts = append(localOpts, gate.WithLocalStore(store))
 	}
 	if bus != nil {
 		localOpts = append(localOpts, gate.WithLocalEventBus(bus))
+	}
+	if defaultSandbox != nil {
+		localOpts = append(localOpts, gate.WithLocalSandbox(defaultSandbox))
+	}
+	if sentinelProxy != nil {
+		localOpts = append(localOpts, gate.WithLocalSentinelProxy(sentinelProxy))
 	}
 	localExec := gate.NewLocalExecutor(bundle.Daemon.Execution, localOpts...)
 	execRouter := &gate.ExecutionRouter{
@@ -154,6 +243,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		// ace_web_search / ace_web_fetch stay unlisted until web_search.endpoint is set.
 		mcp.WithWebSearchConfig(bundle.Daemon.WebSearch),
 	}
+	if defaultSandbox != nil {
+		mcpOpts = append(mcpOpts, mcp.WithSandboxPolicy(defaultSandbox))
+	}
 	if skillHitHook != nil {
 		mcpOpts = append(mcpOpts, mcp.WithSkillHitHook(skillHitHook))
 	}
@@ -167,6 +259,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	for _, spec := range bundle.Daemon.Middleware {
 		mw, merr := acp.NewMiddlewareFromSpec(spec)
 		if merr != nil {
+			if cerr := cleanupSentinel(); cerr != nil {
+				return nil, errors.Join(merr, cerr)
+			}
 			return nil, merr
 		}
 		mws = append(mws, mw)
@@ -209,12 +304,13 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	mcpSrv.SetActivityHook(acpMgr.TouchSession)
 
 	return &executionStack{
-		configDir:  configDir,
-		broker:     broker,
-		quotaGuard: qg,
-		execRouter: execRouter,
-		mcpSrv:     mcpSrv,
-		acpMgr:     acpMgr,
+		configDir:     configDir,
+		broker:        broker,
+		quotaGuard:    qg,
+		execRouter:    execRouter,
+		mcpSrv:        mcpSrv,
+		acpMgr:        acpMgr,
+		sentinelProxy: sentinelProxy,
 	}, nil
 }
 
@@ -1868,6 +1964,7 @@ func (a *mcpExecAdapter) SubmitOrRun(ctx context.Context, req mcp.ExecRequest) (
 		Backend:      req.Backend,
 		LockClass:    req.LockClass,
 		Kind:         "offload",
+		Sandbox:      req.Sandbox,
 	})
 	var parts []string
 	if out.Output != "" {

@@ -380,7 +380,7 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 	}
 
 	safeSID := sanitizeRefSegment(req.SessionID)
-	refName := fmt.Sprintf("%s%s/%d", CheckpointRefPrefix, safeSID, req.TurnSeq)
+	refName := CheckpointRefName(req.SessionID, req.TurnSeq)
 	info.RefName = refName
 
 	if err := gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
@@ -480,6 +480,120 @@ func (m *CheckpointManager) DeleteSessionRefs(ctx context.Context, worktreePath,
 		}
 		sort.Strings(refs)
 		for _, refName := range refs {
+			if _, derr := runGit(ctx, worktreePath, nil, "update-ref", "-d", refName); derr != nil {
+				return derr
+			}
+			deleted = append(deleted, refName)
+		}
+		sort.Strings(deleted)
+		return nil
+	})
+	return deleted, err
+}
+
+// CheckpointRefName returns the canonical git ref name under refs/ace/cp/ for
+// (sessionID, turnSeq) using the same session-segment sanitization as CaptureCheckpoint.
+func CheckpointRefName(sessionID string, turnSeq int) string {
+	return fmt.Sprintf("%s%s/%d", CheckpointRefPrefix, sanitizeRefSegment(sessionID), turnSeq)
+}
+
+// GCOrphanRefs enumerates every ref under refs/ace/cp/ in the repository owning
+// worktreePath under ace-refs.lock and deletes orphaned refs absent from activeRefs
+// whose commit age (now - committerdate:unix) is >= retentionSec.
+//
+// Fail-closed timestamp invariant: any ref whose %(committerdate:unix) is empty,
+// non-numeric, or <= 0 (for example a non-commit object such as a shadow tree or a ref
+// with a missing committer date) is strictly skipped and never treated as epoch 0.
+func (m *CheckpointManager) GCOrphanRefs(ctx context.Context, worktreePath string, activeRefs map[string]struct{}, retentionSec int64) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(worktreePath) == "" {
+		return nil, nil
+	}
+	info, statErr := os.Stat(worktreePath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("ship: stat worktree %s: %w", worktreePath, statErr)
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	gitCommonDir, err := resolveGitCommonDir(ctx, worktreePath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	effectiveRetentionSec := retentionSec
+	if effectiveRetentionSec <= 0 && m.retentionDays > 0 {
+		effectiveRetentionSec = int64(m.retentionDays) * 86400
+	}
+	if effectiveRetentionSec <= 0 {
+		return nil, nil
+	}
+
+	normalizedActive := make(map[string]struct{}, len(activeRefs))
+	for rawRef := range activeRefs {
+		ref := strings.TrimSpace(rawRef)
+		if ref == "" {
+			continue
+		}
+		normalizedActive[ref] = struct{}{}
+		if rest, ok := strings.CutPrefix(ref, CheckpointRefPrefix); ok {
+			if idx := strings.LastIndex(rest, "/"); idx > 0 && idx < len(rest)-1 {
+				sid := rest[:idx]
+				turnStr := rest[idx+1:]
+				normalizedActive[CheckpointRefPrefix+sanitizeRefSegment(sid)+"/"+turnStr] = struct{}{}
+			}
+		}
+	}
+
+	nowUnix := m.clock.Now().Unix()
+	var deleted []string
+	err = gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
+		out, ferr := runGit(ctx, worktreePath, nil, "for-each-ref", "--format=%(refname) %(committerdate:unix)", CheckpointRefPrefix)
+		if ferr != nil {
+			return ferr
+		}
+		var toDelete []string
+		for _, line := range strings.Split(out, "\n") {
+			rawLine := strings.TrimRight(line, "\r")
+			if strings.TrimSpace(rawLine) == "" {
+				continue
+			}
+			refName, tsRaw, _ := strings.Cut(rawLine, " ")
+			refName = strings.TrimSpace(refName)
+			if refName == "" || !strings.HasPrefix(refName, CheckpointRefPrefix) {
+				continue
+			}
+			if _, active := normalizedActive[refName]; active {
+				continue
+			}
+			tsStr := strings.TrimSpace(tsRaw)
+			if tsStr == "" {
+				// Fail-closed: non-commit objects or refs missing a committer date must
+				// never be treated as epoch 0.
+				continue
+			}
+			commitUnix, convErr := strconv.ParseInt(tsStr, 10, 64)
+			if convErr != nil || commitUnix <= 0 {
+				continue
+			}
+			if nowUnix-commitUnix < effectiveRetentionSec {
+				continue
+			}
+			toDelete = append(toDelete, refName)
+		}
+		sort.Strings(toDelete)
+		for _, refName := range toDelete {
 			if _, derr := runGit(ctx, worktreePath, nil, "update-ref", "-d", refName); derr != nil {
 				return derr
 			}

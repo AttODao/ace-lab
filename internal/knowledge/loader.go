@@ -30,6 +30,16 @@ const (
 	interactiveLearningDiscipline = "## Operational Learning Discipline\nWhen the user states a standing operational rule, corrects a workflow mistake, establishes a reusable pitfall avoidance, or when adversarial code reviews uncover a durable recurring mistake, record it automatically as a concise single-line entry via MCP ace_fact_append (use scope=\"global\" for cross-project operator rules and workflow habits, scope=\"project\" for repository-specific verified facts, and kind=\"review_lesson\" for durable recurring mistakes found in adversarial code reviews; never record secrets or temporary /tmp paths)."
 )
 
+// UnicodeSanitizationWarning records invisible, bidi, tag, or dangerous control
+// Unicode detected while loading a knowledge artifact (owner profile, rule, skill,
+// macro, or facts).
+type UnicodeSanitizationWarning struct {
+	Source string                          `json:"source"`
+	Path   string                          `json:"path"`
+	Action string                          `json:"action"` // "stripped" or "rejected"
+	Report procutil.InvisibleUnicodeReport `json:"report"`
+}
+
 // LoadedKnowledge holds Tier 0, Tier 1, Global Facts, and Repository Facts loaded for a session.
 type LoadedKnowledge struct {
 	OwnerProfile       string
@@ -37,6 +47,7 @@ type LoadedKnowledge struct {
 	PathGatedRules     []RuleDoc
 	GlobalFacts        string
 	ProjectFacts       string
+	UnicodeWarnings    []UnicodeSanitizationWarning
 }
 
 // LoadOptions carries optional plugin-provided fallbacks consulted while resolving Tier 0
@@ -69,29 +80,44 @@ func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string, loadOpts
 // LoadSessionKnowledgeForProject loads Tier 0 OWNER_PROFILE.md, Tier 1 rules/*.md scoped to
 // primaryProjectID (skipping rules whose frontmatter project: is non-empty and does not match
 // primaryProjectID), Global Operational Facts, and repository .ace/facts.md.
+// Loaded artifacts have invisible/bidi/tag/control Unicode stripped (with detection warnings
+// recorded in UnicodeWarnings), while untrusted auto-rules containing invisible Unicode are
+// rejected fail-closed.
 func LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, primaryProjectID string, loadOpts ...LoadOptions) (LoadedKnowledge, error) {
 	var loaded LoadedKnowledge
 
-	owner, err := loadOwnerProfile(knowledgeDir, configDir, loadOpts...)
+	owner, ownerWarns, err := loadOwnerProfile(knowledgeDir, configDir, loadOpts...)
 	if err != nil {
 		return loaded, err
 	}
 	loaded.OwnerProfile = owner
+	loaded.UnicodeWarnings = append(loaded.UnicodeWarnings, ownerWarns...)
 
-	uncond, gated, err := loadRules(knowledgeDir, configDir, primaryProjectID)
+	uncond, gated, ruleWarns, err := loadRules(knowledgeDir, configDir, primaryProjectID)
 	if err != nil {
 		return loaded, err
 	}
 	loaded.UnconditionalRules = uncond
 	loaded.PathGatedRules = gated
+	loaded.UnicodeWarnings = append(loaded.UnicodeWarnings, ruleWarns...)
 
 	if strings.TrimSpace(knowledgeDir) != "" {
-		rawGlobal, gerr := readOptionalFile(filepath.Join(knowledgeDir, GlobalFactsFileName))
+		globalPath := filepath.Join(knowledgeDir, GlobalFactsFileName)
+		rawGlobal, gerr := readOptionalFile(globalPath)
 		if gerr != nil {
 			return loaded, fmt.Errorf("knowledge: read global facts: %w", gerr)
 		}
 		if rawGlobal != "" {
-			cleaned := stripFactMetadata(rawGlobal)
+			sanitizedGlobal, invRep := procutil.StripInvisibleUnicode(rawGlobal)
+			if invRep.Count > 0 {
+				loaded.UnicodeWarnings = append(loaded.UnicodeWarnings, UnicodeSanitizationWarning{
+					Source: "global_facts",
+					Path:   globalPath,
+					Action: "stripped",
+					Report: invRep,
+				})
+			}
+			cleaned := stripFactMetadata(sanitizedGlobal)
 			loaded.GlobalFacts = tailCapFacts(cleaned, MaxInjectedFactsBytes)
 		}
 	}
@@ -102,7 +128,16 @@ func LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, prima
 			return loaded, fmt.Errorf("knowledge: read project facts: %w", perr)
 		}
 		if rawProj != "" {
-			staticProj, gatedFacts := ParsePathGatedFacts(rawProj)
+			sanitizedProj, invRep := procutil.StripInvisibleUnicode(rawProj)
+			if invRep.Count > 0 {
+				loaded.UnicodeWarnings = append(loaded.UnicodeWarnings, UnicodeSanitizationWarning{
+					Source: "project_facts",
+					Path:   filepath.Join(worktreePath, filepath.FromSlash(FactsFileRelPath)),
+					Action: "stripped",
+					Report: invRep,
+				})
+			}
+			staticProj, gatedFacts := ParsePathGatedFacts(sanitizedProj)
 			if len(gatedFacts) > 0 {
 				loaded.PathGatedRules = append(loaded.PathGatedRules, gatedFacts...)
 			}
@@ -192,39 +227,156 @@ func BuildKnowledgeStaticPrefix(basePrefix string, loaded LoadedKnowledge, inter
 	return strings.Join(sections, "\n\n")
 }
 
-func loadOwnerProfile(knowledgeDir, configDir string, loadOpts ...LoadOptions) (string, error) {
+func parseFrontmatterOrigin(raw string) string {
+	front, _, ok := splitYAMLFrontmatter(raw)
+	if !ok {
+		return ""
+	}
+	for _, line := range strings.Split(front, "\n") {
+		if strings.TrimLeft(line, " \t") != line {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if after, hasOrigin := strings.CutPrefix(trimmed, "origin:"); hasOrigin {
+			return strings.ToLower(parseYAMLScalarValue(after))
+		}
+	}
+	return ""
+}
+
+func isAutoRuleContent(ruleName, raw, stripped string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(ruleName)), "auto-") {
+		return true
+	}
+	if parseFrontmatterOrigin(raw) == "auto" {
+		return true
+	}
+	return stripped != raw && parseFrontmatterOrigin(stripped) == "auto"
+}
+
+// SanitizeSkillContent strips invisible, bidi, tag, and dangerous control Unicode from
+// loaded skill prose and returns a warning when any runes were removed.
+func SanitizeSkillContent(path, content string) (string, *UnicodeSanitizationWarning) {
+	stripped, invRep := procutil.StripInvisibleUnicode(content)
+	if invRep.Count == 0 {
+		return content, nil
+	}
+	return stripped, &UnicodeSanitizationWarning{
+		Source: "skill",
+		Path:   path,
+		Action: "stripped",
+		Report: invRep,
+	}
+}
+
+// SanitizeSkillMacros strips invisible, bidi, tag, and dangerous control Unicode from
+// loaded macro metadata fields and returns detection warnings for any sanitized macro.
+func SanitizeSkillMacros(macros []SkillMacroSummary) ([]SkillMacroSummary, []UnicodeSanitizationWarning) {
+	if len(macros) == 0 {
+		return nil, nil
+	}
+	out := make([]SkillMacroSummary, len(macros))
+	var warns []UnicodeSanitizationWarning
+	for i, m := range macros {
+		var combined procutil.InvisibleUnicodeReport
+		mergeRep := func(r procutil.InvisibleUnicodeReport) {
+			combined.Count += r.Count
+			combined.ZeroWidth += r.ZeroWidth
+			combined.Bidi += r.Bidi
+			combined.Tags += r.Tags
+			combined.Controls += r.Controls
+		}
+		name, rn := procutil.StripInvisibleUnicode(m.Name)
+		mergeRep(rn)
+		desc, rd := procutil.StripInvisibleUnicode(m.Description)
+		mergeRep(rd)
+		runner, rr := procutil.StripInvisibleUnicode(m.Runner)
+		mergeRep(rr)
+		origin, ro := procutil.StripInvisibleUnicode(m.Origin)
+		mergeRep(ro)
+		params, rp := procutil.StripInvisibleUnicode(m.ParamsSummary)
+		mergeRep(rp)
+
+		out[i] = SkillMacroSummary{
+			Name:          name,
+			Description:   desc,
+			Runner:        runner,
+			ReadOnly:      m.ReadOnly,
+			Origin:        origin,
+			ParamsSummary: params,
+		}
+		if combined.Count > 0 {
+			cats := make([]string, 0, 4)
+			if combined.ZeroWidth > 0 {
+				cats = append(cats, "zero_width")
+			}
+			if combined.Bidi > 0 {
+				cats = append(cats, "bidi")
+			}
+			if combined.Tags > 0 {
+				cats = append(cats, "tags")
+			}
+			if combined.Controls > 0 {
+				cats = append(cats, "controls")
+			}
+			combined.Categories = cats
+			warns = append(warns, UnicodeSanitizationWarning{
+				Source: "macro",
+				Path:   name,
+				Action: "stripped",
+				Report: combined,
+			})
+		}
+	}
+	return out, warns
+}
+
+func loadOwnerProfile(knowledgeDir, configDir string, loadOpts ...LoadOptions) (string, []UnicodeSanitizationWarning, error) {
+	sanitizeOwner := func(path, raw string) (string, []UnicodeSanitizationWarning) {
+		stripped, invRep := procutil.StripInvisibleUnicode(raw)
+		if invRep.Count == 0 {
+			return strings.TrimSpace(raw), nil
+		}
+		return strings.TrimSpace(stripped), []UnicodeSanitizationWarning{{
+			Source: "owner_profile",
+			Path:   path,
+			Action: "stripped",
+			Report: invRep,
+		}}
+	}
 	if strings.TrimSpace(knowledgeDir) != "" {
 		ownerPath := filepath.Join(knowledgeDir, "OWNER_PROFILE.md")
 		data, err := readRegularNoSymlinkFile(ownerPath)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("knowledge: read owner profile: %w", err)
+			return "", nil, fmt.Errorf("knowledge: read owner profile: %w", err)
 		}
-		if s := strings.TrimSpace(string(data)); s != "" {
-			return s, nil
+		if s, warns := sanitizeOwner(ownerPath, string(data)); s != "" {
+			return s, warns, nil
 		}
 	}
 	if pluginOwner := pluginOwnerProfileFile(loadOpts); pluginOwner != "" {
 		data, err := readRegularNoSymlinkFile(pluginOwner)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
+			return "", nil, fmt.Errorf("knowledge: read plugin owner profile %s: %w", pluginOwner, err)
 		}
-		if s := strings.TrimSpace(string(data)); s != "" {
-			return s, nil
+		if s, warns := sanitizeOwner(pluginOwner, string(data)); s != "" {
+			return s, warns, nil
 		}
 	}
 	if strings.TrimSpace(configDir) != "" {
-		raw, err := readOptionalFile(filepath.Join(configDir, "OWNER_PROFILE.md"))
+		ownerPath := filepath.Join(configDir, "OWNER_PROFILE.md")
+		raw, err := readOptionalFile(ownerPath)
 		if err != nil {
-			return "", fmt.Errorf("knowledge: read fallback owner profile: %w", err)
+			return "", nil, fmt.Errorf("knowledge: read fallback owner profile: %w", err)
 		}
-		if s := strings.TrimSpace(raw); s != "" {
-			return s, nil
+		if s, warns := sanitizeOwner(ownerPath, raw); s != "" {
+			return s, warns, nil
 		}
 	}
-	return "", nil
+	return "", nil, nil
 }
 
-func loadRules(knowledgeDir, configDir, primaryProjectID string) (unconditional, pathGated []RuleDoc, err error) {
+func loadRules(knowledgeDir, configDir, primaryProjectID string) (unconditional, pathGated []RuleDoc, warnings []UnicodeSanitizationWarning, err error) {
 	proj := strings.TrimSpace(primaryProjectID)
 	seen := make(map[string]bool)
 	loadDir := func(baseDir string) error {
@@ -258,7 +410,27 @@ func loadRules(knowledgeDir, configDir, primaryProjectID string) (unconditional,
 				return fmt.Errorf("knowledge: read rule %s: %w", fullPath, ferr)
 			}
 			ruleName := strings.TrimSuffix(name, ".md")
-			doc := ParseRuleFrontmatter(ruleName, string(data))
+			raw := string(data)
+			stripped, invRep := procutil.StripInvisibleUnicode(raw)
+			if invRep.Count > 0 {
+				if isAutoRuleContent(ruleName, raw, stripped) {
+					// Fail closed for untrusted auto-rules containing invisible/bidi/tag/control Unicode.
+					warnings = append(warnings, UnicodeSanitizationWarning{
+						Source: "rule",
+						Path:   fullPath,
+						Action: "rejected",
+						Report: invRep,
+					})
+					continue
+				}
+				warnings = append(warnings, UnicodeSanitizationWarning{
+					Source: "rule",
+					Path:   fullPath,
+					Action: "stripped",
+					Report: invRep,
+				})
+			}
+			doc := ParseRuleFrontmatter(ruleName, stripped)
 			doc.ItemID = "rule:" + filepath.ToSlash(name)
 			if doc.ProjectID != "" && doc.ProjectID != proj {
 				continue
@@ -273,12 +445,12 @@ func loadRules(knowledgeDir, configDir, primaryProjectID string) (unconditional,
 	}
 
 	if err := loadDir(knowledgeDir); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := loadDir(configDir); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return unconditional, pathGated, nil
+	return unconditional, pathGated, warnings, nil
 }
 
 func readOptionalFile(path string) (string, error) {
@@ -376,10 +548,11 @@ type SkillInventoryItem struct {
 
 // Inventory summarizes OWNER_PROFILE.md, merged rules, discovered skills, and lint findings.
 type Inventory struct {
-	OwnerProfile OwnerProfileView     `json:"owner_profile"`
-	Rules        []RuleInventoryItem  `json:"rules"`
-	Skills       []SkillInventoryItem `json:"skills"`
-	Lint         LintReport           `json:"lint"`
+	OwnerProfile    OwnerProfileView             `json:"owner_profile"`
+	Rules           []RuleInventoryItem          `json:"rules"`
+	Skills          []SkillInventoryItem         `json:"skills"`
+	Lint            LintReport                   `json:"lint"`
+	UnicodeWarnings []UnicodeSanitizationWarning `json:"unicode_warnings,omitempty"`
 }
 
 // ValidateRuleName normalizes and validates a Tier 1 rule identifier.
@@ -447,7 +620,15 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 		ownerPath := filepath.Join(knowDir, "OWNER_PROFILE.md")
 		data, err := readRegularNoSymlinkFile(ownerPath)
 		if err == nil {
-			raw := string(data)
+			raw, invRep := procutil.StripInvisibleUnicode(string(data))
+			if invRep.Count > 0 {
+				inv.UnicodeWarnings = append(inv.UnicodeWarnings, UnicodeSanitizationWarning{
+					Source: "owner_profile",
+					Path:   ownerPath,
+					Action: "stripped",
+					Report: invRep,
+				})
+			}
 			if strings.TrimSpace(raw) != "" {
 				inv.OwnerProfile.Exists = true
 				inv.OwnerProfile.Content = raw
@@ -464,7 +645,15 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 	if !ownerLoaded && pluginOwner != "" {
 		data, err := readRegularNoSymlinkFile(pluginOwner)
 		if err == nil {
-			raw := string(data)
+			raw, invRep := procutil.StripInvisibleUnicode(string(data))
+			if invRep.Count > 0 {
+				inv.UnicodeWarnings = append(inv.UnicodeWarnings, UnicodeSanitizationWarning{
+					Source: "owner_profile",
+					Path:   pluginOwner,
+					Action: "stripped",
+					Report: invRep,
+				})
+			}
 			if strings.TrimSpace(raw) != "" {
 				inv.OwnerProfile.Exists = true
 				inv.OwnerProfile.Content = raw
@@ -480,7 +669,15 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 		ownerPath := filepath.Join(cfgDir, "OWNER_PROFILE.md")
 		data, err := os.ReadFile(ownerPath)
 		if err == nil {
-			raw := string(data)
+			raw, invRep := procutil.StripInvisibleUnicode(string(data))
+			if invRep.Count > 0 {
+				inv.UnicodeWarnings = append(inv.UnicodeWarnings, UnicodeSanitizationWarning{
+					Source: "owner_profile",
+					Path:   ownerPath,
+					Action: "stripped",
+					Report: invRep,
+				})
+			}
 			if strings.TrimSpace(raw) != "" {
 				inv.OwnerProfile.Exists = true
 				inv.OwnerProfile.Content = raw
@@ -532,14 +729,34 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 		source := "config_dir"
 		overridden := false
 		deletable := false
+		rulePath := filepath.Join(cfgDir, "rules", name+".md")
 		if inKnow {
 			source = "knowledge_dir"
 			overridden = inCfg
 			deletable = true
+			rulePath = filepath.Join(knowDir, "rules", name+".md")
 		} else {
 			raw = cfgRules[name]
 		}
-		doc := ParseRuleFrontmatter(name, raw)
+		stripped, invRep := procutil.StripInvisibleUnicode(raw)
+		if invRep.Count > 0 {
+			if isAutoRuleContent(name, raw, stripped) {
+				inv.UnicodeWarnings = append(inv.UnicodeWarnings, UnicodeSanitizationWarning{
+					Source: "rule",
+					Path:   rulePath,
+					Action: "rejected",
+					Report: invRep,
+				})
+				continue
+			}
+			inv.UnicodeWarnings = append(inv.UnicodeWarnings, UnicodeSanitizationWarning{
+				Source: "rule",
+				Path:   rulePath,
+				Action: "stripped",
+				Report: invRep,
+			})
+		}
+		doc := ParseRuleFrontmatter(name, stripped)
 		paths := doc.Paths
 		if paths == nil {
 			paths = []string{}
@@ -549,9 +766,9 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 			Paths:           paths,
 			Unconditional:   len(paths) == 0,
 			Content:         doc.Body,
-			RawContent:      raw,
-			LineCount:       CountLines(raw),
-			EstimatedTokens: EstimateTokens(raw),
+			RawContent:      stripped,
+			LineCount:       CountLines(stripped),
+			EstimatedTokens: EstimateTokens(stripped),
 			Source:          source,
 			Overridden:      overridden,
 			Deletable:       deletable,
@@ -561,18 +778,20 @@ func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opt
 	knowSkillsDir := ""
 	if knowDir != "" {
 		knowSkillsDir = filepath.Join(knowDir, "skills")
-		knowSkills, serr := discoverSkillsInventory(knowSkillsDir, "knowledge", opts.GrandfatheredSkills)
+		knowSkills, knowSkillWarns, serr := discoverSkillsInventory(knowSkillsDir, "knowledge", opts.GrandfatheredSkills)
 		if serr != nil {
 			return Inventory{}, serr
 		}
 		inv.Skills = append(inv.Skills, knowSkills...)
+		inv.UnicodeWarnings = append(inv.UnicodeWarnings, knowSkillWarns...)
 	}
 	if vendorDir != "" && !sameDir(knowSkillsDir, vendorDir) {
-		vendorSkills, serr := discoverSkillsInventory(vendorDir, "vendor", opts.GrandfatheredSkills)
+		vendorSkills, vendorSkillWarns, serr := discoverSkillsInventory(vendorDir, "vendor", opts.GrandfatheredSkills)
 		if serr != nil {
 			return Inventory{}, serr
 		}
 		inv.Skills = append(inv.Skills, vendorSkills...)
+		inv.UnicodeWarnings = append(inv.UnicodeWarnings, vendorSkillWarns...)
 	}
 	sort.Slice(inv.Skills, func(i, j int) bool {
 		if inv.Skills[i].Name != inv.Skills[j].Name {
@@ -644,15 +863,16 @@ func readRulesMap(baseDir string) (map[string]string, error) {
 	return out, nil
 }
 
-func discoverSkillsInventory(dir, source string, grandfatheredSkills map[string]int) ([]SkillInventoryItem, error) {
+func discoverSkillsInventory(dir, source string, grandfatheredSkills map[string]int) ([]SkillInventoryItem, []UnicodeSanitizationWarning, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("knowledge: read skills dir %s: %w", dir, err)
+		return nil, nil, fmt.Errorf("knowledge: read skills dir %s: %w", dir, err)
 	}
 	out := make([]SkillInventoryItem, 0, len(entries))
+	var warns []UnicodeSanitizationWarning
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -664,17 +884,21 @@ func discoverSkillsInventory(dir, source string, grandfatheredSkills map[string]
 			if errors.Is(rerr, os.ErrNotExist) {
 				continue
 			}
-			return nil, fmt.Errorf("knowledge: read skill %s: %w", skillMD, rerr)
+			return nil, nil, fmt.Errorf("knowledge: read skill %s: %w", skillMD, rerr)
+		}
+		sanitized, warn := SanitizeSkillContent(skillMD, string(data))
+		if warn != nil {
+			warns = append(warns, *warn)
 		}
 		_, grandfathered := grandfatheredSkills[skillName]
 		out = append(out, SkillInventoryItem{
 			Name:          skillName,
 			Source:        source,
-			HasTriggerCue: hasSkillTriggerCue(string(data)),
+			HasTriggerCue: hasSkillTriggerCue(sanitized),
 			Grandfathered: grandfathered,
 		})
 	}
-	return out, nil
+	return out, warns, nil
 }
 
 func validateStagedKnowledgeMutation(
@@ -980,6 +1204,14 @@ func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions
 	if strings.TrimSpace(content) == "" {
 		return errors.New("knowledge: rule content must be non-empty")
 	}
+	if stripped, invRep := procutil.StripInvisibleUnicode(content); invRep.Count > 0 && isAutoRuleContent(cleanName, content, stripped) {
+		return fmt.Errorf(
+			"knowledge: auto-rule %q contains invisible/unsafe Unicode (count=%d, categories=%s)",
+			cleanName,
+			invRep.Count,
+			strings.Join(invRep.Categories, ","),
+		)
+	}
 	absKnow, err := filepath.Abs(knowledgeDir)
 	if err != nil {
 		return fmt.Errorf("knowledge: abs knowledge dir: %w", err)
@@ -1226,6 +1458,14 @@ func WriteSkillWithOptions(knowledgeDir, configDir, slug, content string, opts L
 	}
 	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(content, "\xef\xbb\xbf"), " \t\r\n"), "#!") {
 		return "", errors.New("knowledge: skill content must be prose, not a shebang script")
+	}
+	if invRep := procutil.InspectInvisibleUnicode(content); invRep.Count > 0 {
+		return "", fmt.Errorf(
+			"knowledge: skill %q contains invisible/unsafe Unicode (count=%d, categories=%s)",
+			slug,
+			invRep.Count,
+			strings.Join(invRep.Categories, ","),
+		)
 	}
 	if procutil.ContainsProseSecret(content) {
 		return "", fmt.Errorf("%w: skill content matched secret redaction pattern", ErrSecretMarkerFound)

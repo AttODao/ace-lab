@@ -8920,7 +8920,9 @@ func TestProposalAdjudicatorFullAutoAppliesGlobalUnscopedRule(t *testing.T) {
 		t.Fatalf("mkdir knowledgeDir: %v", err)
 	}
 
-	// Global rule proposal: no project scope, no cue and no path globs.
+	// Global unscoped rule proposal (no project scope, no cue, no path globs):
+	// EVEN in full-auto mode, unscoped always-on auto-rules MUST defer to human review
+	// with guard_reason="unscoped_always_on_rule_requires_human" and 0 files written.
 	ins, propID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
 		SourceKind:      "review_finding",
 		SourceDedupKey:  "adj:fullauto-global-unscoped-rule",
@@ -8949,39 +8951,26 @@ func TestProposalAdjudicatorFullAutoAppliesGlobalUnscopedRule(t *testing.T) {
 
 	rep, err := adj.Adjudicate(ctx, "")
 	if err != nil {
-		t.Fatalf("Adjudicate(full_auto_consolidate global rule): %v", err)
+		t.Fatalf("Adjudicate(full_auto_consolidate global unscoped rule): %v", err)
 	}
-	if rep.Applied != 1 || rep.DeferredHuman != 0 || rep.Rejected != 0 {
-		t.Fatalf("unexpected AdjudicationReport: %+v", rep)
+	if rep.Applied != 0 || rep.DeferredHuman != 1 || rep.Rejected != 0 {
+		t.Fatalf("unexpected AdjudicationReport: %+v, want Applied=0 DeferredHuman=1 Rejected=0", rep)
 	}
 
-	entries, rerr := os.ReadDir(filepath.Join(knowledgeDir, "rules"))
-	if rerr != nil {
-		t.Fatalf("read rules dir: %v", rerr)
-	}
-	var autoName string
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "auto-") && strings.HasSuffix(e.Name(), ".md") {
-			autoName = e.Name()
-		}
-	}
-	if autoName == "" {
-		t.Fatalf("no rules/auto-*.md written for global unscoped rule: entries=%v", entries)
-	}
-	raw, rerr := os.ReadFile(filepath.Join(knowledgeDir, "rules", autoName))
-	if rerr != nil {
-		t.Fatalf("read written auto rule %s: %v", autoName, rerr)
-	}
-	if !strings.Contains(string(raw), "origin: auto") || !strings.Contains(string(raw), "proposal_id: "+propID) {
-		t.Fatalf("written auto rule %s missing auto frontmatter:\n%s", autoName, string(raw))
-	}
-	if strings.Contains(string(raw), "project:") || strings.Contains(string(raw), "paths:") {
-		t.Fatalf("global unscoped rule %s must omit project:/paths: frontmatter:\n%s", autoName, string(raw))
+	if entries, rerr := os.ReadDir(filepath.Join(knowledgeDir, "rules")); !errors.Is(rerr, os.ErrNotExist) && len(entries) != 0 {
+		t.Fatalf("expected 0 rule files written for unscoped always-on rule, got entries=%v err=%v", entries, rerr)
 	}
 
 	got, gerr := store.GetKnowledgeProposal(ctx, propID)
-	if gerr != nil || got.Status != "applied" || got.AdjudicatedBy != "auto_critic" {
-		t.Fatalf("global rule proposal unexpected: %+v err=%v", got, gerr)
+	if gerr != nil || got.Status != "pending" || got.CriticVerdict != "pass" || got.AdjudicatedBy != "auto_critic" {
+		t.Fatalf("global unscoped rule proposal unexpected: %+v err=%v", got, gerr)
+	}
+	var rec adjudicationRecord
+	if err := json.Unmarshal([]byte(got.AdjudicationJSON), &rec); err != nil {
+		t.Fatalf("unmarshal adjudication_json: %v", err)
+	}
+	if rec.Outcome != "defer_human" || rec.GuardReason != guardReasonUnscopedAlwaysOnRule {
+		t.Fatalf("adjudication record = %+v, want outcome=defer_human guard_reason=%s", rec, guardReasonUnscopedAlwaysOnRule)
 	}
 }
 

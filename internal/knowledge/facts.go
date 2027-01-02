@@ -24,6 +24,43 @@ import (
 // refuses to mutate a repository whose HEAD, git sequencer, .ace/facts.md, or index is dirty.
 var ErrDirtyWorktreeForAutoFact = errors.New("knowledge: project worktree is not clean for unattended fact mutation")
 
+type heldWorktreeLockKey struct{}
+
+func canonicalWorktreeKey(worktreePath string) (string, error) {
+	if strings.TrimSpace(worktreePath) == "" {
+		return "", nil
+	}
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return "", fmt.Errorf("knowledge: abs worktree: %w", err)
+	}
+	if evalWT, eerr := filepath.EvalSymlinks(absWT); eerr == nil {
+		return filepath.Clean(evalWT), nil
+	}
+	return filepath.Clean(absWT), nil
+}
+
+// MarkWorktreeLockHeld returns a derived context indicating the caller already holds
+// gitlock.WithWorktreeLock for worktreePath so nested knowledge git write helpers on the
+// same canonical worktree path avoid self-deadlocking on the non-reentrant OS flock while
+// still acquiring gitlock.WithRepoRefLock and running clean-worktree checks atomically.
+func MarkWorktreeLockHeld(ctx context.Context, worktreePath string) context.Context {
+	key, err := canonicalWorktreeKey(worktreePath)
+	if err != nil || key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, heldWorktreeLockKey{}, key)
+}
+
+func withWorktreeLockOrHeld(ctx context.Context, absWT string, fn func() error) error {
+	if key, err := canonicalWorktreeKey(absWT); err == nil && key != "" {
+		if held, ok := ctx.Value(heldWorktreeLockKey{}).(string); ok && held == key {
+			return fn()
+		}
+	}
+	return gitlock.WithWorktreeLock(ctx, absWT, fn)
+}
+
 var (
 	commitSHARE      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 	ulidRE           = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
@@ -434,7 +471,7 @@ func AppendStructuredFact(ctx context.Context, worktreePath, entry string, meta 
 	}
 
 	var commitSHA string
-	err = gitlock.WithWorktreeLock(ctx, absWT, func() (retErr error) {
+	err = withWorktreeLockOrHeld(ctx, absWT, func() (retErr error) {
 		root, oerr := os.OpenRoot(absWT)
 		if oerr != nil {
 			return fmt.Errorf("knowledge: open project root: %w", oerr)
@@ -541,7 +578,7 @@ func RemoveProjectFactLine(ctx context.Context, repoRoot, targetFactLine, commit
 
 	target := strings.TrimSpace(strings.TrimSuffix(targetFactLine, "\r"))
 
-	err = gitlock.WithWorktreeLock(ctx, absWT, func() (retErr error) {
+	err = withWorktreeLockOrHeld(ctx, absWT, func() (retErr error) {
 		root, oerr := os.OpenRoot(absWT)
 		if oerr != nil {
 			return fmt.Errorf("knowledge: open project root: %w", oerr)
@@ -703,7 +740,7 @@ func UndoFactCommit(ctx context.Context, worktreePath, commitSHA string, clock c
 		return fmt.Errorf("knowledge: abs worktree: %w", err)
 	}
 
-	return gitlock.WithWorktreeLock(ctx, absWT, func() error {
+	return withWorktreeLockOrHeld(ctx, absWT, func() error {
 		commonDir, gerr := gitlock.ResolveGitCommonDir(ctx, absWT)
 		if gerr != nil {
 			return fmt.Errorf("knowledge: %w", gerr)

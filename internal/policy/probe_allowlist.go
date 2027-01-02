@@ -60,15 +60,20 @@ var gitAllowedProbeSubcmds = map[string]bool{
 }
 
 var findDeniedFlags = map[string]bool{
-	"-exec":    true,
-	"-execdir": true,
-	"-ok":      true,
-	"-okdir":   true,
-	"-delete":  true,
-	"-fls":     true,
-	"-fprint":  true,
-	"-fprint0": true,
-	"-fprintf": true,
+	"-exec":         true,
+	"-execdir":      true,
+	"-ok":           true,
+	"-okdir":        true,
+	"-delete":       true,
+	"-fls":          true,
+	"-fprint":       true,
+	"-fprint0":      true,
+	"-fprintf":      true,
+	"-L":            true,
+	"-H":            true,
+	"-follow":       true,
+	"-files0-from":  true,
+	"--files0-from": true,
 }
 
 var builtinProbeValidators = map[string]func(args []string) error{
@@ -78,7 +83,6 @@ var builtinProbeValidators = map[string]func(args []string) error{
 	"grep":      func(args []string) error { return validateGrepProbeArgs("grep", args) },
 	"rg":        func(args []string) error { return validateGrepProbeArgs("rg", args) },
 	"find":      validateFindProbeArgs,
-	"curl":      validateCurlProbeArgs,
 	"fastboot":  validateFastbootProbeArgs,
 }
 
@@ -108,7 +112,9 @@ func validateGitProbeArgs(args []string) error {
 	for _, a := range args[1:] {
 		if a == "--output" || strings.HasPrefix(a, "--output=") ||
 			a == "--ext-diff" || a == "--textconv" ||
-			a == "-c" || a == "-C" ||
+			a == "--no-index" || strings.HasPrefix(a, "--no-index=") ||
+			a == "--paginate" || strings.HasPrefix(a, "--paginate=") ||
+			strings.HasPrefix(a, "-c") || strings.HasPrefix(a, "-C") ||
 			a == "--config-env" || strings.HasPrefix(a, "--config-env=") ||
 			a == "--git-dir" || strings.HasPrefix(a, "--git-dir=") ||
 			a == "--work-tree" || strings.HasPrefix(a, "--work-tree=") ||
@@ -133,10 +139,20 @@ func validateFileProbeArgs(args []string) error {
 
 func validateGrepProbeArgs(bin string, args []string) error {
 	for _, a := range args {
-		if a == "--pre" || strings.HasPrefix(a, "--pre=") ||
-			a == "--pre-glob" || strings.HasPrefix(a, "--pre-glob=") ||
-			isDeniedShortOrLongFileFlag(a, 'e', 'g') {
+		flag, _, _ := strings.Cut(a, "=")
+		switch flag {
+		case "--pre", "--pre-glob", "--dereference-recursive", "--follow",
+			"--ignore-file", "--exclude-from", "--include-from":
 			return fmt.Errorf("%w: %s flag %q denied", ErrPolicyDenied, bin, a)
+		}
+		if bin == "grep" {
+			if isDeniedShortOrLongFileFlag(a, 'e') || hasShortFlag(a, 'R', 'e') {
+				return fmt.Errorf("%w: %s flag %q denied", ErrPolicyDenied, bin, a)
+			}
+		} else {
+			if isDeniedShortOrLongFileFlag(a, 'e', 'g') || hasShortFlag(a, 'L', 'e', 'g') {
+				return fmt.Errorf("%w: %s flag %q denied", ErrPolicyDenied, bin, a)
+			}
 		}
 	}
 	return nil
@@ -146,11 +162,29 @@ func validateFindProbeArgs(args []string) error {
 	for _, a := range args {
 		flag, _, _ := strings.Cut(a, "=")
 		if findDeniedFlags[flag] || strings.HasPrefix(flag, "-exec") ||
-			strings.HasPrefix(flag, "-ok") || strings.HasPrefix(flag, "-fprint") {
+			strings.HasPrefix(flag, "-ok") || strings.HasPrefix(flag, "-fprint") ||
+			isBundledFindSymlinkFlag(flag) {
 			return fmt.Errorf("%w: find flag %q denied", ErrPolicyDenied, a)
 		}
 	}
 	return nil
+}
+
+func isBundledFindSymlinkFlag(flag string) bool {
+	if !strings.HasPrefix(flag, "-") || strings.HasPrefix(flag, "--") || len(flag) < 2 {
+		return false
+	}
+	hasDenied := false
+	for i := 1; i < len(flag); i++ {
+		switch flag[i] {
+		case 'H', 'L':
+			hasDenied = true
+		case 'P':
+		default:
+			return false
+		}
+	}
+	return hasDenied
 }
 
 func validateFastbootProbeArgs(args []string) error {
@@ -211,140 +245,20 @@ func isDeniedShortOrLongFileFlag(a string, stopFlags ...byte) bool {
 		a == "--files-from" || strings.HasPrefix(a, "--files-from=") {
 		return true
 	}
-	if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
-		for i := 1; i < len(a); i++ {
-			c := a[i]
-			if c == 'f' {
-				return true
-			}
-			for _, sf := range stopFlags {
-				if c == sf {
-					return false
-				}
-			}
-		}
-	}
-	return false
+	return hasShortFlag(a, 'f', stopFlags...)
 }
 
-func validateCurlProbeArgs(args []string) error {
-	hasHTTPURL := false
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--next" {
-			return fmt.Errorf("%w: curl --next denied", ErrPolicyDenied)
-		}
-		if a == "-X" || a == "--request" {
-			if i+1 >= len(args) {
-				return fmt.Errorf("%w: curl missing method after %s", ErrPolicyDenied, a)
-			}
-			m := strings.ToUpper(args[i+1])
-			if m != "GET" && m != "HEAD" {
-				return fmt.Errorf("%w: curl method %q denied", ErrPolicyDenied, args[i+1])
-			}
-			i++
-			continue
-		}
-		if rest, ok := strings.CutPrefix(a, "--request="); ok {
-			m := strings.ToUpper(rest)
-			if m != "GET" && m != "HEAD" {
-				return fmt.Errorf("%w: curl method %q denied", ErrPolicyDenied, rest)
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "-X") && len(a) > 2 {
-			m := strings.ToUpper(a[2:])
-			if m != "GET" && m != "HEAD" {
-				return fmt.Errorf("%w: curl method %q denied", ErrPolicyDenied, a[2:])
-			}
-			continue
-		}
-		if a == "-H" || a == "--header" {
-			if i+1 >= len(args) {
-				return fmt.Errorf("%w: curl missing header value after %s", ErrPolicyDenied, a)
-			}
-			if strings.HasPrefix(strings.TrimSpace(args[i+1]), "@") {
-				return fmt.Errorf("%w: curl header @file syntax denied", ErrPolicyDenied)
-			}
-			i++
-			continue
-		}
-		if rest, ok := strings.CutPrefix(a, "--header="); ok {
-			if strings.HasPrefix(strings.TrimSpace(rest), "@") {
-				return fmt.Errorf("%w: curl header @file syntax denied", ErrPolicyDenied)
-			}
-			continue
-		}
-		if matchesCurlDeniedFlag(a) {
-			return fmt.Errorf("%w: curl flag %q denied", ErrPolicyDenied, a)
-		}
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 {
-			if hasH, val, consumedNext, herr := checkCurlBundledHeader(a, args, i); herr != nil {
-				return herr
-			} else if hasH {
-				if strings.HasPrefix(strings.TrimSpace(val), "@") {
-					return fmt.Errorf("%w: curl header @file syntax denied", ErrPolicyDenied)
-				}
-				if consumedNext {
-					i++
-				}
-				continue
-			}
-		}
-		if strings.HasPrefix(a, "@") {
-			return fmt.Errorf("%w: curl @file syntax denied", ErrPolicyDenied)
-		}
-		if strings.Contains(a, "://") {
-			if !strings.HasPrefix(a, "http://") && !strings.HasPrefix(a, "https://") {
-				return fmt.Errorf("%w: curl non-http(s) URL %q denied", ErrPolicyDenied, a)
-			}
-			hasHTTPURL = true
-		}
+func hasShortFlag(a string, target byte, stopFlags ...byte) bool {
+	if !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") || len(a) <= 1 {
+		return false
 	}
-	if !hasHTTPURL {
-		return fmt.Errorf("%w: curl probe requires an http:// or https:// URL", ErrPolicyDenied)
-	}
-	return nil
-}
-
-func checkCurlBundledHeader(a string, args []string, idx int) (hasH bool, val string, consumedNext bool, err error) {
-	for k := 1; k < len(a); k++ {
-		switch a[k] {
-		case 'H':
-			if k+1 < len(a) {
-				return true, a[k+1:], false, nil
-			}
-			if idx+1 >= len(args) {
-				return true, "", false, fmt.Errorf("%w: curl missing header value after %s", ErrPolicyDenied, a)
-			}
-			return true, args[idx+1], true, nil
-		case 'A', 'e', 'u', 'w', 'm':
-			return false, "", false, nil
-		}
-	}
-	return false, "", false, nil
-}
-
-func matchesCurlDeniedFlag(a string) bool {
-	longDenied := []string{
-		"--unix-socket", "--config", "--output", "--remote-name", "--remote-name-all",
-		"--dump-header", "--cookie", "--cookie-jar", "--netrc", "--netrc-file", "--netrc-optional",
-		"--url-query", "--upload-file", "--data", "--data-raw", "--data-binary",
-		"--data-urlencode", "--data-ascii", "--form", "--form-string", "--json",
-	}
-	for _, lf := range longDenied {
-		if a == lf || strings.HasPrefix(a, lf+"=") {
+	for i := 1; i < len(a); i++ {
+		c := a[i]
+		if c == target {
 			return true
 		}
-	}
-	if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) >= 2 {
-		// Inspect bundled short flags until an option taking a value ends the bundle.
-		for i := 1; i < len(a); i++ {
-			switch a[i] {
-			case 'K', 'o', 'O', 'D', 'c', 'b', 'n', 'T', 'd', 'F':
-				return true
-			case 'H', 'A', 'e', 'u', 'w', 'm':
-				// Option takes remainder of token as argument.
+		for _, sf := range stopFlags {
+			if c == sf {
 				return false
 			}
 		}
@@ -360,7 +274,7 @@ func matchesDeniedFlag(arg, denied string) bool {
 		return arg == denied || strings.HasPrefix(arg, denied+"=")
 	}
 	if strings.HasPrefix(denied, "-") && len(denied) == 2 {
-		return arg == denied || strings.HasPrefix(arg, denied)
+		return strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.IndexByte(arg[1:], denied[1]) >= 0
 	}
 	return arg == denied || strings.HasPrefix(arg, denied+"=")
 }

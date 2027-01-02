@@ -10,10 +10,38 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 )
+
+var (
+	gcBeforeUnlinkMu    sync.RWMutex
+	gcBeforeUnlinkHooks map[*Store]func(ctx context.Context, sha string)
+)
+
+func setGCBeforeUnlinkHook(s *Store, fn func(ctx context.Context, sha string)) {
+	gcBeforeUnlinkMu.Lock()
+	defer gcBeforeUnlinkMu.Unlock()
+	if fn == nil {
+		delete(gcBeforeUnlinkHooks, s)
+		return
+	}
+	if gcBeforeUnlinkHooks == nil {
+		gcBeforeUnlinkHooks = make(map[*Store]func(ctx context.Context, sha string))
+	}
+	gcBeforeUnlinkHooks[s] = fn
+}
+
+func (s *Store) invokeGCBeforeUnlinkHook(ctx context.Context, sha string) {
+	gcBeforeUnlinkMu.RLock()
+	fn := gcBeforeUnlinkHooks[s]
+	gcBeforeUnlinkMu.RUnlock()
+	if fn != nil {
+		fn(ctx, sha)
+	}
+}
 
 // Blob reference owner kinds stored in blob_refs.owner_kind. They mirror the SQLite trigger
 // definitions in schemaV12BlobRefsDeleteTriggersSQL and friends, so owner ids must stay
@@ -604,6 +632,19 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 	if s.blobs != nil {
 		var fsErrs []error
 		for _, c := range cands {
+			s.invokeGCBeforeUnlinkHook(ctx, c.sha)
+			// Re-check every live CAS reference source immediately before deleting the
+			// blob file so a concurrent upload or row insert that re-referenced the same
+			// SHA-256 between tx.Commit() and s.blobs.Delete() can never lose its file.
+			// Fail closed on re-check error and preserve the file.
+			referenced, rerr := s.isBlobHashReferenced(ctx, c.sha)
+			if rerr != nil {
+				fsErrs = append(fsErrs, fmt.Errorf("db: recheck unreferenced blob %s: %w", c.sha, rerr))
+				continue
+			}
+			if referenced {
+				continue
+			}
 			if err := s.blobs.Delete(c.relPath); err != nil && !errors.Is(err, blobs.ErrBlobNotFound) {
 				fsErrs = append(fsErrs, err)
 			}

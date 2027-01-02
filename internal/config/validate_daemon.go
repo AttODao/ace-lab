@@ -590,6 +590,9 @@ func validateExecutionConfig(ex ExecutionConfig) error {
 	if ex.ActivityTimeoutS < 0 {
 		return fmt.Errorf("%w: execution.activity_timeout_s must be >= 0, got %d", ErrInvalidConfig, ex.ActivityTimeoutS)
 	}
+	if ex.CompactionTimeoutS < 0 {
+		return fmt.Errorf("%w: execution.compaction_timeout_s must be >= 0, got %d", ErrInvalidConfig, ex.CompactionTimeoutS)
+	}
 	if ex.OffloadBrokerURL != "" {
 		if err := validateHTTPURL(ex.OffloadBrokerURL); err != nil {
 			return fmt.Errorf("%w: execution.offload_broker_url: %v", ErrInvalidConfig, err)
@@ -608,6 +611,91 @@ func validateExecutionConfig(ex ExecutionConfig) error {
 	case "", OffloadDirtyWorktreePolicyExternalSync, OffloadDirtyWorktreePolicyFallbackLocal, OffloadDirtyWorktreePolicyReject:
 	default:
 		return fmt.Errorf("%w: execution.dirty_worktree_policy %q invalid", ErrInvalidConfig, ex.OffloadDirtyWorktreePolicy)
+	}
+	if err := validateSandboxConfig(ex.Sandbox); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateSandboxConfig(sb SandboxConfig) error {
+	switch sb.Mode {
+	case "", "off", "read_only", "workspace_write":
+	default:
+		return fmt.Errorf("%w: execution.sandbox.mode %q invalid (must be off|read_only|workspace_write)", ErrInvalidConfig, sb.Mode)
+	}
+	switch sb.Backend {
+	case "", "auto", "landlock", "bwrap", "seatbelt":
+	default:
+		return fmt.Errorf("%w: execution.sandbox.backend %q invalid (must be auto|landlock|bwrap|seatbelt)", ErrInvalidConfig, sb.Backend)
+	}
+	for i, p := range sb.DeniedReadPaths {
+		if strings.TrimSpace(p) == "" {
+			return fmt.Errorf("%w: execution.sandbox.denied_read_paths[%d] is blank", ErrInvalidConfig, i)
+		}
+		for _, r := range p {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: execution.sandbox.denied_read_paths[%d] contains control character", ErrInvalidConfig, i)
+			}
+		}
+	}
+	if sb.SentinelUnixSocket != "" {
+		if strings.TrimSpace(sb.SentinelUnixSocket) == "" {
+			return fmt.Errorf("%w: execution.sandbox.sentinel_unix_socket is blank", ErrInvalidConfig)
+		}
+		for _, r := range sb.SentinelUnixSocket {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: execution.sandbox.sentinel_unix_socket contains control character", ErrInvalidConfig)
+			}
+		}
+	}
+	seenEnv := make(map[string]bool, len(sb.CredentialMasks))
+	for i, m := range sb.CredentialMasks {
+		envVar := strings.TrimSpace(m.EnvVar)
+		if envVar == "" {
+			return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].env_var is required", ErrInvalidConfig, i)
+		}
+		if strings.ContainsRune(envVar, '=') {
+			return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].env_var %q contains '='", ErrInvalidConfig, i, envVar)
+		}
+		for _, r := range envVar {
+			if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+				return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].env_var contains invalid character", ErrInvalidConfig, i)
+			}
+		}
+		if seenEnv[envVar] {
+			return fmt.Errorf("%w: execution.sandbox.credential_masks[%d] duplicate env_var %q", ErrInvalidConfig, i, envVar)
+		}
+		seenEnv[envVar] = true
+
+		if len(m.AllowedHosts) == 0 {
+			return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].allowed_hosts must not be empty", ErrInvalidConfig, i)
+		}
+		for j, h := range m.AllowedHosts {
+			trimmed := strings.TrimSpace(h)
+			if trimmed == "" {
+				return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].allowed_hosts[%d] is blank", ErrInvalidConfig, i, j)
+			}
+			for _, r := range trimmed {
+				if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+					return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].allowed_hosts[%d] contains invalid character", ErrInvalidConfig, i, j)
+				}
+			}
+		}
+		if strings.TrimSpace(m.SecretFile) == "" {
+			return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].secret_file is required", ErrInvalidConfig, i)
+		}
+		for _, r := range m.SecretFile {
+			if r == 0 || unicode.IsControl(r) {
+				return fmt.Errorf("%w: execution.sandbox.credential_masks[%d].secret_file contains control character", ErrInvalidConfig, i)
+			}
+		}
+	}
+	if len(sb.CredentialMasks) > 0 && sb.EffectiveMode() != "off" && !sb.EffectiveAllowNetwork() && strings.TrimSpace(sb.SentinelUnixSocket) == "" {
+		return fmt.Errorf(
+			"%w: execution.sandbox.credential_masks cannot be used when sandbox.mode=%q and allow_network=false without sentinel_unix_socket",
+			ErrInvalidConfig, sb.EffectiveMode(),
+		)
 	}
 	return nil
 }

@@ -447,7 +447,7 @@ downstream skips on a failed upstream are applied by the Flow engine with the ta
 | IPC | `POST /internal/ipc/mcp` | MCP JSON-RPC over IPC for spawned engine processes. |
 | IPC | `POST <pre-tool-use path>` | Policy Broker pre-tool-use hook. |
 | IPC | `POST <steer-drained path>` | Steer-drain notification hook. |
-| IPC | `POST <stop-check path>` | `handleIPCStopCheck` cooperative stop check. |
+| IPC | `POST <stop-check path>` | `handleIPCStopCheck` cooperative stop check. Default `Options.StopCheckFailClosed = false` preserves fail-open behavior; when `StopCheckFailClosed = true` (`SetStopCheckFailClosed(true)`), timeouts, context errors, unavailable ACP runtime, or stop-check hook errors return HTTP `503` with `{"decision":"deny",...}`. |
 | IPC | `/` | JSON 404 (`not_found`, "IPC endpoint not found"). |
 
 ## Part B — MCP Tool Registry
@@ -551,9 +551,31 @@ operator configures a backend:
 - **`no`** for `critic` — `DisableAllTools = true` exposes no MCP server at all, so no tool is
   listed regardless of web configuration.
 - Both tools are read-only and parallel-safe, prefix every result with the
-  `[untrusted external web content]` banner, scrub ANSI escapes and credential-shaped tokens, and
-  cap the backend response at `4 MiB`; `ace_web_fetch` rejects loopback, private, and link-local
-  destinations.
+  `[untrusted external web content]` banner, scrub ANSI escapes, invisible/zero-width/bidi/tag/control
+  Unicode (`procutil.StripInvisibleUnicode`, logged/counted before token redaction so ZWSP-smuggled
+  secrets are still redacted), and credential-shaped tokens, and cap the backend response at `4 MiB`.
+  `ace_web_fetch` validates target URLs pre-dispatch (scheme, literal IP, and DNS resolution via
+  `WithWebDNSLookup`, rejecting loopback, private, link-local, CGNAT, NAT64, 6to4, Teredo,
+  unspecified, multicast, and reserved ranges after unmapping IPv4-mapped IPv6), refuses backend
+  `3xx` redirects (`defaultWebHTTPClient` returns `http.ErrUseLastResponse`), re-validates both
+  upstream `final_url` and `url` before rendering any content, and exposes
+  `NewSSRFGuardedHTTPClient` guarding direct connections, redirects, and DNS rebinding.
+- **Read-only probe allowlist (`ValidateReadOnlyProbe`, Check #1 in `ace_request_handoff` / Check #2
+  in `handoff-reply`)**: `curl` is removed from the built-in read-only probe allowlist (default-deny).
+  Exact built-in rules: `systemctl` permits only flags `--user`, `--system`, `--no-pager`,
+  `--plain`, `--quiet`, `-q` and subcommands `is-active`, `is-enabled`, `is-failed`, `status`,
+  `show`, `list-units`, `list-timers`; `git` permits only `status`, `rev-parse`, `diff`, `log`,
+  `show`, `ls-files` and denies `--output*`, `--ext-diff`, `--textconv`, `--no-index*`,
+  `--paginate*`, `-c*`, `-C*`, `--config-env*`, `--git-dir*`, `--work-tree*`, `--exec-path*`,
+  `--exec*`, `--upload-pack*`, `--open-files-in-pager*`; `find` denies `-exec*`, `-ok*`, `-delete`,
+  `-fls`, `-fprint*`, `-L`, `-H`, bundled `-H`/`-L` symlink flags, `-follow`, `-files0-from`, and
+  `--files0-from`; `grep` and `rg` deny `--pre*`, `--pre-glob*`, `-f` (and bundled short flags
+  containing `'f'`), `--file*`, `--files-from*`, `--dereference-recursive*`, `--follow*`,
+  `--ignore-file*`, `--exclude-from*`, and `--include-from*`, plus `grep -R` (and bundled short
+  flags containing `'R'`) and `rg -L` (and bundled short flags containing `'L'`); custom
+  `allow_probe_commands[].denied_flags` single-character short flags (`-x`) match across all
+  characters of bundled short flags (e.g., `-ni` matches denied `-i`) without matching `--*` long
+  flags.
 - When a backend is configured, `WebSearchConfig.EffectiveDenyNativeSearch()` (default `true`,
   overridable via `[web_search].deny_native_search = false`) makes the ACP `PreToolUse` hook deny the
   engine-native `search_web` tool with a redirect to `ace_web_search` / `ace_web_fetch`.
@@ -815,7 +837,11 @@ gated on `isWorkspaceAdminPreset`):
   and method declarations for `.go` files, and headings plus top-level declarations (class, func,
   def, struct, enum, interface, and similar) for text formats. `ace_read` always enforces
   `policy.Broker` `AccessRead` on the canonical path and still rejects binary/NUL/invalid-UTF-8
-  files. An optional batch `paths[]` (mutually exclusive with `path`, at most `20` paths) reads
+  files. `ace_read` opens the canonical target with `procutil.OpenFileNoFollow` (`O_NOFOLLOW`) and
+  verifies `Lstat` vs `Fstat` device/inode identity before reading, failing closed with zero skill-hit
+  side effects on symlink-swap or inode-swap TOCTOU races; `procutil.ReadFileNoFollow` additionally
+  opens with `O_NONBLOCK` so a FIFO-swap TOCTOU between `Lstat` and open cannot block indefinitely
+  before `f.Stat` rejects non-regular files and verifies inode identity. An optional batch `paths[]` (mutually exclusive with `path`, at most `20` paths) reads
   several files in one call: every path independently passes its own `policy.Broker` `AccessRead`
   authorization plus the regular-file and UTF-8 check (so a denied, binary, or non-regular entry
   fails on its own without leaking content), and the combined per-path windows are capped
@@ -862,11 +888,20 @@ Full catalog in `docs/contracts/timeouts.md`; the MCP-visible behavior is:
 - **`ace_shell`** — `mcp.DefaultShellTimeout` is `0`, so a shell call is bounded by caller
   cancellation and PGID reap (`SIGTERM` grace `500ms` before `SIGKILL`) rather than a hard
   wall-clock cap. When offload is configured, a heavy command matching
-  `execution.auto_offload_patterns` is transparently delegated to the execution router.
+  `execution.auto_offload_patterns` is transparently delegated to the execution router. When
+  `execution.sandbox.mode != "off"` (`WithSandboxPolicy`), local `ace_shell` (both direct and
+  RTK-wrapped) and local `ace_macro` shell steps execute through `procutil.PrepareSandboxedCommand`
+  and fail closed on `procutil.ErrSandboxUnavailable` with `0` spawns when `fail_if_unavailable` is
+  `true`.
 - **`ace_exec` / `ace_macro` (`action="run"`)** — `backend` `""`/`"default"` routes through
   `gate.ExecutionRouter` to the offload backend when `execution.offload_broker_url != ""` and the
   request is `lock_class == "heavy"` or matches `execution.auto_offload_patterns`; everything else
   runs locally, and a standalone setup (`offload_broker_url == ""`) falls back cleanly to local.
+  Active `SandboxPolicy` is forwarded on `ExecRequest.Sandbox` (and wired as the `LocalExecutor`
+  default with daemon secret paths in `DeniedReadPaths` and `os.Executable()` `__sandbox-exec` as
+  the Linux Landlock trampoline). `policy.RenderAndValidateMacroStep` additionally rejects any macro
+  template, parameter default, argument, or rendered command containing invisible, bidi, Unicode
+  Tag, or dangerous C0/C1 control runes (`procutil.InspectInvisibleUnicode`).
   Explicit `backend = "local"` / `"offload"` always wins. Detached results
   (`detached_queued` / `detached_running`) carry a JSON payload that includes
   `executed_backend` (the backend that actually ran the command) and `routing_reason` (why that

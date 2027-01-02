@@ -21,9 +21,11 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/server"
+	"github.com/AttODao/ace-lab/internal/ship"
 )
 
 func ctlCommands() []cliCommand {
@@ -431,11 +433,35 @@ func goCacheDir() string {
 	return ""
 }
 
+func sameCleanPath(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if absA, err := filepath.Abs(a); err == nil {
+		a = absA
+	}
+	if absB, err := filepath.Abs(b); err == nil {
+		b = absB
+	}
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	if evalA, err := filepath.EvalSymlinks(a); err == nil && evalA != "" {
+		a = filepath.Clean(evalA)
+	}
+	if evalB, err := filepath.EvalSymlinks(b); err == nil && evalB != "" {
+		b = filepath.Clean(evalB)
+	}
+	return a == b
+}
+
 func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("ctl gc", flag.ContinueOnError)
 	addr := fs.String("addr", "", "optional running daemon HTTP base URL (calls POST /api/v1/ops/gc)")
 	configDir := fs.String("config-dir", "", "optional config directory")
 	dataDir := fs.String("data-dir", "", "optional data directory (offline mode)")
+	runtimeDir := fs.String("runtime-dir", "", "optional runtime directory (offline mode; defaults to resolved daemon runtime_dir)")
 	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 	var pluginDirs stringSliceFlag
 	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
@@ -461,7 +487,10 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	}
 
 	resolvedData := strings.TrimSpace(*dataDir)
+	explicitRuntimeDir := strings.TrimSpace(*runtimeDir)
+	resolvedRuntime := explicitRuntimeDir
 	var dcfg config.DaemonConfig
+	cfgLoaded := false
 	if strings.TrimSpace(*configDir) != "" {
 		loaded, err := config.ResolveDaemonConfigWithPlugins(*configDir, pluginDirs)
 		if err != nil {
@@ -470,18 +499,57 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 			}
 		} else {
 			dcfg = loaded
+			cfgLoaded = true
 			if resolvedData == "" {
 				resolvedData = dcfg.DataDir
+			}
+			if resolvedRuntime == "" {
+				resolvedRuntime = strings.TrimSpace(dcfg.RuntimeDir)
 			}
 		}
 	}
 	if resolvedData == "" {
 		resolvedData = defaultDataDir()
 	}
+	if resolvedRuntime == "" {
+		resolvedRuntime = defaultRuntimeDir()
+	}
+
+	// Acquire BOTH leader.lock and <data_dir>/gc.lock BEFORE db.Open or any filesystem
+	// scan so offline GC fails closed immediately with zero mutations when a daemon or
+	// another offline GC holds either lock.
+	leaderLock, err := acp.AcquireLeaderLock(resolvedRuntime)
+	if err != nil {
+		if errors.Is(err, acp.ErrLeaderLockHeld) {
+			return fmt.Errorf("ctl gc: daemon leader lock is held (%s); run online GC with 'ace-ctl gc --addr <addr>': %w", filepath.Join(resolvedRuntime, "leader.lock"), err)
+		}
+		return fmt.Errorf("ctl gc: acquire leader lock: %w", err)
+	}
+	defer func() {
+		if rerr := leaderLock.Release(); rerr != nil {
+			retErr = errors.Join(retErr, rerr)
+		}
+	}()
+
+	gcLockPath := filepath.Join(resolvedData, "gc.lock")
+	gcLock, err := procutil.TryAcquireExclusiveFileLock(gcLockPath)
+	if err != nil {
+		if errors.Is(err, procutil.ErrFileLocked) {
+			return fmt.Errorf("ctl gc: data_dir gc lock is held (%s) by a running daemon or another offline GC; run online GC with 'ace-ctl gc --addr <addr>': %w", gcLockPath, err)
+		}
+		return fmt.Errorf("ctl gc: acquire gc lock: %w", err)
+	}
+	defer func() {
+		if rerr := gcLock.Release(); rerr != nil {
+			retErr = errors.Join(retErr, rerr)
+		}
+	}()
+
 	// Offline GC may target a data dir different from the configured one, so protected
-	// cache-root checks must be evaluated against the effective data dir actually in use.
+	// cache-root checks must be evaluated against the effective data/runtime dirs actually in use.
 	effCfg := dcfg
 	effCfg.DataDir = resolvedData
+	effCfg.RuntimeDir = resolvedRuntime
 	blobStore, err := blobs.NewStore(filepath.Join(resolvedData, "blobs"))
 	if err != nil {
 		return err
@@ -577,9 +645,12 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 			orphanDirsPruned += n
 			orphanDirsBytes += b
 		}
-		if rd := strings.TrimSpace(dcfg.RuntimeDir); rd != "" {
+		if explicitRuntimeDir != "" || strings.TrimSpace(dcfg.RuntimeDir) != "" {
+			// Always prune the exact resolvedRuntime for which leader.lock was acquired
+			// (explicitRuntimeDir takes precedence over dcfg.RuntimeDir, never the reverse)
+			// so an unlocked live daemon's runtime dir can never be pruned.
 			for _, sub := range []string{"add-dirs", "ephemeral"} {
-				if n, b, rerr := procutil.PruneOrphanSubdirs(filepath.Join(rd, sub), liveNames, cacheRetention, now); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				if n, b, rerr := procutil.PruneOrphanSubdirs(filepath.Join(resolvedRuntime, sub), liveNames, cacheRetention, now); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 					log.Printf("ctl gc: prune orphan runtime %s dirs: %v", sub, rerr)
 				} else {
 					orphanDirsPruned += n
@@ -588,7 +659,21 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 			}
 		}
 	}
-	if liveWTs, werr := store.ListLiveWorktreePaths(ctx); werr == nil {
+	projRoots := make(map[string]string)
+	if rows, qerr := store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`); qerr == nil {
+		for rows.Next() {
+			var pid, rp string
+			if serr := rows.Scan(&pid, &rp); serr == nil && strings.TrimSpace(pid) != "" && strings.TrimSpace(rp) != "" {
+				projRoots[strings.TrimSpace(pid)] = strings.TrimSpace(rp)
+			}
+		}
+		if cerr := rows.Close(); cerr != nil {
+			log.Printf("ctl gc: close project roots rows: %v", cerr)
+		}
+	}
+	var liveWTs []string
+	if wts, werr := store.ListLiveWorktreePaths(ctx); werr == nil {
+		liveWTs = wts
 		flowScratchRoot := filepath.Join(resolvedData, "worktrees", "_scratch")
 		cleanFlowScratch := filepath.Clean(flowScratchRoot)
 		liveFlowScratch := make(map[string]bool)
@@ -610,24 +695,93 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 			orphanDirsPruned += n
 			orphanDirsBytes += b
 		}
-		projRoots := make(map[string]string)
-		if rows, qerr := store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`); qerr == nil {
-			for rows.Next() {
-				var pid, rp string
-				if serr := rows.Scan(&pid, &rp); serr == nil && strings.TrimSpace(pid) != "" && strings.TrimSpace(rp) != "" {
-					projRoots[strings.TrimSpace(pid)] = strings.TrimSpace(rp)
-				}
-			}
-			if cerr := rows.Close(); cerr != nil {
-				log.Printf("ctl gc: close project roots rows: %v", cerr)
-			}
-		}
 		if n, b, werr := server.PruneOrphanManagedWorktrees(ctx, filepath.Join(resolvedData, "worktrees"), liveWTs, projRoots, cacheRetention, now); werr != nil && !errors.Is(werr, os.ErrNotExist) {
 			log.Printf("ctl gc: prune orphan managed worktrees: %v", werr)
 		} else {
 			orphanDirsPruned += n
 			orphanDirsBytes += b
 		}
+	}
+
+	checkpointsPruned := 0
+	cpRetentionSec := config.EffectiveCheckpointRetentionSec(userSettings, dcfg.Ship)
+	activeRefs := make(map[string]struct{})
+	// Fail closed on any checkpoints read error: never sweep orphan Git checkpoint refs
+	// with an empty or partial activeRefs set, which could destroy active checkpoints.
+	cpRows, qerr := store.Reader().QueryContext(ctx, `SELECT session_id, turn_seq FROM checkpoints;`)
+	if qerr != nil {
+		log.Printf("ctl gc: query active checkpoints: %v", qerr)
+		return fmt.Errorf("ctl gc: query active checkpoints: %w", qerr)
+	}
+	for cpRows.Next() {
+		var sid string
+		var turnSeq int
+		if serr := cpRows.Scan(&sid, &turnSeq); serr != nil {
+			cerr := cpRows.Close()
+			scanErr := errors.Join(serr, cerr)
+			log.Printf("ctl gc: scan active checkpoints: %v", scanErr)
+			return fmt.Errorf("ctl gc: scan active checkpoints: %w", scanErr)
+		}
+		if strings.TrimSpace(sid) != "" {
+			activeRefs[ship.CheckpointRefName(sid, turnSeq)] = struct{}{}
+		}
+	}
+	if rerr := cpRows.Err(); rerr != nil {
+		cerr := cpRows.Close()
+		iterErr := errors.Join(rerr, cerr)
+		log.Printf("ctl gc: iterate active checkpoints: %v", iterErr)
+		return fmt.Errorf("ctl gc: iterate active checkpoints: %w", iterErr)
+	}
+	if cerr := cpRows.Close(); cerr != nil {
+		log.Printf("ctl gc: close active checkpoints: %v", cerr)
+		return fmt.Errorf("ctl gc: close active checkpoints: %w", cerr)
+	}
+	cpMgr := ship.NewCheckpointManager(store, resolvedRuntime, ship.WithRetention(dcfg.Ship.CheckpointMaxTurns, dcfg.Ship.CheckpointRetentionDays))
+	seenCommonDirs := make(map[string]bool)
+	sweepOrphanRefs := func(rawDir string) {
+		cand := strings.TrimSpace(rawDir)
+		if cand == "" {
+			return
+		}
+		st, stErr := os.Stat(cand)
+		if stErr != nil || !st.IsDir() {
+			return
+		}
+		commonDir, rerr := gitlock.ResolveGitCommonDir(ctx, cand)
+		if rerr != nil || strings.TrimSpace(commonDir) == "" {
+			return
+		}
+		canon := filepath.Clean(commonDir)
+		if eval, eerr := filepath.EvalSymlinks(canon); eerr == nil && eval != "" {
+			canon = filepath.Clean(eval)
+		}
+		if seenCommonDirs[canon] {
+			return
+		}
+		seenCommonDirs[canon] = true
+		pruned, gerr := cpMgr.GCOrphanRefs(ctx, cand, activeRefs, cpRetentionSec)
+		if gerr != nil {
+			log.Printf("ctl gc: gc orphan checkpoint refs in %s: %v", cand, gerr)
+			return
+		}
+		checkpointsPruned += len(pruned)
+	}
+	for _, rp := range projRoots {
+		sweepOrphanRefs(rp)
+	}
+	// Only sweep dcfg.Projects when --data-dir matches dcfg.DataDir so a cross-data-dir
+	// override never sweeps another daemon's repos against the wrong DB's activeRefs.
+	cfgDataDir := strings.TrimSpace(dcfg.DataDir)
+	if cfgLoaded && cfgDataDir == "" {
+		cfgDataDir = defaultDataDir()
+	}
+	if cfgLoaded && sameCleanPath(resolvedData, cfgDataDir) {
+		for _, pc := range dcfg.Projects {
+			sweepOrphanRefs(pc.RootPath)
+		}
+	}
+	for _, wt := range liveWTs {
+		sweepOrphanRefs(wt)
 	}
 	if werr := store.CheckpointWAL(ctx); werr != nil {
 		log.Printf("ctl gc: wal checkpoint: %v", werr)
@@ -637,7 +791,7 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 		"stale_uploads_deleted": staleUploadsDeleted,
 		"orphan_blobs_deleted":  orphanBlobsDeleted,
 		"orphan_blobs_bytes":    orphanBlobsBytes,
-		"checkpoints_pruned":    0,
+		"checkpoints_pruned":    checkpointsPruned,
 		"fts_rebuilt":           true,
 		"outbox_pruned":         outboxPruned,
 		"gocache_pruned_files":  gocachePrunedFiles,

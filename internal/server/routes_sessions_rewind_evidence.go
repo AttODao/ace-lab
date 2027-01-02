@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -29,6 +30,12 @@ var (
 	errSessionBusy         = errors.New("session is busy")
 	errSessionArchived     = errors.New("session is archived")
 	errSideSessionReadOnly = errors.New("side sessions are read-only")
+
+	// postCommitBeforeReplayResetHook is an unexported test-only synchronization hook
+	// invoked after DB commit and before ResetSessionForReplay while holding
+	// LockSessionMutation so concurrency tests can fire StopSession deterministically
+	// without time.Sleep.
+	postCommitBeforeReplayResetHook atomic.Pointer[func(sessionID string)]
 )
 
 func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
@@ -178,6 +185,12 @@ func (s *Server) buildTurnRecordsFromEventsRange(ctx context.Context, sessionID 
 }
 
 func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, uptoTurn int) error {
+	releaseMut, lockErr := s.coordinator().LockSessionMutationContext(ctx, sessionID)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer releaseMut()
+
 	row, err := s.loadSessionRow(ctx, sessionID)
 	if err != nil {
 		return err
@@ -210,6 +223,7 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	if perr != nil {
 		return perr
 	}
+	s.coordinator().BumpTurnGen(sessionID)
 	res, uerr := s.store.Writer().ExecContext(ctx,
 		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, turn_count = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 		uptoTurn, s.clock.Now().Unix(), sessionID,
@@ -238,10 +252,16 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 		// pre-rewind plan credit.
 		s.mcp.ResetSessionAfterRewind(sessionID, uptoTurn)
 	}
+	if hook := postCommitBeforeReplayResetHook.Load(); hook != nil && *hook != nil {
+		(*hook)(sessionID)
+	}
 	if s.acp != nil {
 		// Pass empty stateDelta so RunTurn's prepareReplay injects <system-state-delta kind="replay"> once.
-		// The DB rewind is already committed: tear the worker down on a detached bounded
-		// context so a canceled request can never leave stale in-memory session state.
+		// The DB rewind is already committed and LockSessionMutation serializes next-turn
+		// dispatch, compactSession, and RewindSession: only Level-2 StopSession can bump
+		// TurnGen concurrently, and StopSession does not clear WorkerManager replay state.
+		// Run ResetSessionForReplay unconditionally on a detached bounded context so SQLite
+		// and WorkerManager never drift out of sync, while StopSession stays on Level 2 fast path.
 		resetCtx, resetCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer resetCancel()
 		if rerr := s.acp.ResetSessionForReplay(resetCtx, sessionID, pruned, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
@@ -694,6 +714,10 @@ func (s *Server) compactSessionInPlace(ctx context.Context, row sessionRow, thro
 // dispatch can order the context_compaction notification strictly after its assistant_message
 // event on the EventBus (monotonic seq). A nil callback means nothing was committed.
 func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionRow, throughTurn, beforePct int, trigger string) (compactResult, func(), error) {
+	return s.compactSessionInPlaceDeferredWithStage2Timeout(ctx, row, throughTurn, beforePct, trigger, 0)
+}
+
+func (s *Server) compactSessionInPlaceDeferredWithStage2Timeout(ctx context.Context, row sessionRow, throughTurn, beforePct int, trigger string, stage2Timeout time.Duration) (compactResult, func(), error) {
 	if isSideSessionRow(row) {
 		return compactResult{}, nil, fmt.Errorf("%w: cannot compact a side session", errSideSessionReadOnly)
 	}
@@ -784,7 +808,16 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 	summary := procutil.TruncateUTF8Bytes(stage1Input, maxCompactionSummaryBytes)
 	summarizerUsed := false
 	if !stage1Gate && !s.fixtureMode && s.acp != nil {
-		if llmSummary, ok := s.summarizeCompactionContext(ctx, row, stage1Input); ok {
+		stage2Ctx := ctx
+		var stage2Cancel context.CancelFunc
+		if stage2Timeout > 0 {
+			stage2Ctx, stage2Cancel = context.WithTimeout(ctx, stage2Timeout)
+		}
+		llmSummary, ok := s.summarizeCompactionContext(stage2Ctx, row, stage1Input)
+		if stage2Cancel != nil {
+			stage2Cancel()
+		}
+		if ok {
 			// Keep ONLY the concise LLM summary; never re-append the raw Stage 1 transcript.
 			summary = procutil.TruncateUTF8Bytes(llmSummary, maxCompactionSummaryBytes)
 			summarizerUsed = true
@@ -821,6 +854,12 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 		return compactResult{}, nil, mErr
 	}
 	payloadJSON := string(rawPayload)
+
+	releaseMut, lockErr := s.coordinator().LockSessionMutationContext(ctx, row.ID)
+	if lockErr != nil {
+		return compactResult{}, nil, lockErr
+	}
+	defer releaseMut()
 
 	tx, bErr := s.store.Writer().BeginTx(ctx, nil)
 	if bErr != nil {
@@ -880,6 +919,7 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 	); uErr != nil {
 		return compactResult{}, nil, uErr
 	}
+	s.coordinator().BumpTurnGen(row.ID)
 	if cmErr := tx.Commit(); cmErr != nil {
 		return compactResult{}, nil, cmErr
 	}
@@ -887,10 +927,16 @@ func (s *Server) compactSessionInPlaceDeferred(ctx context.Context, row sessionR
 	publishEvent := func() {
 		s.bus.Publish(notifyEventFromRecord(seq, row.ID, throughTurn, 1, "state_delta", summary, payloadJSON, nowUnix))
 	}
+	if hook := postCommitBeforeReplayResetHook.Load(); hook != nil && *hook != nil {
+		(*hook)(row.ID)
+	}
 	if s.acp != nil {
-		// The checkpoint is already committed, so worker teardown must not depend on the
-		// caller's context: a disconnect or Stop right after commit would otherwise leave
-		// stale in-memory acpSessionID/history behind. Run the reset detached and bounded.
+		// The checkpoint is already committed and LockSessionMutation serializes next-turn
+		// dispatch, compactSession, and RewindSession: only Level-2 StopSession can bump
+		// TurnGen concurrently, and StopSession does not clear WorkerManager replay state.
+		// Run ResetSessionForReplay unconditionally on a detached bounded context so a
+		// concurrent StopSession or disconnect right after commit can never leave stale
+		// in-memory acpSessionID/history behind, while StopSession stays on Level 2 fast path.
 		resetCtx, resetCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer resetCancel()
 		if rerr := s.acp.ResetSessionForReplay(resetCtx, row.ID, nil, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {

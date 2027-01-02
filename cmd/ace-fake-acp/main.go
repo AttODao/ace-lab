@@ -147,10 +147,20 @@ func main() {
 	}
 }
 
+// parkForever blocks indefinitely using a long-period ticker so Go's runtime
+// deadlock detector never terminates parked helper processes prematurely.
+func parkForever() {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for range ticker.C {
+	}
+}
+
 func runMain(args []string) error {
 	// Internal self-reexec modes for process-group / SIG_IGN grandchild tests.
 	if len(args) >= 1 && args[0] == "--fake-sleep" {
-		select {}
+		parkForever()
+		return nil
 	}
 	if len(args) >= 2 && args[0] == "--sigign-grandchild" {
 		return runSigIgnGrandchild(args[1])
@@ -267,7 +277,8 @@ func runSigIgnGrandchild(pidFile string) error {
 			return err
 		}
 	}
-	select {}
+	parkForever()
+	return nil
 }
 
 func runSigIgnLeaf(pidFile string) error {
@@ -285,7 +296,8 @@ func runSigIgnLeaf(pidFile string) error {
 			return err
 		}
 	}
-	select {}
+	parkForever()
+	return nil
 }
 
 func appendPIDFsync(path string, pid int) (retErr error) {
@@ -789,7 +801,8 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "grandchild_armed", ""); err != nil {
 			return err
 		}
-		select {}
+		parkForever()
+		return nil
 	}
 
 	if pidFile, ok := extractDirectiveArg(directiveText, "SPAWN_SIGIGN_GRANDCHILD"); ok {
@@ -826,7 +839,8 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "grandchild_armed", ""); err != nil {
 			return err
 		}
-		select {}
+		parkForever()
+		return nil
 	}
 
 	if pidFile, ok := extractDirectiveArg(directiveText, "HANG_STDOUT"); ok {
@@ -836,7 +850,8 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "hang_stdout", ""); err != nil {
 			return err
 		}
-		select {}
+		parkForever()
+		return nil
 	}
 
 	if ctrlSock, ok := extractDirectiveArg(directiveText, "HEARTBEAT_STREAM"); ok {
@@ -937,7 +952,8 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if err := s.sendUpdate(params.SessionID, "fake_ready", "sibling_alive", ""); err != nil {
 			return err
 		}
-		select {}
+		parkForever()
+		return nil
 	}
 
 	if strings.Contains(directiveText, "[FAKE:WAIT_STEER]") {

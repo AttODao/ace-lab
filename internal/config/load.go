@@ -443,18 +443,30 @@ type rawDaemonConfig struct {
 	ScheduledJobs             []ScheduledJobConfig `toml:"scheduled_jobs"`
 }
 
+type rawSandboxConfig struct {
+	Mode               *string                `toml:"mode"`
+	Backend            *string                `toml:"backend"`
+	FailIfUnavailable  *bool                  `toml:"fail_if_unavailable"`
+	AllowNetwork       *bool                  `toml:"allow_network"`
+	DeniedReadPaths    []string               `toml:"denied_read_paths"`
+	CredentialMasks    []CredentialMaskConfig `toml:"credential_masks"`
+	SentinelUnixSocket string                 `toml:"sentinel_unix_socket"`
+}
+
 type rawExecutionConfig struct {
-	LightConcurrency           *int      `toml:"light_concurrency"`
-	HeavyConcurrency           *int      `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS          *int      `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS           *int      `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS           *int      `toml:"activity_timeout_s"`
-	OffloadBrokerURL           string    `toml:"offload_broker_url"`
-	OffloadCommand             *string   `toml:"offload_command"`
-	OffloadLeaseTTLSec         *int      `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec         *int      `toml:"offload_wol_grace_s"`
-	OffloadDirtyWorktreePolicy string    `toml:"dirty_worktree_policy"`
-	AutoOffloadPatterns        *[]string `toml:"auto_offload_patterns"`
+	LightConcurrency           *int             `toml:"light_concurrency"`
+	HeavyConcurrency           *int             `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          *int             `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           *int             `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           *int             `toml:"activity_timeout_s"`
+	CompactionTimeoutS         *int             `toml:"compaction_timeout_s"`
+	OffloadBrokerURL           string           `toml:"offload_broker_url"`
+	OffloadCommand             *string          `toml:"offload_command"`
+	OffloadLeaseTTLSec         *int             `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         *int             `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string           `toml:"dirty_worktree_policy"`
+	AutoOffloadPatterns        *[]string        `toml:"auto_offload_patterns"`
+	Sandbox                    rawSandboxConfig `toml:"sandbox"`
 }
 
 type rawQuotaConfig struct {
@@ -857,6 +869,29 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		autoOffloadPatterns = append([]string{}, *r.Execution.AutoOffloadPatterns...)
 	}
 
+	sandboxFailIfUnavailable := boolOr(r.Execution.Sandbox.FailIfUnavailable, true)
+	sandboxAllowNetwork := boolOr(r.Execution.Sandbox.AllowNetwork, false)
+	var credentialMasks []CredentialMaskConfig
+	if len(r.Execution.Sandbox.CredentialMasks) > 0 {
+		credentialMasks = make([]CredentialMaskConfig, len(r.Execution.Sandbox.CredentialMasks))
+		for i, cm := range r.Execution.Sandbox.CredentialMasks {
+			credentialMasks[i] = CredentialMaskConfig{
+				EnvVar:       cm.EnvVar,
+				AllowedHosts: append([]string(nil), cm.AllowedHosts...),
+				SecretFile:   cm.SecretFile,
+			}
+		}
+	}
+	sandboxCfg := SandboxConfig{
+		Mode:               strOr(r.Execution.Sandbox.Mode, "off"),
+		Backend:            strOr(r.Execution.Sandbox.Backend, "auto"),
+		FailIfUnavailable:  &sandboxFailIfUnavailable,
+		AllowNetwork:       &sandboxAllowNetwork,
+		DeniedReadPaths:    append([]string(nil), r.Execution.Sandbox.DeniedReadPaths...),
+		CredentialMasks:    credentialMasks,
+		SentinelUnixSocket: r.Execution.Sandbox.SentinelUnixSocket,
+	}
+
 	return DaemonConfig{
 		ListenAddr:                listenAddr,
 		CompatStatusListen:        r.CompatStatusListen,
@@ -885,12 +920,14 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			QueueWaitTimeoutS:          intOr(r.Execution.QueueWaitTimeoutS, 60),
 			SyncExecTimeoutS:           intOr(r.Execution.SyncExecTimeoutS, 180),
 			ActivityTimeoutS:           intOr(r.Execution.ActivityTimeoutS, 0),
+			CompactionTimeoutS:         intOr(r.Execution.CompactionTimeoutS, 0),
 			OffloadBrokerURL:           r.Execution.OffloadBrokerURL,
 			OffloadCommand:             strOr(r.Execution.OffloadCommand, "offload run"),
 			OffloadLeaseTTLSec:         intOr(r.Execution.OffloadLeaseTTLSec, 120),
 			OffloadWoLGraceSec:         intOr(r.Execution.OffloadWoLGraceSec, 600),
 			OffloadDirtyWorktreePolicy: r.Execution.OffloadDirtyWorktreePolicy,
 			AutoOffloadPatterns:        autoOffloadPatterns,
+			Sandbox:                    sandboxCfg,
 		},
 		Quota: QuotaConfig{
 			Mode:                quotaMode,

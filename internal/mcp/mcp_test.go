@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -5526,6 +5527,12 @@ func TestMCPWebSearchAgainstRustxngStub(t *testing.T) {
 // records/raw rendering, early loopback/private rejection with zero backend hits, and a >16 KiB
 // response spilling cleanly into the CAS blob store.
 func TestMCPWebFetchAgainstRustxngStub(t *testing.T) {
+	offlinePublicDNS := func(_ context.Context, host string) ([]netip.Addr, error) {
+		if strings.EqualFold(strings.TrimRight(host, "."), "example.com") {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+		return nil, fmt.Errorf("unexpected host %q", host)
+	}
 	t.Run("valid_scrape", func(t *testing.T) {
 		mu := &sync.Mutex{}
 		calls := &[]webTestBackendCall{}
@@ -5542,7 +5549,8 @@ func TestMCPWebFetchAgainstRustxngStub(t *testing.T) {
 		}))
 		t.Cleanup(backend.Close)
 		srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
-			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}),
+			mcp.WithWebDNSLookup(offlinePublicDNS))
 
 		res := callMCPTool(t, srv, sid, "ace_web_fetch", map[string]any{
 			"url":             "https://example.com/page",
@@ -5610,7 +5618,8 @@ func TestMCPWebFetchAgainstRustxngStub(t *testing.T) {
 		}))
 		t.Cleanup(backend.Close)
 		srv, _, _, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
-			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}),
+			mcp.WithWebDNSLookup(offlinePublicDNS))
 
 		cases := []struct{ url, wantSubstr string }{
 			{url: "http://127.0.0.1/secret", wantSubstr: "targets non-public IP address 127.0.0.1"},
@@ -5658,7 +5667,8 @@ func TestMCPWebFetchAgainstRustxngStub(t *testing.T) {
 		}))
 		t.Cleanup(backend.Close)
 		srv, store, blobStore, sid, _, _ := setupMCPFixture(t, searchProfile(), false, &stubExec{},
-			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}))
+			mcp.WithWebSearchConfig(config.WebSearchConfig{Endpoint: backend.URL}),
+			mcp.WithWebDNSLookup(offlinePublicDNS))
 
 		res := callMCPTool(t, srv, sid, "ace_web_fetch", map[string]any{"url": "https://example.com/huge"})
 		out := resultText(t, res)

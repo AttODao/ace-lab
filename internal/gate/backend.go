@@ -41,6 +41,7 @@ const (
 	ExecStatusPassed          ExecStatus = "passed"
 	ExecStatusFailed          ExecStatus = "failed"
 	ExecStatusInfraError      ExecStatus = "infra_error"
+	ExecStatusPolicyDenied    ExecStatus = "policy_denied"
 	ExecStatusDetachedQueued  ExecStatus = "detached_queued"
 	ExecStatusDetachedRunning ExecStatus = "detached_running"
 	ExecStatusCanceled        ExecStatus = "canceled"
@@ -77,6 +78,8 @@ type ExecRequest struct {
 	// synchronous wait blocks on command completion rather than arming sync_exec_timeout_s.
 	// Caller ctx cancellation and activity_timeout_s still apply normally.
 	NoDetach bool
+	// Sandbox optionally overrides the executor's default OS-native subprocess isolation policy.
+	Sandbox *procutil.SandboxPolicy
 }
 
 // ExecOutcome captures the result of an ExecutionBackend invocation.
@@ -529,7 +532,16 @@ func runShellProcessWithEnv(
 		cmd.Dir = dir
 	}
 	if len(extraEnv) > 0 {
-		env := os.Environ()
+		baseEnv := os.Environ()
+		env := make([]string, 0, len(baseEnv)+len(extraEnv))
+		for _, kv := range baseEnv {
+			if eq := strings.IndexByte(kv, '='); eq > 0 {
+				if _, override := extraEnv[kv[:eq]]; override {
+					continue
+				}
+			}
+			env = append(env, kv)
+		}
 		keys := make([]string, 0, len(extraEnv))
 		for k := range extraEnv {
 			keys = append(keys, k)

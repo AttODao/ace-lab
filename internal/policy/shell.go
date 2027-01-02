@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/AttODao/ace-lab/internal/glob"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 var (
@@ -3231,6 +3232,9 @@ func RenderAndValidateMacroStep(
 	}
 
 	rendered := renderMacroTemplate(tmpl, parsed.placeholders, resolvedArgs)
+	if rep := procutil.InspectInvisibleUnicode(rendered); rep.Count > 0 {
+		return "", fmt.Errorf("%w: rendered macro command contains invisible/control unicode (%s)", ErrPolicyDenied, strings.Join(rep.Categories, ","))
+	}
 
 	tokens, err := LexShell(rendered)
 	if err != nil {
@@ -3262,6 +3266,9 @@ func parseAndValidateMacroTemplate(tmpl string, params []MacroParamSpec) (parsed
 	}
 	if strings.TrimSpace(tmpl) == "" {
 		return parsedMacroTemplate{}, fmt.Errorf("%w: %w: empty macro template", ErrPolicyDenied, ErrMacroTemplateInvalid)
+	}
+	if rep := procutil.InspectInvisibleUnicode(tmpl); rep.Count > 0 {
+		return parsedMacroTemplate{}, fmt.Errorf("%w: %w: macro template contains invisible/control unicode (%s)", ErrPolicyDenied, ErrMacroTemplateInvalid, strings.Join(rep.Categories, ","))
 	}
 
 	rawTokens, err := scanMacroTemplateTokens(tmpl)
@@ -3311,6 +3318,9 @@ func buildMacroParamMap(params []MacroParamSpec) (map[string]MacroParamSpec, err
 		if p.Default != "" {
 			if strings.ContainsAny(p.Default, "\x00\r\n") {
 				return nil, fmt.Errorf("%w: %w: default for macro parameter %q contains forbidden control character", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Name)
+			}
+			if rep := procutil.InspectInvisibleUnicode(p.Default); rep.Count > 0 {
+				return nil, fmt.Errorf("%w: %w: default for macro parameter %q contains invisible/control unicode (%s)", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Name, strings.Join(rep.Categories, ","))
 			}
 			if strings.HasPrefix(p.Default, "-") {
 				return nil, fmt.Errorf("%w: %w: %w: default for macro parameter %q starts with '-'", ErrPolicyDenied, ErrMacroTemplateInvalid, ErrMacroFlagInjection, p.Name)
@@ -3531,6 +3541,9 @@ func validateMacroArgValue(
 ) error {
 	if strings.ContainsAny(val, "\x00\r\n") {
 		return fmt.Errorf("%w: macro argument %q contains forbidden control character", ErrPolicyDenied, spec.Name)
+	}
+	if rep := procutil.InspectInvisibleUnicode(val); rep.Count > 0 {
+		return fmt.Errorf("%w: macro argument %q contains invisible/control unicode (%s)", ErrPolicyDenied, spec.Name, strings.Join(rep.Categories, ","))
 	}
 	if strings.HasPrefix(val, "-") {
 		return fmt.Errorf("%w: %w: macro argument %q starts with '-'", ErrPolicyDenied, ErrMacroFlagInjection, spec.Name)

@@ -24,6 +24,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
@@ -1715,6 +1716,18 @@ func (a *ProposalAdjudicator) Adjudicate(ctx context.Context, projectID string) 
 	if err != nil {
 		return AdjudicationReport{}, fmt.Errorf("gate: list unadjudicated proposals: %w", err)
 	}
+	if fullAuto && len(proposals) > 0 {
+		// Unscoped always-on auto-rules always require human approval even in full-auto mode;
+		// skip ones already parked for human review so consolidation does not re-spin them.
+		filtered := make([]db.KnowledgeProposal, 0, len(proposals))
+		for _, p := range proposals {
+			if isPermanentlyHumanGatedProposal(p) {
+				continue
+			}
+			filtered = append(filtered, p)
+		}
+		proposals = filtered
+	}
 	if len(proposals) == 0 {
 		return AdjudicationReport{}, nil
 	}
@@ -2776,6 +2789,98 @@ func (a *ProposalAdjudicator) recordReject(ctx context.Context, propID string, d
 	return nil
 }
 
+const guardReasonUnscopedAlwaysOnRule = "unscoped_always_on_rule_requires_human"
+
+func isPermanentlyHumanGatedProposal(p db.KnowledgeProposal) bool {
+	if strings.TrimSpace(p.AdjudicationJSON) == "" {
+		return false
+	}
+	var rec adjudicationRecord
+	if err := json.Unmarshal([]byte(p.AdjudicationJSON), &rec); err != nil {
+		return false
+	}
+	return rec.Outcome == "defer_human" && rec.GuardReason == guardReasonUnscopedAlwaysOnRule
+}
+
+func (a *ProposalAdjudicator) resolveProjectGitRoot(ctx context.Context, projectID string, clk config.Clock) (string, error) {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return "", nil
+	}
+	resolved, err := resolveProjectRoot(ctx, a.applyDeps(clk), pid)
+	if err != nil {
+		return "", err
+	}
+	if resolved == "" {
+		return "", nil
+	}
+	if _, stErr := os.Stat(filepath.Join(resolved, ".git")); stErr != nil {
+		return "", nil
+	}
+	return resolved, nil
+}
+
+// applyProposalUnderWorktreeLock holds gitlock.WithWorktreeLock across the dirty-worktree
+// check through .ace/facts.md or rules/auto-*.md write completion when the proposal targets
+// a project git repository, preventing concurrent human edits from racing between clean
+// verification and disk mutation.
+func (a *ProposalAdjudicator) applyProposalUnderWorktreeLock(
+	ctx context.Context,
+	projID string,
+	propID string,
+	clk config.Clock,
+	opts applyProposalOpts,
+) error {
+	projRoot, err := a.resolveProjectGitRoot(ctx, projID, clk)
+	if err != nil {
+		return err
+	}
+	if projRoot == "" {
+		_, aerr := applyApprovedProposalWithOpts(ctx, a.applyDeps(clk), propID, "auto_critic", true, opts)
+		return aerr
+	}
+	return gitlock.WithWorktreeLock(ctx, projRoot, func() error {
+		lockedCtx := knowledge.MarkWorktreeLockHeld(ctx, projRoot)
+		if cerr := knowledge.CheckCleanRepoForFactCommit(lockedCtx, projRoot); cerr != nil {
+			return cerr
+		}
+		_, aerr := applyApprovedProposalWithOpts(lockedCtx, a.applyDeps(clk), propID, "auto_critic", true, opts)
+		return aerr
+	})
+}
+
+func (a *ProposalAdjudicator) recordDeferDirtyWorktree(
+	ctx context.Context,
+	propID string,
+	verdict string,
+	d AdjudicationDecision,
+	scope string,
+	pathGlobs []string,
+	anchors []string,
+	nowUnix int64,
+	report *AdjudicationReport,
+) error {
+	dirtyJSON, merr := marshalAdjudicationRecord(adjudicationRecord{
+		Outcome:         "defer_dirty_worktree",
+		RetryAfterUnix:  nowUnix + DefaultDirtyWorktreeRetryDelaySec,
+		Verdict:         verdict,
+		ConfidenceScore: d.ConfidenceScore,
+		TargetScope:     scope,
+		PathGlobs:       pathGlobs,
+		AnchorTokens:    anchors,
+		GuardReason:     "dirty_worktree",
+		Rationale:       strings.TrimSpace(d.Rationale),
+	})
+	if merr != nil {
+		return merr
+	}
+	if rerr := a.Store.RecordProposalAdjudication(ctx, propID, "pending", "pass", "auto_critic", dirtyJSON, nowUnix); rerr != nil {
+		return fmt.Errorf("gate: record defer_dirty_worktree for %s: %w", propID, rerr)
+	}
+	report.DeferredDirty++
+	return nil
+}
+
 func (a *ProposalAdjudicator) recordDeferHuman(ctx context.Context, propID string, d AdjudicationDecision, guardReason string, anchors []string, pathGlobs []string, nowUnix int64, report *AdjudicationReport) error {
 	adjJSON, err := marshalAdjudicationRecord(adjudicationRecord{
 		Outcome:         "defer_human",
@@ -2811,9 +2916,9 @@ func (a *ProposalAdjudicator) enforceAndApplyDecision(
 		return a.recordReject(ctx, p.ID, d, "proposal_lint_failed", nowUnix, report)
 	}
 
-	// fullAuto never escalates a proposal to manual human review: every guard below either
-	// applies the proposal or records a terminal reject, while all hard safety linters stay
-	// fail-closed exactly as in conservative mode.
+	// fullAuto resolves most guards autonomously (apply or reject), except hard safety
+	// quarantines: unscoped always-on auto-rules ALWAYS defer to human review and dirty
+	// worktrees ALWAYS defer cleanly with 0 writes.
 	fullAuto := a.LearningConfig.FullAutoConsolidate
 
 	verdict := strings.ToLower(strings.TrimSpace(d.Verdict))
@@ -3003,31 +3108,17 @@ func (a *ProposalAdjudicator) adjudicateFactProposal(
 		return fmt.Errorf("gate: record pre-apply adjudication for fact %s: %w", p.ID, err)
 	}
 
-	_, applyErr := applyApprovedProposalWithOpts(ctx, a.applyDeps(clk), p.ID, "auto_critic", true, applyProposalOpts{
+	projID := ""
+	if p.ProjectID != nil {
+		projID = strings.TrimSpace(*p.ProjectID)
+	}
+	applyErr := a.applyProposalUnderWorktreeLock(ctx, projID, p.ID, clk, applyProposalOpts{
 		ReviveItemID: reviveID,
 		ExtraAnchors: anchors,
 	})
 	if applyErr != nil {
 		if errors.Is(applyErr, knowledge.ErrDirtyWorktreeForAutoFact) {
-			dirtyJSON, merr := marshalAdjudicationRecord(adjudicationRecord{
-				Outcome:         "defer_dirty_worktree",
-				RetryAfterUnix:  nowUnix + DefaultDirtyWorktreeRetryDelaySec,
-				Verdict:         verdict,
-				ConfidenceScore: d.ConfidenceScore,
-				TargetScope:     scope,
-				PathGlobs:       cueList,
-				AnchorTokens:    anchors,
-				GuardReason:     "dirty_worktree",
-				Rationale:       strings.TrimSpace(d.Rationale),
-			})
-			if merr != nil {
-				return merr
-			}
-			if rerr := a.Store.RecordProposalAdjudication(ctx, p.ID, "pending", "pass", "auto_critic", dirtyJSON, nowUnix); rerr != nil {
-				return fmt.Errorf("gate: record defer_dirty_worktree for %s: %w", p.ID, rerr)
-			}
-			report.DeferredDirty++
-			return nil
+			return a.recordDeferDirtyWorktree(ctx, p.ID, verdict, d, scope, cueList, anchors, nowUnix, report)
 		}
 		if fullAuto {
 			return a.recordReject(ctx, p.ID, d, "apply_failed: "+applyErr.Error(), nowUnix, report)
@@ -3080,16 +3171,31 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 		}
 		return a.recordDeferHuman(ctx, p.ID, d, "rule_below_auto_approve_score", nil, d.PathGlobs, nowUnix, report)
 	}
+
+	pathGlobs := dedupStrings(d.PathGlobs)
+	if len(pathGlobs) == 0 {
+		if cue := strings.TrimSpace(p.Cue); cue != "" {
+			pathGlobs = []string{cue}
+		}
+	}
+	// CRITICAL SECURITY INVARIANT: Autonomous auto-rule application MUST pass
+	// knowledge.ValidateAutoRulePathGlobs(pathGlobs), even when FullAutoConsolidate is true.
+	// Unscoped always-on auto-rules (empty, invalid, or catch-all pathGlobs) MUST ALWAYS defer
+	// to human review with 0 files written.
+	if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
+		return a.recordDeferHuman(ctx, p.ID, d, guardReasonUnscopedAlwaysOnRule, nil, pathGlobs, nowUnix, report)
+	}
+
 	if p.ProjectID == nil || strings.TrimSpace(*p.ProjectID) == "" {
 		if !fullAuto {
-			return a.recordDeferHuman(ctx, p.ID, d, "auto_rule_requires_project_scope", nil, d.PathGlobs, nowUnix, report)
+			return a.recordDeferHuman(ctx, p.ID, d, "auto_rule_requires_project_scope", nil, pathGlobs, nowUnix, report)
 		}
 	}
 	if strings.TrimSpace(a.KnowledgeDir) == "" {
 		if fullAuto {
 			return a.recordReject(ctx, p.ID, d, "knowledge_dir_unset", nowUnix, report)
 		}
-		return a.recordDeferHuman(ctx, p.ID, d, "knowledge_dir_unset", nil, d.PathGlobs, nowUnix, report)
+		return a.recordDeferHuman(ctx, p.ID, d, "knowledge_dir_unset", nil, pathGlobs, nowUnix, report)
 	}
 
 	projID := ""
@@ -3099,24 +3205,6 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 	scope := "global"
 	if projID != "" {
 		scope = "project:" + projID
-	}
-	pathGlobs := dedupStrings(d.PathGlobs)
-	if len(pathGlobs) == 0 {
-		cue := strings.TrimSpace(p.Cue)
-		if cue != "" && (!fullAuto || knowledge.IsPathGatedFactCue(cue)) {
-			pathGlobs = []string{cue}
-		}
-	}
-	if fullAuto {
-		// Unscoped auto-rules (no paths:) are allowed in full-auto mode; explicit globs
-		// are still validated and catch-all globs stay rejected.
-		if len(pathGlobs) > 0 {
-			if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
-				return a.recordReject(ctx, p.ID, d, "invalid_auto_rule_path_globs: "+err.Error(), nowUnix, report)
-			}
-		}
-	} else if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
-		return a.recordDeferHuman(ctx, p.ID, d, "invalid_auto_rule_path_globs: "+err.Error(), nil, pathGlobs, nowUnix, report)
 	}
 
 	anchors := mergeValidatedAnchorTokens(curated, strings.Join(pathGlobs, " "), d.AnchorTokens)
@@ -3179,13 +3267,16 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 		return fmt.Errorf("gate: record pre-apply adjudication for rule %s: %w", p.ID, err)
 	}
 
-	_, applyErr := applyApprovedProposalWithOpts(ctx, a.applyDeps(clk), p.ID, "auto_critic", true, applyProposalOpts{
+	applyErr := a.applyProposalUnderWorktreeLock(ctx, projID, p.ID, clk, applyProposalOpts{
 		ReviveItemID:          reviveID,
 		ExtraAnchors:          anchors,
 		RuleNameOverride:      ruleName,
-		AllowUnscopedAutoRule: fullAuto,
+		AllowUnscopedAutoRule: fullAuto && projID == "",
 	})
 	if applyErr != nil {
+		if errors.Is(applyErr, knowledge.ErrDirtyWorktreeForAutoFact) {
+			return a.recordDeferDirtyWorktree(ctx, p.ID, verdict, d, scope, pathGlobs, anchors, nowUnix, report)
+		}
 		if fullAuto {
 			return a.recordReject(ctx, p.ID, d, "apply_rule_failed: "+applyErr.Error(), nowUnix, report)
 		}
@@ -3658,26 +3749,20 @@ func sanitizeYAMLScalarLine(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func formatAutoRuleDocument(projectID string, pathGlobs []string, proposalID, title, body string, allowUnscoped bool) (string, error) {
+func formatAutoRuleDocument(projectID string, pathGlobs []string, proposalID, title, body string, allowGlobal bool) (string, error) {
 	proj := sanitizeYAMLScalarLine(projectID)
 	prop := sanitizeYAMLScalarLine(proposalID)
 	if prop == "" {
 		return "", errors.New("proposal_id is required for auto-rule")
 	}
-	if !allowUnscoped && proj == "" {
+	if !allowGlobal && proj == "" {
 		return "", errors.New("project_id and proposal_id are required for auto-rule")
 	}
-	if allowUnscoped {
-		if strings.TrimSpace(body) == "" {
-			return "", errors.New("auto-rule body is required")
-		}
-	} else if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
-		return "", err
+	if strings.TrimSpace(body) == "" {
+		return "", errors.New("auto-rule body is required")
 	}
-	if allowUnscoped && len(pathGlobs) > 0 {
-		if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
-			return "", err
-		}
+	if err := knowledge.ValidateAutoRulePathGlobs(pathGlobs); err != nil {
+		return "", err
 	}
 
 	var b strings.Builder
@@ -3686,21 +3771,20 @@ func formatAutoRuleDocument(projectID string, pathGlobs []string, proposalID, ti
 		fmt.Fprintf(&b, "project: %s\n", proj)
 	}
 	emittedPaths := 0
-	if len(pathGlobs) > 0 {
-		var paths strings.Builder
-		for _, pat := range pathGlobs {
-			cleanPat := sanitizeYAMLScalarLine(pat)
-			if cleanPat == "" {
-				continue
-			}
-			fmt.Fprintf(&paths, "  - %q\n", cleanPat)
-			emittedPaths++
+	var paths strings.Builder
+	for _, pat := range pathGlobs {
+		cleanPat := sanitizeYAMLScalarLine(pat)
+		if cleanPat == "" {
+			continue
 		}
-		if emittedPaths > 0 {
-			b.WriteString("paths:\n")
-			b.WriteString(paths.String())
-		}
+		fmt.Fprintf(&paths, "  - %q\n", cleanPat)
+		emittedPaths++
 	}
+	if emittedPaths == 0 {
+		return "", errors.New("auto-rule requires at least one non-empty path glob")
+	}
+	b.WriteString("paths:\n")
+	b.WriteString(paths.String())
 	b.WriteString("origin: auto\n")
 	fmt.Fprintf(&b, "proposal_id: %s\n", prop)
 	b.WriteString("---\n")

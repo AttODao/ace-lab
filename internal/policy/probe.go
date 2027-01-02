@@ -186,9 +186,6 @@ func (b *Broker) ValidateReadOnlyProbe(sessionCtx SessionContext, cmd string) ([
 			if cand == "" {
 				continue
 			}
-			if bin == "curl" && (strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://")) {
-				continue
-			}
 			if err := b.CheckPathAccess(sessionCtx, cand, AccessRead); err != nil {
 				return nil, fmt.Errorf("%w: probe arg %q: %v", ErrPolicyDenied, cand, err)
 			}

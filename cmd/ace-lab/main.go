@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/AttODao/ace-lab/internal/migrate"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 type cliCommand struct {
@@ -101,6 +102,15 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		printUsage(stdout)
+		return 0
+	}
+	if cmd == "__sandbox-exec" || cmd == procutil.DefaultTrampolineArg {
+		if err := procutil.RunLandlockTrampoline(rest); err != nil {
+			if _, werr := fmt.Fprintf(stderr, "ace-lab: %v\n", err); werr != nil {
+				return 1
+			}
+			return 1
+		}
 		return 0
 	}
 

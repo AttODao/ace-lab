@@ -2216,98 +2216,6 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		failPreSpawn(fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID))
 		return
 	}
-	if serr := s.ensureProjectlessScratchDir(row); serr != nil {
-		failPreSpawn(serr)
-		return
-	}
-	isSide := isSideSessionRow(row)
-	var parentID string
-	if isSide && row.ParentSessionID != nil {
-		parentID = strings.TrimSpace(*row.ParentSessionID)
-	}
-	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
-	pctx := s.buildPolicyContext(turnCtx, row)
-	syncPolicyWithEffectiveProfile(&pctx, prof)
-	if isSide {
-		row.Mode = "ask_plan"
-		row.UnattendedMode = false
-		prof.EditStrategy.Mode = "read_only"
-		prof.EditStrategy.MaxSingleEditLines = 0
-		prof.EditStrategy.BlockShellFileMutation = true
-		pctx.Mode = "ask_plan"
-		pctx.EditStrategyMode = "read_only"
-		pctx.BlockShellFileMutation = true
-	}
-	skillsAddDir, skillsMountDir := s.stageSessionSkills(turnCtx, row)
-	pctx.SkillsMountDir = skillsMountDir
-	ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
-	if err != nil {
-		failPreSpawn(err)
-		return
-	}
-	if turnCtx.Err() != nil {
-		if created {
-			s.clearIPCToken(row.ID)
-		}
-		return
-	}
-	interactive := isInteractiveSession(row)
-	isFlowWorker := row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
-	if s.mcp != nil {
-		if created {
-			st := &mcp.SessionState{
-				Policy:          pctx,
-				Profile:         cloneModelBehaviorProfile(prof),
-				TurnSeq:         row.TurnCount,
-				IsFlowWorker:    isFlowWorker,
-				IsSideSession:   isSide,
-				ParentSessionID: parentID,
-				Interactive:     interactive,
-			}
-			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
-				s.clearIPCToken(row.ID)
-				failPreSpawn(rerr)
-				return
-			}
-			s.setMCPSessionState(row.ID, st)
-		} else if !s.mcp.AdvanceTurnWithMode(row.ID, row.TurnCount, row.Mode) {
-			st := &mcp.SessionState{
-				Policy:          pctx,
-				Profile:         cloneModelBehaviorProfile(prof),
-				TurnSeq:         row.TurnCount,
-				IsFlowWorker:    isFlowWorker,
-				IsSideSession:   isSide,
-				ParentSessionID: parentID,
-				Interactive:     interactive,
-			}
-			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
-				failPreSpawn(rerr)
-				return
-			}
-			s.setMCPSessionState(row.ID, st)
-		} else {
-			s.refreshMCPSessionStateWithSide(row.ID, pctx, prof, isSide, parentID)
-		}
-	}
-	if turnCtx.Err() != nil {
-		if created {
-			if s.mcp != nil {
-				s.mcp.UnregisterSession(row.ID)
-			}
-			s.clearIPCToken(row.ID)
-		}
-		return
-	}
-	if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(row, engSpec, prof, pctx, ipcToken, skillsAddDir, interactive)); rerr != nil {
-		if created {
-			if s.mcp != nil {
-				s.mcp.UnregisterSession(row.ID)
-			}
-			s.clearIPCToken(row.ID)
-		}
-		failPreSpawn(rerr)
-		return
-	}
 
 	spawned = true
 	s.bgWG.Add(1)
@@ -2317,6 +2225,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		curTurn := row.TurnCount
 		curPrompt := prompt
 		curHashes := append([]string(nil), attachmentHashes...)
+		sessionRegistered := false
 		turnCompletedNormally := false
 		wasCanceledBeforeFinish := false
 		resetRunningCanceled := func(nowUnix int64) bool {
@@ -2430,9 +2339,21 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			if turnCtx.Err() != nil {
 				return
 			}
+			// Serialize next-turn setup/replay loading against compactSession and RewindSession
+			// (DB commit + detached 10s ResetSessionForReplay) while honoring turnCtx cancellation
+			// so StopSession stays on Level 2 fast path and never waits for the mutation lock.
+			releaseMut, lockErr := s.coordinator().LockSessionMutationContext(turnCtx, row.ID)
+			if lockErr != nil {
+				return
+			}
+			if turnCtx.Err() != nil {
+				releaseMut()
+				return
+			}
 			// B1: Verify DB ownership (attention_state=='running' && turn_count==curTurn) before RunTurn.
 			freshRow, lerr := s.loadSessionRow(turnCtx, row.ID)
 			if lerr != nil {
+				releaseMut()
 				if !errors.Is(lerr, db.ErrSessionNotFound) && !errors.Is(lerr, context.Canceled) {
 					s.reportErr(lerr)
 				}
@@ -2440,8 +2361,112 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			curRow = freshRow
 			if curRow.AttentionState != "running" || curRow.TurnCount != curTurn {
+				releaseMut()
 				return
 			}
+			if !sessionRegistered {
+				if serr := s.ensureProjectlessScratchDir(curRow); serr != nil {
+					releaseMut()
+					failPreSpawn(serr)
+					return
+				}
+				isSide := isSideSessionRow(curRow)
+				var parentID string
+				if isSide && curRow.ParentSessionID != nil {
+					parentID = strings.TrimSpace(*curRow.ParentSessionID)
+				}
+				prof := s.EffectiveProfile(curRow.BehaviorProfileID, curRow.EngineID, curRow.ModelID)
+				pctx := s.buildPolicyContext(turnCtx, curRow)
+				syncPolicyWithEffectiveProfile(&pctx, prof)
+				if isSide {
+					curRow.Mode = "ask_plan"
+					curRow.UnattendedMode = false
+					prof.EditStrategy.Mode = "read_only"
+					prof.EditStrategy.MaxSingleEditLines = 0
+					prof.EditStrategy.BlockShellFileMutation = true
+					pctx.Mode = "ask_plan"
+					pctx.EditStrategyMode = "read_only"
+					pctx.BlockShellFileMutation = true
+				}
+				skillsAddDir, skillsMountDir := s.stageSessionSkills(turnCtx, curRow)
+				pctx.SkillsMountDir = skillsMountDir
+				ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
+				if err != nil {
+					releaseMut()
+					failPreSpawn(err)
+					return
+				}
+				if turnCtx.Err() != nil {
+					if created {
+						s.clearIPCToken(row.ID)
+					}
+					releaseMut()
+					return
+				}
+				interactive := isInteractiveSession(curRow)
+				isFlowWorker := curRow.Source == "flow" || (curRow.FlowNodeID != nil && strings.TrimSpace(*curRow.FlowNodeID) != "")
+				if s.mcp != nil {
+					if created {
+						st := &mcp.SessionState{
+							Policy:          pctx,
+							Profile:         cloneModelBehaviorProfile(prof),
+							TurnSeq:         curTurn,
+							IsFlowWorker:    isFlowWorker,
+							IsSideSession:   isSide,
+							ParentSessionID: parentID,
+							Interactive:     interactive,
+						}
+						if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
+							s.clearIPCToken(row.ID)
+							releaseMut()
+							failPreSpawn(rerr)
+							return
+						}
+						s.setMCPSessionState(row.ID, st)
+					} else if !s.mcp.AdvanceTurnWithMode(row.ID, curTurn, curRow.Mode) {
+						st := &mcp.SessionState{
+							Policy:          pctx,
+							Profile:         cloneModelBehaviorProfile(prof),
+							TurnSeq:         curTurn,
+							IsFlowWorker:    isFlowWorker,
+							IsSideSession:   isSide,
+							ParentSessionID: parentID,
+							Interactive:     interactive,
+						}
+						if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
+							releaseMut()
+							failPreSpawn(rerr)
+							return
+						}
+						s.setMCPSessionState(row.ID, st)
+					} else {
+						s.refreshMCPSessionStateWithSide(row.ID, pctx, prof, isSide, parentID)
+					}
+				}
+				if turnCtx.Err() != nil {
+					if created {
+						if s.mcp != nil {
+							s.mcp.UnregisterSession(row.ID)
+						}
+						s.clearIPCToken(row.ID)
+					}
+					releaseMut()
+					return
+				}
+				if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(curRow, engSpec, prof, pctx, ipcToken, skillsAddDir, interactive)); rerr != nil {
+					if created {
+						if s.mcp != nil {
+							s.mcp.UnregisterSession(row.ID)
+						}
+						s.clearIPCToken(row.ID)
+					}
+					releaseMut()
+					failPreSpawn(rerr)
+					return
+				}
+				sessionRegistered = true
+			}
+			s.coordinator().BumpTurnGen(row.ID)
 
 			images, textNotes := s.buildAttachmentPromptInputs(turnCtx, curHashes)
 			effectivePrompt := curPrompt
@@ -2459,9 +2484,11 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				stateDeltas = s.loadHandoffInitialDeltas(turnCtx, row.ID)
 			}
 			if turnCtx.Err() != nil {
+				releaseMut()
 				return
 			}
 			if serr := s.ensureProjectlessScratchDir(curRow); serr != nil {
+				releaseMut()
 				s.reportErr(serr)
 				if turnCtx.Err() == nil && s.bgCtx.Err() == nil {
 					s.markSessionErrored(row.ID, serr.Error())
@@ -2478,6 +2505,8 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 				return
 			}
+			// Release the per-session mutation lock before launching the long-running LLM turn.
+			releaseMut()
 			turnReq := acp.TurnRequest{
 				SessionID:         row.ID,
 				TurnSeq:           curTurn,
@@ -2674,7 +2703,7 @@ func (s *Server) autoCompactTurn(turnCtx context.Context, row sessionRow, curTur
 		}
 	}
 	startedAt := s.clock.Now()
-	res, publishCompact, cerr := s.compactSessionInPlaceDeferred(turnCtx, row, curTurn, effectiveContextPct, "auto_threshold")
+	res, publishCompact, cerr := s.compactSessionInPlaceDeferredWithStage2Timeout(turnCtx, row, curTurn, effectiveContextPct, "auto_threshold", s.compactionTimeout)
 	durationMS := s.clock.Now().Sub(startedAt).Milliseconds()
 	if cerr != nil {
 		if turnCtx.Err() == nil {

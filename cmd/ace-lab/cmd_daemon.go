@@ -32,6 +32,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
 	"github.com/AttODao/ace-lab/internal/ship"
@@ -116,6 +117,25 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		}
 	}()
 
+	// Acquire exclusive flock on <data_dir>/gc.lock so daemon startup fails fast if an
+	// offline GC is mutating the same data_dir (even with a different runtime_dir), and
+	// offline GC cannot touch the data_dir while the daemon holds SQLite/blobs open.
+	gcLockPath := filepath.Join(phaseA.DataDir, "gc.lock")
+	gcLock, err := procutil.TryAcquireExclusiveFileLock(gcLockPath)
+	if err != nil {
+		if errors.Is(err, procutil.ErrFileLocked) {
+			return fmt.Errorf("daemon: cannot start while offline gc holds %s: %w", gcLockPath, err)
+		}
+		return fmt.Errorf("daemon: acquire gc.lock: %w", err)
+	}
+	defer func() {
+		if rerr := gcLock.Release(); rerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "release gc.lock: %v\n", rerr); werr != nil {
+				return
+			}
+		}
+	}()
+
 	blobStore, err := blobs.NewStore(filepath.Join(phaseA.DataDir, "blobs"))
 	if err != nil {
 		return err
@@ -182,6 +202,13 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if cerr := stack.Close(); cerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "close execution stack: %v\n", cerr); werr != nil {
+				return
+			}
+		}
+	}()
 
 	sockPath := filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
 	aceBin, xerr := os.Executable()
@@ -338,6 +365,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		StaticFS:                web.StaticFS(),
 		AuthToken:               authToken,
 		AllowedOrigins:          bundle.Daemon.AllowedOrigins,
+		CompactionTimeout:       time.Duration(bundle.Daemon.Execution.CompactionTimeoutS) * time.Second,
 		OnError: func(e error) {
 			if _, werr := fmt.Fprintf(stderr, "server error: %v\n", e); werr != nil {
 				return
@@ -588,6 +616,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		if cerr := compatSrv.Shutdown(phase3Ctx); cerr != nil {
 			serveErr = errors.Join(serveErr, cerr)
 		}
+	}
+	if cerr := stack.Close(); cerr != nil {
+		serveErr = errors.Join(serveErr, cerr)
 	}
 	return serveErr
 }

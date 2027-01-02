@@ -161,7 +161,7 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 		if derr != nil {
 			return m.handleTransportErr(ctx, mctx, stage, text, derr)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
 		closeErr := resp.Body.Close()
 		if readErr != nil || closeErr != nil {
 			return m.handleTransportErr(ctx, mctx, stage, text, errors.Join(readErr, closeErr))
@@ -169,6 +169,9 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			excerpt := procutil.TruncateUTF8Bytes(strings.TrimSpace(string(body)), 512)
 			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("HTTP %d: %s", resp.StatusCode, excerpt))
+		}
+		if len(body) > 4<<20 {
+			return m.handleTransportErr(ctx, mctx, stage, text, errors.New("middleware response exceeds 4 MiB limit"))
 		}
 		respBytes = body
 	case "command_stdio":
@@ -178,7 +181,7 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 		cmd := exec.CommandContext(runCtx, m.spec.Command[0], m.spec.Command[1:]...)
 		procutil.ConfigureCmdPGID(cmd, 500*time.Millisecond)
 		cmd.Stdin = bytes.NewReader(reqBytes)
-		stdout := procutil.NewCappedBuffer(4 << 20)
+		stdout := procutil.NewCappedBuffer(4<<20 + 1)
 		stderr := procutil.NewCappedBuffer(4096)
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
@@ -190,15 +193,23 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("%w: %s", rerr, excerpt))
 		}
 		respBytes = stdout.Bytes()
+		if len(respBytes) > 4<<20 {
+			return m.handleTransportErr(ctx, mctx, stage, text, errors.New("middleware response exceeds 4 MiB limit"))
+		}
+	default:
+		return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("unsupported middleware kind %q", m.spec.Kind))
 	}
 
 	var out struct {
-		Text string `json:"text"`
+		Text *string `json:"text"`
 	}
 	if jerr := json.Unmarshal(respBytes, &out); jerr != nil {
 		return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("decode middleware response: %w", jerr))
 	}
-	return out.Text, nil
+	if out.Text == nil {
+		return m.handleTransportErr(ctx, mctx, stage, text, errors.New(`decode middleware response: missing required "text" string field`))
+	}
+	return *out.Text, nil
 }
 
 func (m *specMiddleware) handleTransportErr(ctx context.Context, mctx MiddlewareContext, stage, orig string, err error) (string, error) {
@@ -223,7 +234,7 @@ type MiddlewareChain struct {
 func NewMiddlewareChain(middlewares ...Middleware) *MiddlewareChain {
 	reg := make(map[string]Middleware, len(middlewares))
 	for _, mw := range middlewares {
-		if mw != nil {
+		if mw != nil && strings.TrimSpace(mw.ID()) != "" {
 			reg[mw.ID()] = mw
 		}
 	}
@@ -271,26 +282,39 @@ func (c *MiddlewareChain) getOnWarning() func(mwID, stage string, mctx Middlewar
 	return fn
 }
 
-func (c *MiddlewareChain) lookup(id string) (Middleware, bool) {
+func (c *MiddlewareChain) resolveChain(ids []string) ([]Middleware, error) {
+	if c == nil {
+		return nil, fmt.Errorf("%w: middleware chain is nil for configured middleware %q", ErrMiddlewareFailed, ids[0])
+	}
 	c.mu.RLock()
-	mw, ok := c.registry[id]
-	c.mu.RUnlock()
-	return mw, ok
+	defer c.mu.RUnlock()
+	resolved := make([]Middleware, 0, len(ids))
+	for _, id := range ids {
+		mw, ok := c.registry[id]
+		if !ok || mw == nil {
+			return nil, fmt.Errorf("%w: unregistered middleware %q", ErrMiddlewareFailed, id)
+		}
+		resolved = append(resolved, mw)
+	}
+	return resolved, nil
 }
 
 // RunPrePrompt executes each configured middleware ID in order over prompt.
+// When len(ids) == 0, prompt is returned unchanged. When len(ids) > 0, a nil chain
+// or any unregistered middleware ID fails closed with ErrMiddlewareFailed regardless
+// of any middleware's FailOpen setting.
 func (c *MiddlewareChain) RunPrePrompt(ctx context.Context, ids []string, mctx MiddlewareContext, prompt string) (string, error) {
-	if c == nil || len(ids) == 0 {
+	if len(ids) == 0 {
 		return prompt, nil
+	}
+	chain, err := c.resolveChain(ids)
+	if err != nil {
+		return prompt, err
 	}
 	mctx.Stage = "pre_prompt"
 	runCtx := withMiddlewareWarning(ctx, c.getOnWarning())
 	cur := prompt
-	for _, id := range ids {
-		mw, ok := c.lookup(id)
-		if !ok {
-			continue
-		}
+	for _, mw := range chain {
 		next, err := mw.PrePrompt(runCtx, mctx, cur)
 		if err != nil {
 			return cur, err
@@ -301,18 +325,21 @@ func (c *MiddlewareChain) RunPrePrompt(ctx context.Context, ids []string, mctx M
 }
 
 // RunPostResponse executes each configured middleware ID in order over response.
+// When len(ids) == 0, response is returned unchanged. When len(ids) > 0, a nil chain
+// or any unregistered middleware ID fails closed with ErrMiddlewareFailed regardless
+// of any middleware's FailOpen setting.
 func (c *MiddlewareChain) RunPostResponse(ctx context.Context, ids []string, mctx MiddlewareContext, response string) (string, error) {
-	if c == nil || len(ids) == 0 {
+	if len(ids) == 0 {
 		return response, nil
+	}
+	chain, err := c.resolveChain(ids)
+	if err != nil {
+		return response, err
 	}
 	mctx.Stage = "post_response"
 	runCtx := withMiddlewareWarning(ctx, c.getOnWarning())
 	cur := response
-	for _, id := range ids {
-		mw, ok := c.lookup(id)
-		if !ok {
-			continue
-		}
+	for _, mw := range chain {
 		next, err := mw.PostResponse(runCtx, mctx, cur)
 		if err != nil {
 			return cur, err

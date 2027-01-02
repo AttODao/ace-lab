@@ -1405,6 +1405,26 @@ request payloads rather than source substrings alone.
   rounds (`99`, `-2`, `51`) each dispatch **zero** `PATCH` requests, render the matching localized
   inline error, and leave the editor open on the selected project.
 
+### 2.18 Phase 1 Security & Concurrency Hardening Matrix (`procutil`, `config`, `policy`, `mcp`, `acp`, `knowledge`, `gate`, `db`, `ship`, `server`, `cmd/ace-lab`)
+
+- **1.1 OS-Native Subprocess Sandbox & Credential Sentinel Proxy** (`internal/procutil/sandbox_test.go`, `internal/config/sandbox_config_test.go`, `internal/gate/sandbox_exec_test.go`, `internal/mcp/tools_fs_toctou_test.go`, `cmd/ace-lab/sandbox_wiring_test.go`):
+  - Validates `execution.sandbox.*` config defaults (`mode="off"`, `backend="auto"`, `fail_if_unavailable=true`, `allow_network=false`) and strict rejection of invalid modes/backends/paths.
+  - Verifies Linux bubblewrap argv construction (`--ro-bind`, `--bind`, `--tmpfs` / `--ro-bind /dev/null` masks, `--unshare-net`), macOS Seatbelt SBPL generation, pure-Go Linux Landlock LSM ruleset + re-exec trampoline (`ace-lab __sandbox-exec` / `__ace_sandbox_exec` via `procutil.RunLandlockTrampoline`), fail-closed `ErrSandboxUnavailable` with **`0` spawns (S9)** across `LocalExecutor`, `mcp.Server` (`ace_shell`), and `buildExecutionStack`, `ExecRequest.Sandbox` forwarding, daemon secret `DefaultDeniedHostReadPaths` inclusion, and `SentinelProxy` / `StartSentinelUnixProxy` host-allowlisted credential injection.
+- **1.2 Probe Allowlist, Web Egress SSRF, TOCTOU `O_NOFOLLOW` & Middleware Fail-Closed** (`internal/policy/policy_test.go`, `internal/policy/policy_fuzz_test.go`, `internal/mcp/tools_web_test.go`, `internal/mcp/mcp_test.go`, `internal/procutil/fs_nofollow_test.go`, `internal/mcp/tools_fs_toctou_test.go`, `internal/acp/middleware_hardening_test.go`):
+  - Verifies `curl` removal from `ValidateReadOnlyProbe`, exact `find`/`git`/`systemctl` allowlist/denylist rules, and `NewMiddlewareFromSpec` fail-closed rejection on unknown middleware IDs.
+  - Verifies `ace_web_fetch` pre-dispatch SSRF/DNS checks (using offline-safe mock DNS `WithWebDNSLookup`), backend `3xx` refusal, upstream `final_url`/`url` re-validation, and `NewSSRFGuardedHTTPClient` direct/redirect/DNS-rebinding blocks with **`0` backend hits (S9)**.
+  - Verifies `procutil.OpenFileNoFollow` and `ace_read` `Lstat`/`Fstat` device+inode verification rejecting symlink-swap and inode-swap TOCTOU races with **`0` skill-hit side effects (S9)**.
+- **1.3 Invisible Unicode Quarantine, Unscoped `always_on_rule` Deferral & Adjudicator `gitlock`** (`internal/procutil/unicode_test.go`, `internal/mcp/tools_web_test.go`, `internal/policy/policy_test.go`, `internal/knowledge/knowledge_test.go`, `internal/gate/adjudicator_quarantine_test.go`, `internal/gate/gate_test.go`):
+  - Verifies `procutil.InspectInvisibleUnicode` / `StripInvisibleUnicode` across ZWSP, Bidi overrides/isolates, Unicode Tags (`U+E0000..U+E007F`), and C0/C1 controls (preserving `\t`/`\n`/`\r`), web-output stripping before token redaction (`scrubWebText`), fail-closed rejection in `policy.RenderAndValidateMacroStep`, and quarantine in `internal/knowledge`.
+  - Verifies unscoped `always_on_rule` proposals always record `outcome="defer_human"` (`guard_reason="unscoped_always_on_rule_requires_human"`) with **`0` files written (S9)** and `ProposalAdjudicator` serializes worktree mutations under `gitlock.WithWorktreeLock`.
+- **1.4 Exclusive `flock` GC, `GCUnreferencedBlobs` Pre-Unlink Re-Check & `GCOrphanRefs`** (`internal/procutil/flock_test.go`, `cmd/ace-lab/gc_lock_test.go`, `internal/db/blobs_gc_hardening_test.go`, `internal/ship/checkpoint_gc_test.go`):
+  - Verifies non-blocking exclusive `flock` (`<data_dir>/gc.lock` + `leader.lock`) mutual exclusion between `cmdDaemon` and `ace-ctl gc` prior to `db.Open` (zero DB creation on contention, zero lock leaks).
+  - Verifies `GCUnreferencedBlobs` pre-unlink live-reference re-check preserves newly referenced blobs and fails closed on re-check error (S9), and `CheckpointManager.GCOrphanRefs` deletes only unreferenced expired `refs/ace/cp/*` refs under `RepoRefLock` while failing closed on unparseable timestamps.
+- **1.5 Opt-in `compaction_timeout_s`, `LockSessionMutation` Serialization, 2.5s Stop SLA & `StopCheckFailClosed`** (`internal/server/compaction_serialization_test.go`):
+  - Verifies `CompactionTimeout = 0` leaves Stage 2 unbounded while positive values attach a Stage 2 deadline without interrupting DB commit or detached reset.
+  - Verifies `ResetSessionForReplay` holds `LockSessionMutation` so concurrent turns wait cleanly (`reset_exit` before `turn2_prompt`), while `StopSession` stays on the Level-2 `TurnGen` fast path and completes well within `acp.DefaultStopSLA = 2.5s` even while `ResetSessionForReplay` is blocked.
+  - Verifies `Options.StopCheckFailClosed = true` (`SetStopCheckFailClosed`) returns HTTP `503` + `decision="deny"` on stop-check timeout, context error, unavailable ACP runtime, or hook error while default `false` preserves fail-open behavior.
+
 ---
 
 ## 3. Post-Wave Adversarial Review Protocol

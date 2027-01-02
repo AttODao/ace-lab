@@ -733,6 +733,92 @@ func (s *Server) pruneCheckpointsWithRetention(ctx context.Context, retentionSec
 		}
 		prunedTotal += len(pruned)
 	}
+
+	// Difference-set orphan checkpoint ref sweep: enumerate every ref under refs/ace/cp/
+	// once per deduplicated git repository (via git rev-parse --git-common-dir) across all
+	// registered projects and live worktrees, skipping any ref present in checkpoints.
+	activeRefs := make(map[string]struct{})
+	cpRows, cpErr := s.store.Reader().QueryContext(ctx, `SELECT session_id, turn_seq FROM checkpoints;`)
+	if cpErr != nil {
+		return prunedTotal, cpErr
+	}
+	for cpRows.Next() {
+		var sid string
+		var turnSeq int
+		if serr := cpRows.Scan(&sid, &turnSeq); serr != nil {
+			cerr := cpRows.Close()
+			return prunedTotal, errors.Join(serr, cerr)
+		}
+		if strings.TrimSpace(sid) != "" {
+			activeRefs[ship.CheckpointRefName(sid, turnSeq)] = struct{}{}
+		}
+	}
+	if rerr := cpRows.Err(); rerr != nil {
+		cerr := cpRows.Close()
+		return prunedTotal, errors.Join(rerr, cerr)
+	}
+	if cerr := cpRows.Close(); cerr != nil {
+		return prunedTotal, cerr
+	}
+
+	seenCommon := make(map[string]bool)
+	sweepOrphanRefs := func(rawDir string) {
+		cand := strings.TrimSpace(rawDir)
+		if cand == "" {
+			return
+		}
+		st, stErr := os.Stat(cand)
+		if stErr != nil || !st.IsDir() {
+			return
+		}
+		commonDir, rerr := gitlock.ResolveGitCommonDir(ctx, cand)
+		if rerr != nil || strings.TrimSpace(commonDir) == "" {
+			return
+		}
+		canon := filepath.Clean(commonDir)
+		if eval, eerr := filepath.EvalSymlinks(canon); eerr == nil && eval != "" {
+			canon = filepath.Clean(eval)
+		}
+		if seenCommon[canon] {
+			return
+		}
+		seenCommon[canon] = true
+		orphanPruned, gerr := s.checkpoints.GCOrphanRefs(ctx, cand, activeRefs, retentionSec)
+		if gerr != nil {
+			if !errors.Is(gerr, context.Canceled) {
+				s.reportErr(gerr)
+			}
+			return
+		}
+		prunedTotal += len(orphanPruned)
+	}
+
+	for _, t := range targets {
+		sweepOrphanRefs(t.worktree)
+		sweepOrphanRefs(t.projectRoot)
+	}
+	if projectRoots, prErr := listProjectRoots(ctx, s.store); prErr != nil {
+		if !errors.Is(prErr, context.Canceled) {
+			s.reportErr(fmt.Errorf("server: list project roots for orphan checkpoint GC: %w", prErr))
+		}
+	} else {
+		for _, rp := range projectRoots {
+			sweepOrphanRefs(rp)
+		}
+	}
+	for _, pc := range s.cfg.Projects {
+		sweepOrphanRefs(pc.RootPath)
+	}
+	if liveWTs, wtErr := s.store.ListLiveWorktreePaths(ctx); wtErr != nil {
+		if !errors.Is(wtErr, context.Canceled) {
+			s.reportErr(fmt.Errorf("server: list live worktrees for orphan checkpoint GC: %w", wtErr))
+		}
+	} else {
+		for _, wt := range liveWTs {
+			sweepOrphanRefs(wt)
+		}
+	}
+
 	return prunedTotal, nil
 }
 

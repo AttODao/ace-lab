@@ -8,12 +8,18 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
+	"weak"
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -43,11 +49,70 @@ const (
 
 // defaultWebHTTPClient is used when no client is injected through WithWebHTTPClient. Every
 // request is bounded by a per-call context deadline, so the shared client carries no timeout.
-var defaultWebHTTPClient = &http.Client{}
+// It deliberately permits connecting to loopback/LAN RustXNG backends while refusing 3xx
+// redirects from the backend so a misconfigured or compromised proxy cannot redirect calls.
+var defaultWebHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
-// scrubWebText strips ANSI escapes and credential-shaped tokens from untrusted web text.
+var (
+	webDNSLookupMu      sync.RWMutex
+	webDNSLookups       = map[weak.Pointer[Server]]func(ctx context.Context, host string) ([]netip.Addr, error){}
+	defaultWebDNSLookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	}
+)
+
+// WithWebDNSLookup overrides the DNS lookup function used by ace_web_fetch URL validation.
+// When unset or nil, validation falls back to net.DefaultResolver.LookupNetIP.
+func WithWebDNSLookup(fn func(ctx context.Context, host string) ([]netip.Addr, error)) Option {
+	return func(s *Server) {
+		if s == nil {
+			return
+		}
+		wp := weak.Make(s)
+		webDNSLookupMu.Lock()
+		if fn == nil {
+			delete(webDNSLookups, wp)
+		} else {
+			webDNSLookups[wp] = fn
+			runtime.AddCleanup(s, func(k weak.Pointer[Server]) {
+				webDNSLookupMu.Lock()
+				delete(webDNSLookups, k)
+				webDNSLookupMu.Unlock()
+			}, wp)
+		}
+		webDNSLookupMu.Unlock()
+	}
+}
+
+func (s *Server) webDNSLookupOrDefault() func(ctx context.Context, host string) ([]netip.Addr, error) {
+	if s != nil {
+		wp := weak.Make(s)
+		webDNSLookupMu.RLock()
+		fn := webDNSLookups[wp]
+		webDNSLookupMu.RUnlock()
+		if fn != nil {
+			return fn
+		}
+	}
+	return defaultWebDNSLookup
+}
+
+var webInvisibleUnicodeStripped atomic.Int64
+
+// scrubWebText strips ANSI escapes, invisible/bidi/tag/control Unicode, and credential-shaped
+// tokens from untrusted web text.
 func scrubWebText(s string) string {
 	s = ansiEscapeRe.ReplaceAllString(s, "")
+	cleaned, rep := procutil.StripInvisibleUnicode(s)
+	if rep.Count > 0 {
+		webInvisibleUnicodeStripped.Add(int64(rep.Count))
+		log.Printf("mcp: stripped %d invisible/control unicode rune(s) from untrusted web output (categories=%s)", rep.Count, strings.Join(rep.Categories, ","))
+	}
+	s = cleaned
 	s = bearerTokenRe.ReplaceAllString(s, "Bearer <redacted>")
 	s = skTokenRe.ReplaceAllString(s, "<redacted>")
 	s = ghpTokenRe.ReplaceAllString(s, "<redacted>")
@@ -347,19 +412,26 @@ type webScrapeResponse struct {
 // do not already classify as loopback/private/link-local/multicast/unspecified but that must never
 // be reachable through ace_web_fetch. Addresses are unmapped (::ffff:a.b.c.d -> a.b.c.d) first.
 var webBlockedAddrPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("100.64.0.0/10"), // RFC 6598 carrier-grade NAT shared address space
-	netip.MustParsePrefix("0.0.0.0/8"),     // RFC 1122 "this network"
-	netip.MustParsePrefix("192.0.0.0/24"),  // RFC 6890 IETF protocol assignments
-	netip.MustParsePrefix("198.18.0.0/15"), // RFC 2544 benchmarking
-	netip.MustParsePrefix("240.0.0.0/4"),   // RFC 1112 reserved, includes 255.255.255.255/32
-	netip.MustParsePrefix("100::/64"),      // RFC 6666 discard-only prefix
-	netip.MustParsePrefix("2001:db8::/32"), // RFC 3849 documentation prefix
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 carrier-grade NAT shared address space
+	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this network"
+	netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),    // RFC 1112 reserved, includes 255.255.255.255/32
+	netip.MustParsePrefix("100::/64"),       // RFC 6666 discard-only prefix
+	netip.MustParsePrefix("2001:db8::/32"),  // RFC 3849 documentation prefix
+	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 NAT64 local-use prefix
+	netip.MustParsePrefix("2002::/16"),      // RFC 3056 6to4
+	netip.MustParsePrefix("2001::/32"),      // RFC 4380 Teredo
 }
 
 // webAddrIsNonPublic reports whether addr is a loopback, private, link-local, multicast,
 // unspecified, or otherwise special-purpose address that ace_web_fetch must never target.
 // IPv4-mapped IPv6 addresses are unmapped so ::ffff:127.0.0.1 is treated as 127.0.0.1.
 func webAddrIsNonPublic(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
 	addr = addr.Unmap()
 	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return true
@@ -414,10 +486,11 @@ func webLabelIsNumeric(label string) bool {
 }
 
 // validateWebFetchURL rejects non-http(s) URLs, userinfo, IPv6 zone identifiers, trailing-dot
-// loopback forms, non-canonical numeric IPv4 spellings, and loopback/private/link-local/CGNAT/
-// special-purpose literals before the request ever reaches the backend. This is defense in depth
-// on top of the backend's own SSRF and redirect guards, not a replacement for them.
-func validateWebFetchURL(raw string) (string, error) {
+// loopback forms, non-canonical numeric IPv4 spellings, loopback/private/link-local/CGNAT/
+// special-purpose literals, and hostnames whose DNS resolution fails or returns any non-public
+// IP address before the request ever reaches the backend. This is defense in depth on top of
+// the backend's own SSRF and redirect guards, not a replacement for them.
+func validateWebFetchURL(ctx context.Context, raw string, dnsLookup func(ctx context.Context, host string) ([]netip.Addr, error)) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", errors.New("url is required")
@@ -454,10 +527,132 @@ func validateWebFetchURL(raw string) (string, error) {
 		if webAddrIsNonPublic(addr) {
 			return "", fmt.Errorf("url %q targets non-public IP address %s", trimmed, addr.Unmap().String())
 		}
-	} else if webHostIsNumericLiteral(norm) {
+		return u.String(), nil
+	}
+	if webHostIsNumericLiteral(norm) {
 		return "", fmt.Errorf("url %q host %q is a non-canonical numeric IP literal, which is not allowed", trimmed, host)
 	}
+	lookup := dnsLookup
+	if lookup == nil {
+		lookup = defaultWebDNSLookup
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	addrs, derr := lookup(ctx, norm)
+	if derr != nil {
+		return "", fmt.Errorf("url %q host %q DNS lookup failed: %v", trimmed, host, derr)
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("url %q host %q resolved to no IP addresses", trimmed, host)
+	}
+	for _, addr := range addrs {
+		if webAddrIsNonPublic(addr) {
+			return "", fmt.Errorf("url %q host %q resolves to non-public IP address %s", trimmed, host, addr.Unmap().String())
+		}
+	}
 	return u.String(), nil
+}
+
+// NewSSRFGuardedHTTPClient returns an HTTP client for direct outbound fetches that refuses
+// connections to any non-public IP address at both DNS-resolution and socket-connect
+// (net.Dialer.Control) layers, and validates every HTTP redirect hop against the same
+// SSRF policy. Do NOT use this client to connect to a loopback/LAN RustXNG backend.
+func NewSSRFGuardedHTTPClient(timeout time.Duration, dnsFn ...func(context.Context, string) ([]netip.Addr, error)) *http.Client {
+	lookup := defaultWebDNSLookup
+	if len(dnsFn) > 0 && dnsFn[0] != nil {
+		lookup = dnsFn[0]
+	}
+	dialTimeout := timeout
+	if dialTimeout <= 0 {
+		dialTimeout = 30 * time.Second
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("ssrf guard: invalid dial address %q: %w", address, err)
+			}
+			addr, err := netip.ParseAddr(host)
+			if err != nil {
+				return fmt.Errorf("ssrf guard: non-IP dial address %q: %w", address, err)
+			}
+			if webAddrIsNonPublic(addr) {
+				return fmt.Errorf("ssrf guard: connection to non-public IP %s blocked", addr.Unmap().String())
+			}
+			return nil
+		},
+	}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, fmt.Errorf("ssrf guard: invalid dial target %q: %w", address, err)
+			}
+			lower := strings.ToLower(strings.TrimSpace(host))
+			if lower == "" || strings.Contains(lower, "%") {
+				return nil, fmt.Errorf("ssrf guard: invalid host %q", host)
+			}
+			norm := strings.TrimRight(lower, ".")
+			if norm == "" || norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
+				return nil, fmt.Errorf("ssrf guard: loopback host %q blocked", host)
+			}
+			if addr, aerr := netip.ParseAddr(norm); aerr == nil {
+				if webAddrIsNonPublic(addr) {
+					return nil, fmt.Errorf("ssrf guard: non-public IP %s blocked", addr.Unmap().String())
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+			}
+			if webHostIsNumericLiteral(norm) {
+				return nil, fmt.Errorf("ssrf guard: non-canonical numeric host %q blocked", host)
+			}
+			addrs, derr := lookup(ctx, norm)
+			if derr != nil {
+				return nil, fmt.Errorf("ssrf guard: DNS lookup for %q failed: %w", host, derr)
+			}
+			if len(addrs) == 0 {
+				return nil, fmt.Errorf("ssrf guard: DNS lookup for %q returned no addresses", host)
+			}
+			for _, addr := range addrs {
+				if webAddrIsNonPublic(addr) {
+					return nil, fmt.Errorf("ssrf guard: host %q resolved to non-public IP %s", host, addr.Unmap().String())
+				}
+			}
+			var lastErr error
+			for _, addr := range addrs {
+				conn, cerr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+				if cerr == nil {
+					return conn, nil
+				}
+				lastErr = cerr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("ssrf guard: stopped after 10 redirects")
+			}
+			if req == nil || req.URL == nil {
+				return errors.New("ssrf guard: redirect missing URL")
+			}
+			if _, err := validateWebFetchURL(req.Context(), req.URL.String(), lookup); err != nil {
+				return fmt.Errorf("ssrf guard: redirect target rejected: %w", err)
+			}
+			return nil
+		},
+	}
 }
 
 // normalizeWebFetchFormats validates, deduplicates, and default-orders the requested formats.
@@ -582,7 +777,10 @@ func (s *Server) toolWebFetch(ctx context.Context, state *SessionState, rawArgs 
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
 	}
-	target, verr := validateWebFetchURL(args.URL)
+	reqCtx, cancel := s.webRequestContext(ctx)
+	defer cancel()
+	dnsLookup := s.webDNSLookupOrDefault()
+	target, verr := validateWebFetchURL(reqCtx, args.URL, dnsLookup)
 	if verr != nil {
 		return "ace_web_fetch: " + verr.Error(), true
 	}
@@ -603,8 +801,6 @@ func (s *Server) toolWebFetch(ctx context.Context, state *SessionState, rawArgs 
 		q.Set("accept_language", al)
 	}
 
-	reqCtx, cancel := s.webRequestContext(ctx)
-	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint+"/scrape?"+q.Encode(), nil)
 	if err != nil {
 		return fmt.Sprintf("ace_web_fetch: build request: %v", scrubWebText(err.Error())), true
@@ -632,6 +828,18 @@ func (s *Server) toolWebFetch(ctx context.Context, state *SessionState, rawArgs 
 	}
 	if msg := firstNonEmpty(parsed.Error, parsed.Message); msg != "" {
 		return fmt.Sprintf("ace_web_fetch: backend reported an error: %s", compactWebText(scrubWebText(msg), webErrorBodyChars)), true
+	}
+	// Validate both upstream FinalURL and URL (matching firstNonEmpty(parsed.FinalURL, parsed.URL))
+	// before rendering any response content so a redirect to an internal target fails closed.
+	if rawFinal := strings.TrimSpace(parsed.FinalURL); rawFinal != "" {
+		if _, ferr := validateWebFetchURL(reqCtx, rawFinal, dnsLookup); ferr != nil {
+			return "ace_web_fetch: upstream final_url rejected: " + ferr.Error(), true
+		}
+	}
+	if rawURL := strings.TrimSpace(parsed.URL); rawURL != "" {
+		if _, uerr := validateWebFetchURL(reqCtx, rawURL, dnsLookup); uerr != nil {
+			return "ace_web_fetch: upstream url rejected: " + uerr.Error(), true
+		}
 	}
 
 	var b strings.Builder

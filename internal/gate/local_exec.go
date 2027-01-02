@@ -2,9 +2,15 @@ package gate
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +18,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -137,12 +144,14 @@ type localTrackedJob struct {
 // LocalExecutor runs commands under 3 isolated semaphore classes (light, heavy, device:<name>)
 // with injectable Clock auto-detach timers and synchronous PGID cleanup on cancellation.
 type LocalExecutor struct {
-	cfg          config.ExecutionConfig
-	clock        config.Clock
-	store        *db.Store
-	bus          *notify.EventBus
-	hooks        ExecutorHooks
-	sigtermGrace time.Duration
+	cfg            config.ExecutionConfig
+	clock          config.Clock
+	store          *db.Store
+	bus            *notify.EventBus
+	hooks          ExecutorHooks
+	sigtermGrace   time.Duration
+	defaultSandbox *procutil.SandboxPolicy
+	sentinelProxy  *procutil.SentinelProxy
 
 	lightSem                  *dynamicSem
 	heavySem                  *dynamicSem
@@ -188,6 +197,154 @@ func WithLocalSIGTERMGrace(d time.Duration) LocalOption {
 			e.sigtermGrace = d
 		}
 	}
+}
+
+// WithLocalSandbox configures a default OS-native SandboxPolicy applied when ExecRequest.Sandbox is nil.
+func WithLocalSandbox(policy *procutil.SandboxPolicy) LocalOption {
+	return func(e *LocalExecutor) {
+		if policy == nil {
+			e.defaultSandbox = nil
+			return
+		}
+		cloned := cloneSandboxPolicy(*policy)
+		e.defaultSandbox = &cloned
+	}
+}
+
+// WithLocalSentinelProxy attaches a shared SentinelProxy whose proxy and sentinel token env vars
+// are injected into every sandboxed child executed by LocalExecutor.
+func WithLocalSentinelProxy(proxy *procutil.SentinelProxy) LocalOption {
+	return func(e *LocalExecutor) {
+		e.sentinelProxy = proxy
+	}
+}
+
+// LoadCredentialMaskSpecs reads each configured SecretFile from disk (trimming trailing CR/LF) and
+// converts it into a procutil.CredentialMaskSpec without leaking secret contents in errors.
+func LoadCredentialMaskSpecs(masks []config.CredentialMaskConfig) ([]procutil.CredentialMaskSpec, error) {
+	specs := make([]procutil.CredentialMaskSpec, 0, len(masks))
+	for i, m := range masks {
+		envVar := strings.TrimSpace(m.EnvVar)
+		secretFile := strings.TrimSpace(m.SecretFile)
+		if secretFile == "" {
+			return nil, fmt.Errorf("gate: credential_masks[%d] (%s) missing secret_file", i, envVar)
+		}
+		raw, err := os.ReadFile(secretFile)
+		if err != nil {
+			return nil, fmt.Errorf("gate: read credential_masks[%d] (%s) secret_file %q: %w", i, envVar, secretFile, err)
+		}
+		val := strings.TrimRight(string(raw), "\r\n")
+		if val == "" {
+			return nil, fmt.Errorf("gate: credential_masks[%d] (%s) secret_file %q is empty", i, envVar, secretFile)
+		}
+		specs = append(specs, procutil.CredentialMaskSpec{
+			EnvVar:       envVar,
+			AllowedHosts: slices.Clone(m.AllowedHosts),
+			RealValue:    val,
+		})
+	}
+	return specs, nil
+}
+
+// StartSentinelProxyFromConfig resolves sb.CredentialMasks and starts either a Unix-socket
+// SentinelProxy (when sb.SentinelUnixSocket is configured) or a loopback TCP SentinelProxy.
+// Returns (nil, nil) when sb.CredentialMasks is empty.
+func StartSentinelProxyFromConfig(sb config.SandboxConfig, opts ...procutil.SentinelProxyOptions) (*procutil.SentinelProxy, error) {
+	if len(sb.CredentialMasks) == 0 {
+		return nil, nil
+	}
+	specs, err := LoadCredentialMaskSpecs(sb.CredentialMasks)
+	if err != nil {
+		return nil, err
+	}
+	if sock := strings.TrimSpace(sb.SentinelUnixSocket); sock != "" {
+		if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+			return nil, fmt.Errorf("gate: create sentinel unix socket dir %q: %w", filepath.Dir(sock), err)
+		}
+		if info, lerr := os.Lstat(sock); lerr == nil {
+			if info.Mode()&os.ModeSocket == 0 {
+				return nil, fmt.Errorf("gate: sentinel unix socket path %q exists and is not a socket", sock)
+			}
+			if rerr := os.Remove(sock); rerr != nil {
+				return nil, fmt.Errorf("gate: remove stale sentinel unix socket %q: %w", sock, rerr)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("gate: stat sentinel unix socket %q: %w", sock, lerr)
+		}
+		return procutil.StartSentinelUnixProxy(sock, specs, opts...)
+	}
+	return procutil.StartSentinelProxy(specs, opts...)
+}
+
+func cloneSandboxPolicy(p procutil.SandboxPolicy) procutil.SandboxPolicy {
+	p.ExtraWritablePaths = append([]string(nil), p.ExtraWritablePaths...)
+	p.DeniedReadPaths = append([]string(nil), p.DeniedReadPaths...)
+	if p.SentinelEnv != nil {
+		p.SentinelEnv = maps.Clone(p.SentinelEnv)
+	}
+	return p
+}
+
+// perJobSentinelUnixSocketPath derives a unique per-job Unix socket path from the configured base
+// socket path and jobID while keeping sun_path safely below OS limits (104B macOS / 108B Linux).
+func perJobSentinelUnixSocketPath(sock, jobID string) string {
+	dir := filepath.Dir(sock)
+	base := strings.TrimSuffix(filepath.Base(sock), ".sock")
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "sentinel"
+	}
+	safeJobID := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(jobID)
+	cand := filepath.Join(dir, fmt.Sprintf("%s-%s.sock", base, safeJobID))
+	const maxUnixSocketPathBytes = 100
+	if len(cand) <= maxUnixSocketPathBytes {
+		return cand
+	}
+	sum := sha256.Sum256([]byte(base + "\x00" + jobID))
+	return filepath.Join(dir, fmt.Sprintf("s-%x.sock", sum[:6]))
+}
+
+func (e *LocalExecutor) effectiveSandboxPolicy(req ExecRequest) (procutil.SandboxPolicy, bool) {
+	var p procutil.SandboxPolicy
+	var active bool
+	if req.Sandbox != nil {
+		p = cloneSandboxPolicy(*req.Sandbox)
+		if strings.TrimSpace(p.WorktreePath) == "" {
+			p.WorktreePath = req.WorktreePath
+		}
+		active = p.Mode != "" && p.Mode != procutil.SandboxModeOff
+	} else if e.defaultSandbox != nil {
+		p = cloneSandboxPolicy(*e.defaultSandbox)
+		if strings.TrimSpace(p.WorktreePath) == "" {
+			p.WorktreePath = req.WorktreePath
+		}
+		active = p.Mode != "" && p.Mode != procutil.SandboxModeOff
+	} else {
+		mode := e.cfg.Sandbox.EffectiveMode()
+		if mode == "off" {
+			return procutil.SandboxPolicy{}, false
+		}
+		extraDenied := make([]string, 0, len(e.cfg.Sandbox.DeniedReadPaths)+len(e.cfg.Sandbox.CredentialMasks))
+		extraDenied = append(extraDenied, e.cfg.Sandbox.DeniedReadPaths...)
+		for _, cm := range e.cfg.Sandbox.CredentialMasks {
+			if sf := strings.TrimSpace(cm.SecretFile); sf != "" {
+				extraDenied = append(extraDenied, sf)
+			}
+		}
+		p = procutil.SandboxPolicy{
+			Mode:               procutil.SandboxMode(mode),
+			Backend:            procutil.SandboxBackend(e.cfg.Sandbox.EffectiveBackend()),
+			WorktreePath:       req.WorktreePath,
+			DeniedReadPaths:    procutil.DefaultDeniedHostReadPaths("", extraDenied),
+			AllowNetwork:       e.cfg.Sandbox.EffectiveAllowNetwork(),
+			FailIfUnavailable:  e.cfg.Sandbox.EffectiveFailIfUnavailable(),
+			SentinelUnixSocket: strings.TrimSpace(e.cfg.Sandbox.SentinelUnixSocket),
+		}
+		active = true
+	}
+	if active && len(p.SentinelEnv) == 0 && e.sentinelProxy != nil {
+		p.SentinelEnv = e.sentinelProxy.ChildEnvMap()
+	}
+	return p, active
 }
 
 // NewLocalExecutor constructs a LocalExecutor with 3 isolated semaphore classes.
@@ -345,7 +502,7 @@ func (e *LocalExecutor) Shutdown(ctx context.Context) error {
 // SubmitOrRun executes req under its lock class semaphore, detaching automatically on
 // queue_wait_timeout_s or sync_exec_timeout_s via the injectable Clock.
 func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {
-	if strings.TrimSpace(req.Cmd) == "" {
+	if strings.TrimSpace(req.Cmd) == "" && len(req.Argv) == 0 {
 		return ExecOutcome{Status: ExecStatusFailed, Err: errors.New("gate: empty command")}, errors.New("gate: empty command")
 	}
 	jobID := req.JobID
@@ -353,6 +510,75 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		jobID = ulid.Make().String()
 	}
 	req.JobID = jobID
+
+	// Resolve and apply OS-native subprocess isolation BEFORE acquiring a semaphore or
+	// spawning any subprocess so fail-closed ErrSandboxUnavailable guarantees 0 spawns (S9).
+	var jobSentinelProxy *procutil.SentinelProxy
+	closeJobSentinel := func() error {
+		if jobSentinelProxy == nil {
+			return nil
+		}
+		p := jobSentinelProxy
+		jobSentinelProxy = nil
+		return p.Close()
+	}
+	if policy, active := e.effectiveSandboxPolicy(req); active {
+		if len(policy.SentinelEnv) == 0 && e.sentinelProxy == nil && len(e.cfg.Sandbox.CredentialMasks) > 0 {
+			jobSandboxCfg := e.cfg.Sandbox
+			sock := strings.TrimSpace(jobSandboxCfg.SentinelUnixSocket)
+			if sock == "" {
+				sock = strings.TrimSpace(policy.SentinelUnixSocket)
+			}
+			if sock != "" {
+				uniqueSock := perJobSentinelUnixSocketPath(sock, jobID)
+				jobSandboxCfg.SentinelUnixSocket = uniqueSock
+				policy.SentinelUnixSocket = uniqueSock
+			}
+			sp, serr := StartSentinelProxyFromConfig(jobSandboxCfg)
+			if serr != nil {
+				out := ExecOutcome{
+					JobID:      jobID,
+					Status:     ExecStatusPolicyDenied,
+					ExitCode:   -1,
+					ErrSummary: serr.Error(),
+					Err:        serr,
+				}
+				return out, serr
+			}
+			jobSentinelProxy = sp
+			policy.SentinelEnv = sp.ChildEnvMap()
+		}
+		baseArgv := req.Argv
+		if len(baseArgv) == 0 {
+			baseArgv = []string{"sh", "-lc", req.Cmd}
+		}
+		prepared, err := procutil.PrepareSandboxedCommand(policy, baseArgv[0], baseArgv[1:])
+		if err != nil {
+			if cerr := closeJobSentinel(); cerr != nil {
+				err = errors.Join(err, cerr)
+			}
+			out := ExecOutcome{
+				JobID:      jobID,
+				Status:     ExecStatusPolicyDenied,
+				ExitCode:   -1,
+				ErrSummary: err.Error(),
+				Err:        err,
+			}
+			return out, err
+		}
+		req.Argv = append([]string{prepared.Exe}, prepared.Args...)
+		if len(prepared.ExtraEnv) > 0 {
+			mergedEnv := make(map[string]string, len(req.Env)+len(prepared.ExtraEnv))
+			for k, v := range req.Env {
+				mergedEnv[k] = v
+			}
+			for k, v := range prepared.ExtraEnv {
+				mergedEnv[k] = v
+			}
+			req.Env = mergedEnv
+		}
+	}
+
 	sem, lockClass := e.semaphoreFor(req.LockClass)
 	req.LockClass = lockClass
 
@@ -377,6 +603,9 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 	finishJob := func(out ExecOutcome) {
 		stopBridge()
 		jobCancel()
+		if cerr := closeJobSentinel(); cerr != nil {
+			log.Printf("gate: close job sentinel proxy for %s: %v", jobID, cerr)
+		}
 		stoppedByCaller := e.unregisterJob(jobID)
 		if tj.detached.Load() {
 			canceledByStop := stoppedByCaller

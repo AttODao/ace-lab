@@ -197,6 +197,57 @@ type ProbeCommandRule struct {
 	DeniedFlags        []string `toml:"denied_flags"`
 }
 
+// CredentialMaskConfig maps a child-visible environment variable to an allowed-host list
+// and a daemon-side secret file served through the credential sentinel proxy.
+type CredentialMaskConfig struct {
+	EnvVar       string   `toml:"env_var" json:"env_var"`
+	AllowedHosts []string `toml:"allowed_hosts" json:"allowed_hosts"`
+	SecretFile   string   `toml:"secret_file" json:"secret_file"`
+}
+
+// SandboxConfig configures OS-native subprocess isolation and credential sentinel masking.
+type SandboxConfig struct {
+	Mode               string                 `toml:"mode" json:"mode,omitempty"`
+	Backend            string                 `toml:"backend" json:"backend,omitempty"`
+	FailIfUnavailable  *bool                  `toml:"fail_if_unavailable" json:"fail_if_unavailable,omitempty"`
+	AllowNetwork       *bool                  `toml:"allow_network" json:"allow_network,omitempty"`
+	DeniedReadPaths    []string               `toml:"denied_read_paths" json:"denied_read_paths,omitempty"`
+	CredentialMasks    []CredentialMaskConfig `toml:"credential_masks" json:"credential_masks,omitempty"`
+	SentinelUnixSocket string                 `toml:"sentinel_unix_socket" json:"sentinel_unix_socket,omitempty"`
+}
+
+// EffectiveMode returns the normalized sandbox mode, defaulting empty string to "off".
+func (s SandboxConfig) EffectiveMode() string {
+	if trimmed := strings.TrimSpace(s.Mode); trimmed != "" {
+		return trimmed
+	}
+	return "off"
+}
+
+// EffectiveBackend returns the normalized sandbox backend, defaulting empty string to "auto".
+func (s SandboxConfig) EffectiveBackend() string {
+	if trimmed := strings.TrimSpace(s.Backend); trimmed != "" {
+		return trimmed
+	}
+	return "auto"
+}
+
+// EffectiveFailIfUnavailable returns whether sandbox unavailability fails closed (default true).
+func (s SandboxConfig) EffectiveFailIfUnavailable() bool {
+	if s.FailIfUnavailable == nil {
+		return true
+	}
+	return *s.FailIfUnavailable
+}
+
+// EffectiveAllowNetwork returns whether sandboxed subprocesses retain network access (default false).
+func (s SandboxConfig) EffectiveAllowNetwork() bool {
+	if s.AllowNetwork == nil {
+		return false
+	}
+	return *s.AllowNetwork
+}
+
 // ExecutionConfig configures local semaphores and optional offload broker behavior.
 //
 // OffloadDirtyWorktreePolicy governs how the offload/ship path reacts to a worktree that still
@@ -204,17 +255,19 @@ type ProbeCommandRule struct {
 // adjudication clean-worktree guard (knowledge.ErrDirtyWorktreeForAutoFact), which always refuses
 // unattended fact mutations on a dirty worktree regardless of this setting.
 type ExecutionConfig struct {
-	LightConcurrency           int      `toml:"light_concurrency"`
-	HeavyConcurrency           int      `toml:"heavy_concurrency"`
-	QueueWaitTimeoutS          int      `toml:"queue_wait_timeout_s"`
-	SyncExecTimeoutS           int      `toml:"sync_exec_timeout_s"`
-	ActivityTimeoutS           int      `toml:"activity_timeout_s"`
-	OffloadBrokerURL           string   `toml:"offload_broker_url"`
-	OffloadCommand             string   `toml:"offload_command"`
-	OffloadLeaseTTLSec         int      `toml:"offload_lease_ttl_s"`
-	OffloadWoLGraceSec         int      `toml:"offload_wol_grace_s"`
-	OffloadDirtyWorktreePolicy string   `toml:"dirty_worktree_policy" json:"dirty_worktree_policy,omitempty"`
-	AutoOffloadPatterns        []string `toml:"auto_offload_patterns" json:"auto_offload_patterns,omitempty"`
+	LightConcurrency           int           `toml:"light_concurrency"`
+	HeavyConcurrency           int           `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS          int           `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS           int           `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS           int           `toml:"activity_timeout_s"`
+	CompactionTimeoutS         int           `toml:"compaction_timeout_s" json:"compaction_timeout_s,omitempty"`
+	OffloadBrokerURL           string        `toml:"offload_broker_url"`
+	OffloadCommand             string        `toml:"offload_command"`
+	OffloadLeaseTTLSec         int           `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec         int           `toml:"offload_wol_grace_s"`
+	OffloadDirtyWorktreePolicy string        `toml:"dirty_worktree_policy" json:"dirty_worktree_policy,omitempty"`
+	AutoOffloadPatterns        []string      `toml:"auto_offload_patterns" json:"auto_offload_patterns,omitempty"`
+	Sandbox                    SandboxConfig `toml:"sandbox" json:"sandbox,omitempty"`
 }
 
 // DefaultAutoOffloadPatterns returns the canonical command prefixes routed through the offload

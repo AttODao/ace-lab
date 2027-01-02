@@ -35,29 +35,46 @@ type sessionGuard struct {
 //	session lifetimes.
 //
 // Level 2 - fast path (BeginStopping / EndStopping / IsStopping / ActiveDispatch /
-// RegisterActiveDispatch / FinishActiveDispatch / CancelActiveDispatchForStop):
+// RegisterActiveDispatch / FinishActiveDispatch / CancelActiveDispatchForStop /
+// TurnGen / BumpTurnGen):
 //
-//	A single short-lived mutex over stop markers and active dispatch handles. StopSession
-//	(<= 2.5s SLA) and Steer only ever take this path, so they never wait for an in-flight
-//	LLM turn and never wait for a held transition mutex.
+//	A single short-lived mutex over stop markers, active dispatch handles, and the
+//	monotonic per-session TurnGen counter. StopSession (<= 2.5s SLA) and Steer only ever
+//	take this path, so they never wait for an in-flight LLM turn, never wait for a held
+//	transition mutex, and never wait for a 10s session mutation lock.
+//
+// Level 3 - per-session mutation lock (LockSessionMutation / LockSessionMutationContext):
+//
+//	Serialises ONLY next-turn dispatch setup/replay loading, compactSession, and
+//	RewindSession across SQLite commit + detached 10s ResetSessionForReplay so a delayed
+//	post-commit worker reset can never race a newly dispatched turn or concurrent rewind.
+//	Lock order is strictly Level 1 (AcquireTransition, if held) -> Level 3
+//	(LockSessionMutation) -> Level 2 (dispatchMu). StopSession MUST NEVER acquire
+//	LockSessionMutation.
 //
 // The zero value is ready to use, which keeps bare Server{} literals in tests safe.
 type SessionCoordinator struct {
 	mu     sync.Mutex
 	guards map[string]*sessionGuard
 
+	mutMu     sync.Mutex
+	mutGuards map[string]*sessionGuard
+
 	dispatchMu       sync.Mutex
 	dispatchGen      uint64
 	activeDispatches map[string]*activeDispatch
 	stoppingSessions map[string]int
+	turnGen          map[string]uint64
 }
 
-// newSessionCoordinator returns a coordinator with its level-2 maps pre-allocated.
+// newSessionCoordinator returns a coordinator with its maps pre-allocated.
 func newSessionCoordinator() *SessionCoordinator {
 	return &SessionCoordinator{
 		guards:           make(map[string]*sessionGuard),
+		mutGuards:        make(map[string]*sessionGuard),
 		activeDispatches: make(map[string]*activeDispatch),
 		stoppingSessions: make(map[string]int),
+		turnGen:          make(map[string]uint64),
 	}
 }
 
@@ -132,14 +149,110 @@ func (c *SessionCoordinator) TransitionGuardCount() int {
 	return len(c.guards)
 }
 
-// BeginStopping marks sessionID as having an in-flight stop so concurrent dispatch
-// bookkeeping (waiting_exec lease clears, prompt-queue drains) backs off.
+func (c *SessionCoordinator) mutationGuardFor(sessionID string) *sessionGuard {
+	c.mutMu.Lock()
+	defer c.mutMu.Unlock()
+	if c.mutGuards == nil {
+		c.mutGuards = make(map[string]*sessionGuard)
+	}
+	g, ok := c.mutGuards[sessionID]
+	if !ok {
+		g = &sessionGuard{sem: make(chan struct{}, 1)}
+		c.mutGuards[sessionID] = g
+	}
+	g.refs++
+	return g
+}
+
+func (c *SessionCoordinator) releaseMutationGuard(sessionID string, g *sessionGuard) {
+	c.mutMu.Lock()
+	g.refs--
+	if g.refs <= 0 {
+		if cur, ok := c.mutGuards[sessionID]; ok && cur == g {
+			delete(c.mutGuards, sessionID)
+		}
+	}
+	c.mutMu.Unlock()
+}
+
+// LockSessionMutation acquires the per-session mutation lock used to serialize next-turn
+// dispatch setup, compactSession, and RewindSession across DB commit + detached 10s
+// ResetSessionForReplay. StopSession MUST NEVER call this method.
+func (c *SessionCoordinator) LockSessionMutation(sessionID string) func() {
+	g := c.mutationGuardFor(sessionID)
+	g.sem <- struct{}{}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-g.sem
+			c.releaseMutationGuard(sessionID, g)
+		})
+	}
+}
+
+// LockSessionMutationContext acquires the per-session mutation lock while honoring ctx
+// cancellation so waiting turn dispatches abort immediately when StopSession cancels turnCtx.
+func (c *SessionCoordinator) LockSessionMutationContext(ctx context.Context, sessionID string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	g := c.mutationGuardFor(sessionID)
+	select {
+	case g.sem <- struct{}{}:
+	case <-ctx.Done():
+		c.releaseMutationGuard(sessionID, g)
+		return nil, ctx.Err()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-g.sem
+			c.releaseMutationGuard(sessionID, g)
+		})
+	}, nil
+}
+
+// MutationGuardCount reports how many per-session mutation guards are currently live.
+func (c *SessionCoordinator) MutationGuardCount() int {
+	c.mutMu.Lock()
+	defer c.mutMu.Unlock()
+	return len(c.mutGuards)
+}
+
+// TurnGen returns the current monotonic Level-2 generation counter for sessionID.
+func (c *SessionCoordinator) TurnGen(sessionID string) uint64 {
+	c.dispatchMu.Lock()
+	gen := c.turnGen[sessionID]
+	c.dispatchMu.Unlock()
+	return gen
+}
+
+// BumpTurnGen increments and returns the Level-2 generation counter for sessionID.
+// It never waits on Level-1 or Level-3 locks so StopSession stays on the fast path.
+func (c *SessionCoordinator) BumpTurnGen(sessionID string) uint64 {
+	c.dispatchMu.Lock()
+	if c.turnGen == nil {
+		c.turnGen = make(map[string]uint64)
+	}
+	c.turnGen[sessionID]++
+	gen := c.turnGen[sessionID]
+	c.dispatchMu.Unlock()
+	return gen
+}
+
+// BeginStopping marks sessionID as having an in-flight stop and bumps its Level-2 TurnGen
+// so concurrent dispatch bookkeeping backs off and in-flight post-commit resets observe
+// the stop generation without StopSession ever waiting on LockSessionMutation.
 func (c *SessionCoordinator) BeginStopping(sessionID string) {
 	c.dispatchMu.Lock()
 	if c.stoppingSessions == nil {
 		c.stoppingSessions = make(map[string]int)
 	}
+	if c.turnGen == nil {
+		c.turnGen = make(map[string]uint64)
+	}
 	c.stoppingSessions[sessionID]++
+	c.turnGen[sessionID]++
 	c.dispatchMu.Unlock()
 }
 
@@ -220,10 +333,17 @@ func (c *SessionCoordinator) FinishActiveDispatch(sessionID string, d *activeDis
 	close(d.done)
 }
 
-// CancelActiveDispatchForStop marks the in-flight dispatch as stopped by the caller and
-// cancels its turn context without waiting for the turn goroutine to unwind.
+// CancelActiveDispatchForStop marks the in-flight dispatch as stopped by the caller,
+// bumps the session's Level-2 TurnGen, and cancels its turn context without waiting for
+// the turn goroutine or any session mutation lock to unwind.
 func (c *SessionCoordinator) CancelActiveDispatchForStop(sessionID string) *activeDispatch {
-	d := c.ActiveDispatch(sessionID)
+	c.dispatchMu.Lock()
+	if c.turnGen == nil {
+		c.turnGen = make(map[string]uint64)
+	}
+	c.turnGen[sessionID]++
+	d := c.activeDispatches[sessionID]
+	c.dispatchMu.Unlock()
 	if d == nil {
 		return nil
 	}

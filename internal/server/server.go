@@ -3,6 +3,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -129,6 +130,21 @@ type Options struct {
 	PluginBootFallbackError string
 	// CredentialProbeClient performs outbound engine credential probes.
 	CredentialProbeClient *http.Client
+
+	// CompactionTimeout is an opt-in wall-clock cap (docs/contracts/timeouts.md Class A.2)
+	// for Stage 2 LLM summarization inside autoCompactTurn. Default 0 disables the cap so
+	// automatic compaction runs directly under turnCtx (bounded by user cancellation and
+	// engine activity_timeout_s).
+	CompactionTimeout time.Duration
+
+	// StopCheckFailClosed enables explicit fail-closed handling on POST /internal/ipc/stop-check:
+	// timeouts, context errors, unavailable ACP runtime, or stop-check hook errors return HTTP 503
+	// with decision="deny" instead of silently returning allow. Default false preserves fail-open.
+	StopCheckFailClosed bool
+	// StopCheckTimeout optionally bounds stop-check evaluation (0 = inherit request context).
+	StopCheckTimeout time.Duration
+	// StopCheckFn optionally overrides stop-check evaluation (primarily for tests/custom hooks).
+	StopCheckFn func(ctx context.Context, sessionID string) (nudge bool, reason string, err error)
 }
 
 // Server serves /api/v1/*, WebSocket /api/v1/stream, optional static SPA assets,
@@ -174,6 +190,10 @@ type Server struct {
 	extraPluginDirs         []string
 	pluginBootFallbackError string
 	credentialProbeClient   *http.Client
+	compactionTimeout       time.Duration
+	stopCheckFailClosed     atomic.Bool
+	stopCheckTimeout        time.Duration
+	stopCheckFn             func(ctx context.Context, sessionID string) (bool, string, error)
 
 	draining atomic.Bool
 
@@ -373,6 +393,14 @@ func New(opts Options) (*Server, error) {
 	s.extraPluginDirs = slices.Clone(opts.ExtraPluginDirs)
 	s.pluginBootFallbackError = opts.PluginBootFallbackError
 	s.credentialProbeClient = opts.CredentialProbeClient
+	if opts.CompactionTimeout > 0 {
+		s.compactionTimeout = opts.CompactionTimeout
+	}
+	s.stopCheckFailClosed.Store(opts.StopCheckFailClosed)
+	if opts.StopCheckTimeout > 0 {
+		s.stopCheckTimeout = opts.StopCheckTimeout
+	}
+	s.stopCheckFn = opts.StopCheckFn
 	s.coord = newSessionCoordinator()
 	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
 		s.reportErr(loadErr)
@@ -1009,7 +1037,59 @@ func (s *Server) registerIPCRoutes() {
 	})
 }
 
+type stopCheckResponseBuffer struct {
+	header http.Header
+	status int
+	body   bytes.Buffer
+}
+
+func (b *stopCheckResponseBuffer) Header() http.Header {
+	if b.header == nil {
+		b.header = make(http.Header)
+	}
+	return b.header
+}
+
+func (b *stopCheckResponseBuffer) WriteHeader(code int) {
+	if b.status == 0 {
+		b.status = code
+	}
+}
+
+func (b *stopCheckResponseBuffer) Write(p []byte) (int, error) {
+	if b.status == 0 {
+		b.status = http.StatusOK
+	}
+	return b.body.Write(p)
+}
+
+// SetStopCheckFailClosed toggles explicit fail-closed handling for POST /internal/ipc/stop-check.
+func (s *Server) SetStopCheckFailClosed(enabled bool) {
+	s.stopCheckFailClosed.Store(enabled)
+}
+
+func writeStopCheckFailClosed(w http.ResponseWriter, code, reason string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	if err := json.NewEncoder(w).Encode(map[string]string{
+		"decision": "deny",
+		"error":    code,
+		"message":  reason,
+		"reason":   reason,
+	}); err != nil {
+		return
+	}
+}
+
 func (s *Server) handleIPCStopCheck(w http.ResponseWriter, r *http.Request) {
+	failClosed := s.stopCheckFailClosed.Load()
+	if failClosed {
+		if ctxErr := r.Context().Err(); ctxErr != nil {
+			writeStopCheckFailClosed(w, "stop_check_timeout", ctxErr.Error())
+			return
+		}
+	}
+
 	authHeader := r.Header.Get("Authorization")
 	lookupFor := func(sessionID string) (string, bool) {
 		if tok, ok := s.lookupSessionIPCToken(sessionID); ok {
@@ -1033,19 +1113,102 @@ func (s *Server) handleIPCStopCheck(w http.ResponseWriter, r *http.Request) {
 		}
 		return "", false
 	}
+
+	var (
+		failClosedErr  error
+		failClosedCode string
+	)
 	checkFn := func(sessionID string) (bool, string) {
+		checkCtx := r.Context()
+		var checkCancel context.CancelFunc
+		if s.stopCheckTimeout > 0 {
+			checkCtx, checkCancel = context.WithTimeout(checkCtx, s.stopCheckTimeout)
+			defer checkCancel()
+		}
+		if s.stopCheckFn != nil {
+			type stopCheckOutcome struct {
+				nudge  bool
+				reason string
+				err    error
+			}
+			ch := make(chan stopCheckOutcome, 1)
+			go func() {
+				n, reason, err := s.stopCheckFn(checkCtx, sessionID)
+				ch <- stopCheckOutcome{nudge: n, reason: reason, err: err}
+			}()
+			select {
+			case out := <-ch:
+				if out.err != nil {
+					if failClosed {
+						failClosedErr = out.err
+						if errors.Is(out.err, context.DeadlineExceeded) || errors.Is(out.err, context.Canceled) {
+							failClosedCode = "stop_check_timeout"
+						} else {
+							failClosedCode = "stop_check_failed"
+						}
+					}
+					return false, ""
+				}
+				return out.nudge, out.reason
+			case <-checkCtx.Done():
+				if failClosed {
+					failClosedErr = checkCtx.Err()
+					failClosedCode = "stop_check_timeout"
+				}
+				return false, ""
+			}
+		}
 		if s.acp != nil {
 			if mapped, ok := s.acp.ResolveACPSessionID(sessionID); ok && mapped != "" {
 				sessionID = mapped
 			}
 			s.acp.TouchSession(sessionID)
 		}
+		if failClosed {
+			if ctxErr := checkCtx.Err(); ctxErr != nil {
+				failClosedErr = ctxErr
+				failClosedCode = "stop_check_timeout"
+				return false, ""
+			}
+			if s.acp == nil {
+				failClosedErr = errors.New("stop-check unavailable: ACP manager not configured")
+				failClosedCode = "stop_check_unavailable"
+				return false, ""
+			}
+		}
 		if !s.cfg.Learning.StopVerifyNudgeEnabled || s.acp == nil {
 			return false, ""
 		}
 		return s.acp.ShouldNudgeStopVerification(sessionID)
 	}
-	acp.NewStopCheckIPCHandler(tokenLookup, checkFn).ServeHTTP(w, r)
+
+	if !failClosed {
+		acp.NewStopCheckIPCHandler(tokenLookup, checkFn).ServeHTTP(w, r)
+		return
+	}
+
+	var buf stopCheckResponseBuffer
+	acp.NewStopCheckIPCHandler(tokenLookup, checkFn).ServeHTTP(&buf, r)
+	if failClosedErr != nil {
+		if failClosedCode == "" {
+			failClosedCode = "stop_check_failed"
+		}
+		writeStopCheckFailClosed(w, failClosedCode, failClosedErr.Error())
+		return
+	}
+	for k, vals := range buf.Header() {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	status := buf.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	w.WriteHeader(status)
+	if _, err := w.Write(buf.body.Bytes()); err != nil {
+		return
+	}
 }
 
 type cachedStaticAsset struct {

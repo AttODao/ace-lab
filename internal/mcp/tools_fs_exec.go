@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -237,10 +238,15 @@ func (s *Server) fireSkillHitHook(ctx context.Context, pctx policy.SessionContex
 }
 
 // readAuthorizedFileContent runs the fail-closed read pipeline for one path: policy access
-// check, canonical resolution, regular-file lstat, UTF-8/non-binary rejection. It returns the
-// detected skill slug instead of firing the skill-hit hook itself so batch callers can defer
-// attribution until every requested path validated. It returns "" as errMsg on success.
+// check, canonical resolution, regular-file lstat, O_NOFOLLOW open, post-open inode identity
+// verification, and UTF-8/non-binary rejection. It returns the detected skill slug instead of
+// firing the skill-hit hook itself so batch callers can defer attribution until every requested
+// path validated. It returns "" as errMsg on success.
 func (s *Server) readAuthorizedFileContent(pctx policy.SessionContext, path string) (canon, content, skillSlug, errMsg string) {
+	return s.readAuthorizedFileContentWithBeforeOpen(pctx, path, nil)
+}
+
+func (s *Server) readAuthorizedFileContentWithBeforeOpen(pctx policy.SessionContext, path string, beforeOpen func(canon string)) (canon, content, skillSlug, errMsg string) {
 	if err := s.policy.CheckPathAccess(pctx, path, policy.AccessRead); err != nil {
 		return "", "", "", err.Error()
 	}
@@ -248,16 +254,43 @@ func (s *Server) readAuthorizedFileContent(pctx policy.SessionContext, path stri
 	if err != nil {
 		return "", "", "", err.Error()
 	}
-	info, err := os.Lstat(canon)
+	expectedInfo, err := os.Lstat(canon)
 	if err != nil {
 		return "", "", "", fmt.Sprintf("ace_read: %v", err)
 	}
-	if !info.Mode().IsRegular() {
+	if !expectedInfo.Mode().IsRegular() {
 		return "", "", "", fmt.Sprintf("ace_read: %q is not a regular file", path)
 	}
-	data, err := os.ReadFile(canon)
+	if beforeOpen != nil {
+		beforeOpen(canon)
+	}
+	f, err := procutil.OpenFileNoFollowReadOnly(canon)
 	if err != nil {
 		return "", "", "", fmt.Sprintf("ace_read: %v", err)
+	}
+	actualInfo, serr := f.Stat()
+	if serr != nil {
+		if cerr := f.Close(); cerr != nil {
+			serr = errors.Join(serr, cerr)
+		}
+		return "", "", "", fmt.Sprintf("ace_read: %v", serr)
+	}
+	if !actualInfo.Mode().IsRegular() {
+		if cerr := f.Close(); cerr != nil {
+			return "", "", "", fmt.Sprintf("ace_read: %q is not a regular file (close: %v)", path, cerr)
+		}
+		return "", "", "", fmt.Sprintf("ace_read: %q is not a regular file", path)
+	}
+	if ierr := procutil.VerifySameFileIdentity(expectedInfo, actualInfo); ierr != nil {
+		if cerr := f.Close(); cerr != nil {
+			ierr = errors.Join(ierr, cerr)
+		}
+		return "", "", "", fmt.Sprintf("ace_read: %v", ierr)
+	}
+	data, rerr := io.ReadAll(f)
+	cerr := f.Close()
+	if rerr != nil || cerr != nil {
+		return "", "", "", fmt.Sprintf("ace_read: %v", errors.Join(rerr, cerr))
 	}
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return "", "", "", fmt.Sprintf("ace_read: binary or invalid UTF-8 file %q rejected", path)
@@ -593,7 +626,20 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 	return res.Summary, false
 }
 
-func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) (string, error) {
+func (s *Server) runLocalProcess(ctx context.Context, worktreePath, bin string, argv []string) (string, error) {
+	exe := bin
+	execArgs := argv
+	var extraEnv map[string]string
+	if sbPolicy, active := s.effectiveSandboxPolicy(worktreePath); active {
+		prepared, err := procutil.PrepareSandboxedCommand(*sbPolicy, exe, execArgs)
+		if err != nil {
+			return "", err
+		}
+		exe = prepared.Exe
+		execArgs = prepared.Args
+		extraEnv = prepared.ExtraEnv
+	}
+
 	runCtx := ctx
 	if s.shellTimeout > 0 {
 		var cancel context.CancelFunc
@@ -601,8 +647,29 @@ func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) 
 		defer cancel()
 	}
 
-	proc := exec.CommandContext(runCtx, "sh", "-c", cmd)
+	proc := exec.CommandContext(runCtx, exe, execArgs...)
 	proc.Dir = worktreePath
+	if len(extraEnv) > 0 {
+		baseEnv := os.Environ()
+		env := make([]string, 0, len(baseEnv)+len(extraEnv))
+		for _, kv := range baseEnv {
+			if eq := strings.IndexByte(kv, '='); eq > 0 {
+				if _, override := extraEnv[kv[:eq]]; override {
+					continue
+				}
+			}
+			env = append(env, kv)
+		}
+		keys := make([]string, 0, len(extraEnv))
+		for k := range extraEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+extraEnv[k])
+		}
+		proc.Env = env
+	}
 	procutil.ConfigureCmdPGID(proc, 500*time.Millisecond)
 
 	var combined bytes.Buffer
@@ -612,23 +679,12 @@ func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) 
 	return combined.String(), runErr
 }
 
+func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) (string, error) {
+	return s.runLocalProcess(ctx, worktreePath, "sh", []string{"-c", cmd})
+}
+
 func (s *Server) runDirectCommand(ctx context.Context, worktreePath, bin string, argv []string) (string, error) {
-	runCtx := ctx
-	if s.shellTimeout > 0 {
-		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, s.shellTimeout)
-		defer cancel()
-	}
-
-	proc := exec.CommandContext(runCtx, bin, argv...)
-	proc.Dir = worktreePath
-	procutil.ConfigureCmdPGID(proc, 500*time.Millisecond)
-
-	var combined bytes.Buffer
-	proc.Stdout = &combined
-	proc.Stderr = &combined
-	runErr := proc.Run()
-	return combined.String(), runErr
+	return s.runLocalProcess(ctx, worktreePath, bin, argv)
 }
 
 func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
@@ -682,12 +738,14 @@ func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs jso
 // runShellViaOffload delegates an auto-offload-matched ace_shell command to the shared
 // execution backend so heavy builds and tests leave the interactive host.
 func (s *Server) runShellViaOffload(ctx context.Context, state *SessionState, pctx policy.SessionContext, cmd string) (string, bool) {
+	sbPolicy, _ := s.effectiveSandboxPolicy(pctx.WorktreePath)
 	res, err := s.exec.SubmitOrRun(ctx, ExecRequest{
 		SessionID:    pctx.SessionID,
 		WorktreePath: pctx.WorktreePath,
 		Cmd:          cmd,
 		Backend:      "offload",
 		LockClass:    "heavy",
+		Sandbox:      sbPolicy,
 	})
 	failed := err != nil || (res.Status != "passed" && res.Status != "detached_queued" && res.Status != "detached_running")
 	s.recordToolCommandLog(ctx, state, "shell", cmd, failed)
@@ -770,12 +828,14 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 		return "ace_exec: execution backend unavailable", true
 	}
 
+	sbPolicy, _ := s.effectiveSandboxPolicy(pctx.WorktreePath)
 	res, err := s.exec.SubmitOrRun(ctx, ExecRequest{
 		SessionID:    pctx.SessionID,
 		WorktreePath: pctx.WorktreePath,
 		Cmd:          args.Cmd,
 		Backend:      backend,
 		LockClass:    lockClass,
+		Sandbox:      sbPolicy,
 	})
 	if err != nil {
 		if strings.TrimSpace(res.Output) != "" {
@@ -1507,12 +1567,14 @@ func (s *Server) toolMacro(ctx context.Context, state *SessionState, rawArgs jso
 					lockClass = target.GateLockClass
 				}
 			}
+			sbPolicy, _ := s.effectiveSandboxPolicy(pctx.WorktreePath)
 			res, rerr := s.exec.SubmitOrRun(ctx, ExecRequest{
 				SessionID:    pctx.SessionID,
 				WorktreePath: pctx.WorktreePath,
 				Cmd:          cmd,
 				Backend:      backend,
 				LockClass:    lockClass,
+				Sandbox:      sbPolicy,
 			})
 			if rerr != nil {
 				recordStats = false

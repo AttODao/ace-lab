@@ -22,6 +22,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 const (
@@ -51,6 +52,7 @@ type ExecRequest struct {
 	Cmd          string
 	Backend      string
 	LockClass    string
+	Sandbox      *procutil.SandboxPolicy
 }
 
 // ExecResult captures the outcome of an ace_exec submission.
@@ -447,6 +449,52 @@ func WithAutoOffload(enabled bool, patterns []string) Option {
 	}
 }
 
+// WithSandboxPolicy configures the OS-native subprocess isolation policy applied to local
+// ace_shell/ace_macro shell execution and forwarded on ace_exec ExecRequest.Sandbox.
+func WithSandboxPolicy(p *procutil.SandboxPolicy) Option {
+	return func(s *Server) {
+		if p == nil {
+			s.sandboxPolicy = nil
+			return
+		}
+		cloned := *p
+		cloned.ExtraWritablePaths = append([]string(nil), p.ExtraWritablePaths...)
+		cloned.DeniedReadPaths = append([]string(nil), p.DeniedReadPaths...)
+		s.sandboxPolicy = &cloned
+	}
+}
+
+func (s *Server) effectiveSandboxPolicy(worktreePath string) (*procutil.SandboxPolicy, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	base := s.sandboxPolicy
+	s.mu.RUnlock()
+	if base == nil {
+		return nil, false
+	}
+	mode, err := procutil.NormalizeSandboxMode(base.Mode)
+	if err != nil {
+		// Fail closed on invalid mode by returning the policy so PrepareSandboxedCommand rejects it.
+		cloned := *base
+		cloned.ExtraWritablePaths = append([]string(nil), base.ExtraWritablePaths...)
+		cloned.DeniedReadPaths = append([]string(nil), base.DeniedReadPaths...)
+		return &cloned, true
+	}
+	if mode == procutil.SandboxModeOff {
+		return nil, false
+	}
+	cloned := *base
+	cloned.Mode = mode
+	cloned.ExtraWritablePaths = append([]string(nil), base.ExtraWritablePaths...)
+	cloned.DeniedReadPaths = append([]string(nil), base.DeniedReadPaths...)
+	if strings.TrimSpace(cloned.WorktreePath) == "" {
+		cloned.WorktreePath = worktreePath
+	}
+	return &cloned, true
+}
+
 // WithExtraTools registers additional MCP tools onto the server's cloned ToolRegistry.
 func WithExtraTools(specs ...ToolSpec) Option {
 	return func(s *Server) {
@@ -491,6 +539,7 @@ type Server struct {
 	vendorSkillsDir     string
 	clock               config.Clock
 	shellTimeout        time.Duration
+	sandboxPolicy       *procutil.SandboxPolicy
 	autoOffloadEnabled  bool
 	autoOffloadPatterns []string
 	activityInterval    time.Duration

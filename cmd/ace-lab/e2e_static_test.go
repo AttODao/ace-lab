@@ -376,17 +376,27 @@ func e2eHasSigTermIgnored(pid int) bool {
 	if err != nil {
 		return false
 	}
+	var stateLive bool
+	var sigTermIgnored bool
 	for _, line := range strings.Split(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "State:"); ok {
+			fields := strings.Fields(rest)
+			if len(fields) > 0 && len(fields[0]) > 0 {
+				ch := fields[0][0]
+				stateLive = ch != 'Z' && ch != 'X' && ch != 'x'
+			}
+			continue
+		}
 		if rest, ok := strings.CutPrefix(line, "SigIgn:"); ok {
 			maskStr := strings.TrimSpace(rest)
 			mask, perr := strconv.ParseUint(maskStr, 16, 64)
 			if perr != nil {
 				return false
 			}
-			return (mask & (1 << (uint64(syscall.SIGTERM) - 1))) != 0
+			sigTermIgnored = (mask & (1 << (uint64(syscall.SIGTERM) - 1))) != 0
 		}
 	}
-	return false
+	return stateLive && sigTermIgnored
 }
 
 func e2eReadPIDs(path string) ([]int, error) {

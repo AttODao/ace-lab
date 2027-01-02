@@ -28,18 +28,63 @@ var (
 )
 
 func scanLayerAContent(filePath, knowledgeRoot, content string, opts LinterOptions, report *LintReport) {
-	scanStaleTerms(filePath, content, opts.StaleTerms, report)
-	scanTempPaths(filePath, content, report)
-	scanSecretMarkers(filePath, content, report)
-	scanRelativeLinks(filePath, knowledgeRoot, content, false, report)
+	stripped := scanInvisibleUnicode(filePath, content, report)
+	scanLayerAContentCore(filePath, content, opts, report)
+	if stripped != content {
+		scanLayerAContentCoreUnique(filePath, stripped, opts, report)
+	}
+	scanRelativeLinks(filePath, knowledgeRoot, stripped, false, report)
 }
 
 func scanLayerASkillContent(skillMD, skillDir, knowledgeRoot, content string, opts LinterOptions, report *LintReport) {
-	scanStaleTerms(skillMD, content, opts.StaleTerms, report)
-	scanTempPaths(skillMD, content, report)
-	scanSecretMarkers(skillMD, content, report)
-	scanRelativeLinks(skillMD, knowledgeRoot, content, true, report)
-	scanSkillScriptRefs(skillMD, skillDir, content, report)
+	stripped := scanInvisibleUnicode(skillMD, content, report)
+	scanLayerAContentCore(skillMD, content, opts, report)
+	if stripped != content {
+		scanLayerAContentCoreUnique(skillMD, stripped, opts, report)
+	}
+	scanRelativeLinks(skillMD, knowledgeRoot, stripped, true, report)
+	scanSkillScriptRefs(skillMD, skillDir, stripped, report)
+}
+
+func scanLayerAContentCore(filePath, content string, opts LinterOptions, report *LintReport) {
+	scanStaleTerms(filePath, content, opts.StaleTerms, report)
+	scanTempPaths(filePath, content, report)
+	scanSecretMarkers(filePath, content, report)
+}
+
+func scanLayerAContentCoreUnique(filePath, stripped string, opts LinterOptions, report *LintReport) {
+	var extra LintReport
+	scanLayerAContentCore(filePath, stripped, opts, &extra)
+	if len(extra.Errors) == 0 {
+		return
+	}
+	seen := make(map[string]struct{}, len(report.Errors))
+	for _, e := range report.Errors {
+		seen[e.Path+"\x00"+e.Rule+"\x00"+e.Message] = struct{}{}
+	}
+	for _, e := range extra.Errors {
+		key := e.Path + "\x00" + e.Rule + "\x00" + e.Message
+		if _, exists := seen[key]; !exists {
+			seen[key] = struct{}{}
+			report.Errors = append(report.Errors, e)
+		}
+	}
+}
+
+func scanInvisibleUnicode(filePath, content string, report *LintReport) string {
+	stripped, invRep := procutil.StripInvisibleUnicode(content)
+	if invRep.Count > 0 {
+		report.Warnings = append(report.Warnings, LintWarning{
+			Path: filePath,
+			Rule: "invisible_unicode",
+			Message: fmt.Sprintf(
+				"contains invisible/unsafe Unicode (count=%d, categories=%s)",
+				invRep.Count,
+				strings.Join(invRep.Categories, ","),
+			),
+		})
+	}
+	return stripped
 }
 
 func scanStaleTerms(filePath, content string, staleTerms []string, report *LintReport) {
@@ -647,6 +692,7 @@ var autoKnowledgeForbiddenTags = []string{
 	"</system",
 	"<system-state-delta",
 	"</system-state-delta",
+	"<system",
 	"<reanchor",
 	"</reanchor",
 	"<autonomous-decision",
@@ -670,26 +716,17 @@ var (
 	alnumErrorCodeRE   = regexp.MustCompile(`^[A-Z][A-Z0-9_-]*[0-9][A-Z0-9_-]*$`)
 )
 
-// LintAutoKnowledgeContent validates auto-generated knowledge prose before persistence.
-// It rejects non-UTF-8/NUL bytes, likely credential matches (via procutil.ContainsProseSecret
-// and secret markers), prompt-boundary XML/HTML tags, external HTTP(S) URLs, and
-// download/pipe-to-shell commands.
-func LintAutoKnowledgeContent(text string) error {
-	if !utf8.ValidString(text) {
-		return errors.New("knowledge: auto-knowledge content is not valid UTF-8")
-	}
-	if strings.ContainsRune(text, 0) {
-		return errors.New("knowledge: auto-knowledge content contains NUL byte")
-	}
-	if procutil.ContainsProseSecret(text) {
+func lintAutoKnowledgeSecrets(candidate string) error {
+	if procutil.ContainsProseSecret(candidate) {
 		return fmt.Errorf("%w: auto-knowledge content matched secret redaction pattern", ErrSecretMarkerFound)
 	}
 	var report LintReport
-	scanSecretMarkers("auto-knowledge", text, &report)
-	if err := report.Err(); err != nil {
-		return err
-	}
-	lower := strings.ToLower(text)
+	scanSecretMarkers("auto-knowledge", candidate, &report)
+	return report.Err()
+}
+
+func lintAutoKnowledgePatterns(candidate string) error {
+	lower := strings.ToLower(candidate)
 	for _, tag := range autoKnowledgeForbiddenTags {
 		if strings.Contains(lower, tag) {
 			return fmt.Errorf("knowledge: auto-knowledge content contains forbidden prompt boundary tag %q", tag)
@@ -698,13 +735,65 @@ func LintAutoKnowledgeContent(text string) error {
 	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
 		return errors.New("knowledge: auto-knowledge content must not contain external http:// or https:// URLs")
 	}
-	if autoDownloadCmdRE.MatchString(text) {
+	if autoDownloadCmdRE.MatchString(candidate) {
 		return errors.New("knowledge: auto-knowledge content must not contain curl/wget download commands")
 	}
-	if autoPipeToShellRE.MatchString(text) {
+	if autoPipeToShellRE.MatchString(candidate) {
 		return errors.New("knowledge: auto-knowledge content must not contain pipe-to-shell patterns")
 	}
 	return nil
+}
+
+// LintAutoKnowledgeContent validates auto-generated knowledge prose before persistence.
+// It fails closed on non-UTF-8/NUL bytes, invisible/bidi/tag/control Unicode (recording
+// detected categories), likely credential matches (via procutil.ContainsProseSecret and
+// secret markers), prompt-boundary XML/HTML tags, external HTTP(S) URLs, and
+// download/pipe-to-shell commands evaluated against both raw and stripped content.
+func LintAutoKnowledgeContent(text string) error {
+	if !utf8.ValidString(text) {
+		return errors.New("knowledge: auto-knowledge content is not valid UTF-8")
+	}
+	if strings.ContainsRune(text, 0) {
+		return errors.New("knowledge: auto-knowledge content contains NUL byte")
+	}
+
+	stripped, invRep := procutil.StripInvisibleUnicode(text)
+	var unicodeErr error
+	if invRep.Count > 0 {
+		unicodeErr = fmt.Errorf(
+			"knowledge: auto-knowledge content contains invisible/unsafe Unicode (count=%d, categories=%s)",
+			invRep.Count,
+			strings.Join(invRep.Categories, ","),
+		)
+	}
+
+	if err := lintAutoKnowledgeSecrets(text); err != nil {
+		if unicodeErr != nil {
+			return errors.Join(unicodeErr, err)
+		}
+		return err
+	}
+	if stripped != text {
+		if err := lintAutoKnowledgeSecrets(stripped); err != nil {
+			if unicodeErr != nil {
+				return errors.Join(unicodeErr, err)
+			}
+			return err
+		}
+	}
+
+	patternErr := lintAutoKnowledgePatterns(text)
+	if patternErr == nil && stripped != text {
+		patternErr = lintAutoKnowledgePatterns(stripped)
+	}
+
+	if unicodeErr != nil && patternErr != nil {
+		return errors.Join(unicodeErr, patternErr)
+	}
+	if unicodeErr != nil {
+		return unicodeErr
+	}
+	return patternErr
 }
 
 // ValidateAutoRulePathGlobs validates paths: globs for auto-generated rules.
