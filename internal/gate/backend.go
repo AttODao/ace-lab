@@ -453,28 +453,6 @@ func (r *ExecutionRouter) UnwrapBackends() []ExecutionBackend {
 	return dedupeBackends(candidates)
 }
 
-// HasActiveSessionExec reports whether any unique child backend (Local, Offload, or Extra)
-// currently tracks an active execution for sessionID / leaseID.
-func (r *ExecutionRouter) HasActiveSessionExec(sessionID, leaseID string) bool {
-	if r == nil {
-		return false
-	}
-	sessionID = strings.TrimSpace(sessionID)
-	leaseID = strings.TrimSpace(leaseID)
-	if sessionID == "" && leaseID == "" {
-		return false
-	}
-	type activeSessionExecChecker interface {
-		HasActiveSessionExec(string, string) bool
-	}
-	for _, b := range r.UnwrapBackends() {
-		if checker, ok := b.(activeSessionExecChecker); ok && checker.HasActiveSessionExec(sessionID, leaseID) {
-			return true
-		}
-	}
-	return false
-}
-
 // SetOnWaitingExecCleared forwards the detached-exec waiting_exec clearing hook to unique child
 // backends that accept it, so a routed executor announces queue drains like an unwrapped one.
 func (r *ExecutionRouter) SetOnWaitingExecCleared(fn func(sessionID, leaseID string)) {

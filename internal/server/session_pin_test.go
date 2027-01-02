@@ -162,7 +162,6 @@ func pinTestPatchRaw(client *http.Client, baseURL, sessionID string, body map[st
 }
 
 func TestSessionPinPatchIdleRePinUnpinHTTPDBWS(t *testing.T) {
-	t.Parallel()
 	env, subReady := newPinTestEnv(t)
 	wsConn := dialStreamWS(t, env.ts.URL, subReady)
 
@@ -260,7 +259,6 @@ func TestSessionPinPatchIdleRePinUnpinHTTPDBWS(t *testing.T) {
 }
 
 func TestSessionPinAllowedForEveryActiveAttentionState(t *testing.T) {
-	t.Parallel()
 	env, _ := newPinTestEnv(t)
 	sess := createPinTestSession(t, env, "稼働状態ピン留め")
 	_, createdUpdated := pinTestSessionState(t, env, sess.ID)
@@ -287,7 +285,6 @@ func TestSessionPinAllowedForEveryActiveAttentionState(t *testing.T) {
 }
 
 func TestSessionPinOrdersBeforeNewerUnpinnedInListAndBootstrap(t *testing.T) {
-	t.Parallel()
 	env, _ := newPinTestEnv(t)
 	pinnedSess := createPinTestSession(t, env, "古いがピン留め")
 	env.clock.Advance(time.Second)
@@ -359,7 +356,6 @@ func TestSessionPinOrdersBeforeNewerUnpinnedInListAndBootstrap(t *testing.T) {
 }
 
 func TestSessionPinArchiveClearsPinAndPublishes(t *testing.T) {
-	t.Parallel()
 	env, subReady := newPinTestEnv(t)
 	wsConn := dialStreamWS(t, env.ts.URL, subReady)
 
@@ -417,7 +413,6 @@ func TestSessionPinArchiveClearsPinAndPublishes(t *testing.T) {
 }
 
 func TestSessionPinNegativeAndBoundaryCases(t *testing.T) {
-	t.Parallel()
 	t.Run("unknown_session_returns_404", func(t *testing.T) {
 		env, _ := newPinTestEnv(t)
 		unknownID := "sess-pin-does-not-exist"
@@ -548,7 +543,6 @@ func TestSessionPinNegativeAndBoundaryCases(t *testing.T) {
 // TestSessionPinNoopRepinDoesNotPublishWS proves a no-op pin update (already pinned -> pin again)
 // publishes zero WS session_updated frames, while the initial pin still publishes exactly one.
 func TestSessionPinNoopRepinDoesNotPublishWS(t *testing.T) {
-	t.Parallel()
 	env, subReady := newPinTestEnv(t)
 	wsConn := dialStreamWS(t, env.ts.URL, subReady)
 
@@ -575,7 +569,6 @@ func TestSessionPinNoopRepinDoesNotPublishWS(t *testing.T) {
 // sessions and rounds under -race: the atomic guarded pin UPDATE must guarantee the DB never holds
 // a row that is both archived and pinned, and any rejected pin must answer 422.
 func TestSessionPinArchivedPinRaceNeverLeavesArchivedPinnedRow(t *testing.T) {
-	t.Parallel()
 	env, _ := newPinTestEnv(t)
 	client := env.ts.Client()
 	baseURL := env.ts.URL

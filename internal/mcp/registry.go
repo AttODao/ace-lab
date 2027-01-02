@@ -147,10 +147,6 @@ func isSideSessionOnlyTool(name string) bool {
 	return name == "ace_parent_context"
 }
 
-func isFlowWorkerOnlyTool(name string) bool {
-	return name == "ace_peer_send" || name == "ace_peer_inbox"
-}
-
 // isWebSearchTool reports whether name is one of the optional read-only web tools that only
 // exist while a web search endpoint is configured.
 func isWebSearchTool(name string) bool {
@@ -210,14 +206,6 @@ func isToolAllowedInContext(name string, vctx ToolVisibilityContext) (bool, stri
 	}
 	if isSwarmMemberOnlyTool(name) {
 		return false, fmt.Sprintf("tool %q is only available to swarm members", name)
-	}
-	if isFlowWorkerOnlyTool(name) {
-		if !vctx.IsFlowWorker || vctx.IsSwarmWorker || vctx.IsSideSession || vctx.EphemeralNoSessionRow {
-			return false, fmt.Sprintf("tool %q is only available to non-ephemeral flow workers", name)
-		}
-		if name == "ace_peer_send" && vctx.Profile.EditStrategy.Mode == edit.ModeReadOnly {
-			return false, fmt.Sprintf("tool %q is disabled for read-only session", name)
-		}
 	}
 	if vctx.IsFlowWorker {
 		switch name {
@@ -322,7 +310,7 @@ func (r *ToolRegistry) listToolsForProfile(profile config.ModelBehaviorProfile, 
 		if def.Name == "" {
 			def.Name = spec.Name
 		}
-		if isSwarmMemberOnlyTool(def.Name) || isSideSessionOnlyTool(def.Name) || isFlowWorkerOnlyTool(def.Name) {
+		if isSwarmMemberOnlyTool(def.Name) || isSideSessionOnlyTool(def.Name) {
 			continue
 		}
 		if isWebSearchTool(def.Name) && !webSearchEnabled {

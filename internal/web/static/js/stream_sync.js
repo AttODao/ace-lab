@@ -1,17 +1,12 @@
 'use strict';
 
 (() => {
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
   const {
     state, el, apiFetch, showToast, allSessionsFlat, visibleSessionsFlat,
     normalizeInspector, MAX_WS_BACKOFF_MS
   } = AceLab;
 
-  /**
-   * Coalesce live turn DOM patches onto a single animation frame.
-   * @returns {void}
-   */
   function scheduleLivePatch() {
     if (state.liveRafId) return;
     const run = () => {
@@ -27,12 +22,8 @@
     }
   }
 
-  /**
-   * Drop per-live-turn collapsed-output keys (`${liveId}-*`) once a live turn
-   * resets or goes away so stale live keys do not accumulate forever.
-   * @param {string} liveId
-   * @returns {void}
-   */
+  // Drop per-live-turn collapsed-output keys (`${liveId}-*`) once a live turn
+  // resets or goes away so stale live keys do not accumulate forever.
   function pruneLiveCollapsedOutputs(liveId) {
     const id = String(liveId || '');
     if (!id) return;
@@ -45,12 +36,6 @@
     }
   }
 
-  /**
-   * Normalize a tool event kind/name into a display category.
-   * @param {string} rawKind
-   * @param {string} rawName
-   * @returns {string}
-   */
   function normalizeToolKind(rawKind, rawName) {
     const k = String(rawKind || '').toLowerCase();
     const n = String(rawName || '').toLowerCase();
@@ -2540,7 +2525,6 @@
   Object.assign(AceLab, {
     normalizeToolKind,
     normalizeToolCall,
-    pruneLiveCollapsedOutputs,
     createLiveTurnState,
     ensureLiveTurn,
     ingestStreamDelta,

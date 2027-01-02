@@ -25,6 +25,10 @@ import (
 func newPhase0TestServer(t *testing.T, mutate func(opts *Options)) (*Server, *httptest.Server, *config.FakeClock, *db.Store, *blobs.Store) {
 	t.Helper()
 	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(tmp, "run"))
 
 	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
 	if err != nil {
@@ -101,7 +105,6 @@ func newPhase0TestServer(t *testing.T, mutate func(opts *Options)) (*Server, *ht
 }
 
 func TestPhase0AuthSessionBearerCookieAndAllowedOriginsHTTPAndWS(t *testing.T) {
-	t.Parallel()
 	const secretToken = "phase0-super-secret-token"
 	_, ts, _, _, _ := newPhase0TestServer(t, func(opts *Options) {
 		opts.AuthToken = secretToken
@@ -298,7 +301,6 @@ func TestPhase0AuthSessionBearerCookieAndAllowedOriginsHTTPAndWS(t *testing.T) {
 }
 
 func TestPhase0ForgejoWebhookHardeningAndSafeReproExecution(t *testing.T) {
-	t.Parallel()
 	tmp := t.TempDir()
 	envOutFile := filepath.Join(tmp, "repro-env.txt")
 	pwnSentinel := filepath.Join(tmp, "pwned")
@@ -605,7 +607,6 @@ func TestPhase0OpsGCAndScheduledJobsEndpoint(t *testing.T) {
 }
 
 func TestPhase0SecurityOriginsCookiesBodyCapAndWebhookHardening(t *testing.T) {
-	t.Parallel()
 	const secretToken = "phase0-sec-tok-999"
 	_, ts, _, _, _ := newPhase0TestServer(t, func(opts *Options) {
 		opts.AuthToken = secretToken

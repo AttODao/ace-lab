@@ -1,8 +1,7 @@
 'use strict';
 
 (() => {
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
 
   const ICON_PATHS = {
     'chat': '<path d="M2.5 3.8A1.8 1.8 0 0 1 4.3 2h7.4a1.8 1.8 0 0 1 1.8 1.8v6.1a1.8 1.8 0 0 1-1.8 1.8H6.4L3 14.2v-2.5H4.3" /><path d="M4.3 11.7A1.8 1.8 0 0 1 2.5 9.9V3.8" />',
@@ -71,13 +70,6 @@
 
   const MIN_ICON_PX = 14;
 
-  /**
-   * Render an inline SVG icon by name.
-   * @param {string} name
-   * @param {number} [size]
-   * @param {string} [extraClass]
-   * @returns {string}
-   */
   function icon(name, size, extraClass) {
     const raw = Number(size || 16);
     // Readable web floor: never render a sub-14px glyph on 1x or HiDPI screens.
@@ -89,18 +81,13 @@
     return `<svg class="${cls}" width="${px}" height="${px}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   }
 
-  /**
-   * Hydrate static `[data-ico]` placeholder elements in the DOM.
-   * @returns {void}
-   */
   function hydrateStaticIcons() {
     if (typeof document.querySelectorAll !== 'function') return;
     const nodes = document.querySelectorAll('[data-ico]');
     for (let i = 0; i < nodes.length; i++) {
-      /** @type {HTMLElement} */
-      const node = /** @type {any} */ (nodes[i]);
+      const node = nodes[i];
       if (!node || !node.dataset) continue;
-      node.innerHTML = icon(node.dataset.ico || '', Number(node.dataset.size || 16));
+      node.innerHTML = icon(node.dataset.ico, Number(node.dataset.size || 16));
     }
   }
 

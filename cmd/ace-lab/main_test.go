@@ -1927,17 +1927,14 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatal("expected at least 1 fixture in tests/config-invalid")
 	}
 	wantDiag := map[string]string{
-		"unknown-key-config.toml":          "unknown TOML keys",
-		"hard-banned-probe-config.toml":    "hard-banned",
-		"reserved-monogram-config.toml":    "reserved for Projectless General",
-		"disallowed-model-routing.toml":    "disallowed model",
-		"cycle-model.toml":                 "profile inheritance cycle",
-		"invalid-enum-model.toml":          "edit_strategy.mode",
-		"depth3-model":                     "profile inheritance depth exceeded",
-		"invalid-viewport-project.toml":    "dimensions must be positive integers",
-		"bad-cycle-recipe.toml":            "cycle",
-		"bad-exec-shell-param-recipe.toml": "forbids placeholders in prompt_spec",
-		"bad-unicode-recipe.toml":          "invisible",
+		"unknown-key-config.toml":       "unknown TOML keys",
+		"hard-banned-probe-config.toml": "hard-banned",
+		"reserved-monogram-config.toml": "reserved for Projectless General",
+		"disallowed-model-routing.toml": "disallowed model",
+		"cycle-model.toml":              "profile inheritance cycle",
+		"invalid-enum-model.toml":       "edit_strategy.mode",
+		"depth3-model":                  "profile inheritance depth exceeded",
+		"invalid-viewport-project.toml": "dimensions must be positive integers",
 	}
 	seen := make(map[string]bool, len(wantDiag))
 	for idx, ent := range entries {
@@ -1981,19 +1978,6 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 				t.Fatalf("write project.toml: %v", werr)
 			}
 			args = []string{"--config-dir", examplesDir, "--project-toml", projCopy}
-		case strings.HasSuffix(name, "-recipe.toml"):
-			recipesWork := filepath.Join(work, "recipes")
-			if merr := os.MkdirAll(recipesWork, 0o755); merr != nil {
-				t.Fatalf("mkdir recipesWork: %v", merr)
-			}
-			b, rerr := os.ReadFile(fixturePath)
-			if rerr != nil {
-				t.Fatalf("read %s: %v", fixturePath, rerr)
-			}
-			if werr := os.WriteFile(filepath.Join(recipesWork, name), b, 0o600); werr != nil {
-				t.Fatalf("write recipe fixture: %v", werr)
-			}
-			args = []string{"--config-dir", examplesDir, "--recipes-dir", recipesWork}
 		case strings.HasSuffix(name, "-model.toml"):
 			b, rerr := os.ReadFile(fixturePath)
 			if rerr != nil {

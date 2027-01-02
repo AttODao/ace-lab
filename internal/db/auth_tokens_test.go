@@ -28,8 +28,8 @@ func TestSchemaV15MigrationIdempotencyAndIndexes(t *testing.T) {
 		t.Fatalf("db.Open: %v", err)
 	}
 
-	if CurrentSchemaVersion < 15 {
-		t.Fatalf("CurrentSchemaVersion = %d, want >= 15", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 15 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 15", CurrentSchemaVersion)
 	}
 	var maxVer, migCount, v15Count int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
@@ -38,8 +38,8 @@ func TestSchemaV15MigrationIdempotencyAndIndexes(t *testing.T) {
 	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 15;`).Scan(&v15Count); err != nil {
 		t.Fatalf("query v15 count: %v", err)
 	}
-	if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion || v15Count != 1 {
-		t.Fatalf("schema_migrations = (max=%d, count=%d, v15=%d), want (%d, %d, 1)", maxVer, migCount, v15Count, CurrentSchemaVersion, CurrentSchemaVersion)
+	if maxVer != 15 || migCount != 15 || v15Count != 1 {
+		t.Fatalf("schema_migrations = (max=%d, count=%d, v15=%d), want (15, 15, 1)", maxVer, migCount, v15Count)
 	}
 
 	for _, idx := range []string{"idx_api_tokens_hash_revoked", "idx_share_links_session_id"} {

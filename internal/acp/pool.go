@@ -88,14 +88,14 @@ func hasSessionScopedNotFoundPhrase(msg string) bool {
 }
 
 // dedicatedLaneWarmLimit is the warm-driver budget of an isolated dedicated lane
-// (auto_title, side_session, compaction): exactly one warm driver per lane. It is a pure alias of
+// (auto_title, side_session): exactly one warm driver per lane. It is a pure alias of
 // dedicatedLaneSubprocessCap so the lane's concurrency cap and its warm budget can never
 // drift apart.
 const dedicatedLaneWarmLimit = dedicatedLaneSubprocessCap
 
 // ActiveWarmWorkers returns the number of unique currently live warm engine drivers.
 // Only main-lane non-HTTP drivers count toward the warm pool budget; dedicated lane
-// drivers (auto_title, side_session, compaction) own isolated slots and are excluded.
+// drivers (auto_title, side_session) own isolated slots and are excluded.
 func (m *WorkerManager) ActiveWarmWorkers() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

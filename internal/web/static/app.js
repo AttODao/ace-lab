@@ -1,8 +1,7 @@
 'use strict';
 
 (() => {
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
   const {
     state, el, esc, showToast, apiFetch, orderedProjects, activeSessionObj,
     isSessionBusy, activeEngineID, engineSupportsSteer, isPhoneViewport
@@ -13,11 +12,6 @@
   const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'swarm', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
   let lastSettingsOp = null;
 
-  /**
-   * Normalize a settings section slug (mapping legacy "system" -> "runtime").
-   * @param {string | null | undefined} raw
-   * @returns {string}
-   */
   function normalizeSettingsSection(raw) {
     if (typeof AceLab.normalizeSettingsSection === 'function') {
       return AceLab.normalizeSettingsSection(raw);
@@ -27,22 +21,10 @@
     return VALID_SETTINGS_SECTIONS.has(s) ? s : '';
   }
 
-  /**
-   * @param {string} name
-   * @param {number} [size]
-   * @returns {string}
-   */
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
-  /**
-   * @param {string} key
-   * @param {string} [en]
-   * @param {string} [ja]
-   * @param {Record<string, any>} [vars]
-   * @returns {string}
-   */
   function tr(key, en, ja, vars) {
     if (typeof AceLab.tr === 'function') return AceLab.tr(key, en, ja, vars);
     if (typeof AceLab.t === 'function') {
@@ -1132,9 +1114,7 @@
     document.querySelectorAll('.view').forEach((node) => {
       node.classList.toggle('active', node.id === `view-${v}`);
     });
-    document.querySelectorAll('.rail-btn, .bnav-btn').forEach((rawBtn) => {
-      /** @type {HTMLElement} */
-      const btn = /** @type {any} */ (rawBtn);
+    document.querySelectorAll('.rail-btn, .bnav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === v);
     });
     const moreBtn = el('bnav-more-btn');
@@ -1292,9 +1272,8 @@
     });
 
     document.addEventListener('click', (evt) => {
-      /** @type {HTMLElement | null} */
-      const target = /** @type {any} */ (evt && evt.target);
-      const closest = target && typeof target.closest === 'function' ? (sel) => /** @type {any} */ (target.closest(sel)) : () => null;
+      const target = evt && evt.target;
+      const closest = target && typeof target.closest === 'function' ? (sel) => target.closest(sel) : () => null;
 
       let dismissedPopover = false;
       const popHost = el('popover-host');
@@ -1368,7 +1347,6 @@
     });
 
     document.addEventListener('scroll', (evt) => {
-      /** @type {any} */
       const target = evt && evt.target;
       const popHost = el('popover-host');
       if (!state.popover || !popHost || popHost.hidden) return;
@@ -1389,13 +1367,11 @@
     }, true);
 
     document.addEventListener('keydown', (evt) => {
-      /** @type {HTMLElement | null} */
-      const evtTarget = /** @type {any} */ (evt && evt.target);
-      if (evtTarget && evtTarget.id === 'inline-rename-in') {
+      if (evt.target && evt.target.id === 'inline-rename-in') {
         if (evt.isComposing || evt.keyCode === 229) return;
         if (evt.key === 'Enter') {
           evt.preventDefault();
-          AceLab.commitInlineRename(evtTarget);
+          AceLab.commitInlineRename(evt.target);
         } else if (evt.key === 'Escape') {
           evt.preventDefault();
           state.renamingSid = null;
@@ -1404,7 +1380,7 @@
         return;
       }
 
-      if (evtTarget && evtTarget.id === 'ho-free-in') {
+      if (evt.target && evt.target.id === 'ho-free-in') {
         if (evt.isComposing || evt.keyCode === 229) return;
         if (evt.key === 'Enter') {
           evt.preventDefault();
@@ -1415,7 +1391,7 @@
         }
       }
 
-      if (evtTarget && evtTarget.id === 'node-steer-in') {
+      if (evt.target && evt.target.id === 'node-steer-in') {
         if (evt.isComposing || evt.keyCode === 229) return;
         if (evt.key === 'Enter') {
           if (typeof evt.preventDefault === 'function') evt.preventDefault();
@@ -1428,34 +1404,12 @@
         }
       }
 
-      if (evtTarget && evtTarget.id === 'swarm-steer-in') {
+      if (evt.target && evt.target.id === 'swarm-steer-in') {
         if (evt.isComposing || evt.keyCode === 229) return;
         if (evt.key === 'Enter') {
           if (typeof evt.preventDefault === 'function') evt.preventDefault();
           if (typeof AceLab.actions['swarm-steer-run'] === 'function') {
-            AceLab.actions['swarm-steer-run'](evtTarget, evt);
-          }
-          return;
-        }
-      }
-
-      if (evtTarget && evtTarget.id === 'fv-pin-comment-in') {
-        if (evt.isComposing || evt.keyCode === 229) return;
-        if (evt.key === 'Enter') {
-          if (typeof evt.preventDefault === 'function') evt.preventDefault();
-          if (typeof AceLab.actions['fv-pin-submit'] === 'function') {
-            AceLab.actions['fv-pin-submit'](evtTarget, evt);
-          }
-          return;
-        }
-      }
-
-      if (evtTarget && evtTarget.id === 'ev-pin-comment-in') {
-        if (evt.isComposing || evt.keyCode === 229) return;
-        if (evt.key === 'Enter') {
-          if (typeof evt.preventDefault === 'function') evt.preventDefault();
-          if (typeof AceLab.actions['ev-pin-submit'] === 'function') {
-            AceLab.actions['ev-pin-submit'](evtTarget, evt);
+            AceLab.actions['swarm-steer-run'](evt.target, evt);
           }
           return;
         }
@@ -1536,7 +1490,7 @@
       }
 
       if (state.modalKind === 'lightbox' && (evt.key === 'ArrowLeft' || evt.key === 'ArrowRight')) {
-        if (!evtTarget || evtTarget.id !== 'lb-range') {
+        if (!evt.target || evt.target.id !== 'lb-range') {
           evt.preventDefault();
           if (typeof AceLab.stepLightboxCapture === 'function') {
             AceLab.stepLightboxCapture(evt.key === 'ArrowRight' ? 1 : -1);
@@ -1583,7 +1537,7 @@
         return;
       }
 
-      if (evt.key === 'Enter' && evtTarget && evtTarget.id === 'auth-token-in') {
+      if (evt.key === 'Enter' && evt.target && evt.target.id === 'auth-token-in') {
         evt.preventDefault();
         if (typeof AceLab.actions['submit-auth-token'] === 'function') {
           AceLab.actions['submit-auth-token']();
@@ -1592,7 +1546,7 @@
       }
 
       if (evt.key === 'Enter' || evt.key === ' ') {
-        const active = evtTarget;
+        const active = evt.target;
         if (active && active.dataset && (active.dataset.action === 'open-lightbox' || active.classList.contains('modal-clickable'))) {
           evt.preventDefault();
           active.click();
@@ -1601,10 +1555,8 @@
     });
 
     document.addEventListener('focusout', (evt) => {
-      /** @type {HTMLElement | null} */
-      const target = /** @type {any} */ (evt && evt.target);
-      if (target && target.id === 'inline-rename-in' && state.renamingSid) {
-        AceLab.commitInlineRename(target);
+      if (evt.target && evt.target.id === 'inline-rename-in' && state.renamingSid) {
+        AceLab.commitInlineRename(evt.target);
       }
       AceLab.hideHandoffReplyPreview(evt);
     });
@@ -1633,32 +1585,29 @@
     }
 
     document.addEventListener('input', (evt) => {
-      /** @type {HTMLInputElement} */
-      const target = /** @type {any} */ (evt && evt.target);
-      if (!target) return;
-      if (target.id === 'lb-range') {
-        state.evSliderPct = Number(target.value);
+      if (evt.target.id === 'lb-range') {
+        state.evSliderPct = Number(evt.target.value);
         const stage = el('lb-slider-stage');
         if (stage) stage.style.setProperty('--split-pct', `${state.evSliderPct}%`);
         const lbl = el('lb-slider-val');
         if (lbl) lbl.textContent = `${state.evSliderPct}% After / ${100 - state.evSliderPct}% Before`;
         return;
       }
-      if (target.id === 'palette-search') {
+      if (evt.target.id === 'palette-search') {
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
-      if (target.id === 'fv-filter-in') {
-        state.fileFilterQuery = target.value;
+      if (evt.target.id === 'fv-filter-in') {
+        state.fileFilterQuery = evt.target.value;
         if (typeof AceLab.renderFileFilterList === 'function') {
           AceLab.renderFileFilterList();
         }
         return;
       }
-      if (target.id === 'session-search' || (target.dataset && target.dataset.phoneSearch === '1')) {
-        state.searchQuery = target.value;
+      if (evt.target.id === 'session-search' || (evt.target.dataset && evt.target.dataset.phoneSearch === '1')) {
+        state.searchQuery = evt.target.value;
         const deskSearch = el('session-search');
-        if (deskSearch && target !== deskSearch) deskSearch.value = state.searchQuery;
+        if (deskSearch && evt.target !== deskSearch) deskSearch.value = state.searchQuery;
         const clr = el('search-clear-btn');
         if (clr) clr.hidden = !state.searchQuery.trim();
         if (state.searchTimer) clearTimeout(state.searchTimer);
@@ -1669,17 +1618,14 @@
     });
 
     document.addEventListener('change', (evt) => {
-      /** @type {HTMLInputElement} */
-      const target = /** @type {any} */ (evt && evt.target);
-      if (!target) return;
-      if (target.id === 'palette-archive-cb') {
-        state.includeArchive = Boolean(target.checked);
+      if (evt.target.id === 'palette-archive-cb') {
+        state.includeArchive = Boolean(evt.target.checked);
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
-      if (target.id === 'palette-hide-flow-cb') {
-        const next = Boolean(target.checked);
+      if (evt.target.id === 'palette-hide-flow-cb') {
+        const next = Boolean(evt.target.checked);
         AceLab.setHideFlowSessions(next);
         dispatchSettingsPatch({ hide_flow_sessions: next });
         if (state.searchQuery.trim() !== '' || state.includeArchive) {
@@ -1690,12 +1636,12 @@
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
-      if (target.id === 'rewind-turn-select') {
-        AceLab.openModal('rewind', { turnSeq: Number(target.value || 0) }).catch((err) => showToast(err.message, true));
+      if (evt.target.id === 'rewind-turn-select') {
+        AceLab.openModal('rewind', { turnSeq: Number(evt.target.value || 0) }).catch((err) => showToast(err.message, true));
         return;
       }
-      if (target.id === 'project-filter' || (target.dataset && target.dataset.phoneFilter === '1')) {
-        state.projectFilter = target.value || 'ALL';
+      if (evt.target.id === 'project-filter' || (evt.target.dataset && evt.target.dataset.phoneFilter === '1')) {
+        state.projectFilter = evt.target.value || 'ALL';
         if (typeof AceLab.saveProjectFilterToStorage === 'function') AceLab.saveProjectFilterToStorage(state.projectFilter);
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         return;
@@ -2080,9 +2026,7 @@
         document.querySelectorAll('.view').forEach((node) => {
           node.classList.toggle('active', node.id === `view-${bootView}`);
         });
-        document.querySelectorAll('.rail-btn, .bnav-btn').forEach((rawBtn) => {
-          /** @type {HTMLElement} */
-          const btn = /** @type {any} */ (rawBtn);
+        document.querySelectorAll('.rail-btn, .bnav-btn').forEach((btn) => {
           btn.classList.toggle('active', btn.dataset.view === bootView);
         });
         const bootMoreBtn = el('bnav-more-btn');

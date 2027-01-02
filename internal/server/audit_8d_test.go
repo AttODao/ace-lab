@@ -49,7 +49,6 @@ func (p *auditWebhookProvider) VerifyAndHandle(_ context.Context, _ *server.Serv
 }
 
 func TestAudit8DWebhookSignature5xxRetryDanglingSymlinkAndAPISecurity(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dataDir := filepath.Join(tmp, "data")
@@ -177,7 +176,6 @@ func TestAudit8DWebhookSignature5xxRetryDanglingSymlinkAndAPISecurity(t *testing
 // verifies ingestIncident writes a rich structured outbox payload_json
 // (type/kind/source/title/body plus backward-compatible job_id/fingerprint/severity/summary).
 func TestAudit8DIncidentOutboxRichPayload(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	dataDir := filepath.Join(tmp, "data")

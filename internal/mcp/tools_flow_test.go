@@ -36,8 +36,6 @@ type stubFlowController struct {
 	activeRun     string
 	runInfo       mcp.FlowRunInfo
 	waitStatus    string
-	listRunsErr   error
-	getRunErr     error
 	addNodesErr   error
 	addNodesResp  *mcp.FlowRunInfo
 }
@@ -46,17 +44,12 @@ func (f *stubFlowController) CreateAndStart(_ context.Context, req mcp.FlowCreat
 	f.createCalls.Add(1)
 	f.lastCreate = req
 	f.activeRun = "run-stub-1"
-	var orig *string
-	if sid := strings.TrimSpace(req.OriginSessionID); sid != "" {
-		orig = &sid
-	}
 	f.runInfo = mcp.FlowRunInfo{
-		ID:              "run-stub-1",
-		OriginSessionID: orig,
-		Title:           req.Title,
-		CurrentWave:     1,
-		TotalWaves:      len(req.Nodes),
-		Status:          "running",
+		ID:          "run-stub-1",
+		Title:       req.Title,
+		CurrentWave: 1,
+		TotalWaves:  len(req.Nodes),
+		Status:      "running",
 	}
 	return f.runInfo, nil
 }
@@ -94,9 +87,6 @@ func (f *stubFlowController) AddNodes(_ context.Context, req mcp.FlowAddNodesReq
 }
 
 func (f *stubFlowController) ListRuns(_ context.Context, activeOnly bool, originSessionID string) ([]mcp.FlowRunSummary, error) {
-	if f.listRunsErr != nil {
-		return nil, f.listRunsErr
-	}
 	var orig *string
 	if originSessionID != "" {
 		v := originSessionID
@@ -113,9 +103,6 @@ func (f *stubFlowController) ListRuns(_ context.Context, activeOnly bool, origin
 }
 
 func (f *stubFlowController) GetRun(_ context.Context, runID string) (mcp.FlowRunInfo, error) {
-	if f.getRunErr != nil {
-		return mcp.FlowRunInfo{}, f.getRunErr
-	}
 	out := f.runInfo
 	out.ID = runID
 	return out, nil
@@ -399,13 +386,11 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 }
 
 func TestFlowMCPNodeActionSkipValidationAndWaitHint(t *testing.T) {
-	origAct := "s-act"
 	fc := &stubFlowController{
 		activeRun: "run-skip-1",
 		runInfo: mcp.FlowRunInfo{
-			OriginSessionID: &origAct,
-			Title:           "Skip validation",
-			Status:          "running",
+			Title:  "Skip validation",
+			Status: "running",
 			Nodes: []mcp.FlowNodeInfo{
 				{ID: "exec-run", WaveIndex: 1, Kind: "exec", Title: "Running exec", Status: "running"},
 				{ID: "agent-fail", WaveIndex: 1, Kind: "agent", Title: "Failed agent", Status: "failed"},
@@ -534,11 +519,7 @@ func TestFlowMCPNodeActionSkipValidationAndWaitHint(t *testing.T) {
 }
 
 func TestFlowMCPAddNodesGuardsAndRoundTrip(t *testing.T) {
-	origAct := "s-act"
-	fc := &stubFlowController{
-		activeRun: "run-active-1",
-		runInfo:   mcp.FlowRunInfo{OriginSessionID: &origAct},
-	}
+	fc := &stubFlowController{activeRun: "run-active-1"}
 	broker := policy.NewBroker(&config.DaemonConfig{})
 	srv := mcp.NewServer(nil, nil, broker, mcp.WithFlowController(fc))
 	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
@@ -793,81 +774,6 @@ func TestFlowMCPAddNodesGuardsAndRoundTrip(t *testing.T) {
 	rErr := call("s-act", "ace_flow_add_nodes", validArgs)
 	if !rErr.IsError || !strings.Contains(rErr.Content[0].Text, "simulated add_nodes failure") {
 		t.Fatalf("expected controller error surfaced, got %+v", rErr)
-	}
-	fc.addNodesErr = nil
-
-	// Finding 2 & 12: resolveFlowRunIDForMutation fails closed on ListRuns/GetRun errors
-	// and cross-session OriginSessionID ownership mismatches across all mutating flow tools.
-	addBefore := fc.addNodesCalls.Load()
-	actBefore := fc.actionCalls.Load()
-	canBefore := fc.cancelCalls.Load()
-
-	// 1) ListRuns error with omitted run_id must NOT fall back to ActiveRunForSession.
-	fc.listRunsErr = errors.New("db list_runs unavailable")
-	for _, tc := range []struct {
-		tool string
-		args map[string]any
-	}{
-		{"ace_flow_add_nodes", validArgs},
-		{"ace_flow_node_action", map[string]any{"node_id": "n-agent", "action": "ack"}},
-		{"ace_flow_cancel", map[string]any{}},
-	} {
-		res := call("s-act", tc.tool, tc.args)
-		if !res.IsError || !strings.Contains(res.Content[0].Text, "db list_runs unavailable") {
-			t.Fatalf("%s with ListRuns error must fail closed: %+v", tc.tool, res)
-		}
-	}
-	fc.listRunsErr = nil
-
-	// 2) GetRun error on explicit run_id (and omitted run_id on add_nodes) must fail closed.
-	fc.getRunErr = errors.New("db get_run unavailable")
-	for _, tc := range []struct {
-		tool string
-		args map[string]any
-	}{
-		{"ace_flow_add_nodes", map[string]any{"run_id": "run-explicit-9", "nodes": validArgs["nodes"]}},
-		{"ace_flow_add_nodes", validArgs},
-		{"ace_flow_node_action", map[string]any{"run_id": "run-explicit-9", "node_id": "n-agent", "action": "ack"}},
-		{"ace_flow_cancel", map[string]any{"run_id": "run-explicit-9"}},
-	} {
-		res := call("s-act", tc.tool, tc.args)
-		if !res.IsError || !strings.Contains(res.Content[0].Text, "db get_run unavailable") {
-			t.Fatalf("%s with GetRun error must fail closed: %+v", tc.tool, res)
-		}
-	}
-	fc.getRunErr = nil
-
-	// 3) Explicit run_id owned by another session, nil OriginSessionID, or empty
-	// OriginSessionID must be denied fail-closed by policy (Finding 5; S9: 0 mutations).
-	otherOwner := "s-other-owner"
-	emptyOwner := "   "
-	for _, ownerCase := range []struct {
-		label string
-		orig  *string
-	}{
-		{"cross_session", &otherOwner},
-		{"nil_origin", nil},
-		{"empty_origin", &emptyOwner},
-	} {
-		fc.runInfo.OriginSessionID = ownerCase.orig
-		for _, tc := range []struct {
-			tool string
-			args map[string]any
-		}{
-			{"ace_flow_add_nodes", map[string]any{"run_id": "run-other-1", "nodes": validArgs["nodes"]}},
-			{"ace_flow_node_action", map[string]any{"run_id": "run-other-1", "node_id": "n-agent", "action": "ack"}},
-			{"ace_flow_cancel", map[string]any{"run_id": "run-other-1"}},
-		} {
-			res := call("s-act", tc.tool, tc.args)
-			if !res.IsError || !strings.Contains(res.Content[0].Text, "run_id denied by policy: flow run does not belong to this session") {
-				t.Fatalf("%s (%s) must be denied fail-closed: %+v", tc.tool, ownerCase.label, res)
-			}
-		}
-	}
-	fc.runInfo.OriginSessionID = &origAct
-	if fc.addNodesCalls.Load() != addBefore || fc.actionCalls.Load() != actBefore || fc.cancelCalls.Load() != canBefore {
-		t.Fatalf("fail-closed mutation rejections had side effects: add=%d->%d act=%d->%d cancel=%d->%d",
-			addBefore, fc.addNodesCalls.Load(), actBefore, fc.actionCalls.Load(), canBefore, fc.cancelCalls.Load())
 	}
 }
 
@@ -2786,11 +2692,7 @@ func TestSwarmMCPControlPostAndBoard(t *testing.T) {
 }
 
 func TestFlowMCPNodeModelAndFallbackOverrides(t *testing.T) {
-	origModel := "s-model"
-	fc := &stubFlowController{
-		activeRun: "run-model-1",
-		runInfo:   mcp.FlowRunInfo{OriginSessionID: &origModel},
-	}
+	fc := &stubFlowController{activeRun: "run-model-1"}
 	broker := policy.NewBroker(&config.DaemonConfig{})
 	srv := mcp.NewServer(nil, nil, broker, mcp.WithFlowController(fc))
 
@@ -3887,13 +3789,11 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 	fc := &stubFlowController{}
 	sc := &stubSwarmController{}
 	admin := &stubWorkspaceAdminController{}
-	pm := &stubPeerMailboxProvider{}
 	broker := policy.NewBroker(&config.DaemonConfig{})
 	srv := mcp.NewServer(nil, nil, broker,
 		mcp.WithFlowController(fc),
 		mcp.WithSwarmController(sc),
 		mcp.WithWorkspaceAdminController(admin),
-		mcp.WithPeerMailboxProvider(pm),
 	)
 	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
 		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
@@ -3945,7 +3845,7 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 		})},
 	}
 
-	var sawSwarmPost, sawSettingsUpdate, sawPeerSend, sawPeerInbox bool
+	var sawSwarmPost, sawSettingsUpdate bool
 	for _, vis := range visibilities {
 		if len(vis.tools) == 0 {
 			t.Fatalf("visibility %q returned 0 tools", vis.name)
@@ -3980,28 +3880,6 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 				if desc, _ := confProp["description"].(string); strings.TrimSpace(desc) == "" {
 					t.Fatalf("ace_swarm_post confidence missing description: %#v", confProp)
 				}
-			case "ace_peer_send":
-				sawPeerSend = true
-				props, _ := def.InputSchema["properties"].(map[string]any)
-				vProp, _ := props["verdict"].(map[string]any)
-				if enumVals, ok := vProp["enum"].([]string); !ok || !slices.Equal(enumVals, []string{"GO", "CONDITIONAL_GO", "NO_GO"}) {
-					t.Fatalf("ace_peer_send verdict enum = %#v, want [GO CONDITIONAL_GO NO_GO]", vProp["enum"])
-				}
-				if _, hasRunID := props["run_id"]; hasRunID {
-					t.Fatalf("ace_peer_send must not expose spoofable run_id property: %#v", props)
-				}
-				if _, hasFrom := props["from_node_id"]; hasFrom {
-					t.Fatalf("ace_peer_send must not expose spoofable from_node_id property: %#v", props)
-				}
-			case "ace_peer_inbox":
-				sawPeerInbox = true
-				props, _ := def.InputSchema["properties"].(map[string]any)
-				if _, hasRunID := props["run_id"]; hasRunID {
-					t.Fatalf("ace_peer_inbox must not expose spoofable run_id property: %#v", props)
-				}
-				if _, hasNode := props["node_id"]; hasNode {
-					t.Fatalf("ace_peer_inbox must not expose spoofable node_id property: %#v", props)
-				}
 			case "ace_settings_update":
 				sawSettingsUpdate = true
 				props, _ := def.InputSchema["properties"].(map[string]any)
@@ -4028,9 +3906,8 @@ func TestMCPToolSchemasNoEmptyEnumAndSwarmPostEmptyCompat(t *testing.T) {
 			}
 		}
 	}
-	if !sawSwarmPost || !sawSettingsUpdate || !sawPeerSend || !sawPeerInbox {
-		t.Fatalf("expected to inspect ace_swarm_post (%v), ace_settings_update (%v), ace_peer_send (%v), and ace_peer_inbox (%v)",
-			sawSwarmPost, sawSettingsUpdate, sawPeerSend, sawPeerInbox)
+	if !sawSwarmPost || !sawSettingsUpdate {
+		t.Fatalf("expected to inspect both ace_swarm_post (%v) and ace_settings_update (%v)", sawSwarmPost, sawSettingsUpdate)
 	}
 
 	// Verify ace_swarm_post still accepts omitted and empty severity/confidence for backward compatibility.
@@ -4461,27 +4338,6 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		}
 	}
 
-	planKey := "plan:" + proj
-	planScope := func(st *mcp.SessionState) *mcp.PlanScopeState {
-		return st.PlanScopes[planKey]
-	}
-	reviewScope := func(st *mcp.SessionState) *mcp.ReviewScopeState {
-		for _, rs := range st.ReviewScopes {
-			if rs != nil {
-				return rs
-			}
-		}
-		return nil
-	}
-	flowAgentGen := func(st *mcp.SessionState) int {
-		for _, fs := range st.FlowScopes {
-			if fs != nil && fs.AgentFlowGen > 0 {
-				return fs.AgentFlowGen
-			}
-		}
-		return 0
-	}
-
 	// S1: a fresh act turn with no plan/explore swarm credit blocks every agent-bearing launch
 	// (explicit kind and omitted kind, which normalizes to agent) with zero flow side effects.
 	t.Run("S1_new_act_turn_blocks_agent_and_omitted_kind", func(t *testing.T) {
@@ -4511,9 +4367,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if sc.totalCalls() != 0 {
 			t.Fatalf("blocked ace_flow_create caused swarm calls: %d", sc.totalCalls())
 		}
-		if len(st.PlanScopes) != 0 || flowAgentGen(st) != 0 {
-			t.Fatalf("blocked ace_flow_create mutated credit state: plans=%v agent=%d",
-				st.PlanScopes, flowAgentGen(st))
+		if st.PlanSwarmGen != 0 || st.AgentFlowGen != 0 || st.PlanSwarmConsumed {
+			t.Fatalf("blocked ace_flow_create mutated credit state: plan=%d agent=%d consumed=%v",
+				st.PlanSwarmGen, st.AgentFlowGen, st.PlanSwarmConsumed)
 		}
 	})
 
@@ -4527,15 +4383,16 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 
 			mustBlock(t, callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()), "pre_swarm_"+tc.kind)
 
-			sc.startResp = &mcp.SwarmRunInfo{ID: "swarm-s2-" + tc.kind, Kind: tc.kind, Preset: tc.preset, Status: "running", Members: []mcp.SwarmMemberInfo{}}
+			sc.startResp = &mcp.SwarmRunInfo{Kind: tc.kind, Preset: tc.preset, Status: "running", Members: []mcp.SwarmMemberInfo{}}
 			if res := callMCPToolRPC(t, srv, sid, "ace_swarm_start", map[string]any{"goal": "scope the change", "wait": false}); res.IsError {
 				t.Fatalf("%s: ace_swarm_start failed: %+v", tc.kind, res)
 			}
 			if sc.lastStart.Kind != "" || sc.lastStart.Preset != "" {
 				t.Fatalf("%s: caller must omit kind/preset, got kind=%q preset=%q", tc.kind, sc.lastStart.Kind, sc.lastStart.Preset)
 			}
-			if ps := planScope(st); ps == nil || ps.Gen != st.TurnGen || ps.Kind != tc.kind {
-				t.Fatalf("%s: swarm credit not booked from info: ps=%+v turnGen=%d", tc.kind, ps, st.TurnGen)
+			if st.PlanSwarmGen != st.TurnGen || st.PlanSwarmKind != tc.kind {
+				t.Fatalf("%s: swarm credit not booked from info: gen=%d turnGen=%d kind=%q",
+					tc.kind, st.PlanSwarmGen, st.TurnGen, st.PlanSwarmKind)
 			}
 
 			if res := callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()); res.IsError {
@@ -4558,16 +4415,17 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := startSwarmWithPreset(t, srv, sid, "plan"); res.IsError {
 			t.Fatalf("ask_plan ace_swarm_start failed: %+v", res)
 		}
-		if ps := planScope(st); ps == nil || !ps.FromAskPlan || ps.Gen != 1 || ps.Kind != "plan" {
-			t.Fatalf("ask_plan credit not recorded: ps=%+v", ps)
+		if !st.PlanSwarmFromAskPlan || st.PlanSwarmGen != 1 || st.PlanSwarmKind != "plan" {
+			t.Fatalf("ask_plan credit not recorded: fromAskPlan=%v gen=%d kind=%q",
+				st.PlanSwarmFromAskPlan, st.PlanSwarmGen, st.PlanSwarmKind)
 		}
 
 		// Turn 2 (still ask_plan): the unconsumed credit survives the turn hop.
 		if !srv.AdvanceTurnWithMode(sid, 2, "ask_plan") {
 			t.Fatal("AdvanceTurnWithMode(2, ask_plan) failed")
 		}
-		if ps := planScope(st); ps == nil || ps.Gen != st.TurnGen {
-			t.Fatalf("ask_plan credit dropped on turn hop: ps=%+v turnGen=%d", ps, st.TurnGen)
+		if st.PlanSwarmGen != st.TurnGen {
+			t.Fatalf("ask_plan credit dropped on turn hop: gen=%d turnGen=%d", st.PlanSwarmGen, st.TurnGen)
 		}
 
 		// UI mode patch ask_plan -> act leaves the credit and the turn generation untouched.
@@ -4575,9 +4433,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if !srv.UpdateSessionPolicy(sid, func(p *policy.SessionContext) { p.Mode = "act" }) {
 			t.Fatal("UpdateSessionPolicy(mode=act) failed")
 		}
-		if ps := planScope(st); st.Policy.Mode != "act" || st.TurnGen != genBeforePatch || ps == nil || ps.Gen != genBeforePatch {
-			t.Fatalf("UI mode patch mutated generations: mode=%q turn=%d ps=%+v want %d",
-				st.Policy.Mode, st.TurnGen, ps, genBeforePatch)
+		if st.Policy.Mode != "act" || st.TurnGen != genBeforePatch || st.PlanSwarmGen != genBeforePatch {
+			t.Fatalf("UI mode patch mutated generations: mode=%q turn=%d plan=%d want %d",
+				st.Policy.Mode, st.TurnGen, st.PlanSwarmGen, genBeforePatch)
 		}
 
 		// Turn 3 (act): the ask_plan credit carries into the first act turn.
@@ -4593,8 +4451,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if sc.startCalls.Load() != 1 {
 			t.Fatalf("zero-wasted-swarm violated: startCalls=%d, want 1", sc.startCalls.Load())
 		}
-		if ps := planScope(st); ps == nil || !ps.Consumed {
-			t.Fatalf("act turn 3 launch must consume the carried ask_plan credit: ps=%+v", ps)
+		if !st.PlanSwarmConsumed {
+			t.Fatal("act turn 3 launch must consume the carried ask_plan credit")
 		}
 
 		// Turn 4 (act follow-up reply): no fresh swarm, so the launch is blocked again.
@@ -4617,8 +4475,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := startSwarmWithPreset(t, srvA, "s4a-plan", "plan"); res.IsError {
 			t.Fatalf("act ace_swarm_start(plan) failed: %+v", res)
 		}
-		if ps := planScope(stA); ps == nil || ps.FromAskPlan || ps.Kind != "plan" {
-			t.Fatalf("act plan credit mislabeled: ps=%+v", ps)
+		if stA.PlanSwarmFromAskPlan || stA.PlanSwarmKind != "plan" {
+			t.Fatalf("act plan credit mislabeled: fromAskPlan=%v kind=%q", stA.PlanSwarmFromAskPlan, stA.PlanSwarmKind)
 		}
 		srvA.AdvanceTurnWithMode("s4a-plan", 2, "act")
 		if res := callMCPToolRPC(t, srvA, "s4a-plan", "ace_flow_create", agentCreateArgs()); res.IsError {
@@ -4679,12 +4537,13 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 			t.Fatal("UpdateSessionPolicy(mode=act) failed")
 		}
 		srvE.AdvanceTurnWithMode("s4e-ask-plan", 2, "act")
-		if ps := planScope(stE); ps == nil || ps.Gen != stE.TurnGen || ps.FromAskPlan {
-			t.Fatalf("ask_plan->act carry misbooked: ps=%+v turn=%d", ps, stE.TurnGen)
+		if stE.PlanSwarmGen != stE.TurnGen || stE.PlanSwarmFromAskPlan {
+			t.Fatalf("ask_plan->act carry misbooked: plan=%d turn=%d fromAskPlan=%v",
+				stE.PlanSwarmGen, stE.TurnGen, stE.PlanSwarmFromAskPlan)
 		}
 		srvE.AdvanceTurnWithMode("s4e-ask-plan", 3, "act")
-		if ps := planScope(stE); ps != nil && ps.Gen == stE.TurnGen {
-			t.Fatalf("ask_plan->act credit hopped a second time: ps=%+v turn=%d", ps, stE.TurnGen)
+		if stE.PlanSwarmGen == stE.TurnGen {
+			t.Fatalf("ask_plan->act credit hopped a second time: plan=%d turn=%d", stE.PlanSwarmGen, stE.TurnGen)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvE, "s4e-ask-plan", "ace_flow_create", agentCreateArgs()), "ask_plan_act_turn3_expired")
 		if fcE.createCalls.Load() != 0 {
@@ -4699,13 +4558,12 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		const sid = "s5-review"
 		st := regGuard(t, srv, sid, "act", nil)
 
-		fc.runInfo.Nodes = []mcp.FlowNodeInfo{{ID: "impl", Kind: "agent", ProjectID: &proj, WorktreePath: wt, Status: "done"}}
-		sc.startResp = &mcp.SwarmRunInfo{ID: "swarm-s5-review", Kind: "review", Preset: "review", Status: "done", Members: []mcp.SwarmMemberInfo{}}
+		sc.startResp = &mcp.SwarmRunInfo{Kind: "review", Preset: "review", Status: "done", Members: []mcp.SwarmMemberInfo{}}
 		if res := startSwarmWithPreset(t, srv, sid, "review"); res.IsError {
 			t.Fatalf("review ace_swarm_start failed: %+v", res)
 		}
-		if rs := reviewScope(st); rs == nil || rs.Gen != 1 || planScope(st) != nil {
-			t.Fatalf("review credit misbooked: review=%+v plan=%+v", rs, planScope(st))
+		if st.ReviewSwarmGen != 1 || st.PlanSwarmGen != 0 {
+			t.Fatalf("review credit misbooked: review=%d plan=%d, want 1/0", st.ReviewSwarmGen, st.PlanSwarmGen)
 		}
 
 		// The unconsumed review credit carries across exactly one turn advance.
@@ -4718,13 +4576,11 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		}
 
 		// It authorizes a review-fix ace_flow_add_nodes wave.
-		origS5 := sid
-		fc.runInfo.OriginSessionID = &origS5
 		if res := callMCPToolRPC(t, srv, sid, "ace_flow_add_nodes", agentAddNodesArgs("run-stub-1")); res.IsError {
 			t.Fatalf("carried review credit must unlock ace_flow_add_nodes: %+v", res)
 		}
-		if rs := reviewScope(st); fc.addNodesCalls.Load() != 1 || rs == nil || !rs.Consumed {
-			t.Fatalf("add_nodes did not consume the review credit: calls=%d rs=%+v", fc.addNodesCalls.Load(), rs)
+		if fc.addNodesCalls.Load() != 1 || !st.ReviewSwarmConsumed {
+			t.Fatalf("add_nodes did not consume the review credit: calls=%d consumed=%v", fc.addNodesCalls.Load(), st.ReviewSwarmConsumed)
 		}
 
 		// A further turn advance drops the consumed review credit.
@@ -4738,15 +4594,13 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 	// S6: a follow-up act reply after a completed flow blocks both ace_flow_create and
 	// ace_flow_add_nodes until a fresh plan/explore swarm runs in the new turn.
 	t.Run("S6_followup_act_reply_after_flow_blocks_both_create_and_add_nodes", func(t *testing.T) {
-		srv, fc, sc := newGuardSrv(t, true)
+		srv, fc, _ := newGuardSrv(t, true)
 		const sid = "s6-followup"
 		regGuard(t, srv, sid, "act", nil)
 
-		sc.startResp = &mcp.SwarmRunInfo{ID: "swarm-s6-1", Kind: "plan", Preset: "plan", Status: "done", Members: []mcp.SwarmMemberInfo{}}
 		if res := startSwarmWithPreset(t, srv, sid, "plan"); res.IsError {
 			t.Fatalf("turn 1 plan swarm failed: %+v", res)
 		}
-		sc.startResp = nil
 		if res := callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()); res.IsError {
 			t.Fatalf("turn 1 ace_flow_create failed: %+v", res)
 		}
@@ -4797,8 +4651,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srv, sid, "ace_flow_create", execOnlyCreateArgs()); res.IsError {
 			t.Fatalf("exec-only prep wave failed: %+v", res)
 		}
-		if ps := planScope(st); (ps != nil && ps.Consumed) || flowAgentGen(st) != 0 {
-			t.Fatalf("exec-only wave touched the ledger: ps=%+v agentFlowGen=%d", ps, flowAgentGen(st))
+		if st.PlanSwarmConsumed || st.AgentFlowGen != 0 {
+			t.Fatalf("exec-only wave touched the ledger: consumed=%v agentFlowGen=%d", st.PlanSwarmConsumed, st.AgentFlowGen)
 		}
 		// Wave 1: the agent wave still consumes the same turn's plan credit.
 		if res := callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()); res.IsError {
@@ -4851,8 +4705,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 				t.Fatalf("wait status=%q should still return a snapshot: %+v", status, res)
 			}
 			mustBlock(t, callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()), "wait_"+status)
-			if ps := planScope(st); (ps != nil && ps.Gen != 0) || flowAgentGen(st) != 0 {
-				t.Fatalf("status=%q booked credit: ps=%+v agent=%d", status, ps, flowAgentGen(st))
+			if st.PlanSwarmGen != 0 || st.AgentFlowGen != 0 {
+				t.Fatalf("status=%q booked credit: plan=%d agent=%d", status, st.PlanSwarmGen, st.AgentFlowGen)
 			}
 			// Only a failed/canceled wait burns the run id (revoke); every other status burns
 			// nothing, and no status ever grants credit.
@@ -4946,8 +4800,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if st.TurnGen != genAfterFirst {
 			t.Fatalf("duplicate same-turn-seq advance bumped TurnGen: %d -> %d", genAfterFirst, st.TurnGen)
 		}
-		if ps := planScope(st); ps == nil || ps.Gen != genAfterFirst {
-			t.Fatalf("duplicate advance dropped the carried credit: ps=%+v want %d", ps, genAfterFirst)
+		if st.PlanSwarmGen != genAfterFirst {
+			t.Fatalf("duplicate advance dropped the carried credit: plan=%d want %d", st.PlanSwarmGen, genAfterFirst)
 		}
 		if !st.PlanRecorded || st.ToolStepsUsed != 7 || st.SwarmPostCount != 3 {
 			t.Fatalf("duplicate advance re-ran the per-turn reset: planRecorded=%v steps=%d posts=%d",
@@ -5060,8 +4914,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srv, sid, "ace_swarm_wait", map[string]any{"run_id": "swarm-s12-old", "timeout_sec": 5}); res.IsError {
 			t.Fatalf("first ace_swarm_wait failed: %+v", res)
 		}
-		if ps := planScope(st); ps == nil || ps.Gen != st.TurnGen || ps.RunID != "swarm-s12-old" || !st.CreditedSwarmRunIDs["swarm-s12-old"] {
-			t.Fatalf("wait done credit not booked: ps=%+v turnGen=%d credited=%v", ps, st.TurnGen, st.CreditedSwarmRunIDs)
+		if st.PlanSwarmGen != st.TurnGen || st.PlanSwarmRunID != "swarm-s12-old" || !st.CreditedSwarmRunIDs["swarm-s12-old"] {
+			t.Fatalf("wait done credit not booked: gen=%d turnGen=%d runID=%q credited=%v",
+				st.PlanSwarmGen, st.TurnGen, st.PlanSwarmRunID, st.CreditedSwarmRunIDs)
 		}
 		if res := callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()); res.IsError {
 			t.Fatalf("turn 1 ace_flow_create failed: %+v", res)
@@ -5093,9 +4948,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 			t.Fatalf("cross-session ace_swarm_wait should still return a snapshot: %+v", res)
 		}
 		mustBlock(t, callMCPToolRPC(t, srv, crossSID, "ace_flow_create", agentCreateArgs()), "cross_session_wait_run")
-		if len(stCross.PlanScopes) != 0 || len(stCross.CreditedSwarmRunIDs) != 0 {
-			t.Fatalf("cross-session wait booked credit: plans=%v credited=%v",
-				stCross.PlanScopes, stCross.CreditedSwarmRunIDs)
+		if stCross.PlanSwarmGen != 0 || stCross.PlanSwarmRunID != "" || len(stCross.CreditedSwarmRunIDs) != 0 {
+			t.Fatalf("cross-session wait booked credit: gen=%d runID=%q credited=%v",
+				stCross.PlanSwarmGen, stCross.PlanSwarmRunID, stCross.CreditedSwarmRunIDs)
 		}
 		if fc.createCalls.Load() != 1 {
 			t.Fatalf("cross-session wait leaked creates: %d, want 1", fc.createCalls.Load())
@@ -5113,16 +4968,18 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := startSwarmWithPreset(t, srvA, sidA, "plan"); res.IsError {
 			t.Fatalf("running plan swarm start failed: %+v", res)
 		}
-		if ps := planScope(stA); ps == nil || ps.Gen != stA.TurnGen || ps.RunID != "swarm-s13-wait" {
-			t.Fatalf("running swarm credit not booked: ps=%+v turnGen=%d", ps, stA.TurnGen)
+		if stA.PlanSwarmGen != stA.TurnGen || stA.PlanSwarmRunID != "swarm-s13-wait" {
+			t.Fatalf("running swarm credit not booked: gen=%d turnGen=%d runID=%q",
+				stA.PlanSwarmGen, stA.TurnGen, stA.PlanSwarmRunID)
 		}
 		originA := sidA
 		scA.waitResp = &mcp.SwarmRunInfo{ID: "swarm-s13-wait", OriginSessionID: &originA, Kind: "plan", Preset: "plan", Status: "failed", Members: []mcp.SwarmMemberInfo{}}
 		if res := callMCPToolRPC(t, srvA, sidA, "ace_swarm_wait", map[string]any{"run_id": "swarm-s13-wait", "timeout_sec": 5}); res.IsError {
 			t.Fatalf("failed ace_swarm_wait should still return a snapshot: %+v", res)
 		}
-		if ps := planScope(stA); ps != nil && (ps.Gen != 0 || ps.RunID != "" || ps.Kind != "") {
-			t.Fatalf("failed wait did not revoke credit: ps=%+v", ps)
+		if stA.PlanSwarmGen != 0 || stA.PlanSwarmRunID != "" || stA.PlanSwarmKind != "" {
+			t.Fatalf("failed wait did not revoke credit: gen=%d runID=%q kind=%q",
+				stA.PlanSwarmGen, stA.PlanSwarmRunID, stA.PlanSwarmKind)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvA, sidA, "ace_flow_create", agentCreateArgs()), "wait_failed_revoked")
 		if fcA.createCalls.Load() != 0 {
@@ -5147,8 +5004,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := startSwarmWithPreset(t, srvB, sidB, "explore"); res.IsError {
 			t.Fatalf("queued explore swarm start failed: %+v", res)
 		}
-		if ps := planScope(stB); ps == nil || ps.Gen != stB.TurnGen {
-			t.Fatalf("queued swarm credit not booked: ps=%+v turnGen=%d", ps, stB.TurnGen)
+		if stB.PlanSwarmGen != stB.TurnGen {
+			t.Fatalf("queued swarm credit not booked: gen=%d turnGen=%d", stB.PlanSwarmGen, stB.TurnGen)
 		}
 		if res := callMCPToolRPC(t, srvB, sidB, "ace_swarm_control", map[string]any{
 			"run_id": "swarm-s13-cancel",
@@ -5156,8 +5013,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		}); res.IsError {
 			t.Fatalf("ace_swarm_control cancel failed: %+v", res)
 		}
-		if ps := planScope(stB); ps != nil && (ps.Gen != 0 || ps.RunID != "" || ps.Kind != "") {
-			t.Fatalf("control cancel did not revoke credit: ps=%+v", ps)
+		if stB.PlanSwarmGen != 0 || stB.PlanSwarmRunID != "" || stB.PlanSwarmKind != "" {
+			t.Fatalf("control cancel did not revoke credit: gen=%d runID=%q kind=%q",
+				stB.PlanSwarmGen, stB.PlanSwarmRunID, stB.PlanSwarmKind)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvB, sidB, "ace_flow_create", agentCreateArgs()), "control_cancel_revoked")
 		if fcB.createCalls.Load() != 0 {
@@ -5185,7 +5043,7 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		st.ToolStepsUsed = 4
 		st.SwarmPostCount = 2
 		st.EditedFiles["internal/mcp/server.go"] = true
-		st.FlowScopes["run-s14"] = &mcp.FlowScopeState{RunID: "run-s14", ProjectID: proj, AgentFlowGen: genBeforeRewind}
+		st.AgentFlowGen = genBeforeRewind
 
 		if !srv.ResetSessionAfterRewind(sid, 1) {
 			t.Fatal("ResetSessionAfterRewind failed")
@@ -5196,9 +5054,18 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if st.TurnSeq != 1 || st.LastTurnSeq != 1 {
 			t.Fatalf("rewind turn seats: turnSeq=%d lastTurnSeq=%d, want 1/1", st.TurnSeq, st.LastTurnSeq)
 		}
-		if len(st.PlanScopes) != 0 || len(st.ReviewScopes) != 0 || len(st.FlowScopes) != 0 || len(st.SwarmRunScopes) != 0 {
-			t.Fatalf("rewind kept scoped state: plan=%v review=%v flow=%v bindings=%v",
-				st.PlanScopes, st.ReviewScopes, st.FlowScopes, st.SwarmRunScopes)
+		if st.PlanSwarmGen != 0 || st.PlanSwarmRunID != "" || st.PlanSwarmKind != "" ||
+			st.PlanSwarmFromAskPlan || st.PlanSwarmConsumed || st.PlanSwarmCarriedOnce {
+			t.Fatalf("rewind kept plan credit: gen=%d runID=%q kind=%q fromAskPlan=%v consumed=%v carried=%v",
+				st.PlanSwarmGen, st.PlanSwarmRunID, st.PlanSwarmKind,
+				st.PlanSwarmFromAskPlan, st.PlanSwarmConsumed, st.PlanSwarmCarriedOnce)
+		}
+		if st.ReviewSwarmGen != 0 || st.ReviewSwarmRunID != "" || st.ReviewSwarmConsumed || st.ReviewSwarmCarriedOnce {
+			t.Fatalf("rewind kept review credit: gen=%d runID=%q consumed=%v carried=%v",
+				st.ReviewSwarmGen, st.ReviewSwarmRunID, st.ReviewSwarmConsumed, st.ReviewSwarmCarriedOnce)
+		}
+		if st.AgentFlowGen != 0 {
+			t.Fatalf("rewind kept AgentFlowGen=%d", st.AgentFlowGen)
 		}
 		if st.PlanRecorded || st.ToolStepsUsed != 0 || st.SwarmPostCount != 0 || len(st.EditedFiles) != 0 {
 			t.Fatalf("rewind kept per-turn counters: planRecorded=%v steps=%d posts=%d edited=%v",
@@ -5258,8 +5125,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := startSwarmWithPreset(t, srv, sid, "plan"); res.IsError {
 			t.Fatalf("running plan swarm start failed: %+v", res)
 		}
-		if ps := planScope(st); ps == nil || ps.Gen != st.TurnGen || ps.RunID != runID {
-			t.Fatalf("running swarm credit not booked: ps=%+v turnGen=%d", ps, st.TurnGen)
+		if st.PlanSwarmGen != st.TurnGen || st.PlanSwarmRunID != runID {
+			t.Fatalf("running swarm credit not booked: gen=%d turnGen=%d runID=%q",
+				st.PlanSwarmGen, st.TurnGen, st.PlanSwarmRunID)
 		}
 		if st.CreditedSwarmRunIDs[runID] {
 			t.Fatalf("in-flight run %q must not be burned at start: %v", runID, st.CreditedSwarmRunIDs)
@@ -5275,8 +5143,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srv, sid, "ace_swarm_wait", map[string]any{"run_id": runID, "timeout_sec": 5}); res.IsError {
 			t.Fatalf("ace_swarm_wait done failed: %+v", res)
 		}
-		if ps := planScope(st); ps == nil || ps.Gen != st.TurnGen || !st.CreditedSwarmRunIDs[runID] {
-			t.Fatalf("wait done did not promote/burn: ps=%+v turnGen=%d credited=%v", ps, st.TurnGen, st.CreditedSwarmRunIDs)
+		if st.PlanSwarmGen != st.TurnGen || !st.CreditedSwarmRunIDs[runID] {
+			t.Fatalf("wait done did not promote/burn: gen=%d turnGen=%d credited=%v",
+				st.PlanSwarmGen, st.TurnGen, st.CreditedSwarmRunIDs)
 		}
 		if res := callMCPToolRPC(t, srv, sid, "ace_flow_create", agentCreateArgs()); res.IsError {
 			t.Fatalf("ace_flow_create after wait done promotion failed: %+v", res)
@@ -5295,9 +5164,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 			t.Fatalf("replayed promoted run leaked creates: %d, want 1", fc.createCalls.Load())
 		}
 
-		// (b) a running plan swarm consumed by ace_flow_create in turn 1 keeps its
-		// InFlightRunIDs slot and records ConsumedRunIDs (not prematurely dropped), so
-		// ace_swarm_wait("done") in turn 2 releases+burns it WITHOUT resurrecting credit.
+		// (b) a running plan swarm consumed by ace_flow_create in turn 1 is burned at
+		// consumption, so ace_swarm_wait("done") in turn 2 grants nothing.
 		srvB, fcB, scB := newGuardSrv(t, true)
 		const sidB = "s15-consumed-plan"
 		stB := regGuard(t, srvB, sidB, "act", nil)
@@ -5311,36 +5179,28 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srvB, sidB, "ace_flow_create", agentCreateArgs()); res.IsError {
 			t.Fatalf("ace_flow_create consuming the running swarm failed: %+v", res)
 		}
-		if ps := planScope(stB); ps == nil || !ps.Consumed || !ps.InFlightRunIDs[runIDB] || !ps.ConsumedRunIDs[runIDB] || stB.CreditedSwarmRunIDs[runIDB] {
-			t.Fatalf("consumed in-flight plan run %q state mismatch: ps=%+v credited=%v",
-				runIDB, ps, stB.CreditedSwarmRunIDs)
+		if !stB.PlanSwarmConsumed || !stB.CreditedSwarmRunIDs[runIDB] {
+			t.Fatalf("consumed plan run %q not burned: consumed=%v credited=%v",
+				runIDB, stB.PlanSwarmConsumed, stB.CreditedSwarmRunIDs)
 		}
 		srvB.AdvanceTurnWithMode(sidB, 2, "act")
 		scB.waitResp = &mcp.SwarmRunInfo{ID: runIDB, OriginSessionID: &originB, Kind: "plan", Preset: "plan", Status: "done", Members: []mcp.SwarmMemberInfo{}}
 		if res := callMCPToolRPC(t, srvB, sidB, "ace_swarm_wait", map[string]any{"run_id": runIDB, "timeout_sec": 5}); res.IsError {
 			t.Fatalf("post-consumption ace_swarm_wait done should return a snapshot: %+v", res)
 		}
-		if ps := planScope(stB); !stB.CreditedSwarmRunIDs[runIDB] || (ps != nil && (ps.InFlightRunIDs[runIDB] || ps.ConsumedRunIDs[runIDB])) {
-			t.Fatalf("post-wait consumed plan run %q not released/burned: ps=%+v credited=%v",
-				runIDB, ps, stB.CreditedSwarmRunIDs)
-		}
 		mustBlock(t, callMCPToolRPC(t, srvB, sidB, "ace_flow_create", agentCreateArgs()), "consumed_plan_run_replayed")
 		if fcB.createCalls.Load() != 1 {
 			t.Fatalf("consumed plan run leaked creates: %d, want 1", fcB.createCalls.Load())
 		}
 
-		// (c) a running review swarm consumed by ace_flow_add_nodes in turn 1 keeps its
-		// InFlightRunIDs slot and records ConsumedRunIDs (not prematurely burned), so
-		// ace_swarm_wait("done") in turn 2 releases+burns it and reports ReviewRoundStatus
-		// while keeping Consumed=true so it cannot unlock a second wave.
+		// (c) a running review swarm consumed by ace_flow_add_nodes in turn 1 is burned at
+		// consumption, so ace_swarm_wait("done") in turn 2 cannot unlock a second wave.
 		srvC, fcC, scC := newGuardSrv(t, true)
 		const sidC = "s15-consumed-review"
 		stC := regGuard(t, srvC, sidC, "act", nil)
 		originC := sidC
 		const runIDC = "swarm-s15-consumed-review"
 
-		fcC.runInfo.OriginSessionID = &originC
-		fcC.runInfo.Nodes = []mcp.FlowNodeInfo{{ID: "impl", Kind: "agent", ProjectID: &proj, WorktreePath: wt, Status: "done"}}
 		scC.startResp = &mcp.SwarmRunInfo{ID: runIDC, Kind: "review", Preset: "review", Status: "running", Members: []mcp.SwarmMemberInfo{}}
 		if res := callMCPToolRPC(t, srvC, sidC, "ace_swarm_start", map[string]any{
 			"goal":   "review the change",
@@ -5352,19 +5212,14 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srvC, sidC, "ace_flow_add_nodes", agentAddNodesArgs("run-stub-1")); res.IsError {
 			t.Fatalf("ace_flow_add_nodes consuming the running review swarm failed: %+v", res)
 		}
-		if rs := reviewScope(stC); rs == nil || !rs.Consumed || !rs.InFlightRunIDs[runIDC] || !rs.ConsumedRunIDs[runIDC] || stC.CreditedSwarmRunIDs[runIDC] {
-			t.Fatalf("consumed in-flight review run %q state mismatch: rs=%+v credited=%v",
-				runIDC, rs, stC.CreditedSwarmRunIDs)
+		if !stC.ReviewSwarmConsumed || !stC.CreditedSwarmRunIDs[runIDC] {
+			t.Fatalf("consumed review run %q not burned: consumed=%v credited=%v",
+				runIDC, stC.ReviewSwarmConsumed, stC.CreditedSwarmRunIDs)
 		}
 		srvC.AdvanceTurnWithMode(sidC, 2, "act")
 		scC.waitResp = &mcp.SwarmRunInfo{ID: runIDC, OriginSessionID: &originC, Kind: "review", Preset: "review", Status: "done", Members: []mcp.SwarmMemberInfo{}}
-		wResC := callMCPToolRPC(t, srvC, sidC, "ace_swarm_wait", map[string]any{"run_id": runIDC, "timeout_sec": 5})
-		if wResC.IsError {
-			t.Fatalf("post-consumption ace_swarm_wait done should return a snapshot: %+v", wResC)
-		}
-		if rs := reviewScope(stC); !stC.CreditedSwarmRunIDs[runIDC] || (rs != nil && (rs.InFlightRunIDs[runIDC] || rs.ConsumedRunIDs[runIDC] || !rs.Consumed)) {
-			t.Fatalf("post-wait consumed review run %q state mismatch: rs=%+v credited=%v",
-				runIDC, rs, stC.CreditedSwarmRunIDs)
+		if res := callMCPToolRPC(t, srvC, sidC, "ace_swarm_wait", map[string]any{"run_id": runIDC, "timeout_sec": 5}); res.IsError {
+			t.Fatalf("post-consumption ace_swarm_wait done should return a snapshot: %+v", res)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvC, sidC, "ace_flow_add_nodes", agentAddNodesArgs("run-stub-1")), "consumed_review_run_replayed")
 		if fcC.addNodesCalls.Load() != 1 {
@@ -5383,9 +5238,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srvA, sidA, "ace_swarm_wait", map[string]any{"run_id": "swarm-s16-no-origin", "timeout_sec": 5}); res.IsError {
 			t.Fatalf("originless ace_swarm_wait should still return a snapshot: %+v", res)
 		}
-		if len(stA.PlanScopes) != 0 || len(stA.CreditedSwarmRunIDs) != 0 {
-			t.Fatalf("originless wait booked credit: plans=%v credited=%v",
-				stA.PlanScopes, stA.CreditedSwarmRunIDs)
+		if stA.PlanSwarmGen != 0 || stA.PlanSwarmRunID != "" || len(stA.CreditedSwarmRunIDs) != 0 {
+			t.Fatalf("originless wait booked credit: gen=%d runID=%q credited=%v",
+				stA.PlanSwarmGen, stA.PlanSwarmRunID, stA.CreditedSwarmRunIDs)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvA, sidA, "ace_flow_create", agentCreateArgs()), "wait_without_origin")
 		if fcA.createCalls.Load() != 0 {
@@ -5402,9 +5257,9 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srvB, sidB, "ace_swarm_wait", map[string]any{"run_id": "swarm-s16-no-id", "timeout_sec": 5}); res.IsError {
 			t.Fatalf("id-less ace_swarm_wait should still return a snapshot: %+v", res)
 		}
-		if len(stB.PlanScopes) != 0 || len(stB.CreditedSwarmRunIDs) != 0 {
-			t.Fatalf("id-less wait booked credit: plans=%v credited=%v",
-				stB.PlanScopes, stB.CreditedSwarmRunIDs)
+		if stB.PlanSwarmGen != 0 || stB.PlanSwarmRunID != "" || len(stB.CreditedSwarmRunIDs) != 0 {
+			t.Fatalf("id-less wait booked credit: gen=%d runID=%q credited=%v",
+				stB.PlanSwarmGen, stB.PlanSwarmRunID, stB.CreditedSwarmRunIDs)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvB, sidB, "ace_flow_create", agentCreateArgs()), "wait_without_id")
 		if fcB.createCalls.Load() != 0 {
@@ -5419,8 +5274,8 @@ func TestPlanSwarmGuardPerTurnFreshnessAndZeroWastedSwarms(t *testing.T) {
 		if res := callMCPToolRPC(t, srvC, "s16-no-caller-sid", "ace_swarm_wait", map[string]any{"run_id": "swarm-s16-no-caller", "timeout_sec": 5}); res.IsError {
 			t.Fatalf("callerless ace_swarm_wait should still return a snapshot: %+v", res)
 		}
-		if len(stC.PlanScopes) != 0 || len(stC.CreditedSwarmRunIDs) != 0 {
-			t.Fatalf("callerless wait booked credit: plans=%v credited=%v", stC.PlanScopes, stC.CreditedSwarmRunIDs)
+		if stC.PlanSwarmGen != 0 || len(stC.CreditedSwarmRunIDs) != 0 {
+			t.Fatalf("callerless wait booked credit: gen=%d credited=%v", stC.PlanSwarmGen, stC.CreditedSwarmRunIDs)
 		}
 		mustBlock(t, callMCPToolRPC(t, srvC, "s16-no-caller-sid", "ace_flow_create", agentCreateArgs()), "wait_without_caller_sid")
 		if fcC.createCalls.Load() != 0 {

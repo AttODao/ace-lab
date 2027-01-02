@@ -332,7 +332,7 @@ func (s *Store) ListRuns(ctx context.Context, activeOnly bool, originSessionID s
 
 	var q strings.Builder
 	q.WriteString(`
-		SELECT r.id, r.origin_session_id, r.primary_project_id, r.worktree_path, r.kind, r.preset,
+		SELECT r.id, r.origin_session_id, r.primary_project_id, r.kind, r.preset,
 		       r.isolation_mode, r.title, r.status,
 		       (SELECT COUNT(*) FROM swarm_members m WHERE m.run_id = r.id) AS member_count,
 		       (SELECT COUNT(*) FROM swarm_members m WHERE m.run_id = r.id AND m.status = 'done') AS done_count,
@@ -359,7 +359,7 @@ func (s *Store) ListRuns(ctx context.Context, activeOnly bool, originSessionID s
 			finishedAt sql.NullInt64
 		)
 		if serr := rows.Scan(
-			&sum.ID, &originSID, &primaryPID, &sum.WorktreePath, &sum.Kind, &sum.Preset,
+			&sum.ID, &originSID, &primaryPID, &sum.Kind, &sum.Preset,
 			&sum.IsolationMode, &sum.Title, &sum.Status,
 			&sum.MemberCount, &sum.DoneCount,
 			&sum.EstCostUSD, &anchorAdj, &sum.CreatedAt, &finishedAt,

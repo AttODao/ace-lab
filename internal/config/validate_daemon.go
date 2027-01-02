@@ -161,89 +161,6 @@ func validateOwnerProfileFile(path string) error {
 	return nil
 }
 
-// ExpandHomePrefix expands a leading "~/" prefix using os.UserHomeDir().
-// Paths without a leading "~/" are returned unchanged.
-// Fails closed if "~/" has no subpath or if os.UserHomeDir() cannot resolve an absolute home directory.
-func ExpandHomePrefix(raw string) (string, error) {
-	if !strings.HasPrefix(raw, "~/") {
-		return raw, nil
-	}
-	rest := raw[2:]
-	if strings.TrimLeft(rest, "/") == "" {
-		return "", fmt.Errorf("path %q must include a file path after ~/", raw)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	home = strings.TrimSpace(home)
-	if home == "" || !filepath.IsAbs(home) {
-		return "", fmt.Errorf("resolved home directory %q is not an absolute path", home)
-	}
-	return filepath.Join(home, rest), nil
-}
-
-// MaxWebhookSecretFileBytes is the maximum permitted size of an inbound webhook secret file.
-const MaxWebhookSecretFileBytes = 64 * 1024
-
-// validateWebhookSecretFile requires an optional webhook secret file to be a clean file path
-// (absolute or ~/; inline secrets are forbidden) and, when present on disk, a regular non-symlink
-// file no larger than MaxWebhookSecretFileBytes.
-func validateWebhookSecretFile(field, raw string) error {
-	if raw == "" {
-		return nil
-	}
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fmt.Errorf("%w: %s must not be whitespace-only", ErrInvalidConfig, field)
-	}
-	if trimmed != raw {
-		return fmt.Errorf("%w: %s must not have leading or trailing whitespace", ErrInvalidConfig, field)
-	}
-	for _, r := range raw {
-		if r == 0 || unicode.IsControl(r) {
-			return fmt.Errorf("%w: %s must not contain NUL or control characters", ErrInvalidConfig, field)
-		}
-	}
-	if !filepath.IsAbs(trimmed) && !strings.HasPrefix(trimmed, "~/") {
-		return fmt.Errorf("%w: %s %q must be an absolute or ~/ file path (inline secrets are forbidden)", ErrInvalidConfig, field, raw)
-	}
-	resolved, err := ExpandHomePrefix(trimmed)
-	if err != nil {
-		return fmt.Errorf("%w: %s %q failed to resolve home directory: %v", ErrInvalidConfig, field, raw, err)
-	}
-	info, err := os.Lstat(resolved)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: %s %q must not be a symlink", ErrInvalidConfig, field, raw)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s %q must be a regular file", ErrInvalidConfig, field, raw)
-		}
-		if info.Size() > MaxWebhookSecretFileBytes {
-			return fmt.Errorf("%w: %s %q exceeds maximum size of %d bytes", ErrInvalidConfig, field, raw, MaxWebhookSecretFileBytes)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: %s %q stat failed: %v", ErrInvalidConfig, field, raw, err)
-	}
-	return nil
-}
-
-func validateWebhookReproCommand(field, raw string) error {
-	if raw == "" {
-		return nil
-	}
-	if strings.TrimSpace(raw) == "" {
-		return fmt.Errorf("%w: %s must not be whitespace-only", ErrInvalidConfig, field)
-	}
-	for _, r := range raw {
-		if r == 0 || unicode.IsControl(r) {
-			return fmt.Errorf("%w: %s must not contain NUL or control characters", ErrInvalidConfig, field)
-		}
-	}
-	return nil
-}
-
 func isLoopbackListenAddr(listenAddr string) bool {
 	trimmed := strings.TrimSpace(listenAddr)
 	if trimmed == "" {
@@ -606,29 +523,8 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 			return fmt.Errorf("%w: trusted_proxies[%d]: %v", ErrInvalidConfig, i, err)
 		}
 	}
-	if err := validateWebhookSecretFile("forgejo_webhook_secret_file", cfg.ForgejoWebhookSecretFile); err != nil {
-		return err
-	}
-	if err := validateWebhookSecretFile("github_webhook_secret_file", cfg.GitHubWebhookSecretFile); err != nil {
-		return err
-	}
-	if err := validateWebhookSecretFile("gitlab_webhook_secret_file", cfg.GitLabWebhookSecretFile); err != nil {
-		return err
-	}
-	if err := validateWebhookSecretFile("generic_webhook_secret_file", cfg.GenericWebhookSecretFile); err != nil {
-		return err
-	}
 	if len(cfg.ForgejoReproCommand) > 0 && strings.TrimSpace(cfg.ForgejoReproCommand[0]) == "" {
 		return fmt.Errorf("%w: forgejo_repro_command[0] must be non-empty", ErrInvalidConfig)
-	}
-	if err := validateWebhookReproCommand("github_repro_command", cfg.GitHubReproCommand); err != nil {
-		return err
-	}
-	if err := validateWebhookReproCommand("gitlab_repro_command", cfg.GitLabReproCommand); err != nil {
-		return err
-	}
-	if err := validateWebhookReproCommand("generic_repro_command", cfg.GenericReproCommand); err != nil {
-		return err
 	}
 
 	for _, g := range cfg.Approvals.DenyGlobs {

@@ -114,65 +114,9 @@ type ParentContextProvider interface {
 }
 
 // SwarmReviewPolicyProvider resolves the effective plan/implementation Swarm review
-// round policy for a session ID and optional target project ID. It is injected by higher
-// layers so internal/mcp never imports internal/server or internal/db for settings resolution.
-type SwarmReviewPolicyProvider func(sessionID, targetProjectID string) config.SwarmReviewPolicy
-
-// PlanScopeState tracks per-scope planning/exploration Swarm review rounds and credits.
-type PlanScopeState struct {
-	Gen                 int
-	LastRunGen          int
-	RunID               string
-	Kind                string
-	FromAskPlan         bool
-	Consumed            bool
-	CarriedOnce         bool
-	RoundsCompleted     int
-	LastActionableCount int
-	Clean               bool
-	PendingConsumeCount int
-	InFlightRunIDs      map[string]bool
-	ConsumedRunIDs      map[string]bool
-}
-
-// ReviewScopeState tracks per-scope implementation review Swarm rounds and credits.
-type ReviewScopeState struct {
-	Gen                 int
-	RunID               string
-	ProjectID           string
-	Consumed            bool
-	CarriedOnce         bool
-	RoundsCompleted     int
-	LastActionableCount int
-	Clean               bool
-	WorktreePath        string
-	FlowRunID           string
-	InFlightRunIDs      map[string]bool
-	ConsumedRunIDs      map[string]bool
-}
-
-// FlowScopeState tracks per-Flow run scoping metadata, per-target same-turn plan
-// authorizations, and policy-validated agent targets. ProjectID and AgentFlowGen are
-// metadata/summary fields only and are NEVER used for per-target authorization.
-type FlowScopeState struct {
-	RunID             string
-	ProjectID         string
-	AgentFlowGen      int
-	HasLaunchedAgent  bool
-	AuthorizedTargets map[string]int
-	RepoPaths         map[string]bool
-	WorktreePaths     map[string]bool
-	ActiveTargetPaths map[string]bool
-}
-
-// SwarmRunScopeBinding binds a launched Swarm run ID to its deterministic structural scope.
-type SwarmRunScopeBinding struct {
-	Phase        string // "plan" | "impl"
-	ScopeKey     string
-	ProjectID    string
-	WorktreePath string
-	FlowRunID    string
-}
+// round policy for a session ID. It is injected by higher layers so internal/mcp never
+// imports internal/server or internal/db for settings resolution.
+type SwarmReviewPolicyProvider func(sessionID string) config.SwarmReviewPolicy
 
 // SessionState holds mutable per-session MCP runtime state guarded by a mutex.
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
@@ -187,8 +131,6 @@ type SessionState struct {
 	PlanRecorded          bool
 	EditedFiles           map[string]bool
 	IsFlowWorker          bool
-	FlowRunID             string
-	FlowNodeID            string
 	IsSwarmWorker         bool
 	IsSideSession         bool
 	ParentSessionID       string
@@ -214,30 +156,54 @@ type SessionState struct {
 	// TurnGen is the monotonic per-turn generation counter (always >= 1 once registered).
 	// Flow launches require a plan/explore/review swarm credit issued in the current generation.
 	TurnGen int
-	// RewindEpoch increments on every ResetSessionAfterRewind so concurrent StartRun /
-	// WaitRun / Flow mutation calls started before a rewind cannot leak credits or mutate
-	// post-rewind scopes after the rewind commits.
-	RewindEpoch uint64
 	// LastTurnSeq is the last TurnSeq applied by AdvanceTurnWithMode; 0 when unknown.
 	LastTurnSeq int
-	// PlanScopes tracks per-scope planning/exploration Swarm review rounds and credits.
-	PlanScopes map[string]*PlanScopeState
-	// ReviewScopes tracks per-scope implementation review Swarm rounds and credits.
-	ReviewScopes map[string]*ReviewScopeState
-	// FlowScopes tracks per-Flow-run agent launch generations, paths, and target_paths.
-	FlowScopes map[string]*FlowScopeState
-	// SwarmRunScopes maps Swarm run IDs to their server-derived structural scope bindings.
-	SwarmRunScopes map[string]SwarmRunScopeBinding
-	// PendingSwarmStarts tracks pre-StartRun concurrency reservations keyed by
-	// "plan|<scopeKey>" or "impl|<scopeKey>" -> set of unique pending tokens, kept strictly
-	// separate from committed PlanScopes/ReviewScopes so failed starts never leave ghost scopes.
-	PendingSwarmStarts map[string]map[string]bool
-	// CreditedSwarmRunIDs records every run ID that already granted or revoked a plan/review
-	// credit this session so a later ace_swarm_wait cannot replay it across scopes or after rewind.
+	// PlanSwarmGen is the TurnGen of the last plan/explore swarm credit issued this session.
+	PlanSwarmGen int
+	// PlanSwarmKind is "plan" or "explore" for the swarm recorded in PlanSwarmGen.
+	PlanSwarmKind string
+	// PlanSwarmFromAskPlan records that PlanSwarmGen came from an ask_plan-mode swarm.
+	PlanSwarmFromAskPlan bool
+	// PlanSwarmConsumed records that a kind="agent" flow launch already used PlanSwarmGen.
+	PlanSwarmConsumed bool
+	// PlanSwarmCarriedOnce prevents infinite act->act carry-forward of PlanSwarmGen.
+	PlanSwarmCarriedOnce bool
+	// PlanSwarmRunID is the run ID of the swarm that issued PlanSwarmGen.
+	PlanSwarmRunID string
+	// PlanSwarmRoundsCompleted counts terminal plan/explore swarm rounds booked this turn.
+	PlanSwarmRoundsCompleted int
+	// PlanSwarmLastActionableCount is the actionable finding count from the last terminal
+	// plan/explore swarm digest, or -1 when unknown.
+	PlanSwarmLastActionableCount int
+	// PlanSwarmClean records that the last terminal plan/explore round had 0 actionable findings.
+	PlanSwarmClean bool
+	// ReviewSwarmGen is the TurnGen of the last review/final_review swarm credit issued this session.
+	ReviewSwarmGen int
+	// ReviewSwarmRunID is the run ID of the swarm that issued ReviewSwarmGen.
+	ReviewSwarmRunID string
+	// ReviewSwarmRoundsCompleted counts terminal review/final_review swarm rounds booked this turn.
+	ReviewSwarmRoundsCompleted int
+	// ReviewSwarmLastActionableCount is the actionable finding count from the last terminal
+	// review swarm digest, or -1 when unknown.
+	ReviewSwarmLastActionableCount int
+	// ReviewSwarmClean records that the last terminal review round had 0 actionable findings.
+	ReviewSwarmClean bool
+	// CreditedSwarmRunIDs records every run ID that already granted a plan/review credit
+	// this session so a later ace_swarm_wait cannot replay it for a second credit.
 	CreditedSwarmRunIDs map[string]bool
-	toolFailCounts      map[string]int
-	failedTools         map[string]bool
-	recoveredTools      map[string]bool
+	// ReviewSwarmConsumed records that a kind="agent" add_nodes wave already used ReviewSwarmGen.
+	ReviewSwarmConsumed bool
+	// ReviewSwarmCarriedOnce prevents infinite carry-forward of ReviewSwarmGen.
+	ReviewSwarmCarriedOnce bool
+	// ActiveFlowTargetPaths records every canonical file path declared as target_paths by a
+	// kind="agent" node of the active flow run (never EditedFiles, and reset whenever a new
+	// ace_flow_create run starts); a bounded follow-up wave may only re-touch these paths.
+	ActiveFlowTargetPaths map[string]bool
+	// AgentFlowGen is the TurnGen of the last kind="agent" flow launch in this session.
+	AgentFlowGen   int
+	toolFailCounts map[string]int
+	failedTools    map[string]bool
+	recoveredTools map[string]bool
 }
 
 // ensureTurnGenLocked defensively initializes TurnGen to >= 1. Callers must hold st.mu.
@@ -246,28 +212,6 @@ func (st *SessionState) ensureTurnGenLocked() int {
 		st.TurnGen = 1
 	}
 	return st.TurnGen
-}
-
-// ensureScopesLocked defensively initializes per-scope maps on SessionState. Callers must hold st.mu.
-func (st *SessionState) ensureScopesLocked() {
-	if st.PlanScopes == nil {
-		st.PlanScopes = make(map[string]*PlanScopeState)
-	}
-	if st.ReviewScopes == nil {
-		st.ReviewScopes = make(map[string]*ReviewScopeState)
-	}
-	if st.FlowScopes == nil {
-		st.FlowScopes = make(map[string]*FlowScopeState)
-	}
-	if st.SwarmRunScopes == nil {
-		st.SwarmRunScopes = make(map[string]SwarmRunScopeBinding)
-	}
-	if st.PendingSwarmStarts == nil {
-		st.PendingSwarmStarts = make(map[string]map[string]bool)
-	}
-	if st.CreditedSwarmRunIDs == nil {
-		st.CreditedSwarmRunIDs = make(map[string]bool)
-	}
 }
 
 func (st *SessionState) visibilityContext() ToolVisibilityContext {
@@ -361,20 +305,6 @@ func WithParentContextProvider(p ParentContextProvider) Option {
 		}
 		s.parentContext = p
 		if err := s.registerParentContextTool(); err != nil {
-			s.extraToolErrs = append(s.extraToolErrs, err)
-		}
-	}
-}
-
-// WithPeerMailboxProvider wires the PeerMailboxProvider implementation and
-// registers ace_peer_send and ace_peer_inbox for authenticated Flow workers.
-func WithPeerMailboxProvider(p PeerMailboxProvider) Option {
-	return func(s *Server) {
-		if p == nil {
-			return
-		}
-		s.peerMailbox = p
-		if err := s.registerPeerMailboxTools(); err != nil {
 			s.extraToolErrs = append(s.extraToolErrs, err)
 		}
 	}
@@ -629,7 +559,6 @@ type Server struct {
 	swarm               SwarmController
 	admin               WorkspaceAdminController
 	parentContext       ParentContextProvider
-	peerMailbox         PeerMailboxProvider
 	events              EventPublisher
 	knowledgeOpts       knowledge.LinterOptions
 	knowledgeDir        string
@@ -830,31 +759,6 @@ func (s *Server) parentContextProvider() ParentContextProvider {
 	return p
 }
 
-// SetPeerMailboxProvider attaches a PeerMailboxProvider after Server construction
-// and registers ace_peer_send and ace_peer_inbox idempotently.
-func (s *Server) SetPeerMailboxProvider(p PeerMailboxProvider) error {
-	if s == nil {
-		return errors.New("mcp: nil server")
-	}
-	if p == nil {
-		return errors.New("mcp: peer mailbox provider is required")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.peerMailbox = p
-	return s.registerPeerMailboxTools()
-}
-
-func (s *Server) peerMailboxProvider() PeerMailboxProvider {
-	if s == nil {
-		return nil
-	}
-	s.mu.RLock()
-	p := s.peerMailbox
-	s.mu.RUnlock()
-	return p
-}
-
 func (s *Server) registerParentContextTool() error {
 	if _, exists := s.registry.Lookup("ace_parent_context"); exists {
 		return nil
@@ -1041,7 +945,9 @@ func (s *Server) RegisterSession(sessionID, token string, state *SessionState) e
 	if state.recoveredTools == nil {
 		state.recoveredTools = make(map[string]bool)
 	}
-	state.ensureScopesLocked()
+	if state.CreditedSwarmRunIDs == nil {
+		state.CreditedSwarmRunIDs = make(map[string]bool)
+	}
 	state.ensureTurnGenLocked()
 	if state.TurnSeq > 0 {
 		state.LastTurnSeq = state.TurnSeq
@@ -1100,9 +1006,8 @@ func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionCo
 }
 
 // resolveSwarmReviewPolicy returns the effective plan/implementation Swarm review round
-// policy for sessionID and optional targetProjectID, defaulting to config defaults when
-// no provider is configured.
-func (s *Server) resolveSwarmReviewPolicy(sessionID, targetProjectID string) config.SwarmReviewPolicy {
+// policy for sessionID, defaulting to config defaults when no provider is configured.
+func (s *Server) resolveSwarmReviewPolicy(sessionID string) config.SwarmReviewPolicy {
 	def := config.SwarmReviewPolicy{
 		PlanRounds: config.DefaultPlanSwarmReviewRounds,
 		ImplRounds: config.DefaultImplSwarmReviewRounds,
@@ -1113,7 +1018,7 @@ func (s *Server) resolveSwarmReviewPolicy(sessionID, targetProjectID string) con
 	if fn == nil {
 		return def
 	}
-	pol := fn(strings.TrimSpace(sessionID), strings.TrimSpace(targetProjectID))
+	pol := fn(strings.TrimSpace(sessionID))
 	if !config.IsValidSwarmReviewRounds(pol.PlanRounds) {
 		pol.PlanRounds = def.PlanRounds
 	}
@@ -1128,11 +1033,11 @@ func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	return s.AdvanceTurnWithMode(sessionID, turnSeq, "")
 }
 
-// AdvanceTurnWithMode bumps the per-turn generation, applies per-scope plan/review swarm
-// carry-forward rules, prunes expired scope entries, and resets per-turn plan-gate and
-// tool-failure tracking state. newMode is the mode the new turn enters with ("" falls back
-// to the session policy mode). Duplicate calls for the same positive turnSeq are idempotent:
-// they never bump TurnGen or drop unused plan/review/flow generation credits.
+// AdvanceTurnWithMode bumps the per-turn generation, applies the plan/review swarm
+// carry-forward rules, and resets per-turn plan-gate and tool-failure tracking state.
+// newMode is the mode the new turn enters with ("" falls back to the session policy mode).
+// Duplicate calls for the same positive turnSeq are idempotent: they never bump TurnGen
+// or drop unused plan/review/flow generation credits.
 func (s *Server) AdvanceTurnWithMode(sessionID string, turnSeq int, newMode string) bool {
 	rs := s.lookup(sessionID)
 	if rs == nil {
@@ -1147,93 +1052,41 @@ func (s *Server) AdvanceTurnWithMode(sessionID string, turnSeq int, newMode stri
 	if turnSeq > 0 && turnSeq == rs.state.LastTurnSeq {
 		return true
 	}
-	rs.state.ensureScopesLocked()
 	prevGen := rs.state.ensureTurnGenLocked()
 	rs.state.TurnGen = prevGen + 1
 	if turnSeq > 0 {
 		rs.state.LastTurnSeq = turnSeq
 	}
-	// Carry forward unused per-scope plan/review swarm credits so the new turn never forces
-	// a duplicate swarm, while pruning expired/consumed scopes so maps stay bounded.
-	for key, ps := range rs.state.PlanScopes {
-		if ps == nil {
-			delete(rs.state.PlanScopes, key)
-			continue
+	// Carry forward unused plan/review swarm credits so the new turn never forces a
+	// duplicate swarm, while still expiring stale credits after one act->act hop.
+	carriedAskPlanState := false
+	if rs.state.PlanSwarmGen > 0 && !rs.state.PlanSwarmConsumed && rs.state.PlanSwarmFromAskPlan {
+		rs.state.PlanSwarmGen = rs.state.TurnGen
+		carriedAskPlanState = true
+		if effectiveNewMode == "act" {
+			// The ask_plan credit survives the ask_plan->act crossing but must not hop a
+			// second time, so mark it already carried and drop the ask_plan marker.
+			rs.state.PlanSwarmFromAskPlan = false
+			rs.state.PlanSwarmCarriedOnce = true
 		}
-		if ps.Gen > 0 && !ps.Consumed && ps.FromAskPlan {
-			// Carry forward ps.Gen without bumping ps.LastRunGen so ask_plan turn 2+
-			// is never locked out of running a new plan/explore swarm while still
-			// preserving carried-forward credit for ace_flow_create.
-			ps.Gen = rs.state.TurnGen
-			if effectiveNewMode == "act" {
-				// The ask_plan credit survives the ask_plan->act crossing once, preserving
-				// RoundsCompleted/Clean/LastActionableCount/InFlightRunIDs, and must not hop a second time.
-				ps.FromAskPlan = false
-				ps.CarriedOnce = true
-			}
-			continue
-		}
-		if ps.Gen == prevGen && !ps.Consumed && (ps.Kind == "plan" || ps.Kind == "explore") && !ps.CarriedOnce {
-			// 1-hop act->act carry-forward preserves RoundsCompleted, LastActionableCount,
-			// Clean, and active InFlightRunIDs without bumping ps.LastRunGen so plan_rounds > 1
-			// and -1 carried credits still satisfy planScopeSatisfies while allowing a fresh
-			// plan/explore swarm in the next turn.
-			ps.Gen = rs.state.TurnGen
-			ps.CarriedOnce = true
-			continue
-		}
-		if len(ps.InFlightRunIDs) > 0 || ps.PendingConsumeCount > 0 {
-			// Credit expired or consumed, but active in-flight swarms or a pending flow
-			// consumption latch remain on this scope: retain InFlightRunIDs and ConsumedRunIDs
-			// intact with Gen=0 so it cannot unlock new flow creation while still capping round budgets.
-			ps.Gen = 0
-			ps.LastRunGen = 0
-			ps.RunID = ""
-			ps.Kind = ""
-			ps.FromAskPlan = false
-			ps.CarriedOnce = false
-			ps.RoundsCompleted = 0
-			ps.LastActionableCount = -1
-			ps.Clean = false
-			continue
-		}
-		delete(rs.state.PlanScopes, key)
+	} else if rs.state.PlanSwarmGen == prevGen && !rs.state.PlanSwarmConsumed &&
+		(rs.state.PlanSwarmKind == "plan" || rs.state.PlanSwarmKind == "explore") &&
+		!rs.state.PlanSwarmCarriedOnce {
+		rs.state.PlanSwarmGen = rs.state.TurnGen
+		rs.state.PlanSwarmCarriedOnce = true
 	}
-	for key, rev := range rs.state.ReviewScopes {
-		if rev == nil {
-			delete(rs.state.ReviewScopes, key)
-			continue
-		}
-		if rev.Gen == prevGen && !rev.Consumed && !rev.CarriedOnce {
-			rev.Gen = rs.state.TurnGen
-			rev.CarriedOnce = true
-			rev.RoundsCompleted = 0
-			rev.LastActionableCount = -1
-			rev.Clean = false
-			// Preserve rev.InFlightRunIDs so in-flight wait=false swarms crossing a turn
-			// boundary continue counting against configured_max_rounds.
-			continue
-		}
-		if len(rev.InFlightRunIDs) > 0 {
-			rev.Gen = 0
-			rev.RunID = ""
-			rev.CarriedOnce = false
-			rev.RoundsCompleted = 0
-			rev.LastActionableCount = -1
-			rev.Clean = false
-			continue
-		}
-		delete(rs.state.ReviewScopes, key)
+	if rs.state.ReviewSwarmGen == prevGen && !rs.state.ReviewSwarmConsumed && !rs.state.ReviewSwarmCarriedOnce {
+		rs.state.ReviewSwarmGen = rs.state.TurnGen
+		rs.state.ReviewSwarmCarriedOnce = true
 	}
-	// Prune already-burned SwarmRunScopes so bindings never grow unbounded across turns,
-	// while keeping in-flight unburned bindings intact for cross-turn ace_swarm_wait promotion.
-	for runID := range rs.state.SwarmRunScopes {
-		if rs.state.CreditedSwarmRunIDs[runID] {
-			delete(rs.state.SwarmRunScopes, runID)
-		}
+	if !carriedAskPlanState {
+		rs.state.PlanSwarmRoundsCompleted = 0
+		rs.state.PlanSwarmLastActionableCount = -1
+		rs.state.PlanSwarmClean = false
 	}
-	// FlowScopes (including ActiveTargetPaths) are preserved across turns; AuthorizedTargets
-	// and AgentFlowGen naturally stop matching the bumped TurnGen.
+	rs.state.ReviewSwarmRoundsCompleted = 0
+	rs.state.ReviewSwarmLastActionableCount = -1
+	rs.state.ReviewSwarmClean = false
 	rs.state.TurnSeq = turnSeq
 	rs.state.PlanRecorded = false
 	rs.state.ToolStepsUsed = 0
@@ -1261,36 +1114,6 @@ func (s *Server) ResetSessionAfterRewind(sessionID string, newTurnSeq int) bool 
 	}
 	rs.state.mu.Lock()
 	defer rs.state.mu.Unlock()
-	rs.state.RewindEpoch++
-	// Burn ALL bound, active, and in-flight run IDs before clearing scope maps so no
-	// pre-rewind wait=false run can later promote via ace_swarm_wait after rewind.
-	for runID := range rs.state.SwarmRunScopes {
-		burnSwarmRunIDLocked(rs.state, runID)
-	}
-	for _, ps := range rs.state.PlanScopes {
-		if ps == nil {
-			continue
-		}
-		burnSwarmRunIDLocked(rs.state, ps.RunID)
-		for runID := range ps.InFlightRunIDs {
-			burnSwarmRunIDLocked(rs.state, runID)
-		}
-		for runID := range ps.ConsumedRunIDs {
-			burnSwarmRunIDLocked(rs.state, runID)
-		}
-	}
-	for _, rev := range rs.state.ReviewScopes {
-		if rev == nil {
-			continue
-		}
-		burnSwarmRunIDLocked(rs.state, rev.RunID)
-		for runID := range rev.InFlightRunIDs {
-			burnSwarmRunIDLocked(rs.state, runID)
-		}
-		for runID := range rev.ConsumedRunIDs {
-			burnSwarmRunIDLocked(rs.state, runID)
-		}
-	}
 	rs.state.TurnGen = rs.state.ensureTurnGenLocked() + 1
 	rs.state.TurnSeq = newTurnSeq
 	if newTurnSeq > 0 {
@@ -1298,11 +1121,24 @@ func (s *Server) ResetSessionAfterRewind(sessionID string, newTurnSeq int) bool 
 	} else {
 		rs.state.LastTurnSeq = 0
 	}
-	rs.state.PlanScopes = make(map[string]*PlanScopeState)
-	rs.state.ReviewScopes = make(map[string]*ReviewScopeState)
-	rs.state.FlowScopes = make(map[string]*FlowScopeState)
-	rs.state.SwarmRunScopes = make(map[string]SwarmRunScopeBinding)
-	rs.state.PendingSwarmStarts = make(map[string]map[string]bool)
+	rs.state.PlanSwarmGen = 0
+	rs.state.PlanSwarmRunID = ""
+	rs.state.PlanSwarmKind = ""
+	rs.state.PlanSwarmFromAskPlan = false
+	rs.state.PlanSwarmConsumed = false
+	rs.state.PlanSwarmCarriedOnce = false
+	rs.state.PlanSwarmRoundsCompleted = 0
+	rs.state.PlanSwarmLastActionableCount = -1
+	rs.state.PlanSwarmClean = false
+	rs.state.ReviewSwarmGen = 0
+	rs.state.ReviewSwarmRunID = ""
+	rs.state.ReviewSwarmConsumed = false
+	rs.state.ReviewSwarmCarriedOnce = false
+	rs.state.ReviewSwarmRoundsCompleted = 0
+	rs.state.ReviewSwarmLastActionableCount = -1
+	rs.state.ReviewSwarmClean = false
+	rs.state.AgentFlowGen = 0
+	rs.state.ActiveFlowTargetPaths = make(map[string]bool)
 	rs.state.PlanRecorded = false
 	rs.state.EditedFiles = make(map[string]bool)
 	rs.state.ToolStepsUsed = 0

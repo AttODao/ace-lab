@@ -7,18 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
-	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/policy"
 )
-
-var swarmPendingSeq atomic.Uint64
 
 const (
 	// DefaultSwarmWaitTimeoutSec is the default wait duration for ace_swarm_start when wait=true.
@@ -161,7 +156,6 @@ type SwarmMemberInfo struct {
 // accounting after a terminal plan/explore or review swarm has been booked.
 type SwarmReviewRoundStatus struct {
 	Phase               string `json:"phase"`
-	ScopeKey            string `json:"scope_key,omitempty"`
 	ConfiguredMaxRounds int    `json:"configured_max_rounds"`
 	RoundCompleted      int    `json:"round_completed"`
 	ActionableFindings  int    `json:"actionable_findings"`
@@ -205,7 +199,6 @@ type SwarmRunSummary struct {
 	ID                string  `json:"id"`
 	OriginSessionID   *string `json:"origin_session_id,omitempty"`
 	PrimaryProjectID  *string `json:"primary_project_id,omitempty"`
-	WorktreePath      string  `json:"worktree_path,omitempty"`
 	Kind              string  `json:"kind"`
 	Preset            string  `json:"preset,omitempty"`
 	IsolationMode     string  `json:"isolation_mode"`
@@ -617,355 +610,129 @@ func countActionableDigestFindings(raw json.RawMessage) (count int, known bool) 
 	return 0, true
 }
 
-// pathHasDirPrefix reports whether canonPath is equal to dirPrefix or strictly inside it
-// on a path-separator boundary (avoiding sibling prefix collisions like /tmp/wt vs /tmp/wt2).
-func pathHasDirPrefix(canonPath, dirPrefix string) bool {
-	p := filepath.Clean(strings.TrimSpace(canonPath))
-	d := filepath.Clean(strings.TrimSpace(dirPrefix))
-	if p == "" || p == "." || d == "" || d == "." {
-		return false
-	}
-	if p == d {
-		return true
-	}
-	if d == string(filepath.Separator) {
-		return strings.HasPrefix(p, d)
-	}
-	return strings.HasPrefix(p, d+string(filepath.Separator))
-}
-
-func (s *Server) canonicalizeScopePath(baseDir, raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if s.policy != nil {
-		if canon, err := s.policy.ResolveCanonicalPath(baseDir, raw); err == nil && strings.TrimSpace(canon) != "" {
-			return filepath.Clean(canon)
-		}
-	}
-	if !filepath.IsAbs(raw) && strings.TrimSpace(baseDir) != "" {
-		raw = filepath.Join(baseDir, raw)
-	}
-	if resolved, err := filepath.EvalSymlinks(raw); err == nil && strings.TrimSpace(resolved) != "" {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(raw)
-}
-
-// resolveGitWorktreeRoot walks upward from canonPath until it finds a ".git" directory or
-// gitdir file and returns the enclosing Git worktree top-level root. If canonPath is not
-// inside a Git repository (such as non-git temporary directories in unit tests), it returns
-// filepath.Clean(canonPath) unchanged.
-func resolveGitWorktreeRoot(canonPath string) string {
-	clean := filepath.Clean(strings.TrimSpace(canonPath))
-	if clean == "" || clean == "." {
-		return ""
-	}
-	cur := clean
-	if st, err := os.Stat(cur); err == nil && !st.IsDir() {
-		cur = filepath.Dir(cur)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
-			return cur
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return clean
-		}
-		cur = parent
-	}
-}
-
-func (s *Server) resolveProjectRootPath(ctx context.Context, pctx policy.SessionContext, projectID string) string {
-	pid := strings.TrimSpace(projectID)
-	rawRoot := ""
-	if pid != "" && s.db != nil && s.db.Reader() != nil {
-		var rp string
-		if err := s.db.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, pid).Scan(&rp); err == nil {
-			rawRoot = strings.TrimSpace(rp)
-		}
-	}
-	isCallerPrimary := pid == "" || (pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) == pid)
-	if rawRoot == "" && isCallerPrimary {
-		rawRoot = strings.TrimSpace(pctx.WorktreePath)
-	}
-	return resolveGitWorktreeRoot(s.canonicalizeScopePath("", rawRoot))
-}
-
-// projectScopedPolicyContext builds a policy.SessionContext strictly bound to a single
-// target project's own root and managed worktrees (<DataDir>/worktrees/<targetProjectID>/...)
-// by clearing LinkedProjectPaths so a caller cannot pair project A with project B's paths.
-func projectScopedPolicyContext(pctx policy.SessionContext, targetProjectID, targetProjectRoot string) policy.SessionContext {
-	scoped := pctx
-	scoped.WorktreePath = strings.TrimSpace(targetProjectRoot)
-	scoped.LinkedProjectPaths = nil
-	pid := strings.TrimSpace(targetProjectID)
-	if pid != "" {
-		scoped.PrimaryProjectID = &pid
-	} else {
-		scoped.PrimaryProjectID = nil
-	}
-	return scoped
-}
-
-func buildPlanScopeKey(targetProjectID, canonWorktree, canonProjectRoot string) string {
-	proj := strings.TrimSpace(targetProjectID)
-	wt := resolveGitWorktreeRoot(canonWorktree)
-	root := resolveGitWorktreeRoot(canonProjectRoot)
-	if wt != "" && wt != root {
-		return "plan:" + proj + ":" + wt
-	}
-	return "plan:" + proj
-}
-
-func buildWorktreeReviewScopeKey(targetProjectID, canonWorktree string) string {
-	proj := strings.TrimSpace(targetProjectID)
-	wt := resolveGitWorktreeRoot(canonWorktree)
-	if wt != "" {
-		return "wt:" + proj + ":" + wt
-	}
-	return "wt:" + proj
-}
-
-type reviewFlowCandidate struct {
-	runID         string
-	cancelled     bool
-	projectIDs    map[string]bool
-	worktreePaths map[string]bool
-	repoPaths     map[string]bool
-}
-
-// resolveReviewScopeKey deterministically derives the server-side review scope key for
-// (sessionID, targetProjectID, canonWorktree, canonProjectRoot). It unifies all Flow
-// fix-wave worktrees and uniquely-owned Flow integration worktrees under "flow:<proj>:<id>"
-// while keeping distinct Flows, distinct manual worktrees, and distinct projects isolated.
-func (s *Server) resolveReviewScopeKey(ctx context.Context, state *SessionState, sessionID, targetProjectID, canonWorktree, canonProjectRoot string) (string, string) {
-	proj := strings.TrimSpace(targetProjectID)
-	wt := resolveGitWorktreeRoot(canonWorktree)
-	root := resolveGitWorktreeRoot(canonProjectRoot)
-
-	candidates := make(map[string]*reviewFlowCandidate)
-	ensureCand := func(rid string) *reviewFlowCandidate {
-		rid = strings.TrimSpace(rid)
-		if rid == "" {
-			return nil
-		}
-		c := candidates[rid]
-		if c == nil {
-			c = &reviewFlowCandidate{
-				runID:         rid,
-				projectIDs:    make(map[string]bool),
-				worktreePaths: make(map[string]bool),
-				repoPaths:     make(map[string]bool),
-			}
-			candidates[rid] = c
-		}
-		return c
-	}
-
-	if state != nil {
-		state.mu.Lock()
-		for rid, fs := range state.FlowScopes {
-			if fs == nil {
-				continue
-			}
-			c := ensureCand(rid)
-			if c == nil {
-				continue
-			}
-			if pid := strings.TrimSpace(fs.ProjectID); pid != "" {
-				c.projectIDs[pid] = true
-			}
-			for p := range fs.WorktreePaths {
-				if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath("", p)); cp != "" {
-					c.worktreePaths[cp] = true
-				}
-			}
-			for p := range fs.RepoPaths {
-				if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath("", p)); cp != "" {
-					c.repoPaths[cp] = true
-				}
-			}
-		}
-		state.mu.Unlock()
-	}
-
-	repoInferenceIncomplete := false
-	if fc := s.flowController(); fc != nil && strings.TrimSpace(sessionID) != "" {
-		runs, err := fc.ListRuns(ctx, false, strings.TrimSpace(sessionID))
-		if err != nil {
-			repoInferenceIncomplete = true
-		} else {
-			for _, r := range runs {
-				c := ensureCand(r.ID)
-				if c == nil {
-					continue
-				}
-				st := strings.ToLower(strings.TrimSpace(r.Status))
-				if st == "cancelled" || st == "canceled" {
-					c.cancelled = true
-				}
-				if r.PrimaryProjectID != nil {
-					if pid := strings.TrimSpace(*r.PrimaryProjectID); pid != "" {
-						c.projectIDs[pid] = true
-					}
-				}
-				if info, gerr := fc.GetRun(ctx, c.runID); gerr == nil {
-					ist := strings.ToLower(strings.TrimSpace(info.Status))
-					if ist == "cancelled" || ist == "canceled" {
-						c.cancelled = true
-					}
-					for _, n := range info.Nodes {
-						if n.ProjectID != nil {
-							if pid := strings.TrimSpace(*n.ProjectID); pid != "" {
-								c.projectIDs[pid] = true
-							}
-						}
-						if nwt := strings.TrimSpace(n.WorktreePath); nwt != "" {
-							if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath("", nwt)); cp != "" {
-								c.worktreePaths[cp] = true
-							}
-						}
-						if nrp := strings.TrimSpace(n.RepoPath); nrp != "" {
-							if cp := resolveGitWorktreeRoot(s.canonicalizeScopePath("", nrp)); cp != "" {
-								c.repoPaths[cp] = true
-							}
-						}
-					}
-				} else if !c.cancelled {
-					repoInferenceIncomplete = true
-				}
-			}
-		}
-	}
-
-	ids := make([]string, 0, len(candidates))
-	for rid := range candidates {
-		ids = append(ids, rid)
-	}
-	sort.Strings(ids)
-
-	matchesProject := func(c *reviewFlowCandidate) bool {
-		if proj == "" || len(c.projectIDs) == 0 {
-			return true
-		}
-		return c.projectIDs[proj]
-	}
-
-	// (a) Exact match on any Flow node's canonical WorktreePath OR basename starting with
-	// "<flowRunID>-", skipping cancelled runs whenever a non-cancelled run matches.
-	if wt != "" {
-		wtBase := filepath.Base(wt)
-		for _, wantCancelled := range []bool{false, true} {
-			for _, rid := range ids {
-				c := candidates[rid]
-				if c.cancelled != wantCancelled || !matchesProject(c) {
-					continue
-				}
-				if c.worktreePaths[wt] {
-					return "flow:" + proj + ":" + rid, rid
-				}
-			}
-			bestPrefix := ""
-			for _, rid := range ids {
-				c := candidates[rid]
-				if c.cancelled != wantCancelled || !matchesProject(c) {
-					continue
-				}
-				if strings.HasPrefix(wtBase, rid+"-") && len(rid) > len(bestPrefix) {
-					bestPrefix = rid
-				}
-			}
-			if bestPrefix != "" {
-				return "flow:" + proj + ":" + bestPrefix, bestPrefix
-			}
-		}
-	}
-
-	// (b) If canonWorktree != "" && canonWorktree != canonProjectRoot and EXACTLY ONE
-	// non-cancelled session Flow for targetProjectID references canonWorktree as RepoPath
-	// (skipped fail-closed whenever ListRuns or any non-cancelled GetRun failed).
-	if !repoInferenceIncomplete && wt != "" && wt != root {
-		var repoMatches []string
-		for _, rid := range ids {
-			c := candidates[rid]
-			if c.cancelled || !matchesProject(c) {
-				continue
-			}
-			if c.repoPaths[wt] {
-				repoMatches = append(repoMatches, rid)
-			}
-		}
-		if len(repoMatches) == 1 {
-			return "flow:" + proj + ":" + repoMatches[0], repoMatches[0]
-		}
-	}
-
-	// (c) Fallback to project/worktree-scoped key.
-	return buildWorktreeReviewScopeKey(proj, wt), ""
-}
-
-type swarmReservation struct {
-	phase      string // "plan" | "impl"
-	scopeKey   string
-	pendKey    string // "plan|" + scopeKey or "impl|" + scopeKey
-	flowRunID  string
-	pendingTok string
-}
-
-func cloneStringBoolMap(in map[string]bool) map[string]bool {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]bool, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
-func releasePendingSwarmStartLocked(state *SessionState, res *swarmReservation) {
-	if state == nil || res == nil || res.pendKey == "" || res.pendingTok == "" {
+// recordSwarmPlanCredit books a plan/explore/review swarm against the session's current
+// turn generation so the flow launch gate can credit implementation work in this turn.
+// Classification is strict: only an explicit plan/explore preset or kind grants an
+// implementation credit, and only review/final_review grants a review-fix credit.
+// Cross-session snapshots are rejected, only terminal statuses are accepted from
+// ace_swarm_wait ("done" or "partial_done"), and a run ID that already granted a terminal
+// credit is never replayed for a second credit.
+//
+// Fail-closed provenance: an ace_swarm_wait snapshot must carry both a run ID and an origin
+// session ID equal to the caller's session ID, so an anonymous or foreign snapshot can never
+// grant credit.
+//
+// Burn-on-terminal: CreditedSwarmRunIDs burns a run ID only once that run reached a terminal
+// status ("done"/"partial_done"). An in-flight ("running"/"queued") run stays unburned so its
+// eventual ace_swarm_wait("done"|"partial_done") promotes the credit exactly once into that
+// turn's generation and burns the run ID from then on; replaying it is impossible.
+//
+// callerSID MUST be read from state.Policy.SessionID by the caller while holding state.mu, so
+// the session ID is never read racily: this function resolves the review policy before locking
+// state.mu and then locks it exactly once for the whole read-check-write below.
+func (s *Server) recordSwarmPlanCredit(state *SessionState, callerSID string, info *SwarmRunInfo, fromWait bool) {
+	if state == nil || info == nil {
 		return
 	}
-	if m := state.PendingSwarmStarts[res.pendKey]; m != nil {
-		delete(m, res.pendingTok)
-		if len(m) == 0 {
-			delete(state.PendingSwarmStarts, res.pendKey)
-		}
-	}
-}
-
-func classifySwarmCreditPhase(info *SwarmRunInfo) (phase, planKind string) {
-	if info == nil {
-		return "", ""
-	}
+	runID := strings.TrimSpace(info.ID)
+	originSessionID := swarmRunOriginSessionID(*info)
+	status := strings.ToLower(strings.TrimSpace(info.Status))
 	kind := strings.ToLower(strings.TrimSpace(info.Kind))
 	preset := strings.ToLower(strings.TrimSpace(info.Preset))
+	terminal := status == "done" || status == "partial_done"
+	// Resolve the Swarm review round policy before taking state.mu so state.mu is locked
+	// exactly once for the whole read-check-write below (no unlock/relock window mid-update
+	// that could interleave a TurnGen bump).
+	callerSID = strings.TrimSpace(callerSID)
+	pol := s.resolveSwarmReviewPolicy(callerSID)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if fromWait {
+		if runID == "" || callerSID == "" || originSessionID == "" || originSessionID != callerSID {
+			return
+		}
+		if !terminal {
+			return
+		}
+	} else {
+		if originSessionID != "" && callerSID != "" && originSessionID != callerSID {
+			return
+		}
+		switch status {
+		case "done", "partial_done", "running", "queued":
+		default:
+			return
+		}
+	}
+	if terminal && runID != "" && state.CreditedSwarmRunIDs[runID] {
+		return
+	}
+	phase := ""
 	switch {
 	case kind == "plan" || preset == "plan":
-		return "plan", "plan"
+		state.PlanSwarmGen = state.ensureTurnGenLocked()
+		state.PlanSwarmRunID = runID
+		state.PlanSwarmKind = "plan"
+		state.PlanSwarmFromAskPlan = state.Policy.Mode == "ask_plan"
+		state.PlanSwarmConsumed = false
+		state.PlanSwarmCarriedOnce = false
+		phase = "plan"
 	case kind == "explore" || preset == "explore":
-		return "plan", "explore"
+		state.PlanSwarmGen = state.ensureTurnGenLocked()
+		state.PlanSwarmRunID = runID
+		state.PlanSwarmKind = "explore"
+		state.PlanSwarmFromAskPlan = state.Policy.Mode == "ask_plan"
+		state.PlanSwarmConsumed = false
+		state.PlanSwarmCarriedOnce = false
+		phase = "plan"
 	case kind == "review" || preset == "review" || preset == "final_review":
-		return "impl", ""
+		state.ReviewSwarmGen = state.ensureTurnGenLocked()
+		state.ReviewSwarmRunID = runID
+		state.ReviewSwarmConsumed = false
+		state.ReviewSwarmCarriedOnce = false
+		phase = "impl"
 	default:
-		return "", ""
+		return
 	}
-}
-
-func buildSwarmReviewRoundStatus(phase, scopeKey string, polRounds, completed, lastActionable int, clean bool) *SwarmReviewRoundStatus {
+	if terminal && runID != "" {
+		if state.CreditedSwarmRunIDs == nil {
+			state.CreditedSwarmRunIDs = make(map[string]bool)
+		}
+		state.CreditedSwarmRunIDs[runID] = true
+	}
+	if !terminal {
+		return
+	}
+	actionable, known := countActionableDigestFindings(info.Digest)
+	lastActionable := -1
+	if known {
+		lastActionable = actionable
+	}
+	clean := known && actionable == 0
+	var polRounds, completed int
+	if phase == "plan" {
+		state.PlanSwarmRoundsCompleted++
+		state.PlanSwarmLastActionableCount = lastActionable
+		state.PlanSwarmClean = clean
+		polRounds = pol.PlanRounds
+		completed = state.PlanSwarmRoundsCompleted
+	} else {
+		state.ReviewSwarmRoundsCompleted++
+		state.ReviewSwarmLastActionableCount = lastActionable
+		state.ReviewSwarmClean = clean
+		polRounds = pol.ImplRounds
+		completed = state.ReviewSwarmRoundsCompleted
+	}
 	statusInfo := &SwarmReviewRoundStatus{
 		Phase:               phase,
-		ScopeKey:            scopeKey,
 		ConfiguredMaxRounds: polRounds,
 		RoundCompleted:      completed,
 		ActionableFindings:  lastActionable,
 	}
 	switch {
 	case polRounds == 0:
+		// Review rounds are disabled by policy (e.g. an explore swarm under
+		// plan_swarm_review_rounds=0): never ask the caller to continue another round.
 		statusInfo.ShouldContinue = false
 		statusInfo.StopReason = "disabled"
 	case clean:
@@ -978,425 +745,13 @@ func buildSwarmReviewRoundStatus(phase, scopeKey string, polRounds, completed, l
 		statusInfo.ShouldContinue = true
 		statusInfo.StopReason = "continue_findings_remain"
 	}
-	return statusInfo
+	info.ReviewRoundStatus = statusInfo
 }
 
-// applySwarmCreditLocked updates ONLY the single bound scope (PlanScopes or ReviewScopes),
-// manages InFlightRunIDs, burns terminal run IDs in CreditedSwarmRunIDs, and populates
-// info.ReviewRoundStatus including ScopeKey. Callers MUST hold state.mu.
-func applySwarmCreditLocked(state *SessionState, pol config.SwarmReviewPolicy, binding SwarmRunScopeBinding, info *SwarmRunInfo, fromWait bool) bool {
-	if state == nil || info == nil || binding.ScopeKey == "" {
-		return false
-	}
-	phase, planKind := classifySwarmCreditPhase(info)
-	if phase == "" {
-		return false
-	}
-	state.ensureScopesLocked()
-	turnGen := state.ensureTurnGenLocked()
-	runID := strings.TrimSpace(info.ID)
-	status := strings.ToLower(strings.TrimSpace(info.Status))
-	terminal := status == "done" || status == "partial_done"
-
-	if terminal && runID != "" && state.CreditedSwarmRunIDs[runID] {
-		// Already burned: ensure any lingering in-flight/consumed entry is removed without double-counting.
-		if phase == "plan" {
-			if ps := state.PlanScopes[binding.ScopeKey]; ps != nil {
-				delete(ps.InFlightRunIDs, runID)
-				delete(ps.ConsumedRunIDs, runID)
-			}
-		} else {
-			if rs := state.ReviewScopes[binding.ScopeKey]; rs != nil {
-				delete(rs.InFlightRunIDs, runID)
-				delete(rs.ConsumedRunIDs, runID)
-			}
-		}
-		return false
-	}
-
-	binding.Phase = phase
-	binding.ProjectID = strings.TrimSpace(binding.ProjectID)
-	binding.WorktreePath = resolveGitWorktreeRoot(binding.WorktreePath)
-	binding.FlowRunID = strings.TrimSpace(binding.FlowRunID)
-
-	// Pure explore when plan_swarm_review_rounds=0 runs without booking a PlanScope budget;
-	// clear any lingering in-flight entry (dynamic toggle to 0) and report stop_reason="disabled".
-	if phase == "plan" && pol.PlanRounds == 0 {
-		if !terminal {
-			return true
-		}
-		if ps := state.PlanScopes[binding.ScopeKey]; ps != nil {
-			delete(ps.InFlightRunIDs, runID)
-			delete(ps.ConsumedRunIDs, runID)
-		}
-		burnSwarmRunIDLocked(state, runID)
-		actionable, known := countActionableDigestFindings(info.Digest)
-		lastActionable := -1
-		if known {
-			lastActionable = actionable
-		}
-		info.ReviewRoundStatus = buildSwarmReviewRoundStatus("plan", binding.ScopeKey, 0, 1, lastActionable, false)
-		return true
-	}
-
-	if phase == "plan" {
-		ps := state.PlanScopes[binding.ScopeKey]
-		// Pre-consume wait=false plan swarm completing via ace_swarm_wait: release its
-		// InFlightRunIDs slot and burn runID WITHOUT resurrecting Consumed=false or
-		// clobbering any newer planning cycle on this scope.
-		if fromWait && terminal && ps != nil && runID != "" && ps.ConsumedRunIDs[runID] {
-			delete(ps.InFlightRunIDs, runID)
-			delete(ps.ConsumedRunIDs, runID)
-			burnSwarmRunIDLocked(state, runID)
-			actionable, known := countActionableDigestFindings(info.Digest)
-			lastActionable := -1
-			if known {
-				lastActionable = actionable
-			}
-			clean := known && actionable == 0
-			completed := ps.RoundsCompleted
-			if completed < 1 {
-				completed = 1
-			}
-			info.ReviewRoundStatus = buildSwarmReviewRoundStatus("plan", binding.ScopeKey, pol.PlanRounds, completed, lastActionable, clean)
-			return true
-		}
-
-		promotingSameRun := fromWait && ps != nil && ps.Gen == turnGen && !ps.Consumed &&
-			runID != "" && (ps.RunID == runID || ps.InFlightRunIDs[runID])
-		carriedCycleComplete := ps != nil && ps.Gen == turnGen && !ps.Consumed &&
-			ps.LastRunGen != turnGen && (ps.Clean || (pol.PlanRounds > 0 && ps.RoundsCompleted >= pol.PlanRounds))
-
-		if ps == nil {
-			ps = &PlanScopeState{
-				Gen:                 turnGen,
-				LastRunGen:          turnGen,
-				LastActionableCount: -1,
-				InFlightRunIDs:      make(map[string]bool),
-				ConsumedRunIDs:      make(map[string]bool),
-			}
-			state.PlanScopes[binding.ScopeKey] = ps
-		} else if ps.Gen != turnGen || ps.Consumed || (!promotingSameRun && carriedCycleComplete) {
-			// Starting a fresh turn, a new planning cycle after a consumed plan, or a new
-			// ace_swarm_start in a later turn after a completed/clean carried cycle resets
-			// all cycle fields while preserving active InFlightRunIDs and ConsumedRunIDs.
-			// An incomplete carried cycle (e.g. 1/3 findings carried ask_plan->act) keeps
-			// its accumulated RoundsCompleted when continuing with round 2+.
-			if ps.InFlightRunIDs == nil {
-				ps.InFlightRunIDs = make(map[string]bool)
-			}
-			if ps.ConsumedRunIDs == nil {
-				ps.ConsumedRunIDs = make(map[string]bool)
-			}
-			ps.Gen = turnGen
-			ps.LastRunGen = turnGen
-			ps.RunID = ""
-			ps.Kind = ""
-			ps.FromAskPlan = false
-			ps.Consumed = false
-			ps.CarriedOnce = false
-			ps.RoundsCompleted = 0
-			ps.LastActionableCount = -1
-			ps.Clean = false
-		}
-		ps.Gen = turnGen
-		ps.LastRunGen = turnGen
-		ps.RunID = runID
-		ps.Kind = planKind
-		ps.Consumed = false
-		if promotingSameRun {
-			// Preserve CarriedOnce (no 2-hop bypass via ace_swarm_wait) and keep FromAskPlan
-			// false when already carried across ask_plan -> act.
-			if !ps.CarriedOnce {
-				ps.FromAskPlan = state.Policy.Mode == "ask_plan"
-			}
-		} else {
-			ps.FromAskPlan = state.Policy.Mode == "ask_plan"
-			ps.CarriedOnce = false
-		}
-		if runID != "" {
-			state.SwarmRunScopes[runID] = binding
-			if !terminal {
-				if ps.InFlightRunIDs == nil {
-					ps.InFlightRunIDs = make(map[string]bool)
-				}
-				ps.InFlightRunIDs[runID] = true
-			} else {
-				delete(ps.InFlightRunIDs, runID)
-			}
-		}
-	} else {
-		rs := state.ReviewScopes[binding.ScopeKey]
-		// Pre-consume wait=false review swarm completing via ace_swarm_wait: count its round
-		// and Clean/ReviewRoundStatus, release InFlightRunIDs, and burn runID while keeping
-		// Consumed=true so the same review run cannot grant a second add_nodes credit.
-		if fromWait && terminal && rs != nil && runID != "" && rs.ConsumedRunIDs[runID] {
-			delete(rs.InFlightRunIDs, runID)
-			delete(rs.ConsumedRunIDs, runID)
-			burnSwarmRunIDLocked(state, runID)
-			actionable, known := countActionableDigestFindings(info.Digest)
-			lastActionable := -1
-			if known {
-				lastActionable = actionable
-			}
-			clean := known && actionable == 0
-			completed := 1
-			if rs.Gen == turnGen {
-				rs.RoundsCompleted++
-				rs.LastActionableCount = lastActionable
-				rs.Clean = clean
-				completed = rs.RoundsCompleted
-			}
-			if rs.RunID == "" || rs.RunID == runID {
-				rs.Consumed = true
-			}
-			info.ReviewRoundStatus = buildSwarmReviewRoundStatus("impl", binding.ScopeKey, pol.ImplRounds, completed, lastActionable, clean)
-			return true
-		}
-
-		promotingSameRun := fromWait && rs != nil && rs.Gen == turnGen &&
-			runID != "" && (rs.RunID == runID || rs.InFlightRunIDs[runID])
-
-		if rs == nil {
-			rs = &ReviewScopeState{
-				Gen:                 turnGen,
-				ProjectID:           binding.ProjectID,
-				LastActionableCount: -1,
-				WorktreePath:        binding.WorktreePath,
-				FlowRunID:           binding.FlowRunID,
-				InFlightRunIDs:      make(map[string]bool),
-				ConsumedRunIDs:      make(map[string]bool),
-			}
-			state.ReviewScopes[binding.ScopeKey] = rs
-		} else if rs.Gen != turnGen {
-			// Preserve any active InFlightRunIDs and ConsumedRunIDs across turns while resetting per-turn counters.
-			if rs.InFlightRunIDs == nil {
-				rs.InFlightRunIDs = make(map[string]bool)
-			}
-			if rs.ConsumedRunIDs == nil {
-				rs.ConsumedRunIDs = make(map[string]bool)
-			}
-			rs.Gen = turnGen
-			rs.RunID = ""
-			rs.Consumed = false
-			rs.CarriedOnce = false
-			rs.RoundsCompleted = 0
-			rs.LastActionableCount = -1
-			rs.Clean = false
-		}
-		rs.Gen = turnGen
-		rs.RunID = runID
-		if !promotingSameRun {
-			rs.Consumed = false
-			rs.CarriedOnce = false
-		}
-		if binding.ProjectID != "" {
-			rs.ProjectID = binding.ProjectID
-		}
-		if binding.WorktreePath != "" {
-			rs.WorktreePath = binding.WorktreePath
-		}
-		if binding.FlowRunID != "" {
-			rs.FlowRunID = binding.FlowRunID
-		}
-		if runID != "" {
-			state.SwarmRunScopes[runID] = binding
-			if !terminal {
-				if rs.InFlightRunIDs == nil {
-					rs.InFlightRunIDs = make(map[string]bool)
-				}
-				rs.InFlightRunIDs[runID] = true
-			} else {
-				delete(rs.InFlightRunIDs, runID)
-			}
-		}
-	}
-
-	if !terminal {
-		return true
-	}
-	burnSwarmRunIDLocked(state, runID)
-	actionable, known := countActionableDigestFindings(info.Digest)
-	lastActionable := -1
-	if known {
-		lastActionable = actionable
-	}
-	clean := known && actionable == 0
-	var polRounds, completed int
-	if phase == "plan" {
-		ps := state.PlanScopes[binding.ScopeKey]
-		ps.RoundsCompleted++
-		ps.LastActionableCount = lastActionable
-		ps.Clean = clean
-		polRounds = pol.PlanRounds
-		completed = ps.RoundsCompleted
-	} else {
-		rs := state.ReviewScopes[binding.ScopeKey]
-		rs.RoundsCompleted++
-		rs.LastActionableCount = lastActionable
-		rs.Clean = clean
-		polRounds = pol.ImplRounds
-		completed = rs.RoundsCompleted
-	}
-	info.ReviewRoundStatus = buildSwarmReviewRoundStatus(phase, binding.ScopeKey, polRounds, completed, lastActionable, clean)
-	return true
-}
-
-// recordSwarmPlanCreditFromStart releases any pending pre-StartRun reservation from
-// toolSwarmStart and, for allowlisted statuses only, books the launched swarm run against
-// its single derived structural scope inside the same lock acquisition.
-func (s *Server) recordSwarmPlanCreditFromStart(
-	ctx context.Context,
-	state *SessionState,
-	pctx policy.SessionContext,
-	targetProjectID, canonWorktree, canonProjectRoot string,
-	pol config.SwarmReviewPolicy,
-	resv *swarmReservation,
-	startRewindEpoch uint64,
-	info *SwarmRunInfo,
-) {
-	if state == nil || info == nil {
-		if state != nil && resv != nil {
-			state.mu.Lock()
-			releasePendingSwarmStartLocked(state, resv)
-			state.mu.Unlock()
-		}
-		return
-	}
-	callerSID := strings.TrimSpace(pctx.SessionID)
-	originSessionID := swarmRunOriginSessionID(*info)
-	status := strings.ToLower(strings.TrimSpace(info.Status))
-	credible := false
-	switch status {
-	case "done", "partial_done", "running", "queued":
-		credible = originSessionID == "" || callerSID == "" || originSessionID == callerSID
-	}
-	phase, _ := classifySwarmCreditPhase(info)
-	if !credible || phase == "" {
-		if resv != nil {
-			state.mu.Lock()
-			releasePendingSwarmStartLocked(state, resv)
-			state.mu.Unlock()
-		}
-		return
-	}
-
-	scopeWT := resolveGitWorktreeRoot(canonWorktree)
-	scopeRoot := resolveGitWorktreeRoot(canonProjectRoot)
-	var binding SwarmRunScopeBinding
-	if resv != nil && resv.phase == phase {
-		binding = SwarmRunScopeBinding{
-			Phase:        resv.phase,
-			ScopeKey:     resv.scopeKey,
-			ProjectID:    targetProjectID,
-			WorktreePath: scopeWT,
-			FlowRunID:    resv.flowRunID,
-		}
-	} else if phase == "plan" {
-		binding = SwarmRunScopeBinding{
-			Phase:        "plan",
-			ScopeKey:     buildPlanScopeKey(targetProjectID, scopeWT, scopeRoot),
-			ProjectID:    targetProjectID,
-			WorktreePath: scopeWT,
-		}
-	} else {
-		sk, fid := s.resolveReviewScopeKey(ctx, state, callerSID, targetProjectID, scopeWT, scopeRoot)
-		binding = SwarmRunScopeBinding{
-			Phase:        "impl",
-			ScopeKey:     sk,
-			ProjectID:    targetProjectID,
-			WorktreePath: scopeWT,
-			FlowRunID:    fid,
-		}
-	}
-
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	releasePendingSwarmStartLocked(state, resv)
-	if state.RewindEpoch != startRewindEpoch {
-		// Rewind occurred while StartRun was in flight: burn info.ID so a later
-		// ace_swarm_wait cannot replay it, and leak zero credit across the rewind.
-		burnSwarmRunIDLocked(state, info.ID)
-		return
-	}
-	applySwarmCreditLocked(state, pol, binding, info, false)
-}
-
-// recordSwarmPlanCreditFromWait books a terminal ace_swarm_wait snapshot against the run's
-// bound scope (or derives a fallback binding from info when absent). Fail-closed provenance:
-// both run ID and matching origin_session_id are required, and burned run IDs never replay.
-func (s *Server) recordSwarmPlanCreditFromWait(ctx context.Context, state *SessionState, callerSID string, waitRewindEpoch uint64, info *SwarmRunInfo) {
-	if state == nil || info == nil {
-		return
-	}
-	callerSID = strings.TrimSpace(callerSID)
-	runID := strings.TrimSpace(info.ID)
-	originSessionID := swarmRunOriginSessionID(*info)
-	status := strings.ToLower(strings.TrimSpace(info.Status))
-	terminal := status == "done" || status == "partial_done"
-	if runID == "" || callerSID == "" || originSessionID == "" || originSessionID != callerSID || !terminal {
-		return
-	}
-	phase, _ := classifySwarmCreditPhase(info)
-	if phase == "" {
-		return
-	}
-
-	state.mu.Lock()
-	binding, hasBinding := state.SwarmRunScopes[runID]
-	pctx := state.Policy
-	if state.Policy.PrimaryProjectID != nil {
-		pidCopy := *state.Policy.PrimaryProjectID
-		pctx.PrimaryProjectID = &pidCopy
-	}
-	state.mu.Unlock()
-
-	if !hasBinding || binding.ScopeKey == "" || binding.Phase != phase {
-		projID := ""
-		if info.PrimaryProjectID != nil && strings.TrimSpace(*info.PrimaryProjectID) != "" {
-			projID = strings.TrimSpace(*info.PrimaryProjectID)
-		} else if pctx.PrimaryProjectID != nil {
-			projID = strings.TrimSpace(*pctx.PrimaryProjectID)
-		}
-		canonRoot := s.resolveProjectRootPath(ctx, pctx, projID)
-		canonWT := ""
-		if strings.TrimSpace(info.WorktreePath) != "" {
-			canonWT = resolveGitWorktreeRoot(s.canonicalizeScopePath("", info.WorktreePath))
-		} else {
-			canonWT = canonRoot
-		}
-		if phase == "plan" {
-			binding = SwarmRunScopeBinding{
-				Phase:        "plan",
-				ScopeKey:     buildPlanScopeKey(projID, canonWT, canonRoot),
-				ProjectID:    projID,
-				WorktreePath: canonWT,
-			}
-		} else {
-			sk, fid := s.resolveReviewScopeKey(ctx, state, callerSID, projID, canonWT, canonRoot)
-			binding = SwarmRunScopeBinding{
-				Phase:        "impl",
-				ScopeKey:     sk,
-				ProjectID:    projID,
-				WorktreePath: canonWT,
-				FlowRunID:    fid,
-			}
-		}
-	}
-
-	pol := s.resolveSwarmReviewPolicy(callerSID, binding.ProjectID)
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.RewindEpoch != waitRewindEpoch {
-		burnSwarmRunIDLocked(state, runID)
-		return
-	}
-	applySwarmCreditLocked(state, pol, binding, info, true)
-}
-
-// revokeSwarmPlanCredit burns runID in CreditedSwarmRunIDs, removes runID from the bound
-// scope's InFlightRunIDs, and revokes credit ONLY on that single bound scope without
-// affecting any other scope or decrementing already-completed rounds. Idempotent.
+// revokeSwarmPlanCredit drops a plan/review credit that the named run issued after the run
+// was observed failed or canceled. The run ID is always burned in CreditedSwarmRunIDs, even
+// when it no longer matches the booked PlanSwarmRunID/ReviewSwarmRunID, so a failed or
+// canceled run can never be replayed for a fresh credit.
 func revokeSwarmPlanCredit(state *SessionState, runID string) {
 	if state == nil {
 		return
@@ -1407,78 +762,20 @@ func revokeSwarmPlanCredit(state *SessionState, runID string) {
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	state.ensureScopesLocked()
 	burnSwarmRunIDLocked(state, runID)
-
-	pickRemainingRunID := func(m map[string]bool) string {
-		best := ""
-		for id := range m {
-			if best == "" || id < best {
-				best = id
-			}
-		}
-		return best
+	if state.PlanSwarmRunID != "" && state.PlanSwarmRunID == runID {
+		state.PlanSwarmGen = 0
+		state.PlanSwarmRunID = ""
+		state.PlanSwarmKind = ""
+		state.PlanSwarmFromAskPlan = false
+		state.PlanSwarmConsumed = false
+		state.PlanSwarmCarriedOnce = false
 	}
-	revokePlan := func(ps *PlanScopeState) {
-		if ps == nil {
-			return
-		}
-		delete(ps.InFlightRunIDs, runID)
-		delete(ps.ConsumedRunIDs, runID)
-		if ps.RunID == runID {
-			if len(ps.InFlightRunIDs) > 0 {
-				ps.RunID = pickRemainingRunID(ps.InFlightRunIDs)
-				return
-			}
-			ps.RunID = ""
-			if ps.RoundsCompleted == 0 {
-				ps.Gen = 0
-				ps.LastRunGen = 0
-				ps.Kind = ""
-				ps.FromAskPlan = false
-				ps.Consumed = false
-				ps.CarriedOnce = false
-			}
-		}
-	}
-	revokeReview := func(rs *ReviewScopeState) {
-		if rs == nil {
-			return
-		}
-		delete(rs.InFlightRunIDs, runID)
-		delete(rs.ConsumedRunIDs, runID)
-		if rs.RunID == runID {
-			if len(rs.InFlightRunIDs) > 0 {
-				rs.RunID = pickRemainingRunID(rs.InFlightRunIDs)
-				return
-			}
-			rs.RunID = ""
-			if rs.RoundsCompleted == 0 {
-				rs.Gen = 0
-				rs.Consumed = false
-				rs.CarriedOnce = false
-			}
-		}
-	}
-
-	if binding, ok := state.SwarmRunScopes[runID]; ok {
-		if binding.Phase == "plan" {
-			revokePlan(state.PlanScopes[binding.ScopeKey])
-		} else if binding.Phase == "impl" {
-			revokeReview(state.ReviewScopes[binding.ScopeKey])
-		}
-		return
-	}
-	// Fallback when no binding exists: touch only exact RunID/InFlightRunIDs matches.
-	for _, ps := range state.PlanScopes {
-		if ps != nil && (ps.RunID == runID || ps.InFlightRunIDs[runID]) {
-			revokePlan(ps)
-		}
-	}
-	for _, rs := range state.ReviewScopes {
-		if rs != nil && (rs.RunID == runID || rs.InFlightRunIDs[runID]) {
-			revokeReview(rs)
-		}
+	if state.ReviewSwarmRunID != "" && state.ReviewSwarmRunID == runID {
+		state.ReviewSwarmGen = 0
+		state.ReviewSwarmRunID = ""
+		state.ReviewSwarmConsumed = false
+		state.ReviewSwarmCarriedOnce = false
 	}
 }
 
@@ -1506,7 +803,6 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	isFlowWorker := state.IsFlowWorker
 	isSwarmWorker := state.IsSwarmWorker
 	ephemeral := state.EphemeralNoSessionRow
-	startRewindEpoch := state.RewindEpoch
 	state.mu.Unlock()
 
 	if isFlowWorker || isSwarmWorker {
@@ -1552,10 +848,6 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 		default:
 			return fmt.Sprintf("ace_swarm_start: invalid kind %q (must be explore, plan, review, or custom)", kind), true
 		}
-	}
-	if (strings.EqualFold(preset, "plan") && strings.EqualFold(kind, "explore")) ||
-		(strings.EqualFold(preset, "explore") && strings.EqualFold(kind, "plan")) {
-		return fmt.Sprintf("ace_swarm_start: conflicting preset and kind (preset=%q, kind=%q)", preset, kind), true
 	}
 	isolationMode := strings.TrimSpace(args.IsolationMode)
 	if isolationMode != "" {
@@ -1675,6 +967,48 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 		}
 	}
 
+	// Mechanical Swarm review round enforcement (L3): planning (plan/explore) and
+	// implementation (review/final_review) rounds obey the session's resolved policy.
+	// explore is always allowed even when plan review rounds are disabled.
+	isPlanReview := strings.EqualFold(kind, "plan") || strings.EqualFold(preset, "plan")
+	isExploreStart := strings.EqualFold(kind, "explore") || strings.EqualFold(preset, "explore")
+	pol := s.resolveSwarmReviewPolicy(pctx.SessionID)
+	if isPlanReview && !isExploreStart {
+		if pol.PlanRounds == 0 {
+			return "ace_swarm_start: plan swarm review is disabled for this session (plan_swarm_review_rounds=0); skip plan review and proceed directly", true
+		}
+		state.mu.Lock()
+		turnGen := state.ensureTurnGenLocked()
+		planClean := state.PlanSwarmClean
+		planGen := state.PlanSwarmGen
+		planRoundsCompleted := state.PlanSwarmRoundsCompleted
+		agentFlowGen := state.AgentFlowGen
+		planConsumed := state.PlanSwarmConsumed
+		state.mu.Unlock()
+		if planClean && planGen == turnGen && agentFlowGen != turnGen {
+			return "ace_swarm_start: plan swarm review already completed with 0 actionable findings (early stop); proceed to implementation", true
+		}
+		if pol.PlanRounds > 0 && planGen == turnGen && planRoundsCompleted >= pol.PlanRounds && agentFlowGen != turnGen && !planConsumed {
+			return fmt.Sprintf("ace_swarm_start: plan swarm review already reached the configured maximum (%d/%d rounds) for this turn; proceed to implementation", planRoundsCompleted, pol.PlanRounds), true
+		}
+	} else if isReviewSwarmStart(preset, kind, diffRef, isolationMode, args.AnchorAdjudicates) {
+		if pol.ImplRounds == 0 {
+			return "ace_swarm_start: implementation review swarm is disabled for this session (impl_swarm_review_rounds=0); skip review swarm and proceed", true
+		}
+		state.mu.Lock()
+		turnGen := state.ensureTurnGenLocked()
+		reviewClean := state.ReviewSwarmClean
+		reviewGen := state.ReviewSwarmGen
+		reviewRoundsCompleted := state.ReviewSwarmRoundsCompleted
+		state.mu.Unlock()
+		if reviewClean && reviewGen == turnGen {
+			return "ace_swarm_start: implementation review swarm already completed with 0 actionable findings (early stop); stop reviewing and proceed", true
+		}
+		if pol.ImplRounds > 0 && reviewGen == turnGen && reviewRoundsCompleted >= pol.ImplRounds {
+			return fmt.Sprintf("ace_swarm_start: implementation review swarm already reached the configured maximum (%d/%d rounds) for this turn; stop reviewing and proceed", reviewRoundsCompleted, pol.ImplRounds), true
+		}
+	}
+
 	explicitPID := strings.TrimSpace(args.PrimaryProjectID)
 	var primaryPtr *string
 	if explicitPID != "" {
@@ -1691,14 +1025,13 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	targetWorktree := explicitWorktree
 	isCallerPrimary := explicitPID == "" || (pctx.PrimaryProjectID != nil && explicitPID == strings.TrimSpace(*pctx.PrimaryProjectID))
 	// Resolve the authorized target project's root_path so the read policy context covers
-	// that project's root and its managed worktree (<DataDir>/worktrees/<project_id>/...)
-	// and so deterministic plan/review scope keys compare against the canonical project root.
+	// that project's root and its managed worktree (<DataDir>/worktrees/<project_id>/...).
 	lookupPID := explicitPID
 	if lookupPID == "" && primaryPtr != nil {
 		lookupPID = strings.TrimSpace(*primaryPtr)
 	}
 	resolvedProjectRoot := ""
-	if lookupPID != "" && s.db != nil && s.db.Reader() != nil {
+	if lookupPID != "" && (!isCallerPrimary || explicitWorktree != "") && s.db != nil && s.db.Reader() != nil {
 		var rp string
 		if err := s.db.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, lookupPID).Scan(&rp); err == nil {
 			resolvedProjectRoot = strings.TrimSpace(rp)
@@ -1720,27 +1053,22 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 	}
 	if targetWorktree != "" {
 		// Relative worktree paths and symlink canonicalization resolve against the target
-		// project's own root, not the caller's primary worktree. Policy validation uses a
-		// strictly project-scoped context (LinkedProjectPaths = nil) so project_id="proj-a"
-		// can never pair with project_id="proj-b"'s root or managed worktrees.
-		targetProjectRoot := resolvedProjectRoot
-		if targetProjectRoot == "" && isCallerPrimary {
-			targetProjectRoot = strings.TrimSpace(pctx.WorktreePath)
-		}
+		// project's own root, not the caller's primary worktree.
 		baseDir := strings.TrimSpace(pctx.WorktreePath)
 		if !isCallerPrimary && resolvedProjectRoot != "" {
 			baseDir = resolvedProjectRoot
 		}
-		if baseDir == "" {
-			baseDir = targetProjectRoot
-		}
 		if s.policy != nil {
-			checkTarget := targetWorktree
-			if !filepath.IsAbs(checkTarget) && baseDir != "" {
-				checkTarget = filepath.Join(baseDir, checkTarget)
+			readCtx := pctx
+			readCtx.WorktreePath = baseDir
+			if primaryPtr != nil && strings.TrimSpace(*primaryPtr) != "" {
+				pid := strings.TrimSpace(*primaryPtr)
+				readCtx.PrimaryProjectID = &pid
 			}
-			readCtx := projectScopedPolicyContext(pctx, lookupPID, targetProjectRoot)
-			if err := s.policy.CheckPathAccess(readCtx, checkTarget, policy.AccessRead); err != nil {
+			if resolvedProjectRoot != "" && !slices.Contains(readCtx.LinkedProjectPaths, resolvedProjectRoot) {
+				readCtx.LinkedProjectPaths = append(append([]string(nil), readCtx.LinkedProjectPaths...), resolvedProjectRoot)
+			}
+			if err := s.policy.CheckPathAccess(readCtx, targetWorktree, policy.AccessRead); err != nil {
 				return "ace_swarm_start: worktree_path denied by policy: " + err.Error(), true
 			}
 			canonWT, err := s.policy.ResolveCanonicalPath(baseDir, targetWorktree)
@@ -1750,116 +1078,6 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 			targetWorktree = canonWT
 		} else if explicitWorktree != "" && explicitWorktree != strings.TrimSpace(pctx.WorktreePath) {
 			return "ace_swarm_start: worktree_path denied by policy: policy broker not configured", true
-		} else {
-			targetWorktree = s.canonicalizeScopePath(baseDir, targetWorktree)
-		}
-	}
-	projectRootRaw := resolvedProjectRoot
-	if projectRootRaw == "" && isCallerPrimary {
-		projectRootRaw = strings.TrimSpace(pctx.WorktreePath)
-	}
-	canonProjectRoot := resolveGitWorktreeRoot(s.canonicalizeScopePath("", projectRootRaw))
-	scopeWorktree := resolveGitWorktreeRoot(targetWorktree)
-
-	// Mechanical per-scope Swarm review round enforcement (L3): authorized target project &
-	// canonical worktree are checked above before resolving policy or reserving pending slots.
-	// Pre-StartRun reservations live strictly in PendingSwarmStarts (never creating ghost
-	// PlanScopes/ReviewScopes before StartRun succeeds).
-	isPlanReview := strings.EqualFold(kind, "plan") || strings.EqualFold(preset, "plan")
-	isExploreStart := strings.EqualFold(kind, "explore") || strings.EqualFold(preset, "explore")
-	pol := s.resolveSwarmReviewPolicy(pctx.SessionID, lookupPID)
-	var resv *swarmReservation
-	if isPlanReview || isExploreStart {
-		if pol.PlanRounds == 0 {
-			if isPlanReview {
-				return "ace_swarm_start: plan swarm review is disabled for this session (plan_swarm_review_rounds=0); skip plan review and proceed directly", true
-			}
-			// Pure explore when plan_swarm_review_rounds=0 runs without booking a PlanScope budget.
-		} else {
-			planScopeKey := buildPlanScopeKey(lookupPID, scopeWorktree, canonProjectRoot)
-			pendKey := "plan|" + planScopeKey
-			pendingTok := fmt.Sprintf("pending-%d", swarmPendingSeq.Add(1))
-			state.mu.Lock()
-			turnGen := state.ensureTurnGenLocked()
-			state.ensureScopesLocked()
-			startRewindEpoch = state.RewindEpoch
-			ps := state.PlanScopes[planScopeKey]
-			activeRounds := 0
-			isClean := false
-			inFlight := 0
-			if ps != nil {
-				inFlight = len(ps.InFlightRunIDs)
-				// Enforce Clean early-stop and RoundsCompleted cap ONLY when the round
-				// actually ran in this TurnGen (ps.LastRunGen == turnGen), so carried-forward
-				// PlanScopeState never locks out new plan/explore swarms in subsequent turns.
-				if ps.Gen == turnGen && ps.LastRunGen == turnGen && !ps.Consumed {
-					activeRounds = ps.RoundsCompleted
-					isClean = ps.Clean
-				}
-			}
-			if isClean {
-				state.mu.Unlock()
-				return "ace_swarm_start: plan swarm review already completed with 0 actionable findings (early stop); proceed to implementation", true
-			}
-			used := activeRounds + inFlight + len(state.PendingSwarmStarts[pendKey])
-			if pol.PlanRounds > 0 && used >= pol.PlanRounds {
-				state.mu.Unlock()
-				return fmt.Sprintf("ace_swarm_start: plan swarm review already reached the configured maximum (%d/%d rounds) for this turn; proceed to implementation", used, pol.PlanRounds), true
-			}
-			if state.PendingSwarmStarts[pendKey] == nil {
-				state.PendingSwarmStarts[pendKey] = make(map[string]bool)
-			}
-			state.PendingSwarmStarts[pendKey][pendingTok] = true
-			state.mu.Unlock()
-			resv = &swarmReservation{
-				phase:      "plan",
-				scopeKey:   planScopeKey,
-				pendKey:    pendKey,
-				pendingTok: pendingTok,
-			}
-		}
-	} else if isReviewSwarmStart(preset, kind, diffRef, isolationMode, args.AnchorAdjudicates) {
-		if pol.ImplRounds == 0 {
-			return "ace_swarm_start: implementation review swarm is disabled for this session (impl_swarm_review_rounds=0); skip review swarm and proceed", true
-		}
-		reviewScopeKey, flowRunID := s.resolveReviewScopeKey(ctx, state, pctx.SessionID, lookupPID, scopeWorktree, canonProjectRoot)
-		pendKey := "impl|" + reviewScopeKey
-		pendingTok := fmt.Sprintf("pending-%d", swarmPendingSeq.Add(1))
-		state.mu.Lock()
-		turnGen := state.ensureTurnGenLocked()
-		state.ensureScopesLocked()
-		startRewindEpoch = state.RewindEpoch
-		rs := state.ReviewScopes[reviewScopeKey]
-		activeRounds := 0
-		isClean := false
-		inFlight := 0
-		if rs != nil {
-			inFlight = len(rs.InFlightRunIDs)
-			if rs.Gen == turnGen {
-				activeRounds = rs.RoundsCompleted
-				isClean = rs.Clean
-			}
-		}
-		if isClean {
-			state.mu.Unlock()
-			return "ace_swarm_start: implementation review swarm already completed with 0 actionable findings (early stop); stop reviewing and proceed", true
-		}
-		used := activeRounds + inFlight + len(state.PendingSwarmStarts[pendKey])
-		if pol.ImplRounds > 0 && used >= pol.ImplRounds {
-			state.mu.Unlock()
-			return fmt.Sprintf("ace_swarm_start: implementation review swarm already reached the configured maximum (%d/%d rounds) for this turn; stop reviewing and proceed", used, pol.ImplRounds), true
-		}
-		if state.PendingSwarmStarts[pendKey] == nil {
-			state.PendingSwarmStarts[pendKey] = make(map[string]bool)
-		}
-		state.PendingSwarmStarts[pendKey][pendingTok] = true
-		state.mu.Unlock()
-		resv = &swarmReservation{
-			phase:      "impl",
-			scopeKey:   reviewScopeKey,
-			pendKey:    pendKey,
-			flowRunID:  flowRunID,
-			pendingTok: pendingTok,
 		}
 	}
 
@@ -1902,14 +1120,9 @@ func (s *Server) toolSwarmStart(ctx context.Context, state *SessionState, rawArg
 		WaitTimeoutSec:    waitTimeoutSec,
 	})
 	if err != nil {
-		if resv != nil {
-			state.mu.Lock()
-			releasePendingSwarmStartLocked(state, resv)
-			state.mu.Unlock()
-		}
 		return fmt.Sprintf("ace_swarm_start: %v", err), true
 	}
-	s.recordSwarmPlanCreditFromStart(ctx, state, pctx, lookupPID, scopeWorktree, canonProjectRoot, pol, resv, startRewindEpoch, &info)
+	s.recordSwarmPlanCredit(state, pctx.SessionID, &info, false)
 	if wait {
 		info = annotateSwarmWaitResult(info)
 	}
@@ -1929,7 +1142,6 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 	isSwarmWorker := state.IsSwarmWorker
 	ephemeral := state.EphemeralNoSessionRow
 	callerSID := state.Policy.SessionID
-	waitRewindEpoch := state.RewindEpoch
 	state.mu.Unlock()
 	if isFlowWorker || isSwarmWorker {
 		return "ace_swarm_wait: refused inside a flow or swarm worker session", true
@@ -1968,7 +1180,7 @@ func (s *Server) toolSwarmWait(ctx context.Context, state *SessionState, rawArgs
 		}
 		revokeSwarmPlanCredit(state, revokeID)
 	default:
-		s.recordSwarmPlanCreditFromWait(ctx, state, callerSID, waitRewindEpoch, &info)
+		s.recordSwarmPlanCredit(state, callerSID, &info, true)
 	}
 	return marshalSwarmRunInfo("ace_swarm_wait", annotateSwarmWaitResult(info))
 }

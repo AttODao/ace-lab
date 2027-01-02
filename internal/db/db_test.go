@@ -8130,8 +8130,8 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	ctx := context.Background()
 
 	// --- 1. Fresh open reaches the current schema version and materializes the table plus both indexes. ---
-	if CurrentSchemaVersion != 16 {
-		t.Fatalf("CurrentSchemaVersion = %d, want 16", CurrentSchemaVersion)
+	if CurrentSchemaVersion != 15 {
+		t.Fatalf("CurrentSchemaVersion = %d, want 15", CurrentSchemaVersion)
 	}
 	var (
 		maxVer   int
@@ -8389,14 +8389,14 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	}
 
 	// --- 5. Consumed drafts are never resurrected; unconsumed drafts upsert normally. ---
-	consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+	consumed, applied, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
 		ID:          "draft-consumed",
 		PayloadJSON: `{"id":"draft-consumed","text":"already sent"}`,
 		CreatedAt:   1700002000,
 		UpdatedAt:   1700002000,
 	})
-	if uerr != nil || consumed != "sess-idem-1" {
-		t.Fatalf("UpsertPromptDraftIfNotConsumed(consumed) = (%q, %v), want (sess-idem-1, nil)", consumed, uerr)
+	if uerr != nil || consumed != "sess-idem-1" || applied {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(consumed) = (%q, %v, %v), want (sess-idem-1, false, nil)", consumed, applied, uerr)
 	}
 	if n := countDrafts(); n != 0 {
 		t.Fatalf("prompt_drafts rows after consumed upsert = %d, want 0", n)
@@ -8413,32 +8413,41 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 	if n := countDrafts(); n != 0 {
 		t.Fatalf("prompt_drafts rows after delegated consumed upsert = %d, want 0", n)
 	}
-	if consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+	if consumed, applied, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
 		ID:          "draft-fresh",
 		PayloadJSON: `{"id":"draft-fresh","text":"v1"}`,
 		CreatedAt:   1700002100,
 		UpdatedAt:   1700002100,
-	}); uerr != nil || consumed != "" {
-		t.Fatalf("UpsertPromptDraftIfNotConsumed(fresh) = (%q, %v), want (\"\", nil)", consumed, uerr)
+	}); uerr != nil || consumed != "" || !applied {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(fresh) = (%q, %v, %v), want (\"\", true, nil)", consumed, applied, uerr)
 	}
-	// Stale updated_at still must not overwrite newer content.
-	if consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+	// Equal updated_at applies and overwrites the existing row.
+	if consumed, applied, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          "draft-fresh",
+		PayloadJSON: `{"id":"draft-fresh","text":"v1-eq"}`,
+		CreatedAt:   1700002100,
+		UpdatedAt:   1700002100,
+	}); uerr != nil || consumed != "" || !applied {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(equal) = (%q, %v, %v), want (\"\", true, nil)", consumed, applied, uerr)
+	}
+	// Stale updated_at still must not overwrite newer content and reports applied=false.
+	if consumed, applied, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
 		ID:          "draft-fresh",
 		PayloadJSON: `{"id":"draft-fresh","text":"stale"}`,
 		CreatedAt:   1700002100,
 		UpdatedAt:   1700001000,
-	}); uerr != nil || consumed != "" {
-		t.Fatalf("UpsertPromptDraftIfNotConsumed(stale) = (%q, %v), want (\"\", nil)", consumed, uerr)
+	}); uerr != nil || consumed != "" || applied {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed(stale) = (%q, %v, %v), want (\"\", false, nil)", consumed, applied, uerr)
 	}
 	drafts, lerr := store.ListPromptDrafts(ctx, 50)
-	if lerr != nil || len(drafts) != 1 || drafts[0].ID != "draft-fresh" || !strings.Contains(drafts[0].PayloadJSON, `"v1"`) {
-		t.Fatalf("ListPromptDrafts = (%+v, %v), want single draft-fresh v1", drafts, lerr)
+	if lerr != nil || len(drafts) != 1 || drafts[0].ID != "draft-fresh" || !strings.Contains(drafts[0].PayloadJSON, `"v1-eq"`) {
+		t.Fatalf("ListPromptDrafts = (%+v, %v), want single draft-fresh v1-eq", drafts, lerr)
 	}
 	// Input validation is preserved.
-	if _, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{ID: "  ", PayloadJSON: `{}`}); uerr == nil {
+	if _, _, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{ID: "  ", PayloadJSON: `{}`}); uerr == nil {
 		t.Fatal("UpsertPromptDraftIfNotConsumed(empty id) = nil error, want error")
 	}
-	if _, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{ID: "draft-bad-json", PayloadJSON: "not-json"}); uerr == nil {
+	if _, _, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{ID: "draft-bad-json", PayloadJSON: "not-json"}); uerr == nil {
 		t.Fatal("UpsertPromptDraftIfNotConsumed(invalid JSON) = nil error, want error")
 	}
 
@@ -8466,13 +8475,140 @@ func TestSchemaV11SessionCreateIdempotencyAndConsumedDrafts(t *testing.T) {
 		t.Fatalf("LookupSessionCreateIdempotency after cascade = (%q, %v, %v), want (\"\", false, nil)", sid, found, lerr)
 	}
 	// The consuming session is gone, so the draft is no longer reported as consumed.
-	if consumed, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+	if consumed, applied, uerr := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
 		ID:          "draft-consumed",
 		PayloadJSON: `{"id":"draft-consumed","text":"after cascade"}`,
 		CreatedAt:   1700003000,
 		UpdatedAt:   1700003000,
-	}); uerr != nil || consumed != "" {
-		t.Fatalf("UpsertPromptDraftIfNotConsumed after cascade = (%q, %v), want (\"\", nil)", consumed, uerr)
+	}); uerr != nil || consumed != "" || !applied {
+		t.Fatalf("UpsertPromptDraftIfNotConsumed after cascade = (%q, %v, %v), want (\"\", true, nil)", consumed, applied, uerr)
+	}
+}
+
+func TestUpsertPromptDraftStalePreservesBlobRefs(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	shaA := strings.Repeat("a", 64)
+	shaB := strings.Repeat("b", 64)
+	shaC := strings.Repeat("c", 64)
+	for i, sha := range []string{shaA, shaB, shaC} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO attachments(sha256, mime_type, byte_size, compression, storage_rel_path, created_at)
+			VALUES (?, 'text/plain', 16, 'none', ?, 1700000000);`,
+			sha, fmt.Sprintf("blobs/%d/%s", i, sha),
+		); err != nil {
+			t.Fatalf("seed attachment %s: %v", sha, err)
+		}
+	}
+
+	readDraftBlobRefs := func(draftID string) []string {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(ctx, `
+			SELECT sha256 FROM blob_refs
+			WHERE owner_kind = ? AND owner_id = ?
+			ORDER BY sha256 ASC;`, BlobRefOwnerPromptDraft, draftID)
+		if err != nil {
+			t.Fatalf("query blob_refs: %v", err)
+		}
+		var out []string
+		for rows.Next() {
+			var sha string
+			if serr := rows.Scan(&sha); serr != nil {
+				if cerr := rows.Close(); cerr != nil {
+					t.Errorf("close blob_refs after scan error: %v", cerr)
+				}
+				t.Fatalf("scan blob_refs: %v", serr)
+			}
+			out = append(out, sha)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close blob_refs after iterate error: %v", cerr)
+			}
+			t.Fatalf("iterate blob_refs: %v", rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close blob_refs: %v", cerr)
+		}
+		return out
+	}
+
+	const draftID = "draft-stale-blobrefs"
+	freshPayload := fmt.Sprintf(`{"id":%q,"text":"newer","attachments":[{"sha256":%q},{"sha256":%q}]}`, draftID, shaA, shaB)
+	consumed, applied, err := store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          draftID,
+		PayloadJSON: freshPayload,
+		CreatedAt:   2000,
+		UpdatedAt:   2000,
+	})
+	if err != nil || consumed != "" || !applied {
+		t.Fatalf("fresh upsert = (%q, %v, %v), want (\"\", true, nil)", consumed, applied, err)
+	}
+	if refs := readDraftBlobRefs(draftID); len(refs) != 2 || refs[0] != shaA || refs[1] != shaB {
+		t.Fatalf("blob_refs after fresh upsert = %v, want [%s %s]", refs, shaA, shaB)
+	}
+
+	// Equal updated_at applies and updates payload + blob_refs.
+	eqPayload := fmt.Sprintf(`{"id":%q,"text":"equal-ts","attachments":[{"sha256":%q},{"sha256":%q}]}`, draftID, shaA, shaB)
+	consumed, applied, err = store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          draftID,
+		PayloadJSON: eqPayload,
+		CreatedAt:   2000,
+		UpdatedAt:   2000,
+	})
+	if err != nil || consumed != "" || !applied {
+		t.Fatalf("equal upsert = (%q, %v, %v), want (\"\", true, nil)", consumed, applied, err)
+	}
+
+	// Stale upsert with empty attachments must return applied=false and drop 0 blob_refs.
+	staleEmptyPayload := fmt.Sprintf(`{"id":%q,"text":"stale-empty","attachments":[]}`, draftID)
+	consumed, applied, err = store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          draftID,
+		PayloadJSON: staleEmptyPayload,
+		CreatedAt:   2000,
+		UpdatedAt:   1000,
+	})
+	if err != nil || consumed != "" || applied {
+		t.Fatalf("stale empty upsert = (%q, %v, %v), want (\"\", false, nil)", consumed, applied, err)
+	}
+	if refs := readDraftBlobRefs(draftID); len(refs) != 2 || refs[0] != shaA || refs[1] != shaB {
+		t.Fatalf("blob_refs after stale empty upsert = %v, want [%s %s]", refs, shaA, shaB)
+	}
+
+	// Stale upsert with a different digest must not replace or drop newer blob_refs.
+	staleOtherPayload := fmt.Sprintf(`{"id":%q,"text":"stale-other","attachments":[{"sha256":%q}]}`, draftID, shaC)
+	consumed, applied, err = store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          draftID,
+		PayloadJSON: staleOtherPayload,
+		CreatedAt:   2000,
+		UpdatedAt:   1500,
+	})
+	if err != nil || consumed != "" || applied {
+		t.Fatalf("stale other upsert = (%q, %v, %v), want (\"\", false, nil)", consumed, applied, err)
+	}
+	if refs := readDraftBlobRefs(draftID); len(refs) != 2 || refs[0] != shaA || refs[1] != shaB {
+		t.Fatalf("blob_refs after stale other upsert = %v, want [%s %s]", refs, shaA, shaB)
+	}
+
+	drafts, lerr := store.ListPromptDrafts(ctx, 10)
+	if lerr != nil || len(drafts) != 1 || drafts[0].UpdatedAt != 2000 || drafts[0].PayloadJSON != eqPayload {
+		t.Fatalf("ListPromptDrafts after stale writes = (%+v, %v), want unchanged equal-ts payload", drafts, lerr)
+	}
+
+	// Newer upsert applies and updates blob_refs to shaC only.
+	newerPayload := fmt.Sprintf(`{"id":%q,"text":"newest","attachments":[{"sha256":%q}]}`, draftID, shaC)
+	consumed, applied, err = store.UpsertPromptDraftIfNotConsumed(ctx, PromptDraftRecord{
+		ID:          draftID,
+		PayloadJSON: newerPayload,
+		CreatedAt:   2000,
+		UpdatedAt:   3000,
+	})
+	if err != nil || consumed != "" || !applied {
+		t.Fatalf("newer upsert = (%q, %v, %v), want (\"\", true, nil)", consumed, applied, err)
+	}
+	if refs := readDraftBlobRefs(draftID); len(refs) != 1 || refs[0] != shaC {
+		t.Fatalf("blob_refs after newer upsert = %v, want [%s]", refs, shaC)
 	}
 }
 

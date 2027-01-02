@@ -1,8 +1,7 @@
 'use strict';
 
 (() => {
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
   const {
     state, el, esc, safeTone, monogramHTML, showToast, apiFetch, orderedProjects, projectByID,
     visibleSessionsFlat, isSessionVisibleInList, activeSessionObj, deriveDraftTitle
@@ -37,12 +36,7 @@
   const savingProjectConfigs = new Set();
   let projectConfigLoadSeq = 0;
 
-  /**
-   * @param {'plan' | 'impl'} kind
-   * @returns {string}
-   */
   function inheritedRoundsLabel(kind) {
-    /** @type {Partial<AceLabTypes.UserSettings>} */
     const s = state.settings || {};
     const field = kind === 'plan' ? 'plan_swarm_review_rounds' : 'impl_swarm_review_rounds';
     const fallback = kind === 'plan' ? 1 : 2;
@@ -57,12 +51,6 @@
     return `${sourceLabel}: ${fmt}`;
   }
 
-  /**
-   * @param {'plan' | 'impl'} kind
-   * @param {number | null | undefined} value
-   * @param {Record<string, any>} [opts]
-   * @returns {string}
-   */
   function renderProjectRoundsControl(kind, value, opts) {
     if (typeof AceLab.renderSwarmReviewRoundsControlHTML !== 'function') return '';
     const o = opts || {};
@@ -75,7 +63,6 @@
     const customAttrs = {};
     customAttrs[o.customAttrKey || 'data-project-add-rounds-custom'] = kind;
     if (o.projectId) customAttrs['data-project-id'] = o.projectId;
-    /** @type {Partial<AceLabTypes.UserSettings>} */
     const s = state.settings || {};
     const inheritedVal = kind === 'plan'
       ? (typeof s.plan_swarm_review_rounds === 'number' ? s.plan_swarm_review_rounds : 1)
@@ -211,8 +198,7 @@
     const accentEl = el('proj-add-accent');
     const catEl = el('proj-add-category');
     const errEl = el('proj-add-error');
-    /** @type {HTMLInputElement | null} */
-    const activeEl = /** @type {any} */ (document.activeElement);
+    const activeEl = document.activeElement;
     const activeId = activeEl && activeEl.id ? String(activeEl.id) : '';
     const selStart = activeEl && typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
     const selEnd = activeEl && typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
@@ -2698,19 +2684,17 @@
             allowCredentials
           }
         });
-        /** @type {any} */
-        const credObj = cred;
-        if (!credObj || !credObj.response) {
+        if (!cred || !cred.response) {
           throw new Error('Passkey sign-in cancelled');
         }
-        const resp = credObj.response;
+        const resp = cred.response;
         await apiFetch('/api/v1/auth/passkeys/login/finish', {
           method: 'POST',
           json: {
             challenge_id: optsResp.challenge_id,
-            id: credObj.id,
-            rawId: AceLab.bytesToBase64URL(credObj.rawId),
-            type: credObj.type || 'public-key',
+            id: cred.id,
+            rawId: AceLab.bytesToBase64URL(cred.rawId),
+            type: cred.type || 'public-key',
             response: {
               clientDataJSON: AceLab.bytesToBase64URL(resp.clientDataJSON),
               authenticatorData: AceLab.bytesToBase64URL(resp.authenticatorData),
@@ -3033,7 +3017,7 @@
         // route; otherwise close normally so ?modal= never lingers and the next
         // navigation still pushes.
         const willNavAfterCreate = snapMode !== 'add-nodes' && (
-          state.view !== 'flow' || Boolean(snapSessId && String(state.view) === 'chat')
+          state.view !== 'flow' || Boolean(snapSessId && state.view === 'chat')
         );
         if (willNavAfterCreate) closeModal({ deferNav: true });
         else closeModal();

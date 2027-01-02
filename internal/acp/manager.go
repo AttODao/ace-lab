@@ -46,7 +46,7 @@ type FallbackCandidate struct {
 
 // SubprocessLane identifies the subprocess concurrency lane a session runs in.
 // Dedicated lanes own isolated 1-slot semaphores so auxiliary work (auto_title,
-// side_session, compaction) can never be starved by, or starve, main-lane chat turns.
+// side_session) can never be starved by, or starve, main-lane chat turns.
 type SubprocessLane string
 
 const (
@@ -56,8 +56,6 @@ const (
 	SubprocessLaneAutoTitle SubprocessLane = "auto_title"
 	// SubprocessLaneSideSession is the isolated 1-slot lane for read-only side sessions.
 	SubprocessLaneSideSession SubprocessLane = "side_session"
-	// SubprocessLaneCompaction is the isolated 1-slot lane for session context compaction.
-	SubprocessLaneCompaction SubprocessLane = "compaction"
 )
 
 // dedicatedLaneSubprocessCap is the single source of truth for a dedicated lane's
@@ -65,15 +63,13 @@ const (
 // Both the lane semaphore construction and the per-lane LRU warm limit derive from it.
 const dedicatedLaneSubprocessCap = 1
 
-// normalizeSubprocessLane maps any lane value onto one of the known lanes.
+// normalizeSubprocessLane maps any lane value onto one of the three known lanes.
 func normalizeSubprocessLane(lane SubprocessLane) SubprocessLane {
 	switch strings.ToLower(strings.TrimSpace(string(lane))) {
 	case string(SubprocessLaneAutoTitle):
 		return SubprocessLaneAutoTitle
 	case string(SubprocessLaneSideSession):
 		return SubprocessLaneSideSession
-	case string(SubprocessLaneCompaction):
-		return SubprocessLaneCompaction
 	default:
 		return SubprocessLaneMain
 	}
@@ -113,8 +109,8 @@ type SessionConfig struct {
 	SubprocessDepth int
 	// SubprocessLane selects the dedicated subprocess concurrency lane for this session.
 	// Main-lane sessions (SubprocessLaneMain) share the general subprocess semaphore, while
-	// auto_title, side_session, and compaction sessions each get their own isolated 1-slot
-	// lane so they never starve or block chat turns.
+	// auto_title and side_session sessions each get their own isolated 1-slot lane so they
+	// never starve or block chat turns.
 	SubprocessLane SubprocessLane
 	MaxToolSteps   int
 	// WrapUpMargin is the optional soft-deadline wrap-up margin for bounded/swarm workers:
@@ -123,19 +119,10 @@ type SessionConfig struct {
 	WrapUpMargin   time.Duration
 	MaxCostUSD     float64
 	PolicyContext  policy.SessionContext
-	FlowRunID      string
-	FlowNodeID     string
 	KnowledgeRules []knowledge.RuleDoc
 	ExtraEnv       []EnvPair
 	Callbacks      WorkerCallbacks
 	Fallbacks      []FallbackCandidate
-}
-
-// ProjectSwarmReviewPolicy associates a linked project ID with its resolved
-// Swarm review round policy for dynamic tail rendering on top-level turns.
-type ProjectSwarmReviewPolicy struct {
-	ProjectID string
-	Policy    config.SwarmReviewPolicy
 }
 
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
@@ -163,16 +150,9 @@ type TurnRequest struct {
 	// OnTurnExecutionStart is optionally invoked once per candidate right after subprocess permit
 	// acquisition and execution deadline setup, receiving the effective deadline (zero if unbounded).
 	OnTurnExecutionStart func(deadline time.Time)
-	// BeforeTurn, when non-nil, is invoked once after acquiring the turn slot and BEFORE
-	// prompt preparation or driver execution begins; returning an error aborts the turn.
-	BeforeTurn func(ctx context.Context, sessionID string) error
 	// SwarmReviewPolicy optionally carries the resolved plan/implementation Swarm review round
 	// limits rendered into the dynamic tail block for top-level non-ephemeral sessions.
 	SwarmReviewPolicy *config.SwarmReviewPolicy
-	// LinkedProjectSwarmReviewPolicies optionally carries resolved Swarm review policies
-	// for linked projects in a multi-project session; entries whose Policy differs from
-	// SwarmReviewPolicy are rendered as deterministic per-scope overrides in the dynamic tail.
-	LinkedProjectSwarmReviewPolicies []ProjectSwarmReviewPolicy
 }
 
 // TurnResult captures the outcome of a completed turn.
@@ -574,7 +554,6 @@ type WorkerManager struct {
 	subprocSem                *subprocessSemaphore
 	autoTitleSem              *subprocessSemaphore
 	sideSessionSem            *subprocessSemaphore
-	compactionSem             *subprocessSemaphore
 	driverFactories           map[string]DriverFactory
 	maxWarm                   int
 	idleTTL                   time.Duration
@@ -620,7 +599,6 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		subprocSem:         &subprocessSemaphore{},
 		autoTitleSem:       newDedicatedSubprocessSemaphore(dedicatedLaneSubprocessCap),
 		sideSessionSem:     newDedicatedSubprocessSemaphore(dedicatedLaneSubprocessCap),
-		compactionSem:      newDedicatedSubprocessSemaphore(dedicatedLaneSubprocessCap),
 
 		stopVerifyNudgeEnabled: true,
 	}
@@ -977,8 +955,8 @@ func (m *WorkerManager) AvailableChildSlots() int {
 }
 
 // subprocessSemAndCapForLane returns the semaphore and release capacity for lane.
-// Dedicated lanes (auto_title, side_session, compaction) own an isolated 1-slot semaphore
-// so they never contend with the shared main lane; all other values resolve to the main lane.
+// Dedicated lanes (auto_title, side_session) own an isolated 1-slot semaphore so they
+// never contend with the shared main lane; all other values resolve to the main lane.
 func (m *WorkerManager) subprocessSemAndCapForLane(lane SubprocessLane) (*subprocessSemaphore, int) {
 	lane = normalizeSubprocessLane(lane)
 	if lane == SubprocessLaneMain {
@@ -992,18 +970,12 @@ func (m *WorkerManager) subprocessSemAndCapForLane(lane SubprocessLane) (*subpro
 	// their release to their own fixed budget inside releaseWithCap.
 	mainCap := m.subprocessCapLocked()
 	var sem *subprocessSemaphore
-	switch lane {
-	case SubprocessLaneSideSession:
+	if lane == SubprocessLaneSideSession {
 		if m.sideSessionSem == nil {
 			m.sideSessionSem = newDedicatedSubprocessSemaphore(capVal)
 		}
 		sem = m.sideSessionSem
-	case SubprocessLaneCompaction:
-		if m.compactionSem == nil {
-			m.compactionSem = newDedicatedSubprocessSemaphore(capVal)
-		}
-		sem = m.compactionSem
-	default:
+	} else {
 		if m.autoTitleSem == nil {
 			m.autoTitleSem = newDedicatedSubprocessSemaphore(capVal)
 		}
@@ -1700,8 +1672,6 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 			Policy:                cfg.PolicyContext,
 			Profile:               cfg.Profile,
 			EphemeralNoSessionRow: cfg.Ephemeral,
-			FlowRunID:             strings.TrimSpace(cfg.FlowRunID),
-			FlowNodeID:            strings.TrimSpace(cfg.FlowNodeID),
 		}
 		if cfg.Visibility != nil {
 			st.IsFlowWorker = cfg.Visibility.IsFlowWorker
@@ -2579,8 +2549,6 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 		cfg.Mode = "act"
 	}
 	cfg.Effort = strings.TrimSpace(cfg.Effort)
-	cfg.FlowRunID = strings.TrimSpace(cfg.FlowRunID)
-	cfg.FlowNodeID = strings.TrimSpace(cfg.FlowNodeID)
 	cfg.AgentLanguage = strings.TrimSpace(cfg.AgentLanguage)
 	cfg.UILanguage = strings.TrimSpace(cfg.UILanguage)
 	cfg.SkillsAddDir = strings.TrimSpace(cfg.SkillsAddDir)

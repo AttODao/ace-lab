@@ -258,7 +258,6 @@ func buildDefaultSandboxPolicy(bundle config.Bundle, configDir string, protected
 			extraDenied = append(extraDenied, sf)
 		}
 	}
-	extraDenied = append(extraDenied, bundle.Daemon.InboundWebhookSecretFiles()...)
 	extraDenied = append(extraDenied, protectedPaths...)
 	extraDenied = append(extraDenied, sbCfg.DeniedReadPaths...)
 	trampExe, err := os.Executable()
@@ -290,7 +289,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	if tokFile := strings.TrimSpace(bundle.Daemon.AuthTokenFile); tokFile != "" {
 		protectedPaths = append(protectedPaths, tokFile)
 	}
-	protectedPaths = append(protectedPaths, bundle.Daemon.InboundWebhookSecretFiles()...)
+	if forgejoSecret := strings.TrimSpace(bundle.Daemon.ForgejoWebhookSecretFile); forgejoSecret != "" {
+		protectedPaths = append(protectedPaths, forgejoSecret)
+	}
 	if vapidKey := strings.TrimSpace(bundle.Daemon.Notifications.WebPushVAPIDPrivateKeyFile); vapidKey != "" {
 		protectedPaths = append(protectedPaths, vapidKey)
 	}
@@ -1801,8 +1802,6 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		// Flow worker turns run nested acp_stdio subprocesses; depth 1 lets them claim
 		// the child-reserved permit slot instead of deadlocking behind full depth-0 slots.
 		SubprocessDepth: 1,
-		FlowRunID:       strings.TrimSpace(req.RunID),
-		FlowNodeID:      strings.TrimSpace(req.NodeID),
 		// Visibility marks the session as a Flow worker so MCP tool listing hides
 		// ace_swarm_* and PreToolUsePolicyLookup denies invoke_subagent.
 		Visibility: &mcp.ToolVisibilityContext{
@@ -1981,14 +1980,6 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			finalizeFlowSessionIdle(time.Now().Unix(), true)
 		}()
 	}
-	if req.BeforeTurn != nil {
-		if berr := req.BeforeTurn(ctx, req.SessionID); berr != nil {
-			retErr = berr
-			return flow.AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: berr.Error()}, berr
-		}
-		// Prevent d.inner.RunAgentNode from invoking BeforeTurn a second time.
-		req.BeforeTurn = nil
-	}
 	tok, err := mcp.GenerateIPCToken()
 	if err != nil {
 		return flow.AgentNodeResult{}, err
@@ -2008,8 +1999,6 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			Profile:      snap.prof,
 			TurnSeq:      turnSeq,
 			IsFlowWorker: true,
-			FlowRunID:    strings.TrimSpace(req.RunID),
-			FlowNodeID:   strings.TrimSpace(req.NodeID),
 			Interactive:  false,
 		}); rerr != nil {
 			return flow.AgentNodeResult{}, rerr
@@ -2185,34 +2174,6 @@ func (a *mcpEventAdapter) Publish(ev mcp.EventNotification) {
 		Payload:   ev.Payload,
 		CreatedAt: createdAt,
 	})
-}
-
-type daemonPeerMailboxAdapter struct {
-	engine *flow.FlowEngine
-}
-
-var _ mcp.PeerMailboxProvider = (*daemonPeerMailboxAdapter)(nil)
-
-func (a *daemonPeerMailboxAdapter) SendPeerMessage(
-	ctx context.Context,
-	callerSessionID, runID, fromNodeID, toNodeID, verdict, body string,
-	maxRoundTrips int,
-) (db.PeerMailboxMessage, error) {
-	if a == nil || a.engine == nil {
-		return db.PeerMailboxMessage{}, errors.New("daemon: nil flow engine for peer mailbox")
-	}
-	return a.engine.SendPeerMessage(ctx, callerSessionID, runID, fromNodeID, toNodeID, verdict, body, maxRoundTrips)
-}
-
-func (a *daemonPeerMailboxAdapter) ReadPeerMailbox(
-	ctx context.Context,
-	callerSessionID, runID, nodeID, sinceID string,
-	limit int,
-) ([]db.PeerMailboxMessage, error) {
-	if a == nil || a.engine == nil {
-		return nil, errors.New("daemon: nil flow engine for peer mailbox")
-	}
-	return a.engine.ReadPeerMailbox(ctx, callerSessionID, runID, nodeID, sinceID, limit)
 }
 
 type daemonFlowController struct {

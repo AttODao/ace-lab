@@ -1,8 +1,7 @@
 'use strict';
 
 (() => {
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
   const {
     state, el, esc, safeTone, monogramHTML, showToast, apiFetch,
     projectByID, formatTime, isPhoneViewport, findFlowNode
@@ -3688,10 +3687,6 @@
     return tr('knowledge.consolidate_now', 'Consolidate Now', '今すぐ統合');
   }
 
-  /**
-   * Patch knowledge consolidation buttons in place without re-rendering the view.
-   * @returns {number}
-   */
   function updateConsolidateButtonsInPlace() {
     if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return 0;
     const running = isConsolidationRunning();
@@ -3700,7 +3695,6 @@
     let updated = 0;
     if (btns && typeof btns.length === 'number') {
       for (let i = 0; i < btns.length; i++) {
-        /** @type {any} */
         const btn = btns[i];
         if (!btn) continue;
         btn.disabled = running;

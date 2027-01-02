@@ -402,44 +402,6 @@ func extractSkillSlugFromRoot(canonPath, canonRoot string) (string, bool) {
 	return "", false
 }
 
-// reviewScopeMatchesEditedPathLocked reports whether an edited canonical file path falls
-// within rs's worktree, its owning FlowScope's worktree/repo paths, or (when rs has no
-// recorded WorktreePath or FlowScope paths) the session's canonical worktree path.
-// Callers must hold state.mu.
-func reviewScopeMatchesEditedPathLocked(state *SessionState, rs *ReviewScopeState, canonFile, canonSessionWT string) bool {
-	if rs == nil || strings.TrimSpace(canonFile) == "" {
-		return false
-	}
-	if wt := resolveGitWorktreeRoot(rs.WorktreePath); wt != "" {
-		if pathHasDirPrefix(canonFile, wt) {
-			return true
-		}
-	}
-	hasFlowPaths := false
-	if fid := strings.TrimSpace(rs.FlowRunID); fid != "" && state != nil {
-		if fs := state.FlowScopes[fid]; fs != nil {
-			for wt := range fs.WorktreePaths {
-				hasFlowPaths = true
-				if pathHasDirPrefix(canonFile, resolveGitWorktreeRoot(wt)) {
-					return true
-				}
-			}
-			for rp := range fs.RepoPaths {
-				hasFlowPaths = true
-				if pathHasDirPrefix(canonFile, resolveGitWorktreeRoot(rp)) {
-					return true
-				}
-			}
-		}
-	}
-	if strings.TrimSpace(rs.WorktreePath) == "" && !hasFlowPaths {
-		if swt := resolveGitWorktreeRoot(canonSessionWT); swt != "" {
-			return pathHasDirPrefix(canonFile, swt)
-		}
-	}
-	return false
-}
-
 func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Path        string `json:"path"`
@@ -519,33 +481,21 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 	}
 
 	recordEdited := func(targets []string) {
-		canonTargets := make([]string, 0, len(targets))
-		for _, t := range targets {
-			canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, t)
-			if err != nil {
-				continue
-			}
-			canonTargets = append(canonTargets, canon)
-		}
-		canonSessionWT := resolveGitWorktreeRoot(s.canonicalizeScopePath("", pctx.WorktreePath))
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		if state.EditedFiles == nil {
 			state.EditedFiles = make(map[string]bool)
 		}
-		for _, canon := range canonTargets {
-			state.EditedFiles[canon] = true
-			// A post-review edit invalidates Clean ONLY on matching ReviewScopes,
-			// preserving RoundsCompleted and leaving unrelated scopes untouched.
-			for _, rs := range state.ReviewScopes {
-				if rs == nil || !rs.Clean {
-					continue
-				}
-				if reviewScopeMatchesEditedPathLocked(state, rs, canon, canonSessionWT) {
-					rs.Clean = false
-				}
+		for _, t := range targets {
+			canon, err := s.policy.ResolveCanonicalPath(pctx.WorktreePath, t)
+			if err != nil {
+				continue
 			}
+			state.EditedFiles[canon] = true
 		}
+		// A post-review edit invalidates the clean review state so the updated diff can be
+		// reviewed again, while keeping ReviewSwarmRoundsCompleted for the round budget.
+		state.ReviewSwarmClean = false
 	}
 
 	withLock := func(fn func() error) error {

@@ -78,14 +78,13 @@ type EdgeSpec struct {
 
 // RunSpec declares a Flow DAG run.
 type RunSpec struct {
-	ID                string
-	PrimaryProjectID  *string
-	LinkedProjectIDs  []string
-	OriginSessionID   *string
-	Title             string
-	MaxPeerRoundTrips int
-	Nodes             []NodeSpec
-	Edges             []EdgeSpec
+	ID               string
+	PrimaryProjectID *string
+	LinkedProjectIDs []string
+	OriginSessionID  *string
+	Title            string
+	Nodes            []NodeSpec
+	Edges            []EdgeSpec
 }
 
 // NodeView describes a persisted flow_nodes row.
@@ -127,18 +126,17 @@ type NodeView struct {
 
 // RunView describes a persisted flow_runs row plus its nodes and edges.
 type RunView struct {
-	ID                string
-	PrimaryProjectID  *string
-	OriginSessionID   *string `json:"origin_session_id,omitempty"`
-	Title             string
-	MaxPeerRoundTrips int `json:"max_peer_round_trips,omitempty"`
-	CurrentWave       int
-	TotalWaves        int
-	Status            string
-	CreatedAt         int64
-	FinishedAt        *int64
-	Nodes             []NodeView
-	Edges             []EdgeSpec
+	ID               string
+	PrimaryProjectID *string
+	OriginSessionID  *string `json:"origin_session_id,omitempty"`
+	Title            string
+	CurrentWave      int
+	TotalWaves       int
+	Status           string
+	CreatedAt        int64
+	FinishedAt       *int64
+	Nodes            []NodeView
+	Edges            []EdgeSpec
 }
 
 func validateSafeToken(field, val string) error {

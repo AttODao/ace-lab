@@ -8436,8 +8436,6 @@ func laneSemState(mgr *WorkerManager, lane SubprocessLane) (sem *subprocessSemap
 		sem = mgr.autoTitleSem
 	case SubprocessLaneSideSession:
 		sem = mgr.sideSessionSem
-	case SubprocessLaneCompaction:
-		sem = mgr.compactionSem
 	default:
 		sem = mgr.subprocSem
 	}

@@ -34,7 +34,7 @@ func WithProtectedPaths(paths ...string) Option {
 }
 
 // effectiveProtectedPaths combines all raw protected paths registered via WithProtectedPaths with
-// daemon secret file paths declared on DaemonConfig (AuthTokenFile, InboundWebhookSecretFiles,
+// daemon secret file paths declared on DaemonConfig (AuthTokenFile, ForgejoWebhookSecretFile,
 // Notifications.WebPushVAPIDPrivateKeyFile, and every Notifications.Webhooks[*].HMACSecretFile),
 // dynamically expanding '~' and resolving parent symlinks via ResolveCanonicalPath even when the
 // leaf file does not exist yet.
@@ -44,9 +44,9 @@ func (b *Broker) effectiveProtectedPaths() []string {
 	if b.cfg != nil {
 		raw = append(raw,
 			b.cfg.AuthTokenFile,
+			b.cfg.ForgejoWebhookSecretFile,
 			b.cfg.Notifications.WebPushVAPIDPrivateKeyFile,
 		)
-		raw = append(raw, b.cfg.InboundWebhookSecretFiles()...)
 		for _, wh := range b.cfg.Notifications.Webhooks {
 			raw = append(raw, wh.HMACSecretFile)
 		}

@@ -72,7 +72,7 @@ func newExemptFixture(t *testing.T, sid string, exemptMax int) *exemptFixture {
 // then advances to the next act turn so no swarm credit survives.
 func (f *exemptFixture) seedLaunch(targets ...string) {
 	f.t.Helper()
-	f.sc.startResp = &mcp.SwarmRunInfo{ID: "swarm-" + f.sid, Kind: "plan", Preset: "plan", Status: "done", Members: []mcp.SwarmMemberInfo{}}
+	f.sc.startResp = &mcp.SwarmRunInfo{ID: "swarm-" + f.sid, Kind: "plan", Preset: "plan", Status: "running", Members: []mcp.SwarmMemberInfo{}}
 	res := callMCPToolRPC(f.t, f.srv, f.sid, "ace_swarm_start", map[string]any{
 		"goal": "scope the implementation", "preset": "plan", "wait": false,
 	})
@@ -118,20 +118,6 @@ func (f *exemptFixture) addNodes(targets []string, agentNodes int) mcp.CallToolR
 	})
 }
 
-func (f *exemptFixture) flowTargets(runID string) map[string]bool {
-	if fs := f.st.FlowScopes[runID]; fs != nil {
-		return fs.ActiveTargetPaths
-	}
-	return nil
-}
-
-func (f *exemptFixture) flowAgentGen(runID string) int {
-	if fs := f.st.FlowScopes[runID]; fs != nil {
-		return fs.AgentFlowGen
-	}
-	return 0
-}
-
 func TestPlanSwarmExemptBoundedFollowUpS1ToS9(t *testing.T) {
 	const gateMsg = `ace_swarm_start (preset="plan" or preset="explore")`
 
@@ -140,8 +126,8 @@ func TestPlanSwarmExemptBoundedFollowUpS1ToS9(t *testing.T) {
 	t.Run("S1_exempts_single_agent_followup_on_active_targets", func(t *testing.T) {
 		f := newExemptFixture(t, "s1-exempt", 4)
 		f.seedLaunch("a.go", "b.go")
-		if len(f.flowTargets("run-stub-1")) != 2 {
-			t.Fatalf("ActiveTargetPaths = %v, want 2 recorded targets", f.flowTargets("run-stub-1"))
+		if len(f.st.ActiveFlowTargetPaths) != 2 {
+			t.Fatalf("ActiveFlowTargetPaths = %v, want 2 recorded targets", f.st.ActiveFlowTargetPaths)
 		}
 		res := f.addNodes([]string{"a.go", "b.go", "./a.go"}, 1)
 		if res.IsError {
@@ -277,17 +263,17 @@ func TestPlanSwarmExemptBoundedFollowUpS1ToS9(t *testing.T) {
 	t.Run("S9_rewind_clears_active_flow_targets", func(t *testing.T) {
 		f := newExemptFixture(t, "s9-rewind", 4)
 		f.seedLaunch("a.go", "b.go")
-		if len(f.flowTargets("run-stub-1")) != 2 {
-			t.Fatalf("pre-rewind ActiveTargetPaths = %v, want 2", f.flowTargets("run-stub-1"))
+		if len(f.st.ActiveFlowTargetPaths) != 2 {
+			t.Fatalf("pre-rewind ActiveFlowTargetPaths = %v, want 2", f.st.ActiveFlowTargetPaths)
 		}
 		if !f.srv.ResetSessionAfterRewind(f.sid, 1) {
 			t.Fatal("ResetSessionAfterRewind failed")
 		}
-		if len(f.st.FlowScopes) != 0 || len(f.flowTargets("run-stub-1")) != 0 {
-			t.Fatalf("rewind kept FlowScopes = %v", f.st.FlowScopes)
+		if len(f.st.ActiveFlowTargetPaths) != 0 {
+			t.Fatalf("rewind kept ActiveFlowTargetPaths = %v", f.st.ActiveFlowTargetPaths)
 		}
 		if !f.srv.AdvanceTurnWithMode(f.sid, 2, "act") {
-			t.Fatal("AdvanceTurnWithMode(2, act) failed")
+			t.Fatal("AdvanceTurnWithMode(2, act) after rewind failed")
 		}
 		res := f.addNodes([]string{"a.go"}, 1)
 		if !res.IsError || !strings.Contains(res.Content[0].Text, gateMsg) {
@@ -329,11 +315,11 @@ func TestPlanSwarmExemptHardenedFollowUpNegatives(t *testing.T) {
 	t.Run("N1_exec_only_create_targets_never_unlock_agent_followup", func(t *testing.T) {
 		f := newExemptFixture(t, "n1-exec-only", 4)
 		f.seedExecOnlyLaunch("a.go", "b.go")
-		if len(f.flowTargets("run-stub-1")) != 0 {
-			t.Fatalf("exec-only flow recorded ActiveTargetPaths = %v, want none", f.flowTargets("run-stub-1"))
+		if len(f.st.ActiveFlowTargetPaths) != 0 {
+			t.Fatalf("exec-only flow recorded ActiveFlowTargetPaths = %v, want none", f.st.ActiveFlowTargetPaths)
 		}
-		if f.flowAgentGen("run-stub-1") != 0 {
-			t.Fatalf("exec-only flow set AgentFlowGen = %d, want 0", f.flowAgentGen("run-stub-1"))
+		if f.st.AgentFlowGen != 0 {
+			t.Fatalf("exec-only flow set AgentFlowGen = %d, want 0", f.st.AgentFlowGen)
 		}
 		res := f.addNodes([]string{"a.go"}, 1)
 		if !res.IsError || !strings.Contains(res.Content[0].Text, gateMsg) {
@@ -363,11 +349,11 @@ func TestPlanSwarmExemptHardenedFollowUpNegatives(t *testing.T) {
 	t.Run("N3_followup_on_active_flow_targets_after_agent_flow_succeeds", func(t *testing.T) {
 		f := newExemptFixture(t, "n3-followup-ok", 4)
 		f.seedLaunch("a.go", "b.go")
-		if f.flowAgentGen("run-stub-1") <= 0 {
-			t.Fatalf("AgentFlowGen = %d, want > 0 after a plan-authorized agent flow", f.flowAgentGen("run-stub-1"))
+		if f.st.AgentFlowGen <= 0 {
+			t.Fatalf("AgentFlowGen = %d, want > 0 after a plan-authorized agent flow", f.st.AgentFlowGen)
 		}
-		if len(f.flowTargets("run-stub-1")) != 2 {
-			t.Fatalf("ActiveTargetPaths = %v, want 2 recorded agent-flow targets", f.flowTargets("run-stub-1"))
+		if len(f.st.ActiveFlowTargetPaths) != 2 {
+			t.Fatalf("ActiveFlowTargetPaths = %v, want 2 recorded agent-flow targets", f.st.ActiveFlowTargetPaths)
 		}
 		res := f.addNodes([]string{"b.go"}, 1)
 		if res.IsError {
@@ -387,8 +373,8 @@ func TestPlanSwarmExemptHardenedFollowUpNegatives(t *testing.T) {
 		f := newExemptFixture(t, "n4-no-escalation", 4)
 		f.seedLaunch("a.go", "b.go")
 		turnGenBefore := f.st.TurnGen
-		if f.flowAgentGen("run-stub-1") == turnGenBefore {
-			t.Fatalf("precondition: AgentFlowGen = %d, want stale generation before turn %d", f.flowAgentGen("run-stub-1"), turnGenBefore)
+		if f.st.AgentFlowGen == turnGenBefore {
+			t.Fatalf("precondition: AgentFlowGen = %d, want stale generation before turn %d", f.st.AgentFlowGen, turnGenBefore)
 		}
 		if res := f.addNodes([]string{"a.go"}, 1); res.IsError {
 			t.Fatalf("bounded 1-file exempt follow-up = %+v, want success", res)
@@ -396,8 +382,8 @@ func TestPlanSwarmExemptHardenedFollowUpNegatives(t *testing.T) {
 		if f.fc.addNodesCalls.Load() != 1 {
 			t.Fatalf("addNodesCalls = %d, want 1 after the exempt follow-up", f.fc.addNodesCalls.Load())
 		}
-		if f.flowAgentGen("run-stub-1") == turnGenBefore {
-			t.Fatalf("exempt follow-up armed AgentFlowGen = %d, want it left stale (%d)", f.flowAgentGen("run-stub-1"), turnGenBefore-1)
+		if f.st.AgentFlowGen == turnGenBefore {
+			t.Fatalf("exempt follow-up armed AgentFlowGen = %d, want it left stale (%d)", f.st.AgentFlowGen, turnGenBefore-1)
 		}
 		// Same turn, untouched file: still denied.
 		untouched := f.addNodes([]string{"a.go", "c.go"}, 1)
@@ -423,44 +409,11 @@ func TestPlanSwarmExemptHardenedFollowUpNegatives(t *testing.T) {
 			t.Fatalf("addNodesCalls = %d, want 2 after the repeated bounded follow-up", f.fc.addNodesCalls.Load())
 		}
 	})
-
-	// Regression (Finding 4 & 11): unauthorized caller n.RepoPath is rejected fail-closed
-	// by ace_flow_create with zero controller calls and zero leaked ActiveTargetPaths.
-	t.Run("unauthorized_repo_path_never_widens_target_paths", func(t *testing.T) {
-		f := newExemptFixture(t, "s-unauth-repopath", 4)
-		outsideDir := t.TempDir()
-		f.sc.startResp = &mcp.SwarmRunInfo{ID: "swarm-unauth-rp", Kind: "plan", Preset: "plan", Status: "done", Members: []mcp.SwarmMemberInfo{}}
-		if res := callMCPToolRPC(t, f.srv, f.sid, "ace_swarm_start", map[string]any{
-			"goal": "plan repo path guard", "preset": "plan", "wait": false,
-		}); res.IsError {
-			t.Fatalf("plan swarm failed: %+v", res)
-		}
-		res := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_create", map[string]any{
-			"title": "Unauthorized repo_path target test",
-			"nodes": []map[string]any{{
-				"id":           "impl",
-				"kind":         "agent",
-				"title":        "Implement",
-				"prompt_spec":  "impl",
-				"repo_path":    outsideDir,
-				"target_paths": []string{"secret.txt"},
-			}},
-		})
-		if !res.IsError || !strings.Contains(res.Content[0].Text, "repo_path denied by policy") {
-			t.Fatalf("unauthorized repo_path must be rejected fail-closed: %+v", res)
-		}
-		if f.fc.createCalls.Load() != 0 {
-			t.Fatalf("unauthorized repo_path leaked CreateAndStart calls: %d, want 0", f.fc.createCalls.Load())
-		}
-		if got := f.flowTargets("run-stub-1"); len(got) != 0 {
-			t.Fatalf("unauthorized repo_path leaked ActiveTargetPaths = %v, want empty", got)
-		}
-	})
 }
 
 // TestFlowCreateResetsActiveFlowTargetPaths proves a brand-new ace_flow_create run replaces
-// the recorded active flow target set for that run ID, so FlowScopes[runID].ActiveTargetPaths
-// strictly reflects that flow run's kind="agent" target_paths.
+// the recorded active flow target set, so ActiveFlowTargetPaths strictly reflects the active
+// flow run's kind="agent" target_paths instead of accumulating earlier runs.
 func TestFlowCreateResetsActiveFlowTargetPaths(t *testing.T) {
 	const gateMsg = `ace_swarm_start (preset="plan" or preset="explore")`
 
@@ -492,16 +445,16 @@ func TestFlowCreateResetsActiveFlowTargetPaths(t *testing.T) {
 	t.Run("R1_new_flow_create_replaces_previous_targets", func(t *testing.T) {
 		f := newExemptFixture(t, "r1-reset", 4)
 		f.seedLaunch("a.go", "b.go")
-		if len(f.flowTargets("run-stub-1")) != 2 {
-			t.Fatalf("precondition ActiveTargetPaths = %v, want 2 recorded targets", f.flowTargets("run-stub-1"))
+		if len(f.st.ActiveFlowTargetPaths) != 2 {
+			t.Fatalf("precondition ActiveFlowTargetPaths = %v, want 2 recorded targets", f.st.ActiveFlowTargetPaths)
 		}
 		startAgentFlow(t, f, "swarm2-r1-reset", []string{"c.go"})
-		keys := make([]string, 0, len(f.flowTargets("run-stub-1")))
-		for p := range f.flowTargets("run-stub-1") {
+		keys := make([]string, 0, len(f.st.ActiveFlowTargetPaths))
+		for p := range f.st.ActiveFlowTargetPaths {
 			keys = append(keys, p)
 		}
 		if len(keys) != 1 || !strings.HasSuffix(keys[0], "c.go") {
-			t.Fatalf("ActiveTargetPaths = %v, want exactly the new run's c.go target", keys)
+			t.Fatalf("ActiveFlowTargetPaths = %v, want exactly the new run's c.go target", keys)
 		}
 		// The next turn's exemption follows the new run only: a superseded target is denied
 		// while the active run's target stays exempt.
@@ -528,8 +481,8 @@ func TestFlowCreateResetsActiveFlowTargetPaths(t *testing.T) {
 		f := newExemptFixture(t, "r2-reset-empty", 4)
 		f.seedLaunch("a.go", "b.go")
 		startAgentFlow(t, f, "swarm2-r2-reset", nil)
-		if len(f.flowTargets("run-stub-1")) != 0 {
-			t.Fatalf("ActiveTargetPaths = %v, want the set cleared by the new target_paths-free run", f.flowTargets("run-stub-1"))
+		if len(f.st.ActiveFlowTargetPaths) != 0 {
+			t.Fatalf("ActiveFlowTargetPaths = %v, want the set cleared by the new target_paths-free run", f.st.ActiveFlowTargetPaths)
 		}
 		if !f.srv.AdvanceTurnWithMode(f.sid, 3, "act") {
 			t.Fatal("AdvanceTurnWithMode(3, act) failed")
@@ -574,129 +527,5 @@ func TestFlowAddNodesTargetPathsSchemaAdvertised(t *testing.T) {
 		if !found {
 			t.Fatalf("%s missing from orchestrator tool table", tool)
 		}
-	}
-}
-
-// (h) Multi-active-flow omitted run_id fail-closed on mutating flow tools, AND FlowScopes
-// isolation for ActiveTargetPaths (Flow 2 cannot borrow Flow 1 targets, creating Flow 2
-// does not wipe Flow 1 targets).
-func TestMultiActiveFlowGuardsAndTargetPathsIsolation(t *testing.T) {
-	const gateMsg = `ace_swarm_start (preset="plan" or preset="explore")`
-	f := newScopedSwarmFixture(t, "act", 4, func(_, _ string) config.SwarmReviewPolicy {
-		return config.SwarmReviewPolicy{PlanRounds: 1, ImplRounds: 2}
-	})
-	for _, name := range []string{"a.go", "b.go", "c.go"} {
-		if err := os.WriteFile(filepath.Join(f.repoA, name), []byte("package demo\n"), 0o600); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-
-	// Launch Flow 1 with target_paths=["a.go"].
-	if res := f.startSwarm("plan-f1", "plan", "plan", "done", cleanReviewDigest(), nil); res.IsError {
-		t.Fatalf("plan-f1 failed: %+v", res)
-	}
-	c1 := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_create", map[string]any{
-		"title": "フロー1",
-		"nodes": []map[string]any{{
-			"id": "impl1", "kind": "agent", "title": "実装1", "prompt_spec": "impl 1",
-			"target_paths": []string{"a.go"},
-		}},
-	})
-	if c1.IsError {
-		t.Fatalf("flow 1 create failed: %+v", c1)
-	}
-
-	// Launch a fresh plan and Flow 2 with target_paths=["b.go"].
-	if res := f.startSwarm("plan-f2", "plan", "plan", "done", cleanReviewDigest(), nil); res.IsError {
-		t.Fatalf("plan-f2 failed: %+v", res)
-	}
-	c2 := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_create", map[string]any{
-		"title": "フロー2",
-		"nodes": []map[string]any{{
-			"id": "impl2", "kind": "agent", "title": "実装2", "prompt_spec": "impl 2",
-			"target_paths": []string{"b.go"},
-		}},
-	})
-	if c2.IsError {
-		t.Fatalf("flow 2 create failed: %+v", c2)
-	}
-
-	// Creating Flow 2 must NOT wipe Flow 1's ActiveTargetPaths!
-	if fs1 := f.st.FlowScopes["flow-run-1"]; fs1 == nil || len(fs1.ActiveTargetPaths) != 1 {
-		t.Fatalf("creating flow-run-2 wiped flow-run-1 targets: %+v", fs1)
-	}
-	if fs2 := f.st.FlowScopes["flow-run-2"]; fs2 == nil || len(fs2.ActiveTargetPaths) != 1 {
-		t.Fatalf("flow-run-2 targets missing: %+v", fs2)
-	}
-
-	// Multi-active-flow fail-closed guard: omitting run_id on mutating flow tools must fail with 0 side effects.
-	if res := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_add_nodes", map[string]any{
-		"nodes": []map[string]any{{"id": "x", "kind": "exec", "title": "X", "prompt_spec": "true"}},
-	}); !res.IsError || !strings.Contains(res.Content[0].Text, "specify run_id explicitly") {
-		t.Fatalf("omitted run_id add_nodes with 2 active flows must fail closed: %+v", res)
-	}
-	if res := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_node_action", map[string]any{
-		"node_id": "impl1", "action": "steer", "text": "hi",
-	}); !res.IsError || !strings.Contains(res.Content[0].Text, "specify run_id explicitly") {
-		t.Fatalf("omitted run_id node_action with 2 active flows must fail closed: %+v", res)
-	}
-	if res := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_cancel", map[string]any{}); !res.IsError ||
-		!strings.Contains(res.Content[0].Text, "specify run_id explicitly") {
-		t.Fatalf("omitted run_id cancel with 2 active flows must fail closed: %+v", res)
-	}
-	if f.fc.addNodesCalls.Load() != 0 || f.fc.actionCalls.Load() != 0 || f.fc.cancelCalls.Load() != 0 {
-		t.Fatalf("ambiguous multi-flow calls caused side effects: add=%d action=%d cancel=%d",
-			f.fc.addNodesCalls.Load(), f.fc.actionCalls.Load(), f.fc.cancelCalls.Load())
-	}
-
-	// Advance to Turn 2 so only bounded ActiveTargetPaths exemption applies.
-	if !f.srv.AdvanceTurnWithMode(f.sid, 2, "act") {
-		t.Fatal("AdvanceTurnWithMode(2, act) failed")
-	}
-
-	// Flow 2 CANNOT borrow Flow 1's target a.go!
-	borrow := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_add_nodes", map[string]any{
-		"run_id": "flow-run-2",
-		"nodes": []map[string]any{{
-			"id": "fix-borrow", "kind": "agent", "title": "借用不可", "prompt_spec": "fix a",
-			"target_paths": []string{"a.go"},
-		}},
-	})
-	if !borrow.IsError || !strings.Contains(borrow.Content[0].Text, gateMsg) || f.fc.addNodesCalls.Load() != 0 {
-		t.Fatalf("flow-run-2 must not borrow flow-run-1 target a.go: calls=%d res=%+v", f.fc.addNodesCalls.Load(), borrow)
-	}
-
-	// Flow 1 retains its own target a.go and succeeds!
-	okF1 := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_add_nodes", map[string]any{
-		"run_id": "flow-run-1",
-		"nodes": []map[string]any{{
-			"id": "fix-f1", "kind": "agent", "title": "F1修正", "prompt_spec": "fix a",
-			"target_paths": []string{"a.go"},
-		}},
-	})
-	if okF1.IsError || f.fc.addNodesCalls.Load() != 1 {
-		t.Fatalf("flow-run-1 bounded follow-up on a.go failed: calls=%d res=%+v", f.fc.addNodesCalls.Load(), okF1)
-	}
-
-	// Flow 2 succeeds on its own target b.go!
-	okF2 := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_add_nodes", map[string]any{
-		"run_id": "flow-run-2",
-		"nodes": []map[string]any{{
-			"id": "fix-f2", "kind": "agent", "title": "F2修正", "prompt_spec": "fix b",
-			"target_paths": []string{"b.go"},
-		}},
-	})
-	if okF2.IsError || f.fc.addNodesCalls.Load() != 2 {
-		t.Fatalf("flow-run-2 bounded follow-up on b.go failed: calls=%d res=%+v", f.fc.addNodesCalls.Load(), okF2)
-	}
-
-	// Explicit run_id on node_action & cancel works even with 2 active flows.
-	if res := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_node_action", map[string]any{
-		"run_id": "flow-run-1", "node_id": "impl1", "action": "steer", "text": "go",
-	}); res.IsError || f.fc.actionCalls.Load() != 1 {
-		t.Fatalf("explicit run_id node_action failed: calls=%d res=%+v", f.fc.actionCalls.Load(), res)
-	}
-	if res := callMCPToolRPC(t, f.srv, f.sid, "ace_flow_cancel", map[string]any{"run_id": "flow-run-2"}); res.IsError || f.fc.cancelCalls.Load() != 1 {
-		t.Fatalf("explicit run_id cancel failed: calls=%d res=%+v", f.fc.cancelCalls.Load(), res)
 	}
 }

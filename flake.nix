@@ -34,7 +34,6 @@
               git
               sqlite
               nodejs
-              typescript
               gopls
               golangci-lint
             ];
@@ -58,7 +57,6 @@
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.git
               pkgs.nodejs
-              pkgs.typescript
               pkgs.python3
               pkgs.curl
             ];
@@ -73,7 +71,7 @@
               git config --global user.name "ace-lab-ci"
               export GOFLAGS="''${GOFLAGS//-trimpath/}"
               export GOROOT="$(go env GOROOT)"
-              go test -race -count=1 -shuffle=on -timeout=300s ./...
+              go test -race -count=1 -shuffle=on -timeout=180s ./...
               runHook postCheck
             '';
             installPhase = "touch $out";
@@ -169,11 +167,6 @@
                   cp "$f"/*.toml "$work/models/"
                   fail_fixture "$name" --config-dir "$work"
                   ;;
-                *-recipe.toml)
-                  mkdir -p "$work/recipes"
-                  cp "$f" "$work/recipes/$name"
-                  fail_fixture "$name" --config-dir ${self}/examples --recipes-dir "$work/recipes"
-                  ;;
                 *)
                   echo "ERROR: unrecognized invalid fixture $name" >&2
                   exit 1
@@ -190,7 +183,6 @@
             };
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.nodejs
-              pkgs.typescript
               pkgs.binutils-unwrapped
             ];
             buildPhase = "true";
@@ -216,7 +208,6 @@
               for js in internal/web/static/js/*.js internal/web/static/app.js; do
                 node --check "$js"
               done
-              tsc --project internal/web/tsconfig.json --noEmit
               go test -count=1 -run 'TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage|TestPartIZeroPartIILeakageASTAndTextScan|TestNoSwallowedErrorsAST' ./internal/web ./internal/config
               runHook postCheck
             '';

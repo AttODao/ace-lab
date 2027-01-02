@@ -216,10 +216,6 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 			return RunView{}, verr
 		}
 	}
-	if spec.MaxPeerRoundTrips < 0 || spec.MaxPeerRoundTrips > db.MaxPeerMailboxRoundTrips {
-		return RunView{}, fmt.Errorf("%w: max_peer_round_trips must be between 0 and %d, got %d",
-			ErrInvalidNodeSpec, db.MaxPeerMailboxRoundTrips, spec.MaxPeerRoundTrips)
-	}
 	nowUnix := e.clock.Now().Unix()
 
 	linkedJSON, err := json.Marshal(nonNilStrings(spec.LinkedProjectIDs))
@@ -241,10 +237,10 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 	}()
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO flow_runs(id, primary_project_id, linked_project_ids, origin_session_id, title, max_peer_round_trips, current_wave, total_waves, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'queued', ?);`,
+		INSERT INTO flow_runs(id, primary_project_id, linked_project_ids, origin_session_id, title, current_wave, total_waves, status, created_at)
+		VALUES (?, ?, ?, ?, ?, 1, ?, 'queued', ?);`,
 		runID, nullableStr(spec.PrimaryProjectID), string(linkedJSON), nullableStr(spec.OriginSessionID),
-		spec.Title, spec.MaxPeerRoundTrips, totalWaves, nowUnix,
+		spec.Title, totalWaves, nowUnix,
 	); err != nil {
 		return RunView{}, fmt.Errorf("flow: insert flow_run: %w", err)
 	}
@@ -439,9 +435,9 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 	var primaryProj, originSID sql.NullString
 	var finished sql.NullInt64
 	err := e.store.Reader().QueryRowContext(ctx,
-		`SELECT id, primary_project_id, origin_session_id, title, max_peer_round_trips, current_wave, total_waves, status, created_at, finished_at FROM flow_runs WHERE id = ?;`,
+		`SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs WHERE id = ?;`,
 		runID,
-	).Scan(&rv.ID, &primaryProj, &originSID, &rv.Title, &rv.MaxPeerRoundTrips, &rv.CurrentWave, &rv.TotalWaves, &rv.Status, &rv.CreatedAt, &finished)
+	).Scan(&rv.ID, &primaryProj, &originSID, &rv.Title, &rv.CurrentWave, &rv.TotalWaves, &rv.Status, &rv.CreatedAt, &finished)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RunView{}, fmt.Errorf("%w: %s", ErrFlowRunNotFound, runID)
 	}

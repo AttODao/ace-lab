@@ -2,8 +2,7 @@
 (function () {
   'use strict';
 
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
 
   const ACTIVE_SWARM_STATUSES = new Set(['queued', 'running', 'adjudicating', 'synthesizing']);
   const ACTIVE_MEMBER_STATUSES = new Set(['queued', 'running', 'adjudicating']);
@@ -19,13 +18,9 @@
   let swarmRefreshPendingRunId = '';
   let swarmRefreshTrailing = false;
 
-  /**
-   * Return the shared AceLab state object, initializing swarm fields if absent.
-   * @returns {AceLabTypes.AceLabState}
-   */
   function getState() {
     if (!AceLab.state || typeof AceLab.state !== 'object') {
-      AceLab.state = /** @type {any} */ ({});
+      AceLab.state = {};
     }
     const s = AceLab.state;
     if (!Array.isArray(s.swarms)) s.swarms = [];
@@ -1127,8 +1122,7 @@
     if (!host || host.hidden) return;
     const runs = swarmHistoryRuns(s);
     const selectedId = swarmHistorySelectedId(s, runs);
-    /** @type {HTMLElement | null} */
-    const activeEl = (typeof document !== 'undefined' && document) ? /** @type {any} */ (document.activeElement) : null;
+    const activeEl = (typeof document !== 'undefined' && document) ? document.activeElement : null;
     const focusedInside = Boolean(activeEl && host.contains && host.contains(activeEl));
     const focusRunId = focusedInside && activeEl.dataset ? String(activeEl.dataset.runId || '') : '';
     const prevScrollTop = Number(host.scrollTop || 0);

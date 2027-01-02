@@ -1,8 +1,0 @@
-name = "bad-unicode"
-description = "Recipe containing invisible Unicode control characters"
-
-[[nodes]]
-id = "step-1"
-title = "Inspect workspace"
-kind = "agent"
-prompt_spec = "Inspect repository ‮safely."

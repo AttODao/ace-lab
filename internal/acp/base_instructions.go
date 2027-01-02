@@ -26,7 +26,7 @@ func BaseOrchestrationInstructions(requirePlanAboveFiles int) string {
 		threshold = fmt.Sprintf("changes touching >= %d files", requirePlanAboveFiles)
 	}
 	fmt.Fprintf(&b, "- Non-trivial exploration/planning or %s, multi-project, or parallel work (when not inside a flow/swarm worker): run a read-only ace_swarm_start (preset=\"plan\" or preset=\"explore\", lens-only by default) before kind=\"agent\" Flow DAG nodes via ace_flow_create / ace_flow_add_nodes, monitor via ace_flow_wait, and run ace_swarm_start (preset=\"review\" or preset=\"final_review\") before committing/shipping non-trivial diffs.\n", threshold)
-	b.WriteString("- Planning and implementation Swarm review rounds follow <swarm-review-policy> independently per task/project/worktree scope (0 = skip, N = up to N rounds, unlimited = repeat until 0 actionable findings remain; always stop early once 0 actionable findings remain within each scope).\n")
+	b.WriteString("- Planning and implementation Swarm review rounds follow <swarm-review-policy> (0 = skip, N = up to N rounds, unlimited = repeat until 0 actionable findings remain; always stop early once 0 actionable findings remain).\n")
 	return b.String()
 }
 

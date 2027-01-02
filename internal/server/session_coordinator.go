@@ -60,25 +60,21 @@ type SessionCoordinator struct {
 	mutMu     sync.Mutex
 	mutGuards map[string]*sessionGuard
 
-	dispatchMu         sync.Mutex
-	dispatchGen        uint64
-	activeDispatches   map[string]*activeDispatch
-	stoppingSessions   map[string]int
-	turnGen            map[string]uint64
-	autoCompactCancels map[string]context.CancelFunc
-	autoCompactGen     map[string]uint64
+	dispatchMu       sync.Mutex
+	dispatchGen      uint64
+	activeDispatches map[string]*activeDispatch
+	stoppingSessions map[string]int
+	turnGen          map[string]uint64
 }
 
 // newSessionCoordinator returns a coordinator with its maps pre-allocated.
 func newSessionCoordinator() *SessionCoordinator {
 	return &SessionCoordinator{
-		guards:             make(map[string]*sessionGuard),
-		mutGuards:          make(map[string]*sessionGuard),
-		activeDispatches:   make(map[string]*activeDispatch),
-		stoppingSessions:   make(map[string]int),
-		turnGen:            make(map[string]uint64),
-		autoCompactCancels: make(map[string]context.CancelFunc),
-		autoCompactGen:     make(map[string]uint64),
+		guards:           make(map[string]*sessionGuard),
+		mutGuards:        make(map[string]*sessionGuard),
+		activeDispatches: make(map[string]*activeDispatch),
+		stoppingSessions: make(map[string]int),
+		turnGen:          make(map[string]uint64),
 	}
 }
 
@@ -130,9 +126,6 @@ func (c *SessionCoordinator) AcquireTransition(sessionID string) func() {
 func (c *SessionCoordinator) WithTransition(ctx context.Context, sessionID string, fn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
 	}
 	g := c.guardFor(sessionID)
 	select {
@@ -202,9 +195,6 @@ func (c *SessionCoordinator) LockSessionMutation(sessionID string) func() {
 func (c *SessionCoordinator) LockSessionMutationContext(ctx context.Context, sessionID string) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
 	}
 	g := c.mutationGuardFor(sessionID)
 	select {
@@ -360,122 +350,4 @@ func (c *SessionCoordinator) CancelActiveDispatchForStop(sessionID string) *acti
 	d.stoppedByCaller.Store(true)
 	d.cancel()
 	return d
-}
-
-// RegisterAutoCompact installs a per-session cancellable child context for background
-// auto-compaction, cancelling any prior background auto-compaction for sessionID. The
-// returned cleanup function cancels ctx and removes the map entry only when gen still
-// matches the active registration.
-func (c *SessionCoordinator) RegisterAutoCompact(sessionID string, parent context.Context) (context.Context, uint64, func()) {
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithCancel(parent)
-	c.dispatchMu.Lock()
-	if c.autoCompactCancels == nil {
-		c.autoCompactCancels = make(map[string]context.CancelFunc)
-	}
-	if c.autoCompactGen == nil {
-		c.autoCompactGen = make(map[string]uint64)
-	}
-	prev := c.autoCompactCancels[sessionID]
-	c.autoCompactGen[sessionID]++
-	gen := c.autoCompactGen[sessionID]
-	c.autoCompactCancels[sessionID] = cancel
-	c.dispatchMu.Unlock()
-	if prev != nil {
-		prev()
-	}
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			cancel()
-			c.dispatchMu.Lock()
-			if c.autoCompactGen[sessionID] == gen {
-				delete(c.autoCompactCancels, sessionID)
-			}
-			c.dispatchMu.Unlock()
-		})
-	}
-	return ctx, gen, cleanup
-}
-
-// CancelAutoCompact bumps sessionID's auto-compaction generation and cancels any active
-// background auto-compaction without blocking.
-func (c *SessionCoordinator) CancelAutoCompact(sessionID string) {
-	c.dispatchMu.Lock()
-	if c.autoCompactGen == nil {
-		c.autoCompactGen = make(map[string]uint64)
-	}
-	c.autoCompactGen[sessionID]++
-	prev := c.autoCompactCancels[sessionID]
-	delete(c.autoCompactCancels, sessionID)
-	c.dispatchMu.Unlock()
-	if prev != nil {
-		prev()
-	}
-}
-
-// AutoCompactGen returns the current monotonic background auto-compaction generation for sessionID.
-func (c *SessionCoordinator) AutoCompactGen(sessionID string) uint64 {
-	c.dispatchMu.Lock()
-	gen := c.autoCompactGen[sessionID]
-	c.dispatchMu.Unlock()
-	return gen
-}
-
-// DeleteSessionState cancels any active background auto-compaction for sessionID and
-// deletes its per-session coordinator map entries so deleted sessions cannot leak state.
-func (c *SessionCoordinator) DeleteSessionState(sessionID string) {
-	c.dispatchMu.Lock()
-	prev := c.autoCompactCancels[sessionID]
-	delete(c.autoCompactCancels, sessionID)
-	delete(c.autoCompactGen, sessionID)
-	delete(c.turnGen, sessionID)
-	c.dispatchMu.Unlock()
-	if prev != nil {
-		prev()
-	}
-}
-
-// registerAutoCompactIfUnchanged installs a background auto-compaction context only if
-// sessionID's autoCompactGen still equals expectedGen, closing the race where a new turn
-// or StopSession called CancelAutoCompact right after running -> idle committed.
-func (c *SessionCoordinator) registerAutoCompactIfUnchanged(sessionID string, parent context.Context, expectedGen uint64) (context.Context, uint64, func(), bool) {
-	if parent == nil {
-		parent = context.Background()
-	}
-	ctx, cancel := context.WithCancel(parent)
-	c.dispatchMu.Lock()
-	if c.autoCompactCancels == nil {
-		c.autoCompactCancels = make(map[string]context.CancelFunc)
-	}
-	if c.autoCompactGen == nil {
-		c.autoCompactGen = make(map[string]uint64)
-	}
-	if c.autoCompactGen[sessionID] != expectedGen {
-		c.dispatchMu.Unlock()
-		cancel()
-		return nil, 0, nil, false
-	}
-	prev := c.autoCompactCancels[sessionID]
-	c.autoCompactGen[sessionID]++
-	gen := c.autoCompactGen[sessionID]
-	c.autoCompactCancels[sessionID] = cancel
-	c.dispatchMu.Unlock()
-	if prev != nil {
-		prev()
-	}
-	var once sync.Once
-	cleanup := func() {
-		once.Do(func() {
-			cancel()
-			c.dispatchMu.Lock()
-			if c.autoCompactGen[sessionID] == gen {
-				delete(c.autoCompactCancels, sessionID)
-			}
-			c.dispatchMu.Unlock()
-		})
-	}
-	return ctx, gen, cleanup, true
 }

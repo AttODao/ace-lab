@@ -26,7 +26,6 @@ func (g denyingQuotaGuard) Record429(string)                   {}
 func (g denyingQuotaGuard) Snapshot() []quota.Status           { return nil }
 
 func TestHTTPHandoffReplyRealACPDispatchAndProbeFlow(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t, envConfig{withFakeACP: true})
 	ctx := context.Background()
 
@@ -234,7 +233,6 @@ func TestHTTPHandoffReplyRealACPDispatchAndProbeFlow(t *testing.T) {
 }
 
 func TestHTTPHandoffReplyDispatchDrainingQuotaAndBusyQueue(t *testing.T) {
-	t.Parallel()
 	ctx := context.Background()
 
 	// 1. Busy session (attention_state='running') enqueues handoff reply into prompt_queue.

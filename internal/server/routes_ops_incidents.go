@@ -412,7 +412,7 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 	pctx.EditStrategyMode = "read_only"
 	pctx.BlockShellFileMutation = true
 
-	completedReviewRunID, completedReviewFP := s.completedReviewSwarmReuse(ctx, row.ID, row.WorktreePath)
+	completedReviewRunID, completedReviewFP := s.completedReviewSwarmReuse(ctx, row.ID)
 	// Capture the same base-"" (HEAD) worktree delta snapshot the review swarm stamped its
 	// digest fingerprint with, so Stage B2 cross-run dedup can compare fingerprints.
 	var deltaSnap *ship.WorktreeDeltaSnapshot
@@ -421,11 +421,7 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 			deltaSnap = snap
 		}
 	}
-	primaryPID := ""
-	if row.PrimaryProjectID != nil {
-		primaryPID = strings.TrimSpace(*row.PrimaryProjectID)
-	}
-	pol := s.ResolveSessionSwarmReviewPolicyForProject(row.ID, primaryPID)
+	pol := s.ResolveSessionSwarmReviewPolicy(row.ID)
 	res, err := s.gateRunner.Run(ctx, gate.GateRunRequest{
 		SessionID:                  row.ID,
 		TurnSeq:                    max(row.TurnCount, 1),

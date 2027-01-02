@@ -91,7 +91,6 @@ func unlockTestProjectSession(t *testing.T, env *testEnv, title, state string, s
 // session_updated publish on the failed verify_probe path: it fires exactly once when the
 // row really transitions to blocked, and zero times when the row cannot transition.
 func TestHandoffProbeFailurePublishesProbeBlockedOnlyOnTransition(t *testing.T) {
-	t.Parallel()
 	t.Run("failed_probe_transitions_to_blocked_and_publishes", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{})
 		summary := "operator approval needed"
@@ -179,7 +178,6 @@ func TestHandoffProbeFailurePublishesProbeBlockedOnlyOnTransition(t *testing.T) 
 // verify_probe pass path: a handoff session returns to idle and publishes handoff_resolved,
 // while a blocked session whose UPDATE matches zero rows publishes nothing.
 func TestHandoffProbePassPublishesHandoffResolvedOnlyOnTransition(t *testing.T) {
-	t.Parallel()
 	t.Run("passing_probe_resolves_handoff_and_publishes", func(t *testing.T) {
 		env := newTestEnv(t, envConfig{})
 		summary := "operator approval needed"
@@ -257,7 +255,6 @@ func TestHandoffProbePassPublishesHandoffResolvedOnlyOnTransition(t *testing.T) 
 }
 
 func TestUnlockSessionLifecycleCASStrikesBusyArchivedAndPublish(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	t.Run("idle_with_three_strikes_unlocks_and_publishes", func(t *testing.T) {
@@ -486,7 +483,6 @@ func unlockTestDeltaResponse(t *testing.T, env *testEnv, sessionID, guidance str
 // wordings (3-strike vs plain blocked unlock) and the case-insensitive neutralization of
 // any embedded </system-state-delta> closing tag inside operator guidance.
 func TestUnlockSessionStateDeltaCopyAndGuidanceNeutralization(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	t.Run("three_strike_unlock_uses_three_strike_copy", func(t *testing.T) {
@@ -566,7 +562,6 @@ func TestUnlockSessionStateDeltaCopyAndGuidanceNeutralization(t *testing.T) {
 // unlock: the strike counter clears, but attention_state stays 'handoff' with its summary
 // so an unanswered pending handoff card is never orphaned by the unlock.
 func TestUnlockSessionHandoffPlusThreeStrikesKeepsHandoffState(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 	summary := "operator approval needed"
 	sess := seedUnlockTestSession(t, env, "unlock handoff with strikes", "handoff", 3, &summary, 9200)
@@ -631,7 +626,6 @@ func TestUnlockSessionHandoffPlusThreeStrikesKeepsHandoffState(t *testing.T) {
 // class): zero EventBus publishes, zero policy-context updates, zero new events, and an
 // untouched sessions row.
 func TestUnlockSessionRejectionsHaveZeroSideEffects(t *testing.T) {
-	t.Parallel()
 	env := newTestEnv(t, envConfig{})
 
 	rejectCases := []struct {
@@ -714,7 +708,6 @@ func TestUnlockSessionRejectionsHaveZeroSideEffects(t *testing.T) {
 // flow worker session carrying the same counter keeps its send path (flow workers own
 // their strike lifecycle).
 func TestSendRejectsStrikeLockedIdleSessionAndSparesFlowWorkers(t *testing.T) {
-	t.Parallel()
 	h := newDispatchHarness(t, dispatchHarnessOpts{})
 	ctx := context.Background()
 

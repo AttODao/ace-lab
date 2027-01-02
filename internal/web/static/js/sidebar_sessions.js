@@ -1,8 +1,7 @@
 'use strict';
 
 (() => {
-  /** @type {AceLabTypes.AceLabNamespace} */
-  const AceLab = (window.AceLab = window.AceLab || /** @type {any} */ ({}));
+  const AceLab = (window.AceLab = window.AceLab || {});
   const {
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
@@ -230,6 +229,59 @@
     });
   }
 
+  function formatDraftSettingsSummary(d) {
+    if (!d || typeof d !== 'object') return '';
+    const parts = [];
+    const def = typeof AceLab.getDefaultDraftSettings === 'function'
+      ? AceLab.getDefaultDraftSettings()
+      : { mode: 'act', unattended_mode: false, model_id: null, engine_id: null, behavior_profile_id: null, effort: '' };
+    const mode = d.mode === 'ask_plan' ? 'ask_plan' : 'act';
+    if (mode !== def.mode) {
+      parts.push(mode === 'ask_plan' ? tr('chat.ask', 'Ask') : tr('chat.act', 'Act'));
+    }
+    const unatt = Boolean(d.unattended_mode);
+    if (unatt !== Boolean(def.unattended_mode)) {
+      parts.push(unatt ? tr('chat.unattended_pill', 'Auto') : tr('sidebar.draft_auto_off', 'Manual'));
+    }
+    const coerce = typeof AceLab.coerceSwarmReviewRounds === 'function'
+      ? AceLab.coerceSwarmReviewRounds
+      : ((v) => (typeof v === 'number' ? v : null));
+    const shortFn = typeof AceLab.formatSwarmReviewRoundsShort === 'function'
+      ? AceLab.formatSwarmReviewRoundsShort
+      : ((v) => String(v));
+    const planR = coerce(d.plan_swarm_review_rounds);
+    const implR = coerce(d.impl_swarm_review_rounds);
+    if (planR !== null) {
+      parts.push(tr('sidebar.draft_plan_short', 'Plan {rounds}', { rounds: shortFn(planR) }));
+    }
+    if (implR !== null) {
+      parts.push(tr('sidebar.draft_impl_short', 'Impl {rounds}', { rounds: shortFn(implR) }));
+    }
+    const m = String(d.model_id || '').trim();
+    const e = String(d.engine_id || '').trim();
+    const b = String(d.behavior_profile_id || '').trim();
+    const defM = String(def.model_id || '').trim();
+    const defE = String(def.engine_id || '').trim();
+    const defB = String(def.behavior_profile_id || '').trim();
+    const hasDefModel = Boolean(defM || defE);
+    const modelChanged = Boolean((m || e || b) && (hasDefModel ? (m !== defM || e !== defE || b !== defB) : Boolean(d.user_overridden_controls)));
+    if (modelChanged && m) {
+      const choice = typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(m, e) : null;
+      parts.push((choice && choice.display_name) ? choice.display_name : m);
+    }
+    const eff = String(d.effort || '').trim().toLowerCase();
+    const defEff = String(def.effort || '').trim().toLowerCase();
+    const effortChanged = Boolean(eff && (hasDefModel ? eff !== defEff : Boolean(d.user_overridden_controls)));
+    if (effortChanged) {
+      const effLabel = typeof AceLab.formatEffortLabel === 'function' ? AceLab.formatEffortLabel(eff) : eff;
+      parts.push(effLabel || eff);
+    }
+    if (Array.isArray(d.linked_project_ids) && d.linked_project_ids.length > 0) {
+      parts.push(tr('sidebar.draft_linked_projects', '+{count} linked', { count: d.linked_project_ids.length }));
+    }
+    return parts.join(' · ');
+  }
+
   function buildDraftRowHTML(d) {
     const proj = d.primary_project_id ? projectByID(d.primary_project_id) : null;
     const mono = proj ? proj.monogram : 'GN';
@@ -238,7 +290,11 @@
     const active = Boolean(!state.currentSessionId && state.draft && state.draft.id === d.id);
     const title = d.title || AceLab.deriveDraftTitle(d);
     const preview = String(d.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
-    const sub = preview || (Array.isArray(d.attachments) && d.attachments.length ? `${d.attachments.length} attachment(s)` : t('sidebar.saved_draft'));
+    const hasAtts = Array.isArray(d.attachments) && d.attachments.length > 0;
+    const settingsSummary = (!preview && !hasAtts && typeof AceLab.hasDraftSessionSettings === 'function' && AceLab.hasDraftSessionSettings(d))
+      ? formatDraftSettingsSummary(d)
+      : '';
+    const sub = preview || (hasAtts ? `${d.attachments.length} attachment(s)` : (settingsSummary || t('sidebar.saved_draft')));
     return `<div class="draft-session-item${active ? ' active' : ''}" data-accent="${tone}" data-draft-id="${esc(d.id)}">
       <button type="button" class="draft-row-main" data-action="resume-draft" data-draft-id="${esc(d.id)}">
         <div class="sess-line1">${monogramHTML(mono, tone)}<span class="sess-title">${esc(title)}</span><span class="draft-badge">${esc(t('sidebar.draft_badge'))}</span></div>
@@ -555,6 +611,8 @@
       engine_id: defRef ? (defRef.engine_id || null) : null,
       behavior_profile_id: defRef ? (defRef.behavior_profile_id || null) : null,
       effort: defEffort || '',
+      plan_swarm_review_rounds: null,
+      impl_swarm_review_rounds: null,
       explicitly_saved: false,
       created_at: nowMs,
       updated_at: nowMs
@@ -622,8 +680,12 @@
     });
     state.draftMode = state.draft.mode || 'act';
     state.draftUnattended = Boolean(state.draft.unattended_mode);
-    state.draftPlanSwarmReviewRounds = (typeof saved.plan_swarm_review_rounds === 'number') ? saved.plan_swarm_review_rounds : null;
-    state.draftImplSwarmReviewRounds = (typeof saved.impl_swarm_review_rounds === 'number') ? saved.impl_swarm_review_rounds : null;
+    state.draftPlanSwarmReviewRounds = typeof AceLab.coerceSwarmReviewRounds === 'function'
+      ? AceLab.coerceSwarmReviewRounds(saved.plan_swarm_review_rounds)
+      : ((typeof saved.plan_swarm_review_rounds === 'number') ? saved.plan_swarm_review_rounds : null);
+    state.draftImplSwarmReviewRounds = typeof AceLab.coerceSwarmReviewRounds === 'function'
+      ? AceLab.coerceSwarmReviewRounds(saved.impl_swarm_review_rounds)
+      : ((typeof saved.impl_swarm_review_rounds === 'number') ? saved.impl_swarm_review_rounds : null);
     state.currentSessionId = null;
     state.currentSession = null;
     state.liveTurns = {};
@@ -679,7 +741,7 @@
   function saveCurrentDraftExplicitly() {
     if (!state.draft) return;
     state.draft.explicitly_saved = true;
-    AceLab.syncActiveComposerToState();
+    AceLab.syncActiveComposerToState({ immediate: true });
     AceLab.renderTimeline();
     showToast(tr('sidebar.saved_drafts_toast', 'Saved to Drafts'));
   }
@@ -904,7 +966,6 @@
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=${encodeURIComponent(String(latestLocalSeq))}`);
     if (!data || loadSeq !== state.sessionLoadSeq || state.currentSessionId !== sid || state.draft) return;
 
-    let preserveNewerLiveTurn = false;
     if (data.session) {
       const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
       if (
@@ -924,64 +985,6 @@
             forceRunning: state.currentSession.attention_state === 'running',
           })
         );
-      } else if (
-        state.currentSession.attention_state !== 'running' &&
-        state.currentSession.attention_state !== 'waiting_exec' &&
-        !(state.stoppingSessions && state.stoppingSessions.has(sid))
-      ) {
-        const activeEntry = state.sessionsBuckets && Array.isArray(state.sessionsBuckets.active_now)
-          ? state.sessionsBuckets.active_now.find((s) => s && s.id === sid)
-          : null;
-        if (activeEntry) {
-          const syncedTurnCount = Number(state.currentSession.turn_count || 0);
-          const activeTurnCount = Number(activeEntry.turn_count || 0);
-          const syncedUpdatedAt = Number(state.currentSession.updated_at || 0);
-          const activeUpdatedAt = Number(activeEntry.updated_at || 0);
-          const hasFresherTimestamp = Number.isFinite(syncedUpdatedAt) && activeUpdatedAt > 0 && syncedUpdatedAt > activeUpdatedAt;
-          const live = state.liveTurns ? state.liveTurns[sid] : null;
-          const liveTurnSeq = Number((live && live.turnSeq) || 0);
-          const liveTurnFloor = hasFresherTimestamp ? Math.max(syncedTurnCount, activeTurnCount) : syncedTurnCount;
-          const hasNewerLiveTurn = Boolean(live && (isInFlightOptimisticLiveTurn(live) || liveTurnSeq > liveTurnFloor));
-          if ((syncedTurnCount >= activeTurnCount || hasFresherTimestamp) && !hasNewerLiveTurn) {
-            const nextState = state.currentSession.attention_state;
-            if (nextState === 'idle') {
-              activeEntry.turn_count = hasFresherTimestamp
-                ? syncedTurnCount
-                : Math.max(activeTurnCount, syncedTurnCount);
-              if (Number.isFinite(syncedUpdatedAt) && syncedUpdatedAt > 0) {
-                activeEntry.updated_at = Math.max(activeUpdatedAt, syncedUpdatedAt);
-              }
-              if (typeof AceLab.reconcileStoppedSessionBuckets === 'function') {
-                AceLab.reconcileStoppedSessionBuckets(sid);
-              }
-              if (live && liveTurnSeq <= liveTurnFloor) {
-                if (typeof AceLab.pruneLiveCollapsedOutputs === 'function') {
-                  AceLab.pruneLiveCollapsedOutputs(live.id);
-                }
-                delete state.liveTurns[sid];
-              }
-              if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
-              if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
-            } else if (
-              nextState === 'errored' ||
-              nextState === 'handoff' ||
-              nextState === 'blocked' ||
-              nextState === 'archived'
-            ) {
-              if (live && liveTurnSeq <= liveTurnFloor) {
-                if (typeof AceLab.pruneLiveCollapsedOutputs === 'function') {
-                  AceLab.pruneLiveCollapsedOutputs(live.id);
-                }
-                delete state.liveTurns[sid];
-              }
-              if (typeof AceLab.loadBootstrap === 'function') {
-                Promise.resolve(AceLab.loadBootstrap(true)).catch(() => {});
-              }
-            }
-          } else if (hasNewerLiveTurn) {
-            preserveNewerLiveTurn = true;
-          }
-        }
       }
     }
     if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
@@ -1026,7 +1029,7 @@
       }
     }
 
-    if (typeof AceLab.hydrateActiveTurn === 'function' && (data.active_turn || !preserveNewerLiveTurn)) {
+    if (typeof AceLab.hydrateActiveTurn === 'function') {
       AceLab.hydrateActiveTurn(sid, data.active_turn || null);
     }
 
@@ -1251,14 +1254,9 @@
 
   // Returns { host } (host is null when the owning container is unknown, e.g. a mock DOM) when the
   // focused element is this session's pin button, otherwise null.
-  /**
-   * @param {string} sid
-   * @returns {{ host: string | null } | null}
-   */
   function pinBtnFocusedFor(sid) {
     const doc = typeof document !== 'undefined' ? document : null;
-    /** @type {HTMLElement | null} */
-    const active = doc && doc.activeElement ? /** @type {any} */ (doc.activeElement) : null;
+    const active = doc && doc.activeElement ? doc.activeElement : null;
     if (!active) return null;
     const cls = active.classList && typeof active.classList.contains === 'function';
     if (!cls || !active.classList.contains('sess-pin-btn')) return null;
@@ -1267,11 +1265,6 @@
     return { host: pinBtnHostOf(active) };
   }
 
-  /**
-   * @param {string} sid
-   * @param {string | null} [hostId]
-   * @returns {void}
-   */
   function restorePinBtnFocus(sid, hostId) {
     const doc = typeof document !== 'undefined' ? document : null;
     if (!doc || typeof doc.querySelector !== 'function') return;
@@ -1288,8 +1281,7 @@
         return;
       }
     }
-    /** @type {HTMLElement | null} */
-    const target = /** @type {any} */ (doc.querySelector(sel));
+    const target = doc.querySelector(sel);
     if (target && typeof target.focus === 'function') target.focus();
   }
 
